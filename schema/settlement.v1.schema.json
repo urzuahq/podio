@@ -19,7 +19,7 @@
       "additionalProperties": false
     },
     "at": { "type": "string", "format": "date-time" },
-    "outcome": { "enum": ["done", "partial", "could_not"] },
+    "outcome": { "enum": ["done", "partial", "blocked"] },
     "summary": { "type": "string", "minLength": 1, "maxLength": 2000 },
     "pr": {
       "type": "object",
@@ -68,7 +68,7 @@
       "then": { "required": ["summary", "left", "reason"], "not": { "required": ["needs"] } }
     },
     {
-      "if": { "properties": { "outcome": { "const": "could_not" } } },
+      "if": { "properties": { "outcome": { "const": "blocked" } } },
       "then": { "required": ["reason", "needs"], "not": { "anyOf": [{ "required": ["receipts"] }, { "required": ["left"] }] } }
     }
   ],

@@ -6,6 +6,6 @@
     "model": "claude-sonnet-5-5"
   },
   "at": "2026-12-07T10:42:00Z",
-  "outcome": "blocked",
+  "outcome": "failed",
   "reason": "x"
 }
