@@ -73,6 +73,10 @@
           "additionalProperties": {
             "$ref": "#/$defs/class_strategy"
           }
+        },
+        "setup": {
+          "type": "string",
+          "minLength": 1
         }
       },
       "additionalProperties": false,

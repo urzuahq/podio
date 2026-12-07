@@ -18,6 +18,7 @@ audit:                               # optional: how many task receipts the doma
   strategy: by-class
   sample: 10
   classes: {routine: trust, standard: sample, guarded: full}
+  setup: "pnpm install --frozen-lockfile --prefer-offline"   # optional: runs in the fresh worktree before the command
 ```
 
 Every key is optional, and a missing `page` key means off. Unknown keys under `page` and `audit` are errors.
@@ -62,3 +63,5 @@ How many task receipts the domain re-runs to keep them honest. Each strategy tra
 | `full` | every receipt |
 
 Without an `audit` key the default is `by-class` with `{routine: trust, standard: sample, guarded: full}` and `sample: 10`. Outside agents are always audited `adaptive`, at least, whatever the repo sets. `classes` values are any strategy except `by-class`. Each audit records the strategy it ran under.
+
+An audit runs in a fresh worktree, which has no installed dependencies. `setup` is a shell command run at the repo root first; without it, the auditor runs the install the root lockfile implies (`pnpm-lock.yaml`, `bun.lock`, `yarn.lock` or `package-lock.json`). A failed setup compares nothing and counts against no one.
