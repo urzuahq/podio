@@ -1,0 +1,18 @@
+{
+  "settlement": 1,
+  "task": "api-17",
+  "agent": {
+    "id": "domain/api/steward-3",
+    "model": "claude-sonnet-5-5"
+  },
+  "at": "2026-12-07T10:42:00Z",
+  "outcome": "done",
+  "summary": "Done.",
+  "pr": {
+    "url": "https://github.com/example/app/pull/42",
+    "head": "main"
+  },
+  "receipts": [
+    "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+  ]
+}

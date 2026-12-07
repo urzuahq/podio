@@ -1,0 +1,3 @@
+page:
+  accept:
+    from: [Proposed, Accepted]

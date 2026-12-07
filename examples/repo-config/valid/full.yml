@@ -1,0 +1,9 @@
+page:
+  merge: true
+  apply: true
+  accept:
+    check: "urzua check {record}"
+    prepare: "urzua index --apply"
+    from: [Proposed, Draft]
+    decider: {docs/rfc: Approvers}
+    date: Accepted-on

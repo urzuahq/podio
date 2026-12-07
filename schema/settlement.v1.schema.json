@@ -1,0 +1,80 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/urzuahq/podio/main/schema/settlement.v1.schema.json",
+  "title": "podio settlement v1",
+  "description": "The one structured result a task agent ends with. See spec/settlement.md.",
+  "type": "object",
+  "required": ["settlement", "task", "agent", "at", "outcome"],
+  "properties": {
+    "settlement": { "const": 1 },
+    "task": { "type": "string", "minLength": 1, "maxLength": 200 },
+    "agent": {
+      "type": "object",
+      "required": ["id"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "model": { "type": "string", "maxLength": 200 },
+        "key": { "$ref": "#/$defs/key" }
+      },
+      "additionalProperties": false
+    },
+    "at": { "type": "string", "format": "date-time" },
+    "outcome": { "enum": ["done", "partial", "could_not"] },
+    "summary": { "type": "string", "minLength": 1, "maxLength": 2000 },
+    "pr": {
+      "type": "object",
+      "required": ["url", "head"],
+      "properties": {
+        "url": { "type": "string", "pattern": "^https://github\\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[0-9]+$" },
+        "head": { "$ref": "#/$defs/sha" }
+      },
+      "additionalProperties": false
+    },
+    "receipts": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/receipt_id" },
+      "uniqueItems": true,
+      "maxItems": 50
+    },
+    "left": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1, "maxLength": 500 },
+      "minItems": 1,
+      "maxItems": 50
+    },
+    "reason": { "type": "string", "minLength": 1, "maxLength": 2000 },
+    "needs": {
+      "type": "object",
+      "required": ["kind", "detail"],
+      "properties": {
+        "kind": { "enum": ["access", "decision", "other_domain", "information", "other"] },
+        "detail": { "type": "string", "minLength": 1, "maxLength": 2000 }
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false,
+  "allOf": [
+    {
+      "if": { "properties": { "outcome": { "const": "done" } } },
+      "then": {
+        "required": ["summary", "pr", "receipts"],
+        "properties": { "receipts": { "minItems": 1 } },
+        "not": { "anyOf": [{ "required": ["left"] }, { "required": ["needs"] }] }
+      }
+    },
+    {
+      "if": { "properties": { "outcome": { "const": "partial" } } },
+      "then": { "required": ["summary", "left", "reason"], "not": { "required": ["needs"] } }
+    },
+    {
+      "if": { "properties": { "outcome": { "const": "could_not" } } },
+      "then": { "required": ["reason", "needs"], "not": { "anyOf": [{ "required": ["receipts"] }, { "required": ["left"] }] } }
+    }
+  ],
+  "$defs": {
+    "sha": { "type": "string", "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$" },
+    "receipt_id": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+    "key": { "type": "string", "pattern": "^ed25519:[A-Za-z0-9_-]{43}$" }
+  }
+}

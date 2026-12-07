@@ -1,0 +1,49 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/urzuahq/podio/main/schema/receipt.v1.schema.json",
+  "title": "podio receipt v1",
+  "description": "A record that a command ran against an exact git tree, and how it ended. See spec/receipt.md.",
+  "type": "object",
+  "required": ["receipt", "id", "repo", "tree", "command", "exit_code", "started_at", "duration_ms", "output_sha256", "runner"],
+  "properties": {
+    "receipt": { "const": 1 },
+    "id": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+    "repo": { "type": "string", "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$" },
+    "commit": { "$ref": "#/$defs/sha" },
+    "tree": { "$ref": "#/$defs/sha" },
+    "cwd": { "type": "string", "maxLength": 500, "pattern": "^(?!/)(?!.*(^|/)\\.\\.(/|$)).*$" },
+    "command": {
+      "type": "array",
+      "items": { "type": "string", "maxLength": 4000 },
+      "minItems": 1,
+      "maxItems": 200
+    },
+    "exit_code": { "type": "integer", "minimum": -255, "maximum": 255 },
+    "started_at": { "type": "string", "format": "date-time" },
+    "duration_ms": { "type": "integer", "minimum": 0 },
+    "output_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "runner": {
+      "type": "object",
+      "required": ["tool", "version"],
+      "properties": {
+        "tool": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "version": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "host": { "type": "string", "maxLength": 200 }
+      },
+      "additionalProperties": false
+    },
+    "signature": {
+      "type": "object",
+      "required": ["key", "sig"],
+      "properties": {
+        "key": { "type": "string", "pattern": "^ed25519:[A-Za-z0-9_-]{43}$" },
+        "sig": { "type": "string", "pattern": "^[A-Za-z0-9_-]{86}$" }
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "sha": { "type": "string", "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$" }
+  }
+}
