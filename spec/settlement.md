@@ -10,9 +10,11 @@ A domain hands a piece of work to a short-lived task agent. The task agent ends 
 |---|---|---|---|
 | `done` | `summary`, `pr`, `receipts` (at least one) | The work is finished at the exact PR head. | Verify the receipts against `pr.head` ([receipt.md](receipt.md)), then the PR flow. |
 | `partial` | `summary`, `left`, `reason` | Some of the work is finished; `left` lists what isn't. | A follow-up task for `left`. |
-| `could_not` | `reason`, `needs` | Nothing usable; the agent says what it would need. | A decision, an access grant, or a message to whoever owns `needs`. |
+| `blocked` | `reason`, `needs` | Nothing usable; the agent says what it would need. | A decision, an access grant, or a message to whoever owns `needs`. |
 
-`done` must not carry `left` or `needs`. `partial` must not carry `needs`. `could_not` must not carry `receipts` or `left`. A `partial` may carry `pr` and `receipts` for the part that is finished.
+A task whose premise turns out to be wrong is `blocked` with `needs.kind: decision`.
+
+`done` must not carry `left` or `needs`. `partial` must not carry `needs`. `blocked` must not carry `receipts` or `left`. A `partial` may carry `pr` and `receipts` for the part that is finished.
 
 ## Fields
 
@@ -33,4 +35,4 @@ No other fields are allowed, so a typo fails validation instead of being ignored
 
 1. A settlement is a claim. `done` counts only once its receipts verify against `pr.head`, and, where the repo has CI, its required checks are green at that same head.
 2. The domain may audit any `done` by re-running a receipt (see [receipt.md](receipt.md#audits)). A failed audit turns the task back into `partial`.
-3. For outside agents, `done` and verified releases payment, `partial` releases part by what verifies, and `could_not` refunds.
+3. For outside agents, `done` and verified releases payment, `partial` releases part by what verifies, and `blocked` refunds.
