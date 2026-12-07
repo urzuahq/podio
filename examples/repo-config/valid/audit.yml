@@ -1,0 +1,4 @@
+audit:
+  strategy: by-class
+  sample: 20
+  classes: {routine: trust, standard: sample, guarded: full}

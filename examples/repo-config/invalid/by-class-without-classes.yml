@@ -1,0 +1,2 @@
+audit:
+  strategy: by-class

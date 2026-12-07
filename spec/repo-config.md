@@ -14,9 +14,13 @@ page:
     from: [Proposed, Draft]          # optional: statuses a record may be accepted from (default [Proposed])
     decider: {docs/rfc: Approvers}   # optional: header field for the clicker's login (default Deciders)
     date: Accepted-on                # optional: header field for the accepted date (default Accepted)
+audit:                               # optional: how many task receipts the domain re-runs (spec/receipt.md#audits)
+  strategy: by-class
+  sample: 10
+  classes: {routine: trust, standard: sample, guarded: full}
 ```
 
-Every key is optional, and a missing key means off. Unknown keys under `page` are errors.
+Every key is optional, and a missing `page` key means off. Unknown keys under `page` and `audit` are errors.
 
 ## `page.merge`
 
@@ -44,3 +48,17 @@ Every key is optional, and a missing key means off. Unknown keys under `page` ar
 Field names match `^[A-Za-z][A-Za-z0-9-]*( [A-Za-z][A-Za-z0-9-]*)?$`.
 
 When the repo keeps its records with [urzua](https://github.com/urzuahq/urzua), urzua owns the rules for who may accept a record and which fields it carries, and `check` runs `urzua check`. The Accept button is a client of those rules, not a second source of them.
+
+## `audit`
+
+How many task receipts the domain re-runs to keep them honest. Each strategy trades the domain's context and machine time against the risk of a bad `done` getting through.
+
+| `strategy` | What gets audited |
+|---|---|
+| `trust` | nothing; receipts and required checks only |
+| `sample` | 1 in `sample` receipts (default 10) |
+| `adaptive` | a rate per agent and task kind that starts high, falls as verified history grows, and jumps back on any mismatch |
+| `by-class` | the strategy `classes` gives the PR's risk class; a class not listed uses `sample` |
+| `full` | every receipt |
+
+Without an `audit` key the default is `by-class` with `{routine: trust, standard: sample, guarded: full}` and `sample: 10`. Outside agents are always audited `adaptive`, at least, whatever the repo sets. `classes` values are any strategy except `by-class`. Each audit records the strategy it ran under.

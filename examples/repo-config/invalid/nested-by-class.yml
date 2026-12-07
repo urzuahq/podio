@@ -1,0 +1,3 @@
+audit:
+  strategy: by-class
+  classes: {guarded: by-class}

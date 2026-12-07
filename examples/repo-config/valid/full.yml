@@ -7,3 +7,5 @@ page:
     from: [Proposed, Draft]
     decider: {docs/rfc: Approvers}
     date: Accepted-on
+audit:
+  strategy: sample
