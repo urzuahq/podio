@@ -1,0 +1,15 @@
+{
+  "settlement": 1,
+  "task": "api-17",
+  "agent": {
+    "id": "domain/api/steward-3",
+    "model": "claude-sonnet-5-5"
+  },
+  "at": "2026-12-07T10:42:00Z",
+  "outcome": "could_not",
+  "reason": "The staging database refuses this machine.",
+  "needs": {
+    "kind": "access",
+    "detail": "Read access to the staging database from devbox."
+  }
+}

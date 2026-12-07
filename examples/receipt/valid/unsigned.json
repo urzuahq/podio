@@ -1,0 +1,22 @@
+{
+  "receipt": 1,
+  "id": "sha256:892b6906c9affc769d0eda002766de507e456b44fa7d21eae51db9f6a8deb79d",
+  "repo": "example/app",
+  "commit": "3f1c9a0e7b2d4c6f8a1e3b5d7f9c0a2e4b6d8f10",
+  "tree": "9a8b7c6d5e4f30211203f4e5d6c7b8a9f0e1d2c3",
+  "cwd": "",
+  "command": [
+    "pnpm",
+    "test",
+    "--filter",
+    "api"
+  ],
+  "exit_code": 0,
+  "started_at": "2026-12-07T10:40:12Z",
+  "duration_ms": 48210,
+  "output_sha256": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+  "runner": {
+    "tool": "podio",
+    "version": "0.1.0"
+  }
+}

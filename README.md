@@ -4,6 +4,18 @@ The conductor's podium, with the whole orchestra in view.
 
 podio runs a team of coding agents under human governance: a central orchestrator, domain agents and short-lived stewards that work in parallel, while a status page puts in front of you only the decisions that are yours to make. It is part of the [urzua](https://github.com/urzuahq/urzua) ecosystem and uses [garita](https://github.com/urzuahq/garita) for risk classes.
 
-Work in progress. The contracts land first: the task settlement result, the receipt format and its verification, and the `.orch/config.yml` schema. Then the engine.
+Work in progress. The contracts land first, then the engine.
+
+## Contracts
+
+Each is a written spec and a JSON Schema, versioned from the start. All are drafts.
+
+| Contract | What it is | Spec | Schema |
+|---|---|---|---|
+| Settlement | The one structured result a task agent ends with: `done`, `partial` or `could_not` | [spec/settlement.md](spec/settlement.md) | [settlement.v1](schema/settlement.v1.schema.json) |
+| Receipt | Proof that a command ran against an exact git tree, verifiable in one step and optionally signed | [spec/receipt.md](spec/receipt.md) | [receipt.v1](schema/receipt.v1.schema.json) |
+| Repo config | `.orch/config.yml`: what the status page may do in a repo | [spec/repo-config.md](spec/repo-config.md) | [repo-config.v1](schema/repo-config.v1.schema.json) |
+
+`scripts/receipts.py` is the reference for receipt ids and signatures. `python3 scripts/validate.py` checks every example in `examples/` (valid ones must pass, invalid ones must fail); CI runs it on each pull request.
 
 MIT licensed.

@@ -1,0 +1,52 @@
+"""Check every example against its schema: examples/<contract>/valid/* must pass, invalid/* must fail.
+
+Receipts must also pass (valid) or may fail (invalid) the id and signature checks in receipts.py.
+"""
+import json
+import sys
+from pathlib import Path
+
+import yaml
+from jsonschema import Draft202012Validator, FormatChecker
+
+sys.path.insert(0, str(Path(__file__).parent))
+from receipts import problems  # noqa: E402
+
+ROOT = Path(__file__).resolve().parent.parent
+SCHEMAS = {"settlement": "settlement.v1", "receipt": "receipt.v1", "repo-config": "repo-config.v1"}
+
+
+def load(path):
+    text = path.read_text()
+    return yaml.safe_load(text) if path.suffix in (".yml", ".yaml") else json.loads(text)
+
+
+def errors(contract, doc):
+    schema = json.loads((ROOT / "schema" / f"{SCHEMAS[contract]}.schema.json").read_text())
+    Draft202012Validator.check_schema(schema)
+    out = [e.message for e in Draft202012Validator(schema, format_checker=FormatChecker()).iter_errors(doc)]
+    if contract == "receipt" and not out:
+        out += problems(doc)
+    return out
+
+
+def main():
+    failed, count = [], 0
+    for contract in SCHEMAS:
+        for kind in ("valid", "invalid"):
+            for path in sorted((ROOT / "examples" / contract / kind).glob("*")):
+                count += 1
+                errs = errors(contract, load(path))
+                rel = path.relative_to(ROOT)
+                if kind == "valid" and errs:
+                    failed.append(f"{rel} should pass: {errs}")
+                if kind == "invalid" and not errs:
+                    failed.append(f"{rel} should fail but passes")
+    for f in failed:
+        print(f, file=sys.stderr)
+    print(f"{count - len(failed)}/{count} examples behave as expected")
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == "__main__":
+    main()

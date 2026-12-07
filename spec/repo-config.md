@@ -1,0 +1,46 @@
+# Repo config v1 (`.orch/config.yml`)
+
+Status: draft. Schema: [`schema/repo-config.v1.schema.json`](../schema/repo-config.v1.schema.json).
+
+Each repo decides what the status page may do in it, in `.orch/config.yml`. The page reads the file from the repo's **default branch** at each use, never from the branch it acts on, so a pull request can't switch its own repo on. Guard the file like other repo policy: map `.orch/**` to the repo's highest risk class.
+
+```yaml
+page:
+  merge: true                        # the Merge button may merge this repo's PRs
+  apply: true                        # the Apply button may commit stored patches to working branches
+  accept:                            # the Accept button may accept decision records here
+    check: "urzua check {record}"    # optional: runs in the record's worktree before the commit
+    prepare: "urzua index --apply"   # optional: runs before the check; may change files only beside the records
+    from: [Proposed, Draft]          # optional: statuses a record may be accepted from (default [Proposed])
+    decider: {docs/rfc: Approvers}   # optional: header field for the clicker's login (default Deciders)
+    date: Accepted-on                # optional: header field for the accepted date (default Accepted)
+```
+
+Every key is optional, and a missing key means off. Unknown keys under `page` are errors.
+
+## `page.merge`
+
+`true` lets the Merge button merge pull requests in this repo, at the exact head the person saw.
+
+## `page.apply`
+
+`true` lets the Apply button commit a stored patch, byte for byte as the person reviewed it, onto a working branch, as the person who clicks. Apply never targets the default branch and never merges.
+
+**Bootstrap.** A repo whose file is missing or doesn't set `page.apply` accepts only a patch that:
+
+- touches nothing but `.orch/config.yml` and the risk-class config;
+- and, when the file already exists, changes it only by adding `page.apply: true`. The page parses the file before and after and refuses any other difference.
+
+## `page.accept`
+
+`true`, or an object, lets the Accept button accept a decision record on a working branch, as the person who clicks. It sets `Status: Accepted`, writes the date and the clicker's login, runs `prepare` and `check`, commits and pushes. Accept never targets the default branch.
+
+- `check`: a shell command. `{record}` is replaced with the record's path. A non-zero exit refuses the acceptance and shows the output.
+- `prepare`: a shell command run before `check`. It may change only files in the named records' folders. Any other change, or any new untracked file, refuses the acceptance.
+- `from`: the statuses a record may move from. It must not contain `Accepted`.
+- `decider`: the header field the clicker's login goes in. Either a field name, or a map of record folder to field name, where the longest matching folder wins and `""` matches everything. It can be renamed but never turned off: an accepted record always names who accepted it.
+- `date`: the header field for the acceptance date, in the same form as `decider`. An existing field is rewritten in place; a missing one is inserted after `Date`.
+
+Field names match `^[A-Za-z][A-Za-z0-9-]*( [A-Za-z][A-Za-z0-9-]*)?$`.
+
+When the repo keeps its records with [urzua](https://github.com/urzuahq/urzua), urzua owns the rules for who may accept a record and which fields it carries, and `check` runs `urzua check`. The Accept button is a client of those rules, not a second source of them.

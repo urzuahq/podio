@@ -1,0 +1,27 @@
+{
+  "receipt": 1,
+  "id": "sha256:50449ed71f223551ee376937f3f92567287257ed26b7ff2093b37305478b3d1e",
+  "repo": "example/app",
+  "commit": "3f1c9a0e7b2d4c6f8a1e3b5d7f9c0a2e4b6d8f10",
+  "tree": "9a8b7c6d5e4f30211203f4e5d6c7b8a9f0e1d2c3",
+  "cwd": "",
+  "command": [
+    "pnpm",
+    "test",
+    "--filter",
+    "api"
+  ],
+  "exit_code": 0,
+  "started_at": "2026-12-07T10:40:12Z",
+  "duration_ms": 48210,
+  "output_sha256": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+  "runner": {
+    "tool": "podio",
+    "version": "0.1.0",
+    "host": "outside-agent-7"
+  },
+  "signature": {
+    "key": "ed25519:ezVn0DVTixPZcgQ4GQ6JWL6Z76yb8sLoxN1IaK8c-1A",
+    "sig": "p8BgTnW9C37kwBkpDp1fNt3wNgMQDcIz_cnKPhDqStVB_r5g8fSR0wd_OFYCxwjeAlhjJr8Z3s0t69JiNm2cBA"
+  }
+}

@@ -1,0 +1,18 @@
+{
+  "settlement": 1,
+  "task": "api-17",
+  "agent": {
+    "id": "domain/api/steward-3",
+    "model": "claude-sonnet-5-5"
+  },
+  "at": "2026-12-07T10:42:00Z",
+  "outcome": "done",
+  "summary": "Rate-limit headers on /v1/tasks; tests cover the 429 path.",
+  "pr": {
+    "url": "https://github.com/example/app/pull/42",
+    "head": "3f1c9a0e7b2d4c6f8a1e3b5d7f9c0a2e4b6d8f10"
+  },
+  "receipts": [
+    "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+  ]
+}

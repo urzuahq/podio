@@ -1,0 +1,51 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/urzuahq/podio/main/schema/repo-config.v1.schema.json",
+  "title": "podio repo config v1 (.orch/config.yml)",
+  "description": "What a repo lets the status page do in it. Read from the repo's default branch only. See spec/repo-config.md.",
+  "type": "object",
+  "properties": {
+    "page": {
+      "type": "object",
+      "properties": {
+        "merge": { "type": "boolean" },
+        "apply": { "type": "boolean" },
+        "accept": {
+          "oneOf": [
+            { "type": "boolean" },
+            {
+              "type": "object",
+              "properties": {
+                "check": { "type": "string", "minLength": 1 },
+                "prepare": { "type": "string", "minLength": 1 },
+                "from": {
+                  "type": "array",
+                  "items": { "type": "string", "minLength": 1, "not": { "const": "Accepted" } },
+                  "minItems": 1,
+                  "uniqueItems": true
+                },
+                "decider": { "$ref": "#/$defs/field_or_map" },
+                "date": { "$ref": "#/$defs/field_or_map" }
+              },
+              "additionalProperties": false
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "$defs": {
+    "field": { "type": "string", "pattern": "^[A-Za-z][A-Za-z0-9-]*( [A-Za-z][A-Za-z0-9-]*)?$" },
+    "field_or_map": {
+      "oneOf": [
+        { "$ref": "#/$defs/field" },
+        {
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": { "$ref": "#/$defs/field" }
+        }
+      ]
+    }
+  }
+}

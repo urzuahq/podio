@@ -1,0 +1,11 @@
+{
+  "settlement": 1,
+  "task": "api-17",
+  "agent": {
+    "id": "domain/api/steward-3",
+    "model": "claude-sonnet-5-5"
+  },
+  "at": "2026-12-07T10:42:00Z",
+  "outcome": "blocked",
+  "reason": "x"
+}
