@@ -15,3 +15,11 @@ jobs:
           python-version: "3.12"
       - run: pip install jsonschema==4.23.0 rfc3339-validator==0.1.4 pyyaml==6.0.2 cryptography==44.0.0
       - run: python3 scripts/validate.py
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show active-toolchain || rustup toolchain install
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
