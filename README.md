@@ -1,10 +1,19 @@
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/mark-dark.svg">
+    <img src="assets/mark-light.svg" width="56" height="56" alt="podio">
+  </picture>
+</p>
+
 # podio
 
-The conductor's podium, with the whole orchestra in view.
+**Agents do the work. A person decides, on one page, with a receipt for every check.**
+
+The name is the conductor's podium, with the whole orchestra in view. Part of [urzuahq](https://urzuahq.github.io).
 
 podio runs a team of coding agents under human governance: a central orchestrator, domain agents and short-lived stewards that work in parallel, while a status page puts in front of you only the decisions that are yours to make. It is part of the [urzua](https://github.com/urzuahq/urzua) ecosystem and uses [garita](https://github.com/urzuahq/garita) for risk classes.
 
-Work in progress. The contracts land first, then the engine.
+Work in progress. The contracts are in Rust (`crates/podio-contracts`); the engine is being ported to Rust layer by layer.
 
 ## Contracts
 
