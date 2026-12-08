@@ -13,7 +13,7 @@ The name is the conductor's podium, with the whole orchestra in view. Part of [u
 
 podio runs a team of coding agents under human governance: a central orchestrator, domain agents and short-lived stewards that work in parallel, while a status page puts in front of you only the decisions that are yours to make. It is part of the [urzua](https://github.com/urzuahq/urzua) ecosystem and uses [garita](https://github.com/urzuahq/garita) for risk classes.
 
-Work in progress. The contracts land first, then the engine, written in Rust.
+Work in progress. The contracts are in Rust (`crates/podio-contracts`); the engine is being ported to Rust layer by layer.
 
 ## Contracts
 
