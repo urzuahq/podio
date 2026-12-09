@@ -69,7 +69,7 @@ fn dispatch(cmd: Cmd, ctx: &Ctx) -> Result<ExitCode> {
 
 /// The actor, checked as the running engine checks it before any command runs.
 fn actor_of(ctx: &Ctx) -> Result<Actor> {
-    let s = ctx.actor.as_str();
+    let s = ctx.actor.as_deref().unwrap_or("central");
     let ok = |name: &str, allowed: fn(char) -> bool| {
         let mut c = name.chars();
         c.next()
