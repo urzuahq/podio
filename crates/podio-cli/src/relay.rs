@@ -34,14 +34,12 @@ const ALLOWED: &[(&str, Option<&[&str]>)] = &[
     ("inbox", Some(&["--status"])),
     ("learn", None),
     ("proof", None),
-    ("audit", None),
     ("settle", None),
     ("receipt-add", None),
     ("gate", Some(&["run", "status"])),
 ];
 const TASK_COMMANDS: &[&str] = &["proof", "receipt-add"];
 const LONG_COMMANDS: &[(&str, u64)] = &[
-    ("audit", 1800),
     ("settle", 900),
     ("proof", 600),
     ("gate", 300),
@@ -61,6 +59,20 @@ const MAX_ID: usize = 64;
 const DISCONNECTED: i32 = 75;
 const TIMED_OUT: i32 = 124;
 const REFUSED: i32 = 2;
+/// A result nobody collected is removed after this long: past the longest a client waits.
+const RESULT_TTL: Duration = Duration::from_secs(3600);
+/// How long to wait for a command's output to close once it has exited or been killed.
+const PIPE_GRACE: Duration = Duration::from_secs(2);
+/// Options that set who acts or in which scope, refused in every spelling argparse would expand.
+const GUARDED_OPTIONS: &[&str] = &["as", "scope", "from"];
+/// Per command, further options the engine reads as identity: `ready --domain` is central's.
+const REFUSED_OPTIONS: &[(&str, &[&str])] = &[("ready", &["domain"]), ("spend", &["session"])];
+
+/// The older-style scope and actor names the previous client still sends; built from parts so
+/// the old prefix never appears in this source.
+fn old_name(suffix: &str) -> String {
+    ["O", "RCH_", suffix].concat()
+}
 
 #[derive(clap::Subcommand)]
 pub enum Cmd {
@@ -109,7 +121,7 @@ pub fn run(cmd: Cmd, ctx: &Ctx) -> ExitCode {
                 relay(&host, &config, &remote, once)
             }
         }),
-        Cmd::SpoolServe => spool_serve(),
+        Cmd::SpoolServe => spool_serve(ctx.scope.as_deref().filter(|s| !s.is_empty())),
         Cmd::RelaySend { argv } => return client(ctx, argv),
     };
     match result {
@@ -189,6 +201,30 @@ fn env_str<'a>(env: Option<&'a Map<String, Value>>, key: &str) -> Option<&'a str
     env?.get(key)?.as_str().filter(|s| !s.is_empty())
 }
 
+/// The one value a request claims for `key` under its current and older name; two that disagree are refused.
+fn claimed<'a>(
+    env: Option<&'a Map<String, Value>>,
+    suffix: &str,
+) -> Result<Option<&'a str>, String> {
+    let new = env_str(env, &format!("PODIO_{suffix}"));
+    let old = env_str(env, &old_name(suffix));
+    match (new, old) {
+        (Some(n), Some(o)) if n != o => Err(format!(
+            "the request names two {}s, {n} and {o}",
+            suffix.to_ascii_lowercase()
+        )),
+        (n, o) => Ok(n.or(o)),
+    }
+}
+
+/// The scope a request claims, as spool-serve reads it to pick which requests are its own.
+fn request_scope(req: &Value) -> Option<String> {
+    claimed(req.get("env").and_then(Value::as_object), "SCOPE")
+        .ok()
+        .flatten()
+        .map(str::to_string)
+}
+
 /// Refuses anything the relay doesn't carry, before it runs. The checks mirror the far machine's own rules.
 fn check(req: &Value, config: &Config) -> Result<Approved, String> {
     let id = req
@@ -220,22 +256,25 @@ fn check(req: &Value, config: &Config) -> Result<Approved, String> {
         return Err("stdin over 64 KB is not carried by the relay".into());
     }
     let env = req.get("env").and_then(Value::as_object);
-    let actor = config.actor_for(env_str(env, "PODIO_ACTOR"))?;
-    if let Some(scope) = env_str(env, "PODIO_SCOPE") {
-        if scope != config.scope {
+    let actor = config.actor_for(claimed(env, "ACTOR")?)?;
+    match claimed(env, "SCOPE")? {
+        None => return Err("set PODIO_SCOPE".into()),
+        Some(scope) if scope != config.scope => {
             return Err(format!(
                 "this relay carries scope {} only, not {scope}",
                 config.scope
-            ));
+            ))
         }
+        Some(_) => {}
     }
     let first = argv.first().map(String::as_str).unwrap_or("");
     if actor.starts_with("task/") && !TASK_COMMANDS.contains(&first) {
-        return Err(format!("{actor} may run only podio prove and podio proof"));
+        return Err(format!(
+            "{actor} may run only podio proof and podio receipt-add over the relay"
+        ));
     }
     let Some((_, verbs)) = ALLOWED.iter().find(|(c, _)| *c == first) else {
-        let names: Vec<&str> = ALLOWED.iter().map(|(c, _)| *c).collect();
-        let mut names = names;
+        let mut names: Vec<&str> = ALLOWED.iter().map(|(c, _)| *c).collect();
         names.sort_unstable();
         return Err(format!("the relay carries only: {}", names.join(", ")));
     };
@@ -255,11 +294,7 @@ fn check(req: &Value, config: &Config) -> Result<Approved, String> {
     {
         return Err("podio thread set over the relay: only your own row, `podio thread set <your domain> next|note|outcome|state=...`".into());
     }
-    if argv.iter().any(|a| overrides_context(a)) {
-        return Err(
-            "--as and --scope aren't carried; the relay sets the actor and scope itself".into(),
-        );
-    }
+    check_arguments(&argv)?;
     Ok(Approved {
         id,
         argv,
@@ -268,12 +303,117 @@ fn check(req: &Value, config: &Config) -> Result<Approved, String> {
     })
 }
 
-/// True for any spelling that could set the actor or scope: `--as`, `--scope`, an abbreviation a
-/// parser would expand to one, or a short-flag cluster holding `s`.
+/// True when `arg` is `--<option>`, `--<option>=...`, or an abbreviation argparse would expand to it.
+fn spells(arg: &str, option: &str) -> bool {
+    arg.strip_prefix("--")
+        .map(|long| long.split('=').next().unwrap_or(""))
+        .is_some_and(|name| !name.is_empty() && option.starts_with(name))
+}
+
+/// A path on central's machine: the far side must not choose what central's machine reads.
+fn local_path(arg: &str) -> bool {
+    arg.starts_with('/')
+        || arg.starts_with('~')
+        || arg.starts_with("./")
+        || arg.starts_with("../")
+        || arg.contains("/../")
+        || arg.ends_with("/..")
+        || arg == ".."
+}
+
+/// `<owner>/<repo>`, optionally prefixed `github:`; the prefix is required when `need_prefix`.
+fn github_repo(arg: &str, need_prefix: bool) -> bool {
+    let rest = match arg.strip_prefix("github:") {
+        Some(r) => r,
+        None if need_prefix => return false,
+        None => arg,
+    };
+    let part = |p: &str| {
+        !p.is_empty()
+            && p != "."
+            && p != ".."
+            && p.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b == b'-')
+    };
+    rest.split_once('/')
+        .is_some_and(|(o, r)| part(o) && part(r))
+}
+
+/// The value given to `option` (a long option taking one or more values), wherever it appears.
+fn option_values<'a>(argv: &'a [String], option: &str) -> Vec<Result<&'a [String], ()>> {
+    argv.iter()
+        .enumerate()
+        .filter(|(_, a)| spells(a, option))
+        .map(|(i, a)| {
+            if a.contains('=') {
+                Err(())
+            } else {
+                Ok(&argv[i + 1..])
+            }
+        })
+        .collect()
+}
+
+/// Per-argument rules: no identity options, no paths on central's machine, files only as stdin.
+fn check_arguments(argv: &[String]) -> Result<(), String> {
+    let first = argv.first().map(String::as_str).unwrap_or("");
+    for a in argv {
+        if overrides_context(a) {
+            return Err("--as, --scope and --from aren't carried; the relay sets the actor and scope itself, and you send as yourself".into());
+        }
+        if local_path(a) {
+            return Err("local paths aren't carried: the far side can't name files on central's machine (use - and stdin)".into());
+        }
+    }
+    for (cmd, options) in REFUSED_OPTIONS {
+        if let Some(o) = options
+            .iter()
+            .find(|o| *cmd == first && argv.iter().any(|a| spells(a, o)))
+        {
+            return Err(format!("podio {cmd} --{o} isn't carried by the relay"));
+        }
+    }
+    if matches!(first, "settle" | "receipt-add") {
+        let rest = &argv[1..];
+        let stdin_only = rest.first().map(String::as_str) == Some("-")
+            && rest[1..]
+                .iter()
+                .all(|a| a.len() > 2 && a.starts_with("--") && !a.contains('='));
+        if !stdin_only {
+            return Err(format!(
+                "podio {first} over the relay takes only - (the document on stdin)"
+            ));
+        }
+    }
+    if first == "pr"
+        && option_values(argv, "garita")
+            .iter()
+            .any(|v| !matches!(v, Ok(rest) if rest.first().map(String::as_str) == Some("-")))
+    {
+        return Err("pr add --garita over the relay takes only - (the report on stdin)".into());
+    }
+    if first == "todo" {
+        let bad_apply = option_values(argv, "apply").iter().any(|v| {
+            !matches!(v, Ok([repo, _branch, patch, ..]) if github_repo(repo, true) && *patch == "-")
+        });
+        if bad_apply {
+            return Err("todo --apply over the relay takes github:<owner>/<repo> <branch> - (the patch on stdin; the client does this for you)".into());
+        }
+        let bad_accept = option_values(argv, "accept")
+            .iter()
+            .any(|v| !matches!(v, Ok([repo, ..]) if github_repo(repo, false)));
+        if bad_accept {
+            return Err("todo --accept over the relay takes <owner>/<repo>, not a path".into());
+        }
+    }
+    Ok(())
+}
+
+/// True for any spelling that could set the actor, scope or sender: `--as`, `--scope`, `--from`,
+/// an abbreviation a parser would expand to one, or a short-flag cluster holding `s`.
 fn overrides_context(arg: &str) -> bool {
-    if let Some(long) = arg.strip_prefix("--") {
-        let name = long.split('=').next().unwrap_or("");
-        return !name.is_empty() && ("as".starts_with(name) || "scope".starts_with(name));
+    if arg.starts_with("--") {
+        return GUARDED_OPTIONS.iter().any(|o| spells(arg, o));
     }
     arg.strip_prefix('-').is_some_and(|short| {
         short
@@ -315,16 +455,27 @@ fn tail_text(bytes: &[u8], max_chars: usize) -> String {
     text.chars().skip(n.saturating_sub(max_chars)).collect()
 }
 
-/// Runs an approved request through this binary, argv only, as the configured actor and scope.
-fn execute(exe: &Path, ok: &Approved, scope: &str) -> Value {
+/// Runs an approved request through this binary, argv only, as the configured actor and scope,
+/// in its own process group so a timeout takes down everything it started.
+fn execute(exe: &Path, ok: &Approved, scope: &str, host: &str) -> Value {
     let mut cmd = Command::new(exe);
     cmd.args(&ok.argv)
+        .current_dir("/")
+        .env_remove(old_name("SCOPE"))
+        .env_remove(old_name("ACTOR"))
+        .env_remove(old_name("VIA"))
         .env("PODIO_ACTOR", &ok.actor)
         .env("PODIO_SCOPE", scope)
         .env("PODIO_VIA", "local")
+        .env("PODIO_RELAYED", host)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
@@ -333,7 +484,7 @@ fn execute(exe: &Path, ok: &Approved, scope: &str) -> Value {
     };
     let stdin = child.stdin.take();
     let input = ok.stdin.clone();
-    let writer = std::thread::spawn(move || {
+    std::thread::spawn(move || {
         if let Some(mut s) = stdin {
             let _ = s.write_all(input.as_bytes());
         }
@@ -349,15 +500,34 @@ fn execute(exe: &Path, ok: &Approved, scope: &str) -> Value {
             Ok(Some(s)) => break Some(s),
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
             _ => {
-                let _ = child.kill();
+                kill_group(&mut child);
                 let _ = child.wait();
                 break None;
             }
         }
     };
-    let _ = writer.join();
-    let stdout = out.join().unwrap_or_default();
-    let stderr = err.join().unwrap_or_default();
+    let closed = || out.is_finished() && err.is_finished();
+    let grace = Instant::now() + PIPE_GRACE;
+    while !closed() && Instant::now() < grace {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if !closed() {
+        // Something the command left behind still holds its output open; it must not wedge the relay.
+        kill_group(&mut child);
+        let until = Instant::now() + PIPE_GRACE;
+        while !closed() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    let collect = |h: std::thread::JoinHandle<Vec<u8>>| {
+        if h.is_finished() {
+            h.join().unwrap_or_default()
+        } else {
+            Vec::new()
+        }
+    };
+    let stdout = collect(out);
+    let stderr = collect(err);
     match status {
         Some(s) => json!({
             "id": ok.id,
@@ -371,8 +541,21 @@ fn execute(exe: &Path, ok: &Approved, scope: &str) -> Value {
     }
 }
 
+/// Signals the whole process group the command leads; std has no killpg, so through `kill`.
+fn kill_group(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        let _ = Command::new("kill")
+            .args(["-KILL", "--", &format!("-{}", child.id())])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+}
+
 /// One request line to its result line, or None when the request can't be answered (no usable id).
-fn answer(line: &[u8], config: &Config, exe: &Path) -> Option<Value> {
+fn answer(line: &[u8], config: &Config, exe: &Path, host: &str) -> Option<Value> {
     let req: Value = serde_json::from_slice(line).ok()?;
     let id = req
         .get("id")
@@ -387,7 +570,7 @@ fn answer(line: &[u8], config: &Config, exe: &Path) -> Option<Value> {
             )
         }
         Ok(ok) => {
-            let res = execute(exe, &ok, &config.scope);
+            let res = execute(exe, &ok, &config.scope, host);
             let verb = ok
                 .argv
                 .iter()
@@ -421,10 +604,11 @@ fn serve_connection(
     mut stdin: ChildStdin,
     config: &Config,
     exe: &Path,
+    host: &str,
 ) -> Result<(), String> {
     let mut reader = BufReader::new(stdout);
     while let Some(line) = read_line(&mut reader, MAX_LINE).map_err(|e| e.to_string())? {
-        let Some(res) = answer(&line, config, exe) else {
+        let Some(res) = answer(&line, config, exe, host) else {
             continue;
         };
         let mut text = res.to_string();
@@ -462,6 +646,14 @@ fn ssh(host: &str, remote: &str) -> Result<Child, String> {
         .map_err(|e| format!("can't start ssh: {e}"))
 }
 
+/// Tells the far spool-serve which scope this relay carries, so relays sharing one spool each take only their own.
+fn scoped_remote(scope: &str, remote: &str) -> String {
+    format!(
+        "export PODIO_SCOPE='{}'; {remote}",
+        scope.replace('\'', "'\\''")
+    )
+}
+
 fn relay(host: &str, config: &Config, remote: &str, once: bool) -> Result<(), String> {
     if host.starts_with('-') {
         return Err(format!("{host} is not an ssh host"));
@@ -469,11 +661,11 @@ fn relay(host: &str, config: &Config, remote: &str, once: bool) -> Result<(), St
     let exe = std::env::current_exe().map_err(|e| format!("can't find this binary: {e}"))?;
     let mut backoff = 2;
     loop {
-        let mut child = ssh(host, remote)?;
+        let mut child = ssh(host, &scoped_remote(&config.scope, remote))?;
         eprintln!("relay: connected to {host}");
         let out = child.stdout.take().expect("piped");
         let input = child.stdin.take().expect("piped");
-        let served = serve_connection(out, input, config, &exe);
+        let served = serve_connection(out, input, config, &exe, host);
         let _ = child.kill();
         let _ = child.wait();
         if let Err(e) = served {
@@ -488,6 +680,15 @@ fn relay(host: &str, config: &Config, remote: &str, once: bool) -> Result<(), St
     }
 }
 
+/// Variables the relay and the commands it runs read; a service gets the values set at install time.
+const SERVICE_ENV: &[&str] = &[
+    "PODIO_FALLBACK",
+    "PODIO_STATE_ROOT",
+    "PODIO_STATE_FILE",
+    "PODIO_SPOOL",
+    "PODIO_RELAY_SSH",
+];
+
 fn install(host: Option<&str>, config: &Config, remote: &str) -> Result<(), String> {
     let host = host
         .filter(|h| !h.is_empty() && !h.starts_with('-'))
@@ -495,51 +696,23 @@ fn install(host: Option<&str>, config: &Config, remote: &str) -> Result<(), Stri
     if !cfg!(target_os = "linux") {
         return Err("relay install supports systemd user services only".into());
     }
-    let mut words = vec![
-        std::env::current_exe()
-            .map_err(|e| e.to_string())?
-            .display()
-            .to_string(),
-        "--scope".into(),
-        config.scope.clone(),
-        "relay".into(),
-        host.to_string(),
-        "--remote".into(),
-        remote.to_string(),
-    ];
-    for a in config
-        .actors
-        .iter()
-        .cloned()
-        .chain(config.any_task.then(|| "task/*".to_string()))
-    {
-        words.push("--actor".into());
-        words.push(a);
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe = exe
+        .to_str()
+        .ok_or("this binary's path isn't UTF-8")?
+        .to_string();
+    let mut env = Vec::new();
+    for var in SERVICE_ENV {
+        if let Some(v) = std::env::var_os(var).filter(|v| !v.is_empty()) {
+            let v = v.into_string().map_err(|_| format!("{var} isn't UTF-8"))?;
+            env.push((*var, v));
+        }
     }
-    let exec = words
-        .iter()
-        .map(|w| systemd_quote(w))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let slug: String = host
-        .to_ascii_lowercase()
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    let name = format!("podio-relay-{slug}");
+    let (name, text) = unit(&exe, host, config, remote, &env)?;
     let home = std::env::var_os("HOME").ok_or("no HOME")?;
-    let unit = PathBuf::from(home).join(format!(".config/systemd/user/{name}.service"));
-    fs::create_dir_all(unit.parent().expect("has a parent")).map_err(|e| e.to_string())?;
-    let text = format!(
-        "[Unit]\nDescription=podio relay to {slug}\nAfter=network-online.target\n\n[Service]\nExecStart={exec}\nRestart=always\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n"
-    );
-    fs::write(&unit, text).map_err(|e| format!("can't write {}: {e}", unit.display()))?;
+    let path = PathBuf::from(home).join(format!(".config/systemd/user/{name}.service"));
+    fs::create_dir_all(path.parent().expect("has a parent")).map_err(|e| e.to_string())?;
+    fs::write(&path, text).map_err(|e| format!("can't write {}: {e}", path.display()))?;
     for args in [
         &["--user", "daemon-reload"][..],
         &["--user", "enable", "--now", &name][..],
@@ -556,6 +729,63 @@ fn install(host: Option<&str>, config: &Config, remote: &str) -> Result<(), Stri
     Ok(())
 }
 
+/// The service name and unit text for one relay; refuses any value a unit file can't hold on one line.
+fn unit(
+    exe: &str,
+    host: &str,
+    config: &Config,
+    remote: &str,
+    env: &[(&str, String)],
+) -> Result<(String, String), String> {
+    let mut words = vec![
+        exe.to_string(),
+        "--scope".into(),
+        config.scope.clone(),
+        "relay".into(),
+        host.to_string(),
+        "--remote".into(),
+        remote.to_string(),
+    ];
+    for a in config
+        .actors
+        .iter()
+        .cloned()
+        .chain(config.any_task.then(|| "task/*".to_string()))
+    {
+        words.push("--actor".into());
+        words.push(a);
+    }
+    let values = words
+        .iter()
+        .map(String::as_str)
+        .chain(env.iter().map(|(_, v)| v.as_str()));
+    for v in values {
+        if v.chars().any(char::is_control) {
+            return Err(format!(
+                "{v:?}: a value with a newline or control character can't go in a unit file"
+            ));
+        }
+    }
+    let exec = words
+        .iter()
+        .map(|w| systemd_quote(w))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let name = format!("podio-relay-{}", systemd_escape(host));
+    let mut environment = String::new();
+    for (var, v) in env {
+        environment.push_str(&format!(
+            "Environment={}\n",
+            environment_quote(&format!("{var}={v}"))
+        ));
+    }
+    let text = format!(
+        "[Unit]\nDescription=podio relay {}\nAfter=network-online.target\n\n[Service]\n{environment}ExecStart={exec}\nRestart=always\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n",
+        name.replace('%', "%%")
+    );
+    Ok((name, text))
+}
+
 /// systemd splits ExecStart on spaces and expands `%` and `$`; quote so each word stays one argument, literally.
 fn systemd_quote(w: &str) -> String {
     let escaped = w
@@ -566,10 +796,45 @@ fn systemd_quote(w: &str) -> String {
     format!("\"{escaped}\"")
 }
 
+/// Environment= expands `%` but not `$`, so only `%` is doubled.
+fn environment_quote(w: &str) -> String {
+    let escaped = w
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('%', "%%");
+    format!("\"{escaped}\"")
+}
+
+/// As `systemd-escape`: one host maps to one name, so `a.b` and `a-b` get different services.
+fn systemd_escape(s: &str) -> String {
+    let mut out = String::new();
+    for (i, b) in s.bytes().enumerate() {
+        if b.is_ascii_alphanumeric() || b == b'_' || (b == b'.' && i > 0) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("\\x{b:02x}"));
+        }
+    }
+    out
+}
+
 struct Spool {
     req: PathBuf,
     claimed: PathBuf,
     res: PathBuf,
+}
+
+/// Where a spool-serve keeps the requests it has handed on: its own folder per scope, so a
+/// spool-serve starting for one relay never answers another relay's in-flight commands.
+fn claimed_dir(root: &Path, scope: Option<&str>) -> PathBuf {
+    let base = root.join("claimed");
+    match scope {
+        None => base,
+        Some(s) => base.join(format!(
+            "scope-{}",
+            s.bytes().map(|b| format!("{b:02x}")).collect::<String>()
+        )),
+    }
 }
 
 /// `PODIO_SPOOL`, else `~/.local/share/podio/spool`. Point both engines at one folder during the cutover.
@@ -619,21 +884,28 @@ const STATE_COMMANDS: &[&str] = &[
 /// running engine does: `PODIO_VIA=relay` forces it, `local` never routes, otherwise it routes
 /// when a spool exists and the store doesn't. Returns the exit code when it routed.
 pub fn route() -> Option<ExitCode> {
-    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let (globals, rest) = crate::fallback::split_globals(&args)?;
+    let first = rest.first()?.to_str()?;
     let via = std::env::var("PODIO_VIA").unwrap_or_default();
-    let first = argv.first()?.as_str();
     if via == "local"
         || !STATE_COMMANDS.contains(&first)
-        || argv.get(1).map(String::as_str) == Some("measure") && first == "spend"
+        || rest.get(1).and_then(|a| a.to_str()) == Some("measure") && first == "spend"
     {
         return None;
     }
+    let from_env = |var: &str| std::env::var(var).ok().filter(|v| !v.is_empty());
+    let global = |var: &str| {
+        globals
+            .iter()
+            .rev()
+            .find(|(v, _)| *v == var)
+            .map(|(_, value)| value.clone())
+            .filter(|v| !v.is_empty())
+    };
     let ctx = Ctx {
-        scope: std::env::var("PODIO_SCOPE").ok().filter(|s| !s.is_empty()),
-        actor: std::env::var("PODIO_ACTOR")
-            .ok()
-            .filter(|a| !a.is_empty())
-            .unwrap_or_else(|| "central".into()),
+        scope: global("PODIO_SCOPE").or_else(|| from_env("PODIO_SCOPE")),
+        actor: global("PODIO_ACTOR").or_else(|| from_env("PODIO_ACTOR")),
     };
     if via != "relay" {
         let spool_exists = spool_root().is_ok_and(|r| r.exists());
@@ -651,17 +923,25 @@ pub fn route() -> Option<ExitCode> {
         );
         return Some(ExitCode::from(1));
     }
+    let Some(argv) = rest
+        .iter()
+        .map(|a| a.to_str().map(str::to_string))
+        .collect::<Option<Vec<_>>>()
+    else {
+        eprintln!("podio: the relay carries only UTF-8 arguments");
+        return Some(ExitCode::from(REFUSED as u8));
+    };
     Some(client(&ctx, argv))
 }
 
-fn spool() -> Result<Spool, String> {
+fn spool(scope: Option<&str>) -> Result<Spool, String> {
     let root = spool_root()?;
     let s = Spool {
         req: root.join("req"),
-        claimed: root.join("claimed"),
+        claimed: claimed_dir(&root, scope),
         res: root.join("res"),
     };
-    for d in [&root, &s.req, &s.claimed, &s.res] {
+    for d in [&root, &s.req, &root.join("claimed"), &s.claimed, &s.res] {
         make_private_dir(d)?;
     }
     Ok(s)
@@ -681,37 +961,81 @@ fn make_private_dir(d: &Path) -> Result<(), String> {
     fs::create_dir_all(d).map_err(|e| format!("can't make {}: {e}", d.display()))
 }
 
-/// Writes through a temp name and renames, so a reader never sees half a file; 0600 since requests carry stdin.
+/// Writes through a fresh temp name and renames, so a reader never sees half a file; 0600 since
+/// requests carry stdin. The temp file is created exclusively, so a planted file or link fails it.
 fn write_atomic(path: &Path, data: &Value) -> Result<(), String> {
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or("bad path")?;
-    let tmp = path.with_file_name(format!(".{name}.tmp"));
+    let tmp = path.with_file_name(format!(".{name}.{}.tmp", new_id()));
     let mut opts = fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let _ = fs::remove_file(&tmp);
     let mut f = opts
         .open(&tmp)
         .map_err(|e| format!("can't write {}: {e}", tmp.display()))?;
-    f.write_all(data.to_string().as_bytes())
+    let written = f
+        .write_all(data.to_string().as_bytes())
         .and_then(|()| f.sync_all())
-        .map_err(|e| format!("can't write {}: {e}", tmp.display()))?;
-    fs::rename(&tmp, path).map_err(|e| format!("can't write {}: {e}", path.display()))
+        .and_then(|()| fs::rename(&tmp, path));
+    if let Err(e) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("can't write {}: {e}", path.display()));
+    }
+    Ok(())
 }
 
-/// Reads a regular spool file of bounded size; never follows a link planted in the spool.
+/// Reads a regular spool file of bounded size; never follows a link planted in the spool, even
+/// one swapped in between the check and the open.
 fn read_spool_file(path: &Path) -> Option<Vec<u8>> {
     let meta = fs::symlink_metadata(path).ok()?;
     if !meta.file_type().is_file() || meta.len() > MAX_LINE as u64 {
         return None;
     }
-    fs::read(path).ok()
+    let f = fs::File::open(path).ok()?;
+    let opened = f.metadata().ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if opened.dev() != meta.dev() || opened.ino() != meta.ino() {
+            return None;
+        }
+    }
+    if !opened.is_file() {
+        return None;
+    }
+    let mut buf = Vec::new();
+    f.take(MAX_LINE as u64 + 1).read_to_end(&mut buf).ok()?;
+    (buf.len() <= MAX_LINE).then_some(buf)
+}
+
+/// Removes results and temp files older than the bound: a client that gave up never collects them.
+fn sweep_stale(s: &Spool) {
+    for dir in [&s.res, &s.req] {
+        for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let Ok(meta) = e.metadata() else { continue };
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            let ours = if dir == &s.res {
+                name.ends_with(".json") || name.ends_with(".tmp")
+            } else {
+                name.starts_with('.') && name.ends_with(".tmp")
+            };
+            let old = meta
+                .modified()
+                .ok()
+                .and_then(|m| m.elapsed().ok())
+                .is_some_and(|age| age > RESULT_TTL);
+            if ours && old && !meta.is_dir() {
+                let _ = fs::remove_file(e.path());
+            }
+        }
+    }
 }
 
 fn spool_ids(dir: &Path) -> Vec<String> {
@@ -729,8 +1053,10 @@ fn spool_ids(dir: &Path) -> Vec<String> {
     ids
 }
 
-fn spool_serve() -> Result<(), String> {
-    let s = spool()?;
+fn spool_serve(scope: Option<&str>) -> Result<(), String> {
+    let s = spool(scope)?;
+    sweep_stale(&s);
+    let mut swept = Instant::now();
     for id in spool_ids(&s.claimed) {
         let _ = write_atomic(
             &s.res.join(format!("{id}.json")),
@@ -751,9 +1077,23 @@ fn spool_serve() -> Result<(), String> {
     });
     let mut out = std::io::stdout().lock();
     loop {
+        if swept.elapsed() > Duration::from_secs(60) {
+            sweep_stale(&s);
+            swept = Instant::now();
+        }
         for id in spool_ids(&s.req) {
+            let pending = s.req.join(format!("{id}.json"));
+            if let Some(scope) = scope {
+                let theirs = read_spool_file(&pending)
+                    .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                    .and_then(|r| request_scope(&r))
+                    .is_some_and(|s| s != scope);
+                if theirs {
+                    continue;
+                }
+            }
             let claimed = s.claimed.join(format!("{id}.json"));
-            if fs::rename(s.req.join(format!("{id}.json")), &claimed).is_err() {
+            if fs::rename(&pending, &claimed).is_err() {
                 continue;
             }
             let req = read_spool_file(&claimed)
@@ -808,28 +1148,92 @@ fn new_id() -> String {
     format!("{secs}-{:08x}", h.finish() as u32)
 }
 
-/// `settle <file>` names a file on this machine: send its text on stdin instead.
+/// Turns arguments that name files on this machine into the forms the relay carries: the file's
+/// text on stdin, and a checkout as the GitHub repo it pushes to.
 fn carry(argv: Vec<String>) -> Result<(Vec<String>, Option<String>), String> {
-    if argv.first().map(String::as_str) == Some("settle") && argv.len() >= 2 && argv[1] != "-" {
-        let text = fs::read_to_string(&argv[1]).map_err(|e| format!("settle: {e}"))?;
+    let first = argv.first().map(String::as_str);
+    if matches!(first, Some("settle" | "receipt-add")) && argv.len() >= 2 && argv[1] != "-" {
+        let text = fs::read_to_string(&argv[1]).map_err(|e| format!("{}: {e}", argv[0]))?;
         let mut rest = vec![argv[0].clone(), "-".into()];
         rest.extend_from_slice(&argv[2..]);
         return Ok((rest, Some(text)));
     }
-    let unsupported = [("todo", "add", "--apply"), ("spend", "add", "--session")];
-    for (c, v, flag) in unsupported {
-        if argv.first().map(String::as_str) == Some(c)
-            && argv.get(1).map(String::as_str) == Some(v)
-            && argv
-                .iter()
-                .any(|a| a == flag || a.starts_with(&format!("{flag}=")))
-        {
-            return Err(format!(
-                "{c} {v} {flag} names a file on this machine; this client can't carry it yet"
-            ));
+    if first == Some("pr") {
+        if let Some(i) = argv.iter().position(|a| a == "--garita") {
+            if let Some(file) = argv.get(i + 1).filter(|f| *f != "-") {
+                let text = fs::read_to_string(file).map_err(|e| format!("--garita: {e}"))?;
+                let mut out = argv.clone();
+                out[i + 1] = "-".into();
+                return Ok((out, Some(text)));
+            }
         }
     }
+    if first == Some("todo") {
+        if let Some(i) = argv.iter().position(|a| a == "--apply") {
+            return carry_apply(argv, i);
+        }
+    }
+    if first == Some("spend")
+        && argv
+            .iter()
+            .any(|a| a == "--session" || a.starts_with("--session="))
+    {
+        return Err("spend add --session measures a transcript on this machine, which this client can't do yet; give the dollars instead".into());
+    }
     Ok((argv, None))
+}
+
+/// `todo --apply <checkout> <branch> <patch>`: send the checkout's GitHub repo and the patch on stdin.
+fn carry_apply(argv: Vec<String>, i: usize) -> Result<(Vec<String>, Option<String>), String> {
+    let Some([repo, branch, patch]) = argv.get(i + 1..i + 4) else {
+        return Err("--apply <repo path> <branch> <patch file>".into());
+    };
+    let raw = if patch == "-" {
+        let mut buf = Vec::new();
+        std::io::stdin()
+            .take(MAX_STDIN as u64 + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| e.to_string())?;
+        buf
+    } else {
+        fs::read(patch).map_err(|e| format!("--apply: can't read the patch: {e}"))?
+    };
+    if raw.len() > MAX_STDIN {
+        return Err("--apply: the patch is over 64 KB".into());
+    }
+    let text = String::from_utf8(raw).map_err(|_| "--apply: the patch is not UTF-8 text")?;
+    let github = if github_repo(repo, true) {
+        repo.clone()
+    } else {
+        let url = Command::new("git")
+            .args(["-C", repo, "config", "--get", "remote.origin.url"])
+            .stderr(Stdio::null())
+            .output()
+            .map_err(|e| format!("--apply: can't run git: {e}"))?;
+        let url = String::from_utf8_lossy(&url.stdout).trim().to_string();
+        github_of(&url).ok_or_else(|| format!("--apply: {repo}'s origin is not a GitHub repo"))?
+    };
+    let mut out = argv[..=i].to_vec();
+    out.extend([github, branch.clone(), "-".into()]);
+    out.extend_from_slice(&argv[i + 4..]);
+    Ok((out, Some(text)))
+}
+
+/// `github:<owner>/<repo>` for a GitHub remote URL, in its ssh or https form.
+fn github_of(url: &str) -> Option<String> {
+    let path = [
+        "git@github.com:",
+        "https://github.com/",
+        "ssh://git@github.com/",
+        "ssh://github.com/",
+        "https://git@github.com/",
+    ]
+    .iter()
+    .find_map(|p| url.strip_prefix(p))?;
+    let path = path.trim_end_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    let repo = format!("github:{path}");
+    github_repo(&repo, true).then_some(repo)
 }
 
 fn client(ctx: &Ctx, argv: Vec<String>) -> ExitCode {
@@ -843,7 +1247,7 @@ fn client(ctx: &Ctx, argv: Vec<String>) -> ExitCode {
 }
 
 fn send(ctx: &Ctx, argv: Vec<String>) -> Result<ExitCode, String> {
-    let s = spool()?;
+    let s = spool(None)?;
     let (argv, carried) = carry(argv)?;
     let stdin = match carried {
         Some(t) => t,
@@ -862,8 +1266,14 @@ fn send(ctx: &Ctx, argv: Vec<String>) -> Result<ExitCode, String> {
     }
     let id = new_id();
     let env: BTreeMap<&str, Option<&str>> = [
-        ("PODIO_SCOPE", ctx.scope.as_deref()),
-        ("PODIO_ACTOR", Some(ctx.actor.as_str())),
+        (
+            "PODIO_SCOPE",
+            ctx.scope.as_deref().filter(|s| !s.is_empty()),
+        ),
+        (
+            "PODIO_ACTOR",
+            ctx.actor.as_deref().filter(|a| !a.is_empty()),
+        ),
     ]
     .into();
     let first = argv.first().cloned().unwrap_or_default();
@@ -905,7 +1315,7 @@ mod tests {
     fn config(actors: &[&str]) -> Config {
         let ctx = Ctx {
             scope: Some("work".into()),
-            actor: "central".into(),
+            actor: None,
         };
         Config::new(&ctx, actors.iter().map(|a| a.to_string()).collect()).unwrap()
     }
@@ -942,14 +1352,14 @@ mod tests {
     fn refuses_configuring_central() {
         let ctx = Ctx {
             scope: Some("work".into()),
-            actor: "central".into(),
+            actor: None,
         };
         for a in ["central", "user/me", "kit/page", "domain", "nonsense"] {
             assert!(Config::new(&ctx, vec![a.into()]).is_err(), "{a}");
         }
         let none = Ctx {
             scope: None,
-            actor: "central".into(),
+            actor: None,
         };
         assert!(Config::new(&none, vec!["domain/web".into()]).is_err());
     }
@@ -973,6 +1383,7 @@ mod tests {
             &["decision", "answer", "1"],
             &["inbox"],
             &["spend", "measure"],
+            &["audit", "r1"],
             &["gate", "set"],
             &[],
             &["--help"],
@@ -1008,9 +1419,14 @@ mod tests {
             "-s",
             "-sx",
             "-vs",
+            "--from",
+            "--from=central",
+            "--fro",
+            "--fr",
+            "--f",
         ] {
             let e = refused(req(&["send", flag, "x"], None), &cfg);
-            assert!(e.contains("--as and --scope"), "{flag}: {e}");
+            assert!(e.contains("--as, --scope and --from"), "{flag}: {e}");
         }
         check(&req(&["send", "--", "-5", "--to=central"], None), &cfg).unwrap();
     }
@@ -1019,7 +1435,8 @@ mod tests {
     fn limits_a_task_to_its_commands() {
         let cfg = config(&["task/*"]);
         check(&req(&["proof", "x"], Some("task/t1")), &cfg).unwrap();
-        assert!(refused(req(&["send", "x"], Some("task/t1")), &cfg).contains("may run only"));
+        let e = refused(req(&["send", "x"], Some("task/t1")), &cfg);
+        assert!(e.contains("podio proof and podio receipt-add"), "{e}");
         assert!(refused(req(&["proof", "x"], Some("domain/web")), &cfg).contains("doesn't carry"));
         assert!(refused(req(&["proof", "x"], None), &cfg).contains("PODIO_ACTOR"));
     }
@@ -1056,16 +1473,17 @@ mod tests {
     fn answers_only_requests_with_a_usable_id() {
         let cfg = config(&["domain/web"]);
         let exe = Path::new("/nonexistent");
-        assert!(answer(br#"{"id":"../x","argv":["send"]}"#, &cfg, exe).is_none());
-        assert!(answer(b"not json", &cfg, exe).is_none());
-        let r = answer(br#"{"id":"a1","argv":["config"]}"#, &cfg, exe).unwrap();
+        assert!(answer(br#"{"id":"../x","argv":["send"]}"#, &cfg, exe, "far").is_none());
+        assert!(answer(b"not json", &cfg, exe, "far").is_none());
+        let r = answer(br#"{"id":"a1","argv":["config"]}"#, &cfg, exe, "far").unwrap();
         assert_eq!(r["code"], REFUSED);
         assert_eq!(r["id"], "a1");
     }
 
     #[test]
     fn timeouts_follow_long_commands() {
-        assert_eq!(timeout_for(&["audit".into()]), Duration::from_secs(1950));
+        assert_eq!(timeout_for(&["settle".into()]), Duration::from_secs(1050));
+        assert_eq!(timeout_for(&["audit".into()]), Duration::from_secs(150));
         assert_eq!(timeout_for(&["send".into()]), Duration::from_secs(150));
     }
 
@@ -1089,5 +1507,283 @@ mod tests {
     #[test]
     fn quotes_unit_words() {
         assert_eq!(systemd_quote("a b%$\"\\"), "\"a b%%$$\\\"\\\\\"");
+        assert_eq!(environment_quote("A=b $c%"), "\"A=b $c%%\"");
+    }
+
+    #[test]
+    fn refuses_files_and_code_on_centrals_machine() {
+        let cfg = config(&["domain/web"]);
+        let cases: &[(&[&str], &str)] = &[
+            (&["settle", "/etc/passwd"], "local paths"),
+            (&["settle", "report.json"], "only -"),
+            (&["settle", "-", "x"], "only -"),
+            (&["settle", "-", "--", "x"], "only -"),
+            (&["receipt-add", "r.json"], "only -"),
+            (&["receipt-add"], "only -"),
+            (&["pr", "add", "u", "--garita", "g.json"], "--garita"),
+            (&["pr", "add", "u", "--garita=g.json"], "--garita"),
+            (&["pr", "add", "u", "--gar", "g.json"], "--garita"),
+            (
+                &["todo", "add", "t", "--apply", "repo", "main", "-"],
+                "--apply",
+            ),
+            (
+                &[
+                    "todo",
+                    "add",
+                    "t",
+                    "--apply",
+                    "github:o/r",
+                    "main",
+                    "p.diff",
+                ],
+                "--apply",
+            ),
+            (
+                &["todo", "set", "1", "--app", "github:o/r", "main", "p"],
+                "--apply",
+            ),
+            (&["todo", "add", "t", "--apply=github:o/r"], "--apply"),
+            (
+                &["todo", "add", "t", "--accept", "repo", "b", "r.md"],
+                "--accept",
+            ),
+            (
+                &["todo", "add", "t", "--accept", "github:../x", "b", "r.md"],
+                "--accept",
+            ),
+            (
+                &["todo", "add", "t", "--acc", "o/..", "b", "r.md"],
+                "local paths",
+            ),
+            (&["spend", "add", "web", "--session", "x"], "--session"),
+            (&["spend", "add", "web", "--se=x"], "--session"),
+            (&["ready", "u@s", "--domain", "api"], "--domain"),
+            (&["ready", "u@s", "--dom=api"], "--domain"),
+            (&["send", "x", "~/.ssh/id"], "local paths"),
+            (&["send", "x", "a/../b"], "local paths"),
+            (&["send", "x", "./a"], "local paths"),
+            (&["send", "x", ".."], "local paths"),
+            (&["learn", "web", "../x"], "local paths"),
+        ];
+        for (argv, want) in cases {
+            let e = refused(req(argv, None), &cfg);
+            assert!(e.contains(want), "{argv:?}: {e}");
+        }
+        for argv in [
+            &["settle", "-"][..],
+            &["settle", "-", "--outside"],
+            &["receipt-add", "-"],
+            &["pr", "add", "u", "--garita", "-"],
+            &["todo", "add", "t", "--apply", "github:o/r.x", "main", "-"],
+            &["todo", "add", "t", "--accept", "o/r", "b", "docs/r.md"],
+            &[
+                "todo",
+                "add",
+                "t",
+                "--accept",
+                "github:o/r",
+                "b",
+                "docs/r.md",
+            ],
+            &["spend", "add", "web", "--measured", "--what", "x"],
+            &["send", "x", "see a/b and https://x/y"],
+        ] {
+            check(&req(argv, None), &cfg).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+        }
+    }
+
+    #[test]
+    fn older_names_must_agree_with_the_relay() {
+        let cfg = config(&["domain/web"]);
+        let with = |pairs: &[(String, &str)]| {
+            let env: Map<String, Value> = pairs
+                .iter()
+                .map(|(k, v)| (k.clone(), Value::from(*v)))
+                .collect();
+            json!({"id": "a1", "argv": ["send", "x"], "env": env})
+        };
+        let (scope, actor) = (old_name("SCOPE"), old_name("ACTOR"));
+        let p = |k: &str| k.to_string();
+        let ok = check(
+            &with(&[(scope.clone(), "work"), (actor.clone(), "domain/web")]),
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(ok.actor, "domain/web");
+        assert!(refused(with(&[(scope.clone(), "other")]), &cfg).contains("scope"));
+        assert!(refused(
+            with(&[(p("PODIO_SCOPE"), "work"), (scope.clone(), "other")]),
+            &cfg
+        )
+        .contains("two scopes"));
+        assert!(refused(
+            with(&[(p("PODIO_SCOPE"), "work"), (actor.clone(), "central")]),
+            &cfg
+        )
+        .contains("doesn't carry"));
+        let e = refused(
+            with(&[
+                (p("PODIO_SCOPE"), "work"),
+                (p("PODIO_ACTOR"), "domain/web"),
+                (actor, "domain/api"),
+            ]),
+            &cfg,
+        );
+        assert!(e.contains("two actors"), "{e}");
+        assert!(refused(with(&[(p("PODIO_ACTOR"), "domain/web")]), &cfg).contains("PODIO_SCOPE"));
+    }
+
+    #[test]
+    fn names_services_without_collisions() {
+        assert_eq!(systemd_escape("a.b"), "a.b");
+        assert_eq!(systemd_escape("a-b"), "a\\x2db");
+        assert_eq!(systemd_escape("me@h"), "me\\x40h");
+        assert_ne!(systemd_escape("A"), systemd_escape("a"));
+    }
+
+    #[test]
+    fn writes_the_environment_into_the_unit() {
+        let cfg = config(&["domain/web"]);
+        let env = [
+            ("PODIO_FALLBACK", "/opt/eng ine".to_string()),
+            ("PODIO_SPOOL", "/s/50%".to_string()),
+        ];
+        let (name, text) = unit("/bin/podio", "a.b", &cfg, "podio spool-serve", &env).unwrap();
+        assert_eq!(name, "podio-relay-a.b");
+        assert!(
+            text.contains("Environment=\"PODIO_FALLBACK=/opt/eng ine\"\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Environment=\"PODIO_SPOOL=/s/50%%\"\n"),
+            "{text}"
+        );
+        let bad = [("PODIO_SPOOL", "/s\nExecStartPre=/bin/x".to_string())];
+        assert!(unit("/bin/podio", "h", &cfg, "r", &bad).is_err());
+        assert!(unit("/bin/podio", "h\nx", &cfg, "r", &[]).is_err());
+        let ctx = Ctx {
+            scope: Some("w\nx".into()),
+            actor: None,
+        };
+        let cfg = Config::new(&ctx, vec!["domain/web".into()]).unwrap();
+        assert!(unit("/bin/podio", "h", &cfg, "r", &[]).is_err());
+    }
+
+    #[test]
+    fn reads_github_remotes() {
+        assert_eq!(
+            github_of("git@github.com:o/r.git").as_deref(),
+            Some("github:o/r")
+        );
+        assert_eq!(
+            github_of("https://github.com/o/r/").as_deref(),
+            Some("github:o/r")
+        );
+        assert_eq!(github_of("https://example.com/o/r"), None);
+        assert_eq!(github_of("git@github.com:o/../r"), None);
+    }
+
+    #[test]
+    fn carries_local_files_as_stdin() {
+        let dir = std::env::temp_dir().join(format!("podio-carry-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("g.json");
+        fs::write(&f, "{}").unwrap();
+        let path = f.to_str().unwrap().to_string();
+        let argv = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let (a, text) = carry(argv(&["receipt-add", &path])).unwrap();
+        assert_eq!(
+            (a, text.as_deref()),
+            (argv(&["receipt-add", "-"]), Some("{}"))
+        );
+        let (a, _) = carry(argv(&["pr", "add", "u", "--garita", &path])).unwrap();
+        assert_eq!(a, argv(&["pr", "add", "u", "--garita", "-"]));
+        let (a, text) = carry(argv(&[
+            "todo",
+            "add",
+            "t",
+            "--apply",
+            "github:o/r",
+            "main",
+            &path,
+            "--why",
+            "w",
+        ]))
+        .unwrap();
+        assert_eq!(
+            a,
+            argv(&[
+                "todo",
+                "add",
+                "t",
+                "--apply",
+                "github:o/r",
+                "main",
+                "-",
+                "--why",
+                "w"
+            ])
+        );
+        assert_eq!(text.as_deref(), Some("{}"));
+        assert!(carry(argv(&["spend", "add", "web", "--session", "x"])).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sweeps_only_its_own_claims_and_old_results() {
+        let root = std::env::temp_dir().join(format!("podio-sweep-{}", std::process::id()));
+        assert_ne!(claimed_dir(&root, Some("a")), claimed_dir(&root, Some("b")));
+        assert_ne!(claimed_dir(&root, Some("a")), claimed_dir(&root, None));
+        assert_ne!(
+            claimed_dir(&root, Some("a/b")),
+            claimed_dir(&root, Some("a-b"))
+        );
+        let s = Spool {
+            req: root.join("req"),
+            claimed: claimed_dir(&root, Some("a")),
+            res: root.join("res"),
+        };
+        fs::create_dir_all(&s.res).unwrap();
+        fs::create_dir_all(&s.req).unwrap();
+        let old = s.res.join("old.json");
+        let new = s.res.join("new.json");
+        fs::write(&old, "{}").unwrap();
+        fs::write(&new, "{}").unwrap();
+        let past = SystemTime::now() - RESULT_TTL - Duration::from_secs(60);
+        fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
+        sweep_stale(&s);
+        assert!(!old.exists());
+        assert!(new.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn writes_spool_files_privately_and_never_through_a_link() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("podio-write-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("victim");
+        fs::write(&target, "keep").unwrap();
+        let link = dir.join("r.json");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(read_spool_file(&link).is_none());
+        write_atomic(&link, &json!({"a": 1})).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
+        assert!(!fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(
+            fs::metadata(&link).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

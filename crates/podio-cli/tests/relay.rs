@@ -11,7 +11,7 @@ const PODIO: &str = env!("CARGO_BIN_EXE_podio");
 /// Both ends on this machine: a far spool, central's stores and the ssh stand-in, all in one temp dir.
 struct Pair {
     dir: PathBuf,
-    relay: Child,
+    relays: Vec<Child>,
 }
 
 fn script(path: &Path, body: &str) {
@@ -30,9 +30,25 @@ impl Pair {
         );
         script(
             &dir.join("engine"),
-            "printf 'actor=%s scope=%s via=%s argv=%s\\n' \"$PODIO_ACTOR\" \"$PODIO_SCOPE\" \"$PODIO_VIA\" \"$*\"\nif [ \"$1\" = settle ]; then cat; fi\nexit 7\n",
+            &format!(
+                "printf 'actor=%s scope=%s via=%s relayed=%s argv=%s\\n' \"$PODIO_ACTOR\" \"$PODIO_SCOPE\" \"$PODIO_VIA\" \"$PODIO_RELAYED\" \"$*\"\n\
+                 if [ \"$1\" = settle ]; then cat; fi\n\
+                 if [ \"$1\" = ready ]; then sleep 300 & echo $! > '{}'; fi\n\
+                 exit 7\n",
+                dir.join("bg").display()
+            ),
         );
-        let mut args = vec!["--scope", "work", "relay", "far", "--once", "--remote"];
+        let mut pair = Pair {
+            dir,
+            relays: Vec::new(),
+        };
+        pair.add_relay("work", actors);
+        pair
+    }
+
+    fn add_relay(&mut self, scope: &str, actors: &[&str]) {
+        let dir = &self.dir;
+        let mut args = vec!["--scope", scope, "relay", "far", "--once", "--remote"];
         let remote = format!("'{PODIO}' spool-serve");
         args.push(&remote);
         for a in actors {
@@ -49,17 +65,21 @@ impl Pair {
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        Pair { dir, relay }
+        self.relays.push(relay);
     }
 
     fn send(&self, actor: &str, scope: &str, argv: &[&str], stdin: &str) -> Output {
-        let mut c = Command::new(PODIO)
-            .arg("relay-send")
+        let mut c = Command::new(PODIO);
+        c.arg("relay-send")
             .args(argv)
             .env("PODIO_SPOOL", self.dir.join("spool"))
             .env("PODIO_ACTOR", actor)
             .env("PODIO_SCOPE", scope)
-            .env_remove("PODIO_FALLBACK")
+            .env_remove("PODIO_FALLBACK");
+        if actor.is_empty() {
+            c.env_remove("PODIO_ACTOR");
+        }
+        let mut c = c
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -73,8 +93,10 @@ impl Pair {
 
 impl Drop for Pair {
     fn drop(&mut self) {
-        let _ = self.relay.kill();
-        let _ = self.relay.wait();
+        for r in &mut self.relays {
+            let _ = r.kill();
+            let _ = r.wait();
+        }
         let _ = fs::remove_dir_all(&self.dir);
     }
 }
@@ -90,7 +112,7 @@ fn runs_a_far_command_as_the_configured_actor() {
     assert_eq!(out.status.code(), Some(7), "{}", text(&out.stderr));
     assert_eq!(
         text(&out.stdout),
-        "actor=domain/web scope=work via=local argv=send hello there\n"
+        "actor=domain/web scope=work via=local relayed=far argv=send hello there\n"
     );
     let out = p.send("domain/web", "work", &["settle", "-"], "the report\n");
     assert!(text(&out.stdout).ends_with("argv=settle -\nthe report\n"));
@@ -107,8 +129,20 @@ fn refuses_before_running() {
     let cases: &[(&str, &str, &[&str], &str)] = &[
         ("central", "work", &["send", "x"], "doesn't carry"),
         ("domain/api", "work", &["send", "x"], "doesn't carry"),
-        ("domain/web", "other", &["send", "x"], "scope"),
         ("domain/web", "work", &["config", "set"], "carries only"),
+        (
+            "domain/web",
+            "work",
+            &["send", "--fro=central", "x"],
+            "--from",
+        ),
+        ("domain/web", "work", &["audit", "r1"], "carries only"),
+        (
+            "domain/web",
+            "work",
+            &["settle", "-", "/etc/x"],
+            "local paths",
+        ),
         ("domain/web", "work", &["todo", "rm", "1"], "only"),
         (
             "domain/web",
@@ -134,6 +168,13 @@ fn refuses_before_running() {
         );
         assert!(text(&out.stdout).is_empty(), "{argv:?} ran");
     }
+    let out = p.send("domain/web", "other", &["send", "x"], "");
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "another scope's request is left unclaimed"
+    );
+    assert!(text(&out.stdout).is_empty());
 }
 
 #[test]
@@ -179,7 +220,7 @@ fn a_state_command_routes_only_when_the_store_is_not_here() {
     let out = run(&["send", "hi"], None);
     assert_eq!(
         text(&out.stdout),
-        "actor=domain/web scope=work via=local argv=send hi\n",
+        "actor=domain/web scope=work via=local relayed=far argv=send hi\n",
         "no store here: routed; {}",
         text(&out.stderr)
     );
@@ -191,7 +232,7 @@ fn a_state_command_routes_only_when_the_store_is_not_here() {
     let out = run(&["send", "hi"], Some("local"));
     assert_eq!(
         text(&out.stdout),
-        "actor=domain/web scope=work via=local argv=send hi\n"
+        "actor=domain/web scope=work via=local relayed= argv=send hi\n"
     );
 
     fs::create_dir_all(far_root.join("work")).unwrap();
@@ -199,7 +240,111 @@ fn a_state_command_routes_only_when_the_store_is_not_here() {
     let out = run(&["send", "hi"], None);
     assert_eq!(
         text(&out.stdout),
-        "actor=domain/web scope=work via= argv=send hi\n",
+        "actor=domain/web scope=work via= relayed= argv=send hi\n",
         "store here: runs locally"
     );
+}
+
+#[test]
+fn a_far_host_without_an_actor_gets_the_single_configured_one() {
+    let p = Pair::start("noactor", &["domain/web"]);
+    let out = p.send("", "work", &["send", "hi"], "");
+    assert_eq!(
+        text(&out.stdout),
+        "actor=domain/web scope=work via=local relayed=far argv=send hi\n",
+        "{}",
+        text(&out.stderr)
+    );
+    let out = p.send("central", "work", &["send", "hi"], "");
+    assert_eq!(out.status.code(), Some(2));
+}
+
+#[test]
+fn a_command_that_leaves_a_child_holding_its_output_doesnt_wedge_the_relay() {
+    let p = Pair::start("wedge", &["domain/web"]);
+    let start = Instant::now();
+    let out = p.send("domain/web", "work", &["ready", "u@s"], "");
+    assert_eq!(out.status.code(), Some(7), "{}", text(&out.stderr));
+    assert!(start.elapsed() < Duration::from_secs(30));
+    let pid = fs::read_to_string(p.dir.join("bg")).unwrap();
+    let alive = Command::new("kill")
+        .args(["-0", pid.trim()])
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(!alive.success(), "the backgrounded sleep was left running");
+    let out = p.send("domain/web", "work", &["send", "next"], "");
+    assert_eq!(out.status.code(), Some(7));
+}
+
+#[test]
+fn relays_sharing_a_spool_take_only_their_own_scope() {
+    let mut p = Pair::start("shared", &["domain/web"]);
+    let other_claims = p.dir.join("spool/claimed/scope-6f74686572");
+    fs::create_dir_all(&other_claims).unwrap();
+    fs::write(other_claims.join("x1.json"), "{}").unwrap();
+    fs::write(p.dir.join("spool/claimed/y1.json"), "{}").unwrap();
+    p.add_relay("third", &["domain/web"]);
+    for _ in 0..3 {
+        for scope in ["work", "third"] {
+            let out = p.send("domain/web", scope, &["send", "hi"], "");
+            assert_eq!(
+                text(&out.stdout),
+                format!("actor=domain/web scope={scope} via=local relayed=far argv=send hi\n"),
+                "{}",
+                text(&out.stderr)
+            );
+        }
+    }
+    assert!(other_claims.join("x1.json").exists());
+    assert!(p.dir.join("spool/claimed/y1.json").exists());
+    assert!(!p.dir.join("spool/res/x1.json").exists());
+    assert!(!p.dir.join("spool/res/y1.json").exists());
+}
+
+#[test]
+fn routes_with_leading_globals_and_survives_non_utf8() {
+    use std::os::unix::ffi::OsStrExt;
+    let p = Pair::start("globals", &["domain/web"]);
+    let start = Instant::now();
+    while !p.dir.join("spool/req").exists() {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let run = |args: &[&std::ffi::OsStr]| {
+        Command::new(PODIO)
+            .args(args)
+            .env("PODIO_SPOOL", p.dir.join("spool"))
+            .env("PODIO_STATE_ROOT", p.dir.join("far-state"))
+            .env("PODIO_FALLBACK", p.dir.join("engine"))
+            .env_remove("PODIO_ACTOR")
+            .env_remove("PODIO_SCOPE")
+            .env_remove("PODIO_VIA")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let os = |s: &'static str| std::ffi::OsStr::new(s);
+    let out = run(&[
+        os("--scope"),
+        os("work"),
+        os("--as"),
+        os("domain/web"),
+        os("send"),
+        os("hi"),
+    ]);
+    assert_eq!(
+        text(&out.stdout),
+        "actor=domain/web scope=work via=local relayed=far argv=send hi\n",
+        "{}",
+        text(&out.stderr)
+    );
+    let bad = std::ffi::OsStr::from_bytes(b"\xff");
+    let out = run(&[os("-s"), os("work"), os("send"), bad]);
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out.stderr));
+    assert!(text(&out.stderr).contains("UTF-8"));
+    for args in [&[bad][..], &[os("task"), os("check"), bad]] {
+        let out = run(args);
+        assert_ne!(out.status.code(), Some(101), "{}", text(&out.stderr));
+    }
 }
