@@ -155,3 +155,29 @@ fn tx<T>(ctx: &Ctx, who: &Actor, f: impl FnOnce(&mut State) -> Result<T>) -> Res
     });
     done.map_err(|e| said.unwrap_or_else(|| e.to_string()))
 }
+
+/// A write transaction whose outside effect (a delivery) happens only once the change is known to
+/// be allowed: `decide` makes the change, `finish` completes it with the effect's outcome.
+fn tx_then<D, T>(
+    ctx: &Ctx,
+    who: &Actor,
+    decide: impl FnOnce(&mut State) -> Result<D>,
+    finish: impl FnOnce(D, &mut State) -> Result<T>,
+) -> Result<T> {
+    scope_name(ctx)?;
+    let mut store = ctx.open()?;
+    let said = std::cell::RefCell::new(None);
+    let refused = |m: String| {
+        *said.borrow_mut() = Some(m);
+        Error::Invalid {
+            field: String::new(),
+            message: String::new(),
+        }
+    };
+    let done = store.edit_then(
+        who,
+        |st| decide(st).map_err(refused),
+        |d, st| finish(d, st).map_err(refused),
+    );
+    done.map_err(|e| said.take().unwrap_or_else(|| e.to_string()))
+}

@@ -1,6 +1,7 @@
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -85,14 +86,29 @@ fn tail(s: &str, n: usize) -> String {
     chars[chars.len().saturating_sub(n)..].iter().collect()
 }
 
-/// Sends text to a thread: delivered or not, the route taken, and why not.
-pub fn deliver(thread: &Value, text: &str) -> Result<Outcome> {
+/// How a message will reach a thread, settled before anything is sent.
+pub struct Plan {
+    how: &'static str,
+    host: String,
+    id: String,
+    pub route: &'static str,
+}
+
+fn is_thread_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// The route to a thread, refusing what would not be sent safely.
+pub fn plan(thread: &Value) -> Result<Plan> {
     let (how, host) = route_for(thread)?;
     if how == "mcp" {
-        return Ok(Outcome {
-            delivered: false,
+        return Ok(Plan {
+            how,
+            host,
+            id: String::new(),
             route: "mcp",
-            error: Some(format!("no ssh route to environment {host}")),
         });
     }
     let id = display(Some(
@@ -100,9 +116,62 @@ pub fn deliver(thread: &Value, text: &str) -> Result<Outcome> {
             .get("thread_id")
             .ok_or("thread has no thread_id".to_string())?,
     ));
-    let mut cmd = if how == "local" {
+    if how == "ssh" {
+        if !is_thread_id(&id) {
+            return Err(format!(
+                "thread id {}: expected letters, digits, - and _ only",
+                super::out::repr(&id)
+            ));
+        }
+        if host.starts_with('-') {
+            return Err(format!(
+                "ssh host {}: can't start with -",
+                super::out::repr(&host)
+            ));
+        }
+    }
+    Ok(Plan {
+        how,
+        host,
+        id,
+        route: if how == "local" { "local" } else { "ssh" },
+    })
+}
+
+fn kill_group(pid: u32) {
+    // SAFETY: signals the process group this delivery created; no memory is touched.
+    unsafe {
+        libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+    }
+}
+
+fn reader(mut pipe: impl std::io::Read + Send + 'static) -> mpsc::Receiver<String> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = pipe.read_to_string(&mut s);
+        let _ = tx.send(s);
+    });
+    rx
+}
+
+/// Sends text to a thread: delivered or not, the route taken, and why not.
+pub fn deliver(plan: &Plan, text: &str) -> Result<Outcome> {
+    deliver_within(plan, text, TIMEOUT)
+}
+
+fn deliver_within(plan: &Plan, text: &str, limit: Duration) -> Result<Outcome> {
+    let (how, host, id) = (plan.how, &plan.host, &plan.id);
+    if how == "mcp" {
+        return Ok(Outcome {
+            delivered: false,
+            route: "mcp",
+            error: Some(format!("no ssh route to environment {host}")),
+        });
+    }
+    let cmd = if how == "local" {
         let mut c = Command::new(t3_bin()?);
-        c.args(["thread", "send", &id, "-"]);
+        c.args(["thread", "send", id, "-"]);
         c
     } else {
         let mut c = Command::new("ssh");
@@ -111,12 +180,21 @@ pub fn deliver(thread: &Value, text: &str) -> Result<Outcome> {
             "BatchMode=yes",
             "-o",
             "ConnectTimeout=6",
-            &host,
+            "--",
+            host,
             &format!("t3=$(command -v t3 || echo ~/.local/bin/t3); \"$t3\" thread send {id} -"),
         ]);
         c
     };
-    let route = if how == "local" { "local" } else { "ssh" };
+    run(cmd, plan.route, text, limit)
+}
+
+fn run(mut cmd: Command, route: &'static str, text: &str, limit: Duration) -> Result<Outcome> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -125,46 +203,38 @@ pub fn deliver(thread: &Value, text: &str) -> Result<Outcome> {
         .map_err(|e| format!("{}: {e}", cmd.get_program().to_string_lossy()))?;
     let mut stdin = child.stdin.take().expect("stdin is piped");
     let body = text.to_string();
-    let writer = std::thread::spawn(move || {
+    std::thread::spawn(move || {
         let _ = stdin.write_all(body.as_bytes());
     });
-    let mut stdout = child.stdout.take().expect("stdout is piped");
-    let mut stderr = child.stderr.take().expect("stderr is piped");
-    let out = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = std::io::Read::read_to_string(&mut stdout, &mut s);
-        s
-    });
-    let err = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = std::io::Read::read_to_string(&mut stderr, &mut s);
-        s
-    });
-    let start = Instant::now();
+    let out = reader(child.stdout.take().expect("stdout is piped"));
+    let err = reader(child.stderr.take().expect("stderr is piped"));
+    let deadline = Instant::now() + limit;
+    let timed_out = |child: &mut std::process::Child| {
+        kill_group(child.id());
+        let _ = child.kill();
+        let _ = child.wait();
+        Ok(Outcome {
+            delivered: false,
+            route,
+            error: Some("timed out".into()),
+        })
+    };
     let status = loop {
         match child.try_wait() {
-            Ok(Some(s)) => break Some(s),
-            Ok(None) if start.elapsed() >= TIMEOUT => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
+            Ok(Some(s)) => break s,
+            Ok(None) if Instant::now() >= deadline => return timed_out(&mut child),
             Ok(None) => std::thread::sleep(Duration::from_millis(20)),
             Err(e) => return Err(e.to_string()),
         }
     };
-    let Some(status) = status else {
-        return Ok(Outcome {
-            delivered: false,
-            route,
-            error: Some("timed out".into()),
-        });
+    // A grandchild that keeps the pipes open past the deadline counts as the delivery hanging.
+    let left = |d: Instant| d.saturating_duration_since(Instant::now());
+    let (Ok(out), Ok(err)) = (
+        out.recv_timeout(left(deadline)),
+        err.recv_timeout(left(deadline)),
+    ) else {
+        return timed_out(&mut child);
     };
-    let _ = writer.join();
-    let (out, err) = (
-        out.join().unwrap_or_default(),
-        err.join().unwrap_or_default(),
-    );
     Ok(Outcome {
         delivered: status.success(),
         route,
@@ -179,4 +249,52 @@ pub fn hint(thread: &Value, id: &Value) -> String {
         display(thread.get("env")),
         display(thread.get("thread_id")),
     )
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn script(name: &str, body: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("podio-deliver-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t3");
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[test]
+    fn a_grandchild_holding_the_pipes_times_out_the_delivery() {
+        let t3 = script("hang", "sleep 30 &\ncat >/dev/null");
+        let started = Instant::now();
+        let o = run(Command::new(&t3), "local", "hi", Duration::from_millis(500)).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(!o.delivered);
+        assert_eq!(o.error.as_deref(), Some("timed out"));
+    }
+
+    #[test]
+    fn a_clean_exit_with_no_stragglers_is_delivered() {
+        let t3 = script("ok", "cat >/dev/null");
+        let o = run(Command::new(&t3), "local", "hi", Duration::from_secs(10)).unwrap();
+        assert!(o.delivered);
+    }
+
+    #[test]
+    fn thread_ids_and_hosts_that_could_be_options_or_shell_are_refused() {
+        let thread =
+            |id: &str, env: &str| serde_json::json!({"name": "a", "thread_id": id, "env": env});
+        let hosts = std::env::temp_dir().join(format!("podio-hosts-{}.json", std::process::id()));
+        std::fs::write(
+            &hosts,
+            r#"[{"name": "m", "ssh": "-oProxyCommand=x", "env": "far"}, {"name": "n", "ssh": "box", "env": "near"}]"#,
+        )
+        .unwrap();
+        std::env::set_var("PODIO_HOSTS_FILE", &hosts);
+        assert!(plan(&thread("t-1", "far")).is_err());
+        assert!(plan(&thread("t1; rm -rf ~", "near")).is_err());
+        assert_eq!(plan(&thread("t_1-a", "near")).unwrap().route, "ssh");
+    }
 }

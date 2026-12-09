@@ -723,3 +723,67 @@ fn two_writers_share_the_file_without_losing_a_change() {
     assert_eq!(s.version().unwrap(), 2 * per);
     assert_eq!(s.events(Some("todo.add"), 0).unwrap().len() as i64, 2 * per);
 }
+
+#[test]
+fn a_domain_messages_a_central_tier_thread_by_its_roster_name() {
+    let t = Tmp::new();
+    let mut s = t.open();
+    let mut boss = example("valid", "thread.json");
+    boss["name"] = json!("boss");
+    boss["tier"] = json!("central");
+    s.put(&central(), Collection::Threads, boss).unwrap();
+    let mut other = example("valid", "thread.json");
+    other["name"] = json!("peer");
+    other["tier"] = json!("domain");
+    s.put(&central(), Collection::Threads, other).unwrap();
+
+    let mut msg = example("valid", "message.json");
+    msg["to"] = json!("boss");
+    s.put(&domain("app"), Collection::Messages, msg.clone())
+        .unwrap();
+    msg["to"] = json!("peer");
+    assert!(matches!(
+        s.put(&domain("app"), Collection::Messages, msg),
+        Err(Error::Denied { .. })
+    ));
+}
+
+#[test]
+fn edit_then_finishes_only_a_change_the_actor_may_make() {
+    let t = Tmp::new();
+    let mut s = t.open();
+    let mut msg = example("valid", "message.json");
+    msg["to"] = json!("peer");
+    let mut finished = false;
+    let err = s.edit_then(
+        &domain("app"),
+        |st| {
+            st.list_mut(Collection::Messages).push(msg.clone());
+            Ok(())
+        },
+        |(), _| {
+            finished = true;
+            Ok(())
+        },
+    );
+    assert!(matches!(err, Err(Error::Denied { .. })));
+    assert!(!finished);
+    assert!(s.list(Collection::Messages).unwrap().is_empty());
+
+    msg["to"] = json!("central");
+    s.edit_then(
+        &domain("app"),
+        |st| {
+            st.list_mut(Collection::Messages).push(msg.clone());
+            Ok(())
+        },
+        |(), st| {
+            st.list_mut(Collection::Messages)[0]["delivered"] = json!(true);
+            Ok(())
+        },
+    )
+    .unwrap();
+    let events = s.events(Some("message.add"), 0).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(s.list(Collection::Messages).unwrap()[0]["delivered"], true);
+}

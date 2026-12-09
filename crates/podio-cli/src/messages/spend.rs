@@ -89,8 +89,13 @@ pub fn run(ctx: &Ctx, who: &Actor, a: Args) -> Result<()> {
             let Some(session) = a.session else {
                 return Err("podio spend measure --session <session id or transcript path>".into());
             };
+            let table = pricing(ctx)?;
+            let table = table.as_ref().map(|(rows, version)| cost::Table {
+                rows,
+                version: version.clone(),
+            });
             let path = cost::find_transcript(&session).map_err(|e| format!("--session: {e}"))?;
-            let m = cost::measure(&path, None).map_err(|e| format!("--session: {e}"))?;
+            let m = cost::measure(&path, table.as_ref()).map_err(|e| format!("--session: {e}"))?;
             println!("{}", pretty(&m));
             Ok(())
         }
@@ -139,19 +144,22 @@ fn carried() -> Result<Value> {
 
 /// The scope's `meta.pricing` table, when it has one; read before the write so a bad transcript
 /// leaves no store behind.
-fn pricing(ctx: &Ctx) -> Option<(Vec<Value>, Value)> {
-    let st = read_only(ctx).ok()?.read().ok()?;
-    let rows = st
+fn pricing(ctx: &Ctx) -> Result<Option<(Vec<Value>, Value)>> {
+    let Some(st) = read_only(ctx).ok().and_then(|s| s.read().ok()) else {
+        return Ok(None);
+    };
+    let Some(rows) = st
         .meta
-        .get("pricing")?
-        .as_array()
-        .filter(|r| !r.is_empty())?;
-    let version = st
-        .meta
-        .get("pricing_version")
-        .cloned()
-        .unwrap_or(Value::Null);
-    Some((rows.clone(), version))
+        .get("pricing")
+        .and_then(Value::as_array)
+        .filter(|r| !r.is_empty())
+    else {
+        return Ok(None);
+    };
+    match st.meta.get("pricing_version") {
+        Some(v) if v.as_str().is_some_and(|s| !s.is_empty()) => Ok(Some((rows.clone(), v.clone()))),
+        _ => Err("meta.pricing has no meta.pricing_version to name it; central sets one before sessions are priced from it".into()),
+    }
 }
 
 /// A roster name the state docs accept in a `domain` field.
@@ -208,7 +216,7 @@ fn add(ctx: &Ctx, who: &Actor, a: Args) -> Result<()> {
             carried()?
         } else {
             let found = session.as_deref().unwrap_or_default();
-            let table = pricing(ctx);
+            let table = pricing(ctx)?;
             let table = table.as_ref().map(|(rows, version)| cost::Table {
                 rows,
                 version: version.clone(),
@@ -224,12 +232,12 @@ fn add(ctx: &Ctx, who: &Actor, a: Args) -> Result<()> {
             .map(|t| out::display(Some(t)))
             .or(session)
             .unwrap_or_default();
+        if !truthy(m.get("price_version")) {
+            return Err("--measured: the measurement names no price_version".into());
+        }
         entry.insert("amount".into(), m["dollars"].clone());
         entry.insert("measured".into(), true.into());
-        entry.insert(
-            "price_version".into(),
-            m.get("price_version").cloned().unwrap_or(Value::Null),
-        );
+        entry.insert("price_version".into(), m["price_version"].clone());
         entry.insert("session".into(), stem(&from));
         entry.insert(
             "tokens".into(),

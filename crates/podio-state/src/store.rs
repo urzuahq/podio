@@ -224,6 +224,35 @@ impl Store {
         Ok(out)
     }
 
+    /// Like `edit`, for a change that needs an outside effect (a message to deliver) which must
+    /// not happen unless the write is allowed: `decide` makes the change, which is validated and
+    /// checked as it stands; only then does `finish` run, with `decide`'s result, to complete the
+    /// records before they are written and committed once.
+    pub fn edit_then<T, U>(
+        &mut self,
+        actor: &Actor,
+        decide: impl FnOnce(&mut State) -> Result<T, Error>,
+        finish: impl FnOnce(T, &mut State) -> Result<U, Error>,
+    ) -> Result<U, Error> {
+        let mut tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        writable(&tx)?;
+        let before = read_state(&tx)?;
+        let mut after = before.clone();
+        let decided = decide(&mut after)?;
+        owner::stamp(actor, &before, &mut after)?;
+        {
+            let trial = tx.savepoint()?;
+            write(&trial, actor, &before, &after)?;
+        }
+        let out = finish(decided, &mut after)?;
+        owner::stamp(actor, &before, &mut after)?;
+        write(&tx, actor, &before, &after)?;
+        tx.commit()?;
+        Ok(out)
+    }
+
     /// Log an event that happened outside the records, as a single insert. Returns its id.
     pub fn append_event(
         &self,

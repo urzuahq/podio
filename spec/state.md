@@ -163,7 +163,7 @@ A todo is open until `done_at` or `skipped_at` is set. `checked` on a PR and `me
 
 ### messages, inbox
 
-**messages** are what a thread sent to another thread: **`id`**, **`to`** (roster name), **`kind`** (`report`, `request`, `decision-needed`, `fyi`, `ack`, `reply`), `ref`, **`sent`**, **`needs_reply`**, **`summary`** (at most 120), **`text`** (with its `FROM · KIND · REF` header), **`delivered`**, `route` (`local`, `ssh`, `mcp`), `delivered_at`, `error`, `replied_at`. A domain sends only to central. Older stores hold messages with only `summary`, no `text` or `delivered`; they read as delivered.
+**messages** are what a thread sent to another thread: **`id`**, **`to`** (roster name), **`kind`** (`report`, `request`, `decision-needed`, `fyi`, `ack`, `reply`), `ref`, **`sent`**, **`needs_reply`**, **`summary`** (at most 120), **`text`** (with its `FROM · KIND · REF` header), **`delivered`**, `route` (`local`, `ssh`, `mcp`), `delivered_at`, `error`, `replied_at`. A domain sends only to central, by `central` or the name of the central-tier thread. Older stores hold messages with only `summary`, no `text` or `delivered`; they read as delivered.
 
 **inbox** is central's: messages to central that did not wake it, and page outcomes. **`id`**, **`from`**, **`kind`**, `ref`, **`at`**, `woke`, `wake_asked`, **`summary`** (at most 160), **`text`**, `read_at`. Only central reads it; anyone may check their own unread count.
 
@@ -225,7 +225,7 @@ An actor is `central`, or `<tier>/<name>`: `domain/<name>`, `task/<name>`, `user
 
 - **Scope.** An actor acts in one scope, the store it opened (`PODIO_SCOPE`).
 - **Central** may change anything in the scope.
-- **A domain** may set only its own thread's `state`, `note`, `outcome`, `next`, `parked_until`, `waiting_on` and `finished`. A decision or todo it adds is stamped `domain` and `owner` with its name, and it may change or remove only items it owns; an item without `owner` is central's. It records only its own PRs, spend and lessons, and messages only central.
+- **A domain** may set only its own thread's `state`, `note`, `outcome`, `next`, `parked_until`, `waiting_on` and `finished`. A decision or todo it adds is stamped `domain` and `owner` with its name, and it may change or remove only items it owns; an item without `owner` is central's. It records only its own PRs, spend and lessons, and messages only central (by `central` or its thread's name).
 - **PRs.** A PR has one owning domain, `pr.domain`. `pr add` by a domain sets itself as owner. A domain may hand a PR it owns (or a new one) to the domain `pr_owners` names for the repo (or `*`); the PR then records `handed_by`. Central may set any owner.
 - **What a domain's commands also touch.** Beyond the above, a domain's commands may: raise `meta.seq` and set `idle_since` and `pull_needed_since`; append to `changes` and `inbox`; add or update deploys whose `domain` is its own; add messages to central and update them while they stay addressed to central. Messages carry no sender, so "its own messages" is checked by `to`, not by sender.
 - **The person** acts through the page as `user/<login>`, and only if the login is in `answerers`: answering a decision, Done, Not doing and notes on a todo, and the card buttons. In the store that is: updating decisions and todos (never adding or removing them), appending to `changes` and `inbox`, raising `meta.seq`, and the policy meta keys. Loosening a policy counts only from the page; which fields each button may set is the command's rule, not the store's.

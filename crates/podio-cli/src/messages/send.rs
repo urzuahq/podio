@@ -4,9 +4,9 @@ use std::process::ExitCode;
 use podio_state::{Actor, Collection, State};
 use serde_json::{json, Map, Value};
 
-use super::deliver::{deliver, hint};
+use super::deliver::{deliver, hint, plan, Outcome, Plan};
 use super::out::{display, out, truthy};
-use super::{find_mut, tx, Result};
+use super::{find_mut, tx, tx_then, Result};
 use crate::scope::Ctx;
 
 const KINDS: [&str; 6] = [
@@ -103,6 +103,41 @@ fn set(m: &mut Value, k: &str, v: Value) {
     }
 }
 
+/// What a delivery attempt did to the message it was for.
+fn record(m: &mut Value, d: &Outcome) {
+    set(m, "delivered", d.delivered.into());
+    set(m, "route", d.route.into());
+    if d.delivered {
+        set(m, "delivered_at", podio_state::now().into());
+        if let Some(o) = m.as_object_mut() {
+            o.shift_remove("error");
+        }
+    } else {
+        set(
+            m,
+            "error",
+            d.error.clone().map_or(Value::Null, Value::String),
+        );
+    }
+}
+
+/// A message to deliver once the write that logs it is known to be allowed.
+struct Pending {
+    id: Value,
+    to_name: String,
+    to: Value,
+    plan: Plan,
+    text: String,
+    needs_reply: bool,
+}
+
+type Shown = (Option<Value>, ExitCode, Option<(String, String)>);
+
+enum Decided {
+    Done(Shown),
+    Deliver(Pending),
+}
+
 pub fn run(ctx: &Ctx, who: &Actor, a: Args) -> Result<ExitCode> {
     if !KINDS.contains(&a.kind.as_str()) {
         return Err(
@@ -118,13 +153,20 @@ pub fn run(ctx: &Ctx, who: &Actor, a: Args) -> Result<ExitCode> {
     } else {
         a.message.clone()
     };
+    if std::env::var_os("PODIO_RELAYED").is_some_and(|v| !v.is_empty())
+        && a.sender
+            .as_deref()
+            .is_some_and(|s| !s.is_empty() && s != who.to_string())
+    {
+        return Err("--from isn't allowed over the relay: you send as yourself".into());
+    }
     let sender = a
         .sender
         .clone()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| who.to_string());
     let reference = a.reference.clone().map_or(Value::Null, Value::String);
-    let (shown, code, note) = tx(ctx, who, |st| {
+    let decided = |st: &mut State| -> Result<Decided> {
         let to = roster_thread(st, &a.to)?;
         if to.get("tier").and_then(Value::as_str) == Some("central") {
             let mode = st
@@ -163,12 +205,12 @@ pub fn run(ctx: &Ctx, who: &Actor, a: Args) -> Result<ExitCode> {
             }
             if quiet {
                 let last = st.meta.get("last_pull").cloned().unwrap_or(Value::Null);
-                return Ok((
+                return Ok(Decided::Done((
                     Some(json!({"id": id, "to": a.to, "inbox": true, "woke": false,
                                 "central_wake": mode, "central_last_pulled": last})),
                     ExitCode::SUCCESS,
                     None,
-                ));
+                )));
             }
         }
         let to_central = to.get("tier").and_then(Value::as_str) == Some("central");
@@ -197,28 +239,46 @@ pub fn run(ctx: &Ctx, who: &Actor, a: Args) -> Result<ExitCode> {
             let note = format!(
                 "\n[podio: message {id} logged as not delivered; run `podio delivered {id}` once sent]\n"
             );
-            return Ok((None, ExitCode::SUCCESS, Some((text, note))));
+            return Ok(Decided::Done((None, ExitCode::SUCCESS, Some((text, note)))));
         }
-        let d = deliver(&to, &text)?;
-        set(&mut m, "delivered", d.delivered.into());
-        set(&mut m, "route", d.route.into());
-        let (shown, code) = if d.delivered {
-            set(&mut m, "delivered_at", podio_state::now().into());
-            (
-                json!({"id": id, "to": a.to, "route": d.route, "needs_reply": a.needs_reply}),
-                ExitCode::SUCCESS,
-            )
-        } else {
-            let err = d.error.map_or(Value::Null, Value::String);
-            set(&mut m, "error", err.clone());
-            (
-                json!({"id": id, "to": a.to, "delivered": false, "route": d.route,
-                       "error": err, "next": hint(&to, &json!(id))}),
-                ExitCode::from(2),
-            )
-        };
+        let route = plan(&to)?;
+        set(&mut m, "delivered", false.into());
         st.list_mut(Collection::Messages).push(m);
-        Ok((Some(shown), code, None))
+        Ok(Decided::Deliver(Pending {
+            id: json!(id),
+            to_name: a.to.clone(),
+            to,
+            plan: route,
+            text,
+            needs_reply: a.needs_reply,
+        }))
+    };
+    let (shown, code, note) = tx_then(ctx, who, decided, |d, st| match d {
+        Decided::Done(shown) => Ok(shown),
+        Decided::Deliver(p) => {
+            let d = deliver(&p.plan, &p.text)?;
+            let slot = find_mut(st, Collection::Messages, &display(Some(&p.id)), "message")?;
+            record(slot, &d);
+            Ok(if d.delivered {
+                (
+                    Some(
+                        json!({"id": p.id, "to": p.to_name, "route": d.route, "needs_reply": p.needs_reply}),
+                    ),
+                    ExitCode::SUCCESS,
+                    None,
+                )
+            } else {
+                let err = d.error.map_or(Value::Null, Value::String);
+                (
+                    Some(
+                        json!({"id": p.id, "to": p.to_name, "delivered": false, "route": d.route,
+                                "error": err, "next": hint(&p.to, &p.id)}),
+                    ),
+                    ExitCode::from(2),
+                    None,
+                )
+            })
+        }
     })?;
     if let Some(v) = shown {
         out(&v);
@@ -255,7 +315,7 @@ pub fn delivered(ctx: &Ctx, who: &Actor, a: Id) -> Result<()> {
 }
 
 pub fn resend(ctx: &Ctx, who: &Actor, a: Id) -> Result<ExitCode> {
-    let (v, code) = tx(ctx, who, |st| {
+    let decide = |st: &mut State| -> Result<(Value, Value, Plan)> {
         let m = find_mut(st, Collection::Messages, &a.id, "message")?.clone();
         let flag = m.get("delivered").cloned().unwrap_or(Value::Bool(true));
         if truthy(Some(&flag)) {
@@ -269,27 +329,36 @@ pub fn resend(ctx: &Ctx, who: &Actor, a: Id) -> Result<ExitCode> {
         }
         let to_name = display(m.get("to"));
         let to = super::find(st.list(Collection::Threads), "name", &to_name, "thread")?.clone();
-        let d = deliver(&to, &display(m.get("text")))?;
+        let route = plan(&to)?;
         let slot = find_mut(st, Collection::Messages, &a.id, "message")?;
-        set(slot, "delivered", d.delivered.into());
-        set(slot, "route", d.route.into());
-        if d.delivered {
-            set(slot, "delivered_at", podio_state::now().into());
-            if let Some(o) = slot.as_object_mut() {
-                o.shift_remove("error");
-            }
-            return Ok((
+        record(
+            slot,
+            &Outcome {
+                delivered: true,
+                route: route.route,
+                error: None,
+            },
+        );
+        Ok((m, to, route))
+    };
+    let (v, code) = tx_then(ctx, who, decide, |(m, to, route), st| {
+        let d = deliver(&route, &display(m.get("text")))?;
+        let slot = find_mut(st, Collection::Messages, &a.id, "message")?;
+        *slot = m.clone();
+        record(slot, &d);
+        Ok(if d.delivered {
+            (
                 json!({"id": m["id"], "delivered": true, "route": d.route}),
                 ExitCode::SUCCESS,
-            ));
-        }
-        let err = d.error.map_or(Value::Null, Value::String);
-        set(slot, "error", err.clone());
-        Ok((
-            json!({"id": m["id"], "delivered": false, "route": d.route, "error": err,
-                   "next": hint(&to, &m["id"])}),
-            ExitCode::from(2),
-        ))
+            )
+        } else {
+            let err = d.error.map_or(Value::Null, Value::String);
+            (
+                json!({"id": m["id"], "delivered": false, "route": d.route, "error": err,
+                       "next": hint(&to, &m["id"])}),
+                ExitCode::from(2),
+            )
+        })
     })?;
     out(&v);
     Ok(code)

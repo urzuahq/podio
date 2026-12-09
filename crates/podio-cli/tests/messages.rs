@@ -290,3 +290,240 @@ fn spend_add_session_records_usage_once() {
     assert_eq!(usage.len(), 4);
     assert_eq!(usage[0]["domain"], "api");
 }
+
+fn price_table(root: &Root, version: Option<&str>) {
+    root.store()
+        .edit(&Actor::Central, |st| {
+            st.meta.insert(
+                "pricing".into(),
+                json!([{"model": "claude-sonnet-5-20261201", "from": "2026-01-01", "input": 1000.0,
+                        "output": 1000.0, "cache_read": 0.0, "cache_write_5m": 0.0, "cache_write_1h": 0.0}]),
+            );
+            if let Some(v) = version {
+                st.meta.insert("pricing_version".into(), json!(v));
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+fn transcript() -> String {
+    format!(
+        "{}/../../examples/conformance/transcript.jsonl",
+        env!("CARGO_MANIFEST_DIR")
+    )
+}
+
+#[test]
+fn measure_prices_from_the_scopes_table_and_names_its_version() {
+    let root = Root::new();
+    price_table(&root, Some("v7"));
+    let o = root.podio(&["spend", "measure", "--session", &transcript()]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let v: Value = serde_json::from_str(&stdout(&o)).unwrap();
+    assert_eq!(v["price_version"], "v7");
+    assert_eq!(
+        v["models"]["claude-sonnet-5-20261201"]["price"],
+        "claude-sonnet-5-20261201"
+    );
+    assert_eq!(v["models"]["claude-sonnet-5-20261201"]["dollars"], 1.834);
+}
+
+#[test]
+fn a_table_without_a_version_refuses_to_price() {
+    let root = Root::new();
+    roster(&root);
+    price_table(&root, None);
+    for args in [
+        vec!["spend", "measure", "--session"],
+        vec!["spend", "add", "api", "--what", "x", "--session"],
+    ] {
+        let mut args = args;
+        let t = transcript();
+        args.push(&t);
+        let o = root.podio(&args);
+        assert!(!o.status.success());
+        assert!(String::from_utf8_lossy(&o.stderr).contains("pricing_version"));
+    }
+    assert!(root.store().list(Collection::Spend).unwrap().is_empty());
+}
+
+#[test]
+fn a_carried_measurement_without_a_price_version_is_refused() {
+    let root = Root::new();
+    roster(&root);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_podio"))
+        .args(["spend", "add", "api", "--what", "x", "--measured"])
+        .env("PODIO_STATE_ROOT", &root.0)
+        .env_remove("PODIO_FALLBACK")
+        .env("PODIO_SCOPE", "demo")
+        .env("PODIO_ACTOR", "central")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(child.stdin.as_mut().unwrap(), br#"{"dollars": 1.5}"#).unwrap();
+    let o = child.wait_with_output().unwrap();
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("price_version"));
+    assert!(root.store().list(Collection::Spend).unwrap().is_empty());
+}
+
+#[cfg(unix)]
+mod delivery {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    struct Env {
+        root: Root,
+    }
+
+    impl Env {
+        fn new() -> Self {
+            let root = Root::new();
+            root.store()
+                .edit(&Actor::Central, |st| {
+                    st.list_mut(Collection::Threads).extend([
+                        json!({"name": "api", "tier": "domain", "state": "moving", "added": "2026-12-01T00:00:00+00:00", "thread_id": "t-api"}),
+                        json!({"name": "web", "tier": "domain", "state": "moving", "added": "2026-12-01T00:00:00+00:00", "thread_id": "t-web"}),
+                        json!({"name": "boss", "tier": "central", "state": "moving", "added": "2026-12-01T00:00:00+00:00", "thread_id": "t-boss"}),
+                    ]);
+                    Ok(())
+                })
+                .unwrap();
+            let bin = root.0.join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            let t3 = bin.join("t3");
+            std::fs::write(
+                &t3,
+                format!(
+                    "#!/bin/sh\necho \"$@\" >> {}/delivered.log\ncat >/dev/null\n",
+                    root.0.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&t3, std::fs::Permissions::from_mode(0o755)).unwrap();
+            Env { root }
+        }
+
+        fn run(&self, actor: &str, extra: &[(&str, &str)], args: &[&str]) -> Output {
+            let mut c = Command::new(env!("CARGO_BIN_EXE_podio"));
+            c.args(args)
+                .env("PODIO_STATE_ROOT", &self.root.0)
+                .env_remove("PODIO_FALLBACK")
+                .env_remove("PODIO_RELAYED")
+                .env("PODIO_SCOPE", "demo")
+                .env("PODIO_ACTOR", actor)
+                .env("HOME", &self.root.0)
+                .env(
+                    "PATH",
+                    format!(
+                        "{}/bin:{}",
+                        self.root.0.display(),
+                        std::env::var("PATH").unwrap()
+                    ),
+                );
+            for (k, v) in extra {
+                c.env(k, v);
+            }
+            c.output().unwrap()
+        }
+
+        fn deliveries(&self) -> usize {
+            std::fs::read_to_string(self.root.0.join("delivered.log"))
+                .map(|s| s.lines().count())
+                .unwrap_or(0)
+        }
+    }
+
+    #[test]
+    fn a_domain_sends_to_central_by_its_roster_name_and_the_name_is_kept() {
+        let e = Env::new();
+        let o = e.run(
+            "domain/api",
+            &[],
+            &["send", "boss", "hi", "--kind", "request"],
+        );
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        assert_eq!(e.deliveries(), 1);
+        let m = &e.root.store().list(Collection::Messages).unwrap()[0];
+        assert_eq!(m["to"], "boss");
+        assert_eq!(m["delivered"], true);
+        assert_eq!(
+            e.root.store().events(Some("message.add"), 0).unwrap().len(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_refused_send_delivers_nothing() {
+        let e = Env::new();
+        let o = e.run(
+            "domain/api",
+            &[],
+            &["send", "web", "hi", "--kind", "request"],
+        );
+        assert!(!o.status.success());
+        let o = e.run(
+            "user/nobody",
+            &[],
+            &["send", "boss", "hi", "--kind", "request"],
+        );
+        assert!(!o.status.success());
+        assert!(String::from_utf8_lossy(&o.stderr).contains("not in answerers"));
+        assert_eq!(e.deliveries(), 0);
+        assert!(e
+            .root
+            .store()
+            .list(Collection::Messages)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn a_domain_cannot_resend_anothers_message_and_nothing_is_delivered() {
+        let e = Env::new();
+        let o = e.run(
+            "central",
+            &[],
+            &["send", "web", "hi", "--kind", "request", "--print"],
+        );
+        assert!(o.status.success());
+        let o = e.run("domain/api", &[], &["resend", "1"]);
+        assert!(!o.status.success());
+        assert_eq!(e.deliveries(), 0);
+        let m = &e.root.store().list(Collection::Messages).unwrap()[0];
+        assert_eq!(m["delivered"], false);
+        let o = e.run("central", &[], &["resend", "1"]);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        assert_eq!(e.deliveries(), 1);
+    }
+
+    #[test]
+    fn over_the_relay_only_yourself_is_the_sender() {
+        let e = Env::new();
+        let relayed = [("PODIO_RELAYED", "host")];
+        let o = e.run(
+            "domain/api",
+            &relayed,
+            &["send", "boss", "hi", "--kind", "fyi", "--from", "central"],
+        );
+        assert!(!o.status.success());
+        assert!(String::from_utf8_lossy(&o.stderr).contains("--from isn't allowed over the relay"));
+        let o = e.run(
+            "domain/api",
+            &relayed,
+            &[
+                "send",
+                "boss",
+                "hi",
+                "--kind",
+                "fyi",
+                "--from",
+                "domain/api",
+            ],
+        );
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    }
+}
