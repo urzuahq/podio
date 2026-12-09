@@ -1,0 +1,29 @@
+---
+Stable-Id: 01M9DFDJYV49J7A92EYNMRZ5EP
+Status: Planned
+Phase: 5
+Track: rust-port
+Blocked-on: MILE-2
+Target: 2027-01-15
+---
+# 4 — Status page
+
+## What
+
+Layer 5 (ADR-2): the status page served by the Rust engine: build, serve, the scheduled pull, the waiting list, sign-in, server-pushed updates, and the page actions (Merge, Approve, Accept, Apply, answers to decisions and todos), reading GitHub as RFC-1 sets out.
+
+## Why
+
+The page is where the person decides; it depends on every layer before it. RFC-1.
+
+## Done means
+
+- The Rust page runs beside the running one on another port against the live store and shows the same cards.
+- Every page action has a test against a stubbed GitHub, including approve-once-per-head and refusal on a moved head.
+- A state change reaches a connected page within two seconds.
+
+> **Revision log**
+>
+> | Date | Change | Class |
+> |---|---|---|
+> | 2026-12-09 | Initial record. | **structural** |

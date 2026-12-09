@@ -4,6 +4,7 @@ Status: Planned
 Phase: 2
 Track: rust-port
 Blocked-on: —
+Target: 2026-12-11
 ---
 # 1 — Rust receipts: podio prove and podio verify
 
@@ -13,7 +14,7 @@ Layer 2 of the Rust port (ADR-2): `podio prove` issues a receipt v1 for a comman
 
 ## Why
 
-ADR-3 settles task work with receipts, and outside agents need a tool that issues and checks them without the Python engine. The user said go on 2026-12-09.
+ADR-3 settles task work with receipts; they are the first commands the Rust engine owns.
 
 ## Done means
 
