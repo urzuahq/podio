@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -31,11 +32,13 @@ impl Pair {
         script(
             &dir.join("engine"),
             &format!(
-                "printf 'actor=%s scope=%s via=%s relayed=%s argv=%s\\n' \"$PODIO_ACTOR\" \"$PODIO_SCOPE\" \"$PODIO_VIA\" \"$PODIO_RELAYED\" \"$*\"\n\
+                "pwd > '{cwd}'; stat -c %a . >> '{cwd}'; ls -A >> '{cwd}'\n\
+                 printf 'actor=%s scope=%s via=%s relayed=%s argv=%s\\n' \"$PODIO_ACTOR\" \"$PODIO_SCOPE\" \"$PODIO_VIA\" \"$PODIO_RELAYED\" \"$*\"\n\
                  if [ \"$1\" = settle ]; then cat; fi\n\
                  if [ \"$1\" = ready ]; then sleep 300 & echo $! > '{}'; fi\n\
                  exit 7\n",
-                dir.join("bg").display()
+                dir.join("bg").display(),
+                cwd = dir.join("cwd").display()
             ),
         );
         let mut pair = Pair {
@@ -63,6 +66,7 @@ impl Pair {
             .env("PODIO_ACTOR", "central")
             .stdin(Stdio::null())
             .stderr(Stdio::null())
+            .process_group(0)
             .spawn()
             .unwrap();
         self.relays.push(relay);
@@ -94,7 +98,8 @@ impl Pair {
 impl Drop for Pair {
     fn drop(&mut self) {
         for r in &mut self.relays {
-            let _ = r.kill();
+            // The whole group: a spool-serve left behind would make the spool again after the removal.
+            unsafe { libc::killpg(r.id() as libc::pid_t, libc::SIGKILL) };
             let _ = r.wait();
         }
         let _ = fs::remove_dir_all(&self.dir);
@@ -116,6 +121,13 @@ fn runs_a_far_command_as_the_configured_actor() {
     );
     let out = p.send("domain/web", "work", &["settle", "-"], "the report\n");
     assert!(text(&out.stdout).ends_with("argv=settle -\nthe report\n"));
+    let ran = fs::read_to_string(p.dir.join("cwd")).unwrap();
+    let mut ran = ran.lines();
+    let cwd = ran.next().unwrap();
+    assert!(cwd.contains("podio-relay-run-"), "{cwd}");
+    assert_eq!(ran.next(), Some("700"), "a private directory");
+    assert_eq!(ran.next(), None, "an empty one");
+    assert!(!Path::new(cwd).exists(), "removed after the command");
     let mode = fs::metadata(p.dir.join("spool/req"))
         .unwrap()
         .permissions()

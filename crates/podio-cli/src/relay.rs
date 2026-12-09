@@ -459,9 +459,15 @@ fn tail_text(bytes: &[u8], max_chars: usize) -> String {
 /// Runs an approved request through this binary, argv only, as the configured actor and scope,
 /// in its own process group so a timeout takes down everything it started.
 fn execute(exe: &Path, ok: &Approved, scope: &str, host: &str) -> Value {
+    let cwd = match EmptyDir::new() {
+        Ok(d) => d,
+        Err(e) => {
+            return json!({"id": ok.id, "code": 1, "stdout": "", "stderr": format!("podio: can't run on central's machine: {e}\n")})
+        }
+    };
     let mut cmd = Command::new(exe);
     cmd.args(&ok.argv)
-        .current_dir("/")
+        .current_dir(&cwd.0)
         .env_remove(old_name("SCOPE"))
         .env_remove(old_name("ACTOR"))
         .env_remove(old_name("VIA"))
@@ -539,6 +545,35 @@ fn execute(exe: &Path, ok: &Approved, scope: &str, host: &str) -> Value {
         None => {
             json!({"id": ok.id, "code": TIMED_OUT, "stdout": "", "stderr": "podio: timed out on central's machine; it may have run\n"})
         }
+    }
+}
+
+/// A fresh 0700 directory for one command to run in, so no relative argument names anything on
+/// this machine; removed when dropped.
+struct EmptyDir(PathBuf);
+
+impl EmptyDir {
+    fn new() -> Result<EmptyDir, String> {
+        let d = std::env::temp_dir().join(format!(
+            "podio-relay-run-{}-{}",
+            std::process::id(),
+            new_id()
+        ));
+        let mut b = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            b.mode(0o700);
+        }
+        // Not recursive: an existing directory or a planted link fails it.
+        b.create(&d).map_err(|e| format!("{}: {e}", d.display()))?;
+        Ok(EmptyDir(d))
+    }
+}
+
+impl Drop for EmptyDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -1194,8 +1229,8 @@ fn carry(argv: Vec<String>) -> Result<(Vec<String>, Option<String>), String> {
         if let Some(i) = argv.iter().position(|a| a == "--accept") {
             let mut out = argv.clone();
             if let Some(repo) = out.get_mut(i + 1) {
-                if github_repo(repo, false) && !repo.starts_with("github:") {
-                    *repo = format!("github:{repo}");
+                if !repo.starts_with("github:") {
+                    *repo = github_for_accept(repo)?;
                 }
             }
             return Ok((out, None));
@@ -1245,6 +1280,31 @@ fn carry_apply(argv: Vec<String>, i: usize) -> Result<(Vec<String>, Option<Strin
     out.extend([github, branch.clone(), "-".into()]);
     out.extend_from_slice(&argv[i + 4..]);
     Ok((out, Some(text)))
+}
+
+/// `--accept <repo>`: a bare `<owner>/<repo>` that isn't a path here, or a checkout's GitHub repo.
+fn github_for_accept(repo: &str) -> Result<String, String> {
+    if github_repo(repo, false) && !expand_home(repo).exists() {
+        return Ok(format!("github:{repo}"));
+    }
+    let url = Command::new("git")
+        .arg("-C")
+        .arg(expand_home(repo))
+        .args(["config", "--get", "remote.origin.url"])
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|e| format!("--accept: can't run git: {e}"))?;
+    let url = String::from_utf8_lossy(&url.stdout).trim().to_string();
+    github_of(&url).ok_or_else(|| format!("--accept: {repo}'s origin is not a GitHub repo"))
+}
+
+fn expand_home(p: &str) -> PathBuf {
+    match (p.strip_prefix('~'), std::env::var_os("HOME")) {
+        (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with('/') => {
+            PathBuf::from(format!("{}{rest}", home.to_string_lossy()))
+        }
+        _ => PathBuf::from(p),
+    }
 }
 
 /// `github:<owner>/<repo>` for a GitHub remote URL, in its ssh or https form.
@@ -1760,8 +1820,37 @@ mod tests {
         assert!(carry(argv(&["spend", "add", "web", "--session", "x"])).is_err());
         let (a, _) = carry(argv(&["todo", "add", "t", "--accept", "o/r", "b", "r.md"])).unwrap();
         assert_eq!(a[4], "github:o/r");
-        let (a, _) = carry(argv(&["todo", "add", "t", "--accept", "./x", "b", "r.md"])).unwrap();
-        assert_eq!(a[4], "./x", "a path is left for the relay to refuse");
+        let e = carry(argv(&[
+            "todo",
+            "add",
+            "t",
+            "--accept",
+            "./no-such-x",
+            "b",
+            "r.md",
+        ]))
+        .unwrap_err();
+        assert!(e.contains("not a GitHub repo"), "{e}");
+        let co = dir.join("o").join("r");
+        fs::create_dir_all(&co).unwrap();
+        let git = |args: &[&str]| {
+            assert!(Command::new("git")
+                .arg("-C")
+                .arg(&co)
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success())
+        };
+        git(&["init", "-q"]);
+        git(&["remote", "add", "origin", "git@github.com:acme/widgets.git"]);
+        let co_s = co.to_str().unwrap();
+        let (a, _) = carry(argv(&["todo", "add", "t", "--accept", co_s, "b", "r.md"])).unwrap();
+        assert_eq!(
+            a[4], "github:acme/widgets",
+            "a checkout goes as the repo it pushes to"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
