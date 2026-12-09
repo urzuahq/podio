@@ -1,0 +1,17 @@
+[package]
+name = "podio-receipts"
+description = "podio's receipts: issue one for a command run against a git tree, and verify one against a pull request head"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64.workspace = true
+ed25519-dalek.workspace = true
+podio-contracts.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
