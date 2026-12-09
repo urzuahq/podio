@@ -3,7 +3,7 @@ Stable-Id: 01M9DFDP1YQ687DAZ71MQ1HPW1
 Status: Planned
 Phase: 6
 Track: rust-port
-Blocked-on: MILE-2
+Depends-on: MILE-2
 Target: 2027-01-22
 ---
 # 5 — Thread runtime

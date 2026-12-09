@@ -3,7 +3,7 @@ Stable-Id: 01M9DFDDZF2WWDZN2TD35EFSTM
 Status: Planned
 Phase: 3
 Track: rust-port
-Blocked-on: MILE-1
+Depends-on: MILE-1
 Target: 2026-12-23
 ---
 # 2 — State store and record CLI
