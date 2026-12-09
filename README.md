@@ -15,7 +15,7 @@ podio runs a team of agents under human governance, and code is only one kind of
 
 - **an orchestrator** (central) plans across domains and is the one voice the person hears;
 - **domain agents** each own an outcome and its pull requests, and hand concrete work out as tasks;
-- **task agents** do one task each and end with a settlement backed by receipts, which podio verifies before the work counts.
+- **short-lived task agents** do one task each and end with a settlement backed by receipts, which podio verifies before the work counts.
 
 Who runs a task is configuration: a subagent on the same machine, or an agent elsewhere. Verification doesn't change with it: a task is done when its receipts check out against the pull request head, and audits re-run them. A status page puts in front of you only the decisions that are yours to make. podio is part of the [urzua](https://github.com/urzuahq/urzua) ecosystem and uses [garita](https://github.com/urzuahq/garita) for risk classes.
 
