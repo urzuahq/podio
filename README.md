@@ -27,4 +27,6 @@ Each is a written spec and a JSON Schema, versioned from the start. All are draf
 
 `scripts/receipts.py` is the reference for receipt ids and signatures. `python3 scripts/validate.py` checks every example in `examples/` (valid ones must pass, invalid ones must fail). The Rust crate `crates/podio-contracts` implements all three contracts natively and its tests pass the same examples (`cargo test`). CI runs both on each pull request.
 
+`podio prove -- <cmd>` (`crates/podio-cli`, on `crates/podio-receipts`) runs a command in a git checkout and issues a receipt for it against the exact working tree, refusing when the command changes the tree; `--key` signs it. `podio verify <receipt.json> --pr OWNER/REPO@<head sha>` checks a receipt against a pull request head in a local checkout. This is layer 2 of the port; the state store and CLI parity come next.
+
 MIT licensed.
