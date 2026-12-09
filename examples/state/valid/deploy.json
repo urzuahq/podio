@@ -1,0 +1,3 @@
+{"id": 31, "title": "Ship the login page", "domain": "app", "commits": "a1b2c3d..e4f5a6b", "rollback": "redeploy the previous tag",
+ "verify": "open /login", "state": "done", "requested": "2026-12-09T09:00:00+00:00", "tag": "v0.3.0",
+ "finished": "2026-12-09T09:20:00+00:00", "verified": true}

@@ -1,0 +1,2 @@
+{"domain": "app", "amount": 0.94, "what": "login form session", "when": "2026-12-09T10:05:00+00:00", "measured": true,
+ "price_version": "2026-11-01", "session": "session-0001", "tokens": {"in": 1200, "out": 5400, "read": 310000, "w5m": 42000, "w1h": 0}}

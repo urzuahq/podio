@@ -1,0 +1,2 @@
+{"thread": "task/app", "domain": "app", "task": "T-0007", "session": "session-0002", "msg_id": "msg-0001",
+ "ts": "2026-12-09T10:10:00+00:00", "model": "model-a", "input": 12, "output": 830, "cache_read": 61000, "cache_write_5m": 4200, "cache_write_1h": 0}

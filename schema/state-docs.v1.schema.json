@@ -1,0 +1,429 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/urzuahq/podio/schema/state-docs.v1.schema.json",
+  "title": "podio state v1: meta values and record docs",
+  "description": "One $defs entry per records collection's doc, plus meta for the meta table read as one object. See spec/state.md.",
+  "$defs": {
+    "time": {"type": "string", "format": "date-time"},
+    "optTime": {"anyOf": [{"$ref": "#/$defs/time"}, {"type": "null"}]},
+    "optString": {"type": ["string", "null"]},
+    "name": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]*$"},
+    "repo": {"type": "string", "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"},
+    "sha": {"type": "string", "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$"},
+    "prUrl": {"type": "string", "pattern": "^https://github\\.com/[^/]+/[^/]+/pull/[1-9][0-9]*$"},
+    "links": {
+      "type": "array",
+      "items": {"type": "object", "required": ["label", "url"], "properties": {"label": {"type": "string"}, "url": {"type": "string"}}}
+    },
+    "kind": {"enum": ["report", "request", "decision-needed", "fyi", "ack", "reply"]},
+    "gateEntry": {
+      "type": "object",
+      "required": ["state"],
+      "properties": {
+        "state": {"type": "string"},
+        "why": {"type": ["string", "null"]},
+        "head": {"type": "string"},
+        "mode": {"type": "string"},
+        "wait": {"type": "boolean"},
+        "skippable": {"type": "boolean"},
+        "blocks": {"type": "boolean"},
+        "by": {"type": "string"},
+        "triggered_at": {"$ref": "#/$defs/optTime"}
+      }
+    },
+    "gates": {"type": "object", "additionalProperties": {"$ref": "#/$defs/gateEntry"}},
+    "stamp": {
+      "type": "object",
+      "required": ["head"],
+      "properties": {"by": {"type": "string"}, "at": {"$ref": "#/$defs/time"}, "head": {"type": "string"}, "via": {"type": "string"}}
+    },
+
+    "meta": {
+      "type": "object",
+      "properties": {
+        "format": {"const": 1},
+        "version": {"type": "integer", "minimum": 0},
+        "scope": {"$ref": "#/$defs/name"},
+        "seq": {"type": "integer", "minimum": 0},
+        "title": {"type": "string"},
+        "timezone": {"type": "string"},
+        "headline": {"$ref": "#/$defs/optString"},
+        "answerers": {"type": "array", "items": {"type": "string"}},
+        "github_logins": {"type": "object", "additionalProperties": {"type": "string"}},
+        "merge": {"enum": ["person", "class", "auto"]},
+        "deploy": {"enum": ["ask", "auto"]},
+        "release": {"enum": ["deploy", "domain"]},
+        "guard": {"type": "array", "items": {"type": "string"}},
+        "policy_set": {"$ref": "#/$defs/time"},
+        "policy_via": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "required": ["via", "when"],
+            "properties": {"via": {"enum": ["chat", "page"]}, "by": {"type": "string"}, "when": {"$ref": "#/$defs/time"}, "decision": {"type": "integer"}}
+          }
+        },
+        "pr_owners": {"type": "object", "additionalProperties": {"$ref": "#/$defs/name"}},
+        "central_wake": {"enum": ["never", "urgent", "default"]},
+        "central_pull": {"enum": ["ask", "hourly", "hourly-until-idle"]},
+        "page_wake": {"enum": ["always", "follow"]},
+        "last_pull": {"$ref": "#/$defs/time"},
+        "idle_since": {"$ref": "#/$defs/time"},
+        "pull_needed_since": {"$ref": "#/$defs/time"},
+        "last_build": {"$ref": "#/$defs/time"},
+        "reported": {"type": "array", "items": {"type": "string"}},
+        "pricing": {"type": "array", "items": {"$ref": "#/$defs/price"}},
+        "pricing_version": {"type": "string", "minLength": 1}
+      },
+      "additionalProperties": true
+    },
+    "price": {
+      "type": "object",
+      "required": ["model", "from", "input", "output", "cache_read", "cache_write_5m", "cache_write_1h"],
+      "properties": {
+        "model": {"type": "string", "minLength": 1},
+        "from": {"type": "string", "format": "date"},
+        "input": {"type": "number", "minimum": 0},
+        "output": {"type": "number", "minimum": 0},
+        "cache_read": {"type": "number", "minimum": 0},
+        "cache_write_5m": {"type": "number", "minimum": 0},
+        "cache_write_1h": {"type": "number", "minimum": 0}
+      },
+      "additionalProperties": false
+    },
+
+    "thread": {
+      "type": "object",
+      "required": ["name", "tier", "state", "added"],
+      "properties": {
+        "name": {"type": "string", "minLength": 1},
+        "tier": {"type": "string", "description": "central, domain, deploy, host or legacy; older stores may hold other values"},
+        "thread_id": {"type": "string"},
+        "env": {"type": "string"},
+        "link": {"type": "string"},
+        "machine": {"type": "string"},
+        "repo": {"$ref": "#/$defs/repo"},
+        "outcome": {"type": "string"},
+        "state": {"enum": ["moving", "waiting", "blocked", "idle", "done"]},
+        "budget": {"type": "number", "minimum": 0},
+        "period": {"enum": ["week", "month"]},
+        "added": {"$ref": "#/$defs/time"},
+        "updated": {"$ref": "#/$defs/time"},
+        "note": {"type": "string"},
+        "next": {"type": "string", "maxLength": 200},
+        "parked_until": {"$ref": "#/$defs/time"},
+        "waiting_on": {"type": "string"},
+        "finished": {"type": "array", "items": {"type": "string"}, "maxItems": 30}
+      },
+      "additionalProperties": true
+    },
+
+    "pr": {
+      "type": "object",
+      "required": ["url", "repo", "number", "added", "class"],
+      "properties": {
+        "url": {"$ref": "#/$defs/prUrl"},
+        "repo": {"$ref": "#/$defs/repo"},
+        "number": {"type": "integer", "minimum": 1},
+        "added": {"$ref": "#/$defs/time"},
+        "domain": {"anyOf": [{"$ref": "#/$defs/name"}, {"type": "null"}]},
+        "handed_by": {"$ref": "#/$defs/name"},
+        "class": {"type": "string", "minLength": 1},
+        "user_class": {"type": "string"},
+        "needs_person": {"type": "boolean"},
+        "garita": {
+          "type": "object",
+          "properties": {
+            "source": {"type": "string"},
+            "enforced": {"type": ["boolean", "null"]},
+            "approvals": {"type": ["integer", "null"]},
+            "author_counts": {"type": ["boolean", "null"]},
+            "required": {"type": "array", "items": {"type": ["string", "null"]}}
+          }
+        },
+        "title": {"type": "string"},
+        "state": {"enum": ["draft", "running", "failing", "conflicts", "green", "merged", "closed"]},
+        "merged_at": {"$ref": "#/$defs/optTime"},
+        "checked": {"$ref": "#/$defs/time"},
+        "head": {"$ref": "#/$defs/sha"},
+        "gates": {"$ref": "#/$defs/gates"}
+      },
+      "additionalProperties": true
+    },
+
+    "decision": {
+      "type": "object",
+      "required": ["id", "title", "since"],
+      "properties": {
+        "id": {"type": "integer", "minimum": 1},
+        "title": {"type": "string"},
+        "what": {"type": "string"},
+        "why": {"type": "string"},
+        "recommendation": {"type": "string"},
+        "replies": {"type": "array", "items": {"type": "string"}},
+        "domain": {"anyOf": [{"$ref": "#/$defs/name"}, {"type": "null"}]},
+        "owner": {"$ref": "#/$defs/name"},
+        "urgent": {"type": "boolean"},
+        "since": {"$ref": "#/$defs/time"},
+        "page": {"type": "boolean"},
+        "links": {"$ref": "#/$defs/links"},
+        "edited": {"$ref": "#/$defs/time"},
+        "answered_at": {"$ref": "#/$defs/time"},
+        "answer": {"type": "string"},
+        "via": {"enum": ["chat", "page"]},
+        "by": {"type": "string"},
+        "auth": {"type": "string"},
+        "free": {"type": "boolean"},
+        "closed_at": {"$ref": "#/$defs/time"},
+        "closed": {"type": "string"},
+        "policy": {
+          "type": "object",
+          "required": ["key", "on"],
+          "properties": {"key": {"type": "string"}, "on": {"type": "object"}}
+        },
+        "applied_at": {"$ref": "#/$defs/time"},
+        "superseded": {"type": "boolean"}
+      },
+      "additionalProperties": true
+    },
+
+    "todo": {
+      "type": "object",
+      "required": ["id", "title", "since"],
+      "properties": {
+        "id": {"type": "integer", "minimum": 1},
+        "title": {"type": "string"},
+        "since": {"$ref": "#/$defs/time"},
+        "why": {"type": "string"},
+        "domain": {"anyOf": [{"$ref": "#/$defs/name"}, {"type": "null"}]},
+        "owner": {"$ref": "#/$defs/name"},
+        "size": {"type": ["string", "null"]},
+        "due": {"$ref": "#/$defs/time"},
+        "steps": {"type": "array", "items": {"type": "string"}},
+        "links": {"$ref": "#/$defs/links"},
+        "notes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["when"],
+            "properties": {"when": {"$ref": "#/$defs/time"}, "via": {"type": "string"}, "by": {"type": "string"}, "text": {"type": "string"}, "auth": {"type": "string"}}
+          }
+        },
+        "edited": {"$ref": "#/$defs/time"},
+        "done_at": {"$ref": "#/$defs/time"},
+        "done_via": {"type": ["string", "null"]},
+        "done_by": {"type": "string"},
+        "done_auth": {"type": "string"},
+        "skipped_at": {"$ref": "#/$defs/time"},
+        "skipped_via": {"type": ["string", "null"]},
+        "skipped": {"type": "string"},
+        "skipped_by": {"type": "string"},
+        "skipped_auth": {"type": "string"},
+        "merge": {
+          "type": "object",
+          "required": ["url", "head"],
+          "properties": {
+            "url": {"$ref": "#/$defs/prUrl"},
+            "head": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+            "approve_only": {"type": "boolean"},
+            "needs_approval": {"type": "boolean"},
+            "red": {"type": "array", "items": {"type": "string"}},
+            "when_green": {"type": "boolean"},
+            "pending": {"type": "array", "items": {"type": "string"}},
+            "awaiting": {"type": "object"},
+            "queued": {"$ref": "#/$defs/stamp"},
+            "auto": {"$ref": "#/$defs/stamp"},
+            "queue_ejected": {"type": "object"},
+            "auto_off": {"type": "object"}
+          }
+        },
+        "merge_check": {"type": "object"},
+        "gates": {"$ref": "#/$defs/gates"},
+        "accept": {
+          "type": "object",
+          "required": ["repo", "branch", "record", "id"],
+          "properties": {
+            "repo": {"type": "string"},
+            "branch": {"type": "string"},
+            "record": {"type": "string"},
+            "id": {"type": "string", "pattern": "^[A-Z]+-[0-9]+$"},
+            "set": {"type": "array", "items": {"type": "array", "items": {"type": "string"}, "minItems": 2, "maxItems": 2}},
+            "also": {"type": "array", "items": {"type": "array", "items": {"type": "string"}, "minItems": 3, "maxItems": 3}}
+          }
+        },
+        "accept_check": {"type": "object"},
+        "apply": {
+          "type": "object",
+          "required": ["repo", "branch", "patch", "sha256", "files"],
+          "properties": {
+            "repo": {"type": "string"},
+            "branch": {"type": "string"},
+            "patch": {"type": "string"},
+            "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+            "files": {"type": "array", "items": {"type": "string"}}
+          }
+        },
+        "apply_check": {"type": "object"}
+      },
+      "additionalProperties": true
+    },
+
+    "risk": {
+      "type": "object",
+      "required": ["id", "title", "level"],
+      "properties": {
+        "id": {"type": "integer", "minimum": 1},
+        "title": {"type": "string"},
+        "detail": {"type": ["string", "null"]},
+        "level": {"enum": ["low", "medium", "high"]},
+        "due": {"$ref": "#/$defs/time"}
+      },
+      "additionalProperties": false
+    },
+
+    "deploy": {
+      "type": "object",
+      "required": ["id", "rollback", "state", "requested"],
+      "properties": {
+        "id": {"type": "integer", "minimum": 1},
+        "title": {"$ref": "#/$defs/optString"},
+        "domain": {"$ref": "#/$defs/optString"},
+        "commits": {"$ref": "#/$defs/optString"},
+        "rollback": {"type": "string"},
+        "verify": {"$ref": "#/$defs/optString"},
+        "hand": {"type": "string"},
+        "state": {"enum": ["queued", "waiting", "deploying", "done", "failed", "rolled-back"]},
+        "requested": {"$ref": "#/$defs/time"},
+        "tag": {"type": "string"},
+        "finished": {"$ref": "#/$defs/time"},
+        "verified": {"type": "boolean"}
+      },
+      "additionalProperties": false
+    },
+
+    "message": {
+      "type": "object",
+      "required": ["id", "to", "kind", "sent", "needs_reply", "summary", "text", "delivered"],
+      "properties": {
+        "id": {"type": "integer", "minimum": 1},
+        "to": {"type": "string"},
+        "kind": {"$ref": "#/$defs/kind"},
+        "ref": {"$ref": "#/$defs/optString"},
+        "sent": {"$ref": "#/$defs/time"},
+        "needs_reply": {"type": "boolean"},
+        "summary": {"type": "string", "maxLength": 120},
+        "text": {"type": "string"},
+        "delivered": {"type": "boolean"},
+        "route": {"enum": ["local", "ssh", "mcp"]},
+        "delivered_at": {"$ref": "#/$defs/time"},
+        "error": {"$ref": "#/$defs/optString"},
+        "replied_at": {"$ref": "#/$defs/time"}
+      },
+      "additionalProperties": false
+    },
+
+    "inbox": {
+      "type": "object",
+      "required": ["id", "from", "kind", "at", "summary", "text"],
+      "properties": {
+        "id": {"type": "integer", "minimum": 1},
+        "from": {"type": "string"},
+        "kind": {"$ref": "#/$defs/kind"},
+        "ref": {"$ref": "#/$defs/optString"},
+        "at": {"$ref": "#/$defs/time"},
+        "woke": {"type": "boolean"},
+        "wake_asked": {"type": "boolean"},
+        "summary": {"type": "string", "maxLength": 160},
+        "text": {"type": "string"},
+        "read_at": {"$ref": "#/$defs/time"}
+      },
+      "additionalProperties": false
+    },
+
+    "spend": {
+      "type": "object",
+      "required": ["domain", "amount", "when"],
+      "properties": {
+        "domain": {"type": "string"},
+        "amount": {"type": "number", "minimum": 0},
+        "what": {"$ref": "#/$defs/optString"},
+        "when": {"$ref": "#/$defs/time"},
+        "measured": {"type": "boolean"},
+        "estimate": {"type": "boolean"},
+        "price_version": {"$ref": "#/$defs/optString"},
+        "session": {"$ref": "#/$defs/optString"},
+        "tokens": {
+          "type": ["object", "null"],
+          "properties": {
+            "in": {"type": "integer", "minimum": 0},
+            "out": {"type": "integer", "minimum": 0},
+            "read": {"type": "integer", "minimum": 0},
+            "w5m": {"type": "integer", "minimum": 0},
+            "w1h": {"type": "integer", "minimum": 0}
+          }
+        },
+        "unpriced": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0}}
+      },
+      "additionalProperties": false
+    },
+
+    "change": {
+      "type": "object",
+      "required": ["when", "text"],
+      "properties": {"when": {"$ref": "#/$defs/time"}, "text": {"type": "string"}},
+      "additionalProperties": false
+    },
+
+    "observe_off": {"type": "string", "minLength": 1},
+
+    "usage": {
+      "type": "object",
+      "required": ["thread", "msg_id", "ts", "model", "input", "output", "cache_read", "cache_write_5m", "cache_write_1h"],
+      "properties": {
+        "thread": {"type": "string", "minLength": 1},
+        "domain": {"$ref": "#/$defs/name"},
+        "task": {"type": "string", "minLength": 1},
+        "session": {"type": "string"},
+        "msg_id": {"type": "string", "minLength": 1},
+        "ts": {"$ref": "#/$defs/time"},
+        "model": {"type": "string", "minLength": 1},
+        "input": {"type": "integer", "minimum": 0},
+        "output": {"type": "integer", "minimum": 0},
+        "cache_read": {"type": "integer", "minimum": 0},
+        "cache_write_5m": {"type": "integer", "minimum": 0},
+        "cache_write_1h": {"type": "integer", "minimum": 0}
+      },
+      "additionalProperties": false
+    },
+
+    "task": {
+      "type": "object",
+      "required": ["id", "attempt", "executor", "state", "domain", "dispatched_at"],
+      "properties": {
+        "id": {"type": "string", "minLength": 1},
+        "attempt": {"type": "integer", "minimum": 1},
+        "domain": {"$ref": "#/$defs/name"},
+        "executor": {"type": "string", "minLength": 1},
+        "rule": {"type": "string", "minLength": 1},
+        "handle": {"$ref": "#/$defs/optString"},
+        "state": {"enum": ["dispatched", "running", "collected", "verified", "failed", "cancelled"]},
+        "deliverable": {
+          "anyOf": [
+            {"type": "null"},
+            {
+              "type": "object",
+              "required": ["repo", "pr", "head"],
+              "properties": {"repo": {"$ref": "#/$defs/repo"}, "pr": {"$ref": "#/$defs/prUrl"}, "head": {"$ref": "#/$defs/sha"}},
+              "additionalProperties": false
+            }
+          ]
+        },
+        "reviewer": {"$ref": "#/$defs/optString"},
+        "payout_ref": {"$ref": "#/$defs/optString"},
+        "dispatched_at": {"$ref": "#/$defs/time"},
+        "updated": {"$ref": "#/$defs/time"}
+      },
+      "additionalProperties": false
+    }
+  }
+}

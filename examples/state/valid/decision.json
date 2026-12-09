@@ -1,0 +1,4 @@
+{"id": 12, "title": "Who merges standard PRs", "what": "Let standard PRs merge on class.", "why": "Most standard PRs wait on one tap.",
+ "recommendation": "class", "replies": ["class", "keep person"], "domain": "app", "owner": "app", "urgent": false,
+ "since": "2026-12-01T08:00:00+00:00", "page": true, "links": [{"label": "RFC", "url": "https://example.com/rfc"}],
+ "answered_at": "2026-12-01T09:00:00+00:00", "answer": "class", "via": "page", "by": "person@example.com", "auth": "passkey"}

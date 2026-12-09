@@ -1,6 +1,7 @@
 """Check every example against its schema: examples/<contract>/valid/* must pass, invalid/* must fail.
 
 Receipts must also pass (valid) or may fail (invalid) the id and signature checks in receipts.py.
+State examples are one doc each, checked against the $defs entry named by the file name before its first dot.
 """
 import json
 import sys
@@ -13,7 +14,8 @@ sys.path.insert(0, str(Path(__file__).parent))
 from receipts import problems  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
-SCHEMAS = {"settlement": "settlement.v1", "receipt": "receipt.v1", "repo-config": "repo-config.v1"}
+SCHEMAS = {"settlement": "settlement.v1", "receipt": "receipt.v1", "repo-config": "repo-config.v1",
+           "state": "state-docs.v1"}
 
 
 def load(path):
@@ -21,9 +23,14 @@ def load(path):
     return yaml.safe_load(text) if path.suffix in (".yml", ".yaml") else json.loads(text)
 
 
-def errors(contract, doc):
+def errors(contract, doc, path):
     schema = json.loads((ROOT / "schema" / f"{SCHEMAS[contract]}.schema.json").read_text())
     Draft202012Validator.check_schema(schema)
+    if contract == "state":
+        name = path.name.split(".")[0]
+        if name not in schema["$defs"]:
+            return [f"no $defs entry {name!r}"]
+        schema = {**schema, "$ref": f"#/$defs/{name}"}
     out = [e.message for e in Draft202012Validator(schema, format_checker=FormatChecker()).iter_errors(doc)]
     if contract == "receipt" and not out:
         out += problems(doc)
@@ -36,7 +43,7 @@ def main():
         for kind in ("valid", "invalid"):
             for path in sorted((ROOT / "examples" / contract / kind).glob("*")):
                 count += 1
-                errs = errors(contract, load(path))
+                errs = errors(contract, load(path), path)
                 rel = path.relative_to(ROOT)
                 if kind == "valid" and errs:
                     failed.append(f"{rel} should pass: {errs}")
