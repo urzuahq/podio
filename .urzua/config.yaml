@@ -11,7 +11,7 @@ record_types:
     - Deciders
     - Stable-Id
     header_shape: yaml-frontmatter
-    known_fields: []
+    known_fields: [Accepted]
     relation_fields:
       date: Date
       author: Author
@@ -45,7 +45,7 @@ record_types:
     - Author
     - Stable-Id
     header_shape: yaml-frontmatter
-    known_fields: []
+    known_fields: [Accepted, Deciders]
     relation_fields:
       date: Date
       author: Author

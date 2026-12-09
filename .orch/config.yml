@@ -3,6 +3,7 @@ page:
   apply: true
   accept:
     check: "urzua check {record}"
+    from: [Proposed, Draft, Discussion]
 gates:
   coderabbit-strict:
     trigger: {mode: auto, comment: "@coderabbitai review", as: user}
