@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""Drive one command sequence through two engines and diff their outputs and resulting stores.
+
+  conformance.py --sequence FILE --source STORE --place REL --scope NAME --a CMD... --b CMD...
+
+Each engine runs the whole sequence against its own fresh copy of STORE (the file, plus its -wal and -shm
+if present). STORE is only ever read as bytes; the engines never see its path. The copy is placed at
+<temp home>/REL and the engine runs with HOME set to <temp home> and PODIO_SCOPE set to NAME, so the
+engine's own path rules resolve to the copy. REL is the store's path under the home: the engine's state
+root, then the scope, then the file name. The environment is a whitelist (PATH, LANG, LC_ALL, TZ,
+CARGO_HOME, RUSTUP_HOME) plus --env KEY=VALUE; tokens never pass through.
+
+Sequence file (JSON): {"steps": [{"argv": ["thread", "set", "x"], "stdin": "optional text"}, ...]}.
+A step's argv is appended to the engine command. Per step: exit code, stdout (parsed when it is JSON),
+stderr.
+
+Masking, applied to both sides before comparing:
+  - every RFC 3339 timestamp (date, time, optional fraction, Z or offset) in any string becomes "<ts>";
+    this covers stdout, stderr, meta values, record docs, event keys and event payloads
+  - events.ts is not compared, since it is always a timestamp
+  - each engine's temp home path becomes "<home>"
+Not masked: ids (compared as handed out, so both stores must start equal), date-only strings, events.id,
+records.pos. JSON is compared canonically (key order ignored).
+
+Store diff: meta by key, records by (coll, key) including pos and doc, events by id (actor, kind, key,
+payload). Output is one JSON object on stdout: {ok, steps, diffs}; exit 0 when ok, 1 on any diff,
+2 on a usage or setup error.
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+TS = re.compile(r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:?\d\d)?")
+PASS_ENV = ("PATH", "LANG", "LC_ALL", "TZ", "CARGO_HOME", "RUSTUP_HOME")
+
+
+def mask(value, home):
+    if isinstance(value, str):
+        return TS.sub("<ts>", value.replace(home, "<home>"))
+    if isinstance(value, list):
+        return [mask(v, home) for v in value]
+    if isinstance(value, dict):
+        return {mask(k, home): mask(v, home) for k, v in value.items()}
+    return value
+
+
+def json_or_text(text, home):
+    try:
+        return mask(json.loads(text), home)
+    except (TypeError, ValueError):
+        return mask(text, home)
+
+
+def canon(value):
+    return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
+def place(source, rel, home):
+    dest = home / rel
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    for suffix in ("", "-wal", "-shm"):
+        src = Path(str(source) + suffix)
+        if src.exists():
+            shutil.copyfile(src, str(dest) + suffix)
+    os.chmod(dest, 0o600)
+    return dest
+
+
+def engine_env(home, scope, extra):
+    env = {k: os.environ[k] for k in PASS_ENV if k in os.environ}
+    for var, sub in (("CARGO_HOME", ".cargo"), ("RUSTUP_HOME", ".rustup")):
+        real = Path(os.environ.get("HOME", "")) / sub
+        if var not in env and real.is_dir():
+            env[var] = str(real)
+    env.update(HOME=str(home), PODIO_SCOPE=scope, PODIO_ACTOR="central")
+    env.update(extra)
+    return env
+
+
+def run_engine(cmd, steps, home, scope, extra, timeout):
+    env = engine_env(home, scope, extra)
+    h = str(home)
+    out = []
+    for step in steps:
+        try:
+            p = subprocess.run(cmd + step["argv"], input=step.get("stdin", ""), capture_output=True, text=True,
+                               env=env, cwd=home, timeout=timeout)
+            code, so, se = p.returncode, p.stdout, p.stderr
+        except subprocess.TimeoutExpired:
+            code, so, se = "timeout", "", ""
+        except OSError as e:
+            code, so, se = "spawn-error", "", str(e)
+        out.append({"exit": code, "stdout": json_or_text(so, h), "stderr": mask(se, h)})
+    return out
+
+
+def dump(db, home):
+    h = str(home)
+    con = sqlite3.connect(db)
+    try:
+        meta = {k: json_or_text(v, h) for k, v in con.execute("SELECT key, value FROM meta")}
+        records = {f"{c}/{k}": {"pos": p, "doc": json_or_text(d, h)}
+                   for c, k, p, d in con.execute("SELECT coll, key, pos, doc FROM records")}
+        events = {i: {"actor": a, "kind": kd, "key": mask(k, h), "payload": json_or_text(pl, h)}
+                  for i, a, kd, k, pl in con.execute("SELECT id, actor, kind, key, payload FROM events")}
+    finally:
+        con.close()
+    return {"meta": meta, "records": records, "events": events}
+
+
+def diff_maps(where, a, b):
+    out = []
+    for k in sorted(set(a) | set(b), key=str):
+        if k not in a:
+            out.append({"where": f"{where}:{k}", "a": None, "b": b[k], "note": "only in b"})
+        elif k not in b:
+            out.append({"where": f"{where}:{k}", "a": a[k], "b": None, "note": "only in a"})
+        elif canon(a[k]) != canon(b[k]):
+            out.append({"where": f"{where}:{k}", "a": a[k], "b": b[k]})
+    return out
+
+
+def compare(steps, ra, rb, sa, sb):
+    diffs, report = [], []
+    for i, (step, x, y) in enumerate(zip(steps, ra, rb), 1):
+        bad = [f for f in ("exit", "stdout", "stderr") if canon(x[f]) != canon(y[f])]
+        for f in bad:
+            diffs.append({"where": f"step {i}:{f}", "a": x[f], "b": y[f]})
+        report.append({"step": i, "argv": step["argv"], "exit_a": x["exit"], "exit_b": y["exit"], "match": not bad})
+    for table in ("meta", "records", "events"):
+        diffs += diff_maps(f"store:{table}", sa[table], sb[table])
+    return report, diffs
+
+
+def load_sequence(path):
+    steps = json.loads(Path(path).read_text())["steps"]
+    for s in steps:
+        if not isinstance(s.get("argv"), list) or not all(isinstance(x, str) for x in s["argv"]):
+            raise ValueError("every step needs argv: a list of strings")
+    return steps
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--sequence", required=True)
+    ap.add_argument("--source", required=True, help="store file to copy for each engine")
+    ap.add_argument("--place", required=True, help="where the copy goes under the engine's home")
+    ap.add_argument("--scope", required=True)
+    ap.add_argument("--env", action="append", default=[], metavar="KEY=VALUE", help="extra engine environment")
+    ap.add_argument("--timeout", type=float, default=300, help="seconds per step")
+    ap.add_argument("--a", nargs="+", required=True, metavar="CMD", help="engine A command")
+    ap.add_argument("--b", nargs="+", required=True, metavar="CMD", help="engine B command")
+    args = ap.parse_args(argv)
+    try:
+        steps = load_sequence(args.sequence)
+        extra = dict(e.split("=", 1) for e in args.env)
+        source = Path(args.source).resolve()
+        if not source.is_file():
+            raise ValueError("source store is not a file")
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        print(json.dumps({"ok": False, "error": str(e)}))
+        return 2
+    with tempfile.TemporaryDirectory(prefix="conformance-") as tmp:
+        results, stores = [], []
+        for name, cmd in (("a", args.a), ("b", args.b)):
+            home = Path(tmp, name).resolve()
+            db = place(source, args.place, home)
+            results.append(run_engine(cmd, steps, home, args.scope, extra, args.timeout))
+            stores.append(dump(db, home))
+    report, diffs = compare(steps, *results, *stores)
+    print(json.dumps({"ok": not diffs, "steps": report, "diffs": diffs}, ensure_ascii=False))
+    return 0 if not diffs else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
