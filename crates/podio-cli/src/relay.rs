@@ -542,7 +542,7 @@ fn execute(exe: &Path, ok: &Approved, scope: &str, host: &str) -> Value {
     }
 }
 
-/// Signals the whole process group the command leads; std has no killpg, so through `kill`.
+/// Kills the whole process group the command leads.
 fn kill_group(child: &mut Child) {
     #[cfg(unix)]
     {
