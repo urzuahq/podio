@@ -154,3 +154,52 @@ fn answers_a_planted_bad_request_without_running_it() {
     assert!(fs::read_to_string(res).unwrap().contains("malformed"));
     assert!(!p.dir.join("x.json").exists());
 }
+
+#[test]
+fn a_state_command_routes_only_when_the_store_is_not_here() {
+    let p = Pair::start("route", &["domain/web"]);
+    fs::create_dir_all(p.dir.join("spool")).unwrap();
+    let far_root = p.dir.join("far-state");
+    let run = |argv: &[&str], via: Option<&str>| {
+        let mut c = Command::new(PODIO);
+        c.args(argv)
+            .env("PODIO_SPOOL", p.dir.join("spool"))
+            .env("PODIO_STATE_ROOT", &far_root)
+            .env("PODIO_ACTOR", "domain/web")
+            .env("PODIO_SCOPE", "work")
+            .env("PODIO_FALLBACK", p.dir.join("engine"))
+            .env_remove("PODIO_VIA")
+            .stdin(Stdio::null());
+        if let Some(v) = via {
+            c.env("PODIO_VIA", v);
+        }
+        c.output().unwrap()
+    };
+
+    let out = run(&["send", "hi"], None);
+    assert_eq!(
+        text(&out.stdout),
+        "actor=domain/web scope=work via=local argv=send hi\n",
+        "no store here: routed; {}",
+        text(&out.stderr)
+    );
+
+    let out = run(&["pull"], None);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out.stderr).contains("relay carries only"));
+
+    let out = run(&["send", "hi"], Some("local"));
+    assert_eq!(
+        text(&out.stdout),
+        "actor=domain/web scope=work via=local argv=send hi\n"
+    );
+
+    fs::create_dir_all(far_root.join("work")).unwrap();
+    fs::write(far_root.join("work/state.db"), "").unwrap();
+    let out = run(&["send", "hi"], None);
+    assert_eq!(
+        text(&out.stdout),
+        "actor=domain/web scope=work via= argv=send hi\n",
+        "store here: runs locally"
+    );
+}

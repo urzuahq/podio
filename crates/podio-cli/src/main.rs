@@ -79,6 +79,9 @@ enum TaskCmd {
 }
 
 fn main() -> ExitCode {
+    if let Some(code) = relay::route() {
+        return code;
+    }
     if let Some(e) = fallback::maybe_exec(&Cli::command()) {
         return fail(format!("can't run PODIO_FALLBACK: {e}"));
     }

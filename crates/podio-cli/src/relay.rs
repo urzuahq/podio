@@ -573,13 +573,89 @@ struct Spool {
 }
 
 /// `PODIO_SPOOL`, else `~/.local/share/podio/spool`. Point both engines at one folder during the cutover.
-fn spool() -> Result<Spool, String> {
-    let root = match std::env::var_os("PODIO_SPOOL").filter(|s| !s.is_empty()) {
-        Some(s) => PathBuf::from(s),
+fn spool_root() -> Result<PathBuf, String> {
+    match std::env::var_os("PODIO_SPOOL").filter(|s| !s.is_empty()) {
+        Some(s) => Ok(PathBuf::from(s)),
         None => std::env::var_os("HOME")
             .map(|h| PathBuf::from(h).join(".local/share/podio/spool"))
-            .ok_or("no HOME and no PODIO_SPOOL")?,
+            .ok_or_else(|| "no HOME and no PODIO_SPOOL".to_string()),
+    }
+}
+
+const STATE_COMMANDS: &[&str] = &[
+    "thread",
+    "pr",
+    "decision",
+    "todo",
+    "risk",
+    "deploy",
+    "spend",
+    "send",
+    "replied",
+    "delivered",
+    "resend",
+    "undelivered",
+    "owed",
+    "note",
+    "headline",
+    "config",
+    "policy",
+    "digest",
+    "inbox",
+    "log",
+    "ready",
+    "build",
+    "waiting",
+    "pull",
+    "learn",
+    "proof",
+    "audit",
+    "settle",
+    "receipt-add",
+    "gate",
+];
+
+/// On a machine without the scope's store, a state command goes through the relay, as the
+/// running engine does: `PODIO_VIA=relay` forces it, `local` never routes, otherwise it routes
+/// when a spool exists and the store doesn't. Returns the exit code when it routed.
+pub fn route() -> Option<ExitCode> {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let via = std::env::var("PODIO_VIA").unwrap_or_default();
+    let first = argv.first()?.as_str();
+    if via == "local"
+        || !STATE_COMMANDS.contains(&first)
+        || argv.get(1).map(String::as_str) == Some("measure") && first == "spend"
+    {
+        return None;
+    }
+    let ctx = Ctx {
+        scope: std::env::var("PODIO_SCOPE").ok().filter(|s| !s.is_empty()),
+        actor: std::env::var("PODIO_ACTOR")
+            .ok()
+            .filter(|a| !a.is_empty())
+            .unwrap_or_else(|| "central".into()),
     };
+    if via != "relay" {
+        let spool_exists = spool_root().is_ok_and(|r| r.exists());
+        let store_here = ctx.store_path().is_ok_and(|p| p.exists());
+        if !spool_exists || store_here {
+            return None;
+        }
+    }
+    if !ALLOWED.iter().any(|(c, _)| *c == first) {
+        let mut names: Vec<&str> = ALLOWED.iter().map(|(c, _)| *c).collect();
+        names.sort_unstable();
+        eprintln!(
+            "podio: central's state isn't on this machine, and the relay carries only: {}. Ask central for anything else.",
+            names.join(", ")
+        );
+        return Some(ExitCode::from(1));
+    }
+    Some(client(&ctx, argv))
+}
+
+fn spool() -> Result<Spool, String> {
+    let root = spool_root()?;
     let s = Spool {
         req: root.join("req"),
         claimed: root.join("claimed"),
