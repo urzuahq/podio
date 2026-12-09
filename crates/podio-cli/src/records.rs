@@ -122,6 +122,12 @@ fn actor(ctx: &Ctx) -> Res<Actor> {
             common::repr(named)
         ));
     }
+    if matches!(named.split_once('/'), Some(("deploy" | "host", _))) {
+        return die(format!(
+            "actor {}: this engine doesn't support deploy/ or host/ actors",
+            common::repr(named)
+        ));
+    }
     ctx.actor().or_else(die)
 }
 

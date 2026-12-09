@@ -1,7 +1,7 @@
 use podio_state::Collection;
 use serde_json::{json, Value};
 
-use super::common::{die, find, log_change, now, obj, out, py_str, text, Res};
+use super::common::{die, domain_of, find, log_change, now, obj, out, py_str, text, Res};
 use crate::scope::Ctx;
 
 const STATES: &str = "('queued', 'waiting', 'deploying', 'done', 'failed', 'rolled-back')";
@@ -55,7 +55,7 @@ pub fn run(verb: Verb, ctx: &Ctx) -> Res {
         out(&Value::Array(docs));
         return Ok(());
     }
-    let result = super::write(ctx, |st, _| match verb {
+    let result = super::write(ctx, |st, actor| match verb {
         Verb::Request {
             title,
             domain,
@@ -67,6 +67,7 @@ pub fn run(verb: Verb, ctx: &Ctx) -> Res {
             let Some(rollback) = rollback.filter(|r| !r.is_empty()) else {
                 return die("a deploy request needs --rollback (say 'not possible' if so)");
             };
+            let domain = domain.or_else(|| domain_of(actor).map(str::to_string));
             let id = st.next_id();
             let label = title.clone().unwrap_or_else(|| "None".into());
             let mut d = json!({"id": id, "title": opt(title), "domain": opt(domain),

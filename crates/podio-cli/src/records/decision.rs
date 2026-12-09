@@ -2,59 +2,50 @@ use podio_state::Collection;
 use serde_json::{json, Value};
 
 use super::common::{
-    claim, die, domain_of, find, guard_owner, is_set, links, log_change, now, obj, out, text, Res,
+    claim, die, domain_of, find, guard_owner, is_set, links, log_change, now, obj, out, py_str,
+    text, Res,
 };
 use super::derive::settled;
-use super::github::refuse_merge_preapproval;
+use super::github::{self, refuse_merge_preapproval, Probe};
 use crate::scope::Ctx;
+
+#[derive(clap::Args, Clone)]
+pub struct Fields {
+    #[arg(long)]
+    title: Option<String>,
+    #[arg(long)]
+    what: Option<String>,
+    #[arg(long)]
+    why: Option<String>,
+    #[arg(long)]
+    recommend: Option<String>,
+    /// One option per flag; repeat it.
+    #[arg(long)]
+    reply: Vec<String>,
+    #[arg(long)]
+    domain: Option<String>,
+    #[arg(long)]
+    urgent: bool,
+    /// label=url
+    #[arg(long)]
+    link: Vec<String>,
+    /// Cannot be answered from the status page.
+    #[arg(long)]
+    thread_only: bool,
+}
 
 #[derive(clap::Subcommand)]
 pub enum Verb {
     /// Put a question to the person.
     Add {
-        #[arg(long)]
-        title: Option<String>,
-        #[arg(long)]
-        what: Option<String>,
-        #[arg(long)]
-        why: Option<String>,
-        #[arg(long)]
-        recommend: Option<String>,
-        /// One option per flag; repeat it.
-        #[arg(long)]
-        reply: Vec<String>,
-        #[arg(long)]
-        domain: Option<String>,
-        #[arg(long)]
-        urgent: bool,
-        /// label=url
-        #[arg(long)]
-        link: Vec<String>,
-        /// Cannot be answered from the status page.
-        #[arg(long)]
-        thread_only: bool,
+        #[command(flatten)]
+        f: Fields,
     },
     /// Change an open decision.
     Set {
         id: String,
-        #[arg(long)]
-        title: Option<String>,
-        #[arg(long)]
-        what: Option<String>,
-        #[arg(long)]
-        why: Option<String>,
-        #[arg(long)]
-        recommend: Option<String>,
-        #[arg(long)]
-        reply: Vec<String>,
-        #[arg(long)]
-        domain: Option<String>,
-        #[arg(long)]
-        urgent: bool,
-        #[arg(long)]
-        link: Vec<String>,
-        #[arg(long)]
-        thread_only: bool,
+        #[command(flatten)]
+        f: Fields,
     },
     /// Record the person's answer, given in chat.
     Answer { id: String, answer: Option<String> },
@@ -73,7 +64,35 @@ fn strings<'a>(d: &'a Value, keys: &[&str]) -> Vec<&'a str> {
     keys.iter().filter_map(|k| text(d, k)).collect()
 }
 
-fn preapproval(scope: &str, d: &Value) -> Res {
+fn overlay(d: &mut Value, f: Fields, by_domain: bool) -> Res {
+    let domain = if by_domain { None } else { f.domain };
+    for (k, v) in [
+        ("title", f.title),
+        ("what", f.what),
+        ("why", f.why),
+        ("recommendation", f.recommend),
+        ("domain", domain),
+    ] {
+        if let Some(v) = v {
+            obj(d).insert(k.into(), json!(v));
+        }
+    }
+    if !f.reply.is_empty() {
+        obj(d).insert("replies".into(), json!(f.reply));
+    }
+    if !f.link.is_empty() {
+        obj(d).insert("links".into(), links(&f.link)?);
+    }
+    if f.urgent {
+        obj(d).insert("urgent".into(), json!(true));
+    }
+    if f.thread_only {
+        obj(d).insert("page".into(), json!(false));
+    }
+    Ok(())
+}
+
+fn preapproval_texts(d: &Value) -> Vec<&str> {
     let mut texts = strings(d, &["title", "what", "why", "recommendation"]);
     for r in d
         .get("replies")
@@ -91,7 +110,35 @@ fn preapproval(scope: &str, d: &Value) -> Res {
     {
         texts.extend(text(l, "url"));
     }
-    refuse_merge_preapproval(scope, &texts)
+    texts
+}
+
+fn preapproval(scope: &str, d: &Value, probe: &Probe) -> Res {
+    refuse_merge_preapproval(scope, &preapproval_texts(d), probe)
+}
+
+/// Reads GitHub before the transaction opens, for the decision the command is about to write.
+fn probe(verb: &Verb, ctx: &Ctx, scope: &str) -> Probe {
+    let draft = match verb {
+        Verb::Add { f } => links(&f.link).ok().map(|l| {
+            json!({"title": opt(f.title.clone()), "what": opt(f.what.clone()), "why": opt(f.why.clone()),
+                "recommendation": opt(f.recommend.clone()), "replies": f.reply, "links": l})
+        }),
+        Verb::Set { id, f } => {
+            let stored = super::read(ctx)
+                .ok()
+                .and_then(|s| s.list(Collection::Decisions).ok())
+                .and_then(|l| l.into_iter().find(|d| py_str(d.get("id")) == *id));
+            stored.and_then(|mut d| {
+                let by_domain = super::actor(ctx).ok().is_some_and(|a| domain_of(&a).is_some());
+                overlay(&mut d, f.clone(), by_domain).ok().map(|()| d)
+            })
+        }
+        _ => None,
+    };
+    draft.map_or_else(Probe::default, |d| {
+        github::preapproval_probe(scope, &preapproval_texts(&d))
+    })
 }
 
 fn opt(v: Option<String>) -> Value {
@@ -106,24 +153,15 @@ pub fn run(verb: Verb, ctx: &Ctx) -> Res {
         return Ok(());
     }
     let scope = ctx.scope().or_else(die)?.to_string();
+    let probe = probe(&verb, ctx, &scope);
     let result = super::write(ctx, |st, actor| match verb {
-        Verb::Add {
-            title,
-            what,
-            why,
-            recommend,
-            reply,
-            domain,
-            urgent,
-            link,
-            thread_only,
-        } => {
+        Verb::Add { f } => {
             let id = st.next_id();
-            let mut d = json!({"id": id, "title": opt(title), "what": opt(what), "why": opt(why),
-                "recommendation": opt(recommend), "replies": reply, "domain": opt(domain),
-                "urgent": urgent, "since": now(), "page": !thread_only, "links": links(&link)?});
+            let mut d = json!({"id": id, "title": opt(f.title), "what": opt(f.what), "why": opt(f.why),
+                "recommendation": opt(f.recommend), "replies": f.reply, "domain": opt(f.domain),
+                "urgent": f.urgent, "since": now(), "page": !f.thread_only, "links": links(&f.link)?});
             claim(actor, &mut d, "decision")?;
-            preapproval(&scope, &d)?;
+            preapproval(&scope, &d, &probe)?;
             for (f, flag) in [
                 ("title", "title"),
                 ("what", "what"),
@@ -140,18 +178,7 @@ pub fn run(verb: Verb, ctx: &Ctx) -> Res {
             st.list_mut(Collection::Decisions).push(d);
             Ok(json!({"id": id}))
         }
-        Verb::Set {
-            id,
-            title,
-            what,
-            why,
-            recommend,
-            reply,
-            domain,
-            urgent,
-            link,
-            thread_only,
-        } => {
+        Verb::Set { id, f } => {
             let i = find(st, Collection::Decisions, "id", &id, "decision")?;
             let d = &st.list(Collection::Decisions)[i];
             guard_owner(actor, d, "decision")?;
@@ -159,35 +186,8 @@ pub fn run(verb: Verb, ctx: &Ctx) -> Res {
                 return die(format!("decision {id} is already settled"));
             }
             let mut d = d.clone();
-            let domain = if domain_of(actor).is_some() {
-                None
-            } else {
-                domain
-            };
-            for (f, v) in [
-                ("title", title),
-                ("what", what),
-                ("why", why),
-                ("recommendation", recommend),
-                ("domain", domain),
-            ] {
-                if let Some(v) = v {
-                    obj(&mut d).insert(f.into(), json!(v));
-                }
-            }
-            if !reply.is_empty() {
-                obj(&mut d).insert("replies".into(), json!(reply));
-            }
-            if !link.is_empty() {
-                obj(&mut d).insert("links".into(), links(&link)?);
-            }
-            if urgent {
-                obj(&mut d).insert("urgent".into(), json!(true));
-            }
-            if thread_only {
-                obj(&mut d).insert("page".into(), json!(false));
-            }
-            preapproval(&scope, &d)?;
+            overlay(&mut d, f, domain_of(actor).is_some())?;
+            preapproval(&scope, &d, &probe)?;
             obj(&mut d).insert("edited".into(), json!(now()));
             st.list_mut(Collection::Decisions)[i] = d.clone();
             Ok(d)

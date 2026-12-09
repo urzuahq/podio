@@ -7,7 +7,7 @@ use super::common::{
     Res,
 };
 use super::derive::todo_open;
-use super::github::{github_ask_repo, merge_enabled, parse_merge};
+use super::github::{github_ask_repo, merge_repo, parse_merge, Probe};
 use crate::scope::Ctx;
 
 #[derive(clap::Args, Clone)]
@@ -75,7 +75,7 @@ pub enum Verb {
     },
 }
 
-fn todo_fields(t: &mut Value, f: &Fields) -> Res {
+fn todo_fields(t: &mut Value, f: &Fields, probe: &Probe) -> Res {
     if f.accept.is_some() || f.apply.is_some() {
         return die("--accept and --apply cards are not supported by this engine yet; use the running engine for them");
     }
@@ -105,7 +105,7 @@ fn todo_fields(t: &mut Value, f: &Fields) -> Res {
         o.insert("links".into(), links(&f.link)?);
     }
     if let Some(m) = f.merge.as_deref().filter(|m| !m.is_empty()) {
-        o.insert("merge".into(), parse_merge(m)?);
+        o.insert("merge".into(), parse_merge(m, probe)?);
     }
     Ok(())
 }
@@ -171,6 +171,29 @@ fn settle(st: &mut podio_state::State, i: usize, action: &str, text_arg: Option<
     Ok(())
 }
 
+fn asks_for_github(title: Option<&str>, f: &Fields) -> Option<String> {
+    let title = title.filter(|t| !t.is_empty())?;
+    if f.merge.as_deref().is_some_and(|m| !m.is_empty()) {
+        return None;
+    }
+    github_ask_repo(title, f.why.as_deref())
+}
+
+/// Reads GitHub before the transaction opens, for the repos this command will check.
+fn probe(verb: &Verb) -> Probe {
+    let (f, asked) = match verb {
+        Verb::Add { title, f } => (f, asks_for_github(title.as_deref(), f)),
+        Verb::Set { f, .. } => (f, None),
+        _ => return Probe::default(),
+    };
+    let merge = f
+        .merge
+        .as_deref()
+        .filter(|m| !m.is_empty())
+        .and_then(merge_repo);
+    Probe::fetch(asked.into_iter().chain(merge))
+}
+
 pub fn run(verb: Verb, ctx: &Ctx) -> Res {
     if let Verb::List { all } = verb {
         let docs = super::read(ctx)?.list(Collection::Todos)?;
@@ -178,21 +201,20 @@ pub fn run(verb: Verb, ctx: &Ctx) -> Res {
         out(&Value::Array(docs));
         return Ok(());
     }
+    let probe = probe(&verb);
     let result = super::write(ctx, |st, actor| match verb {
         Verb::Add { title, f } => {
             let Some(title) = title.filter(|t| !t.is_empty()) else {
                 return die("todo add needs a title: podio todo add \"<what the user must do>\" [--why ...] [--step ...] [--size ...]");
             };
-            if f.merge.as_deref().is_none_or(str::is_empty) {
-                if let Some(repo) = github_ask_repo(&title, f.why.as_deref()) {
-                    if merge_enabled(&repo).is_none() {
-                        return die(format!("{repo} lets the page approve and merge its PRs, so don't ask for that as a task. Use `podio ready <pr url>@<head>` (Merge card) or `podio ready <pr url>@<head> --approve-only` (Approve card)"));
-                    }
+            if let Some(repo) = asks_for_github(Some(&title), &f) {
+                if probe.merge_enabled(&repo)?.is_none() {
+                    return die(format!("{repo} lets the page approve and merge its PRs, so don't ask for that as a task. Use `podio ready <pr url>@<head>` (Merge card) or `podio ready <pr url>@<head> --approve-only` (Approve card)"));
                 }
             }
             let id = st.next_id();
             let mut t = json!({"id": id, "title": title, "since": now()});
-            todo_fields(&mut t, &f)?;
+            todo_fields(&mut t, &f, &probe)?;
             claim(actor, &mut t, "todo")?;
             st.list_mut(Collection::Todos).push(t);
             Ok(json!({"id": id}))
@@ -204,7 +226,7 @@ pub fn run(verb: Verb, ctx: &Ctx) -> Res {
             if let Some(new) = new.filter(|n| !n.is_empty()) {
                 obj(&mut t).insert("title".into(), json!(new));
             }
-            todo_fields(&mut t, &f)?;
+            todo_fields(&mut t, &f, &probe)?;
             if let Some(dom) = domain_of(actor) {
                 if text(&t, "domain") != Some(dom) {
                     return die("a domain can't hand its task to another domain; ask central");

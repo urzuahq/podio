@@ -90,10 +90,11 @@ pub fn run(verb: Verb, ctx: &Ctx) -> Res {
                     return die(format!("not a GitHub PR URL: {url}"));
                 };
                 let (repo, number) = (m[1].to_string(), m[2].parse::<i64>().unwrap_or(0));
+                let flagged = klass.is_some() || no_person;
                 let (mut klass, mut no_person, mut verdict) = (klass, no_person, None);
-                if let Some(doc) = report {
+                if let Some(doc) = &report {
                     let ok = doc.is_object()
-                        && (doc.get("risk").is_some() || text(&doc, "status") == Some("not-run"));
+                        && (doc.get("risk").is_some() || text(doc, "status") == Some("not-run"));
                     if !ok {
                         return die("--garita: the report has no risk key; use the output of `garita risk` or a run report");
                     }
@@ -112,7 +113,7 @@ pub fn run(verb: Verb, ctx: &Ctx) -> Res {
                     no_person = risk.get("needs_person") == Some(&Value::Bool(false));
                     let source = text(&risk, "source").filter(|s| !s.is_empty()).map_or_else(
                         || {
-                            if text(&doc, "status") == Some("not-run") {
+                            if text(doc, "status") == Some("not-run") {
                                 "not-run"
                             } else {
                                 "none"
@@ -138,6 +139,30 @@ pub fn run(verb: Verb, ctx: &Ctx) -> Res {
                     .cloned();
                 let mut domain = domain;
                 let mut handed = None;
+                let ownerless = existing
+                    .as_ref()
+                    .filter(|e| dom.is_some() && e.get("domain").is_none_or(Value::is_null));
+                if let Some(e) = ownerless {
+                    let kept = py_str(e.get("class"));
+                    let kept_no_person = !e.get("needs_person").is_none_or(|v| is_set(Some(v)));
+                    let who = dom.unwrap_or_default();
+                    if report.is_none() && flagged {
+                        return die(format!(
+                            "domain/{who} may take over a PR nobody owns, but central records its class and whether it needs a person: leave out --class and --no-person"
+                        ));
+                    }
+                    if report.is_some()
+                        && (klass.as_deref() != Some(kept.as_str()) || no_person != kept_no_person)
+                    {
+                        return die(format!(
+                            "domain/{who} may take over a PR nobody owns, but this --garita report would change its class or whether it needs a person; central records those"
+                        ));
+                    }
+                    klass = Some(kept);
+                    no_person = kept_no_person;
+                    verdict =
+                        verdict.or_else(|| e.get("garita").filter(|g| is_set(Some(g))).cloned());
+                }
                 if let Some(dom) = dom {
                     if domain.as_deref().is_some_and(|d| d != dom) {
                         let owners = st.meta.get("pr_owners").filter(|o| is_set(Some(o)));

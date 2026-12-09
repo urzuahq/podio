@@ -1,0 +1,481 @@
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use base64::Engine;
+use serde_json::Value;
+
+const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+
+const FAKE_GH: &str = r#"#!/bin/sh
+d="$FAKE_GH_DIR"
+[ "$1" = api ] || exit 2
+echo "$2" >> "$d/calls"
+if [ -e "$d/hold" ]; then
+  : > "$d/started"
+  i=0
+  while [ ! -e "$d/release" ] && [ $i -lt 400 ]; do sleep 0.05; i=$((i+1)); done
+fi
+name=$(echo "$2" | sed 's|^repos/[^/]*/[^/]*/contents/||; s|/|_|g')
+if [ -e "$d/$name.json" ]; then cat "$d/$name.json"; exit 0; fi
+echo "gh: Not Found (HTTP 404)" >&2
+exit 1
+"#;
+
+struct Env {
+    dir: PathBuf,
+}
+
+impl Env {
+    fn new() -> Self {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "podio-records-test-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        for sub in ["bin", "gh", "home", "state"] {
+            fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        let gh = dir.join("bin/gh");
+        fs::write(&gh, FAKE_GH).unwrap();
+        fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+        Env { dir }
+    }
+
+    fn command(&self, actor: &str, args: &[&str]) -> Command {
+        let path = format!(
+            "{}:{}",
+            self.dir.join("bin").display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let mut c = Command::new(env!("CARGO_BIN_EXE_podio"));
+        c.args(args)
+            .env_clear()
+            .env("PATH", path)
+            .env("HOME", self.dir.join("home"))
+            .env("FAKE_GH_DIR", self.dir.join("gh"))
+            .env("PODIO_STATE_ROOT", self.dir.join("state"))
+            .env("PODIO_SCOPE", "t")
+            .env("PODIO_ACTOR", actor)
+            .stdin(Stdio::null());
+        c
+    }
+
+    fn run(&self, actor: &str, args: &[&str]) -> Output {
+        self.command(actor, args).output().unwrap()
+    }
+
+    fn ok(&self, actor: &str, args: &[&str]) -> Value {
+        let o = self.run(actor, args);
+        assert!(o.status.success(), "{args:?}: {}", stderr(&o));
+        serde_json::from_slice(&o.stdout).unwrap()
+    }
+
+    fn fails(&self, actor: &str, args: &[&str]) -> String {
+        let o = self.run(actor, args);
+        assert!(!o.status.success(), "{args:?} should fail");
+        stderr(&o)
+    }
+
+    fn gh_file(&self, name: &str, text: &str) {
+        let content = base64::engine::general_purpose::STANDARD.encode(text);
+        fs::write(
+            self.dir.join("gh").join(format!("{name}.json")),
+            format!("{{\"content\": \"{content}\"}}"),
+        )
+        .unwrap();
+    }
+
+    fn gh_calls(&self) -> usize {
+        fs::read_to_string(self.dir.join("gh/calls")).map_or(0, |t| t.lines().count())
+    }
+
+    fn security(&self, text: &str) {
+        let dir = self.dir.join("home/.config/podio");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("security.json"), text).unwrap();
+    }
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn stderr(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stderr).into_owned()
+}
+
+fn merge_arg(repo: &str) -> String {
+    format!("https://github.com/{repo}/pull/7@{SHA}")
+}
+
+fn todo_with_merge(e: &Env, repo: &str) -> Output {
+    e.run(
+        "central",
+        &["todo", "add", "Review", "--merge", &merge_arg(repo)],
+    )
+}
+
+fn wait_for(path: &Path) {
+    let start = Instant::now();
+    while !path.exists() {
+        assert!(start.elapsed() < Duration::from_secs(20), "timed out");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_legacy_repo_config_is_read_only_when_named_in_the_environment() {
+    let e = Env::new();
+    e.gh_file("old_config.yml", "page:\n  merge: true\n");
+    let refused = todo_with_merge(&e, "acme/web");
+    assert!(!refused.status.success());
+    assert!(
+        stderr(&refused).contains("has no .podio/config.yml on its default branch"),
+        "{}",
+        stderr(&refused)
+    );
+
+    let mut c = e.command(
+        "central",
+        &["todo", "add", "Review", "--merge", &merge_arg("acme/web")],
+    );
+    c.env("PODIO_LEGACY_REPO_CONFIG", "other/none.yml::old/config.yml");
+    let o = c.output().unwrap();
+    assert!(o.status.success(), "{}", stderr(&o));
+}
+
+#[test]
+fn the_primary_config_wins_over_a_legacy_one() {
+    let e = Env::new();
+    e.gh_file(".podio_config.yml", "page:\n  merge: false\n");
+    e.gh_file("old_config.yml", "page:\n  merge: true\n");
+    let mut c = e.command(
+        "central",
+        &["todo", "add", "Review", "--merge", &merge_arg("acme/web")],
+    );
+    c.env("PODIO_LEGACY_REPO_CONFIG", "old/config.yml");
+    let o = c.output().unwrap();
+    assert!(!o.status.success());
+    assert!(stderr(&o).contains("doesn't set page.merge: true"));
+}
+
+#[test]
+fn page_merge_reads_yaml_one_point_one_booleans() {
+    for (word, enabled) in [
+        ("yes", true),
+        ("Yes", true),
+        ("YES", true),
+        ("on", true),
+        ("On", true),
+        ("True", true),
+        ("TRUE", true),
+        ("no", false),
+        ("off", false),
+        ("False", false),
+        ("\"yes\"", false),
+        ("'on'", false),
+        ("y", false),
+        ("yEs", false),
+    ] {
+        let e = Env::new();
+        e.gh_file(".podio_config.yml", &format!("page:\n  merge: {word}\n"));
+        let o = todo_with_merge(&e, "acme/web");
+        assert_eq!(o.status.success(), enabled, "merge: {word}: {}", stderr(&o));
+    }
+    let e = Env::new();
+    e.gh_file(".podio_config.yml", "page: {merge: on, merge_via: queue}\n");
+    assert!(todo_with_merge(&e, "acme/web").status.success());
+}
+
+#[test]
+fn no_write_transaction_is_open_while_gh_runs() {
+    let e = Env::new();
+    e.gh_file(".podio_config.yml", "page:\n  merge: true\n");
+    fs::write(e.dir.join("gh/hold"), "").unwrap();
+    let mut slow = e
+        .command(
+            "central",
+            &["todo", "add", "Review", "--merge", &merge_arg("acme/web")],
+        )
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_for(&e.dir.join("gh/started"));
+    let start = Instant::now();
+    e.ok("central", &["todo", "add", "Other"]);
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "a second writer waited on the first"
+    );
+    fs::write(e.dir.join("gh/release"), "").unwrap();
+    assert!(slow.wait().unwrap().success());
+    let todos = e.ok("central", &["todo", "list"]);
+    assert_eq!(todos.as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn a_decision_reads_github_before_it_writes() {
+    let e = Env::new();
+    e.gh_file(".podio_config.yml", "page:\n  merge: true\n");
+    fs::write(e.dir.join("gh/hold"), "").unwrap();
+    let mut slow = e
+        .command(
+            "central",
+            &[
+                "decision",
+                "add",
+                "--title",
+                "ok to merge acme/web#7 when green",
+                "--what",
+                "w",
+                "--why",
+                "y",
+                "--recommend",
+                "r",
+                "--reply",
+                "ok",
+            ],
+        )
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_for(&e.dir.join("gh/started"));
+    let start = Instant::now();
+    e.ok("central", &["todo", "add", "Other"]);
+    assert!(start.elapsed() < Duration::from_secs(3));
+    fs::write(e.dir.join("gh/release"), "").unwrap();
+    assert!(!slow.wait().unwrap().success());
+}
+
+#[test]
+fn a_decision_can_pre_approve_a_merge_only_by_the_fixed_security_file() {
+    let args = [
+        "decision",
+        "add",
+        "--title",
+        "ok to merge acme/web#7 when green",
+        "--what",
+        "w",
+        "--why",
+        "y",
+        "--recommend",
+        "r",
+        "--reply",
+        "ok",
+    ];
+    let e = Env::new();
+    e.gh_file(".podio_config.yml", "page:\n  merge: true\n");
+    assert!(e
+        .fails("central", &args)
+        .contains("can't pre-approve a merge"));
+
+    let allow = e.dir.join("allow.json");
+    fs::write(&allow, r#"{"machine": {"decision_merge_asks": "allow"}}"#).unwrap();
+    let mut c = e.command("central", &args);
+    c.env("PODIO_SECURITY_FILE", &allow);
+    let o = c.output().unwrap();
+    assert!(!o.status.success(), "the environment must not loosen it");
+
+    e.security("not json");
+    assert!(!e.run("central", &args).status.success());
+
+    e.security(r#"{"scopes": {"t": {"decision_merge_asks": "allow"}}}"#);
+    e.ok("central", &args);
+
+    e.security(r#"{"machine": {"decision_merge_asks": "allow"}, "scopes": {"t": {"decision_merge_asks": "refuse"}}}"#);
+    assert!(!e.run("central", &args).status.success());
+}
+
+#[test]
+fn a_decision_that_does_not_ask_for_a_merge_never_calls_gh() {
+    let e = Env::new();
+    e.ok(
+        "central",
+        &[
+            "decision",
+            "add",
+            "--title",
+            "t",
+            "--what",
+            "w",
+            "--why",
+            "y",
+            "--recommend",
+            "r",
+            "--reply",
+            "ok",
+        ],
+    );
+    assert_eq!(e.gh_calls(), 0);
+}
+
+fn setup_pr(e: &Env) -> &'static str {
+    let url = "https://github.com/acme/web/pull/9";
+    e.ok("central", &["thread", "add", "billing", "--tier", "domain"]);
+    e.ok(
+        "central",
+        &["pr", "add", url, "--class", "infra", "--no-person"],
+    );
+    url
+}
+
+#[test]
+fn a_domain_taking_an_ownerless_pr_cannot_change_its_class() {
+    let e = Env::new();
+    let url = setup_pr(&e);
+    let who = "domain/billing";
+    for extra in [
+        &["--class", "code"][..],
+        &["--no-person"],
+        &["--class", "infra"],
+    ] {
+        let mut args = vec!["pr", "add", url];
+        args.extend(extra);
+        let msg = e.fails(who, &args);
+        assert!(msg.contains("may take over a PR nobody owns"), "{msg}");
+    }
+    let changing = r#"{"risk": {"class": "code", "needs_person": true}}"#;
+    let mut c = e.command(who, &["pr", "add", url, "--garita", "-"]);
+    c.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = c.spawn().unwrap();
+    std::io::Write::write_all(&mut child.stdin.take().unwrap(), changing.as_bytes()).unwrap();
+    let o = child.wait_with_output().unwrap();
+    assert!(!o.status.success());
+    assert!(
+        stderr(&o).contains("would change its class"),
+        "{}",
+        stderr(&o)
+    );
+
+    let pr = e.ok(who, &["pr", "add", url]);
+    assert_eq!(pr["domain"], "billing");
+    assert_eq!(pr["class"], "infra");
+    assert_eq!(pr["needs_person"], false);
+}
+
+#[test]
+fn a_domain_taking_an_ownerless_pr_may_report_the_same_verdict() {
+    let e = Env::new();
+    let url = setup_pr(&e);
+    let same = r#"{"risk": {"class": "infra", "needs_person": false, "source": "config"}}"#;
+    let mut c = e.command("domain/billing", &["pr", "add", url, "--garita", "-"]);
+    c.stdin(Stdio::piped()).stdout(Stdio::piped());
+    let mut child = c.spawn().unwrap();
+    std::io::Write::write_all(&mut child.stdin.take().unwrap(), same.as_bytes()).unwrap();
+    let o = child.wait_with_output().unwrap();
+    assert!(o.status.success());
+    let pr: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(pr["domain"], "billing");
+    assert_eq!(pr["garita"]["source"], "config");
+}
+
+#[test]
+fn a_domain_adding_a_new_pr_still_sets_its_class() {
+    let e = Env::new();
+    e.ok("central", &["thread", "add", "billing", "--tier", "domain"]);
+    let pr = e.ok(
+        "domain/billing",
+        &[
+            "pr",
+            "add",
+            "https://github.com/acme/web/pull/3",
+            "--class",
+            "docs",
+            "--no-person",
+        ],
+    );
+    assert_eq!(pr["class"], "docs");
+    assert_eq!(pr["needs_person"], false);
+}
+
+#[test]
+fn a_domains_deploy_request_defaults_to_its_own_domain() {
+    let e = Env::new();
+    e.ok("central", &["thread", "add", "billing", "--tier", "domain"]);
+    e.ok(
+        "domain/billing",
+        &[
+            "deploy",
+            "request",
+            "--title",
+            "ship",
+            "--rollback",
+            "revert",
+        ],
+    );
+    let list = e.ok("central", &["deploy", "list"]);
+    assert_eq!(list[0]["domain"], "billing");
+    let by_central = e.ok(
+        "central",
+        &["deploy", "request", "--title", "x", "--rollback", "r"],
+    );
+    assert!(by_central["id"].is_number());
+    assert!(e.ok("central", &["deploy", "list"])[1]["domain"].is_null());
+}
+
+#[test]
+fn parked_until_without_an_offset_is_local_time() {
+    let e = Env::new();
+    e.ok("central", &["thread", "add", "a", "--tier", "domain"]);
+    let set = |value: &str| {
+        let mut c = e.command(
+            "central",
+            &["thread", "set", "a", &format!("parked_until={value}")],
+        );
+        c.env("TZ", "XXX-2");
+        let o = c.output().unwrap();
+        assert!(o.status.success(), "{}", stderr(&o));
+        let t: Value = serde_json::from_slice(&o.stdout).unwrap();
+        t["parked_until"].as_str().unwrap().to_string()
+    };
+    assert_eq!(set("2026-12-09T09:00"), "2026-12-09T09:00:00+02:00");
+    assert_eq!(set("2026-12-09"), "2026-12-09T23:59:59+02:00");
+    assert_eq!(set("2026-12-09T09:00:00Z"), "2026-12-09T11:00:00+02:00");
+    assert_eq!(
+        set("2026-12-09T09:00:00-05:00"),
+        "2026-12-09T16:00:00+02:00"
+    );
+}
+
+#[test]
+fn times_with_whitespace_or_a_day_long_offset_are_refused() {
+    let e = Env::new();
+    for due in [
+        " 2026-12-20",
+        "2026-12-20 ",
+        "2026-12-20T10:00:00+24:00",
+        "2026-12-20T10:00:00-23:60",
+    ] {
+        let msg = e.fails("central", &["todo", "add", "t", "--due", due]);
+        assert!(msg.contains("invalid isoformat string"), "{due}: {msg}");
+    }
+    e.ok(
+        "central",
+        &["todo", "add", "t", "--due", "2026-12-20T10:00:00+23:59"],
+    );
+}
+
+#[test]
+fn deploy_and_host_actors_are_named_as_unsupported() {
+    let e = Env::new();
+    for actor in ["deploy/ship", "host/box"] {
+        let msg = e.fails(actor, &["thread", "list"]);
+        assert!(
+            msg.contains("doesn't support deploy/ or host/ actors"),
+            "{msg}"
+        );
+    }
+    let msg = e.fails("nonsense", &["thread", "list"]);
+    assert!(msg.contains("central, or <tier>/<name>"));
+}

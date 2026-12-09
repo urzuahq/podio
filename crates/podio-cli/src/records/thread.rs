@@ -215,8 +215,8 @@ fn set_field(t: &mut serde_json::Map<String, Value>, roster: &[String], k: &str,
         } else {
             format!("{v}T23:59:59")
         };
-        match clock::parse(&full) {
-            Some(secs) => v = clock::iso(secs),
+        match clock::parse_local(&full) {
+            Some(secs) => v = clock::iso_local(secs),
             None => {
                 return die(
                     "parked_until: a date or time, e.g. 2026-12-09 or 2026-12-09T09:00 (empty clears it)",
