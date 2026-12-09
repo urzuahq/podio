@@ -8,22 +8,17 @@ pub struct Ctx {
     /// The scope whose store to open.
     #[arg(long, short = 's', global = true, env = "PODIO_SCOPE")]
     pub scope: Option<String>,
-    /// Who is acting: central, or domain/<name>, task/<name>, user/<login>, kit/<part>.
-    #[arg(
-        long = "as",
-        global = true,
-        env = "PODIO_ACTOR",
-        default_value = "central"
-    )]
-    pub actor: String,
+    /// Who is acting: central (the default), or domain/<name>, task/<name>, user/<login>, kit/<part>.
+    #[arg(long = "as", global = true, env = "PODIO_ACTOR")]
+    pub actor: Option<String>,
 }
 
 impl Ctx {
     pub fn actor(&self) -> Result<Actor, String> {
-        if self.actor.is_empty() {
-            return Ok(Actor::Central);
+        match self.actor.as_deref().filter(|a| !a.is_empty()) {
+            None => Ok(Actor::Central),
+            Some(a) => Actor::parse(a).map_err(|e| e.to_string()),
         }
-        Actor::parse(&self.actor).map_err(|e| e.to_string())
     }
 
     pub fn scope(&self) -> Result<&str, String> {
