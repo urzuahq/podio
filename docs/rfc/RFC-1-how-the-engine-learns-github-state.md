@@ -22,7 +22,7 @@ The engine needs GitHub state to put decisions in front of a person. It needs to
 
 Today it learns this by polling with the person's own `gh` token, which every agent on the machine shares. That token has 5,000 GraphQL points and 5,000 REST calls an hour.
 
-On 2026-12-09 the token ran out of GraphQL points mid-morning, and a domain's `orch ready` failed on a rate-limit error. There were two causes:
+On 2026-12-09 the token ran out of GraphQL points mid-morning, and a domain's `podio ready` failed on a rate-limit error. There were two causes:
 
 - **A rebuild re-read everything.** The status page rebuilt on every state write, which it checked each second. Every rebuild re-read GitHub for each tracked PR, Merge card, gate, and Accept or Apply card, across three scopes. Each card costs about 4 to 6 calls per refresh.
 - **Watches polled.** The approve-and-merge watch, and later the merge-queue watch, polled each waiting card every 30 seconds.
@@ -42,7 +42,7 @@ A related bug made it worse. A merge retry re-approved the same head 29 times, a
   | under 5% | paused |
 
 - **The 30-second watches pause below 20%.**
-- **`orch gh-usage` reports calls** per scope, actor and command.
+- **`podio gh-usage` reports calls** per scope, actor and command.
 
 Measured since the fix: 8 calls in the first 20 minutes across all scopes, from page processes and domain commands. That is a short window, so take it as an order of magnitude, not a rate. The token's remaining budget at the same time was 3,292/5,000 GraphQL and 2,141/5,000 REST. Most of that was spent before the fix, or by agents' own `gh` use, which the engine can't see.
 
@@ -57,7 +57,7 @@ Measured since the fix: 8 calls in the first 20 minutes across all scopes, from 
 **2. On demand only.** No background loop. GitHub is read when:
 - the page is opened or a card is clicked;
 - the hourly pull runs;
-- a domain runs `orch ready` or `orch gate status`.
+- a domain runs `podio ready` or `podio gate status`.
 - Pro: cost is proportional to attention. Nothing runs while nobody looks.
 - Con: a card can show stale checks until someone opens the page. The page must say how old each card's GitHub state is, and refresh it on open.
 
@@ -86,7 +86,7 @@ The engine assumes no particular GitHub setup. Auto-merge, a merge queue and a G
 
 #### How a merge completes: per-repo strategy
 
-The strategy lives in `.orch/config.yml` as `page.merge_via`:
+The strategy lives in `.podio/config.yml` as `page.merge_via`:
 
 | Value | Meaning |
 |---|---|

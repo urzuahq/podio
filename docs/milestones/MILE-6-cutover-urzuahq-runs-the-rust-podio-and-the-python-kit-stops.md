@@ -10,7 +10,7 @@ Target: 2027-01-29
 
 ## What
 
-One coordinated change moves a scope onto the Rust engine. urzuahq is the first scope; the steps are the same for any scope. Before it: a release binary (shared release code, tagged by the user) and a shadow week in which every read command's output is diffed against the running engine. On the day: the binary is installed on every machine, hooks point at it, the old command stops, and every repo moves `.orch/config.yml` to `.podio/config.yml` with its risk-class protected list and code owners updated. Ruleset and check-name changes are the user's.
+One coordinated change moves a scope onto the Rust engine. urzuahq is the first scope; the steps are the same for any scope. Before it: a release binary (shared release code, tagged by the user) and a shadow week in which every read command's output is diffed against the running engine. On the day: the binary is installed on every machine, hooks point at it, the old command stops, and every repo moves its repo config from the old path to `.podio/config.yml`, with its risk-class protected list and code owners updated. Ruleset and check-name changes are the user's.
 
 ## Why
 
@@ -18,7 +18,7 @@ The point of the port (ADR-1, ADR-2): one engine, one binary, one name.
 
 ## Done means
 
-- Every thread in the scope runs the Rust `podio` for a week with no fallback, and no repo has an `.orch/` directory.
+- Every thread in the scope runs the Rust `podio` for a week with no fallback, and every repo keeps its config only at `.podio/config.yml`.
 - Rollback is written down and tested in the shadow week: the store is unchanged, so restoring the old command and config path undoes the cutover.
 
 > **Revision log**
