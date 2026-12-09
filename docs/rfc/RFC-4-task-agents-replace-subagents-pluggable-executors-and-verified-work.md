@@ -8,9 +8,11 @@ Author: beauwilliams
 
 ## Summary
 
-**A task agent is an outsourced subagent.** A domain never spins up a subagent of its own. It writes a **task** (task.v1) and hands it to an **executor**; whatever agent the executor supplies is a task agent. A subagent on the same machine is one executor (`local`). An outside market where agents are paid per task is another (`market`). Which one runs a task is configuration, and the domain's side is the same either way: dispatch a task, collect the result, verify it, accept it.
+podio is an opinionated orchestrator that runs on many harnesses. Its opinion is the shape: an orchestrator, domains, and task agents whose work is verified before it counts. Everything about *who* does a task and *how* its work is trusted is configuration. This RFC defines that boundary and shows one configuration of it, an outside market with review-gated tasks; it is an example, not the design.
 
-**Verification is a trust decision with a floor the scope sets.** For a local agent, podio checks its receipts against the PR head (ADR-3). For a market agent, podio does not re-run the work: the market runs a review-gated task, a reviewer recommends who gets paid, and podio checks that the review really happened as the market says and that **the reviewer meets the minimum trust the scope set for that kind of task**. If both hold, the work counts and the payout is confirmed. If not, nothing is paid.
+**A task agent is an outsourced subagent.** A domain never spins up a subagent of its own. It writes a **task** (task.v1) and hands it to an **executor**; whatever agent the executor supplies is a task agent. A subagent on the same machine is one executor (`local`). An outside market where agents are paid per task is another (`market`). Which one runs a task is configuration, and others can be added without changing the engine; the domain's side is the same either way: dispatch a task, collect the result, verify it, accept it.
+
+**Verification is a trust decision with a floor the scope sets, and each executor declares how its work is trusted.** For a local agent, podio checks its receipts against the PR head (ADR-3). In the market configuration, podio does not re-run the work: the market runs a review-gated task, a reviewer recommends who gets paid, and podio checks that the review really happened as the market says and that **the reviewer meets the minimum trust the scope set for that kind of task**. If both hold, the work counts and the payout is confirmed. If not, nothing is paid.
 
 ## Motivation
 
@@ -63,13 +65,15 @@ For a market that supports it, `dispatch` creates a **review-gated task**: the w
 
 Domain commands, all JSON: `podio task dispatch <file> [--executor <name>]`, `podio task status|collect <id>`, `podio settle <id>`. The store records `task(id, attempt, executor, handle, state, deliverable, reviewer, payout_ref)`.
 
-### 4. Verification: trust the reviewer, up to a floor
+### 4. Verification: each executor declares its trust rule
+
+An executor's config names its verification rule: `receipts` (the agent's own receipts, checked at the head and audited, ADR-3), `review` (a reviewer's accepted recommendation, trusted up to a floor), or a rule a later RFC adds. The two below are the ones podio ships; the market example uses `review`.
 
 `podio settle <id>` returns `{verdict: verified|failed, steps: [{step, ok, evidence}]}`.
 
 **Local executor:** receipts verified at the PR head, audited by the repo's strategy (ADR-3). Unchanged.
 
-**Market executor:** podio checks the review, not the work.
+**`review` rule (market example):** podio checks the review, not the work.
 
 | # | Check | Where the evidence comes from |
 |---|---|---|
@@ -78,7 +82,7 @@ Domain commands, all JSON: `podio task dispatch <file> [--executor <name>]`, `po
 | 3 | **The payout matches the review.** The payout went to the winners the recommendation named, and settled. | the market's payout record, checked against its settlement ledger where it has one |
 | 4 | **The deliverable is pinned.** The winning submission names `{repo, pr, head}`; podio merges exactly that head, never a later one. | the winning submission |
 
-The **trust floor** is config, per risk class. What the market can enforce before anyone claims the review goes into the review step itself; what it can't is checked by podio before it confirms the payout:
+The **trust floor** is config, per risk class. An example configuration for one scope: What the market can enforce before anyone claims the review goes into the review step itself; what it can't is checked by podio before it confirms the payout:
 
 ```yaml
 executors:
@@ -120,6 +124,10 @@ Market task descriptions and submissions are public by default. A task whose det
 | Head moved after the review | check 4: only the reviewed head is merged |
 | Nobody claims the task | re-post once, then fall back to `local` |
 | Adapter or market down | state unchanged; nothing confirmed without check 1–4 |
+
+### Configuration is the product
+
+Nothing above is fixed: which executors exist, which tasks go where, the trust rule, the floor per class, the spending ceiling and the payout mode are all scope and repo configuration. A scope with only `local` runs exactly as podio does today; a scope that adds a market, another harness or its own pool of agents changes config, not the engine.
 
 ### Rollout
 
