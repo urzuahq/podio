@@ -105,6 +105,14 @@ class Conformance(unittest.TestCase):
                                      "--scope", "x", "--a", "true", "--b", "true"])
         self.assertEqual(code, 2)
 
+    def test_place_cannot_leave_home(self):
+        for place in (str(self.source), "../escape.db"):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                code = conformance.main(["--sequence", str(self.seq), "--source", str(self.source), "--place", place,
+                                         "--scope", "x", "--a", "true", "--b", "true"])
+            self.assertEqual(code, 2, place)
+
     def test_masking(self):
         self.assertEqual(conformance.mask({"a": "at 2026-12-09T21:14:08+00:00 in /h/x"}, "/h/x"),
                          {"a": "at <ts> in <home>"})

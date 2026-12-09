@@ -3,8 +3,8 @@
 
   conformance.py --sequence FILE --source STORE --place REL --scope NAME --a CMD... --b CMD...
 
-Each engine runs the whole sequence against its own fresh copy of STORE (the file, plus its -wal and -shm
-if present). STORE is only ever read as bytes; the engines never see its path. The copy is placed at
+Each engine runs the whole sequence against its own fresh copy of STORE, taken read-only through SQLite's
+backup API so a live store copies consistently; the engines never see its path. The copy is placed at
 <temp home>/REL and the engine runs with HOME set to <temp home> and PODIO_SCOPE set to NAME, so the
 engine's own path rules resolve to the copy. REL is the store's path under the home: the engine's state
 root, then the scope, then the file name. The environment is a whitelist (PATH, LANG, LC_ALL, TZ,
@@ -30,7 +30,6 @@ import argparse
 import json
 import os
 import re
-import shutil
 import sqlite3
 import subprocess
 import sys
@@ -63,12 +62,18 @@ def canon(value):
 
 
 def place(source, rel, home):
-    dest = home / rel
+    dest = (home / rel).resolve()
+    if Path(rel).is_absolute() or not dest.is_relative_to(home):
+        raise ValueError("--place must be a relative path inside the engine's home")
     dest.parent.mkdir(parents=True, exist_ok=True)
-    for suffix in ("", "-wal", "-shm"):
-        src = Path(str(source) + suffix)
-        if src.exists():
-            shutil.copyfile(src, str(dest) + suffix)
+    # The backup API takes a consistent snapshot of a store another process may be writing.
+    src = sqlite3.connect(f"{source.as_uri()}?mode=ro", uri=True)
+    out = sqlite3.connect(dest)
+    try:
+        src.backup(out)
+    finally:
+        out.close()
+        src.close()
     os.chmod(dest, 0o600)
     return dest
 
@@ -171,7 +176,11 @@ def main(argv=None):
         results, stores = [], []
         for name, cmd in (("a", args.a), ("b", args.b)):
             home = Path(tmp, name).resolve()
-            db = place(source, args.place, home)
+            try:
+                db = place(source, args.place, home)
+            except (OSError, ValueError, sqlite3.Error) as e:
+                print(json.dumps({"ok": False, "error": str(e)}))
+                return 2
             results.append(run_engine(cmd, steps, home, args.scope, extra, args.timeout))
             stores.append(dump(db, home))
     report, diffs = compare(steps, *results, *stores)
