@@ -189,25 +189,71 @@ static YAML11_BOOL: LazyLock<Regex> = LazyLock::new(|| {
         .expect("pattern compiles")
 });
 
-/// A boolean as `yaml.safe_load` reads it: the YAML 1.1 words count when unquoted in `text`.
+/// `page.<key>` as `yaml.safe_load` reads it: a YAML 1.1 word counts only when it is written
+/// plain in the top-level `page` mapping; any form this can't vouch for reads as a string.
 fn yaml11_bool(v: &Value, text: &str, key: &str) -> Option<bool> {
     if let Value::Bool(b) = v {
         return Some(*b);
     }
     let word = v.as_str().filter(|w| YAML11_BOOL.is_match(w))?;
-    let plain = Regex::new(&format!(
-        r"(?m)(?:^[ \t]*(?:-[ \t]+)?|[{{,][ \t]*){}[ \t]*:[ \t]+{}[ \t]*(?:$|#|,|\}})",
-        regex::escape(key),
-        regex::escape(word)
-    ))
-    .ok()?;
-    if !plain.is_match(text) {
+    if !plain_in_page(text, key, word) {
         return None;
     }
     Some(matches!(
         word.to_ascii_lowercase().as_str(),
         "yes" | "true" | "on"
     ))
+}
+
+fn plain_in_page(text: &str, key: &str, word: &str) -> bool {
+    let (key, word) = (regex::escape(key), regex::escape(word));
+    let Ok(flow_pair) = Regex::new(&format!(r"[{{,][ \t]*{key}[ \t]*:[ \t]+{word}[ \t]*[,}}]"))
+    else {
+        return false;
+    };
+    let mut lines = text.lines();
+    while let Some(line) = lines.next() {
+        let Some(rest) = line.strip_prefix("page") else {
+            continue;
+        };
+        let Some(rest) = rest.trim_start_matches([' ', '\t']).strip_prefix(':') else {
+            continue;
+        };
+        let rest = rest.trim();
+        if rest.starts_with('{') {
+            // A one-line flow mapping with nothing nested or quoted, so a match is a key of `page`.
+            let body = rest.split_once(" #").map_or(rest, |(b, _)| b).trim_end();
+            return body.ends_with('}')
+                && !body[1..body.len() - 1].contains(['{', '}', '[', ']', '"', '\'', '#'])
+                && flow_pair.is_match(body);
+        }
+        if !(rest.is_empty() || rest.starts_with('#')) {
+            return false;
+        }
+        let mut indent = None;
+        for child in lines.by_ref() {
+            let body = child.trim_start_matches(' ');
+            if body.is_empty() || body.starts_with('#') {
+                continue;
+            }
+            let n = child.len() - body.len();
+            if n == 0 {
+                break;
+            }
+            // Only the mapping's own keys: anything deeper may be a nested map or a block scalar.
+            if n != *indent.get_or_insert(n) {
+                continue;
+            }
+            let Ok(pair) = Regex::new(&format!(r"^{key}[ \t]*:[ \t]+{word}[ \t]*(?:#.*)?$")) else {
+                return false;
+            };
+            if pair.is_match(body) {
+                return true;
+            }
+        }
+        return false;
+    }
+    false
 }
 
 /// The repo config text on its default branch, trying `.podio/config.yml` then the extra
@@ -439,18 +485,31 @@ mod tests {
     }
 
     #[test]
-    fn yaml_one_point_one_words_are_booleans_only_when_plain() {
-        let word =
-            |t: &str| -> Value { yaml_serde::from_str::<Value>(t).unwrap()["merge"].clone() };
-        let read = |t: &str| yaml11_bool(&word(t), t, "merge");
-        assert_eq!(read("merge: yes"), Some(true));
-        assert_eq!(read("merge: Off  # no"), Some(false));
-        assert_eq!(read("merge: true"), Some(true));
-        assert_eq!(read("merge: \"yes\""), None);
-        assert_eq!(read("merge: 'on'"), None);
-        assert_eq!(read("merge: maybe"), None);
-        assert_eq!(read("merge: 1"), None);
-        assert_eq!(read("{merge: on}"), Some(true));
+    fn yaml_one_point_one_words_are_booleans_only_when_plain_in_page() {
+        let read = |t: &str| {
+            let doc = yaml_serde::from_str::<Value>(t).unwrap();
+            yaml11_bool(&doc["page"]["merge"], t, "merge")
+        };
+        assert_eq!(read("page:\n  merge: yes\n"), Some(true));
+        assert_eq!(read("page:\n  # note\n  merge: Off  # no\n"), Some(false));
+        assert_eq!(read("page:\n  merge: true\n"), Some(true));
+        assert_eq!(read("page:\n  merge: \"yes\"\n"), None);
+        assert_eq!(read("page:\n  merge: 'on'\n"), None);
+        assert_eq!(read("page:\n  merge: maybe\n"), None);
+        assert_eq!(read("page:\n  merge: 1\n"), None);
+        assert_eq!(read("page: {merge: on}"), Some(true));
+        assert_eq!(read("page: {via: x, merge: yes}  # c"), Some(true));
+        assert_eq!(read("page: {merge: \"yes\"}\nother: {merge: yes}"), None);
+        assert_eq!(
+            read("other:\n  merge: yes\npage:\n  merge: \"yes\"\n"),
+            None,
+            "another mapping's plain word doesn't count"
+        );
+        assert_eq!(
+            read("page:\n  merge: \"yes\"\n  notes: |\n    merge: yes\n"),
+            None,
+            "nor a block scalar's text"
+        );
     }
 
     #[test]
