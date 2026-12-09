@@ -60,7 +60,7 @@ pub fn is_date(s: &str) -> bool {
 
 pub fn is_date_time(s: &str) -> bool {
     let b = s.as_bytes();
-    if b.len() < 20 || !is_date(&s[..10]) || !matches!(b[10], b'T' | b't') {
+    if b.len() < 20 || !s.is_ascii() || !is_date(&s[..10]) || !matches!(b[10], b'T' | b't') {
         return false;
     }
     let clock = &b[11..19];
@@ -105,5 +105,21 @@ mod tests {
         assert!(is_date("2024-02-29"));
         assert!(!is_date("2026-13-01"));
         assert!(is_date_time(&now()));
+    }
+
+    #[test]
+    fn non_ascii_values_are_refused_not_panicked_on() {
+        for s in [
+            "2026-12-0é0T10:00:00Z",
+            "2026-12-09T1é:00:00Z",
+            "é026-12-09T10:00:00Z",
+            "2026-12-09T10:00:00é",
+            "2026-12-09T10:00:00+0é:00",
+            "2026-12-09T10:00:00.é1Z",
+            "日本語日本語日本語日本語日本語日本語日本語",
+        ] {
+            assert!(!is_date_time(s), "{s}");
+            assert!(!is_date(s), "{s}");
+        }
     }
 }

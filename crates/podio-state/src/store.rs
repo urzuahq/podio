@@ -7,7 +7,7 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBeha
 use serde::de::DeserializeOwned;
 use serde_json::{json, Map, Value};
 
-use crate::json::dumps;
+use crate::json::{dumps, loads};
 use crate::{owner, schema, Actor, Collection, Error, State, FORMAT};
 
 const SCHEMA: &str = "
@@ -98,7 +98,7 @@ impl Store {
             })
             .optional()?;
         if let Some(stored) = stored {
-            let stored: Value = serde_json::from_str(&stored)?;
+            let stored = loads(&stored)?;
             if stored.as_str() != Some(scope) {
                 return Err(Error::Scope {
                     stored: stored
@@ -141,7 +141,7 @@ impl Store {
             .conn
             .prepare_cached("SELECT doc FROM records WHERE coll = ? ORDER BY pos")?;
         let rows = q.query_map([coll.name()], |r| r.get::<_, String>(0))?;
-        rows.map(|d| Ok(serde_json::from_str(&d?)?)).collect()
+        rows.map(|d| loads(&d?)).collect()
     }
 
     pub fn get(&self, coll: Collection, key: &str) -> Result<Option<Value>, Error> {
@@ -153,7 +153,7 @@ impl Store {
                 |r| r.get(0),
             )
             .optional()?;
-        Ok(doc.map(|d| serde_json::from_str(&d)).transpose()?)
+        doc.map(|d| loads(&d)).transpose()
     }
 
     pub fn get_as<T: DeserializeOwned>(
@@ -170,14 +170,9 @@ impl Store {
     /// Add a doc, or replace the one with its key. A keyless collection always appends.
     pub fn put(&mut self, actor: &Actor, coll: Collection, doc: Value) -> Result<(), Error> {
         self.edit(actor, |st| {
+            let key = coll.key_of(&doc, st.list(coll).len());
+            let at = coll.key_field().and_then(|_| st.index_of(coll, &key));
             let items = st.list_mut(coll);
-            let key = coll.key_of(&doc, items.len());
-            let at = coll.key_field().and_then(|_| {
-                items
-                    .iter()
-                    .enumerate()
-                    .position(|(i, d)| coll.key_of(d, i) == key)
-            });
             match at {
                 Some(i) => items[i] = doc,
                 None => items.push(doc),
@@ -193,14 +188,7 @@ impl Store {
         coll: Collection,
         key: &str,
     ) -> Result<Option<Value>, Error> {
-        self.edit(actor, |st| {
-            let items = st.list_mut(coll);
-            let at = items
-                .iter()
-                .enumerate()
-                .position(|(i, d)| coll.key_of(d, i) == key);
-            Ok(at.map(|i| items.remove(i)))
-        })
+        self.edit(actor, |st| Ok(st.remove(coll, key)))
     }
 
     /// Change the store in one `BEGIN IMMEDIATE` transaction: read, apply `f`, check the
@@ -233,6 +221,7 @@ impl Store {
         payload: &Value,
     ) -> Result<i64, Error> {
         writable(&self.conn)?;
+        owner::check_event(actor, kind, key)?;
         self.conn.execute(
             "INSERT INTO events (ts, actor, kind, key, payload) VALUES (?, ?, ?, ?, ?)",
             params![crate::now(), actor.to_string(), kind, key, dumps(payload)],
@@ -280,7 +269,7 @@ impl Store {
                     kind
                 },
                 key,
-                payload: serde_json::from_str(&payload)?,
+                payload: loads(&payload)?,
             })
         })
         .collect()
@@ -312,7 +301,7 @@ fn meta_value(conn: &Connection, key: &str) -> Result<Option<Value>, Error> {
     let v: Option<String> = conn
         .query_row("SELECT value FROM meta WHERE key = ?", [key], |r| r.get(0))
         .optional()?;
-    Ok(v.map(|v| serde_json::from_str(&v)).transpose()?)
+    v.map(|v| loads(&v)).transpose()
 }
 
 fn writable(conn: &Connection) -> Result<(), Error> {
@@ -338,31 +327,120 @@ fn read_state(conn: &Connection) -> Result<State, Error> {
     for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
         let (k, v) = row?;
         if !HIDDEN_META.contains(&k.as_str()) {
-            st.meta.insert(k, serde_json::from_str(&v)?);
+            st.meta.insert(k, loads(&v)?);
         }
     }
-    let mut q = conn.prepare("SELECT coll, doc FROM records ORDER BY coll, pos")?;
-    for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
-        let (coll, doc) = row?;
+    let mut q = conn.prepare("SELECT coll, key, pos, doc FROM records ORDER BY coll, pos")?;
+    let rows = q.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, i64>(2)?,
+            r.get::<_, String>(3)?,
+        ))
+    })?;
+    for row in rows {
+        let (coll, key, pos, doc) = row?;
         if let Some(c) = Collection::from_name(&coll) {
-            st.list_mut(c).push(serde_json::from_str(&doc)?);
+            st.list_mut(c).push(loads(&doc)?);
+            st.stored.entry(c).or_default().push((key, pos));
         }
     }
     Ok(st)
 }
 
-fn keyed(coll: Collection, items: &[Value]) -> Result<BTreeMap<String, (usize, &Value)>, Error> {
-    let mut out = BTreeMap::new();
-    for (i, x) in items.iter().enumerate() {
-        let key = coll.key_of(x, i);
-        if out.insert(key.clone(), (i, x)).is_some() {
+struct Row<'a> {
+    key: String,
+    pos: i64,
+    doc: &'a Value,
+}
+
+fn unique<'a>(coll: Collection, rows: Vec<Row<'a>>) -> Result<Vec<Row<'a>>, Error> {
+    let mut seen = std::collections::BTreeSet::new();
+    for r in &rows {
+        if !seen.insert(r.key.as_str()) {
             return Err(Error::Duplicate {
                 coll: coll.name().to_string(),
-                key,
+                key: r.key.clone(),
             });
         }
     }
-    Ok(out)
+    Ok(rows)
+}
+
+/// The rows as stored when the state was read.
+fn old_rows(coll: Collection, st: &State) -> Result<Vec<Row<'_>>, Error> {
+    let stored = st.stored(coll);
+    let rows = st
+        .list(coll)
+        .iter()
+        .enumerate()
+        .map(|(i, doc)| match stored.get(i) {
+            Some((key, pos)) => Row {
+                key: key.clone(),
+                pos: *pos,
+                doc,
+            },
+            None => Row {
+                key: coll.key_of(doc, i),
+                pos: i as i64,
+                doc,
+            },
+        })
+        .collect();
+    unique(coll, rows)
+}
+
+/// The rows to store for `after`. Keyed docs sit at their list position. A keyless collection
+/// that only grew keeps the rows it had and gives new ones `#<pos>`; any other change renumbers.
+fn new_rows<'a>(
+    coll: Collection,
+    old: &[Row<'_>],
+    before: &State,
+    after: &'a State,
+) -> Result<Vec<Row<'a>>, Error> {
+    let docs = after.list(coll);
+    let rows = if coll.key_field().is_some() {
+        docs.iter()
+            .enumerate()
+            .map(|(i, doc)| Row {
+                key: coll.key_of(doc, i),
+                pos: i as i64,
+                doc,
+            })
+            .collect()
+    } else {
+        let kept = if docs.len() >= old.len() && docs[..old.len()] == *before.list(coll) {
+            old.len()
+        } else {
+            0
+        };
+        let mut next = old[..kept].last().map_or(0, |r| r.pos + 1);
+        docs.iter()
+            .enumerate()
+            .map(|(i, doc)| {
+                if i < kept {
+                    return Row {
+                        key: old[i].key.clone(),
+                        pos: old[i].pos,
+                        doc,
+                    };
+                }
+                let pos = if kept == 0 {
+                    i as i64
+                } else {
+                    next.max(i as i64)
+                };
+                next = pos + 1;
+                Row {
+                    key: format!("#{pos}"),
+                    pos,
+                    doc,
+                }
+            })
+            .collect()
+    };
+    unique(coll, rows)
 }
 
 fn diff_fields(before: &Value, after: &Value) -> Value {
@@ -435,31 +513,33 @@ fn write(conn: &Connection, actor: &Actor, before: &State, after: &State) -> Res
     let mut records = Vec::new();
     let mut rows = Vec::new();
     for coll in Collection::ALL {
-        let old = keyed(coll, before.list(coll))?;
-        let new = keyed(coll, after.list(coll))?;
-        for (key, (i, x)) in &new {
-            let prev = old.get(key);
-            if prev == Some(&(*i, *x)) {
+        let old = old_rows(coll, before)?;
+        let new = new_rows(coll, &old, before, after)?;
+        let by_key: BTreeMap<&str, &Row> = old.iter().map(|r| (r.key.as_str(), r)).collect();
+        for r in &new {
+            let prev = by_key.get(r.key.as_str());
+            if prev.is_some_and(|p| p.pos == r.pos && p.doc == r.doc) {
                 continue;
             }
-            rows.push((coll, key.clone(), Some((*i, *x))));
-            if prev.map(|p| p.1) != Some(*x) {
-                coll.validate(x)?;
+            rows.push((coll, r.key.clone(), Some((r.pos, r.doc))));
+            if prev.map(|p| p.doc) != Some(r.doc) {
+                coll.validate(r.doc)?;
                 records.push(RecordChange {
                     coll,
-                    key: key.clone(),
-                    before: prev.map(|p| p.1),
-                    after: Some(x),
+                    key: r.key.clone(),
+                    before: prev.map(|p| p.doc),
+                    after: Some(r.doc),
                 });
             }
         }
-        for (key, (_, x)) in &old {
-            if !new.contains_key(key) {
-                rows.push((coll, key.clone(), None));
+        let kept: std::collections::BTreeSet<&str> = new.iter().map(|r| r.key.as_str()).collect();
+        for r in &old {
+            if !kept.contains(r.key.as_str()) {
+                rows.push((coll, r.key.clone(), None));
                 records.push(RecordChange {
                     coll,
-                    key: key.clone(),
-                    before: Some(x),
+                    key: r.key.clone(),
+                    before: Some(r.doc),
                     after: None,
                 });
             }
@@ -511,7 +591,7 @@ fn write(conn: &Connection, actor: &Actor, before: &State, after: &State) -> Res
         if let Some((pos, doc)) = row {
             conn.execute(
                 "INSERT INTO records VALUES (?, ?, ?, ?) ON CONFLICT(coll, key) DO UPDATE SET pos = excluded.pos, doc = excluded.doc",
-                params![coll.name(), key, *pos as i64, dumps(doc)],
+                params![coll.name(), key, *pos, dumps(doc)],
             )?;
         }
     }
