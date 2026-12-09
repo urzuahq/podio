@@ -1,9 +1,10 @@
 ---
 Stable-Id: 01M9DFBXRGS0SQV7QPTYPJEZ3N
-Status: Proposed
+Status: Accepted
 Date: 2026-12-09
+Accepted: 2026-12-09
 Author: beauwilliams
-Deciders:
+Deciders: beauwilliams
 ---
 # 2 — The engine is written in Rust and ported in layers against the conformance examples
 
