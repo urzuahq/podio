@@ -1,0 +1,283 @@
+# State v1
+
+Status: draft. Schema for meta values and record docs: [`schema/state-docs.v1.schema.json`](../schema/state-docs.v1.schema.json).
+
+Everything podio tracks for a scope lives in one store: the roster, PRs, decisions, todos, risks, deploys, messages, spend and the event log. The status page, the digest and every record command read and write it. This spec is the store as the running engine uses it, so a second engine can share the same file: the Rust engine reads and writes it beside the running one, and the two are shadow-checked against it (ADR-2, MILE-2).
+
+Times are RFC 3339 with an offset, to the second; any offset is valid (the running engine writes local time, a new engine may write `+00:00`). A `due` may also be a bare date. JSON is UTF-8, not ASCII-escaped.
+
+## Where a store lives
+
+One store per scope. A scope name is lowercase letters, digits and dashes, starting with a letter or digit, at most 41 characters. The store is a SQLite file at `<root>/<scope>/<file>`; the root and the file name are configuration, and an engine sharing a store with the running engine is configured to the same path. The file is created mode 0600 and opened in WAL mode with a busy timeout of at least 120 seconds.
+
+A store holds exactly one scope. Nothing in it refers to another scope's records.
+
+Security settings (sign-in, gates switched off) are not in the store.
+
+## Tables
+
+```sql
+CREATE TABLE meta    (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE records (coll TEXT NOT NULL, key TEXT NOT NULL, pos INTEGER NOT NULL, doc TEXT NOT NULL,
+                      PRIMARY KEY (coll, key));
+CREATE TABLE events  (id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL, actor TEXT NOT NULL,
+                      kind TEXT NOT NULL, key TEXT, payload TEXT NOT NULL);
+CREATE INDEX events_kind ON events (kind, id);
+```
+
+- **meta**: one row per scope setting or counter. `value` is JSON text.
+- **records**: one row per item of a collection. `doc` is the item as a JSON value. `pos` is the item's index in its collection; a collection is read in `pos` order. `key` is the doc's key field as a string, or `#<pos>` for a collection without one. Two items with the same key in one collection are refused.
+- **events**: the append-only log (see Events).
+
+## Meta
+
+The meta table read as one object is `$defs.meta`. Unknown meta keys are kept as they are. A missing key means its default.
+
+| Key | Type | Default | Meaning | Changed by |
+|---|---|---|---|---|
+| `format` | `1` | `1` | Store format version (see Versioning). New in v1. | the engine |
+| `scope` | string | the scope | The scope this store belongs to. | the engine |
+| `seq` | integer | `0` | Last id handed out. Decisions, todos, risks, deploys, messages and inbox items share it: each new one takes `seq + 1`. | the engine |
+| `title` | string | | The page's title. | central |
+| `timezone` | IANA zone | | Zone the page and digest show times in. | central |
+| `headline` | string or null | | A line central pins at the top of the page. | central |
+| `answerers` | logins | `[]` | Page logins allowed to answer decisions and act on cards. | central |
+| `github_logins` | object | | Page login to GitHub login. | central |
+| **Policy** | | | | |
+| `merge` | `person`, `class`, `auto` | `class` | Who merges a PR: always the person, by its class, or the domain unless the class needs a person. | central to tighten; the person on the page to loosen |
+| `deploy` | `ask`, `auto` | `ask` | Whether a deploy waits for the person. | same |
+| `release` | `deploy`, `domain` | `deploy` | Who releases. | same |
+| `guard` | class names | `[]` | Classes only the person merges. | same; removing a class loosens |
+| `policy_set` | time | | Last policy change. | the engine |
+| `policy_via` | object | `{}` | Per policy key: `{via: chat or page, by, when, decision}`. A loosened value counts only with `via: page`. | the engine |
+| `pr_owners` | object | | `<owner/repo>` or `*` to the domain that owns PR work for it (see Ownership). | central |
+| **Wake** | | | | |
+| `central_wake` | `never`, `urgent`, `default` | `default` | Which messages wake central; the rest wait in its inbox. | central |
+| `central_pull` | `ask`, `hourly`, `hourly-until-idle` | `ask` | Central's pull cadence. | central |
+| `page_wake` | `always`, `follow` | `follow` | `always`: a page action wakes its owner, central included, whatever `central_wake` says. | central |
+| `last_pull` | time | | Central's last pull. | the engine |
+| `idle_since` | time | | Central went idle; absent while active. | the engine |
+| `pull_needed_since` | time | | A request arrived while central was idle. | the engine |
+| **Page** | | | | |
+| `last_build` | time | | Last page build. | the engine |
+| `reported` | strings | | Settled items central has already been shown: `d<id>`, `t<id>done`, `t<id>skip`, `t<id>n<i>`. | the engine |
+
+`migrated_from` records that the store was imported from an older single-file format; readers skip it. `merge_owners`, `accept_repos` and `apply_repos` are retired and may be dropped on any write.
+
+## Collections
+
+Each collection's doc is a `$defs` entry. "Open" means the running engine stores fields beyond those listed (a schema with `additionalProperties: true`); "closed" means it doesn't (`false`). Any engine keeps fields it doesn't know (see Versioning), open or closed.
+
+| Collection | Key | `$defs` | Open |
+|---|---|---|---|
+| `threads` | `name` | `thread` | open |
+| `prs` | `url` | `pr` | open |
+| `decisions` | `id` | `decision` | open |
+| `todos` | `id` | `todo` | open |
+| `risks` | `id` | `risk` | closed |
+| `deploys` | `id` | `deploy` | closed |
+| `messages` | `id` | `message` | closed |
+| `inbox` | `id` | `inbox` | closed |
+| `spend` | position | `spend` | closed |
+| `changes` | position | `change` | closed |
+| `observe_off` | position | `observe_off` | closed |
+| `usage` | `msg_id` | `usage` | closed (new, see Additions) |
+| `tasks` | `id` | `task` | closed (new, see Additions) |
+
+Required fields are in bold.
+
+### threads: the roster
+
+| Field | Type | Meaning | Changed by |
+|---|---|---|---|
+| **`name`** | string | Roster name; `domain/<name>` actors are this name. | central |
+| **`tier`** | `central`, `domain`, `deploy`, `host`, `legacy` | Kind of thread. Older stores may hold other tiers; read them as `legacy`. | central |
+| `thread_id`, `env`, `machine`, `link` | strings | Where the thread runs and how to reach it. | central |
+| `repo` | `owner/name` | Its main repo. | central |
+| `outcome` | string | What the domain owns. | central, the domain |
+| **`state`** | `moving`, `waiting`, `blocked`, `idle`, `done` | Its own report of where it is. | central, the domain |
+| `note` | string | A line on its state. | central, the domain |
+| `next` | string, at most 200 | Its next step. | central, the domain |
+| `parked_until` | time | Asleep until then. | central, the domain |
+| `waiting_on` | `<thread>[:<milestone>]` | Who it waits on. | central, the domain |
+| `finished` | strings, last 30 | Milestones it finished. | central, the domain |
+| `budget`, `period` | number, `week` or `month` | Spend budget in dollars per period. | central |
+| **`added`**, `updated` | time | Joined; last self-report. | the engine |
+
+`thread set` lets central set any field, so the doc is open.
+
+### prs: tracked pull requests
+
+| Field | Type | Meaning | Changed by |
+|---|---|---|---|
+| **`url`**, **`repo`**, **`number`** | | The PR. | `pr add` |
+| **`added`** | time | First tracked. | the engine |
+| `domain` | name or null | Owning domain (see Ownership). | `pr add` |
+| `handed_by` | name | The domain that handed it to `domain`. | `pr add` |
+| **`class`** | string | Risk class from garita, or `unknown`. | `pr add` |
+| `needs_person` | boolean | garita says the class needs a person. | `pr add` |
+| `garita` | object | garita's verdict: `source`, `enforced`, `approvals`, `author_counts`, `required`. | `pr add` |
+| `user_class` | string | The class the person gave it, while a repo is observed. | `pr user-class` |
+| `title`, `state`, `merged_at`, `checked` | | From GitHub: `state` is `draft`, `running`, `failing`, `conflicts`, `green`, `merged` or `closed`; `checked` is the last read. | the engine |
+| `gates` | object | Per gate: `state`, `why`, `head`, `triggered_at`, `by` (null for a gate that did not run), `mode`, `wait`. | the engine |
+
+### decisions: questions for the person
+
+| Field | Type | Meaning | Changed by |
+|---|---|---|---|
+| **`id`** | integer | From `seq`. | the engine |
+| **`title`**, `what`, `why`, `recommendation` | strings | The question. | the owner |
+| `replies` | strings | The exact answers offered. | the owner |
+| `domain`, `owner` | name | The domain it is about; the domain that created it. No `owner` means central's. Older stores hold other strings in `domain`. | the engine |
+| `urgent`, `page` | booleans | Urgent; answerable on the page (`false`: only in its thread). | the owner |
+| `links` | `[{label, url}]` | | the owner |
+| **`since`**, `edited` | time | | the engine |
+| `answered_at`, `answer`, `via`, `by`, `auth`, `free` | | The answer, `chat` or `page`, who, how the page signed them in, and whether it was in their own words. | central (chat), the page |
+| `closed_at`, `closed` | | Closed without an answer, and why. | the owner |
+| `policy`, `applied_at`, `superseded` | | A policy loosening this decision applies: `{key, on: {reply: value}}`. | the engine |
+
+A decision is settled once `answered_at` or `closed_at` is set; a settled decision isn't edited or answered again.
+
+### todos: things only the person can do, and cards
+
+| Field | Type | Meaning | Changed by |
+|---|---|---|---|
+| **`id`**, **`title`**, **`since`** | | | the owner |
+| `why`, `size`, `due`, `steps`, `links` | | | the owner |
+| `domain`, `owner` | name | As for decisions. A domain can't move its todo to another domain. | the engine |
+| `notes` | `[{when, via, by, text, auth}]` | Notes from the person or the engine. | the person, the engine |
+| `done_at`, `done_via`, `done_by`, `done_auth` | | Done. | the person (page), central (chat) |
+| `skipped_at`, `skipped_via`, `skipped`, `skipped_by`, `skipped_auth` | | Not doing, and why. | same |
+| `merge` | object | A Merge or Approve card: `url` and the 40-hex `head` it is pinned to, plus `approve_only`, `needs_approval`, `red`, `when_green`, `pending`, and what GitHub is doing with it (`awaiting`, `queued`, `auto`, `queue_ejected`, `auto_off`). | `ready`, the page |
+| `accept`, `apply` | objects | An Accept card (`repo`, `branch`, `record`, `id`, `set`, `also`) or an Apply card (`repo`, `branch`, `patch`, `sha256`, `files`). | the owner |
+| `merge_check`, `accept_check`, `apply_check`, `gates` | objects | What the engine last found when checking the card. | the engine |
+| `edited` | time | | the engine |
+
+A todo is open until `done_at` or `skipped_at` is set. `checked` on a PR and `merge_check` on a todo are refreshed often and their updates are not logged.
+
+### risks, deploys
+
+**risks**: **`id`**, **`title`**, `detail`, **`level`** (`low`, `medium`, `high`), `due`. Central adds and removes them.
+
+**deploys**: **`id`**, `title`, `domain`, `commits`, **`rollback`** (how to undo, or "not possible"), `verify`, `hand`, **`state`** (`queued`, `waiting`, `deploying`, `done`, `failed`, `rolled-back`), **`requested`**, `tag`, `finished`, `verified`. At most one deploy is `deploying` at a time.
+
+### messages, inbox
+
+**messages** are what a thread sent to another thread: **`id`**, **`to`** (roster name), **`kind`** (`report`, `request`, `decision-needed`, `fyi`, `ack`, `reply`), `ref`, **`sent`**, **`needs_reply`**, **`summary`** (at most 120), **`text`** (with its `FROM · KIND · REF` header), **`delivered`**, `route` (`local`, `ssh`, `mcp`), `delivered_at`, `error`, `replied_at`. A domain sends only to central. Older stores hold messages with only `summary`, no `text` or `delivered`; they read as delivered.
+
+**inbox** is central's: messages to central that did not wake it, and page outcomes. **`id`**, **`from`**, **`kind`**, `ref`, **`at`**, `woke`, `wake_asked`, **`summary`** (at most 160), **`text`**, `read_at`. Only central reads it; anyone may check their own unread count.
+
+### spend, changes, observe_off
+
+**spend**: **`domain`**, **`amount`** (dollars), `what`, **`when`**. A measured row adds `measured: true`, `price_version`, `session`, `tokens` (`in`, `out`, `read`, `w5m`, `w1h`) and `unpriced` (model to message count). A domain adds only its own.
+
+**changes**: **`when`**, **`text`**: one line per change worth showing in the digest.
+
+**observe_off**: a string per repo whose class verdicts are enforced rather than observed.
+
+These three have no key field, so their key is the position. Rows are only appended; removing one renumbers the rest.
+
+## Events
+
+`events` is append-only: no engine updates or deletes a row. `ts` is when it was written, `actor` who did it, `key` what it is about (a record key, a PR url, a receipt id, a domain), `payload` JSON.
+
+Every write through a transaction logs what it changed, in the same transaction:
+
+| Kind | Payload |
+|---|---|
+| `<item>.add` | the new doc |
+| `<item>.update` | `{set: {field: new value}, unset: [field]}` (or `{before, after}` when the doc isn't an object) |
+| `<item>.remove` | the doc as it was |
+| `meta.set` | `{before, after}` |
+| `meta.unset` | `{before}` |
+
+`<item>` is the collection name less a final `s`: `thread`, `pr`, `decision`, `todo`, `risk`, `deploy`, `message`, `inbox`, `spend`, `change`, `observe_off`, `usage`, `task`. Not logged: an update that only sets `checked` or `merge_check`, and changes to `seq`, `reported`, `last_build` and `last_pull`. An import writes one `migrate` event and no per-record events.
+
+Other kinds record things that happened outside the records, each written on its own:
+
+| Kind | Key | Payload |
+|---|---|---|
+| `proof.receipt` | receipt id | `{receipt}` |
+| `proof.verified`, `proof.rejected` | receipt id | `{receipt, pr, head, problems}` |
+| `settlement` | task id | `{settlement, task, outcome, verified, problems, ...}` |
+| `audit.result`, `audit.skipped`, `audit.setup_failed`, `audit.void` | receipt id | the audit's result, or `{receipt, why}` for a void |
+| `gate.triggered`, `gate.state`, `gate.skipped` | PR url | `{gate, head, by}`, `{gate, head, from, to, why}` |
+| `merge.approved`, `merge.awaiting`, `merge.queued`, `merge.auto_on`, `merge.auto_off`, `merge.ejected`, `merge.done`, `merge.failed`, `merge.override`, `merge.strategy_fallback`, `merge.batch` | PR url | `{todo, head, by, ...}` |
+| `approve.done`, `approve.failed` | PR url | `{todo, head, by, ...}` |
+| `apply.done`, `apply.failed`, `accept.run` | local checkout path | `{todo, by, commit, error, ...}` |
+| `domain.lesson` | domain | `{topic, text, pr?}`; `topic` is `ci`, `flaky`, `review`, `fix`, `repo` or `other` |
+| `guard.would_deny`, `guard.denied` | rule | `{tier, thread, tool, input, rule, mode, session, count}` |
+| `security.changed` | setting | `{key, from, to, scope, via}` |
+| `github.read_fallback` | `github_reads` | `{why}`: a GitHub read fell back to another token |
+
+A domain's lessons exist only as `domain.lesson` events. Older stores also hold `steward.lesson`; read it as `domain.lesson`. Events written from the page carry `auth` in the payload. A reader ignores kinds it doesn't know.
+
+## Transactions
+
+- **One writer at a time.** Every change runs in one `BEGIN IMMEDIATE` transaction: read meta and every known collection, change them, write only the rows that differ and their events, `COMMIT`. Anything that fails rolls the whole transaction back. A writer that finds the store busy waits (the busy timeout); it doesn't retry a half-done change.
+- **Standalone events** (the second events table above) are single inserts outside a record transaction.
+- **Readers** never lock writers out (WAL). A reader sees whole transactions only, never part of one. A reader that needs meta and records consistent with each other reads them in one read transaction. A reader must not assume that `seq` or the row set is unchanged between two separate reads.
+- An engine never holds a write transaction while it waits on GitHub, a thread or the person.
+
+## Actors and ownership
+
+An actor is `central`, or `<tier>/<name>`: `domain/<name>`, `task/<name>`, `user/<login>` (the person on the page), `kit/<part>` (the engine's own processes, e.g. `kit/page`). An engine takes it from `PODIO_ACTOR`, else `central`. Older stores hold other tiers in the log; they are history.
+
+- **Scope.** An actor acts in one scope, the store it opened (`PODIO_SCOPE`).
+- **Central** may change anything in the scope.
+- **A domain** may set only its own thread's `state`, `note`, `outcome`, `next`, `parked_until`, `waiting_on` and `finished`. A decision or todo it adds is stamped `domain` and `owner` with its name, and it may change or remove only items it owns; an item without `owner` is central's. It records only its own PRs, spend and lessons, and messages only central.
+- **PRs.** A PR has one owning domain, `pr.domain`. `pr add` by a domain sets itself as owner. A domain may hand a PR it owns (or a new one) to the domain `pr_owners` names for the repo (or `*`); the PR then records `handed_by`. Central may set any owner.
+- **What a domain's commands also touch.** Beyond the above, a domain's commands may: raise `meta.seq` and set `idle_since` and `pull_needed_since`; append to `changes` and `inbox`; add or update deploys whose `domain` is its own; add messages to central and update them while they stay addressed to central. Messages carry no sender, so "its own messages" is checked by `to`, not by sender.
+- **The person** acts through the page as `user/<login>`, and only if the login is in `answerers`: answering a decision, Done, Not doing and notes on a todo, and the card buttons. In the store that is: updating decisions and todos (never adding or removing them), appending to `changes` and `inbox`, raising `meta.seq`, and the policy meta keys. Loosening a policy counts only from the page; which fields each button may set is the command's rule, not the store's.
+- **A task** (`task/<name>`) changes no records; it may only append events. What it reports reaches the store through its domain.
+- **The engine's processes** (`kit/<part>`) may change what central may.
+
+## Versioning
+
+- `meta.format` is the store format; this spec is `1`. A store without it is format 1. An engine refuses to write a store whose format it doesn't know, and may read it.
+- **Unknown doc fields are kept.** An engine rewrites a doc with every field it read, changed or not, including ones it doesn't know. Likewise unknown meta keys and unknown collections are left as they are: an engine writes only the meta keys and collections it changed. This is what lets the two engines share one store while one of them has fields the other doesn't.
+- Adding an optional field or a collection is not a format change. Changing a field's meaning or type, or a key, is, and bumps `format`.
+- Where the Rust engine is stricter than the running engine on a malformed doc, this spec is tightened, not the engine loosened (ADR-2).
+
+## Additions in v1 from accepted RFCs
+
+Each says whether the running engine already has it. All are optional to a reader: a store without them is valid v1.
+
+### PR ownership and coverage (RFC-2): has it, but `head` is new
+
+- `pr.domain`, `pr.handed_by` and `meta.pr_owners` are as above. The running engine has them.
+- **Uncovered** is derived, not stored: an open PR (`state` not `merged` or `closed`) with no open todo whose `merge.url` is the PR, not counting a card the merge queue ejected at its pinned head (that one is back with the domain). The running engine has this. RFC-2 also asks that the card be pinned at the PR's current head; that needs `pr.head` (40 or 64 hex, refreshed from GitHub like `state`), which is **new**.
+- **Unowned** is derived: an uncovered PR whose `domain` is not a roster thread of tier `domain` with `state` other than `done`. The running engine has this. Unowned PRs are central's to reassign.
+
+### Usage and pricing (RFC-2): new
+
+- **`usage`** collection, key `msg_id`, closed: **`thread`** (roster name or actor), `domain`, `task`, `session`, **`msg_id`**, **`ts`**, **`model`**, and token counts **`input`**, **`output`**, **`cache_read`**, **`cache_write_5m`**, **`cache_write_1h`**. One row per distinct assistant message, synthetic ones skipped; writing a row whose `msg_id` exists changes nothing. Written by the engine when a session is recorded; a domain records only its own threads' and tasks'.
+- Rows hold tokens, never dollars. A thread's usage counts for its domain; a task agent's also for its `task`, and through the task's settlement for its PR.
+- **`meta.pricing`**: a list of `{model, from, input, output, cache_read, cache_write_5m, cache_write_1h}`, dollars per million tokens, `from` a date. A usage row is priced by the row for its exact `model` with the latest `from` on or before its `ts`; a row with no price is reported as unpriced, not as zero. **`meta.pricing_version`** names the table and changes with every edit to it; every report names it. Changed by central.
+- The running engine instead prices a whole session when it is recorded, with a built-in table, and stores the result as a `spend` row with `measured: true`. Those rows stay valid. A report must not count a session both from `usage` and from a measured `spend` row with the same `session`.
+- Estimates stay `spend` rows, marked `estimate: true` (**new**), and are never summed with measured spend.
+
+### Store version for the waiting line (RFC-3): new
+
+- **`meta.version`**: an integer that every committed write transaction that changes a record or meta key raises by one, in the same transaction. `podio waiting --line` and the page show it, and a line whose version is below the page's is stale.
+- The running engine doesn't write it, so `meta.version` alone goes stale whenever only the running engine writes. A store's version is therefore the larger of `meta.version` and the highest `events.id`, and a write sets `meta.version` to that plus one. Changes to `format` and `version` are not logged; no command sets either directly.
+
+### Tasks (RFC-4): new
+
+**`tasks`** collection, key `id`, closed. One row per task, holding its current attempt; earlier attempts are in its `task.update` events.
+
+| Field | Type | Meaning | Changed by |
+|---|---|---|---|
+| **`id`** | string | The task's id from its task.v1 document. | the domain, at dispatch |
+| **`attempt`** | integer, from 1 | Which attempt this is; a re-post or a fall-back to `local` raises it. | the engine |
+| **`domain`** | name | The domain that dispatched it, and owns it. | the engine |
+| **`executor`** | string | The executor running it: `local` or a configured name. | the domain, at dispatch |
+| `rule` | string | The executor's trust rule, `receipts` or `review`, at dispatch. | the engine |
+| `handle` | string or null | The executor's handle for the attempt. | the engine, from `dispatch` |
+| **`state`** | `dispatched`, `running`, `collected`, `verified`, `failed`, `cancelled` | Where it is: `collected` once the result is in, `verified` or `failed` once `settle` has run. | the engine |
+| `deliverable` | `{repo, pr, head}` or null | The pinned PR head the work is at. | the engine, from `collect` or the settlement |
+| `reviewer` | string or null | The reviewer whose recommendation counted (`review` rule). | the engine, from `collect` |
+| `payout_ref` | string or null | The executor's payout reference. | the engine, from `collect` or `confirm` |
+| **`dispatched_at`**, `updated` | time | | the engine |
+
+The task document, the settlement and `settle`'s steps are not copied into the row: the settlement is its `settlement` event (keyed by task id) and the verdict its state. The running engine has `settlement` events but no `tasks` collection.

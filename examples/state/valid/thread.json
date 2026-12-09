@@ -1,0 +1,4 @@
+{"name": "app", "tier": "domain", "thread_id": "00000000-0000-4000-8000-000000000001", "env": "00000000-0000-4000-8000-0000000000e1",
+ "machine": "box-1", "repo": "example/app", "outcome": "The app ships its login page", "state": "moving",
+ "budget": 60.0, "period": "week", "added": "2026-12-01T09:00:00+00:00", "updated": "2026-12-09T08:30:00+00:00",
+ "note": "login form in review", "next": "merge the form, then the session store", "finished": ["MILE-1"]}

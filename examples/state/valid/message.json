@@ -1,0 +1,3 @@
+{"id": 40, "to": "app", "kind": "request", "ref": "decision 12", "sent": "2026-12-09T09:30:00+00:00", "needs_reply": true,
+ "summary": "Standard PRs now merge on class", "text": "FROM: central · KIND: request · REF: decision 12\n\nStandard PRs now merge on class.\n",
+ "delivered": true, "route": "local", "delivered_at": "2026-12-09T09:30:01+00:00"}

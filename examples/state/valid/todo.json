@@ -1,0 +1,4 @@
+{"id": 14, "title": "Merge app#7: Add the login form", "since": "2026-12-09T08:41:00+00:00", "domain": "app", "owner": "app",
+ "size": "1 tap", "merge": {"url": "https://github.com/example/app/pull/7", "head": "1f0e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c"},
+ "notes": [{"when": "2026-12-09T08:45:00+00:00", "via": "page", "by": "person@example.com", "text": "looks good", "auth": "passkey"}],
+ "done_at": "2026-12-09T08:50:00+00:00", "done_via": "page", "done_by": "person@example.com"}
