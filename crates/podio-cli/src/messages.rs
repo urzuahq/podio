@@ -2,15 +2,17 @@
 
 use std::process::ExitCode;
 
-use podio_state::{Actor, Store};
+use podio_state::{Actor, Collection, Error, State, Store};
 use serde_json::Value;
 
 use crate::scope::Ctx;
 
 mod cost;
+mod deliver;
 mod inbox;
 mod ledger;
 mod out;
+mod send;
 mod spend;
 mod time;
 mod waiting;
@@ -29,6 +31,14 @@ pub enum Cmd {
     Undelivered,
     /// Spend ledger: add | report | measure.
     Spend(spend::Args),
+    /// Message a roster thread with the standard header, and log it.
+    Send(send::Args),
+    /// Mark a sent message as answered.
+    Replied(send::Id),
+    /// Mark a message sent by hand (t3_thread_send) as delivered.
+    Delivered(send::Id),
+    /// Retry delivering a message that did not arrive.
+    Resend(send::Id),
 }
 
 pub fn run(cmd: Cmd, ctx: &Ctx) -> ExitCode {
@@ -45,12 +55,14 @@ fn dispatch(cmd: Cmd, ctx: &Ctx) -> Result<ExitCode> {
     let who = actor_of(ctx)?;
     match cmd {
         Cmd::Waiting(a) => waiting::run(ctx, a)?,
-        Cmd::Inbox(a) if !a.reads_only() => return Ok(hand_off()),
         Cmd::Inbox(a) => inbox::run(ctx, &who, a)?,
         Cmd::Owed => ledger::run_owed(ctx)?,
         Cmd::Undelivered => ledger::run_undelivered(ctx)?,
-        Cmd::Spend(a) if spend::is_add(&a) => return Ok(hand_off()),
-        Cmd::Spend(a) => spend::run(ctx, a)?,
+        Cmd::Spend(a) => spend::run(ctx, &who, a)?,
+        Cmd::Send(a) => return send::run(ctx, &who, a),
+        Cmd::Replied(a) => send::replied(ctx, &who, a)?,
+        Cmd::Delivered(a) => send::delivered(ctx, &who, a)?,
+        Cmd::Resend(a) => return send::resend(ctx, &who, a),
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -114,9 +126,32 @@ fn find<'a>(items: &'a [Value], key: &str, value: &str, what: &str) -> Result<&'
         .ok_or_else(|| format!("no {what} {}", out::repr(value)))
 }
 
-/// Runs this command in the engine named by `PODIO_FALLBACK`, for what this build doesn't do yet.
-fn hand_off() -> ExitCode {
-    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
-    eprintln!("podio: {}", crate::fallback::hand_off_args(&args));
-    ExitCode::from(1)
+fn find_mut<'a>(
+    st: &'a mut State,
+    coll: Collection,
+    id: &str,
+    what: &str,
+) -> Result<&'a mut Value> {
+    st.list_mut(coll)
+        .iter_mut()
+        .find(|it| out::display(it.get("id")) == id)
+        .ok_or_else(|| format!("no {what} {}", out::repr(id)))
+}
+
+/// One write transaction. A failure the command reports in its own words rolls the change back
+/// and comes out as that text.
+fn tx<T>(ctx: &Ctx, who: &Actor, f: impl FnOnce(&mut State) -> Result<T>) -> Result<T> {
+    scope_name(ctx)?;
+    let mut store = ctx.open()?;
+    let mut said = None;
+    let done = store.edit(who, |st| {
+        f(st).map_err(|m| {
+            said = Some(m);
+            Error::Invalid {
+                field: String::new(),
+                message: String::new(),
+            }
+        })
+    });
+    done.map_err(|e| said.unwrap_or_else(|| e.to_string()))
 }

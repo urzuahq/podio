@@ -2,7 +2,9 @@
 """Copy a store and add what the message sequences need: roster threads with routes, inbox items,
 undelivered and owed messages, open decisions and cards, PRs, and spend inside the current week.
 
-  fixture.py SOURCE DEST
+  fixture.py SOURCE DEST [never|urgent|default]
+
+The optional third argument sets how central is woken.
 """
 import datetime
 import json
@@ -24,7 +26,7 @@ def count(db, coll):
     return db.execute("SELECT COUNT(*) FROM records WHERE coll = ?", (coll,)).fetchone()[0]
 
 
-def main(source, dest):
+def main(source, dest, wake=None):
     shutil.copyfile(source, dest)
     db = sqlite3.connect(dest, isolation_level=None)
     now = datetime.datetime.now().astimezone().replace(microsecond=0)
@@ -32,6 +34,7 @@ def main(source, dest):
     t = lambda doc: {"tier": "domain", "state": "moving", "added": ago(days=30), **doc}
     put(db, "threads", [
         t({"name": "Docs", "thread_id": "t-docs", "budget": 25.0, "period": "month"}),
+        t({"name": "api", "budget": 10.0}),
         t({"name": "Flaky", "thread_id": "t-fail"}),
         t({"name": "Remote", "thread_id": "t-remote", "env": "env-remote"}),
         t({"name": "Far", "thread_id": "t-far", "env": "env-far", "machine": "far-box"}),
@@ -94,10 +97,13 @@ def main(source, dest):
         {"domain": "Billing", "amount": 7, "what": "int", "when": ago(minutes=2)},
         {"domain": "Billing", "amount": 1, "what": "old", "when": ago(days=60)},
     ], count(db, "spend"))
-    for k, v in (("seq", 24), ("last_pull", ago(hours=3)), ("central_pull", "hourly")):
+    metas = [("seq", 24), ("last_pull", ago(hours=3)), ("central_pull", "hourly"), ("idle_since", ago(hours=2))]
+    if wake:
+        metas.append(("central_wake", wake))
+    for k, v in metas:
         db.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", (k, json.dumps(v)))
     db.close()
 
 
 if __name__ == "__main__":
-    main(*sys.argv[1:3])
+    main(*sys.argv[1:4])

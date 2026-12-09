@@ -191,53 +191,102 @@ fn civil(z: i64) -> (i64, i64, i64) {
     (yoe + era * 400 + i64::from(m <= 2), m, d)
 }
 
-#[cfg(unix)]
-mod hand_off {
-    use super::*;
-    use std::os::unix::fs::PermissionsExt;
-
-    fn engine(root: &Root) -> PathBuf {
-        let path = root.0.join("engine.sh");
-        std::fs::write(
-            &path,
-            "#!/bin/sh\necho \"scope=$PODIO_SCOPE actor=$PODIO_ACTOR args=$*\"\n",
-        )
+fn roster(root: &Root) {
+    root.store()
+        .edit(&Actor::Central, |st| {
+            st.list_mut(Collection::Threads).extend([
+                json!({"name": "api", "tier": "domain", "state": "moving", "added": "2026-12-01T00:00:00+00:00", "budget": 10.0}),
+                json!({"name": "boss", "tier": "central", "state": "moving", "added": "2026-12-01T00:00:00+00:00"}),
+            ]);
+            Ok(())
+        })
         .unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        path
-    }
+}
 
-    fn run(root: &Root, fallback: &std::path::Path, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_podio"))
-            .args(args)
-            .env("PODIO_STATE_ROOT", &root.0)
-            .env("PODIO_FALLBACK", fallback)
-            .env("PODIO_SCOPE", "other")
-            .env("PODIO_ACTOR", "central")
-            .output()
-            .unwrap()
-    }
+#[test]
+fn send_without_a_route_logs_it_undelivered() {
+    let root = Root::new();
+    roster(&root);
+    let o = root.podio(&[
+        "send",
+        "api",
+        "hello there",
+        "--kind",
+        "request",
+        "--needs-reply",
+    ]);
+    assert!(o.status.success());
+    assert_eq!(
+        stdout(&o),
+        "FROM: central · KIND: request · REF: -\n\nhello there\n"
+    );
+    assert!(String::from_utf8_lossy(&o.stderr).contains("logged as not delivered"));
+    let lost: Value = serde_json::from_str(&stdout(&root.podio(&["undelivered"]))).unwrap();
+    assert_eq!(lost[0]["id"], 1);
+    let o = root.podio(&["delivered", "1"]);
+    assert_eq!(stdout(&o), "{\"id\": 1, \"delivered\": true}\n");
+    assert_eq!(stdout(&root.podio(&["undelivered"])), "[]\n");
+    let o = root.podio(&["replied", "1"]);
+    assert_eq!(stdout(&o), "{\"id\": 1, \"replied\": true}\n");
+    assert_eq!(stdout(&root.podio(&["owed"])), "[]\n");
+}
 
-    #[test]
-    fn leading_globals_become_variables_for_a_handed_off_command() {
-        let root = Root::new();
-        let out = run(
-            &root,
-            &engine(&root),
-            &["--scope", "demo", "--as", "domain/api", "inbox"],
-        );
-        assert!(stdout(&out).contains("scope=demo actor=domain/api args=inbox"));
-    }
+#[test]
+fn send_to_central_waits_in_the_inbox_until_read() {
+    let root = Root::new();
+    roster(&root);
+    let o = root.podio(&[
+        "send",
+        "central",
+        "fyi text\nmore",
+        "--kind",
+        "fyi",
+        "--from",
+        "domain/api",
+    ]);
+    let v: Value = serde_json::from_str(&stdout(&o)).unwrap();
+    assert_eq!(v["inbox"], true);
+    assert_eq!(v["woke"], false);
+    assert_eq!(
+        stdout(&root.podio(&["inbox"])),
+        "* #1 fyi domain/api -: fyi text\n"
+    );
+    assert_eq!(stdout(&root.podio(&["inbox"])), "inbox: nothing unread\n");
+    let events = root.store().events(Some("inbox.update"), 0).unwrap();
+    assert_eq!(events.len(), 1);
+}
 
-    #[test]
-    fn a_fallback_that_is_this_binary_is_refused() {
-        let root = Root::new();
-        let out = run(
-            &root,
-            std::path::Path::new(env!("CARGO_BIN_EXE_podio")),
-            &["--scope", "demo", "inbox"],
-        );
-        assert!(!out.status.success());
-        assert!(String::from_utf8_lossy(&out.stderr).contains("names this binary"));
+#[test]
+fn spend_add_reports_thresholds() {
+    let root = Root::new();
+    roster(&root);
+    let o = root.podio(&["spend", "add", "api", "6", "--what", "x"]);
+    let v: Value = serde_json::from_str(&stdout(&o)).unwrap();
+    assert_eq!(v["percent"], 60);
+    assert_eq!(v["crossed"], json!([50]));
+    assert_eq!(v["stop"], false);
+    let o = root.podio(&["spend", "add", "api", "5", "--what", "y"]);
+    let v: Value = serde_json::from_str(&stdout(&o)).unwrap();
+    assert_eq!(v["crossed"], json!([80, 100]));
+    assert_eq!(v["stop"], true);
+    let changes = root.store().list(Collection::Changes).unwrap();
+    assert_eq!(changes.len(), 2);
+}
+
+#[test]
+fn spend_add_session_records_usage_once() {
+    let root = Root::new();
+    roster(&root);
+    let t = format!(
+        "{}/../../examples/conformance/transcript.jsonl",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    for _ in 0..2 {
+        let o = root.podio(&["spend", "add", "api", "--session", &t, "--what", "s"]);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     }
+    assert_eq!(root.store().list(Collection::Spend).unwrap().len(), 2);
+    let usage = root.store().list(Collection::Usage).unwrap();
+    assert_eq!(usage.len(), 4);
+    assert_eq!(usage[0]["domain"], "api");
 }

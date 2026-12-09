@@ -18,7 +18,6 @@ pub struct Ctx {
     pub actor: String,
 }
 
-#[expect(dead_code, reason = "the record and message commands use it")]
 impl Ctx {
     pub fn actor(&self) -> Result<Actor, String> {
         if self.actor.is_empty() {
