@@ -34,7 +34,7 @@ The study has one real shared run, a PR mix that differs between periods, and a 
 
 ### The PR steward domain
 
-The **PR steward** is an ordinary domain launched from a template the scope configures (`podio launch domain pr-steward --template pr-steward`), on the roster like any other. A scope runs one. Its job:
+The **PR steward** is an ordinary domain launched from a template the scope configures (`podio launch domain pr-steward --template pr-steward`), on the roster like any other. A scope runs one, and it covers every repo the scope's orchestrator works in: when one orchestrator runs a whole organisation's repos, that organisation has one PR steward. Its job:
 
 - take each PR it owns to a Merge card (`podio ready`), a merge when its class needs no person, or a close;
 - brief task agents for failing checks, conflicts and review findings, and do trivial fixes itself (a re-run, a rebase with no conflicts);
