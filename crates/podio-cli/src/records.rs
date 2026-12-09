@@ -101,7 +101,7 @@ fn execute(cmd: Cmd, ctx: &Ctx) -> Res {
 }
 
 fn actor(ctx: &Ctx) -> Res<Actor> {
-    let named = &ctx.actor;
+    let named = ctx.actor.as_deref().unwrap_or("central");
     let name_ok = |n: &str| {
         n.chars()
             .next()
