@@ -276,11 +276,19 @@ mod tests {
         path
     }
 
+    /// Through `sh`, not exec: another test's fork can still hold the fresh script open for
+    /// writing, which makes exec fail with ETXTBSY.
+    fn sh(script: &std::path::Path) -> Command {
+        let mut c = Command::new("sh");
+        c.arg(script);
+        c
+    }
+
     #[test]
     fn a_grandchild_holding_the_pipes_times_out_the_delivery() {
         let t3 = script("hang", "sleep 30 &\ncat >/dev/null");
         let started = Instant::now();
-        let o = run(Command::new(&t3), "local", "hi", Duration::from_millis(500)).unwrap();
+        let o = run(sh(&t3), "local", "hi", Duration::from_millis(500)).unwrap();
         let _ = std::fs::remove_dir_all(t3.parent().unwrap());
         assert!(started.elapsed() < Duration::from_secs(10));
         assert!(!o.delivered);
@@ -290,7 +298,7 @@ mod tests {
     #[test]
     fn a_clean_exit_with_no_stragglers_is_delivered() {
         let t3 = script("ok", "cat >/dev/null");
-        let o = run(Command::new(&t3), "local", "hi", Duration::from_secs(10)).unwrap();
+        let o = run(sh(&t3), "local", "hi", Duration::from_secs(10)).unwrap();
         let _ = std::fs::remove_dir_all(t3.parent().unwrap());
         assert!(o.delivered);
     }

@@ -1,12 +1,73 @@
 use podio_state::Collection;
-use serde_json::Value;
+use serde_json::{json, Map, Value};
 
-use super::common::{out, Res};
+use super::clock;
+use super::common::{
+    claim, die, domain_of, find, guard_owner, links, log_change, now, obj, out, py_str, repr, text,
+    Res,
+};
 use super::derive::todo_open;
+use super::github::{github_ask_repo, merge_repo, parse_merge, Probe};
 use crate::scope::Ctx;
+
+#[derive(clap::Args, Clone)]
+pub struct Fields {
+    #[arg(long)]
+    why: Option<String>,
+    #[arg(long)]
+    domain: Option<String>,
+    #[arg(long)]
+    due: Option<String>,
+    /// label=url
+    #[arg(long)]
+    link: Vec<String>,
+    /// One step per flag, in order.
+    #[arg(long)]
+    step: Vec<String>,
+    /// e.g. '5 min', 'needs the Mac'.
+    #[arg(long)]
+    size: Option<String>,
+    /// The PR the page's Merge button merges, at this exact head sha.
+    #[arg(long, value_name = "URL@SHA")]
+    merge: Option<String>,
+    /// An Accept card: REPO BRANCH RECORD. Not supported by this engine yet.
+    #[arg(long, num_args = 3, value_names = ["REPO", "BRANCH", "RECORD"])]
+    accept: Option<Vec<String>>,
+    /// With --accept: also set this field on the record.
+    #[arg(long = "set", value_name = "KEY: VALUE")]
+    sets: Vec<String>,
+    /// With --accept: add VALUE to KEY on another record.
+    #[arg(long, num_args = 2, value_names = ["RECORD", "KEY: VALUE"])]
+    also: Vec<String>,
+    /// An Apply card: REPO BRANCH PATCH. Not supported by this engine yet.
+    #[arg(long, num_args = 3, value_names = ["REPO", "BRANCH", "PATCH"])]
+    apply: Option<Vec<String>>,
+}
 
 #[derive(clap::Subcommand)]
 pub enum Verb {
+    /// Add a task for the person.
+    Add {
+        title: Option<String>,
+        #[command(flatten)]
+        f: Fields,
+    },
+    /// Change a task.
+    Set {
+        id: String,
+        /// A new title.
+        text: Option<String>,
+        #[command(flatten)]
+        f: Fields,
+    },
+    /// The person did it.
+    Done { id: String, text: Option<String> },
+    /// The person is not doing it.
+    Skip { id: String, text: Option<String> },
+    /// Add a note from the person.
+    Note { id: String, text: Option<String> },
+    /// Remove a task.
+    Rm { id: String },
     /// Things only the person can do; open ones unless --all.
     List {
         #[arg(long)]
@@ -14,13 +75,194 @@ pub enum Verb {
     },
 }
 
-pub fn run(verb: Verb, ctx: &Ctx) -> Res {
-    match verb {
-        Verb::List { all } => {
-            let docs = super::read(ctx)?.list(Collection::Todos)?;
-            let docs: Vec<Value> = docs.into_iter().filter(|t| all || todo_open(t)).collect();
-            out(&Value::Array(docs));
-            Ok(())
+fn todo_fields(t: &mut Value, f: &Fields, probe: &Probe) -> Res {
+    if f.accept.is_some() || f.apply.is_some() {
+        return die("--accept and --apply cards are not supported by this engine yet; use the running engine for them");
+    }
+    if !f.sets.is_empty() || !f.also.is_empty() {
+        return die("--set and --also go with --accept");
+    }
+    let o = obj(t);
+    for (k, v) in [
+        ("why", &f.why),
+        ("domain", &f.domain),
+        ("due", &f.due),
+        ("size", &f.size),
+    ] {
+        if let Some(v) = v {
+            o.insert(k.into(), json!(v));
         }
     }
+    if let Some(due) = f.due.as_deref().filter(|d| !d.is_empty()) {
+        if clock::parse(due).is_none() {
+            return die(format!("invalid isoformat string: {}", repr(due)));
+        }
+    }
+    if !f.step.is_empty() {
+        o.insert("steps".into(), json!(f.step));
+    }
+    if !f.link.is_empty() {
+        o.insert("links".into(), links(&f.link)?);
+    }
+    if let Some(m) = f.merge.as_deref().filter(|m| !m.is_empty()) {
+        o.insert("merge".into(), parse_merge(m, probe)?);
+    }
+    Ok(())
+}
+
+fn push_note(t: &mut Value, stamp: &Value) {
+    let o = obj(t);
+    match o.get_mut("notes").and_then(Value::as_array_mut) {
+        Some(a) => a.push(stamp.clone()),
+        None => {
+            o.insert("notes".into(), json!([stamp]));
+        }
+    }
+}
+
+/// Mark a todo done, skipped or noted, from chat.
+fn settle(st: &mut podio_state::State, i: usize, action: &str, text_arg: Option<String>) -> Res {
+    let text_arg = text_arg.filter(|t| !t.is_empty());
+    let (id, title) = {
+        let t = &st.list(Collection::Todos)[i];
+        (py_str(t.get("id")), py_str(t.get("title")))
+    };
+    let when = now();
+    let mut stamp = Map::new();
+    stamp.insert("when".into(), json!(when));
+    stamp.insert("via".into(), json!("chat"));
+    if let Some(x) = &text_arg {
+        stamp.insert("text".into(), json!(x));
+    }
+    let stamp = Value::Object(stamp);
+    let line;
+    {
+        let t = &mut st.list_mut(Collection::Todos)[i];
+        if action == "note" {
+            if text_arg.is_none() {
+                return die(format!("todo {id}: a note needs text"));
+            }
+            push_note(t, &stamp);
+            line = format!("Note on a task of yours: {title}.");
+        } else {
+            if !todo_open(t) {
+                return die(format!("todo {id}: already settled"));
+            }
+            let o = obj(t);
+            if action == "done" {
+                o.insert("done_at".into(), json!(when));
+                o.insert("done_via".into(), json!("chat"));
+                if text_arg.is_some() {
+                    push_note(t, &stamp);
+                }
+                line = format!("You did: {title}.");
+            } else {
+                o.insert("skipped_at".into(), json!(when));
+                o.insert("skipped_via".into(), json!("chat"));
+                o.insert(
+                    "skipped".into(),
+                    json!(text_arg.as_deref().unwrap_or("not doing it")),
+                );
+                line = format!("You're not doing: {title}.");
+            }
+        }
+    }
+    log_change(st, &line);
+    Ok(())
+}
+
+fn asks_for_github(title: Option<&str>, f: &Fields) -> Option<String> {
+    let title = title.filter(|t| !t.is_empty())?;
+    if f.merge.as_deref().is_some_and(|m| !m.is_empty()) {
+        return None;
+    }
+    github_ask_repo(title, f.why.as_deref())
+}
+
+/// Reads GitHub before the transaction opens, for the repos this command will check.
+fn probe(verb: &Verb) -> Probe {
+    let (f, asked) = match verb {
+        Verb::Add { title, f } => (f, asks_for_github(title.as_deref(), f)),
+        Verb::Set { f, .. } => (f, None),
+        _ => return Probe::default(),
+    };
+    let merge = f
+        .merge
+        .as_deref()
+        .filter(|m| !m.is_empty())
+        .and_then(merge_repo);
+    Probe::fetch(asked.into_iter().chain(merge))
+}
+
+pub fn run(verb: Verb, ctx: &Ctx) -> Res {
+    if let Verb::List { all } = verb {
+        let docs = super::read(ctx)?.list(Collection::Todos)?;
+        let docs: Vec<Value> = docs.into_iter().filter(|t| all || todo_open(t)).collect();
+        out(&Value::Array(docs));
+        return Ok(());
+    }
+    let probe = probe(&verb);
+    let result = super::write(ctx, |st, actor| match verb {
+        Verb::Add { title, f } => {
+            let Some(title) = title.filter(|t| !t.is_empty()) else {
+                return die("todo add needs a title: podio todo add \"<what the user must do>\" [--why ...] [--step ...] [--size ...]");
+            };
+            if let Some(repo) = asks_for_github(Some(&title), &f) {
+                if probe.merge_enabled(&repo)?.is_none() {
+                    return die(format!("{repo} lets the page approve and merge its PRs, so don't ask for that as a task. Use `podio ready <pr url>@<head>` (Merge card) or `podio ready <pr url>@<head> --approve-only` (Approve card)"));
+                }
+            }
+            let id = st.next_id();
+            let mut t = json!({"id": id, "title": title, "since": now()});
+            todo_fields(&mut t, &f, &probe)?;
+            claim(actor, &mut t, "todo")?;
+            st.list_mut(Collection::Todos).push(t);
+            Ok(json!({"id": id}))
+        }
+        Verb::Set { id, text: new, f } => {
+            let i = find(st, Collection::Todos, "id", &id, "todo")?;
+            guard_owner(actor, &st.list(Collection::Todos)[i], "todo")?;
+            let mut t = st.list(Collection::Todos)[i].clone();
+            if let Some(new) = new.filter(|n| !n.is_empty()) {
+                obj(&mut t).insert("title".into(), json!(new));
+            }
+            todo_fields(&mut t, &f, &probe)?;
+            if let Some(dom) = domain_of(actor) {
+                if text(&t, "domain") != Some(dom) {
+                    return die("a domain can't hand its task to another domain; ask central");
+                }
+            }
+            obj(&mut t).insert("edited".into(), json!(now()));
+            st.list_mut(Collection::Todos)[i] = t.clone();
+            Ok(t)
+        }
+        Verb::Done { id, text } => settle_cmd(st, actor, &id, "done", text),
+        Verb::Skip { id, text } => settle_cmd(st, actor, &id, "skip", text),
+        Verb::Note { id, text } => settle_cmd(st, actor, &id, "note", text),
+        Verb::Rm { id } => {
+            let i = find(st, Collection::Todos, "id", &id, "todo")?;
+            guard_owner(actor, &st.list(Collection::Todos)[i], "todo")?;
+            let t = st.list_mut(Collection::Todos).remove(i);
+            Ok(json!({"removed": t.get("id")}))
+        }
+        Verb::List { .. } => unreachable!(),
+    })?;
+    out(&result);
+    Ok(())
+}
+
+fn settle_cmd(
+    st: &mut podio_state::State,
+    actor: &podio_state::Actor,
+    id: &str,
+    action: &str,
+    text: Option<String>,
+) -> Res<Value> {
+    let i = find(st, Collection::Todos, "id", id, "todo")?;
+    guard_owner(actor, &st.list(Collection::Todos)[i], "todo")?;
+    settle(st, i, action, text)?;
+    let mut out = Map::new();
+    out.insert("id".into(), st.list(Collection::Todos)[i]["id"].clone());
+    out.insert(action.into(), json!(true));
+    Ok(Value::Object(out))
 }

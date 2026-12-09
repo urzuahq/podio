@@ -1,10 +1,17 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Seconds since the epoch. A time without an offset is read as UTC: the local zone is not
-/// looked up.
+/// Seconds since the epoch. A time without an offset is read as UTC.
 pub fn parse(s: &str) -> Option<i64> {
-    let s = s.trim();
-    if s.len() < 10 || !s.is_char_boundary(10) {
+    parse_in(s, false)
+}
+
+/// Like `parse`, but a time without an offset is read in the local zone.
+pub fn parse_local(s: &str) -> Option<i64> {
+    parse_in(s, true)
+}
+
+fn parse_in(s: &str, local: bool) -> Option<i64> {
+    if s.trim().len() != s.len() || s.len() < 10 || !s.is_char_boundary(10) {
         return None;
     }
     let b = s.as_bytes();
@@ -18,7 +25,7 @@ pub fn parse(s: &str) -> Option<i64> {
         return Some(secs);
     }
     let rest = rest.strip_prefix(['T', 't', ' '])?;
-    let (clock, zone) = match rest.find(['Z', 'z', '+', '-']) {
+    let (clock, zone) = match rest.find(['Z', '+', '-']) {
         Some(i) => rest.split_at(i),
         None => (rest, ""),
     };
@@ -35,7 +42,8 @@ pub fn parse(s: &str) -> Option<i64> {
     }
     secs += h * 3600 + mi * 60 + sec;
     let offset = match zone {
-        "" | "Z" | "z" => 0,
+        "" if local => return Some(zone::epoch_of(secs)),
+        "" | "Z" => 0,
         z => {
             let sign = if z.starts_with('-') { -1 } else { 1 };
             let z = &z[1..];
@@ -45,10 +53,101 @@ pub fn parse(s: &str) -> Option<i64> {
                 None if z.len() == 2 => (num(z)?, 0),
                 None => return None,
             };
-            sign * (oh * 3600 + om * 60)
+            let total = oh * 3600 + om * 60;
+            if total >= 86_400 {
+                return None;
+            }
+            sign * total
         }
     };
     Some(secs - offset)
+}
+
+#[cfg(all(unix, target_pointer_width = "64"))]
+mod zone {
+    use std::ffi::{c_char, c_int, c_long};
+
+    #[repr(C)]
+    struct Tm {
+        sec: c_int,
+        min: c_int,
+        hour: c_int,
+        mday: c_int,
+        mon: c_int,
+        year: c_int,
+        wday: c_int,
+        yday: c_int,
+        isdst: c_int,
+        gmtoff: c_long,
+        zone: *const c_char,
+    }
+
+    extern "C" {
+        fn tzset();
+        fn mktime(tm: *mut Tm) -> i64;
+        fn localtime_r(t: *const i64, out: *mut Tm) -> *mut Tm;
+    }
+
+    fn blank() -> Tm {
+        Tm {
+            sec: 0,
+            min: 0,
+            hour: 0,
+            mday: 0,
+            mon: 0,
+            year: 0,
+            wday: 0,
+            yday: 0,
+            isdst: -1,
+            gmtoff: 0,
+            zone: std::ptr::null(),
+        }
+    }
+
+    /// The instant whose local wall clock reads `civil` (seconds counted as if the wall clock were UTC).
+    pub fn epoch_of(civil: i64) -> i64 {
+        let (y, m, d) = super::civil_from_days(civil.div_euclid(86_400));
+        let rem = civil.rem_euclid(86_400);
+        let mut tm = blank();
+        tm.sec = (rem % 60) as c_int;
+        tm.min = (rem % 3600 / 60) as c_int;
+        tm.hour = (rem / 3600) as c_int;
+        tm.mday = d as c_int;
+        tm.mon = (m - 1) as c_int;
+        tm.year = (y - 1900) as c_int;
+        // SAFETY: `tm` is a fully initialised `struct tm` of the platform's layout.
+        let t = unsafe {
+            tzset();
+            mktime(&mut tm)
+        };
+        if t == -1 {
+            civil
+        } else {
+            t
+        }
+    }
+
+    /// Seconds east of UTC in the local zone at instant `t`.
+    pub fn offset_at(t: i64) -> i64 {
+        let mut tm = blank();
+        // SAFETY: both pointers refer to live values of the right types.
+        unsafe {
+            tzset();
+            localtime_r(&t, &mut tm);
+        }
+        tm.gmtoff
+    }
+}
+
+#[cfg(not(all(unix, target_pointer_width = "64")))]
+mod zone {
+    pub fn epoch_of(civil: i64) -> i64 {
+        civil
+    }
+
+    pub fn offset_at(_: i64) -> i64 {
+        0
+    }
 }
 
 fn num(s: &str) -> Option<i64> {
@@ -88,6 +187,32 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
     (yoe + era * 400 + i64::from(m <= 2), m, d)
 }
 
+/// `YYYY-MM-DDTHH:MM:SS+00:00`.
+pub fn iso(secs: i64) -> String {
+    let (y, m, d) = civil_from_days(secs.div_euclid(86_400));
+    let rem = secs.rem_euclid(86_400);
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}+00:00",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60
+    )
+}
+
+/// `YYYY-MM-DDTHH:MM:SS+HH:MM` in the local zone.
+pub fn iso_local(secs: i64) -> String {
+    let off = zone::offset_at(secs);
+    let wall = iso(secs + off);
+    let sign = if off < 0 { '-' } else { '+' };
+    let off = off.abs();
+    format!(
+        "{}{sign}{:02}:{:02}",
+        &wall[..19],
+        off / 3600,
+        off % 3600 / 60
+    )
+}
+
 pub fn now_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -120,6 +245,30 @@ mod tests {
         assert_eq!(parse("2026-02-30"), None);
         assert_eq!(parse("soon"), None);
         assert_eq!(parse("2026-12-09T09:00:05Z"), Some(1_796_806_805));
+    }
+
+    #[test]
+    fn surrounding_whitespace_and_day_long_offsets_are_refused() {
+        for bad in [
+            " 2026-12-09",
+            "2026-12-09 ",
+            "2026-12-09\n",
+            "2026-12-09T09:00:00+24:00",
+            "2026-12-09T09:00:00-24:00",
+            "2026-12-09T09:00:00+23:60",
+            "2026-12-09T09:00:00+2400",
+            "2026-12-09T09:00:00z",
+        ] {
+            assert_eq!(parse(bad), None, "{bad:?}");
+        }
+        assert_eq!(
+            parse("2026-12-09T09:00:00+23:59"),
+            parse("2026-12-08T09:01:00Z")
+        );
+        assert_eq!(
+            parse("2026-12-09T09:00:00+00:60"),
+            parse("2026-12-09T08:00:00Z")
+        );
     }
 
     #[test]

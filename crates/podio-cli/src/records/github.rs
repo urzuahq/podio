@@ -1,0 +1,524 @@
+use std::collections::HashMap;
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::{mpsc, LazyLock};
+use std::time::{Duration, Instant};
+
+use base64::Engine;
+use regex::{Regex, RegexBuilder};
+use serde_json::Value;
+
+use super::common::{die, repr, Res};
+
+const CONFIG: &str = ".podio/config.yml";
+const GH_TIMEOUT: Duration = Duration::from_secs(60);
+const MERGE_VIA: [&str; 4] = ["auto", "queue", "auto-merge", "watch"];
+
+fn ci(pattern: &str) -> Regex {
+    RegexBuilder::new(pattern)
+        .case_insensitive(true)
+        .build()
+        .expect("pattern compiles")
+}
+
+static GITHUB_ASK: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+    [
+        r"\bapprove\b.*\bon github\b",
+        r"\b(?:approve|merge)\s+(?:the\s+|this\s+|that\s+)?(?:pr|pull request)\b",
+        r"\b(?:approve|merge)\s+(?:[\w.-]+/)?[\w.-]+#\d+",
+        r"\bplease\s+(?:approve|merge)\b",
+        r"github\.com/[^\s/]+/[^\s/]+/pull/\d+.*\b(?:approve|merge)\b|\b(?:approve|merge)\b.*github\.com/[^\s/]+/[^\s/]+/pull/\d+",
+    ]
+    .into_iter()
+    .map(ci)
+    .collect()
+});
+
+static PREAPPROVAL: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+    [
+        r"\bmerge\b[\w\s,'-]{0,40}?\b(?:on|when|once|after|if)\s+(?:(?:ci|checks?|it|they)\s+(?:is|are|goes?|turns?)\s+)?green\b",
+        r"\b(?:ok(?:ay)?|fine|go ahead|safe|clear(?:ed)?|good)\s+to\s+(?:auto-?)?merge\b",
+        r"\b(?:approve|authori[sz]e|allow)\s+(?:auto-?)?merging\b",
+        r"\bpre-?approv\w*\b",
+        r"\b(?:can|may|should)\s+(?:i|we|you)\s+(?:auto-?)?merge\b",
+    ]
+    .into_iter()
+    .map(ci)
+    .collect()
+});
+
+static OWNER_REPO: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"github\.com/([A-Za-z0-9-]+)/([A-Za-z0-9._-]+)/pull/\d+|\b([A-Za-z0-9-]+)/([A-Za-z0-9._-]+)#\d+")
+        .expect("pattern compiles")
+});
+
+static MERGE_URL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^https://github\.com/([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))/([A-Za-z0-9._-]{1,100})/pull/([1-9][0-9]{0,9})$")
+        .expect("pattern compiles")
+});
+
+fn owner_repo(text: &str) -> Option<String> {
+    let m = OWNER_REPO.captures(text)?;
+    let pick = |a, b| m.get(a).or_else(|| m.get(b)).map(|x| x.as_str());
+    Some(format!("{}/{}", pick(1, 3)?, pick(2, 4)?))
+}
+
+enum Event {
+    Out(Vec<u8>),
+    Err(Vec<u8>),
+    Exit(std::io::Result<ExitStatus>),
+}
+
+fn kill_group(pid: u32) {
+    let _ = Command::new("kill")
+        .args(["-s", "KILL", "--", &format!("-{pid}")])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+/// Runs `cmd` for at most `limit`, then kills its process group and stops waiting on its pipes.
+fn run_bounded(mut cmd: Command, limit: Duration) -> (bool, String, String) {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return (false, String::new(), format!("cannot run gh: {e}")),
+    };
+    let pid = child.id();
+    let (tx, rx) = mpsc::channel();
+    if let Some(mut pipe) = child.stdout.take() {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut pipe, &mut buf);
+            let _ = tx.send(Event::Out(buf));
+        });
+    }
+    if let Some(mut pipe) = child.stderr.take() {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut pipe, &mut buf);
+            let _ = tx.send(Event::Err(buf));
+        });
+    }
+    std::thread::spawn(move || {
+        let _ = tx.send(Event::Exit(child.wait()));
+    });
+    let deadline = Instant::now() + limit;
+    let (mut out, mut err, mut status) = (None, None, None);
+    let mut take = |ev| match ev {
+        Event::Out(b) => out = Some(b),
+        Event::Err(b) => err = Some(b),
+        Event::Exit(s) => status = Some(s),
+    };
+    let mut done = 0;
+    while done < 3 {
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(ev) => {
+                take(ev);
+                done += 1;
+            }
+            Err(_) => break,
+        }
+    }
+    let overdue = done < 3;
+    if overdue {
+        kill_group(pid);
+        // What the killed group had already closed is still worth reading.
+        while let Ok(ev) = rx.recv_timeout(Duration::from_millis(200)) {
+            take(ev);
+        }
+    }
+    let text = |b: Option<Vec<u8>>| String::from_utf8_lossy(&b.unwrap_or_default()).into_owned();
+    let (so, se) = (text(out), tail(&text(err)));
+    match status {
+        _ if overdue => (
+            false,
+            so,
+            format!("gh did not finish within {} s", limit.as_secs().max(1)),
+        ),
+        Some(Ok(s)) => (s.success(), so, se),
+        Some(Err(e)) => (false, so, format!("cannot run gh: {e}")),
+        None => (false, so, "gh ended without a status".into()),
+    }
+}
+
+fn tail(err: &str) -> String {
+    let chars: Vec<char> = err.trim().chars().collect();
+    chars[chars.len().saturating_sub(1000)..].iter().collect()
+}
+
+/// `gh` with an argv list: whether it succeeded, its stdout and the tail of its stderr.
+fn gh(args: &[&str]) -> (bool, String, String) {
+    let mut cmd = Command::new("gh");
+    cmd.args(args);
+    run_bounded(cmd, GH_TIMEOUT)
+}
+
+fn config_paths() -> Vec<String> {
+    let mut paths = vec![CONFIG.to_string()];
+    if let Some(extra) = std::env::var_os("PODIO_LEGACY_REPO_CONFIG") {
+        paths.extend(
+            extra
+                .to_string_lossy()
+                .split(':')
+                .filter(|p| !p.is_empty())
+                .map(str::to_string),
+        );
+    }
+    paths
+}
+
+fn config_label() -> String {
+    let paths = config_paths();
+    match paths.split_first() {
+        Some((first, rest)) if !rest.is_empty() => format!("{first} (or {})", rest.join(", ")),
+        _ => CONFIG.to_string(),
+    }
+}
+
+static YAML11_BOOL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:yes|Yes|YES|true|True|TRUE|on|On|ON|no|No|NO|false|False|FALSE|off|Off|OFF)$")
+        .expect("pattern compiles")
+});
+
+/// `page.<key>` as `yaml.safe_load` reads it: a YAML 1.1 word counts only when it is written
+/// plain as that value; any form this can't vouch for reads as a string.
+fn yaml11_bool(v: &Value, text: &str, key: &str) -> Option<bool> {
+    if let Value::Bool(b) = v {
+        return Some(*b);
+    }
+    let word = v.as_str().filter(|w| YAML11_BOOL.is_match(w))?;
+    if !plain_value(text, key, word) {
+        return None;
+    }
+    Some(matches!(
+        word.to_ascii_lowercase().as_str(),
+        "yes" | "true" | "on"
+    ))
+}
+
+/// Whether some `<key>: <word>` is the node the parser reads as `page.<key>`. Each candidate's
+/// word is swapped for `[]`: only a plain scalar in that value position turns `page.<key>` into
+/// a list. Quoted and block scalars, a later duplicate key or `page`, and text inside another
+/// scalar all leave it a string. Each try parses the whole text, so a config with more
+/// candidates than a real one has reads as a string.
+fn plain_value(text: &str, key: &str, word: &str) -> bool {
+    const MAX_TRIES: usize = 8;
+    let Ok(pair) = Regex::new(&format!(
+        r"\b{}[ \t]*:\s*({})\b",
+        regex::escape(key),
+        regex::escape(word)
+    )) else {
+        return false;
+    };
+    let spans: Vec<_> = pair
+        .captures_iter(text)
+        .filter_map(|c| c.get(1))
+        .take(MAX_TRIES + 1)
+        .collect();
+    if spans.len() > MAX_TRIES {
+        return false;
+    }
+    spans.iter().any(|m| {
+        let swapped = format!("{}[]{}", &text[..m.start()], &text[m.end()..]);
+        yaml_serde::from_str::<Value>(&swapped)
+            .ok()
+            .and_then(|doc| doc.get("page")?.get(key).cloned())
+            == Some(Value::Array(Vec::new()))
+    })
+}
+
+/// The repo config text on its default branch, trying `.podio/config.yml` then the extra
+/// paths of `PODIO_LEGACY_REPO_CONFIG`; `Ok(None)` when none exists.
+fn repo_config_text(repo: &str) -> Result<Option<String>, String> {
+    for path in config_paths() {
+        let (ok, so, se) = gh(&["api", &format!("repos/{repo}/contents/{path}")]);
+        if !ok {
+            if se.contains("404") || se.contains("Not Found") {
+                continue;
+            }
+            return Err(format!("can't read {repo}'s {path}: {se}"));
+        }
+        let text = serde_json::from_str::<Value>(&so)
+            .ok()
+            .and_then(|v| v.get("content")?.as_str().map(str::to_string))
+            .and_then(|c| {
+                let c: String = c.split_whitespace().collect();
+                base64::engine::general_purpose::STANDARD.decode(c).ok()
+            })
+            .and_then(|b| String::from_utf8(b).ok());
+        return match text {
+            Some(t) => Ok(Some(t)),
+            None => Err(format!("can't read {repo}'s {path}: not a file")),
+        };
+    }
+    Ok(None)
+}
+
+/// `None` if `<owner>/<repo>` lets the page merge its PRs, else why not.
+fn merge_enabled(repo: &str) -> Option<String> {
+    let label = config_label();
+    let text = match repo_config_text(repo) {
+        Ok(Some(t)) => t,
+        Ok(None) => return Some(format!("{repo} has no {label} on its default branch")),
+        Err(e) => return Some(e),
+    };
+    let doc: Result<Value, _> = yaml_serde::from_str(&text);
+    let doc = match doc {
+        Ok(d) => d,
+        Err(e) => return Some(format!("{repo}'s {label} doesn't parse: {e}")),
+    };
+    let page = doc.get("page").filter(|p| p.is_object());
+    let via = page.and_then(|p| p.get("merge_via"));
+    if let Some(v) = via {
+        if !v.as_str().is_some_and(|v| MERGE_VIA.contains(&v)) {
+            return Some(format!(
+                "{repo}'s {label}: page.merge_via must be one of {}",
+                MERGE_VIA.join(", ")
+            ));
+        }
+    }
+    let merge = page
+        .and_then(|p| p.get("merge"))
+        .and_then(|m| yaml11_bool(m, &text, "merge"));
+    if merge == Some(true) {
+        None
+    } else {
+        Some(format!("{repo}'s {label} doesn't set page.merge: true"))
+    }
+}
+
+/// What GitHub said about each repo, fetched before the write transaction opens: a transaction
+/// never waits on GitHub.
+#[derive(Default)]
+pub struct Probe(HashMap<String, Option<String>>);
+
+impl Probe {
+    pub fn fetch(repos: impl IntoIterator<Item = String>) -> Self {
+        let mut seen = HashMap::new();
+        for repo in repos {
+            seen.entry(repo.clone())
+                .or_insert_with(|| merge_enabled(&repo));
+        }
+        Probe(seen)
+    }
+
+    /// `None` if `repo` lets the page merge its PRs, else why not.
+    pub fn merge_enabled(&self, repo: &str) -> Res<Option<String>> {
+        match self.0.get(repo) {
+            Some(r) => Ok(r.clone()),
+            None => die(format!(
+                "the records changed while {repo} was being read on GitHub; run the command again"
+            )),
+        }
+    }
+}
+
+/// `<owner>/<repo>` when a task title asks the person to approve or merge a PR on GitHub.
+pub fn github_ask_repo(title: &str, why: Option<&str>) -> Option<String> {
+    if !GITHUB_ASK.iter().any(|r| r.is_match(title)) {
+        return None;
+    }
+    [Some(title), why]
+        .into_iter()
+        .flatten()
+        .find_map(owner_repo)
+}
+
+fn preapproval_repo(texts: &[&str]) -> Option<String> {
+    let joined = texts.join("\n");
+    if !PREAPPROVAL
+        .iter()
+        .chain(GITHUB_ASK.iter())
+        .any(|r| r.is_match(&joined))
+    {
+        return None;
+    }
+    owner_repo(&joined)
+}
+
+fn merge_asks_in(doc: Option<&Value>, scope: &str) -> String {
+    let key = "decision_merge_asks";
+    let get = |section: Option<&Value>| section.and_then(|s| s.get(key)).cloned();
+    doc.and_then(|d| get(d.get("scopes").and_then(|s| s.get(scope))))
+        .or_else(|| doc.and_then(|d| get(d.get("machine"))))
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_else(|| "refuse".into())
+}
+
+/// The scope's `decision_merge_asks` setting from `~/.config/podio/security.json`, the file a
+/// passkey protects; `refuse` when it is missing or unreadable. No environment variable can
+/// point elsewhere, or an agent could loosen the setting.
+fn merge_asks_mode(scope: &str) -> String {
+    let doc = std::env::var_os("HOME")
+        .map(|h| std::path::PathBuf::from(h).join(".config/podio/security.json"))
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok());
+    merge_asks_in(doc.as_ref(), scope)
+}
+
+/// Reads from GitHub what `refuse_merge_preapproval` will need, before the transaction opens.
+pub fn preapproval_probe(scope: &str, texts: &[&str]) -> Probe {
+    if merge_asks_mode(scope) == "allow" {
+        return Probe::default();
+    }
+    Probe::fetch(preapproval_repo(texts))
+}
+
+/// Refuses a decision that asks the person to pre-approve merging a PR of a repo whose page
+/// merges from a card.
+pub fn refuse_merge_preapproval(scope: &str, texts: &[&str], probe: &Probe) -> Res {
+    let mode = merge_asks_mode(scope);
+    if mode == "allow" {
+        return Ok(());
+    }
+    let Some(repo) = preapproval_repo(texts) else {
+        return Ok(());
+    };
+    if probe.merge_enabled(&repo)?.is_some() {
+        return Ok(());
+    }
+    if mode == "warn" {
+        eprintln!(
+            "warning: this decision asks to pre-approve merging a {repo} PR; a text answer never authorizes a merge. Prefer `podio ready <pr url>@<head>`"
+        );
+        return Ok(());
+    }
+    die(format!(
+        "{repo} merges from the page's Merge card, so a decision can't pre-approve a merge: a text answer never authorizes one. Use `podio ready <pr url>@<head>`; its \"Merge when green\" pins the head the person approves"
+    ))
+}
+
+/// `(url, head, <owner>/<repo>)` of `--merge URL@SHA`.
+fn merge_target(v: &str) -> Res<(String, String, String)> {
+    let (url, head) = v.rsplit_once('@').unzip();
+    let m = url.and_then(|u| MERGE_URL.captures(u));
+    let (Some(url), Some(head), Some(m)) = (url, head, m) else {
+        return die(format!(
+            "--merge: expected https://github.com/<owner>/<repo>/pull/<n>@<sha>, got {}",
+            repr(v)
+        ));
+    };
+    if head.len() != 40 || !head.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')) {
+        return die("--merge: the head must be the full 40-character lowercase hex sha");
+    }
+    Ok((url.into(), head.into(), format!("{}/{}", &m[1], &m[2])))
+}
+
+/// The repo a `--merge` value names, when it is well formed.
+pub fn merge_repo(v: &str) -> Option<String> {
+    merge_target(v).ok().map(|(_, _, repo)| repo)
+}
+
+/// `{url, head}` for `--merge URL@SHA`, once the repo has turned the Merge button on.
+pub fn parse_merge(v: &str, probe: &Probe) -> Res<Value> {
+    let (url, head, repo) = merge_target(v)?;
+    if let Some(why) = probe.merge_enabled(&repo)? {
+        return die(format!(
+            "--merge: {why}. The repo turns the Merge button on with `page: {{merge: true}}` in {}",
+            config_label()
+        ));
+    }
+    Ok(serde_json::json!({"url": url, "head": head}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sh(script: &str, limit: Duration) -> (bool, String, String, Duration) {
+        let start = Instant::now();
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", script]);
+        let (ok, so, se) = run_bounded(cmd, limit);
+        (ok, so, se, start.elapsed())
+    }
+
+    #[test]
+    fn a_command_that_finishes_returns_its_output() {
+        let (ok, so, se, _) = sh("echo out; echo err >&2", Duration::from_secs(10));
+        assert!(ok);
+        assert_eq!(so, "out\n");
+        assert_eq!(se, "err");
+    }
+
+    #[test]
+    fn a_command_past_the_deadline_is_killed_with_its_children() {
+        let (ok, _, se, took) = sh("sleep 30 & sleep 30", Duration::from_millis(300));
+        assert!(!ok);
+        assert!(se.contains("did not finish"), "{se}");
+        assert!(took < Duration::from_secs(5), "{took:?}");
+    }
+
+    #[test]
+    fn a_grandchild_holding_the_pipes_does_not_hold_the_caller() {
+        let (_, _, _, took) = sh("sleep 30 & exit 0", Duration::from_millis(300));
+        assert!(took < Duration::from_secs(5), "{took:?}");
+    }
+
+    #[test]
+    fn yaml_one_point_one_words_are_booleans_only_when_plain_in_page() {
+        let read = |t: &str| {
+            let doc = yaml_serde::from_str::<Value>(t).unwrap();
+            yaml11_bool(&doc["page"]["merge"], t, "merge")
+        };
+        assert_eq!(read("page:\n  merge: yes\n"), Some(true));
+        assert_eq!(read("page:\n  # note\n  merge: Off  # no\n"), Some(false));
+        assert_eq!(read("page:\n  merge: true\n"), Some(true));
+        assert_eq!(read("page:\n  merge: \"yes\"\n"), None);
+        assert_eq!(read("page:\n  merge: 'on'\n"), None);
+        assert_eq!(read("page:\n  merge: maybe\n"), None);
+        assert_eq!(read("page:\n  merge: 1\n"), None);
+        assert_eq!(read("page: {merge: on}"), Some(true));
+        assert_eq!(read("page: {via: x, merge: yes}  # c"), Some(true));
+        assert_eq!(read("page: {merge: \"yes\"}\nother: {merge: yes}"), None);
+        let refused = [
+            "other:\n  merge: yes\npage:\n  merge: \"yes\"\n",
+            "page:\n  merge: \"yes\"\n  notes: |\n    merge: yes\n",
+            "page:\n  merge: yes\n  merge: \"yes\"\n",
+            "page:\n  merge: yes\n  merge: !!str yes\n",
+            "page:\n  merge: yes\npage: {merge: \"yes\"}\n",
+            "page: {merge: yes}\npage:\n  merge: \"yes\"\n",
+            "page:\n  notes: \"a\n  merge: yes\n  b\"\n  merge: \"yes\"\n",
+            "page:\n  notes: 'a\n  merge: yes\n  b'\n  merge: \"yes\"\n",
+            "page:\n  notes: [\n  merge: yes\n  ]\n  merge: \"yes\"\n",
+            "page:\n  merge: |-\n    yes\n",
+            "page:\n  merge: \"\\\n    yes\"\n",
+        ];
+        for t in refused {
+            assert_eq!(read(t), None, "{t:?}");
+        }
+        let many =
+            "x:\n".to_string() + &"  merge: yes\n".repeat(20_000) + "page:\n  merge: \"yes\"\n";
+        let started = std::time::Instant::now();
+        assert_eq!(read(&many), None);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(read("page:\r\n  merge: yes\r\n"), Some(true));
+        assert_eq!(
+            read("page:\n  merge: \"yes\"\n  merge: yes\n"),
+            Some(true),
+            "the last key wins"
+        );
+    }
+
+    #[test]
+    fn the_merge_ask_setting_is_the_scopes_then_the_machines_then_refuse() {
+        let doc: Value = serde_json::json!({
+            "machine": {"decision_merge_asks": "warn"},
+            "scopes": {"a": {"decision_merge_asks": "allow"}, "b": {}}
+        });
+        assert_eq!(merge_asks_in(Some(&doc), "a"), "allow");
+        assert_eq!(merge_asks_in(Some(&doc), "b"), "warn");
+        assert_eq!(merge_asks_in(Some(&doc), "c"), "warn");
+        assert_eq!(merge_asks_in(None, "a"), "refuse");
+        assert_eq!(merge_asks_in(Some(&serde_json::json!({})), "a"), "refuse");
+    }
+}
