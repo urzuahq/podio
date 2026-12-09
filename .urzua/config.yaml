@@ -1,0 +1,263 @@
+# podio's records: ADRs, RFCs and milestones, governed by urzua; who may accept them is in authority.
+schema_version: 2
+record_types:
+  adr:
+    dir: docs/adr
+    prefix: ADR
+    required_fields:
+    - Status
+    - Date
+    - Author
+    - Deciders
+    - Stable-Id
+    header_shape: yaml-frontmatter
+    known_fields: [Accepted]
+    relation_fields:
+      date: Date
+      author: Author
+    statuses:
+      values:
+      - Proposed
+      - Accepted
+      - Rejected
+      - Superseded
+      success:
+      - Accepted
+      failure:
+      - Rejected
+      - Superseded
+      implementable:
+      - Accepted
+      initial:
+      - Proposed
+      transitions:
+        Proposed:
+        - Accepted
+        - Rejected
+        Accepted:
+        - Superseded
+  rfc:
+    dir: docs/rfc
+    prefix: RFC
+    required_fields:
+    - Status
+    - Date
+    - Author
+    - Stable-Id
+    header_shape: yaml-frontmatter
+    known_fields: [Accepted, Deciders]
+    relation_fields:
+      date: Date
+      author: Author
+    statuses:
+      values:
+      - Draft
+      - Discussion
+      - Accepted
+      - Rejected
+      - Superseded
+      success:
+      - Accepted
+      failure:
+      - Rejected
+      - Superseded
+      implementable:
+      - Accepted
+      initial:
+      - Draft
+      transitions:
+        Draft:
+        - Discussion
+        - Accepted
+        - Rejected
+        Discussion:
+        - Accepted
+        - Rejected
+        Accepted:
+        - Superseded
+  milestone:
+    dir: docs/milestones
+    prefix: MILE
+    revision_log:
+      marker: '**Revision log**'
+      required: true
+      classes:
+      - substantive
+      - structural
+      - evidence
+      class_column: Class
+      date_column: Date
+      tool_class: structural
+      evidence_class: evidence
+    required_fields:
+    - Status
+    - Phase
+    - Track
+    - Stable-Id
+    header_shape: yaml-frontmatter
+    known_fields:
+    - Implements
+    - Blocked-on
+    - Depends-on
+    - Blocks
+    - Last-audited
+    - Realized-by
+    - Kind
+    - Non-reference-ids
+    statuses:
+      values:
+      - Planned
+      - InProgress
+      - Done
+      - WontDo
+      success:
+      - Done
+      failure:
+      - WontDo
+      progress:
+      - InProgress
+      - Done
+      implementable:
+      - Planned
+      - InProgress
+      - Done
+      initial:
+      - Planned
+      - Done
+      transitions:
+        Planned:
+        - InProgress
+        - Done
+        - WontDo
+        InProgress:
+        - Planned
+        - Done
+        - WontDo
+        Done:
+        - Planned
+        - InProgress
+      delivery:
+        delivered_tiers:
+        - Implemented
+        - Verified
+        unevidenced_tiers:
+        - Not started
+        not_done:
+        - Planned
+        - InProgress
+        set_status: Done
+        items:
+          section: Done means
+          clause_separator: " \u2014 "
+          evidence_marker: 'evidence:'
+          waiver_marker: 'waived:'
+          partial_status: InProgress
+          resolving_tiers:
+          - Specified
+          - Implemented
+          - Verified
+          kind:
+            field: Kind
+            kinds:
+            - name: build
+            - name: decision
+              delivered_tiers:
+              - Specified
+              - Implemented
+              - Verified
+              cited_records: success
+          waiver_categories:
+          - name: not-applicable
+          - name: superseded-by-decision
+            cite: required
+          - name: deferred-to
+            cite: required
+            expires: required
+          - name: process-outcome
+          - name: scope-changed-by-decision
+          pending:
+          - pattern: ^Replace this item
+          - pattern: ^Add one item per criterion
+    sections:
+      from: headings
+      depth: 2
+      unique_headings: true
+      no_skipped_levels: true
+      order:
+        from: template
+      required:
+      - name: Done means
+      exempt_statuses:
+      - WontDo
+    pointer_fields:
+    - Implements
+    - Depends-on
+    - Blocks
+    narrative_fields:
+    - Blocked-on
+rules:
+  diff.decider-required:
+    level: error
+    require_evidence: true
+  header.required-fields: error
+  status.undeclared-value: error
+  status.transition-allowed: error
+  section.required: error
+  filename.title-consistency: warn
+  header.case-variant-key: warn
+  type.dir-matches-nothing: warn
+  identity.collision: warn
+  identity.open-pr-collision: warn
+  type.record-outside-declared-dir: warn
+  config.companion-declaration-missing: warn
+  config.pointer-declaration-missing: warn
+  config.pointer-field-not-known: warn
+  config.pointer-narrative-overlap: warn
+  config.header-none-has-no-required-fields: warn
+  config.relation-field-not-known: warn
+  config.schema-version-outdated: warn
+  filename.identity-pattern: warn
+  config.scope-matches-nothing: warn
+authority:
+  deciders:
+    maintainers:
+      logins:
+      - beauwilliams
+  evidence:
+  - pr-approver
+  decider_table: base
+  waivable: never
+  gates:
+  - type: adr
+    to:
+    - Accepted
+    - Rejected
+    - Superseded
+    by: maintainers
+  - type: rfc
+    to:
+    - Discussion
+    - Accepted
+    - Rejected
+    - Superseded
+    by: maintainers
+  - type: milestone
+    to:
+    - InProgress
+    - Done
+    - WontDo
+    by: maintainers
+  - paths:
+    - .github
+    - .garita
+    - .orch
+    - .urzua/config.yaml
+    - spec
+    - schema
+    - Cargo.toml
+    - Cargo.lock
+    - rust-toolchain.toml
+    - LICENSE
+    by: maintainers
+harness:
+  outside_writes: shared

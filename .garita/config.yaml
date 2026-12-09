@@ -10,6 +10,7 @@ risk:
     - ".github/**"
     - ".garita/**"
     - ".orch/**"
+    - ".urzua/config.yaml"
     - "spec/**"
     - "schema/**"
     - "Cargo.lock"
