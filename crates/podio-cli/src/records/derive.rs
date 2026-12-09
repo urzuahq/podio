@@ -1,0 +1,92 @@
+use podio_state::{Collection, State};
+use serde_json::{json, Value};
+
+use super::common::{is_set, text};
+
+const OBSERVE_TARGET: usize = 20;
+
+pub fn settled(d: &Value) -> bool {
+    is_set(d.get("answered_at")) || is_set(d.get("closed_at"))
+}
+
+pub fn todo_open(t: &Value) -> bool {
+    !(is_set(t.get("done_at")) || is_set(t.get("skipped_at")))
+}
+
+/// A Merge card the merge queue ejected at its pinned head: the owning domain re-cards it.
+fn with_domain(t: &Value) -> bool {
+    let Some(m) = t.get("merge") else {
+        return false;
+    };
+    match m.get("queue_ejected") {
+        Some(q) if is_set(Some(q)) => q.get("head") == m.get("head"),
+        _ => false,
+    }
+}
+
+fn for_user(t: &Value) -> bool {
+    todo_open(t) && !with_domain(t)
+}
+
+fn pr_open(p: &Value) -> bool {
+    !matches!(text(p, "state"), Some("merged" | "closed"))
+}
+
+fn has_card(st: &State, url: &Value) -> bool {
+    st.list(Collection::Todos)
+        .iter()
+        .any(|t| for_user(t) && t.get("merge").and_then(|m| m.get("url")) == Some(url))
+}
+
+pub fn uncovered_prs(st: &State) -> Vec<&Value> {
+    st.list(Collection::Prs)
+        .iter()
+        .filter(|p| pr_open(p) && !p.get("url").is_some_and(|u| has_card(st, u)))
+        .collect()
+}
+
+pub fn observe_report(st: &State, repo: &str) -> Value {
+    let judged: Vec<&Value> = st
+        .list(Collection::Prs)
+        .iter()
+        .filter(|p| text(p, "repo") == Some(repo) && is_set(p.get("user_class")))
+        .collect();
+    let matched = judged
+        .iter()
+        .filter(|p| p.get("class") == p.get("user_class"))
+        .count();
+    let off = st
+        .list(Collection::ObserveOff)
+        .iter()
+        .any(|r| r.as_str() == Some(repo));
+    json!({
+        "repo": repo,
+        "matched": matched,
+        "total": judged.len(),
+        "mode": if off { "enforcing" } else { "observing" },
+        "ready_to_review": !off && judged.len() >= OBSERVE_TARGET,
+        "mismatches": judged
+            .iter()
+            .filter(|p| p.get("class") != p.get("user_class"))
+            .map(|p| p.get("url").cloned().unwrap_or(Value::Null))
+            .collect::<Vec<_>>(),
+    })
+}
+
+pub fn undelivered(st: &State) -> Vec<&Value> {
+    st.list(Collection::Messages)
+        .iter()
+        .filter(|m| m.get("delivered") == Some(&Value::Bool(false)))
+        .collect()
+}
+
+pub fn owed(st: &State) -> Vec<&Value> {
+    st.list(Collection::Messages)
+        .iter()
+        .filter(|m| {
+            is_set(m.get("needs_reply"))
+                && !is_set(m.get("replied_at"))
+                && m.get("delivered") != Some(&Value::Bool(false))
+        })
+        .collect()
+}

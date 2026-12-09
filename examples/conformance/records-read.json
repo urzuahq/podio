@@ -1,0 +1,23 @@
+{"steps": [
+  {"argv": ["thread", "list"]},
+  {"argv": ["pr", "list"]},
+  {"argv": ["pr", "list", "--uncovered"]},
+  {"argv": ["decision", "list"]},
+  {"argv": ["decision", "list", "--all"]},
+  {"argv": ["todo", "list"]},
+  {"argv": ["todo", "list", "--all"]},
+  {"argv": ["risk", "list"]},
+  {"argv": ["deploy", "list"]},
+  {"argv": ["deploy", "list", "--all"]},
+  {"argv": ["log"]},
+  {"argv": ["log", "--json"]},
+  {"argv": ["log", "--since", "3"]},
+  {"argv": ["log", "--since", "3", "--json", "--kind", "meta"]},
+  {"argv": ["log", "--since", "2026-11-01T00:00:00+00:00", "--limit", "2", "--width", "40"]},
+  {"argv": ["log", "--kind", "decision.", "--json"]},
+  {"argv": ["log", "--actor", "central", "--limit", "3"]},
+  {"argv": ["log", "--domain", "Billing"]},
+  {"argv": ["digest"]},
+  {"argv": ["digest", "--days", "90"]},
+  {"argv": ["digest", "--days", "0"]}
+]}

@@ -191,7 +191,7 @@ Every write through a transaction logs what it changed, in the same transaction:
 | `meta.set` | `{before, after}` |
 | `meta.unset` | `{before}` |
 
-`<item>` is the collection name less a final `s`: `thread`, `pr`, `decision`, `todo`, `risk`, `deploy`, `message`, `inbox`, `spend`, `change`, `observe_off`, `usage`, `task`. Not logged: an update that only sets `checked` or `merge_check`, and changes to `seq`, `reported`, `last_build` and `last_pull`. An import writes one `migrate` event and no per-record events.
+`<item>` is the collection name less a final `s`: `thread`, `pr`, `decision`, `todo`, `risk`, `deploy`, `message`, `inbox`, `spend`, `change`, `observe_off`, `usage`, `task`. Not logged: an update that only sets `checked` or `merge_check`, and setting `seq`, `reported`, `last_build` or `last_pull` (removing one is logged as `meta.unset`). An import writes one `migrate` event and no per-record events.
 
 Other kinds record things that happened outside the records, each written on its own:
 
@@ -226,9 +226,10 @@ An actor is `central`, or `<tier>/<name>`: `domain/<name>`, `task/<name>`, `user
 - **Scope.** An actor acts in one scope, the store it opened (`PODIO_SCOPE`).
 - **Central** may change anything in the scope.
 - **A domain** may set only its own thread's `state`, `note`, `outcome`, `next`, `parked_until`, `waiting_on` and `finished`. A decision or todo it adds is stamped `domain` and `owner` with its name, and it may change or remove only items it owns; an item without `owner` is central's. It records only its own PRs, spend and lessons, and messages only central.
-- **PRs.** A PR has one owning domain, `pr.domain`. `pr add` by a domain sets itself as owner. A domain may hand a PR it owns (or a new one) to the domain `pr_owners` names for the repo (or `*`); the PR then records `handed_by`. Central may set any owner.
+- **PRs.** A PR has one owning domain, `pr.domain`. `pr add` by a domain sets itself as owner. A domain may also take a tracked PR that has no owning domain (`pr.domain` null): `pr add` on it sets the domain as owner. A domain may hand a PR it owns (or a new one) to the domain `pr_owners` names for the repo (or `*`); the PR then records `handed_by`. Central may set any owner.
 - **What a domain's commands also touch.** Beyond the above, a domain's commands may: raise `meta.seq` and set `idle_since` and `pull_needed_since`; append to `changes` and `inbox`; add or update deploys whose `domain` is its own; add messages to central and update them while they stay addressed to central. Messages carry no sender, so "its own messages" is checked by `to`, not by sender.
 - **The person** acts through the page as `user/<login>`, and only if the login is in `answerers`: answering a decision, Done, Not doing and notes on a todo, and the card buttons. In the store that is: updating decisions and todos (never adding or removing them), appending to `changes` and `inbox`, raising `meta.seq`, and the policy meta keys. Loosening a policy counts only from the page; which fields each button may set is the command's rule, not the store's.
+- **Events outside a record change.** A domain or task may log only `gate.state`, `gate.triggered`, `guard.denied`, `guard.would_deny`, `proof.*` (`receipt`, `verified`, `rejected`), `settlement`, `audit.*` (`result`, `skipped`, `setup_failed`, `void`) and lessons; a domain logs lessons only keyed by its own name.
 - **A task** (`task/<name>`) changes no records; it may only append events. What it reports reaches the store through its domain.
 - **The engine's processes** (`kit/<part>`) may change what central may.
 
@@ -236,7 +237,7 @@ An actor is `central`, or `<tier>/<name>`: `domain/<name>`, `task/<name>`, `user
 
 - `meta.format` is the store format; this spec is `1`. A store without it is format 1. An engine refuses to write a store whose format it doesn't know, and may read it.
 - **Unknown doc fields are kept.** An engine rewrites a doc with every field it read, changed or not, including ones it doesn't know. Likewise unknown meta keys and unknown collections are left as they are: an engine writes only the meta keys and collections it changed. This is what lets the two engines share one store while one of them has fields the other doesn't.
-- Adding an optional field or a collection is not a format change. Changing a field's meaning or type, or a key, is, and bumps `format`.
+- Adding an optional field or a collection is not a format change. A closed collection (`additionalProperties: false`) gains a field only through a schema update shipped before any engine writes the field, because an engine validates every changed doc against the schema and refuses one with a field the schema doesn't list. Changing a field's meaning or type, or a key, is, and bumps `format`.
 - Where the Rust engine is stricter than the running engine on a malformed doc, this spec is tightened, not the engine loosened (ADR-2).
 
 ## Additions in v1 from accepted RFCs
