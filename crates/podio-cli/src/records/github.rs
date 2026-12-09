@@ -205,25 +205,35 @@ fn yaml11_bool(v: &Value, text: &str, key: &str) -> Option<bool> {
     ))
 }
 
-/// Whether some occurrence of `word`, right after a `:`, is the node the parser reads as
-/// `page.<key>`. Each candidate is swapped for `[]`: only a plain scalar in that value position
-/// turns `page.<key>` into a list. Quoted and block scalars, a later duplicate key or `page`,
-/// and text inside another scalar all leave it a string.
+/// Whether some `<key>: <word>` is the node the parser reads as `page.<key>`. Each candidate's
+/// word is swapped for `[]`: only a plain scalar in that value position turns `page.<key>` into
+/// a list. Quoted and block scalars, a later duplicate key or `page`, and text inside another
+/// scalar all leave it a string. Each try parses the whole text, so a config with more
+/// candidates than a real one has reads as a string.
 fn plain_value(text: &str, key: &str, word: &str) -> bool {
-    let Ok(word_re) = Regex::new(&format!(r"\b{}\b", regex::escape(word))) else {
+    const MAX_TRIES: usize = 8;
+    let Ok(pair) = Regex::new(&format!(
+        r"\b{}[ \t]*:\s*({})\b",
+        regex::escape(key),
+        regex::escape(word)
+    )) else {
         return false;
     };
-    let found = word_re.find_iter(text).any(|m| {
-        if !text[..m.start()].trim_end().ends_with(':') {
-            return false;
-        }
+    let spans: Vec<_> = pair
+        .captures_iter(text)
+        .filter_map(|c| c.get(1))
+        .take(MAX_TRIES + 1)
+        .collect();
+    if spans.len() > MAX_TRIES {
+        return false;
+    }
+    spans.iter().any(|m| {
         let swapped = format!("{}[]{}", &text[..m.start()], &text[m.end()..]);
         yaml_serde::from_str::<Value>(&swapped)
             .ok()
             .and_then(|doc| doc.get("page")?.get(key).cloned())
             == Some(Value::Array(Vec::new()))
-    });
-    found
+    })
 }
 
 /// The repo config text on its default branch, trying `.podio/config.yml` then the extra
@@ -486,6 +496,11 @@ mod tests {
         for t in refused {
             assert_eq!(read(t), None, "{t:?}");
         }
+        let many =
+            "x:\n".to_string() + &"  merge: yes\n".repeat(20_000) + "page:\n  merge: \"yes\"\n";
+        let started = std::time::Instant::now();
+        assert_eq!(read(&many), None);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
         assert_eq!(read("page:\r\n  merge: yes\r\n"), Some(true));
         assert_eq!(
             read("page:\n  merge: \"yes\"\n  merge: yes\n"),
