@@ -8,7 +8,7 @@ Author: beauwilliams
 
 ## Summary
 
-The orchestrator is general: it runs domains toward outcomes, and code is only one kind of outcome. podio has three kinds of agent: one orchestrator (central), domain agents and task agents. There is no steward kind. PR work belongs to a single domain per scope, the **release** domain, whose outcome is "every open PR in the scope reaches a Merge card, a merge or a close". Other domains open PRs and hand them to it. Every open PR without a Merge card shows under the release domain, or as unowned when no release domain is running. Spend is measured from transcript usage and a price table in config; estimates remain only for runs with no transcript.
+The orchestrator is general: it runs domains toward outcomes, and code is only one kind of outcome. podio has three kinds of agent: one orchestrator (central), domain agents and task agents. There is no separate steward kind. PR work belongs to a single domain per scope, the **PR steward**, whose outcome is "every open PR in the scope reaches a Merge card, a merge or a close". Other domains open PRs and hand them to it. Every open PR without a Merge card shows under the PR steward, or as unowned when none is running. Spend is measured from transcript usage and a price table in config; estimates remain only for runs with no transcript.
 
 ## Motivation
 
@@ -20,7 +20,7 @@ The evidence is the study in [docs/research/steward-cost-2026-12-09](../research
 - **The largest cost was ownership nobody could see.** PR agents were a separate kind, kept off central's view. PRs with merge conflicts had no agent and nobody saw it; central then launched duplicates. (Observed in operation; not in the data files.)
 - **The hand-kept spend ledger was about 10x high**: $5 to $10 recorded per PR agent against a measured median of $0.94.
 
-A separate PR agent kind added a tier, a prompt, a guard profile, a launch path and a command family, and its main measured benefit, sharing one context across many PRs, is what a domain already does. The domain already holds the PRs' context and is already on the roster; giving PR work to one release domain removes the floor per PR and the visibility gap together. The context growth is bounded by work that grows context going to fresh task agents (a failing check, a conflict, a review finding is a task with a brief), while the domain keeps only the PR's state.
+A separate PR agent kind added a tier, a prompt, a guard profile, a launch path and a command family, and its main measured benefit, sharing one context across many PRs, is what a domain already does. The domain already holds the PRs' context and is already on the roster; giving PR work to one PR steward domain removes the floor per PR and the visibility gap together. The context growth is bounded by work that grows context going to fresh task agents (a failing check, a conflict, a review finding is a task with a brief), while the domain keeps only the PR's state.
 
 The study has one real shared run, a PR mix that differs between periods, and a merge queue introduced mid-period; the thresholds below are configurable defaults.
 
@@ -29,20 +29,20 @@ The study has one real shared run, a PR mix that differs between periods, and a 
 ### Agents
 
 - **Central** plans across domains and talks to the person. Nothing in it is specific to code.
-- **A domain agent** owns an outcome. What the outcome is, and the prompt template it runs with, is configuration: a product area, research, or the release domain's PR work.
+- **A domain agent** owns an outcome. What the outcome is, and the prompt template it runs with, is configuration: a product area, research, or PR stewardship.
 - **A task agent** does one task in its own worktree and ends with a settlement (ADR-3).
 
-### The release domain
+### The PR steward domain
 
-The **release** domain is an ordinary domain launched from a template the scope configures (`podio launch domain release --template release`), on the roster like any other. A scope runs one. Its job:
+The **PR steward** is an ordinary domain launched from a template the scope configures (`podio launch domain pr-steward --template pr-steward`), on the roster like any other. A scope runs one. Its job:
 
 - take each PR it owns to a Merge card (`podio ready`), a merge when its class needs no person, or a close;
 - brief task agents for failing checks, conflicts and review findings, and do trivial fixes itself (a re-run, a rebase with no conflicts);
 - keep the lessons about the scope's CI, flaky tests and reviewers.
 
-A domain that opens a PR hands it over with `podio pr add <url> --domain release` and goes back to its own outcome; the release domain tells it when the PR merges or needs a decision only that domain can make. Because it is one long-lived agent rather than one per PR, it pays the start-up floor once and keeps one context across many PRs, which is what the study measured as cheapest; because it is a domain, it is visible on the roster and the page. Its context is bounded the same way as any domain's: fix work goes to fresh task agents, and it hands off to a successor when its context grows past the scope's limit.
+A domain that opens a PR hands it over with `podio pr add <url> --domain pr-steward` and goes back to its own outcome; the PR steward tells it when the PR merges or needs a decision only that domain can make. Because it is one long-lived agent rather than one per PR, it pays the start-up floor once and keeps one context across many PRs, which is what the study measured as cheapest; because it is a domain, it is visible on the roster and the page. Its context is bounded the same way as any domain's: fix work goes to fresh task agents, and it hands off to a successor when its context grows past the scope's limit.
 
-A scope that runs no release domain leaves each domain owning the PRs it opens. The engine has no release-specific code path: the release domain uses the same commands, records and page as any other domain, and its name and template are configuration.
+A scope that runs no PR steward leaves each domain owning the PRs it opens. The engine has no steward-specific code path: the PR steward uses the same commands, records and page as any other domain, and its name and template are configuration.
 
 ### Ownership and coverage
 
@@ -73,7 +73,7 @@ What a domain and its task agents learn about a repo's CI, flaky tests and revie
 - **MILE-2:** `pr.domain` ownership, `podio pr list --uncovered`, the unowned rule, the `usage` table, `spend add --session`, `spend measure`, `spend --by` and the `pricing` config in state v1.
 - **MILE-3:** per-PR cost through settlements.
 - **MILE-4:** the uncovered and unowned lists and the spend view on the page.
-- **MILE-5:** transcript adapters and the session-end ingest; prompts for the three kinds, and the `release` domain template as data.
+- **MILE-5:** transcript adapters and the session-end ingest; prompts for the three kinds, and the `pr-steward` domain template as data.
 - **MILE-6:** the shadow week compares measured spend with the running ledger.
 
 ## Alternatives
@@ -85,8 +85,8 @@ What a domain and its task agents learn about a repo's CI, flaky tests and revie
 
 ## Open questions
 
-- At what PR volume should a scope split release work, for example one release domain per repo?
-- "Release" also names the release route (who ships tags and publishes). Does the release domain also ship releases under that route, or only merge?
+- At what PR volume should a scope split PR work, for example one PR steward per repo?
+- Should the PR steward also ship ordinary releases under the release route, or only merge?
 - Should a PR that is queued, or set to merge when checks pass, count as covered without a Merge card when its class needs no person?
 - When should a domain hand off for context size, and is that a general rule for every long-lived agent rather than something PR-specific?
 - Do the study's numbers hold on a second measured period with a comparable PR mix?
