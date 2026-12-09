@@ -66,9 +66,12 @@ fn hosts() -> Result<Vec<Value>> {
 }
 
 /// How to reach a thread: local, over ssh to a host, or only through an MCP tool.
-fn route_for(thread: &Value) -> Result<(&'static str, String)> {
+fn route_for(
+    thread: &Value,
+    here: Option<String>,
+    hosts: impl FnOnce() -> Result<Vec<Value>>,
+) -> Result<(&'static str, String)> {
     let env = thread.get("env");
-    let here = local_env();
     if !truthy(env) || here.as_deref().is_some_and(|h| h == display(env)) {
         return Ok(("local", String::new()));
     }
@@ -102,7 +105,15 @@ fn is_thread_id(s: &str) -> bool {
 
 /// The route to a thread, refusing what would not be sent safely.
 pub fn plan(thread: &Value) -> Result<Plan> {
-    let (how, host) = route_for(thread)?;
+    plan_with(thread, local_env(), hosts)
+}
+
+fn plan_with(
+    thread: &Value,
+    here: Option<String>,
+    hosts: impl FnOnce() -> Result<Vec<Value>>,
+) -> Result<Plan> {
+    let (how, host) = route_for(thread, here, hosts)?;
     if how == "mcp" {
         return Ok(Plan {
             how,
@@ -270,6 +281,7 @@ mod tests {
         let t3 = script("hang", "sleep 30 &\ncat >/dev/null");
         let started = Instant::now();
         let o = run(Command::new(&t3), "local", "hi", Duration::from_millis(500)).unwrap();
+        let _ = std::fs::remove_dir_all(t3.parent().unwrap());
         assert!(started.elapsed() < Duration::from_secs(10));
         assert!(!o.delivered);
         assert_eq!(o.error.as_deref(), Some("timed out"));
@@ -279,6 +291,7 @@ mod tests {
     fn a_clean_exit_with_no_stragglers_is_delivered() {
         let t3 = script("ok", "cat >/dev/null");
         let o = run(Command::new(&t3), "local", "hi", Duration::from_secs(10)).unwrap();
+        let _ = std::fs::remove_dir_all(t3.parent().unwrap());
         assert!(o.delivered);
     }
 
@@ -286,13 +299,14 @@ mod tests {
     fn thread_ids_and_hosts_that_could_be_options_or_shell_are_refused() {
         let thread =
             |id: &str, env: &str| serde_json::json!({"name": "a", "thread_id": id, "env": env});
-        let hosts = std::env::temp_dir().join(format!("podio-hosts-{}.json", std::process::id()));
-        std::fs::write(
-            &hosts,
-            r#"[{"name": "m", "ssh": "-oProxyCommand=x", "env": "far"}, {"name": "n", "ssh": "box", "env": "near"}]"#,
-        )
-        .unwrap();
-        std::env::set_var("PODIO_HOSTS_FILE", &hosts);
+        let plan = |t: &Value| {
+            plan_with(t, None, || {
+                Ok(serde_json::from_str(
+                    r#"[{"name": "m", "ssh": "-oProxyCommand=x", "env": "far"}, {"name": "n", "ssh": "box", "env": "near"}]"#,
+                )
+                .unwrap())
+            })
+        };
         assert!(plan(&thread("t-1", "far")).is_err());
         assert!(plan(&thread("t1; rm -rf ~", "near")).is_err());
         assert_eq!(plan(&thread("t_1-a", "near")).unwrap().route, "ssh");

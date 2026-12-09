@@ -232,11 +232,11 @@ impl Store {
         owner::stamp(actor, &before, &mut after)?;
         {
             let mut trial = tx.savepoint()?;
-            let tried = write(&trial, actor, &before, &after);
+            // The write's own error first: one that aborted the transaction also fails the rollback.
+            write(&trial, actor, &before, &after)?;
             // Explicit, so a failed rollback stops here instead of leaving the trial's rows and events.
             trial.rollback()?;
             trial.commit()?;
-            tried?;
         }
         let out = finish(decided, &mut after)?;
         owner::stamp(actor, &before, &mut after)?;
