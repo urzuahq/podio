@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://raw.githubusercontent.com/urzuahq/podio/main/schema/repo-config.v1.schema.json",
-  "title": "podio repo config v1 (.orch/config.yml)",
+  "title": "podio repo config v1 (.podio/config.yml)",
   "description": "What a repo lets the status page do in it. Read from the repo's default branch only. See spec/repo-config.md.",
   "type": "object",
   "properties": {
