@@ -65,12 +65,50 @@ pub(crate) fn stamp(actor: &Actor, before: &State, after: &mut State) -> Result<
     Ok(())
 }
 
+/// Event kinds the commands a domain or task runs write: receipts, settlements, audits and lessons.
+const AGENT_EVENTS: [&str; 10] = [
+    "proof.receipt",
+    "proof.verified",
+    "proof.rejected",
+    "settlement",
+    "audit.result",
+    "audit.skipped",
+    "audit.setup_failed",
+    "audit.void",
+    "domain.lesson",
+    "steward.lesson",
+];
+
+/// Whether `actor` may log an event of `kind` about `key` outside a record change.
+pub(crate) fn check_event(actor: &Actor, kind: &str, key: Option<&str>) -> Result<(), Error> {
+    let (Actor::Domain(_) | Actor::Task(_)) = actor else {
+        return Ok(());
+    };
+    if !AGENT_EVENTS.contains(&kind) {
+        return Err(Error::denied(actor, format!("log a {kind} event")));
+    }
+    match actor {
+        Actor::Domain(dom) if kind.ends_with(".lesson") && key != Some(dom.as_str()) => Err(
+            Error::denied(actor, format!("log a lesson for {}", key.unwrap_or("-"))),
+        ),
+        _ => Ok(()),
+    }
+}
+
 pub(crate) fn check(
     actor: &Actor,
     before: &State,
     metas: &[MetaChange],
     records: &[RecordChange],
 ) -> Result<(), Error> {
+    if !matches!(actor, Actor::Central | Actor::Kit(_)) {
+        if let Some(m) = metas.iter().find(|m| m.key == "seq") {
+            let was = m.before.and_then(Value::as_i64).unwrap_or(0);
+            if m.after.and_then(Value::as_i64).is_none_or(|now| now < was) {
+                return Err(Error::denied(actor, "lower meta.seq"));
+            }
+        }
+    }
     match actor {
         Actor::Central | Actor::Kit(_) => Ok(()),
         Actor::Task(_) => match (metas.first(), records.first()) {

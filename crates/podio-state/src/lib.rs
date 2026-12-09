@@ -173,6 +173,8 @@ impl Collection {
 pub struct State {
     pub meta: Map<String, Value>,
     colls: BTreeMap<Collection, Vec<Value>>,
+    /// The `(key, pos)` each doc as read was stored under, parallel to the docs as read.
+    stored: BTreeMap<Collection, Vec<(String, i64)>>,
 }
 
 impl State {
@@ -184,20 +186,39 @@ impl State {
         self.colls.entry(coll).or_default()
     }
 
+    pub(crate) fn stored(&self, coll: Collection) -> &[(String, i64)] {
+        self.stored.get(&coll).map_or(&[], Vec::as_slice)
+    }
+
+    /// Where the doc with `key` is in its list: by the key it was stored under, else by its own.
+    pub fn index_of(&self, coll: Collection, key: &str) -> Option<usize> {
+        let stored = self.stored.get(&coll).map_or(&[][..], Vec::as_slice);
+        self.list(coll).iter().enumerate().position(|(i, d)| {
+            stored
+                .get(i)
+                .map_or_else(|| coll.key_of(d, i), |(k, _)| k.clone())
+                == key
+        })
+    }
+
     pub fn get(&self, coll: Collection, key: &str) -> Option<&Value> {
-        self.list(coll)
-            .iter()
-            .enumerate()
-            .find(|(i, d)| coll.key_of(d, *i) == key)
-            .map(|(_, d)| d)
+        self.index_of(coll, key).map(|i| &self.list(coll)[i])
     }
 
     pub fn get_mut(&mut self, coll: Collection, key: &str) -> Option<&mut Value> {
-        self.list_mut(coll)
-            .iter_mut()
-            .enumerate()
-            .find(|(i, d)| coll.key_of(d, *i) == key)
-            .map(|(_, d)| d)
+        let i = self.index_of(coll, key)?;
+        self.list_mut(coll).get_mut(i)
+    }
+
+    /// Remove the doc with `key`; in a keyless collection the rest renumber on write.
+    pub fn remove(&mut self, coll: Collection, key: &str) -> Option<Value> {
+        let i = self.index_of(coll, key)?;
+        if let Some(s) = self.stored.get_mut(&coll) {
+            if i < s.len() {
+                s.remove(i);
+            }
+        }
+        Some(self.list_mut(coll).remove(i))
     }
 
     /// `meta.seq`, default 0.
