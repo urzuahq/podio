@@ -1,0 +1,40 @@
+{
+  "task": 1,
+  "id": "T-0142",
+  "attempt": 1,
+  "repo": "example/app",
+  "base": {
+    "ref": "main",
+    "commit": "3f1c9a0e7b2d4c6f8a1e3b5d7f9c0a2e4b6d8f10"
+  },
+  "brief": "Reject archive entries that resolve outside the destination directory.",
+  "acceptance": [
+    {
+      "id": "a1",
+      "text": "extract() rejects entries that resolve outside dest"
+    },
+    {
+      "id": "a1",
+      "text": "another"
+    }
+  ],
+  "checks": [
+    {
+      "id": "unit",
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "archive"
+      ]
+    }
+  ],
+  "touch": {
+    "allow": [
+      "crates/archive/src/**"
+    ],
+    "deny": []
+  },
+  "class": "standard",
+  "disclosure": "public"
+}

@@ -5,7 +5,6 @@ use base64::Engine;
 use ed25519_dalek::{Signature as DalekSignature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 
 use crate::check::{self, present};
 use crate::{jcs, Error};
@@ -89,7 +88,7 @@ impl Receipt {
         check::sha("tree", &self.tree)?;
         if let Some(cwd) = &self.cwd {
             check::length("cwd", cwd, 0, 500)?;
-            if !relative_inside(cwd) {
+            if !check::relative_inside(cwd) {
                 return Err(Error::field(
                     "cwd",
                     "must be relative to the repo root, without ..",
@@ -129,23 +128,22 @@ impl Receipt {
         Ok(())
     }
 
-    /// The canonical (RFC 8785) bytes the id hashes: the receipt without `id` and `signature`.
-    pub fn canonical_body(&self) -> Result<Vec<u8>, Error> {
+    fn body(&self) -> Result<Value, Error> {
         let mut value = serde_json::to_value(self)?;
         if let Value::Object(map) = &mut value {
             map.remove("id");
             map.remove("signature");
         }
-        jcs::canonicalize(&value)
+        Ok(value)
+    }
+
+    /// The canonical (RFC 8785) bytes the id hashes: the receipt without `id` and `signature`.
+    pub fn canonical_body(&self) -> Result<Vec<u8>, Error> {
+        jcs::canonicalize(&self.body()?)
     }
 
     pub fn compute_id(&self) -> Result<String, Error> {
-        let digest = Sha256::digest(self.canonical_body()?);
-        let mut id = String::from("sha256:");
-        for b in digest {
-            id.push_str(&format!("{b:02x}"));
-        }
-        Ok(id)
+        jcs::content_id(&self.body()?)
     }
 
     /// Every integrity problem: an id that doesn't recompute, and a signature that doesn't verify.
@@ -196,26 +194,5 @@ impl Signature {
         let mut message = SIG_CONTEXT.to_vec();
         message.extend_from_slice(id.as_bytes());
         key.verify_strict(&message, &sig).is_ok()
-    }
-}
-
-fn relative_inside(cwd: &str) -> bool {
-    !cwd.starts_with('/')
-        && !cwd.contains(['\n', '\r', '\u{2028}', '\u{2029}'])
-        && cwd.split('/').all(|segment| segment != "..")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cwd_rules() {
-        for ok in ["", "api", "packages/api", "a/..b", "...", "a/b..", "./x"] {
-            assert!(relative_inside(ok), "{ok}");
-        }
-        for bad in ["/abs", "..", "../x", "a/../b", "a/..", "a\nb"] {
-            assert!(!relative_inside(bad), "{bad}");
-        }
     }
 }

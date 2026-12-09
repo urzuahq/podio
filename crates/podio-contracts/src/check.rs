@@ -83,6 +83,12 @@ pub(crate) fn owner_name(s: &str) -> bool {
     }
 }
 
+pub(crate) fn relative_inside(cwd: &str) -> bool {
+    !cwd.starts_with('/')
+        && !cwd.contains(['\n', '\r', '\u{2028}', '\u{2029}'])
+        && cwd.split('/').all(|segment| segment != "..")
+}
+
 pub(crate) fn base64url(s: &str, len: usize) -> bool {
     s.len() == len
         && s.bytes()
@@ -186,6 +192,16 @@ mod tests {
             "2026-12-07T10:42:00Z\n",
         ] {
             assert!(!rfc3339(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn cwd_rules() {
+        for ok in ["", "api", "packages/api", "a/..b", "...", "a/b..", "./x"] {
+            assert!(relative_inside(ok), "{ok}");
+        }
+        for bad in ["/abs", "..", "../x", "a/../b", "a/..", "a\nb"] {
+            assert!(!relative_inside(bad), "{bad}");
         }
     }
 
