@@ -21,6 +21,9 @@ pub struct Ctx {
 #[expect(dead_code, reason = "the record and message commands use it")]
 impl Ctx {
     pub fn actor(&self) -> Result<Actor, String> {
+        if self.actor.is_empty() {
+            return Ok(Actor::Central);
+        }
         Actor::parse(&self.actor).map_err(|e| e.to_string())
     }
 
@@ -44,6 +47,11 @@ impl Ctx {
             .ok()
             .filter(|f| !f.is_empty())
             .unwrap_or_else(|| "state.db".into());
+        if file == "." || file == ".." || file.contains('/') || file.contains('\\') {
+            return Err(format!(
+                "PODIO_STATE_FILE {file:?}: a file name, not a path"
+            ));
+        }
         Ok(root.join(self.scope()?).join(file))
     }
 
