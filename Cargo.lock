@@ -463,6 +463,7 @@ dependencies = [
  "ed25519-dalek",
  "podio-contracts",
  "podio-receipts",
+ "podio-state",
  "serde_json",
  "sha2",
 ]
