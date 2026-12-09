@@ -2,6 +2,7 @@
 import contextlib
 import io
 import json
+import shlex
 import sqlite3
 import sys
 import tempfile
@@ -63,9 +64,9 @@ class Conformance(unittest.TestCase):
         self.tmp.cleanup()
 
     def run_pair(self):
-        cmd = [sys.executable, str(self.engine)]
+        cmd = shlex.join([sys.executable, str(self.engine)])
         args = ["--sequence", str(self.seq), "--source", str(self.source), "--place", "store.db",
-                "--scope", "x", "--a", *cmd, "--b", *cmd]
+                "--scope", "x", "--a", cmd, "--b", cmd]
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             code = conformance.main(args)
@@ -91,8 +92,8 @@ class Conformance(unittest.TestCase):
             with contextlib.redirect_stdout(buf):
                 code = conformance.main(["--sequence", str(self.seq), "--source", str(self.source),
                                          "--place", "store.db", "--scope", "x",
-                                         "--a", sys.executable, str(self.engine),
-                                         "--b", sys.executable, str(wrapper), str(self.engine)])
+                                         "--a", shlex.join([sys.executable, str(self.engine)]),
+                                         "--b", shlex.join([sys.executable, str(wrapper), str(self.engine)])])
             result = json.loads(buf.getvalue())
             self.assertEqual(code, 1, alter)
             self.assertFalse(result["ok"])
@@ -116,6 +117,29 @@ class Conformance(unittest.TestCase):
     def test_masking(self):
         self.assertEqual(conformance.mask({"a": "at 2026-12-09T21:14:08+00:00 in /h/x"}, "/h/x"),
                          {"a": "at <ts> in <home>"})
+        self.assertEqual(conformance.mask({"2026-12-10T00:00:00Z": 2, "2026-12-09T00:00:00Z": 1}, "/h"),
+                         {"<ts>": 1, "<ts>#1": 2})
+
+    def main_code(self, *extra, a="true", b="true"):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = conformance.main(["--sequence", str(self.seq), "--source", str(self.source), "--place",
+                                     "store.db", "--scope", "x", "--a", a, "--b", b, *extra])
+        return code, json.loads(buf.getvalue())
+
+    def test_env_cannot_move_an_engine_off_its_copy(self):
+        for kv in ("HOME=/tmp", "PODIO_STATE_ROOT=/tmp", "PODIO_SCOPE=y"):
+            self.assertEqual(self.main_code("--env", kv)[0], 2, kv)
+
+    def test_engine_command_takes_options(self):
+        code, result = self.main_code(a=shlex.join([sys.executable, "-I", str(self.engine)]),
+                                      b=shlex.join([sys.executable, "-I", str(self.engine)]))
+        self.assertEqual((code, result["ok"]), (0, True))
+
+    def test_both_engines_failing_is_a_diff(self):
+        code, result = self.main_code(a="/nonexistent/engine", b="/nonexistent/engine")
+        self.assertEqual(code, 1)
+        self.assertIn("step 1:exit", [d["where"] for d in result["diffs"]])
 
 
 if __name__ == "__main__":
