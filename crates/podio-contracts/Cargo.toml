@@ -1,6 +1,6 @@
 [package]
 name = "podio-contracts"
-description = "podio's settlement, receipt and repo config contracts"
+description = "podio's settlement, receipt, repo config and task contracts"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

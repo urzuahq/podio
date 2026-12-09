@@ -1,0 +1,33 @@
+{
+  "task": 1,
+  "id": "T-0143",
+  "attempt": 2,
+  "repo": "example/app",
+  "base": {
+    "ref": "main",
+    "commit": "3f1c9a0e7b2d4c6f8a1e3b5d7f9c0a2e4b6d8f10"
+  },
+  "brief": "Rate-limit `/v1/tasks`.\n\nReturn `429` with a `Retry-After` header once a caller passes 100 requests a minute.",
+  "acceptance": [
+    { "id": "a1", "text": "the 101st request in a minute gets 429 with Retry-After" },
+    { "id": "a2", "text": "other routes are not limited" }
+  ],
+  "checks": [
+    { "id": "unit", "command": ["cargo", "test", "-p", "api"] },
+    { "id": "lint", "command": ["npm", "run", "lint"], "cwd": "web" }
+  ],
+  "touch": {
+    "allow": ["crates/api/src/**", "web/src/**"],
+    "deny": [".github/**", ".podio/**"]
+  },
+  "class": "guarded",
+  "disclosure": "private",
+  "reward": { "amount": "150.00", "currency": "USD" },
+  "budget": { "tokens": 400000 },
+  "deadline": "2026-12-20T17:00:00Z",
+  "internal": {
+    "requested_by": "domain/api",
+    "notes": "The first attempt missed the Retry-After header.",
+    "attempts": [{ "n": 1, "outcome": "partial" }]
+  }
+}

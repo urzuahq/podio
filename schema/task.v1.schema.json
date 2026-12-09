@@ -1,0 +1,96 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/urzuahq/podio/main/schema/task.v1.schema.json",
+  "title": "podio task v1",
+  "description": "The work a domain hands to a task agent, whoever runs it. See spec/task.md.",
+  "type": "object",
+  "required": ["task", "id", "attempt", "repo", "base", "brief", "acceptance", "checks", "touch", "class", "disclosure"],
+  "properties": {
+    "task": { "const": 1 },
+    "id": { "type": "string", "minLength": 1, "maxLength": 200 },
+    "attempt": { "type": "integer", "minimum": 1 },
+    "repo": { "type": "string", "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$" },
+    "base": {
+      "type": "object",
+      "required": ["ref", "commit"],
+      "properties": {
+        "ref": { "type": "string", "minLength": 1, "maxLength": 255 },
+        "commit": { "$ref": "#/$defs/sha" }
+      },
+      "additionalProperties": false
+    },
+    "brief": { "type": "string", "minLength": 1, "maxLength": 100000 },
+    "acceptance": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "text"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1, "maxLength": 100 },
+          "text": { "type": "string", "minLength": 1, "maxLength": 2000 }
+        },
+        "additionalProperties": false
+      },
+      "minItems": 1,
+      "maxItems": 100
+    },
+    "checks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "command"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1, "maxLength": 100 },
+          "command": {
+            "type": "array",
+            "items": { "type": "string", "maxLength": 4000 },
+            "minItems": 1,
+            "maxItems": 200
+          },
+          "cwd": { "type": "string", "maxLength": 500, "pattern": "^(?!/)(?!.*(^|/)\\.\\.(/|$)).*$" }
+        },
+        "additionalProperties": false
+      },
+      "maxItems": 100
+    },
+    "touch": {
+      "type": "object",
+      "required": ["allow", "deny"],
+      "properties": {
+        "allow": { "$ref": "#/$defs/globs", "minItems": 1 },
+        "deny": { "$ref": "#/$defs/globs" }
+      },
+      "additionalProperties": false
+    },
+    "class": { "type": "string", "minLength": 1, "maxLength": 100 },
+    "disclosure": { "enum": ["public", "private"] },
+    "reward": {
+      "type": "object",
+      "required": ["amount", "currency"],
+      "properties": {
+        "amount": { "type": "string", "pattern": "^[0-9]+(\\.[0-9]+)?$", "maxLength": 40 },
+        "currency": { "type": "string", "pattern": "^[A-Z0-9]{2,10}$" }
+      },
+      "additionalProperties": false
+    },
+    "budget": {
+      "type": "object",
+      "required": ["tokens"],
+      "properties": {
+        "tokens": { "type": "integer", "minimum": 1 }
+      },
+      "additionalProperties": false
+    },
+    "deadline": { "type": "string", "format": "date-time" },
+    "internal": { "type": "object" }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "sha": { "type": "string", "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$" },
+    "globs": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1, "maxLength": 500 },
+      "maxItems": 200
+    }
+  }
+}
