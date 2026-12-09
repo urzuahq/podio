@@ -464,8 +464,10 @@ dependencies = [
  "podio-contracts",
  "podio-receipts",
  "podio-state",
+ "regex",
  "serde_json",
  "sha2",
+ "yaml_serde",
 ]
 
 [[package]]

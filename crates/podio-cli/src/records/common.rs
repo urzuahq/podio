@@ -1,5 +1,5 @@
-use podio_state::Error;
-use serde_json::Value;
+use podio_state::{Actor, Collection, Error, State};
+use serde_json::{json, Map, Value};
 
 pub type Res<T = ()> = Result<T, Error>;
 
@@ -90,6 +90,95 @@ pub fn py_str(v: Option<&Value>) -> String {
 }
 
 /// `key=value` arguments, later ones replacing earlier ones, in order of first appearance.
+pub fn now() -> String {
+    podio_state::now()
+}
+
+pub fn find(st: &State, coll: Collection, key: &str, value: &str, what: &str) -> Res<usize> {
+    match st
+        .list(coll)
+        .iter()
+        .position(|it| py_str(it.get(key)) == value)
+    {
+        Some(i) => Ok(i),
+        None => die(format!("no {what} {}", repr(value))),
+    }
+}
+
+/// `key=value` arguments; a repeated key keeps its first position and takes the last value.
+pub fn pairs(items: &[String]) -> Res<Vec<(String, String)>> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for it in items {
+        let Some((k, v)) = it.split_once('=') else {
+            return die(format!("expected key=value, got {}", repr(it)));
+        };
+        match out.iter_mut().find(|(ek, _)| ek == k) {
+            Some(e) => e.1 = v.to_string(),
+            None => out.push((k.to_string(), v.to_string())),
+        }
+    }
+    Ok(out)
+}
+
+pub fn links(items: &[String]) -> Res<Value> {
+    Ok(Value::Array(
+        pairs(items)?
+            .into_iter()
+            .map(|(k, v)| json!({"label": k, "url": v}))
+            .collect(),
+    ))
+}
+
+pub fn log_change(st: &mut State, text: &str) {
+    st.list_mut(Collection::Changes)
+        .push(json!({"when": now(), "text": text}));
+}
+
+pub fn domain_of(actor: &Actor) -> Option<&str> {
+    match actor {
+        Actor::Domain(d) => Some(d),
+        _ => None,
+    }
+}
+
+pub fn obj(v: &mut Value) -> &mut Map<String, Value> {
+    v.as_object_mut().expect("a record doc is an object")
+}
+
+/// A new decision or todo, stamped with the acting domain, which then owns it.
+pub fn claim(actor: &Actor, item: &mut Value, what: &str) -> Res {
+    if let Some(dom) = domain_of(actor) {
+        let o = obj(item);
+        match o.get("domain") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(d)) if d == dom => {}
+            Some(other) => {
+                return die(format!(
+                    "{what}: domain/{dom} may only add its own items, not {}'s",
+                    py_str(Some(other))
+                ))
+            }
+        }
+        o.insert("domain".into(), dom.into());
+        o.insert("owner".into(), dom.into());
+    }
+    Ok(())
+}
+
+/// Only the owning domain, or central, may change an item a domain created.
+pub fn guard_owner(actor: &Actor, item: &Value, what: &str) -> Res {
+    match domain_of(actor) {
+        Some(dom) if text(item, "owner") != Some(dom) => die(format!(
+            "{what} {} belongs to {}; ask central",
+            py_str(item.get("id")),
+            text(item, "owner")
+                .filter(|o| !o.is_empty())
+                .unwrap_or("central")
+        )),
+        _ => Ok(()),
+    }
+}
+
 pub fn is_set(v: Option<&Value>) -> bool {
     match v {
         None | Some(Value::Null) => false,
