@@ -13,8 +13,26 @@ pub fn maybe_exec(known: &clap::Command) -> Option<std::io::Error> {
         return None;
     }
     let engine = std::env::var_os("PODIO_FALLBACK").filter(|e| !e.is_empty())?;
+    Some(exec_engine(engine, globals, rest))
+}
+
+/// Runs a command this binary has begun but not finished in the engine named by `PODIO_FALLBACK`,
+/// translating leading global options as `maybe_exec` does. Returns only on failure.
+pub(crate) fn hand_off_args(args: &[OsString]) -> std::io::Error {
+    let Some((globals, rest)) = split_globals(args) else {
+        return std::io::Error::other("a global option is missing its value");
+    };
+    match std::env::var_os("PODIO_FALLBACK").filter(|e| !e.is_empty()) {
+        Some(engine) => exec_engine(engine, globals, rest),
+        None => std::io::Error::other(
+            "this command isn't built here yet; set PODIO_FALLBACK to the engine that has it",
+        ),
+    }
+}
+
+fn exec_engine(engine: OsString, globals: Globals, rest: &[OsString]) -> std::io::Error {
     if is_self(Path::new(&engine)) {
-        return Some(std::io::Error::other("PODIO_FALLBACK names this binary"));
+        return std::io::Error::other("PODIO_FALLBACK names this binary");
     }
     let mut cmd = std::process::Command::new(engine);
     cmd.args(rest);
@@ -25,13 +43,13 @@ pub fn maybe_exec(known: &clap::Command) -> Option<std::io::Error> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        Some(cmd.exec())
+        cmd.exec()
     }
     #[cfg(not(unix))]
     {
         match cmd.status() {
             Ok(s) => std::process::exit(s.code().unwrap_or(1)),
-            Err(e) => Some(e),
+            Err(e) => e,
         }
     }
 }
