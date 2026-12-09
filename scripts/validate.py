@@ -29,7 +29,7 @@ def errors(contract, doc, path):
     if contract == "state":
         name = path.name.split(".")[0]
         if name not in schema["$defs"]:
-            return [f"no $defs entry {name!r}"]
+            raise LookupError(f"{path.relative_to(ROOT)}: no $defs entry {name!r}")
         schema = {**schema, "$ref": f"#/$defs/{name}"}
     out = [e.message for e in Draft202012Validator(schema, format_checker=FormatChecker()).iter_errors(doc)]
     if contract == "receipt" and not out:
@@ -43,8 +43,12 @@ def main():
         for kind in ("valid", "invalid"):
             for path in sorted((ROOT / "examples" / contract / kind).glob("*")):
                 count += 1
-                errs = errors(contract, load(path), path)
                 rel = path.relative_to(ROOT)
+                try:
+                    errs = errors(contract, load(path), path)
+                except LookupError as e:
+                    failed.append(str(e))
+                    continue
                 if kind == "valid" and errs:
                     failed.append(f"{rel} should pass: {errs}")
                 if kind == "invalid" and not errs:

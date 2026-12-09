@@ -224,7 +224,7 @@
           "required": ["url", "head"],
           "properties": {
             "url": {"$ref": "#/$defs/prUrl"},
-            "head": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+            "head": {"$ref": "#/$defs/sha"},
             "approve_only": {"type": "boolean"},
             "needs_approval": {"type": "boolean"},
             "red": {"type": "array", "items": {"type": "string"}},
