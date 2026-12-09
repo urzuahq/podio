@@ -11,13 +11,13 @@
 
 The name is the conductor's podium, with the whole orchestra in view. Part of [urzuahq](https://urzuahq.github.io).
 
-podio runs a team of agents under human governance, and code is only one kind of work it runs:
+podio is an opinionated orchestrator for agents on any harness, under human governance. Its opinion is the shape of the team; who does the work, how it is trusted and how much risk to take are configuration. Code is only one kind of work it runs:
 
 - **an orchestrator** (central) plans across domains and is the one voice the person hears;
 - **domain agents** each own an outcome and its pull requests, and hand concrete work out as tasks;
-- **short-lived task agents** do one task each and end with a settlement backed by receipts, which podio verifies before the work counts.
+- **short-lived task agents** do one task each, an outsourced subagent, and their work is verified before it counts.
 
-Who runs a task is configuration: a subagent on the same machine, or an agent elsewhere. Verification doesn't change with it: a task is done when its receipts check out against the pull request head, and audits re-run them. A status page puts in front of you only the decisions that are yours to make. podio is part of the [urzua](https://github.com/urzuahq/urzua) ecosystem and uses [garita](https://github.com/urzuahq/garita) for risk classes.
+Who runs a task is configuration: a subagent on the same machine, an agent on another harness, or an outside market. Each executor says how its work is trusted (receipts checked against the pull request head, or a review by a reviewer above a trust floor the scope sets), and nothing counts until that check passes. A status page puts in front of you only the decisions that are yours to make. podio is part of the [urzua](https://github.com/urzuahq/urzua) ecosystem and uses [garita](https://github.com/urzuahq/garita) for risk classes.
 
 Work in progress. The contracts are in Rust (`crates/podio-contracts`); the engine is being ported to Rust layer by layer.
 
