@@ -8,7 +8,7 @@ Author: beauwilliams
 
 ## Summary
 
-podio has three kinds of agent: the orchestrator (central), domain agents and task agents. There is no steward kind. A domain owns its PRs and drives each one to a Merge card, a merge or a close; task agents do the build and fix work. A repo with many PRs gets a dedicated PR domain by configuration, not a separate mechanism. Every open PR without a Merge card shows under its owning domain, or as unowned. Spend is measured from transcript usage and a price table in config; estimates remain only for runs with no transcript.
+The orchestrator is general: it runs domains toward outcomes, and code is only one kind of outcome. podio has three kinds of agent: the orchestrator (central), domain agents and task agents. A PR steward is not a kind; it is one application of a domain agent, a domain whose outcome is "every open PR in <repos> reaches a Merge card, a merge or a close". A scope that runs one hands its PRs to that domain; a scope that doesn't leaves each domain owning its own. Either way every open PR without a Merge card shows under its owner, or as unowned. Spend is measured from transcript usage and a price table in config; estimates remain only for runs with no transcript.
 
 ## Motivation
 
@@ -20,7 +20,7 @@ The evidence is the study in [docs/research/steward-cost-2026-12-09](../research
 - **The largest cost was ownership nobody could see.** PR agents were a separate kind, kept off central's view. PRs with merge conflicts had no agent and nobody saw it; central then launched duplicates. (Observed in operation; not in the data files.)
 - **The hand-kept spend ledger was about 10x high**: $5 to $10 recorded per PR agent against a measured median of $0.94.
 
-A separate PR agent kind added a tier, a prompt, a guard profile, a launch path and a command family, and its main measured benefit, sharing one context across many PRs, is what a domain already does. The domain already holds the PRs' context and is already on the roster; making it the owner removes the floor per PR and the visibility gap together. The context growth is bounded by work that grows context going to fresh task agents (a failing check, a conflict, a review finding is a task with a brief), while the domain keeps only the PR's state.
+A separate PR agent kind added a tier, a prompt, a guard profile, a launch path and a command family, and its main measured benefit, sharing one context across many PRs, is what a domain already does. The domain already holds the PRs' context and is already on the roster; giving PR work to a domain, the stewarding domain where one is configured, removes the floor per PR and the visibility gap together. The context growth is bounded by work that grows context going to fresh task agents (a failing check, a conflict, a review finding is a task with a brief), while the domain keeps only the PR's state.
 
 The study has one real shared run, a PR mix that differs between periods, and a merge queue introduced mid-period; the thresholds below are configurable defaults.
 
@@ -28,11 +28,15 @@ The study has one real shared run, a PR mix that differs between periods, and a 
 
 ### Agents
 
-- **Central** plans across domains and talks to the person.
-- **A domain agent** owns an outcome and its PRs: it tracks each with `podio pr add`, watches it, briefs task agents for fixes, does trivial ones itself (a re-run, a rebase with no conflicts), and takes it to a Merge card (`podio ready`), a merge when its class needs no person, or a close.
+- **Central** plans across domains and talks to the person. Nothing in it is specific to code.
+- **A domain agent** owns an outcome. What the outcome is, and the prompt template it runs with, is configuration: a product area, a release, research, or PR stewardship.
 - **A task agent** does one task in its own worktree and ends with a settlement (ADR-3).
 
-**A dedicated PR domain** is ordinary domain configuration: `podio launch domain` with an outcome such as "every open PR in <repo> reaches a Merge card or is closed", on the roster like any domain, with its PRs tracked under it. A scope uses one when a repo's PR volume would crowd a domain's planning work; nothing in the engine treats it specially.
+### PR stewardship as a domain
+
+A **PR steward** is a domain launched from a template the scope configures (`podio launch domain --template pr-steward --outcome "..."`), on the roster like any domain. Its job: take each PR it owns to a Merge card (`podio ready`), a merge when its class needs no person, or a close; brief task agents for failing checks, conflicts and review findings; do trivial fixes itself (a re-run, a rebase with no conflicts); keep the repos' lessons. Because it is one long-lived domain rather than an agent per PR, it pays the start-up floor once and keeps one context across many PRs, which is what the study measured as cheapest; because it is a domain, it is visible on the roster and the page.
+
+Which repos a PR steward covers is its configuration (one per scope, per repo, or none). A domain that opens a PR hands it over with `podio pr add <url> --domain <steward>`; where no PR steward covers the repo, the domain that opened the PR owns it. The engine has no steward code path: a PR steward uses the same commands, records and page as any other domain.
 
 ### Ownership and coverage
 
@@ -69,7 +73,7 @@ What a domain and its task agents learn about a repo's CI, flaky tests and revie
 ## Alternatives
 
 - **A per-PR agent always:** pays the floor and the cache rewrites on every PR, and hid ownership.
-- **A shared batch PR agent per domain:** cheaper than per-PR, but a fourth agent kind with its own lifecycle and retirement rules, for what the domain already does.
+- **A steward agent kind:** a fourth kind with its own tier, prompt, profile, launch path and lifecycle, for what a domain with the right outcome already does.
 - **One global PR agent:** its context grows with every PR in the scope and it crosses domains and budgets.
 - **Queue and auto-update only:** assumes one merge setup and fixes neither failing checks nor review findings.
 
