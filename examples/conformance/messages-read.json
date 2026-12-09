@@ -1,0 +1,19 @@
+{
+ "steps": [
+  {"argv": ["waiting"]},
+  {"argv": ["inbox", "--status"]},
+  {"argv": ["inbox", "--peek"]},
+  {"argv": ["inbox", "--peek", "--all"]},
+  {"argv": ["inbox", "--peek", "--all", "--limit", "2"]},
+  {"argv": ["inbox", "--peek", "--all", "--limit", "0"]},
+  {"argv": ["inbox", "9"]},
+  {"argv": ["inbox", "10", "--peek"]},
+  {"argv": ["inbox", "99"]},
+  {"argv": ["owed"]},
+  {"argv": ["undelivered"]},
+  {"argv": ["spend", "report"]},
+  {"argv": ["spend", "measure"]},
+  {"argv": ["spend", "measure", "--session", "/nonexistent/x.jsonl"]},
+  {"argv": ["spend", "measure", "--session", "no"]}
+ ]
+}
