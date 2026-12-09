@@ -190,3 +190,54 @@ fn civil(z: i64) -> (i64, i64, i64) {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     (yoe + era * 400 + i64::from(m <= 2), m, d)
 }
+
+#[cfg(unix)]
+mod hand_off {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn engine(root: &Root) -> PathBuf {
+        let path = root.0.join("engine.sh");
+        std::fs::write(
+            &path,
+            "#!/bin/sh\necho \"scope=$PODIO_SCOPE actor=$PODIO_ACTOR args=$*\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    fn run(root: &Root, fallback: &std::path::Path, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_podio"))
+            .args(args)
+            .env("PODIO_STATE_ROOT", &root.0)
+            .env("PODIO_FALLBACK", fallback)
+            .env("PODIO_SCOPE", "other")
+            .env("PODIO_ACTOR", "central")
+            .output()
+            .unwrap()
+    }
+
+    #[test]
+    fn leading_globals_become_variables_for_a_handed_off_command() {
+        let root = Root::new();
+        let out = run(
+            &root,
+            &engine(&root),
+            &["--scope", "demo", "--as", "domain/api", "inbox"],
+        );
+        assert!(stdout(&out).contains("scope=demo actor=domain/api args=inbox"));
+    }
+
+    #[test]
+    fn a_fallback_that_is_this_binary_is_refused() {
+        let root = Root::new();
+        let out = run(
+            &root,
+            std::path::Path::new(env!("CARGO_BIN_EXE_podio")),
+            &["--scope", "demo", "inbox"],
+        );
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("names this binary"));
+    }
+}

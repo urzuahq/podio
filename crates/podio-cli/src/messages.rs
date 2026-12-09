@@ -117,24 +117,6 @@ fn find<'a>(items: &'a [Value], key: &str, value: &str, what: &str) -> Result<&'
 /// Runs this command in the engine named by `PODIO_FALLBACK`, for what this build doesn't do yet.
 fn hand_off() -> ExitCode {
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
-    let Some(engine) = std::env::var_os("PODIO_FALLBACK").filter(|e| !e.is_empty()) else {
-        eprintln!("podio: this command isn't built here yet; set PODIO_FALLBACK to the engine that has it");
-        return ExitCode::from(1);
-    };
-    let mut cmd = std::process::Command::new(engine);
-    cmd.args(args);
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        eprintln!("podio: can't run PODIO_FALLBACK: {}", cmd.exec());
-        ExitCode::from(1)
-    }
-    #[cfg(not(unix))]
-    match cmd.status() {
-        Ok(s) => ExitCode::from(s.code().unwrap_or(1) as u8),
-        Err(e) => {
-            eprintln!("podio: can't run PODIO_FALLBACK: {e}");
-            ExitCode::from(1)
-        }
-    }
+    eprintln!("podio: {}", crate::fallback::hand_off_args(&args));
+    ExitCode::from(1)
 }
