@@ -191,7 +191,7 @@ Every write through a transaction logs what it changed, in the same transaction:
 | `meta.set` | `{before, after}` |
 | `meta.unset` | `{before}` |
 
-`<item>` is the collection name less a final `s`: `thread`, `pr`, `decision`, `todo`, `risk`, `deploy`, `message`, `inbox`, `spend`, `change`, `observe_off`, `usage`, `task`. Not logged: an update that only sets `checked` or `merge_check`, and changes to `seq`, `reported`, `last_build` and `last_pull`. An import writes one `migrate` event and no per-record events.
+`<item>` is the collection name less a final `s`: `thread`, `pr`, `decision`, `todo`, `risk`, `deploy`, `message`, `inbox`, `spend`, `change`, `observe_off`, `usage`, `task`. Not logged: an update that only sets `checked` or `merge_check`, and setting `seq`, `reported`, `last_build` or `last_pull` (removing one is logged as `meta.unset`). An import writes one `migrate` event and no per-record events.
 
 Other kinds record things that happened outside the records, each written on its own:
 
