@@ -1,6 +1,7 @@
 /.github/              @beauwilliams
 /.garita/              @beauwilliams
 /.orch/                @beauwilliams
+/.urzua/config.yaml    @beauwilliams
 /spec/                 @beauwilliams
 /schema/               @beauwilliams
 /Cargo.lock            @beauwilliams

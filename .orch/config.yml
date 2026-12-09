@@ -1,6 +1,8 @@
 page:
   merge: true
   apply: true
+  accept:
+    check: "urzua check {record}"
 gates:
   coderabbit-strict:
     trigger: {mode: auto, comment: "@coderabbitai review", as: user}
