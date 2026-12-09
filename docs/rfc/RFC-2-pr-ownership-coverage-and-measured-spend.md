@@ -1,8 +1,10 @@
 ---
 Stable-Id: 01M9DV7E487R56N5DK0172H1MZ
-Status: Draft
+Status: Accepted
 Date: 2026-12-09
+Accepted: 2026-12-09
 Author: beauwilliams
+Deciders: beauwilliams
 ---
 # 2 — PR ownership, coverage and measured spend
 
