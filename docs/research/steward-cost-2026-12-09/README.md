@@ -38,7 +38,7 @@ python3 an.py sessions.txt sessions.json --repo owner/name
 
 | | Sessions | PRs | Merged | $ per merged PR | Median open to merge |
 |---|---|---|---|---|---|
-| One batch steward, 12-09 | 1 | 13 | 13 | 0.34 | 0.2 h |
+| One batch steward, 12-02 | 1 | 13 | 13 | 0.34 | 0.2 h |
 | Per-PR stewards, 12-05 and 12-06 | 15 | 15 | 15 | 0.53 | 0.4 h |
 | Per-PR stewards, all periods | 60 | 59 | 55 | 1.41 | 1.9 h |
 
