@@ -67,7 +67,7 @@ What a domain and its task agents learn about a repo's CI, flaky tests and revie
 - **MILE-2:** `pr.domain` ownership, `podio pr list --uncovered`, the unowned rule, the `usage` table, `spend add --session`, `spend measure`, `spend --by` and the `pricing` config in state v1.
 - **MILE-3:** per-PR cost through settlements.
 - **MILE-4:** the uncovered and unowned lists and the spend view on the page.
-- **MILE-5:** transcript adapters and the session-end ingest; prompts for the three kinds only.
+- **MILE-5:** transcript adapters and the session-end ingest; prompts for the three kinds, and a `pr-steward` domain template as data.
 - **MILE-6:** the shadow week compares measured spend with the running ledger.
 
 ## Alternatives
