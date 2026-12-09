@@ -23,9 +23,9 @@ for f in files:
     if t: ts.append(t)
     if o.get('type')=='summary' or o.get('isCompactSummary') or (o.get('type')=='system' and o.get('subtype')=='compact_boundary'): compact+=1
     if o.get('type')=='user' and first is None and not o.get('isMeta'):
-      c=o['message'].get('content'); 
-      if isinstance(c,list): c=' '.join(x.get('text','') for x in c if isinstance(x,dict))
-      first=c
+      c=o['message'].get('content')
+      if isinstance(c,list): c=' '.join(x.get('text','') for x in c if isinstance(x,dict) and x.get('type')=='text')
+      if c and not c.startswith('<'): first=c
     if o.get('type')=='assistant':
       m=o['message']; mid=m.get('id'); u=m.get('usage')
       if u and mid: seen[mid]=(m.get('model'),u,t)
@@ -35,7 +35,7 @@ for f in files:
           if 'git push' in cmd: pushes+=1
           if re.search(r'git (merge|pull)[^"]*origin/main|git merge main|merge origin/main',cmd): mergemain+=1
           if re.search(r'git rebase',cmd): rebases+=1
-          for n in re.findall(r'pull/(\d{4})',cmd)+re.findall(r'gh pr \w+ (\d{4})',cmd): prs.add(n)
+          for n in re.findall(r'pull/(\d+)',cmd)+re.findall(r'gh pr \w+ (\d+)',cmd): prs.add(n)
   tot=collections.Counter(); cost=0
   for mid,(mod,u,t) in seen.items():
     if mod=='<synthetic>': continue
