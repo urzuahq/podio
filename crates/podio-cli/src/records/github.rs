@@ -190,13 +190,13 @@ static YAML11_BOOL: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// `page.<key>` as `yaml.safe_load` reads it: a YAML 1.1 word counts only when it is written
-/// plain in the top-level `page` mapping; any form this can't vouch for reads as a string.
+/// plain as that value; any form this can't vouch for reads as a string.
 fn yaml11_bool(v: &Value, text: &str, key: &str) -> Option<bool> {
     if let Value::Bool(b) = v {
         return Some(*b);
     }
     let word = v.as_str().filter(|w| YAML11_BOOL.is_match(w))?;
-    if !plain_in_page(text, key, word) {
+    if !plain_value(text, key, word) {
         return None;
     }
     Some(matches!(
@@ -205,55 +205,25 @@ fn yaml11_bool(v: &Value, text: &str, key: &str) -> Option<bool> {
     ))
 }
 
-fn plain_in_page(text: &str, key: &str, word: &str) -> bool {
-    let (key, word) = (regex::escape(key), regex::escape(word));
-    let Ok(flow_pair) = Regex::new(&format!(r"[{{,][ \t]*{key}[ \t]*:[ \t]+{word}[ \t]*[,}}]"))
-    else {
+/// Whether some occurrence of `word`, right after a `:`, is the node the parser reads as
+/// `page.<key>`. Each candidate is swapped for `[]`: only a plain scalar in that value position
+/// turns `page.<key>` into a list. Quoted and block scalars, a later duplicate key or `page`,
+/// and text inside another scalar all leave it a string.
+fn plain_value(text: &str, key: &str, word: &str) -> bool {
+    let Ok(word_re) = Regex::new(&format!(r"\b{}\b", regex::escape(word))) else {
         return false;
     };
-    let mut lines = text.lines();
-    while let Some(line) = lines.next() {
-        let Some(rest) = line.strip_prefix("page") else {
-            continue;
-        };
-        let Some(rest) = rest.trim_start_matches([' ', '\t']).strip_prefix(':') else {
-            continue;
-        };
-        let rest = rest.trim();
-        if rest.starts_with('{') {
-            // A one-line flow mapping with nothing nested or quoted, so a match is a key of `page`.
-            let body = rest.split_once(" #").map_or(rest, |(b, _)| b).trim_end();
-            return body.ends_with('}')
-                && !body[1..body.len() - 1].contains(['{', '}', '[', ']', '"', '\'', '#'])
-                && flow_pair.is_match(body);
-        }
-        if !(rest.is_empty() || rest.starts_with('#')) {
+    let found = word_re.find_iter(text).any(|m| {
+        if !text[..m.start()].trim_end().ends_with(':') {
             return false;
         }
-        let mut indent = None;
-        for child in lines.by_ref() {
-            let body = child.trim_start_matches(' ');
-            if body.is_empty() || body.starts_with('#') {
-                continue;
-            }
-            let n = child.len() - body.len();
-            if n == 0 {
-                break;
-            }
-            // Only the mapping's own keys: anything deeper may be a nested map or a block scalar.
-            if n != *indent.get_or_insert(n) {
-                continue;
-            }
-            let Ok(pair) = Regex::new(&format!(r"^{key}[ \t]*:[ \t]+{word}[ \t]*(?:#.*)?$")) else {
-                return false;
-            };
-            if pair.is_match(body) {
-                return true;
-            }
-        }
-        return false;
-    }
-    false
+        let swapped = format!("{}[]{}", &text[..m.start()], &text[m.end()..]);
+        yaml_serde::from_str::<Value>(&swapped)
+            .ok()
+            .and_then(|doc| doc.get("page")?.get(key).cloned())
+            == Some(Value::Array(Vec::new()))
+    });
+    found
 }
 
 /// The repo config text on its default branch, trying `.podio/config.yml` then the extra
@@ -500,15 +470,27 @@ mod tests {
         assert_eq!(read("page: {merge: on}"), Some(true));
         assert_eq!(read("page: {via: x, merge: yes}  # c"), Some(true));
         assert_eq!(read("page: {merge: \"yes\"}\nother: {merge: yes}"), None);
+        let refused = [
+            "other:\n  merge: yes\npage:\n  merge: \"yes\"\n",
+            "page:\n  merge: \"yes\"\n  notes: |\n    merge: yes\n",
+            "page:\n  merge: yes\n  merge: \"yes\"\n",
+            "page:\n  merge: yes\n  merge: !!str yes\n",
+            "page:\n  merge: yes\npage: {merge: \"yes\"}\n",
+            "page: {merge: yes}\npage:\n  merge: \"yes\"\n",
+            "page:\n  notes: \"a\n  merge: yes\n  b\"\n  merge: \"yes\"\n",
+            "page:\n  notes: 'a\n  merge: yes\n  b'\n  merge: \"yes\"\n",
+            "page:\n  notes: [\n  merge: yes\n  ]\n  merge: \"yes\"\n",
+            "page:\n  merge: |-\n    yes\n",
+            "page:\n  merge: \"\\\n    yes\"\n",
+        ];
+        for t in refused {
+            assert_eq!(read(t), None, "{t:?}");
+        }
+        assert_eq!(read("page:\r\n  merge: yes\r\n"), Some(true));
         assert_eq!(
-            read("other:\n  merge: yes\npage:\n  merge: \"yes\"\n"),
-            None,
-            "another mapping's plain word doesn't count"
-        );
-        assert_eq!(
-            read("page:\n  merge: \"yes\"\n  notes: |\n    merge: yes\n"),
-            None,
-            "nor a block scalar's text"
+            read("page:\n  merge: \"yes\"\n  merge: yes\n"),
+            Some(true),
+            "the last key wins"
         );
     }
 
