@@ -65,8 +65,13 @@ pub(crate) fn stamp(actor: &Actor, before: &State, after: &mut State) -> Result<
     Ok(())
 }
 
-/// Event kinds the commands a domain or task runs write: receipts, settlements, audits and lessons.
-const AGENT_EVENTS: [&str; 10] = [
+/// Event kinds the commands a domain or task runs write: gates, the guard, receipts, settlements,
+/// audits and lessons (spec/state.md, Actors and ownership).
+const AGENT_EVENTS: [&str; 14] = [
+    "gate.state",
+    "gate.triggered",
+    "guard.denied",
+    "guard.would_deny",
     "proof.receipt",
     "proof.verified",
     "proof.rejected",

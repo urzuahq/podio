@@ -190,9 +190,21 @@ impl State {
         self.stored.get(&coll).map_or(&[], Vec::as_slice)
     }
 
-    /// Where the doc with `key` is in its list: by the key it was stored under, else by its own.
+    /// Where the doc with `key` is in its list: a keyed doc by its own key, a keyless one by the
+    /// key it was stored under.
     pub fn index_of(&self, coll: Collection, key: &str) -> Option<usize> {
-        let stored = self.stored.get(&coll).map_or(&[][..], Vec::as_slice);
+        if coll.key_field().is_some() {
+            return self
+                .list(coll)
+                .iter()
+                .enumerate()
+                .position(|(i, d)| coll.key_of(d, i) == key);
+        }
+        let mut stored = self.stored.get(&coll).map_or(&[][..], Vec::as_slice);
+        // A list changed through list_mut no longer lines up with the keys it was read with.
+        if stored.len() != self.list(coll).len() {
+            stored = &[];
+        }
         self.list(coll).iter().enumerate().position(|(i, d)| {
             stored
                 .get(i)

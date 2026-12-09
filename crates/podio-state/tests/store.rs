@@ -942,3 +942,29 @@ fn floats_are_stored_in_the_running_engines_layout_and_non_finite_ones_read() {
     assert_eq!(docs[0]["amount"], Value::Null);
     assert_eq!(s.read().unwrap().list(Collection::Spend).len(), 1);
 }
+
+#[test]
+fn keyed_lookups_survive_list_changes_inside_an_edit() {
+    let t = Tmp::new();
+    let mut s = t.open();
+    let mut d = example("valid", "decision.json");
+    d["id"] = json!(1);
+    s.put(&central(), Collection::Decisions, d.clone()).unwrap();
+    d["id"] = json!(2);
+    s.put(&central(), Collection::Decisions, d).unwrap();
+    s.edit(&central(), |st| {
+        st.list_mut(Collection::Decisions).remove(0);
+        assert!(st.get(Collection::Decisions, "1").is_none());
+        assert_eq!(st.get(Collection::Decisions, "2").unwrap()["id"], json!(2));
+        assert!(st.remove(Collection::Decisions, "1").is_none());
+        Ok(())
+    })
+    .unwrap();
+    let ids: Vec<Value> = s
+        .list(Collection::Decisions)
+        .unwrap()
+        .iter()
+        .map(|d| d["id"].clone())
+        .collect();
+    assert_eq!(ids, vec![json!(2)]);
+}
