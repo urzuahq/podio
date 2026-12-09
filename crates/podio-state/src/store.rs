@@ -123,7 +123,7 @@ impl Store {
         Ok(meta_value(&self.conn, "format")?.unwrap_or(json!(FORMAT)))
     }
 
-    /// `meta.version`, or the highest event id for a store that doesn't keep it.
+    /// The larger of `meta.version` and the highest event id.
     pub fn version(&self) -> Result<i64, Error> {
         version(&self.conn)
     }
@@ -323,11 +323,13 @@ fn writable(conn: &Connection) -> Result<(), Error> {
     }
 }
 
+// The running engine logs events but never raises meta.version, so the larger of the two is current.
 fn version(conn: &Connection) -> Result<i64, Error> {
-    if let Some(v) = meta_value(conn, "version")?.and_then(|v| v.as_i64()) {
-        return Ok(v);
-    }
-    Ok(conn.query_row("SELECT COALESCE(MAX(id), 0) FROM events", [], |r| r.get(0))?)
+    let stored = meta_value(conn, "version")?
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let last: i64 = conn.query_row("SELECT COALESCE(MAX(id), 0) FROM events", [], |r| r.get(0))?;
+    Ok(stored.max(last))
 }
 
 fn read_state(conn: &Connection) -> Result<State, Error> {

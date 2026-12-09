@@ -226,6 +226,32 @@ fn version_without_meta_is_the_highest_event_id_and_rises_from_there() {
 }
 
 #[test]
+fn version_keeps_rising_when_another_engine_only_logs_events() {
+    let t = Tmp::new();
+    let mut s = t.open();
+    s.edit(&central(), |st| {
+        st.meta.insert("title".into(), json!("Example"));
+        Ok(())
+    })
+    .unwrap();
+    let conn = raw(&t.db());
+    for _ in 0..3 {
+        conn.execute(
+            "INSERT INTO events (ts, actor, kind, key, payload) VALUES ('2026-12-09T10:00:00+00:00', 'central', 'todo.add', '1', '{}')",
+            [],
+        )
+        .unwrap();
+    }
+    assert_eq!(s.version().unwrap(), 4);
+    s.edit(&central(), |st| {
+        st.next_id();
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(s.version().unwrap(), 5);
+}
+
+#[test]
 fn a_newer_format_is_read_but_not_written() {
     let t = Tmp::new();
     let s = t.open();
