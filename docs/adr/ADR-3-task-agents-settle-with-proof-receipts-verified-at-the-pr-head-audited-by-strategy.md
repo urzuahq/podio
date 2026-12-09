@@ -1,9 +1,10 @@
 ---
 Stable-Id: 01M9DFBY9BGSAGN79D4ZYFQS7X
-Status: Proposed
+Status: Accepted
 Date: 2026-12-09
+Accepted: 2026-12-09
 Author: beauwilliams
-Deciders:
+Deciders: beauwilliams
 ---
 # 3 — Task agents settle with proof: receipts verified at the PR head, audited by strategy
 

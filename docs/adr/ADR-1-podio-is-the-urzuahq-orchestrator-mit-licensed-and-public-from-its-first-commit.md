@@ -1,9 +1,10 @@
 ---
 Stable-Id: 01M9DFBX79DBWWP50D1ZFFPCMP
-Status: Proposed
+Status: Accepted
 Date: 2026-12-09
+Accepted: 2026-12-09
 Author: beauwilliams
-Deciders:
+Deciders: beauwilliams
 ---
 # 1 — podio is the urzuahq orchestrator, MIT licensed and public from its first commit
 
