@@ -2,7 +2,7 @@ use podio_state::{Actor, Collection, State};
 use serde_json::{json, Map, Value};
 
 use super::out::{display, out, truthy};
-use super::{find, read_only, Result};
+use super::{find, read_only, tx, Result};
 use crate::scope::Ctx;
 
 #[derive(clap::Args)]
@@ -20,13 +20,6 @@ pub struct Args {
     pub all: bool,
     #[arg(long, default_value_t = 50, allow_negative_numbers = true)]
     pub limit: i64,
-}
-
-impl Args {
-    /// Whether this call leaves the inbox as it is.
-    pub fn reads_only(&self) -> bool {
-        self.peek || self.status || self.id.is_some()
-    }
 }
 
 fn meta_or(st: &State, key: &str, default: Value) -> Value {
@@ -92,17 +85,16 @@ pub fn last(items: &[Value], limit: i64) -> &[Value] {
 }
 
 pub fn run(ctx: &Ctx, who: &Actor, a: Args) -> Result<()> {
-    let store = read_only(ctx)?;
     if a.status {
-        let st = store.read().map_err(|e| e.to_string())?;
+        let st = read_only(ctx)?.read().map_err(|e| e.to_string())?;
         out(&status(&st, who));
         return Ok(());
     }
     if matches!(who, Actor::Domain(_)) {
         return Err("the inbox is central's; a domain can check `podio inbox --status`".into());
     }
-    let st = store.read().map_err(|e| e.to_string())?;
     if let Some(id) = &a.id {
+        let st = read_only(ctx)?.read().map_err(|e| e.to_string())?;
         let m = find(st.list(Collection::Inbox), "id", id, "inbox item")?;
         println!(
             "#{} {} from {} · {} · {}\n\n{}",
@@ -119,15 +111,33 @@ pub fn run(ctx: &Ctx, who: &Actor, a: Args) -> Result<()> {
         );
         return Ok(());
     }
-    let items = st.list(Collection::Inbox);
-    let unread: Vec<&Value> = items.iter().filter(|m| !truthy(m.get("read_at"))).collect();
-    let shown: Vec<&Value> = if a.all {
-        last(items, a.limit).iter().collect()
-    } else {
-        unread
+    let list = |items: &[Value]| -> Vec<String> {
+        let unread = items.iter().filter(|m| !truthy(m.get("read_at")));
+        if a.all {
+            last(items, a.limit).iter().map(line).collect()
+        } else {
+            unread.map(line).collect()
+        }
     };
-    for m in &shown {
-        println!("{}", line(m));
+    let shown = if a.peek {
+        let st = read_only(ctx)?.read().map_err(|e| e.to_string())?;
+        list(st.list(Collection::Inbox))
+    } else {
+        tx(ctx, who, |st| {
+            let shown = list(st.list(Collection::Inbox));
+            let at = podio_state::now();
+            for m in st.list_mut(Collection::Inbox) {
+                if !truthy(m.get("read_at")) {
+                    if let Some(o) = m.as_object_mut() {
+                        o.insert("read_at".into(), at.clone().into());
+                    }
+                }
+            }
+            Ok(shown)
+        })?
+    };
+    for l in &shown {
+        println!("{l}");
     }
     if shown.is_empty() {
         println!("inbox: nothing unread");

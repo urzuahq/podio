@@ -13,7 +13,6 @@ pub struct Ctx {
     pub actor: Option<String>,
 }
 
-#[expect(dead_code, reason = "the record and message commands use it")]
 impl Ctx {
     pub fn actor(&self) -> Result<Actor, String> {
         match self.actor.as_deref().filter(|a| !a.is_empty()) {
