@@ -1,0 +1,21 @@
+schema_version: 1
+risk:
+  classes:
+    - { name: routine, approvals: 0 }
+    - { name: standard, approvals: 0 }
+    - { name: protected, approvals: 1 }
+  default: standard
+  # A person merges any change to these: CI, this file, the page settings, the contracts and the toolchain.
+  protected:
+    - ".github/**"
+    - ".garita/**"
+    - ".orch/**"
+    - "spec/**"
+    - "schema/**"
+    - "Cargo.lock"
+    - "Cargo.toml"
+    - "rust-toolchain.toml"
+    - "LICENSE"
+  match:
+    - { paths: ["**/*.md", "assets/**"], class: routine }
+    - { paths: ["crates/**", "scripts/**", "examples/**"], class: standard }
