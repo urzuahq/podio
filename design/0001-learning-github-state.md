@@ -1,6 +1,6 @@
 # 0001: How the engine learns GitHub state
 
-Status: proposed (2026-12-09). The Rust engine inherits whatever is chosen here, and the Python engine adopts it first.
+Status: accepted (2026-12-09), with the generality principle below. The Rust engine inherits whatever is chosen here, and the Python engine adopts it first.
 
 ## Problem
 
@@ -72,6 +72,36 @@ Measured since the fix: 8 calls in the first 20 minutes across all scopes, from 
 - **5 moves the reads that still happen onto a separate budget.** The person's token is used only for actions taken in their name.
 - **4's per-repo GraphQL batching** turns the remaining reads into a few queries per scope per refresh.
 
-## Decision needed
+## Principle: mechanisms are pluggable
 
-Which direction to take, from options 1 to 5 above. The answer becomes podio's behaviour and is applied to the Python engine first.
+The engine assumes no particular GitHub setup. Auto-merge, a merge queue and a GitHub App are mechanisms it can use when a repo or machine has them. Their absence is a supported configuration, not an error. One team's setup is one configuration of the engine, not something baked into it.
+
+### How a merge completes: per-repo strategy
+
+The strategy lives in `.orch/config.yml` as `page.merge_via`:
+
+| Value | Meaning |
+|---|---|
+| `auto` | The default. Detect, then pick in this order: `queue`, `auto-merge`, `watch`. |
+| `queue` | The card approves once at the pinned head and enqueues. GitHub merges, or ejects the PR. |
+| `auto-merge` | The card approves once and enables native auto-merge with the head match. GitHub merges when the requirements pass. |
+| `watch` | The engine's own watch-and-merge: approve once, then poll the head on the budget-aware timer and merge when green. This is for repos with neither of the above. |
+
+Detection reads the base branch's rulesets (a `merge_queue` rule) and the repo's `allow_auto_merge`, cached like the bypass check. Any strategy falls back to `watch` if GitHub refuses it. In every strategy, the card settles on one read when the PR is seen merged.
+
+### Where reads come from: per-machine setting
+
+The setting is `github_reads`:
+
+- **`user`** (the default): reads use the person's `gh` login, under the budget guard.
+- **`app`**: reads use a token printed by `github_read_token_cmd`. That's any command that prints an installation token, such as a small minter for the team's App. If the command fails, the engine falls back to `user`.
+
+Writes in the person's name (approve, merge, accept, apply) always use the person's login.
+
+### When reads happen
+
+The read cadence is a setting too. The default is on demand: page open, clicks, the hourly pull and domain commands. The budget-aware timer runs only while a page is connected. Webhooks join later, as another source behind the same interface.
+
+## Decision
+
+Accepted by the user on 2026-12-09: 1 + 5, with on-demand reads by default and batching, built under the principle above. Auto-merge, the queue and the App token are used when present, never required.
