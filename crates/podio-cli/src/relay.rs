@@ -401,9 +401,10 @@ fn check_arguments(argv: &[String]) -> Result<(), String> {
         }
         let bad_accept = option_values(argv, "accept")
             .iter()
-            .any(|v| !matches!(v, Ok([repo, ..]) if github_repo(repo, false)));
+            .any(|v| !matches!(v, Ok([repo, ..]) if github_repo(repo, true)));
+        // The engine tries a bare owner/repo as a local path first, so only the github: form is safe.
         if bad_accept {
-            return Err("todo --accept over the relay takes <owner>/<repo>, not a path".into());
+            return Err("todo --accept over the relay takes github:<owner>/<repo>, not a path (the client does this for you)".into());
         }
     }
     Ok(())
@@ -545,11 +546,12 @@ fn execute(exe: &Path, ok: &Approved, scope: &str, host: &str) -> Value {
 fn kill_group(child: &mut Child) {
     #[cfg(unix)]
     {
-        let _ = Command::new("kill")
-            .args(["-KILL", "--", &format!("-{}", child.id())])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        if let Ok(pgid) = libc::pid_t::try_from(child.id()) {
+            // SAFETY: killpg only sends a signal; the group is the child's own (process_group(0)).
+            unsafe {
+                libc::killpg(pgid, libc::SIGKILL);
+            }
+        }
     }
     let _ = child.kill();
 }
@@ -951,11 +953,21 @@ fn make_private_dir(d: &Path) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
+        use std::os::unix::fs::PermissionsExt;
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(d)
-            .map_err(|e| format!("can't make {}: {e}", d.display()))
+            .map_err(|e| format!("can't make {}: {e}", d.display()))?;
+        let meta = fs::symlink_metadata(d).map_err(|e| format!("{}: {e}", d.display()))?;
+        if !meta.is_dir() {
+            return Err(format!("{} is not a directory", d.display()));
+        }
+        if meta.permissions().mode() & 0o077 != 0 {
+            fs::set_permissions(d, fs::Permissions::from_mode(0o700))
+                .map_err(|e| format!("can't make {} private: {e}", d.display()))?;
+        }
+        Ok(())
     }
     #[cfg(not(unix))]
     fs::create_dir_all(d).map_err(|e| format!("can't make {}: {e}", d.display()))
@@ -997,7 +1009,14 @@ fn read_spool_file(path: &Path) -> Option<Vec<u8>> {
     if !meta.file_type().is_file() || meta.len() > MAX_LINE as u64 {
         return None;
     }
-    let f = fs::File::open(path).ok()?;
+    let mut open = fs::OpenOptions::new();
+    open.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let f = open.open(path).ok()?;
     let opened = f.metadata().ok()?;
     #[cfg(unix)]
     {
@@ -1171,6 +1190,15 @@ fn carry(argv: Vec<String>) -> Result<(Vec<String>, Option<String>), String> {
     if first == Some("todo") {
         if let Some(i) = argv.iter().position(|a| a == "--apply") {
             return carry_apply(argv, i);
+        }
+        if let Some(i) = argv.iter().position(|a| a == "--accept") {
+            let mut out = argv.clone();
+            if let Some(repo) = out.get_mut(i + 1) {
+                if github_repo(repo, false) && !repo.starts_with("github:") {
+                    *repo = format!("github:{repo}");
+                }
+            }
+            return Ok((out, None));
         }
     }
     if first == Some("spend")
@@ -1553,6 +1581,10 @@ mod tests {
                 "--accept",
             ),
             (
+                &["todo", "add", "t", "--accept", "tmp/checkout", "b", "r.md"],
+                "--accept",
+            ),
+            (
                 &["todo", "add", "t", "--acc", "o/..", "b", "r.md"],
                 "local paths",
             ),
@@ -1576,7 +1608,6 @@ mod tests {
             &["receipt-add", "-"],
             &["pr", "add", "u", "--garita", "-"],
             &["todo", "add", "t", "--apply", "github:o/r.x", "main", "-"],
-            &["todo", "add", "t", "--accept", "o/r", "b", "docs/r.md"],
             &[
                 "todo",
                 "add",
@@ -1727,6 +1758,10 @@ mod tests {
         );
         assert_eq!(text.as_deref(), Some("{}"));
         assert!(carry(argv(&["spend", "add", "web", "--session", "x"])).is_err());
+        let (a, _) = carry(argv(&["todo", "add", "t", "--accept", "o/r", "b", "r.md"])).unwrap();
+        assert_eq!(a[4], "github:o/r");
+        let (a, _) = carry(argv(&["todo", "add", "t", "--accept", "./x", "b", "r.md"])).unwrap();
+        assert_eq!(a[4], "./x", "a path is left for the relay to refuse");
         let _ = fs::remove_dir_all(&dir);
     }
 

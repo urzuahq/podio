@@ -461,6 +461,7 @@ dependencies = [
  "base64",
  "clap",
  "ed25519-dalek",
+ "libc",
  "podio-contracts",
  "podio-receipts",
  "podio-state",
