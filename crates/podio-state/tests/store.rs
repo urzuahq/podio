@@ -1,0 +1,699 @@
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use podio_state::{schema, Actor, Collection, Error, Store};
+use serde_json::{json, Value};
+
+fn examples(dir: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/state")
+        .join(dir)
+}
+
+fn example(dir: &str, name: &str) -> Value {
+    let text = std::fs::read_to_string(examples(dir).join(name)).unwrap();
+    serde_json::from_str(&text).unwrap()
+}
+
+struct Tmp(PathBuf);
+
+impl Tmp {
+    fn new() -> Tmp {
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "podio-state-test-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        Tmp(dir)
+    }
+
+    fn db(&self) -> PathBuf {
+        self.0.join("example").join("state.db")
+    }
+
+    fn open(&self) -> Store {
+        Store::open(self.db(), "example").unwrap()
+    }
+}
+
+impl Drop for Tmp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn central() -> Actor {
+    Actor::Central
+}
+
+fn domain(n: &str) -> Actor {
+    Actor::Domain(n.into())
+}
+
+fn raw(path: &Path) -> rusqlite::Connection {
+    rusqlite::Connection::open(path).unwrap()
+}
+
+fn coll_of(file: &str) -> Collection {
+    let def = file.trim_end_matches(".json");
+    Collection::ALL
+        .into_iter()
+        .find(|c| c.def() == def)
+        .unwrap()
+}
+
+#[test]
+fn valid_examples_validate_and_invalid_ones_are_refused() {
+    for entry in std::fs::read_dir(examples("valid")).unwrap() {
+        let name = entry.unwrap().file_name().into_string().unwrap();
+        let def = name.trim_end_matches(".json");
+        schema::validate(def, &example("valid", &name)).unwrap_or_else(|e| panic!("{name}: {e}"));
+    }
+    for entry in std::fs::read_dir(examples("invalid")).unwrap() {
+        let name = entry.unwrap().file_name().into_string().unwrap();
+        let def = name.split('.').next().unwrap();
+        assert!(
+            schema::validate(def, &example("invalid", &name)).is_err(),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn valid_docs_round_trip_through_the_store() {
+    let t = Tmp::new();
+    let mut s = t.open();
+    let meta = example("valid", "meta.json");
+    s.edit(&central(), |st| {
+        for (k, v) in meta.as_object().unwrap() {
+            if k != "format" && k != "version" {
+                st.meta.insert(k.clone(), v.clone());
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
+    for entry in std::fs::read_dir(examples("valid")).unwrap() {
+        let name = entry.unwrap().file_name().into_string().unwrap();
+        if name == "meta.json" {
+            continue;
+        }
+        let coll = coll_of(&name);
+        let doc = example("valid", &name);
+        s.put(&central(), coll, doc.clone()).unwrap();
+        let key = coll.key_of(&doc, 0);
+        assert_eq!(s.get(coll, &key).unwrap().as_ref(), Some(&doc), "{name}");
+        assert_eq!(s.list(coll).unwrap(), vec![doc.clone()], "{name}");
+        let stored: String = raw(&t.db())
+            .query_row(
+                "SELECT doc FROM records WHERE coll = ? AND key = ?",
+                [coll.name(), &key],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let text = std::fs::read_to_string(examples("valid").join(&name)).unwrap();
+        let first_key = text
+            .trim_start()
+            .trim_start_matches('{')
+            .trim_start()
+            .split(':')
+            .next()
+            .unwrap();
+        if doc.is_object() {
+            assert!(
+                stored.starts_with(&format!("{{{first_key}: ")),
+                "{name}: field order and spacing kept: {stored}"
+            );
+        }
+    }
+    let st = s.read().unwrap();
+    for (k, v) in meta.as_object().unwrap() {
+        if k != "version" {
+            assert_eq!(st.meta.get(k), Some(v), "meta.{k}");
+        }
+    }
+}
+
+#[test]
+fn invalid_docs_are_refused_and_nothing_is_written() {
+    let t = Tmp::new();
+    let mut s = t.open();
+    for name in [
+        "message.unknown-field.json",
+        "pr.bad-state.json",
+        "task.zero-attempt.json",
+    ] {
+        let coll = coll_of(&format!("{}.json", name.split('.').next().unwrap()));
+        let err = s
+            .put(&central(), coll, example("invalid", name))
+            .unwrap_err();
+        assert!(matches!(err, Error::Invalid { .. }), "{name}: {err}");
+    }
+    let err = s
+        .edit(&central(), |st| {
+            st.meta.insert("central_wake".into(), json!("sometimes"));
+            Ok(())
+        })
+        .unwrap_err();
+    assert!(matches!(err, Error::Invalid { .. }));
+    assert_eq!(s.version().unwrap(), 0);
+    let rows: i64 = raw(&t.db())
+        .query_row("SELECT COUNT(*) FROM records", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, 0);
+}
+
+#[test]
+fn creates_the_file_private_with_format_and_version_on_first_write() {
+    let t = Tmp::new();
+    let mut s = t.open();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(t.db()).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    let journal: String = raw(&t.db())
+        .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(journal, "wal");
+    assert_eq!(s.format().unwrap(), json!(1));
+    s.edit(&central(), |st| {
+        st.meta.insert("title".into(), json!("Example"));
+        Ok(())
+    })
+    .unwrap();
+    let st = s.read().unwrap();
+    assert_eq!(st.meta["format"], json!(1));
+    assert_eq!(st.meta["version"], json!(1));
+    s.edit(&central(), |_| Ok(())).unwrap();
+    assert_eq!(
+        s.version().unwrap(),
+        1,
+        "a write that changes nothing keeps the version"
+    );
+    s.edit(&central(), |st| {
+        st.next_id();
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(s.version().unwrap(), 2);
+}
+
+#[test]
+fn version_without_meta_is_the_highest_event_id_and_rises_from_there() {
+    let t = Tmp::new();
+    let mut s = t.open();
+    for _ in 0..5 {
+        s.append_event(
+            &central(),
+            "domain.lesson",
+            Some("app"),
+            &json!({"topic": "ci", "text": "x"}),
+        )
+        .unwrap();
+    }
+    assert_eq!(s.version().unwrap(), 5);
+    s.put(
+        &central(),
+        Collection::Changes,
+        json!({"when": "2026-12-09T10:00:00+00:00", "text": "x"}),
+    )
+    .unwrap();
+    assert_eq!(s.version().unwrap(), 6);
+}
+
+#[test]
+fn a_newer_format_is_read_but_not_written() {
+    let t = Tmp::new();
+    let s = t.open();
+    raw(&t.db())
+        .execute(
+            "INSERT INTO meta VALUES ('format', '2'), ('title', '\"x\"')",
+            [],
+        )
+        .unwrap();
+    let mut s2 = t.open();
+    assert_eq!(s.read().unwrap().meta["title"], json!("x"));
+    let err = s2
+        .put(&central(), Collection::ObserveOff, json!("example/app"))
+        .unwrap_err();
+    assert!(matches!(err, Error::Format(_)), "{err}");
+    let err = s2
+        .append_event(&central(), "domain.lesson", None, &json!({}))
+        .unwrap_err();
+    assert!(matches!(err, Error::Format(_)));
+}
+
+#[test]
+fn scope_is_checked() {
+    let t = Tmp::new();
+    assert!(matches!(
+        Store::open(t.db(), "Bad_Scope"),
+        Err(Error::ScopeName(_))
+    ));
+    assert!(matches!(
+        Store::open(t.db(), &"a".repeat(42)),
+        Err(Error::ScopeName(_))
+    ));
+    t.open();
+    raw(&t.db())
+        .execute("INSERT INTO meta VALUES ('scope', '\"other\"')", [])
+        .unwrap();
+    assert!(matches!(
+        Store::open(t.db(), "example"),
+        Err(Error::Scope { .. })
+    ));
+}
+
+#[test]
+fn writes_log_events_as_the_spec_lists_them() {
+    let t = Tmp::new();
+    let mut s = t.open();
+    let pr = example("valid", "pr.json");
+    let url = pr["url"].as_str().unwrap().to_string();
+    s.put(&central(), Collection::Prs, pr.clone()).unwrap();
+    s.edit(&central(), |st| {
+        let p = st.get_mut(Collection::Prs, &url).unwrap();
+        p["checked"] = json!("2026-12-09T11:00:00+00:00");
+        Ok(())
+    })
+    .unwrap();
+    s.edit(&central(), |st| {
+        let p = st.get_mut(Collection::Prs, &url).unwrap();
+        p["state"] = json!("merged");
+        p.as_object_mut().unwrap().remove("merged_at");
+        st.next_id();
+        st.meta.insert("headline".into(), json!("hi"));
+        Ok(())
+    })
+    .unwrap();
+    s.edit(&central(), |st| {
+        st.meta.remove("headline");
+        Ok(())
+    })
+    .unwrap();
+    let removed = s
+        .delete(&central(), Collection::Prs, &url)
+        .unwrap()
+        .unwrap();
+
+    let ev = s.events(None, 0).unwrap();
+    let kinds: Vec<&str> = ev.iter().map(|e| e.kind.as_str()).collect();
+    assert_eq!(
+        kinds,
+        ["pr.add", "meta.set", "pr.update", "meta.unset", "pr.remove"]
+    );
+    assert_eq!(ev[0].payload, pr);
+    assert_eq!(ev[0].key.as_deref(), Some(url.as_str()));
+    assert_eq!(ev[1].payload, json!({"before": null, "after": "hi"}));
+    assert_eq!(
+        ev[2].payload,
+        json!({"set": {"state": "merged"}, "unset": ["merged_at"]})
+    );
+    assert_eq!(ev[3].payload, json!({"before": "hi"}));
+    assert_eq!(ev[4].payload, removed);
+    assert!(ev.iter().all(|e| e.actor == "central"));
+    let text: String = raw(&t.db())
+        .query_row(
+            "SELECT payload FROM events WHERE kind = 'meta.set'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(text, r#"{"before": null, "after": "hi"}"#);
+}
+
+#[test]
+fn keyless_collections_key_by_position_and_renumber() {
+    let t = Tmp::new();
+    let mut s = t.open();
+    for r in ["a/x", "b/x", "c/x"] {
+        s.put(&central(), Collection::ObserveOff, json!(r)).unwrap();
+    }
+    s.delete(&central(), Collection::ObserveOff, "#0").unwrap();
+    assert_eq!(
+        s.list(Collection::ObserveOff).unwrap(),
+        [json!("b/x"), json!("c/x")]
+    );
+    let keys: Vec<(String, i64)> = raw(&t.db())
+        .prepare("SELECT key, pos FROM records WHERE coll = 'observe_off' ORDER BY pos")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(keys, [("#0".to_string(), 0), ("#1".to_string(), 1)]);
+    let item = s.events(None, 0).unwrap().last().unwrap().kind.clone();
+    assert_eq!(item, "observe_off.remove");
+}
+
+#[test]
+fn duplicate_keys_and_failed_closures_roll_back() {
+    let t = Tmp::new();
+    let mut s = t.open();
+    let risk = example("valid", "risk.json");
+    let err = s
+        .edit(&central(), |st| {
+            st.next_id();
+            st.list_mut(Collection::Risks).push(risk.clone());
+            st.list_mut(Collection::Risks).push(risk.clone());
+            Ok(())
+        })
+        .unwrap_err();
+    assert!(matches!(err, Error::Duplicate { .. }));
+    let err = s
+        .edit(&central(), |st| {
+            st.next_id();
+            Err::<(), _>(Error::Invalid {
+                field: "x".into(),
+                message: "stop".into(),
+            })
+        })
+        .unwrap_err();
+    assert!(matches!(err, Error::Invalid { .. }));
+    let st = s.read().unwrap();
+    assert_eq!(st.seq(), 0);
+    assert!(st.list(Collection::Risks).is_empty());
+    assert!(s.events(None, 0).unwrap().is_empty());
+}
+
+#[test]
+fn unknown_fields_meta_and_collections_are_kept() {
+    let t = Tmp::new();
+    let mut s = t.open();
+    let db = raw(&t.db());
+    db.execute_batch(
+        r#"INSERT INTO meta VALUES ('future_key', '{"x": 1}'), ('migrated_from', '"/old/state.json"');
+           INSERT INTO records VALUES ('widgets', 'w1', 0, '{"w": 1}');
+           INSERT INTO records VALUES ('threads', 'app', 0, '{"name": "app", "tier": "domain", "state": "moving", "added": "2026-12-01T09:00:00+00:00", "future": [1, 2]}');"#,
+    )
+    .unwrap();
+    s.edit(&central(), |st| {
+        st.get_mut(Collection::Threads, "app").unwrap()["note"] = json!("hi");
+        Ok(())
+    })
+    .unwrap();
+    let doc = s.get(Collection::Threads, "app").unwrap().unwrap();
+    assert_eq!(doc["future"], json!([1, 2]));
+    assert_eq!(doc["note"], json!("hi"));
+    let left: Vec<(String, String)> = db
+        .prepare(
+            "SELECT key, value FROM meta WHERE key IN ('future_key', 'migrated_from') ORDER BY key",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(left.len(), 2);
+    let widget: String = db
+        .query_row("SELECT doc FROM records WHERE coll = 'widgets'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(widget, r#"{"w": 1}"#);
+}
+
+#[test]
+fn a_domain_sets_only_its_own_thread_fields() {
+    let t = Tmp::new();
+    let mut s = t.open();
+    let mut thread = example("valid", "thread.json");
+    s.put(&central(), Collection::Threads, thread.clone())
+        .unwrap();
+    let mut other = thread.clone();
+    other["name"] = json!("web");
+    s.put(&central(), Collection::Threads, other.clone())
+        .unwrap();
+
+    thread["note"] = json!("merging");
+    thread["state"] = json!("waiting");
+    s.put(&domain("app"), Collection::Threads, thread.clone())
+        .unwrap();
+
+    let mut t2 = thread.clone();
+    t2["budget"] = json!(1000.0);
+    assert!(matches!(
+        s.put(&domain("app"), Collection::Threads, t2),
+        Err(Error::Denied { .. })
+    ));
+    other["note"] = json!("x");
+    assert!(matches!(
+        s.put(&domain("app"), Collection::Threads, other),
+        Err(Error::Denied { .. })
+    ));
+    let mut new = thread.clone();
+    new["name"] = json!("new");
+    assert!(matches!(
+        s.put(&domain("app"), Collection::Threads, new),
+        Err(Error::Denied { .. })
+    ));
+    let err = s.edit(&domain("app"), |st| {
+        st.meta.insert("merge".into(), json!("auto"));
+        Ok(())
+    });
+    assert!(matches!(err, Err(Error::Denied { .. })));
+}
+
+#[test]
+fn a_domain_owns_the_decisions_and_todos_it_adds() {
+    let t = Tmp::new();
+    let mut s = t.open();
+    s.edit(&domain("app"), |st| {
+        let id = st.next_id();
+        st.list_mut(Collection::Decisions)
+            .push(json!({"id": id, "title": "q", "since": "2026-12-09T10:00:00+00:00"}));
+        Ok(())
+    })
+    .unwrap();
+    let d = s.get(Collection::Decisions, "1").unwrap().unwrap();
+    assert_eq!(
+        (d["domain"].clone(), d["owner"].clone()),
+        (json!("app"), json!("app"))
+    );
+
+    let err = s.put(
+        &domain("app"),
+        Collection::Todos,
+        json!({"id": 2, "title": "t", "since": "2026-12-09T10:00:00+00:00", "domain": "web"}),
+    );
+    assert!(matches!(err, Err(Error::Denied { .. })));
+
+    s.put(
+        &central(),
+        Collection::Todos,
+        json!({"id": 3, "title": "c", "since": "2026-12-09T10:00:00+00:00"}),
+    )
+    .unwrap();
+    let mut todo = s.get(Collection::Todos, "3").unwrap().unwrap();
+    todo["why"] = json!("x");
+    assert!(matches!(
+        s.put(&domain("app"), Collection::Todos, todo),
+        Err(Error::Denied { .. })
+    ));
+    assert!(matches!(
+        s.delete(&domain("web"), Collection::Decisions, "1"),
+        Err(Error::Denied { .. })
+    ));
+    s.delete(&domain("app"), Collection::Decisions, "1")
+        .unwrap();
+}
+
+#[test]
+fn a_domain_records_its_own_prs_and_hands_them_to_the_named_owner() {
+    let t = Tmp::new();
+    let mut s = t.open();
+    s.edit(&central(), |st| {
+        st.meta
+            .insert("pr_owners".into(), json!({"example/app": "prs"}));
+        Ok(())
+    })
+    .unwrap();
+    let mut pr = example("valid", "pr.json");
+    pr["domain"] = json!("web");
+    assert!(matches!(
+        s.put(&domain("app"), Collection::Prs, pr.clone()),
+        Err(Error::Denied { .. })
+    ));
+    pr["domain"] = json!("app");
+    s.put(&domain("app"), Collection::Prs, pr.clone()).unwrap();
+    pr["domain"] = json!("prs");
+    assert!(matches!(
+        s.put(&domain("app"), Collection::Prs, pr.clone()),
+        Err(Error::Denied { .. })
+    ));
+    pr["handed_by"] = json!("app");
+    s.put(&domain("app"), Collection::Prs, pr.clone()).unwrap();
+    pr["title"] = json!("taken back");
+    assert!(matches!(
+        s.put(&domain("app"), Collection::Prs, pr.clone()),
+        Err(Error::Denied { .. })
+    ));
+    s.put(&domain("prs"), Collection::Prs, pr).unwrap();
+}
+
+#[test]
+fn a_domain_adds_only_its_own_spend_and_messages_only_central() {
+    let t = Tmp::new();
+    let mut s = t.open();
+    let mut spend = example("valid", "spend.json");
+    s.put(&domain("app"), Collection::Spend, spend.clone())
+        .unwrap();
+    spend["domain"] = json!("web");
+    assert!(matches!(
+        s.put(&domain("app"), Collection::Spend, spend),
+        Err(Error::Denied { .. })
+    ));
+    assert!(matches!(
+        s.delete(&domain("app"), Collection::Spend, "#0"),
+        Err(Error::Denied { .. })
+    ));
+
+    let mut msg = example("valid", "message.json");
+    assert!(matches!(
+        s.put(&domain("app"), Collection::Messages, msg.clone()),
+        Err(Error::Denied { .. })
+    ));
+    msg["to"] = json!("central");
+    s.put(&domain("app"), Collection::Messages, msg).unwrap();
+    assert!(matches!(
+        s.put(
+            &domain("app"),
+            Collection::Risks,
+            example("valid", "risk.json")
+        ),
+        Err(Error::Denied { .. })
+    ));
+}
+
+#[test]
+fn the_person_acts_only_when_an_answerer() {
+    let t = Tmp::new();
+    let mut s = t.open();
+    s.edit(&central(), |st| {
+        st.meta
+            .insert("answerers".into(), json!(["person@example.com"]));
+        Ok(())
+    })
+    .unwrap();
+    s.put(
+        &central(),
+        Collection::Decisions,
+        json!({"id": 1, "title": "q", "since": "2026-12-09T10:00:00+00:00"}),
+    )
+    .unwrap();
+    let answer = |st: &mut podio_state::State| {
+        let d = st.get_mut(Collection::Decisions, "1").unwrap();
+        d["answer"] = json!("yes");
+        d["answered_at"] = json!("2026-12-09T10:05:00+00:00");
+        st.meta.insert("merge".into(), json!("auto"));
+        Ok(())
+    };
+    let stranger = Actor::User("other@example.com".into());
+    assert!(matches!(
+        s.edit(&stranger, answer),
+        Err(Error::Denied { .. })
+    ));
+    let person = Actor::User("person@example.com".into());
+    s.edit(&person, answer).unwrap();
+    let err = s.edit(&person, |st| {
+        st.meta.insert("answerers".into(), json!([]));
+        Ok(())
+    });
+    assert!(matches!(err, Err(Error::Denied { .. })));
+    assert!(matches!(
+        s.put(
+            &Actor::Task("app".into()),
+            Collection::ObserveOff,
+            json!("x/y")
+        ),
+        Err(Error::Denied { .. })
+    ));
+}
+
+#[test]
+fn older_lessons_read_as_domain_lessons() {
+    let t = Tmp::new();
+    let s = t.open();
+    raw(&t.db())
+        .execute(
+            "INSERT INTO events (ts, actor, kind, key, payload) VALUES ('2026-01-01T00:00:00+00:00', 'steward/app', 'steward.lesson', 'app', '{\"topic\": \"ci\", \"text\": \"old\"}')",
+            [],
+        )
+        .unwrap();
+    s.append_event(
+        &domain("app"),
+        "domain.lesson",
+        Some("app"),
+        &json!({"topic": "ci", "text": "new"}),
+    )
+    .unwrap();
+    s.append_event(&central(), "gate.state", Some("u"), &json!({}))
+        .unwrap();
+    let lessons = s.events(Some("domain.lesson"), 0).unwrap();
+    assert_eq!(lessons.len(), 2);
+    assert!(lessons.iter().all(|e| e.kind == "domain.lesson"));
+    assert_eq!(
+        s.events(Some("domain.lesson"), lessons[0].id)
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn a_read_only_store_refuses_writes() {
+    let t = Tmp::new();
+    let mut w = t.open();
+    w.put(&central(), Collection::ObserveOff, json!("a/b"))
+        .unwrap();
+    let mut r = Store::open_read_only(t.db(), "example").unwrap();
+    assert_eq!(r.list(Collection::ObserveOff).unwrap(), [json!("a/b")]);
+    assert!(r
+        .put(&central(), Collection::ObserveOff, json!("c/d"))
+        .is_err());
+}
+
+#[test]
+fn two_writers_share_the_file_without_losing_a_change() {
+    let t = Tmp::new();
+    t.open();
+    let per = 50;
+    let writers: Vec<_> = ["app", "web"]
+        .into_iter()
+        .map(|name| {
+            let path = t.db();
+            std::thread::spawn(move || {
+                let mut s = Store::open(path, "example").unwrap();
+                for _ in 0..per {
+                    s.edit(&domain(name), |st| {
+                        let id = st.next_id();
+                        st.list_mut(Collection::Todos).push(
+                            json!({"id": id, "title": name, "since": "2026-12-09T10:00:00+00:00"}),
+                        );
+                        Ok(())
+                    })
+                    .unwrap();
+                }
+            })
+        })
+        .collect();
+    for w in writers {
+        w.join().unwrap();
+    }
+    let s = t.open();
+    let st = s.read().unwrap();
+    assert_eq!(st.seq(), 2 * per);
+    let mut ids: Vec<i64> = st
+        .list(Collection::Todos)
+        .iter()
+        .map(|d| d["id"].as_i64().unwrap())
+        .collect();
+    ids.sort();
+    assert_eq!(ids, (1..=2 * per).collect::<Vec<_>>());
+    assert_eq!(s.version().unwrap(), 2 * per);
+    assert_eq!(s.events(Some("todo.add"), 0).unwrap().len() as i64, 2 * per);
+}

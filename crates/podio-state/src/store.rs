@@ -1,0 +1,552 @@
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::time::Duration;
+
+use regex::Regex;
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
+use serde::de::DeserializeOwned;
+use serde_json::{json, Map, Value};
+
+use crate::json::dumps;
+use crate::{owner, schema, Actor, Collection, Error, State, FORMAT};
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS records (coll TEXT NOT NULL, key TEXT NOT NULL, pos INTEGER NOT NULL, doc TEXT NOT NULL,
+                                    PRIMARY KEY (coll, key));
+CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL, actor TEXT NOT NULL,
+                                   kind TEXT NOT NULL, key TEXT, payload TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS events_kind ON events (kind, id);
+";
+
+const BUSY_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Meta keys whose changes are not logged.
+const QUIET_META: [&str; 4] = ["seq", "reported", "last_build", "last_pull"];
+/// Meta keys the store itself maintains on every write.
+const ENGINE_META: [&str; 2] = ["format", "version"];
+/// Doc fields refreshed often enough that an update setting only these is not logged.
+const VOLATILE: [&str; 2] = ["checked", "merge_check"];
+/// Meta keys readers skip and writers leave alone.
+const HIDDEN_META: [&str; 1] = ["migrated_from"];
+
+/// One row of the event log.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Event {
+    pub id: i64,
+    pub ts: String,
+    pub actor: String,
+    pub kind: String,
+    pub key: Option<String>,
+    pub payload: Value,
+}
+
+/// An open scope store.
+pub struct Store {
+    conn: Connection,
+    scope: String,
+}
+
+pub(crate) struct RecordChange<'a> {
+    pub coll: Collection,
+    pub key: String,
+    pub before: Option<&'a Value>,
+    pub after: Option<&'a Value>,
+}
+
+pub(crate) struct MetaChange<'a> {
+    pub key: &'a str,
+    pub before: Option<&'a Value>,
+    pub after: Option<&'a Value>,
+}
+
+impl Store {
+    /// Open the store at `path` for `scope`, creating it (mode 0600) and its tables if absent.
+    pub fn open(path: impl AsRef<Path>, scope: &str) -> Result<Store, Error> {
+        check_scope_name(scope)?;
+        let path = path.as_ref();
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir)?;
+        }
+        let fresh = !path.exists();
+        let conn = Connection::open(path)?;
+        if fresh {
+            restrict(path)?;
+        }
+        conn.busy_timeout(BUSY_TIMEOUT)?;
+        conn.query_row("PRAGMA journal_mode=WAL", [], |_| Ok(()))?;
+        conn.execute_batch("PRAGMA synchronous=NORMAL;")?;
+        conn.execute_batch(SCHEMA)?;
+        Store::checked(conn, scope)
+    }
+
+    /// Open an existing store read-only; every write through it fails.
+    pub fn open_read_only(path: impl AsRef<Path>, scope: &str) -> Result<Store, Error> {
+        check_scope_name(scope)?;
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
+        Store::checked(conn, scope)
+    }
+
+    fn checked(conn: Connection, scope: &str) -> Result<Store, Error> {
+        let stored: Option<String> = conn
+            .query_row("SELECT value FROM meta WHERE key = 'scope'", [], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        if let Some(stored) = stored {
+            let stored: Value = serde_json::from_str(&stored)?;
+            if stored.as_str() != Some(scope) {
+                return Err(Error::Scope {
+                    stored: stored
+                        .as_str()
+                        .map_or_else(|| stored.to_string(), str::to_string),
+                    opened: scope.to_string(),
+                });
+            }
+        }
+        Ok(Store {
+            conn,
+            scope: scope.to_string(),
+        })
+    }
+
+    pub fn scope(&self) -> &str {
+        &self.scope
+    }
+
+    /// `meta.format`, or 1 for a store without it.
+    pub fn format(&self) -> Result<Value, Error> {
+        Ok(meta_value(&self.conn, "format")?.unwrap_or(json!(FORMAT)))
+    }
+
+    /// `meta.version`, or the highest event id for a store that doesn't keep it.
+    pub fn version(&self) -> Result<i64, Error> {
+        version(&self.conn)
+    }
+
+    /// Meta and every known collection, from one read transaction.
+    pub fn read(&self) -> Result<State, Error> {
+        let tx = self.conn.unchecked_transaction()?;
+        let st = read_state(&tx)?;
+        tx.finish()?;
+        Ok(st)
+    }
+
+    pub fn list(&self, coll: Collection) -> Result<Vec<Value>, Error> {
+        let mut q = self
+            .conn
+            .prepare_cached("SELECT doc FROM records WHERE coll = ? ORDER BY pos")?;
+        let rows = q.query_map([coll.name()], |r| r.get::<_, String>(0))?;
+        rows.map(|d| Ok(serde_json::from_str(&d?)?)).collect()
+    }
+
+    pub fn get(&self, coll: Collection, key: &str) -> Result<Option<Value>, Error> {
+        let doc: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT doc FROM records WHERE coll = ? AND key = ?",
+                params![coll.name(), key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(doc.map(|d| serde_json::from_str(&d)).transpose()?)
+    }
+
+    pub fn get_as<T: DeserializeOwned>(
+        &self,
+        coll: Collection,
+        key: &str,
+    ) -> Result<Option<T>, Error> {
+        Ok(self
+            .get(coll, key)?
+            .map(serde_json::from_value)
+            .transpose()?)
+    }
+
+    /// Add a doc, or replace the one with its key. A keyless collection always appends.
+    pub fn put(&mut self, actor: &Actor, coll: Collection, doc: Value) -> Result<(), Error> {
+        self.edit(actor, |st| {
+            let items = st.list_mut(coll);
+            let key = coll.key_of(&doc, items.len());
+            let at = coll.key_field().and_then(|_| {
+                items
+                    .iter()
+                    .enumerate()
+                    .position(|(i, d)| coll.key_of(d, i) == key)
+            });
+            match at {
+                Some(i) => items[i] = doc,
+                None => items.push(doc),
+            }
+            Ok(())
+        })
+    }
+
+    /// Remove the doc with `key`, returning it. In a keyless collection the rest renumber.
+    pub fn delete(
+        &mut self,
+        actor: &Actor,
+        coll: Collection,
+        key: &str,
+    ) -> Result<Option<Value>, Error> {
+        self.edit(actor, |st| {
+            let items = st.list_mut(coll);
+            let at = items
+                .iter()
+                .enumerate()
+                .position(|(i, d)| coll.key_of(d, i) == key);
+            Ok(at.map(|i| items.remove(i)))
+        })
+    }
+
+    /// Change the store in one `BEGIN IMMEDIATE` transaction: read, apply `f`, check the
+    /// actor may make the change, write only what differs with its events, commit.
+    /// An error from `f` or from any check rolls the whole change back.
+    pub fn edit<T>(
+        &mut self,
+        actor: &Actor,
+        f: impl FnOnce(&mut State) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        writable(&tx)?;
+        let before = read_state(&tx)?;
+        let mut after = before.clone();
+        let out = f(&mut after)?;
+        owner::stamp(actor, &before, &mut after)?;
+        write(&tx, actor, &before, &after)?;
+        tx.commit()?;
+        Ok(out)
+    }
+
+    /// Log an event that happened outside the records, as a single insert. Returns its id.
+    pub fn append_event(
+        &self,
+        actor: &Actor,
+        kind: &str,
+        key: Option<&str>,
+        payload: &Value,
+    ) -> Result<i64, Error> {
+        writable(&self.conn)?;
+        self.conn.execute(
+            "INSERT INTO events (ts, actor, kind, key, payload) VALUES (?, ?, ?, ?, ?)",
+            params![crate::now(), actor.to_string(), kind, key, dumps(payload)],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Events with id above `after`, oldest first, optionally of one kind.
+    /// An older store's `steward.lesson` reads as `domain.lesson`.
+    pub fn events(&self, kind: Option<&str>, after: i64) -> Result<Vec<Event>, Error> {
+        let kinds: Vec<&str> = match kind {
+            Some("domain.lesson") => vec!["domain.lesson", "steward.lesson"],
+            Some(k) => vec![k],
+            None => vec![],
+        };
+        let sql = if kinds.is_empty() {
+            "SELECT id, ts, actor, kind, key, payload FROM events WHERE id > ?1 ORDER BY id"
+                .to_string()
+        } else {
+            let marks = vec!["?"; kinds.len()].join(", ");
+            format!("SELECT id, ts, actor, kind, key, payload FROM events WHERE id > ? AND kind IN ({marks}) ORDER BY id")
+        };
+        let mut args: Vec<&dyn rusqlite::ToSql> = vec![&after];
+        args.extend(kinds.iter().map(|k| k as &dyn rusqlite::ToSql));
+        let mut q = self.conn.prepare(&sql)?;
+        let rows = q.query_map(args.as_slice(), |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, String>(5)?,
+            ))
+        })?;
+        rows.map(|row| {
+            let (id, ts, actor, kind, key, payload) = row?;
+            Ok(Event {
+                id,
+                ts,
+                actor,
+                kind: if kind == "steward.lesson" {
+                    "domain.lesson".into()
+                } else {
+                    kind
+                },
+                key,
+                payload: serde_json::from_str(&payload)?,
+            })
+        })
+        .collect()
+    }
+}
+
+fn check_scope_name(scope: &str) -> Result<(), Error> {
+    let re = Regex::new("^[a-z0-9][a-z0-9-]{0,40}$").expect("scope pattern compiles");
+    if re.is_match(scope) {
+        Ok(())
+    } else {
+        Err(Error::ScopeName(scope.to_string()))
+    }
+}
+
+#[cfg(unix)]
+fn restrict(path: &Path) -> Result<(), Error> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn restrict(_: &Path) -> Result<(), Error> {
+    Ok(())
+}
+
+fn meta_value(conn: &Connection, key: &str) -> Result<Option<Value>, Error> {
+    let v: Option<String> = conn
+        .query_row("SELECT value FROM meta WHERE key = ?", [key], |r| r.get(0))
+        .optional()?;
+    Ok(v.map(|v| serde_json::from_str(&v)).transpose()?)
+}
+
+fn writable(conn: &Connection) -> Result<(), Error> {
+    match meta_value(conn, "format")? {
+        None => Ok(()),
+        Some(v) if v.as_i64() == Some(FORMAT) => Ok(()),
+        Some(v) => Err(Error::Format(v.to_string())),
+    }
+}
+
+fn version(conn: &Connection) -> Result<i64, Error> {
+    if let Some(v) = meta_value(conn, "version")?.and_then(|v| v.as_i64()) {
+        return Ok(v);
+    }
+    Ok(conn.query_row("SELECT COALESCE(MAX(id), 0) FROM events", [], |r| r.get(0))?)
+}
+
+fn read_state(conn: &Connection) -> Result<State, Error> {
+    let mut st = State::default();
+    let mut q = conn.prepare("SELECT key, value FROM meta")?;
+    for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+        let (k, v) = row?;
+        if !HIDDEN_META.contains(&k.as_str()) {
+            st.meta.insert(k, serde_json::from_str(&v)?);
+        }
+    }
+    let mut q = conn.prepare("SELECT coll, doc FROM records ORDER BY coll, pos")?;
+    for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+        let (coll, doc) = row?;
+        if let Some(c) = Collection::from_name(&coll) {
+            st.list_mut(c).push(serde_json::from_str(&doc)?);
+        }
+    }
+    Ok(st)
+}
+
+fn keyed(coll: Collection, items: &[Value]) -> Result<BTreeMap<String, (usize, &Value)>, Error> {
+    let mut out = BTreeMap::new();
+    for (i, x) in items.iter().enumerate() {
+        let key = coll.key_of(x, i);
+        if out.insert(key.clone(), (i, x)).is_some() {
+            return Err(Error::Duplicate {
+                coll: coll.name().to_string(),
+                key,
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn diff_fields(before: &Value, after: &Value) -> Value {
+    let (Some(b), Some(a)) = (before.as_object(), after.as_object()) else {
+        return json!({"before": before, "after": after});
+    };
+    let set: Map<String, Value> = a
+        .iter()
+        .filter(|(k, v)| b.get(*k) != Some(*v))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let unset: Vec<Value> = b
+        .keys()
+        .filter(|k| !a.contains_key(*k))
+        .map(|k| Value::String(k.clone()))
+        .collect();
+    let mut out = Map::new();
+    if !set.is_empty() {
+        out.insert("set".into(), Value::Object(set));
+    }
+    if !unset.is_empty() {
+        out.insert("unset".into(), Value::Array(unset));
+    }
+    Value::Object(out)
+}
+
+fn volatile_only(change: &Value) -> bool {
+    change.get("unset").is_none()
+        && change
+            .get("set")
+            .and_then(Value::as_object)
+            .is_some_and(|s| s.keys().all(|k| VOLATILE.contains(&k.as_str())))
+}
+
+fn write(conn: &Connection, actor: &Actor, before: &State, after: &State) -> Result<(), Error> {
+    for k in ENGINE_META {
+        if before.meta.get(k) != after.meta.get(k) {
+            return Err(Error::invalid(
+                format!("meta.{k}"),
+                "is kept by the store, not set",
+            ));
+        }
+    }
+    for k in HIDDEN_META {
+        if after.meta.contains_key(k) {
+            return Err(Error::invalid(
+                format!("meta.{k}"),
+                "is not written by this engine",
+            ));
+        }
+    }
+
+    let mut metas = Vec::new();
+    let keys: std::collections::BTreeSet<&String> =
+        before.meta.keys().chain(after.meta.keys()).collect();
+    for k in keys {
+        let (b, a) = (before.meta.get(k), after.meta.get(k));
+        if b != a {
+            if let Some(a) = a {
+                schema::validate_meta(k, a)?;
+            }
+            metas.push(MetaChange {
+                key: k,
+                before: b,
+                after: a,
+            });
+        }
+    }
+
+    let mut records = Vec::new();
+    let mut rows = Vec::new();
+    for coll in Collection::ALL {
+        let old = keyed(coll, before.list(coll))?;
+        let new = keyed(coll, after.list(coll))?;
+        for (key, (i, x)) in &new {
+            let prev = old.get(key);
+            if prev == Some(&(*i, *x)) {
+                continue;
+            }
+            rows.push((coll, key.clone(), Some((*i, *x))));
+            if prev.map(|p| p.1) != Some(*x) {
+                coll.validate(x)?;
+                records.push(RecordChange {
+                    coll,
+                    key: key.clone(),
+                    before: prev.map(|p| p.1),
+                    after: Some(x),
+                });
+            }
+        }
+        for (key, (_, x)) in &old {
+            if !new.contains_key(key) {
+                rows.push((coll, key.clone(), None));
+                records.push(RecordChange {
+                    coll,
+                    key: key.clone(),
+                    before: Some(x),
+                    after: None,
+                });
+            }
+        }
+    }
+
+    owner::check(actor, before, &metas, &records)?;
+    if metas.is_empty() && rows.is_empty() {
+        return Ok(());
+    }
+
+    let mut events: Vec<(String, String, Value)> = Vec::new();
+    for m in &metas {
+        match m.after {
+            Some(a) => {
+                conn.execute(
+                    "INSERT INTO meta VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![m.key, dumps(a)],
+                )?;
+                if !QUIET_META.contains(&m.key) {
+                    let b = m.before.cloned().unwrap_or(Value::Null);
+                    events.push((
+                        "meta.set".into(),
+                        m.key.to_string(),
+                        json!({"before": b, "after": a}),
+                    ));
+                }
+            }
+            None => {
+                conn.execute("DELETE FROM meta WHERE key = ?", [m.key])?;
+                events.push((
+                    "meta.unset".into(),
+                    m.key.to_string(),
+                    json!({"before": m.before}),
+                ));
+            }
+        }
+    }
+    // Deletes go first: a renumbered keyless collection reuses keys that are being removed.
+    for (coll, key, row) in &rows {
+        if row.is_none() {
+            conn.execute(
+                "DELETE FROM records WHERE coll = ? AND key = ?",
+                params![coll.name(), key],
+            )?;
+        }
+    }
+    for (coll, key, row) in &rows {
+        if let Some((pos, doc)) = row {
+            conn.execute(
+                "INSERT INTO records VALUES (?, ?, ?, ?) ON CONFLICT(coll, key) DO UPDATE SET pos = excluded.pos, doc = excluded.doc",
+                params![coll.name(), key, *pos as i64, dumps(doc)],
+            )?;
+        }
+    }
+    for r in &records {
+        let item = r.coll.item();
+        match (r.before, r.after) {
+            (None, Some(a)) => events.push((format!("{item}.add"), r.key.clone(), a.clone())),
+            (Some(b), Some(a)) => {
+                let change = diff_fields(b, a);
+                if !volatile_only(&change) {
+                    events.push((format!("{item}.update"), r.key.clone(), change));
+                }
+            }
+            (Some(b), None) => events.push((format!("{item}.remove"), r.key.clone(), b.clone())),
+            (None, None) => {}
+        }
+    }
+
+    let next = version(conn)? + 1;
+    let mut bump = vec![("version", json!(next))];
+    if !before.meta.contains_key("format") {
+        bump.push(("format", json!(FORMAT)));
+    }
+    for (k, v) in bump {
+        conn.execute(
+            "INSERT INTO meta VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![k, dumps(&v)],
+        )?;
+    }
+
+    let ts = crate::now();
+    let who = actor.to_string();
+    let mut q = conn.prepare_cached(
+        "INSERT INTO events (ts, actor, kind, key, payload) VALUES (?, ?, ?, ?, ?)",
+    )?;
+    for (kind, key, payload) in events {
+        q.execute(params![ts, who, kind, key, dumps(&payload)])?;
+    }
+    Ok(())
+}
