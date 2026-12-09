@@ -1,0 +1,282 @@
+//! Who may change what (spec/state.md, Actors and ownership), checked on the change itself.
+
+use serde_json::Value;
+
+use crate::store::{MetaChange, RecordChange};
+use crate::{Actor, Collection, Error, State};
+
+/// Thread fields a domain may set on its own roster entry; `updated` is the engine's stamp.
+const DOMAIN_THREAD_FIELDS: [&str; 8] = [
+    "state",
+    "note",
+    "outcome",
+    "next",
+    "parked_until",
+    "waiting_on",
+    "finished",
+    "updated",
+];
+/// Meta keys a domain's own writes touch: ids, and the wake state a message to central sets.
+const DOMAIN_META: [&str; 3] = ["seq", "idle_since", "pull_needed_since"];
+/// Meta keys the person changes from the page: policy.
+const USER_META: [&str; 7] = [
+    "seq",
+    "merge",
+    "deploy",
+    "release",
+    "guard",
+    "policy_set",
+    "policy_via",
+];
+
+/// Stamp decisions and todos a domain adds with its name as `domain` and `owner`.
+pub(crate) fn stamp(actor: &Actor, before: &State, after: &mut State) -> Result<(), Error> {
+    let Actor::Domain(dom) = actor else {
+        return Ok(());
+    };
+    for coll in [Collection::Decisions, Collection::Todos] {
+        let old: Vec<String> = before
+            .list(coll)
+            .iter()
+            .enumerate()
+            .map(|(i, d)| coll.key_of(d, i))
+            .collect();
+        for (i, item) in after.list_mut(coll).iter_mut().enumerate() {
+            if old.contains(&coll.key_of(item, i)) {
+                continue;
+            }
+            let Some(doc) = item.as_object_mut() else {
+                continue;
+            };
+            match doc.get("domain") {
+                None | Some(Value::Null) => {}
+                Some(Value::String(d)) if d == dom => {}
+                Some(other) => {
+                    return Err(Error::denied(
+                        actor,
+                        format!("add a {} for {other}", coll.item()),
+                    ))
+                }
+            }
+            doc.insert("domain".into(), Value::String(dom.clone()));
+            doc.insert("owner".into(), Value::String(dom.clone()));
+        }
+    }
+    Ok(())
+}
+
+/// Event kinds the commands a domain or task runs write: gates, the guard, receipts, settlements,
+/// audits and lessons (spec/state.md, Actors and ownership).
+const AGENT_EVENTS: [&str; 14] = [
+    "gate.state",
+    "gate.triggered",
+    "guard.denied",
+    "guard.would_deny",
+    "proof.receipt",
+    "proof.verified",
+    "proof.rejected",
+    "settlement",
+    "audit.result",
+    "audit.skipped",
+    "audit.setup_failed",
+    "audit.void",
+    "domain.lesson",
+    "steward.lesson",
+];
+
+/// Whether `actor` may log an event of `kind` about `key` outside a record change.
+pub(crate) fn check_event(actor: &Actor, kind: &str, key: Option<&str>) -> Result<(), Error> {
+    let (Actor::Domain(_) | Actor::Task(_)) = actor else {
+        return Ok(());
+    };
+    if !AGENT_EVENTS.contains(&kind) {
+        return Err(Error::denied(actor, format!("log a {kind} event")));
+    }
+    match actor {
+        Actor::Domain(dom) if kind.ends_with(".lesson") && key != Some(dom.as_str()) => Err(
+            Error::denied(actor, format!("log a lesson for {}", key.unwrap_or("-"))),
+        ),
+        _ => Ok(()),
+    }
+}
+
+pub(crate) fn check(
+    actor: &Actor,
+    before: &State,
+    metas: &[MetaChange],
+    records: &[RecordChange],
+) -> Result<(), Error> {
+    if !matches!(actor, Actor::Central | Actor::Kit(_)) {
+        if let Some(m) = metas.iter().find(|m| m.key == "seq") {
+            let was = m.before.and_then(Value::as_i64).unwrap_or(0);
+            if m.after.and_then(Value::as_i64).is_none_or(|now| now < was) {
+                return Err(Error::denied(actor, "lower meta.seq"));
+            }
+        }
+    }
+    match actor {
+        Actor::Central | Actor::Kit(_) => Ok(()),
+        Actor::Task(_) => match (metas.first(), records.first()) {
+            (Some(m), _) => Err(Error::denied(actor, format!("change meta.{}", m.key))),
+            (_, Some(r)) => Err(Error::denied(
+                actor,
+                format!("change {} {}", r.coll.name(), r.key),
+            )),
+            _ => Ok(()),
+        },
+        Actor::User(login) => user(actor, login, before, metas, records),
+        Actor::Domain(dom) => domain(actor, dom, before, metas, records),
+    }
+}
+
+fn user(
+    actor: &Actor,
+    login: &str,
+    before: &State,
+    metas: &[MetaChange],
+    records: &[RecordChange],
+) -> Result<(), Error> {
+    let answerer = before
+        .meta
+        .get("answerers")
+        .and_then(Value::as_array)
+        .is_some_and(|a| a.iter().any(|x| x.as_str() == Some(login)));
+    if !answerer {
+        return Err(Error::denied(actor, "act on the page: not in answerers"));
+    }
+    for m in metas {
+        if !USER_META.contains(&m.key) {
+            return Err(Error::denied(actor, format!("change meta.{}", m.key)));
+        }
+    }
+    for r in records {
+        let ok = match r.coll {
+            Collection::Decisions | Collection::Todos => r.before.is_some() && r.after.is_some(),
+            Collection::Changes | Collection::Inbox => r.before.is_none(),
+            _ => false,
+        };
+        if !ok {
+            return Err(Error::denied(actor, what(r)));
+        }
+    }
+    Ok(())
+}
+
+fn domain(
+    actor: &Actor,
+    dom: &str,
+    before: &State,
+    metas: &[MetaChange],
+    records: &[RecordChange],
+) -> Result<(), Error> {
+    for m in metas {
+        if !DOMAIN_META.contains(&m.key) {
+            return Err(Error::denied(actor, format!("change meta.{}", m.key)));
+        }
+    }
+    let is = |doc: Option<&Value>, field: &str| {
+        doc.and_then(|d| d.get(field)).and_then(Value::as_str) == Some(dom)
+    };
+    for r in records {
+        let ok = match r.coll {
+            Collection::Threads => {
+                r.before.is_some()
+                    && r.after.is_some()
+                    && is(r.before, "name")
+                    && thread_fields_only(r)
+            }
+            Collection::Decisions | Collection::Todos => match (r.before, r.after) {
+                (None, a) => is(a, "owner"),
+                (b, None) => is(b, "owner"),
+                (b, a) => is(b, "owner") && is(a, "owner") && same(b, a, "domain"),
+            },
+            Collection::Prs => pr(dom, before, r),
+            Collection::Spend | Collection::Changes | Collection::Inbox => {
+                r.before.is_none() && (r.coll != Collection::Spend || is(r.after, "domain"))
+            }
+            Collection::Messages => {
+                let to_central = |d: Option<&Value>| {
+                    d.and_then(|d| d.get("to")).and_then(Value::as_str) == Some("central")
+                };
+                r.after.is_some()
+                    && to_central(r.after)
+                    && (r.before.is_none() || to_central(r.before))
+            }
+            Collection::Usage | Collection::Tasks | Collection::Deploys => {
+                r.after.is_some()
+                    && is(r.after, "domain")
+                    && (r.before.is_none() || is(r.before, "domain"))
+            }
+            Collection::Risks | Collection::ObserveOff => false,
+        };
+        if !ok {
+            return Err(Error::denied(actor, what(r)));
+        }
+    }
+    Ok(())
+}
+
+fn pr(dom: &str, before: &State, r: &RecordChange) -> bool {
+    let owner = |d: Option<&Value>| {
+        d.and_then(|d| d.get("domain"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    };
+    let mine_before = r
+        .before
+        .is_none_or(|b| owner(Some(b)).is_none_or(|o| o == dom));
+    let Some(after) = r.after else {
+        return r
+            .before
+            .is_some_and(|b| owner(Some(b)).as_deref() == Some(dom));
+    };
+    if !mine_before {
+        return false;
+    }
+    match owner(Some(after)) {
+        Some(o) if o == dom => true,
+        Some(target) => {
+            let repo = after
+                .get("repo")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let owners = before.meta.get("pr_owners");
+            let named = owners
+                .and_then(|o| o.get(repo).or_else(|| o.get("*")))
+                .and_then(Value::as_str);
+            named == Some(target.as_str())
+                && after.get("handed_by").and_then(Value::as_str) == Some(dom)
+        }
+        None => false,
+    }
+}
+
+fn thread_fields_only(r: &RecordChange) -> bool {
+    let (Some(b), Some(a)) = (
+        r.before.and_then(Value::as_object),
+        r.after.and_then(Value::as_object),
+    ) else {
+        return false;
+    };
+    let changed = a
+        .iter()
+        .filter(|(k, v)| b.get(*k) != Some(*v))
+        .map(|(k, _)| k);
+    let unset = b.keys().filter(|k| !a.contains_key(*k));
+    changed
+        .chain(unset)
+        .all(|k| DOMAIN_THREAD_FIELDS.contains(&k.as_str()))
+}
+
+fn same(b: Option<&Value>, a: Option<&Value>, field: &str) -> bool {
+    b.and_then(|d| d.get(field)) == a.and_then(|d| d.get(field))
+}
+
+fn what(r: &RecordChange) -> String {
+    let verb = match (r.before, r.after) {
+        (None, _) => "add",
+        (_, None) => "remove",
+        _ => "change",
+    };
+    format!("{verb} {} {}", r.coll.item(), r.key)
+}
