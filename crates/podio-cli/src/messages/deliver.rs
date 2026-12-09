@@ -99,8 +99,9 @@ pub struct Plan {
 
 fn is_thread_id(s: &str) -> bool {
     !s.is_empty()
+        && !s.starts_with('-')
         && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':'))
 }
 
 /// The route to a thread, refusing what would not be sent safely.
@@ -130,7 +131,7 @@ fn plan_with(
     if how == "ssh" {
         if !is_thread_id(&id) {
             return Err(format!(
-                "thread id {}: expected letters, digits, - and _ only",
+                "thread id {}: expected letters, digits, -, _ and : only",
                 super::out::repr(&id)
             ));
         }
@@ -318,5 +319,7 @@ mod tests {
         assert!(plan(&thread("t-1", "far")).is_err());
         assert!(plan(&thread("t1; rm -rf ~", "near")).is_err());
         assert_eq!(plan(&thread("t_1-a", "near")).unwrap().route, "ssh");
+        assert_eq!(plan(&thread("mcp:36b2-a", "near")).unwrap().route, "ssh");
+        assert!(plan(&thread("-x", "near")).is_err(), "not an option to t3");
     }
 }
