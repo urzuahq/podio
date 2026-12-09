@@ -44,20 +44,20 @@ pricing:                        # USD per million tokens, from a date; cost is c
   - {model: <id>, from: <date>, input: _, output: _, cache_read: _, cache_write_5m: _, cache_write_1h: _}
 ```
 
-`guarded` is any class garita gives approvals or the scope lists under `guard`. Nothing here assumes a merge queue, auto-merge or a particular reviewer.
+`guarded` is any class garita gives approvals or the scope lists under `guard`; a PR whose class is unknown may join a batch (who merges it is a separate rule). Nothing here assumes a merge queue, auto-merge or a particular reviewer.
 
 ### Stewards and assignment
 
 Stewards are threads named `steward/<domain>-<n>`, listed under their domain (not as domains of their own) on the roster and the page.
 
-- `podio steward assign <pr-url>... --domain D --json` routes each PR and returns `{pr, steward, action: launch|send|none, kind: batch|per_pr, reason}`. A PR in `per_pr_for` gets a fresh per-PR steward (one per stack for stacked PRs). Otherwise it goes to the pool's active batch steward, and a new one is launched only if none is active. `podio steward add <steward> <pr>` is kept as the direct form.
+- `podio steward assign <pr-url>... --domain D --json` routes each PR and returns `{pr, steward, action: launch|send|none, kind: batch|per_pr, reason}`. A PR in `per_pr_for` gets a fresh per-PR steward (one per stack for stacked PRs). Otherwise it goes to the pool's active batch steward, and a new one is launched only if none is active. The direct forms stay: `podio launch steward --pr <url>...` starts a batch steward, `--solo` a per-PR one, `podio steward add <steward> <pr>` hands a running steward another PR, and `podio steward list|show` read them.
 - `podio steward release <pr-url> --reason merged|closed|stuck|handoff`. The engine also releases a PR when its pull sees it merged or closed.
 - State v1 (MILE-2) gains `steward(thread, domain, pool, kind, status: active|retiring|retired|dead, prs_assigned, context_tokens, last_turn_at, retired_reason)` and `steward_assignment(pr, steward, assigned_at, released_at, release_reason)` with a unique index on `pr` where `released_at` is null, so a PR can't have two live stewards. Central and the page assign through the same command, which returns the existing holder instead of launching a duplicate.
 - A steward watches only PRs that need action. Once a PR is queued or set to merge on green, it unwatches it, so queue churn stops waking it; a PR that leaves the queue without merging needs action again.
 
 ### Retirement and hand-off
 
-A steward goes `retiring` at the first of `retire_after_prs` or `retire_context_tokens` (the context of its last turn, from usage, or from its own `podio steward heartbeat --context <n>` each wake so ingestion lag doesn't delay it), or when its batch is all merged or closed. A retiring steward takes no new PRs, finishes its turn, writes one hand-off entry per open PR (`{pr, head, state: red|conflict|review|green|queued, open_findings, next}`), records its lessons and settles. The engine moves its open assignments to a successor in one step. Hand-off is immediate: a large thread woken on a cold cache costs more than a fresh steward.
+A steward goes `retiring` at the first of `retire_after_prs` or `retire_context_tokens` (the context of its last turn, from usage, or from its own `podio steward heartbeat --context <n>` each wake so ingestion lag doesn't delay it), or when its batch is all merged or closed. A domain can also retire one by setting its thread `state=done`. A retiring steward takes no new PRs, finishes its turn, writes one hand-off entry per open PR (`{pr, head, state: red|conflict|review|green|queued, open_findings, next}`), records its lessons and settles. The engine moves its open assignments to a successor in one step. Hand-off is immediate: a large thread woken on a cold cache costs more than a fresh steward.
 
 ### Coverage
 
@@ -72,9 +72,9 @@ Anything else is **uncovered** once `coverage.grace` has passed. `podio coverage
 
 ### Measured spend
 
-- **Source.** Each harness has an adapter that reads a thread's transcript into `usage(thread, msg_id, ts, model, input, output, cache_read, cache_write_5m, cache_write_1h, pr, attribution)`: one row per distinct assistant message, synthetic messages skipped. `podio spend add <domain> --session <id|path>` ingests one session; the session-end hook (MILE-5) does it for launched threads. Ingesting is idempotent on `msg_id`.
+- **Source.** Each harness has an adapter that reads a thread's transcript into `usage(thread, msg_id, ts, model, input, output, cache_read, cache_write_5m, cache_write_1h, pr, attribution)`: one row per distinct assistant message, synthetic messages skipped. `podio spend add <domain> --session <id|path>` ingests one session and `podio spend measure` prices sessions without recording them; the session-end hook (MILE-5) does it for launched threads. Ingesting is idempotent on `msg_id`.
 - **Attribution.** Domain and steward come from the thread. A turn's PR is the one whose event woke it (`event`), else the one PR its tool calls touched (`tool`), else an even split over the steward's open PRs (`split`).
-- **Pricing.** Rows store tokens; cost is computed from `pricing` at read time, so a price correction applies to history.
+- **Pricing.** Rows store tokens; cost is computed from `pricing` at read time, so a price correction applies to history. Each report names the price table's version (its latest `from` date).
 - **Reports.** `podio spend --by domain|steward|pr|model --since <t> --json`, with `per_merged_pr` and `median_open_to_merge` for stewards. Budget alerts read measured spend. Estimates (`podio spend add <domain> <dollars>`) are kept only for runs with no transcript, marked `estimate`, and never summed with measured spend.
 
 ### Failure modes
