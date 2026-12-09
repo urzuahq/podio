@@ -1,8 +1,10 @@
 ---
 Stable-Id: 01M9E70QDTDDM7K6XB3R7GG08X
-Status: Draft
+Status: Accepted
 Date: 2026-12-09
+Accepted: 2026-12-09
 Author: beauwilliams
+Deciders: beauwilliams
 ---
 # 4 — Task agents replace subagents: pluggable executors and verified work
 
