@@ -1,0 +1,10 @@
+{
+  "steps": [
+    {"argv": ["thread", "set", "Search", "state=waiting", "note=conformance run"]},
+    {"argv": ["todo", "add", "Check the ranking change", "--why", "needs a person", "--domain", "Search"]},
+    {"argv": ["send", "Search", "--kind", "fyi", "-"], "stdin": "ranking change is ready to look at\n"},
+    {"argv": ["inbox", "--peek"]},
+    {"argv": ["spend", "add", "Search", "1.25", "--what", "conformance run"]},
+    {"argv": ["ready", "https://github.com/example/demo/pull/1@0123456789012345678901234567890123456789"]}
+  ]
+}
