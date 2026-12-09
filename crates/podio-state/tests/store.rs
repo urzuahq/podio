@@ -725,6 +725,251 @@ fn two_writers_share_the_file_without_losing_a_change() {
 }
 
 #[test]
+fn removing_from_a_keyless_collection_logs_the_shifts_the_running_engine_logs() {
+    let t = Tmp::new();
+    let mut s = t.open();
+    for r in ["a/x", "b/x", "c/x"] {
+        s.put(&central(), Collection::ObserveOff, json!(r)).unwrap();
+    }
+    let seen = s.events(None, 0).unwrap().len();
+    s.delete(&central(), Collection::ObserveOff, "#0").unwrap();
+    let ev: Vec<_> = s
+        .events(None, 0)
+        .unwrap()
+        .into_iter()
+        .skip(seen)
+        .map(|e| (e.kind, e.key.unwrap(), e.payload))
+        .collect();
+    assert_eq!(
+        ev,
+        [
+            (
+                "observe_off.update".to_string(),
+                "#0".to_string(),
+                json!({"before": "a/x", "after": "b/x"})
+            ),
+            (
+                "observe_off.update".to_string(),
+                "#1".to_string(),
+                json!({"before": "b/x", "after": "c/x"})
+            ),
+            (
+                "observe_off.remove".to_string(),
+                "#2".to_string(),
+                json!("c/x")
+            ),
+        ]
+    );
+}
+
+#[test]
+fn a_domain_or_user_cannot_lower_seq_but_can_raise_it() {
+    let t = Tmp::new();
+    let mut s = t.open();
+    s.edit(&central(), |st| {
+        st.meta.insert("seq".into(), json!(5));
+        st.meta.insert("answerers".into(), json!(["bob"]));
+        Ok(())
+    })
+    .unwrap();
+    let bob = Actor::User("bob".into());
+    for who in [domain("app"), bob.clone()] {
+        let lower = s.edit(&who, |st| {
+            st.meta.insert("seq".into(), json!(3));
+            Ok(())
+        });
+        assert!(matches!(lower, Err(Error::Denied { .. })), "{who}");
+        let unset = s.edit(&who, |st| {
+            st.meta.remove("seq");
+            Ok(())
+        });
+        assert!(matches!(unset, Err(Error::Denied { .. })), "{who}");
+        s.edit(&who, |st| {
+            st.next_id();
+            Ok(())
+        })
+        .unwrap();
+    }
+    assert_eq!(s.read().unwrap().seq(), 7);
+    s.edit(&central(), |st| {
+        st.meta.insert("seq".into(), json!(1));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(s.read().unwrap().seq(), 1);
+}
+
+#[test]
+fn a_domain_logs_only_its_own_lessons_and_no_security_events() {
+    let t = Tmp::new();
+    let s = t.open();
+    let lesson = json!({"topic": "ci", "text": "x"});
+    s.append_event(&domain("app"), "domain.lesson", Some("app"), &lesson)
+        .unwrap();
+    for (kind, key) in [
+        ("domain.lesson", Some("other")),
+        ("domain.lesson", None),
+        ("security.changed", Some("merge")),
+        ("merge.done", Some("u")),
+        ("todo.add", Some("1")),
+    ] {
+        let r = s.append_event(&domain("app"), kind, key, &json!({}));
+        assert!(matches!(r, Err(Error::Denied { .. })), "{kind} {key:?}");
+    }
+    let task = Actor::Task("t1".into());
+    s.append_event(&task, "proof.receipt", Some("r1"), &json!({}))
+        .unwrap();
+    assert!(s
+        .append_event(&task, "security.changed", Some("merge"), &json!({}))
+        .is_err());
+    s.append_event(&central(), "security.changed", Some("merge"), &json!({}))
+        .unwrap();
+    s.append_event(&domain("app"), "settlement", Some("t1"), &json!({}))
+        .unwrap();
+    assert_eq!(s.events(None, 0).unwrap().len(), 4);
+}
+
+#[test]
+fn removing_a_quiet_meta_key_is_logged_as_the_running_engine_logs_it() {
+    let t = Tmp::new();
+    let mut s = t.open();
+    s.edit(&central(), |st| {
+        st.next_id();
+        Ok(())
+    })
+    .unwrap();
+    assert!(s.events(None, 0).unwrap().is_empty());
+    s.edit(&central(), |st| {
+        st.meta.remove("seq");
+        Ok(())
+    })
+    .unwrap();
+    let ev = s.events(None, 0).unwrap();
+    assert_eq!(ev.len(), 1);
+    assert_eq!(ev[0].kind, "meta.unset");
+    assert_eq!(ev[0].payload, json!({"before": 1}));
+}
+
+fn rows_of(t: &Tmp) -> Vec<(String, i64, String)> {
+    raw(&t.db())
+        .prepare("SELECT key, pos, doc FROM records ORDER BY pos")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+#[test]
+fn a_gap_in_pos_keeps_the_stored_keys_for_reads_and_deletes() {
+    let t = Tmp::new();
+    let mut s = t.open();
+    s.put(&central(), Collection::ObserveOff, json!("seed"))
+        .unwrap();
+    {
+        let db = raw(&t.db());
+        db.execute("DELETE FROM records", []).unwrap();
+        for (key, pos, doc) in [("#0", 0, "a/x"), ("#2", 2, "b/x"), ("#3", 3, "c/x")] {
+            db.execute(
+                "INSERT INTO records VALUES ('observe_off', ?, ?, ?)",
+                rusqlite::params![key, pos, format!("\"{doc}\"")],
+            )
+            .unwrap();
+        }
+    }
+    let before = rows_of(&t);
+    let st = s.read().unwrap();
+    assert_eq!(st.get(Collection::ObserveOff, "#2"), Some(&json!("b/x")));
+    assert_eq!(st.get(Collection::ObserveOff, "#1"), None);
+
+    let seen = s.events(None, 0).unwrap().len();
+    s.edit(&central(), |_| Ok(())).unwrap();
+    assert_eq!(rows_of(&t), before);
+    assert_eq!(s.events(None, 0).unwrap().len(), seen);
+
+    let gone = s.delete(&central(), Collection::ObserveOff, "#2").unwrap();
+    assert_eq!(gone, Some(json!("b/x")));
+    assert_eq!(
+        s.list(Collection::ObserveOff).unwrap(),
+        [json!("a/x"), json!("c/x")]
+    );
+
+    s.put(&central(), Collection::ObserveOff, json!("d/x"))
+        .unwrap();
+    let keys: Vec<String> = rows_of(&t).into_iter().map(|r| r.0).collect();
+    assert_eq!(keys, ["#0", "#1", "#2"]);
+}
+
+#[test]
+fn appending_to_a_gapped_keyless_collection_keeps_existing_rows() {
+    let t = Tmp::new();
+    let mut s = t.open();
+    s.put(&central(), Collection::ObserveOff, json!("seed"))
+        .unwrap();
+    raw(&t.db())
+        .execute("UPDATE records SET pos = 4, key = '#4'", [])
+        .unwrap();
+    s.put(&central(), Collection::ObserveOff, json!("new"))
+        .unwrap();
+    let rows: Vec<(String, i64)> = rows_of(&t).into_iter().map(|r| (r.0, r.1)).collect();
+    assert_eq!(rows, [("#4".to_string(), 4), ("#5".to_string(), 5)]);
+    assert_eq!(
+        s.list(Collection::ObserveOff).unwrap(),
+        [json!("seed"), json!("new")]
+    );
+}
+
+#[test]
+fn floats_are_stored_in_the_running_engines_layout_and_non_finite_ones_read() {
+    let t = Tmp::new();
+    let mut s = t.open();
+    s.put(
+        &central(),
+        Collection::Spend,
+        json!({"domain": "app", "amount": 1e16, "what": "x", "when": "2026-12-09T10:00:00+00:00"}),
+    )
+    .unwrap();
+    let text = rows_of(&t).remove(0).2;
+    assert!(text.contains("\"amount\": 1e+16"), "{text}");
+
+    raw(&t.db())
+        .execute(
+            "UPDATE records SET doc = '{\"domain\": \"app\", \"amount\": NaN, \"when\": \"2026-12-09T10:00:00+00:00\"}'",
+            [],
+        )
+        .unwrap();
+    let docs = s.list(Collection::Spend).unwrap();
+    assert_eq!(docs[0]["amount"], Value::Null);
+    assert_eq!(s.read().unwrap().list(Collection::Spend).len(), 1);
+}
+
+#[test]
+fn keyed_lookups_survive_list_changes_inside_an_edit() {
+    let t = Tmp::new();
+    let mut s = t.open();
+    let mut d = example("valid", "decision.json");
+    d["id"] = json!(1);
+    s.put(&central(), Collection::Decisions, d.clone()).unwrap();
+    d["id"] = json!(2);
+    s.put(&central(), Collection::Decisions, d).unwrap();
+    s.edit(&central(), |st| {
+        st.list_mut(Collection::Decisions).remove(0);
+        assert!(st.get(Collection::Decisions, "1").is_none());
+        assert_eq!(st.get(Collection::Decisions, "2").unwrap()["id"], json!(2));
+        assert!(st.remove(Collection::Decisions, "1").is_none());
+        Ok(())
+    })
+    .unwrap();
+    let ids: Vec<Value> = s
+        .list(Collection::Decisions)
+        .unwrap()
+        .iter()
+        .map(|d| d["id"].clone())
+        .collect();
+    assert_eq!(ids, vec![json!(2)]);
+}
+
+#[test]
 fn a_domain_messages_a_central_tier_thread_by_its_roster_name() {
     let t = Tmp::new();
     let mut s = t.open();
@@ -785,5 +1030,6 @@ fn edit_then_finishes_only_a_change_the_actor_may_make() {
     .unwrap();
     let events = s.events(Some("message.add"), 0).unwrap();
     assert_eq!(events.len(), 1);
+    assert_eq!(s.version().unwrap(), 1);
     assert_eq!(s.list(Collection::Messages).unwrap()[0]["delivered"], true);
 }

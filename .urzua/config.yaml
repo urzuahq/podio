@@ -253,12 +253,10 @@ authority:
   - paths:
     - .github
     - .garita
-    - .orch
+    - .podio
     - .urzua/config.yaml
-    - spec
-    - schema
     - Cargo.toml
-    - Cargo.lock
+    - crates/*/Cargo.toml
     - rust-toolchain.toml
     - LICENSE
     by: maintainers
