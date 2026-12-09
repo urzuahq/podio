@@ -85,7 +85,7 @@ fn local_offset(epoch: i64) -> i64 {
         if libc::localtime_r(&t, &mut tm).is_null() {
             return 0;
         }
-        tm.tm_gmtoff as i64
+        tm.tm_gmtoff
     }
 }
 
@@ -127,7 +127,8 @@ mod tests {
 
     #[test]
     fn week_starts_on_monday() {
-        // 1970-01-01 was a Thursday; its week began three days earlier.
-        assert_eq!(0 - (0i64 + 3).rem_euclid(7), -3);
+        // 2026-12-09 is a Wednesday: two days after Monday.
+        let days = days_from_civil(2026, 12, 9);
+        assert_eq!((days + 3).rem_euclid(7), 2);
     }
 }
