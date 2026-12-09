@@ -1,7 +1,8 @@
 """Check every example against its schema: examples/<contract>/valid/* must pass, invalid/* must fail.
 
 Receipts must also pass (valid) or may fail (invalid) the id and signature checks in receipts.py.
-Tasks must also have unique ids within acceptance and within checks, which the schema can't say.
+Tasks must also have unique ids within acceptance and within checks, and only integers (each within
+i64 or u64, as podio task check reads them) as numbers anywhere, which the schema can't say.
 """
 import json
 import sys
@@ -30,6 +31,18 @@ def duplicate_ids(doc):
     return out
 
 
+def non_integers(value, path="task"):
+    if isinstance(value, bool):
+        return []
+    if isinstance(value, float) or (isinstance(value, int) and not -(2**63) <= value < 2**64):
+        return [f"{path}: {value!r} is not an integer podio can hash"]
+    if isinstance(value, dict):
+        return [e for k, v in value.items() for e in non_integers(v, f"{path}.{k}")]
+    if isinstance(value, list):
+        return [e for i, v in enumerate(value) for e in non_integers(v, f"{path}[{i}]")]
+    return []
+
+
 def errors(contract, doc):
     schema = json.loads((ROOT / "schema" / f"{SCHEMAS[contract]}.schema.json").read_text())
     Draft202012Validator.check_schema(schema)
@@ -37,7 +50,7 @@ def errors(contract, doc):
     if contract == "receipt" and not out:
         out += problems(doc)
     if contract == "task" and not out:
-        out += duplicate_ids(doc)
+        out += duplicate_ids(doc) + non_integers(doc)
     return out
 
 
