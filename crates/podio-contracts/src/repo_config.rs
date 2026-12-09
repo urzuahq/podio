@@ -1,4 +1,4 @@
-//! Repo config v1, `.orch/config.yml` (spec/repo-config.md).
+//! Repo config v1, `.podio/config.yml` (spec/repo-config.md).
 
 use std::collections::{BTreeMap, HashSet};
 

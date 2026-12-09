@@ -1,8 +1,8 @@
-# Repo config v1 (`.orch/config.yml`)
+# Repo config v1 (`.podio/config.yml`)
 
 Status: draft. Schema: [`schema/repo-config.v1.schema.json`](../schema/repo-config.v1.schema.json).
 
-Each repo decides what the status page may do in it, in `.orch/config.yml`. The page reads the file from the repo's **default branch** at each use, never from the branch it acts on, so a pull request can't switch its own repo on. Guard the file like other repo policy: map `.orch/**` to the repo's highest risk class.
+Each repo decides what the status page may do in it, in `.podio/config.yml`. The page reads the file from the repo's **default branch** at each use, never from the branch it acts on, so a pull request can't switch its own repo on. Guard the file like other repo policy: map `.podio/**` to the repo's highest risk class.
 
 ```yaml
 page:
@@ -33,7 +33,7 @@ Every key is optional, and a missing `page` key means off. Unknown keys under `p
 
 **Bootstrap.** A repo whose file is missing or doesn't set `page.apply` accepts only a patch that:
 
-- touches nothing but `.orch/config.yml` and the risk-class config;
+- touches nothing but `.podio/config.yml` and the risk-class config;
 - and, when the file already exists, changes it only by adding `page.apply: true`. The page parses the file before and after and refuses any other difference.
 
 ## `page.accept`

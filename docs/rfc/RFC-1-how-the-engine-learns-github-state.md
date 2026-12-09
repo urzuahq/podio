@@ -1,8 +1,10 @@
 ---
 Stable-Id: 01M9DFBWM0PC6NF4WJZK81N93K
-Status: Draft
+Status: Accepted
 Date: 2026-12-09
+Accepted: 2026-12-09
 Author: beauwilliams
+Deciders: beauwilliams
 ---
 # 1 — How the engine learns GitHub state
 
