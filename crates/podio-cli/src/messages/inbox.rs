@@ -1,0 +1,146 @@
+use podio_state::{Actor, Collection, State};
+use serde_json::{json, Map, Value};
+
+use super::out::{display, out, truthy};
+use super::{find, read_only, tx, Result};
+use crate::scope::Ctx;
+
+#[derive(clap::Args)]
+pub struct Args {
+    /// Show one item in full.
+    id: Option<String>,
+    /// List without marking anything read.
+    #[arg(long)]
+    pub peek: bool,
+    /// When central last pulled, and your own unread messages.
+    #[arg(long)]
+    status: bool,
+    /// List recent items, read or not.
+    #[arg(long)]
+    pub all: bool,
+    #[arg(long, default_value_t = 50, allow_negative_numbers = true)]
+    pub limit: i64,
+}
+
+fn meta_or(st: &State, key: &str, default: Value) -> Value {
+    st.meta.get(key).cloned().unwrap_or(default)
+}
+
+fn status(st: &State, me: &Actor) -> Value {
+    let me = me.to_string();
+    let mine: Vec<&Value> = st
+        .list(Collection::Inbox)
+        .iter()
+        .filter(|m| m.get("from").and_then(Value::as_str) == Some(&me) && !truthy(m.get("read_at")))
+        .collect();
+    let mut o = Map::new();
+    o.insert(
+        "central_pull".into(),
+        meta_or(st, "central_pull", json!("ask")),
+    );
+    o.insert(
+        "central_wake".into(),
+        meta_or(st, "central_wake", json!("default")),
+    );
+    o.insert("last_pull".into(), meta_or(st, "last_pull", Value::Null));
+    o.insert("idle".into(), truthy(st.meta.get("idle_since")).into());
+    o.insert("idle_since".into(), meta_or(st, "idle_since", Value::Null));
+    o.insert("your_unread".into(), mine.len().into());
+    o.insert(
+        "your_oldest_unread".into(),
+        mine.first()
+            .and_then(|m| m.get("at").cloned())
+            .unwrap_or(Value::Null),
+    );
+    Value::Object(o)
+}
+
+pub fn line(m: &Value) -> String {
+    let flag = if truthy(m.get("read_at")) { "" } else { "* " };
+    let reference = if truthy(m.get("ref")) {
+        display(m.get("ref"))
+    } else {
+        "-".into()
+    };
+    format!(
+        "{flag}#{} {} {} {reference}: {}",
+        display(m.get("id")),
+        display(m.get("kind")),
+        display(m.get("from")),
+        display(m.get("summary"))
+    )
+}
+
+/// `items[-limit:]` as Python slices it.
+pub fn last(items: &[Value], limit: i64) -> &[Value] {
+    let len = items.len() as i64;
+    let start = if limit == 0 {
+        0
+    } else if limit > 0 {
+        (len - limit).max(0)
+    } else {
+        (-limit).min(len)
+    };
+    &items[start as usize..]
+}
+
+pub fn run(ctx: &Ctx, who: &Actor, a: Args) -> Result<()> {
+    if a.status {
+        let st = read_only(ctx)?.read().map_err(|e| e.to_string())?;
+        out(&status(&st, who));
+        return Ok(());
+    }
+    if matches!(who, Actor::Domain(_)) {
+        return Err("the inbox is central's; a domain can check `podio inbox --status`".into());
+    }
+    if let Some(id) = &a.id {
+        let st = read_only(ctx)?.read().map_err(|e| e.to_string())?;
+        let m = find(st.list(Collection::Inbox), "id", id, "inbox item")?;
+        println!(
+            "#{} {} from {} · {} · {}\n\n{}",
+            display(m.get("id")),
+            display(m.get("kind")),
+            display(m.get("from")),
+            if truthy(m.get("ref")) {
+                display(m.get("ref"))
+            } else {
+                "-".into()
+            },
+            display(m.get("at")),
+            display(m.get("text"))
+        );
+        return Ok(());
+    }
+    let list = |items: &[Value]| -> Vec<String> {
+        let unread = items.iter().filter(|m| !truthy(m.get("read_at")));
+        if a.all {
+            last(items, a.limit).iter().map(line).collect()
+        } else {
+            unread.map(line).collect()
+        }
+    };
+    let shown = if a.peek {
+        let st = read_only(ctx)?.read().map_err(|e| e.to_string())?;
+        list(st.list(Collection::Inbox))
+    } else {
+        tx(ctx, who, |st| {
+            let shown = list(st.list(Collection::Inbox));
+            let at = podio_state::now();
+            for m in st.list_mut(Collection::Inbox) {
+                if !truthy(m.get("read_at")) {
+                    if let Some(o) = m.as_object_mut() {
+                        o.insert("read_at".into(), at.clone().into());
+                    }
+                }
+            }
+            Ok(shown)
+        })?
+    };
+    for l in &shown {
+        println!("{l}");
+    }
+    if shown.is_empty() {
+        println!("inbox: nothing unread");
+    }
+    Ok(())
+}

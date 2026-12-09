@@ -196,7 +196,15 @@ fn domain(
             }
             Collection::Messages => {
                 let to_central = |d: Option<&Value>| {
-                    d.and_then(|d| d.get("to")).and_then(Value::as_str) == Some("central")
+                    d.and_then(|d| d.get("to"))
+                        .and_then(Value::as_str)
+                        .is_some_and(|to| {
+                            to == "central"
+                                || before.list(Collection::Threads).iter().any(|t| {
+                                    t.get("name").and_then(Value::as_str) == Some(to)
+                                        && t.get("tier").and_then(Value::as_str) == Some("central")
+                                })
+                        })
                 };
                 r.after.is_some()
                     && to_central(r.after)

@@ -10,6 +10,7 @@ use serde_json::json;
 mod fallback;
 mod messages;
 mod records;
+mod relay;
 mod scope;
 
 const USAGE: u8 = 2;
@@ -34,6 +35,8 @@ enum Cmd {
     Records(records::Cmd),
     #[command(flatten)]
     Messages(messages::Cmd),
+    #[command(flatten)]
+    Relay(relay::Cmd),
     /// Run a command in this git checkout and issue a receipt for it against the exact working tree.
     Prove {
         /// Write the receipt here, or to stdout with `-`. Without it the receipt follows the summary on stdout.
@@ -76,6 +79,9 @@ enum TaskCmd {
 }
 
 fn main() -> ExitCode {
+    if let Some(code) = relay::route() {
+        return code;
+    }
     if let Some(e) = fallback::maybe_exec(&Cli::command()) {
         return fail(format!("can't run PODIO_FALLBACK: {e}"));
     }
@@ -83,6 +89,7 @@ fn main() -> ExitCode {
     match cli.command {
         Cmd::Records(c) => records::run(c, &cli.ctx),
         Cmd::Messages(c) => messages::run(c, &cli.ctx),
+        Cmd::Relay(c) => relay::run(c, &cli.ctx),
         Cmd::Prove { out, key, command } => prove(&command, out.as_deref(), key.as_deref()),
         Cmd::Verify {
             receipt,

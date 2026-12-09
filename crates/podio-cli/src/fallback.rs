@@ -1,7 +1,7 @@
 use std::ffi::OsString;
 use std::path::Path;
 
-type Globals = Vec<(&'static str, String)>;
+pub type Globals = Vec<(&'static str, String)>;
 
 /// Hands a command this binary doesn't know to the engine named by `PODIO_FALLBACK`, so
 /// commands move to this engine one at a time. Returns only when there is nothing to hand off.
@@ -59,7 +59,7 @@ fn unported_form(args: &[OsString]) -> bool {
 
 /// Leading `--scope`/`-s` and `--as` options, as the variables they stand for, and the arguments
 /// after them. None when an option is missing its value or isn't UTF-8.
-fn split_globals(args: &[OsString]) -> Option<(Globals, &[OsString])> {
+pub fn split_globals(args: &[OsString]) -> Option<(Globals, &[OsString])> {
     let mut globals = Vec::new();
     let mut i = 0;
     while let Some(a) = args.get(i).and_then(|a| a.to_str()) {

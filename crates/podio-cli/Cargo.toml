@@ -14,6 +14,7 @@ path = "src/main.rs"
 
 [dependencies]
 clap.workspace = true
+libc.workspace = true
 podio-contracts.workspace = true
 podio-receipts.workspace = true
 podio-state.workspace = true
