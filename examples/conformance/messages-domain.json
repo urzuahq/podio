@@ -1,0 +1,15 @@
+{
+ "steps": [
+  {"argv": ["send", "central", "from a domain, quiet", "--kind", "fyi"]},
+  {"argv": ["send", "central", "from a domain, wakes", "--kind", "decision-needed", "--ref", "d-1"]},
+  {"argv": ["send", "Docs", "to a sibling", "--kind", "request"]},
+  {"argv": ["inbox"]},
+  {"argv": ["inbox", "--peek"]},
+  {"argv": ["inbox", "--status"]},
+  {"argv": ["spend", "add", "api", "6", "--what", "own"]},
+  {"argv": ["spend", "add", "Docs", "2.5", "--what", "not own"]},
+  {"argv": ["spend", "report"]},
+  {"argv": ["waiting"]},
+  {"argv": ["owed"]}
+ ]
+}

@@ -140,6 +140,7 @@ pub struct Message {
     pub id: String,
     pub model: Option<String>,
     pub tokens: [i64; 5],
+    pub ts: Option<String>,
 }
 
 /// Every distinct assistant message with usage, in first-seen order; a repeated id keeps its
@@ -185,6 +186,10 @@ pub fn messages(path: &Path) -> Result<Vec<Message>, String> {
             id,
             model: m.get("model").and_then(Value::as_str).map(str::to_string),
             tokens,
+            ts: o
+                .get("timestamp")
+                .and_then(Value::as_str)
+                .map(str::to_string),
         };
         match seen.iter_mut().find(|s| s.id == msg.id) {
             Some(slot) => *slot = msg,
@@ -194,12 +199,45 @@ pub fn messages(path: &Path) -> Result<Vec<Message>, String> {
     Ok(seen)
 }
 
-/// The session's tokens and dollars, per model and in total.
-pub fn measure(path: &Path) -> Result<Value, String> {
+/// Dollars per million tokens for a message from a `meta.pricing` table: the row for its exact
+/// model with the latest `from` on or before its day.
+fn table_price(table: &[Value], m: &Message) -> Option<[f64; 5]> {
+    let day =
+        m.ts.as_deref()
+            .and_then(|t| t.get(..10))
+            .unwrap_or("9999-12-31");
+    let row = table
+        .iter()
+        .filter(|r| r.get("model").and_then(Value::as_str) == m.model.as_deref())
+        .filter(|r| {
+            r.get("from")
+                .and_then(Value::as_str)
+                .is_some_and(|f| f <= day)
+        })
+        .max_by_key(|r| r.get("from").and_then(Value::as_str).unwrap_or_default())?;
+    let f = |k: &str| row.get(k).and_then(Value::as_f64);
+    Some([
+        f("input")?,
+        f("output")?,
+        f("cache_read")?,
+        f("cache_write_5m")?,
+        f("cache_write_1h")?,
+    ])
+}
+
+/// A `meta.pricing` table and the `meta.pricing_version` that names it.
+pub struct Table<'a> {
+    pub rows: &'a [Value],
+    pub version: Value,
+}
+
+/// The session's tokens and dollars, per model and in total; priced by the built-in table,
+/// or by `table` when the scope has one.
+pub fn measure(path: &Path, table: Option<&Table>) -> Result<Value, String> {
     let msgs = messages(path)?;
     struct Row {
         model: Option<String>,
-        price: Option<&'static str>,
+        price: Option<String>,
         messages: i64,
         tokens: [i64; 5],
         parts: Vec<f64>,
@@ -210,13 +248,16 @@ pub fn measure(path: &Path) -> Result<Value, String> {
         if m.model.as_deref() == Some("<synthetic>") {
             continue;
         }
-        let price = price_of(m.model.as_deref());
+        let price: Option<(String, [f64; 5])> = match table {
+            Some(t) => table_price(t.rows, &m).map(|p| (m.model.clone().unwrap_or_default(), p)),
+            None => price_of(m.model.as_deref()).map(|p| (p.name.to_string(), p.per_million)),
+        };
         let at = match rows.iter().position(|r| r.model == m.model) {
             Some(i) => i,
             None => {
                 rows.push(Row {
                     model: m.model.clone(),
-                    price: price.map(|p| p.name),
+                    price: price.as_ref().map(|p| p.0.clone()),
                     messages: 0,
                     tokens: [0; 5],
                     parts: Vec::new(),
@@ -230,8 +271,8 @@ pub fn measure(path: &Path) -> Result<Value, String> {
             *t += n;
         }
         match price {
-            Some(p) => {
-                let cost = float_sum((0..5).map(|k| m.tokens[k] as f64 * p.per_million[k])) / 1e6;
+            Some((_, p)) => {
+                let cost = float_sum((0..5).map(|k| m.tokens[k] as f64 * p[k])) / 1e6;
                 row.parts.push(cost);
             }
             None => match unpriced.iter_mut().find(|(k, _)| *k == m.model) {
@@ -254,7 +295,7 @@ pub fn measure(path: &Path) -> Result<Value, String> {
         let mut row = Map::new();
         row.insert(
             "price".into(),
-            r.price.map_or(Value::Null, |p| Value::String(p.into())),
+            r.price.clone().map_or(Value::Null, Value::String),
         );
         row.insert("messages".into(), r.messages.into());
         for (k, n) in KEYS.iter().zip(r.tokens) {
@@ -278,7 +319,7 @@ pub fn measure(path: &Path) -> Result<Value, String> {
     }
     Ok(json!({
         "transcript": path.display().to_string(),
-        "price_version": PRICE_VERSION,
+        "price_version": table.map_or_else(|| json!(PRICE_VERSION), |t| t.version.clone()),
         "dollars": total,
         "models": models,
         "unpriced": unpriced_map,
