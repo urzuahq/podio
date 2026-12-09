@@ -2,10 +2,15 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 use podio_contracts::Task;
 use podio_receipts::{Proved, PullHead};
 use serde_json::json;
+
+mod fallback;
+mod messages;
+mod records;
+mod scope;
 
 const USAGE: u8 = 2;
 const TREE_CHANGED: u8 = 3;
@@ -17,12 +22,18 @@ const TREE_CHANGED: u8 = 3;
     about = "podio: agents do the work, a person decides"
 )]
 struct Cli {
+    #[command(flatten)]
+    ctx: scope::Ctx,
     #[command(subcommand)]
     command: Cmd,
 }
 
 #[derive(Subcommand)]
 enum Cmd {
+    #[command(flatten)]
+    Records(records::Cmd),
+    #[command(flatten)]
+    Messages(messages::Cmd),
     /// Run a command in this git checkout and issue a receipt for it against the exact working tree.
     Prove {
         /// Write the receipt here, or to stdout with `-`. Without it the receipt follows the summary on stdout.
@@ -65,7 +76,13 @@ enum TaskCmd {
 }
 
 fn main() -> ExitCode {
-    match Cli::parse().command {
+    if let Some(e) = fallback::maybe_exec(&Cli::command()) {
+        return fail(format!("can't run PODIO_FALLBACK: {e}"));
+    }
+    let cli = Cli::parse();
+    match cli.command {
+        Cmd::Records(c) => records::run(c, &cli.ctx),
+        Cmd::Messages(c) => messages::run(c, &cli.ctx),
         Cmd::Prove { out, key, command } => prove(&command, out.as_deref(), key.as_deref()),
         Cmd::Verify {
             receipt,

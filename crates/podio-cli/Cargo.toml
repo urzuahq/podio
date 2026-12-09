@@ -16,6 +16,7 @@ path = "src/main.rs"
 clap.workspace = true
 podio-contracts.workspace = true
 podio-receipts.workspace = true
+podio-state.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
