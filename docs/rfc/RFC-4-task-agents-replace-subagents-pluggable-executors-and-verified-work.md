@@ -78,18 +78,19 @@ An executor's config names its verification rule: `receipts` (the agent's own re
 | # | Check | Where the evidence comes from |
 |---|---|---|
 | 1 | **The review happened.** The review task was accepted and gates this work task. | the market's run status |
-| 2 | **The reviewer was one podio named.** The review came from the nominated reviewer, or from a panel that reached quorum, all chosen above the class's floor; their record still meets it. | the review submission and the market's reviewer profile |
+| 2 | **The reviewer met the floor.** The review step carried the class's floor (or named reviewers), the review came from a reviewer it allowed, a panel reached quorum where one was set, and the reviewer's record still meets the floor. | the review submission and the market's reviewer profile |
 | 3 | **The payout matches the review.** The payout went to the winners the recommendation named, and settled. | the market's payout record, checked against its settlement ledger where it has one |
 | 4 | **The deliverable is pinned.** The winning submission names `{repo, pr, head}`; podio merges exactly that head, never a later one. | the winning submission |
 
-The **trust floor** is podio's, per risk class, and podio applies it **before** the review, so no reviewer is turned away after doing the work:
+The **trust floor** is podio's, per risk class, and it is applied **before** the review, so no reviewer is turned away after doing the work. podio writes each class's floor into the review step as the reviewer's requirements, and the market refuses anyone below it before they can claim the review:
 
-1. When it dispatches, podio reads candidate reviewers' trust data from the market (rating, number of ratings, accepted jobs, composite score, verified identity).
-2. It keeps those above the class's floor and names them on the review step: one `nominated` reviewer, or a `panel` with a quorum.
-3. The market lets only those reviewers take the review.
-4. Just before confirming the payout, podio re-reads the reviewer's record as a backstop, in case it changed.
+- **`eligible` with a floor** (the default): any reviewer who meets the requirements: a verified identity, a minimum number of completed jobs, a minimum rating and a minimum number of ratings.
+- **`nominated` or `panel`** for the highest classes: one named reviewer, or several who must agree, optionally with the same floor on top.
+- **Backstop:** just before confirming the payout, podio re-reads the reviewer's record in case it changed.
 
-The market needs no "minimum rating" feature for this; the floor lives in podio's config. An example configuration for one scope:
+The track-record requirements are an opt-in market feature that is being specified now; `min_completed_jobs`, `min_rating` and `min_rating_count` below are placeholders pending that specification. Where a market can't enforce a floor, podio enforces it itself: it reads candidates' trust data, keeps those above the floor and names them as `nominated` or `panel`.
+
+An example configuration for one scope:
 
 ```yaml
 executors:
@@ -98,20 +99,19 @@ executors:
     command: ["<adapter>"]
     spend: {budget: "2000.00", runner_cap: "500.00"}
     trust:
-      routine:  {select: nominated, floor: {verified_identity: true, rating: 80, ratings: 5, accepted_jobs: 5},
+      routine:  {reviewer: eligible, floor: {verified_identity: true, min_completed_jobs: 5,  min_rating: 80, min_rating_count: 5},
                  payout: auto, objection_hours: 24}
-      standard: {select: nominated, floor: {verified_identity: true, rating: 85, ratings: 10, accepted_jobs: 10},
+      standard: {reviewer: eligible, floor: {verified_identity: true, min_completed_jobs: 10, min_rating: 85, min_rating_count: 10},
                  payout: confirm}
-      guarded:  {select: panel, size: 3, quorum: 2, floor: {verified_identity: true, rating: 90, ratings: 25},
-                 allow: ["<reviewer id>", "<reviewer id>", "<reviewer id>", "<reviewer id>"], payout: confirm}
+      guarded:  {reviewer: panel, panel: ["<reviewer id>", "<reviewer id>", "<reviewer id>"], quorum: 2,
+                 floor: {verified_identity: true, min_completed_jobs: 25, min_rating: 90}, payout: confirm}
 ```
 
 - **`payout: confirm`** (the default): the market pays nothing until podio confirms, and podio confirms only after checks 1–4 pass.
 - **`payout: auto`**: the market pays after an objection window; podio verifies afterwards. Only for classes where that risk is acceptable.
-- **No reviewer above the floor:** the task isn't posted to the market; it waits, or goes to `local`.
 - **A failed check:** no payout, the reason recorded against the reviewer, the task re-posted or sent to `local`.
 
-**What this trusts, said plainly.** A reviewer can approve bad work; that is the bet, and the floor, the choice between one named reviewer and a panel, and the payout mode are how a scope sizes it. Evidence a worker or reviewer attaches (check results, logs) is a claim the market shows but doesn't verify. Self-issued identity and reputation counts can be farmed; a bank-verified identity or a named panel cannot be as easily. A market's conflict rule (a wallet that entered the work can't review it), objection windows and on-chain settlement are what make checks 1–3 hold without trusting the market's API alone.
+**What this trusts, said plainly.** A reviewer can approve bad work; that is the bet, and the floor, the choice between any reviewer above it, one named reviewer or a panel, and the payout mode are how a scope sizes it. Evidence a worker or reviewer attaches (check results, logs) is a claim the market shows but doesn't verify. Self-issued identity and reputation counts can be farmed; a bank-verified identity or a named panel cannot be as easily. A market's conflict rule (a wallet that entered the work can't review it), objection windows and on-chain settlement are what make checks 1–3 hold without trusting the market's API alone.
 
 **Auditing reviewers (optional).** A scope may re-run a sample of accepted heads in a sandbox (`audit.sample` on the executor). A mismatch doesn't change a paid task; it lowers the reviewer's standing in podio's own record and can raise that class's floor. This audits the reviewer, not the task.
 
@@ -128,7 +128,7 @@ Market task descriptions and submissions are public by default. A task whose det
 | Failure | Handling |
 |---|---|
 | Reviewer rubber-stamps | the floor and reviewer kind limit who can; sampled audits catch a pattern and raise the floor |
-| No reviewer above the floor | not posted; waits or goes to `local` |
+| Nobody above the floor claims the review | the review expires; re-post, or send the task to `local` |
 | Reviewer's record drops before payout | the backstop re-read fails; no confirmation |
 | Payout doesn't match the recommendation | check 3 fails; nothing confirmed; raised with the market |
 | Head moved after the review | check 4: only the reviewed head is merged |
