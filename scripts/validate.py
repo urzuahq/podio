@@ -1,6 +1,8 @@
 """Check every example against its schema: examples/<contract>/valid/* must pass, invalid/* must fail.
 
 Receipts must also pass (valid) or may fail (invalid) the id and signature checks in receipts.py.
+Tasks must also have unique ids within acceptance and within checks, and only integers (each within
+i64 or u64, as podio task check reads them) as numbers anywhere, which the schema can't say.
 """
 import json
 import sys
@@ -13,12 +15,32 @@ sys.path.insert(0, str(Path(__file__).parent))
 from receipts import problems  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
-SCHEMAS = {"settlement": "settlement.v1", "receipt": "receipt.v1", "repo-config": "repo-config.v1"}
+SCHEMAS = {"settlement": "settlement.v1", "receipt": "receipt.v1", "repo-config": "repo-config.v1", "task": "task.v1"}
 
 
 def load(path):
     text = path.read_text()
     return yaml.safe_load(text) if path.suffix in (".yml", ".yaml") else json.loads(text)
+
+
+def duplicate_ids(doc):
+    out = []
+    for key in ("acceptance", "checks"):
+        ids = [item["id"] for item in doc.get(key, []) if isinstance(item, dict) and "id" in item]
+        out += [f"{key}: id {i!r} appears twice" for i in sorted({i for i in ids if ids.count(i) > 1})]
+    return out
+
+
+def non_integers(value, path="task"):
+    if isinstance(value, bool):
+        return []
+    if isinstance(value, float) or (isinstance(value, int) and not -(2**63) <= value < 2**64):
+        return [f"{path}: {value!r} is not an integer podio can hash"]
+    if isinstance(value, dict):
+        return [e for k, v in value.items() for e in non_integers(v, f"{path}.{k}")]
+    if isinstance(value, list):
+        return [e for i, v in enumerate(value) for e in non_integers(v, f"{path}[{i}]")]
+    return []
 
 
 def errors(contract, doc):
@@ -27,6 +49,8 @@ def errors(contract, doc):
     out = [e.message for e in Draft202012Validator(schema, format_checker=FormatChecker()).iter_errors(doc)]
     if contract == "receipt" and not out:
         out += problems(doc)
+    if contract == "task" and not out:
+        out += duplicate_ids(doc) + non_integers(doc)
     return out
 
 
