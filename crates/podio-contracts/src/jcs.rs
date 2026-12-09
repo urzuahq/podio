@@ -3,6 +3,7 @@
 use std::fmt::Write;
 
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::Error;
 
@@ -10,6 +11,16 @@ pub fn canonicalize(value: &Value) -> Result<Vec<u8>, Error> {
     let mut out = String::new();
     write(value, "", &mut out)?;
     Ok(out.into_bytes())
+}
+
+/// `sha256:` and the hex SHA-256 of the canonical form.
+pub fn content_id(value: &Value) -> Result<String, Error> {
+    let digest = Sha256::digest(canonicalize(value)?);
+    let mut id = String::from("sha256:");
+    for b in digest {
+        write!(id, "{b:02x}").unwrap();
+    }
+    Ok(id)
 }
 
 pub fn integers_only(value: &Value) -> Result<(), Error> {

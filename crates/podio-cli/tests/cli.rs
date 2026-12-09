@@ -385,3 +385,149 @@ fn matches_the_reference_receipt_id() {
     );
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), r.id);
 }
+
+struct TaskRun {
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+fn podio_task(verb: &str, file: &str, stdin: Option<&str>) -> TaskRun {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_podio"))
+        .args(["task", verb, file])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut pipe = child.stdin.take().unwrap();
+    if let Some(text) = stdin {
+        pipe.write_all(text.as_bytes()).unwrap();
+    }
+    drop(pipe);
+    let out = child.wait_with_output().unwrap();
+    TaskRun {
+        code: out.status.code().unwrap(),
+        stdout: String::from_utf8(out.stdout).unwrap(),
+        stderr: String::from_utf8(out.stderr).unwrap(),
+    }
+}
+
+fn task_example(rel: &str) -> String {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/task")
+        .join(rel)
+        .to_str()
+        .unwrap()
+        .to_string()
+}
+
+#[test]
+fn task_check_prints_the_content_id() {
+    for name in ["minimal", "full"] {
+        let path = task_example(&format!("valid/{name}.json"));
+        let run = podio_task("check", &path, None);
+        assert_eq!(run.code, 0);
+        assert_eq!(run.stderr, "");
+        assert!(run.stdout.ends_with("\n") && run.stdout.matches('\n').count() == 1);
+        let report: Value = serde_json::from_str(&run.stdout).unwrap();
+        let task = podio_contracts::Task::from_json(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            report,
+            serde_json::json!({"ok": true, "id": task.id().unwrap()})
+        );
+    }
+}
+
+#[test]
+fn task_check_reports_errors_on_stdout_only() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/task/invalid");
+    let mut count = 0;
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        let run = podio_task("check", path.to_str().unwrap(), None);
+        assert_eq!(run.code, 1, "{}", path.display());
+        assert_eq!(run.stderr, "", "{}", path.display());
+        let report: Value = serde_json::from_str(&run.stdout).unwrap();
+        assert_eq!(report["ok"], false);
+        assert!(!report["errors"][0].as_str().unwrap().is_empty());
+        count += 1;
+    }
+    assert!(count > 0);
+}
+
+#[test]
+fn task_check_names_the_field_and_reads_stdin() {
+    let text = fs::read_to_string(task_example("invalid/empty-command.json")).unwrap();
+    let run = podio_task("check", "-", Some(&text));
+    assert_eq!(run.code, 1);
+    assert_eq!(run.stderr, "");
+    let report: Value = serde_json::from_str(&run.stdout).unwrap();
+    assert_eq!(
+        report["errors"][0],
+        "checks.0.command: must have 1 to 200 arguments"
+    );
+
+    let text = fs::read_to_string(task_example("valid/minimal.json")).unwrap();
+    let run = podio_task("check", "-", Some(&text));
+    assert_eq!(run.code, 0);
+    let from_file = podio_task("check", &task_example("valid/minimal.json"), None);
+    assert_eq!(run.stdout, from_file.stdout);
+}
+
+#[test]
+fn task_check_reports_an_unreadable_file_on_stdout() {
+    let run = podio_task("check", "/nonexistent/task.json", None);
+    assert_eq!(run.code, 1);
+    assert_eq!(run.stderr, "");
+    let report: Value = serde_json::from_str(&run.stdout).unwrap();
+    assert_eq!(report["ok"], false);
+    assert!(report["errors"][0]
+        .as_str()
+        .unwrap()
+        .starts_with("can't read /nonexistent/task.json"));
+}
+
+#[test]
+fn task_redact_drops_only_internal() {
+    let path = task_example("valid/full.json");
+    let run = podio_task("redact", &path, None);
+    assert_eq!(run.code, 0);
+    assert_eq!(run.stderr, "");
+    let redacted: Value = serde_json::from_str(&run.stdout).unwrap();
+    let mut original: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    assert!(original
+        .as_object_mut()
+        .unwrap()
+        .remove("internal")
+        .is_some());
+    assert_eq!(redacted, original);
+    assert!(!run.stdout.contains("internal"));
+
+    let text = fs::read_to_string(&path).unwrap();
+    let stdin = podio_task("redact", "-", Some(&text));
+    assert_eq!(stdin.stdout, run.stdout);
+
+    let minimal = task_example("valid/minimal.json");
+    let run = podio_task("redact", &minimal, None);
+    let redacted: Value = serde_json::from_str(&run.stdout).unwrap();
+    assert_eq!(
+        redacted,
+        serde_json::from_str::<Value>(&fs::read_to_string(&minimal).unwrap()).unwrap()
+    );
+}
+
+#[test]
+fn task_redact_refuses_an_invalid_task() {
+    let run = podio_task("redact", &task_example("invalid/unknown-field.json"), None);
+    assert_eq!(run.code, 1);
+    assert_eq!(run.stderr, "");
+    let report: Value = serde_json::from_str(&run.stdout).unwrap();
+    assert_eq!(report["ok"], false);
+    assert!(report["errors"][0]
+        .as_str()
+        .unwrap()
+        .starts_with("priority: unknown field"));
+}
