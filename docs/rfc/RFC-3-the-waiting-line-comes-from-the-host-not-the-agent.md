@@ -1,8 +1,10 @@
 ---
 Stable-Id: 01M9DWN7SWZAWEP01070QXFB19
-Status: Draft
+Status: Accepted
 Date: 2026-12-09
+Accepted: 2026-12-09
 Author: beauwilliams
+Deciders: beauwilliams
 ---
 # 3 — The waiting line comes from the host, not the agent
 
