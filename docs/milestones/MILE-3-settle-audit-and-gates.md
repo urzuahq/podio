@@ -3,7 +3,7 @@ Stable-Id: 01M9DFDEKG3APN6ZQY85DQDGF2
 Status: Planned
 Phase: 4
 Track: rust-port
-Blocked-on: MILE-2
+Depends-on: MILE-2
 Target: 2026-12-30
 ---
 # 3 — Settle, audit and gates

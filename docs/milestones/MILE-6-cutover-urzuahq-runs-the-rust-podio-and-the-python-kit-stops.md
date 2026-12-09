@@ -3,7 +3,7 @@ Stable-Id: 01M9DJX4QZXG9SY0YKPBDT59PM
 Status: Planned
 Phase: 7
 Track: rust-port
-Blocked-on: MILE-3, MILE-4, MILE-5
+Depends-on: MILE-3, MILE-4, MILE-5
 Target: 2027-01-29
 ---
 # 6 — Cutover: urzuahq runs the Rust podio and the Python kit stops

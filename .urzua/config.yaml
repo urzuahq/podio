@@ -104,6 +104,9 @@ record_types:
     - Realized-by
     - Kind
     - Non-reference-ids
+    - Target
+    schedule:
+      target: Target
     statuses:
       values:
       - Planned
@@ -259,5 +262,16 @@ authority:
     - rust-toolchain.toml
     - LICENSE
     by: maintainers
+relation_pairs:
+- name: sequencing
+  forward: Depends-on
+  inverse: Blocks
+  reciprocity: none
+  cross_type: true
+  acyclic: true
+roadmap:
+  pairs: [sequencing]
+  work_types: [milestone]
+  group_by: [Phase, Track]
 harness:
   outside_writes: shared

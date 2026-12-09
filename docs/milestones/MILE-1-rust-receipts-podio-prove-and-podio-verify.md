@@ -3,7 +3,6 @@ Stable-Id: 01M9DFDD9AVJZG0J2Z0GX9PFRM
 Status: Planned
 Phase: 2
 Track: rust-port
-Blocked-on: —
 Target: 2026-12-11
 ---
 # 1 — Rust receipts: podio prove and podio verify

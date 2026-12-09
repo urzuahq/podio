@@ -3,7 +3,7 @@ Stable-Id: 01M9DFDJYV49J7A92EYNMRZ5EP
 Status: Planned
 Phase: 5
 Track: rust-port
-Blocked-on: MILE-2
+Depends-on: MILE-2
 Target: 2027-01-15
 ---
 # 4 — Status page
