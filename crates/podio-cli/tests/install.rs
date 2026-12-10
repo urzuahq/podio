@@ -1,0 +1,408 @@
+#![cfg(unix)]
+#![expect(
+    clippy::unwrap_used,
+    reason = "unwrap in test helpers is the assertion; clippy only exempts #[test] fns"
+)]
+
+use std::fs;
+use std::os::unix::fs::{symlink, PermissionsExt};
+use std::path::PathBuf;
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde_json::Value;
+
+const SHA: &str = "abc1234";
+const OLD_WRAPPER: &str = "#!/bin/sh\nexport PODIO_FALLBACK=/opt/engine/entry\nexport PODIO_STATE_ROOT=\"$HOME/.local/share/orchestration\"   \nexport  ODD='a b'\nexec \"$HOME/.local/lib/podio/podio-86fe364\" \"$@\"\n";
+
+/// A throwaway HOME for this machine, with far machines' homes under `far/<host>` behind stub ssh and scp.
+struct Home(PathBuf);
+
+impl Home {
+    fn new() -> Home {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "podio-install-test-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("bin")).unwrap();
+        let home = Home(dir);
+        home.script(
+            "ssh",
+            r#"while [ $# -gt 0 ]; do case "$1" in -o) shift 2 ;; --) shift; break ;; *) break ;; esac; done
+host=$1; shift
+echo "ssh $host" >> "$HOME/calls.log"
+mkdir -p "$HOME/far/$host"
+HOME="$HOME/far/$host" exec sh -c "$1""#,
+        );
+        home.script(
+            "scp",
+            r#"while [ $# -gt 0 ]; do case "$1" in -q) shift ;; -o) shift 2 ;; --) shift; break ;; *) break ;; esac; done
+src=$1; dest=$2; host=${dest%%:*}; rel=${dest#*:}
+echo "scp $host $rel" >> "$HOME/calls.log"
+mkdir -p "$HOME/far/$host/$(dirname "$rel")"
+cp "$src" "$HOME/far/$host/$rel"
+[ "$host" != bad ] || printf x >> "$HOME/far/$host/$rel""#,
+        );
+        home
+    }
+
+    fn script(&self, name: &str, body: &str) -> PathBuf {
+        let p = self.0.join("bin").join(name);
+        fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+
+    fn release(&self, sha: &str) -> PathBuf {
+        self.script(
+            "release",
+            &format!("[ \"$1\" = --version ] && echo 'podio 0.1.0 ({sha})'"),
+        )
+    }
+
+    fn hosts(&self, names: &[&str]) {
+        let list: Vec<Value> = names
+            .iter()
+            .map(|n| {
+                if *n == "here" {
+                    serde_json::json!({"name": "here", "local": true})
+                } else {
+                    serde_json::json!({"name": n, "ssh": n})
+                }
+            })
+            .collect();
+        let p = self.0.join(".config/podio/hosts.json");
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, Value::Array(list).to_string()).unwrap();
+    }
+
+    fn root(&self, host: &str) -> PathBuf {
+        if host == "here" {
+            self.0.clone()
+        } else {
+            self.0.join("far").join(host)
+        }
+    }
+
+    fn file(&self, host: &str, rel: &str) -> PathBuf {
+        self.root(host).join(rel)
+    }
+
+    fn put_wrapper(&self, host: &str, text: &str) {
+        let p = self.file(host, ".local/bin/podio");
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, text).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn wrapper(&self, host: &str) -> String {
+        fs::read_to_string(self.file(host, ".local/bin/podio")).unwrap()
+    }
+
+    fn calls(&self) -> String {
+        fs::read_to_string(self.0.join("calls.log")).unwrap_or_default()
+    }
+
+    fn podio(&self, args: &[&str]) -> Output {
+        let path = format!(
+            "{}:{}",
+            self.0.join("bin").display(),
+            std::env::var("PATH").unwrap()
+        );
+        Command::new(env!("CARGO_BIN_EXE_podio"))
+            .arg("install")
+            .args(args)
+            .env("HOME", &self.0)
+            .env("PATH", path)
+            .env_remove("PODIO_HOSTS_FILE")
+            .env_remove("PODIO_RELAY_SSH")
+            .env_remove("PODIO_FALLBACK")
+            .env_remove("PODIO_SCOPE")
+            .output()
+            .unwrap()
+    }
+
+    fn install(&self, extra: &[&str]) -> (Output, Vec<Value>) {
+        let release = self.release(SHA);
+        let mut args = vec!["--binary", release.to_str().unwrap()];
+        args.extend_from_slice(extra);
+        let o = self.podio(&args);
+        let lines = String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{e}: {l}")))
+            .collect();
+        (o, lines)
+    }
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn host<'a>(lines: &'a [Value], name: &str) -> &'a Value {
+    lines.iter().find(|l| l["host"] == name).unwrap()
+}
+
+fn stderr(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stderr).into_owned()
+}
+
+#[test]
+fn a_fresh_machine_needs_init_and_then_gets_the_default_wrapper() {
+    let h = Home::new();
+    h.hosts(&["here", "far"]);
+
+    let (o, lines) = h.install(&[]);
+    assert_eq!(o.status.code(), Some(1));
+    for name in ["here", "far"] {
+        let l = host(&lines, name);
+        assert_eq!(l["ok"], false);
+        assert!(l["error"].as_str().unwrap().contains("--init"), "{l}");
+        assert!(!h.file(name, ".local/lib/podio").exists());
+    }
+    assert!(!h.calls().contains("scp"), "nothing was copied");
+
+    let (o, lines) = h.install(&["--init"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    for name in ["here", "far"] {
+        let l = host(&lines, name);
+        assert_eq!(l["ok"], true, "{l}");
+        assert_eq!(l["sha"], SHA);
+        assert_eq!(l["previous"], Value::Null);
+        assert_eq!(l["rollback"], "rm ~/.local/bin/podio");
+        assert!(l["version"].as_str().unwrap().contains(SHA));
+        let w = h.wrapper(name);
+        assert!(w.starts_with("#!/bin/sh\nexport PODIO_STATE_ROOT="), "{w}");
+        assert!(w.contains("export PODIO_LEGACY_REPO_CONFIG=.orch/config.yml\n"));
+        assert!(w.ends_with(&format!(
+            "exec \"$HOME/.local/lib/podio/podio-{SHA}\" \"$@\"\n"
+        )));
+        let bin = h.file(name, &format!(".local/lib/podio/podio-{SHA}"));
+        assert_eq!(
+            fs::metadata(&bin).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(fs::read(&bin).unwrap(), fs::read(h.release(SHA)).unwrap());
+        let log = fs::read_to_string(h.file(name, ".local/lib/podio/ROLLBACK")).unwrap();
+        assert!(
+            log.trim_end()
+                .ends_with(&format!("none -> podio-{SHA}: rm ~/.local/bin/podio")),
+            "{log}"
+        );
+    }
+}
+
+#[test]
+fn an_upgrade_keeps_the_exports_and_writes_the_rollback() {
+    let h = Home::new();
+    h.hosts(&["here", "far"]);
+    for name in ["here", "far"] {
+        h.put_wrapper(name, OLD_WRAPPER);
+    }
+    let (o, lines) = h.install(&[]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    for name in ["here", "far"] {
+        let l = host(&lines, name);
+        assert_eq!(l["ok"], true, "{l}");
+        assert_eq!(l["previous"], "86fe364");
+        let cmd = "cp -p ~/.local/lib/podio/wrapper-86fe364.sh ~/.local/bin/podio";
+        assert_eq!(l["rollback"], cmd);
+        assert_eq!(
+            h.wrapper(name),
+            OLD_WRAPPER.replace("podio-86fe364", &format!("podio-{SHA}"))
+        );
+        let backup = h.file(name, ".local/lib/podio/wrapper-86fe364.sh");
+        assert_eq!(fs::read_to_string(backup).unwrap(), OLD_WRAPPER);
+        let log = fs::read_to_string(h.file(name, ".local/lib/podio/ROLLBACK")).unwrap();
+        assert!(
+            log.trim_end()
+                .ends_with(&format!("podio-86fe364 -> podio-{SHA}: {cmd}")),
+            "{log}"
+        );
+        let done = Command::new("sh")
+            .args(["-c", cmd])
+            .env("HOME", h.root(name))
+            .status()
+            .unwrap();
+        assert!(done.success());
+        assert_eq!(
+            h.wrapper(name),
+            OLD_WRAPPER,
+            "the rollback command restores it"
+        );
+    }
+}
+
+#[test]
+fn a_symlink_to_another_engine_is_refused_unless_init() {
+    let h = Home::new();
+    h.hosts(&["far"]);
+    let other = h.file("far", "engine/other");
+    fs::create_dir_all(other.parent().unwrap()).unwrap();
+    fs::write(&other, "#!/bin/sh\n").unwrap();
+    let link = h.file("far", ".local/bin/podio");
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    symlink(&other, &link).unwrap();
+
+    let (o, lines) = h.install(&[]);
+    assert_eq!(o.status.code(), Some(1));
+    let l = host(&lines, "far");
+    assert_eq!(l["ok"], false);
+    assert!(l["error"].as_str().unwrap().contains("symlink"), "{l}");
+    assert_eq!(fs::read_link(&link).unwrap(), other);
+    assert!(!h.file("far", ".local/lib/podio").exists());
+
+    let (o, lines) = h.install(&["--init"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let cmd = format!("ln -sfn {} ~/.local/bin/podio", other.display());
+    assert_eq!(host(&lines, "far")["rollback"], cmd.as_str());
+    assert!(!link.is_symlink());
+    assert!(h.wrapper("far").contains(&format!("podio-{SHA}")));
+    let done = Command::new("sh")
+        .args(["-c", &cmd])
+        .env("HOME", h.root("far"))
+        .status()
+        .unwrap();
+    assert!(done.success());
+    assert_eq!(fs::read_link(&link).unwrap(), other);
+}
+
+#[test]
+fn a_plain_script_is_refused_and_backed_up_under_init() {
+    let h = Home::new();
+    h.hosts(&["far"]);
+    h.put_wrapper("far", "#!/bin/sh\nexec /usr/bin/other \"$@\"\n");
+    let (o, lines) = h.install(&[]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(host(&lines, "far")["error"]
+        .as_str()
+        .unwrap()
+        .contains("not a podio wrapper"));
+    let (o, lines) = h.install(&["--init"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let cmd = format!("cp -p ~/.local/lib/podio/wrapper-before-{SHA}.sh ~/.local/bin/podio");
+    assert_eq!(host(&lines, "far")["rollback"], cmd.as_str());
+    let backup = h.file("far", &format!(".local/lib/podio/wrapper-before-{SHA}.sh"));
+    assert_eq!(
+        fs::read_to_string(backup).unwrap(),
+        "#!/bin/sh\nexec /usr/bin/other \"$@\"\n"
+    );
+}
+
+#[test]
+fn a_shadow_wrapper_is_refused_even_with_init() {
+    let h = Home::new();
+    h.hosts(&["far"]);
+    let shadow = "#!/bin/sh\nexport PODIO_SHADOW_PRIMARY=/x/primary\nexec \"$HOME/.local/lib/podio/podio-86fe364\" \"$@\"\n";
+    h.put_wrapper("far", shadow);
+    let (o, lines) = h.install(&["--init"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(host(&lines, "far")["error"]
+        .as_str()
+        .unwrap()
+        .contains("shadow"));
+    assert_eq!(h.wrapper("far"), shadow);
+}
+
+#[test]
+fn a_checksum_mismatch_fails_that_host_and_leaves_it_as_it_was() {
+    let h = Home::new();
+    h.hosts(&["here", "bad", "good"]);
+    for name in ["here", "bad", "good"] {
+        h.put_wrapper(name, OLD_WRAPPER);
+    }
+    let (o, lines) = h.install(&[]);
+    assert_eq!(o.status.code(), Some(1));
+    let bad = host(&lines, "bad");
+    assert_eq!(bad["ok"], false);
+    assert!(
+        bad["error"].as_str().unwrap().contains("checksum mismatch"),
+        "{bad}"
+    );
+    assert_eq!(bad["rollback"], Value::Null);
+    assert_eq!(h.wrapper("bad"), OLD_WRAPPER);
+    let lib = h.file("bad", ".local/lib/podio");
+    assert!(!lib.join(format!("podio-{SHA}")).exists());
+    assert!(!lib.join(format!(".podio-{SHA}.part")).exists());
+    assert!(!lib.join("ROLLBACK").exists());
+    for name in ["here", "good"] {
+        assert_eq!(host(&lines, name)["ok"], true);
+        assert!(h.wrapper(name).contains(&format!("podio-{SHA}")));
+    }
+}
+
+#[test]
+fn a_dry_run_changes_nothing() {
+    let h = Home::new();
+    h.hosts(&["here", "far", "fresh"]);
+    h.put_wrapper("here", OLD_WRAPPER);
+    h.put_wrapper("far", OLD_WRAPPER);
+    let (o, lines) = h.install(&["--dry-run", "--init"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    for name in ["here", "far", "fresh"] {
+        let l = host(&lines, name);
+        assert_eq!(l["ok"], true, "{l}");
+        assert_eq!(l["dry_run"], true);
+        assert_eq!(l["sha"], SHA);
+        assert!(!l["plan"].as_array().unwrap().is_empty());
+        assert!(!h
+            .file(name, &format!(".local/lib/podio/podio-{SHA}"))
+            .exists());
+        assert!(!h.file(name, ".local/lib/podio/ROLLBACK").exists());
+    }
+    assert_eq!(host(&lines, "far")["previous"], "86fe364");
+    assert_eq!(h.wrapper("here"), OLD_WRAPPER);
+    assert_eq!(h.wrapper("far"), OLD_WRAPPER);
+    assert!(!h.file("fresh", ".local").exists());
+    assert!(!h.calls().contains("scp"), "{}", h.calls());
+
+    let (o, _) = h.install(&["--dry-run"]);
+    assert_eq!(o.status.code(), Some(1), "a dry run reports a refusal too");
+}
+
+#[test]
+fn host_picks_machines_and_an_unknown_one_is_an_error() {
+    let h = Home::new();
+    h.hosts(&["here", "far"]);
+    h.put_wrapper("here", OLD_WRAPPER);
+    h.put_wrapper("far", OLD_WRAPPER);
+    let (o, lines) = h.install(&["--host", "far"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(lines.len(), 1);
+    assert_eq!(h.wrapper("here"), OLD_WRAPPER);
+    assert!(h.wrapper("far").contains(SHA));
+
+    let (o, _) = h.install(&["--host", "nowhere"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(stderr(&o).contains("nowhere"));
+}
+
+#[test]
+fn a_binary_with_no_build_sha_is_refused_before_any_machine_is_touched() {
+    let h = Home::new();
+    h.hosts(&["far"]);
+    let blind = h.script("blind", "echo 'podio 0.1.0'");
+    let o = h.podio(&["--binary", blind.to_str().unwrap(), "--init"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(stderr(&o).contains("no build sha"), "{}", stderr(&o));
+    assert_eq!(h.calls(), "");
+}
+
+#[test]
+fn the_running_binary_is_the_default_and_reports_its_sha() {
+    let h = Home::new();
+    h.hosts(&["here"]);
+    let o = h.podio(&["--init"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let l: Value = serde_json::from_slice(&o.stdout).unwrap();
+    let sha = l["sha"].as_str().unwrap();
+    assert!(l["version"].as_str().unwrap().contains(&format!("({sha})")));
+    assert!(h
+        .file("here", &format!(".local/lib/podio/podio-{sha}"))
+        .exists());
+}

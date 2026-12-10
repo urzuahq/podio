@@ -26,7 +26,7 @@ const USAGE: u8 = 2;
 #[derive(Parser)]
 #[command(
     name = "podio",
-    version,
+    version = concat!(env!("CARGO_PKG_VERSION"), " (", env!("PODIO_BUILD_SHA"), ")"),
     about = "podio: agents do the work, a person decides"
 )]
 struct Cli {
