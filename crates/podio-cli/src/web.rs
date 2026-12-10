@@ -20,6 +20,7 @@ mod actions;
 pub(crate) mod auth;
 mod http;
 mod render;
+mod status;
 
 #[derive(clap::Args, Debug)]
 pub(crate) struct Args {
@@ -39,6 +40,10 @@ pub(crate) struct Args {
 pub(crate) struct Snap {
     pub version: String,
     pub doc: Value,
+    /// The derived status document, built from the store alone.
+    pub status: Value,
+    /// `headline` from the scope's config, when set: it replaces the page's own count.
+    pub headline: Option<String>,
 }
 
 #[derive(Debug)]
@@ -219,24 +224,34 @@ impl App {
     fn build_once(&self) -> Result<(), String> {
         let store = self.ctx.open_read_only()?;
         let now = clock::now_secs();
-        let (mut doc, every) = {
+        let (mut doc, status, headline, every) = {
             let mut cache = self.cache.lock().map_err(|_| "page cache poisoned")?;
             let st = store.read().map_err(|e| e.to_string())?;
             let every = secs(&st, "page.github_every", 60);
             *cache = std::mem::take(&mut *cache).every(every);
             let doc =
                 page::build(&store, now, Github::Cached(&mut cache)).map_err(|e| e.to_string())?;
-            (doc, every)
+            let status = crate::records::build::page_status(&st, &self.scope, now)
+                .map_err(|e| e.to_string())?;
+            let headline = st
+                .meta
+                .get("headline")
+                .and_then(Value::as_str)
+                .filter(|h| !h.is_empty())
+                .map(str::to_string);
+            (doc, status, headline, every)
         };
         self.add_apply_checks(&mut doc, now, every);
         self.add_accept_checks(&mut doc, now, every);
-        let version = version_of(&doc);
+        let version = version_of(&doc, &status, headline.as_deref());
         let new = {
             let mut s = self.snap.write().map_err(|_| "page snapshot poisoned")?;
             let new = s.version != version;
             *s = Snap {
                 version: version.clone(),
                 doc,
+                status,
+                headline,
             };
             new
         };
@@ -341,12 +356,16 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-fn version_of(doc: &Value) -> String {
+fn version_of(doc: &Value, status: &Value, headline: Option<&str>) -> String {
     let mut d = doc.clone();
     if let Some(o) = d.as_object_mut() {
         o.remove("at");
     }
-    Sha256::digest(d.to_string().as_bytes())
+    let mut stat = status.clone();
+    if let Some(o) = stat.as_object_mut() {
+        o.remove("updated");
+    }
+    Sha256::digest(json!([d, stat, headline]).to_string().as_bytes())
         .iter()
         .take(8)
         .map(|b| format!("{b:02x}"))
@@ -431,6 +450,8 @@ fn serve(args: Args, ctx: &Ctx) -> Result<(), String> {
             snap: RwLock::new(Snap {
                 version: String::new(),
                 doc: json!({"cards": [], "merged": [], "domain_items": [], "status": "starting"}),
+                status: Value::Null,
+                headline: None,
             }),
             changed,
             cache: Mutex::new(LiveCache::new(60)),

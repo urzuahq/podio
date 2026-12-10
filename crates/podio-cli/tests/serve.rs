@@ -2274,3 +2274,273 @@ fn central_is_woken_only_when_the_owner_is_not_told_and_the_wake_rules_allow() {
         "central hears the owner didn't get it: {log}"
     );
 }
+
+const SECTIONS: [&str; 9] = [
+    "risks",
+    "undelivered",
+    "waiting-on",
+    "changes",
+    "in-flight",
+    "deploys",
+    "spend",
+    "roster",
+    "problems",
+];
+
+fn shown(html: &str, id: &str) -> bool {
+    html.contains(&format!("<section class=\"ctx\" id=\"{id}\">"))
+}
+
+fn utc_ago(hours: u32) -> String {
+    let o = Command::new("date")
+        .args([
+            "-u",
+            "-d",
+            &format!("{hours} hours ago"),
+            "+%Y-%m-%dT%H:%M:%S+00:00",
+        ])
+        .output()
+        .unwrap();
+    String::from_utf8(o.stdout).unwrap().trim().to_string()
+}
+
+fn seed_status(e: &Env) {
+    let (ago3, ago5, ago30) = (utc_ago(3), utc_ago(5), utc_ago(30));
+    e.edit(|st| {
+        st.meta.insert("title".into(), json!("Ops <desk>"));
+        st.meta.insert("timezone".into(), json!("America/Los_Angeles"));
+        st.meta.insert("central_pull".into(), json!("hourly"));
+        st.list_mut(Collection::Changes).push(json!({"when": ago3, "text": "start"}));
+        st.list_mut(Collection::Risks).push(json!({"id": 1, "title": "Cert <expires>", "level": "high", "detail": "renew it", "due": "2026-12-12T00:00:00+00:00"}));
+        st.list_mut(Collection::Messages).push(json!({"id": 1, "to": "api", "kind": "fyi", "summary": "Ship <it>", "sent": ago3, "needs_reply": false, "delivered": false}));
+        st.list_mut(Collection::Messages).push(json!({"id": 2, "to": "web", "kind": "ask", "summary": "Reply please", "ref": "todo:9", "sent": ago5, "needs_reply": true, "delivered": true}));
+        st.list_mut(Collection::Threads).push(json!({"name": "api", "tier": "domain", "state": "blocked", "next": "Pick a name", "outcome": "Ship v1", "note": "legal is slow", "link": "https://t3.example/t-api", "budget": 50, "period": "week", "machine": "here", "added": ago30, "updated": ago30}));
+        st.list_mut(Collection::Prs).push(json!({"url": "https://github.com/o/r/pull/7", "number": 7, "title": "Add <api>", "domain": "api", "state": "green", "class": "code", "repo": "o/r", "added": ago30}));
+        st.list_mut(Collection::Deploys).push(json!({"id": 1, "title": "Ship api", "domain": "api", "state": "queued", "commits": "3 commits", "rollback": "revert", "requested": ago30}));
+        st.list_mut(Collection::Deploys).push(json!({"id": 2, "title": "Last one", "tag": "v1", "state": "done", "rollback": "revert", "requested": ago30, "finished": "2026-12-09T20:00:00+00:00", "verified": true}));
+    });
+}
+
+#[test]
+fn each_status_section_shows_with_data_and_is_absent_without_it() {
+    let e = Env::new();
+    e.edit(|st| st.list_mut(Collection::Changes).clear());
+    let s = e.serve();
+    let html = s.get("/").text;
+    for id in SECTIONS.iter().filter(|id| **id != "problems") {
+        assert!(!shown(&html, id), "{id} without data: {html}");
+    }
+    assert!(
+        shown(&html, "problems"),
+        "no central thread is a problem: {html}"
+    );
+    drop(s);
+
+    e.edit(|st| {
+        st.list_mut(Collection::Threads)
+            .push(json!({"name": "central", "tier": "central", "state": "moving", "thread_id": "t-central", "env": "here", "added": "2026-12-10T00:00:00+00:00"}));
+    });
+    let s = e.serve();
+    let html = s.get("/").text;
+    for id in SECTIONS.iter().filter(|id| **id != "roster") {
+        assert!(!shown(&html, id), "{id} without data: {html}");
+    }
+    assert!(shown(&html, "roster"), "a thread is on the roster: {html}");
+    drop(s);
+
+    seed_status(&e);
+    let s = e.serve();
+    let html = s.get("/").text;
+    for id in SECTIONS {
+        assert!(shown(&html, id), "{id} with data: {html}");
+    }
+    for want in [
+        "Merge: <strong>class</strong> · Deploy: <strong>ask</strong> · Release: <strong>deploy</strong> · Guarded: <strong>none</strong> · Page clicks wake: <strong>per central_wake</strong>",
+        "Cert &lt;expires&gt;",
+        "<span class=\"pill high\">high</span>",
+        "Due <time datetime=\"2026-12-12T00:00:00+00:00\">Fri 11 Dec, 16:00</time>",
+        "Ship &lt;it&gt;",
+        "Reply please · todo:9",
+        "3 h ago",
+        "<li>start</li>",
+        "<a href=\"https://t3.example/t-api\" rel=\"noopener noreferrer\" target=\"_blank\">api</a>",
+        "<span class=\"pill blocked\">blocked</span>",
+        "<span class=\"pill bad\">stalled</span>",
+        "Next: Pick a name",
+        "Outcome: Ship v1",
+        "legal is slow",
+        "#7",
+        "Add &lt;api&gt;",
+        "no Merge card",
+        "Ship api",
+        "<span class=\"pill queued\">queued</span>",
+        "Last: Last one",
+        "<span class=\"pill verified\">verified</span>",
+        "$0 of $50 / week",
+        "<details class=\"fold\"><summary><h2>Spend and observe mode</h2>",
+        "<details class=\"fold\"><summary><h2>Roster <span class=\"count\">2</span>",
+        "Central hasn&#39;t pulled ever",
+    ] {
+        assert!(html.contains(want), "{want}: {html}");
+    }
+    assert!(
+        !html.contains("No central thread"),
+        "a central thread is listed"
+    );
+    let order: Vec<usize> = ["risks", "undelivered", "waiting-on", "changes", "in-flight"]
+        .iter()
+        .map(|id| html.find(&format!("id=\"{id}\"")).unwrap())
+        .collect();
+    assert!(
+        order.windows(2).all(|w| w[0] < w[1]),
+        "python's order: {order:?}"
+    );
+    let merged = html.find("Merged and decided").unwrap();
+    let domains = html.find("id=\"in-flight\"").unwrap();
+    let after = html.find("id=\"deploys\"").unwrap();
+    assert!(merged < domains && domains < after);
+    assert!(
+        html.find("id=\"problems\"").unwrap() > html.find("id=\"roster\"").unwrap(),
+        "problems last"
+    );
+    assert!(!html.contains("bypass"), "no merge-bypass warnings");
+}
+
+#[test]
+fn a_scope_without_a_central_thread_says_so_on_the_page() {
+    let e = Env::new();
+    let s = e.serve();
+    let html = s.get("/").text;
+    assert!(shown(&html, "problems"), "{html}");
+    assert!(html.contains("No central thread on the roster"), "{html}");
+}
+
+#[test]
+fn the_title_scope_label_and_headline_follow_the_scope_config() {
+    let e = Env::new();
+    let s = e.serve();
+    let html = s.get("/").text;
+    assert!(
+        html.contains("<title>t · podio</title>"),
+        "falls back to the scope id: {html}"
+    );
+    assert!(html.contains("<div class=\"scope\">t</div>"), "{html}");
+    assert!(html.contains("Nothing needs you."), "{html}");
+    drop(s);
+
+    e.edit(|st| {
+        st.meta.insert("title".into(), json!("Ops <desk>"));
+        st.meta
+            .insert("headline".into(), json!("Back at nine <b>sharp</b>."));
+    });
+    let s = e.serve();
+    let html = s.get("/").text;
+    assert!(
+        html.contains("<title>Ops &lt;desk&gt; · podio</title>"),
+        "{html}"
+    );
+    assert!(
+        html.contains("<div class=\"scope\">Ops &lt;desk&gt;</div>"),
+        "{html}"
+    );
+    assert!(
+        html.contains("<h1 class=\"headline\">Back at nine &lt;b&gt;sharp&lt;/b&gt;.</h1>"),
+        "{html}"
+    );
+    assert!(html.contains("Updated <time"), "{html}");
+    assert!(
+        !html.contains("class=\"updated stale\""),
+        "a fresh build isn't stale: {html}"
+    );
+}
+
+#[test]
+fn status_json_is_the_derived_document_for_reads_only() {
+    let e = Env::new();
+    seed_status(&e);
+    let s = e.serve();
+    let r = s.get("/status.json");
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert_eq!(r.header("content-type"), Some("application/json"));
+    assert_eq!(r.body["scope"], "Ops <desk>", "{}", r.text);
+    assert_eq!(r.body["timezone"], "America/Los_Angeles");
+    assert_eq!(r.body["risks"][0]["title"], "Cert <expires>");
+    assert_eq!(r.body["undelivered"][0]["to"], "api");
+    assert_eq!(r.body["roster"][0]["name"], "api");
+    let built = e.ok("central", &["build", "--print", "--no-hosts", "--local"]);
+    assert_eq!(r.body["policy"], built["policy"]);
+    assert_eq!(r.body["risks"], built["risks"]);
+    assert_eq!(r.body["deploys"], built["deploys"]);
+
+    let mut forged = s.req("GET", "/status.json");
+    forged.host = "evil.example";
+    assert_eq!(s.send(&forged).status, 403, "a rebound host gets nothing");
+    let mut anon = s.req("GET", "/status.json");
+    anon.login = None;
+    assert_eq!(
+        s.send(&anon).status,
+        200,
+        "reads need no login, like cards.json"
+    );
+    for method in ["POST", "PUT", "DELETE"] {
+        let r = s.send(&s.req(method, "/status.json"));
+        assert!(
+            matches!(r.status, 404 | 405),
+            "{method} is not a route: {}",
+            r.status
+        );
+    }
+}
+
+#[test]
+fn accept_dates_the_record_in_the_scopes_timezone() {
+    let e = Env::new();
+    let o = Origin::new(&e, true);
+    let utc_hour: u32 = String::from_utf8(
+        Command::new("date")
+            .args(["-u", "+%H"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .parse()
+    .unwrap();
+    let zone = if utc_hour >= 10 {
+        "Etc/GMT-14"
+    } else {
+        "Etc/GMT+12"
+    };
+    e.edit(|st| {
+        st.meta.insert("timezone".into(), json!(zone));
+    });
+    let id = o.todo(&e, &json!({}));
+    let (s, _a) = signed_in(&e);
+    let card = accept_card(&s, id);
+    let r = s.post("/accept", accept_body(&card, id));
+    assert_eq!(r.status, 200, "{}", r.text);
+    let there = String::from_utf8(
+        Command::new("date")
+            .env("TZ", zone)
+            .arg("+%F")
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let here = String::from_utf8(
+        Command::new("date")
+            .args(["-u", "+%F"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert_ne!(there, here, "the zone's date is not the machine's");
+    let text = out(&o.bare, &["show", &format!("rfc-5:{RECORD}")]);
+    assert!(
+        text.contains(&format!("Accepted: {}", there.trim())),
+        "dated in {zone}: {text}"
+    );
+}

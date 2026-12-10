@@ -159,5 +159,26 @@
       }
     });
   }
-  document.addEventListener("DOMContentLoaded", () => { whoami(); listen(); });
+  function age(secs) {
+    const m = Math.round(secs / 60);
+    if (m < 1) return "just now";
+    if (m < 60) return m + " min ago";
+    const hr = Math.round(m / 60);
+    return hr < 48 ? hr + " h ago" : Math.round(hr / 24) + " days ago";
+  }
+  function tick() {
+    const now = Date.now();
+    for (const t of document.querySelectorAll("time[data-rel]")) {
+      const at = Date.parse(t.getAttribute("datetime"));
+      if (isNaN(at)) continue;
+      const a = age((now - at) / 1000);
+      t.textContent = t.dataset.rel === "waiting" ? a.replace(" ago", "") : a;
+    }
+    for (const u of document.querySelectorAll("[data-stale-min]")) {
+      const t = $("time", u);
+      const at = t ? Date.parse(t.getAttribute("datetime")) : NaN;
+      if (!isNaN(at)) u.classList.toggle("stale", (now - at) / 60000 > Number(u.dataset.staleMin));
+    }
+  }
+  document.addEventListener("DOMContentLoaded", () => { whoami(); listen(); tick(); setInterval(tick, 30000); });
 })();
