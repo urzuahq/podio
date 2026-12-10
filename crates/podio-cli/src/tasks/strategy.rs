@@ -30,6 +30,7 @@ pub(crate) struct TaskMarket {
     pub network: String,
     pub duration: u64,
     pub runner_cap: Option<String>,
+    pub evaluator: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -142,6 +143,7 @@ pub(crate) fn resolve(name: &str, meta: &Map<String, Value>) -> Result<Strategy,
                     runner_cap: value(meta, name, "spend.runner_cap")?
                         .as_str()
                         .map(str::to_string),
+                    evaluator: value(meta, name, "evaluator")?.as_str().map(str::to_string),
                 })
             };
             ("review".to_string(), Some(provider))
@@ -183,6 +185,7 @@ mod tests {
                 network: "base-sepolia".into(),
                 duration: 72 * 3600,
                 runner_cap: None,
+                evaluator: None,
             }))
         );
         assert_eq!(s.timeout, Duration::from_secs(300));
@@ -194,11 +197,13 @@ mod tests {
     fn configured_strategies() {
         let m = meta(json!({"strategies": {
             "tm": {"kind": "outsourced", "network": "base", "cli": ["node", "/x/index.js"],
-                   "duration": "2h", "timeout": 30, "spend": {"runner_cap": "5"}},
+                   "duration": "2h", "timeout": 30, "spend": {"runner_cap": "5"},
+                   "evaluator": "0x701fd04fF67044b25941C4a2af62AbC33F118e73"},
             "other": {"kind": "outsourced", "provider": "command", "command": ["adapter", "-v"]},
             "mine": {"kind": "command", "command": ["run-it"], "trust": "receipts"},
             "broken": {"kind": "command", "command": ["run-it"]},
-            "badnet": {"kind": "outsourced", "network": 5}
+            "badnet": {"kind": "outsourced", "network": 5},
+            "badeval": {"kind": "outsourced", "evaluator": "0x12"}
         }}));
         let tm = resolve("tm", &m).unwrap();
         assert_eq!(tm.timeout, Duration::from_secs(30));
@@ -209,6 +214,7 @@ mod tests {
                 network: "base".into(),
                 duration: 7200,
                 runner_cap: Some("5".into()),
+                evaluator: Some("0x701fd04fF67044b25941C4a2af62AbC33F118e73".into()),
             }))
         );
         assert_eq!(
@@ -222,6 +228,7 @@ mod tests {
         );
         assert!(resolve("broken", &m).unwrap_err().contains("trust"));
         assert!(resolve("badnet", &m).unwrap_err().contains("network"));
+        assert!(resolve("badeval", &m).unwrap_err().contains("evaluator"));
         assert!(resolve("nope", &m)
             .unwrap_err()
             .contains("no strategy named nope"));

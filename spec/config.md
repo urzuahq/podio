@@ -62,6 +62,7 @@ Every number the engine uses is a key with a default. A key is read from **repo 
 | `strategies.<name>.duration` | `duration` | `72h` | `scope` | how long a posted task stays open when the task names no deadline |
 | `strategies.<name>.timeout` | `integer` | `300` | `scope` | seconds one adapter call may run |
 | `strategies.<name>.spend.runner_cap` | `amount` | `unset` | `scope` | the largest reward one dispatched task may carry; unset refuses none |
+| `strategies.<name>.evaluator` | `address` | `unset` | `scope` | the wallet named as evaluator on each task the taskmarket provider posts; its verdict reviews and pays the task |
 | `strategies.<name>.spend.budget` | `amount` | `unset` | `scope` | the most podio confirms in payouts under this strategy, all tasks together; unset refuses none |
 | `strategies.<name>.payout` | `enum` | `confirm` | `scope` | confirm: the market pays only when podio task confirm does; auto: the market pays on its own and confirm verifies |
 | `hosts.connect_timeout` | `duration` | `6s` | `scope` | how long ssh waits to connect to a host |
@@ -90,6 +91,7 @@ Every number the engine uses is a key with a default. A key is read from **repo 
 - `text`: a non-empty string. `unset` in the default column means the key does nothing until set.
 - `amount`: a decimal string such as `5` or `2.50`.
 - `rating`: a number from 0 to 5, such as `3` or `4.5`.
+- `address`: an EVM address, `0x` and 40 hex digits.
 
 `domains.<name>.prs` stands for one key per domain, `strategies.<name>.*` for one set per strategy ([task.md](task.md#strategies)) and `strategies.<name>.trust.classes.<class>.*` for one set per risk class under it ([trust floors](task.md#trust-floors)), and `gates.<name>.*` for one set per gate a repo declares under `gates:` ([repo-config.md](repo-config.md#gates)). A gate's `timeout` takes only `s`, `m` or `h` (`90s`, `30m`, `2h`), as the running engine reads it.
 

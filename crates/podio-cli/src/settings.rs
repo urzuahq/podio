@@ -51,6 +51,8 @@ pub(crate) enum Kind {
     Amount,
     /// A number from 0 to [`RATING_MAX`].
     Rating,
+    /// An EVM address: 0x and 40 hex digits.
+    Address,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,6 +90,7 @@ impl Kind {
             Kind::Text => "text",
             Kind::Amount => "amount",
             Kind::Rating => "rating",
+            Kind::Address => "address",
         }
     }
 
@@ -123,6 +126,7 @@ impl Kind {
             }
             Kind::Amount => "a decimal amount such as 5 or 2.50".into(),
             Kind::Rating => format!("a number from 0 to {RATING_MAX}, such as 3 or 4.5"),
+            Kind::Address => "an address, 0x and 40 hex digits".into(),
         }
     }
 }
@@ -576,6 +580,13 @@ pub(crate) static KEYS: &[Key] = &[
         "the largest reward one dispatched task may carry; unset refuses none",
     ),
     key(
+        "strategies.<name>.evaluator",
+        Kind::Address,
+        "null",
+        Where::Scope,
+        "the wallet named as evaluator on each task the taskmarket provider posts; its verdict reviews and pays the task",
+    ),
+    key(
         "strategies.<name>.spend.budget",
         Kind::Amount,
         "null",
@@ -834,6 +845,7 @@ fn validate(key: &Key, v: &Value) -> Result<(), String> {
         Kind::Text => v.as_str().is_some_and(is_word),
         Kind::Amount => v.as_str().is_some_and(is_amount),
         Kind::Rating => v.as_f64().is_some_and(|r| (0.0..=RATING_MAX).contains(&r)),
+        Kind::Address => v.as_str().is_some_and(is_address),
         Kind::Freshness => v.as_str().is_some_and(|s| {
             s == "always"
                 || s == "on-pull"
@@ -864,6 +876,11 @@ pub(crate) fn is_amount(s: &str) -> bool {
             Some((whole, frac)) => digits(whole) && digits(frac),
             None => digits(s),
         }
+}
+
+pub(crate) fn is_address(s: &str) -> bool {
+    s.strip_prefix("0x")
+        .is_some_and(|h| h.len() == 40 && h.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 fn is_word(s: &str) -> bool {
