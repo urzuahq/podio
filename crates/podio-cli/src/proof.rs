@@ -295,16 +295,38 @@ fn receipt_add(ctx: &Ctx, file: &str) -> R<u8> {
     let rid = r["id"].as_str().unwrap_or_default().to_string();
     let store = open(ctx)?;
     let recorded = events_of(&store, "proof.receipt", Some(&rid))?;
-    let adds_signature = r.as_object().is_some_and(signed)
-        && !recorded
-            .iter()
-            .any(|e| e["receipt"].as_object().is_some_and(signed));
-    if recorded.is_empty() || adds_signature {
-        let mut payload = json!({"receipt": r});
-        if let Some(host) = relayed {
-            payload["relayed_from"] = host.into();
+    match recorded.first() {
+        None => {
+            let mut payload = json!({"receipt": r});
+            if let Some(host) = relayed {
+                payload["relayed_from"] = host.into();
+            }
+            log_event(&store, &actor, "proof.receipt", &rid, &payload)?;
         }
-        log_event(&store, &actor, "proof.receipt", &rid, &payload)?;
+        Some(first)
+            if r.as_object().is_some_and(signed)
+                && !recorded.iter().any(|e| {
+                    e["receipt"]
+                        .as_object()
+                        .is_some_and(|m| signed(m) && signature_verifies(m))
+                }) =>
+        {
+            let owner = first["actor"].as_str().map(Actor::parse);
+            let Some(Ok(owner)) = owner else {
+                return die(format!(
+                    "receipt-add: can't tell who recorded {rid}, so its signature isn't added"
+                ));
+            };
+            let mut payload = json!({"receipt": r, "signature_added_by": actor.to_string()});
+            if let Some(from) = first
+                .get("relayed_from")
+                .filter(|v| common::is_set(Some(v)))
+            {
+                payload["relayed_from"] = from.clone();
+            }
+            log_event(&store, &owner, "proof.receipt", &rid, &payload)?;
+        }
+        Some(_) => {}
     }
     out(&json!({"receipt": rid}));
     Ok(0)
@@ -457,28 +479,42 @@ fn has_commit(checkout: &Path, sha: &str) -> bool {
     .0
 }
 
-/// Err unless `pr.head` is the PR's current head on GitHub.
-fn is_pr_head(pr: &Pr) -> Result<(), String> {
+/// Why `pr.head` isn't the PR's current head on GitHub, if it isn't. Not being able to ask
+/// GitHub fails with exit 2 and verifies nothing.
+fn head_problem(pr: &Pr, cmd_name: &str) -> R<Option<String>> {
     let mut cmd = std::process::Command::new("gh");
     cmd.arg("api")
         .arg(format!("repos/{}/pulls/{}", pr.repo, pr.number));
     let ran = run::bounded(cmd, FETCH_TIMEOUT);
-    if !ran.ok() {
-        return Err(format!("can't read {}: {}", pr.url, ran.err_tail(1000)));
-    }
-    let head = serde_json::from_slice::<Value>(&ran.out)
+    let head = ran
         .ok()
-        .and_then(|v| v["head"]["sha"].as_str().map(str::to_string))
-        .ok_or_else(|| format!("can't read {}'s head", pr.url))?;
+        .then(|| serde_json::from_slice::<Value>(&ran.out).ok())
+        .flatten()
+        .and_then(|v| v["head"]["sha"].as_str().map(str::to_string));
+    let Some(head) = head else {
+        let why = if ran.ok() {
+            "no head in the answer".to_string()
+        } else {
+            ran.err_tail(1000)
+        };
+        return die_with(
+            format!(
+                "{cmd_name}: can't read {}'s head from GitHub, so nothing was verified: {why}. \
+                 Try again once gh works",
+                pr.url
+            ),
+            2,
+        );
+    };
     if head == pr.head {
-        return Ok(());
+        return Ok(None);
     }
-    Err(format!(
+    Ok(Some(format!(
         "{} isn't the head of {}, which is {}: verify against the current head",
         short(&pr.head),
         pr.url,
         short(&head)
-    ))
+    )))
 }
 
 fn ensure_commit(checkout: &Path, pr: &Pr, fetch: Duration) -> Option<String> {
@@ -526,13 +562,14 @@ fn short(s: &str) -> &str {
 }
 
 /// The problems with receipt `rid` against the PR head, logged as proof.verified or
-/// proof.rejected, and the receipt's record.
+/// proof.rejected, and the receipt's record. `stale` is the [`head_problem`], checked once per PR.
 fn verify(
     store: &Store,
     scope: &str,
     actor: &Actor,
     rid: &str,
     pr: &Pr,
+    stale: Option<&str>,
 ) -> R<(Vec<String>, Value)> {
     let rec = find_receipt(store, scope, rid)?;
     let r = rec["receipt"].as_object().cloned().unwrap_or_default();
@@ -548,8 +585,8 @@ fn verify(
         problems.push(format!("its command exited {}", py_str(r.get("exit_code"))));
     }
     if problems.is_empty() {
-        if let Err(e) = is_pr_head(pr) {
-            problems.push(e);
+        if let Some(e) = stale {
+            problems.push(e.to_string());
         }
     }
     if problems.is_empty() {
@@ -606,7 +643,9 @@ fn proof(ctx: &Ctx, id: &str, pr: Option<&str>) -> R<u8> {
         }
         Some(p) => {
             let pr = parse_pr(p)?;
-            let (problems, _) = verify(&store, &scope, &actor, id, &pr)?;
+            find_receipt(&store, &scope, id)?;
+            let stale = head_problem(&pr, "proof")?;
+            let (problems, _) = verify(&store, &scope, &actor, id, &pr, stale.as_deref())?;
             out(&json!({"receipt": id, "verified": problems.is_empty(), "problems": problems}));
             Ok(u8::from(!problems.is_empty()))
         }

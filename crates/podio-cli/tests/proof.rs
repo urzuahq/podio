@@ -509,13 +509,90 @@ fn receipt_add_checks_signatures_and_takes_a_signed_copy_after_an_unsigned_one()
     );
     let mut unsigned = signed.clone();
     unsigned.as_object_mut().unwrap().remove("signature");
-    for copy in [&unsigned, &unsigned, &signed, &signed, &unsigned] {
-        let o = e.with_stdin("task/x", &["receipt-add", "-"], &copy.to_string());
+    for (actor, copy) in [
+        ("task/x", &unsigned),
+        ("task/y", &unsigned),
+        ("task/y", &signed),
+        ("task/x", &signed),
+        ("task/y", &unsigned),
+    ] {
+        let o = e.with_stdin(actor, &["receipt-add", "-"], &copy.to_string());
         assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     }
-    assert_eq!(e.events("proof.receipt").len(), 2);
+    let events = e.events("proof.receipt");
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[1]["actor"], "task/x", "{events:?}");
     let shown = json_out(&e.run("central", &["proof", id]));
     assert_eq!(shown["receipt"]["signature"], signed["signature"]);
+    assert_eq!(shown["by"], "task/x");
+}
+
+#[test]
+fn settle_reports_a_gh_failure_without_rejecting_receipts() {
+    let e = Env::new();
+    let id = e.prove(&["true"]);
+    let pr = e.pr();
+    fs::remove_file(e.dir.join("gh/repos_acme_widget_pulls_7.json")).unwrap();
+    let o = e.with_stdin("domain/web", &["settle", "-"], &settlement(&id, &pr));
+    assert_eq!(o.status.code(), Some(2), "{}", stderr(&o));
+    assert!(
+        stderr(&o).starts_with(
+            "podio: settle: can't read https://github.com/acme/widget/pull/7's head from GitHub, so nothing was verified"
+        ),
+        "{}",
+        stderr(&o)
+    );
+    assert!(o.stdout.is_empty(), "no settlement result");
+    assert!(e.events("proof.rejected").is_empty(), "nothing rejected");
+    assert!(e.events("settlement").is_empty(), "nothing settled");
+}
+
+#[test]
+fn an_ignored_hangup_stays_ignored_during_an_audit() {
+    use std::time::{Duration, Instant};
+    let e = Env::new();
+    e.config("audit:\n  strategy: full\n");
+    e.write("fast.flag", "");
+    let pid_file = e.dir.join("pid");
+    let go = e.dir.join("go");
+    let script = format!(
+        "test -e fast.flag || {{ echo $$ > {}; while [ ! -e {} ]; do sleep 0.05; done; }}",
+        pid_file.display(),
+        go.display()
+    );
+    let id = e.prove(&["sh", "-c", &script]);
+    let podio = env!("CARGO_BIN_EXE_podio");
+    let base = e.command("domain/web", &[]);
+    let mut child = Command::new("sh")
+        .args(["-c", "trap '' HUP; exec \"$0\" audit \"$1\"", podio, &id])
+        .env_clear()
+        .envs(base.get_envs().filter_map(|(k, v)| v.map(|v| (k, v))))
+        .current_dir(e.work())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    while !pid_file.exists() {
+        assert!(
+            started.elapsed().as_secs() < 20,
+            "the audited command never started"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let sent = Command::new("kill")
+        .args(["-HUP", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(sent.success(), "kill failed");
+    std::thread::sleep(Duration::from_millis(200));
+    fs::write(&go, "").unwrap();
+    let mut out = String::new();
+    std::io::Read::read_to_string(child.stdout.as_mut().unwrap(), &mut out).unwrap();
+    let status = child.wait().unwrap();
+    assert_eq!(status.code(), Some(0), "{status:?} {out}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["match"], true, "{v}");
 }
 
 #[test]

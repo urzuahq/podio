@@ -93,13 +93,26 @@ pub(super) fn remove_worktree(checkout: &Path, path: &Path, limit: Duration) {
 
 #[cfg(unix)]
 mod signals {
-    use std::sync::atomic::{AtomicI32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    use libc::__errno_location as errno_location;
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+    use libc::__error as errno_location;
 
     const CAUGHT: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
     static GROUP: AtomicI32 = AtomicI32::new(0);
     static SIGNALED: AtomicI32 = AtomicI32::new(0);
+    static CLEANING: AtomicBool = AtomicBool::new(false);
+    static DEPTH: AtomicUsize = AtomicUsize::new(0);
+    static OLD: Mutex<Vec<(libc::c_int, libc::sigaction)>> = Mutex::new(Vec::new());
 
     extern "C" fn on_signal(sig: libc::c_int) {
+        // SAFETY: errno_location returns this thread's errno slot, valid for the thread's life.
+        let errno = unsafe { errno_location() };
+        // SAFETY: as above.
+        let saved = unsafe { *errno };
         SIGNALED.store(sig, Ordering::SeqCst);
         let group = GROUP.load(Ordering::SeqCst);
         if group > 0 {
@@ -108,53 +121,87 @@ mod signals {
                 libc::kill(-group, libc::SIGKILL);
             }
         }
+        // SAFETY: as above.
+        unsafe {
+            *errno = saved;
+        }
     }
 
     pub(super) fn signaled() -> libc::c_int {
         SIGNALED.load(Ordering::SeqCst)
     }
 
-    /// Catches the signals that would end podio until dropped, killing the watched group when one comes.
-    pub(super) struct Guard {
-        old: Vec<(libc::c_int, libc::sigaction)>,
+    pub(super) fn cleaning() -> bool {
+        CLEANING.load(Ordering::SeqCst)
     }
 
-    impl Guard {
-        /// None once a signal has come: cleanup then runs its commands under the default actions.
-        pub(super) fn new() -> Option<Guard> {
-            if signaled() != 0 {
-                return None;
-            }
-            // SAFETY: sigaction is plain data; all zeroes is an action with an empty mask.
-            let mut new: libc::sigaction = unsafe { std::mem::zeroed() };
-            new.sa_sigaction = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
-            new.sa_flags = libc::SA_RESTART;
-            let mut old = Vec::new();
-            for sig in CAUGHT {
-                // SAFETY: as above.
-                let mut prev: libc::sigaction = unsafe { std::mem::zeroed() };
-                // SAFETY: both pointers are to live values; the handler only touches atomics and kill.
-                if unsafe { libc::sigaction(sig, &raw const new, &raw mut prev) } == 0 {
-                    old.push((sig, prev));
-                }
-            }
-            Some(Guard { old })
-        }
+    /// True for the one caller that gets to clean up after a signal.
+    pub(super) fn start_cleaning() -> bool {
+        !CLEANING.swap(true, Ordering::SeqCst)
     }
 
     pub(super) fn watch(pid: u32) {
         GROUP.store(i32::try_from(pid).unwrap_or(0), Ordering::SeqCst);
     }
 
+    pub(super) fn unwatch() {
+        GROUP.store(0, Ordering::SeqCst);
+    }
+
+    /// Catches SIGINT, SIGTERM and SIGHUP while any guard lives (signals already ignored stay
+    /// ignored). Dropping one ends podio by a signal that came meanwhile, after cleanup.
+    pub(super) struct Guard(());
+
+    impl Guard {
+        pub(super) fn new() -> Guard {
+            if DEPTH.fetch_add(1, Ordering::SeqCst) == 0 && !cleaning() {
+                install();
+            }
+            Guard(())
+        }
+    }
+
+    fn install() {
+        // SAFETY: sigaction is plain data; all zeroes is an action with an empty mask.
+        let mut new: libc::sigaction = unsafe { std::mem::zeroed() };
+        new.sa_sigaction = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        new.sa_flags = libc::SA_RESTART;
+        let mut old = Vec::new();
+        for sig in CAUGHT {
+            // SAFETY: as above.
+            let mut prev: libc::sigaction = unsafe { std::mem::zeroed() };
+            // SAFETY: a null new action only reads the current one into a live value.
+            if unsafe { libc::sigaction(sig, std::ptr::null(), &raw mut prev) } != 0
+                || prev.sa_sigaction == libc::SIG_IGN
+            {
+                continue;
+            }
+            // SAFETY: the pointer is to a live value; the handler is async-signal-safe.
+            if unsafe { libc::sigaction(sig, &raw const new, std::ptr::null_mut()) } == 0 {
+                old.push((sig, prev));
+            }
+        }
+        if let Ok(mut o) = OLD.lock() {
+            *o = old;
+        }
+    }
+
+    fn restore() {
+        let old = OLD.lock().map(|mut o| std::mem::take(&mut *o));
+        for (sig, prev) in old.unwrap_or_default() {
+            // SAFETY: restores an action saved by install() from a live value.
+            unsafe {
+                libc::sigaction(sig, &raw const prev, std::ptr::null_mut());
+            }
+        }
+    }
+
     impl Drop for Guard {
         fn drop(&mut self) {
-            GROUP.store(0, Ordering::SeqCst);
-            for (sig, prev) in &self.old {
-                // SAFETY: restores the action saved in new() from a live value.
-                unsafe {
-                    libc::sigaction(*sig, prev, std::ptr::null_mut());
-                }
+            if DEPTH.fetch_sub(1, Ordering::SeqCst) == 1 {
+                restore();
             }
+            super::interrupted();
         }
     }
 
@@ -172,10 +219,11 @@ mod signals {
     }
 }
 
+/// Removes tracked worktrees and ends podio if a caught signal came.
 #[cfg(unix)]
 fn interrupted() {
     let sig = signals::signaled();
-    if sig == 0 {
+    if sig == 0 || !signals::start_cleaning() {
         return;
     }
     let tracked = WORKTREES.lock().map(|w| w.clone()).unwrap_or_default();
@@ -183,6 +231,20 @@ fn interrupted() {
         remove_worktree(&checkout, &path, Duration::from_secs(30));
     }
     signals::die_of(sig);
+}
+
+/// While held, a SIGINT, SIGTERM or SIGHUP kills the running child's group, removes tracked
+/// worktrees and ends podio by that signal.
+pub(super) struct Catching {
+    #[cfg(unix)]
+    _guard: signals::Guard,
+}
+
+pub(super) fn catch_signals() -> Catching {
+    Catching {
+        #[cfg(unix)]
+        _guard: signals::Guard::new(),
+    }
 }
 
 fn stop_requested(watched: bool) -> bool {
@@ -197,18 +259,14 @@ fn stop_requested(watched: bool) -> bool {
     }
 }
 
-/// Runs `cmd` with stdin closed for at most `limit`, in its own process group. A SIGINT, SIGTERM
-/// or SIGHUP meanwhile kills the group, removes tracked worktrees and ends podio by that signal.
+/// Runs `cmd` with stdin closed for at most `limit`, in its own process group, catching signals
+/// as [`catch_signals`] does.
 pub(super) fn bounded(cmd: Command, limit: Duration) -> Ran {
+    let _catching = catch_signals();
     #[cfg(unix)]
     {
-        let guard = signals::Guard::new();
-        let ran = run_bounded(cmd, limit, guard.is_some());
-        if guard.is_some() {
-            drop(guard);
-            interrupted();
-        }
-        ran
+        interrupted();
+        run_bounded(cmd, limit, !signals::cleaning())
     }
     #[cfg(not(unix))]
     run_bounded(cmd, limit, false)
@@ -279,6 +337,10 @@ fn run_bounded(mut cmd: Command, limit: Duration, watched: bool) -> Ran {
             }
         }
     };
+    #[cfg(unix)]
+    if watched {
+        signals::unwatch();
+    }
     let collect = |rx: &mpsc::Receiver<Vec<u8>>| rx.recv_timeout(PIPE_GRACE).ok();
     let (mut o, mut e) = (collect(&out), collect(&err));
     if o.is_none() || e.is_none() {

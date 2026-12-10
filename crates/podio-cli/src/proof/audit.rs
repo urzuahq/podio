@@ -582,6 +582,7 @@ fn run_audit(a: &Audit<'_>) -> R<Value> {
     let tail_len = usize::try_from(a.cfg.output_tail).unwrap_or(usize::MAX);
     let checkout = repo_arg(r["repo"].as_str().unwrap_or_default(), "audit")?;
     let commit = audit_commit(&checkout, r, a.pr, a.cfg)?;
+    let _catching = super::run::catch_signals();
     let wt = Worktree {
         checkout: checkout.clone(),
         path: temp_dir()?,
