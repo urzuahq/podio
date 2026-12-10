@@ -8,6 +8,7 @@ use podio_state::{Actor, Collection, Store};
 use regex::Regex;
 use serde_json::{json, Value};
 
+use super::auth::{StepUp, STEP_UP_AUTH};
 use super::{accept, App};
 use crate::messages::{send_logged, Outgoing};
 use crate::records::clock;
@@ -32,6 +33,14 @@ static GH_NAME: LazyLock<Regex> =
 
 fn no(status: u16, message: impl Into<String>) -> Outcome {
     (status, json!({"error": message.into()}))
+}
+
+/// The 401 an action answers when it needs a step-up it didn't get or that didn't check out.
+pub(super) fn step_up_required(why: impl Into<String>) -> Outcome {
+    (
+        401,
+        json!({"error": why.into(), "auth": "step_up_required"}),
+    )
 }
 
 fn id_of(body: &Value, key: &str) -> Option<String> {
@@ -86,7 +95,9 @@ fn find(st: &podio_state::State, coll: Collection, id: &str) -> Option<usize> {
     st.list(coll).iter().position(|d| py_str(d.get("id")) == id)
 }
 
-pub(super) fn answer(app: &App, login: &str, body: &Value) -> Outcome {
+/// Answers a decision. A policy decision also needs the click's step-up, checked inside the
+/// write so a decision can't become a policy one between the check and the answer.
+pub(super) fn answer(app: &App, login: &str, body: &Value, su: Option<&StepUp>) -> Outcome {
     let Some(id) = id_of(body, "id") else {
         return no(400, "bad request");
     };
@@ -128,6 +139,11 @@ pub(super) fn answer(app: &App, login: &str, body: &Value) -> Outcome {
                 "a policy decision takes one of its offered replies",
             )));
         }
+        if policy && su.is_none() {
+            return Ok(Err(step_up_required(
+                "confirm this policy with your passkey",
+            )));
+        }
         if free {
             if reply.is_empty() || reply.chars().count() > FREE_MAX {
                 return Ok(Err(no(
@@ -147,7 +163,17 @@ pub(super) fn answer(app: &App, login: &str, body: &Value) -> Outcome {
         o.insert("answer".into(), json!(reply));
         o.insert("via".into(), json!("page"));
         o.insert("by".into(), json!(login));
-        o.insert("auth".into(), json!("passkey"));
+        o.insert(
+            "auth".into(),
+            json!(if su.is_some() {
+                STEP_UP_AUTH
+            } else {
+                "passkey"
+            }),
+        );
+        if let Some(su) = su {
+            o.insert("stepup_passkey".into(), json!(su.credential));
+        }
         if free {
             o.insert("free".into(), json!(true));
         }
@@ -213,7 +239,7 @@ pub(super) fn todo(app: &App, login: &str, body: &Value) -> Outcome {
     ) {
         return o;
     }
-    match settle(app, login, &id, &action, note.as_deref()) {
+    match settle(app, login, &id, &action, note.as_deref(), "passkey") {
         Ok((t, line)) => {
             let mut out = json!({"id": t["id"], "action": action});
             report_task(app, login, &t, &format!("The user marked {line}")).put(&mut out);
@@ -223,14 +249,15 @@ pub(super) fn todo(app: &App, login: &str, body: &Value) -> Outcome {
     }
 }
 
-/// Done, Not doing or a note on a todo, stamped as from the page. Returns the todo and the line
-/// for its owner.
+/// Done, Not doing or a note on a todo, stamped as from the page with how the person was checked.
+/// Returns the todo and the line for its owner.
 fn settle(
     app: &App,
     login: &str,
     id: &str,
     action: &str,
     note: Option<&str>,
+    auth: &str,
 ) -> Result<(Value, String), Outcome> {
     let mut store = open(app)?;
     let actor = Actor::User(login.to_string());
@@ -239,7 +266,7 @@ fn settle(
             return Ok(Err(no(404, "no such task")));
         };
         let when = now();
-        let mut stamp = json!({"when": when, "via": "page", "by": login, "auth": "passkey"});
+        let mut stamp = json!({"when": when, "via": "page", "by": login, "auth": auth});
         if let Some(n) = note {
             stamp["text"] = json!(n);
         }
@@ -269,7 +296,7 @@ fn settle(
                 o.insert("done_at".into(), json!(when));
                 o.insert("done_via".into(), json!("page"));
                 o.insert("done_by".into(), json!(login));
-                o.insert("done_auth".into(), json!("passkey"));
+                o.insert("done_auth".into(), json!(auth));
                 if note.is_some() {
                     push_note(t);
                 }
@@ -285,7 +312,7 @@ fn settle(
                 o.insert("skipped_via".into(), json!("page"));
                 o.insert("skipped".into(), json!(note.unwrap_or("not doing it")));
                 o.insert("skipped_by".into(), json!(login));
-                o.insert("skipped_auth".into(), json!("passkey"));
+                o.insert("skipped_auth".into(), json!(auth));
                 let tail = note.map(|n| format!(": {n}")).unwrap_or_default();
                 (
                     format!("task {id} not doing ({title}){tail}"),
@@ -352,7 +379,7 @@ fn verify_accept(req: &AcceptRequest, card: &Value) -> Result<(), Outcome> {
 
 /// Accepts the record a todo's Accept card names, on the branch tip the page showed, writing only
 /// what the card showed (see `verify_accept`).
-pub(super) fn accept(app: &App, login: &str, body: &Value) -> Outcome {
+pub(super) fn accept(app: &App, login: &str, body: &Value, su: &StepUp) -> Outcome {
     let req = match AcceptRequest::parse(body) {
         Ok(r) => r,
         Err(o) => return o,
@@ -416,7 +443,7 @@ pub(super) fn accept(app: &App, login: &str, body: &Value) -> Outcome {
         "accept.run",
         &key,
         &json!({"todo": id, "by": login, "decider": decider, "head": req.head, "card": req.card,
-                "commit": sha, "error": error}),
+                "commit": sha, "error": error, "auth": STEP_UP_AUTH, "stepup_passkey": su.credential}),
     );
     let done = match result {
         Ok(d) => d,
@@ -426,11 +453,11 @@ pub(super) fn accept(app: &App, login: &str, body: &Value) -> Outcome {
     let branch = py_str(acc.get("branch"));
     let short_sha: String = done.commit.chars().take(7).collect();
     let line = format!("{rec_id} accepted as {decider} in {short_sha}, pushed to {branch} without local push hooks (CI runs the checks); pull before you push to it again");
-    let mut out = json!({"id": t["id"], "commit": done.commit});
+    let mut out = json!({"id": t["id"], "commit": done.commit, "auth": STEP_UP_AUTH});
     if let Some(u) = done.url {
         out["url"] = json!(u);
     }
-    match settle(app, login, id, "done", Some(&line)) {
+    match settle(app, login, id, "done", Some(&line), STEP_UP_AUTH) {
         Ok((t, l)) => {
             report_task(
                 app,
@@ -485,7 +512,7 @@ impl ApplyRequest {
 
 /// Checks an Apply click against its card as the store has it now: the page must have shown
 /// this card, this patch and this head. It is the one gate between matching the click to the
-/// store and running it, so a check over the click's binding (a fresh passkey) belongs here.
+/// store and running it; the click's step-up, bound to these same fields, was checked before.
 fn verify_apply(req: &ApplyRequest, card: &Value) -> Result<(), Outcome> {
     if card["apply"]["sha256"] != req.sha256.as_str() {
         return Err(no(
@@ -502,7 +529,7 @@ fn verify_apply(req: &ApplyRequest, card: &Value) -> Result<(), Outcome> {
 /// Commits the patch a todo's Apply card holds to its working branch, as the machine's git
 /// identity with the clicker named in the commit, only when the click is bound to the card,
 /// patch and head the store has now (see `verify_apply`).
-pub(super) fn apply(app: &App, login: &str, body: &Value) -> Outcome {
+pub(super) fn apply(app: &App, login: &str, body: &Value, su: &StepUp) -> Outcome {
     let req = match ApplyRequest::parse(body) {
         Ok(r) => r,
         Err(o) => return o,
@@ -553,9 +580,9 @@ pub(super) fn apply(app: &App, login: &str, body: &Value) -> Outcome {
             "apply.done"
         },
         &key,
-        &json!({"todo": id, "by": login, "via": "page", "auth": "passkey", "as": by,
-                "sha256": sha256, "head": head, "card": req.card, "files": ap.get("files"),
-                "commit": commit, "error": error}),
+        &json!({"todo": id, "by": login, "via": "page", "auth": STEP_UP_AUTH,
+                "stepup_passkey": su.credential, "as": by, "sha256": sha256, "head": head,
+                "card": req.card, "files": ap.get("files"), "commit": commit, "error": error}),
     );
     let done = match result {
         Ok(d) => d,
@@ -569,14 +596,14 @@ pub(super) fn apply(app: &App, login: &str, body: &Value) -> Outcome {
     );
     let tid = find(&st, Collection::Todos, id)
         .map_or(json!(id), |i| st.list(Collection::Todos)[i]["id"].clone());
-    let mut out = json!({"id": tid, "commit": done.commit});
+    let mut out = json!({"id": tid, "commit": done.commit, "auth": STEP_UP_AUTH});
     if !done.repo.is_empty() {
         out["url"] = json!(format!(
             "https://github.com/{}/commit/{}",
             done.repo, done.commit
         ));
     }
-    match settle(app, login, id, "done", Some(&line)) {
+    match settle(app, login, id, "done", Some(&line), STEP_UP_AUTH) {
         Ok((t, l)) => {
             let next = apply_next(&done);
             report_task(
@@ -627,7 +654,7 @@ fn apply_next(done: &card::Applied) -> String {
 
 /// Approves a PR at the exact head of its gate card, as central's gh login, which must be the
 /// clicking answerer's GitHub login. Never merges: once the gate is green the owning domain does.
-pub(super) fn approve(app: &App, login: &str, body: &Value) -> Outcome {
+pub(super) fn approve(app: &App, login: &str, body: &Value, su: &StepUp) -> Outcome {
     let subject = text(body, "subject").unwrap_or_default().to_string();
     let head = text(body, "head").unwrap_or_default().to_string();
     let Some(m) = SUBJECT.captures(&subject) else {
@@ -725,7 +752,8 @@ pub(super) fn approve(app: &App, login: &str, body: &Value) -> Outcome {
                 login,
                 "approve.failed",
                 &url,
-                &json!({"head": head, "by": login, "as": me, "error": se}),
+                &json!({"head": head, "by": login, "as": me, "error": se,
+                    "auth": STEP_UP_AUTH, "stepup_passkey": su.credential}),
             );
             return no(
                 502,
@@ -742,7 +770,8 @@ pub(super) fn approve(app: &App, login: &str, body: &Value) -> Outcome {
         login,
         "approve.done",
         &url,
-        &json!({"head": head, "by": login, "as": me, "already": already}),
+        &json!({"head": head, "by": login, "as": me, "already": already,
+            "auth": STEP_UP_AUTH, "stepup_passkey": su.credential}),
     );
     let domain = text(&card, "domain").filter(|d| !d.is_empty());
     let line = format!(
@@ -758,7 +787,7 @@ pub(super) fn approve(app: &App, login: &str, body: &Value) -> Outcome {
     let msg = format!(
         "FROM: user (status page, {login}) · KIND: pr · REF: {url}\n\n{line}\n\nRecorded by the status page server; the event log has approve.done for {url}.{relay}\n"
     );
-    let mut out = json!({"subject": subject, "approved": head, "already": already, "as": me});
+    let mut out = json!({"subject": subject, "approved": head, "already": already, "as": me, "auth": STEP_UP_AUTH});
     tell_owner(
         app,
         login,
