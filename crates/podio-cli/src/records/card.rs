@@ -1473,7 +1473,10 @@ mod tests {
                 &["clone", "-q", &shown(&self.repo), &shown(&at)],
             );
             std::fs::write(at.join("a.txt"), to).unwrap();
-            let patch = format!("{}\n", sh(&at, &["diff"]));
+            let patch = format!(
+                "{}\n",
+                sh(&at, &["diff", "--src-prefix=a/", "--dst-prefix=b/"])
+            );
             assert!(patch.contains(from.trim_end()), "{patch}");
             std::fs::remove_dir_all(&at).unwrap();
             patch
