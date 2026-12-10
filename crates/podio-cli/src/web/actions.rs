@@ -315,19 +315,60 @@ fn github_login(st: &podio_state::State, login: &str) -> Option<String> {
     (provider == "github" && GH_NAME.is_match(name)).then(|| name.to_string())
 }
 
+/// An Accept click, bound to what the page showed: the card's content-hashed id and the branch
+/// tip the card was checked on. Every field is required.
+struct AcceptRequest {
+    id: String,
+    card: String,
+    head: String,
+}
+
+impl AcceptRequest {
+    fn parse(body: &Value) -> Result<Self, Outcome> {
+        let id = id_of(body, "id").ok_or_else(|| no(400, "bad request"))?;
+        let field = |k: &str| text(body, k).unwrap_or_default().to_string();
+        let (card, head) = (field("card"), field("head"));
+        if card.is_empty() || card.len() > 200 || !HEAD.is_match(&head) {
+            return Err(no(
+                400,
+                "card and head: the card and commit the page showed",
+            ));
+        }
+        Ok(AcceptRequest { id, card, head })
+    }
+}
+
+/// Checks an Accept click against its card as the store has it now: the id recomputed with the
+/// click's `head` must be the card the page showed. Like `verify_apply`, it is the one gate
+/// between matching the click to the store and running it.
+fn verify_accept(req: &AcceptRequest, card: &Value) -> Result<(), Outcome> {
+    if super::accept_card_id(card, Some(&req.head)) != req.card {
+        return Err(no(409, "the card changed; reload the page"));
+    }
+    Ok(())
+}
+
+/// Accepts the record a todo's Accept card names, on the branch tip the page showed, writing only
+/// what the card showed (see `verify_accept`).
 pub(super) fn accept(app: &App, login: &str, body: &Value) -> Outcome {
-    let Some(id) = id_of(body, "id") else {
-        return no(400, "bad request");
+    let req = match AcceptRequest::parse(body) {
+        Ok(r) => r,
+        Err(o) => return o,
     };
-    if let Err(o) = card_for(
-        app,
-        &format!("todo:{id}"),
-        "accept",
-        text(body, "card"),
-        false,
-    ) {
+    let id = req.id.as_str();
+    let Some(_busy) = app.claim(&format!("accept:{id}")) else {
+        return no(409, "an acceptance for this task is already running");
+    };
+    let card = match card_for(app, &format!("todo:{id}"), "accept", None, false) {
+        Ok(c) => c,
+        Err(o) => return o,
+    };
+    if let Err(o) = verify_accept(&req, &card) {
         return o;
     }
+    let Some(acc) = card.get("accept").filter(|a| is_set(Some(a))) else {
+        return no(400, "this task has no record to accept");
+    };
     let st = match app
         .ctx
         .open_read_only()
@@ -336,16 +377,13 @@ pub(super) fn accept(app: &App, login: &str, body: &Value) -> Outcome {
         Ok(st) => st,
         Err(e) => return no(500, e),
     };
-    let Some(t) = find(&st, Collection::Todos, &id).map(|i| st.list(Collection::Todos)[i].clone())
+    let Some(t) = find(&st, Collection::Todos, id).map(|i| st.list(Collection::Todos)[i].clone())
     else {
         return no(404, "no such task");
     };
     if !todo_open(&t) {
         return no(409, "already settled");
     }
-    let Some(acc) = t.get("accept").filter(|a| is_set(Some(a))) else {
-        return no(400, "this task has no record to accept");
-    };
     let Some(decider) = github_login(&st, login) else {
         return no(
             403,
@@ -354,14 +392,12 @@ pub(super) fn accept(app: &App, login: &str, body: &Value) -> Outcome {
             ),
         );
     };
-    let Some(_busy) = app.claim(&format!("accept:{id}")) else {
-        return no(409, "an acceptance for this task is already running");
-    };
     let day = clock::iso_local(clock::now_secs())
         .chars()
         .take(10)
         .collect::<String>();
-    let result = accept::run(acc, &decider, &day, &id);
+    let result = accept::run(acc, &req.head, &decider, &day, id);
+    app.forget_accept_check(id);
     let key = format!(
         "{}:{}:{}",
         py_str(acc.get("repo")),
@@ -377,7 +413,8 @@ pub(super) fn accept(app: &App, login: &str, body: &Value) -> Outcome {
         login,
         "accept.run",
         &key,
-        &json!({"todo": id, "by": login, "decider": decider, "commit": sha, "error": error}),
+        &json!({"todo": id, "by": login, "decider": decider, "head": req.head, "card": req.card,
+                "commit": sha, "error": error}),
     );
     let done = match result {
         Ok(d) => d,
@@ -391,7 +428,7 @@ pub(super) fn accept(app: &App, login: &str, body: &Value) -> Outcome {
     if let Some(u) = done.url {
         out["url"] = json!(u);
     }
-    match settle(app, login, &id, "done", Some(&line)) {
+    match settle(app, login, id, "done", Some(&line)) {
         Ok((t, l)) => {
             out["delivered_to"] = json!(report_task(
                 app,

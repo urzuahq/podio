@@ -53,15 +53,47 @@ pub(crate) struct App {
     cache: Mutex<LiveCache>,
     kick: (Mutex<bool>, Condvar),
     busy: Mutex<HashSet<String>>,
-    apply_checks: Mutex<HashMap<String, ApplyCheck>>,
+    apply_checks: Mutex<HashMap<String, CardCheck>>,
+    accept_checks: Mutex<HashMap<String, CardCheck>>,
 }
 
-/// An Apply card's last check, kept for `page.github_every` while its patch is unchanged.
+/// An Apply or Accept card's last check, kept for `page.github_every` while what it checked (its
+/// patch, or its `accept` object) has the same sha256.
 #[derive(Debug)]
-struct ApplyCheck {
+struct CardCheck {
     sha256: String,
     at: i64,
     check: Value,
+}
+
+/// A todo's cached check from `checks`, else a fresh one from `run`, which is then cached.
+fn checked(
+    checks: &Mutex<HashMap<String, CardCheck>>,
+    id: &str,
+    sha256: String,
+    now: i64,
+    every: i64,
+    run: impl FnOnce() -> Value,
+) -> Value {
+    let cached = checks.lock().ok().and_then(|m| {
+        m.get(id)
+            .filter(|k| k.sha256 == sha256 && now - k.at < every)
+            .map(|k| k.check.clone())
+    });
+    cached.unwrap_or_else(|| {
+        let check = run();
+        if let Ok(mut m) = checks.lock() {
+            m.insert(
+                id.to_string(),
+                CardCheck {
+                    sha256,
+                    at: now,
+                    check: check.clone(),
+                },
+            );
+        }
+        check
+    })
 }
 
 /// A subject an action is running on; dropping it frees the subject.
@@ -131,30 +163,55 @@ impl App {
             }
             let id = id.to_string();
             let sha256 = ap["sha256"].as_str().unwrap_or_default().to_string();
-            let cached = self.apply_checks.lock().ok().and_then(|m| {
-                m.get(&id)
-                    .filter(|k| k.sha256 == sha256 && now - k.at < every)
-                    .map(|k| k.check.clone())
-            });
-            let check = cached.unwrap_or_else(|| {
-                let check = crate::records::card::apply_check(ap);
-                if let Ok(mut m) = self.apply_checks.lock() {
-                    m.insert(
-                        id.clone(),
-                        ApplyCheck {
-                            sha256,
-                            at: now,
-                            check: check.clone(),
-                        },
-                    );
-                }
-                check
+            let check = checked(&self.apply_checks, &id, sha256, now, every, || {
+                crate::records::card::apply_check(ap)
             });
             c["id"] = json!(apply_card_id(c, check["head"].as_str()));
             c["apply_check"] = check;
             live.insert(id);
         }
         if let Ok(mut m) = self.apply_checks.lock() {
+            m.retain(|k, _| live.contains(k));
+        }
+    }
+
+    /// Drops a todo's Accept check, so the next build reads its branch again.
+    pub(crate) fn forget_accept_check(&self, id: &str) {
+        if let Ok(mut m) = self.accept_checks.lock() {
+            m.remove(id);
+        }
+    }
+
+    /// Adds `accept_check` to each card with an Accept button: whether it can run, and on which
+    /// branch tip, checked at most once per `every` seconds per `accept` object.
+    fn add_accept_checks(&self, doc: &mut Value, now: i64, every: i64) {
+        let Some(cards) = doc.get_mut("cards").and_then(Value::as_array_mut) else {
+            return;
+        };
+        let mut live = HashSet::new();
+        for c in cards.iter_mut() {
+            let offers = c["actions"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|x| x == "accept"));
+            let (Some(id), Some(acc)) = (
+                c["subject"].as_str().and_then(|s| s.strip_prefix("todo:")),
+                c.get("accept").filter(|a| a.is_object()),
+            ) else {
+                continue;
+            };
+            if !offers {
+                continue;
+            }
+            let id = id.to_string();
+            let sha256 = hex(&Sha256::digest(acc.to_string().as_bytes()));
+            let check = checked(&self.accept_checks, &id, sha256, now, every, || {
+                accept::accept_check(acc)
+            });
+            c["id"] = json!(accept_card_id(c, check["head"].as_str()));
+            c["accept_check"] = check;
+            live.insert(id);
+        }
+        if let Ok(mut m) = self.accept_checks.lock() {
             m.retain(|k, _| live.contains(k));
         }
     }
@@ -172,6 +229,7 @@ impl App {
             (doc, every)
         };
         self.add_apply_checks(&mut doc, now, every);
+        self.add_accept_checks(&mut doc, now, every);
         let version = version_of(&doc);
         let new = {
             let mut s = self.snap.write().map_err(|_| "page snapshot poisoned")?;
@@ -252,6 +310,35 @@ pub(crate) fn apply_card_id(card: &Value, head: Option<&str>) -> String {
         .map(|b| format!("{b:02x}"))
         .collect();
     format!("{}@{digest}", card["subject"].as_str().unwrap_or_default())
+}
+
+/// An Accept card's id, `todo:<id>@<digest>`: a hash of what the page shows and the click writes
+/// (the todo's version and words; the record's checkout, branch, path and id; every `set` and
+/// `also` line) and the branch tip it is checked on, so a click on a card whose content or tip
+/// moved is refused.
+pub(crate) fn accept_card_id(card: &Value, head: Option<&str>) -> String {
+    let acc = &card["accept"];
+    let bound = json!({
+        "subject": card["subject"],
+        "version": card["version"],
+        "title": card["title"],
+        "what": card.get("what"),
+        "why": card.get("why"),
+        "steps": card.get("steps"),
+        "repo": acc["repo"],
+        "branch": acc["branch"],
+        "record": acc["record"],
+        "id": acc["id"],
+        "set": acc.get("set"),
+        "also": acc.get("also"),
+        "head": head,
+    });
+    let digest = hex(&Sha256::digest(bound.to_string().as_bytes())[..16]);
+    format!("{}@{digest}", card["subject"].as_str().unwrap_or_default())
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
 fn version_of(doc: &Value) -> String {
@@ -350,6 +437,7 @@ fn serve(args: Args, ctx: &Ctx) -> Result<(), String> {
             kick: (Mutex::new(false), Condvar::new()),
             busy: Mutex::new(HashSet::new()),
             apply_checks: Mutex::new(HashMap::new()),
+            accept_checks: Mutex::new(HashMap::new()),
         });
         let first = Arc::clone(&app);
         tokio::task::spawn_blocking(move || first.build_once())
