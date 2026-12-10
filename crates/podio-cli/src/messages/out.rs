@@ -14,6 +14,13 @@ pub(crate) fn pretty(v: &Value) -> String {
     s
 }
 
+/// `json.dumps(..., indent=n, ensure_ascii=False)`.
+pub(crate) fn indented(v: &Value, n: usize) -> String {
+    let mut s = String::new();
+    write(v, &mut s, Some(n), 0);
+    s
+}
+
 pub(super) fn out(v: &Value) {
     println!("{}", compact(v));
 }

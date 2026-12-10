@@ -13,7 +13,7 @@ pub(crate) mod expiry;
 mod inbox;
 mod ledger;
 mod out;
-pub(crate) use out::pretty;
+pub(crate) use out::{indented, pretty};
 mod send;
 mod spend;
 pub(crate) mod time;

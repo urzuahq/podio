@@ -1,5 +1,5 @@
 //! Commands about this machine and the others a scope runs on: host health, the kit's copies,
-//! the setup check and the security settings.
+//! the setup check, the security settings, status page folders and launching threads.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -12,7 +12,9 @@ use crate::scope::Ctx;
 mod doctor;
 pub(crate) mod exec;
 mod hosts;
+mod launch;
 mod security;
+pub(crate) mod status;
 
 pub(crate) type Result<T> = std::result::Result<T, String>;
 
@@ -53,6 +55,10 @@ pub(crate) enum Cmd {
     Doctor,
     /// Security settings: `security show`, `security set <key> <value> [--scope S]`.
     Security(security::Args),
+    /// A scope's status page: init <scope> [--port N] | write <scope> [FILE|-] | check [FILE|-] | url <scope> | off <scope> [--purge].
+    Status(status::Args),
+    /// Start a T3 thread with a tier's filled prompt.
+    Launch(launch::Args),
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -69,6 +75,8 @@ pub(crate) fn run(cmd: Cmd, ctx: &Ctx) -> ExitCode {
         } => hosts::run_kit(&sys, ctx),
         Cmd::Doctor => doctor::run(&sys, ctx),
         Cmd::Security(a) => security::run(ctx, &a),
+        Cmd::Status(a) => status::run(&sys, ctx, &a),
+        Cmd::Launch(a) => launch::run(&sys, ctx, &a),
     };
     match done {
         Ok(()) => ExitCode::SUCCESS,

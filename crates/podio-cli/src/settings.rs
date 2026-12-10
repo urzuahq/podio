@@ -525,6 +525,23 @@ pub(crate) static KEYS: &[Key] = &[
         Where::Scope,
         "how long one host's fast-forward of the kit may run",
     ),
+    key(
+        "status.first_port",
+        Kind::Integer {
+            min: 1024,
+            max: 65535,
+        },
+        "8780",
+        Where::Scope,
+        "the first local port a status page may take",
+    ),
+    key(
+        "status.ports",
+        Kind::Integer { min: 1, max: 10000 },
+        "200",
+        Where::Scope,
+        "how many ports from status.first_port a status page may take",
+    ),
 ];
 
 /// Policy values from strictest to loosest.
