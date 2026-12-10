@@ -1,8 +1,2 @@
-/.github/                @beauwilliams
-/.garita/                @beauwilliams
-/.podio/                 @beauwilliams
-/.urzua/config.yaml      @beauwilliams
-/Cargo.toml              @beauwilliams
-/crates/*/Cargo.toml     @beauwilliams
-/rust-toolchain.toml     @beauwilliams
+/.github/workflows/      @beauwilliams
 /LICENSE                 @beauwilliams
