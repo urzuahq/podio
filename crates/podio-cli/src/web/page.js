@@ -45,22 +45,25 @@
     if (!me.session) return signIn();
     return whoami();
   }
-  async function signIn() {
-    const o = await post("/auth/login/options", {});
-    if (!o.ok) return say(o.out.error);
-    const pk = o.out.options.publicKey;
+  async function assertion(options) {
+    const pk = options.publicKey;
     pk.challenge = b64uToBuf(pk.challenge);
     for (const c of pk.allowCredentials || []) c.id = b64uToBuf(c.id);
-    let cred;
-    try { cred = await navigator.credentials.get({ publicKey: pk }); } catch (e) { return say(String(e)); }
+    const cred = await navigator.credentials.get({ publicKey: pk });
     const r0 = cred.response;
-    const credential = {
+    return {
       id: cred.id, rawId: bufToB64u(cred.rawId), type: cred.type, extensions: cred.getClientExtensionResults(),
       response: {
         clientDataJSON: bufToB64u(r0.clientDataJSON), authenticatorData: bufToB64u(r0.authenticatorData),
         signature: bufToB64u(r0.signature), userHandle: r0.userHandle ? bufToB64u(r0.userHandle) : null,
       },
     };
+  }
+  async function signIn() {
+    const o = await post("/auth/login/options", {});
+    if (!o.ok) return say(o.out.error);
+    let credential;
+    try { credential = await assertion(o.out.options); } catch (e) { return say(String(e)); }
     const r = await post("/auth/login", { attempt: o.out.attempt, credential });
     if (!r.ok) return say(r.out.error);
     return whoami();
@@ -112,6 +115,17 @@
     } catch (_) { me = null; }
     renderAuth();
   }
+  const STEP_UP = new Set(["/accept", "/approve", "/apply"]);
+  async function stepUp(path, body) {
+    const o = await post("/auth/stepup/options", { path, body });
+    if (!o.ok) return o;
+    try {
+      const credential = await assertion(o.out.options);
+      return { ok: true, stepup: { attempt: o.out.attempt, credential } };
+    } catch (e) {
+      return { ok: false, status: 0, out: { error: String(e) } };
+    }
+  }
   async function act(b) {
     const card = b.closest("article");
     const result = $(".result", card);
@@ -134,7 +148,19 @@
     }
     for (const x of card.querySelectorAll("button.act")) x.disabled = true;
     result.className = "result"; result.textContent = "Working…";
-    const r = await post(path, body);
+    let r;
+    if (STEP_UP.has(path) || b.dataset.stepup) {
+      result.textContent = "Confirm with your passkey…";
+      const su = await stepUp(path, body);
+      if (su.ok) {
+        result.textContent = "Working…";
+        r = await post(path, { ...body, stepup: su.stepup });
+      } else {
+        r = su;
+      }
+    } else {
+      r = await post(path, body);
+    }
     if (r.status === 401) await whoami();
     result.className = "result " + (r.ok ? "ok" : "bad");
     result.textContent = r.ok ? (r.out.message || "Done.") : (r.out.error || "Failed.");
