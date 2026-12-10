@@ -5,11 +5,11 @@ use super::common::{is_set, text};
 
 const OBSERVE_TARGET: usize = 20;
 
-pub fn settled(d: &Value) -> bool {
+pub(super) fn settled(d: &Value) -> bool {
     is_set(d.get("answered_at")) || is_set(d.get("closed_at"))
 }
 
-pub fn todo_open(t: &Value) -> bool {
+pub(super) fn todo_open(t: &Value) -> bool {
     !(is_set(t.get("done_at")) || is_set(t.get("skipped_at")))
 }
 
@@ -38,14 +38,14 @@ fn has_card(st: &State, url: &Value) -> bool {
         .any(|t| for_user(t) && t.get("merge").and_then(|m| m.get("url")) == Some(url))
 }
 
-pub fn uncovered_prs(st: &State) -> Vec<&Value> {
+pub(super) fn uncovered_prs(st: &State) -> Vec<&Value> {
     st.list(Collection::Prs)
         .iter()
         .filter(|p| pr_open(p) && !p.get("url").is_some_and(|u| has_card(st, u)))
         .collect()
 }
 
-pub fn observe_report(st: &State, repo: &str) -> Value {
+pub(super) fn observe_report(st: &State, repo: &str) -> Value {
     let judged: Vec<&Value> = st
         .list(Collection::Prs)
         .iter()
@@ -73,14 +73,14 @@ pub fn observe_report(st: &State, repo: &str) -> Value {
     })
 }
 
-pub fn undelivered(st: &State) -> Vec<&Value> {
+pub(super) fn undelivered(st: &State) -> Vec<&Value> {
     st.list(Collection::Messages)
         .iter()
         .filter(|m| m.get("delivered") == Some(&Value::Bool(false)))
         .collect()
 }
 
-pub fn owed(st: &State) -> Vec<&Value> {
+pub(super) fn owed(st: &State) -> Vec<&Value> {
     st.list(Collection::Messages)
         .iter()
         .filter(|m| {

@@ -11,7 +11,7 @@ use super::Result;
 
 const TIMEOUT: Duration = Duration::from_secs(60);
 
-pub struct Outcome {
+pub(super) struct Outcome {
     pub delivered: bool,
     pub route: &'static str,
     pub error: Option<String>,
@@ -90,7 +90,7 @@ fn tail(s: &str, n: usize) -> String {
 }
 
 /// How a message will reach a thread, settled before anything is sent.
-pub struct Plan {
+pub(super) struct Plan {
     how: &'static str,
     host: String,
     id: String,
@@ -105,7 +105,7 @@ fn is_thread_id(s: &str) -> bool {
 }
 
 /// The route to a thread, refusing what would not be sent safely.
-pub fn plan(thread: &Value) -> Result<Plan> {
+pub(super) fn plan(thread: &Value) -> Result<Plan> {
     plan_with(thread, local_env(), hosts)
 }
 
@@ -168,7 +168,7 @@ fn reader(mut pipe: impl std::io::Read + Send + 'static) -> mpsc::Receiver<Strin
 }
 
 /// Sends text to a thread: delivered or not, the route taken, and why not.
-pub fn deliver(plan: &Plan, text: &str) -> Result<Outcome> {
+pub(super) fn deliver(plan: &Plan, text: &str) -> Result<Outcome> {
     deliver_within(plan, text, TIMEOUT)
 }
 
@@ -254,7 +254,7 @@ fn run(mut cmd: Command, route: &'static str, text: &str, limit: Duration) -> Re
     })
 }
 
-pub fn hint(thread: &Value, id: &Value) -> String {
+pub(super) fn hint(thread: &Value, id: &Value) -> String {
     let id = display(Some(id));
     format!(
         "Not delivered. Send it with t3_thread_send (environmentId {}, threadId {}), then run `podio delivered {id}`; or `podio resend {id}` once the machine is reachable.",
@@ -268,6 +268,7 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
+    #[expect(clippy::unwrap_used, reason = "test helper: a panic is the assertion")]
     fn script(name: &str, body: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("podio-deliver-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

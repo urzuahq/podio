@@ -103,8 +103,8 @@ pub(crate) fn check_event(actor: &Actor, kind: &str, key: Option<&str>) -> Resul
 pub(crate) fn check(
     actor: &Actor,
     before: &State,
-    metas: &[MetaChange],
-    records: &[RecordChange],
+    metas: &[MetaChange<'_>],
+    records: &[RecordChange<'_>],
 ) -> Result<(), Error> {
     if !matches!(actor, Actor::Central | Actor::Kit(_)) {
         if let Some(m) = metas.iter().find(|m| m.key == "seq") {
@@ -133,8 +133,8 @@ fn user(
     actor: &Actor,
     login: &str,
     before: &State,
-    metas: &[MetaChange],
-    records: &[RecordChange],
+    metas: &[MetaChange<'_>],
+    records: &[RecordChange<'_>],
 ) -> Result<(), Error> {
     let answerer = before
         .meta
@@ -166,8 +166,8 @@ fn domain(
     actor: &Actor,
     dom: &str,
     before: &State,
-    metas: &[MetaChange],
-    records: &[RecordChange],
+    metas: &[MetaChange<'_>],
+    records: &[RecordChange<'_>],
 ) -> Result<(), Error> {
     for m in metas {
         if !DOMAIN_META.contains(&m.key) {
@@ -224,7 +224,7 @@ fn domain(
     Ok(())
 }
 
-fn pr(dom: &str, before: &State, r: &RecordChange) -> bool {
+fn pr(dom: &str, before: &State, r: &RecordChange<'_>) -> bool {
     let owner = |d: Option<&Value>| {
         d.and_then(|d| d.get("domain"))
             .and_then(Value::as_str)
@@ -259,7 +259,7 @@ fn pr(dom: &str, before: &State, r: &RecordChange) -> bool {
     }
 }
 
-fn thread_fields_only(r: &RecordChange) -> bool {
+fn thread_fields_only(r: &RecordChange<'_>) -> bool {
     let (Some(b), Some(a)) = (
         r.before.and_then(Value::as_object),
         r.after.and_then(Value::as_object),
@@ -280,7 +280,7 @@ fn same(b: Option<&Value>, a: Option<&Value>, field: &str) -> bool {
     b.and_then(|d| d.get(field)) == a.and_then(|d| d.get(field))
 }
 
-fn what(r: &RecordChange) -> String {
+fn what(r: &RecordChange<'_>) -> String {
     let verb = match (r.before, r.after) {
         (None, _) => "add",
         (_, None) => "remove",

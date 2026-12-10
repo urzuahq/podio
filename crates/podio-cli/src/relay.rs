@@ -75,7 +75,7 @@ fn old_name(suffix: &str) -> String {
 }
 
 #[derive(clap::Subcommand)]
-pub enum Cmd {
+pub(crate) enum Cmd {
     /// On central's machine: carry a far machine's domain commands over ssh; `relay install <host>` makes it a user service.
     Relay {
         /// The ssh host to serve, or `install`.
@@ -106,7 +106,7 @@ pub enum Cmd {
     },
 }
 
-pub fn run(cmd: Cmd, ctx: &Ctx) -> ExitCode {
+pub(crate) fn run(cmd: Cmd, ctx: &Ctx) -> ExitCode {
     let result = match cmd {
         Cmd::Relay {
             host,
@@ -134,7 +134,7 @@ pub fn run(cmd: Cmd, ctx: &Ctx) -> ExitCode {
 }
 
 /// Who a connection's commands run as, and in which scope. Fixed when the relay starts; a request can't change it.
-pub struct Config {
+pub(crate) struct Config {
     scope: String,
     actors: Vec<String>,
     any_task: bool,
@@ -267,7 +267,7 @@ fn check(req: &Value, config: &Config) -> Result<Approved, String> {
         }
         Some(_) => {}
     }
-    let first = argv.first().map(String::as_str).unwrap_or("");
+    let first = argv.first().map_or("", String::as_str);
     if actor.starts_with("task/") && !TASK_COMMANDS.contains(&first) {
         return Err(format!(
             "{actor} may run only podio proof and podio receipt-add over the relay"
@@ -356,7 +356,7 @@ fn option_values<'a>(argv: &'a [String], option: &str) -> Vec<Result<&'a [String
 
 /// Per-argument rules: no identity options, no paths on central's machine, files only as stdin.
 fn check_arguments(argv: &[String]) -> Result<(), String> {
-    let first = argv.first().map(String::as_str).unwrap_or("");
+    let first = argv.first().map_or("", String::as_str);
     for a in argv {
         if overrides_context(a) {
             return Err("--as, --scope and --from aren't carried; the relay sets the actor and scope itself, and you send as yourself".into());
@@ -426,7 +426,7 @@ fn overrides_context(arg: &str) -> bool {
 }
 
 fn timeout_for(argv: &[String]) -> Duration {
-    let first = argv.first().map(String::as_str).unwrap_or("");
+    let first = argv.first().map_or("", String::as_str);
     let extra = LONG_COMMANDS
         .iter()
         .find(|(c, _)| *c == first)
@@ -823,7 +823,7 @@ fn unit(
     Ok((name, text))
 }
 
-/// systemd splits ExecStart on spaces and expands `%` and `$`; quote so each word stays one argument, literally.
+/// systemd splits `ExecStart` on spaces and expands `%` and `$`; quote so each word stays one argument, literally.
 fn systemd_quote(w: &str) -> String {
     let escaped = w
         .replace('\\', "\\\\")
@@ -920,7 +920,7 @@ const STATE_COMMANDS: &[&str] = &[
 /// On a machine without the scope's store, a state command goes through the relay, as the
 /// running engine does: `PODIO_VIA=relay` forces it, `local` never routes, otherwise it routes
 /// when a spool exists and the store doesn't. Returns the exit code when it routed.
-pub fn route() -> Option<ExitCode> {
+pub(crate) fn route() -> Option<ExitCode> {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let (globals, rest) = crate::fallback::split_globals(&args)?;
     let first = rest.first()?.to_str()?;
@@ -1166,7 +1166,7 @@ fn spool_serve(scope: Option<&str>) -> Result<(), String> {
                 .map_err(|e| e.to_string())?;
         }
         match rx.recv_timeout(Duration::from_millis(200)) {
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) | Ok(Ok(None)) => return Ok(()),
             Ok(Err(e)) => return Err(e.to_string()),
             Ok(Ok(Some(line))) => {
@@ -1405,7 +1405,7 @@ mod tests {
             scope: Some("work".into()),
             actor: None,
         };
-        Config::new(&ctx, actors.iter().map(|a| a.to_string()).collect()).unwrap()
+        Config::new(&ctx, actors.iter().map(|a| (*a).to_string()).collect()).unwrap()
     }
 
     fn req(argv: &[&str], actor: Option<&str>) -> Value {
@@ -1703,11 +1703,10 @@ mod tests {
         .unwrap();
         assert_eq!(ok.actor, "domain/web");
         assert!(refused(with(&[(scope.clone(), "other")]), &cfg).contains("scope"));
-        assert!(refused(
-            with(&[(p("PODIO_SCOPE"), "work"), (scope.clone(), "other")]),
-            &cfg
-        )
-        .contains("two scopes"));
+        assert!(
+            refused(with(&[(p("PODIO_SCOPE"), "work"), (scope, "other")]), &cfg)
+                .contains("two scopes")
+        );
         assert!(refused(
             with(&[(p("PODIO_SCOPE"), "work"), (actor.clone(), "central")]),
             &cfg
@@ -1782,7 +1781,7 @@ mod tests {
         let f = dir.join("g.json");
         fs::write(&f, "{}").unwrap();
         let path = f.to_str().unwrap().to_string();
-        let argv = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let argv = |v: &[&str]| v.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
         let (a, text) = carry(argv(&["receipt-add", &path])).unwrap();
         assert_eq!(
             (a, text.as_deref()),
@@ -1841,7 +1840,7 @@ mod tests {
                 .output()
                 .unwrap()
                 .status
-                .success())
+                .success());
         };
         git(&["init", "-q"]);
         git(&["remote", "add", "origin", "git@github.com:acme/widgets.git"]);

@@ -20,7 +20,7 @@ const KINDS: [&str; 6] = [
 const QUIET_KINDS: [&str; 3] = ["fyi", "report", "ack"];
 
 #[derive(clap::Args)]
-pub struct Args {
+pub(crate) struct Args {
     /// The roster thread to message.
     to: String,
     /// The text, or - for stdin.
@@ -29,7 +29,7 @@ pub struct Args {
     kind: String,
     #[arg(long = "ref")]
     reference: Option<String>,
-    /// Who it is from; default $PODIO_ACTOR, else central.
+    /// Who it is from; default $`PODIO_ACTOR`, else central.
     #[arg(long = "from")]
     sender: Option<String>,
     #[arg(long)]
@@ -43,7 +43,7 @@ pub struct Args {
 }
 
 #[derive(clap::Args)]
-pub struct Id {
+pub(crate) struct Id {
     pub id: String,
 }
 
@@ -63,7 +63,7 @@ fn is_break(c: char) -> bool {
 }
 
 /// Python `str.strip()`.
-pub fn strip(s: &str) -> &str {
+pub(super) fn strip(s: &str) -> &str {
     s.trim_matches(|c: char| c.is_whitespace() || ('\x1c'..='\x1f').contains(&c))
 }
 
@@ -138,7 +138,7 @@ enum Decided {
     Deliver(Pending),
 }
 
-pub fn run(ctx: &Ctx, who: &Actor, a: Args) -> Result<ExitCode> {
+pub(super) fn run(ctx: &Ctx, who: &Actor, a: Args) -> Result<ExitCode> {
     if !KINDS.contains(&a.kind.as_str()) {
         return Err(
             "kind: one of ('report', 'request', 'decision-needed', 'fyi', 'ack', 'reply')".into(),
@@ -151,7 +151,7 @@ pub fn run(ctx: &Ctx, who: &Actor, a: Args) -> Result<ExitCode> {
             .map_err(|e| e.to_string())?;
         s
     } else {
-        a.message.clone()
+        a.message
     };
     if std::env::var_os("PODIO_RELAYED").is_some_and(|v| !v.is_empty())
         && a.sender
@@ -290,7 +290,7 @@ pub fn run(ctx: &Ctx, who: &Actor, a: Args) -> Result<ExitCode> {
     Ok(code)
 }
 
-pub fn replied(ctx: &Ctx, who: &Actor, a: Id) -> Result<()> {
+pub(super) fn replied(ctx: &Ctx, who: &Actor, a: Id) -> Result<()> {
     let v = tx(ctx, who, |st| {
         let m = find_mut(st, Collection::Messages, &a.id, "message")?;
         set(m, "replied_at", podio_state::now().into());
@@ -300,7 +300,7 @@ pub fn replied(ctx: &Ctx, who: &Actor, a: Id) -> Result<()> {
     Ok(())
 }
 
-pub fn delivered(ctx: &Ctx, who: &Actor, a: Id) -> Result<()> {
+pub(super) fn delivered(ctx: &Ctx, who: &Actor, a: Id) -> Result<()> {
     let v = tx(ctx, who, |st| {
         let m = find_mut(st, Collection::Messages, &a.id, "message")?;
         set(m, "delivered", true.into());
@@ -314,7 +314,7 @@ pub fn delivered(ctx: &Ctx, who: &Actor, a: Id) -> Result<()> {
     Ok(())
 }
 
-pub fn resend(ctx: &Ctx, who: &Actor, a: Id) -> Result<ExitCode> {
+pub(super) fn resend(ctx: &Ctx, who: &Actor, a: Id) -> Result<ExitCode> {
     let decide = |st: &mut State| -> Result<(Value, Value, Plan)> {
         let m = find_mut(st, Collection::Messages, &a.id, "message")?.clone();
         let flag = m.get("delivered").cloned().unwrap_or(Value::Bool(true));

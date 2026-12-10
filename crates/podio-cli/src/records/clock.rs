@@ -1,12 +1,12 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Seconds since the epoch. A time without an offset is read as UTC.
-pub fn parse(s: &str) -> Option<i64> {
+pub(super) fn parse(s: &str) -> Option<i64> {
     parse_in(s, false)
 }
 
 /// Like `parse`, but a time without an offset is read in the local zone.
-pub fn parse_local(s: &str) -> Option<i64> {
+pub(super) fn parse_local(s: &str) -> Option<i64> {
     parse_in(s, true)
 }
 
@@ -105,7 +105,7 @@ mod zone {
     }
 
     /// The instant whose local wall clock reads `civil` (seconds counted as if the wall clock were UTC).
-    pub fn epoch_of(civil: i64) -> i64 {
+    pub(super) fn epoch_of(civil: i64) -> i64 {
         let (y, m, d) = super::civil_from_days(civil.div_euclid(86_400));
         let rem = civil.rem_euclid(86_400);
         let mut tm = blank();
@@ -116,10 +116,9 @@ mod zone {
         tm.mon = (m - 1) as c_int;
         tm.year = (y - 1900) as c_int;
         // SAFETY: `tm` is a fully initialised `struct tm` of the platform's layout.
-        let t = unsafe {
-            tzset();
-            mktime(&mut tm)
-        };
+        unsafe { tzset() };
+        // SAFETY: as above.
+        let t = unsafe { mktime(&mut tm) };
         if t == -1 {
             civil
         } else {
@@ -128,13 +127,12 @@ mod zone {
     }
 
     /// Seconds east of UTC in the local zone at instant `t`.
-    pub fn offset_at(t: i64) -> i64 {
+    pub(super) fn offset_at(t: i64) -> i64 {
         let mut tm = blank();
         // SAFETY: both pointers refer to live values of the right types.
-        unsafe {
-            tzset();
-            localtime_r(&t, &mut tm);
-        }
+        unsafe { tzset() };
+        // SAFETY: as above.
+        unsafe { localtime_r(&t, &mut tm) };
         tm.gmtoff
     }
 }
@@ -188,7 +186,7 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
 }
 
 /// `YYYY-MM-DDTHH:MM:SS+00:00`.
-pub fn iso(secs: i64) -> String {
+pub(super) fn iso(secs: i64) -> String {
     let (y, m, d) = civil_from_days(secs.div_euclid(86_400));
     let rem = secs.rem_euclid(86_400);
     format!(
@@ -200,7 +198,7 @@ pub fn iso(secs: i64) -> String {
 }
 
 /// `YYYY-MM-DDTHH:MM:SS+HH:MM` in the local zone.
-pub fn iso_local(secs: i64) -> String {
+pub(super) fn iso_local(secs: i64) -> String {
     let off = zone::offset_at(secs);
     let wall = iso(secs + off);
     let sign = if off < 0 { '-' } else { '+' };
@@ -213,14 +211,14 @@ pub fn iso_local(secs: i64) -> String {
     )
 }
 
-pub fn now_secs() -> i64 {
+pub(super) fn now_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64)
 }
 
 /// Midnight starting this week (Monday) or month, for a spend period.
-pub fn period_start(period: &str, now: i64) -> i64 {
+pub(super) fn period_start(period: &str, now: i64) -> i64 {
     let day = now.div_euclid(86_400);
     if period == "month" {
         let (y, m, _) = civil_from_days(day);

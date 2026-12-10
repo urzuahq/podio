@@ -1,4 +1,4 @@
-//! podio's state store (state v1, `spec/state.md`): one SQLite file per scope holding meta,
+//! podio's state store (state v1, `spec/state.md`): one `SQLite` file per scope holding meta,
 //! records and the event log, shared with the running engine.
 
 mod actor;

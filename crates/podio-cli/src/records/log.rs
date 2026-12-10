@@ -5,7 +5,7 @@ use super::common::{die, dumps, out, Res};
 use crate::scope::Ctx;
 
 #[derive(clap::Args)]
-pub struct Args {
+pub(crate) struct Args {
     /// An event id (events after it) or an RFC 3339 time (events at or after it).
     #[arg(long)]
     since: Option<String>,
@@ -25,7 +25,7 @@ pub struct Args {
     json: bool,
 }
 
-pub fn run(a: Args, ctx: &Ctx) -> Res {
+pub(super) fn run(a: Args, ctx: &Ctx) -> Res {
     let store = super::read(ctx)?;
     let nz = |o: &Option<String>| o.clone().filter(|s| !s.is_empty());
     let (since, kind, actor, domain) = (nz(&a.since), nz(&a.kind), nz(&a.actor), nz(&a.domain));
@@ -94,7 +94,7 @@ pub fn run(a: Args, ctx: &Ctx) -> Res {
     Ok(())
 }
 
-/// SQLite `LIKE`: `%` any run, `_` any one character, ASCII letters without case.
+/// `SQLite` `LIKE`: `%` any run, `_` any one character, ASCII letters without case.
 fn like(pattern: &str, text: &str) -> bool {
     fn go(p: &[char], t: &[char]) -> bool {
         match p.split_first() {
