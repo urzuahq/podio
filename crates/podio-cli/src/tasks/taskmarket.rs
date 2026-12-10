@@ -349,6 +349,43 @@ fn winner(task: &Value, subs: &[Value]) -> Option<String> {
         .and_then(|s| s["id"].as_str().map(str::to_string))
 }
 
+/// Task Market's review step is the task's evaluator: its verdict, and the submission the award
+/// chose. None until the evaluator has given a verdict.
+fn review_of(task: &Value, won: Option<&str>) -> Value {
+    let reviewer = task["evaluator"]
+        .as_str()
+        .filter(|e| !e.is_empty() && !e.trim_start_matches("0x").bytes().all(|b| b == b'0'));
+    match (reviewer, task["verdictType"].as_str()) {
+        (Some(reviewer), Some(verdict)) => json!({
+            "reviewer": reviewer,
+            "verdict": verdict.to_ascii_lowercase(),
+            "submission": won,
+        }),
+        _ => Value::Null,
+    }
+}
+
+/// The reviewer's record from `agents get`: completed tasks, and its 0-100 mean rating as stars
+/// out of 5, null while unrated.
+fn trust_of(tm: &TaskMarket, reviewer: &str, limit: Duration) -> Reply {
+    let stats = cli(tm, &["agents", "get", reviewer], None, limit)?;
+    let rated = stats["ratedTasks"].as_u64().unwrap_or(0);
+    let rating = stats["averageRating"]
+        .as_f64()
+        .filter(|_| rated > 0)
+        .map(|mean| (mean / 20.0).clamp(0.0, crate::settings::RATING_MAX));
+    Ok(json!({
+        "completed_jobs": stats["completedTasks"].as_u64().unwrap_or(0),
+        "rating": rating,
+        "source": "taskmarket agents get",
+        "market": {
+            "completedTasks": stats["completedTasks"],
+            "ratedTasks": stats["ratedTasks"],
+            "averageRating": stats["averageRating"],
+        },
+    }))
+}
+
 fn collect(tm: &TaskMarket, handle: &str, limit: Duration) -> Reply {
     let task = cli(tm, &["task", "get", handle], None, limit)?;
     let state = state_of(&task)?;
@@ -387,6 +424,11 @@ fn collect(tm: &TaskMarket, handle: &str, limit: Duration) -> Reply {
             Value::Object(o)
         })
         .collect();
+    let review = review_of(&task, won.as_deref());
+    let reviewer_trust = match review["reviewer"].as_str() {
+        Some(reviewer) => trust_of(tm, reviewer, limit)?,
+        None => Value::Null,
+    };
     let win = &task["winningSubmission"];
     let payout = if win.is_null() {
         Value::Null
@@ -397,9 +439,9 @@ fn collect(tm: &TaskMarket, handle: &str, limit: Duration) -> Reply {
         "state": state,
         "deliverable": deliverable,
         "submissions": submissions,
-        "review": null,
+        "review": review,
         "payout": payout,
-        "reviewer_trust": null,
+        "reviewer_trust": reviewer_trust,
         "market": market(&task),
     }))
 }
@@ -509,6 +551,28 @@ mod tests {
         assert_eq!(s("expired", 0), "expired");
         assert_eq!(s("cancelled", 0), "cancelled");
         assert!(state_of(&json!({"status": "weird"})).is_err());
+    }
+
+    #[test]
+    fn the_review_is_the_evaluators_verdict_on_the_awarded_submission() {
+        let t = json!({"evaluator": "0xEv", "verdictType": "APPROVE"});
+        assert_eq!(
+            review_of(&t, Some("s1")),
+            json!({"reviewer": "0xEv", "verdict": "approve", "submission": "s1"})
+        );
+        assert_eq!(
+            review_of(&json!({"evaluator": "0xEv", "verdictType": null}), None),
+            Value::Null
+        );
+        assert_eq!(
+            review_of(&json!({"evaluator": null, "verdictType": "APPROVE"}), None),
+            Value::Null
+        );
+        let zero = format!("0x{}", "0".repeat(40));
+        assert_eq!(
+            review_of(&json!({"evaluator": zero, "verdictType": "APPROVE"}), None),
+            Value::Null
+        );
     }
 
     #[test]

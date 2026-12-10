@@ -49,7 +49,14 @@ Every number the engine uses is a key with a default. A key is read from **repo 
 | `strategies.<name>.kind` | `enum` | `unset` | `scope` | how a strategy runs a task; subagent and outsourced are built in under their own names |
 | `strategies.<name>.provider` | `enum` | `taskmarket` | `scope` | the adapter an outsourced strategy posts tasks through |
 | `strategies.<name>.command` | `list` | `unset` | `scope` | the adapter program and its arguments, for provider command or kind command |
-| `strategies.<name>.trust` | `enum` | `unset` | `scope` | the trust rule a kind command strategy settles by |
+| `strategies.<name>.trust.rule` | `enum` | `unset` | `scope` | the trust rule a kind command strategy settles by |
+| `strategies.<name>.trust.floor.min_completed_jobs` | `integer` | `5` | `scope` | the fewest completed jobs a reviewer needs for review-rule work to count |
+| `strategies.<name>.trust.floor.min_rating` | `rating` | `3` | `scope` | the lowest rating, out of 5, a reviewer needs for review-rule work to count |
+| `strategies.<name>.trust.classes.<class>.reviewer` | `enum` | `any` | `scope` | who may review a task of this class: any reviewer above the floor, a named one, or a panel |
+| `strategies.<name>.trust.classes.<class>.reviewers` | `list` | `unset` | `scope` | the reviewers a named or panel class allows, as the provider names them |
+| `strategies.<name>.trust.classes.<class>.quorum` | `integer` | `unset` | `scope` | how many of a panel class's reviewers must agree; unset is all of them |
+| `strategies.<name>.trust.classes.<class>.floor.min_completed_jobs` | `integer` | `unset` | `scope` | this class's completed-jobs floor; unset uses the strategy's |
+| `strategies.<name>.trust.classes.<class>.floor.min_rating` | `rating` | `unset` | `scope` | this class's rating floor, out of 5; unset uses the strategy's |
 | `strategies.<name>.network` | `text` | `base-sepolia` | `scope` | the Task Market network the taskmarket provider posts to |
 | `strategies.<name>.cli` | `list` | `["taskmarket"]` | `scope` | the Task Market CLI and any leading arguments, e.g. node,/path/to/dist/index.js |
 | `strategies.<name>.duration` | `duration` | `72h` | `scope` | how long a posted task stays open when the task names no deadline |
@@ -80,8 +87,9 @@ Every number the engine uses is a key with a default. A key is read from **repo 
 - `map`: `name=value` pairs on the command line, an object in storage. `github_logins` and `pr_owners` may be empty; an empty `pr_owners` clears it.
 - `text`: a non-empty string. `unset` in the default column means the key does nothing until set.
 - `amount`: a decimal string such as `5` or `2.50`.
+- `rating`: a number from 0 to 5, such as `3` or `4.5`.
 
-`domains.<name>.prs` stands for one key per domain, `strategies.<name>.*` for one set per strategy ([task.md](task.md#strategies)), and `gates.<name>.*` for one set per gate a repo declares under `gates:` ([repo-config.md](repo-config.md#gates)). A gate's `timeout` takes only `s`, `m` or `h` (`90s`, `30m`, `2h`), as the running engine reads it.
+`domains.<name>.prs` stands for one key per domain, `strategies.<name>.*` for one set per strategy ([task.md](task.md#strategies)) and `strategies.<name>.trust.classes.<class>.*` for one set per risk class under it ([trust floors](task.md#trust-floors)), and `gates.<name>.*` for one set per gate a repo declares under `gates:` ([repo-config.md](repo-config.md#gates)). A gate's `timeout` takes only `s`, `m` or `h` (`90s`, `30m`, `2h`), as the running engine reads it.
 
 ## Writes
 
@@ -90,6 +98,8 @@ By default the tool guard records a write its thread's profile would refuse (`gu
 ## Names
 
 The scope settings the running engine kept at the top of the store's meta (`title` to `release` in the table) keep those names and that place, so the page and the store's ownership checks read them where they always did.
+
+`strategies.<name>.trust.rule` was `strategies.<name>.trust`: the floors nest under `trust` (RFC-6 section 4), so the rule moved beside them. A rule stored under the old name is read as the new one, and moves there when a key under `trust` is set.
 
 `audit.level` was `audit.strategy` (RFC-6). The old name is read as an alias wherever the new one is absent, and the repo config schema accepts both; setting both to different values is an error.
 

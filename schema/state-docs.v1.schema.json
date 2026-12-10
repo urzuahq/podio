@@ -432,6 +432,16 @@
       "additionalProperties": false
     },
 
+    "reviewFloor": {
+      "type": "object",
+      "required": ["min_completed_jobs", "min_rating"],
+      "properties": {
+        "min_completed_jobs": {"type": "integer", "minimum": 0},
+        "min_rating": {"type": "number", "minimum": 0, "maximum": 5}
+      },
+      "additionalProperties": false
+    },
+
     "task": {
       "type": "object",
       "required": ["id", "attempt", "executor", "state", "domain", "dispatched_at"],
@@ -461,6 +471,59 @@
         "override": {"type": "boolean"},
         "content_id": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
         "market": {"type": "object"},
+        "class": {"type": "string", "minLength": 1},
+        "review_policy": {
+          "anyOf": [
+            {"type": "null"},
+            {
+              "type": "object",
+              "required": ["class", "reviewer", "floor"],
+              "properties": {
+                "class": {"type": "string", "minLength": 1},
+                "reviewer": {"enum": ["any", "named", "panel"]},
+                "reviewers": {"type": "array", "items": {"type": "string", "minLength": 1}},
+                "quorum": {"type": ["integer", "null"], "minimum": 1},
+                "floor": {"$ref": "#/$defs/reviewFloor"}
+              },
+              "additionalProperties": false
+            }
+          ]
+        },
+        "review": {
+          "anyOf": [
+            {"type": "null"},
+            {
+              "type": "object",
+              "required": ["handle", "reviewer", "verdict", "submission"],
+              "properties": {
+                "handle": {"type": "string", "minLength": 1},
+                "reviewer": {"type": "string", "minLength": 1},
+                "verdict": {"enum": ["approve", "reject", "partial"]},
+                "submission": {"type": ["string", "null"], "minLength": 1}
+              },
+              "additionalProperties": false
+            }
+          ]
+        },
+        "reviewer_trust": {
+          "anyOf": [
+            {"type": "null"},
+            {
+              "type": "object",
+              "required": ["reviewer", "completed_jobs", "rating", "source", "read_at"],
+              "properties": {
+                "reviewer": {"type": "string", "minLength": 1},
+                "completed_jobs": {"type": "integer", "minimum": 0},
+                "rating": {"type": ["number", "null"], "minimum": 0, "maximum": 5},
+                "source": {"type": "string", "minLength": 1},
+                "read_at": {"type": "string", "minLength": 1}
+              },
+              "additionalProperties": false
+            }
+          ]
+        },
+        "settlement": {"type": "string", "pattern": "^r_[0-9a-f]{64}$"},
+        "reason_code": {"type": ["string", "null"], "minLength": 1},
         "candidates": {
           "type": "array",
           "items": {

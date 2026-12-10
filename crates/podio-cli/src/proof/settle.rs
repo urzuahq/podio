@@ -5,16 +5,18 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use podio_contracts::Settlement;
-use podio_receipts::PullHead;
+use podio_receipts::{Check, PullHead, Rule, Status};
+use podio_state::{Actor, Collection};
 use serde_json::{json, Map, Value};
 
 use super::audit::audit_due;
 use super::{
-    actor, die, events_of, log_event, open, out, pr_class, read_input, scope_of, verify, Fail, Pr,
-    ID, PR_URL, R, SHA,
+    actor, die, die_with, events_of, log_event, open, out, pr_class, read_input, scope_of, verify,
+    Fail, Pr, ID, PR_URL, R, SHA,
 };
 use crate::records::common::{is_set, py_str};
 use crate::scope::Ctx;
+use crate::tasks::review;
 
 const OUTCOMES: [&str; 3] = ["done", "partial", "blocked"];
 const NEEDS: [&str; 5] = ["access", "decision", "other_domain", "information", "other"];
@@ -146,6 +148,11 @@ pub(super) fn run(ctx: &Ctx, file: &str, outside: bool) -> R<u8> {
     }
     let raw = read_input(file).map_err(|e| Fail(format!("settle: {e}"), 1))?;
     let s = parse(&raw)?;
+    if s.get("review").is_some() {
+        return die(
+            "settle: a settlement citing a review settles at its head: podio settle FILE --pr OWNER/REPO@<head>",
+        );
+    }
     let problems = settlement_problems(&s);
     if !problems.is_empty() {
         return die(format!(
@@ -155,6 +162,17 @@ pub(super) fn run(ctx: &Ctx, file: &str, outside: bool) -> R<u8> {
     }
     let store = open(ctx)?;
     let task = s["task"].clone();
+    let by_review = store
+        .read()
+        .map_err(super::state_error)?
+        .get(Collection::Tasks, &py_str(Some(&task)))
+        .is_some_and(|r| r["rule"] == "review");
+    if by_review {
+        return die(format!(
+            "settle: task {} settles by review, at its head: podio settle FILE --pr OWNER/REPO@<head>",
+            py_str(Some(&task))
+        ));
+    }
     let outcome = s["outcome"].as_str().unwrap_or_default().to_string();
     let mut res = Map::new();
     res.insert("task".into(), task.clone());
@@ -233,7 +251,7 @@ pub(super) fn run_at_head(
     receipt_files: &[PathBuf],
     full: bool,
 ) -> R<u8> {
-    scope_of(ctx)?;
+    let scope = scope_of(ctx)?;
     let actor = actor(ctx, false)?;
     if std::env::var_os("PODIO_RELAYED").is_some_and(|v| !v.is_empty()) {
         return die("over the relay settle reads only stdin, without --pr");
@@ -259,7 +277,38 @@ pub(super) fn run_at_head(
         let rec = events_of(&store, "proof.receipt", Some(id)).ok()?.pop()?;
         Some(rec["receipt"].to_string())
     };
-    let settled = podio_receipts::settle(&s, recorded, pr, checkout)
+    let state = store.read().map_err(super::state_error)?;
+    let row = state.get(Collection::Tasks, &s.task).cloned();
+    let by_review = s.review.is_some() || row.as_ref().is_some_and(|r| r["rule"] == "review");
+    let rule = if by_review {
+        if let (Actor::Domain(me), Some(r)) = (&actor, &row) {
+            let owner = r["domain"].as_str().unwrap_or_default();
+            if owner != me {
+                return die_with(
+                    format!(
+                        "settle: task {} is {owner}'s; {actor} settles only its own tasks",
+                        s.task
+                    ),
+                    2,
+                );
+            }
+        }
+        Rule::Review(match &row {
+            Some(r) => review::settle_checks(r, s.review.as_ref(), &pr.repo, &pr.head, &state.meta),
+            None => vec![Check {
+                step: "review".into(),
+                problems: vec![format!(
+                    "no task {} in scope {scope}'s task table, where `podio task collect` records the review",
+                    s.task
+                )],
+                evidence: Value::Null,
+                reason_code: None,
+            }],
+        })
+    } else {
+        Rule::Receipts
+    };
+    let settled = podio_receipts::settle_by(&s, recorded, pr, checkout, rule)
         .map_err(|e| Fail(format!("settle: {e}"), 2))?;
     if events_of(&store, "settlement.record", Some(&settled.id))?.is_empty() {
         log_event(
@@ -269,6 +318,29 @@ pub(super) fn run_at_head(
             &settled.id,
             &settled.record,
         )?;
+    }
+    drop(store);
+    let verdict = match settled.status {
+        Status::Verified => Some("verified"),
+        Status::Failed => Some("failed"),
+        Status::Partial | Status::Blocked => None,
+    };
+    if let (true, Some(_), Some(verdict)) = (by_review, &row, verdict) {
+        let code = settled.record["reason_code"].clone();
+        crate::records::write(ctx, |st, _| {
+            if let Some(r) = st
+                .get_mut(Collection::Tasks, &s.task)
+                .and_then(Value::as_object_mut)
+                .filter(|r| r.get("state").and_then(Value::as_str) != Some("cancelled"))
+            {
+                r.insert("state".into(), json!(verdict));
+                r.insert("settlement".into(), json!(settled.id));
+                r.insert("reason_code".into(), code);
+                r.insert("updated".into(), json!(podio_state::now()));
+            }
+            Ok(())
+        })
+        .map_err(super::state_error)?;
     }
     let code = settled.status.exit_code();
     out(&if full {

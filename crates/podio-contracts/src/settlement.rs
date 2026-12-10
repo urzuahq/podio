@@ -51,6 +51,20 @@ pub struct Settlement {
         skip_serializing_if = "Option::is_none"
     )]
     pub needs: Option<Needs>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub review: Option<Review>,
+}
+
+/// The review a `done` settles by under the review rule: who reviewed, and the submission it chose.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Review {
+    pub reviewer: String,
+    pub submission: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -162,6 +176,10 @@ impl Settlement {
         if let Some(needs) = &self.needs {
             check::length("needs.detail", &needs.detail, 1, 2000)?;
         }
+        if let Some(review) = &self.review {
+            check::length("review.reviewer", &review.reviewer, 1, 200)?;
+            check::length("review.submission", &review.submission, 1, 200)?;
+        }
         self.outcome_rules()
     }
 
@@ -176,7 +194,7 @@ impl Settlement {
                 &[
                     ("summary", self.summary.is_some()),
                     ("pr", self.pr.is_some()),
-                    ("receipts", self.receipts.is_some()),
+                    ("receipts", self.receipts.is_some() || self.review.is_some()),
                 ],
                 &[
                     ("left", self.left.is_some()),
@@ -189,7 +207,10 @@ impl Settlement {
                     ("left", self.left.is_some()),
                     ("reason", self.reason.is_some()),
                 ],
-                &[("needs", self.needs.is_some())],
+                &[
+                    ("needs", self.needs.is_some()),
+                    ("review", self.review.is_some()),
+                ],
             ),
             Outcome::Blocked => (
                 &[
@@ -199,14 +220,20 @@ impl Settlement {
                 &[
                     ("receipts", self.receipts.is_some()),
                     ("left", self.left.is_some()),
+                    ("review", self.review.is_some()),
                 ],
             ),
         };
         for (field, present) in required {
             if !present {
+                let unless = if *field == "receipts" {
+                    ", unless the settlement cites a review"
+                } else {
+                    ""
+                };
                 return Err(Error::field(
                     *field,
-                    format!("is required when outcome is {outcome}"),
+                    format!("is required when outcome is {outcome}{unless}"),
                 ));
             }
         }

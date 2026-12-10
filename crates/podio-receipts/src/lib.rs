@@ -8,7 +8,7 @@ pub mod verify;
 mod time;
 
 pub use prove::{prove, sign, Proved};
-pub use settle::{settle, Settled, Status};
+pub use settle::{settle, settle_by, Check, Rule, Settled, Status};
 pub use verify::{verify, PullHead};
 
 #[derive(Debug, thiserror::Error)]
