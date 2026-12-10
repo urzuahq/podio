@@ -1,0 +1,1 @@
+- 2026-12-10: MILE-7 review-gated run on base-sepolia, task MILE7-LIVE-1 (TSK-G2VYV2RX).
