@@ -9,6 +9,7 @@ use serde_json::json;
 
 mod fallback;
 mod messages;
+mod record;
 mod records;
 mod relay;
 mod scope;
@@ -79,6 +80,9 @@ enum TaskCmd {
 }
 
 fn main() -> ExitCode {
+    if let Some(code) = record::wrap(&Cli::command()) {
+        return code;
+    }
     if let Some(code) = relay::route() {
         return code;
     }

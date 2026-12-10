@@ -8,10 +8,7 @@ pub type Globals = Vec<(&'static str, String)>;
 pub fn maybe_exec(known: &clap::Command) -> Option<std::io::Error> {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let (globals, rest) = split_globals(&args)?;
-    let first = rest.first()?.to_str()?;
-    if !unported_form(rest)
-        && (first.starts_with('-') || known.find_subcommand(first).is_some() || first == "help")
-    {
+    if !is_unknown(known, rest)? {
         return None;
     }
     let engine = std::env::var_os("PODIO_FALLBACK").filter(|e| !e.is_empty())?;
@@ -36,6 +33,28 @@ pub fn maybe_exec(known: &clap::Command) -> Option<std::io::Error> {
             Err(e) => Some(e),
         }
     }
+}
+
+fn is_unknown(known: &clap::Command, rest: &[OsString]) -> Option<bool> {
+    let first = rest.first()?.to_str()?;
+    Some(
+        unported_form(rest)
+            || !(first.starts_with('-')
+                || known.find_subcommand(first).is_some()
+                || first == "help"),
+    )
+}
+
+/// Whether this invocation goes to the fallback engine.
+pub fn handed_off(known: &clap::Command) -> bool {
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let Some((_, rest)) = split_globals(&args) else {
+        return false;
+    };
+    is_unknown(known, rest) == Some(true)
+        && std::env::var_os("PODIO_FALLBACK")
+            .filter(|e| !e.is_empty())
+            .is_some_and(|e| !is_self(Path::new(&e)))
 }
 
 /// Forms this engine doesn't carry out yet, as `(command, subcommand, flag)`; an empty part

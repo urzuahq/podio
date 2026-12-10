@@ -13,7 +13,7 @@ RUSTUP_HOME) plus --env KEY=VALUE, which can't set HOME or any PODIO_ variable; 
 through. --a and --b are each one shell-quoted command line.
 
 Sequence file (JSON): {"steps": [{"argv": ["thread", "set", "x"], "stdin": "optional text"}, ...]}.
-A step's argv is appended to the engine command. Per step: exit code, stdout (parsed when it is JSON),
+A step's argv is appended to the engine command; an optional "actor" runs that step with PODIO_ACTOR set to it. Per step: exit code, stdout (parsed when it is JSON),
 stderr.
 
 Masking, applied to both sides before comparing:
@@ -113,9 +113,10 @@ def run_engine(cmd, steps, home, scope, extra, timeout, db):
     h = str(home)
     out = []
     for step in steps:
+        step_env = {**env, "PODIO_ACTOR": step["actor"]} if step.get("actor") else env
         try:
             p = subprocess.run(cmd + step["argv"], input=step.get("stdin", ""), capture_output=True, text=True,
-                               env=env, cwd=home, timeout=timeout)
+                               env=step_env, cwd=home, timeout=timeout)
             code, so, se = p.returncode, p.stdout, p.stderr
         except subprocess.TimeoutExpired:
             code, so, se = "timeout", "", ""
@@ -151,10 +152,10 @@ def diff_maps(where, a, b):
     return out
 
 
-def compare(steps, ra, rb, sa, sb):
+def compare(steps, ra, rb, sa, sb, fields=("exit", "stdout", "stderr")):
     diffs, report = [], []
     for i, (step, x, y) in enumerate(zip(steps, ra, rb), 1):
-        bad = [f for f in ("exit", "stdout", "stderr") if canon(x[f]) != canon(y[f])]
+        bad = [f for f in fields if canon(x[f]) != canon(y[f])]
         if not bad and x["exit"] in FAILED_RUNS:
             bad = ["exit"]
         for f in bad:
@@ -170,6 +171,8 @@ def load_sequence(path):
     for s in steps:
         if not isinstance(s.get("argv"), list) or not all(isinstance(x, str) for x in s["argv"]):
             raise ValueError("every step needs argv: a list of strings")
+        if not isinstance(s.get("actor", ""), str):
+            raise ValueError("a step's actor is a string")
     return steps
 
 
