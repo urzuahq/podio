@@ -15,7 +15,7 @@ page:
     decider: {docs/rfc: Approvers}   # optional: header field for the clicker's login (default Deciders)
     date: Accepted-on                # optional: header field for the accepted date (default Accepted)
 audit:                               # optional: how many task receipts the domain re-runs (spec/receipt.md#audits)
-  strategy: by-class
+  level: by-class                    # was `strategy`, still read as an alias
   sample: 10
   classes: {routine: trust, standard: sample, guarded: full}
   setup: "pnpm install --frozen-lockfile --prefer-offline"   # optional: runs in the fresh worktree before the command
@@ -57,7 +57,7 @@ When the repo keeps its records with [urzua](https://github.com/urzuahq/urzua), 
 
 How many task receipts the domain re-runs to keep them honest. Each strategy trades the domain's context and machine time against the risk of a bad `done` getting through.
 
-| `strategy` | What gets audited |
+| `level` (was `strategy`) | What gets audited |
 |---|---|
 | `trust` | nothing; receipts and required checks only |
 | `sample` | 1 in `sample` receipts (default 10) |
@@ -80,3 +80,5 @@ Every number the auditor uses is a key here, with its default:
 | `fetch_timeout` | 600 | seconds for a fetch or the worktree checkout |
 | `unshallow_timeout` | 1200 | seconds for unshallowing a shallow clone |
 | `output_tail` | 3000 | characters of output kept with a mismatch or a failed setup |
+
+The full list of keys, with defaults, is in [`config.md`](config.md).

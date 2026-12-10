@@ -111,6 +111,12 @@ pub struct Audit {
         deserialize_with = "present",
         skip_serializing_if = "Option::is_none"
     )]
+    pub level: Option<Strategy>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub sample: Option<u64>,
     #[serde(
         default,
@@ -313,10 +319,16 @@ impl Audit {
                 "must name at least one class",
             ));
         }
-        if self.strategy == Some(Strategy::ByClass) && self.classes.is_none() {
+        if self.strategy.is_some() && self.level.is_some() && self.strategy != self.level {
+            return Err(Error::field(
+                "audit.level",
+                "disagrees with audit.strategy, its old name; set one",
+            ));
+        }
+        if self.strategy.or(self.level) == Some(Strategy::ByClass) && self.classes.is_none() {
             return Err(Error::field(
                 "audit.classes",
-                "is required when strategy is by-class",
+                "is required when the audit level is by-class",
             ));
         }
         if let Some(setup) = &self.setup {
@@ -371,6 +383,22 @@ mod tests {
         for bad in ["", "1a", "-a", "a  b", "a b c", "a_b", "a ", "Accepted\n"] {
             assert!(header_field("f", bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn audit_level_and_its_old_name_must_agree() {
+        let both = |l: &str, s: &str| {
+            RepoConfig::from_yaml(&format!("audit:\n  level: {l}\n  strategy: {s}\n"))
+                .and_then(|c| c.validate())
+        };
+        assert!(
+            both("full", "full").is_ok(),
+            "the same level under both names is fine"
+        );
+        assert!(
+            both("full", "trust").is_err(),
+            "different levels under the two names"
+        );
     }
 
     #[test]

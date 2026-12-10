@@ -334,7 +334,7 @@ fn a_reply_after_expiry_still_records() {
 fn never_keeps_every_message() {
     let root = Root::new();
     seed_stale(&root);
-    let o = root.podio(&["messages", "config", "--expire-after", "never"]);
+    let o = root.podio(&["config", "set", "messages.expire_after", "never"]);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert_eq!(ids(&json_of(&root.podio(&["owed"]))), [1, 3]);
     assert_eq!(ids(&json_of(&root.podio(&["undelivered"]))), [2]);
@@ -350,7 +350,7 @@ fn a_longer_window_keeps_what_a_shorter_one_drops() {
     let root = Root::new();
     seed_stale(&root);
     assert!(root
-        .podio(&["messages", "config", "--expire-after", "30d"])
+        .podio(&["config", "set", "messages.expire_after", "30d"])
         .status
         .success());
     root.store()
@@ -365,18 +365,20 @@ fn a_longer_window_keeps_what_a_shorter_one_drops() {
 #[test]
 fn the_setter_validates_and_is_central_only() {
     let root = Root::new();
-    for bad in ["0h", "24", "h", "1w", "01h", "1000000h", "", "forever"] {
-        let o = root.podio(&["messages", "config", "--expire-after", bad]);
+    for bad in ["0h", "0", "h", "1w", "01h", "", "forever", "1.5h"] {
+        let o = root.podio(&["config", "set", "messages.expire_after", bad]);
         assert_eq!(o.status.code(), Some(1), "{bad:?}");
         assert!(
-            String::from_utf8_lossy(&o.stderr).contains("--expire-after"),
+            String::from_utf8_lossy(&o.stderr).contains("messages.expire_after"),
             "{bad:?}"
         );
     }
-    let o = root.podio(&["messages", "config", "--expire-after", "90m"]);
-    assert_eq!(stdout(&o), "{\"messages\": {\"expire_after\": \"90m\"}}\n");
+    assert!(root
+        .podio(&["config", "set", "messages.expire_after", "90m"])
+        .status
+        .success());
     let o = Command::new(env!("CARGO_BIN_EXE_podio"))
-        .args(["messages", "config", "--expire-after", "never"])
+        .args(["config", "set", "messages.expire_after", "never"])
         .env("PODIO_STATE_ROOT", &root.0)
         .env_remove("PODIO_STATE_FILE")
         .env_remove("PODIO_FALLBACK")
@@ -385,11 +387,40 @@ fn the_setter_validates_and_is_central_only() {
         .output()
         .unwrap();
     assert_eq!(o.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&o.stderr).contains("meta.messages"));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("central"));
     assert_eq!(
         root.store().read().unwrap().meta["messages"]["expire_after"],
         "90m"
     );
+}
+
+#[test]
+fn a_window_in_bare_seconds_is_honoured_and_never_round_trips() {
+    let root = Root::new();
+    seed_stale(&root);
+    let o = root.podio(&["config", "set", "messages.expire_after", "3600"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(
+        root.store().read().unwrap().meta["messages"]["expire_after"],
+        3600
+    );
+    let o = root.podio(&["owed"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(ids(&json_of(&o)), [3], "an old ask is past an hour");
+    assert_eq!(
+        json_of(&root.podio(&["messages", "list"]))["expire_after"],
+        3600
+    );
+    assert!(root
+        .podio(&["config", "set", "messages.expire_after", "never"])
+        .status
+        .success());
+    let got = json_of(&root.podio(&["config", "get", "messages.expire_after"]));
+    assert_eq!(
+        (&got["value"], &got["source"]),
+        (&json!("never"), &json!("scope"))
+    );
+    assert_eq!(ids(&json_of(&root.podio(&["owed"]))), [1, 3]);
 }
 
 #[test]

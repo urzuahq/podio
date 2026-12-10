@@ -139,7 +139,7 @@ fn read(ctx: &Ctx) -> Res<Store> {
     ctx.open_read_only().or_else(die)
 }
 
-fn write<T>(ctx: &Ctx, f: impl FnOnce(&mut State, &Actor) -> Res<T>) -> Res<T> {
+pub(crate) fn write<T>(ctx: &Ctx, f: impl FnOnce(&mut State, &Actor) -> Res<T>) -> Res<T> {
     let actor = actor(ctx)?;
     let mut store = ctx.open().or_else(die)?;
     store.edit(&actor, |st| f(st, &actor))
