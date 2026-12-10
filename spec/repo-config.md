@@ -19,6 +19,9 @@ audit:                               # optional: how many task receipts the doma
   sample: 10
   classes: {routine: trust, standard: sample, guarded: full}
   setup: "pnpm install --frozen-lockfile --prefer-offline"   # optional: runs in the fresh worktree before the command
+  adaptive_after: 5                  # optional: adaptive audits every receipt until this many clean audits in a row
+  trusted_sample: 10                 # optional: then 1 in this many
+  timeout: 3600                      # optional: seconds the setup, and then the command, may each run
 ```
 
 Every key is optional, and a missing `page` key means off. Unknown keys under `page` and `audit` are errors.
@@ -65,3 +68,15 @@ How many task receipts the domain re-runs to keep them honest. Each strategy tra
 Without an `audit` key the default is `by-class` with `{routine: trust, standard: sample, guarded: full}` and `sample: 10`. Outside agents are always audited `adaptive`, at least, whatever the repo sets. `classes` values are any strategy except `by-class`. Each audit records the strategy it ran under.
 
 An audit runs in a fresh worktree, which has no installed dependencies. `setup` is a shell command run at the repo root first; without it, the auditor runs the install the root lockfile implies (`pnpm-lock.yaml`, `bun.lock`, `yarn.lock` or `package-lock.json`). A failed setup compares nothing and counts against no one.
+
+Every number the auditor uses is a key here, with its default:
+
+| Key | Default | What it sets |
+|---|---|---|
+| `adaptive_after` | 5 | adaptive: every receipt is audited until the agent has this many clean audits in a row |
+| `trusted_sample` | 10 | adaptive: then 1 in this many |
+| `timeout` | 3600 | seconds the setup step, and then the command, may each run |
+| `git_timeout` | 60 | seconds for git's plain reads during an audit |
+| `fetch_timeout` | 600 | seconds for a fetch or the worktree checkout |
+| `unshallow_timeout` | 1200 | seconds for unshallowing a shallow clone |
+| `output_tail` | 3000 | characters of output kept with a mismatch or a failed setup |

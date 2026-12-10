@@ -1,0 +1,9 @@
+audit:
+  strategy: adaptive
+  adaptive_after: 3
+  trusted_sample: 20
+  timeout: 900
+  git_timeout: 30
+  fetch_timeout: 300
+  unshallow_timeout: 600
+  output_tail: 2000

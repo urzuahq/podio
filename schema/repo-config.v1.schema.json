@@ -77,6 +77,34 @@
         "setup": {
           "type": "string",
           "minLength": 1
+        },
+        "adaptive_after": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "trusted_sample": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "timeout": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "git_timeout": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "fetch_timeout": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "unshallow_timeout": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "output_tail": {
+          "type": "integer",
+          "minimum": 1
         }
       },
       "additionalProperties": false,

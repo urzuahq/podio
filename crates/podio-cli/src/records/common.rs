@@ -46,12 +46,12 @@ fn write(v: &Value, out: &mut String) {
     }
 }
 
-pub(super) fn out(v: &Value) {
+pub(crate) fn out(v: &Value) {
     println!("{}", dumps(v));
 }
 
 /// A Python `repr` of a string, as the running engine's messages show names.
-pub(super) fn repr(s: &str) -> String {
+pub(crate) fn repr(s: &str) -> String {
     let quote = if s.contains('\'') && !s.contains('"') {
         '"'
     } else {
@@ -79,7 +79,7 @@ pub(super) fn repr(s: &str) -> String {
 }
 
 /// Python's `str()` of a JSON value, which `find` compares ids and names by.
-pub(super) fn py_str(v: Option<&Value>) -> String {
+pub(crate) fn py_str(v: Option<&Value>) -> String {
     match v {
         None | Some(Value::Null) => "None".into(),
         Some(Value::String(s)) => s.clone(),
@@ -179,7 +179,7 @@ pub(super) fn guard_owner(actor: &Actor, item: &Value, what: &str) -> Res {
     }
 }
 
-pub(super) fn is_set(v: Option<&Value>) -> bool {
+pub(crate) fn is_set(v: Option<&Value>) -> bool {
     match v {
         None | Some(Value::Null) => false,
         Some(Value::Bool(b)) => *b,

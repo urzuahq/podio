@@ -6,12 +6,12 @@ use crate::scope::Ctx;
 use common::{die, Res};
 
 mod clock;
-mod common;
+pub(crate) mod common;
 mod decision;
 mod deploy;
 mod derive;
 mod digest;
-mod github;
+pub(crate) mod github;
 mod log;
 mod notes;
 mod policy;
@@ -100,7 +100,7 @@ fn execute(cmd: Cmd, ctx: &Ctx) -> Res {
     }
 }
 
-fn actor(ctx: &Ctx) -> Res<Actor> {
+pub(crate) fn actor(ctx: &Ctx) -> Res<Actor> {
     let named = ctx.actor.as_deref().unwrap_or("central");
     let name_ok = |n: &str| {
         n.chars()

@@ -917,6 +917,15 @@ const STATE_COMMANDS: &[&str] = &[
     "gate",
 ];
 
+/// Whether a state command for `ctx` goes through the relay rather than to a store here.
+pub(crate) fn relays(ctx: &Ctx) -> bool {
+    match std::env::var("PODIO_VIA").unwrap_or_default().as_str() {
+        "local" => false,
+        "relay" => true,
+        _ => spool_root().is_ok_and(|r| r.exists()) && !ctx.store_path().is_ok_and(|p| p.exists()),
+    }
+}
+
 /// Whether `route` takes this invocation: its context, command name and arguments when it does.
 pub(crate) fn routed(args: &[OsString]) -> Option<(Ctx, &str, &[OsString])> {
     let (globals, rest) = crate::fallback::split_globals(args)?;
@@ -941,12 +950,8 @@ pub(crate) fn routed(args: &[OsString]) -> Option<(Ctx, &str, &[OsString])> {
         scope: global("PODIO_SCOPE").or_else(|| from_env("PODIO_SCOPE")),
         actor: global("PODIO_ACTOR").or_else(|| from_env("PODIO_ACTOR")),
     };
-    if via != "relay" {
-        let spool_exists = spool_root().is_ok_and(|r| r.exists());
-        let store_here = ctx.store_path().is_ok_and(|p| p.exists());
-        if !spool_exists || store_here {
-            return None;
-        }
+    if !relays(&ctx) {
+        return None;
     }
     Some((ctx, first, rest))
 }
