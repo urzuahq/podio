@@ -282,6 +282,25 @@ fn a_domain_item_without_progress_past_stale_after_is_a_card_naming_the_domain()
 }
 
 #[test]
+fn a_stale_todo_keeps_done_not_doing_and_a_note() {
+    let e = Env::new();
+    e.edit(|st| {
+        st.list_mut(Collection::Todos)
+            .push(json!({"id": 9, "title": "Create the repo",
+            "since": "2026-12-01T00:00:00+00:00", "domain": "urzua"}));
+    });
+    let page = e.cards(&["--at", "2100-01-01T00:00:00Z"]);
+    let card = page["cards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["subject"] == "todo:9")
+        .unwrap_or_else(|| panic!("{page}"));
+    assert_eq!(card["kind"], "stale", "{page}");
+    assert_eq!(card["actions"], json!(["done", "skip", "note"]), "{page}");
+}
+
+#[test]
 fn merged_within_the_window_is_listed_and_older_is_not() {
     let e = Env::new();
     e.pr(

@@ -8,7 +8,7 @@ use serde_json::Value;
 use crate::scope::Ctx;
 
 mod cost;
-mod deliver;
+pub(crate) mod deliver;
 pub(crate) mod expiry;
 mod inbox;
 pub(crate) mod ledger;

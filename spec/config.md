@@ -12,6 +12,8 @@ Every number the engine uses is a key with a default. A key is read from **repo 
 | `page.person` | `list` | `["rulesets","workflows","secrets","accept"]` | `scope` | which categories make a card for the person |
 | `page.gate_check` | `text` | `records` | `scope` | the check run on a PR head whose output or artifact is the gate's report |
 | `page.gate_artifact` | `text` | `garita-report` | `scope` | the workflow-run artifact that holds the gate's JSON report |
+| `page.session_ttl` | `duration` | `12h` | `scope` | how long a passkey sign-in on the page lasts |
+| `page.github_every` | `duration` | `60s` | `scope` | how often the page server re-reads GitHub for its cards |
 | `messages.expire_after` | `duration` | `24h` | `scope` | when an unanswered message expires |
 | `audit.level` | `enum` | `by-class` | `repo` | the audit level |
 | `audit.classes` | `map` | `{"routine":"trust","standard":"sample","guarded":"full"}` | `repo` | the level for each PR class under by-class |

@@ -1,7 +1,7 @@
 use podio_state::{Actor, Collection, Error, State};
 use serde_json::{json, Map, Value};
 
-pub(super) type Res<T = ()> = Result<T, Error>;
+pub(crate) type Res<T = ()> = Result<T, Error>;
 
 /// A refusal in a command's own words, as an error to return.
 pub(super) fn invalid(message: &str) -> Error {
@@ -12,7 +12,7 @@ pub(super) fn invalid(message: &str) -> Error {
 }
 
 /// A command's refusal: printed as `podio: <message>`, exit 1.
-pub(super) fn die<T>(message: impl Into<String>) -> Res<T> {
+pub(crate) fn die<T>(message: impl Into<String>) -> Res<T> {
     Err(Error::Invalid {
         field: String::new(),
         message: message.into(),
@@ -98,7 +98,7 @@ pub(crate) fn py_str(v: Option<&Value>) -> String {
 }
 
 /// `key=value` arguments, later ones replacing earlier ones, in order of first appearance.
-pub(super) fn now() -> String {
+pub(crate) fn now() -> String {
     podio_state::now()
 }
 
@@ -137,7 +137,7 @@ pub(super) fn links(items: &[String]) -> Res<Value> {
     ))
 }
 
-pub(super) fn log_change(st: &mut State, text: &str) {
+pub(crate) fn log_change(st: &mut State, text: &str) {
     st.list_mut(Collection::Changes)
         .push(json!({"when": now(), "text": text}));
 }
@@ -149,7 +149,7 @@ pub(super) fn domain_of(actor: &Actor) -> Option<&str> {
     }
 }
 
-pub(super) fn obj(v: &mut Value) -> &mut Map<String, Value> {
+pub(crate) fn obj(v: &mut Value) -> &mut Map<String, Value> {
     v.as_object_mut().expect("a record doc is an object")
 }
 
@@ -198,7 +198,7 @@ pub(crate) fn is_set(v: Option<&Value>) -> bool {
     }
 }
 
-pub(super) fn text<'a>(doc: &'a Value, key: &str) -> Option<&'a str> {
+pub(crate) fn text<'a>(doc: &'a Value, key: &str) -> Option<&'a str> {
     doc.get(key).and_then(Value::as_str)
 }
 
