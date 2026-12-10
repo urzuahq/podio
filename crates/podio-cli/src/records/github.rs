@@ -175,7 +175,7 @@ fn tail(err: &str) -> String {
 }
 
 /// `gh` with an argv list: whether it succeeded, its stdout and the tail of its stderr.
-pub(super) fn gh(args: &[&str]) -> (bool, String, String) {
+pub(crate) fn gh(args: &[&str]) -> (bool, String, String) {
     super::usage::count(args);
     let mut cmd = Command::new("gh");
     cmd.args(args);
@@ -289,7 +289,7 @@ pub(super) fn repo_config_found(repo: &str) -> Result<Option<(String, String)>, 
 }
 
 /// `None` if `<owner>/<repo>` lets the page merge its PRs, else why not.
-fn merge_enabled(repo: &str) -> Option<String> {
+pub(crate) fn merge_enabled(repo: &str) -> Option<String> {
     let label = config_label();
     let text = match repo_config_text(repo) {
         Ok(Some(t)) => t,

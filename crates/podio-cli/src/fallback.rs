@@ -37,12 +37,7 @@ pub(crate) fn maybe_exec(known: &clap::Command) -> Option<std::io::Error> {
 
 fn is_unknown(known: &clap::Command, rest: &[OsString]) -> Option<bool> {
     let first = rest.first()?.to_str()?;
-    Some(
-        unported_form(rest)
-            || !(first.starts_with('-')
-                || known.find_subcommand(first).is_some()
-                || first == "help"),
-    )
+    Some(!(first.starts_with('-') || known.find_subcommand(first).is_some() || first == "help"))
 }
 
 /// Whether this invocation goes to the fallback engine.
@@ -55,16 +50,6 @@ pub(crate) fn handed_off(known: &clap::Command) -> bool {
         && std::env::var_os("PODIO_FALLBACK")
             .filter(|e| !e.is_empty())
             .is_some_and(|e| !is_self(Path::new(&e)))
-}
-
-/// Subcommands this engine doesn't carry out yet, as `(command, subcommand)`.
-const UNPORTED: &[(&str, &str)] = &[("page", "passkeys")];
-
-fn unported_form(args: &[OsString]) -> bool {
-    let words: Vec<&str> = args.iter().filter_map(|a| a.to_str()).collect();
-    UNPORTED
-        .iter()
-        .any(|(c, v)| words.first() == Some(c) && words.get(1) == Some(v))
 }
 
 /// Leading `--scope`/`-s` and `--as` options, as the variables they stand for, and the arguments
@@ -143,22 +128,6 @@ mod tests {
             ]
         );
         assert_eq!(rest, &os(&["thread", "set", "--as", "z"])[..]);
-    }
-
-    #[test]
-    fn only_unported_subcommands_are_handed_off() {
-        assert!(!unported_form(&os(&[
-            "todo", "add", "t", "--apply", "r", "b", "p"
-        ])));
-        assert!(!unported_form(&os(&["todo", "set", "1", "--accept=x"])));
-        assert!(!unported_form(&os(&["todo", "list"])));
-        assert!(!unported_form(&os(&[
-            "thread",
-            "retire-stewards",
-            "--dry-run"
-        ])));
-        assert!(!unported_form(&os(&["thread", "list"])));
-        assert!(!unported_form(&os(&["prove", "--", "cargo", "test"])));
     }
 
     #[test]

@@ -64,7 +64,7 @@ An open todo with a `merge` object is not a todo item: its PR is the subject, th
       "setting": "class ops in the repo's gate config: 1 approval(s)",
       "gate": {"status": "ok", "check": "records", "url": "…", "head": "…", "conclusion": "NEUTRAL", "class": "ops",
                "needs_person": true, "approvals": 1, "approved": 0, "given": false, "setting": "…", "requires": ["…"]},
-      "actions": ["review"]
+      "actions": ["review", "approve"]
     },
     {
       "id": "todo:12@2026-12-10T00:00:00+00:00",
@@ -117,9 +117,22 @@ An open todo with a `merge` object is not a todo item: its PR is the subject, th
 
 - **Config errors.** A stored key that fails the registry's validation is named in `config_errors` and its default is used, so a bad setting never hides the page.
 - **Card fields.** Always: `id`, `subject` (`pr:<owner>/<repo>#<n>`, `todo:<id>`, `decision:<id>`), `version` (a PR's head; a todo or decision's `edited`, else `since`; may be null), `kind` (`gate`, `todo`, `decision`, `stale`), `category` (a `page.person` category, `gate` or `stale`), `title`, `domain`, `since`, `actions`. A gate card adds `url`, `head`, `reason`, `requires` (the gate's `matched_by` entries of the PR's class, else all of them), `setting` and `gate`. A todo or decision card copies `why`, `what`, `recommendation`, `replies`, `steps`, `links`, `accept`, `apply` and `urgent` when set. `repinned_from` appears only on a re-pin.
-- **Actions** name the page's buttons: `review` (open the PR to approve it on GitHub), `answer`, `accept`, `apply`, `done`, `skip`, `note`. A stale card has none, and no card has a merge button: merging is the owning domain's once the gate is green.
+- **Actions** name the page's buttons: `review` (open the PR to approve it on GitHub), `approve` (approve the PR's exact head from the page; see Server), `answer`, `accept`, `apply`, `done`, `skip`, `note`. A stale card has none, and no card has a merge button: merging is the owning domain's once the gate is green.
 - **Domain items** carry `gate` with `status` `ok` (a report), `green`, `pending`, `unreadable` (see rule 2), or `missing` (no gate check run on the head), or null when GitHub wasn't read.
 
 ## Config
 
 Every key above is in the registry (`spec/config.md`) and read through it: `page.person`, `page.stale_after`, `page.merged_window`, `page.merged_reset`, `page.gate_check`, `page.gate_artifact` and `domains.<name>.prs`. `podio config set <key> <value>` sets one (central only); `podio config get <key>` shows the effective value and its source. `config` in the output lists each key's effective value, and `domains.<name>.prs` for every domain under `meta.domains`.
+
+## Server
+
+`podio serve [<scope>] --port <n> [--origin https://<host>[:<port>]]...` serves the page on `127.0.0.1:<n>` (0 picks a port; the first stdout line is `{"listening": "127.0.0.1:<port>", "scope": …}`). Expose it with `devbox-serve run <n> --purpose "…" -- podio serve <scope> --port <n> --origin <the URL devbox-serve prints>`.
+
+- **Reads.** `GET /` (HTML rendered on the server from the cards document), `/cards.json`, `/events` (server-sent `status` events carrying the document's version; a store change reaches a connected page within about two seconds), `/whoami`. Only the configured origins' hosts (without `--origin`, any `*.ts.net` host) and `127.0.0.1:<port>` are answered.
+- **Who.** The login is the `Tailscale-User-Login` header `tailscale serve` sets. Any process on the machine can send that header to `127.0.0.1`, so it only names who to check: every action also needs a passkey session for that login, and the login must be in `answerers`, re-read on each request.
+- **Passkeys.** `WebAuthn` with user verification required, through `webauthn-rs`. Credentials and sessions live in `~/.config/podio/passkeys.json` and `page-sessions.json` (mode 600, the session token stored as its SHA-256), shared by every scope's page on the machine. The first passkey needs the one-time code `podio page passkeys --enroll-code` prints (central or the person only; 15 minutes, 5 tries); later ones need a session. A passkey signs in only its own login on its own rpId. Each enrollment, removal and code is logged in every scope on the machine. `podio page passkeys [--json]` lists them; `--remove <id>` removes one, never the last (that needs the page and a session). Sessions last `page.session_ttl` (default `12h`).
+- **Every POST** must be JSON with `X-Podio: 1`, `Sec-Fetch-Site: same-origin` and `Origin` equal to the page's origin when sent (at least one must be), from a login in `answerers`. Actions and passkey removal also need the session's CSRF token in `X-Podio-Csrf` (derived from the session cookie; `/whoami` and `/auth/login` return it), compared in constant time.
+- **Actions** act only on a card the store has right now that offers that action, and refuse a `card` id the page showed if the card has changed since: `POST /answer {id, reply, free?, card?}`, `/todo {id, action: done|skip|note, text?, card?}`, `/accept {id, card?}`, `/approve {subject, head, card?}`. They write as `user/<login>`, stamped `via: page`, `by` and `auth: passkey`, and tell the owning domain's thread, else central's, else central's inbox.
+- **Accept** commits Status Accepted, the date and the clicker's GitHub login (`github_logins`, else a `<name>@github` login) to the record on its working branch in a throwaway worktree and pushes, under the repo's `page.accept` config on its default branch.
+- **Approve** re-reads the gate on GitHub, requires a gate card on exactly `head`, the repo's `page.merge: true`, and that the clicker's GitHub login is the machine's `gh` login; it posts an APPROVE review pinned to `head`. The page never merges.
+- GitHub is read at most once per `page.github_every` (default `60s`) for the page; approve always reads it fresh.

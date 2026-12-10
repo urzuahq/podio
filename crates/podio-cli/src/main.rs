@@ -18,6 +18,7 @@ mod relay;
 mod scope;
 mod settings;
 mod tasks;
+pub(crate) mod web;
 
 const USAGE: u8 = 2;
 
@@ -50,6 +51,8 @@ enum Cmd {
     Guard(guard::Cmd),
     #[command(flatten)]
     Machine(machine::Cmd),
+    /// Serve a scope's status page on 127.0.0.1, and take the actions clicked on it.
+    Serve(web::Args),
     /// Every configuration key with its default, and the effective value and where it came from.
     Config(settings::Args),
     /// Verify a receipt against a pull request head: valid, same repo, exit 0, same tree.
@@ -88,6 +91,7 @@ fn main() -> ExitCode {
         Cmd::Guard(c) => guard::run(c, &cli.ctx),
         Cmd::Machine(c) => machine::run(c, &cli.ctx),
         Cmd::Config(a) => settings::run(a, &cli.ctx),
+        Cmd::Serve(a) => web::run(a, &cli.ctx),
         Cmd::Verify {
             receipt,
             pr,

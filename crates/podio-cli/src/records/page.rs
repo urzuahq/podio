@@ -63,11 +63,27 @@ pub(crate) enum Verb {
         #[arg(long)]
         no_github: bool,
     },
+    /// The passkeys that sign in to this machine's status pages.
+    Passkeys {
+        /// Remove the passkey with this id (or an unambiguous prefix); never the last one.
+        #[arg(long, value_name = "ID")]
+        remove: Option<String>,
+        #[arg(long)]
+        json: bool,
+        /// Print a one-time code that lets the first passkey enroll (15 minutes, 5 tries).
+        #[arg(long, conflicts_with = "remove")]
+        enroll_code: bool,
+    },
 }
 
 pub(super) fn run(verb: Verb, ctx: &Ctx) -> Res {
     match verb {
         Verb::Cards { at, no_github } => cards(at.as_deref(), no_github, ctx),
+        Verb::Passkeys {
+            remove,
+            json,
+            enroll_code,
+        } => crate::web::passkeys(ctx, remove.as_deref(), json, enroll_code).or_else(die),
     }
 }
 
@@ -632,7 +648,7 @@ fn pr_item(scan: &mut Scan<'_>, row: &Pr<'_>, live: Option<&Value>, github_ok: b
         card.insert("requires".into(), g["requires"].clone());
         card.insert("setting".into(), g["setting"].clone());
         card.insert("gate".into(), g);
-        card.insert("actions".into(), json!(["review"]));
+        card.insert("actions".into(), json!(["review", "approve"]));
         scan.cards.push(Value::Object(card));
         return;
     }
@@ -747,6 +763,69 @@ fn cards(at: Option<&str>, no_github: bool, ctx: &Ctx) -> Res {
         },
     };
     let store = super::read(ctx)?;
+    let github = if no_github { Github::Off } else { Github::Live };
+    out(&build(&store, now, github)?);
+    Ok(())
+}
+
+/// GitHub reads kept between builds, so a page server reads GitHub at most once per interval.
+#[derive(Debug, Default)]
+pub(crate) struct LiveCache {
+    at: Option<i64>,
+    every: i64,
+    urls: Vec<String>,
+    check: String,
+    lives: Vec<Option<Value>>,
+}
+
+impl LiveCache {
+    pub(crate) fn new(every: i64) -> Self {
+        LiveCache {
+            every,
+            ..LiveCache::default()
+        }
+    }
+
+    pub(crate) fn every(mut self, every: i64) -> Self {
+        self.every = every;
+        self
+    }
+
+    pub(crate) fn invalidate(&mut self) {
+        self.at = None;
+    }
+
+    fn get(
+        &mut self,
+        urls: &[String],
+        check: &str,
+        now: i64,
+    ) -> Result<Vec<Option<Value>>, String> {
+        let fresh = self.at.is_some_and(|t| now >= t && now - t < self.every);
+        if fresh && self.urls == urls && self.check == check {
+            return Ok(self.lives.clone());
+        }
+        let lives = live(urls, check)?;
+        *self = LiveCache {
+            at: Some(now),
+            every: self.every,
+            urls: urls.to_vec(),
+            check: check.to_string(),
+            lives: lives.clone(),
+        };
+        Ok(lives)
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum Github<'a> {
+    Off,
+    Live,
+    Cached(&'a mut LiveCache),
+}
+
+/// The `page cards` document for the store as it stands at `now`.
+pub(crate) fn build(store: &podio_state::Store, now: i64, mut gh_mode: Github<'_>) -> Res<Value> {
     let events = store.events(None, 0)?;
     let st = store.read()?;
     let cfg = config(&st);
@@ -763,11 +842,15 @@ fn cards(at: Option<&str>, no_github: bool, ctx: &Ctx) -> Res {
         .collect();
     let mut github = json!({"status": "off"});
     let mut lives: Vec<Option<Value>> = Vec::new();
-    if !no_github {
+    if !matches!(gh_mode, Github::Off) {
         if open.is_empty() {
             github = json!({"status": "ok", "prs": 0});
         } else {
-            match live(&open, &cfg.gate_check) {
+            let got = match &mut gh_mode {
+                Github::Cached(cache) => cache.get(&open, &cfg.gate_check, now),
+                _ => live(&open, &cfg.gate_check),
+            };
+            match got {
                 Ok(l) => {
                     github = json!({"status": "ok", "prs": open.len()});
                     lives = l;
@@ -858,8 +941,7 @@ fn cards(at: Option<&str>, no_github: bool, ctx: &Ctx) -> Res {
     if !cfg.errors.is_empty() {
         o.insert("config_errors".into(), json!(cfg.errors));
     }
-    out(&Value::Object(o));
-    Ok(())
+    Ok(Value::Object(o))
 }
 
 #[cfg(test)]

@@ -5,11 +5,11 @@ use super::common::{is_set, text};
 
 const OBSERVE_TARGET: usize = 20;
 
-pub(super) fn settled(d: &Value) -> bool {
+pub(crate) fn settled(d: &Value) -> bool {
     is_set(d.get("answered_at")) || is_set(d.get("closed_at"))
 }
 
-pub(super) fn todo_open(t: &Value) -> bool {
+pub(crate) fn todo_open(t: &Value) -> bool {
     !(is_set(t.get("done_at")) || is_set(t.get("skipped_at")))
 }
 

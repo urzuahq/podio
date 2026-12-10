@@ -11,7 +11,7 @@ use super::Result;
 
 const TIMEOUT: Duration = Duration::from_secs(60);
 
-pub(super) struct Outcome {
+pub(crate) struct Outcome {
     pub delivered: bool,
     pub route: &'static str,
     pub error: Option<String>,
@@ -90,7 +90,7 @@ fn tail(s: &str, n: usize) -> String {
 }
 
 /// How a message will reach a thread, settled before anything is sent.
-pub(super) struct Plan {
+pub(crate) struct Plan {
     how: &'static str,
     host: String,
     id: String,
@@ -105,7 +105,7 @@ fn is_thread_id(s: &str) -> bool {
 }
 
 /// The route to a thread, refusing what would not be sent safely.
-pub(super) fn plan(thread: &Value) -> Result<Plan> {
+pub(crate) fn plan(thread: &Value) -> Result<Plan> {
     plan_with(thread, local_env(), hosts)
 }
 
@@ -168,7 +168,7 @@ fn reader(mut pipe: impl std::io::Read + Send + 'static) -> mpsc::Receiver<Strin
 }
 
 /// Sends text to a thread: delivered or not, the route taken, and why not.
-pub(super) fn deliver(plan: &Plan, text: &str) -> Result<Outcome> {
+pub(crate) fn deliver(plan: &Plan, text: &str) -> Result<Outcome> {
     deliver_within(plan, text, TIMEOUT)
 }
 
