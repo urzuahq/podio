@@ -249,9 +249,10 @@ mod signals {
 
     extern "C" fn forward(sig: libc::c_int, info: *mut libc::siginfo_t, _: *mut libc::c_void) {
         // SAFETY: the kernel passes a valid siginfo to an SA_SIGINFO handler.
-        let from_kernel = !info.is_null() && unsafe { (*info).si_code } == libc::SI_KERNEL;
+        let sent =
+            info.is_null() || matches!(unsafe { (*info).si_code }, libc::SI_USER | libc::SI_QUEUE);
         // A terminal's Ctrl-C already reached the child, which shares this process group.
-        if sig == libc::SIGINT && from_kernel {
+        if sig == libc::SIGINT && !sent {
             return;
         }
         let pid = CHILD.load(Ordering::Relaxed);
