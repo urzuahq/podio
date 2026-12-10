@@ -26,7 +26,9 @@ const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const FAKE_GH: &str = r#"#!/bin/sh
 d="$FAKE_GH_DIR"
 echo "$*" >> "$d/calls"
+echo "${GH_TOKEN:-none} $1 $2" >> "$d/tokens"
 case "$1 $2" in
+  "api rate_limit") [ -e "$d/rate.json" ] && { cat "$d/rate.json"; exit 0; }; exit 1 ;;
   "api graphql") cat "$d/graphql.json"; exit 0 ;;
   "api user") echo me; exit 0 ;;
   "api repos/o/r/contents/.podio/config.yml") cat "$d/contents.json"; exit 0 ;;
@@ -155,12 +157,16 @@ impl Env {
     }
 
     fn serve(&self) -> Server {
+        self.serve_logging(Stdio::inherit())
+    }
+
+    fn serve_logging(&self, stderr: Stdio) -> Server {
         let mut child = self
             .cmd("central")
             .args(["serve", "--port", "0", "--origin", ORIGIN])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
+            .stderr(stderr)
             .spawn()
             .unwrap();
         let mut line = String::new();
@@ -1618,6 +1624,112 @@ fn the_page_renders_cards_merged_and_domain_items_and_streams_changes() {
         started.elapsed() < Duration::from_secs(3),
         "within two seconds or so"
     );
+}
+
+/// A `github_read_token_cmd` that prints `out` (and `err` on stderr), counting its runs.
+fn token_cmd(e: &Env, out: &str, err: &str) {
+    let bin = e.dir.join("bin/mint-token");
+    fs::write(
+        &bin,
+        format!("#!/bin/sh\necho run >> \"$FAKE_GH_DIR/mints\"\necho '{err}' >&2\necho '{out}'\n"),
+    )
+    .unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::create_dir_all(e.dir.join("home/.config/podio")).unwrap();
+    fs::write(
+        e.dir.join("home/.config/podio/security.json"),
+        json!({"machine": {"github_reads": "app", "github_read_token_cmd": bin.to_str().unwrap()}})
+            .to_string(),
+    )
+    .unwrap();
+}
+
+fn tokens(e: &Env) -> Vec<String> {
+    fs::read_to_string(e.dir.join("gh/tokens"))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+#[test]
+fn with_github_reads_app_the_page_reads_on_the_read_token_and_writes_as_the_user() {
+    let e = Env::new();
+    token_cmd(&e, "ghs_readonly", "");
+    gate_pr(&e, HEAD, 0);
+    e.thread("api", "domain", "here");
+    let (s, _a) = signed_in(&e);
+    let page = s.get("/");
+    assert!(page.text.contains("Approve aaaaaaa"), "{}", page.text);
+    let r = s.post("/approve", json!({"subject": "pr:o/r#7", "head": HEAD}));
+    assert_eq!(r.status, 200, "{}", r.text);
+    let t = tokens(&e);
+    for read in ["ghs_readonly api graphql", "ghs_readonly api rate_limit"] {
+        assert!(t.iter().any(|l| l == read), "{read}: {t:?}");
+    }
+    for user in ["none api user", "none api -X"] {
+        assert!(t.iter().any(|l| l == user), "{user}: {t:?}");
+    }
+    assert!(
+        !t.iter().any(|l| l.starts_with("ghs_readonly api -X") || l.starts_with("ghs_readonly api user")),
+        "writes and who-am-I stay on the user's login: {t:?}"
+    );
+    let mints = fs::read_to_string(e.dir.join("gh/mints")).unwrap_or_default();
+    assert_eq!(mints.lines().count(), 1, "the token is cached");
+    assert!(!s.get("/cards.json").text.contains("ghs_readonly"));
+}
+
+#[test]
+fn a_failing_token_command_falls_back_to_the_user_and_never_prints_the_token() {
+    let e = Env::new();
+    token_cmd(&e, "ghs_leaked extra", "mint failed near ghs_leaked");
+    gate_pr(&e, HEAD, 0);
+    let log = e.dir.join("serve.err");
+    let s = e.serve_logging(Stdio::from(fs::File::create(&log).unwrap()));
+    let page = s.get("/cards.json");
+    assert_eq!(page.body["page"]["github"]["status"], "ok", "{}", page.text);
+    let t = tokens(&e);
+    assert!(t.iter().any(|l| l == "none api graphql"), "{t:?}");
+    assert!(!t.iter().any(|l| l.contains("ghs_leaked")), "{t:?}");
+    drop(s);
+    let err = fs::read_to_string(&log).unwrap();
+    assert!(err.contains("github.read_fallback"), "{err}");
+    assert!(!err.contains("ghs_leaked"), "{err}");
+}
+
+#[test]
+fn the_page_skips_github_under_the_rate_limit_floor_and_says_so() {
+    let e = Env::new();
+    gate_pr(&e, HEAD, 0);
+    e.ok("central", &["config", "build.github_reserve_percent=20"]);
+    let budget = |left: u64| {
+        json!({"resources": {"core": {"remaining": 4000, "limit": 5000},
+                             "graphql": {"remaining": left, "limit": 5000}}})
+        .to_string()
+    };
+    fs::write(e.dir.join("gh/rate.json"), budget(500)).unwrap();
+    let o = Origin::new(&e, true);
+    let id = o.todo(&e, &json!({}));
+    let s = e.serve();
+    let page = s.get("/cards.json");
+    assert_eq!(
+        page.body["page"]["github"]["status"], "off",
+        "{}",
+        page.text
+    );
+    assert_eq!(
+        page.body["page"]["github"]["paused"], "rate limit",
+        "{}",
+        page.text
+    );
+    let card = accept_card(&s, id);
+    assert_eq!(card["accept_check"]["ok"], false, "{card}");
+    let calls = e.gh_calls();
+    assert!(calls.contains("api rate_limit"), "{calls}");
+    for skipped in ["api graphql", "contents"] {
+        assert!(!calls.contains(skipped), "{skipped} is skipped: {calls}");
+    }
+    assert!(s.get("/").text.contains("GitHub off: rate limit"));
 }
 
 fn read_event(r: &mut BufReader<TcpStream>) -> String {

@@ -463,7 +463,10 @@ pub(super) fn page(scope: &str, doc: &Value, version: &str) -> String {
             "<span class=\"error\">GitHub unavailable: {}</span>",
             esc(s(&doc["github"], "reason"))
         ),
-        "off" => "<span class=\"stale\">GitHub not read</span>".to_string(),
+        "off" => match s(&doc["github"], "paused") {
+            "" => "<span class=\"stale\">GitHub not read</span>".to_string(),
+            why => format!("<span class=\"stale\">GitHub off: {}</span>", esc(why)),
+        },
         _ => String::new(),
     };
     let _ = write!(
