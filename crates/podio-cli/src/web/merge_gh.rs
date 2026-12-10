@@ -18,6 +18,7 @@ use crate::records::ready::{check_name, check_state, latest_checks};
 const MERGE_TIMEOUT: Duration = Duration::from_secs(120);
 const VIA_TTL: i64 = 6 * 3600;
 const BYPASS_TTL: i64 = 6 * 3600;
+const RULES_TTL: i64 = 3600;
 const RULESETS_MAX: usize = 10;
 pub(super) const FILES_SHOWN: usize = 100;
 const DIFF_MAX_BYTES: usize = 200_000;
@@ -121,7 +122,7 @@ pub(super) fn requirements(url: &str, head: &str) -> Req {
         "view",
         url,
         "--json",
-        "url,state,headRefOid,baseRefName,reviewDecision,author,latestReviews,mergeable,mergeStateStatus,additions,deletions,changedFiles,files",
+        "url,state,headRefOid,baseRefName,reviewDecision,author,latestReviews,mergeable,mergeStateStatus,statusCheckRollup,additions,deletions,changedFiles,files",
     ]);
     let Some(pr) = json_of(ok, &so).filter(Value::is_object) else {
         return Req {
@@ -133,6 +134,138 @@ pub(super) fn requirements(url: &str, head: &str) -> Req {
             ..Req::default()
         };
     };
+    let (ok, so, se) = gh(&[
+        "pr",
+        "checks",
+        url,
+        "--required",
+        "--json",
+        "name,state,bucket,startedAt",
+    ]);
+    let classic: Vec<Value> = if so.trim().starts_with('[') {
+        serde_json::from_str(&so).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let unreadable = classic.is_empty() && !ok && !se.to_lowercase().contains("no required checks");
+    let rules = match (text(&pr, "url").and_then(repo_of), text(&pr, "baseRefName")) {
+        (Some((repo, _)), Some(base)) => branch_rules(&repo, base),
+        _ => None,
+    };
+    let me = gh_login();
+    let own = me
+        .as_deref()
+        .is_some_and(|me| lower_login(&pr["author"]) == me);
+    let needs = needs_user_approval(&pr, head, me.as_deref());
+    assess(pr, head, &classic, unreadable, rules.as_ref(), own, needs)
+}
+
+/// What the branch's rulesets ask of a PR: required check contexts and review rules.
+#[derive(Debug, Default, PartialEq)]
+struct BranchRules {
+    contexts: Vec<String>,
+    approvals: i64,
+    code_owner: bool,
+}
+
+fn rules_of(rules: Option<&Value>) -> BranchRules {
+    let mut out = BranchRules::default();
+    for r in rules.and_then(Value::as_array).into_iter().flatten() {
+        let p = &r["parameters"];
+        match text(r, "type") {
+            Some("required_status_checks") => {
+                for c in p["required_status_checks"].as_array().into_iter().flatten() {
+                    if let Some(ctx) = text(c, "context").filter(|x| !x.is_empty()) {
+                        if !out.contexts.iter().any(|x| x == ctx) {
+                            out.contexts.push(ctx.to_string());
+                        }
+                    }
+                }
+            }
+            Some("pull_request") => {
+                out.approvals = out
+                    .approvals
+                    .max(p["required_approving_review_count"].as_i64().unwrap_or(0));
+                out.code_owner |= p["require_code_owner_review"] == true;
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The rules GitHub applies to `base` from every ruleset (a JSON array of rules), cached per repo
+/// and branch for an hour. None when GitHub can't be read, which caches nothing.
+fn branch_rules(repo: &str, base: &str) -> Option<Value> {
+    let key = format!("{repo} {base}");
+    if let Some(hit) = read_cache("branch-rules.json", RULES_TTL).get(&key) {
+        return hit.get("rules").cloned();
+    }
+    let (ok, so, se) = gh(&[
+        "api",
+        "--paginate",
+        &format!("repos/{repo}/rules/branches/{base}?per_page=100"),
+    ]);
+    let rules: Vec<Value> = if ok {
+        let pages: Result<Vec<Value>, _> = serde_json::Deserializer::from_str(&so)
+            .into_iter::<Value>()
+            .collect();
+        pages
+            .ok()?
+            .into_iter()
+            .flat_map(|p| p.as_array().cloned().unwrap_or_default())
+            .filter(|r| {
+                matches!(
+                    text(r, "type"),
+                    Some("required_status_checks" | "pull_request")
+                )
+            })
+            .collect()
+    } else if se.contains("404") || se.contains("Not Found") {
+        Vec::new()
+    } else {
+        return None;
+    };
+    let rules = Value::Array(rules);
+    let mut u = Map::new();
+    u.insert(key, json!({"at": clock::now_secs(), "rules": rules}));
+    write_cache("branch-rules.json", RULES_TTL, u);
+    Some(rules)
+}
+
+/// Whether a rollup check answers a required `context`: its name, or `workflow / name`.
+fn answers(c: &Value, context: &str) -> bool {
+    let name = check_name(c);
+    name == context
+        || text(c, "workflowName")
+            .filter(|w| !w.is_empty())
+            .is_some_and(|w| format!("{w} / {name}") == context)
+}
+
+fn check_bucket(c: &Value) -> &'static str {
+    match check_state(c).as_str() {
+        "SUCCESS" | "NEUTRAL" | "SKIPPED" => "pass",
+        "" | "QUEUED" | "IN_PROGRESS" | "PENDING" | "WAITING" | "REQUESTED" | "EXPECTED" => {
+            "pending"
+        }
+        _ => "fail",
+    }
+}
+
+/// `requirements` from what GitHub answered: the PR (with its check rollup), the checks branch
+/// protection requires, the branch's ruleset rules, and whether central's login wrote the PR or
+/// must approve it at `head`. A ruleset's code-owner review counts as given only when GitHub says
+/// APPROVED, or central approved at `head` and GitHub doesn't hold the merge: whether central owns
+/// every changed file isn't checked.
+fn assess(
+    pr: Value,
+    head: &str,
+    classic: &[Value],
+    unreadable: bool,
+    rules: Option<&Value>,
+    own: bool,
+    needs: bool,
+) -> Req {
     let (mut blocked, mut waiting, mut failing) = (Vec::new(), Vec::new(), Vec::new());
     if pr["state"] != "OPEN" {
         blocked.push(format!("PR {}", py_str(pr.get("state")).to_lowercase()));
@@ -146,24 +279,11 @@ pub(super) fn requirements(url: &str, head: &str) -> Req {
         Some("UNKNOWN") => waiting.push("mergeable (GitHub still computing)".into()),
         _ => {}
     }
-    let (ok, so, se) = gh(&[
-        "pr",
-        "checks",
-        url,
-        "--required",
-        "--json",
-        "name,state,bucket,startedAt",
-    ]);
-    let checks: Vec<Value> = if so.trim().starts_with('[') {
-        serde_json::from_str(&so).unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    if checks.is_empty() && !ok && !se.to_lowercase().contains("no required checks") {
+    if unreadable {
         waiting.push("required checks (couldn't read them)".into());
     }
     let mut newest: Vec<&Value> = Vec::new();
-    for c in &checks {
+    for c in classic {
         let started = |x: &Value| text(x, "startedAt").unwrap_or_default().to_string();
         match newest.iter_mut().find(|n| n["name"] == c["name"]) {
             Some(n) if started(c) >= started(n) => *n = c,
@@ -171,7 +291,7 @@ pub(super) fn requirements(url: &str, head: &str) -> Req {
             None => newest.push(c),
         }
     }
-    for c in newest {
+    for c in &newest {
         let name = py_str(c.get("name"));
         match text(c, "bucket") {
             Some("pending") => waiting.push(format!("{name} (pending)")),
@@ -182,13 +302,55 @@ pub(super) fn requirements(url: &str, head: &str) -> Req {
             _ => {}
         }
     }
-    let own = gh_login().is_some_and(|me| lower_login(&pr["author"]) == me);
-    match text(&pr, "reviewDecision") {
-        Some("CHANGES_REQUESTED") => failing.push("review (changes requested)".into()),
-        Some("REVIEW_REQUIRED") if own => {
-            waiting.push("review (needs someone other than its author)".into());
+    let br = rules_of(rules);
+    let checks = latest_checks(pr.get("statusCheckRollup"));
+    for ctx in &br.contexts {
+        if newest.iter().any(|c| c["name"] == ctx.as_str()) {
+            continue;
         }
-        _ => {}
+        match checks.iter().find(|c| answers(c, ctx)) {
+            None => waiting.push(format!("{ctx} (not reported yet)")),
+            Some(c) => match check_bucket(c) {
+                "pending" => waiting.push(format!("{ctx} (pending)")),
+                "fail" => failing.push(format!("{ctx} ({})", check_state(c).to_lowercase())),
+                _ => {}
+            },
+        }
+    }
+    let decision = text(&pr, "reviewDecision").unwrap_or_default();
+    let merge_state = text(&pr, "mergeStateStatus").unwrap_or_default();
+    let held = merge_state == "BLOCKED";
+    let review_rule = br.approvals > 0 || br.code_owner;
+    match decision {
+        "CHANGES_REQUESTED" => failing.push("review (changes requested)".into()),
+        "APPROVED" => {}
+        _ if !(decision == "REVIEW_REQUIRED" || review_rule) || needs => {}
+        _ if own => waiting.push(if br.code_owner {
+            "review (needs a code owner other than its author)".into()
+        } else {
+            "review (needs someone other than its author)".into()
+        }),
+        "" if matches!(merge_state, "CLEAN" | "UNSTABLE" | "HAS_HOOKS") => {}
+        _ => waiting.push(if br.code_owner {
+            "review (needs a code owner's approval)".into()
+        } else {
+            "review (needs more approvals)".into()
+        }),
+    }
+    if held && !needs && blocked.is_empty() && waiting.is_empty() && failing.is_empty() {
+        let unsettled: Vec<String> = checks
+            .iter()
+            .filter(|c| check_bucket(c) != "pass")
+            .map(|c| check_name(c))
+            .collect();
+        waiting.push(if unsettled.is_empty() {
+            "GitHub says it's blocked: a required review or check".into()
+        } else {
+            format!(
+                "GitHub says it's blocked: one of {}, or a required review",
+                unsettled.join(", ")
+            )
+        });
     }
     let ok = blocked.is_empty() && waiting.is_empty() && failing.is_empty();
     Req {
@@ -976,5 +1138,218 @@ mod tests {
         let c = json!({"ref_name": {"include": ["refs/heads/*"], "exclude": ["refs/heads/main"]}});
         assert!(!ref_matches(&c, "main"));
         assert!(!ref_matches(&json!({}), "main"));
+    }
+
+    const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    fn pr(decision: &str, merge_state: &str, rollup: Value) -> Value {
+        json!({"url": "https://github.com/o/r/pull/1", "state": "OPEN", "headRefOid": HEAD,
+               "baseRefName": "main", "reviewDecision": decision, "author": {"login": "central"},
+               "mergeable": "MERGEABLE", "mergeStateStatus": merge_state,
+               "statusCheckRollup": rollup})
+    }
+
+    fn run(name: &str, workflow: &str, status: &str, conclusion: &str) -> Value {
+        json!({"__typename": "CheckRun", "name": name, "workflowName": workflow,
+               "status": status, "conclusion": conclusion,
+               "startedAt": "2026-12-10T10:00:00Z"})
+    }
+
+    fn ruleset(contexts: &[&str], approvals: i64, code_owner: bool) -> Value {
+        let checks: Vec<Value> = contexts.iter().map(|c| json!({"context": c})).collect();
+        json!([
+            {"type": "required_status_checks", "ruleset_id": 1,
+             "parameters": {"required_status_checks": checks,
+                            "strict_required_status_checks_policy": false}},
+            {"type": "pull_request", "ruleset_id": 1,
+             "parameters": {"required_approving_review_count": approvals,
+                            "require_code_owner_review": code_owner,
+                            "require_last_push_approval": false,
+                            "dismiss_stale_reviews_on_push": false,
+                            "required_review_thread_resolution": false}},
+            {"type": "deletion", "ruleset_id": 1}
+        ])
+    }
+
+    #[test]
+    fn a_ruleset_required_check_that_failed_fails_the_pr() {
+        let rollup = json!([
+            run("records", "records", "COMPLETED", "FAILURE"),
+            run("lint", "lint", "COMPLETED", "FAILURE"),
+        ]);
+        let rules = ruleset(&["records"], 0, false);
+        let req = assess(
+            pr("", "BLOCKED", rollup),
+            HEAD,
+            &[],
+            false,
+            Some(&rules),
+            false,
+            false,
+        );
+        assert_eq!(req.failing, vec!["records (failure)"]);
+        assert!(req.waiting.is_empty());
+        assert!(!req.ok);
+    }
+
+    #[test]
+    fn a_ruleset_required_check_pending_or_missing_waits() {
+        let rollup = json!([
+            run("rust / result", "checks", "QUEUED", ""),
+            run("records", "records", "COMPLETED", "SUCCESS"),
+        ]);
+        let rules = ruleset(&["checks / rust / result", "records", "docs"], 0, false);
+        let req = assess(
+            pr("", "BLOCKED", rollup),
+            HEAD,
+            &[],
+            false,
+            Some(&rules),
+            false,
+            false,
+        );
+        assert_eq!(
+            req.waiting,
+            vec![
+                "checks / rust / result (pending)",
+                "docs (not reported yet)"
+            ]
+        );
+        assert!(req.failing.is_empty());
+        assert!(!req.ok);
+    }
+
+    #[test]
+    fn a_code_owner_review_of_its_own_pr_waits_on_someone_else() {
+        let rollup = json!([run("records", "records", "COMPLETED", "SUCCESS")]);
+        let rules = ruleset(&["records"], 0, true);
+        let req = assess(
+            pr("", "BLOCKED", rollup),
+            HEAD,
+            &[],
+            false,
+            Some(&rules),
+            true,
+            false,
+        );
+        assert_eq!(
+            req.waiting,
+            vec!["review (needs a code owner other than its author)"]
+        );
+        assert!(!req.ok);
+    }
+
+    #[test]
+    fn a_code_owner_review_after_central_approved_waits_while_github_holds_it() {
+        let rules = ruleset(&[], 0, true);
+        let before = assess(
+            pr("", "BLOCKED", json!([])),
+            HEAD,
+            &[],
+            false,
+            Some(&rules),
+            false,
+            true,
+        );
+        assert!(before.ok);
+        let after = assess(
+            pr("", "BLOCKED", json!([])),
+            HEAD,
+            &[],
+            false,
+            Some(&rules),
+            false,
+            false,
+        );
+        assert_eq!(
+            after.waiting,
+            vec!["review (needs a code owner's approval)"]
+        );
+        let clean = assess(
+            pr("", "CLEAN", json!([])),
+            HEAD,
+            &[],
+            false,
+            Some(&rules),
+            false,
+            false,
+        );
+        assert!(clean.ok);
+    }
+
+    #[test]
+    fn blocked_with_nothing_explaining_it_is_not_ok() {
+        let rollup = json!([
+            run("records", "records", "COMPLETED", "SUCCESS"),
+            run("e2e", "e2e", "IN_PROGRESS", ""),
+        ]);
+        let req = assess(
+            pr("", "BLOCKED", rollup),
+            HEAD,
+            &[],
+            false,
+            Some(&json!([])),
+            false,
+            false,
+        );
+        assert_eq!(
+            req.waiting,
+            vec!["GitHub says it's blocked: one of e2e, or a required review"]
+        );
+        assert!(!req.ok);
+        let req = assess(
+            pr("", "BLOCKED", json!([])),
+            HEAD,
+            &[],
+            false,
+            None,
+            false,
+            false,
+        );
+        assert_eq!(
+            req.waiting,
+            vec!["GitHub says it's blocked: a required review or check"]
+        );
+        let req = assess(
+            pr("", "BLOCKED", json!([])),
+            HEAD,
+            &[],
+            false,
+            None,
+            false,
+            true,
+        );
+        assert!(req.ok, "only central's own approval is missing");
+    }
+
+    #[test]
+    fn a_clean_pr_with_its_required_checks_green_is_ok() {
+        let rollup = json!([
+            run("rust / result", "checks", "COMPLETED", "SUCCESS"),
+            run("records", "records", "COMPLETED", "SUCCESS"),
+            {"__typename": "StatusContext", "context": "ci/legacy", "state": "SUCCESS"},
+        ]);
+        let classic = vec![json!({"name": "ci/legacy", "state": "SUCCESS", "bucket": "pass"})];
+        let rules = ruleset(&["checks / rust / result", "records"], 1, false);
+        let req = assess(
+            pr("APPROVED", "CLEAN", rollup),
+            HEAD,
+            &classic,
+            false,
+            Some(&rules),
+            true,
+            false,
+        );
+        assert!(req.ok, "{req:?}");
+    }
+
+    #[test]
+    fn rules_union_contexts_and_take_the_strictest_review() {
+        let mut both = ruleset(&["a", "b"], 1, false).as_array().cloned().unwrap();
+        both.extend(ruleset(&["b", "c"], 2, true).as_array().cloned().unwrap());
+        let br = rules_of(Some(&Value::Array(both)));
+        assert_eq!(br.contexts, vec!["a", "b", "c"]);
+        assert_eq!(br.approvals, 2);
+        assert!(br.code_owner);
     }
 }
