@@ -285,7 +285,8 @@ fn a_domain_item_without_progress_past_stale_after_is_a_card_naming_the_domain()
 fn a_stale_todo_keeps_done_not_doing_and_a_note() {
     let e = Env::new();
     e.edit(|st| {
-        st.list_mut(Collection::Todos).push(json!({"id": 9, "title": "Create the repo",
+        st.list_mut(Collection::Todos)
+            .push(json!({"id": 9, "title": "Create the repo",
             "since": "2026-12-01T00:00:00+00:00", "domain": "urzua"}));
     });
     let page = e.cards(&["--at", "2100-01-01T00:00:00Z"]);
