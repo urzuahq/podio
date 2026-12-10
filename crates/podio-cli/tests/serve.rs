@@ -28,11 +28,14 @@ const FAKE_GH: &str = r#"#!/bin/sh
 d="$FAKE_GH_DIR"
 echo "$*" >> "$d/calls"
 echo "${GH_TOKEN:-none} $1 $2" >> "$d/tokens"
+[ -n "$GH_TOKEN" ] && [ -e "$d/token-403" ] && { echo "gh: Resource not accessible by integration (HTTP 403)" >&2; exit 1; }
 case "$1 $2" in
   "api rate_limit") [ -e "$d/rate.json" ] && { cat "$d/rate.json"; exit 0; }; exit 1 ;;
   "api graphql") cat "$d/graphql.json"; exit 0 ;;
   "api user") echo me; exit 0 ;;
-  "api repos/o/r/contents/.podio/config.yml") cat "$d/contents.json"; exit 0 ;;
+  "api repos/o/r/contents/.podio/config.yml")
+    [ -e "$d/no-config" ] && { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
+    cat "$d/contents.json"; exit 0 ;;
   "api repos/o/r/contents/"*) echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;;
   "api repos/o/r") echo main; exit 0 ;;
   "pr view") cat "$d/pr.json"; exit 0 ;;
@@ -2151,6 +2154,77 @@ fn a_failing_token_command_falls_back_to_the_user_and_never_prints_the_token() {
     assert!(!err.contains("ghs_leaked"), "{err}");
 }
 
+fn mints(e: &Env) -> usize {
+    fs::read_to_string(e.dir.join("gh/mints"))
+        .unwrap_or_default()
+        .lines()
+        .count()
+}
+
+#[test]
+fn a_failed_token_command_is_not_run_again_for_a_minute() {
+    let e = Env::new();
+    token_cmd(&e, "", "mint failed: ghs_onlyonstderr0123456789");
+    gate_pr(&e, HEAD, 0);
+    let log = e.dir.join("serve.err");
+    let s = e.serve_logging(Stdio::from(fs::File::create(&log).unwrap()));
+    let page = s.get("/cards.json");
+    assert_eq!(page.body["page"]["github"]["status"], "ok", "{}", page.text);
+    let t = tokens(&e);
+    for read in ["none api rate_limit", "none api graphql"] {
+        assert!(t.iter().any(|l| l == read), "{read}: {t:?}");
+    }
+    assert_eq!(mints(&e), 1, "a failed mint is remembered");
+    drop(s);
+    let err = fs::read_to_string(&log).unwrap();
+    assert!(err.contains("github.read_fallback"), "{err}");
+    assert!(
+        !err.contains("ghs_onlyonstderr"),
+        "a token on stderr is redacted: {err}"
+    );
+}
+
+#[test]
+fn a_missing_repo_config_is_final_on_the_read_token() {
+    let e = Env::new();
+    token_cmd(&e, "ghs_readonly", "");
+    fs::write(e.dir.join("gh/no-config"), "").unwrap();
+    let o = Origin::new(&e, true);
+    let id = o.todo(&e, &json!({}));
+    let s = e.serve();
+    let card = accept_card(&s, id);
+    assert_eq!(card["accept_check"]["ok"], false, "{card}");
+    let probe = "api repos/o/r/contents/.podio/config.yml";
+    let t = tokens(&e);
+    assert!(
+        t.iter().any(|l| *l == format!("ghs_readonly {probe}")),
+        "{t:?}"
+    );
+    assert!(
+        !t.iter().any(|l| *l == format!("none {probe}")),
+        "a 404 is an answer, not a refused token: {t:?}"
+    );
+}
+
+#[test]
+fn a_forbidden_read_token_reads_the_repo_config_as_the_user() {
+    let e = Env::new();
+    token_cmd(&e, "ghs_readonly", "");
+    fs::write(e.dir.join("gh/token-403"), "").unwrap();
+    let o = Origin::new(&e, true);
+    let id = o.todo(&e, &json!({}));
+    let s = e.serve();
+    let card = accept_card(&s, id);
+    let probe = "api repos/o/r/contents/.podio/config.yml";
+    let t = tokens(&e);
+    assert!(
+        t.iter().any(|l| *l == format!("ghs_readonly {probe}")),
+        "{t:?}"
+    );
+    assert!(t.iter().any(|l| *l == format!("none {probe}")), "{t:?}");
+    assert_eq!(card["accept_check"]["ok"], true, "{card}");
+}
+
 #[test]
 fn the_page_skips_github_under_the_rate_limit_floor_and_says_so() {
     let e = Env::new();
@@ -3405,6 +3479,14 @@ fn each_status_section_shows_with_data_and_is_absent_without_it() {
     for id in SECTIONS {
         assert!(shown(&html, id), "{id} with data: {html}");
     }
+    assert!(
+        html.contains("<div class=\"bar\"><span class=\"w"),
+        "{html}"
+    );
+    assert!(
+        !html.contains(" style="),
+        "the CSP forbids inline style: {html}"
+    );
     for want in [
         "Merge: <strong>class</strong> · Deploy: <strong>ask</strong> · Release: <strong>deploy</strong> · Guarded: <strong>none</strong> · Page clicks wake: <strong>per central_wake</strong>",
         "Cert &lt;expires&gt;",
@@ -3506,6 +3588,38 @@ fn the_title_scope_label_and_headline_follow_the_scope_config() {
 }
 
 #[test]
+fn status_json_serves_no_todo_patch_decision_or_auth_field() {
+    let e = Env::new();
+    seed_status(&e);
+    add_todo(
+        &e,
+        "Patch it",
+        &json!({"apply": {"repo": "r", "branch": "b", "patch": "PATCH-BODY", "sha256": "0".repeat(64), "files": ["a"]},
+            "done_by": "user/x", "done_auth": "passkey+stepup", "created_by": "user/y"}),
+    );
+    let did = add_decision(&e, "Decide it");
+    e.edit(|st| {
+        let d = st
+            .list_mut(Collection::Decisions)
+            .iter_mut()
+            .find(|d| d["id"] == did)
+            .unwrap();
+        d["answered_by"] = json!("user/x");
+    });
+    let s = e.serve();
+    let built = e.ok("central", &["build", "--print", "--no-hosts", "--local"]);
+    assert!(built.to_string().contains("PATCH-BODY"), "{built}");
+    let r = s.get("/status.json");
+    assert_eq!(r.status, 200, "{}", r.text);
+    for gone in ["todos", "needs_you", "bypass", "decided"] {
+        assert!(r.body.get(gone).is_none(), "{gone}: {}", r.text);
+    }
+    for leak in ["PATCH-BODY", "_auth\"", "_by\"", "passkey+stepup", "user/"] {
+        assert!(!r.text.contains(leak), "{leak}: {}", r.text);
+    }
+}
+
+#[test]
 fn status_json_is_the_derived_document_for_reads_only() {
     let e = Env::new();
     seed_status(&e);
@@ -3520,7 +3634,9 @@ fn status_json_is_the_derived_document_for_reads_only() {
     assert_eq!(r.body["roster"][0]["name"], "api");
     let built = e.ok("central", &["build", "--print", "--no-hosts", "--local"]);
     assert_eq!(r.body["policy"], built["policy"]);
-    assert_eq!(r.body["risks"], built["risks"]);
+    for k in ["title", "level", "detail", "due"] {
+        assert_eq!(r.body["risks"][0][k], built["risks"][0][k], "{k}");
+    }
     assert_eq!(r.body["deploys"], built["deploys"]);
 
     let mut forged = s.req("GET", "/status.json");

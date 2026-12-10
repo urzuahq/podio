@@ -563,7 +563,7 @@ fn actions_of(card: &Value) -> String {
                     "approve",
                     card,
                     &format!("Approve {short}"),
-                    &[("head", head)],
+                    &[("head", head), ("needs-gh", "1")],
                 ));
             }
             "answer" if card.get("page") == Some(&Value::Bool(false)) => {
@@ -699,10 +699,7 @@ fn card_html(card: &Value, now: i64) -> String {
             meta.push(format!("Due {}", esc(due)));
         }
         if since.is_some() {
-            meta.push(format!(
-                "waiting {}",
-                status::rel(s(card, "since"), true)
-            ));
+            meta.push(format!("waiting {}", status::rel(s(card, "since"), true)));
         }
     } else {
         meta.push(format!("since {}", when(card, "since")));
@@ -1037,6 +1034,17 @@ mod tests {
             "{blocked}"
         );
         assert!(!card_html(&card(Value::Null), 0).contains("data-action=\"accept\""));
+    }
+
+    #[test]
+    fn approve_needs_a_github_login_like_accept_and_apply() {
+        let gate = json!({"id": "pr:o/r#7@h", "subject": "pr:o/r#7", "kind": "gate", "title": "PR",
+            "actions": ["approve"], "head": "0123456789abcdef0123456789abcdef01234567"});
+        let h = card_html(&gate, 0);
+        assert!(
+            h.contains("data-action=\"approve\"") && h.contains("data-needs-gh=\"1\""),
+            "{h}"
+        );
     }
 
     #[test]

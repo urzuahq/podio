@@ -177,7 +177,7 @@ async fn status(State(app): State<Arc<App>>, h: HeaderMap) -> Response {
         return refuse(403, "not this page's address");
     }
     match app.snap.read() {
-        Ok(s) => reply(200, &s.status),
+        Ok(s) => reply(200, &super::status::public(&s.status)),
         Err(_) => refuse(500, "page unavailable"),
     }
 }

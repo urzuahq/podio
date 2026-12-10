@@ -2,6 +2,7 @@
 //! the clicking answerer's GitHub login, and push. The repo turns it on with `page.accept` in its
 //! config on the default branch, so a branch can't switch its own repo on.
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::LazyLock;
@@ -483,7 +484,7 @@ pub(crate) fn accept_check(acc: &Value) -> Value {
             let (title, summary) = record_summary(&text);
             json!({"ok": blocked.is_empty(), "blocked": blocked, "head": head, "repo": repo,
                    "config": config, "status": status, "title": title, "summary": summary,
-                   "url": format!("https://github.com/{repo}/blob/{head}/{record}")})
+                   "url": format!("https://github.com/{repo}/blob/{head}/{}", url_path(&record))})
         }
         Err(e) => {
             let start = e.len().saturating_sub(1000);
@@ -502,7 +503,7 @@ fn config_of(setup: &Setup) -> String {
 }
 
 static TRANSIENT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)timed out|push failed|fetch failed|worktree failed|could not read from remote")
+    Regex::new(r"(?i)timed out|push failed|fetch failed|worktree failed|could not read from remote|permission denied|index\.lock")
         .expect("pattern compiles")
 });
 
@@ -515,6 +516,19 @@ pub(crate) fn with_last_error(mut check: Value, err: &str) -> Value {
         check["blocked"] = json!(["the last try failed at this head with the default branch's current page.accept config; it re-arms when the branch or that config changes"]);
     }
     check
+}
+
+/// A repo path for a URL: every byte but unreserved ones and `/` percent-encoded.
+fn url_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for b in path.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~/".contains(&b) {
+            out.push(char::from(b));
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
 }
 
 static SUMMARY_HEADS: LazyLock<Regex> = LazyLock::new(|| {
@@ -927,9 +941,23 @@ mod tests {
             (c["ok"].clone(), c["error"].clone()),
             (json!(false), json!("`check` failed:\nbad"))
         );
-        let c = with_last_error(ok, "push failed:\nconnection reset");
+        let c = with_last_error(ok.clone(), "push failed:\nconnection reset");
         assert_eq!(c["ok"], true);
+        for local in [
+            "git commit failed: fatal: Unable to create '/w/.git/index.lock': File exists.",
+            "can't write /w/docs/rfc/x.md: Permission denied (os error 13)",
+        ] {
+            assert_eq!(with_last_error(ok.clone(), local)["ok"], true, "{local}");
+        }
         assert_eq!(c["error"], "push failed:\nconnection reset");
+    }
+
+    #[test]
+    fn a_record_url_encodes_its_path() {
+        assert_eq!(
+            url_path("docs/rfc/RFC 5 #1?é.md"),
+            "docs/rfc/RFC%205%20%231%3F%C3%A9.md"
+        );
     }
 
     #[test]

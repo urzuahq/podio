@@ -181,23 +181,31 @@ pub(crate) fn gh(args: &[&str]) -> (bool, String, String) {
 
 const READ_TOKEN_MAX_AGE: Duration = Duration::from_secs(10 * 60);
 const READ_TOKEN_CMD_TIMEOUT: Duration = Duration::from_secs(30);
+const READ_TOKEN_RETRY: Duration = Duration::from_secs(60);
 const FALLBACK_LOG_EVERY: Duration = Duration::from_secs(3600);
 
 static READ_SCOPE: OnceLock<String> = OnceLock::new();
 static READ_TOKEN: Mutex<ReadToken> = Mutex::new(ReadToken {
     token: None,
+    failed: None,
+    minting: false,
     fallback_logged: None,
 });
 static READ_TOKEN_DEAD: LazyLock<Regex> = LazyLock::new(|| ci(r"\b401\b|Bad credentials"));
+static READ_TOKEN_FORBIDDEN: LazyLock<Regex> =
+    LazyLock::new(|| ci(r"\b403\b|Resource not accessible by integration"));
 // The App may not see every repo the user does; those reads go to the user's login rather than reading as absent.
-static READ_TOKEN_DENIED: LazyLock<Regex> = LazyLock::new(|| {
-    ci(
-        r"\b40[34]\b|Not Found|Resource not accessible by integration|Could not resolve to a Repository",
-    )
+static READ_TOKEN_UNSEEN: LazyLock<Regex> =
+    LazyLock::new(|| ci(r"\b404\b|Not Found|Could not resolve to a Repository"));
+static TOKEN_LIKE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b(?:gh[opsur]_|github_pat_)[A-Za-z0-9_]+|[A-Za-z0-9_\-]{32,}")
+        .expect("pattern compiles")
 });
 
 struct ReadToken {
     token: Option<(String, Instant)>,
+    failed: Option<Instant>,
+    minting: bool,
     fallback_logged: Option<Instant>,
 }
 
@@ -220,56 +228,90 @@ fn read_fallback(t: &mut ReadToken, why: &str) {
     eprintln!("podio: github.read_fallback: {why}; reading as the user's gh login");
 }
 
-/// The token `github_read_token_cmd` prints, when `github_reads` is `app`; None means the
-/// user's gh login. It is kept for a few minutes and never logged.
-fn read_token() -> Option<String> {
-    if read_setting("github_reads") != "app" {
-        return None;
+/// What a failed token command printed on stderr, with every word it printed on stdout and
+/// anything shaped like a token redacted.
+fn token_cmd_error(out: &str, err: &str) -> String {
+    let mut err = err.trim().to_string();
+    for word in out.split_whitespace() {
+        err = err.replace(word, "[redacted]");
     }
-    let mut t = READ_TOKEN.lock().ok()?;
-    if let Some((tok, at)) = &t.token {
-        if at.elapsed() < READ_TOKEN_MAX_AGE {
-            return Some(tok.clone());
-        }
+    let err = TOKEN_LIKE.replace_all(&err, "[redacted]");
+    let mut start = err.len().saturating_sub(200);
+    while !err.is_char_boundary(start) {
+        start += 1;
     }
-    t.token = None;
+    err[start..].to_string()
+}
+
+/// Runs `github_read_token_cmd`: the token it printed, else why there is none.
+fn mint_read_token() -> Result<String, String> {
     let line = read_setting("github_read_token_cmd");
-    let argv = line
+    let Some(argv) = line
         .as_str()
         .and_then(shlex::split)
-        .filter(|a| !a.is_empty());
-    let Some(argv) = argv else {
-        read_fallback(&mut t, "github_read_token_cmd is not set");
-        return None;
+        .filter(|a| !a.is_empty())
+    else {
+        return Err("github_read_token_cmd is not set".into());
     };
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..]);
     crate::proof::tool_env(&mut cmd);
     let (ok, out, err) = run_bounded(cmd, READ_TOKEN_CMD_TIMEOUT);
     let tok = out.trim();
-    if !ok || tok.is_empty() || tok.split_whitespace().count() != 1 {
-        let mut err = err.trim().to_string();
-        for word in out.split_whitespace() {
-            err = err.replace(word, "[redacted]");
+    if ok && !tok.is_empty() && tok.split_whitespace().count() == 1 {
+        return Ok(tok.to_string());
+    }
+    let err = token_cmd_error(&out, &err);
+    Err(format!(
+        "github_read_token_cmd failed{}{}",
+        if tok.is_empty() {
+            ", no token printed"
+        } else {
+            ""
+        },
+        if err.is_empty() {
+            String::new()
+        } else {
+            format!(": {err}")
         }
-        let start = err.len().saturating_sub(200);
-        let why = format!(
-            "github_read_token_cmd failed{}{}",
-            if tok.is_empty() {
-                ", no token printed"
-            } else {
-                ""
-            },
-            err.get(start..)
-                .filter(|e| !e.is_empty())
-                .map(|e| format!(": {e}"))
-                .unwrap_or_default()
-        );
-        read_fallback(&mut t, &why);
+    ))
+}
+
+/// The token `github_read_token_cmd` prints, when `github_reads` is `app`; None means the
+/// user's gh login. A token is kept for a few minutes and never logged; a failed run is kept
+/// for a minute, and reads go to the user's login meanwhile and while another run is going.
+fn read_token() -> Option<String> {
+    if read_setting("github_reads") != "app" {
         return None;
     }
-    t.token = Some((tok.to_string(), Instant::now()));
-    Some(tok.to_string())
+    {
+        let mut t = READ_TOKEN.lock().ok()?;
+        if let Some((tok, at)) = &t.token {
+            if at.elapsed() < READ_TOKEN_MAX_AGE {
+                return Some(tok.clone());
+            }
+        }
+        t.token = None;
+        if t.minting || t.failed.is_some_and(|at| at.elapsed() < READ_TOKEN_RETRY) {
+            return None;
+        }
+        t.minting = true;
+    }
+    let minted = mint_read_token();
+    let mut t = READ_TOKEN.lock().ok()?;
+    t.minting = false;
+    match minted {
+        Ok(tok) => {
+            t.failed = None;
+            t.token = Some((tok.clone(), Instant::now()));
+            Some(tok)
+        }
+        Err(why) => {
+            t.failed = Some(Instant::now());
+            read_fallback(&mut t, &why);
+            None
+        }
+    }
 }
 
 fn gh_with(args: &[&str], token: Option<&str>) -> (bool, String, String) {
@@ -289,6 +331,16 @@ fn gh_with(args: &[&str], token: Option<&str>) -> (bool, String, String) {
 /// user's login when the token can't be had, is refused as invalid, or can't see the repo.
 /// Writes and reads whose answer depends on who asks use `gh`.
 pub(crate) fn gh_read(args: &[&str]) -> (bool, String, String) {
+    gh_read_as(args, true)
+}
+
+/// `gh_read` for a call whose 404 is an answer (a file that isn't there), not a refused token:
+/// only a 401 or 403 goes to the user's login.
+fn gh_read_probe(args: &[&str]) -> (bool, String, String) {
+    gh_read_as(args, false)
+}
+
+fn gh_read_as(args: &[&str], unseen_falls_back: bool) -> (bool, String, String) {
     let Some(token) = read_token() else {
         return gh(args);
     };
@@ -302,7 +354,9 @@ pub(crate) fn gh_read(args: &[&str]) -> (bool, String, String) {
                 t.token = None;
             }
         }
-    } else if !READ_TOKEN_DENIED.is_match(&se) {
+    } else if !(READ_TOKEN_FORBIDDEN.is_match(&se)
+        || (unseen_falls_back && READ_TOKEN_UNSEEN.is_match(&se)))
+    {
         return (ok, so, se);
     }
     if let Ok(mut t) = READ_TOKEN.lock() {
@@ -408,7 +462,7 @@ pub(crate) fn repo_config_text(repo: &str) -> Result<Option<String>, String> {
 /// `repo_config_text` with the path it was found at.
 pub(super) fn repo_config_found(repo: &str) -> Result<Option<(String, String)>, String> {
     for path in config_paths() {
-        let (ok, so, se) = gh_read(&["api", &format!("repos/{repo}/contents/{path}")]);
+        let (ok, so, se) = gh_read_probe(&["api", &format!("repos/{repo}/contents/{path}")]);
         if !ok {
             if se.contains("404") || se.contains("Not Found") {
                 continue;

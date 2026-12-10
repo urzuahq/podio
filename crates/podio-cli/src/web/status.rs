@@ -5,7 +5,7 @@
 use std::cell::Cell;
 use std::fmt::Write as _;
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use super::render::esc;
 use crate::records::clock;
@@ -605,6 +605,42 @@ fn problems(status: &Value) -> String {
         .map(|p| format!("<div class=\"item sub\">{}</div>", esc(&py_str(Some(p)))))
         .collect();
     section("problems", "Page problems", Some(ps.len()), &boxed(&rows))
+}
+
+/// The status document as `/status.json` serves it: only the keys the page renders, so no
+/// todo, decision or `*_by`/`*_auth` field reaches a reader that /cards.json wouldn't show.
+pub(super) fn public(status: &Value) -> Value {
+    const KEYS: [&str; 15] = [
+        "scope",
+        "headline",
+        "updated",
+        "timezone",
+        "policy",
+        "undelivered",
+        "risks",
+        "waiting_on",
+        "changes",
+        "domains",
+        "deploys",
+        "spend",
+        "observe",
+        "roster",
+        "problems",
+    ];
+    let Some(o) = status.as_object() else {
+        return Value::Null;
+    };
+    let mut out: serde_json::Map<String, Value> = KEYS
+        .iter()
+        .filter_map(|k| o.get(*k).map(|v| ((*k).to_string(), v.clone())))
+        .collect();
+    if let Some(rs) = out.get_mut("risks").and_then(Value::as_array_mut) {
+        for r in rs.iter_mut() {
+            *r = json!({"title": r.get("title"), "level": r.get("level"),
+                        "detail": r.get("detail"), "due": r.get("due")});
+        }
+    }
+    Value::Object(out)
 }
 
 /// The sections that sit between "Merged and decided" and "With the domains".

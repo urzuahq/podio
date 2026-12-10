@@ -73,6 +73,23 @@ struct LastTry {
     error: String,
 }
 
+impl LastTry {
+    /// A failure to keep; none without a config, since it could never be matched to one.
+    fn new(head: &str, config: Option<String>, error: &str) -> Option<Self> {
+        Some(LastTry {
+            head: head.to_string(),
+            config: config?,
+            error: clip_tail(error, 500).to_string(),
+        })
+    }
+
+    /// The error, when the card now shows this head and config.
+    fn at(&self, head: Option<&str>, config: Option<&str>) -> Option<&str> {
+        (head == Some(self.head.as_str()) && config == Some(self.config.as_str()))
+            .then_some(self.error.as_str())
+    }
+}
+
 /// An Apply or Accept card's last check, kept for `page.github_every` while what it checked (its
 /// patch, or its `accept` object) has the same sha256.
 #[derive(Debug)]
@@ -169,28 +186,28 @@ impl App {
             return;
         };
         let key = format!("{kind}:{id}");
-        match (error, config) {
-            (Some(e), Some(config)) => {
-                m.insert(
-                    key,
-                    LastTry {
-                        head: head.to_string(),
-                        config,
-                        error: clip_tail(e, 500).to_string(),
-                    },
-                );
+        match error.and_then(|e| LastTry::new(head, config, e)) {
+            Some(l) => {
+                m.insert(key, l);
             }
-            _ => {
+            None => {
                 m.remove(&key);
             }
         }
     }
 
     /// The error of a todo's last failed `kind` click, when it ran at this head and config.
-    fn last_try(&self, kind: &str, id: &str, head: Option<&str>, config: Option<&str>) -> Option<String> {
+    fn last_try(
+        &self,
+        kind: &str,
+        id: &str,
+        head: Option<&str>,
+        config: Option<&str>,
+    ) -> Option<String> {
         let m = self.tries.lock().ok()?;
-        let l = m.get(&format!("{kind}:{id}"))?;
-        (head == Some(l.head.as_str()) && config == Some(l.config.as_str())).then(|| l.error.clone())
+        m.get(&format!("{kind}:{id}"))?
+            .at(head, config)
+            .map(str::to_string)
     }
 
     /// Drops a todo's Apply check, so the next build checks its patch again.
@@ -225,7 +242,9 @@ impl App {
             let mut check = checked(&self.apply_checks, &id, sha256, now, every, paused, || {
                 crate::records::card::apply_check(ap)
             });
-            if let Some(e) = self.last_try("apply", &id, check["head"].as_str(), ap["sha256"].as_str()) {
+            if let Some(e) =
+                self.last_try("apply", &id, check["head"].as_str(), ap["sha256"].as_str())
+            {
                 check["error"] = json!(e);
             }
             c["id"] = json!(apply_card_id(c, check["head"].as_str()));
@@ -274,9 +293,12 @@ impl App {
             let mut check = checked(&self.accept_checks, &id, sha256, now, every, paused, || {
                 accept::accept_check(acc)
             });
-            if let Some(last) =
-                self.last_try("accept", &id, check["head"].as_str(), check["config"].as_str())
-            {
+            if let Some(last) = self.last_try(
+                "accept",
+                &id,
+                check["head"].as_str(),
+                check["config"].as_str(),
+            ) {
                 check = accept::with_last_error(check, &last);
             }
             c["id"] = json!(accept_card_id(c, check["head"].as_str()));
@@ -712,4 +734,31 @@ pub(crate) fn passkeys(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_last_try_shows_only_at_its_head_and_config() {
+        let l = LastTry::new("h1", Some("c1".into()), "push failed").unwrap();
+        assert_eq!(l.at(Some("h1"), Some("c1")), Some("push failed"));
+        assert_eq!(l.at(Some("h2"), Some("c1")), None);
+        assert_eq!(l.at(Some("h1"), Some("c2")), None);
+        assert_eq!(l.at(Some("h1"), None), None);
+        assert!(
+            LastTry::new("h1", None, "push failed").is_none(),
+            "no config means no match"
+        );
+    }
+
+    #[test]
+    fn a_last_try_keeps_the_last_500_bytes_on_a_char_boundary() {
+        let long = format!("{}é{}", "x".repeat(600), "y".repeat(499));
+        let l = LastTry::new("h", Some("c".into()), &long).unwrap();
+        assert_eq!(l.error, "y".repeat(499));
+        let l = LastTry::new("h", Some("c".into()), &"z".repeat(900)).unwrap();
+        assert_eq!(l.error.len(), 500);
+    }
 }
