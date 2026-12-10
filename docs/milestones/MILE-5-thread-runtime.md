@@ -1,6 +1,6 @@
 ---
 Stable-Id: 01M9DFDP1YQ687DAZ71MQ1HPW1
-Status: Planned
+Status: InProgress
 Phase: 6
 Track: rust-port
 Depends-on: MILE-2
@@ -18,7 +18,7 @@ Threads are launched and held to their profile by these; without them the cutove
 
 ## Done means
 
-- A thread launched by the Rust `podio launch` gets its filled prompt back after compaction, and its guard refuses what its profile refuses.
+- A thread launched by the Rust `podio launch` gets its filled prompt back after compaction, and its guard refuses what its profile refuses. — evidence: test:crates/podio-cli/tests/prompt.rs, test:crates/podio-cli/tests/machine.rs, test:crates/podio-cli/tests/guard.rs
 - The installer puts one release binary on every machine a scope lists.
 
 > **Revision log**
@@ -28,3 +28,4 @@ Threads are launched and held to their profile by these; without them the cutove
 > | 2026-12-09 | Initial record. | **structural** |
 > | 2026-12-10 | Target moved by RFC-5. | **editorial** |
 > | 2026-12-10 | Target moved to 2026-12-10: the port finishes today and shadow running starts tonight. | **editorial** |
+> | 2026-12-10 | First bullet met: `the_hook_reloads_the_launch_prompt_after_compaction` (`tests/prompt.rs`), `launch_starts_a_thread_with_the_filled_prompt_and_marks_it` (`tests/machine.rs`) and `an_enforced_rule_refuses_and_logs_once_per_window` (`tests/guard.rs`), from #53, #55, #56. Second bullet not met: no command installs the release binary on every machine a scope lists; `docs/cutover.md` does it by hand per machine. | **editorial** |
