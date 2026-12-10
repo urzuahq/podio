@@ -14,11 +14,11 @@ A **strategy** is how a task gets done and how its work is trusted. Every task r
 | Strategy | Who does the work | How podio trusts it |
 |---|---|---|
 | `subagent` | an agent you control, on your own machines | its receipts, checked at the PR head and audited at the scope's audit level (ADR-3) |
-| `outsourced` | a third party you don't control | a review by someone above the scope's trust floor, the payout that matches it and the pinned head (RFC-4 §4); podio never re-runs the work |
+| `outsourced` | a third party you don't control | a review by someone above the scope's trust floor, the payout that matches it and the pinned head (RFC-4 §4); podio never re-runs the work to settle it (a scope may still sample reviewers, §5) |
 
 The `outsourced` strategy ships with Task Market (taskmarket.dev) as its provider, because it is the market podio is built alongside and the only one today. Strategies are a framework, not a fixed list: a scope can configure the two that ship, and anyone can add a strategy of their own as a program plus config.
 
-Which strategy a task uses is configuration: a scope's rules pick one per task, and a domain may override it for a single task.
+Which strategy a task uses is configuration: a scope's routing rules pick one per task, and a domain may override it for a single task.
 
 ## Motivation
 
@@ -32,14 +32,14 @@ RFC-4 put the boundary in the right place (a domain dispatches a task; something
 
 ### 1. A strategy
 
-A strategy is a name, a kind and its config:
+A strategy is a name, a kind, the trust rule its work settles by, and its config:
 
 ```yaml
 strategies:
   subagent:
-    kind: subagent
+    kind: subagent               # trust: receipts
   taskmarket:
-    kind: outsourced
+    kind: outsourced             # trust: review
     provider: taskmarket
     trust:
       floor: {min_completed_jobs: 5, min_rating: 3}
@@ -48,14 +48,14 @@ strategies:
 
 - **`subagent`** is built in. It runs the task on the scope's own machines in whatever harness the scope launches threads with, and settles by receipts (ADR-3) at the scope's audit level.
 - **`outsourced`** posts the task to a provider through the adapter protocol (RFC-4 §3: `dispatch`, `status`, `collect`, `confirm`, `cancel`, JSON in and out) and settles by review (RFC-4 §4). podio ships the Task Market provider; another provider is another adapter program named in config (`provider: command`, `command: [...]`).
-- **A new strategy** is a program that speaks the same protocol, plus a `kind` that names its trust rule (`receipts` or `review`, or one a later record adds). Adding one changes config, not the engine.
+- **A new strategy** is `kind: command` with the program that speaks the same protocol, and a `trust` key naming its trust rule (`receipts` or `review`, or one a later record adds). The two shipped kinds fix their trust rule. Adding a strategy changes config, not the engine.
 
 ### 2. Choosing a strategy per task
 
-A task names its strategy, or the scope's rules choose one:
+A task names its strategy, or the scope's routing rules choose one:
 
 ```yaml
-strategy:
+routing:
   default: subagent
   rules:                         # first match wins
     - when: {disclosure: private}
@@ -68,8 +68,8 @@ strategy:
 
 - A rule matches on the task's own fields (task.v1): `class`, `disclosure`, `kind`, `repo`, and a reward ceiling.
 - `podio task dispatch <file> --strategy <name>` overrides the rules for one task; the override is recorded with the task.
-- A private task never goes to an `outsourced` strategy, whatever the rules say (RFC-4 §6).
-- RFC-4's fallback (re-post once, then run it yourself) is the `fallback` key.
+- A private task never goes to an `outsourced` strategy, whatever the rules say. This is stricter than RFC-4 §6, which allowed private or invite-only market tasks; that returns when a provider supports it and a later record says how.
+- RFC-4's fallback (re-post once, then run it yourself) is the `fallback` key. When the fallback runs the task under `subagent`, the domain gets that strategy's result; `blocked` with `unclaimed` comes back only when `then: none`.
 
 ### 3. Status words are fixed; strategies add reasons
 
@@ -84,7 +84,9 @@ A strategy declares its own **reason codes**, and each `failed`, `partial` or `b
 | outsourced | reviewer below the trust floor | `failed` | `reviewer_below_floor` |
 | outsourced | payout doesn't match the review | `failed` | `payout_mismatch` |
 | outsourced | head moved after the review | `failed` | `head_moved` |
-| outsourced | nobody claimed the task or its review | `blocked` | `unclaimed` |
+| outsourced | nobody claimed the task or its review, and the fallback is `none` | `blocked` | `unclaimed` |
+| outsourced | the review expired before anyone above the floor claimed it | `blocked` | `review_expired` |
+| outsourced | the reviewer's record fell below the floor before payout (the backstop re-read) | `failed` | `reviewer_dropped` |
 
 Reason codes are part of the strategy's declaration, so podio rejects a code a strategy didn't declare, and `podio strategy show <name>` lists them.
 
@@ -99,7 +101,7 @@ trust:
     guarded: {reviewer: panel, quorum: 2, floor: {min_completed_jobs: 25, min_rating: 4}}
 ```
 
-urzuahq's first setting is five completed jobs and a rating of at least three stars. Everything else in RFC-4 §4 (reviewer kinds, payout modes, the backstop re-read) is unchanged.
+urzuahq's first setting is five completed jobs and a rating of at least three stars. This supersedes RFC-4's placeholder floor fields (`verified_identity`, `min_rating_count` and a 0–100 rating); they can return as configuration when a provider reports them. Reviewer kinds, payout modes and the backstop re-read in RFC-4 §4 are unchanged.
 
 ### 5. Track records
 
@@ -115,6 +117,10 @@ urzuahq's first setting is five completed jobs and a rating of at least three st
 | `market` executor | an `outsourced` strategy (Task Market is the one podio ships) |
 | audit strategy (ADR-3) | audit level; config `audit.level` (`audit.strategy` read as an alias) |
 | `--executor` | `--strategy` |
+| `executors:` config | `strategies:` (and `routing:` for the rules) |
+| "track records belong to executors" (RFC-5 §5) | track records belong to strategies' agents and reviewers (§5) |
+
+ADR-3, RFC-4, RFC-5, MILE-3 and MILE-7 keep their wording as history; read them through this table. The README is updated with this record.
 
 ### 7. Not in this record
 
