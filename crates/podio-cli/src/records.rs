@@ -6,12 +6,14 @@ use crate::scope::Ctx;
 use common::{die, Res};
 
 mod brief;
+mod build;
 pub(crate) mod clock;
 pub(crate) mod common;
 pub(crate) mod config;
 mod decision;
 mod deploy;
 mod derive;
+mod derived;
 mod digest;
 mod gate;
 pub(crate) mod github;
@@ -83,16 +85,27 @@ pub(crate) enum Cmd {
     Policy(config::Policy),
     /// GitHub calls podio made, per scope and command, over the last hours.
     GhUsage(usage::Args),
+    /// Rebuild the status page from state, GitHub and the machines.
+    Build(build::BuildArgs),
+    /// Central's scheduled check: build, inbox (marked read), owed, undelivered, stale; exit 3 when nothing is new.
+    Pull(build::PullArgs),
 }
 
 pub(crate) fn run(cmd: Cmd, ctx: &Ctx) -> ExitCode {
-    finish(ctx, |ctx| execute(cmd, ctx))
+    match cmd {
+        Cmd::Pull(a) => finish_code(ctx, |ctx| build::run_pull(&a, ctx)),
+        cmd => finish(ctx, |ctx| execute(cmd, ctx)),
+    }
 }
 
 /// Runs a record command as the context's actor and prints its error, if any.
 pub(crate) fn finish(ctx: &Ctx, f: impl FnOnce(&Ctx) -> Res) -> ExitCode {
+    finish_code(ctx, |ctx| f(ctx).map(|()| ExitCode::SUCCESS))
+}
+
+fn finish_code(ctx: &Ctx, f: impl FnOnce(&Ctx) -> Res<ExitCode>) -> ExitCode {
     match checked(ctx).and_then(|()| f(ctx)) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(Error::Invalid { field, message }) if field.is_empty() => {
             eprintln!("podio: {message}");
             ExitCode::from(1)
@@ -136,6 +149,8 @@ fn execute(cmd: Cmd, ctx: &Ctx) -> Res {
             usage::run(&a);
             Ok(())
         }
+        Cmd::Build(a) => build::run_build(&a, ctx),
+        Cmd::Pull(_) => unreachable!("pull is run above"),
     }
 }
 

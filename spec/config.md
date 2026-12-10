@@ -59,6 +59,13 @@ Every number the engine uses is a key with a default. A key is read from **repo 
 | `kit.pull_timeout` | `duration` | `60s` | `scope` | how long one host's fast-forward of the kit may run |
 | `status.first_port` | `integer` | `8780` | `scope` | the first local port a status page may take |
 | `status.ports` | `integer` | `200` | `scope` | how many ports from status.first_port a status page may take |
+| `page.changes_shown` | `integer` | `12` | `scope` | how many recent changes the status page lists |
+| `page.decided_shown` | `integer` | `5` | `scope` | how many recent answers the status page lists |
+| `pull.stale_after` | `duration` | `24h` | `scope` | when an open decision or unanswered message counts as stale in a pull |
+| `pull.stall_after` | `duration` | `2h` | `scope` | idle, waiting or blocked this long counts as stalled |
+| `pull.overdue_after` | `duration` | `2h` | `scope` | when an hourly pull that hasn't arrived is a problem on the page |
+| `build.github_reserve_percent` | `integer` | `5` | `scope` | a build skips GitHub reads below this percent of the rate limit left |
+| `build.github_parallel` | `integer` | `8` | `scope` | how many PRs a build reads from GitHub at once |
 
 ## Types
 

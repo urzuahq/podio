@@ -11,9 +11,9 @@ use crate::scope::Ctx;
 
 mod doctor;
 pub(crate) mod exec;
-mod hosts;
+pub(crate) mod hosts;
 mod launch;
-mod security;
+pub(crate) mod security;
 pub(crate) mod status;
 
 pub(crate) type Result<T> = std::result::Result<T, String>;

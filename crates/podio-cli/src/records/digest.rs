@@ -122,7 +122,7 @@ fn float(x: f64) -> Value {
     Number::from_f64(x).map_or(Value::Null, Value::Number)
 }
 
-fn spend_report(st: &State, thread: &Value, now: i64) -> Res<Value> {
+pub(super) fn spend_report(st: &State, thread: &Value, now: i64) -> Res<Value> {
     let name = thread.get("name").cloned().unwrap_or(Value::Null);
     let budget = thread.get("budget").and_then(Value::as_f64).unwrap_or(0.0);
     let period = text(thread, "period").unwrap_or("week");

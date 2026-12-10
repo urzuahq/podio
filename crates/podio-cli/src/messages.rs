@@ -11,7 +11,7 @@ mod cost;
 mod deliver;
 pub(crate) mod expiry;
 mod inbox;
-mod ledger;
+pub(crate) mod ledger;
 mod out;
 pub(crate) use out::{indented, pretty};
 mod send;

@@ -72,6 +72,12 @@ pub(crate) enum Verb {
     Rm { name: String },
     /// The roster.
     List,
+    /// Retire the old steward threads and hand their PRs back to their domains.
+    RetireStewards {
+        /// Print what it would retire.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 fn parse_budget(v: &str) -> Res<(f64, Option<String>)> {
@@ -92,6 +98,9 @@ fn number(x: f64) -> Value {
 }
 
 pub(super) fn run(verb: Verb, ctx: &Ctx) -> Res {
+    if let Verb::RetireStewards { dry_run } = verb {
+        return retire_stewards(ctx, dry_run);
+    }
     if let Verb::List = verb {
         out(&Value::Array(super::read(ctx)?.list(Collection::Threads)?));
         return Ok(());
@@ -101,7 +110,7 @@ pub(super) fn run(verb: Verb, ctx: &Ctx) -> Res {
     let (name, fields): (&str, &[String]) = match &verb {
         Verb::Add { name, .. } | Verb::Rm { name } => (name, &[]),
         Verb::Set { name, fields, .. } => (name, fields),
-        Verb::List => unreachable!(),
+        Verb::List | Verb::RetireStewards { .. } => unreachable!(),
     };
     let budget = match &verb {
         Verb::Add { flags, .. } => flags
@@ -192,7 +201,7 @@ pub(super) fn run(verb: Verb, ctx: &Ctx) -> Res {
             log_change(st, &format!("{name} left the roster."));
             Ok(json!({"removed": name}))
         }
-        Verb::List => unreachable!(),
+        Verb::List | Verb::RetireStewards { .. } => unreachable!(),
     })?;
     out(&result);
     Ok(())
@@ -271,5 +280,140 @@ fn set_field(t: &mut serde_json::Map<String, Value>, roster: &[String], k: &str,
         return Ok(());
     }
     t.insert(k.into(), json!(v));
+    Ok(())
+}
+
+static STEWARD: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:steward/([a-z0-9][a-z0-9-]*?)(?:-\d+)?|([a-z0-9][a-z0-9-]*)-steward)$")
+        .expect("pattern compiles")
+});
+
+fn old_steward(t: &Value) -> bool {
+    let n = text(t, "name").unwrap_or("");
+    text(t, "tier") == Some("steward") || n.starts_with("steward/") || n.ends_with("-steward")
+}
+
+fn old_steward_domain(t: &Value) -> Option<String> {
+    if let Some(d) = text(t, "domain").filter(|d| !d.is_empty()) {
+        return Some(d.to_string());
+    }
+    let m = STEWARD.captures(text(t, "name").unwrap_or(""))?;
+    m.get(1)
+        .or_else(|| m.get(2))
+        .map(|g| g.as_str().to_string())
+}
+
+fn retire_stewards(ctx: &Ctx, dry_run: bool) -> Res {
+    let scope = ctx
+        .scope()
+        .map_err(|e| super::common::invalid(&e))?
+        .to_string();
+    let res = super::write(ctx, |st, _| {
+        let row = |t: &Value| {
+            json!({"name": t.get("name"), "thread_id": t.get("thread_id"), "env": t.get("env"),
+                   "link": t.get("link"), "domain": old_steward_domain(t),
+                   "prs": t.get("prs").filter(|p| super::common::is_set(Some(p))).cloned().unwrap_or_else(|| json!([]))})
+        };
+        let gone: Vec<usize> = st
+            .list(Collection::Threads)
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| old_steward(t) && text(t, "state") != Some("done"))
+            .map(|(i, _)| i)
+            .collect();
+        let res: Vec<Value> = gone
+            .iter()
+            .map(|&i| row(&st.list(Collection::Threads)[i]))
+            .collect();
+        if dry_run {
+            return Ok(res);
+        }
+        for (&i, r) in gone.iter().zip(&res) {
+            let t = obj(&mut st.list_mut(Collection::Threads)[i]);
+            t.insert("state".into(), json!("done"));
+            t.insert(
+                "note".into(),
+                json!(format!(
+                    "steward retired (decision 2140): PRs are back with {}",
+                    r["domain"].as_str().unwrap_or("central")
+                )),
+            );
+            t.insert("updated".into(), json!(now()));
+        }
+        if !gone.is_empty() {
+            log_change(
+                st,
+                &format!(
+                    "Retired {} steward thread{}; their PRs are back with their domains.",
+                    gone.len(),
+                    if gone.len() == 1 { "" } else { "s" }
+                ),
+            );
+        }
+        Ok(res)
+    })?;
+    if dry_run {
+        out(&json!({"dry_run": true, "retired": res}));
+        return Ok(());
+    }
+    let mut by: Vec<(String, Vec<String>)> = Vec::new();
+    for r in &res {
+        let dom = r["domain"].as_str().unwrap_or("").to_string();
+        let prs = r["prs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|p| p.as_str().map(str::to_string));
+        match by.iter_mut().find(|(d, _)| *d == dom) {
+            Some(e) => e.1.extend(prs),
+            None => by.push((dom, prs.collect())),
+        }
+    }
+    let exe = std::env::current_exe().map_err(|e| super::common::invalid(&e.to_string()))?;
+    let mut told = Vec::new();
+    for (dom, prs) in by {
+        if dom.is_empty() || prs.is_empty() {
+            continue;
+        }
+        let mut unique: Vec<String> = Vec::new();
+        for p in prs {
+            if !unique.contains(&p) {
+                unique.push(p);
+            }
+        }
+        let msg = format!(
+            "Stewards are retired (decision 2140). These PRs your stewards held are yours again: drive each to a Merge card or close it.\n{}",
+            unique.iter().map(|u| format!("- {u}")).collect::<Vec<_>>().join("\n")
+        );
+        let exe = exe.display().to_string();
+        let call = crate::machine::exec::Call::new(&[
+            exe.as_str(),
+            "send",
+            &dom,
+            "-",
+            "--kind",
+            "request",
+            "--ref",
+            "retire-stewards",
+            "--scope",
+            &scope,
+        ])
+        .stdin(msg);
+        use crate::machine::exec::Sys;
+        let r = crate::machine::exec::Real.run(&call);
+        told.push(match r {
+            Ok(r) if r.ok() => json!({"domain": dom, "delivered": true}),
+            Ok(r) => {
+                let why = if r.stderr.trim().is_empty() {
+                    r.stdout
+                } else {
+                    r.stderr
+                };
+                json!({"domain": dom, "delivered": false, "error": crate::machine::tail(&why, 500)})
+            }
+            Err(e) => json!({"domain": dom, "delivered": false, "error": format!("{e:?}")}),
+        });
+    }
+    out(&json!({"retired": res, "told": told}));
     Ok(())
 }
