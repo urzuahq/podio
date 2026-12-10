@@ -73,6 +73,27 @@ pub(crate) enum Verb {
         /// Print a one-time code that lets the first passkey enroll (15 minutes, 5 tries).
         #[arg(long, conflicts_with = "remove")]
         enroll_code: bool,
+        /// With --enroll-code: the code enrolls the first passkey on this origin's host name, for
+        /// a page moving to a new name while passkeys exist on the old one.
+        #[arg(long, value_name = "URL", requires = "enroll_code")]
+        origin: Option<String>,
+    },
+    /// Print the steps that give the status pages a Tailscale Service host name of their own.
+    /// Prints only: podio never changes Tailscale.
+    Host {
+        /// Print the steps; required, since nothing else is done.
+        #[arg(long)]
+        print: bool,
+        /// The scopes whose pages move. Default: every scope with a status page on this machine
+        /// (the global `--scope` and `PODIO_SCOPE` don't narrow it).
+        #[arg(value_name = "SCOPE")]
+        scopes: Vec<String>,
+        /// The service's name, without `svc:`; one per machine that serves pages.
+        #[arg(long, default_value = "podio")]
+        service: String,
+        /// The tailnet's DNS suffix (`<tailnet>.ts.net`); default: what `tailscale status` says.
+        #[arg(long, value_name = "SUFFIX")]
+        tailnet: Option<String>,
     },
 }
 
@@ -83,7 +104,24 @@ pub(super) fn run(verb: Verb, ctx: &Ctx) -> Res {
             remove,
             json,
             enroll_code,
-        } => crate::web::passkeys(ctx, remove.as_deref(), json, enroll_code).or_else(die),
+            origin,
+        } => crate::web::passkeys(ctx, remove.as_deref(), json, enroll_code, origin.as_deref())
+            .or_else(die),
+        Verb::Host {
+            print,
+            scopes,
+            service,
+            tailnet,
+        } => crate::machine::pagehost::print(
+            ctx,
+            &crate::machine::pagehost::Want {
+                print,
+                scopes,
+                service,
+                tailnet,
+            },
+        )
+        .or_else(die),
     }
 }
 

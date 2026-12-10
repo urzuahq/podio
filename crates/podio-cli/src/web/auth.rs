@@ -1,6 +1,7 @@
 //! Passkey (`WebAuthn`) sign-in for the page servers on this machine: one credential file and one
 //! session file under `~/.config/podio`, shared by every scope's page, so a passkey enrolled on one
-//! page signs in to all of them (the rpId is the host name, and cookies ignore ports).
+//! page signs in to every page on the same host name (the rpId is the host name, and cookies
+//! ignore ports). A session counts only on the rpId of the passkey that opened it.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
@@ -101,6 +102,22 @@ struct Enroll {
     code_hash: String,
     expires: i64,
     tries: u32,
+    /// The rpId the code enrolls on; None only for the machine's first passkey, on any rpId.
+    #[serde(default)]
+    rp_id: Option<String>,
+}
+
+impl Enroll {
+    fn live(&self, now: i64) -> bool {
+        self.expires > now && self.tries < ENROLL_TRIES
+    }
+
+    fn fits(&self, creds: &[Cred], rp_id: &str) -> bool {
+        match &self.rp_id {
+            None => creds.is_empty(),
+            Some(r) => r == rp_id && !creds.iter().any(|c| c.rp_id == rp_id),
+        }
+    }
 }
 
 /// The files that hold credentials, sessions and the first-enrollment code.
@@ -174,11 +191,22 @@ impl Files {
         Ok(self.read::<Creds>("passkeys.json")?.credentials)
     }
 
-    /// A one-time code that lets the first passkey enroll; it replaces any earlier code.
-    pub(crate) fn new_enroll_code(&self, now: i64) -> Result<String> {
+    /// A one-time code that lets the first passkey enroll: the machine's first, on any rpId, or
+    /// with `rp_id` the first on that host name, which a page moving to a new name needs since a
+    /// session on its old name never counts there. It replaces any earlier code.
+    pub(crate) fn new_enroll_code(&self, now: i64, rp_id: Option<&str>) -> Result<String> {
         let _l = self.lock()?;
-        if !self.credentials()?.is_empty() {
-            return err("a passkey exists: add another from the page while signed in with it");
+        let creds = self.credentials()?;
+        match rp_id {
+            None if !creds.is_empty() => {
+                return err("a passkey exists: add another from the page while signed in with it, or make a code for a new host name with --origin");
+            }
+            Some(r) if creds.iter().any(|c| c.rp_id == r) => {
+                return err(format!(
+                    "a passkey exists on {r}: add another from the page while signed in with it"
+                ));
+            }
+            _ => {}
         }
         let raw = random(12)?;
         let code: String = raw
@@ -192,25 +220,30 @@ impl Files {
                 code_hash: hash_hex(&normal_code(&code)),
                 expires: now + ENROLL_TTL_SECS,
                 tries: 0,
+                rp_id: rp_id.map(str::to_string),
             },
         )?;
         Ok(code)
     }
 
-    fn enroll_pending(&self, now: i64) -> bool {
+    fn enroll_pending(&self, creds: &[Cred], rp_id: &str, now: i64) -> bool {
         self.read::<Option<Enroll>>("page-enroll.json")
             .ok()
             .flatten()
-            .is_some_and(|e| e.expires > now && e.tries < ENROLL_TRIES)
+            .is_some_and(|e| e.live(now) && e.fits(creds, rp_id))
     }
 
-    /// Spends one try of the code; true only for the right, live code, which is then used up.
-    fn take_enroll_code(&self, code: &str, now: i64) -> Result<bool> {
+    /// Spends one try of the code; true only for the right, live code made for this rpId, which
+    /// is then used up.
+    fn take_enroll_code(&self, code: &str, creds: &[Cred], rp_id: &str, now: i64) -> Result<bool> {
         let Some(mut e) = self.read::<Option<Enroll>>("page-enroll.json")? else {
             return Ok(false);
         };
-        if e.expires <= now || e.tries >= ENROLL_TRIES {
+        if !e.live(now) {
             let _ = std::fs::remove_file(self.path("page-enroll.json"));
+            return Ok(false);
+        }
+        if !e.fits(creds, rp_id) {
             return Ok(false);
         }
         if same(
@@ -226,10 +259,13 @@ impl Files {
         Ok(false)
     }
 
+    /// The live session a cookie names, for this login on this rpId: a cookie from the page's old
+    /// host name, where other servers may have seen it, opens nothing on the new one.
     pub(crate) fn session_of(
         &self,
         token: Option<&str>,
         login: Option<&str>,
+        rp_id: &str,
         now: i64,
     ) -> Option<Session> {
         let (token, login) = (token?, login?);
@@ -247,7 +283,7 @@ impl Files {
         let creds = self.credentials().ok()?;
         creds
             .iter()
-            .any(|c| c.id == s.credential && c.login == s.login)
+            .any(|c| c.id == s.credential && c.login == s.login && c.rp_id == rp_id)
             .then_some(s)
     }
 
@@ -522,9 +558,14 @@ impl Auth {
         }
     }
 
-    pub(crate) fn needs_code(&self, now: i64) -> Result<(bool, bool)> {
-        let empty = self.files.credentials()?.is_empty();
-        Ok((empty, empty && self.files.enroll_pending(now)))
+    /// Whether this rpId has no passkey yet, and whether a code that enrolls one is pending.
+    pub(crate) fn needs_code(&self, site: &Site, now: i64) -> Result<(bool, bool)> {
+        let creds = self.files.credentials()?;
+        let first = !creds.iter().any(|c| c.rp_id == site.rp_id);
+        Ok((
+            first,
+            first && self.files.enroll_pending(&creds, &site.rp_id, now),
+        ))
     }
 
     pub(crate) fn register_options(
@@ -535,9 +576,13 @@ impl Auth {
         now: i64,
     ) -> Result<(String, CreationChallengeResponse)> {
         let creds = self.files.credentials()?;
-        if creds.is_empty() {
-            if !self.files.enroll_pending(now) {
-                return err("no passkey is set up yet: run `podio page passkeys --enroll-code` on the machine and enter the code it prints");
+        if !creds.iter().any(|c| c.rp_id == site.rp_id) {
+            if !self.files.enroll_pending(&creds, &site.rp_id, now) {
+                return err(if creds.is_empty() {
+                    "no passkey is set up yet: run `podio page passkeys --enroll-code` on the machine and enter the code it prints".to_string()
+                } else {
+                    format!("no passkey is set up on {} yet: run `podio page passkeys --enroll-code --origin {}` on the machine and enter the code it prints", site.rp_id, site.origin_text())
+                });
             }
         } else if !has_session {
             return err("a passkey exists: sign in with it before adding another");
@@ -572,11 +617,14 @@ impl Auth {
         let id = cred_key(&passkey)?;
         let _l = self.files.lock()?;
         let mut doc = self.files.read::<Creds>("passkeys.json")?;
-        let first = doc.credentials.is_empty();
+        let first = !doc.credentials.iter().any(|c| c.rp_id == site.rp_id);
         if first {
             let code = body.code.as_deref().unwrap_or_default();
-            if !self.files.take_enroll_code(code, now)? {
-                return err("wrong or expired enrollment code: run `podio page passkeys --enroll-code` for a new one");
+            if !self
+                .files
+                .take_enroll_code(code, &doc.credentials, &site.rp_id, now)?
+            {
+                return err(format!("wrong or expired enrollment code: run `podio page passkeys --enroll-code --origin {}` for a new one", site.origin_text()));
             }
         } else if !has_session {
             return err("a passkey exists: sign in with it before adding another");

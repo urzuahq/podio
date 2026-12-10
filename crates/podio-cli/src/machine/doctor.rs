@@ -202,6 +202,7 @@ pub(super) fn run(sys: &dyn Sys, _ctx: &Ctx) -> Result<(), Exit> {
         .map(|e| e.path())
         .collect();
     dirs.sort();
+    let mut pages = Vec::new();
     for d in &dirs {
         if let Some(port) = page_port(d) {
             let name = d.file_name().and_then(|n| n.to_str()).unwrap_or_default();
@@ -210,6 +211,9 @@ pub(super) fn run(sys: &dyn Sys, _ctx: &Ctx) -> Result<(), Exit> {
                 serving(port),
                 &format!("podio status init {name}"),
             );
+            if let Ok(p) = super::pagehost::page_of(name) {
+                pages.push(p);
+            }
         }
     }
     let file = crate::paths::state_file().unwrap_or_else(|_| "state.db".into());
@@ -233,6 +237,13 @@ pub(super) fn run(sys: &dyn Sys, _ctx: &Ctx) -> Result<(), Exit> {
                 "podio pr add <url> --garita - --scope {scope}, or the owning domain re-runs `podio ready <url>@<head>`, for: {}",
                 urls.join(", ")
             ),
+        );
+    }
+    if have("tailscale") {
+        r.notes.extend(
+            super::pagehost::doctor_notes(sys, &pages)
+                .into_iter()
+                .map(Value::from),
         );
     }
     let failed: Vec<Value> = r
