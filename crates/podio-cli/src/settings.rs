@@ -205,7 +205,7 @@ pub(crate) static KEYS: &[Key] = &[
         Kind::List(PERSON),
         "[\"rulesets\",\"workflows\",\"secrets\",\"accept\"]",
         Where::Scope,
-        "which categories make a card for the person",
+        "the categories that label a todo or decision card (every open todo and decision is a card)",
     ),
     key(
         "page.gate_check",

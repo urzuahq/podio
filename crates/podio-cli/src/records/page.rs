@@ -93,7 +93,6 @@ fn clock_time(s: &str) -> Option<(i64, i64)> {
 }
 
 struct Config {
-    person: Vec<String>,
     stale_after: i64,
     merged_window: i64,
     merged_reset: Option<(i64, i64)>,
@@ -130,13 +129,8 @@ fn config(st: &State) -> Config {
         _ => 86_400,
     };
     let text_of = |v: Value| v.as_str().unwrap_or_default().to_string();
-    let person = get("page.person")
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(str::to_string)
-        .collect();
+    // Still listed under `config`: categories label cards but no longer decide which items are cards.
+    get("page.person");
     let stale_after = secs(&get("page.stale_after"));
     let merged_window = secs(&get("page.merged_window"));
     let merged_reset = get("page.merged_reset").as_str().and_then(clock_time);
@@ -158,7 +152,6 @@ fn config(st: &State) -> Config {
         })
         .collect();
     Config {
-        person,
         stale_after,
         merged_window,
         merged_reset,
@@ -555,6 +548,38 @@ fn pr_rows(st: &State) -> Vec<Pr<'_>> {
     rows
 }
 
+/// Why an open merge todo's PR is on For you when its gate doesn't itself ask for a person.
+fn merge_todo_reason(gate: Option<&Value>, check: &str, short: &str) -> (String, Value) {
+    let Some(g) = gate else {
+        return (
+            format!("gate verdict unavailable on {short}: GitHub wasn't read"),
+            json!(["review", "approve"]),
+        );
+    };
+    match g["status"].as_str() {
+        _ if g["conclusion"] == "SUCCESS" => (
+            format!("{check} is green on {short}; the owning domain merges it"),
+            json!(["review"]),
+        ),
+        Some("ok") if g["given"] == true => (
+            format!("approved on {short}; the owning domain merges once {check} is green"),
+            json!(["review"]),
+        ),
+        Some("ok") => (
+            format!("{check} hasn't passed on {short}, and its report says no person is needed"),
+            json!(["review", "approve"]),
+        ),
+        status => (
+            format!(
+                "gate verdict unavailable on {short} ({}): {}",
+                status.unwrap_or("unknown"),
+                text(g, "reason").unwrap_or("the gate's report couldn't be read")
+            ),
+            json!(["review", "approve"]),
+        ),
+    }
+}
+
 fn pr_item(scan: &mut Scan<'_>, row: &Pr<'_>, live: Option<&Value>, github_ok: bool) {
     let doc = row.doc;
     let field = |k: &str| doc.and_then(|d| d.get(k)).filter(|v| !v.is_null());
@@ -613,8 +638,9 @@ fn pr_item(scan: &mut Scan<'_>, row: &Pr<'_>, live: Option<&Value>, github_ok: b
             && g["needs_person"] == true
             && g["given"] == false
     });
-    if needs {
-        let g = gate.unwrap_or(Value::Null);
+    let short = head.as_deref().map_or("", |h| &h[..h.len().min(7)]);
+    let shown = if needs {
+        let g = gate.clone().unwrap_or(Value::Null);
         let paths: Vec<String> = g["requires"]
             .as_array()
             .into_iter()
@@ -626,7 +652,27 @@ fn pr_item(scan: &mut Scan<'_>, row: &Pr<'_>, live: Option<&Value>, github_ok: b
         } else {
             paths.join(", ")
         };
-        let short = head.as_deref().map_or("", |h| &h[..h.len().min(7)]);
+        Some((
+            format!(
+                "{} on {short} needs a person (approved {} of {}): {named}",
+                scan.cfg.gate_check,
+                g["approved"].as_u64().unwrap_or(0),
+                g["approvals"].as_u64().unwrap_or(1).max(1),
+            ),
+            json!(["review", "approve"]),
+        ))
+    } else if row.todo.is_some() {
+        // An open merge todo is the person's: a missing verdict shows the card, never hides it.
+        Some(merge_todo_reason(
+            gate.as_ref(),
+            &scan.cfg.gate_check,
+            short,
+        ))
+    } else {
+        None
+    };
+    if let Some((reason, actions)) = shown {
+        let g = gate.unwrap_or(Value::Null);
         let mut card = Map::new();
         card.insert("id".into(), json!(identity(&subject, head.as_deref())));
         card.insert("subject".into(), json!(subject));
@@ -641,19 +687,11 @@ fn pr_item(scan: &mut Scan<'_>, row: &Pr<'_>, live: Option<&Value>, github_ok: b
         }
         card.insert("domain".into(), json!(owner));
         card.insert("since".into(), json!(since.map(clock::iso)));
-        card.insert(
-            "reason".into(),
-            json!(format!(
-                "{} on {short} needs a person (approved {} of {}): {named}",
-                scan.cfg.gate_check,
-                g["approved"].as_u64().unwrap_or(0),
-                g["approvals"].as_u64().unwrap_or(1).max(1),
-            )),
-        );
+        card.insert("reason".into(), json!(reason));
         card.insert("requires".into(), g["requires"].clone());
         card.insert("setting".into(), g["setting"].clone());
         card.insert("gate".into(), g);
-        card.insert("actions".into(), json!(["review", "approve"]));
+        card.insert("actions".into(), actions);
         scan.cards.push(Value::Object(card));
         return;
     }
@@ -703,58 +741,44 @@ fn record_item(scan: &mut Scan<'_>, doc: &Value, kind: &str) {
         category(doc)
     };
     let since = epoch(doc.get("since"));
-    if policy || cat.is_some_and(|c| scan.cfg.person.iter().any(|p| p == c)) {
-        let mut card = Map::new();
-        card.insert("id".into(), json!(identity(&subject, version.as_deref())));
-        card.insert("subject".into(), json!(subject));
-        card.insert("version".into(), json!(version));
-        card.insert("kind".into(), json!(kind));
-        card.insert("category".into(), json!(cat));
-        card.insert(
-            "title".into(),
-            doc.get("title").cloned().unwrap_or(Value::Null),
-        );
-        card.insert("domain".into(), json!(domain));
-        card.insert("since".into(), json!(since.map(clock::iso)));
-        for k in [
-            "why",
-            "what",
-            "recommendation",
-            "replies",
-            "steps",
-            "links",
-            "accept",
-            "apply",
-            "urgent",
-        ] {
-            if let Some(v) = doc.get(k).filter(|v| is_set(Some(v))) {
-                card.insert(k.into(), v.clone());
-            }
-        }
-        let actions = if kind == "decision" {
-            json!(["answer"])
-        } else if is_set(doc.get("accept")) {
-            json!(["accept", "done", "skip", "note"])
-        } else if is_set(doc.get("apply")) {
-            json!(["apply", "done", "skip", "note"])
-        } else {
-            json!(["done", "skip", "note"])
-        };
-        card.insert("actions".into(), actions);
-        scan.cards.push(Value::Object(card));
-        return;
-    }
-    let mut item = Map::new();
-    item.insert("subject".into(), json!(subject));
-    item.insert("kind".into(), json!(kind));
-    item.insert("version".into(), json!(version));
-    item.insert(
+    let mut card = Map::new();
+    card.insert("id".into(), json!(identity(&subject, version.as_deref())));
+    card.insert("subject".into(), json!(subject));
+    card.insert("version".into(), json!(version));
+    card.insert("kind".into(), json!(kind));
+    card.insert("category".into(), json!(cat));
+    card.insert(
         "title".into(),
         doc.get("title").cloned().unwrap_or(Value::Null),
     );
-    item.insert("category".into(), json!(cat));
-    item.insert("domain".into(), json!(domain));
-    scan.owned(domain, item, since);
+    card.insert("domain".into(), json!(domain));
+    card.insert("since".into(), json!(since.map(clock::iso)));
+    for k in [
+        "why",
+        "what",
+        "recommendation",
+        "replies",
+        "steps",
+        "links",
+        "accept",
+        "apply",
+        "urgent",
+    ] {
+        if let Some(v) = doc.get(k).filter(|v| is_set(Some(v))) {
+            card.insert(k.into(), v.clone());
+        }
+    }
+    let actions = if kind == "decision" {
+        json!(["answer"])
+    } else if is_set(doc.get("accept")) {
+        json!(["accept", "done", "skip", "note"])
+    } else if is_set(doc.get("apply")) {
+        json!(["apply", "done", "skip", "note"])
+    } else {
+        json!(["done", "skip", "note"])
+    };
+    card.insert("actions".into(), actions);
+    scan.cards.push(Value::Object(card));
 }
 
 fn merged_from(cfg: &Config, now: i64) -> i64 {
