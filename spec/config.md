@@ -39,6 +39,16 @@ Every number the engine uses is a key with a default. A key is read from **repo 
 | `page_wake` | `enum` | `follow` | `scope` | always: a page action wakes the thread that owns it; follow: central follows central_wake |
 | `deploy` | `enum` | `ask` | `scope` | deploy policy; loosening it waits for the person on the page |
 | `release` | `enum` | `deploy` | `scope` | who releases: the deploy thread or the domain; loosening it waits for the person on the page |
+| `routing.default` | `text` | `subagent` | `scope` | the strategy a task dispatched without --strategy uses |
+| `strategies.<name>.kind` | `enum` | `unset` | `scope` | how a strategy runs a task; subagent and outsourced are built in under their own names |
+| `strategies.<name>.provider` | `enum` | `taskmarket` | `scope` | the adapter an outsourced strategy posts tasks through |
+| `strategies.<name>.command` | `list` | `unset` | `scope` | the adapter program and its arguments, for provider command or kind command |
+| `strategies.<name>.trust` | `enum` | `unset` | `scope` | the trust rule a kind command strategy settles by |
+| `strategies.<name>.network` | `text` | `base-sepolia` | `scope` | the Task Market network the taskmarket provider posts to |
+| `strategies.<name>.cli` | `list` | `["taskmarket"]` | `scope` | the Task Market CLI and any leading arguments, e.g. node,/path/to/dist/index.js |
+| `strategies.<name>.duration` | `duration` | `72h` | `scope` | how long a posted task stays open when the task names no deadline |
+| `strategies.<name>.timeout` | `integer` | `300` | `scope` | seconds one adapter call may run |
+| `strategies.<name>.spend.runner_cap` | `amount` | `unset` | `scope` | the largest reward one dispatched task may carry; unset refuses none |
 
 ## Types
 
@@ -50,8 +60,9 @@ Every number the engine uses is a key with a default. A key is read from **repo 
 - `time-of-day`: `HH:MM`, 24 hours.
 - `map`: `name=value` pairs on the command line, an object in storage. `github_logins` and `pr_owners` may be empty; an empty `pr_owners` clears it.
 - `text`: a non-empty string. `unset` in the default column means the key does nothing until set.
+- `amount`: a decimal string such as `5` or `2.50`.
 
-`domains.<name>.prs` stands for one key per domain.
+`domains.<name>.prs` stands for one key per domain, and `strategies.<name>.*` for one set per strategy ([task.md](task.md#strategies)).
 
 ## Writes
 

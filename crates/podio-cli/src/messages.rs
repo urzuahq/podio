@@ -16,7 +16,7 @@ mod out;
 pub(crate) use out::pretty;
 mod send;
 mod spend;
-mod time;
+pub(crate) mod time;
 mod waiting;
 
 pub(crate) type Result<T> = std::result::Result<T, String>;

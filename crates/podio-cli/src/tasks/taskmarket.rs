@@ -1,0 +1,528 @@
+//! The built-in Task Market provider: each adapter verb runs the Task Market CLI
+//! (`<cli> --network <net> task ...`), which prints `{"ok":true,"data":...}` on stdout, or
+//! `{"ok":false,"error":...}` on stderr and exits 1.
+
+use std::process::Command;
+use std::time::Duration;
+
+use podio_contracts::task::Disclosure;
+use podio_contracts::Task;
+use serde_json::{json, Map, Value};
+
+use super::adapter::{self, Refusal, Reply, Verb};
+use super::strategy::TaskMarket;
+use crate::messages::time;
+
+const DESCRIPTION_MAX: usize = 10_000;
+const USDC_DECIMALS: usize = 6;
+const MAX_HOURS: u64 = 365 * 24;
+
+pub(crate) fn call(tm: &TaskMarket, verb: Verb, request: &Value, limit: Duration) -> Reply {
+    match verb {
+        Verb::Dispatch => dispatch(tm, request, limit),
+        Verb::Status => status(tm, handle(request)?, limit),
+        Verb::Collect => collect(tm, handle(request)?, limit),
+        Verb::Confirm | Verb::Cancel => Err(Refusal::new(format!(
+            "the taskmarket provider doesn't {} yet: it moves money, and comes with review \
+             settlement (MILE-7). Run it by hand: taskmarket --network {} task {} <handle>",
+            verb.name(),
+            tm.network,
+            if verb == Verb::Confirm {
+                "accept"
+            } else {
+                "cancel"
+            },
+        ))),
+    }
+}
+
+fn handle(request: &Value) -> Result<&str, Refusal> {
+    request
+        .get("handle")
+        .and_then(Value::as_str)
+        .filter(|h| {
+            h.starts_with("0x") && h.len() > 2 && h[2..].bytes().all(|b| b.is_ascii_hexdigit())
+        })
+        .ok_or_else(|| Refusal::new("a Task Market handle is a 0x task id"))
+}
+
+/// One CLI call: the envelope's `data`, or the failure envelope as the refusal.
+fn cli(tm: &TaskMarket, args: &[&str], key: Option<&str>, limit: Duration) -> Reply {
+    let (program, lead) = tm
+        .cli
+        .split_first()
+        .ok_or_else(|| Refusal::new("strategies.<name>.cli is empty"))?;
+    let mut cmd = Command::new(program);
+    cmd.args(lead).args(["--network", &tm.network]).args(args);
+    match key {
+        Some(k) => cmd.env("TASKMARKET_IDEMPOTENCY_KEY", k),
+        None => cmd.env_remove("TASKMARKET_IDEMPOTENCY_KEY"),
+    };
+    let what = format!(
+        "taskmarket {}",
+        args.iter().take(2).copied().collect::<Vec<_>>().join(" ")
+    );
+    let run = adapter::run(cmd, "", limit).map_err(|e| Refusal::new(format!("{what}: {e}")))?;
+    let envelope = |text: &str| {
+        text.lines().rev().find_map(|l| {
+            serde_json::from_str::<Value>(l.trim())
+                .ok()
+                .filter(Value::is_object)
+        })
+    };
+    if let Some(ok) = envelope(&run.stdout).filter(|e| e["ok"] == true) {
+        if run.success {
+            return Ok(ok.get("data").cloned().unwrap_or(Value::Null));
+        }
+    }
+    match envelope(&run.stderr).or_else(|| envelope(&run.stdout)) {
+        Some(e) if e["ok"] == false => Err(Refusal {
+            message: format!(
+                "{what}: {}",
+                e["error"].as_str().unwrap_or("failed without a message")
+            ),
+            detail: e,
+        }),
+        _ => Err(Refusal::new(format!(
+            "{what} printed no result: {}",
+            adapter::tail(if run.stderr.trim().is_empty() {
+                &run.stdout
+            } else {
+                &run.stderr
+            })
+        ))),
+    }
+}
+
+/// `amount` in USDC base units, or None when it isn't a positive amount USDC can hold.
+pub(crate) fn base_units(amount: &str) -> Option<u128> {
+    let (whole, frac) = amount.split_once('.').unwrap_or((amount, ""));
+    if whole.is_empty() || frac.len() > USDC_DECIMALS || !crate::settings::is_amount(amount) {
+        return None;
+    }
+    let scaled = format!("{whole}{frac:0<USDC_DECIMALS$}");
+    scaled.parse::<u128>().ok().filter(|&n| n > 0)
+}
+
+fn shown(arg: &str) -> String {
+    if !arg.is_empty()
+        && arg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_./=:@+,".contains(&b))
+    {
+        arg.to_string()
+    } else {
+        Value::from(arg).to_string()
+    }
+}
+
+/// The task as a worker reads it: the brief, then what it is judged against and how to deliver.
+pub(crate) fn description(task: &Task) -> String {
+    let mut d = format!("{}\n\n## Acceptance\n\n", task.brief.trim_end());
+    for a in &task.acceptance {
+        d.push_str(&format!("- {}: {}\n", a.id, a.text));
+    }
+    if !task.checks.is_empty() {
+        d.push_str("\n## Checks\n\nEach must pass, run from the repo root unless a directory is named:\n\n");
+        for c in &task.checks {
+            let line: Vec<String> = c.command.iter().map(|a| shown(a)).collect();
+            let at = c
+                .cwd
+                .as_ref()
+                .map(|w| format!(" (in {w})"))
+                .unwrap_or_default();
+            d.push_str(&format!("- {}: `{}`{at}\n", c.id, line.join(" ")));
+        }
+    }
+    d.push_str(&format!(
+        "\n## Scope\n\nMay change: {}\n",
+        task.touch.allow.join(", ")
+    ));
+    if !task.touch.deny.is_empty() {
+        d.push_str(&format!(
+            "Must not change: {}\n",
+            task.touch.deny.join(", ")
+        ));
+    }
+    d.push_str(&format!(
+        "\n## Deliver\n\nOpen a pull request on https://github.com/{} against `{}`, starting from \
+         commit {}, and submit it to this task as a pull_request artifact at its head commit.\n\n\
+         podio task {} (attempt {})\n",
+        task.repo, task.base.git_ref, task.base.commit, task.id, task.attempt
+    ));
+    d
+}
+
+fn hours(task: &Task, tm: &TaskMarket) -> Result<u64, Refusal> {
+    let secs = match &task.deadline {
+        Some(at) => {
+            let left = time::parse(at)
+                .ok_or_else(|| Refusal::new(format!("deadline {at} doesn't parse")))?
+                - time::now();
+            if left < 3600.0 {
+                return Err(Refusal::new(format!(
+                    "deadline {at} is less than an hour away; Task Market tasks run whole hours"
+                )));
+            }
+            // Whole hours, rounded down, so the market closes before the deadline.
+            (left / 3600.0).floor() as u64 * 3600
+        }
+        None => tm.duration,
+    };
+    let h = secs.div_ceil(3600).max(1);
+    if h > MAX_HOURS {
+        return Err(Refusal::new(format!(
+            "a Task Market task runs at most {MAX_HOURS} hours"
+        )));
+    }
+    Ok(h)
+}
+
+fn dispatch(tm: &TaskMarket, request: &Value, limit: Duration) -> Reply {
+    let task = Task::from_json(&request["task"].to_string())
+        .map_err(|e| Refusal::new(format!("task: {e}")))?;
+    if task.disclosure == Disclosure::Private {
+        return Err(Refusal::new(
+            "a private task never goes to an outsourced strategy (RFC-6 section 2)",
+        ));
+    }
+    let reward = task
+        .reward
+        .as_ref()
+        .ok_or_else(|| Refusal::new("a Task Market task needs a reward"))?;
+    if reward.currency != "USDC" {
+        return Err(Refusal::new(format!(
+            "Task Market pays in USDC; the task's reward is in {}",
+            reward.currency
+        )));
+    }
+    let units = base_units(&reward.amount).ok_or_else(|| {
+        Refusal::new(format!(
+            "reward {}: a positive amount with at most {USDC_DECIMALS} decimals",
+            reward.amount
+        ))
+    })?;
+    if let Some(cap) = &tm.runner_cap {
+        let cap_units = base_units(cap).unwrap_or(0);
+        if units > cap_units {
+            return Err(Refusal::new(format!(
+                "reward {} USDC is over the strategy's runner cap of {cap}",
+                reward.amount
+            )));
+        }
+    }
+    if task.base.git_ref.contains([',', '=']) {
+        return Err(Refusal::new("base.ref can't hold , or = on Task Market"));
+    }
+    let text = description(&task);
+    if text.chars().count() > DESCRIPTION_MAX {
+        return Err(Refusal::new(format!(
+            "the rendered brief is over Task Market's {DESCRIPTION_MAX} characters; shorten it"
+        )));
+    }
+    let hours = hours(&task, tm)?.to_string();
+    let accept = format!(
+        "pull_request:required,repo={},baseBranch={}",
+        task.repo, task.base.git_ref
+    );
+    let key = request["idempotency_key"].as_str();
+    let data = cli(
+        tm,
+        &[
+            "task",
+            "create",
+            "--description",
+            &text,
+            "--reward",
+            &reward.amount,
+            "--duration",
+            &hours,
+            "--mode",
+            "bounty",
+            "--accept",
+            &accept,
+        ],
+        key,
+        limit,
+    )?;
+    let handle = data["taskId"]
+        .as_str()
+        .ok_or_else(|| Refusal {
+            message: "taskmarket task create answered without a taskId".into(),
+            detail: data.clone(),
+        })?
+        .to_string();
+    Ok(json!({
+        "handle": handle,
+        "state": "open",
+        "market": {"network": tm.network, "reward": units.to_string(), "hours": hours, "terms": data["termsPreset"]},
+    }))
+}
+
+fn count(v: &Value, key: &str) -> u64 {
+    v.get(key).and_then(Value::as_u64).unwrap_or(0)
+}
+
+/// The adapter state for a Task Market status (`TaskStatus` in its shared schemas).
+fn state_of(task: &Value) -> Result<&'static str, Refusal> {
+    let any_in = count(task, "submissionCount") > 0;
+    Ok(match task["status"].as_str().unwrap_or("") {
+        "open" | "claimed" | "worker_selected" if any_in => "submitted",
+        "open" => "open",
+        "claimed" | "worker_selected" => "working",
+        "pending_approval" | "review" | "appealing" | "disputed" => "submitted",
+        "completed" => "accepted",
+        "expired" => "expired",
+        "cancelled" => "cancelled",
+        other => {
+            return Err(Refusal {
+                message: format!("Task Market status {other:?} isn't one podio knows"),
+                detail: task.clone(),
+            })
+        }
+    })
+}
+
+fn next(state: &str) -> &'static str {
+    match state {
+        "open" => "posted; waiting for a worker",
+        "working" => "a worker is on it",
+        "submitted" => "work is in; collect reads it",
+        "accepted" => "a winner was chosen; collect reads the deliverable",
+        "expired" => "the deadline passed; dispatch it again as the next attempt",
+        _ => "cancelled; nothing more comes",
+    }
+}
+
+fn market(task: &Value) -> Value {
+    json!({
+        "status": task["status"],
+        "phase": task["phase"],
+        "submissions": count(task, "submissionCount"),
+        "expires": task["expiryTime"],
+        "reference": task["referenceCode"],
+        "reward": task["reward"],
+    })
+}
+
+fn status(tm: &TaskMarket, handle: &str, limit: Duration) -> Reply {
+    let task = cli(tm, &["task", "get", handle], None, limit)?;
+    let state = state_of(&task)?;
+    Ok(json!({"state": state, "next": next(state), "market": market(&task)}))
+}
+
+fn pull_request(submission: &Value) -> Value {
+    submission["artifacts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|a| a["kind"] == "pull_request")
+        .find_map(|a| {
+            let d = &a["details"];
+            let repo = d["repo"].as_str()?;
+            let url = d["url"].as_str()?;
+            let head = d["headCommit"].as_str()?;
+            let pr = json!({"repo": repo, "pr": url, "head": head});
+            adapter::deliverable_ok(&pr).then_some(pr)
+        })
+        .unwrap_or(Value::Null)
+}
+
+fn lower(v: &Value) -> Option<String> {
+    v.as_str().map(str::to_ascii_lowercase)
+}
+
+/// The winning submission's id: the primary award's, or else the latest from its worker.
+fn winner(task: &Value, subs: &[Value]) -> Option<String> {
+    let win = &task["winningSubmission"];
+    if win.is_null() {
+        return None;
+    }
+    if let Some(id) = win["submissionId"].as_str() {
+        return Some(id.to_string());
+    }
+    let worker = lower(&win["workerAddress"])?;
+    subs.iter()
+        .filter(|s| lower(&s["workerAddress"]).as_deref() == Some(worker.as_str()))
+        .filter(|s| s["rejectedAt"].is_null())
+        .max_by(|a, b| a["submittedAt"].as_str().cmp(&b["submittedAt"].as_str()))
+        .and_then(|s| s["id"].as_str().map(str::to_string))
+}
+
+fn collect(tm: &TaskMarket, handle: &str, limit: Duration) -> Reply {
+    let task = cli(tm, &["task", "get", handle], None, limit)?;
+    let state = state_of(&task)?;
+    let page = cli(tm, &["task", "submissions", handle], None, limit)?;
+    let subs: Vec<Value> = match page {
+        Value::Array(a) => a,
+        Value::Object(ref o) => o
+            .get("submissions")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    let won = winner(&task, &subs);
+    let mut deliverable = Value::Null;
+    let submissions: Vec<Value> = subs
+        .iter()
+        .map(|s| {
+            let id = s["id"].as_str().unwrap_or_default();
+            let is_winner = won.as_deref() == Some(id);
+            let pr = pull_request(s);
+            if is_winner {
+                deliverable = pr.clone();
+            }
+            let mut o = Map::new();
+            o.insert("id".into(), s["id"].clone());
+            o.insert("reference".into(), s["referenceCode"].clone());
+            o.insert("worker".into(), s["workerAddress"].clone());
+            o.insert("worker_agent".into(), s["workerAgentId"].clone());
+            o.insert("submitted_at".into(), s["submittedAt"].clone());
+            o.insert("rejected".into(), json!(!s["rejectedAt"].is_null()));
+            o.insert("winner".into(), json!(is_winner));
+            o.insert("pull_request".into(), pr);
+            o.insert("worker_stats".into(), s["workerStats"].clone());
+            o.insert("artifacts".into(), s["artifacts"].clone());
+            Value::Object(o)
+        })
+        .collect();
+    let win = &task["winningSubmission"];
+    let payout = if win.is_null() {
+        Value::Null
+    } else {
+        json!({"state": "settled", "ref": win["settlementTxHash"], "to": win["workerAddress"], "amount": win["workerPayment"]})
+    };
+    Ok(json!({
+        "state": state,
+        "deliverable": deliverable,
+        "submissions": submissions,
+        "review": null,
+        "payout": payout,
+        "reviewer_trust": null,
+        "market": market(&task),
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn task(extra: Value) -> Task {
+        let mut v = json!({
+            "task": 1, "id": "T-1", "attempt": 2, "repo": "example/app",
+            "base": {"ref": "main", "commit": "3f1c9a0e7b2d4c6f8a1e3b5d7f9c0a2e4b6d8f10"},
+            "brief": "Fix the parser.\n",
+            "acceptance": [{"id": "a1", "text": "rejects bad input"}],
+            "checks": [{"id": "unit", "command": ["cargo", "test", "-p", "parser name"], "cwd": "crates"}],
+            "touch": {"allow": ["src/**"], "deny": [".github/**"]},
+            "class": "standard", "disclosure": "public"
+        });
+        for (k, x) in extra.as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        Task::from_json(&v.to_string()).unwrap()
+    }
+
+    fn tm() -> TaskMarket {
+        TaskMarket {
+            cli: vec!["taskmarket".into()],
+            network: "base-sepolia".into(),
+            duration: 72 * 3600,
+            runner_cap: Some("5".into()),
+        }
+    }
+
+    #[test]
+    fn usdc_base_units() {
+        assert_eq!(base_units("5"), Some(5_000_000));
+        assert_eq!(base_units("0.25"), Some(250_000));
+        assert_eq!(base_units("1.000001"), Some(1_000_001));
+        for bad in ["0", "0.0", "1.0000001", "", "-1", "1e3"] {
+            assert_eq!(base_units(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_description_carries_everything_a_worker_is_judged_on() {
+        let d = description(&task(json!({})));
+        assert!(
+            d.starts_with("Fix the parser.\n\n## Acceptance\n\n- a1: rejects bad input\n"),
+            "{d}"
+        );
+        assert!(
+            d.contains("- unit: `cargo test -p \"parser name\"` (in crates)"),
+            "{d}"
+        );
+        assert!(
+            d.contains("May change: src/**\nMust not change: .github/**"),
+            "{d}"
+        );
+        assert!(
+            d.contains("https://github.com/example/app against `main`"),
+            "{d}"
+        );
+        assert!(d.ends_with("podio task T-1 (attempt 2)\n"), "{d}");
+    }
+
+    #[test]
+    fn dispatch_refuses_before_spending() {
+        let req = |t: Task| json!({"task": t});
+        let refuse = |t: Task| {
+            dispatch(&tm(), &req(t), Duration::from_secs(1))
+                .unwrap_err()
+                .message
+        };
+        assert!(refuse(task(
+            json!({"disclosure": "private", "reward": {"amount": "1", "currency": "USDC"}})
+        ))
+        .contains("private"));
+        assert!(refuse(task(json!({}))).contains("needs a reward"));
+        assert!(
+            refuse(task(json!({"reward": {"amount": "1", "currency": "USD"}}))).contains("USDC")
+        );
+        assert!(refuse(task(
+            json!({"reward": {"amount": "5.5", "currency": "USDC"}})
+        ))
+        .contains("runner cap"));
+        assert!(refuse(task(json!({"reward": {"amount": "1", "currency": "USDC"}, "deadline": "2020-01-01T00:00:00Z"}))).contains("less than an hour"));
+    }
+
+    #[test]
+    fn hours_follow_the_deadline_or_the_strategy() {
+        assert_eq!(hours(&task(json!({})), &tm()).unwrap(), 72);
+        let soon = time::now() + 5.5 * 3600.0;
+        let at = crate::records::clock::iso(soon as i64);
+        assert_eq!(hours(&task(json!({"deadline": at})), &tm()).unwrap(), 5);
+    }
+
+    #[test]
+    fn statuses_map_onto_adapter_states() {
+        let s = |status: &str, n: u64| {
+            state_of(&json!({"status": status, "submissionCount": n})).unwrap()
+        };
+        assert_eq!(s("open", 0), "open");
+        assert_eq!(s("open", 1), "submitted");
+        assert_eq!(s("claimed", 0), "working");
+        assert_eq!(s("review", 1), "submitted");
+        assert_eq!(s("completed", 1), "accepted");
+        assert_eq!(s("expired", 0), "expired");
+        assert_eq!(s("cancelled", 0), "cancelled");
+        assert!(state_of(&json!({"status": "weird"})).is_err());
+    }
+
+    #[test]
+    fn the_winner_is_the_award_or_its_workers_latest_entry() {
+        let subs = vec![
+            json!({"id": "s1", "workerAddress": "0xAb", "submittedAt": "2026-01-01T00:00:00Z", "rejectedAt": null}),
+            json!({"id": "s2", "workerAddress": "0xAB", "submittedAt": "2026-01-02T00:00:00Z", "rejectedAt": null}),
+            json!({"id": "s3", "workerAddress": "0xcd", "submittedAt": "2026-01-03T00:00:00Z", "rejectedAt": null}),
+        ];
+        let by_worker =
+            json!({"winningSubmission": {"submissionId": null, "workerAddress": "0xab"}});
+        assert_eq!(winner(&by_worker, &subs).as_deref(), Some("s2"));
+        let by_id = json!({"winningSubmission": {"submissionId": "s1", "workerAddress": "0xab"}});
+        assert_eq!(winner(&by_id, &subs).as_deref(), Some("s1"));
+        assert_eq!(winner(&json!({}), &subs), None);
+    }
+}

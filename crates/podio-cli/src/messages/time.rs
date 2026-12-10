@@ -1,6 +1,6 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub(super) fn now() -> f64 {
+pub(crate) fn now() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0.0, |d| d.as_secs_f64())
@@ -35,7 +35,7 @@ fn num(s: &str) -> Option<i64> {
 }
 
 /// An ISO 8601 time with an offset (or `Z`), as seconds since the epoch.
-pub(super) fn parse(s: &str) -> Option<f64> {
+pub(crate) fn parse(s: &str) -> Option<f64> {
     let s = s.trim();
     let date = s.get(0..10)?;
     let (y, m, d) = (num(&date[0..4])?, num(&date[5..7])?, num(&date[8..10])?);

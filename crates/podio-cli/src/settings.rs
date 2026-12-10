@@ -44,6 +44,7 @@ pub(crate) enum Kind {
     Names,
     /// `name=value` pairs that may be empty, each checked by the pairing's rule.
     Pairs(Pairing),
+    Amount,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,6 +80,7 @@ impl Kind {
             Kind::TimeOfDay => "time-of-day",
             Kind::Map(_) | Kind::Pairs(_) => "map",
             Kind::Text => "text",
+            Kind::Amount => "amount",
         }
     }
 
@@ -112,6 +114,7 @@ impl Kind {
                 "comma-separated <owner/repo>=<domain>, or *=<domain> for every repo; empty to clear"
                     .into()
             }
+            Kind::Amount => "a decimal amount such as 5 or 2.50".into(),
         }
     }
 }
@@ -396,6 +399,76 @@ pub(crate) static KEYS: &[Key] = &[
         Where::Scope,
         "who releases: the deploy thread or the domain; loosening it waits for the person on the page",
     ),
+    key(
+        "routing.default",
+        Kind::Text,
+        "\"subagent\"",
+        Where::Scope,
+        "the strategy a task dispatched without --strategy uses",
+    ),
+    key(
+        "strategies.<name>.kind",
+        Kind::Enum(&["subagent", "outsourced", "command"]),
+        "null",
+        Where::Scope,
+        "how a strategy runs a task; subagent and outsourced are built in under their own names",
+    ),
+    key(
+        "strategies.<name>.provider",
+        Kind::Enum(&["taskmarket", "command"]),
+        "\"taskmarket\"",
+        Where::Scope,
+        "the adapter an outsourced strategy posts tasks through",
+    ),
+    key(
+        "strategies.<name>.command",
+        Kind::Names,
+        "null",
+        Where::Scope,
+        "the adapter program and its arguments, for provider command or kind command",
+    ),
+    key(
+        "strategies.<name>.trust",
+        Kind::Enum(&["receipts", "review"]),
+        "null",
+        Where::Scope,
+        "the trust rule a kind command strategy settles by",
+    ),
+    key(
+        "strategies.<name>.network",
+        Kind::Text,
+        "\"base-sepolia\"",
+        Where::Scope,
+        "the Task Market network the taskmarket provider posts to",
+    ),
+    key(
+        "strategies.<name>.cli",
+        Kind::Names,
+        "[\"taskmarket\"]",
+        Where::Scope,
+        "the Task Market CLI and any leading arguments, e.g. node,/path/to/dist/index.js",
+    ),
+    key(
+        "strategies.<name>.duration",
+        Kind::Duration { never: false },
+        "\"72h\"",
+        Where::Scope,
+        "how long a posted task stays open when the task names no deadline",
+    ),
+    key(
+        "strategies.<name>.timeout",
+        Kind::Integer { min: 1, max: 3600 },
+        "300",
+        Where::Scope,
+        "seconds one adapter call may run",
+    ),
+    key(
+        "strategies.<name>.spend.runner_cap",
+        Kind::Amount,
+        "null",
+        Where::Scope,
+        "the largest reward one dispatched task may carry; unset refuses none",
+    ),
 ];
 
 /// Policy values from strictest to loosest.
@@ -513,6 +586,7 @@ fn validate(key: &Key, v: &Value) -> Result<(), String> {
                     .all(|(k, x)| is_word(k) && x.as_str().is_some_and(|s| words.contains(&s)))
         }),
         Kind::Text => v.as_str().is_some_and(is_word),
+        Kind::Amount => v.as_str().is_some_and(is_amount),
         Kind::Freshness => v.as_str().is_some_and(|s| {
             s == "always"
                 || s == "on-pull"
@@ -534,6 +608,15 @@ fn validate(key: &Key, v: &Value) -> Result<(), String> {
     } else {
         Err(format!("{}: expected {}", key.name, key.kind.expects()))
     }
+}
+
+pub(crate) fn is_amount(s: &str) -> bool {
+    let digits = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
+    s.len() <= 40
+        && match s.split_once('.') {
+            Some((whole, frac)) => digits(whole) && digits(frac),
+            None => digits(s),
+        }
 }
 
 fn is_word(s: &str) -> bool {

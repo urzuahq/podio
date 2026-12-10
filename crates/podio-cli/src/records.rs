@@ -6,7 +6,7 @@ use crate::scope::Ctx;
 use common::{die, Res};
 
 mod brief;
-mod clock;
+pub(crate) mod clock;
 pub(crate) mod common;
 pub(crate) mod config;
 mod decision;
