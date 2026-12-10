@@ -1,0 +1,445 @@
+#![expect(
+    clippy::unwrap_used,
+    reason = "unwrap in test helpers is the assertion; clippy only exempts #[test] fns"
+)]
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use base64::Engine;
+use serde_json::{json, Value};
+
+const REPO: &str = "acme/widget";
+const URL: &str = "https://github.com/acme/widget";
+
+const FAKE_GH: &str = r#"#!/bin/sh
+d="$FAKE_GH_DIR"
+[ "$1" = api ] || exit 2
+name=$(echo "$2" | sed 's|^repos/[^/]*/[^/]*/contents/||; s|/|_|g')
+if [ -e "$d/$name.json" ]; then cat "$d/$name.json"; exit 0; fi
+echo "gh: Not Found (HTTP 404)" >&2
+exit 1
+"#;
+
+/// A scope store, a fake gh, a bare origin, and a checkout of it under `~/code` whose origin
+/// reads as the GitHub repo but fetches from the bare one.
+struct Env {
+    dir: PathBuf,
+}
+
+fn git_in(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+impl Env {
+    fn new() -> Self {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "podio-proof-test-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        for sub in ["bin", "gh", "home/code/widget", "state", "origin.git"] {
+            fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        let gh = dir.join("bin/gh");
+        fs::write(&gh, FAKE_GH).unwrap();
+        fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+        let e = Env { dir };
+        git_in(
+            &e.dir.join("origin.git"),
+            &["init", "-q", "--bare", "-b", "main"],
+        );
+        let w = e.work();
+        git_in(&w, &["init", "-q", "-b", "main"]);
+        for (k, v) in [
+            ("user.email", "test@example.com"),
+            ("user.name", "test"),
+            ("commit.gpgsign", "false"),
+        ] {
+            git_in(&w, &["config", k, v]);
+        }
+        git_in(&w, &["remote", "add", "origin", URL]);
+        let bare = e.dir.join("origin.git");
+        git_in(
+            &w,
+            &["config", &format!("url.{}.insteadOf", bare.display()), URL],
+        );
+        e.write(".gitignore", "*.flag\n");
+        e.write("tracked.txt", "one\n");
+        e.commit("first");
+        git_in(&w, &["push", "-q", "origin", "main"]);
+        git_in(&w, &["remote", "set-head", "origin", "main"]);
+        e
+    }
+
+    fn work(&self) -> PathBuf {
+        self.dir.join("home/code/widget")
+    }
+
+    fn write(&self, rel: &str, text: &str) {
+        fs::write(self.work().join(rel), text).unwrap();
+    }
+
+    fn commit(&self, message: &str) -> String {
+        git_in(&self.work(), &["add", "-A"]);
+        git_in(&self.work(), &["commit", "-q", "-m", message]);
+        git_in(&self.work(), &["rev-parse", "HEAD"])
+    }
+
+    fn config(&self, yaml: &str) {
+        let content = base64::engine::general_purpose::STANDARD.encode(yaml);
+        fs::write(
+            self.dir.join("gh/.podio_config.yml.json"),
+            format!("{{\"content\": \"{content}\"}}"),
+        )
+        .unwrap();
+    }
+
+    fn command(&self, actor: &str, args: &[&str]) -> Command {
+        let path = format!(
+            "{}:{}",
+            self.dir.join("bin").display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let mut c = Command::new(env!("CARGO_BIN_EXE_podio"));
+        c.args(args)
+            .current_dir(self.work())
+            .env_clear()
+            .env("PATH", path)
+            .env("HOME", self.dir.join("home"))
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("TMPDIR", &self.dir)
+            .env("FAKE_GH_DIR", self.dir.join("gh"))
+            .env("PODIO_STATE_ROOT", self.dir.join("state"))
+            .env("PODIO_SCOPE", "t")
+            .env("PODIO_ACTOR", actor)
+            .stdin(Stdio::null());
+        c
+    }
+
+    fn run(&self, actor: &str, args: &[&str]) -> Output {
+        self.command(actor, args).output().unwrap()
+    }
+
+    fn with_stdin(&self, actor: &str, args: &[&str], stdin: &str) -> Output {
+        use std::io::Write;
+        let mut child = self
+            .command(actor, args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stdin.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    }
+
+    /// Proves `command` as `domain/web`, returning the receipt id.
+    fn prove(&self, command: &[&str]) -> String {
+        let mut args = vec!["prove", "--"];
+        args.extend_from_slice(command);
+        let o = self.run("domain/web", &args);
+        assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+        let line = String::from_utf8_lossy(&o.stdout);
+        let v: Value = serde_json::from_str(line.lines().last().unwrap()).unwrap();
+        v["receipt"].as_str().unwrap().to_string()
+    }
+
+    fn events(&self, kind: &str) -> Vec<Value> {
+        let o = self.run("central", &["log", "--json", "--kind", kind]);
+        assert!(o.status.success(), "{}", stderr(&o));
+        let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+        v.as_array().cloned().unwrap_or_default()
+    }
+
+    /// Pushes the checkout's HEAD as PR 7's head and returns `--pr`'s value for it.
+    fn pr(&self) -> String {
+        let head = git_in(&self.work(), &["rev-parse", "HEAD"]);
+        git_in(
+            &self.work(),
+            &["push", "-q", "origin", &format!("{head}:refs/pull/7/head")],
+        );
+        format!("{URL}/pull/7@{head}")
+    }
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn stderr(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stderr).into_owned()
+}
+
+fn json_out(o: &Output) -> Value {
+    serde_json::from_slice(&o.stdout)
+        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&o.stdout)))
+}
+
+#[test]
+fn prove_records_the_receipt_and_proof_shows_it() {
+    let e = Env::new();
+    let o = e.run("domain/web", &["prove", "sh", "-c", "echo hi"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let stdout = String::from_utf8_lossy(&o.stdout);
+    let line = stdout.lines().last().unwrap();
+    let tree = git_in(&e.work(), &["rev-parse", "HEAD^{tree}"]);
+    let v: Value = serde_json::from_str(line).unwrap();
+    let id = v["receipt"].as_str().unwrap();
+    assert_eq!(
+        line,
+        format!(r#"{{"receipt": "{id}", "exit_code": 0, "tree": "{tree}"}}"#)
+    );
+    let shown = json_out(&e.run("task/x", &["proof", id]));
+    assert_eq!(shown["by"], "domain/web");
+    assert_eq!(shown["receipt"]["id"], id);
+    assert_eq!(shown["receipt"]["repo"], REPO);
+    assert_eq!(
+        shown["receipt"].as_object().unwrap().keys().next().unwrap(),
+        "id"
+    );
+    let missing = format!("sha256:{}", "0".repeat(64));
+    assert_eq!(
+        stderr(&e.run("central", &["proof", &missing])),
+        format!("podio: no receipt {missing} in scope t\n")
+    );
+    assert!(stderr(&e.run("central", &["proof", "nope"])).contains("expected a receipt id"));
+}
+
+#[test]
+fn prove_exits_with_the_command_and_refuses_a_changed_tree() {
+    let e = Env::new();
+    let o = e.run("domain/web", &["prove", "--", "sh", "-c", "exit 3"]);
+    assert_eq!(o.status.code(), Some(3));
+    let o = e.run(
+        "domain/web",
+        &["prove", "--", "sh", "-c", "echo x > new.txt"],
+    );
+    assert_eq!(o.status.code(), Some(3));
+    assert!(
+        stderr(&o).starts_with("podio: prove: the command changed files in the checkout (new.txt)")
+    );
+    assert_eq!(e.events("proof.receipt").len(), 1);
+    let o = e.run("domain/web", &["prove"]);
+    assert_eq!(
+        stderr(&o),
+        "podio: prove: give the command after --, e.g. podio prove -- pnpm test\n"
+    );
+}
+
+#[test]
+fn proof_verifies_against_the_pr_head() {
+    let e = Env::new();
+    let id = e.prove(&["true"]);
+    let pr = e.pr();
+    let o = e.run("central", &["proof", &id, "--pr", &pr]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert_eq!(
+        String::from_utf8_lossy(&o.stdout),
+        format!("{{\"receipt\": \"{id}\", \"verified\": true, \"problems\": []}}\n")
+    );
+    e.write("tracked.txt", "two\n");
+    e.commit("second");
+    let later = e.pr();
+    let o = e.run("central", &["proof", &id, "--pr", &later]);
+    assert_eq!(o.status.code(), Some(1));
+    let v = json_out(&o);
+    assert!(
+        v["problems"][0]
+            .as_str()
+            .unwrap()
+            .ends_with("they differ in tracked.txt"),
+        "{v}"
+    );
+    let kinds: Vec<Value> = e
+        .events("proof.")
+        .iter()
+        .map(|x| x["kind"].clone())
+        .collect();
+    assert_eq!(
+        kinds,
+        vec![
+            json!("proof.receipt"),
+            json!("proof.verified"),
+            json!("proof.rejected")
+        ]
+    );
+}
+
+fn settlement(id: &str, pr: &str) -> String {
+    let (url, head) = pr.rsplit_once('@').unwrap();
+    json!({"settlement": 1, "task": "t-1", "agent": {"id": "task/x"}, "at": "2026-12-10T00:00:00Z",
+        "outcome": "done", "summary": "did it", "pr": {"url": url, "head": head}, "receipts": [id]})
+    .to_string()
+}
+
+#[test]
+fn settle_verifies_and_lists_the_receipts_to_audit() {
+    let e = Env::new();
+    e.config("audit:\n  strategy: full\n");
+    let id = e.prove(&["true"]);
+    let pr = e.pr();
+    let o = e.with_stdin("domain/web", &["settle", "-"], &settlement(&id, &pr));
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let v = json_out(&o);
+    assert_eq!(
+        v,
+        json!({"task": "t-1", "outcome": "done", "verified": true, "problems": {},
+            "audit": [{"receipt": id, "strategy": "full", "why": "full: every receipt"}],
+            "next": "Verified. Run `podio audit <id> --pr <url>@<head> --force` for each receipt under audit, then the PR flow."})
+    );
+    let ev = e.events("settlement");
+    assert_eq!(ev[0]["key"], "t-1");
+    let stale = format!("{}@{}", pr.rsplit_once('@').unwrap().0, "f".repeat(40));
+    let o = e.with_stdin("domain/web", &["settle", "-"], &settlement(&id, &stale));
+    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(json_out(&o)["verified"], false);
+    let o = e.with_stdin("task/x", &["settle", "-"], &settlement(&id, &pr));
+    assert!(stderr(&o).contains("may run only `podio prove` and `podio proof`"));
+    let o = e.with_stdin("domain/web", &["settle", "-"], "{\"settlement\": 2}");
+    assert!(stderr(&o).starts_with("podio: settle: invalid settlement: settlement must be 1;"));
+}
+
+#[test]
+fn audit_reruns_in_a_fresh_worktree_and_records_matches_and_mismatches() {
+    let e = Env::new();
+    e.config("audit:\n  strategy: full\n");
+    let clean = e.prove(&["test", "-e", "tracked.txt"]);
+    e.write("ok.flag", "");
+    let flaky = e.prove(&["test", "-e", "ok.flag"]);
+    let o = e.run("domain/web", &["audit", &clean]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let v = json_out(&o);
+    assert_eq!(v["match"], true);
+    assert_eq!(v["audited"], true);
+    assert_eq!(v["strategy"], "full");
+    assert_eq!(v["agent"], "domain/web");
+    let o = e.run("domain/web", &["audit", &flaky]);
+    assert_eq!(o.status.code(), Some(1));
+    let v = json_out(&o);
+    assert_eq!(
+        (v["expected"].clone(), v["got"].clone()),
+        (json!(0), json!(1))
+    );
+    assert!(v["next"].as_str().unwrap().starts_with("Mismatch"));
+    let h = json_out(&e.run("central", &["audit-history", "domain/web"]));
+    assert_eq!(h["clean_in_a_row"], 0);
+    assert_eq!(h["audits"], 2);
+    assert_eq!(h["last_mismatch"]["receipt"], flaky.as_str());
+    let o = e.run(
+        "domain/web",
+        &["audit", &flaky, "--void", "no flag in a fresh tree"],
+    );
+    assert_eq!(json_out(&o)["voided"], true);
+    let h = json_out(&e.run("central", &["audit-history", "domain/web"]));
+    assert_eq!(
+        (h["clean_in_a_row"].clone(), h["audits"].clone()),
+        (json!(1), json!(1))
+    );
+    assert_eq!(h["last_mismatch"], Value::Null);
+    let worktrees = git_in(&e.work(), &["worktree", "list"]);
+    assert_eq!(worktrees.lines().count(), 1, "{worktrees}");
+}
+
+#[test]
+fn audit_follows_the_strategy_and_its_configured_numbers() {
+    let e = Env::new();
+    let id = e.prove(&["true"]);
+    e.config("audit:\n  strategy: trust\n");
+    let v = json_out(&e.run("domain/web", &["audit", &id]));
+    assert_eq!(
+        v,
+        json!({"receipt": id, "audited": false, "strategy": "trust", "why": "trust: receipts and required checks only"})
+    );
+    assert_eq!(e.events("audit.skipped").len(), 1);
+    e.config("audit:\n  strategy: adaptive\n  adaptive_after: 1\n  trusted_sample: 1\n");
+    let v = json_out(&e.run("domain/web", &["audit", &id]));
+    assert_eq!(
+        v["why"],
+        "adaptive: domain/web has 0 clean audits since its last mismatch (every job until 1)"
+    );
+    let v = json_out(&e.run("domain/web", &["audit", &id]));
+    assert_eq!(v["why"], "adaptive: domain/web is trusted, 1 in 1");
+    assert_eq!(v["audited"], true);
+    e.config("audit:\n  strategy: nope\n");
+    let v = json_out(&e.run("domain/web", &["audit", &id]));
+    assert_eq!(
+        v["why"],
+        "full: every receipt; acme/widget's audit config is invalid; auditing every receipt until it's fixed"
+    );
+}
+
+#[test]
+fn audit_times_out_and_reports_a_failed_setup() {
+    let e = Env::new();
+    e.write("fast.flag", "");
+    let slow = e.prove(&["sh", "-c", "test -e fast.flag || sleep 30"]);
+    e.config("audit:\n  strategy: full\n  timeout: 1\n");
+    let o = e.run("domain/web", &["audit", &slow]);
+    assert_eq!(o.status.code(), Some(1));
+    let v = json_out(&o);
+    assert_eq!(v["got"], Value::Null);
+    assert_eq!(v["output_tail"], "timed out after 1s");
+    e.config("audit:\n  strategy: full\n  setup: echo broken; exit 3\n");
+    let o = e.run("domain/web", &["audit", &slow]);
+    assert_eq!(o.status.code(), Some(2));
+    let v = json_out(&o);
+    assert_eq!(v["setup_failed"], true);
+    assert_eq!(v["output_tail"], "broken\n");
+    assert_eq!(e.events("audit.setup_failed").len(), 1);
+}
+
+#[test]
+fn no_write_transaction_is_held_while_commands_run() {
+    let e = Env::new();
+    e.config("audit:\n  strategy: full\n");
+    let podio = env!("CARGO_BIN_EXE_podio");
+    let id = e.prove(&["env", "PODIO_ACTOR=central", podio, "note", "from inside"]);
+    let o = e.run("domain/web", &["audit", &id]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert_eq!(json_out(&o)["match"], true);
+}
+
+#[test]
+fn receipt_add_checks_and_records_once() {
+    let e = Env::new();
+    let id = e.prove(&["true"]);
+    let shown = json_out(&e.run("central", &["proof", &id]));
+    let receipt = shown["receipt"].to_string();
+    let o = e.with_stdin("task/x", &["receipt-add", "-"], &receipt);
+    assert_eq!(
+        String::from_utf8_lossy(&o.stdout),
+        format!("{{\"receipt\": \"{id}\"}}\n")
+    );
+    assert_eq!(e.events("proof.receipt").len(), 1);
+    let mut tampered = shown["receipt"].clone();
+    tampered["exit_code"] = json!(1);
+    let o = e.with_stdin("task/x", &["receipt-add", "-"], &tampered.to_string());
+    assert_eq!(
+        stderr(&o),
+        "podio: receipt-add: its id doesn't match its contents\n"
+    );
+}

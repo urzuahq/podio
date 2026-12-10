@@ -1,0 +1,222 @@
+{
+ "steps": [
+  {
+   "argv": [
+    "receipt-add",
+    "-"
+   ],
+   "stdin": "{\"id\": \"sha256:2b0d29abc71f4f7f6e59a60db537e8c780a4197b56c0794165877fff718a1b93\", \"receipt\": 1, \"repo\": \"acme/widget\", \"tree\": \"1de3c92bdd317f9548e162941477a8211bea5053\", \"command\": [\"test\", \"-e\", \"tracked.txt\"], \"exit_code\": 0, \"started_at\": \"2026-12-01T00:00:00Z\", \"duration_ms\": 5, \"output_sha256\": \"0000000000000000000000000000000000000000000000000000000000000000\", \"runner\": {\"tool\": \"podio\", \"version\": \"fixture\"}}"
+  },
+  {
+   "argv": [
+    "receipt-add",
+    "-"
+   ],
+   "stdin": "{\"id\": \"sha256:2b0d29abc71f4f7f6e59a60db537e8c780a4197b56c0794165877fff718a1b93\", \"receipt\": 1, \"repo\": \"acme/widget\", \"tree\": \"1de3c92bdd317f9548e162941477a8211bea5053\", \"command\": [\"test\", \"-e\", \"tracked.txt\"], \"exit_code\": 0, \"started_at\": \"2026-12-01T00:00:00Z\", \"duration_ms\": 5, \"output_sha256\": \"0000000000000000000000000000000000000000000000000000000000000000\", \"runner\": {\"tool\": \"podio\", \"version\": \"fixture\"}}"
+  },
+  {
+   "argv": [
+    "receipt-add",
+    "-"
+   ],
+   "stdin": "{\"id\": \"sha256:d3e1da6d495166e6a5df3f2d3a53788456f8bb1f8cd877865bc90defe10e60cd\", \"receipt\": 1, \"repo\": \"acme/widget\", \"tree\": \"1de3c92bdd317f9548e162941477a8211bea5053\", \"command\": [\"sh\", \"-c\", \"exit 3\"], \"exit_code\": 0, \"started_at\": \"2026-12-01T00:00:00Z\", \"duration_ms\": 5, \"output_sha256\": \"0000000000000000000000000000000000000000000000000000000000000000\", \"runner\": {\"tool\": \"podio\", \"version\": \"fixture\"}}"
+  },
+  {
+   "argv": [
+    "receipt-add",
+    "-"
+   ],
+   "stdin": "{\"id\": \"sha256:22ef324e3823b0b6d937cce17c9e8e610e93274d64f9d693ab48211e30310ee1\", \"receipt\": 1, \"repo\": \"acme/widget\", \"tree\": \"1de3c92bdd317f9548e162941477a8211bea5053\", \"command\": [\"test\", \"-e\", \"keep.txt\"], \"exit_code\": 0, \"started_at\": \"2026-12-01T00:00:00Z\", \"duration_ms\": 5, \"output_sha256\": \"0000000000000000000000000000000000000000000000000000000000000000\", \"runner\": {\"tool\": \"podio\", \"version\": \"fixture\"}, \"cwd\": \"sub\"}"
+  },
+  {
+   "argv": [
+    "receipt-add",
+    "-"
+   ],
+   "stdin": "{\"id\": \"sha256:5e92b75baa2d6d0e9b21dbc91ce5836bc1d677b259c416e8e9e544bcde40df74\", \"receipt\": 1, \"repo\": \"acme/widget\", \"tree\": \"1de3c92bdd317f9548e162941477a8211bea5053\", \"command\": [\"false\"], \"exit_code\": 1, \"started_at\": \"2026-12-01T00:00:00Z\", \"duration_ms\": 5, \"output_sha256\": \"0000000000000000000000000000000000000000000000000000000000000000\", \"runner\": {\"tool\": \"podio\", \"version\": \"fixture\"}}"
+  },
+  {
+   "argv": [
+    "receipt-add",
+    "-"
+   ],
+   "stdin": "{\"id\": \"sha256:2b0d29abc71f4f7f6e59a60db537e8c780a4197b56c0794165877fff718a1b93\", \"receipt\": 1, \"repo\": \"acme/widget\", \"tree\": \"1de3c92bdd317f9548e162941477a8211bea5053\", \"command\": [\"test\", \"-e\", \"tracked.txt\"], \"exit_code\": 1, \"started_at\": \"2026-12-01T00:00:00Z\", \"duration_ms\": 5, \"output_sha256\": \"0000000000000000000000000000000000000000000000000000000000000000\", \"runner\": {\"tool\": \"podio\", \"version\": \"fixture\"}}"
+  },
+  {
+   "argv": [
+    "receipt-add",
+    "-"
+   ],
+   "stdin": "{\"receipt\": 1}"
+  },
+  {
+   "argv": [
+    "proof",
+    "sha256:2b0d29abc71f4f7f6e59a60db537e8c780a4197b56c0794165877fff718a1b93"
+   ]
+  },
+  {
+   "argv": [
+    "proof",
+    "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+   ]
+  },
+  {
+   "argv": [
+    "proof",
+    "nope"
+   ]
+  },
+  {
+   "argv": [
+    "proof",
+    "sha256:2b0d29abc71f4f7f6e59a60db537e8c780a4197b56c0794165877fff718a1b93",
+    "--pr",
+    "https://github.com/acme/widget/pull/7@60cdf64ad1dd1521a82ad8a69677bda9dc006937"
+   ]
+  },
+  {
+   "argv": [
+    "proof",
+    "sha256:22ef324e3823b0b6d937cce17c9e8e610e93274d64f9d693ab48211e30310ee1",
+    "--pr",
+    "https://github.com/acme/widget/pull/7@60cdf64ad1dd1521a82ad8a69677bda9dc006937"
+   ]
+  },
+  {
+   "argv": [
+    "proof",
+    "sha256:5e92b75baa2d6d0e9b21dbc91ce5836bc1d677b259c416e8e9e544bcde40df74",
+    "--pr",
+    "https://github.com/acme/widget/pull/7@60cdf64ad1dd1521a82ad8a69677bda9dc006937"
+   ]
+  },
+  {
+   "argv": [
+    "proof",
+    "sha256:2b0d29abc71f4f7f6e59a60db537e8c780a4197b56c0794165877fff718a1b93",
+    "--pr",
+    "https://github.com/acme/widget/pull/7@ffffffffffffffffffffffffffffffffffffffff"
+   ]
+  },
+  {
+   "argv": [
+    "proof",
+    "sha256:2b0d29abc71f4f7f6e59a60db537e8c780a4197b56c0794165877fff718a1b93",
+    "--pr",
+    "acme/widget#7"
+   ]
+  },
+  {
+   "argv": [
+    "settle",
+    "-"
+   ],
+   "stdin": "{\"settlement\": 1, \"task\": \"t-1\", \"agent\": {\"id\": \"task/x\"}, \"at\": \"2026-12-01T00:00:00Z\", \"outcome\": \"done\", \"summary\": \"did it\", \"pr\": {\"url\": \"https://github.com/acme/widget/pull/7\", \"head\": \"60cdf64ad1dd1521a82ad8a69677bda9dc006937\"}, \"receipts\": [\"sha256:2b0d29abc71f4f7f6e59a60db537e8c780a4197b56c0794165877fff718a1b93\", \"sha256:22ef324e3823b0b6d937cce17c9e8e610e93274d64f9d693ab48211e30310ee1\", \"sha256:d3e1da6d495166e6a5df3f2d3a53788456f8bb1f8cd877865bc90defe10e60cd\"]}"
+  },
+  {
+   "argv": [
+    "settle",
+    "-"
+   ],
+   "stdin": "working...\n{\"settlement\": 1, \"task\": \"t-1\", \"agent\": {\"id\": \"task/x\"}, \"at\": \"2026-12-01T00:00:00Z\", \"outcome\": \"done\", \"summary\": \"did it\", \"pr\": {\"url\": \"https://github.com/acme/widget/pull/7\", \"head\": \"60cdf64ad1dd1521a82ad8a69677bda9dc006937\"}, \"receipts\": [\"sha256:2b0d29abc71f4f7f6e59a60db537e8c780a4197b56c0794165877fff718a1b93\", \"sha256:5e92b75baa2d6d0e9b21dbc91ce5836bc1d677b259c416e8e9e544bcde40df74\"]}"
+  },
+  {
+   "argv": [
+    "settle",
+    "-",
+    "--outside"
+   ],
+   "stdin": "{\"settlement\": 1, \"task\": \"t-1\", \"agent\": {\"id\": \"task/x\"}, \"at\": \"2026-12-01T00:00:00Z\", \"outcome\": \"done\", \"summary\": \"did it\", \"pr\": {\"url\": \"https://github.com/acme/widget/pull/7\", \"head\": \"60cdf64ad1dd1521a82ad8a69677bda9dc006937\"}, \"receipts\": [\"sha256:2b0d29abc71f4f7f6e59a60db537e8c780a4197b56c0794165877fff718a1b93\"]}"
+  },
+  {
+   "argv": [
+    "settle",
+    "-"
+   ],
+   "stdin": "{\"settlement\": 1, \"task\": \"t-1\", \"agent\": {\"id\": \"task/x\"}, \"at\": \"2026-12-01T00:00:00Z\", \"outcome\": \"partial\", \"summary\": \"half\", \"left\": [\"tests\"], \"reason\": \"time\"}"
+  },
+  {
+   "argv": [
+    "settle",
+    "-"
+   ],
+   "stdin": "{\"settlement\": 1, \"task\": \"t-1\", \"agent\": {\"id\": \"task/x\"}, \"at\": \"2026-12-01T00:00:00Z\", \"outcome\": \"blocked\", \"reason\": \"r\", \"needs\": {\"kind\": \"access\", \"detail\": \"a token\"}}"
+  },
+  {
+   "argv": [
+    "settle",
+    "-"
+   ],
+   "stdin": "{\"settlement\": 2, \"outcome\": \"done\", \"left\": [], \"extra\": 1}"
+  },
+  {
+   "argv": [
+    "audit",
+    "sha256:2b0d29abc71f4f7f6e59a60db537e8c780a4197b56c0794165877fff718a1b93",
+    "--class",
+    "routine"
+   ]
+  },
+  {
+   "argv": [
+    "audit",
+    "sha256:2b0d29abc71f4f7f6e59a60db537e8c780a4197b56c0794165877fff718a1b93",
+    "--class",
+    "guarded",
+    "--pr",
+    "https://github.com/acme/widget/pull/7@60cdf64ad1dd1521a82ad8a69677bda9dc006937"
+   ]
+  },
+  {
+   "argv": [
+    "audit",
+    "sha256:22ef324e3823b0b6d937cce17c9e8e610e93274d64f9d693ab48211e30310ee1",
+    "--class",
+    "guarded"
+   ]
+  },
+  {
+   "argv": [
+    "audit",
+    "sha256:d3e1da6d495166e6a5df3f2d3a53788456f8bb1f8cd877865bc90defe10e60cd",
+    "--force"
+   ]
+  },
+  {
+   "argv": [
+    "audit",
+    "sha256:d3e1da6d495166e6a5df3f2d3a53788456f8bb1f8cd877865bc90defe10e60cd",
+    "--outside"
+   ]
+  },
+  {
+   "argv": [
+    "audit",
+    "sha256:d3e1da6d495166e6a5df3f2d3a53788456f8bb1f8cd877865bc90defe10e60cd",
+    "--void",
+    "the fresh tree lacked a tool"
+   ]
+  },
+  {
+   "argv": [
+    "audit",
+    "sha256:2b0d29abc71f4f7f6e59a60db537e8c780a4197b56c0794165877fff718a1b93",
+    "--outside"
+   ]
+  },
+  {
+   "argv": [
+    "audit",
+    "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+   ]
+  },
+  {
+   "argv": [
+    "log",
+    "--kind",
+    "audit."
+   ]
+  }
+ ]
+}

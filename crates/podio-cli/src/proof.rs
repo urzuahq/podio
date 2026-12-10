@@ -1,0 +1,611 @@
+//! Receipts, settlements and audits (settlement v1, receipt v1), kept in the scope's event log.
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::LazyLock;
+use std::time::Duration;
+
+use podio_state::{Actor, Collection, Store};
+use regex::Regex;
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+
+use crate::records::common::{self, py_str, repr};
+use crate::scope::Ctx;
+
+mod audit;
+mod prove;
+mod run;
+mod settle;
+
+pub(crate) use run::git;
+
+static SHA: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$").expect("pattern compiles"));
+static ID: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^sha256:[0-9a-f]{64}$").expect("pattern compiles"));
+static PR_URL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/([0-9]+)$")
+        .expect("pattern compiles")
+});
+static OWNER_NAME: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[\w.-]+/[\w.-]+$").expect("pattern compiles"));
+static REPO_NAME: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$").expect("pattern compiles"));
+static SCOPE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[a-z0-9][a-z0-9-]{0,40}$").expect("pattern compiles"));
+
+/// Git's plain reads, as the running engine bounds them.
+const GIT_TIMEOUT: Duration = Duration::from_secs(60);
+/// A fetch of a PR head while verifying a receipt.
+const FETCH_TIMEOUT: Duration = Duration::from_secs(600);
+
+#[derive(clap::Subcommand)]
+pub(crate) enum Cmd {
+    /// Run a check and record a receipt: podio prove -- <command> [args].
+    Prove {
+        /// Also write the full receipt here, or to stdout with `-`.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Sign with this Ed25519 private key: a file holding the raw 32-byte seed.
+        #[arg(long)]
+        key: Option<PathBuf>,
+        #[arg(
+            trailing_var_arg = true,
+            allow_hyphen_values = true,
+            value_name = "CMD"
+        )]
+        command: Vec<String>,
+    },
+    /// Show a receipt, or verify it against a PR head with --pr <url>@<sha>.
+    Proof {
+        id: String,
+        #[arg(long)]
+        pr: Option<String>,
+    },
+    /// Re-run a receipt in a fresh worktree when the repo's audit strategy picks it.
+    Audit(audit::Args),
+    /// Audits per agent: clean runs in a row since the last mismatch, and that mismatch.
+    #[command(name = "audit-history")]
+    AuditHistory { agent: Option<String> },
+    /// Record a receipt podio prove made on another machine (FILE or -).
+    #[command(name = "receipt-add")]
+    ReceiptAdd { file: String },
+    /// Record a task's settlement (FILE or -) and verify a done one.
+    Settle {
+        file: String,
+        /// The agent is an outside agent.
+        #[arg(long)]
+        outside: bool,
+    },
+}
+
+/// A refusal: printed as `podio: <message>`, with its exit code.
+pub(crate) struct Fail(pub String, pub u8);
+
+pub(crate) type R<T = ()> = Result<T, Fail>;
+
+pub(crate) fn die<T>(message: impl Into<String>) -> R<T> {
+    Err(Fail(message.into(), 1))
+}
+
+pub(crate) fn die_with<T>(message: impl Into<String>, code: u8) -> R<T> {
+    Err(Fail(message.into(), code))
+}
+
+pub(crate) fn run(cmd: Cmd, ctx: &Ctx) -> ExitCode {
+    let res = match cmd {
+        Cmd::Prove { out, key, command } => {
+            prove::run(ctx, out.as_deref(), key.as_deref(), command)
+        }
+        Cmd::Proof { id, pr } => proof(ctx, &id, pr.as_deref()),
+        Cmd::Audit(a) => audit::run(ctx, a),
+        Cmd::AuditHistory { agent } => audit::history(ctx, agent.as_deref()),
+        Cmd::ReceiptAdd { file } => receipt_add(ctx, &file),
+        Cmd::Settle { file, outside } => settle::run(ctx, &file, outside),
+    };
+    match res {
+        Ok(code) => ExitCode::from(code),
+        Err(Fail(message, code)) => {
+            eprintln!("podio: {message}");
+            ExitCode::from(code)
+        }
+    }
+}
+
+fn state_error(e: podio_state::Error) -> Fail {
+    match e {
+        podio_state::Error::Invalid { field, message } if field.is_empty() => Fail(message, 1),
+        e => Fail(e.to_string(), 1),
+    }
+}
+
+/// The acting actor; a task agent may run only prove, proof and receipt-add.
+fn actor(ctx: &Ctx, task_may: bool) -> R<Actor> {
+    let actor = crate::records::actor(ctx).map_err(state_error)?;
+    if !task_may {
+        if let Actor::Task(_) = actor {
+            return die(format!(
+                "{actor} may run only `podio prove` and `podio proof`; the domain records everything else"
+            ));
+        }
+    }
+    Ok(actor)
+}
+
+fn scope_of(ctx: &Ctx) -> R<String> {
+    let scope = ctx
+        .scope()
+        .map_err(|_| Fail("no scope: pass --scope or set PODIO_SCOPE".into(), 1))?;
+    if !SCOPE.is_match(scope) {
+        return die("scope must be lowercase letters, digits and dashes");
+    }
+    Ok(scope.to_string())
+}
+
+fn open(ctx: &Ctx) -> R<Store> {
+    ctx.open().map_err(|e| Fail(e, 1))
+}
+
+fn out(v: &Value) {
+    common::out(v);
+}
+
+fn log_event(store: &Store, actor: &Actor, kind: &str, key: &str, payload: &Value) -> R {
+    store
+        .append_event(actor, kind, Some(key), payload)
+        .map(|_| ())
+        .map_err(state_error)
+}
+
+/// Events of `kind`, each as `{at, actor, ...payload}`, oldest first; only those keyed `key` if given.
+fn events_of(store: &Store, kind: &str, key: Option<&str>) -> R<Vec<Value>> {
+    let events = store.events(Some(kind), 0).map_err(state_error)?;
+    Ok(events
+        .into_iter()
+        .filter(|e| key.is_none() || e.key.as_deref() == key)
+        .map(|e| {
+            let mut m = Map::new();
+            m.insert("at".into(), e.ts.into());
+            m.insert("actor".into(), e.actor.into());
+            if let Value::Object(p) = e.payload {
+                m.extend(p);
+            }
+            Value::Object(m)
+        })
+        .collect())
+}
+
+fn find_receipt(store: &Store, scope: &str, rid: &str) -> R<Value> {
+    if !ID.is_match(rid) {
+        return die(format!(
+            "expected a receipt id, sha256: and 64 hex characters, got {}",
+            repr(rid)
+        ));
+    }
+    match events_of(store, "proof.receipt", Some(rid))?.pop() {
+        Some(rec) => Ok(rec),
+        None => die(format!("no receipt {rid} in scope {scope}")),
+    }
+}
+
+/// The running engine's content id: SHA-256 of the receipt without `id` and `signature`, keys
+/// sorted, compact, not ASCII-escaped. For the integer-only documents receipts are, this is RFC 8785.
+pub(crate) fn receipt_id(r: &Map<String, Value>) -> String {
+    fn sorted(v: &Value) -> Value {
+        match v {
+            Value::Object(m) => {
+                let mut keys: Vec<&String> = m.keys().collect();
+                keys.sort();
+                Value::Object(
+                    keys.into_iter()
+                        .map(|k| (k.clone(), sorted(&m[k])))
+                        .collect(),
+                )
+            }
+            Value::Array(a) => Value::Array(a.iter().map(sorted).collect()),
+            other => other.clone(),
+        }
+    }
+    let body: Map<String, Value> = r
+        .iter()
+        .filter(|(k, _)| *k != "id" && *k != "signature")
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let bytes = serde_json::to_vec(&sorted(&Value::Object(body))).expect("JSON serializes");
+    let digest = Sha256::digest(bytes);
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    format!("sha256:{hex}")
+}
+
+const RECEIPT_KEYS: [&str; 10] = [
+    "receipt",
+    "id",
+    "repo",
+    "tree",
+    "command",
+    "exit_code",
+    "started_at",
+    "duration_ms",
+    "output_sha256",
+    "runner",
+];
+
+fn receipt_problems(r: &Map<String, Value>) -> Vec<String> {
+    let missing: Vec<&str> = RECEIPT_KEYS
+        .iter()
+        .copied()
+        .filter(|k| !r.contains_key(*k))
+        .collect();
+    if !missing.is_empty() {
+        return vec![format!("missing {}", missing.join(", "))];
+    }
+    let mut out = Vec::new();
+    if r["id"].as_str() != Some(receipt_id(r).as_str()) {
+        out.push("its id doesn't match its contents".to_string());
+    }
+    match &r["command"] {
+        Value::Array(a) if !a.is_empty() && a.iter().all(Value::is_string) => {}
+        _ => out.push("its command must be a non-empty list of strings".into()),
+    }
+    match r.get("cwd") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(c))
+            if !c.starts_with('/') && !c.split('/').any(|p| p == "..") && !c.contains('\n') => {}
+        Some(_) => out.push("its cwd must be relative to the repo root, without ..".into()),
+    }
+    if !r["repo"].as_str().is_some_and(|s| OWNER_NAME.is_match(s)) {
+        out.push("its repo must be OWNER/NAME".into());
+    }
+    out
+}
+
+fn receipt_add(ctx: &Ctx, file: &str) -> R<u8> {
+    scope_of(ctx)?;
+    let actor = actor(ctx, true)?;
+    let relayed = std::env::var("PODIO_RELAYED")
+        .ok()
+        .filter(|v| !v.is_empty());
+    if relayed.is_some() && file != "-" {
+        return die("over the relay this reads only stdin (-)");
+    }
+    let text = read_input(file).map_err(|e| Fail(format!("receipt-add: {e}"), 1))?;
+    let r: Value = serde_json::from_str(&text).map_err(|e| Fail(format!("receipt-add: {e}"), 1))?;
+    let problems = match r.as_object() {
+        Some(m) => receipt_problems(m),
+        None => vec!["not an object".into()],
+    };
+    if !problems.is_empty() {
+        return die(format!("receipt-add: {}", problems.join("; ")));
+    }
+    let rid = r["id"].as_str().unwrap_or_default().to_string();
+    let store = open(ctx)?;
+    if events_of(&store, "proof.receipt", Some(&rid))?.is_empty() {
+        let mut payload = json!({"receipt": r});
+        if let Some(host) = relayed {
+            payload["relayed_from"] = host.into();
+        }
+        log_event(&store, &actor, "proof.receipt", &rid, &payload)?;
+    }
+    out(&json!({"receipt": rid}));
+    Ok(0)
+}
+
+fn read_input(file: &str) -> Result<String, String> {
+    if file == "-" {
+        let mut s = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut s).map_err(|e| e.to_string())?;
+        Ok(s)
+    } else {
+        std::fs::read_to_string(file).map_err(|e| e.to_string())
+    }
+}
+
+/// A pinned PR head: `https://github.com/<owner>/<repo>/pull/<n>@<full sha>`.
+#[derive(Clone)]
+pub(crate) struct Pr {
+    pub url: String,
+    pub repo: String,
+    pub number: String,
+    pub head: String,
+}
+
+fn parse_pr(v: &str) -> R<Pr> {
+    let bad = || {
+        Fail(
+            format!(
+                "--pr: expected https://github.com/<owner>/<repo>/pull/<n>@<full head sha>, got {}",
+                repr(v)
+            ),
+            1,
+        )
+    };
+    let (url, head) = v.rsplit_once('@').ok_or_else(bad)?;
+    let m = PR_URL.captures(url).ok_or_else(bad)?;
+    if !SHA.is_match(head) {
+        return Err(bad());
+    }
+    Ok(Pr {
+        url: url.into(),
+        repo: m[1].into(),
+        number: m[2].into(),
+        head: head.into(),
+    })
+}
+
+/// This machine's short host name, as receipts record it.
+fn hostname() -> String {
+    ["/proc/sys/kernel/hostname", "/etc/hostname"]
+        .iter()
+        .find_map(|p| std::fs::read_to_string(p).ok())
+        .or_else(|| std::env::var("HOSTNAME").ok())
+        .and_then(|h| h.trim().split('.').next().map(str::to_string))
+        .unwrap_or_default()
+}
+
+fn origin_repo(dir: &Path) -> Option<String> {
+    let (ok, url, _) = git(
+        dir,
+        &["config", "--get", "remote.origin.url"],
+        &[],
+        GIT_TIMEOUT,
+    );
+    if !ok {
+        return None;
+    }
+    podio_receipts::git::github_repo(url.trim())
+}
+
+/// A local checkout of `repo`: a path to (or inside) one, else `<owner>/<repo>` under ~/code or a
+/// cached clone.
+fn repo_arg(repo: &str, flag: &str) -> R<PathBuf> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    let p = match repo.strip_prefix("~/") {
+        Some(rest) => home.join(rest),
+        None => PathBuf::from(repo),
+    };
+    // A relayed command never names a path on this machine, however it's spelled.
+    if std::env::var_os("PODIO_RELAYED")
+        .filter(|v| !v.is_empty())
+        .is_none()
+        && p.exists()
+    {
+        let resolved = p.canonicalize().unwrap_or(p);
+        let (ok, top, _) = git(
+            &resolved,
+            &["rev-parse", "--show-toplevel"],
+            &[],
+            GIT_TIMEOUT,
+        );
+        return Ok(if ok && !top.is_empty() {
+            PathBuf::from(top)
+        } else {
+            resolved
+        });
+    }
+    let name = repo.strip_prefix("github:").unwrap_or(repo);
+    if !REPO_NAME.is_match(name) {
+        return die(format!(
+            "{flag}: {repo} is neither a checkout on this machine nor <owner>/<repo>"
+        ));
+    }
+    let mut dirs: Vec<PathBuf> = std::fs::read_dir(home.join("code"))
+        .map(|rd| {
+            rd.filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|d| d.is_dir())
+                .collect()
+        })
+        .unwrap_or_default();
+    dirs.sort();
+    for d in dirs {
+        if d.join(".git").exists() && origin_repo(&d).as_deref() == Some(name) {
+            return Ok(d);
+        }
+    }
+    let dest = home.join(".local/share/orchestration/checkouts").join(name);
+    if !dest.join(".git").exists() {
+        if let Some(parent) = dest.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let mut cmd = std::process::Command::new("gh");
+        cmd.arg("repo").arg("clone").arg(name).arg(&dest);
+        let ran = run::bounded(cmd, FETCH_TIMEOUT);
+        if !ran.ok() {
+            return die(format!(
+                "{flag}: can't clone {name}: {}",
+                ran.err_tail(1000)
+            ));
+        }
+    }
+    Ok(dest)
+}
+
+fn has_commit(checkout: &Path, sha: &str) -> bool {
+    git(
+        checkout,
+        &["cat-file", "-e", &format!("{sha}^{{commit}}")],
+        &[],
+        GIT_TIMEOUT,
+    )
+    .0
+}
+
+fn ensure_commit(checkout: &Path, pr: &Pr, fetch: Duration) -> Option<String> {
+    if has_commit(checkout, &pr.head) {
+        return None;
+    }
+    let spec = format!("pull/{}/head", pr.number);
+    let (ok, _, err) = git(checkout, &["fetch", "--quiet", "origin", &spec], &[], fetch);
+    if !ok || !has_commit(checkout, &pr.head) {
+        let why = if err.is_empty() {
+            "not on the PR"
+        } else {
+            &err
+        };
+        return Some(format!(
+            "can't fetch {} from {}: {why}",
+            &pr.head[..12],
+            pr.repo
+        ));
+    }
+    None
+}
+
+fn tree_diff(dir: &Path, a: &str, b: &str) -> Option<String> {
+    const LIMIT: usize = 10;
+    let (ok, so, _) = git(
+        dir,
+        &["diff-tree", "-r", "--name-only", a, b],
+        &[],
+        GIT_TIMEOUT,
+    );
+    let names: Vec<&str> = if ok { so.lines().collect() } else { Vec::new() };
+    if names.is_empty() {
+        return None;
+    }
+    let mut s = names[..names.len().min(LIMIT)].join(", ");
+    if names.len() > LIMIT {
+        s.push_str(&format!(" and {} more", names.len() - LIMIT));
+    }
+    Some(s)
+}
+
+fn short(s: &str) -> &str {
+    s.get(..12).unwrap_or(s)
+}
+
+/// The problems with receipt `rid` against the PR head, logged as proof.verified or
+/// proof.rejected, and the receipt's record.
+fn verify(
+    store: &Store,
+    scope: &str,
+    actor: &Actor,
+    rid: &str,
+    pr: &Pr,
+) -> R<(Vec<String>, Value)> {
+    let rec = find_receipt(store, scope, rid)?;
+    let r = rec["receipt"].as_object().cloned().unwrap_or_default();
+    let mut problems = receipt_problems(&r);
+    if r.get("repo").and_then(Value::as_str) != Some(pr.repo.as_str()) {
+        problems.push(format!(
+            "it ran in {}, not {}",
+            py_str(r.get("repo")),
+            pr.repo
+        ));
+    }
+    if r.get("exit_code").and_then(Value::as_i64) != Some(0) {
+        problems.push(format!("its command exited {}", py_str(r.get("exit_code"))));
+    }
+    if problems.is_empty() {
+        let checkout = repo_arg(&pr.repo, "proof")?;
+        if let Some(err) = ensure_commit(&checkout, pr, FETCH_TIMEOUT) {
+            problems.push(err);
+        } else {
+            let want = r["tree"].as_str().unwrap_or_default();
+            let (ok, tree, err) = git(
+                &checkout,
+                &["rev-parse", &format!("{}^{{tree}}", pr.head)],
+                &[],
+                GIT_TIMEOUT,
+            );
+            if !ok {
+                problems.push(format!("can't read the head's tree: {err}"));
+            } else if tree != want {
+                let detail = match tree_diff(&checkout, &tree, want) {
+                    Some(d) => format!("they differ in {d}"),
+                    None => "the PR changed after the check, or the check ran with uncommitted or untracked files".into(),
+                };
+                problems.push(format!(
+                    "it ran against tree {}, but the PR head's tree is {}: {detail}",
+                    short(want),
+                    short(&tree)
+                ));
+            }
+        }
+    }
+    let kind = if problems.is_empty() {
+        "proof.verified"
+    } else {
+        "proof.rejected"
+    };
+    log_event(
+        store,
+        actor,
+        kind,
+        rid,
+        &json!({"receipt": rid, "pr": pr.url, "head": pr.head, "problems": problems}),
+    )?;
+    Ok((problems, rec))
+}
+
+fn proof(ctx: &Ctx, id: &str, pr: Option<&str>) -> R<u8> {
+    let scope = scope_of(ctx)?;
+    let actor = actor(ctx, true)?;
+    let store = open(ctx)?;
+    match pr.filter(|p| !p.is_empty()) {
+        None => {
+            let rec = find_receipt(&store, &scope, id)?;
+            out(&json!({"receipt": rec["receipt"], "by": rec["actor"], "at": rec["at"]}));
+            Ok(0)
+        }
+        Some(p) => {
+            let pr = parse_pr(p)?;
+            let (problems, _) = verify(&store, &scope, &actor, id, &pr)?;
+            out(&json!({"receipt": id, "verified": problems.is_empty(), "problems": problems}));
+            Ok(u8::from(!problems.is_empty()))
+        }
+    }
+}
+
+/// The PR's class as the person set it, else as recorded.
+fn pr_class(store: &Store, url: Option<&str>) -> R<Option<String>> {
+    let Some(url) = url.filter(|u| !u.is_empty()) else {
+        return Ok(None);
+    };
+    let prs = store.list(Collection::Prs).map_err(state_error)?;
+    Ok(prs
+        .iter()
+        .find(|p| p.get("url").and_then(Value::as_str) == Some(url))
+        .and_then(|p| {
+            [p.get("user_class"), p.get("class")]
+                .into_iter()
+                .flatten()
+                .find(|v| common::is_set(Some(v)))
+                .map(|v| py_str(Some(v)))
+        }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ids_match_the_running_engine() {
+        let r = json!({"receipt": 1, "repo": "a/b", "command": ["é", "\u{2028}"], "runner": {"z": 1, "a": "x"}});
+        let id = receipt_id(r.as_object().unwrap());
+        let mut c = r;
+        c["id"] = id.clone().into();
+        c["signature"] = json!({"key": "k"});
+        assert_eq!(receipt_id(c.as_object().unwrap()), id);
+        let canon = r#"{"command":["é"," "],"receipt":1,"repo":"a/b","runner":{"a":"x","z":1}}"#
+            .replace("\\u2028", "\u{2028}");
+        let want: String = Sha256::digest(canon.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(id, format!("sha256:{want}"));
+    }
+
+    #[test]
+    fn parses_a_pinned_pr() {
+        let head = "a".repeat(40);
+        let pr = parse_pr(&format!("https://github.com/o/r/pull/7@{head}"))
+            .ok()
+            .unwrap();
+        assert_eq!((pr.repo.as_str(), pr.number.as_str()), ("o/r", "7"));
+        assert!(parse_pr("https://github.com/o/r/pull/7@abc").is_err());
+        assert!(parse_pr("o/r@abc").is_err());
+    }
+}
