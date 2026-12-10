@@ -1,0 +1,341 @@
+//! `podio launch`: start a T3 thread with a tier's filled prompt, mark it so the prompt hook can
+//! re-load the prompt after compaction, and optionally add it to the roster.
+
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use serde_json::{json, Map, Value};
+
+use super::exec::{Call, Fail, Ran, Sys};
+use super::{out, Exit, Result};
+use crate::scope::Ctx;
+
+#[derive(clap::Args)]
+pub(crate) struct Args {
+    tier: String,
+    /// The tier's variables: a JSON file, or `-` for stdin.
+    #[arg(long)]
+    vars: String,
+    #[arg(long)]
+    project: String,
+    #[arg(long)]
+    title: Option<String>,
+    #[arg(long)]
+    provider: Option<String>,
+    #[arg(long)]
+    model: Option<String>,
+    /// Model option, repeatable.
+    #[arg(long = "option", value_name = "ID=VALUE")]
+    options: Vec<String>,
+    /// Branch, tag or commit for a new worktree (not a path).
+    #[arg(long, value_name = "REF")]
+    worktree: Option<String>,
+    #[arg(long)]
+    dry_run: bool,
+    /// Also add the thread to the scope's roster (needs the scope's state on this machine).
+    #[arg(long, value_name = "NAME")]
+    roster: Option<String>,
+}
+
+fn self_exe() -> Result<String> {
+    std::env::current_exe()
+        .map(|p| p.display().to_string())
+        .map_err(|e| format!("can't find this binary: {e}"))
+}
+
+fn ran(sys: &dyn Sys, call: &Call) -> Result<Ran> {
+    sys.run(call).map_err(|e| match e {
+        Fail::Timeout => format!("{} timed out", call.argv.join(" ")),
+        Fail::Spawn(e) => e,
+    })
+}
+
+/// The tier's filled prompt, from `podio prompt`, so launch fills exactly what `prompt` prints.
+fn render(
+    sys: &dyn Sys,
+    tier: &str,
+    vars: &str,
+    stdin: Option<&str>,
+) -> std::result::Result<String, Exit> {
+    let mut call = Call::new(&[self_exe()?.as_str(), "prompt", tier, "--vars", vars]);
+    if let Some(s) = stdin {
+        call = call.stdin(s);
+    }
+    let r = ran(sys, &call)?;
+    if r.ok() {
+        return Ok(r.stdout);
+    }
+    eprint!("{}", r.stderr);
+    Err(Exit {
+        code: r
+            .code
+            .and_then(|c| u8::try_from(c).ok())
+            .filter(|c| *c != 0)
+            .unwrap_or(1),
+        message: None,
+    })
+}
+
+fn t3_bin() -> Result<PathBuf> {
+    super::which("t3", &[".local/bin/t3", ".t3/bin/t3"]).ok_or_else(|| "t3 CLI not found".into())
+}
+
+fn absolute(p: &str) -> PathBuf {
+    let p = Path::new(p);
+    p.canonicalize()
+        .unwrap_or_else(|_| std::env::current_dir().map_or_else(|_| p.to_path_buf(), |d| d.join(p)))
+}
+
+fn expand(p: &str) -> PathBuf {
+    match (p.strip_prefix("~/"), super::home()) {
+        (Some(rest), Ok(h)) => h.join(rest),
+        _ if p == "~" => super::home().unwrap_or_else(|_| PathBuf::from(p)),
+        _ => PathBuf::from(p),
+    }
+}
+
+fn start_argv(a: &Args, t3: &Path) -> Result<Vec<String>> {
+    let mut argv = vec![
+        t3.display().to_string(),
+        "thread".into(),
+        "start".into(),
+        a.project.clone(),
+        "-".into(),
+        "--json".into(),
+    ];
+    if let Some(t) = a.title.as_ref().filter(|t| !t.is_empty()) {
+        argv.extend(["--title".into(), t.clone()]);
+    }
+    let (provider, model) = (
+        a.provider.as_ref().filter(|p| !p.is_empty()),
+        a.model.as_ref().filter(|m| !m.is_empty()),
+    );
+    if provider.is_some() || model.is_some() {
+        let (Some(p), Some(m)) = (provider, model) else {
+            return Err("--provider and --model go together".into());
+        };
+        argv.extend(["--provider".into(), p.clone(), "--model".into(), m.clone()]);
+    }
+    if !a.options.is_empty() && model.is_none() {
+        return Err("--option needs --provider and --model".into());
+    }
+    for o in &a.options {
+        argv.extend(["--option".into(), o.clone()]);
+    }
+    if let Some(w) = a.worktree.as_ref().filter(|w| !w.is_empty()) {
+        if w.starts_with(['/', '~', '.']) || expand(w).exists() {
+            return Err(format!(
+                "--worktree takes the branch, tag or commit to base a new worktree on, not a path: {}",
+                crate::records::common::repr(w)
+            ));
+        }
+        argv.extend(["--worktree".into(), w.clone()]);
+    }
+    Ok(argv)
+}
+
+fn thread_id(started: &Map<String, Value>) -> Option<String> {
+    ["threadId", "id", "thread_id"]
+        .iter()
+        .filter_map(|k| started.get(*k))
+        .find_map(|v| match v {
+            Value::String(s) if !s.is_empty() => Some(s.clone()),
+            Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        })
+}
+
+fn markable(id: &str) -> bool {
+    let n = id.chars().count();
+    (1..=200).contains(&n)
+        && id
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | ':' | '.' | '-'))
+}
+
+/// Where launched threads' marks live, read by the prompt and guard hooks: `<state root>/marks`.
+pub(crate) fn marks_dir() -> Result<PathBuf> {
+    Ok(crate::paths::state_root()?.join("marks"))
+}
+
+fn local_env() -> Option<String> {
+    let text =
+        std::fs::read_to_string(super::home().ok()?.join(".t3/userdata/environment-id")).ok()?;
+    Some(text.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+pub(super) fn run(sys: &dyn Sys, ctx: &Ctx, a: &Args) -> std::result::Result<(), Exit> {
+    if a.tier == "handoff" {
+        return Err("handoff is a message, not a thread: podio prompt handoff --vars FILE | podio send <thread> --kind request -".into());
+    }
+    let from_file = a.vars != "-";
+    let stdin = if from_file {
+        None
+    } else {
+        let mut s = String::new();
+        std::io::stdin()
+            .read_to_string(&mut s)
+            .map_err(|e| format!("stdin: {e}"))?;
+        Some(s)
+    };
+    let mut text = render(sys, &a.tier, &a.vars, stdin.as_deref())?;
+    let vars_path = absolute(&a.vars);
+    if from_file {
+        text = format!(
+            "<!-- orch-prompt tier={} vars={} -->\n{text}",
+            a.tier,
+            vars_path.display()
+        );
+    }
+    let argv = start_argv(a, &t3_bin()?)?;
+    if a.dry_run {
+        out(&json!({"argv": argv, "prompt_chars": text.chars().count()}));
+        return Ok(());
+    }
+    let r = ran(sys, &Call::new(&argv).stdin(text))?;
+    if !r.ok() {
+        let why = if r.stderr.trim().is_empty() {
+            r.stdout.trim()
+        } else {
+            r.stderr.trim()
+        };
+        return Err(format!("t3 thread start failed: {why}").into());
+    }
+    let mut started = if let Ok(Value::Object(o)) = serde_json::from_str::<Value>(&r.stdout) {
+        o
+    } else {
+        let mut o = Map::new();
+        o.insert("output".into(), json!(r.stdout.trim()));
+        o
+    };
+    let id = thread_id(&started);
+    if let Some(id) = id.as_deref().filter(|i| from_file && markable(i)) {
+        let mark = json!({
+            "tier": a.tier,
+            "vars": vars_path.display().to_string(),
+            "cwd": absolute(&expand(&a.project).display().to_string()).display().to_string(),
+            "thread": id,
+            "at": crate::records::clock::iso_local(crate::records::clock::now_secs()),
+        });
+        let dir = marks_dir()?;
+        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        super::status::atomic_write(&dir.join(format!("{}.json", id.replace(':', "_"))), &mark)?;
+    }
+    if let Some(name) = &a.roster {
+        let mut roster = vec![
+            self_exe()?,
+            "thread".into(),
+            "add".into(),
+            name.clone(),
+            "--tier".into(),
+            a.tier.clone(),
+            "--machine".into(),
+            crate::proof::hostname(),
+        ];
+        if let Some(s) = ctx.scope.as_ref().filter(|s| !s.is_empty()) {
+            roster.extend(["--scope".into(), s.clone()]);
+        }
+        let env = local_env();
+        if let Some(id) = &id {
+            roster.extend(["--id".into(), id.clone()]);
+        }
+        if let Some(e) = &env {
+            roster.extend(["--env".into(), e.clone()]);
+        }
+        if let (Some(id), Some(e)) = (&id, &env) {
+            roster.extend(["--link".into(), format!("t3-thread://v2/{e}/{id}")]);
+        }
+        let added = match sys.run(&Call::new(&roster)) {
+            Ok(r) if r.ok() => json!(name),
+            Ok(r) => json!(format!("not added: {}", r.stderr.trim())),
+            Err(Fail::Timeout) => json!("not added: timed out"),
+            Err(Fail::Spawn(e)) => json!(format!("not added: {e}")),
+        };
+        started.insert("roster".into(), added);
+    }
+    started.insert(
+        "next".into(),
+        json!("In the T3 app, set this thread to full access and pin it; t3 thread start sets neither."),
+    );
+    out(&Value::Object(started));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(extra: &[&str]) -> Args {
+        use clap::Parser;
+        #[derive(clap::Parser)]
+        struct P {
+            #[command(flatten)]
+            a: Args,
+        }
+        let mut argv = vec!["x", "domain", "--vars", "v.json", "--project", "p"];
+        argv.extend(extra);
+        P::parse_from(argv).a
+    }
+
+    #[test]
+    fn flags_become_t3_arguments() {
+        let a = args(&[
+            "--title",
+            "API",
+            "--provider",
+            "claude",
+            "--model",
+            "opus",
+            "--option",
+            "effort=high",
+            "--worktree",
+            "main",
+        ]);
+        let argv = start_argv(&a, Path::new("/bin/t3")).unwrap();
+        assert_eq!(
+            argv,
+            [
+                "/bin/t3",
+                "thread",
+                "start",
+                "p",
+                "-",
+                "--json",
+                "--title",
+                "API",
+                "--provider",
+                "claude",
+                "--model",
+                "opus",
+                "--option",
+                "effort=high",
+                "--worktree",
+                "main"
+            ]
+        );
+    }
+
+    #[test]
+    fn half_a_model_choice_or_a_worktree_path_is_refused() {
+        let t3 = Path::new("/bin/t3");
+        assert_eq!(
+            start_argv(&args(&["--model", "opus"]), t3).unwrap_err(),
+            "--provider and --model go together"
+        );
+        assert_eq!(
+            start_argv(&args(&["--option", "a=b"]), t3).unwrap_err(),
+            "--option needs --provider and --model"
+        );
+        assert!(start_argv(&args(&["--worktree", "./x"]), t3)
+            .unwrap_err()
+            .starts_with("--worktree takes the branch"));
+    }
+
+    #[test]
+    fn only_plain_thread_ids_are_marked() {
+        assert!(markable("mcp:36b2-a.b_c"));
+        assert!(!markable("../x"));
+        assert!(!markable(""));
+        assert!(!markable(&"a".repeat(201)));
+    }
+}

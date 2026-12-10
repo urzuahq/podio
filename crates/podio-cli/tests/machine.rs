@@ -297,3 +297,234 @@ fn kit_push_pushes_and_fast_forwards_each_host() {
     let log = fs::read_to_string(h.0.join("ssh.log")).unwrap();
     assert!(log.contains("git -C ~/code/kit pull -q --ff-only"), "{log}");
 }
+
+impl Home {
+    fn podio_env(&self, args: &[&str], env: &[(&str, &str)], stdin: Option<&str>) -> Output {
+        use std::io::Write;
+        let path = format!(
+            "{}:{}",
+            self.0.join("bin").display(),
+            std::env::var("PATH").unwrap()
+        );
+        let mut c = Command::new(env!("CARGO_BIN_EXE_podio"));
+        c.args(args)
+            .env("HOME", &self.0)
+            .env("PATH", path)
+            .env("PODIO_STATE_ROOT", self.0.join("state"))
+            .env_remove("PODIO_STATE_FILE")
+            .env_remove("PODIO_FALLBACK")
+            .env_remove("PODIO_SCOPE")
+            .env_remove("PODIO_ACTOR")
+            .env_remove("PODIO_KIT")
+            .envs(env.iter().copied())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = c.spawn().unwrap();
+        let mut pipe = child.stdin.take().unwrap();
+        if let Some(s) = stdin {
+            pipe.write_all(s.as_bytes()).unwrap();
+        }
+        drop(pipe);
+        child.wait_with_output().unwrap()
+    }
+}
+
+#[test]
+fn status_check_write_url_and_off() {
+    let h = Home::new();
+    let bad = h.podio_env(&["status", "check", "-"], &[], Some(r#"{"scope": "x"}"#));
+    assert_eq!(bad.status.code(), Some(1));
+    assert_eq!(
+        json_of(&bad),
+        json!({"ok": false, "errors": ["headline: required string", "updated: required string", "updated: must be ISO 8601"]})
+    );
+    let o = h.podio_env(&["status", "write", "demo", "-"], &[], Some("{}"));
+    assert_eq!(o.status.code(), Some(1));
+    assert!(
+        stderr(&o).contains("run `podio status init demo`"),
+        "{}",
+        stderr(&o)
+    );
+    let dir = h.0.join("state/demo");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join(".orch.json"),
+        r#"{"scope": "demo", "port": 8790, "url": "https://box.ts.net:8790"}"#,
+    )
+    .unwrap();
+    let o = h.podio_env(
+        &["status", "write", "demo", "-"],
+        &[],
+        Some(r#"{"scope": "demo", "headline": "All good.", "needs_you": [{"title": "t"}]}"#),
+    );
+    assert!(o.status.success(), "{}", stderr(&o));
+    let v = json_of(&o);
+    assert_eq!(v["url"], "https://box.ts.net:8790");
+    assert_eq!(v["needs_you"], 1);
+    let written: Value =
+        serde_json::from_str(&fs::read_to_string(dir.join("status.json")).unwrap()).unwrap();
+    assert!(written["updated"].is_string(), "write stamps updated");
+    let url = h.podio_env(&["status", "url", "demo"], &[], None);
+    assert_eq!(
+        String::from_utf8(url.stdout).unwrap(),
+        "https://box.ts.net:8790\n"
+    );
+    let o = h.podio_env(&["status", "url"], &[], None);
+    assert!(stderr(&o).contains("status url needs a scope"));
+    h.script("systemctl", "echo \"$*\" >> \"$HOME/systemctl.log\"");
+    h.script("devbox-serve", "echo \"$*\" >> \"$HOME/ds.log\"");
+    let o = h.podio_env(&["status", "off", "demo", "--purge"], &[], None);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(json_of(&o), json!({"off": "demo", "purged": true}));
+    assert!(!dir.exists());
+    assert_eq!(
+        fs::read_to_string(h.0.join("ds.log")).unwrap(),
+        "off 8790\n"
+    );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn status_init_installs_the_service_and_exposes_the_port() {
+    let h = Home::new();
+    h.script("systemctl", "echo \"$*\" >> \"$HOME/systemctl.log\"");
+    h.script("devbox-serve", "echo \"Serving on https://box.ts.net:$1\"");
+    h.write(".config/podio/kit/status-page/index.html", "<html></html>");
+    let o = h.podio_env(
+        &["status", "init", "demo", "--port", "8791"],
+        &[("PODIO_FALLBACK", "/opt/old-podio")],
+        None,
+    );
+    assert!(o.status.success(), "{}", stderr(&o));
+    let dir = h.0.join("state/demo");
+    let v = json_of(&o);
+    assert_eq!(
+        v,
+        json!({"scope": "demo", "port": 8791, "url": "https://box.ts.net:8791", "dir": dir.display().to_string()})
+    );
+    assert!(fs::symlink_metadata(dir.join("index.html"))
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    let unit =
+        fs::read_to_string(h.0.join(".config/systemd/user/orchestration-status-demo.service"))
+            .unwrap();
+    assert!(unit.contains(" serve demo --port 8791\n"), "{unit}");
+    assert!(
+        unit.contains("Environment=PODIO_FALLBACK=/opt/old-podio\n"),
+        "{unit}"
+    );
+    let log = fs::read_to_string(h.0.join("systemctl.log")).unwrap();
+    assert_eq!(
+        log,
+        "--user daemon-reload\n--user enable --now orchestration-status-demo\n--user restart orchestration-status-demo\n"
+    );
+    let status: Value =
+        serde_json::from_str(&fs::read_to_string(dir.join("status.json")).unwrap()).unwrap();
+    assert_eq!(status["headline"], "Setting up.");
+    assert_eq!(
+        String::from_utf8(h.podio_env(&["status", "url", "demo"], &[], None).stdout).unwrap(),
+        "https://box.ts.net:8791\n"
+    );
+}
+
+#[test]
+fn launch_starts_a_thread_with_the_filled_prompt_and_marks_it() {
+    let h = Home::new();
+    h.write("kit/domain.md", "Prompt for domain from {{VARS}}\n");
+    h.write("kit/common.md", "");
+    h.write("kit/prompt-profiles/code.md", "");
+    h.script(
+        "t3",
+        "cat > \"$HOME/t3.stdin\"\necho \"$*\" > \"$HOME/t3.args\"\necho '{\"threadId\": \"mcp:abc-1\", \"title\": \"API\"}'",
+    );
+    let vars = h.0.join("scope/domain.json");
+    let vars_arg = vars.to_str().unwrap();
+    h.write("scope/domain.json", &json!({"VARS": vars_arg}).to_string());
+    let kit = h.0.join("kit");
+    let env = [("PODIO_KIT", kit.to_str().unwrap())];
+    let dry = h.podio_env(
+        &[
+            "launch",
+            "domain",
+            "--vars",
+            vars_arg,
+            "--project",
+            "/p",
+            "--dry-run",
+        ],
+        &env,
+        None,
+    );
+    assert!(dry.status.success(), "{}", stderr(&dry));
+    let v = json_of(&dry);
+    assert_eq!(
+        v["argv"].as_array().unwrap()[1..],
+        ["thread", "start", "/p", "-", "--json"]
+    );
+    let o = h.podio_env(
+        &[
+            "launch",
+            "domain",
+            "--vars",
+            vars_arg,
+            "--project",
+            "/p",
+            "--title",
+            "API",
+        ],
+        &env,
+        None,
+    );
+    assert!(o.status.success(), "{}", stderr(&o));
+    let v = json_of(&o);
+    assert_eq!(v["threadId"], "mcp:abc-1");
+    assert_eq!(
+        v["next"],
+        "In the T3 app, set this thread to full access and pin it; t3 thread start sets neither."
+    );
+    let canon = vars.canonicalize().unwrap();
+    assert_eq!(
+        fs::read_to_string(h.0.join("t3.stdin")).unwrap(),
+        format!(
+            "<!-- orch-prompt tier=domain vars={} -->\nPrompt for domain from {vars_arg}\n\n",
+            canon.display()
+        )
+    );
+    assert!(fs::read_to_string(h.0.join("t3.args"))
+        .unwrap()
+        .contains("--title API"));
+    let mark: Value =
+        serde_json::from_str(&fs::read_to_string(h.0.join("state/marks/mcp_abc-1.json")).unwrap())
+            .unwrap();
+    assert_eq!(mark["tier"], "domain");
+    assert_eq!(mark["thread"], "mcp:abc-1");
+    assert_eq!(mark["vars"], canon.display().to_string());
+}
+
+#[test]
+fn launch_stops_when_the_prompt_does_not_fill() {
+    let h = Home::new();
+    h.write("kit/domain.md", "Hello {{NAME}}\n");
+    h.write("kit/common.md", "");
+    h.write("kit/prompt-profiles/code.md", "");
+    let vars = h.write("v.json", "{}");
+    h.script("t3", "echo should-not-run > \"$HOME/t3.ran\"");
+    let kit = h.0.join("kit");
+    let o = h.podio_env(
+        &[
+            "launch",
+            "domain",
+            "--vars",
+            vars.to_str().unwrap(),
+            "--project",
+            "/p",
+        ],
+        &[("PODIO_KIT", kit.to_str().unwrap())],
+        None,
+    );
+    assert_eq!(o.status.code(), Some(1));
+    assert!(stderr(&o).contains("unfilled"), "{}", stderr(&o));
+    assert!(!h.0.join("t3.ran").exists());
+}

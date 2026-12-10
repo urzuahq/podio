@@ -1,7 +1,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Seconds since the epoch. A time without an offset is read as UTC.
-pub(super) fn parse(s: &str) -> Option<i64> {
+pub(crate) fn parse(s: &str) -> Option<i64> {
     parse_in(s, false)
 }
 
@@ -198,7 +198,7 @@ pub(crate) fn iso(secs: i64) -> String {
 }
 
 /// `YYYY-MM-DDTHH:MM:SS+HH:MM` in the local zone.
-pub(super) fn iso_local(secs: i64) -> String {
+pub(crate) fn iso_local(secs: i64) -> String {
     let off = zone::offset_at(secs);
     let wall = iso(secs + off);
     let sign = if off < 0 { '-' } else { '+' };
@@ -221,7 +221,7 @@ pub(super) fn last_local(hour: i64, minute: i64, now: i64) -> i64 {
     zone::epoch_of(civil)
 }
 
-pub(super) fn now_secs() -> i64 {
+pub(crate) fn now_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64)
