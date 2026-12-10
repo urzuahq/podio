@@ -215,6 +215,7 @@ impl Task {
     }
 
     /// What an executor receives: the task without `internal`.
+    #[must_use]
     pub fn redacted(&self) -> Task {
         Task {
             internal: None,

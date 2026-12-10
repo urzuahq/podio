@@ -1,20 +1,20 @@
 use serde_json::Value;
 
 /// JSON in the running engine's `json.dumps(..., ensure_ascii=False)` layout.
-pub fn compact(v: &Value) -> String {
+pub(super) fn compact(v: &Value) -> String {
     let mut s = String::new();
     write(v, &mut s, None, 0);
     s
 }
 
 /// `json.dumps(..., indent=1, ensure_ascii=False)`.
-pub fn pretty(v: &Value) -> String {
+pub(super) fn pretty(v: &Value) -> String {
     let mut s = String::new();
     write(v, &mut s, Some(1), 0);
     s
 }
 
-pub fn out(v: &Value) {
+pub(super) fn out(v: &Value) {
     println!("{}", compact(v));
 }
 
@@ -58,7 +58,7 @@ fn write(v: &Value, s: &mut String, indent: Option<usize>, depth: usize) {
 }
 
 /// Python truthiness of a JSON value.
-pub fn truthy(v: Option<&Value>) -> bool {
+pub(super) fn truthy(v: Option<&Value>) -> bool {
     match v {
         None | Some(Value::Null) => false,
         Some(Value::Bool(b)) => *b,
@@ -70,7 +70,7 @@ pub fn truthy(v: Option<&Value>) -> bool {
 }
 
 /// Python `str()` of a JSON value, as an f-string shows it.
-pub fn display(v: Option<&Value>) -> String {
+pub(super) fn display(v: Option<&Value>) -> String {
     match v {
         None | Some(Value::Null) => "None".into(),
         Some(Value::Bool(true)) => "True".into(),
@@ -81,7 +81,7 @@ pub fn display(v: Option<&Value>) -> String {
 }
 
 /// Python `repr()` of a string.
-pub fn repr(s: &str) -> String {
+pub(super) fn repr(s: &str) -> String {
     let quote = if s.contains('\'') && !s.contains('"') {
         '"'
     } else {
@@ -99,7 +99,7 @@ pub fn repr(s: &str) -> String {
                 o.push(c);
             }
             c if (c as u32) < 0x20 || c as u32 == 0x7f => {
-                o.push_str(&format!("\\x{:02x}", c as u32))
+                o.push_str(&format!("\\x{:02x}", c as u32));
             }
             c => o.push(c),
         }
@@ -109,12 +109,12 @@ pub fn repr(s: &str) -> String {
 }
 
 /// `round(x, digits)` as Python does it: the exact value, rounded half to even.
-pub fn round(x: f64, digits: usize) -> f64 {
+pub(super) fn round(x: f64, digits: usize) -> f64 {
     format!("{x:.digits$}").parse().unwrap_or(x)
 }
 
 /// Python 3.12+ `sum()` over floats: Neumaier-compensated.
-pub fn float_sum(xs: impl IntoIterator<Item = f64>) -> f64 {
+pub(super) fn float_sum(xs: impl IntoIterator<Item = f64>) -> f64 {
     let (mut total, mut c) = (0.0f64, 0.0f64);
     for x in xs {
         let t = total + x;
@@ -132,6 +132,6 @@ pub fn float_sum(xs: impl IntoIterator<Item = f64>) -> f64 {
     }
 }
 
-pub fn num(f: f64) -> Value {
+pub(super) fn num(f: f64) -> Value {
     serde_json::Number::from_f64(f).map_or(Value::Null, Value::Number)
 }

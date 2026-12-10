@@ -11,7 +11,7 @@ fn unconfirmed(st: &State) -> Vec<&'static str> {
     let loosened = |k: &str, v: &Value| {
         matches!(
             (k, v.as_str()),
-            ("merge", Some("auto")) | ("deploy", Some("auto")) | ("release", Some("domain"))
+            ("merge" | "deploy", Some("auto")) | ("release", Some("domain"))
         )
     };
     POLICIES
@@ -30,7 +30,7 @@ fn unconfirmed(st: &State) -> Vec<&'static str> {
 }
 
 /// Who merges a PR under the scope's policy: `domain`, or `user` with the page's Merge button.
-pub fn merged_by(st: &State, pr: &Value) -> &'static str {
+pub(super) fn merged_by(st: &State, pr: &Value) -> &'static str {
     let merge = if unconfirmed(st).contains(&"merge") {
         "class"
     } else {

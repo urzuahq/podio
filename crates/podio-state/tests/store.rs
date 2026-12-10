@@ -1,3 +1,8 @@
+#![expect(
+    clippy::unwrap_used,
+    reason = "unwrap in test helpers is the assertion; clippy only exempts #[test] fns"
+)]
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -718,7 +723,7 @@ fn two_writers_share_the_file_without_losing_a_change() {
         .iter()
         .map(|d| d["id"].as_i64().unwrap())
         .collect();
-    ids.sort();
+    ids.sort_unstable();
     assert_eq!(ids, (1..=2 * per).collect::<Vec<_>>());
     assert_eq!(s.version().unwrap(), 2 * per);
     assert_eq!(s.events(Some("todo.add"), 0).unwrap().len() as i64, 2 * per);
@@ -773,7 +778,7 @@ fn a_domain_or_user_cannot_lower_seq_but_can_raise_it() {
     })
     .unwrap();
     let bob = Actor::User("bob".into());
-    for who in [domain("app"), bob.clone()] {
+    for who in [domain("app"), bob] {
         let lower = s.edit(&who, |st| {
             st.meta.insert("seq".into(), json!(3));
             Ok(())

@@ -1,3 +1,7 @@
+#![expect(
+    clippy::unwrap_used,
+    reason = "unwrap in test helpers is the assertion; clippy only exempts #[test] fns"
+)]
 #![cfg(unix)]
 
 use std::fs;
@@ -99,6 +103,7 @@ impl Drop for Pair {
     fn drop(&mut self) {
         for r in &mut self.relays {
             // The whole group: a spool-serve left behind would make the spool again after the removal.
+            // SAFETY: killpg takes plain integers and has no memory preconditions.
             unsafe { libc::killpg(r.id() as libc::pid_t, libc::SIGKILL) };
             let _ = r.wait();
         }

@@ -6,7 +6,7 @@ use super::{find, read_only, tx, Result};
 use crate::scope::Ctx;
 
 #[derive(clap::Args)]
-pub struct Args {
+pub(crate) struct Args {
     /// Show one item in full.
     id: Option<String>,
     /// List without marking anything read.
@@ -55,7 +55,7 @@ fn status(st: &State, me: &Actor) -> Value {
     Value::Object(o)
 }
 
-pub fn line(m: &Value) -> String {
+pub(super) fn line(m: &Value) -> String {
     let flag = if truthy(m.get("read_at")) { "" } else { "* " };
     let reference = if truthy(m.get("ref")) {
         display(m.get("ref"))
@@ -72,7 +72,7 @@ pub fn line(m: &Value) -> String {
 }
 
 /// `items[-limit:]` as Python slices it.
-pub fn last(items: &[Value], limit: i64) -> &[Value] {
+pub(super) fn last(items: &[Value], limit: i64) -> &[Value] {
     let len = items.len() as i64;
     let start = if limit == 0 {
         0
@@ -84,7 +84,7 @@ pub fn last(items: &[Value], limit: i64) -> &[Value] {
     &items[start as usize..]
 }
 
-pub fn run(ctx: &Ctx, who: &Actor, a: Args) -> Result<()> {
+pub(super) fn run(ctx: &Ctx, who: &Actor, a: Args) -> Result<()> {
     if a.status {
         let st = read_only(ctx)?.read().map_err(|e| e.to_string())?;
         out(&status(&st, who));

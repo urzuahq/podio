@@ -171,7 +171,7 @@ impl Settlement {
             Outcome::Partial => "partial",
             Outcome::Blocked => "blocked",
         };
-        let (required, forbidden): (Fields, Fields) = match self.outcome {
+        let (required, forbidden): (Fields<'_>, Fields<'_>) = match self.outcome {
             Outcome::Done => (
                 &[
                     ("summary", self.summary.is_some()),
