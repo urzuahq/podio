@@ -38,6 +38,22 @@ esac
 exit 2
 "#;
 
+const FAKE_T3: &str = r#"#!/bin/sh
+d="$FAKE_GH_DIR"
+body=$(cat)
+printf '%s\n%s\n---\n' "$*" "$body" >> "$d/t3.log"
+{ [ -e "$d/t3.fail" ] || [ -e "$d/t3.fail-$3" ]; } && { echo "t3: no such thread" >&2; exit 1; }
+exit 0
+"#;
+
+const FAKE_SSH: &str = r#"#!/bin/sh
+d="$FAKE_GH_DIR"
+body=$(cat)
+printf '%s\n%s\n---\n' "$*" "$body" >> "$d/ssh.log"
+[ -e "$d/ssh.fail" ] && { echo "farbox: Permission denied (publickey)" >&2; exit 255; }
+exit 0
+"#;
+
 struct Env {
     dir: PathBuf,
 }
@@ -54,9 +70,18 @@ impl Env {
         for sub in ["bin", "gh", "home", "state", "tmp"] {
             fs::create_dir_all(dir.join(sub)).unwrap();
         }
-        let gh = dir.join("bin/gh");
-        fs::write(&gh, FAKE_GH).unwrap();
-        fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+        for (name, body) in [("gh", FAKE_GH), ("t3", FAKE_T3), ("ssh", FAKE_SSH)] {
+            let bin = dir.join("bin").join(name);
+            fs::write(&bin, body).unwrap();
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        fs::create_dir_all(dir.join("home/.t3/userdata")).unwrap();
+        fs::write(dir.join("home/.t3/userdata/environment-id"), "here\n").unwrap();
+        fs::write(
+            dir.join("hosts.json"),
+            r#"[{"name": "far", "ssh": "farbox", "env": "far-env"}]"#,
+        )
+        .unwrap();
         fs::write(dir.join("gh/graphql.json"), r#"{"data": {}}"#).unwrap();
         let cfg = base64_std("page:\n  accept: true\n  merge: true\n");
         fs::write(
@@ -87,6 +112,7 @@ impl Env {
             .env("PODIO_STATE_ROOT", self.dir.join("state"))
             .env("PODIO_SCOPE", "t")
             .env("PODIO_ACTOR", actor)
+            .env("PODIO_HOSTS_FILE", self.dir.join("hosts.json"))
             .env("TMPDIR", self.dir.join("tmp"))
             .env("GIT_CONFIG_GLOBAL", self.dir.join("home/.gitconfig"))
             .env("GIT_CONFIG_NOSYSTEM", "1");
@@ -154,6 +180,47 @@ impl Env {
 
     fn gh_calls(&self) -> String {
         fs::read_to_string(self.dir.join("gh/calls")).unwrap_or_default()
+    }
+
+    fn t3_log(&self) -> String {
+        fs::read_to_string(self.dir.join("gh/t3.log")).unwrap_or_default()
+    }
+
+    fn ssh_log(&self) -> String {
+        fs::read_to_string(self.dir.join("gh/ssh.log")).unwrap_or_default()
+    }
+
+    fn fail(&self, what: &str, on: bool) {
+        let f = self.dir.join("gh").join(match what.split_once('-') {
+            Some((tool, thread)) => format!("{tool}.fail-{thread}"),
+            None => format!("{what}.fail"),
+        });
+        if on {
+            fs::write(f, "").unwrap();
+        } else {
+            let _ = fs::remove_file(f);
+        }
+    }
+
+    fn thread(&self, name: &str, tier: &str, env: &str) {
+        self.edit(|st| {
+            st.list_mut(Collection::Threads)
+                .push(json!({"name": name, "tier": tier,
+                "thread_id": format!("t-{name}"), "env": env, "state": "moving",
+                "added": "2026-12-10T00:00:00+00:00"}));
+        });
+    }
+
+    fn messages(&self) -> Vec<Value> {
+        self.state().list(Collection::Messages).to_vec()
+    }
+
+    fn inbox(&self) -> Vec<String> {
+        self.state()
+            .list(Collection::Inbox)
+            .iter()
+            .map(|m| m["summary"].as_str().unwrap_or_default().to_string())
+            .collect()
     }
 }
 
@@ -1131,11 +1198,17 @@ impl Origin {
     }
 
     fn todo(&self, e: &Env, extra: &Value) -> i64 {
+        self.todo_with(e, extra, &json!({}))
+    }
+
+    fn todo_with(&self, e: &Env, extra: &Value, fields: &Value) -> i64 {
         let mut acc = json!({"repo": self.co.to_str().unwrap(), "branch": "rfc-5", "record": RECORD, "id": "RFC-5"});
         for (k, v) in extra.as_object().unwrap() {
             acc[k] = v.clone();
         }
-        add_todo(e, "Accept RFC-5", &json!({"accept": acc}))
+        let mut f = fields.clone();
+        f["accept"] = acc;
+        add_todo(e, "Accept RFC-5", &f)
     }
 }
 
@@ -1168,10 +1241,12 @@ fn still_open(e: &Env, id: i64) -> bool {
 fn accept_commits_the_status_change_to_the_branch_and_settles_the_todo() {
     let e = Env::new();
     let o = Origin::new(&e, true);
-    let id = o.todo(
+    let id = o.todo_with(
         &e,
         &json!({"set": [["Review", "2027-06"]], "also": [[OTHER, "Superseded-by", "RFC-5"]]}),
+        &json!({"owner": "kitd", "domain": "kitd"}),
     );
+    e.thread("kitd", "domain", "here");
     let (s, _a) = signed_in(&e);
     let card = accept_card(&s, id);
     let tip = o.rev("rfc-5");
@@ -1218,6 +1293,21 @@ fn accept_commits_the_status_change_to_the_branch_and_settles_the_todo() {
     let sha = r.body["commit"].as_str().unwrap().to_string();
     assert_eq!(o.rev("rfc-5"), sha);
     assert_eq!(o.rev("rfc-5^"), tip, "on the shown head");
+    assert_eq!(r.body["delivered_to"], "kitd", "{}", r.text);
+    let ms = e.messages();
+    assert_eq!(ms.len(), 1, "{ms:?}");
+    assert_eq!(
+        (&ms[0]["to"], &ms[0]["from"], &ms[0]["delivered"]),
+        (&json!("kitd"), &json!(format!("user/{ME}")), &json!(true))
+    );
+    let log = e.t3_log();
+    assert!(log.starts_with("thread send t-kitd -\n"), "{log}");
+    assert!(
+        log.contains(&format!(
+            "The user accepted RFC-5 from the page: task {id} done"
+        )),
+        "{log}"
+    );
     let text = out(&o.bare, &["show", &format!("rfc-5:{RECORD}")]);
     assert!(text.contains("Status: Accepted"), "{text}");
     assert!(text.contains("Review: 2027-06"), "{text}");
@@ -1421,6 +1511,7 @@ fn gate_pr(e: &Env, head: &str, approved: u64) {
 fn approve_reviews_the_exact_head_of_a_gate_card_and_never_merges() {
     let e = Env::new();
     gate_pr(&e, HEAD, 0);
+    e.thread("api", "domain", "here");
     let (s, _a) = signed_in(&e);
     let page = s.get("/");
     assert_eq!(page.status, 200);
@@ -1464,6 +1555,23 @@ fn approve_reviews_the_exact_head_of_a_gate_card_and_never_merges() {
     );
     let events = e.store().events(Some("approve.done"), 0).unwrap();
     assert_eq!(events.len(), 1);
+    assert_eq!(r.body["delivered_to"], "api", "{}", r.text);
+    let ms = e.messages();
+    assert_eq!(ms.len(), 1, "{ms:?}");
+    assert_eq!(
+        (&ms[0]["to"], &ms[0]["ref"], &ms[0]["delivered"]),
+        (
+            &json!("api"),
+            &json!("https://github.com/o/r/pull/7"),
+            &json!(true)
+        )
+    );
+    let log = e.t3_log();
+    assert!(log.starts_with("thread send t-api -\n"), "{log}");
+    assert!(
+        log.contains("The user approved https://github.com/o/r/pull/7 from the page at aaaaaaa as me; not merged."),
+        "{log}"
+    );
 }
 
 #[test]
@@ -1647,6 +1755,16 @@ fn leftovers(e: &Env, co: &Path) -> (usize, Vec<String>) {
 fn apply_commits_the_patch_to_the_branch_at_the_shown_head_and_cleans_up() {
     let e = Env::new();
     let (bare, _seed, co, id) = apply_setup(&e);
+    e.thread("kitd", "domain", "here");
+    e.edit(|st| {
+        let t = st
+            .list_mut(Collection::Todos)
+            .iter_mut()
+            .find(|t| t["id"] == id)
+            .unwrap();
+        t["owner"] = json!("kitd");
+        t["domain"] = json!("kitd");
+    });
     let (s, _a) = signed_in(&e);
     let card = apply_card(&s, id);
     let tip = out(&bare, &["rev-parse", "fix-ci"]);
@@ -1668,6 +1786,18 @@ fn apply_commits_the_patch_to_the_branch_at_the_shown_head_and_cleans_up() {
     assert_eq!(r.status, 200, "{}", r.text);
     let sha = r.body["commit"].as_str().unwrap().to_string();
     assert_eq!(out(&bare, &["rev-parse", "fix-ci"]), sha);
+    assert_eq!(r.body["delivered_to"], "kitd", "{}", r.text);
+    let ms = e.messages();
+    assert_eq!(
+        (ms.len(), &ms[0]["to"], &ms[0]["delivered"]),
+        (1, &json!("kitd"), &json!(true))
+    );
+    let log = e.t3_log();
+    assert!(
+        log.contains("thread send t-kitd -\n")
+            && log.contains("The user applied a patch from the page"),
+        "{log}"
+    );
     assert_eq!(
         out(&bare, &["rev-parse", "fix-ci^"]),
         tip,
@@ -1863,4 +1993,284 @@ fn a_looser_policy_waits_for_the_page_answer_and_a_stricter_one_applies_at_once(
     let r = e.ok("central", &["config", "deploy=ask"]);
     assert!(r.get("awaiting_page").is_none(), "{r}");
     assert_eq!(policy(&e)["deploy"], "ask", "stricter applies at once");
+}
+
+fn owned_decision(e: &Env, title: &str, owner: &str) -> i64 {
+    let id = add_decision(e, title);
+    e.edit(|st| {
+        let d = st
+            .list_mut(Collection::Decisions)
+            .iter_mut()
+            .find(|d| d["id"] == id)
+            .unwrap();
+        d["owner"] = json!(owner);
+        d["domain"] = json!(owner);
+    });
+    id
+}
+
+fn message_for<'a>(ms: &'a [Value], reference: &str) -> Vec<&'a Value> {
+    ms.iter().filter(|m| m["ref"] == reference).collect()
+}
+
+#[test]
+fn a_page_answer_is_logged_and_delivered_to_the_owning_domain() {
+    let e = Env::new();
+    e.thread("boss", "central", "here");
+    e.thread("garita", "domain", "here");
+    let id = owned_decision(&e, "Require reviews on main?", "garita");
+    let (s, _a) = signed_in(&e);
+    let r = s.post("/answer", json!({"id": id, "reply": "yes"}));
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert_eq!(r.body["delivered_to"], "garita", "{}", r.text);
+    assert!(r.body.get("undelivered").is_none(), "{}", r.text);
+
+    let ms = e.messages();
+    assert_eq!(ms.len(), 1, "{ms:?}");
+    let m = &ms[0];
+    assert_eq!(m["to"], "garita");
+    assert_eq!(m["from"], format!("user/{ME}"));
+    assert_eq!(m["kind"], "reply");
+    assert_eq!(m["ref"], format!("decision {id}"));
+    assert_eq!(m["delivered"], true);
+    assert_eq!(m["route"], "local");
+    assert!(m.get("delivered_at").is_some(), "{m}");
+    let text = m["text"].as_str().unwrap();
+    assert!(
+        text.starts_with(&format!(
+            "FROM: user (status page, {ME}) · KIND: decision · REF: decision {id}\n"
+        )),
+        "{text}"
+    );
+    let log = e.t3_log();
+    assert!(log.starts_with("thread send t-garita -\n"), "{log}");
+    assert!(
+        log.contains(text.trim_end()),
+        "the thread got the text: {log}"
+    );
+    assert!(!log.contains("t-boss"), "central is not woken: {log}");
+    let events = e.store().events(Some("message.add"), 0).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].actor, "kit/page");
+    let inbox = e.inbox();
+    assert!(
+        inbox
+            .iter()
+            .any(|i| i == &format!("Decision {id} answered on the page: yes (sent to garita)")),
+        "{inbox:?}"
+    );
+}
+
+#[test]
+fn an_undelivered_page_answer_stays_undelivered_and_resend_delivers_it() {
+    let e = Env::new();
+    e.thread("boss", "central", "here");
+    e.thread("garita", "domain", "here");
+    e.edit(|st| {
+        st.meta.insert("central_wake".into(), json!("urgent"));
+    });
+    e.fail("t3", true);
+    let id = owned_decision(&e, "Require reviews on main?", "garita");
+    let (s, _a) = signed_in(&e);
+    let r = s.post("/answer", json!({"id": id, "reply": "no"}));
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert_eq!(r.body["delivered_to"], Value::Null, "{}", r.text);
+    let ms = e.messages();
+    assert_eq!(
+        ms.len(),
+        1,
+        "central_wake urgent: central isn't woken: {ms:?}"
+    );
+    let m = &ms[0];
+    let mid = m["id"].as_i64().unwrap();
+    assert_eq!(r.body["undelivered"], json!([mid]));
+    assert_eq!(m["delivered"], false);
+    assert_eq!(m["route"], "local");
+    assert_eq!(m["error"], "t3: no such thread");
+    let inbox = e.inbox();
+    assert!(
+        inbox.iter().any(|i| i
+            == &format!(
+                "Decision {id} answered on the page: no (not delivered: message {mid} to garita)"
+            )),
+        "{inbox:?}"
+    );
+    assert!(!inbox.iter().any(|i| i.contains("sent to")), "{inbox:?}");
+    let undelivered = e.ok("central", &["undelivered"]);
+    assert!(
+        undelivered.to_string().contains(&format!("\"id\":{mid}")),
+        "{undelivered}"
+    );
+
+    e.fail("t3", false);
+    let o = e.ok("central", &["resend", &mid.to_string()]);
+    assert_eq!(o["delivered"], true, "{o}");
+    assert_eq!(e.messages()[0]["delivered"], true);
+}
+
+#[test]
+fn an_answer_for_a_thread_on_another_machine_goes_over_ssh_and_a_failure_is_recorded() {
+    let e = Env::new();
+    e.thread("kit", "domain", "far-env");
+    e.edit(|st| {
+        st.meta.insert("central_wake".into(), json!("never"));
+    });
+    let one = owned_decision(&e, "Require reviews on main?", "kit");
+    let two = owned_decision(&e, "Protect tags?", "kit");
+    let (s, _a) = signed_in(&e);
+    let r = s.post("/answer", json!({"id": one, "reply": "yes"}));
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert_eq!(r.body["delivered_to"], "kit", "{}", r.text);
+    let log = e.ssh_log();
+    assert!(log.contains("-- farbox "), "{log}");
+    assert!(log.contains("thread send t-kit -"), "{log}");
+    assert!(log.contains(&format!("REF: decision {one}")), "{log}");
+    assert!(e.t3_log().is_empty(), "not sent locally");
+
+    e.fail("ssh", true);
+    let r = s.post("/answer", json!({"id": two, "reply": "no"}));
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert_eq!(r.body["delivered_to"], Value::Null, "{}", r.text);
+    let ms = e.messages();
+    let m = message_for(&ms, &format!("decision {two}"))[0];
+    assert_eq!(m["delivered"], false);
+    assert_eq!(m["route"], "ssh");
+    assert_eq!(m["error"], "farbox: Permission denied (publickey)");
+    assert_eq!(
+        message_for(&ms, &format!("decision {one}"))[0]["route"],
+        "ssh"
+    );
+}
+
+#[test]
+fn todo_outcomes_are_logged_and_delivered_to_their_owner() {
+    let e = Env::new();
+    e.thread("boss", "central", "here");
+    e.thread("kitd", "domain", "here");
+    let owned = json!({"category": "rulesets", "owner": "kitd", "domain": "kitd"});
+    let done = add_todo(&e, "Turn on branch protection", &owned);
+    let skip = add_todo(&e, "Require signed commits", &owned);
+    let (s, _a) = signed_in(&e);
+    for (id, action, text) in [
+        (done, "note", Some("on it")),
+        (done, "done", None),
+        (skip, "skip", Some("later")),
+    ] {
+        let mut body = json!({"id": id, "action": action});
+        if let Some(t) = text {
+            body["text"] = json!(t);
+        }
+        let r = s.post("/todo", body);
+        assert_eq!(r.status, 200, "{action}: {}", r.text);
+        assert_eq!(r.body["delivered_to"], "kitd", "{action}: {}", r.text);
+    }
+    let ms = e.messages();
+    assert_eq!(ms.len(), 3, "{ms:?}");
+    for m in &ms {
+        assert_eq!(m["to"], "kitd");
+        assert_eq!(m["from"], format!("user/{ME}"));
+        assert_eq!(m["kind"], "fyi");
+        assert_eq!(m["delivered"], true);
+    }
+    assert_eq!(message_for(&ms, &format!("task {done}")).len(), 2);
+    let log = e.t3_log();
+    assert_eq!(log.matches("thread send t-kitd -").count(), 3, "{log}");
+    assert!(log.contains("The user marked note on task"), "{log}");
+    assert!(
+        log.contains(&format!("The user marked task {done} done")),
+        "{log}"
+    );
+    assert!(
+        log.contains(&format!("The user marked task {skip} not doing")),
+        "{log}"
+    );
+    assert!(!log.contains("t-boss"), "{log}");
+}
+
+#[test]
+fn central_is_woken_only_when_the_owner_is_not_told_and_the_wake_rules_allow() {
+    let e = Env::new();
+    e.thread("boss", "central", "here");
+    e.thread("garita", "domain", "here");
+    let (s, _a) = signed_in(&e);
+
+    let mine = add_decision(&e, "Protect tags?");
+    let r = s.post("/answer", json!({"id": mine, "reply": "yes"}));
+    assert_eq!(r.body["delivered_to"], "central", "{}", r.text);
+    let ms = e.messages();
+    let m = message_for(&ms, &format!("decision {mine}"))[0];
+    assert_eq!(
+        (m["to"].as_str(), m["delivered"].as_bool()),
+        (Some("boss"), Some(true)),
+        "logged to central's roster name, so resend finds it: {m}"
+    );
+    assert!(e.t3_log().contains("thread send t-boss -"));
+    assert!(
+        !e.inbox()
+            .iter()
+            .any(|i| i.contains(&format!("Decision {mine} "))),
+        "central was told, so no inbox line"
+    );
+
+    e.edit(|st| {
+        st.meta.insert("central_wake".into(), json!("urgent"));
+    });
+    let quiet = add_decision(&e, "Protect branches?");
+    let r = s.post("/answer", json!({"id": quiet, "reply": "yes"}));
+    assert_eq!(r.body["delivered_to"], Value::Null, "{}", r.text);
+    assert!(message_for(&e.messages(), &format!("decision {quiet}")).is_empty());
+    assert!(
+        e.inbox()
+            .iter()
+            .any(|i| i == &format!("Decision {quiet} answered on the page: yes")),
+        "{:?}",
+        e.inbox()
+    );
+
+    e.edit(|st| {
+        st.meta.insert("page_wake".into(), json!("always"));
+    });
+    let always = add_decision(&e, "Protect releases?");
+    let r = s.post("/answer", json!({"id": always, "reply": "yes"}));
+    assert_eq!(
+        r.body["delivered_to"], "central",
+        "page_wake always: {}",
+        r.text
+    );
+
+    e.edit(|st| {
+        st.meta.remove("central_wake");
+        st.meta.remove("page_wake");
+    });
+    let told = owned_decision(&e, "Require reviews?", "garita");
+    let r = s.post("/answer", json!({"id": told, "reply": "yes"}));
+    assert_eq!(r.body["delivered_to"], "garita", "{}", r.text);
+    assert_eq!(
+        message_for(&e.messages(), &format!("decision {told}")).len(),
+        1
+    );
+
+    let before = e.t3_log().len();
+    e.fail("t3-t-garita", true);
+    let missed = owned_decision(&e, "Require signatures?", "garita");
+    let r = s.post("/answer", json!({"id": missed, "reply": "no"}));
+    assert_eq!(
+        r.body["delivered_to"], "central",
+        "the owner wasn't told, so central is: {}",
+        r.text
+    );
+    let ms = e.messages();
+    let pair = message_for(&ms, &format!("decision {missed}"));
+    assert_eq!(pair.len(), 2, "{pair:?}");
+    let lost = pair.iter().find(|m| m["to"] == "garita").unwrap();
+    assert_eq!(lost["delivered"], false);
+    assert_eq!(r.body["undelivered"], json!([lost["id"]]));
+    let log = e.t3_log()[before..].to_string();
+    assert!(
+        log.contains(&format!(
+            "Not delivered to garita (message {} to garita)",
+            lost["id"]
+        )),
+        "central hears the owner didn't get it: {log}"
+    );
 }

@@ -126,6 +126,98 @@ fn record(m: &mut Value, d: &Outcome) {
     }
 }
 
+/// A message to a roster thread, by name; `text` carries its `FROM · KIND · REF` header.
+#[derive(Clone)]
+pub(crate) struct Outgoing {
+    pub to: String,
+    pub from: String,
+    pub kind: String,
+    pub reference: Option<String>,
+    pub summary: String,
+    pub text: String,
+    pub needs_reply: bool,
+}
+
+/// What became of a message `send_logged` logged, to the roster thread `to`.
+pub(crate) struct Sent {
+    pub id: Value,
+    pub to: String,
+    pub delivered: bool,
+    pub error: Option<String>,
+}
+
+/// Logs a message as not yet delivered. Returns its id.
+fn log(st: &mut State, m: &Outgoing) -> Value {
+    let id = st.next_id();
+    let reference = m.reference.clone().map_or(Value::Null, Value::String);
+    st.list_mut(Collection::Messages).push(
+        json!({"id": id, "to": m.to, "kind": m.kind, "ref": reference,
+               "sent": podio_state::now(), "needs_reply": m.needs_reply, "from": m.from,
+               "summary": m.summary, "text": m.text, "delivered": false}),
+    );
+    json!(id)
+}
+
+fn undelivered(st: &mut State, id: &Value, error: String) -> Result<()> {
+    let slot = find_mut(st, Collection::Messages, &display(Some(id)), "message")?;
+    set(slot, "delivered", false.into());
+    set(slot, "error", error.into());
+    Ok(())
+}
+
+/// Delivers a logged message and records the outcome on it; a delivery that can't even start
+/// (no t3, no ssh) is recorded as not delivered, so the message stays for `podio resend`.
+fn complete(st: &mut State, id: &Value, plan: &Plan, text: &str) -> Result<Outcome> {
+    let d = deliver(plan, text).unwrap_or_else(|e| Outcome {
+        delivered: false,
+        route: plan.route,
+        error: Some(e),
+    });
+    let slot = find_mut(st, Collection::Messages, &display(Some(id)), "message")?;
+    record(slot, &d);
+    Ok(d)
+}
+
+/// Logs a message to a roster thread, delivers it once the write is known to be allowed, and
+/// records the outcome on it. One that isn't delivered stays in `podio undelivered`. It is logged
+/// to the thread's roster name, so `central` is recorded as the central-tier thread it found.
+pub(crate) fn send_logged(ctx: &Ctx, writer: &Actor, m: &Outgoing) -> Result<Sent> {
+    let decide = |st: &mut State| -> Result<(Value, String, Result<Plan>)> {
+        let to = roster_thread(st, &m.to)?;
+        let name = display(to.get("name"));
+        let route = if truthy(to.get("thread_id")) {
+            plan(&to)
+        } else {
+            Err(format!("{name} has no thread id on the roster"))
+        };
+        let logged = Outgoing {
+            to: name.clone(),
+            ..m.clone()
+        };
+        Ok((log(st, &logged), name, route))
+    };
+    tx_then(ctx, writer, decide, |(id, name, route), st| {
+        let d = match route {
+            Ok(route) => complete(st, &id, &route, &m.text)?,
+            Err(e) => {
+                undelivered(st, &id, e.clone())?;
+                return Ok(Sent {
+                    id,
+                    to: name,
+                    delivered: false,
+                    error: Some(e),
+                });
+            }
+        };
+        Ok(Sent {
+            id,
+            to: name,
+            delivered: d.delivered,
+            error: d.error,
+        })
+    })
+}
+
 /// A message to deliver once the write that logs it is known to be allowed.
 struct Pending {
     id: Value,
@@ -238,24 +330,27 @@ pub(super) fn run(ctx: &Ctx, who: &Actor, a: Args) -> Result<ExitCode> {
                 .unwrap_or("-")
         );
         let text = format!("{header}\n\n{}\n", strip(&body));
-        let id = st.next_id();
-        let mut m = json!({"id": id, "to": a.to, "kind": a.kind, "ref": reference,
-                           "sent": podio_state::now(), "needs_reply": needs_reply, "from": sender,
-                           "summary": first_line(&body, 120)?, "text": text});
+        let m = Outgoing {
+            to: a.to.clone(),
+            from: sender.clone(),
+            kind: a.kind.clone(),
+            reference: a.reference.clone(),
+            summary: first_line(&body, 120)?,
+            text: text.clone(),
+            needs_reply,
+        };
         let thread_id = truthy(to.get("thread_id"));
         if a.print_only || !thread_id {
-            set(&mut m, "delivered", false.into());
-            st.list_mut(Collection::Messages).push(m);
+            let id = log(st, &m);
             let note = format!(
                 "\n[podio: message {id} logged as not delivered; run `podio delivered {id}` once sent]\n"
             );
             return Ok(Decided::Done((None, ExitCode::SUCCESS, Some((text, note)))));
         }
         let route = plan(&to)?;
-        set(&mut m, "delivered", false.into());
-        st.list_mut(Collection::Messages).push(m);
+        let id = log(st, &m);
         Ok(Decided::Deliver(Pending {
-            id: json!(id),
+            id,
             to_name: a.to.clone(),
             to,
             plan: route,
@@ -266,9 +361,7 @@ pub(super) fn run(ctx: &Ctx, who: &Actor, a: Args) -> Result<ExitCode> {
     let (shown, code, note) = tx_then(ctx, who, decided, |d, st| match d {
         Decided::Done(shown) => Ok(shown),
         Decided::Deliver(p) => {
-            let d = deliver(&p.plan, &p.text)?;
-            let slot = find_mut(st, Collection::Messages, &display(Some(&p.id)), "message")?;
-            record(slot, &d);
+            let d = complete(st, &p.id, &p.plan, &p.text)?;
             Ok(if d.delivered {
                 (
                     Some(
@@ -352,10 +445,9 @@ pub(super) fn resend(ctx: &Ctx, who: &Actor, a: Id) -> Result<ExitCode> {
         Ok((m, to, route))
     };
     let (v, code) = tx_then(ctx, who, decide, |(m, to, route), st| {
-        let d = deliver(&route, &display(m.get("text")))?;
         let slot = find_mut(st, Collection::Messages, &a.id, "message")?;
         *slot = m.clone();
-        record(slot, &d);
+        let d = complete(st, &m["id"], &route, &display(m.get("text")))?;
         Ok(if d.delivered {
             (
                 json!({"id": m["id"], "delivered": true, "route": d.route}),

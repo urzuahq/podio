@@ -9,7 +9,7 @@ use regex::Regex;
 use serde_json::{json, Value};
 
 use super::{accept, App};
-use crate::messages::deliver;
+use crate::messages::{send_logged, Outgoing};
 use crate::records::clock;
 use crate::records::common::{is_set, log_change, now, obj, py_str, text};
 use crate::records::derive::{settled, todo_open};
@@ -174,15 +174,19 @@ pub(super) fn answer(app: &App, login: &str, body: &Value) -> Outcome {
         "FROM: user (status page, {login}) · KIND: decision · REF: decision {id}\n\nDecision {id} ({}), {kind}:\n\n{reply}\n\nRecorded by the status page server. Verify with `podio decision list --all` (id {id}, via page) before you act on it.\n",
         py_str(d.get("title"))
     );
-    let got = tell_owner(
+    let told = tell_owner(
         app,
         login,
-        &d,
-        &format!("decision {id}"),
-        &format!("Decision {id} answered on the page: {reply}"),
-        &msg,
+        owner_of(&d),
+        &Note {
+            kind: "reply",
+            reference: format!("decision {id}"),
+            summary: format!("Decision {id} answered on the page: {reply}"),
+            text: msg,
+        },
     );
-    let mut out = json!({"id": d["id"], "answer": reply, "delivered_to": got});
+    let mut out = json!({"id": d["id"], "answer": reply});
+    told.put(&mut out);
     if !applied.is_empty() {
         out["applied"] = Value::Array(applied);
     }
@@ -211,11 +215,9 @@ pub(super) fn todo(app: &App, login: &str, body: &Value) -> Outcome {
     }
     match settle(app, login, &id, &action, note.as_deref()) {
         Ok((t, line)) => {
-            let got = report_task(app, login, &t, &format!("The user marked {line}"));
-            (
-                200,
-                json!({"id": t["id"], "action": action, "delivered_to": got}),
-            )
+            let mut out = json!({"id": t["id"], "action": action});
+            report_task(app, login, &t, &format!("The user marked {line}")).put(&mut out);
+            (200, out)
         }
         Err(o) => o,
     }
@@ -430,12 +432,13 @@ pub(super) fn accept(app: &App, login: &str, body: &Value) -> Outcome {
     }
     match settle(app, login, id, "done", Some(&line)) {
         Ok((t, l)) => {
-            out["delivered_to"] = json!(report_task(
+            report_task(
                 app,
                 login,
                 &t,
-                &format!("The user accepted {rec_id} from the page: {l}")
-            ));
+                &format!("The user accepted {rec_id} from the page: {l}"),
+            )
+            .put(&mut out);
         }
         Err((_, e)) => {
             out["warning"] = json!(format!(
@@ -576,12 +579,13 @@ pub(super) fn apply(app: &App, login: &str, body: &Value) -> Outcome {
     match settle(app, login, id, "done", Some(&line)) {
         Ok((t, l)) => {
             let next = apply_next(&done);
-            out["delivered_to"] = json!(report_task(
+            report_task(
                 app,
                 login,
                 &t,
-                &format!("The user applied a patch from the page: {l}\n\n{next}")
-            ));
+                &format!("The user applied a patch from the page: {l}\n\n{next}"),
+            )
+            .put(&mut out);
         }
         Err((_, e)) => {
             out["warning"] = json!(format!(
@@ -740,10 +744,34 @@ pub(super) fn approve(app: &App, login: &str, body: &Value) -> Outcome {
         &url,
         &json!({"head": head, "by": login, "as": me, "already": already}),
     );
-    (
-        200,
-        json!({"subject": subject, "approved": head, "already": already, "as": me}),
+    let domain = text(&card, "domain").filter(|d| !d.is_empty());
+    let line = format!(
+        "The user {}approved {url} from the page at {} as {me}; not merged. Merge it once its gate is green.",
+        if already { "already " } else { "" },
+        &head[..7]
+    );
+    let relay = if domain.is_some() {
+        ""
+    } else {
+        " Relay it to whoever owns the PR."
+    };
+    let msg = format!(
+        "FROM: user (status page, {login}) · KIND: pr · REF: {url}\n\n{line}\n\nRecorded by the status page server; the event log has approve.done for {url}.{relay}\n"
+    );
+    let mut out = json!({"subject": subject, "approved": head, "already": already, "as": me});
+    tell_owner(
+        app,
+        login,
+        domain,
+        &Note {
+            kind: "fyi",
+            reference: url,
+            summary: line,
+            text: msg,
+        },
     )
+    .put(&mut out);
+    (200, out)
 }
 
 fn log_event(app: &App, login: &str, kind: &str, key: &str, payload: &Value) {
@@ -757,10 +785,15 @@ fn log_event(app: &App, login: &str, kind: &str, key: &str, payload: &Value) {
     }
 }
 
-fn report_task(app: &App, login: &str, t: &Value, line: &str) -> Option<String> {
+fn owner_of(item: &Value) -> Option<&str> {
+    text(item, "owner")
+        .or_else(|| text(item, "domain"))
+        .filter(|o| !o.is_empty())
+}
+
+fn report_task(app: &App, login: &str, t: &Value, line: &str) -> Told {
     let id = py_str(t.get("id"));
-    let owned = is_set(t.get("owner")) || is_set(t.get("domain"));
-    let relay = if owned {
+    let relay = if owner_of(t).is_some() {
         String::new()
     } else {
         format!(
@@ -771,60 +804,134 @@ fn report_task(app: &App, login: &str, t: &Value, line: &str) -> Option<String> 
     let msg = format!(
         "FROM: user (status page, {login}) · KIND: task · REF: task {id}\n\n{line}\n\nRecorded by the status page server; `podio todo list --all` shows it (id {id}, via page).{relay}\n"
     );
-    tell_owner(app, login, t, &format!("task {id}"), line, &msg)
+    let note = Note {
+        kind: "fyi",
+        reference: format!("task {id}"),
+        summary: line.to_string(),
+        text: msg,
+    };
+    tell_owner(app, login, owner_of(t), &note)
 }
 
-/// Delivers a page outcome to the item's domain thread, else to central's; when central isn't
-/// the one told, a line goes to central's inbox. Returns who got it.
-fn tell_owner(
-    app: &App,
-    login: &str,
-    item: &Value,
-    reference: &str,
-    summary: &str,
-    msg: &str,
-) -> Option<String> {
-    let st = app.ctx.open_read_only().ok()?.read().ok()?;
-    let owner = text(item, "owner")
-        .or_else(|| text(item, "domain"))
-        .filter(|o| !o.is_empty());
-    let send = |th: &Value| {
-        deliver::plan(th)
-            .and_then(|p| deliver::deliver(&p, msg))
-            .is_ok_and(|o| o.delivered)
-    };
-    let threads = st.list(Collection::Threads);
-    let mut got = owner.and_then(|o| {
-        threads
-            .iter()
-            .find(|t| text(t, "name") == Some(o) && is_set(t.get("thread_id")))
-            .filter(|t| send(t))
-            .map(|_| o.to_string())
-    });
-    if got.is_none() {
-        let wake_ok = st
-            .meta
-            .get("central_wake")
-            .and_then(Value::as_str)
-            .is_none_or(|w| w == "default")
-            || st.meta.get("page_wake").and_then(Value::as_str) == Some("always");
-        if wake_ok
-            && threads
-                .iter()
-                .find(|t| text(t, "tier") == Some("central") && is_set(t.get("thread_id")))
-                .is_some_and(send)
-        {
-            got = Some("central".into());
+/// A page outcome to tell: the message's kind and ref, the inbox line, and the full text.
+struct Note {
+    kind: &'static str,
+    reference: String,
+    summary: String,
+    text: String,
+}
+
+/// Who a page outcome reached, and the messages logged that did not arrive.
+#[derive(Default)]
+struct Told {
+    to: Option<String>,
+    central: bool,
+    missed: Vec<Value>,
+    why: Vec<String>,
+}
+
+impl Told {
+    fn put(self, out: &mut Value) {
+        out["delivered_to"] = json!(self.to);
+        if !self.missed.is_empty() {
+            out["undelivered"] = Value::Array(self.missed);
         }
     }
-    if got.as_deref() != Some("central") {
-        let tail = got
-            .as_ref()
-            .map(|g| format!(" (sent to {g})"))
-            .unwrap_or_default();
-        note_inbox(app, login, reference, &format!("{summary}{tail}"), msg);
+}
+
+/// Whether a page outcome the owner didn't get may wake central: `central_wake` is `default`, or
+/// `page_wake` is `always`; and central has a thread to send to.
+fn central_wakes(app: &App) -> bool {
+    let Some(st) = app.ctx.open_read_only().ok().and_then(|s| s.read().ok()) else {
+        return false;
+    };
+    let wake_ok = st
+        .meta
+        .get("central_wake")
+        .and_then(Value::as_str)
+        .is_none_or(|w| w == "default")
+        || st.meta.get("page_wake").and_then(Value::as_str) == Some("always");
+    wake_ok
+        && st
+            .list(Collection::Threads)
+            .iter()
+            .any(|t| text(t, "tier") == Some("central") && is_set(t.get("thread_id")))
+}
+
+/// Logs and delivers a page outcome to the item's owning thread, else to central's when
+/// `central_wakes`; when central isn't the one told, a line goes to central's inbox saying who got
+/// it or which message did not arrive.
+fn tell_owner(app: &App, login: &str, owner: Option<&str>, note: &Note) -> Told {
+    let writer = Actor::Kit("page".into());
+    let summary: String = note
+        .summary
+        .trim()
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .take(120)
+        .collect();
+    let mut told = Told::default();
+    let send = |to: &str, text: &str, told: &mut Told| {
+        let m = Outgoing {
+            to: to.to_string(),
+            from: format!("user/{login}"),
+            kind: note.kind.to_string(),
+            reference: Some(note.reference.clone()),
+            summary: summary.clone(),
+            text: text.to_string(),
+            needs_reply: false,
+        };
+        match send_logged(&app.ctx, &writer, &m) {
+            Ok(s) if s.delivered => {
+                told.central = to == "central";
+                told.to = Some(to.to_string());
+            }
+            Ok(s) => {
+                eprintln!(
+                    "podio serve: message {} to {} not delivered: {}",
+                    s.id,
+                    s.to,
+                    s.error.as_deref().unwrap_or("no reason given")
+                );
+                told.why.push(format!("message {} to {}", s.id, s.to));
+                told.missed.push(s.id);
+            }
+            Err(e) => {
+                eprintln!("podio serve: can't message {to}: {e}");
+                told.why.push(format!("{to}: {e}"));
+            }
+        }
+    };
+    if let Some(o) = owner {
+        send(o, &note.text, &mut told);
     }
-    got
+    if told.to.is_none() && central_wakes(app) {
+        let text = match (owner, told.why.first()) {
+            (Some(o), Some(m)) => format!(
+                "{}\nNot delivered to {o} ({m}); relay it, or `podio resend` it once {o} is reachable.\n",
+                note.text
+            ),
+            _ => note.text.clone(),
+        };
+        send("central", &text, &mut told);
+    }
+    if !told.central {
+        let tail = match &told.to {
+            Some(g) => format!(" (sent to {g})"),
+            None if !told.why.is_empty() => format!(" (not delivered: {})", told.why.join(", ")),
+            None => String::new(),
+        };
+        note_inbox(
+            app,
+            login,
+            &note.reference,
+            &format!("{}{tail}", note.summary),
+            &note.text,
+        );
+    }
+    told
 }
 
 fn note_inbox(app: &App, login: &str, reference: &str, summary: &str, msg: &str) {
