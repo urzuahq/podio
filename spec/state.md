@@ -230,6 +230,7 @@ Other kinds record things that happened outside the records, each written on its
 | `merge.approved`, `merge.awaiting`, `merge.queued`, `merge.auto_on`, `merge.auto_off`, `merge.ejected`, `merge.done`, `merge.failed`, `merge.override`, `merge.strategy_fallback`, `merge.batch` | PR url | `{todo, head, by, ...}` |
 | `approve.done`, `approve.failed` | PR url | `{todo, head, by, ...}` |
 | `apply.done`, `apply.failed`, `accept.run` | local checkout path | `{todo, by, commit, error, ...}` |
+| `task.refused` | task id | `{reason, ...}`: a confirm or settle step refused the task; `reason` is a strategy's reason code ([task.md](task.md#track-records)) |
 | `domain.lesson` | domain | `{topic, text, pr?}`; `topic` is `ci`, `flaky`, `review`, `fix`, `repo` or `other` |
 | `guard.would_deny`, `guard.denied` | rule, or `garita.<reason>` for the repo gate's answer | `{tier, thread, tool, input, rule, mode, session, count}`; `mode` is `audit` (would deny), `enforce` or `ask` |
 | `hook.error` | the hook (`guard-hook`, `prompt-hook`) | `{error}`: the hook failed and let the call through; actor `kit/<hook>` |
