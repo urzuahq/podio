@@ -231,6 +231,11 @@ pub(crate) fn pull_overdue(st: &State, lim: Limits, now: i64) -> Option<String> 
         || "ever".to_string(),
         |l| format!("since {} UTC", first16(l).replace('T', " ")),
     );
+    if cadence == "hourly-until-idle" {
+        return Some(format!(
+            "Central hasn't pulled {since} (cadence {cadence}): its schedule has likely paused after an idle pull, or failed. Prompt central to pull and re-enable the task in T3's scheduled tasks."
+        ));
+    }
     Some(format!(
         "Central hasn't pulled {since} although its cadence is {cadence}: its scheduled task has probably failed. Prompt central, and check the task in T3's scheduled tasks."
     ))
@@ -1015,5 +1020,40 @@ mod tests {
         );
         assert_eq!(pr("OPEN", json!({"isDraft": true})), "draft");
         assert_eq!(pr("OPEN", json!({})), "green");
+    }
+
+    fn overdue(cadence: &str) -> String {
+        let mut st = State::default();
+        st.meta.insert("central_pull".into(), json!(cadence));
+        st.meta
+            .insert("last_pull".into(), json!("2026-12-10T08:00:00+00:00"));
+        let lim = Limits {
+            window: 24,
+            stall: 2.0,
+            stale: 24.0,
+            overdue: 2.0,
+            changes: 10,
+            decided: 10,
+        };
+        let now = clock::parse("2026-12-10T12:00:00+00:00").unwrap();
+        pull_overdue(&st, lim, now).expect("overdue")
+    }
+
+    #[test]
+    fn a_late_hourly_pull_blames_a_failed_task() {
+        let m = overdue("hourly");
+        assert!(m.contains("its scheduled task has probably failed"), "{m}");
+        assert!(m.contains("since 2026-12-10 08:00 UTC"), "{m}");
+    }
+
+    #[test]
+    fn a_late_until_idle_pull_says_the_schedule_paused_or_failed() {
+        let m = overdue("hourly-until-idle");
+        assert!(
+            m.contains("(cadence hourly-until-idle): its schedule has likely paused after an idle pull, or failed"),
+            "{m}"
+        );
+        assert!(m.contains("re-enable the task"), "{m}");
+        assert!(!m.contains("probably failed"), "{m}");
     }
 }

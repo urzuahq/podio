@@ -80,20 +80,67 @@ fn waiting_block_and_line() {
     assert!(o.status.success());
     assert_eq!(
         stdout(&o),
-        "**3 things need you:** 2 decisions, 1 task (the status page, under \"For you\")\n\
+        "**3 things need you:** 2 decisions, 1 task (the status page: 0 under \"For you\", 3 listed under their domains: no domain 3)\n\
          - **1** (urgent) Ship it? · reply `yes` / `no`, or in your own words\n\
          - **2** Name · answer in its thread\n"
     );
     let o = root.podio(&["waiting", "--line", "--json"]);
     let v: Value = serde_json::from_str(&stdout(&o)).unwrap();
     assert_eq!(v["count"], 3);
+    assert_eq!(v["on_page"], 0);
+    assert_eq!(v["with_domains"], 3);
     assert_eq!(v["urgent"], json!([{"id": 1, "title": "Ship it?"}]));
     assert!(v["version"].as_i64().unwrap() >= 1);
     let o = root.podio(&["waiting", "--line"]);
     assert!(
-        stdout(&o).starts_with("3 need you (1 urgent: Ship it?) · v"),
+        stdout(&o).starts_with(
+            "3 need you, 0 on For you and 3 under their domains (1 urgent: Ship it?) · v"
+        ),
         "{}",
         stdout(&o)
+    );
+}
+
+#[test]
+fn the_headline_splits_cards_from_what_the_domains_list() {
+    let root = Root::new();
+    let mut s = root.store();
+    s.edit(&Actor::Central, |st| {
+        st.list_mut(Collection::Todos).extend([
+            json!({"id": 1, "title": "Accept RFC", "since": "2026-12-09T00:00:00+00:00", "category": "accept"}),
+            json!({"id": 2, "title": "Tidy", "since": "2026-12-09T00:00:00+00:00", "domain": "web"}),
+            json!({"id": 3, "title": "Polish", "since": "2026-12-09T00:00:00+00:00", "domain": "web"}),
+            json!({"id": 4, "title": "Lint", "since": "2026-12-09T00:00:00+00:00", "owner": "api"}),
+        ]);
+        st.list_mut(Collection::Decisions).push(
+            json!({"id": 5, "title": "Name it", "since": "2026-12-09T00:00:00+00:00", "category": "secrets"}),
+        );
+        Ok(())
+    })
+    .unwrap();
+    let o = root.podio(&["waiting"]);
+    assert!(
+        stdout(&o).starts_with(
+            "**5 things need you:** 1 decision, 4 tasks (the status page: 2 under \"For you\", 3 listed under their domains: web 2, api 1)\n"
+        ),
+        "{}",
+        stdout(&o)
+    );
+    let o = root.podio(&["waiting", "--line"]);
+    assert!(
+        stdout(&o).starts_with("5 need you, 2 on For you and 3 under their domains · v"),
+        "{}",
+        stdout(&o)
+    );
+    let v: Value =
+        serde_json::from_str(&stdout(&root.podio(&["waiting", "--line", "--json"]))).unwrap();
+    assert_eq!(
+        (
+            v["count"].as_i64(),
+            v["on_page"].as_i64(),
+            v["with_domains"].as_i64()
+        ),
+        (Some(5), Some(2), Some(3))
     );
 }
 
