@@ -55,6 +55,7 @@ pub(crate) struct App {
     busy: Mutex<HashSet<String>>,
     apply_checks: Mutex<HashMap<String, CardCheck>>,
     accept_checks: Mutex<HashMap<String, CardCheck>>,
+    tries: Mutex<HashMap<String, String>>,
 }
 
 /// An Apply or Accept card's last check, kept for `page.github_every` while what it checked (its
@@ -134,6 +135,31 @@ impl App {
         }
     }
 
+    /// Records how a todo's last `kind` (`accept` or `apply`) click ended, so its card shows a failed
+    /// try until the next one succeeds.
+    pub(crate) fn note_try(&self, kind: &str, id: &str, error: Option<&str>) {
+        if let Ok(mut m) = self.tries.lock() {
+            let key = format!("{kind}:{id}");
+            match error {
+                Some(e) => {
+                    let start = e.len().saturating_sub(500);
+                    m.insert(key, e.get(start..).unwrap_or(e).to_string());
+                }
+                None => {
+                    m.remove(&key);
+                }
+            }
+        }
+    }
+
+    fn last_try(&self, kind: &str, id: &str) -> Option<String> {
+        self.tries
+            .lock()
+            .ok()?
+            .get(&format!("{kind}:{id}"))
+            .cloned()
+    }
+
     /// Drops a todo's Apply check, so the next build checks its patch again.
     pub(crate) fn forget_apply_check(&self, id: &str) {
         if let Ok(mut m) = self.apply_checks.lock() {
@@ -163,15 +189,21 @@ impl App {
             }
             let id = id.to_string();
             let sha256 = ap["sha256"].as_str().unwrap_or_default().to_string();
-            let check = checked(&self.apply_checks, &id, sha256, now, every, || {
+            let mut check = checked(&self.apply_checks, &id, sha256, now, every, || {
                 crate::records::card::apply_check(ap)
             });
+            if let Some(e) = self.last_try("apply", &id) {
+                check["error"] = json!(e);
+            }
             c["id"] = json!(apply_card_id(c, check["head"].as_str()));
             c["apply_check"] = check;
             live.insert(id);
         }
         if let Ok(mut m) = self.apply_checks.lock() {
             m.retain(|k, _| live.contains(k));
+        }
+        if let Ok(mut m) = self.tries.lock() {
+            m.retain(|k, _| k.strip_prefix("apply:").is_none_or(|i| live.contains(i)));
         }
     }
 
@@ -204,15 +236,21 @@ impl App {
             }
             let id = id.to_string();
             let sha256 = hex(&Sha256::digest(acc.to_string().as_bytes()));
-            let check = checked(&self.accept_checks, &id, sha256, now, every, || {
+            let mut check = checked(&self.accept_checks, &id, sha256, now, every, || {
                 accept::accept_check(acc)
             });
+            if let Some(e) = self.last_try("accept", &id) {
+                check["error"] = json!(e);
+            }
             c["id"] = json!(accept_card_id(c, check["head"].as_str()));
             c["accept_check"] = check;
             live.insert(id);
         }
         if let Ok(mut m) = self.accept_checks.lock() {
             m.retain(|k, _| live.contains(k));
+        }
+        if let Ok(mut m) = self.tries.lock() {
+            m.retain(|k, _| k.strip_prefix("accept:").is_none_or(|i| live.contains(i)));
         }
     }
 
@@ -438,6 +476,7 @@ fn serve(args: Args, ctx: &Ctx) -> Result<(), String> {
             busy: Mutex::new(HashSet::new()),
             apply_checks: Mutex::new(HashMap::new()),
             accept_checks: Mutex::new(HashMap::new()),
+            tries: Mutex::new(HashMap::new()),
         });
         let first = Arc::clone(&app);
         tokio::task::spawn_blocking(move || first.build_once())

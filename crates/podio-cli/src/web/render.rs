@@ -2,9 +2,12 @@
 //! or GitHub is escaped; links are kept only when they are http(s).
 
 use std::fmt::Write as _;
+use std::sync::LazyLock;
 
+use regex::Regex;
 use serde_json::Value;
 
+use crate::records::clock;
 use crate::records::common::py_str;
 
 pub(super) const CSS: &str = include_str!("page.css");
@@ -51,6 +54,99 @@ fn when(v: &Value, k: &str) -> String {
     }
 }
 
+static COMMAND: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(\$ )?((gh|git|cd|jq|sed|printf|curl|cargo|make|npm|npx|pnpm|podio|orch|ssh|ssh-keygen|scp|export|mkdir|rm|echo|cat|sudo|python3?|bash|sh|for|if|while|chmod|cp|mv|ls|tailscale)(\s|$)|[A-Za-z_][A-Za-z0-9_]*=\S)")
+        .expect("pattern compiles")
+});
+static PR_URL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"github\.com/[^/]+/[^/]+/(pull|issues)/(\d+)").expect("pattern compiles")
+});
+static BLOB_URL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"github\.com/[^/]+/[^/]+/blob/[^#?]*/([^/#?]+)").expect("pattern compiles")
+});
+static SIZE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(\d+(?:\.\d+)?)\s*(min|m\b|h|hour|hr|d\b|day)").expect("pattern compiles")
+});
+
+fn is_command(step: &str) -> bool {
+    COMMAND.is_match(step.trim())
+}
+
+fn command_of(step: &str) -> &str {
+    let t = step.trim();
+    t.strip_prefix("$ ").unwrap_or(t)
+}
+
+/// A link's own label, else "PR #n", "Issue #n" or the file's name, else its URL.
+fn link_label(url: &str, label: &str) -> String {
+    if !label.is_empty()
+        && !label.eq_ignore_ascii_case("url")
+        && !label.eq_ignore_ascii_case("link")
+    {
+        return label.to_string();
+    }
+    if let Some(m) = PR_URL.captures(url) {
+        let what = if &m[1] == "pull" { "PR" } else { "Issue" };
+        return format!("{what} #{}", &m[2]);
+    }
+    if let Some(m) = BLOB_URL.captures(url) {
+        return m[1].to_string();
+    }
+    url.to_string()
+}
+
+/// How long a card has waited, as "3 h", "12 min" or "2 days".
+fn waited(secs: i64) -> String {
+    let m = (secs.max(0) + 30) / 60;
+    let hr = (m + 30) / 60;
+    if m < 1 {
+        "<1 min".into()
+    } else if m < 60 {
+        format!("{m} min")
+    } else if hr < 48 {
+        format!("{hr} h")
+    } else {
+        format!("{} days", (hr + 12) / 24)
+    }
+}
+
+/// Minutes a card should take, for "Quickest first": a decision 1, one click 0, a size read as a
+/// duration, anything else last.
+fn minutes(card: &Value) -> i64 {
+    if s(card, "kind") == "decision" {
+        return 1;
+    }
+    if one_click(card) {
+        return 0;
+    }
+    let size = s(card, "size").to_lowercase();
+    if size.contains("click") {
+        return 0;
+    }
+    let Some(m) = SIZE.captures(&size) else {
+        return 1_000_000;
+    };
+    let n: f64 = m[1].parse().unwrap_or(0.0);
+    let unit = match &m[2] {
+        u if u.starts_with('h') => 60.0,
+        u if u.starts_with('d') => 1440.0,
+        _ => 1.0,
+    };
+    (n * unit).round() as i64
+}
+
+fn actions_list(card: &Value) -> impl Iterator<Item = &str> {
+    card.get("actions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+}
+
+fn one_click(card: &Value) -> bool {
+    actions_list(card).any(|a| matches!(a, "accept" | "apply" | "approve"))
+}
+
 fn button(action: &str, card: &Value, label: &str, extra: &[(&str, &str)]) -> String {
     let mut b = format!(
         "<button type=\"button\" class=\"act\" data-action=\"{}\" data-subject=\"{}\" data-card=\"{}\"",
@@ -63,6 +159,51 @@ fn button(action: &str, card: &Value, label: &str, extra: &[(&str, &str)]) -> St
     }
     let _ = write!(b, " disabled>{}</button>", esc(label));
     b
+}
+
+fn steps_html(card: &Value) -> String {
+    let steps: Vec<String> = card
+        .get("steps")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|st| py_str(Some(st)))
+        .collect();
+    if steps.is_empty() {
+        return String::new();
+    }
+    let mut h = String::from("<div class=\"stepbox\">");
+    if steps.iter().filter(|t| is_command(t)).count() > 1 {
+        h.push_str("<button type=\"button\" class=\"copy-all\">Copy all commands</button>");
+    }
+    h.push_str("<ol class=\"steps\">");
+    for st in &steps {
+        if is_command(st) {
+            let _ = write!(
+                h,
+                "<li><div class=\"cmd\"><pre><code>{}</code></pre><button type=\"button\" class=\"copy\" title=\"Copy command\">Copy</button></div></li>",
+                esc(command_of(st))
+            );
+        } else {
+            let _ = write!(h, "<li>{}</li>", esc(st));
+        }
+    }
+    h.push_str("</ol></div>");
+    h
+}
+
+fn is_one_click_record(card: &Value) -> bool {
+    card.get("accept").is_some_and(Value::is_object)
+        || card.get("apply").is_some_and(Value::is_object)
+}
+
+/// The steps of an Accept or Apply card, folded below its button.
+fn by_hand_html(card: &Value) -> String {
+    let steps = steps_html(card);
+    if !is_one_click_record(card) || steps.is_empty() {
+        return String::new();
+    }
+    format!("<details class=\"by-hand\"><summary>Or do it by hand</summary>{steps}</details>")
 }
 
 fn body_of(card: &Value) -> String {
@@ -81,17 +222,6 @@ fn body_of(card: &Value) -> String {
                 let _ = write!(h, "<p><b>{label}:</b> {}</p>", esc(t));
             }
         }
-    }
-    if let Some(steps) = card
-        .get("steps")
-        .and_then(Value::as_array)
-        .filter(|a| !a.is_empty())
-    {
-        h.push_str("<ol class=\"steps\">");
-        for st in steps {
-            let _ = write!(h, "<li>{}</li>", esc(&py_str(Some(st))));
-        }
-        h.push_str("</ol>");
     }
     if let Some(req) = card
         .get("requires")
@@ -116,31 +246,113 @@ fn body_of(card: &Value) -> String {
     if let Some(links) = card.get("links").and_then(Value::as_array) {
         let ls: Vec<String> = links
             .iter()
-            .map(|l| link(s(l, "url"), s(l, "label")))
+            .map(|l| link(s(l, "url"), &link_label(s(l, "url"), s(l, "label"))))
             .collect();
         if !ls.is_empty() {
             let _ = write!(h, "<p class=\"links\">{}</p>", ls.join(" · "));
         }
     }
+    if !is_one_click_record(card) {
+        h.push_str(&steps_html(card));
+    }
     if let Some(acc) = card.get("accept").filter(|a| a.is_object()) {
         h.push_str(&accept_html(card, acc));
     }
     if let Some(ap) = card.get("apply").filter(|a| a.is_object()) {
-        let files: Vec<String> = ap["files"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|f| format!("<code>{}</code>", esc(&py_str(Some(f)))))
-            .collect();
-        let _ = write!(
-            h,
-            "<p class=\"muted\">Applies to <code>{}</code>: {}</p><details class=\"patch\"><summary>The patch</summary><pre>{}</pre></details>",
-            esc(s(ap, "branch")),
-            files.join(", "),
-            esc(s(ap, "patch"))
-        );
+        h.push_str(&apply_html(card, ap));
     }
     h
+}
+
+fn diff_kind(line: &str) -> &'static str {
+    const FILE: [&str; 11] = [
+        "diff --git",
+        "index ",
+        "--- ",
+        "+++ ",
+        "new file",
+        "deleted file",
+        "old mode",
+        "new mode",
+        "rename ",
+        "copy ",
+        "similarity ",
+    ];
+    if FILE.iter().any(|p| line.starts_with(p)) {
+        "file"
+    } else if line.starts_with("@@") {
+        "hunk"
+    } else if line.starts_with('+') {
+        "add"
+    } else if line.starts_with('-') {
+        "del"
+    } else {
+        "ctx"
+    }
+}
+
+const DIFF_SHOWN: usize = 20;
+
+fn diff_html(patch: &str) -> String {
+    let lines: Vec<&str> = patch
+        .strip_suffix('\n')
+        .unwrap_or(patch)
+        .split('\n')
+        .collect();
+    let long = lines.len() > DIFF_SHOWN;
+    let mut h = format!("<pre class=\"diff{}\">", if long { " long" } else { "" });
+    for l in &lines {
+        let _ = write!(
+            h,
+            "<span class=\"{}\">{}</span>",
+            diff_kind(l),
+            if l.is_empty() { " ".into() } else { esc(l) }
+        );
+    }
+    h.push_str("</pre>");
+    if long {
+        h.push_str("<button type=\"button\" class=\"show-all\">Show all</button>");
+    }
+    h
+}
+
+/// The last failed Accept or Apply, when the card's check carries one.
+fn last_try(check: &Value) -> String {
+    let e = s(check, "error");
+    if e.is_empty() {
+        String::new()
+    } else {
+        format!("<p class=\"error try\">Last try failed: {}</p>", esc(e))
+    }
+}
+
+fn apply_html(card: &Value, ap: &Value) -> String {
+    let check = &card["apply_check"];
+    let head = s(check, "head");
+    let at = if head.is_empty() {
+        String::new()
+    } else {
+        let short: String = head.chars().take(7).collect();
+        format!(" at <code title=\"{}\">{}</code>", esc(head), esc(&short))
+    };
+    let new = if check["new_branch"] == Value::Bool(true) {
+        " <span class=\"new-branch\">(a new branch from the default branch)</span>"
+    } else {
+        ""
+    };
+    let files: Vec<String> = ap["files"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|f| format!("<li><code>{}</code></li>", esc(&py_str(Some(f)))))
+        .collect();
+    format!(
+        "<p class=\"muted\">Applies to <code>{}</code>{at}{new}:</p><ul class=\"files\">{}</ul>{}{}",
+        esc(s(ap, "branch")),
+        files.join(""),
+        diff_html(s(ap, "patch")),
+        last_try(check)
+    )
 }
 
 /// Everything Accept writes, as its last check found it: the button writes nothing else.
@@ -211,6 +423,7 @@ fn accept_html(card: &Value, acc: &Value) -> String {
         row("In other records", also.join("<br>"));
     }
     h.push_str("</dl>");
+    h.push_str(&last_try(check));
     h
 }
 
@@ -235,12 +448,13 @@ fn accept_button(card: &Value) -> String {
         };
     }
     let short: String = head.chars().take(7).collect();
-    button(
+    let b = button(
         "accept",
         card,
         &format!("Accept at {short}"),
-        &[("head", head)],
-    )
+        &[("head", head), ("needs-gh", "1")],
+    );
+    format!("{b}<p class=\"as-you muted\" data-as=\"accept\"></p>")
 }
 
 /// The Apply button, pinned to the patch and the head its last check found; none while the patch
@@ -266,11 +480,19 @@ fn apply_button(card: &Value) -> String {
         };
     }
     let short: String = head.chars().take(7).collect();
-    button(
+    let b = button(
         "apply",
         card,
         &format!("Apply to {} at {short}", s(ap, "branch")),
-        &[("head", head), ("sha256", s(ap, "sha256"))],
+        &[
+            ("head", head),
+            ("sha256", s(ap, "sha256")),
+            ("needs-gh", "1"),
+        ],
+    );
+    format!(
+        "{b}<p class=\"as-you muted\" data-as=\"apply\" data-branch=\"{}\"></p>",
+        esc(s(ap, "branch"))
     )
 }
 
@@ -300,6 +522,22 @@ fn actions_of(card: &Value) -> String {
                     &format!("Approve {short}"),
                     &[("head", head)],
                 ));
+            }
+            "answer" if card.get("page") == Some(&Value::Bool(false)) => {
+                for r in card
+                    .get("replies")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    let r = py_str(Some(r));
+                    let _ = write!(
+                        h,
+                        "<button type=\"button\" class=\"copy\" data-copy=\"{0}\">{0}</button>",
+                        esc(&r)
+                    );
+                }
+                h.push_str("<span class=\"muted\">Answer in its thread</span>");
             }
             "answer" => {
                 for r in card
@@ -334,7 +572,35 @@ fn actions_of(card: &Value) -> String {
     }
 }
 
-fn card_html(card: &Value) -> String {
+/// A todo or decision's id in its subject (`todo:7`), for the `#7` badge.
+fn record_id(card: &Value) -> Option<&str> {
+    let (kind, id) = s(card, "subject").split_once(':')?;
+    (matches!(kind, "todo" | "decision") && !id.is_empty()).then_some(id)
+}
+
+fn notes_html(card: &Value, now: i64) -> String {
+    let mut h = String::new();
+    for n in card
+        .get("notes")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let ago = clock::parse(s(n, "when"))
+            .filter(|t| *t <= now)
+            .map(|t| format!(" {} ago", waited(now - t)))
+            .unwrap_or_default();
+        let _ = write!(
+            h,
+            "<div class=\"note muted\">Note{}: {}</div>",
+            esc(&ago),
+            esc(s(n, "text"))
+        );
+    }
+    h
+}
+
+fn card_html(card: &Value, now: i64) -> String {
     let kind = s(card, "kind");
     let title = s(card, "title");
     let title = if title.is_empty() {
@@ -348,26 +614,88 @@ fn card_html(card: &Value) -> String {
     } else {
         link(url, title)
     };
-    let urgent = if card.get("urgent") == Some(&Value::Bool(true)) {
-        " urgent"
-    } else {
-        ""
-    };
+    let urgent = card.get("urgent") == Some(&Value::Bool(true));
+    let record = record_id(card).is_some();
+    let size = s(card, "size");
+    let side = format!(
+        "{}{}",
+        if size.is_empty() {
+            String::new()
+        } else {
+            format!("<span class=\"pill\">{}</span>", esc(size))
+        },
+        record_id(card)
+            .map(|id| format!("<span class=\"muted id\">#{}</span>", esc(id)))
+            .unwrap_or_default()
+    );
+    let since = clock::parse(s(card, "since"));
+    let mut meta: Vec<String> = Vec::new();
     let domain = s(card, "domain");
-    let domain = if domain.is_empty() {
-        String::new()
+    if record {
+        if !domain.is_empty() {
+            meta.push(esc(domain));
+        }
+        let due = s(card, "due");
+        if !due.is_empty() {
+            meta.push(format!("Due {}", esc(due)));
+        }
+        if let Some(t) = since {
+            meta.push(format!(
+                "<time class=\"waiting\" datetime=\"{}\">waiting {}</time>",
+                esc(s(card, "since")),
+                waited(now - t)
+            ));
+        }
     } else {
-        format!(" · {}", esc(domain))
-    };
+        meta.push(format!("since {}", when(card, "since")));
+        if !domain.is_empty() {
+            meta.push(esc(domain));
+        }
+    }
     format!(
-        "<article class=\"card {kind}{urgent}\" data-id=\"{id}\"><div class=\"title\"><span class=\"kind\">{cat}</span>{head}</div><div class=\"meta\">since {since}{domain}</div>{body}{acts}</article>",
+        "<article class=\"card {kind}{urgent_class}\" data-id=\"{id}\" data-urgent=\"{urgent}\" data-since=\"{since}\" data-domain=\"{domain}\" data-mins=\"{mins}\"><div class=\"title\"><span class=\"kind\">{cat}</span>{head}<span class=\"side\">{side}</span></div><div class=\"meta\">{meta}</div>{notes}{body}{acts}{fold}</article>",
         kind = esc(kind),
+        urgent_class = if urgent { " urgent" } else { "" },
+        urgent = u8::from(urgent),
         id = esc(s(card, "id")),
+        since = since.map(|t| t.to_string()).unwrap_or_default(),
+        domain = esc(domain),
+        mins = minutes(card),
         cat = esc(s(card, "category")),
-        since = when(card, "since"),
+        meta = meta.join(" · "),
+        notes = notes_html(card, now),
         body = body_of(card),
         acts = actions_of(card),
+        fold = by_hand_html(card),
     )
+}
+
+/// "2 one click · 3 decisions · urgent first": what For you holds.
+fn summary(cards: &[&Value]) -> String {
+    let n = |f: &dyn Fn(&Value) -> bool| cards.iter().filter(|c| f(c)).count();
+    let decisions = n(&|c| s(c, "kind") == "decision");
+    let clicks = n(&|c| s(c, "kind") != "decision" && one_click(c));
+    let tasks = n(&|c| s(c, "kind") != "decision" && !one_click(c));
+    let mut parts: Vec<String> = Vec::new();
+    if clicks > 0 {
+        parts.push(format!("{clicks} one click"));
+    }
+    if decisions > 0 {
+        parts.push(format!(
+            "{decisions} decision{}",
+            if decisions > 1 { "s" } else { "" }
+        ));
+    }
+    if tasks > 0 {
+        parts.push(format!("{tasks} task{}", if tasks > 1 { "s" } else { "" }));
+    }
+    if cards
+        .iter()
+        .any(|c| c.get("urgent") == Some(&Value::Bool(true)))
+    {
+        parts.push("urgent first".into());
+    }
+    parts.join(" · ")
 }
 
 fn merged_html(m: &Value) -> String {
@@ -420,12 +748,17 @@ fn item_html(i: &Value) -> String {
 
 /// The whole page for one build of the cards document.
 pub(super) fn page(scope: &str, doc: &Value, version: &str) -> String {
-    let cards: Vec<&Value> = doc
+    let mut cards: Vec<&Value> = doc
         .get("cards")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
         .collect();
+    cards.sort_by_key(|c| {
+        let urgent = c.get("urgent") == Some(&Value::Bool(true));
+        (!urgent, clock::parse(s(c, "since")).unwrap_or(i64::MAX))
+    });
+    let now = clock::parse(s(doc, "at")).unwrap_or(0);
     let merged: Vec<&Value> = doc
         .get("merged")
         .and_then(Value::as_array)
@@ -493,10 +826,27 @@ pub(super) fn page(scope: &str, doc: &Value, version: &str) -> String {
     if cards.is_empty() {
         h.push_str("<p class=\"empty\">No exceptions. Domains are finishing their own work.</p>");
     }
-    for c in &cards {
-        h.push_str(&card_html(c));
+    if !cards.is_empty() {
+        let _ = write!(
+            h,
+            "<div class=\"for-you-bar\"><span class=\"muted\">{}</span><select id=\"sort\" aria-label=\"Sort\">",
+            esc(&summary(&cards))
+        );
+        for (v, l) in [
+            ("oldest", "Urgent first, oldest first"),
+            ("newest", "Newest first"),
+            ("domain", "By domain"),
+            ("size", "Quickest first"),
+        ] {
+            let _ = write!(h, "<option value=\"{v}\">{l}</option>");
+        }
+        h.push_str("</select></div>");
     }
-    h.push_str("</section>");
+    h.push_str("<div class=\"cards\">");
+    for c in &cards {
+        h.push_str(&card_html(c, now));
+    }
+    h.push_str("</div></section>");
     let since = s(doc, "merged_since");
     let _ = write!(
         h,
@@ -565,7 +915,7 @@ mod tests {
                     "set": [["Review", "<b>2027</b>"]], "also": [["docs/rfc/RFC-4-y.md", "Superseded-by", "RFC-5"]]},
                 "accept_check": check})
         };
-        let ok = card_html(&card(json!({"ok": true, "head": head, "repo": "o/r"})));
+        let ok = card_html(&card(json!({"ok": true, "head": head, "repo": "o/r"})), 0);
         for shown in [
             "<code>o/r</code> <span class=\"muted\"><code>/w/r</code></span>",
             "<code>rfc-5</code> at <code title=\"0123456789abcdef0123456789abcdef01234567\">0123456</code>",
@@ -577,14 +927,103 @@ mod tests {
         ] {
             assert!(ok.contains(shown), "{shown}: {ok}");
         }
-        let blocked = card_html(&card(
-            json!({"ok": false, "head": null, "blocked": ["rfc-5 is <gone>"]}),
-        ));
+        let blocked = card_html(
+            &card(json!({"ok": false, "head": null, "blocked": ["rfc-5 is <gone>"]})),
+            0,
+        );
         assert!(!blocked.contains("data-action=\"accept\""), "{blocked}");
         assert!(
             blocked.contains("Accept is blocked: rfc-5 is &lt;gone&gt;"),
             "{blocked}"
         );
-        assert!(!card_html(&card(Value::Null)).contains("data-action=\"accept\""));
+        assert!(!card_html(&card(Value::Null), 0).contains("data-action=\"accept\""));
+    }
+
+    #[test]
+    fn accept_and_apply_cards_say_who_they_run_as_and_show_the_last_failed_try() {
+        let head = "0123456789abcdef0123456789abcdef01234567";
+        let accept = json!({"id": "todo:1@d", "subject": "todo:1", "kind": "todo", "title": "Accept",
+            "actions": ["accept"], "steps": ["git fetch", "git log", "Read it"],
+            "accept": {"repo": "/w/r", "branch": "rfc-5", "record": "r.md", "id": "RFC-5"},
+            "accept_check": {"ok": true, "head": head, "error": "push <rejected>"}});
+        let h = card_html(&accept, 0);
+        for shown in [
+            "data-needs-gh=\"1\"",
+            "<p class=\"as-you muted\" data-as=\"accept\"></p>",
+            "<p class=\"error try\">Last try failed: push &lt;rejected&gt;</p>",
+            "<details class=\"by-hand\"><summary>Or do it by hand</summary><div class=\"stepbox\"><button type=\"button\" class=\"copy-all\">Copy all commands</button>",
+        ] {
+            assert!(h.contains(shown), "{shown}: {h}");
+        }
+        assert!(
+            h.find("Accept at 0123456").unwrap() < h.find("by-hand").unwrap(),
+            "the fold follows the button"
+        );
+        let apply = json!({"id": "todo:2@d", "subject": "todo:2", "kind": "todo", "title": "Apply",
+            "actions": ["apply"], "apply": {"repo": "/w/r", "branch": "new-one", "sha256": "ab", "files": ["a.txt"],
+                "patch": "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-x\n+y\n context\n"},
+            "apply_check": {"ok": true, "head": head, "new_branch": true}});
+        let h = card_html(&apply, 0);
+        for shown in [
+            "(a new branch from the default branch)",
+            "<span class=\"file\">diff --git a/a.txt b/a.txt</span>",
+            "<span class=\"del\">-x</span><span class=\"add\">+y</span><span class=\"ctx\"> context</span>",
+            "data-as=\"apply\" data-branch=\"new-one\"",
+        ] {
+            assert!(h.contains(shown), "{shown}: {h}");
+        }
+        assert!(
+            !h.contains("Last try failed") && !h.contains("by-hand"),
+            "{h}"
+        );
+    }
+
+    #[test]
+    fn labels_sizes_and_waits_read_like_the_old_page() {
+        assert_eq!(link_label("https://github.com/o/r/pull/9", ""), "PR #9");
+        assert_eq!(
+            link_label("https://github.com/o/r/issues/4", "Link"),
+            "Issue #4"
+        );
+        assert_eq!(
+            link_label("https://github.com/o/r/blob/main/a/b.md?plain=1", "URL"),
+            "b.md"
+        );
+        assert_eq!(link_label("https://x.test/p", ""), "https://x.test/p");
+        assert_eq!(link_label("https://github.com/o/r/pull/9", "Mine"), "Mine");
+        assert_eq!(
+            [
+                waited(10),
+                waited(300),
+                waited(3 * 3600),
+                waited(47 * 3600),
+                waited(72 * 3600)
+            ],
+            ["<1 min", "5 min", "3 h", "47 h", "3 days"]
+        );
+        let m = |c: Value| minutes(&c);
+        assert_eq!(m(json!({"kind": "decision", "size": "2 h"})), 1);
+        assert_eq!(m(json!({"kind": "todo", "actions": ["accept"]})), 0);
+        assert_eq!(m(json!({"kind": "todo", "size": "One click"})), 0);
+        assert_eq!(m(json!({"kind": "todo", "size": "1.5 h"})), 90);
+        assert_eq!(m(json!({"kind": "todo", "size": "2 days"})), 2880);
+        assert_eq!(m(json!({"kind": "todo", "size": "15 min"})), 15);
+        assert_eq!(m(json!({"kind": "todo"})), 1_000_000);
+    }
+
+    #[test]
+    fn the_summary_counts_one_clicks_decisions_and_tasks() {
+        let cards = [
+            json!({"kind": "gate", "actions": ["review", "approve"]}),
+            json!({"kind": "todo", "actions": ["accept", "done"]}),
+            json!({"kind": "decision", "actions": ["answer"], "urgent": true}),
+            json!({"kind": "decision", "actions": ["answer"]}),
+            json!({"kind": "todo", "actions": ["done"]}),
+        ];
+        let refs: Vec<&Value> = cards.iter().collect();
+        assert_eq!(
+            summary(&refs),
+            "2 one click · 2 decisions · 1 task · urgent first"
+        );
     }
 }
