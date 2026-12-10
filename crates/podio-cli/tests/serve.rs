@@ -556,6 +556,195 @@ fn the_last_passkey_is_removed_only_with_a_session() {
     assert_eq!(who.body["session"], false, "its sessions went with it");
 }
 
+#[test]
+fn serve_refuses_to_start_without_an_origin() {
+    let e = Env::new();
+    let o = e.run("central", &["serve", "--port", "0"]);
+    assert!(!o.status.success(), "no --origin, no server");
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("--origin"), "{err}");
+    assert!(o.stdout.is_empty(), "nothing was listening");
+}
+
+#[test]
+fn a_forged_host_from_loopback_is_refused_for_reads_and_actions() {
+    let e = Env::new();
+    let (s, _a) = signed_in(&e);
+    let port = s.addr.rsplit(':').next().unwrap().to_string();
+    let loopback = format!("127.0.0.1:{port}");
+    for host in [
+        "evil.example.ts.net",
+        "page.example.ts.net:8443",
+        "other.ts.net",
+        "page.example.ts.net.evil.test",
+    ] {
+        for path in ["/", "/page.js", "/page.css", "/cards.json", "/whoami"] {
+            let mut r = s.req("GET", path);
+            r.host = host;
+            let got = s.send(&r);
+            assert_eq!(got.status, 403, "GET {path} as {host}: {}", got.text);
+        }
+        let origin = format!("https://{host}");
+        for path in ["/answer", "/todo", "/auth/login/options", "/auth/logout"] {
+            let mut r = s.req("POST", path);
+            r.host = host;
+            r.origin = Some(&origin);
+            let got = s.send(&r);
+            assert_eq!(got.status, 403, "POST {path} as {host}: {}", got.text);
+        }
+    }
+    let mut r = s.req("GET", "/cards.json");
+    r.host = &loopback;
+    assert_eq!(s.send(&r).status, 200, "this machine may read");
+    let mut r = s.req("POST", "/answer");
+    r.host = &loopback;
+    let got = s.send(&r);
+    assert_eq!(got.status, 403, "but not act: {}", got.text);
+}
+
+#[test]
+fn a_session_ends_at_its_ttl_on_the_server() {
+    let e = Env::new();
+    e.ok("central", &["config", "set", "page.session_ttl", "1s"]);
+    let (s, _a) = signed_in(&e);
+    let who = s.get("/whoami");
+    assert!(who.body["session_expires"].is_string(), "{}", who.text);
+    std::thread::sleep(Duration::from_millis(2100));
+    let who = s.get("/whoami");
+    assert_eq!(who.body["session"], false, "expired: {}", who.text);
+    assert!(who.body["csrf"].is_null());
+    let r = s.post("/answer", json!({"id": 1, "reply": "yes"}));
+    assert_eq!(
+        r.status, 401,
+        "an expired cookie acts for nothing: {}",
+        r.text
+    );
+}
+
+#[test]
+fn a_session_ttl_over_a_day_is_capped_at_a_day() {
+    let e = Env::new();
+    e.ok("central", &["config", "set", "page.session_ttl", "72h"]);
+    let mut s = e.serve();
+    let mut a = authenticator();
+    let code = e.ok("central", &["page", "passkeys", "--enroll-code"]);
+    assert_eq!(s.enroll(&mut a, code["code"].as_str()).status, 200);
+    let r = s.sign_in(&mut a);
+    assert_eq!(r.status, 200, "{}", r.text);
+    let cookie = r.header("set-cookie").unwrap();
+    assert!(cookie.contains("Max-Age=86400"), "{cookie}");
+}
+
+#[test]
+fn a_session_dies_with_its_passkey() {
+    let e = Env::new();
+    let (s, _a) = signed_in(&e);
+    let r = s.enroll(&mut authenticator(), None);
+    assert_eq!(r.status, 200, "{}", r.text);
+    let listed = e.ok("central", &["page", "passkeys", "--json"]);
+    let first = listed[0]["id"].as_str().unwrap().to_string();
+    assert_eq!(s.get("/whoami").body["session"], true);
+    let o = e.run("central", &["page", "passkeys", "--remove", &first]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let who = s.get("/whoami");
+    assert_eq!(who.body["session"], false, "{}", who.text);
+    let r = s.post("/answer", json!({"id": 1, "reply": "yes"}));
+    assert_eq!(r.status, 401, "{}", r.text);
+}
+
+#[test]
+fn a_signature_counter_that_goes_backwards_is_refused() {
+    let e = Env::new();
+    let (mut s, mut a) = signed_in(&e);
+    let path = e.dir.join("home/.config/podio/passkeys.json");
+    let mut doc: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    fn raise(v: &mut Value) -> usize {
+        match v {
+            Value::Object(m) => {
+                let mut n = 0;
+                if let Some(c) = m.get_mut("counter") {
+                    *c = json!(1000);
+                    n += 1;
+                }
+                n + m.values_mut().map(raise).sum::<usize>()
+            }
+            Value::Array(xs) => xs.iter_mut().map(raise).sum(),
+            _ => 0,
+        }
+    }
+    assert_eq!(raise(&mut doc), 1, "{doc}");
+    fs::write(&path, doc.to_string()).unwrap();
+    let r = s.sign_in(&mut a);
+    assert_eq!(r.status, 403, "a cloned key is refused: {}", r.text);
+    assert!(r.text.contains("sign-in refused"), "{}", r.text);
+}
+
+#[test]
+fn removing_a_passkey_needs_a_session_and_the_person_or_central() {
+    let e = Env::new();
+    let (s, _a) = signed_in(&e);
+    let mut anon = s.req("POST", "/auth/passkey/remove");
+    anon.cookie = None;
+    anon.csrf = None;
+    anon.body = json!({"id": "whatever"});
+    assert_eq!(s.send(&anon).status, 401, "no session, no removal");
+
+    let e = Env::new();
+    let (mut s, mut a) = signed_in(&e);
+    assert_eq!(s.sign_in(&mut a).status, 200);
+    let r = s.enroll(&mut authenticator(), None);
+    assert_eq!(r.status, 200, "{}", r.text);
+    let id = e.ok("central", &["page", "passkeys", "--json"])[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let o = e.run("domain/api", &["page", "passkeys", "--remove", &id]);
+    assert!(!o.status.success(), "an agent can't remove a passkey");
+    assert_eq!(
+        e.ok("central", &["page", "passkeys", "--json"])
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let o = e.run("central", &["page", "passkeys", "--remove", &id]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let state = e.state();
+    let changes = state.list(Collection::Changes);
+    assert!(
+        changes.iter().any(|c| {
+            let t = c["text"].as_str().unwrap_or_default();
+            t.starts_with("Passkey removed") && t.contains("by central")
+        }),
+        "the log names who removed it: {changes:?}"
+    );
+    s.cookie = None;
+}
+
+#[test]
+fn a_sign_in_flood_cannot_keep_the_real_login_out() {
+    let e = Env::new();
+    let (mut s, mut a) = signed_in(&e);
+    let first = s.post("/auth/login/options", json!({}));
+    assert_eq!(first.status, 200, "{}", first.text);
+    for i in 0..300 {
+        let r = s.post("/auth/login/options", json!({}));
+        assert_eq!(r.status, 200, "attempt {i}: {}", r.text);
+    }
+    let rcr: RequestChallengeResponse =
+        serde_json::from_value(first.body["options"].clone()).unwrap();
+    let cred = a
+        .do_authentication(Url::parse(ORIGIN).unwrap(), rcr)
+        .unwrap();
+    let r = s.post(
+        "/auth/login",
+        json!({"attempt": first.body["attempt"], "credential": cred}),
+    );
+    assert_eq!(r.status, 403, "the oldest was dropped: {}", r.text);
+    let r = s.sign_in(&mut a);
+    assert_eq!(r.status, 200, "the real sign-in still works: {}", r.text);
+}
+
 fn add_todo(e: &Env, title: &str, extra: &Value) -> i64 {
     let mut id = 0;
     e.edit(|st| {
