@@ -399,7 +399,7 @@ pub(super) fn accept(app: &App, login: &str, body: &Value) -> Outcome {
         .take(10)
         .collect::<String>();
     let result = accept::run(acc, &req.head, &decider, &day, id);
-    app.forget_accept_check(id);
+    app.accept_tried(id, &req.head, result.as_ref().err().map(String::as_str));
     let key = format!(
         "{}:{}:{}",
         py_str(acc.get("repo")),

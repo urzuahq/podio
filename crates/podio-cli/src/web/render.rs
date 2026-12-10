@@ -184,6 +184,18 @@ fn accept_html(card: &Value, acc: &Value) -> String {
         "Record",
         format!("<code>{}</code>{id}", esc(s(acc, "record"))),
     );
+    let title = s(check, "title");
+    if !title.is_empty() {
+        row("Title", esc(title));
+    }
+    if check["head"].is_string() {
+        row(
+            "Status",
+            check["status"]
+                .as_str()
+                .map_or("<span class=\"muted\">missing</span>".into(), esc),
+        );
+    }
     let rows = |key: &str| -> Vec<Vec<String>> {
         acc.get(key)
             .and_then(Value::as_array)
@@ -211,6 +223,54 @@ fn accept_html(card: &Value, acc: &Value) -> String {
         row("In other records", also.join("<br>"));
     }
     h.push_str("</dl>");
+    let summary = s(check, "summary");
+    let url = s(check, "url");
+    if !summary.is_empty() || !url.is_empty() {
+        h.push_str("<div class=\"record\"><p class=\"record-label\">What you're accepting</p>");
+        h.push_str(&record_text(summary));
+        if !url.is_empty() {
+            let _ = write!(h, "<p>{}</p>", link(url, "Read the full record on GitHub"));
+        }
+        h.push_str("</div>");
+    }
+    let error = s(check, "error");
+    if !error.is_empty() {
+        let _ = write!(
+            h,
+            "<p class=\"error\">Last try failed: <span class=\"pre\">{}</span></p>",
+            esc(error)
+        );
+    }
+    h
+}
+
+/// A Markdown list item's text.
+fn list_item(l: &str) -> Option<&str> {
+    let l = l.trim_start();
+    l.strip_prefix("- ")
+        .or_else(|| l.strip_prefix("* "))
+        .or_else(|| {
+            let (n, rest) = l.split_once(". ")?;
+            (!n.is_empty() && n.chars().all(|c| c.is_ascii_digit())).then_some(rest)
+        })
+        .map(str::trim_start)
+}
+
+/// A record's summary as paragraphs, and as a list where every line of a paragraph is an item.
+fn record_text(text: &str) -> String {
+    let mut h = String::new();
+    for block in text.split("\n\n").map(str::trim).filter(|b| !b.is_empty()) {
+        let lines: Vec<&str> = block.lines().collect();
+        if lines.iter().all(|l| list_item(l).is_some()) {
+            h.push_str("<ul>");
+            for l in lines {
+                let _ = write!(h, "<li>{}</li>", esc(list_item(l).unwrap_or(l)));
+            }
+            h.push_str("</ul>");
+        } else {
+            let _ = write!(h, "<p>{}</p>", esc(block));
+        }
+    }
     h
 }
 
