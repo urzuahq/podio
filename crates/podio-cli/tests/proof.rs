@@ -656,3 +656,164 @@ fn a_signal_takes_down_the_audited_command_and_its_worktree() {
     let list = git_in(&e.work(), &["worktree", "list", "--porcelain"]);
     assert_eq!(list.matches("worktree ").count(), 1, "{list}");
 }
+
+fn example(name: &str) -> Value {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/settlement/valid")
+        .join(name);
+    serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+}
+
+/// examples/settlement/valid/done.json, pointed at this checkout's head and citing `id`.
+fn done_at(e: &Env, id: &str) -> (String, String) {
+    let head = git_in(&e.work(), &["rev-parse", "HEAD"]);
+    let mut s = example("done.json");
+    s["pr"] = json!({"url": format!("{URL}/pull/7"), "head": head});
+    s["receipts"] = json!([id]);
+    let path = e.dir.join("done.json");
+    fs::write(&path, s.to_string()).unwrap();
+    (path.display().to_string(), format!("{REPO}@{head}"))
+}
+
+fn reason(o: &Output) -> String {
+    json_out(o)["next_action_reason"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
+}
+
+#[test]
+fn settle_at_head_reports_verified_in_one_line_and_shows_the_record() {
+    let e = Env::new();
+    let id = e.prove(&["true"]);
+    let (file, pr) = done_at(&e, &id);
+    let o = e.run("domain/web", &["settle", &file, "--pr", &pr]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert_eq!(String::from_utf8_lossy(&o.stdout).lines().count(), 1);
+    let v = json_out(&o);
+    let rid = v["receipt"].as_str().unwrap().to_string();
+    assert!(rid.starts_with("r_") && rid.len() == 66, "{rid}");
+    assert_eq!(
+        v,
+        json!({"status": "verified", "receipt": rid, "next_action": null,
+            "next_action_reason": null, "next_action_inputs": []})
+    );
+
+    let o = e.run("domain/web", &["receipt", "show", &rid]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let record = json_out(&o);
+    assert_eq!(record["id"], rid);
+    assert_eq!(record["status"], "verified");
+    assert_eq!(record["executor"]["id"], "domain/api/steward-3");
+    assert_eq!(record["head"], pr.rsplit_once('@').unwrap().1);
+    let step = &record["steps"][1];
+    assert_eq!(step["receipt"], id);
+    assert_eq!(step["evidence"]["exit_code"], 0);
+    assert_eq!(step["evidence"]["command"], json!(["true"]));
+    assert_eq!(step["evidence"]["tree"], record["tree"]);
+    assert!(record.get("audit").is_none());
+    assert_eq!(
+        podio_contracts::settlement::record_id(&record).unwrap(),
+        rid,
+        "the id is the record's content id"
+    );
+
+    let o = e.run("domain/web", &["settle", &file, "--pr", &pr, "--full"]);
+    assert_eq!(json_out(&o), record);
+    assert_eq!(
+        e.events("settlement.record").len(),
+        1,
+        "settling twice keeps one record"
+    );
+
+    let o = e.run("domain/web", &["receipt", "show", "r_nope"]);
+    assert_eq!(o.status.code(), Some(1));
+}
+
+#[test]
+fn settle_at_head_fails_a_tampered_receipt_a_missing_one_and_another_head() {
+    let e = Env::new();
+    let id = e.prove(&["true"]);
+    let (file, pr) = done_at(&e, &id);
+    let o = e.run("domain/web", &["proof", &id]);
+    let mut tampered = json_out(&o)["receipt"].clone();
+    tampered["command"] = json!(["false"]);
+    let forged = e.dir.join("forged.json");
+    fs::write(&forged, tampered.to_string()).unwrap();
+    let o = e.run(
+        "domain/web",
+        &[
+            "settle",
+            &file,
+            "--pr",
+            &pr,
+            "--receipt",
+            forged.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
+    let v = json_out(&o);
+    let rid = v["receipt"].as_str().unwrap();
+    assert_eq!(v["status"], "failed");
+    assert_eq!(v["next_action"], format!("podio receipt show {rid}"));
+    assert_eq!(v["next_action_inputs"], json!([]));
+    let why = reason(&o);
+    assert!(
+        why.starts_with("receipt sha256:") && why.contains("hash to"),
+        "{why}"
+    );
+
+    let (file, pr) = done_at(&e, &format!("sha256:{}", "0".repeat(64)));
+    let o = e.run("domain/web", &["settle", &file, "--pr", &pr]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(reason(&o).contains("no receipt"), "{}", reason(&o));
+
+    let (file, _) = done_at(&e, &id);
+    let other = format!("{REPO}@{}", "f".repeat(40));
+    let o = e.run("domain/web", &["settle", &file, "--pr", &other]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(
+        reason(&o).starts_with("pr: the settlement names head"),
+        "{}",
+        reason(&o)
+    );
+}
+
+#[test]
+fn settle_at_head_passes_partial_and_blocked_through() {
+    let e = Env::new();
+    let head = git_in(&e.work(), &["rev-parse", "HEAD"]);
+    let pr = format!("{REPO}@{head}");
+    for (name, status, code, why) in [
+        (
+            "partial.json",
+            "partial",
+            3,
+            "Bids share a middleware another domain owns.",
+        ),
+        (
+            "blocked.json",
+            "blocked",
+            4,
+            "needs access: Read access to the staging database from devbox.",
+        ),
+    ] {
+        let mut s = example(name);
+        if s.get("pr").is_some() {
+            s["pr"] = json!({"url": format!("{URL}/pull/7"), "head": head});
+        }
+        let path = e.dir.join(name);
+        fs::write(&path, s.to_string()).unwrap();
+        let o = e.run(
+            "domain/web",
+            &["settle", path.to_str().unwrap(), "--pr", &pr],
+        );
+        assert_eq!(o.status.code(), Some(code), "{name}: {}", stderr(&o));
+        let v = json_out(&o);
+        assert_eq!(v["status"], status);
+        assert_eq!(v["next_action_reason"], why);
+        let rid = v["receipt"].as_str().unwrap();
+        let o = e.run("domain/web", &["receipt", "show", rid]);
+        assert_eq!(json_out(&o)["status"], status);
+    }
+}

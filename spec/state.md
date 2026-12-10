@@ -203,6 +203,7 @@ Other kinds record things that happened outside the records, each written on its
 | `proof.receipt` | receipt id | `{receipt}` |
 | `proof.verified`, `proof.rejected` | receipt id | `{receipt, pr, head, problems}` |
 | `settlement` | task id | `{settlement, task, outcome, verified, problems, ...}` |
+| `settlement.record` | settlement record id (`r_…`) | the record ([settlement.md](settlement.md#the-settlement-receipt)) |
 | `audit.result`, `audit.skipped`, `audit.setup_failed`, `audit.void` | receipt id | the audit's result, or `{receipt, why}` for a void |
 | `brief` | the briefing actor | `{upto, items}`: the highest event id the brief had read, and how many items it covered |
 | `gate.triggered`, `gate.state`, `gate.skipped` | PR url | `{gate, head, by}`, `{gate, head, from, to, why}` |
@@ -233,7 +234,7 @@ An actor is `central`, or `<tier>/<name>`: `domain/<name>`, `task/<name>`, `user
 - **PRs.** A PR has one owning domain, `pr.domain`. `pr add` by a domain sets itself as owner. A domain may also take a tracked PR that has no owning domain (`pr.domain` null): `pr add` on it sets the domain as owner. A domain may hand a PR it owns (or a new one) to the domain `pr_owners` names for the repo (or `*`); the PR then records `handed_by`. Central may set any owner.
 - **What a domain's commands also touch.** Beyond the above, a domain's commands may: raise `meta.seq` and set `idle_since` and `pull_needed_since`; append to `changes` and `inbox`; add or update deploys whose `domain` is its own; add messages to central and update them while they stay addressed to central. Messages carry no sender, so "its own messages" is checked by `to`, not by sender.
 - **The person** acts through the page as `user/<login>`, and only if the login is in `answerers`: answering a decision, Done, Not doing and notes on a todo, and the card buttons. In the store that is: updating decisions and todos (never adding or removing them), appending to `changes` and `inbox`, raising `meta.seq`, and the policy meta keys. Loosening a policy counts only from the page; which fields each button may set is the command's rule, not the store's.
-- **Events outside a record change.** A domain or task may log only `gate.state`, `gate.triggered`, `guard.denied`, `guard.would_deny`, `proof.*` (`receipt`, `verified`, `rejected`), `settlement`, `audit.*` (`result`, `skipped`, `setup_failed`, `void`), `brief` and lessons; a domain logs lessons only keyed by its own name.
+- **Events outside a record change.** A domain or task may log only `gate.state`, `gate.triggered`, `guard.denied`, `guard.would_deny`, `proof.*` (`receipt`, `verified`, `rejected`), `settlement`, `settlement.record`, `audit.*` (`result`, `skipped`, `setup_failed`, `void`), `brief` and lessons; a domain logs lessons only keyed by its own name.
 - **A task** (`task/<name>`) changes no records; it may only append events. What it reports reaches the store through its domain.
 - **The engine's processes** (`kit/<part>`) may change what central may.
 

@@ -72,12 +72,39 @@ pub(crate) enum Cmd {
     #[command(name = "receipt-add")]
     ReceiptAdd { file: String },
     /// Record a task's settlement (FILE or -) and verify a done one.
+    ///
+    /// With --pr: check each cited receipt at that exact head and print the one-line report
+    /// (status verified, failed, partial or blocked; exit 0, 1, 3 or 4), keeping the full record
+    /// for `podio receipt show`.
     Settle {
         file: String,
         /// The agent is an outside agent.
         #[arg(long)]
         outside: bool,
+        /// OWNER/REPO@<full head sha>; the head must exist in --repo.
+        #[arg(long)]
+        pr: Option<podio_receipts::PullHead>,
+        /// The checkout that holds the head.
+        #[arg(long, default_value = ".", requires = "pr")]
+        repo: PathBuf,
+        /// A receipt file to check by its id, besides those recorded in the scope (repeatable).
+        #[arg(long = "receipt", requires = "pr")]
+        receipts: Vec<PathBuf>,
+        /// Print the full settlement record instead of the one line.
+        #[arg(long, requires = "pr")]
+        full: bool,
     },
+    /// Settlement records `podio settle --pr` keeps.
+    Receipt {
+        #[command(subcommand)]
+        command: ReceiptCmd,
+    },
+}
+
+#[derive(clap::Subcommand)]
+pub(crate) enum ReceiptCmd {
+    /// Print a settlement record in full: podio receipt show r_<id>.
+    Show { id: String },
 }
 
 /// A refusal: printed as `podio: <message>`, with its exit code.
@@ -102,7 +129,23 @@ pub(crate) fn run(cmd: Cmd, ctx: &Ctx) -> ExitCode {
         Cmd::Audit(a) => audit::run(ctx, a),
         Cmd::AuditHistory { agent } => audit::history(ctx, agent.as_deref()),
         Cmd::ReceiptAdd { file } => receipt_add(ctx, &file),
-        Cmd::Settle { file, outside } => settle::run(ctx, &file, outside),
+        Cmd::Settle {
+            file,
+            outside,
+            pr: None,
+            ..
+        } => settle::run(ctx, &file, outside),
+        Cmd::Settle {
+            file,
+            pr: Some(pr),
+            repo,
+            receipts,
+            full,
+            ..
+        } => settle::run_at_head(ctx, &file, &pr, &repo, &receipts, full),
+        Cmd::Receipt {
+            command: ReceiptCmd::Show { id },
+        } => settle::show(ctx, &id),
     };
     match res {
         Ok(code) => ExitCode::from(code),

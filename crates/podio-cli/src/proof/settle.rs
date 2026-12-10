@@ -1,12 +1,17 @@
 //! `podio settle`: record a task's settlement and verify a done one, receipt by receipt against
 //! the PR head, then list the receipts its repo's audit strategy picks.
 
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use podio_contracts::Settlement;
+use podio_receipts::PullHead;
 use serde_json::{json, Map, Value};
 
 use super::audit::audit_due;
 use super::{
-    actor, die, log_event, open, out, pr_class, read_input, scope_of, verify, Fail, Pr, ID, PR_URL,
-    R, SHA,
+    actor, die, events_of, log_event, open, out, pr_class, read_input, scope_of, verify, Fail, Pr,
+    ID, PR_URL, R, SHA,
 };
 use crate::records::common::{is_set, py_str};
 use crate::scope::Ctx;
@@ -216,6 +221,78 @@ pub(super) fn run(ctx: &Ctx, file: &str, outside: bool) -> R<u8> {
     res.insert("next".into(), next.into());
     out(&Value::Object(res));
     Ok(u8::from(failed))
+}
+
+/// `podio settle --pr`: the one-line report, with the full record kept as a
+/// `settlement.record` event keyed by its id.
+pub(super) fn run_at_head(
+    ctx: &Ctx,
+    file: &str,
+    pr: &PullHead,
+    checkout: &Path,
+    receipt_files: &[PathBuf],
+    full: bool,
+) -> R<u8> {
+    scope_of(ctx)?;
+    let actor = actor(ctx, false)?;
+    if std::env::var_os("PODIO_RELAYED").is_some_and(|v| !v.is_empty()) {
+        return die("over the relay settle reads only stdin, without --pr");
+    }
+    let raw = read_input(file).map_err(|e| Fail(format!("settle: {e}"), 2))?;
+    let s = Settlement::from_json(&raw)
+        .map_err(|e| Fail(format!("settle: invalid settlement: {e}"), 2))?;
+    let mut given = HashMap::new();
+    for path in receipt_files {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| Fail(format!("settle: can't read {}: {e}", path.display()), 2))?;
+        let id = serde_json::from_str::<Value>(&text)
+            .ok()
+            .and_then(|v| v.get("id").and_then(Value::as_str).map(String::from))
+            .ok_or_else(|| Fail(format!("settle: {} has no receipt id", path.display()), 2))?;
+        given.insert(id, text);
+    }
+    let store = open(ctx)?;
+    let recorded = |id: &str| -> Option<String> {
+        if let Some(text) = given.get(id) {
+            return Some(text.clone());
+        }
+        let rec = events_of(&store, "proof.receipt", Some(id)).ok()?.pop()?;
+        Some(rec["receipt"].to_string())
+    };
+    let settled = podio_receipts::settle(&s, recorded, pr, checkout)
+        .map_err(|e| Fail(format!("settle: {e}"), 2))?;
+    if events_of(&store, "settlement.record", Some(&settled.id))?.is_empty() {
+        log_event(
+            &store,
+            &actor,
+            "settlement.record",
+            &settled.id,
+            &settled.record,
+        )?;
+    }
+    let code = settled.status.exit_code();
+    out(&if full {
+        settled.record
+    } else {
+        settled.report()
+    });
+    Ok(code)
+}
+
+/// `podio receipt show <id>`: the settlement record as `podio settle --pr` kept it.
+pub(super) fn show(ctx: &Ctx, id: &str) -> R<u8> {
+    let scope = scope_of(ctx)?;
+    let store = ctx.open_read_only().map_err(|e| Fail(e, 1))?;
+    let Some(event) = store
+        .events(Some("settlement.record"), 0)
+        .map_err(super::state_error)?
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some(id))
+    else {
+        return die(format!("no settlement record {id} in scope {scope}"));
+    };
+    out(&event.payload);
+    Ok(0)
 }
 
 #[cfg(test)]

@@ -2,11 +2,13 @@
 
 pub mod git;
 pub mod prove;
+pub mod settle;
 pub mod verify;
 
 mod time;
 
 pub use prove::{prove, sign, Proved};
+pub use settle::{settle, Settled, Status};
 pub use verify::{verify, PullHead};
 
 #[derive(Debug, thiserror::Error)]
