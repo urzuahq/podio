@@ -43,9 +43,44 @@ A task's content id is `sha256:` and the lowercase hex SHA-256 of its canonical 
 
 - `podio task dispatch <file|-> [--strategy <name>] [--domain <name>]` hands the task to a strategy (below) and records it in the scope's task table ([state.md](state.md#tasks-rfc-4-new)). Without `--strategy` it uses `routing.default`; with it, the row records `override: true`. A domain actor owns what it dispatches; central names the domain with `--domain`.
 - `podio task status <id>` asks the strategy where the task is and records it; `podio task collect <id>` reads the submitted work and records each submission's pinned pull request head and, once there is one, the review and the reviewer's record; `podio task show <id>` prints the row. `collect` also prints `floor`: the class's review policy, whether the recorded reviewer meets it (`met`) and, when not, the `reason` and `problem`. That is a preview; `podio settle` decides ([settlement.md](settlement.md#the-review-rule)).
-- `podio task confirm <id>` and `podio task cancel <id>` refuse for now and send nothing: confirming pays a worker, and podio confirms only after the review checks of RFC-4 section 4 (MILE-7).
+- `podio task confirm <id>` pays the reviewed winner of a task whose strategy trusts by `review` (below).
+- `podio task cancel <id>` cancels a task nobody has been paid for, refunding its escrow (below).
 
-These print JSON on stdout. A refusal from the adapter or the market prints `{"ok":false,"error",...,"detail"}` on stdout and exits 1; any other refusal is `podio: <why>` on stderr, exit 1.
+These print JSON on stdout. A refusal from the adapter or the market prints `{"ok":false,"error",...,"detail"}` on stdout and exits 1; a refused check prints `{"ok":false,"id","reason","error","detail"?,"sent":false}` and exits 1; any other refusal is `podio: <why>` on stderr, exit 1.
+
+### Confirm
+
+Confirm sends the market one write, `confirm`, and only after every check below passed. A failed check is a refusal with its reason, and nothing is sent. Checks 1 and 2 read only the row; then `collect` is re-read from the market (a read, never a write), and checks 3 to 7 follow.
+
+| # | Check | Reason when it fails |
+|---|---|---|
+| 1 | `podio settle` verified the task by its review: `state` is `verified`, `rule` is `review` and `settlement` names the record. The row holds the task's `reward`, and the chosen submission names a worker. | `not_ready` |
+| 2 | The row's `review` is this attempt's (`review.handle` is the row's `handle`), its verdict is `approve`, and it chose a submission that pins a pull request in the task's repo. No other submission is the market's winner, and the `deliverable`, when there is one, is the chosen submission's `{pr, head}`. | `payout_mismatch` |
+| 3 | The class's review policy allows the reviewer, the row's `reviewer_trust` is that reviewer's, and it meets the class's floor ([trust floors](#trust-floors)). | `reviewer_below_floor` |
+| 4 | The reward is within `strategies.<name>.spend.runner_cap`. | `over_cap` |
+| 5 | The rewards of the strategy's other tasks with a payout (in the same currency), plus this one, are within `strategies.<name>.spend.budget`. It is checked again in the write that claims the payout, so two confirms at once can't both fit. | `over_budget` |
+| 6 | GitHub shows the pull request at the pinned head (`gh pr view <pr> --json headRefOid`). When GitHub can't be read, confirm stops with `podio: ...` and sends nothing. | `head_moved` |
+| 7 | The backstop (RFC-4 section 4) on the market's fresh copy: its review still approves the same submission, its `deliverable`, when present, is still the pinned one, and the reviewer's record it reads now still meets the floor. | `payout_mismatch`, `head_moved`, `reviewer_dropped` |
+
+The row then records `payout.state: "sending"`, and confirm sends `{handle, submission, worker, amount, currency, repo, pr, head, idempotency_key}`. The key is derived from the scope, the strategy, the task's content id, its attempt and the submission, and is kept on the row, so re-running a confirm that failed partway re-presents the same write. After the market answers, the row records `unverified` with its reference, and `collect` is read once more for the market's payout record:
+
+- The payout matches when it went to the candidate's worker, for the candidate's submission when it names one, in the reward's currency when it names one, and for exactly the reward. The row records `payout.state: "verified"` and `payout_ref`, and confirm prints `{"ok":true,"id","paid":true,"sent":true,"payout","payout_ref"}`.
+- Otherwise the row records `payout.state: "mismatch"` with `reason: "payout_mismatch"`, confirm prints `{"ok":false,"id","reason":"payout_mismatch","error","paid":true,"sent":true,"payout"}`, writes `PAYOUT MISMATCH` on stderr and exits 1. The money has moved; it is raised with the market.
+
+A confirm never pays twice. Once the row's payout is `verified` it prints that record with `already: true, sent: false`; once it is `mismatch` it repeats the refusal and sends nothing. When the row is `sending` or `unverified`, or when the market already shows a payout, confirm reads the payout back and verifies it instead of sending. `unverified` with no payout on the market yet stops with `podio: ...` and sends nothing.
+
+Every refusal, and a payout mismatch, is logged as a `task.refused` event keyed by the task id, with payload `{"reason","verb","error","paid", ...detail}`; `paid` is true only for a mismatch found after paying.
+
+**Payout modes** (`strategies.<name>.payout`, RFC-4 section 4):
+
+- `confirm` (the default): the market pays nothing until confirm does, and confirm pays only after checks 1 to 7.
+- `auto`: the market pays on its own after its objection window. A task is also `auto` when the fresh `collect` says `payout_mode: "auto"`: its review itself carries the payout. Confirm sends nothing: before the market pays it stops with `podio: ...`; after, it runs checks 3, 6 and 7 and the payout match against the paid record, and records `verified`, or `mismatch` with the first failed check's reason (logged with `paid: true`).
+
+When the market shows a payout podio didn't send (an `auto` task, or one paid by hand), confirm records it the same way and never sends.
+
+### Cancel
+
+Cancel refuses once money may have moved: `already_paid` when the row holds a payout or a `payout_ref`, and `already_accepted` when the market's `status` says a winner was accepted. A row already `cancelled` prints `already: true` and sends nothing; a `failed` row has nothing to cancel. Otherwise it sends `cancel` with `{handle, idempotency_key}`, the key derived from the scope, the strategy, the content id and the attempt, and the row becomes `cancelled` with `cancel: {by, at, ref, key}`.
 
 ## Strategies
 
@@ -86,8 +121,9 @@ A provider is a program run as `<command...> <verb>` with one JSON object on std
 |---|---|---|
 | `dispatch` | `{task, strategy, idempotency_key, review?}`: the redacted task, and for a `review` strategy the task class's review policy ([trust floors](#trust-floors)) | `{handle, state?, market?}` |
 | `status` | `{handle}` | `{state, next, market?}`, `state` one of `open`, `working`, `submitted`, `accepted`, `expired`, `cancelled` |
-| `collect` | `{handle}` | `{state, deliverable, submissions, review, payout, reviewer_trust, market?}`; `deliverable` is null or `{repo, pr, head}`, each submission may carry `pull_request: {repo, pr, head}`; `review` is null or `{reviewer, verdict, submission}`, `verdict` one of `approve`, `reject`, `partial` and `submission` the id of the one it chose, or null; `reviewer_trust` is null or the reviewer's record, `{completed_jobs, rating, source}`, `rating` out of 5 or null while unrated |
-| `confirm`, `cancel` | `{handle}` | `{state, ref}` |
+| `collect` | `{handle}` | `{state, deliverable, submissions, review, payout, reviewer_trust, payout_mode?, market?}`; `deliverable` is null or `{repo, pr, head}`, each submission may carry `pull_request: {repo, pr, head}`; `review` is null or `{reviewer, verdict, submission}`, `verdict` one of `approve`, `reject`, `partial` and `submission` the id of the one it chose, or null; `reviewer_trust` is null or the reviewer's record, `{completed_jobs, rating, source}`, `rating` out of 5 or null while unrated; `payout` is null or `{state, ref, to, amount, submission?, currency?}`, `amount` a decimal in the reward's currency; `payout_mode` is `auto` when the market pays the task without a `confirm`, else `confirm` |
+| `confirm` | `{handle, submission, worker, amount, currency, repo, pr, head, idempotency_key}`: pay exactly this submission | `{state, ref, payout?}` |
+| `cancel` | `{handle, idempotency_key}` | `{state, ref}` |
 
 A response out of these shapes is refused like any other refusal, and nothing is recorded.
 
@@ -95,13 +131,16 @@ A response out of these shapes is refused like any other refusal, and nothing is
 
 ### The taskmarket provider
 
-It runs the Task Market CLI, `<strategies.<name>.cli...> --network <strategies.<name>.network> task ...` (default `taskmarket` on `PATH`, network `base-sepolia`), with `TASKMARKET_IDEMPOTENCY_KEY` set to the dispatch's key.
+It runs the Task Market CLI, `<strategies.<name>.cli...> --network <strategies.<name>.network> task ...` (default `taskmarket` on `PATH`, network `base-sepolia`), with `TASKMARKET_IDEMPOTENCY_KEY` set to the write's key (dispatch, confirm or cancel) and unset for reads.
 
 - `dispatch` is `task create --mode bounty`: the description is the brief, then the acceptance criteria, checks, scope and how to deliver (a pull request against `base.ref` from `base.commit`, submitted as a `pull_request` artifact); `--reward` is the task's reward, which must be in `USDC` and within `strategies.<name>.spend.runner_cap` when set; `--duration` is the hours left before `deadline`, rounded down, or `strategies.<name>.duration`; `--accept pull_request:required,repo=<repo>,baseBranch=<base.ref>`.
 - `status` is `task get`: `open`, or `claimed` and `worker_selected`, are `submitted` once a submission is in; `pending_approval`, `review`, `appealing` and `disputed` are `submitted`; `completed` is `accepted`.
-- `collect` is `task get` and `task submissions`. The winner is the award's submission, or the latest unrejected entry of the awarded worker when the award names none; the deliverable is its pull request, and only when that is in the task's repo.
+- `collect` is `task get` and `task submissions`. The winner is the award's submission, or the latest unrejected entry of the awarded worker when the award names none; the deliverable is its pull request, and only when that is in the task's repo. `payout` is the primary award: `ref` its settlement transaction, `to` its worker, `submission` its submission, `amount` its gross amount (the reward out of escrow) in USDC, beside `worker_payment` and `platform_fee`.
 - The review is the task's evaluator and its verdict: `task get`'s `evaluator` and `verdictType` (`APPROVE`, `REJECT`, `PARTIAL`, lowercased), with the winner as the submission it chose. There is none until the evaluator has given a verdict. Once there is, `collect` reads the evaluator's record with `agents get <evaluator>`: `completed_jobs` is its `completedTasks`, and `rating` is its `averageRating`, a mean on Task Market's 0-100 scale, divided by 20, or null while `ratedTasks` is 0.
 
 #### Reviewer requirements on Task Market
 
 Task Market's CLI (1.63.0) has no option that puts requirements on a review step. Its only track-record thresholds, `--min-completed-tasks` and `--min-avg-rating`, gate who may enter a proven campaign, not who reviews a task; its evaluator (`--evaluator`, `task assign-evaluator`) is one wallet, whose verdict also drives the payout. So `dispatch` sends no reviewer requirements, and podio enforces the floor itself: `collect` records the evaluator's record, and `settle` refuses a reviewer below the class's floor. Until podio names reviewers itself, the evaluator is assigned on the market (`taskmarket task assign-evaluator <handle> --evaluator <wallet>`), before anyone claims the task.
+- `payout_mode` is `auto` when the task has an evaluator: on Task Market 1.63.0 the evaluator's verdict carries the award (`task evaluate --award`), and once the appeal window closes anyone may run `task finalize-verdict`, which pays it. A requester's `accept` is not what pays such a task, so podio never sends one: confirm only verifies the award. Since the review is the evaluator's, every Task Market task podio can confirm today takes this path.
+- `confirm` is `task get` and, only when the task has no evaluator, `task accept <handle> --submission <submission> --worker <worker>`, then `task get` for the award it recorded. A task with an evaluator is refused before anything is sent.
+- `cancel` is `task cancel <handle>`; `ref` is its transaction.

@@ -22,17 +22,8 @@ pub(crate) fn call(tm: &TaskMarket, verb: Verb, request: &Value, limit: Duration
         Verb::Dispatch => dispatch(tm, request, limit),
         Verb::Status => status(tm, handle(request)?, limit),
         Verb::Collect => collect(tm, handle(request)?, limit),
-        Verb::Confirm | Verb::Cancel => Err(Refusal::new(format!(
-            "the taskmarket provider doesn't {} yet: it moves money, and comes with review \
-             settlement (MILE-7). Run it by hand: taskmarket --network {} task {} <handle>",
-            verb.name(),
-            tm.network,
-            if verb == Verb::Confirm {
-                "accept"
-            } else {
-                "cancel"
-            },
-        ))),
+        Verb::Confirm => confirm(tm, request, limit),
+        Verb::Cancel => cancel(tm, request, limit),
     }
 }
 
@@ -102,6 +93,23 @@ pub(crate) fn base_units(amount: &str) -> Option<u128> {
     }
     let scaled = format!("{whole}{frac:0<USDC_DECIMALS$}");
     scaled.parse::<u128>().ok().filter(|&n| n > 0)
+}
+
+/// USDC base units as a decimal amount, without trailing zeros.
+pub(crate) fn decimal(units: &str) -> Option<String> {
+    if units.is_empty() || !units.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let padded = format!("{units:0>width$}", width = USDC_DECIMALS + 1);
+    let (whole, frac) = padded.split_at(padded.len() - USDC_DECIMALS);
+    let whole = whole.trim_start_matches('0');
+    let whole = if whole.is_empty() { "0" } else { whole };
+    let frac = frac.trim_end_matches('0');
+    Some(if frac.is_empty() {
+        whole.to_string()
+    } else {
+        format!("{whole}.{frac}")
+    })
 }
 
 fn shown(arg: &str) -> String {
@@ -349,13 +357,17 @@ fn winner(task: &Value, subs: &[Value]) -> Option<String> {
         .and_then(|s| s["id"].as_str().map(str::to_string))
 }
 
+/// The task's evaluator wallet, when one is assigned (the zero address is none).
+fn evaluator(task: &Value) -> Option<&str> {
+    task["evaluator"]
+        .as_str()
+        .filter(|e| !e.is_empty() && !e.trim_start_matches("0x").bytes().all(|b| b == b'0'))
+}
+
 /// Task Market's review step is the task's evaluator: its verdict, and the submission the award
 /// chose. None until the evaluator has given a verdict.
 fn review_of(task: &Value, won: Option<&str>) -> Value {
-    let reviewer = task["evaluator"]
-        .as_str()
-        .filter(|e| !e.is_empty() && !e.trim_start_matches("0x").bytes().all(|b| b == b'0'));
-    match (reviewer, task["verdictType"].as_str()) {
+    match (evaluator(task), task["verdictType"].as_str()) {
         (Some(reviewer), Some(verdict)) => json!({
             "reviewer": reviewer,
             "verdict": verdict.to_ascii_lowercase(),
@@ -429,12 +441,7 @@ fn collect(tm: &TaskMarket, handle: &str, limit: Duration) -> Reply {
         Some(reviewer) => trust_of(tm, reviewer, limit)?,
         None => Value::Null,
     };
-    let win = &task["winningSubmission"];
-    let payout = if win.is_null() {
-        Value::Null
-    } else {
-        json!({"state": "settled", "ref": win["settlementTxHash"], "to": win["workerAddress"], "amount": win["workerPayment"]})
-    };
+    let payout = payout(&task);
     Ok(json!({
         "state": state,
         "deliverable": deliverable,
@@ -442,8 +449,103 @@ fn collect(tm: &TaskMarket, handle: &str, limit: Duration) -> Reply {
         "review": review,
         "payout": payout,
         "reviewer_trust": reviewer_trust,
+        "payout_mode": if evaluator(&task).is_some() { "auto" } else { "confirm" },
         "market": market(&task),
     }))
+}
+
+/// The market's payout record: the primary award, or the winning submission an older API shows.
+fn payout(task: &Value) -> Value {
+    let award = task["awards"]
+        .as_array()
+        .and_then(|a| {
+            a.iter()
+                .find(|x| x["isPrimary"] == true)
+                .or_else(|| a.first())
+        })
+        .cloned();
+    let win = &task["winningSubmission"];
+    let Some(award) = award.or_else(|| (!win.is_null()).then(|| win.clone())) else {
+        return Value::Null;
+    };
+    let gross = award["grossAmount"]
+        .as_str()
+        .or_else(|| award["workerPayment"].as_str());
+    json!({
+        "state": "settled",
+        "ref": award["settlementTxHash"],
+        "submission": award["submissionId"],
+        "to": award["workerAddress"],
+        "amount": gross.and_then(decimal),
+        "currency": "USDC",
+        "worker_payment": award["workerPayment"].as_str().and_then(decimal),
+        "platform_fee": award["platformFee"].as_str().and_then(decimal),
+    })
+}
+
+fn is_address(s: &str) -> bool {
+    s.len() == 42 && s.starts_with("0x") && s[2..].bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// `task accept --submission <id> --worker <addr>`: pays the escrowed reward to exactly the
+/// submission podio checked, then reads back the award the market recorded.
+fn confirm(tm: &TaskMarket, request: &Value, limit: Duration) -> Reply {
+    let handle = handle(request)?;
+    let submission = request["submission"]
+        .as_str()
+        .filter(|s| !s.is_empty() && !s.starts_with('-'))
+        .ok_or_else(|| Refusal::new("confirm names no submission to accept"))?;
+    let worker = request["worker"]
+        .as_str()
+        .filter(|w| is_address(w))
+        .ok_or_else(|| Refusal::new("confirm names no 0x worker address"))?;
+    let key = request["idempotency_key"].as_str();
+    // An evaluator's verdict pays the task once its appeal window closes (finalize-verdict is
+    // permissionless), so podio never also accepts one.
+    let before = cli(tm, &["task", "get", handle], None, limit)?;
+    if let Some(e) = evaluator(&before) {
+        return Err(Refusal::new(format!(
+            "task {handle} has evaluator {e}, whose verdict pays it; podio doesn't accept it"
+        )));
+    }
+    let accepted = cli(
+        tm,
+        &[
+            "task",
+            "accept",
+            handle,
+            "--submission",
+            submission,
+            "--worker",
+            worker,
+        ],
+        key,
+        limit,
+    )?;
+    let task = cli(tm, &["task", "get", handle], None, limit)?;
+    let payout = payout(&task);
+    Ok(json!({
+        "state": state_of(&task)?,
+        "ref": payout["ref"],
+        "payout": payout,
+        "market": {"accept": accepted, "status": task["status"]},
+    }))
+}
+
+/// `task cancel`: refunds the escrow of a task nobody has been paid for.
+fn cancel(tm: &TaskMarket, request: &Value, limit: Duration) -> Reply {
+    let handle = handle(request)?;
+    let data = cli(
+        tm,
+        &["task", "cancel", handle],
+        request["idempotency_key"].as_str(),
+        limit,
+    )?;
+    let reference = ["txHash", "transactionHash", "settlementTxHash"]
+        .iter()
+        .find_map(|k| data[*k].as_str())
+        .map_or(Value::Null, Value::from);
+    Ok(json!({"state": "cancelled", "ref": reference, "market": data}))
 }
 
 #[cfg(test)]
@@ -473,6 +575,99 @@ mod tests {
             duration: 72 * 3600,
             runner_cap: Some("5".into()),
         }
+    }
+
+    #[cfg(unix)]
+    fn fake_cli(name: &str) -> (TaskMarket, std::path::PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("podio-tm-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("taskmarket");
+        let body = format!(
+            r#"#!/bin/sh
+echo "$* key=$TASKMARKET_IDEMPOTENCY_KEY" >> '{log}'
+case "$4" in
+  accept) echo '{{"ok":true,"data":{{"accepted":true,"submissionId":"s1"}}}}' ;;
+  cancel) echo '{{"ok":true,"data":{{"cancelled":true,"txHash":"0xc4"}}}}' ;;
+  get) [ -e '{dir}/evaluator' ] && {{ echo '{{"ok":true,"data":{{"status":"review","submissionCount":1,"evaluator":"0x00000000000000000000000000000000000000e1"}}}}'; exit 0; }}
+       echo '{{"ok":true,"data":{{"status":"completed","submissionCount":1,"awards":[{{"isPrimary":true,"workerAddress":"0xab","grossAmount":"1500000","workerPayment":"1425000","platformFee":"75000","settlementTxHash":"0x5e","submissionId":"s1"}}]}}}}' ;;
+esac
+"#,
+            log = dir.join("log").display(),
+            dir = dir.display()
+        );
+        std::fs::write(&path, body).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut t = tm();
+        t.cli = vec![path.to_string_lossy().into_owned()];
+        (t, dir)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn confirm_accepts_exactly_the_checked_submission_and_cancel_cancels() {
+        let (t, dir) = fake_cli("verbs");
+        let h = format!("0x{}", "ab".repeat(32));
+        let worker = format!("0x{}", "cd".repeat(20));
+        let limit = Duration::from_secs(5);
+        let req =
+            json!({"handle": h, "submission": "s1", "worker": worker, "idempotency_key": "k-1"});
+        let reply = confirm(&t, &req, limit).unwrap();
+        assert_eq!(reply["state"], "accepted");
+        assert_eq!(reply["ref"], "0x5e");
+        assert_eq!(
+            reply["payout"],
+            json!({"state": "settled", "ref": "0x5e", "submission": "s1", "to": "0xab",
+                   "amount": "1.5", "currency": "USDC", "worker_payment": "1.425", "platform_fee": "0.075"})
+        );
+        let reply = cancel(&t, &json!({"handle": h, "idempotency_key": "k-2"}), limit).unwrap();
+        assert_eq!(
+            (&reply["state"], &reply["ref"]),
+            (&json!("cancelled"), &json!("0xc4"))
+        );
+        let log = std::fs::read_to_string(dir.join("log")).unwrap();
+        assert_eq!(
+            log.lines().collect::<Vec<_>>(),
+            [
+                format!("--network base-sepolia task get {h} key="),
+                format!("--network base-sepolia task accept {h} --submission s1 --worker {worker} key=k-1"),
+                format!("--network base-sepolia task get {h} key="),
+                format!("--network base-sepolia task cancel {h} key=k-2"),
+            ]
+        );
+        for bad in [
+            json!({"handle": h, "worker": worker}),
+            json!({"handle": h, "submission": "--worker", "worker": worker}),
+            json!({"handle": h, "submission": "s1", "worker": "0x12"}),
+        ] {
+            assert!(confirm(&t, &bad, limit).is_err(), "{bad}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(dir.join("log"))
+                .unwrap()
+                .lines()
+                .count(),
+            4,
+            "a malformed confirm calls nothing"
+        );
+        std::fs::write(dir.join("evaluator"), "").unwrap();
+        let e = confirm(&t, &req, limit).unwrap_err();
+        assert!(e.message.contains("whose verdict pays it"), "{}", e.message);
+        let log = std::fs::read_to_string(dir.join("log")).unwrap();
+        assert!(
+            !log.lines().skip(4).any(|l| l.contains(" accept ")),
+            "an evaluator's task is never accepted: {log}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn usdc_decimals() {
+        assert_eq!(decimal("1500000").as_deref(), Some("1.5"));
+        assert_eq!(decimal("5000000").as_deref(), Some("5"));
+        assert_eq!(decimal("1").as_deref(), Some("0.000001"));
+        assert_eq!(decimal("0").as_deref(), Some("0"));
+        assert_eq!(decimal("1.5"), None);
     }
 
     #[test]

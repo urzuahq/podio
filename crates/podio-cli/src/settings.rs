@@ -576,6 +576,20 @@ pub(crate) static KEYS: &[Key] = &[
         "the largest reward one dispatched task may carry; unset refuses none",
     ),
     key(
+        "strategies.<name>.spend.budget",
+        Kind::Amount,
+        "null",
+        Where::Scope,
+        "the most podio confirms in payouts under this strategy, all tasks together; unset refuses none",
+    ),
+    key(
+        "strategies.<name>.payout",
+        Kind::Enum(&["confirm", "auto"]),
+        "\"confirm\"",
+        Where::Scope,
+        "confirm: the market pays only when podio task confirm does; auto: the market pays on its own and confirm verifies",
+    ),
+    key(
         "hosts.connect_timeout",
         Kind::Duration { never: false },
         "\"6s\"",

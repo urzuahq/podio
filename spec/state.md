@@ -255,7 +255,7 @@ An actor is `central`, or `<tier>/<name>`: `domain/<name>`, `task/<name>`, `user
 - **PRs.** A PR has one owning domain, `pr.domain`. `pr add` by a domain sets itself as owner. A domain may also take a tracked PR that has no owning domain (`pr.domain` null): `pr add` on it sets the domain as owner. A domain may hand a PR it owns (or a new one) to the domain `pr_owners` names for the repo (or `*`); the PR then records `handed_by`. Central may set any owner.
 - **What a domain's commands also touch.** Beyond the above, a domain's commands may: raise `meta.seq` and set `idle_since` and `pull_needed_since`; append to `changes` and `inbox`; add or update deploys whose `domain` is its own; add messages to central, or of kind `ask` to any thread, and update them while they stay so; an `ask` is created only with `from` set to the domain itself and changed only by its sender or its addressee, and its `to`, `from` and `kind` stay as they were. Other messages carry no sender, so for them "its own messages" is checked by `to`.
 - **The person** acts through the page as `user/<login>`, and only if the login is in `answerers`: answering a decision, Done, Not doing and notes on a todo, and the card buttons. In the store that is: updating decisions and todos (never adding or removing them), appending to `changes` and `inbox`, raising `meta.seq`, and the policy meta keys. Loosening a policy counts only from the page; which fields each button may set is the command's rule, not the store's.
-- **Events outside a record change.** A domain or task may log only `gate.state`, `gate.triggered`, `guard.denied`, `guard.would_deny`, `proof.*` (`receipt`, `verified`, `rejected`), `settlement`, `settlement.record`, `audit.*` (`result`, `skipped`, `setup_failed`, `void`), `brief` and lessons; a domain logs lessons only keyed by its own name.
+- **Events outside a record change.** A domain or task may log only `gate.state`, `gate.triggered`, `guard.denied`, `guard.would_deny`, `proof.*` (`receipt`, `verified`, `rejected`), `settlement`, `settlement.record`, `task.refused`, `audit.*` (`result`, `skipped`, `setup_failed`, `void`), `brief` and lessons; a domain logs lessons only keyed by its own name.
 - **A task** (`task/<name>`) changes no records; it may only append events. What it reports reaches the store through its domain.
 - **The engine's processes** (`kit/<part>`) may change what central may.
 
@@ -305,6 +305,9 @@ Each says whether the running engine already has it. All are optional to a reade
 | `deliverable` | `{repo, pr, head}` or null | The pinned PR head the work is at. | the engine, from `collect` or the settlement |
 | `reviewer` | string or null | The reviewer whose recommendation counted (`review` rule). | the engine, from `collect` |
 | `payout_ref` | string or null | The executor's payout reference. | the engine, from `collect` or `confirm` |
+| `payout` | object or null | What confirm paid: `state` (`sending`, `unverified`, `verified`, `mismatch`), `mode` (`confirm`, `auto`), `submission`, `worker`, `amount`, `currency`, `ref`, the market's `market` record, `reason` and `error` on a mismatch, the write's `key`, and `by` and `at` ([task.md](task.md#confirm)). | the engine, from `confirm` |
+| `cancel` | object | Who cancelled and when: `by`, `at`, `ref`, `key`. | the engine, from `cancel` |
+| `reward` | `{amount, currency}` or null | The task's reward; confirm pays exactly this. | the engine, at dispatch |
 | `repo` | `owner/name` | The task's repo; a deliverable in another repo is not recorded. | the engine, at dispatch |
 | `provider` | string | The adapter: `taskmarket` or `command`. | the engine, at dispatch |
 | `override` | bool | `--strategy` chose the strategy rather than `routing.default`. | the engine, at dispatch |
@@ -318,7 +321,7 @@ Each says whether the running engine already has it. All are optional to a reade
 | `settlement`, `reason_code` | `r_<hex>`; string or null | The last review settlement's record and its reason code. | the engine, from `settle` |
 | **`dispatched_at`**, `updated` | time | | the engine |
 
-`executor` holds the strategy's name (RFC-6 renamed executors to strategies; the field keeps its name). `status` moves `state` forward only: `open` keeps `dispatched`, `working`, `submitted` and `accepted` make it `running`, `expired` makes it `failed` and `cancelled` makes it `cancelled`; `collect` makes it `collected` once any submission is in. A task is dispatched again only as a higher `attempt`, and only once its row is `failed` or `cancelled`.
+`executor` holds the strategy's name (RFC-6 renamed executors to strategies; the field keeps its name). `status` moves `state` forward only: `open` keeps `dispatched`, `working`, `submitted` and `accepted` make it `running`, `expired` makes it `failed` and `cancelled` makes it `cancelled`; `collect` makes it `collected` once any submission is in; `cancel` makes it `cancelled`. Confirm leaves `state` alone: what it paid is `payout`. Each refused confirm or cancel is a `task.refused` event keyed by the task id. A task is dispatched again only as a higher `attempt`, and only once its row is `failed` or `cancelled`.
 
 The task document, the settlement and `settle`'s steps are not copied into the row: the settlement is its `settlement` event (keyed by task id), or its `settlement.record` for a task settled by review, and the verdict its state. The running engine has `settlement` events but no `tasks` collection.
 
