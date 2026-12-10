@@ -1,3 +1,7 @@
+#![expect(
+    clippy::unwrap_used,
+    reason = "unwrap in test helpers is the assertion; clippy only exempts #[test] fns"
+)]
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
@@ -77,9 +81,9 @@ impl Drop for Env {
 }
 
 fn same(a: &Output, b: &Output) {
-    assert_eq!(a.status.code(), b.status.code());
-    assert_eq!(a.stdout, b.stdout);
-    assert_eq!(a.stderr, b.stderr);
+    assert_eq!(a.status.code(), b.status.code(), "exit codes differ");
+    assert_eq!(a.stdout, b.stdout, "stdout differs");
+    assert_eq!(a.stderr, b.stderr, "stderr differs");
 }
 
 #[test]

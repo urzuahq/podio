@@ -46,7 +46,7 @@ fn is_unknown(known: &clap::Command, rest: &[OsString]) -> Option<bool> {
 }
 
 /// Whether this invocation goes to the fallback engine.
-pub fn handed_off(known: &clap::Command) -> bool {
+pub(crate) fn handed_off(known: &clap::Command) -> bool {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let Some((_, rest)) = split_globals(&args) else {
         return false;

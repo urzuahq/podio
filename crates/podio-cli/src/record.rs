@@ -74,7 +74,7 @@ fn snapshot(seen: &Shared) -> Capture {
 
 /// Runs this invocation as a recorded child and returns its exit code, or None when recording
 /// is off or the child can't be started.
-pub fn wrap(known: &clap::Command) -> Option<ExitCode> {
+pub(crate) fn wrap(known: &clap::Command) -> Option<ExitCode> {
     let dir = std::env::var_os("PODIO_RECORD").filter(|d| !d.is_empty())?;
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let mut cmd = std::process::Command::new(std::env::current_exe().ok()?);
@@ -94,7 +94,7 @@ pub fn wrap(known: &clap::Command) -> Option<ExitCode> {
 
     let (stdin, stdout, stderr): (Shared, Shared, Shared) = Default::default();
     if let Some(pipe) = child.stdin.take() {
-        let seen = stdin.clone();
+        let seen = Arc::clone(&stdin);
         std::thread::spawn(move || copy(std::io::stdin().lock(), pipe, &seen));
     }
     let (done, drained) = mpsc::channel();
@@ -103,12 +103,12 @@ pub fn wrap(known: &clap::Command) -> Option<ExitCode> {
     for (pipe, seen, sink) in [
         (
             Box::new(out) as Box<dyn Read + Send>,
-            stdout.clone(),
+            Arc::clone(&stdout),
             Box::new(std::io::stdout()) as Box<dyn Write + Send>,
         ),
         (
             Box::new(err) as Box<dyn Read + Send>,
-            stderr.clone(),
+            Arc::clone(&stderr),
             Box::new(std::io::stderr()) as Box<dyn Write + Send>,
         ),
     ] {
@@ -130,7 +130,7 @@ pub fn wrap(known: &clap::Command) -> Option<ExitCode> {
     // A grandchild that kept the pipes open must not hold this process up.
     while drained.recv_timeout(DRAIN).is_ok() {}
 
-    let code = exit_code(&status);
+    let code = exit_code(status);
     let after = ctx.as_ref().and_then(version);
     let (si, so, se) = (snapshot(&stdin), snapshot(&stdout), snapshot(&stderr));
     let argv: Vec<String> = match fallback::split_globals(&args) {
@@ -162,7 +162,7 @@ pub fn wrap(known: &clap::Command) -> Option<ExitCode> {
     Some(ExitCode::from(code))
 }
 
-fn exit_code(status: &std::process::ExitStatus) -> u8 {
+fn exit_code(status: std::process::ExitStatus) -> u8 {
     #[cfg(unix)]
     {
         use std::os::unix::process::ExitStatusExt;
