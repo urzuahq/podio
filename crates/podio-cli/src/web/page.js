@@ -91,7 +91,7 @@
       more.onclick = enroll;
       add(more);
     } else if (me.first_enrollment) {
-      add(el("span", {}, "Set up a passkey. Run `podio page passkeys --enroll-code` on the machine, then enter the code:"));
+      add(el("span", {}, "Set up a passkey. Run `" + (me.enroll_command || "podio page passkeys --enroll-code") + "` on the machine, then enter the code:"));
       add(el("input", { id: "enroll-code", autocomplete: "off", placeholder: "XXXX-XXXX-XXXX" }));
       const go = el("button", { type: "button", class: "primary" }, "Set up passkey");
       go.onclick = enroll;

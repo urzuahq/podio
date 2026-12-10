@@ -409,3 +409,58 @@ store: 48680cd568870e6c ok 8 records 8 events
 
 Run it again on each machine before its cutover. Use `--pinned ~/.local/bin/podio.pinned` once
 shadow mode is live there.
+
+## 5. The page's own host name (RFC-7 §2)
+
+The status pages leave the machine's shared tailnet name (`devbox.<tailnet>.ts.net:1878x` today,
+where every other `tailscale serve` port also receives the page's session cookie) for a Tailscale
+Service of their own, `svc:podio`, reached as `podio.<tailnet>.ts.net`. It ships on its own,
+before the page's own Unix user.
+
+**One service, a port per scope.** Every scope's page on a machine already shares one passkey file
+and one session file, so they are one trust domain: one host name means one rpId and one passkey
+enrollment for all of them. The page keeps the port number it has today (local port + 10000), so
+only the host name changes. A second machine that serves pages takes its own service
+(`--service podio-<machine>`), since a service with two hosts splits traffic between them and their
+passkey files differ.
+
+**Requirements**, checked by the printout: tailscale 1.86.0 or later on the host (central's machine
+runs 1.104.7), the host tagged (it is: `tag:devbox`, `tag:beacon-hub`), HTTPS certificates on in the
+tailnet. Defining the service, granting access and approving the host are done in the admin console.
+
+**Steps.** `podio page host --print [<scope>...]` prints every command and admin console step for
+this machine, filled in from `tailscale status --json` and each page's `.orch.json`. podio runs none
+of them and never changes Tailscale. In order:
+
+1. Admin console: define the service (name `podio`, endpoints `tcp:<port>` per scope).
+2. Policy file: a grant from the people in `answerers` to `svc:podio` on those ports; optionally an
+   `autoApprovers.services` entry for the machine's tag.
+3. On the machine: `tailscale serve --service=svc:podio --https=<port> http://127.0.0.1:<local port>`
+   per scope. Port 443 and the machine's own serves are untouched.
+4. Admin console: approve the machine as the service's host, unless auto-approved.
+5. `podio status init <scope> --origin https://podio.<tailnet>.ts.net:<port> --origin <old origin>`:
+   the page's unit serves both names, the new one first (`podio status url` shows it). With
+   `--origin`, `status init` doesn't run devbox-serve; the old serve stays as it is.
+6. `podio page passkeys --enroll-code --origin https://podio.<tailnet>.ts.net:<port>`, then enroll
+   on the new name. Passkeys are bound to the host name, so the new name needs its own; a code made
+   with `--origin` enrolls only on that name, and only while it has no passkey.
+7. Check: `/whoami` on the new name, from another device, shows your login; `podio doctor` has no
+   "shares its host name" note for the new name. If `login` is null there, the service is not
+   passing who you are: roll back and use RFC-7's other option, the page's own `tailscaled` node.
+8. Once a rollback is no longer needed: `podio status init <scope> --origin <new origin>`,
+   `devbox-serve off <local port>`, and remove the old name's passkeys
+   (`podio page passkeys --json` shows each one's `rp_id`).
+
+**Side by side.** While both origins are configured, each request's `Host` picks its site: the
+passkeys offered and accepted are that name's, and a session counts only on the name of the passkey
+that opened it. A cookie from the old name, which other servers on that name may have seen, opens
+nothing on the new one, even sent there directly with a forged `Host`.
+
+**Rollback** (any time before step 8): `podio status init <scope> --origin <old origin>`, then
+`tailscale serve drain svc:podio` and `tailscale serve clear svc:podio`, then delete the service and
+its grant and autoApprovers entry in the admin console. The old serves and passkeys were never
+removed, so sign-in on the old name works as before.
+
+**Check.** `podio doctor` notes each page origin whose host name also serves other ports
+(read from `tailscale serve status --json`, including services and foreground serves). Other pages'
+ports on the same name don't count.

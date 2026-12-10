@@ -28,8 +28,9 @@ pub(crate) struct Args {
     /// Port on 127.0.0.1; 0 picks a free one. The first stdout line names the address.
     #[arg(long)]
     port: u16,
-    /// The page's public origin, `https://<host>[:<port>]`; repeat for more. Required: only these
-    /// hosts (and 127.0.0.1) are answered.
+    /// The page's public origin, `https://<host>[:<port>]`; its host is the passkeys' rpId. Repeat
+    /// to serve an old and a new host name side by side while moving. Required: only these hosts
+    /// (and 127.0.0.1) are answered.
     #[arg(long, value_name = "URL", required = true)]
     origin: Vec<String>,
 }
@@ -278,7 +279,8 @@ pub(crate) fn secs(st: &State, name: &str, fallback: i64) -> i64 {
     }
 }
 
-fn parse_origin(s: &str) -> Result<auth::Site, String> {
+/// An `--origin` value as the site it names; the rpId is its host name, lowercased.
+pub(crate) fn parse_origin(s: &str) -> Result<auth::Site, String> {
     let url = webauthn_rs::prelude::Url::parse(s).map_err(|e| format!("--origin {s}: {e}"))?;
     let host = url
         .host_str()
@@ -435,9 +437,11 @@ pub(crate) fn passkeys(
     remove: Option<&str>,
     as_json: bool,
     enroll_code: bool,
+    enroll_on: Option<&str>,
 ) -> Result<(), String> {
     let files = auth::Files::from_env().map_err(|e| e.0)?;
     if enroll_code {
+        let site = enroll_on.map(parse_origin).transpose()?;
         let actor = ctx.actor()?;
         if !matches!(
             actor,
@@ -448,15 +452,22 @@ pub(crate) fn passkeys(
             ));
         }
         let now = clock::now_secs();
-        let code = files.new_enroll_code(now).map_err(|e| e.0)?;
+        let rp_id = site.as_ref().map(|s| s.rp_id.as_str());
+        let code = files.new_enroll_code(now, rp_id).map_err(|e| e.0)?;
+        let on = rp_id.map(|r| format!(" on {r}")).unwrap_or_default();
         announce(
             ctx,
             "page.enroll_code",
-            "first",
-            &json!({"by": actor.to_string(), "at": clock::iso(now)}),
-            &format!("A one-time code to enroll the first page passkey was made by {actor}."),
+            rp_id.unwrap_or("first"),
+            &json!({"by": actor.to_string(), "at": clock::iso(now), "rp_id": rp_id}),
+            &format!("A one-time code to enroll the first page passkey{on} was made by {actor}."),
         );
-        println!("{}", json!({"code": code, "expires_in": "15m", "tries": 5}));
+        let mut shown = json!({"code": code, "expires_in": "15m", "tries": 5});
+        if let Some(s) = &site {
+            shown["rp_id"] = json!(s.rp_id);
+            shown["open"] = json!(s.origin_text());
+        }
+        println!("{shown}");
         return Ok(());
     }
     if let Some(id) = remove {
@@ -494,4 +505,35 @@ pub(crate) fn passkeys(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_rp_id_is_the_origin_host_lowercased_without_its_port() {
+        let s = parse_origin("https://Podio.Tail24e0dd.ts.net:18782").unwrap();
+        assert_eq!(s.rp_id, "podio.tail24e0dd.ts.net");
+        assert_eq!(s.origin_text(), "https://podio.tail24e0dd.ts.net:18782");
+        let s = parse_origin("https://podio.tail24e0dd.ts.net").unwrap();
+        assert_eq!(s.rp_id, "podio.tail24e0dd.ts.net");
+        assert_eq!(s.origin_text(), "https://podio.tail24e0dd.ts.net");
+        let old = parse_origin("https://devbox.tail24e0dd.ts.net:18782").unwrap();
+        assert_ne!(old.rp_id, s.rp_id, "two names, two rpIds");
+    }
+
+    #[test]
+    fn an_origin_with_a_path_or_plain_http_is_refused() {
+        for bad in [
+            "http://podio.tail24e0dd.ts.net:18782",
+            "https://podio.tail24e0dd.ts.net:18782/page",
+            "https://me@podio.tail24e0dd.ts.net",
+            "https://podio.tail24e0dd.ts.net/?q=1",
+            "podio.tail24e0dd.ts.net",
+        ] {
+            assert!(parse_origin(bad).is_err(), "{bad}");
+        }
+        assert!(parse_origin("http://127.0.0.1:8782").is_ok());
+    }
 }

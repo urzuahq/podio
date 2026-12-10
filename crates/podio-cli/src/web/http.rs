@@ -210,10 +210,12 @@ async fn whoami(State(app): State<Arc<App>>, h: HeaderMap) -> Response {
         let now = clock::now_secs();
         let login = login_of(&h);
         let token = auth::cookie_token(hdr(&h, "cookie"));
-        let session = app
-            .auth
-            .files
-            .session_of(token.as_deref(), login.as_deref(), now);
+        let site = site_of(&app, hdr(&h, "host"));
+        let session = site.as_ref().and_then(|s| {
+            app.auth
+                .files
+                .session_of(token.as_deref(), login.as_deref(), &s.rp_id, now)
+        });
         let can = login.as_ref().is_some_and(|l| answerers(&app).contains(l));
         let mine: Vec<Value> = app
             .auth
@@ -223,7 +225,10 @@ async fn whoami(State(app): State<Arc<App>>, h: HeaderMap) -> Response {
             .into_iter()
             .filter(|c| login.as_deref().is_some_and(|l| c["login"] == l))
             .collect();
-        let (first, code_pending) = app.auth.needs_code(now).unwrap_or((false, false));
+        let (first, code_pending) = site
+            .as_ref()
+            .and_then(|s| app.auth.needs_code(s, now).ok())
+            .unwrap_or((false, false));
         json!({
             "login": login,
             "can_answer": can,
@@ -233,6 +238,7 @@ async fn whoami(State(app): State<Arc<App>>, h: HeaderMap) -> Response {
             "passkeys": mine,
             "first_enrollment": first,
             "enroll_code_pending": code_pending,
+            "enroll_command": site.as_ref().filter(|_| first).map(|s| format!("podio page passkeys --enroll-code --origin {}", s.origin_text())),
         })
     })
     .await;
@@ -312,7 +318,7 @@ fn handle(app: &App, method: &Method, path: &str, h: &HeaderMap, body: &[u8]) ->
     let session = app
         .auth
         .files
-        .session_of(token.as_deref(), Some(&login), now);
+        .session_of(token.as_deref(), Some(&login), &site.rp_id, now);
     if let Some(r) = auth_route(app, path, &site, &login, session.is_some(), &body, h, now) {
         return r;
     }

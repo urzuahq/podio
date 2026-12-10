@@ -129,9 +129,17 @@ impl Env {
     }
 
     fn serve(&self) -> Server {
+        self.serve_on(&[ORIGIN])
+    }
+
+    fn serve_on(&self, origins: &[&str]) -> Server {
+        let mut args = vec!["serve", "--port", "0"];
+        for o in origins {
+            args.extend(["--origin", o]);
+        }
         let mut child = self
             .cmd("central")
-            .args(["serve", "--port", "0", "--origin", ORIGIN])
+            .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -1614,4 +1622,211 @@ fn a_looser_policy_waits_for_the_page_answer_and_a_stricter_one_applies_at_once(
     let r = e.ok("central", &["config", "deploy=ask"]);
     assert!(r.get("awaiting_page").is_none(), "{r}");
     assert_eq!(policy(&e)["deploy"], "ask", "stricter applies at once");
+}
+
+const NEW_HOST: &str = "podio.example.ts.net:18782";
+const NEW_ORIGIN: &str = "https://podio.example.ts.net:18782";
+
+/// A request to one of the server's two names, with the given cookie and CSRF token.
+fn on(
+    s: &Server,
+    path: &'static str,
+    (host, origin): (&'static str, &'static str),
+    cookie: Option<&str>,
+    body: Value,
+) -> Resp {
+    let mut r = s.req(if path == "/whoami" { "GET" } else { "POST" }, path);
+    r.host = host;
+    r.origin = Some(origin);
+    r.cookie = cookie.map(str::to_string);
+    r.csrf = cookie.map(|c| csrf_of(s, (host, origin), c));
+    r.body = body;
+    s.send(&r)
+}
+
+fn csrf_of(s: &Server, (host, origin): (&'static str, &'static str), cookie: &str) -> String {
+    let mut r = s.req("GET", "/whoami");
+    r.host = host;
+    r.origin = Some(origin);
+    r.cookie = Some(cookie.to_string());
+    s.send(&r).body["csrf"]
+        .as_str()
+        .map(str::to_string)
+        .unwrap_or_default()
+}
+
+fn enroll_on(
+    s: &Server,
+    site: (&'static str, &'static str),
+    a: &mut WebauthnAuthenticator<SoftPasskey>,
+    cookie: Option<&str>,
+    code: Option<&str>,
+) -> Resp {
+    let o = on(s, "/auth/register/options", site, cookie, json!({}));
+    if o.status != 200 {
+        return o;
+    }
+    let ccr: CreationChallengeResponse = serde_json::from_value(o.body["options"].clone()).unwrap();
+    let cred = a.do_registration(Url::parse(site.1).unwrap(), ccr).unwrap();
+    on(
+        s,
+        "/auth/register",
+        site,
+        cookie,
+        json!({"attempt": o.body["attempt"], "credential": cred, "code": code}),
+    )
+}
+
+/// Signs in on one name; the session cookie it set.
+fn sign_in_on(
+    s: &Server,
+    site: (&'static str, &'static str),
+    a: &mut WebauthnAuthenticator<SoftPasskey>,
+) -> String {
+    let o = on(s, "/auth/login/options", site, None, json!({}));
+    assert_eq!(o.status, 200, "{}", o.text);
+    let rcr: RequestChallengeResponse = serde_json::from_value(o.body["options"].clone()).unwrap();
+    let cred = a
+        .do_authentication(Url::parse(site.1).unwrap(), rcr)
+        .unwrap();
+    let r = on(
+        s,
+        "/auth/login",
+        site,
+        None,
+        json!({"attempt": o.body["attempt"], "credential": cred}),
+    );
+    assert_eq!(r.status, 200, "{}", r.text);
+    let c = r.header("set-cookie").unwrap();
+    let pair = c.split(';').next().unwrap();
+    pair.split_once('=').unwrap().1.to_string()
+}
+
+#[test]
+fn an_old_and_a_new_name_serve_side_by_side_each_with_its_own_passkeys_and_sessions() {
+    let e = Env::new();
+    let s = e.serve_on(&[NEW_ORIGIN, ORIGIN]);
+    let old = (HOST, ORIGIN);
+    let new = (NEW_HOST, NEW_ORIGIN);
+    let mut a = authenticator();
+    let code = e.ok("central", &["page", "passkeys", "--enroll-code"]);
+    assert!(code.get("rp_id").is_none(), "{code}");
+    let r = enroll_on(&s, old, &mut a, None, code["code"].as_str());
+    assert_eq!(r.status, 200, "{}", r.text);
+    let old_cookie = sign_in_on(&s, old, &mut a);
+    assert_eq!(
+        on(&s, "/whoami", old, Some(&old_cookie), json!({})).body["session"],
+        true
+    );
+
+    let who = on(&s, "/whoami", new, Some(&old_cookie), json!({}));
+    assert_eq!(
+        who.body["session"], false,
+        "the old name's cookie opens nothing here: {}",
+        who.text
+    );
+    assert!(who.body["csrf"].is_null());
+    assert_eq!(who.body["first_enrollment"], true, "{}", who.text);
+    assert_eq!(
+        who.body["enroll_command"],
+        "podio page passkeys --enroll-code --origin https://podio.example.ts.net:18782"
+    );
+    let mut forged = s.req("POST", "/auth/register/options");
+    forged.host = NEW_HOST;
+    forged.origin = Some(NEW_ORIGIN);
+    forged.cookie = Some(old_cookie.clone());
+    forged.csrf = Some(csrf_of(&s, old, &old_cookie));
+    let r = s.send(&forged);
+    assert_eq!(
+        r.status, 403,
+        "a replayed cookie can't add a passkey: {}",
+        r.text
+    );
+    assert!(
+        r.text
+            .contains("--enroll-code --origin https://podio.example.ts.net:18782"),
+        "{}",
+        r.text
+    );
+    let mut act = forged.clone();
+    act.path = "/answer";
+    act.body = json!({"id": 1, "reply": "yes"});
+    assert_eq!(s.send(&act).status, 401, "nor act");
+    let r = on(&s, "/auth/login/options", new, None, json!({}));
+    assert_eq!(
+        r.status, 403,
+        "the old passkey isn't for this name: {}",
+        r.text
+    );
+
+    let refused = e.run("central", &["page", "passkeys", "--enroll-code"]);
+    assert!(
+        !refused.status.success(),
+        "a passkey exists: no machine-wide code"
+    );
+    let refused = e.run(
+        "domain/api",
+        &["page", "passkeys", "--enroll-code", "--origin", NEW_ORIGIN],
+    );
+    assert!(!refused.status.success(), "only central or the person");
+    let code = e.ok(
+        "central",
+        &["page", "passkeys", "--enroll-code", "--origin", NEW_ORIGIN],
+    );
+    assert_eq!(code["rp_id"], "podio.example.ts.net");
+    assert_eq!(code["open"], NEW_ORIGIN);
+    let code = code["code"].as_str().unwrap().to_string();
+    let r = enroll_on(&s, old, &mut authenticator(), None, Some(&code));
+    assert_eq!(
+        r.status, 403,
+        "a code for the new name doesn't enroll on the old: {}",
+        r.text
+    );
+
+    let mut b = authenticator();
+    let r = enroll_on(&s, new, &mut b, None, Some(&code));
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert_eq!(r.body["first"], true);
+    let new_cookie = sign_in_on(&s, new, &mut b);
+    assert_eq!(
+        on(&s, "/whoami", new, Some(&new_cookie), json!({})).body["session"],
+        true
+    );
+    assert_eq!(
+        on(&s, "/whoami", old, Some(&new_cookie), json!({})).body["session"],
+        false,
+        "and the new cookie opens nothing on the old name"
+    );
+    let r = enroll_on(&s, new, &mut authenticator(), None, Some(&code));
+    assert_eq!(r.status, 403, "the code was used up: {}", r.text);
+    let refused = e.run(
+        "central",
+        &["page", "passkeys", "--enroll-code", "--origin", NEW_ORIGIN],
+    );
+    assert!(!refused.status.success(), "the new name has a passkey now");
+
+    let again = sign_in_on(&s, old, &mut a);
+    assert_eq!(
+        on(&s, "/whoami", old, Some(&again), json!({})).body["session"],
+        true,
+        "the old name still signs in, for a rollback"
+    );
+    let listed = e.ok("central", &["page", "passkeys", "--json"]);
+    let mut rps: Vec<&str> = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|k| k["rp_id"].as_str().unwrap())
+        .collect();
+    rps.sort_unstable();
+    assert_eq!(rps, ["page.example.ts.net", "podio.example.ts.net"]);
+    let state = e.state();
+    let changes = state.list(Collection::Changes);
+    assert!(
+        changes.iter().any(|c| c["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("first page passkey on podio.example.ts.net")),
+        "{changes:?}"
+    );
 }

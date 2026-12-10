@@ -44,6 +44,11 @@ pub(crate) struct Args {
     file: Option<String>,
     #[arg(long)]
     port: Option<u16>,
+    /// For `init`: the page's public origin, passed to `podio serve`; repeat to serve an old and a
+    /// new host name side by side. With it, init leaves exposing the port to you and doesn't run
+    /// devbox-serve. Without it, init keeps the origins it recorded before.
+    #[arg(long, value_name = "URL")]
+    origin: Vec<String>,
     #[arg(long)]
     purge: bool,
 }
@@ -302,19 +307,24 @@ fn xml(s: &str) -> String {
         .replace('>', "&gt;")
 }
 
-fn serve_argv(scope: &str, port: u16) -> Result<Vec<String>> {
+fn serve_argv(scope: &str, port: u16, origins: &[String]) -> Result<Vec<String>> {
     let exe = std::env::current_exe().map_err(|e| format!("can't find this binary: {e}"))?;
-    Ok(vec![
+    let mut argv = vec![
         exe.display().to_string(),
         "serve".into(),
         scope.into(),
         "--port".into(),
         port.to_string(),
-    ])
+    ];
+    for o in origins {
+        argv.push("--origin".into());
+        argv.push(o.clone());
+    }
+    Ok(argv)
 }
 
-fn install_service(sys: &dyn Sys, scope: &str, port: u16) -> Result<()> {
-    let argv = serve_argv(scope, port)?;
+fn install_service(sys: &dyn Sys, scope: &str, port: u16, origins: &[String]) -> Result<()> {
+    let argv = serve_argv(scope, port, origins)?;
     let home = super::home()?;
     let name = unit_name(scope);
     match std::env::consts::OS {
@@ -462,7 +472,7 @@ pub(super) fn run(sys: &dyn Sys, ctx: &Ctx, a: &Args) -> std::result::Result<(),
     let d = scope_dir(scope)?;
     let st = page_state(&d);
     match a.action {
-        Action::Init => init(sys, ctx, scope, &d, &st, a.port),
+        Action::Init => init(sys, ctx, scope, &d, &st, a.port, &a.origin),
         Action::Write => {
             if !d.exists() {
                 return Err(format!(
@@ -534,7 +544,24 @@ fn init(
     d: &Path,
     st: &Map<String, Value>,
     port: Option<u16>,
+    origin: &[String],
 ) -> std::result::Result<(), Exit> {
+    let origins: Vec<String> = if origin.is_empty() {
+        st.get("origins")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        origin.to_vec()
+    };
+    for o in &origins {
+        crate::web::parse_origin(o)?;
+    }
     std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
     let link = d.join("index.html");
     if link.symlink_metadata().is_ok() {
@@ -561,9 +588,15 @@ fn init(
             None => free_port(ctx)?,
         },
     };
-    install_service(sys, scope, port)?;
-    let (url, note) = expose(sys, port)?;
-    let st = json!({"scope": scope, "port": port, "url": url, "dir": d.display().to_string()});
+    install_service(sys, scope, port, &origins)?;
+    let (url, note) = match origins.first() {
+        Some(first) => (first.clone(), None),
+        None => expose(sys, port)?,
+    };
+    let mut st = json!({"scope": scope, "port": port, "url": url, "dir": d.display().to_string()});
+    if !origins.is_empty() {
+        st["origins"] = json!(origins);
+    }
     std::fs::write(d.join(".orch.json"), crate::records::common::dumps(&st))
         .map_err(|e| format!("{}: {e}", d.display()))?;
     let mut shown = st;

@@ -528,3 +528,252 @@ fn launch_stops_when_the_prompt_does_not_fill() {
     assert!(stderr(&o).contains("unfilled"), "{}", stderr(&o));
     assert!(!h.0.join("t3.ran").exists());
 }
+
+const TS_STATUS: &str = r#"{"MagicDNSSuffix": "tail0.ts.net", "Self": {"DNSName": "box.tail0.ts.net.", "Tags": ["tag:box"]}}"#;
+
+/// A fake `tailscale` that answers the read-only calls and logs every call.
+fn fake_tailscale(h: &Home, serve_status: &str) {
+    h.write("ts/status.json", TS_STATUS);
+    h.write("ts/serve.json", serve_status);
+    h.script(
+        "tailscale",
+        r#"echo "$*" >> "$HOME/ts.log"
+case "$*" in
+  "version") echo 1.104.7; echo "  tailscale commit: x" ;;
+  "status --json") cat "$HOME/ts/status.json" ;;
+  "serve status --json") cat "$HOME/ts/serve.json" ;;
+  *) echo "refused: $*" >&2; exit 9 ;;
+esac"#,
+    );
+}
+
+fn page_dir(h: &Home, scope: &str, orch: &Value) {
+    h.write(&format!("state/{scope}/.orch.json"), &orch.to_string());
+}
+
+fn ts_log(h: &Home) -> String {
+    fs::read_to_string(h.0.join("ts.log")).unwrap_or_default()
+}
+
+#[test]
+fn page_host_prints_the_steps_for_each_scope_and_changes_nothing() {
+    let h = Home::new();
+    fake_tailscale(&h, "{}");
+    page_dir(
+        &h,
+        "alpha",
+        &json!({"scope": "alpha", "port": 8780, "url": "https://box.tail0.ts.net:18780"}),
+    );
+    page_dir(
+        &h,
+        "beta",
+        &json!({"scope": "beta", "port": 8781, "origins": ["https://box.tail0.ts.net:18781"]}),
+    );
+    let o = h.podio(&["page", "host"]);
+    assert!(!o.status.success(), "without --print it refuses");
+    assert!(stderr(&o).contains("--print"), "{}", stderr(&o));
+
+    let o = h.podio(&["page", "host", "--print"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let text = String::from_utf8(o.stdout).unwrap();
+    for want in [
+        "svc:podio, reached as podio.tail0.ts.net",
+        "  Endpoints:   tcp:18780,tcp:18781\n",
+        "tag:box",
+        "tailscale serve --service=svc:podio --https=18780 http://127.0.0.1:8780\n",
+        "tailscale serve --service=svc:podio --https=18781 http://127.0.0.1:8781\n",
+        "podio status init alpha --origin https://podio.tail0.ts.net:18780 --origin https://box.tail0.ts.net:18780\n",
+        "podio status init beta --origin https://podio.tail0.ts.net:18781 --origin https://box.tail0.ts.net:18781\n",
+        "podio page passkeys --enroll-code --origin https://podio.tail0.ts.net:18780\n",
+        "tailscale serve clear svc:podio\n",
+    ] {
+        assert!(text.contains(want), "missing {want:?} in:\n{text}");
+    }
+    let calls = ts_log(&h);
+    assert!(
+        calls
+            .lines()
+            .all(|l| ["version", "status --json"].contains(&l)),
+        "only read-only tailscale calls: {calls}"
+    );
+
+    let o = h.podio(&[
+        "page",
+        "host",
+        "--print",
+        "beta",
+        "--service",
+        "podio-box",
+        "--tailnet",
+        "other.ts.net",
+    ]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let text = String::from_utf8(o.stdout).unwrap();
+    assert!(
+        text.contains("podio status init beta --origin https://podio-box.other.ts.net:18781"),
+        "{text}"
+    );
+    assert!(!text.contains("alpha"), "{text}");
+    let o = h.podio(&["page", "host", "--print", "gamma"]);
+    assert!(
+        stderr(&o).contains("no status page for gamma"),
+        "{}",
+        stderr(&o)
+    );
+}
+
+#[test]
+fn doctor_notes_a_page_whose_host_name_serves_other_ports() {
+    let h = Home::new();
+    fake_tailscale(
+        &h,
+        r#"{"TCP": {"443": {"HTTPS": true}, "18780": {"HTTPS": true}, "18790": {"HTTPS": true}},
+            "Web": {"box.tail0.ts.net:443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:3773"}}},
+                    "box.tail0.ts.net:18780": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:8780"}}},
+                    "box.tail0.ts.net:18790": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:8790"}}}},
+            "Services": {"svc:podio": {"TCP": {"18781": {"HTTPS": true}},
+                    "Web": {"podio.tail0.ts.net:18781": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:8781"}}}}}}}"#,
+    );
+    page_dir(
+        &h,
+        "alpha",
+        &json!({"scope": "alpha", "port": 8780, "url": "https://box.tail0.ts.net:18780"}),
+    );
+    page_dir(
+        &h,
+        "beta",
+        &json!({"scope": "beta", "port": 8781, "origins": ["https://podio.tail0.ts.net:18781"]}),
+    );
+    let v = json_of(&h.podio(&["doctor"]));
+    let notes: Vec<&str> = v["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let shared: Vec<&&str> = notes
+        .iter()
+        .filter(|n| n.contains("shares its host name"))
+        .collect();
+    assert_eq!(shared.len(), 1, "{notes:?}");
+    assert!(
+        shared[0]
+            .starts_with("status page alpha shares its host name: https://box.tail0.ts.net:18780"),
+        "{}",
+        shared[0]
+    );
+    assert!(
+        shared[0].contains(":443 → http://127.0.0.1:3773"),
+        "{}",
+        shared[0]
+    );
+    assert!(
+        shared[0].contains(":18790 → http://127.0.0.1:8790"),
+        "{}",
+        shared[0]
+    );
+    assert!(
+        !shared[0].contains(":18780 →"),
+        "the page itself doesn't count: {}",
+        shared[0]
+    );
+    assert!(
+        shared[0].contains("podio page host --print alpha"),
+        "{}",
+        shared[0]
+    );
+    let calls = ts_log(&h);
+    assert!(calls.contains("serve status --json"), "{calls}");
+    assert!(
+        calls
+            .lines()
+            .all(|l| ["version", "status --json", "serve status --json"].contains(&l)),
+        "{calls}"
+    );
+
+    h.write("ts/serve.json", "not json");
+    let v = json_of(&h.podio(&["doctor"]));
+    assert!(
+        v["notes"]
+            .to_string()
+            .contains("can't read `tailscale serve status --json`"),
+        "{}",
+        v["notes"]
+    );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn status_init_with_origins_passes_them_to_serve_and_keeps_them() {
+    let h = Home::new();
+    h.script("systemctl", "echo \"$*\" >> \"$HOME/systemctl.log\"");
+    h.script(
+        "devbox-serve",
+        "echo \"$*\" >> \"$HOME/ds.log\"; echo \"Serving on https://box.ts.net:1$1\"",
+    );
+    h.write(".config/podio/kit/status-page/index.html", "<html></html>");
+    let unit_path =
+        h.0.join(".config/systemd/user/orchestration-status-demo.service");
+    let o = h.podio(&[
+        "status",
+        "init",
+        "demo",
+        "--port",
+        "8782",
+        "--origin",
+        "https://podio.tail0.ts.net:18782/x",
+    ]);
+    assert!(!o.status.success(), "an origin with a path is refused");
+    let o = h.podio(&[
+        "status",
+        "init",
+        "demo",
+        "--port",
+        "8782",
+        "--origin",
+        "https://podio.tail0.ts.net:18782",
+        "--origin",
+        "https://box.tail0.ts.net:18782",
+    ]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let v = json_of(&o);
+    assert_eq!(v["url"], "https://podio.tail0.ts.net:18782");
+    assert_eq!(
+        v["origins"],
+        json!([
+            "https://podio.tail0.ts.net:18782",
+            "https://box.tail0.ts.net:18782"
+        ])
+    );
+    let unit = fs::read_to_string(&unit_path).unwrap();
+    assert!(
+        unit.contains(" serve demo --port 8782 --origin https://podio.tail0.ts.net:18782 --origin https://box.tail0.ts.net:18782\n"),
+        "{unit}"
+    );
+    assert!(
+        !h.0.join("ds.log").exists(),
+        "with origins, init leaves exposing to the person"
+    );
+
+    let o = h.podio(&["status", "init", "demo"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let unit = fs::read_to_string(&unit_path).unwrap();
+    assert!(
+        unit.contains("--origin https://box.tail0.ts.net:18782\n"),
+        "re-init keeps the origins: {unit}"
+    );
+
+    let o = h.podio(&[
+        "status",
+        "init",
+        "demo",
+        "--origin",
+        "https://podio.tail0.ts.net:18782",
+    ]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let unit = fs::read_to_string(&unit_path).unwrap();
+    assert!(
+        unit.contains(" --port 8782 --origin https://podio.tail0.ts.net:18782\n"),
+        "{unit}"
+    );
+}

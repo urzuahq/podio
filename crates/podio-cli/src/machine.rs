@@ -13,6 +13,7 @@ mod doctor;
 pub(crate) mod exec;
 pub(crate) mod hosts;
 mod launch;
+pub(crate) mod pagehost;
 pub(crate) mod security;
 pub(crate) mod status;
 
@@ -55,7 +56,7 @@ pub(crate) enum Cmd {
     Doctor,
     /// Security settings: `security show`, `security set <key> <value> [--scope S]`.
     Security(security::Args),
-    /// A scope's status page: init <scope> [--port N] | write <scope> [FILE|-] | check [FILE|-] | url <scope> | off <scope> [--purge].
+    /// A scope's status page: init <scope> [--port N] [--origin URL]... | write <scope> [FILE|-] | check [FILE|-] | url <scope> | off <scope> [--purge].
     Status(status::Args),
     /// Start a T3 thread with a tier's filled prompt.
     Launch(launch::Args),
