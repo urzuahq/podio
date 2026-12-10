@@ -251,7 +251,29 @@ fn dispatch(tm: &TaskMarket, request: &Value, limit: Duration) -> Reply {
     if let Some(e) = &tm.evaluator {
         args.extend(["--evaluator", e]);
     }
-    let data = cli(tm, &args, key, limit)?;
+    let floor = &request["review"]["track_record"];
+    let jobs = floor["minCompletedJobs"].as_u64().map(|n| n.to_string());
+    let rating = floor["minRating"].as_f64().map(|r| r.to_string());
+    if let Some(n) = &jobs {
+        args.extend(["--min-completed-jobs", n]);
+    }
+    if let Some(r) = &rating {
+        args.extend(["--min-rating", r]);
+    }
+    let data = cli(tm, &args, key, limit).map_err(|mut r| {
+        if ["'--min-completed-jobs'", "'--min-rating'"]
+            .iter()
+            .any(|f| r.message.contains(&format!("unknown option {f}")))
+        {
+            r.message = format!(
+                "this Task Market CLI can't set the worker's track-record floor \
+                 (--min-completed-jobs, --min-rating), so nothing was posted; update the CLI, \
+                 or unset the strategy's trust.worker_floor ({})",
+                r.message
+            );
+        }
+        r
+    })?;
     let handle = data["taskId"]
         .as_str()
         .ok_or_else(|| Refusal {
@@ -376,22 +398,25 @@ fn review_of(task: &Value, won: Option<&str>) -> Value {
     }
 }
 
-/// The reviewer's record from `agents get`: completed tasks, and its 0-100 mean rating as stars
-/// out of 5, null while unrated.
+/// The reviewer's record as Task Market counts it for track-record floors: `agents get`'s
+/// `trackRecord`, rating out of 5 and null while too few requesters rated it. Null when the
+/// market reports no `trackRecord`, so the floor isn't shown to be met.
 fn trust_of(tm: &TaskMarket, reviewer: &str, limit: Duration) -> Reply {
     let stats = cli(tm, &["agents", "get", reviewer], None, limit)?;
-    let rated = stats["ratedTasks"].as_u64().unwrap_or(0);
-    let rating = stats["averageRating"]
+    let record = &stats["trackRecord"];
+    let Some(completed_jobs) = record["completedJobs"].as_u64() else {
+        return Ok(Value::Null);
+    };
+    let rating = record["rating"]
         .as_f64()
-        .filter(|_| rated > 0)
-        .map(|mean| (mean / 20.0).clamp(0.0, crate::settings::RATING_MAX));
+        .filter(|r| (0.0..=crate::settings::RATING_MAX).contains(r));
     Ok(json!({
-        "completed_jobs": stats["completedTasks"].as_u64().unwrap_or(0),
+        "completed_jobs": completed_jobs,
         "rating": rating,
-        "source": "taskmarket agents get",
+        "source": "taskmarket agents get trackRecord",
         "market": {
+            "trackRecord": record,
             "completedTasks": stats["completedTasks"],
-            "ratedTasks": stats["ratedTasks"],
             "averageRating": stats["averageRating"],
         },
     }))
@@ -590,7 +615,8 @@ case "$4" in
   accept) echo '{{"ok":true,"data":{{"accepted":true,"submissionId":"s1"}}}}' ;;
   cancel) echo '{{"ok":true,"data":{{"cancelled":true,"txHash":"0xc4"}}}}' ;;
   create) echo '{{"ok":true,"data":{{"taskId":"0x7a","termsPreset":"standard"}}}}' ;;
-  get) [ -e '{dir}/evaluator' ] && {{ echo '{{"ok":true,"data":{{"status":"review","submissionCount":1,"evaluator":"0x00000000000000000000000000000000000000e1"}}}}'; exit 0; }}
+  get) [ "$3" = agents ] && {{ cat '{dir}/agent' 2>/dev/null || echo '{{"ok":true,"data":{{"completedTasks":50}}}}'; exit 0; }}
+       [ -e '{dir}/evaluator' ] && {{ echo '{{"ok":true,"data":{{"status":"review","submissionCount":1,"evaluator":"0x00000000000000000000000000000000000000e1"}}}}'; exit 0; }}
        echo '{{"ok":true,"data":{{"status":"completed","submissionCount":1,"awards":[{{"isPrimary":true,"workerAddress":"0xab","grossAmount":"1500000","workerPayment":"1425000","platformFee":"75000","settlementTxHash":"0x5e","submissionId":"s1"}}]}}}}' ;;
 esac
 "#,
@@ -681,6 +707,67 @@ esac
                 .count(),
             1,
             "{log}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dispatch_sends_the_worker_floor_as_the_tasks_track_record() {
+        let (t, dir) = fake_cli("floor");
+        let limit = Duration::from_secs(5);
+        let task = task(json!({"reward": {"amount": "1", "currency": "USDC"}}));
+        dispatch(
+            &t,
+            &json!({"task": task, "review": {"track_record": null}}),
+            limit,
+        )
+        .unwrap();
+        let floor = json!({"minCompletedJobs": 10, "minRating": 4.3});
+        dispatch(
+            &t,
+            &json!({"task": task, "review": {"track_record": floor}}),
+            limit,
+        )
+        .unwrap();
+        let log = std::fs::read_to_string(dir.join("log")).unwrap();
+        let tail = "baseBranch=main";
+        assert_eq!(log.matches(" create ").count(), 2, "{log}");
+        assert_eq!(log.matches(&format!("{tail} key=")).count(), 1, "{log}");
+        assert_eq!(
+            log.matches(&format!(
+                "{tail} --min-completed-jobs 10 --min-rating 4.3 key="
+            ))
+            .count(),
+            1,
+            "{log}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_reviewer_record_is_the_markets_counted_track_record() {
+        let (t, dir) = fake_cli("trust");
+        let limit = Duration::from_secs(5);
+        assert_eq!(
+            trust_of(&t, "0xab", limit).unwrap(),
+            Value::Null,
+            "no trackRecord, no record"
+        );
+        std::fs::write(
+            dir.join("agent"),
+            r#"{"ok":true,"data":{"completedTasks":50,"averageRating":100,"trackRecord":{"completedJobs":6,"rating":3.4,"ratingRequesters":3,"rules":{}}}}"#,
+        )
+        .unwrap();
+        let r = trust_of(&t, "0xab", limit).unwrap();
+        assert_eq!(
+            (&r["completed_jobs"], &r["rating"], &r["source"]),
+            (
+                &json!(6),
+                &json!(3.4),
+                &json!("taskmarket agents get trackRecord")
+            )
         );
         let _ = std::fs::remove_dir_all(dir);
     }

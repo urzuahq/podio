@@ -52,11 +52,15 @@ Every number the engine uses is a key with a default. A key is read from **repo 
 | `strategies.<name>.trust.rule` | `enum` | `unset` | `scope` | the trust rule a kind command strategy settles by |
 | `strategies.<name>.trust.floor.min_completed_jobs` | `integer` | `5` | `scope` | the fewest completed jobs a reviewer needs for review-rule work to count |
 | `strategies.<name>.trust.floor.min_rating` | `rating` | `3` | `scope` | the lowest rating, out of 5, a reviewer needs for review-rule work to count |
+| `strategies.<name>.trust.worker_floor.min_completed_jobs` | `integer` | `unset` | `scope` | the fewest completed jobs, as Task Market counts them, a worker needs to take a task; unset sets none |
+| `strategies.<name>.trust.worker_floor.min_rating` | `rating` | `unset` | `scope` | the lowest rating, out of 5, a worker needs to take a task; unset sets none |
 | `strategies.<name>.trust.classes.<class>.reviewer` | `enum` | `any` | `scope` | who may review a task of this class: any reviewer above the floor, a named one, or a panel |
 | `strategies.<name>.trust.classes.<class>.reviewers` | `list` | `unset` | `scope` | the reviewers a named or panel class allows, as the provider names them |
 | `strategies.<name>.trust.classes.<class>.quorum` | `integer` | `unset` | `scope` | how many of a panel class's reviewers must agree; unset is all of them |
 | `strategies.<name>.trust.classes.<class>.floor.min_completed_jobs` | `integer` | `unset` | `scope` | this class's completed-jobs floor; unset uses the strategy's |
 | `strategies.<name>.trust.classes.<class>.floor.min_rating` | `rating` | `unset` | `scope` | this class's rating floor, out of 5; unset uses the strategy's |
+| `strategies.<name>.trust.classes.<class>.worker_floor.min_completed_jobs` | `integer` | `unset` | `scope` | this class's worker completed-jobs floor; unset uses the strategy's |
+| `strategies.<name>.trust.classes.<class>.worker_floor.min_rating` | `rating` | `unset` | `scope` | this class's worker rating floor, out of 5; unset uses the strategy's |
 | `strategies.<name>.network` | `text` | `base-sepolia` | `scope` | the Task Market network the taskmarket provider posts to |
 | `strategies.<name>.cli` | `list` | `["taskmarket"]` | `scope` | the Task Market CLI and any leading arguments, e.g. node,/path/to/dist/index.js |
 | `strategies.<name>.duration` | `duration` | `72h` | `scope` | how long a posted task stays open when the task names no deadline |

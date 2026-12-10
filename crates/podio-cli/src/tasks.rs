@@ -247,13 +247,28 @@ fn blocks(row: &Value, attempt: u64) -> Option<String> {
     })
 }
 
+/// What a track-record refusal means, said plainly.
+fn track_record_said(code: &str) -> &'static str {
+    if code == adapter::TRACK_RECORD_UNAVAILABLE {
+        "Task Market couldn't count the track record the floor needs, and refuses rather than \
+         guess; nothing was posted or paid, so retry later"
+    } else {
+        "Task Market refused a track record under the task's floor (trackRecord or \
+         requireTrackRecord); nothing was posted or paid"
+    }
+}
+
 fn said(what: &str, refusal: &Refusal, extra: Value) -> Failure {
     let mut o = Map::new();
     o.insert("ok".into(), json!(false));
-    o.insert(
-        "error".into(),
-        json!(format!("{what}: {}", refusal.message)),
-    );
+    let error = match refusal.track_record() {
+        Some(code) => {
+            o.insert("reason".into(), json!(code));
+            format!("{what}: {}: {}", track_record_said(code), refusal.message)
+        }
+        None => format!("{what}: {}", refusal.message),
+    };
+    o.insert("error".into(), json!(error));
     if !refusal.detail.is_null() {
         o.insert("detail".into(), refusal.detail.clone());
     }
@@ -262,6 +277,20 @@ fn said(what: &str, refusal: &Refusal, extra: Value) -> Failure {
     }
     out(&Value::Object(o));
     Failure::Said
+}
+
+/// Logs a `task.refused` event for task `id`; a failure to log is said, not fatal.
+fn log_refused(ctx: &Ctx, id: &str, payload: &Value) {
+    let logged = crate::records::actor(ctx)
+        .map_err(|e| Failure::from(e).text())
+        .and_then(|actor| {
+            ctx.open()?
+                .append_event(&actor, "task.refused", Some(id), payload)
+                .map_err(|e| e.to_string())
+        });
+    if let Err(e) = logged {
+        eprintln!("podio: the refusal wasn't logged: {e}");
+    }
 }
 
 fn meta(ctx: &Ctx) -> Result<Map<String, Value>, String> {
@@ -321,7 +350,7 @@ fn dispatch(
     let content_id = task.id().map_err(|e| e.to_string())?;
     let key = idempotency_key(&scope, &strategy.name, &content_id);
     let policy = if strategy.trust == "review" {
-        review::policy_for(&strategy, &task.class).to_value()
+        review::policy_for(&strategy, &task.class).dispatched()
     } else {
         Value::Null
     };
@@ -335,6 +364,18 @@ fn dispatch(
     }
     let reply =
         adapter::call(provider, Verb::Dispatch, &request, strategy.timeout).map_err(|r| {
+            if let Some(code) = r.track_record() {
+                log_refused(
+                    ctx,
+                    &task.id,
+                    &json!({
+                        "reason": code, "verb": "dispatch", "attempt": task.attempt,
+                        "strategy": strategy.name, "error": r.message, "detail": r.detail,
+                        "track_record": request["review"]["track_record"],
+                        "require_track_record": request["review"]["require_track_record"],
+                    }),
+                );
+            }
             said(
                 "dispatch refused",
                 &r,

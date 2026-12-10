@@ -442,6 +442,30 @@
       "additionalProperties": false
     },
 
+    "workerFloor": {
+      "type": "object",
+      "required": ["min_completed_jobs", "min_rating"],
+      "properties": {
+        "min_completed_jobs": {"type": ["integer", "null"], "minimum": 1},
+        "min_rating": {"type": ["number", "null"], "minimum": 0, "maximum": 5}
+      },
+      "additionalProperties": false
+    },
+
+    "marketTrackRecord": {
+      "anyOf": [
+        {"type": "null"},
+        {
+          "type": "object",
+          "properties": {
+            "minCompletedJobs": {"type": "integer", "minimum": 1},
+            "minRating": {"type": "number", "minimum": 1, "maximum": 5}
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+
     "task": {
       "type": "object",
       "required": ["id", "attempt", "executor", "state", "domain", "dispatched_at"],
@@ -483,7 +507,10 @@
                 "reviewer": {"enum": ["any", "named", "panel"]},
                 "reviewers": {"type": "array", "items": {"type": "string", "minLength": 1}},
                 "quorum": {"type": ["integer", "null"], "minimum": 1},
-                "floor": {"$ref": "#/$defs/reviewFloor"}
+                "floor": {"$ref": "#/$defs/reviewFloor"},
+                "worker_floor": {"$ref": "#/$defs/workerFloor"},
+                "track_record": {"$ref": "#/$defs/marketTrackRecord"},
+                "require_track_record": {"$ref": "#/$defs/marketTrackRecord"}
               },
               "additionalProperties": false
             }
