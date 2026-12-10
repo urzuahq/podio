@@ -168,9 +168,10 @@ pub(super) fn run(ctx: &Ctx, file: &str, outside: bool) -> R<u8> {
             let mut due = Vec::new();
             let class = pr_class(&store, Some(&pr.url))?;
             let agent = s["agent"]["id"].clone();
+            let stale = super::head_problem(&pr, "settle")?;
             for rid in s["receipts"].as_array().cloned().unwrap_or_default() {
                 let rid = py_str(Some(&rid));
-                let (errs, mut rec) = verify(&store, &scope, &actor, &rid, &pr)?;
+                let (errs, mut rec) = verify(&store, &scope, &actor, &rid, &pr, stale.as_deref())?;
                 if !errs.is_empty() {
                     bad.insert(rid, json!(errs));
                     continue;
