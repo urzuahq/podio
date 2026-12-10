@@ -115,7 +115,7 @@ mod zone {
         tm.mday = d as c_int;
         tm.mon = (m - 1) as c_int;
         tm.year = (y - 1900) as c_int;
-        // SAFETY: tzset takes no arguments and only reads the TZ environment variable.
+        // SAFETY: tzset takes no arguments; it reads TZ and sets libc's zone globals, and podio never writes the environment.
         unsafe { tzset() };
         // SAFETY: `tm` is a fully initialised `struct tm` of the platform's layout.
         let t = unsafe { mktime(&mut tm) };
@@ -129,7 +129,7 @@ mod zone {
     /// Seconds east of UTC in the local zone at instant `t`.
     pub(super) fn offset_at(t: i64) -> i64 {
         let mut tm = blank();
-        // SAFETY: tzset takes no arguments and only reads the TZ environment variable.
+        // SAFETY: tzset takes no arguments; it reads TZ and sets libc's zone globals, and podio never writes the environment.
         unsafe { tzset() };
         // SAFETY: both pointers refer to live values of the right types.
         unsafe { localtime_r(&t, &mut tm) };
