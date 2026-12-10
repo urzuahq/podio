@@ -238,13 +238,36 @@ The store's format and path don't change at cutover: both engines read and write
 1. On every machine: `cp -p ~/.local/bin/podio.pinned ~/.local/bin/podio`. This restores the old
    pin, `PODIO_FALLBACK` and `PODIO_LEGACY_REPO_CONFIG=.orch/config.yml`.
 2. Put the old engine's entry point back on PATH, if step 5 of the cutover removed it, and revert
-   hook commands that step 4 changed. Restart relay user services.
+   hook commands that step 4 changed. Restart relay user services. On urzuahq's machines that is:
+   - **Hooks** (devbox and devbox2): `cp -p ~/.claude/settings.json.orch-hooks.bak ~/.claude/settings.json`
+     and the same for `~/.claude-daydreams/settings.json`. The backups differ from the live files only
+     in the two hook commands (`podio guard-hook` / `podio prompt-hook` back to `orch ...`).
+   - **Relay** (devbox, which relays for devbox2):
+     `systemctl --user disable --now podio-relay-urzuahq-devbox2 podio-relay-taskmarket-devbox2`, then
+     `systemctl --user enable --now orchestration-relay-devbox2`. The Rust relay carries one scope with an
+     explicit actor list per service (`podio relay install devbox2 --scope <s> --actor ...` writes
+     `podio-relay-<scope>-<host>`); the Python relay carried every scope in one service. Both drive the
+     same far spool, so never run them together.
 3. In each repo that moved its config: `git revert` the move PR, which brings `.orch/config.yml`
    back. Leave the store alone.
 4. Check: `podio thread list`, `podio todo list` and `podio waiting --line --json` answer from the
    old engine, and include the rows written after cutover.
 
 ## 4. Rollback test
+
+### Relay and hooks, on urzuahq's machines (2026-12-10)
+
+Run on devbox with devbox2 as the far host, after the cutover of the relay and hooks:
+
+- Relay: stopped both `podio-relay-*-devbox2` units, started `orchestration-relay-devbox2`; from devbox2,
+  `PODIO_SCOPE=urzuahq PODIO_ACTOR=domain/decision-agent-kit podio thread list` answered (exit 0) through
+  the Python relay. Stopped and disabled it, enabled both Rust units; the same command answered again, and
+  `PODIO_SCOPE=taskmarket PODIO_ACTOR=domain/roadmap podio todo list` answered through the taskmarket unit.
+- Hooks: restored `~/.claude/settings.json` from its `.orch-hooks.bak`; it held the two `orch` hook
+  commands and otherwise matched the live file byte for byte; restored the forward file.
+
+### Engine
+
 
 `scripts/cutover_rollback_test.sh` runs the whole sequence in a temp HOME with a temp store. It
 uses today's wrapper and binary, a release build of this branch, and stub `gh`, `t3` and `ssh`.

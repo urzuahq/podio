@@ -812,7 +812,11 @@ fn unit(
         .map(|w| systemd_quote(w))
         .collect::<Vec<_>>()
         .join(" ");
-    let name = format!("podio-relay-{}", systemd_escape(host));
+    let name = format!(
+        "podio-relay-{}-{}",
+        systemd_escape(&config.scope),
+        systemd_escape(host)
+    );
     let mut environment = String::new();
     for (var, v) in env {
         environment.push_str(&format!(
@@ -1756,7 +1760,7 @@ mod tests {
             ("PODIO_SPOOL", "/s/50%".to_string()),
         ];
         let (name, text) = unit("/bin/podio", "a.b", &cfg, "podio spool-serve", &env).unwrap();
-        assert_eq!(name, "podio-relay-a.b");
+        assert_eq!(name, "podio-relay-work-a.b");
         assert!(
             text.contains("Environment=\"PODIO_FALLBACK=/opt/eng ine\"\n"),
             "{text}"
