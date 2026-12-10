@@ -9,8 +9,9 @@
 //! Stdin is captured only when the invocation reads it (`reads_stdin`); otherwise the child
 //! inherits it untouched and the log has `"stdin": null`.
 //!
-//! SIGTERM, SIGINT and SIGHUP are passed on to the child, and a child killed by a signal kills
-//! this process with the same signal once the line is written. A log directory this process
+//! SIGTERM, SIGHUP and a SIGINT sent with kill are passed on to the child (a terminal's Ctrl-C
+//! already reaches it), and a child killed by a signal kills this process with the same signal
+//! once the line is written. A log directory this process
 //! creates is 0700; an existing one is left as it is. Anything that goes wrong while recording
 //! is ignored, and a child that can't be started runs in this process, unrecorded.
 
@@ -106,17 +107,19 @@ fn snapshot(seen: &Shared) -> Capture {
     )
 }
 
-/// The forms that read stdin: a `-` argument (`--opt=-` too), `spend --measured`, and
-/// `spool-serve`.
+/// The forms that read stdin: a `-` argument (`--opt=-` too), `spend --measured`,
+/// `spool-serve` and `guard-hook`.
 fn reads_stdin(args: &[OsString]) -> bool {
     let Some((_, rest)) = fallback::split_globals(args) else {
         return false;
     };
-    rest.first().and_then(|a| a.to_str()) == Some("spool-serve")
-        || rest
-            .iter()
-            .filter_map(|a| a.to_str())
-            .any(|a| a == "-" || a == "--measured" || (a.starts_with("--") && a.ends_with("=-")))
+    matches!(
+        rest.first().and_then(|a| a.to_str()),
+        Some("spool-serve" | "guard-hook")
+    ) || rest
+        .iter()
+        .filter_map(|a| a.to_str())
+        .any(|a| a == "-" || a == "--measured" || (a.starts_with("--") && a.ends_with("=-")))
 }
 
 /// Runs this invocation as a recorded child and returns its exit code, or None when recording
@@ -244,7 +247,13 @@ mod signals {
     static CHILD: AtomicI32 = AtomicI32::new(0);
     const FORWARDED: [libc::c_int; 3] = [libc::SIGTERM, libc::SIGINT, libc::SIGHUP];
 
-    extern "C" fn forward(sig: libc::c_int) {
+    extern "C" fn forward(sig: libc::c_int, info: *mut libc::siginfo_t, _: *mut libc::c_void) {
+        // SAFETY: the kernel passes a valid siginfo to an SA_SIGINFO handler.
+        let from_kernel = !info.is_null() && unsafe { (*info).si_code } == libc::SI_KERNEL;
+        // A terminal's Ctrl-C already reached the child, which shares this process group.
+        if sig == libc::SIGINT && from_kernel {
+            return;
+        }
         let pid = CHILD.load(Ordering::Relaxed);
         if pid > 0 {
             // SAFETY: kill is async-signal-safe, and pid is the child's, never 0 or -1.
@@ -255,8 +264,14 @@ mod signals {
     pub(super) fn forward_to(pid: u32) {
         CHILD.store(i32::try_from(pid).unwrap_or(0), Ordering::Relaxed);
         for sig in FORWARDED {
-            // SAFETY: the handler only reads an atomic and calls kill.
-            unsafe { libc::signal(sig, forward as libc::sighandler_t) };
+            // SAFETY: an all-zero sigaction is a valid value of the C struct.
+            let mut act: libc::sigaction = unsafe { std::mem::zeroed() };
+            act.sa_sigaction = forward as libc::sighandler_t;
+            act.sa_flags = libc::SA_SIGINFO | libc::SA_RESTART;
+            // SAFETY: act.sa_mask is a valid, owned sigset_t.
+            unsafe { libc::sigemptyset(&mut act.sa_mask) };
+            // SAFETY: the handler only reads siginfo and an atomic and calls kill.
+            unsafe { libc::sigaction(sig, &act, std::ptr::null_mut()) };
         }
     }
 
