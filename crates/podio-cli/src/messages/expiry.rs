@@ -8,6 +8,35 @@ use crate::scope::Ctx;
 
 const DEFAULT: &str = "24h";
 
+#[derive(clap::Args)]
+pub(crate) struct Args {
+    #[command(subcommand)]
+    cmd: Sub,
+}
+
+#[derive(clap::Subcommand)]
+enum Sub {
+    /// Set when an unanswered message expires (central only).
+    Config {
+        /// <n>m, <n>h, <n>d or never; default 24h.
+        #[arg(long)]
+        expire_after: String,
+    },
+    /// List sent messages, each marked expired or not.
+    List {
+        /// Only the expired ones, and unread inbox items past the window.
+        #[arg(long)]
+        expired: bool,
+    },
+}
+
+pub(super) fn run(ctx: &Ctx, who: &Actor, a: Args) -> Result<()> {
+    match a.cmd {
+        Sub::Config { expire_after } => set(ctx, who, &expire_after),
+        Sub::List { expired } => list(ctx, expired),
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) enum Window {
     Never,
@@ -26,10 +55,12 @@ impl Window {
             _ => return None,
         };
         let n = &s[..s.len() - 1];
-        let ok = !n.is_empty() && n.len() <= 6 && n.bytes().all(|b| b.is_ascii_digit());
+        let ok = (1..=6).contains(&n.len())
+            && !n.starts_with('0')
+            && n.bytes().all(|b| b.is_ascii_digit());
         n.parse::<u32>()
             .ok()
-            .filter(|n| ok && *n > 0)
+            .filter(|_| ok)
             .map(|n| Self::Secs(f64::from(n) * unit))
     }
 

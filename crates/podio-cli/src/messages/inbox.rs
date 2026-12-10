@@ -135,8 +135,10 @@ pub(super) fn run(ctx: &Ctx, who: &Actor, a: Args) -> Result<()> {
         tx(ctx, who, |st| {
             let shown = list(st)?;
             let at = podio_state::now();
+            let w = expiry::window(st)?;
+            let now = super::time::now();
             for m in st.list_mut(Collection::Inbox) {
-                if !truthy(m.get("read_at")) {
+                if !truthy(m.get("read_at")) && !w.expired(m.get("at"), now) {
                     if let Some(o) = m.as_object_mut() {
                         o.insert("read_at".into(), at.clone().into());
                     }

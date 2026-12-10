@@ -22,14 +22,12 @@ const QUIET_KINDS: [&str; 3] = ["fyi", "report", "ack"];
 
 #[derive(clap::Args)]
 pub(crate) struct Args {
-    #[command(subcommand)]
-    cmd: Option<Sub>,
     /// The roster thread to message.
-    to: Option<String>,
+    to: String,
     /// The text, or - for stdin.
-    message: Option<String>,
+    message: String,
     #[arg(long)]
-    kind: Option<String>,
+    kind: String,
     #[arg(long = "ref")]
     reference: Option<String>,
     #[expect(
@@ -47,33 +45,6 @@ pub(crate) struct Args {
     /// Wake central for an fyi, report or ack that can't wait.
     #[arg(long)]
     wake: bool,
-}
-
-struct Outgoing {
-    to: String,
-    message: String,
-    kind: String,
-    reference: Option<String>,
-    sender: Option<String>,
-    needs_reply: bool,
-    print_only: bool,
-    wake: bool,
-}
-
-#[derive(clap::Subcommand)]
-enum Sub {
-    /// Set when an unanswered message expires (central only).
-    Config {
-        /// <n>m, <n>h, <n>d or never; default 24h.
-        #[arg(long)]
-        expire_after: String,
-    },
-    /// List sent messages, each marked expired or not.
-    List {
-        /// Only the expired ones, and unread inbox items past the window.
-        #[arg(long)]
-        expired: bool,
-    },
 }
 
 #[derive(clap::Args)]
@@ -173,32 +144,6 @@ enum Decided {
 }
 
 pub(super) fn run(ctx: &Ctx, who: &Actor, a: Args) -> Result<ExitCode> {
-    match a.cmd {
-        Some(Sub::Config { expire_after }) => {
-            super::expiry::set(ctx, who, &expire_after)?;
-            return Ok(ExitCode::SUCCESS);
-        }
-        Some(Sub::List { expired }) => {
-            super::expiry::list(ctx, expired)?;
-            return Ok(ExitCode::SUCCESS);
-        }
-        None => {}
-    }
-    let (Some(to), Some(message), Some(kind)) = (a.to, a.message, a.kind) else {
-        return Err(
-            "send needs <TO> <MESSAGE> and --kind (or the config and list subcommands)".into(),
-        );
-    };
-    let a = Outgoing {
-        to,
-        message,
-        kind,
-        reference: a.reference,
-        sender: a.sender,
-        needs_reply: a.needs_reply,
-        print_only: a.print_only,
-        wake: a.wake,
-    };
     if !KINDS.contains(&a.kind.as_str()) {
         return Err(
             "kind: one of ('ask', 'report', 'request', 'decision-needed', 'fyi', 'ack', 'reply')"
@@ -226,6 +171,9 @@ pub(super) fn run(ctx: &Ctx, who: &Actor, a: Args) -> Result<ExitCode> {
         .clone()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| who.to_string());
+    if matches!(who, Actor::Domain(_)) && sender != who.to_string() {
+        return Err("a domain sends as itself: --from may only name you".into());
+    }
     let needs_reply = a.needs_reply || a.kind == "ask";
     let reference = a.reference.clone().map_or(Value::Null, Value::String);
     let decided = |st: &mut State| -> Result<Decided> {
@@ -292,7 +240,7 @@ pub(super) fn run(ctx: &Ctx, who: &Actor, a: Args) -> Result<ExitCode> {
         let text = format!("{header}\n\n{}\n", strip(&body));
         let id = st.next_id();
         let mut m = json!({"id": id, "to": a.to, "kind": a.kind, "ref": reference,
-                           "sent": podio_state::now(), "needs_reply": needs_reply,
+                           "sent": podio_state::now(), "needs_reply": needs_reply, "from": sender,
                            "summary": first_line(&body, 120)?, "text": text});
         let thread_id = truthy(to.get("thread_id"));
         if a.print_only || !thread_id {

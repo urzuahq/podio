@@ -204,20 +204,36 @@ fn domain(
                 r.before.is_none() && (r.coll != Collection::Spend || is(r.after, "domain"))
             }
             Collection::Messages => {
-                let allowed = |d: Option<&Value>| {
-                    d.and_then(|d| d.get("kind")).and_then(Value::as_str) == Some("ask")
-                        || d.and_then(|d| d.get("to"))
-                            .and_then(Value::as_str)
-                            .is_some_and(|to| {
-                                to == "central"
-                                    || before.list(Collection::Threads).iter().any(|t| {
-                                        t.get("name").and_then(Value::as_str) == Some(to)
-                                            && t.get("tier").and_then(Value::as_str)
-                                                == Some("central")
-                                    })
-                            })
+                let field = |d: Option<&Value>, k: &str| {
+                    d.and_then(|d| d.get(k))
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
                 };
-                r.after.is_some() && allowed(r.after) && (r.before.is_none() || allowed(r.before))
+                let ask = |d: Option<&Value>| field(d, "kind").as_deref() == Some("ask");
+                let me = actor.to_string();
+                let to_central = |d: Option<&Value>| {
+                    field(d, "to").is_some_and(|to| {
+                        to == "central"
+                            || before.list(Collection::Threads).iter().any(|t| {
+                                t.get("name").and_then(Value::as_str) == Some(to.as_str())
+                                    && t.get("tier").and_then(Value::as_str) == Some("central")
+                            })
+                    })
+                };
+                match (r.before, r.after) {
+                    (_, None) => false,
+                    (None, a) if ask(a) => field(a, "from").as_deref() == Some(me.as_str()),
+                    (b, a) if ask(a) => {
+                        ask(b)
+                            && field(b, "to") == field(a, "to")
+                            && field(b, "from") == field(a, "from")
+                            && (field(b, "to").as_deref() == Some(dom)
+                                || field(b, "from").as_deref() == Some(me.as_str()))
+                    }
+                    (b, a) => {
+                        to_central(a) && b.is_none_or(|b| !ask(Some(b)) && to_central(Some(b)))
+                    }
+                }
             }
             Collection::Usage | Collection::Tasks | Collection::Deploys => {
                 r.after.is_some()

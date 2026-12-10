@@ -312,11 +312,11 @@ fn a_message_past_the_window_drops_out_of_the_reads_and_is_listed_as_expired() {
         .is_empty());
     let waiting = json_of(&root.podio(&["waiting", "--line", "--json"]));
     assert_eq!(waiting["count"], 0, "messages never count toward waiting");
-    let listed = json_of(&root.podio(&["send", "list", "--expired"]));
+    let listed = json_of(&root.podio(&["messages", "list", "--expired"]));
     assert_eq!(listed["expire_after"], "24h");
     assert_eq!(ids(&listed["messages"]), [1, 2]);
     assert_eq!(ids(&listed["inbox"]), [4]);
-    let all = json_of(&root.podio(&["send", "list"]));
+    let all = json_of(&root.podio(&["messages", "list"]));
     assert_eq!(ids(&all["messages"]), [1, 2, 3]);
     assert_eq!(all["messages"][2]["expired"], false);
 }
@@ -334,13 +334,13 @@ fn a_reply_after_expiry_still_records() {
 fn never_keeps_every_message() {
     let root = Root::new();
     seed_stale(&root);
-    let o = root.podio(&["send", "config", "--expire-after", "never"]);
+    let o = root.podio(&["messages", "config", "--expire-after", "never"]);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert_eq!(ids(&json_of(&root.podio(&["owed"]))), [1, 3]);
     assert_eq!(ids(&json_of(&root.podio(&["undelivered"]))), [2]);
     assert!(stdout(&root.podio(&["inbox", "--peek"])).contains("#4"));
     assert_eq!(
-        ids(&json_of(&root.podio(&["send", "list", "--expired"]))["messages"]),
+        ids(&json_of(&root.podio(&["messages", "list", "--expired"]))["messages"]),
         Vec::<i64>::new()
     );
 }
@@ -350,7 +350,7 @@ fn a_longer_window_keeps_what_a_shorter_one_drops() {
     let root = Root::new();
     seed_stale(&root);
     assert!(root
-        .podio(&["send", "config", "--expire-after", "30d"])
+        .podio(&["messages", "config", "--expire-after", "30d"])
         .status
         .success());
     root.store()
@@ -365,18 +365,18 @@ fn a_longer_window_keeps_what_a_shorter_one_drops() {
 #[test]
 fn the_setter_validates_and_is_central_only() {
     let root = Root::new();
-    for bad in ["0h", "24", "h", "1w", "", "forever"] {
-        let o = root.podio(&["send", "config", "--expire-after", bad]);
+    for bad in ["0h", "24", "h", "1w", "01h", "1000000h", "", "forever"] {
+        let o = root.podio(&["messages", "config", "--expire-after", bad]);
         assert_eq!(o.status.code(), Some(1), "{bad:?}");
         assert!(
             String::from_utf8_lossy(&o.stderr).contains("--expire-after"),
             "{bad:?}"
         );
     }
-    let o = root.podio(&["send", "config", "--expire-after", "90m"]);
+    let o = root.podio(&["messages", "config", "--expire-after", "90m"]);
     assert_eq!(stdout(&o), "{\"messages\": {\"expire_after\": \"90m\"}}\n");
     let o = Command::new(env!("CARGO_BIN_EXE_podio"))
-        .args(["send", "config", "--expire-after", "never"])
+        .args(["messages", "config", "--expire-after", "never"])
         .env("PODIO_STATE_ROOT", &root.0)
         .env_remove("PODIO_STATE_FILE")
         .env_remove("PODIO_FALLBACK")
@@ -431,6 +431,46 @@ fn a_domain_asks_another_domain_as_central_does() {
     assert_eq!(m["kind"], "ask");
     assert_eq!(m["needs_reply"], true);
     assert!(as_domain(&["replied", "1"]).status.success());
+    let o = as_domain(&["send", "api", "x", "--kind", "ask", "--from", "central"]);
+    assert_eq!(o.status.code(), Some(1), "a domain cannot pose as central");
+    assert_eq!(
+        root.store().list(Collection::Messages).unwrap()[0]["from"],
+        "domain/web"
+    );
+    let as_other = |actor: &str, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_podio"))
+            .args(args)
+            .env("PODIO_STATE_ROOT", &root.0)
+            .env_remove("PODIO_STATE_FILE")
+            .env_remove("PODIO_FALLBACK")
+            .env("PODIO_SCOPE", "demo")
+            .env("PODIO_ACTOR", actor)
+            .output()
+            .unwrap()
+    };
+    assert!(
+        !as_other("domain/other", &["replied", "2"]).status.success(),
+        "a third domain cannot answer central's ask to api"
+    );
+    assert!(!as_domain(&["delivered", "2"]).status.success());
+    let mut s = root.store();
+    let web = Actor::Domain("web".into());
+    let added = s.edit(&web, |st| {
+        st.list_mut(Collection::Messages).push(json!({"id": 9, "to": "boss", "kind": "fyi", "sent": podio_state::now(), "needs_reply": false, "summary": "s"}));
+        Ok(())
+    });
+    assert!(added.is_ok(), "a domain still messages central");
+    let rewrite = s.edit(&web, |st| {
+        st.list_mut(Collection::Messages)[2]["kind"] = json!("ask");
+        Ok(())
+    });
+    assert!(rewrite.is_err(), "a central message cannot become an ask");
+    let forged = s.edit(&web, |st| {
+        st.list_mut(Collection::Messages).push(json!({"id": 10, "to": "api", "kind": "ask", "from": "central", "sent": podio_state::now(), "needs_reply": true, "summary": "s"}));
+        Ok(())
+    });
+    assert!(forged.is_err(), "an ask is created only as its sender");
+    assert!(as_other("domain/api", &["replied", "2"]).status.success());
     assert_eq!(ids(&json_of(&root.podio(&["owed"]))), Vec::<i64>::new());
 }
 
@@ -704,4 +744,36 @@ mod delivery {
         );
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     }
+}
+
+#[test]
+fn threads_named_config_and_list_can_be_messaged() {
+    let root = Root::new();
+    root.store()
+        .edit(&Actor::Central, |st| {
+            st.list_mut(Collection::Threads).extend([
+                json!({"name": "config", "tier": "domain", "state": "moving", "added": "2026-12-01T00:00:00+00:00"}),
+                json!({"name": "list", "tier": "domain", "state": "moving", "added": "2026-12-01T00:00:00+00:00"}),
+            ]);
+            Ok(())
+        })
+        .unwrap();
+    for name in ["config", "list"] {
+        let o = root.podio(&["send", name, "hi", "--kind", "ask"]);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    }
+    assert_eq!(root.podio(&["send", "config"]).status.code(), Some(2));
+}
+
+#[test]
+fn plain_inbox_leaves_expired_items_unread() {
+    let root = Root::new();
+    seed_stale(&root);
+    assert_eq!(
+        stdout(&root.podio(&["inbox"])),
+        "* #5 fyi domain/a -: new\n"
+    );
+    let items = root.store().list(Collection::Inbox).unwrap();
+    assert!(items[0].get("read_at").is_none(), "expired item untouched");
+    assert!(items[1]["read_at"].is_string());
 }
