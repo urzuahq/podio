@@ -61,6 +61,21 @@ impl Refusal {
     }
 }
 
+/// Task Market's refusal of a worker or reviewer under a task's track-record floor.
+pub(crate) const TRACK_RECORD_BELOW: &str = "track_record_below";
+/// Task Market's refusal when it can't count the record a floor needs; it fails closed.
+pub(crate) const TRACK_RECORD_UNAVAILABLE: &str = "track_record_unavailable";
+
+impl Refusal {
+    /// The track-record reason code the market or adapter gave, under `reason` or `code`.
+    pub(crate) fn track_record(&self) -> Option<&'static str> {
+        let given = |k: &str| self.detail.get(k).and_then(Value::as_str);
+        [TRACK_RECORD_BELOW, TRACK_RECORD_UNAVAILABLE]
+            .into_iter()
+            .find(|c| given("reason") == Some(c) || given("code") == Some(c))
+    }
+}
+
 pub(crate) type Reply = Result<Value, Refusal>;
 
 /// Runs one verb against a provider and checks the response has the verb's shape.

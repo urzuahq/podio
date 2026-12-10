@@ -192,7 +192,12 @@ fn attempts(rows: &[Value], events: &[Event]) -> Vec<Attempt> {
                 "task.remove" => done.extend(cur.take()),
                 "task.refused" => {
                     let reason = e.payload["reason"].as_str().unwrap_or("unspecified");
-                    if let Some(a) = cur.as_mut().or(done.last_mut()) {
+                    let of = |a: &Attempt| {
+                        e.payload
+                            .get("attempt")
+                            .is_none_or(|n| *n == a.doc["attempt"])
+                    };
+                    if let Some(a) = cur.as_mut().or(done.last_mut()).filter(|a| of(a)) {
                         a.refusals.push(reason.to_string());
                         a.touch(&e.ts);
                     }

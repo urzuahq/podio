@@ -316,7 +316,7 @@ Each says whether the running engine already has it. All are optional to a reade
 | `market` | object | The provider's last report: its `state`, when it was `checked`, and its own detail. | the engine, from `dispatch`, `status`, `collect` |
 | `candidates` | list of `{submission, worker, repo, pr, head, repo_matches, winner}` | Each submission's pinned pull request head. | the engine, from `collect` |
 | `class` | string | The task's risk class. | the engine, at dispatch |
-| `review_policy` | `{class, reviewer, reviewers, quorum, floor: {min_completed_jobs, min_rating}}` or null | Who may review the task and the floor they must meet, as dispatched; null for a `receipts` strategy ([task.md](task.md#trust-floors)). | the engine, at dispatch |
+| `review_policy` | `{class, reviewer, reviewers, quorum, floor: {min_completed_jobs, min_rating}, worker_floor?, track_record?, require_track_record?}` or null | Who may review the task, the floor they must meet and the worker's floor, as dispatched, with both floors in Task Market's shape; null for a `receipts` strategy ([task.md](task.md#trust-floors)). | the engine, at dispatch |
 | `review` | `{handle, reviewer, verdict, submission}` or null | The review the provider reported for the attempt `handle`: who, `approve`, `reject` or `partial`, and the submission it chose. | the engine, from `collect` |
 | `reviewer_trust` | `{reviewer, completed_jobs, rating, source, read_at}` or null | The reviewer's record when `collect` read it; `rating` out of 5, null while unrated. | the engine, from `collect` |
 | `settlement`, `reason_code` | `r_<hex>`; string or null | The last review settlement's record and its reason code. | the engine, from `settle` |

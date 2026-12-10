@@ -22,6 +22,51 @@ pub(crate) struct Floor {
     pub min_rating: f64,
 }
 
+/// The least track record a worker needs to take a task; an unset field sets none.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub(crate) struct WorkerFloor {
+    pub min_completed_jobs: Option<u64>,
+    pub min_rating: Option<f64>,
+}
+
+/// `rating` as Task Market takes a minimum: 1 to 5 with one decimal, rounded up so the market's
+/// floor is never under podio's; None for no floor.
+fn market_rating(rating: f64) -> Option<f64> {
+    if rating <= 0.0 {
+        return None;
+    }
+    let tenths = rating * 10.0;
+    let up = if (tenths - tenths.round()).abs() < 1e-9 {
+        tenths.round()
+    } else {
+        tenths.ceil()
+    };
+    Some((up / 10.0).clamp(1.0, RATING_MAX))
+}
+
+/// Task Market's `{minCompletedJobs, minRating}`, or None when neither is set.
+fn market_floor(jobs: Option<u64>, rating: Option<f64>) -> Option<Value> {
+    let mut o = Map::new();
+    if let Some(n) = jobs.filter(|&n| n > 0) {
+        o.insert("minCompletedJobs".into(), json!(n));
+    }
+    if let Some(r) = rating.and_then(market_rating) {
+        o.insert("minRating".into(), json!(r));
+    }
+    (!o.is_empty()).then_some(Value::Object(o))
+}
+
+impl WorkerFloor {
+    /// The task's `trackRecord` on Task Market.
+    pub(crate) fn track_record(self) -> Option<Value> {
+        market_floor(self.min_completed_jobs, self.min_rating)
+    }
+
+    pub(crate) fn to_value(self) -> Value {
+        json!({"min_completed_jobs": self.min_completed_jobs, "min_rating": self.min_rating})
+    }
+}
+
 /// A reviewer's record as the provider reported it.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ReviewerTrust {
@@ -74,12 +119,14 @@ pub(crate) struct ClassTrust {
     pub quorum: Option<u64>,
     pub min_completed_jobs: Option<u64>,
     pub min_rating: Option<f64>,
+    pub worker: WorkerFloor,
 }
 
-/// A strategy's `trust` settings: its floor and each configured class.
+/// A strategy's `trust` settings: its reviewer and worker floors and each configured class.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Trust {
     pub floor: Floor,
+    pub worker: WorkerFloor,
     pub classes: BTreeMap<String, ClassTrust>,
 }
 
@@ -90,12 +137,13 @@ impl Default for Trust {
                 min_completed_jobs: default_u64("trust.floor.min_completed_jobs"),
                 min_rating: default_f64("trust.floor.min_rating"),
             },
+            worker: WorkerFloor::default(),
             classes: BTreeMap::new(),
         }
     }
 }
 
-/// Who may review a task of one class, and the floor they must meet.
+/// Who may review a task of one class, the floor they must meet, and the worker's floor.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Policy {
     pub class: String,
@@ -103,6 +151,7 @@ pub(crate) struct Policy {
     pub reviewers: Vec<String>,
     pub quorum: Option<u64>,
     pub floor: Floor,
+    pub worker_floor: WorkerFloor,
 }
 
 fn default_u64(field: &str) -> u64 {
@@ -125,6 +174,7 @@ pub(crate) fn floor_for(strategy: &Strategy, class: &str) -> Floor {
 /// Who may review a `class` task under `strategy`: the class's settings over the strategy's.
 pub(crate) fn policy_for(strategy: &Strategy, class: &str) -> Policy {
     let base = strategy.floors.floor;
+    let worker = strategy.floors.worker;
     match strategy.floors.classes.get(class) {
         None => Policy {
             class: class.to_string(),
@@ -132,6 +182,7 @@ pub(crate) fn policy_for(strategy: &Strategy, class: &str) -> Policy {
             reviewers: Vec::new(),
             quorum: None,
             floor: base,
+            worker_floor: worker,
         },
         Some(c) => Policy {
             class: class.to_string(),
@@ -141,6 +192,10 @@ pub(crate) fn policy_for(strategy: &Strategy, class: &str) -> Policy {
             floor: Floor {
                 min_completed_jobs: c.min_completed_jobs.unwrap_or(base.min_completed_jobs),
                 min_rating: c.min_rating.unwrap_or(base.min_rating),
+            },
+            worker_floor: WorkerFloor {
+                min_completed_jobs: c.worker.min_completed_jobs.or(worker.min_completed_jobs),
+                min_rating: c.worker.min_rating.or(worker.min_rating),
             },
         },
     }
@@ -179,6 +234,11 @@ impl Floor {
 
     pub(crate) fn to_value(self) -> Value {
         json!({"min_completed_jobs": self.min_completed_jobs, "min_rating": self.min_rating})
+    }
+
+    /// The eligible reviewer's `requireTrackRecord` on Task Market.
+    pub(crate) fn track_record(self) -> Option<Value> {
+        market_floor(Some(self.min_completed_jobs), Some(self.min_rating))
     }
 }
 
@@ -257,6 +317,16 @@ impl Policy {
             "quorum": self.quorum, "floor": self.floor.to_value(),
         })
     }
+
+    /// What `dispatch` sends a `review` strategy: the policy, the worker's floor, and both
+    /// floors in Task Market's shape (`trackRecord`, `requireTrackRecord`), null when unset.
+    pub(crate) fn dispatched(&self) -> Value {
+        let mut v = self.to_value();
+        v["worker_floor"] = self.worker_floor.to_value();
+        v["track_record"] = self.worker_floor.track_record().unwrap_or(Value::Null);
+        v["require_track_record"] = self.floor.track_record().unwrap_or(Value::Null);
+        v
+    }
 }
 
 /// The strategy `name`'s `trust` settings, validated.
@@ -269,6 +339,10 @@ pub(super) fn trust(meta: &Map<String, Value>, name: &str) -> Result<Trust, Stri
         min_rating: read("trust.floor.min_rating")?
             .as_f64()
             .unwrap_or_else(|| default_f64("trust.floor.min_rating")),
+    };
+    let worker = WorkerFloor {
+        min_completed_jobs: read("trust.worker_floor.min_completed_jobs")?.as_u64(),
+        min_rating: read("trust.worker_floor.min_rating")?.as_f64(),
     };
     let configured = meta
         .get("strategies")
@@ -317,11 +391,16 @@ pub(super) fn trust(meta: &Map<String, Value>, name: &str) -> Result<Trust, Stri
                 quorum,
                 min_completed_jobs: at("floor.min_completed_jobs")?.as_u64(),
                 min_rating: at("floor.min_rating")?.as_f64(),
+                worker: WorkerFloor {
+                    min_completed_jobs: at("worker_floor.min_completed_jobs")?.as_u64(),
+                    min_rating: at("worker_floor.min_rating")?.as_f64(),
+                },
             },
         );
     }
     Ok(Trust {
         floor: base,
+        worker,
         classes,
     })
 }
@@ -634,6 +713,78 @@ mod tests {
             .message
             .contains("needs 2 of its panel"));
         assert_eq!(policy_for(&s, "standard").allows("anyone"), Ok(()));
+    }
+
+    #[test]
+    fn floors_map_onto_task_markets_track_record_never_looser() {
+        assert_eq!(market_rating(0.0), None);
+        assert_eq!(market_rating(0.5), Some(1.0), "the market's least is 1");
+        assert_eq!(market_rating(3.0), Some(3.0));
+        assert_eq!(market_rating(4.3), Some(4.3));
+        assert_eq!(market_rating(4.25), Some(4.3), "one decimal, rounded up");
+        assert_eq!(market_rating(4.21), Some(4.3));
+        assert_eq!(market_rating(5.0), Some(5.0));
+        assert_eq!(WorkerFloor::default().track_record(), None);
+        assert_eq!(
+            WorkerFloor {
+                min_completed_jobs: Some(3),
+                min_rating: None
+            }
+            .track_record(),
+            Some(json!({"minCompletedJobs": 3}))
+        );
+        let reviewer = |jobs, rating| {
+            Floor {
+                min_completed_jobs: jobs,
+                min_rating: rating,
+            }
+            .track_record()
+        };
+        assert_eq!(
+            reviewer(5, 3.0),
+            Some(json!({"minCompletedJobs": 5, "minRating": 3.0}))
+        );
+        assert_eq!(reviewer(0, 2.0), Some(json!({"minRating": 2.0})));
+        assert_eq!(reviewer(0, 0.0), None, "a zero floor sets nothing");
+    }
+
+    #[test]
+    fn a_class_worker_floor_overrides_the_strategys_field_by_field() {
+        let m = meta(json!({"strategies": {"outsourced": {"trust": {
+            "worker_floor": {"min_completed_jobs": 3, "min_rating": 4},
+            "classes": {"guarded": {"worker_floor": {"min_completed_jobs": 10}}}}}}}));
+        let s = strategy::resolve("outsourced", &m).unwrap();
+        let guarded = policy_for(&s, "guarded");
+        assert_eq!(
+            guarded.worker_floor,
+            WorkerFloor {
+                min_completed_jobs: Some(10),
+                min_rating: Some(4.0)
+            }
+        );
+        let sent = guarded.dispatched();
+        assert_eq!(
+            sent["track_record"],
+            json!({"minCompletedJobs": 10, "minRating": 4.0})
+        );
+        assert_eq!(
+            sent["require_track_record"],
+            json!({"minCompletedJobs": 5, "minRating": 3.0})
+        );
+        assert_eq!(
+            policy_for(&s, "standard").worker_floor.min_completed_jobs,
+            Some(3)
+        );
+        let none = strategy::resolve("outsourced", &Map::new()).unwrap();
+        assert_eq!(
+            policy_for(&none, "standard").dispatched()["track_record"],
+            Value::Null
+        );
+        let bad = meta(json!({"strategies": {"outsourced": {"trust": {
+            "worker_floor": {"min_completed_jobs": 0}}}}}));
+        assert!(strategy::resolve("outsourced", &bad)
+            .unwrap_err()
+            .contains("worker_floor.min_completed_jobs"));
     }
 
     #[test]

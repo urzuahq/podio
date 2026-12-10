@@ -507,6 +507,23 @@ pub(crate) static KEYS: &[Key] = &[
         "the lowest rating, out of 5, a reviewer needs for review-rule work to count",
     ),
     key(
+        "strategies.<name>.trust.worker_floor.min_completed_jobs",
+        Kind::Integer {
+            min: 1,
+            max: u32::MAX as u64,
+        },
+        "null",
+        Where::Scope,
+        "the fewest completed jobs, as Task Market counts them, a worker needs to take a task; unset sets none",
+    ),
+    key(
+        "strategies.<name>.trust.worker_floor.min_rating",
+        Kind::Rating,
+        "null",
+        Where::Scope,
+        "the lowest rating, out of 5, a worker needs to take a task; unset sets none",
+    ),
+    key(
         "strategies.<name>.trust.classes.<class>.reviewer",
         Kind::Enum(REVIEWERS),
         "\"any\"",
@@ -543,6 +560,23 @@ pub(crate) static KEYS: &[Key] = &[
         "null",
         Where::Scope,
         "this class's rating floor, out of 5; unset uses the strategy's",
+    ),
+    key(
+        "strategies.<name>.trust.classes.<class>.worker_floor.min_completed_jobs",
+        Kind::Integer {
+            min: 1,
+            max: u32::MAX as u64,
+        },
+        "null",
+        Where::Scope,
+        "this class's worker completed-jobs floor; unset uses the strategy's",
+    ),
+    key(
+        "strategies.<name>.trust.classes.<class>.worker_floor.min_rating",
+        Kind::Rating,
+        "null",
+        Where::Scope,
+        "this class's worker rating floor, out of 5; unset uses the strategy's",
     ),
     key(
         "strategies.<name>.network",

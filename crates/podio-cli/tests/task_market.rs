@@ -114,6 +114,18 @@ fn main() {
             "cancel_refunds_until_someone_is_paid",
             cancel_refunds_until_someone_is_paid,
         ),
+        (
+            "a_worker_floor_goes_to_the_market_as_its_track_record",
+            a_worker_floor_goes_to_the_market_as_its_track_record,
+        ),
+        (
+            "track_record_refusals_fail_closed_and_are_logged",
+            track_record_refusals_fail_closed_and_are_logged,
+        ),
+        (
+            "a_reviewer_without_a_counted_record_is_not_shown_to_meet_the_floor",
+            a_reviewer_without_a_counted_record_is_not_shown_to_meet_the_floor,
+        ),
     ];
     let filter: Vec<String> = std::env::args()
         .skip(1)
@@ -230,9 +242,12 @@ mod mock {
         }
     }
 
-    /// `task create`'s options in the real CLI (1.63.0), and those that take no value. None of
-    /// them puts requirements on a reviewer: `--min-completed-tasks` and `--min-avg-rating` gate
-    /// who enters a proven campaign.
+    /// The task's track-record floor, the API's `trackRecord`. A mock state without the file
+    /// `cli-1.64` takes them; with it, the mock is the CLI on npm today, which has no such options.
+    const TRACK_RECORD_FLAGS: &[&str] = &["--min-completed-jobs", "--min-rating"];
+
+    /// `task create`'s options in the real CLI (1.64.0), and those that take no value.
+    /// `--min-completed-tasks` and `--min-avg-rating` gate who enters a proven campaign.
     const CREATE_FLAGS: &[&str] = &[
         "--description",
         "--template",
@@ -308,10 +323,12 @@ mod mock {
         "--acknowledge-unavailable",
     ];
 
-    fn unknown_option(args: &[String]) -> Option<&str> {
+    fn unknown_option<'a>(dir: &Path, args: &'a [String]) -> Option<&'a str> {
+        let old = dir.join("cli-1.64").exists();
         let mut rest = args.iter().skip_while(|a| *a != "create").skip(1);
         while let Some(a) = rest.next() {
-            if !CREATE_FLAGS.contains(&a.as_str()) {
+            let floor = !old && TRACK_RECORD_FLAGS.contains(&a.as_str());
+            if !CREATE_FLAGS.contains(&a.as_str()) && !floor {
                 return Some(a);
             }
             if !BARE_FLAGS.contains(&a.as_str()) {
@@ -335,9 +352,55 @@ mod mock {
             })
     }
 
+    /// The API's `trackRecord` from the floor options, as it validates them: minCompletedJobs a
+    /// whole number from 1, minRating 1 to 5 with at most one decimal.
+    fn track_record(args: &[String]) -> Result<Value, String> {
+        let mut floor = serde_json::Map::new();
+        if let Some(n) = flag(args, "--min-completed-jobs") {
+            let n: u64 = n
+                .parse()
+                .ok()
+                .filter(|&n| n >= 1)
+                .ok_or("trackRecord.minCompletedJobs is a whole number from 1")?;
+            floor.insert("minCompletedJobs".into(), json!(n));
+        }
+        if let Some(r) = flag(args, "--min-rating") {
+            let ok = r.split_once('.').is_none_or(|(_, d)| d.len() == 1);
+            let r: f64 = r
+                .parse()
+                .ok()
+                .filter(|r| ok && (1.0..=5.0).contains(r))
+                .ok_or("trackRecord.minRating is 1 to 5 with at most one decimal")?;
+            floor.insert("minRating".into(), json!(r));
+        }
+        Ok(if floor.is_empty() {
+            Value::Null
+        } else {
+            Value::Object(floor)
+        })
+    }
+
+    /// The market's refusal envelope, as the CLI spreads the API's `reason` into it.
+    fn refuse(reason: &str, error: &str) -> i32 {
+        eprintln!(
+            "{}",
+            json!({"ok": false, "error": error, "status": 403, "reason": reason})
+        );
+        1
+    }
+
     fn create(dir: &Path, args: &[String], key: Option<&str>) -> i32 {
-        if let Some(bad) = unknown_option(args) {
+        if let Some(bad) = unknown_option(dir, args) {
             return fail(&format!("error: unknown option '{bad}'"));
+        }
+        let floor = match track_record(args) {
+            Ok(f) => f,
+            Err(e) => return fail(&e),
+        };
+        if let Ok(reason) = fs::read_to_string(dir.join("refuse_track_record")) {
+            if !floor.is_null() {
+                return refuse(reason.trim(), "The track record this task needs is refused");
+            }
         }
         let Some(description) = flag(args, "--description") else {
             return fail("--description is required");
@@ -379,6 +442,7 @@ mod mock {
                     "status": "open", "phase": "active", "mode": flag(args, "--mode").unwrap_or("bounty"),
                     "accept": flag(args, "--accept"),
                     "evaluator": flag(args, "--evaluator"), "verdictType": null,
+                    "trackRecord": floor,
                     "deliverable": {"artifacts": []},
                     "awards": [], "submissions": [],
                 }),
@@ -651,16 +715,29 @@ fn evaluate(market: &Path, task: &str, evaluator: &str, verdict: &str) {
     mock::save(market, &t);
 }
 
-/// A wallet's record as `agents get` reports it: completed tasks and a 0-100 mean rating.
-fn reviewer_record(market: &Path, who: &str, completed: u64, rated: u64, average: f64) {
+/// A wallet's record as `agents get` reports it: `trackRecord` as the market counts it for
+/// floors, rating out of 5 or null under three rating requesters. The raw totals beside it are
+/// higher, as farmed or self-paid jobs would make them, so a test shows which one podio read.
+fn reviewer_record(market: &Path, who: &str, completed: u64, rating: Option<f64>) {
+    agent_stats(
+        market,
+        who,
+        &json!({"address": who, "completedTasks": completed + 40, "ratedTasks": 30,
+                "totalStars": 3000, "averageRating": 100,
+                "trackRecord": {"completedJobs": completed, "rating": rating,
+                                "ratingRequesters": if rating.is_some() { 3 } else { 1 },
+                                "rules": {"minJobValueUsd": 1, "maxJobsPerRequester": 5,
+                                          "minRatingRequesters": 3, "allTime": true}}}),
+    );
+}
+
+fn agent_stats(market: &Path, who: &str, stats: &Value) {
     fs::create_dir_all(market.join("agents")).unwrap();
     fs::write(
         market
             .join("agents")
             .join(format!("{}.json", who.to_lowercase())),
-        json!({"address": who, "completedTasks": completed, "ratedTasks": rated,
-               "totalStars": (average * rated as f64) as u64, "averageRating": average})
-        .to_string(),
+        stats.to_string(),
     )
     .unwrap();
 }
@@ -1437,7 +1514,7 @@ fn domains(e: &Env) {
 fn a_review_above_the_floor_verifies() {
     let e = Env::new("review-ok");
     domains(&e);
-    reviewer_record(&e.market(), REVIEWER, 12, 4, 85.0);
+    reviewer_record(&e.market(), REVIEWER, 12, Some(4.25));
     let sub = reviewed(&e, "R-1", "standard", "APPROVE");
 
     let row = e.ok("central", &["task", "show", "R-1"]);
@@ -1445,8 +1522,11 @@ fn a_review_above_the_floor_verifies() {
     assert_eq!(
         row["review_policy"],
         json!({"class": "standard", "reviewer": "any", "reviewers": [], "quorum": null,
-               "floor": {"min_completed_jobs": 5, "min_rating": 3.0}}),
-        "the documented default floor: {row}"
+               "floor": {"min_completed_jobs": 5, "min_rating": 3.0},
+               "worker_floor": {"min_completed_jobs": null, "min_rating": null},
+               "track_record": null,
+               "require_track_record": {"minCompletedJobs": 5, "minRating": 3.0}}),
+        "the documented default floor, and no worker floor: {row}"
     );
     let create = &e.calls()[0];
     assert!(
@@ -1455,7 +1535,7 @@ fn a_review_above_the_floor_verifies() {
             .unwrap()
             .iter()
             .any(|a| a == "--evaluator"),
-        "Task Market takes no reviewer requirements, so none are sent: {create}"
+        "no evaluator is configured, and Task Market gates no evaluator by track record: {create}"
     );
 
     let c = e.ok("central", &["task", "collect", "R-1"]);
@@ -1468,10 +1548,10 @@ fn a_review_above_the_floor_verifies() {
     assert_eq!(c["reviewer_trust"]["completed_jobs"], 12, "{c}");
     assert_eq!(
         c["reviewer_trust"]["rating"], 4.25,
-        "85 of 100 is 4.25 of 5: {c}"
+        "the market's counted rating, not the raw mean: {c}"
     );
     assert_eq!(
-        c["reviewer_trust"]["source"], "taskmarket agents get",
+        c["reviewer_trust"]["source"], "taskmarket agents get trackRecord",
         "{c}"
     );
     assert_eq!(c["reviewer_trust"]["reviewer"], REVIEWER, "{c}");
@@ -1531,7 +1611,7 @@ fn a_review_above_the_floor_verifies() {
 fn a_reviewer_below_the_floor_is_refused_and_nothing_is_verified() {
     let e = Env::new("review-low");
     domains(&e);
-    reviewer_record(&e.market(), REVIEWER, 2, 2, 95.0);
+    reviewer_record(&e.market(), REVIEWER, 2, Some(4.75));
     let sub = reviewed(&e, "R-2", "standard", "APPROVE");
     let c = e.ok("central", &["task", "collect", "R-2"]);
     assert_eq!(c["floor"]["met"], false, "{c}");
@@ -1578,7 +1658,7 @@ fn a_reviewer_below_the_floor_is_refused_and_nothing_is_verified() {
         String::from_utf8_lossy(&o.stderr)
     );
 
-    reviewer_record(&e.market(), REVIEWER, 9, 0, 0.0);
+    reviewer_record(&e.market(), REVIEWER, 9, None);
     e.ok("central", &["task", "collect", "R-2"]);
     let report = line(&settle(&e, &file));
     assert!(
@@ -1602,7 +1682,7 @@ fn a_class_floor_overrides_the_strategy_floor() {
             "20",
         ],
     );
-    reviewer_record(&e.market(), REVIEWER, 12, 4, 85.0);
+    reviewer_record(&e.market(), REVIEWER, 12, Some(4.25));
     let guarded = reviewed(&e, "R-3", "guarded", "APPROVE");
     let standard = reviewed(&e, "R-4", "standard", "APPROVE");
     let row = e.ok("central", &["task", "show", "R-3"]);
@@ -1665,7 +1745,7 @@ fn a_class_floor_overrides_the_strategy_floor() {
 fn a_settlement_must_match_the_recorded_review() {
     let e = Env::new("review-match");
     domains(&e);
-    reviewer_record(&e.market(), REVIEWER, 12, 4, 85.0);
+    reviewer_record(&e.market(), REVIEWER, 12, Some(4.25));
     let reason = |file: &str| {
         let report = line(&settle(&e, file));
         assert_eq!(report["status"], "failed", "{report}");
@@ -1802,7 +1882,10 @@ fn a_review_strategy_sends_its_floor_with_the_task() {
     assert_eq!(
         sent["review"],
         json!({"class": "guarded", "reviewer": "panel", "reviewers": ["r1", "r2", "r3"], "quorum": 2,
-               "floor": {"min_completed_jobs": 5, "min_rating": 4.5}}),
+               "floor": {"min_completed_jobs": 5, "min_rating": 4.5},
+               "worker_floor": {"min_completed_jobs": null, "min_rating": null},
+               "track_record": null,
+               "require_track_record": {"minCompletedJobs": 5, "minRating": 4.5}}),
         "{sent}"
     );
     let row = e.ok("central", &["task", "show", "G"]);
@@ -2234,7 +2317,7 @@ fn cancel_refunds_until_someone_is_paid() {
 fn an_evaluator_task_is_verified_never_accepted() {
     let e = Env::new("evaluator");
     domains(&e);
-    reviewer_record(&e.market(), REVIEWER, 12, 4, 85.0);
+    reviewer_record(&e.market(), REVIEWER, 12, Some(4.25));
     let accepts = |e: &Env| {
         e.calls()
             .iter()
@@ -2289,4 +2372,216 @@ fn an_evaluator_task_is_verified_never_accepted() {
     );
     assert_eq!(c["payout"]["market"]["amount"], "1.5", "{c}");
     assert_eq!(accepts(&e), 0, "an evaluator's task is never accepted");
+}
+
+fn dispatch_to(e: &Env, id: &str, class: &str) -> Output {
+    let file = e.task_file(id, &json!({"class": class}));
+    e.run(
+        "central",
+        &[
+            "task",
+            "dispatch",
+            &file,
+            "--strategy",
+            "outsourced",
+            "--domain",
+            "api",
+        ],
+    )
+}
+
+fn floor_args(call: &Value) -> Vec<String> {
+    let args = call["args"].as_array().unwrap();
+    args.iter()
+        .enumerate()
+        .filter(|(_, a)| *a == "--min-completed-jobs" || *a == "--min-rating")
+        .map(|(i, a)| format!("{} {}", a.as_str().unwrap(), args[i + 1].as_str().unwrap()))
+        .collect()
+}
+
+fn a_worker_floor_goes_to_the_market_as_its_track_record() {
+    let e = Env::new("worker-floor");
+    domains(&e);
+    assert!(
+        dispatch_to(&e, "W-0", "standard").status.success(),
+        "a task with no worker floor dispatches"
+    );
+    let create = e.calls().pop().unwrap();
+    assert!(
+        floor_args(&create).is_empty(),
+        "unset, the task carries no trackRecord: {create}"
+    );
+    let handle = e.ok("central", &["task", "show", "W-0"])["handle"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        mock::load(&e.market(), &handle).unwrap()["trackRecord"],
+        Value::Null,
+        "the market holds no floor"
+    );
+
+    for (k, v) in [
+        (
+            "strategies.outsourced.trust.worker_floor.min_completed_jobs",
+            "3",
+        ),
+        (
+            "strategies.outsourced.trust.worker_floor.min_rating",
+            "4.25",
+        ),
+        (
+            "strategies.outsourced.trust.classes.guarded.worker_floor.min_completed_jobs",
+            "10",
+        ),
+    ] {
+        e.ok("central", &["config", "set", k, v]);
+    }
+    let o = dispatch_to(&e, "W-1", "guarded");
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let create = e.calls().pop().unwrap();
+    assert_eq!(
+        floor_args(&create),
+        ["--min-completed-jobs 10", "--min-rating 4.3"],
+        "the class's jobs, the strategy's rating rounded up to one decimal: {create}"
+    );
+    let row = e.ok("central", &["task", "show", "W-1"]);
+    assert_eq!(
+        row["review_policy"]["track_record"],
+        json!({"minCompletedJobs": 10, "minRating": 4.3}),
+        "{row}"
+    );
+    assert_eq!(
+        row["review_policy"]["worker_floor"],
+        json!({"min_completed_jobs": 10, "min_rating": 4.25}),
+        "{row}"
+    );
+    let task = mock::load(&e.market(), row["handle"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        task["trackRecord"],
+        json!({"minCompletedJobs": 10, "minRating": 4.3}),
+        "the market holds the floor: {task}"
+    );
+
+    fs::write(e.market().join("cli-1.64"), "").unwrap();
+    let out = e.refusal(&[
+        "task",
+        "dispatch",
+        &e.task_file("W-2", &json!({})),
+        "--strategy",
+        "outsourced",
+        "--domain",
+        "api",
+    ]);
+    let error = out["error"].as_str().unwrap();
+    assert!(
+        error.contains("can't set the worker's track-record floor")
+            && error.contains("nothing was posted"),
+        "a CLI without the options fails closed: {out}"
+    );
+    assert_eq!(
+        e.run("central", &["task", "show", "W-2"]).status.code(),
+        Some(1),
+        "nothing is recorded"
+    );
+}
+
+fn track_record_refusals_fail_closed_and_are_logged() {
+    let e = Env::new("track-refused");
+    domains(&e);
+    e.ok(
+        "central",
+        &[
+            "config",
+            "set",
+            "strategies.outsourced.trust.worker_floor.min_completed_jobs",
+            "5",
+        ],
+    );
+    for (n, (reason, says)) in [
+        ("track_record_below", "under the task's floor"),
+        (
+            "track_record_unavailable",
+            "couldn't count the track record",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        fs::write(e.market().join("refuse_track_record"), reason).unwrap();
+        let id = format!("TR-{n}");
+        let out = e.refusal(&[
+            "task",
+            "dispatch",
+            &e.task_file(&id, &json!({})),
+            "--strategy",
+            "outsourced",
+            "--domain",
+            "api",
+        ]);
+        assert_eq!(out["reason"], reason, "{out}");
+        let error = out["error"].as_str().unwrap();
+        assert!(
+            error.contains(says) && error.contains("nothing was posted or paid"),
+            "{out}"
+        );
+        assert_eq!(out["detail"]["reason"], reason, "{out}");
+        let shown = e.run("central", &["task", "show", &id]);
+        assert_eq!(shown.status.code(), Some(1), "no row is recorded");
+        let logged: Vec<Value> = e
+            .refused_events()
+            .into_iter()
+            .filter(|ev| ev["key"] == id.as_str())
+            .collect();
+        assert_eq!(logged.len(), 1, "{logged:?}");
+        assert_eq!(logged[0]["reason"], reason, "{logged:?}");
+        assert_eq!(logged[0]["verb"], "dispatch", "{logged:?}");
+        assert_eq!(
+            logged[0]["track_record"],
+            json!({"minCompletedJobs": 5}),
+            "{logged:?}"
+        );
+    }
+    fs::remove_file(e.market().join("refuse_track_record")).unwrap();
+    let ok = e.ok(
+        "central",
+        &[
+            "task",
+            "dispatch",
+            &e.task_file("TR-0", &json!({})),
+            "--strategy",
+            "outsourced",
+            "--domain",
+            "api",
+        ],
+    );
+    assert_eq!(
+        ok["state"], "dispatched",
+        "a refused dispatch posts nothing, so it can be dispatched again: {ok}"
+    );
+}
+
+fn a_reviewer_without_a_counted_record_is_not_shown_to_meet_the_floor() {
+    let e = Env::new("review-uncounted");
+    domains(&e);
+    agent_stats(
+        &e.market(),
+        REVIEWER,
+        &json!({"address": REVIEWER, "completedTasks": 90, "ratedTasks": 40,
+                "totalStars": 4000, "averageRating": 100}),
+    );
+    let sub = reviewed(&e, "R-9", "standard", "APPROVE");
+    let c = e.ok("central", &["task", "collect", "R-9"]);
+    assert_eq!(c["reviewer_trust"], Value::Null, "{c}");
+    assert_eq!(c["floor"]["met"], false, "{c}");
+    assert_eq!(c["floor"]["reason"], "reviewer_below_floor", "{c}");
+    let report = line(&settle(&e, &review_settlement(&e, "R-9", REVIEWER, &sub)));
+    assert_eq!(report["status"], "failed", "{report}");
+    assert!(
+        report["next_action_reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("reviewer_below_floor: no record of reviewer"),
+        "raw totals without trackRecord don't pass the pre-payout check: {report}"
+    );
 }
