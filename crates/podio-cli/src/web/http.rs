@@ -18,6 +18,8 @@ use super::{actions, render, App};
 use crate::records::clock;
 
 const BODY_LIMIT: usize = 16 * 1024;
+const DEFAULT_SESSION_TTL: i64 = 12 * 3600;
+const MAX_SESSION_TTL: i64 = 24 * 3600;
 const LOGIN_HEADER: &str = "tailscale-user-login";
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
@@ -85,37 +87,17 @@ fn hdr<'a>(h: &'a HeaderMap, name: &str) -> Option<&'a str> {
     h.get(name).and_then(|v| v.to_str().ok()).map(str::trim)
 }
 
-/// The site a Host header names: one of the configured origins, else (with none configured) a
-/// `*.ts.net` name on https. None for anything else, including a DNS-rebound name.
+/// The site a Host header names: one of the configured origins. None for anything else,
+/// including a DNS-rebound or forged name.
 pub(super) fn site_of(app: &App, host: Option<&str>) -> Option<Site> {
     let host = host?.to_ascii_lowercase();
     if host.is_empty() || host.len() > 255 || host.contains(['/', '@', '\\', ' ', '[']) {
         return None;
     }
-    if !app.origins.is_empty() {
-        return app
-            .origins
-            .iter()
-            .find(|s| authority(&s.origin) == host)
-            .cloned();
-    }
-    let (name, port) = host.split_once(':').unwrap_or((&host, ""));
-    let name_ok = name.ends_with(".ts.net")
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.');
-    if !name_ok || !port.chars().all(|c| c.is_ascii_digit()) {
-        return None;
-    }
-    let origin = if port.is_empty() || port == "443" {
-        format!("https://{name}")
-    } else {
-        format!("https://{name}:{port}")
-    };
-    Some(Site {
-        rp_id: name.to_string(),
-        origin: webauthn_rs::prelude::Url::parse(&origin).ok()?,
-    })
+    app.origins
+        .iter()
+        .find(|s| authority(&s.origin) == host)
+        .cloned()
 }
 
 fn authority(u: &webauthn_rs::prelude::Url) -> String {
@@ -418,9 +400,10 @@ fn auth_route(
                 .open_read_only()
                 .ok()
                 .and_then(|s| s.read().ok())
-                .map_or(12 * 3600, |st| {
-                    super::secs(&st, "page.session_ttl", 12 * 3600)
-                });
+                .map_or(DEFAULT_SESSION_TTL, |st| {
+                    super::secs(&st, "page.session_ttl", DEFAULT_SESSION_TTL)
+                })
+                .min(MAX_SESSION_TTL);
             match a.login(&b, site, login, now, ttl) {
                 Ok((token, expires)) => cookie_reply(
                     &json!({"session": true, "session_expires": clock::iso(expires), "csrf": auth::csrf_for(&token)}),

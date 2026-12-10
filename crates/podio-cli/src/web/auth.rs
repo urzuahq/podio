@@ -23,6 +23,7 @@ use webauthn_rs::prelude::{
 pub(crate) const COOKIE: &str = "podio_session";
 const CHALLENGE_TTL: Duration = Duration::from_secs(120);
 const MAX_PENDING: usize = 256;
+const MAX_PENDING_PER_LOGIN: usize = 16;
 const ENROLL_TTL_SECS: i64 = 15 * 60;
 const ENROLL_TRIES: u32 = 5;
 const CODE_ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTVWXYZ23456789";
@@ -402,7 +403,8 @@ struct Attempt {
     expires: Instant,
 }
 
-/// Sign-in attempts in flight: in memory, single use, two minutes.
+/// Sign-in attempts in flight: in memory, single use, two minutes. A full table, or a login over
+/// its share, drops the oldest attempt, so a flood can't keep a real sign-in out.
 #[derive(Default)]
 pub(crate) struct Attempts {
     map: Mutex<HashMap<String, Attempt>>,
@@ -423,8 +425,21 @@ impl Attempts {
             .map_err(|_| AuthError("sign-in state is poisoned".into()))?;
         let now = Instant::now();
         m.retain(|_, a| a.expires > now);
-        if m.len() >= MAX_PENDING {
-            return err("too many sign-in attempts in flight; wait two minutes");
+        let oldest = |m: &HashMap<String, Attempt>, login: Option<&str>| {
+            m.iter()
+                .filter(|(_, a)| login.is_none_or(|l| a.login == l))
+                .min_by_key(|(_, a)| a.expires)
+                .map(|(k, _)| k.clone())
+        };
+        while m.values().filter(|a| a.login == login).count() >= MAX_PENDING_PER_LOGIN {
+            let Some(k) = oldest(&m, Some(login)) else {
+                break;
+            };
+            m.remove(&k);
+        }
+        while m.len() >= MAX_PENDING {
+            let Some(k) = oldest(&m, None) else { break };
+            m.remove(&k);
         }
         m.insert(
             id.clone(),

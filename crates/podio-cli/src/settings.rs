@@ -218,7 +218,7 @@ pub(crate) static KEYS: &[Key] = &[
         Kind::Duration { never: false },
         "\"12h\"",
         Where::Scope,
-        "how long a passkey sign-in on the page lasts",
+        "how long a passkey sign-in on the page lasts; the server caps it at 24h",
     ),
     key(
         "page.github_every",

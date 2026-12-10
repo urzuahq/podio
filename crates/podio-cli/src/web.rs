@@ -28,9 +28,9 @@ pub(crate) struct Args {
     /// Port on 127.0.0.1; 0 picks a free one. The first stdout line names the address.
     #[arg(long)]
     port: u16,
-    /// The page's public origin, `https://<host>[:<port>]`; repeat for more. Without it, any
-    /// `*.ts.net` host is its own origin.
-    #[arg(long, value_name = "URL")]
+    /// The page's public origin, `https://<host>[:<port>]`; repeat for more. Required: only these
+    /// hosts (and 127.0.0.1) are answered.
+    #[arg(long, value_name = "URL", required = true)]
     origin: Vec<String>,
 }
 
@@ -363,8 +363,17 @@ pub(crate) fn passkeys(
         return Ok(());
     }
     if let Some(id) = remove {
+        let actor = ctx.actor()?;
+        if !matches!(
+            actor,
+            podio_state::Actor::Central | podio_state::Actor::User(_)
+        ) {
+            return Err(format!(
+                "{actor} may not remove a passkey; the person or central does"
+            ));
+        }
         let gone = files.remove(id, false).map_err(|e| e.0)?;
-        announce_passkey(ctx, &gone, None, "page.passkey_removed");
+        announce_passkey(ctx, &gone, Some(&actor.to_string()), "page.passkey_removed");
         println!(
             "{}",
             json!({"removed": auth::short(&gone.id), "label": gone.label})
