@@ -39,14 +39,13 @@ pub fn maybe_exec(known: &clap::Command) -> Option<std::io::Error> {
 }
 
 /// Forms this engine doesn't carry out yet, as `(command, subcommand, flag)`; an empty part
-/// matches anything. `prove` stays with the fallback engine while it keeps receipts in the store.
+/// matches anything.
 const UNPORTED: &[(&str, &str, &str)] = &[
     ("todo", "add", "--accept"),
     ("todo", "add", "--apply"),
     ("todo", "set", "--accept"),
     ("todo", "set", "--apply"),
     ("thread", "retire-stewards", ""),
-    ("prove", "", ""),
 ];
 
 fn unported_form(args: &[OsString]) -> bool {
@@ -153,7 +152,7 @@ mod tests {
             "--dry-run"
         ])));
         assert!(!unported_form(&os(&["thread", "list"])));
-        assert!(unported_form(&os(&["prove", "--", "cargo", "test"])));
+        assert!(!unported_form(&os(&["prove", "--", "cargo", "test"])));
     }
 
     #[test]

@@ -124,6 +124,48 @@ pub struct Audit {
         skip_serializing_if = "Option::is_none"
     )]
     pub setup: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub adaptive_after: Option<u64>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub trusted_sample: Option<u64>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub timeout: Option<u64>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub git_timeout: Option<u64>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub fetch_timeout: Option<u64>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub unshallow_timeout: Option<u64>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub output_tail: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -279,6 +321,19 @@ impl Audit {
         }
         if let Some(setup) = &self.setup {
             check::length("audit.setup", setup, 1, usize::MAX)?;
+        }
+        for (key, value) in [
+            ("adaptive_after", self.adaptive_after),
+            ("trusted_sample", self.trusted_sample),
+            ("timeout", self.timeout),
+            ("git_timeout", self.git_timeout),
+            ("fetch_timeout", self.fetch_timeout),
+            ("unshallow_timeout", self.unshallow_timeout),
+            ("output_tail", self.output_tail),
+        ] {
+            if value == Some(0) {
+                return Err(Error::field(format!("audit.{key}"), "must be at least 1"));
+            }
         }
         Ok(())
     }

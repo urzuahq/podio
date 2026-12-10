@@ -34,7 +34,6 @@ impl Pair {
             &format!(
                 "pwd > '{cwd}'; stat -c %a . >> '{cwd}'; ls -A >> '{cwd}'\n\
                  printf 'actor=%s scope=%s via=%s relayed=%s argv=%s\\n' \"$PODIO_ACTOR\" \"$PODIO_SCOPE\" \"$PODIO_VIA\" \"$PODIO_RELAYED\" \"$*\"\n\
-                 if [ \"$1\" = settle ]; then cat; fi\n\
                  if [ \"$1\" = ready ]; then sleep 300 & echo $! > '{}'; fi\n\
                  exit 7\n",
                 dir.join("bg").display(),
@@ -113,14 +112,20 @@ fn text(b: &[u8]) -> String {
 #[test]
 fn runs_a_far_command_as_the_configured_actor() {
     let p = Pair::start("runs", &["domain/web"]);
-    let out = p.send("domain/web", "work", &["proof", "hello there"], "");
+    let out = p.send("domain/web", "work", &["gate", "status", "hello there"], "");
     assert_eq!(out.status.code(), Some(7), "{}", text(&out.stderr));
     assert_eq!(
         text(&out.stdout),
-        "actor=domain/web scope=work via=local relayed=far argv=proof hello there\n"
+        "actor=domain/web scope=work via=local relayed=far argv=gate status hello there\n"
     );
-    let out = p.send("domain/web", "work", &["settle", "-"], "the report\n");
-    assert!(text(&out.stdout).ends_with("argv=settle -\nthe report\n"));
+    let partial = r#"{"settlement": 1, "task": "t-1", "agent": {"id": "task/x"}, "at": "now", "outcome": "partial", "summary": "half", "left": ["tests"], "reason": "time"}"#;
+    let out = p.send("domain/web", "work", &["settle", "-"], partial);
+    assert_eq!(
+        text(&out.stdout),
+        "{\"task\": \"t-1\", \"outcome\": \"partial\", \"next\": \"Make a follow-up task for what's left.\"}\n",
+        "{}",
+        text(&out.stderr)
+    );
     let ran = fs::read_to_string(p.dir.join("cwd")).unwrap();
     let mut ran = ran.lines();
     let cwd = ran.next().unwrap();
@@ -229,10 +234,10 @@ fn a_state_command_routes_only_when_the_store_is_not_here() {
         c.output().unwrap()
     };
 
-    let out = run(&["proof", "hi"], None);
+    let out = run(&["gate", "status", "hi"], None);
     assert_eq!(
         text(&out.stdout),
-        "actor=domain/web scope=work via=local relayed=far argv=proof hi\n",
+        "actor=domain/web scope=work via=local relayed=far argv=gate status hi\n",
         "no store here: routed; {}",
         text(&out.stderr)
     );
@@ -241,18 +246,18 @@ fn a_state_command_routes_only_when_the_store_is_not_here() {
     assert_eq!(out.status.code(), Some(1));
     assert!(text(&out.stderr).contains("relay carries only"));
 
-    let out = run(&["proof", "hi"], Some("local"));
+    let out = run(&["gate", "status", "hi"], Some("local"));
     assert_eq!(
         text(&out.stdout),
-        "actor=domain/web scope=work via=local relayed= argv=proof hi\n"
+        "actor=domain/web scope=work via=local relayed= argv=gate status hi\n"
     );
 
     fs::create_dir_all(far_root.join("work")).unwrap();
     fs::write(far_root.join("work/state.db"), "").unwrap();
-    let out = run(&["proof", "hi"], None);
+    let out = run(&["gate", "status", "hi"], None);
     assert_eq!(
         text(&out.stdout),
-        "actor=domain/web scope=work via= relayed= argv=proof hi\n",
+        "actor=domain/web scope=work via= relayed= argv=gate status hi\n",
         "store here: runs locally"
     );
 }
@@ -260,10 +265,10 @@ fn a_state_command_routes_only_when_the_store_is_not_here() {
 #[test]
 fn a_far_host_without_an_actor_gets_the_single_configured_one() {
     let p = Pair::start("noactor", &["domain/web"]);
-    let out = p.send("", "work", &["proof", "hi"], "");
+    let out = p.send("", "work", &["gate", "status", "hi"], "");
     assert_eq!(
         text(&out.stdout),
-        "actor=domain/web scope=work via=local relayed=far argv=proof hi\n",
+        "actor=domain/web scope=work via=local relayed=far argv=gate status hi\n",
         "{}",
         text(&out.stderr)
     );
@@ -285,7 +290,7 @@ fn a_command_that_leaves_a_child_holding_its_output_doesnt_wedge_the_relay() {
         .status()
         .unwrap();
     assert!(!alive.success(), "the backgrounded sleep was left running");
-    let out = p.send("domain/web", "work", &["proof", "next"], "");
+    let out = p.send("domain/web", "work", &["gate", "status", "next"], "");
     assert_eq!(out.status.code(), Some(7));
 }
 
@@ -299,10 +304,12 @@ fn relays_sharing_a_spool_take_only_their_own_scope() {
     p.add_relay("third", &["domain/web"]);
     for _ in 0..3 {
         for scope in ["work", "third"] {
-            let out = p.send("domain/web", scope, &["proof", "hi"], "");
+            let out = p.send("domain/web", scope, &["gate", "status", "hi"], "");
             assert_eq!(
                 text(&out.stdout),
-                format!("actor=domain/web scope={scope} via=local relayed=far argv=proof hi\n"),
+                format!(
+                    "actor=domain/web scope={scope} via=local relayed=far argv=gate status hi\n"
+                ),
                 "{}",
                 text(&out.stderr)
             );
@@ -342,17 +349,18 @@ fn routes_with_leading_globals_and_survives_non_utf8() {
         os("work"),
         os("--as"),
         os("domain/web"),
-        os("proof"),
+        os("gate"),
+        os("status"),
         os("hi"),
     ]);
     assert_eq!(
         text(&out.stdout),
-        "actor=domain/web scope=work via=local relayed=far argv=proof hi\n",
+        "actor=domain/web scope=work via=local relayed=far argv=gate status hi\n",
         "{}",
         text(&out.stderr)
     );
     let bad = std::ffi::OsStr::from_bytes(b"\xff");
-    let out = run(&[os("-s"), os("work"), os("proof"), bad]);
+    let out = run(&[os("-s"), os("work"), os("gate"), os("status"), bad]);
     assert_eq!(out.status.code(), Some(2), "{}", text(&out.stderr));
     assert!(text(&out.stderr).contains("UTF-8"));
     for args in [&[bad][..], &[os("task"), os("check"), bad]] {

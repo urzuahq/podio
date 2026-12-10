@@ -917,6 +917,15 @@ const STATE_COMMANDS: &[&str] = &[
     "gate",
 ];
 
+/// Whether a state command for `ctx` goes through the relay rather than to a store here.
+pub fn relays(ctx: &Ctx) -> bool {
+    match std::env::var("PODIO_VIA").unwrap_or_default().as_str() {
+        "local" => false,
+        "relay" => true,
+        _ => spool_root().is_ok_and(|r| r.exists()) && !ctx.store_path().is_ok_and(|p| p.exists()),
+    }
+}
+
 /// On a machine without the scope's store, a state command goes through the relay, as the
 /// running engine does: `PODIO_VIA=relay` forces it, `local` never routes, otherwise it routes
 /// when a spool exists and the store doesn't. Returns the exit code when it routed.
@@ -944,12 +953,8 @@ pub fn route() -> Option<ExitCode> {
         scope: global("PODIO_SCOPE").or_else(|| from_env("PODIO_SCOPE")),
         actor: global("PODIO_ACTOR").or_else(|| from_env("PODIO_ACTOR")),
     };
-    if via != "relay" {
-        let spool_exists = spool_root().is_ok_and(|r| r.exists());
-        let store_here = ctx.store_path().is_ok_and(|p| p.exists());
-        if !spool_exists || store_here {
-            return None;
-        }
+    if !relays(&ctx) {
+        return None;
     }
     if !ALLOWED.iter().any(|(c, _)| *c == first) {
         let mut names: Vec<&str> = ALLOWED.iter().map(|(c, _)| *c).collect();

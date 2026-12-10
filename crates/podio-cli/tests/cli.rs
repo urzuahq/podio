@@ -75,6 +75,7 @@ impl Checkout {
     fn podio(&self, dir: &str, args: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_podio"))
             .current_dir(self.path(dir))
+            .env_remove("PODIO_SCOPE")
             .args(args)
             .output()
             .unwrap()
@@ -351,13 +352,17 @@ fn refuses_outside_a_checkout() {
     fs::create_dir_all(&dir).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_podio"))
         .current_dir(&dir)
-        .args(["prove", "--", "true"])
+        .args(["prove", "--out", "r.json", "--", "true"])
         .env("GIT_CEILING_DIRECTORIES", std::env::temp_dir())
+        .env_remove("PODIO_SCOPE")
         .output()
         .unwrap();
     let _ = fs::remove_dir_all(&dir);
-    assert_eq!(out.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("not inside a git checkout"));
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "podio: prove: run it inside a git checkout\n"
+    );
 }
 
 #[test]

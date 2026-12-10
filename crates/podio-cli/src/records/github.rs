@@ -176,7 +176,7 @@ fn config_paths() -> Vec<String> {
     paths
 }
 
-fn config_label() -> String {
+pub(crate) fn config_label() -> String {
     let paths = config_paths();
     match paths.split_first() {
         Some((first, rest)) if !rest.is_empty() => format!("{first} (or {})", rest.join(", ")),
@@ -238,7 +238,7 @@ fn plain_value(text: &str, key: &str, word: &str) -> bool {
 
 /// The repo config text on its default branch, trying `.podio/config.yml` then the extra
 /// paths of `PODIO_LEGACY_REPO_CONFIG`; `Ok(None)` when none exists.
-fn repo_config_text(repo: &str) -> Result<Option<String>, String> {
+pub(crate) fn repo_config_text(repo: &str) -> Result<Option<String>, String> {
     for path in config_paths() {
         let (ok, so, se) = gh(&["api", &format!("repos/{repo}/contents/{path}")]);
         if !ok {
