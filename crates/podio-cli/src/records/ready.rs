@@ -6,7 +6,7 @@ use serde_json::{json, Map, Value};
 
 use super::common::{claim, die, domain_of, find, guard_owner, now, obj, out, py_str, text, Res};
 use super::derive::todo_open;
-use super::github::{gh, merge_repo, parse_merge, Probe};
+use super::github::{approval_checks, gh, glob, merge_page, merge_repo, parse_merge, Probe};
 use crate::scope::Ctx;
 
 const RED: [&str; 5] = [
@@ -31,6 +31,10 @@ pub(crate) struct Args {
     /// central only: the owning domain.
     #[arg(long)]
     domain: Option<String>,
+    /// A check (name or glob) the person's approval clears, for a repo whose config doesn't list
+    /// it in `page.merge_approval_checks`. Repeatable.
+    #[arg(long = "approval-clears", value_name = "CHECK")]
+    approval_clears: Vec<String>,
 }
 
 fn s<'a>(v: &'a Value, k: &str) -> &'a str {
@@ -51,6 +55,18 @@ pub(crate) fn check_name(c: &Value) -> String {
         .find_map(|k| text(c, k).filter(|x| !x.is_empty()))
         .unwrap_or("?")
         .to_string()
+}
+
+/// Whether the person's approval clears `c`: its name, or `workflow / name`, matches one of
+/// `patterns`.
+pub(crate) fn clears_on_approval(patterns: &[String], c: &Value) -> bool {
+    let name = check_name(c);
+    let full = text(c, "workflowName")
+        .filter(|w| !w.is_empty())
+        .map(|w| format!("{w} / {name}"));
+    patterns
+        .iter()
+        .any(|p| glob(p, &name) || full.as_deref().is_some_and(|f| glob(p, f)))
 }
 
 /// One check per workflow and job: a newer run supersedes older ones.
@@ -98,8 +114,21 @@ pub(super) fn run(a: Args, ctx: &Ctx) -> Res {
     if url.is_empty() || !SHA.is_match(sha) {
         return die("ready needs <pr url>@<head sha>");
     }
-    let probe = Probe::fetch(merge_repo(&format!("{url}@{}", "0".repeat(40))));
-    parse_merge(&format!("{url}@{}", "0".repeat(40)), &probe)?;
+    let target = format!("{url}@{}", "0".repeat(40));
+    let page = merge_repo(&target).map(|r| {
+        let page = merge_page(&r);
+        (r, page)
+    });
+    let probe = match &page {
+        Some((r, p)) => Probe::known(r.clone(), p.as_ref().err().cloned()),
+        None => Probe::default(),
+    };
+    parse_merge(&target, &probe)?;
+    let mut clears = match &page {
+        Some((_, Ok(p))) => approval_checks(p),
+        _ => Vec::new(),
+    };
+    clears.extend(a.approval_clears.iter().cloned());
     let (ok, so, se) = gh(&[
         "pr",
         "view",
@@ -143,12 +172,16 @@ pub(super) fn run(a: Args, ctx: &Ctx) -> Res {
         return die("the PR has conflicts");
     }
     let checks = latest_checks(pr.get("statusCheckRollup"));
-    if checks
+    let (cleared, blocking): (Vec<&Value>, Vec<&Value>) = checks
         .iter()
-        .any(|c| RED.contains(&check_state(c).as_str()))
-    {
-        return die("checks are red");
+        .copied()
+        .filter(|c| RED.contains(&check_state(c).as_str()))
+        .partition(|c| clears_on_approval(&clears, c));
+    if !blocking.is_empty() {
+        let names: Vec<String> = blocking.iter().map(|c| check_name(c)).collect();
+        return die(format!("checks are red: {}", names.join(", ")));
     }
+    let cleared: Vec<String> = cleared.iter().map(|c| check_name(c)).collect();
     let pending: Vec<String> = checks
         .iter()
         .filter(|c| PENDING.contains(&check_state(c).as_str()))
@@ -169,6 +202,13 @@ pub(super) fn run(a: Args, ctx: &Ctx) -> Res {
             m.insert(
                 "pending".into(),
                 json!(pending.iter().take(20).collect::<Vec<_>>()),
+            );
+        }
+        if !cleared.is_empty() {
+            m.insert("needs_approval".into(), json!(true));
+            m.insert(
+                "red".into(),
+                json!(cleared.iter().take(20).collect::<Vec<_>>()),
             );
         }
         let found = st.list(Collection::Todos).iter().position(|x| {
@@ -258,14 +298,22 @@ pub(super) fn run(a: Args, ctx: &Ctx) -> Res {
     if recorded {
         res.insert("recorded".into(), json!(true));
     }
+    let mut notes = Vec::new();
+    if !cleared.is_empty() {
+        res.insert("approval_cleared".into(), json!(cleared));
+        notes.push(format!(
+            "red until the user approves: {}; the user's Approve and merge approves it, then it merges when green",
+            cleared.join(", ")
+        ));
+    }
     if !pending.is_empty() {
-        res.insert(
-            "note".into(),
-            json!(format!(
-                "checks running: {}; the user's tap merges it when green",
-                pending.join(", ")
-            )),
-        );
+        notes.push(format!(
+            "checks running: {}; the user's tap merges it when green",
+            pending.join(", ")
+        ));
+    }
+    if !notes.is_empty() {
+        res.insert("note".into(), json!(notes.join("; ")));
     }
     out(&Value::Object(res));
     Ok(())

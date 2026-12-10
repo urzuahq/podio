@@ -1,0 +1,3 @@
+page:
+  merge: true
+  merge_approval_checks: [records, ""]

@@ -14,6 +14,13 @@
         "apply": {
           "type": "boolean"
         },
+        "merge_approval_checks": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "\\S"
+          }
+        },
         "accept": {
           "oneOf": [
             {

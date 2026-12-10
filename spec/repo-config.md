@@ -7,6 +7,7 @@ Each repo decides what the status page may do in it, in `.podio/config.yml`. The
 ```yaml
 page:
   merge: true                        # the Merge button may merge this repo's PRs
+  merge_approval_checks: [records]   # optional: required checks red only until the person approves
   apply: true                        # the Apply button may commit stored patches to working branches
   accept:                            # the Accept button may accept decision records here
     check: "urzua check {record}"    # optional: runs in the record's worktree before the commit
@@ -29,6 +30,10 @@ Every key is optional, and a missing `page` key means off. Unknown keys under `p
 ## `page.merge`
 
 `true` lets the Merge button merge pull requests in this repo, at the exact head the person saw.
+
+## `page.merge_approval_checks`
+
+A list of check names or globs (fnmatch, case-sensitive: `*` any run, `?` one character) that are red only until the person approves the PR, such as a decider gate the approval re-runs. A name matches a check's name or its `workflow / name`. With it, `podio ready` cards a PR whose only red checks are on the list as Approve and merge instead of refusing it, and the page's Merge card counts those checks as waiting on the person's approval while central's login hasn't approved at the head; once it has, a red one fails as usual. Any other value is an error. List an aggregate check that is red only because a listed check is (`[records, ci]`).
 
 ## `page.apply`
 

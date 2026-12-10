@@ -538,7 +538,53 @@ pub(super) fn page_section(
             ));
         }
     }
+    if let Some(v) = page.get("merge_approval_checks") {
+        let names = v.as_array().filter(|a| {
+            a.iter()
+                .all(|x| x.as_str().is_some_and(|x| !x.trim().is_empty()))
+        });
+        if names.is_none() {
+            return Err(format!(
+                "{repo}'s {label}: page.merge_approval_checks must be a list of check names or globs"
+            ));
+        }
+    }
     Ok(page)
+}
+
+/// The check names or fnmatch globs `page.merge_approval_checks` says the person's approval
+/// clears: required checks red only until the decider approves.
+pub(crate) fn approval_checks(page: &serde_json::Map<String, Value>) -> Vec<String> {
+    page.get("merge_approval_checks")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect()
+}
+
+/// fnmatch's case-sensitive match: `*` any run (slashes too), `?` one character.
+pub(crate) fn glob(pat: &str, s: &str) -> bool {
+    let (p, t): (Vec<char>, Vec<char>) = (pat.chars().collect(), s.chars().collect());
+    let (mut pi, mut ti, mut star, mut mark) = (0, 0, None, 0);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some(pi);
+            mark = ti;
+            pi += 1;
+        } else if let Some(sp) = star {
+            pi = sp + 1;
+            mark += 1;
+            ti = mark;
+        } else {
+            return false;
+        }
+    }
+    p[pi..].iter().all(|c| *c == '*')
 }
 
 /// What GitHub said about each repo, fetched before the write transaction opens: a transaction
@@ -554,6 +600,11 @@ impl Probe {
                 .or_insert_with(|| merge_enabled(&repo));
         }
         Probe(seen)
+    }
+
+    /// A probe of one repo already read: `why` is `None` when it lets the page merge its PRs.
+    pub(super) fn known(repo: String, why: Option<String>) -> Self {
+        Probe(HashMap::from([(repo, why)]))
     }
 
     /// `None` if `repo` lets the page merge its PRs, else why not.
