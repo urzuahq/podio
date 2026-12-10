@@ -21,6 +21,8 @@ seq = json.loads(db.execute("SELECT value FROM meta WHERE key='seq'").fetchone()
 doc = {"id": seq, "title": sys.argv[1], "since": now}
 if alter == "doc":
     doc["title"] += "!"
+if alter == "from":
+    doc["from"] = "central"
 db.execute("INSERT INTO records VALUES ('todos', ?, ?, ?)", (str(seq), seq, json.dumps(doc)))
 db.execute("INSERT INTO events (ts, actor, kind, key, payload) VALUES (?, 'central', 'todo.add', ?, ?)",
            (now, str(seq), json.dumps(doc)))
@@ -120,6 +122,13 @@ class Conformance(unittest.TestCase):
         self.assertEqual(conformance.mask({"2026-12-10T00:00:00Z": 2, "2026-12-09T00:00:00Z": 1}, "/h"),
                          {"<ts>": 1, "<ts>#1": 2})
 
+    def test_elapsed_fields_are_masked_in_stdout_only(self):
+        out = '{"waiting_hours": 6.1, "took_ms": 3, "age": "4h", "ages": 2, "n": {"elapsed": 1}}'
+        self.assertEqual(conformance.json_or_text(out, "/h", elapsed=True),
+                         {"waiting_hours": "<elapsed>", "took_ms": "<elapsed>", "age": "<elapsed>", "ages": 2,
+                          "n": {"elapsed": "<elapsed>"}})
+        self.assertEqual(conformance.json_or_text(out, "/h")["waiting_hours"], 6.1)
+
     def main_code(self, *extra, a="true", b="true"):
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
@@ -137,7 +146,7 @@ class Conformance(unittest.TestCase):
         reader.write_text("import os\nprint(open('in/a.txt').read().strip(), os.environ.get('WHO', '-'))\n")
         self.seq.write_text(json.dumps({"files": {"in/a.txt": "seeded\n"},
                                         "steps": [{"argv": []}, {"argv": [], "env": {"WHO": "me"}}]}))
-        steps, files = conformance.load_sequence(self.seq)
+        steps, files = conformance.load_sequence(self.seq)[:2]
         home = Path(self.tmp.name, "home").resolve()
         conformance.seed(home, files)
         db = home / "store.db"
@@ -156,6 +165,96 @@ class Conformance(unittest.TestCase):
         code, result = self.main_code(a="/nonexistent/engine", b="/nonexistent/engine")
         self.assertEqual(code, 1)
         self.assertIn("step 1:exit", [d["where"] for d in result["diffs"]])
+
+    def alt_run(self, alter, doc):
+        wrapper = Path(self.tmp.name) / "alt.py"
+        wrapper.write_text("import os, runpy, sys\nos.environ['ALTER'] = %r\nsys.argv = sys.argv[1:]\n"
+                           "runpy.run_path(sys.argv[0], run_name='__main__')\n" % alter)
+        self.seq.write_text(json.dumps(doc))
+        return self.main_code(a=shlex.join([sys.executable, str(self.engine)]),
+                              b=shlex.join([sys.executable, str(wrapper), str(self.engine)]))
+
+    def declared_doc(self, declaration, declare="d"):
+        return {"declarations": {"d": {"why": "the engines differ here on purpose", **declaration}},
+                "steps": [{"argv": ["one"], "declare": declare}]}
+
+    def test_declared_divergence_is_counted_not_a_diff(self):
+        code, result = self.alt_run("out", self.declared_doc({"fields": ["stdout"], "exit_a": 0, "exit_b": 0}))
+        self.assertEqual((code, result["ok"], result["diffs"]), (0, True, []))
+        self.assertEqual(result["summary"], {"steps": 1, "match": 0, "declared": 1, "differ": 0, "store_diffs": 0})
+        [d] = result["declared"]
+        self.assertEqual((d["step"], d["id"], d["fields"]), (1, "d", ["stdout"]))
+        self.assertEqual(d["why"], "the engines differ here on purpose")
+        self.assertEqual([r.get("declared") for r in result["steps"]], ["d"])
+
+    def test_declaration_that_no_longer_holds_is_a_diff(self):
+        cases = (
+            ("none", {"fields": ["stdout"]}, "did not occur"),
+            ("out", {"fields": ["stderr"]}, "does not cover"),
+            ("exit", {"fields": ["exit"], "exit_b": 0}, "declared 0"),
+            ("exit", {"fields": ["exit"], "exit_a": "nonzero"}, "declared 'nonzero'"),
+        )
+        for alter, declaration, note in cases:
+            code, result = self.alt_run(alter, self.declared_doc(declaration))
+            self.assertEqual(code, 1, (alter, declaration))
+            [d] = [d for d in result["diffs"] if d["where"] == "step 1:declared"]
+            self.assertIn(note, d["note"])
+            self.assertEqual(result["summary"]["differ"], 1)
+
+    def test_nonzero_declaration_takes_a_failing_engine(self):
+        code, result = self.alt_run("exit", self.declared_doc({"fields": ["exit"], "exit_a": 0, "exit_b": "nonzero"}))
+        self.assertEqual((code, result["summary"]["declared"]), (0, 1))
+
+    def test_optional_declaration_may_match(self):
+        code, result = self.alt_run("none", self.declared_doc({"fields": ["stdout"], "optional": True}))
+        self.assertEqual((code, result["summary"]["match"], result["summary"]["declared"]), (0, 1, 0))
+        self.assertEqual(result["declared"], [])
+        code, result = self.alt_run("out", self.declared_doc({"fields": ["stdout"], "optional": True}))
+        self.assertEqual((code, result["summary"]["declared"]), (0, 1))
+        code, result = self.alt_run("out", self.declared_doc({"fields": ["stderr"], "optional": True}))
+        self.assertEqual(code, 1)
+
+    def test_store_ignore_removes_only_the_named_fields(self):
+        rule = {"why": "only one engine keeps it", "coll": "todos", "kinds": ["todo.add"], "fields": ["from"]}
+        code, result = self.alt_run("from", {"steps": [{"argv": ["one"]}]})
+        self.assertEqual(code, 1)
+        self.assertEqual({d["where"] for d in result["diffs"]}, {"store:records:todos/5", "store:events:1"})
+        code, result = self.alt_run("from", {"store_ignore": [rule], "steps": [{"argv": ["one"]}]})
+        self.assertEqual((code, result["diffs"]), (0, []))
+        self.assertEqual(result["store_declared"], [{"why": rule["why"], "coll": "todos", "fields": ["from"],
+                                                     "removed_a": 0, "removed_b": 2}])
+        code, result = self.alt_run("doc", {"store_ignore": [rule], "steps": [{"argv": ["one"]}]})
+        self.assertEqual(code, 1, "a different field still differs")
+        self.seq.write_text(json.dumps({"store_ignore": [{"coll": "todos", "kinds": [], "fields": ["from"]}], "steps": []}))
+        self.assertEqual(self.main_code()[0], 2)
+
+    def test_a_declared_step_does_not_hide_a_store_diff(self):
+        code, result = self.alt_run("doc", self.declared_doc({"fields": ["stdout"]}))
+        self.assertEqual(code, 1)
+        self.assertIn("store:records:todos/5", [d["where"] for d in result["diffs"]])
+
+    def test_bad_declarations_are_setup_errors(self):
+        bad = (
+            {"declarations": {"d": {"fields": ["stdout"]}}, "steps": []},
+            {"declarations": {"d": {"why": "x", "fields": []}}, "steps": []},
+            {"declarations": {"d": {"why": "x", "fields": ["stdout"], "exit_a": "1"}}, "steps": []},
+            {"declarations": {"d": {"why": "x", "fields": ["stdout"], "optional": "yes"}}, "steps": []},
+            {"steps": [{"argv": ["one"], "declare": "missing"}]},
+        )
+        for doc in bad:
+            self.seq.write_text(json.dumps(doc))
+            self.assertEqual(self.main_code()[0], 2, doc)
+
+    def test_meta_is_set_in_a_copy_before_the_first_step(self):
+        home = Path(self.tmp.name, "home").resolve()
+        db = conformance.place(self.source, "store.db", home)
+        conformance.seed_meta(db, {"seq": 40, "messages": {"expire_after": "never"}})
+        meta = conformance.dump(db, home)["meta"]
+        self.assertEqual(meta, {"seq": 40, "messages": {"expire_after": "never"}})
+        self.seq.write_text(json.dumps({"meta": {"seq": 40}, "steps": [{"argv": ["one"]}]}))
+        code, result = self.main_code(a=shlex.join([sys.executable, str(self.engine)]),
+                                      b=shlex.join([sys.executable, str(self.engine)]))
+        self.assertEqual((code, result["summary"]["match"]), (0, 1))
 
 
 if __name__ == "__main__":
