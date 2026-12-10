@@ -20,7 +20,7 @@ const COUNT: Kind = Kind::Integer {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
-    Duration,
+    Duration { never: bool },
     Integer { min: u64, max: u64 },
     Bool,
     Enum(&'static [&'static str]),
@@ -34,7 +34,7 @@ pub(crate) enum Kind {
 impl Kind {
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Kind::Duration => "duration",
+            Kind::Duration { .. } => "duration",
             Kind::Integer { .. } => "integer",
             Kind::Bool => "bool",
             Kind::Enum(_) | Kind::Freshness => "enum",
@@ -47,7 +47,12 @@ impl Kind {
 
     fn expects(self) -> String {
         match self {
-            Kind::Duration => "a whole number of seconds, or a number with s, m, h or d".into(),
+            Kind::Duration { never: false } => {
+                "a whole number of seconds, or a number with s, m, h or d".into()
+            }
+            Kind::Duration { never: true } => {
+                "a whole number of seconds, a number with s, m, h or d, or never".into()
+            }
             Kind::Integer { min, max } if max == u64::MAX => {
                 format!("a whole number of at least {min}")
             }
@@ -120,14 +125,14 @@ const fn key(
 pub(crate) static KEYS: &[Key] = &[
     key(
         "page.merged_window",
-        Kind::Duration,
+        Kind::Duration { never: false },
         "\"24h\"",
         Where::Scope,
         "how far back the merged list reaches",
     ),
     key(
         "page.stale_after",
-        Kind::Duration,
+        Kind::Duration { never: false },
         "\"24h\"",
         Where::Scope,
         "when a quiet domain item becomes a card",
@@ -148,7 +153,7 @@ pub(crate) static KEYS: &[Key] = &[
     ),
     key(
         "messages.expire_after",
-        Kind::Duration,
+        Kind::Duration { never: true },
         "\"24h\"",
         Where::Scope,
         "when an unanswered message expires",
@@ -320,6 +325,21 @@ pub(crate) fn default_value(name: &str) -> Value {
     default_of(find(name).expect("a registered key"))
 }
 
+/// A span of time a duration key resolves to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Span {
+    Never,
+    Secs(u64),
+}
+
+/// A duration: whole seconds as a number, or `<n>s|m|h|d`; `never` only where `never` is allowed.
+pub(crate) fn duration(v: &Value, never: bool) -> Option<Span> {
+    if never && v.as_str() == Some("never") {
+        return Some(Span::Never);
+    }
+    number(v).filter(|&n| n >= 1).map(Span::Secs)
+}
+
 /// A count, or a duration in seconds.
 pub(crate) fn number(v: &Value) -> Option<u64> {
     match v {
@@ -333,6 +353,12 @@ pub(crate) fn number(v: &Value) -> Option<u64> {
                 "d" => 86400,
                 _ => return None,
             };
+            if digits.is_empty()
+                || digits.starts_with('0')
+                || !digits.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
             digits
                 .parse::<u64>()
                 .ok()
@@ -344,7 +370,7 @@ pub(crate) fn number(v: &Value) -> Option<u64> {
 
 fn validate(key: &Key, v: &Value) -> Result<(), String> {
     let ok = match key.kind {
-        Kind::Duration => number(v).is_some_and(|n| n >= 1),
+        Kind::Duration { never } => duration(v, never).is_some(),
         Kind::Integer { min, max } => v.as_u64().is_some_and(|n| (min..=max).contains(&n)),
         Kind::Bool => v.is_boolean(),
         Kind::Enum(words) => v.as_str().is_some_and(|s| words.contains(&s)),
@@ -400,7 +426,7 @@ pub(crate) fn parse_input(key: &Key, text: &str) -> Result<Value, String> {
             .collect::<Vec<_>>()
     };
     let v = match key.kind {
-        Kind::Duration if !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) => {
+        Kind::Duration { .. } if !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) => {
             json!(text.parse::<u64>().map_err(|_| wrong())?)
         }
         Kind::Integer { .. } => json!(text.parse::<u64>().map_err(|_| wrong())?),
@@ -807,6 +833,24 @@ mod tests {
         assert!(parse_input(k("audit.sample"), "x").is_err(), "not a number");
         assert_eq!(parse_input(k("page.stale_after"), "90m"), Ok(json!("90m")));
         assert_eq!(parse_input(k("audit.timeout"), "90"), Ok(json!(90)));
+        assert_eq!(
+            parse_input(k("messages.expire_after"), "3600"),
+            Ok(json!(3600))
+        );
+        assert_eq!(
+            parse_input(k("messages.expire_after"), "never"),
+            Ok(json!("never"))
+        );
+        assert!(
+            parse_input(k("page.stale_after"), "never").is_err(),
+            "never only where allowed"
+        );
+        assert!(parse_input(k("page.stale_after"), "0m").is_err(), "zero");
+        assert!(
+            parse_input(k("page.stale_after"), "01h").is_err(),
+            "a leading zero"
+        );
+        assert!(parse_input(k("page.stale_after"), "+5m").is_err(), "a sign");
         assert!(
             parse_input(k("audit.timeout"), "30m").is_err(),
             "whole seconds only"
