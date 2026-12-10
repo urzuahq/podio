@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
 const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
 
@@ -401,26 +401,92 @@ fn ready_leaves_a_recorded_pr_alone() {
     assert_eq!(before[0]["needs_person"], false);
 }
 
+fn orphan_card(e: &Env, n: u32) -> String {
+    let pr = format!("https://github.com/acme/web/pull/{n}");
+    let out = e.ok("central", &["todo", "add", "Orphan"]);
+    let id = out["id"].to_string();
+    e.ok(
+        "central",
+        &["todo", "set", &id, "--merge", &format!("{pr}@{HEAD}")],
+    );
+    id
+}
+
 #[test]
-fn doctor_flags_a_merge_card_whose_pr_is_not_recorded_and_gate_says_how_to_fix_it() {
+fn todo_add_merge_records_the_pr_for_the_todos_domain_and_leaves_a_record_alone() {
+    let e = Env::new();
+    gated(&e);
+    e.pr(25, &pr_doc(25, "[]", ""));
+    e.pr(26, &pr_doc(26, "[]", ""));
+    let pr = |n: u32| format!("https://github.com/acme/web/pull/{n}@{HEAD}");
+    let out = e.ok(
+        "domain/search",
+        &["todo", "add", "Merge it", "--merge", &pr(25)],
+    );
+    assert_eq!(out["recorded"], true);
+    let prs = e.ok("central", &["pr", "list"]);
+    assert_eq!(prs.as_array().unwrap().len(), 1);
+    assert_eq!(prs[0]["url"], "https://github.com/acme/web/pull/25");
+    assert_eq!(prs[0]["domain"], "search");
+    assert_eq!(prs[0]["class"], "unknown");
+    assert_eq!(prs[0]["needs_person"], true);
+    let gates = e.ok("domain/search", &["gate", "status", &url(25)]);
+    assert!(gates["gates"]["lint"].is_object(), "{gates}");
+    assert!(doctor_failures(&e)
+        .iter()
+        .all(|c| !c.starts_with("merge cards")));
+
+    e.ok(
+        "central",
+        &[
+            "pr",
+            "add",
+            "https://github.com/acme/web/pull/26",
+            "--class",
+            "docs",
+            "--no-person",
+        ],
+    );
+    let before = e.ok("central", &["pr", "list"]);
+    let out = e.ok("central", &["todo", "add", "Again", "--merge", &pr(26)]);
+    assert!(out.get("recorded").is_none());
+    assert_eq!(e.ok("central", &["pr", "list"]), before);
+}
+
+#[test]
+fn a_gate_refresh_records_the_pr_of_an_orphan_merge_card_and_proceeds() {
     let e = Env::new();
     gated(&e);
     e.pr(24, &pr_doc(24, "[]", ""));
-    let pr = "https://github.com/acme/web/pull/24";
-    e.ok(
-        "central",
-        &["todo", "add", "Orphan", "--merge", &format!("{pr}@{HEAD}")],
-    );
+    e.ok("central", &["thread", "add", "web", "--tier", "domain"]);
+    let id = orphan_card(&e, 24);
+    e.ok("central", &["todo", "set", &id, "--domain", "web"]);
     let failed = doctor_failures(&e);
     assert!(
         failed.contains(&"merge cards in t have their PR recorded".to_string()),
         "{failed:?}"
     );
-    let err = e.fails("central", &["gate", "status", &url(24)]);
-    assert!(err.contains("isn't recorded"), "{err}");
-    assert!(err.contains("podio ready"), "{err}");
-    e.ok("central", &["ready", &url(24)]);
+    let gates = e.ok("domain/web", &["gate", "status", &url(24)]);
+    assert!(gates["gates"]["lint"].is_object(), "{gates}");
+    let prs = e.ok("central", &["pr", "list"]);
+    assert_eq!(prs.as_array().unwrap().len(), 1);
+    assert_eq!(prs[0]["domain"], "web");
+    assert_eq!(prs[0]["class"], "unknown");
     assert!(doctor_failures(&e)
         .iter()
         .all(|c| !c.starts_with("merge cards")));
+}
+
+#[test]
+fn a_gate_refresh_still_refuses_a_pr_with_no_open_merge_card() {
+    let e = Env::new();
+    gated(&e);
+    e.pr(27, &pr_doc(27, "[]", ""));
+    let err = e.fails("central", &["gate", "status", &url(27)]);
+    assert!(err.contains("isn't recorded; run `podio pr add"), "{err}");
+    let id = orphan_card(&e, 27);
+    e.ok("central", &["todo", "done", &id]);
+    let err = e.fails("central", &["gate", "status", &url(27)]);
+    assert!(err.contains("isn't recorded; run `podio pr add"), "{err}");
+    assert_eq!(e.ok("central", &["pr", "list"]), json!([]));
 }

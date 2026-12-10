@@ -268,8 +268,19 @@ pub(super) fn run(verb: Verb, ctx: &Ctx) -> Res {
             let mut t = json!({"id": id, "title": title, "since": now()});
             todo_fields(&mut t, &f, &probe, cards)?;
             claim(actor, &mut t, "todo")?;
+            let recorded = match t.get("merge").and_then(|m| text(m, "url")) {
+                Some(url) => {
+                    let dom = text(&t, "domain").filter(|d| !d.is_empty());
+                    super::pr::record_unclassified(st, url, dom)
+                }
+                None => false,
+            };
             st.list_mut(Collection::Todos).push(t);
-            Ok(json!({"id": id}))
+            let mut res = json!({"id": id});
+            if recorded {
+                res["recorded"] = json!(true);
+            }
+            Ok(res)
         }
         Verb::Set { id, text: new, f } => {
             let i = find(st, Collection::Todos, "id", &id, "todo")?;

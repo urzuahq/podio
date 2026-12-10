@@ -129,7 +129,7 @@ Required fields are in bold.
 
 ### prs: tracked pull requests
 
-Every PR a Merge or Approve card names has a row here. `ready` writes the row, in the same transaction as the card, when none exists: `domain` is the acting domain (central's `--domain` must name a thread; else null), `class` is `unknown` and `needs_person` is true, as `pr add --class unknown` would write them. It reports `"recorded": true`. A row that exists is not touched. `pr add` fills in the garita class later. `podio doctor` lists any open card whose PR has no row.
+Every PR a Merge or Approve card names has a row here. `ready` writes the row, in the same transaction as the card, when none exists: `domain` is the acting domain (central's `--domain` must name a thread; else null), `class` is `unknown` and `needs_person` is true, as `pr add --class unknown` would write them. It reports `"recorded": true`. `todo add --merge` does the same, and a gate command (`gate run`, `gate status`, `gate skip`, and the page's Merge) that finds no row writes it from an open card that names the PR, with that card's `domain`. A row that exists is not touched. `pr add` fills in the garita class later. `podio doctor` lists any open card whose PR has no row.
 
 | Field | Type | Meaning | Changed by |
 |---|---|---|---|
