@@ -251,13 +251,7 @@ authority:
     - WontDo
     by: maintainers
   - paths:
-    - .github
-    - .garita
-    - .podio
-    - .urzua/config.yaml
-    - Cargo.toml
-    - crates/*/Cargo.toml
-    - rust-toolchain.toml
+    - .github/workflows
     - LICENSE
     by: maintainers
 relation_pairs:

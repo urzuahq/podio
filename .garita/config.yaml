@@ -11,6 +11,7 @@ risk:
     - ".github/workflows/**"
     # A licence change binds copies already distributed; a revert doesn't undo it.
     - "LICENSE"
+  # garita keeps its own config protected whatever this file says.
   match:
-    - { paths: ["spec/**", "schema/**", "crates/**", "scripts/**", "examples/**", ".github/**", ".garita/**", ".podio/**", ".urzua/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml"], class: standard }
+    - { paths: ["spec/**", "schema/**", "crates/**", "scripts/**", "examples/**", ".github/**", ".podio/**", ".urzua/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml"], class: standard }
     - { paths: ["**/*.md", "assets/**"], class: routine }
