@@ -41,13 +41,13 @@ An open todo with a `merge` object is not a todo item: its PR is the subject, as
 
 ## The waiting headline
 
-`podio waiting` and `podio waiting --line` count every open decision and every open todo that is the person's, but only some of those are cards under "For you"; the rest are listed under their domains. The headline therefore says where each count sits, so no item looks missing:
+`podio waiting` and `podio waiting --line` count every open decision and every open todo that is the person's. Each is a card under "For you" (an open merge todo through its PR's card), so the headline normally ends `(the status page: all under "For you")`. If an item ever isn't a card, the headline says where it sits instead, so nothing looks missing:
 
-- `podio waiting`: `**5 things need you:** 1 decision, 4 tasks (the status page: 2 under "For you", 3 listed under their domains: web 2, api 1)`. When every item is a card it ends `, all under "For you"` instead. A domain is the item's `domain`, else its `owner`, else `no domain`; the list is ordered by count, then name.
-- `podio waiting --line`: `5 need you, 2 on For you and 3 under their domains · v1842`; with no item listed under a domain it stays `5 need you`.
+- `podio waiting`: `**5 things need you:** 1 decision, 4 tasks (the status page: 4 under "For you", 1 listed under their domains: web 1)`. A domain is the item's `domain`, else its `owner`, else `no domain`; the list is ordered by count, then name.
+- `podio waiting --line`: `5 need you, 4 on For you and 1 under their domains · v1842`; with every item a card it stays `5 need you`.
 - `podio waiting --line --json`: `count` is the total, as before; `on_page` counts the cards among them and `with_domains` the rest.
 
-The split reads the store only, as the page does with `--no-github`: a gate verdict needs GitHub, so a Merge card whose PR needs a person is counted under its domain until the page reads GitHub and shows it under "For you". Which items are cards is unchanged.
+The split reads the store only, as the page does with `--no-github`.
 
 ## Output
 

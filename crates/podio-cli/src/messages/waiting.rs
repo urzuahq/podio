@@ -144,7 +144,15 @@ fn split(store: &podio_state::Store, st: &State) -> Result<Split> {
     let mut cards = 0;
     let mut by: BTreeMap<String, usize> = BTreeMap::new();
     for (kind, item) in items {
-        if on_page.contains(format!("{kind}:{}", display(item.get("id"))).as_str()) {
+        let subject = match item
+            .get("merge")
+            .and_then(|m| m.get("url"))
+            .and_then(Value::as_str)
+        {
+            Some(url) if kind == "todo" => page::pr_subject(url),
+            _ => format!("{kind}:{}", display(item.get("id"))),
+        };
+        if on_page.contains(subject.as_str()) {
             cards += 1;
             continue;
         }
