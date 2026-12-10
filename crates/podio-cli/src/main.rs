@@ -144,7 +144,7 @@ fn prove(command: &[String], out: Option<&Path>, key: Option<&Path>) -> ExitCode
     );
     match out {
         Some(p) if p != Path::new("-") => {
-            if let Err(e) = std::fs::write(p, full + "\n") {
+            if let Err(e) = std::fs::write(p, format!("{full}\n")) {
                 return fail(format!("can't write {}: {e}", p.display()));
             }
         }

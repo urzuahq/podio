@@ -6,14 +6,14 @@ use super::{cost, find, read_only, time, tx, Result};
 use crate::scope::Ctx;
 
 #[derive(clap::ValueEnum, Clone, Copy)]
-pub enum Verb {
+pub(super) enum Verb {
     Add,
     Report,
     Measure,
 }
 
 #[derive(clap::Args)]
-pub struct Args {
+pub(crate) struct Args {
     verb: Verb,
     pub domain: Option<String>,
     #[arg(allow_negative_numbers = true)]
@@ -34,13 +34,13 @@ enum Amount {
 
 /// `sum()` over spend amounts, which stays an integer while every amount is one.
 fn total(amounts: &[Value]) -> Amount {
-    if amounts.iter().all(|a| a.is_i64()) {
+    if amounts.iter().all(serde_json::Value::is_i64) {
         return Amount::Int(amounts.iter().filter_map(Value::as_i64).sum());
     }
     Amount::Float(float_sum(amounts.iter().filter_map(Value::as_f64)))
 }
 
-pub fn report(st: &State, name: &str) -> Result<Value> {
+pub(super) fn report(st: &State, name: &str) -> Result<Value> {
     let t = find(st.list(Collection::Threads), "name", name, "thread")?;
     let budget = match t.get("budget") {
         Some(b) if truthy(Some(b)) => b.as_f64().ok_or("a budget is not a number")?,
@@ -69,10 +69,10 @@ pub fn report(st: &State, name: &str) -> Result<Value> {
             (num(r), r)
         }
     };
-    let percent = if budget != 0.0 {
-        json!((100.0 * used_f / budget).round_ties_even() as i64)
-    } else {
+    let percent = if budget == 0.0 {
         Value::Null
+    } else {
+        json!((100.0 * used_f / budget).round_ties_even() as i64)
     };
     Ok(json!({
         "domain": name,
@@ -83,7 +83,7 @@ pub fn report(st: &State, name: &str) -> Result<Value> {
     }))
 }
 
-pub fn run(ctx: &Ctx, who: &Actor, a: Args) -> Result<()> {
+pub(super) fn run(ctx: &Ctx, who: &Actor, a: Args) -> Result<()> {
     match a.verb {
         Verb::Measure => {
             let Some(session) = a.session else {

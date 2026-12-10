@@ -6,7 +6,7 @@ use super::common::{die, find, out, repr, Res};
 use crate::scope::Ctx;
 
 #[derive(clap::Subcommand)]
-pub enum Verb {
+pub(crate) enum Verb {
     /// Add a risk.
     Add {
         #[arg(long)]
@@ -24,7 +24,7 @@ pub enum Verb {
     List,
 }
 
-pub fn run(verb: Verb, ctx: &Ctx) -> Res {
+pub(super) fn run(verb: Verb, ctx: &Ctx) -> Res {
     if let Verb::List = verb {
         out(&Value::Array(super::read(ctx)?.list(Collection::Risks)?));
         return Ok(());

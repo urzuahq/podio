@@ -8,7 +8,7 @@ use super::{read_only, Result};
 use crate::scope::Ctx;
 
 #[derive(clap::Args)]
-pub struct Args {
+pub(crate) struct Args {
     /// One line from the store alone, for a host to show: the count, what is urgent and the store version.
     #[arg(long)]
     line: bool,
@@ -17,11 +17,11 @@ pub struct Args {
     json: bool,
 }
 
-pub fn settled(d: &Value) -> bool {
+pub(super) fn settled(d: &Value) -> bool {
     truthy(d.get("answered_at")) || truthy(d.get("closed_at"))
 }
 
-pub fn todo_open(t: &Value) -> bool {
+pub(super) fn todo_open(t: &Value) -> bool {
     !(truthy(t.get("done_at")) || truthy(t.get("skipped_at")))
 }
 
@@ -34,7 +34,7 @@ fn with_domain(t: &Value) -> bool {
         && m.get("queue_ejected").and_then(|q| q.get("head")) == m.get("head")
 }
 
-pub fn for_user(t: &Value) -> bool {
+pub(super) fn for_user(t: &Value) -> bool {
     todo_open(t) && !with_domain(t)
 }
 
@@ -134,7 +134,7 @@ fn waiting_text(st: &State, url: Option<&str>) -> String {
     let total = decisions.len() + todos.len();
     let mut lines = vec![format!(
         "**{total} thing{} need{} you:** {} ({page}, under \"For you\")",
-        if total != 1 { "s" } else { "" },
+        if total == 1 { "" } else { "s" },
         if total == 1 { "s" } else { "" },
         parts.join(", ")
     )];
@@ -189,7 +189,7 @@ fn status_url(ctx: &Ctx) -> Option<String> {
         .map(str::to_string)
 }
 
-pub fn run(ctx: &Ctx, a: Args) -> Result<()> {
+pub(super) fn run(ctx: &Ctx, a: Args) -> Result<()> {
     let store = read_only(ctx)?;
     let st = store.read().map_err(|e| e.to_string())?;
     if a.line {

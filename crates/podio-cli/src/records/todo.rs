@@ -11,7 +11,7 @@ use super::github::{github_ask_repo, merge_repo, parse_merge, Probe};
 use crate::scope::Ctx;
 
 #[derive(clap::Args, Clone)]
-pub struct Fields {
+pub(crate) struct Fields {
     #[arg(long)]
     why: Option<String>,
     #[arg(long)]
@@ -45,7 +45,7 @@ pub struct Fields {
 }
 
 #[derive(clap::Subcommand)]
-pub enum Verb {
+pub(crate) enum Verb {
     /// Add a task for the person.
     Add {
         title: Option<String>,
@@ -194,7 +194,7 @@ fn probe(verb: &Verb) -> Probe {
     Probe::fetch(asked.into_iter().chain(merge))
 }
 
-pub fn run(verb: Verb, ctx: &Ctx) -> Res {
+pub(super) fn run(verb: Verb, ctx: &Ctx) -> Res {
     if let Verb::List { all } = verb {
         let docs = super::read(ctx)?.list(Collection::Todos)?;
         let docs: Vec<Value> = docs.into_iter().filter(|t| all || todo_open(t)).collect();

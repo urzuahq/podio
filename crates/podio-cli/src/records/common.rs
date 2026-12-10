@@ -1,10 +1,10 @@
 use podio_state::{Actor, Collection, Error, State};
 use serde_json::{json, Map, Value};
 
-pub type Res<T = ()> = Result<T, Error>;
+pub(super) type Res<T = ()> = Result<T, Error>;
 
 /// A command's refusal: printed as `podio: <message>`, exit 1.
-pub fn die<T>(message: impl Into<String>) -> Res<T> {
+pub(super) fn die<T>(message: impl Into<String>) -> Res<T> {
     Err(Error::Invalid {
         field: String::new(),
         message: message.into(),
@@ -12,7 +12,7 @@ pub fn die<T>(message: impl Into<String>) -> Res<T> {
 }
 
 /// JSON text in the running engine's layout: `", "` and `": "` separators, not ASCII-escaped.
-pub fn dumps(v: &Value) -> String {
+pub(super) fn dumps(v: &Value) -> String {
     let mut out = String::new();
     write(v, &mut out);
     out
@@ -46,12 +46,12 @@ fn write(v: &Value, out: &mut String) {
     }
 }
 
-pub fn out(v: &Value) {
+pub(super) fn out(v: &Value) {
     println!("{}", dumps(v));
 }
 
 /// A Python `repr` of a string, as the running engine's messages show names.
-pub fn repr(s: &str) -> String {
+pub(super) fn repr(s: &str) -> String {
     let quote = if s.contains('\'') && !s.contains('"') {
         '"'
     } else {
@@ -69,7 +69,7 @@ pub fn repr(s: &str) -> String {
                 r.push(c);
             }
             c if (c as u32) < 0x20 || c as u32 == 0x7f => {
-                r.push_str(&format!("\\x{:02x}", c as u32))
+                r.push_str(&format!("\\x{:02x}", c as u32));
             }
             c => r.push(c),
         }
@@ -79,7 +79,7 @@ pub fn repr(s: &str) -> String {
 }
 
 /// Python's `str()` of a JSON value, which `find` compares ids and names by.
-pub fn py_str(v: Option<&Value>) -> String {
+pub(super) fn py_str(v: Option<&Value>) -> String {
     match v {
         None | Some(Value::Null) => "None".into(),
         Some(Value::String(s)) => s.clone(),
@@ -90,11 +90,11 @@ pub fn py_str(v: Option<&Value>) -> String {
 }
 
 /// `key=value` arguments, later ones replacing earlier ones, in order of first appearance.
-pub fn now() -> String {
+pub(super) fn now() -> String {
     podio_state::now()
 }
 
-pub fn find(st: &State, coll: Collection, key: &str, value: &str, what: &str) -> Res<usize> {
+pub(super) fn find(st: &State, coll: Collection, key: &str, value: &str, what: &str) -> Res<usize> {
     match st
         .list(coll)
         .iter()
@@ -106,7 +106,7 @@ pub fn find(st: &State, coll: Collection, key: &str, value: &str, what: &str) ->
 }
 
 /// `key=value` arguments; a repeated key keeps its first position and takes the last value.
-pub fn pairs(items: &[String]) -> Res<Vec<(String, String)>> {
+pub(super) fn pairs(items: &[String]) -> Res<Vec<(String, String)>> {
     let mut out: Vec<(String, String)> = Vec::new();
     for it in items {
         let Some((k, v)) = it.split_once('=') else {
@@ -120,7 +120,7 @@ pub fn pairs(items: &[String]) -> Res<Vec<(String, String)>> {
     Ok(out)
 }
 
-pub fn links(items: &[String]) -> Res<Value> {
+pub(super) fn links(items: &[String]) -> Res<Value> {
     Ok(Value::Array(
         pairs(items)?
             .into_iter()
@@ -129,24 +129,24 @@ pub fn links(items: &[String]) -> Res<Value> {
     ))
 }
 
-pub fn log_change(st: &mut State, text: &str) {
+pub(super) fn log_change(st: &mut State, text: &str) {
     st.list_mut(Collection::Changes)
         .push(json!({"when": now(), "text": text}));
 }
 
-pub fn domain_of(actor: &Actor) -> Option<&str> {
+pub(super) fn domain_of(actor: &Actor) -> Option<&str> {
     match actor {
         Actor::Domain(d) => Some(d),
         _ => None,
     }
 }
 
-pub fn obj(v: &mut Value) -> &mut Map<String, Value> {
+pub(super) fn obj(v: &mut Value) -> &mut Map<String, Value> {
     v.as_object_mut().expect("a record doc is an object")
 }
 
 /// A new decision or todo, stamped with the acting domain, which then owns it.
-pub fn claim(actor: &Actor, item: &mut Value, what: &str) -> Res {
+pub(super) fn claim(actor: &Actor, item: &mut Value, what: &str) -> Res {
     if let Some(dom) = domain_of(actor) {
         let o = obj(item);
         match o.get("domain") {
@@ -166,7 +166,7 @@ pub fn claim(actor: &Actor, item: &mut Value, what: &str) -> Res {
 }
 
 /// Only the owning domain, or central, may change an item a domain created.
-pub fn guard_owner(actor: &Actor, item: &Value, what: &str) -> Res {
+pub(super) fn guard_owner(actor: &Actor, item: &Value, what: &str) -> Res {
     match domain_of(actor) {
         Some(dom) if text(item, "owner") != Some(dom) => die(format!(
             "{what} {} belongs to {}; ask central",
@@ -179,7 +179,7 @@ pub fn guard_owner(actor: &Actor, item: &Value, what: &str) -> Res {
     }
 }
 
-pub fn is_set(v: Option<&Value>) -> bool {
+pub(super) fn is_set(v: Option<&Value>) -> bool {
     match v {
         None | Some(Value::Null) => false,
         Some(Value::Bool(b)) => *b,
@@ -190,7 +190,7 @@ pub fn is_set(v: Option<&Value>) -> bool {
     }
 }
 
-pub fn text<'a>(doc: &'a Value, key: &str) -> Option<&'a str> {
+pub(super) fn text<'a>(doc: &'a Value, key: &str) -> Option<&'a str> {
     doc.get(key).and_then(Value::as_str)
 }
 

@@ -8,7 +8,7 @@ use crate::Error;
 
 /// JSON text in the running engine's layout (`", "` and `": "` separators, not ASCII-escaped),
 /// so rows both engines write compare equal byte for byte.
-pub fn dumps(v: &Value) -> String {
+pub(crate) fn dumps(v: &Value) -> String {
     let mut out = Vec::new();
     let mut ser = serde_json::Serializer::with_formatter(&mut out, Spaced);
     v.serialize(&mut ser).expect("a Value always serializes");
@@ -17,7 +17,7 @@ pub fn dumps(v: &Value) -> String {
 
 /// Parse stored JSON text. The running engine can write bare `NaN`, `Infinity` and `-Infinity`,
 /// which a `Value` cannot hold; they read as null, and this engine never writes them.
-pub fn loads(text: &str) -> Result<Value, Error> {
+pub(crate) fn loads(text: &str) -> Result<Value, Error> {
     match serde_json::from_str(text) {
         Ok(v) => Ok(v),
         Err(e) => match without_non_finite(text) {
@@ -150,7 +150,7 @@ mod tests {
             (1e16, "1e+16"),
             (1.5e16, "1.5e+16"),
             (1e15, "1000000000000000.0"),
-            (123456789012345.6, "123456789012345.6"),
+            (123_456_789_012_345.6, "123456789012345.6"),
             (1e-5, "1e-05"),
             (1.5e-5, "1.5e-05"),
             (0.0001, "0.0001"),

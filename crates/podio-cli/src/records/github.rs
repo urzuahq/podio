@@ -299,10 +299,10 @@ fn merge_enabled(repo: &str) -> Option<String> {
 /// What GitHub said about each repo, fetched before the write transaction opens: a transaction
 /// never waits on GitHub.
 #[derive(Default)]
-pub struct Probe(HashMap<String, Option<String>>);
+pub(super) struct Probe(HashMap<String, Option<String>>);
 
 impl Probe {
-    pub fn fetch(repos: impl IntoIterator<Item = String>) -> Self {
+    pub(super) fn fetch(repos: impl IntoIterator<Item = String>) -> Self {
         let mut seen = HashMap::new();
         for repo in repos {
             seen.entry(repo.clone())
@@ -312,7 +312,7 @@ impl Probe {
     }
 
     /// `None` if `repo` lets the page merge its PRs, else why not.
-    pub fn merge_enabled(&self, repo: &str) -> Res<Option<String>> {
+    pub(super) fn merge_enabled(&self, repo: &str) -> Res<Option<String>> {
         match self.0.get(repo) {
             Some(r) => Ok(r.clone()),
             None => die(format!(
@@ -323,7 +323,7 @@ impl Probe {
 }
 
 /// `<owner>/<repo>` when a task title asks the person to approve or merge a PR on GitHub.
-pub fn github_ask_repo(title: &str, why: Option<&str>) -> Option<String> {
+pub(super) fn github_ask_repo(title: &str, why: Option<&str>) -> Option<String> {
     if !GITHUB_ASK.iter().any(|r| r.is_match(title)) {
         return None;
     }
@@ -366,7 +366,7 @@ fn merge_asks_mode(scope: &str) -> String {
 }
 
 /// Reads from GitHub what `refuse_merge_preapproval` will need, before the transaction opens.
-pub fn preapproval_probe(scope: &str, texts: &[&str]) -> Probe {
+pub(super) fn preapproval_probe(scope: &str, texts: &[&str]) -> Probe {
     if merge_asks_mode(scope) == "allow" {
         return Probe::default();
     }
@@ -375,7 +375,7 @@ pub fn preapproval_probe(scope: &str, texts: &[&str]) -> Probe {
 
 /// Refuses a decision that asks the person to pre-approve merging a PR of a repo whose page
 /// merges from a card.
-pub fn refuse_merge_preapproval(scope: &str, texts: &[&str], probe: &Probe) -> Res {
+pub(super) fn refuse_merge_preapproval(scope: &str, texts: &[&str], probe: &Probe) -> Res {
     let mode = merge_asks_mode(scope);
     if mode == "allow" {
         return Ok(());
@@ -414,12 +414,12 @@ fn merge_target(v: &str) -> Res<(String, String, String)> {
 }
 
 /// The repo a `--merge` value names, when it is well formed.
-pub fn merge_repo(v: &str) -> Option<String> {
+pub(super) fn merge_repo(v: &str) -> Option<String> {
     merge_target(v).ok().map(|(_, _, repo)| repo)
 }
 
 /// `{url, head}` for `--merge URL@SHA`, once the repo has turned the Merge button on.
-pub fn parse_merge(v: &str, probe: &Probe) -> Res<Value> {
+pub(super) fn parse_merge(v: &str, probe: &Probe) -> Res<Value> {
     let (url, head, repo) = merge_target(v)?;
     if let Some(why) = probe.merge_enabled(&repo)? {
         return die(format!(
@@ -496,8 +496,10 @@ mod tests {
         for t in refused {
             assert_eq!(read(t), None, "{t:?}");
         }
-        let many =
-            "x:\n".to_string() + &"  merge: yes\n".repeat(20_000) + "page:\n  merge: \"yes\"\n";
+        let many = format!(
+            "x:\n{}page:\n  merge: \"yes\"\n",
+            "  merge: yes\n".repeat(20_000)
+        );
         let started = std::time::Instant::now();
         assert_eq!(read(&many), None);
         assert!(started.elapsed() < std::time::Duration::from_secs(5));

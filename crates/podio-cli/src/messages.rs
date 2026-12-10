@@ -17,10 +17,10 @@ mod spend;
 mod time;
 mod waiting;
 
-pub type Result<T> = std::result::Result<T, String>;
+pub(crate) type Result<T> = std::result::Result<T, String>;
 
 #[derive(clap::Subcommand)]
-pub enum Cmd {
+pub(crate) enum Cmd {
     /// The "Still waiting on you" block for chat, from state; `--line` is one line for a host to show.
     Waiting(waiting::Args),
     /// Central's inbox: unread first, one line each; marks them read unless --peek.
@@ -35,13 +35,17 @@ pub enum Cmd {
     Send(send::Args),
     /// Mark a sent message as answered.
     Replied(send::Id),
+    #[expect(
+        clippy::doc_markdown,
+        reason = "clap prints backticks in help text literally"
+    )]
     /// Mark a message sent by hand (t3_thread_send) as delivered.
     Delivered(send::Id),
     /// Retry delivering a message that did not arrive.
     Resend(send::Id),
 }
 
-pub fn run(cmd: Cmd, ctx: &Ctx) -> ExitCode {
+pub(crate) fn run(cmd: Cmd, ctx: &Ctx) -> ExitCode {
     match dispatch(cmd, ctx) {
         Ok(code) => code,
         Err(message) => {

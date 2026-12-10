@@ -1,3 +1,8 @@
+#![expect(
+    clippy::unwrap_used,
+    reason = "unwrap in test helpers is the assertion; clippy only exempts #[test] fns"
+)]
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -431,7 +436,7 @@ fn task_check_prints_the_content_id() {
         let run = podio_task("check", &path, None);
         assert_eq!(run.code, 0);
         assert_eq!(run.stderr, "");
-        assert!(run.stdout.ends_with("\n") && run.stdout.matches('\n').count() == 1);
+        assert!(run.stdout.ends_with('\n') && run.stdout.matches('\n').count() == 1);
         let report: Value = serde_json::from_str(&run.stdout).unwrap();
         let task = podio_contracts::Task::from_json(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(
