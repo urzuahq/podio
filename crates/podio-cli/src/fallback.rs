@@ -1,5 +1,10 @@
 use std::ffi::OsString;
+use std::io::Write;
 use std::path::Path;
+
+mod report;
+
+pub(crate) use report::Action;
 
 pub(crate) type Globals = Vec<(&'static str, String)>;
 
@@ -15,6 +20,7 @@ pub(crate) fn maybe_exec(known: &clap::Command) -> Option<std::io::Error> {
     if is_self(Path::new(&engine)) {
         return Some(std::io::Error::other("PODIO_FALLBACK names this binary"));
     }
+    log_handoff(&globals, rest);
     let mut cmd = std::process::Command::new(engine);
     cmd.args(rest);
     // The running engine reads scope and actor from its environment, not from options before the command.
@@ -33,6 +39,76 @@ pub(crate) fn maybe_exec(known: &clap::Command) -> Option<std::io::Error> {
             Err(e) => Some(e),
         }
     }
+}
+
+/// Clap's `fallback` command: `report` sums up this machine's fallback log.
+#[derive(clap::Subcommand)]
+pub(crate) enum Cmd {
+    /// How often this machine handed a command to `PODIO_FALLBACK`, and how many whole days since the last time.
+    Fallback {
+        #[command(subcommand)]
+        action: Action,
+    },
+}
+
+pub(crate) fn run(cmd: Cmd) -> std::process::ExitCode {
+    match cmd {
+        Cmd::Fallback { action } => report::run(&action),
+    }
+}
+
+/// Longest a logged word may be, so a line stays far below `PIPE_BUF` and one `write` never interleaves.
+const WORD_MAX: usize = 64;
+
+fn word(s: &str) -> String {
+    s.chars().take(WORD_MAX).collect()
+}
+
+/// Appends one line to the fallback log. Records the command and its subcommand, never the other
+/// arguments, which can carry message text. Any failure is ignored: a hand-off never waits on it.
+fn log_handoff(globals: &Globals, rest: &[OsString]) {
+    let Some(path) = crate::paths::fallback_log() else {
+        return;
+    };
+    let last = |var: &str| {
+        globals
+            .iter()
+            .rev()
+            .find(|(v, _)| *v == var)
+            .map(|(_, value)| value.clone())
+            .or_else(|| std::env::var(var).ok().filter(|v| !v.is_empty()))
+            .map(|v| word(&v))
+    };
+    let words: Vec<&str> = rest.iter().filter_map(|a| a.to_str()).collect();
+    let sub = words
+        .get(1)
+        .filter(|w| !w.starts_with('-'))
+        .map(|w| word(w));
+    let line = serde_json::json!({
+        "ts": crate::records::clock::iso(crate::records::clock::now_secs()),
+        "scope": last("PODIO_SCOPE"),
+        "actor": last("PODIO_ACTOR"),
+        "command": words.first().map(|w| word(w)),
+        "sub": sub,
+        "unported": unported_form(rest),
+        "pid": std::process::id(),
+    });
+    let _ = append(&path, &format!("{line}\n"));
+}
+
+fn append(path: &Path, line: &str) -> std::io::Result<()> {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        let mut b = std::fs::DirBuilder::new();
+        b.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+        b.create(dir)?;
+    }
+    let mut o = std::fs::OpenOptions::new();
+    o.append(true).create(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    o.open(path)?.write_all(line.as_bytes())
 }
 
 fn is_unknown(known: &clap::Command, rest: &[OsString]) -> Option<bool> {
