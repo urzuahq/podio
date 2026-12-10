@@ -4,7 +4,8 @@
 use podio_state::Actor;
 use serde_json::{json, Value};
 
-use super::actions::{github_login, Outcome};
+use super::actions::{github_login, step_up_required, Outcome};
+use super::auth::{StepUp, STEP_UP_AUTH};
 use super::App;
 use crate::machine::security::{self, Change};
 use crate::records::common::text;
@@ -28,21 +29,45 @@ pub(super) fn sessionless(app: &App, path: &str) -> bool {
         .is_some_and(|a| a.iter().any(|x| x == route))
 }
 
-/// `POST /security/set {key, value, scope_only?}`. Loosening a setting while a passkey exists
-/// needs a passkey session; so does `github_read_token_cmd`, a command the server runs.
-pub(super) fn set(app: &App, login: &str, body: &Value, has_session: bool) -> Outcome {
+/// Whether this `/security/set` body needs a passkey step-up: `github_read_token_cmd` names a
+/// command the server runs, and any other change that loosens protection while a passkey exists.
+pub(super) fn needs_step_up(app: &App, body: &Value) -> bool {
     let key = text(body, "key").unwrap_or_default();
-    if key == "github_read_token_cmd" && !has_session {
-        return (
-            401,
-            json!({"error": "github_read_token_cmd names a command the server runs; sign in with your passkey to change it", "auth": "required"}),
+    key == "github_read_token_cmd" || {
+        let value = body.get("value").cloned().unwrap_or(Value::Null);
+        security::page_loosens(key, &value, scope_of(app, body))
+    }
+}
+
+fn scope_of<'a>(app: &'a App, body: &Value) -> Option<&'a str> {
+    (body.get("scope_only") == Some(&Value::Bool(true))).then_some(app.scope.as_str())
+}
+
+/// `POST /security/set {key, value, scope_only?}`; the caller has checked the step-up
+/// `needs_step_up` asks for, and `stepped` is it. Without one nothing may loosen.
+pub(super) fn set(
+    app: &App,
+    login: &str,
+    body: &Value,
+    has_session: bool,
+    stepped: Option<&StepUp>,
+) -> Outcome {
+    let key = text(body, "key").unwrap_or_default();
+    if key == "github_read_token_cmd" && stepped.is_none() {
+        return step_up_required(
+            "github_read_token_cmd names a command the server runs; confirm the change with your passkey",
         );
     }
-    let scope = (body.get("scope_only") == Some(&Value::Bool(true))).then_some(app.scope.as_str());
+    let scope = scope_of(app, body);
     let value = body.get("value").cloned().unwrap_or(Value::Null);
-    let (old, new) = match security::set_from_page(key, &value, scope, has_session) {
+    let (old, new) = match security::set_from_page(key, &value, scope, stepped.is_some()) {
         Ok(c) => c,
         Err(e) => return (403, json!({"error": e, "auth": "failed"})),
+    };
+    let auth = match (stepped, has_session) {
+        (Some(_), _) => STEP_UP_AUTH,
+        (None, true) => "passkey",
+        (None, false) => "none",
     };
     if old != new {
         let change = Change {
@@ -51,13 +76,17 @@ pub(super) fn set(app: &App, login: &str, body: &Value, has_session: bool) -> Ou
             new: &new,
             scope,
             via: "page",
-            auth: if has_session { "passkey" } else { "none" },
+            auth,
+            passkey: stepped.map(|s| s.credential.as_str()),
         };
         security::log_as(&app.ctx, &Actor::User(login.to_string()), &change);
+        if matches!(key, "github_reads" | "github_read_token_cmd") {
+            crate::records::github::forget_read_token();
+        }
     }
     (
         200,
-        json!({"key": key, "from": old, "to": new, "scope": scope.unwrap_or("machine")}),
+        json!({"key": key, "from": old, "to": new, "scope": scope.unwrap_or("machine"), "auth": auth}),
     )
 }
 
@@ -89,6 +118,7 @@ fn log_page_auth(app: &App, login: &str, old: &Value, new: &str) {
         scope: None,
         via: "page",
         auth: "passkey",
+        passkey: None,
     };
     security::log_as(&app.ctx, &Actor::User(login.to_string()), &change);
 }

@@ -277,6 +277,14 @@ fn mint_read_token() -> Result<String, String> {
     ))
 }
 
+/// Drops the kept read token and failed run, so the next read follows the settings as they are.
+pub(crate) fn forget_read_token() {
+    if let Ok(mut t) = READ_TOKEN.lock() {
+        t.token = None;
+        t.failed = None;
+    }
+}
+
 /// The token `github_read_token_cmd` prints, when `github_reads` is `app`; None means the
 /// user's gh login. A token is kept for a few minutes and never logged; a failed run is kept
 /// for a minute, and reads go to the user's login meanwhile and while another run is going.

@@ -3810,6 +3810,11 @@ fn checked_card(s: &Server, subject: &str) -> Value {
     panic!("no merge check on {subject}")
 }
 
+fn gate_body(s: &Server, id: i64, gate: &str, action: &str, head: &str) -> Value {
+    let card = s.card_id(&format!("todo:{id}"));
+    json!({"todo": id, "gate": gate, "action": action, "head": head, "card": card})
+}
+
 fn merge_body(s: &Server, id: i64, head: &str, over: bool) -> Value {
     let card = s.card_id(&format!("todo:{id}"));
     json!({"todo": id.to_string(), "override": over, "head": head, "card": card})
@@ -3943,10 +3948,8 @@ fn override_merges_with_admin_only_for_a_class_no_person_needs() {
     );
     assert!(!e.gh_calls().contains("pr merge"));
 
-    let r = s.post(
-        "/security/set",
-        json!({"key": "override_person_classes", "value": "allow"}),
-    );
+    let allow = json!({"key": "override_person_classes", "value": "allow"});
+    let r = s.post("/security/set", s.step_up(&mut a, "/security/set", &allow));
     assert_eq!(r.status, 200, "{}", r.text);
     let r = s.post("/merge", s.step_up(&mut a, "/merge", &body));
     assert_eq!(r.status, 200, "override_person_classes allow: {}", r.text);
@@ -4048,7 +4051,7 @@ fn approve_on_an_approve_card_approves_and_settles_without_merging() {
     assert!(e.gh_calls().contains("event=APPROVE"));
     assert!(!e.gh_calls().contains("pr merge"));
     assert!(todo_of(&e, id)["done_at"].is_string());
-    let body = merge_body(&s, id, HEAD, false);
+    let body = json!({"todo": id.to_string(), "override": false, "head": HEAD, "card": card});
     let r = s.post("/merge", body);
     assert_eq!(
         r.status, 401,
@@ -4160,23 +4163,26 @@ fn a_waiting_gate_blocks_merge_until_requested_or_skipped() {
 
     let r = s.post(
         "/gate",
-        json!({"todo": id, "gate": "bot", "action": "poke", "head": HEAD}),
-    );
-    assert_eq!(r.status, 400, "{}", r.text);
-    let r = s.post(
-        "/gate",
-        json!({"todo": id, "gate": "bot", "action": "request", "head": "b".repeat(40)}),
-    );
-    assert_eq!(r.status, 409, "{}", r.text);
-    let r = s.post(
-        "/gate",
-        json!({"todo": id, "gate": "Bad Name", "action": "request", "head": HEAD}),
-    );
-    assert_eq!(r.status, 400, "{}", r.text);
-    let r = s.post(
-        "/gate",
         json!({"todo": id, "gate": "bot", "action": "request", "head": HEAD}),
     );
+    assert_eq!(r.status, 400, "a gate click names its card: {}", r.text);
+    let bare = json!({"todo": id, "head": HEAD});
+    step_up_refused(&s.post("/merge", bare.clone()), "merge without a card");
+    let o = s.post(
+        "/auth/stepup/options",
+        json!({"path": "/merge", "body": bare}),
+    );
+    assert_eq!(o.status, 403, "no step-up without a card: {}", o.text);
+    let r = s.post("/gate", gate_body(&s, id, "bot", "poke", HEAD));
+    assert_eq!(r.status, 400, "{}", r.text);
+    let r = s.post(
+        "/gate",
+        gate_body(&s, id, "bot", "request", &"b".repeat(40)),
+    );
+    assert_eq!(r.status, 409, "{}", r.text);
+    let r = s.post("/gate", gate_body(&s, id, "Bad Name", "request", HEAD));
+    assert_eq!(r.status, 400, "{}", r.text);
+    let r = s.post("/gate", gate_body(&s, id, "bot", "request", HEAD));
     assert_eq!(r.status, 200, "{}", r.text);
     assert_eq!(r.body["state"], "pending");
     assert!(
@@ -4185,20 +4191,14 @@ fn a_waiting_gate_blocks_merge_until_requested_or_skipped() {
         "{}",
         e.gh_calls()
     );
-    let r = s.post(
-        "/gate",
-        json!({"todo": id, "gate": "bot", "action": "request", "head": HEAD}),
-    );
+    let r = s.post("/gate", gate_body(&s, id, "bot", "request", HEAD));
     assert_eq!(r.status, 409, "requested once per head: {}", r.text);
     assert_eq!(
         e.store().events(Some("gate.triggered"), 0).unwrap().len(),
         1
     );
 
-    let r = s.post(
-        "/gate",
-        json!({"todo": id, "gate": "bot", "action": "skip", "head": HEAD}),
-    );
+    let r = s.post("/gate", gate_body(&s, id, "bot", "skip", HEAD));
     assert_eq!(r.status, 200, "{}", r.text);
     assert_eq!(r.body["state"], "skipped");
     assert_eq!(e.store().events(Some("gate.skipped"), 0).unwrap().len(), 1);
@@ -4218,9 +4218,9 @@ fn security_file(e: &Env) -> Value {
 }
 
 #[test]
-fn security_set_validates_and_loosening_needs_the_passkey_session() {
+fn security_set_validates_and_loosening_needs_a_passkey_step_up() {
     let e = Env::new();
-    let (mut s, _a) = signed_in(&e);
+    let (mut s, mut a) = signed_in(&e);
     assert_eq!(
         security_file(&e)["machine"]["page_auth"],
         "passkey",
@@ -4247,10 +4247,11 @@ fn security_set_validates_and_loosening_needs_the_passkey_session() {
         json!({"key": "page_auth_actions", "value": ["merge", "fly"]}),
     );
     assert_eq!(r.status, 403, "{}", r.text);
-    let r = s.post(
-        "/security/set",
-        json!({"key": "gates_off", "value": ["bot", "b"], "scope_only": true}),
-    );
+    let off = json!({"key": "gates_off", "value": ["bot", "b"], "scope_only": true});
+    let r = s.post("/security/set", off.clone());
+    step_up_refused(&r, "turning gates off with only a session");
+    assert!(security_file(&e)["scopes"]["t"]["gates_off"].is_null());
+    let r = s.post("/security/set", s.step_up(&mut a, "/security/set", &off));
     assert_eq!(r.status, 200, "{}", r.text);
     assert_eq!(r.body["to"], json!(["b", "bot"]));
     assert_eq!(r.body["scope"], "t");
@@ -4269,7 +4270,9 @@ fn security_set_validates_and_loosening_needs_the_passkey_session() {
         "/security/set",
         json!({"key": "bypass_warning", "value": "off"}),
     );
-    assert_eq!(r.status, 403, "loosening without a session: {}", r.text);
+    assert_eq!(r.status, 401, "loosening without a session: {}", r.text);
+    assert_eq!(r.body["auth"], "required", "{}", r.text);
+    assert_eq!(security_file(&e)["machine"]["bypass_warning"], "warn");
     let r = s.post(
         "/security/set",
         json!({"key": "github_read_token_cmd", "value": "echo t"}),
@@ -4277,10 +4280,22 @@ fn security_set_validates_and_loosening_needs_the_passkey_session() {
     assert_eq!(r.status, 401, "{}", r.text);
     s.cookie = cookie;
     s.csrf = csrf;
-    let r = s.post(
-        "/security/set",
-        json!({"key": "bypass_warning", "value": "off"}),
+    let loosen = json!({"key": "bypass_warning", "value": "off"});
+    step_up_refused(
+        &s.post("/security/set", loosen.clone()),
+        "loosening with only a session",
     );
+    let mut swapped = s.step_up(
+        &mut a,
+        "/security/set",
+        &json!({"key": "bypass_warning", "value": "info"}),
+    );
+    swapped["value"] = json!("off");
+    step_up_refused(
+        &s.post("/security/set", swapped),
+        "a step-up made for another value",
+    );
+    let r = s.post("/security/set", s.step_up(&mut a, "/security/set", &loosen));
     assert_eq!(r.status, 200, "{}", r.text);
     assert_eq!(
         (&r.body["from"], &r.body["to"]),
@@ -4288,9 +4303,41 @@ fn security_set_validates_and_loosening_needs_the_passkey_session() {
     );
     let ev = e.store().events(Some("security.changed"), 0).unwrap();
     let last = ev.last().unwrap();
-    assert_eq!(last.payload["auth"], "passkey");
+    assert_eq!(last.payload["auth"], "passkey+stepup");
+    assert!(
+        last.payload["stepup_passkey"].is_string(),
+        "{:?}",
+        last.payload
+    );
     assert_eq!(last.payload["via"], "page");
     assert_eq!(last.payload["to"], "off");
+
+    let r = s.post(
+        "/security/set",
+        json!({"key": "bypass_warning", "value": "warn"}),
+    );
+    assert_eq!(r.status, 200, "tightening with a session: {}", r.text);
+    let ev = e.store().events(Some("security.changed"), 0).unwrap();
+    let last = ev.last().unwrap();
+    assert_eq!(last.payload["auth"], "passkey");
+    assert!(last.payload.get("stepup_passkey").is_none());
+
+    let cmd = json!({"key": "github_read_token_cmd", "value": "echo t"});
+    step_up_refused(
+        &s.post("/security/set", cmd.clone()),
+        "github_read_token_cmd with only a session",
+    );
+    let r = s.post("/security/set", s.step_up(&mut a, "/security/set", &cmd));
+    assert_eq!(r.status, 200, "{}", r.text);
+    let clear = json!({"key": "github_read_token_cmd", "value": ""});
+    step_up_refused(
+        &s.post("/security/set", clear),
+        "clearing github_read_token_cmd with only a session",
+    );
+    let ev = e.store().events(Some("security.changed"), 0).unwrap();
+    let last = ev.last().unwrap();
+    assert_eq!(last.payload["key"], "github_read_token_cmd");
+    assert_eq!(last.payload["auth"], "passkey+stepup");
 }
 
 #[test]

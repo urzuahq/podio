@@ -437,6 +437,7 @@ fn log_change(ctx: &Ctx, key: &str, old: &Value, new: &Value, scope: Option<&str
         scope,
         via: "cli",
         auth: "none",
+        passkey: None,
     };
     log_as(ctx, &who, &change);
 }
@@ -449,6 +450,8 @@ pub(crate) struct Change<'a> {
     pub scope: Option<&'a str>,
     pub via: &'a str,
     pub auth: &'a str,
+    /// The passkey of the step-up that allowed the change, when one did.
+    pub passkey: Option<&'a str>,
 }
 
 /// Logs `change` as `who` in the scope it applies to, or in every scope here for a machine-wide one.
@@ -460,9 +463,13 @@ pub(crate) fn log_as(ctx: &Ctx, who: &Actor, change: &Change<'_>) {
         scope,
         via,
         auth,
+        passkey,
     } = *change;
     let targets = scope.map_or_else(scopes_with_state, |s| vec![s.to_string()]);
-    let payload = json!({"key": key, "from": old, "to": new, "scope": scope.unwrap_or("machine"), "via": via, "auth": auth});
+    let mut payload = json!({"key": key, "from": old, "to": new, "scope": scope.unwrap_or("machine"), "via": via, "auth": auth});
+    if let Some(p) = passkey {
+        payload["stepup_passkey"] = json!(p);
+    }
     for s in targets {
         let c = Ctx {
             scope: Some(s.clone()),
@@ -503,17 +510,33 @@ fn page_text(key: &str, v: &Value) -> Result<String> {
     }
 }
 
-/// Stores one setting from the page, where `has_session` (a passkey session) may loosen it.
+/// Stores one setting from the page, where `may_loosen` (a passkey step-up) lets it loosen.
 pub(crate) fn set_from_page(
     key: &str,
     value: &Value,
     scope: Option<&str>,
-    has_session: bool,
+    may_loosen: bool,
 ) -> Result<(Value, Value)> {
     if !SETTINGS.iter().any(|(k, _, _)| *k == key) {
         return Err(parse_value(key, "").err().unwrap_or_default());
     }
-    set_setting(key, &page_text(key, value)?, scope, has_session)
+    set_setting(key, &page_text(key, value)?, scope, may_loosen)
+}
+
+/// Whether storing this page value would loosen protection while a passkey exists; false for a
+/// value `set_from_page` would refuse anyway.
+pub(crate) fn page_loosens(key: &str, value: &Value, scope: Option<&str>) -> bool {
+    if !SETTINGS.iter().any(|(k, _, _)| *k == key) {
+        return false;
+    }
+    let Ok(new) = page_text(key, value).and_then(|v| parse_value(key, &v)) else {
+        return false;
+    };
+    let Ok((machine, scopes)) = security_doc() else {
+        return false;
+    };
+    let old = setting_in(&machine, &scopes, key, scope);
+    !tightens(key, &old, &new) && passkeys().unwrap_or(0) > 0
 }
 
 /// Every setting's effective value for a scope, as the page shows them.

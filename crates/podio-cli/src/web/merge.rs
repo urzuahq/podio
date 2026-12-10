@@ -119,9 +119,12 @@ fn handed_off(m: &Value) -> bool {
     })
 }
 
-/// The card the page showed must still be this todo's Merge card, unchanged.
+/// The card the page showed, which the body must name, must still be this todo's Merge card,
+/// unchanged.
 pub(super) fn same_card(app: &App, id: &str, card: Option<&str>) -> Result<(), Outcome> {
-    let Some(card) = card else { return Ok(()) };
+    let Some(card) = card.filter(|c| !c.is_empty()) else {
+        return Err(no(400, "name the card this acts on"));
+    };
     let store = app.ctx.open_read_only().map_err(|e| no(500, e))?;
     let doc =
         page::build(&store, clock::now_secs(), Github::Off).map_err(|e| no(500, e.to_string()))?;
@@ -774,7 +777,10 @@ pub(super) fn merge_batch(app: &App, login: &str, body: &Value, su: &StepUp) -> 
     if ids.len() != items.len() {
         return no(400, "a task is listed twice");
     }
-    if text(body, "card") != Some(batch_card(&body["items"]).as_str()) {
+    let Some(card) = text(body, "card").filter(|c| !c.is_empty()) else {
+        return no(400, "name the card this acts on");
+    };
+    if card != batch_card(&body["items"]) {
         return no(409, "the list changed; reload the page");
     }
     let auth = Auth::of(su);

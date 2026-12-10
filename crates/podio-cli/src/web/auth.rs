@@ -30,8 +30,11 @@ pub(crate) const STEP_UP_PATHS: &[&str] = &[
     "/approve-merge",
     "/merge-batch",
 ];
-/// Actions where only some cards need a step-up (a policy decision's answer); the action decides.
-const STEP_UP_SOME: &[&str] = &["/answer"];
+/// Actions where only some requests need a step-up (a policy decision's answer, a security
+/// setting that loosens protection); the action decides.
+const STEP_UP_SOME: &[&str] = &["/answer", SECURITY_SET];
+/// The one step-up path that acts on a setting rather than a card.
+pub(crate) const SECURITY_SET: &str = "/security/set";
 /// The `auth` stamp of an action taken with a step-up.
 pub(crate) const STEP_UP_AUTH: &str = "passkey+stepup";
 const CHALLENGE_TTL: Duration = Duration::from_secs(120);
@@ -712,12 +715,20 @@ impl Auth {
         if !takes_step_up(path) {
             return err("this action takes no step-up");
         }
-        if !action.is_object()
-            || action
-                .get("card")
+        if !action.is_object() {
+            return err("a step-up names the card it acts on");
+        }
+        let names = |k: &str| {
+            action
+                .get(k)
                 .and_then(Value::as_str)
-                .is_none_or(str::is_empty)
-        {
+                .is_some_and(|v| !v.is_empty())
+        };
+        if path == SECURITY_SET {
+            if !names("key") {
+                return err("a step-up names the setting it changes");
+            }
+        } else if !names("card") {
             return err("a step-up names the card it acts on");
         }
         let (rcr, state) = self.assertion_options(site, login)?;
@@ -1004,6 +1015,25 @@ mod tests {
                 }
             )
             .is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_security_step_up_names_the_setting_not_a_card() {
+        let (auth, site, _key, dir) = enrolled();
+        let ask = |body: Value| {
+            auth.step_up_options(
+                &site,
+                "me",
+                "tok",
+                Target {
+                    path: SECURITY_SET,
+                    body: &body,
+                },
+            )
+        };
+        assert!(ask(json!({"key": "page_auth", "value": "off"})).is_ok());
+        assert!(ask(json!({"value": "off", "card": "c"})).is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

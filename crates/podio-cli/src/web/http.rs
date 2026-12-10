@@ -383,12 +383,29 @@ fn handle(app: &App, method: &Method, path: &str, h: &HeaderMap, body: &[u8]) ->
         let sent = hdr(h, "x-podio-csrf").unwrap_or_default();
         auth::same(sent.as_bytes(), auth::csrf_for(token).as_bytes())
     };
-    if path == "/security/set" {
+    if path == auth::SECURITY_SET {
         let live = token.as_deref().filter(|_| session.is_some());
         if live.is_some_and(|t| !csrf_ok(t)) {
             return refuse(403, "the page's token is missing or stale; reload the page");
         }
-        let (status, out) = security::set(app, &login, &body, live.is_some());
+        let mut body = body;
+        let sent = body.as_object_mut().and_then(|o| o.remove("stepup"));
+        let stepped = if sent.is_some() || security::needs_step_up(app, &body) {
+            let Some(token) = live else {
+                return reply(
+                    401,
+                    &json!({"error": "sign in with your passkey", "auth": "required"}),
+                );
+            };
+            let target = auth::Target { path, body: &body };
+            match step_up(app, sent, &site, &login, token, target, now) {
+                Ok(s) => Some(s),
+                Err(r) => return r,
+            }
+        } else {
+            None
+        };
+        let (status, out) = security::set(app, &login, &body, live.is_some(), stepped.as_ref());
         eprintln!("podio serve: {path} by {login}: {status}");
         if status == 200 {
             app.rebuild(false);
@@ -437,28 +454,10 @@ fn handle(app: &App, method: &Method, path: &str, h: &HeaderMap, body: &[u8]) ->
     let mut body = body;
     let sent = body.as_object_mut().and_then(|o| o.remove("stepup"));
     let stepped = if auth::needs_step_up(path) || (path == "/answer" && sent.is_some()) {
-        let sent = sent.and_then(|v| serde_json::from_value::<auth::StepUpBody>(v).ok());
-        let checked = match sent {
-            Some(su) => app
-                .auth
-                .step_up(
-                    &su,
-                    &site,
-                    &login,
-                    &token,
-                    auth::Target { path, body: &body },
-                    now,
-                )
-                .map_err(|e| e.0),
-            None => Err("confirm this with your passkey".into()),
-        };
-        match checked {
+        let target = auth::Target { path, body: &body };
+        match step_up(app, sent, &site, &login, &token, target, now) {
             Ok(s) => Some(s),
-            Err(why) => {
-                eprintln!("podio serve: {path} by {login}: 401 step-up");
-                let (status, out) = actions::step_up_required(why);
-                return reply(status, &out);
-            }
+            Err(r) => return r,
         }
     } else {
         None
@@ -486,6 +485,32 @@ fn handle(app: &App, method: &Method, path: &str, h: &HeaderMap, body: &[u8]) ->
         ));
     }
     reply(status, &out)
+}
+
+/// Checks the `stepup` sent with an action against that exact action; the 401 to answer if it
+/// is missing or doesn't check out.
+fn step_up(
+    app: &App,
+    sent: Option<Value>,
+    site: &Site,
+    login: &str,
+    token: &str,
+    target: auth::Target<'_>,
+    now: i64,
+) -> Result<auth::StepUp, Response> {
+    let sent = sent.and_then(|v| serde_json::from_value::<auth::StepUpBody>(v).ok());
+    let checked = match sent {
+        Some(su) => app
+            .auth
+            .step_up(&su, site, login, token, target, now)
+            .map_err(|e| e.0),
+        None => Err("confirm this with your passkey".into()),
+    };
+    checked.map_err(|why| {
+        eprintln!("podio serve: {} by {login}: 401 step-up", target.path);
+        let (status, out) = actions::step_up_required(why);
+        reply(status, &out)
+    })
 }
 
 fn cookie_reply(body: &Value, cookie: &str) -> Response {
