@@ -3,6 +3,14 @@ use serde_json::{json, Map, Value};
 
 pub(super) type Res<T = ()> = Result<T, Error>;
 
+/// A refusal in a command's own words, as an error to return.
+pub(super) fn invalid(message: &str) -> Error {
+    Error::Invalid {
+        field: String::new(),
+        message: message.into(),
+    }
+}
+
 /// A command's refusal: printed as `podio: <message>`, exit 1.
 pub(super) fn die<T>(message: impl Into<String>) -> Res<T> {
     Err(Error::Invalid {

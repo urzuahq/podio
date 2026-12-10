@@ -121,6 +121,12 @@ fn setting_in(
         .unwrap_or_else(|| default_of(key))
 }
 
+/// One setting's effective value for a scope; the default when the file is unreadable.
+pub(crate) fn setting(key: &str, scope: Option<&str>) -> Value {
+    let (machine, scopes) = security_doc().unwrap_or_default();
+    setting_in(&machine, &scopes, key, scope)
+}
+
 fn settings_of(
     machine: &Map<String, Value>,
     scopes: &Map<String, Value>,

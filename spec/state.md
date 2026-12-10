@@ -70,6 +70,7 @@ The meta table read as one object is `$defs.meta`. Unknown meta keys are kept as
 | `last_pull` | time | | Central's last pull. | the engine |
 | `idle_since` | time | | Central went idle; absent while active. | the engine |
 | `pull_needed_since` | time | | A request arrived while central was idle. | the engine |
+| `pull_stalled` | strings | | The stalled threads the last pull saw, as `<tier> <name>`, sorted; a pull is new when this changes. | the engine |
 | **Page** | | | | |
 | `last_build` | time | | Last page build. | the engine |
 | `reported` | strings | | Settled items central has already been shown: `d<id>`, `t<id>done`, `t<id>skip`, `t<id>n<i>`. | the engine |

@@ -24,11 +24,11 @@ pub(super) fn owed_all(st: &State) -> Vec<&Value> {
         .collect()
 }
 
-pub(super) fn undelivered(st: &State) -> Result<Vec<&Value>> {
+pub(crate) fn undelivered(st: &State) -> Result<Vec<&Value>> {
     expiry::live(st, undelivered_all(st), "sent")
 }
 
-pub(super) fn owed(st: &State) -> Result<Vec<&Value>> {
+pub(crate) fn owed(st: &State) -> Result<Vec<&Value>> {
     expiry::live(st, owed_all(st), "sent")
 }
 

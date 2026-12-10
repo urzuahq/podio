@@ -24,15 +24,15 @@ fn with_domain(t: &Value) -> bool {
     }
 }
 
-fn for_user(t: &Value) -> bool {
+pub(super) fn for_user(t: &Value) -> bool {
     todo_open(t) && !with_domain(t)
 }
 
-fn pr_open(p: &Value) -> bool {
+pub(super) fn pr_open(p: &Value) -> bool {
     !matches!(text(p, "state"), Some("merged" | "closed"))
 }
 
-fn has_card(st: &State, url: &Value) -> bool {
+pub(super) fn has_card(st: &State, url: &Value) -> bool {
     st.list(Collection::Todos)
         .iter()
         .any(|t| for_user(t) && t.get("merge").and_then(|m| m.get("url")) == Some(url))
@@ -89,4 +89,13 @@ pub(super) fn owed(st: &State) -> Vec<&Value> {
                 && m.get("delivered") != Some(&Value::Bool(false))
         })
         .collect()
+}
+
+pub(super) fn live_domain(st: &State, name: Option<&str>) -> bool {
+    st.list(Collection::Threads).iter().any(|t| {
+        name.is_some()
+            && text(t, "name") == name
+            && text(t, "tier") == Some("domain")
+            && text(t, "state") != Some("done")
+    })
 }

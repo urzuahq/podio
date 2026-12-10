@@ -64,7 +64,6 @@ const UNPORTED: &[(&str, &str, &str)] = &[
     ("todo", "add", "--apply"),
     ("todo", "set", "--accept"),
     ("todo", "set", "--apply"),
-    ("thread", "retire-stewards", ""),
     ("page", "passkeys", ""),
 ];
 
@@ -166,7 +165,7 @@ mod tests {
         assert!(unported_form(&os(&["todo", "add", "t", "--accept=x"])));
         assert!(!unported_form(&os(&["todo", "add", "t"])));
         assert!(!unported_form(&os(&["todo", "list"])));
-        assert!(unported_form(&os(&[
+        assert!(!unported_form(&os(&[
             "thread",
             "retire-stewards",
             "--dry-run"
@@ -211,6 +210,17 @@ mod tests {
             &["guard", "report", "--since", "2026-12-01"],
         ] {
             assert_eq!(is_unknown(&known, &os(args)), Some(false), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn the_machine_and_page_commands_run_here() {
+        use clap::CommandFactory;
+        let known = crate::Cli::command();
+        for cmd in [
+            "hosts", "kit", "doctor", "security", "status", "launch", "build", "pull",
+        ] {
+            assert_eq!(is_unknown(&known, &os(&[cmd])), Some(false), "{cmd}");
         }
     }
 

@@ -542,6 +542,55 @@ pub(crate) static KEYS: &[Key] = &[
         Where::Scope,
         "how many ports from status.first_port a status page may take",
     ),
+    key(
+        "page.changes_shown",
+        COUNT,
+        "12",
+        Where::Scope,
+        "how many recent changes the status page lists",
+    ),
+    key(
+        "page.decided_shown",
+        COUNT,
+        "5",
+        Where::Scope,
+        "how many recent answers the status page lists",
+    ),
+    key(
+        "pull.stale_after",
+        Kind::Duration { never: false },
+        "\"24h\"",
+        Where::Scope,
+        "when an open decision or unanswered message counts as stale in a pull",
+    ),
+    key(
+        "pull.stall_after",
+        Kind::Duration { never: false },
+        "\"2h\"",
+        Where::Scope,
+        "idle, waiting or blocked this long counts as stalled",
+    ),
+    key(
+        "pull.overdue_after",
+        Kind::Duration { never: false },
+        "\"2h\"",
+        Where::Scope,
+        "when an hourly pull that hasn't arrived is a problem on the page",
+    ),
+    key(
+        "build.github_reserve_percent",
+        Kind::Integer { min: 0, max: 100 },
+        "5",
+        Where::Scope,
+        "a build skips GitHub reads below this percent of the rate limit left",
+    ),
+    key(
+        "build.github_parallel",
+        Kind::Integer { min: 1, max: 64 },
+        "8",
+        Where::Scope,
+        "how many PRs a build reads from GitHub at once",
+    ),
 ];
 
 /// Policy values from strictest to loosest.
