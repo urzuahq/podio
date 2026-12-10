@@ -134,9 +134,10 @@ fn body_of(card: &Value) -> String {
             .collect();
         let _ = write!(
             h,
-            "<p class=\"muted\">Applies to <code>{}</code>: {}</p><details class=\"patch\"><summary>The patch</summary><pre>{}</pre></details>",
+            "<p class=\"muted\">Applies to <code>{}</code>: {}</p><details class=\"patch\" data-key=\"patch:{}\"><summary>The patch</summary><pre>{}</pre></details>",
             esc(s(ap, "branch")),
             files.join(", "),
+            esc(s(card, "id")),
             esc(s(ap, "patch"))
         );
     }
@@ -283,6 +284,7 @@ fn actions_of(card: &Value) -> String {
         .filter_map(Value::as_str)
         .collect();
     let mut h = String::new();
+    let mut reason = false;
     for a in &acts {
         match *a {
             "review" => {
@@ -315,16 +317,27 @@ fn actions_of(card: &Value) -> String {
                     }
                     h.push_str(&button("answer", card, &r, &extra));
                 }
-                h.push_str("<details class=\"free\"><summary>Answer in your own words</summary><textarea maxlength=\"1000\" rows=\"3\"></textarea>");
-                h.push_str(&button("answer", card, "Send", &[("free", "1")]));
+                let _ = write!(h, "<details class=\"free\" data-key=\"free:{}\"><summary>Answer in your own words</summary><textarea data-field=\"free\" maxlength=\"1000\" rows=\"3\"></textarea>", esc(s(card, "id")));
+                h.push_str(&button(
+                    "answer",
+                    card,
+                    "Send",
+                    &[("free", "1"), ("field", "free")],
+                ));
                 h.push_str("</details>");
             }
             "accept" => h.push_str(&accept_button(card)),
-            "done" => h.push_str(&button("done", card, "Done", &[])),
-            "skip" => h.push_str(&button("skip", card, "Not doing", &[])),
+            "done" | "skip" => {
+                if !reason {
+                    reason = true;
+                    h.push_str("<textarea class=\"reason\" data-field=\"reason\" maxlength=\"1000\" rows=\"1\" placeholder=\"Reason (optional)\" aria-label=\"Reason\"></textarea>");
+                }
+                let label = if *a == "done" { "Done" } else { "Not doing" };
+                h.push_str(&button(a, card, label, &[("field", "reason")]));
+            }
             "note" => {
-                h.push_str("<details class=\"free\"><summary>Add a note</summary><textarea maxlength=\"1000\" rows=\"2\"></textarea>");
-                h.push_str(&button("note", card, "Save note", &[]));
+                let _ = write!(h, "<details class=\"free\" data-key=\"note:{}\"><summary>Add a note</summary><textarea data-field=\"note\" maxlength=\"1000\" rows=\"2\"></textarea>", esc(s(card, "id")));
+                h.push_str(&button("note", card, "Save note", &[("field", "note")]));
                 h.push_str("</details>");
             }
             "apply" => h.push_str(&apply_button(card)),
@@ -445,7 +458,7 @@ pub(super) fn page(scope: &str, doc: &Value, version: &str) -> String {
     let mut h = String::new();
     let _ = write!(
         h,
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>{} · podio</title><link rel=\"stylesheet\" href=\"/page.css\"><script src=\"/page.js\" defer></script></head><body data-version=\"{}\"><main>",
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>{} · podio</title><link rel=\"stylesheet\" href=\"/page.css\"><script src=\"/page.js\" defer></script></head><body data-version=\"{}\"><div id=\"notices\" class=\"notices\" role=\"status\" aria-live=\"polite\"></div><main>",
         esc(scope),
         esc(version)
     );
@@ -472,7 +485,7 @@ pub(super) fn page(scope: &str, doc: &Value, version: &str) -> String {
     };
     let _ = write!(
         h,
-        "<header><div class=\"scope\">{}</div><h1 class=\"headline\">{}</h1><div class=\"meta\"><span>built {}</span>{}</div><div id=\"auth\" class=\"auth\"></div></header>",
+        "<header><div class=\"scope\">{}</div><h1 class=\"headline\">{}</h1><div class=\"meta\"><span>built {}</span>{}<span id=\"live\" class=\"stale\" hidden>reconnecting…</span><span id=\"stale\" class=\"stale\" hidden>updated; <button type=\"button\" id=\"reload\">reload</button></span><button type=\"button\" id=\"theme\" class=\"theme\">Theme</button></div><div id=\"auth\" class=\"auth\"></div></header>",
         esc(scope),
         esc(&headline),
         when(doc, "at"),
@@ -501,19 +514,18 @@ pub(super) fn page(scope: &str, doc: &Value, version: &str) -> String {
         h.push_str(&card_html(c));
     }
     h.push_str("</section>");
-    let since = s(doc, "merged_since");
     let _ = write!(
         h,
-        "<section><h2>Merged and decided <span class=\"count\">{}</span></h2><p class=\"muted\">since {}</p><ul class=\"list\">",
+        "<section><details class=\"fold\" data-key=\"sec:merged\" open><summary><h2>Merged and decided <span class=\"count\">{}</span></h2></summary><p class=\"muted\">since {}</p><ul class=\"list\">",
         merged.len(),
-        esc(since)
+        when(doc, "merged_since")
     );
     for m in &merged {
         h.push_str(&merged_html(m));
     }
-    h.push_str("</ul></section>");
+    h.push_str("</ul></details></section>");
     if !domains.is_empty() {
-        h.push_str("<section><h2>With the domains</h2>");
+        h.push_str("<section><details class=\"fold\" data-key=\"sec:domains\" open><summary><h2>With the domains</h2></summary>");
         for d in &domains {
             let name = d
                 .get("domain")
@@ -525,13 +537,13 @@ pub(super) fn page(scope: &str, doc: &Value, version: &str) -> String {
                 .into_iter()
                 .flatten()
                 .collect();
-            let _ = write!(h, "<details class=\"domain\"><summary>{} <span class=\"count\">{}</span></summary><ul class=\"list\">", esc(name), items.len());
+            let _ = write!(h, "<details class=\"domain\" data-key=\"domain:{0}\"><summary>{0} <span class=\"count\">{1}</span></summary><ul class=\"list\">", esc(name), items.len());
             for i in items {
                 h.push_str(&item_html(i));
             }
             h.push_str("</ul></details>");
         }
-        h.push_str("</section>");
+        h.push_str("</details></section>");
     }
     h.push_str("</main></body></html>");
     h
