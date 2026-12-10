@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
+use super::review;
 use super::strategy::Provider;
 use super::taskmarket;
 
@@ -157,8 +158,16 @@ fn check(verb: Verb, v: &Value) -> Result<(), String> {
                 Some(_) => return Err("deliverable must be null or {repo, pr, head}".into()),
             }
             match obj.get("submissions") {
-                None | Some(Value::Array(_)) => Ok(()),
-                Some(_) => Err("submissions must be a list".into()),
+                None | Some(Value::Array(_)) => {}
+                Some(_) => return Err("submissions must be a list".into()),
+            }
+            match obj.get("review") {
+                None | Some(Value::Null) => {}
+                Some(r) => review::review_shape(r)?,
+            }
+            match obj.get("reviewer_trust") {
+                None | Some(Value::Null) => Ok(()),
+                Some(t) => review::ReviewerTrust::from_value(t).map(|_| ()),
             }
         }
         Verb::Confirm | Verb::Cancel if text("state").is_none() => {

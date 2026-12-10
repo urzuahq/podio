@@ -19,6 +19,10 @@ pub(crate) const PERSON: &[&str] = &["rulesets", "workflows", "secrets", "accept
 const CLASS_LEVELS: &[&str] = &["trust", "sample", "adaptive", "full"];
 const WAKE: &[&str] = &["never", "urgent", "default"];
 const PULL: &[&str] = &["ask", "hourly", "hourly-until-idle"];
+/// Reviewer kinds a class may require (RFC-4 section 4, RFC-6 section 4).
+pub(crate) const REVIEWERS: &[&str] = &["any", "named", "panel"];
+/// The top of the reviewer rating scale.
+pub(crate) const RATING_MAX: f64 = 5.0;
 const COUNT: Kind = Kind::Integer {
     min: 1,
     max: u64::MAX,
@@ -45,6 +49,8 @@ pub(crate) enum Kind {
     /// `name=value` pairs that may be empty, each checked by the pairing's rule.
     Pairs(Pairing),
     Amount,
+    /// A number from 0 to [`RATING_MAX`].
+    Rating,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,6 +87,7 @@ impl Kind {
             Kind::Map(_) | Kind::Pairs(_) => "map",
             Kind::Text => "text",
             Kind::Amount => "amount",
+            Kind::Rating => "rating",
         }
     }
 
@@ -115,6 +122,7 @@ impl Kind {
                     .into()
             }
             Kind::Amount => "a decimal amount such as 5 or 2.50".into(),
+            Kind::Rating => format!("a number from 0 to {RATING_MAX}, such as 3 or 4.5"),
         }
     }
 }
@@ -469,12 +477,68 @@ pub(crate) static KEYS: &[Key] = &[
         Where::Scope,
         "the adapter program and its arguments, for provider command or kind command",
     ),
+    Key {
+        name: "strategies.<name>.trust.rule",
+        kind: Kind::Enum(&["receipts", "review"]),
+        default: "null",
+        wher: Where::Scope,
+        about: "the trust rule a kind command strategy settles by",
+        aliases: &["strategies.<name>.trust"],
+    },
     key(
-        "strategies.<name>.trust",
-        Kind::Enum(&["receipts", "review"]),
+        "strategies.<name>.trust.floor.min_completed_jobs",
+        Kind::Integer {
+            min: 0,
+            max: u32::MAX as u64,
+        },
+        "5",
+        Where::Scope,
+        "the fewest completed jobs a reviewer needs for review-rule work to count",
+    ),
+    key(
+        "strategies.<name>.trust.floor.min_rating",
+        Kind::Rating,
+        "3",
+        Where::Scope,
+        "the lowest rating, out of 5, a reviewer needs for review-rule work to count",
+    ),
+    key(
+        "strategies.<name>.trust.classes.<class>.reviewer",
+        Kind::Enum(REVIEWERS),
+        "\"any\"",
+        Where::Scope,
+        "who may review a task of this class: any reviewer above the floor, a named one, or a panel",
+    ),
+    key(
+        "strategies.<name>.trust.classes.<class>.reviewers",
+        Kind::Names,
         "null",
         Where::Scope,
-        "the trust rule a kind command strategy settles by",
+        "the reviewers a named or panel class allows, as the provider names them",
+    ),
+    key(
+        "strategies.<name>.trust.classes.<class>.quorum",
+        Kind::Integer { min: 1, max: 100 },
+        "null",
+        Where::Scope,
+        "how many of a panel class's reviewers must agree; unset is all of them",
+    ),
+    key(
+        "strategies.<name>.trust.classes.<class>.floor.min_completed_jobs",
+        Kind::Integer {
+            min: 0,
+            max: u32::MAX as u64,
+        },
+        "null",
+        Where::Scope,
+        "this class's completed-jobs floor; unset uses the strategy's",
+    ),
+    key(
+        "strategies.<name>.trust.classes.<class>.floor.min_rating",
+        Kind::Rating,
+        "null",
+        Where::Scope,
+        "this class's rating floor, out of 5; unset uses the strategy's",
     ),
     key(
         "strategies.<name>.network",
@@ -649,7 +713,39 @@ fn matches(pattern: &str, name: &str) -> bool {
 /// The key `name` stands for, by its current name, an alias, or a name filling a `<name>` segment.
 pub(crate) fn find(name: &str) -> Option<&'static Key> {
     KEYS.iter()
-        .find(|k| matches(k.name, name) || k.aliases.contains(&name))
+        .find(|k| matches(k.name, name) || k.aliases.iter().any(|a| matches(a, name)))
+}
+
+/// The names `name` puts in `pattern`'s `<...>` segments, in order.
+fn filling<'a>(pattern: &str, name: &'a str) -> Vec<&'a str> {
+    pattern
+        .split('.')
+        .zip(name.split('.'))
+        .filter(|(p, _)| p.starts_with('<'))
+        .map(|(_, n)| n)
+        .collect()
+}
+
+/// `pattern` with its `<...>` segments filled by `names`, in order.
+fn filled(pattern: &str, names: &[&str]) -> String {
+    let mut names = names.iter();
+    pattern
+        .split('.')
+        .map(|p| {
+            if p.starts_with('<') {
+                names.next().copied().unwrap_or(p)
+            } else {
+                p
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+/// Each older name of `key` as stored for the concrete path `canon`.
+fn alias_paths(key: &Key, canon: &str) -> Vec<String> {
+    let names = filling(key.name, canon);
+    key.aliases.iter().map(|a| filled(a, &names)).collect()
 }
 
 fn default_of(key: &Key) -> Value {
@@ -723,6 +819,7 @@ fn validate(key: &Key, v: &Value) -> Result<(), String> {
         }),
         Kind::Text => v.as_str().is_some_and(is_word),
         Kind::Amount => v.as_str().is_some_and(is_amount),
+        Kind::Rating => v.as_f64().is_some_and(|r| (0.0..=RATING_MAX).contains(&r)),
         Kind::Freshness => v.as_str().is_some_and(|s| {
             s == "always"
                 || s == "on-pull"
@@ -785,6 +882,11 @@ pub(crate) fn parse_input(key: &Key, text: &str) -> Result<Value, String> {
             json!(text.parse::<u64>().map_err(|_| wrong())?)
         }
         Kind::Integer { .. } => json!(text.parse::<u64>().map_err(|_| wrong())?),
+        Kind::Rating if !is_amount(text) => return Err(wrong()),
+        Kind::Rating => match text.parse::<u64>() {
+            Ok(n) => json!(n),
+            Err(_) => json!(text.parse::<f64>().map_err(|_| wrong())?),
+        },
         Kind::Bool => match text {
             "true" => json!(true),
             "false" => json!(false),
@@ -818,17 +920,20 @@ fn at<'a>(root: &'a Map<String, Value>, path: &str) -> Option<&'a Value> {
 pub(crate) fn repo_raw<'a>(doc: &'a Value, name: &str) -> Option<&'a Value> {
     let key = find(name)?;
     let root = doc.as_object()?;
-    std::iter::once(concrete(key, name))
-        .chain(key.aliases.iter().map(|a| (*a).to_string()))
+    let canon = concrete(key, name);
+    std::iter::once(canon.clone())
+        .chain(alias_paths(key, &canon))
         .find_map(|n| at(root, &n))
 }
 
 /// The stored path for `name`: itself when it fills a `<name>` segment, else the key's current name.
 pub(crate) fn concrete(key: &Key, name: &str) -> String {
     if matches(key.name, name) {
-        name.to_string()
-    } else {
-        key.name.to_string()
+        return name.to_string();
+    }
+    match key.aliases.iter().find(|a| matches(a, name)) {
+        Some(a) => filled(key.name, &filling(a, name)),
+        None => key.name.to_string(),
     }
 }
 
@@ -843,8 +948,8 @@ pub(crate) fn resolve(
     let key = find(name)
         .ok_or_else(|| format!("unknown key {name}; `podio config --defaults` lists the keys"))?;
     let canon = concrete(key, name);
-    let names: Vec<String> = std::iter::once(canon)
-        .chain(key.aliases.iter().map(|a| (*a).to_string()))
+    let names: Vec<String> = std::iter::once(canon.clone())
+        .chain(alias_paths(key, &canon))
         .collect();
     let layers = [
         (
@@ -858,9 +963,15 @@ pub(crate) fn resolve(
         let Some(root) = root.filter(|_| allowed) else {
             continue;
         };
+        // An older name holding an object is the parent of the current name, not an old value.
         let set: Vec<(&String, &Value)> = names
             .iter()
-            .filter_map(|n| at(root, n).filter(|v| !v.is_null()).map(|v| (n, v)))
+            .enumerate()
+            .filter_map(|(i, n)| {
+                at(root, n)
+                    .filter(|v| !v.is_null() && (i == 0 || !v.is_object()))
+                    .map(|v| (n, v))
+            })
             .collect();
         let Some((_, first)) = set.first() else {
             continue;
@@ -911,14 +1022,32 @@ pub(crate) fn put(meta: &mut Map<String, Value>, path: &str, value: Value) {
         return;
     };
     let mut cur = meta;
+    let mut walked = String::new();
     for p in parents {
+        if !walked.is_empty() {
+            walked.push('.');
+        }
+        walked.push_str(p);
         let e = cur.entry(*p).or_insert_with(|| json!({}));
         if !e.is_object() {
-            *e = json!({});
+            let old = std::mem::replace(e, json!({}));
+            if let Some(rest) = renamed_under(&walked) {
+                put(e.as_object_mut().expect("just made an object"), &rest, old);
+            }
         }
         cur = e.as_object_mut().expect("just made an object");
     }
     cur.insert((*last).into(), value);
+}
+
+/// Where a value stored at `path`, an older name of a key now nested under it, moves to: the
+/// rest of that key's path, so `strategies.x.trust: review` becomes `strategies.x.trust.rule`.
+fn renamed_under(path: &str) -> Option<String> {
+    KEYS.iter().find_map(|k| {
+        let alias = k.aliases.iter().find(|a| matches(a, path))?;
+        let canon = filled(k.name, &filling(alias, path));
+        canon.strip_prefix(&format!("{path}.")).map(str::to_string)
+    })
 }
 
 #[derive(clap::Args)]
@@ -1300,6 +1429,61 @@ mod tests {
         assert_eq!(
             Value::Object(meta),
             json!({"report": {"github": true, "freshness": "on-pull"}, "domains": {"api": {"prs": "web"}}})
+        );
+    }
+
+    #[test]
+    fn a_trust_word_is_the_rule_and_moves_when_a_floor_is_set_under_it() {
+        let key = find("strategies.pool.trust").expect("the older name");
+        assert_eq!(key.name, "strategies.<name>.trust.rule");
+        assert_eq!(
+            concrete(key, "strategies.pool.trust"),
+            "strategies.pool.trust.rule"
+        );
+        let mut meta = no_meta();
+        put(&mut meta, "strategies.pool.trust", json!("review"));
+        let rule = |m: &Map<String, Value>| {
+            resolve("strategies.pool.trust.rule", None, m)
+                .expect("a key")
+                .value
+        };
+        assert_eq!(rule(&meta), json!("review"));
+        put(
+            &mut meta,
+            "strategies.pool.trust.floor.min_rating",
+            json!(4.5),
+        );
+        assert_eq!(
+            Value::Object(meta.clone()),
+            json!({"strategies": {"pool": {"trust": {"rule": "review", "floor": {"min_rating": 4.5}}}}})
+        );
+        assert_eq!(rule(&meta), json!("review"));
+        let floor = resolve("strategies.pool.trust.floor.min_rating", None, &meta).expect("a key");
+        assert_eq!((floor.value, floor.invalid), (json!(4.5), false));
+        let jobs = resolve(
+            "strategies.pool.trust.classes.guarded.floor.min_completed_jobs",
+            None,
+            &meta,
+        )
+        .expect("a key");
+        assert_eq!((jobs.value, jobs.source), (Value::Null, Source::Default));
+    }
+
+    #[test]
+    fn ratings_are_numbers_up_to_five() {
+        let key = find("strategies.x.trust.floor.min_rating").expect("a key");
+        assert_eq!(parse_input(key, "3"), Ok(json!(3)));
+        assert_eq!(parse_input(key, "4.5"), Ok(json!(4.5)));
+        for bad in ["5.5", "-1", "nan", "inf", "1e0", "", "three"] {
+            assert!(parse_input(key, bad).is_err(), "{bad}");
+        }
+        assert_eq!(
+            default_value("strategies.x.trust.floor.min_completed_jobs"),
+            json!(5)
+        );
+        assert_eq!(
+            default_value("strategies.x.trust.floor.min_rating"),
+            json!(3)
         );
     }
 

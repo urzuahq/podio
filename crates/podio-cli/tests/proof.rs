@@ -817,3 +817,38 @@ fn settle_at_head_passes_partial_and_blocked_through() {
         assert_eq!(json_out(&o)["status"], status);
     }
 }
+
+#[test]
+fn a_subagent_only_scope_settles_by_receipts_as_before() {
+    let e = Env::new();
+    let id = e.prove(&["true"]);
+    let (file, pr) = done_at(&e, &id);
+    let before = json_out(&e.run("domain/web", &["settle", &file, "--pr", &pr]));
+    assert_eq!(before["status"], "verified", "{before}");
+    let o = e.run(
+        "central",
+        &[
+            "config",
+            "set",
+            "strategies.outsourced.trust.floor.min_completed_jobs",
+            "100",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let after = json_out(&e.run("domain/web", &["settle", &file, "--pr", &pr]));
+    assert_eq!(after, before, "a floor changes nothing for receipts work");
+
+    let rid = after["receipt"].as_str().unwrap();
+    let record = json_out(&e.run("domain/web", &["receipt", "show", rid]));
+    assert_eq!(record["executor"]["trust"], "receipts", "{record}");
+    assert!(record.get("reason_code").is_none(), "{record}");
+    let steps: Vec<&str> = record["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["step"].as_str().unwrap())
+        .collect();
+    assert_eq!(steps, ["pr", "receipt"], "{record}");
+    let o = e.run("domain/web", &["task", "show", "api-17"]);
+    assert_eq!(o.status.code(), Some(1), "settling writes no task row");
+}

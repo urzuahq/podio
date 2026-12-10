@@ -8,13 +8,13 @@ A domain hands a piece of work to a short-lived task agent. The task agent ends 
 
 | `outcome` | Required | Meaning | The domain's next step |
 |---|---|---|---|
-| `done` | `summary`, `pr`, `receipts` (at least one) | The work is finished at the exact PR head. | Verify the receipts against `pr.head` ([receipt.md](receipt.md)), then the PR flow. |
+| `done` | `summary`, `pr`, and `receipts` (at least one) or `review` | The work is finished at the exact PR head. | Verify the receipts against `pr.head` ([receipt.md](receipt.md)), or the review ([below](#the-review-rule)), then the PR flow. |
 | `partial` | `summary`, `left`, `reason` | Some of the work is finished; `left` lists what isn't. | A follow-up task for `left`. |
 | `blocked` | `reason`, `needs` | Nothing usable; the agent says what it would need. | A decision, an access grant, or a message to whoever owns `needs`. |
 
 A task whose premise turns out to be wrong is `blocked` with `needs.kind: decision`.
 
-`done` must not carry `left` or `needs`. `partial` must not carry `needs`. `blocked` must not carry `receipts` or `left`. A `partial` may carry `pr` and `receipts` for the part that is finished.
+`done` must not carry `left` or `needs`. `partial` must not carry `needs` or `review`. `blocked` must not carry `receipts`, `left` or `review`. A `partial` may carry `pr` and `receipts` for the part that is finished.
 
 ## Fields
 
@@ -28,12 +28,13 @@ A task whose premise turns out to be wrong is `blocked` with `needs.kind: decisi
 - `left`: the parts not done, one item each.
 - `reason`: why the agent stopped.
 - `needs.kind`: `access`, `decision`, `other_domain`, `information` or `other`. `needs.detail` says exactly what.
+- `review`: for work settled by the `review` rule, the review it rests on: `reviewer`, who reviewed, and `submission`, the id of the submission the review chose, each 1 to 200 characters, as `podio task collect` reported them.
 
 No other fields are allowed, so a typo fails validation instead of being ignored.
 
 ## Rules
 
-1. A settlement is a claim. `done` counts only once its receipts verify against `pr.head`, and, where the repo has CI, its required checks are green at that same head.
+1. A settlement is a claim. `done` counts only once its receipts verify against `pr.head`, or, for work settled by review, once the review it cites holds ([below](#the-review-rule)), and, where the repo has CI, its required checks are green at that same head.
 2. The domain may audit any `done` by re-running a receipt (see [receipt.md](receipt.md#audits)). A failed audit turns the task back into `partial`.
 3. For outside agents, `done` and verified releases payment, `partial` releases part by what verifies, and `blocked` refunds.
 
@@ -62,10 +63,23 @@ The id in the report names a settlement record, kept in the scope's store as a `
 
 - `record`: `1`. `id`: `r_` and the hex SHA-256 of the record without `id`, serialized as in [receipt.md](receipt.md#the-id).
 - `task`, `outcome` (the agent's) and `status` (the report's).
-- `executor`: `{id, model, trust}`; `trust` is `receipts` (RFC-4 §4).
+- `executor`: `{id, model, trust}`; `trust` is `receipts`, or `review` ([below](#the-review-rule)) (RFC-4 §4).
 - `repo`, `head` and `tree`: the PR head checked and its tree, null when it couldn't be read.
 - `steps`: `{step, ok, problems, evidence}`, plus `receipt` on a receipt step. A receipt step's evidence is the receipt's `tree`, `command`, `exit_code`, `duration_ms` and `output_sha256`, or null when there was no receipt.
 - `reason`: the report's `next_action_reason`.
 - `settlement`: the settlement as given.
 
 Settling the same settlement at the same head again gives the same id and keeps one record. Audits and cost are not on the record yet.
+
+## The review rule
+
+A task whose row in the scope's task table ([state.md](state.md#tasks-rfc-4-new)) has `rule: review`, or a settlement that cites a `review`, settles by the review rule (RFC-4 section 4): podio checks the review, not the work. `podio settle --pr` then adds two steps after the `pr` step and any receipt steps (receipts a review settlement cites are checked as usual):
+
+- **`review`** (check 1, the review happened): the task's row settles by review; the settlement cites a review; `podio task collect` recorded one for this attempt's handle; its verdict is `approve`; the settlement's `reviewer` and `submission` are the recorded ones (the reviewer compared without case); and the chosen submission pins a pull request at the `--pr` repo and head. Evidence: the row's `handle`, the recorded `review`, and the `chosen` candidate.
+- **`reviewer_floor`** (check 2, the reviewer met the floor): the row records the task's `class`; the class lets this reviewer review it (`any`, one of its `named` reviewers, or a `panel` with a quorum of 1); a record of this reviewer was read; and it meets the class's floor ([task.md](task.md#trust-floors)). Evidence: the `class`, the `policy` and the `reviewer_trust` read.
+
+Checks 3 and 4 (the payout matches the review; the merged head is the reviewed one) run when the payout is confirmed.
+
+On the record, `executor.trust` is `review` and `reason_code` is the code of the step that failed first, when it declares one (RFC-6 section 3), else null: `reviewer_below_floor` for a reviewer the class doesn't allow, an unread record or a record under the floor, and `head_moved` when the review chose another head. `next_action_reason` then starts with that code instead of the step's name. Numbers that aren't whole, such as ratings, are written in the record's evidence as their decimal text (`"4.25"`), because its id hashes integers only. A receipts settlement's record has no `reason_code` and is unchanged.
+
+A task with no row, a settlement without a `review` for a task that settles by review, or a `review` for one that settles by receipts, fails the `review` step. A domain settles only its own tasks by review (another domain's is refused, exit 2). A `verified` or `failed` review settlement moves the row's `state` to match and records its `settlement` id and `reason_code`; a `cancelled` row stays cancelled. Without `--pr`, `podio settle` refuses a settlement that cites a review and any task that settles by review.

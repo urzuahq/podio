@@ -311,11 +311,16 @@ Each says whether the running engine already has it. All are optional to a reade
 | `content_id` | `sha256:<hex>` | The task document's content id ([task.md](task.md#content-id)). | the engine, at dispatch |
 | `market` | object | The provider's last report: its `state`, when it was `checked`, and its own detail. | the engine, from `dispatch`, `status`, `collect` |
 | `candidates` | list of `{submission, worker, repo, pr, head, repo_matches, winner}` | Each submission's pinned pull request head. | the engine, from `collect` |
+| `class` | string | The task's risk class. | the engine, at dispatch |
+| `review_policy` | `{class, reviewer, reviewers, quorum, floor: {min_completed_jobs, min_rating}}` or null | Who may review the task and the floor they must meet, as dispatched; null for a `receipts` strategy ([task.md](task.md#trust-floors)). | the engine, at dispatch |
+| `review` | `{handle, reviewer, verdict, submission}` or null | The review the provider reported for the attempt `handle`: who, `approve`, `reject` or `partial`, and the submission it chose. | the engine, from `collect` |
+| `reviewer_trust` | `{reviewer, completed_jobs, rating, source, read_at}` or null | The reviewer's record when `collect` read it; `rating` out of 5, null while unrated. | the engine, from `collect` |
+| `settlement`, `reason_code` | `r_<hex>`; string or null | The last review settlement's record and its reason code. | the engine, from `settle` |
 | **`dispatched_at`**, `updated` | time | | the engine |
 
 `executor` holds the strategy's name (RFC-6 renamed executors to strategies; the field keeps its name). `status` moves `state` forward only: `open` keeps `dispatched`, `working`, `submitted` and `accepted` make it `running`, `expired` makes it `failed` and `cancelled` makes it `cancelled`; `collect` makes it `collected` once any submission is in. A task is dispatched again only as a higher `attempt`, and only once its row is `failed` or `cancelled`.
 
-The task document, the settlement and `settle`'s steps are not copied into the row: the settlement is its `settlement` event (keyed by task id) and the verdict its state. The running engine has `settlement` events but no `tasks` collection.
+The task document, the settlement and `settle`'s steps are not copied into the row: the settlement is its `settlement` event (keyed by task id), or its `settlement.record` for a task settled by review, and the verdict its state. The running engine has `settlement` events but no `tasks` collection.
 
 ### Brief: re-reading state before reporting to the person
 

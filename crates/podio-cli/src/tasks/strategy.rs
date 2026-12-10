@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use serde_json::{Map, Value};
 
+use super::review::{self, Trust};
 use crate::settings::{self, Span};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,7 +47,7 @@ impl Provider {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Strategy {
     pub name: String,
     pub kind: Kind,
@@ -55,6 +56,8 @@ pub(crate) struct Strategy {
     /// None for `subagent`, which runs on the scope's own machines.
     pub provider: Option<Provider>,
     pub timeout: Duration,
+    /// The trust floors; read only for a strategy that settles by review.
+    pub floors: Trust,
 }
 
 fn valid_name(name: &str) -> bool {
@@ -66,7 +69,7 @@ fn valid_name(name: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
 }
 
-fn value(meta: &Map<String, Value>, name: &str, field: &str) -> Result<Value, String> {
+pub(super) fn value(meta: &Map<String, Value>, name: &str, field: &str) -> Result<Value, String> {
     let r = settings::resolve(&format!("strategies.{name}.{field}"), None, meta)?;
     if r.invalid {
         return Err(r.problems.join("; "));
@@ -110,11 +113,13 @@ pub(crate) fn resolve(name: &str, meta: &Map<String, Value>) -> Result<Strategy,
     let (trust, provider) = match kind {
         Kind::Subagent => ("receipts".to_string(), None),
         Kind::Command => {
-            let trust = value(meta, name, "trust")?
+            let trust = value(meta, name, "trust.rule")?
                 .as_str()
                 .map(str::to_string)
                 .ok_or_else(|| {
-                    format!("strategy {name} is kind command and needs strategies.{name}.trust")
+                    format!(
+                        "strategy {name} is kind command and needs strategies.{name}.trust.rule"
+                    )
                 })?;
             (trust, Some(Provider::Command(command()?)))
         }
@@ -142,12 +147,18 @@ pub(crate) fn resolve(name: &str, meta: &Map<String, Value>) -> Result<Strategy,
             ("review".to_string(), Some(provider))
         }
     };
+    let floors = if trust == "review" {
+        review::trust(meta, name)?
+    } else {
+        Trust::default()
+    };
     Ok(Strategy {
         name: name.to_string(),
         kind,
         trust,
         provider,
         timeout: Duration::from_secs(secs),
+        floors,
     })
 }
 

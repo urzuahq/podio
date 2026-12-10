@@ -51,6 +51,15 @@
         "detail": { "type": "string", "minLength": 1, "maxLength": 2000 }
       },
       "additionalProperties": false
+    },
+    "review": {
+      "type": "object",
+      "required": ["reviewer", "submission"],
+      "properties": {
+        "reviewer": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "submission": { "type": "string", "minLength": 1, "maxLength": 200 }
+      },
+      "additionalProperties": false
     }
   },
   "additionalProperties": false,
@@ -58,18 +67,19 @@
     {
       "if": { "properties": { "outcome": { "const": "done" } } },
       "then": {
-        "required": ["summary", "pr", "receipts"],
+        "required": ["summary", "pr"],
+        "anyOf": [{ "required": ["receipts"] }, { "required": ["review"] }],
         "properties": { "receipts": { "minItems": 1 } },
         "not": { "anyOf": [{ "required": ["left"] }, { "required": ["needs"] }] }
       }
     },
     {
       "if": { "properties": { "outcome": { "const": "partial" } } },
-      "then": { "required": ["summary", "left", "reason"], "not": { "required": ["needs"] } }
+      "then": { "required": ["summary", "left", "reason"], "not": { "anyOf": [{ "required": ["needs"] }, { "required": ["review"] }] } }
     },
     {
       "if": { "properties": { "outcome": { "const": "blocked" } } },
-      "then": { "required": ["reason", "needs"], "not": { "anyOf": [{ "required": ["receipts"] }, { "required": ["left"] }] } }
+      "then": { "required": ["reason", "needs"], "not": { "anyOf": [{ "required": ["receipts"] }, { "required": ["left"] }, { "required": ["review"] }] } }
     }
   ],
   "$defs": {

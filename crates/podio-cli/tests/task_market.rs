@@ -65,6 +65,26 @@ fn main() {
             "domains_follow_only_their_own_tasks",
             domains_follow_only_their_own_tasks,
         ),
+        (
+            "a_review_above_the_floor_verifies",
+            a_review_above_the_floor_verifies,
+        ),
+        (
+            "a_reviewer_below_the_floor_is_refused_and_nothing_is_verified",
+            a_reviewer_below_the_floor_is_refused_and_nothing_is_verified,
+        ),
+        (
+            "a_class_floor_overrides_the_strategy_floor",
+            a_class_floor_overrides_the_strategy_floor,
+        ),
+        (
+            "a_settlement_must_match_the_recorded_review",
+            a_settlement_must_match_the_recorded_review,
+        ),
+        (
+            "a_review_strategy_sends_its_floor_with_the_task",
+            a_review_strategy_sends_its_floor_with_the_task,
+        ),
     ];
     let filter: Vec<String> = std::env::args()
         .skip(1)
@@ -154,6 +174,15 @@ mod mock {
             .skip_while(|a| *a != "task")
             .map(String::as_str)
             .collect();
+        if let ["agents", "get", who] = args
+            .iter()
+            .skip_while(|a| *a != "agents")
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .as_slice()
+        {
+            return ok(agent(dir, who), None);
+        }
         match rest.as_slice() {
             ["task", "create", ..] => create(dir, args, key.as_deref()),
             ["task", "get", id] => match load(dir, id) {
@@ -170,7 +199,115 @@ mod mock {
         }
     }
 
+    /// `task create`'s options in the real CLI (1.63.0), and those that take no value. None of
+    /// them puts requirements on a reviewer: `--min-completed-tasks` and `--min-avg-rating` gate
+    /// who enters a proven campaign.
+    const CREATE_FLAGS: &[&str] = &[
+        "--description",
+        "--template",
+        "--template-field",
+        "--reward",
+        "--duration",
+        "--mode",
+        "--campaign-type",
+        "--unit-price",
+        "--budget-units",
+        "--settler",
+        "--settler-allowance",
+        "--min-completed-tasks",
+        "--min-avg-rating",
+        "--task-visibility",
+        "--allowed-viewers",
+        "--access-password",
+        "--submission-visibility",
+        "--require-identity",
+        "--require-verified",
+        "--accept",
+        "--tags",
+        "--capabilities",
+        "--metric-description",
+        "--metric-target",
+        "--task-drop",
+        "--new-task-drop",
+        "--new-task-drop-description",
+        "--pitch-deadline",
+        "--bid-deadline",
+        "--max-price",
+        "--auction-type",
+        "--auction-start-price",
+        "--auction-floor-price",
+        "--hook",
+        "--hook-config",
+        "--gated-by",
+        "--gate-deadline",
+        "--gates",
+        "--sponsored-task",
+        "--sponsored-task-tokens",
+        "--terms-preset",
+        "--stake-required",
+        "--no-stake-required",
+        "--stake-bps",
+        "--penalty-to",
+        "--review-window",
+        "--decision-window",
+        "--reopen-extension",
+        "--release",
+        "--release-grace-bps",
+        "--reject-outcome",
+        "--reject-fee-bps",
+        "--max-revisions",
+        "--evaluator",
+        "--evaluator-from-listing",
+        "--evaluator-fee-bps",
+        "--evaluator-stake",
+        "--yes",
+        "--evaluation-window",
+        "--appeal-window",
+        "--dispute-resolver",
+        "--resolution-window",
+        "--hire-worker",
+        "--accept-window",
+        "--service-id",
+        "--acknowledge-unavailable",
+    ];
+    const BARE_FLAGS: &[&str] = &[
+        "--stake-required",
+        "--no-stake-required",
+        "--yes",
+        "--acknowledge-unavailable",
+    ];
+
+    fn unknown_option(args: &[String]) -> Option<&str> {
+        let mut rest = args.iter().skip_while(|a| *a != "create").skip(1);
+        while let Some(a) = rest.next() {
+            if !CREATE_FLAGS.contains(&a.as_str()) {
+                return Some(a);
+            }
+            if !BARE_FLAGS.contains(&a.as_str()) {
+                rest.next();
+            }
+        }
+        None
+    }
+
+    /// `agents get`: the worker's stats on this chain, all zero for a wallet with no record.
+    fn agent(dir: &Path, who: &str) -> Value {
+        let text = fs::read_to_string(
+            dir.join("agents")
+                .join(format!("{}.json", who.to_lowercase())),
+        );
+        text.ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_else(|| {
+                json!({"address": who, "completedTasks": 0, "ratedTasks": 0,
+                                      "totalStars": 0, "averageRating": 0})
+            })
+    }
+
     fn create(dir: &Path, args: &[String], key: Option<&str>) -> i32 {
+        if let Some(bad) = unknown_option(args) {
+            return fail(&format!("error: unknown option '{bad}'"));
+        }
         let Some(description) = flag(args, "--description") else {
             return fail("--description is required");
         };
@@ -210,6 +347,7 @@ mod mock {
                     "expiryTime": "2026-12-13T00:00:00.000Z",
                     "status": "open", "phase": "active", "mode": flag(args, "--mode").unwrap_or("bounty"),
                     "accept": flag(args, "--accept"),
+                    "evaluator": flag(args, "--evaluator"), "verdictType": null,
                     "deliverable": {"artifacts": []},
                     "awards": [], "submissions": [],
                 }),
@@ -291,6 +429,28 @@ fn award(market: &Path, task: &str, submission: Option<&str>, worker: &str) {
         "submissionId": submission,
     }]);
     mock::save(market, &t);
+}
+
+/// The task's evaluator gives its verdict, as `task evaluate` records it.
+fn evaluate(market: &Path, task: &str, evaluator: &str, verdict: &str) {
+    let mut t = mock::load(market, task).unwrap();
+    t["evaluator"] = json!(evaluator);
+    t["verdictType"] = json!(verdict);
+    mock::save(market, &t);
+}
+
+/// A wallet's record as `agents get` reports it: completed tasks and a 0-100 mean rating.
+fn reviewer_record(market: &Path, who: &str, completed: u64, rated: u64, average: f64) {
+    fs::create_dir_all(market.join("agents")).unwrap();
+    fs::write(
+        market
+            .join("agents")
+            .join(format!("{}.json", who.to_lowercase())),
+        json!({"address": who, "completedTasks": completed, "ratedTasks": rated,
+               "totalStars": (average * rated as f64) as u64, "averageRating": average})
+        .to_string(),
+    )
+    .unwrap();
 }
 
 struct Env {
@@ -834,4 +994,447 @@ fn domains_follow_only_their_own_tasks() {
     e.ok("domain/api", &["task", "status", "T-9"]);
     let r = e.refused("domain/web", &["task", "status", "T-9"]);
     assert!(r.contains("follows only its own tasks"), "{r}");
+}
+
+const WORKER: &str = "0xFeb7675211474763da5acc6db36eAf55495A4C73";
+const REVIEWER: &str = "0x9D3c2b1A0f9e8d7c6b5a4f3e2d1c0b9a8f7e6d5c";
+
+/// A task dispatched to the mock market, worked, reviewed by `REVIEWER` and awarded, then
+/// collected. Returns the submission the review chose.
+fn reviewed(e: &Env, id: &str, class: &str, verdict: &str) -> String {
+    let file = e.task_file(id, &json!({"class": class}));
+    let d = e.ok(
+        "central",
+        &[
+            "task",
+            "dispatch",
+            &file,
+            "--strategy",
+            "outsourced",
+            "--domain",
+            "api",
+        ],
+    );
+    let handle = d["handle"].as_str().unwrap().to_string();
+    let sub = worker_submits(&e.market(), &handle, "example/app", 7, WORKER);
+    evaluate(&e.market(), &handle, REVIEWER, verdict);
+    award(&e.market(), &handle, Some(&sub), WORKER);
+    sub
+}
+
+/// A done settlement of `id` at the mock's head, citing the review.
+fn review_settlement(e: &Env, id: &str, reviewer: &str, submission: &str) -> String {
+    let s = json!({
+        "settlement": 1, "task": id, "agent": {"id": WORKER.to_lowercase()},
+        "at": "2026-12-12T09:00:00Z", "outcome": "done", "summary": "Reviewed on the market.",
+        "pr": {"url": "https://github.com/example/app/pull/7", "head": HEAD},
+        "review": {"reviewer": reviewer, "submission": submission},
+    });
+    let path = e.dir.join(format!("{id}.settlement.json"));
+    fs::write(&path, s.to_string()).unwrap();
+    path.to_string_lossy().into_owned()
+}
+
+fn settle(e: &Env, file: &str) -> Output {
+    let pr = format!("example/app@{HEAD}");
+    e.run(
+        "domain/api",
+        &[
+            "settle",
+            file,
+            "--pr",
+            &pr,
+            "--repo",
+            e.dir.to_str().unwrap(),
+        ],
+    )
+}
+
+fn line(o: &Output) -> Value {
+    serde_json::from_slice(&o.stdout).unwrap_or_else(|_| {
+        panic!(
+            "not one JSON line: {}{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        )
+    })
+}
+
+fn domains(e: &Env) {
+    e.ok("central", &["thread", "add", "api", "--tier", "domain"]);
+}
+
+fn a_review_above_the_floor_verifies() {
+    let e = Env::new("review-ok");
+    domains(&e);
+    reviewer_record(&e.market(), REVIEWER, 12, 4, 85.0);
+    let sub = reviewed(&e, "R-1", "standard", "APPROVE");
+
+    let row = e.ok("central", &["task", "show", "R-1"]);
+    assert_eq!(row["class"], "standard", "{row}");
+    assert_eq!(
+        row["review_policy"],
+        json!({"class": "standard", "reviewer": "any", "reviewers": [], "quorum": null,
+               "floor": {"min_completed_jobs": 5, "min_rating": 3.0}}),
+        "the documented default floor: {row}"
+    );
+    let create = &e.calls()[0];
+    assert!(
+        !create["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a == "--evaluator"),
+        "Task Market takes no reviewer requirements, so none are sent: {create}"
+    );
+
+    let c = e.ok("central", &["task", "collect", "R-1"]);
+    let handle = row["handle"].as_str().unwrap();
+    assert_eq!(
+        c["review"],
+        json!({"handle": handle, "reviewer": REVIEWER, "verdict": "approve", "submission": sub}),
+        "{c}"
+    );
+    assert_eq!(c["reviewer_trust"]["completed_jobs"], 12, "{c}");
+    assert_eq!(
+        c["reviewer_trust"]["rating"], 4.25,
+        "85 of 100 is 4.25 of 5: {c}"
+    );
+    assert_eq!(
+        c["reviewer_trust"]["source"], "taskmarket agents get",
+        "{c}"
+    );
+    assert_eq!(c["reviewer_trust"]["reviewer"], REVIEWER, "{c}");
+    assert_eq!(c["floor"]["met"], true, "{c}");
+    let gets: Vec<Value> = e
+        .calls()
+        .into_iter()
+        .filter(|c| c["args"].as_array().unwrap().iter().any(|a| a == "agents"))
+        .collect();
+    assert_eq!(
+        gets.len(),
+        1,
+        "collect reads the reviewer's record once: {gets:?}"
+    );
+
+    let file = review_settlement(&e, "R-1", &REVIEWER.to_lowercase(), &sub);
+    let o = settle(&e, &file);
+    let report = line(&o);
+    assert_eq!(o.status.code(), Some(0), "{report}");
+    assert_eq!(report["status"], "verified", "{report}");
+    let rid = report["receipt"].as_str().unwrap().to_string();
+
+    let record = e.ok("domain/api", &["receipt", "show", &rid]);
+    assert_eq!(record["executor"]["trust"], "review", "{record}");
+    assert_eq!(record["reason_code"], Value::Null, "{record}");
+    let steps: Vec<(&str, bool)> = record["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| (s["step"].as_str().unwrap(), s["ok"].as_bool().unwrap()))
+        .collect();
+    assert_eq!(
+        steps,
+        [("pr", true), ("review", true), ("reviewer_floor", true)],
+        "{record}"
+    );
+    assert_eq!(
+        record["steps"][1]["evidence"]["chosen"]["head"], HEAD,
+        "{record}"
+    );
+    assert_eq!(
+        record["steps"][2]["evidence"]["policy"]["floor"],
+        json!({"min_completed_jobs": 5, "min_rating": 3}),
+        "{record}"
+    );
+    assert_eq!(
+        record["steps"][2]["evidence"]["reviewer_trust"]["rating"], "4.25",
+        "the record id hashes integers only, so a rating is its decimal text: {record}"
+    );
+
+    let row = e.ok("central", &["task", "show", "R-1"]);
+    assert_eq!(row["state"], "verified", "{row}");
+    assert_eq!(row["settlement"], rid.as_str(), "{row}");
+    assert_eq!(row["reviewer"], REVIEWER, "{row}");
+}
+
+fn a_reviewer_below_the_floor_is_refused_and_nothing_is_verified() {
+    let e = Env::new("review-low");
+    domains(&e);
+    reviewer_record(&e.market(), REVIEWER, 2, 2, 95.0);
+    let sub = reviewed(&e, "R-2", "standard", "APPROVE");
+    let c = e.ok("central", &["task", "collect", "R-2"]);
+    assert_eq!(c["floor"]["met"], false, "{c}");
+    assert_eq!(c["floor"]["reason"], "reviewer_below_floor", "{c}");
+
+    let file = review_settlement(&e, "R-2", REVIEWER, &sub);
+    let o = settle(&e, &file);
+    let report = line(&o);
+    assert_eq!(o.status.code(), Some(1), "{report}");
+    assert_eq!(report["status"], "failed", "{report}");
+    let reason = report["next_action_reason"].as_str().unwrap();
+    assert!(
+        reason.starts_with("reviewer_below_floor: the reviewer has 2 completed jobs, under 5"),
+        "{reason}"
+    );
+    let rid = report["receipt"].as_str().unwrap();
+    let record = e.ok("domain/api", &["receipt", "show", rid]);
+    assert_eq!(record["status"], "failed", "{record}");
+    assert_eq!(record["reason_code"], "reviewer_below_floor", "{record}");
+    assert_eq!(
+        record["steps"][1]["ok"], true,
+        "the review itself happened: {record}"
+    );
+    assert_eq!(record["steps"][2]["ok"], false, "{record}");
+
+    let row = e.ok("central", &["task", "show", "R-2"]);
+    assert_eq!(row["state"], "failed", "{row}");
+    assert_eq!(row["reason_code"], "reviewer_below_floor", "{row}");
+    let verified = e.ok("central", &["log", "--kind", "settlement.record", "--json"]);
+    assert!(
+        !verified.to_string().contains("\"status\":\"verified\""),
+        "no record says verified: {verified}"
+    );
+
+    let o = e.run("domain/api", &["settle", &file]);
+    assert_eq!(
+        o.status.code(),
+        Some(1),
+        "the running engine's form refuses it"
+    );
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("--pr"),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+
+    reviewer_record(&e.market(), REVIEWER, 9, 0, 0.0);
+    e.ok("central", &["task", "collect", "R-2"]);
+    let report = line(&settle(&e, &file));
+    assert!(
+        report["next_action_reason"]
+            .as_str()
+            .unwrap()
+            .contains("no rating, under 3"),
+        "an unrated reviewer is under a rating floor: {report}"
+    );
+}
+
+fn a_class_floor_overrides_the_strategy_floor() {
+    let e = Env::new("review-class");
+    domains(&e);
+    e.ok(
+        "central",
+        &[
+            "config",
+            "set",
+            "strategies.outsourced.trust.classes.guarded.floor.min_completed_jobs",
+            "20",
+        ],
+    );
+    reviewer_record(&e.market(), REVIEWER, 12, 4, 85.0);
+    let guarded = reviewed(&e, "R-3", "guarded", "APPROVE");
+    let standard = reviewed(&e, "R-4", "standard", "APPROVE");
+    let row = e.ok("central", &["task", "show", "R-3"]);
+    assert_eq!(
+        row["review_policy"]["floor"],
+        json!({"min_completed_jobs": 20, "min_rating": 3.0}),
+        "the class's jobs, the strategy's rating: {row}"
+    );
+    for id in ["R-3", "R-4"] {
+        e.ok("central", &["task", "collect", id]);
+    }
+    let report = line(&settle(
+        &e,
+        &review_settlement(&e, "R-3", REVIEWER, &guarded),
+    ));
+    assert_eq!(report["status"], "failed", "{report}");
+    let reason = report["next_action_reason"].as_str().unwrap();
+    assert!(
+        reason.contains("12 completed jobs, under 20")
+            && reason.contains("class guarded's floor is 20"),
+        "{reason}"
+    );
+    let report = line(&settle(
+        &e,
+        &review_settlement(&e, "R-4", REVIEWER, &standard),
+    ));
+    assert_eq!(report["status"], "verified", "{report}");
+
+    e.ok(
+        "central",
+        &[
+            "config",
+            "set",
+            "strategies.outsourced.trust.classes.standard.reviewer",
+            "named",
+        ],
+    );
+    e.ok(
+        "central",
+        &[
+            "config",
+            "set",
+            "strategies.outsourced.trust.classes.standard.reviewers",
+            "0xsomeoneelse",
+        ],
+    );
+    let report = line(&settle(
+        &e,
+        &review_settlement(&e, "R-4", REVIEWER, &standard),
+    ));
+    assert!(
+        report["next_action_reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("reviewer_below_floor: class standard takes only its named reviewers"),
+        "{report}"
+    );
+}
+
+fn a_settlement_must_match_the_recorded_review() {
+    let e = Env::new("review-match");
+    domains(&e);
+    reviewer_record(&e.market(), REVIEWER, 12, 4, 85.0);
+    let reason = |file: &str| {
+        let report = line(&settle(&e, file));
+        assert_eq!(report["status"], "failed", "{report}");
+        report["next_action_reason"].as_str().unwrap().to_string()
+    };
+
+    let sub = reviewed(&e, "R-5", "standard", "APPROVE");
+    let early = reason(&review_settlement(&e, "R-5", REVIEWER, &sub));
+    assert!(
+        early.contains("no review is recorded for task R-5"),
+        "{early}"
+    );
+    e.ok("central", &["task", "collect", "R-5"]);
+    let r = reason(&review_settlement(&e, "R-5", "0xsomeoneelse", &sub));
+    assert!(r.contains("cites reviewer 0xsomeoneelse"), "{r}");
+    let r = reason(&review_settlement(
+        &e,
+        "R-5",
+        REVIEWER,
+        "another-submission",
+    ));
+    assert!(r.contains("cites submission another-submission"), "{r}");
+
+    let mut moved = json!({"settlement": 1, "task": "R-5", "agent": {"id": "w"}, "at": "2026-12-12T09:00:00Z",
+        "outcome": "done", "summary": "s",
+        "pr": {"url": "https://github.com/example/app/pull/7", "head": "a".repeat(40)},
+        "review": {"reviewer": REVIEWER, "submission": sub}});
+    let path = e.dir.join("moved.json");
+    fs::write(&path, moved.to_string()).unwrap();
+    let o = e.run(
+        "domain/api",
+        &[
+            "settle",
+            path.to_str().unwrap(),
+            "--pr",
+            &format!("example/app@{}", "a".repeat(40)),
+            "--repo",
+            e.dir.to_str().unwrap(),
+        ],
+    );
+    let report = line(&o);
+    assert!(
+        report["next_action_reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("head_moved: the review chose example/app@"),
+        "{report}"
+    );
+
+    moved["review"] = Value::Null;
+    moved.as_object_mut().unwrap().remove("review");
+    moved["receipts"] = json!([format!("sha256:{}", "0".repeat(64))]);
+    moved["pr"]["head"] = json!(HEAD);
+    fs::write(&path, moved.to_string()).unwrap();
+    let r = reason(path.to_str().unwrap());
+    assert!(
+        r.contains("receipt sha256:000000000000") || r.contains("cites no review"),
+        "{r}"
+    );
+    let rec = e.ok("central", &["log", "--kind", "settlement.record", "--json"]);
+    assert!(
+        rec.to_string().contains("cites no review"),
+        "receipts don't stand in for the review: {rec}"
+    );
+
+    let rejected = reviewed(&e, "R-6", "standard", "REJECT");
+    e.ok("central", &["task", "collect", "R-6"]);
+    let r = reason(&review_settlement(&e, "R-6", REVIEWER, &rejected));
+    assert!(r.contains("verdict is reject"), "{r}");
+
+    let r = reason(&review_settlement(&e, "R-none", REVIEWER, &rejected));
+    assert!(r.contains("no task R-none in scope t's task table"), "{r}");
+
+    e.ok("central", &["thread", "add", "web", "--tier", "domain"]);
+    let file = review_settlement(&e, "R-6", REVIEWER, &rejected);
+    let o = e.run(
+        "domain/web",
+        &[
+            "settle",
+            &file,
+            "--pr",
+            &format!("example/app@{HEAD}"),
+            "--repo",
+            e.dir.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(o.status.code(), Some(2), "another domain's task");
+}
+
+fn a_review_strategy_sends_its_floor_with_the_task() {
+    let e = Env::new("review-command");
+    let adapter = e.dir.join("adapter");
+    fs::write(
+        &adapter,
+        "#!/bin/sh\ncat > \"$(dirname \"$0\")/request-$1.json\"\necho '{\"handle\":\"job-1\"}'\n",
+    )
+    .unwrap();
+    fs::set_permissions(&adapter, fs::Permissions::from_mode(0o755)).unwrap();
+    for (k, v) in [
+        ("strategies.pool.kind", "command"),
+        ("strategies.pool.trust", "review"),
+        ("strategies.pool.command", adapter.to_str().unwrap()),
+        ("strategies.pool.trust.floor.min_rating", "4.5"),
+        ("strategies.pool.trust.classes.guarded.reviewer", "panel"),
+        (
+            "strategies.pool.trust.classes.guarded.reviewers",
+            "r1,r2,r3",
+        ),
+        ("strategies.pool.trust.classes.guarded.quorum", "2"),
+    ] {
+        e.ok("central", &["config", "set", k, v]);
+    }
+    let rule = e.ok("central", &["config", "get", "strategies.pool.trust.rule"]);
+    assert_eq!(
+        rule["value"], "review",
+        "the rule survives the floors set under it: {rule}"
+    );
+    let file = e.task_file("G", &json!({"class": "guarded"}));
+    e.ok(
+        "central",
+        &[
+            "task",
+            "dispatch",
+            &file,
+            "--strategy",
+            "pool",
+            "--domain",
+            "api",
+        ],
+    );
+    let sent: Value =
+        serde_json::from_str(&fs::read_to_string(e.dir.join("request-dispatch.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        sent["review"],
+        json!({"class": "guarded", "reviewer": "panel", "reviewers": ["r1", "r2", "r3"], "quorum": 2,
+               "floor": {"min_completed_jobs": 5, "min_rating": 4.5}}),
+        "{sent}"
+    );
+    let row = e.ok("central", &["task", "show", "G"]);
+    assert_eq!(row["review_policy"], sent["review"], "{row}");
 }

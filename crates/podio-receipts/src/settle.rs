@@ -61,6 +61,25 @@ impl Settled {
     }
 }
 
+/// A step a trust rule adds besides the receipts a settlement cites.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Check {
+    pub step: String,
+    pub problems: Vec<String>,
+    pub evidence: Value,
+    /// The reason code a failed check carries (RFC-6 section 3).
+    pub reason_code: Option<String>,
+}
+
+/// The trust rule a settlement is verified by (RFC-4 section 4).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Rule {
+    /// The agent's receipts, checked at the head.
+    Receipts,
+    /// A reviewer's accepted recommendation: the checks the review rule ran, after any receipts.
+    Review(Vec<Check>),
+}
+
 /// Settles `settlement` against `pr`, whose head must exist in `checkout`. `receipt` returns a
 /// cited receipt's JSON text by id, or `None` when it can't be found.
 pub fn settle(
@@ -69,10 +88,25 @@ pub fn settle(
     pr: &PullHead,
     checkout: &Path,
 ) -> Result<Settled, Error> {
+    settle_by(settlement, receipt, pr, checkout, Rule::Receipts)
+}
+
+/// As [`settle`], verified by `rule`.
+pub fn settle_by(
+    settlement: &Settlement,
+    receipt: impl Fn(&str) -> Option<String>,
+    pr: &PullHead,
+    checkout: &Path,
+    rule: Rule,
+) -> Result<Settled, Error> {
     let mut steps = Vec::new();
     let mut first_problem: Option<String> = None;
-    let mut fail = |what: &str, problem: &str| {
-        first_problem.get_or_insert_with(|| format!("{what}: {problem}"));
+    let mut first_code: Option<Option<String>> = None;
+    let mut fail = |what: &str, problem: &str, code: Option<&str>| {
+        if first_problem.is_none() {
+            first_problem = Some(format!("{}: {problem}", code.unwrap_or(what)));
+            first_code = Some(code.map(str::to_string));
+        }
     };
 
     let (claimed_repo, claimed_head) = match &settlement.pr {
@@ -91,7 +125,7 @@ pub fn settle(
         }
     }
     if let Some(p) = head_problems.first() {
-        fail("pr", p);
+        fail("pr", p, None);
     }
     if claimed_head.is_some() {
         steps.push(json!({
@@ -128,7 +162,7 @@ pub fn settle(
             }
         };
         if let Some(p) = problems.first() {
-            fail(&format!("receipt {}", short(id)), p);
+            fail(&format!("receipt {}", short(id)), p, None);
         }
         steps.push(json!({
             "step": "receipt",
@@ -136,6 +170,22 @@ pub fn settle(
             "ok": problems.is_empty(),
             "problems": problems,
             "evidence": evidence,
+        }));
+    }
+
+    let (trust, checks) = match rule {
+        Rule::Receipts => ("receipts", None),
+        Rule::Review(checks) => ("review", Some(checks)),
+    };
+    for c in checks.iter().flatten() {
+        if let Some(p) = c.problems.first() {
+            fail(&c.step, p, c.reason_code.as_deref());
+        }
+        steps.push(json!({
+            "step": c.step,
+            "ok": c.problems.is_empty(),
+            "problems": c.problems,
+            "evidence": c.evidence,
         }));
     }
 
@@ -165,7 +215,7 @@ pub fn settle(
         "task": settlement.task,
         "status": status.as_str(),
         "outcome": settlement.outcome,
-        "executor": {"id": settlement.agent.id, "model": settlement.agent.model, "trust": "receipts"},
+        "executor": {"id": settlement.agent.id, "model": settlement.agent.model, "trust": trust},
         "repo": pr.repo,
         "head": pr.head,
         "tree": tree,
@@ -173,6 +223,13 @@ pub fn settle(
         "reason": reason,
         "settlement": settlement,
     });
+    if checks.is_some() {
+        let code = match status {
+            Status::Failed => first_code.flatten(),
+            _ => None,
+        };
+        record["reason_code"] = code.into();
+    }
     let id = record_id(&record)?;
     record["id"] = id.clone().into();
     Ok(Settled {
