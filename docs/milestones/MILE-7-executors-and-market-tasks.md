@@ -5,7 +5,7 @@ Phase: 8
 Track: rust-port
 Depends-on: MILE-3, MILE-5
 Implements: RFC-4
-Target: 2027-01-11
+Target: 2026-12-14
 ---
 # 7 — Executors and market tasks
 
@@ -29,3 +29,4 @@ A task agent is an outsourced subagent (RFC-4): domains hand tasks to whichever 
 > |---|---|---|
 > | 2026-12-09 | Initial record. | **structural** |
 > | 2026-12-10 | Target moved by RFC-5. | **editorial** |
+> | 2026-12-10 | Target moved to 2026-12-14: the first Task Market experiment runs 2026-12-11; the review and payout floor follow. | **editorial** |
