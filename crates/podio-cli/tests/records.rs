@@ -484,3 +484,68 @@ fn deploy_and_host_actors_are_named_as_unsupported() {
     let msg = e.fails("nonsense", &["thread", "list"]);
     assert!(msg.contains("central, or <tier>/<name>"));
 }
+
+#[test]
+fn unskip_reopens_a_skipped_todo_with_one_update_event() {
+    let e = Env::new();
+    let id = e.ok("central", &["todo", "add", "Rotate keys"])["id"].clone();
+    let id = id.to_string();
+    e.ok("central", &["todo", "skip", &id, "later"]);
+    let skipped = e.ok("central", &["todo", "list", "--all"]);
+    assert_eq!(skipped[0]["skipped"], "later");
+    assert!(e
+        .ok("central", &["todo", "list"])
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    let out = e.ok("central", &["todo", "unskip", &id]);
+    assert_eq!(out["unskipped"], true);
+    let open = e.ok("central", &["todo", "list"]);
+    let todo = &open[0];
+    for k in [
+        "skipped_at",
+        "skipped_via",
+        "skipped",
+        "skipped_by",
+        "skipped_auth",
+    ] {
+        assert!(todo.get(k).is_none(), "{k} left behind: {todo}");
+    }
+
+    let log = e.ok("central", &["log", "--json", "--limit", "20"]);
+    let unsets: Vec<&Value> = log
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|ev| ev["kind"] == "todo.update" && ev["payload"]["unset"].is_array())
+        .collect();
+    assert_eq!(unsets.len(), 1, "{log}");
+    let unset = unsets[0]["payload"]["unset"].as_array().unwrap();
+    for k in ["skipped_at", "skipped_via", "skipped"] {
+        assert!(unset.iter().any(|u| u == k), "{k} not in {unset:?}");
+    }
+}
+
+#[test]
+fn unskip_refuses_a_todo_that_is_not_skipped() {
+    let e = Env::new();
+    let id = e.ok("central", &["todo", "add", "Rotate keys"])["id"].to_string();
+    let msg = e.fails("central", &["todo", "unskip", &id]);
+    assert!(msg.contains("not skipped"), "{msg}");
+    e.ok("central", &["todo", "done", &id]);
+    let msg = e.fails("central", &["todo", "unskip", &id]);
+    assert!(msg.contains("not skipped"), "{msg}");
+}
+
+#[test]
+fn a_domain_unskips_only_its_own_todo() {
+    let e = Env::new();
+    let own = e.ok("domain/web", &["todo", "add", "Mine"])["id"].to_string();
+    let central = e.ok("central", &["todo", "add", "Central's"])["id"].to_string();
+    e.ok("central", &["todo", "skip", &central]);
+    e.ok("domain/web", &["todo", "skip", &own]);
+    let msg = e.fails("domain/web", &["todo", "unskip", &central]);
+    assert!(msg.contains("belongs to central"), "{msg}");
+    e.ok("domain/web", &["todo", "unskip", &own]);
+}

@@ -2,8 +2,8 @@ use podio_state::Collection;
 use serde_json::{json, Map, Value};
 
 use super::common::{
-    claim, die, domain_of, find, guard_owner, links, log_change, now, obj, out, py_str, repr, text,
-    Res,
+    claim, die, domain_of, find, guard_owner, is_set, links, log_change, now, obj, out, py_str,
+    repr, text, Res,
 };
 use super::derive::todo_open;
 use super::github::{github_ask_repo, merge_repo, parse_merge, Probe};
@@ -64,6 +64,8 @@ pub(crate) enum Verb {
     Done { id: String, text: Option<String> },
     /// The person is not doing it.
     Skip { id: String, text: Option<String> },
+    /// Undo `skip`: the task is open again.
+    Unskip { id: String },
     /// Add a note from the person.
     Note { id: String, text: Option<String> },
     /// Remove a task.
@@ -192,6 +194,30 @@ fn settle(st: &mut podio_state::State, i: usize, action: &str, text_arg: Option<
     Ok(())
 }
 
+const SKIP_FIELDS: [&str; 5] = [
+    "skipped_at",
+    "skipped_via",
+    "skipped",
+    "skipped_by",
+    "skipped_auth",
+];
+
+fn unskip(st: &mut podio_state::State, i: usize) -> Res {
+    let (id, title) = {
+        let t = &st.list(Collection::Todos)[i];
+        if !is_set(t.get("skipped_at")) {
+            return die(format!("todo {}: not skipped", py_str(t.get("id"))));
+        }
+        (py_str(t.get("id")), py_str(t.get("title")))
+    };
+    let o = obj(&mut st.list_mut(Collection::Todos)[i]);
+    for k in SKIP_FIELDS {
+        o.remove(k);
+    }
+    log_change(st, &format!("You're doing again: {title} (task {id})."));
+    Ok(())
+}
+
 fn asks_for_github(title: Option<&str>, f: &Fields) -> Option<String> {
     let title = title.filter(|t| !t.is_empty())?;
     if f.merge.as_deref().is_some_and(|m| !m.is_empty()) {
@@ -265,6 +291,12 @@ pub(super) fn run(verb: Verb, ctx: &Ctx) -> Res {
         Verb::Done { id, text } => settle_cmd(st, actor, &id, "done", text),
         Verb::Skip { id, text } => settle_cmd(st, actor, &id, "skip", text),
         Verb::Note { id, text } => settle_cmd(st, actor, &id, "note", text),
+        Verb::Unskip { id } => {
+            let i = find(st, Collection::Todos, "id", &id, "todo")?;
+            guard_owner(actor, &st.list(Collection::Todos)[i], "todo")?;
+            unskip(st, i)?;
+            Ok(json!({"id": st.list(Collection::Todos)[i]["id"], "unskipped": true}))
+        }
         Verb::Rm { id } => {
             let i = find(st, Collection::Todos, "id", &id, "todo")?;
             guard_owner(actor, &st.list(Collection::Todos)[i], "todo")?;

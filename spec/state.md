@@ -176,7 +176,7 @@ A decision is settled once `answered_at` or `closed_at` is set; a settled decisi
 | `merge_check`, `accept_check`, `apply_check`, `gates` | objects | What the engine last found when checking the card. | the engine |
 | `edited` | time | | the engine |
 
-A todo is open until `done_at` or `skipped_at` is set. `checked` on a PR and `merge_check` on a todo are refreshed often and their updates are not logged.
+A todo is open until `done_at` or `skipped_at` is set. `podio todo unskip <id>` undoes a skip: it removes every `skipped*` field (one `todo.update` event with them in `unset`), so the todo is open again and its brief reads `reopened`; it refuses a todo that isn't skipped, and is allowed to whoever may skip it (central, or a domain for its own todos). `checked` on a PR and `merge_check` on a todo are refreshed often and their updates are not logged.
 
 ### risks, deploys
 
