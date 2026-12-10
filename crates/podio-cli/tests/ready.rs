@@ -327,3 +327,100 @@ fn gh_usage_counts_the_calls_this_engine_made() {
     assert_eq!(out["t (central)"]["user: pr view"], 1);
     assert_eq!(out["t (central)"]["user: api rest"], 1);
 }
+
+const GATED: &str =
+    "page:\n  merge: true\ngates:\n  lint:\n    trigger: {mode: none}\n    result: {check: lint}\n";
+
+fn gated(e: &Env) {
+    fs::write(e.dir.join("gh/config.json"), base64_config(GATED)).unwrap();
+}
+
+fn doctor_failures(e: &Env) -> Vec<String> {
+    let o = e.run("central", &["doctor"]);
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    v["failed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["check"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn ready_records_an_unrecorded_pr_and_the_gate_check_then_proceeds() {
+    let e = Env::new();
+    gated(&e);
+    e.pr(20, &pr_doc(20, "[]", ""));
+    let out = e.ok("domain/search", &["ready", &url(20)]);
+    assert_eq!(out["recorded"], true);
+    let prs = e.ok("central", &["pr", "list"]);
+    assert_eq!(prs.as_array().unwrap().len(), 1);
+    assert_eq!(prs[0]["url"], "https://github.com/acme/web/pull/20");
+    assert_eq!(prs[0]["repo"], "acme/web");
+    assert_eq!(prs[0]["number"], 20);
+    assert_eq!(prs[0]["domain"], "search");
+    assert_eq!(prs[0]["class"], "unknown");
+    assert_eq!(prs[0]["needs_person"], true);
+    let gates = e.ok("domain/search", &["gate", "status", &url(20)]);
+    assert!(gates["gates"]["lint"].is_object(), "{gates}");
+    assert!(doctor_failures(&e)
+        .iter()
+        .all(|c| !c.starts_with("merge cards")));
+}
+
+#[test]
+fn central_ready_records_the_domain_it_is_given_and_a_domain_less_pr_stays_ownerless() {
+    let e = Env::new();
+    e.pr(21, &pr_doc(21, "[]", ""));
+    e.pr(22, &pr_doc(22, "[]", ""));
+    e.ok("central", &["thread", "add", "web", "--tier", "domain"]);
+    e.ok("central", &["ready", &url(21), "--domain", "web"]);
+    e.ok("central", &["ready", &url(22)]);
+    let prs = e.ok("central", &["pr", "list"]);
+    assert_eq!(prs[0]["domain"], "web");
+    assert!(prs[1]["domain"].is_null());
+    assert!(e
+        .fails("central", &["ready", &url(21), "--domain", "nobody"])
+        .contains("nobody"));
+}
+
+#[test]
+fn ready_leaves_a_recorded_pr_alone() {
+    let e = Env::new();
+    e.pr(23, &pr_doc(23, "[]", ""));
+    let pr = "https://github.com/acme/web/pull/23";
+    e.ok(
+        "central",
+        &["pr", "add", pr, "--class", "docs", "--no-person"],
+    );
+    let before = e.ok("central", &["pr", "list"]);
+    let out = e.ok("central", &["ready", &url(23)]);
+    assert!(out.get("recorded").is_none());
+    assert_eq!(e.ok("central", &["pr", "list"]), before);
+    assert_eq!(before[0]["class"], "docs");
+    assert_eq!(before[0]["needs_person"], false);
+}
+
+#[test]
+fn doctor_flags_a_merge_card_whose_pr_is_not_recorded_and_gate_says_how_to_fix_it() {
+    let e = Env::new();
+    gated(&e);
+    e.pr(24, &pr_doc(24, "[]", ""));
+    let pr = "https://github.com/acme/web/pull/24";
+    e.ok(
+        "central",
+        &["todo", "add", "Orphan", "--merge", &format!("{pr}@{HEAD}")],
+    );
+    let failed = doctor_failures(&e);
+    assert!(
+        failed.contains(&"merge cards in t have their PR recorded".to_string()),
+        "{failed:?}"
+    );
+    let err = e.fails("central", &["gate", "status", &url(24)]);
+    assert!(err.contains("isn't recorded"), "{err}");
+    assert!(err.contains("podio ready"), "{err}");
+    e.ok("central", &["ready", &url(24)]);
+    assert!(doctor_failures(&e)
+        .iter()
+        .all(|c| !c.starts_with("merge cards")));
+}

@@ -202,8 +202,8 @@ pub(super) fn run(sys: &dyn Sys, _ctx: &Ctx) -> Result<(), Exit> {
         .map(|e| e.path())
         .collect();
     dirs.sort();
-    for d in dirs {
-        if let Some(port) = page_port(&d) {
+    for d in &dirs {
+        if let Some(port) = page_port(d) {
             let name = d.file_name().and_then(|n| n.to_str()).unwrap_or_default();
             r.check(
                 &format!("status page {name} is serving on {port}"),
@@ -211,6 +211,29 @@ pub(super) fn run(sys: &dyn Sys, _ctx: &Ctx) -> Result<(), Exit> {
                 &format!("podio status init {name}"),
             );
         }
+    }
+    let file = crate::paths::state_file().unwrap_or_else(|_| "state.db".into());
+    for d in &dirs {
+        let Some(scope) = d.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let path = d.join(&file);
+        if !path.exists() {
+            continue;
+        }
+        let Ok(st) = podio_state::Store::open_read_only(path, scope).and_then(|s| s.read()) else {
+            continue;
+        };
+        let orphans = crate::records::derive::unrecorded_merge_cards(&st);
+        let urls: Vec<String> = orphans.into_iter().map(|(_, u)| u).collect();
+        r.check(
+            &format!("merge cards in {scope} have their PR recorded"),
+            urls.is_empty(),
+            &format!(
+                "podio pr add <url> --garita - --scope {scope}, or the owning domain re-runs `podio ready <url>@<head>`, for: {}",
+                urls.join(", ")
+            ),
+        );
     }
     let failed: Vec<Value> = r
         .checks
