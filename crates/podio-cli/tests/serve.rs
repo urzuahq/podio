@@ -22,6 +22,7 @@ const HOST: &str = "page.example.ts.net";
 const ORIGIN: &str = "https://page.example.ts.net";
 const ME: &str = "me@github";
 const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const COOKIE: &str = "__Host-podio_session";
 
 const FAKE_GH: &str = r#"#!/bin/sh
 d="$FAKE_GH_DIR"
@@ -277,6 +278,7 @@ struct Req<'a> {
     content_type: &'a str,
     csrf: Option<String>,
     cookie: Option<String>,
+    cookie_name: &'a str,
     body: Value,
 }
 
@@ -293,6 +295,7 @@ impl Server {
             content_type: "application/json",
             csrf: self.csrf.clone(),
             cookie: self.cookie.clone(),
+            cookie_name: COOKIE,
             body: json!({}),
         }
     }
@@ -323,7 +326,7 @@ impl Server {
             ("X-Podio-Csrf", r.csrf.clone()),
             (
                 "Cookie",
-                r.cookie.as_ref().map(|c| format!("podio_session={c}")),
+                r.cookie.as_ref().map(|c| format!("{}={c}", r.cookie_name)),
             ),
         ] {
             if let Some(v) = v {
@@ -412,6 +415,44 @@ impl Server {
             self.csrf = r.body["csrf"].as_str().map(str::to_string);
         }
         r
+    }
+}
+
+impl Server {
+    /// The action body with a fresh step-up for exactly that path and body.
+    fn step_up(
+        &self,
+        auth: &mut WebauthnAuthenticator<SoftPasskey>,
+        path: &str,
+        body: &Value,
+    ) -> Value {
+        let o = self.post("/auth/stepup/options", json!({"path": path, "body": body}));
+        assert_eq!(o.status, 200, "{}", o.text);
+        let rcr: RequestChallengeResponse =
+            serde_json::from_value(o.body["options"].clone()).unwrap();
+        let cred = auth
+            .do_authentication(Url::parse(ORIGIN).unwrap(), rcr)
+            .unwrap();
+        let mut b = body.clone();
+        b["stepup"] = json!({"attempt": o.body["attempt"], "credential": cred});
+        b
+    }
+
+    /// The card's id, waiting out the page's refresh after a store change made outside it.
+    fn card_id(&self, subject: &str) -> String {
+        for _ in 0..50 {
+            let page = self.get("/cards.json");
+            let found = page.body["page"]["cards"]
+                .as_array()
+                .and_then(|cs| cs.iter().find(|c| c["subject"] == subject))
+                .and_then(|c| c["id"].as_str())
+                .map(str::to_string);
+            if let Some(id) = found {
+                return id;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        panic!("no card {subject}: {}", self.get("/cards.json").text)
     }
 }
 
@@ -1247,7 +1288,7 @@ fn accept_commits_the_status_change_to_the_branch_and_settles_the_todo() {
         &json!({"owner": "kitd", "domain": "kitd"}),
     );
     e.thread("kitd", "domain", "here");
-    let (s, _a) = signed_in(&e);
+    let (s, mut a) = signed_in(&e);
     let card = accept_card(&s, id);
     let tip = o.rev("rfc-5");
     assert_eq!(card["accept_check"]["ok"], true, "{card}");
@@ -1271,25 +1312,27 @@ fn accept_commits_the_status_change_to_the_branch_and_settles_the_todo() {
     }
 
     let body = accept_body(&card, id);
-    for missing in ["head", "card"] {
-        let mut b = body.clone();
-        b.as_object_mut().unwrap().remove(missing);
-        let r = s.post("/accept", b);
-        assert_eq!(r.status, 400, "{missing} is required: {}", r.text);
-    }
+    let mut b = body.clone();
+    b.as_object_mut().unwrap().remove("head");
+    let r = s.post("/accept", s.step_up(&mut a, "/accept", &b));
+    assert_eq!(r.status, 400, "head is required: {}", r.text);
+    let mut b = body.clone();
+    b.as_object_mut().unwrap().remove("card");
+    step_up_refused(&s.post("/accept", b), "no card, so no step-up");
     let mut stale = body.clone();
     stale["card"] = json!(format!("todo:{id}@2026-12-10T00:00:00+00:00"));
-    let r = s.post("/accept", stale);
+    let r = s.post("/accept", s.step_up(&mut a, "/accept", &stale));
     assert_eq!(r.status, 409, "another card id: {}", r.text);
     let mut other_head = body.clone();
     other_head["head"] = json!(HEAD);
-    let r = s.post("/accept", other_head);
+    let r = s.post("/accept", s.step_up(&mut a, "/accept", &other_head));
     assert_eq!(r.status, 409, "a head the card didn't show: {}", r.text);
     assert!(r.text.contains("card changed"), "{}", r.text);
     assert_eq!(o.rev("rfc-5"), tip, "nothing was pushed");
 
-    let r = s.post("/accept", body.clone());
+    let r = s.post("/accept", s.step_up(&mut a, "/accept", &body));
     assert_eq!(r.status, 200, "{}", r.text);
+    assert_eq!(r.body["auth"], "passkey+stepup");
     let sha = r.body["commit"].as_str().unwrap().to_string();
     assert_eq!(o.rev("rfc-5"), sha);
     assert_eq!(o.rev("rfc-5^"), tip, "on the shown head");
@@ -1330,7 +1373,10 @@ fn accept_commits_the_status_change_to_the_branch_and_settles_the_todo() {
         .find(|t| t["id"] == id)
         .unwrap();
     assert_eq!(t["done_via"], "page", "{t}");
-    let again = s.post("/accept", body);
+    assert_eq!(t["done_auth"], "passkey+stepup", "{t}");
+    let run = e.store().events(Some("accept.run"), 0).unwrap();
+    assert_eq!(run[0].payload["auth"], "passkey+stepup");
+    let again = s.post("/accept", s.step_up(&mut a, "/accept", &body));
     assert_eq!(again.status, 409, "{}", again.text);
     assert_eq!(
         out(&o.co, &["worktree", "list"]).lines().count(),
@@ -1344,7 +1390,7 @@ fn accept_refuses_a_branch_that_moved_since_the_card_and_pushes_nothing() {
     let e = Env::new();
     let o = Origin::new(&e, true);
     let id = o.todo(&e, &json!({}));
-    let (s, _a) = signed_in(&e);
+    let (s, mut a) = signed_in(&e);
     let card = accept_card(&s, id);
     o.push(
         &e,
@@ -1353,7 +1399,10 @@ fn accept_refuses_a_branch_that_moved_since_the_card_and_pushes_nothing() {
         "---\nStatus: Proposed\nDate: 2026-12-01\n---\n# 5 — X, rewritten after the card\n",
     );
     let moved = o.rev("rfc-5");
-    let r = s.post("/accept", accept_body(&card, id));
+    let r = s.post(
+        "/accept",
+        s.step_up(&mut a, "/accept", &accept_body(&card, id)),
+    );
     assert_eq!(r.status, 409, "{}", r.text);
     assert!(r.text.contains("moved from"), "{}", r.text);
     assert_eq!(o.rev("rfc-5"), moved, "nothing was pushed");
@@ -1365,7 +1414,7 @@ fn accept_refuses_a_record_that_changed_from_the_blob_the_card_showed() {
     let e = Env::new();
     let o = Origin::new(&e, false);
     let id = o.todo(&e, &json!({}));
-    let (s, _a) = signed_in(&e);
+    let (s, mut a) = signed_in(&e);
     let card = accept_card(&s, id);
     let before = o.rev("rfc-5");
     assert_eq!(card["accept_check"]["head"], before.as_str(), "{card}");
@@ -1375,7 +1424,10 @@ fn accept_refuses_a_record_that_changed_from_the_blob_the_card_showed() {
         RECORD,
         "---\nStatus: Proposed\nDate: 2026-12-01\n---\n# 5 — X, rewritten on main\n",
     );
-    let r = s.post("/accept", accept_body(&card, id));
+    let r = s.post(
+        "/accept",
+        s.step_up(&mut a, "/accept", &accept_body(&card, id)),
+    );
     assert_eq!(r.status, 409, "{}", r.text);
     assert!(r.text.contains("a record changed on main"), "{}", r.text);
     assert_eq!(o.rev("rfc-5"), before, "nothing was pushed");
@@ -1397,7 +1449,7 @@ fn accept_refuses_set_and_also_that_are_not_one_known_header_line() {
         json!({"also": [[RECORD, "Superseded-by", "RFC-5"]]}),
     ];
     let ids: Vec<i64> = bad.iter().map(|b| o.todo(&e, b)).collect();
-    let (s, _a) = signed_in(&e);
+    let (s, mut a) = signed_in(&e);
     let tip = o.rev("rfc-5");
     for (id, b) in ids.iter().zip(&bad) {
         let card = accept_card(&s, *id);
@@ -1405,7 +1457,11 @@ fn accept_refuses_set_and_also_that_are_not_one_known_header_line() {
         assert!(card["accept_check"]["head"].is_null(), "{b}: {card}");
         let r = s.post(
             "/accept",
-            json!({"id": id, "head": tip, "card": card["id"]}),
+            s.step_up(
+                &mut a,
+                "/accept",
+                &json!({"id": id, "head": tip, "card": card["id"]}),
+            ),
         );
         assert_eq!(r.status, 409, "{b}: {}", r.text);
     }
@@ -1430,10 +1486,13 @@ fn accept_refuses_a_change_prepare_makes_beside_the_record() {
     .unwrap();
     let o = Origin::new(&e, true);
     let id = o.todo(&e, &json!({}));
-    let (s, _a) = signed_in(&e);
+    let (s, mut a) = signed_in(&e);
     let card = accept_card(&s, id);
     let tip = o.rev("rfc-5");
-    let r = s.post("/accept", accept_body(&card, id));
+    let r = s.post(
+        "/accept",
+        s.step_up(&mut a, "/accept", &accept_body(&card, id)),
+    );
     assert_eq!(r.status, 409, "{}", r.text);
     assert!(
         r.text
@@ -1458,7 +1517,7 @@ fn accept_never_writes_through_a_symlinked_folder() {
     git(&o.seed, &["commit", "-qm", "link"], &e);
     git(&o.seed, &["push", "-q", "origin", "rfc-5"], &e);
     let id = o.todo(&e, &json!({"record": "docs/ext/RFC-5-x.md"}));
-    let (s, _a) = signed_in(&e);
+    let (s, mut a) = signed_in(&e);
     let card = accept_card(&s, id);
     let tip = o.rev("rfc-5");
     assert_eq!(card["accept_check"]["ok"], false, "{card}");
@@ -1471,7 +1530,11 @@ fn accept_never_writes_through_a_symlinked_folder() {
     );
     let r = s.post(
         "/accept",
-        json!({"id": id, "head": tip, "card": card["id"]}),
+        s.step_up(
+            &mut a,
+            "/accept",
+            &json!({"id": id, "head": tip, "card": card["id"]}),
+        ),
     );
     assert_eq!(r.status, 409, "{}", r.text);
     assert_eq!(
@@ -1512,7 +1575,8 @@ fn approve_reviews_the_exact_head_of_a_gate_card_and_never_merges() {
     let e = Env::new();
     gate_pr(&e, HEAD, 0);
     e.thread("api", "domain", "here");
-    let (s, _a) = signed_in(&e);
+    let (s, mut a) = signed_in(&e);
+    let card = s.card_id("pr:o/r#7");
     let page = s.get("/");
     assert_eq!(page.status, 200);
     assert!(page.text.contains("Approve aaaaaaa"), "{}", page.text);
@@ -1522,7 +1586,8 @@ fn approve_reviews_the_exact_head_of_a_gate_card_and_never_merges() {
         .contains("script-src 'self'"));
 
     let other = "b".repeat(40);
-    let r = s.post("/approve", json!({"subject": "pr:o/r#7", "head": other}));
+    let body = json!({"subject": "pr:o/r#7", "head": other, "card": card});
+    let r = s.post("/approve", s.step_up(&mut a, "/approve", &body));
     assert_eq!(r.status, 409, "another head is refused: {}", r.text);
     assert!(!e.gh_calls().contains("event=APPROVE"));
 
@@ -1530,7 +1595,8 @@ fn approve_reviews_the_exact_head_of_a_gate_card_and_never_merges() {
         st.meta
             .insert("github_logins".into(), json!({ME: "someone"}));
     });
-    let r = s.post("/approve", json!({"subject": "pr:o/r#7", "head": HEAD}));
+    let body = json!({"subject": "pr:o/r#7", "head": HEAD, "card": card});
+    let r = s.post("/approve", s.step_up(&mut a, "/approve", &body));
     assert_eq!(
         r.status, 403,
         "only central's own gh login approves: {}",
@@ -1540,8 +1606,9 @@ fn approve_reviews_the_exact_head_of_a_gate_card_and_never_merges() {
         st.meta.remove("github_logins");
     });
 
-    let r = s.post("/approve", json!({"subject": "pr:o/r#7", "head": HEAD}));
+    let r = s.post("/approve", s.step_up(&mut a, "/approve", &body));
     assert_eq!(r.status, 200, "{}", r.text);
+    assert_eq!(r.body["auth"], "passkey+stepup");
     let calls = e.gh_calls();
     assert!(
         calls.contains(&format!(
@@ -1571,6 +1638,299 @@ fn approve_reviews_the_exact_head_of_a_gate_card_and_never_merges() {
     assert!(
         log.contains("The user approved https://github.com/o/r/pull/7 from the page at aaaaaaa as me; not merged."),
         "{log}"
+    );
+    assert_eq!(events[0].payload["auth"], "passkey+stepup");
+}
+
+fn accept_todo(e: &Env, title: &str) -> i64 {
+    add_todo(
+        e,
+        title,
+        &json!({"accept": {"repo": "o/r", "branch": "rfc-5", "record": "docs/rfc/RFC-5-x.md", "id": "RFC-5"}}),
+    )
+}
+
+fn step_up_refused(r: &Resp, what: &str) {
+    assert_eq!(r.status, 401, "{what}: {}", r.text);
+    assert_eq!(r.body["auth"], "step_up_required", "{what}: {}", r.text);
+}
+
+fn nothing_accepted_or_approved(e: &Env, ids: &[i64]) {
+    assert!(
+        !e.gh_calls().contains("event=APPROVE"),
+        "no review was posted: {}",
+        e.gh_calls()
+    );
+    assert!(
+        e.store().events(Some("accept.run"), 0).unwrap().is_empty(),
+        "no acceptance ran"
+    );
+    assert!(
+        e.store()
+            .events(Some("approve.done"), 0)
+            .unwrap()
+            .is_empty(),
+        "no approval was logged"
+    );
+    let st = e.state();
+    for id in ids {
+        let t = st
+            .list(Collection::Todos)
+            .iter()
+            .find(|t| t["id"] == *id)
+            .unwrap()
+            .clone();
+        assert!(t.get("done_at").is_none(), "nothing was settled: {t}");
+    }
+}
+
+#[test]
+fn approve_and_accept_without_a_step_up_are_refused() {
+    let e = Env::new();
+    gate_pr(&e, HEAD, 0);
+    let id = accept_todo(&e, "Accept RFC-5");
+    let (s, mut a) = signed_in(&e);
+    let approve = json!({"subject": "pr:o/r#7", "head": HEAD, "card": s.card_id("pr:o/r#7")});
+    let accept = json!({"id": id, "card": s.card_id(&format!("todo:{id}"))});
+
+    step_up_refused(&s.post("/approve", approve.clone()), "approve, no step-up");
+    step_up_refused(&s.post("/accept", accept.clone()), "accept, no step-up");
+    let mut junk = approve.clone();
+    junk["stepup"] = json!({"attempt": "nope", "credential": {}});
+    step_up_refused(&s.post("/approve", junk), "approve, junk step-up");
+
+    let o = s.post("/auth/login/options", json!({}));
+    let rcr: RequestChallengeResponse = serde_json::from_value(o.body["options"].clone()).unwrap();
+    let cred = a
+        .do_authentication(Url::parse(ORIGIN).unwrap(), rcr)
+        .unwrap();
+    let mut signin = accept;
+    signin["stepup"] = json!({"attempt": o.body["attempt"], "credential": cred});
+    step_up_refused(
+        &s.post("/accept", signin),
+        "a sign-in assertion is not a step-up",
+    );
+
+    let mut no_csrf = s.req("POST", "/auth/stepup/options");
+    no_csrf.csrf = None;
+    no_csrf.body = json!({"path": "/approve", "body": approve});
+    assert_eq!(s.send(&no_csrf).status, 403, "options need the CSRF token");
+    let r = s.post(
+        "/auth/stepup/options",
+        json!({"path": "/accept", "body": {"id": id}}),
+    );
+    assert_eq!(r.status, 403, "a step-up names its card: {}", r.text);
+    let r = s.post(
+        "/auth/stepup/options",
+        json!({"path": "/todo", "body": {"id": id, "action": "done", "card": "x"}}),
+    );
+    assert_eq!(r.status, 403, "todos take no step-up: {}", r.text);
+
+    nothing_accepted_or_approved(&e, &[id]);
+}
+
+#[test]
+fn a_step_up_for_another_card_head_or_task_is_refused() {
+    let e = Env::new();
+    gate_pr(&e, HEAD, 0);
+    let one = accept_todo(&e, "Accept RFC-5");
+    let two = accept_todo(&e, "Accept RFC-6");
+    let (mut s, mut a) = signed_in(&e);
+    let card = s.card_id("pr:o/r#7");
+    let approve = json!({"subject": "pr:o/r#7", "head": HEAD, "card": card});
+
+    let other_head = s.step_up(
+        &mut a,
+        "/approve",
+        &json!({"subject": "pr:o/r#7", "head": "b".repeat(40), "card": card}),
+    );
+    let mut sent = approve.clone();
+    sent["stepup"] = other_head["stepup"].clone();
+    step_up_refused(&s.post("/approve", sent), "a step-up for another head");
+
+    let other_card = s.step_up(
+        &mut a,
+        "/approve",
+        &json!({"subject": "pr:o/r#7", "head": HEAD, "card": "pr:o/r#7@old"}),
+    );
+    let mut sent = approve.clone();
+    sent["stepup"] = other_card["stepup"].clone();
+    step_up_refused(&s.post("/approve", sent), "a step-up for another card id");
+
+    let for_one = s.step_up(
+        &mut a,
+        "/accept",
+        &json!({"id": one, "card": s.card_id(&format!("todo:{one}"))}),
+    );
+    let mut sent = json!({"id": two, "card": s.card_id(&format!("todo:{two}"))});
+    sent["stepup"] = for_one["stepup"].clone();
+    step_up_refused(&s.post("/accept", sent), "a step-up for another task");
+
+    let accept_one = s.step_up(
+        &mut a,
+        "/accept",
+        &json!({"id": one, "card": s.card_id(&format!("todo:{one}"))}),
+    );
+    let mut sent = approve.clone();
+    sent["stepup"] = accept_one["stepup"].clone();
+    step_up_refused(&s.post("/approve", sent), "a step-up for another action");
+
+    let made_before = s.step_up(&mut a, "/approve", &approve);
+    assert_eq!(s.sign_in(&mut a).status, 200, "a second session");
+    step_up_refused(
+        &s.post("/approve", made_before),
+        "a step-up made in another session",
+    );
+
+    nothing_accepted_or_approved(&e, &[one, two]);
+}
+
+#[test]
+fn a_step_up_is_single_use() {
+    let e = Env::new();
+    gate_pr(&e, HEAD, 0);
+    let (s, mut a) = signed_in(&e);
+    let approve = json!({"subject": "pr:o/r#7", "head": HEAD, "card": s.card_id("pr:o/r#7")});
+    let sent = s.step_up(&mut a, "/approve", &approve);
+    let r = s.post("/approve", sent.clone());
+    assert_eq!(r.status, 200, "{}", r.text);
+    step_up_refused(&s.post("/approve", sent.clone()), "the same step-up again");
+
+    let o = s.post(
+        "/auth/stepup/options",
+        json!({"path": "/approve", "body": approve}),
+    );
+    assert_eq!(o.status, 200, "{}", o.text);
+    let mut stale = sent;
+    stale["stepup"]["attempt"] = o.body["attempt"].clone();
+    step_up_refused(
+        &s.post("/approve", stale),
+        "an old assertion on a new challenge",
+    );
+    let reviews = e
+        .gh_calls()
+        .lines()
+        .filter(|l| l.contains("event=APPROVE"))
+        .count();
+    assert_eq!(reviews, 1, "one review for one step-up");
+}
+
+fn sha256_hex(s: &str) -> String {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(s.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+#[test]
+fn a_minted_session_can_answer_and_mark_todos_but_not_approve_or_accept() {
+    let e = Env::new();
+    gate_pr(&e, HEAD, 0);
+    let decision = add_decision(&e, "Require reviews on main?");
+    let todo = add_todo(
+        &e,
+        "Turn on branch protection",
+        &json!({"category": "rulesets"}),
+    );
+    let accept = accept_todo(&e, "Accept RFC-5");
+    let (real, mut a) = signed_in(&e);
+
+    let dir = e.dir.join("home/.config/podio");
+    let creds: Value =
+        serde_json::from_str(&fs::read_to_string(dir.join("passkeys.json")).unwrap()).unwrap();
+    let cred = creds["credentials"][0]["id"].as_str().unwrap();
+    let path = dir.join("page-sessions.json");
+    let mut sessions: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    let token = "minted-by-a-process-running-as-the-same-user";
+    sessions["sessions"][sha256_hex(token)] =
+        json!({"login": ME, "credential": cred, "created": 0, "expires": 4_102_444_800_i64});
+    fs::write(&path, sessions.to_string()).unwrap();
+    let mut s = e.serve();
+    s.cookie = Some(token.to_string());
+    let who = s.get("/whoami");
+    assert_eq!(
+        who.body["session"], true,
+        "the minted session is live: {}",
+        who.text
+    );
+    s.csrf = who.body["csrf"].as_str().map(str::to_string);
+
+    let r = s.post("/answer", json!({"id": decision, "reply": "yes"}));
+    assert_eq!(r.status, 200, "answers keep the session alone: {}", r.text);
+    let r = s.post("/todo", json!({"id": todo, "action": "done"}));
+    assert_eq!(r.status, 200, "todos keep the session alone: {}", r.text);
+
+    let approve = json!({"subject": "pr:o/r#7", "head": HEAD, "card": s.card_id("pr:o/r#7")});
+    let acc = json!({"id": accept, "card": s.card_id(&format!("todo:{accept}"))});
+    step_up_refused(&s.post("/approve", approve.clone()), "minted approve");
+    step_up_refused(&s.post("/accept", acc), "minted accept");
+    let o = s.post(
+        "/auth/stepup/options",
+        json!({"path": "/approve", "body": approve}),
+    );
+    assert_eq!(o.status, 200, "a challenge is no use without the passkey");
+    let borrowed = real.step_up(&mut a, "/approve", &approve);
+    step_up_refused(
+        &s.post("/approve", borrowed),
+        "the real session's step-up from the minted session",
+    );
+
+    nothing_accepted_or_approved(&e, &[accept]);
+    let st = e.state();
+    let d = st
+        .list(Collection::Decisions)
+        .iter()
+        .find(|d| d["id"] == decision)
+        .unwrap()
+        .clone();
+    assert_eq!(d["auth"], "passkey");
+}
+
+#[test]
+fn the_session_cookie_has_the_host_prefix_and_the_old_name_is_ignored() {
+    let e = Env::new();
+    let todo = add_todo(
+        &e,
+        "Turn on branch protection",
+        &json!({"category": "rulesets"}),
+    );
+    let mut s = e.serve();
+    let mut a = authenticator();
+    let code = e.ok("central", &["page", "passkeys", "--enroll-code"]);
+    assert_eq!(s.enroll(&mut a, code["code"].as_str()).status, 200);
+    let r = s.sign_in(&mut a);
+    assert_eq!(r.status, 200, "{}", r.text);
+    let cookie = r.header("set-cookie").unwrap();
+    assert!(cookie.starts_with("__Host-podio_session="), "{cookie}");
+    for attr in ["Secure", "Path=/", "HttpOnly", "SameSite=Strict"] {
+        assert!(
+            cookie.split("; ").any(|p| p == attr),
+            "{cookie} lacks {attr}"
+        );
+    }
+    assert!(
+        !cookie.to_ascii_lowercase().contains("domain="),
+        "a __Host- cookie has no Domain: {cookie}"
+    );
+
+    let mut old = s.req("GET", "/whoami");
+    old.cookie_name = "podio_session";
+    let who = s.send(&old);
+    assert_eq!(who.body["session"], false, "{}", who.text);
+    let mut old = s.req("POST", "/todo");
+    old.cookie_name = "podio_session";
+    old.body = json!({"id": todo, "action": "done"});
+    let r = s.send(&old);
+    assert_eq!(
+        r.status, 401,
+        "the old cookie name is not a session: {}",
+        r.text
+    );
+    assert_eq!(
+        s.post("/todo", json!({"id": todo, "action": "done"}))
+            .status,
+        200
     );
 }
 
@@ -1765,7 +2125,7 @@ fn apply_commits_the_patch_to_the_branch_at_the_shown_head_and_cleans_up() {
         t["owner"] = json!("kitd");
         t["domain"] = json!("kitd");
     });
-    let (s, _a) = signed_in(&e);
+    let (s, mut a) = signed_in(&e);
     let card = apply_card(&s, id);
     let tip = out(&bare, &["rev-parse", "fix-ci"]);
     assert_eq!(card["actions"][0], "apply", "{card}");
@@ -1782,7 +2142,10 @@ fn apply_commits_the_patch_to_the_branch_at_the_shown_head_and_cleans_up() {
         "the page shows the patch"
     );
 
-    let r = s.post("/apply", apply_body(&card, id));
+    let r = s.post(
+        "/apply",
+        s.step_up(&mut a, "/apply", &apply_body(&card, id)),
+    );
     assert_eq!(r.status, 200, "{}", r.text);
     let sha = r.body["commit"].as_str().unwrap().to_string();
     assert_eq!(out(&bare, &["rev-parse", "fix-ci"]), sha);
@@ -1831,12 +2194,24 @@ fn apply_commits_the_patch_to_the_branch_at_the_shown_head_and_cleans_up() {
         .unwrap();
     assert_eq!(
         (&t["done_via"], &t["done_by"], &t["done_auth"]),
-        (&json!("page"), &json!(ME), &json!("passkey")),
+        (&json!("page"), &json!(ME), &json!("passkey+stepup")),
         "{t}"
     );
-    let events = String::from_utf8_lossy(&e.run("central", &["log", "--json"]).stdout).into_owned();
-    assert!(events.contains("apply.done"), "{events}");
-    let again = s.post("/apply", apply_body(&card, id));
+    let done = e.store().events(Some("apply.done"), 0).unwrap();
+    assert_eq!(
+        done[0].payload["auth"], "passkey+stepup",
+        "{:?}",
+        done[0].payload
+    );
+    assert!(
+        done[0].payload["stepup_passkey"].is_string(),
+        "{:?}",
+        done[0].payload
+    );
+    let again = s.post(
+        "/apply",
+        s.step_up(&mut a, "/apply", &apply_body(&card, id)),
+    );
     assert_eq!(again.status, 409, "{}", again.text);
 }
 
@@ -1844,7 +2219,7 @@ fn apply_commits_the_patch_to_the_branch_at_the_shown_head_and_cleans_up() {
 fn apply_refuses_no_session_another_patch_a_changed_card_and_a_moved_head() {
     let e = Env::new();
     let (bare, seed, co, id) = apply_setup(&e);
-    let (s, _a) = signed_in(&e);
+    let (s, mut a) = signed_in(&e);
     let card = apply_card(&s, id);
     let body = apply_body(&card, id);
 
@@ -1867,24 +2242,27 @@ fn apply_refuses_no_session_another_patch_a_changed_card_and_a_moved_head() {
 
     let mut other = body.clone();
     other["sha256"] = json!("0".repeat(64));
-    let r = s.post("/apply", other);
+    let r = s.post("/apply", s.step_up(&mut a, "/apply", &other));
     assert_eq!(r.status, 409, "another patch: {}", r.text);
     assert!(r.text.contains("not the one the page showed"), "{}", r.text);
 
     let mut unbound = body.clone();
     unbound.as_object_mut().unwrap().remove("card");
-    let r = s.post("/apply", unbound);
-    assert_eq!(r.status, 400, "the card id is required: {}", r.text);
+    step_up_refused(&s.post("/apply", unbound), "no card, so no step-up");
+    let mut no_head = body.clone();
+    no_head.as_object_mut().unwrap().remove("head");
+    let r = s.post("/apply", s.step_up(&mut a, "/apply", &no_head));
+    assert_eq!(r.status, 400, "the head is required: {}", r.text);
 
     let mut stale = body.clone();
     stale["card"] = json!(format!("todo:{id}@2000-01-01T00:00:00+00:00"));
-    let r = s.post("/apply", stale);
+    let r = s.post("/apply", s.step_up(&mut a, "/apply", &stale));
     assert_eq!(r.status, 409, "another card id: {}", r.text);
     assert!(r.text.contains("card changed"), "{}", r.text);
 
     let mut other_head = body.clone();
     other_head["head"] = json!("b".repeat(40));
-    let r = s.post("/apply", other_head);
+    let r = s.post("/apply", s.step_up(&mut a, "/apply", &other_head));
     assert_eq!(r.status, 409, "a head the card didn't show: {}", r.text);
     assert!(r.text.contains("card changed"), "{}", r.text);
 
@@ -1896,7 +2274,7 @@ fn apply_refuses_no_session_another_patch_a_changed_card_and_a_moved_head() {
             .unwrap();
         t["why"] = json!("a different reason");
     });
-    let r = s.post("/apply", body.clone());
+    let r = s.post("/apply", s.step_up(&mut a, "/apply", &body));
     assert_eq!(r.status, 409, "the card's words changed: {}", r.text);
     assert!(r.text.contains("card changed"), "{}", r.text);
     e.edit(|st| {
@@ -1912,7 +2290,7 @@ fn apply_refuses_no_session_another_patch_a_changed_card_and_a_moved_head() {
     git(&seed, &["commit", "-qam", "more"], &e);
     git(&seed, &["push", "-q", "origin", "fix-ci"], &e);
     let moved = out(&bare, &["rev-parse", "fix-ci"]);
-    let r = s.post("/apply", body);
+    let r = s.post("/apply", s.step_up(&mut a, "/apply", &body));
     assert_eq!(r.status, 409, "a moved head: {}", r.text);
     assert!(r.text.contains("moved"), "{}", r.text);
     assert_eq!(
@@ -1945,7 +2323,7 @@ fn a_looser_policy_waits_for_the_page_answer_and_a_stricter_one_applies_at_once(
     );
     assert!(!o.status.success(), "chat can't confirm a relaxation");
 
-    let (s, _a) = signed_in(&e);
+    let (s, mut a) = signed_in(&e);
     let cards = s.get("/cards.json").body;
     let card = cards["page"]["cards"]
         .as_array()
@@ -1962,17 +2340,30 @@ fn a_looser_policy_waits_for_the_page_answer_and_a_stricter_one_applies_at_once(
         json!({"id": first, "reply": "apply", "free": true}),
     );
     assert_eq!(r.status, 400, "offered replies only: {}", r.text);
-    let r = s.post(
-        "/answer",
-        json!({"id": first, "reply": "keep ask", "card": card["id"]}),
-    );
+    let keep = json!({"id": first, "reply": "keep ask", "card": card["id"]});
+    let r = s.post("/answer", s.step_up(&mut a, "/answer", &keep));
     assert_eq!(r.status, 200, "{}", r.text);
     assert_eq!(policy(&e)["deploy"], "ask", "kept");
 
     let r = e.ok("central", &["config", "deploy=auto"]);
     let second = r["awaiting_page"][0]["decision"].as_i64().unwrap();
     assert_eq!(policy(&e)["deploy"], "ask");
-    let r = s.post("/answer", json!({"id": second, "reply": "apply"}));
+    let card = s.card_id(&format!("decision:{second}"));
+    let html = s.get("/").text;
+    assert!(
+        html.contains(&format!(
+            "data-card=\"{card}\" data-reply=\"apply\" data-stepup=\"1\""
+        )),
+        "a policy reply asks for a step-up: {html}"
+    );
+    let r = s.post(
+        "/answer",
+        s.step_up(
+            &mut a,
+            "/answer",
+            &json!({"id": second, "reply": "apply", "card": card}),
+        ),
+    );
     assert_eq!(r.status, 200, "{}", r.text);
     assert_eq!(r.body["applied"], json!([second]), "{}", r.text);
     let st = e.state();
@@ -2273,4 +2664,116 @@ fn central_is_woken_only_when_the_owner_is_not_told_and_the_wake_rules_allow() {
         )),
         "central hears the owner didn't get it: {log}"
     );
+}
+
+#[test]
+fn apply_needs_a_step_up_bound_to_the_apply_and_its_card() {
+    let e = Env::new();
+    let (bare, _seed, _co, id) = apply_setup(&e);
+    let (s, mut a) = signed_in(&e);
+    let card = apply_card(&s, id);
+    let body = apply_body(&card, id);
+    let tip = out(&bare, &["rev-parse", "fix-ci"]);
+
+    step_up_refused(&s.post("/apply", body.clone()), "apply, no step-up");
+
+    let swap = |su: Value| {
+        let mut sent = body.clone();
+        sent["stepup"] = su["stepup"].clone();
+        sent
+    };
+    let for_accept = s.step_up(&mut a, "/accept", &body);
+    step_up_refused(
+        &s.post("/apply", swap(for_accept)),
+        "a step-up for another action",
+    );
+    let mut old_card = body.clone();
+    old_card["card"] = json!(format!("todo:{id}@old"));
+    let for_old = s.step_up(&mut a, "/apply", &old_card);
+    step_up_refused(
+        &s.post("/apply", swap(for_old)),
+        "a step-up for another card id",
+    );
+    let mut other_patch = body.clone();
+    other_patch["sha256"] = json!("0".repeat(64));
+    let for_other = s.step_up(&mut a, "/apply", &other_patch);
+    step_up_refused(
+        &s.post("/apply", swap(for_other)),
+        "a step-up for another patch",
+    );
+    assert_eq!(out(&bare, &["rev-parse", "fix-ci"]), tip, "nothing pushed");
+    assert!(still_open(&e, id));
+
+    let r = s.post("/apply", s.step_up(&mut a, "/apply", &body));
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert_eq!(r.body["auth"], "passkey+stepup");
+    assert_eq!(out(&bare, &["rev-parse", "fix-ci^"]), tip);
+}
+
+#[test]
+fn a_policy_answer_needs_a_step_up_bound_to_the_decision_and_reply() {
+    let e = Env::new();
+    let r = e.ok("central", &["config", "deploy=auto"]);
+    let id = r["awaiting_page"][0]["decision"].as_i64().unwrap();
+    let (s, mut a) = signed_in(&e);
+    let card = s.card_id(&format!("decision:{id}"));
+    let body = json!({"id": id, "reply": "apply", "card": card});
+    let swap = |su: Value| {
+        let mut sent = body.clone();
+        sent["stepup"] = su["stepup"].clone();
+        sent
+    };
+
+    step_up_refused(
+        &s.post("/answer", body.clone()),
+        "policy answer, no step-up",
+    );
+    let keep = s.step_up(
+        &mut a,
+        "/answer",
+        &json!({"id": id, "reply": "keep ask", "card": card}),
+    );
+    step_up_refused(
+        &s.post("/answer", swap(keep)),
+        "a step-up for another reply",
+    );
+    let for_apply = s.step_up(&mut a, "/apply", &body);
+    step_up_refused(
+        &s.post("/answer", swap(for_apply)),
+        "a step-up for another action",
+    );
+    let for_old = s.step_up(
+        &mut a,
+        "/answer",
+        &json!({"id": id, "reply": "apply", "card": format!("decision:{id}@old")}),
+    );
+    step_up_refused(
+        &s.post("/answer", swap(for_old)),
+        "a step-up for another card id",
+    );
+    assert_eq!(
+        e.ok("central", &["policy"])["deploy"],
+        "ask",
+        "not loosened"
+    );
+    let st = e.state();
+    let d = st
+        .list(Collection::Decisions)
+        .iter()
+        .find(|d| d["id"] == id)
+        .unwrap();
+    assert!(d.get("answer").is_none(), "unanswered: {d}");
+
+    let r = s.post("/answer", s.step_up(&mut a, "/answer", &body));
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert_eq!(r.body["applied"], json!([id]), "{}", r.text);
+    let st = e.state();
+    assert_eq!(st.meta["deploy"], "auto");
+    let d = st
+        .list(Collection::Decisions)
+        .iter()
+        .find(|d| d["id"] == id)
+        .unwrap();
+    assert_eq!(d["auth"], "passkey+stepup", "{d}");
+    assert!(d["stepup_passkey"].is_string(), "{d}");
 }

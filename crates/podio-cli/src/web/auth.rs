@@ -20,7 +20,13 @@ use webauthn_rs::prelude::{
     Webauthn, WebauthnBuilder,
 };
 
-pub(crate) const COOKIE: &str = "podio_session";
+pub(crate) const COOKIE: &str = "__Host-podio_session";
+/// Actions that need a fresh passkey assertion bound to the request, on top of the session.
+pub(crate) const STEP_UP_PATHS: &[&str] = &["/accept", "/approve", "/apply"];
+/// Actions where only some cards need a step-up (a policy decision's answer); the action decides.
+const STEP_UP_SOME: &[&str] = &["/answer"];
+/// The `auth` stamp of an action taken with a step-up.
+pub(crate) const STEP_UP_AUTH: &str = "passkey+stepup";
 const CHALLENGE_TTL: Duration = Duration::from_secs(120);
 const MAX_PENDING: usize = 256;
 const MAX_PENDING_PER_LOGIN: usize = 16;
@@ -394,6 +400,15 @@ pub(crate) fn set_cookie(token: &str, max_age: i64) -> String {
 enum Pending {
     Register(Box<PasskeyRegistration>),
     Login(Box<PasskeyAuthentication>),
+    StepUp(Box<PasskeyAuthentication>, Box<Bound>),
+}
+
+/// What a step-up was issued for: the session (its token's hash), the action's path and the
+/// action's exact body, which names the card id and, for approve, the head.
+struct Bound {
+    session: String,
+    path: String,
+    body: Value,
 }
 
 struct Attempt {
@@ -479,6 +494,15 @@ fn user_id(login: &str) -> Uuid {
     Uuid::from_bytes(b)
 }
 
+/// The stored signature counter, which `webauthn-rs` exposes only through serde.
+fn counter(p: &Passkey) -> Result<u32> {
+    let v = serde_json::to_value(p).map_err(|e| AuthError(e.to_string()))?;
+    v["cred"]["counter"]
+        .as_u64()
+        .and_then(|c| u32::try_from(c).ok())
+        .ok_or_else(|| AuthError("the passkey has no counter".into()))
+}
+
 fn cred_key(p: &Passkey) -> Result<String> {
     match serde_json::to_value(p.cred_id()).map_err(|e| AuthError(e.to_string()))? {
         Value::String(s) => Ok(s),
@@ -507,6 +531,30 @@ pub(crate) struct RegisterBody {
 pub(crate) struct LoginBody {
     pub attempt: String,
     pub credential: PublicKeyCredential,
+}
+
+/// The `stepup` field of an action: an assertion over a challenge from `/auth/stepup/options`.
+pub(crate) type StepUpBody = LoginBody;
+
+/// A verified step-up: the passkey that made it, as its short id.
+#[derive(Debug, Clone)]
+pub(crate) struct StepUp {
+    pub credential: String,
+}
+
+/// The action a step-up is for: its path and its exact body, without `stepup`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Target<'a> {
+    pub path: &'a str,
+    pub body: &'a Value,
+}
+
+pub(crate) fn needs_step_up(path: &str) -> bool {
+    STEP_UP_PATHS.contains(&path)
+}
+
+fn takes_step_up(path: &str) -> bool {
+    needs_step_up(path) || STEP_UP_SOME.contains(&path)
 }
 
 pub(crate) struct Registered {
@@ -613,11 +661,11 @@ impl Auth {
         Ok(Registered { cred, first })
     }
 
-    pub(crate) fn login_options(
+    fn assertion_options(
         &self,
         site: &Site,
         login: &str,
-    ) -> Result<(String, RequestChallengeResponse)> {
+    ) -> Result<(RequestChallengeResponse, PasskeyAuthentication)> {
         let mine: Vec<Passkey> = self
             .files
             .credentials()?
@@ -628,14 +676,119 @@ impl Auth {
         if mine.is_empty() {
             return err(format!("no passkey for {login} on {}", site.rp_id));
         }
-        let (rcr, state) = site
-            .webauthn()?
+        site.webauthn()?
             .start_passkey_authentication(&mine)
-            .map_err(|e| AuthError(format!("can't start sign-in: {e}")))?;
+            .map_err(|e| AuthError(format!("can't start sign-in: {e}")))
+    }
+
+    pub(crate) fn login_options(
+        &self,
+        site: &Site,
+        login: &str,
+    ) -> Result<(String, RequestChallengeResponse)> {
+        let (rcr, state) = self.assertion_options(site, login)?;
         let id = self
             .attempts
             .put(Pending::Login(Box::new(state)), site, login)?;
         Ok((id, rcr))
+    }
+
+    /// A challenge for one action: single use, two minutes, only for this session, path and body.
+    pub(crate) fn step_up_options(
+        &self,
+        site: &Site,
+        login: &str,
+        token: &str,
+        target: Target<'_>,
+    ) -> Result<(String, RequestChallengeResponse)> {
+        let Target { path, body: action } = target;
+        if !takes_step_up(path) {
+            return err("this action takes no step-up");
+        }
+        if !action.is_object()
+            || action
+                .get("card")
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty)
+        {
+            return err("a step-up names the card it acts on");
+        }
+        let (rcr, state) = self.assertion_options(site, login)?;
+        let bound = Bound {
+            session: hash_hex(token),
+            path: path.to_string(),
+            body: action.clone(),
+        };
+        let id = self.attempts.put(
+            Pending::StepUp(Box::new(state), Box::new(bound)),
+            site,
+            login,
+        )?;
+        Ok((id, rcr))
+    }
+
+    /// Checks the step-up sent with an action: issued for this session, path and exact body, not
+    /// used before, not expired, and signed with user verification by one of the login's passkeys.
+    pub(crate) fn step_up(
+        &self,
+        body: &StepUpBody,
+        site: &Site,
+        login: &str,
+        token: &str,
+        target: Target<'_>,
+        now: i64,
+    ) -> Result<StepUp> {
+        let Target { path, body: action } = target;
+        let Pending::StepUp(state, bound) = self.attempts.take(&body.attempt, site, login)? else {
+            return err("the sign-in attempt was started for another step");
+        };
+        if !same(bound.session.as_bytes(), hash_hex(token).as_bytes())
+            || bound.path != path
+            || bound.body != *action
+        {
+            return err("this passkey check was made for another action, card or session");
+        }
+        let id = self.verify(&state, &body.credential, site, login, now)?;
+        Ok(StepUp {
+            credential: short(&id),
+        })
+    }
+
+    /// Verifies an assertion and records its use; returns the passkey's id. The counter is checked
+    /// again under the lock, against the file, since another assertion may have landed meanwhile.
+    fn verify(
+        &self,
+        state: &PasskeyAuthentication,
+        credential: &PublicKeyCredential,
+        site: &Site,
+        login: &str,
+        now: i64,
+    ) -> Result<String> {
+        let res = site
+            .webauthn()?
+            .finish_passkey_authentication(credential, state)
+            .map_err(|e| AuthError(format!("sign-in refused: {e}")))?;
+        let _l = self.files.lock()?;
+        let mut doc = self.files.read::<Creds>("passkeys.json")?;
+        let Some(cred) = doc
+            .credentials
+            .iter_mut()
+            .find(|c| c.passkey.cred_id() == res.cred_id())
+        else {
+            return err("unknown passkey");
+        };
+        if cred.login != login || cred.rp_id != site.rp_id {
+            return err("this passkey belongs to another account or page");
+        }
+        let stored = counter(&cred.passkey)?;
+        if (res.counter() > 0 || stored > 0) && res.counter() <= stored {
+            return err("the passkey's counter went backwards; it may be cloned");
+        }
+        cred.passkey.update_credential(&res);
+        cred.last_used = Some(crate::records::clock::iso(now));
+        let id = cred.id.clone();
+        self.files.write("passkeys.json", &doc)?;
+        Ok(id)
     }
 
     /// Verifies a sign-in and opens a session; returns the cookie token and its expiry.
@@ -650,26 +803,200 @@ impl Auth {
         let Pending::Login(state) = self.attempts.take(&body.attempt, site, login)? else {
             return err("the sign-in attempt was started for another step");
         };
-        let res = site
-            .webauthn()?
-            .finish_passkey_authentication(&body.credential, &state)
-            .map_err(|e| AuthError(format!("sign-in refused: {e}")))?;
+        let id = self.verify(&state, &body.credential, site, login, now)?;
         let _l = self.files.lock()?;
-        let mut doc = self.files.read::<Creds>("passkeys.json")?;
-        let Some(cred) = doc
-            .credentials
-            .iter_mut()
-            .find(|c| c.passkey.cred_id() == res.cred_id())
-        else {
-            return err("unknown passkey");
-        };
-        if cred.login != login || cred.rp_id != site.rp_id {
-            return err("this passkey belongs to another account or page");
-        }
-        cred.passkey.update_credential(&res);
-        cred.last_used = Some(crate::records::clock::iso(now));
-        let id = cred.id.clone();
-        self.files.write("passkeys.json", &doc)?;
         self.files.mint_session(login, &id, now, ttl)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use webauthn_authenticator_rs::softpasskey::SoftPasskey;
+    use webauthn_authenticator_rs::WebauthnAuthenticator;
+
+    const ORIGIN: &str = "https://page.example.ts.net";
+
+    fn enrolled() -> (Auth, Site, WebauthnAuthenticator<SoftPasskey>, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "podio-auth-test-{}-{}",
+            std::process::id(),
+            b64u(&random(6).unwrap())
+        ));
+        let auth = Auth::new(Files { dir: dir.clone() });
+        let site = Site {
+            rp_id: "page.example.ts.net".into(),
+            origin: Url::parse(ORIGIN).unwrap(),
+        };
+        let code = auth.files.new_enroll_code(0).unwrap();
+        let (attempt, ccr) = auth.register_options(&site, "me", false, 0).unwrap();
+        let mut key = WebauthnAuthenticator::new(SoftPasskey::new(true));
+        let credential = key
+            .do_registration(Url::parse(ORIGIN).unwrap(), ccr)
+            .unwrap();
+        let body = RegisterBody {
+            attempt,
+            credential,
+            label: None,
+            code: Some(code),
+        };
+        auth.register(&body, &site, "me", false, "test", 0).unwrap();
+        (auth, site, key, dir)
+    }
+
+    fn sign(
+        key: &mut WebauthnAuthenticator<SoftPasskey>,
+        attempt: String,
+        rcr: RequestChallengeResponse,
+    ) -> StepUpBody {
+        let credential = key
+            .do_authentication(Url::parse(ORIGIN).unwrap(), rcr)
+            .unwrap();
+        StepUpBody {
+            attempt,
+            credential,
+        }
+    }
+
+    #[test]
+    fn an_expired_step_up_is_refused_and_a_fresh_one_passes() {
+        let (auth, site, mut key, dir) = enrolled();
+        let action = json!({"subject": "pr:o/r#7", "head": "a", "card": "pr:o/r#7@a"});
+
+        let (attempt, rcr) = auth
+            .step_up_options(
+                &site,
+                "me",
+                "tok",
+                Target {
+                    path: "/approve",
+                    body: &action,
+                },
+            )
+            .unwrap();
+        auth.attempts
+            .map
+            .lock()
+            .unwrap()
+            .get_mut(&attempt)
+            .unwrap()
+            .expires = Instant::now();
+        let body = sign(&mut key, attempt, rcr);
+        let e = auth
+            .step_up(
+                &body,
+                &site,
+                "me",
+                "tok",
+                Target {
+                    path: "/approve",
+                    body: &action,
+                },
+                0,
+            )
+            .unwrap_err();
+        assert!(e.0.contains("expired"), "{e}");
+
+        let (attempt, rcr) = auth
+            .step_up_options(
+                &site,
+                "me",
+                "tok",
+                Target {
+                    path: "/approve",
+                    body: &action,
+                },
+            )
+            .unwrap();
+        let body = sign(&mut key, attempt, rcr);
+        let ok = auth.step_up(
+            &body,
+            &site,
+            "me",
+            "tok",
+            Target {
+                path: "/approve",
+                body: &action,
+            },
+            0,
+        );
+        assert!(ok.is_ok(), "{:?}", ok.err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_sign_in_attempt_is_not_a_step_up_and_a_step_up_opens_no_session() {
+        let (auth, site, mut key, dir) = enrolled();
+        let action = json!({"id": 5, "card": "todo:5@v"});
+
+        let (attempt, rcr) = auth.login_options(&site, "me").unwrap();
+        let body = sign(&mut key, attempt, rcr);
+        assert!(auth
+            .step_up(
+                &body,
+                &site,
+                "me",
+                "tok",
+                Target {
+                    path: "/accept",
+                    body: &action
+                },
+                0
+            )
+            .is_err());
+
+        let (attempt, rcr) = auth
+            .step_up_options(
+                &site,
+                "me",
+                "tok",
+                Target {
+                    path: "/accept",
+                    body: &action,
+                },
+            )
+            .unwrap();
+        let body = sign(&mut key, attempt, rcr);
+        assert!(auth.login(&body, &site, "me", 0, 60).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_step_up_needs_a_step_up_path_and_a_card() {
+        let (auth, site, _key, dir) = enrolled();
+        assert!(auth
+            .step_up_options(
+                &site,
+                "me",
+                "tok",
+                Target {
+                    path: "/todo",
+                    body: &json!({"card": "c"})
+                }
+            )
+            .is_err());
+        assert!(auth
+            .step_up_options(
+                &site,
+                "me",
+                "tok",
+                Target {
+                    path: "/accept",
+                    body: &json!({"id": 5})
+                }
+            )
+            .is_err());
+        assert!(auth
+            .step_up_options(
+                &site,
+                "you",
+                "tok",
+                Target {
+                    path: "/accept",
+                    body: &json!({"card": "c"})
+                }
+            )
+            .is_err());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

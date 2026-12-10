@@ -309,7 +309,11 @@ fn actions_of(card: &Value) -> String {
                     .flatten()
                 {
                     let r = py_str(Some(r));
-                    h.push_str(&button("answer", card, &r, &[("reply", &r)]));
+                    let mut extra = vec![("reply", r.as_str())];
+                    if s(card, "category") == "policy" {
+                        extra.push(("stepup", "1"));
+                    }
+                    h.push_str(&button("answer", card, &r, &extra));
                 }
                 h.push_str("<details class=\"free\"><summary>Answer in your own words</summary><textarea maxlength=\"1000\" rows=\"3\"></textarea>");
                 h.push_str(&button("answer", card, "Send", &[("free", "1")]));
