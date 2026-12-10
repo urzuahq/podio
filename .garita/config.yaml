@@ -5,23 +5,13 @@ risk:
     - { name: standard, approvals: 0 }
     - { name: protected, approvals: 1 }
   default: standard
-  # Sized by RFC-56: kept only where a change is hard to detect or undo, or weakens a guard.
+  # Sized by decision 2607: only what stays with the user. Every other path merges on green CI and a second agent's review.
   protected:
-    # CI, required checks and CODEOWNERS: a change here can switch off the checks that judge every other PR.
-    - ".github/**"
-    # This file: it decides which changes need a person, so loosening it loosens every guard at once.
-    - ".garita/**"
-    # podio's repo config: merge policy and who the page lets merge; a change acts on later PRs, not this one.
-    - ".podio/**"
-    # urzua's config: who may accept a record and the path gates; editing it changes who decides.
-    - ".urzua/config.yaml"
-    # Manifests are where a dependency is added; garita matches paths, so it can't tell an addition from other edits.
-    - "Cargo.toml"
-    - "crates/*/Cargo.toml"
-    # The compiler is a dependency too: a toolchain change reaches every binary and is hard to spot in review.
-    - "rust-toolchain.toml"
+    # Workflows that gate merges or releases: a change here can switch off the checks that judge every other PR.
+    - ".github/workflows/**"
     # A licence change binds copies already distributed; a revert doesn't undo it.
     - "LICENSE"
+  # garita keeps its own config protected whatever this file says.
   match:
-    - { paths: ["spec/**", "schema/**", "crates/**", "scripts/**", "examples/**"], class: standard }
+    - { paths: ["spec/**", "schema/**", "crates/**", "scripts/**", "examples/**", ".github/**", ".podio/**", ".urzua/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml"], class: standard }
     - { paths: ["**/*.md", "assets/**"], class: routine }
