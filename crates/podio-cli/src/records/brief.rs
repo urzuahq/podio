@@ -23,7 +23,10 @@ static PR_REF: LazyLock<Regex> = LazyLock::new(|| {
 
 #[derive(clap::Args)]
 #[expect(clippy::struct_excessive_bools, reason = "one clap flag per option")]
+#[command(args_conflicts_with_subcommands = true)]
 pub(crate) struct Args {
+    #[command(subcommand)]
+    cmd: Option<Sub>,
     /// todo:ID, decision:ID, deploy:ID, pr:OWNER/REPO#N or a PR URL; none briefs everything open.
     items: Vec<String>,
     /// Read the PRs' live state from GitHub, whatever `report.github` says.
@@ -41,6 +44,50 @@ pub(crate) struct Args {
     /// Brief even when `report.freshness` says the last brief is still fresh.
     #[arg(long)]
     force: bool,
+}
+
+#[derive(clap::Subcommand)]
+enum Sub {
+    /// Set the scope's report config (central only); fields not given are kept.
+    Config {
+        /// always, on-pull or max-age:<minutes>.
+        #[arg(long)]
+        freshness: Option<String>,
+        /// Whether a brief reads live PR state from GitHub by default.
+        #[arg(long)]
+        github: Option<bool>,
+    },
+}
+
+fn set_config(freshness: Option<String>, github: Option<bool>, ctx: &Ctx) -> Res {
+    if freshness.is_none() && github.is_none() {
+        return die("brief config needs --freshness and/or --github");
+    }
+    if let Some(f) = freshness.as_deref() {
+        if Freshness::parse(f).is_none() {
+            return die(format!(
+                "--freshness {}: always, on-pull or max-age:<minutes>",
+                repr(f)
+            ));
+        }
+    }
+    let report = super::write(ctx, |st, _| {
+        let mut report = match st.meta.get("report") {
+            Some(Value::Object(o)) => o.clone(),
+            _ => Map::new(),
+        };
+        if let Some(f) = &freshness {
+            report.insert("freshness".into(), json!(f));
+        }
+        if let Some(g) = github {
+            report.insert("github".into(), json!(g));
+        }
+        st.meta
+            .insert("report".into(), Value::Object(report.clone()));
+        Ok(report)
+    })?;
+    out(&json!({"report": report}));
+    Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -112,18 +159,20 @@ enum Item {
     Pr { repo: String, number: String },
 }
 
+/// `(owner/repo, number)`; a number past GraphQL's Int is no PR the API can be asked about.
+fn pr_parts(s: &str) -> Option<(String, String)> {
+    let m = PR_REF.captures(s)?;
+    m[3].parse::<i32>().ok()?;
+    Some((format!("{}/{}", &m[1], &m[2]), m[3].to_string()))
+}
+
 fn parse_item(arg: &str) -> Res<Item> {
     let usage = || {
         die(format!(
             "{arg:?}: an item is todo:ID, decision:ID, deploy:ID, pr:OWNER/REPO#N or a PR URL"
         ))
     };
-    let pr = |rest: &str| {
-        PR_REF.captures(rest).map(|m| Item::Pr {
-            repo: format!("{}/{}", &m[1], &m[2]),
-            number: m[3].to_string(),
-        })
-    };
+    let pr = |rest: &str| pr_parts(rest).map(|(repo, number)| Item::Pr { repo, number });
     let item = match arg.split_once(':') {
         Some(("pr", rest)) => pr(rest),
         Some((kind @ ("todo" | "decision" | "deploy"), id))
@@ -216,12 +265,19 @@ fn todo_brief(t: &Value, reference: &str) -> Brief {
     {
         o.insert("last_note".into(), n.clone());
     }
-    let pr = t
-        .get("merge")
-        .and_then(|m| text(m, "url"))
+    let url = t.get("merge").and_then(|m| text(m, "url"));
+    let pr = url
+        .filter(|u| u.starts_with("https://github.com/") && pr_parts(u).is_some())
         .map(str::to_string);
-    if let Some(url) = &pr {
-        o.insert("pr".into(), json!(url));
+    match (&pr, url) {
+        (Some(u), _) => {
+            o.insert("pr".into(), json!(u));
+        }
+        (None, Some(u)) => {
+            o.insert("pr_skipped".into(), json!(u));
+            o.insert("pr_skipped_reason".into(), json!("not a GitHub PR URL"));
+        }
+        (None, None) => {}
     }
     Brief { item: o, pr }
 }
@@ -347,11 +403,8 @@ fn open_items(st: &State) -> Vec<Item> {
             .iter()
             .filter(|p| !matches!(text(p, "state"), Some("merged" | "closed")))
             .filter_map(|p| {
-                let m = PR_REF.captures(text(p, "url")?)?;
-                Some(Item::Pr {
-                    repo: format!("{}/{}", &m[1], &m[2]),
-                    number: m[3].to_string(),
-                })
+                let (repo, number) = pr_parts(text(p, "url")?)?;
+                Some(Item::Pr { repo, number })
             }),
     );
     v.extend(
@@ -372,11 +425,11 @@ fn lower(v: Option<&Value>) -> Value {
 fn live(urls: &[String]) -> Result<Vec<Value>, String> {
     let mut q = String::from("query{");
     for (i, url) in urls.iter().enumerate() {
-        let m = PR_REF.captures(url).ok_or("not a PR url")?;
+        let (repo, number) = pr_parts(url).ok_or("not a PR url")?;
+        let (owner, name) = repo.split_once('/').ok_or("not a PR url")?;
         let _ = write!(
             q,
-            "p{i}:repository(owner:\"{}\",name:\"{}\"){{pullRequest(number:{}){{state merged mergedAt headRefOid mergeable reviewDecision isDraft}}}}",
-            &m[1], &m[2], &m[3]
+            "p{i}:repository(owner:\"{owner}\",name:\"{name}\"){{pullRequest(number:{number}){{state merged mergedAt headRefOid mergeable reviewDecision isDraft}}}}",
         );
     }
     q.push('}');
@@ -552,14 +605,6 @@ fn changed(events: &[Event], me: &str) -> Vec<Value> {
         .collect()
 }
 
-fn last_brief(store: &podio_state::Store, me: &str) -> Res<Option<Event>> {
-    Ok(store
-        .events(Some("brief"), 0)?
-        .into_iter()
-        .rev()
-        .find(|e| e.key.as_deref() == Some(me)))
-}
-
 fn age_minutes(ts: &str) -> Option<i64> {
     Some((clock::now_secs() - clock::parse(ts)?).max(0) / 60)
 }
@@ -577,6 +622,9 @@ fn base(status: &str, next: Option<(String, String)>) -> Map<String, Value> {
 }
 
 pub(super) fn run(a: Args, ctx: &Ctx) -> Res {
+    if let Some(Sub::Config { freshness, github }) = a.cmd {
+        return set_config(freshness, github, ctx);
+    }
     let actor = super::actor(ctx)?;
     let me = actor.to_string();
     let store = super::read(ctx)?;
@@ -588,7 +636,7 @@ pub(super) fn run(a: Args, ctx: &Ctx) -> Res {
         },
     };
     let upto = store.last_event_id()?;
-    let previous = last_brief(&store, &me)?;
+    let previous = store.last_event("brief", &me)?;
     let st = store.read()?;
     let cfg = config(&st);
 
@@ -719,6 +767,7 @@ pub(super) fn run(a: Args, ctx: &Ctx) -> Res {
         json!(record(
             ctx,
             &actor,
+            previous.as_ref(),
             upto,
             o["items"].as_array().map_or(0, Vec::len)
         )),
@@ -731,8 +780,12 @@ pub(super) fn run(a: Args, ctx: &Ctx) -> Res {
 }
 
 /// The one event the next brief reads its "since last" from.
-fn record(ctx: &Ctx, actor: &Actor, upto: i64, items: usize) -> bool {
+fn record(ctx: &Ctx, actor: &Actor, previous: Option<&Event>, upto: i64, items: usize) -> bool {
     let Ok(store) = ctx.open() else { return false };
+    // Nothing but briefs since the last one: its baseline already stands.
+    if previous.is_some_and(|p| p.payload.get("upto").and_then(Value::as_i64) == Some(upto)) {
+        return false;
+    }
     store
         .append_event(
             actor,

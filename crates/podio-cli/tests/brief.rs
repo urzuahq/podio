@@ -277,3 +277,64 @@ fn since_reads_the_log_from_a_time_not_the_last_brief() {
     assert_eq!(refs, vec!["todo:1"], "{r}");
     assert_eq!(r["since"], "2020-01-01T00:00:00Z", "{r}");
 }
+
+fn brief_events(e: &Env) -> usize {
+    let store = Store::open(e.dir.join("state/t/state.db"), "t").unwrap();
+    store.events(Some("brief"), 0).unwrap().len()
+}
+
+#[test]
+fn a_brief_with_nothing_new_since_the_last_writes_no_event() {
+    let e = Env::new();
+    e.ok("central", &["todo", "add", "A"]);
+    let first = e.ok("central", &["brief"]);
+    assert_eq!(first["recorded"], true, "{first}");
+    let again = e.ok("central", &["brief"]);
+    assert_eq!(again["recorded"], false, "{again}");
+    assert_eq!(brief_events(&e), 1, "one event for two briefs");
+    e.ok("central", &["todo", "add", "B"]);
+    let next = e.ok("central", &["brief"]);
+    assert_eq!(next["recorded"], true, "{next}");
+    assert_eq!(brief_events(&e), 2, "new events arrived");
+}
+
+#[test]
+fn only_central_sets_the_report_config_and_unspecified_fields_stay() {
+    let e = Env::new();
+    let o = e.run("domain/api", &["brief", "config", "--github", "true"]);
+    assert!(!o.status.success(), "a domain may not set report config");
+    e.ok("central", &["brief", "config", "--freshness", "max-age:20"]);
+    let r = e.ok("central", &["brief", "config", "--github", "true"]);
+    assert_eq!(
+        r["report"],
+        json!({"freshness": "max-age:20", "github": true}),
+        "{r}"
+    );
+    let p = e.ok("central", &["brief", "--policy"]);
+    assert_eq!(p["freshness"], "max-age:20", "{p}");
+    assert_eq!(p["github"], true, "{p}");
+    let bad = e.run("central", &["brief", "config", "--freshness", "max-age:0"]);
+    assert!(!bad.status.success(), "max-age:0 is refused");
+    let none = e.run("central", &["brief", "config"]);
+    assert!(!none.status.success(), "a config with no field is refused");
+}
+
+#[test]
+fn a_pr_number_past_graphql_int_is_refused() {
+    let e = Env::new();
+    let o = e.run("central", &["brief", "pr:o/r#2147483648"]);
+    assert!(!o.status.success(), "2^31 is not a PR number GitHub takes");
+    let ok = e.run("central", &["brief", "pr:o/r#2147483647"]);
+    assert!(ok.status.success(), "2^31-1 is the largest Int");
+}
+
+#[test]
+fn a_domain_may_log_a_brief_only_under_its_own_key() {
+    let e = Env::new();
+    let store = Store::open(e.dir.join("state/t/state.db"), "t").unwrap();
+    let me = Actor::parse("domain/api").unwrap();
+    let other = store.append_event(&me, "brief", Some("central"), &json!({}));
+    assert!(other.is_err(), "another actor's key is refused");
+    let own = store.append_event(&me, "brief", Some("domain/api"), &json!({}));
+    assert!(own.is_ok(), "its own key is allowed");
+}

@@ -129,11 +129,45 @@ impl Store {
         version(&self.conn)
     }
 
-    /// The highest event id, 0 for an empty log.
+    /// The highest id among events that are not briefs, 0 for none.
     pub fn last_event_id(&self) -> Result<i64, Error> {
-        Ok(self
+        Ok(self.conn.query_row(
+            "SELECT COALESCE(MAX(id), 0) FROM events WHERE kind != 'brief'",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// The newest event of `kind` about `key`.
+    pub fn last_event(&self, kind: &str, key: &str) -> Result<Option<Event>, Error> {
+        let row = self
             .conn
-            .query_row("SELECT COALESCE(MAX(id), 0) FROM events", [], |r| r.get(0))?)
+            .query_row(
+                "SELECT id, ts, actor, kind, key, payload FROM events WHERE kind = ? AND key = ? ORDER BY id DESC LIMIT 1",
+                [kind, key],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, String>(5)?,
+                    ))
+                },
+            )
+            .optional()?;
+        row.map(|(id, ts, actor, kind, key, payload)| {
+            Ok(Event {
+                id,
+                ts,
+                actor,
+                kind,
+                key,
+                payload: loads(&payload)?,
+            })
+        })
+        .transpose()
     }
 
     /// Meta and every known collection, from one read transaction.

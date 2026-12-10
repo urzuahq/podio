@@ -97,6 +97,14 @@ pub(crate) fn check_event(actor: &Actor, kind: &str, key: Option<&str>) -> Resul
         Actor::Domain(dom) if kind.ends_with(".lesson") && key != Some(dom.as_str()) => Err(
             Error::denied(actor, format!("log a lesson for {}", key.unwrap_or("-"))),
         ),
+        Actor::Domain(_) | Actor::Task(_)
+            if kind == "brief" && key != Some(actor.to_string().as_str()) =>
+        {
+            Err(Error::denied(
+                actor,
+                format!("log a brief for {}", key.unwrap_or("-")),
+            ))
+        }
         _ => Ok(()),
     }
 }
