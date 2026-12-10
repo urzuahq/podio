@@ -12,7 +12,7 @@ pub(super) fn die<T>(message: impl Into<String>) -> Res<T> {
 }
 
 /// JSON text in the running engine's layout: `", "` and `": "` separators, not ASCII-escaped.
-pub(super) fn dumps(v: &Value) -> String {
+pub(crate) fn dumps(v: &Value) -> String {
     let mut out = String::new();
     write(v, &mut out);
     out

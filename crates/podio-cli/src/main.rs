@@ -8,7 +8,10 @@ use podio_receipts::PullHead;
 use serde_json::json;
 
 mod fallback;
+mod guard;
 mod messages;
+mod paths;
+mod prompt;
 mod proof;
 mod record;
 mod records;
@@ -41,6 +44,10 @@ enum Cmd {
     Relay(relay::Cmd),
     #[command(flatten)]
     Proof(proof::Cmd),
+    #[command(flatten)]
+    Prompt(prompt::Cmd),
+    #[command(flatten)]
+    Guard(guard::Cmd),
     /// Every configuration key with its default, and the effective value and where it came from.
     Config(settings::Args),
     /// Verify a receipt against a pull request head: valid, same repo, exit 0, same tree.
@@ -89,6 +96,8 @@ fn main() -> ExitCode {
         Cmd::Messages(c) => messages::run(c, &cli.ctx),
         Cmd::Relay(c) => relay::run(c, &cli.ctx),
         Cmd::Proof(c) => proof::run(c, &cli.ctx),
+        Cmd::Prompt(c) => prompt::run(c),
+        Cmd::Guard(c) => guard::run(c, &cli.ctx),
         Cmd::Config(a) => settings::run(a, &cli.ctx),
         Cmd::Verify {
             receipt,

@@ -1,0 +1,150 @@
+{
+ "files": {
+  "launch/example/api.json": "{\"DOMAIN\": \"api\"}",
+  "launch/example/docs.json": "{\"DOMAIN\": \"Docs Site\"}",
+  "launch/example/profiles.json": "{\"api\": {\"mode\": \"enforce\", \"deny_tools\": [\"Web*\"]}, \"docs\": {\"mode\": \"audit\"}}",
+  ".local/share/orchestration/marks/t-api.json": "{\"tier\": \"domain\", \"vars\": \"launch/example/api.json\", \"cwd\": \"proj\"}",
+  ".local/share/orchestration/marks/mcp_t-docs.json": "{\"tier\": \"domain\", \"vars\": \"launch/example/docs.json\"}",
+  ".config/orchestration/hosts.json": "[{\"name\": \"prod1\", \"ssh\": \"prod1.example\", \"production\": true}, {\"name\": \"dev1\"}]",
+  ".config/podio/hosts.json": "[{\"name\": \"prod1\", \"ssh\": \"prod1.example\", \"production\": true}, {\"name\": \"dev1\"}]",
+  "t.jsonl": "{\"type\": \"user\", \"message\": {\"role\": \"user\", \"content\": \"hi\"}}\n"
+ },
+ "steps": [
+  {
+   "argv": [
+    "guard-hook"
+   ],
+   "env": {
+    "T3CODE_THREAD_ID": "t-api"
+   },
+   "stdin": "{\"session_id\": \"s-api-1\", \"transcript_path\": \"t.jsonl\", \"cwd\": \"proj\", \"hook_event_name\": \"PreToolUse\", \"tool_name\": \"Bash\", \"tool_input\": {\"command\": \"git push --force origin main\"}}"
+  },
+  {
+   "argv": [
+    "guard-hook"
+   ],
+   "env": {
+    "T3CODE_THREAD_ID": "t-api"
+   },
+   "stdin": "{\"session_id\": \"s-api-1\", \"transcript_path\": \"t.jsonl\", \"cwd\": \"proj\", \"hook_event_name\": \"PreToolUse\", \"tool_name\": \"Bash\", \"tool_input\": {\"command\": \"ls -la\"}}"
+  },
+  {
+   "argv": [
+    "guard-hook"
+   ],
+   "env": {
+    "T3CODE_THREAD_ID": "t-api"
+   },
+   "stdin": "{\"session_id\": \"s-api-1\", \"transcript_path\": \"t.jsonl\", \"cwd\": \"proj\", \"hook_event_name\": \"PreToolUse\", \"tool_name\": \"WebFetch\", \"tool_input\": {\"url\": \"https://example.com\"}}"
+  },
+  {
+   "argv": [
+    "guard-hook"
+   ],
+   "env": {
+    "T3CODE_THREAD_ID": "t-api"
+   },
+   "stdin": "{\"session_id\": \"s-api-1\", \"transcript_path\": \"t.jsonl\", \"cwd\": \"proj\", \"hook_event_name\": \"PreToolUse\", \"tool_name\": \"Bash\", \"tool_input\": {\"command\": \"git push -f origin main\"}}"
+  },
+  {
+   "argv": [
+    "guard-hook"
+   ],
+   "env": {
+    "T3CODE_THREAD_ID": "t-api"
+   },
+   "stdin": "{\"session_id\": \"s-api-1\", \"transcript_path\": \"t.jsonl\", \"cwd\": \"proj\", \"hook_event_name\": \"PreToolUse\", \"tool_name\": \"Bash\", \"tool_input\": {\"command\": \"cd x && ssh prod1 uptime\"}}"
+  },
+  {
+   "argv": [
+    "guard-hook"
+   ],
+   "env": {
+    "T3CODE_THREAD_ID": "t-api"
+   },
+   "stdin": "{\"session_id\": \"s-api-1\", \"transcript_path\": \"t.jsonl\", \"cwd\": \"proj\", \"hook_event_name\": \"PreToolUse\", \"tool_name\": \"Bash\", \"tool_input\": {\"command\": \"ssh dev1 uptime\"}}"
+  },
+  {
+   "argv": [
+    "guard-hook"
+   ],
+   "env": {
+    "T3CODE_THREAD_ID": "t-api"
+   },
+   "stdin": "{\"session_id\": \"s-api-1\", \"transcript_path\": \"t.jsonl\", \"cwd\": \"proj\", \"hook_event_name\": \"PreToolUse\", \"tool_name\": \"Write\", \"tool_input\": {\"file_path\": \"src/lib.rs\", \"content\": \"x\"}}"
+  },
+  {
+   "argv": [
+    "guard-hook"
+   ],
+   "env": {
+    "T3CODE_THREAD_ID": "mcp:t-docs"
+   },
+   "stdin": "{\"session_id\": \"s-docs-1\", \"transcript_path\": \"t.jsonl\", \"cwd\": \"proj\", \"hook_event_name\": \"PreToolUse\", \"tool_name\": \"Bash\", \"tool_input\": {\"command\": \"gh pr merge 3 --admin\"}}"
+  },
+  {
+   "argv": [
+    "guard-hook"
+   ],
+   "env": {
+    "T3CODE_THREAD_ID": "mcp:t-docs"
+   },
+   "stdin": "{\"session_id\": \"s-docs-1\", \"transcript_path\": \"t.jsonl\", \"cwd\": \"proj\", \"hook_event_name\": \"PreToolUse\", \"tool_name\": \"Write\", \"tool_input\": {\"file_path\": \"/etc/podio-conformance\", \"content\": \"x\"}}"
+  },
+  {
+   "argv": [
+    "guard-hook"
+   ],
+   "env": {
+    "T3CODE_THREAD_ID": "mcp:t-docs"
+   },
+   "stdin": "{\"session_id\": \"s-docs-1\", \"transcript_path\": \"t.jsonl\", \"cwd\": \"proj\", \"hook_event_name\": \"PreToolUse\", \"tool_name\": \"Edit\", \"tool_input\": {\"file_path\": \"src/a.md\", \"old_string\": \"a\", \"new_string\": \"b\"}}"
+  },
+  {
+   "argv": [
+    "guard-hook"
+   ],
+   "env": {
+    "T3CODE_THREAD_ID": "mcp:t-docs"
+   },
+   "stdin": "{\"session_id\": \"s-docs-1\", \"transcript_path\": \"t.jsonl\", \"cwd\": \"proj\", \"hook_event_name\": \"PreToolUse\", \"tool_name\": \"Bash\", \"tool_input\": {\"command\": \"podio config title=x\"}}"
+  },
+  {
+   "argv": [
+    "guard-hook"
+   ],
+   "env": {
+    "T3CODE_THREAD_ID": "t-unknown"
+   },
+   "stdin": "{\"session_id\": \"s-none-1\", \"transcript_path\": \"t.jsonl\", \"cwd\": \"proj\", \"hook_event_name\": \"PreToolUse\", \"tool_name\": \"Bash\", \"tool_input\": {\"command\": \"git push --force origin main\"}}"
+  },
+  {
+   "argv": [
+    "guard-hook"
+   ],
+   "stdin": "not json"
+  },
+  {
+   "argv": [
+    "guard",
+    "report"
+   ]
+  },
+  {
+   "argv": [
+    "guard",
+    "report",
+    "--since",
+    "2000-01-01T00:00:00+00:00"
+   ]
+  },
+  {
+   "argv": [
+    "guard",
+    "report",
+    "--since",
+    "2999-01-01"
+   ]
+  }
+ ]
+}

@@ -1,0 +1,136 @@
+{
+ "files": {
+  "launch/example/api.json": "{\"DOMAIN\": \"api\", \"CENTRAL_LINK\": \"t3-thread://v2/env/central\", \"CENTRAL_THREAD_ID\": \"t-central\", \"CENTRAL_ENV_ID\": \"env\", \"SCOPE_SENTENCE\": \"The public API.\", \"OWNS\": \"example/api\", \"OUT_OF_SCOPE\": \"billing\", \"BUDGET\": \"$60 / week\", \"PAID_RUNS_KEPT\": \"none\", \"PROJECT_RULES\": \"none\", \"FIRST_OUTCOME\": \"the API answers\", \"IF REPLACING\": false, \"SCOPE\": \"example\", \"MAX_BUILD_AGENTS\": 3}",
+  "launch/example/partial.json": "{\"DOMAIN\": \"api\", \"BUDGET\": \"TODO ask\"}",
+  "launch/example/central.json": "{\"PROMPT_PROFILES\": \"code\"}",
+  "launch/example/common.md": "Scope rule: answer in one line.\n",
+  "marked.jsonl": "{\"type\": \"user\", \"message\": {\"role\": \"user\", \"content\": \"hi\"}}\n{\"type\": \"user\", \"cwd\": \"proj\", \"message\": {\"role\": \"user\", \"content\": [{\"type\": \"text\", \"text\": \"<!-- orch-prompt tier=domain vars=launch/example/api.json -->\\nGo.\"}]}}\n",
+  "unfilled.jsonl": "{\"type\": \"user\", \"cwd\": \"proj\", \"message\": {\"role\": \"user\", \"content\": [{\"type\": \"text\", \"text\": \"<!-- orch-prompt tier=domain vars=launch/example/partial.json -->\\nGo.\"}]}}\n",
+  "tool-only.jsonl": "{\"type\": \"user\", \"message\": {\"role\": \"user\", \"content\": \"hi\"}}\n{\"type\": \"user\", \"message\": {\"role\": \"user\", \"content\": [{\"type\": \"tool_result\", \"content\": \"<!-- orch-prompt tier=domain vars=launch/example/api.json -->\"}]}}\n"
+ },
+ "steps": [
+  {
+   "argv": [
+    "prompt",
+    "domain",
+    "--vars",
+    "launch/example/api.json"
+   ]
+  },
+  {
+   "argv": [
+    "prompt",
+    "domain",
+    "--vars",
+    "launch/example/partial.json"
+   ]
+  },
+  {
+   "argv": [
+    "prompt",
+    "domain",
+    "--vars",
+    "launch/example/partial.json",
+    "--allow-unfilled"
+   ]
+  },
+  {
+   "argv": [
+    "prompt",
+    "central",
+    "--vars",
+    "launch/example/central.json",
+    "--allow-unfilled"
+   ]
+  },
+  {
+   "argv": [
+    "prompt",
+    "central",
+    "--vars",
+    "-",
+    "--allow-unfilled"
+   ],
+   "stdin": "{\"PROMPT_PROFILES\": \"none\"}"
+  },
+  {
+   "argv": [
+    "prompt",
+    "central",
+    "--vars",
+    "-"
+   ],
+   "stdin": "{\"PROMPT_PROFILES\": \"code, nope\"}"
+  },
+  {
+   "argv": [
+    "prompt",
+    "handoff",
+    "--allow-unfilled"
+   ]
+  },
+  {
+   "argv": [
+    "prompt",
+    "handoff",
+    "--vars",
+    "-"
+   ],
+   "stdin": "{\"REPLACEMENT\": \"t-new\", \"CENTRAL_LINK\": \"t3-thread://v2/env/central\"}"
+  },
+  {
+   "argv": [
+    "prompt",
+    "steward"
+   ]
+  },
+  {
+   "argv": [
+    "prompt",
+    "bogus"
+   ]
+  },
+  {
+   "argv": [
+    "prompt-hook"
+   ],
+   "stdin": "{\"source\": \"compact\", \"transcript_path\": \"marked.jsonl\"}"
+  },
+  {
+   "argv": [
+    "prompt-hook"
+   ],
+   "stdin": "{\"source\": \"resume\", \"transcript_path\": \"marked.jsonl\"}"
+  },
+  {
+   "argv": [
+    "prompt-hook"
+   ],
+   "stdin": "{\"source\": \"startup\", \"transcript_path\": \"marked.jsonl\"}"
+  },
+  {
+   "argv": [
+    "prompt-hook"
+   ],
+   "stdin": "{\"source\": \"clear\", \"transcript_path\": \"unfilled.jsonl\"}"
+  },
+  {
+   "argv": [
+    "prompt-hook"
+   ],
+   "stdin": "{\"source\": \"compact\", \"transcript_path\": \"tool-only.jsonl\"}"
+  },
+  {
+   "argv": [
+    "prompt-hook"
+   ],
+   "stdin": "{\"source\": \"compact\", \"transcript_path\": \"missing.jsonl\"}"
+  },
+  {
+   "argv": [
+    "prompt-hook"
+   ],
+   "stdin": "not json"
+  }
+ ]
+}

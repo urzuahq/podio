@@ -9,12 +9,15 @@ backup API so a live store copies consistently; the engines never see its path. 
 the file name. Each engine runs with HOME=<temp home>, PODIO_SCOPE=NAME, PODIO_ACTOR=central, and
 PODIO_STATE_ROOT and PODIO_STATE_FILE naming the copy when REL ends in NAME/<file>, so an engine that finds its store by HOME or by
 those variables reaches the copy. The environment is a whitelist (PATH, LANG, LC_ALL, TZ, CARGO_HOME,
-RUSTUP_HOME) plus --env KEY=VALUE, which can't set HOME or any PODIO_ variable; tokens never pass
-through. --a and --b are each one shell-quoted command line.
+RUSTUP_HOME) plus --env KEY=VALUE, which can't set HOME or any PODIO_ variable except PODIO_KIT (where
+this engine reads the prompt templates and profiles the running engine keeps beside its code); tokens never
+pass through. --a and --b are each one shell-quoted command line.
 
-Sequence file (JSON): {"steps": [{"argv": ["thread", "set", "x"], "stdin": "optional text"}, ...]}.
-A step's argv is appended to the engine command; an optional "actor" runs that step with PODIO_ACTOR set to it. Per step: exit code, stdout (parsed when it is JSON),
-stderr.
+Sequence file (JSON): {"files": {"rel/path": "text"}, "steps": [{"argv": ["thread", "set", "x"], "stdin": "optional text"}, ...]}.
+"files" (optional) are written into each engine's home before the first step; steps run with the home as their
+working directory, so a relative path in an argument or on stdin reaches them. A step's argv is appended to the
+engine command; an optional "actor" runs that step with PODIO_ACTOR set to it, and an optional "env" adds
+variables under the same rule as --env. Per step: exit code, stdout (parsed when it is JSON), stderr.
 
 Masking, applied to both sides before comparing:
   - every RFC 3339 timestamp (date, time, optional fraction, Z or offset) in any string becomes "<ts>";
@@ -79,9 +82,10 @@ def canon(value):
 
 
 def place(source, rel, home):
-    dest = (home / rel).resolve()
-    if Path(rel).is_absolute() or not dest.is_relative_to(home):
-        raise ValueError("--place must be a relative path inside the engine's home")
+    try:
+        dest = inside(home, rel)
+    except ValueError:
+        raise ValueError("--place must be a relative path inside the engine's home") from None
     dest.parent.mkdir(parents=True, exist_ok=True)
     # The backup API takes a consistent snapshot of a store another process may be writing.
     src = sqlite3.connect(f"{source.as_uri()}?mode=ro", uri=True)
@@ -108,12 +112,32 @@ def engine_env(home, scope, extra, db):
     return env
 
 
+def fixed_env(keys):
+    return [k for k in keys if k == "HOME" or (k.startswith("PODIO_") and k != "PODIO_KIT")]
+
+
+def inside(home, rel):
+    dest = (home / rel).resolve()
+    if Path(rel).is_absolute() or not dest.is_relative_to(home):
+        raise ValueError(f"{rel}: a path inside the engine's home")
+    return dest
+
+
+def seed(home, files):
+    for rel, text in files.items():
+        dest = inside(home, rel)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(text)
+
+
 def run_engine(cmd, steps, home, scope, extra, timeout, db):
     env = engine_env(home, scope, extra, db)
     h = str(home)
     out = []
     for step in steps:
-        step_env = {**env, "PODIO_ACTOR": step["actor"]} if step.get("actor") else env
+        step_env = {**env, **step.get("env", {})}
+        if step.get("actor"):
+            step_env["PODIO_ACTOR"] = step["actor"]
         try:
             p = subprocess.run(cmd + step["argv"], input=step.get("stdin", ""), capture_output=True, text=True,
                                env=step_env, cwd=home, timeout=timeout)
@@ -167,13 +191,21 @@ def compare(steps, ra, rb, sa, sb, fields=("exit", "stdout", "stderr")):
 
 
 def load_sequence(path):
-    steps = json.loads(Path(path).read_text())["steps"]
+    doc = json.loads(Path(path).read_text())
+    steps, files = doc["steps"], doc.get("files", {})
+    if not isinstance(files, dict) or not all(isinstance(v, str) for v in files.values()):
+        raise ValueError("files maps a relative path to its text")
     for s in steps:
         if not isinstance(s.get("argv"), list) or not all(isinstance(x, str) for x in s["argv"]):
             raise ValueError("every step needs argv: a list of strings")
         if not isinstance(s.get("actor", ""), str):
             raise ValueError("a step's actor is a string")
-    return steps
+        env = s.get("env", {})
+        if not isinstance(env, dict) or not all(isinstance(v, str) for v in env.values()):
+            raise ValueError("a step's env maps names to strings")
+        if fixed_env(env):
+            raise ValueError(f"a step's env can't set {', '.join(fixed_env(env))}")
+    return steps, files
 
 
 def main(argv=None):
@@ -188,9 +220,9 @@ def main(argv=None):
     ap.add_argument("--b", required=True, metavar="CMD", help="engine B command, one shell-quoted string")
     args = ap.parse_args(argv)
     try:
-        steps = load_sequence(args.sequence)
+        steps, files = load_sequence(args.sequence)
         extra = dict(e.split("=", 1) for e in args.env)
-        fixed = [k for k in extra if k == "HOME" or k.startswith("PODIO_")]
+        fixed = fixed_env(extra)
         if fixed:
             raise ValueError(f"--env can't set {', '.join(fixed)}: the harness sets them to keep each engine on its copy")
         cmds = (("a", shlex.split(args.a)), ("b", shlex.split(args.b)))
@@ -208,6 +240,7 @@ def main(argv=None):
             home = Path(tmp, name).resolve()
             try:
                 db = place(source, args.place, home)
+                seed(home, files)
             except (OSError, ValueError, sqlite3.Error) as e:
                 print(json.dumps({"ok": False, "error": str(e)}))
                 return 2

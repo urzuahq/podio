@@ -64,6 +64,15 @@ pub(crate) struct MetaChange<'a> {
 impl Store {
     /// Open the store at `path` for `scope`, creating it (mode 0600) and its tables if absent.
     pub fn open(path: impl AsRef<Path>, scope: &str) -> Result<Store, Error> {
+        Store::open_waiting(path, scope, BUSY_TIMEOUT)
+    }
+
+    /// As [`Store::open`], waiting at most `busy` for another writer's lock.
+    pub fn open_waiting(
+        path: impl AsRef<Path>,
+        scope: &str,
+        busy: Duration,
+    ) -> Result<Store, Error> {
         check_scope_name(scope)?;
         let path = path.as_ref();
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
@@ -74,7 +83,7 @@ impl Store {
         if fresh {
             restrict(path)?;
         }
-        conn.busy_timeout(BUSY_TIMEOUT)?;
+        conn.busy_timeout(busy)?;
         conn.query_row("PRAGMA journal_mode=WAL", [], |_| Ok(()))?;
         conn.execute_batch("PRAGMA synchronous=NORMAL;")?;
         conn.execute_batch(SCHEMA)?;
@@ -83,12 +92,21 @@ impl Store {
 
     /// Open an existing store read-only; every write through it fails.
     pub fn open_read_only(path: impl AsRef<Path>, scope: &str) -> Result<Store, Error> {
+        Store::open_read_only_waiting(path, scope, BUSY_TIMEOUT)
+    }
+
+    /// As [`Store::open_read_only`], waiting at most `busy` for a lock.
+    pub fn open_read_only_waiting(
+        path: impl AsRef<Path>,
+        scope: &str,
+        busy: Duration,
+    ) -> Result<Store, Error> {
         check_scope_name(scope)?;
         let conn = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
-        conn.busy_timeout(BUSY_TIMEOUT)?;
+        conn.busy_timeout(busy)?;
         Store::checked(conn, scope)
     }
 
@@ -168,6 +186,19 @@ impl Store {
             })
         })
         .transpose()
+    }
+
+    /// Meta alone, without the records.
+    pub fn meta(&self) -> Result<Map<String, Value>, Error> {
+        let mut meta = Map::new();
+        let mut q = self.conn.prepare("SELECT key, value FROM meta")?;
+        for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+            let (k, v) = row?;
+            if !HIDDEN_META.contains(&k.as_str()) {
+                meta.insert(k, loads(&v)?);
+            }
+        }
+        Ok(meta)
     }
 
     /// Meta and every known collection, from one read transaction.

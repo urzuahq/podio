@@ -130,6 +130,22 @@ class Conformance(unittest.TestCase):
     def test_env_cannot_move_an_engine_off_its_copy(self):
         for kv in ("HOME=/tmp", "PODIO_STATE_ROOT=/tmp", "PODIO_SCOPE=y"):
             self.assertEqual(self.main_code("--env", kv)[0], 2, kv)
+        self.assertEqual(self.main_code("--env", "PODIO_KIT=/kit")[0], 0, "the kit is read-only input")
+
+    def test_files_are_seeded_and_steps_take_env(self):
+        reader = Path(self.tmp.name) / "reader.py"
+        reader.write_text("import os\nprint(open('in/a.txt').read().strip(), os.environ.get('WHO', '-'))\n")
+        self.seq.write_text(json.dumps({"files": {"in/a.txt": "seeded\n"},
+                                        "steps": [{"argv": []}, {"argv": [], "env": {"WHO": "me"}}]}))
+        steps, files = conformance.load_sequence(self.seq)
+        home = Path(self.tmp.name, "home").resolve()
+        conformance.seed(home, files)
+        db = home / "store.db"
+        out = conformance.run_engine([sys.executable, str(reader)], steps, home, "x", {}, 30, db)
+        self.assertEqual([o["stdout"] for o in out], ["seeded -\n", "seeded me\n"])
+        for bad in ({"files": {"../x": "y"}, "steps": []}, {"steps": [{"argv": [], "env": {"PODIO_SCOPE": "y"}}]}):
+            self.seq.write_text(json.dumps(bad))
+            self.assertEqual(self.main_code()[0], 2, bad)
 
     def test_engine_command_takes_options(self):
         code, result = self.main_code(a=shlex.join([sys.executable, "-I", str(self.engine)]),

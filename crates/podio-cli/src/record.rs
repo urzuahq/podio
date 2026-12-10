@@ -108,14 +108,14 @@ fn snapshot(seen: &Shared) -> Capture {
 }
 
 /// The forms that read stdin: a `-` argument (`--opt=-` too), `spend --measured`,
-/// `spool-serve` and `guard-hook`.
+/// `spool-serve` and the hooks.
 fn reads_stdin(args: &[OsString]) -> bool {
     let Some((_, rest)) = fallback::split_globals(args) else {
         return false;
     };
     matches!(
         rest.first().and_then(|a| a.to_str()),
-        Some("spool-serve" | "guard-hook")
+        Some("spool-serve" | "guard-hook" | "prompt-hook")
     ) || rest
         .iter()
         .filter_map(|a| a.to_str())
