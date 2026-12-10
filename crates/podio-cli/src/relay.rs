@@ -696,7 +696,10 @@ fn relay(host: &str, config: &Config, remote: &str, once: bool) -> Result<(), St
     if host.starts_with('-') {
         return Err(format!("{host} is not an ssh host"));
     }
-    let exe = std::env::current_exe().map_err(|e| format!("can't find this binary: {e}"))?;
+    let exe = match std::env::var_os("PODIO_RELAY_EXE").filter(|e| !e.is_empty()) {
+        Some(exe) => PathBuf::from(exe),
+        None => std::env::current_exe().map_err(|e| format!("can't find this binary: {e}"))?,
+    };
     let mut backoff = 2;
     loop {
         let mut child = ssh(host, &scoped_remote(&config.scope, remote))?;

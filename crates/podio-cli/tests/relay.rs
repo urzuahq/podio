@@ -37,11 +37,13 @@ impl Pair {
             &dir.join("engine"),
             &format!(
                 "pwd > '{cwd}'; stat -c %a . >> '{cwd}'; ls -A >> '{cwd}'\n\
+                 if [ \"$1\" = settle ]; then cat > '{stdin}'; fi\n\
                  printf 'actor=%s scope=%s via=%s relayed=%s argv=%s\\n' \"$PODIO_ACTOR\" \"$PODIO_SCOPE\" \"$PODIO_VIA\" \"$PODIO_RELAYED\" \"$*\"\n\
                  if [ \"$3\" = wedge ]; then sleep 300 & echo $! > '{}'; fi\n\
                  exit 7\n",
                 dir.join("bg").display(),
-                cwd = dir.join("cwd").display()
+                cwd = dir.join("cwd").display(),
+                stdin = dir.join("stdin").display()
             ),
         );
         let mut pair = Pair {
@@ -64,7 +66,7 @@ impl Pair {
             .args(&args)
             .env("PODIO_RELAY_SSH", dir.join("ssh"))
             .env("PODIO_SPOOL", dir.join("spool"))
-            .env("PODIO_FALLBACK", dir.join("engine"))
+            .env("PODIO_RELAY_EXE", dir.join("engine"))
             .env("PODIO_STATE_ROOT", dir.join("state"))
             .env("PODIO_ACTOR", "central")
             .stdin(Stdio::null())
@@ -81,8 +83,7 @@ impl Pair {
             .args(argv)
             .env("PODIO_SPOOL", self.dir.join("spool"))
             .env("PODIO_ACTOR", actor)
-            .env("PODIO_SCOPE", scope)
-            .env_remove("PODIO_FALLBACK");
+            .env("PODIO_SCOPE", scope);
         if actor.is_empty() {
             c.env_remove("PODIO_ACTOR");
         }
@@ -117,19 +118,22 @@ fn text(b: &[u8]) -> String {
 #[test]
 fn runs_a_far_command_as_the_configured_actor() {
     let p = Pair::start("runs", &["domain/web"]);
-    let out = p.send("domain/web", "work", &["policy", "show", "hello there"], "");
+    let out = p.send("domain/web", "work", &["pr", "list", "hello there"], "");
     assert_eq!(out.status.code(), Some(7), "{}", text(&out.stderr));
     assert_eq!(
         text(&out.stdout),
-        "actor=domain/web scope=work via=local relayed=far argv=policy show hello there\n"
+        "actor=domain/web scope=work via=local relayed=far argv=pr list hello there\n"
     );
-    let partial = r#"{"settlement": 1, "task": "t-1", "agent": {"id": "task/x"}, "at": "now", "outcome": "partial", "summary": "half", "left": ["tests"], "reason": "time"}"#;
-    let out = p.send("domain/web", "work", &["settle", "-"], partial);
+    let out = p.send("domain/web", "work", &["settle", "-"], "the report");
     assert_eq!(
         text(&out.stdout),
-        "{\"task\": \"t-1\", \"outcome\": \"partial\", \"next\": \"Make a follow-up task for what's left.\"}\n",
+        "actor=domain/web scope=work via=local relayed=far argv=settle -\n",
         "{}",
         text(&out.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(p.dir.join("stdin")).unwrap(),
+        "the report"
     );
     let ran = fs::read_to_string(p.dir.join("cwd")).unwrap();
     let mut ran = ran.lines();
@@ -230,7 +234,6 @@ fn a_state_command_routes_only_when_the_store_is_not_here() {
             .env("PODIO_STATE_ROOT", &far_root)
             .env("PODIO_ACTOR", "domain/web")
             .env("PODIO_SCOPE", "work")
-            .env("PODIO_FALLBACK", p.dir.join("engine"))
             .env_remove("PODIO_VIA")
             .stdin(Stdio::null());
         if let Some(v) = via {
@@ -239,10 +242,10 @@ fn a_state_command_routes_only_when_the_store_is_not_here() {
         c.output().unwrap()
     };
 
-    let out = run(&["policy", "show", "hi"], None);
+    let out = run(&["pr", "list", "hi"], None);
     assert_eq!(
         text(&out.stdout),
-        "actor=domain/web scope=work via=local relayed=far argv=policy show hi\n",
+        "actor=domain/web scope=work via=local relayed=far argv=pr list hi\n",
         "no store here: routed; {}",
         text(&out.stderr)
     );
@@ -251,29 +254,31 @@ fn a_state_command_routes_only_when_the_store_is_not_here() {
     assert_eq!(out.status.code(), Some(1));
     assert!(text(&out.stderr).contains("relay carries only"));
 
-    let out = run(&["policy", "show", "hi"], Some("local"));
-    assert_eq!(
-        text(&out.stdout),
-        "actor=domain/web scope=work via=local relayed= argv=policy show hi\n"
+    let out = run(&["pr", "list"], Some("local"));
+    assert!(
+        text(&out.stderr).contains("no store"),
+        "via=local never routes: {}",
+        text(&out.stderr)
     );
+    assert!(!text(&out.stdout).contains("relayed="));
 
     fs::create_dir_all(far_root.join("work")).unwrap();
     fs::write(far_root.join("work/state.db"), "").unwrap();
-    let out = run(&["policy", "show", "hi"], None);
-    assert_eq!(
-        text(&out.stdout),
-        "actor=domain/web scope=work via= relayed= argv=policy show hi\n",
-        "store here: runs locally"
+    let out = run(&["pr", "list"], None);
+    assert!(
+        !text(&out.stderr).contains("no store") && !text(&out.stdout).contains("relayed="),
+        "store here: runs locally, not through the relay: {}",
+        text(&out.stderr)
     );
 }
 
 #[test]
 fn a_far_host_without_an_actor_gets_the_single_configured_one() {
     let p = Pair::start("noactor", &["domain/web"]);
-    let out = p.send("", "work", &["policy", "show", "hi"], "");
+    let out = p.send("", "work", &["pr", "list", "hi"], "");
     assert_eq!(
         text(&out.stdout),
-        "actor=domain/web scope=work via=local relayed=far argv=policy show hi\n",
+        "actor=domain/web scope=work via=local relayed=far argv=pr list hi\n",
         "{}",
         text(&out.stderr)
     );
@@ -285,7 +290,7 @@ fn a_far_host_without_an_actor_gets_the_single_configured_one() {
 fn a_command_that_leaves_a_child_holding_its_output_doesnt_wedge_the_relay() {
     let p = Pair::start("wedge", &["domain/web"]);
     let start = Instant::now();
-    let out = p.send("domain/web", "work", &["gate", "status", "wedge"], "");
+    let out = p.send("domain/web", "work", &["pr", "list", "wedge"], "");
     assert_eq!(out.status.code(), Some(7), "{}", text(&out.stderr));
     assert!(start.elapsed() < Duration::from_secs(30));
     let pid = fs::read_to_string(p.dir.join("bg")).unwrap();
@@ -295,7 +300,7 @@ fn a_command_that_leaves_a_child_holding_its_output_doesnt_wedge_the_relay() {
         .status()
         .unwrap();
     assert!(!alive.success(), "the backgrounded sleep was left running");
-    let out = p.send("domain/web", "work", &["policy", "show", "next"], "");
+    let out = p.send("domain/web", "work", &["pr", "list", "next"], "");
     assert_eq!(out.status.code(), Some(7));
 }
 
@@ -309,12 +314,10 @@ fn relays_sharing_a_spool_take_only_their_own_scope() {
     p.add_relay("third", &["domain/web"]);
     for _ in 0..3 {
         for scope in ["work", "third"] {
-            let out = p.send("domain/web", scope, &["policy", "show", "hi"], "");
+            let out = p.send("domain/web", scope, &["pr", "list", "hi"], "");
             assert_eq!(
                 text(&out.stdout),
-                format!(
-                    "actor=domain/web scope={scope} via=local relayed=far argv=policy show hi\n"
-                ),
+                format!("actor=domain/web scope={scope} via=local relayed=far argv=pr list hi\n"),
                 "{}",
                 text(&out.stderr)
             );
@@ -340,7 +343,6 @@ fn routes_with_leading_globals_and_survives_non_utf8() {
             .args(args)
             .env("PODIO_SPOOL", p.dir.join("spool"))
             .env("PODIO_STATE_ROOT", p.dir.join("far-state"))
-            .env("PODIO_FALLBACK", p.dir.join("engine"))
             .env_remove("PODIO_ACTOR")
             .env_remove("PODIO_SCOPE")
             .env_remove("PODIO_VIA")
@@ -354,18 +356,18 @@ fn routes_with_leading_globals_and_survives_non_utf8() {
         os("work"),
         os("--as"),
         os("domain/web"),
-        os("policy"),
-        os("show"),
+        os("pr"),
+        os("list"),
         os("hi"),
     ]);
     assert_eq!(
         text(&out.stdout),
-        "actor=domain/web scope=work via=local relayed=far argv=policy show hi\n",
+        "actor=domain/web scope=work via=local relayed=far argv=pr list hi\n",
         "{}",
         text(&out.stderr)
     );
     let bad = std::ffi::OsStr::from_bytes(b"\xff");
-    let out = run(&[os("-s"), os("work"), os("policy"), os("show"), bad]);
+    let out = run(&[os("-s"), os("work"), os("pr"), os("list"), bad]);
     assert_eq!(out.status.code(), Some(2), "{}", text(&out.stderr));
     assert!(text(&out.stderr).contains("UTF-8"));
     for args in [&[bad][..], &[os("task"), os("check"), bad]] {
