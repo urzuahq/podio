@@ -1,5 +1,5 @@
-//! The page's actions (RFC-5): answer a decision, Done / Not doing / a note on a todo, Accept a
-//! record, and approve a PR whose gate needs the person. Each re-reads the store, finds the card it
+//! The page's actions: answer a decision, Done / Not doing / a note on a todo, Accept a record,
+//! and approve a PR whose gate needs the person. Each re-reads the store, finds the card it
 //! acts on with that action, and writes as `user/<login>`, which the store checks is an answerer.
 
 use std::sync::LazyLock;
@@ -31,7 +31,7 @@ static SUBJECT: LazyLock<Regex> = LazyLock::new(|| {
 static GH_NAME: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z0-9-]{1,39}$").expect("pattern compiles"));
 
-fn no(status: u16, message: impl Into<String>) -> Outcome {
+pub(super) fn no(status: u16, message: impl Into<String>) -> Outcome {
     (status, json!({"error": message.into()}))
 }
 
@@ -43,7 +43,7 @@ pub(super) fn step_up_required(why: impl Into<String>) -> Outcome {
     )
 }
 
-fn id_of(body: &Value, key: &str) -> Option<String> {
+pub(super) fn id_of(body: &Value, key: &str) -> Option<String> {
     match body.get(key)? {
         Value::String(s) if !s.is_empty() && s.len() <= 40 => Some(s.clone()),
         Value::Number(n) => Some(n.to_string()),
@@ -51,7 +51,7 @@ fn id_of(body: &Value, key: &str) -> Option<String> {
     }
 }
 
-fn open(app: &App) -> Result<Store, Outcome> {
+pub(super) fn open(app: &App) -> Result<Store, Outcome> {
     app.ctx.open().map_err(|e| no(500, e))
 }
 
@@ -91,13 +91,19 @@ fn card_for(
     Ok(c.clone())
 }
 
-fn find(st: &podio_state::State, coll: Collection, id: &str) -> Option<usize> {
+pub(super) fn find(st: &podio_state::State, coll: Collection, id: &str) -> Option<usize> {
     st.list(coll).iter().position(|d| py_str(d.get("id")) == id)
 }
 
 /// Answers a decision. A policy decision also needs the click's step-up, checked inside the
 /// write so a decision can't become a policy one between the check and the answer.
-pub(super) fn answer(app: &App, login: &str, body: &Value, su: Option<&StepUp>) -> Outcome {
+pub(super) fn answer(
+    app: &App,
+    login: &str,
+    body: &Value,
+    su: Option<&StepUp>,
+    auth: &str,
+) -> Outcome {
     let Some(id) = id_of(body, "id") else {
         return no(400, "bad request");
     };
@@ -165,11 +171,7 @@ pub(super) fn answer(app: &App, login: &str, body: &Value, su: Option<&StepUp>) 
         o.insert("by".into(), json!(login));
         o.insert(
             "auth".into(),
-            json!(if su.is_some() {
-                STEP_UP_AUTH
-            } else {
-                "passkey"
-            }),
+            json!(if su.is_some() { STEP_UP_AUTH } else { auth }),
         );
         if let Some(su) = su {
             o.insert("stepup_passkey".into(), json!(su.credential));
@@ -219,7 +221,7 @@ pub(super) fn answer(app: &App, login: &str, body: &Value, su: Option<&StepUp>) 
     (200, out)
 }
 
-pub(super) fn todo(app: &App, login: &str, body: &Value) -> Outcome {
+pub(super) fn todo(app: &App, login: &str, body: &Value, auth: &str) -> Outcome {
     let Some(id) = id_of(body, "id") else {
         return no(400, "bad request");
     };
@@ -239,7 +241,7 @@ pub(super) fn todo(app: &App, login: &str, body: &Value) -> Outcome {
     ) {
         return o;
     }
-    match settle(app, login, &id, &action, note.as_deref(), "passkey") {
+    match settle(app, login, &id, &action, note.as_deref(), auth) {
         Ok((t, line)) => {
             let mut out = json!({"id": t["id"], "action": action});
             report_task(app, login, &t, &format!("The user marked {line}")).put(&mut out);
@@ -251,7 +253,7 @@ pub(super) fn todo(app: &App, login: &str, body: &Value) -> Outcome {
 
 /// Done, Not doing or a note on a todo, stamped as from the page with how the person was checked.
 /// Returns the todo and the line for its owner.
-fn settle(
+pub(super) fn settle(
     app: &App,
     login: &str,
     id: &str,
@@ -814,7 +816,7 @@ pub(super) fn approve(app: &App, login: &str, body: &Value, su: &StepUp) -> Outc
     (200, out)
 }
 
-fn log_event(app: &App, login: &str, kind: &str, key: &str, payload: &Value) {
+pub(super) fn log_event(app: &App, login: &str, kind: &str, key: &str, payload: &Value) {
     let actor = Actor::User(login.to_string());
     let res = app.ctx.open().and_then(|s| {
         s.append_event(&actor, kind, Some(key), payload)
@@ -825,13 +827,13 @@ fn log_event(app: &App, login: &str, kind: &str, key: &str, payload: &Value) {
     }
 }
 
-fn owner_of(item: &Value) -> Option<&str> {
+pub(super) fn owner_of(item: &Value) -> Option<&str> {
     text(item, "owner")
         .or_else(|| text(item, "domain"))
         .filter(|o| !o.is_empty())
 }
 
-fn report_task(app: &App, login: &str, t: &Value, line: &str) -> Told {
+pub(super) fn report_task(app: &App, login: &str, t: &Value, line: &str) -> Told {
     let id = py_str(t.get("id"));
     let relay = if owner_of(t).is_some() {
         String::new()
@@ -854,16 +856,16 @@ fn report_task(app: &App, login: &str, t: &Value, line: &str) -> Told {
 }
 
 /// A page outcome to tell: the message's kind and ref, the inbox line, and the full text.
-struct Note {
-    kind: &'static str,
-    reference: String,
-    summary: String,
-    text: String,
+pub(super) struct Note {
+    pub kind: &'static str,
+    pub reference: String,
+    pub summary: String,
+    pub text: String,
 }
 
 /// Who a page outcome reached, and the messages logged that did not arrive.
 #[derive(Default)]
-struct Told {
+pub(super) struct Told {
     to: Option<String>,
     central: bool,
     missed: Vec<Value>,
@@ -871,7 +873,7 @@ struct Told {
 }
 
 impl Told {
-    fn put(self, out: &mut Value) {
+    pub(super) fn put(self, out: &mut Value) {
         out["delivered_to"] = json!(self.to);
         if !self.missed.is_empty() {
             out["undelivered"] = Value::Array(self.missed);
@@ -901,7 +903,7 @@ fn central_wakes(app: &App) -> bool {
 /// Logs and delivers a page outcome to the item's owning thread, else to central's when
 /// `central_wakes`; when central isn't the one told, a line goes to central's inbox saying who got
 /// it or which message did not arrive.
-fn tell_owner(app: &App, login: &str, owner: Option<&str>, note: &Note) -> Told {
+pub(super) fn tell_owner(app: &App, login: &str, owner: Option<&str>, note: &Note) -> Told {
     let writer = Actor::Kit("page".into());
     let summary: String = note
         .summary

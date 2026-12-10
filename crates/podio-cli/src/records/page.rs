@@ -99,6 +99,7 @@ struct Config {
     zone: super::tz::Zone,
     gate_check: String,
     gate_artifact: String,
+    guard: Vec<String>,
     routes: HashMap<String, String>,
     effective: Map<String, Value>,
     errors: Vec<String>,
@@ -159,10 +160,103 @@ fn config(st: &State) -> Config {
         zone: super::tz::Zone::of(st),
         gate_check,
         gate_artifact,
+        guard: guarded(st),
         routes,
         effective,
         errors,
     }
+}
+
+fn guarded(st: &State) -> Vec<String> {
+    st.meta
+        .get("guard")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|c| c.as_str().map(str::to_string))
+        .collect()
+}
+
+/// Whether no one but the person may merge this PR's class: guarded, given approvals by garita,
+/// or unknown. A PR podio has no record of counts as unknown.
+pub(crate) fn class_needs_person(st: &State, pr: Option<&Value>) -> bool {
+    needs_person_with(&guarded(st), pr)
+}
+
+fn needs_person_with(guard: &[String], pr: Option<&Value>) -> bool {
+    let Some(pr) = pr else { return true };
+    let classes: Vec<&str> = ["class", "user_class"]
+        .iter()
+        .filter_map(|k| text(pr, k))
+        .collect();
+    let approvals = pr
+        .get("garita")
+        .and_then(|g| g.get("approvals"))
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    classes.is_empty()
+        || classes.contains(&"unknown")
+        || classes.iter().any(|c| guard.iter().any(|g| g == c))
+        || approvals > 0.0
+}
+
+/// A merge todo's PR as the person's Merge card: the todo's words, the pinned head and how the
+/// todo stands with GitHub (queued, auto-merge, awaiting); the page server adds what GitHub says.
+fn merge_card(
+    scan: &mut Scan<'_>,
+    row: &Pr<'_>,
+    t: &Value,
+    owner: Option<String>,
+    since: Option<i64>,
+) {
+    let id = py_str(t.get("id"));
+    let subject = format!("todo:{id}");
+    let version = text(t, "edited")
+        .or_else(|| text(t, "since"))
+        .unwrap_or_default();
+    let m = t.get("merge").cloned().unwrap_or(Value::Null);
+    let head = text(&m, "head").unwrap_or_default();
+    let mut card = Map::new();
+    card.insert(
+        "id".into(),
+        json!(identity(&subject, Some(&format!("{version}:{head}")))),
+    );
+    card.insert("subject".into(), json!(subject));
+    card.insert("version".into(), json!(version));
+    card.insert("kind".into(), json!("merge"));
+    card.insert("category".into(), json!("merge"));
+    card.insert("todo".into(), t.get("id").cloned().unwrap_or(Value::Null));
+    card.insert(
+        "title".into(),
+        t.get("title").cloned().unwrap_or(Value::Null),
+    );
+    card.insert("url".into(), json!(row.url));
+    card.insert("head".into(), json!(head));
+    card.insert("domain".into(), json!(owner));
+    card.insert("since".into(), json!(since.map(clock::iso)));
+    for k in ["why", "what", "steps", "links", "notes", "urgent", "gates"] {
+        if let Some(v) = t.get(k).filter(|v| is_set(Some(v))) {
+            card.insert(k.into(), v.clone());
+        }
+    }
+    let class = row.doc.and_then(|d| {
+        ["user_class", "class"]
+            .iter()
+            .find_map(|k| text(d, k).filter(|c| !c.is_empty()))
+    });
+    card.insert("class".into(), json!(class));
+    card.insert(
+        "override_ok".into(),
+        json!(!needs_person_with(&scan.cfg.guard, row.doc)),
+    );
+    let button = if is_set(m.get("approve_only")) {
+        "approve"
+    } else {
+        "merge"
+    };
+    card.insert("merge".into(), m);
+    card.insert("actions".into(), json!([button, "done", "skip", "note"]));
+    scan.cards.push(Value::Object(card));
 }
 
 impl Config {
@@ -550,38 +644,6 @@ fn pr_rows(st: &State) -> Vec<Pr<'_>> {
     rows
 }
 
-/// Why an open merge todo's PR is on For you when its gate doesn't itself ask for a person.
-fn merge_todo_reason(gate: Option<&Value>, check: &str, short: &str) -> (String, Value) {
-    let Some(g) = gate else {
-        return (
-            format!("gate verdict unavailable on {short}: GitHub wasn't read"),
-            json!(["review", "approve"]),
-        );
-    };
-    match g["status"].as_str() {
-        _ if g["conclusion"] == "SUCCESS" => (
-            format!("{check} is green on {short}; the owning domain merges it"),
-            json!(["review"]),
-        ),
-        Some("ok") if g["given"] == true => (
-            format!("approved on {short}; the owning domain merges once {check} is green"),
-            json!(["review"]),
-        ),
-        Some("ok") => (
-            format!("{check} hasn't passed on {short}, and its report says no person is needed"),
-            json!(["review", "approve"]),
-        ),
-        status => (
-            format!(
-                "gate verdict unavailable on {short} ({}): {}",
-                status.unwrap_or("unknown"),
-                text(g, "reason").unwrap_or("the gate's report couldn't be read")
-            ),
-            json!(["review", "approve"]),
-        ),
-    }
-}
-
 fn pr_item(scan: &mut Scan<'_>, row: &Pr<'_>, live: Option<&Value>, github_ok: bool) {
     let doc = row.doc;
     let field = |k: &str| doc.and_then(|d| d.get(k)).filter(|v| !v.is_null());
@@ -632,8 +694,13 @@ fn pr_item(scan: &mut Scan<'_>, row: &Pr<'_>, live: Option<&Value>, github_ok: b
     let repo = pr_parts(&row.url)
         .map(|(o, r, _)| format!("{o}/{r}"))
         .unwrap_or_default();
-    let gate = live.map(|l| gate_of(l, &repo, scan.cfg));
     let since = epoch(field("added")).or_else(|| row.todo.and_then(|t| epoch(t.get("since"))));
+    if let Some(t) = row.todo {
+        let since = epoch(t.get("since")).or(since);
+        merge_card(scan, row, t, owner, since);
+        return;
+    }
+    let gate = live.map(|l| gate_of(l, &repo, scan.cfg));
     let needs = gate.as_ref().is_some_and(|g| {
         g["status"] == "ok"
             && g["conclusion"] != "SUCCESS"
@@ -662,13 +729,6 @@ fn pr_item(scan: &mut Scan<'_>, row: &Pr<'_>, live: Option<&Value>, github_ok: b
                 g["approvals"].as_u64().unwrap_or(1).max(1),
             ),
             json!(["review", "approve"]),
-        ))
-    } else if row.todo.is_some() {
-        // An open merge todo is the person's: a missing verdict shows the card, never hides it.
-        Some(merge_todo_reason(
-            gate.as_ref(),
-            &scan.cfg.gate_check,
-            short,
         ))
     } else {
         None

@@ -566,9 +566,9 @@ fn every_open_todo_and_decision_is_a_card_for_the_person() {
     let expected = [
         "todo:1",
         "todo:2",
-        "pr:o/r#7",
-        "pr:o/r#8",
-        "pr:o/r#9",
+        "todo:107",
+        "todo:108",
+        "todo:109",
         "decision:20",
         "decision:21",
     ];
@@ -599,24 +599,25 @@ fn every_open_todo_and_decision_is_a_card_for_the_person() {
             .unwrap()
             .clone()
     };
-    let m = card("pr:o/r#7");
-    assert!(
-        m["reason"]
-            .as_str()
-            .unwrap()
-            .starts_with("gate verdict unavailable"),
-        "{m}"
-    );
-    assert_eq!(m["actions"], json!(["review", "approve"]), "{m}");
-    assert_eq!(m["kind"], "gate", "{m}");
-    assert_eq!(m["head"], HEAD_A, "{m}");
-    let g = card("pr:o/r#8");
-    assert!(g["reason"].as_str().unwrap().contains("is green"), "{g}");
-    let p = card("pr:o/r#9");
-    assert!(
-        p["reason"].as_str().unwrap().contains("needs a person"),
-        "{p}"
-    );
+    for (id, n, head) in [(107, 7, HEAD_A), (108, 8, HEAD_A), (109, 9, HEAD_B)] {
+        let m = card(&format!("todo:{id}"));
+        assert_eq!(
+            m["kind"], "merge",
+            "every open merge todo is a Merge card: {m}"
+        );
+        assert_eq!(m["head"], head, "{m}");
+        assert_eq!(m["url"], format!("https://github.com/o/r/pull/{n}"), "{m}");
+        assert_eq!(m["merge"]["head"], head, "{m}");
+        assert_eq!(
+            m["actions"],
+            json!(["merge", "done", "skip", "note"]),
+            "{m}"
+        );
+        assert_eq!(
+            m["override_ok"], false,
+            "an unrecorded PR's class needs a person: {m}"
+        );
+    }
 }
 
 #[test]

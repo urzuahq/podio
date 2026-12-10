@@ -264,18 +264,35 @@
       go.onclick = signIn;
       add(go);
     }
+    if (me && me.can_answer && !me.auth_required) {
+      add(el("span", { class: "stale" }, "Page actions aren't passkey-protected; anyone on this machine can act as you."));
+      if (me.session) {
+        const req = el("button", { type: "button" }, "Require passkey");
+        req.onclick = () => setSetting("page_auth", "passkey", false);
+        add(req);
+      }
+    }
+    if (me && me.session && me.can_answer) add(settingsPanel());
     restoreOpen(box);
     tick(box);
     for (const b of document.querySelectorAll("button.act")) {
-      if (!b.closest("article[data-busy]")) enable(b);
+      if (!b.closest("[data-busy]")) enable(b);
     }
     for (const p of document.querySelectorAll("p.as-you")) asYou(p);
   }
-  const ready = () => !!(me && me.session && me.can_answer);
-  const canAct = (b) => ready() && (!b.dataset.needsGh || !!me.github_login);
+  const OPEN_ACTIONS = { answer: "answer", done: "todo", skip: "todo", note: "todo" };
+  function canRun(b) {
+    if (!me || !me.can_answer || b.dataset.blocked) return false;
+    if (me.session) return true;
+    const route = OPEN_ACTIONS[b.dataset.action];
+    if (!route || b.dataset.stepup) return false;
+    const acts = (me.security && me.security.page_auth_actions) || [];
+    return !me.auth_required || !acts.includes(route);
+  }
+  const canAct = (b) => canRun(b) && (!b.dataset.needsGh || !!me.github_login);
   function enable(b) {
     b.disabled = !canAct(b);
-    if (b.dataset.needsGh && ready() && !me.github_login) b.title = "Your GitHub login isn't known";
+    if (b.dataset.needsGh && canRun(b) && !me.github_login) b.title = "Your GitHub login isn't known";
     else b.removeAttribute("title");
   }
   function asYou(p) {
@@ -288,6 +305,53 @@
       p.textContent = "Your GitHub login isn't known: podio config github_logins=" + me.login + "=<github login>";
     }
   }
+  const SETTING_CHOICES = {
+    page_auth: ["passkey", "off"], override_person_classes: ["refuse", "allow"], bypass_warning: ["info", "warn", "off"],
+    decision_merge_asks: ["refuse", "warn", "allow"], github_reads: ["user", "app"],
+  };
+  async function setSetting(key, value, scopeOnly) {
+    const body = { key, value, scope_only: scopeOnly };
+    let r = await post("/security/set", body);
+    if (r.status === 401 && r.out.auth === "required" && (await signIn())) r = await post("/security/set", body);
+    if (r.status === 401 && r.out.auth === "step_up_required") {
+      const su = await stepUp("/security/set", body);
+      r = su.ok ? await post("/security/set", { ...body, stepup: su.stepup }) : su;
+    }
+    if (r.ok) notice("Security: " + key + " " + JSON.stringify(r.out.from) + " → " + JSON.stringify(r.out.to) + " (" + r.out.scope + ")");
+    else fail("Couldn't change " + key + ": " + (r.out.error || "failed"));
+    return whoami();
+  }
+  function settingsPanel() {
+    const sec = (me && me.security) || {};
+    const d = el("details", { class: "settings", "data-key": "settings" });
+    d.appendChild(el("summary", {}, "Security settings"));
+    const only = el("input", { type: "checkbox" });
+    const ul = el("ul", { class: "files" });
+    for (const [k, opts] of Object.entries(SETTING_CHOICES)) {
+      const sel = el("select", { "aria-label": k });
+      for (const o of opts) sel.appendChild(el("option", { value: o }, o));
+      sel.value = sec[k];
+      sel.addEventListener("change", () => setSetting(k, sel.value, only.checked));
+      const li = el("li", {}, k + " ");
+      li.appendChild(sel);
+      ul.appendChild(li);
+    }
+    for (const k of ["page_auth_actions", "gates_off", "github_read_token_cmd"]) {
+      const inp = el("input", { type: "text", "aria-label": k });
+      inp.value = Array.isArray(sec[k]) ? sec[k].join(",") : (sec[k] || "");
+      inp.addEventListener("change", () => setSetting(k, inp.value, only.checked));
+      const li = el("li", {}, k + " ");
+      li.appendChild(inp);
+      ul.appendChild(li);
+    }
+    d.appendChild(ul);
+    const lab = el("label", { class: "muted" });
+    lab.appendChild(only);
+    lab.appendChild(document.createTextNode(" this scope only (else every page on this machine)"));
+    d.appendChild(lab);
+    d.appendChild(el("div", { class: "muted" }, "Loosening a setting, or changing github_read_token_cmd, asks for your passkey."));
+    return d;
+  }
   async function whoami() {
     try {
       const r = await fetch("/whoami", { credentials: "same-origin" });
@@ -295,7 +359,7 @@
     } catch (_) { me = null; }
     renderAuth();
   }
-  const STEP_UP = new Set(["/accept", "/approve", "/apply"]);
+  const STEP_UP = new Set(["/accept", "/approve", "/apply", "/merge", "/approve-merge", "/merge-batch"]);
   async function stepUp(path, body) {
     const o = await post("/auth/stepup/options", { path, body });
     if (!o.ok) return o;
@@ -311,22 +375,74 @@
     if (r.status === 401 && (await signIn())) r = await run();
     return r;
   }
-  const NAMES = { answer: "Answer", accept: "Accept", apply: "Apply", approve: "Approve", done: "Done", skip: "Not doing", note: "Note" };
+  const NAMES = {
+    answer: "Answer", accept: "Accept", apply: "Apply", approve: "Approve", done: "Done", skip: "Not doing", note: "Note",
+    merge: "Merge", "approve-merge": "Approve and merge", "approve-todo": "Approve", gate: "Gate", "merge-batch": "Merge all",
+  };
   let busy = 0;
+  const holder = (b) => b.closest("article") || b.closest(".batch");
   const field = (b) => {
-    const t = [...b.closest("article").querySelectorAll("textarea[data-field]")].find((x) => x.dataset.field === b.dataset.field);
+    const t = [...holder(b).querySelectorAll("textarea[data-field]")].find((x) => x.dataset.field === b.dataset.field);
     return t || null;
   };
+  function armMerge(b) {
+    if (!b.dataset.arm || b.dataset.armed) return false;
+    b.dataset.label = b.textContent;
+    b.dataset.armed = "1";
+    b.textContent = b.dataset.arm;
+    b.classList.add("armed");
+    const wait = b.dataset.action === "merge-batch" ? 60000 : 6000;
+    b._disarm = setTimeout(() => disarmMerge(b), wait);
+    return true;
+  }
+  function disarmMerge(b) {
+    clearTimeout(b._disarm);
+    if (!b.dataset.armed) return;
+    delete b.dataset.armed;
+    b.textContent = b.dataset.label;
+    b.classList.remove("armed");
+  }
+  function mergeRequest(b) {
+    const todo = b.dataset.todo, head = b.dataset.head, card = b.dataset.card;
+    switch (b.dataset.action) {
+      case "merge": return ["/merge", { todo, override: !!b.dataset.override, head, card }];
+      case "approve-merge": return ["/approve-merge", { todo, head, card }];
+      case "approve-todo": return ["/approve", { todo, head, card }];
+      case "gate": return ["/gate", { todo, gate: b.dataset.gate, action: b.dataset.op, head, card }];
+      case "merge-batch": return ["/merge-batch", { items: JSON.parse(b.dataset.items), card }];
+      default: return null;
+    }
+  }
+  function done(out) {
+    if (out.results) {
+      return out.results.map((r) => "#" + r.todo + ": " + (r.merged ? "merged as " + String(r.merged).slice(0, 7)
+        : r.status === 202 ? (r.message || "approved; merges when green") : "not merged: " + (r.error || "HTTP " + r.status))).join("\n");
+    }
+    if (out.queued) return "In the merge queue";
+    if (out.auto) return "Auto-merge on";
+    if (out.merged) return "Merged as " + String(out.merged).slice(0, 7);
+    if (out.approved) return out.message || (out.already ? "Already approved" : "Approved");
+    if (out.gate) return out.gate + ": " + out.state + (out.warning ? " (" + out.warning + ")" : "");
+    return out.message || "Done.";
+  }
   async function act(b) {
-    const card = b.closest("article");
+    if (b.classList.contains("merge-btn")) {
+      if (armMerge(b)) return;
+      disarmMerge(b);
+      if (b.dataset.confirm && !confirm(b.dataset.confirm)) return;
+    }
+    const card = holder(b);
     const result = $(".result", card);
-    const subject = b.dataset.subject;
+    const subject = b.dataset.subject || "";
     const id = subject.slice(subject.indexOf(":") + 1);
     const action = b.dataset.action;
     const box = field(b);
     const text = box ? box.value.trim() : "";
     let path, body;
-    if (action === "answer") {
+    const mr = mergeRequest(b);
+    if (mr) {
+      [path, body] = mr;
+    } else if (action === "answer") {
       path = "/answer";
       body = b.dataset.free ? { id, reply: text, free: true, card: b.dataset.card } : { id, reply: b.dataset.reply, card: b.dataset.card };
     } else if (action === "accept") {
@@ -364,7 +480,7 @@
       delete card.dataset.busy;
     }
     const name = NAMES[action] || "Action";
-    const msg = r.ok ? (r.out.message || "Done.") : (r.out.error || "Failed.");
+    const msg = r.ok ? done(r.out) + (r.out.warning && !r.out.gate ? " (" + r.out.warning + ")" : "") : (r.out.error || "Failed.");
     result.className = "result " + (r.ok ? "ok" : "bad");
     result.textContent = msg;
     if (r.ok) notice(name + ": " + msg.split("\n")[0], false, r.out.url);
@@ -383,6 +499,42 @@
     armed.b.classList.remove("armed");
     armed = null;
   }
+  const diffs = new Map();
+  function diffView(box, text) {
+    const pre = el("pre", { class: "diff" });
+    for (const l of text.split("\n")) {
+      const kind = /^(diff --git|index |--- |\+\+\+ |new file|deleted file|old mode|new mode|rename |copy |similarity )/.test(l) ? "file"
+        : l.startsWith("@@") ? "hunk" : l.startsWith("+") ? "add" : l.startsWith("-") ? "del" : "";
+      pre.appendChild(el("span", kind ? { class: kind } : {}, l || " "));
+    }
+    box.replaceChildren(pre);
+  }
+  async function loadDiff(d) {
+    const box = $(".diffbox", d), key = d.dataset.todo + "@" + d.dataset.head;
+    const fill = (r) => {
+      if (r.error) { box.replaceChildren(el("div", { class: "merge-error" }, "Couldn't load the diff: " + r.error)); return; }
+      diffView(box, r.diff);
+      if (r.truncated) {
+        const a = el("a", { href: r.more, target: "_blank", rel: "noopener noreferrer" },
+          "Showing " + r.diff.split("\n").length + " of " + r.lines + " lines; see the rest on GitHub");
+        box.appendChild(a);
+      }
+    };
+    if (diffs.has(key)) return fill(diffs.get(key));
+    box.replaceChildren(el("div", { class: "muted" }, "Loading…"));
+    try {
+      const r = await fetch("/diff?todo=" + encodeURIComponent(d.dataset.todo), { credentials: "same-origin", cache: "no-store" });
+      const out = await r.json();
+      if (!r.ok) return fill({ error: out.error || "HTTP " + r.status });
+      if (out.head !== d.dataset.head) return fill({ error: "the card moved to another head; reload" });
+      diffs.set(key, out);
+      fill(out);
+    } catch (e) { fill({ error: String(e) }); }
+  }
+  document.addEventListener("toggle", (e) => {
+    const d = e.target;
+    if (d.matches && d.matches("details.diff") && d.open) loadDiff(d);
+  }, true);
   document.addEventListener("click", (e) => {
     const b = e.target.closest("button.act");
     if (!b || b.disabled) return;

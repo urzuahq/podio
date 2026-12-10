@@ -30,7 +30,7 @@ pub(super) fn esc(s: &str) -> String {
     o
 }
 
-fn s<'a>(v: &'a Value, k: &str) -> &'a str {
+pub(super) fn s<'a>(v: &'a Value, k: &str) -> &'a str {
     v.get(k).and_then(Value::as_str).unwrap_or_default()
 }
 
@@ -556,6 +556,7 @@ fn actions_of(card: &Value) -> String {
                     let _ = write!(h, "{} ", link(u, "Review on GitHub"));
                 }
             }
+            "approve" if s(card, "kind") == "merge" => {}
             "approve" => {
                 let head = s(card, "head");
                 let short: String = head.chars().take(7).collect();
@@ -719,7 +720,13 @@ fn card_html(card: &Value, now: i64) -> String {
         cat = esc(s(card, "category")),
         meta = meta.join(" · "),
         notes = notes_html(card, now),
-        body = body_of(card),
+        body = if kind == "merge" {
+            let mut b = body_of(card);
+            b.push_str(&super::merge_html::card(card));
+            b
+        } else {
+            body_of(card)
+        },
         acts = actions_of(card),
         fold = by_hand_html(card),
     )
@@ -903,6 +910,7 @@ fn page_at(
         gh_note,
         status::policy(status)
     );
+    h.push_str(&super::merge_html::bypass_head(doc));
     if let Some(errs) = doc
         .get("config_errors")
         .and_then(Value::as_array)
@@ -938,6 +946,7 @@ fn page_at(
         }
         h.push_str("</select></div>");
     }
+    h.push_str(&super::merge_html::merge_all(doc));
     h.push_str("<div class=\"cards\">");
     for c in &cards {
         h.push_str(&card_html(c, now));

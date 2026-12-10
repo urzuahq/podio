@@ -1,0 +1,148 @@
+//! The page's security settings: `POST /security/set` and the settings panel's values, and
+//! `page_auth`, which lets answer and todo run without a passkey session when it is off.
+
+use podio_state::Actor;
+use serde_json::{json, Value};
+
+use super::actions::{github_login, step_up_required, Outcome};
+use super::auth::{StepUp, STEP_UP_AUTH};
+use super::App;
+use crate::machine::security::{self, Change};
+use crate::records::common::text;
+
+/// The routes `page_auth` may leave open without a session; every other action needs one.
+const OPEN_WHEN_OFF: [&str; 2] = ["/answer", "/todo"];
+
+/// Whether `path` runs without a passkey session: answer and todo, while `page_auth` is off or
+/// leaves the route out of `page_auth_actions`.
+pub(super) fn sessionless(app: &App, path: &str) -> bool {
+    if !OPEN_WHEN_OFF.contains(&path) {
+        return false;
+    }
+    let scope = Some(app.scope.as_str());
+    if security::page_auth(scope) != "passkey" {
+        return true;
+    }
+    let route = path.trim_start_matches('/');
+    !security::setting("page_auth_actions", scope)
+        .as_array()
+        .is_some_and(|a| a.iter().any(|x| x == route))
+}
+
+/// Whether this `/security/set` body needs a passkey step-up: `github_read_token_cmd` names a
+/// command the server runs, and any other change that loosens protection while a passkey exists.
+pub(super) fn needs_step_up(app: &App, body: &Value) -> bool {
+    let key = text(body, "key").unwrap_or_default();
+    key == "github_read_token_cmd" || {
+        let value = body.get("value").cloned().unwrap_or(Value::Null);
+        security::page_loosens(key, &value, scope_of(app, body))
+    }
+}
+
+fn scope_of<'a>(app: &'a App, body: &Value) -> Option<&'a str> {
+    (body.get("scope_only") == Some(&Value::Bool(true))).then_some(app.scope.as_str())
+}
+
+/// `POST /security/set {key, value, scope_only?}`; the caller has checked the step-up
+/// `needs_step_up` asks for, and `stepped` is it. Without one nothing may loosen.
+pub(super) fn set(
+    app: &App,
+    login: &str,
+    body: &Value,
+    has_session: bool,
+    stepped: Option<&StepUp>,
+) -> Outcome {
+    let key = text(body, "key").unwrap_or_default();
+    if key == "github_read_token_cmd" && stepped.is_none() {
+        return step_up_required(
+            "github_read_token_cmd names a command the server runs; confirm the change with your passkey",
+        );
+    }
+    let scope = scope_of(app, body);
+    let value = body.get("value").cloned().unwrap_or(Value::Null);
+    let (old, new) = match security::set_from_page(key, &value, scope, stepped.is_some()) {
+        Ok(c) => c,
+        Err(e) => return (403, json!({"error": e, "auth": "failed"})),
+    };
+    let auth = match (stepped, has_session) {
+        (Some(_), _) => STEP_UP_AUTH,
+        (None, true) => "passkey",
+        (None, false) => "none",
+    };
+    if old != new {
+        let change = Change {
+            key,
+            old: &old,
+            new: &new,
+            scope,
+            via: "page",
+            auth,
+            passkey: stepped.map(|s| s.credential.as_str()),
+        };
+        security::log_as(&app.ctx, &Actor::User(login.to_string()), &change);
+        if matches!(key, "github_reads" | "github_read_token_cmd") {
+            crate::records::github::forget_read_token();
+        }
+    }
+    (
+        200,
+        json!({"key": key, "from": old, "to": new, "scope": scope.unwrap_or("machine"), "auth": auth}),
+    )
+}
+
+/// What `/whoami` adds for the settings panel and the auth banner.
+pub(super) fn who(app: &App, login: Option<&str>) -> Value {
+    let scope = Some(app.scope.as_str());
+    let gh = login.and_then(|l| {
+        app.ctx
+            .open_read_only()
+            .ok()
+            .and_then(|s| s.read().ok())
+            .and_then(|st| github_login(&st, l))
+    });
+    let page_auth = security::page_auth(scope);
+    json!({
+        "github_login": gh,
+        "page_auth": page_auth,
+        "auth_required": page_auth == "passkey",
+        "security": security::effective(scope),
+    })
+}
+
+fn log_page_auth(app: &App, login: &str, old: &Value, new: &str) {
+    let new = json!(new);
+    let change = Change {
+        key: "page_auth",
+        old,
+        new: &new,
+        scope: None,
+        via: "page",
+        auth: "passkey",
+        passkey: None,
+    };
+    security::log_as(&app.ctx, &Actor::User(login.to_string()), &change);
+}
+
+/// The first passkey turns `page_auth` on for the machine.
+pub(super) fn passkey_added(app: &App, login: &str, first: bool) {
+    if !first {
+        return;
+    }
+    match security::turn_page_auth("passkey") {
+        Ok(Some(old)) => log_page_auth(app, login, &old, "passkey"),
+        Ok(None) => {}
+        Err(e) => eprintln!("podio serve: can't turn page_auth on: {e}"),
+    }
+}
+
+/// Removing the last passkey turns `page_auth` off, since nothing can sign in.
+pub(super) fn passkey_removed(app: &App, login: &str) {
+    if app.auth.files.credentials().is_ok_and(|c| !c.is_empty()) {
+        return;
+    }
+    match security::turn_page_auth("off") {
+        Ok(Some(old)) => log_page_auth(app, login, &old, "off"),
+        Ok(None) => {}
+        Err(e) => eprintln!("podio serve: can't turn page_auth off: {e}"),
+    }
+}

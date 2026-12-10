@@ -1179,6 +1179,213 @@ fn skip(
     ))
 }
 
+fn message(e: &podio_state::Error) -> String {
+    match e {
+        podio_state::Error::Invalid { field, message } if field.is_empty() => message.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// A PR head's gates as the page shows them: each gate's state, and the ones that block.
+pub(crate) struct Gates {
+    pub gates: Map<String, Value>,
+    pub blocking: Vec<String>,
+}
+
+/// Refreshes a PR's gates at `sha` without triggering any; none when its repo declares none.
+pub(crate) fn refresh(ctx: &Ctx, actor: &Actor, url: &str, sha: &str) -> Result<Gates, String> {
+    match evaluate(ctx, actor, url, sha, false) {
+        Ok(Ok(r)) => Ok(Gates {
+            gates: r.gates,
+            blocking: r.blocking,
+        }),
+        Ok(Err(e)) => Err(e),
+        Err(e) => Err(message(&e)),
+    }
+}
+
+/// What each blocking gate waits on, in words for the person or the domain.
+pub(crate) fn next_steps(g: &Gates) -> Vec<String> {
+    g.blocking
+        .iter()
+        .map(|name| {
+            let e = &g.gates[name];
+            let state = py_str(e.get("state"));
+            let step = if state == "findings" {
+                "fix or answer each finding and resolve the threads, then `podio gate status`"
+                    .to_string()
+            } else if state == WAITING {
+                format!("the user must click Request {name} on the card")
+            } else {
+                format!(
+                    "wait, then `podio gate status`{}",
+                    if e["skippable"] == true {
+                        ", or the user skips it on the card"
+                    } else {
+                        ""
+                    }
+                )
+            };
+            let why = text(e, "why")
+                .filter(|w| !w.is_empty())
+                .map(|w| format!(" ({w})"))
+                .unwrap_or_default();
+            format!("{name}: {state}{why}; {step}")
+        })
+        .collect()
+}
+
+/// Whether `name` is a gate name a repo config may declare.
+pub(crate) fn valid_name(name: &str) -> bool {
+    NAME.is_match(name)
+}
+
+/// The card's Skip button: marks a skippable gate skipped at the head, by `login`.
+pub(crate) fn skip_from_page(
+    ctx: &Ctx,
+    actor: &Actor,
+    url: &str,
+    sha: &str,
+    name: &str,
+    login: &str,
+) -> (u16, Value) {
+    let (pr, gates) = match prepare(url, sha, false) {
+        Ok(p) => p,
+        Err(e) => return (409, json!({"error": e})),
+    };
+    match gates.iter().find(|g| g.name == name) {
+        None => {
+            return (
+                404,
+                json!({"error": format!("{} has no gate {}", pr.repo, repr(name))}),
+            )
+        }
+        Some(g) if !g.skippable => {
+            return (
+                403,
+                json!({"error": format!("{name} isn't skippable in {}'s {}", pr.repo, config_label())}),
+            )
+        }
+        Some(_) => {}
+    }
+    match skip(ctx, actor, url, sha, name, login, "skipped from the page") {
+        Ok(Ok(body)) => (200, body),
+        Ok(Err(e)) => (409, json!({"error": e})),
+        Err(e) => (409, json!({"error": message(&e)})),
+    }
+}
+
+/// The card's Request button: posts a card-mode gate's trigger as central's gh login, which must
+/// be `gh_user`.
+pub(crate) fn request(
+    ctx: &Ctx,
+    actor: &Actor,
+    url: &str,
+    sha: &str,
+    name: &str,
+    gh_user: Option<&str>,
+) -> (u16, Value) {
+    let (pr, gates) = match prepare(url, sha, true) {
+        Ok(p) => p,
+        Err(e) => return (409, json!({"error": e})),
+    };
+    let Some(g) = gates.iter().find(|g| g.name == name) else {
+        return (
+            404,
+            json!({"error": format!("{} has no gate {}", pr.repo, repr(name))}),
+        );
+    };
+    if g.mode != Mode::Card {
+        return (
+            400,
+            json!({"error": format!("{name} isn't triggered from the card (mode {})", g.mode.word())}),
+        );
+    }
+    let me = gh_login();
+    let mine = me
+        .as_deref()
+        .zip(gh_user)
+        .is_some_and(|(m, u)| u.to_lowercase() == m);
+    if !mine {
+        return (
+            403,
+            json!({"error": format!(
+                "Request posts the comment with central's gh login ({}), so only {} may click it; you are {}",
+                me.as_deref().unwrap_or("unknown"),
+                me.as_deref().unwrap_or("that account"),
+                gh_user.unwrap_or("not mapped to a GitHub login")
+            )}),
+        );
+    }
+    let gh_user = gh_user.unwrap_or_default();
+    let head = pr.head;
+    let short = head.get(..7).unwrap_or(&head).to_string();
+    let mut store = match ctx.open() {
+        Ok(s) => s,
+        Err(e) => return (500, json!({"error": e})),
+    };
+    let old = match store.read() {
+        Ok(st) => match pr_index(&st, url, actor) {
+            Ok(i) => st.list(Collection::Prs)[i]
+                .get("gates")
+                .and_then(|g| g.get(name))
+                .cloned()
+                .unwrap_or_else(|| json!({})),
+            Err(e) => return (409, json!({"error": e})),
+        },
+        Err(e) => return (500, json!({"error": message(&e)})),
+    };
+    let same_head = text(&old, "head") == Some(head.as_str());
+    let passed = text(&old, "state").is_some_and(|s| PASSED.contains(&s));
+    if same_head && (truthy(old.get("triggered_at")) || passed) {
+        return (
+            409,
+            json!({"error": format!("{name} was already requested or passed at {short}")}),
+        );
+    }
+    let comment = g.comment.clone().unwrap_or_default();
+    let (ok, _, se) = gh(&["pr", "comment", url, "--body", &comment]);
+    if !ok {
+        return (
+            502,
+            json!({"error": format!("posting the trigger failed: {se}")}),
+        );
+    }
+    let at = now();
+    let why = format!("requested by {gh_user}");
+    let writer = actor;
+    let wrote = store.edit(writer, |st| {
+        let i = pr_index(st, url, writer).map_err(|e| super::common::invalid(&e))?;
+        let o = super::common::obj(&mut st.list_mut(Collection::Prs)[i]);
+        if !o.get("gates").is_some_and(Value::is_object) {
+            o.insert("gates".into(), json!({}));
+        }
+        if let Some(gs) = o.get_mut("gates").and_then(Value::as_object_mut) {
+            gs.insert(
+                name.to_string(),
+                json!({"head": head, "state": "pending", "why": why, "triggered_at": at, "by": gh_user}),
+            );
+        }
+        Ok(())
+    });
+    if let Err(e) = wrote {
+        return (500, json!({"error": message(&e)}));
+    }
+    let _ = store.append_event(
+        writer,
+        "gate.triggered",
+        Some(url),
+        &json!({"gate": name, "head": head, "by": gh_user}),
+    );
+    let _ = store.append_event(
+        writer,
+        "gate.state",
+        Some(url),
+        &json!({"gate": name, "head": head, "from": old.get("state"), "to": "pending", "why": why}),
+    );
+    (200, json!({"gate": name, "head": head, "state": "pending"}))
+}
+
 fn parse_target(v: &str) -> Res<(String, String)> {
     let (url, sha) = v.rsplit_once('@').unwrap_or(("", v));
     if url.is_empty() || !SHA.is_match(sha) {

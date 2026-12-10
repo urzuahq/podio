@@ -1,0 +1,587 @@
+//! The Merge card, the Merge-all bar and the bypass lines, rendered on the server from the card's
+//! merge, its last GitHub check and its gates. Every value is escaped.
+
+use std::fmt::Write as _;
+
+use serde_json::Value;
+
+use super::merge::ready_step;
+use super::render::{esc, s};
+use crate::records::common::{is_set, py_str};
+
+fn short(h: &str) -> &str {
+    h.get(..7).unwrap_or(h)
+}
+
+fn list(v: &Value) -> Vec<String> {
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .map(|x| py_str(Some(x)))
+        .collect()
+}
+
+fn line(class: &str, text: &str) -> String {
+    format!("<div class=\"{class}\">{}</div>", esc(text))
+}
+
+/// `owner/repo#n` style: the repo name and number, as the button labels say it.
+fn pr_name(url: &str) -> String {
+    let parts: Vec<&str> = url.split('/').collect();
+    match (parts.get(4), parts.get(6)) {
+        (Some(r), Some(n)) => format!("{r}#{n}"),
+        _ => url.to_string(),
+    }
+}
+
+pub(super) fn bypass_text(b: &Value) -> String {
+    let reasons = list(&b["reasons"]).join("; ");
+    if b["level"] == "warn" {
+        format!(
+            "{} can bypass {}'s rules: guard is advisory here ({reasons})",
+            s(b, "login"),
+            s(b, "repo")
+        )
+    } else {
+        format!(
+            "Merges here run as {}, who can bypass {}'s rules (accepted)",
+            s(b, "login"),
+            s(b, "repo")
+        )
+    }
+}
+
+pub(super) fn bypass_line(b: &Value) -> String {
+    let class = if b["level"] == "warn" {
+        "merge-error"
+    } else {
+        "muted"
+    };
+    format!(
+        "<div class=\"{class}\" title=\"{}\">{}</div>",
+        esc(&list(&b["reasons"]).join("; ")),
+        esc(&bypass_text(b))
+    )
+}
+
+/// The bypass lines under the header, one per repo.
+pub(super) fn bypass_head(doc: &Value) -> String {
+    let lines: Vec<String> = doc["bypass"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(bypass_line)
+        .collect();
+    if lines.is_empty() {
+        String::new()
+    } else {
+        format!("<div class=\"bypass-head\">{}</div>", lines.concat())
+    }
+}
+
+fn via_label(v: &str) -> &str {
+    match v {
+        "queue" => "via merge queue",
+        "auto-merge" => "via auto-merge",
+        "watch" => "watched by podio",
+        other => other,
+    }
+}
+
+/// An action button the page script sends; `blocked` keeps it disabled after sign-in.
+fn button(
+    card: &Value,
+    action: &str,
+    label: &str,
+    extra: &[(&str, &str)],
+    blocked: bool,
+) -> String {
+    let mut b = format!(
+        "<button type=\"button\" class=\"act merge-btn\" data-action=\"{}\" data-subject=\"{}\" data-card=\"{}\" data-todo=\"{}\" data-head=\"{}\"",
+        esc(action),
+        esc(s(card, "subject")),
+        esc(s(card, "id")),
+        esc(&py_str(card.get("todo"))),
+        esc(s(&card["merge"], "head")),
+    );
+    for (k, v) in extra {
+        let _ = write!(b, " data-{k}=\"{}\"", esc(v));
+    }
+    if blocked {
+        b.push_str(" data-blocked=\"1\"");
+    }
+    let _ = write!(b, " disabled>{}</button>", esc(label));
+    b
+}
+
+/// Size, class, files and the lazily loaded diff at the pinned head.
+fn pr_detail(card: &Value) -> String {
+    let c = &card["merge_check"];
+    let d = &c["detail"];
+    let head = s(&card["merge"], "head");
+    let mut facts = Vec::new();
+    let class = s(card, "class");
+    if !class.is_empty() {
+        facts.push(format!("Class: {class}"));
+    }
+    if d.is_object() {
+        let n = d["changed_files"].as_i64().unwrap_or(0);
+        facts.push(format!(
+            "+{} −{} · {n} file{}",
+            d["additions"].as_i64().unwrap_or(0),
+            d["deletions"].as_i64().unwrap_or(0),
+            if n == 1 { "" } else { "s" }
+        ));
+    }
+    let mut h = String::from("<div class=\"pr-detail\">");
+    if !facts.is_empty() {
+        h.push_str(&line("muted", &facts.join(" · ")));
+    }
+    let files = d["files"].as_array().filter(|f| !f.is_empty());
+    if let Some(files) = files {
+        h.push_str("<details class=\"files\"><summary>Files</summary><ul>");
+        for f in files {
+            let _ = write!(
+                h,
+                "<li><code>{}</code> +{} −{}</li>",
+                esc(s(f, "path")),
+                f["additions"].as_i64().unwrap_or(0),
+                f["deletions"].as_i64().unwrap_or(0)
+            );
+        }
+        h.push_str("</ul>");
+        let more =
+            d["changed_files"].as_i64().unwrap_or(0) - i64::try_from(files.len()).unwrap_or(0);
+        if more > 0 {
+            h.push_str(&line("muted", &format!("and {more} more on GitHub")));
+        }
+        h.push_str("</details>");
+    }
+    let _ = write!(
+        h,
+        "<details class=\"diff\" data-todo=\"{}\" data-head=\"{}\"><summary>Diff at {}</summary><div class=\"diffbox\"></div></details></div>",
+        esc(&py_str(card.get("todo"))),
+        esc(head),
+        esc(short(head))
+    );
+    h
+}
+
+/// Each gate at the head, with Request for a card-mode gate waiting for its click and Skip for a
+/// skippable one not yet passed.
+fn gate_list(card: &Value) -> String {
+    let Some(gates) = card["gates"].as_object().filter(|g| !g.is_empty()) else {
+        return String::new();
+    };
+    let head = s(&card["merge"], "head");
+    let mut h = format!(
+        "<div class=\"record\"><div class=\"record-label\">Gates at {}</div><ul class=\"gates\">",
+        esc(short(head))
+    );
+    for (n, g) in gates {
+        let state = s(g, "state");
+        let why = s(g, "why");
+        let mut text = format!("{n}: {state}");
+        if !why.is_empty() {
+            let _ = write!(text, " ({why})");
+        }
+        if g["wait"] != true {
+            text.push_str(" · advisory");
+        }
+        let _ = write!(h, "<li>{}", esc(&text));
+        if g["mode"] == "card" && state == "waiting for click" {
+            let _ = write!(
+                h,
+                "<div class=\"actions\">{}</div>",
+                button(
+                    card,
+                    "gate",
+                    &format!("Request {n}"),
+                    &[
+                        ("gate", n),
+                        ("op", "request"),
+                        ("arm", &format!("Tap again: post {n}'s trigger as you")),
+                    ],
+                    false
+                )
+            );
+        }
+        if g["skippable"] == true && !["clean", "addressed", "skipped"].contains(&state) {
+            let _ = write!(
+                h,
+                "<div class=\"actions\">{}</div>",
+                button(
+                    card,
+                    "gate",
+                    &format!("Skip {n}"),
+                    &[
+                        ("gate", n),
+                        ("op", "skip"),
+                        (
+                            "arm",
+                            &format!("Tap again to skip {n} for this head (logged)")
+                        ),
+                    ],
+                    false
+                )
+            );
+        }
+        h.push_str("</li>");
+    }
+    h.push_str("</ul></div>");
+    h
+}
+
+fn blocking(card: &Value) -> Vec<String> {
+    card["gates"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(_, g)| g["blocks"] == true)
+        .map(|(n, _)| n.clone())
+        .collect()
+}
+
+fn status_text(c: &Value, ready: bool) -> String {
+    if !c.is_object() {
+        return "Checks not read yet.".into();
+    }
+    if ready {
+        return "Required checks, review and mergeable: all green.".into();
+    }
+    let mut parts = Vec::new();
+    let blocked = list(&c["blocked"]);
+    if !blocked.is_empty() {
+        parts.push(format!("Can't merge: {}", blocked.join(", ")));
+    }
+    let waiting = list(&c["waiting"]);
+    if !waiting.is_empty() {
+        parts.push(format!("Waiting: {}", waiting.join(", ")));
+    }
+    let failing = list(&c["failing"]);
+    if !failing.is_empty() {
+        parts.push(format!("Failing: {}", failing.join(", ")));
+    }
+    parts.join(" · ")
+}
+
+/// The Merge card's body and buttons: what GitHub says, the gates, and the one action that fits
+/// (merge, merge anyway, approve and merge when green, or approve only).
+pub(super) fn card(card: &Value) -> String {
+    let m = &card["merge"];
+    let c = &card["merge_check"];
+    let url = s(m, "url");
+    let head = s(m, "head");
+    let name = pr_name(url);
+    let what = format!("{name} at {}", short(head));
+    let checked = c.is_object();
+    let blocked = !list(&c["blocked"]).is_empty();
+    let gated = blocking(card);
+    let ok = c["ok"] == true;
+    let ready = checked && ok && gated.is_empty();
+    let at_head = |k: &str| m[k].is_object() && m[k]["head"] == m["head"];
+    let mut h = String::new();
+    let err = if at_head("queue_ejected") {
+        format!(
+            "Left the merge queue at {}: {}",
+            s(&m["queue_ejected"], "at"),
+            s(&m["queue_ejected"], "why")
+        )
+    } else if at_head("auto_off") {
+        format!(
+            "Auto-merge off at {}: {}",
+            s(&m["auto_off"], "at"),
+            s(&m["auto_off"], "why")
+        )
+    } else {
+        String::new()
+    };
+    let via = if at_head("queued") {
+        "queue".to_string()
+    } else if at_head("auto") {
+        "auto-merge".into()
+    } else if at_head("awaiting") {
+        "watch".into()
+    } else {
+        s(&c["via"], "via").to_string()
+    };
+    let via_line = if via.is_empty() {
+        String::new()
+    } else {
+        line("muted", via_label(&via))
+    };
+    if at_head("queued") {
+        let q = &m["queued"];
+        h.push_str(&line(
+            "merge-status ok",
+            &format!(
+                "In the merge queue since {} (by {}); the card settles when GitHub merges it.",
+                s(q, "at"),
+                s(q, "by")
+            ),
+        ));
+        h.push_str(&via_line);
+        return h;
+    }
+    if at_head("auto") {
+        let q = &m["auto"];
+        h.push_str(&line(
+            "merge-status ok",
+            &format!(
+                "Auto-merge on: GitHub merges when requirements pass (since {}, by {}); the card settles when it merges.",
+                s(q, "at"),
+                s(q, "by")
+            ),
+        ));
+        h.push_str(&via_line);
+        return h;
+    }
+    h.push_str(&pr_detail(card));
+    if let Some(b) = c.get("bypass").filter(|b| b.is_object()) {
+        h.push_str(&bypass_line(b));
+    }
+    h.push_str(&gate_list(card));
+    let status = line(
+        &format!("merge-status{}", if ok { " ok" } else { "" }),
+        &status_text(c, ready),
+    );
+    let waits = |verb: &str| {
+        if gated.is_empty() {
+            String::new()
+        } else {
+            line(
+                "merge-status",
+                &format!("{verb} waits on: {}", gated.join(", ")),
+            )
+        }
+    };
+    let err_line = line("merge-error", &err);
+    if is_set(m.get("approve_only")) {
+        let label = format!("Approve {name}");
+        let b = button(
+            card,
+            "approve-todo",
+            &label,
+            &[(
+                "arm",
+                &format!("Tap again to approve {what} as you (no merge)"),
+            )],
+            !(checked && !blocked && gated.is_empty()),
+        );
+        h.push_str(&if blocked {
+            status
+        } else {
+            line("merge-status", "Approve only: this card never merges.")
+        });
+        h.push_str(&waits("Approval"));
+        let _ = write!(h, "<div class=\"actions\">{b}</div>{err_line}");
+        return h;
+    }
+    let needs_approval = is_set(m.get("needs_approval")) || c["needs_approval"] == true;
+    if needs_approval || is_set(m.get("when_green")) {
+        let aw = if at_head("awaiting") {
+            Some(&m["awaiting"])
+        } else {
+            None
+        };
+        let failed = aw.is_some_and(|a| is_set(a.get("failed")));
+        let label = format!(
+            "{}{name}",
+            if needs_approval {
+                "Approve and merge "
+            } else {
+                "Merge when green "
+            }
+        );
+        let note = match aw {
+            Some(a) if failed => line(
+                "merge-error",
+                &format!("Approved by {}, not merged: {}", s(a, "by"), s(a, "failed")),
+            ),
+            Some(a) => {
+                let mut t = format!(
+                    "Approved by {} at {}; merges when its checks are green.",
+                    s(a, "by"),
+                    s(a, "approved_at")
+                );
+                let fb = s(a, "fallback");
+                if !fb.is_empty() {
+                    let _ = write!(t, " ({fb})");
+                }
+                let last = s(a, "last_error");
+                if !last.is_empty() {
+                    let _ = write!(t, " Last try: {}", last.lines().next().unwrap_or_default());
+                }
+                line("merge-status ok", &t)
+            }
+            None => {
+                let mut parts = Vec::new();
+                if needs_approval {
+                    let red = {
+                        let u = list(&c["until_approval"]);
+                        if u.is_empty() {
+                            list(&m["red"])
+                        } else {
+                            u
+                        }
+                    };
+                    let mut t = "Needs your approval.".to_string();
+                    if !red.is_empty() {
+                        let _ = write!(t, " Red until approved: {}.", red.join(", "));
+                    }
+                    parts.push(t);
+                }
+                if is_set(m.get("when_green")) {
+                    parts.push(format!(
+                        "Checks running: {}. Merges when green.",
+                        list(&m["pending"]).join(", ")
+                    ));
+                }
+                line("merge-status", &parts.join(" "))
+            }
+        };
+        h.push_str(&note);
+        h.push_str(&via_line);
+        if blocked {
+            h.push_str(&status);
+        }
+        h.push_str(&waits("Approval"));
+        if aw.is_none() || failed {
+            let arm = format!(
+                "Tap again: {}{what} when green",
+                if needs_approval {
+                    "approve as you, then merge "
+                } else {
+                    "merge "
+                }
+            );
+            let b = button(
+                card,
+                "approve-merge",
+                &label,
+                &[("arm", &arm)],
+                !(checked && !blocked && gated.is_empty()),
+            );
+            let _ = write!(h, "<div class=\"actions\">{b}</div>");
+        }
+        h.push_str(&err_line);
+        return h;
+    }
+    let label = format!("Merge {what}");
+    let main = button(
+        card,
+        "merge",
+        &label,
+        &[("arm", &format!("Tap again to merge {what}"))],
+        !ready,
+    );
+    let mut unmet: Vec<(String, String)> = list(&c["waiting"])
+        .into_iter()
+        .map(|x| ("Waiting".into(), x))
+        .collect();
+    unmet.extend(
+        list(&c["failing"])
+            .into_iter()
+            .map(|x| ("Failing".into(), x)),
+    );
+    let anyway = if checked
+        && card["override_ok"] != false
+        && !ready
+        && !blocked
+        && gated.is_empty()
+        && !unmet.is_empty()
+    {
+        let names: Vec<&str> = unmet.iter().map(|u| u.1.as_str()).collect();
+        let confirm: Vec<String> = unmet
+            .iter()
+            .map(|(k, x)| format!("{} {x}", k.to_lowercase()))
+            .collect();
+        button(
+            card,
+            "merge",
+            "Merge anyway (override)",
+            &[
+                ("override", "1"),
+                ("arm", &format!("Tap again: merge with {} unmet", names.join(", "))),
+                (
+                    "confirm",
+                    &format!(
+                        "Merge {what} although {}?\n\nGitHub allows this only if your account may bypass the branch rules. The override is logged.",
+                        confirm.join(", ")
+                    ),
+                ),
+            ],
+            false,
+        )
+    } else {
+        String::new()
+    };
+    h.push_str(&status);
+    h.push_str(&via_line);
+    h.push_str(&waits("Merge"));
+    let _ = write!(h, "<div class=\"actions\">{main}{anyway}</div>{err_line}");
+    h
+}
+
+/// The Merge-all bar: shown once two or more Merge cards are ready, with what it will do to each.
+pub(super) fn merge_all(doc: &Value) -> String {
+    let bar = &doc["merge_all"];
+    let Some(items) = bar["items"].as_array().filter(|i| i.len() >= 2) else {
+        return String::new();
+    };
+    let cards: Vec<&Value> = doc["cards"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| ready_step(c).is_some())
+        .collect();
+    let mut h = String::from(
+        "<div class=\"batch\"><details class=\"batch-list\"><summary>What it does</summary><ul>",
+    );
+    for c in &cards {
+        let url = s(&c["merge"], "url");
+        let d = &c["merge_check"]["detail"];
+        let title = s(c, "title");
+        let title = title
+            .split_once(": ")
+            .filter(|(a, _)| a.starts_with("Merge "))
+            .map_or(title, |(_, b)| b);
+        let mut parts = vec![format!("{} {title}", pr_name(url))];
+        let class = s(c, "class");
+        if !class.is_empty() {
+            parts.push(class.to_string());
+        }
+        if d.is_object() {
+            parts.push(format!(
+                "+{} −{}, {} files",
+                d["additions"].as_i64().unwrap_or(0),
+                d["deletions"].as_i64().unwrap_or(0),
+                d["changed_files"].as_i64().unwrap_or(0)
+            ));
+        }
+        parts.push(
+            if ready_step(c) == Some("approve") {
+                "approve, then merges when green"
+            } else {
+                "checks green"
+            }
+            .into(),
+        );
+        if let Some(g) = c["gates"].as_object().filter(|g| !g.is_empty()) {
+            let gs: Vec<String> = g
+                .iter()
+                .map(|(n, x)| format!("{n} {}", s(x, "state")))
+                .collect();
+            parts.push(format!("gates: {}", gs.join(", ")));
+        }
+        let _ = write!(h, "<li>{}</li>", esc(&parts.join(" · ")));
+    }
+    let n = items.len();
+    let _ = write!(
+        h,
+        "</ul></details><div class=\"actions\"><button type=\"button\" class=\"act merge-btn\" data-action=\"merge-batch\" data-card=\"{}\" data-items=\"{}\" data-arm=\"Tap again to do these {n}\" disabled>Merge all ready ({n})</button></div><p class=\"result\" role=\"status\"></p></div>",
+        esc(s(bar, "card")),
+        esc(&Value::Array(items.clone()).to_string())
+    );
+    h
+}

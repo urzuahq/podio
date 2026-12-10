@@ -37,7 +37,7 @@ fn s<'a>(v: &'a Value, k: &str) -> &'a str {
     text(v, k).unwrap_or("")
 }
 
-fn check_state(c: &Value) -> String {
+pub(crate) fn check_state(c: &Value) -> String {
     ["conclusion", "state", "status"]
         .iter()
         .find_map(|k| text(c, k).filter(|x| !x.is_empty()))
@@ -45,7 +45,7 @@ fn check_state(c: &Value) -> String {
         .to_uppercase()
 }
 
-fn check_name(c: &Value) -> String {
+pub(crate) fn check_name(c: &Value) -> String {
     ["name", "context"]
         .iter()
         .find_map(|k| text(c, k).filter(|x| !x.is_empty()))
@@ -54,7 +54,7 @@ fn check_name(c: &Value) -> String {
 }
 
 /// One check per workflow and job: a newer run supersedes older ones.
-fn latest_checks(rollup: Option<&Value>) -> Vec<&Value> {
+pub(crate) fn latest_checks(rollup: Option<&Value>) -> Vec<&Value> {
     let mut latest: Vec<((String, String), String, &Value)> = vec![];
     for c in rollup.and_then(Value::as_array).into_iter().flatten() {
         let name = [text(c, "name"), text(c, "context")]

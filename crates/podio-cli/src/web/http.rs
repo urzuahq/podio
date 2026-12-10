@@ -14,7 +14,7 @@ use axum::Router;
 use serde_json::{json, Value};
 
 use super::auth::{self, Site};
-use super::{actions, render, App};
+use super::{actions, gates, merge, render, security, App};
 use crate::records::clock;
 
 const BODY_LIMIT: usize = 16 * 1024;
@@ -45,6 +45,12 @@ pub(super) fn router(app: Arc<App>) -> Router {
         .route("/accept", post(post_route))
         .route("/apply", post(post_route))
         .route("/approve", post(post_route))
+        .route("/merge", post(post_route))
+        .route("/approve-merge", post(post_route))
+        .route("/merge-batch", post(post_route))
+        .route("/gate", post(post_route))
+        .route("/security/set", post(post_route))
+        .route("/diff", get(diff))
         .fallback(not_found)
         .layer(axum::middleware::map_response(harden))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
@@ -202,6 +208,35 @@ async fn events(State(app): State<Arc<App>>, h: HeaderMap) -> Response {
         .into_response()
 }
 
+/// `GET /diff?todo=`: an open Merge card's diff at its pinned head, for an answerer.
+async fn diff(State(app): State<Arc<App>>, uri: Uri, h: HeaderMap) -> Response {
+    if !readable(&app, &h) {
+        return refuse(403, "not this page's address");
+    }
+    let todo = uri
+        .query()
+        .unwrap_or_default()
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("todo="))
+        .unwrap_or_default()
+        .to_string();
+    let r = tokio::task::spawn_blocking(move || {
+        let ok = login_of(&h).is_some_and(|l| answerers(&app).contains(&l));
+        if !ok {
+            return (
+                403,
+                json!({"error": "this account may not answer from the page"}),
+            );
+        }
+        merge::diff(&app, &todo)
+    })
+    .await;
+    match r {
+        Ok((status, body)) => reply(status, &body),
+        Err(_) => refuse(500, "the diff failed"),
+    }
+}
+
 /// Who the request says it is: the login tailscale serve puts in the header. Only a passkey
 /// session proves it, since any process on this machine can send the header to 127.0.0.1.
 fn login_of(h: &HeaderMap) -> Option<String> {
@@ -246,7 +281,8 @@ async fn whoami(State(app): State<Arc<App>>, h: HeaderMap) -> Response {
             super::actions::github_login(&st, l)
         });
         let (first, code_pending) = app.auth.needs_code(now).unwrap_or((false, false));
-        json!({
+        let more = security::who(&app, login.as_deref());
+        let mut out = json!({
             "login": login,
             "can_answer": can,
             "github_login": github_login,
@@ -256,7 +292,11 @@ async fn whoami(State(app): State<Arc<App>>, h: HeaderMap) -> Response {
             "passkeys": mine,
             "first_enrollment": first,
             "enroll_code_pending": code_pending,
-        })
+        });
+        if let (Some(o), Some(m)) = (out.as_object_mut(), more.as_object()) {
+            o.extend(m.clone());
+        }
+        out
     })
     .await;
     match r {
@@ -339,14 +379,60 @@ fn handle(app: &App, method: &Method, path: &str, h: &HeaderMap, body: &[u8]) ->
     if let Some(r) = auth_route(app, path, &site, &login, session.is_some(), &body, h, now) {
         return r;
     }
+    let csrf_ok = |token: &str| {
+        let sent = hdr(h, "x-podio-csrf").unwrap_or_default();
+        auth::same(sent.as_bytes(), auth::csrf_for(token).as_bytes())
+    };
+    if path == auth::SECURITY_SET {
+        let live = token.as_deref().filter(|_| session.is_some());
+        if live.is_some_and(|t| !csrf_ok(t)) {
+            return refuse(403, "the page's token is missing or stale; reload the page");
+        }
+        let mut body = body;
+        let sent = body.as_object_mut().and_then(|o| o.remove("stepup"));
+        let stepped = if sent.is_some() || security::needs_step_up(app, &body) {
+            let Some(token) = live else {
+                return reply(
+                    401,
+                    &json!({"error": "sign in with your passkey", "auth": "required"}),
+                );
+            };
+            let target = auth::Target { path, body: &body };
+            match step_up(app, sent, &site, &login, token, target, now) {
+                Ok(s) => Some(s),
+                Err(r) => return r,
+            }
+        } else {
+            None
+        };
+        let (status, out) = security::set(app, &login, &body, live.is_some(), stepped.as_ref());
+        eprintln!("podio serve: {path} by {login}: {status}");
+        if status == 200 {
+            app.rebuild(false);
+        }
+        return reply(status, &out);
+    }
+    if session.is_none()
+        && security::sessionless(app, path)
+        && !body.as_object().is_some_and(|o| o.contains_key("stepup"))
+    {
+        let (status, out) = match path {
+            "/answer" => actions::answer(app, &login, &body, None, "none"),
+            _ => actions::todo(app, &login, &body, "none"),
+        };
+        eprintln!("podio serve: {path} by {login} (no session): {status}");
+        if matches!(status, 200 | 202 | 409) {
+            app.rebuild(false);
+        }
+        return reply(status, &out);
+    }
     let Some(token) = token.filter(|_| session.is_some()) else {
         return reply(
             401,
             &json!({"error": "sign in with your passkey", "auth": "required"}),
         );
     };
-    let sent = hdr(h, "x-podio-csrf").unwrap_or_default();
-    if !auth::same(sent.as_bytes(), auth::csrf_for(&token).as_bytes()) {
+    if !csrf_ok(&token) {
         return refuse(403, "the page's token is missing or stale; reload the page");
     }
     if path == "/auth/stepup/options" {
@@ -368,45 +454,63 @@ fn handle(app: &App, method: &Method, path: &str, h: &HeaderMap, body: &[u8]) ->
     let mut body = body;
     let sent = body.as_object_mut().and_then(|o| o.remove("stepup"));
     let stepped = if auth::needs_step_up(path) || (path == "/answer" && sent.is_some()) {
-        let sent = sent.and_then(|v| serde_json::from_value::<auth::StepUpBody>(v).ok());
-        let checked = match sent {
-            Some(su) => app
-                .auth
-                .step_up(
-                    &su,
-                    &site,
-                    &login,
-                    &token,
-                    auth::Target { path, body: &body },
-                    now,
-                )
-                .map_err(|e| e.0),
-            None => Err("confirm this with your passkey".into()),
-        };
-        match checked {
+        let target = auth::Target { path, body: &body };
+        match step_up(app, sent, &site, &login, &token, target, now) {
             Ok(s) => Some(s),
-            Err(why) => {
-                eprintln!("podio serve: {path} by {login}: 401 step-up");
-                let (status, out) = actions::step_up_required(why);
-                return reply(status, &out);
-            }
+            Err(r) => return r,
         }
     } else {
         None
     };
     let (status, out) = match (path, &stepped) {
-        ("/answer", su) => actions::answer(app, &login, &body, su.as_ref()),
-        ("/todo", _) => actions::todo(app, &login, &body),
+        ("/answer", su) => actions::answer(app, &login, &body, su.as_ref(), "passkey"),
+        ("/todo", _) => actions::todo(app, &login, &body, "passkey"),
         ("/accept", Some(su)) => actions::accept(app, &login, &body, su),
         ("/apply", Some(su)) => actions::apply(app, &login, &body, su),
+        ("/approve", Some(su)) if body.get("todo").is_some() => {
+            merge::approve_todo(app, &login, &body, su)
+        }
         ("/approve", Some(su)) => actions::approve(app, &login, &body, su),
+        ("/merge", Some(su)) => merge::merge(app, &login, &body, su),
+        ("/approve-merge", Some(su)) => merge::approve_merge(app, &login, &body, su),
+        ("/merge-batch", Some(su)) => merge::merge_batch(app, &login, &body, su),
+        ("/gate", _) => gates::gate(app, &login, &body),
         _ => (404, json!({"error": "not found"})),
     };
     eprintln!("podio serve: {path} by {login}: {status}");
     if matches!(status, 200 | 202 | 409) {
-        app.rebuild(path == "/approve");
+        app.rebuild(matches!(
+            path,
+            "/approve" | "/merge" | "/approve-merge" | "/merge-batch" | "/gate"
+        ));
     }
     reply(status, &out)
+}
+
+/// Checks the `stepup` sent with an action against that exact action; the 401 to answer if it
+/// is missing or doesn't check out.
+fn step_up(
+    app: &App,
+    sent: Option<Value>,
+    site: &Site,
+    login: &str,
+    token: &str,
+    target: auth::Target<'_>,
+    now: i64,
+) -> Result<auth::StepUp, Response> {
+    let sent = sent.and_then(|v| serde_json::from_value::<auth::StepUpBody>(v).ok());
+    let checked = match sent {
+        Some(su) => app
+            .auth
+            .step_up(&su, site, login, token, target, now)
+            .map_err(|e| e.0),
+        None => Err("confirm this with your passkey".into()),
+    };
+    checked.map_err(|why| {
+        eprintln!("podio serve: {} by {login}: 401 step-up", target.path);
+        let (status, out) = actions::step_up_required(why);
+        reply(status, &out)
+    })
 }
 
 fn cookie_reply(body: &Value, cookie: &str) -> Response {
@@ -449,6 +553,7 @@ fn auth_route(
             match a.register(&b, site, login, has_session, ua, now) {
                 Ok(reg) => {
                     super::announce_passkey(&app.ctx, &reg.cred, Some(login), "page.passkey_added");
+                    security::passkey_added(app, login, reg.first);
                     reply(
                         200,
                         &json!({"registered": auth::short(&reg.cred.id), "label": reg.cred.label, "first": reg.first}),
@@ -507,6 +612,7 @@ fn auth_route(
             match a.files.remove(id, true) {
                 Ok(gone) => {
                     super::announce_passkey(&app.ctx, &gone, Some(login), "page.passkey_removed");
+                    security::passkey_removed(app, login);
                     reply(200, &json!({"removed": auth::short(&gone.id)}))
                 }
                 Err(e) => auth_failed(&e),

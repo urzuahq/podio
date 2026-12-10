@@ -277,6 +277,14 @@ fn mint_read_token() -> Result<String, String> {
     ))
 }
 
+/// Drops the kept read token and failed run, so the next read follows the settings as they are.
+pub(crate) fn forget_read_token() {
+    if let Ok(mut t) = READ_TOKEN.lock() {
+        t.token = None;
+        t.failed = None;
+    }
+}
+
 /// The token `github_read_token_cmd` prints, when `github_reads` is `app`; None means the
 /// user's gh login. A token is kept for a few minutes and never logged; a failed run is kept
 /// for a minute, and reads go to the user's login meanwhile and while another run is going.
@@ -487,23 +495,25 @@ pub(super) fn repo_config_found(repo: &str) -> Result<Option<(String, String)>, 
 
 /// `None` if `<owner>/<repo>` lets the page merge its PRs, else why not.
 pub(crate) fn merge_enabled(repo: &str) -> Option<String> {
+    merge_page(repo).err()
+}
+
+/// The repo config's `page` section when it lets the page merge the repo's PRs, else why not.
+pub(crate) fn merge_page(repo: &str) -> Result<serde_json::Map<String, Value>, String> {
     let label = config_label();
     let text = match repo_config_text(repo) {
         Ok(Some(t)) => t,
-        Ok(None) => return Some(format!("{repo} has no {label} on its default branch")),
-        Err(e) => return Some(e),
+        Ok(None) => return Err(format!("{repo} has no {label} on its default branch")),
+        Err(e) => return Err(e),
     };
-    let page = match page_section(repo, &text) {
-        Ok(p) => p,
-        Err(e) => return Some(e),
-    };
+    let page = page_section(repo, &text)?;
     let merge = page
         .get("merge")
         .and_then(|m| yaml11_bool(m, &text, "merge"));
     if merge == Some(true) {
-        None
+        Ok(page)
     } else {
-        Some(format!("{repo}'s {label} doesn't set page.merge: true"))
+        Err(format!("{repo}'s {label} doesn't set page.merge: true"))
     }
 }
 
