@@ -9,6 +9,7 @@ use crate::scope::Ctx;
 
 mod cost;
 mod deliver;
+pub(crate) mod expiry;
 mod inbox;
 mod ledger;
 mod out;
@@ -31,7 +32,8 @@ pub(crate) enum Cmd {
     Undelivered,
     /// Spend ledger: add | report | measure.
     Spend(spend::Args),
-    /// Message a roster thread with the standard header, and log it.
+    /// Message a roster thread with the standard header, and log it; or `send config|list` for expiry.
+    #[command(args_conflicts_with_subcommands = true)]
     Send(send::Args),
     /// Mark a sent message as answered.
     Replied(send::Id),

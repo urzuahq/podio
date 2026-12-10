@@ -64,8 +64,8 @@ fn seed(root: &Root) {
         }
         st.list_mut(Collection::Todos).push(json!({"id": 4, "title": "Rotate", "since": "2026-12-02T00:00:00+00:00"}));
         st.list_mut(Collection::Messages).extend([
-            json!({"id": 5, "to": "x", "kind": "fyi", "sent": "2026-12-02T00:00:00+00:00", "needs_reply": true, "summary": "owed"}),
-            json!({"id": 6, "to": "x", "kind": "fyi", "sent": "2026-12-02T00:00:00+00:00", "needs_reply": true, "summary": "lost", "delivered": false}),
+            json!({"id": 5, "to": "x", "kind": "fyi", "sent": podio_state::now(), "needs_reply": true, "summary": "owed"}),
+            json!({"id": 6, "to": "x", "kind": "fyi", "sent": podio_state::now(), "needs_reply": true, "summary": "lost", "delivered": false}),
         ]);
         Ok(())
     })
@@ -115,7 +115,7 @@ fn inbox_peek_leaves_items_unread() {
     let root = Root::new();
     root.store()
         .edit(&Actor::Central, |st| {
-            st.list_mut(Collection::Inbox).push(json!({"id": 1, "from": "domain/a", "kind": "fyi", "at": "2026-12-02T00:00:00+00:00", "summary": "hi", "text": "hi"}));
+            st.list_mut(Collection::Inbox).push(json!({"id": 1, "from": "domain/a", "kind": "fyi", "at": podio_state::now(), "summary": "hi", "text": "hi"}));
             Ok(())
         })
         .unwrap();
@@ -259,6 +259,179 @@ fn send_to_central_waits_in_the_inbox_until_read() {
     assert_eq!(stdout(&root.podio(&["inbox"])), "inbox: nothing unread\n");
     let events = root.store().events(Some("inbox.update"), 0).unwrap();
     assert_eq!(events.len(), 1);
+}
+
+fn seed_stale(root: &Root) {
+    root.store()
+        .edit(&Actor::Central, |st| {
+            let fresh = podio_state::now();
+            st.list_mut(Collection::Messages).extend([
+                json!({"id": 1, "to": "x", "kind": "ask", "sent": "2020-01-01T00:00:00+00:00", "needs_reply": true, "summary": "old owed"}),
+                json!({"id": 2, "to": "x", "kind": "fyi", "sent": "2020-01-01T00:00:00+00:00", "needs_reply": false, "summary": "old lost", "delivered": false}),
+                json!({"id": 3, "to": "x", "kind": "ask", "sent": fresh, "needs_reply": true, "summary": "fresh owed"}),
+            ]);
+            st.list_mut(Collection::Inbox).extend([
+                json!({"id": 4, "from": "domain/a", "kind": "fyi", "at": "2020-01-01T00:00:00+00:00", "summary": "old", "text": "old"}),
+                json!({"id": 5, "from": "domain/a", "kind": "fyi", "at": fresh, "summary": "new", "text": "new"}),
+            ]);
+            Ok(())
+        })
+        .unwrap();
+}
+
+fn ids(v: &Value) -> Vec<i64> {
+    v.as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_i64().unwrap())
+        .collect()
+}
+
+fn json_of(o: &Output) -> Value {
+    serde_json::from_str(&stdout(o)).unwrap()
+}
+
+#[test]
+fn a_message_past_the_window_drops_out_of_the_reads_and_is_listed_as_expired() {
+    let root = Root::new();
+    seed_stale(&root);
+    assert_eq!(ids(&json_of(&root.podio(&["owed"]))), [3], "owed");
+    assert_eq!(
+        ids(&json_of(&root.podio(&["undelivered"]))),
+        Vec::<i64>::new()
+    );
+    assert_eq!(
+        stdout(&root.podio(&["inbox", "--peek"])),
+        "* #5 fyi domain/a -: new\n"
+    );
+    let digest = json_of(&root.podio(&["digest"]));
+    assert_eq!(digest["unanswered_messages"].as_array().unwrap().len(), 1);
+    assert!(digest["undelivered_messages"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    let waiting = json_of(&root.podio(&["waiting", "--line", "--json"]));
+    assert_eq!(waiting["count"], 0, "messages never count toward waiting");
+    let listed = json_of(&root.podio(&["send", "list", "--expired"]));
+    assert_eq!(listed["expire_after"], "24h");
+    assert_eq!(ids(&listed["messages"]), [1, 2]);
+    assert_eq!(ids(&listed["inbox"]), [4]);
+    let all = json_of(&root.podio(&["send", "list"]));
+    assert_eq!(ids(&all["messages"]), [1, 2, 3]);
+    assert_eq!(all["messages"][2]["expired"], false);
+}
+
+#[test]
+fn a_reply_after_expiry_still_records() {
+    let root = Root::new();
+    seed_stale(&root);
+    let o = root.podio(&["replied", "1"]);
+    assert_eq!(stdout(&o), "{\"id\": 1, \"replied\": true}\n");
+    assert!(root.store().list(Collection::Messages).unwrap()[0]["replied_at"].is_string());
+}
+
+#[test]
+fn never_keeps_every_message() {
+    let root = Root::new();
+    seed_stale(&root);
+    let o = root.podio(&["send", "config", "--expire-after", "never"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(ids(&json_of(&root.podio(&["owed"]))), [1, 3]);
+    assert_eq!(ids(&json_of(&root.podio(&["undelivered"]))), [2]);
+    assert!(stdout(&root.podio(&["inbox", "--peek"])).contains("#4"));
+    assert_eq!(
+        ids(&json_of(&root.podio(&["send", "list", "--expired"]))["messages"]),
+        Vec::<i64>::new()
+    );
+}
+
+#[test]
+fn a_longer_window_keeps_what_a_shorter_one_drops() {
+    let root = Root::new();
+    seed_stale(&root);
+    assert!(root
+        .podio(&["send", "config", "--expire-after", "30d"])
+        .status
+        .success());
+    root.store()
+        .edit(&Actor::Central, |st| {
+            st.list_mut(Collection::Messages).push(json!({"id": 9, "to": "x", "kind": "ask", "sent": "2026-01-01T00:00:00+00:00", "needs_reply": true, "summary": "months"}));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(ids(&json_of(&root.podio(&["owed"]))), [3]);
+}
+
+#[test]
+fn the_setter_validates_and_is_central_only() {
+    let root = Root::new();
+    for bad in ["0h", "24", "h", "1w", "", "forever"] {
+        let o = root.podio(&["send", "config", "--expire-after", bad]);
+        assert_eq!(o.status.code(), Some(1), "{bad:?}");
+        assert!(
+            String::from_utf8_lossy(&o.stderr).contains("--expire-after"),
+            "{bad:?}"
+        );
+    }
+    let o = root.podio(&["send", "config", "--expire-after", "90m"]);
+    assert_eq!(stdout(&o), "{\"messages\": {\"expire_after\": \"90m\"}}\n");
+    let o = Command::new(env!("CARGO_BIN_EXE_podio"))
+        .args(["send", "config", "--expire-after", "never"])
+        .env("PODIO_STATE_ROOT", &root.0)
+        .env_remove("PODIO_STATE_FILE")
+        .env_remove("PODIO_FALLBACK")
+        .env("PODIO_SCOPE", "demo")
+        .env("PODIO_ACTOR", "domain/api")
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("meta.messages"));
+    assert_eq!(
+        root.store().read().unwrap().meta["messages"]["expire_after"],
+        "90m"
+    );
+}
+
+#[test]
+fn a_domain_asks_another_domain_as_central_does() {
+    let root = Root::new();
+    roster(&root);
+    root.store()
+        .edit(&Actor::Central, |st| {
+            st.list_mut(Collection::Threads).push(json!({"name": "web", "tier": "domain", "state": "moving", "added": "2026-12-01T00:00:00+00:00"}));
+            Ok(())
+        })
+        .unwrap();
+    let as_domain = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_podio"))
+            .args(args)
+            .env("PODIO_STATE_ROOT", &root.0)
+            .env_remove("PODIO_STATE_FILE")
+            .env_remove("PODIO_FALLBACK")
+            .env("PODIO_SCOPE", "demo")
+            .env("PODIO_ACTOR", "domain/web")
+            .output()
+            .unwrap()
+    };
+    let o = as_domain(&["send", "api", "how does auth work?", "--kind", "ask"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(
+        stdout(&o),
+        "FROM: domain/web \u{b7} KIND: ask \u{b7} REF: -\n\nhow does auth work?\n"
+    );
+    let o = as_domain(&["send", "api", "do this", "--kind", "request"]);
+    assert_eq!(o.status.code(), Some(1));
+    let o = root.podio(&[
+        "send", "api", "and you?", "--kind", "ask", "--from", "central",
+    ]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let owed = json_of(&root.podio(&["undelivered"]));
+    assert_eq!(owed.as_array().unwrap().len(), 2);
+    let m = &root.store().list(Collection::Messages).unwrap()[0];
+    assert_eq!(m["kind"], "ask");
+    assert_eq!(m["needs_reply"], true);
+    assert!(as_domain(&["replied", "1"]).status.success());
+    assert_eq!(ids(&json_of(&root.podio(&["owed"]))), Vec::<i64>::new());
 }
 
 #[test]

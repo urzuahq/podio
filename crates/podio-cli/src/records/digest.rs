@@ -92,6 +92,8 @@ pub(super) fn run(a: Args, ctx: &Ctx) -> Res {
         .iter()
         .filter_map(|p| text(p, "repo"))
         .collect();
+    let owed = crate::messages::expiry::live(&st, owed(&st), "sent").or_else(die)?;
+    let lost = crate::messages::expiry::live(&st, undelivered(&st), "sent").or_else(die)?;
     let digest = json!({
         "days": a.days,
         "merged": merged,
@@ -101,10 +103,10 @@ pub(super) fn run(a: Args, ctx: &Ctx) -> Res {
         "spend": spend,
         "observe": repos.iter().map(|r| observe_report(&st, r)).collect::<Vec<_>>(),
         "stalled_domains": stalled,
-        "unanswered_messages": owed(&st).iter()
+        "unanswered_messages": owed.iter()
             .map(|m| json!({"to": m.get("to"), "summary": m.get("summary"), "since": m.get("sent")}))
             .collect::<Vec<_>>(),
-        "undelivered_messages": undelivered(&st).iter()
+        "undelivered_messages": lost.iter()
             .map(|m| json!({"id": m.get("id"), "to": m.get("to"), "summary": m.get("summary")}))
             .collect::<Vec<_>>(),
         "todos_open": st.list(Collection::Todos).iter()

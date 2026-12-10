@@ -16,7 +16,7 @@
       "type": "array",
       "items": {"type": "object", "required": ["label", "url"], "properties": {"label": {"type": "string"}, "url": {"type": "string"}}}
     },
-    "kind": {"enum": ["report", "request", "decision-needed", "fyi", "ack", "reply"]},
+    "kind": {"enum": ["ask", "report", "request", "decision-needed", "fyi", "ack", "reply"]},
     "gateEntry": {
       "type": "object",
       "required": ["state"],
@@ -80,6 +80,13 @@
           "properties": {
             "freshness": {"type": "string", "pattern": "^(always|on-pull|max-age:[1-9][0-9]*)$"},
             "github": {"type": "boolean"}
+          },
+          "additionalProperties": false
+        },
+        "messages": {
+          "type": "object",
+          "properties": {
+            "expire_after": {"type": "string", "pattern": "^([1-9][0-9]*[mhd]|never)$"}
           },
           "additionalProperties": false
         }
