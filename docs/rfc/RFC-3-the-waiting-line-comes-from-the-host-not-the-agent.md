@@ -22,7 +22,7 @@ Any fix that relies on the agent's discipline fails the same way. The count is d
 
 ### One source
 
-`podio waiting --line --json` returns `{count, urgent: [{id, title}], version, at}`: the number of open decisions, todos and cards for the person, the ones marked urgent (at most three), the page's state version and when it was read. It reads the store only; no GitHub call, no build. `--line` without `--json` prints one line, e.g. `3 need you (1 urgent: Merge podio#9) · v1842`.
+`podio waiting --line --json` returns `{count, urgent: [{id, title}], version, at}`: the number of open decisions, todos and cards for the person, the ones marked urgent (at most three), the page's state version and when it was read. It reads the store only; no GitHub call, no build. `--line` without `--json` prints one line, e.g. `3 need you (1 urgent: Merge podio#9) · v1842`. The line also says how many of those are cards on the page and how many are listed under their domains; see `spec/page.md`.
 
 ### Shown by the host, outside the model's context
 

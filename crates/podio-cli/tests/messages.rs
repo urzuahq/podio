@@ -80,13 +80,15 @@ fn waiting_block_and_line() {
     assert!(o.status.success());
     assert_eq!(
         stdout(&o),
-        "**3 things need you:** 2 decisions, 1 task (the status page, under \"For you\")\n\
+        "**3 things need you:** 2 decisions, 1 task (the status page: all under \"For you\")\n\
          - **1** (urgent) Ship it? · reply `yes` / `no`, or in your own words\n\
          - **2** Name · answer in its thread\n"
     );
     let o = root.podio(&["waiting", "--line", "--json"]);
     let v: Value = serde_json::from_str(&stdout(&o)).unwrap();
     assert_eq!(v["count"], 3);
+    assert_eq!(v["on_page"], 3);
+    assert_eq!(v["with_domains"], 0);
     assert_eq!(v["urgent"], json!([{"id": 1, "title": "Ship it?"}]));
     assert!(v["version"].as_i64().unwrap() >= 1);
     let o = root.podio(&["waiting", "--line"]);
@@ -94,6 +96,43 @@ fn waiting_block_and_line() {
         stdout(&o).starts_with("3 need you (1 urgent: Ship it?) · v"),
         "{}",
         stdout(&o)
+    );
+}
+
+#[test]
+fn every_open_todo_and_decision_and_merge_pr_counts_as_on_the_page() {
+    let root = Root::new();
+    let mut s = root.store();
+    s.edit(&Actor::Central, |st| {
+        st.list_mut(Collection::Todos).extend([
+            json!({"id": 1, "title": "Accept RFC", "since": "2026-12-09T00:00:00+00:00", "category": "accept"}),
+            json!({"id": 2, "title": "Tidy", "since": "2026-12-09T00:00:00+00:00", "domain": "web"}),
+            json!({"id": 3, "title": "Merge o/r#7", "since": "2026-12-09T00:00:00+00:00", "domain": "web",
+                "merge": {"url": "https://github.com/o/r/pull/7", "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}),
+        ]);
+        st.list_mut(Collection::Decisions).push(
+            json!({"id": 5, "title": "Name it", "since": "2026-12-09T00:00:00+00:00"}),
+        );
+        Ok(())
+    })
+    .unwrap();
+    let o = root.podio(&["waiting"]);
+    assert!(
+        stdout(&o).starts_with(
+            "**4 things need you:** 1 one click, 1 decision, 2 tasks (the status page: all under \"For you\")\n"
+        ),
+        "{}",
+        stdout(&o)
+    );
+    let v: Value =
+        serde_json::from_str(&stdout(&root.podio(&["waiting", "--line", "--json"]))).unwrap();
+    assert_eq!(
+        (
+            v["count"].as_i64(),
+            v["on_page"].as_i64(),
+            v["with_domains"].as_i64()
+        ),
+        (Some(4), Some(4), Some(0))
     );
 }
 

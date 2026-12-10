@@ -179,7 +179,7 @@ fn pr_parts(url: &str) -> Option<(String, String, i32)> {
     Some((m[1].to_string(), m[2].to_string(), m[3].parse().ok()?))
 }
 
-fn pr_subject(url: &str) -> String {
+pub(crate) fn pr_subject(url: &str) -> String {
     pr_parts(url).map_or_else(
         || format!("pr:{url}"),
         |(o, r, n)| format!("pr:{o}/{r}#{n}"),

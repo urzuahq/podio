@@ -1,10 +1,12 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use podio_state::{Collection, State};
 use serde_json::{json, Value};
 
 use super::out::{display, out, truthy};
 use super::{read_only, Result};
+use crate::records::clock;
+use crate::records::page::{self, Github};
 use crate::scope::Ctx;
 
 #[derive(clap::Args)]
@@ -100,7 +102,85 @@ fn open_decisions(st: &State) -> Vec<&Value> {
     ds
 }
 
-fn waiting_text(st: &State, url: Option<&str>) -> String {
+/// How the open todos and decisions divide between the page's "For you" cards and the domains' lists.
+struct Split {
+    cards: usize,
+    listed: Vec<(String, usize)>,
+}
+
+impl Split {
+    fn listed_total(&self) -> usize {
+        self.listed.iter().map(|(_, n)| n).sum()
+    }
+
+    fn domains(&self) -> String {
+        self.listed
+            .iter()
+            .map(|(d, n)| format!("{d} {n}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+/// The store-only page: it can't see a gate verdict, so a PR's Merge card is counted with its domain.
+fn split(store: &podio_state::Store, st: &State) -> Result<Split> {
+    let doc = page::build(store, clock::now_secs(), Github::Off).map_err(|e| e.to_string())?;
+    let on_page: BTreeSet<&str> = doc
+        .get("cards")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|c| c.get("subject").and_then(Value::as_str))
+        .collect();
+    let items = open_decisions(st)
+        .into_iter()
+        .map(|d| ("decision", d))
+        .chain(
+            st.list(Collection::Todos)
+                .iter()
+                .filter(|t| for_user(t))
+                .map(|t| ("todo", t)),
+        );
+    let mut cards = 0;
+    let mut by: BTreeMap<String, usize> = BTreeMap::new();
+    for (kind, item) in items {
+        let subject = match item
+            .get("merge")
+            .and_then(|m| m.get("url"))
+            .and_then(Value::as_str)
+        {
+            Some(url) if kind == "todo" => page::pr_subject(url),
+            _ => format!("{kind}:{}", display(item.get("id"))),
+        };
+        if on_page.contains(subject.as_str()) {
+            cards += 1;
+            continue;
+        }
+        let domain = ["domain", "owner"]
+            .iter()
+            .filter_map(|k| item.get(k).and_then(Value::as_str))
+            .find(|d| !d.is_empty())
+            .unwrap_or("no domain");
+        *by.entry(domain.to_string()).or_default() += 1;
+    }
+    let mut listed: Vec<(String, usize)> = by.into_iter().collect();
+    listed.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    Ok(Split { cards, listed })
+}
+
+fn where_text(split: &Split) -> String {
+    let listed = split.listed_total();
+    if listed == 0 {
+        return "all under \"For you\"".into();
+    }
+    format!(
+        "{} under \"For you\", {listed} listed under their domains: {}",
+        split.cards,
+        split.domains()
+    )
+}
+
+fn waiting_text(st: &State, split: &Split, url: Option<&str>) -> String {
     let decisions = open_decisions(st);
     let todos: Vec<&Value> = st
         .list(Collection::Todos)
@@ -133,10 +213,11 @@ fn waiting_text(st: &State, url: Option<&str>) -> String {
     .collect();
     let total = decisions.len() + todos.len();
     let mut lines = vec![format!(
-        "**{total} thing{} need{} you:** {} ({page}, under \"For you\")",
+        "**{total} thing{} need{} you:** {} ({page}: {})",
         if total == 1 { "" } else { "s" },
         if total == 1 { "s" } else { "" },
-        parts.join(", ")
+        parts.join(", "),
+        where_text(split)
     )];
     for d in decisions {
         let replies: Vec<String> = d
@@ -202,7 +283,11 @@ pub(super) fn run(ctx: &Ctx, a: Args) -> Result<()> {
         let items: Vec<String> = gaps.iter().map(|g| format!("- {g}")).collect();
         format!("\n\n**Open PRs with no Merge card:**\n{}", items.join("\n"))
     };
-    println!("{}{tail}", waiting_text(&st, status_url(ctx).as_deref()));
+    let split = split(&store, &st)?;
+    println!(
+        "{}{tail}",
+        waiting_text(&st, &split, status_url(ctx).as_deref())
+    );
     Ok(())
 }
 
@@ -214,6 +299,7 @@ fn line(store: &podio_state::Store, st: &State, as_json: bool) -> Result<()> {
         .collect();
     let decisions = open_decisions(st);
     let count = decisions.len() + todos.len();
+    let split = split(store, st)?;
     let urgent: Vec<&Value> = decisions
         .iter()
         .copied()
@@ -232,6 +318,8 @@ fn line(store: &podio_state::Store, st: &State, as_json: bool) -> Result<()> {
             .collect();
         out(&json!({
             "count": count,
+            "on_page": split.cards,
+            "with_domains": split.listed_total(),
             "urgent": shown,
             "version": version,
             "at": podio_state::now(),
@@ -241,7 +329,15 @@ fn line(store: &podio_state::Store, st: &State, as_json: bool) -> Result<()> {
     let mut text = if count == 0 {
         "nothing needs you".to_string()
     } else {
-        format!("{count} need{} you", if count == 1 { "s" } else { "" })
+        let mut t = format!("{count} need{} you", if count == 1 { "s" } else { "" });
+        if split.listed_total() > 0 {
+            t.push_str(&format!(
+                ", {} on For you and {} under their domains",
+                split.cards,
+                split.listed_total()
+            ));
+        }
+        t
     };
     if !urgent.is_empty() {
         let titles: Vec<String> = urgent
