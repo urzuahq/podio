@@ -10,6 +10,7 @@ Status: draft. RFC-5 §2 and §3. The data the status page renders (MILE-4): `po
      - **CI must upload garita's JSON report** as a workflow-run artifact named `page.gate_artifact` (default `garita-report`) from the run that produces the gate check. The check run's output is empty in CI today and the report is otherwise only in the job log.
      - The report is read, in order, from: that artifact (one JSON file, or the newest `*.json` in it), downloaded only when the gate check isn't green, with one `gh run download` per such PR; then the check run's output `text`, else `summary` (the whole text, or its outermost `{...}`).
      - Without a report, the PR stays a domain item whose `gate.status` is `green` (the check passed), `pending` (no conclusion yet) or `unreadable` (any other conclusion), with the check's `url`.
+  2b. **A PR with an open merge todo is always a card**, kind `gate`, even when its gate doesn't ask for a person: it is the person's todo, so a missing verdict shows it rather than hiding it. Its `reason` says why: the gate needs a person (rule 2); `gate verdict unavailable on <head> (<status>): <why>` when the gate check is missing, pending or unreadable, or GitHub wasn't read, with `review` and `approve`; `<check> is green on <head>; the owning domain merges it`, or approved and waiting for green, with `review` only.
   3. **A domain item without progress for longer than `page.stale_after`** (default `24h`). Progress is the latest event about the item in the log at or before `at`, else when it was added; a PR whose head differs from the stored `head` counts as progress at that commit's `committedDate`. The card names the domain and offers no action. Todos and decisions are already cards, so only a PR becomes stale.
   4. **A policy decision** (one with a `policy` object, which `podio config` makes when a value loosens a policy). Only the page can confirm it, so it is always a card, with category `policy`.
 - **Every other PR is a domain item**, listed under its owning domain. A PR's owner is its `domain`, routed by `domains.<domain>.prs` (`self`, the default, or another domain's name). A todo or decision card names its `domain`, else its `owner`, else no domain (`null`).
@@ -36,7 +37,7 @@ A todo or decision's category, first that applies:
 3. an `apply` object (an Apply card): `workflows` when a file is under `.github/workflows/`, else `rulesets` (Apply patches the repo's protected policy paths);
 4. its `title`, `what` and `why`, matched in the table's order: rulesets or branch protection or required checks; a workflow; a secret, release or publish config, a signing or deploy key; Status to Accepted.
 
-An open todo with a `merge` object is not a todo item: its PR is the subject, through rule 2 or as a domain item.
+An open todo with a `merge` object is not a todo item: its PR is the subject, as a card through rule 2 or 2b.
 
 ## Output
 

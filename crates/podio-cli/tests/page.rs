@@ -512,3 +512,86 @@ fn without_an_artifact_the_check_run_output_is_read() {
     let page = e.cards(&[]);
     assert_eq!(page["cards"][0]["kind"], "gate", "{page}");
 }
+
+#[test]
+fn every_open_todo_and_decision_is_a_card_for_the_person() {
+    let e = Env::new();
+    let merge = |n: u64, head: &str| {
+        json!({"id": 100 + n, "title": format!("Merge o/r#{n}"), "since": "2026-12-10T00:00:00+00:00",
+            "domain": "api", "merge": {"url": format!("https://github.com/o/r/pull/{n}"), "head": head}})
+    };
+    e.edit(|st| {
+        st.list_mut(Collection::Todos).extend([
+            json!({"id": 1, "title": "Move the keystore", "since": "2026-12-10T00:00:00+00:00"}),
+            json!({"id": 2, "title": "Turn on branch protection", "since": "2026-12-10T00:00:00+00:00", "category": "rulesets"}),
+            json!({"id": 3, "title": "Done already", "since": "2026-12-10T00:00:00+00:00", "done_at": "2026-12-10T01:00:00+00:00"}),
+            merge(7, HEAD_A),
+            merge(8, HEAD_A),
+            merge(9, HEAD_B),
+        ]);
+        st.list_mut(Collection::Decisions).extend([
+            json!({"id": 20, "title": "Prepaid cards?", "since": "2026-12-10T00:00:00+00:00", "page": true}),
+            json!({"id": 21, "title": "Name it", "since": "2026-12-10T00:00:00+00:00", "domain": "api"}),
+            json!({"id": 22, "title": "Answered", "since": "2026-12-10T00:00:00+00:00", "answer": "yes",
+                "answered_at": "2026-12-10T01:00:00+00:00"}),
+        ]);
+    });
+    let missing = live(HEAD_A, None);
+    let green = check(HEAD_A, "SUCCESS", "");
+    let person = gated(&e, HEAD_B, &risk(true, None));
+    e.graphql(&[missing, green, person]);
+    let expected = [
+        "todo:1",
+        "todo:2",
+        "pr:o/r#7",
+        "pr:o/r#8",
+        "pr:o/r#9",
+        "decision:20",
+        "decision:21",
+    ];
+    for extra in [&[][..], &["--no-github"][..]] {
+        let page = e.cards(extra);
+        let mut got: Vec<&str> = page["cards"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["subject"].as_str().unwrap())
+            .collect();
+        got.sort_unstable();
+        let mut want = expected.to_vec();
+        want.sort_unstable();
+        assert_eq!(
+            got, want,
+            "the store's open items are the person's cards: {page}"
+        );
+        assert_eq!(page["domain_items"], json!([]), "{page}");
+    }
+    let page = e.cards(&[]);
+    let card = |s: &str| {
+        page["cards"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["subject"] == s)
+            .unwrap()
+            .clone()
+    };
+    let m = card("pr:o/r#7");
+    assert!(
+        m["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("gate verdict unavailable"),
+        "{m}"
+    );
+    assert_eq!(m["actions"], json!(["review", "approve"]), "{m}");
+    assert_eq!(m["kind"], "gate", "{m}");
+    assert_eq!(m["head"], HEAD_A, "{m}");
+    let g = card("pr:o/r#8");
+    assert!(g["reason"].as_str().unwrap().contains("is green"), "{g}");
+    let p = card("pr:o/r#9");
+    assert!(
+        p["reason"].as_str().unwrap().contains("needs a person"),
+        "{p}"
+    );
+}

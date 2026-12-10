@@ -548,6 +548,38 @@ fn pr_rows(st: &State) -> Vec<Pr<'_>> {
     rows
 }
 
+/// Why an open merge todo's PR is on For you when its gate doesn't itself ask for a person.
+fn merge_todo_reason(gate: Option<&Value>, check: &str, short: &str) -> (String, Value) {
+    let Some(g) = gate else {
+        return (
+            format!("gate verdict unavailable on {short}: GitHub wasn't read"),
+            json!(["review", "approve"]),
+        );
+    };
+    match g["status"].as_str() {
+        _ if g["conclusion"] == "SUCCESS" => (
+            format!("{check} is green on {short}; the owning domain merges it"),
+            json!(["review"]),
+        ),
+        Some("ok") if g["given"] == true => (
+            format!("approved on {short}; the owning domain merges once {check} is green"),
+            json!(["review"]),
+        ),
+        Some("ok") => (
+            format!("{check} hasn't passed on {short}, and its report says no person is needed"),
+            json!(["review", "approve"]),
+        ),
+        status => (
+            format!(
+                "gate verdict unavailable on {short} ({}): {}",
+                status.unwrap_or("unknown"),
+                text(g, "reason").unwrap_or("the gate's report couldn't be read")
+            ),
+            json!(["review", "approve"]),
+        ),
+    }
+}
+
 fn pr_item(scan: &mut Scan<'_>, row: &Pr<'_>, live: Option<&Value>, github_ok: bool) {
     let doc = row.doc;
     let field = |k: &str| doc.and_then(|d| d.get(k)).filter(|v| !v.is_null());
@@ -606,8 +638,9 @@ fn pr_item(scan: &mut Scan<'_>, row: &Pr<'_>, live: Option<&Value>, github_ok: b
             && g["needs_person"] == true
             && g["given"] == false
     });
-    if needs {
-        let g = gate.unwrap_or(Value::Null);
+    let short = head.as_deref().map_or("", |h| &h[..h.len().min(7)]);
+    let shown = if needs {
+        let g = gate.clone().unwrap_or(Value::Null);
         let paths: Vec<String> = g["requires"]
             .as_array()
             .into_iter()
@@ -619,7 +652,27 @@ fn pr_item(scan: &mut Scan<'_>, row: &Pr<'_>, live: Option<&Value>, github_ok: b
         } else {
             paths.join(", ")
         };
-        let short = head.as_deref().map_or("", |h| &h[..h.len().min(7)]);
+        Some((
+            format!(
+                "{} on {short} needs a person (approved {} of {}): {named}",
+                scan.cfg.gate_check,
+                g["approved"].as_u64().unwrap_or(0),
+                g["approvals"].as_u64().unwrap_or(1).max(1),
+            ),
+            json!(["review", "approve"]),
+        ))
+    } else if row.todo.is_some() {
+        // An open merge todo is the person's: a missing verdict shows the card, never hides it.
+        Some(merge_todo_reason(
+            gate.as_ref(),
+            &scan.cfg.gate_check,
+            short,
+        ))
+    } else {
+        None
+    };
+    if let Some((reason, actions)) = shown {
+        let g = gate.unwrap_or(Value::Null);
         let mut card = Map::new();
         card.insert("id".into(), json!(identity(&subject, head.as_deref())));
         card.insert("subject".into(), json!(subject));
@@ -634,19 +687,11 @@ fn pr_item(scan: &mut Scan<'_>, row: &Pr<'_>, live: Option<&Value>, github_ok: b
         }
         card.insert("domain".into(), json!(owner));
         card.insert("since".into(), json!(since.map(clock::iso)));
-        card.insert(
-            "reason".into(),
-            json!(format!(
-                "{} on {short} needs a person (approved {} of {}): {named}",
-                scan.cfg.gate_check,
-                g["approved"].as_u64().unwrap_or(0),
-                g["approvals"].as_u64().unwrap_or(1).max(1),
-            )),
-        );
+        card.insert("reason".into(), json!(reason));
         card.insert("requires".into(), g["requires"].clone());
         card.insert("setting".into(), g["setting"].clone());
         card.insert("gate".into(), g);
-        card.insert("actions".into(), json!(["review", "approve"]));
+        card.insert("actions".into(), actions);
         scan.cards.push(Value::Object(card));
         return;
     }
