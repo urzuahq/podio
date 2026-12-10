@@ -7,8 +7,10 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde_json::Value;
 
+use super::status;
 use crate::records::clock;
 use crate::records::common::py_str;
+use crate::records::tz::Zone;
 
 pub(super) const CSS: &str = include_str!("page.css");
 pub(super) const JS: &str = include_str!("page.js");
@@ -50,7 +52,7 @@ fn when(v: &Value, k: &str) -> String {
     if t.is_empty() {
         String::new()
     } else {
-        format!("<time datetime=\"{0}\">{0}</time>", esc(t))
+        status::rel(t, false)
     }
 }
 
@@ -93,21 +95,6 @@ fn link_label(url: &str, label: &str) -> String {
         return m[1].to_string();
     }
     url.to_string()
-}
-
-/// How long a card has waited, as "3 h", "12 min" or "2 days".
-fn waited(secs: i64) -> String {
-    let m = (secs.max(0) + 30) / 60;
-    let hr = (m + 30) / 60;
-    if m < 1 {
-        "<1 min".into()
-    } else if m < 60 {
-        format!("{m} min")
-    } else if hr < 48 {
-        format!("{hr} h")
-    } else {
-        format!("{} days", (hr + 12) / 24)
-    }
 }
 
 /// Minutes a card should take, for "Quickest first": a decision 1, one click 0, a size read as a
@@ -657,14 +644,15 @@ fn notes_html(card: &Value, now: i64) -> String {
         .into_iter()
         .flatten()
     {
-        let ago = clock::parse(s(n, "when"))
+        let when = s(n, "when");
+        let ago = clock::parse(when)
             .filter(|t| *t <= now)
-            .map(|t| format!(" {} ago", waited(now - t)))
+            .map(|_| format!(" {}", status::rel(when, false)))
             .unwrap_or_default();
         let _ = write!(
             h,
             "<div class=\"note muted\">Note{}: {}</div>",
-            esc(&ago),
+            ago,
             esc(s(n, "text"))
         );
     }
@@ -710,11 +698,10 @@ fn card_html(card: &Value, now: i64) -> String {
         if !due.is_empty() {
             meta.push(format!("Due {}", esc(due)));
         }
-        if let Some(t) = since {
+        if since.is_some() {
             meta.push(format!(
-                "<time class=\"waiting\" datetime=\"{}\">waiting {}</time>",
-                esc(s(card, "since")),
-                waited(now - t)
+                "waiting {}",
+                status::rel(s(card, "since"), true)
             ));
         }
     } else {
@@ -817,8 +804,38 @@ fn item_html(i: &Value) -> String {
     format!("<li><span class=\"kind\">{}</span>{t}{gate} <span class=\"muted\">last progress {}</span></li>", esc(s(i, "kind")), when(i, "last_progress"))
 }
 
-/// The whole page for one build of the cards document.
+/// The whole page for one build of the cards document, without the status document's sections.
+#[cfg(test)]
 pub(super) fn page(scope: &str, doc: &Value, version: &str) -> String {
+    page_in(scope, doc, &Value::Null, None, version)
+}
+
+/// The whole page: the cards document, then the status document's context sections.
+pub(super) fn page_in(
+    scope: &str,
+    doc: &Value,
+    status: &Value,
+    headline: Option<&str>,
+    version: &str,
+) -> String {
+    let zone = Zone::named(status.get("timezone").and_then(Value::as_str));
+    status::with_clock(zone, crate::records::clock::now_secs(), || {
+        page_at(scope, doc, status, headline, version)
+    })
+}
+
+fn page_at(
+    scope: &str,
+    doc: &Value,
+    status: &Value,
+    headline: Option<&str>,
+    version: &str,
+) -> String {
+    let scope = status
+        .get("scope")
+        .and_then(Value::as_str)
+        .filter(|t| !t.is_empty())
+        .unwrap_or(scope);
     let mut cards: Vec<&Value> = doc
         .get("cards")
         .and_then(Value::as_array)
@@ -849,7 +866,9 @@ pub(super) fn page(scope: &str, doc: &Value, version: &str) -> String {
         esc(scope),
         esc(version)
     );
-    let headline = if cards.is_empty() {
+    let headline = if let Some(h) = headline {
+        h.to_string()
+    } else if cards.is_empty() {
         "Nothing needs you.".to_string()
     } else {
         format!(
@@ -872,11 +891,17 @@ pub(super) fn page(scope: &str, doc: &Value, version: &str) -> String {
     };
     let _ = write!(
         h,
-        "<header><div class=\"scope\">{}</div><h1 class=\"headline\">{}</h1><div class=\"meta\"><span>built {}</span>{}<span id=\"live\" class=\"stale\" hidden>reconnecting…</span><span id=\"stale\" class=\"stale\" hidden>updated; <button type=\"button\" id=\"reload\">reload</button></span><button type=\"button\" id=\"theme\" class=\"theme\">Theme</button></div><div id=\"auth\" class=\"auth\"></div></header>",
+        "<header><div class=\"scope\">{}</div><h1 class=\"headline\">{}</h1><div class=\"meta\">{}{}<span id=\"live\" class=\"stale\" hidden>reconnecting…</span><span id=\"stale\" class=\"stale\" hidden>updated; <button type=\"button\" id=\"reload\">reload</button></span><button type=\"button\" id=\"theme\" class=\"theme\">Theme</button></div>{}<div id=\"auth\" class=\"auth\"></div></header>",
         esc(scope),
         esc(&headline),
-        when(doc, "at"),
-        gh_note
+        status::updated(
+            status
+                .get("updated")
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| s(doc, "at"))
+        ),
+        gh_note,
+        status::policy(status)
     );
     if let Some(errs) = doc
         .get("config_errors")
@@ -928,6 +953,7 @@ pub(super) fn page(scope: &str, doc: &Value, version: &str) -> String {
         h.push_str(&merged_html(m));
     }
     h.push_str("</ul></details></section>");
+    h.push_str(&status::before_domains(status));
     if !domains.is_empty() {
         h.push_str("<section><details class=\"fold\" data-key=\"sec:domains\" open><summary><h2>With the domains</h2></summary>");
         for d in &domains {
@@ -949,6 +975,7 @@ pub(super) fn page(scope: &str, doc: &Value, version: &str) -> String {
         }
         h.push_str("</details></section>");
     }
+    h.push_str(&status::after_domains(status));
     h.push_str("</main></body></html>");
     h
 }
@@ -1061,16 +1088,6 @@ mod tests {
         );
         assert_eq!(link_label("https://x.test/p", ""), "https://x.test/p");
         assert_eq!(link_label("https://github.com/o/r/pull/9", "Mine"), "Mine");
-        assert_eq!(
-            [
-                waited(10),
-                waited(300),
-                waited(3 * 3600),
-                waited(47 * 3600),
-                waited(72 * 3600)
-            ],
-            ["<1 min", "5 min", "3 h", "47 h", "3 days"]
-        );
         let m = |c: Value| minutes(&c);
         assert_eq!(m(json!({"kind": "decision", "size": "2 h"})), 1);
         assert_eq!(m(json!({"kind": "todo", "actions": ["accept"]})), 0);

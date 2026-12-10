@@ -161,6 +161,11 @@ fn lock(dir: &std::path::Path) -> Res<BuildLock> {
     Ok(BuildLock(f))
 }
 
+/// The status document from state alone: no GitHub, no machine probes, no GitHub read errors.
+pub(crate) fn page_status(st: &State, scope: &str, now: i64) -> Res<Value> {
+    derived::build_status(st, scope, Vec::new(), &[], false, limits(st), now)
+}
+
 /// Builds and writes the page; the summary it prints, or the document with `--print`.
 fn build(ctx: &Ctx, a: &BuildArgs) -> Res<Value> {
     let scope = ctx.scope().map_err(|e| invalid(&e))?.to_string();

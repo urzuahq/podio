@@ -421,10 +421,7 @@ pub(super) fn accept(app: &App, login: &str, body: &Value, su: &StepUp) -> Outco
             ),
         );
     };
-    let day = clock::iso_local(clock::now_secs())
-        .chars()
-        .take(10)
-        .collect::<String>();
+    let day = crate::records::tz::Zone::of(&st).day(clock::now_secs());
     let result = accept::run(acc, &req.head, &decider, &day, id);
     let config = app.forget_accept_check(id);
     app.note_try(

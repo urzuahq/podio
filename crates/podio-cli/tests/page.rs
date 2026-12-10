@@ -351,6 +351,29 @@ fn a_merged_reset_replaces_the_window() {
 }
 
 #[test]
+fn a_merged_reset_counts_in_the_scopes_timezone() {
+    let e = Env::new();
+    e.pr(
+        PR,
+        &json!({"state": "merged", "merged_at": "2026-12-10T07:00:00+00:00"}),
+    );
+    e.pr(
+        "https://github.com/o/r/pull/8",
+        &json!({"state": "merged", "merged_at": "2026-12-10T05:00:00+00:00"}),
+    );
+    e.ok("central", &["config", "set", "page.merged_reset", "06:00"]);
+    let at = ["--at", "2026-12-10T08:00:00Z"];
+    assert_eq!(e.cards(&at)["merged"].as_array().unwrap().len(), 1);
+    e.ok(
+        "central",
+        &["config", "set", "timezone", "Pacific/Auckland"],
+    );
+    let page = e.cards(&at);
+    assert_eq!(page["merged"].as_array().unwrap().len(), 2, "{page}");
+    assert_eq!(page["merged_since"], "2026-12-09T17:00:00+00:00", "{page}");
+}
+
+#[test]
 fn a_new_head_re_pins_the_card() {
     let e = Env::new();
     e.pr(PR, &json!({"head": HEAD_A}));

@@ -96,6 +96,7 @@ struct Config {
     stale_after: i64,
     merged_window: i64,
     merged_reset: Option<(i64, i64)>,
+    zone: super::tz::Zone,
     gate_check: String,
     gate_artifact: String,
     routes: HashMap<String, String>,
@@ -155,6 +156,7 @@ fn config(st: &State) -> Config {
         stale_after,
         merged_window,
         merged_reset,
+        zone: super::tz::Zone::of(st),
         gate_check,
         gate_artifact,
         routes,
@@ -789,7 +791,7 @@ fn record_item(scan: &mut Scan<'_>, doc: &Value, kind: &str) {
 
 fn merged_from(cfg: &Config, now: i64) -> i64 {
     match cfg.merged_reset {
-        Some((h, m)) => clock::last_local(h, m, now),
+        Some((h, m)) => cfg.zone.last_at(h, m, now),
         None => now - cfg.merged_window,
     }
 }

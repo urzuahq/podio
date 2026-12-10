@@ -110,9 +110,18 @@
       if (!t.dataset.rel && t.textContent !== iso) continue;
       const d = new Date(iso);
       if (isNaN(d)) continue;
-      t.dataset.rel = "1";
-      t.textContent = rel(d);
-      t.title = d.toLocaleString();
+      if (!t.dataset.rel) {
+        t.dataset.rel = "ago";
+        t.title = d.toLocaleString();
+      }
+      const a = rel(d);
+      t.textContent = t.dataset.rel === "waiting" ? a.replace(/ ago$/, "") : a;
+    }
+    const now = Date.now();
+    for (const u of root.querySelectorAll("[data-stale-min]")) {
+      const t = $("time", u);
+      const at = t ? Date.parse(t.getAttribute("datetime")) : NaN;
+      if (!isNaN(at)) u.classList.toggle("stale", (now - at) / 60000 > Number(u.dataset.staleMin));
     }
   }
   const timeEl = (iso) => el("time", { datetime: iso }, iso);
@@ -449,14 +458,6 @@
       sortCards(sel.value);
     });
   }
-  function waiting() {
-    for (const t of document.querySelectorAll("time.waiting")) {
-      const m = Math.round((Date.now() - Date.parse(t.getAttribute("datetime"))) / 60000);
-      if (isNaN(m)) continue;
-      const hr = Math.round(m / 60);
-      t.textContent = "waiting " + (m < 1 ? "<1 min" : m < 60 ? m + " min" : hr < 48 ? hr + " h" : Math.round(hr / 24) + " days");
-    }
-  }
   function typing() {
     return [...document.querySelectorAll("main textarea, main input")].some((x) => x.value);
   }
@@ -524,9 +525,7 @@
     renderNotices();
     setupSort();
     tick();
-    waiting();
-    setInterval(waiting, 60000);
-    setInterval(tick, 60000);
+    setInterval(tick, 30000);
     const rb = $("#reload");
     if (rb) rb.onclick = reload;
     whoami().then(() => { restoreScroll(); session.del(SCROLL_KEY); });
