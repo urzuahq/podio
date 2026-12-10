@@ -38,7 +38,7 @@ fn digits(s: &[u8]) -> Option<u32> {
     })
 }
 
-pub fn is_date(s: &str) -> bool {
+pub(crate) fn is_date(s: &str) -> bool {
     let b = s.as_bytes();
     if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
         return false;
@@ -58,7 +58,7 @@ pub fn is_date(s: &str) -> bool {
     (1..=days).contains(&d)
 }
 
-pub fn is_date_time(s: &str) -> bool {
+pub(crate) fn is_date_time(s: &str) -> bool {
     let b = s.as_bytes();
     if b.len() < 20 || !s.is_ascii() || !is_date(&s[..10]) || !matches!(b[10], b'T' | b't') {
         return false;

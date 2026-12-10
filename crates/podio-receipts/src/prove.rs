@@ -115,7 +115,7 @@ where
 {
     thread::spawn(move || {
         let mut all = Vec::new();
-        let mut buf = [0u8; 65536];
+        let mut buf = vec![0u8; 65536];
         loop {
             match src.read(&mut buf) {
                 Ok(0) => break,

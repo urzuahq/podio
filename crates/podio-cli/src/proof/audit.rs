@@ -21,7 +21,7 @@ const STRATEGIES: [&str; 5] = ["trust", "sample", "adaptive", "by-class", "full"
 const SETUP_FAILED: u8 = 2;
 
 #[derive(clap::Args)]
-pub struct Args {
+pub(crate) struct Args {
     id: String,
     #[arg(long)]
     pr: Option<String>,
@@ -40,7 +40,7 @@ pub struct Args {
 
 /// A repo's `audit` section with every default filled in. Each number is a key there.
 #[derive(Debug, Clone, PartialEq)]
-pub struct AuditConfig {
+pub(super) struct AuditConfig {
     pub strategy: String,
     /// `sample`: audit 1 in this many receipts.
     pub sample: u64,
@@ -103,7 +103,7 @@ fn whole(v: &Value) -> Option<u64> {
 }
 
 /// The audit section of `repo`'s config text, and a warning when it falls back.
-pub fn parse_config(repo: &str, text: Option<&str>) -> (AuditConfig, Option<String>) {
+pub(super) fn parse_config(repo: &str, text: Option<&str>) -> (AuditConfig, Option<String>) {
     let default = AuditConfig::default();
     let Some(text) = text else {
         return (default, None);
@@ -216,14 +216,14 @@ fn audit_config(repo: &str) -> R<(AuditConfig, Option<String>)> {
 
 /// Whether to audit, the strategy that decided it, and why.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Level {
+pub(super) struct Level {
     pub due: bool,
     pub strategy: String,
     pub why: String,
 }
 
 /// What an audit decision is made from.
-pub struct Subject<'a> {
+pub(super) struct Subject<'a> {
     pub receipt: &'a str,
     pub class: Option<&'a str>,
     pub outside: bool,
@@ -232,10 +232,10 @@ pub struct Subject<'a> {
 
 /// The one place the audit decision is made: from the repo's config and, for `adaptive`, the
 /// agent's clean audits in a row (asked for only then).
-pub fn audit_level(
+pub(super) fn audit_level(
     cfg: &AuditConfig,
     warn: Option<&str>,
-    s: &Subject,
+    s: &Subject<'_>,
     clean_runs: impl FnOnce() -> R<u64>,
 ) -> R<Level> {
     let mut strategy = cfg.strategy.clone();
@@ -299,7 +299,7 @@ pub fn audit_level(
 /// One agent's audits: clean ones in a row since its last mismatch, and that mismatch. Voided
 /// audits don't count.
 #[derive(Debug, Default)]
-pub struct History {
+pub(super) struct History {
     pub audits: u64,
     pub clean_in_a_row: u64,
     pub last_mismatch: Option<Value>,
@@ -319,12 +319,11 @@ fn histories(store: &Store) -> R<Vec<(String, History)>> {
         let Some(agent) = e.get("agent").and_then(Value::as_str) else {
             continue;
         };
-        let i = match out.iter().position(|(a, _)| a == agent) {
-            Some(i) => i,
-            None => {
-                out.push((agent.to_string(), History::default()));
-                out.len() - 1
-            }
+        let i = if let Some(i) = out.iter().position(|(a, _)| a == agent) {
+            i
+        } else {
+            out.push((agent.to_string(), History::default()));
+            out.len() - 1
         };
         let h = &mut out[i].1;
         h.audits += 1;
@@ -338,7 +337,7 @@ fn histories(store: &Store) -> R<Vec<(String, History)>> {
     Ok(out)
 }
 
-pub fn agent_history(store: &Store, agent: &str) -> R<History> {
+pub(super) fn agent_history(store: &Store, agent: &str) -> R<History> {
     Ok(histories(store)?
         .into_iter()
         .find(|(a, _)| a == agent)
@@ -350,7 +349,7 @@ fn history_json(agent: &str, h: &History) -> Value {
     json!({"agent": agent, "clean_in_a_row": h.clean_in_a_row, "audits": h.audits, "last_mismatch": h.last_mismatch})
 }
 
-pub fn history(ctx: &Ctx, agent: Option<&str>) -> R<u8> {
+pub(super) fn history(ctx: &Ctx, agent: Option<&str>) -> R<u8> {
     scope_of(ctx)?;
     actor(ctx, false)?;
     let store = open(ctx)?;
@@ -374,7 +373,7 @@ fn agent_of(rec: &Value) -> String {
 }
 
 /// The audit decision for one receipt record, with the repo's config it was made under.
-pub fn audit_due(
+pub(super) fn audit_due(
     store: &Store,
     rec: &Value,
     class: Option<&str>,
@@ -415,7 +414,7 @@ fn setup_command(wt: &Path, configured: Option<&str>) -> Option<String> {
     LOCKFILE_SETUP
         .iter()
         .find(|(lock, _)| wt.join(lock).is_file())
-        .map(|(_, cmd)| cmd.to_string())
+        .map(|(_, cmd)| (*cmd).to_string())
 }
 
 fn secs(n: u64) -> Duration {
@@ -559,7 +558,7 @@ fn temp_dir() -> R<PathBuf> {
         let p = base.join(format!("orch-audit-{}-{nanos:x}-{n}", std::process::id()));
         match std::fs::create_dir(&p) {
             Ok(()) => return Ok(p),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => return die(format!("audit: can't make a temporary folder: {e}")),
         }
     }
@@ -583,7 +582,7 @@ fn insert(mut v: Value, key: &str, value: Value) -> Value {
     v
 }
 
-fn run_audit(a: &Audit) -> R<Value> {
+fn run_audit(a: &Audit<'_>) -> R<Value> {
     let r = &a.rec["receipt"];
     let rid = r["id"].as_str().unwrap_or_default();
     let agent = agent_of(a.rec);
@@ -664,7 +663,7 @@ fn run_audit(a: &Audit) -> R<Value> {
     })
 }
 
-pub fn run(ctx: &Ctx, a: Args) -> R<u8> {
+pub(super) fn run(ctx: &Ctx, a: Args) -> R<u8> {
     let scope = scope_of(ctx)?;
     let actor = actor(ctx, false)?;
     let store = open(ctx)?;
@@ -689,8 +688,7 @@ pub fn run(ctx: &Ctx, a: Args) -> R<u8> {
     }
     let problems = rec["receipt"]
         .as_object()
-        .map(receipt_problems)
-        .unwrap_or_else(|| vec!["not an object".into()]);
+        .map_or_else(|| vec!["not an object".into()], receipt_problems);
     if !problems.is_empty() && a.void.is_none() {
         return die(format!(
             "this receipt is malformed, so it isn't re-run: {}",

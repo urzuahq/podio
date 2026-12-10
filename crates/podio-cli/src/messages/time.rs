@@ -1,6 +1,6 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub fn now() -> f64 {
+pub(super) fn now() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0.0, |d| d.as_secs_f64())
@@ -35,7 +35,7 @@ fn num(s: &str) -> Option<i64> {
 }
 
 /// An ISO 8601 time with an offset (or `Z`), as seconds since the epoch.
-pub fn parse(s: &str) -> Option<f64> {
+pub(super) fn parse(s: &str) -> Option<f64> {
     let s = s.trim();
     let date = s.get(0..10)?;
     let (y, m, d) = (num(&date[0..4])?, num(&date[5..7])?, num(&date[8..10])?);
@@ -78,20 +78,19 @@ pub fn parse(s: &str) -> Option<f64> {
 
 /// The machine's UTC offset in seconds at `epoch`.
 fn local_offset(epoch: i64) -> i64 {
+    let t: libc::time_t = epoch as libc::time_t;
+    // SAFETY: an all-zero `tm` is a valid value.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     // SAFETY: localtime_r takes a plain value and a buffer this function owns.
-    unsafe {
-        let t: libc::time_t = epoch as libc::time_t;
-        let mut tm: libc::tm = std::mem::zeroed();
-        if libc::localtime_r(&t, &mut tm).is_null() {
-            return 0;
-        }
-        tm.tm_gmtoff
+    if unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
+        return 0;
     }
+    tm.tm_gmtoff
 }
 
 /// Midnight starting the current budget period in the machine's local time: the month's first
 /// day for a month, else the week's Monday. The offset is today's, as the running engine uses it.
-pub fn period_start(month: bool) -> f64 {
+pub(super) fn period_start(month: bool) -> f64 {
     let now = now() as i64;
     let off = local_offset(now);
     let days = (now + off).div_euclid(86_400);

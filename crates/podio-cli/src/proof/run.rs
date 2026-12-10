@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 /// How long to wait for pipes a finished command's leftovers still hold open.
 const PIPE_GRACE: Duration = Duration::from_secs(2);
 
-pub struct Ran {
+pub(super) struct Ran {
     /// The exit code, or minus the signal; None when it timed out or didn't start.
     pub code: Option<i64>,
     pub timed_out: bool,
@@ -19,12 +19,12 @@ pub struct Ran {
 }
 
 impl Ran {
-    pub fn ok(&self) -> bool {
+    pub(super) fn ok(&self) -> bool {
         self.code == Some(0)
     }
 
     /// The last `max` characters of stderr, else stdout, trimmed.
-    pub fn err_tail(&self, max: usize) -> String {
+    pub(super) fn err_tail(&self, max: usize) -> String {
         if let Some(e) = &self.spawn_error {
             return e.to_string();
         }
@@ -38,14 +38,14 @@ impl Ran {
     }
 
     /// The last `max` characters of stdout then stderr.
-    pub fn output_tail(&self, max: usize) -> String {
+    pub(super) fn output_tail(&self, max: usize) -> String {
         let mut all = self.out.clone();
         all.extend_from_slice(&self.err);
         tail(&String::from_utf8_lossy(&all), max)
     }
 }
 
-pub fn tail(text: &str, max: usize) -> String {
+pub(super) fn tail(text: &str, max: usize) -> String {
     let n = text.chars().count();
     text.chars().skip(n.saturating_sub(max)).collect()
 }
@@ -72,7 +72,7 @@ fn kill_group(pid: u32) {
 }
 
 /// Runs `cmd` with stdin closed for at most `limit`, in its own process group.
-pub fn bounded(mut cmd: Command, limit: Duration) -> Ran {
+pub(super) fn bounded(mut cmd: Command, limit: Duration) -> Ran {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -152,9 +152,10 @@ pub fn bounded(mut cmd: Command, limit: Duration) -> Ran {
 /// PATH for git and its hooks: a user service starts with a bare PATH.
 fn tool_path() -> Option<std::ffi::OsString> {
     let home = PathBuf::from(std::env::var_os("HOME")?);
-    let mut paths: Vec<PathBuf> = std::env::var_os("PATH")
-        .map(|p| std::env::split_paths(&p).collect())
-        .unwrap_or_else(|| vec!["/usr/bin".into(), "/bin".into()]);
+    let mut paths: Vec<PathBuf> = std::env::var_os("PATH").map_or_else(
+        || vec!["/usr/bin".into(), "/bin".into()],
+        |p| std::env::split_paths(&p).collect(),
+    );
     for extra in [home.join(".local/bin"), home.join(".cargo/bin")] {
         if !paths.contains(&extra) {
             paths.push(extra);
@@ -164,7 +165,7 @@ fn tool_path() -> Option<std::ffi::OsString> {
 }
 
 /// `git -C dir args`: whether it succeeded, its trimmed stdout, and the tail of its stderr (or stdout).
-pub fn git(
+pub(crate) fn git(
     dir: &Path,
     args: &[&str],
     env: &[(&str, &str)],

@@ -4,7 +4,7 @@ use super::common::{die, domain_of, log_change, out, text, Res};
 use crate::scope::Ctx;
 
 #[derive(clap::Args)]
-pub struct Learn {
+pub(crate) struct Learn {
     domain: String,
     /// The lesson to add; without it, the domain's lessons are printed.
     text: Option<String>,
@@ -17,7 +17,7 @@ pub struct Learn {
 }
 
 /// Add a line to "what changed".
-pub fn note(text: &str, ctx: &Ctx) -> Res {
+pub(super) fn note(text: &str, ctx: &Ctx) -> Res {
     super::write(ctx, |st, _| {
         log_change(st, text);
         Ok(())
@@ -27,7 +27,7 @@ pub fn note(text: &str, ctx: &Ctx) -> Res {
 }
 
 /// Set the page headline; empty for automatic.
-pub fn headline(text: Option<String>, ctx: &Ctx) -> Res {
+pub(super) fn headline(text: Option<String>, ctx: &Ctx) -> Res {
     let headline = text.filter(|t| !t.is_empty());
     super::write(ctx, |st, _| {
         st.meta.insert(
@@ -49,7 +49,7 @@ fn valid_domain(d: &str) -> bool {
 }
 
 /// A domain's durable know-how: append a lesson, or print them all in full.
-pub fn learn(a: Learn, ctx: &Ctx) -> Res {
+pub(super) fn learn(a: Learn, ctx: &Ctx) -> Res {
     if !valid_domain(&a.domain) {
         return die("domain: lowercase letters, digits and dashes");
     }

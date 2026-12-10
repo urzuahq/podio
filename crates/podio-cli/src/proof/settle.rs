@@ -133,7 +133,7 @@ fn parse(raw: &str) -> R<Value> {
     serde_json::from_str(text).map_err(|e| Fail(format!("settle: not JSON: {e}"), 1))
 }
 
-pub fn run(ctx: &Ctx, file: &str, outside: bool) -> R<u8> {
+pub(super) fn run(ctx: &Ctx, file: &str, outside: bool) -> R<u8> {
     let scope = scope_of(ctx)?;
     let actor = actor(ctx, false)?;
     if std::env::var_os("PODIO_RELAYED").is_some_and(|v| !v.is_empty()) && file != "-" {
@@ -202,7 +202,7 @@ pub fn run(ctx: &Ctx, file: &str, outside: bool) -> R<u8> {
         ),
     };
     let mut payload = Map::new();
-    payload.insert("settlement".into(), s.clone());
+    payload.insert("settlement".into(), s);
     payload.extend(res.clone());
     log_event(
         &store,
@@ -229,7 +229,7 @@ mod tests {
             "outcome": "done", "summary": "s", "pr": {"url": "https://github.com/o/r/pull/1", "head": head},
             "receipts": [id]});
         assert!(settlement_problems(&done).is_empty());
-        let mut bad = done.clone();
+        let mut bad = done;
         bad["left"] = json!(["x"]);
         bad["extra"] = json!(1);
         bad["receipts"] = json!([]);

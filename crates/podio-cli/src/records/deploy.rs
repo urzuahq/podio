@@ -7,7 +7,7 @@ use crate::scope::Ctx;
 const STATES: &str = "('queued', 'waiting', 'deploying', 'done', 'failed', 'rolled-back')";
 
 #[derive(clap::Subcommand)]
-pub enum Verb {
+pub(crate) enum Verb {
     /// Queue a deploy.
     Request {
         #[arg(long)]
@@ -45,7 +45,7 @@ fn opt(v: Option<String>) -> Value {
     v.map_or(Value::Null, Value::from)
 }
 
-pub fn run(verb: Verb, ctx: &Ctx) -> Res {
+pub(super) fn run(verb: Verb, ctx: &Ctx) -> Res {
     if let Verb::List { all } = verb {
         let docs = super::read(ctx)?.list(Collection::Deploys)?;
         let docs: Vec<Value> = docs

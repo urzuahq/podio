@@ -31,7 +31,7 @@ static BUDGET: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 #[derive(clap::Args)]
-pub struct Flags {
+pub(crate) struct Flags {
     #[arg(long)]
     tier: Option<String>,
     #[arg(long)]
@@ -54,7 +54,7 @@ pub struct Flags {
 }
 
 #[derive(clap::Subcommand)]
-pub enum Verb {
+pub(crate) enum Verb {
     /// Add a thread to the roster.
     Add {
         name: String,
@@ -91,7 +91,7 @@ fn number(x: f64) -> Value {
     Number::from_f64(x).map_or(Value::Null, Value::Number)
 }
 
-pub fn run(verb: Verb, ctx: &Ctx) -> Res {
+pub(super) fn run(verb: Verb, ctx: &Ctx) -> Res {
     if let Verb::List = verb {
         out(&Value::Array(super::read(ctx)?.list(Collection::Threads)?));
         return Ok(());
@@ -211,7 +211,7 @@ fn set_field(t: &mut serde_json::Map<String, Value>, roster: &[String], k: &str,
     let mut v = v.to_string();
     if k == "parked_until" && !v.is_empty() {
         let full = if v.contains('T') {
-            v.clone()
+            v
         } else {
             format!("{v}T23:59:59")
         };

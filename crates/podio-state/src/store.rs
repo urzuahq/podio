@@ -42,6 +42,7 @@ pub struct Event {
 }
 
 /// An open scope store.
+#[derive(Debug)]
 pub struct Store {
     conn: Connection,
     scope: String,
@@ -388,7 +389,7 @@ struct Row<'a> {
     doc: &'a Value,
 }
 
-fn unique<'a>(coll: Collection, rows: Vec<Row<'a>>) -> Result<Vec<Row<'a>>, Error> {
+fn unique(coll: Collection, rows: Vec<Row<'_>>) -> Result<Vec<Row<'_>>, Error> {
     let mut seen = std::collections::BTreeSet::new();
     for r in &rows {
         if !seen.insert(r.key.as_str()) {
@@ -548,7 +549,7 @@ fn write(conn: &Connection, actor: &Actor, before: &State, after: &State) -> Res
     for coll in Collection::ALL {
         let old = old_rows(coll, before)?;
         let new = new_rows(coll, &old, before, after)?;
-        let by_key: BTreeMap<&str, &Row> = old.iter().map(|r| (r.key.as_str(), r)).collect();
+        let by_key: BTreeMap<&str, &Row<'_>> = old.iter().map(|r| (r.key.as_str(), r)).collect();
         for r in &new {
             let prev = by_key.get(r.key.as_str());
             if prev.is_some_and(|p| p.pos == r.pos && p.doc == r.doc) {
@@ -586,29 +587,26 @@ fn write(conn: &Connection, actor: &Actor, before: &State, after: &State) -> Res
 
     let mut events: Vec<(String, String, Value)> = Vec::new();
     for m in &metas {
-        match m.after {
-            Some(a) => {
-                conn.execute(
-                    "INSERT INTO meta VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                    params![m.key, dumps(a)],
-                )?;
-                if !QUIET_META.contains(&m.key) {
-                    let b = m.before.cloned().unwrap_or(Value::Null);
-                    events.push((
-                        "meta.set".into(),
-                        m.key.to_string(),
-                        json!({"before": b, "after": a}),
-                    ));
-                }
-            }
-            None => {
-                conn.execute("DELETE FROM meta WHERE key = ?", [m.key])?;
+        if let Some(a) = m.after {
+            conn.execute(
+                "INSERT INTO meta VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![m.key, dumps(a)],
+            )?;
+            if !QUIET_META.contains(&m.key) {
+                let b = m.before.cloned().unwrap_or(Value::Null);
                 events.push((
-                    "meta.unset".into(),
+                    "meta.set".into(),
                     m.key.to_string(),
-                    json!({"before": m.before}),
+                    json!({"before": b, "after": a}),
                 ));
             }
+        } else {
+            conn.execute("DELETE FROM meta WHERE key = ?", [m.key])?;
+            events.push((
+                "meta.unset".into(),
+                m.key.to_string(),
+                json!({"before": m.before}),
+            ));
         }
     }
     // Deletes go first: a renumbered keyless collection reuses keys that are being removed.

@@ -9,12 +9,12 @@ use super::derive::{observe_report, owed, settled, todo_open, undelivered};
 use crate::scope::Ctx;
 
 #[derive(clap::Args)]
-pub struct Args {
+pub(crate) struct Args {
     #[arg(long, default_value_t = 7, allow_hyphen_values = true)]
     days: i64,
 }
 
-pub fn run(a: Args, ctx: &Ctx) -> Res {
+pub(super) fn run(a: Args, ctx: &Ctx) -> Res {
     let st = super::read(ctx)?.read()?;
     let now = clock::now_secs();
     let since = now - a.days.saturating_mul(86_400);
@@ -146,10 +146,10 @@ fn spend_report(st: &State, thread: &Value, now: i64) -> Res<Value> {
     } else {
         float(format!("{used:.2}").parse().unwrap_or(used))
     };
-    let percent = if budget != 0.0 {
-        json!((100.0 * used.as_f64().unwrap_or(0.0) / budget).round_ties_even() as i64)
-    } else {
+    let percent = if budget == 0.0 {
         Value::Null
+    } else {
+        json!((100.0 * used.as_f64().unwrap_or(0.0) / budget).round_ties_even() as i64)
     };
     Ok(
         json!({"domain": name, "used": used, "budget": float(budget), "period": period, "percent": percent}),

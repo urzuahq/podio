@@ -4,7 +4,7 @@ use serde_json::{json, Map, Value};
 
 use super::out::{float_sum, num, round, truthy};
 
-pub const PRICE_VERSION: &str = "2026-12-09";
+pub(super) const PRICE_VERSION: &str = "2026-12-09";
 
 const KEYS: [&str; 5] = ["in", "out", "read", "w5m", "w1h"];
 
@@ -69,7 +69,7 @@ fn session_id(s: &str) -> bool {
 }
 
 /// A transcript given as a path, or found by session id under every Claude account directory.
-pub fn find_transcript(session: &str) -> Result<PathBuf, String> {
+pub(super) fn find_transcript(session: &str) -> Result<PathBuf, String> {
     let home = home();
     let expanded = match (session.strip_prefix("~/"), &home) {
         (Some(rest), Some(h)) => format!("{}/{rest}", h.display()),
@@ -136,7 +136,7 @@ fn count(v: Option<&Value>) -> i64 {
 }
 
 /// One assistant message's usage, counted once per message id.
-pub struct Message {
+pub(super) struct Message {
     pub id: String,
     pub model: Option<String>,
     pub tokens: [i64; 5],
@@ -145,7 +145,7 @@ pub struct Message {
 
 /// Every distinct assistant message with usage, in first-seen order; a repeated id keeps its
 /// place and takes the last usage.
-pub fn messages(path: &Path) -> Result<Vec<Message>, String> {
+pub(super) fn messages(path: &Path) -> Result<Vec<Message>, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let text = String::from_utf8_lossy(&bytes);
     let mut seen: Vec<Message> = Vec::new();
@@ -226,14 +226,14 @@ fn table_price(table: &[Value], m: &Message) -> Option<[f64; 5]> {
 }
 
 /// A `meta.pricing` table and the `meta.pricing_version` that names it.
-pub struct Table<'a> {
+pub(super) struct Table<'a> {
     pub rows: &'a [Value],
     pub version: Value,
 }
 
 /// The session's tokens and dollars, per model and in total; priced by the built-in table,
 /// or by `table` when the scope has one.
-pub fn measure(path: &Path, table: Option<&Table>) -> Result<Value, String> {
+pub(super) fn measure(path: &Path, table: Option<&Table<'_>>) -> Result<Value, String> {
     let msgs = messages(path)?;
     struct Row {
         model: Option<String>,
@@ -252,18 +252,17 @@ pub fn measure(path: &Path, table: Option<&Table>) -> Result<Value, String> {
             Some(t) => table_price(t.rows, &m).map(|p| (m.model.clone().unwrap_or_default(), p)),
             None => price_of(m.model.as_deref()).map(|p| (p.name.to_string(), p.per_million)),
         };
-        let at = match rows.iter().position(|r| r.model == m.model) {
-            Some(i) => i,
-            None => {
-                rows.push(Row {
-                    model: m.model.clone(),
-                    price: price.as_ref().map(|p| p.0.clone()),
-                    messages: 0,
-                    tokens: [0; 5],
-                    parts: Vec::new(),
-                });
-                rows.len() - 1
-            }
+        let at = if let Some(i) = rows.iter().position(|r| r.model == m.model) {
+            i
+        } else {
+            rows.push(Row {
+                model: m.model.clone(),
+                price: price.as_ref().map(|p| p.0.clone()),
+                messages: 0,
+                tokens: [0; 5],
+                parts: Vec::new(),
+            });
+            rows.len() - 1
         };
         let row = &mut rows[at];
         row.messages += 1;

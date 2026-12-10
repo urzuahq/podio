@@ -41,7 +41,7 @@ const GIT_TIMEOUT: Duration = Duration::from_secs(60);
 const FETCH_TIMEOUT: Duration = Duration::from_secs(600);
 
 #[derive(clap::Subcommand)]
-pub enum Cmd {
+pub(crate) enum Cmd {
     /// Run a check and record a receipt: podio prove -- <command> [args].
     Prove {
         /// Also write the full receipt here, or to stdout with `-`.
@@ -81,19 +81,19 @@ pub enum Cmd {
 }
 
 /// A refusal: printed as `podio: <message>`, with its exit code.
-pub struct Fail(pub String, pub u8);
+pub(crate) struct Fail(pub String, pub u8);
 
-pub type R<T = ()> = Result<T, Fail>;
+pub(crate) type R<T = ()> = Result<T, Fail>;
 
-pub fn die<T>(message: impl Into<String>) -> R<T> {
+pub(crate) fn die<T>(message: impl Into<String>) -> R<T> {
     Err(Fail(message.into(), 1))
 }
 
-pub fn die_with<T>(message: impl Into<String>, code: u8) -> R<T> {
+pub(crate) fn die_with<T>(message: impl Into<String>, code: u8) -> R<T> {
     Err(Fail(message.into(), code))
 }
 
-pub fn run(cmd: Cmd, ctx: &Ctx) -> ExitCode {
+pub(crate) fn run(cmd: Cmd, ctx: &Ctx) -> ExitCode {
     let res = match cmd {
         Cmd::Prove { out, key, command } => {
             prove::run(ctx, out.as_deref(), key.as_deref(), command)
@@ -191,7 +191,7 @@ fn find_receipt(store: &Store, scope: &str, rid: &str) -> R<Value> {
 
 /// The running engine's content id: SHA-256 of the receipt without `id` and `signature`, keys
 /// sorted, compact, not ASCII-escaped. For the integer-only documents receipts are, this is RFC 8785.
-pub fn receipt_id(r: &Map<String, Value>) -> String {
+pub(crate) fn receipt_id(r: &Map<String, Value>) -> String {
     fn sorted(v: &Value) -> Value {
         match v {
             Value::Object(m) => {
@@ -303,7 +303,7 @@ fn read_input(file: &str) -> Result<String, String> {
 
 /// A pinned PR head: `https://github.com/<owner>/<repo>/pull/<n>@<full sha>`.
 #[derive(Clone)]
-pub struct Pr {
+pub(crate) struct Pr {
     pub url: String,
     pub repo: String,
     pub number: String,
@@ -585,7 +585,7 @@ mod tests {
     fn ids_match_the_running_engine() {
         let r = json!({"receipt": 1, "repo": "a/b", "command": ["é", "\u{2028}"], "runner": {"z": 1, "a": "x"}});
         let id = receipt_id(r.as_object().unwrap());
-        let mut c = r.clone();
+        let mut c = r;
         c["id"] = id.clone().into();
         c["signature"] = json!({"key": "k"});
         assert_eq!(receipt_id(c.as_object().unwrap()), id);

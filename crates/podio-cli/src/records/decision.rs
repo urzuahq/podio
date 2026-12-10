@@ -10,7 +10,7 @@ use super::github::{self, refuse_merge_preapproval, Probe};
 use crate::scope::Ctx;
 
 #[derive(clap::Args, Clone)]
-pub struct Fields {
+pub(crate) struct Fields {
     #[arg(long)]
     title: Option<String>,
     #[arg(long)]
@@ -35,7 +35,7 @@ pub struct Fields {
 }
 
 #[derive(clap::Subcommand)]
-pub enum Verb {
+pub(crate) enum Verb {
     /// Put a question to the person.
     Add {
         #[command(flatten)]
@@ -145,7 +145,7 @@ fn opt(v: Option<String>) -> Value {
     v.map_or(Value::Null, Value::from)
 }
 
-pub fn run(verb: Verb, ctx: &Ctx) -> Res {
+pub(super) fn run(verb: Verb, ctx: &Ctx) -> Res {
     if let Verb::List { all } = verb {
         let docs = super::read(ctx)?.list(Collection::Decisions)?;
         let docs: Vec<Value> = docs.into_iter().filter(|d| all || !settled(d)).collect();

@@ -16,7 +16,12 @@ const TREE_CHANGED: u8 = 3;
 const NOT_RECORDED: u8 = 4;
 const BAD_KEY: u8 = 2;
 
-pub fn run(ctx: &Ctx, out_path: Option<&Path>, key: Option<&Path>, command: Vec<String>) -> R<u8> {
+pub(super) fn run(
+    ctx: &Ctx,
+    out_path: Option<&Path>,
+    key: Option<&Path>,
+    command: Vec<String>,
+) -> R<u8> {
     let scope = match scope_of(ctx) {
         Ok(s) => Some(s),
         Err(_) if out_path.is_some() && ctx.scope().is_err() => None,
@@ -63,7 +68,7 @@ pub fn run(ctx: &Ctx, out_path: Option<&Path>, key: Option<&Path>, command: Vec<
     let doc = stored_form(&receipt);
     if let Some(p) = out_path.filter(|p| *p != Path::new("-")) {
         let full = serde_json::to_string_pretty(&receipt).expect("a receipt serializes");
-        std::fs::write(p, full + "\n")
+        std::fs::write(p, format!("{full}\n"))
             .map_err(|e| Fail(format!("can't write {}: {e}", p.display()), 1))?;
     }
     if scope.is_some() {

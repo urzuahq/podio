@@ -15,7 +15,7 @@ static PR_URL: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 #[derive(clap::Subcommand)]
-pub enum Verb {
+pub(crate) enum Verb {
     /// Track a PR: its owning domain and risk class.
     Add {
         url: String,
@@ -65,7 +65,7 @@ fn garita_report(source: &str) -> Res<Value> {
     }
 }
 
-pub fn run(verb: Verb, ctx: &Ctx) -> Res {
+pub(super) fn run(verb: Verb, ctx: &Ctx) -> Res {
     match verb {
         Verb::List { uncovered } => {
             let docs = if uncovered {
@@ -196,25 +196,22 @@ pub fn run(verb: Verb, ctx: &Ctx) -> Res {
                         domain = Some(dom.to_string());
                     }
                 }
-                let klass = match klass.filter(|k| !k.is_empty()) {
-                    Some(k) => k,
-                    None => return die("pr add needs --garita (the report from `garita risk`), or --class with the name garita gave it (or 'unknown')"),
+                let Some(klass) = klass.filter(|k| !k.is_empty()) else {
+                    return die("pr add needs --garita (the report from `garita risk`), or --class with the name garita gave it (or 'unknown')");
                 };
                 if let Some(d) = domain.as_deref().filter(|d| !d.is_empty()) {
                     find(st, Collection::Threads, "name", d, "thread")?;
                 }
-                let at = match st
+                let at = if let Some(i) = st
                     .list(Collection::Prs)
                     .iter()
                     .position(|p| text(p, "url") == Some(&url))
                 {
-                    Some(i) => i,
-                    None => {
-                        st.list_mut(Collection::Prs).push(
-                            json!({"url": url, "repo": repo, "number": number, "added": now()}),
-                        );
-                        st.list(Collection::Prs).len() - 1
-                    }
+                    i
+                } else {
+                    st.list_mut(Collection::Prs)
+                        .push(json!({"url": url, "repo": repo, "number": number, "added": now()}));
+                    st.list(Collection::Prs).len() - 1
                 };
                 {
                     let pr = obj(&mut st.list_mut(Collection::Prs)[at]);

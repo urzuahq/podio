@@ -21,7 +21,7 @@ mod thread;
 mod todo;
 
 #[derive(clap::Subcommand)]
-pub enum Cmd {
+pub(crate) enum Cmd {
     /// The roster.
     Thread {
         #[command(subcommand)]
@@ -64,7 +64,7 @@ pub enum Cmd {
     Learn(Box<notes::Learn>),
 }
 
-pub fn run(cmd: Cmd, ctx: &Ctx) -> ExitCode {
+pub(crate) fn run(cmd: Cmd, ctx: &Ctx) -> ExitCode {
     match execute(cmd, ctx) {
         Ok(()) => ExitCode::SUCCESS,
         Err(Error::Invalid { field, message }) if field.is_empty() => {
