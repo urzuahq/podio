@@ -36,7 +36,12 @@ impl Ctx {
         Ok(root.join(self.scope()?).join(file))
     }
 
+    /// Read-write, unless `PODIO_READ_ONLY` is set: then every write through the store fails,
+    /// which is how `podio shadow` runs the candidate engine against the live store.
     pub(crate) fn open(&self) -> Result<Store, String> {
+        if std::env::var_os("PODIO_READ_ONLY").is_some_and(|v| !v.is_empty()) {
+            return self.open_read_only();
+        }
         Store::open(self.store_path()?, self.scope()?).map_err(|e| e.to_string())
     }
 

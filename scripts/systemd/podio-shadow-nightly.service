@@ -1,0 +1,9 @@
+[Unit]
+Description=podio shadow mode: replay the day's recorded commands through the primary and candidate engines
+
+[Service]
+Type=oneshot
+Nice=10
+ExecStart=/usr/bin/python3 -I %h/.local/lib/podio/shadow/shadow_nightly.py --record %h/.local/state/podio/record --out %h/.local/state/podio/shadow --state-root %h/.local/share/orchestration --state-file orch.db --place .local/share/orchestration/{scope}/orch.db --a %h/.local/bin/podio.pinned --b %h/.local/lib/podio/candidate --scope urzuahq
+StandardOutput=append:%h/.local/state/podio/shadow/nightly.jsonl
+StandardError=append:%h/.local/state/podio/shadow/nightly.err
