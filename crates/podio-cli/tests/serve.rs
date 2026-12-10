@@ -1216,7 +1216,7 @@ impl Origin {
             "---\nStatus: Accepted\nDate: 2026-11-01\n---\n# 4 — Y\n",
         )
         .unwrap();
-        let record = "---\nStatus: Proposed\nDate: 2026-12-01\n---\n# 5 — X\n";
+        let record = "---\nStatus: Proposed\nDate: 2026-12-01\n---\n# 5 — X\n\nContext.\n\n## Decision\n\nWe adopt X\nfor <all> repos.\n\n## Why\n\nBecause.\n";
         if !own_commit {
             fs::write(o.seed.join(RECORD), record).unwrap();
         }
@@ -1287,6 +1287,18 @@ fn accept_card(s: &Server, id: i64) -> Value {
         .clone()
 }
 
+/// The todo's Accept card once `ready` holds, as the page rebuilds after an action.
+fn accept_card_once(s: &Server, id: i64, ready: impl Fn(&Value) -> bool) -> Value {
+    for _ in 0..100 {
+        let card = accept_card(s, id);
+        if ready(&card) {
+            return card;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    accept_card(s, id)
+}
+
 fn accept_body(card: &Value, id: i64) -> Value {
     json!({"id": id, "head": card["accept_check"]["head"], "card": card["id"]})
 }
@@ -1317,6 +1329,12 @@ fn accept_commits_the_status_change_to_the_branch_and_settles_the_todo() {
     assert_eq!(card["accept_check"]["ok"], true, "{card}");
     assert_eq!(card["accept_check"]["head"], tip.as_str(), "{card}");
     assert_eq!(card["accept_check"]["repo"], "o/r", "{card}");
+    assert_eq!(card["accept_check"]["title"], "5 — X", "{card}");
+    assert_eq!(card["accept_check"]["status"], "Proposed", "{card}");
+    assert_eq!(
+        card["accept_check"]["summary"], "We adopt X for <all> repos.",
+        "{card}"
+    );
     let html = s.get("/").text;
     for shown in [
         "<code>o/r</code>".to_string(),
@@ -1330,6 +1348,12 @@ fn accept_commits_the_status_change_to_the_branch_and_settles_the_todo() {
         format!("<code>{OTHER}</code>: <code>Superseded-by: RFC-5</code>"),
         format!("data-head=\"{tip}\""),
         format!("Accept at {}", &tip[..7]),
+        "<dt>Title</dt><dd>5 — X</dd>".to_string(),
+        "<dt>Status</dt><dd>Proposed</dd>".to_string(),
+        "What you're accepting".to_string(),
+        "<p>We adopt X for &lt;all&gt; repos.</p>".to_string(),
+        format!("href=\"https://github.com/o/r/blob/{tip}/{RECORD}\""),
+        "Read the full record on GitHub".to_string(),
     ] {
         assert!(html.contains(&shown), "the card shows {shown}: {html}");
     }
@@ -1525,6 +1549,42 @@ fn accept_refuses_a_change_prepare_makes_beside_the_record() {
     );
     assert_eq!(o.rev("rfc-5"), tip, "nothing was pushed");
     assert!(still_open(&e, id));
+    let card = accept_card_once(&s, id, |c| c["accept_check"]["error"].is_string());
+    let check = &card["accept_check"];
+    assert_eq!(check["head"], tip.as_str(), "{card}");
+    assert!(
+        check["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("changed outside the records named")),
+        "the card keeps the last try's error: {card}"
+    );
+    assert_eq!(
+        check["ok"], false,
+        "a failure that would recur disarms: {card}"
+    );
+    let html = s.get("/").text;
+    assert!(html.contains("Last try failed: "), "{html}");
+    assert!(!html.contains("data-action=\"accept\""), "{html}");
+}
+
+#[test]
+fn accept_is_blocked_on_a_record_not_in_a_from_status() {
+    let e = Env::new();
+    let o = Origin::new(&e, true);
+    o.push(&e, "rfc-5", RECORD, "---\nStatus: Draft\n---\n# 5 — X\n");
+    let id = o.todo(&e, &json!({}));
+    let (s, _a) = signed_in(&e);
+    let card = accept_card(&s, id);
+    let check = &card["accept_check"];
+    assert_eq!(check["ok"], false, "{card}");
+    assert_eq!(check["status"], "Draft", "{card}");
+    assert_eq!(
+        check["blocked"][0], "Status is Draft, not Proposed",
+        "{card}"
+    );
+    let html = s.get("/").text;
+    assert!(html.contains("<dt>Status</dt><dd>Draft</dd>"), "{html}");
+    assert!(!html.contains("data-action=\"accept\""), "{html}");
 }
 
 #[test]

@@ -455,22 +455,138 @@ fn plan(acc: &Value) -> Result<Plan<'_>, String> {
     })
 }
 
-/// Whether a todo's Accept card can run now: `{ok, blocked, head, repo}`. `head` is the branch's
-/// tip on origin and `repo` its GitHub repo; the page's Accept button carries `head`, and a click
-/// on another head is refused.
+/// Whether a todo's Accept card can run now: `{ok, blocked, head, repo, config, status, title,
+/// summary, url}`. `head` is the branch's tip on origin and `repo` its GitHub repo; the page's
+/// Accept button carries `head`, and a click on another head is refused. `status`, `title`,
+/// `summary` and `url` describe the record at `head`, so the card id's `head` already binds them.
 pub(crate) fn accept_check(acc: &Value) -> Value {
+    let record = py_str(acc.get("record"));
     let checked = plan(acc).and_then(|p| {
         let head = fetch(p.repo, p.branch)?;
         blobs_at(p.repo, &head, &named(acc))?;
-        Ok((head, p.gh_repo))
+        let text = git(p.repo, &["show", &format!("{head}:{record}")], GIT_TIMEOUT)
+            .map_err(|e| format!("can't read {record}: {e}"))?;
+        Ok((head, p.gh_repo, config_of(&p.setup), p.setup.from, text))
     });
     match checked {
-        Ok((head, repo)) => json!({"ok": true, "blocked": [], "head": head, "repo": repo}),
+        Ok((head, repo, config, from, text)) => {
+            let status = front_matter(&text).and_then(|(l, end)| status_of(&l, end));
+            let blocked: Vec<String> = if status.as_ref().is_some_and(|s| from.contains(s)) {
+                Vec::new()
+            } else {
+                vec![format!(
+                    "Status is {}, not {}",
+                    status.as_deref().unwrap_or("missing"),
+                    from.join(" or ")
+                )]
+            };
+            let (title, summary) = record_summary(&text);
+            json!({"ok": blocked.is_empty(), "blocked": blocked, "head": head, "repo": repo,
+                   "config": config, "status": status, "title": title, "summary": summary,
+                   "url": format!("https://github.com/{repo}/blob/{head}/{record}")})
+        }
         Err(e) => {
             let start = e.len().saturating_sub(1000);
             let e = e.get(start..).unwrap_or(&e).to_string();
             json!({"ok": false, "blocked": [e], "head": null})
         }
+    }
+}
+
+fn config_of(setup: &Setup) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(format!("{setup:?}").as_bytes())[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+static TRANSIENT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)timed out|push failed|fetch failed|worktree failed|could not read from remote")
+        .expect("pattern compiles")
+});
+
+/// The check carrying the last try's error. A failure that would recur at the same head and
+/// config disarms the button until either changes.
+pub(crate) fn with_last_error(mut check: Value, err: &str) -> Value {
+    check["error"] = json!(err);
+    if check["ok"] == Value::Bool(true) && !TRANSIENT.is_match(err) {
+        check["ok"] = json!(false);
+        check["blocked"] = json!(["the last try failed at this head with the default branch's current page.accept config; it re-arms when the branch or that config changes"]);
+    }
+    check
+}
+
+static SUMMARY_HEADS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^##\s+(decision|summary|proposal|recommendation|outcome)\b")
+        .expect("pattern compiles")
+});
+static LIST_ITEM: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*([-*]|\d+\.)\s").expect("pattern compiles"));
+static BLANKS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\n{3,}").expect("pattern compiles"));
+
+/// A decision record's title and summary: its `# ` heading (else its `title` field) and its
+/// Decision, Summary, Proposal, Recommendation or Outcome section (else its first paragraphs),
+/// with wrapped lines joined and clipped to 700 characters.
+fn record_summary(text: &str) -> (Option<String>, Option<String>) {
+    let fm = front_matter(text);
+    let all: Vec<&str> = text.split('\n').collect();
+    let body: &[&str] = match &fm {
+        Some((_, end)) => all.get(end + 1..).unwrap_or_default(),
+        None => &all,
+    };
+    let title = body
+        .iter()
+        .find_map(|l| l.strip_prefix("# ").map(|t| t.trim().to_string()))
+        .or_else(|| {
+            let (lines, end) = fm.as_ref()?;
+            let i = field(lines, *end, "title")?;
+            let v = lines[i].split_once(':')?.1.trim();
+            Some(v.trim_matches(|c| c == '\'' || c == '"').to_string())
+        });
+    let start = body
+        .iter()
+        .position(|l| SUMMARY_HEADS.is_match(l))
+        .map(|i| i + 1)
+        .or_else(|| {
+            body.iter()
+                .position(|l| !l.trim().is_empty() && !l.starts_with('#'))
+        })
+        .unwrap_or(body.len());
+    let mut section: Vec<&str> = Vec::new();
+    for l in &body[start..] {
+        if l.starts_with("## ") || (!section.is_empty() && l.starts_with("# ")) {
+            break;
+        }
+        section.push(l);
+    }
+    let mut out: Vec<String> = Vec::new();
+    for l in section {
+        let l = l.trim_end();
+        match out.last_mut() {
+            Some(last) if !last.is_empty() && !l.is_empty() && !LIST_ITEM.is_match(l) => {
+                last.push(' ');
+                last.push_str(l.trim());
+            }
+            _ => out.push(l.trim().to_string()),
+        }
+    }
+    let summary = BLANKS
+        .replace_all(out.join("\n").trim(), "\n\n")
+        .into_owned();
+    (title, (!summary.is_empty()).then(|| clip(&summary, 700)))
+}
+
+/// `text` cut to `n` characters, at the last sentence end past half way, else the last word.
+fn clip(text: &str, n: usize) -> String {
+    let Some((cut_at, _)) = text.char_indices().nth(n) else {
+        return text.to_string();
+    };
+    let cut = &text[..cut_at];
+    let end = cut.rfind(". ").max(cut.rfind(".\n"));
+    match end {
+        Some(e) if cut[..e].chars().count() > n / 2 => cut[..=e].to_string(),
+        _ => format!("{}…", cut.rsplit_once(' ').map_or(cut, |x| x.0)),
     }
 }
 
@@ -779,6 +895,41 @@ mod tests {
         assert!(e.contains("no commit"), "{e}");
         let e = run(&acc, &head, "octo", "2026-12-10", "1").unwrap_err();
         assert!(e.contains("not one header line"), "{e}");
+    }
+
+    #[test]
+    fn a_record_summary_is_its_heading_and_decision_section() {
+        let t = "---\nStatus: Proposed\n---\n# RFC-5 \u{2014} X\n\nIntro.\n\n## Decision\n\nWe do\nthe thing.\n\n- one\n- two\n\n## Why\nBecause.\n";
+        let (title, summary) = record_summary(t);
+        assert_eq!(title.as_deref(), Some("RFC-5 \u{2014} X"));
+        assert_eq!(summary.as_deref(), Some("We do the thing.\n\n- one\n- two"));
+        let (title, summary) = record_summary("---\ntitle: 'Y'\n---\nFirst para\nwraps.\n");
+        assert_eq!(title.as_deref(), Some("Y"));
+        assert_eq!(summary.as_deref(), Some("First para wraps."));
+        assert_eq!(record_summary("---\n---\n"), (None, None));
+    }
+
+    #[test]
+    fn clipping_ends_at_a_sentence_or_a_word() {
+        assert_eq!(clip("short", 10), "short");
+        assert_eq!(
+            clip("One two three. Four five six seven", 20),
+            "One two three."
+        );
+        assert_eq!(clip("aaaa bbbb cccc dddd", 12), "aaaa bbbb…");
+    }
+
+    #[test]
+    fn a_failure_that_would_recur_disarms_and_a_transient_one_does_not() {
+        let ok = json!({"ok": true, "blocked": [], "head": "a"});
+        let c = with_last_error(ok.clone(), "`check` failed:\nbad");
+        assert_eq!(
+            (c["ok"].clone(), c["error"].clone()),
+            (json!(false), json!("`check` failed:\nbad"))
+        );
+        let c = with_last_error(ok, "push failed:\nconnection reset");
+        assert_eq!(c["ok"], true);
+        assert_eq!(c["error"], "push failed:\nconnection reset");
     }
 
     #[test]
