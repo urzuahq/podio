@@ -257,9 +257,26 @@
     }
     restoreOpen(box);
     tick(box);
-    const ready = !!(me && me.session && me.can_answer);
     for (const b of document.querySelectorAll("button.act")) {
-      if (!b.closest("article[data-busy]")) b.disabled = !ready;
+      if (!b.closest("article[data-busy]")) enable(b);
+    }
+    for (const p of document.querySelectorAll("p.as-you")) asYou(p);
+  }
+  const ready = () => !!(me && me.session && me.can_answer);
+  const canAct = (b) => ready() && (!b.dataset.needsGh || !!me.github_login);
+  function enable(b) {
+    b.disabled = !canAct(b);
+    if (b.dataset.needsGh && ready() && !me.github_login) b.title = "Your GitHub login isn't known";
+    else b.removeAttribute("title");
+  }
+  function asYou(p) {
+    if (!me || !me.can_answer) { p.textContent = ""; return; }
+    if (me.github_login) {
+      p.textContent = p.dataset.as === "apply"
+        ? "Commits it as you (" + me.github_login + ") and pushes to " + p.dataset.branch + "; it never merges."
+        : "Accepts it as you (" + me.github_login + "): your GitHub login is recorded as the decider.";
+    } else {
+      p.textContent = "Your GitHub login isn't known: podio config github_logins=" + me.login + "=<github login>";
     }
   }
   async function whoami() {
@@ -343,7 +360,7 @@
     result.textContent = msg;
     if (r.ok) notice(name + ": " + msg.split("\n")[0], false, r.out.url);
     else notice(name + " failed: " + msg.split("\n")[0], true);
-    if (!r.ok) for (const x of card.querySelectorAll("button.act")) x.disabled = !(me && me.session && me.can_answer);
+    if (!r.ok) for (const x of card.querySelectorAll("button.act")) enable(x);
     settle();
   }
 
@@ -375,7 +392,71 @@
     }
     act(b);
   });
-
+  async function copyText(text, b) {
+    let ok = false;
+    try { await navigator.clipboard.writeText(text); ok = true; } catch (_) {
+      const ta = el("textarea", { class: "offscreen" });
+      ta.value = text;
+      document.body.append(ta);
+      ta.select();
+      try { ok = document.execCommand("copy"); } catch (_) {}
+      ta.remove();
+    }
+    if (!ok) return;
+    const label = b.dataset.label || b.textContent;
+    b.dataset.label = label;
+    b.classList.add("copied");
+    b.textContent = "Copied";
+    setTimeout(() => { b.classList.remove("copied"); b.textContent = label; }, 1500);
+  }
+  document.addEventListener("click", (e) => {
+    const t = e.target.closest("button.copy, button.copy-all, button.show-all");
+    if (!t) return;
+    if (t.classList.contains("copy-all")) {
+      const all = [...t.closest(".stepbox").querySelectorAll(".cmd code")].map((c) => c.textContent);
+      copyText(all.join("\n"), t);
+    } else if (t.classList.contains("copy")) {
+      const code = t.closest(".cmd") && $("code", t.closest(".cmd"));
+      copyText(t.dataset.copy !== undefined ? t.dataset.copy : code ? code.textContent : "", t);
+    } else {
+      const all = t.previousElementSibling.classList.toggle("all");
+      t.textContent = all ? "Show less" : "Show all";
+    }
+  });
+  const SORT_KEY = "for-you-sort";
+  const cmp = (x, y) => (x < y ? -1 : x > y ? 1 : 0);
+  const SORTS = {
+    oldest: (a, b) => cmp(+(a.dataset.since || Infinity), +(b.dataset.since || Infinity)),
+    newest: (a, b) => cmp(+(b.dataset.since || -Infinity), +(a.dataset.since || -Infinity)),
+    domain: (a, b) => (a.dataset.domain || "~").localeCompare(b.dataset.domain || "~") || SORTS.newest(a, b),
+    size: (a, b) => cmp(+a.dataset.mins, +b.dataset.mins) || SORTS.newest(a, b),
+  };
+  function sortCards(how) {
+    const box = $(".cards");
+    if (!box || !SORTS[how]) return;
+    const by = SORTS[how];
+    const cards = [...box.children].sort((a, b) => cmp(+b.dataset.urgent, +a.dataset.urgent) || by(a, b));
+    box.append(...cards);
+  }
+  function setupSort() {
+    const sel = $("#sort");
+    if (!sel) return;
+    let saved = null;
+    try { saved = localStorage.getItem(SORT_KEY); } catch (_) {}
+    if (saved && SORTS[saved]) { sel.value = saved; sortCards(saved); }
+    sel.addEventListener("change", () => {
+      try { localStorage.setItem(SORT_KEY, sel.value); } catch (_) {}
+      sortCards(sel.value);
+    });
+  }
+  function waiting() {
+    for (const t of document.querySelectorAll("time.waiting")) {
+      const m = Math.round((Date.now() - Date.parse(t.getAttribute("datetime"))) / 60000);
+      if (isNaN(m)) continue;
+      const hr = Math.round(m / 60);
+      t.textContent = "waiting " + (m < 1 ? "<1 min" : m < 60 ? m + " min" : hr < 48 ? hr + " h" : Math.round(hr / 24) + " days");
+    }
+  }
   function typing() {
     return [...document.querySelectorAll("main textarea, main input")].some((x) => x.value);
   }
@@ -441,7 +522,10 @@
     restoreOpen();
     restoreScroll();
     renderNotices();
+    setupSort();
     tick();
+    waiting();
+    setInterval(waiting, 60000);
     setInterval(tick, 60000);
     const rb = $("#reload");
     if (rb) rb.onclick = reload;

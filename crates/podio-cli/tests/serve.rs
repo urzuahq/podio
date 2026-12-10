@@ -2043,7 +2043,6 @@ fn the_page_renders_cards_merged_and_domain_items_and_streams_changes() {
         "id=\"theme\"",
         "id=\"live\"",
         "data-field=\"reason\"",
-        "data-key=\"domain:api\"",
         "data-key=\"sec:merged\"",
     ] {
         assert!(page.text.contains(hook), "{hook}: {}", page.text);
@@ -2870,4 +2869,346 @@ fn a_policy_answer_needs_a_step_up_bound_to_the_decision_and_reply() {
         .unwrap();
     assert_eq!(d["auth"], "passkey+stepup", "{d}");
     assert!(d["stepup_passkey"].is_string(), "{d}");
+}
+
+fn set_todo_fields(e: &Env, id: i64, fields: &Value) {
+    e.edit(|st| {
+        let t = st
+            .list_mut(Collection::Todos)
+            .iter_mut()
+            .find(|t| t["id"] == id)
+            .unwrap();
+        for (k, v) in fields.as_object().unwrap() {
+            t[k] = v.clone();
+        }
+    });
+}
+
+fn at(page: &str, needle: &str) -> usize {
+    page.find(needle)
+        .unwrap_or_else(|| panic!("{needle} not in {page}"))
+}
+
+#[test]
+fn whoami_names_the_github_login_the_actions_use() {
+    let e = Env::new();
+    let s = e.serve();
+    assert_eq!(
+        s.get("/whoami").body["github_login"],
+        "me",
+        "a <name>@github login"
+    );
+    e.edit(|st| {
+        st.meta
+            .insert("github_logins".into(), json!({ME: "octo-cat"}));
+    });
+    assert_eq!(
+        s.get("/whoami").body["github_login"],
+        "octo-cat",
+        "github_logins wins"
+    );
+    e.edit(|st| {
+        st.meta
+            .insert("github_logins".into(), json!({ME: "not a login!"}));
+    });
+    assert!(
+        s.get("/whoami").body["github_login"].is_null(),
+        "a malformed mapping is no login"
+    );
+    e.edit(|st| {
+        st.meta.insert("github_logins".into(), json!({}));
+        st.meta
+            .insert("answerers".into(), json!(["me@example.com"]));
+    });
+    let mut r = s.req("GET", "/whoami");
+    r.login = Some("me@example.com");
+    let who = s.send(&r);
+    assert!(
+        who.body["github_login"].is_null(),
+        "no mapping, not a GitHub identity: {}",
+        who.text
+    );
+    assert_eq!(who.body["can_answer"], true);
+}
+
+#[test]
+fn for_you_lists_urgent_first_then_oldest_with_a_sort_and_a_summary() {
+    let e = Env::new();
+    let old = add_todo(
+        &e,
+        "Old task",
+        &json!({"since": "2026-12-01T00:00:00+00:00"}),
+    );
+    let new = add_todo(
+        &e,
+        "New task",
+        &json!({"since": "2026-12-09T00:00:00+00:00"}),
+    );
+    let urgent = add_todo(
+        &e,
+        "Urgent task",
+        &json!({"since": "2026-12-09T12:00:00+00:00", "urgent": true}),
+    );
+    let dec = add_decision(&e, "A decision");
+    e.edit(|st| {
+        let d = st
+            .list_mut(Collection::Decisions)
+            .iter_mut()
+            .find(|d| d["id"] == dec)
+            .unwrap();
+        d["since"] = json!("2026-12-05T00:00:00+00:00");
+    });
+    let _ = (old, new, urgent);
+    let s = e.serve();
+    let page = s.get("/").text;
+    let order: Vec<usize> = ["Urgent task", "Old task", "A decision", "New task"]
+        .iter()
+        .map(|t| at(&page, &format!("{t}<span class=\"side\">")))
+        .collect();
+    assert!(
+        order.windows(2).all(|w| w[0] < w[1]),
+        "urgent, then oldest: {order:?} {page}"
+    );
+    assert!(
+        page.contains("1 decision · 3 tasks · urgent first"),
+        "the summary bar: {page}"
+    );
+    for opt in ["oldest", "newest", "domain", "size"] {
+        assert!(
+            page.contains(&format!("<option value=\"{opt}\"")),
+            "{opt}: {page}"
+        );
+    }
+    assert!(page.contains("<select id=\"sort\""), "{page}");
+    assert!(page.contains("data-urgent=\"1\""), "{page}");
+    let js = s.get("/page.js").text;
+    assert!(
+        js.contains("for-you-sort")
+            && js.contains("try { saved = localStorage.getItem")
+            && js.contains("try { localStorage.setItem"),
+        "the choice is saved in localStorage, guarded: {js}"
+    );
+}
+
+#[test]
+fn a_todo_card_shows_its_id_size_due_waiting_and_notes() {
+    let e = Env::new();
+    let id = add_todo(
+        &e,
+        "Rotate keys",
+        &json!({"size": "15 min", "due": "2026-12-12", "domain": "api",
+            "notes": [{"when": "2026-12-10T00:00:00+00:00", "text": "<b>blocked</b>", "via": "page"}]}),
+    );
+    let did = add_decision(&e, "Name it");
+    let s = e.serve();
+    let page = s.get("/").text;
+    for shown in [
+        format!("<span class=\"muted id\">#{id}</span>"),
+        format!("<span class=\"muted id\">#{did}</span>"),
+        "<span class=\"pill\">15 min</span>".to_string(),
+        "Due 2026-12-12".to_string(),
+        "<time class=\"waiting\" datetime=\"2026-12-10T00:00:00+00:00\">waiting ".to_string(),
+        "Note ".to_string(),
+        ": &lt;b&gt;blocked&lt;/b&gt;".to_string(),
+    ] {
+        assert!(page.contains(&shown), "{shown}: {page}");
+    }
+}
+
+#[test]
+fn a_decision_kept_to_its_thread_gets_copy_buttons_and_a_hint() {
+    let e = Env::new();
+    e.edit(|st| {
+        st.list_mut(Collection::Decisions).extend([
+            json!({"id": 30, "title": "Thread only", "replies": ["ship it", "hold"],
+                "since": "2026-12-10T00:00:00+00:00", "page": false}),
+            json!({"id": 31, "title": "On the page", "replies": ["yes"],
+                "since": "2026-12-10T00:00:00+00:00", "page": true}),
+        ]);
+    });
+    let page = e.serve().get("/").text;
+    let (thread, onpage) = (at(&page, "Thread only<span"), at(&page, "On the page<span"));
+    let (a, b) = if thread < onpage {
+        let (x, y) = page.split_at(onpage);
+        (x.to_string(), y.to_string())
+    } else {
+        let (x, y) = page.split_at(thread);
+        (y.to_string(), x.to_string())
+    };
+    assert!(
+        a.contains("class=\"copy\" data-copy=\"ship it\">ship it</button>"),
+        "{a}"
+    );
+    assert!(a.contains("Answer in its thread"), "{a}");
+    assert!(
+        !a.contains("data-action=\"answer\""),
+        "no answer buttons: {a}"
+    );
+    assert!(
+        b.contains("data-action=\"answer\" data-subject=\"decision:31\""),
+        "{b}"
+    );
+    assert!(!b.contains("Answer in its thread"), "{b}");
+}
+
+#[test]
+fn a_link_without_a_label_is_named_from_its_url() {
+    let e = Env::new();
+    add_todo(
+        &e,
+        "Links",
+        &json!({"links": [
+            {"label": "", "url": "https://github.com/o/r/pull/12"},
+            {"label": "url", "url": "https://github.com/o/r/issues/3"},
+            {"label": "Link", "url": "https://github.com/o/r/blob/main/docs/rfc/RFC-5-x.md#top"},
+            {"label": "Runbook", "url": "https://example.com/runbook"},
+            {"label": "", "url": "https://example.com/plain"}]}),
+    );
+    let page = e.serve().get("/").text;
+    for label in [
+        ">PR #12</a>",
+        ">Issue #3</a>",
+        ">RFC-5-x.md</a>",
+        ">Runbook</a>",
+        ">https://example.com/plain</a>",
+    ] {
+        assert!(page.contains(label), "{label}: {page}");
+    }
+}
+
+#[test]
+fn steps_get_copy_buttons_and_commands_are_copied_all_at_once() {
+    let e = Env::new();
+    add_todo(
+        &e,
+        "Do it",
+        &json!({"steps": ["Open the console", "$ git pull --ff-only", "podio todo done 1 <x>", "Then relax"]}),
+    );
+    add_todo(&e, "One command", &json!({"steps": ["cargo test", "Look"]}));
+    let page = e.serve().get("/").text;
+    assert!(
+        page.contains("<div class=\"cmd\"><pre><code>git pull --ff-only</code></pre><button type=\"button\" class=\"copy\""),
+        "a command with its copy button, the $ stripped: {page}"
+    );
+    assert!(
+        page.contains("<code>podio todo done 1 &lt;x&gt;</code>"),
+        "{page}"
+    );
+    assert!(
+        page.contains("<li>Open the console</li>"),
+        "prose stays prose: {page}"
+    );
+    assert_eq!(
+        page.matches("Copy all commands").count(),
+        1,
+        "only where there are two: {page}"
+    );
+    assert!(page.contains("<code>cargo test</code>"), "{page}");
+    assert!(
+        !page.contains("by-hand"),
+        "a plain task doesn't fold its steps: {page}"
+    );
+}
+
+#[test]
+fn an_apply_card_shows_a_coloured_diff_who_it_runs_as_and_steps_folded() {
+    let e = Env::new();
+    let (_bare, _seed, _co, id) = apply_setup(&e);
+    set_todo_fields(
+        &e,
+        id,
+        &json!({"steps": ["git fetch", "git apply change.patch"]}),
+    );
+    let (s, _a) = signed_in(&e);
+    let card = apply_card(&s, id);
+    assert_eq!(card["apply_check"]["new_branch"], false, "{card}");
+    let page = s.get("/").text;
+    for shown in [
+        "<span class=\"add\">+    timeout-minutes: 10</span>",
+        "<span class=\"hunk\">@@",
+        "<span class=\"file\">+++ b/.github/workflows/ci.yml</span>",
+        "<ul class=\"files\"><li><code>.github/workflows/ci.yml</code></li></ul>",
+        "data-as=\"apply\" data-branch=\"fix-ci\"",
+        "data-needs-gh=\"1\"",
+        "<details class=\"by-hand\"><summary>Or do it by hand</summary>",
+    ] {
+        assert!(page.contains(shown), "{shown}: {page}");
+    }
+    assert!(!page.contains("a new branch"), "{page}");
+    assert!(
+        !page.contains("show-all"),
+        "a short patch shows whole: {page}"
+    );
+    assert!(!page.contains("<details class=\"patch\""), "{page}");
+}
+
+#[test]
+fn a_long_patch_offers_show_all_and_a_failed_apply_shows_its_last_try() {
+    let e = Env::new();
+    let (bare, seed, _co, id) = apply_setup(&e);
+    let long: String = (0..40).map(|i| format!("# line {i}\n")).collect();
+    fs::write(seed.join("big.txt"), &long).unwrap();
+    git(&seed, &["add", "big.txt"], &e);
+    let big = format!("{}\n", out(&seed, &["diff", "--cached"]));
+    git(&seed, &["reset", "-q", "--hard"], &e);
+    let patch_file = e.dir.join("big.patch");
+    fs::write(&patch_file, big).unwrap();
+    let co2 = e.dir.join("co");
+    let added = e.ok(
+        "central",
+        &[
+            "todo",
+            "add",
+            "Add a file",
+            "--apply",
+            co2.to_str().unwrap(),
+            "fix-ci",
+            patch_file.to_str().unwrap(),
+        ],
+    );
+    let big_id = added["id"].as_i64().unwrap();
+    let hook = bare.join("hooks/pre-receive");
+    fs::write(
+        &hook,
+        "#!/bin/sh\necho 'rejected by the test hook' >&2\nexit 1\n",
+    )
+    .unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    let (s, mut a) = signed_in(&e);
+    let card = apply_card(&s, big_id);
+    let page = s.get("/").text;
+    assert!(page.contains("<pre class=\"diff long\">"), "{page}");
+    assert!(
+        page.contains("class=\"show-all\">Show all</button>"),
+        "{page}"
+    );
+    assert!(!page.contains("Last try failed"), "{page}");
+    let r = s.post(
+        "/apply",
+        s.step_up(&mut a, "/apply", &apply_body(&card, big_id)),
+    );
+    assert_eq!(r.status, 409, "{}", r.text);
+    let mut seen = Value::Null;
+    for _ in 0..100 {
+        let doc = s.get("/cards.json").body;
+        seen = doc["page"]["cards"]
+            .as_array()
+            .and_then(|cs| cs.iter().find(|c| c["subject"] == format!("todo:{big_id}")))
+            .map_or(Value::Null, |c| c["apply_check"]["error"].clone());
+        if seen.is_string() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        seen.as_str()
+            .is_some_and(|e| e.contains("rejected by the test hook")),
+        "the check carries the failure: {seen}"
+    );
+    let page = s.get("/").text;
+    assert!(
+        page.contains("<p class=\"error try\">Last try failed: "),
+        "{page}"
+    );
+    let _ = id;
 }

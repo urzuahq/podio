@@ -224,10 +224,15 @@ async fn whoami(State(app): State<Arc<App>>, h: HeaderMap) -> Response {
             .into_iter()
             .filter(|c| login.as_deref().is_some_and(|l| c["login"] == l))
             .collect();
+        let github_login = login.as_deref().and_then(|l| {
+            let st = app.ctx.open_read_only().ok()?.read().ok()?;
+            super::actions::github_login(&st, l)
+        });
         let (first, code_pending) = app.auth.needs_code(now).unwrap_or((false, false));
         json!({
             "login": login,
             "can_answer": can,
+            "github_login": github_login,
             "session": session.is_some(),
             "session_expires": session.as_ref().map(|s| clock::iso(s.expires)),
             "csrf": session.as_ref().and(token.as_deref()).map(auth::csrf_for),

@@ -595,3 +595,42 @@ fn every_open_todo_and_decision_is_a_card_for_the_person() {
         "{p}"
     );
 }
+
+#[test]
+fn a_todo_card_carries_size_due_and_notes_and_a_decision_kept_to_its_thread_says_so() {
+    let e = Env::new();
+    let note =
+        json!({"when": "2026-12-10T01:00:00+00:00", "text": "waiting on keys", "via": "page"});
+    e.edit(|st| {
+        st.list_mut(Collection::Todos).extend([
+            json!({"id": 1, "title": "Rotate keys", "since": "2026-12-10T00:00:00+00:00",
+                "size": "15 min", "due": "2026-12-12", "notes": [note]}),
+            json!({"id": 2, "title": "Bare", "since": "2026-12-10T00:00:00+00:00", "notes": []}),
+        ]);
+        st.list_mut(Collection::Decisions).extend([
+            json!({"id": 20, "title": "Thread only", "since": "2026-12-10T00:00:00+00:00",
+                "replies": ["yes", "no"], "page": false}),
+            json!({"id": 21, "title": "On the page", "since": "2026-12-10T00:00:00+00:00", "page": true}),
+        ]);
+    });
+    let page = e.cards(&["--no-github"]);
+    let card = |s: &str| {
+        page["cards"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["subject"] == s)
+            .unwrap()
+            .clone()
+    };
+    let t = card("todo:1");
+    assert_eq!(t["size"], "15 min", "{t}");
+    assert_eq!(t["due"], "2026-12-12", "{t}");
+    assert_eq!(t["notes"], json!([note]), "{t}");
+    let bare = card("todo:2");
+    for k in ["size", "due", "notes"] {
+        assert!(bare.get(k).is_none(), "{k} only when set: {bare}");
+    }
+    assert_eq!(card("decision:20")["page"], false);
+    assert!(card("decision:21").get("page").is_none());
+}

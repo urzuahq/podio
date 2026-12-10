@@ -763,10 +763,16 @@ fn record_item(scan: &mut Scan<'_>, doc: &Value, kind: &str) {
         "accept",
         "apply",
         "urgent",
+        "size",
+        "due",
+        "notes",
     ] {
         if let Some(v) = doc.get(k).filter(|v| is_set(Some(v))) {
             card.insert(k.into(), v.clone());
         }
+    }
+    if doc.get("page") == Some(&Value::Bool(false)) {
+        card.insert("page".into(), json!(false));
     }
     let actions = if kind == "decision" {
         json!(["answer"])

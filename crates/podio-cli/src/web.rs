@@ -55,14 +55,15 @@ pub(crate) struct App {
     busy: Mutex<HashSet<String>>,
     apply_checks: Mutex<HashMap<String, CardCheck>>,
     accept_checks: Mutex<HashMap<String, CardCheck>>,
-    accept_errors: Mutex<HashMap<String, LastTry>>,
+    tries: Mutex<HashMap<String, LastTry>>,
 }
 
-/// An Accept click's failure, shown on its card while the branch tip and config stay the same.
+/// A failed Accept or Apply click, shown on its card while the head and config it ran against
+/// stay the same.
 #[derive(Debug)]
 struct LastTry {
     head: String,
-    config: Option<String>,
+    config: String,
     error: String,
 }
 
@@ -143,6 +144,44 @@ impl App {
         }
     }
 
+    /// Records how a todo's last `kind` (`accept` or `apply`) click ended: a failure is kept, with
+    /// the head and config it ran against, until a click succeeds or either changes.
+    pub(crate) fn note_try(
+        &self,
+        kind: &str,
+        id: &str,
+        head: &str,
+        config: Option<String>,
+        error: Option<&str>,
+    ) {
+        let Ok(mut m) = self.tries.lock() else {
+            return;
+        };
+        let key = format!("{kind}:{id}");
+        match (error, config) {
+            (Some(e), Some(config)) => {
+                m.insert(
+                    key,
+                    LastTry {
+                        head: head.to_string(),
+                        config,
+                        error: clip_tail(e, 500).to_string(),
+                    },
+                );
+            }
+            _ => {
+                m.remove(&key);
+            }
+        }
+    }
+
+    /// The error of a todo's last failed `kind` click, when it ran at this head and config.
+    fn last_try(&self, kind: &str, id: &str, head: Option<&str>, config: Option<&str>) -> Option<String> {
+        let m = self.tries.lock().ok()?;
+        let l = m.get(&format!("{kind}:{id}"))?;
+        (head == Some(l.head.as_str()) && config == Some(l.config.as_str())).then(|| l.error.clone())
+    }
+
     /// Drops a todo's Apply check, so the next build checks its patch again.
     pub(crate) fn forget_apply_check(&self, id: &str) {
         if let Ok(mut m) = self.apply_checks.lock() {
@@ -172,9 +211,12 @@ impl App {
             }
             let id = id.to_string();
             let sha256 = ap["sha256"].as_str().unwrap_or_default().to_string();
-            let check = checked(&self.apply_checks, &id, sha256, now, every, || {
+            let mut check = checked(&self.apply_checks, &id, sha256, now, every, || {
                 crate::records::card::apply_check(ap)
             });
+            if let Some(e) = self.last_try("apply", &id, check["head"].as_str(), ap["sha256"].as_str()) {
+                check["error"] = json!(e);
+            }
             c["id"] = json!(apply_card_id(c, check["head"].as_str()));
             c["apply_check"] = check;
             live.insert(id);
@@ -182,32 +224,18 @@ impl App {
         if let Ok(mut m) = self.apply_checks.lock() {
             m.retain(|k, _| live.contains(k));
         }
+        if let Ok(mut m) = self.tries.lock() {
+            m.retain(|k, _| k.strip_prefix("apply:").is_none_or(|i| live.contains(i)));
+        }
     }
 
-    /// Drops a todo's Accept check, so the next build reads its branch again, and keeps a failed
-    /// try's error to show on the card while its head and config stay the same.
-    pub(crate) fn accept_tried(&self, id: &str, head: &str, error: Option<&str>) {
-        let config = self.accept_checks.lock().ok().and_then(|mut m| {
+    /// Drops a todo's Accept check, so the next build reads its branch again, and returns the
+    /// config it was checked against.
+    pub(crate) fn forget_accept_check(&self, id: &str) -> Option<String> {
+        self.accept_checks.lock().ok().and_then(|mut m| {
             m.remove(id)
                 .and_then(|k| k.check["config"].as_str().map(str::to_string))
-        });
-        if let Ok(mut m) = self.accept_errors.lock() {
-            match error {
-                Some(e) => {
-                    m.insert(
-                        id.to_string(),
-                        LastTry {
-                            head: head.to_string(),
-                            config,
-                            error: e.to_string(),
-                        },
-                    );
-                }
-                None => {
-                    m.remove(id);
-                }
-            }
-        }
+        })
     }
 
     /// Adds `accept_check` to each card with an Accept button: whether it can run, and on which
@@ -235,14 +263,9 @@ impl App {
             let mut check = checked(&self.accept_checks, &id, sha256, now, every, || {
                 accept::accept_check(acc)
             });
-            if let Some(last) = self.accept_errors.lock().ok().and_then(|m| {
-                m.get(&id)
-                    .filter(|l| {
-                        check["head"].as_str() == Some(l.head.as_str())
-                            && l.config.as_deref().is_none_or(|c| check["config"] == c)
-                    })
-                    .map(|l| l.error.clone())
-            }) {
+            if let Some(last) =
+                self.last_try("accept", &id, check["head"].as_str(), check["config"].as_str())
+            {
                 check = accept::with_last_error(check, &last);
             }
             c["id"] = json!(accept_card_id(c, check["head"].as_str()));
@@ -252,8 +275,8 @@ impl App {
         if let Ok(mut m) = self.accept_checks.lock() {
             m.retain(|k, _| live.contains(k));
         }
-        if let Ok(mut m) = self.accept_errors.lock() {
-            m.retain(|k, _| live.contains(k));
+        if let Ok(mut m) = self.tries.lock() {
+            m.retain(|k, _| k.strip_prefix("accept:").is_none_or(|i| live.contains(i)));
         }
     }
 
@@ -378,6 +401,15 @@ pub(crate) fn accept_card_id(card: &Value, head: Option<&str>) -> String {
     format!("{}@{digest}", card["subject"].as_str().unwrap_or_default())
 }
 
+/// The last `max` bytes of `s`, starting on a character boundary.
+fn clip_tail(s: &str, max: usize) -> &str {
+    let mut start = s.len().saturating_sub(max);
+    while !s.is_char_boundary(start) {
+        start += 1;
+    }
+    &s[start..]
+}
+
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
@@ -479,7 +511,7 @@ fn serve(args: Args, ctx: &Ctx) -> Result<(), String> {
             busy: Mutex::new(HashSet::new()),
             apply_checks: Mutex::new(HashMap::new()),
             accept_checks: Mutex::new(HashMap::new()),
-            accept_errors: Mutex::new(HashMap::new()),
+            tries: Mutex::new(HashMap::new()),
         });
         let first = Arc::clone(&app);
         tokio::task::spawn_blocking(move || first.build_once())
