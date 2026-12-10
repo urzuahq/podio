@@ -4,7 +4,7 @@ Status: Planned
 Phase: 5
 Track: rust-port
 Depends-on: MILE-2
-Target: 2026-12-21
+Target: 2026-12-11
 ---
 # 4 — Status page
 
@@ -28,3 +28,4 @@ The page is where the person decides; it depends on every layer before it. RFC-1
 > |---|---|---|
 > | 2026-12-09 | Initial record. | **structural** |
 > | 2026-12-10 | Target moved by RFC-5. | **editorial** |
+> | 2026-12-10 | Target moved to 2026-12-11: the port finishes today and shadow running starts tonight. | **editorial** |

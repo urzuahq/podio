@@ -4,7 +4,7 @@ Status: Planned
 Phase: 6
 Track: rust-port
 Depends-on: MILE-2
-Target: 2026-12-28
+Target: 2026-12-10
 ---
 # 5 — Thread runtime
 
@@ -27,3 +27,4 @@ Threads are launched and held to their profile by these; without them the cutove
 > |---|---|---|
 > | 2026-12-09 | Initial record. | **structural** |
 > | 2026-12-10 | Target moved by RFC-5. | **editorial** |
+> | 2026-12-10 | Target moved to 2026-12-10: the port finishes today and shadow running starts tonight. | **editorial** |
