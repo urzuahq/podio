@@ -4,7 +4,7 @@ Status: Planned
 Phase: 4
 Track: rust-port
 Depends-on: MILE-2
-Target: 2026-12-30
+Target: 2026-12-14
 ---
 # 3 — Settle, audit and gates
 
@@ -27,3 +27,4 @@ Completes settle-with-proof (ADR-3) in the Rust engine.
 > | Date | Change | Class |
 > |---|---|---|
 > | 2026-12-09 | Initial record. | **structural** |
+> | 2026-12-10 | Target moved by RFC-5. | **editorial** |
