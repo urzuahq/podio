@@ -15,6 +15,7 @@ pub(crate) mod ledger;
 mod out;
 pub(crate) use out::{indented, pretty};
 mod send;
+pub(crate) use send::{send_logged, Outgoing};
 mod spend;
 pub(crate) mod time;
 mod waiting;
