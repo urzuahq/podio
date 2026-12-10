@@ -228,6 +228,76 @@ fn printable(c: char) -> bool {
     !(c.is_control() || c.is_whitespace() || format || private)
 }
 
+/// A header line `key: value` that stays one line and one field.
+fn field_ok(key: &str, value: &str) -> bool {
+    FIELD_KEY.is_match(key)
+        && key.chars().count() <= 40
+        && !value.is_empty()
+        && value == py_strip(value)
+        && value.chars().count() <= 300
+        && value.chars().all(printable)
+        && !value.starts_with(['|', '>', '&', '*', '!', '{', '['])
+}
+
+fn strings(v: &Value, n: usize) -> Option<Vec<&str>> {
+    let a = v.as_array().filter(|a| a.len() == n)?;
+    a.iter().map(Value::as_str).collect()
+}
+
+/// Why a stored Accept card can't be written as the page would write it: its record, branch,
+/// `set` and `also` are checked again as `--accept` checked them, since the store is not the
+/// only writer. `reserved` adds the header fields the repo's config gives the button itself.
+pub(crate) fn accept_problem(acc: &Value, reserved: &[String]) -> Option<String> {
+    let record = acc
+        .get("record")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if record_path(record).as_deref() != Some(record) {
+        return Some(format!("{} is not a record path", repr(record)));
+    }
+    let branch = acc
+        .get("branch")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if !BRANCH.is_match(branch) || branch.starts_with('-') || branch.contains("..") {
+        return Some(format!("{} is not a valid branch name", repr(branch)));
+    }
+    let mut managed: Vec<String> = MANAGED_FIELDS.iter().map(|f| (*f).to_string()).collect();
+    managed.extend(reserved.iter().map(|r| r.to_lowercase()));
+    for (name, n, rows) in [("set", 2, acc.get("set")), ("also", 3, acc.get("also"))] {
+        let rows = match rows {
+            None | Some(Value::Null) => continue,
+            Some(Value::Array(rows)) => rows,
+            Some(_) => return Some(format!("{name} is not a list")),
+        };
+        for row in rows {
+            let Some(row) = strings(row, n) else {
+                return Some(format!("a {name} entry is malformed"));
+            };
+            let (key, value) = (row[n - 2], row[n - 1]);
+            if !field_ok(key, value) {
+                return Some(format!(
+                    "{name}: {} is not one header line \"Key: value\"",
+                    repr(&format!("{key}: {value}"))
+                ));
+            }
+            if n == 2 && managed.contains(&key.to_lowercase()) {
+                return Some(format!("set: {key} is set by the Accept button itself"));
+            }
+            if n == 3 {
+                let path = row[0];
+                if record_path(path).as_deref() != Some(path) || path == record {
+                    return Some(format!("also: {} is not another record's path", repr(path)));
+                }
+                if key.eq_ignore_ascii_case("status") {
+                    return Some(format!("also: {key} can't be changed on another record"));
+                }
+            }
+        }
+    }
+    None
+}
+
 /// `[key, value]` from a `--set` or `--also` value, `Key: value` on one line.
 fn parse_field(flag: &str, v: &str, reserved: &[String]) -> Res<Value> {
     let bad = || {
@@ -240,13 +310,7 @@ fn parse_field(flag: &str, v: &str, reserved: &[String]) -> Res<Value> {
         return bad();
     };
     let (key, value) = (py_strip(key), py_strip(value));
-    if !FIELD_KEY.is_match(key)
-        || key.chars().count() > 40
-        || value.is_empty()
-        || value.chars().count() > 300
-        || !value.chars().all(printable)
-        || value.starts_with(['|', '>', '&', '*', '!', '{', '['])
-    {
+    if !field_ok(key, value) {
         return bad();
     }
     if reserved.contains(&key.to_lowercase()) {
@@ -922,7 +986,7 @@ impl Drop for Worktree<'_> {
 
 /// Why `rel` is not a path inside `root` (canonical) reached through no symlink, else None. A
 /// path that doesn't exist yet is checked as far as it does.
-fn outside(root: &Path, rel: &str) -> Option<String> {
+pub(crate) fn outside(root: &Path, rel: &str) -> Option<String> {
     let mut at = root.to_path_buf();
     for part in Path::new(rel).components() {
         let std::path::Component::Normal(part) = part else {
@@ -1300,6 +1364,44 @@ mod tests {
         );
         assert!(outside(&root, "../x").is_some());
         assert!(outside(&root, "/etc/passwd").is_some());
+    }
+
+    #[test]
+    fn a_stored_accept_card_writes_only_known_one_line_fields() {
+        let ok = json!({"record": "docs/rfc/RFC-5-x.md", "branch": "rfc-5",
+            "set": [["Review", "2027-06"]], "also": [["docs/rfc/RFC-4-y.md", "Superseded-by", "RFC-5"]]});
+        assert_eq!(accept_problem(&ok, &[]), None);
+        let with = |k: &str, v: Value| {
+            let mut a = ok.clone();
+            a[k] = v;
+            accept_problem(&a, &["Approvers".into()])
+        };
+        for bad in [
+            json!([["Review", "a\nStatus: Rejected"]]),
+            json!([["Review", "a\rb"]]),
+            json!([["Review", "a\u{0}"]]),
+            json!([["Review", " padded"]]),
+            json!([["Status", "Rejected"]]),
+            json!([["accepted", "2020-01-01"]]),
+            json!([["approvers", "someone"]]),
+            json!([["Bad: key", "x"]]),
+            json!([["Review", 5]]),
+            json!([["Review"]]),
+            json!("Review: x"),
+        ] {
+            assert!(with("set", bad.clone()).is_some(), "set {bad}");
+        }
+        for bad in [
+            json!([["docs/rfc/RFC-4-y.md", "Superseded-by", "x\ny"]]),
+            json!([["docs/rfc/RFC-4-y.md", "status", "Draft"]]),
+            json!([["docs/rfc/RFC-5-x.md", "Superseded-by", "RFC-5"]]),
+            json!([["../RFC-4-y.md", "Superseded-by", "RFC-5"]]),
+            json!([["docs/rfc/notes.md", "Superseded-by", "RFC-5"]]),
+        ] {
+            assert!(with("also", bad.clone()).is_some(), "also {bad}");
+        }
+        assert!(with("record", json!("./docs/rfc/RFC-5-x.md")).is_some());
+        assert!(with("branch", json!("-rf")).is_some());
     }
 
     #[test]

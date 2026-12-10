@@ -2,15 +2,15 @@
 //! the clicking answerer's GitHub login, and push. The repo turns it on with `page.accept` in its
 //! config on the default branch, so a branch can't switch its own repo on.
 
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::LazyLock;
 use std::time::Duration;
 
 use regex::Regex;
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 
+use crate::records::card::{accept_problem, outside};
 use crate::records::common::py_str;
 use crate::records::github::{config_label, gh, repo_config_text, run_bounded};
 
@@ -23,6 +23,8 @@ static BRANCH: LazyLock<Regex> =
 static RECORD: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^([A-Z]+-[0-9]+)(?:-[A-Za-z0-9._-]*)?\.md$").expect("pattern compiles")
 });
+static OID: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[0-9a-f]{40}$").expect("pattern compiles"));
 static FIELD_KEY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^[A-Za-z][A-Za-z0-9-]*(?: [A-Za-z][A-Za-z0-9-]*)?$").expect("pattern compiles")
 });
@@ -399,8 +401,38 @@ impl Drop for Worktree<'_> {
     }
 }
 
-/// Accepts the record a todo's `accept` names. Returns the pushed commit.
-pub(super) fn run(acc: &Value, decider: &str, day: &str, todo_id: &str) -> Result<Done, String> {
+/// The records Accept writes: the record, then each `also` record, once each.
+fn named(acc: &Value) -> Vec<String> {
+    let mut out = vec![py_str(acc.get("record"))];
+    for row in acc
+        .get("also")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let p = row.get(0).and_then(Value::as_str).unwrap_or_default();
+        if !out.iter().any(|x| x == p) {
+            out.push(p.to_string());
+        }
+    }
+    out
+}
+
+fn short(sha: &str) -> &str {
+    sha.get(..7).unwrap_or(sha)
+}
+
+/// A stored Accept card, once every check `todo --accept` made still holds: the checkout and its
+/// GitHub repo, the repo's config, and the branch, which must be a working branch.
+struct Plan<'a> {
+    repo: &'a Path,
+    gh_repo: String,
+    branch: &'a str,
+    setup: Setup,
+    default: String,
+}
+
+fn plan(acc: &Value) -> Result<Plan<'_>, String> {
     let repo_path = acc.get("repo").and_then(Value::as_str).unwrap_or_default();
     let branch = acc
         .get("branch")
@@ -414,6 +446,9 @@ pub(super) fn run(acc: &Value, decider: &str, day: &str, todo_id: &str) -> Resul
     if !valid_branch(branch) || !record_ok(record) || rec_id.is_empty() {
         return Err("this task has no record to accept".into());
     }
+    if let Some(why) = accept_problem(acc, &[]) {
+        return Err(why);
+    }
     let repo = Path::new(repo_path);
     if !repo.is_absolute() || !repo.join(".git").exists() {
         return Err(format!("{repo_path} is not a git checkout on this machine"));
@@ -421,6 +456,13 @@ pub(super) fn run(acc: &Value, decider: &str, day: &str, todo_id: &str) -> Resul
     let gh_repo =
         origin_repo(repo).ok_or_else(|| format!("{repo_path}'s origin is not a GitHub repo"))?;
     let setup = setup(&gh_repo)?;
+    let reserved = [
+        field_for(&setup.decider, record, "Deciders"),
+        field_for(&setup.date, record, "Accepted"),
+    ];
+    if let Some(why) = accept_problem(acc, &reserved) {
+        return Err(why);
+    }
     let default = default_branch(repo, &gh_repo)
         .ok_or_else(|| format!("can't tell {gh_repo}'s default branch"))?;
     if ["main", "master", default.as_str()].contains(&branch) {
@@ -428,17 +470,116 @@ pub(super) fn run(acc: &Value, decider: &str, day: &str, todo_id: &str) -> Resul
             "{branch} is a default branch; the page pushes only to a working branch"
         ));
     }
-    let sha = fetch(repo, branch)?;
-    let (sha, behind) = catch_up(repo, branch, sha, &default);
+    Ok(Plan {
+        repo,
+        gh_repo,
+        branch,
+        setup,
+        default,
+    })
+}
+
+/// Whether a todo's Accept card can run now: `{ok, blocked, head, repo}`. `head` is the branch's
+/// tip on origin and `repo` its GitHub repo; the page's Accept button carries `head`, and a click
+/// on another head is refused.
+pub(crate) fn accept_check(acc: &Value) -> Value {
+    let checked = plan(acc).and_then(|p| {
+        let head = fetch(p.repo, p.branch)?;
+        blobs_at(p.repo, &head, &named(acc))?;
+        Ok((head, p.gh_repo))
+    });
+    match checked {
+        Ok((head, repo)) => json!({"ok": true, "blocked": [], "head": head, "repo": repo}),
+        Err(e) => {
+            let start = e.len().saturating_sub(1000);
+            let e = e.get(start..).unwrap_or(&e).to_string();
+            json!({"ok": false, "blocked": [e], "head": null})
+        }
+    }
+}
+
+/// Accepts the record a todo's `accept` names on `head`, the branch tip the page showed, and
+/// only while each named record is still the file it was there. Returns the pushed commit.
+pub(super) fn run(
+    acc: &Value,
+    head: &str,
+    decider: &str,
+    day: &str,
+    todo_id: &str,
+) -> Result<Done, String> {
+    if !OID.is_match(head) {
+        return Err("the card showed no commit; reload the page".into());
+    }
+    let p = plan(acc)?;
+    let sha = fetch(p.repo, p.branch)?;
+    if sha != head {
+        return Err(format!(
+            "{} moved from {} to {} since the page checked it; nothing was pushed. Reload and look again",
+            p.branch,
+            short(head),
+            short(&sha)
+        ));
+    }
+    let (base, behind) = catch_up(p.repo, p.branch, sha, &p.default);
+    let named = named(acc);
+    let seen = blobs_at(p.repo, head, &named)?;
+    if base != head && blobs_at(p.repo, &base, &named)? != seen {
+        let e = format!(
+            "a record changed on {} since the page checked {}; nothing was pushed. Reload and look again",
+            p.default, p.branch
+        );
+        return Err(behind.map_or(e.clone(), |b| format!("{e}\n{b}")));
+    }
     let done =
-        accept_on(repo, &sha, acc, &setup, decider, day, todo_id).map_err(|e| match &behind {
-            Some(b) => format!("{e}\n{b}"),
-            None => e,
-        })?;
+        accept_on(p.repo, &base, acc, &p.setup, decider, day, todo_id).map_err(
+            |e| match &behind {
+                Some(b) => format!("{e}\n{b}"),
+                None => e,
+            },
+        )?;
     Ok(Done {
-        url: Some(format!("https://github.com/{gh_repo}/commit/{done}")),
+        url: Some(format!("https://github.com/{}/commit/{done}", p.gh_repo)),
         commit: done,
     })
+}
+
+/// The file `rel` names under the worktree, reached through no symlink, so a write can't leave
+/// the worktree through a link the branch carries.
+fn inside(wt: &Path, rel: &str) -> Result<PathBuf, String> {
+    let root = wt
+        .canonicalize()
+        .map_err(|e| format!("can't read the worktree: {e}"))?;
+    if let Some(why) = outside(&root, rel) {
+        return Err(why);
+    }
+    let p = root.join(rel);
+    if !std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_file()) {
+        return Err(format!("{rel} is not a file on the branch"));
+    }
+    Ok(p)
+}
+
+/// The blob of each named record at `sha`; each must be a regular file there.
+fn blobs_at(repo: &Path, sha: &str, named: &[String]) -> Result<Vec<String>, String> {
+    named
+        .iter()
+        .map(|path| {
+            let out = git(repo, &["ls-tree", "-z", sha, "--", path], GIT_TIMEOUT)
+                .map_err(|e| format!("can't read {path}: {e}"))?;
+            let meta = out
+                .split('\0')
+                .filter_map(|e| e.split_once('\t'))
+                .find(|(_, p)| p == path)
+                .map(|(m, _)| m.split(' ').collect::<Vec<_>>())
+                .unwrap_or_default();
+            match meta.as_slice() {
+                [mode, "blob", oid] if matches!(*mode, "100644" | "100755") => {
+                    Ok((*oid).to_string())
+                }
+                _ => Err(format!("{path} is not a file on the branch")),
+            }
+        })
+        .collect()
 }
 
 fn accept_on(
@@ -475,10 +616,7 @@ fn accept_on(
         GIT_TIMEOUT,
     )
     .map_err(|e| format!("worktree failed: {e}"))?;
-    let rec = wt.dir.join(&record);
-    if !rec.is_file() || rec.is_symlink() {
-        return Err(format!("{record} is not on {branch}"));
-    }
+    let rec = inside(&wt.dir, &record).map_err(|e| format!("{e} ({branch})"))?;
     let text = std::fs::read_to_string(&rec).map_err(|e| format!("can't read {record}: {e}"))?;
     let sets: Vec<(String, String)> = pairs(acc.get("set"))
         .into_iter()
@@ -503,14 +641,13 @@ fn accept_on(
         if !record_ok(path) {
             return Err(format!("{path} is not a record path"));
         }
-        let other = wt.dir.join(path);
-        if !other.is_file() || other.is_symlink() {
-            return Err(format!("{path} is not on {branch}"));
-        }
+        let other = inside(&wt.dir, path).map_err(|e| format!("{e} ({branch})"))?;
         let t = std::fs::read_to_string(&other).map_err(|e| format!("can't read {path}: {e}"))?;
         let t = add_to_field(&t, key, value).map_err(|e| format!("{path}: {e}"))?;
         std::fs::write(&other, t).map_err(|e| format!("can't write {path}: {e}"))?;
-        named.push(path.clone());
+        if !named.contains(path) {
+            named.push(path.clone());
+        }
     }
     // The repo's pre-commit hook runs formatters from node_modules, which a fresh worktree lacks.
     let modules = repo.join("node_modules");
@@ -534,26 +671,13 @@ fn accept_on(
         GIT_TIMEOUT,
     )
     .map_err(|e| format!("can't read the worktree: {e}"))?;
-    let dirs: HashSet<String> = named
-        .iter()
-        .map(|p| {
-            Path::new(p)
-                .parent()
-                .map(|d| d.to_string_lossy().into_owned())
-                .unwrap_or_default()
-        })
-        .collect();
     let mut paths = Vec::new();
     for entry in status.split('\0').filter(|e| e.len() > 3) {
         let (code, path) = (&entry[..2], &entry[3..]);
         if path == "node_modules" {
             continue;
         }
-        let parent = Path::new(path)
-            .parent()
-            .map(|d| d.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        if code.trim() != "M" || (!named.iter().any(|n| n == path) && !dirs.contains(&parent)) {
+        if code.trim() != "M" || !named.iter().any(|n| n == path) {
             return Err(format!(
                 "{path} changed outside the records named on the card; nothing was committed"
             ));
@@ -645,6 +769,40 @@ mod tests {
             "---\nSuperseded-by: RFC-1, RFC-2\n---\n"
         );
         assert_eq!(add_to_field(t, "Superseded-by", "RFC-1").unwrap(), t);
+    }
+
+    #[test]
+    fn a_record_behind_a_symlink_is_never_written() {
+        let root = std::env::temp_dir().join(format!("podio-accept-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("docs/rfc")).unwrap();
+        std::fs::create_dir_all(root.join("elsewhere")).unwrap();
+        std::fs::write(root.join("docs/rfc/RFC-1.md"), "x").unwrap();
+        std::fs::write(root.join("elsewhere/RFC-1.md"), "x").unwrap();
+        std::os::unix::fs::symlink(root.join("elsewhere"), root.join("docs/ext")).unwrap();
+        std::os::unix::fs::symlink("RFC-1.md", root.join("docs/rfc/RFC-2.md")).unwrap();
+        let got = inside(&root, "docs/rfc/RFC-1.md");
+        let ext = inside(&root, "docs/ext/RFC-1.md");
+        let link = inside(&root, "docs/rfc/RFC-2.md");
+        let missing = inside(&root, "docs/rfc/RFC-3.md");
+        let dir = inside(&root, "docs/rfc");
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(got.is_ok_and(|p| p.ends_with("docs/rfc/RFC-1.md")));
+        assert!(ext.is_err_and(|e| e.contains("symlink")));
+        assert!(link.is_err_and(|e| e.contains("symlink")));
+        assert!(missing.is_err());
+        assert!(dir.is_err());
+    }
+
+    #[test]
+    fn a_click_without_the_shown_head_or_with_a_bad_field_never_reaches_the_repo() {
+        let acc = json!({"repo": "/nonexistent/podio-accept", "branch": "rfc-5",
+            "record": "docs/rfc/RFC-5-x.md", "id": "RFC-5", "set": [["Review", "a\nStatus: Rejected"]]});
+        let head = "a".repeat(40);
+        let e = run(&acc, "HEAD", "octo", "2026-12-10", "1").unwrap_err();
+        assert!(e.contains("no commit"), "{e}");
+        let e = run(&acc, &head, "octo", "2026-12-10", "1").unwrap_err();
+        assert!(e.contains("not one header line"), "{e}");
     }
 
     #[test]

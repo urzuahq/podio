@@ -123,12 +123,7 @@ fn body_of(card: &Value) -> String {
         }
     }
     if let Some(acc) = card.get("accept").filter(|a| a.is_object()) {
-        let _ = write!(
-            h,
-            "<p class=\"muted\">Accepts <code>{}</code> on <code>{}</code></p>",
-            esc(s(acc, "record")),
-            esc(s(acc, "branch"))
-        );
+        h.push_str(&accept_html(card, acc));
     }
     if let Some(ap) = card.get("apply").filter(|a| a.is_object()) {
         let files: Vec<String> = ap["files"]
@@ -146,6 +141,106 @@ fn body_of(card: &Value) -> String {
         );
     }
     h
+}
+
+/// Everything Accept writes, as its last check found it: the button writes nothing else.
+fn accept_html(card: &Value, acc: &Value) -> String {
+    let check = &card["accept_check"];
+    let mut h = String::from("<dl class=\"accept\">");
+    let mut row = |label: &str, value: String| {
+        let _ = write!(h, "<dt>{label}</dt><dd>{value}</dd>");
+    };
+    let gh_repo = s(check, "repo");
+    let path = format!("<code>{}</code>", esc(s(acc, "repo")));
+    row(
+        "Repo",
+        if gh_repo.is_empty() {
+            path
+        } else {
+            format!(
+                "<code>{}</code> <span class=\"muted\">{path}</span>",
+                esc(gh_repo)
+            )
+        },
+    );
+    let head = s(check, "head");
+    let at = if head.is_empty() {
+        String::new()
+    } else {
+        let short: String = head.chars().take(7).collect();
+        format!(" at <code title=\"{}\">{}</code>", esc(head), esc(&short))
+    };
+    row(
+        "Branch",
+        format!("<code>{}</code>{at}", esc(s(acc, "branch"))),
+    );
+    let id = s(acc, "id");
+    let id = if id.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", esc(id))
+    };
+    row(
+        "Record",
+        format!("<code>{}</code>{id}", esc(s(acc, "record"))),
+    );
+    let rows = |key: &str| -> Vec<Vec<String>> {
+        acc.get(key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_array)
+            .map(|r| r.iter().map(|x| esc(&py_str(Some(x)))).collect())
+            .collect()
+    };
+    let set: Vec<String> = rows("set")
+        .iter()
+        .map(|r| format!("<code>{}</code>", r.join(": ")))
+        .collect();
+    if !set.is_empty() {
+        row("Also sets", set.join("<br>"));
+    }
+    let also: Vec<String> = rows("also")
+        .iter()
+        .map(|r| match r.split_first() {
+            Some((path, line)) => format!("<code>{path}</code>: <code>{}</code>", line.join(": ")),
+            None => String::new(),
+        })
+        .collect();
+    if !also.is_empty() {
+        row("In other records", also.join("<br>"));
+    }
+    h.push_str("</dl>");
+    h
+}
+
+/// The Accept button, pinned to the branch tip its last check found; none while it can't run.
+fn accept_button(card: &Value) -> String {
+    let check = &card["accept_check"];
+    let head = s(check, "head");
+    if check["ok"] != Value::Bool(true) || head.is_empty() {
+        let why: Vec<String> = check["blocked"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|b| esc(&py_str(Some(b))))
+            .collect();
+        return if why.is_empty() {
+            "<span class=\"muted\">Checking the branch…</span>".into()
+        } else {
+            format!(
+                "<span class=\"muted\">Accept is blocked: {}</span>",
+                why.join("; ")
+            )
+        };
+    }
+    let short: String = head.chars().take(7).collect();
+    button(
+        "accept",
+        card,
+        &format!("Accept at {short}"),
+        &[("head", head)],
+    )
 }
 
 /// The Apply button, pinned to the patch and the head its last check found; none while the patch
@@ -220,7 +315,7 @@ fn actions_of(card: &Value) -> String {
                 h.push_str(&button("answer", card, "Send", &[("free", "1")]));
                 h.push_str("</details>");
             }
-            "accept" => h.push_str(&button("accept", card, "Accept", &[])),
+            "accept" => h.push_str(&accept_button(card)),
             "done" => h.push_str(&button("done", card, "Done", &[])),
             "skip" => h.push_str(&button("skip", card, "Not doing", &[])),
             "note" => {
@@ -449,14 +544,47 @@ mod tests {
             "cards": [{"id": "todo:1@x", "subject": "todo:1", "kind": "todo", "category": "accept",
                 "title": "<script>alert(1)</script>", "since": "2026-12-10T00:00:00+00:00",
                 "links": [{"label": "bad", "url": "javascript:alert(1)"}, {"label": "ok", "url": "https://example.com/?a=\"b"}],
-                "actions": ["accept", "done", "skip", "note"]}],
+                "actions": ["done", "skip", "note"]}],
             "merged": [], "domain_items": []});
         let h = page("s<", &doc, "v1");
         assert!(!h.contains("<script>alert"), "title is escaped");
         assert!(h.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
         assert!(!h.contains("javascript:"), "non-web links are dropped");
         assert!(h.contains("href=\"https://example.com/?a=&quot;b\""));
-        assert!(h.contains("data-action=\"accept\""));
+        assert!(h.contains("data-action=\"done\""));
         assert!(h.contains("<title>s&lt; · podio</title>"));
+    }
+
+    #[test]
+    fn an_accept_card_shows_all_it_writes_and_a_button_only_when_checked() {
+        let head = "0123456789abcdef0123456789abcdef01234567";
+        let card = |check: Value| {
+            json!({"id": "todo:1@d", "subject": "todo:1", "kind": "todo", "category": "accept",
+                "title": "Accept RFC-5", "actions": ["accept", "done"],
+                "accept": {"repo": "/w/r", "branch": "rfc-5", "record": "docs/rfc/RFC-5-x.md", "id": "RFC-5",
+                    "set": [["Review", "<b>2027</b>"]], "also": [["docs/rfc/RFC-4-y.md", "Superseded-by", "RFC-5"]]},
+                "accept_check": check})
+        };
+        let ok = card_html(&card(json!({"ok": true, "head": head, "repo": "o/r"})));
+        for shown in [
+            "<code>o/r</code> <span class=\"muted\"><code>/w/r</code></span>",
+            "<code>rfc-5</code> at <code title=\"0123456789abcdef0123456789abcdef01234567\">0123456</code>",
+            "<code>docs/rfc/RFC-5-x.md</code> (RFC-5)",
+            "<code>Review: &lt;b&gt;2027&lt;/b&gt;</code>",
+            "<code>docs/rfc/RFC-4-y.md</code>: <code>Superseded-by: RFC-5</code>",
+            "data-action=\"accept\"",
+            "data-head=\"0123456789abcdef0123456789abcdef01234567\"",
+        ] {
+            assert!(ok.contains(shown), "{shown}: {ok}");
+        }
+        let blocked = card_html(&card(
+            json!({"ok": false, "head": null, "blocked": ["rfc-5 is <gone>"]}),
+        ));
+        assert!(!blocked.contains("data-action=\"accept\""), "{blocked}");
+        assert!(
+            blocked.contains("Accept is blocked: rfc-5 is &lt;gone&gt;"),
+            "{blocked}"
+        );
+        assert!(!card_html(&card(Value::Null)).contains("data-action=\"accept\""));
     }
 }

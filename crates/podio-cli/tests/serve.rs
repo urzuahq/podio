@@ -1044,85 +1044,195 @@ fn git(dir: &Path, args: &[&str], e: &Env) {
     );
 }
 
+const RECORD: &str = "docs/rfc/RFC-5-x.md";
+const OTHER: &str = "docs/rfc/RFC-4-y.md";
+
+/// A GitHub origin (a bare repo `https://github.com/o/r.git` resolves to), a seed clone that
+/// pushes to it, and the checkout the page works in. With `own_commit`, `rfc-5` adds RFC-5 on
+/// top of main; without, RFC-5 is on main and `rfc-5` is main.
+struct Origin {
+    bare: PathBuf,
+    seed: PathBuf,
+    co: PathBuf,
+}
+
+impl Origin {
+    fn new(e: &Env, own_commit: bool) -> Self {
+        let o = Origin {
+            bare: e.dir.join("origin.git"),
+            seed: e.dir.join("seed"),
+            co: e.dir.join("co"),
+        };
+        fs::write(
+            e.dir.join("home/.gitconfig"),
+            format!(
+                "[user]\n\tname = Page Test\n\temail = page@example.com\n[init]\n\tdefaultBranch = main\n[url \"{}\"]\n\tinsteadOf = https://github.com/o/r.git\n",
+                o.bare.display()
+            ),
+        )
+        .unwrap();
+        git(
+            &e.dir,
+            &["init", "--bare", "-q", o.bare.to_str().unwrap()],
+            e,
+        );
+        git(&e.dir, &["init", "-q", o.seed.to_str().unwrap()], e);
+        fs::create_dir_all(o.seed.join("docs/rfc")).unwrap();
+        fs::write(o.seed.join("README.md"), "x\n").unwrap();
+        fs::write(o.seed.join("docs/rfc/README.md"), "# RFCs\n").unwrap();
+        fs::write(
+            o.seed.join(OTHER),
+            "---\nStatus: Accepted\nDate: 2026-11-01\n---\n# 4 — Y\n",
+        )
+        .unwrap();
+        let record = "---\nStatus: Proposed\nDate: 2026-12-01\n---\n# 5 — X\n";
+        if !own_commit {
+            fs::write(o.seed.join(RECORD), record).unwrap();
+        }
+        git(&o.seed, &["add", "."], e);
+        git(&o.seed, &["commit", "-qm", "init"], e);
+        git(
+            &o.seed,
+            &["remote", "add", "origin", o.bare.to_str().unwrap()],
+            e,
+        );
+        git(&o.seed, &["push", "-q", "origin", "main"], e);
+        git(&o.seed, &["checkout", "-qb", "rfc-5"], e);
+        if own_commit {
+            fs::write(o.seed.join(RECORD), record).unwrap();
+            git(&o.seed, &["add", "."], e);
+            git(&o.seed, &["commit", "-qm", "RFC-5"], e);
+        }
+        git(&o.seed, &["push", "-q", "origin", "rfc-5"], e);
+        git(
+            &e.dir,
+            &[
+                "clone",
+                "-q",
+                "https://github.com/o/r.git",
+                o.co.to_str().unwrap(),
+            ],
+            e,
+        );
+        o
+    }
+
+    fn rev(&self, what: &str) -> String {
+        out(&self.bare, &["rev-parse", what])
+    }
+
+    /// A commit on `branch` in the origin, pushed from the seed.
+    fn push(&self, e: &Env, branch: &str, path: &str, text: &str) {
+        git(&self.seed, &["checkout", "-q", branch], e);
+        git(&self.seed, &["pull", "-q", "origin", branch], e);
+        fs::write(self.seed.join(path), text).unwrap();
+        git(&self.seed, &["commit", "-qam", "change"], e);
+        git(&self.seed, &["push", "-q", "origin", branch], e);
+    }
+
+    fn todo(&self, e: &Env, extra: &Value) -> i64 {
+        let mut acc = json!({"repo": self.co.to_str().unwrap(), "branch": "rfc-5", "record": RECORD, "id": "RFC-5"});
+        for (k, v) in extra.as_object().unwrap() {
+            acc[k] = v.clone();
+        }
+        add_todo(e, "Accept RFC-5", &json!({"accept": acc}))
+    }
+}
+
+fn accept_card(s: &Server, id: i64) -> Value {
+    let page = s.get("/cards.json");
+    page.body["page"]["cards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["subject"] == format!("todo:{id}"))
+        .unwrap_or_else(|| panic!("no card for todo {id}: {}", page.text))
+        .clone()
+}
+
+fn accept_body(card: &Value, id: i64) -> Value {
+    json!({"id": id, "head": card["accept_check"]["head"], "card": card["id"]})
+}
+
+fn still_open(e: &Env, id: i64) -> bool {
+    e.state()
+        .list(Collection::Todos)
+        .iter()
+        .find(|t| t["id"] == id)
+        .unwrap()
+        .get("done_at")
+        .is_none()
+}
+
 #[test]
 fn accept_commits_the_status_change_to_the_branch_and_settles_the_todo() {
     let e = Env::new();
-    let bare = e.dir.join("origin.git");
-    let seed = e.dir.join("seed");
-    let co = e.dir.join("co");
-    fs::write(
-        e.dir.join("home/.gitconfig"),
-        format!(
-            "[user]\n\tname = Page Test\n\temail = page@example.com\n[init]\n\tdefaultBranch = main\n[url \"{}\"]\n\tinsteadOf = https://github.com/o/r.git\n",
-            bare.display()
-        ),
-    )
-    .unwrap();
-    git(
-        &e.dir,
-        &["init", "--bare", "-q", bare.to_str().unwrap()],
+    let o = Origin::new(&e, true);
+    let id = o.todo(
         &e,
-    );
-    git(&e.dir, &["init", "-q", seed.to_str().unwrap()], &e);
-    fs::create_dir_all(seed.join("docs/rfc")).unwrap();
-    fs::write(seed.join("README.md"), "x\n").unwrap();
-    git(&seed, &["add", "."], &e);
-    git(&seed, &["commit", "-qm", "init"], &e);
-    git(
-        &seed,
-        &["remote", "add", "origin", bare.to_str().unwrap()],
-        &e,
-    );
-    git(&seed, &["push", "-q", "origin", "main"], &e);
-    git(&seed, &["checkout", "-qb", "rfc-5"], &e);
-    fs::write(
-        seed.join("docs/rfc/RFC-5-x.md"),
-        "---\nStatus: Proposed\nDate: 2026-12-01\n---\n# 5 — X\n",
-    )
-    .unwrap();
-    git(&seed, &["add", "."], &e);
-    git(&seed, &["commit", "-qm", "RFC-5"], &e);
-    git(&seed, &["push", "-q", "origin", "rfc-5"], &e);
-    git(
-        &e.dir,
-        &[
-            "clone",
-            "-q",
-            "https://github.com/o/r.git",
-            co.to_str().unwrap(),
-        ],
-        &e,
-    );
-
-    let id = add_todo(
-        &e,
-        "Accept RFC-5",
-        &json!({"accept": {"repo": co.to_str().unwrap(), "branch": "rfc-5", "record": "docs/rfc/RFC-5-x.md", "id": "RFC-5"}}),
+        &json!({"set": [["Review", "2027-06"]], "also": [[OTHER, "Superseded-by", "RFC-5"]]}),
     );
     let (s, _a) = signed_in(&e);
-    let r = s.post("/accept", json!({"id": id}));
+    let card = accept_card(&s, id);
+    let tip = o.rev("rfc-5");
+    assert_eq!(card["accept_check"]["ok"], true, "{card}");
+    assert_eq!(card["accept_check"]["head"], tip.as_str(), "{card}");
+    assert_eq!(card["accept_check"]["repo"], "o/r", "{card}");
+    let html = s.get("/").text;
+    for shown in [
+        "<code>o/r</code>".to_string(),
+        format!("<code>{}</code>", o.co.display()),
+        format!(
+            "<code>rfc-5</code> at <code title=\"{tip}\">{}</code>",
+            &tip[..7]
+        ),
+        format!("<code>{RECORD}</code> (RFC-5)"),
+        "<code>Review: 2027-06</code>".to_string(),
+        format!("<code>{OTHER}</code>: <code>Superseded-by: RFC-5</code>"),
+        format!("data-head=\"{tip}\""),
+        format!("Accept at {}", &tip[..7]),
+    ] {
+        assert!(html.contains(&shown), "the card shows {shown}: {html}");
+    }
+
+    let body = accept_body(&card, id);
+    for missing in ["head", "card"] {
+        let mut b = body.clone();
+        b.as_object_mut().unwrap().remove(missing);
+        let r = s.post("/accept", b);
+        assert_eq!(r.status, 400, "{missing} is required: {}", r.text);
+    }
+    let mut stale = body.clone();
+    stale["card"] = json!(format!("todo:{id}@2026-12-10T00:00:00+00:00"));
+    let r = s.post("/accept", stale);
+    assert_eq!(r.status, 409, "another card id: {}", r.text);
+    let mut other_head = body.clone();
+    other_head["head"] = json!(HEAD);
+    let r = s.post("/accept", other_head);
+    assert_eq!(r.status, 409, "a head the card didn't show: {}", r.text);
+    assert!(r.text.contains("card changed"), "{}", r.text);
+    assert_eq!(o.rev("rfc-5"), tip, "nothing was pushed");
+
+    let r = s.post("/accept", body.clone());
     assert_eq!(r.status, 200, "{}", r.text);
     let sha = r.body["commit"].as_str().unwrap().to_string();
-    let shown = Command::new("git")
-        .args([
-            "-C",
-            bare.to_str().unwrap(),
-            "show",
-            "rfc-5:docs/rfc/RFC-5-x.md",
-        ])
-        .output()
-        .unwrap();
-    let text = String::from_utf8_lossy(&shown.stdout);
+    assert_eq!(o.rev("rfc-5"), sha);
+    assert_eq!(o.rev("rfc-5^"), tip, "on the shown head");
+    let text = out(&o.bare, &["show", &format!("rfc-5:{RECORD}")]);
     assert!(text.contains("Status: Accepted"), "{text}");
+    assert!(text.contains("Review: 2027-06"), "{text}");
     assert!(
         text.contains("Deciders: me"),
         "the decider is the clicker's GitHub login: {text}"
     );
-    let tip = Command::new("git")
-        .args(["-C", bare.to_str().unwrap(), "rev-parse", "rfc-5"])
-        .output()
-        .unwrap();
-    assert_eq!(String::from_utf8_lossy(&tip.stdout).trim(), sha);
+    let other = out(&o.bare, &["show", &format!("rfc-5:{OTHER}")]);
+    assert!(other.contains("Superseded-by: RFC-5"), "{other}");
+    let mut changed: Vec<String> = out(&o.bare, &["diff", "--name-only", "rfc-5^", "rfc-5"])
+        .lines()
+        .map(str::to_string)
+        .collect();
+    changed.sort();
+    assert_eq!(changed, [OTHER, RECORD], "only the named records changed");
     let st = e.state();
     let t = st
         .list(Collection::Todos)
@@ -1130,17 +1240,156 @@ fn accept_commits_the_status_change_to_the_branch_and_settles_the_todo() {
         .find(|t| t["id"] == id)
         .unwrap();
     assert_eq!(t["done_via"], "page", "{t}");
-    let again = s.post("/accept", json!({"id": id}));
+    let again = s.post("/accept", body);
     assert_eq!(again.status, 409, "{}", again.text);
-    let wts = Command::new("git")
-        .args(["-C", co.to_str().unwrap(), "worktree", "list"])
-        .output()
-        .unwrap();
     assert_eq!(
-        String::from_utf8_lossy(&wts.stdout).lines().count(),
+        out(&o.co, &["worktree", "list"]).lines().count(),
         1,
         "the worktree is cleaned up"
     );
+}
+
+#[test]
+fn accept_refuses_a_branch_that_moved_since_the_card_and_pushes_nothing() {
+    let e = Env::new();
+    let o = Origin::new(&e, true);
+    let id = o.todo(&e, &json!({}));
+    let (s, _a) = signed_in(&e);
+    let card = accept_card(&s, id);
+    o.push(
+        &e,
+        "rfc-5",
+        RECORD,
+        "---\nStatus: Proposed\nDate: 2026-12-01\n---\n# 5 — X, rewritten after the card\n",
+    );
+    let moved = o.rev("rfc-5");
+    let r = s.post("/accept", accept_body(&card, id));
+    assert_eq!(r.status, 409, "{}", r.text);
+    assert!(r.text.contains("moved from"), "{}", r.text);
+    assert_eq!(o.rev("rfc-5"), moved, "nothing was pushed");
+    assert!(still_open(&e, id));
+}
+
+#[test]
+fn accept_refuses_a_record_that_changed_from_the_blob_the_card_showed() {
+    let e = Env::new();
+    let o = Origin::new(&e, false);
+    let id = o.todo(&e, &json!({}));
+    let (s, _a) = signed_in(&e);
+    let card = accept_card(&s, id);
+    let before = o.rev("rfc-5");
+    assert_eq!(card["accept_check"]["head"], before.as_str(), "{card}");
+    o.push(
+        &e,
+        "main",
+        RECORD,
+        "---\nStatus: Proposed\nDate: 2026-12-01\n---\n# 5 — X, rewritten on main\n",
+    );
+    let r = s.post("/accept", accept_body(&card, id));
+    assert_eq!(r.status, 409, "{}", r.text);
+    assert!(r.text.contains("a record changed on main"), "{}", r.text);
+    assert_eq!(o.rev("rfc-5"), before, "nothing was pushed");
+    assert!(still_open(&e, id));
+}
+
+#[test]
+fn accept_refuses_set_and_also_that_are_not_one_known_header_line() {
+    let e = Env::new();
+    let o = Origin::new(&e, true);
+    let bad = [
+        json!({"set": [["Review", "2027\nStatus: Rejected"]]}),
+        json!({"set": [["Review", "2027\u{7}"]]}),
+        json!({"set": [["Status", "Rejected"]]}),
+        json!({"set": [["Deciders", "someone-else"]]}),
+        json!({"set": [["Review: x", "y"]]}),
+        json!({"also": [[OTHER, "Superseded-by", "RFC-5\r\nStatus: Draft"]]}),
+        json!({"also": [[OTHER, "Status", "Superseded"]]}),
+        json!({"also": [[RECORD, "Superseded-by", "RFC-5"]]}),
+    ];
+    let ids: Vec<i64> = bad.iter().map(|b| o.todo(&e, b)).collect();
+    let (s, _a) = signed_in(&e);
+    let tip = o.rev("rfc-5");
+    for (id, b) in ids.iter().zip(&bad) {
+        let card = accept_card(&s, *id);
+        assert_eq!(card["accept_check"]["ok"], false, "{b}: {card}");
+        assert!(card["accept_check"]["head"].is_null(), "{b}: {card}");
+        let r = s.post(
+            "/accept",
+            json!({"id": id, "head": tip, "card": card["id"]}),
+        );
+        assert_eq!(r.status, 409, "{b}: {}", r.text);
+    }
+    let html = s.get("/").text;
+    assert!(
+        !html.contains("data-action=\"accept\""),
+        "no Accept button: {html}"
+    );
+    assert!(html.contains("Accept is blocked"), "{html}");
+    assert_eq!(o.rev("rfc-5"), tip, "nothing was pushed");
+}
+
+#[test]
+fn accept_refuses_a_change_prepare_makes_beside_the_record() {
+    let e = Env::new();
+    let cfg =
+        base64_std("page:\n  accept:\n    prepare: \"sh -c 'echo index >> docs/rfc/README.md'\"\n");
+    fs::write(
+        e.dir.join("gh/contents.json"),
+        json!({"content": cfg}).to_string(),
+    )
+    .unwrap();
+    let o = Origin::new(&e, true);
+    let id = o.todo(&e, &json!({}));
+    let (s, _a) = signed_in(&e);
+    let card = accept_card(&s, id);
+    let tip = o.rev("rfc-5");
+    let r = s.post("/accept", accept_body(&card, id));
+    assert_eq!(r.status, 409, "{}", r.text);
+    assert!(
+        r.text
+            .contains("docs/rfc/README.md changed outside the records named"),
+        "{}",
+        r.text
+    );
+    assert_eq!(o.rev("rfc-5"), tip, "nothing was pushed");
+    assert!(still_open(&e, id));
+}
+
+#[test]
+fn accept_never_writes_through_a_symlinked_folder() {
+    let e = Env::new();
+    let o = Origin::new(&e, true);
+    let outside = e.dir.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    let theirs = "---\nStatus: Proposed\nDate: 2026-12-01\n---\n# 5 — not in the repo\n";
+    fs::write(outside.join("RFC-5-x.md"), theirs).unwrap();
+    std::os::unix::fs::symlink(&outside, o.seed.join("docs/ext")).unwrap();
+    git(&o.seed, &["add", "docs/ext"], &e);
+    git(&o.seed, &["commit", "-qm", "link"], &e);
+    git(&o.seed, &["push", "-q", "origin", "rfc-5"], &e);
+    let id = o.todo(&e, &json!({"record": "docs/ext/RFC-5-x.md"}));
+    let (s, _a) = signed_in(&e);
+    let card = accept_card(&s, id);
+    let tip = o.rev("rfc-5");
+    assert_eq!(card["accept_check"]["ok"], false, "{card}");
+    assert!(
+        card["accept_check"]["blocked"][0]
+            .as_str()
+            .unwrap()
+            .contains("docs/ext/RFC-5-x.md is not a file on the branch"),
+        "{card}"
+    );
+    let r = s.post(
+        "/accept",
+        json!({"id": id, "head": tip, "card": card["id"]}),
+    );
+    assert_eq!(r.status, 409, "{}", r.text);
+    assert_eq!(
+        fs::read_to_string(outside.join("RFC-5-x.md")).unwrap(),
+        theirs,
+        "the file behind the link is untouched"
+    );
+    assert_eq!(o.rev("rfc-5"), tip, "nothing was pushed");
 }
 
 fn gate_pr(e: &Env, head: &str, approved: u64) {

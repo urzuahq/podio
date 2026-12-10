@@ -44,7 +44,7 @@ Every key is optional, and a missing `page` key means off. Unknown keys under `p
 `true`, or an object, lets the Accept button accept a decision record on a working branch, as the person who clicks. It sets `Status: Accepted`, writes the date and the clicker's login, runs `prepare` and `check`, commits and pushes. Accept never targets the default branch.
 
 - `check`: a shell command. `{record}` is replaced with the record's path. A non-zero exit refuses the acceptance and shows the output.
-- `prepare`: a shell command run before `check`. It may change only files in the named records' folders. Any other change, or any new untracked file, refuses the acceptance.
+- `prepare`: a shell command run before `check`. It may change only the named records (the record and each `also` record), so the page pushes nothing the card didn't show. Any other change, or any new untracked file, refuses the acceptance.
 - `from`: the statuses a record may move from. It must not contain `Accepted`.
 - `decider`: the header field the clicker's login goes in. Either a field name, or a map of record folder to field name, where the longest matching folder wins and `""` matches everything. It can be renamed but never turned off: an accepted record always names who accepted it.
 - `date`: the header field for the acceptance date, in the same form as `decider`. An existing field is rewritten in place; a missing one is inserted after `Date`.
