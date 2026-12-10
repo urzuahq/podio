@@ -386,6 +386,22 @@ mod tests {
     }
 
     #[test]
+    fn audit_level_and_its_old_name_must_agree() {
+        let both = |l: &str, s: &str| {
+            RepoConfig::from_yaml(&format!("audit:\n  level: {l}\n  strategy: {s}\n"))
+                .and_then(|c| c.validate())
+        };
+        assert!(
+            both("full", "full").is_ok(),
+            "the same level under both names is fine"
+        );
+        assert!(
+            both("full", "trust").is_err(),
+            "different levels under the two names"
+        );
+    }
+
+    #[test]
     fn errors_name_the_field() {
         let err = RepoConfig::from_yaml("page:\n  accept:\n    chek: x\n")
             .unwrap_err()
