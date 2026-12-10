@@ -11,7 +11,7 @@ use serde_json::{json, Map, Value};
 
 use super::clock;
 use super::common::{die, domain_of, now, out, py_str, repr, text, Res};
-use super::derive::unrecorded_merge_cards;
+use super::derive::todo_open;
 use super::github::{config_label, gh, repo_config_text};
 use crate::scope::Ctx;
 use crate::settings;
@@ -790,20 +790,27 @@ fn prepare(url: &str, sha: &str, need_open: bool) -> Result<(Pr, Vec<Gate>), Str
     Ok((pr, gates))
 }
 
-fn pr_index(st: &State, url: &str, actor: &Actor) -> Result<usize, String> {
-    let Some(i) = st
-        .list(Collection::Prs)
-        .iter()
-        .position(|p| text(p, "url") == Some(url))
-    else {
-        let carded = unrecorded_merge_cards(st).iter().any(|(_, u)| u == url);
-        let fix = if carded {
-            format!("it has a card but no record; its owner runs `podio ready {url}@<head>` again, or central runs `podio pr add {url} --garita -`")
-        } else {
-            format!("run `podio pr add {url} --garita -` first")
-        };
-        return Err(format!("{url} isn't recorded; {fix}"));
+/// The PR's row, recorded unclassified first when an open Merge card names it, as `podio ready`
+/// would have: a card filed before `todo add --merge` recorded its PR has no row.
+fn pr_index(st: &mut State, url: &str, actor: &Actor) -> Result<usize, String> {
+    let find = |st: &State| {
+        st.list(Collection::Prs)
+            .iter()
+            .position(|p| text(p, "url") == Some(url))
     };
+    let unrecorded = || format!("{url} isn't recorded; run `podio pr add {url} --garita -` first");
+    if find(st).is_none() {
+        let card = st
+            .list(Collection::Todos)
+            .iter()
+            .find(|t| todo_open(t) && t.get("merge").and_then(|m| text(m, "url")) == Some(url))
+            .ok_or_else(unrecorded)?;
+        let dom = text(card, "domain")
+            .filter(|d| !d.is_empty())
+            .map(str::to_string);
+        super::pr::record_unclassified(st, url, dom.as_deref());
+    }
+    let i = find(st).ok_or_else(unrecorded)?;
     let rec = &st.list(Collection::Prs)[i];
     if let Some(dom) = domain_of(actor) {
         match rec.get("domain") {
@@ -1014,7 +1021,7 @@ fn evaluate(
     scope_off(&mut gates, ctx.scope().unwrap_or_default());
     let mut store = ctx.open().or_else(die)?;
     let mut st = store.read()?;
-    let rec = match pr_index(&st, url, actor) {
+    let rec = match pr_index(&mut st, url, actor) {
         Ok(i) => st.list(Collection::Prs)[i].clone(),
         Err(e) => return Ok(Err(e)),
     };
@@ -1325,7 +1332,7 @@ pub(crate) fn request(
         Err(e) => return (500, json!({"error": e})),
     };
     let old = match store.read() {
-        Ok(st) => match pr_index(&st, url, actor) {
+        Ok(mut st) => match pr_index(&mut st, url, actor) {
             Ok(i) => st.list(Collection::Prs)[i]
                 .get("gates")
                 .and_then(|g| g.get(name))
