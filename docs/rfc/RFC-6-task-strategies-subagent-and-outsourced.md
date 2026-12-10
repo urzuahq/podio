@@ -1,7 +1,8 @@
 ---
 Stable-Id: 01M9G65WBSQE9EVQP9PZJPFFW6
-Status: Draft
+Status: Accepted
 Date: 2026-12-10
+Accepted: 2026-12-10
 Author: beauwilliams
 Deciders: beauwilliams
 ---
