@@ -1,9 +1,7 @@
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{CommandFactory, Parser, Subcommand};
-use podio_contracts::Task;
 use podio_receipts::PullHead;
 use serde_json::json;
 
@@ -18,6 +16,7 @@ mod records;
 mod relay;
 mod scope;
 mod settings;
+mod tasks;
 
 const USAGE: u8 = 2;
 
@@ -59,24 +58,10 @@ enum Cmd {
         #[arg(long, default_value = ".")]
         checkout: PathBuf,
     },
-    /// Work with task contracts (task.v1).
+    /// Work with task contracts (task.v1), and dispatch and follow them through a strategy.
     Task {
         #[command(subcommand)]
-        command: TaskCmd,
-    },
-}
-
-#[derive(Subcommand)]
-enum TaskCmd {
-    /// Validate a task and print its content id, or the errors.
-    Check {
-        /// A task file, or `-` for stdin.
-        file: PathBuf,
-    },
-    /// Print the task as an executor receives it: `internal` removed.
-    Redact {
-        /// A task file, or `-` for stdin.
-        file: PathBuf,
+        command: tasks::Cmd,
     },
 }
 
@@ -104,10 +89,7 @@ fn main() -> ExitCode {
             pr,
             checkout,
         } => verify(&receipt, &pr, &checkout),
-        Cmd::Task { command } => match command {
-            TaskCmd::Check { file } => task_check(&file),
-            TaskCmd::Redact { file } => task_redact(&file),
-        },
+        Cmd::Task { command } => tasks::run(command, &cli.ctx),
     }
 }
 
@@ -131,44 +113,4 @@ fn verify(path: &Path, pr: &PullHead, checkout: &Path) -> ExitCode {
         json!({"receipt": id, "verified": problems.is_empty(), "problems": problems})
     );
     ExitCode::from(u8::from(!problems.is_empty()))
-}
-
-fn read_task(file: &Path) -> Result<Task, String> {
-    let mut text = String::new();
-    if file == Path::new("-") {
-        std::io::stdin()
-            .read_to_string(&mut text)
-            .map_err(|e| format!("can't read stdin: {e}"))?;
-    } else {
-        text = std::fs::read_to_string(file)
-            .map_err(|e| format!("can't read {}: {e}", file.display()))?;
-    }
-    Task::from_json(&text).map_err(|e| e.to_string())
-}
-
-fn task_failed(error: String) -> ExitCode {
-    println!("{}", json!({"ok": false, "errors": [error]}));
-    ExitCode::from(1)
-}
-
-fn task_check(file: &Path) -> ExitCode {
-    match read_task(file).and_then(|t| t.id().map_err(|e| e.to_string())) {
-        Ok(id) => {
-            println!("{}", json!({"ok": true, "id": id}));
-            ExitCode::SUCCESS
-        }
-        Err(e) => task_failed(e),
-    }
-}
-
-fn task_redact(file: &Path) -> ExitCode {
-    match read_task(file) {
-        Ok(task) => {
-            let redacted =
-                serde_json::to_string_pretty(&task.redacted()).expect("a task serializes");
-            println!("{redacted}");
-            ExitCode::SUCCESS
-        }
-        Err(e) => task_failed(e),
-    }
 }

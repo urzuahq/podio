@@ -12,6 +12,11 @@ publish.workspace = true
 name = "podio"
 path = "src/main.rs"
 
+# Runs its own main: the same binary is the mock Task Market CLI the tests point podio at.
+[[test]]
+name = "task_market"
+harness = false
+
 [dependencies]
 clap.workspace = true
 fancy-regex.workspace = true

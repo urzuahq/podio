@@ -456,6 +456,28 @@
         },
         "reviewer": {"$ref": "#/$defs/optString"},
         "payout_ref": {"$ref": "#/$defs/optString"},
+        "repo": {"$ref": "#/$defs/repo"},
+        "provider": {"type": "string", "minLength": 1},
+        "override": {"type": "boolean"},
+        "content_id": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+        "market": {"type": "object"},
+        "candidates": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["submission", "repo", "pr", "head"],
+            "properties": {
+              "submission": {"type": "string"},
+              "worker": {"type": "string"},
+              "repo": {"type": "string"},
+              "pr": {"$ref": "#/$defs/prUrl"},
+              "head": {"$ref": "#/$defs/sha"},
+              "repo_matches": {"type": "boolean"},
+              "winner": {"type": "boolean"}
+            },
+            "additionalProperties": false
+          }
+        },
         "dispatched_at": {"$ref": "#/$defs/time"},
         "updated": {"$ref": "#/$defs/time"}
       },

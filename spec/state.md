@@ -294,7 +294,15 @@ Each says whether the running engine already has it. All are optional to a reade
 | `deliverable` | `{repo, pr, head}` or null | The pinned PR head the work is at. | the engine, from `collect` or the settlement |
 | `reviewer` | string or null | The reviewer whose recommendation counted (`review` rule). | the engine, from `collect` |
 | `payout_ref` | string or null | The executor's payout reference. | the engine, from `collect` or `confirm` |
+| `repo` | `owner/name` | The task's repo; a deliverable in another repo is not recorded. | the engine, at dispatch |
+| `provider` | string | The adapter: `taskmarket` or `command`. | the engine, at dispatch |
+| `override` | bool | `--strategy` chose the strategy rather than `routing.default`. | the engine, at dispatch |
+| `content_id` | `sha256:<hex>` | The task document's content id ([task.md](task.md#content-id)). | the engine, at dispatch |
+| `market` | object | The provider's last report: its `state`, when it was `checked`, and its own detail. | the engine, from `dispatch`, `status`, `collect` |
+| `candidates` | list of `{submission, worker, repo, pr, head, repo_matches, winner}` | Each submission's pinned pull request head. | the engine, from `collect` |
 | **`dispatched_at`**, `updated` | time | | the engine |
+
+`executor` holds the strategy's name (RFC-6 renamed executors to strategies; the field keeps its name). `status` moves `state` forward only: `open` keeps `dispatched`, `working`, `submitted` and `accepted` make it `running`, `expired` makes it `failed` and `cancelled` makes it `cancelled`; `collect` makes it `collected` once any submission is in. A task is dispatched again only as a higher `attempt`, and only once its row is `failed` or `cancelled`.
 
 The task document, the settlement and `settle`'s steps are not copied into the row: the settlement is its `settlement` event (keyed by task id) and the verdict its state. The running engine has `settlement` events but no `tasks` collection.
 

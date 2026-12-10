@@ -2,7 +2,7 @@
 
 Status: draft. Schema: [`schema/task.v1.schema.json`](../schema/task.v1.schema.json).
 
-A domain hands a piece of work to a task agent as a task: one JSON object that holds everything the agent needs and everything the domain will check it against. The same document goes to any executor, a subagent on the same machine or an agent elsewhere. The agent ends with a [settlement](settlement.md).
+A domain hands a piece of work to a task agent as a task: one JSON object that holds everything the agent needs and everything the domain will check it against. The same document goes to any strategy, a subagent on the same machine or an agent elsewhere. The agent ends with a [settlement](settlement.md).
 
 ## Fields
 
@@ -39,4 +39,39 @@ A task's content id is `sha256:` and the lowercase hex SHA-256 of its canonical 
 - `podio task check <file|->` prints `{"ok":true,"id":"sha256:..."}` and exits 0, or `{"ok":false,"errors":[...]}` and exits 1.
 - `podio task redact <file|->` prints the redacted task as JSON and exits 0, or the same `{"ok":false,...}` and exits 1 when the task is invalid.
 
-Both read stdin for `-`, print JSON on stdout and nothing on stderr.
+`check` and `redact` read stdin for `-`, print JSON on stdout and nothing on stderr.
+
+- `podio task dispatch <file|-> [--strategy <name>] [--domain <name>]` hands the task to a strategy (below) and records it in the scope's task table ([state.md](state.md#tasks-rfc-4-new)). Without `--strategy` it uses `routing.default`; with it, the row records `override: true`. A domain actor owns what it dispatches; central names the domain with `--domain`.
+- `podio task status <id>` asks the strategy where the task is and records it; `podio task collect <id>` reads the submitted work and records each submission's pinned pull request head; `podio task show <id>` prints the row.
+- `podio task confirm <id>` and `podio task cancel <id>` refuse for now and send nothing: confirming pays a worker, and podio confirms only after the review checks of RFC-4 section 4 (MILE-7).
+
+These print JSON on stdout. A refusal from the adapter or the market prints `{"ok":false,"error",...,"detail"}` on stdout and exits 1; any other refusal is `podio: <why>` on stderr, exit 1.
+
+## Strategies
+
+A strategy (RFC-6) is set with `strategies.<name>.*` keys in scope config ([config.md](config.md)). `subagent` and `outsourced` are built in under those names; another name needs `strategies.<name>.kind`.
+
+- `subagent` runs on the scope's own machines; `dispatch` refuses it, since the domain launches it in its harness.
+- `outsourced` posts through a provider: `taskmarket` (the default) or `command` with `strategies.<name>.command`. Its trust rule is `review`. A private task never goes to it.
+- `command` is a strategy of its own: `strategies.<name>.command` and `strategies.<name>.trust` (`receipts` or `review`).
+
+### The adapter protocol
+
+A provider is a program run as `<command...> <verb>` with one JSON object on stdin and one on stdout (RFC-4 section 3). A non-zero exit or a response with `error` is a refusal; podio reports it and records nothing.
+
+| Verb | Request | Response |
+|---|---|---|
+| `dispatch` | `{task, strategy, idempotency_key}`: the redacted task | `{handle, state?, market?}` |
+| `status` | `{handle}` | `{state, next, market?}`, `state` one of `open`, `working`, `submitted`, `accepted`, `expired`, `cancelled` |
+| `collect` | `{handle}` | `{state, deliverable, submissions, review, payout, reviewer_trust, market?}`; `deliverable` is null or `{repo, pr, head}`, each submission may carry `pull_request: {repo, pr, head}` |
+| `confirm`, `cancel` | `{handle}` | `{state, ref}` |
+
+`idempotency_key` is derived from the scope, the strategy and the task's content id, so re-running a dispatch that failed partway re-presents the same write instead of making a second one. `market` is the provider's own detail, kept on the row as is.
+
+### The taskmarket provider
+
+It runs the Task Market CLI, `<strategies.<name>.cli...> --network <strategies.<name>.network> task ...` (default `taskmarket` on `PATH`, network `base-sepolia`), with `TASKMARKET_IDEMPOTENCY_KEY` set to the dispatch's key.
+
+- `dispatch` is `task create --mode bounty`: the description is the brief, then the acceptance criteria, checks, scope and how to deliver (a pull request against `base.ref` from `base.commit`, submitted as a `pull_request` artifact); `--reward` is the task's reward, which must be in `USDC` and within `strategies.<name>.spend.runner_cap` when set; `--duration` is the hours left before `deadline`, rounded down, or `strategies.<name>.duration`; `--accept pull_request:required,repo=<repo>,baseBranch=<base.ref>`.
+- `status` is `task get`: `open`, or `claimed` and `worker_selected`, are `submitted` once a submission is in; `pending_approval`, `review`, `appealing` and `disputed` are `submitted`; `completed` is `accepted`.
+- `collect` is `task get` and `task submissions`. The winner is the award's submission, or the latest unrejected entry of the awarded worker when the award names none; the deliverable is its pull request, and only when that is in the task's repo.
