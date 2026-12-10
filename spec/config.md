@@ -69,6 +69,7 @@ Every number the engine uses is a key with a default. A key is read from **repo 
 | `hosts.probe_timeout` | `duration` | `25s` | `scope` | how long one host's health probe may run |
 | `hosts.disk_warn_percent` | `integer` | `10` | `scope` | a disk with less than this percent free is a warning |
 | `kit.pull_timeout` | `duration` | `60s` | `scope` | how long one host's fast-forward of the kit may run |
+| `install.timeout` | `duration` | `120s` | `scope` | how long one step of a host's binary install (a copy or a remote script) may run |
 | `status.first_port` | `integer` | `8780` | `scope` | the first local port a status page may take |
 | `status.ports` | `integer` | `200` | `scope` | how many ports from status.first_port a status page may take |
 | `page.changes_shown` | `integer` | `12` | `scope` | how many recent changes the status page lists |

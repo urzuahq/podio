@@ -629,6 +629,13 @@ pub(crate) static KEYS: &[Key] = &[
         "how long one host's fast-forward of the kit may run",
     ),
     key(
+        "install.timeout",
+        Kind::Duration { never: false },
+        "\"120s\"",
+        Where::Scope,
+        "how long one step of a host's binary install (a copy or a remote script) may run",
+    ),
+    key(
         "status.first_port",
         Kind::Integer {
             min: 1024,

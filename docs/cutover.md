@@ -20,6 +20,7 @@ sets `PODIO_FALLBACK`, `PODIO_STATE_ROOT`, `PODIO_STATE_FILE`, `PODIO_HOSTS_FILE
 | `scripts/systemd/podio-shadow-nightly.{service,timer}` | Runs the nightly replay at 00:10 UTC. Not installed |
 | `scripts/cutover_conformance.py` | Drives reads and a sequence of record writes through the running engine and this one, each on its own copy of one snapshot of a store, with expiry neutralised, and diffs outputs and resulting stores. Differences are declared and tested, not ignored (section 4) |
 | `scripts/shadow_install.sh` | Writes the wrapper files under `$HOME`. It never touches `~/.local/bin/podio` |
+| `podio install` | Puts one release binary on every machine `hosts.json` lists and repoints each machine's `~/.local/bin/podio` at it. See "Installing a release binary" |
 | `scripts/cutover_rollback_test.sh` | Rehearses shadow → cutover → rollback in a temp HOME with a temp store |
 
 ### What gets shadowed
@@ -88,7 +89,8 @@ The primary is the current pinned wrapper. The candidate is a release build of `
 includes this change.
 
 ```sh
-# The candidate: a release build of main.
+# The candidate: a release build of main. The binary is copied by hand here, not with `podio install`,
+# because `podio install` rewrites ~/.local/bin/podio and this step must leave it alone.
 git -C ~/code/podio fetch origin && git -C ~/code/podio checkout --detach origin/main
 cargo build --release --locked --manifest-path ~/code/podio/Cargo.toml
 sha=$(git -C ~/code/podio rev-parse --short HEAD)
@@ -203,16 +205,91 @@ Exit criteria for the shadow week:
 - No `candidate-timeout`.
 - Every nightly summary is `ok`, or its `diff_places` are explained.
 
+## Installing a release binary
+
+`podio install` is the one way to put a release binary on every machine a scope lists. It builds
+nothing: it takes a release binary and installs it as it is.
+
+```sh
+podio install [--scope S] [--binary PATH] [--host H]... [--init] [--dry-run]
+```
+
+- `--binary` defaults to the running executable. The binary's name is `podio-<sha>`, where `<sha>`
+  is the build sha in `podio --version` (`podio 0.1.0 (<sha>)`). `build.rs` takes it from
+  `git rev-parse --short HEAD`, or from `PODIO_BUILD_SHA` when building without a checkout. A
+  binary whose `--version` has no sha is refused.
+- The machines are those in `PODIO_HOSTS_FILE` (default `~/.config/podio/hosts.json`), or this
+  machine alone when there is no file. A host with `"local": true` is installed directly; any other
+  goes over `ssh` and `scp`, with the ssh options the relay uses (`PODIO_RELAY_SSH` names the ssh
+  program). `--host` limits the run to named machines (the host's `name` or `ssh` value). Machines
+  run in parallel, and each one's timeouts are `hosts.connect_timeout` and `install.timeout`.
+
+On each machine, in order, stopping at the first failure:
+
+1. Reads `~/.local/bin/podio` and decides before anything is copied. It must be a podio wrapper: a
+   regular file starting `#!` whose last line is `exec "$HOME/.local/lib/podio/podio-<old sha>" "$@"`
+   (an absolute path in place of `$HOME` is accepted and kept). A missing file, a symlink (say, to
+   another engine) or any other script is refused unless `--init` is given. The shadow wrapper is
+   always refused: its candidate is set by `shadow_install.sh`.
+2. Copies the binary to `~/.local/lib/podio/.podio-<sha>.part`, checks its sha256 on the machine
+   against the local one, sets mode 755 and renames it to `~/.local/lib/podio/podio-<sha>`. A
+   mismatch deletes the copy and fails the machine; nothing else on it has changed.
+3. Backs up the wrapper to `~/.local/lib/podio/wrapper-<old sha>.sh`, then replaces
+   `~/.local/bin/podio` (by rename) with the same text but a new `exec` line. Every other line,
+   including the `PODIO_FALLBACK` and `PODIO_*` exports, is kept byte for byte.
+4. Appends one line to `~/.local/lib/podio/ROLLBACK`: `<utc time> podio-<old> -> podio-<sha>: <command>`.
+5. Runs `~/.local/bin/podio --version` and fails the machine if its answer doesn't name the sha.
+
+`--init` is for a machine with no podio wrapper. It writes the default wrapper, which is the
+cutover wrapper without `PODIO_KIT`:
+
+```sh
+#!/bin/sh
+export PODIO_STATE_ROOT="$HOME/.local/share/orchestration" PODIO_STATE_FILE=orch.db
+export PODIO_HOSTS_FILE="$HOME/.config/orchestration/hosts.json"
+export PODIO_SPOOL="$HOME/.local/share/orchestration/spool"
+export PODIO_LEGACY_REPO_CONFIG=.orch/config.yml
+export PODIO_CONFIG_ROOT="$HOME/.config/orchestration"
+exec "$HOME/.local/lib/podio/podio-<sha>" "$@"
+```
+
+Add `export PODIO_KIT=<kit>` by hand if the kit isn't at `~/.config/podio/kit`. What `--init` replaces
+is kept: a script is copied to `wrapper-before-<sha>.sh`, a symlink's target goes into the
+rollback command.
+
+The output is one JSON line per machine, `{"host", "ok", "sha", "previous", "rollback"}`, plus
+`version` after a run, `error` on a failure and `plan` with `"dry_run": true` under `--dry-run`.
+`previous` is the old sha (`null` when there was no podio wrapper) and `rollback` is the command
+that puts the old wrapper back, the same one the machine's `ROLLBACK` file holds:
+
+| Before | `rollback` |
+|---|---|
+| a podio wrapper | `cp -p ~/.local/lib/podio/wrapper-<old sha>.sh ~/.local/bin/podio` |
+| a script, under `--init` | `cp -p ~/.local/lib/podio/wrapper-before-<sha>.sh ~/.local/bin/podio` |
+| a symlink, under `--init` | `ln -sfn <target> ~/.local/bin/podio` |
+| nothing, under `--init` | `rm ~/.local/bin/podio` |
+
+The exit code is 1 if any machine failed. `--dry-run` reads each machine's wrapper and prints
+the same lines with the steps it would take, changing nothing, so a refusal shows up there too.
+`podio install` copies and rewrites; it doesn't start or stop anything, so restart relay user
+services afterwards.
+
 ## 2. Cutover (MILE-6, What)
 
 The user tags a release, and these steps run on the day:
 
-1. Build the release binary from the tag. On every machine:
-   `install -m 0755 podio ~/.local/lib/podio/podio-<tag>`.
-2. Run `shadow_install.sh --candidate ~/.local/lib/podio/podio-<tag>` on every machine, so each one
-   has `podio.pinned` and a `candidate` wrapper pointing at the release.
-3. Stop shadowing and switch: `cp -p ~/.local/lib/podio/candidate ~/.local/bin/podio`. Calls now
-   run on the Rust engine. There is no `PODIO_FALLBACK`, so nothing falls back.
+1. Build the release binary from the tag on central. On every machine, stop shadowing:
+   `cp -p ~/.local/bin/podio.pinned ~/.local/bin/podio`. `podio install` refuses a shadow wrapper.
+2. From central, `podio install --binary <release> --dry-run`, then the same without `--dry-run`.
+   Every machine in `hosts.json` now has `~/.local/lib/podio/podio-<tag sha>` checked against its
+   sha256, and a wrapper that runs it with today's exports. The JSON for each machine says whether
+   it worked and carries its rollback command. Fix any machine that failed and run again with
+   `--host`.
+3. On every machine, run `shadow_install.sh --candidate ~/.local/lib/podio/podio-<tag sha>`, so each
+   one has the `candidate` wrapper pointing at the release, and switch:
+   `cp -p ~/.local/lib/podio/candidate ~/.local/bin/podio`. Calls now run on the Rust engine.
+   There is no `PODIO_FALLBACK`, so nothing falls back. The rollback in section 3 still applies:
+   `podio.pinned` is today's wrapper.
 4. Hooks point at it. The session-start and pre-tool hooks (`podio prompt-hook`, `podio guard-hook`)
    must call `~/.local/bin/podio`, not the Python engine. Check every harness's settings for hook
    commands that name the old engine's path, and fix them. Restart relay user services so they
@@ -251,7 +328,8 @@ The store's format and path don't change at cutover: both engines read and write
 `orch.db`. Rollback therefore touches only the command and the repo config path:
 
 1. On every machine: `cp -p ~/.local/bin/podio.pinned ~/.local/bin/podio`. This restores the old
-   pin, `PODIO_FALLBACK` and `PODIO_LEGACY_REPO_CONFIG=.orch/config.yml`.
+   pin, `PODIO_FALLBACK` and `PODIO_LEGACY_REPO_CONFIG=.orch/config.yml`. Each machine's
+   `~/.local/lib/podio/ROLLBACK` also holds what `podio install` changed there, with the command that undoes it.
 2. Put the old engine's entry point back on PATH, if step 5 of the cutover removed it, and revert
    hook commands that step 4 changed. Restart relay user services. On urzuahq's machines that is:
    - **Hooks** (devbox and devbox2): `cp -p ~/.claude/settings.json.orch-hooks.bak ~/.claude/settings.json`

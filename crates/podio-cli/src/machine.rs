@@ -12,6 +12,7 @@ use crate::scope::Ctx;
 mod doctor;
 pub(crate) mod exec;
 pub(crate) mod hosts;
+mod install;
 mod launch;
 pub(crate) mod security;
 pub(crate) mod status;
@@ -59,6 +60,8 @@ pub(crate) enum Cmd {
     Status(status::Args),
     /// Start a T3 thread with a tier's filled prompt.
     Launch(launch::Args),
+    /// Put one release binary on every machine hosts.json lists, behind each machine's ~/.local/bin/podio wrapper.
+    Install(install::Args),
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -77,6 +80,7 @@ pub(crate) fn run(cmd: Cmd, ctx: &Ctx) -> ExitCode {
         Cmd::Security(a) => security::run(ctx, &a),
         Cmd::Status(a) => status::run(&sys, ctx, &a),
         Cmd::Launch(a) => launch::run(&sys, ctx, &a),
+        Cmd::Install(a) => install::run(&sys, ctx, &a),
     };
     match done {
         Ok(()) => ExitCode::SUCCESS,

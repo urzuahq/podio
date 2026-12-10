@@ -263,7 +263,7 @@ mod tests {
         use clap::CommandFactory;
         let known = crate::Cli::command();
         for cmd in [
-            "hosts", "kit", "doctor", "security", "status", "launch", "build", "pull",
+            "hosts", "kit", "doctor", "security", "status", "launch", "build", "pull", "install",
         ] {
             assert_eq!(is_unknown(&known, &os(&[cmd])), Some(false), "{cmd}");
         }
