@@ -1,0 +1,3 @@
+audit:
+  level: by-class
+  classes: {routine: trust, standard: sample, guarded: full}

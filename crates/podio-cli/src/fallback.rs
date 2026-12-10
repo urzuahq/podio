@@ -67,16 +67,27 @@ const UNPORTED: &[(&str, &str, &str)] = &[
     ("thread", "retire-stewards", ""),
 ];
 
+/// `config` with no arguments or `key=value` fields is the running engine's; this engine's
+/// forms are `--defaults`, `get` and `set`.
+fn legacy_config(words: &[&str]) -> bool {
+    words.first() == Some(&"config")
+        && !matches!(
+            words.get(1),
+            Some(&("get" | "set" | "--defaults" | "--repo" | "-h" | "--help"))
+        )
+}
+
 fn unported_form(args: &[OsString]) -> bool {
     let words: Vec<&str> = args.iter().filter_map(|a| a.to_str()).collect();
-    UNPORTED.iter().any(|(c, v, flag)| {
-        words.first() == Some(c)
-            && (v.is_empty() || words.get(1) == Some(v))
-            && (flag.is_empty()
-                || words
-                    .iter()
-                    .any(|w| w == flag || w.strip_prefix(flag).is_some_and(|r| r.starts_with('='))))
-    })
+    legacy_config(&words)
+        || UNPORTED.iter().any(|(c, v, flag)| {
+            words.first() == Some(c)
+                && (v.is_empty() || words.get(1) == Some(v))
+                && (flag.is_empty()
+                    || words.iter().any(|w| {
+                        w == flag || w.strip_prefix(flag).is_some_and(|r| r.starts_with('='))
+                    }))
+        })
 }
 
 /// Leading `--scope`/`-s` and `--as` options, as the variables they stand for, and the arguments
@@ -172,6 +183,28 @@ mod tests {
         ])));
         assert!(!unported_form(&os(&["thread", "list"])));
         assert!(!unported_form(&os(&["prove", "--", "cargo", "test"])));
+    }
+
+    #[test]
+    fn config_forms_split_between_the_engines() {
+        for old in [
+            &["config"][..],
+            &["config", "title=x"],
+            &["config", "a=1", "b=2"],
+        ] {
+            assert!(
+                unported_form(&os(old)),
+                "{old:?} stays with the running engine"
+            );
+        }
+        for new in [
+            &["config", "--defaults"][..],
+            &["config", "get", "audit.level"],
+            &["config", "set", "audit.sample", "5"],
+            &["config", "--repo", "o/r", "get", "audit.level"],
+        ] {
+            assert!(!unported_form(&os(new)), "{new:?} is this engine's");
+        }
     }
 
     #[test]

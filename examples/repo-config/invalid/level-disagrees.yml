@@ -1,0 +1,3 @@
+audit:
+  strategy: full
+  level: trust

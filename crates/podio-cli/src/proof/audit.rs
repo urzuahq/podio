@@ -16,6 +16,7 @@ use super::{
 };
 use crate::records::github::{config_label, repo_config_text};
 use crate::scope::Ctx;
+use crate::settings;
 
 const STRATEGIES: [&str; 5] = ["trust", "sample", "adaptive", "by-class", "full"];
 const SETUP_FAILED: u8 = 2;
@@ -65,22 +66,27 @@ pub(super) struct AuditConfig {
 
 impl Default for AuditConfig {
     fn default() -> Self {
+        let n = |k: &str| settings::number(&settings::default_value(k)).expect("a numeric default");
         AuditConfig {
-            strategy: "by-class".into(),
-            sample: 10,
-            classes: vec![
-                ("routine".into(), "trust".into()),
-                ("standard".into(), "sample".into()),
-                ("guarded".into(), "full".into()),
-            ],
+            strategy: settings::default_value("audit.level")
+                .as_str()
+                .expect("a text default")
+                .into(),
+            sample: n("audit.sample"),
+            classes: settings::default_value("audit.classes")
+                .as_object()
+                .expect("a map default")
+                .iter()
+                .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
+                .collect(),
             setup: None,
-            adaptive_after: 5,
-            trusted_sample: 10,
-            timeout: 3600,
-            git_timeout: 60,
-            fetch_timeout: 600,
-            unshallow_timeout: 1200,
-            output_tail: 3000,
+            adaptive_after: n("audit.adaptive_after"),
+            trusted_sample: n("audit.trusted_sample"),
+            timeout: n("audit.timeout"),
+            git_timeout: n("audit.git_timeout"),
+            fetch_timeout: n("audit.fetch_timeout"),
+            unshallow_timeout: n("audit.unshallow_timeout"),
+            output_tail: n("audit.output_tail"),
         }
     }
 }
@@ -139,7 +145,7 @@ pub(super) fn parse_config(repo: &str, text: Option<&str>) -> (AuditConfig, Opti
     let Some(cfg) = cfg.as_object() else {
         return invalid();
     };
-    let strategy = match cfg.get("strategy") {
+    let strategy = match crate::settings::repo_raw(&doc, "audit.level") {
         None => Some("by-class"),
         Some(v) => v.as_str().filter(|s| STRATEGIES.contains(s)),
     };
@@ -866,5 +872,15 @@ mod tests {
         assert!(w.unwrap().contains("audit.setup must be"));
         let (_, w) = parse_config("o/r", Some("audit: [\n"));
         assert!(w.unwrap().contains("doesn't parse"));
+    }
+
+    #[test]
+    fn audit_level_is_read_and_strategy_is_its_alias() {
+        for text in ["audit: {level: full}", "audit: {strategy: full}"] {
+            let (cfg, warn) = parse_config("o/r", Some(text));
+            assert_eq!((cfg.strategy.as_str(), warn), ("full", None), "{text}");
+        }
+        let (cfg, _) = parse_config("o/r", Some("audit: {strategy: full, level: trust}"));
+        assert_eq!(cfg.strategy, "trust", "the new name wins");
     }
 }

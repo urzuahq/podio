@@ -62,6 +62,9 @@
         "strategy": {
           "$ref": "#/$defs/strategy"
         },
+        "level": {
+          "$ref": "#/$defs/strategy"
+        },
         "sample": {
           "type": "integer",
           "minimum": 1,
