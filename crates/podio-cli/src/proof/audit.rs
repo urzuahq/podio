@@ -145,6 +145,9 @@ pub(super) fn parse_config(repo: &str, text: Option<&str>) -> (AuditConfig, Opti
     let Some(cfg) = cfg.as_object() else {
         return invalid();
     };
+    if matches!((cfg.get("level"), cfg.get("strategy")), (Some(a), Some(b)) if a != b) {
+        return invalid();
+    }
     let strategy = match crate::settings::repo_raw(&doc, "audit.level") {
         None => Some("by-class"),
         Some(v) => v.as_str().filter(|s| STRATEGIES.contains(s)),
@@ -880,7 +883,8 @@ mod tests {
             let (cfg, warn) = parse_config("o/r", Some(text));
             assert_eq!((cfg.strategy.as_str(), warn), ("full", None), "{text}");
         }
-        let (cfg, _) = parse_config("o/r", Some("audit: {strategy: full, level: trust}"));
-        assert_eq!(cfg.strategy, "trust", "the new name wins");
+        let (cfg, warn) = parse_config("o/r", Some("audit: {strategy: full, level: trust}"));
+        assert!(warn.is_some(), "disagreeing names make the config invalid");
+        assert_eq!(cfg.strategy, "full");
     }
 }

@@ -71,10 +71,12 @@ const UNPORTED: &[(&str, &str, &str)] = &[
 /// forms are `--defaults`, `get` and `set`.
 fn legacy_config(words: &[&str]) -> bool {
     words.first() == Some(&"config")
-        && !matches!(
-            words.get(1),
-            Some(&("get" | "set" | "--defaults" | "--repo" | "-h" | "--help"))
-        )
+        && !words.get(1).is_some_and(|w| {
+            matches!(
+                *w,
+                "get" | "set" | "--defaults" | "--repo" | "-h" | "--help"
+            ) || w.starts_with("--repo=")
+        })
 }
 
 fn unported_form(args: &[OsString]) -> bool {
@@ -202,6 +204,7 @@ mod tests {
             &["config", "get", "audit.level"],
             &["config", "set", "audit.sample", "5"],
             &["config", "--repo", "o/r", "get", "audit.level"],
+            &["config", "--repo=o/r", "get", "audit.level"],
         ] {
             assert!(!unported_form(&os(new)), "{new:?} is this engine's");
         }

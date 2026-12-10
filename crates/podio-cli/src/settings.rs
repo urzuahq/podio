@@ -207,31 +207,31 @@ pub(crate) static KEYS: &[Key] = &[
     ),
     key(
         "audit.timeout",
-        Kind::Duration,
-        "\"3600s\"",
+        COUNT,
+        "3600",
         Where::Repo,
-        "how long the setup, and then the command, may each run",
+        "seconds the setup, and then the command, may each run",
     ),
     key(
         "audit.git_timeout",
-        Kind::Duration,
-        "\"60s\"",
+        COUNT,
+        "60",
         Where::Repo,
-        "git's plain reads during an audit",
+        "seconds for git's plain reads during an audit",
     ),
     key(
         "audit.fetch_timeout",
-        Kind::Duration,
-        "\"600s\"",
+        COUNT,
+        "600",
         Where::Repo,
-        "a fetch or the worktree checkout",
+        "seconds for a fetch or the worktree checkout",
     ),
     key(
         "audit.unshallow_timeout",
-        Kind::Duration,
-        "\"1200s\"",
+        COUNT,
+        "1200",
         Where::Repo,
-        "unshallowing a shallow clone",
+        "seconds for unshallowing a shallow clone",
     ),
     key(
         "audit.output_tail",
@@ -292,8 +292,9 @@ pub(crate) struct Resolved {
     pub key: &'static Key,
     pub value: Value,
     pub source: Source,
-    /// A stored value that failed validation and was skipped.
-    pub problem: Option<String>,
+    /// A layer set the key to something that fails validation; nothing below it answers.
+    pub invalid: bool,
+    pub problems: Vec<String>,
 }
 
 fn matches(pattern: &str, name: &str) -> bool {
@@ -361,9 +362,8 @@ fn validate(key: &Key, v: &Value) -> Result<(), String> {
             s == "always"
                 || s == "on-pull"
                 || s.strip_prefix("max-age:").is_some_and(|n| {
-                    !n.is_empty()
+                    n.bytes().next().is_some_and(|b| (b'1'..=b'9').contains(&b))
                         && n.bytes().all(|b| b.is_ascii_digit())
-                        && n.parse::<u64>().is_ok_and(|m| m > 0)
                 })
         }),
     };
@@ -464,7 +464,6 @@ pub(crate) fn resolve(
     let names: Vec<String> = std::iter::once(canon)
         .chain(key.aliases.iter().map(|a| (*a).to_string()))
         .collect();
-    let mut problem = None;
     let layers = [
         (
             repo.and_then(Value::as_object),
@@ -477,28 +476,49 @@ pub(crate) fn resolve(
         let Some(root) = root.filter(|_| allowed) else {
             continue;
         };
-        if let Some(v) = names
+        let set: Vec<(&String, &Value)> = names
             .iter()
-            .find_map(|n| at(root, n).filter(|v| !v.is_null()))
-        {
-            match validate(key, v) {
-                Ok(()) => {
-                    return Ok(Resolved {
-                        key,
-                        value: v.clone(),
-                        source,
-                        problem,
-                    })
-                }
-                Err(e) => problem = Some(format!("{} config: {e}", source.label())),
-            }
+            .filter_map(|n| at(root, n).filter(|v| !v.is_null()).map(|v| (n, v)))
+            .collect();
+        let Some((_, first)) = set.first() else {
+            continue;
+        };
+        let mut problems: Vec<String> = set
+            .iter()
+            .filter_map(|(n, v)| {
+                validate(key, v)
+                    .err()
+                    .map(|e| format!("{} config: {n}: {e}", source.label()))
+            })
+            .collect();
+        if set.iter().any(|(_, v)| v != first) {
+            problems.push(format!(
+                "{} config: {} disagree; set one",
+                source.label(),
+                names.join(" and ")
+            ));
         }
+        let invalid = !problems.is_empty();
+        let value = match (invalid, key.name.starts_with("audit.")) {
+            (false, _) => (*first).clone(),
+            // An invalid audit config makes the audit run every receipt.
+            (true, true) if key.name == "audit.level" => json!("full"),
+            (true, _) => Value::Null,
+        };
+        return Ok(Resolved {
+            key,
+            value,
+            source,
+            invalid,
+            problems,
+        });
     }
     Ok(Resolved {
         key,
         value: default_of(key),
         source: Source::Default,
-        problem,
+        invalid: false,
+        problems: Vec::new(),
     })
 }
 
@@ -570,8 +590,11 @@ fn entry(r: &Resolved) -> Value {
     if !r.key.aliases.is_empty() {
         o.insert("aliases".into(), json!(r.key.aliases));
     }
-    if let Some(p) = &r.problem {
-        o.insert("problem".into(), json!(p));
+    if r.invalid {
+        o.insert("invalid".into(), json!(true));
+    }
+    if !r.problems.is_empty() {
+        o.insert("problems".into(), json!(r.problems));
     }
     Value::Object(o)
 }
@@ -739,15 +762,38 @@ mod tests {
     }
 
     #[test]
-    fn a_stored_value_of_the_wrong_type_falls_through_with_a_problem() {
+    fn a_stored_value_of_the_wrong_type_is_invalid_and_does_not_fall_through() {
         let meta = json!({"writes": {"refuse_before": "yes"}});
         let meta = meta.as_object().expect("an object");
         let r = resolve("writes.refuse_before", None, meta).expect("known key");
-        assert_eq!((r.value, r.source), (json!(false), Source::Default));
+        assert_eq!(
+            (r.value, r.source, r.invalid),
+            (Value::Null, Source::Scope, true)
+        );
         assert!(
-            r.problem.is_some_and(|p| p.contains("true or false")),
+            r.problems.iter().any(|p| p.contains("true or false")),
             "no problem named"
         );
+    }
+
+    #[test]
+    fn an_invalid_audit_level_reads_as_the_audit_runs_it() {
+        let repo = json!({"audit": {"level": "weekly"}});
+        let r = resolve("audit.level", Some(&repo), &no_meta()).expect("known key");
+        assert_eq!((r.value, r.invalid), (json!("full"), true));
+        let both = json!({"audit": {"strategy": "full", "level": "trust"}});
+        let r = resolve("audit.level", Some(&both), &no_meta()).expect("known key");
+        assert!(r.invalid && r.problems.len() == 1, "{:?}", r.problems);
+        let bad = json!({"audit": {"strategy": "x", "level": "y"}});
+        let r = resolve("audit.level", Some(&bad), &no_meta()).expect("known key");
+        assert_eq!(r.problems.len(), 3, "{:?}", r.problems);
+        let r = resolve(
+            "audit.timeout",
+            Some(&json!({"audit": {"timeout": "30m"}})),
+            &no_meta(),
+        )
+        .expect("known key");
+        assert!(r.invalid, "timeouts are whole seconds");
     }
 
     #[test]
@@ -761,6 +807,10 @@ mod tests {
         assert!(parse_input(k("audit.sample"), "x").is_err(), "not a number");
         assert_eq!(parse_input(k("page.stale_after"), "90m"), Ok(json!("90m")));
         assert_eq!(parse_input(k("audit.timeout"), "90"), Ok(json!(90)));
+        assert!(
+            parse_input(k("audit.timeout"), "30m").is_err(),
+            "whole seconds only"
+        );
         assert!(
             parse_input(k("page.stale_after"), "soon").is_err(),
             "not a duration"

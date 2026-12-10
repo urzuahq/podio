@@ -2,7 +2,7 @@
 
 Status: draft. Source: RFC-5 section 6; the registry is `crates/podio-cli/src/settings.rs`, and a test keeps this table equal to it.
 
-Every number the engine uses is a key with a default. A key is read from **repo config** (`.podio/config.yml`, on the repo's default branch), then **scope config** (the scope store's meta), then its **default**, where the key allows that layer (the `where` column). A stored value of the wrong type is skipped with a `problem` note, and the next layer answers.
+Every number the engine uses is a key with a default. A key is read from **repo config** (`.podio/config.yml`, on the repo's default branch), then **scope config** (the scope store's meta), then its **default**, where the key allows that layer (the `where` column). A value of the wrong type is not skipped: the layer that set it answers with `value: null`, `invalid: true` and its `problems`, because the engine does not fall back past a bad setting. An invalid `audit.level` reads as `full`, which is what the audit runs.
 
 | Key | Type | Default | Where | What it sets |
 |---|---|---|---|---|
@@ -18,10 +18,10 @@ Every number the engine uses is a key with a default. A key is read from **repo 
 | `audit.setup` | `text` | `unset` | `repo` | shell command run in the fresh audit worktree before the check |
 | `audit.adaptive_after` | `integer` | `5` | `repo` | clean audits before adaptive drops to sampling |
 | `audit.trusted_sample` | `integer` | `10` | `repo` | 1 in N once an agent is trusted |
-| `audit.timeout` | `duration` | `3600s` | `repo` | how long the setup, and then the command, may each run |
-| `audit.git_timeout` | `duration` | `60s` | `repo` | git's plain reads during an audit |
-| `audit.fetch_timeout` | `duration` | `600s` | `repo` | a fetch or the worktree checkout |
-| `audit.unshallow_timeout` | `duration` | `1200s` | `repo` | unshallowing a shallow clone |
+| `audit.timeout` | `integer` | `3600` | `repo` | seconds the setup, and then the command, may each run |
+| `audit.git_timeout` | `integer` | `60` | `repo` | seconds for git's plain reads during an audit |
+| `audit.fetch_timeout` | `integer` | `600` | `repo` | seconds for a fetch or the worktree checkout |
+| `audit.unshallow_timeout` | `integer` | `1200` | `repo` | seconds for unshallowing a shallow clone |
 | `audit.output_tail` | `integer` | `3000` | `repo` | characters of output kept with a mismatch or a failed setup |
 | `writes.refuse_before` | `bool` | `false` | `scope` | refuse a write before it happens (opt-in) |
 | `domains.<name>.prs` | `text` | `self` | `scope` | who manages a domain's PRs: self, or another domain |
