@@ -175,6 +175,14 @@ mod tests {
     }
 
     #[test]
+    fn brief_is_never_handed_off() {
+        use clap::CommandFactory;
+        let known = crate::Cli::command();
+        assert_eq!(is_unknown(&known, &os(&["brief", "todo:1"])), Some(false));
+        assert_eq!(is_unknown(&known, &os(&["brief", "--policy"])), Some(false));
+    }
+
+    #[test]
     fn a_global_missing_its_value_hands_nothing_off() {
         assert!(split_globals(&os(&["--scope"])).is_none());
     }

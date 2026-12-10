@@ -66,8 +66,8 @@ pub(crate) fn stamp(actor: &Actor, before: &State, after: &mut State) -> Result<
 }
 
 /// Event kinds the commands a domain or task runs write: gates, the guard, receipts, settlements,
-/// audits and lessons (spec/state.md, Actors and ownership).
-const AGENT_EVENTS: [&str; 14] = [
+/// audits, lessons and briefs (spec/state.md, Actors and ownership).
+const AGENT_EVENTS: [&str; 15] = [
     "gate.state",
     "gate.triggered",
     "guard.denied",
@@ -82,6 +82,7 @@ const AGENT_EVENTS: [&str; 14] = [
     "audit.void",
     "domain.lesson",
     "steward.lesson",
+    "brief",
 ];
 
 /// Whether `actor` may log an event of `kind` about `key` outside a record change.
@@ -96,6 +97,14 @@ pub(crate) fn check_event(actor: &Actor, kind: &str, key: Option<&str>) -> Resul
         Actor::Domain(dom) if kind.ends_with(".lesson") && key != Some(dom.as_str()) => Err(
             Error::denied(actor, format!("log a lesson for {}", key.unwrap_or("-"))),
         ),
+        Actor::Domain(_) | Actor::Task(_)
+            if kind == "brief" && key != Some(actor.to_string().as_str()) =>
+        {
+            Err(Error::denied(
+                actor,
+                format!("log a brief for {}", key.unwrap_or("-")),
+            ))
+        }
         _ => Ok(()),
     }
 }

@@ -37,6 +37,7 @@ const ALLOWED: &[(&str, Option<&[&str]>)] = &[
     ("settle", None),
     ("receipt-add", None),
     ("gate", Some(&["run", "status"])),
+    ("brief", None),
 ];
 const TASK_COMMANDS: &[&str] = &["proof", "receipt-add"];
 const LONG_COMMANDS: &[(&str, u64)] = &[
@@ -915,6 +916,7 @@ const STATE_COMMANDS: &[&str] = &[
     "settle",
     "receipt-add",
     "gate",
+    "brief",
 ];
 
 /// Whether a state command for `ctx` goes through the relay rather than to a store here.

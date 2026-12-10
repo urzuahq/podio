@@ -51,6 +51,9 @@ The meta table read as one object is `$defs.meta`. Unknown meta keys are kept as
 | `policy_set` | time | | Last policy change. | the engine |
 | `policy_via` | object | `{}` | Per policy key: `{via: chat or page, by, when, decision}`. A loosened value counts only with `via: page`. | the engine |
 | `pr_owners` | object | | `<owner/repo>` or `*` to the domain that owns PR work for it (see Ownership). | central |
+| **Report** | | | | |
+| `report.freshness` | `always`, `on-pull`, `max-age:<minutes>` | `always` | When an agent runs `podio brief` before listing items to the person; `podio brief --policy` prints it. | central |
+| `report.github` | boolean | `false` | Whether `podio brief` reads the live state of PRs from GitHub (costs API calls); `--github` and `--no-github` override it. | central |
 | **Wake** | | | | |
 | `central_wake` | `never`, `urgent`, `default` | `default` | Which messages wake central; the rest wait in its inbox. | central |
 | `central_pull` | `ask`, `hourly`, `hourly-until-idle` | `ask` | Central's pull cadence. | central |
@@ -201,6 +204,7 @@ Other kinds record things that happened outside the records, each written on its
 | `proof.verified`, `proof.rejected` | receipt id | `{receipt, pr, head, problems}` |
 | `settlement` | task id | `{settlement, task, outcome, verified, problems, ...}` |
 | `audit.result`, `audit.skipped`, `audit.setup_failed`, `audit.void` | receipt id | the audit's result, or `{receipt, why}` for a void |
+| `brief` | the briefing actor | `{upto, items}`: the highest event id the brief had read, and how many items it covered |
 | `gate.triggered`, `gate.state`, `gate.skipped` | PR url | `{gate, head, by}`, `{gate, head, from, to, why}` |
 | `merge.approved`, `merge.awaiting`, `merge.queued`, `merge.auto_on`, `merge.auto_off`, `merge.ejected`, `merge.done`, `merge.failed`, `merge.override`, `merge.strategy_fallback`, `merge.batch` | PR url | `{todo, head, by, ...}` |
 | `approve.done`, `approve.failed` | PR url | `{todo, head, by, ...}` |
@@ -229,7 +233,7 @@ An actor is `central`, or `<tier>/<name>`: `domain/<name>`, `task/<name>`, `user
 - **PRs.** A PR has one owning domain, `pr.domain`. `pr add` by a domain sets itself as owner. A domain may also take a tracked PR that has no owning domain (`pr.domain` null): `pr add` on it sets the domain as owner. A domain may hand a PR it owns (or a new one) to the domain `pr_owners` names for the repo (or `*`); the PR then records `handed_by`. Central may set any owner.
 - **What a domain's commands also touch.** Beyond the above, a domain's commands may: raise `meta.seq` and set `idle_since` and `pull_needed_since`; append to `changes` and `inbox`; add or update deploys whose `domain` is its own; add messages to central and update them while they stay addressed to central. Messages carry no sender, so "its own messages" is checked by `to`, not by sender.
 - **The person** acts through the page as `user/<login>`, and only if the login is in `answerers`: answering a decision, Done, Not doing and notes on a todo, and the card buttons. In the store that is: updating decisions and todos (never adding or removing them), appending to `changes` and `inbox`, raising `meta.seq`, and the policy meta keys. Loosening a policy counts only from the page; which fields each button may set is the command's rule, not the store's.
-- **Events outside a record change.** A domain or task may log only `gate.state`, `gate.triggered`, `guard.denied`, `guard.would_deny`, `proof.*` (`receipt`, `verified`, `rejected`), `settlement`, `audit.*` (`result`, `skipped`, `setup_failed`, `void`) and lessons; a domain logs lessons only keyed by its own name.
+- **Events outside a record change.** A domain or task may log only `gate.state`, `gate.triggered`, `guard.denied`, `guard.would_deny`, `proof.*` (`receipt`, `verified`, `rejected`), `settlement`, `audit.*` (`result`, `skipped`, `setup_failed`, `void`), `brief` and lessons; a domain logs lessons only keyed by its own name.
 - **A task** (`task/<name>`) changes no records; it may only append events. What it reports reaches the store through its domain.
 - **The engine's processes** (`kit/<part>`) may change what central may.
 
@@ -282,3 +286,14 @@ Each says whether the running engine already has it. All are optional to a reade
 | **`dispatched_at`**, `updated` | time | | the engine |
 
 The task document, the settlement and `settle`'s steps are not copied into the row: the settlement is its `settlement` event (keyed by task id) and the verdict its state. The running engine has `settlement` events but no `tasks` collection.
+
+### Brief: re-reading state before reporting to the person
+
+`podio brief [ITEM...] [--github|--no-github] [--since <RFC 3339>] [--force]` prints the current state of the items an agent is about to mention, and what changed since that actor's last brief. An item is `todo:<id>`, `decision:<id>`, `deploy:<id>`, `pr:<owner>/<repo>#<n>` or a PR URL; with none it covers everything open.
+
+- An item is `stale` when it is no longer something to ask the person about: a todo done or skipped, a decision answered, closed or superseded, a PR merged or closed, a deploy finished, an item gone from the store, or a todo whose PR has ended.
+- `changed` lists every todo, decision, PR and deploy another actor changed since the caller's last brief (or `--since`), from the event log, with what changed (`done`, `skipped`, `answered`, `closed`, `merged`, `repinned`, ...), who and when. The caller's own changes are left out.
+- A brief appends one `brief` event keyed by the actor (a domain may log only its own key); its `upto` is the highest non-brief event id it read, and the next brief reads from there. A brief that finds no non-brief event since the actor's last one writes nothing. A brief that finds nothing recorded yet reports nothing as changed.
+- With GitHub on, the PRs of all items are read in one GraphQL call. A failure there is reported as `github: {status: "unavailable", reason}` and the brief still returns the store's state, with `status: "partial"`.
+- `podio brief config [--freshness <value>] [--github <bool>]` sets `meta.report`, merging only the fields given; it is central's, as every other meta write outside a domain's own keys.
+- `report.freshness` is read by the agents' prompts through `podio brief --policy`. With `max-age:<minutes>`, a brief with no items, no `--since` and no `--force` that finds the actor's last brief younger than that prints `fresh: true` and records nothing.
