@@ -538,14 +538,7 @@ struct Worktree {
 
 impl Drop for Worktree {
     fn drop(&mut self) {
-        let path = self.path.to_string_lossy().into_owned();
-        git(
-            &self.checkout,
-            &["worktree", "remove", "--force", &path],
-            &[],
-            self.limit,
-        );
-        let _ = std::fs::remove_dir_all(&self.path);
+        super::run::remove_worktree(&self.checkout, &self.path, self.limit);
     }
 }
 
@@ -594,6 +587,7 @@ fn run_audit(a: &Audit<'_>) -> R<Value> {
         path: temp_dir()?,
         limit: secs(a.cfg.fetch_timeout),
     };
+    super::run::track_worktree(&wt.checkout, &wt.path);
     let wt_path = wt.path.to_string_lossy().into_owned();
     let (ok, _, err) = git(
         &checkout,
@@ -663,6 +657,11 @@ fn run_audit(a: &Audit<'_>) -> R<Value> {
     })
 }
 
+/// Whether a receipt made on `made_on` came from another machine; an unknown host on either side doesn't count.
+fn made_elsewhere(made_on: &str, here: &str) -> bool {
+    !made_on.is_empty() && !here.is_empty() && made_on != here
+}
+
 pub(super) fn run(ctx: &Ctx, a: Args) -> R<u8> {
     let scope = scope_of(ctx)?;
     let actor = actor(ctx, false)?;
@@ -676,7 +675,7 @@ pub(super) fn run(ctx: &Ctx, a: Args) -> R<u8> {
         .map(|h| super::py_str(Some(h)))
         .unwrap_or_default();
     let relayed = |rec: &Value| crate::records::common::is_set(rec.get("relayed_from"));
-    if !relayed(&rec) && !made_on.is_empty() && made_on != hostname() {
+    if !relayed(&rec) && made_elsewhere(&made_on, &hostname()) {
         rec["relayed_from"] = made_on.into();
     }
     if relayed(&rec) && a.void.is_none() {
@@ -781,6 +780,14 @@ mod tests {
 
     const HIT: &str = "sha256:0000000a00000000000000000000000000000000000000000000000000000000";
     const MISS: &str = "sha256:0000000b00000000000000000000000000000000000000000000000000000000";
+
+    #[test]
+    fn an_unknown_host_is_never_relayed() {
+        assert!(!made_elsewhere("", "box"), "unknown maker");
+        assert!(!made_elsewhere("box", ""), "unknown here");
+        assert!(!made_elsewhere("box", "box"), "same host");
+        assert!(made_elsewhere("other", "box"), "another host");
+    }
 
     #[test]
     fn by_class_picks_the_class_strategy() {

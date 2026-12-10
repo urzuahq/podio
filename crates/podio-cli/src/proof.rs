@@ -257,7 +257,21 @@ fn receipt_problems(r: &Map<String, Value>) -> Vec<String> {
     if !r["repo"].as_str().is_some_and(|s| OWNER_NAME.is_match(s)) {
         out.push("its repo must be OWNER/NAME".into());
     }
+    if signed(r) && !signature_verifies(r) {
+        out.push("its signature doesn't verify".into());
+    }
     out
+}
+
+fn signed(r: &Map<String, Value>) -> bool {
+    !matches!(r.get("signature"), None | Some(Value::Null))
+}
+
+fn signature_verifies(r: &Map<String, Value>) -> bool {
+    let id = r.get("id").and_then(Value::as_str).unwrap_or_default();
+    r.get("signature")
+        .and_then(|s| serde_json::from_value::<podio_contracts::receipt::Signature>(s.clone()).ok())
+        .is_some_and(|s| s.verifies(id))
 }
 
 fn receipt_add(ctx: &Ctx, file: &str) -> R<u8> {
@@ -280,7 +294,12 @@ fn receipt_add(ctx: &Ctx, file: &str) -> R<u8> {
     }
     let rid = r["id"].as_str().unwrap_or_default().to_string();
     let store = open(ctx)?;
-    if events_of(&store, "proof.receipt", Some(&rid))?.is_empty() {
+    let recorded = events_of(&store, "proof.receipt", Some(&rid))?;
+    let adds_signature = r.as_object().is_some_and(signed)
+        && !recorded
+            .iter()
+            .any(|e| e["receipt"].as_object().is_some_and(signed));
+    if recorded.is_empty() || adds_signature {
         let mut payload = json!({"receipt": r});
         if let Some(host) = relayed {
             payload["relayed_from"] = host.into();
@@ -333,13 +352,19 @@ fn parse_pr(v: &str) -> R<Pr> {
     })
 }
 
-/// This machine's short host name, as receipts record it.
+/// This machine's short host name, as receipts record it; empty when unknown.
 fn hostname() -> String {
+    let short = |h: String| {
+        h.trim()
+            .split('.')
+            .next()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
     ["/proc/sys/kernel/hostname", "/etc/hostname"]
         .iter()
-        .find_map(|p| std::fs::read_to_string(p).ok())
-        .or_else(|| std::env::var("HOSTNAME").ok())
-        .and_then(|h| h.trim().split('.').next().map(str::to_string))
+        .find_map(|p| std::fs::read_to_string(p).ok().and_then(short))
+        .or_else(|| std::env::var("HOSTNAME").ok().and_then(short))
         .unwrap_or_default()
 }
 
@@ -432,6 +457,30 @@ fn has_commit(checkout: &Path, sha: &str) -> bool {
     .0
 }
 
+/// Err unless `pr.head` is the PR's current head on GitHub.
+fn is_pr_head(pr: &Pr) -> Result<(), String> {
+    let mut cmd = std::process::Command::new("gh");
+    cmd.arg("api")
+        .arg(format!("repos/{}/pulls/{}", pr.repo, pr.number));
+    let ran = run::bounded(cmd, FETCH_TIMEOUT);
+    if !ran.ok() {
+        return Err(format!("can't read {}: {}", pr.url, ran.err_tail(1000)));
+    }
+    let head = serde_json::from_slice::<Value>(&ran.out)
+        .ok()
+        .and_then(|v| v["head"]["sha"].as_str().map(str::to_string))
+        .ok_or_else(|| format!("can't read {}'s head", pr.url))?;
+    if head == pr.head {
+        return Ok(());
+    }
+    Err(format!(
+        "{} isn't the head of {}, which is {}: verify against the current head",
+        short(&pr.head),
+        pr.url,
+        short(&head)
+    ))
+}
+
 fn ensure_commit(checkout: &Path, pr: &Pr, fetch: Duration) -> Option<String> {
     if has_commit(checkout, &pr.head) {
         return None;
@@ -497,6 +546,11 @@ fn verify(
     }
     if r.get("exit_code").and_then(Value::as_i64) != Some(0) {
         problems.push(format!("its command exited {}", py_str(r.get("exit_code"))));
+    }
+    if problems.is_empty() {
+        if let Err(e) = is_pr_head(pr) {
+            problems.push(e);
+        }
     }
     if problems.is_empty() {
         let checkout = repo_arg(&pr.repo, "proof")?;

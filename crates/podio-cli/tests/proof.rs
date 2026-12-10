@@ -178,8 +178,19 @@ impl Env {
         let head = git_in(&self.work(), &["rev-parse", "HEAD"]);
         git_in(
             &self.work(),
-            &["push", "-q", "origin", &format!("{head}:refs/pull/7/head")],
+            &[
+                "push",
+                "-q",
+                "-f",
+                "origin",
+                &format!("{head}:refs/pull/7/head"),
+            ],
         );
+        fs::write(
+            self.dir.join("gh/repos_acme_widget_pulls_7.json"),
+            json!({"number": 7, "head": {"sha": head}}).to_string(),
+        )
+        .unwrap();
         format!("{URL}/pull/7@{head}")
     }
 }
@@ -442,4 +453,129 @@ fn receipt_add_checks_and_records_once() {
         stderr(&o),
         "podio: receipt-add: its id doesn't match its contents\n"
     );
+}
+
+#[test]
+fn proof_refuses_a_commit_that_isnt_the_pr_head() {
+    let e = Env::new();
+    let id = e.prove(&["true"]);
+    let old = e.pr();
+    e.write("tracked.txt", "two\n");
+    let head = e.commit("second");
+    e.pr();
+    let o = e.run("central", &["proof", &id, "--pr", &old]);
+    assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
+    let v = json_out(&o);
+    assert_eq!(
+        v["problems"][0],
+        format!(
+            "{} isn't the head of {URL}/pull/7, which is {}: verify against the current head",
+            &old.rsplit_once('@').unwrap().1[..12],
+            &head[..12]
+        ),
+        "{v}"
+    );
+}
+
+fn signed_receipt() -> Value {
+    let e = Env::new();
+    let key = e.dir.join("key");
+    fs::write(&key, [7u8; 32]).unwrap();
+    let o = e.run(
+        "domain/web",
+        &["prove", "--key", key.to_str().unwrap(), "--", "true"],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let line = String::from_utf8_lossy(&o.stdout);
+    let id: Value = serde_json::from_str(line.lines().last().unwrap()).unwrap();
+    let shown = json_out(&e.run("central", &["proof", id["receipt"].as_str().unwrap()]));
+    assert!(shown["receipt"]["signature"].is_object(), "{shown}");
+    shown["receipt"].clone()
+}
+
+#[test]
+fn receipt_add_checks_signatures_and_takes_a_signed_copy_after_an_unsigned_one() {
+    let signed = signed_receipt();
+    let id = signed["id"].as_str().unwrap();
+    let e = Env::new();
+    let mut forged = signed.clone();
+    let sig = forged["signature"]["sig"].as_str().unwrap();
+    let flipped = if sig.starts_with('A') { "B" } else { "A" };
+    forged["signature"]["sig"] = format!("{flipped}{}", &sig[1..]).into();
+    let o = e.with_stdin("task/x", &["receipt-add", "-"], &forged.to_string());
+    assert_eq!(
+        stderr(&o),
+        "podio: receipt-add: its signature doesn't verify\n"
+    );
+    let mut unsigned = signed.clone();
+    unsigned.as_object_mut().unwrap().remove("signature");
+    for copy in [&unsigned, &unsigned, &signed, &signed, &unsigned] {
+        let o = e.with_stdin("task/x", &["receipt-add", "-"], &copy.to_string());
+        assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    }
+    assert_eq!(e.events("proof.receipt").len(), 2);
+    let shown = json_out(&e.run("central", &["proof", id]));
+    assert_eq!(shown["receipt"]["signature"], signed["signature"]);
+}
+
+#[test]
+fn a_signal_takes_down_the_audited_command_and_its_worktree() {
+    use std::os::unix::process::ExitStatusExt;
+    use std::time::{Duration, Instant};
+    let e = Env::new();
+    e.config("audit:\n  strategy: full\n");
+    e.write("fast.flag", "");
+    let pid_file = e.dir.join("pid");
+    let script = format!(
+        "test -e fast.flag || {{ echo $$ > {}; sleep 30; }}",
+        pid_file.display()
+    );
+    let id = e.prove(&["sh", "-c", &script]);
+    let mut podio = e
+        .command("domain/web", &["audit", &id])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    let pid = loop {
+        if let Some(p) = fs::read_to_string(&pid_file)
+            .ok()
+            .and_then(|s| s.trim().parse::<i32>().ok())
+        {
+            break p;
+        }
+        assert!(
+            started.elapsed().as_secs() < 20,
+            "the audited command never started"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let sent = Command::new("kill")
+        .args(["-TERM", &podio.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(sent.success(), "kill failed");
+    let status = podio.wait().unwrap();
+    assert_eq!(status.signal(), Some(15), "{status:?}");
+    let gone = || {
+        Command::new("kill")
+            .args(["-0", "--", &format!("-{pid}")])
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| !s.success())
+    };
+    let started = Instant::now();
+    while !gone() && started.elapsed().as_secs() < 5 {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(gone(), "the command's process group is still running");
+    let left: Vec<_> = fs::read_dir(&e.dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|d| d.file_name().to_string_lossy().starts_with("orch-audit-"))
+        .collect();
+    assert!(left.is_empty(), "worktree folder left: {left:?}");
+    let list = git_in(&e.work(), &["worktree", "list", "--porcelain"]);
+    assert_eq!(list.matches("worktree ").count(), 1, "{list}");
 }

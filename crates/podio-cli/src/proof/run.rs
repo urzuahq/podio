@@ -3,7 +3,7 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::mpsc;
+use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant};
 
 /// How long to wait for pipes a finished command's leftovers still hold open.
@@ -71,8 +71,150 @@ fn kill_group(pid: u32) {
     }
 }
 
-/// Runs `cmd` with stdin closed for at most `limit`, in its own process group.
-pub(super) fn bounded(mut cmd: Command, limit: Duration) -> Ran {
+/// Worktrees to take down if a signal ends podio: (checkout, worktree path).
+static WORKTREES: Mutex<Vec<(PathBuf, PathBuf)>> = Mutex::new(Vec::new());
+
+pub(super) fn track_worktree(checkout: &Path, path: &Path) {
+    if let Ok(mut w) = WORKTREES.lock() {
+        w.push((checkout.to_path_buf(), path.to_path_buf()));
+    }
+}
+
+/// Removes a worktree and its folder, and stops tracking it.
+pub(super) fn remove_worktree(checkout: &Path, path: &Path, limit: Duration) {
+    if let Ok(mut w) = WORKTREES.lock() {
+        w.retain(|(_, p)| p != path);
+    }
+    let p = path.to_string_lossy();
+    git(checkout, &["worktree", "remove", "--force", &p], &[], limit);
+    let _ = std::fs::remove_dir_all(path);
+    git(checkout, &["worktree", "prune"], &[], limit);
+}
+
+#[cfg(unix)]
+mod signals {
+    use std::sync::atomic::{AtomicI32, Ordering};
+
+    const CAUGHT: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
+    static GROUP: AtomicI32 = AtomicI32::new(0);
+    static SIGNALED: AtomicI32 = AtomicI32::new(0);
+
+    extern "C" fn on_signal(sig: libc::c_int) {
+        SIGNALED.store(sig, Ordering::SeqCst);
+        let group = GROUP.load(Ordering::SeqCst);
+        if group > 0 {
+            // SAFETY: kill is async-signal-safe; the group is the running child's own.
+            unsafe {
+                libc::kill(-group, libc::SIGKILL);
+            }
+        }
+    }
+
+    pub(super) fn signaled() -> libc::c_int {
+        SIGNALED.load(Ordering::SeqCst)
+    }
+
+    /// Catches the signals that would end podio until dropped, killing the watched group when one comes.
+    pub(super) struct Guard {
+        old: Vec<(libc::c_int, libc::sigaction)>,
+    }
+
+    impl Guard {
+        /// None once a signal has come: cleanup then runs its commands under the default actions.
+        pub(super) fn new() -> Option<Guard> {
+            if signaled() != 0 {
+                return None;
+            }
+            // SAFETY: sigaction is plain data; all zeroes is an action with an empty mask.
+            let mut new: libc::sigaction = unsafe { std::mem::zeroed() };
+            new.sa_sigaction = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+            new.sa_flags = libc::SA_RESTART;
+            let mut old = Vec::new();
+            for sig in CAUGHT {
+                // SAFETY: as above.
+                let mut prev: libc::sigaction = unsafe { std::mem::zeroed() };
+                // SAFETY: both pointers are to live values; the handler only touches atomics and kill.
+                if unsafe { libc::sigaction(sig, &raw const new, &raw mut prev) } == 0 {
+                    old.push((sig, prev));
+                }
+            }
+            Some(Guard { old })
+        }
+    }
+
+    pub(super) fn watch(pid: u32) {
+        GROUP.store(i32::try_from(pid).unwrap_or(0), Ordering::SeqCst);
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            GROUP.store(0, Ordering::SeqCst);
+            for (sig, prev) in &self.old {
+                // SAFETY: restores the action saved in new() from a live value.
+                unsafe {
+                    libc::sigaction(*sig, prev, std::ptr::null_mut());
+                }
+            }
+        }
+    }
+
+    /// Ends podio the way `sig` would have.
+    pub(super) fn die_of(sig: libc::c_int) -> ! {
+        // SAFETY: setting the default action has no preconditions.
+        unsafe {
+            libc::signal(sig, libc::SIG_DFL);
+        }
+        // SAFETY: raise only signals this process.
+        unsafe {
+            libc::raise(sig);
+        }
+        std::process::exit(128 + sig);
+    }
+}
+
+#[cfg(unix)]
+fn interrupted() {
+    let sig = signals::signaled();
+    if sig == 0 {
+        return;
+    }
+    let tracked = WORKTREES.lock().map(|w| w.clone()).unwrap_or_default();
+    for (checkout, path) in tracked {
+        remove_worktree(&checkout, &path, Duration::from_secs(30));
+    }
+    signals::die_of(sig);
+}
+
+fn stop_requested(watched: bool) -> bool {
+    #[cfg(unix)]
+    {
+        watched && signals::signaled() != 0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = watched;
+        false
+    }
+}
+
+/// Runs `cmd` with stdin closed for at most `limit`, in its own process group. A SIGINT, SIGTERM
+/// or SIGHUP meanwhile kills the group, removes tracked worktrees and ends podio by that signal.
+pub(super) fn bounded(cmd: Command, limit: Duration) -> Ran {
+    #[cfg(unix)]
+    {
+        let guard = signals::Guard::new();
+        let ran = run_bounded(cmd, limit, guard.is_some());
+        if guard.is_some() {
+            drop(guard);
+            interrupted();
+        }
+        ran
+    }
+    #[cfg(not(unix))]
+    run_bounded(cmd, limit, false)
+}
+
+fn run_bounded(mut cmd: Command, limit: Duration, watched: bool) -> Ran {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -94,6 +236,10 @@ pub(super) fn bounded(mut cmd: Command, limit: Duration) -> Ran {
         }
     };
     let pid = child.id();
+    #[cfg(unix)]
+    if watched {
+        signals::watch(pid);
+    }
     let reader = |pipe: Option<Box<dyn Read + Send>>| {
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
@@ -122,7 +268,7 @@ pub(super) fn bounded(mut cmd: Command, limit: Duration) -> Ran {
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break Some(s),
-            Ok(None) if Instant::now() < deadline => {
+            Ok(None) if Instant::now() < deadline && !stop_requested(watched) => {
                 std::thread::sleep(pause);
                 pause = (pause * 2).min(Duration::from_millis(50));
             }
