@@ -219,6 +219,20 @@ mod tests {
     }
 
     #[test]
+    fn the_thread_runtime_commands_are_never_handed_off() {
+        use clap::CommandFactory;
+        let known = crate::Cli::command();
+        for args in [
+            &["prompt", "domain", "--vars", "v.json"][..],
+            &["prompt-hook"],
+            &["guard-hook"],
+            &["guard", "report", "--since", "2026-12-01"],
+        ] {
+            assert_eq!(is_unknown(&known, &os(args)), Some(false), "{args:?}");
+        }
+    }
+
+    #[test]
     fn a_global_missing_its_value_hands_nothing_off() {
         assert!(split_globals(&os(&["--scope"])).is_none());
     }

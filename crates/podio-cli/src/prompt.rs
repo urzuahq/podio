@@ -1,0 +1,418 @@
+//! A tier's filled prompt (`podio prompt`), and the session-start hook that gives a launched
+//! thread its prompt back after compaction, resume or clear (`podio prompt-hook`).
+
+use std::collections::BTreeSet;
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use regex::Regex;
+use serde_json::{json, Map, Value};
+
+use crate::records::common::{dumps, repr};
+
+const TIERS: [&str; 4] = ["central", "domain", "deploy", "host"];
+const PROFILES_KEY: &str = "PROMPT_PROFILES";
+pub(crate) const MARK_NEEDLE: &str = "orch-prompt";
+const RELOADED: &str = "Your standing instructions, re-loaded from the orchestration kit. They override anything older in this conversation.\n\n";
+
+#[derive(clap::Subcommand)]
+pub(crate) enum Cmd {
+    /// Print a tier's filled prompt (the tier, its prompt profiles, then common.md), from the kit.
+    Prompt {
+        /// central, domain, deploy, host, or handoff (the request a thread being replaced gets).
+        tier: String,
+        /// The JSON file of placeholder values, or `-` for stdin.
+        #[arg(long)]
+        vars: Option<String>,
+        /// Leave unfilled placeholders as they are instead of refusing.
+        #[arg(long)]
+        allow_unfilled: bool,
+    },
+    /// Hook run when a session starts: re-load a launched thread's filled prompt after compact, resume or clear.
+    PromptHook,
+}
+
+pub(crate) fn run(cmd: Cmd) -> ExitCode {
+    match cmd {
+        Cmd::Prompt {
+            tier,
+            vars,
+            allow_unfilled,
+        } => match render(&tier, vars.as_deref(), allow_unfilled) {
+            Ok(text) => {
+                print!("{text}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("podio: {e}");
+                ExitCode::from(1)
+            }
+        },
+        Cmd::PromptHook => {
+            let mut input = String::new();
+            let reply = std::io::stdin()
+                .read_to_string(&mut input)
+                .map_err(|e| format!("can't read stdin: {e}"))
+                .and_then(|_| hook(&input));
+            match reply {
+                Ok(Some(out)) => println!("{out}"),
+                Ok(None) => {}
+                Err(e) => crate::guard::log_hook_error("prompt-hook", None, &e),
+            }
+            ExitCode::SUCCESS
+        }
+    }
+}
+
+/// The hook's stdout for one `SessionStart` input, or `None` when there is nothing to re-load.
+pub(crate) fn hook(input: &str) -> Result<Option<String>, String> {
+    let data: Value = serde_json::from_str(input).map_err(|e| format!("hook input: {e}"))?;
+    if data.get("source").and_then(Value::as_str) == Some("startup") {
+        return Ok(None);
+    }
+    let transcript = data
+        .get("transcript_path")
+        .and_then(Value::as_str)
+        .ok_or("hook input has no transcript_path")?;
+    let file = std::fs::File::open(transcript).map_err(|e| format!("{transcript}: {e}"))?;
+    let mut found = None;
+    for line in BufReader::new(file).split(b'\n') {
+        let line = line.map_err(|e| format!("{transcript}: {e}"))?;
+        let line = String::from_utf8_lossy(&line);
+        if line.contains(MARK_NEEDLE) {
+            found = mark_entry(&line).map(|m| (m.tier, m.vars)).or(found);
+        }
+    }
+    let Some((tier, vars)) = found else {
+        return Ok(None);
+    };
+    let text = render(&tier, Some(&vars), false).inspect_err(|e| eprintln!("podio: {e}"))?;
+    let mut prompt = String::from(RELOADED);
+    prompt.push_str(&text);
+    Ok(Some(dumps(&json!({"hookSpecificOutput": {
+        "hookEventName": "SessionStart",
+        "additionalContext": prompt,
+    }}))))
+}
+
+/// The launch mark in a message sent to this thread itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Mark {
+    pub tier: String,
+    pub vars: String,
+    /// The transcript entry's working directory.
+    pub cwd: Option<String>,
+}
+
+fn mark_re() -> &'static Regex {
+    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"<!-- orch-prompt tier=(\w+) vars=(\S+?) -->").expect("a valid pattern")
+    })
+}
+
+/// The mark in one transcript line, only from a user message's own text: never one inside a tool's
+/// input or output, which may be meant for another thread.
+pub(crate) fn mark_entry(line: &str) -> Option<Mark> {
+    let e: Value = serde_json::from_str(line).ok()?;
+    let msg = e.get("message").filter(|m| m.is_object());
+    if e.get("type").and_then(Value::as_str) != Some("user")
+        || msg.and_then(|m| m.get("role")).and_then(Value::as_str) != Some("user")
+    {
+        return None;
+    }
+    let texts: Vec<&str> = match msg.and_then(|m| m.get("content")) {
+        Some(Value::String(s)) => vec![s.as_str()],
+        Some(Value::Array(blocks)) => blocks
+            .iter()
+            .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+            .map(|b| b.get("text").and_then(Value::as_str).unwrap_or(""))
+            .collect(),
+        _ => Vec::new(),
+    };
+    let c = texts.iter().find_map(|t| mark_re().captures(t))?;
+    Some(Mark {
+        tier: c[1].to_string(),
+        vars: c[2].to_string(),
+        cwd: e.get("cwd").and_then(Value::as_str).map(str::to_string),
+    })
+}
+
+/// The top-level `{{...}}` slots as `(start, end, inner)` byte offsets, nesting honoured.
+fn scan(text: &str) -> Result<Vec<(usize, usize, &str)>, String> {
+    let b = text.as_bytes();
+    let at = |k: usize, pat: &[u8]| b.get(k..k + 2) == Some(pat);
+    let mut out = Vec::new();
+    let mut i = 0;
+    while let Some(off) = text[i..].find("{{") {
+        let j = i + off;
+        let (mut depth, mut k) = (0usize, j);
+        while k < b.len() {
+            if at(k, b"{{") {
+                depth += 1;
+                k += 2;
+            } else if at(k, b"}}") {
+                depth -= 1;
+                k += 2;
+                if depth == 0 {
+                    break;
+                }
+            } else {
+                k += 1;
+            }
+        }
+        if depth > 0 {
+            return Err(format!(
+                "unbalanced {{{{ at offset {}",
+                text[..j].chars().count()
+            ));
+        }
+        out.push((j, k, &text[j + 2..k - 2]));
+        i = k;
+    }
+    Ok(out)
+}
+
+fn split_if(inner: &str) -> (String, &str) {
+    let rest = &inner[3..];
+    let (cond, body) = rest.split_once(':').unwrap_or((rest, ""));
+    (format!("IF {}", cond.trim()), body.trim())
+}
+
+/// Python's falsy values for an `IF` block: false, null, "", "false", "no" and zero.
+fn kept(v: &Value) -> bool {
+    match v {
+        Value::Null | Value::Bool(false) => false,
+        Value::String(s) => !matches!(s.as_str(), "" | "false" | "no"),
+        Value::Number(n) => n.as_f64() != Some(0.0),
+        _ => true,
+    }
+}
+
+fn py_str(v: &Value) -> String {
+    match v {
+        Value::Number(n) if n.is_f64() => {
+            let f = n.as_f64().unwrap_or(0.0);
+            if f.fract() == 0.0 && f.abs() < 1e16 {
+                format!("{f:.1}")
+            } else {
+                f.to_string()
+            }
+        }
+        other => crate::records::common::py_str(Some(other)),
+    }
+}
+
+fn fill(
+    text: &str,
+    vars: &Map<String, Value>,
+    missing: &mut BTreeSet<String>,
+) -> Result<String, String> {
+    let mut out = String::new();
+    let mut i = 0;
+    for (j, k, inner) in scan(text)? {
+        out.push_str(&text[i..j]);
+        if inner.starts_with("IF ") {
+            let (cond, body) = split_if(inner);
+            match vars.get(&cond) {
+                None => {
+                    missing.insert(cond);
+                }
+                Some(v) if kept(v) => out.push_str(&fill(body, vars, missing)?),
+                Some(_) => {}
+            }
+        } else {
+            let key = inner.split_once(':').map_or(inner, |(k, _)| k).trim();
+            match vars.get(key).map(py_str) {
+                Some(v) if !v.starts_with("TODO") => out.push_str(&v),
+                _ => {
+                    missing.insert(key.to_string());
+                    out.push_str(&text[j..k]);
+                }
+            }
+        }
+        i = k;
+    }
+    out.push_str(&text[i..]);
+    Ok(out)
+}
+
+fn read(path: &Path) -> Result<String, String> {
+    std::fs::read_to_string(path).map_err(|e| format!("can't read {}: {e}", path.display()))
+}
+
+fn kit() -> Result<PathBuf, String> {
+    crate::paths::kit().ok_or_else(|| "no kit: set PODIO_KIT or HOME".to_string())
+}
+
+fn profiles_of(kit: &Path, vars: &Map<String, Value>) -> Result<Vec<String>, String> {
+    let raw = match vars.get(PROFILES_KEY) {
+        None => "code".to_string(),
+        Some(Value::Null | Value::Bool(false)) => String::new(),
+        Some(v) => py_str(v),
+    };
+    let names: Vec<String> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|n| !n.is_empty() && *n != "none")
+        .map(str::to_string)
+        .collect();
+    let dir = kit.join("prompt-profiles");
+    for n in &names {
+        if !dir.join(format!("{n}.md")).is_file() {
+            let mut known: Vec<String> = std::fs::read_dir(&dir)
+                .map(|rd| {
+                    rd.filter_map(Result::ok)
+                        .filter_map(|e| {
+                            e.file_name()
+                                .to_str()
+                                .and_then(|f| f.strip_suffix(".md"))
+                                .map(str::to_string)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            known.sort();
+            return Err(format!(
+                "unknown prompt profile {}; one of {}",
+                repr(n),
+                known.join(", ")
+            ));
+        }
+    }
+    Ok(names)
+}
+
+fn tier_text(kit: &Path, tier: &str, profiles: &[String]) -> Result<String, String> {
+    if tier == "handoff" {
+        return read(&kit.join("handoff.md"));
+    }
+    if tier == "steward" {
+        return Err(
+            "stewards are gone: launch a domain (podio launch domain ...) and track its PRs under it"
+                .into(),
+        );
+    }
+    if !TIERS.contains(&tier) {
+        return Err(format!(
+            "unknown tier {}; one of {}",
+            repr(tier),
+            TIERS.join(", ")
+        ));
+    }
+    let mut text = read(&kit.join(format!("{tier}.md")))?
+        .trim_end()
+        .to_string();
+    text.push_str("\n\n");
+    if tier == "central" {
+        for n in profiles {
+            text.push_str(read(&kit.join("prompt-profiles").join(format!("{n}.md")))?.trim_end());
+            text.push_str("\n\n");
+        }
+    }
+    text.push_str(&read(&kit.join("common.md"))?);
+    Ok(text)
+}
+
+/// The filled prompt for `tier`, with the scope's own `common.md` beside the vars file appended.
+pub(crate) fn render(
+    tier: &str,
+    vars_path: Option<&str>,
+    allow_unfilled: bool,
+) -> Result<String, String> {
+    let kit = kit()?;
+    let vars: Map<String, Value> = match vars_path {
+        None | Some("") => Map::new(),
+        Some(p) => {
+            let text = if p == "-" {
+                let mut s = String::new();
+                std::io::stdin()
+                    .read_to_string(&mut s)
+                    .map_err(|e| format!("can't read stdin: {e}"))?;
+                s
+            } else {
+                read(Path::new(p))?
+            };
+            match serde_json::from_str(&text).map_err(|e| format!("{p}: {e}"))? {
+                Value::Object(m) => m,
+                _ => return Err(format!("{p}: the vars are a JSON object")),
+            }
+        }
+    };
+    let mut text = tier_text(&kit, tier, &profiles_of(&kit, &vars)?)?;
+    let scope_rules = vars_path.filter(|p| !p.is_empty() && *p != "-").map(|p| {
+        Path::new(p)
+            .parent()
+            .unwrap_or(Path::new(""))
+            .join("common.md")
+    });
+    if let Some(rules) = scope_rules.filter(|r| tier != "handoff" && r.exists()) {
+        text.push_str("\n\n# This scope's rules\n\nThese add to the rules above and win where they conflict.\n\n");
+        text.push_str(&read(&rules)?);
+    }
+    let mut missing = BTreeSet::new();
+    let text = fill(&text, &vars, &mut missing)?;
+    if !missing.is_empty() && !allow_unfilled {
+        let list = Value::Array(missing.into_iter().map(Value::String).collect());
+        return Err(format!(
+            "unfilled: {}  (run `podio placeholders {tier}`)",
+            dumps(&list)
+        ));
+    }
+    Ok(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vars(v: Value) -> Map<String, Value> {
+        v.as_object().cloned().expect("an object")
+    }
+
+    #[test]
+    fn fills_slots_and_blocks() {
+        let mut missing = BTreeSet::new();
+        let t = "a {{NAME: who}} {{IF X: x is {{Y}}}}{{IF Z: gone}} {{N}} {{T}}";
+        let out = fill(
+            t,
+            &vars(json!({"NAME": "n", "IF X": "yes", "Y": 1.0, "IF Z": 0, "N": true, "T": "TODO later"})),
+            &mut missing,
+        )
+        .expect("balanced");
+        assert_eq!(out, "a n x is 1.0 True {{T}}");
+        assert_eq!(missing.into_iter().collect::<Vec<_>>(), vec!["T"]);
+    }
+
+    #[test]
+    fn a_missing_block_condition_is_reported_with_its_prefix() {
+        let mut missing = BTreeSet::new();
+        let out = fill("{{IF  A : b}}", &Map::new(), &mut missing).expect("balanced");
+        assert_eq!(out, "");
+        assert!(missing.contains("IF A"), "{missing:?}");
+    }
+
+    #[test]
+    fn unbalanced_braces_name_their_character_offset() {
+        assert_eq!(
+            scan("é {{ x").err().as_deref(),
+            Some("unbalanced {{ at offset 2")
+        );
+    }
+
+    #[test]
+    fn a_mark_counts_only_in_the_threads_own_message() {
+        let user = r#"{"type":"user","cwd":"/p","message":{"role":"user","content":[{"type":"text","text":"<!-- orch-prompt tier=domain vars=/v/a.json -->\nhi"}]}}"#;
+        let m = mark_entry(user).expect("a mark");
+        assert_eq!(
+            (m.tier.as_str(), m.vars.as_str(), m.cwd.as_deref()),
+            ("domain", "/v/a.json", Some("/p"))
+        );
+        let tool = r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"<!-- orch-prompt tier=domain vars=/v/a.json -->"}]}}"#;
+        assert!(
+            mark_entry(tool).is_none(),
+            "a tool result is not the thread's own message"
+        );
+    }
+}

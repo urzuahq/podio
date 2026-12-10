@@ -1038,3 +1038,17 @@ fn edit_then_finishes_only_a_change_the_actor_may_make() {
     assert_eq!(s.version().unwrap(), 1);
     assert_eq!(s.list(Collection::Messages).unwrap()[0]["delivered"], true);
 }
+
+#[test]
+fn meta_reads_without_the_records_and_hides_what_readers_skip() {
+    let t = Tmp::new();
+    let s = Store::open_waiting(t.db(), "demo", std::time::Duration::from_millis(500)).unwrap();
+    raw(&t.db())
+        .execute_batch(
+            r#"INSERT INTO meta VALUES ('writes', '{"refuse_before": true}'), ('migrated_from', '"/old"');"#,
+        )
+        .unwrap();
+    let meta = s.meta().unwrap();
+    assert_eq!(meta["writes"], json!({"refuse_before": true}));
+    assert!(!meta.contains_key("migrated_from"));
+}

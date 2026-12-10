@@ -212,7 +212,8 @@ Other kinds record things that happened outside the records, each written on its
 | `approve.done`, `approve.failed` | PR url | `{todo, head, by, ...}` |
 | `apply.done`, `apply.failed`, `accept.run` | local checkout path | `{todo, by, commit, error, ...}` |
 | `domain.lesson` | domain | `{topic, text, pr?}`; `topic` is `ci`, `flaky`, `review`, `fix`, `repo` or `other` |
-| `guard.would_deny`, `guard.denied` | rule | `{tier, thread, tool, input, rule, mode, session, count}` |
+| `guard.would_deny`, `guard.denied` | rule, or `garita.<reason>` for the repo gate's answer | `{tier, thread, tool, input, rule, mode, session, count}`; `mode` is `audit` (would deny), `enforce` or `ask` |
+| `hook.error` | the hook (`guard-hook`, `prompt-hook`) | `{error}`: the hook failed and let the call through; actor `kit/<hook>` |
 | `security.changed` | setting | `{key, from, to, scope, via}` |
 | `github.read_fallback` | `github_reads` | `{why}`: a GitHub read fell back to another token |
 

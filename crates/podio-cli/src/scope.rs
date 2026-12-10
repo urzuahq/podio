@@ -31,21 +31,8 @@ impl Ctx {
     /// `<root>/<scope>/<file>`: root from `PODIO_STATE_ROOT`, else `~/.local/share/podio`;
     /// file from `PODIO_STATE_FILE`, else `state.db`.
     pub(crate) fn store_path(&self) -> Result<PathBuf, String> {
-        let root = match std::env::var_os("PODIO_STATE_ROOT").filter(|r| !r.is_empty()) {
-            Some(r) => PathBuf::from(r),
-            None => std::env::var_os("HOME")
-                .map(|h| PathBuf::from(h).join(".local/share/podio"))
-                .ok_or("no HOME and no PODIO_STATE_ROOT")?,
-        };
-        let file = std::env::var("PODIO_STATE_FILE")
-            .ok()
-            .filter(|f| !f.is_empty())
-            .unwrap_or_else(|| "state.db".into());
-        if file == "." || file == ".." || file.contains('/') || file.contains('\\') {
-            return Err(format!(
-                "PODIO_STATE_FILE {file:?}: a file name, not a path"
-            ));
-        }
+        let root = crate::paths::state_root()?;
+        let file = crate::paths::state_file()?;
         Ok(root.join(self.scope()?).join(file))
     }
 

@@ -41,6 +41,10 @@ Every number the engine uses is a key with a default. A key is read from **repo 
 
 `domains.<name>.prs` stands for one key per domain.
 
+## Writes
+
+By default the tool guard records a write its thread's profile would refuse (`guard.would_deny`) and lets it through. Where a scope sets `writes.refuse_before: true`, the guard refuses such a write before it happens, and asks the repo's gate (`garita policy`, per path, against the default branch as last fetched) whether the write needs a person: `refuse` refuses, `ask` asks the person, `allow` lets it through. A gate that answers that it couldn't read its policy lets the write through, logged as `hook.error`; a gate podio couldn't get an answer from refuses, since the scope asked for writes to be checked. `PODIO_GARITA` names the gate binary (default `garita` on `PATH`).
+
 ## Names
 
 `audit.level` was `audit.strategy` (RFC-6). The old name is read as an alias wherever the new one is absent, and the repo config schema accepts both; setting both to different values is an error.

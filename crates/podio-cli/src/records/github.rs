@@ -77,7 +77,8 @@ fn kill_group(pid: u32) {
 }
 
 /// Runs `cmd` for at most `limit`, then kills its process group and stops waiting on its pipes.
-fn run_bounded(mut cmd: Command, limit: Duration) -> (bool, String, String) {
+pub(crate) fn run_bounded(mut cmd: Command, limit: Duration) -> (bool, String, String) {
+    let name = cmd.get_program().to_string_lossy().into_owned();
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -88,7 +89,7 @@ fn run_bounded(mut cmd: Command, limit: Duration) -> (bool, String, String) {
     }
     let mut child = match cmd.spawn() {
         Ok(c) => c,
-        Err(e) => return (false, String::new(), format!("cannot run gh: {e}")),
+        Err(e) => return (false, String::new(), format!("cannot run {name}: {e}")),
     };
     let pid = child.id();
     let (tx, rx) = mpsc::channel();
@@ -142,11 +143,11 @@ fn run_bounded(mut cmd: Command, limit: Duration) -> (bool, String, String) {
         _ if overdue => (
             false,
             so,
-            format!("gh did not finish within {} s", limit.as_secs().max(1)),
+            format!("{name} did not finish within {} s", limit.as_secs().max(1)),
         ),
         Some(Ok(s)) => (s.success(), so, se),
-        Some(Err(e)) => (false, so, format!("cannot run gh: {e}")),
-        None => (false, so, "gh ended without a status".into()),
+        Some(Err(e)) => (false, so, format!("cannot run {name}: {e}")),
+        None => (false, so, format!("{name} ended without a status")),
     }
 }
 
