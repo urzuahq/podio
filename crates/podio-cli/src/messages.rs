@@ -35,6 +35,10 @@ pub(crate) enum Cmd {
     Send(send::Args),
     /// Mark a sent message as answered.
     Replied(send::Id),
+    #[expect(
+        clippy::doc_markdown,
+        reason = "clap prints backticks in help text literally"
+    )]
     /// Mark a message sent by hand (t3_thread_send) as delivered.
     Delivered(send::Id),
     /// Retry delivering a message that did not arrive.

@@ -29,6 +29,10 @@ pub(crate) struct Args {
     kind: String,
     #[arg(long = "ref")]
     reference: Option<String>,
+    #[expect(
+        clippy::doc_markdown,
+        reason = "clap prints backticks in help text literally"
+    )]
     /// Who it is from; default $PODIO_ACTOR, else central.
     #[arg(long = "from")]
     sender: Option<String>,
