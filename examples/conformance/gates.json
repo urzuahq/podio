@@ -1,0 +1,155 @@
+{
+ "steps": [
+  {
+   "argv": [
+    "gate",
+    "status",
+    "https://github.com/acme/widget/pull/7@0123456789abcdef0123456789abcdef01234567"
+   ]
+  },
+  {
+   "argv": [
+    "gate",
+    "run",
+    "https://github.com/acme/widget/pull/7@0123456789abcdef0123456789abcdef01234567"
+   ]
+  },
+  {
+   "argv": [
+    "gate",
+    "status",
+    "https://github.com/acme/widget/pull/7@0123456"
+   ]
+  },
+  {
+   "argv": [
+    "gate",
+    "run",
+    "https://github.com/acme/widget/pull/7@0123456789abcdef0123456789abcdef01234567"
+   ]
+  },
+  {
+   "argv": [
+    "gate",
+    "run",
+    "https://github.com/acme/widget/pull/8@0123456789abcdef0123456789abcdef01234567"
+   ]
+  },
+  {
+   "argv": [
+    "gate",
+    "status",
+    "https://github.com/acme/widget/pull/9@0123456789abcdef0123456789abcdef01234567"
+   ],
+   "actor": "domain/web"
+  },
+  {
+   "argv": [
+    "gate",
+    "run",
+    "https://github.com/acme/widget/pull/14@0123456789abcdef0123456789abcdef01234567"
+   ],
+   "actor": "domain/web"
+  },
+  {
+   "argv": [
+    "gate",
+    "run",
+    "https://github.com/acme/widget/pull/10@0123456789abcdef0123456789abcdef01234567"
+   ]
+  },
+  {
+   "argv": [
+    "gate",
+    "run",
+    "https://github.com/acme/widget/pull/11@0123456789abcdef0123456789abcdef01234567"
+   ]
+  },
+  {
+   "argv": [
+    "gate",
+    "status",
+    "https://github.com/acme/widget/pull/11@0123456789abcdef0123456789abcdef01234567"
+   ]
+  },
+  {
+   "argv": [
+    "gate",
+    "status",
+    "https://github.com/acme/widget/pull/7@ffffffffffffffffffffffffffffffffffffffff"
+   ]
+  },
+  {
+   "argv": [
+    "gate",
+    "status",
+    "https://github.com/acme/widget/pull/12@0123456789abcdef0123456789abcdef01234567"
+   ]
+  },
+  {
+   "argv": [
+    "gate",
+    "status",
+    "https://github.com/acme/widget/pull/13@0123456789abcdef0123456789abcdef01234567"
+   ]
+  },
+  {
+   "argv": [
+    "gate",
+    "run",
+    "https://github.com/acme/widget/pull/15@0123456789abcdef0123456789abcdef01234567"
+   ]
+  },
+  {
+   "argv": [
+    "gate",
+    "status",
+    "https://github.com/other/plain/pull/1@abcdef0"
+   ]
+  },
+  {
+   "argv": [
+    "gate",
+    "status",
+    "https://github.com/bad/config/pull/1@abcdef0"
+   ]
+  },
+  {
+   "argv": [
+    "gate",
+    "status",
+    "nope"
+   ]
+  },
+  {
+   "argv": [
+    "gate",
+    "status",
+    "https://example.com/x@abcdef0"
+   ]
+  },
+  {
+   "argv": [
+    "gate",
+    "skip",
+    "https://github.com/acme/widget/pull/7@0123456789abcdef0123456789abcdef01234567",
+    "person",
+    "--why",
+    "not needed"
+   ]
+  },
+  {
+   "argv": [
+    "pr",
+    "list"
+   ]
+  },
+  {
+   "argv": [
+    "log",
+    "--kind",
+    "gate."
+   ]
+  }
+ ]
+}

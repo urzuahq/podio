@@ -322,6 +322,34 @@ pub(crate) static KEYS: &[Key] = &[
         "who manages a domain's PRs: self, or another domain",
     ),
     key(
+        "gates.<name>.timeout",
+        Kind::Duration { never: false },
+        "\"30m\"",
+        Where::Repo,
+        "how long a triggered gate waits for its result before it reads unavailable",
+    ),
+    key(
+        "gates.<name>.unavailable",
+        Kind::Enum(&["proceed", "block"]),
+        "\"proceed\"",
+        Where::Repo,
+        "whether an unavailable gate blocks the PR",
+    ),
+    key(
+        "gates.<name>.wait",
+        Kind::Bool,
+        "true",
+        Where::Repo,
+        "whether the PR waits on the gate at all",
+    ),
+    key(
+        "gates.<name>.skippable",
+        Kind::Bool,
+        "false",
+        Where::Repo,
+        "whether the person may skip the gate from the Merge card",
+    ),
+    key(
         "report.freshness",
         Kind::Freshness,
         "\"always\"",
@@ -971,6 +999,8 @@ mod tests {
             "page.gate_check",
             "page.gate_artifact",
             "domains.<name>.prs",
+            "gates.<name>.timeout",
+            "gates.<name>.unavailable",
             "report.freshness",
             "report.github",
         ] {
