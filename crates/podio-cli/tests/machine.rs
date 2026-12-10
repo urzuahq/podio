@@ -401,7 +401,7 @@ fn status_init_installs_the_service_and_exposes_the_port() {
     let v = json_of(&o);
     assert_eq!(
         v,
-        json!({"scope": "demo", "port": 8791, "url": "https://box.ts.net:8791", "dir": dir.display().to_string()})
+        json!({"scope": "demo", "port": 8791, "url": "https://box.ts.net:8791", "origins": ["https://box.ts.net:8791"], "dir": dir.display().to_string()})
     );
     assert!(fs::symlink_metadata(dir.join("index.html"))
         .unwrap()
@@ -410,7 +410,10 @@ fn status_init_installs_the_service_and_exposes_the_port() {
     let unit =
         fs::read_to_string(h.0.join(".config/systemd/user/orchestration-status-demo.service"))
             .unwrap();
-    assert!(unit.contains(" serve demo --port 8791\n"), "{unit}");
+    assert!(
+        unit.contains(" serve demo --port 8791 --origin https://box.ts.net:8791\n"),
+        "{unit}"
+    );
     assert!(
         unit.contains("Environment=PODIO_FALLBACK=/opt/old-podio\n"),
         "{unit}"
@@ -427,6 +430,98 @@ fn status_init_installs_the_service_and_exposes_the_port() {
         String::from_utf8(h.podio_env(&["status", "url", "demo"], &[], None).stdout).unwrap(),
         "https://box.ts.net:8791\n"
     );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn status_init_keeps_a_recorded_origin_and_prefers_an_explicit_one() {
+    let h = Home::new();
+    h.script("systemctl", "true");
+    h.script(
+        "devbox-serve",
+        "echo \"Serving on https://other.ts.net:$1\"",
+    );
+    h.write(".config/podio/kit/status-page/index.html", "<html></html>");
+    let unit =
+        h.0.join(".config/systemd/user/orchestration-status-demo.service");
+    let first = h.podio_env(
+        &[
+            "status",
+            "init",
+            "demo",
+            "--port",
+            "8791",
+            "--origin",
+            "https://a.ts.net:1",
+        ],
+        &[],
+        None,
+    );
+    assert!(first.status.success(), "{}", stderr(&first));
+    assert!(fs::read_to_string(&unit)
+        .unwrap()
+        .contains(" serve demo --port 8791 --origin https://a.ts.net:1\n"));
+    let again = h.podio_env(&["status", "init", "demo"], &[], None);
+    assert!(again.status.success(), "{}", stderr(&again));
+    assert_eq!(json_of(&again)["origins"], json!(["https://a.ts.net:1"]));
+    let two = h.podio_env(
+        &[
+            "status",
+            "init",
+            "demo",
+            "--origin",
+            "https://b.ts.net:2",
+            "--origin",
+            "https://a.ts.net:1",
+        ],
+        &[],
+        None,
+    );
+    assert!(two.status.success(), "{}", stderr(&two));
+    assert!(fs::read_to_string(&unit)
+        .unwrap()
+        .contains(" --origin https://b.ts.net:2 --origin https://a.ts.net:1\n"));
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn status_init_refuses_when_no_origin_can_be_determined_and_writes_nothing() {
+    let h = Home::new();
+    h.script("systemctl", "echo \"$*\" >> \"$HOME/systemctl.log\"");
+    h.write(".config/podio/kit/status-page/index.html", "<html></html>");
+    let bin = h.0.join("bin");
+    let no_tool = h.podio_env(
+        &["status", "init", "demo", "--port", "8791"],
+        &[("PATH", bin.to_str().unwrap())],
+        None,
+    );
+    assert_eq!(no_tool.status.code(), Some(1));
+    assert!(
+        stderr(&no_tool).contains("no https origin"),
+        "{}",
+        stderr(&no_tool)
+    );
+    h.script("devbox-serve", "echo \"listening on http://127.0.0.1:$1\"");
+    let plain = h.podio_env(&["status", "init", "demo", "--port", "8791"], &[], None);
+    assert_eq!(plain.status.code(), Some(1));
+    assert!(stderr(&plain).contains("--origin"), "{}", stderr(&plain));
+    let bad = h.podio_env(
+        &[
+            "status",
+            "init",
+            "demo",
+            "--port",
+            "8791",
+            "--origin",
+            "http://box.ts.net",
+        ],
+        &[],
+        None,
+    );
+    assert_eq!(bad.status.code(), Some(1));
+    assert!(!h.0.join("state/demo").exists());
+    assert!(!h.0.join(".config/systemd/user").exists());
+    assert!(!h.0.join("systemctl.log").exists());
 }
 
 #[test]
