@@ -10,8 +10,8 @@ use podio_state::State;
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
 
-use crate::records::clock;
 use crate::records::page::{self, Github, LiveCache};
+use crate::records::{clock, github};
 use crate::scope::Ctx;
 use crate::settings::{self, Span};
 
@@ -20,6 +20,7 @@ mod actions;
 pub(crate) mod auth;
 mod http;
 mod render;
+mod status;
 
 #[derive(clap::Args, Debug)]
 pub(crate) struct Args {
@@ -39,6 +40,10 @@ pub(crate) struct Args {
 pub(crate) struct Snap {
     pub version: String,
     pub doc: Value,
+    /// The derived status document, built from the store alone.
+    pub status: Value,
+    /// `headline` from the scope's config, when set: it replaces the page's own count.
+    pub headline: Option<String>,
 }
 
 #[derive(Debug)]
@@ -55,6 +60,34 @@ pub(crate) struct App {
     busy: Mutex<HashSet<String>>,
     apply_checks: Mutex<HashMap<String, CardCheck>>,
     accept_checks: Mutex<HashMap<String, CardCheck>>,
+    budget: Mutex<Option<(i64, Option<f64>)>>,
+    tries: Mutex<HashMap<String, LastTry>>,
+}
+
+/// A failed Accept or Apply click, shown on its card while the head and config it ran against
+/// stay the same.
+#[derive(Debug)]
+struct LastTry {
+    head: String,
+    config: String,
+    error: String,
+}
+
+impl LastTry {
+    /// A failure to keep; none without a config, since it could never be matched to one.
+    fn new(head: &str, config: Option<String>, error: &str) -> Option<Self> {
+        Some(LastTry {
+            head: head.to_string(),
+            config: config?,
+            error: clip_tail(error, 500).to_string(),
+        })
+    }
+
+    /// The error, when the card now shows this head and config.
+    fn at(&self, head: Option<&str>, config: Option<&str>) -> Option<&str> {
+        (head == Some(self.head.as_str()) && config == Some(self.config.as_str()))
+            .then_some(self.error.as_str())
+    }
 }
 
 /// An Apply or Accept card's last check, kept for `page.github_every` while what it checked (its
@@ -73,13 +106,18 @@ fn checked(
     sha256: String,
     now: i64,
     every: i64,
+    paused: bool,
     run: impl FnOnce() -> Value,
 ) -> Value {
     let cached = checks.lock().ok().and_then(|m| {
         m.get(id)
-            .filter(|k| k.sha256 == sha256 && now - k.at < every)
+            .filter(|k| k.sha256 == sha256 && (paused || now - k.at < every))
             .map(|k| k.check.clone())
     });
+    if paused && cached.is_none() {
+        return json!({"ok": false, "head": null,
+                      "blocked": ["GitHub reads are paused: the rate limit is under build.github_reserve_percent"]});
+    }
     cached.unwrap_or_else(|| {
         let check = run();
         if let Ok(mut m) = checks.lock() {
@@ -134,6 +172,44 @@ impl App {
         }
     }
 
+    /// Records how a todo's last `kind` (`accept` or `apply`) click ended: a failure is kept, with
+    /// the head and config it ran against, until a click succeeds or either changes.
+    pub(crate) fn note_try(
+        &self,
+        kind: &str,
+        id: &str,
+        head: &str,
+        config: Option<String>,
+        error: Option<&str>,
+    ) {
+        let Ok(mut m) = self.tries.lock() else {
+            return;
+        };
+        let key = format!("{kind}:{id}");
+        match error.and_then(|e| LastTry::new(head, config, e)) {
+            Some(l) => {
+                m.insert(key, l);
+            }
+            None => {
+                m.remove(&key);
+            }
+        }
+    }
+
+    /// The error of a todo's last failed `kind` click, when it ran at this head and config.
+    fn last_try(
+        &self,
+        kind: &str,
+        id: &str,
+        head: Option<&str>,
+        config: Option<&str>,
+    ) -> Option<String> {
+        let m = self.tries.lock().ok()?;
+        m.get(&format!("{kind}:{id}"))?
+            .at(head, config)
+            .map(str::to_string)
+    }
+
     /// Drops a todo's Apply check, so the next build checks its patch again.
     pub(crate) fn forget_apply_check(&self, id: &str) {
         if let Ok(mut m) = self.apply_checks.lock() {
@@ -143,7 +219,7 @@ impl App {
 
     /// Adds `apply_check` to each card with an Apply button: whether its patch applies, and at
     /// which head, checked at most once per `every` seconds per patch.
-    fn add_apply_checks(&self, doc: &mut Value, now: i64, every: i64) {
+    fn add_apply_checks(&self, doc: &mut Value, now: i64, every: i64, paused: bool) {
         let Some(cards) = doc.get_mut("cards").and_then(Value::as_array_mut) else {
             return;
         };
@@ -163,9 +239,14 @@ impl App {
             }
             let id = id.to_string();
             let sha256 = ap["sha256"].as_str().unwrap_or_default().to_string();
-            let check = checked(&self.apply_checks, &id, sha256, now, every, || {
+            let mut check = checked(&self.apply_checks, &id, sha256, now, every, paused, || {
                 crate::records::card::apply_check(ap)
             });
+            if let Some(e) =
+                self.last_try("apply", &id, check["head"].as_str(), ap["sha256"].as_str())
+            {
+                check["error"] = json!(e);
+            }
             c["id"] = json!(apply_card_id(c, check["head"].as_str()));
             c["apply_check"] = check;
             live.insert(id);
@@ -173,18 +254,23 @@ impl App {
         if let Ok(mut m) = self.apply_checks.lock() {
             m.retain(|k, _| live.contains(k));
         }
+        if let Ok(mut m) = self.tries.lock() {
+            m.retain(|k, _| k.strip_prefix("apply:").is_none_or(|i| live.contains(i)));
+        }
     }
 
-    /// Drops a todo's Accept check, so the next build reads its branch again.
-    pub(crate) fn forget_accept_check(&self, id: &str) {
-        if let Ok(mut m) = self.accept_checks.lock() {
-            m.remove(id);
-        }
+    /// Drops a todo's Accept check, so the next build reads its branch again, and returns the
+    /// config it was checked against.
+    pub(crate) fn forget_accept_check(&self, id: &str) -> Option<String> {
+        self.accept_checks.lock().ok().and_then(|mut m| {
+            m.remove(id)
+                .and_then(|k| k.check["config"].as_str().map(str::to_string))
+        })
     }
 
     /// Adds `accept_check` to each card with an Accept button: whether it can run, and on which
     /// branch tip, checked at most once per `every` seconds per `accept` object.
-    fn add_accept_checks(&self, doc: &mut Value, now: i64, every: i64) {
+    fn add_accept_checks(&self, doc: &mut Value, now: i64, every: i64, paused: bool) {
         let Some(cards) = doc.get_mut("cards").and_then(Value::as_array_mut) else {
             return;
         };
@@ -204,9 +290,17 @@ impl App {
             }
             let id = id.to_string();
             let sha256 = hex(&Sha256::digest(acc.to_string().as_bytes()));
-            let check = checked(&self.accept_checks, &id, sha256, now, every, || {
+            let mut check = checked(&self.accept_checks, &id, sha256, now, every, paused, || {
                 accept::accept_check(acc)
             });
+            if let Some(last) = self.last_try(
+                "accept",
+                &id,
+                check["head"].as_str(),
+                check["config"].as_str(),
+            ) {
+                check = accept::with_last_error(check, &last);
+            }
             c["id"] = json!(accept_card_id(c, check["head"].as_str()));
             c["accept_check"] = check;
             live.insert(id);
@@ -214,29 +308,69 @@ impl App {
         if let Ok(mut m) = self.accept_checks.lock() {
             m.retain(|k, _| live.contains(k));
         }
+        if let Ok(mut m) = self.tries.lock() {
+            m.retain(|k, _| k.strip_prefix("accept:").is_none_or(|i| live.contains(i)));
+        }
+    }
+
+    /// Whether the read token's rate limit is under `build.github_reserve_percent`, read at most
+    /// once a minute; an unreadable limit doesn't pause reads.
+    fn budget_low(&self, st: &State, now: i64) -> bool {
+        let reserve = settings::resolve("build.github_reserve_percent", None, &st.meta)
+            .ok()
+            .and_then(|r| r.value.as_u64())
+            .unwrap_or(5);
+        let Ok(mut b) = self.budget.lock() else {
+            return false;
+        };
+        let ratio = match *b {
+            Some((at, ratio)) if (0..60).contains(&(now - at)) => ratio,
+            _ => {
+                let (ok, out, _) = github::gh_read(&["api", "rate_limit"]);
+                let ratio = if ok { github::budget_ratio(&out) } else { None };
+                *b = Some((now, ratio));
+                ratio
+            }
+        };
+        ratio.is_some_and(|r| r * 100.0 < reserve as f64)
     }
 
     fn build_once(&self) -> Result<(), String> {
         let store = self.ctx.open_read_only()?;
         let now = clock::now_secs();
-        let (mut doc, every) = {
+        let (mut doc, status, headline, every, paused) = {
             let mut cache = self.cache.lock().map_err(|_| "page cache poisoned")?;
             let st = store.read().map_err(|e| e.to_string())?;
             let every = secs(&st, "page.github_every", 60);
+            let paused = self.budget_low(&st, now);
             *cache = std::mem::take(&mut *cache).every(every);
-            let doc =
-                page::build(&store, now, Github::Cached(&mut cache)).map_err(|e| e.to_string())?;
-            (doc, every)
+            let mode = if paused {
+                Github::Paused
+            } else {
+                Github::Cached(&mut cache)
+            };
+            let doc = page::build(&store, now, mode).map_err(|e| e.to_string())?;
+            let status = crate::records::build::page_status(&st, &self.scope, now)
+                .map_err(|e| e.to_string())?;
+            let headline = st
+                .meta
+                .get("headline")
+                .and_then(Value::as_str)
+                .filter(|h| !h.is_empty())
+                .map(str::to_string);
+            (doc, status, headline, every, paused)
         };
-        self.add_apply_checks(&mut doc, now, every);
-        self.add_accept_checks(&mut doc, now, every);
-        let version = version_of(&doc);
+        self.add_apply_checks(&mut doc, now, every, paused);
+        self.add_accept_checks(&mut doc, now, every, paused);
+        let version = version_of(&doc, &status, headline.as_deref());
         let new = {
             let mut s = self.snap.write().map_err(|_| "page snapshot poisoned")?;
             let new = s.version != version;
             *s = Snap {
                 version: version.clone(),
                 doc,
+                status,
+                headline,
             };
             new
         };
@@ -337,16 +471,29 @@ pub(crate) fn accept_card_id(card: &Value, head: Option<&str>) -> String {
     format!("{}@{digest}", card["subject"].as_str().unwrap_or_default())
 }
 
+/// The last `max` bytes of `s`, starting on a character boundary.
+fn clip_tail(s: &str, max: usize) -> &str {
+    let mut start = s.len().saturating_sub(max);
+    while !s.is_char_boundary(start) {
+        start += 1;
+    }
+    &s[start..]
+}
+
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-fn version_of(doc: &Value) -> String {
+fn version_of(doc: &Value, status: &Value, headline: Option<&str>) -> String {
     let mut d = doc.clone();
     if let Some(o) = d.as_object_mut() {
         o.remove("at");
     }
-    Sha256::digest(d.to_string().as_bytes())
+    let mut stat = status.clone();
+    if let Some(o) = stat.as_object_mut() {
+        o.remove("updated");
+    }
+    Sha256::digest(json!([d, stat, headline]).to_string().as_bytes())
         .iter()
         .take(8)
         .map(|b| format!("{b:02x}"))
@@ -405,6 +552,7 @@ fn serve(args: Args, ctx: &Ctx) -> Result<(), String> {
         ctx.scope = Some(s);
     }
     let scope = ctx.scope()?.to_string();
+    github::read_as_scope(&scope);
     ctx.open_read_only()?;
     let origins = args
         .origin
@@ -431,6 +579,8 @@ fn serve(args: Args, ctx: &Ctx) -> Result<(), String> {
             snap: RwLock::new(Snap {
                 version: String::new(),
                 doc: json!({"cards": [], "merged": [], "domain_items": [], "status": "starting"}),
+                status: Value::Null,
+                headline: None,
             }),
             changed,
             cache: Mutex::new(LiveCache::new(60)),
@@ -438,6 +588,8 @@ fn serve(args: Args, ctx: &Ctx) -> Result<(), String> {
             busy: Mutex::new(HashSet::new()),
             apply_checks: Mutex::new(HashMap::new()),
             accept_checks: Mutex::new(HashMap::new()),
+            budget: Mutex::new(None),
+            tries: Mutex::new(HashMap::new()),
         });
         let first = Arc::clone(&app);
         tokio::task::spawn_blocking(move || first.build_once())
@@ -582,4 +734,31 @@ pub(crate) fn passkeys(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_last_try_shows_only_at_its_head_and_config() {
+        let l = LastTry::new("h1", Some("c1".into()), "push failed").unwrap();
+        assert_eq!(l.at(Some("h1"), Some("c1")), Some("push failed"));
+        assert_eq!(l.at(Some("h2"), Some("c1")), None);
+        assert_eq!(l.at(Some("h1"), Some("c2")), None);
+        assert_eq!(l.at(Some("h1"), None), None);
+        assert!(
+            LastTry::new("h1", None, "push failed").is_none(),
+            "no config means no match"
+        );
+    }
+
+    #[test]
+    fn a_last_try_keeps_the_last_500_bytes_on_a_char_boundary() {
+        let long = format!("{}é{}", "x".repeat(600), "y".repeat(499));
+        let l = LastTry::new("h", Some("c".into()), &long).unwrap();
+        assert_eq!(l.error, "y".repeat(499));
+        let l = LastTry::new("h", Some("c".into()), &"z".repeat(900)).unwrap();
+        assert_eq!(l.error.len(), 500);
+    }
 }

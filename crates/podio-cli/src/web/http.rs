@@ -30,6 +30,7 @@ pub(super) fn router(app: Arc<App>) -> Router {
         .route("/page.css", get(css))
         .route("/page.js", get(js))
         .route("/cards.json", get(cards))
+        .route("/status.json", get(status))
         .route("/events", get(events))
         .route("/whoami", get(whoami))
         .route("/auth/register/options", post(post_route))
@@ -126,7 +127,13 @@ async fn index(State(app): State<Arc<App>>, h: HeaderMap) -> Response {
     match snap {
         Ok(s) => (
             [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-            render::page(&app.scope, &s.doc, &s.version),
+            render::page_in(
+                &app.scope,
+                &s.doc,
+                &s.status,
+                s.headline.as_deref(),
+                &s.version,
+            ),
         )
             .into_response(),
         Err(_) => refuse(500, "page unavailable"),
@@ -161,6 +168,16 @@ async fn cards(State(app): State<Arc<App>>, h: HeaderMap) -> Response {
     }
     match app.snap.read() {
         Ok(s) => reply(200, &json!({"version": s.version, "page": s.doc})),
+        Err(_) => refuse(500, "page unavailable"),
+    }
+}
+
+async fn status(State(app): State<Arc<App>>, h: HeaderMap) -> Response {
+    if !readable(&app, &h) {
+        return refuse(403, "not this page's address");
+    }
+    match app.snap.read() {
+        Ok(s) => reply(200, &super::status::public(&s.status)),
         Err(_) => refuse(500, "page unavailable"),
     }
 }
@@ -224,10 +241,15 @@ async fn whoami(State(app): State<Arc<App>>, h: HeaderMap) -> Response {
             .into_iter()
             .filter(|c| login.as_deref().is_some_and(|l| c["login"] == l))
             .collect();
+        let github_login = login.as_deref().and_then(|l| {
+            let st = app.ctx.open_read_only().ok()?.read().ok()?;
+            super::actions::github_login(&st, l)
+        });
         let (first, code_pending) = app.auth.needs_code(now).unwrap_or((false, false));
         json!({
             "login": login,
             "can_answer": can,
+            "github_login": github_login,
             "session": session.is_some(),
             "session_expires": session.as_ref().map(|s| clock::iso(s.expires)),
             "csrf": session.as_ref().and(token.as_deref()).map(auth::csrf_for),

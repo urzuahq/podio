@@ -9,7 +9,7 @@ use serde_json::{json, Map, Value};
 use super::clock;
 use super::common::{die, is_set, out, py_str, repr, text, Res};
 use super::derive::{settled, todo_open};
-use super::github::gh;
+use super::github::gh_read;
 use crate::scope::Ctx;
 use crate::settings::{self, Span, PERSON};
 
@@ -96,6 +96,7 @@ struct Config {
     stale_after: i64,
     merged_window: i64,
     merged_reset: Option<(i64, i64)>,
+    zone: super::tz::Zone,
     gate_check: String,
     gate_artifact: String,
     routes: HashMap<String, String>,
@@ -155,6 +156,7 @@ fn config(st: &State) -> Config {
         stale_after,
         merged_window,
         merged_reset,
+        zone: super::tz::Zone::of(st),
         gate_check,
         gate_artifact,
         routes,
@@ -198,7 +200,7 @@ fn live(urls: &[String], check: &str) -> Result<Vec<Option<Value>>, String> {
         );
     }
     q.push('}');
-    let (ok, stdout, stderr) = gh(&["api", "graphql", "-f", &format!("query={q}")]);
+    let (ok, stdout, stderr) = gh_read(&["api", "graphql", "-f", &format!("query={q}")]);
     let doc: Option<Value> = serde_json::from_str(&stdout).ok();
     let Some(data) = doc
         .as_ref()
@@ -255,7 +257,7 @@ fn artifact_report(repo: &str, run_id: i64, name: &str) -> Option<Value> {
     let _ = std::fs::remove_dir_all(&dir);
     let dir_s = dir.to_string_lossy().into_owned();
     let id = run_id.to_string();
-    let (ok, _, _) = gh(&["run", "download", &id, "-R", repo, "-n", name, "-D", &dir_s]);
+    let (ok, _, _) = gh_read(&["run", "download", &id, "-R", repo, "-n", name, "-D", &dir_s]);
     let mut files: Vec<(std::time::SystemTime, std::path::PathBuf)> = Vec::new();
     if ok {
         let mut dirs = vec![dir.clone()];
@@ -763,10 +765,16 @@ fn record_item(scan: &mut Scan<'_>, doc: &Value, kind: &str) {
         "accept",
         "apply",
         "urgent",
+        "size",
+        "due",
+        "notes",
     ] {
         if let Some(v) = doc.get(k).filter(|v| is_set(Some(v))) {
             card.insert(k.into(), v.clone());
         }
+    }
+    if doc.get("page") == Some(&Value::Bool(false)) {
+        card.insert("page".into(), json!(false));
     }
     let actions = if kind == "decision" {
         json!(["answer"])
@@ -783,7 +791,7 @@ fn record_item(scan: &mut Scan<'_>, doc: &Value, kind: &str) {
 
 fn merged_from(cfg: &Config, now: i64) -> i64 {
     match cfg.merged_reset {
-        Some((h, m)) => clock::last_local(h, m, now),
+        Some((h, m)) => cfg.zone.last_at(h, m, now),
         None => now - cfg.merged_window,
     }
 }
@@ -797,6 +805,9 @@ fn cards(at: Option<&str>, no_github: bool, ctx: &Ctx) -> Res {
         },
     };
     let store = super::read(ctx)?;
+    if let Ok(scope) = ctx.scope() {
+        super::github::read_as_scope(scope);
+    }
     let github = if no_github { Github::Off } else { Github::Live };
     out(&build(&store, now, github)?);
     Ok(())
@@ -854,6 +865,8 @@ impl LiveCache {
 #[derive(Debug)]
 pub(crate) enum Github<'a> {
     Off,
+    /// Not read because the token's rate limit is under `build.github_reserve_percent`.
+    Paused,
     Live,
     Cached(&'a mut LiveCache),
 }
@@ -874,9 +887,12 @@ pub(crate) fn build(store: &podio_state::Store, now: i64, mut gh_mode: Github<'_
         })
         .map(|r| r.url.clone())
         .collect();
-    let mut github = json!({"status": "off"});
+    let mut github = match gh_mode {
+        Github::Paused => json!({"status": "off", "paused": "rate limit"}),
+        _ => json!({"status": "off"}),
+    };
     let mut lives: Vec<Option<Value>> = Vec::new();
-    if !matches!(gh_mode, Github::Off) {
+    if !matches!(gh_mode, Github::Off | Github::Paused) {
         if open.is_empty() {
             github = json!({"status": "ok", "prs": 0});
         } else {

@@ -331,7 +331,7 @@ fn settle(
 }
 
 /// The GitHub login a page login stands for: `github_logins`, else a Tailscale GitHub identity.
-fn github_login(st: &podio_state::State, login: &str) -> Option<String> {
+pub(super) fn github_login(st: &podio_state::State, login: &str) -> Option<String> {
     if let Some(m) = st
         .meta
         .get("github_logins")
@@ -421,12 +421,16 @@ pub(super) fn accept(app: &App, login: &str, body: &Value, su: &StepUp) -> Outco
             ),
         );
     };
-    let day = clock::iso_local(clock::now_secs())
-        .chars()
-        .take(10)
-        .collect::<String>();
+    let day = crate::records::tz::Zone::of(&st).day(clock::now_secs());
     let result = accept::run(acc, &req.head, &decider, &day, id);
-    app.forget_accept_check(id);
+    let config = app.forget_accept_check(id);
+    app.note_try(
+        "accept",
+        id,
+        &req.head,
+        config,
+        result.as_ref().err().map(String::as_str),
+    );
     let key = format!(
         "{}:{}:{}",
         py_str(acc.get("repo")),
@@ -566,6 +570,13 @@ pub(super) fn apply(app: &App, login: &str, body: &Value, su: &StepUp) -> Outcom
     let title = py_str(card.get("title"));
     let result = card::run_apply(ap, &title, id, &by, head);
     app.forget_apply_check(id);
+    app.note_try(
+        "apply",
+        id,
+        head,
+        Some(sha256.clone()),
+        result.as_ref().err().map(String::as_str),
+    );
     let key = format!("{}:{}", py_str(ap.get("repo")), py_str(ap.get("branch")));
     let (commit, error) = match &result {
         Ok(done) => (Some(done.commit.clone()), None),

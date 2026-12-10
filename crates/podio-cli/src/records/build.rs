@@ -77,15 +77,7 @@ fn limits(st: &State) -> Limits {
 /// Whether the smaller remaining share of the token's GraphQL and core limits is above the reserve.
 fn gh_budget_ok(reserve_percent: u64) -> bool {
     let (ok, stdout, _) = gh(&["api", "rate_limit"]);
-    let ratio = serde_json::from_str::<Value>(&stdout).ok().and_then(|d| {
-        ["graphql", "core"]
-            .iter()
-            .map(|k| {
-                let r = d.get("resources")?.get(k)?;
-                Some(r.get("remaining")?.as_f64()? / r.get("limit")?.as_f64()?.max(1.0))
-            })
-            .try_fold(f64::INFINITY, |m, x| x.map(|x| m.min(x)))
-    });
+    let ratio = super::github::budget_ratio(&stdout);
     match ratio {
         Some(r) if ok => r * 100.0 >= reserve_percent as f64,
         _ => true,
@@ -159,6 +151,11 @@ fn lock(dir: &std::path::Path) -> Res<BuildLock> {
         }
     }
     Ok(BuildLock(f))
+}
+
+/// The status document from state alone: no GitHub, no machine probes, no GitHub read errors.
+pub(crate) fn page_status(st: &State, scope: &str, now: i64) -> Res<Value> {
+    derived::build_status(st, scope, Vec::new(), &[], false, limits(st), now)
 }
 
 /// Builds and writes the page; the summary it prints, or the document with `--print`.

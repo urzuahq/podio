@@ -6,7 +6,7 @@ use crate::scope::Ctx;
 use common::{die, Res};
 
 mod brief;
-mod build;
+pub(crate) mod build;
 pub(crate) mod card;
 pub(crate) mod clock;
 pub(crate) mod common;
@@ -27,6 +27,7 @@ mod ready;
 mod risk;
 mod thread;
 mod todo;
+pub(crate) mod tz;
 mod usage;
 
 #[derive(clap::Subcommand)]

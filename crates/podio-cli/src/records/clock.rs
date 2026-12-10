@@ -173,7 +173,7 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-fn civil_from_days(z: i64) -> (i64, i64, i64) {
+pub(super) fn civil_from_days(z: i64) -> (i64, i64, i64) {
     let z = z + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);
@@ -197,9 +197,18 @@ pub(crate) fn iso(secs: i64) -> String {
     )
 }
 
+/// Seconds east of UTC in the machine's zone at instant `t`.
+pub(crate) fn local_offset(t: i64) -> i64 {
+    zone::offset_at(t)
+}
+
 /// `YYYY-MM-DDTHH:MM:SS+HH:MM` in the local zone.
 pub(crate) fn iso_local(secs: i64) -> String {
-    let off = zone::offset_at(secs);
+    iso_offset(secs, zone::offset_at(secs))
+}
+
+/// `YYYY-MM-DDTHH:MM:SS+HH:MM` at `off` seconds east of UTC.
+pub(crate) fn iso_offset(secs: i64, off: i64) -> String {
     let wall = iso(secs + off);
     let sign = if off < 0 { '-' } else { '+' };
     let off = off.abs();

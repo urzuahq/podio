@@ -27,10 +27,15 @@ const COOKIE: &str = "__Host-podio_session";
 const FAKE_GH: &str = r#"#!/bin/sh
 d="$FAKE_GH_DIR"
 echo "$*" >> "$d/calls"
+echo "${GH_TOKEN:-none} $1 $2" >> "$d/tokens"
+[ -n "$GH_TOKEN" ] && [ -e "$d/token-403" ] && { echo "gh: Resource not accessible by integration (HTTP 403)" >&2; exit 1; }
 case "$1 $2" in
+  "api rate_limit") [ -e "$d/rate.json" ] && { cat "$d/rate.json"; exit 0; }; exit 1 ;;
   "api graphql") cat "$d/graphql.json"; exit 0 ;;
   "api user") echo me; exit 0 ;;
-  "api repos/o/r/contents/.podio/config.yml") cat "$d/contents.json"; exit 0 ;;
+  "api repos/o/r/contents/.podio/config.yml")
+    [ -e "$d/no-config" ] && { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
+    cat "$d/contents.json"; exit 0 ;;
   "api repos/o/r/contents/"*) echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;;
   "api repos/o/r") echo main; exit 0 ;;
   "pr view") cat "$d/pr.json"; exit 0 ;;
@@ -156,12 +161,16 @@ impl Env {
     }
 
     fn serve(&self) -> Server {
+        self.serve_logging(Stdio::inherit())
+    }
+
+    fn serve_logging(&self, stderr: Stdio) -> Server {
         let mut child = self
             .cmd("central")
             .args(["serve", "--port", "0", "--origin", ORIGIN])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
+            .stderr(stderr)
             .spawn()
             .unwrap();
         let mut line = String::new();
@@ -523,6 +532,18 @@ fn the_first_passkey_needs_the_one_time_code_then_signs_in() {
     assert_eq!(who.body["session"], true, "{}", who.text);
     assert_eq!(who.body["csrf"], json!(s.csrf));
     assert_eq!(who.body["passkeys"].as_array().unwrap().len(), 1);
+    let k = &who.body["passkeys"][0];
+    assert_eq!(k["label"], "test key");
+    assert_eq!(k["login"], ME);
+    assert!(
+        k["created"].as_str().is_some_and(|c| c.contains('T')),
+        "{k}"
+    );
+    assert!(
+        k["last_used"].as_str().is_some_and(|c| c.contains('T')),
+        "{k}"
+    );
+    assert!(k.get("passkey").is_none(), "no key material: {k}");
 
     let r = s.enroll(&mut authenticator(), None);
     assert_eq!(
@@ -1033,6 +1054,7 @@ fn todo_actions_settle_only_cards_and_refuse_a_changed_card() {
     );
     let skip = add_todo(&e, "Add the NPM publish token secret", &json!({}));
     let theirs = add_todo(&e, "Pick a name", &json!({"domain": "api"}));
+    let reasoned = add_todo(&e, "Rotate the deploy key", &json!({"category": "secrets"}));
     let (s, _a) = signed_in(&e);
     let page = s.get("/cards.json");
     let card = page.body["page"]["cards"]
@@ -1069,6 +1091,11 @@ fn todo_actions_settle_only_cards_and_refuse_a_changed_card() {
         json!({"id": skip, "action": "skip", "text": "later"}),
     );
     assert_eq!(r.status, 200, "{}", r.text);
+    let r = s.post(
+        "/todo",
+        json!({"id": reasoned, "action": "done", "text": "  rotated on the box  "}),
+    );
+    assert_eq!(r.status, 200, "{}", r.text);
     let r = s.post("/todo", json!({"id": theirs, "action": "done"}));
     assert_eq!(
         r.status, 200,
@@ -1087,6 +1114,11 @@ fn todo_actions_settle_only_cards_and_refuse_a_changed_card() {
     assert_eq!(t["notes"][0]["text"], "on it");
     let k = todos.iter().find(|t| t["id"] == skip).unwrap();
     assert_eq!(k["skipped"], "later");
+    let r = todos.iter().find(|t| t["id"] == reasoned).unwrap();
+    assert_eq!(
+        r["notes"][0]["text"], "rotated on the box",
+        "a Done reason is kept"
+    );
     assert!(todos
         .iter()
         .find(|t| t["id"] == theirs)
@@ -1193,7 +1225,7 @@ impl Origin {
             "---\nStatus: Accepted\nDate: 2026-11-01\n---\n# 4 — Y\n",
         )
         .unwrap();
-        let record = "---\nStatus: Proposed\nDate: 2026-12-01\n---\n# 5 — X\n";
+        let record = "---\nStatus: Proposed\nDate: 2026-12-01\n---\n# 5 — X\n\nContext.\n\n## Decision\n\nWe adopt X\nfor <all> repos.\n\n## Why\n\nBecause.\n";
         if !own_commit {
             fs::write(o.seed.join(RECORD), record).unwrap();
         }
@@ -1264,6 +1296,18 @@ fn accept_card(s: &Server, id: i64) -> Value {
         .clone()
 }
 
+/// The todo's Accept card once `ready` holds, as the page rebuilds after an action.
+fn accept_card_once(s: &Server, id: i64, ready: impl Fn(&Value) -> bool) -> Value {
+    for _ in 0..100 {
+        let card = accept_card(s, id);
+        if ready(&card) {
+            return card;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    accept_card(s, id)
+}
+
 fn accept_body(card: &Value, id: i64) -> Value {
     json!({"id": id, "head": card["accept_check"]["head"], "card": card["id"]})
 }
@@ -1294,6 +1338,12 @@ fn accept_commits_the_status_change_to_the_branch_and_settles_the_todo() {
     assert_eq!(card["accept_check"]["ok"], true, "{card}");
     assert_eq!(card["accept_check"]["head"], tip.as_str(), "{card}");
     assert_eq!(card["accept_check"]["repo"], "o/r", "{card}");
+    assert_eq!(card["accept_check"]["title"], "5 — X", "{card}");
+    assert_eq!(card["accept_check"]["status"], "Proposed", "{card}");
+    assert_eq!(
+        card["accept_check"]["summary"], "We adopt X for <all> repos.",
+        "{card}"
+    );
     let html = s.get("/").text;
     for shown in [
         "<code>o/r</code>".to_string(),
@@ -1307,6 +1357,12 @@ fn accept_commits_the_status_change_to_the_branch_and_settles_the_todo() {
         format!("<code>{OTHER}</code>: <code>Superseded-by: RFC-5</code>"),
         format!("data-head=\"{tip}\""),
         format!("Accept at {}", &tip[..7]),
+        "<dt>Title</dt><dd>5 — X</dd>".to_string(),
+        "<dt>Status</dt><dd>Proposed</dd>".to_string(),
+        "What you're accepting".to_string(),
+        "<p>We adopt X for &lt;all&gt; repos.</p>".to_string(),
+        format!("href=\"https://github.com/o/r/blob/{tip}/{RECORD}\""),
+        "Read the full record on GitHub".to_string(),
     ] {
         assert!(html.contains(&shown), "the card shows {shown}: {html}");
     }
@@ -1502,6 +1558,42 @@ fn accept_refuses_a_change_prepare_makes_beside_the_record() {
     );
     assert_eq!(o.rev("rfc-5"), tip, "nothing was pushed");
     assert!(still_open(&e, id));
+    let card = accept_card_once(&s, id, |c| c["accept_check"]["error"].is_string());
+    let check = &card["accept_check"];
+    assert_eq!(check["head"], tip.as_str(), "{card}");
+    assert!(
+        check["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("changed outside the records named")),
+        "the card keeps the last try's error: {card}"
+    );
+    assert_eq!(
+        check["ok"], false,
+        "a failure that would recur disarms: {card}"
+    );
+    let html = s.get("/").text;
+    assert!(html.contains("Last try failed: "), "{html}");
+    assert!(!html.contains("data-action=\"accept\""), "{html}");
+}
+
+#[test]
+fn accept_is_blocked_on_a_record_not_in_a_from_status() {
+    let e = Env::new();
+    let o = Origin::new(&e, true);
+    o.push(&e, "rfc-5", RECORD, "---\nStatus: Draft\n---\n# 5 — X\n");
+    let id = o.todo(&e, &json!({}));
+    let (s, _a) = signed_in(&e);
+    let card = accept_card(&s, id);
+    let check = &card["accept_check"];
+    assert_eq!(check["ok"], false, "{card}");
+    assert_eq!(check["status"], "Draft", "{card}");
+    assert_eq!(
+        check["blocked"][0], "Status is Draft, not Proposed",
+        "{card}"
+    );
+    let html = s.get("/").text;
+    assert!(html.contains("<dt>Status</dt><dd>Draft</dd>"), "{html}");
+    assert!(!html.contains("data-action=\"accept\""), "{html}");
 }
 
 #[test]
@@ -1955,6 +2047,16 @@ fn the_page_renders_cards_merged_and_domain_items_and_streams_changes() {
     assert!(!page.text.contains("With the domains"), "{}", page.text);
     assert!(page.text.contains("Pick a name"));
     assert!(page.text.contains("data-action=\"done\""));
+    for hook in [
+        "id=\"notices\"",
+        "id=\"theme\"",
+        "id=\"live\"",
+        "data-field=\"reason\"",
+        "data-key=\"sec:merged\"",
+    ] {
+        assert!(page.text.contains(hook), "{hook}: {}", page.text);
+    }
+    assert!(!page.text.contains(" style=") && !page.text.contains("onclick="));
     let mut r = s.req("GET", "/");
     r.host = "evil.example";
     assert_eq!(s.send(&r).status, 403, "a rebound host gets nothing");
@@ -1978,6 +2080,184 @@ fn the_page_renders_cards_merged_and_domain_items_and_streams_changes() {
         started.elapsed() < Duration::from_secs(3),
         "within two seconds or so"
     );
+}
+
+/// A `github_read_token_cmd` that prints `out` (and `err` on stderr), counting its runs.
+fn token_cmd(e: &Env, out: &str, err: &str) {
+    let bin = e.dir.join("bin/mint-token");
+    fs::write(
+        &bin,
+        format!("#!/bin/sh\necho run >> \"$FAKE_GH_DIR/mints\"\necho '{err}' >&2\necho '{out}'\n"),
+    )
+    .unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::create_dir_all(e.dir.join("home/.config/podio")).unwrap();
+    fs::write(
+        e.dir.join("home/.config/podio/security.json"),
+        json!({"machine": {"github_reads": "app", "github_read_token_cmd": bin.to_str().unwrap()}})
+            .to_string(),
+    )
+    .unwrap();
+}
+
+fn tokens(e: &Env) -> Vec<String> {
+    fs::read_to_string(e.dir.join("gh/tokens"))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+#[test]
+fn with_github_reads_app_the_page_reads_on_the_read_token_and_writes_as_the_user() {
+    let e = Env::new();
+    token_cmd(&e, "ghs_readonly", "");
+    gate_pr(&e, HEAD, 0);
+    e.thread("api", "domain", "here");
+    let (s, mut a) = signed_in(&e);
+    let page = s.get("/");
+    assert!(page.text.contains("Approve aaaaaaa"), "{}", page.text);
+    let body = json!({"subject": "pr:o/r#7", "head": HEAD, "card": s.card_id("pr:o/r#7")});
+    let r = s.post("/approve", s.step_up(&mut a, "/approve", &body));
+    assert_eq!(r.status, 200, "{}", r.text);
+    let t = tokens(&e);
+    for read in ["ghs_readonly api graphql", "ghs_readonly api rate_limit"] {
+        assert!(t.iter().any(|l| l == read), "{read}: {t:?}");
+    }
+    for user in ["none api user", "none api -X"] {
+        assert!(t.iter().any(|l| l == user), "{user}: {t:?}");
+    }
+    assert!(
+        !t.iter().any(|l| l.starts_with("ghs_readonly api -X") || l.starts_with("ghs_readonly api user")),
+        "writes and who-am-I stay on the user's login: {t:?}"
+    );
+    let mints = fs::read_to_string(e.dir.join("gh/mints")).unwrap_or_default();
+    assert_eq!(mints.lines().count(), 1, "the token is cached");
+    assert!(!s.get("/cards.json").text.contains("ghs_readonly"));
+}
+
+#[test]
+fn a_failing_token_command_falls_back_to_the_user_and_never_prints_the_token() {
+    let e = Env::new();
+    token_cmd(&e, "ghs_leaked extra", "mint failed near ghs_leaked");
+    gate_pr(&e, HEAD, 0);
+    let log = e.dir.join("serve.err");
+    let s = e.serve_logging(Stdio::from(fs::File::create(&log).unwrap()));
+    let page = s.get("/cards.json");
+    assert_eq!(page.body["page"]["github"]["status"], "ok", "{}", page.text);
+    let t = tokens(&e);
+    assert!(t.iter().any(|l| l == "none api graphql"), "{t:?}");
+    assert!(!t.iter().any(|l| l.contains("ghs_leaked")), "{t:?}");
+    drop(s);
+    let err = fs::read_to_string(&log).unwrap();
+    assert!(err.contains("github.read_fallback"), "{err}");
+    assert!(!err.contains("ghs_leaked"), "{err}");
+}
+
+fn mints(e: &Env) -> usize {
+    fs::read_to_string(e.dir.join("gh/mints"))
+        .unwrap_or_default()
+        .lines()
+        .count()
+}
+
+#[test]
+fn a_failed_token_command_is_not_run_again_for_a_minute() {
+    let e = Env::new();
+    token_cmd(&e, "", "mint failed: ghs_onlyonstderr0123456789");
+    gate_pr(&e, HEAD, 0);
+    let log = e.dir.join("serve.err");
+    let s = e.serve_logging(Stdio::from(fs::File::create(&log).unwrap()));
+    let page = s.get("/cards.json");
+    assert_eq!(page.body["page"]["github"]["status"], "ok", "{}", page.text);
+    let t = tokens(&e);
+    for read in ["none api rate_limit", "none api graphql"] {
+        assert!(t.iter().any(|l| l == read), "{read}: {t:?}");
+    }
+    assert_eq!(mints(&e), 1, "a failed mint is remembered");
+    drop(s);
+    let err = fs::read_to_string(&log).unwrap();
+    assert!(err.contains("github.read_fallback"), "{err}");
+    assert!(
+        !err.contains("ghs_onlyonstderr"),
+        "a token on stderr is redacted: {err}"
+    );
+}
+
+#[test]
+fn a_missing_repo_config_is_final_on_the_read_token() {
+    let e = Env::new();
+    token_cmd(&e, "ghs_readonly", "");
+    fs::write(e.dir.join("gh/no-config"), "").unwrap();
+    let o = Origin::new(&e, true);
+    let id = o.todo(&e, &json!({}));
+    let s = e.serve();
+    let card = accept_card(&s, id);
+    assert_eq!(card["accept_check"]["ok"], false, "{card}");
+    let probe = "api repos/o/r/contents/.podio/config.yml";
+    let t = tokens(&e);
+    assert!(
+        t.iter().any(|l| *l == format!("ghs_readonly {probe}")),
+        "{t:?}"
+    );
+    assert!(
+        !t.iter().any(|l| *l == format!("none {probe}")),
+        "a 404 is an answer, not a refused token: {t:?}"
+    );
+}
+
+#[test]
+fn a_forbidden_read_token_reads_the_repo_config_as_the_user() {
+    let e = Env::new();
+    token_cmd(&e, "ghs_readonly", "");
+    fs::write(e.dir.join("gh/token-403"), "").unwrap();
+    let o = Origin::new(&e, true);
+    let id = o.todo(&e, &json!({}));
+    let s = e.serve();
+    let card = accept_card(&s, id);
+    let probe = "api repos/o/r/contents/.podio/config.yml";
+    let t = tokens(&e);
+    assert!(
+        t.iter().any(|l| *l == format!("ghs_readonly {probe}")),
+        "{t:?}"
+    );
+    assert!(t.iter().any(|l| *l == format!("none {probe}")), "{t:?}");
+    assert_eq!(card["accept_check"]["ok"], true, "{card}");
+}
+
+#[test]
+fn the_page_skips_github_under_the_rate_limit_floor_and_says_so() {
+    let e = Env::new();
+    gate_pr(&e, HEAD, 0);
+    e.ok("central", &["config", "build.github_reserve_percent=20"]);
+    let budget = |left: u64| {
+        json!({"resources": {"core": {"remaining": 4000, "limit": 5000},
+                             "graphql": {"remaining": left, "limit": 5000}}})
+        .to_string()
+    };
+    fs::write(e.dir.join("gh/rate.json"), budget(500)).unwrap();
+    let o = Origin::new(&e, true);
+    let id = o.todo(&e, &json!({}));
+    let s = e.serve();
+    let page = s.get("/cards.json");
+    assert_eq!(
+        page.body["page"]["github"]["status"], "off",
+        "{}",
+        page.text
+    );
+    assert_eq!(
+        page.body["page"]["github"]["paused"], "rate limit",
+        "{}",
+        page.text
+    );
+    let card = accept_card(&s, id);
+    assert_eq!(card["accept_check"]["ok"], false, "{card}");
+    let calls = e.gh_calls();
+    assert!(calls.contains("api rate_limit"), "{calls}");
+    for skipped in ["api graphql", "contents"] {
+        assert!(!calls.contains(skipped), "{skipped} is skipped: {calls}");
+    }
+    assert!(s.get("/").text.contains("GitHub off: rate limit"));
 }
 
 fn read_event(r: &mut BufReader<TcpStream>) -> String {
@@ -2776,4 +3056,661 @@ fn a_policy_answer_needs_a_step_up_bound_to_the_decision_and_reply() {
         .unwrap();
     assert_eq!(d["auth"], "passkey+stepup", "{d}");
     assert!(d["stepup_passkey"].is_string(), "{d}");
+}
+
+fn set_todo_fields(e: &Env, id: i64, fields: &Value) {
+    e.edit(|st| {
+        let t = st
+            .list_mut(Collection::Todos)
+            .iter_mut()
+            .find(|t| t["id"] == id)
+            .unwrap();
+        for (k, v) in fields.as_object().unwrap() {
+            t[k] = v.clone();
+        }
+    });
+}
+
+fn at(page: &str, needle: &str) -> usize {
+    page.find(needle)
+        .unwrap_or_else(|| panic!("{needle} not in {page}"))
+}
+
+#[test]
+fn whoami_names_the_github_login_the_actions_use() {
+    let e = Env::new();
+    let s = e.serve();
+    assert_eq!(
+        s.get("/whoami").body["github_login"],
+        "me",
+        "a <name>@github login"
+    );
+    e.edit(|st| {
+        st.meta
+            .insert("github_logins".into(), json!({ME: "octo-cat"}));
+    });
+    assert_eq!(
+        s.get("/whoami").body["github_login"],
+        "octo-cat",
+        "github_logins wins"
+    );
+    e.edit(|st| {
+        st.meta
+            .insert("github_logins".into(), json!({ME: "not a login!"}));
+    });
+    assert!(
+        s.get("/whoami").body["github_login"].is_null(),
+        "a malformed mapping is no login"
+    );
+    e.edit(|st| {
+        st.meta.insert("github_logins".into(), json!({}));
+        st.meta
+            .insert("answerers".into(), json!(["me@example.com"]));
+    });
+    let mut r = s.req("GET", "/whoami");
+    r.login = Some("me@example.com");
+    let who = s.send(&r);
+    assert!(
+        who.body["github_login"].is_null(),
+        "no mapping, not a GitHub identity: {}",
+        who.text
+    );
+    assert_eq!(who.body["can_answer"], true);
+}
+
+#[test]
+fn for_you_lists_urgent_first_then_oldest_with_a_sort_and_a_summary() {
+    let e = Env::new();
+    let old = add_todo(
+        &e,
+        "Old task",
+        &json!({"since": "2026-12-01T00:00:00+00:00"}),
+    );
+    let new = add_todo(
+        &e,
+        "New task",
+        &json!({"since": "2026-12-09T00:00:00+00:00"}),
+    );
+    let urgent = add_todo(
+        &e,
+        "Urgent task",
+        &json!({"since": "2026-12-09T12:00:00+00:00", "urgent": true}),
+    );
+    let dec = add_decision(&e, "A decision");
+    e.edit(|st| {
+        let d = st
+            .list_mut(Collection::Decisions)
+            .iter_mut()
+            .find(|d| d["id"] == dec)
+            .unwrap();
+        d["since"] = json!("2026-12-05T00:00:00+00:00");
+    });
+    let _ = (old, new, urgent);
+    let s = e.serve();
+    let page = s.get("/").text;
+    let order: Vec<usize> = ["Urgent task", "Old task", "A decision", "New task"]
+        .iter()
+        .map(|t| at(&page, &format!("{t}<span class=\"side\">")))
+        .collect();
+    assert!(
+        order.windows(2).all(|w| w[0] < w[1]),
+        "urgent, then oldest: {order:?} {page}"
+    );
+    assert!(
+        page.contains("1 decision · 3 tasks · urgent first"),
+        "the summary bar: {page}"
+    );
+    for opt in ["oldest", "newest", "domain", "size"] {
+        assert!(
+            page.contains(&format!("<option value=\"{opt}\"")),
+            "{opt}: {page}"
+        );
+    }
+    assert!(page.contains("<select id=\"sort\""), "{page}");
+    assert!(page.contains("data-urgent=\"1\""), "{page}");
+    let js = s.get("/page.js").text;
+    assert!(
+        js.contains("for-you-sort")
+            && js.contains("try { saved = localStorage.getItem")
+            && js.contains("try { localStorage.setItem"),
+        "the choice is saved in localStorage, guarded: {js}"
+    );
+}
+
+#[test]
+fn a_todo_card_shows_its_id_size_due_waiting_and_notes() {
+    let e = Env::new();
+    let id = add_todo(
+        &e,
+        "Rotate keys",
+        &json!({"size": "15 min", "due": "2026-12-12", "domain": "api",
+            "notes": [{"when": "2026-12-10T00:00:00+00:00", "text": "<b>blocked</b>", "via": "page"}]}),
+    );
+    let did = add_decision(&e, "Name it");
+    let s = e.serve();
+    let page = s.get("/").text;
+    for shown in [
+        format!("<span class=\"muted id\">#{id}</span>"),
+        format!("<span class=\"muted id\">#{did}</span>"),
+        "<span class=\"pill\">15 min</span>".to_string(),
+        "Due 2026-12-12".to_string(),
+        "waiting <time datetime=\"2026-12-10T00:00:00+00:00\" data-rel=\"waiting\"".to_string(),
+        "Note <time datetime=\"2026-12-10T00:00:00+00:00\" data-rel=\"ago\"".to_string(),
+        ": &lt;b&gt;blocked&lt;/b&gt;".to_string(),
+    ] {
+        assert!(page.contains(&shown), "{shown}: {page}");
+    }
+}
+
+#[test]
+fn a_decision_kept_to_its_thread_gets_copy_buttons_and_a_hint() {
+    let e = Env::new();
+    e.edit(|st| {
+        st.list_mut(Collection::Decisions).extend([
+            json!({"id": 30, "title": "Thread only", "replies": ["ship it", "hold"],
+                "since": "2026-12-10T00:00:00+00:00", "page": false}),
+            json!({"id": 31, "title": "On the page", "replies": ["yes"],
+                "since": "2026-12-10T00:00:00+00:00", "page": true}),
+        ]);
+    });
+    let page = e.serve().get("/").text;
+    let (thread, onpage) = (at(&page, "Thread only<span"), at(&page, "On the page<span"));
+    let (a, b) = if thread < onpage {
+        let (x, y) = page.split_at(onpage);
+        (x.to_string(), y.to_string())
+    } else {
+        let (x, y) = page.split_at(thread);
+        (y.to_string(), x.to_string())
+    };
+    assert!(
+        a.contains("class=\"copy\" data-copy=\"ship it\">ship it</button>"),
+        "{a}"
+    );
+    assert!(a.contains("Answer in its thread"), "{a}");
+    assert!(
+        !a.contains("data-action=\"answer\""),
+        "no answer buttons: {a}"
+    );
+    assert!(
+        b.contains("data-action=\"answer\" data-subject=\"decision:31\""),
+        "{b}"
+    );
+    assert!(!b.contains("Answer in its thread"), "{b}");
+}
+
+#[test]
+fn a_link_without_a_label_is_named_from_its_url() {
+    let e = Env::new();
+    add_todo(
+        &e,
+        "Links",
+        &json!({"links": [
+            {"label": "", "url": "https://github.com/o/r/pull/12"},
+            {"label": "url", "url": "https://github.com/o/r/issues/3"},
+            {"label": "Link", "url": "https://github.com/o/r/blob/main/docs/rfc/RFC-5-x.md#top"},
+            {"label": "Runbook", "url": "https://example.com/runbook"},
+            {"label": "", "url": "https://example.com/plain"}]}),
+    );
+    let page = e.serve().get("/").text;
+    for label in [
+        ">PR #12</a>",
+        ">Issue #3</a>",
+        ">RFC-5-x.md</a>",
+        ">Runbook</a>",
+        ">https://example.com/plain</a>",
+    ] {
+        assert!(page.contains(label), "{label}: {page}");
+    }
+}
+
+#[test]
+fn steps_get_copy_buttons_and_commands_are_copied_all_at_once() {
+    let e = Env::new();
+    add_todo(
+        &e,
+        "Do it",
+        &json!({"steps": ["Open the console", "$ git pull --ff-only", "podio todo done 1 <x>", "Then relax"]}),
+    );
+    add_todo(&e, "One command", &json!({"steps": ["cargo test", "Look"]}));
+    let page = e.serve().get("/").text;
+    assert!(
+        page.contains("<div class=\"cmd\"><pre><code>git pull --ff-only</code></pre><button type=\"button\" class=\"copy\""),
+        "a command with its copy button, the $ stripped: {page}"
+    );
+    assert!(
+        page.contains("<code>podio todo done 1 &lt;x&gt;</code>"),
+        "{page}"
+    );
+    assert!(
+        page.contains("<li>Open the console</li>"),
+        "prose stays prose: {page}"
+    );
+    assert_eq!(
+        page.matches("Copy all commands").count(),
+        1,
+        "only where there are two: {page}"
+    );
+    assert!(page.contains("<code>cargo test</code>"), "{page}");
+    assert!(
+        !page.contains("by-hand"),
+        "a plain task doesn't fold its steps: {page}"
+    );
+}
+
+#[test]
+fn an_apply_card_shows_a_coloured_diff_who_it_runs_as_and_steps_folded() {
+    let e = Env::new();
+    let (_bare, _seed, _co, id) = apply_setup(&e);
+    set_todo_fields(
+        &e,
+        id,
+        &json!({"steps": ["git fetch", "git apply change.patch"]}),
+    );
+    let (s, _a) = signed_in(&e);
+    let card = apply_card(&s, id);
+    assert_eq!(card["apply_check"]["new_branch"], false, "{card}");
+    let page = s.get("/").text;
+    for shown in [
+        "<span class=\"add\">+    timeout-minutes: 10</span>",
+        "<span class=\"hunk\">@@",
+        "<span class=\"file\">+++ b/.github/workflows/ci.yml</span>",
+        "<ul class=\"files\"><li><code>.github/workflows/ci.yml</code></li></ul>",
+        "data-as=\"apply\" data-branch=\"fix-ci\"",
+        "data-needs-gh=\"1\"",
+        "<details class=\"by-hand\"><summary>Or do it by hand</summary>",
+    ] {
+        assert!(page.contains(shown), "{shown}: {page}");
+    }
+    assert!(!page.contains("a new branch"), "{page}");
+    assert!(
+        !page.contains("show-all"),
+        "a short patch shows whole: {page}"
+    );
+    assert!(!page.contains("<details class=\"patch\""), "{page}");
+}
+
+#[test]
+fn a_long_patch_offers_show_all_and_a_failed_apply_shows_its_last_try() {
+    let e = Env::new();
+    let (bare, seed, _co, id) = apply_setup(&e);
+    let long: String = (0..40).map(|i| format!("# line {i}\n")).collect();
+    fs::write(seed.join("big.txt"), &long).unwrap();
+    git(&seed, &["add", "big.txt"], &e);
+    let big = format!("{}\n", out(&seed, &["diff", "--cached"]));
+    git(&seed, &["reset", "-q", "--hard"], &e);
+    let patch_file = e.dir.join("big.patch");
+    fs::write(&patch_file, big).unwrap();
+    let co2 = e.dir.join("co");
+    let added = e.ok(
+        "central",
+        &[
+            "todo",
+            "add",
+            "Add a file",
+            "--apply",
+            co2.to_str().unwrap(),
+            "fix-ci",
+            patch_file.to_str().unwrap(),
+        ],
+    );
+    let big_id = added["id"].as_i64().unwrap();
+    let hook = bare.join("hooks/pre-receive");
+    fs::write(
+        &hook,
+        "#!/bin/sh\necho 'rejected by the test hook' >&2\nexit 1\n",
+    )
+    .unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    let (s, mut a) = signed_in(&e);
+    let card = apply_card(&s, big_id);
+    let page = s.get("/").text;
+    assert!(page.contains("<pre class=\"diff long\">"), "{page}");
+    assert!(
+        page.contains("class=\"show-all\">Show all</button>"),
+        "{page}"
+    );
+    assert!(!page.contains("Last try failed"), "{page}");
+    let r = s.post(
+        "/apply",
+        s.step_up(&mut a, "/apply", &apply_body(&card, big_id)),
+    );
+    assert_eq!(r.status, 409, "{}", r.text);
+    let mut seen = Value::Null;
+    for _ in 0..100 {
+        let doc = s.get("/cards.json").body;
+        seen = doc["page"]["cards"]
+            .as_array()
+            .and_then(|cs| cs.iter().find(|c| c["subject"] == format!("todo:{big_id}")))
+            .map_or(Value::Null, |c| c["apply_check"]["error"].clone());
+        if seen.is_string() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        seen.as_str()
+            .is_some_and(|e| e.contains("rejected by the test hook")),
+        "the check carries the failure: {seen}"
+    );
+    let page = s.get("/").text;
+    assert!(
+        page.contains("<p class=\"error try\">Last try failed: "),
+        "{page}"
+    );
+    let _ = id;
+}
+
+const SECTIONS: [&str; 9] = [
+    "risks",
+    "undelivered",
+    "waiting-on",
+    "changes",
+    "in-flight",
+    "deploys",
+    "spend",
+    "roster",
+    "problems",
+];
+
+fn shown(html: &str, id: &str) -> bool {
+    html.contains(&format!("<section class=\"ctx\" id=\"{id}\">"))
+}
+
+fn utc_ago(hours: u32) -> String {
+    let o = Command::new("date")
+        .args([
+            "-u",
+            "-d",
+            &format!("{hours} hours ago"),
+            "+%Y-%m-%dT%H:%M:%S+00:00",
+        ])
+        .output()
+        .unwrap();
+    String::from_utf8(o.stdout).unwrap().trim().to_string()
+}
+
+fn seed_status(e: &Env) {
+    let (ago3, ago5, ago30) = (utc_ago(3), utc_ago(5), utc_ago(30));
+    e.edit(|st| {
+        st.meta.insert("title".into(), json!("Ops <desk>"));
+        st.meta.insert("timezone".into(), json!("America/Los_Angeles"));
+        st.meta.insert("central_pull".into(), json!("hourly"));
+        st.list_mut(Collection::Changes).push(json!({"when": ago3, "text": "start"}));
+        st.list_mut(Collection::Risks).push(json!({"id": 1, "title": "Cert <expires>", "level": "high", "detail": "renew it", "due": "2026-12-12T00:00:00+00:00"}));
+        st.list_mut(Collection::Messages).push(json!({"id": 1, "to": "api", "kind": "fyi", "summary": "Ship <it>", "sent": ago3, "needs_reply": false, "delivered": false}));
+        st.list_mut(Collection::Messages).push(json!({"id": 2, "to": "web", "kind": "ask", "summary": "Reply please", "ref": "todo:9", "sent": ago5, "needs_reply": true, "delivered": true}));
+        st.list_mut(Collection::Threads).push(json!({"name": "api", "tier": "domain", "state": "blocked", "next": "Pick a name", "outcome": "Ship v1", "note": "legal is slow", "link": "https://t3.example/t-api", "budget": 50, "period": "week", "machine": "here", "added": ago30, "updated": ago30}));
+        st.list_mut(Collection::Prs).push(json!({"url": "https://github.com/o/r/pull/7", "number": 7, "title": "Add <api>", "domain": "api", "state": "green", "class": "code", "repo": "o/r", "added": ago30}));
+        st.list_mut(Collection::Deploys).push(json!({"id": 1, "title": "Ship api", "domain": "api", "state": "queued", "commits": "3 commits", "rollback": "revert", "requested": ago30}));
+        st.list_mut(Collection::Deploys).push(json!({"id": 2, "title": "Last one", "tag": "v1", "state": "done", "rollback": "revert", "requested": ago30, "finished": "2026-12-09T20:00:00+00:00", "verified": true}));
+    });
+}
+
+#[test]
+fn each_status_section_shows_with_data_and_is_absent_without_it() {
+    let e = Env::new();
+    e.edit(|st| st.list_mut(Collection::Changes).clear());
+    let s = e.serve();
+    let html = s.get("/").text;
+    for id in SECTIONS.iter().filter(|id| **id != "problems") {
+        assert!(!shown(&html, id), "{id} without data: {html}");
+    }
+    assert!(
+        shown(&html, "problems"),
+        "no central thread is a problem: {html}"
+    );
+    drop(s);
+
+    e.edit(|st| {
+        st.list_mut(Collection::Threads)
+            .push(json!({"name": "central", "tier": "central", "state": "moving", "thread_id": "t-central", "env": "here", "added": "2026-12-10T00:00:00+00:00"}));
+    });
+    let s = e.serve();
+    let html = s.get("/").text;
+    for id in SECTIONS.iter().filter(|id| **id != "roster") {
+        assert!(!shown(&html, id), "{id} without data: {html}");
+    }
+    assert!(shown(&html, "roster"), "a thread is on the roster: {html}");
+    drop(s);
+
+    seed_status(&e);
+    let s = e.serve();
+    let html = s.get("/").text;
+    for id in SECTIONS {
+        assert!(shown(&html, id), "{id} with data: {html}");
+    }
+    assert!(
+        html.contains("<div class=\"bar\"><span class=\"w"),
+        "{html}"
+    );
+    assert!(
+        !html.contains(" style="),
+        "the CSP forbids inline style: {html}"
+    );
+    for want in [
+        "Merge: <strong>class</strong> · Deploy: <strong>ask</strong> · Release: <strong>deploy</strong> · Guarded: <strong>none</strong> · Page clicks wake: <strong>per central_wake</strong>",
+        "Cert &lt;expires&gt;",
+        "<span class=\"pill high\">high</span>",
+        "Due <time datetime=\"2026-12-12T00:00:00+00:00\">Fri 11 Dec, 16:00</time>",
+        "Ship &lt;it&gt;",
+        "Reply please · todo:9",
+        "3 h ago",
+        "<li>start</li>",
+        "<a href=\"https://t3.example/t-api\" rel=\"noopener noreferrer\" target=\"_blank\">api</a>",
+        "<span class=\"pill blocked\">blocked</span>",
+        "<span class=\"pill bad\">stalled</span>",
+        "Next: Pick a name",
+        "Outcome: Ship v1",
+        "legal is slow",
+        "#7",
+        "Add &lt;api&gt;",
+        "no Merge card",
+        "Ship api",
+        "<span class=\"pill queued\">queued</span>",
+        "Last: Last one",
+        "<span class=\"pill verified\">verified</span>",
+        "$0 of $50 / week",
+        "<details class=\"fold\"><summary><h2>Spend and observe mode</h2>",
+        "<details class=\"fold\"><summary><h2>Roster <span class=\"count\">2</span>",
+        "Central hasn&#39;t pulled ever",
+    ] {
+        assert!(html.contains(want), "{want}: {html}");
+    }
+    assert!(
+        !html.contains("No central thread"),
+        "a central thread is listed"
+    );
+    let order: Vec<usize> = ["risks", "undelivered", "waiting-on", "changes", "in-flight"]
+        .iter()
+        .map(|id| html.find(&format!("id=\"{id}\"")).unwrap())
+        .collect();
+    assert!(
+        order.windows(2).all(|w| w[0] < w[1]),
+        "python's order: {order:?}"
+    );
+    let merged = html.find("Merged and decided").unwrap();
+    let domains = html.find("id=\"in-flight\"").unwrap();
+    let after = html.find("id=\"deploys\"").unwrap();
+    assert!(merged < domains && domains < after);
+    assert!(
+        html.find("id=\"problems\"").unwrap() > html.find("id=\"roster\"").unwrap(),
+        "problems last"
+    );
+    assert!(!html.contains("bypass"), "no merge-bypass warnings");
+}
+
+#[test]
+fn a_scope_without_a_central_thread_says_so_on_the_page() {
+    let e = Env::new();
+    let s = e.serve();
+    let html = s.get("/").text;
+    assert!(shown(&html, "problems"), "{html}");
+    assert!(html.contains("No central thread on the roster"), "{html}");
+}
+
+#[test]
+fn the_title_scope_label_and_headline_follow_the_scope_config() {
+    let e = Env::new();
+    let s = e.serve();
+    let html = s.get("/").text;
+    assert!(
+        html.contains("<title>t · podio</title>"),
+        "falls back to the scope id: {html}"
+    );
+    assert!(html.contains("<div class=\"scope\">t</div>"), "{html}");
+    assert!(html.contains("Nothing needs you."), "{html}");
+    drop(s);
+
+    e.edit(|st| {
+        st.meta.insert("title".into(), json!("Ops <desk>"));
+        st.meta
+            .insert("headline".into(), json!("Back at nine <b>sharp</b>."));
+    });
+    let s = e.serve();
+    let html = s.get("/").text;
+    assert!(
+        html.contains("<title>Ops &lt;desk&gt; · podio</title>"),
+        "{html}"
+    );
+    assert!(
+        html.contains("<div class=\"scope\">Ops &lt;desk&gt;</div>"),
+        "{html}"
+    );
+    assert!(
+        html.contains("<h1 class=\"headline\">Back at nine &lt;b&gt;sharp&lt;/b&gt;.</h1>"),
+        "{html}"
+    );
+    assert!(html.contains("Updated <time"), "{html}");
+    assert!(
+        !html.contains("class=\"updated stale\""),
+        "a fresh build isn't stale: {html}"
+    );
+}
+
+#[test]
+fn status_json_serves_no_todo_patch_decision_or_auth_field() {
+    let e = Env::new();
+    seed_status(&e);
+    add_todo(
+        &e,
+        "Patch it",
+        &json!({"apply": {"repo": "r", "branch": "b", "patch": "PATCH-BODY", "sha256": "0".repeat(64), "files": ["a"]},
+            "done_by": "user/x", "done_auth": "passkey+stepup", "created_by": "user/y"}),
+    );
+    let did = add_decision(&e, "Decide it");
+    e.edit(|st| {
+        let d = st
+            .list_mut(Collection::Decisions)
+            .iter_mut()
+            .find(|d| d["id"] == did)
+            .unwrap();
+        d["answered_by"] = json!("user/x");
+    });
+    let s = e.serve();
+    let built = e.ok("central", &["build", "--print", "--no-hosts", "--local"]);
+    assert!(built.to_string().contains("PATCH-BODY"), "{built}");
+    let r = s.get("/status.json");
+    assert_eq!(r.status, 200, "{}", r.text);
+    for gone in ["todos", "needs_you", "bypass", "decided"] {
+        assert!(r.body.get(gone).is_none(), "{gone}: {}", r.text);
+    }
+    for leak in ["PATCH-BODY", "_auth\"", "_by\"", "passkey+stepup", "user/"] {
+        assert!(!r.text.contains(leak), "{leak}: {}", r.text);
+    }
+}
+
+#[test]
+fn status_json_is_the_derived_document_for_reads_only() {
+    let e = Env::new();
+    seed_status(&e);
+    let s = e.serve();
+    let r = s.get("/status.json");
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert_eq!(r.header("content-type"), Some("application/json"));
+    assert_eq!(r.body["scope"], "Ops <desk>", "{}", r.text);
+    assert_eq!(r.body["timezone"], "America/Los_Angeles");
+    assert_eq!(r.body["risks"][0]["title"], "Cert <expires>");
+    assert_eq!(r.body["undelivered"][0]["to"], "api");
+    assert_eq!(r.body["roster"][0]["name"], "api");
+    let built = e.ok("central", &["build", "--print", "--no-hosts", "--local"]);
+    assert_eq!(r.body["policy"], built["policy"]);
+    for k in ["title", "level", "detail", "due"] {
+        assert_eq!(r.body["risks"][0][k], built["risks"][0][k], "{k}");
+    }
+    assert_eq!(r.body["deploys"], built["deploys"]);
+
+    let mut forged = s.req("GET", "/status.json");
+    forged.host = "evil.example";
+    assert_eq!(s.send(&forged).status, 403, "a rebound host gets nothing");
+    let mut anon = s.req("GET", "/status.json");
+    anon.login = None;
+    assert_eq!(
+        s.send(&anon).status,
+        200,
+        "reads need no login, like cards.json"
+    );
+    for method in ["POST", "PUT", "DELETE"] {
+        let r = s.send(&s.req(method, "/status.json"));
+        assert!(
+            matches!(r.status, 404 | 405),
+            "{method} is not a route: {}",
+            r.status
+        );
+    }
+}
+
+#[test]
+fn accept_dates_the_record_in_the_scopes_timezone() {
+    let e = Env::new();
+    let o = Origin::new(&e, true);
+    let utc_hour: u32 = String::from_utf8(
+        Command::new("date")
+            .args(["-u", "+%H"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .parse()
+    .unwrap();
+    let zone = if utc_hour >= 10 {
+        "Etc/GMT-14"
+    } else {
+        "Etc/GMT+12"
+    };
+    e.edit(|st| {
+        st.meta.insert("timezone".into(), json!(zone));
+    });
+    let id = o.todo(&e, &json!({}));
+    let (s, mut a) = signed_in(&e);
+    let card = accept_card(&s, id);
+    let r = s.post(
+        "/accept",
+        s.step_up(&mut a, "/accept", &accept_body(&card, id)),
+    );
+    assert_eq!(r.status, 200, "{}", r.text);
+    let there = String::from_utf8(
+        Command::new("date")
+            .env("TZ", zone)
+            .arg("+%F")
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let here = String::from_utf8(
+        Command::new("date")
+            .args(["-u", "+%F"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert_ne!(there, here, "the zone's date is not the machine's");
+    let text = out(&o.bare, &["show", &format!("rfc-5:{RECORD}")]);
+    assert!(
+        text.contains(&format!("Accepted: {}", there.trim())),
+        "dated in {zone}: {text}"
+    );
 }
