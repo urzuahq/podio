@@ -26,6 +26,7 @@ const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const FAKE_GH: &str = r#"#!/bin/sh
 d="$FAKE_GH_DIR"
 echo "$*" >> "$d/calls"
+echo "${GH_TOKEN:-none}" >> "$d/tokens"
 case "$1 $2" in
   "api graphql") cat "$d/graphql.json"; exit 0 ;;
   "api user") echo me; exit 0 ;;
@@ -40,6 +41,8 @@ exit 2
 
 struct Env {
     dir: PathBuf,
+    /// Runs commands as the page user's unit would: `PODIO_PAGE_DIR` and a credential directory.
+    page_user: bool,
 }
 
 impl Env {
@@ -64,7 +67,10 @@ impl Env {
             json!({"content": cfg}).to_string(),
         )
         .unwrap();
-        let e = Env { dir };
+        let e = Env {
+            dir,
+            page_user: false,
+        };
         e.ok("central", &["note", "start"]);
         e.edit(|st| {
             st.meta.insert("answerers".into(), json!([ME]));
@@ -89,6 +95,10 @@ impl Env {
             .env("PODIO_ACTOR", actor)
             .env("GIT_CONFIG_GLOBAL", self.dir.join("home/.gitconfig"))
             .env("GIT_CONFIG_NOSYSTEM", "1");
+        if self.page_user {
+            c.env("PODIO_PAGE_DIR", self.dir.join("page"))
+                .env("CREDENTIALS_DIRECTORY", self.dir.join("creds"));
+        }
         c
     }
 
@@ -1025,6 +1035,48 @@ fn approve_reviews_the_exact_head_of_a_gate_card_and_never_merges() {
     );
     let events = e.store().events(Some("approve.done"), 0).unwrap();
     assert_eq!(events.len(), 1);
+}
+
+#[test]
+fn the_page_user_keeps_its_passkeys_and_github_token_in_its_own_directories() {
+    let mut e = Env::new();
+    let page = e.dir.join("page");
+    fs::create_dir(&page).unwrap();
+    fs::set_permissions(&page, fs::Permissions::from_mode(0o750)).unwrap();
+    fs::create_dir(e.dir.join("creds")).unwrap();
+    fs::write(e.dir.join("creds/gh-token"), "github_pat_page\n").unwrap();
+    e.page_user = true;
+    let open = e.run("central", &["page", "passkeys", "--enroll-code"]);
+    assert!(
+        !open.status.success(),
+        "a page dir others can enter is refused"
+    );
+    assert!(String::from_utf8_lossy(&open.stderr).contains("0700"));
+    fs::set_permissions(&page, fs::Permissions::from_mode(0o700)).unwrap();
+
+    gate_pr(&e, HEAD, 0);
+    let (s, _a) = signed_in(&e);
+    assert!(page.join("passkeys.json").exists());
+    assert!(page.join("page-sessions.json").exists());
+    assert!(
+        !e.dir.join("home/.config/podio/passkeys.json").exists(),
+        "nothing lands in the agent user's config"
+    );
+    let tokens = fs::read_to_string(e.dir.join("gh/tokens")).unwrap();
+    assert!(
+        tokens.lines().any(|t| t == "github_pat_page"),
+        "the page reads GitHub with its own token: {tokens}"
+    );
+    drop(s);
+
+    e.page_user = false;
+    assert!(
+        e.ok("central", &["page", "passkeys", "--json"])
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "without PODIO_PAGE_DIR the page keeps ~/.config/podio, which has none"
+    );
 }
 
 #[test]

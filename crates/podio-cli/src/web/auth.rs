@@ -1,6 +1,7 @@
 //! Passkey (`WebAuthn`) sign-in for the page servers on this machine: one credential file and one
-//! session file under `~/.config/podio`, shared by every scope's page, so a passkey enrolled on one
-//! page signs in to all of them (the rpId is the host name, and cookies ignore ports).
+//! session file under `~/.config/podio` (or the page user's `PODIO_PAGE_DIR`), shared by every
+//! scope's page, so a passkey enrolled on one page signs in to all of them (the rpId is the host
+//! name, and cookies ignore ports).
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
@@ -109,13 +110,15 @@ pub(crate) struct Files {
 }
 
 impl Files {
+    /// `PODIO_PAGE_DIR` when the page runs as its own user, else `~/.config/podio`.
     pub(crate) fn from_env() -> Result<Files> {
-        let home = std::env::var_os("HOME")
-            .filter(|h| !h.is_empty())
-            .ok_or_else(|| AuthError("no HOME".into()))?;
-        Ok(Files {
-            dir: PathBuf::from(home).join(".config/podio"),
-        })
+        let dir = super::isolation::passkey_dir(
+            &|k| std::env::var_os(k),
+            super::isolation::euid(),
+            super::isolation::page_uid(),
+        )
+        .map_err(AuthError)?;
+        Ok(Files { dir })
     }
 
     fn path(&self, name: &str) -> PathBuf {

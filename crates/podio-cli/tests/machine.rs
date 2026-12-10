@@ -178,6 +178,7 @@ fn a_scope_setting_is_logged_in_that_scope_and_only_with_the_flag() {
 #[test]
 fn doctor_reports_what_is_missing_and_exits_1() {
     let h = Home::new();
+    h.script("sudo", "exit 1");
     let o = h.podio(&["doctor"]);
     assert_eq!(o.status.code(), Some(1));
     let v = json_of(&o);
@@ -195,6 +196,7 @@ fn doctor_reports_what_is_missing_and_exits_1() {
 #[test]
 fn doctor_passes_the_kit_checks_on_a_good_kit() {
     let h = Home::new();
+    h.script("sudo", "exit 1");
     for f in [
         "central.md",
         "domain.md",
@@ -527,4 +529,140 @@ fn launch_stops_when_the_prompt_does_not_fill() {
     assert_eq!(o.status.code(), Some(1));
     assert!(stderr(&o).contains("unfilled"), "{}", stderr(&o));
     assert!(!h.0.join("t3.ran").exists());
+}
+
+#[test]
+fn doctor_warns_on_the_rfc7_preconditions_where_a_status_page_runs() {
+    let h = Home::new();
+    h.script("sudo", "[ \"$*\" = \"-n true\" ] && exit 0; exit 1");
+    h.script("id", "echo \"$(whoami) docker\"");
+    h.write("state/demo/.orch.json", r#"{"port": 1}"#);
+    let v = json_of(&h.podio(&["doctor"]));
+    let warnings: Vec<&str> = v["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w.as_str().unwrap())
+        .collect();
+    assert!(
+        warnings.iter().any(|w| w.contains("passwordless sudo")),
+        "{warnings:?}"
+    );
+    assert!(
+        warnings.iter().any(|w| w.contains("docker")),
+        "{warnings:?}"
+    );
+    assert!(
+        warnings.iter().any(|w| w.contains("no podio-page user")),
+        "{warnings:?}"
+    );
+    assert_eq!(v["page_isolated"], false);
+    let failed = v["failed"].as_array().unwrap();
+    assert!(
+        !failed
+            .iter()
+            .any(|c| c["check"].as_str().unwrap().contains("sudo")),
+        "the preconditions warn, they don't fail"
+    );
+}
+
+#[test]
+fn doctor_leaves_page_isolation_out_where_no_page_runs() {
+    let h = Home::new();
+    h.script("sudo", "echo ran > \"$HOME/sudo-ran\"; exit 0");
+    let v = json_of(&h.podio(&["doctor"]));
+    assert_eq!(v["page_isolated"], Value::Null);
+    assert_eq!(v["warnings"], json!([]));
+    assert!(!h.0.join("sudo-ran").exists(), "no page, no sudo probe");
+}
+
+#[test]
+fn page_install_prints_the_root_setup_for_each_status_page_and_runs_nothing() {
+    let h = Home::new();
+    h.write(
+        "state/demo/.orch.json",
+        r#"{"port": 8601, "url": "https://devbox.example.ts.net:8443/"}"#,
+    );
+    h.write("state/other/state.db", "");
+    let o = h.podio(&["page", "install", "--print"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let s = String::from_utf8(o.stdout).unwrap();
+    assert!(s.starts_with("#!/bin/sh\n"));
+    assert!(
+        s.contains("PODIO_PAGE_PORT=8601\nPODIO_PAGE_ORIGIN=https://devbox.example.ts.net:8443\n")
+    );
+    assert!(s.contains("d /run/podio/demo 2750 $AGENT podio-page -"));
+    assert!(!s.contains("/run/podio/other"), "only scopes with a page");
+    let sha = s
+        .lines()
+        .find_map(|l| l.strip_prefix("SHA256="))
+        .unwrap()
+        .to_string();
+    assert_eq!(sha.len(), 64);
+    assert!(s.contains(&format!("BIN=/usr/local/lib/podio/podio-{}\n", &sha[..12])));
+    assert!(s.contains(&format!(
+        "ExecStart=/usr/local/lib/podio/podio-{} serve %i",
+        &sha[..12]
+    )));
+
+    let o = h.podio(&["page", "install", "demo"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(o.stdout.is_empty());
+    assert!(stderr(&o).contains("--print"), "{}", stderr(&o));
+
+    let o = h.podio(&["page", "install", "--print", "nope"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(
+        stderr(&o).contains("podio status init nope"),
+        "{}",
+        stderr(&o)
+    );
+
+    let o = h.podio(&[
+        "page",
+        "install",
+        "--print",
+        "demo",
+        "--origin",
+        "https://podio.example.ts.net",
+    ]);
+    let s = String::from_utf8(o.stdout).unwrap();
+    assert!(
+        s.contains("PODIO_PAGE_ORIGIN=https://podio.example.ts.net\n"),
+        "{s}"
+    );
+    let o = h.podio(&[
+        "page",
+        "install",
+        "--print",
+        "--origin",
+        "http://evil.example",
+    ]);
+    assert_eq!(
+        o.status.code(),
+        Some(1),
+        "an origin is https: {}",
+        stderr(&o)
+    );
+}
+
+#[test]
+fn page_migrate_and_rollback_print_scripts_for_the_named_scopes() {
+    let h = Home::new();
+    h.write("state/demo/.orch.json", r#"{"port": 8601}"#);
+    let m = h.podio(&["page", "migrate", "--print", "demo"]);
+    assert_eq!(m.status.code(), Some(0), "{}", stderr(&m));
+    let m = String::from_utf8(m.stdout).unwrap();
+    assert!(m.contains("SCOPES='demo'\n"));
+    assert!(m.contains("enable --now \"podio-page@$s.service\""));
+    let r = h.podio(&["page", "rollback", "--print"]);
+    assert_eq!(r.status.code(), Some(0), "{}", stderr(&r));
+    let r = String::from_utf8(r.stdout).unwrap();
+    assert!(
+        r.contains("SCOPES='demo'\n"),
+        "every scope with a page by default"
+    );
+    assert!(r.contains("enable --now \"orchestration-status-$s.service\""));
+    let bad = h.podio(&["page", "migrate", "--print", "Bad Scope"]);
+    assert_eq!(bad.status.code(), Some(1));
 }

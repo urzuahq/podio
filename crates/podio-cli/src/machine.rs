@@ -12,6 +12,7 @@ use crate::scope::Ctx;
 mod doctor;
 pub(crate) mod exec;
 pub(crate) mod hosts;
+mod isolation;
 mod launch;
 pub(crate) mod security;
 pub(crate) mod status;

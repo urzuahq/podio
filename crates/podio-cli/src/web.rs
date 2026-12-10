@@ -19,6 +19,8 @@ mod accept;
 mod actions;
 pub(crate) mod auth;
 mod http;
+pub(crate) mod install;
+pub(crate) mod isolation;
 mod render;
 
 #[derive(clap::Args, Debug)]
@@ -229,6 +231,13 @@ fn serve(args: Args, ctx: &Ctx) -> Result<(), String> {
         .map(|o| parse_origin(o))
         .collect::<Result<Vec<_>, _>>()?;
     let files = auth::Files::from_env().map_err(|e| e.0)?;
+    match isolation::gh_token(&|k| std::env::var_os(k))? {
+        Some(token) => std::env::set_var("GH_TOKEN", token),
+        None if std::env::var_os("PODIO_PAGE_DIR").is_some_and(|d| !d.is_empty()) => {
+            eprintln!("podio serve: no gh-token credential; GitHub reads and approve will fail");
+        }
+        None => {}
+    }
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

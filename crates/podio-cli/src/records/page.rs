@@ -74,6 +74,12 @@ pub(crate) enum Verb {
         #[arg(long, conflicts_with = "remove")]
         enroll_code: bool,
     },
+    /// Print the one-time root setup that runs status pages as their own user (RFC-7).
+    Install(crate::web::install::InstallArgs),
+    /// Print the root script that moves status pages to the page user's units.
+    Migrate(crate::web::install::SwitchArgs),
+    /// Print the root script that moves status pages back to the agent user's units.
+    Rollback(crate::web::install::SwitchArgs),
 }
 
 pub(super) fn run(verb: Verb, ctx: &Ctx) -> Res {
@@ -84,6 +90,9 @@ pub(super) fn run(verb: Verb, ctx: &Ctx) -> Res {
             json,
             enroll_code,
         } => crate::web::passkeys(ctx, remove.as_deref(), json, enroll_code).or_else(die),
+        Verb::Install(a) => crate::web::install::install(ctx, &a).or_else(die),
+        Verb::Migrate(a) => crate::web::install::switch(ctx, &a, false).or_else(die),
+        Verb::Rollback(a) => crate::web::install::switch(ctx, &a, true).or_else(die),
     }
 }
 

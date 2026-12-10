@@ -202,8 +202,10 @@ pub(super) fn run(sys: &dyn Sys, _ctx: &Ctx) -> Result<(), Exit> {
         .map(|e| e.path())
         .collect();
     dirs.sort();
+    let mut has_pages = false;
     for d in dirs {
         if let Some(port) = page_port(&d) {
+            has_pages = true;
             let name = d.file_name().and_then(|n| n.to_str()).unwrap_or_default();
             r.check(
                 &format!("status page {name} is serving on {port}"),
@@ -211,6 +213,10 @@ pub(super) fn run(sys: &dyn Sys, _ctx: &Ctx) -> Result<(), Exit> {
                 &format!("podio status init {name}"),
             );
         }
+    }
+    let iso = super::isolation::assess(&super::isolation::Real(sys), has_pages);
+    for c in &iso.checks {
+        r.check(&c.name, c.ok, &c.fix);
     }
     let failed: Vec<Value> = r
         .checks
@@ -223,7 +229,8 @@ pub(super) fn run(sys: &dyn Sys, _ctx: &Ctx) -> Result<(), Exit> {
     println!(
         "{}",
         crate::messages::pretty(
-            &json!({"ok": ok, "failed": failed, "passed": passed, "notes": r.notes})
+            &json!({"ok": ok, "failed": failed, "passed": passed, "notes": r.notes,
+                "warnings": iso.warnings, "page_isolated": iso.isolated})
         )
     );
     if ok {

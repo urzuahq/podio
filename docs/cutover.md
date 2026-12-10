@@ -331,3 +331,161 @@ store: 48680cd568870e6c ok 8 records 8 events
 
 Run it again on each machine before its cutover. Use `--pinned ~/.local/bin/podio.pinned` once
 shadow mode is live there.
+
+## 5. The page's own user (RFC-7)
+
+RFC-7 moves `podio serve` off the agents' Unix user. This section covers part of RFC-7 §6 step 5:
+the page runs as the system user `podio-page` from a root-owned binary, with its own passkey files
+and its own GitHub token. podio doesn't hold root, so `podio page install|migrate|rollback --print`
+print scripts and the person runs them with `sudo sh`. Without `--print` they refuse and print
+nothing. Until the switch, nothing changes for the running pages: `podio serve` reads
+`~/.config/podio` as before unless its unit sets `PODIO_PAGE_DIR`.
+
+Order: install whenever you like, since it starts nothing. Migrate needs the agent-side broker
+(`podio page broker <scope>`, RFC-7 §3) listening on `/run/podio/<scope>/page.sock`, and refuses
+without it. The page user can't open the agents' store, so the switch also needs the `podio serve`
+that reads through the broker when `PODIO_PAGE_SOCKET` is set (RFC-7 part 2). The page's approvals count as the person's only once the agents hold their own GitHub
+identity (RFC-7 §6 step 4).
+
+| Piece | What it does |
+|---|---|
+| `podio page install --print [<scope>...] [--origin URL] [--binary PATH]` | The one-time root setup. Scopes default to `--scope`, else every scope with a status page here. Port and origin come from each page's `.orch.json`; `--origin` overrides the origin for a single scope |
+| `podio page migrate --print [<scope>...]` | Stops `orchestration-status-<scope>` (keeping its unit file), writes the cutover date, starts `podio-page@<scope>`, and prints a one-time enrollment code |
+| `podio page rollback --print [<scope>...]` | Stops `podio-page@<scope>` and starts the kept `orchestration-status-<scope>` again |
+| `scripts/page_user_rollback_test.sh` | Rehearses install, migrate, rollback and a second migrate in a temp root |
+| `podio doctor` | Checks the page user's file modes; warns on RFC-7 §1's preconditions |
+
+### Layout
+
+| Path | Owner, mode | Holds |
+|---|---|---|
+| `/etc/sysusers.d/podio-page.conf` | root, 0644 | The `podio-page` system user |
+| `/usr/local/lib/podio/podio-<sha>` | root, 0755 | The page's binary. `<sha>` is the first 12 hex digits of its SHA-256 |
+| `/etc/systemd/system/podio-page@.service` | root, 0644 | The template unit |
+| `/etc/podio-page/<scope>.env` | root, 0644 | `PODIO_PAGE_PORT` and `PODIO_PAGE_ORIGIN` |
+| `/etc/podio-page/credentials/gh-token` | root, 0600 in a 0700 dir | The page's GitHub token, handed over by `LoadCredential=` |
+| `/var/lib/podio-page` | podio-page, 0711 | `StateDirectory=`. Agents can pass through to `public/` but can't list anything |
+| `/var/lib/podio-page/private` | podio-page, 0700 | Passkeys, sessions, enrollment code (`PODIO_PAGE_DIR`) |
+| `/var/lib/podio-page/public` | podio-page, 0755 | Public keys, and `cutover` (written by root, 0644) |
+| `/run/podio/<scope>` | agent user, group podio-page, 2750 | The broker's socket. Setgid, so the socket gets the group |
+
+RFC-7 gives `/var/lib/podio-page` mode 0700 and `public/` 0755. With a 0700 parent, nobody else
+could reach `public/`. So the parent is 0711 and the private files live in `private/`, which is
+0700.
+
+The page gets a fixed user, not `DynamicUser=`, as RFC-7 §3 says: a dynamic uid changes on every
+start and moves state under `/var/lib/private`, so the broker couldn't pin the uid it accepts. The
+unit sets `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp`,
+`PrivateDevices`, `PrivateIPC`, an empty `CapabilityBoundingSet`,
+`RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6`, `MemoryDenyWriteExecute`, `@system-service`
+syscalls without `@privileged @resources`, `UMask=0077` and more. `systemd-analyze security` rates
+it 1.2 ("OK"). It leaves out `ProcSubset=pid` and `PrivateUsers=`, because both would hide
+tailscaled's uid in `/proc/net/tcp` from the page's peer check.
+
+### The page's GitHub token
+
+A fine-grained token on the person's account. It stays readable by root only, and systemd gives
+it to the page as the credential `gh-token`. The page sets it as `GH_TOKEN` for every `gh` call.
+
+- Repository access: only the repos the scope's page shows PRs for, including every repo with
+  `page.merge: true`.
+- Pull requests: Read and write (approve posts the review).
+- Contents: Read-only. Approve reads `page.merge` from the repo config on the default branch.
+  RFC-7 rules out Contents write, so accept's push moves to the broker.
+- Checks: Read-only (the gate check). Actions: Read-only (the gate's artifact).
+- Metadata: Read-only (always required). Nothing else.
+
+Give the token an expiry. To rotate it, rewrite the file (`sudo install -o root -g root -m 0600
+/dev/stdin /etc/podio-page/credentials/gh-token`, paste the token, then Ctrl-D) and run
+`sudo systemctl restart 'podio-page@*'`.
+
+### The switch
+
+On each machine that runs a page, as the agent user unless `sudo` is shown:
+
+1. Rehearse: `scripts/page_user_rollback_test.sh --candidate target/release/podio`.
+2. `podio page install --print --binary target/release/podio > page-install.sh`. Check that
+   `SHA256=` in the script matches `sha256sum target/release/podio` of a build you trust. The script
+   refuses a binary that changed after it was printed, but it can't know whether the agents swapped
+   the build before. Read the script, then run `sudo sh page-install.sh`. It asks for the token
+   without echoing it.
+3. Start the broker for each scope (RFC-7 §3).
+4. `podio page migrate --print > page-migrate.sh`, read it, then run `sudo sh page-migrate.sh`.
+   Passkeys aren't copied: the page's files are new, and with RFC-7 §2 so is its rpId. Open the
+   page and enroll with the printed code (15 minutes, 5 tries). The old passkeys stay in
+   `~/.config/podio` for a rollback.
+5. `podio doctor`: `page_isolated` is true, and `warnings` is empty once the preconditions hold.
+   These are no passwordless `sudo`, no `docker`, `lxd`, `incus-admin`, `libvirt` or `disk` group,
+   and `kernel.yama.ptrace_scope` at least 1. The doctor's sudo check runs `sudo -n true`.
+
+### Rollback
+
+`podio page rollback --print > page-rollback.sh`, read it, then run `sudo sh page-rollback.sh`. It
+stops `podio-page@<scope>` and starts `orchestration-status-<scope>` again from the unit file
+migrate kept (`~/.local/bin/podio serve <scope> --port <n>`), on the same port. It deletes
+nothing: the user, `/var/lib/podio-page`, `/etc/podio-page` and the binary stay for a later
+switch, and `~/.config/podio` was never touched, so the old passkeys sign in again. If a unit file
+is gone, it says so: run `podio status init <scope>` as the agent user. Approve then runs as the
+agents' `gh` login again. If the person's token was taken off the agent user (step 4), sign the
+agent user back in with `gh auth login`. Records written in between keep their envelopes, and the
+old page ignores them.
+
+### Rollback test
+
+`scripts/page_user_rollback_test.sh --candidate BINARY` prints the three scripts from `BINARY` and
+runs them as the current user with `PODIO_ROOT` set to a temp directory. Stubs act inside that root:
+`systemctl` keeps `*.wants` links, `ss` reports a listener only when the test asks,
+`systemd-tmpfiles` makes the `d` lines, `install` and `chown` skip ownership, `runuser` runs the
+command as is, and `sudo` only logs. Nothing outside the temp directory is written. It checks the
+binary hash, the modes, the refusals (no token, no broker, the old page still on the port, a binary
+changed after printing), the order of stop and start, and that passkeys are not copied. It also
+checks that rollback brings today's unit back byte for byte and keeps the page user's files, and
+that a second switch works. With `systemd-analyze` installed, it verifies the unit and scores it.
+`KEEP=1` keeps the temp root.
+
+Run on 2026-12-10 on central's machine with a debug build of this branch:
+
+```text
+$ scripts/page_user_rollback_test.sh --candidate target/debug/podio
+temp root /tmp/podio-page-rollback.XXXXXX
+== 0. scripts
+PASS  without --print nothing is printed
+PASS  install.sh is valid sh
+PASS  migrate.sh is valid sh
+PASS  rollback.sh is valid sh
+== 1. install
+podio page install: done. Next: podio page migrate --print
+PASS  the binary is in place and is the candidate
+PASS  the unit template is written
+PASS  the scope's port and origin are written
+PASS  private is 0700, the state dir 0711, the socket dir 2750
+PASS  the credentials dir is 0700
+PASS  with no terminal the token is asked for, not invented
+PASS  install starts nothing
+PASS  a binary changed after printing is refused
+PASS  systemd-analyze verify finds nothing in the unit
+systemd-analyze security: exposure 1.2
+PASS  exposure is 2.0 or less
+== 2. migrate
+PASS  migrate refuses without the token
+PASS  migrate refuses without the broker socket
+PASS  migrate refuses while the old page still holds the port
+PASS  today's unit is disabled
+PASS  the page user's unit is enabled
+PASS  the old page stops before the new one starts
+PASS  the cutover date is written
+PASS  a one-time enrollment code is made for the new page
+PASS  passkeys are not copied
+PASS  the old unit and passkeys are kept as they were
+== 3. rollback
+PASS  the page user's unit is disabled
+PASS  today's unit is enabled again
+PASS  today's unit still runs ~/.local/bin/podio serve
+PASS  the old unit and passkeys are byte for byte as before
+PASS  the page user's files are kept for a later switch
+PASS  with the old unit file gone, rollback says to run podio status init
+== 4. switch again
+PASS  a second switch works after a rollback
+PASS  sudo was only ever the stub, asked only to list
+== page user rollback test passed
+```
