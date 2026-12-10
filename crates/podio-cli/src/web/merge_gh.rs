@@ -12,8 +12,8 @@ use serde_json::{json, Map, Value};
 
 use crate::records::clock;
 use crate::records::common::{py_str, text};
-use crate::records::github::{gh, run_bounded};
-use crate::records::ready::{check_name, check_state, latest_checks};
+use crate::records::github::{approval_checks, gh, glob, merge_page, run_bounded};
+use crate::records::ready::{check_name, check_state, clears_on_approval, latest_checks};
 
 const MERGE_TIMEOUT: Duration = Duration::from_secs(120);
 const VIA_TTL: i64 = 6 * 3600;
@@ -100,20 +100,55 @@ fn lower_login(v: &Value) -> String {
 }
 
 /// What GitHub says stands between a PR at `head` and a merge. `blocked` can't be overridden
-/// (closed, head moved, conflicts); `waiting` and `failing` can, by an admin.
+/// (closed, head moved, conflicts); `waiting` and `failing` can, by an admin. `until_approval`
+/// holds the red required checks `page.merge_approval_checks` names while central's approval at
+/// `head` is still missing.
 #[derive(Debug, Clone, Default)]
 pub(super) struct Req {
     pub blocked: Vec<String>,
     pub waiting: Vec<String>,
     pub failing: Vec<String>,
+    pub until_approval: Vec<String>,
     pub ok: bool,
     pub pr: Value,
 }
 
 impl Req {
     pub(super) fn unmet(&self) -> Vec<String> {
-        self.waiting.iter().chain(&self.failing).cloned().collect()
+        self.waiting
+            .iter()
+            .chain(&self.failing)
+            .chain(&self.until_approval)
+            .cloned()
+            .collect()
     }
+}
+
+/// Where central's login stands on a PR: whether it wrote it, whether it must approve it at the
+/// head, and the checks (names or globs) its approval would clear, empty once it approved there.
+#[derive(Debug)]
+struct Approval {
+    own: bool,
+    needs: bool,
+    clears: Vec<String>,
+}
+
+/// The repo's `page.merge_approval_checks`, empty when the repo doesn't let the page merge.
+pub(super) fn repo_approval_checks(url: &str) -> Vec<String> {
+    repo_of(url)
+        .and_then(|(repo, _)| merge_page(&repo).ok())
+        .map(|p| approval_checks(&p))
+        .unwrap_or_default()
+}
+
+/// Whether `me` still owes an approval at `head` that clears a red check `clears` names.
+fn owes_clearing_approval(pr: &Value, head: &str, me: &str, clears: &[String]) -> bool {
+    !clears.is_empty()
+        && lower_login(&pr["author"]) != me
+        && !approved_by(pr, head, me)
+        && red_checks(pr.get("statusCheckRollup"))
+            .iter()
+            .any(|c| clears_on_approval(clears, c))
 }
 
 pub(super) fn requirements(url: &str, head: &str) -> Req {
@@ -157,7 +192,19 @@ pub(super) fn requirements(url: &str, head: &str) -> Req {
         .as_deref()
         .is_some_and(|me| lower_login(&pr["author"]) == me);
     let needs = needs_user_approval(&pr, head, me.as_deref());
-    assess(pr, head, &classic, unreadable, rules.as_ref(), own, needs)
+    let clears = match me.as_deref() {
+        Some(me) if !own && !red_checks(pr.get("statusCheckRollup")).is_empty() => {
+            let clears = repo_approval_checks(url);
+            if owes_clearing_approval(&pr, head, me, &clears) {
+                clears
+            } else {
+                Vec::new()
+            }
+        }
+        _ => Vec::new(),
+    };
+    let who = Approval { own, needs, clears };
+    assess(pr, head, &classic, unreadable, rules.as_ref(), &who)
 }
 
 /// What the branch's rulesets ask of a PR: required check contexts and review rules.
@@ -263,10 +310,11 @@ fn assess(
     classic: &[Value],
     unreadable: bool,
     rules: Option<&Value>,
-    own: bool,
-    needs: bool,
+    who: &Approval,
 ) -> Req {
+    let Approval { own, needs, .. } = *who;
     let (mut blocked, mut waiting, mut failing) = (Vec::new(), Vec::new(), Vec::new());
+    let mut until_approval = Vec::new();
     if pr["state"] != "OPEN" {
         blocked.push(format!("PR {}", py_str(pr.get("state")).to_lowercase()));
     }
@@ -297,7 +345,12 @@ fn assess(
             Some("pending") => waiting.push(format!("{name} (pending)")),
             Some(b @ ("fail" | "cancel")) => {
                 let state = text(c, "state").filter(|s| !s.is_empty()).unwrap_or(b);
-                failing.push(format!("{name} ({})", state.to_lowercase()));
+                let line = format!("{name} ({})", state.to_lowercase());
+                if clears_on_approval(&who.clears, c) {
+                    until_approval.push(line);
+                } else {
+                    failing.push(line);
+                }
             }
             _ => {}
         }
@@ -312,7 +365,15 @@ fn assess(
             None => waiting.push(format!("{ctx} (not reported yet)")),
             Some(c) => match check_bucket(c) {
                 "pending" => waiting.push(format!("{ctx} (pending)")),
-                "fail" => failing.push(format!("{ctx} ({})", check_state(c).to_lowercase())),
+                "fail" => {
+                    let line = format!("{ctx} ({})", check_state(c).to_lowercase());
+                    if clears_on_approval(&who.clears, c) || who.clears.iter().any(|p| glob(p, ctx))
+                    {
+                        until_approval.push(line);
+                    } else {
+                        failing.push(line);
+                    }
+                }
                 _ => {}
             },
         }
@@ -337,7 +398,8 @@ fn assess(
             "review (needs more approvals)".into()
         }),
     }
-    if held && !needs && blocked.is_empty() && waiting.is_empty() && failing.is_empty() {
+    let quiet = blocked.is_empty() && waiting.is_empty() && failing.is_empty();
+    if held && !needs && until_approval.is_empty() && quiet {
         let unsettled: Vec<String> = checks
             .iter()
             .filter(|c| check_bucket(c) != "pass")
@@ -352,11 +414,13 @@ fn assess(
             )
         });
     }
-    let ok = blocked.is_empty() && waiting.is_empty() && failing.is_empty();
+    let ok =
+        blocked.is_empty() && waiting.is_empty() && failing.is_empty() && until_approval.is_empty();
     Req {
         blocked,
         waiting,
         failing,
+        until_approval,
         ok,
         pr,
     }
@@ -556,29 +620,6 @@ pub(super) fn shown_via(repo: &str) -> Option<Value> {
     read_cache("merge-via.json", VIA_TTL)
         .get(&format!("shown {repo}"))
         .map(|h| json!({"via": h["via"], "why": h["why"]}))
-}
-
-/// fnmatch's case-sensitive match: `*` any run (slashes too), `?` one character.
-fn glob(pat: &str, s: &str) -> bool {
-    let (p, t): (Vec<char>, Vec<char>) = (pat.chars().collect(), s.chars().collect());
-    let (mut pi, mut ti, mut star, mut mark) = (0, 0, None, 0);
-    while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
-            star = Some(pi);
-            mark = ti;
-            pi += 1;
-        } else if let Some(sp) = star {
-            pi = sp + 1;
-            mark += 1;
-            ti = mark;
-        } else {
-            return false;
-        }
-    }
-    p[pi..].iter().all(|c| *c == '*')
 }
 
 fn ref_matches(cond: &Value, branch: &str) -> bool {
@@ -997,13 +1038,15 @@ pub(super) fn rerun_red(url: &str) -> (Vec<String>, Vec<String>) {
     (runs, errors)
 }
 
-/// Approves `url` as `me` pinned to `head` unless already done, then re-runs its red Actions runs
+/// Approves `url` as `me` pinned to `head` unless already done (an approval by someone else
+/// doesn't count while a red check `clears` names waits on `me`'s), then re-runs its red Actions runs
 /// when `rerun_red_runs`. Returns the page's status and body.
 pub(super) fn approve_and_rerun(
     url: &str,
     head: &str,
     me: &str,
     rerun_red_runs: bool,
+    clears: &[String],
 ) -> (u16, Value) {
     let (ok, so, se) = gh(&[
         "pr",
@@ -1035,7 +1078,8 @@ pub(super) fn approve_and_rerun(
             )}),
         );
     }
-    let already = !needs_user_approval(&pr, head, Some(me));
+    let already =
+        !needs_user_approval(&pr, head, Some(me)) && !owes_clearing_approval(&pr, head, me, clears);
     let (repo, number) = repo_of(url).unwrap_or_default();
     if !already {
         let (ok, _, se) = approve_at(&repo, &number, head);
@@ -1142,6 +1186,14 @@ mod tests {
 
     const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
 
+    fn who(own: bool, needs: bool) -> Approval {
+        Approval {
+            own,
+            needs,
+            clears: Vec::new(),
+        }
+    }
+
     fn pr(decision: &str, merge_state: &str, rollup: Value) -> Value {
         json!({"url": "https://github.com/o/r/pull/1", "state": "OPEN", "headRefOid": HEAD,
                "baseRefName": "main", "reviewDecision": decision, "author": {"login": "central"},
@@ -1184,8 +1236,7 @@ mod tests {
             &[],
             false,
             Some(&rules),
-            false,
-            false,
+            &who(false, false),
         );
         assert_eq!(req.failing, vec!["records (failure)"]);
         assert!(req.waiting.is_empty());
@@ -1205,8 +1256,7 @@ mod tests {
             &[],
             false,
             Some(&rules),
-            false,
-            false,
+            &who(false, false),
         );
         assert_eq!(
             req.waiting,
@@ -1229,8 +1279,7 @@ mod tests {
             &[],
             false,
             Some(&rules),
-            true,
-            false,
+            &who(true, false),
         );
         assert_eq!(
             req.waiting,
@@ -1248,8 +1297,7 @@ mod tests {
             &[],
             false,
             Some(&rules),
-            false,
-            true,
+            &who(false, true),
         );
         assert!(before.ok);
         let after = assess(
@@ -1258,8 +1306,7 @@ mod tests {
             &[],
             false,
             Some(&rules),
-            false,
-            false,
+            &who(false, false),
         );
         assert_eq!(
             after.waiting,
@@ -1271,8 +1318,7 @@ mod tests {
             &[],
             false,
             Some(&rules),
-            false,
-            false,
+            &who(false, false),
         );
         assert!(clean.ok);
     }
@@ -1289,8 +1335,7 @@ mod tests {
             &[],
             false,
             Some(&json!([])),
-            false,
-            false,
+            &who(false, false),
         );
         assert_eq!(
             req.waiting,
@@ -1303,8 +1348,7 @@ mod tests {
             &[],
             false,
             None,
-            false,
-            false,
+            &who(false, false),
         );
         assert_eq!(
             req.waiting,
@@ -1316,8 +1360,7 @@ mod tests {
             &[],
             false,
             None,
-            false,
-            true,
+            &who(false, true),
         );
         assert!(req.ok, "only central's own approval is missing");
     }
@@ -1337,10 +1380,59 @@ mod tests {
             &classic,
             false,
             Some(&rules),
-            true,
-            false,
+            &who(true, false),
         );
         assert!(req.ok, "{req:?}");
+    }
+
+    #[test]
+    fn checks_approval_clears_wait_on_it_until_central_approves() {
+        let rollup = json!([
+            run("records", "records", "COMPLETED", "FAILURE"),
+            run("authority gate", "gate", "COMPLETED", "FAILURE"),
+            run("lint", "lint", "COMPLETED", "FAILURE"),
+        ]);
+        let classic = vec![
+            json!({"name": "authority gate", "state": "FAILURE", "bucket": "fail"}),
+            json!({"name": "lint", "state": "FAILURE", "bucket": "fail"}),
+        ];
+        let rules = ruleset(&["records"], 0, false);
+        let before = Approval {
+            own: false,
+            needs: false,
+            clears: vec!["records".into(), "authority *".into()],
+        };
+        let req = assess(
+            pr("APPROVED", "BLOCKED", rollup.clone()),
+            HEAD,
+            &classic,
+            false,
+            Some(&rules),
+            &before,
+        );
+        assert_eq!(
+            req.until_approval,
+            vec!["authority gate (failure)", "records (failure)"]
+        );
+        assert_eq!(req.failing, vec!["lint (failure)"]);
+        assert!(!req.ok);
+        let after = assess(
+            pr("APPROVED", "BLOCKED", rollup),
+            HEAD,
+            &classic,
+            false,
+            Some(&rules),
+            &who(false, false),
+        );
+        assert!(after.until_approval.is_empty());
+        assert_eq!(
+            after.failing,
+            vec![
+                "authority gate (failure)",
+                "lint (failure)",
+                "records (failure)"
+            ]
+        );
     }
 
     #[test]

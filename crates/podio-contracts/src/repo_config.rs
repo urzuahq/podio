@@ -45,6 +45,12 @@ pub struct Page {
         deserialize_with = "present",
         skip_serializing_if = "Option::is_none"
     )]
+    pub merge_approval_checks: Option<Vec<String>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub accept: Option<Accept>,
 }
 
@@ -235,6 +241,18 @@ impl RepoConfig {
     }
 
     pub fn validate(&self) -> Result<(), Error> {
+        let checks = self
+            .page
+            .as_ref()
+            .and_then(|p| p.merge_approval_checks.as_ref());
+        for (i, name) in checks.into_iter().flatten().enumerate() {
+            check::length(
+                &format!("page.merge_approval_checks.{i}"),
+                name.trim(),
+                1,
+                usize::MAX,
+            )?;
+        }
         if let Some(Page {
             accept: Some(Accept::Rules(rules)),
             ..

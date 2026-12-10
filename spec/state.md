@@ -171,7 +171,7 @@ A decision is settled once `answered_at` or `closed_at` is set; a settled decisi
 | `notes` | `[{when, via, by, text, auth}]` | Notes from the person or the engine. | the person, the engine |
 | `done_at`, `done_via`, `done_by`, `done_auth` | | Done. | the person (page), central (chat) |
 | `skipped_at`, `skipped_via`, `skipped`, `skipped_by`, `skipped_auth` | | Not doing, and why. | same |
-| `merge` | object | A Merge or Approve card: `url` and the 40-hex `head` it is pinned to, plus `approve_only`, `needs_approval`, `red`, `when_green`, `pending`, and what GitHub is doing with it (`awaiting`, `queued`, `auto`, `queue_ejected`, `auto_off`). | `ready`, the page |
+| `merge` | object | A Merge or Approve card: `url` and the 40-hex `head` it is pinned to, plus `approve_only`, `needs_approval`, `red` (`ready` sets both when the only red checks at the head are ones the repo's `page.merge_approval_checks` or `ready --approval-clears` say the person's approval clears, and reports them as `approval_cleared`; any other red check refuses, naming it), `when_green`, `pending`, and what GitHub is doing with it (`awaiting`, `queued`, `auto`, `queue_ejected`, `auto_off`). | `ready`, the page |
 | `accept`, `apply` | objects | An Accept card (`repo`, `branch`, `record`, `id`, `set`, `also`) or an Apply card (`repo`, `branch`, `patch`, `sha256`, `files`). | the owner |
 | `merge_check`, `accept_check`, `apply_check`, `gates` | objects | What the engine last found when checking the card. | the engine |
 | `edited` | time | | the engine |

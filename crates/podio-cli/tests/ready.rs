@@ -173,6 +173,85 @@ fn any_red_check_on_the_head_refuses_even_with_the_gate_green() {
         .contains("checks are red"));
 }
 
+fn approval_config(e: &Env, checks: &str) {
+    let text = format!("page:\n  merge: true\n  merge_approval_checks: {checks}\n");
+    fs::write(e.dir.join("gh/config.json"), base64_config(&text)).unwrap();
+}
+
+#[test]
+fn red_checks_the_config_says_approval_clears_card_an_approve_and_merge() {
+    let e = Env::new();
+    approval_config(&e, r#"["records", "c?"]"#);
+    let red = r#"[{"name": "records", "workflowName": "records", "conclusion": "FAILURE"},
+                  {"name": "ci", "conclusion": "FAILURE"},
+                  {"name": "lint", "conclusion": "SUCCESS"}]"#;
+    e.pr(5, &pr_doc(5, red, ""));
+    let out = e.ok("central", &["ready", &url(5)]);
+    assert_eq!(out["merge"]["needs_approval"], true, "{out}");
+    assert_eq!(out["merge"]["red"], json!(["records", "ci"]));
+    assert_eq!(out["approval_cleared"], json!(["records", "ci"]));
+    assert!(out["note"]
+        .as_str()
+        .unwrap()
+        .starts_with("red until the user approves: records, ci"));
+    let todos = e.ok("central", &["todo", "list"]);
+    assert_eq!(todos[0]["merge"]["needs_approval"], true);
+}
+
+#[test]
+fn a_red_check_approval_does_not_clear_still_refuses_and_is_named() {
+    let e = Env::new();
+    approval_config(&e, r#"["records"]"#);
+    let red = r#"[{"name": "records", "conclusion": "FAILURE"},
+                  {"name": "lint", "conclusion": "FAILURE"}]"#;
+    e.pr(6, &pr_doc(6, red, ""));
+    let err = e.fails("central", &["ready", &url(6)]);
+    assert!(err.contains("checks are red: lint"), "{err}");
+    assert!(!err.contains("records"), "{err}");
+}
+
+#[test]
+fn the_approval_clears_flag_works_without_config() {
+    let e = Env::new();
+    let red = r#"[{"name": "build (release, gate)", "workflowName": "rust", "conclusion": "FAILURE"},
+                  {"name": "authority gate (base branch build)", "conclusion": "FAILURE"}]"#;
+    e.pr(7, &pr_doc(7, red, ""));
+    assert!(e
+        .fails("central", &["ready", &url(7)])
+        .contains("checks are red: build (release, gate), authority gate (base branch build)"));
+    let out = e.ok(
+        "central",
+        &[
+            "ready",
+            &url(7),
+            "--approval-clears",
+            "rust / build *",
+            "--approval-clears",
+            "authority gate*",
+        ],
+    );
+    assert_eq!(out["merge"]["needs_approval"], true, "{out}");
+    assert_eq!(
+        out["approval_cleared"],
+        json!([
+            "build (release, gate)",
+            "authority gate (base branch build)"
+        ])
+    );
+}
+
+#[test]
+fn a_malformed_approval_checks_list_is_refused() {
+    let e = Env::new();
+    approval_config(&e, "records");
+    e.pr(8, &pr_doc(8, "[]", ""));
+    let err = e.fails("central", &["ready", &url(8)]);
+    assert!(
+        err.contains("page.merge_approval_checks must be a list"),
+        "{err}"
+    );
+}
+
 #[test]
 fn a_moved_head_a_draft_and_a_closed_pr_are_refused() {
     let e = Env::new();

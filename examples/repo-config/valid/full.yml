@@ -1,6 +1,7 @@
 page:
   merge: true
   apply: true
+  merge_approval_checks: [records, "rust / build *"]
   accept:
     check: "urzua check {record}"
     prepare: "urzua index --apply"

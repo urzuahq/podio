@@ -21,7 +21,7 @@ use crate::records::clock;
 use crate::records::common::{is_set, now, obj, py_str, text};
 use crate::records::derive::todo_open;
 use crate::records::gate::{self, Gates};
-use crate::records::github::{merge_enabled, merge_page};
+use crate::records::github::{approval_checks, merge_enabled, merge_page};
 use crate::records::page::{self, class_needs_person, Github};
 
 const BATCH_MAX: usize = 20;
@@ -557,7 +557,8 @@ fn approve_merge_now(
     let Some(busy) = app.claim(&format!("merge:{id}")) else {
         return no(409, "an approval or merge for this task is already running");
     };
-    let (status, body) = gh::approve_and_rerun(&mt.url, &mt.head, &me, false);
+    let clears = approval_checks(&page_cfg);
+    let (status, body) = gh::approve_and_rerun(&mt.url, &mt.head, &me, false, &clears);
     let mut handed = None;
     if status == 200 {
         let (via, _) = gh::merge_via(&mt.repo, text(&body, "base"), &page_cfg);
@@ -673,7 +674,7 @@ pub(super) fn approve_todo(app: &App, login: &str, body: &Value, su: &StepUp) ->
     let Some(busy) = app.claim(&format!("merge:{id}")) else {
         return no(409, "an approval or merge for this task is already running");
     };
-    let (status, body) = gh::approve_and_rerun(&mt.url, &mt.head, &me, false);
+    let (status, body) = gh::approve_and_rerun(&mt.url, &mt.head, &me, false, &[]);
     drop(busy);
     forget_check(&id);
     let tid = mt.t["id"].clone();
@@ -855,15 +856,21 @@ fn check_of(m: &Value, req: &Req, scope: &str) -> Value {
                            "ok": req.ok, "at": now()});
     let pr = &req.pr;
     let at_head = pr["headRefOid"] == head;
-    if !is_set(m.get("approve_only"))
-        && at_head
-        && gh::needs_user_approval(pr, head, gh::gh_login().as_deref())
-    {
+    let approves = !is_set(m.get("approve_only")) && at_head;
+    let owes = approves && gh::needs_user_approval(pr, head, gh::gh_login().as_deref());
+    if owes || (approves && !req.until_approval.is_empty()) {
         check["needs_approval"] = json!(true);
-        if !req.failing.is_empty() {
-            check["until_approval"] = json!(req.failing);
+        let mut until = req.until_approval.clone();
+        if owes {
+            until.extend(req.failing.iter().cloned());
             check["failing"] = json!([]);
         }
+        if !until.is_empty() {
+            check["until_approval"] = json!(until);
+        }
+    } else if !req.until_approval.is_empty() {
+        let red: Vec<&String> = req.failing.iter().chain(&req.until_approval).collect();
+        check["failing"] = json!(red);
     }
     if at_head && pr.get("additions").is_some() {
         let files: Vec<Value> = pr["files"]
