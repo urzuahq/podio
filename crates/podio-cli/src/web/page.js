@@ -115,7 +115,8 @@
     } catch (_) { me = null; }
     renderAuth();
   }
-  const STEP_UP = new Set(["/accept", "/approve", "/apply"]);
+  const STEP_UP = ["/accept", "/approve", "/apply"];
+  const needsStepUp = (path) => ((me && Array.isArray(me.step_up)) ? me.step_up : STEP_UP).includes(path);
   async function stepUp(path, body) {
     const o = await post("/auth/stepup/options", { path, body });
     if (!o.ok) return o;
@@ -147,7 +148,7 @@
     for (const x of card.querySelectorAll("button.act")) x.disabled = true;
     result.className = "result"; result.textContent = "Working…";
     let r;
-    if (STEP_UP.has(path)) {
+    if (needsStepUp(path)) {
       result.textContent = "Confirm with your passkey…";
       const su = await stepUp(path, body);
       if (su.ok) {

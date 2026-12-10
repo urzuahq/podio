@@ -154,6 +154,7 @@ Required fields are in bold.
 | `links` | `[{label, url}]` | | the owner |
 | **`since`**, `edited` | time | | the engine |
 | `answered_at`, `answer`, `via`, `by`, `auth`, `free` | | The answer, `chat` or `page`, who, how the page signed them in, and whether it was in their own words. | central (chat), the page |
+| `page_envelope` | object | The signed page action that answered it (RFC-7; see Page envelopes). | the page |
 | `closed_at`, `closed` | | Closed without an answer, and why. | the owner |
 | `policy`, `applied_at`, `superseded` | | A policy loosening this decision applies: `{key, on: {reply: value}}`. | the engine |
 
@@ -166,9 +167,10 @@ A decision is settled once `answered_at` or `closed_at` is set; a settled decisi
 | **`id`**, **`title`**, **`since`** | | | the owner |
 | `why`, `size`, `due`, `steps`, `links` | | | the owner |
 | `domain`, `owner` | name | As for decisions. A domain can't move its todo to another domain. | the engine |
-| `notes` | `[{when, via, by, text, auth}]` | Notes from the person or the engine. | the person, the engine |
+| `notes` | `[{when, via, by, text, auth, page_envelope}]` | Notes from the person or the engine. | the person, the engine |
 | `done_at`, `done_via`, `done_by`, `done_auth` | | Done. | the person (page), central (chat) |
 | `skipped_at`, `skipped_via`, `skipped`, `skipped_by`, `skipped_auth` | | Not doing, and why. | same |
+| `page_envelope` | object | The signed page action that settled it, done or not doing (RFC-7). | the page |
 | `merge` | object | A Merge or Approve card: `url` and the 40-hex `head` it is pinned to, plus `approve_only`, `needs_approval`, `red`, `when_green`, `pending`, and what GitHub is doing with it (`awaiting`, `queued`, `auto`, `queue_ejected`, `auto_off`). | `ready`, the page |
 | `accept`, `apply` | objects | An Accept card (`repo`, `branch`, `record`, `id`, `set`, `also`) or an Apply card (`repo`, `branch`, `patch`, `sha256`, `files`). | the owner |
 | `merge_check`, `accept_check`, `apply_check`, `gates` | objects | What the engine last found when checking the card. | the engine |
@@ -226,8 +228,11 @@ Other kinds record things that happened outside the records, each written on its
 | `brief` | the briefing actor | `{upto, items}`: the highest event id the brief had read, and how many items it covered |
 | `gate.triggered`, `gate.state`, `gate.skipped` | PR url | `{gate, head, by}`, `{gate, head, from, to, why}` |
 | `merge.approved`, `merge.awaiting`, `merge.queued`, `merge.auto_on`, `merge.auto_off`, `merge.ejected`, `merge.done`, `merge.failed`, `merge.override`, `merge.strategy_fallback`, `merge.batch` | PR url | `{todo, head, by, ...}` |
-| `approve.done`, `approve.failed` | PR url | `{todo, head, by, ...}` |
-| `apply.done`, `apply.failed`, `accept.run` | local checkout path | `{todo, by, commit, error, ...}` |
+| `approve.done`, `approve.failed` | PR url | `{todo, head, by, ..., page_envelope?}` |
+| `apply.done`, `apply.failed`, `accept.run` | local checkout path | `{todo, by, commit, error, ..., page_envelope?}` |
+| `page.passkey_added`, `page.passkey_removed` | the passkey's short id | `{label, at, login, rp_id, page_envelope?}`; `login` is null when the command line removed it |
+| `page.enroll_code` | `first` | `{by, at}` |
+| `page.act` | the envelope's `nonce` | `{kind, login, id}`: the broker took this signed action (RFC-7); a second one with the same nonce is refused |
 | `domain.lesson` | domain | `{topic, text, pr?}`; `topic` is `ci`, `flaky`, `review`, `fix`, `repo` or `other` |
 | `guard.would_deny`, `guard.denied` | rule, or `garita.<reason>` for the repo gate's answer | `{tier, thread, tool, input, rule, mode, session, count}`; `mode` is `audit` (would deny), `enforce` or `ask` |
 | `hook.error` | the hook (`guard-hook`, `prompt-hook`) | `{error}`: the hook failed and let the call through; actor `kit/<hook>` |
@@ -267,6 +272,16 @@ An actor is `central`, or `<tier>/<name>`: `domain/<name>`, `task/<name>`, `user
 ## Additions in v1 from accepted RFCs
 
 Each says whether the running engine already has it. All are optional to a reader: a store without them is valid v1.
+
+### Page envelopes (RFC-7): new
+
+While `page.sign` is `true`, or whenever the page writes through the broker, every record and event the page writes carries `page_envelope`: decisions it answers, todos it settles and their notes, `accept.run`, `approve.done`, `approve.failed`, and the passkey events it logs. An engine that doesn't know the field keeps it (Versioning). The envelope is:
+
+- `v` (`1`), `scope`, `kind` (`answer`, `todo`, `accept`, `approve`, `passkey`), `login`, `at` (when the page made it), `nonce` (16 random bytes, base64url) and `action`: the action's exact body as the person sent it (for `passkey`, `{event, credential, label, rp_id}`).
+- `page: {key, sig}`: `key` is `ed25519:` and the base64url page public key; `sig` is the base64url Ed25519 signature over the UTF-8 bytes of `podio-page-v1:` followed by the envelope's content id. The content id is `sha256:` and the hex SHA-256 of the RFC 8785 form of the envelope without `page` and `assertion`, made as a receipt's id is ([receipt.md](receipt.md#signature)).
+- `assertion: {credential, authenticator_data, client_data_json, signature}` (base64url) for `answer`, `accept` and `approve`: a `WebAuthn` assertion whose challenge is that same SHA-256 (the 32 raw bytes), so the person's authenticator signed this exact action. `todo` and `passkey` carry only the page's signature.
+
+An envelope verifies when the page signature checks against the page key, and, where there is an assertion, its credential is a registered passkey of the envelope's `login`, `client_data_json` has type `webauthn.get`, the envelope's challenge, an origin on the passkey's rpId (https, or http on localhost) and no `crossOrigin: true`, the authenticator data has the rpId's SHA-256, user presence and user verification, and the signature checks against the passkey's public key over the authenticator data and the SHA-256 of `client_data_json`. A record's envelope must also say what the record says: the same kind, scope, `login` (the record's `by`), id, and reply, todo action or note text, PR and head, or passkey. The signature counter is not checked offline. Keys are read from the page's public directory (see [page.md](page.md#signed-actions-rfc-7)), never from the store.
 
 ### PR ownership and coverage (RFC-2): has it, but `head` is new
 

@@ -14,6 +14,11 @@ Every number the engine uses is a key with a default. A key is read from **repo 
 | `page.gate_artifact` | `text` | `garita-report` | `scope` | the workflow-run artifact that holds the gate's JSON report |
 | `page.session_ttl` | `duration` | `12h` | `scope` | how long a passkey sign-in on the page lasts |
 | `page.github_every` | `duration` | `60s` | `scope` | how often the page server re-reads GitHub for its cards |
+| `page.sign` | `bool` | `false` | `scope` | whether the page signs each action, and the passkey signs answers, accepts and approvals |
+| `page.verify` | `enum` | `warn` | `scope` | whether doctor reports a page record that doesn't verify, or fails on it |
+| `page.verify_since` | `text` | `unset` | `scope` | the RFC 3339 time from which a page record without a signature counts as unverified |
+| `page.broker_socket` | `text` | `unset` | `scope` | the page broker's Unix socket; unset is /run/podio/<scope>/page.sock |
+| `page.broker_uid` | `integer` | `unset` | `scope` | the only uid the page broker takes connections from; unset is the podio-page user's |
 | `messages.expire_after` | `duration` | `24h` | `scope` | when an unanswered message expires |
 | `audit.level` | `enum` | `by-class` | `repo` | the audit level |
 | `audit.classes` | `map` | `{"routine":"trust","standard":"sample","guarded":"full"}` | `repo` | the level for each PR class under by-class |

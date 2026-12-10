@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::path::PathBuf;
 use std::sync::LazyLock;
 
 use podio_state::{Collection, Event, State};
@@ -74,6 +75,32 @@ pub(crate) enum Verb {
         #[arg(long, conflicts_with = "remove")]
         enroll_code: bool,
     },
+    /// Check every record and event the page wrote against the page's and the passkeys' public
+    /// keys (RFC-7); exit 1 when any doesn't verify.
+    Verify {
+        /// Count unsigned page records from this RFC 3339 time on; else `page.verify_since`.
+        #[arg(long, value_name = "RFC3339")]
+        since: Option<String>,
+        /// The public keys to trust; else `PODIO_PAGE_KEYS`, else `/var/lib/podio-page/public`
+        /// when it exists, else `~/.config/podio/public`. Never read from the store.
+        #[arg(long, value_name = "DIR")]
+        keys: Option<PathBuf>,
+    },
+    /// Hold the store for a page that runs as its own user: take its signed actions on a Unix
+    /// socket, only from the page user's uid (RFC-7).
+    Broker {
+        /// The scope to serve; else `--scope` or `PODIO_SCOPE`.
+        scope: Option<String>,
+        /// The socket; else `page.broker_socket`, else `/run/podio/<scope>/page.sock`.
+        #[arg(long, value_name = "PATH")]
+        socket: Option<PathBuf>,
+        /// The only caller uid taken; else `page.broker_uid`, else the `podio-page` user's.
+        #[arg(long, value_name = "UID")]
+        allow_uid: Option<u32>,
+        /// The public keys to check actions against, as for `page verify`.
+        #[arg(long, value_name = "DIR")]
+        keys: Option<PathBuf>,
+    },
 }
 
 pub(super) fn run(verb: Verb, ctx: &Ctx) -> Res {
@@ -84,6 +111,28 @@ pub(super) fn run(verb: Verb, ctx: &Ctx) -> Res {
             json,
             enroll_code,
         } => crate::web::passkeys(ctx, remove.as_deref(), json, enroll_code).or_else(die),
+        Verb::Verify { since, keys } => {
+            match crate::web::verify::run(ctx, since.as_deref(), keys.as_deref()) {
+                Ok(true) => Ok(()),
+                Ok(false) => die("some page records don't verify"),
+                Err(e) => die(e),
+            }
+        }
+        Verb::Broker {
+            scope,
+            socket,
+            allow_uid,
+            keys,
+        } => crate::web::broker::run(
+            ctx,
+            crate::web::broker::Options {
+                scope,
+                socket,
+                allow_uid,
+                keys,
+            },
+        )
+        .or_else(die),
     }
 }
 

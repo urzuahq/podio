@@ -1,6 +1,7 @@
 //! Passkey (`WebAuthn`) sign-in for the page servers on this machine: one credential file and one
-//! session file under `~/.config/podio`, shared by every scope's page, so a passkey enrolled on one
-//! page signs in to all of them (the rpId is the host name, and cookies ignore ports).
+//! session file in the page's state directory (`~/.config/podio` unless set), shared by every
+//! scope's page, so a passkey enrolled on one page signs in to all of them (the rpId is the host
+//! name, and cookies ignore ports).
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
@@ -23,6 +24,8 @@ use webauthn_rs::prelude::{
 pub(crate) const COOKIE: &str = "__Host-podio_session";
 /// Actions that need a fresh passkey assertion bound to the request, on top of the session.
 pub(crate) const STEP_UP_PATHS: &[&str] = &["/accept", "/approve", "/apply"];
+/// The same while the page signs its actions: an answer steers agents, so it takes one too.
+pub(crate) const SIGNED_STEP_UP_PATHS: &[&str] = &["/accept", "/approve", "/apply", "/answer"];
 /// The `auth` stamp of an action taken with a step-up.
 pub(crate) const STEP_UP_AUTH: &str = "passkey+stepup";
 const CHALLENGE_TTL: Duration = Duration::from_secs(120);
@@ -114,12 +117,30 @@ pub(crate) struct Files {
 
 impl Files {
     pub(crate) fn from_env() -> Result<Files> {
-        let home = std::env::var_os("HOME")
-            .filter(|h| !h.is_empty())
-            .ok_or_else(|| AuthError("no HOME".into()))?;
-        Ok(Files {
-            dir: PathBuf::from(home).join(".config/podio"),
-        })
+        super::envelope::state_dir(None)
+            .map(Files::at)
+            .map_err(AuthError)
+    }
+
+    pub(crate) fn at(dir: PathBuf) -> Files {
+        Files { dir }
+    }
+
+    /// The page's signing key, created on first use, with the public keys written beside it.
+    pub(crate) fn page_key(&self) -> Result<super::envelope::PageKey> {
+        let key = super::envelope::PageKey::load_or_create(&self.dir).map_err(AuthError)?;
+        super::envelope::export(&self.dir, &key, &self.credentials()?).map_err(AuthError)?;
+        Ok(key)
+    }
+
+    /// Rewrites the public passkey list after a change, once the page has started signing.
+    pub(crate) fn refresh_public(&self) {
+        if !super::envelope::public_dir(&self.dir).is_dir() {
+            return;
+        }
+        if let Err(e) = self.page_key() {
+            eprintln!("podio: can't update the page's public keys: {e}");
+        }
     }
 
     fn path(&self, name: &str) -> PathBuf {
@@ -401,11 +422,13 @@ enum Pending {
 }
 
 /// What a step-up was issued for: the session (its token's hash), the action's path and the
-/// action's exact body, which names the card id and, for approve, the head.
+/// action's exact body, which names the card id and, for approve, the head. While the page signs,
+/// also the envelope whose hash is the challenge.
 struct Bound {
     session: String,
     path: String,
     body: Value,
+    envelope: Option<Value>,
 }
 
 struct Attempt {
@@ -519,10 +542,12 @@ pub(crate) struct LoginBody {
 /// The `stepup` field of an action: an assertion over a challenge from `/auth/stepup/options`.
 pub(crate) type StepUpBody = LoginBody;
 
-/// A verified step-up: the passkey that made it, as its short id.
+/// A verified step-up: the passkey that made it, as its short id, and, while the page signs, the
+/// envelope it was bound to with the assertion added.
 #[derive(Debug, Clone)]
 pub(crate) struct StepUp {
     pub credential: String,
+    pub envelope: Option<Value>,
 }
 
 /// The action a step-up is for: its path and its exact body, without `stepup`.
@@ -532,8 +557,29 @@ pub(crate) struct Target<'a> {
     pub body: &'a Value,
 }
 
-pub(crate) fn needs_step_up(path: &str) -> bool {
-    STEP_UP_PATHS.contains(&path)
+pub(crate) fn step_up_paths(signing: bool) -> &'static [&'static str] {
+    if signing {
+        SIGNED_STEP_UP_PATHS
+    } else {
+        STEP_UP_PATHS
+    }
+}
+
+pub(crate) fn needs_step_up(path: &str, signing: bool) -> bool {
+    step_up_paths(signing).contains(&path)
+}
+
+/// Sets the challenge an authentication expects; webauthn-rs only makes random ones.
+fn bind_challenge(
+    state: PasskeyAuthentication,
+    challenge: &[u8; 32],
+) -> Result<PasskeyAuthentication> {
+    let mut v = serde_json::to_value(&state).map_err(|e| AuthError(e.to_string()))?;
+    let Some(slot) = v.pointer_mut("/ast/challenge") else {
+        return err("the passkey state has no challenge to bind");
+    };
+    *slot = json!(b64u(challenge));
+    serde_json::from_value(v).map_err(|e| AuthError(format!("can't bind the challenge: {e}")))
 }
 
 pub(crate) struct Registered {
@@ -673,15 +719,17 @@ impl Auth {
     }
 
     /// A challenge for one action: single use, two minutes, only for this session, path and body.
+    /// With an envelope the challenge is its hash, so the assertion signs that exact action.
     pub(crate) fn step_up_options(
         &self,
         site: &Site,
         login: &str,
         token: &str,
         target: Target<'_>,
+        envelope: Option<Value>,
     ) -> Result<(String, RequestChallengeResponse)> {
         let Target { path, body: action } = target;
-        if !needs_step_up(path) {
+        if !needs_step_up(path, envelope.is_some()) {
             return err("this action takes no step-up");
         }
         if !action.is_object()
@@ -692,11 +740,20 @@ impl Auth {
         {
             return err("a step-up names the card it acts on");
         }
-        let (rcr, state) = self.assertion_options(site, login)?;
+        let (mut rcr, mut state) = self.assertion_options(site, login)?;
+        if let Some(env) = &envelope {
+            if env.get("action") != Some(action) || env.get("login") != Some(&json!(login)) {
+                return err("the envelope is for another action");
+            }
+            let digest = super::envelope::challenge(env).map_err(AuthError)?;
+            state = bind_challenge(state, &digest)?;
+            rcr.public_key.challenge = digest.to_vec().into();
+        }
         let bound = Bound {
             session: hash_hex(token),
             path: path.to_string(),
             body: action.clone(),
+            envelope,
         };
         let id = self.attempts.put(
             Pending::StepUp(Box::new(state), Box::new(bound)),
@@ -728,8 +785,13 @@ impl Auth {
             return err("this passkey check was made for another action, card or session");
         }
         let id = self.verify(&state, &body.credential, site, login, now)?;
+        let envelope = bound.envelope.map(|mut env| {
+            env["assertion"] = super::envelope::assertion_of(&body.credential);
+            env
+        });
         Ok(StepUp {
             credential: short(&id),
+            envelope,
         })
     }
 
@@ -851,6 +913,7 @@ mod tests {
                     path: "/approve",
                     body: &action,
                 },
+                None,
             )
             .unwrap();
         auth.attempts
@@ -885,6 +948,7 @@ mod tests {
                     path: "/approve",
                     body: &action,
                 },
+                None,
             )
             .unwrap();
         let body = sign(&mut key, attempt, rcr);
@@ -933,6 +997,7 @@ mod tests {
                     path: "/accept",
                     body: &action,
                 },
+                None,
             )
             .unwrap();
         let body = sign(&mut key, attempt, rcr);
@@ -951,7 +1016,8 @@ mod tests {
                 Target {
                     path: "/todo",
                     body: &json!({"card": "c"})
-                }
+                },
+                None
             )
             .is_err());
         assert!(auth
@@ -962,7 +1028,8 @@ mod tests {
                 Target {
                     path: "/accept",
                     body: &json!({"id": 5})
-                }
+                },
+                None
             )
             .is_err());
         assert!(auth
@@ -973,9 +1040,65 @@ mod tests {
                 Target {
                     path: "/accept",
                     body: &json!({"card": "c"})
-                }
+                },
+                None
             )
             .is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_signed_step_up_signs_the_envelope_and_verifies_without_the_server() {
+        use super::super::envelope;
+        let (auth, site, mut key, dir) = enrolled();
+        let action = json!({"id": "5", "reply": "yes", "card": "decision:5@v"});
+        let target = Target {
+            path: "/answer",
+            body: &action,
+        };
+        assert!(
+            auth.step_up_options(&site, "me", "tok", target, None)
+                .is_err(),
+            "an unsigned answer takes no step-up"
+        );
+        let env = envelope::new("t", "answer", "me", 0, &action).unwrap();
+        let (attempt, rcr) = auth
+            .step_up_options(&site, "me", "tok", target, Some(env.clone()))
+            .unwrap();
+        assert_eq!(
+            rcr.public_key.challenge.as_slice(),
+            envelope::challenge(&env).unwrap().as_slice(),
+            "the challenge is the action's hash"
+        );
+        let body = sign(&mut key, attempt, rcr);
+        let su = auth.step_up(&body, &site, "me", "tok", target, 0).unwrap();
+        let mut signed = su.envelope.unwrap();
+        let page = auth.files.page_key().unwrap();
+        page.sign(&mut signed).unwrap();
+        let keys = envelope::Keys::load(&envelope::public_dir(&dir)).unwrap();
+        let ok = envelope::verify(&signed, &keys);
+        assert!(ok.as_ref().is_ok_and(|c| c.credential.is_some()), "{ok:?}");
+
+        let mut forged = signed.clone();
+        forged["action"]["reply"] = json!("no");
+        page.sign(&mut forged).unwrap();
+        let e = envelope::verify(&forged, &keys).unwrap_err();
+        assert!(
+            e.contains("another action"),
+            "the page key alone can't change an answer: {e}"
+        );
+
+        let mut other = keys;
+        other.passkeys[0].login = "you".into();
+        assert!(
+            envelope::verify(&signed, &other).is_err(),
+            "another login's passkey"
+        );
+        other.passkeys.clear();
+        assert!(
+            envelope::verify(&signed, &other).is_err(),
+            "an unregistered passkey"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }

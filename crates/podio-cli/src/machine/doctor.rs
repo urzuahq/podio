@@ -95,6 +95,54 @@ fn page_port(dir: &Path) -> Option<u64> {
         .filter(|p| *p > 0)
 }
 
+/// RFC-7: the page's records verify. Unverified ones are a note until the scope sets
+/// `page.verify: fail`; a scope with no page envelopes and no `page.verify_since` adds nothing.
+fn page_records(r: &mut Report, db: &Path, scope: &str) {
+    use crate::web::{envelope, verify};
+    let Ok(store) = podio_state::Store::open_read_only(db, scope) else {
+        return;
+    };
+    let check =
+        envelope::keys_dir(None).and_then(|dir| verify::check_store(&store, scope, &dir, None));
+    let c = match check {
+        Ok(c) => c,
+        Err(e) => {
+            r.notes.push(json!(format!("page records in {scope}: {e}")));
+            return;
+        }
+    };
+    if c.report.findings.is_empty() && c.since.is_none() {
+        return;
+    }
+    let bad: Vec<&verify::Finding> = c.report.problems().collect();
+    let fix = format!("podio page verify -s {scope}");
+    if c.fails {
+        r.check(
+            &format!("page records in {scope} verify"),
+            bad.is_empty(),
+            &fix,
+        );
+    }
+    if let Some(first) = bad.first() {
+        r.notes.push(json!(format!(
+            "{} of {} page records in {scope} don't verify ({fix}); first: {}: {}",
+            bad.len(),
+            c.report.findings.len(),
+            first.reference,
+            first.problem.as_deref().unwrap_or_default()
+        )));
+    }
+    if let Some(e) = &c.keys_error {
+        r.notes.push(json!(format!("page keys for {scope}: {e}")));
+    }
+    if envelope::keys_are_mine(&c.keys) {
+        r.notes.push(json!(format!(
+            "the page keys at {} belong to this user, so page signatures in {scope} prove nothing until the page runs as its own user (RFC-7)",
+            c.keys.display()
+        )));
+    }
+}
+
 pub(super) fn run(sys: &dyn Sys, _ctx: &Ctx) -> Result<(), Exit> {
     let home = home()?;
     let mut r = Report::default();
@@ -202,14 +250,19 @@ pub(super) fn run(sys: &dyn Sys, _ctx: &Ctx) -> Result<(), Exit> {
         .map(|e| e.path())
         .collect();
     dirs.sort();
+    let file = crate::paths::state_file()?;
     for d in dirs {
+        let name = d.file_name().and_then(|n| n.to_str()).unwrap_or_default();
         if let Some(port) = page_port(&d) {
-            let name = d.file_name().and_then(|n| n.to_str()).unwrap_or_default();
             r.check(
                 &format!("status page {name} is serving on {port}"),
                 serving(port),
                 &format!("podio status init {name}"),
             );
+        }
+        let db = d.join(&file);
+        if db.exists() {
+            page_records(&mut r, &db, name);
         }
     }
     let failed: Vec<Value> = r
