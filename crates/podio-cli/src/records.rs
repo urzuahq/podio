@@ -15,6 +15,7 @@ mod digest;
 pub(crate) mod github;
 mod log;
 mod notes;
+mod page;
 mod policy;
 mod pr;
 mod risk;
@@ -52,6 +53,11 @@ pub(crate) enum Cmd {
     Deploy {
         #[command(subcommand)]
         verb: Box<deploy::Verb>,
+    },
+    /// The page's data: cards for what needs the person, the merged list, each domain's items.
+    Page {
+        #[command(subcommand)]
+        verb: Box<page::Verb>,
     },
     /// Re-read the state of items about to be reported to the person, and what changed since the last brief.
     Brief(brief::Args),
@@ -95,6 +101,7 @@ fn execute(cmd: Cmd, ctx: &Ctx) -> Res {
         Cmd::Todo { verb } => todo::run(*verb, ctx),
         Cmd::Risk { verb } => risk::run(*verb, ctx),
         Cmd::Deploy { verb } => deploy::run(*verb, ctx),
+        Cmd::Page { verb } => page::run(*verb, ctx),
         Cmd::Brief(a) => brief::run(a, ctx),
         Cmd::Log(a) => log::run(a, ctx),
         Cmd::Digest(a) => digest::run(a, ctx),

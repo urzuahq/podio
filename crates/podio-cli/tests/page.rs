@@ -1,0 +1,344 @@
+#![expect(
+    clippy::unwrap_used,
+    reason = "unwrap in test helpers is the assertion; clippy only exempts #[test] fns"
+)]
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use podio_state::{Actor, Collection, State, Store};
+use serde_json::{json, Value};
+
+const PR: &str = "https://github.com/o/r/pull/7";
+const HEAD_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const HEAD_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+const FAKE_GH: &str = r#"#!/bin/sh
+d="$FAKE_GH_DIR"
+echo "$*" >> "$d/calls"
+if [ -e "$d/fail" ]; then echo "gh: HTTP 502" >&2; exit 1; fi
+if [ "$1 $2" = "api graphql" ] && [ -e "$d/graphql.json" ]; then cat "$d/graphql.json"; exit 0; fi
+exit 2
+"#;
+
+struct Env {
+    dir: PathBuf,
+}
+
+impl Env {
+    fn new() -> Self {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "podio-page-test-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        for sub in ["bin", "gh", "home", "state"] {
+            fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        let gh = dir.join("bin/gh");
+        fs::write(&gh, FAKE_GH).unwrap();
+        fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+        let e = Env { dir };
+        e.ok("central", &["note", "start"]);
+        e
+    }
+
+    fn run(&self, actor: &str, args: &[&str]) -> Output {
+        let path = format!(
+            "{}:{}",
+            self.dir.join("bin").display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        Command::new(env!("CARGO_BIN_EXE_podio"))
+            .args(args)
+            .env_clear()
+            .env("PATH", path)
+            .env("TZ", "UTC")
+            .env("HOME", self.dir.join("home"))
+            .env("FAKE_GH_DIR", self.dir.join("gh"))
+            .env("PODIO_STATE_ROOT", self.dir.join("state"))
+            .env("PODIO_SCOPE", "t")
+            .env("PODIO_ACTOR", actor)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    }
+
+    fn ok(&self, actor: &str, args: &[&str]) -> Value {
+        let o = self.run(actor, args);
+        assert!(
+            o.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        serde_json::from_slice(&o.stdout).unwrap_or(Value::Null)
+    }
+
+    fn cards(&self, extra: &[&str]) -> Value {
+        let mut args = vec!["page", "cards"];
+        args.extend_from_slice(extra);
+        self.ok("central", &args)
+    }
+
+    fn edit(&self, f: impl FnOnce(&mut State)) {
+        let mut store = Store::open(self.dir.join("state/t/state.db"), "t").unwrap();
+        store
+            .edit(&Actor::Central, |st| {
+                f(st);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    fn pr(&self, url: &str, extra: &Value) {
+        let number: i64 = url.rsplit('/').next().unwrap().parse().unwrap();
+        let mut doc = json!({"url": url, "repo": "o/r", "number": number, "added": "2026-12-10T00:00:00+00:00",
+            "domain": "api", "class": "routine", "needs_person": false, "title": "A change"});
+        for (k, v) in extra.as_object().unwrap() {
+            doc[k] = v.clone();
+        }
+        self.edit(|st| st.list_mut(Collection::Prs).push(doc));
+    }
+
+    fn graphql(&self, prs: &[Value]) {
+        let data: serde_json::Map<String, Value> = prs
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (format!("p{i}"), json!({"pullRequest": p})))
+            .collect();
+        fs::write(
+            self.dir.join("gh/graphql.json"),
+            json!({"data": data}).to_string(),
+        )
+        .unwrap();
+    }
+
+    fn gh_fail(&self) {
+        fs::write(self.dir.join("gh/fail"), "").unwrap();
+    }
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn risk(needs_person: bool, approved: Option<u64>) -> Value {
+    json!({"status": "pass", "risk": {"class": "ops", "needs_person": needs_person, "approvals": 1,
+        "approved": approved, "matched_by": [
+            {"path": ".github/workflows/release.yml", "pattern": ".github/workflows/**", "class": "ops"},
+            {"path": "src/lib.rs", "pattern": "src/**", "class": "routine"}]}})
+}
+
+fn live(head: &str, report: Option<&Value>) -> Value {
+    let runs = report.map_or_else(Vec::new, |r| {
+        vec![json!({"name": "garita", "conclusion": "NEUTRAL",
+            "summary": "garita risk", "text": format!("```json\n{r}\n```"),
+            "detailsUrl": "https://github.com/o/r/runs/1"})]
+    });
+    json!({"state": "OPEN", "mergedAt": null, "headRefOid": head,
+        "commits": {"nodes": [{"commit": {"oid": head, "checkSuites": {"nodes": [{"checkRuns": {"nodes": runs}}]}}}]}})
+}
+
+#[test]
+fn a_pr_its_domain_can_merge_is_a_domain_item_not_a_card() {
+    let e = Env::new();
+    e.pr(PR, &json!({"head": HEAD_A}));
+    e.graphql(&[live(HEAD_A, Some(&risk(false, None)))]);
+    let page = e.cards(&[]);
+    assert_eq!(page["status"], "ok", "{page}");
+    assert_eq!(page["cards"], json!([]), "{page}");
+    let group = &page["domain_items"][0];
+    assert_eq!(group["domain"], "api", "{page}");
+    assert_eq!(group["items"][0]["subject"], "pr:o/r#7", "{page}");
+    assert_eq!(group["items"][0]["gate"]["needs_person"], false, "{page}");
+
+    e.ok("central", &["page", "config", "--domain-prs", "api=prs"]);
+    let routed = e.cards(&[]);
+    assert_eq!(routed["domain_items"][0]["domain"], "prs", "{routed}");
+    assert_eq!(routed["config"]["domains.api.prs"], "prs", "{routed}");
+}
+
+#[test]
+fn a_pr_whose_gate_needs_a_person_is_a_card_naming_the_path_until_approved() {
+    let e = Env::new();
+    e.pr(PR, &json!({"head": HEAD_A}));
+    e.graphql(&[live(HEAD_A, Some(&risk(true, Some(0))))]);
+    let page = e.cards(&[]);
+    let card = &page["cards"][0];
+    assert_eq!(card["kind"], "gate", "{page}");
+    assert_eq!(card["id"], format!("pr:o/r#7@{HEAD_A}"), "{page}");
+    assert_eq!(
+        card["requires"],
+        json!([{"path": ".github/workflows/release.yml", "pattern": ".github/workflows/**", "class": "ops"}]),
+        "{page}"
+    );
+    assert!(
+        card["reason"]
+            .as_str()
+            .unwrap()
+            .contains(".github/workflows/release.yml"),
+        "{page}"
+    );
+    assert_eq!(page["domain_items"], json!([]), "{page}");
+
+    e.graphql(&[live(HEAD_A, Some(&risk(true, Some(1))))]);
+    let approved = e.cards(&[]);
+    assert_eq!(approved["cards"], json!([]), "{approved}");
+}
+
+#[test]
+fn an_accept_todo_is_a_card_and_an_ordinary_one_is_its_domains() {
+    let e = Env::new();
+    e.edit(|st| {
+        st.list_mut(Collection::Todos).push(json!({"id": 1, "title": "Accept RFC-5", "since": "2026-12-10T00:00:00+00:00",
+            "domain": "docs", "owner": "docs",
+            "accept": {"repo": "o/r", "branch": "rfc-5", "record": "docs/rfc/RFC-5-x.md", "id": "RFC-5"}}));
+        st.list_mut(Collection::Todos).push(json!({"id": 2, "title": "Pick a name for the blog",
+            "since": "2026-12-10T00:00:00+00:00", "domain": "docs", "owner": "docs"}));
+        st.list_mut(Collection::Todos).push(json!({"id": 3, "title": "Accept RFC-4", "since": "2026-12-10T00:00:00+00:00",
+            "done_at": "2026-12-10T01:00:00+00:00",
+            "accept": {"repo": "o/r", "branch": "rfc-4", "record": "docs/rfc/RFC-4-x.md", "id": "RFC-4"}}));
+    });
+    let page = e.cards(&["--at", "2026-12-10T02:00:00Z"]);
+    let cards = page["cards"].as_array().unwrap();
+    assert_eq!(cards.len(), 1, "{page}");
+    assert_eq!(cards[0]["subject"], "todo:1", "{page}");
+    assert_eq!(cards[0]["category"], "accept", "{page}");
+    assert_eq!(cards[0]["actions"][0], "accept", "{page}");
+    assert_eq!(page["domain_items"][0]["domain"], "docs", "{page}");
+    assert_eq!(
+        page["domain_items"][0]["items"][0]["subject"], "todo:2",
+        "{page}"
+    );
+
+    e.ok("central", &["page", "config", "--person", "rulesets"]);
+    let narrowed = e.cards(&["--at", "2026-12-10T02:00:00Z"]);
+    assert_eq!(narrowed["cards"], json!([]), "{narrowed}");
+}
+
+#[test]
+fn a_domain_item_without_progress_past_stale_after_is_a_card_naming_the_domain() {
+    let e = Env::new();
+    e.pr(PR, &json!({"head": HEAD_A}));
+    e.graphql(&[live(HEAD_A, Some(&risk(false, None)))]);
+    let fresh = e.cards(&[]);
+    assert_eq!(fresh["cards"], json!([]), "{fresh}");
+
+    let later = "2100-01-01T00:00:00Z";
+    let page = e.cards(&["--at", later]);
+    let card = &page["cards"][0];
+    assert_eq!(card["kind"], "stale", "{page}");
+    assert_eq!(card["domain"], "api", "{page}");
+    assert_eq!(card["actions"], json!([]), "{page}");
+    assert!(card["reason"].as_str().unwrap().contains("api"), "{page}");
+    assert_eq!(page["domain_items"], json!([]), "{page}");
+}
+
+#[test]
+fn merged_within_the_window_is_listed_and_older_is_not() {
+    let e = Env::new();
+    e.pr(
+        PR,
+        &json!({"state": "merged", "merged_at": "2026-12-10T10:00:00+00:00"}),
+    );
+    e.pr(
+        "https://github.com/o/r/pull/8",
+        &json!({"state": "merged", "merged_at": "2026-12-09T05:00:00+00:00"}),
+    );
+    e.edit(|st| {
+        st.list_mut(Collection::Decisions).push(
+            json!({"id": 5, "title": "Ship it?", "since": "2026-12-09T00:00:00+00:00",
+            "answered_at": "2026-12-10T11:00:00+00:00", "answer": "yes", "via": "chat"}),
+        );
+    });
+    let page = e.cards(&["--at", "2026-12-10T12:00:00Z"]);
+    let merged = page["merged"].as_array().unwrap();
+    let subjects: Vec<&str> = merged
+        .iter()
+        .map(|m| m["subject"].as_str().unwrap())
+        .collect();
+    assert_eq!(subjects, ["decision:5", "pr:o/r#7"], "{page}");
+    assert_eq!(page["github"]["prs"], 0, "{page}");
+}
+
+#[test]
+fn a_merged_reset_replaces_the_window() {
+    let e = Env::new();
+    e.pr(
+        PR,
+        &json!({"state": "merged", "merged_at": "2026-12-10T07:00:00+00:00"}),
+    );
+    e.pr(
+        "https://github.com/o/r/pull/8",
+        &json!({"state": "merged", "merged_at": "2026-12-10T05:00:00+00:00"}),
+    );
+    let at = ["--at", "2026-12-10T08:00:00Z"];
+    assert_eq!(e.cards(&at)["merged"].as_array().unwrap().len(), 2);
+    e.ok("central", &["page", "config", "--merged-reset", "06:00"]);
+    let page = e.cards(&at);
+    assert_eq!(page["merged"].as_array().unwrap().len(), 1, "{page}");
+    assert_eq!(page["merged"][0]["subject"], "pr:o/r#7", "{page}");
+    assert_eq!(page["merged_since"], "2026-12-10T06:00:00+00:00", "{page}");
+}
+
+#[test]
+fn a_new_head_re_pins_the_card() {
+    let e = Env::new();
+    e.pr(PR, &json!({"head": HEAD_A}));
+    e.graphql(&[live(HEAD_B, Some(&risk(true, None)))]);
+    let page = e.cards(&[]);
+    let card = &page["cards"][0];
+    assert_eq!(card["id"], format!("pr:o/r#7@{HEAD_B}"), "{page}");
+    assert_eq!(
+        card["repinned_from"],
+        format!("pr:o/r#7@{HEAD_A}"),
+        "{page}"
+    );
+}
+
+#[test]
+fn a_github_failure_returns_the_stores_cards() {
+    let e = Env::new();
+    e.pr(PR, &json!({"head": HEAD_A}));
+    e.edit(|st| {
+        st.list_mut(Collection::Todos).push(
+            json!({"id": 1, "title": "Turn on branch protection for main",
+            "since": "2026-12-10T00:00:00+00:00"}),
+        );
+    });
+    e.gh_fail();
+    let page = e.cards(&["--at", "2026-12-10T02:00:00Z"]);
+    assert_eq!(page["status"], "partial", "{page}");
+    assert_eq!(page["github"]["status"], "unavailable", "{page}");
+    assert_eq!(page["cards"][0]["category"], "rulesets", "{page}");
+    assert_eq!(
+        page["domain_items"][0]["items"][0]["subject"], "pr:o/r#7",
+        "{page}"
+    );
+    assert_eq!(
+        page["domain_items"][0]["items"][0]["gate"],
+        Value::Null,
+        "{page}"
+    );
+}
+
+#[test]
+fn only_central_sets_the_page_config_and_bad_values_are_refused() {
+    let e = Env::new();
+    let by_domain = e.run("domain/api", &["page", "config", "--stale-after", "2h"]);
+    assert!(!by_domain.status.success(), "a domain set page config");
+    let bad = e.run("central", &["page", "config", "--stale-after", "soon"]);
+    assert!(!bad.status.success(), "a bad duration was taken");
+    e.ok("central", &["page", "config", "--stale-after", "2h"]);
+    e.ok("central", &["page", "config", "--merged-window", "3d"]);
+    let page = e.cards(&[]);
+    assert_eq!(page["config"]["page.stale_after"], "2h", "{page}");
+    assert_eq!(page["config"]["page.merged_window"], "3d", "{page}");
+}

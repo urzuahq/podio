@@ -65,6 +65,7 @@ const UNPORTED: &[(&str, &str, &str)] = &[
     ("todo", "set", "--accept"),
     ("todo", "set", "--apply"),
     ("thread", "retire-stewards", ""),
+    ("page", "passkeys", ""),
 ];
 
 /// `config` with no arguments or `key=value` fields is the running engine's; this engine's

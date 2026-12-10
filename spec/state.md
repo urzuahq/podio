@@ -55,6 +55,13 @@ The meta table read as one object is `$defs.meta`. Unknown meta keys are kept as
 | `report.freshness` | `always`, `on-pull`, `max-age:<minutes>` | `always` | When an agent runs `podio brief` before listing items to the person; `podio brief --policy` prints it. | central |
 | `report.github` | boolean | `false` | Whether `podio brief` reads the live state of PRs from GitHub (costs API calls); `--github` and `--no-github` override it. | central |
 | `messages.expire_after` | whole seconds as a number, `<n>s`, `<n>m`, `<n>h`, `<n>d` (no leading zero), or `never` | `24h` | When an unanswered or undelivered message, or an unread inbox item, expires (see messages). `podio config set messages.expire_after` sets it. | central |
+| **Page** (RFC-5; see [page.md](page.md)) | | | | |
+| `page.person` | list of `rulesets`, `workflows`, `secrets`, `accept` | all four | Which todo and decision categories make a card for the person. | central |
+| `page.stale_after` | duration (`<n>s`, `m`, `h`, `d`) | `24h` | When a domain item with no progress becomes a card naming its domain. | central |
+| `page.merged_window` | duration | `24h` | How far back the merged list reaches. | central |
+| `page.merged_reset` | `HH:MM` | unset | Daily local time the merged list starts from; replaces the window when set. | central |
+| `page.gate_check` | string | `garita` | The check run on a PR head whose output is the gate's report. | central |
+| `domains.<name>.prs` | `self` or a domain name | `self` | Which domain manages `<name>`'s PRs. | central |
 | **Wake** | | | | |
 | `central_wake` | `never`, `urgent`, `default` | `default` | Which messages wake central; the rest wait in its inbox. | central |
 | `central_pull` | `ask`, `hourly`, `hourly-until-idle` | `ask` | Central's pull cadence. | central |
