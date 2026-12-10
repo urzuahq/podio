@@ -104,7 +104,6 @@ fn log_handoff(globals: &Globals, rest: &[OsString]) {
         "actor": last("PODIO_ACTOR"),
         "command": words.first().map(|w| command_word(w)),
         "sub": sub,
-        "unported": unported_form(rest),
         "pid": std::process::id(),
     });
     let _ = append(&path, &format!("{line}\n"));

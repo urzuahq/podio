@@ -66,7 +66,7 @@ fn summarize(text: &str, cutoff: Option<i64>, now: i64) -> Value {
         BTreeMap::new(),
         BTreeMap::new(),
     );
-    let (mut total, mut unported) = (0u64, 0u64);
+    let mut total = 0u64;
     let (mut first, mut last_in_window, mut last_ever): (Option<i64>, Option<i64>, Option<i64>) =
         (None, None, None);
     for line in text.lines() {
@@ -81,7 +81,6 @@ fn summarize(text: &str, cutoff: Option<i64>, now: i64) -> Value {
             continue;
         }
         total += 1;
-        unported += u64::from(v.get("unported").and_then(Value::as_bool) == Some(true));
         first = Some(first.map_or(at, |f| f.min(at)));
         last_in_window = last_in_window.max(Some(at));
         let command = key(&v, "command");
@@ -95,7 +94,6 @@ fn summarize(text: &str, cutoff: Option<i64>, now: i64) -> Value {
     json!({
         "since": cutoff.map(clock::iso),
         "total": total,
-        "unported": unported,
         "first": first.map(clock::iso),
         "last": last_in_window.map(clock::iso),
         "by_command": commands,
@@ -132,7 +130,6 @@ mod tests {
     fn counts_by_command_sub_actor_and_scope_and_whole_days_clean() {
         let r = summarize(&fixture(), None, NOW);
         assert_eq!(r["total"], 3);
-        assert_eq!(r["unported"], 2);
         assert_eq!(r["by_command"], json!({"digest": 1, "page": 2}));
         assert_eq!(r["by_sub"], json!({"page passkeys": 2}));
         assert_eq!(r["by_actor"], json!({"central": 2, "domain/x": 1}));

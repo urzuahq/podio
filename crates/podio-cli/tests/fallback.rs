@@ -79,8 +79,8 @@ fn a_handoff_writes_one_line_without_the_other_arguments() {
             "alpha",
             "--as",
             "domain/x",
-            "page",
-            "passkeys",
+            "frobnicate",
+            "widget",
             "--text",
             "secret message body",
         ],
@@ -88,25 +88,21 @@ fn a_handoff_writes_one_line_without_the_other_arguments() {
     assert_eq!(out.status.code(), Some(7));
     assert_eq!(
         e.ran().trim(),
-        "alpha domain/x page passkeys --text secret message body"
+        "alpha domain/x frobnicate widget --text secret message body"
     );
     let text = fs::read_to_string(e.log()).unwrap();
     assert_eq!(text.lines().count(), 1);
     assert!(!text.contains("secret"), "{text}");
     let v = &lines(&e.log())[0];
-    assert_eq!(v["command"], "page");
-    assert_eq!(v["sub"], "passkeys");
+    assert_eq!(v["command"], "frobnicate");
+    assert_eq!(v["sub"], "widget");
     assert_eq!(v["scope"], "alpha");
     assert_eq!(v["actor"], "domain/x");
-    assert_eq!(v["unported"], true);
     assert!(v["pid"].as_u64().is_some());
     assert!(v["ts"].as_str().unwrap().ends_with("+00:00"));
     let mut keys: Vec<_> = v.as_object().unwrap().keys().cloned().collect();
     keys.sort();
-    assert_eq!(
-        keys,
-        ["actor", "command", "pid", "scope", "sub", "ts", "unported"]
-    );
+    assert_eq!(keys, ["actor", "command", "pid", "scope", "sub", "ts"]);
     let mode = |p: PathBuf| fs::metadata(p).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode(e.log()), 0o600);
     assert_eq!(mode(e.0.join("logs")), 0o700);
@@ -119,7 +115,6 @@ fn an_option_is_not_logged_as_the_subcommand() {
     let v = &lines(&e.log())[0];
     assert_eq!(v["command"], "frobnicate");
     assert_eq!(v["sub"], Value::Null);
-    assert_eq!(v["unported"], false);
 }
 
 #[test]
@@ -142,15 +137,14 @@ fn a_known_command_logs_nothing() {
 #[test]
 fn report_counts_the_log_and_days_clean_is_zero_after_a_handoff() {
     let e = Env::new();
-    e.run(&e.log(), &["--as", "central", "page", "passkeys"]);
+    e.run(&e.log(), &["--as", "central", "frobnicate", "widget"]);
     e.run(&e.log(), &["--as", "domain/x", "frobnicate"]);
     let out = e.run(&e.log(), &["fallback", "report"]);
     assert_eq!(out.status.code(), Some(0));
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["total"], 2);
-    assert_eq!(v["unported"], 1);
-    assert_eq!(v["by_command"]["page"], 1);
-    assert_eq!(v["by_sub"]["page passkeys"], 1);
+    assert_eq!(v["by_command"]["frobnicate"], 2);
+    assert_eq!(v["by_sub"]["frobnicate widget"], 1);
     assert_eq!(v["by_actor"]["central"], 1);
     assert_eq!(v["by_scope"]["(none)"], 2);
     assert_eq!(v["days_clean"], 0);
