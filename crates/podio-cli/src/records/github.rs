@@ -157,6 +157,7 @@ fn tail(err: &str) -> String {
 
 /// `gh` with an argv list: whether it succeeded, its stdout and the tail of its stderr.
 pub(super) fn gh(args: &[&str]) -> (bool, String, String) {
+    super::usage::count(args);
     let mut cmd = Command::new("gh");
     cmd.args(args);
     run_bounded(cmd, GH_TIMEOUT)

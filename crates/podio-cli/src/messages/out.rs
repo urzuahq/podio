@@ -8,7 +8,7 @@ pub(super) fn compact(v: &Value) -> String {
 }
 
 /// `json.dumps(..., indent=1, ensure_ascii=False)`.
-pub(super) fn pretty(v: &Value) -> String {
+pub(crate) fn pretty(v: &Value) -> String {
     let mut s = String::new();
     write(v, &mut s, Some(1), 0);
     s

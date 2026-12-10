@@ -29,6 +29,16 @@ Every number the engine uses is a key with a default. A key is read from **repo 
 | `domains.<name>.prs` | `text` | `self` | `scope` | who manages a domain's PRs: self, or another domain |
 | `report.freshness` | `enum` | `always` | `scope` | when a brief may be skipped: always, on-pull or max-age:<minutes> |
 | `report.github` | `bool` | `false` | `scope` | whether a brief reads live PR state from GitHub by default |
+| `title` | `text` | `unset` | `scope` | the page title |
+| `timezone` | `text` | `unset` | `scope` | the timezone the page shows times in |
+| `answerers` | `list` | `unset` | `scope` | Tailscale logins that may answer on the page |
+| `github_logins` | `map` | `unset` | `scope` | each answerer's GitHub login, as <tailscale login>=<github login> |
+| `pr_owners` | `map` | `unset` | `scope` | a domain that owns PR work, as <owner/repo>=<domain> or *=<domain> |
+| `central_wake` | `enum` | `default` | `scope` | which messages wake central |
+| `central_pull` | `enum` | `ask` | `scope` | when central pulls its messages on its own |
+| `page_wake` | `enum` | `follow` | `scope` | always: a page action wakes the thread that owns it; follow: central follows central_wake |
+| `deploy` | `enum` | `ask` | `scope` | deploy policy; loosening it waits for the person on the page |
+| `release` | `enum` | `deploy` | `scope` | who releases: the deploy thread or the domain; loosening it waits for the person on the page |
 
 ## Types
 
@@ -36,14 +46,16 @@ Every number the engine uses is a key with a default. A key is read from **repo 
 - `integer`: a whole number within the key's range.
 - `bool`: `true` or `false`.
 - `enum`: one of the key's words. `report.freshness` takes `always`, `on-pull` or `max-age:<minutes>`.
-- `list`: comma-separated text on the command line, an array in storage, each item one of the key's words. `page.person` takes `rulesets`, `workflows`, `secrets` and `accept` (see [page.md](page.md)).
+- `list`: comma-separated text on the command line, an array in storage, each item one of the key's words. `page.person` takes `rulesets`, `workflows`, `secrets` and `accept` (see [page.md](page.md)). `answerers` may be empty.
 - `time-of-day`: `HH:MM`, 24 hours.
-- `map`: `name=value` pairs on the command line, an object in storage.
+- `map`: `name=value` pairs on the command line, an object in storage. `github_logins` and `pr_owners` may be empty; an empty `pr_owners` clears it.
 - `text`: a non-empty string. `unset` in the default column means the key does nothing until set.
 
 `domains.<name>.prs` stands for one key per domain.
 
 ## Names
+
+The scope settings the running engine kept at the top of the store's meta (`title` to `release` in the table) keep those names and that place, so the page and the store's ownership checks read them where they always did.
 
 `audit.level` was `audit.strategy` (RFC-6). The old name is read as an alias wherever the new one is absent, and the repo config schema accepts both; setting both to different values is an error.
 
@@ -53,4 +65,6 @@ Every number the engine uses is a key with a default. A key is read from **repo 
 - `podio config get <key>` prints one key the same way.
 - `podio config set <key> <value>` sets a key in the scope's store, validated by its type. It is central's, and refuses a key whose `where` is `repo` (set those in `.podio/config.yml`).
 - `--repo OWNER/REPO` on `get` and `--defaults` adds that repo's config as the first layer.
-- `podio config` with no arguments, or with `key=value` fields, is the running engine's and is handed to it.
+- `podio config key=value ...` sets each key as `set` does, in order, in one write, and prints the scope's settings and policy; `podio config` alone prints them. A field that fails stops the whole write.
+- `deploy` and `release` are policy: a stricter value applies at once, a looser one becomes a decision the person confirms on the page (it needs `answerers`). `podio policy` applies confirmed decisions and reports the policy; `podio policy --confirm` asks the person to confirm loosened values set before the page could confirm them.
+- `merge` and `guard` are gone: merging reads the repo's CI gate verdict on the exact PR head (RFC-5 section 3), and who must approve which paths is the gate's config. `merge_owners`, `accept_repos` and `apply_repos` are gone too.

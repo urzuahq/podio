@@ -68,29 +68,16 @@ const UNPORTED: &[(&str, &str, &str)] = &[
     ("page", "passkeys", ""),
 ];
 
-/// `config` with no arguments or `key=value` fields is the running engine's; this engine's
-/// forms are `--defaults`, `get` and `set`.
-fn legacy_config(words: &[&str]) -> bool {
-    words.first() == Some(&"config")
-        && !words.get(1).is_some_and(|w| {
-            matches!(
-                *w,
-                "get" | "set" | "--defaults" | "--repo" | "-h" | "--help"
-            ) || w.starts_with("--repo=")
-        })
-}
-
 fn unported_form(args: &[OsString]) -> bool {
     let words: Vec<&str> = args.iter().filter_map(|a| a.to_str()).collect();
-    legacy_config(&words)
-        || UNPORTED.iter().any(|(c, v, flag)| {
-            words.first() == Some(c)
-                && (v.is_empty() || words.get(1) == Some(v))
-                && (flag.is_empty()
-                    || words.iter().any(|w| {
-                        w == flag || w.strip_prefix(flag).is_some_and(|r| r.starts_with('='))
-                    }))
-        })
+    UNPORTED.iter().any(|(c, v, flag)| {
+        words.first() == Some(c)
+            && (v.is_empty() || words.get(1) == Some(v))
+            && (flag.is_empty()
+                || words
+                    .iter()
+                    .any(|w| w == flag || w.strip_prefix(flag).is_some_and(|r| r.starts_with('='))))
+    })
 }
 
 /// Leading `--scope`/`-s` and `--as` options, as the variables they stand for, and the arguments
@@ -189,25 +176,19 @@ mod tests {
     }
 
     #[test]
-    fn config_forms_split_between_the_engines() {
-        for old in [
+    fn config_ready_policy_and_gh_usage_are_never_handed_off() {
+        use clap::CommandFactory;
+        let known = crate::Cli::command();
+        for argv in [
             &["config"][..],
             &["config", "title=x"],
-            &["config", "a=1", "b=2"],
-        ] {
-            assert!(
-                unported_form(&os(old)),
-                "{old:?} stays with the running engine"
-            );
-        }
-        for new in [
-            &["config", "--defaults"][..],
+            &["config", "--defaults"],
             &["config", "get", "audit.level"],
-            &["config", "set", "audit.sample", "5"],
-            &["config", "--repo", "o/r", "get", "audit.level"],
-            &["config", "--repo=o/r", "get", "audit.level"],
+            &["ready", "https://github.com/o/r/pull/1@0123456"],
+            &["policy", "--confirm"],
+            &["gh-usage"],
         ] {
-            assert!(!unported_form(&os(new)), "{new:?} is this engine's");
+            assert_eq!(is_unknown(&known, &os(argv)), Some(false), "{argv:?}");
         }
     }
 

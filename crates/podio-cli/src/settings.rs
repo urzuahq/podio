@@ -3,8 +3,10 @@
 //! then the default. `podio config` shows and sets them.
 
 use std::process::ExitCode;
+use std::sync::LazyLock;
 
 use podio_state::{Actor, Error};
+use regex::Regex;
 use serde_json::{json, Map, Value};
 
 use crate::records::common::out;
@@ -15,6 +17,8 @@ const LEVELS: &[&str] = &["trust", "sample", "adaptive", "by-class", "full"];
 /// `page.person` categories, in the order a todo's text is matched against them.
 pub(crate) const PERSON: &[&str] = &["rulesets", "workflows", "secrets", "accept"];
 const CLASS_LEVELS: &[&str] = &["trust", "sample", "adaptive", "full"];
+const WAKE: &[&str] = &["never", "urgent", "default"];
+const PULL: &[&str] = &["ask", "hourly", "hourly-until-idle"];
 const COUNT: Kind = Kind::Integer {
     min: 1,
     max: u64::MAX,
@@ -22,8 +26,13 @@ const COUNT: Kind = Kind::Integer {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
-    Duration { never: bool },
-    Integer { min: u64, max: u64 },
+    Duration {
+        never: bool,
+    },
+    Integer {
+        min: u64,
+        max: u64,
+    },
     Bool,
     Enum(&'static [&'static str]),
     List(&'static [&'static str]),
@@ -31,6 +40,32 @@ pub(crate) enum Kind {
     Map(&'static [&'static str]),
     Text,
     Freshness,
+    /// A comma-separated list that may be empty.
+    Names,
+    /// `name=value` pairs that may be empty, each checked by the pairing's rule.
+    Pairs(Pairing),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Pairing {
+    Logins,
+    Owners,
+}
+
+static GH_LOGIN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9-]{1,39}$").expect("pattern compiles"));
+static OWNER_REPO: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?:\*|[\w.-]+/[\w.-]+)$").expect("pattern compiles"));
+static DOMAIN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[a-z0-9][a-z0-9-]*$").expect("pattern compiles"));
+
+impl Pairing {
+    fn fits(self, name: &str, value: &str) -> bool {
+        match self {
+            Pairing::Logins => !name.is_empty() && GH_LOGIN.is_match(value),
+            Pairing::Owners => OWNER_REPO.is_match(name) && DOMAIN.is_match(value),
+        }
+    }
 }
 
 impl Kind {
@@ -40,9 +75,9 @@ impl Kind {
             Kind::Integer { .. } => "integer",
             Kind::Bool => "bool",
             Kind::Enum(_) | Kind::Freshness => "enum",
-            Kind::List(_) => "list",
+            Kind::List(_) | Kind::Names => "list",
             Kind::TimeOfDay => "time-of-day",
-            Kind::Map(_) => "map",
+            Kind::Map(_) | Kind::Pairs(_) => "map",
             Kind::Text => "text",
         }
     }
@@ -69,6 +104,14 @@ impl Kind {
             ),
             Kind::Text => "a non-empty string".into(),
             Kind::Freshness => "always, on-pull or max-age:<minutes>".into(),
+            Kind::Names => "a comma-separated list, or empty".into(),
+            Kind::Pairs(Pairing::Logins) => {
+                "comma-separated <tailscale login>=<github login>".into()
+            }
+            Kind::Pairs(Pairing::Owners) => {
+                "comma-separated <owner/repo>=<domain>, or *=<domain> for every repo; empty to clear"
+                    .into()
+            }
         }
     }
 }
@@ -289,7 +332,75 @@ pub(crate) static KEYS: &[Key] = &[
         Where::Scope,
         "whether a brief reads live PR state from GitHub by default",
     ),
+    key("title", Kind::Text, "null", Where::Scope, "the page title"),
+    key(
+        "timezone",
+        Kind::Text,
+        "null",
+        Where::Scope,
+        "the timezone the page shows times in",
+    ),
+    key(
+        "answerers",
+        Kind::Names,
+        "null",
+        Where::Scope,
+        "Tailscale logins that may answer on the page",
+    ),
+    key(
+        "github_logins",
+        Kind::Pairs(Pairing::Logins),
+        "null",
+        Where::Scope,
+        "each answerer's GitHub login, as <tailscale login>=<github login>",
+    ),
+    key(
+        "pr_owners",
+        Kind::Pairs(Pairing::Owners),
+        "null",
+        Where::Scope,
+        "a domain that owns PR work, as <owner/repo>=<domain> or *=<domain>",
+    ),
+    key(
+        "central_wake",
+        Kind::Enum(WAKE),
+        "\"default\"",
+        Where::Scope,
+        "which messages wake central",
+    ),
+    key(
+        "central_pull",
+        Kind::Enum(PULL),
+        "\"ask\"",
+        Where::Scope,
+        "when central pulls its messages on its own",
+    ),
+    key(
+        "page_wake",
+        Kind::Enum(&["always", "follow"]),
+        "\"follow\"",
+        Where::Scope,
+        "always: a page action wakes the thread that owns it; follow: central follows central_wake",
+    ),
+    key(
+        "deploy",
+        Kind::Enum(POLICY_DEPLOY),
+        "\"ask\"",
+        Where::Scope,
+        "deploy policy; loosening it waits for the person on the page",
+    ),
+    key(
+        "release",
+        Kind::Enum(POLICY_RELEASE),
+        "\"deploy\"",
+        Where::Scope,
+        "who releases: the deploy thread or the domain; loosening it waits for the person on the page",
+    ),
 ];
+
+/// Policy values from strictest to loosest.
+pub(crate) const POLICY_DEPLOY: &[&str] = &["ask", "auto"];
+pub(crate) const POLICY_RELEASE: &[&str] = &["deploy", "domain"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Source {
@@ -410,6 +521,13 @@ fn validate(key: &Key, v: &Value) -> Result<(), String> {
                         && n.bytes().all(|b| b.is_ascii_digit())
                 })
         }),
+        Kind::Names => v
+            .as_array()
+            .is_some_and(|a| a.iter().all(|x| x.as_str().is_some_and(is_word))),
+        Kind::Pairs(rule) => v.as_object().is_some_and(|m| {
+            m.iter()
+                .all(|(k, x)| x.as_str().is_some_and(|s| rule.fits(k, s)))
+        }),
     };
     if ok {
         Ok(())
@@ -453,11 +571,11 @@ pub(crate) fn parse_input(key: &Key, text: &str) -> Result<Value, String> {
             "false" => json!(false),
             _ => return Err(wrong()),
         },
-        Kind::List(_) => json!(items()),
-        Kind::Map(_) => {
+        Kind::List(_) | Kind::Names => json!(items()),
+        Kind::Map(_) | Kind::Pairs(_) => {
             let mut m = Map::new();
             for pair in items() {
-                let (k, v) = pair.split_once('=').ok_or_else(wrong)?;
+                let (k, v) = pair.rsplit_once('=').ok_or_else(wrong)?;
                 m.insert(k.trim().into(), json!(v.trim()));
             }
             Value::Object(m)
@@ -486,7 +604,8 @@ pub(crate) fn repo_raw<'a>(doc: &'a Value, name: &str) -> Option<&'a Value> {
         .find_map(|n| at(root, &n))
 }
 
-fn concrete(key: &Key, name: &str) -> String {
+/// The stored path for `name`: itself when it fills a `<name>` segment, else the key's current name.
+pub(crate) fn concrete(key: &Key, name: &str) -> String {
     if matches(key.name, name) {
         name.to_string()
     } else {
@@ -566,7 +685,8 @@ pub(crate) fn resolve(
     })
 }
 
-fn put(meta: &mut Map<String, Value>, path: &str, value: Value) {
+/// Stores `value` at a dotted `path` in scope meta.
+pub(crate) fn put(meta: &mut Map<String, Value>, path: &str, value: Value) {
     let parts: Vec<&str> = path.split('.').collect();
     let Some((last, parents)) = parts.split_last() else {
         return;
@@ -583,7 +703,11 @@ fn put(meta: &mut Map<String, Value>, path: &str, value: Value) {
 }
 
 #[derive(clap::Args)]
+#[command(args_conflicts_with_subcommands = true)]
 pub(crate) struct Args {
+    /// key=value fields to set, as `set` does; with none and no other form, prints the scope's settings and policy.
+    #[arg(value_name = "KEY=VALUE")]
+    fields: Vec<String>,
     /// Print every key with its default, effective value and source, as JSON.
     #[arg(long)]
     defaults: bool,
@@ -602,7 +726,7 @@ enum Sub {
     Set { key: String, value: String },
 }
 
-fn scope_meta(ctx: &Ctx) -> Result<Map<String, Value>, String> {
+pub(crate) fn scope_meta(ctx: &Ctx) -> Result<Map<String, Value>, String> {
     if ctx.scope().is_err() || !ctx.store_path().is_ok_and(|p| p.exists()) {
         return Ok(Map::new());
     }
@@ -681,23 +805,30 @@ fn set(name: &str, text: &str, ctx: &Ctx) -> Result<(), Error> {
     }
     let path = concrete(key, name);
     let value = parse_input(key, text).map_err(bad)?;
-    crate::records::write(ctx, |st, _| {
-        put(&mut st.meta, &path, value.clone());
-        Ok(())
+    let (now, proposed) = crate::records::write(ctx, |st, _| {
+        let mut proposed = Vec::new();
+        crate::records::config::assign(st, &path, value, &mut proposed)?;
+        let r = resolve(&path, None, &st.meta).map_err(bad)?;
+        Ok((r.value, proposed))
     })?;
-    out(&json!({"key": path, "value": value, "source": "scope"}));
+    let mut res = json!({"key": path, "value": now, "source": "scope"});
+    if let Some(p) = proposed.into_iter().next() {
+        res["awaiting_page"] = p;
+    }
+    out(&res);
     Ok(())
 }
 
 pub(crate) fn run(a: Args, ctx: &Ctx) -> ExitCode {
+    if !a.fields.is_empty() || (a.cmd.is_none() && !a.defaults && a.repo.is_none()) {
+        return crate::records::config::run(&a.fields, ctx);
+    }
     let result = match &a.cmd {
         Some(Sub::Set { key, value }) => set(key, value, ctx).map_err(|e| match e {
             Error::Invalid { message, .. } if !message.is_empty() => message,
             e => e.to_string(),
         }),
-        Some(Sub::Get { .. }) => show(&a, ctx),
-        None if a.defaults => show(&a, ctx),
-        None => Err("config needs --defaults, get <key> or set <key> <value>".into()),
+        Some(Sub::Get { .. }) | None => show(&a, ctx),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

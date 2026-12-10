@@ -8,6 +8,7 @@ use common::{die, Res};
 mod brief;
 mod clock;
 pub(crate) mod common;
+pub(crate) mod config;
 mod decision;
 mod deploy;
 mod derive;
@@ -18,9 +19,11 @@ mod notes;
 mod page;
 mod policy;
 mod pr;
+mod ready;
 mod risk;
 mod thread;
 mod todo;
+mod usage;
 
 #[derive(clap::Subcommand)]
 pub(crate) enum Cmd {
@@ -71,10 +74,21 @@ pub(crate) enum Cmd {
     Headline { text: Option<String> },
     /// A domain's lessons: `learn <domain>` prints them, `learn <domain> "<lesson>"` adds one.
     Learn(Box<notes::Learn>),
+    /// A domain marks a PR ready: checks it on GitHub and adds the Merge-button task.
+    Ready(Box<ready::Args>),
+    /// The scope's merge and deploy policy; --confirm asks the person to confirm relaxed values on the page.
+    Policy(config::Policy),
+    /// GitHub calls podio made, per scope and command, over the last hours.
+    GhUsage(usage::Args),
 }
 
 pub(crate) fn run(cmd: Cmd, ctx: &Ctx) -> ExitCode {
-    match execute(cmd, ctx) {
+    finish(ctx, |ctx| execute(cmd, ctx))
+}
+
+/// Runs a record command as the context's actor and prints its error, if any.
+pub(crate) fn finish(ctx: &Ctx, f: impl FnOnce(&Ctx) -> Res) -> ExitCode {
+    match checked(ctx).and_then(|()| f(ctx)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(Error::Invalid { field, message }) if field.is_empty() => {
             eprintln!("podio: {message}");
@@ -87,13 +101,17 @@ pub(crate) fn run(cmd: Cmd, ctx: &Ctx) -> ExitCode {
     }
 }
 
-fn execute(cmd: Cmd, ctx: &Ctx) -> Res {
+fn checked(ctx: &Ctx) -> Res {
     let actor = actor(ctx)?;
     if let Actor::Task(_) = actor {
         return die(format!(
             "{actor} may run only `podio prove` and `podio proof`; the domain records everything else"
         ));
     }
+    Ok(())
+}
+
+fn execute(cmd: Cmd, ctx: &Ctx) -> Res {
     match cmd {
         Cmd::Thread { verb } => thread::run(*verb, ctx),
         Cmd::Pr { verb } => pr::run(*verb, ctx),
@@ -108,6 +126,12 @@ fn execute(cmd: Cmd, ctx: &Ctx) -> Res {
         Cmd::Note { text } => notes::note(&text, ctx),
         Cmd::Headline { text } => notes::headline(text, ctx),
         Cmd::Learn(a) => notes::learn(*a, ctx),
+        Cmd::Ready(a) => ready::run(*a, ctx),
+        Cmd::Policy(a) => config::policy(a, ctx),
+        Cmd::GhUsage(a) => {
+            usage::run(&a);
+            Ok(())
+        }
     }
 }
 
