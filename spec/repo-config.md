@@ -82,3 +82,28 @@ Every number the auditor uses is a key here, with its default:
 | `output_tail` | 3000 | characters of output kept with a mismatch or a failed setup |
 
 The full list of keys, with defaults, is in [`config.md`](config.md).
+
+## `gates`
+
+Signals beside CI that a PR head waits on, such as a review bot's verdict. podio posts the trigger and reads the result; it adds no judgment of its own. `podio gate run <pr url>@<head>` triggers what's due and reports, `podio gate status` reports without triggering, and the result is kept per head on the PR record (`gates`, [state.md](state.md)).
+
+```yaml
+gates:
+  coderabbit:                          # a name: lowercase letters, digits, - and _
+    trigger:
+      mode: auto                       # auto: gate run posts it; card: the person clicks Request; none: nothing to post
+      comment: "@coderabbitai review"  # what to post (not with mode none)
+      as: user                         # only user: the gh login on central's machine
+    result:
+      review_by: "coderabbitai[bot]"   # or check: <check run name>, exactly one
+      unavailable_text: ["Rate limit exceeded"]   # review_by only: a reply containing one means unavailable
+    when:
+      classes: [standard]              # optional: only PRs of these classes (unknown counts as any)
+      code_only: true                  # optional: skip a PR that changes only docs (*.md, docs/, adr/)
+    timeout: 30m                       # optional: s, m or h
+    unavailable: proceed               # optional: proceed or block
+    wait: true                         # optional: false reports without blocking
+    skippable: false                   # optional: the person may skip it from the Merge card
+```
+
+A gate's state at a head is one of `pending`, `waiting for click`, `findings`, `clean`, `addressed` (every thread resolved), `unavailable` (the reviewer said it won't review, or the timeout passed) or `skipped`. It blocks while `wait` is true and the state is `pending`, `waiting for click` or `findings`, or `unavailable` with `unavailable: block`. The machine's security file can turn gates off for a scope (`gates_off`). Unknown keys under a gate are errors.

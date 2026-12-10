@@ -27,6 +27,10 @@ Every number the engine uses is a key with a default. A key is read from **repo 
 | `audit.output_tail` | `integer` | `3000` | `repo` | characters of output kept with a mismatch or a failed setup |
 | `writes.refuse_before` | `bool` | `false` | `scope` | refuse a write before it happens (opt-in) |
 | `domains.<name>.prs` | `text` | `self` | `scope` | who manages a domain's PRs: self, or another domain |
+| `gates.<name>.timeout` | `duration` | `30m` | `repo` | how long a triggered gate waits for its result before it reads unavailable |
+| `gates.<name>.unavailable` | `enum` | `proceed` | `repo` | whether an unavailable gate blocks the PR |
+| `gates.<name>.wait` | `bool` | `true` | `repo` | whether the PR waits on the gate at all |
+| `gates.<name>.skippable` | `bool` | `false` | `repo` | whether the person may skip the gate from the Merge card |
 | `report.freshness` | `enum` | `always` | `scope` | when a brief may be skipped: always, on-pull or max-age:<minutes> |
 | `report.github` | `bool` | `false` | `scope` | whether a brief reads live PR state from GitHub by default |
 | `title` | `text` | `unset` | `scope` | the page title |
@@ -62,7 +66,7 @@ Every number the engine uses is a key with a default. A key is read from **repo 
 - `text`: a non-empty string. `unset` in the default column means the key does nothing until set.
 - `amount`: a decimal string such as `5` or `2.50`.
 
-`domains.<name>.prs` stands for one key per domain, and `strategies.<name>.*` for one set per strategy ([task.md](task.md#strategies)).
+`domains.<name>.prs` stands for one key per domain, `strategies.<name>.*` for one set per strategy ([task.md](task.md#strategies)), and `gates.<name>.*` for one set per gate a repo declares under `gates:` ([repo-config.md](repo-config.md#gates)). A gate's `timeout` takes only `s`, `m` or `h` (`90s`, `30m`, `2h`), as the running engine reads it.
 
 ## Writes
 
