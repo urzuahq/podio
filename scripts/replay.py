@@ -10,8 +10,9 @@ conformance sequence (scripts/conformance.py), run in log order against each eng
 STORE, with the same masking and the same store diff at the end. A case's recorded exit and engine
 are shown for reference; engines are compared with each other, not with the recording.
 
-A case is a read when the store version was the same before and after it, otherwise a write.
---only-reads drops the writes, so every read runs against STORE as it is; without it, writes run
+A case is a read when the store version was recorded, and the same, before and after it; a write
+when both were recorded and differ; unknown otherwise (a relayed command, or a store that couldn't
+be opened). --only-reads keeps only the reads, so every read runs against STORE as it is; without it, writes run
 in order and later cases see them. Both engines get the case's actor as PODIO_ACTOR.
 
 t3, ssh and gh on PATH are fakes that log each call (tool, argv, stdin) and do nothing: t3 and ssh
@@ -75,8 +76,11 @@ def load_log(path):
     return cases
 
 
-def is_read(entry):
-    return entry.get("store_version_before") == entry.get("store_version_after")
+def kind(entry):
+    before, after = entry.get("store_version_before"), entry.get("store_version_after")
+    if before is None or after is None:
+        return "unknown"
+    return "read" if before == after else "write"
 
 
 def to_step(entry):
@@ -125,7 +129,7 @@ def build_report(cases, skipped, report, diffs):
     rows = []
     for case, row in zip(cases, report):
         e = case["entry"]
-        rows.append({"case": case["line"], "argv": e["argv"], "kind": "read" if is_read(e) else "write",
+        rows.append({"case": case["line"], "argv": e["argv"], "kind": kind(e),
                      "recorded_engine": e.get("engine"), "recorded_exit": e.get("exit"),
                      "exit_a": row["exit_a"], "exit_b": row["exit_b"], "match": row["match"]})
     for d in diffs:
@@ -167,7 +171,7 @@ def main(argv=None):
         print(json.dumps({"ok": False, "error": str(e)}))
         return 2
     if args.only_reads:
-        cases = [c for c in cases if is_read(c["entry"])]
+        cases = [c for c in cases if kind(c["entry"]) == "read"]
     skipped = [{"case": c["line"], "argv": c["entry"]["argv"], "why": "stdin was truncated in the log"}
                for c in cases if c["entry"].get("stdin_truncated")]
     runnable = [c for c in cases if not c["entry"].get("stdin_truncated")]

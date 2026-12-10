@@ -917,12 +917,9 @@ const STATE_COMMANDS: &[&str] = &[
     "gate",
 ];
 
-/// On a machine without the scope's store, a state command goes through the relay, as the
-/// running engine does: `PODIO_VIA=relay` forces it, `local` never routes, otherwise it routes
-/// when a spool exists and the store doesn't. Returns the exit code when it routed.
-pub(crate) fn route() -> Option<ExitCode> {
-    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
-    let (globals, rest) = crate::fallback::split_globals(&args)?;
+/// Whether `route` takes this invocation: its context, command name and arguments when it does.
+pub(crate) fn routed(args: &[OsString]) -> Option<(Ctx, &str, &[OsString])> {
+    let (globals, rest) = crate::fallback::split_globals(args)?;
     let first = rest.first()?.to_str()?;
     let via = std::env::var("PODIO_VIA").unwrap_or_default();
     if via == "local"
@@ -951,6 +948,15 @@ pub(crate) fn route() -> Option<ExitCode> {
             return None;
         }
     }
+    Some((ctx, first, rest))
+}
+
+/// On a machine without the scope's store, a state command goes through the relay, as the
+/// running engine does: `PODIO_VIA=relay` forces it, `local` never routes, otherwise it routes
+/// when a spool exists and the store doesn't. Returns the exit code when it routed.
+pub(crate) fn route() -> Option<ExitCode> {
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let (ctx, first, rest) = routed(&args)?;
     if !ALLOWED.iter().any(|(c, _)| *c == first) {
         let mut names: Vec<&str> = ALLOWED.iter().map(|(c, _)| *c).collect();
         names.sort_unstable();

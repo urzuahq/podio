@@ -128,6 +128,15 @@ class Replay(unittest.TestCase):
         self.assertEqual(self.run_replay()[0], 2)
         self.assertEqual(self.run_replay("--scope", "x")[0], 0)
 
+    def test_unknown_versions_are_not_reads(self):
+        self.write_log([case(["add", "two"], before=None, after=None, engine="relay"),
+                        case(["add", "three"], before=1, after=None), case(["who"])])
+        code, result = self.run_replay("--only-reads")
+        self.assertEqual(code, 0)
+        self.assertEqual([c["argv"][0] for c in result["cases"]], ["who"])
+        self.assertEqual([replay.kind(c) for c in map(json.loads, self.log.read_text().splitlines())],
+                         ["unknown", "unknown", "read"])
+
 
 if __name__ == "__main__":
     unittest.main()

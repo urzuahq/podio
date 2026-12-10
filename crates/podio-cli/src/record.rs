@@ -3,17 +3,24 @@
 //!
 //! The command runs as a child of this process, a second copy of this binary with the variable
 //! removed, so the same capture covers commands handled here and ones the fallback engine
-//! `exec`s. Its output is passed through as it arrives and stdin is forwarded unchanged; only the
-//! first `LIMIT` bytes of each stream are kept. Anything that goes wrong while recording is
-//! ignored, and a child that can't be started runs in this process, unrecorded.
+//! `exec`s. Its output is passed through as it arrives; only the first `LIMIT` bytes of each
+//! stream are kept. The child sees pipes, not a terminal, on stdout and stderr.
+//!
+//! Stdin is captured only when the invocation reads it (`reads_stdin`); otherwise the child
+//! inherits it untouched and the log has `"stdin": null`.
+//!
+//! SIGTERM, SIGINT and SIGHUP are passed on to the child, and a child killed by a signal kills
+//! this process with the same signal once the line is written. A log directory this process
+//! creates is 0700; an existing one is left as it is. Anything that goes wrong while recording
+//! is ignored, and a child that can't be started runs in this process, unrecorded.
 
 use std::ffi::OsString;
 use std::io::{IsTerminal, Read, Write};
 use std::path::Path;
 use std::process::{ExitCode, Stdio};
-use std::sync::mpsc;
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -21,12 +28,26 @@ use crate::fallback;
 use crate::scope::Ctx;
 
 const LIMIT: usize = 64 * 1024;
+/// How long output may sit idle after the child exits before a grandchild holding the pipe
+/// open is given up on. Time spent writing to a slow reader never counts.
 const DRAIN: Duration = Duration::from_secs(2);
+const POLL: Duration = Duration::from_millis(50);
 
-#[derive(Default)]
 struct Capture {
     kept: Vec<u8>,
     total: usize,
+    /// None while a chunk that was read is being written on.
+    idle_since: Option<Instant>,
+}
+
+impl Default for Capture {
+    fn default() -> Self {
+        Capture {
+            kept: Vec::new(),
+            total: 0,
+            idle_since: Some(Instant::now()),
+        }
+    }
 }
 
 impl Capture {
@@ -55,11 +76,23 @@ fn copy<R: Read, W: Write>(mut from: R, mut to: W, seen: &Shared) {
         }
         if let Ok(mut c) = seen.lock() {
             c.push(&buf[..n]);
+            c.idle_since = None;
         }
-        if to.write_all(&buf[..n]).and_then(|()| to.flush()).is_err() {
+        let wrote = to.write_all(&buf[..n]).and_then(|()| to.flush());
+        if let Ok(mut c) = seen.lock() {
+            c.idle_since = Some(Instant::now());
+        }
+        if wrote.is_err() {
             break;
         }
     }
+}
+
+fn idle(seen: &Shared, exited: Instant) -> bool {
+    seen.lock().map_or(true, |c| {
+        c.idle_since
+            .is_some_and(|t| t.max(exited).elapsed() >= DRAIN)
+    })
 }
 
 fn snapshot(seen: &Shared) -> Capture {
@@ -68,8 +101,22 @@ fn snapshot(seen: &Shared) -> Capture {
         |c| Capture {
             kept: c.kept.clone(),
             total: c.total,
+            idle_since: c.idle_since,
         },
     )
+}
+
+/// The forms that read stdin: a `-` argument (`--opt=-` too), `spend --measured`, and
+/// `spool-serve`.
+fn reads_stdin(args: &[OsString]) -> bool {
+    let Some((_, rest)) = fallback::split_globals(args) else {
+        return false;
+    };
+    rest.first().and_then(|a| a.to_str()) == Some("spool-serve")
+        || rest
+            .iter()
+            .filter_map(|a| a.to_str())
+            .any(|a| a == "-" || a == "--measured" || (a.starts_with("--") && a.ends_with("=-")))
 }
 
 /// Runs this invocation as a recorded child and returns its exit code, or None when recording
@@ -82,15 +129,18 @@ pub(crate) fn wrap(known: &clap::Command) -> Option<ExitCode> {
         .env_remove("PODIO_RECORD")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let stdin_is_tty = std::io::stdin().is_terminal();
-    if !stdin_is_tty {
+    let capture_stdin = reads_stdin(&args) && !std::io::stdin().is_terminal();
+    if capture_stdin {
         cmd.stdin(Stdio::piped());
     }
 
+    let relayed = crate::relay::routed(&args).is_some();
     let ctx = context(&args);
     let before = ctx.as_ref().and_then(version);
     let started = podio_state::now();
     let mut child = cmd.spawn().ok()?;
+    #[cfg(unix)]
+    signals::forward_to(child.id());
 
     let (stdin, stdout, stderr): (Shared, Shared, Shared) = Default::default();
     if let Some(pipe) = child.stdin.take() {
@@ -127,8 +177,19 @@ pub(crate) fn wrap(known: &clap::Command) -> Option<ExitCode> {
             return Some(ExitCode::from(1));
         }
     };
-    // A grandchild that kept the pipes open must not hold this process up.
-    while drained.recv_timeout(DRAIN).is_ok() {}
+    let exited = Instant::now();
+    let mut open = 2;
+    while open > 0 {
+        match drained.recv_timeout(POLL) {
+            Ok(()) => open -= 1,
+            Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Timeout) => {
+                if idle(&stdout, exited) && idle(&stderr, exited) {
+                    break;
+                }
+            }
+        }
+    }
 
     let code = exit_code(status);
     let after = ctx.as_ref().and_then(version);
@@ -140,26 +201,73 @@ pub(crate) fn wrap(known: &clap::Command) -> Option<ExitCode> {
     .iter()
     .map(|a| a.to_string_lossy().into_owned())
     .collect();
+    let engine = if relayed {
+        "relay"
+    } else if fallback::handed_off(known) {
+        "fallback"
+    } else {
+        "rust"
+    };
     let entry = json!({
         "v": 1,
         "ts": started,
         "scope": ctx.as_ref().and_then(|c| c.scope.clone()),
         "actor": ctx.as_ref().and_then(|c| c.actor.clone()),
         "argv": argv,
-        "stdin": if stdin_is_tty { Value::Null } else { Value::String(si.text()) },
+        "stdin": if capture_stdin { Value::String(si.text()) } else { Value::Null },
         "stdin_truncated": si.truncated(),
         "exit": code,
         "stdout": so.text(),
         "stdout_truncated": so.truncated(),
         "stderr": se.text(),
         "stderr_truncated": se.truncated(),
-        "engine": if fallback::handed_off(known) { "fallback" } else { "rust" },
+        "engine": engine,
         "store_version_before": before,
         "store_version_after": after,
     });
     let scope = ctx.and_then(|c| c.scope);
     let _ = append(Path::new(&dir), scope.as_deref(), &entry);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(sig) = status.signal() {
+            signals::die_by(sig);
+        }
+    }
     Some(ExitCode::from(code))
+}
+
+#[cfg(unix)]
+mod signals {
+    use std::sync::atomic::{AtomicI32, Ordering};
+
+    static CHILD: AtomicI32 = AtomicI32::new(0);
+    const FORWARDED: [libc::c_int; 3] = [libc::SIGTERM, libc::SIGINT, libc::SIGHUP];
+
+    extern "C" fn forward(sig: libc::c_int) {
+        let pid = CHILD.load(Ordering::Relaxed);
+        if pid > 0 {
+            // SAFETY: kill is async-signal-safe, and pid is the child's, never 0 or -1.
+            unsafe { libc::kill(pid, sig) };
+        }
+    }
+
+    pub(super) fn forward_to(pid: u32) {
+        CHILD.store(i32::try_from(pid).unwrap_or(0), Ordering::Relaxed);
+        for sig in FORWARDED {
+            // SAFETY: the handler only reads an atomic and calls kill.
+            unsafe { libc::signal(sig, forward as libc::sighandler_t) };
+        }
+    }
+
+    /// Ends this process with `sig` under its default action, so the caller sees what the child
+    /// died of; returns only if that action doesn't end the process.
+    pub(super) fn die_by(sig: libc::c_int) {
+        // SAFETY: restoring the default action is always valid.
+        unsafe { libc::signal(sig, libc::SIG_DFL) };
+        // SAFETY: raise has no preconditions.
+        unsafe { libc::raise(sig) };
+    }
 }
 
 fn exit_code(status: std::process::ExitStatus) -> u8 {
