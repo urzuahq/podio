@@ -29,7 +29,7 @@ pub(crate) struct Args {
     kind: String,
     #[arg(long = "ref")]
     reference: Option<String>,
-    /// Who it is from; default $`PODIO_ACTOR`, else central.
+    /// Who it is from; default $PODIO_ACTOR, else central.
     #[arg(long = "from")]
     sender: Option<String>,
     #[arg(long)]

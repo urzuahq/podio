@@ -115,9 +115,9 @@ mod zone {
         tm.mday = d as c_int;
         tm.mon = (m - 1) as c_int;
         tm.year = (y - 1900) as c_int;
-        // SAFETY: `tm` is a fully initialised `struct tm` of the platform's layout.
+        // SAFETY: tzset takes no arguments and only reads the TZ environment variable.
         unsafe { tzset() };
-        // SAFETY: as above.
+        // SAFETY: `tm` is a fully initialised `struct tm` of the platform's layout.
         let t = unsafe { mktime(&mut tm) };
         if t == -1 {
             civil
@@ -129,9 +129,9 @@ mod zone {
     /// Seconds east of UTC in the local zone at instant `t`.
     pub(super) fn offset_at(t: i64) -> i64 {
         let mut tm = blank();
-        // SAFETY: both pointers refer to live values of the right types.
+        // SAFETY: tzset takes no arguments and only reads the TZ environment variable.
         unsafe { tzset() };
-        // SAFETY: as above.
+        // SAFETY: both pointers refer to live values of the right types.
         unsafe { localtime_r(&t, &mut tm) };
         tm.gmtoff
     }

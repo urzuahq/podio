@@ -35,7 +35,7 @@ pub(crate) enum Cmd {
     Send(send::Args),
     /// Mark a sent message as answered.
     Replied(send::Id),
-    /// Mark a message sent by hand (`t3_thread_send`) as delivered.
+    /// Mark a message sent by hand (t3_thread_send) as delivered.
     Delivered(send::Id),
     /// Retry delivering a message that did not arrive.
     Resend(send::Id),
