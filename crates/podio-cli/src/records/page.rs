@@ -66,7 +66,7 @@ pub(crate) enum Verb {
     /// The passkeys that sign in to this machine's status pages.
     Passkeys {
         /// Remove the passkey with this id (or an unambiguous prefix); never the last one.
-        #[arg(long, value_name = "ID")]
+        #[arg(long, value_name = "ID", allow_hyphen_values = true)]
         remove: Option<String>,
         #[arg(long)]
         json: bool,
@@ -957,6 +957,20 @@ pub(crate) fn build(store: &podio_state::Store, now: i64, mut gh_mode: Github<'_
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_passkey_id_may_start_with_a_dash() {
+        use clap::CommandFactory;
+        let m = crate::Cli::command()
+            .try_get_matches_from(["podio", "page", "passkeys", "--remove", "-Tq3x"])
+            .unwrap();
+        let (_, page) = m.subcommand().unwrap();
+        let (_, passkeys) = page.subcommand().unwrap();
+        assert_eq!(
+            passkeys.get_one::<String>("remove").map(String::as_str),
+            Some("-Tq3x")
+        );
+    }
 
     #[test]
     fn clock_times() {
