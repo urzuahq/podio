@@ -227,7 +227,7 @@ The fallback week is measured from the fallback log. Every time a Rust `podio` h
 `PODIO_FALLBACK` it first appends one JSON line to `$PODIO_FALLBACK_LOG`, else
 `$XDG_STATE_HOME/podio/fallback.jsonl` (default `~/.local/state/podio/fallback.jsonl`; directory
 0700, file 0600): `ts`, `scope`, `actor`, `command`, `sub` (the second word, unless it is an
-option), `unported` (the form is in the not-yet-ported list) and `pid`. No other argument is
+option) and `pid`. No other argument is
 logged, because arguments can carry message text. A failure to write the log is ignored. A
 hand-off never waits on it.
 
@@ -236,7 +236,7 @@ podio fallback report                  # everything on this machine
 podio fallback report --since 7d       # or a date: --since 2026-12-11
 ```
 
-It prints JSON: `total`, `unported`, `first` and `last` (RFC 3339), `by_command`, `by_sub`,
+It prints JSON: `total`, `first` and `last` (RFC 3339), `by_command`, `by_sub`,
 `by_actor`, `by_scope` (`(none)` where the variable wasn't set), and `days_clean`, the whole days
 since the last hand-off in the log, whatever `--since` says (null when the log holds none). The
 log is per machine, so run it on every machine in the scope; the week is done when `days_clean`

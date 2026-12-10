@@ -18,9 +18,9 @@ Security settings (sign-in, gates switched off) are not in the store.
 
 Not part of a store: a per-machine file recording each time an engine handed a command it doesn't carry out to the engine named by `PODIO_FALLBACK`, so the cutover's no-fallback week (MILE-6) can be measured. The path is `PODIO_FALLBACK_LOG`, else `$XDG_STATE_HOME/podio/fallback.jsonl`, else `~/.local/state/podio/fallback.jsonl`; its directory is created mode 0700 and the file 0600.
 
-The engine appends one JSON line just before the hand-off, in one `O_APPEND` write well under `PIPE_BUF`: `ts` (RFC 3339, UTC), `scope` and `actor` (from the leading `--scope`/`--as` options, else `PODIO_SCOPE`/`PODIO_ACTOR`; null if neither), `command` (the first word), `sub` (the second word, null if it is an option or missing), `unported` (the form is in the engine's list of forms it doesn't carry out yet) and `pid`. Words are cut at 64 characters. No other argument is logged. A failure to write is ignored; it never delays or fails the hand-off.
+The engine appends one JSON line just before the hand-off, in one `O_APPEND` write well under `PIPE_BUF`: `ts` (RFC 3339, UTC), `scope` and `actor` (from the leading `--scope`/`--as` options, else `PODIO_SCOPE`/`PODIO_ACTOR`; null if neither), `command` (the first word), `sub` (the second word, null if it is an option or missing) and `pid`. Words are cut at 64 characters. No other argument is logged. A failure to write is ignored; it never delays or fails the hand-off.
 
-`podio fallback report [--since <duration|date>]` prints JSON and exits 0: `total`, `unported`, `first`, `last`, `by_command`, `by_sub` (`"<command> <sub>"`), `by_actor`, `by_scope`, and `days_clean`, the whole days since the last line in the log (not narrowed by `--since`; null if there is none). `--since` takes `<n>s|m|h|d` or an RFC 3339 date or time.
+`podio fallback report [--since <duration|date>]` prints JSON and exits 0: `total`, `first`, `last`, `by_command`, `by_sub` (`"<command> <sub>"`), `by_actor`, `by_scope`, and `days_clean`, the whole days since the last line in the log (not narrowed by `--since`; null if there is none). `--since` takes `<n>s|m|h|d` or an RFC 3339 date or time.
 
 ## Tables
 
