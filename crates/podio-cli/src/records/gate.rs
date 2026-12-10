@@ -1332,7 +1332,7 @@ pub(crate) fn request(
         Err(e) => return (500, json!({"error": e})),
     };
     let old = match store.read() {
-        Ok(st) => match pr_index(&st, url, actor) {
+        Ok(mut st) => match pr_index(&mut st, url, actor) {
             Ok(i) => st.list(Collection::Prs)[i]
                 .get("gates")
                 .and_then(|g| g.get(name))
