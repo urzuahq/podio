@@ -1418,4 +1418,194 @@ mod tests {
         )
         .is_some());
     }
+    /// A bare origin and a clone of it standing in for the repo's main checkout, on `main`, with a
+    /// working branch `notes` on origin.
+    struct Fixture {
+        tmp: Scratch,
+        origin: PathBuf,
+        repo: PathBuf,
+        tip: String,
+    }
+
+    fn sh(dir: &Path, args: &[&str]) -> String {
+        let (ok, so, err) = git(dir, args, &[], GIT_TIMEOUT);
+        assert!(ok, "git {args:?} in {}: {err}", dir.display());
+        so
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let tmp = Scratch::new("podio-fixture-").unwrap();
+            let origin = tmp.0.join("origin.git");
+            let repo = tmp.0.join("repo");
+            sh(
+                &tmp.0,
+                &["init", "-q", "--bare", "-b", "main", "origin.git"],
+            );
+            sh(&tmp.0, &["init", "-q", "-b", "main", "repo"]);
+            for (k, v) in [
+                ("user.name", "Apply Test"),
+                ("user.email", "apply@example.com"),
+                ("commit.gpgsign", "false"),
+            ] {
+                sh(&repo, &["config", k, v]);
+            }
+            sh(&repo, &["remote", "add", "origin", &shown(&origin)]);
+            std::fs::write(repo.join("a.txt"), "one\n").unwrap();
+            sh(&repo, &["add", "."]);
+            sh(&repo, &["commit", "-qm", "init"]);
+            sh(&repo, &["push", "-q", "origin", "main"]);
+            sh(&repo, &["branch", "notes"]);
+            sh(&repo, &["push", "-q", "origin", "notes"]);
+            let tip = sh(&repo, &["rev-parse", "notes"]);
+            Fixture {
+                tmp,
+                origin,
+                repo,
+                tip,
+            }
+        }
+
+        fn patch(&self, from: &str, to: &str) -> String {
+            let at = self.tmp.0.join("scratch-tree");
+            sh(
+                &self.tmp.0,
+                &["clone", "-q", &shown(&self.repo), &shown(&at)],
+            );
+            std::fs::write(at.join("a.txt"), to).unwrap();
+            let patch = format!("{}\n", sh(&at, &["diff"]));
+            assert!(patch.contains(from.trim_end()), "{patch}");
+            std::fs::remove_dir_all(&at).unwrap();
+            patch
+        }
+
+        fn run(&self, patch: &str, check: Option<&str>) -> Result<String, String> {
+            let sha = sha256_hex(patch.as_bytes());
+            let plan = Plan {
+                path: self.repo.clone(),
+                branch: "notes",
+                patch,
+                sha256: &sha,
+                files: vec!["a.txt".to_string()],
+                setup: Bootstrap::Off {
+                    check: check.map(str::to_string),
+                },
+                default: "main".to_string(),
+            };
+            apply_on(&plan, &self.tip, "Edit a", "7", "me")
+        }
+
+        fn checkout(&self) -> [String; 5] {
+            [
+                sh(&self.repo, &["status", "--porcelain"]),
+                sh(&self.repo, &["rev-parse", "HEAD"]),
+                sh(&self.repo, &["symbolic-ref", "HEAD"]),
+                sh(&self.repo, &["worktree", "list", "--porcelain"]),
+                std::fs::read_to_string(self.repo.join("a.txt")).unwrap(),
+            ]
+        }
+
+        fn origin_notes(&self) -> String {
+            sh(&self.origin, &["rev-parse", "notes"])
+        }
+    }
+
+    fn apply_dirs() -> Vec<String> {
+        let prefix = format!("podio-apply-{}-", std::process::id());
+        let mut dirs: Vec<String> = std::fs::read_dir(std::env::temp_dir())
+            .unwrap()
+            .flatten()
+            .map(|d| d.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(&prefix))
+            .collect();
+        dirs.sort();
+        dirs
+    }
+
+    fn one_apply_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    #[test]
+    fn apply_pushes_from_its_own_worktree_and_leaves_the_main_checkout_alone() {
+        let _one = one_apply_at_a_time();
+        let f = Fixture::new();
+        let patch = f.patch("one", "one\ntwo\n");
+        let before = f.checkout();
+        let commit = f.run(&patch, Some("true")).unwrap();
+        assert_eq!(f.origin_notes(), commit);
+        assert_eq!(sh(&f.origin, &["rev-parse", "notes^"]), f.tip);
+        assert_eq!(f.checkout(), before, "the main checkout is untouched");
+        assert_eq!(before[3].matches("worktree ").count(), 1);
+        assert_eq!(apply_dirs(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn apply_with_the_branch_checked_out_in_another_worktree_still_leaves_the_main_checkout_alone()
+    {
+        let _one = one_apply_at_a_time();
+        let f = Fixture::new();
+        let other = f.tmp.0.join("other");
+        sh(&f.repo, &["worktree", "add", "-q", &shown(&other), "notes"]);
+        let patch = f.patch("one", "one\ntwo\n");
+        let before = f.checkout();
+        let other_head = sh(&other, &["rev-parse", "HEAD"]);
+        let commit = f.run(&patch, None).unwrap();
+        assert_eq!(f.origin_notes(), commit, "pushed from its own worktree");
+        assert_eq!(f.checkout(), before, "the main checkout is untouched");
+        assert_eq!(before[3].matches("worktree ").count(), 2, "{}", before[3]);
+        assert_eq!(sh(&other, &["rev-parse", "HEAD"]), other_head);
+        assert_eq!(sh(&other, &["status", "--porcelain"]), "");
+        assert_eq!(apply_dirs(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_patch_that_does_not_apply_changes_nothing_and_leaves_nothing() {
+        let _one = one_apply_at_a_time();
+        let f = Fixture::new();
+        let patch = f.patch("one", "uno\n").replace("-one", "-zzz");
+        let before = f.checkout();
+        let err = f.run(&patch, None).unwrap_err();
+        assert!(err.starts_with("the patch doesn't apply to notes"), "{err}");
+        assert_eq!(f.origin_notes(), f.tip);
+        assert_eq!(f.checkout(), before);
+        assert_eq!(apply_dirs(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_failing_check_changes_nothing_and_leaves_nothing() {
+        let _one = one_apply_at_a_time();
+        let f = Fixture::new();
+        let patch = f.patch("one", "one\ntwo\n");
+        let before = f.checkout();
+        let err = f.run(&patch, Some("false")).unwrap_err();
+        assert!(err.starts_with("`false` failed"), "{err}");
+        assert_eq!(f.origin_notes(), f.tip);
+        assert_eq!(f.checkout(), before);
+        assert_eq!(apply_dirs(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_rejected_push_changes_nothing_and_leaves_nothing() {
+        let _one = one_apply_at_a_time();
+        let f = Fixture::new();
+        let patch = f.patch("one", "one\ntwo\n");
+        let tree = sh(&f.repo, &["rev-parse", "notes^{tree}"]);
+        let rival = sh(
+            &f.repo,
+            &["commit-tree", &tree, "-p", &f.tip, "-m", "rival"],
+        );
+        sh(
+            &f.repo,
+            &["push", "-q", "origin", &format!("{rival}:refs/heads/notes")],
+        );
+        let before = f.checkout();
+        let err = f.run(&patch, None).unwrap_err();
+        assert!(err.starts_with("push failed"), "{err}");
+        assert_eq!(f.origin_notes(), rival, "the rival commit stands");
+        assert_eq!(f.checkout(), before);
+        assert_eq!(apply_dirs(), Vec::<String>::new());
+    }
 }

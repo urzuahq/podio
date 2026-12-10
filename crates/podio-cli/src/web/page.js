@@ -575,7 +575,8 @@
     if (!t) return;
     if (t.classList.contains("copy-all")) {
       const all = [...t.closest(".stepbox").querySelectorAll(".cmd code")].map((c) => c.textContent);
-      copyText(all.join("\n"), t);
+      // Plain newlines let a later step run after a failed one; { } groups keep cd and a trailing # comment safe.
+      copyText(all.map((c) => "{ " + c + "\n}").join(" &&\n"), t);
     } else if (t.classList.contains("copy")) {
       const code = t.closest(".cmd") && $("code", t.closest(".cmd"));
       copyText(t.dataset.copy !== undefined ? t.dataset.copy : code ? code.textContent : "", t);
