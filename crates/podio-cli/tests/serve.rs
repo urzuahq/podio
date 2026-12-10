@@ -22,6 +22,7 @@ const HOST: &str = "page.example.ts.net";
 const ORIGIN: &str = "https://page.example.ts.net";
 const ME: &str = "me@github";
 const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const COOKIE: &str = "__Host-podio_session";
 
 const FAKE_GH: &str = r#"#!/bin/sh
 d="$FAKE_GH_DIR"
@@ -209,6 +210,7 @@ struct Req<'a> {
     content_type: &'a str,
     csrf: Option<String>,
     cookie: Option<String>,
+    cookie_name: &'a str,
     body: Value,
 }
 
@@ -225,6 +227,7 @@ impl Server {
             content_type: "application/json",
             csrf: self.csrf.clone(),
             cookie: self.cookie.clone(),
+            cookie_name: COOKIE,
             body: json!({}),
         }
     }
@@ -255,7 +258,7 @@ impl Server {
             ("X-Podio-Csrf", r.csrf.clone()),
             (
                 "Cookie",
-                r.cookie.as_ref().map(|c| format!("podio_session={c}")),
+                r.cookie.as_ref().map(|c| format!("{}={c}", r.cookie_name)),
             ),
         ] {
             if let Some(v) = v {
@@ -344,6 +347,40 @@ impl Server {
             self.csrf = r.body["csrf"].as_str().map(str::to_string);
         }
         r
+    }
+}
+
+impl Server {
+    /// The action body with a fresh step-up for exactly that path and body.
+    fn step_up(
+        &self,
+        auth: &mut WebauthnAuthenticator<SoftPasskey>,
+        path: &str,
+        body: &Value,
+    ) -> Value {
+        let o = self.post("/auth/stepup/options", json!({"path": path, "body": body}));
+        assert_eq!(o.status, 200, "{}", o.text);
+        let rcr: RequestChallengeResponse =
+            serde_json::from_value(o.body["options"].clone()).unwrap();
+        let cred = auth
+            .do_authentication(Url::parse(ORIGIN).unwrap(), rcr)
+            .unwrap();
+        let mut b = body.clone();
+        b["stepup"] = json!({"attempt": o.body["attempt"], "credential": cred});
+        b
+    }
+
+    fn card_id(&self, subject: &str) -> String {
+        let page = self.get("/cards.json");
+        page.body["page"]["cards"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["subject"] == subject)
+            .unwrap_or_else(|| panic!("no card {subject}: {}", page.text))["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
     }
 }
 
@@ -909,9 +946,11 @@ fn accept_commits_the_status_change_to_the_branch_and_settles_the_todo() {
         "Accept RFC-5",
         &json!({"accept": {"repo": co.to_str().unwrap(), "branch": "rfc-5", "record": "docs/rfc/RFC-5-x.md", "id": "RFC-5"}}),
     );
-    let (s, _a) = signed_in(&e);
-    let r = s.post("/accept", json!({"id": id}));
+    let (s, mut a) = signed_in(&e);
+    let body = json!({"id": id, "card": s.card_id(&format!("todo:{id}"))});
+    let r = s.post("/accept", s.step_up(&mut a, "/accept", &body));
     assert_eq!(r.status, 200, "{}", r.text);
+    assert_eq!(r.body["auth"], "passkey+stepup");
     let sha = r.body["commit"].as_str().unwrap().to_string();
     let shown = Command::new("git")
         .args([
@@ -940,7 +979,10 @@ fn accept_commits_the_status_change_to_the_branch_and_settles_the_todo() {
         .find(|t| t["id"] == id)
         .unwrap();
     assert_eq!(t["done_via"], "page", "{t}");
-    let again = s.post("/accept", json!({"id": id}));
+    assert_eq!(t["done_auth"], "passkey+stepup", "{t}");
+    let run = e.store().events(Some("accept.run"), 0).unwrap();
+    assert_eq!(run[0].payload["auth"], "passkey+stepup");
+    let again = s.post("/accept", s.step_up(&mut a, "/accept", &body));
     assert_eq!(again.status, 409, "{}", again.text);
     let wts = Command::new("git")
         .args(["-C", co.to_str().unwrap(), "worktree", "list"])
@@ -982,7 +1024,8 @@ fn gate_pr(e: &Env, head: &str, approved: u64) {
 fn approve_reviews_the_exact_head_of_a_gate_card_and_never_merges() {
     let e = Env::new();
     gate_pr(&e, HEAD, 0);
-    let (s, _a) = signed_in(&e);
+    let (s, mut a) = signed_in(&e);
+    let card = s.card_id("pr:o/r#7");
     let page = s.get("/");
     assert_eq!(page.status, 200);
     assert!(page.text.contains("Approve aaaaaaa"), "{}", page.text);
@@ -992,7 +1035,8 @@ fn approve_reviews_the_exact_head_of_a_gate_card_and_never_merges() {
         .contains("script-src 'self'"));
 
     let other = "b".repeat(40);
-    let r = s.post("/approve", json!({"subject": "pr:o/r#7", "head": other}));
+    let body = json!({"subject": "pr:o/r#7", "head": other, "card": card});
+    let r = s.post("/approve", s.step_up(&mut a, "/approve", &body));
     assert_eq!(r.status, 409, "another head is refused: {}", r.text);
     assert!(!e.gh_calls().contains("event=APPROVE"));
 
@@ -1000,7 +1044,8 @@ fn approve_reviews_the_exact_head_of_a_gate_card_and_never_merges() {
         st.meta
             .insert("github_logins".into(), json!({ME: "someone"}));
     });
-    let r = s.post("/approve", json!({"subject": "pr:o/r#7", "head": HEAD}));
+    let body = json!({"subject": "pr:o/r#7", "head": HEAD, "card": card});
+    let r = s.post("/approve", s.step_up(&mut a, "/approve", &body));
     assert_eq!(
         r.status, 403,
         "only central's own gh login approves: {}",
@@ -1010,8 +1055,9 @@ fn approve_reviews_the_exact_head_of_a_gate_card_and_never_merges() {
         st.meta.remove("github_logins");
     });
 
-    let r = s.post("/approve", json!({"subject": "pr:o/r#7", "head": HEAD}));
+    let r = s.post("/approve", s.step_up(&mut a, "/approve", &body));
     assert_eq!(r.status, 200, "{}", r.text);
+    assert_eq!(r.body["auth"], "passkey+stepup");
     let calls = e.gh_calls();
     assert!(
         calls.contains(&format!(
@@ -1025,6 +1071,299 @@ fn approve_reviews_the_exact_head_of_a_gate_card_and_never_merges() {
     );
     let events = e.store().events(Some("approve.done"), 0).unwrap();
     assert_eq!(events.len(), 1);
+    assert_eq!(events[0].payload["auth"], "passkey+stepup");
+}
+
+fn accept_todo(e: &Env, title: &str) -> i64 {
+    add_todo(
+        e,
+        title,
+        &json!({"accept": {"repo": "o/r", "branch": "rfc-5", "record": "docs/rfc/RFC-5-x.md", "id": "RFC-5"}}),
+    )
+}
+
+fn step_up_refused(r: &Resp, what: &str) {
+    assert_eq!(r.status, 401, "{what}: {}", r.text);
+    assert_eq!(r.body["auth"], "step_up_required", "{what}: {}", r.text);
+}
+
+fn nothing_accepted_or_approved(e: &Env, ids: &[i64]) {
+    assert!(
+        !e.gh_calls().contains("event=APPROVE"),
+        "no review was posted: {}",
+        e.gh_calls()
+    );
+    assert!(
+        e.store().events(Some("accept.run"), 0).unwrap().is_empty(),
+        "no acceptance ran"
+    );
+    assert!(
+        e.store()
+            .events(Some("approve.done"), 0)
+            .unwrap()
+            .is_empty(),
+        "no approval was logged"
+    );
+    let st = e.state();
+    for id in ids {
+        let t = st
+            .list(Collection::Todos)
+            .iter()
+            .find(|t| t["id"] == *id)
+            .unwrap()
+            .clone();
+        assert!(t.get("done_at").is_none(), "nothing was settled: {t}");
+    }
+}
+
+#[test]
+fn approve_and_accept_without_a_step_up_are_refused() {
+    let e = Env::new();
+    gate_pr(&e, HEAD, 0);
+    let id = accept_todo(&e, "Accept RFC-5");
+    let (s, mut a) = signed_in(&e);
+    let approve = json!({"subject": "pr:o/r#7", "head": HEAD, "card": s.card_id("pr:o/r#7")});
+    let accept = json!({"id": id, "card": s.card_id(&format!("todo:{id}"))});
+
+    step_up_refused(&s.post("/approve", approve.clone()), "approve, no step-up");
+    step_up_refused(&s.post("/accept", accept.clone()), "accept, no step-up");
+    let mut junk = approve.clone();
+    junk["stepup"] = json!({"attempt": "nope", "credential": {}});
+    step_up_refused(&s.post("/approve", junk), "approve, junk step-up");
+
+    let o = s.post("/auth/login/options", json!({}));
+    let rcr: RequestChallengeResponse = serde_json::from_value(o.body["options"].clone()).unwrap();
+    let cred = a
+        .do_authentication(Url::parse(ORIGIN).unwrap(), rcr)
+        .unwrap();
+    let mut signin = accept;
+    signin["stepup"] = json!({"attempt": o.body["attempt"], "credential": cred});
+    step_up_refused(
+        &s.post("/accept", signin),
+        "a sign-in assertion is not a step-up",
+    );
+
+    let mut no_csrf = s.req("POST", "/auth/stepup/options");
+    no_csrf.csrf = None;
+    no_csrf.body = json!({"path": "/approve", "body": approve});
+    assert_eq!(s.send(&no_csrf).status, 403, "options need the CSRF token");
+    let r = s.post(
+        "/auth/stepup/options",
+        json!({"path": "/accept", "body": {"id": id}}),
+    );
+    assert_eq!(r.status, 403, "a step-up names its card: {}", r.text);
+    let r = s.post(
+        "/auth/stepup/options",
+        json!({"path": "/todo", "body": {"id": id, "action": "done", "card": "x"}}),
+    );
+    assert_eq!(r.status, 403, "todos take no step-up: {}", r.text);
+
+    nothing_accepted_or_approved(&e, &[id]);
+}
+
+#[test]
+fn a_step_up_for_another_card_head_or_task_is_refused() {
+    let e = Env::new();
+    gate_pr(&e, HEAD, 0);
+    let one = accept_todo(&e, "Accept RFC-5");
+    let two = accept_todo(&e, "Accept RFC-6");
+    let (mut s, mut a) = signed_in(&e);
+    let card = s.card_id("pr:o/r#7");
+    let approve = json!({"subject": "pr:o/r#7", "head": HEAD, "card": card});
+
+    let other_head = s.step_up(
+        &mut a,
+        "/approve",
+        &json!({"subject": "pr:o/r#7", "head": "b".repeat(40), "card": card}),
+    );
+    let mut sent = approve.clone();
+    sent["stepup"] = other_head["stepup"].clone();
+    step_up_refused(&s.post("/approve", sent), "a step-up for another head");
+
+    let other_card = s.step_up(
+        &mut a,
+        "/approve",
+        &json!({"subject": "pr:o/r#7", "head": HEAD, "card": "pr:o/r#7@old"}),
+    );
+    let mut sent = approve.clone();
+    sent["stepup"] = other_card["stepup"].clone();
+    step_up_refused(&s.post("/approve", sent), "a step-up for another card id");
+
+    let for_one = s.step_up(
+        &mut a,
+        "/accept",
+        &json!({"id": one, "card": s.card_id(&format!("todo:{one}"))}),
+    );
+    let mut sent = json!({"id": two, "card": s.card_id(&format!("todo:{two}"))});
+    sent["stepup"] = for_one["stepup"].clone();
+    step_up_refused(&s.post("/accept", sent), "a step-up for another task");
+
+    let accept_one = s.step_up(
+        &mut a,
+        "/accept",
+        &json!({"id": one, "card": s.card_id(&format!("todo:{one}"))}),
+    );
+    let mut sent = approve.clone();
+    sent["stepup"] = accept_one["stepup"].clone();
+    step_up_refused(&s.post("/approve", sent), "a step-up for another action");
+
+    let made_before = s.step_up(&mut a, "/approve", &approve);
+    assert_eq!(s.sign_in(&mut a).status, 200, "a second session");
+    step_up_refused(
+        &s.post("/approve", made_before),
+        "a step-up made in another session",
+    );
+
+    nothing_accepted_or_approved(&e, &[one, two]);
+}
+
+#[test]
+fn a_step_up_is_single_use() {
+    let e = Env::new();
+    gate_pr(&e, HEAD, 0);
+    let (s, mut a) = signed_in(&e);
+    let approve = json!({"subject": "pr:o/r#7", "head": HEAD, "card": s.card_id("pr:o/r#7")});
+    let sent = s.step_up(&mut a, "/approve", &approve);
+    let r = s.post("/approve", sent.clone());
+    assert_eq!(r.status, 200, "{}", r.text);
+    step_up_refused(&s.post("/approve", sent.clone()), "the same step-up again");
+
+    let o = s.post(
+        "/auth/stepup/options",
+        json!({"path": "/approve", "body": approve}),
+    );
+    assert_eq!(o.status, 200, "{}", o.text);
+    let mut stale = sent;
+    stale["stepup"]["attempt"] = o.body["attempt"].clone();
+    step_up_refused(
+        &s.post("/approve", stale),
+        "an old assertion on a new challenge",
+    );
+    let reviews = e
+        .gh_calls()
+        .lines()
+        .filter(|l| l.contains("event=APPROVE"))
+        .count();
+    assert_eq!(reviews, 1, "one review for one step-up");
+}
+
+fn sha256_hex(s: &str) -> String {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(s.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+#[test]
+fn a_minted_session_can_answer_and_mark_todos_but_not_approve_or_accept() {
+    let e = Env::new();
+    gate_pr(&e, HEAD, 0);
+    let decision = add_decision(&e, "Require reviews on main?");
+    let todo = add_todo(
+        &e,
+        "Turn on branch protection",
+        &json!({"category": "rulesets"}),
+    );
+    let accept = accept_todo(&e, "Accept RFC-5");
+    let (real, mut a) = signed_in(&e);
+
+    let dir = e.dir.join("home/.config/podio");
+    let creds: Value =
+        serde_json::from_str(&fs::read_to_string(dir.join("passkeys.json")).unwrap()).unwrap();
+    let cred = creds["credentials"][0]["id"].as_str().unwrap();
+    let path = dir.join("page-sessions.json");
+    let mut sessions: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    let token = "minted-by-a-process-running-as-the-same-user";
+    sessions["sessions"][sha256_hex(token)] =
+        json!({"login": ME, "credential": cred, "created": 0, "expires": 4_102_444_800_i64});
+    fs::write(&path, sessions.to_string()).unwrap();
+    let mut s = e.serve();
+    s.cookie = Some(token.to_string());
+    let who = s.get("/whoami");
+    assert_eq!(
+        who.body["session"], true,
+        "the minted session is live: {}",
+        who.text
+    );
+    s.csrf = who.body["csrf"].as_str().map(str::to_string);
+
+    let r = s.post("/answer", json!({"id": decision, "reply": "yes"}));
+    assert_eq!(r.status, 200, "answers keep the session alone: {}", r.text);
+    let r = s.post("/todo", json!({"id": todo, "action": "done"}));
+    assert_eq!(r.status, 200, "todos keep the session alone: {}", r.text);
+
+    let approve = json!({"subject": "pr:o/r#7", "head": HEAD, "card": s.card_id("pr:o/r#7")});
+    let acc = json!({"id": accept, "card": s.card_id(&format!("todo:{accept}"))});
+    step_up_refused(&s.post("/approve", approve.clone()), "minted approve");
+    step_up_refused(&s.post("/accept", acc), "minted accept");
+    let o = s.post(
+        "/auth/stepup/options",
+        json!({"path": "/approve", "body": approve}),
+    );
+    assert_eq!(o.status, 200, "a challenge is no use without the passkey");
+    let borrowed = real.step_up(&mut a, "/approve", &approve);
+    step_up_refused(
+        &s.post("/approve", borrowed),
+        "the real session's step-up from the minted session",
+    );
+
+    nothing_accepted_or_approved(&e, &[accept]);
+    let st = e.state();
+    let d = st
+        .list(Collection::Decisions)
+        .iter()
+        .find(|d| d["id"] == decision)
+        .unwrap()
+        .clone();
+    assert_eq!(d["auth"], "passkey");
+}
+
+#[test]
+fn the_session_cookie_has_the_host_prefix_and_the_old_name_is_ignored() {
+    let e = Env::new();
+    let todo = add_todo(
+        &e,
+        "Turn on branch protection",
+        &json!({"category": "rulesets"}),
+    );
+    let mut s = e.serve();
+    let mut a = authenticator();
+    let code = e.ok("central", &["page", "passkeys", "--enroll-code"]);
+    assert_eq!(s.enroll(&mut a, code["code"].as_str()).status, 200);
+    let r = s.sign_in(&mut a);
+    assert_eq!(r.status, 200, "{}", r.text);
+    let cookie = r.header("set-cookie").unwrap();
+    assert!(cookie.starts_with("__Host-podio_session="), "{cookie}");
+    for attr in ["Secure", "Path=/", "HttpOnly", "SameSite=Strict"] {
+        assert!(
+            cookie.split("; ").any(|p| p == attr),
+            "{cookie} lacks {attr}"
+        );
+    }
+    assert!(
+        !cookie.to_ascii_lowercase().contains("domain="),
+        "a __Host- cookie has no Domain: {cookie}"
+    );
+
+    let mut old = s.req("GET", "/whoami");
+    old.cookie_name = "podio_session";
+    let who = s.send(&old);
+    assert_eq!(who.body["session"], false, "{}", who.text);
+    let mut old = s.req("POST", "/todo");
+    old.cookie_name = "podio_session";
+    old.body = json!({"id": todo, "action": "done"});
+    let r = s.send(&old);
+    assert_eq!(
+        r.status, 401,
+        "the old cookie name is not a session: {}",
+        r.text
+    );
+    assert_eq!(
+        s.post("/todo", json!({"id": todo, "action": "done"}))
+            .status,
+        200
+    );
 }
 
 #[test]

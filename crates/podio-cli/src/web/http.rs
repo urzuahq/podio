@@ -36,6 +36,7 @@ pub(super) fn router(app: Arc<App>) -> Router {
         .route("/auth/login", post(post_route))
         .route("/auth/logout", post(post_route))
         .route("/auth/passkey/remove", post(post_route))
+        .route("/auth/stepup/options", post(post_route))
         .route("/answer", post(post_route))
         .route("/todo", post(post_route))
         .route("/accept", post(post_route))
@@ -343,11 +344,57 @@ fn handle(app: &App, method: &Method, path: &str, h: &HeaderMap, body: &[u8]) ->
     if !auth::same(sent.as_bytes(), auth::csrf_for(&token).as_bytes()) {
         return refuse(403, "the page's token is missing or stale; reload the page");
     }
-    let (status, out) = match path {
-        "/answer" => actions::answer(app, &login, &body),
-        "/todo" => actions::todo(app, &login, &body),
-        "/accept" => actions::accept(app, &login, &body),
-        "/approve" => actions::approve(app, &login, &body),
+    if path == "/auth/stepup/options" {
+        let target = body.get("path").and_then(Value::as_str).unwrap_or_default();
+        let action = body.get("body").cloned().unwrap_or(Value::Null);
+        return match app.auth.step_up_options(
+            &site,
+            &login,
+            &token,
+            auth::Target {
+                path: target,
+                body: &action,
+            },
+        ) {
+            Ok((attempt, opts)) => reply(200, &json!({"attempt": attempt, "options": opts})),
+            Err(e) => auth_failed(&e),
+        };
+    }
+    let mut body = body;
+    let stepped = if auth::needs_step_up(path) {
+        let sent = body
+            .as_object_mut()
+            .and_then(|o| o.remove("stepup"))
+            .and_then(|v| serde_json::from_value::<auth::StepUpBody>(v).ok());
+        let checked = match sent {
+            Some(su) => app
+                .auth
+                .step_up(
+                    &su,
+                    &site,
+                    &login,
+                    &token,
+                    auth::Target { path, body: &body },
+                    now,
+                )
+                .map_err(|e| e.0),
+            None => Err("confirm this with your passkey".into()),
+        };
+        match checked {
+            Ok(s) => Some(s),
+            Err(why) => {
+                eprintln!("podio serve: {path} by {login}: 401 step-up");
+                return reply(401, &json!({"error": why, "auth": "step_up_required"}));
+            }
+        }
+    } else {
+        None
+    };
+    let (status, out) = match (path, &stepped) {
+        ("/answer", _) => actions::answer(app, &login, &body),
+        ("/todo", _) => actions::todo(app, &login, &body),
+        ("/accept", Some(su)) => actions::accept(app, &login, &body, su),
+        ("/approve", Some(su)) => actions::approve(app, &login, &body, su),
         _ => (404, json!({"error": "not found"})),
     };
     eprintln!("podio serve: {path} by {login}: {status}");
