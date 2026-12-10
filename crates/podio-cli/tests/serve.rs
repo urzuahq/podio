@@ -88,6 +88,7 @@ impl Env {
             .env("PODIO_STATE_ROOT", self.dir.join("state"))
             .env("PODIO_SCOPE", "t")
             .env("PODIO_ACTOR", actor)
+            .env("PODIO_PAGE_KEYS", self.keys())
             .env("GIT_CONFIG_GLOBAL", self.dir.join("home/.gitconfig"))
             .env("GIT_CONFIG_NOSYSTEM", "1");
         c
@@ -128,10 +129,22 @@ impl Env {
         self.store().read().unwrap()
     }
 
+    fn keys(&self) -> PathBuf {
+        self.dir.join("home/.config/podio/public")
+    }
+
     fn serve(&self) -> Server {
-        let mut child = self
-            .cmd("central")
-            .args(["serve", "--port", "0", "--origin", ORIGIN])
+        self.serve_with(&[], &[])
+    }
+
+    fn serve_with(&self, extra: &[&str], env: &[(&str, &Path)]) -> Server {
+        let mut cmd = self.cmd("central");
+        cmd.args(["serve", "--port", "0", "--origin", ORIGIN])
+            .args(extra);
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -390,7 +403,10 @@ fn authenticator() -> WebauthnAuthenticator<SoftPasskey> {
 
 /// A server with one enrolled passkey, signed in.
 fn signed_in(e: &Env) -> (Server, WebauthnAuthenticator<SoftPasskey>) {
-    let mut s = e.serve();
+    signed_in_on(e, e.serve())
+}
+
+fn signed_in_on(e: &Env, mut s: Server) -> (Server, WebauthnAuthenticator<SoftPasskey>) {
     let mut a = authenticator();
     let code = e.ok("central", &["page", "passkeys", "--enroll-code"]);
     let r = s.enroll(&mut a, code["code"].as_str());
@@ -1421,4 +1437,387 @@ fn read_event(r: &mut BufReader<TcpStream>) -> String {
             return d.to_string();
         }
     }
+}
+
+fn verify_page(e: &Env, extra: &[&str]) -> (bool, Value) {
+    let mut args = vec!["page", "verify"];
+    args.extend_from_slice(extra);
+    let o = e.run("central", &args);
+    (
+        o.status.success(),
+        serde_json::from_slice(&o.stdout).unwrap_or(Value::Null),
+    )
+}
+
+fn problem_of<'a>(report: &'a Value, reference: &str) -> Option<&'a str> {
+    report["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["ref"] == reference)
+        .and_then(|r| r["problem"].as_str())
+}
+
+fn doctor(e: &Env) -> Value {
+    let o = e.run("central", &["doctor"]);
+    serde_json::from_slice(&o.stdout).unwrap_or(Value::Null)
+}
+
+#[test]
+fn unsigned_by_default_nothing_changes_and_doctor_says_nothing() {
+    let e = Env::new();
+    let id = add_todo(
+        &e,
+        "Turn on branch protection",
+        &json!({"category": "rulesets"}),
+    );
+    let (s, _a) = signed_in(&e);
+    let who = s.get("/whoami");
+    assert_eq!(who.body["signing"], false);
+    assert_eq!(
+        who.body["step_up"],
+        json!(["/accept", "/approve", "/apply"])
+    );
+    let r = s.post("/todo", json!({"id": id, "action": "done"}));
+    assert_eq!(r.status, 200, "{}", r.text);
+    let st = e.state();
+    let t = st
+        .list(Collection::Todos)
+        .iter()
+        .find(|t| t["id"] == id)
+        .unwrap();
+    assert!(
+        t.get("page_envelope").is_none(),
+        "no envelope while page.sign is off"
+    );
+    assert!(!e.keys().exists(), "no key is made while page.sign is off");
+    let d = doctor(&e);
+    assert!(
+        !d.to_string().contains("page records"),
+        "doctor is silent without envelopes or page.verify_since: {d}"
+    );
+}
+
+#[test]
+fn a_signing_page_signs_every_action_and_binds_the_answer_to_the_passkey() {
+    let e = Env::new();
+    e.ok("central", &["config", "set", "page.sign", "true"]);
+    let todo = add_todo(
+        &e,
+        "Turn on branch protection",
+        &json!({"category": "rulesets"}),
+    );
+    let dec = add_decision(&e, "Require reviews on main?");
+    let (s, mut a) = signed_in(&e);
+    let who = s.get("/whoami");
+    assert_eq!(who.body["signing"], true, "{}", who.text);
+    assert!(who.body["step_up"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("/answer")));
+
+    let r = s.post(
+        "/todo",
+        json!({"id": todo, "action": "note", "text": "on it"}),
+    );
+    assert_eq!(r.status, 200, "{}", r.text);
+    let r = s.post("/todo", json!({"id": todo, "action": "done"}));
+    assert_eq!(r.status, 200, "{}", r.text);
+
+    let card = s.card_id(&format!("decision:{dec}"));
+    let body = json!({"id": dec, "reply": "yes", "card": card});
+    let r = s.post("/answer", body.clone());
+    assert_eq!(r.status, 401, "a signed answer needs a step-up: {}", r.text);
+    assert_eq!(r.body["auth"], "step_up_required");
+    let r = s.post("/answer", s.step_up(&mut a, "/answer", &body));
+    assert_eq!(r.status, 200, "{}", r.text);
+
+    let st = e.state();
+    let d = st
+        .list(Collection::Decisions)
+        .iter()
+        .find(|d| d["id"] == dec)
+        .unwrap();
+    let env = &d["page_envelope"];
+    assert_eq!(
+        (env["kind"].as_str(), env["login"].as_str()),
+        (Some("answer"), Some(ME))
+    );
+    assert_eq!(env["action"], body);
+    assert!(
+        env["page"]["sig"].is_string() && env["assertion"]["signature"].is_string(),
+        "{env}"
+    );
+    assert_eq!(d["auth"], "passkey+stepup");
+    let t = st
+        .list(Collection::Todos)
+        .iter()
+        .find(|t| t["id"] == todo)
+        .unwrap();
+    assert_eq!(t["page_envelope"]["action"]["action"], "done");
+    assert_eq!(t["notes"][0]["page_envelope"]["action"]["action"], "note");
+
+    let (ok, report) = verify_page(&e, &[]);
+    assert!(ok, "{report}");
+    assert_eq!(report["verified"], 4, "{report}");
+    assert_eq!(
+        report["isolated"], false,
+        "same-user keys prove nothing yet"
+    );
+}
+
+#[test]
+fn verify_and_doctor_flag_a_forged_replayed_or_unsigned_page_record() {
+    let e = Env::new();
+    e.ok("central", &["config", "set", "page.sign", "true"]);
+    let one = add_todo(
+        &e,
+        "Turn on branch protection",
+        &json!({"category": "rulesets"}),
+    );
+    let two = add_todo(&e, "Add the NPM publish token secret", &json!({}));
+    let (s, _a) = signed_in(&e);
+    for id in [one, two] {
+        let r = s.post("/todo", json!({"id": id, "action": "done"}));
+        assert_eq!(r.status, 200, "{}", r.text);
+    }
+    assert!(verify_page(&e, &[]).0);
+
+    e.edit(|st| {
+        let ts = st.list_mut(Collection::Todos);
+        let i = ts.iter().position(|t| t["id"] == one).unwrap();
+        let env = ts[i]["page_envelope"].clone();
+        let mut forged = env.clone();
+        forged["action"]["action"] = json!("skip");
+        ts[i]["page_envelope"] = forged;
+        let j = ts.iter().position(|t| t["id"] == two).unwrap();
+        let mut copied = env;
+        copied["action"]["id"] = json!(two);
+        ts[j]["page_envelope"] = copied;
+        let k = st.next_id();
+        st.list_mut(Collection::Todos)
+            .push(json!({"id": k, "title": "x",
+            "since": "2026-12-10T00:00:00+00:00", "done_at": "2026-12-11T00:00:00+00:00",
+            "done_via": "page", "done_by": ME, "done_auth": "passkey"}));
+    });
+    let (ok, report) = verify_page(&e, &[]);
+    assert!(!ok, "{report}");
+    let forged = problem_of(&report, &format!("todo:{one} done")).unwrap();
+    assert!(forged.contains("doesn't verify"), "{forged}");
+    let moved = problem_of(&report, &format!("todo:{two} done")).unwrap();
+    assert!(moved.contains("doesn't verify"), "{moved}");
+    assert_eq!(report["unsigned_before_since"], 1, "{report}");
+
+    let (_, report) = verify_page(&e, &["--since", "2026-12-01T00:00:00Z"]);
+    assert_eq!(report["unsigned_before_since"], 0, "{report}");
+    let unsigned = report["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| {
+            r["problem"]
+                .as_str()
+                .is_some_and(|p| p.starts_with("unsigned"))
+        })
+        .count();
+    assert_eq!(
+        unsigned, 1,
+        "the unsigned record counts from --since: {report}"
+    );
+
+    let d = doctor(&e);
+    assert!(
+        d["notes"]
+            .to_string()
+            .contains("page records in t don't verify"),
+        "warn mode notes it: {d}"
+    );
+    assert!(
+        !d["failed"].to_string().contains("page records in t verify"),
+        "{d}"
+    );
+    e.ok("central", &["config", "set", "page.verify", "fail"]);
+    let d = doctor(&e);
+    assert!(
+        d["failed"].to_string().contains("page records in t verify"),
+        "fail mode fails: {d}"
+    );
+}
+
+#[test]
+fn a_copied_envelope_on_another_subject_is_a_replay() {
+    let e = Env::new();
+    e.ok("central", &["config", "set", "page.sign", "true"]);
+    let one = add_todo(
+        &e,
+        "Turn on branch protection",
+        &json!({"category": "rulesets"}),
+    );
+    let two = add_todo(&e, "Add the NPM publish token secret", &json!({}));
+    let (s, _a) = signed_in(&e);
+    let r = s.post(
+        "/todo",
+        json!({"id": one, "action": "note", "text": "same"}),
+    );
+    assert_eq!(r.status, 200, "{}", r.text);
+    e.edit(|st| {
+        let ts = st.list_mut(Collection::Todos);
+        let i = ts.iter().position(|t| t["id"] == one).unwrap();
+        let note = ts[i]["notes"][0].clone();
+        let j = ts.iter().position(|t| t["id"] == two).unwrap();
+        ts[j]["notes"] = json!([note]);
+    });
+    let (ok, report) = verify_page(&e, &[]);
+    assert!(!ok, "{report}");
+    let p = problem_of(&report, &format!("todo:{two} note 1")).unwrap();
+    assert!(
+        p.contains("another action") || p.contains("same envelope"),
+        "{p}"
+    );
+}
+
+struct Broker {
+    child: Child,
+    socket: PathBuf,
+}
+
+impl Drop for Broker {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn my_uid(e: &Env) -> u32 {
+    use std::os::unix::fs::MetadataExt as _;
+    fs::metadata(&e.dir).unwrap().uid()
+}
+
+fn broker(e: &Env, uid: u32) -> Broker {
+    let socket = e.dir.join("run/page.sock");
+    let mut child = e
+        .cmd("central")
+        .args(["page", "broker", "--socket"])
+        .arg(&socket)
+        .args(["--allow-uid", &uid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let v: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
+    assert_eq!(v["allow_uid"], uid, "broker didn't start: {line}");
+    Broker { child, socket }
+}
+
+fn ask_broker(b: &Broker, req: &Value) -> Value {
+    use std::os::unix::net::UnixStream;
+    let mut s = UnixStream::connect(&b.socket).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+    s.write_all(format!("{req}\n").as_bytes()).unwrap();
+    let mut line = String::new();
+    BufReader::new(s).read_line(&mut line).unwrap();
+    serde_json::from_str(&line).unwrap_or(Value::Null)
+}
+
+#[test]
+fn a_page_on_the_broker_never_opens_the_store_and_its_actions_verify() {
+    let e = Env::new();
+    let todo = add_todo(
+        &e,
+        "Turn on branch protection",
+        &json!({"category": "rulesets"}),
+    );
+    let dec = add_decision(&e, "Require reviews on main?");
+    let b = broker(&e, my_uid(&e));
+    let nowhere = e.dir.join("no-store-here");
+    let s = e.serve_with(
+        &["--broker", b.socket.to_str().unwrap()],
+        &[("PODIO_STATE_ROOT", &nowhere)],
+    );
+    let (s, mut a) = signed_in_on(&e, s);
+    assert!(!nowhere.exists(), "the page made no store");
+    assert_eq!(s.get("/whoami").body["signing"], true);
+
+    let r = s.post("/todo", json!({"id": todo, "action": "done"}));
+    assert_eq!(r.status, 200, "{}", r.text);
+    let card = s.card_id(&format!("decision:{dec}"));
+    let body = json!({"id": dec, "reply": "no", "card": card});
+    let r = s.post("/answer", s.step_up(&mut a, "/answer", &body));
+    assert_eq!(r.status, 200, "{}", r.text);
+
+    let st = e.state();
+    let d = st
+        .list(Collection::Decisions)
+        .iter()
+        .find(|d| d["id"] == dec)
+        .unwrap();
+    assert_eq!(
+        (d["answer"].as_str(), d["via"].as_str()),
+        (Some("no"), Some("page"))
+    );
+    let t = st
+        .list(Collection::Todos)
+        .iter()
+        .find(|t| t["id"] == todo)
+        .unwrap();
+    let env = t["page_envelope"].clone();
+    assert_eq!(env["action"]["action"], "done");
+    let acts = e.store().events(Some("page.act"), 0).unwrap();
+    assert!(
+        acts.iter()
+            .any(|ev| ev.key.as_deref() == env["nonce"].as_str()),
+        "the nonce is spent"
+    );
+    let added = e.store().events(Some("page.passkey_added"), 0).unwrap();
+    assert!(
+        added[0].payload["page_envelope"]["page"]["sig"].is_string(),
+        "the enrollment is signed"
+    );
+    let (ok, report) = verify_page(&e, &[]);
+    assert!(ok, "{report}");
+
+    let again = ask_broker(&b, &json!({"verb": "act", "envelope": env}));
+    assert_eq!(again["status"], 409, "a replay is refused: {again}");
+    let mut forged = env.clone();
+    forged["action"]["action"] = json!("skip");
+    forged["nonce"] = json!("fresh-nonce");
+    let r = ask_broker(&b, &json!({"verb": "act", "envelope": forged}));
+    assert_eq!(r["status"], 403, "{r}");
+    assert!(
+        r["out"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("doesn't verify"),
+        "{r}"
+    );
+    let mut unsigned = env;
+    unsigned.as_object_mut().unwrap().remove("page");
+    let r = ask_broker(&b, &json!({"verb": "act", "envelope": unsigned}));
+    assert_eq!(r["status"], 403, "{r}");
+}
+
+#[test]
+fn the_broker_refuses_a_caller_that_is_not_the_page_user() {
+    let e = Env::new();
+    let b = broker(&e, my_uid(&e) + 1);
+    for req in [
+        json!({"verb": "cards"}),
+        json!({"verb": "act", "envelope": {}}),
+    ] {
+        let r = ask_broker(&b, &req);
+        assert_eq!(r["ok"], false, "{r}");
+        assert_eq!(r["status"], 403, "{r}");
+        assert!(
+            r["error"].as_str().unwrap().contains("not the page's user"),
+            "{r}"
+        );
+    }
+    use std::os::unix::fs::PermissionsExt as _;
+    let mode = fs::metadata(&b.socket).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o660, "the socket is owner and group only");
 }

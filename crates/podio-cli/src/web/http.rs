@@ -14,7 +14,7 @@ use axum::Router;
 use serde_json::{json, Value};
 
 use super::auth::{self, Site};
-use super::{actions, render, App};
+use super::{envelope, render, App};
 use crate::records::clock;
 
 const BODY_LIMIT: usize = 16 * 1024;
@@ -210,16 +210,6 @@ fn login_of(h: &HeaderMap) -> Option<String> {
         .map(str::to_string)
 }
 
-fn answerers(app: &App) -> Vec<String> {
-    app.ctx
-        .open_read_only()
-        .ok()
-        .and_then(|s| s.read().ok())
-        .and_then(|st| st.meta.get("answerers").cloned())
-        .and_then(|a| serde_json::from_value(a).ok())
-        .unwrap_or_default()
-}
-
 async fn whoami(State(app): State<Arc<App>>, h: HeaderMap) -> Response {
     if !readable(&app, &h) {
         return refuse(403, "not this page's address");
@@ -232,7 +222,10 @@ async fn whoami(State(app): State<Arc<App>>, h: HeaderMap) -> Response {
             .auth
             .files
             .session_of(token.as_deref(), login.as_deref(), now);
-        let can = login.as_ref().is_some_and(|l| answerers(&app).contains(l));
+        let settings = app.settings();
+        let can = login
+            .as_ref()
+            .is_some_and(|l| settings.answerers.contains(l));
         let mine: Vec<Value> = app
             .auth
             .files
@@ -251,6 +244,8 @@ async fn whoami(State(app): State<Arc<App>>, h: HeaderMap) -> Response {
             "passkeys": mine,
             "first_enrollment": first,
             "enroll_code_pending": code_pending,
+            "signing": settings.sign,
+            "step_up": auth::step_up_paths(settings.sign),
         })
     })
     .await;
@@ -324,14 +319,22 @@ fn handle(app: &App, method: &Method, path: &str, h: &HeaderMap, body: &[u8]) ->
     let Some(login) = login_of(h) else {
         return refuse(403, "sign-in works only through the page's tailnet address");
     };
-    if !answerers(app).contains(&login) {
+    let settings = app.settings();
+    if !settings.answerers.contains(&login) {
         return refuse(403, "this account may not act from the page");
     }
     let session = app
         .auth
         .files
         .session_of(token.as_deref(), Some(&login), now);
-    if let Some(r) = auth_route(app, path, &site, &login, session.is_some(), &body, h, now) {
+    let req = AuthReq {
+        path,
+        site: &site,
+        login: &login,
+        has_session: session.is_some(),
+        session_ttl: settings.session_ttl,
+    };
+    if let Some(r) = auth_route(app, &req, &body, h, now) {
         return r;
     }
     let Some(token) = token.filter(|_| session.is_some()) else {
@@ -347,6 +350,16 @@ fn handle(app: &App, method: &Method, path: &str, h: &HeaderMap, body: &[u8]) ->
     if path == "/auth/stepup/options" {
         let target = body.get("path").and_then(Value::as_str).unwrap_or_default();
         let action = body.get("body").cloned().unwrap_or(Value::Null);
+        let env = match (settings.sign, envelope::kind_of(target)) {
+            (false, _) => None,
+            (true, Some(kind)) => match envelope::new(&app.scope, kind, &login, now, &action) {
+                Ok(env) => Some(env),
+                Err(e) => return refuse(400, &e),
+            },
+            (true, None) => {
+                return auth_failed(&auth::AuthError("this action takes no step-up".into()))
+            }
+        };
         return match app.auth.step_up_options(
             &site,
             &login,
@@ -355,13 +368,17 @@ fn handle(app: &App, method: &Method, path: &str, h: &HeaderMap, body: &[u8]) ->
                 path: target,
                 body: &action,
             },
+            env,
         ) {
             Ok((attempt, opts)) => reply(200, &json!({"attempt": attempt, "options": opts})),
             Err(e) => auth_failed(&e),
         };
     }
+    let Some(kind) = envelope::kind_of(path) else {
+        return refuse(404, "not found");
+    };
     let mut body = body;
-    let stepped = if auth::needs_step_up(path) {
+    let stepped = if auth::needs_step_up(path, settings.sign) {
         let sent = body
             .as_object_mut()
             .and_then(|o| o.remove("stepup"))
@@ -390,18 +407,54 @@ fn handle(app: &App, method: &Method, path: &str, h: &HeaderMap, body: &[u8]) ->
     } else {
         None
     };
-    let (status, out) = match (path, &stepped) {
-        ("/answer", _) => actions::answer(app, &login, &body),
-        ("/todo", _) => actions::todo(app, &login, &body),
-        ("/accept", Some(su)) => actions::accept(app, &login, &body, su),
-        ("/approve", Some(su)) => actions::approve(app, &login, &body, su),
-        _ => (404, json!({"error": "not found"})),
+    let env = if settings.sign {
+        match sign(app, kind, &login, &body, stepped.as_ref(), now) {
+            Ok(env) => Some(env),
+            Err(r) => return r,
+        }
+    } else {
+        None
     };
+    let (status, out) = app.act(kind, &login, &body, stepped.as_ref(), env.as_ref());
     eprintln!("podio serve: {path} by {login}: {status}");
     if matches!(status, 200 | 202 | 409) {
         app.rebuild(path == "/approve");
     }
     reply(status, &out)
+}
+
+/// The action's envelope, signed by the page: the one the step-up's assertion is over, else new.
+fn sign(
+    app: &App,
+    kind: &str,
+    login: &str,
+    body: &Value,
+    stepped: Option<&auth::StepUp>,
+    now: i64,
+) -> Result<Value, Response> {
+    let env = match stepped {
+        Some(su) => su.envelope.clone().ok_or_else(|| {
+            reply(
+                401,
+                &json!({"error": "the page now signs its actions: confirm again", "auth": "step_up_required"}),
+            )
+        })?,
+        None => envelope::new(&app.scope, kind, login, now, body).map_err(|e| refuse(400, &e))?,
+    };
+    let mut env = env;
+    let signed = app
+        .auth
+        .files
+        .page_key()
+        .map_err(|e| e.0)
+        .and_then(|k| k.sign(&mut env));
+    match signed {
+        Ok(()) => Ok(env),
+        Err(e) => {
+            eprintln!("podio serve: can't sign {kind}: {e}");
+            Err(refuse(500, "the page can't sign this action"))
+        }
+    }
 }
 
 fn cookie_reply(body: &Value, cookie: &str) -> Response {
@@ -416,20 +469,29 @@ fn auth_failed(e: &auth::AuthError) -> Response {
     reply(403, &json!({"error": e.0, "auth": "failed"}))
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the route's request parts, each checked by the caller"
-)]
+/// The parts of a sign-in request the caller has already checked.
+struct AuthReq<'a> {
+    path: &'a str,
+    site: &'a Site,
+    login: &'a str,
+    has_session: bool,
+    session_ttl: i64,
+}
+
 fn auth_route(
     app: &App,
-    path: &str,
-    site: &Site,
-    login: &str,
-    has_session: bool,
+    req: &AuthReq<'_>,
     body: &Value,
     h: &HeaderMap,
     now: i64,
 ) -> Option<Response> {
+    let &AuthReq {
+        path,
+        site,
+        login,
+        has_session,
+        session_ttl: ttl,
+    } = req;
     let a = &app.auth;
     Some(match path {
         "/auth/register/options" => match a.register_options(site, login, has_session, now) {
@@ -443,7 +505,8 @@ fn auth_route(
             let ua = hdr(h, "user-agent").unwrap_or_default();
             match a.register(&b, site, login, has_session, ua, now) {
                 Ok(reg) => {
-                    super::announce_passkey(&app.ctx, &reg.cred, Some(login), "page.passkey_added");
+                    a.files.refresh_public();
+                    app.announce_passkey(&reg.cred, login, "page.passkey_added");
                     reply(
                         200,
                         &json!({"registered": auth::short(&reg.cred.id), "label": reg.cred.label, "first": reg.first}),
@@ -460,14 +523,6 @@ fn auth_route(
             let Ok(b) = serde_json::from_value::<auth::LoginBody>(body.clone()) else {
                 return Some(refuse(400, "expected {attempt, credential}"));
             };
-            let ttl = app
-                .ctx
-                .open_read_only()
-                .ok()
-                .and_then(|s| s.read().ok())
-                .map_or(12 * 3600, |st| {
-                    super::secs(&st, "page.session_ttl", 12 * 3600)
-                });
             match a.login(&b, site, login, now, ttl) {
                 Ok((token, expires)) => cookie_reply(
                     &json!({"session": true, "session_expires": clock::iso(expires), "csrf": auth::csrf_for(&token)}),
@@ -500,7 +555,8 @@ fn auth_route(
             }
             match a.files.remove(id, true) {
                 Ok(gone) => {
-                    super::announce_passkey(&app.ctx, &gone, Some(login), "page.passkey_removed");
+                    a.files.refresh_public();
+                    app.announce_passkey(&gone, login, "page.passkey_removed");
                     reply(200, &json!({"removed": auth::short(&gone.id)}))
                 }
                 Err(e) => auth_failed(&e),

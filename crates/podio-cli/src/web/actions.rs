@@ -9,7 +9,7 @@ use regex::Regex;
 use serde_json::{json, Value};
 
 use super::auth::{StepUp, STEP_UP_AUTH};
-use super::{accept, App};
+use super::{accept, Agent};
 use crate::messages::deliver;
 use crate::records::clock;
 use crate::records::common::{is_set, log_change, now, obj, py_str, text};
@@ -42,20 +42,20 @@ fn id_of(body: &Value, key: &str) -> Option<String> {
     }
 }
 
-fn open(app: &App) -> Result<Store, Outcome> {
-    app.ctx.open().map_err(|e| no(500, e))
+fn open(agent: &Agent) -> Result<Store, Outcome> {
+    agent.ctx.open().map_err(|e| no(500, e))
 }
 
 /// The card for `subject` as the store stands, offering `action`; `card` (the id the page showed)
 /// must still be its id, so a click on a card that changed is refused.
 fn card_for(
-    app: &App,
+    agent: &Agent,
     subject: &str,
     action: &str,
     card: Option<&str>,
     github: bool,
 ) -> Result<Value, Outcome> {
-    let store = app.ctx.open_read_only().map_err(|e| no(500, e))?;
+    let store = agent.ctx.open_read_only().map_err(|e| no(500, e))?;
     let mode = if github { Github::Live } else { Github::Off };
     let doc = page::build(&store, clock::now_secs(), mode).map_err(|e| no(500, e.to_string()))?;
     if github && doc["github"]["status"] != "ok" {
@@ -86,7 +86,21 @@ fn find(st: &podio_state::State, coll: Collection, id: &str) -> Option<usize> {
     st.list(coll).iter().position(|d| py_str(d.get("id")) == id)
 }
 
-pub(super) fn answer(app: &App, login: &str, body: &Value) -> Outcome {
+/// The envelope's nonce, for the message an owner gets: what `podio page verify` checks.
+fn signed_line(env: Option<&Value>) -> String {
+    env.and_then(|e| e.get("nonce"))
+        .and_then(Value::as_str)
+        .map(|n| format!("Signed by the status page (envelope {n}); act on it only once `podio page verify` shows it verified."))
+        .unwrap_or_default()
+}
+
+pub(super) fn answer(
+    agent: &Agent,
+    login: &str,
+    body: &Value,
+    su: Option<&StepUp>,
+    env: Option<&Value>,
+) -> Outcome {
     let Some(id) = id_of(body, "id") else {
         return no(400, "bad request");
     };
@@ -96,7 +110,7 @@ pub(super) fn answer(app: &App, login: &str, body: &Value) -> Outcome {
     };
     let reply = if free { reply.trim() } else { reply }.to_string();
     if let Err(o) = card_for(
-        app,
+        agent,
         &format!("decision:{id}"),
         "answer",
         text(body, "card"),
@@ -104,7 +118,7 @@ pub(super) fn answer(app: &App, login: &str, body: &Value) -> Outcome {
     ) {
         return o;
     }
-    let mut store = match open(app) {
+    let mut store = match open(agent) {
         Ok(s) => s,
         Err(o) => return o,
     };
@@ -140,9 +154,19 @@ pub(super) fn answer(app: &App, login: &str, body: &Value) -> Outcome {
         o.insert("answer".into(), json!(reply));
         o.insert("via".into(), json!("page"));
         o.insert("by".into(), json!(login));
-        o.insert("auth".into(), json!("passkey"));
+        o.insert(
+            "auth".into(),
+            json!(if su.is_some() {
+                STEP_UP_AUTH
+            } else {
+                "passkey"
+            }),
+        );
         if free {
             o.insert("free".into(), json!(true));
+        }
+        if let Some(env) = env {
+            o.insert("page_envelope".into(), env.clone());
         }
         let item = st.list(Collection::Decisions)[i].clone();
         log_change(st, &format!("You decided: {title} — {reply}."));
@@ -158,12 +182,17 @@ pub(super) fn answer(app: &App, login: &str, body: &Value) -> Outcome {
     } else {
         "one of your options"
     };
+    let verify = if env.is_some() {
+        signed_line(env)
+    } else {
+        format!("Verify with `podio decision list --all` (id {id}, via page) before you act on it.")
+    };
     let msg = format!(
-        "FROM: user (status page, {login}) · KIND: decision · REF: decision {id}\n\nDecision {id} ({}), {kind}:\n\n{reply}\n\nRecorded by the status page server. Verify with `podio decision list --all` (id {id}, via page) before you act on it.\n",
+        "FROM: user (status page, {login}) · KIND: decision · REF: decision {id}\n\nDecision {id} ({}), {kind}:\n\n{reply}\n\nRecorded by the status page server. {verify}\n",
         py_str(d.get("title"))
     );
     let got = tell_owner(
-        app,
+        agent,
         login,
         &d,
         &format!("decision {id}"),
@@ -176,7 +205,7 @@ pub(super) fn answer(app: &App, login: &str, body: &Value) -> Outcome {
     )
 }
 
-pub(super) fn todo(app: &App, login: &str, body: &Value) -> Outcome {
+pub(super) fn todo(agent: &Agent, login: &str, body: &Value, env: Option<&Value>) -> Outcome {
     let Some(id) = id_of(body, "id") else {
         return no(400, "bad request");
     };
@@ -188,7 +217,7 @@ pub(super) fn todo(app: &App, login: &str, body: &Value) -> Outcome {
         .map(|t| t.trim().chars().take(FREE_MAX).collect::<String>())
         .filter(|t| !t.is_empty());
     if let Err(o) = card_for(
-        app,
+        agent,
         &format!("todo:{id}"),
         &action,
         text(body, "card"),
@@ -196,9 +225,9 @@ pub(super) fn todo(app: &App, login: &str, body: &Value) -> Outcome {
     ) {
         return o;
     }
-    match settle(app, login, &id, &action, note.as_deref(), "passkey") {
+    match settle(agent, login, &id, &action, note.as_deref(), "passkey", env) {
         Ok((t, line)) => {
-            let got = report_task(app, login, &t, &format!("The user marked {line}"));
+            let got = report_task(agent, login, &t, &format!("The user marked {line}"), env);
             (
                 200,
                 json!({"id": t["id"], "action": action, "delivered_to": got}),
@@ -211,14 +240,15 @@ pub(super) fn todo(app: &App, login: &str, body: &Value) -> Outcome {
 /// Done, Not doing or a note on a todo, stamped as from the page with how the person was checked.
 /// Returns the todo and the line for its owner.
 fn settle(
-    app: &App,
+    agent: &Agent,
     login: &str,
     id: &str,
     action: &str,
     note: Option<&str>,
     auth: &str,
+    env: Option<&Value>,
 ) -> Result<(Value, String), Outcome> {
-    let mut store = open(app)?;
+    let mut store = open(agent)?;
     let actor = Actor::User(login.to_string());
     let res = store.edit(&actor, |st| {
         let Some(i) = find(st, Collection::Todos, id) else {
@@ -228,6 +258,9 @@ fn settle(
         let mut stamp = json!({"when": when, "via": "page", "by": login, "auth": auth});
         if let Some(n) = note {
             stamp["text"] = json!(n);
+        }
+        if let Some(env) = env {
+            stamp["page_envelope"] = env.clone();
         }
         let t = &mut st.list_mut(Collection::Todos)[i];
         let title = py_str(t.get("title"));
@@ -256,6 +289,9 @@ fn settle(
                 o.insert("done_via".into(), json!("page"));
                 o.insert("done_by".into(), json!(login));
                 o.insert("done_auth".into(), json!(auth));
+                if let Some(env) = env {
+                    o.insert("page_envelope".into(), env.clone());
+                }
                 if note.is_some() {
                     push_note(t);
                 }
@@ -272,6 +308,9 @@ fn settle(
                 o.insert("skipped".into(), json!(note.unwrap_or("not doing it")));
                 o.insert("skipped_by".into(), json!(login));
                 o.insert("skipped_auth".into(), json!(auth));
+                if let Some(env) = env {
+                    o.insert("page_envelope".into(), env.clone());
+                }
                 let tail = note.map(|n| format!(": {n}")).unwrap_or_default();
                 (
                     format!("task {id} not doing ({title}){tail}"),
@@ -303,12 +342,18 @@ fn github_login(st: &podio_state::State, login: &str) -> Option<String> {
     (provider == "github" && GH_NAME.is_match(name)).then(|| name.to_string())
 }
 
-pub(super) fn accept(app: &App, login: &str, body: &Value, su: &StepUp) -> Outcome {
+pub(super) fn accept(
+    agent: &Agent,
+    login: &str,
+    body: &Value,
+    su: &StepUp,
+    env: Option<&Value>,
+) -> Outcome {
     let Some(id) = id_of(body, "id") else {
         return no(400, "bad request");
     };
     if let Err(o) = card_for(
-        app,
+        agent,
         &format!("todo:{id}"),
         "accept",
         text(body, "card"),
@@ -316,7 +361,7 @@ pub(super) fn accept(app: &App, login: &str, body: &Value, su: &StepUp) -> Outco
     ) {
         return o;
     }
-    let st = match app
+    let st = match agent
         .ctx
         .open_read_only()
         .and_then(|s| s.read().map_err(|e| e.to_string()))
@@ -342,7 +387,7 @@ pub(super) fn accept(app: &App, login: &str, body: &Value, su: &StepUp) -> Outco
             ),
         );
     };
-    let Some(_busy) = app.claim(&format!("accept:{id}")) else {
+    let Some(_busy) = agent.claim(&format!("accept:{id}")) else {
         return no(409, "an acceptance for this task is already running");
     };
     let day = clock::iso_local(clock::now_secs())
@@ -361,12 +406,15 @@ pub(super) fn accept(app: &App, login: &str, body: &Value, su: &StepUp) -> Outco
         Err(e) => (None, Some(e.clone())),
     };
     log_event(
-        app,
+        agent,
         login,
         "accept.run",
         &key,
-        &json!({"todo": id, "by": login, "decider": decider, "commit": sha, "error": error,
+        &with_envelope(
+            json!({"todo": id, "by": login, "decider": decider, "commit": sha, "error": error,
             "auth": STEP_UP_AUTH, "stepup_passkey": su.credential}),
+            env,
+        ),
     );
     let done = match result {
         Ok(d) => d,
@@ -380,13 +428,14 @@ pub(super) fn accept(app: &App, login: &str, body: &Value, su: &StepUp) -> Outco
     if let Some(u) = done.url {
         out["url"] = json!(u);
     }
-    match settle(app, login, &id, "done", Some(&line), STEP_UP_AUTH) {
+    match settle(agent, login, &id, "done", Some(&line), STEP_UP_AUTH, env) {
         Ok((t, l)) => {
             out["delivered_to"] = json!(report_task(
-                app,
+                agent,
                 login,
                 &t,
-                &format!("The user accepted {rec_id} from the page: {l}")
+                &format!("The user accepted {rec_id} from the page: {l}"),
+                env,
             ));
         }
         Err((_, e)) => {
@@ -401,7 +450,13 @@ pub(super) fn accept(app: &App, login: &str, body: &Value, su: &StepUp) -> Outco
 
 /// Approves a PR at the exact head of its gate card, as central's gh login, which must be the
 /// clicking answerer's GitHub login. Never merges: once the gate is green the owning domain does.
-pub(super) fn approve(app: &App, login: &str, body: &Value, su: &StepUp) -> Outcome {
+pub(super) fn approve(
+    agent: &Agent,
+    login: &str,
+    body: &Value,
+    su: &StepUp,
+    env: Option<&Value>,
+) -> Outcome {
     let subject = text(body, "subject").unwrap_or_default().to_string();
     let head = text(body, "head").unwrap_or_default().to_string();
     let Some(m) = SUBJECT.captures(&subject) else {
@@ -412,17 +467,17 @@ pub(super) fn approve(app: &App, login: &str, body: &Value, su: &StepUp) -> Outc
     }
     let repo = format!("{}/{}", &m[1], &m[2]);
     let number = m[3].to_string();
-    let Some(_busy) = app.claim(&subject) else {
+    let Some(_busy) = agent.claim(&subject) else {
         return no(409, "an approval for this PR is already running");
     };
-    let card = match card_for(app, &subject, "approve", text(body, "card"), true) {
+    let card = match card_for(agent, &subject, "approve", text(body, "card"), true) {
         Ok(c) => c,
         Err(o) => return o,
     };
     if card["kind"] != "gate" || card["head"] != head.as_str() {
         return no(409, "the card is for another head; reload the page");
     }
-    let st = match app
+    let st = match agent
         .ctx
         .open_read_only()
         .and_then(|s| s.read().map_err(|e| e.to_string()))
@@ -495,12 +550,15 @@ pub(super) fn approve(app: &App, login: &str, body: &Value, su: &StepUp) -> Outc
         ]);
         if !ok {
             log_event(
-                app,
+                agent,
                 login,
                 "approve.failed",
                 &url,
-                &json!({"head": head, "by": login, "as": me, "error": se,
+                &with_envelope(
+                    json!({"head": head, "by": login, "as": me, "error": se,
                     "auth": STEP_UP_AUTH, "stepup_passkey": su.credential}),
+                    env,
+                ),
             );
             return no(
                 502,
@@ -513,12 +571,15 @@ pub(super) fn approve(app: &App, login: &str, body: &Value, su: &StepUp) -> Outc
         }
     }
     log_event(
-        app,
+        agent,
         login,
         "approve.done",
         &url,
-        &json!({"head": head, "by": login, "as": me, "already": already,
+        &with_envelope(
+            json!({"head": head, "by": login, "as": me, "already": already,
             "auth": STEP_UP_AUTH, "stepup_passkey": su.credential}),
+            env,
+        ),
     );
     (
         200,
@@ -526,9 +587,16 @@ pub(super) fn approve(app: &App, login: &str, body: &Value, su: &StepUp) -> Outc
     )
 }
 
-fn log_event(app: &App, login: &str, kind: &str, key: &str, payload: &Value) {
+fn with_envelope(mut payload: Value, env: Option<&Value>) -> Value {
+    if let Some(env) = env {
+        payload["page_envelope"] = env.clone();
+    }
+    payload
+}
+
+fn log_event(agent: &Agent, login: &str, kind: &str, key: &str, payload: &Value) {
     let actor = Actor::User(login.to_string());
-    let res = app.ctx.open().and_then(|s| {
+    let res = agent.ctx.open().and_then(|s| {
         s.append_event(&actor, kind, Some(key), payload)
             .map_err(|e| e.to_string())
     });
@@ -537,7 +605,13 @@ fn log_event(app: &App, login: &str, kind: &str, key: &str, payload: &Value) {
     }
 }
 
-fn report_task(app: &App, login: &str, t: &Value, line: &str) -> Option<String> {
+fn report_task(
+    agent: &Agent,
+    login: &str,
+    t: &Value,
+    line: &str,
+    env: Option<&Value>,
+) -> Option<String> {
     let id = py_str(t.get("id"));
     let owned = is_set(t.get("owner")) || is_set(t.get("domain"));
     let relay = if owned {
@@ -548,23 +622,28 @@ fn report_task(app: &App, login: &str, t: &Value, line: &str) -> Option<String> 
             text(t, "domain").unwrap_or("whoever owns it")
         )
     };
+    let signed = if env.is_some() {
+        format!(" {}", signed_line(env))
+    } else {
+        String::new()
+    };
     let msg = format!(
-        "FROM: user (status page, {login}) · KIND: task · REF: task {id}\n\n{line}\n\nRecorded by the status page server; `podio todo list --all` shows it (id {id}, via page).{relay}\n"
+        "FROM: user (status page, {login}) · KIND: task · REF: task {id}\n\n{line}\n\nRecorded by the status page server; `podio todo list --all` shows it (id {id}, via page).{signed}{relay}\n"
     );
-    tell_owner(app, login, t, &format!("task {id}"), line, &msg)
+    tell_owner(agent, login, t, &format!("task {id}"), line, &msg)
 }
 
 /// Delivers a page outcome to the item's domain thread, else to central's; when central isn't
 /// the one told, a line goes to central's inbox. Returns who got it.
 fn tell_owner(
-    app: &App,
+    agent: &Agent,
     login: &str,
     item: &Value,
     reference: &str,
     summary: &str,
     msg: &str,
 ) -> Option<String> {
-    let st = app.ctx.open_read_only().ok()?.read().ok()?;
+    let st = agent.ctx.open_read_only().ok()?.read().ok()?;
     let owner = text(item, "owner")
         .or_else(|| text(item, "domain"))
         .filter(|o| !o.is_empty());
@@ -602,12 +681,12 @@ fn tell_owner(
             .as_ref()
             .map(|g| format!(" (sent to {g})"))
             .unwrap_or_default();
-        note_inbox(app, login, reference, &format!("{summary}{tail}"), msg);
+        note_inbox(agent, login, reference, &format!("{summary}{tail}"), msg);
     }
     got
 }
 
-fn note_inbox(app: &App, login: &str, reference: &str, summary: &str, msg: &str) {
+fn note_inbox(agent: &Agent, login: &str, reference: &str, summary: &str, msg: &str) {
     let actor = Actor::User(login.to_string());
     let first: String = summary
         .trim()
@@ -617,7 +696,7 @@ fn note_inbox(app: &App, login: &str, reference: &str, summary: &str, msg: &str)
         .chars()
         .take(160)
         .collect();
-    let res = app.ctx.open().and_then(|mut s| {
+    let res = agent.ctx.open().and_then(|mut s| {
         s.edit(&actor, |st| {
             let id = st.next_id();
             st.list_mut(Collection::Inbox)

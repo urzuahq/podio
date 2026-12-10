@@ -17,6 +17,25 @@
       "items": {"type": "object", "required": ["label", "url"], "properties": {"label": {"type": "string"}, "url": {"type": "string"}}}
     },
     "kind": {"enum": ["ask", "report", "request", "decision-needed", "fyi", "ack", "reply"]},
+    "pageEnvelope": {
+      "type": "object",
+      "required": ["v", "scope", "kind", "login", "at", "nonce", "action", "page"],
+      "properties": {
+        "v": {"const": 1},
+        "scope": {"type": "string"},
+        "kind": {"enum": ["answer", "todo", "accept", "approve", "passkey"]},
+        "login": {"type": "string"},
+        "at": {"$ref": "#/$defs/time"},
+        "nonce": {"type": "string"},
+        "action": {"type": "object"},
+        "page": {"type": "object", "required": ["key", "sig"], "properties": {"key": {"type": "string", "pattern": "^ed25519:"}, "sig": {"type": "string"}}},
+        "assertion": {
+          "type": "object",
+          "required": ["credential", "authenticator_data", "client_data_json", "signature"],
+          "properties": {"credential": {"type": "string"}, "authenticator_data": {"type": "string"}, "client_data_json": {"type": "string"}, "signature": {"type": "string"}}
+        }
+      }
+    },
     "gateEntry": {
       "type": "object",
       "required": ["state"],
@@ -209,6 +228,7 @@
         "by": {"type": "string"},
         "auth": {"type": "string"},
         "free": {"type": "boolean"},
+        "page_envelope": {"$ref": "#/$defs/pageEnvelope"},
         "closed_at": {"$ref": "#/$defs/time"},
         "closed": {"type": "string"},
         "policy": {
@@ -241,7 +261,7 @@
           "items": {
             "type": "object",
             "required": ["when"],
-            "properties": {"when": {"$ref": "#/$defs/time"}, "via": {"type": "string"}, "by": {"type": "string"}, "text": {"type": "string"}, "auth": {"type": "string"}}
+            "properties": {"when": {"$ref": "#/$defs/time"}, "via": {"type": "string"}, "by": {"type": "string"}, "text": {"type": "string"}, "auth": {"type": "string"}, "page_envelope": {"$ref": "#/$defs/pageEnvelope"}}
           }
         },
         "edited": {"$ref": "#/$defs/time"},
@@ -254,6 +274,7 @@
         "skipped": {"type": "string"},
         "skipped_by": {"type": "string"},
         "skipped_auth": {"type": "string"},
+        "page_envelope": {"$ref": "#/$defs/pageEnvelope"},
         "merge": {
           "type": "object",
           "required": ["url", "head"],
