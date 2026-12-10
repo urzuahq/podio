@@ -1,0 +1,329 @@
+#![expect(
+    clippy::unwrap_used,
+    reason = "unwrap in test helpers is the assertion; clippy only exempts #[test] fns"
+)]
+#![cfg(unix)]
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde_json::Value;
+
+const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
+
+const FAKE_GH: &str = r#"#!/bin/sh
+d="$FAKE_GH_DIR"
+echo "$*" >> "$d/calls"
+case "$1 $2" in
+  "api user") echo octo; exit 0;;
+  "api repos/acme/web/contents/.podio/config.yml") cat "$d/config.json"; exit 0;;
+  "api --paginate") cat "$d/reviews" 2>/dev/null; exit 0;;
+  "pr view") n=${3##*/}; cat "$d/pr$n.json"; exit 0;;
+esac
+echo "gh: Not Found (HTTP 404)" >&2
+exit 1
+"#;
+
+struct Env {
+    dir: PathBuf,
+}
+
+impl Env {
+    fn new() -> Self {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "podio-ready-test-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        for sub in ["bin", "gh", "home", "state"] {
+            fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        let gh = dir.join("bin/gh");
+        fs::write(&gh, FAKE_GH).unwrap();
+        fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+        let config = base64_config("page:\n  merge: true\n");
+        fs::write(dir.join("gh/config.json"), config).unwrap();
+        Env { dir }
+    }
+
+    fn pr(&self, n: u32, doc: &str) {
+        fs::write(self.dir.join(format!("gh/pr{n}.json")), doc).unwrap();
+    }
+
+    fn run(&self, actor: &str, args: &[&str]) -> Output {
+        let path = format!(
+            "{}:{}",
+            self.dir.join("bin").display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        Command::new(env!("CARGO_BIN_EXE_podio"))
+            .args(args)
+            .env_clear()
+            .env("PATH", path)
+            .env("HOME", self.dir.join("home"))
+            .env("FAKE_GH_DIR", self.dir.join("gh"))
+            .env("PODIO_STATE_ROOT", self.dir.join("state"))
+            .env("PODIO_SCOPE", "t")
+            .env("PODIO_ACTOR", actor)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    }
+
+    fn ok(&self, actor: &str, args: &[&str]) -> Value {
+        let o = self.run(actor, args);
+        assert!(
+            o.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        serde_json::from_slice(&o.stdout).unwrap()
+    }
+
+    fn calls(&self) -> String {
+        fs::read_to_string(self.dir.join("gh/calls")).unwrap_or_default()
+    }
+
+    fn fails(&self, actor: &str, args: &[&str]) -> String {
+        let o = self.run(actor, args);
+        assert_eq!(o.status.code(), Some(1), "{args:?} should fail with 1");
+        String::from_utf8_lossy(&o.stderr).into_owned()
+    }
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn base64_config(text: &str) -> String {
+    use base64::Engine;
+    let c = base64::engine::general_purpose::STANDARD.encode(text);
+    format!("{{\"content\": \"{c}\"}}")
+}
+
+fn pr_doc(n: u32, checks: &str, extra: &str) -> String {
+    format!(
+        r#"{{"url": "https://github.com/acme/web/pull/{n}", "state": "OPEN", "headRefOid": "{HEAD}", "title": "T{n}", "isDraft": false, "mergeable": "MERGEABLE", "number": {n}, "statusCheckRollup": {checks}, "reviewDecision": "", "author": {{"login": "bot"}}, "latestReviews": []{extra}}}"#
+    )
+}
+
+fn url(n: u32) -> String {
+    format!("https://github.com/acme/web/pull/{n}@0123456")
+}
+
+#[test]
+fn a_green_pr_gets_a_merge_card_pinned_to_its_full_head() {
+    let e = Env::new();
+    e.pr(1, &pr_doc(1, "[]", ""));
+    let out = e.ok("domain/search", &["ready", &url(1), "--why", "small"]);
+    assert_eq!(out["todo"], 1);
+    assert_eq!(out["merge"]["head"], HEAD);
+    assert!(out.get("note").is_none());
+    let todos = e.ok("central", &["todo", "list"]);
+    assert_eq!(todos[0]["title"], "Merge web#1: T1");
+    assert_eq!(todos[0]["owner"], "search");
+    assert_eq!(todos[0]["size"], "1 tap");
+}
+
+#[test]
+fn pending_checks_arm_merge_when_green_and_a_newer_run_supersedes_a_red_one() {
+    let e = Env::new();
+    let checks = r#"[{"name": "ci", "workflowName": "w", "conclusion": "FAILURE", "startedAt": "2026-12-01T00:00:00Z"},
+                     {"name": "ci", "workflowName": "w", "status": "QUEUED", "startedAt": "0001-01-01T00:00:00Z"}]"#;
+    e.pr(2, &pr_doc(2, checks, ""));
+    let out = e.ok("central", &["ready", &url(2)]);
+    assert_eq!(out["merge"]["when_green"], true);
+    assert_eq!(out["merge"]["pending"], serde_json::json!(["ci"]));
+    assert!(out["note"]
+        .as_str()
+        .unwrap()
+        .starts_with("checks running: ci"));
+}
+
+#[test]
+fn red_checks_refuse_with_no_approval_path() {
+    let e = Env::new();
+    let red = r#"[{"name": "ci", "conclusion": "FAILURE"}]"#;
+    e.pr(3, &pr_doc(3, red, ""));
+    assert!(e
+        .fails("central", &["ready", &url(3)])
+        .contains("podio: checks are red"));
+    assert!(!e.calls().contains("api user"), "{}", e.calls());
+}
+
+#[test]
+fn any_red_check_on_the_head_refuses_even_with_the_gate_green() {
+    let e = Env::new();
+    let gate_green = r#"[{"name": "lint", "conclusion": "FAILURE"}, {"name": "records", "conclusion": "SUCCESS"}]"#;
+    e.pr(3, &pr_doc(3, gate_green, ""));
+    assert!(e
+        .fails("central", &["ready", &url(3)])
+        .contains("checks are red"));
+    let gate_red = r#"[{"name": "lint", "conclusion": "SUCCESS"}, {"name": "records", "conclusion": "FAILURE"}]"#;
+    e.pr(4, &pr_doc(4, gate_red, ""));
+    assert!(e
+        .fails("central", &["ready", &url(4)])
+        .contains("checks are red"));
+}
+
+#[test]
+fn a_moved_head_a_draft_and_a_closed_pr_are_refused() {
+    let e = Env::new();
+    e.pr(5, &pr_doc(5, "[]", "").replace("\"OPEN\"", "\"CLOSED\""));
+    e.pr(
+        6,
+        &pr_doc(6, "[]", "").replace("\"isDraft\": false", "\"isDraft\": true"),
+    );
+    e.pr(7, &pr_doc(7, "[]", ""));
+    assert!(e
+        .fails("central", &["ready", &url(5)])
+        .contains("the PR is closed, not open"));
+    assert!(e
+        .fails("central", &["ready", &url(6)])
+        .contains("the PR is a draft"));
+    let moved = format!("https://github.com/acme/web/pull/7@{}", "f".repeat(7));
+    assert!(e
+        .fails("central", &["ready", &moved])
+        .contains("head moved: the PR is at 0123456, not fffffff"));
+    assert!(e
+        .fails("central", &["ready", "nonsense"])
+        .contains("ready needs <pr url>@<head sha>"));
+}
+
+#[test]
+fn ready_again_re_pins_the_open_card_and_notes_it() {
+    let e = Env::new();
+    e.pr(8, &pr_doc(8, "[]", ""));
+    let old = format!("https://github.com/acme/web/pull/8@{}", "a".repeat(40));
+    e.ok("central", &["todo", "add", "Old", "--merge", &old]);
+    let out = e.ok("central", &["ready", &url(8)]);
+    assert_eq!(out["todo"], 1);
+    let t = &e.ok("central", &["todo", "list"])[0];
+    assert_eq!(t["title"], "Old");
+    assert_eq!(t["notes"][0]["text"], "re-pinned from aaaaaaa to 0123456");
+    assert!(e
+        .run("central", &["ready", &url(8), "--approve-only"])
+        .status
+        .code()
+        .is_some_and(|c| c != 0));
+    assert!(e
+        .fails("domain/other", &["ready", &url(8)])
+        .contains("todo 1 belongs to central; ask central"));
+}
+
+#[test]
+fn a_repo_that_declares_gates_is_not_refused() {
+    let e = Env::new();
+    e.pr(9, &pr_doc(9, "[]", ""));
+    fs::write(
+        e.dir.join("gh/config.json"),
+        base64_config("page:\n  merge: true\ngates:\n  review: {}\n"),
+    )
+    .unwrap();
+    assert_eq!(e.ok("central", &["ready", &url(9)])["todo"], 1);
+}
+
+#[test]
+fn config_tightens_from_chat_and_proposes_a_loosening_on_the_page() {
+    let e = Env::new();
+    let out = e.ok("central", &["config"]);
+    assert_eq!(out["deploy"], "ask");
+    assert_eq!(out["central_pull"], "ask");
+    assert!(out.get("merge").is_none(), "{out}");
+    assert!(e
+        .fails("central", &["config", "release=domain"])
+        .contains("set who may answer there first"));
+    let out = e.ok("central", &["config", "answerers=a@x", "deploy=auto"]);
+    assert_eq!(out["deploy"], "ask");
+    assert_eq!(out["awaiting_page"][0]["deploy"], "auto");
+    let d = &e.ok("central", &["decision", "list"])[0];
+    assert_eq!(d["title"], "Relax the deploy policy to auto");
+    assert_eq!(d["replies"], serde_json::json!(["apply", "keep ask"]));
+    let set = e.ok("central", &["config", "set", "release", "domain"]);
+    assert_eq!(set["value"], "deploy");
+    assert_eq!(set["awaiting_page"]["release"], "domain");
+    assert!(e
+        .fails("central", &["config", "deploy=sometimes"])
+        .contains("deploy: expected one of ask, auto"));
+}
+
+#[test]
+fn the_legacy_form_and_set_are_one_surface() {
+    let e = Env::new();
+    let out = e.ok(
+        "central",
+        &[
+            "config",
+            "title=Acme",
+            "github_logins=a@x=octo",
+            "central_pull=hourly",
+            "page.stale_after=2h",
+        ],
+    );
+    assert_eq!(out["title"], "Acme");
+    assert_eq!(out["github_logins"], serde_json::json!({"a@x": "octo"}));
+    let got = e.ok("central", &["config", "get", "page.stale_after"]);
+    assert_eq!(
+        (&got["value"], &got["source"]),
+        (&serde_json::json!("2h"), &serde_json::json!("scope"))
+    );
+    assert_eq!(
+        e.ok("central", &["config", "get", "title"])["value"],
+        "Acme"
+    );
+    e.ok(
+        "central",
+        &["config", "set", "pr_owners", "acme/web=search"],
+    );
+    assert_eq!(
+        e.ok("central", &["config"])["pr_owners"],
+        serde_json::json!({"acme/web": "search"})
+    );
+    e.ok("central", &["config", "pr_owners="]);
+    assert_eq!(e.ok("central", &["config"])["pr_owners"], Value::Null);
+    for (field, says) in [
+        ("merge=auto", "repo's CI gate"),
+        ("guard=infra", "repo's CI gate"),
+        ("merge_owners=x", "is gone"),
+        ("nope=1", "unknown key nope"),
+        ("audit.sample=5", ".podio/config.yml"),
+        ("github_logins=bad", "<tailscale login>=<github login>"),
+        ("pr_owners=acme/web=Search", "<owner/repo>=<domain>"),
+    ] {
+        let err = e.fails("central", &["config", field]);
+        assert!(err.contains(says), "{field}: {err}");
+    }
+}
+
+#[test]
+fn policy_reports_and_confirm_needs_answerers() {
+    let e = Env::new();
+    let out = e.ok("central", &["policy"]);
+    assert_eq!(out["unconfirmed"], serde_json::json!([]));
+    assert!(e
+        .fails("central", &["policy", "--confirm"])
+        .contains("set who may answer on the status page first"));
+    e.ok("central", &["config", "answerers=a@x"]);
+    assert_eq!(
+        e.ok("central", &["policy", "--confirm"]),
+        serde_json::json!({"awaiting_page": []})
+    );
+}
+
+#[test]
+fn gh_usage_counts_the_calls_this_engine_made() {
+    let e = Env::new();
+    e.pr(1, &pr_doc(1, "[]", ""));
+    e.ok("central", &["ready", &url(1)]);
+    let out = e.ok("central", &["gh-usage", "--hours", "1"]);
+    assert_eq!(out["by_token"]["user"], 2);
+    assert_eq!(out["t (central)"]["user: pr view"], 1);
+    assert_eq!(out["t (central)"]["user: api rest"], 1);
+}
