@@ -75,6 +75,8 @@ enum Cmd {
         #[command(subcommand)]
         command: shadow::Cmd,
     },
+    #[command(flatten)]
+    Fallback(fallback::Cmd),
 }
 
 fn main() -> ExitCode {
@@ -108,6 +110,7 @@ fn main() -> ExitCode {
         } => verify(&receipt, &pr, &checkout),
         Cmd::Task { command } => tasks::run(command, &cli.ctx),
         Cmd::Shadow { command } => shadow::run(command),
+        Cmd::Fallback(c) => fallback::run(c),
     }
 }
 

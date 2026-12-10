@@ -49,3 +49,13 @@ pub(crate) fn kit() -> Option<PathBuf> {
 pub(crate) fn cache_root() -> Option<PathBuf> {
     home().map(|h| h.join(".cache/podio"))
 }
+
+/// `PODIO_FALLBACK_LOG`, else `$XDG_STATE_HOME/podio/fallback.jsonl`, else
+/// `~/.local/state/podio/fallback.jsonl`: one line per hand-off to `PODIO_FALLBACK`.
+pub(crate) fn fallback_log() -> Option<PathBuf> {
+    var("PODIO_FALLBACK_LOG").or_else(|| {
+        var("XDG_STATE_HOME")
+            .or_else(|| home().map(|h| h.join(".local/state")))
+            .map(|s| s.join("podio/fallback.jsonl"))
+    })
+}

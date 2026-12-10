@@ -99,18 +99,12 @@ install -m 0755 ~/code/podio/target/release/podio ~/.local/lib/podio/podio-$sha
 # Rehearse rollback on this machine before going live (section 4). It writes only to a temp HOME.
 ~/code/podio/scripts/cutover_rollback_test.sh --pinned ~/.local/bin/podio.pinned --candidate ~/.local/lib/podio/podio-$sha
 
-# Go live: install the nightly unit, take the first snapshot, then switch the wrapper.
-mkdir -p ~/.config/systemd/user
-cp ~/code/podio/scripts/systemd/podio-shadow-nightly.service ~/code/podio/scripts/systemd/podio-shadow-nightly.timer ~/.config/systemd/user/
-systemctl --user daemon-reload
-systemctl --user start podio-shadow-nightly.service
+# Go live: switch the wrapper.
 cp -p ~/.local/lib/podio/shadow ~/.local/bin/podio
-systemctl --user enable --now podio-shadow-nightly.timer
 ```
 
-Starting the service once by hand takes the first snapshot before the first recorded call. That
-night's run then has a day to replay. The first run moves any log already present to
-`nightly/<scope>/unpaired-*.jsonl`.
+MILE-6's no-fallback week is measured from the fallback log; `podio fallback report` shows it
+(section 2, step 8). The nightly shadow unit (`scripts/systemd/podio-shadow-nightly.*`) is not installed.
 
 The files `shadow_install.sh` writes are shown below. `<HOME>` is your home directory, `<SHA>` the
 candidate's short sha, and `<KIT>` the running engine's kit directory: two levels above the
@@ -214,9 +208,8 @@ The user tags a release, and these steps run on the day:
    `install -m 0755 podio ~/.local/lib/podio/podio-<tag>`.
 2. Run `shadow_install.sh --candidate ~/.local/lib/podio/podio-<tag>` on every machine, so each one
    has `podio.pinned` and a `candidate` wrapper pointing at the release.
-3. Stop shadowing and switch: `systemctl --user disable --now podio-shadow-nightly.timer`, then
-   `cp -p ~/.local/lib/podio/candidate ~/.local/bin/podio`. Calls now run on the Rust engine.
-   There is no `PODIO_FALLBACK`, so nothing falls back.
+3. Stop shadowing and switch: `cp -p ~/.local/lib/podio/candidate ~/.local/bin/podio`. Calls now
+   run on the Rust engine. There is no `PODIO_FALLBACK`, so nothing falls back.
 4. Hooks point at it. The session-start and pre-tool hooks (`podio prompt-hook`, `podio guard-hook`)
    must call `~/.local/bin/podio`, not the Python engine. Check every harness's settings for hook
    commands that name the old engine's path, and fix them. Restart relay user services so they
@@ -229,6 +222,25 @@ The user tags a release, and these steps run on the day:
 7. Ruleset and required-check name changes are the user's.
 8. Done means a week in which every thread in the scope runs the Rust `podio` with no fallback,
    and every repo's config is only at `.podio/config.yml`.
+
+The fallback week is measured from the fallback log. Every time a Rust `podio` hands a command to
+`PODIO_FALLBACK` it first appends one JSON line to `$PODIO_FALLBACK_LOG`, else
+`$XDG_STATE_HOME/podio/fallback.jsonl` (default `~/.local/state/podio/fallback.jsonl`; directory
+0700, file 0600): `ts`, `scope`, `actor`, `command`, `sub` (the second word, unless it is an
+option), `unported` (the form is in the not-yet-ported list) and `pid`. No other argument is
+logged, because arguments can carry message text. A failure to write the log is ignored. A
+hand-off never waits on it.
+
+```sh
+podio fallback report                  # everything on this machine
+podio fallback report --since 7d       # or a date: --since 2026-12-11
+```
+
+It prints JSON: `total`, `unported`, `first` and `last` (RFC 3339), `by_command`, `by_sub`,
+`by_actor`, `by_scope` (`(none)` where the variable wasn't set), and `days_clean`, the whole days
+since the last hand-off in the log, whatever `--since` says (null when the log holds none). The
+log is per machine, so run it on every machine in the scope; the week is done when `days_clean`
+is 7 or more on all of them.
 
 ## 3. Rollback
 
