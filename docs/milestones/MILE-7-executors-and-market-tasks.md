@@ -1,6 +1,6 @@
 ---
 Stable-Id: 01M9E9QMS8ZZ0EV91P3HSMWKCH
-Status: Planned
+Status: InProgress
 Phase: 8
 Track: rust-port
 Depends-on: MILE-3, MILE-5
@@ -30,3 +30,4 @@ A task agent is an outsourced subagent (RFC-4): domains hand tasks to whichever 
 > | 2026-12-09 | Initial record. | **structural** |
 > | 2026-12-10 | Target moved by RFC-5. | **editorial** |
 > | 2026-12-10 | Target moved to 2026-12-14: the first Task Market experiment runs 2026-12-11; the review and payout floor follow. | **editorial** |
+> | 2026-12-10 | Work merged: adapter protocol with dispatch, status and collect, strategy routing, spend cap and the Task Market provider (#52; `crates/podio-cli/tests/task_market.rs`: `dispatch_status_collect_end_to_end`, `refusals_happen_before_the_market_is_called`), with a read-only run against a completed base-sepolia task. No Done-means bullet is met: `confirm` and `cancel` still refuse, and settle has no `review` rule. | **editorial** |

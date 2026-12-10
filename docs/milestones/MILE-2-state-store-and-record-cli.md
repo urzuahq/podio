@@ -1,6 +1,6 @@
 ---
 Stable-Id: 01M9DFDDZF2WWDZN2TD35EFSTM
-Status: Planned
+Status: InProgress
 Phase: 3
 Track: rust-port
 Depends-on: MILE-1
@@ -19,10 +19,11 @@ Every thread calls these commands all day; the status page, settle and the cutov
 ## Done means
 
 - A conformance run drives the same command sequence through the Rust and the running engine, each against a copy of a real store, and their outputs and resulting stores match.
-- A thread on a second machine runs the record commands through the Rust relay.
+- A thread on a second machine runs the record commands through the Rust relay. — evidence: test:crates/podio-cli/tests/relay.rs, record:docs/cutover.md
 
 > **Revision log**
 >
 > | Date | Change | Class |
 > |---|---|---|
 > | 2026-12-09 | Initial record. | **structural** |
+> | 2026-12-10 | Second bullet met: a thread on devbox2 ran the record commands through the Rust relay on 2026-12-10 (`docs/cutover.md` section 4; relay #30, `crates/podio-cli/tests/relay.rs`, per-scope units #60). First bullet not yet: the harness is merged (`scripts/conformance.py` #23, `scripts/replay.py` #38, shadow mode and nightly replay #59, gates fixture #51) but the preview on a copy of the real store still shows `owed` and `digest` differing. | **editorial** |
