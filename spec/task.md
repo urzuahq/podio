@@ -82,6 +82,34 @@ When the market shows a payout podio didn't send (an `auto` task, or one paid by
 
 Cancel refuses once money may have moved: `already_paid` when the row holds a payout or a `payout_ref`, and `already_accepted` when the market's `status` says a winner was accepted. A row already `cancelled` prints `already: true` and sends nothing; a `failed` row has nothing to cancel. Otherwise it sends `cancel` with `{handle, idempotency_key}`, the key derived from the scope, the strategy, the content id and the attempt, and the row becomes `cancelled` with `cancel: {by, at, ref, key}`.
 
+## Track records
+
+`podio task records [--strategy <name>] [--worker <id>] [--since <duration|date>]` prints what the scope's own history says about each strategy, each outside worker and each reviewer, and exits 0. It writes nothing and keeps no table: every number is computed on read from the task table and the `task.*` events ([state.md](state.md#tasks-rfc-4-new)), so a record can't drift from them. With no store, or no tasks, every group is empty.
+
+```json
+{"ok": true, "scope": "...", "filter": {"strategy": null, "worker": null, "since": null},
+ "attempts": 6,
+ "strategies": {"market": {"dispatched": 5, "submitted": 4, "accepted": 2,
+   "refused": {"total": 2, "by_reason": {"head_moved": 1, "payout_mismatch": 1}},
+   "expired": 1, "cancelled": 1, "paid": {"tasks": 2, "reward_units": "6000000"},
+   "median_secs_to_accepted": 5400, "last_seen": "2026-12-05T00:00:00+00:00"}},
+ "workers": {"0xaa": {...}}, "reviewers": {"rv1": {...}}}
+```
+
+The unit is an **attempt**: a task row at one `attempt` number. A task dispatched again replaces its row, so earlier attempts are read back from its `task.add` and `task.update` events; a task with no events counts as its row alone.
+
+- **Groups.** `strategies` is keyed by the row's `executor`, `workers` by each `candidates[].worker` (a `0x` address lowercased, anything else as recorded) and `reviewers` by the row's `reviewer`. All three share one shape. For a worker or reviewer, `dispatched` counts the attempts they appear on; they are known only once they have submitted or reviewed, so it equals what they were part of, and `submitted` counts the same attempts.
+- **`submitted`** is an attempt the market reported as `submitted` or `accepted`, or that has any candidate, or whose row reached `collected` or `verified`.
+- **`accepted`** is an attempt whose market state was `accepted` (or whose row reached `verified`). A strategy and a reviewer own the outcome of every attempt they are on; a worker owns it only as the `winner`. `accepted`, `paid` and `median_secs_to_accepted` therefore count only attempts a worker won. `expired` and `cancelled` count every attempt the party is on.
+- **`paid`** is an accepted attempt whose row holds a `payout_ref`; `reward_units` sums the row's `market.reward`, the provider's smallest unit as a decimal string (USDC with 6 decimals for `taskmarket`). A paid attempt whose market gave no `reward` adds to `tasks` and nothing to `reward_units`.
+- **`refused`** counts `task.refused` events (state.md), by `payload.reason`: the reason codes of RFC-6 section 3, such as `reviewer_below_floor`, `payout_mismatch`, `head_moved`, `reviewer_dropped`; a refusal with no reason counts as `unspecified`. A refusal belongs to the attempt that was current when it was logged, and is counted against everyone on that attempt: its strategy, its reviewer and each worker. Other `task.*` kinds are ignored.
+- **`median_secs_to_accepted`** is the median, over accepted attempts, of the seconds from `dispatched_at` to the first event that shows the market `accepted` (the mean of the middle two for an even count), or the row's `market.checked` when the attempt has no event. `null` when none.
+- **`last_seen`** is the latest event time on any attempt the party is on, or the row's `updated`.
+
+Filters narrow the attempts that all three groups are counted from, so `--strategy market` shows the workers and reviewers of that strategy's attempts only, and `--worker <id>` shows the strategies and reviewers of the attempts that worker submitted to and lists only that worker. `--strategy` and `--worker` match exactly (a `0x` worker case-insensitively). `--since` keeps attempts dispatched at or after the time: a duration back from now, in the repo's one duration form (`<n>s|m|h|d` or whole seconds; [config.md](config.md)), or a date or RFC 3339 time. A value that is neither is `podio: --since ...` on stderr and exit 1.
+
+**What feeds `adaptive`.** RFC-5 section 5 has the audit level read an executor's track record, and RFC-6 section 5 gives each strategy its own. These records are that input: `accepted` and `refused` per strategy and per reviewer are the history `adaptive` needs (clean outcomes against refusals, with the reason and `last_seen` to say which and when). This command only reports them. It doesn't pick an audit level, count a streak of clean outcomes or reset one on a refusal; `adaptive` is built later on top of this output, or of the functions behind it.
+
 ## Strategies
 
 A strategy (RFC-6) is set with `strategies.<name>.*` keys in scope config ([config.md](config.md)). `subagent` and `outsourced` are built in under those names; another name needs `strategies.<name>.kind`.
