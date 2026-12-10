@@ -346,12 +346,17 @@ fn write_private(path: &Path, doc: &Value) -> Result<()> {
 }
 
 /// Stores one setting for the machine (scope None) or one scope; `(old, new)`.
-fn set_setting(key: &str, value: &str, scope: Option<&str>) -> Result<(Value, Value)> {
+fn set_setting(
+    key: &str,
+    value: &str,
+    scope: Option<&str>,
+    has_session: bool,
+) -> Result<(Value, Value)> {
     let new = parse_value(key, value)?;
     let _lock = Lock::take()?;
     let (mut machine, mut scopes) = security_doc()?;
     let old = setting_in(&machine, &scopes, key, scope);
-    if !tightens(key, &old, &new) && passkeys()? > 0 {
+    if !tightens(key, &old, &new) && passkeys()? > 0 && !has_session {
         return Err(format!(
             "{key} {} -> {} loosens security while a passkey exists: change it from the page with your passkey",
             py(&old),
@@ -425,21 +430,133 @@ fn log_change(ctx: &Ctx, key: &str, old: &Value, new: &Value, scope: Option<&str
         Some(_) => ctx.actor().unwrap_or(Actor::Central),
         None => Actor::Kit("cli".into()),
     };
+    let change = Change {
+        key,
+        old,
+        new,
+        scope,
+        via: "cli",
+        auth: "none",
+    };
+    log_as(ctx, &who, &change);
+}
+
+/// One setting's change, as `security.changed` logs it.
+pub(crate) struct Change<'a> {
+    pub key: &'a str,
+    pub old: &'a Value,
+    pub new: &'a Value,
+    pub scope: Option<&'a str>,
+    pub via: &'a str,
+    pub auth: &'a str,
+}
+
+/// Logs `change` as `who` in the scope it applies to, or in every scope here for a machine-wide one.
+pub(crate) fn log_as(ctx: &Ctx, who: &Actor, change: &Change<'_>) {
+    let Change {
+        key,
+        old,
+        new,
+        scope,
+        via,
+        auth,
+    } = *change;
     let targets = scope.map_or_else(scopes_with_state, |s| vec![s.to_string()]);
-    let payload = json!({"key": key, "from": old, "to": new, "scope": scope.unwrap_or("machine"), "via": "cli", "auth": "none"});
+    let payload = json!({"key": key, "from": old, "to": new, "scope": scope.unwrap_or("machine"), "via": via, "auth": auth});
     for s in targets {
         let c = Ctx {
             scope: Some(s.clone()),
             actor: ctx.actor.clone(),
         };
         let logged = c.open().and_then(|st| {
-            st.append_event(&who, "security.changed", Some(key), &payload)
+            st.append_event(who, "security.changed", Some(key), &payload)
                 .map_err(|e| e.to_string())
         });
         if let Err(e) = logged {
             eprintln!("warning: could not log the change in {s}: {e}");
         }
     }
+}
+
+/// The page's value for `key` in the CLI's text form: a list for the list settings, else text.
+fn page_text(key: &str, v: &Value) -> Result<String> {
+    let listed = matches!(key, "page_auth_actions" | "gates_off");
+    match v {
+        Value::String(s) => Ok(s.clone()),
+        Value::Null if key == "github_read_token_cmd" => Ok(String::new()),
+        Value::Array(a) if listed => a
+            .iter()
+            .map(|x| x.as_str().map(str::to_string))
+            .collect::<Option<Vec<_>>>()
+            .map(|xs| xs.join(","))
+            .ok_or_else(|| {
+                if key == "gates_off" {
+                    "gates_off: a comma-separated list of gate names, or none".to_string()
+                } else {
+                    format!(
+                        "page_auth_actions: a list of routes; choose from {} or all",
+                        ALL_ACTIONS.join(", ")
+                    )
+                }
+            }),
+        other => parse_value(key, &other.to_string()).map(|_| other.to_string()),
+    }
+}
+
+/// Stores one setting from the page, where `has_session` (a passkey session) may loosen it.
+pub(crate) fn set_from_page(
+    key: &str,
+    value: &Value,
+    scope: Option<&str>,
+    has_session: bool,
+) -> Result<(Value, Value)> {
+    if !SETTINGS.iter().any(|(k, _, _)| *k == key) {
+        return Err(parse_value(key, "").err().unwrap_or_default());
+    }
+    set_setting(key, &page_text(key, value)?, scope, has_session)
+}
+
+/// Every setting's effective value for a scope, as the page shows them.
+pub(crate) fn effective(scope: Option<&str>) -> Value {
+    let (machine, scopes) = security_doc().unwrap_or_default();
+    settings_of(&machine, &scopes, scope)
+}
+
+/// `page_auth` for a scope as the page enforces it: the value set for the scope or the machine;
+/// when neither sets one, `passkey` once a passkey exists, since enrolling the first one turns it on.
+pub(crate) fn page_auth(scope: Option<&str>) -> String {
+    let (machine, scopes) = security_doc().unwrap_or_default();
+    let set = scope
+        .and_then(|s| scopes.get(s))
+        .and_then(|s| s.get("page_auth"))
+        .or_else(|| machine.get("page_auth"))
+        .and_then(Value::as_str);
+    match set {
+        Some(v) => v.to_string(),
+        None if passkeys().unwrap_or(0) > 0 => "passkey".into(),
+        None => "off".into(),
+    }
+}
+
+/// Sets the machine's `page_auth` to `to` unless it already is; the old value when it changed.
+pub(crate) fn turn_page_auth(to: &str) -> Result<Option<Value>> {
+    let _lock = Lock::take()?;
+    let (mut machine, scopes) = security_doc()?;
+    let old = setting_in(&machine, &scopes, "page_auth", None);
+    let changes = if to == "off" {
+        machine.get("page_auth").and_then(Value::as_str) == Some("passkey")
+    } else {
+        old != json!(to)
+    };
+    if !changes {
+        return Ok(None);
+    }
+    machine.insert("page_auth".into(), json!(to));
+    write_private(
+        &security_file()?,
+        &json!({"machine": machine, "scopes": scopes}),
+    )?;
+    Ok(Some(old))
 }
 
 /// `--scope` given on the command line. `PODIO_SCOPE` alone never moves a machine-wide setting
@@ -476,7 +593,7 @@ pub(super) fn run(ctx: &Ctx, a: &Args) -> std::result::Result<(), Exit> {
     let (Some(key), Some(value)) = (a.key.as_deref(), a.value.as_deref()) else {
         return Err("podio security set <key> <value> [--scope S]".into());
     };
-    let (old, new) = set_setting(key, value, scope)?;
+    let (old, new) = set_setting(key, value, scope, false)?;
     if old != new {
         log_change(ctx, key, &old, &new, scope);
     }

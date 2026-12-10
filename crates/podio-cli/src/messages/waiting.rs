@@ -122,7 +122,7 @@ impl Split {
     }
 }
 
-/// The store-only page: it can't see a gate verdict, so a PR's Merge card is counted with its domain.
+/// The store-only page's cards; an open merge todo is its own Merge card.
 fn split(store: &podio_state::Store, st: &State) -> Result<Split> {
     let doc = page::build(store, clock::now_secs(), Github::Off).map_err(|e| e.to_string())?;
     let on_page: BTreeSet<&str> = doc
@@ -144,14 +144,7 @@ fn split(store: &podio_state::Store, st: &State) -> Result<Split> {
     let mut cards = 0;
     let mut by: BTreeMap<String, usize> = BTreeMap::new();
     for (kind, item) in items {
-        let subject = match item
-            .get("merge")
-            .and_then(|m| m.get("url"))
-            .and_then(Value::as_str)
-        {
-            Some(url) if kind == "todo" => page::pr_subject(url),
-            _ => format!("{kind}:{}", display(item.get("id"))),
-        };
+        let subject = format!("{kind}:{}", display(item.get("id")));
         if on_page.contains(subject.as_str()) {
             cards += 1;
             continue;

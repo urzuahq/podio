@@ -1,5 +1,5 @@
 //! `podio serve`: the status page server (MILE-4): renders `page cards`, signs the person in with
-//! a passkey, and takes the actions RFC-5 keeps.
+//! a passkey, and takes the page's actions.
 
 use std::collections::{HashMap, HashSet};
 use std::process::ExitCode;
@@ -18,8 +18,13 @@ use crate::settings::{self, Span};
 mod accept;
 mod actions;
 pub(crate) mod auth;
+mod gates;
 mod http;
+mod merge;
+mod merge_gh;
+mod merge_html;
 mod render;
+mod security;
 mod status;
 
 #[derive(clap::Args, Debug)]
@@ -362,6 +367,7 @@ impl App {
         };
         self.add_apply_checks(&mut doc, now, every, paused);
         self.add_accept_checks(&mut doc, now, every, paused);
+        merge::add_checks(self, &mut doc, now, every, paused);
         let version = version_of(&doc, &status, headline.as_deref());
         let new = {
             let mut s = self.snap.write().map_err(|_| "page snapshot poisoned")?;
@@ -596,6 +602,7 @@ fn serve(args: Args, ctx: &Ctx) -> Result<(), String> {
             .await
             .map_err(|e| e.to_string())??;
         app.builder();
+        merge::watch(&app);
         println!(
             "{}",
             json!({"listening": format!("127.0.0.1:{port}"), "scope": scope})

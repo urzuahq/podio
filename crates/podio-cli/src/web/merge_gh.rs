@@ -1,0 +1,980 @@
+//! What the page reads from and asks of GitHub to merge a PR: its requirements at the pinned head,
+//! the repo's merge method and strategy, whether the merging login can bypass the repo's rules,
+//! and the merge itself. Every call runs `gh` as central's login.
+
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::{LazyLock, Mutex};
+use std::time::Duration;
+
+use regex::{Regex, RegexBuilder};
+use serde_json::{json, Map, Value};
+
+use crate::records::clock;
+use crate::records::common::{py_str, text};
+use crate::records::github::{gh, run_bounded};
+use crate::records::ready::{check_name, check_state, latest_checks};
+
+const MERGE_TIMEOUT: Duration = Duration::from_secs(120);
+const VIA_TTL: i64 = 6 * 3600;
+const BYPASS_TTL: i64 = 6 * 3600;
+const RULESETS_MAX: usize = 10;
+pub(super) const FILES_SHOWN: usize = 100;
+const DIFF_MAX_BYTES: usize = 200_000;
+const DIFF_MAX_LINES: usize = 400;
+const RED: [&str; 5] = [
+    "FAILURE",
+    "ERROR",
+    "TIMED_OUT",
+    "CANCELLED",
+    "ACTION_REQUIRED",
+];
+
+pub(super) static MERGE_URL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^https://github\.com/([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))/([A-Za-z0-9._-]{1,100})/pull/([1-9][0-9]{0,9})$",
+    )
+    .expect("pattern compiles")
+});
+pub(super) static SHA40: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[0-9a-f]{40}$").expect("pattern compiles"));
+static RUN_ID: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"/actions/runs/([0-9]+)").expect("pattern compiles"));
+/// GitHub won't turn auto-merge on for a PR that can merge now; the watch merges it instead.
+pub(super) static CLEAN_STATUS: LazyLock<Regex> = LazyLock::new(|| {
+    RegexBuilder::new(r"clean status|is in clean")
+        .case_insensitive(true)
+        .build()
+        .expect("pattern compiles")
+});
+
+const MERGE_STATE_QUERY: &str = "query($owner: String!, $name: String!, $n: Int!) {
+  repository(owner: $owner, name: $name) { pullRequest(number: $n) {
+    state headRefOid isInMergeQueue mergeCommit { oid } autoMergeRequest { enabledAt } } } }";
+const REMOVAL_QUERY: &str = "query($owner: String!, $name: String!, $n: Int!) {
+  repository(owner: $owner, name: $name) { pullRequest(number: $n) {
+    timelineItems(itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT], last: 1) { nodes { ... on RemovedFromMergeQueueEvent { reason } } } } } }";
+
+/// `owner/repo` and the number of a PR URL.
+pub(super) fn repo_of(url: &str) -> Option<(String, String)> {
+    let m = MERGE_URL.captures(url)?;
+    Some((format!("{}/{}", &m[1], &m[2]), m[3].to_string()))
+}
+
+fn gh_long(args: &[&str]) -> (bool, String, String) {
+    let mut cmd = Command::new("gh");
+    cmd.args(args);
+    crate::proof::tool_env(&mut cmd);
+    run_bounded(cmd, MERGE_TIMEOUT)
+}
+
+fn json_of(ok: bool, so: &str) -> Option<Value> {
+    ok.then(|| serde_json::from_str::<Value>(so).ok())
+        .flatten()
+        .filter(|v| !v.is_null())
+}
+
+/// Central's gh login, lowercased; read once it is known.
+pub(super) fn gh_login() -> Option<String> {
+    static ME: Mutex<Option<String>> = Mutex::new(None);
+    if let Some(me) = ME.lock().ok().and_then(|m| m.clone()) {
+        return Some(me);
+    }
+    let (ok, so, _) = gh(&["api", "user", "--jq", ".login"]);
+    let me = so.trim().to_lowercase();
+    if !ok || me.is_empty() {
+        return None;
+    }
+    if let Ok(mut m) = ME.lock() {
+        *m = Some(me.clone());
+    }
+    Some(me)
+}
+
+fn lower_login(v: &Value) -> String {
+    v.get("login")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_lowercase()
+}
+
+/// What GitHub says stands between a PR at `head` and a merge. `blocked` can't be overridden
+/// (closed, head moved, conflicts); `waiting` and `failing` can, by an admin.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Req {
+    pub blocked: Vec<String>,
+    pub waiting: Vec<String>,
+    pub failing: Vec<String>,
+    pub ok: bool,
+    pub pr: Value,
+}
+
+impl Req {
+    pub(super) fn unmet(&self) -> Vec<String> {
+        self.waiting.iter().chain(&self.failing).cloned().collect()
+    }
+}
+
+pub(super) fn requirements(url: &str, head: &str) -> Req {
+    let (ok, so, se) = gh(&[
+        "pr",
+        "view",
+        url,
+        "--json",
+        "url,state,headRefOid,baseRefName,reviewDecision,author,latestReviews,mergeable,mergeStateStatus,additions,deletions,changedFiles,files",
+    ]);
+    let Some(pr) = json_of(ok, &so).filter(Value::is_object) else {
+        return Req {
+            blocked: vec![format!(
+                "GitHub: {}",
+                if se.is_empty() { "no answer" } else { &se }
+            )],
+            pr: json!({}),
+            ..Req::default()
+        };
+    };
+    let (mut blocked, mut waiting, mut failing) = (Vec::new(), Vec::new(), Vec::new());
+    if pr["state"] != "OPEN" {
+        blocked.push(format!("PR {}", py_str(pr.get("state")).to_lowercase()));
+    }
+    if pr["headRefOid"] != head {
+        let at = py_str(pr.get("headRefOid"));
+        blocked.push(format!("head moved to {}", at.get(..7).unwrap_or(&at)));
+    }
+    match text(&pr, "mergeable") {
+        Some("CONFLICTING") => blocked.push("conflicts".into()),
+        Some("UNKNOWN") => waiting.push("mergeable (GitHub still computing)".into()),
+        _ => {}
+    }
+    let (ok, so, se) = gh(&[
+        "pr",
+        "checks",
+        url,
+        "--required",
+        "--json",
+        "name,state,bucket,startedAt",
+    ]);
+    let checks: Vec<Value> = if so.trim().starts_with('[') {
+        serde_json::from_str(&so).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    if checks.is_empty() && !ok && !se.to_lowercase().contains("no required checks") {
+        waiting.push("required checks (couldn't read them)".into());
+    }
+    let mut newest: Vec<&Value> = Vec::new();
+    for c in &checks {
+        let started = |x: &Value| text(x, "startedAt").unwrap_or_default().to_string();
+        match newest.iter_mut().find(|n| n["name"] == c["name"]) {
+            Some(n) if started(c) >= started(n) => *n = c,
+            Some(_) => {}
+            None => newest.push(c),
+        }
+    }
+    for c in newest {
+        let name = py_str(c.get("name"));
+        match text(c, "bucket") {
+            Some("pending") => waiting.push(format!("{name} (pending)")),
+            Some(b @ ("fail" | "cancel")) => {
+                let state = text(c, "state").filter(|s| !s.is_empty()).unwrap_or(b);
+                failing.push(format!("{name} ({})", state.to_lowercase()));
+            }
+            _ => {}
+        }
+    }
+    let own = gh_login().is_some_and(|me| lower_login(&pr["author"]) == me);
+    match text(&pr, "reviewDecision") {
+        Some("CHANGES_REQUESTED") => failing.push("review (changes requested)".into()),
+        Some("REVIEW_REQUIRED") if own => {
+            waiting.push("review (needs someone other than its author)".into());
+        }
+        _ => {}
+    }
+    let ok = blocked.is_empty() && waiting.is_empty() && failing.is_empty();
+    Req {
+        blocked,
+        waiting,
+        failing,
+        ok,
+        pr,
+    }
+}
+
+/// Whether the PR waits on `me` to approve it at `head`: not approved, not `me`'s own, and no
+/// approval of `me`'s at `head`. A code-owner review with no required approvals leaves
+/// `reviewDecision` empty, so it alone can't tell.
+pub(super) fn needs_user_approval(pr: &Value, head: &str, me: Option<&str>) -> bool {
+    let Some(me) = me else { return false };
+    if pr["reviewDecision"] == "APPROVED" || lower_login(&pr["author"]) == me {
+        return false;
+    }
+    !approved_by(pr, head, me)
+}
+
+/// Whether `me` approved at `head`. gh's `latestReviews` leaves `commit.oid` empty, so the REST
+/// reviews decide.
+fn approved_by(pr: &Value, head: &str, me: &str) -> bool {
+    let mine: Vec<&Value> = pr["latestReviews"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| lower_login(&r["author"]) == me && r["state"] == "APPROVED")
+        .collect();
+    if mine.iter().any(|r| r["commit"]["oid"] == head) {
+        return true;
+    }
+    let Some((repo, number)) = text(pr, "url").and_then(repo_of) else {
+        return false;
+    };
+    if mine.is_empty() {
+        return false;
+    }
+    let (ok, so, _) = gh(&[
+        "api",
+        "--paginate",
+        &format!("repos/{repo}/pulls/{number}/reviews?per_page=100"),
+        "--jq",
+        ".[] | select(.state == \"APPROVED\") | [.user.login, .commit_id] | @tsv",
+    ]);
+    // Unreadable reviews count as approved: a missed approval only delays a merge, a repeated one re-runs CI.
+    !ok || so.lines().any(|l| {
+        let mut parts = l.split('\t');
+        parts.next().is_some_and(|u| u.to_lowercase() == me) && parts.next_back() == Some(head)
+    })
+}
+
+/// The first merge method the repo allows, as `gh pr merge`'s flag.
+pub(super) fn merge_method(repo: &str) -> Result<&'static str, String> {
+    let (ok, so, se) = gh(&[
+        "repo",
+        "view",
+        repo,
+        "--json",
+        "squashMergeAllowed,mergeCommitAllowed,rebaseMergeAllowed",
+    ]);
+    if !ok {
+        return Err(se);
+    }
+    let allowed: Value = serde_json::from_str(&so).unwrap_or(Value::Null);
+    [
+        ("squashMergeAllowed", "--squash"),
+        ("mergeCommitAllowed", "--merge"),
+        ("rebaseMergeAllowed", "--rebase"),
+    ]
+    .into_iter()
+    .find(|(k, _)| allowed[*k] == true)
+    .map(|(_, f)| f)
+    .ok_or_else(|| "the repo allows no merge method".into())
+}
+
+fn cache_file(name: &str) -> Option<PathBuf> {
+    crate::paths::cache_root().map(|d| d.join(name))
+}
+
+fn read_cache(name: &str, ttl: i64) -> Map<String, Value> {
+    let now = clock::now_secs();
+    cache_file(name)
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|t| serde_json::from_str::<Map<String, Value>>(&t).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(_, v)| v.is_object() && now - v["at"].as_i64().unwrap_or(0) < ttl)
+        .collect()
+}
+
+fn write_cache(name: &str, ttl: i64, updates: Map<String, Value>) {
+    let Some(path) = cache_file(name) else { return };
+    let mut cache = read_cache(name, ttl);
+    cache.extend(updates);
+    let Some(dir) = path.parent() else { return };
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, Value::Object(cache).to_string()).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+/// One GitHub API GET: `(ok, JSON or None, error)`; a 404 is ok with None.
+fn gh_api(path: &str) -> (bool, Option<Value>, String) {
+    let (ok, so, se) = gh(&["api", path]);
+    if !ok {
+        return (se.contains("404") || se.contains("Not Found"), None, se);
+    }
+    match serde_json::from_str(&so) {
+        Ok(v) => (true, Some(v), String::new()),
+        Err(e) => (false, None, e.to_string()),
+    }
+}
+
+/// `(strategy, why)` from what the repo has: a merge queue rule on `base`, else auto-merge, else
+/// the watch. None when GitHub can't be read.
+fn detect_via(repo: &str, base: Option<&str>) -> (Option<&'static str>, String) {
+    let (ok, r, err) = gh_api(&format!("repos/{repo}"));
+    let Some(r) = r.filter(|_| ok) else {
+        return (
+            None,
+            format!(
+                "can't read {repo}: {}",
+                if err.is_empty() { "not found" } else { &err }
+            ),
+        );
+    };
+    let branch = base
+        .map(str::to_string)
+        .or_else(|| text(&r, "default_branch").map(str::to_string))
+        .unwrap_or_else(|| "main".into());
+    let (ok, rules, err) = gh_api(&format!("repos/{repo}/rules/branches/{branch}"));
+    if !ok {
+        return (
+            None,
+            format!("can't read {repo}'s rules for {branch}: {err}"),
+        );
+    }
+    let queue = rules
+        .as_ref()
+        .and_then(Value::as_array)
+        .is_some_and(|rs| rs.iter().any(|x| x["type"] == "merge_queue"));
+    if queue {
+        return (Some("queue"), format!("{branch} has a merge queue"));
+    }
+    if r["allow_auto_merge"] == true {
+        return (Some("auto-merge"), format!("{repo} allows auto-merge"));
+    }
+    (
+        Some("watch"),
+        format!("no merge queue on {branch} and auto-merge is off"),
+    )
+}
+
+/// `(strategy, why)` for a merge in `repo` onto `base`: `page.merge_via` if set, else detection
+/// cached for six hours. Detection that can't read GitHub picks the watch and caches nothing.
+pub(super) fn merge_via(
+    repo: &str,
+    base: Option<&str>,
+    page: &Map<String, Value>,
+) -> (String, String) {
+    let want = page
+        .get("merge_via")
+        .and_then(Value::as_str)
+        .unwrap_or("auto");
+    let (via, why) = if want == "auto" {
+        let key = format!("{repo} {}", base.unwrap_or("-"));
+        let cache = read_cache("merge-via.json", VIA_TTL);
+        if let Some(hit) = cache.get(&key) {
+            (py_str(hit.get("via")), py_str(hit.get("why")))
+        } else {
+            let (via, why) = detect_via(repo, base);
+            let Some(via) = via else {
+                return ("watch".into(), why);
+            };
+            let mut u = Map::new();
+            u.insert(
+                key,
+                json!({"at": clock::now_secs(), "via": via, "why": why}),
+            );
+            write_cache("merge-via.json", VIA_TTL, u);
+            (via.to_string(), why)
+        }
+    } else {
+        (want.to_string(), format!("page.merge_via: {want}"))
+    };
+    let mut u = Map::new();
+    u.insert(
+        format!("shown {repo}"),
+        json!({"at": clock::now_secs(), "via": via, "why": why}),
+    );
+    write_cache("merge-via.json", VIA_TTL, u);
+    (via, why)
+}
+
+/// The strategy last used for `repo`, from the cache only.
+pub(super) fn shown_via(repo: &str) -> Option<Value> {
+    read_cache("merge-via.json", VIA_TTL)
+        .get(&format!("shown {repo}"))
+        .map(|h| json!({"via": h["via"], "why": h["why"]}))
+}
+
+/// fnmatch's case-sensitive match: `*` any run (slashes too), `?` one character.
+fn glob(pat: &str, s: &str) -> bool {
+    let (p, t): (Vec<char>, Vec<char>) = (pat.chars().collect(), s.chars().collect());
+    let (mut pi, mut ti, mut star, mut mark) = (0, 0, None, 0);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some(pi);
+            mark = ti;
+            pi += 1;
+        } else if let Some(sp) = star {
+            pi = sp + 1;
+            mark += 1;
+            ti = mark;
+        } else {
+            return false;
+        }
+    }
+    p[pi..].iter().all(|c| *c == '*')
+}
+
+fn ref_matches(cond: &Value, branch: &str) -> bool {
+    let full = format!("refs/heads/{branch}");
+    let names = ["~ALL", "~DEFAULT_BRANCH", full.as_str()];
+    let hit = |pats: &Value| {
+        pats.as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .any(|p| names.contains(&p) || glob(p, &full))
+    };
+    let r = &cond["ref_name"];
+    hit(&r["include"]) && !hit(&r["exclude"])
+}
+
+/// Why `login` (who merges) can bypass the repo's rules on its default branch, or None. Reads
+/// the repo, at most ten rulesets in full, one org membership and one branch protection.
+fn compute_bypass(repo: &str, login: &str) -> Option<Value> {
+    let (ok, r, _) = gh_api(&format!("repos/{repo}"));
+    let r = r.filter(|_| ok)?;
+    let branch = text(&r, "default_branch").unwrap_or("main").to_string();
+    let perms = r.get("permissions").cloned().unwrap_or(json!({}));
+    let owner = repo.split('/').next().unwrap_or_default().to_string();
+    let org = r["owner"]["type"] == "Organization";
+    let mut org_admin: Option<bool> = None;
+    let mut is_org_admin = || {
+        *org_admin.get_or_insert_with(|| {
+            if !org {
+                return false;
+            }
+            let (_, mem, _) = gh_api(&format!("orgs/{owner}/memberships/{login}"));
+            mem.is_some_and(|m| {
+                m["role"] == "admin" && text(&m, "state").unwrap_or("active") == "active"
+            })
+        })
+    };
+    let role = |id: i64| match id {
+        5 => Some("admin"),
+        2 => Some("maintain"),
+        4 => Some("push"),
+        _ => None,
+    };
+    let mut reasons: Vec<String> = Vec::new();
+    let (_, sets, _) = gh_api(&format!(
+        "repos/{repo}/rulesets?includes_parents=true&per_page=100"
+    ));
+    let mut me: Option<Option<Value>> = None;
+    for rs in sets
+        .as_ref()
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .take(RULESETS_MAX)
+    {
+        if text(rs, "target").unwrap_or("branch") != "branch" || rs["enforcement"] != "active" {
+            continue;
+        }
+        let id = py_str(rs.get("id"));
+        let (_, full, _) = gh_api(&format!("repos/{repo}/rulesets/{id}"));
+        let Some(full) = full.filter(|f| ref_matches(&f["conditions"], &branch)) else {
+            continue;
+        };
+        let name = text(&full, "name").map_or_else(|| format!("ruleset {id}"), str::to_string);
+        let quoted = crate::records::common::repr(&name);
+        for actor in full["bypass_actors"].as_array().into_iter().flatten() {
+            let aid = actor["actor_id"].as_i64().unwrap_or(-1);
+            match text(actor, "actor_type") {
+                Some("OrganizationAdmin") if is_org_admin() => {
+                    reasons.push(format!("org admin may bypass ruleset {quoted}"));
+                }
+                Some("RepositoryRole") => {
+                    if let Some(r) = role(aid).filter(|r| perms[*r] == true) {
+                        reasons.push(format!("{r} role may bypass ruleset {quoted}"));
+                    }
+                }
+                Some("User") => {
+                    let id = me
+                        .get_or_insert_with(|| gh_api("user").1.and_then(|u| u.get("id").cloned()))
+                        .clone();
+                    if id.is_some_and(|i| i.as_i64() == Some(aid)) {
+                        reasons.push(format!("listed as a bypass actor on ruleset {quoted}"));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let can = matches!(
+            text(&full, "current_user_can_bypass"),
+            Some("always" | "pull_requests_only")
+        );
+        if can && !reasons.iter().any(|x| x.contains(&name)) {
+            reasons.push(format!("GitHub says it may bypass ruleset {quoted}"));
+        }
+    }
+    if perms["admin"] == true {
+        let (_, prot, _) = gh_api(&format!("repos/{repo}/branches/{branch}/protection"));
+        if prot.is_some_and(|p| p["enforce_admins"]["enabled"] != true) {
+            reasons.push(format!(
+                "admin, and {branch}'s branch protection doesn't include administrators"
+            ));
+        }
+    }
+    (!reasons.is_empty()).then(|| json!({"login": login, "repo": repo, "reasons": reasons}))
+}
+
+/// `compute_bypass` for central's gh login, cached per repo for six hours. `cached_only` never
+/// calls GitHub.
+pub(super) fn repo_bypass(repo: &str, cached_only: bool) -> Option<Value> {
+    let cache = read_cache("bypass.json", BYPASS_TTL);
+    let login = if cached_only {
+        let hits: Vec<&Value> = cache
+            .iter()
+            .filter(|(k, _)| k.ends_with(&format!(" {repo}")))
+            .map(|(_, v)| v)
+            .collect();
+        return match hits.as_slice() {
+            [one] => one.get("bypass").filter(|b| b.is_object()).cloned(),
+            _ => None,
+        };
+    } else {
+        gh_login()?
+    };
+    let key = format!("{login} {repo}");
+    if let Some(hit) = cache.get(&key) {
+        return hit.get("bypass").filter(|b| b.is_object()).cloned();
+    }
+    let by = compute_bypass(repo, &login);
+    let mut u = Map::new();
+    u.insert(
+        key,
+        json!({"at": clock::now_secs(), "bypass": by.clone().unwrap_or(Value::Null)}),
+    );
+    write_cache("bypass.json", BYPASS_TTL, u);
+    by
+}
+
+/// A PR's merge state on GitHub; `state` is None when GitHub can't be read.
+#[derive(Debug, Default)]
+pub(super) struct MergeState {
+    pub state: Option<String>,
+    pub sha: Option<String>,
+    pub queued: bool,
+    pub auto: bool,
+    pub head: Option<String>,
+}
+
+fn graphql(query: &str, url: &str) -> Option<Value> {
+    let (repo, number) = repo_of(url)?;
+    let (owner, name) = repo.split_once('/')?;
+    let (ok, so, _) = gh(&[
+        "api",
+        "graphql",
+        "-f",
+        &format!("query={query}"),
+        "-f",
+        &format!("owner={owner}"),
+        "-f",
+        &format!("name={name}"),
+        "-F",
+        &format!("n={number}"),
+    ]);
+    json_of(ok, &so)?
+        .pointer("/data/repository/pullRequest")
+        .filter(|p| p.is_object())
+        .cloned()
+}
+
+pub(super) fn merge_state(url: &str) -> MergeState {
+    let Some(pr) = graphql(MERGE_STATE_QUERY, url) else {
+        return MergeState::default();
+    };
+    MergeState {
+        state: text(&pr, "state").map(str::to_string),
+        sha: pr
+            .pointer("/mergeCommit/oid")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        queued: pr["isInMergeQueue"] == true,
+        auto: pr.get("autoMergeRequest").is_some_and(|a| !a.is_null()),
+        head: text(&pr, "headRefOid").map(str::to_string),
+    }
+}
+
+/// GitHub's reason the merge queue last removed this PR, or None.
+pub(super) fn queue_removal_reason(url: &str) -> Option<String> {
+    let pr = graphql(REMOVAL_QUERY, url)?;
+    let reason = pr
+        .pointer("/timelineItems/nodes")
+        .and_then(Value::as_array)
+        .and_then(|n| n.last())
+        .and_then(|n| text(n, "reason"))
+        .filter(|r| !r.is_empty())?;
+    Some(reason.replace('_', " ").to_lowercase())
+}
+
+/// What asking GitHub to merge at a head came to.
+pub(super) enum Handoff {
+    Merged(String),
+    Queued,
+    Auto,
+    Refused(String),
+}
+
+/// Asks GitHub to merge `url` at `head` once its requirements pass (auto-merge; on a queue
+/// branch, enqueue when ready).
+pub(super) fn hand_off(url: &str, head: &str, via: &str, flag: &str) -> Handoff {
+    let (ok, _, se) = gh_long(&[
+        "pr",
+        "merge",
+        url,
+        "--auto",
+        "--match-head-commit",
+        head,
+        flag,
+    ]);
+    if !ok {
+        return Handoff::Refused(if se.is_empty() {
+            "gh pr merge --auto failed".into()
+        } else {
+            se
+        });
+    }
+    let ms = merge_state(url);
+    if ms.state.as_deref() == Some("MERGED") {
+        if let Some(sha) = ms.sha {
+            return Handoff::Merged(sha);
+        }
+    }
+    if ms.queued || (via == "queue" && (ms.auto || ms.state.is_none())) {
+        return Handoff::Queued;
+    }
+    if ms.auto || ms.state.is_none() {
+        return Handoff::Auto;
+    }
+    Handoff::Refused("GitHub took the request but shows no auto-merge on the PR".into())
+}
+
+/// One merge's outcome: the merge commit, or why not, and what GitHub required.
+#[derive(Debug, Default)]
+pub(super) struct Merged {
+    pub sha: Option<String>,
+    pub error: Option<String>,
+    pub req: Req,
+    pub via: Option<String>,
+    pub queued: bool,
+    pub auto: bool,
+    pub fallback: Option<String>,
+}
+
+/// Checks, approves if needed, and merges one PR at `head`. With a queue or auto-merge strategy
+/// and checks only pending, GitHub is asked to merge once they pass. Never on red unless
+/// `override_` asks GitHub for the bypass its rules already grant.
+pub(super) fn run_merge(
+    url: &str,
+    head: &str,
+    override_: bool,
+    page: &Map<String, Value>,
+) -> Merged {
+    let req = requirements(url, head);
+    let repo = repo_of(url).map(|r| r.0).unwrap_or_default();
+    let via = (!override_).then(|| merge_via(&repo, text(&req.pr, "baseRefName"), page).0);
+    let mut out = Merged {
+        via: via.clone(),
+        ..Merged::default()
+    };
+    if !req.blocked.is_empty() {
+        out.error = Some(format!("not mergeable: {}", req.blocked.join(", ")));
+        out.req = req;
+        return out;
+    }
+    let handoff =
+        matches!(via.as_deref(), Some("queue" | "auto-merge")) && !req.ok && req.failing.is_empty();
+    if !req.ok && !override_ && !handoff {
+        let parts: Vec<String> = [
+            (!req.waiting.is_empty()).then(|| format!("Waiting: {}", req.waiting.join(", "))),
+            (!req.failing.is_empty()).then(|| format!("Failing: {}", req.failing.join(", "))),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        out.error = Some(parts.join("; "));
+        out.req = req;
+        return out;
+    }
+    if req.pr["reviewDecision"] != "APPROVED" {
+        let Some(me) = gh_login() else {
+            out.error = Some("cannot tell which GitHub user the server runs as".into());
+            out.req = req;
+            return out;
+        };
+        if needs_user_approval(&req.pr, head, Some(&me)) {
+            if let Some((repo, number)) = repo_of(url) {
+                let (ok, _, se) = approve_at(&repo, &number, head);
+                if !ok {
+                    out.error = Some(if se.is_empty() {
+                        "approving failed".into()
+                    } else {
+                        se
+                    });
+                    out.req = req;
+                    return out;
+                }
+            }
+        }
+    }
+    let flag = match merge_method(&repo) {
+        Ok(f) => f,
+        Err(e) => {
+            out.error = Some(e);
+            out.req = req;
+            return out;
+        }
+    };
+    if handoff {
+        match hand_off(url, head, via.as_deref().unwrap_or_default(), flag) {
+            Handoff::Merged(sha) => out.sha = Some(sha),
+            Handoff::Queued => out.queued = true,
+            Handoff::Auto => out.auto = true,
+            Handoff::Refused(why) => out.fallback = Some(why),
+        }
+        out.req = req;
+        return out;
+    }
+    let mut args = vec!["pr", "merge", url, flag, "--match-head-commit", head];
+    // --admin asks GitHub for the bypass its rules already grant this user; GitHub refuses it otherwise.
+    if override_ && !req.ok {
+        args.push("--admin");
+    }
+    let (ok, _, se) = gh_long(&args);
+    out.req = req;
+    if !ok {
+        out.error = Some(if se.is_empty() {
+            "gh pr merge failed".into()
+        } else {
+            se
+        });
+        return out;
+    }
+    let mut ms = MergeState::default();
+    for i in 0..3 {
+        ms = merge_state(url);
+        if ms.state.as_deref() == Some("MERGED") && ms.sha.is_some() {
+            out.sha = ms.sha;
+            return out;
+        }
+        if ms.queued {
+            out.queued = true;
+            return out;
+        }
+        if i < 2 {
+            std::thread::sleep(Duration::from_secs(2));
+        }
+    }
+    if ms.state.as_deref() == Some("OPEN") {
+        out.queued = true;
+    } else {
+        out.sha = Some(ms.sha.unwrap_or_else(|| "unknown".into()));
+    }
+    out
+}
+
+/// Approves `repo#number` pinned to `head`, even if a push lands between the read and the write.
+fn approve_at(repo: &str, number: &str, head: &str) -> (bool, String, String) {
+    gh(&[
+        "api",
+        "-X",
+        "POST",
+        &format!("repos/{repo}/pulls/{number}/reviews"),
+        "-f",
+        "event=APPROVE",
+        "-f",
+        &format!("commit_id={head}"),
+    ])
+}
+
+fn red_checks(rollup: Option<&Value>) -> Vec<&Value> {
+    latest_checks(rollup)
+        .into_iter()
+        .filter(|c| RED.contains(&check_state(c).as_str()))
+        .collect()
+}
+
+fn run_ids(red: &[&Value]) -> Vec<String> {
+    let mut ids: Vec<String> = red
+        .iter()
+        .filter_map(|c| {
+            let u = text(c, "detailsUrl")
+                .filter(|u| !u.is_empty())
+                .or_else(|| text(c, "targetUrl"))
+                .unwrap_or_default();
+            RUN_ID.captures(u).map(|m| m[1].to_string())
+        })
+        .collect();
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
+fn rerun(repo: &str, runs: &[String]) -> Vec<String> {
+    runs.iter()
+        .filter_map(|r| {
+            let (ok, _, se) = gh(&["run", "rerun", r, "--failed", "-R", repo]);
+            (!ok).then(|| format!("run {r}: {se}"))
+        })
+        .collect()
+}
+
+/// Re-runs the red Actions runs of a PR's head once: `(run ids, errors)`.
+pub(super) fn rerun_red(url: &str) -> (Vec<String>, Vec<String>) {
+    let (ok, so, _) = gh(&["pr", "view", url, "--json", "statusCheckRollup"]);
+    let rollup = json_of(ok, &so).and_then(|v| v.get("statusCheckRollup").cloned());
+    let runs = run_ids(&red_checks(rollup.as_ref()));
+    let repo = repo_of(url).map(|r| r.0).unwrap_or_default();
+    let errors = rerun(&repo, &runs);
+    (runs, errors)
+}
+
+/// Approves `url` as `me` pinned to `head` unless already done, then re-runs its red Actions runs
+/// when `rerun_red_runs`. Returns the page's status and body.
+pub(super) fn approve_and_rerun(
+    url: &str,
+    head: &str,
+    me: &str,
+    rerun_red_runs: bool,
+) -> (u16, Value) {
+    let (ok, so, se) = gh(&[
+        "pr",
+        "view",
+        url,
+        "--json",
+        "url,state,headRefOid,baseRefName,author,reviewDecision,latestReviews,statusCheckRollup",
+    ]);
+    let Some(pr) = json_of(ok, &so).filter(Value::is_object) else {
+        return (
+            502,
+            json!({"error": format!("GitHub: {}", if se.is_empty() { "no answer" } else { &se })}),
+        );
+    };
+    if pr["state"] != "OPEN" {
+        return (
+            409,
+            json!({"error": format!("the PR is {}, not open", py_str(pr.get("state")).to_lowercase())}),
+        );
+    }
+    if pr["headRefOid"] != head {
+        let at = py_str(pr.get("headRefOid"));
+        return (
+            409,
+            json!({"error": format!(
+                "head moved: the PR is at {}, not {}; the domain re-runs `podio ready` to re-pin",
+                at.get(..7).unwrap_or(&at),
+                head.get(..7).unwrap_or(head)
+            )}),
+        );
+    }
+    let already = !needs_user_approval(&pr, head, Some(me));
+    let (repo, number) = repo_of(url).unwrap_or_default();
+    if !already {
+        let (ok, _, se) = approve_at(&repo, &number, head);
+        if !ok {
+            return (
+                502,
+                json!({"error": if se.is_empty() { "approving failed".to_string() } else { se }}),
+            );
+        }
+    }
+    let red = if rerun_red_runs {
+        red_checks(pr.get("statusCheckRollup"))
+    } else {
+        Vec::new()
+    };
+    let runs = run_ids(&red);
+    let errors = rerun(&repo, &runs);
+    let names: Vec<String> = red.iter().map(|c| check_name(c)).collect();
+    (
+        200,
+        json!({"already": already, "reruns": runs, "red": names, "rerun_errors": errors,
+               "base": pr.get("baseRefName")}),
+    )
+}
+
+/// The unified diff of `url` from its base to `head`, capped at 400 lines and 200 kB.
+pub(super) fn diff(url: &str, head: &str) -> (u16, Value) {
+    let Some((repo, _)) = repo_of(url) else {
+        return (404, json!({"error": "not a PR"}));
+    };
+    let (ok, so, se) = gh(&[
+        "pr",
+        "view",
+        url,
+        "--json",
+        "baseRefName",
+        "--jq",
+        ".baseRefName",
+    ]);
+    let base = if ok {
+        so.trim().to_string()
+    } else {
+        String::new()
+    };
+    if base.is_empty() {
+        return (
+            502,
+            json!({"error": format!("GitHub: {}", if se.is_empty() { "no base branch" } else { &se })}),
+        );
+    }
+    // Compare diffs the pinned sha itself; `gh pr diff` shows whatever the head is now.
+    let (ok, so, se) = gh(&[
+        "api",
+        "-H",
+        "Accept: application/vnd.github.diff",
+        &format!("repos/{repo}/compare/{base}...{head}"),
+    ]);
+    if !ok {
+        return (
+            502,
+            json!({"error": format!("GitHub: {}", if se.is_empty() { "no diff" } else { &se })}),
+        );
+    }
+    let mut lines: Vec<&str> = so.split('\n').collect();
+    if lines.last() == Some(&"") {
+        lines.pop();
+    }
+    let mut shown = Vec::new();
+    let mut size = 0;
+    for l in lines.iter().take(DIFF_MAX_LINES) {
+        size += l.len() + 1;
+        if size > DIFF_MAX_BYTES {
+            break;
+        }
+        shown.push(*l);
+    }
+    (
+        200,
+        json!({"head": head, "diff": shown.join("\n"), "lines": lines.len(),
+               "truncated": shown.len() < lines.len(), "more": format!("{url}/files")}),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn globs_match_like_fnmatch() {
+        assert!(glob("refs/heads/*", "refs/heads/main"));
+        assert!(glob("refs/heads/rel*", "refs/heads/release/1"));
+        assert!(!glob("refs/heads/dev", "refs/heads/main"));
+        assert!(glob("refs/heads/ma?n", "refs/heads/main"));
+    }
+
+    #[test]
+    fn a_ruleset_applies_by_include_unless_excluded() {
+        let c = json!({"ref_name": {"include": ["~DEFAULT_BRANCH"], "exclude": []}});
+        assert!(ref_matches(&c, "main"));
+        let c = json!({"ref_name": {"include": ["refs/heads/*"], "exclude": ["refs/heads/main"]}});
+        assert!(!ref_matches(&c, "main"));
+        assert!(!ref_matches(&json!({}), "main"));
+    }
+}

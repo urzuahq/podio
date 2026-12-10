@@ -22,7 +22,14 @@ use webauthn_rs::prelude::{
 
 pub(crate) const COOKIE: &str = "__Host-podio_session";
 /// Actions that need a fresh passkey assertion bound to the request, on top of the session.
-pub(crate) const STEP_UP_PATHS: &[&str] = &["/accept", "/approve", "/apply"];
+pub(crate) const STEP_UP_PATHS: &[&str] = &[
+    "/accept",
+    "/approve",
+    "/apply",
+    "/merge",
+    "/approve-merge",
+    "/merge-batch",
+];
 /// Actions where only some cards need a step-up (a policy decision's answer); the action decides.
 const STEP_UP_SOME: &[&str] = &["/answer"];
 /// The `auth` stamp of an action taken with a step-up.
