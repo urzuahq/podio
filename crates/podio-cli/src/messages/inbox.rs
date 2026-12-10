@@ -1,6 +1,7 @@
 use podio_state::{Actor, Collection, State};
 use serde_json::{json, Map, Value};
 
+use super::expiry;
 use super::out::{display, out, truthy};
 use super::{find, read_only, tx, Result};
 use crate::scope::Ctx;
@@ -26,12 +27,15 @@ fn meta_or(st: &State, key: &str, default: Value) -> Value {
     st.meta.get(key).cloned().unwrap_or(default)
 }
 
-fn status(st: &State, me: &Actor) -> Value {
+fn status(st: &State, me: &Actor) -> Result<Value> {
     let me = me.to_string();
+    let w = expiry::window(st)?;
+    let now = super::time::now();
     let mine: Vec<&Value> = st
         .list(Collection::Inbox)
         .iter()
         .filter(|m| m.get("from").and_then(Value::as_str) == Some(&me) && !truthy(m.get("read_at")))
+        .filter(|m| !w.expired(m.get("at"), now))
         .collect();
     let mut o = Map::new();
     o.insert(
@@ -52,7 +56,7 @@ fn status(st: &State, me: &Actor) -> Value {
             .and_then(|m| m.get("at").cloned())
             .unwrap_or(Value::Null),
     );
-    Value::Object(o)
+    Ok(Value::Object(o))
 }
 
 pub(super) fn line(m: &Value) -> String {
@@ -87,7 +91,7 @@ pub(super) fn last(items: &[Value], limit: i64) -> &[Value] {
 pub(super) fn run(ctx: &Ctx, who: &Actor, a: Args) -> Result<()> {
     if a.status {
         let st = read_only(ctx)?.read().map_err(|e| e.to_string())?;
-        out(&status(&st, who));
+        out(&status(&st, who)?);
         return Ok(());
     }
     if matches!(who, Actor::Domain(_)) {
@@ -111,23 +115,30 @@ pub(super) fn run(ctx: &Ctx, who: &Actor, a: Args) -> Result<()> {
         );
         return Ok(());
     }
-    let list = |items: &[Value]| -> Vec<String> {
-        let unread = items.iter().filter(|m| !truthy(m.get("read_at")));
-        if a.all {
+    let list = |st: &State| -> Result<Vec<String>> {
+        let items = st.list(Collection::Inbox);
+        let w = expiry::window(st)?;
+        let now = super::time::now();
+        let unread = items
+            .iter()
+            .filter(|m| !truthy(m.get("read_at")) && !w.expired(m.get("at"), now));
+        Ok(if a.all {
             last(items, a.limit).iter().map(line).collect()
         } else {
             unread.map(line).collect()
-        }
+        })
     };
     let shown = if a.peek {
         let st = read_only(ctx)?.read().map_err(|e| e.to_string())?;
-        list(st.list(Collection::Inbox))
+        list(&st)?
     } else {
         tx(ctx, who, |st| {
-            let shown = list(st.list(Collection::Inbox));
+            let shown = list(st)?;
             let at = podio_state::now();
+            let w = expiry::window(st)?;
+            let now = super::time::now();
             for m in st.list_mut(Collection::Inbox) {
-                if !truthy(m.get("read_at")) {
+                if !truthy(m.get("read_at")) && !w.expired(m.get("at"), now) {
                     if let Some(o) = m.as_object_mut() {
                         o.insert("read_at".into(), at.clone().into());
                     }

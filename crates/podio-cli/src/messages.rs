@@ -9,6 +9,7 @@ use crate::scope::Ctx;
 
 mod cost;
 mod deliver;
+pub(crate) mod expiry;
 mod inbox;
 mod ledger;
 mod out;
@@ -33,6 +34,8 @@ pub(crate) enum Cmd {
     Spend(spend::Args),
     /// Message a roster thread with the standard header, and log it.
     Send(send::Args),
+    /// Message expiry: config | list.
+    Messages(expiry::Args),
     /// Mark a sent message as answered.
     Replied(send::Id),
     #[expect(
@@ -63,6 +66,7 @@ fn dispatch(cmd: Cmd, ctx: &Ctx) -> Result<ExitCode> {
         Cmd::Owed => ledger::run_owed(ctx)?,
         Cmd::Undelivered => ledger::run_undelivered(ctx)?,
         Cmd::Spend(a) => spend::run(ctx, &who, a)?,
+        Cmd::Messages(a) => expiry::run(ctx, &who, a)?,
         Cmd::Send(a) => return send::run(ctx, &who, a),
         Cmd::Replied(a) => send::replied(ctx, &who, a)?,
         Cmd::Delivered(a) => send::delivered(ctx, &who, a)?,

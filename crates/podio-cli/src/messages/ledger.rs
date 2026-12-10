@@ -2,18 +2,18 @@ use podio_state::{Collection, State};
 use serde_json::{Map, Value};
 
 use super::out::{num, out, round, truthy};
-use super::time;
+use super::{expiry, time};
 use super::{read_only, Result};
 use crate::scope::Ctx;
 
-pub(super) fn undelivered(st: &State) -> Vec<&Value> {
+pub(super) fn undelivered_all(st: &State) -> Vec<&Value> {
     st.list(Collection::Messages)
         .iter()
         .filter(|m| m.get("delivered") == Some(&Value::Bool(false)))
         .collect()
 }
 
-pub(super) fn owed(st: &State) -> Vec<&Value> {
+pub(super) fn owed_all(st: &State) -> Vec<&Value> {
     st.list(Collection::Messages)
         .iter()
         .filter(|m| {
@@ -24,9 +24,17 @@ pub(super) fn owed(st: &State) -> Vec<&Value> {
         .collect()
 }
 
+pub(super) fn undelivered(st: &State) -> Result<Vec<&Value>> {
+    expiry::live(st, undelivered_all(st), "sent")
+}
+
+pub(super) fn owed(st: &State) -> Result<Vec<&Value>> {
+    expiry::live(st, owed_all(st), "sent")
+}
+
 pub(super) fn run_undelivered(ctx: &Ctx) -> Result<()> {
     let st = read_only(ctx)?.read().map_err(|e| e.to_string())?;
-    let rows: Vec<Value> = undelivered(&st)
+    let rows: Vec<Value> = undelivered(&st)?
         .into_iter()
         .map(|m| {
             let mut row = Map::new();
@@ -46,7 +54,7 @@ pub(super) fn run_owed(ctx: &Ctx) -> Result<()> {
     let st = read_only(ctx)?.read().map_err(|e| e.to_string())?;
     let now = time::now();
     let mut rows = Vec::new();
-    for m in owed(&st) {
+    for m in owed(&st)? {
         let sent = m
             .get("sent")
             .and_then(Value::as_str)

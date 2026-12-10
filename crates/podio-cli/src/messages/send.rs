@@ -9,7 +9,8 @@ use super::out::{display, out, truthy};
 use super::{find_mut, tx, tx_then, Result};
 use crate::scope::Ctx;
 
-const KINDS: [&str; 6] = [
+const KINDS: [&str; 7] = [
+    "ask",
     "report",
     "request",
     "decision-needed",
@@ -145,7 +146,8 @@ enum Decided {
 pub(super) fn run(ctx: &Ctx, who: &Actor, a: Args) -> Result<ExitCode> {
     if !KINDS.contains(&a.kind.as_str()) {
         return Err(
-            "kind: one of ('report', 'request', 'decision-needed', 'fyi', 'ack', 'reply')".into(),
+            "kind: one of ('ask', 'report', 'request', 'decision-needed', 'fyi', 'ack', 'reply')"
+                .into(),
         );
     }
     let body = if a.message == "-" {
@@ -169,6 +171,10 @@ pub(super) fn run(ctx: &Ctx, who: &Actor, a: Args) -> Result<ExitCode> {
         .clone()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| who.to_string());
+    if matches!(who, Actor::Domain(_)) && sender != who.to_string() {
+        return Err("a domain sends as itself: --from may only name you".into());
+    }
+    let needs_reply = a.needs_reply || a.kind == "ask";
     let reference = a.reference.clone().map_or(Value::Null, Value::String);
     let decided = |st: &mut State| -> Result<Decided> {
         let to = roster_thread(st, &a.to)?;
@@ -218,9 +224,9 @@ pub(super) fn run(ctx: &Ctx, who: &Actor, a: Args) -> Result<ExitCode> {
             }
         }
         let to_central = to.get("tier").and_then(Value::as_str) == Some("central");
-        if matches!(who, Actor::Domain(_)) && !to_central {
+        if matches!(who, Actor::Domain(_)) && !to_central && a.kind != "ask" {
             return Err(
-                "domains message other threads through central: podio send central ...".into(),
+                "domains message other threads through central, or `--kind ask` another domain: podio send central ...".into(),
             );
         }
         let header = format!(
@@ -234,7 +240,7 @@ pub(super) fn run(ctx: &Ctx, who: &Actor, a: Args) -> Result<ExitCode> {
         let text = format!("{header}\n\n{}\n", strip(&body));
         let id = st.next_id();
         let mut m = json!({"id": id, "to": a.to, "kind": a.kind, "ref": reference,
-                           "sent": podio_state::now(), "needs_reply": a.needs_reply,
+                           "sent": podio_state::now(), "needs_reply": needs_reply, "from": sender,
                            "summary": first_line(&body, 120)?, "text": text});
         let thread_id = truthy(to.get("thread_id"));
         if a.print_only || !thread_id {
@@ -254,7 +260,7 @@ pub(super) fn run(ctx: &Ctx, who: &Actor, a: Args) -> Result<ExitCode> {
             to,
             plan: route,
             text,
-            needs_reply: a.needs_reply,
+            needs_reply,
         }))
     };
     let (shown, code, note) = tx_then(ctx, who, decided, |d, st| match d {
