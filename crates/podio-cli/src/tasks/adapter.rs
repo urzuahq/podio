@@ -274,8 +274,9 @@ mod tests {
         path.to_string_lossy().into_owned()
     }
 
+    /// Run through sh, not exec'd: a script exec'd while another test thread's fork holds its write fd fails with ETXTBSY.
     fn provider(path: String) -> Provider {
-        Provider::Command(vec![path])
+        Provider::Command(vec!["/bin/sh".into(), path])
     }
 
     const SECOND: Duration = Duration::from_secs(5);
