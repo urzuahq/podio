@@ -1,13 +1,13 @@
 use podio_state::Collection;
 use serde_json::{json, Map, Value};
 
-use super::clock;
 use super::common::{
     claim, die, domain_of, find, guard_owner, links, log_change, now, obj, out, py_str, repr, text,
     Res,
 };
 use super::derive::todo_open;
 use super::github::{github_ask_repo, merge_repo, parse_merge, Probe};
+use super::{card, clock};
 use crate::scope::Ctx;
 
 #[derive(clap::Args, Clone)]
@@ -30,17 +30,17 @@ pub(crate) struct Fields {
     /// The PR the page's Merge button merges, at this exact head sha.
     #[arg(long, value_name = "URL@SHA")]
     merge: Option<String>,
-    /// An Accept card: REPO BRANCH RECORD. Not supported by this engine yet.
-    #[arg(long, num_args = 3, value_names = ["REPO", "BRANCH", "RECORD"])]
+    /// The record the page's Accept button accepts, as the person who clicks it, on the branch's tip.
+    #[arg(long, num_args = 3, allow_hyphen_values = true, value_names = ["REPO", "BRANCH", "RECORD"])]
     accept: Option<Vec<String>>,
-    /// With --accept: also set this field on the record.
+    /// With --accept: also set this field on the record; repeatable.
     #[arg(long = "set", value_name = "KEY: VALUE")]
     sets: Vec<String>,
-    /// With --accept: add VALUE to KEY on another record.
-    #[arg(long, num_args = 2, value_names = ["RECORD", "KEY: VALUE"])]
+    /// With --accept: add VALUE to KEY on another record (an inverse relation); repeatable.
+    #[arg(long, num_args = 2, allow_hyphen_values = true, value_names = ["RECORD", "KEY: VALUE"])]
     also: Vec<String>,
-    /// An Apply card: REPO BRANCH PATCH. Not supported by this engine yet.
-    #[arg(long, num_args = 3, value_names = ["REPO", "BRANCH", "PATCH"])]
+    /// The patch the page's Apply button commits as the person who clicks it; PATCH is a file or -.
+    #[arg(long, num_args = 3, allow_hyphen_values = true, value_names = ["REPO", "BRANCH", "PATCH"])]
     apply: Option<Vec<String>>,
 }
 
@@ -75,13 +75,26 @@ pub(crate) enum Verb {
     },
 }
 
-fn todo_fields(t: &mut Value, f: &Fields, probe: &Probe) -> Res {
-    if f.accept.is_some() || f.apply.is_some() {
-        return die("--accept and --apply cards are not supported by this engine yet; use the running engine for them");
+/// The `--accept` and `--apply` values, checked against their repos before the transaction opens.
+#[derive(Default)]
+struct Cards {
+    accept: Option<Res<Value>>,
+    apply: Option<Res<Value>>,
+}
+
+impl Cards {
+    fn of(f: &Fields) -> Self {
+        Cards {
+            accept: f
+                .accept
+                .as_deref()
+                .map(|a| card::parse_accept(a, &f.sets, &f.also)),
+            apply: f.apply.as_deref().map(card::parse_apply),
+        }
     }
-    if !f.sets.is_empty() || !f.also.is_empty() {
-        return die("--set and --also go with --accept");
-    }
+}
+
+fn todo_fields(t: &mut Value, f: &Fields, probe: &Probe, cards: Cards) -> Res {
     let o = obj(t);
     for (k, v) in [
         ("why", &f.why),
@@ -106,6 +119,14 @@ fn todo_fields(t: &mut Value, f: &Fields, probe: &Probe) -> Res {
     }
     if let Some(m) = f.merge.as_deref().filter(|m| !m.is_empty()) {
         o.insert("merge".into(), parse_merge(m, probe)?);
+    }
+    if let Some(accept) = cards.accept {
+        o.insert("accept".into(), accept?);
+    } else if !f.sets.is_empty() || !f.also.is_empty() {
+        return die("--set and --also go with --accept");
+    }
+    if let Some(apply) = cards.apply {
+        o.insert("apply".into(), apply?);
     }
     Ok(())
 }
@@ -202,6 +223,11 @@ pub(super) fn run(verb: Verb, ctx: &Ctx) -> Res {
         return Ok(());
     }
     let probe = probe(&verb);
+    let cards = match &verb {
+        Verb::Add { title: Some(t), f } if !t.is_empty() => Cards::of(f),
+        Verb::Set { f, .. } => Cards::of(f),
+        _ => Cards::default(),
+    };
     let result = super::write(ctx, |st, actor| match verb {
         Verb::Add { title, f } => {
             let Some(title) = title.filter(|t| !t.is_empty()) else {
@@ -214,7 +240,7 @@ pub(super) fn run(verb: Verb, ctx: &Ctx) -> Res {
             }
             let id = st.next_id();
             let mut t = json!({"id": id, "title": title, "since": now()});
-            todo_fields(&mut t, &f, &probe)?;
+            todo_fields(&mut t, &f, &probe, cards)?;
             claim(actor, &mut t, "todo")?;
             st.list_mut(Collection::Todos).push(t);
             Ok(json!({"id": id}))
@@ -226,7 +252,7 @@ pub(super) fn run(verb: Verb, ctx: &Ctx) -> Res {
             if let Some(new) = new.filter(|n| !n.is_empty()) {
                 obj(&mut t).insert("title".into(), json!(new));
             }
-            todo_fields(&mut t, &f, &probe)?;
+            todo_fields(&mut t, &f, &probe, cards)?;
             if let Some(dom) = domain_of(actor) {
                 if text(&t, "domain") != Some(dom) {
                     return die("a domain can't hand its task to another domain; ask central");

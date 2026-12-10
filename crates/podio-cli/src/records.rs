@@ -7,6 +7,7 @@ use common::{die, Res};
 
 mod brief;
 mod build;
+mod card;
 pub(crate) mod clock;
 pub(crate) mod common;
 pub(crate) mod config;

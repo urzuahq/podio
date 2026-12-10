@@ -214,3 +214,31 @@ fn the_hook_lets_a_session_start_whatever_goes_wrong() {
     assert_eq!(log.lines().count(), 3, "{log}");
     assert!(log.contains("\"kind\": \"hook.error\""), "{log}");
 }
+
+#[test]
+fn placeholders_lists_each_slot_once_with_its_description() {
+    let k = Kit::new();
+    k.file(
+        "kit/domain.md",
+        "# {{DOMAIN: the name}} {{IF REPLACING: {{OLD: who é}}}}\n",
+    );
+    let o = k.run(&["placeholders", "domain"], "");
+    assert!(o.status.success(), "{}", err(&o));
+    assert_eq!(
+        text(&o),
+        "{\n  \"DOMAIN\": \"the name\",\n  \"IF REPLACING\": \"true to keep this block, false to drop it\",\n  \"OLD\": \"who \\u00e9\"\n}\n"
+    );
+    let o = k.run(&["placeholders", "central"], "");
+    let v: Value = serde_json::from_str(&text(&o)).unwrap();
+    assert!(v["PROMPT_PROFILES"]
+        .as_str()
+        .unwrap()
+        .starts_with("comma list"));
+    assert_eq!(v["DOMAIN"], "");
+    let o = k.run(&["placeholders", "bogus"], "");
+    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(
+        err(&o),
+        "podio: unknown tier 'bogus'; one of central, domain, deploy, host\n"
+    );
+}

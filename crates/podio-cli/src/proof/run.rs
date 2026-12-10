@@ -358,7 +358,7 @@ fn run_bounded(mut cmd: Command, limit: Duration, watched: bool) -> Ran {
 }
 
 /// PATH for git and its hooks: a user service starts with a bare PATH.
-fn tool_path() -> Option<std::ffi::OsString> {
+pub(crate) fn tool_path() -> Option<std::ffi::OsString> {
     let home = PathBuf::from(std::env::var_os("HOME")?);
     let mut paths: Vec<PathBuf> = std::env::var_os("PATH").map_or_else(
         || vec!["/usr/bin".into(), "/bin".into()],

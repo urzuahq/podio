@@ -57,26 +57,14 @@ pub(crate) fn handed_off(known: &clap::Command) -> bool {
             .is_some_and(|e| !is_self(Path::new(&e)))
 }
 
-/// Forms this engine doesn't carry out yet, as `(command, subcommand, flag)`; an empty part
-/// matches anything.
-const UNPORTED: &[(&str, &str, &str)] = &[
-    ("todo", "add", "--accept"),
-    ("todo", "add", "--apply"),
-    ("todo", "set", "--accept"),
-    ("todo", "set", "--apply"),
-    ("page", "passkeys", ""),
-];
+/// Subcommands this engine doesn't carry out yet, as `(command, subcommand)`.
+const UNPORTED: &[(&str, &str)] = &[("page", "passkeys")];
 
 fn unported_form(args: &[OsString]) -> bool {
     let words: Vec<&str> = args.iter().filter_map(|a| a.to_str()).collect();
-    UNPORTED.iter().any(|(c, v, flag)| {
-        words.first() == Some(c)
-            && (v.is_empty() || words.get(1) == Some(v))
-            && (flag.is_empty()
-                || words
-                    .iter()
-                    .any(|w| w == flag || w.strip_prefix(flag).is_some_and(|r| r.starts_with('='))))
-    })
+    UNPORTED
+        .iter()
+        .any(|(c, v)| words.first() == Some(c) && words.get(1) == Some(v))
 }
 
 /// Leading `--scope`/`-s` and `--as` options, as the variables they stand for, and the arguments
@@ -158,12 +146,11 @@ mod tests {
     }
 
     #[test]
-    fn unported_card_forms_are_handed_off() {
-        assert!(unported_form(&os(&[
+    fn only_unported_subcommands_are_handed_off() {
+        assert!(!unported_form(&os(&[
             "todo", "add", "t", "--apply", "r", "b", "p"
         ])));
-        assert!(unported_form(&os(&["todo", "add", "t", "--accept=x"])));
-        assert!(!unported_form(&os(&["todo", "add", "t"])));
+        assert!(!unported_form(&os(&["todo", "set", "1", "--accept=x"])));
         assert!(!unported_form(&os(&["todo", "list"])));
         assert!(!unported_form(&os(&[
             "thread",

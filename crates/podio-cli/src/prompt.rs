@@ -14,6 +14,7 @@ use crate::records::common::{dumps, repr};
 const TIERS: [&str; 4] = ["central", "domain", "deploy", "host"];
 const PROFILES_KEY: &str = "PROMPT_PROFILES";
 pub(crate) const MARK_NEEDLE: &str = "orch-prompt";
+const PROFILES_DESC: &str = "comma list of prompt profiles appended to the core, from orchestration/prompt-profiles/ (absent means \"code\"; \"\" or \"none\" means core only)";
 const RELOADED: &str = "Your standing instructions, re-loaded from the orchestration kit. They override anything older in this conversation.\n\n";
 
 #[derive(clap::Subcommand)]
@@ -29,6 +30,11 @@ pub(crate) enum Cmd {
         #[arg(long)]
         allow_unfilled: bool,
     },
+    /// List the {{...}} slots a tier's prompt needs, each with its description.
+    Placeholders {
+        /// central, domain, deploy, host, or handoff.
+        tier: String,
+    },
     /// Hook run when a session starts: re-load a launched thread's filled prompt after compact, resume or clear.
     PromptHook,
 }
@@ -42,6 +48,16 @@ pub(crate) fn run(cmd: Cmd) -> ExitCode {
         } => match render(&tier, vars.as_deref(), allow_unfilled) {
             Ok(text) => {
                 print!("{text}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("podio: {e}");
+                ExitCode::from(1)
+            }
+        },
+        Cmd::Placeholders { tier } => match placeholders(&tier) {
+            Ok(text) => {
+                println!("{text}");
                 ExitCode::SUCCESS
             }
             Err(e) => {
@@ -236,6 +252,60 @@ fn fill(
     }
     out.push_str(&text[i..]);
     Ok(out)
+}
+
+/// Every slot in `text` with its description, first mention first; an `IF` block's condition
+/// before the slots inside it.
+fn keys(text: &str, out: &mut Vec<(String, String)>) -> Result<(), String> {
+    fn add(out: &mut Vec<(String, String)>, k: String, v: &str) {
+        if !out.iter().any(|(x, _)| *x == k) {
+            out.push((k, v.to_string()));
+        }
+    }
+    for (_, _, inner) in scan(text)? {
+        if inner.starts_with("IF ") {
+            let (cond, body) = split_if(inner);
+            add(out, cond, "true to keep this block, false to drop it");
+            keys(body, out)?;
+        } else {
+            let (key, desc) = inner.split_once(':').unwrap_or((inner, ""));
+            add(out, key.trim().to_string(), desc.trim());
+        }
+    }
+    Ok(())
+}
+
+/// `podio placeholders <tier>`: the slots as `json.dumps(..., indent=2)` prints them.
+fn placeholders(tier: &str) -> Result<String, String> {
+    let mut out = Vec::new();
+    if tier == "central" {
+        out.push((PROFILES_KEY.to_string(), PROFILES_DESC.to_string()));
+    }
+    keys(&tier_text(&kit()?, tier, &["code".to_string()])?, &mut out)?;
+    if out.is_empty() {
+        return Ok("{}".into());
+    }
+    let lines: Vec<String> = out
+        .iter()
+        .map(|(k, v)| format!("  {}: {}", ascii_json(k), ascii_json(v)))
+        .collect();
+    Ok(format!("{{\n{}\n}}", lines.join(",\n")))
+}
+
+/// A JSON string with every non-ASCII character escaped, as Python's `json.dumps` writes it.
+fn ascii_json(s: &str) -> String {
+    let mut out = String::new();
+    for c in Value::String(s.into()).to_string().chars() {
+        if c.is_ascii() {
+            out.push(c);
+        } else {
+            let mut buf = [0u16; 2];
+            for u in c.encode_utf16(&mut buf) {
+                out.push_str(&format!("\\u{u:04x}"));
+            }
+        }
+    }
+    out
 }
 
 fn read(path: &Path) -> Result<String, String> {
