@@ -4,7 +4,7 @@ Status: Planned
 Phase: 7
 Track: rust-port
 Depends-on: MILE-3, MILE-4, MILE-5
-Target: 2027-01-29
+Target: 2027-01-04
 ---
 # 6 — Cutover: urzuahq runs the Rust podio and the Python kit stops
 
@@ -26,3 +26,4 @@ The point of the port (ADR-1, ADR-2): one engine, one binary, one name.
 > | Date | Change | Class |
 > |---|---|---|
 > | 2026-12-09 | Initial record. | **structural** |
+> | 2026-12-10 | Target moved by RFC-5. | **editorial** |
