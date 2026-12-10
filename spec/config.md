@@ -62,6 +62,8 @@ Every number the engine uses is a key with a default. A key is read from **repo 
 | `strategies.<name>.duration` | `duration` | `72h` | `scope` | how long a posted task stays open when the task names no deadline |
 | `strategies.<name>.timeout` | `integer` | `300` | `scope` | seconds one adapter call may run |
 | `strategies.<name>.spend.runner_cap` | `amount` | `unset` | `scope` | the largest reward one dispatched task may carry; unset refuses none |
+| `strategies.<name>.spend.budget` | `amount` | `unset` | `scope` | the most podio confirms in payouts under this strategy, all tasks together; unset refuses none |
+| `strategies.<name>.payout` | `enum` | `confirm` | `scope` | confirm: the market pays only when podio task confirm does; auto: the market pays on its own and confirm verifies |
 | `hosts.connect_timeout` | `duration` | `6s` | `scope` | how long ssh waits to connect to a host |
 | `hosts.probe_timeout` | `duration` | `25s` | `scope` | how long one host's health probe may run |
 | `hosts.disk_warn_percent` | `integer` | `10` | `scope` | a disk with less than this percent free is a warning |

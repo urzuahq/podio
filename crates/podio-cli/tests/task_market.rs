@@ -1,10 +1,11 @@
-//! `podio task dispatch|status|collect` end to end against a mock Task Market CLI.
+//! `podio task dispatch|status|collect|confirm|cancel` end to end against a mock market.
 //!
 //! This binary runs without the libtest harness: run with `MOCK_TASKMARKET_STATE` set, it is the
 //! mock `taskmarket`, keeping its tasks in that directory and answering in the CLI's envelope
 //! (`{"ok":true,"data":...}` on stdout, `{"ok":false,"error":...}` on stderr with exit 1).
-//! Otherwise it runs the tests below, pointing podio at a script that re-runs this binary as the
-//! mock.
+//! Run with `MOCK_ADAPTER_STATE` set, it is a mock market behind the adapter protocol whose
+//! review gates the payout, as confirm needs. Otherwise it runs the tests below, pointing podio
+//! at scripts that re-run this binary as either mock.
 //!
 //! Shapes come from the real CLI's read-only answers on base-sepolia (`task get`,
 //! `task submissions`, `task search`) and its source; the `pull_request` artifact's `details` and
@@ -39,6 +40,10 @@ fn main() {
     if let Some(dir) = std::env::var_os("MOCK_TASKMARKET_STATE") {
         let args: Vec<String> = std::env::args().skip(1).collect();
         std::process::exit(mock::run(Path::new(&dir), &args));
+    }
+    if let Some(dir) = std::env::var_os("MOCK_ADAPTER_STATE") {
+        let verb = std::env::args().nth(1).unwrap_or_default();
+        std::process::exit(adapter_mock::run(Path::new(&dir), &verb));
     }
     let tests: &[(&str, fn())] = &[
         (
@@ -84,6 +89,30 @@ fn main() {
         (
             "a_review_strategy_sends_its_floor_with_the_task",
             a_review_strategy_sends_its_floor_with_the_task,
+        ),
+        (
+            "confirm_pays_once_and_records_the_ref",
+            confirm_pays_once_and_records_the_ref,
+        ),
+        (
+            "every_refusal_sends_nothing_to_the_market",
+            every_refusal_sends_nothing_to_the_market,
+        ),
+        (
+            "a_payout_that_does_not_match_the_review_is_recorded_loudly",
+            a_payout_that_does_not_match_the_review_is_recorded_loudly,
+        ),
+        (
+            "auto_payout_is_verified_not_sent",
+            auto_payout_is_verified_not_sent,
+        ),
+        (
+            "an_evaluator_task_is_verified_never_accepted",
+            an_evaluator_task_is_verified_never_accepted,
+        ),
+        (
+            "cancel_refunds_until_someone_is_paid",
+            cancel_refunds_until_someone_is_paid,
         ),
     ];
     let filter: Vec<String> = std::env::args()
@@ -195,6 +224,8 @@ mod mock {
                 Some(t) => ok(t["submissions"].clone(), None),
                 None => fail(&format!("Task not found: {id}")),
             },
+            ["task", "accept", id, ..] => accept(dir, id, args, key.as_deref()),
+            ["task", "cancel", id] => cancel(dir, id, key.as_deref()),
             _ => fail(&format!("the mock doesn't answer {rest:?}")),
         }
     }
@@ -368,6 +399,62 @@ mod mock {
         )
     }
 
+    /// `task accept`: settles the escrow to one submission's worker, as the award records it.
+    fn accept(dir: &Path, id: &str, args: &[String], key: Option<&str>) -> i32 {
+        let Some(mut t) = load(dir, id) else {
+            return fail(&format!("Task not found: {id}"));
+        };
+        let sub_id = flag(args, "--submission");
+        let worker = flag(args, "--worker");
+        if sub_id.is_none() && worker.is_none() {
+            return fail("Pass --worker <addr>, --submission <id>, or both.");
+        }
+        if t["status"] != "open" {
+            return fail("Accept is not available for this task in its current state.");
+        }
+        let subs = t["submissions"].as_array().cloned().unwrap_or_default();
+        let Some(sub) = subs.iter().find(|s| {
+            sub_id.is_none_or(|i| s["id"] == i)
+                && worker.is_none_or(|w| {
+                    s["workerAddress"]
+                        .as_str()
+                        .is_some_and(|a| a.eq_ignore_ascii_case(w))
+                })
+        }) else {
+            return fail("No matching submission for that worker");
+        };
+        let fee = t["reward"].as_str().unwrap().parse::<u64>().unwrap() / 20;
+        let gross = t["reward"].as_str().unwrap().parse::<u64>().unwrap();
+        t["status"] = json!("completed");
+        t["phase"] = json!("resolved");
+        t["awards"] = json!([{
+            "workerAddress": sub["workerAddress"].as_str().unwrap().to_lowercase(),
+            "workerAgentId": sub["workerAgentId"], "workerActorType": "agent", "rank": 1,
+            "isPrimary": true, "grossAmount": gross.to_string(),
+            "workerPayment": (gross - fee).to_string(), "platformFee": fee.to_string(),
+            "settlementTxHash": "0x39794204a7cf5c379e06ac92880e546a97a429add6bdf4f7f2a2b243b5809d13",
+            "settledAt": "2026-12-10T12:00:00.000Z", "rating": null, "submissionId": sub["id"],
+        }]);
+        save(dir, &t);
+        ok(json!({"accepted": true, "submissionId": sub["id"]}), key)
+    }
+
+    /// `task cancel`: refunds the escrow of a task still open.
+    fn cancel(dir: &Path, id: &str, key: Option<&str>) -> i32 {
+        let Some(mut t) = load(dir, id) else {
+            return fail(&format!("Task not found: {id}"));
+        };
+        if t["status"] != "open" {
+            return fail("Task is not open; only an open task can be cancelled");
+        }
+        t["status"] = json!("cancelled");
+        save(dir, &t);
+        ok(
+            json!({"cancelled": true, "txHash": "0x7e1f00000000000000000000000000000000000000000000000000000000c0de"}),
+            key,
+        )
+    }
+
     /// `task get`: the stored task with the fields the CLI derives.
     fn detail(t: &Value) -> Value {
         let mut d = t.clone();
@@ -387,6 +474,131 @@ mod mock {
         d
     }
 }
+
+/// A mock market behind the adapter protocol, one JSON file per handle, that reports a review.
+mod adapter_mock {
+    use super::{json, Path, Value};
+    use std::fs;
+    use std::io::Read;
+
+    pub(super) fn path(dir: &Path, handle: &str) -> std::path::PathBuf {
+        dir.join(format!("{handle}.json"))
+    }
+
+    pub(super) fn load(dir: &Path, handle: &str) -> Value {
+        serde_json::from_str(&fs::read_to_string(path(dir, handle)).unwrap()).unwrap()
+    }
+
+    pub(super) fn save(dir: &Path, handle: &str, v: &Value) {
+        fs::write(path(dir, handle), v.to_string()).unwrap();
+    }
+
+    fn answer(v: &Value) -> i32 {
+        println!("{v}");
+        0
+    }
+
+    fn state_of(m: &Value) -> &'static str {
+        if !m["paid"].is_null() {
+            "accepted"
+        } else if m["cancelled"] == true {
+            "cancelled"
+        } else if m["submissions"].as_array().is_some_and(|s| !s.is_empty()) {
+            "submitted"
+        } else {
+            "open"
+        }
+    }
+
+    pub(super) fn run(dir: &Path, verb: &str) -> i32 {
+        let mut input = String::new();
+        std::io::stdin().read_to_string(&mut input).unwrap();
+        let req: Value = serde_json::from_str(&input).unwrap_or(Value::Null);
+        let mut log = fs::read_to_string(dir.join("calls.jsonl")).unwrap_or_default();
+        log.push_str(&format!("{}\n", json!({"verb": verb, "request": req})));
+        fs::write(dir.join("calls.jsonl"), log).unwrap();
+        if verb == "dispatch" {
+            let handle = format!("job-{}", req["task"]["id"].as_str().unwrap());
+            save(
+                dir,
+                &handle,
+                &json!({"submissions": [], "winner": null, "review": null,
+                        "reviewer_trust": null, "paid": null, "cancelled": false}),
+            );
+            return answer(&json!({"handle": handle, "state": "open"}));
+        }
+        let handle = req["handle"].as_str().unwrap();
+        let mut m = load(dir, handle);
+        match verb {
+            "status" => answer(&json!({"state": state_of(&m), "next": "mock"})),
+            "collect" => {
+                let winner = m["winner"].as_str().unwrap_or_default().to_string();
+                let subs: Vec<Value> = m["submissions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|s| {
+                        let mut s = s.clone();
+                        s["winner"] = json!(s["id"] == winner.as_str());
+                        s
+                    })
+                    .collect();
+                let deliverable = subs
+                    .iter()
+                    .find(|s| s["winner"] == true)
+                    .map_or(Value::Null, |s| s["pull_request"].clone());
+                answer(&json!({
+                    "state": state_of(&m), "deliverable": deliverable, "submissions": subs,
+                    "review": m["review"], "reviewer_trust": m["reviewer_trust"], "payout": m["paid"],
+                }))
+            }
+            "confirm" => {
+                if m["fail_confirm"] == true {
+                    m["fail_confirm"] = json!(false);
+                    save(dir, handle, &m);
+                    println!(
+                        "{}",
+                        json!({"error": "payment pending; retry with the same key"})
+                    );
+                    return 1;
+                }
+                if m["paid"].is_null() {
+                    let over = m["pay"].clone();
+                    let pick = |k: &str, from: &str| {
+                        if over[k].is_null() {
+                            req[from].clone()
+                        } else {
+                            over[k].clone()
+                        }
+                    };
+                    m["paid"] = json!({
+                        "state": "settled", "ref": "0xpaid",
+                        "submission": pick("submission", "submission"), "to": pick("to", "worker"),
+                        "amount": pick("amount", "amount"), "currency": req["currency"],
+                    });
+                    save(dir, handle, &m);
+                }
+                answer(&json!({"state": "accepted", "ref": m["paid"]["ref"]}))
+            }
+            "cancel" => {
+                if !m["paid"].is_null() {
+                    println!("{}", json!({"error": "already paid"}));
+                    return 1;
+                }
+                m["cancelled"] = json!(true);
+                save(dir, handle, &m);
+                answer(&json!({"state": "cancelled", "ref": "0xrefund"}))
+            }
+            _ => {
+                println!("{}", json!({"error": format!("no verb {verb}")}));
+                1
+            }
+        }
+    }
+}
+
+const OTHER: &str = "0x00000000000000000000000000000000000000b0";
+const MOVED: &str = "1111111111111111111111111111111111111111";
 
 /// A worker submits a pull request to a mock task, as `task submit` would record it.
 fn worker_submits(market: &Path, task: &str, repo: &str, pr: u64, worker: &str) -> String {
@@ -453,6 +665,17 @@ fn reviewer_record(market: &Path, who: &str, completed: u64, rated: u64, average
     .unwrap();
 }
 
+/// Runs the mock Task Market CLI as a person would at a terminal.
+fn by_hand(e: &Env, args: &[&str]) -> Value {
+    let o = Command::new(e.dir.join("taskmarket"))
+        .args(["--network", "base-sepolia"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    serde_json::from_slice(&o.stdout).unwrap()
+}
+
 struct Env {
     dir: PathBuf,
 }
@@ -474,7 +697,31 @@ impl Env {
         )
         .unwrap();
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::create_dir_all(dir.join("reviewed")).unwrap();
+        let adapter = dir.join("reviewed-adapter");
+        fs::write(
+            &adapter,
+            format!(
+                "#!/bin/sh\nMOCK_ADAPTER_STATE='{}' exec '{}' \"$@\"\n",
+                dir.join("reviewed").display(),
+                std::env::current_exe().unwrap().display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&adapter, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::create_dir_all(dir.join("bin")).unwrap();
+        let gh = dir.join("bin/gh");
+        fs::write(
+            &gh,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> '{d}/gh-calls'\ncat '{d}/gh-head.json' 2>/dev/null || {{ echo 'gh: Not Found (HTTP 404)' >&2; exit 1; }}\n",
+                d = dir.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
         let e = Env { dir };
+        e.set_head(HEAD);
         e.ok(
             "central",
             &[
@@ -495,7 +742,14 @@ impl Env {
         Command::new(env!("CARGO_BIN_EXE_podio"))
             .args(args)
             .env_clear()
-            .env("PATH", std::env::var("PATH").unwrap_or_default())
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    self.dir.join("bin").display(),
+                    std::env::var("PATH").unwrap_or_default()
+                ),
+            )
             .env("HOME", self.dir.join("home"))
             .env("PODIO_STATE_ROOT", self.dir.join("state"))
             .env("PODIO_SCOPE", "t")
@@ -550,6 +804,111 @@ impl Env {
         let path = self.dir.join(format!("{name}.json"));
         fs::write(&path, v.to_string()).unwrap();
         path.to_string_lossy().into_owned()
+    }
+
+    fn set_head(&self, head: &str) {
+        fs::write(
+            self.dir.join("gh-head.json"),
+            json!({"headRefOid": head}).to_string(),
+        )
+        .unwrap();
+    }
+
+    fn reviewed(&self) -> PathBuf {
+        self.dir.join("reviewed")
+    }
+
+    /// Calls the review-reporting mock market answered, by verb.
+    fn adapter_calls(&self, verb: &str) -> Vec<Value> {
+        fs::read_to_string(self.reviewed().join("calls.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .filter(|c| c["verb"] == verb)
+            .collect()
+    }
+
+    /// The `market` strategy: outsourced, behind the review-reporting mock adapter.
+    fn use_reviewed_market(&self) {
+        let adapter = self.dir.join("reviewed-adapter");
+        for (k, v) in [
+            ("strategies.market.kind", "outsourced"),
+            ("strategies.market.provider", "command"),
+            ("strategies.market.command", adapter.to_str().unwrap()),
+        ] {
+            self.ok("central", &["config", "set", k, v]);
+        }
+        domains(self);
+    }
+
+    /// Dispatches `id` to `market`; two pull requests come in, `REVIEWER` approves `s1`, collect
+    /// pins it and `podio settle` verifies it by the review. Returns the handle.
+    fn reviewed_task(&self, id: &str, edit: impl FnOnce(&mut Value)) -> String {
+        let file = self.task_file(id, &json!({}));
+        let d = self.ok(
+            "central",
+            &[
+                "task",
+                "dispatch",
+                &file,
+                "--strategy",
+                "market",
+                "--domain",
+                "api",
+            ],
+        );
+        let handle = d["handle"].as_str().unwrap().to_string();
+        let pr = |n: u64, head: &str| json!({"repo": "Example/App", "pr": format!("https://github.com/example/app/pull/{n}"), "head": head});
+        let mut m = adapter_mock::load(&self.reviewed(), &handle);
+        m["submissions"] = json!([
+            {"id": "s1", "worker": WORKER, "pull_request": pr(7, HEAD)},
+            {"id": "s2", "worker": OTHER, "pull_request": pr(8, MOVED)},
+        ]);
+        m["winner"] = json!("s1");
+        m["review"] = json!({"reviewer": REVIEWER, "verdict": "approve", "submission": "s1"});
+        m["reviewer_trust"] = json!({"completed_jobs": 7, "rating": 4.5, "source": "mock market"});
+        edit(&mut m);
+        adapter_mock::save(&self.reviewed(), &handle, &m);
+        let c = self.ok("central", &["task", "collect", id]);
+        assert_eq!(c["state"], "collected", "{c}");
+        let file = review_settlement(self, id, REVIEWER, "s1");
+        let o = settle(self, &file);
+        assert_eq!(o.status.code(), Some(0), "{}", line(&o));
+        let row = self.ok("central", &["task", "show", id]);
+        assert_eq!(row["state"], "verified", "{row}");
+        handle
+    }
+
+    /// The JSON a refused command printed on stdout.
+    fn refusal(&self, args: &[&str]) -> Value {
+        let o = self.run("central", args);
+        assert_eq!(
+            o.status.code(),
+            Some(1),
+            "{args:?} should be refused: {}{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        );
+        serde_json::from_slice(&o.stdout).unwrap_or_else(|_| {
+            panic!(
+                "{args:?}: no JSON: {}{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            )
+        })
+    }
+
+    fn refused_events(&self) -> Vec<Value> {
+        let log = self.ok("central", &["log", "--kind", "task.refused", "--json"]);
+        log.as_array()
+            .into_iter()
+            .flatten()
+            .map(|ev| {
+                let mut v = ev["payload"].clone();
+                v["key"] = ev["key"].clone();
+                v
+            })
+            .collect()
     }
 
     fn calls(&self) -> Vec<Value> {
@@ -667,7 +1026,11 @@ fn dispatch_status_collect_end_to_end() {
     assert!(c["untrusted"].is_string(), "{c}");
 
     worker_submits(&e.market(), &handle, "someone/else", 9, worker);
-    award(&e.market(), &handle, None, worker);
+    by_hand(&e, &["task", "accept", &handle, "--worker", worker]);
+    let mut t = mock::load(&e.market(), &handle).unwrap();
+    t["awards"][0]["submissionId"] = Value::Null;
+    mock::save(&e.market(), &t);
+
     let s = e.ok("central", &["task", "status", "T-1"]);
     assert_eq!(
         (&s["state"], &s["market_state"]),
@@ -723,11 +1086,18 @@ fn dispatch_status_collect_end_to_end() {
     assert!(again.contains("already collected"), "{again}");
 
     let before = e.calls().len();
-    for verb in ["confirm", "cancel"] {
-        let r = e.refused("central", &["task", verb, "T-1"]);
-        assert!(r.contains("isn't built yet") && r.contains(&handle), "{r}");
-    }
+    let r = e.refusal(&["task", "confirm", "T-1"]);
+    assert_eq!(
+        (&r["reason"], &r["sent"]),
+        (&json!("not_ready"), &json!(false)),
+        "collected is not settled by review: {r}"
+    );
+    let r = e.refusal(&["task", "cancel", "T-1"]);
+    assert_eq!(r["reason"], "already_paid", "{r}");
     assert_eq!(e.calls().len(), before, "confirm and cancel call nothing");
+    let refused = e.refused_events();
+    assert_eq!(refused.len(), 2, "{refused:?}");
+    assert_eq!(refused[0]["key"], "T-1", "{refused:?}");
 
     let log = e.ok("central", &["log", "--kind", "task.update", "--json"]);
     assert!(!log.is_null(), "task changes are logged");
@@ -1437,4 +1807,486 @@ fn a_review_strategy_sends_its_floor_with_the_task() {
     );
     let row = e.ok("central", &["task", "show", "G"]);
     assert_eq!(row["review_policy"], sent["review"], "{row}");
+}
+
+fn confirm_pays_once_and_records_the_ref() {
+    let e = Env::new("confirm");
+    e.use_reviewed_market();
+    e.reviewed_task("T-P", |_| {});
+    let c = e.ok("central", &["task", "confirm", "T-P"]);
+    assert_eq!(
+        (&c["paid"], &c["sent"]),
+        (&json!(true), &json!(true)),
+        "{c}"
+    );
+    assert_eq!(c["payout_ref"], "0xpaid", "{c}");
+    let confirms = e.adapter_calls("confirm");
+    assert_eq!(confirms.len(), 1, "{confirms:?}");
+    let sent = &confirms[0]["request"];
+    assert_eq!(
+        (
+            &sent["handle"],
+            &sent["submission"],
+            &sent["worker"],
+            &sent["amount"]
+        ),
+        (
+            &json!("job-T-P"),
+            &json!("s1"),
+            &json!(WORKER),
+            &json!("1.5")
+        ),
+        "{sent}"
+    );
+    assert_eq!(sent["head"], HEAD, "{sent}");
+    let key = sent["idempotency_key"].as_str().unwrap().to_string();
+    assert_eq!(key.len(), 36, "{sent}");
+
+    let row = e.ok("central", &["task", "show", "T-P"]);
+    assert_eq!(row["payout_ref"], "0xpaid", "{row}");
+    let payout = &row["payout"];
+    assert_eq!(
+        (
+            &payout["state"],
+            &payout["by"],
+            &payout["submission"],
+            &payout["mode"]
+        ),
+        (
+            &json!("verified"),
+            &json!("central"),
+            &json!("s1"),
+            &json!("confirm")
+        ),
+        "{row}"
+    );
+    assert_eq!(payout["key"], key.as_str(), "{row}");
+    let gh = fs::read_to_string(e.dir.join("gh-calls")).unwrap();
+    assert!(
+        gh.contains("pr view https://github.com/example/app/pull/7 --json headRefOid"),
+        "{gh}"
+    );
+
+    let again = e.ok("central", &["task", "confirm", "T-P"]);
+    assert_eq!(
+        (&again["already"], &again["sent"]),
+        (&json!(true), &json!(false)),
+        "{again}"
+    );
+    assert_eq!(e.adapter_calls("confirm").len(), 1, "a re-run pays nothing");
+
+    // A crash after the market paid but before podio recorded it: the re-run reads the payout
+    // back from the market and records it, without paying again.
+    e.reviewed_task("T-Q", |_| {});
+    let mut m = adapter_mock::load(&e.reviewed(), "job-T-Q");
+    m["paid"] = json!({"state": "settled", "ref": "0xearlier", "submission": "s1", "to": WORKER,
+                       "amount": "1.5", "currency": "USDC"});
+    adapter_mock::save(&e.reviewed(), "job-T-Q", &m);
+    let c = e.ok("central", &["task", "confirm", "T-Q"]);
+    assert_eq!(
+        (&c["paid"], &c["sent"]),
+        (&json!(true), &json!(false)),
+        "{c}"
+    );
+    assert_eq!(c["payout_ref"], "0xearlier", "{c}");
+    assert_eq!(e.adapter_calls("confirm").len(), 1, "nothing more was sent");
+
+    // The market refuses partway: the row stays `sending`, and the re-run re-presents the same
+    // write under the same key.
+    e.reviewed_task("T-S", |m| m["fail_confirm"] = json!(true));
+    let r = e.refusal(&["task", "confirm", "T-S"]);
+    assert!(
+        r["error"].as_str().unwrap().contains("payment pending"),
+        "{r}"
+    );
+    let row = e.ok("central", &["task", "show", "T-S"]);
+    assert_eq!(row["payout"]["state"], "sending", "{row}");
+    let c = e.ok("central", &["task", "confirm", "T-S"]);
+    assert_eq!(
+        (&c["paid"], &c["sent"]),
+        (&json!(true), &json!(true)),
+        "{c}"
+    );
+    let tries: Vec<Value> = e
+        .adapter_calls("confirm")
+        .into_iter()
+        .filter(|c| c["request"]["handle"] == "job-T-S")
+        .collect();
+    assert_eq!(tries.len(), 2, "{tries:?}");
+    assert_eq!(
+        tries[0]["request"]["idempotency_key"], tries[1]["request"]["idempotency_key"],
+        "{tries:?}"
+    );
+}
+
+fn every_refusal_sends_nothing_to_the_market() {
+    let e = Env::new("refuse-confirm");
+    e.use_reviewed_market();
+    let refuse = |id: &str, reason: &str| {
+        let r = e.refusal(&["task", "confirm", id]);
+        assert_eq!(
+            (&r["reason"], &r["sent"]),
+            (&json!(reason), &json!(false)),
+            "{r}"
+        );
+        assert!(
+            e.adapter_calls("confirm").is_empty(),
+            "{id}: the market saw a confirm"
+        );
+        r
+    };
+
+    let file = e.task_file("T-N", &json!({}));
+    e.ok(
+        "central",
+        &[
+            "task",
+            "dispatch",
+            &file,
+            "--strategy",
+            "market",
+            "--domain",
+            "api",
+        ],
+    );
+    refuse("T-N", "not_ready");
+
+    e.reviewed_task("T-F", |_| {});
+    let floor = "strategies.market.trust.floor.min_completed_jobs";
+    e.ok("central", &["config", "set", floor, "10"]);
+    let r = refuse("T-F", "reviewer_below_floor");
+    assert!(r["error"].as_str().unwrap().contains("under 10"), "{r}");
+    e.ok("central", &["config", "set", floor, "5"]);
+
+    e.reviewed_task("T-D", |_| {});
+    let mut m = adapter_mock::load(&e.reviewed(), "job-T-D");
+    m["reviewer_trust"] = json!({"completed_jobs": 7, "rating": 1.0, "source": "mock market"});
+    adapter_mock::save(&e.reviewed(), "job-T-D", &m);
+    let r = refuse("T-D", "reviewer_dropped");
+    assert!(
+        r["error"]
+            .as_str()
+            .unwrap()
+            .contains("re-read just before paying"),
+        "{r}"
+    );
+
+    e.reviewed_task("T-M", |m| m["winner"] = json!("s2"));
+    let r = refuse("T-M", "payout_mismatch");
+    assert!(
+        r["error"]
+            .as_str()
+            .unwrap()
+            .contains("winner is submission s2"),
+        "{r}"
+    );
+
+    e.reviewed_task("T-R", |_| {});
+    let mut m = adapter_mock::load(&e.reviewed(), "job-T-R");
+    m["review"]["submission"] = json!("s2");
+    adapter_mock::save(&e.reviewed(), "job-T-R", &m);
+    let r = refuse("T-R", "payout_mismatch");
+    assert!(
+        r["error"].as_str().unwrap().contains("chose submission s2"),
+        "the market's review changed after settle: {r}"
+    );
+
+    e.reviewed_task("T-H", |_| {});
+    e.set_head(MOVED);
+    let r = refuse("T-H", "head_moved");
+    assert_eq!(r["detail"]["now"], MOVED, "{r}");
+    e.set_head(HEAD);
+
+    e.ok(
+        "central",
+        &["config", "set", "strategies.market.spend.runner_cap", "1"],
+    );
+    e.reviewed_task("T-C", |_| {});
+    let r = refuse("T-C", "over_cap");
+    assert!(
+        r["error"].as_str().unwrap().contains("runner_cap of 1"),
+        "{r}"
+    );
+    e.ok(
+        "central",
+        &["config", "set", "strategies.market.spend.runner_cap", "100"],
+    );
+
+    e.ok(
+        "central",
+        &["config", "set", "strategies.market.spend.budget", "2"],
+    );
+    e.reviewed_task("T-B1", |_| {});
+    e.reviewed_task("T-B2", |_| {});
+    e.ok("central", &["task", "confirm", "T-B1"]);
+    assert_eq!(e.adapter_calls("confirm").len(), 1, "T-B1 was paid");
+    let r = e.refusal(&["task", "confirm", "T-B2"]);
+    assert_eq!(r["reason"], "over_budget", "{r}");
+    assert_eq!(
+        (&r["detail"]["spent"], &r["detail"]["budget"]),
+        (&json!("1.5"), &json!("2")),
+        "{r}"
+    );
+    assert_eq!(e.adapter_calls("confirm").len(), 1, "T-B2 sent nothing");
+
+    let reasons: Vec<Value> = e
+        .refused_events()
+        .iter()
+        .map(|ev| json!([ev["key"], ev["reason"]]))
+        .collect();
+    assert_eq!(
+        reasons,
+        vec![
+            json!(["T-N", "not_ready"]),
+            json!(["T-F", "reviewer_below_floor"]),
+            json!(["T-D", "reviewer_dropped"]),
+            json!(["T-M", "payout_mismatch"]),
+            json!(["T-R", "payout_mismatch"]),
+            json!(["T-H", "head_moved"]),
+            json!(["T-C", "over_cap"]),
+            json!(["T-B2", "over_budget"]),
+        ],
+        "each refusal is a task.refused event"
+    );
+}
+
+fn a_payout_that_does_not_match_the_review_is_recorded_loudly() {
+    let e = Env::new("mismatch");
+    e.use_reviewed_market();
+    e.reviewed_task("T-X", |m| m["pay"] = json!({"to": OTHER}));
+    let o = e.run("central", &["task", "confirm", "T-X"]);
+    assert_eq!(o.status.code(), Some(1), "a mismatch exits 1");
+    let r: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(
+        (&r["reason"], &r["paid"], &r["sent"]),
+        (&json!("payout_mismatch"), &json!(true), &json!(true)),
+        "{r}"
+    );
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("PAYOUT MISMATCH on task T-X"),
+        "loud on stderr"
+    );
+    let row = e.ok("central", &["task", "show", "T-X"]);
+    assert_eq!(
+        (&row["payout"]["state"], &row["payout"]["reason"]),
+        (&json!("mismatch"), &json!("payout_mismatch")),
+        "{row}"
+    );
+    assert_eq!(row["payout_ref"], "0xpaid", "{row}");
+    let again = e.refusal(&["task", "confirm", "T-X"]);
+    assert_eq!(
+        (&again["reason"], &again["sent"]),
+        (&json!("payout_mismatch"), &json!(false)),
+        "{again}"
+    );
+    assert_eq!(e.adapter_calls("confirm").len(), 1, "never paid twice");
+    let events = e.refused_events();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(
+        (&events[0]["reason"], &events[0]["paid"]),
+        (&json!("payout_mismatch"), &json!(true)),
+        "{events:?}"
+    );
+}
+
+fn auto_payout_is_verified_not_sent() {
+    let e = Env::new("auto");
+    e.use_reviewed_market();
+    e.ok(
+        "central",
+        &["config", "set", "strategies.market.payout", "auto"],
+    );
+    e.reviewed_task("T-A", |_| {});
+    let r = e.refused("central", &["task", "confirm", "T-A"]);
+    assert!(r.contains("pays task T-A on its own"), "{r}");
+    let mut m = adapter_mock::load(&e.reviewed(), "job-T-A");
+    m["paid"] = json!({"state": "settled", "ref": "0xauto", "submission": "s1", "to": WORKER,
+                       "amount": "1.5", "currency": "USDC"});
+    adapter_mock::save(&e.reviewed(), "job-T-A", &m);
+    let c = e.ok("central", &["task", "confirm", "T-A"]);
+    assert_eq!(
+        (&c["paid"], &c["sent"]),
+        (&json!(true), &json!(false)),
+        "{c}"
+    );
+    assert_eq!(c["payout"]["mode"], "auto", "{c}");
+
+    e.reviewed_task("T-AH", |_| {});
+    let mut m = adapter_mock::load(&e.reviewed(), "job-T-AH");
+    m["paid"] = json!({"state": "settled", "ref": "0xauto2", "submission": "s1", "to": WORKER,
+                       "amount": "1.5", "currency": "USDC"});
+    adapter_mock::save(&e.reviewed(), "job-T-AH", &m);
+    e.set_head(MOVED);
+    let r = e.refusal(&["task", "confirm", "T-AH"]);
+    assert_eq!(
+        (&r["reason"], &r["paid"]),
+        (&json!("head_moved"), &json!(true)),
+        "an auto payout that fails a check is recorded against it: {r}"
+    );
+    assert!(e.adapter_calls("confirm").is_empty(), "auto never confirms");
+}
+
+fn cancel_refunds_until_someone_is_paid() {
+    let e = Env::new("cancel");
+    e.use_reviewed_market();
+    let file = e.task_file("T-K", &json!({}));
+    e.ok(
+        "central",
+        &[
+            "task",
+            "dispatch",
+            &file,
+            "--strategy",
+            "market",
+            "--domain",
+            "api",
+        ],
+    );
+    let c = e.ok("central", &["task", "cancel", "T-K"]);
+    assert_eq!(
+        (&c["state"], &c["sent"]),
+        (&json!("cancelled"), &json!(true)),
+        "{c}"
+    );
+    assert_eq!(c["cancel"]["ref"], "0xrefund", "{c}");
+    let cancels = e.adapter_calls("cancel");
+    assert_eq!(cancels.len(), 1, "{cancels:?}");
+    assert_eq!(
+        cancels[0]["request"]["idempotency_key"]
+            .as_str()
+            .unwrap()
+            .len(),
+        36,
+        "{cancels:?}"
+    );
+    let again = e.ok("central", &["task", "cancel", "T-K"]);
+    assert_eq!(again["already"], true, "{again}");
+    assert_eq!(e.adapter_calls("cancel").len(), 1, "a re-run sends nothing");
+
+    e.reviewed_task("T-PK", |_| {});
+    e.ok("central", &["task", "confirm", "T-PK"]);
+    let r = e.refusal(&["task", "cancel", "T-PK"]);
+    assert_eq!(
+        (&r["reason"], &r["sent"]),
+        (&json!("already_paid"), &json!(false)),
+        "{r}"
+    );
+    assert_eq!(
+        e.adapter_calls("cancel").len(),
+        1,
+        "a paid task sends no cancel"
+    );
+
+    e.reviewed_task("T-AC", |_| {});
+    let mut m = adapter_mock::load(&e.reviewed(), "job-T-AC");
+    m["paid"] = json!({"state": "settled", "ref": "0xhand", "to": WORKER, "amount": "1.5"});
+    adapter_mock::save(&e.reviewed(), "job-T-AC", &m);
+    let r = e.refusal(&["task", "cancel", "T-AC"]);
+    assert_eq!(r["reason"], "already_accepted", "{r}");
+    assert_eq!(
+        e.adapter_calls("cancel").len(),
+        1,
+        "an accepted task sends no cancel"
+    );
+
+    let tm = Env::new("cancel-tm");
+    let file = tm.task_file("T-TM", &json!({}));
+    let d = tm.ok(
+        "central",
+        &[
+            "task",
+            "dispatch",
+            &file,
+            "--strategy",
+            "outsourced",
+            "--domain",
+            "api",
+        ],
+    );
+    let handle = d["handle"].as_str().unwrap();
+    tm.ok("central", &["task", "cancel", "T-TM"]);
+    let cancel = tm
+        .calls()
+        .into_iter()
+        .find(|c| c["args"].as_array().unwrap().contains(&json!("cancel")))
+        .unwrap();
+    let args: Vec<&str> = cancel["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        args,
+        ["--network", "base-sepolia", "task", "cancel", handle],
+        "{cancel}"
+    );
+    assert_eq!(cancel["key"].as_str().unwrap().len(), 36, "{cancel}");
+    assert_eq!(
+        mock::load(&tm.market(), handle).unwrap()["status"],
+        "cancelled",
+        "the mock market cancelled it"
+    );
+    let row = tm.ok("central", &["task", "show", "T-TM"]);
+    assert_eq!(row["state"], "cancelled", "{row}");
+}
+
+fn an_evaluator_task_is_verified_never_accepted() {
+    let e = Env::new("evaluator");
+    domains(&e);
+    reviewer_record(&e.market(), REVIEWER, 12, 4, 85.0);
+    let accepts = |e: &Env| {
+        e.calls()
+            .iter()
+            .filter(|c| c["args"].as_array().unwrap().iter().any(|a| a == "accept"))
+            .count()
+    };
+
+    let file = e.task_file("E-0", &json!({}));
+    let d = e.ok(
+        "central",
+        &[
+            "task",
+            "dispatch",
+            &file,
+            "--strategy",
+            "outsourced",
+            "--domain",
+            "api",
+        ],
+    );
+    let handle = d["handle"].as_str().unwrap().to_string();
+    worker_submits(&e.market(), &handle, "example/app", 7, WORKER);
+    evaluate(&e.market(), &handle, REVIEWER, "APPROVE");
+    e.ok("central", &["task", "collect", "E-0"]);
+    let r = e.refusal(&["task", "confirm", "E-0"]);
+    assert_eq!(
+        r["reason"], "not_ready",
+        "a verdict with no award chose no submission, so nothing settles: {r}"
+    );
+    assert_eq!(accepts(&e), 0, "nothing is accepted");
+
+    let sub = reviewed(&e, "E-1", "standard", "APPROVE");
+    e.ok("central", &["task", "collect", "E-1"]);
+    let file = review_settlement(&e, "E-1", &REVIEWER.to_lowercase(), &sub);
+    let o = settle(&e, &file);
+    assert_eq!(o.status.code(), Some(0), "{}", line(&o));
+    let c = e.ok("central", &["task", "confirm", "E-1"]);
+    assert_eq!(
+        (
+            &c["paid"],
+            &c["sent"],
+            &c["payout"]["mode"],
+            &c["payout"]["state"]
+        ),
+        (
+            &json!(true),
+            &json!(false),
+            &json!("auto"),
+            &json!("verified")
+        ),
+        "the evaluator's verdict paid it; confirm verified the award: {c}"
+    );
+    assert_eq!(c["payout"]["market"]["amount"], "1.5", "{c}");
+    assert_eq!(accepts(&e), 0, "an evaluator's task is never accepted");
 }

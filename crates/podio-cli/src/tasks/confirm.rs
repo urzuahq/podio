@@ -1,0 +1,1011 @@
+//! `podio task confirm` and `podio task cancel` (RFC-4 section 4, RFC-6 sections 3 and 4).
+//!
+//! Confirm pays a worker. It sends the market one write, and only after every check passed:
+//! `podio settle` verified the task by its review, the review chose the pinned submission and
+//! no other is the winner, the reviewer meets the class's floor (on the row, then re-read from
+//! the market), GitHub still shows the pinned head, and the reward fits the runner cap and the
+//! strategy's budget. Any failed check is a refusal with a reason code, and nothing is sent.
+
+use podio_state::{Collection, State};
+use serde_json::{json, Map, Value};
+
+use super::adapter::{self, Verb};
+use super::review::{self, ReviewerTrust, HEAD_MOVED, REVIEWER_BELOW_FLOOR};
+use super::strategy::Strategy;
+use super::{followed, said, update, write_key, Failure, ACTIVE};
+use crate::records::common::out;
+use crate::scope::Ctx;
+
+pub(super) const NOT_READY: &str = "not_ready";
+pub(super) const PAYOUT_MISMATCH: &str = "payout_mismatch";
+pub(super) const REVIEWER_DROPPED: &str = "reviewer_dropped";
+pub(super) const OVER_CAP: &str = "over_cap";
+pub(super) const OVER_BUDGET: &str = "over_budget";
+pub(super) const ALREADY_PAID: &str = "already_paid";
+pub(super) const ALREADY_ACCEPTED: &str = "already_accepted";
+
+/// Decimal places amounts are compared at; a task's reward has at most this many.
+const SCALE: usize = 18;
+
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Refusal {
+    pub reason: &'static str,
+    pub message: String,
+    pub detail: Value,
+}
+
+impl Refusal {
+    fn new(reason: &'static str, message: impl Into<String>) -> Self {
+        Refusal {
+            reason,
+            message: message.into(),
+            detail: Value::Null,
+        }
+    }
+
+    fn with(mut self, detail: Value) -> Self {
+        self.detail = detail;
+        self
+    }
+}
+
+impl From<review::Refusal> for Refusal {
+    fn from(r: review::Refusal) -> Self {
+        Refusal::new(r.reason, r.message)
+    }
+}
+
+/// What podio pays for: the reviewed submission's pinned pull request head, and the reward.
+#[derive(Debug, Clone, PartialEq)]
+struct Pinned {
+    repo: String,
+    pr: String,
+    head: String,
+    submission: String,
+    worker: String,
+    amount: String,
+    currency: String,
+}
+
+/// `amount` scaled to `SCALE` decimals, or None when it isn't a plain decimal that fits.
+fn units(amount: &str) -> Option<u128> {
+    let (whole, frac) = amount.split_once('.').unwrap_or((amount, ""));
+    if whole.is_empty()
+        || frac.len() > SCALE
+        || amount.ends_with('.')
+        || !crate::settings::is_amount(amount)
+    {
+        return None;
+    }
+    let scaled = format!("{whole}{frac:0<SCALE$}");
+    scaled.parse::<u128>().ok()
+}
+
+fn shown(units: u128) -> String {
+    let s = format!("{units:0>width$}", width = SCALE + 1);
+    let (whole, frac) = s.split_at(s.len() - SCALE);
+    let frac = frac.trim_end_matches('0');
+    if frac.is_empty() {
+        whole.to_string()
+    } else {
+        format!("{whole}.{frac}")
+    }
+}
+
+fn text<'a>(v: &'a Value, key: &str) -> &'a str {
+    v.get(key).and_then(Value::as_str).unwrap_or_default()
+}
+
+fn same_address(a: &str, b: &str) -> bool {
+    !a.is_empty() && a.eq_ignore_ascii_case(b)
+}
+
+/// The submission an approving review chose, or why there is none to pay.
+fn approved(review: &Value) -> Result<&str, Refusal> {
+    if !review.is_object() || text(review, "reviewer").is_empty() {
+        return Err(Refusal::new(
+            PAYOUT_MISMATCH,
+            "no review is recorded, so nothing it chose can be paid",
+        ));
+    }
+    if text(review, "verdict") != "approve" {
+        return Err(Refusal::new(
+            PAYOUT_MISMATCH,
+            format!(
+                "the review's verdict is {}, not approve",
+                text(review, "verdict")
+            ),
+        ));
+    }
+    let sub = text(review, "submission");
+    if sub.is_empty() {
+        return Err(Refusal::new(
+            PAYOUT_MISMATCH,
+            "the review chose no submission",
+        ));
+    }
+    Ok(sub)
+}
+
+/// The task podio settled by its review: the submission the review chose, the pull request head
+/// that submission pins, and the reward. A winner or deliverable other than the review's choice
+/// is a mismatch.
+fn pinned(row: &Value) -> Result<Pinned, Refusal> {
+    let state = text(row, "state");
+    if state != "verified" || text(row, "rule") != "review" || text(row, "settlement").is_empty() {
+        return Err(Refusal::new(
+            NOT_READY,
+            format!(
+                "task is {state}; confirm pays only a task podio settle verified by its review \
+                 (podio settle FILE --pr OWNER/REPO@<head>)"
+            ),
+        ));
+    }
+    let review = &row["review"];
+    let sub = approved(review)?;
+    if text(review, "handle") != text(row, "handle") {
+        return Err(Refusal::new(
+            PAYOUT_MISMATCH,
+            format!(
+                "the review recorded is for {}, not this attempt's {}",
+                text(review, "handle"),
+                text(row, "handle")
+            ),
+        ));
+    }
+    let repo = text(row, "repo");
+    let candidates: Vec<&Value> = row["candidates"].as_array().into_iter().flatten().collect();
+    let chosen = candidates
+        .iter()
+        .find(|c| text(c, "submission") == sub && c["repo_matches"] == true)
+        .ok_or_else(|| {
+            Refusal::new(
+                PAYOUT_MISMATCH,
+                format!("the review's submission {sub} pins no pull request in {repo}"),
+            )
+        })?;
+    if let Some(w) = candidates
+        .iter()
+        .find(|c| c["winner"] == true && text(c, "submission") != sub)
+    {
+        return Err(Refusal::new(
+            PAYOUT_MISMATCH,
+            format!(
+                "the market's winner is submission {}, not {sub}, the one the review chose",
+                text(w, "submission")
+            ),
+        )
+        .with(json!({"review": review, "winner": w})));
+    }
+    let d = &row["deliverable"];
+    if !d.is_null() && (d["pr"] != chosen["pr"] || d["head"] != chosen["head"]) {
+        return Err(Refusal::new(
+            PAYOUT_MISMATCH,
+            format!(
+                "the deliverable is {}@{}, not the reviewed {}@{}",
+                text(d, "pr"),
+                text(d, "head"),
+                text(chosen, "pr"),
+                text(chosen, "head")
+            ),
+        ));
+    }
+    let worker = text(chosen, "worker");
+    if worker.is_empty() {
+        return Err(Refusal::new(
+            NOT_READY,
+            format!("submission {sub} names no worker to pay"),
+        ));
+    }
+    let reward = &row["reward"];
+    let (amount, currency) = (text(reward, "amount"), text(reward, "currency"));
+    if units(amount).is_none_or(|u| u == 0) || currency.is_empty() {
+        return Err(Refusal::new(
+            NOT_READY,
+            "the task row holds no reward; dispatch records it",
+        ));
+    }
+    Ok(Pinned {
+        repo: repo.to_string(),
+        pr: text(chosen, "pr").to_string(),
+        head: text(chosen, "head").to_string(),
+        submission: sub.to_string(),
+        worker: worker.to_string(),
+        amount: amount.to_string(),
+        currency: currency.to_string(),
+    })
+}
+
+/// The market's copy of the review still chooses the pinned submission.
+fn review_matches(review: &Value, p: &Pinned) -> Result<(), Refusal> {
+    let sub = approved(review)?;
+    if sub != p.submission {
+        return Err(Refusal::new(
+            PAYOUT_MISMATCH,
+            format!(
+                "the review chose submission {sub}, not {}, the one podio settled",
+                p.submission
+            ),
+        )
+        .with(json!({"review": review, "pinned": p.submission})));
+    }
+    Ok(())
+}
+
+/// The class's review policy and floor (RFC-6 section 4) for `reviewer`, on its record `trust`.
+fn admitted(
+    strategy: &Strategy,
+    class: &str,
+    reviewer: &str,
+    trust: &Value,
+) -> Result<(), Refusal> {
+    let policy = review::policy_for(strategy, class);
+    policy.allows(reviewer)?;
+    let whose = text(trust, "reviewer");
+    if !whose.is_empty() && !same_address(whose, reviewer) {
+        return Err(Refusal::new(
+            REVIEWER_BELOW_FLOOR,
+            format!("the reviewer record read is {whose}'s, not {reviewer}'s"),
+        ));
+    }
+    let record = ReviewerTrust::from_value(trust).map_err(|e| {
+        Refusal::new(
+            REVIEWER_BELOW_FLOOR,
+            format!("no usable record of reviewer {reviewer}: {e}"),
+        )
+    })?;
+    review::floor_for(strategy, class)
+        .admits(&record)
+        .map_err(|r| {
+            Refusal::from(r)
+                .with(json!({"reviewer_trust": trust, "floor": policy.floor.to_value()}))
+        })
+}
+
+fn setting(meta: &Map<String, Value>, strategy: &str, field: &str) -> Result<Value, String> {
+    let r = crate::settings::resolve(&format!("strategies.{strategy}.{field}"), None, meta)?;
+    if r.invalid {
+        return Err(r.problems.join("; "));
+    }
+    Ok(r.value)
+}
+
+/// Money podio may already have moved on a row: a payout it started, or one the market reported.
+fn committed(row: &Value) -> bool {
+    !row["payout"].is_null() || row["payout_ref"].as_str().is_some_and(|r| !r.is_empty())
+}
+
+/// The runner cap and the strategy's budget (RFC-4 section 3).
+fn within_spend(st: &State, id: &str, strategy: &str, p: &Pinned) -> Result<(), Refusal> {
+    let reward = units(&p.amount).unwrap_or(u128::MAX);
+    let amount_setting = |field: &str| -> Result<Option<u128>, Refusal> {
+        let v = setting(&st.meta, strategy, field)
+            .map_err(|e| Refusal::new(OVER_CAP, format!("strategies.{strategy}.{field}: {e}")))?;
+        match v.as_str() {
+            None => Ok(None),
+            Some(s) => units(s).map(Some).ok_or_else(|| {
+                Refusal::new(
+                    OVER_CAP,
+                    format!("strategies.{strategy}.{field} {s:?} isn't an amount"),
+                )
+            }),
+        }
+    };
+    if let Some(cap) = amount_setting("spend.runner_cap")? {
+        if reward > cap {
+            return Err(Refusal::new(
+                OVER_CAP,
+                format!(
+                    "reward {} {} is over strategies.{strategy}.spend.runner_cap of {}",
+                    p.amount,
+                    p.currency,
+                    shown(cap)
+                ),
+            ));
+        }
+    }
+    let Some(budget) = amount_setting("spend.budget")? else {
+        return Ok(());
+    };
+    let mut spent: u128 = 0;
+    for row in st.list(Collection::Tasks) {
+        if text(row, "id") == id || text(row, "executor") != strategy || !committed(row) {
+            continue;
+        }
+        let r = &row["reward"];
+        if text(r, "currency") != p.currency {
+            continue;
+        }
+        spent = spent.saturating_add(units(text(r, "amount")).unwrap_or(u128::MAX));
+    }
+    let after = spent.saturating_add(reward);
+    if after > budget {
+        return Err(Refusal::new(
+            OVER_BUDGET,
+            format!(
+                "{} {} already paid under {strategy}, plus this reward of {}, is over strategies.{strategy}.spend.budget of {}",
+                shown(spent),
+                p.currency,
+                p.amount,
+                shown(budget)
+            ),
+        )
+        .with(json!({"spent": shown(spent), "reward": p.amount, "budget": shown(budget)})));
+    }
+    Ok(())
+}
+
+/// RFC-4 check 4: GitHub still shows the head the review accepted.
+fn head_unmoved(p: &Pinned) -> Result<Result<(), Refusal>, String> {
+    let (ok, so, se) = crate::records::github::gh(&["pr", "view", &p.pr, "--json", "headRefOid"]);
+    let head = ok
+        .then(|| serde_json::from_str::<Value>(&so).ok())
+        .flatten()
+        .and_then(|v| v["headRefOid"].as_str().map(str::to_string))
+        .ok_or_else(|| {
+            format!(
+                "can't read the head of {} from GitHub ({}); nothing was sent",
+                p.pr,
+                if se.is_empty() {
+                    "no JSON from gh"
+                } else {
+                    &se
+                }
+            )
+        })?;
+    Ok(if head == p.head {
+        Ok(())
+    } else {
+        Err(Refusal::new(
+            HEAD_MOVED,
+            format!(
+                "{} is at {head}, not {}, the head the review accepted",
+                p.pr, p.head
+            ),
+        )
+        .with(json!({"pinned": p.head, "now": head})))
+    })
+}
+
+/// RFC-4 check 3 after paying: the market paid the reviewed submission's worker the reward.
+fn payout_matches(paid: &Value, p: &Pinned) -> Result<(), Refusal> {
+    let mismatch = |why: String| Err(Refusal::new(PAYOUT_MISMATCH, why).with(paid.clone()));
+    let to = text(paid, "to");
+    if !same_address(to, &p.worker) {
+        return mismatch(format!("the market paid {to:?}, not {}", p.worker));
+    }
+    let sub = text(paid, "submission");
+    if !sub.is_empty() && sub != p.submission {
+        return mismatch(format!(
+            "the market paid submission {sub}, not {}",
+            p.submission
+        ));
+    }
+    let currency = text(paid, "currency");
+    if !currency.is_empty() && currency != p.currency {
+        return mismatch(format!("the market paid in {currency}, not {}", p.currency));
+    }
+    let amount = text(paid, "amount");
+    if units(amount).is_none() || units(amount) != units(&p.amount) {
+        return mismatch(format!(
+            "the market paid {amount:?}, not the reward of {} {}",
+            p.amount, p.currency
+        ));
+    }
+    Ok(())
+}
+
+/// The market's payout record from a `collect` reply, when it shows one.
+fn settled(reply: &Value) -> Option<&Value> {
+    let p = &reply["payout"];
+    (p.is_object() && !text(p, "to").is_empty()).then_some(p)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Confirm,
+    Auto,
+}
+
+struct Run<'a> {
+    ctx: &'a Ctx,
+    id: &'a str,
+    by: String,
+    strategy: Strategy,
+    handle: String,
+}
+
+impl Run<'_> {
+    fn provider(&self) -> &super::strategy::Provider {
+        self.strategy
+            .provider
+            .as_ref()
+            .expect("followed checks the provider")
+    }
+
+    fn call(&self, verb: Verb, request: &Value) -> Result<Value, adapter::Refusal> {
+        adapter::call(self.provider(), verb, request, self.strategy.timeout)
+    }
+
+    /// Logs a refusal as a `task.refused` event keyed by the task id.
+    fn log(&self, verb: &str, r: &Refusal, paid: bool) {
+        let mut payload = Map::new();
+        payload.insert("reason".into(), json!(r.reason));
+        payload.insert("verb".into(), json!(verb));
+        payload.insert("error".into(), json!(r.message));
+        payload.insert("paid".into(), json!(paid));
+        match &r.detail {
+            Value::Object(d) => {
+                for (k, v) in d {
+                    payload.entry(k.clone()).or_insert_with(|| v.clone());
+                }
+            }
+            Value::Null => {}
+            d => {
+                payload.insert("detail".into(), d.clone());
+            }
+        }
+        let logged = crate::records::actor(self.ctx)
+            .map_err(|e| Failure::from(e).text())
+            .and_then(|actor| {
+                self.ctx
+                    .open()?
+                    .append_event(
+                        &actor,
+                        "task.refused",
+                        Some(self.id),
+                        &Value::Object(payload),
+                    )
+                    .map_err(|e| e.to_string())
+            });
+        if let Err(e) = logged {
+            eprintln!("podio: the refusal wasn't logged: {e}");
+        }
+    }
+
+    /// Prints the refusal and logs it; nothing goes to the market.
+    fn refused(&self, verb: &str, r: &Refusal) -> Failure {
+        let mut o = Map::new();
+        o.insert("ok".into(), json!(false));
+        o.insert("id".into(), json!(self.id));
+        o.insert("reason".into(), json!(r.reason));
+        o.insert("error".into(), json!(r.message));
+        if !r.detail.is_null() {
+            o.insert("detail".into(), r.detail.clone());
+        }
+        o.insert("sent".into(), json!(false));
+        out(&Value::Object(o));
+        self.log(verb, r, false);
+        Failure::Said
+    }
+
+    /// Re-reads the task from the market: its review, the reviewer's record and any payout.
+    fn reread(&self) -> Result<Value, Failure> {
+        self.call(Verb::Collect, &adapter::handle_request(&self.handle))
+            .map_err(|r| {
+                said(
+                    "re-reading the task from the market failed; nothing was sent",
+                    &r,
+                    json!({"id": self.id, "handle": self.handle, "sent": false}),
+                )
+            })
+    }
+
+    fn record_payout(&self, payout: Value, payout_ref: Option<&str>) -> Result<Value, Failure> {
+        update(self.ctx, self.id, |row| {
+            if let Some(r) = payout_ref.filter(|r| !r.is_empty()) {
+                row.insert("payout_ref".into(), json!(r));
+            }
+            row.insert("payout".into(), payout);
+        })
+    }
+
+    /// Records what the market paid, checked against the review; a mismatch is loud.
+    fn verify(
+        &self,
+        paid: &Value,
+        p: &Pinned,
+        mode: Mode,
+        key: &str,
+        sent: bool,
+        failed: Option<Refusal>,
+    ) -> Result<(), Failure> {
+        let check = failed.map_or_else(|| payout_matches(paid, p), Err);
+        let reference = paid["ref"].as_str();
+        let mut payout = json!({
+            "state": if check.is_ok() { "verified" } else { "mismatch" },
+            "mode": if mode == Mode::Auto { "auto" } else { "confirm" },
+            "submission": p.submission, "worker": p.worker,
+            "amount": p.amount, "currency": p.currency, "ref": reference,
+            "market": paid, "key": key, "by": self.by, "at": podio_state::now(),
+        });
+        if let Err(r) = &check {
+            payout["reason"] = json!(r.reason);
+            payout["error"] = json!(r.message);
+        }
+        let row = self.record_payout(payout, reference)?;
+        match check {
+            Ok(()) => {
+                out(&json!({
+                    "ok": true, "id": self.id, "strategy": self.strategy.name, "handle": self.handle,
+                    "paid": true, "sent": sent, "payout": row["payout"], "payout_ref": row["payout_ref"],
+                }));
+                Ok(())
+            }
+            Err(r) => {
+                self.log("confirm", &r, true);
+                eprintln!(
+                    "podio: PAYOUT MISMATCH on task {}: {}. The money has moved; raise it with the market.",
+                    self.id, r.message
+                );
+                out(&json!({
+                    "ok": false, "id": self.id, "reason": r.reason, "error": r.message,
+                    "paid": true, "sent": sent, "payout": row["payout"],
+                }));
+                Err(Failure::Said)
+            }
+        }
+    }
+}
+
+fn mode_of(meta: &Map<String, Value>, strategy: &str) -> Result<Mode, String> {
+    Ok(match setting(meta, strategy, "payout")?.as_str() {
+        Some("auto") => Mode::Auto,
+        _ => Mode::Confirm,
+    })
+}
+
+/// The checks on the row, the config and GitHub. `spend` is false for a payout already made.
+fn local_checks(
+    st: &State,
+    row: &Value,
+    run: &Run<'_>,
+    p: &Pinned,
+    spend: bool,
+) -> Result<Result<(), Refusal>, String> {
+    let first = admitted(
+        &run.strategy,
+        text(row, "class"),
+        text(&row["review"], "reviewer"),
+        &row["reviewer_trust"],
+    )
+    .and_then(|()| {
+        if spend {
+            within_spend(st, run.id, &run.strategy.name, p)
+        } else {
+            Ok(())
+        }
+    });
+    if first.is_err() {
+        return Ok(first);
+    }
+    head_unmoved(p)
+}
+
+/// The backstop just before paying (RFC-4 section 4): the market's own copy of the review, the
+/// head and the reviewer's record, re-read now.
+fn backstop(fresh: &Value, p: &Pinned, row: &Value, strategy: &Strategy) -> Result<(), Refusal> {
+    review_matches(&fresh["review"], p)?;
+    let d = &fresh["deliverable"];
+    if !d.is_null() && (text(d, "head") != p.head || text(d, "pr") != p.pr) {
+        return Err(Refusal::new(
+            HEAD_MOVED,
+            format!(
+                "the market now names {} at {}, not the pinned {} at {}",
+                text(d, "pr"),
+                text(d, "head"),
+                p.pr,
+                p.head
+            ),
+        ));
+    }
+    admitted(
+        strategy,
+        text(row, "class"),
+        text(&fresh["review"], "reviewer"),
+        &fresh["reviewer_trust"],
+    )
+    .map_err(|r| Refusal {
+        reason: REVIEWER_DROPPED,
+        message: format!("re-read just before paying: {}", r.message),
+        detail: r.detail,
+    })
+}
+
+pub(super) fn confirm(id: &str, ctx: &Ctx) -> Result<(), Failure> {
+    let (row, strategy, handle) = followed(id, ctx)?;
+    if strategy.trust != "review" {
+        return Err(format!(
+            "task {id} runs under {}, which settles by {}; confirm pays only work trusted by review",
+            strategy.name, strategy.trust
+        )
+        .into());
+    }
+    let st: State = ctx.open_read_only()?.read().map_err(|e| e.to_string())?;
+    let name = strategy.name.clone();
+    let run = Run {
+        ctx,
+        id,
+        by: crate::records::actor(ctx)?.to_string(),
+        strategy,
+        handle,
+    };
+    let mode = mode_of(&st.meta, &name)?;
+    let had = row["payout"]["state"].as_str().unwrap_or_default();
+    match had {
+        "verified" => {
+            out(
+                &json!({"ok": true, "id": id, "paid": true, "sent": false, "already": true,
+                        "payout": row["payout"], "payout_ref": row["payout_ref"]}),
+            );
+            return Ok(());
+        }
+        "mismatch" => {
+            eprintln!("podio: PAYOUT MISMATCH on task {id} is already recorded; nothing was sent.");
+            out(
+                &json!({"ok": false, "id": id, "reason": PAYOUT_MISMATCH, "paid": true, "sent": false,
+                        "error": row["payout"]["error"], "payout": row["payout"]}),
+            );
+            return Err(Failure::Said);
+        }
+        _ => {}
+    }
+    let p = pinned(&row).map_err(|r| run.refused("confirm", &r))?;
+    let was = text(&row["payout"], "submission");
+    if !was.is_empty() && was != p.submission {
+        return Err(run.refused(
+            "confirm",
+            &Refusal::new(
+                PAYOUT_MISMATCH,
+                format!(
+                    "a confirm for submission {was} was already started; the pin is now {}",
+                    p.submission
+                ),
+            ),
+        ));
+    }
+    let key = row["payout"]["key"].as_str().map_or_else(
+        || {
+            write_key(
+                "confirm",
+                ctx.scope().unwrap_or_default(),
+                &name,
+                &format!(
+                    "{}\n{}\n{}",
+                    text(&row, "content_id"),
+                    row["attempt"],
+                    p.submission
+                ),
+            )
+        },
+        str::to_string,
+    );
+
+    if matches!(had, "sending" | "unverified") {
+        let fresh = run.reread()?;
+        if let Some(paid) = settled(&fresh) {
+            return run.verify(paid, &p, mode, &key, false, None);
+        }
+        if had == "unverified" {
+            return Err(format!(
+                "the market accepted the confirm for task {id} but hasn't reported the payout yet; \
+                 nothing was sent again. Re-run podio task confirm {id} to verify it."
+            )
+            .into());
+        }
+    }
+
+    let fresh = run.reread()?;
+    let auto = mode == Mode::Auto || fresh["payout_mode"] == "auto";
+    let mode = if auto { Mode::Auto } else { Mode::Confirm };
+    if let Some(paid) = settled(&fresh) {
+        // Paid without podio's confirm (auto, the market's own review, or by hand): every
+        // check still runs, and a failure is recorded against the payout.
+        let failed = local_checks(&st, &row, &run, &p, false)?
+            .and_then(|()| backstop(&fresh, &p, &row, &run.strategy))
+            .err();
+        return run.verify(paid, &p, mode, &key, false, failed);
+    }
+    if auto {
+        return Err(format!(
+            "the market pays task {id} on its own (strategies.{name}.payout is auto, or its \
+             review carries the payout) and hasn't yet; nothing was sent. Re-run confirm after \
+             it pays to verify the payout."
+        )
+        .into());
+    }
+    if let Err(r) = local_checks(&st, &row, &run, &p, true)? {
+        return Err(run.refused("confirm", &r));
+    }
+    if let Err(r) = backstop(&fresh, &p, &row, &run.strategy) {
+        return Err(run.refused("confirm", &r));
+    }
+
+    let mut payout = json!({
+        "state": "sending", "mode": "confirm", "submission": p.submission, "worker": p.worker,
+        "amount": p.amount, "currency": p.currency, "key": key, "by": run.by, "at": podio_state::now(),
+    });
+    // The budget is checked again in the write that claims the payout, so two confirms running
+    // at once can't both fit under it.
+    let claimed = crate::records::write(ctx, |st, _| {
+        let now = st
+            .get(Collection::Tasks, id)
+            .cloned()
+            .unwrap_or(Value::Null);
+        let busy = text(&now["payout"], "state");
+        if !busy.is_empty() && busy != "sending" {
+            return Ok(Err(Refusal::new(
+                NOT_READY,
+                format!("another confirm moved task {id}'s payout to {busy} meanwhile"),
+            )));
+        }
+        if let Err(r) = within_spend(st, id, &name, &p) {
+            return Ok(Err(r));
+        }
+        if let Some(r) = st
+            .get_mut(Collection::Tasks, id)
+            .and_then(Value::as_object_mut)
+        {
+            r.insert("payout".into(), payout.clone());
+            r.insert("updated".into(), json!(podio_state::now()));
+        }
+        Ok(Ok(()))
+    })
+    .map_err(Failure::from)?;
+    if let Err(r) = claimed {
+        return Err(run.refused("confirm", &r));
+    }
+    let request = json!({
+        "handle": run.handle, "submission": p.submission, "worker": p.worker,
+        "amount": p.amount, "currency": p.currency, "repo": p.repo, "pr": p.pr, "head": p.head,
+        "idempotency_key": key,
+    });
+    let reply = run.call(Verb::Confirm, &request).map_err(|r| {
+        said(
+            "confirm refused by the market",
+            &r,
+            json!({"id": id, "handle": run.handle, "idempotency_key": key,
+                   "retry": "re-running podio task confirm re-presents the same write under the same key"}),
+        )
+    })?;
+    payout["state"] = json!("unverified");
+    payout["ref"] = reply["ref"].clone();
+    run.record_payout(payout, reply["ref"].as_str())?;
+    let after =
+        match run.call(Verb::Collect, &adapter::handle_request(&run.handle)) {
+            Ok(after) => after,
+            Err(r) => return Err(said(
+                "the market accepted the confirm, but reading the payout back failed; re-run podio task confirm to verify it",
+                &r,
+                json!({"id": id, "paid": true, "sent": true, "ref": reply["ref"]}),
+            )),
+        };
+    let paid = settled(&after)
+        .or_else(|| reply.get("payout").filter(|p| !text(p, "to").is_empty()))
+        .cloned();
+    match paid {
+        Some(paid) => run.verify(&paid, &p, mode, &key, true, None),
+        None => Err(format!(
+            "the market accepted the confirm for task {id} (ref {}) but shows no payout yet; \
+             re-run podio task confirm {id} to verify it. Nothing more will be sent.",
+            reply["ref"]
+        )
+        .into()),
+    }
+}
+
+pub(super) fn cancel(id: &str, ctx: &Ctx) -> Result<(), Failure> {
+    let (row, strategy, handle) = followed(id, ctx)?;
+    let run = Run {
+        ctx,
+        id,
+        by: crate::records::actor(ctx)?.to_string(),
+        strategy,
+        handle,
+    };
+    let state = text(&row, "state");
+    if committed(&row) {
+        return Err(run.refused(
+            "cancel",
+            &Refusal::new(
+                ALREADY_PAID,
+                format!(
+                    "task {id} has a payout ({}); a paid task can't be cancelled",
+                    row["payout"]["state"]
+                        .as_str()
+                        .or(row["payout_ref"].as_str())
+                        .unwrap_or("recorded")
+                ),
+            ),
+        ));
+    }
+    if state == "cancelled" {
+        out(&json!({"ok": true, "id": id, "state": "cancelled", "sent": false, "already": true}));
+        return Ok(());
+    }
+    if !ACTIVE.contains(&state) && state != "verified" {
+        return Err(format!("task {id} is {state}; there is nothing to cancel").into());
+    }
+    let status = run
+        .call(Verb::Status, &adapter::handle_request(&run.handle))
+        .map_err(|r| {
+            said(
+                "status failed; nothing was sent",
+                &r,
+                json!({"id": id, "handle": run.handle, "sent": false}),
+            )
+        })?;
+    if status["state"] == "accepted" {
+        return Err(run.refused(
+            "cancel",
+            &Refusal::new(
+                ALREADY_ACCEPTED,
+                format!(
+                    "the market already accepted a winner for task {id}; it can't be cancelled"
+                ),
+            ),
+        ));
+    }
+    let key = write_key(
+        "cancel",
+        ctx.scope().unwrap_or_default(),
+        &run.strategy.name,
+        &format!("{}\n{}", text(&row, "content_id"), row["attempt"]),
+    );
+    let sent = status["state"] != "cancelled";
+    let reply = if sent {
+        run.call(
+            Verb::Cancel,
+            &json!({"handle": run.handle, "idempotency_key": key}),
+        )
+        .map_err(|r| {
+            said(
+                "cancel refused by the market",
+                &r,
+                json!({"id": id, "handle": run.handle, "idempotency_key": key}),
+            )
+        })?
+    } else {
+        json!({"state": "cancelled", "ref": null})
+    };
+    let at = podio_state::now();
+    let cancel = json!({"by": run.by, "at": at, "ref": reply["ref"], "key": key});
+    let row = update(ctx, id, |r| {
+        r.insert("state".into(), json!("cancelled"));
+        r.insert("cancel".into(), cancel);
+        r.insert(
+            "market".into(),
+            json!({"state": reply["state"], "checked": at}),
+        );
+    })?;
+    out(
+        &json!({"ok": true, "id": id, "handle": run.handle, "state": row["state"],
+                "sent": sent, "cancel": row["cancel"]}),
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(extra: Value) -> Value {
+        let head = "a".repeat(40);
+        let mut v = json!({
+            "id": "T", "state": "verified", "rule": "review", "settlement": format!("r_{}", "0".repeat(64)),
+            "repo": "o/r", "attempt": 1, "handle": "h1", "class": "standard",
+            "review": {"handle": "h1", "reviewer": "0xRev", "verdict": "approve", "submission": "s1"},
+            "deliverable": null,
+            "candidates": [
+                {"submission": "s1", "worker": "0xAA", "repo": "o/r", "pr": "https://github.com/o/r/pull/3",
+                 "head": head, "repo_matches": true, "winner": false},
+                {"submission": "s2", "worker": "0xBB", "repo": "o/r", "pr": "https://github.com/o/r/pull/4",
+                 "head": "b".repeat(40), "repo_matches": true, "winner": false}
+            ],
+            "reward": {"amount": "1.5", "currency": "USDC"},
+        });
+        for (k, x) in extra.as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        v
+    }
+
+    #[test]
+    fn amounts_compare_exactly() {
+        assert_eq!(units("1.5"), units("1.500000"));
+        assert_ne!(units("1.5"), units("1.4999999"));
+        assert_eq!(units("1."), None);
+        assert_eq!(units("-1"), None);
+        assert_eq!(units("1e3"), None);
+        assert_eq!(shown(units("2000.25").unwrap()), "2000.25");
+        assert_eq!(shown(units("7").unwrap()), "7");
+    }
+
+    #[test]
+    fn the_pin_is_what_the_settled_review_chose() {
+        let p = pinned(&row(json!({}))).unwrap();
+        assert_eq!((p.submission.as_str(), p.worker.as_str()), ("s1", "0xAA"));
+        assert_eq!(p.pr, "https://github.com/o/r/pull/3");
+        let reason = |extra: Value| pinned(&row(extra)).unwrap_err().reason;
+        assert_eq!(reason(json!({"state": "collected"})), NOT_READY);
+        assert_eq!(reason(json!({"state": "failed"})), NOT_READY);
+        assert_eq!(reason(json!({"settlement": null})), NOT_READY);
+        assert_eq!(reason(json!({"rule": "receipts"})), NOT_READY);
+        assert_eq!(reason(json!({"reward": null})), NOT_READY);
+        assert_eq!(reason(json!({"review": null})), PAYOUT_MISMATCH);
+        assert_eq!(
+            reason(
+                json!({"review": {"handle": "h1", "reviewer": "0xRev", "verdict": "reject", "submission": "s1"}})
+            ),
+            PAYOUT_MISMATCH
+        );
+        assert_eq!(
+            reason(
+                json!({"review": {"handle": "h0", "reviewer": "0xRev", "verdict": "approve", "submission": "s1"}})
+            ),
+            PAYOUT_MISMATCH,
+            "a review of an earlier attempt"
+        );
+        let mut winner_other = row(json!({}));
+        winner_other["candidates"][1]["winner"] = json!(true);
+        assert_eq!(pinned(&winner_other).unwrap_err().reason, PAYOUT_MISMATCH);
+        let moved = json!({"deliverable": {"repo": "o/r", "pr": "https://github.com/o/r/pull/3", "head": "c".repeat(40)}});
+        assert_eq!(reason(moved), PAYOUT_MISMATCH);
+    }
+
+    #[test]
+    fn the_markets_review_must_still_choose_the_pinned_submission() {
+        let p = pinned(&row(json!({}))).unwrap();
+        let ok = json!({"reviewer": "0xRev", "verdict": "approve", "submission": "s1"});
+        assert!(review_matches(&ok, &p).is_ok());
+        for bad in [
+            Value::Null,
+            json!({"reviewer": "0xRev", "verdict": "approve"}),
+            json!({"reviewer": "0xRev", "verdict": "approve", "submission": "s2"}),
+            json!({"reviewer": "0xRev", "verdict": "partial", "submission": "s1"}),
+        ] {
+            assert_eq!(
+                review_matches(&bad, &p).unwrap_err().reason,
+                PAYOUT_MISMATCH,
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_reviewer_is_held_to_the_class_floor() {
+        let meta = json!({"strategies": {"outsourced": {"trust": {"classes": {"guarded": {"floor": {"min_completed_jobs": 20}}}}}}});
+        let s = super::super::strategy::resolve("outsourced", meta.as_object().unwrap()).unwrap();
+        let rec = |jobs: u64, rating: f64| json!({"reviewer": "0xRev", "completed_jobs": jobs, "rating": rating, "source": "t"});
+        assert!(admitted(&s, "standard", "0xrev", &rec(5, 3.0)).is_ok());
+        let r = admitted(&s, "standard", "0xRev", &rec(4, 5.0)).unwrap_err();
+        assert_eq!(r.reason, REVIEWER_BELOW_FLOOR);
+        assert!(admitted(&s, "guarded", "0xRev", &rec(10, 5.0)).is_err());
+        assert!(admitted(&s, "standard", "0xRev", &Value::Null).is_err());
+        let r = admitted(&s, "standard", "0xOther", &rec(9, 5.0)).unwrap_err();
+        assert!(r.message.contains("not 0xOther's"), "{}", r.message);
+    }
+
+    #[test]
+    fn a_payout_matches_only_the_reviewed_worker_and_the_reward() {
+        let p = pinned(&row(json!({}))).unwrap();
+        let paid =
+            json!({"to": "0xaa", "submission": "s1", "amount": "1.500000", "currency": "USDC"});
+        assert!(payout_matches(&paid, &p).is_ok());
+        for (k, v) in [
+            ("to", json!("0xBB")),
+            ("submission", json!("s2")),
+            ("amount", json!("1.4")),
+            ("amount", Value::Null),
+            ("currency", json!("USD")),
+        ] {
+            let mut bad = paid.clone();
+            bad[k] = v;
+            assert_eq!(
+                payout_matches(&bad, &p).unwrap_err().reason,
+                PAYOUT_MISMATCH,
+                "{bad}"
+            );
+        }
+    }
+}
