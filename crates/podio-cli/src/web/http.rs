@@ -41,6 +41,7 @@ pub(super) fn router(app: Arc<App>) -> Router {
         .route("/answer", post(post_route))
         .route("/todo", post(post_route))
         .route("/accept", post(post_route))
+        .route("/apply", post(post_route))
         .route("/approve", post(post_route))
         .fallback(not_found)
         .layer(axum::middleware::map_response(harden))
@@ -329,6 +330,7 @@ fn handle(app: &App, method: &Method, path: &str, h: &HeaderMap, body: &[u8]) ->
         "/answer" => actions::answer(app, &login, &body),
         "/todo" => actions::todo(app, &login, &body),
         "/accept" => actions::accept(app, &login, &body),
+        "/apply" => actions::apply(app, &login, &body),
         "/approve" => actions::approve(app, &login, &body),
         _ => (404, json!({"error": "not found"})),
     };

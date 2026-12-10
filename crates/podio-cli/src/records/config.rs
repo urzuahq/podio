@@ -136,7 +136,9 @@ fn policy_of(meta: &Map<String, Value>) -> Map<String, Value> {
 }
 
 /// Applies every policy decision an answerer answered on the page and that isn't applied yet.
-fn apply_page_policies(st: &mut State) -> Res<Vec<Value>> {
+/// The page server runs it in the transaction that records an answer; `podio policy` and
+/// `podio build` run it too, so an answer another server recorded still takes effect.
+pub(crate) fn apply_page_policies(st: &mut State) -> Res<Vec<Value>> {
     let allowed = st.meta.get("answerers").cloned().unwrap_or(json!([]));
     let allowed = allowed.as_array().cloned().unwrap_or_default();
     let mut due: Vec<(String, Value)> = st

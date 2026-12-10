@@ -51,7 +51,7 @@ impl Env {
             N.fetch_add(1, Ordering::Relaxed)
         ));
         let _ = fs::remove_dir_all(&dir);
-        for sub in ["bin", "gh", "home", "state"] {
+        for sub in ["bin", "gh", "home", "state", "tmp"] {
             fs::create_dir_all(dir.join(sub)).unwrap();
         }
         let gh = dir.join("bin/gh");
@@ -87,6 +87,7 @@ impl Env {
             .env("PODIO_STATE_ROOT", self.dir.join("state"))
             .env("PODIO_SCOPE", "t")
             .env("PODIO_ACTOR", actor)
+            .env("TMPDIR", self.dir.join("tmp"))
             .env("GIT_CONFIG_GLOBAL", self.dir.join("home/.gitconfig"))
             .env("GIT_CONFIG_NOSYSTEM", "1");
         c
@@ -1271,4 +1272,346 @@ fn read_event(r: &mut BufReader<TcpStream>) -> String {
             return d.to_string();
         }
     }
+}
+
+const CI: &str = "name: ci\non: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n";
+
+fn out(dir: &Path, args: &[&str]) -> String {
+    let o = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&o.stdout).trim().to_string()
+}
+
+/// An origin whose default branch turns Apply on and a working branch `fix-ci` with a commit of
+/// its own, a checkout of it, and a todo whose Apply card (made by `podio todo add --apply`)
+/// changes the CI workflow. Returns the origin, the seed clone, the checkout and the todo id.
+fn apply_setup(e: &Env) -> (PathBuf, PathBuf, PathBuf, i64) {
+    let bare = e.dir.join("origin.git");
+    let seed = e.dir.join("seed");
+    let co = e.dir.join("co");
+    fs::write(
+        e.dir.join("home/.gitconfig"),
+        format!(
+            "[user]\n\tname = Page Test\n\temail = page@example.com\n[init]\n\tdefaultBranch = main\n[url \"{}\"]\n\tinsteadOf = https://github.com/o/r.git\n",
+            bare.display()
+        ),
+    )
+    .unwrap();
+    let cfg = "page:\n  apply: true\n  accept: true\n  merge: true\n";
+    fs::write(
+        e.dir.join("gh/contents.json"),
+        json!({"content": base64_std(cfg)}).to_string(),
+    )
+    .unwrap();
+    git(&e.dir, &["init", "--bare", "-q", bare.to_str().unwrap()], e);
+    git(&e.dir, &["init", "-q", seed.to_str().unwrap()], e);
+    fs::create_dir_all(seed.join(".github/workflows")).unwrap();
+    fs::create_dir_all(seed.join(".podio")).unwrap();
+    fs::write(seed.join(".podio/config.yml"), cfg).unwrap();
+    fs::write(seed.join(".github/workflows/ci.yml"), CI).unwrap();
+    fs::write(seed.join("README.md"), "x\n").unwrap();
+    git(&seed, &["add", "."], e);
+    git(&seed, &["commit", "-qm", "init"], e);
+    git(
+        &seed,
+        &["remote", "add", "origin", bare.to_str().unwrap()],
+        e,
+    );
+    git(&seed, &["push", "-q", "origin", "main"], e);
+    git(&seed, &["checkout", "-qb", "fix-ci"], e);
+    fs::write(seed.join("README.md"), "x\ny\n").unwrap();
+    git(&seed, &["commit", "-qam", "readme"], e);
+    git(&seed, &["push", "-q", "origin", "fix-ci"], e);
+    fs::write(
+        seed.join(".github/workflows/ci.yml"),
+        format!("{CI}    timeout-minutes: 10\n"),
+    )
+    .unwrap();
+    let patch = format!("{}\n", out(&seed, &["diff"]));
+    git(&seed, &["checkout", "--", "."], e);
+    let patch_file = e.dir.join("change.patch");
+    fs::write(&patch_file, patch).unwrap();
+    git(
+        &e.dir,
+        &[
+            "clone",
+            "-q",
+            "https://github.com/o/r.git",
+            co.to_str().unwrap(),
+        ],
+        e,
+    );
+    let added = e.ok(
+        "central",
+        &[
+            "todo",
+            "add",
+            "Give CI a timeout",
+            "--why",
+            "runs hang",
+            "--apply",
+            co.to_str().unwrap(),
+            "fix-ci",
+            patch_file.to_str().unwrap(),
+        ],
+    );
+    (bare, seed, co, added["id"].as_i64().unwrap())
+}
+
+/// The todo's card on the served page, once its Apply check has run.
+fn apply_card(s: &Server, id: i64) -> Value {
+    for _ in 0..100 {
+        let doc = s.get("/cards.json").body;
+        let card = doc["page"]["cards"]
+            .as_array()
+            .and_then(|cs| cs.iter().find(|c| c["subject"] == format!("todo:{id}")))
+            .cloned();
+        if let Some(c) = card.filter(|c| c.get("apply_check").is_some()) {
+            return c;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("no Apply card for todo {id}");
+}
+
+fn apply_body(card: &Value, id: i64) -> Value {
+    json!({"id": id, "sha256": card["apply"]["sha256"], "head": card["apply_check"]["head"],
+           "card": card["id"]})
+}
+
+fn leftovers(e: &Env, co: &Path) -> (usize, Vec<String>) {
+    let wts = out(co, &["worktree", "list"]).lines().count();
+    let tmp = fs::read_dir(e.dir.join("tmp"))
+        .unwrap()
+        .flatten()
+        .map(|d| d.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("podio-apply"))
+        .collect();
+    (wts, tmp)
+}
+
+#[test]
+fn apply_commits_the_patch_to_the_branch_at_the_shown_head_and_cleans_up() {
+    let e = Env::new();
+    let (bare, _seed, co, id) = apply_setup(&e);
+    let (s, _a) = signed_in(&e);
+    let card = apply_card(&s, id);
+    let tip = out(&bare, &["rev-parse", "fix-ci"]);
+    assert_eq!(card["actions"][0], "apply", "{card}");
+    assert_eq!(card["category"], "workflows");
+    assert_eq!(card["apply_check"]["ok"], true, "{card}");
+    assert_eq!(card["apply_check"]["head"], tip.as_str());
+    let page = s.get("/").text;
+    assert!(
+        page.contains(&format!("Apply to fix-ci at {}", &tip[..7])),
+        "the button names the branch and head: {page}"
+    );
+    assert!(
+        page.contains("timeout-minutes: 10"),
+        "the page shows the patch"
+    );
+
+    let r = s.post("/apply", apply_body(&card, id));
+    assert_eq!(r.status, 200, "{}", r.text);
+    let sha = r.body["commit"].as_str().unwrap().to_string();
+    assert_eq!(out(&bare, &["rev-parse", "fix-ci"]), sha);
+    assert_eq!(
+        out(&bare, &["rev-parse", "fix-ci^"]),
+        tip,
+        "on the shown head"
+    );
+    let ci = out(&bare, &["show", "fix-ci:.github/workflows/ci.yml"]);
+    assert!(ci.contains("timeout-minutes: 10"), "{ci}");
+    let msg = out(&bare, &["log", "-1", "--format=%B", "fix-ci"]);
+    assert!(msg.starts_with("Give CI a timeout"), "{msg}");
+    assert!(
+        msg.contains(&format!("Applied-from-page: todo {id}, sha256 ")),
+        "{msg}"
+    );
+    assert!(msg.contains("Applied-by: me"), "{msg}");
+    assert_eq!(
+        out(&bare, &["diff", "--name-only", "fix-ci^", "fix-ci"]),
+        ".github/workflows/ci.yml",
+        "only the patch's file changed"
+    );
+    assert_eq!(
+        leftovers(&e, &co),
+        (1, vec![]),
+        "worktree and temp files removed"
+    );
+
+    let st = e.state();
+    let t = st
+        .list(Collection::Todos)
+        .iter()
+        .find(|t| t["id"] == id)
+        .unwrap();
+    assert_eq!(
+        (&t["done_via"], &t["done_by"], &t["done_auth"]),
+        (&json!("page"), &json!(ME), &json!("passkey")),
+        "{t}"
+    );
+    let events = String::from_utf8_lossy(&e.run("central", &["log", "--json"]).stdout).into_owned();
+    assert!(events.contains("apply.done"), "{events}");
+    let again = s.post("/apply", apply_body(&card, id));
+    assert_eq!(again.status, 409, "{}", again.text);
+}
+
+#[test]
+fn apply_refuses_no_session_another_patch_a_changed_card_and_a_moved_head() {
+    let e = Env::new();
+    let (bare, seed, co, id) = apply_setup(&e);
+    let (s, _a) = signed_in(&e);
+    let card = apply_card(&s, id);
+    let body = apply_body(&card, id);
+
+    let mut r = s.req("POST", "/apply");
+    r.cookie = None;
+    r.csrf = None;
+    r.body = body.clone();
+    let r = s.send(&r);
+    assert_eq!(r.status, 401, "no session: {}", r.text);
+    let mut r = s.req("POST", "/apply");
+    r.csrf = None;
+    r.body = body.clone();
+    let r = s.send(&r);
+    assert_eq!(r.status, 403, "no CSRF token: {}", r.text);
+    let mut r = s.req("POST", "/apply");
+    r.origin = Some("https://evil.example");
+    r.body = body.clone();
+    let r = s.send(&r);
+    assert_eq!(r.status, 403, "a foreign origin: {}", r.text);
+
+    let mut other = body.clone();
+    other["sha256"] = json!("0".repeat(64));
+    let r = s.post("/apply", other);
+    assert_eq!(r.status, 409, "another patch: {}", r.text);
+    assert!(r.text.contains("not the one the page showed"), "{}", r.text);
+
+    let mut unbound = body.clone();
+    unbound.as_object_mut().unwrap().remove("card");
+    let r = s.post("/apply", unbound);
+    assert_eq!(r.status, 400, "the card id is required: {}", r.text);
+
+    let mut stale = body.clone();
+    stale["card"] = json!(format!("todo:{id}@2000-01-01T00:00:00+00:00"));
+    let r = s.post("/apply", stale);
+    assert_eq!(r.status, 409, "another card id: {}", r.text);
+    assert!(r.text.contains("card changed"), "{}", r.text);
+
+    let mut other_head = body.clone();
+    other_head["head"] = json!("b".repeat(40));
+    let r = s.post("/apply", other_head);
+    assert_eq!(r.status, 409, "a head the card didn't show: {}", r.text);
+    assert!(r.text.contains("card changed"), "{}", r.text);
+
+    e.edit(|st| {
+        let t = st
+            .list_mut(Collection::Todos)
+            .iter_mut()
+            .find(|t| t["id"] == id)
+            .unwrap();
+        t["why"] = json!("a different reason");
+    });
+    let r = s.post("/apply", body.clone());
+    assert_eq!(r.status, 409, "the card's words changed: {}", r.text);
+    assert!(r.text.contains("card changed"), "{}", r.text);
+    e.edit(|st| {
+        let t = st
+            .list_mut(Collection::Todos)
+            .iter_mut()
+            .find(|t| t["id"] == id)
+            .unwrap();
+        t["why"] = json!("runs hang");
+    });
+
+    fs::write(seed.join("README.md"), "x\ny\nz\n").unwrap();
+    git(&seed, &["commit", "-qam", "more"], &e);
+    git(&seed, &["push", "-q", "origin", "fix-ci"], &e);
+    let moved = out(&bare, &["rev-parse", "fix-ci"]);
+    let r = s.post("/apply", body);
+    assert_eq!(r.status, 409, "a moved head: {}", r.text);
+    assert!(r.text.contains("moved"), "{}", r.text);
+    assert_eq!(
+        out(&bare, &["rev-parse", "fix-ci"]),
+        moved,
+        "nothing pushed"
+    );
+    assert_eq!(leftovers(&e, &co), (1, vec![]));
+    let st = e.state();
+    let t = st
+        .list(Collection::Todos)
+        .iter()
+        .find(|t| t["id"] == id)
+        .unwrap();
+    assert!(t.get("done_at").is_none(), "still open: {t}");
+    let events = String::from_utf8_lossy(&e.run("central", &["log", "--json"]).stdout).into_owned();
+    assert!(events.contains("apply.failed"), "{events}");
+}
+
+#[test]
+fn a_looser_policy_waits_for_the_page_answer_and_a_stricter_one_applies_at_once() {
+    let e = Env::new();
+    let policy = |e: &Env| e.ok("central", &["policy"]);
+    let r = e.ok("central", &["config", "deploy=auto"]);
+    let first = r["awaiting_page"][0]["decision"].as_i64().unwrap();
+    assert_eq!(policy(&e)["deploy"], "ask", "not applied until confirmed");
+    let o = e.run(
+        "central",
+        &["decision", "answer", &first.to_string(), "apply"],
+    );
+    assert!(!o.status.success(), "chat can't confirm a relaxation");
+
+    let (s, _a) = signed_in(&e);
+    let cards = s.get("/cards.json").body;
+    let card = cards["page"]["cards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["subject"] == format!("decision:{first}"))
+        .cloned()
+        .unwrap_or_else(|| panic!("a policy decision is always a card: {cards}"));
+    assert_eq!(card["category"], "policy");
+    assert_eq!(card["actions"], json!(["answer"]));
+
+    let r = s.post(
+        "/answer",
+        json!({"id": first, "reply": "apply", "free": true}),
+    );
+    assert_eq!(r.status, 400, "offered replies only: {}", r.text);
+    let r = s.post(
+        "/answer",
+        json!({"id": first, "reply": "keep ask", "card": card["id"]}),
+    );
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert_eq!(policy(&e)["deploy"], "ask", "kept");
+
+    let r = e.ok("central", &["config", "deploy=auto"]);
+    let second = r["awaiting_page"][0]["decision"].as_i64().unwrap();
+    assert_eq!(policy(&e)["deploy"], "ask");
+    let r = s.post("/answer", json!({"id": second, "reply": "apply"}));
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert_eq!(r.body["applied"], json!([second]), "{}", r.text);
+    let st = e.state();
+    assert_eq!(st.meta["deploy"], "auto");
+    let via = &st.meta["policy_via"]["deploy"];
+    assert_eq!(
+        (&via["via"], &via["by"], &via["decision"]),
+        (&json!("page"), &json!(ME), &json!(second)),
+        "{via}"
+    );
+    let d = st
+        .list(Collection::Decisions)
+        .iter()
+        .find(|d| d["id"] == second)
+        .unwrap();
+    assert!(d.get("applied_at").is_some(), "{d}");
+
+    let r = e.ok("central", &["config", "deploy=ask"]);
+    assert!(r.get("awaiting_page").is_none(), "{r}");
+    assert_eq!(policy(&e)["deploy"], "ask", "stricter applies at once");
 }

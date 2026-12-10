@@ -125,6 +125,8 @@
       body = b.dataset.free ? { id, reply: text(), free: true, card: b.dataset.card } : { id, reply: b.dataset.reply, card: b.dataset.card };
     } else if (action === "accept") {
       path = "/accept"; body = { id, card: b.dataset.card };
+    } else if (action === "apply") {
+      path = "/apply"; body = { id, sha256: b.dataset.sha256, head: b.dataset.head, card: b.dataset.card };
     } else if (action === "approve") {
       path = "/approve"; body = { subject, head: b.dataset.head, card: b.dataset.card };
     } else {

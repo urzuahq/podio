@@ -1,7 +1,7 @@
 //! `podio serve`: the status page server (MILE-4): renders `page cards`, signs the person in with
 //! a passkey, and takes the actions RFC-5 keeps.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::process::ExitCode;
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::Duration;
@@ -53,6 +53,15 @@ pub(crate) struct App {
     cache: Mutex<LiveCache>,
     kick: (Mutex<bool>, Condvar),
     busy: Mutex<HashSet<String>>,
+    apply_checks: Mutex<HashMap<String, ApplyCheck>>,
+}
+
+/// An Apply card's last check, kept for `page.github_every` while its patch is unchanged.
+#[derive(Debug)]
+struct ApplyCheck {
+    sha256: String,
+    at: i64,
+    check: Value,
 }
 
 /// A subject an action is running on; dropping it frees the subject.
@@ -93,15 +102,76 @@ impl App {
         }
     }
 
+    /// Drops a todo's Apply check, so the next build checks its patch again.
+    pub(crate) fn forget_apply_check(&self, id: &str) {
+        if let Ok(mut m) = self.apply_checks.lock() {
+            m.remove(id);
+        }
+    }
+
+    /// Adds `apply_check` to each card with an Apply button: whether its patch applies, and at
+    /// which head, checked at most once per `every` seconds per patch.
+    fn add_apply_checks(&self, doc: &mut Value, now: i64, every: i64) {
+        let Some(cards) = doc.get_mut("cards").and_then(Value::as_array_mut) else {
+            return;
+        };
+        let mut live = HashSet::new();
+        for c in cards.iter_mut() {
+            let offers = c["actions"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|x| x == "apply"));
+            let (Some(id), Some(ap)) = (
+                c["subject"].as_str().and_then(|s| s.strip_prefix("todo:")),
+                c.get("apply").filter(|a| a.is_object()),
+            ) else {
+                continue;
+            };
+            if !offers {
+                continue;
+            }
+            let id = id.to_string();
+            let sha256 = ap["sha256"].as_str().unwrap_or_default().to_string();
+            let cached = self.apply_checks.lock().ok().and_then(|m| {
+                m.get(&id)
+                    .filter(|k| k.sha256 == sha256 && now - k.at < every)
+                    .map(|k| k.check.clone())
+            });
+            let check = cached.unwrap_or_else(|| {
+                let check = crate::records::card::apply_check(ap);
+                if let Ok(mut m) = self.apply_checks.lock() {
+                    m.insert(
+                        id.clone(),
+                        ApplyCheck {
+                            sha256,
+                            at: now,
+                            check: check.clone(),
+                        },
+                    );
+                }
+                check
+            });
+            c["id"] = json!(apply_card_id(c, check["head"].as_str()));
+            c["apply_check"] = check;
+            live.insert(id);
+        }
+        if let Ok(mut m) = self.apply_checks.lock() {
+            m.retain(|k, _| live.contains(k));
+        }
+    }
+
     fn build_once(&self) -> Result<(), String> {
         let store = self.ctx.open_read_only()?;
         let now = clock::now_secs();
-        let doc = {
+        let (mut doc, every) = {
             let mut cache = self.cache.lock().map_err(|_| "page cache poisoned")?;
             let st = store.read().map_err(|e| e.to_string())?;
-            *cache = std::mem::take(&mut *cache).every(secs(&st, "page.github_every", 60));
-            page::build(&store, now, Github::Cached(&mut cache)).map_err(|e| e.to_string())?
+            let every = secs(&st, "page.github_every", 60);
+            *cache = std::mem::take(&mut *cache).every(every);
+            let doc =
+                page::build(&store, now, Github::Cached(&mut cache)).map_err(|e| e.to_string())?;
+            (doc, every)
         };
+        self.add_apply_checks(&mut doc, now, every);
         let version = version_of(&doc);
         let new = {
             let mut s = self.snap.write().map_err(|_| "page snapshot poisoned")?;
@@ -156,6 +226,32 @@ impl App {
             }
         });
     }
+}
+
+/// An Apply card's id, `todo:<id>@<digest>`: a hash of what the page shows and the click acts
+/// on (the todo's version and words, the patch's repo, branch, sha256 and files) and the head the
+/// patch applies at, so a click on a card whose content or head moved is refused.
+pub(crate) fn apply_card_id(card: &Value, head: Option<&str>) -> String {
+    let ap = &card["apply"];
+    let bound = json!({
+        "subject": card["subject"],
+        "version": card["version"],
+        "title": card["title"],
+        "what": card.get("what"),
+        "why": card.get("why"),
+        "steps": card.get("steps"),
+        "repo": ap["repo"],
+        "branch": ap["branch"],
+        "sha256": ap["sha256"],
+        "files": ap["files"],
+        "head": head,
+    });
+    let digest: String = Sha256::digest(bound.to_string().as_bytes())
+        .iter()
+        .take(16)
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!("{}@{digest}", card["subject"].as_str().unwrap_or_default())
 }
 
 fn version_of(doc: &Value) -> String {
@@ -253,6 +349,7 @@ fn serve(args: Args, ctx: &Ctx) -> Result<(), String> {
             cache: Mutex::new(LiveCache::new(60)),
             kick: (Mutex::new(false), Condvar::new()),
             busy: Mutex::new(HashSet::new()),
+            apply_checks: Mutex::new(HashMap::new()),
         });
         let first = Arc::clone(&app);
         tokio::task::spawn_blocking(move || first.build_once())

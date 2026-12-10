@@ -15,6 +15,7 @@ use crate::records::common::{is_set, log_change, now, obj, py_str, text};
 use crate::records::derive::{settled, todo_open};
 use crate::records::github::{gh, merge_enabled};
 use crate::records::page::{self, Github};
+use crate::records::{card, config};
 
 pub(super) type Outcome = (u16, Value);
 
@@ -120,6 +121,13 @@ pub(super) fn answer(app: &App, login: &str, body: &Value) -> Outcome {
         if d.get("page") == Some(&Value::Bool(false)) {
             return Ok(Err(no(403, "this decision must be answered in its thread")));
         }
+        let policy = is_set(d.get("policy"));
+        if policy && free {
+            return Ok(Err(no(
+                400,
+                "a policy decision takes one of its offered replies",
+            )));
+        }
         if free {
             if reply.is_empty() || reply.chars().count() > FREE_MAX {
                 return Ok(Err(no(
@@ -143,11 +151,16 @@ pub(super) fn answer(app: &App, login: &str, body: &Value) -> Outcome {
         if free {
             o.insert("free".into(), json!(true));
         }
-        let item = st.list(Collection::Decisions)[i].clone();
         log_change(st, &format!("You decided: {title} — {reply}."));
-        Ok(Ok(item))
+        let applied = if policy {
+            config::apply_page_policies(st)?
+        } else {
+            Vec::new()
+        };
+        let item = st.list(Collection::Decisions)[i].clone();
+        Ok(Ok((item, applied)))
     });
-    let d = match res {
+    let (d, applied) = match res {
         Ok(Ok(d)) => d,
         Ok(Err(o)) => return o,
         Err(e) => return no(403, e.to_string()),
@@ -169,10 +182,11 @@ pub(super) fn answer(app: &App, login: &str, body: &Value) -> Outcome {
         &format!("Decision {id} answered on the page: {reply}"),
         &msg,
     );
-    (
-        200,
-        json!({"id": d["id"], "answer": reply, "delivered_to": got}),
-    )
+    let mut out = json!({"id": d["id"], "answer": reply, "delivered_to": got});
+    if !applied.is_empty() {
+        out["applied"] = Value::Array(applied);
+    }
+    (200, out)
 }
 
 pub(super) fn todo(app: &App, login: &str, body: &Value) -> Outcome {
@@ -394,6 +408,180 @@ pub(super) fn accept(app: &App, login: &str, body: &Value) -> Outcome {
         }
     }
     (200, out)
+}
+
+static SHA256: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[0-9a-f]{64}$").expect("pattern compiles"));
+
+/// An Apply click, bound to what the page showed: the card's content-hashed id, the patch's
+/// sha256 and the head the patch applies at. Every field is required.
+pub(super) struct ApplyRequest {
+    pub id: String,
+    pub card: String,
+    pub sha256: String,
+    pub head: String,
+}
+
+impl ApplyRequest {
+    fn parse(body: &Value) -> Result<Self, Outcome> {
+        let id = id_of(body, "id").ok_or_else(|| no(400, "bad request"))?;
+        let field = |k: &str| text(body, k).unwrap_or_default().to_string();
+        let (card, sha256, head) = (field("card"), field("sha256"), field("head"));
+        if card.is_empty() || card.len() > 200 || !SHA256.is_match(&sha256) || !HEAD.is_match(&head)
+        {
+            return Err(no(
+                400,
+                "card, sha256 and head: the card, patch and commit the page showed",
+            ));
+        }
+        Ok(ApplyRequest {
+            id,
+            card,
+            sha256,
+            head,
+        })
+    }
+}
+
+/// Checks an Apply click against its card as the store has it now: the page must have shown
+/// this card, this patch and this head. It is the one gate between matching the click to the
+/// store and running it, so a check over the click's binding (a fresh passkey) belongs here.
+fn verify_apply(req: &ApplyRequest, card: &Value) -> Result<(), Outcome> {
+    if card["apply"]["sha256"] != req.sha256.as_str() {
+        return Err(no(
+            409,
+            "the patch is not the one the page showed; reload and look again",
+        ));
+    }
+    if super::apply_card_id(card, Some(&req.head)) != req.card {
+        return Err(no(409, "the card changed; reload the page"));
+    }
+    Ok(())
+}
+
+/// Commits the patch a todo's Apply card holds to its working branch, as the machine's git
+/// identity with the clicker named in the commit, only when the click is bound to the card,
+/// patch and head the store has now (see `verify_apply`).
+pub(super) fn apply(app: &App, login: &str, body: &Value) -> Outcome {
+    let req = match ApplyRequest::parse(body) {
+        Ok(r) => r,
+        Err(o) => return o,
+    };
+    let subject = format!("todo:{}", req.id);
+    let Some(_busy) = app.claim(&subject) else {
+        return no(409, "an apply for this task is already running");
+    };
+    let card = match card_for(app, &subject, "apply", None, false) {
+        Ok(c) => c,
+        Err(o) => return o,
+    };
+    if let Err(o) = verify_apply(&req, &card) {
+        return o;
+    }
+    let st = match app
+        .ctx
+        .open_read_only()
+        .and_then(|s| s.read().map_err(|e| e.to_string()))
+    {
+        Ok(st) => st,
+        Err(e) => return no(500, e),
+    };
+    let Some(by) = github_login(&st, login) else {
+        return no(
+            403,
+            format!(
+                "no GitHub login for {login}; podio config github_logins={login}=<github login>"
+            ),
+        );
+    };
+    let (id, head, sha256) = (&req.id, &req.head, &req.sha256);
+    let ap = &card["apply"];
+    let title = py_str(card.get("title"));
+    let result = card::run_apply(ap, &title, id, &by, head);
+    app.forget_apply_check(id);
+    let key = format!("{}:{}", py_str(ap.get("repo")), py_str(ap.get("branch")));
+    let (commit, error) = match &result {
+        Ok(done) => (Some(done.commit.clone()), None),
+        Err(e) => (None, Some(e.clone())),
+    };
+    log_event(
+        app,
+        login,
+        if error.is_some() {
+            "apply.failed"
+        } else {
+            "apply.done"
+        },
+        &key,
+        &json!({"todo": id, "by": login, "via": "page", "auth": "passkey", "as": by,
+                "sha256": sha256, "head": head, "card": req.card, "files": ap.get("files"),
+                "commit": commit, "error": error}),
+    );
+    let done = match result {
+        Ok(d) => d,
+        Err(e) => return no(409, e),
+    };
+    let line = format!(
+        "applied {} file(s) in {}, pushed to {} without local push hooks (CI runs the checks); pull before you push to it again",
+        done.files,
+        done.commit.chars().take(7).collect::<String>(),
+        done.branch
+    );
+    let tid = find(&st, Collection::Todos, id)
+        .map_or(json!(id), |i| st.list(Collection::Todos)[i]["id"].clone());
+    let mut out = json!({"id": tid, "commit": done.commit});
+    if !done.repo.is_empty() {
+        out["url"] = json!(format!(
+            "https://github.com/{}/commit/{}",
+            done.repo, done.commit
+        ));
+    }
+    match settle(app, login, id, "done", Some(&line)) {
+        Ok((t, l)) => {
+            let next = apply_next(&done);
+            out["delivered_to"] = json!(report_task(
+                app,
+                login,
+                &t,
+                &format!("The user applied a patch from the page: {l}\n\n{next}")
+            ));
+        }
+        Err((_, e)) => {
+            out["warning"] = json!(format!(
+                "applied, but the task was not settled: {}",
+                py_str(e.get("error"))
+            ));
+        }
+    }
+    (200, out)
+}
+
+/// The owner's next step after an Apply: open the branch's PR, or re-pin the one that exists.
+fn apply_next(done: &card::Applied) -> String {
+    let sha = &done.commit;
+    let (ok, so, _) = if done.repo.is_empty() {
+        (false, String::new(), String::new())
+    } else {
+        gh(&[
+            "pr",
+            "list",
+            "-R",
+            &done.repo,
+            "--head",
+            &done.branch,
+            "--state",
+            "open",
+            "--json",
+            "url",
+            "--jq",
+            ".[0].url",
+        ])
+    };
+    let url = so.trim();
+    if ok && url.starts_with("https://") {
+        return format!("NEXT (yours): {url} now has {}. Run `podio ready {url}@{sha}` so the user can merge it at that head.", &sha[..7.min(sha.len())]);
+    }
+    format!("NEXT (yours): no PR is open for {} yet. Open it now (title from the change, body from the card's why), `podio pr add` it, then `podio ready <pr url>@{sha}`. The applied card is done: don't list it as waiting on the user.", done.branch)
 }
 
 /// Approves a PR at the exact head of its gate card, as central's gh login, which must be the
