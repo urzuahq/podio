@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::{mpsc, LazyLock};
+use std::sync::{mpsc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -176,11 +176,153 @@ fn tail(err: &str) -> String {
 
 /// `gh` with an argv list: whether it succeeded, its stdout and the tail of its stderr.
 pub(crate) fn gh(args: &[&str]) -> (bool, String, String) {
+    gh_with(args, None)
+}
+
+const READ_TOKEN_MAX_AGE: Duration = Duration::from_secs(10 * 60);
+const READ_TOKEN_CMD_TIMEOUT: Duration = Duration::from_secs(30);
+const FALLBACK_LOG_EVERY: Duration = Duration::from_secs(3600);
+
+static READ_SCOPE: OnceLock<String> = OnceLock::new();
+static READ_TOKEN: Mutex<ReadToken> = Mutex::new(ReadToken {
+    token: None,
+    fallback_logged: None,
+});
+static READ_TOKEN_DEAD: LazyLock<Regex> = LazyLock::new(|| ci(r"\b401\b|Bad credentials"));
+// The App may not see every repo the user does; those reads go to the user's login rather than reading as absent.
+static READ_TOKEN_DENIED: LazyLock<Regex> = LazyLock::new(|| {
+    ci(
+        r"\b40[34]\b|Not Found|Resource not accessible by integration|Could not resolve to a Repository",
+    )
+});
+
+struct ReadToken {
+    token: Option<(String, Instant)>,
+    fallback_logged: Option<Instant>,
+}
+
+/// The scope whose `github_reads` settings `gh_read` follows; the first call wins.
+pub(crate) fn read_as_scope(scope: &str) {
+    let _ = READ_SCOPE.set(scope.to_string());
+}
+
+fn read_setting(key: &str) -> Value {
+    crate::machine::security::setting(key, READ_SCOPE.get().map(String::as_str))
+}
+
+fn read_fallback(t: &mut ReadToken, why: &str) {
+    if t.fallback_logged
+        .is_some_and(|at| at.elapsed() < FALLBACK_LOG_EVERY)
+    {
+        return;
+    }
+    t.fallback_logged = Some(Instant::now());
+    eprintln!("podio: github.read_fallback: {why}; reading as the user's gh login");
+}
+
+/// The token `github_read_token_cmd` prints, when `github_reads` is `app`; None means the
+/// user's gh login. It is kept for a few minutes and never logged.
+fn read_token() -> Option<String> {
+    if read_setting("github_reads") != "app" {
+        return None;
+    }
+    let mut t = READ_TOKEN.lock().ok()?;
+    if let Some((tok, at)) = &t.token {
+        if at.elapsed() < READ_TOKEN_MAX_AGE {
+            return Some(tok.clone());
+        }
+    }
+    t.token = None;
+    let line = read_setting("github_read_token_cmd");
+    let argv = line
+        .as_str()
+        .and_then(shlex::split)
+        .filter(|a| !a.is_empty());
+    let Some(argv) = argv else {
+        read_fallback(&mut t, "github_read_token_cmd is not set");
+        return None;
+    };
+    let mut cmd = Command::new(&argv[0]);
+    cmd.args(&argv[1..]);
+    crate::proof::tool_env(&mut cmd);
+    let (ok, out, err) = run_bounded(cmd, READ_TOKEN_CMD_TIMEOUT);
+    let tok = out.trim();
+    if !ok || tok.is_empty() || tok.split_whitespace().count() != 1 {
+        let mut err = err.trim().to_string();
+        for word in out.split_whitespace() {
+            err = err.replace(word, "[redacted]");
+        }
+        let start = err.len().saturating_sub(200);
+        let why = format!(
+            "github_read_token_cmd failed{}{}",
+            if tok.is_empty() {
+                ", no token printed"
+            } else {
+                ""
+            },
+            err.get(start..)
+                .filter(|e| !e.is_empty())
+                .map(|e| format!(": {e}"))
+                .unwrap_or_default()
+        );
+        read_fallback(&mut t, &why);
+        return None;
+    }
+    t.token = Some((tok.to_string(), Instant::now()));
+    Some(tok.to_string())
+}
+
+fn gh_with(args: &[&str], token: Option<&str>) -> (bool, String, String) {
     super::usage::count(args);
     let mut cmd = Command::new("gh");
     cmd.args(args);
     crate::proof::tool_env(&mut cmd);
+    if let Some(t) = token {
+        cmd.env_remove("GITHUB_TOKEN")
+            .env_remove("GH_ENTERPRISE_TOKEN")
+            .env("GH_TOKEN", t);
+    }
     run_bounded(cmd, GH_TIMEOUT)
+}
+
+/// `gh` for a read-only call: with `github_reads=app` it runs on the read token, and on the
+/// user's login when the token can't be had, is refused as invalid, or can't see the repo.
+/// Writes and reads whose answer depends on who asks use `gh`.
+pub(crate) fn gh_read(args: &[&str]) -> (bool, String, String) {
+    let Some(token) = read_token() else {
+        return gh(args);
+    };
+    let (ok, so, se) = gh_with(args, Some(&token));
+    if ok {
+        return (ok, so, se);
+    }
+    if READ_TOKEN_DEAD.is_match(&se) {
+        if let Ok(mut t) = READ_TOKEN.lock() {
+            if t.token.as_ref().is_some_and(|(k, _)| *k == token) {
+                t.token = None;
+            }
+        }
+    } else if !READ_TOKEN_DENIED.is_match(&se) {
+        return (ok, so, se);
+    }
+    if let Ok(mut t) = READ_TOKEN.lock() {
+        let last = se.lines().last().unwrap_or("no answer").to_string();
+        read_fallback(&mut t, &format!("read token refused: {last}"));
+    }
+    gh(args)
+}
+
+/// The smaller remaining share of the read token's GraphQL and core limits, from
+/// `gh api rate_limit` (which costs none); None when it can't be read.
+pub(crate) fn budget_ratio(stdout: &str) -> Option<f64> {
+    let d = serde_json::from_str::<Value>(stdout).ok()?;
+    ["graphql", "core"]
+        .iter()
+        .map(|k| {
+            let r = d.get("resources")?.get(k)?;
+            Some(r.get("remaining")?.as_f64()? / r.get("limit")?.as_f64()?.max(1.0))
+        })
+        .try_fold(f64::INFINITY, |m, x| x.map(|x| m.min(x)))
 }
 
 pub(super) fn config_paths() -> Vec<String> {
@@ -266,7 +408,7 @@ pub(crate) fn repo_config_text(repo: &str) -> Result<Option<String>, String> {
 /// `repo_config_text` with the path it was found at.
 pub(super) fn repo_config_found(repo: &str) -> Result<Option<(String, String)>, String> {
     for path in config_paths() {
-        let (ok, so, se) = gh(&["api", &format!("repos/{repo}/contents/{path}")]);
+        let (ok, so, se) = gh_read(&["api", &format!("repos/{repo}/contents/{path}")]);
         if !ok {
             if se.contains("404") || se.contains("Not Found") {
                 continue;

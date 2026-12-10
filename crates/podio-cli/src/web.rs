@@ -10,8 +10,8 @@ use podio_state::State;
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
 
-use crate::records::clock;
 use crate::records::page::{self, Github, LiveCache};
+use crate::records::{clock, github};
 use crate::scope::Ctx;
 use crate::settings::{self, Span};
 
@@ -60,6 +60,7 @@ pub(crate) struct App {
     busy: Mutex<HashSet<String>>,
     apply_checks: Mutex<HashMap<String, CardCheck>>,
     accept_checks: Mutex<HashMap<String, CardCheck>>,
+    budget: Mutex<Option<(i64, Option<f64>)>>,
     tries: Mutex<HashMap<String, LastTry>>,
 }
 
@@ -88,13 +89,18 @@ fn checked(
     sha256: String,
     now: i64,
     every: i64,
+    paused: bool,
     run: impl FnOnce() -> Value,
 ) -> Value {
     let cached = checks.lock().ok().and_then(|m| {
         m.get(id)
-            .filter(|k| k.sha256 == sha256 && now - k.at < every)
+            .filter(|k| k.sha256 == sha256 && (paused || now - k.at < every))
             .map(|k| k.check.clone())
     });
+    if paused && cached.is_none() {
+        return json!({"ok": false, "head": null,
+                      "blocked": ["GitHub reads are paused: the rate limit is under build.github_reserve_percent"]});
+    }
     cached.unwrap_or_else(|| {
         let check = run();
         if let Ok(mut m) = checks.lock() {
@@ -196,7 +202,7 @@ impl App {
 
     /// Adds `apply_check` to each card with an Apply button: whether its patch applies, and at
     /// which head, checked at most once per `every` seconds per patch.
-    fn add_apply_checks(&self, doc: &mut Value, now: i64, every: i64) {
+    fn add_apply_checks(&self, doc: &mut Value, now: i64, every: i64, paused: bool) {
         let Some(cards) = doc.get_mut("cards").and_then(Value::as_array_mut) else {
             return;
         };
@@ -216,7 +222,7 @@ impl App {
             }
             let id = id.to_string();
             let sha256 = ap["sha256"].as_str().unwrap_or_default().to_string();
-            let mut check = checked(&self.apply_checks, &id, sha256, now, every, || {
+            let mut check = checked(&self.apply_checks, &id, sha256, now, every, paused, || {
                 crate::records::card::apply_check(ap)
             });
             if let Some(e) = self.last_try("apply", &id, check["head"].as_str(), ap["sha256"].as_str()) {
@@ -245,7 +251,7 @@ impl App {
 
     /// Adds `accept_check` to each card with an Accept button: whether it can run, and on which
     /// branch tip, checked at most once per `every` seconds per `accept` object.
-    fn add_accept_checks(&self, doc: &mut Value, now: i64, every: i64) {
+    fn add_accept_checks(&self, doc: &mut Value, now: i64, every: i64, paused: bool) {
         let Some(cards) = doc.get_mut("cards").and_then(Value::as_array_mut) else {
             return;
         };
@@ -265,7 +271,7 @@ impl App {
             }
             let id = id.to_string();
             let sha256 = hex(&Sha256::digest(acc.to_string().as_bytes()));
-            let mut check = checked(&self.accept_checks, &id, sha256, now, every, || {
+            let mut check = checked(&self.accept_checks, &id, sha256, now, every, paused, || {
                 accept::accept_check(acc)
             });
             if let Some(last) =
@@ -285,16 +291,43 @@ impl App {
         }
     }
 
+    /// Whether the read token's rate limit is under `build.github_reserve_percent`, read at most
+    /// once a minute; an unreadable limit doesn't pause reads.
+    fn budget_low(&self, st: &State, now: i64) -> bool {
+        let reserve = settings::resolve("build.github_reserve_percent", None, &st.meta)
+            .ok()
+            .and_then(|r| r.value.as_u64())
+            .unwrap_or(5);
+        let Ok(mut b) = self.budget.lock() else {
+            return false;
+        };
+        let ratio = match *b {
+            Some((at, ratio)) if (0..60).contains(&(now - at)) => ratio,
+            _ => {
+                let (ok, out, _) = github::gh_read(&["api", "rate_limit"]);
+                let ratio = if ok { github::budget_ratio(&out) } else { None };
+                *b = Some((now, ratio));
+                ratio
+            }
+        };
+        ratio.is_some_and(|r| r * 100.0 < reserve as f64)
+    }
+
     fn build_once(&self) -> Result<(), String> {
         let store = self.ctx.open_read_only()?;
         let now = clock::now_secs();
-        let (mut doc, status, headline, every) = {
+        let (mut doc, status, headline, every, paused) = {
             let mut cache = self.cache.lock().map_err(|_| "page cache poisoned")?;
             let st = store.read().map_err(|e| e.to_string())?;
             let every = secs(&st, "page.github_every", 60);
+            let paused = self.budget_low(&st, now);
             *cache = std::mem::take(&mut *cache).every(every);
-            let doc =
-                page::build(&store, now, Github::Cached(&mut cache)).map_err(|e| e.to_string())?;
+            let mode = if paused {
+                Github::Paused
+            } else {
+                Github::Cached(&mut cache)
+            };
+            let doc = page::build(&store, now, mode).map_err(|e| e.to_string())?;
             let status = crate::records::build::page_status(&st, &self.scope, now)
                 .map_err(|e| e.to_string())?;
             let headline = st
@@ -303,10 +336,10 @@ impl App {
                 .and_then(Value::as_str)
                 .filter(|h| !h.is_empty())
                 .map(str::to_string);
-            (doc, status, headline, every)
+            (doc, status, headline, every, paused)
         };
-        self.add_apply_checks(&mut doc, now, every);
-        self.add_accept_checks(&mut doc, now, every);
+        self.add_apply_checks(&mut doc, now, every, paused);
+        self.add_accept_checks(&mut doc, now, every, paused);
         let version = version_of(&doc, &status, headline.as_deref());
         let new = {
             let mut s = self.snap.write().map_err(|_| "page snapshot poisoned")?;
@@ -497,6 +530,7 @@ fn serve(args: Args, ctx: &Ctx) -> Result<(), String> {
         ctx.scope = Some(s);
     }
     let scope = ctx.scope()?.to_string();
+    github::read_as_scope(&scope);
     ctx.open_read_only()?;
     let origins = args
         .origin
@@ -532,6 +566,7 @@ fn serve(args: Args, ctx: &Ctx) -> Result<(), String> {
             busy: Mutex::new(HashSet::new()),
             apply_checks: Mutex::new(HashMap::new()),
             accept_checks: Mutex::new(HashMap::new()),
+            budget: Mutex::new(None),
             tries: Mutex::new(HashMap::new()),
         });
         let first = Arc::clone(&app);

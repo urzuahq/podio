@@ -13,7 +13,7 @@ use serde_json::{json, Map, Value};
 use crate::proof::tool_env;
 use crate::records::card::{accept_problem, outside};
 use crate::records::common::py_str;
-use crate::records::github::{config_label, gh, repo_config_text, run_bounded};
+use crate::records::github::{config_label, gh_read, repo_config_text, run_bounded};
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(60);
 const COMMIT_TIMEOUT: Duration = Duration::from_secs(300);
@@ -171,7 +171,7 @@ fn field_for(map: &Map<String, Value>, record: &str, default: &str) -> String {
 }
 
 fn default_branch(dir: &Path, repo: &str) -> Option<String> {
-    let (ok, out, _) = gh(&["api", &format!("repos/{repo}"), "--jq", ".default_branch"]);
+    let (ok, out, _) = gh_read(&["api", &format!("repos/{repo}"), "--jq", ".default_branch"]);
     if ok && !out.trim().is_empty() {
         return Some(out.trim().to_string());
     }
