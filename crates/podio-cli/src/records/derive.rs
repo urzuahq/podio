@@ -45,6 +45,22 @@ pub(super) fn uncovered_prs(st: &State) -> Vec<&Value> {
         .collect()
 }
 
+/// Open Merge and Approve cards whose PR has no row in the pr table: `(todo id, url)`.
+pub(crate) fn unrecorded_merge_cards(st: &State) -> Vec<(Value, String)> {
+    st.list(Collection::Todos)
+        .iter()
+        .filter(|t| todo_open(t))
+        .filter_map(|t| {
+            let url = t.get("merge").and_then(|m| text(m, "url"))?;
+            let recorded = st
+                .list(Collection::Prs)
+                .iter()
+                .any(|p| text(p, "url") == Some(url));
+            (!recorded).then(|| (t.get("id").cloned().unwrap_or(Value::Null), url.to_string()))
+        })
+        .collect()
+}
+
 pub(super) fn observe_report(st: &State, repo: &str) -> Value {
     let judged: Vec<&Value> = st
         .list(Collection::Prs)

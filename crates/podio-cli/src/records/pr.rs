@@ -1,7 +1,7 @@
 use std::io::Read;
 use std::sync::LazyLock;
 
-use podio_state::Collection;
+use podio_state::{Collection, State};
 use regex::Regex;
 use serde_json::{json, Value};
 
@@ -47,6 +47,31 @@ pub(crate) enum Verb {
         #[arg(long)]
         uncovered: bool,
     },
+}
+
+/// The row `pr add --class unknown` writes, for a PR that has a Merge card and no record: no class
+/// is known, so a person is needed. An existing row is left as it is.
+pub(super) fn record_unclassified(st: &mut State, url: &str, domain: Option<&str>) -> bool {
+    let Some(m) = PR_URL.captures(url) else {
+        return false;
+    };
+    if st
+        .list(Collection::Prs)
+        .iter()
+        .any(|p| text(p, "url") == Some(url))
+    {
+        return false;
+    }
+    st.list_mut(Collection::Prs).push(json!({
+        "url": url,
+        "repo": &m[1],
+        "number": m[2].parse::<i64>().unwrap_or(0),
+        "added": now(),
+        "domain": domain.map_or(Value::Null, Value::from),
+        "needs_person": true,
+        "class": "unknown",
+    }));
+    true
 }
 
 fn garita_report(source: &str) -> Res<Value> {

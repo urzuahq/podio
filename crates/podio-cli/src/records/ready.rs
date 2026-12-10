@@ -4,7 +4,7 @@ use podio_state::Collection;
 use regex::Regex;
 use serde_json::{json, Map, Value};
 
-use super::common::{claim, die, domain_of, guard_owner, now, obj, out, py_str, text, Res};
+use super::common::{claim, die, domain_of, find, guard_owner, now, obj, out, py_str, text, Res};
 use super::derive::todo_open;
 use super::github::{gh, merge_repo, parse_merge, Probe};
 use crate::scope::Ctx;
@@ -161,7 +161,7 @@ pub(super) fn run(a: Args, ctx: &Ctx) -> Res {
         py_str(pr.get("number")),
         py_str(pr.get("title"))
     );
-    let (id, merge) = super::write(ctx, |st, actor| {
+    let (id, merge, recorded) = super::write(ctx, |st, actor| {
         let mut merge = parse_merge(&format!("{url}@{head}"), &probe)?;
         let m = obj(&mut merge);
         if !pending.is_empty() {
@@ -244,11 +244,20 @@ pub(super) fn run(a: Args, ctx: &Ctx) -> Res {
             .get("id")
             .cloned()
             .unwrap_or(Value::Null);
-        Ok((id, merge))
+        let given = a.domain.as_deref().filter(|d| !d.is_empty());
+        if let (None, Some(d)) = (domain_of(actor), given) {
+            find(st, Collection::Threads, "name", d, "thread")?;
+        }
+        let recorded =
+            super::pr::record_unclassified(st, url, dom.as_deref().filter(|d| !d.is_empty()));
+        Ok((id, merge, recorded))
     })?;
     let mut res = Map::new();
     res.insert("todo".into(), id);
     res.insert("merge".into(), merge);
+    if recorded {
+        res.insert("recorded".into(), json!(true));
+    }
     if !pending.is_empty() {
         res.insert(
             "note".into(),

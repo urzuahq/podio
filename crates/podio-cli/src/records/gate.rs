@@ -11,6 +11,7 @@ use serde_json::{json, Map, Value};
 
 use super::clock;
 use super::common::{die, domain_of, now, out, py_str, repr, text, Res};
+use super::derive::unrecorded_merge_cards;
 use super::github::{config_label, gh, repo_config_text};
 use crate::scope::Ctx;
 use crate::settings;
@@ -795,9 +796,13 @@ fn pr_index(st: &State, url: &str, actor: &Actor) -> Result<usize, String> {
         .iter()
         .position(|p| text(p, "url") == Some(url))
     else {
-        return Err(format!(
-            "{url} isn't recorded; run `podio pr add {url} --garita -` first"
-        ));
+        let carded = unrecorded_merge_cards(st).iter().any(|(_, u)| u == url);
+        let fix = if carded {
+            format!("it has a card but no record; its owner runs `podio ready {url}@<head>` again, or central runs `podio pr add {url} --garita -`")
+        } else {
+            format!("run `podio pr add {url} --garita -` first")
+        };
+        return Err(format!("{url} isn't recorded; {fix}"));
     };
     let rec = &st.list(Collection::Prs)[i];
     if let Some(dom) = domain_of(actor) {

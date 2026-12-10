@@ -129,14 +129,16 @@ Required fields are in bold.
 
 ### prs: tracked pull requests
 
+Every PR a Merge or Approve card names has a row here. `ready` writes the row, in the same transaction as the card, when none exists: `domain` is the acting domain (central's `--domain` must name a thread; else null), `class` is `unknown` and `needs_person` is true, as `pr add --class unknown` would write them. It reports `"recorded": true`. A row that exists is not touched. `pr add` fills in the garita class later. `podio doctor` lists any open card whose PR has no row.
+
 | Field | Type | Meaning | Changed by |
 |---|---|---|---|
 | **`url`**, **`repo`**, **`number`** | | The PR. | `pr add` |
-| **`added`** | time | First tracked. | the engine |
-| `domain` | name or null | Owning domain (see Ownership). | `pr add` |
+| **`added`** | time | First tracked. | `pr add`, `ready` |
+| `domain` | name or null | Owning domain (see Ownership). | `pr add`, `ready` |
 | `handed_by` | name | The domain that handed it to `domain`. | `pr add` |
-| **`class`** | string | Risk class from garita, or `unknown`. | `pr add` |
-| `needs_person` | boolean | garita says the class needs a person. | `pr add` |
+| **`class`** | string | Risk class from garita, or `unknown`. | `pr add`, `ready` |
+| `needs_person` | boolean | garita says the class needs a person. | `pr add`, `ready` |
 | `garita` | object | garita's verdict: `source`, `enforced`, `approvals`, `author_counts`, `required`. | `pr add` |
 | `user_class` | string | The class the person gave it, while a repo is observed. | `pr user-class` |
 | `title`, `state`, `merged_at`, `checked` | | From GitHub: `state` is `draft`, `running`, `failing`, `conflicts`, `green`, `merged` or `closed`; `checked` is the last read. | the engine |
