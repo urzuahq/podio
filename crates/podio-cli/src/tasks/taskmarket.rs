@@ -234,25 +234,24 @@ fn dispatch(tm: &TaskMarket, request: &Value, limit: Duration) -> Reply {
         task.repo, task.base.git_ref
     );
     let key = request["idempotency_key"].as_str();
-    let data = cli(
-        tm,
-        &[
-            "task",
-            "create",
-            "--description",
-            &text,
-            "--reward",
-            &reward.amount,
-            "--duration",
-            &hours,
-            "--mode",
-            "bounty",
-            "--accept",
-            &accept,
-        ],
-        key,
-        limit,
-    )?;
+    let mut args = vec![
+        "task",
+        "create",
+        "--description",
+        &text,
+        "--reward",
+        &reward.amount,
+        "--duration",
+        &hours,
+        "--mode",
+        "bounty",
+        "--accept",
+        &accept,
+    ];
+    if let Some(e) = &tm.evaluator {
+        args.extend(["--evaluator", e]);
+    }
+    let data = cli(tm, &args, key, limit)?;
     let handle = data["taskId"]
         .as_str()
         .ok_or_else(|| Refusal {
@@ -574,6 +573,7 @@ mod tests {
             network: "base-sepolia".into(),
             duration: 72 * 3600,
             runner_cap: Some("5".into()),
+            evaluator: None,
         }
     }
 
@@ -589,6 +589,7 @@ echo "$* key=$TASKMARKET_IDEMPOTENCY_KEY" >> '{log}'
 case "$4" in
   accept) echo '{{"ok":true,"data":{{"accepted":true,"submissionId":"s1"}}}}' ;;
   cancel) echo '{{"ok":true,"data":{{"cancelled":true,"txHash":"0xc4"}}}}' ;;
+  create) echo '{{"ok":true,"data":{{"taskId":"0x7a","termsPreset":"standard"}}}}' ;;
   get) [ -e '{dir}/evaluator' ] && {{ echo '{{"ok":true,"data":{{"status":"review","submissionCount":1,"evaluator":"0x00000000000000000000000000000000000000e1"}}}}'; exit 0; }}
        echo '{{"ok":true,"data":{{"status":"completed","submissionCount":1,"awards":[{{"isPrimary":true,"workerAddress":"0xab","grossAmount":"1500000","workerPayment":"1425000","platformFee":"75000","settlementTxHash":"0x5e","submissionId":"s1"}}]}}}}' ;;
 esac
@@ -657,6 +658,29 @@ esac
         assert!(
             !log.lines().skip(4).any(|l| l.contains(" accept ")),
             "an evaluator's task is never accepted: {log}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dispatch_names_the_configured_evaluator() {
+        let (mut t, dir) = fake_cli("evaluator");
+        let req = json!({"task": task(json!({"reward": {"amount": "0.008", "currency": "USDC"}}))});
+        let limit = Duration::from_secs(5);
+        assert_eq!(dispatch(&t, &req, limit).unwrap()["handle"], "0x7a");
+        let ev = format!("0x{}", "e1".repeat(20));
+        t.evaluator = Some(ev.clone());
+        dispatch(&t, &req, limit).unwrap();
+        let log = std::fs::read_to_string(dir.join("log")).unwrap();
+        let tail = "--mode bounty --accept pull_request:required,repo=example/app,baseBranch=main";
+        assert_eq!(log.matches(" task create ").count(), 2, "{log}");
+        assert_eq!(log.matches(&format!("{tail} key=")).count(), 1, "{log}");
+        assert_eq!(
+            log.matches(&format!("{tail} --evaluator {ev} key="))
+                .count(),
+            1,
+            "{log}"
         );
         let _ = std::fs::remove_dir_all(dir);
     }
