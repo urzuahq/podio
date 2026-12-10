@@ -418,7 +418,7 @@ fn parse_pr(v: &str) -> R<Pr> {
 }
 
 /// This machine's short host name, as receipts record it; empty when unknown.
-fn hostname() -> String {
+pub(crate) fn hostname() -> String {
     let short = |h: String| {
         h.trim()
             .split('.')
