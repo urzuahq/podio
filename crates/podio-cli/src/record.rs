@@ -34,7 +34,8 @@ const LIMIT: usize = 64 * 1024;
 const DRAIN: Duration = Duration::from_secs(2);
 const POLL: Duration = Duration::from_millis(50);
 
-struct Capture {
+pub(crate) struct Capture {
+    limit: usize,
     kept: Vec<u8>,
     total: usize,
     /// None while a chunk that was read is being written on.
@@ -43,26 +44,31 @@ struct Capture {
 
 impl Default for Capture {
     fn default() -> Self {
+        Capture::with_limit(LIMIT)
+    }
+}
+
+impl Capture {
+    fn with_limit(limit: usize) -> Self {
         Capture {
+            limit,
             kept: Vec::new(),
             total: 0,
             idle_since: Some(Instant::now()),
         }
     }
-}
 
-impl Capture {
     fn push(&mut self, chunk: &[u8]) {
-        let room = LIMIT.saturating_sub(self.kept.len());
+        let room = self.limit.saturating_sub(self.kept.len());
         self.kept.extend_from_slice(&chunk[..chunk.len().min(room)]);
         self.total += chunk.len();
     }
 
-    fn text(&self) -> String {
+    pub(crate) fn text(&self) -> String {
         String::from_utf8_lossy(&self.kept).into_owned()
     }
 
-    fn truncated(&self) -> bool {
+    pub(crate) fn truncated(&self) -> bool {
         self.total > self.kept.len()
     }
 }
@@ -100,6 +106,7 @@ fn snapshot(seen: &Shared) -> Capture {
     seen.lock().map_or_else(
         |_| Capture::default(),
         |c| Capture {
+            limit: c.limit,
             kept: c.kept.clone(),
             total: c.total,
             idle_since: c.idle_since,
@@ -123,80 +130,40 @@ fn reads_stdin(args: &[OsString]) -> bool {
 }
 
 /// Runs this invocation as a recorded child and returns its exit code, or None when recording
-/// is off or the child can't be started.
+/// is off, the command is `shadow` (shadow mode's own tooling, never replayed), or the child
+/// can't be started.
 pub(crate) fn wrap(known: &clap::Command) -> Option<ExitCode> {
     let dir = std::env::var_os("PODIO_RECORD").filter(|d| !d.is_empty())?;
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
-    let mut cmd = std::process::Command::new(std::env::current_exe().ok()?);
-    cmd.args(&args)
-        .env_remove("PODIO_RECORD")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let capture_stdin = reads_stdin(&args) && !std::io::stdin().is_terminal();
-    if capture_stdin {
-        cmd.stdin(Stdio::piped());
+    if fallback::split_globals(&args)
+        .is_some_and(|(_, rest)| rest.first().is_some_and(|a| a == "shadow"))
+    {
+        return None;
     }
+    let mut cmd = std::process::Command::new(std::env::current_exe().ok()?);
+    cmd.args(&args).env_remove("PODIO_RECORD");
+    let capture_stdin = reads_stdin(&args) && !std::io::stdin().is_terminal();
 
     let relayed = crate::relay::routed(&args).is_some();
     let ctx = context(&args);
     let before = ctx.as_ref().and_then(version);
     let started = podio_state::now();
-    let mut child = cmd.spawn().ok()?;
-    #[cfg(unix)]
-    signals::forward_to(child.id());
-
-    let (stdin, stdout, stderr): (Shared, Shared, Shared) = Default::default();
-    if let Some(pipe) = child.stdin.take() {
-        let seen = Arc::clone(&stdin);
-        std::thread::spawn(move || copy(std::io::stdin().lock(), pipe, &seen));
-    }
-    let (done, drained) = mpsc::channel();
-    let out = child.stdout.take().expect("piped");
-    let err = child.stderr.take().expect("piped");
-    for (pipe, seen, sink) in [
-        (
-            Box::new(out) as Box<dyn Read + Send>,
-            Arc::clone(&stdout),
-            Box::new(std::io::stdout()) as Box<dyn Write + Send>,
-        ),
-        (
-            Box::new(err) as Box<dyn Read + Send>,
-            Arc::clone(&stderr),
-            Box::new(std::io::stderr()) as Box<dyn Write + Send>,
-        ),
-    ] {
-        let done = done.clone();
-        std::thread::spawn(move || {
-            copy(pipe, sink, &seen);
-            let _ = done.send(());
-        });
-    }
-    drop(done);
-
-    let status = match child.wait() {
-        Ok(s) => s,
+    let teed = match tee(&mut cmd, capture_stdin, LIMIT) {
+        Ok(Some(t)) => t,
+        Ok(None) => return None,
         Err(e) => {
             eprintln!("podio: {e}");
             return Some(ExitCode::from(1));
         }
     };
-    let exited = Instant::now();
-    let mut open = 2;
-    while open > 0 {
-        match drained.recv_timeout(POLL) {
-            Ok(()) => open -= 1,
-            Err(RecvTimeoutError::Disconnected) => break,
-            Err(RecvTimeoutError::Timeout) => {
-                if idle(&stdout, exited) && idle(&stderr, exited) {
-                    break;
-                }
-            }
-        }
-    }
-
+    let Teed {
+        status,
+        stdin: si,
+        stdout: so,
+        stderr: se,
+    } = teed;
     let code = exit_code(status);
     let after = ctx.as_ref().and_then(version);
-    let (si, so, se) = (snapshot(&stdin), snapshot(&stdout), snapshot(&stderr));
     let argv: Vec<String> = match fallback::split_globals(&args) {
         Some((_, rest)) => rest,
         None => &args[..],
@@ -230,6 +197,90 @@ pub(crate) fn wrap(known: &clap::Command) -> Option<ExitCode> {
     });
     let scope = ctx.and_then(|c| c.scope);
     let _ = append(Path::new(&dir), scope.as_deref(), &entry);
+    die_like(status);
+    Some(ExitCode::from(code))
+}
+
+/// What a teed child left: its status and the first bytes of each stream.
+pub(crate) struct Teed {
+    pub status: std::process::ExitStatus,
+    pub stdin: Capture,
+    pub stdout: Capture,
+    pub stderr: Capture,
+}
+
+/// Runs `cmd`, passing its stdout and stderr through to this process's as they arrive and
+/// keeping the first `limit` bytes of each; stdin is passed through and kept only when
+/// `capture_stdin`, else inherited. Ok(None) when the child can't be started; Err when it
+/// started but couldn't be waited on.
+pub(crate) fn tee(
+    cmd: &mut std::process::Command,
+    capture_stdin: bool,
+    limit: usize,
+) -> std::io::Result<Option<Teed>> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    if capture_stdin {
+        cmd.stdin(Stdio::piped());
+    }
+    let Ok(mut child) = cmd.spawn() else {
+        return Ok(None);
+    };
+    #[cfg(unix)]
+    signals::forward_to(child.id());
+
+    let fresh = || Arc::new(Mutex::new(Capture::with_limit(limit)));
+    let (stdin, stdout, stderr): (Shared, Shared, Shared) = (fresh(), fresh(), fresh());
+    if let Some(pipe) = child.stdin.take() {
+        let seen = Arc::clone(&stdin);
+        std::thread::spawn(move || copy(std::io::stdin().lock(), pipe, &seen));
+    }
+    let (done, drained) = mpsc::channel();
+    let out = child.stdout.take().expect("piped");
+    let err = child.stderr.take().expect("piped");
+    for (pipe, seen, sink) in [
+        (
+            Box::new(out) as Box<dyn Read + Send>,
+            Arc::clone(&stdout),
+            Box::new(std::io::stdout()) as Box<dyn Write + Send>,
+        ),
+        (
+            Box::new(err) as Box<dyn Read + Send>,
+            Arc::clone(&stderr),
+            Box::new(std::io::stderr()) as Box<dyn Write + Send>,
+        ),
+    ] {
+        let done = done.clone();
+        std::thread::spawn(move || {
+            copy(pipe, sink, &seen);
+            let _ = done.send(());
+        });
+    }
+    drop(done);
+
+    let status = child.wait()?;
+    let exited = Instant::now();
+    let mut open = 2;
+    while open > 0 {
+        match drained.recv_timeout(POLL) {
+            Ok(()) => open -= 1,
+            Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Timeout) => {
+                if idle(&stdout, exited) && idle(&stderr, exited) {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(Some(Teed {
+        status,
+        stdin: snapshot(&stdin),
+        stdout: snapshot(&stdout),
+        stderr: snapshot(&stderr),
+    }))
+}
+
+/// Ends this process the way `status` says the child ended, when that was by a signal.
+pub(crate) fn die_like(status: std::process::ExitStatus) {
     #[cfg(unix)]
     {
         use std::os::unix::process::ExitStatusExt;
@@ -237,7 +288,8 @@ pub(crate) fn wrap(known: &clap::Command) -> Option<ExitCode> {
             signals::die_by(sig);
         }
     }
-    Some(ExitCode::from(code))
+    #[cfg(not(unix))]
+    let _ = status;
 }
 
 #[cfg(unix)]
@@ -286,7 +338,7 @@ mod signals {
     }
 }
 
-fn exit_code(status: std::process::ExitStatus) -> u8 {
+pub(crate) fn exit_code(status: std::process::ExitStatus) -> u8 {
     #[cfg(unix)]
     {
         use std::os::unix::process::ExitStatusExt;
@@ -298,7 +350,7 @@ fn exit_code(status: std::process::ExitStatus) -> u8 {
 }
 
 /// Scope and actor as the command will see them: the last leading option, else the environment.
-fn context(args: &[OsString]) -> Option<Ctx> {
+pub(crate) fn context(args: &[OsString]) -> Option<Ctx> {
     let (globals, _) = fallback::split_globals(args)?;
     let pick = |var: &str| {
         globals
@@ -315,7 +367,7 @@ fn context(args: &[OsString]) -> Option<Ctx> {
     })
 }
 
-fn version(ctx: &Ctx) -> Option<i64> {
+pub(crate) fn version(ctx: &Ctx) -> Option<i64> {
     ctx.open_read_only().ok()?.version().ok()
 }
 

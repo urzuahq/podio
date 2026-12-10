@@ -17,6 +17,7 @@ mod records;
 mod relay;
 mod scope;
 mod settings;
+mod shadow;
 mod tasks;
 
 const USAGE: u8 = 2;
@@ -66,9 +67,17 @@ enum Cmd {
         #[command(subcommand)]
         command: tasks::Cmd,
     },
+    /// Shadow mode's log: `shadow report` sums up how the candidate engine compared.
+    Shadow {
+        #[command(subcommand)]
+        command: shadow::Cmd,
+    },
 }
 
 fn main() -> ExitCode {
+    if let Some(code) = shadow::wrap() {
+        return code;
+    }
     if let Some(code) = record::wrap(&Cli::command()) {
         return code;
     }
@@ -94,6 +103,7 @@ fn main() -> ExitCode {
             checkout,
         } => verify(&receipt, &pr, &checkout),
         Cmd::Task { command } => tasks::run(command, &cli.ctx),
+        Cmd::Shadow { command } => shadow::run(command),
     }
 }
 
