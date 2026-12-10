@@ -131,11 +131,11 @@ By default podio records and settles; it doesn't stop an agent mid-write. A scop
 
 ## Open questions
 
-- garita can run a check that asks a model to score a change. Does it run only in CI, once per head, or also when a task settles?
-- Should `partial` and `blocked` stay separate status words, or fold into `failed` with a reason?
+None. Both questions were settled with the person on 2026-12-10: a model-scored check is CI's concern, not podio's; the four status words stay, fixed by podio, and strategies add their own reason codes (RFC-6).
 
 > **Revision log**
 >
 > | Date | Change | Class |
 > |---|---|---|
 > | 2026-12-10 | Initial record. | **structural** |
+> | 2026-12-10 | Open questions settled (RFC-6). | **editorial** |

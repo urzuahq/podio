@@ -17,7 +17,7 @@ podio is an opinionated orchestrator for agents on any harness, under human gove
 - **domain agents** each own an outcome and its pull requests, and hand concrete work out as tasks;
 - **short-lived task agents** do one task each, an outsourced subagent, and their work is verified before it counts.
 
-Who runs a task is configuration: a subagent on the same machine, an agent on another harness, or an outside market. Each executor says how its work is trusted (receipts checked against the pull request head, or a review by a reviewer above a trust floor the scope sets), and nothing counts until that check passes. A status page puts in front of you only the decisions that are yours to make. podio is part of the [urzua](https://github.com/urzuahq/urzua) ecosystem and uses [garita](https://github.com/urzuahq/garita) for risk classes.
+How a task is done is its strategy, chosen by configuration: a subagent you control, or an outsourced agent from a market (Task Market ships with podio). Each strategy says how its work is trusted (receipts checked against the pull request head, or a review by a reviewer above a trust floor the scope sets), and nothing counts until that check passes. A status page puts in front of you only the decisions that are yours to make. podio is part of the [urzua](https://github.com/urzuahq/urzua) ecosystem and uses [garita](https://github.com/urzuahq/garita) for risk classes.
 
 Work in progress. The contracts are in Rust (`crates/podio-contracts`); the engine is being ported to Rust layer by layer.
 
