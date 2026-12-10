@@ -122,7 +122,8 @@ def replay(cases, source, place, scope, cmds, extra, timeout):
             db = conformance.place(source, place, home)
             results.append(run_cases(cmd, steps, home, scope, env, timeout, db))
             stores.append(conformance.dump(db, home))
-    return conformance.compare(steps, *results, *stores, fields=("exit", "stdout", "stderr", "calls"))
+    report, _, diffs = conformance.compare(steps, *results, *stores, fields=("exit", "stdout", "stderr", "calls"))
+    return report, diffs
 
 
 def build_report(cases, skipped, report, diffs):

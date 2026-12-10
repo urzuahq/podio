@@ -18,6 +18,7 @@ sets `PODIO_FALLBACK`, `PODIO_STATE_ROOT`, `PODIO_STATE_FILE`, `PODIO_HOSTS_FILE
 | `podio shadow report` | Sums up the shadow log: commands seen, outcomes, match rate, top diffs, nightly replays |
 | `PODIO_RECORD` + `scripts/shadow_nightly.py` | Covers writes, which can't be diffed live. The primary logs every call. Each night that day's log is replayed through both engines on a snapshot of the store taken the night before |
 | `scripts/systemd/podio-shadow-nightly.{service,timer}` | Runs the nightly replay at 00:10 UTC. Not installed |
+| `scripts/cutover_conformance.py` | Drives reads and a sequence of record writes through the running engine and this one, each on its own copy of one snapshot of a store, with expiry neutralised, and diffs outputs and resulting stores. Differences are declared and tested, not ignored (section 4) |
 | `scripts/shadow_install.sh` | Writes the wrapper files under `$HOME`. It never touches `~/.local/bin/podio` |
 | `scripts/cutover_rollback_test.sh` | Rehearses shadow → cutover → rollback in a temp HOME with a temp store |
 
@@ -190,9 +191,11 @@ copy of the urzuahq store in a temp HOME. 20 matched. The 6 diffs:
 - 4 are forms the pinned build doesn't have, so the primary exits 1 or 2 and the candidate
   answers: `messages list`, `page cards`, `config get` and `config --defaults`. These are
   expected, and they stop being diffs at cutover.
-- 2 are real: `owed` and `digest` (`unanswered_messages`) list different messages. The old
-  engine's first item is message 160 and the candidate's is 2142. Explain or fix this before
-  cutover.
+- 2 are explained: `owed` and `digest` (`unanswered_messages`) list different messages. The old
+  engine's first item is message 160 and the candidate's is 2142, because this engine expires
+  messages after `messages.expire_after` (RFC-5) and the old one has no expiry. Section 4 ("Conformance
+  run") shows that with the window set to `never` the two answer identically, and that with the
+  default window this engine's list is the old engine's minus exactly the expired messages.
 
 Exit criteria for the shadow week:
 
@@ -265,7 +268,82 @@ The store's format and path don't change at cutover: both engines read and write
 4. Check: `podio thread list`, `podio todo list` and `podio waiting --line --json` answer from the
    old engine, and include the rows written after cutover.
 
-## 4. Rollback test
+## 4. Rollback test and conformance run
+
+### Conformance run, on copies of the real stores (2026-12-10)
+
+MILE-2's last bullet: the same commands through the running engine and this one, each against a copy of
+a real store, with outputs and resulting stores compared. `scripts/cutover_conformance.py` runs it:
+
+```sh
+python3 scripts/cutover_conformance.py --source <STORE COPY> --scope <scope> \
+  --older 'python3 <kit>/bin/podio' --rust 'target/release/podio' --kit <kit>
+```
+
+The older engine is the Python engine itself, so a command the pinned Rust build answers natively is still
+compared against Python's answer. The script snapshots `--source` once through SQLite's backup API (so a
+live store is read consistently and never opened by an engine), and the harness (`scripts/conformance.py`)
+copies that snapshot again for each engine under a temp HOME, so each engine reaches only its copy through
+`HOME`, `PODIO_STATE_ROOT` and `PODIO_STATE_FILE`. `t3`, `ssh` and `gh` on PATH are the fakes
+`scripts/replay.py` uses, so nothing is delivered. The run above used copies of the stores made through
+the backup API into a scratch directory, and `PODIO_KIT` pointing at the older engine's kit.
+
+Three runs per scope:
+
+- **reads** (42 commands, `messages.expire_after` set to `never` in both copies): `thread|pr|decision|todo|risk|deploy list`
+  and their `--all` / `--uncovered` forms, `log` (plain, `--limit`, `--kind`, `--actor`, `--domain`, `--since`, `--json`),
+  `digest` (7 and 30 days), `gh-usage`, `waiting`, `owed`, `undelivered`, `inbox --peek`, `inbox --status`,
+  `spend report` (all and one domain), `security show`, `guard report`, `placeholders`, `learn <domain>`, `headline`,
+  `pull --status`, and the eight commands below.
+- **expiry** (6 commands, the default 24h window): `owed`, `undelivered`, `digest`, `digest --days 30`, `inbox --peek`,
+  `inbox --status`.
+- **writes** (39 steps, each engine on its own copy, outputs then stores diffed: meta, records and events):
+  `thread add|set|rm`, `decision add|set|answer|close` (as central and as a domain), `todo add|note|set|done|skip`,
+  `risk add|rm`, `deploy request`, `spend add`, `note`, `headline`, `send --print` (`request` with `--needs-reply`, `fyi`, and
+  a domain to central), `replied`, `delivered`, three calls that must fail (a missing todo, a missing decision, an
+  actor that may not add a decision), then `waiting`, `digest` and `log --limit 60` to read the writes back.
+
+Results:
+
+| Run | urzuahq | taskmarket |
+|---|---|---|
+| reads | 34 match, 8 declared, 0 differ | 34 match, 8 declared, 0 differ |
+| expiry | 3 match, 3 declared, 0 differ | 2 match, 4 declared, 0 differ |
+| writes | 36 match, 3 declared, 0 differ; stores identical | 36 match, 3 declared, 0 differ; stores identical |
+
+Every step that was meant to succeed exited 0 in both engines, and the three that were meant to fail exited
+nonzero in both, so a match is never two engines failing the same way.
+
+**Declared divergences.** The harness takes them as part of the sequence (`declarations`, `store_ignore`): a step
+is declared only when it differs in exactly the listed fields with the listed exit codes, and a declared step that
+differs any other way, or fails to differ, is a diff. The script then checks each one against what it claims:
+
+| Id | Where | What | Checked by |
+|---|---|---|---|
+| `not-in-older-engine` | reads | `messages list`, `messages list --expired`, `config --defaults`, `config get messages.expire_after`, `page cards --no-github`, `brief --policy`, `audit-history`, `waiting --line`: the older engine exits nonzero (usage error), this one answers | the older engine must exit nonzero and this one 0 |
+| `expiry` | expiry run | this engine drops messages and unread inbox items older than `messages.expire_after` (RFC-5, default 24h); the older engine has none. urzuahq: `owed` and both `digest` runs, 80 messages dropped. taskmarket: `owed` 37, `undelivered` 1, both `digest` runs 38. `inbox` matched in both: no unread inbox item was past the window | this engine's list equals the older engine's list minus the snapshot's messages older than the window (ids near the edge left out); `digest` differs only in its two message lists, which are in-order subsets. With `never`, the reads run matches |
+| `program-name` | writes | an error says `orch:` in the older engine and `podio:` here; both exit 1 | the older stderr with its program name changed equals this one's |
+| `message-from` | writes | `log` prints each event payload, and a `message.add` payload carries `from` here only (spec/state.md, messages) | each line is equal, or equal once `from` is removed from a `message.add` line (a long line is cut at a different place) |
+| store `from` | writes | the `messages` record docs and `message.add` payloads carry `from` here only | the store diff leaves out that one field, and says how many it removed per engine |
+
+Elapsed-time values in stdout (`waiting_hours`, `age*`, `elapsed`, `duration`, `took`, `*_ms`, `*_secs`) are masked as in the
+shadow compare: before that, `owed` differed only in `waiting_hours` (6.0 against 6.1) between two runs seconds apart.
+
+**Not a mismatch the run covers, found while writing it.** These are differences in what each engine accepts, and none
+changes a record:
+
+- `send --kind ask` is accepted here and rejected by the older engine (kinds `report`, `request`, `decision-needed`,
+  `fyi`, `ack`, `reply`). `ask` is in the spec (state.md, messages), so this is `not-in-older-engine`, and it is not in
+  the sequence because the older engine can't complete it.
+- `decision list --domain` and `todo list --domain`: the older engine accepts the flag and ignores it (the list
+  is unfiltered); this engine rejects it as an unknown argument. Left alone: matching a flag that does nothing would
+  carry the older engine's quirk forward, and no script in the older engine's kit checkout passes it.
+- A `user/<login>` actor that is not in `answerers` is denied here (`not in answerers`, spec/state.md, who writes what) and
+  allowed by the older engine's CLI, which checks `answerers` only on the page paths. The page paths are the person's way
+  in, so this is the spec, not a regression.
+
+No Rust mismatch was found, so no Rust change came out of the run. Run it again against fresh copies on the day
+of the cutover.
 
 ### Relay and hooks, on urzuahq's machines (2026-12-10)
 
