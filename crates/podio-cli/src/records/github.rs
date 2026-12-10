@@ -179,6 +179,7 @@ pub(crate) fn gh(args: &[&str]) -> (bool, String, String) {
     super::usage::count(args);
     let mut cmd = Command::new("gh");
     cmd.args(args);
+    crate::proof::tool_env(&mut cmd);
     run_bounded(cmd, GH_TIMEOUT)
 }
 

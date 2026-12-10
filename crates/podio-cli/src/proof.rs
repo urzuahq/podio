@@ -18,7 +18,7 @@ mod prove;
 mod run;
 mod settle;
 
-pub(crate) use run::{git, tool_path};
+pub(crate) use run::{git, tool_env};
 
 static SHA: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$").expect("pattern compiles"));
@@ -501,6 +501,7 @@ pub(crate) fn repo_arg(repo: &str, flag: &str) -> R<PathBuf> {
         }
         let mut cmd = std::process::Command::new("gh");
         cmd.arg("repo").arg("clone").arg(name).arg(&dest);
+        tool_env(&mut cmd);
         let ran = run::bounded(cmd, FETCH_TIMEOUT);
         if !ran.ok() {
             return die(format!(
@@ -528,6 +529,7 @@ fn head_problem(pr: &Pr, cmd_name: &str) -> R<Option<String>> {
     let mut cmd = std::process::Command::new("gh");
     cmd.arg("api")
         .arg(format!("repos/{}/pulls/{}", pr.repo, pr.number));
+    tool_env(&mut cmd);
     let ran = run::bounded(cmd, FETCH_TIMEOUT);
     let head = ran
         .ok()

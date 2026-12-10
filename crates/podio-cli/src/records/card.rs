@@ -16,7 +16,7 @@ use super::common::{die, repr, Res};
 use super::github::{
     config_label, config_paths, gh, page_section, repo_config_found, run_bounded_input, yaml11_bool,
 };
-use crate::proof::{git, origin_repo, repo_arg, tool_path};
+use crate::proof::{git, origin_repo, repo_arg, tool_env};
 
 /// The largest patch an Apply card holds; the page refuses anything bigger.
 const APPLY_MAX: usize = 64 * 1024;
@@ -55,8 +55,7 @@ fn valid_branch(branch: &str) -> bool {
     BRANCH.is_match(branch)
         && !branch.starts_with('-')
         && !branch.contains("..")
-        && Command::new("git")
-            .args(["check-ref-format", "--branch", branch])
+        && tool_env(Command::new("git").args(["check-ref-format", "--branch", branch]))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -515,9 +514,7 @@ fn patch_files(text: &str) -> Result<Vec<String>, String> {
     let mut cmd = Command::new("git");
     cmd.args(["apply", "--numstat", "--summary", "-z", "-"])
         .current_dir(std::env::temp_dir());
-    if let Some(p) = tool_path() {
-        cmd.env("PATH", p);
-    }
+    tool_env(&mut cmd);
     let (ok, out, err) = run_bounded_input(cmd, GIT_TIMEOUT, Some(text.as_bytes().to_vec()));
     if !ok {
         return Err(format!(
@@ -699,9 +696,7 @@ fn in_scratch_index(path: &Path, steps: &[(&[&str], Option<&str>)]) -> Result<St
             .arg(path)
             .args(args)
             .env("GIT_INDEX_FILE", &index);
-        if let Some(p) = tool_path() {
-            cmd.env("PATH", p);
-        }
+        tool_env(&mut cmd);
         let (ok, so, se) =
             run_bounded_input(cmd, GIT_TIMEOUT, input.map(|i| i.as_bytes().to_vec()));
         if !ok {
@@ -1051,9 +1046,7 @@ fn garita_validate(wt: &Path) -> Option<String> {
         .unwrap_or_else(|| "garita".into());
     let mut cmd = Command::new(exe);
     cmd.arg("doctor").current_dir(wt);
-    if let Some(p) = tool_path() {
-        cmd.env("PATH", p);
-    }
+    tool_env(&mut cmd);
     let (_, out, _) = run_bounded_input(cmd, GIT_TIMEOUT, None);
     let rep: Value = serde_json::from_str(&out).ok()?;
     let config = rep
@@ -1114,9 +1107,7 @@ fn run_check(wt: &Path, check: &str) -> Option<String> {
     };
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..]).current_dir(wt);
-    if let Some(p) = tool_path() {
-        cmd.env("PATH", p);
-    }
+    tool_env(&mut cmd);
     let (ok, out, err) = run_bounded_input(cmd, GIT_TIMEOUT, None);
     (!ok).then(|| format!("`{check}` failed:\n{}", check_findings(&out, &err)))
 }

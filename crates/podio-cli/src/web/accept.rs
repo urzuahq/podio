@@ -10,6 +10,7 @@ use std::time::Duration;
 use regex::Regex;
 use serde_json::{json, Map, Value};
 
+use crate::proof::tool_env;
 use crate::records::card::{accept_problem, outside};
 use crate::records::common::py_str;
 use crate::records::github::{config_label, gh, repo_config_text, run_bounded};
@@ -50,32 +51,10 @@ struct Setup {
     date: Map<String, Value>,
 }
 
-/// What git and the repo's check commands run with: a user service starts with a bare PATH.
-fn tool_path() -> String {
-    let mut path: Vec<PathBuf> = std::env::var_os("PATH").map_or_else(
-        || vec!["/usr/bin".into(), "/bin".into()],
-        |p| std::env::split_paths(&p).collect(),
-    );
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        for extra in [home.join(".local/bin"), home.join(".cargo/bin")] {
-            if !path.contains(&extra) {
-                path.push(extra);
-            }
-        }
-    }
-    std::env::join_paths(path)
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default()
-}
-
 fn git(dir: &Path, args: &[&str], limit: Duration) -> Result<String, String> {
     let mut cmd = Command::new("git");
-    cmd.arg("-C")
-        .arg(dir)
-        .args(args)
-        .env("PATH", tool_path())
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::null());
+    cmd.arg("-C").arg(dir).args(args).stdin(Stdio::null());
+    tool_env(&mut cmd);
     let (ok, out, err) = run_bounded(cmd, limit);
     if ok {
         Ok(out)
@@ -91,8 +70,7 @@ fn valid_branch(b: &str) -> bool {
     BRANCH.is_match(b)
         && !b.starts_with('-')
         && !b.contains("..")
-        && Command::new("git")
-            .args(["check-ref-format", "--branch", b])
+        && tool_env(Command::new("git").args(["check-ref-format", "--branch", b]))
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
@@ -362,10 +340,8 @@ fn shell_step(wt: &Path, cmd: &str, record: &str) -> Option<String> {
     };
     let argv: Vec<String> = argv.iter().map(|a| a.replace("{record}", record)).collect();
     let mut c = Command::new(&argv[0]);
-    c.args(&argv[1..])
-        .current_dir(wt)
-        .env("PATH", tool_path())
-        .stdin(Stdio::null());
+    c.args(&argv[1..]).current_dir(wt).stdin(Stdio::null());
+    tool_env(&mut c);
     let (ok, out, err) = run_bounded(c, GIT_TIMEOUT);
     if ok {
         return None;
