@@ -46,6 +46,7 @@ button:disabled { opacity: .45; cursor: not-allowed; }
 button.primary { background: var(--accent); color: var(--surface); }
 details.free { width: 100%; }
 details.free textarea { width: 100%; font: inherit; margin: 6px 0; padding: 6px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); color: var(--text); }
+details.patch pre { font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; background: var(--surface-2); border-radius: 8px; padding: 8px; overflow-x: auto; max-height: 24em; white-space: pre; }
 .result { min-height: 1em; margin: 6px 0 0; font-size: 13px; }
 .result.ok { color: var(--good); }
 .result.bad { color: var(--bad); }

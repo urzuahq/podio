@@ -186,6 +186,7 @@ fn build(ctx: &Ctx, a: &BuildArgs) -> Res<Value> {
     let mark = !(a.no_mark || a.print);
     let (st, news) = super::write(ctx, |st, _| {
         derived::apply_pr_facts(st, &facts);
+        super::config::apply_page_policies(st)?;
         let news = derived::since_last_build(st, mark);
         Ok((st.clone(), news))
     })?;

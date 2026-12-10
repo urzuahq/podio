@@ -21,6 +21,8 @@ use crate::proof::{git, origin_repo, repo_arg, tool_path};
 /// The largest patch an Apply card holds; the page refuses anything bigger.
 const APPLY_MAX: usize = 64 * 1024;
 const GIT_TIMEOUT: Duration = Duration::from_secs(60);
+const COMMIT_TIMEOUT: Duration = Duration::from_secs(300);
+const PUSH_TIMEOUT: Duration = Duration::from_secs(120);
 const GARITA_CONFIGS: [&str; 2] = [".garita/config.yaml", ".garita/config.yml"];
 const FIELD_DEFAULTS: [(&str, &str); 2] = [("decider", "Deciders"), ("date", "Accepted")];
 const MANAGED_FIELDS: [&str; 3] = ["status", "accepted", "deciders"];
@@ -328,11 +330,11 @@ pub(super) fn parse_accept(args: &[String], sets: &[String], also: &[String]) ->
 }
 
 /// How far the repo has turned Apply on: no config yet, a config without `page.apply: true`
-/// (text and path), or on.
+/// (text and path), or on (with `page.accept.check`, the command a patch must pass).
 enum Bootstrap {
     NoConfig,
     Enable { config: String, path: String },
-    Off,
+    Off { check: Option<String> },
 }
 
 fn apply_setup(path: &Path) -> Result<(String, Bootstrap), String> {
@@ -354,18 +356,17 @@ fn apply_setup(path: &Path) -> Result<(String, Bootstrap), String> {
             },
         ));
     }
-    if let Some(Value::Object(acc)) = page.get("accept") {
-        if acc
-            .get("check")
-            .is_some_and(|v| !v.is_null() && !v.is_string())
-        {
+    let check = match page.get("accept").and_then(|a| a.get("check")) {
+        None | Some(Value::Null) => None,
+        Some(Value::String(c)) => Some(c.clone()),
+        Some(_) => {
             return Err(format!(
                 "{repo}'s {}: page.accept.check must be a command string",
                 config_label()
-            ));
+            ))
         }
-    }
-    Ok((repo, Bootstrap::Off))
+    };
+    Ok((repo, Bootstrap::Off { check }))
 }
 
 fn safe_path(p: &str) -> bool {
@@ -512,7 +513,7 @@ fn bootstrap_problem(repo: &str, setup: &Bootstrap, files: &[String]) -> Option<
         .chain(GARITA_CONFIGS.iter().map(|s| (*s).to_string()))
         .collect();
     let other: Vec<&str> = match setup {
-        Bootstrap::Off => Vec::new(),
+        Bootstrap::Off { .. } => Vec::new(),
         _ => files
             .iter()
             .filter(|f| !allowed.contains(f))
@@ -557,8 +558,8 @@ fn fetch_branch(path: &Path, branch: &str) -> Result<String, String> {
     }
 }
 
-/// The branch tip on origin, else the default branch's tip.
-fn apply_base(path: &Path, branch: &str, default: &str) -> Result<String, String> {
+/// The branch tip on origin, else (a new branch) the default branch's tip, and whether it is new.
+fn apply_base(path: &Path, branch: &str, default: &str) -> Result<(String, bool), String> {
     let (ok, so, err) = git(
         path,
         &[
@@ -573,7 +574,8 @@ fn apply_base(path: &Path, branch: &str, default: &str) -> Result<String, String
     if !ok {
         return Err(format!("can't reach origin: {err}"));
     }
-    fetch_branch(path, if so.is_empty() { default } else { branch })
+    let new = so.is_empty();
+    fetch_branch(path, if new { default } else { branch }).map(|sha| (sha, new))
 }
 
 /// A directory that is removed when dropped.
@@ -598,16 +600,36 @@ impl Drop for Scratch {
 /// `file`'s text after the patch is applied to commit `base`, through a throwaway index: the
 /// checkout is never touched.
 fn patched_text(path: &Path, base: &str, patch: &str, file: &str) -> Result<String, String> {
+    let show = format!(":{file}");
+    in_scratch_index(
+        path,
+        &[
+            (&["read-tree", base], None),
+            (&["apply", "--cached", "-"], Some(patch)),
+            (&["show", &show], None),
+        ],
+    )
+}
+
+/// None when the patch applies to commit `base`, else why not; the checkout is never touched.
+fn patch_applies(path: &Path, base: &str, patch: &str) -> Option<String> {
+    in_scratch_index(
+        path,
+        &[
+            (&["read-tree", base], None),
+            (&["apply", "--cached", "--check", "-"], Some(patch)),
+        ],
+    )
+    .err()
+    .map(|e| format!("the patch doesn't apply: {e}"))
+}
+
+/// Runs git `steps` against a throwaway index; the last step's stdout, or the failing step's stderr.
+fn in_scratch_index(path: &Path, steps: &[(&[&str], Option<&str>)]) -> Result<String, String> {
     let tmp = Scratch::new("podio-apply-read-").map_err(|e| e.to_string())?;
     let index = tmp.0.join("index");
-    let show = format!(":{file}");
-    let steps: [(&[&str], Option<&str>); 3] = [
-        (&["read-tree", base], None),
-        (&["apply", "--cached", "-"], Some(patch)),
-        (&["show", &show], None),
-    ];
     let mut last = String::new();
-    for (args, input) in steps {
+    for &(args, input) in steps {
         let mut cmd = Command::new("git");
         cmd.arg("-C")
             .arg(path)
@@ -722,7 +744,7 @@ pub(super) fn parse_apply(args: &[String]) -> Res<Value> {
     if let (Ok(_), Bootstrap::Enable { config, path: cfg }, Some(default)) =
         (&err, &setup, &default)
     {
-        let enabled = apply_base(&path, branch, default).and_then(|base| {
+        let enabled = apply_base(&path, branch, default).and_then(|(base, _)| {
             let new = patched_text(&path, &base, &text, cfg)
                 .map_err(|e| format!("the patch doesn't apply: {e}"))?;
             enables_apply_only(config, &new).map_or(Ok(()), Err)
@@ -744,6 +766,403 @@ pub(super) fn parse_apply(args: &[String]) -> Res<Value> {
         "sha256": sha256,
         "files": files,
     }))
+}
+
+fn sha256_hex(b: &[u8]) -> String {
+    Sha256::digest(b)
+        .iter()
+        .map(|x| format!("{x:02x}"))
+        .collect()
+}
+
+fn short(sha: &str) -> &str {
+    sha.get(..7).unwrap_or(sha)
+}
+
+/// A stored Apply card, once its patch still matches its sha256 and names exactly the files the
+/// card lists, and the repo's config and the branch allow it.
+struct Plan<'a> {
+    path: PathBuf,
+    branch: &'a str,
+    patch: &'a str,
+    sha256: &'a str,
+    files: Vec<String>,
+    setup: Bootstrap,
+    default: String,
+}
+
+fn plan(ap: &Value) -> Result<Plan<'_>, String> {
+    let field = |k: &str| ap.get(k).and_then(Value::as_str);
+    let (Some(repo), Some(branch), Some(patch), Some(sha256)) = (
+        field("repo"),
+        field("branch"),
+        field("patch"),
+        field("sha256"),
+    ) else {
+        return Err("this task has no patch to apply".into());
+    };
+    let path = PathBuf::from(repo);
+    if !path.is_absolute() {
+        return Err(format!("{repo} is not a git checkout on this machine"));
+    }
+    if sha256_hex(patch.as_bytes()) != sha256 {
+        return Err("the stored patch doesn't match its sha256".into());
+    }
+    let files = patch_files(patch)?;
+    let listed: Vec<&str> = ap
+        .get("files")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    if files != listed {
+        return Err("the patch touches other files than the card lists".into());
+    }
+    let (gh_repo, setup) = apply_setup(&path)?;
+    if let Some(e) = bootstrap_problem(&gh_repo, &setup, &files) {
+        return Err(e);
+    }
+    let (berr, default) = branch_problem(&path, &gh_repo, branch);
+    let default = match (berr, default) {
+        (None, Some(d)) => d,
+        (Some(e), _) => return Err(e),
+        (None, None) => return Err(format!("can't tell {gh_repo}'s default branch")),
+    };
+    Ok(Plan {
+        path,
+        branch,
+        patch,
+        sha256,
+        files,
+        setup,
+        default,
+    })
+}
+
+/// Whether a todo's stored patch applies now: `{ok, blocked, head, new_branch}`. `head` is the
+/// branch's tip on origin, else (a new branch) the default branch's; the page's Apply button
+/// carries it, and a click on another head is refused.
+pub(crate) fn apply_check(ap: &Value) -> Value {
+    let checked = plan(ap).and_then(|p| {
+        let (head, new) = apply_base(&p.path, p.branch, &p.default)?;
+        match patch_applies(&p.path, &head, p.patch) {
+            Some(e) => Err(e),
+            None => Ok((head, new)),
+        }
+    });
+    match checked {
+        Ok((head, new)) => {
+            json!({"ok": true, "blocked": [], "head": head, "new_branch": new})
+        }
+        Err(e) => json!({"ok": false, "blocked": [last_chars(&e, 1000)], "head": null}),
+    }
+}
+
+/// A pushed Apply: the commit, the repo's GitHub name and the branch.
+pub(crate) struct Applied {
+    pub commit: String,
+    pub repo: String,
+    pub branch: String,
+    pub files: usize,
+}
+
+/// Commits a todo's stored patch to its branch with `head` (the head the page showed) as its
+/// parent, in a throwaway worktree, and pushes it without local hooks. Every check `todo --apply`
+/// made when the card was stored runs again first.
+pub(crate) fn run_apply(
+    ap: &Value,
+    title: &str,
+    todo_id: &str,
+    by: &str,
+    head: &str,
+) -> Result<Applied, String> {
+    let p = plan(ap)?;
+    let (tip, new) = apply_base(&p.path, p.branch, &p.default)?;
+    if tip != head {
+        let at = if new { &p.default } else { p.branch };
+        return Err(format!(
+            "{at} moved from {} to {} since the page checked it; reload and look again",
+            short(head),
+            short(&tip)
+        ));
+    }
+    let commit = apply_on(&p, &tip, title, todo_id, by)?;
+    Ok(Applied {
+        commit,
+        repo: origin_of(&p.path).unwrap_or_default(),
+        branch: p.branch.to_string(),
+        files: p.files.len(),
+    })
+}
+
+/// A detached worktree that is removed, with its `node_modules` link, when dropped.
+struct Worktree<'a> {
+    repo: &'a Path,
+    dir: PathBuf,
+}
+
+impl Drop for Worktree<'_> {
+    fn drop(&mut self) {
+        let link = self.dir.join("node_modules");
+        if link.is_symlink() {
+            let _ = std::fs::remove_file(&link);
+        }
+        let dir = shown(&self.dir);
+        let _ = git(
+            self.repo,
+            &["worktree", "remove", "--force", &dir],
+            &[],
+            GIT_TIMEOUT,
+        );
+        let _ = std::fs::remove_dir_all(&self.dir);
+        let _ = git(self.repo, &["worktree", "prune"], &[], GIT_TIMEOUT);
+    }
+}
+
+/// Why `rel` is not a path inside `root` (canonical) reached through no symlink, else None. A
+/// path that doesn't exist yet is checked as far as it does.
+fn outside(root: &Path, rel: &str) -> Option<String> {
+    let mut at = root.to_path_buf();
+    for part in Path::new(rel).components() {
+        let std::path::Component::Normal(part) = part else {
+            return Some(format!("{rel} is not a plain relative path"));
+        };
+        at.push(part);
+        match std::fs::symlink_metadata(&at) {
+            Ok(m) if m.file_type().is_symlink() => {
+                return Some(format!("{rel} goes through a symlink"))
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(e) => return Some(format!("can't check {rel}: {e}")),
+        }
+    }
+    match at.canonicalize() {
+        Ok(c) if c.starts_with(root) => None,
+        Ok(_) => Some(format!("{rel} resolves outside the worktree")),
+        Err(e) => Some(format!("can't check {rel}: {e}")),
+    }
+}
+
+fn any_outside(root: &Path, files: &[String]) -> Option<String> {
+    files.iter().find_map(|f| outside(root, f))
+}
+
+/// A staged path the patch didn't name, or a symlink or submodule, else None.
+fn staged_problem(wt: &Path, files: &[String]) -> Option<String> {
+    let (ok, so, err) = git(
+        wt,
+        &["diff", "--cached", "--raw", "-z", "--no-renames"],
+        &[],
+        GIT_TIMEOUT,
+    );
+    if !ok {
+        return Some(format!("can't read the staged change: {err}"));
+    }
+    let fields: Vec<&str> = so.split('\0').collect();
+    for pair in fields.chunks(2) {
+        let [meta, p] = pair else { continue };
+        let modes: Vec<&str> = meta
+            .trim_start_matches(':')
+            .split_whitespace()
+            .take(2)
+            .collect();
+        if modes.iter().any(|m| matches!(*m, "120000" | "160000")) {
+            return Some(format!("{p} would be a symlink or submodule"));
+        }
+        if !files.iter().any(|f| f == p) {
+            return Some(format!("{p} is staged but the patch doesn't name it"));
+        }
+    }
+    None
+}
+
+/// garita has no validate command; its doctor reads the config and reports a bad one as a config
+/// error.
+fn garita_validate(wt: &Path) -> Option<String> {
+    let exe = std::env::var("PODIO_GARITA")
+        .ok()
+        .filter(|g| !g.is_empty())
+        .unwrap_or_else(|| "garita".into());
+    let mut cmd = Command::new(exe);
+    cmd.arg("doctor").current_dir(wt);
+    if let Some(p) = tool_path() {
+        cmd.env("PATH", p);
+    }
+    let (_, out, _) = run_bounded_input(cmd, GIT_TIMEOUT, None);
+    let rep: Value = serde_json::from_str(&out).ok()?;
+    let config = rep
+        .get("error_kinds")
+        .and_then(Value::as_array)
+        .is_some_and(|k| k.iter().any(|x| x == "config"));
+    config.then(|| {
+        format!(
+            "garita rejects the config: {}",
+            super::common::py_str(rep.get("error"))
+        )
+    })
+}
+
+/// The error findings of a JSON check report (`{"findings": [...]}`), one per line; else the raw
+/// tail.
+fn check_findings(out: &str, err: &str) -> String {
+    let items: Vec<Value> = serde_json::from_str::<Value>(out)
+        .ok()
+        .and_then(|r| r.get("findings").and_then(Value::as_array).cloned())
+        .unwrap_or_default();
+    let level = |f: &Value| {
+        f.get("level")
+            .or_else(|| f.get("severity"))
+            .and_then(Value::as_str)
+            .is_some_and(|l| matches!(l, "error" | "warning"))
+    };
+    let shown_items: Vec<&Value> = if items.iter().any(level) {
+        items.iter().filter(|f| level(f)).collect()
+    } else {
+        items.iter().collect()
+    };
+    let lines: Vec<String> = shown_items
+        .iter()
+        .map(|f| {
+            let rule = f
+                .get("rule")
+                .or_else(|| f.get("rule_id"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let msg = f
+                .get("message")
+                .and_then(Value::as_str)
+                .map_or_else(|| f.to_string(), str::to_string);
+            format!("{rule}: {msg}")
+        })
+        .collect();
+    if lines.is_empty() {
+        last_chars(format!("{err}{out}").trim(), 3000)
+    } else {
+        last_chars(&lines.join("\n"), 3000)
+    }
+}
+
+fn run_check(wt: &Path, check: &str) -> Option<String> {
+    let Some(argv) = shlex::split(check).filter(|a| !a.is_empty()) else {
+        return Some(format!("`{check}` did not run: not a command line"));
+    };
+    let mut cmd = Command::new(&argv[0]);
+    cmd.args(&argv[1..]).current_dir(wt);
+    if let Some(p) = tool_path() {
+        cmd.env("PATH", p);
+    }
+    let (ok, out, err) = run_bounded_input(cmd, GIT_TIMEOUT, None);
+    (!ok).then(|| format!("`{check}` failed:\n{}", check_findings(&out, &err)))
+}
+
+fn apply_on(
+    p: &Plan<'_>,
+    base: &str,
+    title: &str,
+    todo_id: &str,
+    by: &str,
+) -> Result<String, String> {
+    let tmp = Scratch::new("podio-apply-").map_err(|e| e.to_string())?;
+    let pf = tmp.0.join("change.patch");
+    std::fs::write(&pf, p.patch).map_err(|e| format!("can't write the patch: {e}"))?;
+    let pf = shown(&pf);
+    let wt = Worktree {
+        repo: &p.path,
+        dir: tmp.0.join("wt"),
+    };
+    let dir = shown(&wt.dir);
+    let (ok, _, err) = git(
+        &p.path,
+        &["worktree", "add", "--detach", "--quiet", &dir, base],
+        &[],
+        GIT_TIMEOUT,
+    );
+    if !ok {
+        return Err(format!("worktree failed: {err}"));
+    }
+    let root = wt
+        .dir
+        .canonicalize()
+        .map_err(|e| format!("can't read the worktree: {e}"))?;
+    if let Some(e) = any_outside(&root, &p.files) {
+        return Err(e);
+    }
+    let (mut ok, _, mut err) = git(&wt.dir, &["apply", "--check", &pf], &[], GIT_TIMEOUT);
+    if ok {
+        (ok, _, err) = git(&wt.dir, &["apply", "--index", &pf], &[], GIT_TIMEOUT);
+    }
+    if !ok {
+        return Err(format!(
+            "the patch doesn't apply to {} at {}:\n{err}",
+            p.branch,
+            short(base)
+        ));
+    }
+    if let Some(e) = staged_problem(&wt.dir, &p.files).or_else(|| any_outside(&root, &p.files)) {
+        return Err(e);
+    }
+    // The repo's pre-commit hook runs formatters from node_modules, which a fresh worktree lacks.
+    let modules = p.path.join("node_modules");
+    if modules.is_dir() {
+        let _ = std::os::unix::fs::symlink(&modules, wt.dir.join("node_modules"));
+    }
+    let problem = match &p.setup {
+        Bootstrap::Off { check } => check
+            .as_deref()
+            .filter(|c| !c.contains("{record}"))
+            .and_then(|c| run_check(&wt.dir, c)),
+        setup => {
+            let enable = match setup {
+                Bootstrap::Enable { config, path } => {
+                    let new = std::fs::read_to_string(wt.dir.join(path))
+                        .map_err(|e| format!("can't read {path}: {e}"))?;
+                    enables_apply_only(config, &new)
+                }
+                _ => None,
+            };
+            enable.or_else(|| {
+                p.files
+                    .iter()
+                    .any(|f| GARITA_CONFIGS.contains(&f.as_str()))
+                    .then(|| garita_validate(&wt.dir))
+                    .flatten()
+            })
+        }
+    };
+    if let Some(e) = problem {
+        return Err(e);
+    }
+    let trailer = format!(
+        "Applied-from-page: todo {todo_id}, sha256 {}\nApplied-by: {by}",
+        p.sha256.get(..12).unwrap_or(p.sha256)
+    );
+    let (ok, _, err) = git(
+        &wt.dir,
+        &["commit", "--quiet", "-m", title, "-m", &trailer],
+        &[],
+        COMMIT_TIMEOUT,
+    );
+    if !ok {
+        return Err(format!("commit failed:\n{err}"));
+    }
+    let refspec = format!("HEAD:refs/heads/{}", p.branch);
+    let (ok, _, err) = git(
+        &wt.dir,
+        &["push", "--quiet", "--no-verify", "origin", &refspec],
+        &[],
+        PUSH_TIMEOUT,
+    );
+    if !ok {
+        return Err(format!("push failed:\n{err}"));
+    }
+    let (ok, so, err) = git(&wt.dir, &["rev-parse", "HEAD"], &[], GIT_TIMEOUT);
+    if ok {
+        Ok(so)
+    } else {
+        Err(err)
+    }
 }
 
 #[cfg(test)]
@@ -836,6 +1255,58 @@ mod tests {
             patch_files("hello\n"),
             Err("the patch changes no files".into())
         );
+    }
+
+    #[test]
+    fn a_stored_patch_must_match_its_sha256_and_its_listed_files() {
+        let patch = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n";
+        let card = |sha: &str, files: Value| json!({"repo": "/nowhere", "branch": "b", "patch": patch, "sha256": sha, "files": files});
+        let sha = sha256_hex(patch.as_bytes());
+        let why = |v: &Value| plan(v).err().unwrap_or_default();
+        assert_eq!(
+            why(&card(&"0".repeat(64), json!(["x"]))),
+            "the stored patch doesn't match its sha256"
+        );
+        assert_eq!(
+            why(&card(&sha, json!(["x", "y"]))),
+            "the patch touches other files than the card lists"
+        );
+        assert_eq!(
+            why(&json!({"repo": "rel", "branch": "b", "patch": patch, "sha256": sha})),
+            "rel is not a git checkout on this machine"
+        );
+        let check = apply_check(&card(&"0".repeat(64), json!(["x"])));
+        assert_eq!(check["ok"], false);
+        assert!(check["head"].is_null());
+    }
+
+    #[test]
+    fn a_worktree_path_through_a_symlink_or_out_of_the_root_is_refused() {
+        let tmp = Scratch::new("podio-card-test-").unwrap();
+        let root = tmp.0.canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        std::fs::write(root.join("docs/a.md"), "x").unwrap();
+        std::os::unix::fs::symlink("/etc", root.join("etc")).unwrap();
+        std::os::unix::fs::symlink("a.md", root.join("docs/link.md")).unwrap();
+        assert_eq!(outside(&root, "docs/a.md"), None);
+        assert_eq!(outside(&root, "docs/new/b.md"), None, "not there yet");
+        assert_eq!(
+            outside(&root, "etc/passwd"),
+            Some("etc/passwd goes through a symlink".into())
+        );
+        assert_eq!(
+            outside(&root, "docs/link.md"),
+            Some("docs/link.md goes through a symlink".into())
+        );
+        assert!(outside(&root, "../x").is_some());
+        assert!(outside(&root, "/etc/passwd").is_some());
+    }
+
+    #[test]
+    fn a_check_report_names_its_error_findings() {
+        let rep = r#"{"findings": [{"level": "info", "message": "fine"}, {"level": "error", "rule": "r1", "message": "bad"}]}"#;
+        assert_eq!(check_findings(rep, ""), "r1: bad");
+        assert_eq!(check_findings("plain", "oops\n"), "oops\nplain");
     }
 
     #[test]

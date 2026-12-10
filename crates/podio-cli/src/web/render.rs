@@ -130,7 +130,53 @@ fn body_of(card: &Value) -> String {
             esc(s(acc, "branch"))
         );
     }
+    if let Some(ap) = card.get("apply").filter(|a| a.is_object()) {
+        let files: Vec<String> = ap["files"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|f| format!("<code>{}</code>", esc(&py_str(Some(f)))))
+            .collect();
+        let _ = write!(
+            h,
+            "<p class=\"muted\">Applies to <code>{}</code>: {}</p><details class=\"patch\"><summary>The patch</summary><pre>{}</pre></details>",
+            esc(s(ap, "branch")),
+            files.join(", "),
+            esc(s(ap, "patch"))
+        );
+    }
     h
+}
+
+/// The Apply button, pinned to the patch and the head its last check found; none while the patch
+/// doesn't apply.
+fn apply_button(card: &Value) -> String {
+    let ap = &card["apply"];
+    let check = &card["apply_check"];
+    let head = s(check, "head");
+    if check["ok"] != Value::Bool(true) || head.is_empty() {
+        let why: Vec<String> = check["blocked"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|b| esc(&py_str(Some(b))))
+            .collect();
+        return if why.is_empty() {
+            "<span class=\"muted\">Checking whether the patch applies…</span>".into()
+        } else {
+            format!(
+                "<span class=\"muted\">Apply is blocked: {}</span>",
+                why.join("; ")
+            )
+        };
+    }
+    let short: String = head.chars().take(7).collect();
+    button(
+        "apply",
+        card,
+        &format!("Apply to {} at {short}", s(ap, "branch")),
+        &[("head", head), ("sha256", s(ap, "sha256"))],
+    )
 }
 
 fn actions_of(card: &Value) -> String {
@@ -182,9 +228,7 @@ fn actions_of(card: &Value) -> String {
                 h.push_str(&button("note", card, "Save note", &[]));
                 h.push_str("</details>");
             }
-            "apply" => {
-                h.push_str("<span class=\"muted\">Apply runs on the running page for now.</span>");
-            }
+            "apply" => h.push_str(&apply_button(card)),
             _ => {}
         }
     }

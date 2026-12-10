@@ -696,9 +696,14 @@ fn record_item(scan: &mut Scan<'_>, doc: &Value, kind: &str) {
         .or_else(|| text(doc, "owner"))
         .filter(|d| !d.is_empty())
         .map(str::to_string);
-    let cat = category(doc);
+    let policy = kind == "decision" && is_set(doc.get("policy"));
+    let cat = if policy {
+        Some("policy")
+    } else {
+        category(doc)
+    };
     let since = epoch(doc.get("since"));
-    if cat.is_some_and(|c| scan.cfg.person.iter().any(|p| p == c)) {
+    if policy || cat.is_some_and(|c| scan.cfg.person.iter().any(|p| p == c)) {
         let mut card = Map::new();
         card.insert("id".into(), json!(identity(&subject, version.as_deref())));
         card.insert("subject".into(), json!(subject));
