@@ -12,6 +12,8 @@ use crate::records::github::repo_config_text;
 use crate::scope::Ctx;
 
 const LEVELS: &[&str] = &["trust", "sample", "adaptive", "by-class", "full"];
+/// `page.person` categories, in the order a todo's text is matched against them.
+pub(crate) const PERSON: &[&str] = &["rulesets", "workflows", "secrets", "accept"];
 const CLASS_LEVELS: &[&str] = &["trust", "sample", "adaptive", "full"];
 const COUNT: Kind = Kind::Integer {
     min: 1,
@@ -24,7 +26,7 @@ pub(crate) enum Kind {
     Integer { min: u64, max: u64 },
     Bool,
     Enum(&'static [&'static str]),
-    List,
+    List(&'static [&'static str]),
     TimeOfDay,
     Map(&'static [&'static str]),
     Text,
@@ -38,7 +40,7 @@ impl Kind {
             Kind::Integer { .. } => "integer",
             Kind::Bool => "bool",
             Kind::Enum(_) | Kind::Freshness => "enum",
-            Kind::List => "list",
+            Kind::List(_) => "list",
             Kind::TimeOfDay => "time-of-day",
             Kind::Map(_) => "map",
             Kind::Text => "text",
@@ -59,7 +61,7 @@ impl Kind {
             Kind::Integer { min, max } => format!("a whole number from {min} to {max}"),
             Kind::Bool => "true or false".into(),
             Kind::Enum(words) => format!("one of {}", words.join(", ")),
-            Kind::List => "a comma-separated list".into(),
+            Kind::List(words) => format!("a comma-separated list of {}", words.join(", ")),
             Kind::TimeOfDay => "a time of day, HH:MM (24 hours)".into(),
             Kind::Map(words) => format!(
                 "comma-separated name=value pairs, each value one of {}",
@@ -146,10 +148,24 @@ pub(crate) static KEYS: &[Key] = &[
     ),
     key(
         "page.person",
-        Kind::List,
-        "[\"rulesets and branch protection\",\"workflows that gate merges or releases\",\"secrets and release or publish config\",\"a record's Status moving to Accepted\"]",
+        Kind::List(PERSON),
+        "[\"rulesets\",\"workflows\",\"secrets\",\"accept\"]",
         Where::Scope,
-        "what makes a card for the person",
+        "which categories make a card for the person",
+    ),
+    key(
+        "page.gate_check",
+        Kind::Text,
+        "\"records\"",
+        Where::Scope,
+        "the check run on a PR head whose output or artifact is the gate's report",
+    ),
+    key(
+        "page.gate_artifact",
+        Kind::Text,
+        "\"garita-report\"",
+        Where::Scope,
+        "the workflow-run artifact that holds the gate's JSON report",
     ),
     key(
         "messages.expire_after",
@@ -374,9 +390,11 @@ fn validate(key: &Key, v: &Value) -> Result<(), String> {
         Kind::Integer { min, max } => v.as_u64().is_some_and(|n| (min..=max).contains(&n)),
         Kind::Bool => v.is_boolean(),
         Kind::Enum(words) => v.as_str().is_some_and(|s| words.contains(&s)),
-        Kind::List => v
-            .as_array()
-            .is_some_and(|a| !a.is_empty() && a.iter().all(|x| x.as_str().is_some_and(is_word))),
+        Kind::List(words) => v.as_array().is_some_and(|a| {
+            !a.is_empty()
+                && a.iter()
+                    .all(|x| x.as_str().is_some_and(|s| words.contains(&s)))
+        }),
         Kind::TimeOfDay => v.as_str().is_some_and(time_of_day),
         Kind::Map(words) => v.as_object().is_some_and(|m| {
             !m.is_empty()
@@ -435,7 +453,7 @@ pub(crate) fn parse_input(key: &Key, text: &str) -> Result<Value, String> {
             "false" => json!(false),
             _ => return Err(wrong()),
         },
-        Kind::List => json!(items()),
+        Kind::List(_) => json!(items()),
         Kind::Map(_) => {
             let mut m = Map::new();
             for pair in items() {
@@ -736,6 +754,8 @@ mod tests {
             "writes.refuse_before",
             "page.person",
             "page.merged_reset",
+            "page.gate_check",
+            "page.gate_artifact",
             "domains.<name>.prs",
             "report.freshness",
             "report.github",
@@ -877,7 +897,14 @@ mod tests {
             parse_input(k("page.merged_reset"), "24:00").is_err(),
             "no such hour"
         );
-        assert_eq!(parse_input(k("page.person"), "a, b"), Ok(json!(["a", "b"])));
+        assert_eq!(
+            parse_input(k("page.person"), "rulesets, accept"),
+            Ok(json!(["rulesets", "accept"]))
+        );
+        assert!(
+            parse_input(k("page.person"), "rulesets, a").is_err(),
+            "not a category"
+        );
         assert!(
             parse_input(k("page.person"), " , ").is_err(),
             "an empty list"

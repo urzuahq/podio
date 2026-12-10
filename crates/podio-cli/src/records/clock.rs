@@ -211,6 +211,16 @@ pub(super) fn iso_local(secs: i64) -> String {
     )
 }
 
+/// The latest instant at or before `now` whose local wall clock reads `hour:minute`.
+pub(super) fn last_local(hour: i64, minute: i64, now: i64) -> i64 {
+    let local = now + zone::offset_at(now);
+    let mut civil = local.div_euclid(86_400) * 86_400 + hour * 3600 + minute * 60;
+    if civil > local {
+        civil -= 86_400;
+    }
+    zone::epoch_of(civil)
+}
+
 pub(super) fn now_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
