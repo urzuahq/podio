@@ -324,6 +324,7 @@ fn expand(root: &str, places: &Places) -> Option<String> {
 fn git_worktrees(project: &str) -> Vec<String> {
     let mut cmd = std::process::Command::new("git");
     cmd.args(["-C", project, "worktree", "list", "--porcelain"]);
+    crate::proof::tool_env(&mut cmd);
     let (_, out, _) = crate::records::github::run_bounded(cmd, Duration::from_secs(3));
     out.lines()
         .filter_map(|l| l.strip_prefix("worktree "))

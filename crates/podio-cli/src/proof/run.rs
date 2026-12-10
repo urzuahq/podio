@@ -357,19 +357,69 @@ fn run_bounded(mut cmd: Command, limit: Duration, watched: bool) -> Ran {
     }
 }
 
-/// PATH for git and its hooks: a user service starts with a bare PATH.
-pub(crate) fn tool_path() -> Option<std::ffi::OsString> {
-    let home = PathBuf::from(std::env::var_os("HOME")?);
-    let mut paths: Vec<PathBuf> = std::env::var_os("PATH").map_or_else(
+/// A user service starts with a bare PATH: add the user's tool dirs and, when no node is on PATH, the newest nvm node.
+pub(crate) fn tool_path_for(
+    path: Option<std::ffi::OsString>,
+    home: Option<&Path>,
+) -> std::ffi::OsString {
+    let mut paths: Vec<PathBuf> = path.map_or_else(
         || vec!["/usr/bin".into(), "/bin".into()],
         |p| std::env::split_paths(&p).collect(),
     );
-    for extra in [home.join(".local/bin"), home.join(".cargo/bin")] {
-        if !paths.contains(&extra) {
-            paths.push(extra);
+    if let Some(home) = home {
+        let mut extra = vec![home.join(".local/bin"), home.join(".cargo/bin")];
+        if !paths.iter().any(|d| is_executable(&d.join("node"))) {
+            extra.extend(newest_nvm_bin(home));
+        }
+        for dir in extra {
+            if !paths.contains(&dir) {
+                paths.push(dir);
+            }
         }
     }
-    std::env::join_paths(paths).ok()
+    std::env::join_paths(paths).unwrap_or_default()
+}
+
+fn is_executable(p: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        p.metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        p.is_file()
+    }
+}
+
+fn newest_nvm_bin(home: &Path) -> Option<PathBuf> {
+    let versions = std::fs::read_dir(home.join(".nvm/versions/node")).ok()?;
+    versions
+        .filter_map(Result::ok)
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let key: Vec<u64> = name
+                .strip_prefix('v')?
+                .split(|c: char| !c.is_ascii_digit())
+                .filter(|n| !n.is_empty())
+                .filter_map(|n| n.parse().ok())
+                .collect();
+            let bin = e.path().join("bin");
+            (!key.is_empty() && bin.is_dir()).then_some((key, bin))
+        })
+        .max()
+        .map(|(_, bin)| bin)
+}
+
+/// Sets the environment git, its hooks, `gh`, `garita` and repo commands need under a user service.
+pub(crate) fn tool_env(cmd: &mut Command) -> &mut Command {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    cmd.env(
+        "PATH",
+        tool_path_for(std::env::var_os("PATH"), home.as_deref()),
+    )
+    .env("GIT_TERMINAL_PROMPT", "0")
 }
 
 /// `git -C dir args`: whether it succeeded, its trimmed stdout, and the tail of its stderr (or stdout).
@@ -380,13 +430,8 @@ pub(crate) fn git(
     limit: Duration,
 ) -> (bool, String, String) {
     let mut cmd = Command::new("git");
-    cmd.arg("-C")
-        .arg(dir)
-        .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0");
-    if let Some(p) = tool_path() {
-        cmd.env("PATH", p);
-    }
+    cmd.arg("-C").arg(dir).args(args);
+    tool_env(&mut cmd);
     for (k, v) in env {
         cmd.env(k, v);
     }
@@ -404,4 +449,81 @@ pub(crate) fn git(
     }
     let stdout = String::from_utf8_lossy(&ran.out).trim().to_string();
     (ran.ok(), stdout, ran.err_tail(2000))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Tmp(PathBuf);
+
+    impl Tmp {
+        fn new() -> Self {
+            static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir =
+                std::env::temp_dir().join(format!("podio-toolpath-{}-{n}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Tmp(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for Tmp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn bin(home: &Path, version: &str) -> PathBuf {
+        let dir = home.join(".nvm/versions/node").join(version).join("bin");
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn last(path: &std::ffi::OsStr) -> PathBuf {
+        std::env::split_paths(path).last().unwrap()
+    }
+
+    #[test]
+    fn the_newest_nvm_node_goes_last_by_numeric_version() {
+        let home = Tmp::new();
+        let empty = Tmp::new();
+        bin(home.path(), "v9.1.0");
+        let newest = bin(home.path(), "v24.2.0");
+        let path = tool_path_for(Some(empty.path().into()), Some(home.path()));
+        assert_eq!(last(&path), newest);
+        let dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
+        assert!(dirs.contains(&home.path().join(".local/bin")));
+        assert!(dirs.contains(&home.path().join(".cargo/bin")));
+        assert!(!dirs.contains(&home.path().join(".nvm/versions/node/v9.1.0/bin")));
+    }
+
+    #[test]
+    fn a_node_already_on_path_adds_no_nvm_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = Tmp::new();
+        bin(home.path(), "v24.2.0");
+        let sys = Tmp::new();
+        let node = sys.path().join("node");
+        std::fs::write(&node, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = tool_path_for(Some(sys.path().into()), Some(home.path()));
+        assert!(std::env::split_paths(&path).all(|d| !d.starts_with(home.path().join(".nvm"))));
+    }
+
+    #[test]
+    fn a_bare_path_is_kept_and_extended() {
+        let home = Tmp::new();
+        let path = tool_path_for(None, Some(home.path()));
+        let dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
+        assert_eq!(
+            &dirs[..2],
+            [PathBuf::from("/usr/bin"), PathBuf::from("/bin")]
+        );
+        assert_eq!(last(&path), home.path().join(".cargo/bin"));
+    }
 }

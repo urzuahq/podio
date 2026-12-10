@@ -35,6 +35,7 @@ pub(super) enum Answer {
 fn git(dir: &Path, args: &[&str]) -> Option<String> {
     let mut cmd = Command::new("git");
     cmd.arg("-C").arg(dir).args(args);
+    crate::proof::tool_env(&mut cmd);
     let (ok, out, _) = run_bounded(cmd, GIT_LIMIT);
     ok.then(|| out.trim().to_string()).filter(|o| !o.is_empty())
 }
@@ -118,6 +119,7 @@ pub(super) fn ask(path: &Path) -> Answer {
         .arg(&top)
         .args(["--root-id", &id, "--base", &base, "--path"])
         .arg(rel);
+    crate::proof::tool_env(&mut cmd);
     let (_, out, err) = run_bounded(cmd, GARITA_LIMIT);
     read(&out, &err)
 }
