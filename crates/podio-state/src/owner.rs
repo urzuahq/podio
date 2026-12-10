@@ -225,8 +225,9 @@ fn domain(
                     (None, a) if ask(a) => field(a, "from").as_deref() == Some(me.as_str()),
                     (b, a) if ask(a) => {
                         ask(b)
-                            && field(b, "to") == field(a, "to")
-                            && field(b, "from") == field(a, "from")
+                            && ["to", "from", "text", "summary", "sent"]
+                                .iter()
+                                .all(|k| field(b, k) == field(a, k))
                             && (field(b, "to").as_deref() == Some(dom)
                                 || field(b, "from").as_deref() == Some(me.as_str()))
                     }
