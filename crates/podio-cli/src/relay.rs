@@ -879,7 +879,7 @@ fn claimed_dir(root: &Path, scope: Option<&str>) -> PathBuf {
 }
 
 /// `PODIO_SPOOL`, else `~/.local/share/podio/spool`. Point both engines at one folder during the cutover.
-fn spool_root() -> Result<PathBuf, String> {
+pub(crate) fn spool_root() -> Result<PathBuf, String> {
     match std::env::var_os("PODIO_SPOOL").filter(|s| !s.is_empty()) {
         Some(s) => Ok(PathBuf::from(s)),
         None => std::env::var_os("HOME")

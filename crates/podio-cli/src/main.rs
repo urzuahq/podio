@@ -7,6 +7,7 @@ use serde_json::json;
 
 mod fallback;
 mod guard;
+mod machine;
 mod messages;
 mod paths;
 mod prompt;
@@ -47,6 +48,8 @@ enum Cmd {
     Prompt(prompt::Cmd),
     #[command(flatten)]
     Guard(guard::Cmd),
+    #[command(flatten)]
+    Machine(machine::Cmd),
     /// Every configuration key with its default, and the effective value and where it came from.
     Config(settings::Args),
     /// Verify a receipt against a pull request head: valid, same repo, exit 0, same tree.
@@ -83,6 +86,7 @@ fn main() -> ExitCode {
         Cmd::Proof(c) => proof::run(c, &cli.ctx),
         Cmd::Prompt(c) => prompt::run(c),
         Cmd::Guard(c) => guard::run(c, &cli.ctx),
+        Cmd::Machine(c) => machine::run(c, &cli.ctx),
         Cmd::Config(a) => settings::run(a, &cli.ctx),
         Cmd::Verify {
             receipt,

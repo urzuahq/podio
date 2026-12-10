@@ -497,6 +497,34 @@ pub(crate) static KEYS: &[Key] = &[
         Where::Scope,
         "the largest reward one dispatched task may carry; unset refuses none",
     ),
+    key(
+        "hosts.connect_timeout",
+        Kind::Duration { never: false },
+        "\"6s\"",
+        Where::Scope,
+        "how long ssh waits to connect to a host",
+    ),
+    key(
+        "hosts.probe_timeout",
+        Kind::Duration { never: false },
+        "\"25s\"",
+        Where::Scope,
+        "how long one host's health probe may run",
+    ),
+    key(
+        "hosts.disk_warn_percent",
+        Kind::Integer { min: 1, max: 100 },
+        "10",
+        Where::Scope,
+        "a disk with less than this percent free is a warning",
+    ),
+    key(
+        "kit.pull_timeout",
+        Kind::Duration { never: false },
+        "\"60s\"",
+        Where::Scope,
+        "how long one host's fast-forward of the kit may run",
+    ),
 ];
 
 /// Policy values from strictest to loosest.
