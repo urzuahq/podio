@@ -77,11 +77,24 @@ fn kill_group(pid: u32) {
 }
 
 /// Runs `cmd` for at most `limit`, then kills its process group and stops waiting on its pipes.
-pub(crate) fn run_bounded(mut cmd: Command, limit: Duration) -> (bool, String, String) {
+pub(crate) fn run_bounded(cmd: Command, limit: Duration) -> (bool, String, String) {
+    run_bounded_input(cmd, limit, None)
+}
+
+/// `run_bounded`, with `input` written to the command's stdin.
+pub(crate) fn run_bounded_input(
+    mut cmd: Command,
+    limit: Duration,
+    input: Option<Vec<u8>>,
+) -> (bool, String, String) {
     let name = cmd.get_program().to_string_lossy().into_owned();
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    cmd.stdin(if input.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -92,6 +105,11 @@ pub(crate) fn run_bounded(mut cmd: Command, limit: Duration) -> (bool, String, S
         Err(e) => return (false, String::new(), format!("cannot run {name}: {e}")),
     };
     let pid = child.id();
+    if let (Some(mut pipe), Some(bytes)) = (child.stdin.take(), input) {
+        std::thread::spawn(move || {
+            let _ = std::io::Write::write_all(&mut pipe, &bytes);
+        });
+    }
     let (tx, rx) = mpsc::channel();
     if let Some(mut pipe) = child.stdout.take() {
         let tx = tx.clone();
@@ -164,7 +182,7 @@ pub(super) fn gh(args: &[&str]) -> (bool, String, String) {
     run_bounded(cmd, GH_TIMEOUT)
 }
 
-fn config_paths() -> Vec<String> {
+pub(super) fn config_paths() -> Vec<String> {
     let mut paths = vec![CONFIG.to_string()];
     if let Some(extra) = std::env::var_os("PODIO_LEGACY_REPO_CONFIG") {
         paths.extend(
@@ -193,7 +211,7 @@ static YAML11_BOOL: LazyLock<Regex> = LazyLock::new(|| {
 
 /// `page.<key>` as `yaml.safe_load` reads it: a YAML 1.1 word counts only when it is written
 /// plain as that value; any form this can't vouch for reads as a string.
-fn yaml11_bool(v: &Value, text: &str, key: &str) -> Option<bool> {
+pub(super) fn yaml11_bool(v: &Value, text: &str, key: &str) -> Option<bool> {
     if let Value::Bool(b) = v {
         return Some(*b);
     }
@@ -241,6 +259,11 @@ fn plain_value(text: &str, key: &str, word: &str) -> bool {
 /// The repo config text on its default branch, trying `.podio/config.yml` then the extra
 /// paths of `PODIO_LEGACY_REPO_CONFIG`; `Ok(None)` when none exists.
 pub(crate) fn repo_config_text(repo: &str) -> Result<Option<String>, String> {
+    Ok(repo_config_found(repo)?.map(|(text, _)| text))
+}
+
+/// `repo_config_text` with the path it was found at.
+pub(super) fn repo_config_found(repo: &str) -> Result<Option<(String, String)>, String> {
     for path in config_paths() {
         let (ok, so, se) = gh(&["api", &format!("repos/{repo}/contents/{path}")]);
         if !ok {
@@ -258,7 +281,7 @@ pub(crate) fn repo_config_text(repo: &str) -> Result<Option<String>, String> {
             })
             .and_then(|b| String::from_utf8(b).ok());
         return match text {
-            Some(t) => Ok(Some(t)),
+            Some(t) => Ok(Some((t, path))),
             None => Err(format!("can't read {repo}'s {path}: not a file")),
         };
     }
@@ -273,29 +296,42 @@ fn merge_enabled(repo: &str) -> Option<String> {
         Ok(None) => return Some(format!("{repo} has no {label} on its default branch")),
         Err(e) => return Some(e),
     };
-    let doc: Result<Value, _> = yaml_serde::from_str(&text);
-    let doc = match doc {
-        Ok(d) => d,
-        Err(e) => return Some(format!("{repo}'s {label} doesn't parse: {e}")),
+    let page = match page_section(repo, &text) {
+        Ok(p) => p,
+        Err(e) => return Some(e),
     };
-    let page = doc.get("page").filter(|p| p.is_object());
-    let via = page.and_then(|p| p.get("merge_via"));
-    if let Some(v) = via {
-        if !v.as_str().is_some_and(|v| MERGE_VIA.contains(&v)) {
-            return Some(format!(
-                "{repo}'s {label}: page.merge_via must be one of {}",
-                MERGE_VIA.join(", ")
-            ));
-        }
-    }
     let merge = page
-        .and_then(|p| p.get("merge"))
+        .get("merge")
         .and_then(|m| yaml11_bool(m, &text, "merge"));
     if merge == Some(true) {
         None
     } else {
         Some(format!("{repo}'s {label} doesn't set page.merge: true"))
     }
+}
+
+/// The `page` section of a repo config's text, empty when it has none; an error when the text
+/// doesn't parse or sets an unknown `page.merge_via`.
+pub(super) fn page_section(
+    repo: &str,
+    text: &str,
+) -> Result<serde_json::Map<String, Value>, String> {
+    let label = config_label();
+    let doc: Value =
+        yaml_serde::from_str(text).map_err(|e| format!("{repo}'s {label} doesn't parse: {e}"))?;
+    let page = match doc.get("page") {
+        Some(Value::Object(p)) => p.clone(),
+        _ => serde_json::Map::new(),
+    };
+    if let Some(v) = page.get("merge_via") {
+        if !v.as_str().is_some_and(|v| MERGE_VIA.contains(&v)) {
+            return Err(format!(
+                "{repo}'s {label}: page.merge_via must be one of {}",
+                MERGE_VIA.join(", ")
+            ));
+        }
+    }
+    Ok(page)
 }
 
 /// What GitHub said about each repo, fetched before the write transaction opens: a transaction

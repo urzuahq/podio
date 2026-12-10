@@ -18,7 +18,7 @@ mod prove;
 mod run;
 mod settle;
 
-pub(crate) use run::git;
+pub(crate) use run::{git, tool_path};
 
 static SHA: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$").expect("pattern compiles"));
@@ -433,7 +433,7 @@ pub(crate) fn hostname() -> String {
         .unwrap_or_default()
 }
 
-fn origin_repo(dir: &Path) -> Option<String> {
+pub(crate) fn origin_repo(dir: &Path) -> Option<String> {
     let (ok, url, _) = git(
         dir,
         &["config", "--get", "remote.origin.url"],
@@ -448,7 +448,7 @@ fn origin_repo(dir: &Path) -> Option<String> {
 
 /// A local checkout of `repo`: a path to (or inside) one, else `<owner>/<repo>` under ~/code or a
 /// cached clone.
-fn repo_arg(repo: &str, flag: &str) -> R<PathBuf> {
+pub(crate) fn repo_arg(repo: &str, flag: &str) -> R<PathBuf> {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_default();
