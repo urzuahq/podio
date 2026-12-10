@@ -64,6 +64,20 @@ fn word(s: &str) -> String {
     s.chars().take(WORD_MAX).collect()
 }
 
+/// A command word as logged: an unknown command's words can be free text, so anything that isn't
+/// shaped like a subcommand name is logged as `?`.
+fn command_word(s: &str) -> String {
+    let named = !s.is_empty()
+        && s.len() <= WORD_MAX
+        && s.chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_');
+    if named {
+        s.to_string()
+    } else {
+        "?".to_string()
+    }
+}
+
 /// Appends one line to the fallback log. Records the command and its subcommand, never the other
 /// arguments, which can carry message text. Any failure is ignored: a hand-off never waits on it.
 fn log_handoff(globals: &Globals, rest: &[OsString]) {
@@ -83,12 +97,12 @@ fn log_handoff(globals: &Globals, rest: &[OsString]) {
     let sub = words
         .get(1)
         .filter(|w| !w.starts_with('-'))
-        .map(|w| word(w));
+        .map(|w| command_word(w));
     let line = serde_json::json!({
         "ts": crate::records::clock::iso(crate::records::clock::now_secs()),
         "scope": last("PODIO_SCOPE"),
         "actor": last("PODIO_ACTOR"),
-        "command": words.first().map(|w| word(w)),
+        "command": words.first().map(|w| command_word(w)),
         "sub": sub,
         "unported": unported_form(rest),
         "pid": std::process::id(),

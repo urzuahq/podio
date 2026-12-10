@@ -174,3 +174,15 @@ fn report_rejects_a_bad_since() {
     let out = e.run(&e.log(), &["fallback", "report", "--since", "soon"]);
     assert_eq!(out.status.code(), Some(2));
 }
+
+#[test]
+fn free_text_in_an_unknown_command_is_not_logged() {
+    let e = Env::new();
+    let out = e.run(&e.log(), &["nosuchcommand", "Hello there, private words"]);
+    assert_eq!(out.status.code(), Some(7));
+    let text = fs::read_to_string(e.log()).unwrap();
+    assert!(!text.contains("private"), "{text}");
+    let v = &lines(&e.log())[0];
+    assert_eq!(v["command"], "nosuchcommand");
+    assert_eq!(v["sub"], "?");
+}
