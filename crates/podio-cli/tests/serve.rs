@@ -523,6 +523,18 @@ fn the_first_passkey_needs_the_one_time_code_then_signs_in() {
     assert_eq!(who.body["session"], true, "{}", who.text);
     assert_eq!(who.body["csrf"], json!(s.csrf));
     assert_eq!(who.body["passkeys"].as_array().unwrap().len(), 1);
+    let k = &who.body["passkeys"][0];
+    assert_eq!(k["label"], "test key");
+    assert_eq!(k["login"], ME);
+    assert!(
+        k["created"].as_str().is_some_and(|c| c.contains('T')),
+        "{k}"
+    );
+    assert!(
+        k["last_used"].as_str().is_some_and(|c| c.contains('T')),
+        "{k}"
+    );
+    assert!(k.get("passkey").is_none(), "no key material: {k}");
 
     let r = s.enroll(&mut authenticator(), None);
     assert_eq!(
@@ -1033,6 +1045,7 @@ fn todo_actions_settle_only_cards_and_refuse_a_changed_card() {
     );
     let skip = add_todo(&e, "Add the NPM publish token secret", &json!({}));
     let theirs = add_todo(&e, "Pick a name", &json!({"domain": "api"}));
+    let reasoned = add_todo(&e, "Rotate the deploy key", &json!({"category": "secrets"}));
     let (s, _a) = signed_in(&e);
     let page = s.get("/cards.json");
     let card = page.body["page"]["cards"]
@@ -1069,6 +1082,11 @@ fn todo_actions_settle_only_cards_and_refuse_a_changed_card() {
         json!({"id": skip, "action": "skip", "text": "later"}),
     );
     assert_eq!(r.status, 200, "{}", r.text);
+    let r = s.post(
+        "/todo",
+        json!({"id": reasoned, "action": "done", "text": "  rotated on the box  "}),
+    );
+    assert_eq!(r.status, 200, "{}", r.text);
     let r = s.post("/todo", json!({"id": theirs, "action": "done"}));
     assert_eq!(
         r.status, 200,
@@ -1087,6 +1105,11 @@ fn todo_actions_settle_only_cards_and_refuse_a_changed_card() {
     assert_eq!(t["notes"][0]["text"], "on it");
     let k = todos.iter().find(|t| t["id"] == skip).unwrap();
     assert_eq!(k["skipped"], "later");
+    let r = todos.iter().find(|t| t["id"] == reasoned).unwrap();
+    assert_eq!(
+        r["notes"][0]["text"], "rotated on the box",
+        "a Done reason is kept"
+    );
     assert!(todos
         .iter()
         .find(|t| t["id"] == theirs)
@@ -1955,6 +1978,17 @@ fn the_page_renders_cards_merged_and_domain_items_and_streams_changes() {
     assert!(!page.text.contains("With the domains"), "{}", page.text);
     assert!(page.text.contains("Pick a name"));
     assert!(page.text.contains("data-action=\"done\""));
+    for hook in [
+        "id=\"notices\"",
+        "id=\"theme\"",
+        "id=\"live\"",
+        "data-field=\"reason\"",
+        "data-key=\"domain:api\"",
+        "data-key=\"sec:merged\"",
+    ] {
+        assert!(page.text.contains(hook), "{hook}: {}", page.text);
+    }
+    assert!(!page.text.contains(" style=") && !page.text.contains("onclick="));
     let mut r = s.req("GET", "/");
     r.host = "evil.example";
     assert_eq!(s.send(&r).status, 403, "a rebound host gets nothing");

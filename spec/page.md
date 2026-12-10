@@ -174,6 +174,20 @@ Every key above is in the registry (`spec/config.md`) and read through it: `page
 - **Approve** re-reads the gate on GitHub, requires a gate card on exactly `head`, the repo's `page.merge: true`, and that the clicker's GitHub login is the machine's `gh` login; it posts an APPROVE review pinned to `head`. The page never merges.
 - GitHub is read at most once per `page.github_every` (default `60s`) for the page; approve always reads it fresh.
 
+### In the browser
+
+`page.js` and `page.css` carry no inline script or style (the CSP forbids both). Every `localStorage` and `sessionStorage` access is in a `try`, and the page works without either.
+
+- **Two taps.** An answer (a reply, Send, a policy answer), Accept, Apply and Approve arm on the first tap (the button reads `Tap again: …`) and act on the second; it disarms after 5 seconds, or when another button arms. Done, Not doing and Save note act on one tap. Send and Save note with an empty box focus the box instead.
+- **Signed out mid-page.** A `401` from an action, or from the step-up options, prompts for the passkey sign-in and then runs the action once more, with a new step-up when it needs one. It is a separate prompt from the step-up. A failed or cancelled sign-in is a notice and nothing is retried.
+- **Notices.** Every outcome is a notice, top right, that stays 60 seconds or until dismissed. An outcome with an `url` (Accept's and Apply's commit) carries a `(view)` link, kept only for `http(s)`. Notices live in `sessionStorage`, so a refresh keeps them.
+- **Reasons.** A card with Done or Not doing has one reason box, sent as `text` with either. The server keeps it: a Done reason becomes a note stamped with the action, a Not doing reason is `skipped`. A note has its own box and needs text.
+- **Live refresh.** When the version changes the page reloads, after saving which `<details>` (each has a `data-key`: the folded sections, the domains, the patch, the free-text boxes, the passkey list) are open and the scroll position in `sessionStorage`, and restoring them after. It waits while any box holds text or an action is running, and says `updated; reload` until it can.
+- **Reconnecting.** When the event stream drops the page says `reconnecting…`, polls `/cards.json` every 60 seconds, and checks again when the stream returns. A stream the server closed is reopened after 5 seconds. Regaining focus or visibility checks the version and refreshes the sign-in state.
+- **Theme.** `Theme: auto|dark|light` cycles and is saved in `localStorage` as `theme`.
+- **Times.** A `<time>` whose text is still its ISO `datetime` shows relative (`3 h ago`, `in 2 min`) with the local date and time as its tooltip, refreshed each minute. Text the server already formatted is left alone.
+- **Passkeys.** Enrolling asks for a name, sent as `label`. A signed-in login sees its own passkeys (`/whoami`'s `passkeys`: label, short id, created, last used) and a Remove for each after a confirmation, through `/auth/passkey/remove`; a `401` there prompts the sign-in and retries once.
+
 ### Residual risk
 
 The step-up closes two paths to Accept, Apply, approve and policy answers: a session minted by writing `page-sessions.json`, and a session cookie captured by another server on the same host. It does not make the page safe from a process that runs as the same Unix user:
