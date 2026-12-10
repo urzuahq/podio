@@ -11,13 +11,7 @@ use super::common::{die, is_set, out, py_str, repr, text, Res};
 use super::derive::{settled, todo_open};
 use super::github::gh;
 use crate::scope::Ctx;
-
-/// `page.person` categories, in the order a todo's text is matched against them.
-const CATEGORIES: [&str; 4] = ["rulesets", "workflows", "secrets", "accept"];
-const STALE_AFTER: &str = "24h";
-const MERGED_WINDOW: &str = "24h";
-const GATE_CHECK: &str = "records";
-const GATE_ARTIFACT: &str = "garita-report";
+use crate::settings::{self, Span, PERSON};
 
 fn ci(pattern: &str) -> Regex {
     RegexBuilder::new(pattern)
@@ -50,14 +44,8 @@ static CATEGORY_TEXT: LazyLock<Vec<(&str, Regex)>> = LazyLock::new(|| {
     ]
 });
 
-static DURATION: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^([1-9][0-9]{0,8})([smhd])$").expect("pattern compiles"));
-
 static CLOCK_TIME: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^([01][0-9]|2[0-3]):([0-5][0-9])$").expect("pattern compiles"));
-
-static NAME: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[a-z0-9][a-z0-9-]*$").expect("pattern compiles"));
 
 static PR_URL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^https://github\.com/([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+)/pull/([1-9][0-9]{0,9})$")
@@ -75,181 +63,17 @@ pub(crate) enum Verb {
         #[arg(long)]
         no_github: bool,
     },
-    /// Set the page's config (central only); fields not given are kept.
-    Config(ConfigArgs),
-}
-
-#[derive(clap::Args)]
-pub(crate) struct ConfigArgs {
-    /// Comma-separated categories that make a card: rulesets, workflows, secrets, accept.
-    #[arg(long)]
-    person: Option<String>,
-    /// How long a domain item may go without progress before it is a card, e.g. 24h, 90m, 2d.
-    #[arg(long, value_name = "DURATION")]
-    stale_after: Option<String>,
-    /// How far back the merged list reaches.
-    #[arg(long, value_name = "DURATION")]
-    merged_window: Option<String>,
-    /// Daily HH:MM, local time, the merged list starts from; it replaces the window. Empty unsets it.
-    #[arg(long, value_name = "HH:MM")]
-    merged_reset: Option<String>,
-    /// The check run on a PR head whose output is the gate's report.
-    #[arg(long, value_name = "NAME")]
-    gate_check: Option<String>,
-    /// The workflow-run artifact that holds the gate's JSON report.
-    #[arg(long, value_name = "NAME")]
-    gate_artifact: Option<String>,
-    /// DOMAIN=self or DOMAIN=<domain>: who manages DOMAIN's PRs; repeat it.
-    #[arg(long, value_name = "DOMAIN=TARGET")]
-    domain_prs: Vec<String>,
 }
 
 pub(super) fn run(verb: Verb, ctx: &Ctx) -> Res {
     match verb {
         Verb::Cards { at, no_github } => cards(at.as_deref(), no_github, ctx),
-        Verb::Config(a) => set_config(a, ctx),
     }
-}
-
-fn seconds(d: &str) -> Option<i64> {
-    let m = DURATION.captures(d)?;
-    let n: i64 = m[1].parse().ok()?;
-    Some(
-        n * match &m[2] {
-            "s" => 1,
-            "m" => 60,
-            "h" => 3600,
-            _ => 86_400,
-        },
-    )
 }
 
 fn clock_time(s: &str) -> Option<(i64, i64)> {
     let m = CLOCK_TIME.captures(s)?;
     Some((m[1].parse().ok()?, m[2].parse().ok()?))
-}
-
-fn set_config(a: ConfigArgs, ctx: &Ctx) -> Res {
-    let given = a.person.is_some()
-        || a.stale_after.is_some()
-        || a.merged_window.is_some()
-        || a.merged_reset.is_some()
-        || a.gate_check.is_some()
-        || a.gate_artifact.is_some()
-        || !a.domain_prs.is_empty();
-    if !given {
-        return die("page config needs at least one of --person, --stale-after, --merged-window, --merged-reset, --gate-check, --domain-prs");
-    }
-    let person = match a.person.as_deref() {
-        None => None,
-        Some(p) => {
-            let list: Vec<&str> = p
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .collect();
-            if let Some(bad) = list.iter().find(|c| !CATEGORIES.contains(c)) {
-                return die(format!(
-                    "--person {}: categories are {}",
-                    repr(bad),
-                    CATEGORIES.join(", ")
-                ));
-            }
-            Some(list)
-        }
-    };
-    for (flag, v) in [
-        ("--stale-after", &a.stale_after),
-        ("--merged-window", &a.merged_window),
-    ] {
-        if let Some(v) = v.as_deref().filter(|v| seconds(v).is_none()) {
-            return die(format!(
-                "{flag} {}: a whole number and s, m, h or d, such as 24h",
-                repr(v)
-            ));
-        }
-    }
-    if let Some(r) = a
-        .merged_reset
-        .as_deref()
-        .filter(|r| !r.is_empty() && clock_time(r).is_none())
-    {
-        return die(format!("--merged-reset {}: HH:MM, or empty", repr(r)));
-    }
-    if a.gate_check.as_deref().is_some_and(str::is_empty) {
-        return die("--gate-check: a check run name");
-    }
-    if a.gate_artifact
-        .as_deref()
-        .is_some_and(|n| !NAME.is_match(n))
-    {
-        return die("--gate-artifact: an artifact name such as garita-report");
-    }
-    let mut routes: Vec<(String, String)> = Vec::new();
-    for r in &a.domain_prs {
-        match r.split_once('=') {
-            Some((d, t)) if NAME.is_match(d) && NAME.is_match(t) => {
-                routes.push((d.to_string(), t.to_string()));
-            }
-            _ => {
-                return die(format!(
-                    "--domain-prs {}: DOMAIN=self or DOMAIN=<domain>",
-                    repr(r)
-                ))
-            }
-        }
-    }
-    let written = super::write(ctx, |st, _| {
-        let mut page = match st.meta.get("page") {
-            Some(Value::Object(o)) => o.clone(),
-            _ => Map::new(),
-        };
-        if let Some(p) = &person {
-            page.insert("person".into(), json!(p));
-        }
-        for (k, v) in [
-            ("stale_after", &a.stale_after),
-            ("merged_window", &a.merged_window),
-            ("gate_check", &a.gate_check),
-            ("gate_artifact", &a.gate_artifact),
-        ] {
-            if let Some(v) = v {
-                page.insert(k.into(), json!(v));
-            }
-        }
-        match a.merged_reset.as_deref() {
-            Some("") => {
-                page.shift_remove("merged_reset");
-            }
-            Some(r) => {
-                page.insert("merged_reset".into(), json!(r));
-            }
-            None => {}
-        }
-        st.meta.insert("page".into(), Value::Object(page.clone()));
-        let mut domains = match st.meta.get("domains") {
-            Some(Value::Object(o)) => o.clone(),
-            _ => Map::new(),
-        };
-        if !routes.is_empty() {
-            for (d, t) in &routes {
-                let entry = domains
-                    .entry(d.clone())
-                    .or_insert_with(|| Value::Object(Map::new()));
-                if !entry.is_object() {
-                    *entry = Value::Object(Map::new());
-                }
-                if let Some(o) = entry.as_object_mut() {
-                    o.insert("prs".into(), json!(t));
-                }
-            }
-            st.meta
-                .insert("domains".into(), Value::Object(domains.clone()));
-        }
-        Ok(json!({"page": page, "domains": domains}))
-    })?;
-    out(&written);
-    Ok(())
 }
 
 struct Config {
@@ -264,114 +88,70 @@ struct Config {
     errors: Vec<String>,
 }
 
+/// Each page key through the registry; a malformed one is reported and its default used.
 fn config(st: &State) -> Config {
-    let mut c = Config {
-        person: CATEGORIES.iter().map(|s| (*s).to_string()).collect(),
-        stale_after: seconds(STALE_AFTER).unwrap_or(86_400),
-        merged_window: seconds(MERGED_WINDOW).unwrap_or(86_400),
-        merged_reset: None,
-        gate_check: GATE_CHECK.into(),
-        gate_artifact: GATE_ARTIFACT.into(),
-        routes: HashMap::new(),
-        effective: Map::new(),
-        errors: Vec::new(),
+    let mut effective = Map::new();
+    let mut errors = Vec::new();
+    let mut get = |name: &str| -> Value {
+        let r = match settings::resolve(name, None, &st.meta) {
+            Ok(r) => r,
+            Err(e) => {
+                errors.push(e);
+                return settings::default_value(name);
+            }
+        };
+        errors.extend(r.problems);
+        let v = if r.invalid {
+            settings::default_value(name)
+        } else {
+            r.value
+        };
+        effective.insert(name.to_string(), v.clone());
+        v
     };
-    let mut stale_text = STALE_AFTER.to_string();
-    let mut window_text = MERGED_WINDOW.to_string();
-    let mut reset_text = None;
-    match st.meta.get("page") {
-        None => {}
-        Some(Value::Object(page)) => {
-            match page.get("person") {
-                None => {}
-                Some(Value::Array(list)) => {
-                    let names: Vec<String> = list
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .filter(|s| CATEGORIES.contains(s))
-                        .map(str::to_string)
-                        .collect();
-                    if names.len() == list.len() {
-                        c.person = names;
-                    } else {
-                        c.errors
-                            .push(format!("page.person: a list of {}", CATEGORIES.join(", ")));
-                    }
-                }
-                Some(_) => c
-                    .errors
-                    .push(format!("page.person: a list of {}", CATEGORIES.join(", "))),
-            }
-            for (key, secs, shown) in [
-                ("stale_after", &mut c.stale_after, &mut stale_text),
-                ("merged_window", &mut c.merged_window, &mut window_text),
-            ] {
-                if let Some(v) = page.get(key) {
-                    match v.as_str().and_then(|s| seconds(s).map(|n| (s, n))) {
-                        Some((s, n)) => {
-                            *secs = n;
-                            *shown = s.to_string();
-                        }
-                        None => c.errors.push(format!(
-                            "page.{key}: a whole number and s, m, h or d, such as 24h"
-                        )),
-                    }
-                }
-            }
-            if let Some(v) = page.get("merged_reset") {
-                match v.as_str().and_then(|s| clock_time(s).map(|t| (s, t))) {
-                    Some((s, t)) => {
-                        c.merged_reset = Some(t);
-                        reset_text = Some(s.to_string());
-                    }
-                    None => c.errors.push("page.merged_reset: HH:MM".into()),
-                }
-            }
-            if let Some(v) = page.get("gate_artifact") {
-                match v.as_str().filter(|s| NAME.is_match(s)) {
-                    Some(s) => c.gate_artifact = s.into(),
-                    None => c.errors.push("page.gate_artifact: an artifact name".into()),
-                }
-            }
-            if let Some(v) = page.get("gate_check") {
-                match v.as_str().filter(|s| !s.is_empty()) {
-                    Some(s) => c.gate_check = s.into(),
-                    None => c.errors.push("page.gate_check: a check run name".into()),
-                }
-            }
-        }
-        Some(_) => c.errors.push("page: an object".into()),
+    let secs = |v: &Value| match settings::duration(v, false) {
+        Some(Span::Secs(n)) => i64::try_from(n).unwrap_or(i64::MAX),
+        _ => 86_400,
+    };
+    let text_of = |v: Value| v.as_str().unwrap_or_default().to_string();
+    let person = get("page.person")
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect();
+    let stale_after = secs(&get("page.stale_after"));
+    let merged_window = secs(&get("page.merged_window"));
+    let merged_reset = get("page.merged_reset").as_str().and_then(clock_time);
+    let gate_check = text_of(get("page.gate_check"));
+    let gate_artifact = text_of(get("page.gate_artifact"));
+    let mut names: Vec<&String> = st
+        .meta
+        .get("domains")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flat_map(Map::keys)
+        .collect();
+    names.sort();
+    let routes = names
+        .into_iter()
+        .filter_map(|d| {
+            let t = get(&format!("domains.{d}.prs"));
+            t.as_str().map(|t| (d.clone(), t.to_string()))
+        })
+        .collect();
+    Config {
+        person,
+        stale_after,
+        merged_window,
+        merged_reset,
+        gate_check,
+        gate_artifact,
+        routes,
+        effective,
+        errors,
     }
-    if let Some(domains) = st.meta.get("domains").and_then(Value::as_object) {
-        for (name, d) in domains {
-            match d.get("prs") {
-                None => {}
-                Some(Value::String(t)) if NAME.is_match(t) => {
-                    c.routes.insert(name.clone(), t.clone());
-                }
-                Some(_) => c
-                    .errors
-                    .push(format!("domains.{name}.prs: self or a domain name")),
-            }
-        }
-    }
-    c.effective.insert("page.person".into(), json!(c.person));
-    c.effective
-        .insert("page.stale_after".into(), json!(stale_text));
-    c.effective
-        .insert("page.merged_window".into(), json!(window_text));
-    c.effective
-        .insert("page.merged_reset".into(), json!(reset_text));
-    c.effective
-        .insert("page.gate_check".into(), json!(c.gate_check));
-    c.effective
-        .insert("page.gate_artifact".into(), json!(c.gate_artifact));
-    let mut routes: Vec<_> = c.routes.iter().collect();
-    routes.sort();
-    for (d, t) in routes {
-        c.effective.insert(format!("domains.{d}.prs"), json!(t));
-    }
-    c
 }
 
 impl Config {
@@ -405,7 +185,7 @@ fn live(urls: &[String], check: &str) -> Result<Vec<Option<Value>>, String> {
         let (owner, repo, number) = pr_parts(url).ok_or("not a PR url")?;
         let _ = write!(
             q,
-            "p{i}:repository(owner:\"{owner}\",name:\"{repo}\"){{pullRequest(number:{number}){{state mergedAt headRefOid commits(last:1){{nodes{{commit{{oid checkSuites(first:20){{nodes{{workflowRun{{databaseId}} checkRuns(first:10,filterBy:{{checkName:{name}}}){{nodes{{name conclusion summary text detailsUrl}}}}}}}}}}}}}}}}}}",
+            "p{i}:repository(owner:\"{owner}\",name:\"{repo}\"){{pullRequest(number:{number}){{state mergedAt headRefOid commits(last:1){{nodes{{commit{{oid committedDate checkSuites(first:20){{nodes{{workflowRun{{databaseId}} checkRuns(first:10,filterBy:{{checkName:{name}}}){{nodes{{name conclusion summary text detailsUrl}}}}}}}}}}}}}}}}}}",
         );
     }
     q.push('}');
@@ -456,7 +236,6 @@ fn report_in(s: &str) -> Option<Value> {
     })
 }
 
-/// The gate's verdict on the PR's exact head, from the last check run named `check` on it.
 /// The gate's report from the run's artifact: one JSON file, or the newest `*.json` in it.
 fn artifact_report(repo: &str, run_id: i64, name: &str) -> Option<Value> {
     let dir = std::env::temp_dir().join(format!(
@@ -492,6 +271,7 @@ fn artifact_report(repo: &str, run_id: i64, name: &str) -> Option<Value> {
     report
 }
 
+/// The gate's verdict on the PR's exact head, from the last check run named `page.gate_check` on it.
 fn gate_of(pr: &Value, repo: &str, cfg: &Config) -> Value {
     let check = cfg.gate_check.as_str();
     let head = text(pr, "headRefOid");
@@ -596,8 +376,8 @@ fn epoch(v: Option<&Value>) -> Option<i64> {
     v.and_then(Value::as_str).and_then(clock::parse)
 }
 
-/// When each item last changed, from the event log: `pr:<url>`, `todo:<id>`, `decision:<id>`.
-fn progress(events: &[Event]) -> HashMap<String, i64> {
+/// When each item last changed by `now`, from the event log: `pr:<url>`, `todo:<id>`, `decision:<id>`.
+fn progress(events: &[Event], now: i64) -> HashMap<String, i64> {
     let mut m: HashMap<String, i64> = HashMap::new();
     for e in events {
         let Some((item, _)) = e.kind.split_once('.') else {
@@ -609,6 +389,9 @@ fn progress(events: &[Event]) -> HashMap<String, i64> {
         let (Some(key), Some(t)) = (e.key.as_deref(), clock::parse(&e.ts)) else {
             continue;
         };
+        if t > now {
+            continue;
+        }
         let subject = if item == "pr" {
             pr_subject(key)
         } else {
@@ -622,7 +405,7 @@ fn progress(events: &[Event]) -> HashMap<String, i64> {
 
 fn category(doc: &Value) -> Option<&'static str> {
     if let Some(c) = text(doc, "category") {
-        return CATEGORIES.iter().copied().find(|k| *k == c);
+        return PERSON.iter().copied().find(|k| *k == c);
     }
     if is_set(doc.get("accept")) {
         return Some("accept");
@@ -803,9 +586,12 @@ fn pr_item(scan: &mut Scan<'_>, row: &Pr<'_>, live: Option<&Value>, github_ok: b
         .unwrap_or_default();
     let gate = live.map(|l| gate_of(l, &repo, scan.cfg));
     let since = epoch(field("added")).or_else(|| row.todo.and_then(|t| epoch(t.get("since"))));
-    let needs = gate
-        .as_ref()
-        .is_some_and(|g| g["status"] == "ok" && g["needs_person"] == true && g["given"] == false);
+    let needs = gate.as_ref().is_some_and(|g| {
+        g["status"] == "ok"
+            && g["conclusion"] != "SUCCESS"
+            && g["needs_person"] == true
+            && g["given"] == false
+    });
     if needs {
         let g = gate.unwrap_or(Value::Null);
         let paths: Vec<String> = g["requires"]
@@ -870,7 +656,12 @@ fn pr_item(scan: &mut Scan<'_>, row: &Pr<'_>, live: Option<&Value>, github_ok: b
             Value::Null
         },
     );
-    let started = since.max(repinned_from.as_ref().map(|_| scan.now));
+    let pushed = repinned_from.as_ref().and_then(|_| {
+        live.and_then(|l| l.pointer("/commits/nodes/0/commit"))
+            .filter(|c| text(c, "oid") == head.as_deref())
+            .and_then(|c| epoch(c.get("committedDate")))
+    });
+    let started = since.max(pushed);
     scan.owned(owner, item, started);
 }
 
@@ -989,7 +780,7 @@ fn cards(at: Option<&str>, no_github: bool, ctx: &Ctx) -> Res {
     let mut scan = Scan {
         cfg: &cfg,
         now,
-        progress: progress(&events),
+        progress: progress(&events, now),
         cards: Vec::new(),
         merged: Vec::new(),
         domains: Vec::new(),
@@ -1076,11 +867,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn durations_and_clock_times() {
-        assert_eq!(seconds("24h"), Some(86_400));
-        assert_eq!(seconds("90m"), Some(5400));
-        assert_eq!(seconds("0h"), None);
-        assert_eq!(seconds("1w"), None);
+    fn clock_times() {
         assert_eq!(clock_time("00:00"), Some((0, 0)));
         assert_eq!(clock_time("24:00"), None);
     }

@@ -196,7 +196,7 @@ fn a_pr_its_domain_can_merge_is_a_domain_item_not_a_card() {
     assert_eq!(group["items"][0]["subject"], "pr:o/r#7", "{page}");
     assert_eq!(group["items"][0]["gate"]["needs_person"], false, "{page}");
 
-    e.ok("central", &["page", "config", "--domain-prs", "api=prs"]);
+    e.ok("central", &["config", "set", "domains.api.prs", "prs"]);
     let routed = e.cards(&[]);
     assert_eq!(routed["domain_items"][0]["domain"], "prs", "{routed}");
     assert_eq!(routed["config"]["domains.api.prs"], "prs", "{routed}");
@@ -258,7 +258,7 @@ fn an_accept_todo_is_a_card_and_an_ordinary_one_is_its_domains() {
         "{page}"
     );
 
-    e.ok("central", &["page", "config", "--person", "rulesets"]);
+    e.ok("central", &["config", "set", "page.person", "rulesets"]);
     let narrowed = e.cards(&["--at", "2026-12-10T02:00:00Z"]);
     assert_eq!(narrowed["cards"], json!([]), "{narrowed}");
 }
@@ -321,7 +321,7 @@ fn a_merged_reset_replaces_the_window() {
     );
     let at = ["--at", "2026-12-10T08:00:00Z"];
     assert_eq!(e.cards(&at)["merged"].as_array().unwrap().len(), 2);
-    e.ok("central", &["page", "config", "--merged-reset", "06:00"]);
+    e.ok("central", &["config", "set", "page.merged_reset", "06:00"]);
     let page = e.cards(&at);
     assert_eq!(page["merged"].as_array().unwrap().len(), 1, "{page}");
     assert_eq!(page["merged"][0]["subject"], "pr:o/r#7", "{page}");
@@ -370,17 +370,71 @@ fn a_github_failure_returns_the_stores_cards() {
 }
 
 #[test]
-fn only_central_sets_the_page_config_and_bad_values_are_refused() {
+fn the_page_reads_its_keys_from_the_registry() {
     let e = Env::new();
-    let by_domain = e.run("domain/api", &["page", "config", "--stale-after", "2h"]);
+    let by_domain = e.run("domain/api", &["config", "set", "page.stale_after", "2h"]);
     assert!(!by_domain.status.success(), "a domain set page config");
-    let bad = e.run("central", &["page", "config", "--stale-after", "soon"]);
+    let bad = e.run("central", &["config", "set", "page.stale_after", "soon"]);
     assert!(!bad.status.success(), "a bad duration was taken");
-    e.ok("central", &["page", "config", "--stale-after", "2h"]);
-    e.ok("central", &["page", "config", "--merged-window", "3d"]);
+    let bad = e.run(
+        "central",
+        &["config", "set", "page.person", "rulesets,lunch"],
+    );
+    assert!(!bad.status.success(), "an unknown category was taken");
     let page = e.cards(&[]);
-    assert_eq!(page["config"]["page.stale_after"], "2h", "{page}");
+    assert_eq!(page["config"]["page.gate_check"], "records", "{page}");
+    assert_eq!(
+        page["config"]["page.gate_artifact"], "garita-report",
+        "{page}"
+    );
+    e.ok("central", &["config", "set", "page.stale_after", "7200"]);
+    e.ok("central", &["config", "set", "page.merged_window", "3d"]);
+    e.ok("central", &["config", "set", "page.gate_check", "garita"]);
+    let page = e.cards(&[]);
+    assert_eq!(page["config"]["page.stale_after"], 7200, "{page}");
     assert_eq!(page["config"]["page.merged_window"], "3d", "{page}");
+    assert_eq!(page["config"]["page.gate_check"], "garita", "{page}");
+    assert!(page.get("config_errors").is_none(), "{page}");
+}
+
+#[test]
+fn a_green_gate_check_is_never_a_card_even_with_a_report_asking_for_a_person() {
+    let e = Env::new();
+    e.pr(PR, &json!({"head": HEAD_A}));
+    let text = format!("```json\n{}\n```", risk(true, None));
+    e.graphql(&[check(HEAD_A, "SUCCESS", &text)]);
+    let page = e.cards(&[]);
+    assert_eq!(page["cards"], json!([]), "{page}");
+    assert_eq!(
+        page["domain_items"][0]["items"][0]["subject"], "pr:o/r#7",
+        "{page}"
+    );
+}
+
+#[test]
+fn a_new_head_is_progress_as_of_its_commit() {
+    let e = Env::new();
+    e.pr(
+        PR,
+        &json!({"head": HEAD_A, "added": "2026-12-01T00:00:00+00:00"}),
+    );
+    let mut l = live(HEAD_B, Some(&risk(false, None)));
+    l["commits"]["nodes"][0]["commit"]["committedDate"] = json!("2026-12-10T00:00:00Z");
+    e.graphql(&[l]);
+    let fresh = e.cards(&["--at", "2026-12-10T12:00:00Z"]);
+    assert_eq!(fresh["cards"], json!([]), "{fresh}");
+    let item = &fresh["domain_items"][0]["items"][0];
+    assert_eq!(
+        item["last_progress"], "2026-12-10T00:00:00+00:00",
+        "{fresh}"
+    );
+    let later = e.cards(&["--at", "2026-12-12T00:00:00Z"]);
+    assert_eq!(later["cards"][0]["kind"], "stale", "{later}");
+    assert_eq!(
+        later["cards"][0]["repinned_from"],
+        format!("pr:o/r#7@{HEAD_A}"),
+        "{later}"
+    );
 }
 
 #[test]

@@ -9,7 +9,9 @@ Every number the engine uses is a key with a default. A key is read from **repo 
 | `page.merged_window` | `duration` | `24h` | `scope` | how far back the merged list reaches |
 | `page.stale_after` | `duration` | `24h` | `scope` | when a quiet domain item becomes a card |
 | `page.merged_reset` | `time-of-day` | `unset` | `scope` | daily reset time for the merged list; replaces the window when set |
-| `page.person` | `list` | `["rulesets and branch protection","workflows that gate merges or releases","secrets and release or publish config","a record's Status moving to Accepted"]` | `scope` | what makes a card for the person |
+| `page.person` | `list` | `["rulesets","workflows","secrets","accept"]` | `scope` | which categories make a card for the person |
+| `page.gate_check` | `text` | `records` | `scope` | the check run on a PR head whose output or artifact is the gate's report |
+| `page.gate_artifact` | `text` | `garita-report` | `scope` | the workflow-run artifact that holds the gate's JSON report |
 | `messages.expire_after` | `duration` | `24h` | `scope` | when an unanswered message expires |
 | `audit.level` | `enum` | `by-class` | `repo` | the audit level |
 | `audit.classes` | `map` | `{"routine":"trust","standard":"sample","guarded":"full"}` | `repo` | the level for each PR class under by-class |
@@ -30,11 +32,11 @@ Every number the engine uses is a key with a default. A key is read from **repo 
 
 ## Types
 
-- `duration`: whole seconds, or a number with `s`, `m`, `h` or `d` (`90`, `15m`, `24h`). At least 1.
+- `duration`: whole seconds, or a number with `s`, `m`, `h` or `d` (`90`, `15m`, `24h`), no leading zero. At least 1. `messages.expire_after` also takes `never`.
 - `integer`: a whole number within the key's range.
 - `bool`: `true` or `false`.
 - `enum`: one of the key's words. `report.freshness` takes `always`, `on-pull` or `max-age:<minutes>`.
-- `list`: comma-separated text on the command line, an array in storage.
+- `list`: comma-separated text on the command line, an array in storage, each item one of the key's words. `page.person` takes `rulesets`, `workflows`, `secrets` and `accept` (see [page.md](page.md)).
 - `time-of-day`: `HH:MM`, 24 hours.
 - `map`: `name=value` pairs on the command line, an object in storage.
 - `text`: a non-empty string. `unset` in the default column means the key does nothing until set.
