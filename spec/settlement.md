@@ -36,3 +36,36 @@ No other fields are allowed, so a typo fails validation instead of being ignored
 1. A settlement is a claim. `done` counts only once its receipts verify against `pr.head`, and, where the repo has CI, its required checks are green at that same head.
 2. The domain may audit any `done` by re-running a receipt (see [receipt.md](receipt.md#audits)). A failed audit turns the task back into `partial`.
 3. For outside agents, `done` and verified releases payment, `partial` releases part by what verifies, and `blocked` refunds.
+
+## Settling
+
+`podio settle <settlement.json> --pr OWNER/REPO@<sha> [--repo <checkout>] [--receipt <file>]... [--full]` checks the settlement at that exact head and prints one line, the agent CLI contract's base report (RFC-5 §4):
+
+```json
+{"status":"failed","receipt":"r_…","next_action":"podio receipt show r_…","next_action_reason":"receipt sha256:3f1c9a0e7b2d: its command exited 1","next_action_inputs":[]}
+```
+
+| `status` | When | Exit |
+|---|---|---|
+| `verified` | `done`, and every step below holds | 0 |
+| `failed` | `done`, and a step doesn't: a receipt is missing, tampered, failed, from another repo or another tree, or the settlement names another head | 1 |
+| `partial` | `partial`, passed through | 3 |
+| `blocked` | `blocked`, passed through | 4 |
+
+Without `--pr`, `podio settle FILE` keeps the running engine's form (a `settlement` event, `{task, outcome, verified, problems, audit, next}`) until that engine moves to this one. Exit 2 means the command itself was refused (an unreadable or invalid settlement, a bad `--pr`). `next_action` is `podio receipt show <id>` for every status but `verified`, where it and `next_action_reason` are null. `next_action_reason` is the first failed step on `failed`, the settlement's `reason` on `partial`, and `needs <kind>: <detail>` on `blocked`.
+
+The steps: `pr`, when the settlement names a PR, holds when its repo and head are the `--pr` ones; one `receipt` step per cited id holds when the receipt verifies for the head ([receipt.md](receipt.md#verifying-a-receipt-against-a-pull-request)). A receipt is the `--receipt` file whose `id` is the cited id, else the one recorded in the scope (`proof.receipt`). Receipts a `partial` cites are checked the same way and recorded, but don't change its status.
+
+## The settlement receipt
+
+The id in the report names a settlement record, kept in the scope's store as a `settlement.record` event keyed by the id ([state.md](state.md#events)). `podio receipt show <id>` prints it; `--full` prints it instead of the one line.
+
+- `record`: `1`. `id`: `r_` and the hex SHA-256 of the record without `id`, serialized as in [receipt.md](receipt.md#the-id).
+- `task`, `outcome` (the agent's) and `status` (the report's).
+- `executor`: `{id, model, trust}`; `trust` is `receipts` (RFC-4 §4).
+- `repo`, `head` and `tree`: the PR head checked and its tree, null when it couldn't be read.
+- `steps`: `{step, ok, problems, evidence}`, plus `receipt` on a receipt step. A receipt step's evidence is the receipt's `tree`, `command`, `exit_code`, `duration_ms` and `output_sha256`, or null when there was no receipt.
+- `reason`: the report's `next_action_reason`.
+- `settlement`: the settlement as given.
+
+Settling the same settlement at the same head again gives the same id and keeps one record. Audits and cost are not on the record yet.

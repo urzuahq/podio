@@ -240,6 +240,17 @@ fn pr_url(url: &str) -> bool {
     check::owner_name(repo) && !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())
 }
 
+/// A settlement record's id (spec/settlement.md, The settlement receipt): `r_` and the hex of
+/// the content id of the record without its `id`.
+pub fn record_id(record: &serde_json::Value) -> Result<String, Error> {
+    let mut body = record.clone();
+    if let Some(m) = body.as_object_mut() {
+        m.remove("id");
+    }
+    let id = crate::jcs::content_id(&body)?;
+    Ok(format!("r_{}", id.trim_start_matches("sha256:")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -265,5 +276,15 @@ mod tests {
         let text = r#"{"settlement":1,"task":"t","agent":{"id":"a","model":null},"at":"2026-12-07T10:42:00Z","outcome":"blocked","reason":"r","needs":{"kind":"other","detail":"d"}}"#;
         let err = Settlement::from_json(text).unwrap_err().to_string();
         assert!(err.starts_with("agent.model: invalid type: null"), "{err}");
+    }
+
+    #[test]
+    fn record_ids_ignore_the_id_field() {
+        let a = serde_json::json!({"task": "t", "status": "verified"});
+        let mut b = a.clone();
+        b["id"] = "r_x".into();
+        let id = record_id(&a).unwrap();
+        assert_eq!(id, record_id(&b).unwrap());
+        assert!(id.starts_with("r_") && id.len() == 66);
     }
 }
