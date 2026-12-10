@@ -506,8 +506,13 @@ impl Scan<'_> {
                 last.map(clock::iso).unwrap_or_default()
             )),
         );
+        let actions = if subject.starts_with("todo:") {
+            json!(["done", "skip", "note"])
+        } else {
+            json!([])
+        };
         card.insert("item".into(), Value::Object(item));
-        card.insert("actions".into(), json!([]));
+        card.insert("actions".into(), actions);
         self.cards.push(Value::Object(card));
     }
 }
