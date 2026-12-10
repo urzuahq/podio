@@ -93,7 +93,6 @@ fn clock_time(s: &str) -> Option<(i64, i64)> {
 }
 
 struct Config {
-    person: Vec<String>,
     stale_after: i64,
     merged_window: i64,
     merged_reset: Option<(i64, i64)>,
@@ -130,13 +129,8 @@ fn config(st: &State) -> Config {
         _ => 86_400,
     };
     let text_of = |v: Value| v.as_str().unwrap_or_default().to_string();
-    let person = get("page.person")
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(str::to_string)
-        .collect();
+    // Still listed under `config`: categories label cards but no longer decide which items are cards.
+    get("page.person");
     let stale_after = secs(&get("page.stale_after"));
     let merged_window = secs(&get("page.merged_window"));
     let merged_reset = get("page.merged_reset").as_str().and_then(clock_time);
@@ -158,7 +152,6 @@ fn config(st: &State) -> Config {
         })
         .collect();
     Config {
-        person,
         stale_after,
         merged_window,
         merged_reset,
@@ -703,58 +696,44 @@ fn record_item(scan: &mut Scan<'_>, doc: &Value, kind: &str) {
         category(doc)
     };
     let since = epoch(doc.get("since"));
-    if policy || cat.is_some_and(|c| scan.cfg.person.iter().any(|p| p == c)) {
-        let mut card = Map::new();
-        card.insert("id".into(), json!(identity(&subject, version.as_deref())));
-        card.insert("subject".into(), json!(subject));
-        card.insert("version".into(), json!(version));
-        card.insert("kind".into(), json!(kind));
-        card.insert("category".into(), json!(cat));
-        card.insert(
-            "title".into(),
-            doc.get("title").cloned().unwrap_or(Value::Null),
-        );
-        card.insert("domain".into(), json!(domain));
-        card.insert("since".into(), json!(since.map(clock::iso)));
-        for k in [
-            "why",
-            "what",
-            "recommendation",
-            "replies",
-            "steps",
-            "links",
-            "accept",
-            "apply",
-            "urgent",
-        ] {
-            if let Some(v) = doc.get(k).filter(|v| is_set(Some(v))) {
-                card.insert(k.into(), v.clone());
-            }
-        }
-        let actions = if kind == "decision" {
-            json!(["answer"])
-        } else if is_set(doc.get("accept")) {
-            json!(["accept", "done", "skip", "note"])
-        } else if is_set(doc.get("apply")) {
-            json!(["apply", "done", "skip", "note"])
-        } else {
-            json!(["done", "skip", "note"])
-        };
-        card.insert("actions".into(), actions);
-        scan.cards.push(Value::Object(card));
-        return;
-    }
-    let mut item = Map::new();
-    item.insert("subject".into(), json!(subject));
-    item.insert("kind".into(), json!(kind));
-    item.insert("version".into(), json!(version));
-    item.insert(
+    let mut card = Map::new();
+    card.insert("id".into(), json!(identity(&subject, version.as_deref())));
+    card.insert("subject".into(), json!(subject));
+    card.insert("version".into(), json!(version));
+    card.insert("kind".into(), json!(kind));
+    card.insert("category".into(), json!(cat));
+    card.insert(
         "title".into(),
         doc.get("title").cloned().unwrap_or(Value::Null),
     );
-    item.insert("category".into(), json!(cat));
-    item.insert("domain".into(), json!(domain));
-    scan.owned(domain, item, since);
+    card.insert("domain".into(), json!(domain));
+    card.insert("since".into(), json!(since.map(clock::iso)));
+    for k in [
+        "why",
+        "what",
+        "recommendation",
+        "replies",
+        "steps",
+        "links",
+        "accept",
+        "apply",
+        "urgent",
+    ] {
+        if let Some(v) = doc.get(k).filter(|v| is_set(Some(v))) {
+            card.insert(k.into(), v.clone());
+        }
+    }
+    let actions = if kind == "decision" {
+        json!(["answer"])
+    } else if is_set(doc.get("accept")) {
+        json!(["accept", "done", "skip", "note"])
+    } else if is_set(doc.get("apply")) {
+        json!(["apply", "done", "skip", "note"])
+    } else {
+        json!(["done", "skip", "note"])
+    };
+    card.insert("actions".into(), actions);
+    scan.cards.push(Value::Object(card));
 }
 
 fn merged_from(cfg: &Config, now: i64) -> i64 {

@@ -1030,8 +1030,8 @@ fn todo_actions_settle_only_cards_and_refuse_a_changed_card() {
     assert_eq!(r.status, 200, "{}", r.text);
     let r = s.post("/todo", json!({"id": theirs, "action": "done"}));
     assert_eq!(
-        r.status, 409,
-        "a domain's own item is not the person's to settle: {}",
+        r.status, 200,
+        "a todo a domain owns is still on For you: {}",
         r.text
     );
     let r = s.post("/todo", json!({"id": skip, "action": "rm"}));
@@ -1051,7 +1051,7 @@ fn todo_actions_settle_only_cards_and_refuse_a_changed_card() {
         .find(|t| t["id"] == theirs)
         .unwrap()
         .get("done_at")
-        .is_none());
+        .is_some());
     let inbox = st.list(Collection::Inbox);
     assert!(
         inbox
@@ -1592,7 +1592,7 @@ fn the_page_renders_cards_merged_and_domain_items_and_streams_changes() {
         "{}",
         page.text
     );
-    assert!(page.text.contains("With the domains"), "{}", page.text);
+    assert!(!page.text.contains("With the domains"), "{}", page.text);
     assert!(page.text.contains("Pick a name"));
     assert!(page.text.contains("data-action=\"done\""));
     let mut r = s.req("GET", "/");

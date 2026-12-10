@@ -64,7 +64,7 @@ The meta table read as one object is `$defs.meta`. Unknown meta keys are kept as
 | `report.github` | boolean | `false` | Whether `podio brief` reads the live state of PRs from GitHub (costs API calls); `--github` and `--no-github` override it. | central |
 | `messages.expire_after` | whole seconds as a number, `<n>s`, `<n>m`, `<n>h`, `<n>d` (no leading zero), or `never` | `24h` | When an unanswered or undelivered message, or an unread inbox item, expires (see messages). `podio config set messages.expire_after` sets it. | central |
 | **Page** (RFC-5; see [page.md](page.md); `podio config set <key> <value>` sets each, see [config.md](config.md)) | | | | |
-| `page.person` | list of `rulesets`, `workflows`, `secrets`, `accept` | all four | Which todo and decision categories make a card for the person. | central |
+| `page.person` | list of `rulesets`, `workflows`, `secrets`, `accept` | all four | The categories that label todo and decision cards; every open todo and decision is a card. | central |
 | `page.stale_after` | duration (whole seconds as a number, or `<n>s`, `m`, `h`, `d`) | `24h` | When a domain item with no progress becomes a card naming its domain. | central |
 | `page.merged_window` | duration | `24h` | How far back the merged list reaches. | central |
 | `page.merged_reset` | `HH:MM` | unset | Daily local time the merged list starts from; replaces the window when set. | central |

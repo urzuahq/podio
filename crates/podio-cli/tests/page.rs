@@ -234,7 +234,7 @@ fn a_pr_whose_gate_needs_a_person_is_a_card_naming_the_path_until_approved() {
 }
 
 #[test]
-fn an_accept_todo_is_a_card_and_an_ordinary_one_is_its_domains() {
+fn every_open_todo_is_a_card_and_its_category_is_only_a_label() {
     let e = Env::new();
     e.edit(|st| {
         st.list_mut(Collection::Todos).push(json!({"id": 1, "title": "Accept RFC-5", "since": "2026-12-10T00:00:00+00:00",
@@ -248,19 +248,22 @@ fn an_accept_todo_is_a_card_and_an_ordinary_one_is_its_domains() {
     });
     let page = e.cards(&["--at", "2026-12-10T02:00:00Z"]);
     let cards = page["cards"].as_array().unwrap();
-    assert_eq!(cards.len(), 1, "{page}");
-    assert_eq!(cards[0]["subject"], "todo:1", "{page}");
+    let subjects: Vec<&Value> = cards.iter().map(|c| &c["subject"]).collect();
+    assert_eq!(subjects, [&json!("todo:1"), &json!("todo:2")], "{page}");
     assert_eq!(cards[0]["category"], "accept", "{page}");
     assert_eq!(cards[0]["actions"][0], "accept", "{page}");
-    assert_eq!(page["domain_items"][0]["domain"], "docs", "{page}");
+    assert_eq!(cards[1]["category"], Value::Null, "{page}");
+    assert_eq!(cards[1]["domain"], "docs", "{page}");
     assert_eq!(
-        page["domain_items"][0]["items"][0]["subject"], "todo:2",
+        cards[1]["actions"],
+        json!(["done", "skip", "note"]),
         "{page}"
     );
+    assert_eq!(page["domain_items"], json!([]), "{page}");
 
     e.ok("central", &["config", "set", "page.person", "rulesets"]);
     let narrowed = e.cards(&["--at", "2026-12-10T02:00:00Z"]);
-    assert_eq!(narrowed["cards"], json!([]), "{narrowed}");
+    assert_eq!(narrowed["cards"].as_array().unwrap().len(), 2, "{narrowed}");
 }
 
 #[test]
@@ -282,7 +285,7 @@ fn a_domain_item_without_progress_past_stale_after_is_a_card_naming_the_domain()
 }
 
 #[test]
-fn a_stale_todo_keeps_done_not_doing_and_a_note() {
+fn an_old_todo_stays_a_todo_card_with_done_not_doing_and_a_note() {
     let e = Env::new();
     e.edit(|st| {
         st.list_mut(Collection::Todos)
@@ -296,7 +299,7 @@ fn a_stale_todo_keeps_done_not_doing_and_a_note() {
         .iter()
         .find(|c| c["subject"] == "todo:9")
         .unwrap_or_else(|| panic!("{page}"));
-    assert_eq!(card["kind"], "stale", "{page}");
+    assert_eq!(card["kind"], "todo", "{page}");
     assert_eq!(card["actions"], json!(["done", "skip", "note"]), "{page}");
 }
 

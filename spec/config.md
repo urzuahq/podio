@@ -9,7 +9,7 @@ Every number the engine uses is a key with a default. A key is read from **repo 
 | `page.merged_window` | `duration` | `24h` | `scope` | how far back the merged list reaches |
 | `page.stale_after` | `duration` | `24h` | `scope` | when a quiet domain item becomes a card |
 | `page.merged_reset` | `time-of-day` | `unset` | `scope` | daily reset time for the merged list; replaces the window when set |
-| `page.person` | `list` | `["rulesets","workflows","secrets","accept"]` | `scope` | which categories make a card for the person |
+| `page.person` | `list` | `["rulesets","workflows","secrets","accept"]` | `scope` | the categories that label a todo or decision card (every open todo and decision is a card) |
 | `page.gate_check` | `text` | `records` | `scope` | the check run on a PR head whose output or artifact is the gate's report |
 | `page.gate_artifact` | `text` | `garita-report` | `scope` | the workflow-run artifact that holds the gate's JSON report |
 | `page.session_ttl` | `duration` | `12h` | `scope` | how long a passkey sign-in on the page lasts; the server caps it at 24h |
