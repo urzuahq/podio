@@ -60,7 +60,8 @@ The meta table read as one object is `$defs.meta`. Unknown meta keys are kept as
 | `page.stale_after` | duration (`<n>s`, `m`, `h`, `d`) | `24h` | When a domain item with no progress becomes a card naming its domain. | central |
 | `page.merged_window` | duration | `24h` | How far back the merged list reaches. | central |
 | `page.merged_reset` | `HH:MM` | unset | Daily local time the merged list starts from; replaces the window when set. | central |
-| `page.gate_check` | string | `garita` | The check run on a PR head whose output is the gate's report. | central |
+| `page.gate_check` | string | `records` | The check run on a PR head that carries the gate's verdict. | central |
+| `page.gate_artifact` | name | `garita-report` | The workflow-run artifact, from the gate check's run, holding the gate's JSON report. | central |
 | `domains.<name>.prs` | `self` or a domain name | `self` | Which domain manages `<name>`'s PRs. | central |
 | **Wake** | | | | |
 | `central_wake` | `never`, `urgent`, `default` | `default` | Which messages wake central; the rest wait in its inbox. | central |

@@ -6,7 +6,10 @@ Status: draft. RFC-5 §2 and §3. The data the status page renders (MILE-4): `po
 
 - **A card means the person must act.** There are three sources, and nothing else makes a card:
   1. **A todo or decision in a `page.person` category** (see Categories).
-  2. **A PR whose gate needs a person on its exact head.** podio reads the verdict from the last check run named `page.gate_check` (default `garita`) on the PR's head commit: its output `text`, else `summary`, is garita's report, or holds it as the outermost `{...}`. The card shows when `risk.needs_person` is not `false` and the person's approval isn't given: `risk.approved` is null, or below `max(risk.approvals, 1)`. podio never derives this from its own gate lists or a PR's stored class.
+  2. **A PR whose gate needs a person on its exact head.** podio reads the verdict from the last check run named `page.gate_check` (default `records`) on the PR's head commit. The card shows when the gate's report has `risk.needs_person` not `false` and the person's approval isn't given: `risk.approved` is null, or below `max(risk.approvals, 1)`. podio never derives this from its own gate lists or a PR's stored class.
+     - **CI must upload garita's JSON report** as a workflow-run artifact named `page.gate_artifact` (default `garita-report`) from the run that produces the gate check. The check run's output is empty in CI today and the report is otherwise only in the job log.
+     - The report is read, in order, from: that artifact (one JSON file, or the newest `*.json` in it), downloaded only when the gate check isn't green, with one `gh run download` per such PR; then the check run's output `text`, else `summary` (the whole text, or its outermost `{...}`).
+     - Without a report, the PR stays a domain item whose `gate.status` is `green` (the check passed), `pending` (no conclusion yet) or `unreadable` (any other conclusion), with the check's `url`.
   3. **A domain item without progress for longer than `page.stale_after`** (default `24h`). Progress is the latest event about the item in the log, else when it was added; a new head on a PR counts as progress. The card names the domain and offers no action.
 - **Everything else is a domain item**, listed under its owning domain. A PR's owner is its `domain`, routed by `domains.<domain>.prs` (`self`, the default, or another domain's name). A todo or decision belongs to its `domain`, else its `owner`, else no domain (`null`).
 - **Cards close themselves.** A card's identity is `<subject>@<version>`. A merged, closed, done, skipped, answered or superseded subject drops out. A PR whose gate check is approved on its head drops out. A PR on a new head gets a new identity and `repinned_from` names the old one.
@@ -56,10 +59,10 @@ An open todo with a `merge` object is not a todo item: its PR is the subject, th
       "repinned_from": "pr:o/r#7@<old head>",
       "domain": "api",
       "since": "2026-12-10T00:00:00+00:00",
-      "reason": "garita on bbbbbbb needs a person (approved 0 of 1): .github/workflows/release.yml",
+      "reason": "records on bbbbbbb needs a person (approved 0 of 1): .github/workflows/release.yml",
       "requires": [{"path": ".github/workflows/release.yml", "pattern": ".github/workflows/**", "class": "ops"}],
       "setting": "class ops in the repo's gate config: 1 approval(s)",
-      "gate": {"status": "ok", "check": "garita", "url": "…", "head": "…", "conclusion": "NEUTRAL", "class": "ops",
+      "gate": {"status": "ok", "check": "records", "url": "…", "head": "…", "conclusion": "NEUTRAL", "class": "ops",
                "needs_person": true, "approvals": 1, "approved": 0, "given": false, "setting": "…", "requires": ["…"]},
       "actions": ["review"]
     },
@@ -106,15 +109,16 @@ An open todo with a `merge` object is not a todo item: its PR is the subject, th
     ]}
   ],
   "config": {"page.person": ["rulesets", "workflows", "secrets", "accept"], "page.stale_after": "24h",
-             "page.merged_window": "24h", "page.merged_reset": null, "page.gate_check": "garita"},
+             "page.merged_window": "24h", "page.merged_reset": null, "page.gate_check": "records",
+             "page.gate_artifact": "garita-report"},
   "config_errors": ["only present when a key is malformed; its default is used"]
 }
 ```
 
 - **Card fields.** Always: `id`, `subject` (`pr:<owner>/<repo>#<n>`, `todo:<id>`, `decision:<id>`), `version` (a PR's head; a todo or decision's `edited`, else `since`; may be null), `kind` (`gate`, `todo`, `decision`, `stale`), `category` (a `page.person` category, `gate` or `stale`), `title`, `domain`, `since`, `actions`. A gate card adds `url`, `head`, `reason`, `requires` (the gate's `matched_by` entries of the PR's class, else all of them), `setting` and `gate`. A todo or decision card copies `why`, `what`, `recommendation`, `replies`, `steps`, `links`, `accept`, `apply` and `urgent` when set. `repinned_from` appears only on a re-pin.
 - **Actions** name the page's buttons: `review` (open the PR to approve it on GitHub), `answer`, `accept`, `apply`, `done`, `skip`, `note`. A stale card has none, and no card has a merge button: merging is the owning domain's once the gate is green.
-- **Domain items** carry `gate` with `status` `ok`, `missing` (no gate check run on the head) or `unreadable` (a run with no report), or null when GitHub wasn't read.
+- **Domain items** carry `gate` with `status` `ok` (a report), `green`, `pending`, `unreadable` (see rule 2), or `missing` (no gate check run on the head), or null when GitHub wasn't read.
 
 ## Config
 
-`podio page config [--person <list>] [--stale-after <d>] [--merged-window <d>] [--merged-reset <HH:MM or "">] [--gate-check <name>] [--domain-prs <domain>=<self|domain>]...` merges the given fields into `meta.page` and `meta.domains`, and prints both. It is central's, like every other meta write outside a domain's own keys.
+`podio page config [--person <list>] [--stale-after <d>] [--merged-window <d>] [--merged-reset <HH:MM or "">] [--gate-check <name>] [--gate-artifact <name>] [--domain-prs <domain>=<self|domain>]...` merges the given fields into `meta.page` and `meta.domains`, and prints both. It is central's, like every other meta write outside a domain's own keys.

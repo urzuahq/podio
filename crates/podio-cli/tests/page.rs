@@ -20,6 +20,13 @@ const FAKE_GH: &str = r#"#!/bin/sh
 d="$FAKE_GH_DIR"
 echo "$*" >> "$d/calls"
 if [ -e "$d/fail" ]; then echo "gh: HTTP 502" >&2; exit 1; fi
+if [ "$1 $2" = "run download" ]; then
+  src="$d/artifact-$3"
+  [ -d "$src" ] || { echo "no valid artifacts found to download" >&2; exit 1; }
+  shift 3
+  while [ $# -gt 0 ]; do [ "$1" = "-D" ] && out="$2"; shift; done
+  mkdir -p "$out" && cp -Rp "$src/." "$out/" && exit 0
+fi
 if [ "$1 $2" = "api graphql" ] && [ -e "$d/graphql.json" ]; then cat "$d/graphql.json"; exit 0; fi
 exit 2
 "#;
@@ -118,6 +125,21 @@ impl Env {
         .unwrap();
     }
 
+    fn artifact(&self, run: u64, files: &[(&str, &str)]) {
+        let d = self.dir.join(format!("gh/artifact-{run}"));
+        fs::create_dir_all(&d).unwrap();
+        for (name, body) in files {
+            fs::write(d.join(name), body).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    fn downloads(&self) -> usize {
+        fs::read_to_string(self.dir.join("gh/calls")).map_or(0, |t| {
+            t.lines().filter(|l| l.starts_with("run download")).count()
+        })
+    }
+
     fn gh_fail(&self) {
         fs::write(self.dir.join("gh/fail"), "").unwrap();
     }
@@ -136,9 +158,24 @@ fn risk(needs_person: bool, approved: Option<u64>) -> Value {
             {"path": "src/lib.rs", "pattern": "src/**", "class": "routine"}]}})
 }
 
+/// A head whose `records` check run has `conclusion`, made by workflow run 41, with `text` as its output.
+fn check(head: &str, conclusion: &str, text: &str) -> Value {
+    let runs = vec![json!({"name": "records", "conclusion": conclusion,
+        "summary": "", "text": text, "detailsUrl": "https://github.com/o/r/runs/1"})];
+    json!({"state": "OPEN", "mergedAt": null, "headRefOid": head,
+        "commits": {"nodes": [{"commit": {"oid": head, "checkSuites": {"nodes": [
+            {"workflowRun": {"databaseId": 41}, "checkRuns": {"nodes": runs}}]}}}]}})
+}
+
+/// A head whose failing gate check has `report` uploaded as its run's artifact.
+fn gated(e: &Env, head: &str, report: &Value) -> Value {
+    e.artifact(41, &[("garita.json", &report.to_string())]);
+    check(head, "FAILURE", "")
+}
+
 fn live(head: &str, report: Option<&Value>) -> Value {
     let runs = report.map_or_else(Vec::new, |r| {
-        vec![json!({"name": "garita", "conclusion": "NEUTRAL",
+        vec![json!({"name": "records", "conclusion": "NEUTRAL",
             "summary": "garita risk", "text": format!("```json\n{r}\n```"),
             "detailsUrl": "https://github.com/o/r/runs/1"})]
     });
@@ -169,9 +206,11 @@ fn a_pr_its_domain_can_merge_is_a_domain_item_not_a_card() {
 fn a_pr_whose_gate_needs_a_person_is_a_card_naming_the_path_until_approved() {
     let e = Env::new();
     e.pr(PR, &json!({"head": HEAD_A}));
-    e.graphql(&[live(HEAD_A, Some(&risk(true, Some(0))))]);
+    let g = gated(&e, HEAD_A, &risk(true, Some(0)));
+    e.graphql(&[g]);
     let page = e.cards(&[]);
     let card = &page["cards"][0];
+    assert_eq!(e.downloads(), 1, "{page}");
     assert_eq!(card["kind"], "gate", "{page}");
     assert_eq!(card["id"], format!("pr:o/r#7@{HEAD_A}"), "{page}");
     assert_eq!(
@@ -188,7 +227,8 @@ fn a_pr_whose_gate_needs_a_person_is_a_card_naming_the_path_until_approved() {
     );
     assert_eq!(page["domain_items"], json!([]), "{page}");
 
-    e.graphql(&[live(HEAD_A, Some(&risk(true, Some(1))))]);
+    let g = gated(&e, HEAD_A, &risk(true, Some(1)));
+    e.graphql(&[g]);
     let approved = e.cards(&[]);
     assert_eq!(approved["cards"], json!([]), "{approved}");
 }
@@ -341,4 +381,58 @@ fn only_central_sets_the_page_config_and_bad_values_are_refused() {
     let page = e.cards(&[]);
     assert_eq!(page["config"]["page.stale_after"], "2h", "{page}");
     assert_eq!(page["config"]["page.merged_window"], "3d", "{page}");
+}
+
+#[test]
+fn the_newest_json_in_the_artifact_is_the_report() {
+    let e = Env::new();
+    e.pr(PR, &json!({"head": HEAD_A}));
+    e.artifact(
+        41,
+        &[
+            ("old.json", &risk(false, None).to_string()),
+            ("notes.txt", "not json"),
+            ("new.json", &risk(true, None).to_string()),
+        ],
+    );
+    e.graphql(&[check(HEAD_A, "FAILURE", "")]);
+    let page = e.cards(&[]);
+    assert_eq!(page["cards"][0]["kind"], "gate", "{page}");
+}
+
+#[test]
+fn a_green_gate_check_downloads_nothing_and_is_a_domain_item() {
+    let e = Env::new();
+    e.pr(PR, &json!({"head": HEAD_A}));
+    e.artifact(41, &[("garita.json", &risk(true, None).to_string())]);
+    e.graphql(&[check(HEAD_A, "SUCCESS", "")]);
+    let page = e.cards(&[]);
+    assert_eq!(e.downloads(), 0, "{page}");
+    assert_eq!(page["cards"], json!([]), "{page}");
+    assert_eq!(
+        page["domain_items"][0]["items"][0]["gate"]["status"], "green",
+        "{page}"
+    );
+}
+
+#[test]
+fn a_failed_gate_check_without_a_report_is_an_unreadable_domain_item() {
+    let e = Env::new();
+    e.pr(PR, &json!({"head": HEAD_A}));
+    e.graphql(&[check(HEAD_A, "FAILURE", "")]);
+    let page = e.cards(&[]);
+    assert_eq!(page["cards"], json!([]), "{page}");
+    let gate = &page["domain_items"][0]["items"][0]["gate"];
+    assert_eq!(gate["status"], "unreadable", "{page}");
+    assert_eq!(gate["url"], "https://github.com/o/r/runs/1", "{page}");
+}
+
+#[test]
+fn without_an_artifact_the_check_run_output_is_read() {
+    let e = Env::new();
+    e.pr(PR, &json!({"head": HEAD_A}));
+    let text = format!("```json\n{}\n```", risk(true, None));
+    e.graphql(&[check(HEAD_A, "FAILURE", &text)]);
+    let page = e.cards(&[]);
+    assert_eq!(page["cards"][0]["kind"], "gate", "{page}");
 }

@@ -16,7 +16,8 @@ use crate::scope::Ctx;
 const CATEGORIES: [&str; 4] = ["rulesets", "workflows", "secrets", "accept"];
 const STALE_AFTER: &str = "24h";
 const MERGED_WINDOW: &str = "24h";
-const GATE_CHECK: &str = "garita";
+const GATE_CHECK: &str = "records";
+const GATE_ARTIFACT: &str = "garita-report";
 
 fn ci(pattern: &str) -> Regex {
     RegexBuilder::new(pattern)
@@ -95,6 +96,9 @@ pub(crate) struct ConfigArgs {
     /// The check run on a PR head whose output is the gate's report.
     #[arg(long, value_name = "NAME")]
     gate_check: Option<String>,
+    /// The workflow-run artifact that holds the gate's JSON report.
+    #[arg(long, value_name = "NAME")]
+    gate_artifact: Option<String>,
     /// DOMAIN=self or DOMAIN=<domain>: who manages DOMAIN's PRs; repeat it.
     #[arg(long, value_name = "DOMAIN=TARGET")]
     domain_prs: Vec<String>,
@@ -131,6 +135,7 @@ fn set_config(a: ConfigArgs, ctx: &Ctx) -> Res {
         || a.merged_window.is_some()
         || a.merged_reset.is_some()
         || a.gate_check.is_some()
+        || a.gate_artifact.is_some()
         || !a.domain_prs.is_empty();
     if !given {
         return die("page config needs at least one of --person, --stale-after, --merged-window, --merged-reset, --gate-check, --domain-prs");
@@ -174,6 +179,12 @@ fn set_config(a: ConfigArgs, ctx: &Ctx) -> Res {
     if a.gate_check.as_deref().is_some_and(str::is_empty) {
         return die("--gate-check: a check run name");
     }
+    if a.gate_artifact
+        .as_deref()
+        .is_some_and(|n| !NAME.is_match(n))
+    {
+        return die("--gate-artifact: an artifact name such as garita-report");
+    }
     let mut routes: Vec<(String, String)> = Vec::new();
     for r in &a.domain_prs {
         match r.split_once('=') {
@@ -200,6 +211,7 @@ fn set_config(a: ConfigArgs, ctx: &Ctx) -> Res {
             ("stale_after", &a.stale_after),
             ("merged_window", &a.merged_window),
             ("gate_check", &a.gate_check),
+            ("gate_artifact", &a.gate_artifact),
         ] {
             if let Some(v) = v {
                 page.insert(k.into(), json!(v));
@@ -246,6 +258,7 @@ struct Config {
     merged_window: i64,
     merged_reset: Option<(i64, i64)>,
     gate_check: String,
+    gate_artifact: String,
     routes: HashMap<String, String>,
     effective: Map<String, Value>,
     errors: Vec<String>,
@@ -258,6 +271,7 @@ fn config(st: &State) -> Config {
         merged_window: seconds(MERGED_WINDOW).unwrap_or(86_400),
         merged_reset: None,
         gate_check: GATE_CHECK.into(),
+        gate_artifact: GATE_ARTIFACT.into(),
         routes: HashMap::new(),
         effective: Map::new(),
         errors: Vec::new(),
@@ -313,6 +327,12 @@ fn config(st: &State) -> Config {
                     None => c.errors.push("page.merged_reset: HH:MM".into()),
                 }
             }
+            if let Some(v) = page.get("gate_artifact") {
+                match v.as_str().filter(|s| NAME.is_match(s)) {
+                    Some(s) => c.gate_artifact = s.into(),
+                    None => c.errors.push("page.gate_artifact: an artifact name".into()),
+                }
+            }
             if let Some(v) = page.get("gate_check") {
                 match v.as_str().filter(|s| !s.is_empty()) {
                     Some(s) => c.gate_check = s.into(),
@@ -344,6 +364,8 @@ fn config(st: &State) -> Config {
         .insert("page.merged_reset".into(), json!(reset_text));
     c.effective
         .insert("page.gate_check".into(), json!(c.gate_check));
+    c.effective
+        .insert("page.gate_artifact".into(), json!(c.gate_artifact));
     let mut routes: Vec<_> = c.routes.iter().collect();
     routes.sort();
     for (d, t) in routes {
@@ -383,7 +405,7 @@ fn live(urls: &[String], check: &str) -> Result<Vec<Option<Value>>, String> {
         let (owner, repo, number) = pr_parts(url).ok_or("not a PR url")?;
         let _ = write!(
             q,
-            "p{i}:repository(owner:\"{owner}\",name:\"{repo}\"){{pullRequest(number:{number}){{state mergedAt headRefOid commits(last:1){{nodes{{commit{{oid checkSuites(first:20){{nodes{{checkRuns(first:10,filterBy:{{checkName:{name}}}){{nodes{{name conclusion summary text detailsUrl}}}}}}}}}}}}}}}}}}",
+            "p{i}:repository(owner:\"{owner}\",name:\"{repo}\"){{pullRequest(number:{number}){{state mergedAt headRefOid commits(last:1){{nodes{{commit{{oid checkSuites(first:20){{nodes{{workflowRun{{databaseId}} checkRuns(first:10,filterBy:{{checkName:{name}}}){{nodes{{name conclusion summary text detailsUrl}}}}}}}}}}}}}}}}}}",
         );
     }
     q.push('}');
@@ -435,7 +457,43 @@ fn report_in(s: &str) -> Option<Value> {
 }
 
 /// The gate's verdict on the PR's exact head, from the last check run named `check` on it.
-fn gate_of(pr: &Value, check: &str) -> Value {
+/// The gate's report from the run's artifact: one JSON file, or the newest `*.json` in it.
+fn artifact_report(repo: &str, run_id: i64, name: &str) -> Option<Value> {
+    let dir = std::env::temp_dir().join(format!(
+        "podio-gate-{}-{run_id}-{}",
+        std::process::id(),
+        clock::now_secs()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let dir_s = dir.to_string_lossy().into_owned();
+    let id = run_id.to_string();
+    let (ok, _, _) = gh(&["run", "download", &id, "-R", repo, "-n", name, "-D", &dir_s]);
+    let mut files: Vec<(std::time::SystemTime, std::path::PathBuf)> = Vec::new();
+    if ok {
+        let mut dirs = vec![dir.clone()];
+        while let Some(d) = dirs.pop() {
+            for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+                let path = e.path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|x| x == "json") {
+                    let t = e.metadata().and_then(|m| m.modified()).ok();
+                    files.push((t.unwrap_or(std::time::UNIX_EPOCH), path));
+                }
+            }
+        }
+    }
+    files.sort();
+    let report = files
+        .last()
+        .and_then(|(_, p)| std::fs::read_to_string(p).ok())
+        .and_then(|t| report_in(&t));
+    let _ = std::fs::remove_dir_all(&dir);
+    report
+}
+
+fn gate_of(pr: &Value, repo: &str, cfg: &Config) -> Value {
+    let check = cfg.gate_check.as_str();
     let head = text(pr, "headRefOid");
     let commit = pr
         .pointer("/commits/nodes/0/commit")
@@ -443,27 +501,42 @@ fn gate_of(pr: &Value, check: &str) -> Value {
     let Some(commit) = commit else {
         return json!({"status": "missing", "check": check, "reason": "no commit at the head"});
     };
-    let runs: Vec<&Value> = commit
+    let runs: Vec<(&Value, Option<i64>)> = commit
         .pointer("/checkSuites/nodes")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter_map(|s| s.pointer("/checkRuns/nodes").and_then(Value::as_array))
+        .filter_map(|s| {
+            let id = s.pointer("/workflowRun/databaseId").and_then(Value::as_i64);
+            let runs = s.pointer("/checkRuns/nodes").and_then(Value::as_array)?;
+            Some(runs.iter().map(move |r| (r, id)))
+        })
         .flatten()
-        .filter(|r| text(r, "name") == Some(check))
+        .filter(|(r, _)| text(r, "name") == Some(check))
         .collect();
-    let Some(run) = runs.last() else {
+    let Some(&(run, run_id)) = runs.last() else {
         return json!({"status": "missing", "check": check, "reason": format!("no {check} check run on the head")});
     };
     let url = run.get("detailsUrl").cloned().unwrap_or(Value::Null);
-    let report = ["text", "summary"]
-        .iter()
-        .filter_map(|k| text(run, k))
-        .find_map(report_in);
+    let conclusion = text(run, "conclusion");
+    let green = conclusion == Some("SUCCESS");
+    let report = run_id
+        .filter(|_| !green)
+        .and_then(|id| artifact_report(repo, id, &cfg.gate_artifact))
+        .or_else(|| {
+            ["text", "summary"]
+                .iter()
+                .filter_map(|k| text(run, k))
+                .find_map(report_in)
+        });
     let Some(report) = report else {
-        return json!({"status": "unreadable", "check": check, "url": url,
-            "conclusion": run.get("conclusion").cloned().unwrap_or(Value::Null),
-            "reason": "the check run's output has no report with a risk key"});
+        let status = match conclusion {
+            Some("SUCCESS") => "green",
+            None => "pending",
+            Some(_) => "unreadable",
+        };
+        return json!({"status": status, "check": check, "url": url, "conclusion": conclusion,
+            "reason": format!("no {} artifact or check run output with the gate's report", cfg.gate_artifact)});
     };
     let risk = &report["risk"];
     let class = text(risk, "class");
@@ -725,7 +798,10 @@ fn pr_item(scan: &mut Scan<'_>, row: &Pr<'_>, live: Option<&Value>, github_ok: b
         (Some(p), Some(h)) if p != h => Some(identity(&subject, Some(p))),
         _ => None,
     };
-    let gate = live.map(|l| gate_of(l, &scan.cfg.gate_check));
+    let repo = pr_parts(&row.url)
+        .map(|(o, r, _)| format!("{o}/{r}"))
+        .unwrap_or_default();
+    let gate = live.map(|l| gate_of(l, &repo, scan.cfg));
     let since = epoch(field("added")).or_else(|| row.todo.and_then(|t| epoch(t.get("since"))));
     let needs = gate
         .as_ref()
