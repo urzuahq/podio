@@ -129,6 +129,13 @@ impl Store {
         version(&self.conn)
     }
 
+    /// The highest event id, 0 for an empty log.
+    pub fn last_event_id(&self) -> Result<i64, Error> {
+        Ok(self
+            .conn
+            .query_row("SELECT COALESCE(MAX(id), 0) FROM events", [], |r| r.get(0))?)
+    }
+
     /// Meta and every known collection, from one read transaction.
     pub fn read(&self) -> Result<State, Error> {
         let tx = self.conn.unchecked_transaction()?;

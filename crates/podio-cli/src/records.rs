@@ -5,6 +5,7 @@ use podio_state::{Actor, Error, State, Store};
 use crate::scope::Ctx;
 use common::{die, Res};
 
+mod brief;
 mod clock;
 pub(crate) mod common;
 mod decision;
@@ -52,6 +53,8 @@ pub(crate) enum Cmd {
         #[command(subcommand)]
         verb: Box<deploy::Verb>,
     },
+    /// Re-read the state of items about to be reported to the person, and what changed since the last brief.
+    Brief(brief::Args),
     /// The durable event log.
     Log(log::Args),
     /// What shipped, spend, observe mode and stalls, as JSON.
@@ -92,6 +95,7 @@ fn execute(cmd: Cmd, ctx: &Ctx) -> Res {
         Cmd::Todo { verb } => todo::run(*verb, ctx),
         Cmd::Risk { verb } => risk::run(*verb, ctx),
         Cmd::Deploy { verb } => deploy::run(*verb, ctx),
+        Cmd::Brief(a) => brief::run(a, ctx),
         Cmd::Log(a) => log::run(a, ctx),
         Cmd::Digest(a) => digest::run(a, ctx),
         Cmd::Note { text } => notes::note(&text, ctx),
