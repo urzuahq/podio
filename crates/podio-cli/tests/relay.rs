@@ -35,7 +35,7 @@ impl Pair {
                 "pwd > '{cwd}'; stat -c %a . >> '{cwd}'; ls -A >> '{cwd}'\n\
                  printf 'actor=%s scope=%s via=%s relayed=%s argv=%s\\n' \"$PODIO_ACTOR\" \"$PODIO_SCOPE\" \"$PODIO_VIA\" \"$PODIO_RELAYED\" \"$*\"\n\
                  if [ \"$1\" = settle ]; then cat; fi\n\
-                 if [ \"$1\" = ready ]; then sleep 300 & echo $! > '{}'; fi\n\
+                 if [ \"$1\" = settle ]; then sleep 300 & echo $! > '{}'; fi\n\
                  exit 7\n",
                 dir.join("bg").display(),
                 cwd = dir.join("cwd").display()
@@ -275,7 +275,7 @@ fn a_far_host_without_an_actor_gets_the_single_configured_one() {
 fn a_command_that_leaves_a_child_holding_its_output_doesnt_wedge_the_relay() {
     let p = Pair::start("wedge", &["domain/web"]);
     let start = Instant::now();
-    let out = p.send("domain/web", "work", &["ready", "u@s"], "");
+    let out = p.send("domain/web", "work", &["settle", "-"], "");
     assert_eq!(out.status.code(), Some(7), "{}", text(&out.stderr));
     assert!(start.elapsed() < Duration::from_secs(30));
     let pid = fs::read_to_string(p.dir.join("bg")).unwrap();

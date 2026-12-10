@@ -7,6 +7,7 @@ use common::{die, Res};
 
 mod clock;
 mod common;
+mod config;
 mod decision;
 mod deploy;
 mod derive;
@@ -16,9 +17,11 @@ mod log;
 mod notes;
 mod policy;
 mod pr;
+mod ready;
 mod risk;
 mod thread;
 mod todo;
+mod usage;
 
 #[derive(clap::Subcommand)]
 pub enum Cmd {
@@ -62,6 +65,14 @@ pub enum Cmd {
     Headline { text: Option<String> },
     /// A domain's lessons: `learn <domain>` prints them, `learn <domain> "<lesson>"` adds one.
     Learn(Box<notes::Learn>),
+    /// A domain marks a PR ready: checks it on GitHub and adds the Merge-button task.
+    Ready(Box<ready::Args>),
+    /// Scope settings and policy as key=value; no fields prints them.
+    Config(config::Config),
+    /// The scope's merge and deploy policy; --confirm asks the person to confirm relaxed values on the page.
+    Policy(config::Policy),
+    /// GitHub calls podio made, per scope and command, over the last hours.
+    GhUsage(usage::Args),
 }
 
 pub fn run(cmd: Cmd, ctx: &Ctx) -> ExitCode {
@@ -97,6 +108,10 @@ fn execute(cmd: Cmd, ctx: &Ctx) -> Res {
         Cmd::Note { text } => notes::note(&text, ctx),
         Cmd::Headline { text } => notes::headline(text, ctx),
         Cmd::Learn(a) => notes::learn(*a, ctx),
+        Cmd::Ready(a) => ready::run(*a, ctx),
+        Cmd::Config(a) => config::config(a, ctx),
+        Cmd::Policy(a) => config::policy(a, ctx),
+        Cmd::GhUsage(a) => usage::run(a),
     }
 }
 

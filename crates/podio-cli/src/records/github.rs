@@ -156,7 +156,8 @@ fn tail(err: &str) -> String {
 }
 
 /// `gh` with an argv list: whether it succeeded, its stdout and the tail of its stderr.
-fn gh(args: &[&str]) -> (bool, String, String) {
+pub fn gh(args: &[&str]) -> (bool, String, String) {
+    super::usage::count(args);
     let mut cmd = Command::new("gh");
     cmd.args(args);
     run_bounded(cmd, GH_TIMEOUT)
@@ -261,6 +262,17 @@ fn repo_config_text(repo: &str) -> Result<Option<String>, String> {
         };
     }
     Ok(None)
+}
+
+/// Whether `<owner>/<repo>`'s config on its default branch declares gates; `Err` is a gate error.
+pub fn declares_gates(repo: &str) -> Result<bool, String> {
+    let Some(text) = repo_config_text(repo)? else {
+        return Ok(false);
+    };
+    match yaml_serde::from_str::<Value>(&text) {
+        Ok(doc) => Ok(doc.get("gates").is_some_and(|g| !g.is_null())),
+        Err(e) => Err(format!("{repo}'s {} doesn't parse: {e}", config_label())),
+    }
 }
 
 /// `None` if `<owner>/<repo>` lets the page merge its PRs, else why not.

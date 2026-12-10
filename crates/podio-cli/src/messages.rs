@@ -12,6 +12,7 @@ mod deliver;
 mod inbox;
 mod ledger;
 mod out;
+pub(crate) use out::pretty;
 mod send;
 mod spend;
 mod time;
