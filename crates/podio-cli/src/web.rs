@@ -365,7 +365,7 @@ pub(crate) fn secs(st: &State, name: &str, fallback: i64) -> i64 {
     }
 }
 
-fn parse_origin(s: &str) -> Result<auth::Site, String> {
+pub(crate) fn parse_origin(s: &str) -> Result<auth::Site, String> {
     let url = webauthn_rs::prelude::Url::parse(s).map_err(|e| format!("--origin {s}: {e}"))?;
     let host = url
         .host_str()
