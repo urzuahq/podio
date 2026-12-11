@@ -172,5 +172,5 @@ ul.gates { margin: 4px 0; padding-left: 20px; }
 details.settings { width: 100%; }
 details.settings ul { list-style: none; padding: 0; margin: 6px 0; }
 details.settings select, details.settings input[type=text] { font: inherit; font-size: 13px; }
-.card, ol.steps, .merge-status, .merge-error, ul.list li, ul.files li, ul.gates li, .prs li, .changes li, .box .item, .batch ul li { overflow-wrap: anywhere; }
+.card, .box .item, .merge-status, .merge-error, li { overflow-wrap: anywhere; }
 .cmd pre, pre.diff { overflow-wrap: normal; }
