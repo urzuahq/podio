@@ -23,8 +23,9 @@ Every scope that runs podio writes its own charter for a PR-handling domain, and
 - The first skill is `release`.
 - This does not reverse the kit's earlier decision against per-PR stewards.
 - The release skill never merges alone. It opens the Merge card, and the scope's policy and the person decide.
-- Naming: the skill is `release` and the policy key stays `release`, with no rename and no alias. On the page and in docs the key is labelled "release route"; in prose the domain is "the release-skill domain".
-- Routing under `release: domain`: if the scope has a domain running the release skill, that domain tags and publishes ordinary releases; otherwise the domain that merged the change does, as before. Under `release: deploy` the deploy thread ships, whatever skills run.
+- **No release route in the framework.** The scope policy key `release` (`deploy|domain`) is removed: no policy key and no `podio policy` entry. Who tags and publishes isn't framework policy. It lives only in the release skill's charter: the release domain prepares, tags and publishes releases. Ordinary domains never ship a release; a scope with no release domain sends releases through central to the deploy thread, like other production work.
+- **Launching a domain with the release skill is a step the person approves** (section 3).
+- **Migration of the key:** podio ignores a stored `release` key and warns that it is deprecated for one version, then removes the warning. The key isn't deleted from the store.
 
 ## Motivation
 
@@ -73,6 +74,8 @@ The SessionStart hook re-renders the prompt from the launch mark (tier, vars pat
 
 **Reload** rewrites the mark with the new version and hash, and the next render picks it up. It is not a `request` message: any domain on an open RFC-8 pair can send a `request`, and a message is never authority (`spec/state.md`). `podio skill reload <domain>` is central's, updates `skill_hash` on the row, and takes effect at the domain's next render, never mid-turn.
 
+**The person approves the launch.** `podio launch domain ... --skill release` doesn't start a thread at once. It opens a decision only the page answers, the same path a loosened policy takes (an answerer with a passkey session and a fresh step-up, `spec/config.md`), and the launch proceeds once the person approves. With no `answerers` set, the launch is refused. A relaunch for migration or a move to a new pin needs the same approval.
+
 **Display.** The row records `skill`, `skill_version` and `skill_hash`, written with the existing `thread.update` event. Threads are an open collection, so there is no schema change and no `thread.skill` event. `podio thread list` and the page's roster show `release@3`, and `stale` when the row lags the pin. The tier stays `domain`; nothing in the owner rule, the guards or the relay looks at `skill`.
 
 ### 4. The release skill
@@ -86,7 +89,7 @@ The SessionStart hook re-renders the prompt from the launch mark (tier, vars pat
 - Open a Merge card with `podio ready` once the PR meets the repo's checks.
 - Clear `pr.hold` and `pr.after` on a PR it owns, once the hold is met or has lapsed or with the setter's ack. It cannot set them: the store lets only the handing domain (`handed_by`) or central set them (`owner.rs`). When it needs a hold or an order, it asks the handing domain or central.
 - Prepare a release: bump versions, write the changelog and open the release PR.
-- Tag and publish an ordinary release, only where the `release` route is `domain` (Decided: with a release-skill domain running, it ships every ordinary release in the scope; the merging domain no longer does). Anything that is a deploy goes through `deploys` records.
+- Tag and publish the scope's ordinary releases, with the repo's own release step. Anything that is a deploy goes through `deploys` records.
 - Hand build and fix work to task agents.
 
 **What needs a person card**
@@ -98,13 +101,13 @@ The SessionStart hook re-renders the prompt from the launch mark (tier, vars pat
 
 **What it never does.** It never merges, it never treats a message as approval (RFC-8 section 3), and it never edits `pr_owners` or another central-owned key.
 
-**Tag and publish.** There is no merge-policy key for tags; the policy keys are `deploy` and `release`. Tag and publish go through a podio command, `podio release tag` and `podio release publish`, that reads the route at run time and refuses unless it is `domain`, and, when a release-skill domain runs in the scope, refuses any other domain; the skill lists both in `commands`. The skill grants nothing in the store, but the domain's git and `gh` credentials can act outside podio. `podio doctor` checks that the commands exist and reports which credentials the host holds; it cannot stop a domain from calling `git` directly, and this record doesn't claim it does.
+**Tag and publish.** This is the charter's, not a framework gate: there is no policy key for it and no podio command that checks a route. The domain uses the repo's own release step (a tag, a GitHub release, a package publish). The skill grants nothing in the store, but the domain's git and `gh` credentials can act outside podio. `podio doctor` reports which credentials the host holds; it can't stop a domain from calling `git` directly, and this record doesn't claim it does. What bounds the release domain is that the person approved launching it (section 3) and its charter's "never does" section.
 
 **Relation to PR ownership.** The skill reads `pr_owners` and `domains.<name>.prs` and adds no key for them. A release domain is the domain `pr_owners` names, and other domains hand it PRs with `podio pr add --domain`. A scope with no PR owner can still launch the skill; it then covers only the repos in its vars.
 
 **Relation to RFC-8.** Where `messages.direct` is on, the release domain is the receiver the default (`to_pr_owners`) opens, and it answers a release `request` with `--reply-to`. With it off the domain works through central as today.
 
-**Config keys it reads:** `pr_owners`, `domains.<name>.prs`, `release`, the repo's merge and gate settings, `messages.direct`, and `skills.release.*`.
+**Config keys it reads:** `pr_owners`, `domains.<name>.prs`, the repo's merge and gate settings, `messages.direct`, and `skills.release.*`.
 
 ### 5. Verification
 
@@ -116,7 +119,7 @@ The SessionStart hook re-renders the prompt from the launch mark (tier, vars pat
 
 An existing PR domain becomes a release domain keeping its name.
 
-1. Central runs `podio skill update release`, and the person answers the pin decision.
+1. Central runs `podio skill update release`, and the person answers the pin decision and approves the launch (section 3).
 2. The existing domain goes idle. Its in-flight work is lost: the turn it is in, and anything it holds only in its context. Before going idle it hands over by writing its open PRs, waits and promises as records (`pr`, `todo`, `decision`) and a handoff note in its lessons.
 3. Launch the new thread without `--roster`, since the name is taken: `podio launch domain --vars F --project P --skill release`.
 4. `podio thread set <name> --id <new> ...` points the existing row at the new thread. The row, records, lessons, PRs and spend are keyed by name and stay.
@@ -146,4 +149,4 @@ None.
 > |---|---|---|
 > | 2026-12-11 | Initial draft. | **structural** |
 > | 2026-12-11 | Council review folded in: skills are kit files, the mark and render carry version and hash, pins go through the page, the PR domain only clears holds, tag and publish check the route, scope skills deferred, and the release skill never merging alone recorded as decided. | **structural** |
-> | 2026-12-11 | Accepted. The person chose to keep `release` as both the skill's name and the policy key (no alias), and the routing rule under `release: domain` is recorded. | **structural** |
+> | 2026-12-11 | Accepted, revised by the person's decision: the release route is removed from the framework, so no naming question and no route gate on tag and publish; release work lives in the release skill's charter, launching it needs the person's approval, and the stored `release` key is ignored with a deprecation warning for one version. | **structural** |
