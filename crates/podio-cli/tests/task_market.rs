@@ -71,6 +71,10 @@ fn main() {
             rows_without_a_pin_run_where_they_were_dispatched,
         ),
         (
+            "a_spend_refusal_names_the_key_it_read",
+            a_spend_refusal_names_the_key_it_read,
+        ),
+        (
             "each_network_has_its_own_budget_and_keeps_its_tasks",
             each_network_has_its_own_budget_and_keeps_its_tasks,
         ),
@@ -2151,6 +2155,37 @@ fn panel_settles(e: &Env, id: &str, run: &str, sub: &str) {
     e.ok("central", &["task", "collect", id]);
     let o = settle(e, &panel_settlement(e, id, &PANEL, sub));
     assert_eq!(o.status.code(), Some(0), "{}", line(&o));
+}
+
+fn a_spend_refusal_names_the_key_it_read() {
+    let net = "tempo-testnet";
+    for (field, reason) in [("runner_cap", "over_cap"), ("budget", "over_budget")] {
+        for block in [false, true] {
+            let e = Env::new(&format!("key-{field}-{block}"));
+            use_panel(&e, "2");
+            let base = if block {
+                format!("strategies.wf.networks.{net}")
+            } else {
+                "strategies.wf".to_string()
+            };
+            if block {
+                for (k, v) in [("project", "7"), ("review_reward", "0.2")] {
+                    e.ok("central", &["config", "set", &format!("{base}.{k}"), v]);
+                }
+            }
+            let (run, sub) = panel_run(&e, "P-1");
+            panel_settles(&e, "P-1", &run, &sub);
+            let key = format!("{base}.spend.{field}");
+            e.ok("central", &["config", "set", &key, "0.1"]);
+            let x = e.refusal(&["task", "confirm", "P-1"]);
+            assert_eq!(x["reason"], reason, "{x}");
+            let err = x["error"].as_str().unwrap();
+            assert!(err.contains(&format!("over {key} of 0.1")), "{x}");
+            if !block {
+                assert!(!err.contains("networks."), "{x}");
+            }
+        }
+    }
 }
 
 fn each_network_has_its_own_budget_and_keeps_its_tasks() {
