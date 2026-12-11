@@ -327,8 +327,38 @@ mod mock {
                     "Task not found: {id} (or this is a private task you don't have access to)"
                 )),
             },
+            ["task", "download", id, ..] => {
+                let Some(t) = load(dir, id) else {
+                    return fail(&format!("Task not found: {id}"));
+                };
+                let (Some(sub), Some(art)) = (flag(args, "--submission"), flag(args, "--artifact"))
+                else {
+                    return fail("--submission and --artifact are required");
+                };
+                let found = t["submissions"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|s| s["id"] == sub)
+                    .flat_map(|s| s["artifacts"].as_array().cloned().unwrap_or_default())
+                    .find(|a| a["id"] == art);
+                match found {
+                    Some(a) => ok(json!({"content": a["mock_content"]}), None),
+                    None => fail("Artifact not found"),
+                }
+            }
             ["task", "submissions", id] => match load(dir, id) {
-                Some(t) => ok(t["submissions"].clone(), None),
+                Some(t) => {
+                    let mut subs = t["submissions"].clone();
+                    for s in subs.as_array_mut().into_iter().flatten() {
+                        for a in s["artifacts"].as_array_mut().into_iter().flatten() {
+                            if let Some(o) = a.as_object_mut() {
+                                o.remove("mock_content");
+                            }
+                        }
+                    }
+                    ok(subs, None)
+                }
                 None => fail(&format!("Task not found: {id}")),
             },
             ["task", "accept", id, ..] => accept(dir, id, args, key.as_deref()),
@@ -3693,8 +3723,14 @@ fn panel_delivers(e: &Env, run: &str, votes: &[(&str, Value)]) -> String {
         .map(|(i, (who, payout))| {
             json!({"id": format!("rv-{i}"), "workerAddress": who, "workerAgentId": "9",
                    "submittedAt": format!("2026-12-11T0{i}:00:00.000Z"), "rejectedAt": null,
-                   "artifacts": [{"kind": "file", "details": {"name": "payout-recommendation.json",
-                       "content": json!({"payout": payout, "ranking": [], "rationale": "read at head"}).to_string()}}]})
+                   "artifacts": [{"id": format!("art-{i}"), "submissionId": format!("rv-{i}"),
+                       "workerAddress": who, "role": "attachment", "kind": "file",
+                       "fileName": "payout-recommendation.json", "mimeType": "application/json",
+                       "storageUri": format!("s3://mock/rv-{i}"),
+                       "mock_content": match payout {
+                           Value::String(raw) => raw.clone(),
+                           p => json!({"payout": p, "ranking": [], "rationale": "read at head"}).to_string(),
+                       }}]})
         })
         .collect();
     mock::save(
@@ -4065,12 +4101,23 @@ fn no_quorum_means_confirm_sends_nothing() {
         &run,
         &[
             (PANEL[0], whole(&sub)),
-            (PANEL[1], json!([])),
+            (PANEL[1], json!("not a recommendation")),
             (PANEL[2], json!([{"submissionId": sub, "share": 5000}])),
         ],
     );
     let c = e.ok("central", &["task", "collect", "P-N"]);
     assert!(c["panel"]["agreement"].is_null(), "{c}");
+    let unread = &c["panel"]["members"][1];
+    assert_eq!(unread["verdict"], "none", "{c}");
+    assert!(
+        unread["no_vote"].as_str().unwrap().contains("isn't JSON"),
+        "why it casts no vote is recorded: {c}"
+    );
+    assert_eq!(
+        market_calls(&e, &["task", "download"]).len(),
+        3,
+        "each member's file is downloaded"
+    );
     assert_eq!(c["panel"]["proposal"]["status"], "unavailable", "{c}");
     let x = e.refusal(&["task", "confirm", "P-N"]);
     assert_eq!(

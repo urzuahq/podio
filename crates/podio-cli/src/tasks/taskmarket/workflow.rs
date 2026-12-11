@@ -455,21 +455,15 @@ fn live(subs: &[Value]) -> Option<&Value> {
         .max_by(|a, b| a["submittedAt"].as_str().cmp(&b["submittedAt"].as_str()))
 }
 
-/// A member's `payout-recommendation.json`, as its `payout` pairs of submission and share in
-/// order; None when it delivered none that reads.
-fn recommendation(sub: &Value) -> Option<Vec<(String, u64)>> {
-    let doc = sub["artifacts"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|a| a["details"]["name"] == RECOMMENDATION)
-        .find_map(|a| match &a["details"]["content"] {
-            Value::String(s) => serde_json::from_str::<Value>(s).ok(),
-            v if v.is_object() => Some(v.clone()),
-            _ => None,
-        })?;
+type Pairs = Vec<(String, u64)>;
+
+/// A recommendation file's text as its `payout` pairs of submission and share, in order.
+fn payout_pairs(content: &str) -> Result<Pairs, String> {
+    let doc: Value =
+        serde_json::from_str(content).map_err(|e| format!("{RECOMMENDATION} isn't JSON: {e}"))?;
     let mut pairs = doc["payout"]
-        .as_array()?
+        .as_array()
+        .ok_or(format!("{RECOMMENDATION} has no payout list"))?
         .iter()
         .map(|p| {
             Some((
@@ -477,9 +471,53 @@ fn recommendation(sub: &Value) -> Option<Vec<(String, u64)>> {
                 p["share"].as_u64()?,
             ))
         })
-        .collect::<Option<Vec<_>>>()?;
+        .collect::<Option<Vec<_>>>()
+        .ok_or(format!(
+            "{RECOMMENDATION} has a payout entry without a submissionId and a whole share"
+        ))?;
     pairs.sort();
-    Some(pairs)
+    Ok(pairs)
+}
+
+/// A member's `payout-recommendation.json`, downloaded from its review submission (a read), as
+/// its payout pairs; Err says why it casts no vote.
+fn recommendation(
+    tm: &TaskMarket,
+    review_task: &str,
+    sub: &Value,
+    limit: Duration,
+) -> Result<Pairs, String> {
+    let artifact = sub["artifacts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|a| a["fileName"] == RECOMMENDATION && a["kind"] == "file")
+        .ok_or(format!("its submission carries no {RECOMMENDATION}"))?;
+    fn safe(v: &Value) -> Option<&str> {
+        v.as_str().filter(|s| !s.is_empty() && !s.starts_with('-'))
+    }
+    let (Some(sub_id), Some(artifact_id)) = (safe(&sub["id"]), safe(&artifact["id"])) else {
+        return Err(format!("its {RECOMMENDATION} has no usable ids"));
+    };
+    let got = cli(
+        tm,
+        &[
+            "task",
+            "download",
+            review_task,
+            "--submission",
+            sub_id,
+            "--artifact",
+            artifact_id,
+        ],
+        None,
+        limit,
+    )
+    .map_err(|r| format!("downloading {RECOMMENDATION} failed: {}", r.message))?;
+    let content = got["content"]
+        .as_str()
+        .ok_or(format!("the download of {RECOMMENDATION} has no content"))?;
+    payout_pairs(content)
 }
 
 /// A recommendation as a review: no winner is a reject, one with the whole reward an approve of
@@ -535,14 +573,21 @@ fn panel_review(
         let entered = work_subs
             .iter()
             .any(|s| mine(&w, s) && s["rejectedAt"].is_null());
-        let pairs = latest.and_then(recommendation);
+        let read = match (latest, r.review.as_deref()) {
+            (Some(s), Some(task)) => recommendation(tm, task, s, limit),
+            _ => Err("it delivered no review".to_string()),
+        };
+        let (pairs, no_vote) = match read {
+            Ok(p) => (Some(p), None),
+            Err(why) => (None, Some(why)),
+        };
         let (verdict, submission) = pairs.as_deref().map_or(("none", Value::Null), verdict_of);
         if let (Some(pairs), false) = (&pairs, entered) {
             votes.push(((*wallet).to_string(), pairs.clone()));
         }
         members.push(json!({
             "reviewer": wallet, "review_submission": latest.map(|s| s["id"].clone()),
-            "verdict": verdict, "submission": submission,
+            "verdict": verdict, "submission": submission, "no_vote": no_vote,
             "winners": pairs.as_deref().map(winners), "entered": entered,
             "trust": trust_of(tm, wallet, limit)?,
         }));
@@ -950,18 +995,14 @@ mod tests {
 
     #[test]
     fn a_recommendation_reads_its_payout_in_order() {
-        let sub = |content: Value| json!({"artifacts": [{"kind": "file", "details": {"name": RECOMMENDATION, "content": content}}]});
         let doc = json!({"payout": [{"submissionId": "s2", "share": 4000},
                                     {"submissionId": "s1", "share": 6000}], "ranking": ["s1"]});
         let pairs = vec![("s1".to_string(), 6000), ("s2".to_string(), 4000)];
-        assert_eq!(recommendation(&sub(doc.clone())), Some(pairs.clone()));
-        assert_eq!(recommendation(&sub(json!(doc.to_string()))), Some(pairs));
-        assert_eq!(recommendation(&sub(json!({"payout": []}))), Some(vec![]));
-        assert_eq!(
-            recommendation(&sub(json!({"payout": [{"share": 1}]}))),
-            None
-        );
-        assert_eq!(recommendation(&json!({"artifacts": []})), None);
+        assert_eq!(payout_pairs(&doc.to_string()), Ok(pairs));
+        assert_eq!(payout_pairs(r#"{"payout": []}"#), Ok(vec![]));
+        assert!(payout_pairs(r#"{"payout": [{"share": 1}]}"#).is_err());
+        assert!(payout_pairs("not json").unwrap_err().contains("isn't JSON"));
+        assert!(payout_pairs("{}").unwrap_err().contains("no payout"));
         assert_eq!(
             verdict_of(&[("s1".into(), FULL_SHARE)]),
             ("approve", json!("s1"))
