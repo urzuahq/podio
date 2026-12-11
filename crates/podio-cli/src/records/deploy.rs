@@ -21,7 +21,7 @@ pub(crate) enum Verb {
         rollback: Option<String>,
         #[arg(long)]
         verify: Option<String>,
-        /// Who ships it: 'domain' for an ordinary release under release=domain, else the deploy thread.
+        /// Who ships it: the deploy thread.
         #[arg(long)]
         hand: Option<String>,
     },

@@ -918,7 +918,6 @@ pub(crate) fn build_status(
     let policy = json!({
         "merge": meta(st, "merge").cloned().unwrap_or_else(|| json!("class")),
         "deploy": meta(st, "deploy").cloned().unwrap_or_else(|| json!("ask")),
-        "release": meta(st, "release").cloned().unwrap_or_else(|| json!("deploy")),
         "guard": meta(st, "guard").cloned().unwrap_or_else(|| json!([])),
         "page_wake": meta(st, "page_wake").cloned().unwrap_or_else(|| json!("follow")),
     });

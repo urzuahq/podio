@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use podio_state::{Actor, Store};
 use serde_json::{json, Value};
 
 const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -83,6 +84,16 @@ impl Env {
             String::from_utf8_lossy(&o.stderr)
         );
         serde_json::from_slice(&o.stdout).unwrap()
+    }
+
+    fn meta(&self, key: &str, value: Value) {
+        let mut store = Store::open(self.dir.join("state/t/state.db"), "t").unwrap();
+        store
+            .edit(&Actor::Central, |st| {
+                st.meta.insert(key.into(), value);
+                Ok(())
+            })
+            .unwrap();
     }
 
     fn calls(&self) -> String {
@@ -318,19 +329,53 @@ fn config_tightens_from_chat_and_proposes_a_loosening_on_the_page() {
     assert!(out.get("merge").is_none(), "{out}");
     assert!(e
         .fails("central", &["config", "release=domain"])
-        .contains("set who may answer there first"));
+        .contains("unknown key release"));
+    assert!(e
+        .fails("central", &["config", "set", "release", "domain"])
+        .contains("unknown key release"));
     let out = e.ok("central", &["config", "answerers=a@x", "deploy=auto"]);
     assert_eq!(out["deploy"], "ask");
     assert_eq!(out["awaiting_page"][0]["deploy"], "auto");
     let d = &e.ok("central", &["decision", "list"])[0];
     assert_eq!(d["title"], "Relax the deploy policy to auto");
     assert_eq!(d["replies"], serde_json::json!(["apply", "keep ask"]));
-    let set = e.ok("central", &["config", "set", "release", "domain"]);
-    assert_eq!(set["value"], "deploy");
-    assert_eq!(set["awaiting_page"]["release"], "domain");
     assert!(e
         .fails("central", &["config", "deploy=sometimes"])
         .contains("deploy: expected one of ask, auto"));
+}
+
+#[test]
+fn a_stored_release_key_is_ignored_and_central_can_unset_it() {
+    let e = Env::new();
+    e.ok("central", &["config"]);
+    e.meta("release", json!("domain"));
+    e.meta(
+        "policy_via",
+        json!({"release": {"via": "page", "when": "2026-11-28T23:58:22+00:00"}, "deploy": {"via": "page", "when": "2026-11-28T23:58:22+00:00"}}),
+    );
+    let policy = e.ok("central", &["policy"]);
+    assert!(policy.get("release").is_none(), "{policy}");
+    assert_eq!(policy["unconfirmed"], json!([]));
+    assert!(e.ok("central", &["config"]).get("release").is_none());
+    e.ok("central", &["config", "title=Still writes"]);
+    assert!(e
+        .fails("central", &["config", "unset", "deploy"])
+        .contains("unset removes only retired keys"));
+    assert!(!e
+        .run("domain/web", &["config", "unset", "release"])
+        .status
+        .success());
+    assert_eq!(
+        e.ok("central", &["config", "unset", "release"])["removed"],
+        true
+    );
+    let via = e.ok("central", &["policy"])["via"].clone();
+    assert!(via.get("release").is_none(), "{via}");
+    assert!(via.get("deploy").is_some(), "{via}");
+    assert_eq!(
+        e.ok("central", &["config", "unset", "release"])["removed"],
+        false
+    );
 }
 
 #[test]

@@ -4,16 +4,12 @@ use serde_json::{json, Value};
 use super::common::{is_set, text};
 use super::derive::observe_report;
 
-const POLICIES: [&str; 4] = ["merge", "deploy", "release", "guard"];
+const POLICIES: [&str; 3] = ["merge", "deploy", "guard"];
 
 /// Policy keys relaxed beyond the default without a confirmation from the page.
 fn unconfirmed(st: &State) -> Vec<&'static str> {
-    let loosened = |k: &str, v: &Value| {
-        matches!(
-            (k, v.as_str()),
-            ("merge" | "deploy", Some("auto")) | ("release", Some("domain"))
-        )
-    };
+    let loosened =
+        |k: &str, v: &Value| matches!((k, v.as_str()), ("merge" | "deploy", Some("auto")));
     POLICIES
         .into_iter()
         .filter(|k| {

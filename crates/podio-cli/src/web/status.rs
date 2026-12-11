@@ -205,7 +205,7 @@ fn sub(t: &str) -> String {
     }
 }
 
-/// Merge, deploy, release, guard and page-wake settings, on one line.
+/// Merge, deploy, guard and page-wake settings, on one line.
 pub(super) fn policy(status: &Value) -> String {
     let Some(p) = status.get("policy").filter(|p| p.is_object()) else {
         return String::new();
@@ -230,7 +230,6 @@ pub(super) fn policy(status: &Value) -> String {
     let parts = [
         ("Merge", text(p, "merge")),
         ("Deploy", text(p, "deploy")),
-        ("Release", text(p, "release")),
         ("Guarded", guard),
         ("Page clicks wake", wake.to_string()),
     ];
