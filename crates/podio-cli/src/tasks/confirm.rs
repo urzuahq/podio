@@ -853,6 +853,20 @@ pub(super) fn confirm(id: &str, ctx: &Ctx) -> Result<(), Failure> {
 fn accept_review(run: &Run<'_>, row: &Value, fresh: &Value) -> Result<(), Failure> {
     let d = &fresh["market"]["review_delivered"];
     let (sub, worker) = (text(d, "submission"), text(d, "worker"));
+    let entrant = fresh["submissions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|s| same_address(text(s, "worker"), worker));
+    if entrant {
+        return Err(run.refused(
+            "confirm",
+            &Refusal::new(
+                REVIEWER_BELOW_FLOOR,
+                format!("reviewer {worker} also entered the work it reviewed"),
+            ),
+        ));
+    }
     if let Err(r) = admitted(
         &run.strategy,
         text(row, "class"),

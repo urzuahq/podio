@@ -139,6 +139,10 @@ fn main() {
             a_reviewer_below_the_floor_is_never_accepted,
         ),
         (
+            "a_reviewer_who_entered_the_work_is_never_accepted",
+            a_reviewer_who_entered_the_work_is_never_accepted,
+        ),
+        (
             "a_moved_head_blocks_the_merge_card_and_the_payout",
             a_moved_head_blocks_the_merge_card_and_the_payout,
         ),
@@ -3211,6 +3215,33 @@ fn a_reviewer_below_the_floor_is_never_accepted() {
     let events = e.refused_events();
     assert_eq!(events.len(), 1, "{events:?}");
     assert_eq!(events[0]["reason"], "reviewer_below_floor", "{events:?}");
+}
+
+fn a_reviewer_who_entered_the_work_is_never_accepted() {
+    let e = Env::new("workflow-self");
+    use_project(&e);
+    reviewer_record(&e.market(), WORKER, 10, Some(4.5));
+    let d = line(&dispatch_wf(&e, "W-S", &json!({})));
+    let run = d["handle"].as_str().unwrap().to_string();
+    let work = run_of(&e, &run)["work"].as_str().unwrap().to_string();
+    let sub = worker_submits(&e.market(), &work, "example/app", 7, WORKER);
+    review_delivers(
+        &e,
+        &run,
+        WORKER,
+        &json!([{"submissionId": sub, "worker": WORKER, "share": 10000}]),
+    );
+    let r = e.refusal(&["task", "confirm", "W-S"]);
+    assert_eq!(r["sent"], false, "{r}");
+    assert!(
+        r["error"]
+            .as_str()
+            .unwrap()
+            .contains("also entered the work"),
+        "{r}"
+    );
+    assert!(market_calls(&e, &["task", "accept"]).is_empty());
+    assert!(market_calls(&e, &["payout", "confirm"]).is_empty());
 }
 
 fn a_moved_head_blocks_the_merge_card_and_the_payout() {

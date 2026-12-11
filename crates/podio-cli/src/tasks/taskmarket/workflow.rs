@@ -131,6 +131,14 @@ pub(super) fn dispatch(tm: &TaskMarket, request: &Value, limit: Duration) -> Rep
                 "a project strategy needs strategies.<name>.review_reward, what its review step pays",
             )
         })?;
+    if let Some(cap) = &tm.runner_cap {
+        if review_units > base_units(cap).unwrap_or(0) {
+            return Err(Refusal::new(format!(
+                "review reward {} is over the strategy's runner cap of {cap}",
+                tm.review_reward.as_deref().unwrap_or_default()
+            )));
+        }
+    }
     let policy = &request["review"];
     let reviewer = reviewer(policy)?;
     let brief = review_brief(&post);
@@ -146,7 +154,12 @@ pub(super) fn dispatch(tm: &TaskMarket, request: &Value, limit: Duration) -> Rep
         std::process::id(),
         key.unwrap_or("unkeyed")
     ));
-    std::fs::write(&path, doc.to_string())
+    // create_new: never write through a file or link someone else left at that path.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, doc.to_string().as_bytes()))
         .map_err(|e| Refusal::new(format!("can't write the workflow document: {e}")))?;
     let file = path.to_string_lossy().into_owned();
     let posted = (|| {
