@@ -153,10 +153,14 @@ Each refusal is logged as a `message.refused` event with the same fields.
 - **`podio undelivered`** gains `from`. A domain may `podio resend` its own undelivered direct messages.
 - **Provenance.** When the PR domain acts on a message (sets or clears a hold, reorders, merges, tags), it passes `--message <id>`, and the event records that id. An audit can go from any of those actions to the message that prompted it.
 
-**Council split: stale direct asks.**
+**Stale direct asks: decided, both, by scope config.** The council split on relying on `pull` or copying a stale ask to central; the person decided to support both:
 
-- *Rely on `pull`.* Its stale-owed list (`owed_all` in `messages/ledger.rs`) already reports a direct ask that goes unanswered, so no copy is needed.
-- *Copy it once.* A direct message owed longer than `messages.direct.stale_after` (default `4h`) is copied once to central's inbox as `kind: fyi`. This option must say who writes `escalated_at`: under the fixed inbox rule (§11) a domain's write can't add that item, so it would be an engine path, `kit/messages`, run from `pull` or the deliver loop.
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `messages.direct.stale` | `pull`, `inbox` | `pull` | `pull`: a direct message owed longer than the window is listed in `podio pull`'s stale-owed list (`owed_all` in `messages/ledger.rs`), and nothing is copied. `inbox`: it is also copied once to central's inbox as `kind: fyi`. |
+| `messages.direct.stale_after` | duration | `4h` | How long a direct message may stay owed before it counts as stale, for either mode. |
+
+With `inbox`, the copy is written by an engine path, `kit/messages`, run from `pull` or the deliver loop, because under the fixed inbox rule (§11) a domain can't add an item attributed to anyone else. It records `escalated_at` on the original message so the copy is made once.
 
 ### 9. Loops and spam
 
@@ -232,7 +236,7 @@ A three-member council reviewed the first draft, one member per lens: **security
 - The shadow phase stays and also measures routes around refusals and central's relays (2/3).
 - Actions the PR domain takes on a message record its id.
 
-Two points split the council. The person decided the first: a general allowlist (§2). The second, copying stale direct asks to central (§8), is still open.
+Two points split the council, and the person decided both: a general allowlist (§2), and stale direct asks handled by scope config, listed in `pull` or also copied to central's inbox (§8).
 
 ## Alternatives
 
@@ -281,3 +285,4 @@ Two points split the council. The person decided the first: a general allowlist 
 > | 2026-12-11 | Initial draft. | **structural** |
 > | 2026-12-11 | Council review: holds and order on `pr`, off by default, `--reply-to`, guards in the store, receiver wake caps, digest only, two splits recorded. | **structural** |
 > | 2026-12-11 | The person decided the allowlist split: a general `messages.direct.allow`, any pair openable by config. | **structural** |
+> | 2026-12-11 | The person decided the stale-asks split: both, by `messages.direct.stale` (`pull` or `inbox`) with a configurable `stale_after`. | **structural** |
