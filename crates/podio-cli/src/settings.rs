@@ -765,6 +765,20 @@ pub(crate) static KEYS: &[Key] = &[
         "deprecated: read as networks.<network>.review_reward for the strategy's network",
     ),
     key(
+        "strategies.<name>.review_loop.max_rounds",
+        Kind::Integer { min: 0, max: 3 },
+        "0",
+        Where::Scope,
+        "the most review rounds a project run's review loop takes, each fix a revision of the same work task; 0 runs one review with no loop",
+    ),
+    key(
+        "strategies.<name>.review_loop.reject_fee_bps",
+        Kind::Integer { min: 0, max: 5000 },
+        "2000",
+        Where::Scope,
+        "the share of the reward, in basis points, a delivery the loop rejects pays its worker",
+    ),
+    key(
         "strategies.<name>.spend.budget",
         Kind::Amount,
         "null",

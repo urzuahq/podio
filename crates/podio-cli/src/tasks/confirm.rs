@@ -422,12 +422,45 @@ fn committed(row: &Value) -> bool {
 /// The runner cap and the strategy's budget (RFC-4 section 3), on the task's own network: a
 /// Task Market strategy's limits and spent total are each network's.
 fn within_spend(st: &State, id: &str, s: &Strategy, p: &Pinned) -> Result<(), Refusal> {
+    spend_fits(st, id, s, &p.amount, &p.currency, None)
+}
+
+/// The budget check for a review loop about to be dispatched, priced as its row will be: the
+/// reward and every round's review, on top of what the strategy has already committed.
+pub(super) fn loop_fits(
+    st: &State,
+    id: &str,
+    s: &Strategy,
+    row: &Value,
+) -> Result<(), (&'static str, String, Value)> {
+    spend_fits(
+        st,
+        id,
+        s,
+        text(&row["reward"], "amount"),
+        text(&row["reward"], "currency"),
+        Some(row),
+    )
+    .map_err(|r| (r.reason, r.message, r.detail))
+}
+
+/// The runner cap and the budget for `amount`, with the review rewards of `planned`, or else of
+/// the task's stored row.
+fn spend_fits(
+    st: &State,
+    id: &str,
+    s: &Strategy,
+    amount: &str,
+    currency: &str,
+    planned: Option<&Value>,
+) -> Result<(), Refusal> {
+    let p = (amount, currency);
     let strategy = s.name.as_str();
     let network = match &s.provider {
         Some(super::strategy::Provider::TaskMarket(tm)) => Some(tm.network.as_str()),
         _ => None,
     };
-    let reward = units(&p.amount).unwrap_or(u128::MAX);
+    let reward = units(p.0).unwrap_or(u128::MAX);
     let amount_setting = |field: &str| -> Result<Option<u128>, Refusal> {
         let v = super::strategy::per_network(&st.meta, strategy, network, field)
             .map_err(|e| Refusal::new(OVER_CAP, format!("strategies.{strategy}.{field}: {e}")))?;
@@ -447,8 +480,8 @@ fn within_spend(st: &State, id: &str, s: &Strategy, p: &Pinned) -> Result<(), Re
                 OVER_CAP,
                 format!(
                     "reward {} {} is over strategies.{strategy}.spend.runner_cap of {}",
-                    p.amount,
-                    p.currency,
+                    p.0,
+                    p.1,
                     shown(cap)
                 ),
             ));
@@ -464,10 +497,16 @@ fn within_spend(st: &State, id: &str, s: &Strategy, p: &Pinned) -> Result<(), Re
         if row["project"].is_null() {
             return 0;
         }
-        match row.get("review_reward") {
+        let one = match row.get("review_reward") {
             Some(Value::String(r)) => units(r).unwrap_or(u128::MAX),
             _ => setting_now,
-        }
+        };
+        // A review loop is priced at its worst case: every round's review is paid.
+        let rounds = row["review_loop"]["max_rounds"]
+            .as_u64()
+            .unwrap_or(1)
+            .max(1);
+        one.saturating_mul(u128::from(rounds))
     };
     let cost = |row: &Value| {
         units(text(&row["reward"], "amount"))
@@ -479,7 +518,7 @@ fn within_spend(st: &State, id: &str, s: &Strategy, p: &Pinned) -> Result<(), Re
         if text(row, "id") == id || text(row, "executor") != strategy || !committed(row) {
             continue;
         }
-        if text(&row["reward"], "currency") != p.currency {
+        if text(&row["reward"], "currency") != p.1 {
             continue;
         }
         if network.is_some() && super::strategy::pinned_network(row, &st.meta).as_deref() != network
@@ -488,7 +527,10 @@ fn within_spend(st: &State, id: &str, s: &Strategy, p: &Pinned) -> Result<(), Re
         }
         spent = spent.saturating_add(cost(row));
     }
-    let this = st.get(Collection::Tasks, id).map_or(0, review_of);
+    let this = match planned {
+        Some(row) => review_of(row),
+        None => st.get(Collection::Tasks, id).map_or(0, review_of),
+    };
     let after = spent.saturating_add(reward).saturating_add(this);
     if after > budget {
         let with_review = if this > 0 {
@@ -501,13 +543,13 @@ fn within_spend(st: &State, id: &str, s: &Strategy, p: &Pinned) -> Result<(), Re
             format!(
                 "{} {} already spent under {strategy}{}, plus this reward of {}{with_review}, is over strategies.{strategy}.spend.budget of {}",
                 shown(spent),
-                p.currency,
+                p.1,
                 network.map(|n| format!(" on {n}")).unwrap_or_default(),
-                p.amount,
+                p.0,
                 shown(budget)
             ),
         )
-        .with(json!({"spent": shown(spent), "reward": p.amount, "review_reward": shown(this),
+        .with(json!({"spent": shown(spent), "reward": p.0, "review_reward": shown(this),
                      "budget": shown(budget)})));
     }
     Ok(())
@@ -921,7 +963,7 @@ pub(super) fn confirm(id: &str, ctx: &Ctx) -> Result<(), Failure> {
             if let Err(r) = quorum_reached(&fresh) {
                 return Err(run.refused("confirm", &r));
             }
-        } else if fresh["market"]["review_delivered"].is_object() {
+        } else if fresh["market"]["review_delivered"].is_object() && row["review_loop"].is_null() {
             return accept_review(&run, &row, &fresh);
         }
     }

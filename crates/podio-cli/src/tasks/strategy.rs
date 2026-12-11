@@ -33,6 +33,10 @@ pub(crate) struct TaskMarket {
     pub evaluator: Option<String>,
     pub project: Option<u64>,
     pub review_reward: Option<String>,
+    /// The most review rounds of a project run's review loop; 0 runs one review, with no loop.
+    pub max_rounds: u64,
+    /// The share of the reward, in basis points, a rejected delivery pays its worker in a loop.
+    pub reject_fee_bps: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -240,6 +244,12 @@ pub(crate) fn resolve(
                     evaluator: text(net("evaluator")?),
                     project: net("project")?.as_u64(),
                     review_reward: text(net("review_reward")?),
+                    max_rounds: value(meta, name, "review_loop.max_rounds")?
+                        .as_u64()
+                        .unwrap_or(0),
+                    reject_fee_bps: value(meta, name, "review_loop.reject_fee_bps")?
+                        .as_u64()
+                        .unwrap_or(2000),
                     network,
                 })
             };
@@ -289,6 +299,8 @@ mod tests {
                 evaluator: None,
                 project: None,
                 review_reward: None,
+                max_rounds: 0,
+                reject_fee_bps: 2000,
             }))
         );
         assert_eq!(s.timeout, Duration::from_secs(300));
@@ -322,6 +334,8 @@ mod tests {
                 evaluator: Some("0x701fd04fF67044b25941C4a2af62AbC33F118e73".into()),
                 project: Some(42),
                 review_reward: Some("0.2".into()),
+                max_rounds: 0,
+                reject_fee_bps: 2000,
             }))
         );
         assert_eq!(
@@ -379,6 +393,8 @@ mod tests {
                 evaluator: None,
                 project: Some(80),
                 review_reward: Some("1".into()),
+                max_rounds: 0,
+                reject_fee_bps: 2000,
             }
         );
         assert_eq!(

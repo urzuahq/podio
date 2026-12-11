@@ -15,8 +15,8 @@ use super::super::adapter::{Refusal, Reply, PAYOUT_MISMATCH};
 use super::super::review::{Floor, ReviewerTrust, REVIEWER_BELOW_FLOOR};
 use super::super::strategy::TaskMarket;
 use super::{
-    base_units, cli, entries, lower, market, payout, posting, state_of, task_and_entries, token,
-    trust_of, Posting, DESCRIPTION_MAX,
+    base_units, cli, decimal, entries, lower, market, payout, posting, state_of, task_and_entries,
+    token, trust_of, Posting, DESCRIPTION_MAX,
 };
 
 const WORK: &str = "work";
@@ -180,45 +180,130 @@ fn eligible(policy: &Value) -> Result<Value, Refusal> {
     Ok(json!({"kind": "eligible", "requireTrackRecord": required}))
 }
 
-fn review_brief(post: &Posting) -> String {
+fn review_brief(post: &Posting, rounds: Option<&Loop>) -> String {
+    let ask = match rounds {
+        None => format!(
+            "deliver `{RECOMMENDATION}` in your submission: `payout` names exactly one entry, the \
+             one whose pull request meets every acceptance criterion and passes every check, as \
+             `{{\"submissionId\": \"<id>\", \"share\": {FULL_SHARE}}}`, with every entry in \
+             `ranking`; or `payout` is empty, with a `rationale`, when none does."
+        ),
+        Some(l) => format!(
+            "deliver `{RECOMMENDATION}` in your submission. When the pull request meets every \
+             acceptance criterion and passes every check, `payout` names it as \
+             `{{\"submissionId\": \"<id>\", \"share\": {FULL_SHARE}}}` with `\"verdict\": \
+             \"accept\"`. When it falls short in ways the worker can fix, `payout` is empty, with a \
+             `rationale`, `\"verdict\": \"revise\"` and `findings`, each `{{\"id\", \"level\": \
+             \"must\" or \"should\", \"text\"}}` with at least one `must`: the worker is sent them \
+             and delivers again, for at most {} review rounds in all. Name the ids of earlier \
+             findings the delivery fixed in `resolved`. When it can't be fixed, `payout` is empty, \
+             with a `rationale` and `\"verdict\": \"reject\"`, and the task is refunded.",
+            l.rounds
+        ),
+    };
     format!(
         "Review the entries to the `{WORK}` step of this workflow run against the task below. \
-         Read each entry's pull request at the head commit it submitted, and deliver \
-         `{RECOMMENDATION}` in your submission: `payout` names exactly one entry, the one whose \
-         pull request meets every acceptance criterion and passes every check, as \
-         `{{\"submissionId\": \"<id>\", \"share\": {FULL_SHARE}}}`, with every entry in \
-         `ranking`; or `payout` is empty, with a `rationale`, when none does.\n\n---\n\n{}",
+         Read each entry's pull request at the head commit it submitted, and {ask}\n\n---\n\n{}",
         post.text
     )
 }
 
+/// The longest review window, and the longest a loop may run, on Task Market: 30 days.
+const WINDOW_MAX_HOURS: u64 = 720;
+/// The `standard` terms' review window, the least a round's window is.
+const WINDOW_STANDARD_HOURS: u64 = 72;
+/// Room past the review's own hours for the runner's sweep and the owner's confirm.
+const WINDOW_MARGIN_HOURS: u64 = 36;
+
+/// A project run's review loop: up to `rounds` reviews of one work task, each failing round a
+/// revision of it, each round's delivery held for `window` hours.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Loop {
+    rounds: u64,
+    fee_bps: u64,
+    window: u64,
+}
+
+/// The strategy's loop for a run whose work and review each take `hours`, or None when it runs
+/// one review. Refused when a round's window or the whole loop would pass the market's 30 days.
+fn review_loop(tm: &TaskMarket, hours: u64) -> Result<Option<Loop>, Refusal> {
+    if tm.max_rounds == 0 {
+        return Ok(None);
+    }
+    let window = (hours + WINDOW_MARGIN_HOURS).max(WINDOW_STANDARD_HOURS);
+    if window > WINDOW_MAX_HOURS {
+        return Err(Refusal::new(format!(
+            "each review round holds the delivery for {window} hours (the review's {hours} and \
+             {WINDOW_MARGIN_HOURS} more), over Task Market's {WINDOW_MAX_HOURS}-hour maximum; \
+             shorten the task's deadline or strategies.<name>.duration; nothing was posted"
+        )));
+    }
+    let span = hours + tm.max_rounds * window;
+    if span > WINDOW_MAX_HOURS {
+        return Err(Refusal::new(format!(
+            "{} review rounds of {window} hours after {hours} hours of work could run {span} \
+             hours, past Task Market's {WINDOW_MAX_HOURS}-hour maximum; lower \
+             strategies.<name>.review_loop.max_rounds or the task's hours; nothing was posted",
+            tm.max_rounds
+        )));
+    }
+    Ok(Some(Loop {
+        rounds: tm.max_rounds,
+        fee_bps: tm.reject_fee_bps,
+        window,
+    }))
+}
+
 /// The workflow document: the task, gated by its review. A panel's review is a bounty its
-/// members each enter, accepted by the market's runner once a quorum agrees.
-fn document(post: &Posting, review_units: u128, reviewer: Value, worker_floor: &Value) -> Value {
-    let (accept, mode) = if reviewer["kind"] == "panel" {
-        ("auto", "bounty")
-    } else {
-        ("owner", "claim")
+/// members each enter, accepted by the market's runner once a quorum agrees. In a loop the work
+/// is one worker's (`claim`), since only that can be sent back for revision, and the runner
+/// accepts each round's review and acts on its verdict.
+fn document(
+    post: &Posting,
+    review_units: u128,
+    reviewer: Value,
+    worker_floor: &Value,
+    rounds: Option<&Loop>,
+) -> Value {
+    let (accept, mode) = match (reviewer["kind"] == "panel", rounds) {
+        (true, _) => ("auto", "bounty"),
+        (false, Some(_)) => ("auto", "claim"),
+        (false, None) => ("owner", "claim"),
     };
+    let hours = post.hours.parse::<u64>().unwrap_or(1);
     let mut work = json!({
         "description": post.text, "reward": post.units.to_string(),
-        "duration": post.hours.parse::<u64>().unwrap_or(1), "mode": "bounty",
+        "duration": hours, "mode": if rounds.is_some() { "claim" } else { "bounty" },
         "payoutGate": {"gatedBy": REVIEW},
     });
     if worker_floor.is_object() {
         work["trackRecord"] = worker_floor.clone();
     }
+    let mut review = json!({
+        "id": REVIEW,
+        "task": {
+            "description": review_brief(post, rounds), "reward": review_units.to_string(),
+            "duration": hours, "mode": mode,
+        },
+        "reviewer": reviewer, "reviewAccept": accept, "payout": "confirm",
+    });
+    let steps = match rounds {
+        None => {
+            review["startWhen"] = json!("closed");
+            json!({"pattern": "sequence", "steps": [{"id": WORK, "task": work}, review]})
+        }
+        Some(l) => json!({
+            "pattern": "reviewLoop", "id": "loop", "maxRounds": l.rounds,
+            "verdicts": ["accept", "revise", "reject"], "onRevise": "revision",
+            "onReject": "refund", "onExhausted": "refund",
+            "rejectFeeBps": l.fee_bps, "reviewWindowHours": l.window,
+            "work": {"id": WORK, "task": work}, "review": review,
+        }),
+    };
     json!({
         "name": format!("podio {} attempt {}", post.task.id, post.task.attempt),
         "description": format!("podio task {} (attempt {}) on {}", post.task.id, post.task.attempt, post.task.repo),
-        "steps": {"pattern": "sequence", "steps": [
-            {"id": WORK, "task": work},
-            {"id": REVIEW, "task": {
-                "description": review_brief(post), "reward": review_units.to_string(),
-                "duration": post.hours.parse::<u64>().unwrap_or(1), "mode": mode,
-             },
-             "startWhen": "closed", "reviewer": reviewer, "reviewAccept": accept, "payout": "confirm"},
-        ]},
+        "steps": steps,
     })
 }
 
@@ -231,9 +316,51 @@ fn first_text<'a>(v: &'a Value, paths: &[&[&str]]) -> Option<&'a str> {
     })
 }
 
-/// Validates the document against the project, creates the workflow and starts one run, each
-/// write under its own key derived from the dispatch's.
-pub(super) fn dispatch(tm: &TaskMarket, request: &Value, limit: Duration) -> Reply {
+/// A dispatch checked and its document built, before anything is sent.
+struct Prepared {
+    project: String,
+    post: Posting,
+    review_units: u128,
+    rounds: Option<Loop>,
+    doc: Value,
+}
+
+impl Prepared {
+    /// The most the run can spend: the reward, and every round's review. A reject fee is paid
+    /// out of the escrowed reward, so it is inside this.
+    fn worst_case(&self) -> u128 {
+        let rounds = self.rounds.map_or(1, |l| u128::from(l.rounds));
+        self.post
+            .units
+            .saturating_add(self.review_units.saturating_mul(rounds))
+    }
+
+    /// What the dispatch records of its loop, or null.
+    fn loop_record(&self) -> Value {
+        self.rounds.map_or(Value::Null, |l| {
+            json!({
+                "max_rounds": l.rounds, "reject_fee_bps": l.fee_bps, "window_hours": l.window,
+                "worst_case": decimal(&self.worst_case().to_string()),
+            })
+        })
+    }
+
+    fn reject_fee(&self) -> Value {
+        self.rounds.map_or(Value::Null, |l| {
+            let fee = self.post.units * u128::from(l.fee_bps) / u128::from(FULL_SHARE);
+            json!(decimal(&fee.to_string()))
+        })
+    }
+}
+
+/// Every check a dispatch makes before it writes, and the document. `read` is false for a dry
+/// run, which reads nothing from the market and so leaves a panel's records unchecked.
+fn prepare(
+    tm: &TaskMarket,
+    request: &Value,
+    limit: Duration,
+    read: bool,
+) -> Result<Prepared, Refusal> {
     let project = tm.project.expect("a project strategy").to_string();
     let post = posting(tm, request)?;
     let review_units = tm
@@ -253,15 +380,100 @@ pub(super) fn dispatch(tm: &TaskMarket, request: &Value, limit: Duration) -> Rep
             )));
         }
     }
+    let hours = post.hours.parse::<u64>().unwrap_or(1);
+    let rounds = review_loop(tm, hours)?;
     let policy = &request["review"];
-    let reviewer = reviewer(tm, policy, limit)?;
-    let brief = review_brief(&post);
+    let reviewer = if read || policy["reviewer"] != "panel" {
+        reviewer(tm, policy, limit)?
+    } else {
+        let (wallets, quorum) = panel_shape(policy)?;
+        json!({"kind": "panel", "wallets": wallets, "quorum": quorum})
+    };
+    let brief = review_brief(&post, rounds.as_ref());
     if brief.chars().count() > DESCRIPTION_MAX {
         return Err(Refusal::new(format!(
             "the review step's brief is over Task Market's {DESCRIPTION_MAX} characters; shorten the task's brief"
         )));
     }
-    let doc = document(&post, review_units, reviewer, &policy["track_record"]);
+    let doc = document(
+        &post,
+        review_units,
+        reviewer,
+        &policy["track_record"],
+        rounds.as_ref(),
+    );
+    let prepared = Prepared {
+        project,
+        post,
+        review_units,
+        rounds,
+        doc,
+    };
+    if let (Some(cap), Some(l)) = (&tm.runner_cap, prepared.rounds) {
+        let worst = prepared.worst_case();
+        if worst > base_units(cap).unwrap_or(0) {
+            return Err(Refusal {
+                message: format!(
+                    "the reward and {} rounds of review come to {}, over the strategy's runner \
+                     cap of {cap}; nothing was posted",
+                    l.rounds,
+                    decimal(&worst.to_string()).unwrap_or_default()
+                ),
+                detail: json!({"reason": "over_cap", "review_loop": prepared.loop_record()}),
+            });
+        }
+    }
+    Ok(prepared)
+}
+
+/// What a dispatch would post, every local check made, with nothing read from or sent to the
+/// market.
+pub(super) fn dry_run(tm: &TaskMarket, request: &Value) -> Reply {
+    let p = prepare(tm, request, Duration::ZERO, false)?;
+    let file = "<the document>";
+    let command = |args: &[&str]| -> Value {
+        json!(tm
+            .cli
+            .iter()
+            .map(String::as_str)
+            .chain(["--network", tm.network.as_str()])
+            .chain(args.iter().copied())
+            .collect::<Vec<_>>())
+    };
+    let commands = [
+        command(&[
+            "workflow",
+            "validate",
+            "--project",
+            &p.project,
+            "--file",
+            file,
+        ]),
+        command(&["workflow", "create", &p.project, "--file", file]),
+        command(&["workflow", "run", "<the workflow id create answers>"]),
+    ];
+    let unchecked: Vec<&str> = if request["review"]["reviewer"] == "panel" {
+        vec!["each panel member's counted record against the class floor (a market read)"]
+    } else {
+        Vec::new()
+    };
+    Ok(json!({
+        "document": p.doc, "commands": commands,
+        "network": tm.network, "project": tm.project,
+        "reward": decimal(&p.post.units.to_string()),
+        "review_reward": decimal(&p.review_units.to_string()),
+        "worst_case": decimal(&p.worst_case().to_string()),
+        "review_loop": p.loop_record(), "reject_fee": p.reject_fee(),
+        "unchecked": unchecked,
+    }))
+}
+
+/// Validates the document against the project, creates the workflow and starts one run, each
+/// write under its own key derived from the dispatch's.
+pub(super) fn dispatch(tm: &TaskMarket, request: &Value, limit: Duration) -> Reply {
+    let p = prepare(tm, request, limit, true)?;
+    let project = &p.project;
+    let doc = &p.doc;
     let key = request["idempotency_key"].as_str();
     let path = std::env::temp_dir().join(format!(
         "podio-workflow-{}-{}.json",
@@ -283,7 +495,7 @@ pub(super) fn dispatch(tm: &TaskMarket, request: &Value, limit: Duration) -> Rep
                 "workflow",
                 "validate",
                 "--project",
-                &project,
+                project,
                 "--file",
                 &file,
             ],
@@ -292,7 +504,7 @@ pub(super) fn dispatch(tm: &TaskMarket, request: &Value, limit: Duration) -> Rep
         )?;
         let created = cli(
             tm,
-            &["workflow", "create", &project, "--file", &file],
+            &["workflow", "create", project, "--file", &file],
             key_for(key, "workflow create").as_deref(),
             limit,
         )?;
@@ -329,13 +541,16 @@ pub(super) fn dispatch(tm: &TaskMarket, request: &Value, limit: Duration) -> Rep
     })();
     let _ = std::fs::remove_file(&path);
     let (workflow, run) = posted?;
-    Ok(json!({
-        "handle": run,
-        "state": "open",
-        "market": {"network": tm.network, "project": tm.project, "workflow": workflow, "run": run,
-                   "reward": post.units.to_string(), "review_reward": review_units.to_string(),
-                   "hours": post.hours},
-    }))
+    let mut market = json!({
+        "network": tm.network, "project": tm.project, "workflow": workflow, "run": run,
+        "reward": p.post.units.to_string(), "review_reward": p.review_units.to_string(),
+        "hours": p.post.hours,
+    });
+    let record = p.loop_record();
+    if !record.is_null() {
+        market["review_loop"] = record;
+    }
+    Ok(json!({"handle": run, "state": "open", "market": market}))
 }
 
 /// The run as `workflow status` shows it, and the newest task of each step.
@@ -503,6 +718,16 @@ fn recommendation(
     sub: &Value,
     limit: Duration,
 ) -> Result<Pairs, String> {
+    payout_pairs(&download(tm, review_task, sub, limit)?)
+}
+
+/// The text of a review submission's `payout-recommendation.json` (a read).
+fn download(
+    tm: &TaskMarket,
+    review_task: &str,
+    sub: &Value,
+    limit: Duration,
+) -> Result<String, String> {
     let artifact = sub["artifacts"]
         .as_array()
         .into_iter()
@@ -530,10 +755,119 @@ fn recommendation(
         limit,
     )
     .map_err(|r| format!("downloading {RECOMMENDATION} failed: {}", r.message))?;
-    let content = got["content"]
+    got["content"]
         .as_str()
-        .ok_or(format!("the download of {RECOMMENDATION} has no content"))?;
-    payout_pairs(content)
+        .map(str::to_string)
+        .ok_or(format!("the download of {RECOMMENDATION} has no content"))
+}
+
+/// One round's recommendation as the loop reads it: its verdict (stated, or a full payout's
+/// accept and an empty one's reject), findings, resolved ids and rationale. The reviewer wrote
+/// every field.
+fn round_entry(tm: &TaskMarket, review_task: &str, sub: &Value, limit: Duration) -> Value {
+    let mut entry = json!({"reviewer": sub["workerAddress"], "review_submission": sub["id"]});
+    let read = download(tm, review_task, sub, limit).and_then(|text| {
+        serde_json::from_str::<Value>(&text)
+            .map_err(|e| format!("{RECOMMENDATION} isn't JSON: {e}"))
+    });
+    match read {
+        Ok(doc) => {
+            let paid = doc["payout"].as_array().is_some_and(|p| !p.is_empty());
+            entry["verdict"] = match doc["verdict"].as_str() {
+                Some(v) => json!(v),
+                None => json!(if paid { "accept" } else { "reject" }),
+            };
+            for k in ["findings", "resolved", "rationale"] {
+                entry[k] = doc.get(k).cloned().unwrap_or(Value::Null);
+            }
+        }
+        Err(why) => entry["unread"] = json!(why),
+    }
+    entry
+}
+
+/// A delivery's `revision_response` artifact, the worker's reply item by item to the findings it
+/// answers, or null.
+fn reply_of(sub: &Value) -> Value {
+    sub["artifacts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|a| a["kind"] == "revision_response")
+        .map_or(
+            Value::Null,
+            |a| json!({"submission": sub["id"], "items": a["details"]["items"]}),
+        )
+}
+
+/// Each review round of a loop, as `workflow status` lists its review steps, with what every
+/// live review submission of that round recommended and, as `worker_reply`, the worker's reply
+/// to its findings: the reply on the delivery after the round's, deliveries taken in order.
+fn loop_rounds(
+    tm: &TaskMarket,
+    r: &Run,
+    work_subs: &[Value],
+    limit: Duration,
+) -> Result<Vec<Value>, Refusal> {
+    let mut deliveries: Vec<&Value> = work_subs.iter().collect();
+    deliveries.sort_by(|a, b| a["submittedAt"].as_str().cmp(&b["submittedAt"].as_str()));
+    let mut rounds = Vec::new();
+    for step in r.view["steps"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|s| s["stepId"] == REVIEW)
+    {
+        let task = step["taskId"].as_str().filter(|t| !t.starts_with('-'));
+        let mut reviews = Vec::new();
+        if let Some(t) = task {
+            let (_, subs) = task_and_entries(tm, t, limit)?;
+            for sub in subs.iter().filter(|s| s["rejectedAt"].is_null()) {
+                reviews.push(round_entry(tm, t, sub, limit));
+            }
+        }
+        let next = step["round"]
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .and_then(|n| deliveries.get(n));
+        rounds.push(json!({
+            "round": step["round"], "review_task": task, "status": step["status"],
+            "step_verdict": step["verdict"], "auto_accept": step.get("autoAccept"),
+            "reviews": reviews, "worker_reply": next.map_or(Value::Null, |s| reply_of(s)),
+        }));
+    }
+    Ok(rounds)
+}
+
+/// The worker's reply, item by item, to the last revision's findings: the `revision_response`
+/// artifact of its latest live entry, or null.
+fn revision_response(subs: &[Value]) -> Value {
+    live(subs).map_or(Value::Null, reply_of)
+}
+
+/// What collect adds for a loop: every round, the work task's revision feedback and the
+/// worker's reply to it.
+fn loop_view(
+    tm: &TaskMarket,
+    r: &Run,
+    task: &Value,
+    subs: &[Value],
+    limit: Duration,
+) -> Result<Value, Refusal> {
+    Ok(json!({
+        "review_rounds": loop_rounds(tm, r, subs, limit)?,
+        "revision_feedback": task.get("revisionFeedback").cloned().unwrap_or(Value::Null),
+        "revision_response": revision_response(subs),
+    }))
+}
+
+fn with_loop(mut reply: Value, extra: Option<Value>) -> Value {
+    if let Some(Value::Object(o)) = extra {
+        for (k, v) in o {
+            reply[k] = v;
+        }
+    }
+    reply
 }
 
 /// A recommendation as a review: no winner is a reject, one with the whole reward an approve of
@@ -648,7 +982,14 @@ fn panel_review(
     }))
 }
 
-fn collect_panel(tm: &TaskMarket, run: &str, r: Run, policy: &Value, limit: Duration) -> Reply {
+fn collect_panel(
+    tm: &TaskMarket,
+    run: &str,
+    r: Run,
+    policy: &Value,
+    looping: bool,
+    limit: Duration,
+) -> Reply {
     let mut m = run_market(&r);
     let Some(work) = r.work.clone() else {
         return Ok(json!({
@@ -663,6 +1004,11 @@ fn collect_panel(tm: &TaskMarket, run: &str, r: Run, policy: &Value, limit: Dura
         None => Vec::new(),
     };
     let panel = panel_review(tm, policy, &r, &subs, &review_subs, &p, limit)?;
+    let looped = if looping {
+        Some(loop_view(tm, &r, &task, &subs, limit)?)
+    } else {
+        None
+    };
     let won = panel["agreement"]["submission"]
         .as_str()
         .map(str::to_string)
@@ -677,17 +1023,20 @@ fn collect_panel(tm: &TaskMarket, run: &str, r: Run, policy: &Value, limit: Dura
     if paid.is_null() && p.is_object() {
         paid = proposed(&p);
     }
-    Ok(json!({
-        "state": state_of(&task)?,
-        "deliverable": deliverable,
-        "submissions": submissions,
-        "review": null,
-        "panel": panel,
-        "payout": paid,
-        "reviewer_trust": null,
-        "payout_mode": "confirm",
-        "market": m,
-    }))
+    Ok(with_loop(
+        json!({
+            "state": state_of(&task)?,
+            "deliverable": deliverable,
+            "submissions": submissions,
+            "review": null,
+            "panel": panel,
+            "payout": paid,
+            "reviewer_trust": null,
+            "payout_mode": "confirm",
+            "market": m,
+        }),
+        looped,
+    ))
 }
 
 /// Only the work task's state and payout, for confirm to verify a payout it sent.
@@ -710,8 +1059,10 @@ pub(super) fn collect(tm: &TaskMarket, run: &str, request: &Value, limit: Durati
         return collect_payout(tm, &r, limit);
     }
     let policy = &request["review"];
+    // The runner accepts a loop's reviews, so a delivered one is never offered to podio.
+    let looping = request["review_loop"].is_object();
     if policy["reviewer"] == "panel" {
-        return collect_panel(tm, run, r, policy, limit);
+        return collect_panel(tm, run, r, policy, looping, limit);
     }
     let mut m = run_market(&r);
     let Some(work) = r.work.clone() else {
@@ -738,7 +1089,7 @@ pub(super) fn collect(tm: &TaskMarket, run: &str, request: &Value, limit: Durati
         .filter(|_| !p.is_null())
         .map(str::to_string);
     let review = review_of(&p, reviewer.as_deref());
-    let delivered = if p.is_null() && review_task["status"] != "completed" {
+    let delivered = if p.is_null() && review_task["status"] != "completed" && !looping {
         live(&review_subs)
     } else {
         None
@@ -770,16 +1121,24 @@ pub(super) fn collect(tm: &TaskMarket, run: &str, request: &Value, limit: Durati
     if paid.is_null() && p.is_object() {
         paid = proposed(&p);
     }
-    Ok(json!({
-        "state": state_of(&task)?,
-        "deliverable": deliverable,
-        "submissions": submissions,
-        "review": review,
-        "payout": paid,
-        "reviewer_trust": reviewer_trust,
-        "payout_mode": "confirm",
-        "market": m,
-    }))
+    let looped = if looping {
+        Some(loop_view(tm, &r, &task, &subs, limit)?)
+    } else {
+        None
+    };
+    Ok(with_loop(
+        json!({
+            "state": state_of(&task)?,
+            "deliverable": deliverable,
+            "submissions": submissions,
+            "review": review,
+            "payout": paid,
+            "reviewer_trust": reviewer_trust,
+            "payout_mode": "confirm",
+            "market": m,
+        }),
+        looped,
+    ))
 }
 
 fn mismatch(message: String, detail: Value) -> Refusal {

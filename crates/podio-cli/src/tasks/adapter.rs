@@ -84,9 +84,14 @@ impl Refusal {
     /// The reason code the refusal carries, when it is one podio logs.
     pub(crate) fn reason(&self) -> Option<&'static str> {
         self.track_record().or_else(|| {
-            [review::REVIEWER_BELOW_FLOOR, PAYOUT_MISMATCH]
-                .into_iter()
-                .find(|c| self.detail.get("reason").and_then(Value::as_str) == Some(c))
+            [
+                review::REVIEWER_BELOW_FLOOR,
+                PAYOUT_MISMATCH,
+                "over_cap",
+                "over_budget",
+            ]
+            .into_iter()
+            .find(|c| self.detail.get("reason").and_then(Value::as_str) == Some(c))
         })
     }
 }
@@ -302,6 +307,9 @@ pub(crate) fn collect_request(handle: &str, row: &Value) -> Value {
     let mut r = handle_request(handle);
     if row["review_policy"].is_object() {
         r["review"] = row["review_policy"].clone();
+    }
+    if row["review_loop"].is_object() {
+        r["review_loop"] = row["review_loop"].clone();
     }
     r
 }
