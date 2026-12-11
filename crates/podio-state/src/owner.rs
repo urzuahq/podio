@@ -202,8 +202,13 @@ fn domain(
                 (b, a) => is(b, "owner") && is(a, "owner") && same(b, a, "domain"),
             },
             Collection::Prs => pr(dom, before, r),
-            Collection::Spend | Collection::Changes | Collection::Inbox => {
+            Collection::Spend | Collection::Changes => {
                 r.before.is_none() && (r.coll != Collection::Spend || is(r.after, "domain"))
+            }
+            Collection::Inbox => {
+                r.before.is_none()
+                    && r.after.and_then(|d| d.get("from")).and_then(Value::as_str)
+                        == Some(actor.to_string().as_str())
             }
             Collection::Messages => {
                 let field = |d: Option<&Value>, k: &str| {
@@ -315,4 +320,52 @@ fn what(r: &RecordChange<'_>) -> String {
         _ => "change",
     };
     format!("{verb} {} {}", r.coll.item(), r.key)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn add_inbox(actor: &Actor, item: &Value) -> Result<(), Error> {
+        let r = RecordChange {
+            coll: Collection::Inbox,
+            key: "1".into(),
+            before: None,
+            after: Some(item),
+        };
+        check(actor, &State::default(), &[], &[r])
+    }
+
+    fn item(from: &str) -> Value {
+        json!({"id": 1, "from": from, "kind": "fyi", "at": "2026-01-01T00:00:00Z", "summary": "s", "text": "t"})
+    }
+
+    #[test]
+    fn domain_cannot_forge_a_kit_inbox_item() {
+        let web = Actor::Domain("web".into());
+        assert!(add_inbox(&web, &item("kit/messages")).is_err());
+    }
+
+    #[test]
+    fn domain_cannot_forge_another_domains_inbox_item() {
+        let web = Actor::Domain("web".into());
+        assert!(add_inbox(&web, &item("domain/api")).is_err());
+        assert!(add_inbox(&web, &json!({"id": 1, "kind": "fyi"})).is_err());
+    }
+
+    #[test]
+    fn domain_adds_its_own_inbox_item() {
+        let web = Actor::Domain("web".into());
+        assert!(add_inbox(&web, &item("domain/web")).is_ok());
+    }
+
+    #[test]
+    fn central_and_kit_add_any_inbox_item() {
+        for actor in [Actor::Central, Actor::Kit("messages".into())] {
+            assert!(add_inbox(&actor, &item("kit/messages")).is_ok());
+            assert!(add_inbox(&actor, &item("domain/api")).is_ok());
+        }
+    }
 }
