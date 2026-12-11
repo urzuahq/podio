@@ -19,6 +19,8 @@ pub(crate) enum Verb {
     Collect,
     Confirm,
     Cancel,
+    /// The owner sends a delivery back to its worker with feedback.
+    Revise,
     /// The owner accepts a delivered review, which pays the reviewer and not the worker.
     AcceptReview,
 }
@@ -31,6 +33,7 @@ impl Verb {
             Verb::Collect => "collect",
             Verb::Confirm => "confirm",
             Verb::Cancel => "cancel",
+            Verb::Revise => "revise",
             Verb::AcceptReview => "accept_review",
         }
     }

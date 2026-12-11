@@ -708,6 +708,20 @@
           },
           "additionalProperties": false
         },
+        "revision_request": {
+          "type": "object",
+          "required": ["by", "at"],
+          "properties": {
+            "by": {"type": "string"},
+            "at": {"$ref": "#/$defs/time"},
+            "market": {}
+          },
+          "additionalProperties": false
+        },
+        "revision_feedback": {
+          "type": ["object", "null"],
+          "properties": {"trust": {"const": "untrusted_data"}}
+        },
         "candidates": {
           "type": "array",
           "items": {
