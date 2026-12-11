@@ -658,7 +658,7 @@ mod tests {
             "{html}"
         );
 
-        let mut bad = card.clone();
+        let mut bad = card;
         bad["merge"]["awaiting"]["approved_at"] = json!(evil);
         let html = with_clock(Zone::named(Some("Asia/Tokyo")), now, || super::card(&bad));
         assert!(!html.contains("<script>"), "{html}");
