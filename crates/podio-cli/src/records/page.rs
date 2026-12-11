@@ -8,7 +8,7 @@ use serde_json::{json, Map, Value};
 
 use super::clock;
 use super::common::{die, is_set, out, py_str, repr, text, Res};
-use super::derive::{settled, todo_open};
+use super::derive::{settled, todo_open, waits_on};
 use super::github::gh_read;
 use crate::scope::Ctx;
 use crate::settings::{self, Span, PERSON};
@@ -992,6 +992,12 @@ pub(crate) fn build(store: &podio_state::Store, now: i64, mut gh_mode: Github<'_
             .and_then(|i| lives.get(i))
             .and_then(Option::as_ref);
         pr_item(&mut scan, row, l, github_ok);
+    }
+    for c in scan.cards.iter_mut().filter(|c| c["kind"] == "merge") {
+        let waits = waits_on(&st, text(c, "url").unwrap_or_default(), now);
+        if !waits.is_empty() {
+            c["waits_on"] = json!(waits);
+        }
     }
     for t in st
         .list(Collection::Todos)

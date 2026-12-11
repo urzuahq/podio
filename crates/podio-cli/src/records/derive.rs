@@ -1,6 +1,7 @@
 use podio_state::{Collection, State};
 use serde_json::{json, Value};
 
+use super::clock;
 use super::common::{is_set, text};
 
 const OBSERVE_TARGET: usize = 20;
@@ -30,6 +31,60 @@ pub(super) fn for_user(t: &Value) -> bool {
 
 pub(super) fn pr_open(p: &Value) -> bool {
     !matches!(text(p, "state"), Some("merged" | "closed"))
+}
+
+/// What the tracked PR `url` still waits on before it may merge, from its `hold` and `after`;
+/// empty when nothing holds it. A listed PR the store doesn't track counts as not merged.
+pub(crate) fn waits_on(st: &State, url: &str, now: i64) -> Vec<String> {
+    let prs = st.list(Collection::Prs);
+    let Some(pr) = prs.iter().find(|p| text(p, "url") == Some(url)) else {
+        return Vec::new();
+    };
+    let repo = text(pr, "repo").unwrap_or_default();
+    let ended = |n: i64, closed_too: bool| {
+        prs.iter()
+            .find(|p| {
+                text(p, "repo") == Some(repo) && p.get("number").and_then(Value::as_i64) == Some(n)
+            })
+            .is_some_and(|p| match text(p, "state") {
+                Some("merged") => true,
+                Some("closed") => closed_too,
+                _ => is_set(p.get("merged_at")),
+            })
+    };
+    let mut out = Vec::new();
+    if let Some(h) = pr.get("hold").filter(|h| h.is_object()) {
+        let by = text(h, "by").unwrap_or("someone");
+        if let Some(n) = h.get("until_pr").and_then(Value::as_i64) {
+            if !ended(n, false) {
+                out.push(format!("{repo}#{n} to merge (hold by {by})"));
+            }
+        }
+        if let Some(t) = text(h, "until") {
+            if clock::parse(t).is_none_or(|t| now < t) {
+                out.push(format!("{t} to pass (hold by {by})"));
+            }
+        }
+    }
+    for n in pr
+        .get("after")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let n = n.as_i64().unwrap_or(0);
+        if !ended(n, true) {
+            out.push(format!("{repo}#{n} to merge first"));
+        }
+    }
+    let handoff = pr.get("handoff").unwrap_or(&Value::Null);
+    if !out.is_empty() && text(handoff, "state") == Some("unknown") {
+        out.push(format!(
+            "GitHub's auto-merge or queue not confirmed off ({})",
+            text(handoff, "why").unwrap_or("no answer")
+        ));
+    }
+    out
 }
 
 pub(super) fn has_card(st: &State, url: &Value) -> bool {

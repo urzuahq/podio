@@ -19,7 +19,7 @@ use super::App;
 use crate::machine::security;
 use crate::records::clock;
 use crate::records::common::{is_set, now, obj, py_str, text};
-use crate::records::derive::todo_open;
+use crate::records::derive::{todo_open, waits_on};
 use crate::records::gate::{self, Gates};
 use crate::records::github::{approval_checks, merge_enabled, merge_page};
 use crate::records::page::{self, class_needs_person, Github};
@@ -145,6 +145,19 @@ fn head_of(body: &Value) -> Result<Option<String>, Outcome> {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(h)) => Ok(Some(h.clone())),
         Some(_) => Err(no(400, "bad request")),
+    }
+}
+
+/// Refuses while the PR's `hold` or `after` is unmet, naming what it waits on.
+fn held(st: &State, mt: &MergeTodo) -> Result<(), Outcome> {
+    let waits = waits_on(st, &mt.url, clock::now_secs());
+    if waits.is_empty() {
+        Ok(())
+    } else {
+        Err((
+            409,
+            json!({"error": format!("held: {}", waits.join("; ")), "held": waits}),
+        ))
     }
 }
 
@@ -284,6 +297,9 @@ fn merge_todo_now(
             409,
             "already handed to GitHub; the card settles when it merges",
         );
+    }
+    if let Err(o) = held(&st, &mt) {
+        return o;
     }
     let scope = app.scope.as_str();
     if over && security::setting("override_person_classes", Some(scope)) == json!("refuse") {
@@ -543,6 +559,9 @@ fn approve_merge_now(
             409,
             "already handed to GitHub; the card settles when it merges",
         );
+    }
+    if let Err(o) = held(&st, &mt) {
+        return o;
     }
     let me = match answering_as_central(&st, login) {
         Ok(m) => m,
@@ -806,10 +825,23 @@ pub(super) fn merge_batch(app: &App, login: &str, body: &Value, su: &StepUp) -> 
     let auth = Auth::of(su);
     let mut results = Vec::new();
     for (id, head) in &items {
-        let t = read(app).ok().and_then(|st| {
-            find(&st, Collection::Todos, id).map(|i| st.list(Collection::Todos)[i].clone())
+        let st = read(app).ok();
+        let t = st.as_ref().and_then(|st| {
+            find(st, Collection::Todos, id).map(|i| st.list(Collection::Todos)[i].clone())
         });
         let m = t.as_ref().map_or(&Value::Null, |t| &t["merge"]);
+        let waits = match (&st, text(m, "url")) {
+            (Some(st), Some(url)) => waits_on(st, url, clock::now_secs()),
+            _ => Vec::new(),
+        };
+        if !waits.is_empty() {
+            let why = format!("held: {}", waits.join("; "));
+            results.push(
+                json!({"todo": id, "head": head, "status": 409, "step": "skip",
+                                "error": format!("skipped, {why}"), "skipped": why, "held": waits}),
+            );
+            continue;
+        }
         // A failed merge drops the kept check; read a fresh one so a green card still merges.
         let check = cached_check(id).or_else(|| {
             let url = text(m, "url").filter(|_| is_set(m.get("when_green")))?;
@@ -834,7 +866,7 @@ pub(super) fn merge_batch(app: &App, login: &str, body: &Value, su: &StepUp) -> 
         .iter()
         .map(|r| {
             json!({"todo": r["todo"], "head": r["head"], "step": r["step"], "status": r["status"],
-                   "merged": r.get("merged"), "error": r.get("error")})
+                   "merged": r.get("merged"), "error": r.get("error"), "skipped": r.get("skipped")})
         })
         .collect();
     let mut p = json!({"by": login, "results": logged});
@@ -1014,7 +1046,8 @@ pub(super) fn ready_step(c: &Value) -> Option<&'static str> {
     let m = &c["merge"];
     let check = c.get("merge_check").filter(|x| x.is_object())?;
     let held = |k: &str| m[k].is_object() && m[k]["head"] == m["head"];
-    if held("queued") || held("auto") || is_set(m.get("approve_only")) {
+    if held("queued") || held("auto") || is_set(m.get("approve_only")) || is_set(c.get("waits_on"))
+    {
         return None;
     }
     if check["blocked"].as_array().is_some_and(|b| !b.is_empty()) {

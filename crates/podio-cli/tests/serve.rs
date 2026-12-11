@@ -4190,6 +4190,245 @@ fn merge_all_merges_the_ready_cards_in_the_listed_order() {
     assert_eq!(e.store().events(Some("merge.batch"), 0).unwrap().len(), 1);
 }
 
+fn track(e: &Env, n: u64, state: &str) {
+    e.edit(|st| {
+        let url = format!("https://github.com/o/r/pull/{n}");
+        st.list_mut(Collection::Prs).retain(|p| p["url"] != url.as_str());
+        st.list_mut(Collection::Prs)
+            .push(json!({"url": url, "repo": "o/r", "number": n,
+            "added": "2026-12-10T00:00:00+00:00", "domain": "api", "class": "standard", "state": state}));
+    });
+}
+
+fn refused_as_held(r: &Resp, waits: &str) {
+    assert_eq!(r.status, 409, "{}", r.text);
+    let err = r.body["error"].as_str().unwrap_or_default();
+    assert!(
+        err.starts_with("held: ") && err.contains(waits),
+        "{}",
+        r.text
+    );
+}
+
+#[test]
+fn a_hold_or_order_refuses_merge_and_approve_merge_until_met() {
+    let e = Env::new();
+    github_pr(&e, HEAD, "APPROVED", true);
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+    e.thread("api", "domain", "here");
+    track(&e, 6, "green");
+    let (s, mut a) = signed_in(&e);
+
+    e.ok(
+        "central",
+        &["pr", "hold", PR7, "--until-pr", "6", "--message", "12"],
+    );
+    let mut c = Value::Null;
+    for _ in 0..50 {
+        c = checked_card(&s, &format!("todo:{id}"));
+        if c["waits_on"].is_array() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(
+        c["waits_on"],
+        json!(["o/r#6 to merge (hold by central)"]),
+        "{c}"
+    );
+    let page = s.get("/").text;
+    let b = merge_button(&page, id, "merge").expect("Merge button");
+    assert!(b.contains("data-blocked=\"1\""), "{b}");
+    assert!(
+        page.contains("Merge waits on: o/r#6 to merge (hold by central)"),
+        "{page}"
+    );
+    let body = merge_body(&s, id, HEAD, false);
+    refused_as_held(
+        &s.post("/merge", s.step_up(&mut a, "/merge", &body)),
+        "o/r#6 to merge (hold by central)",
+    );
+    let body = merge_body(&s, id, HEAD, false);
+    refused_as_held(
+        &s.post("/approve-merge", s.step_up(&mut a, "/approve-merge", &body)),
+        "o/r#6 to merge (hold by central)",
+    );
+    let ev = e.store().events(Some("pr.hold"), 0).unwrap();
+    assert_eq!(ev.last().unwrap().payload["message"], 12);
+
+    e.ok(
+        "central",
+        &["pr", "hold", "7", "--until", "2999-01-01T00:00:00Z"],
+    );
+    let body = merge_body(&s, id, HEAD, false);
+    refused_as_held(
+        &s.post("/merge", s.step_up(&mut a, "/merge", &body)),
+        "2999-01-01T00:00:00+00:00 to pass",
+    );
+
+    e.ok("central", &["pr", "hold", "7", "--clear"]);
+    e.ok("central", &["pr", "after", "7", "6"]);
+    let body = merge_body(&s, id, HEAD, false);
+    refused_as_held(
+        &s.post("/merge", s.step_up(&mut a, "/merge", &body)),
+        "o/r#6 to merge first",
+    );
+    assert!(!e.gh_calls().contains("pr merge"), "{}", e.gh_calls());
+
+    track(&e, 6, "merged");
+    e.ok(
+        "central",
+        &["pr", "hold", "7", "--until", "2000-01-01T00:00:00Z"],
+    );
+    let body = merge_body(&s, id, HEAD, false);
+    let r = s.post("/merge", s.step_up(&mut a, "/merge", &body));
+    assert_eq!(r.status, 200, "a lapsed hold and a met order: {}", r.text);
+}
+
+#[test]
+fn merge_all_skips_a_held_card_and_says_so() {
+    let e = Env::new();
+    github_pr(&e, HEAD, "APPROVED", true);
+    let first = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+    let second = merge_todo(&e, 8, HEAD, "standard", &json!({}));
+    let (s, mut a) = signed_in(&e);
+    checked_card(&s, &format!("todo:{first}"));
+    checked_card(&s, &format!("todo:{second}"));
+    let mut bar = Value::Null;
+    for _ in 0..50 {
+        bar = s.get("/cards.json").body["page"]["merge_all"].clone();
+        if bar.is_object() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    e.ok(
+        "central",
+        &["pr", "after", "https://github.com/o/r/pull/8", "7", "9"],
+    );
+    let body = json!({"items": bar["items"], "card": bar["card"]});
+    let r = s.post("/merge-batch", s.step_up(&mut a, "/merge-batch", &body));
+    assert_eq!(r.status, 200, "{}", r.text);
+    let results = r.body["results"].as_array().unwrap();
+    let held = results
+        .iter()
+        .find(|x| x["todo"].as_str().and_then(|t| t.parse().ok()) == Some(second))
+        .unwrap();
+    assert_eq!(held["step"], "skip", "{}", r.text);
+    assert_eq!(
+        held["skipped"], "held: o/r#7 to merge first; o/r#9 to merge first",
+        "the record learns #7 merged only once GitHub is read again: {}",
+        r.text
+    );
+    let merged = results
+        .iter()
+        .find(|x| x["todo"].as_str().and_then(|t| t.parse().ok()) == Some(first))
+        .unwrap();
+    assert_eq!(merged["merged"], MERGED_AS, "{}", r.text);
+    let calls = e.gh_calls();
+    assert!(
+        !calls.contains("pr merge https://github.com/o/r/pull/8"),
+        "{calls}"
+    );
+    let ev = e.store().events(Some("merge.batch"), 0).unwrap();
+    assert!(ev[0]
+        .payload
+        .to_string()
+        .contains("held: o/r#7 to merge first"));
+}
+
+fn pr7(e: &Env) -> Value {
+    e.store()
+        .list(Collection::Prs)
+        .unwrap()
+        .into_iter()
+        .find(|p| p["url"] == PR7)
+        .unwrap()
+}
+
+#[test]
+fn a_hold_turns_off_githubs_auto_merge_before_it_is_recorded() {
+    let e = Env::new();
+    github_pr(&e, HEAD, "APPROVED", false);
+    merge_todo(&e, 6, HEAD, "standard", &json!({}));
+    e.ok(
+        "central",
+        &[
+            "pr",
+            "hold",
+            "https://github.com/o/r/pull/6",
+            "--until-pr",
+            "5",
+        ],
+    );
+    assert!(!e.gh_calls().contains("--disable-auto"), "{}", e.gh_calls());
+
+    let id = merge_todo(
+        &e,
+        7,
+        HEAD,
+        "standard",
+        &json!({"auto": {"head": HEAD, "at": "2026-12-10T00:00:00+00:00", "by": "me"}}),
+    );
+    e.thread("api", "domain", "here");
+    assert!(!e
+        .run("domain/api", &["pr", "hold", PR7, "--until-pr", "6"])
+        .status
+        .success());
+    assert!(
+        !e.gh_calls().contains("--disable-auto"),
+        "a refused hold asks GitHub nothing"
+    );
+    e.ok("central", &["pr", "hold", PR7, "--until-pr", "6"]);
+    assert!(
+        e.gh_calls()
+            .contains(&format!("pr merge {PR7} --disable-auto")),
+        "{}",
+        e.gh_calls()
+    );
+    let p = pr7(&e);
+    assert_eq!(p["handoff"]["state"], "off", "{p}");
+    assert_eq!(p["hold"]["until_pr"], 6, "{p}");
+
+    e.fail("merge", true);
+    fs::remove_file(e.dir.join("gh/mergestate.json")).unwrap();
+    e.ok("central", &["pr", "after", PR7, "6"]);
+    let p = pr7(&e);
+    assert_eq!(p["handoff"]["state"], "unknown", "{p}");
+    let (s, _a) = signed_in(&e);
+    let mut page = String::new();
+    for _ in 0..50 {
+        page = s.get("/").text;
+        if page.contains("not confirmed off") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(page.contains("Held: o/r#6 to merge"), "{page}");
+    assert!(
+        page.contains("auto-merge or queue not confirmed off (merge refused by GitHub)"),
+        "{page}"
+    );
+    drop(s);
+
+    e.fail("merge", false);
+    github_pr(&e, HEAD, "APPROVED", true);
+    let o = e.run(
+        "central",
+        &["pr", "hold", PR7, "--until", "2999-01-01T00:00:00Z"],
+    );
+    assert!(!o.status.success());
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("already merged"),
+        "{o:?}"
+    );
+    let p = pr7(&e);
+    assert_eq!(p["handoff"]["state"], "too_late", "{p}");
+    assert_eq!(p["handoff"]["merged"], MERGED_AS, "{p}");
+    assert!(p["hold"]["until"].is_string(), "{p}");
+    assert!(todo_of(&e, id)["done_at"].is_null());
+}
+
 const GATED: &str = "page:\n  merge: true\ngates:\n  bot:\n    trigger: {mode: card, comment: \"@bot review\"}\n    result: {review_by: \"bot[bot]\"}\n    skippable: true\n";
 
 #[test]

@@ -858,6 +858,36 @@ pub(super) fn hand_off(url: &str, head: &str, via: &str, flag: &str) -> Handoff 
     Handoff::Refused("GitHub took the request but shows no auto-merge on the PR".into())
 }
 
+/// What turning off GitHub's auto-merge or queue for a held PR came to.
+pub(crate) enum Withdrawn {
+    Off,
+    Merged(String),
+    Unknown(String),
+}
+
+/// Turns off auto-merge (and takes the PR out of the merge queue), then reads GitHub to confirm.
+pub(crate) fn withdraw_handoff(url: &str) -> Withdrawn {
+    let (ok, _, se) = gh_long(&["pr", "merge", url, "--disable-auto"]);
+    let ms = merge_state(url);
+    if ms.state.as_deref() == Some("MERGED") {
+        return Withdrawn::Merged(ms.sha.unwrap_or_else(|| "unknown".into()));
+    }
+    if !ok {
+        return Withdrawn::Unknown(if se.is_empty() {
+            "gh pr merge --disable-auto failed".into()
+        } else {
+            se
+        });
+    }
+    match ms.state {
+        None => Withdrawn::Unknown("GitHub can't be read to confirm".into()),
+        Some(_) if ms.queued || ms.auto => {
+            Withdrawn::Unknown("GitHub still shows auto-merge or the queue on".into())
+        }
+        Some(_) => Withdrawn::Off,
+    }
+}
+
 /// One merge's outcome: the merge commit, or why not, and what GitHub required.
 #[derive(Debug, Default)]
 pub(super) struct Merged {

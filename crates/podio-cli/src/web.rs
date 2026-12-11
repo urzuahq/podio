@@ -21,7 +21,7 @@ pub(crate) mod auth;
 mod gates;
 mod http;
 mod merge;
-mod merge_gh;
+pub(crate) mod merge_gh;
 mod merge_html;
 mod render;
 mod security;

@@ -301,7 +301,10 @@ pub(super) fn card(card: &Value) -> String {
     let what = format!("{name} at {}", short(head));
     let checked = c.is_object();
     let blocked = !list(&c["blocked"]).is_empty();
-    let gated = blocking(card);
+    let mut gated = blocking(card);
+    if !is_set(m.get("approve_only")) {
+        gated.extend(list(&card["waits_on"]));
+    }
     let ok = c["ok"] == true;
     let ready = checked && ok && gated.is_empty();
     let at_head = |k: &str| m[k].is_object() && m[k]["head"] == m["head"];
@@ -346,6 +349,9 @@ pub(super) fn card(card: &Value) -> String {
             ),
         ));
         h.push_str(&via_line);
+        if !gated.is_empty() {
+            h.push_str(&line("merge-error", &format!("Held: {}", gated.join("; "))));
+        }
         return h;
     }
     if at_head("auto") {
@@ -359,6 +365,9 @@ pub(super) fn card(card: &Value) -> String {
             ),
         ));
         h.push_str(&via_line);
+        if !gated.is_empty() {
+            h.push_str(&line("merge-error", &format!("Held: {}", gated.join("; "))));
+        }
         return h;
     }
     h.push_str(&pr_detail(card));
@@ -596,6 +605,17 @@ pub(super) fn merge_all(doc: &Value) -> String {
             parts.push(format!("gates: {}", gs.join(", ")));
         }
         let _ = write!(h, "<li>{}</li>", esc(&parts.join(" · ")));
+    }
+    for c in doc["cards"].as_array().into_iter().flatten() {
+        let waits = list(&c["waits_on"]);
+        if c["kind"] == "merge" && !waits.is_empty() {
+            let skip = format!(
+                "{} skipped: {}",
+                pr_name(s(&c["merge"], "url")),
+                waits.join("; ")
+            );
+            let _ = write!(h, "<li class=\"muted\">{}</li>", esc(&skip));
+        }
     }
     let n = items.len();
     let _ = write!(
