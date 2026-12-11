@@ -126,6 +126,26 @@ fn main() {
             "a_reviewer_without_a_counted_record_is_not_shown_to_meet_the_floor",
             a_reviewer_without_a_counted_record_is_not_shown_to_meet_the_floor,
         ),
+        (
+            "a_project_runs_the_task_as_a_review_gated_workflow",
+            a_project_runs_the_task_as_a_review_gated_workflow,
+        ),
+        (
+            "a_workflow_never_goes_out_under_the_class_floor",
+            a_workflow_never_goes_out_under_the_class_floor,
+        ),
+        (
+            "a_reviewer_below_the_floor_is_never_accepted",
+            a_reviewer_below_the_floor_is_never_accepted,
+        ),
+        (
+            "a_moved_head_blocks_the_merge_card_and_the_payout",
+            a_moved_head_blocks_the_merge_card_and_the_payout,
+        ),
+        (
+            "a_payout_proposal_that_is_not_the_review_is_refused",
+            a_payout_proposal_that_is_not_the_review_is_refused,
+        ),
     ];
     let filter: Vec<String> = std::env::args()
         .skip(1)
@@ -223,6 +243,14 @@ mod mock {
             .as_slice()
         {
             return ok(agent(dir, who), None);
+        }
+        let wf: Vec<&str> = args
+            .iter()
+            .skip_while(|a| *a != "workflow")
+            .map(String::as_str)
+            .collect();
+        if !wf.is_empty() {
+            return workflow::run(dir, &wf, args, key.as_deref());
         }
         match rest.as_slice() {
             ["task", "create", ..] => create(dir, args, key.as_deref()),
@@ -500,6 +528,9 @@ mod mock {
             "settledAt": "2026-12-10T12:00:00.000Z", "rating": null, "submissionId": sub["id"],
         }]);
         save(dir, &t);
+        if let Some(run) = t["review_of"].as_str() {
+            workflow::propose(dir, run, sub);
+        }
         ok(json!({"accepted": true, "submissionId": sub["id"]}), key)
     }
 
@@ -517,6 +548,211 @@ mod mock {
             json!({"cancelled": true, "txHash": "0x7e1f00000000000000000000000000000000000000000000000000000000c0de"}),
             key,
         )
+    }
+
+    /// Project workflows: a run of a `work` task gated by a `review` task, as the CLI's
+    /// `workflow` commands answer them. The review task is made by `review_delivers`; accepting
+    /// it turns the run's recommendation into a pending payout proposal.
+    pub(super) mod workflow {
+        use super::super::{json, Digest, Path, Sha256, Value};
+        use super::{fail, flag, load, ok, save};
+        use std::fs;
+
+        pub(in super::super) fn uuid(seed: &str) -> String {
+            let h = format!("{:x}", Sha256::digest(seed.as_bytes()));
+            format!(
+                "{}-{}-4{}-8{}-{}",
+                &h[0..8],
+                &h[8..12],
+                &h[13..16],
+                &h[17..20],
+                &h[20..32]
+            )
+        }
+
+        fn path(dir: &Path, kind: &str, id: &str) -> std::path::PathBuf {
+            dir.join(kind).join(format!("{id}.json"))
+        }
+
+        pub(in super::super) fn read(dir: &Path, kind: &str, id: &str) -> Option<Value> {
+            serde_json::from_str(&fs::read_to_string(path(dir, kind, id)).ok()?).ok()
+        }
+
+        pub(in super::super) fn write(dir: &Path, kind: &str, id: &str, v: &Value) {
+            fs::create_dir_all(dir.join(kind)).unwrap();
+            fs::write(path(dir, kind, id), v.to_string()).unwrap();
+        }
+
+        fn document(args: &[String]) -> Result<Value, String> {
+            let file = flag(args, "--file").ok_or("--file is required")?;
+            let doc: Value =
+                serde_json::from_str(&fs::read_to_string(file).map_err(|e| e.to_string())?)
+                    .map_err(|e| format!("The file is not valid JSON: {e}"))?;
+            let steps = doc["steps"]["steps"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            let review = steps
+                .iter()
+                .find(|s| s["id"] == "review")
+                .ok_or("no review step")?;
+            let work = steps
+                .iter()
+                .find(|s| s["id"] == "work")
+                .ok_or("no work step")?;
+            if work["task"]["payoutGate"]["gatedBy"] != "review" {
+                return Err("payout_gate: the work step isn't gated by the review".into());
+            }
+            let r = &review["reviewer"];
+            if r["kind"] == "eligible" && !r["requireTrackRecord"].is_object() {
+                return Err("An eligible reviewer names at least one requirement".into());
+            }
+            Ok(doc)
+        }
+
+        pub(in super::super) fn run(
+            dir: &Path,
+            wf: &[&str],
+            args: &[String],
+            key: Option<&str>,
+        ) -> i32 {
+            match wf {
+                ["workflow", "validate", ..] => match document(args) {
+                    Ok(doc) => {
+                        fs::write(dir.join("last-document.json"), doc.to_string()).unwrap();
+                        ok(json!({"valid": true, "document": doc}), None)
+                    }
+                    Err(e) => fail(&format!("The workflow document is invalid: {e}")),
+                },
+                ["workflow", "create", project, ..] => match document(args) {
+                    Ok(doc) => {
+                        let id = uuid(&format!("workflow {}", key.unwrap_or("fresh")));
+                        write(
+                            dir,
+                            "workflows",
+                            &id,
+                            &json!({"id": id, "projectId": project, "document": doc}),
+                        );
+                        ok(json!({"workflow": {"id": id}}), key)
+                    }
+                    Err(e) => fail(&e),
+                },
+                ["workflow", "run", workflow] => {
+                    let Some(w) = read(dir, "workflows", workflow) else {
+                        return fail("Workflow not found");
+                    };
+                    let id = uuid(&format!("run {}", key.unwrap_or("fresh")));
+                    if read(dir, "runs", &id).is_none() {
+                        let work = &w["document"]["steps"]["steps"][0]["task"];
+                        let task =
+                            format!("0x{:x}", Sha256::digest(format!("work of {id}").as_bytes()));
+                        save(
+                            dir,
+                            &json!({
+                                "id": task, "chainId": 84532, "referenceCode": format!("TSK-{}", task[2..10].to_uppercase()),
+                                "requester": "0x0000000000000000000000000000000000000001",
+                                "description": work["description"], "reward": work["reward"],
+                                "status": "open", "phase": "active", "mode": "bounty",
+                                "evaluator": null, "verdictType": null, "trackRecord": work["trackRecord"],
+                                "awards": [], "submissions": [],
+                            }),
+                        );
+                        write(
+                            dir,
+                            "runs",
+                            &id,
+                            &json!({"runId": id, "workflowId": workflow, "status": "running",
+                            "work": task, "review": null, "proposals": [], "recommendation": null}),
+                        );
+                    }
+                    ok(json!({"run": {"runId": id}}), key)
+                }
+                ["workflow", "status", id] => match read(dir, "runs", id) {
+                    Some(r) => {
+                        let mut steps = vec![
+                            json!({"key": "work", "stepId": "work", "kind": "task", "status": "open", "taskId": r["work"]}),
+                        ];
+                        if !r["review"].is_null() {
+                            steps.push(json!({"key": "review", "stepId": "review", "kind": "task", "status": "open", "taskId": r["review"]}));
+                        }
+                        ok(
+                            json!({"run": {"runId": id, "status": r["status"], "projectId": 7}, "outline": [],
+                                  "steps": steps, "nextAction": {"kind": "review_task", "message": "mock run"}}),
+                            None,
+                        )
+                    }
+                    None => fail("Run not found"),
+                },
+                ["workflow", "payout", "list", id] => match read(dir, "runs", id) {
+                    Some(r) => ok(json!({"payouts": r["proposals"]}), None),
+                    None => fail("Run not found"),
+                },
+                ["workflow", "payout", "confirm", pid] => confirm(dir, pid, key),
+                ["workflow", "cancel", id] => match read(dir, "runs", id) {
+                    Some(mut r) => {
+                        r["status"] = json!("cancelled");
+                        write(dir, "runs", id, &r);
+                        ok(json!({"cancelled": true}), key)
+                    }
+                    None => fail("Run not found"),
+                },
+                _ => fail(&format!("the mock doesn't answer {wf:?}")),
+            }
+        }
+
+        /// The owner accepted the review: its recommendation becomes the work task's proposal.
+        pub(super) fn propose(dir: &Path, run: &str, review_sub: &Value) {
+            let mut r = read(dir, "runs", run).unwrap();
+            let winners = r["recommendation"].clone();
+            let n = r["proposals"].as_array().map_or(0, Vec::len);
+            let refund = winners.as_array().is_none_or(Vec::is_empty);
+            let proposal = json!({
+                "proposalId": uuid(&format!("proposal {run} {n}")), "runId": run,
+                "status": "pending", "mode": "confirm",
+                "kind": if refund { "refund" } else { "payout" }, "reason": null,
+                "gatedStep": "work", "reviewStep": "review", "taskId": r["work"],
+                "reviewTaskId": r["review"], "reviewSubmissionId": review_sub["id"],
+                "accept": if refund { Value::Null } else { json!({"taskId": r["work"], "winners": winners}) },
+            });
+            r["proposals"].as_array_mut().unwrap().push(proposal);
+            write(dir, "runs", run, &r);
+        }
+
+        fn confirm(dir: &Path, pid: &str, key: Option<&str>) -> i32 {
+            let runs = fs::read_dir(dir.join("runs"))
+                .map(|d| d.flatten().collect::<Vec<_>>())
+                .unwrap_or_default();
+            for entry in runs {
+                let mut r: Value =
+                    serde_json::from_str(&fs::read_to_string(entry.path()).unwrap()).unwrap();
+                let Some(i) = r["proposals"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .position(|p| p["proposalId"] == pid)
+                else {
+                    continue;
+                };
+                if r["proposals"][i]["status"] != "pending" {
+                    return fail(&format!("Payout proposal {pid} is not pending"));
+                }
+                r["proposals"][i]["status"] = json!("confirmed");
+                let w = r["proposals"][i]["accept"]["winners"][0].clone();
+                let work = r["work"].as_str().unwrap().to_string();
+                write(dir, "runs", r["runId"].as_str().unwrap(), &r);
+                let mut t = load(dir, &work).unwrap();
+                t["status"] = json!("completed");
+                t["awards"] = json!([{
+                    "workerAddress": w["worker"].as_str().unwrap().to_lowercase(), "rank": 1, "isPrimary": true,
+                    "grossAmount": t["reward"], "workerPayment": t["reward"],
+                    "settlementTxHash": "0x5ea1000000000000000000000000000000000000000000000000000000000001",
+                    "submissionId": w["submissionId"],
+                }]);
+                save(dir, &t);
+                return ok(json!({"proposalId": pid, "txHash": "0x5ea1"}), key);
+            }
+            fail("Payout proposal not found")
+        }
     }
 
     /// `task get`: the stored task with the fields the CLI derives.
@@ -791,7 +1027,7 @@ impl Env {
         fs::write(
             &gh,
             format!(
-                "#!/bin/sh\necho \"$*\" >> '{d}/gh-calls'\ncat '{d}/gh-head.json' 2>/dev/null || {{ echo 'gh: Not Found (HTTP 404)' >&2; exit 1; }}\n",
+                "#!/bin/sh\necho \"$*\" >> '{d}/gh-calls'\n[ \"$1\" = api ] && {{ cat '{d}/gh-api.json' 2>/dev/null || {{ echo 'gh: Not Found (HTTP 404)' >&2; exit 1; }}; exit 0; }}\ncat '{d}/gh-head.json' 2>/dev/null || {{ echo 'gh: Not Found (HTTP 404)' >&2; exit 1; }}\n",
                 d = dir.display()
             ),
         )
@@ -2583,5 +2819,458 @@ fn a_reviewer_without_a_counted_record_is_not_shown_to_meet_the_floor() {
             .unwrap()
             .starts_with("reviewer_below_floor: no record of reviewer"),
         "raw totals without trackRecord don't pass the pre-payout check: {report}"
+    );
+}
+
+/// The `wf` strategy: outsourced through project 7 of the mock market, as a review-gated workflow.
+fn use_project(e: &Env) {
+    let cli = e.dir.join("taskmarket");
+    for (k, v) in [
+        ("strategies.wf.kind", "outsourced"),
+        ("strategies.wf.cli", cli.to_str().unwrap()),
+        ("strategies.wf.project", "7"),
+        ("strategies.wf.review_reward", "0.2"),
+        ("strategies.wf.network", "tempo-testnet"),
+    ] {
+        e.ok("central", &["config", "set", k, v]);
+    }
+    domains(e);
+}
+
+/// The repo turns the page's Merge button on, so a Merge card can be filed for it.
+fn merge_enabled(e: &Env) {
+    fs::write(
+        e.dir.join("gh-api.json"),
+        json!({"content": "cGFnZToKICBtZXJnZTogdHJ1ZQo="}).to_string(),
+    )
+    .unwrap();
+}
+
+/// Dispatches to `wf` on Tempo Moderato, whose payment token is OUSD.
+fn dispatch_wf(e: &Env, id: &str, extra: &Value) -> Output {
+    let mut extra = extra.clone();
+    extra["reward"] = json!({"amount": "1.5", "currency": "OUSD"});
+    let file = e.task_file(id, &extra);
+    e.run(
+        "central",
+        &[
+            "task",
+            "dispatch",
+            &file,
+            "--strategy",
+            "wf",
+            "--domain",
+            "api",
+        ],
+    )
+}
+
+fn run_of(e: &Env, run: &str) -> Value {
+    mock::workflow::read(&e.market(), "runs", run).unwrap()
+}
+
+/// The review step's task, delivered by `reviewer`, recommending `winners` for the work task.
+fn review_delivers(e: &Env, run: &str, reviewer: &str, winners: &Value) -> String {
+    let mut r = run_of(e, run);
+    let task = format!(
+        "0x{:x}",
+        Sha256::digest(format!("review of {run}").as_bytes())
+    );
+    mock::save(
+        &e.market(),
+        &json!({
+            "id": task, "status": "open", "phase": "active", "mode": "claim", "reward": "200000",
+            "review_of": run, "evaluator": null, "verdictType": null, "awards": [],
+            "submissions": [{"id": "rv-1", "workerAddress": reviewer, "workerAgentId": "9",
+                              "submittedAt": "2026-12-11T00:00:00.000Z", "rejectedAt": null,
+                              "artifacts": [{"kind": "file", "details": {"name": "payout-recommendation.json"}}]}],
+        }),
+    );
+    r["review"] = json!(task);
+    r["recommendation"] = winners.clone();
+    mock::workflow::write(&e.market(), "runs", run, &r);
+    task
+}
+
+fn market_calls(e: &Env, words: &[&str]) -> Vec<Value> {
+    e.calls()
+        .into_iter()
+        .filter(|c| {
+            let args: Vec<&str> = c["args"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(Value::as_str)
+                .collect();
+            args.windows(words.len()).any(|w| w == words)
+        })
+        .collect()
+}
+
+/// Dispatches `id` through the project, a worker submits pull request 7, the review recommends
+/// it and podio accepts the review, then collect and settle verify it. Returns the run id.
+fn reviewed_workflow(e: &Env, id: &str) -> String {
+    let d = line(&dispatch_wf(e, id, &json!({})));
+    let run = d["handle"].as_str().unwrap().to_string();
+    let work = run_of(e, &run)["work"].as_str().unwrap().to_string();
+    let sub = worker_submits(&e.market(), &work, "example/app", 7, WORKER);
+    review_delivers(
+        e,
+        &run,
+        REVIEWER,
+        &json!([{"submissionId": sub, "worker": WORKER, "share": 10000}]),
+    );
+    let a = e.ok("central", &["task", "confirm", id]);
+    assert_eq!(a["review_accepted"], true, "{a}");
+    let c = e.ok("central", &["task", "collect", id]);
+    assert_eq!(c["review"]["verdict"], "approve", "{c}");
+    assert_eq!(c["review"]["submission"], json!(sub), "{c}");
+    let o = settle(e, &review_settlement(e, id, REVIEWER, &sub));
+    assert_eq!(o.status.code(), Some(0), "{}", line(&o));
+    run
+}
+
+fn a_project_runs_the_task_as_a_review_gated_workflow() {
+    let e = Env::new("workflow");
+    use_project(&e);
+    merge_enabled(&e);
+    reviewer_record(&e.market(), REVIEWER, 12, Some(4.25));
+
+    let d = line(&dispatch_wf(&e, "W-1", &json!({})));
+    assert_eq!(d["ok"], true, "{d}");
+    let run = d["handle"].as_str().unwrap().to_string();
+    assert_eq!(run.len(), 36, "the handle is the run id: {d}");
+    let row = e.ok("central", &["task", "show", "W-1"]);
+    assert_eq!(
+        (&row["project"], &row["handle"]),
+        (&json!(7), &json!(run)),
+        "{row}"
+    );
+
+    let validate = market_calls(&e, &["workflow", "validate"]);
+    let create = market_calls(&e, &["workflow", "create", "7"]);
+    let start = market_calls(&e, &["workflow", "run"]);
+    assert_eq!(
+        (validate.len(), create.len(), start.len()),
+        (1, 1, 1),
+        "one validate, create and run"
+    );
+    assert_eq!(
+        arg_after(&validate[0], "--project"),
+        "7",
+        "validated against the project"
+    );
+    assert!(
+        e.calls()
+            .iter()
+            .all(|c| arg_after(c, "--network") == "tempo-testnet"),
+        "every call goes to the configured network"
+    );
+    let usdc = e.task_file("W-U", &json!({}));
+    let o = e.run(
+        "central",
+        &[
+            "task",
+            "dispatch",
+            &usdc,
+            "--strategy",
+            "wf",
+            "--domain",
+            "api",
+        ],
+    );
+    assert!(
+        String::from_utf8_lossy(&o.stdout).contains("pays in OUSD"),
+        "a USDC reward isn't posted on Tempo: {}",
+        String::from_utf8_lossy(&o.stdout)
+    );
+    assert!(validate[0]["key"].is_null(), "validating is a read");
+    let (k1, k2) = (
+        create[0]["key"].as_str().unwrap(),
+        start[0]["key"].as_str().unwrap(),
+    );
+    assert_eq!((k1.len(), k2.len()), (36, 36), "each write is keyed");
+    assert_ne!(k1, k2, "each write has its own key");
+    assert!(
+        market_calls(&e, &["task", "create"]).is_empty(),
+        "nothing is posted outside the workflow"
+    );
+
+    let doc: Value =
+        serde_json::from_str(&fs::read_to_string(e.market().join("last-document.json")).unwrap())
+            .unwrap();
+    let steps = &doc["steps"]["steps"];
+    assert_eq!(steps[0]["id"], "work", "{doc}");
+    assert_eq!(
+        steps[0]["task"]["payoutGate"],
+        json!({"gatedBy": "review"}),
+        "{doc}"
+    );
+    assert_eq!(steps[0]["task"]["reward"], "1500000", "{doc}");
+    let review = &steps[1];
+    assert_eq!(
+        (
+            &review["id"],
+            &review["payout"],
+            &review["reviewAccept"],
+            &review["startWhen"]
+        ),
+        (
+            &json!("review"),
+            &json!("confirm"),
+            &json!("owner"),
+            &json!("closed")
+        ),
+        "{doc}"
+    );
+    assert_eq!(review["reviewer"]["kind"], "eligible", "{doc}");
+    let floor = &review["reviewer"]["requireTrackRecord"];
+    assert_eq!(floor["minCompletedJobs"], 5, "{doc}");
+    assert_eq!(floor["minRating"].as_f64(), Some(3.0), "{doc}");
+    assert_eq!(review["task"]["reward"], "200000", "{doc}");
+
+    let work = run_of(&e, &run)["work"].as_str().unwrap().to_string();
+    let sub = worker_submits(&e.market(), &work, "example/app", 7, WORKER);
+    let c = e.ok("central", &["task", "collect", "W-1"]);
+    assert_eq!(
+        (&c["state"], &c["review"]),
+        (&json!("collected"), &Value::Null),
+        "{c}"
+    );
+    let r = e.refusal(&["task", "confirm", "W-1"]);
+    assert_eq!(r["reason"], "not_ready", "no review is delivered yet: {r}");
+
+    let review_task = review_delivers(
+        &e,
+        &run,
+        REVIEWER,
+        &json!([{"submissionId": sub, "worker": WORKER, "share": 10000}]),
+    );
+    let a = e.ok("central", &["task", "confirm", "W-1"]);
+    assert_eq!(
+        (&a["review_accepted"], &a["paid"]),
+        (&json!(true), &json!(false)),
+        "{a}"
+    );
+    let accepts = market_calls(&e, &["task", "accept"]);
+    assert_eq!(accepts.len(), 1, "{accepts:?}");
+    assert_eq!(
+        arg_after(&accepts[0], "accept"),
+        review_task,
+        "the review task, not the work"
+    );
+    assert_eq!(
+        arg_after(&accepts[0], "--worker"),
+        REVIEWER,
+        "the reviewer who delivered"
+    );
+    assert!(
+        market_calls(&e, &["payout", "confirm"]).is_empty(),
+        "the worker isn't paid yet"
+    );
+
+    let c = e.ok("central", &["task", "collect", "W-1"]);
+    assert_eq!(
+        (&c["review"]["verdict"], &c["review"]["submission"]),
+        (&json!("approve"), &json!(sub)),
+        "{c}"
+    );
+    let o = settle(&e, &review_settlement(&e, "W-1", REVIEWER, &sub));
+    assert_eq!(o.status.code(), Some(0), "{}", line(&o));
+
+    let p = e.ok("central", &["task", "confirm", "W-1"]);
+    assert_eq!(
+        (&p["paid"], &p["sent"], &p["payout"]["state"]),
+        (&json!(true), &json!(true), &json!("verified")),
+        "{p}"
+    );
+    assert_eq!(
+        (&p["payout"]["currency"], &p["payout"]["market"]["currency"]),
+        (&json!("OUSD"), &json!("OUSD")),
+        "{p}"
+    );
+    assert_eq!(
+        market_calls(&e, &["payout", "confirm"]).len(),
+        1,
+        "one payout confirm"
+    );
+    assert_eq!(p["merge_card"]["filed"], true, "{p}");
+    let again = e.ok("central", &["task", "confirm", "W-1"]);
+    assert_eq!(again["already"], true, "{again}");
+    assert_eq!(
+        market_calls(&e, &["payout", "confirm"]).len(),
+        1,
+        "a confirm never pays twice"
+    );
+
+    let todos = e.ok("central", &["todo", "list"]);
+    let cards: Vec<&Value> = todos
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|t| t["task"] == "W-1#1")
+        .collect();
+    assert_eq!(cards.len(), 1, "{todos}");
+    assert_eq!(
+        cards[0]["merge"],
+        json!({"url": "https://github.com/example/app/pull/7", "head": HEAD}),
+        "{todos}"
+    );
+    assert_eq!(
+        (&cards[0]["domain"], &cards[0]["owner"]),
+        (&json!("api"), &json!("api")),
+        "owned by the dispatching domain"
+    );
+    let row = e.ok("central", &["task", "show", "W-1"]);
+    assert_eq!(row["merge_todo"], cards[0]["id"], "{row}");
+    let events = e.refused_events();
+    assert_eq!(events.len(), 1, "only the early confirm: {events:?}");
+    assert_eq!(events[0]["reason"], "not_ready", "{events:?}");
+}
+
+fn a_workflow_never_goes_out_under_the_class_floor() {
+    let e = Env::new("workflow-floor");
+    use_project(&e);
+    for (k, v) in [
+        ("strategies.wf.trust.floor.min_completed_jobs", "0"),
+        ("strategies.wf.trust.floor.min_rating", "0"),
+    ] {
+        e.ok("central", &["config", "set", k, v]);
+    }
+    let r: Value = line(&dispatch_wf(&e, "W-F", &json!({})));
+    assert_eq!(
+        (&r["ok"], &r["reason"]),
+        (&json!(false), &json!("reviewer_below_floor")),
+        "{r}"
+    );
+    assert!(
+        e.calls().is_empty(),
+        "nothing reached the market: {:?}",
+        e.calls()
+    );
+    let events = e.refused_events();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(
+        (&events[0]["reason"], &events[0]["verb"], &events[0]["key"]),
+        (
+            &json!("reviewer_below_floor"),
+            &json!("dispatch"),
+            &json!("W-F")
+        ),
+        "{events:?}"
+    );
+
+    for (k, v) in [
+        ("strategies.wf.trust.floor.min_completed_jobs", "5"),
+        ("strategies.wf.trust.classes.guarded.reviewer", "named"),
+        ("strategies.wf.trust.classes.guarded.reviewers", REVIEWER),
+    ] {
+        e.ok("central", &["config", "set", k, v]);
+    }
+    let o = dispatch_wf(&e, "W-G", &json!({"class": "guarded"}));
+    assert_eq!(o.status.code(), Some(1), "a named class is refused");
+    assert!(
+        line(&o)["error"].as_str().unwrap().contains("eligible"),
+        "{}",
+        line(&o)
+    );
+    assert!(
+        e.calls().is_empty(),
+        "a named class posts nothing through a workflow"
+    );
+}
+
+fn a_reviewer_below_the_floor_is_never_accepted() {
+    let e = Env::new("workflow-low");
+    use_project(&e);
+    reviewer_record(&e.market(), REVIEWER, 2, Some(4.5));
+    let d = line(&dispatch_wf(&e, "W-L", &json!({})));
+    let run = d["handle"].as_str().unwrap().to_string();
+    let work = run_of(&e, &run)["work"].as_str().unwrap().to_string();
+    let sub = worker_submits(&e.market(), &work, "example/app", 7, WORKER);
+    review_delivers(
+        &e,
+        &run,
+        REVIEWER,
+        &json!([{"submissionId": sub, "worker": WORKER, "share": 10000}]),
+    );
+    let r = e.refusal(&["task", "confirm", "W-L"]);
+    assert_eq!(
+        (&r["reason"], &r["sent"]),
+        (&json!("reviewer_below_floor"), &json!(false)),
+        "{r}"
+    );
+    assert!(
+        market_calls(&e, &["task", "accept"]).is_empty(),
+        "the review isn't accepted"
+    );
+    assert!(
+        market_calls(&e, &["payout", "confirm"]).is_empty(),
+        "nothing is paid"
+    );
+    let events = e.refused_events();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["reason"], "reviewer_below_floor", "{events:?}");
+}
+
+fn a_moved_head_blocks_the_merge_card_and_the_payout() {
+    let e = Env::new("workflow-moved");
+    use_project(&e);
+    merge_enabled(&e);
+    reviewer_record(&e.market(), REVIEWER, 12, Some(4.25));
+    reviewed_workflow(&e, "W-M");
+    e.set_head(MOVED);
+    let r = e.refusal(&["task", "confirm", "W-M"]);
+    assert_eq!(
+        (&r["reason"], &r["sent"]),
+        (&json!("head_moved"), &json!(false)),
+        "{r}"
+    );
+    assert!(
+        market_calls(&e, &["payout", "confirm"]).is_empty(),
+        "nothing is paid"
+    );
+    let todos = e.ok("central", &["todo", "list"]);
+    assert_eq!(todos, json!([]), "no merge card for a head that moved");
+    let row = e.ok("central", &["task", "show", "W-M"]);
+    assert!(
+        row["payout"].is_null() && row.get("merge_todo").is_none(),
+        "{row}"
+    );
+}
+
+fn a_payout_proposal_that_is_not_the_review_is_refused() {
+    let e = Env::new("workflow-mismatch");
+    use_project(&e);
+    reviewer_record(&e.market(), REVIEWER, 12, Some(4.25));
+    let run = reviewed_workflow(&e, "W-X");
+    let mut r = run_of(&e, &run);
+    r["proposals"][0]["accept"]["winners"][0]["worker"] = json!(OTHER);
+    mock::workflow::write(&e.market(), "runs", &run, &r);
+    let x = e.refusal(&["task", "confirm", "W-X"]);
+    assert_eq!(
+        (&x["reason"], &x["sent"]),
+        (&json!("payout_mismatch"), &json!(false)),
+        "{x}"
+    );
+    assert!(
+        market_calls(&e, &["payout", "confirm"]).is_empty(),
+        "nothing is paid"
+    );
+    let row = e.ok("central", &["task", "show", "W-X"]);
+    assert!(row["payout"].is_null(), "the claim is released: {row}");
+
+    let mut r = run_of(&e, &run);
+    r["proposals"][0]["accept"]["winners"] =
+        json!([{"submissionId": "other", "worker": OTHER, "share": 10000}]);
+    mock::workflow::write(&e.market(), "runs", &run, &r);
+    let x = e.refusal(&["task", "confirm", "W-X"]);
+    assert_eq!(
+        x["reason"], "payout_mismatch",
+        "the review now chooses another entry: {x}"
+    );
+    assert!(
+        market_calls(&e, &["payout", "confirm"]).is_empty(),
+        "nothing is paid"
     );
 }

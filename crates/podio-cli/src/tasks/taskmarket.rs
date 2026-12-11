@@ -13,18 +13,43 @@ use super::adapter::{self, Refusal, Reply, Verb};
 use super::strategy::TaskMarket;
 use crate::messages::time;
 
+mod workflow;
+
 const DESCRIPTION_MAX: usize = 10_000;
-const USDC_DECIMALS: usize = 6;
+const DECIMALS: usize = 6;
 const MAX_HOURS: u64 = 365 * 24;
 
 pub(crate) fn call(tm: &TaskMarket, verb: Verb, request: &Value, limit: Duration) -> Reply {
-    match verb {
-        Verb::Dispatch => dispatch(tm, request, limit),
-        Verb::Status => status(tm, handle(request)?, limit),
-        Verb::Collect => collect(tm, handle(request)?, limit),
-        Verb::Confirm => confirm(tm, request, limit),
-        Verb::Cancel => cancel(tm, request, limit),
+    // A project strategy's handle is its workflow run's id; a plain task's is the 0x task id.
+    match (verb, run_of(request)) {
+        (Verb::Dispatch, _) if tm.project.is_some() => workflow::dispatch(tm, request, limit),
+        (Verb::Dispatch, _) => dispatch(tm, request, limit),
+        (Verb::Status, Some(run)) => workflow::status(tm, run, limit),
+        (Verb::Collect, Some(run)) => workflow::collect(tm, run, limit),
+        (Verb::Confirm, Some(run)) => workflow::confirm(tm, run, request, limit),
+        (Verb::Cancel, Some(run)) => workflow::cancel(tm, run, request, limit),
+        (Verb::AcceptReview, Some(run)) => workflow::accept_review(tm, run, request, limit),
+        (Verb::Status, None) => status(tm, handle(request)?, limit),
+        (Verb::Collect, None) => collect(tm, handle(request)?, limit),
+        (Verb::Confirm, None) => confirm(tm, request, limit),
+        (Verb::Cancel, None) => cancel(tm, request, limit),
+        (Verb::AcceptReview, None) => Err(Refusal::new(
+            "only a project workflow's review step is accepted by podio; a plain task has none",
+        )),
     }
+}
+
+fn run_of(request: &Value) -> Option<&str> {
+    request["handle"].as_str().filter(|h| {
+        h.len() == 36
+            && h.bytes().enumerate().all(|(i, b)| {
+                if [8, 13, 18, 23].contains(&i) {
+                    b == b'-'
+                } else {
+                    b.is_ascii_hexdigit()
+                }
+            })
+    })
 }
 
 fn handle(request: &Value) -> Result<&str, Refusal> {
@@ -85,23 +110,35 @@ fn cli(tm: &TaskMarket, args: &[&str], key: Option<&str>, limit: Duration) -> Re
     }
 }
 
-/// `amount` in USDC base units, or None when it isn't a positive amount USDC can hold.
+/// The payment token a Task Market network pays in; each has 6 decimals.
+pub(crate) fn token(network: &str) -> Result<&'static str, Refusal> {
+    match network {
+        "base" | "base-sepolia" | "solana" | "solana-devnet" => Ok("USDC"),
+        "tempo" | "tempo-testnet" => Ok("OUSD"),
+        "robinhood" | "robinhood-testnet" => Ok("USDG"),
+        other => Err(Refusal::new(format!(
+            "podio doesn't know the payment token of Task Market network {other}"
+        ))),
+    }
+}
+
+/// `amount` in the payment token's base units, or None when it isn't a positive amount the token holds.
 pub(crate) fn base_units(amount: &str) -> Option<u128> {
     let (whole, frac) = amount.split_once('.').unwrap_or((amount, ""));
-    if whole.is_empty() || frac.len() > USDC_DECIMALS || !crate::settings::is_amount(amount) {
+    if whole.is_empty() || frac.len() > DECIMALS || !crate::settings::is_amount(amount) {
         return None;
     }
-    let scaled = format!("{whole}{frac:0<USDC_DECIMALS$}");
+    let scaled = format!("{whole}{frac:0<DECIMALS$}");
     scaled.parse::<u128>().ok().filter(|&n| n > 0)
 }
 
-/// USDC base units as a decimal amount, without trailing zeros.
+/// Payment-token base units as a decimal amount, without trailing zeros.
 pub(crate) fn decimal(units: &str) -> Option<String> {
     if units.is_empty() || !units.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let padded = format!("{units:0>width$}", width = USDC_DECIMALS + 1);
-    let (whole, frac) = padded.split_at(padded.len() - USDC_DECIMALS);
+    let padded = format!("{units:0>width$}", width = DECIMALS + 1);
+    let (whole, frac) = padded.split_at(padded.len() - DECIMALS);
     let whole = whole.trim_start_matches('0');
     let whole = if whole.is_empty() { "0" } else { whole };
     let frac = frac.trim_end_matches('0');
@@ -186,7 +223,15 @@ fn hours(task: &Task, tm: &TaskMarket) -> Result<u64, Refusal> {
     Ok(h)
 }
 
-fn dispatch(tm: &TaskMarket, request: &Value, limit: Duration) -> Reply {
+/// What one dispatch posts, checked before anything is sent.
+struct Posting {
+    task: Task,
+    units: u128,
+    text: String,
+    hours: String,
+}
+
+fn posting(tm: &TaskMarket, request: &Value) -> Result<Posting, Refusal> {
     let task = Task::from_json(&request["task"].to_string())
         .map_err(|e| Refusal::new(format!("task: {e}")))?;
     if task.disclosure == Disclosure::Private {
@@ -198,15 +243,16 @@ fn dispatch(tm: &TaskMarket, request: &Value, limit: Duration) -> Reply {
         .reward
         .as_ref()
         .ok_or_else(|| Refusal::new("a Task Market task needs a reward"))?;
-    if reward.currency != "USDC" {
+    let paid_in = token(&tm.network)?;
+    if reward.currency != paid_in {
         return Err(Refusal::new(format!(
-            "Task Market pays in USDC; the task's reward is in {}",
-            reward.currency
+            "Task Market on {} pays in {paid_in}; the task's reward is in {}",
+            tm.network, reward.currency
         )));
     }
     let units = base_units(&reward.amount).ok_or_else(|| {
         Refusal::new(format!(
-            "reward {}: a positive amount with at most {USDC_DECIMALS} decimals",
+            "reward {}: a positive amount with at most {DECIMALS} decimals",
             reward.amount
         ))
     })?;
@@ -214,7 +260,7 @@ fn dispatch(tm: &TaskMarket, request: &Value, limit: Duration) -> Reply {
         let cap_units = base_units(cap).unwrap_or(0);
         if units > cap_units {
             return Err(Refusal::new(format!(
-                "reward {} USDC is over the strategy's runner cap of {cap}",
+                "reward {} {paid_in} is over the strategy's runner cap of {cap}",
                 reward.amount
             )));
         }
@@ -229,6 +275,22 @@ fn dispatch(tm: &TaskMarket, request: &Value, limit: Duration) -> Reply {
         )));
     }
     let hours = hours(&task, tm)?.to_string();
+    Ok(Posting {
+        task,
+        units,
+        text,
+        hours,
+    })
+}
+
+fn dispatch(tm: &TaskMarket, request: &Value, limit: Duration) -> Reply {
+    let Posting {
+        task,
+        units,
+        text,
+        hours,
+    } = posting(tm, request)?;
+    let reward = task.reward.as_ref().expect("posting checks the reward");
     let accept = format!(
         "pull_request:required,repo={},baseBranch={}",
         task.repo, task.base.git_ref
@@ -422,11 +484,15 @@ fn trust_of(tm: &TaskMarket, reviewer: &str, limit: Duration) -> Reply {
     }))
 }
 
-fn collect(tm: &TaskMarket, handle: &str, limit: Duration) -> Reply {
-    let task = cli(tm, &["task", "get", handle], None, limit)?;
-    let state = state_of(&task)?;
-    let page = cli(tm, &["task", "submissions", handle], None, limit)?;
-    let subs: Vec<Value> = match page {
+/// `task get` and `task submissions` for one task.
+fn task_and_entries(
+    tm: &TaskMarket,
+    id: &str,
+    limit: Duration,
+) -> Result<(Value, Vec<Value>), Refusal> {
+    let task = cli(tm, &["task", "get", id], None, limit)?;
+    let page = cli(tm, &["task", "submissions", id], None, limit)?;
+    let subs = match page {
         Value::Array(a) => a,
         Value::Object(ref o) => o
             .get("submissions")
@@ -435,13 +501,40 @@ fn collect(tm: &TaskMarket, handle: &str, limit: Duration) -> Reply {
             .unwrap_or_default(),
         _ => Vec::new(),
     };
+    Ok((task, subs))
+}
+
+fn collect(tm: &TaskMarket, handle: &str, limit: Duration) -> Reply {
+    let (task, subs) = task_and_entries(tm, handle, limit)?;
+    let state = state_of(&task)?;
     let won = winner(&task, &subs);
+    let (submissions, deliverable) = entries(&subs, won.as_deref());
+    let review = review_of(&task, won.as_deref());
+    let reviewer_trust = match review["reviewer"].as_str() {
+        Some(reviewer) => trust_of(tm, reviewer, limit)?,
+        None => Value::Null,
+    };
+    let payout = payout(&task, token(&tm.network)?);
+    Ok(json!({
+        "state": state,
+        "deliverable": deliverable,
+        "submissions": submissions,
+        "review": review,
+        "payout": payout,
+        "reviewer_trust": reviewer_trust,
+        "payout_mode": if evaluator(&task).is_some() { "auto" } else { "confirm" },
+        "market": market(&task),
+    }))
+}
+
+/// Each submission as the adapter reports it, and the winner's pull request as the deliverable.
+fn entries(subs: &[Value], won: Option<&str>) -> (Vec<Value>, Value) {
     let mut deliverable = Value::Null;
     let submissions: Vec<Value> = subs
         .iter()
         .map(|s| {
             let id = s["id"].as_str().unwrap_or_default();
-            let is_winner = won.as_deref() == Some(id);
+            let is_winner = won == Some(id);
             let pr = pull_request(s);
             if is_winner {
                 deliverable = pr.clone();
@@ -460,26 +553,11 @@ fn collect(tm: &TaskMarket, handle: &str, limit: Duration) -> Reply {
             Value::Object(o)
         })
         .collect();
-    let review = review_of(&task, won.as_deref());
-    let reviewer_trust = match review["reviewer"].as_str() {
-        Some(reviewer) => trust_of(tm, reviewer, limit)?,
-        None => Value::Null,
-    };
-    let payout = payout(&task);
-    Ok(json!({
-        "state": state,
-        "deliverable": deliverable,
-        "submissions": submissions,
-        "review": review,
-        "payout": payout,
-        "reviewer_trust": reviewer_trust,
-        "payout_mode": if evaluator(&task).is_some() { "auto" } else { "confirm" },
-        "market": market(&task),
-    }))
+    (submissions, deliverable)
 }
 
 /// The market's payout record: the primary award, or the winning submission an older API shows.
-fn payout(task: &Value) -> Value {
+fn payout(task: &Value, token: &str) -> Value {
     let award = task["awards"]
         .as_array()
         .and_then(|a| {
@@ -501,7 +579,7 @@ fn payout(task: &Value) -> Value {
         "submission": award["submissionId"],
         "to": award["workerAddress"],
         "amount": gross.and_then(decimal),
-        "currency": "USDC",
+        "currency": token,
         "worker_payment": award["workerPayment"].as_str().and_then(decimal),
         "platform_fee": award["platformFee"].as_str().and_then(decimal),
     })
@@ -547,7 +625,7 @@ fn confirm(tm: &TaskMarket, request: &Value, limit: Duration) -> Reply {
         limit,
     )?;
     let task = cli(tm, &["task", "get", handle], None, limit)?;
-    let payout = payout(&task);
+    let payout = payout(&task, token(&tm.network)?);
     Ok(json!({
         "state": state_of(&task)?,
         "ref": payout["ref"],
@@ -599,6 +677,8 @@ mod tests {
             duration: 72 * 3600,
             runner_cap: Some("5".into()),
             evaluator: None,
+            project: None,
+            review_reward: None,
         }
     }
 

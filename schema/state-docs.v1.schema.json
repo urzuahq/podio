@@ -549,6 +549,21 @@
             }
           ]
         },
+        "project": {"type": ["integer", "null"], "minimum": 1},
+        "review_accept": {
+          "type": "object",
+          "required": ["submission", "worker", "key", "by", "at"],
+          "properties": {
+            "submission": {"type": "string", "minLength": 1},
+            "worker": {"type": "string", "minLength": 1},
+            "ref": {"$ref": "#/$defs/optString"},
+            "key": {"type": "string"},
+            "by": {"type": "string"},
+            "at": {"$ref": "#/$defs/time"}
+          },
+          "additionalProperties": false
+        },
+        "merge_todo": {"type": "integer", "minimum": 1},
         "settlement": {"type": "string", "pattern": "^r_[0-9a-f]{64}$"},
         "reason_code": {"type": ["string", "null"], "minLength": 1},
         "reward": {

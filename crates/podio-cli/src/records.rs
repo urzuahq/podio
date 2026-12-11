@@ -26,7 +26,7 @@ mod pr;
 pub(crate) mod ready;
 mod risk;
 mod thread;
-mod todo;
+pub(crate) mod todo;
 pub(crate) mod tz;
 mod usage;
 

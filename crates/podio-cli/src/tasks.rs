@@ -261,12 +261,16 @@ fn track_record_said(code: &str) -> &'static str {
 fn said(what: &str, refusal: &Refusal, extra: Value) -> Failure {
     let mut o = Map::new();
     o.insert("ok".into(), json!(false));
-    let error = match refusal.track_record() {
-        Some(code) => {
+    let error = match (refusal.track_record(), refusal.reason()) {
+        (Some(code), _) => {
             o.insert("reason".into(), json!(code));
             format!("{what}: {}: {}", track_record_said(code), refusal.message)
         }
-        None => format!("{what}: {}", refusal.message),
+        (None, Some(code)) => {
+            o.insert("reason".into(), json!(code));
+            format!("{what}: {}", refusal.message)
+        }
+        (None, None) => format!("{what}: {}", refusal.message),
     };
     o.insert("error".into(), json!(error));
     if !refusal.detail.is_null() {
@@ -364,7 +368,7 @@ fn dispatch(
     }
     let reply =
         adapter::call(provider, Verb::Dispatch, &request, strategy.timeout).map_err(|r| {
-            if let Some(code) = r.track_record() {
+            if let Some(code) = r.reason() {
                 log_refused(
                     ctx,
                     &task.id,
@@ -402,6 +406,7 @@ fn dispatch(
         "reward": task.reward.as_ref().map(|r| json!({"amount": r.amount, "currency": r.currency})),
         "state": "dispatched", "deliverable": null, "reviewer": null, "payout_ref": null,
         "market": market, "class": task.class, "review_policy": policy,
+        "project": match provider { strategy::Provider::TaskMarket(tm) => json!(tm.project), strategy::Provider::Command(_) => Value::Null },
         "dispatched_at": now, "updated": now,
     });
     let written = crate::records::write(ctx, |st, _| {

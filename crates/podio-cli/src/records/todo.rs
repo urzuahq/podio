@@ -320,6 +320,40 @@ pub(super) fn run(verb: Verb, ctx: &Ctx) -> Res {
     Ok(())
 }
 
+/// Files the Merge card for a confirmed outsourced task, as `todo add --merge <url>@<head>` does,
+/// owned by the domain that dispatched it. One card per task attempt: a re-run finds it.
+pub(crate) fn merge_card(
+    ctx: &Ctx,
+    task: &str,
+    attempt: u64,
+    domain: &str,
+    url: &str,
+    head: &str,
+) -> Res<Value> {
+    let target = format!("{url}@{head}");
+    let probe = Probe::fetch(merge_repo(&target));
+    let tag = format!("{task}#{attempt}");
+    super::write(ctx, |st, _| {
+        if let Some(t) = st
+            .list(Collection::Todos)
+            .iter()
+            .find(|t| text(t, "task") == Some(tag.as_str()))
+        {
+            return Ok(json!({"filed": true, "already": true, "id": t["id"]}));
+        }
+        let merge = parse_merge(&target, &probe)?;
+        let id = st.next_id();
+        let card = json!({
+            "id": id, "since": now(), "task": tag, "domain": domain, "owner": domain, "merge": merge,
+            "title": format!("Merge the reviewed pull request of task {task}"),
+            "why": format!("podio task confirm verified task {task} (attempt {attempt}) by its review at {head}; merge exactly that head"),
+        });
+        let recorded = super::pr::record_unclassified(st, url, Some(domain));
+        st.list_mut(Collection::Todos).push(card);
+        Ok(json!({"filed": true, "already": false, "id": id, "recorded": recorded}))
+    })
+}
+
 fn settle_cmd(
     st: &mut podio_state::State,
     actor: &podio_state::Actor,

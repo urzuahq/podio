@@ -631,6 +631,20 @@ pub(crate) static KEYS: &[Key] = &[
         "the wallet named as evaluator on each task the taskmarket provider posts; its verdict reviews and pays the task",
     ),
     key(
+        "strategies.<name>.project",
+        Kind::Integer { min: 1, max: u64::MAX },
+        "null",
+        Where::Scope,
+        "the Task Market project the taskmarket provider posts through, as a workflow whose work step a review step gates",
+    ),
+    key(
+        "strategies.<name>.review_reward",
+        Kind::Amount,
+        "null",
+        Where::Scope,
+        "what the review step of a project workflow pays its reviewer, from the project budget",
+    ),
+    key(
         "strategies.<name>.spend.budget",
         Kind::Amount,
         "null",

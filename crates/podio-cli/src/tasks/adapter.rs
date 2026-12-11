@@ -19,6 +19,8 @@ pub(crate) enum Verb {
     Collect,
     Confirm,
     Cancel,
+    /// The owner accepts a delivered review, which pays the reviewer and not the worker.
+    AcceptReview,
 }
 
 impl Verb {
@@ -29,6 +31,7 @@ impl Verb {
             Verb::Collect => "collect",
             Verb::Confirm => "confirm",
             Verb::Cancel => "cancel",
+            Verb::AcceptReview => "accept_review",
         }
     }
 }
@@ -74,7 +77,19 @@ impl Refusal {
             .into_iter()
             .find(|c| given("reason") == Some(c) || given("code") == Some(c))
     }
+
+    /// The reason code the refusal carries, when it is one podio logs.
+    pub(crate) fn reason(&self) -> Option<&'static str> {
+        self.track_record().or_else(|| {
+            [review::REVIEWER_BELOW_FLOOR, PAYOUT_MISMATCH]
+                .into_iter()
+                .find(|c| self.detail.get("reason").and_then(Value::as_str) == Some(c))
+        })
+    }
 }
+
+/// The reason code for a payout the market would send that isn't the one podio checked.
+pub(crate) const PAYOUT_MISMATCH: &str = "payout_mismatch";
 
 pub(crate) type Reply = Result<Value, Refusal>;
 
@@ -185,7 +200,7 @@ fn check(verb: Verb, v: &Value) -> Result<(), String> {
                 Some(t) => review::ReviewerTrust::from_value(t).map(|_| ()),
             }
         }
-        Verb::Confirm | Verb::Cancel if text("state").is_none() => {
+        Verb::Confirm | Verb::Cancel | Verb::AcceptReview if text("state").is_none() => {
             Err(format!("{} needs a state", verb.name()))
         }
         _ => Ok(()),
