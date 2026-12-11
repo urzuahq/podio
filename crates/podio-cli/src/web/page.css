@@ -94,6 +94,7 @@ details.domain { background: var(--surface); border: 1px solid var(--line); bord
 button.armed { background: var(--warn-soft); border-color: var(--warn); color: var(--warn); }
 button.go { font-weight: 650; border-color: var(--good); background: var(--good-soft); color: var(--good); }
 button.go:disabled { border-color: var(--line); background: transparent; color: var(--muted); opacity: 1; }
+button.go.armed { background: var(--warn-soft); border-color: var(--warn); color: var(--warn); }
 button.merge-anyway { border-color: var(--bad); background: transparent; color: var(--bad); font-size: 13px; }
 button.merge-anyway.armed { background: var(--bad-soft); }
 button.theme { margin-left: auto; font-size: 12px; padding: 1px 8px; }
