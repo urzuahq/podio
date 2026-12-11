@@ -318,6 +318,33 @@ fn review_of(p: &Value, reviewer: Option<&str>) -> Value {
     json!({"reviewer": reviewer, "verdict": verdict, "submission": submission})
 }
 
+/// A proposal the market holds for the work task but hasn't paid, as collect reports it. It names
+/// no `to` and no `ref`, so confirm never reads it as a settled payout.
+fn proposed(p: &Value) -> Value {
+    let pair = |x: &Value| json!({"worker": x["worker"], "submission": x["submissionId"]});
+    let winners: Vec<Value> = p["accept"]["winners"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|w| {
+            let mut v = pair(w);
+            v["share"] = w["share"].clone();
+            v
+        })
+        .collect();
+    let rejects: Vec<Value> = p["refund"]["rejects"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(pair)
+        .collect();
+    json!({
+        "state": "proposed", "proposal": p["proposalId"], "kind": p["kind"], "status": p["status"],
+        "mode": p["mode"], "task": p["taskId"], "review_submission": p["reviewSubmissionId"],
+        "winners": winners, "rejects": rejects,
+    })
+}
+
 fn live(subs: &[Value]) -> Option<&Value> {
     subs.iter()
         .filter(|s| s["rejectedAt"].is_null())
@@ -379,12 +406,16 @@ pub(super) fn collect(tm: &TaskMarket, run: &str, limit: Duration) -> Reply {
         m["proposal"] = json!({"id": p["proposalId"], "status": p["status"], "kind": p["kind"],
                                "winners": p["accept"]["winners"], "reason": p["reason"]});
     }
+    let mut paid = payout(&task, token(&tm.network)?);
+    if paid.is_null() && p.is_object() {
+        paid = proposed(&p);
+    }
     Ok(json!({
         "state": state_of(&task)?,
         "deliverable": deliverable,
         "submissions": submissions,
         "review": review,
-        "payout": payout(&task, token(&tm.network)?),
+        "payout": paid,
         "reviewer_trust": reviewer_trust,
         "payout_mode": "confirm",
         "market": m,

@@ -166,6 +166,14 @@ fn main() {
             "a_payout_proposal_that_is_not_the_review_is_refused",
             a_payout_proposal_that_is_not_the_review_is_refused,
         ),
+        (
+            "collect_reports_the_pending_proposal_and_sends_nothing",
+            collect_reports_the_pending_proposal_and_sends_nothing,
+        ),
+        (
+            "confirm_waits_briefly_for_the_payout_it_sent",
+            confirm_waits_briefly_for_the_payout_it_sent,
+        ),
     ];
     let filter: Vec<String> = std::env::args()
         .skip(1)
@@ -275,7 +283,21 @@ mod mock {
         match rest.as_slice() {
             ["task", "create", ..] => create(dir, args, key.as_deref()),
             ["task", "get", id] => match load(dir, id) {
-                Some(t) => ok(detail(&t), None),
+                Some(mut t) => {
+                    if let Some(n) = t["award_after"].as_u64() {
+                        if n == 0 {
+                            let obj = t.as_object_mut().unwrap();
+                            obj.remove("award_after");
+                            let held = obj.remove("held_awards").unwrap();
+                            obj.insert("awards".into(), held);
+                            obj.insert("status".into(), json!("completed"));
+                        } else {
+                            t["award_after"] = json!(n - 1);
+                        }
+                        save(dir, &t);
+                    }
+                    ok(detail(&t), None)
+                }
                 None => fail(&format!(
                     "Task not found: {id} (or this is a private task you don't have access to)"
                 )),
@@ -788,13 +810,23 @@ mod mock {
                     save(dir, &t);
                     return ok(json!({"proposalId": pid, "txHash": "0xfe0d"}), key);
                 }
-                t["status"] = json!("completed");
-                t["awards"] = json!([{
+                let held = fs::read_to_string(dir.join("award-after"))
+                    .ok()
+                    .and_then(|n| n.trim().parse::<u64>().ok());
+                let (status, slot) = match held {
+                    Some(_) => ("open", "held_awards"),
+                    None => ("completed", "awards"),
+                };
+                t["status"] = json!(status);
+                t[slot] = json!([{
                     "workerAddress": w["worker"].as_str().unwrap().to_lowercase(), "rank": 1, "isPrimary": true,
                     "grossAmount": t["reward"], "workerPayment": t["reward"],
                     "settlementTxHash": "0x5ea1000000000000000000000000000000000000000000000000000000000001",
                     "submissionId": w["submissionId"],
                 }]);
+                if let Some(n) = held {
+                    t["award_after"] = json!(n);
+                }
                 save(dir, &t);
                 return ok(json!({"proposalId": pid, "txHash": "0x5ea1"}), key);
             }
@@ -3433,6 +3465,86 @@ fn a_moved_head_blocks_the_merge_card_and_the_payout() {
         row["payout"].is_null() && row.get("merge_todo").is_none(),
         "{row}"
     );
+}
+
+fn collect_reports_the_pending_proposal_and_sends_nothing() {
+    let e = Env::new("workflow-proposed");
+    use_project(&e);
+    reviewer_record(&e.market(), REVIEWER, 12, Some(4.25));
+    let run = reviewed_workflow(&e, "W-P");
+    let p = run_of(&e, &run)["proposals"][0].clone();
+    let c = e.ok("central", &["task", "collect", "W-P"]);
+    let sub = &p["accept"]["winners"][0]["submissionId"];
+    assert_eq!(
+        c["payout"],
+        json!({"state": "proposed", "proposal": p["proposalId"], "kind": "payout",
+               "status": "pending", "mode": "confirm", "task": p["taskId"],
+               "review_submission": p["reviewSubmissionId"],
+               "winners": [{"worker": WORKER, "submission": sub, "share": 10000}], "rejects": []}),
+        "{c}"
+    );
+    let row = e.ok("central", &["task", "show", "W-P"]);
+    assert!(
+        row["payout"].is_null() && row["payout_ref"].is_null(),
+        "{row}"
+    );
+
+    let (run, work) = rejected_workflow(&e, "W-PR");
+    let p = run_of(&e, &run)["proposals"][0].clone();
+    let c = e.ok("central", &["task", "collect", "W-PR"]);
+    assert_eq!(
+        (
+            &c["payout"]["kind"],
+            &c["payout"]["status"],
+            &c["payout"]["proposal"]
+        ),
+        (&json!("refund"), &json!("pending"), &p["proposalId"]),
+        "{c}"
+    );
+    assert_eq!(c["payout"]["task"], json!(work), "{c}");
+    assert_eq!(c["payout"]["rejects"][0]["worker"], WORKER, "{c}");
+    assert!(
+        market_calls(&e, &["payout", "confirm"]).is_empty()
+            && market_calls(&e, &["workflow", "cancel"]).is_empty(),
+        "collect sends nothing"
+    );
+}
+
+fn confirm_waits_briefly_for_the_payout_it_sent() {
+    let e = Env::new("workflow-slow-payout");
+    use_project(&e);
+    reviewer_record(&e.market(), REVIEWER, 12, Some(4.25));
+    reviewed_workflow(&e, "W-S");
+    fs::write(e.market().join("award-after"), "2").unwrap();
+    let p = e.ok("central", &["task", "confirm", "W-S"]);
+    assert_eq!(
+        (&p["paid"], &p["sent"], &p["payout"]["state"]),
+        (&json!(true), &json!(true), &json!("verified")),
+        "{p}"
+    );
+    assert_eq!(
+        market_calls(&e, &["payout", "confirm"]).len(),
+        1,
+        "one payout confirm"
+    );
+
+    reviewed_workflow(&e, "W-N");
+    fs::write(e.market().join("award-after"), "1000").unwrap();
+    let o = e.run("central", &["task", "confirm", "W-N"]);
+    assert_eq!(o.status.code(), Some(1), "the payout never showed");
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("shows no payout yet"),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let confirms = market_calls(&e, &["payout", "confirm"]);
+    assert_eq!(confirms.len(), 2, "one confirm per task: {confirms:?}");
+    assert_ne!(
+        confirms[0]["key"], confirms[1]["key"],
+        "each task has its own key"
+    );
+    let row = e.ok("central", &["task", "show", "W-N"]);
+    assert_eq!(row["payout"]["state"], "unverified", "{row}");
 }
 
 fn a_payout_proposal_that_is_not_the_review_is_refused() {
