@@ -246,6 +246,7 @@
       add(el("span", {}, me.login + " may not act from this page."));
     } else if (me.session) {
       add(el("span", {}, "Signed in as " + me.login + " until " + new Date(me.session_expires).toLocaleString()));
+      if (windowOpen()) add(el("span", { class: "muted" }, " · Passkey confirmed until " + new Date(me.stepped_up_until).toLocaleString()));
       const out = el("button", { type: "button" }, "Sign out");
       out.onclick = signOut;
       add(out);
@@ -359,6 +360,9 @@
     } catch (_) { me = null; }
     renderAuth();
   }
+  function windowOpen() {
+    return !!(me && me.stepped_up_until && Date.parse(me.stepped_up_until) > Date.now());
+  }
   const STEP_UP = new Set(["/accept", "/approve", "/apply", "/merge", "/approve-merge", "/merge-batch"]);
   async function stepUp(path, body) {
     const o = await post("/auth/stepup/options", { path, body });
@@ -457,11 +461,17 @@
     const needsStepUp = STEP_UP.has(path) || !!b.dataset.stepup;
     const attempt = async () => {
       if (!needsStepUp) return post(path, body);
+      if (windowOpen()) {
+        const w = await post(path, body);
+        if (!(w.status === 401 && w.out.auth === "step_up_required")) return w;
+      }
       result.textContent = "Confirm with your passkey…";
       const su = await stepUp(path, body);
       if (!su.ok) return su;
       result.textContent = "Working…";
-      return post(path, { ...body, stepup: su.stepup });
+      const r = await post(path, { ...body, stepup: su.stepup });
+      whoami();
+      return r;
     };
     card.dataset.busy = "1";
     busy++;

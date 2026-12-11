@@ -33,6 +33,8 @@ pub(crate) enum Kind {
     Duration {
         never: bool,
     },
+    /// `always`, or a duration.
+    Window,
     Integer {
         min: u64,
         max: u64,
@@ -80,7 +82,7 @@ impl Pairing {
 impl Kind {
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Kind::Duration { .. } => "duration",
+            Kind::Duration { .. } | Kind::Window => "duration",
             Kind::Integer { .. } => "integer",
             Kind::Bool => "bool",
             Kind::Enum(_) | Kind::Freshness => "enum",
@@ -102,6 +104,7 @@ impl Kind {
             Kind::Duration { never: true } => {
                 "a whole number of seconds, a number with s, m, h or d, or never".into()
             }
+            Kind::Window => "always, a whole number of seconds, or a number with s, m, h or d".into(),
             Kind::Integer { min, max } if max == u64::MAX => {
                 format!("a whole number of at least {min}")
             }
@@ -231,6 +234,13 @@ pub(crate) static KEYS: &[Key] = &[
         "\"12h\"",
         Where::Scope,
         "how long a passkey sign-in on the page lasts; the server caps it at 24h",
+    ),
+    key(
+        "page.stepup_ttl",
+        Kind::Window,
+        "\"always\"",
+        Where::Scope,
+        "how long one passkey step-up covers the session's later approvals, accepts and merges; always asks each time, the server caps it at 24h and the session's end",
     ),
     key(
         "page.github_every",
@@ -869,6 +879,7 @@ pub(crate) fn number(v: &Value) -> Option<u64> {
 fn validate(key: &Key, v: &Value) -> Result<(), String> {
     let ok = match key.kind {
         Kind::Duration { never } => duration(v, never).is_some(),
+        Kind::Window => v.as_str() == Some("always") || duration(v, false).is_some(),
         Kind::Integer { min, max } => v.as_u64().is_some_and(|n| (min..=max).contains(&n)),
         Kind::Bool => v.is_boolean(),
         Kind::Enum(words) => v.as_str().is_some_and(|s| words.contains(&s)),
@@ -950,7 +961,9 @@ pub(crate) fn parse_input(key: &Key, text: &str) -> Result<Value, String> {
             .collect::<Vec<_>>()
     };
     let v = match key.kind {
-        Kind::Duration { .. } if !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) => {
+        Kind::Duration { .. } | Kind::Window
+            if !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) =>
+        {
             json!(text.parse::<u64>().map_err(|_| wrong())?)
         }
         Kind::Integer { .. } => json!(text.parse::<u64>().map_err(|_| wrong())?),
@@ -1308,6 +1321,7 @@ mod tests {
             "page.gate_check",
             "page.gate_artifact",
             "page.session_ttl",
+            "page.stepup_ttl",
             "page.github_every",
             "domains.<name>.prs",
             "gates.<name>.timeout",
