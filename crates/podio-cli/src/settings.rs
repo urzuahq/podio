@@ -669,9 +669,9 @@ pub(crate) static KEYS: &[Key] = &[
     key(
         "strategies.<name>.network",
         Kind::Text,
-        "\"base-sepolia\"",
+        "null",
         Where::Scope,
-        "the Task Market network the taskmarket provider posts to",
+        "the Task Market network a dispatch posts to unless --network names one; it needs a block under networks, or the flat keys; unset, dispatch refuses",
     ),
     key(
         "strategies.<name>.cli",
@@ -679,6 +679,48 @@ pub(crate) static KEYS: &[Key] = &[
         "[\"taskmarket\"]",
         Where::Scope,
         "the Task Market CLI and any leading arguments, e.g. node,/path/to/dist/index.js",
+    ),
+    key(
+        "strategies.<name>.networks.<network>.cli",
+        Kind::Names,
+        "null",
+        Where::Scope,
+        "the Task Market CLI on this network; unset uses the strategy's",
+    ),
+    key(
+        "strategies.<name>.networks.<network>.project",
+        Kind::Integer { min: 1, max: u64::MAX },
+        "null",
+        Where::Scope,
+        "the Task Market project on this network the taskmarket provider posts through, as a workflow whose work step a review step gates",
+    ),
+    key(
+        "strategies.<name>.networks.<network>.evaluator",
+        Kind::Address,
+        "null",
+        Where::Scope,
+        "the wallet named as evaluator on each task posted on this network; its verdict reviews and pays the task",
+    ),
+    key(
+        "strategies.<name>.networks.<network>.review_reward",
+        Kind::Amount,
+        "null",
+        Where::Scope,
+        "what the review step of a project workflow on this network pays its reviewer, from the project budget",
+    ),
+    key(
+        "strategies.<name>.networks.<network>.spend.runner_cap",
+        Kind::Amount,
+        "null",
+        Where::Scope,
+        "the largest reward one task dispatched on this network may carry; unset refuses none",
+    ),
+    key(
+        "strategies.<name>.networks.<network>.spend.budget",
+        Kind::Amount,
+        "null",
+        Where::Scope,
+        "the most podio confirms in payouts under this strategy on this network, all its tasks together; unset refuses none",
     ),
     key(
         "strategies.<name>.duration",
@@ -699,35 +741,35 @@ pub(crate) static KEYS: &[Key] = &[
         Kind::Amount,
         "null",
         Where::Scope,
-        "the largest reward one dispatched task may carry; unset refuses none",
+        "the largest reward one dispatched task may carry; unset refuses none; deprecated for a taskmarket strategy, read as its network's block",
     ),
     key(
         "strategies.<name>.evaluator",
         Kind::Address,
         "null",
         Where::Scope,
-        "the wallet named as evaluator on each task the taskmarket provider posts; its verdict reviews and pays the task",
+        "deprecated: read as networks.<network>.evaluator for the strategy's network",
     ),
     key(
         "strategies.<name>.project",
         Kind::Integer { min: 1, max: u64::MAX },
         "null",
         Where::Scope,
-        "the Task Market project the taskmarket provider posts through, as a workflow whose work step a review step gates",
+        "deprecated: read as networks.<network>.project for the strategy's network",
     ),
     key(
         "strategies.<name>.review_reward",
         Kind::Amount,
         "null",
         Where::Scope,
-        "what the review step of a project workflow pays its reviewer, from the project budget",
+        "deprecated: read as networks.<network>.review_reward for the strategy's network",
     ),
     key(
         "strategies.<name>.spend.budget",
         Kind::Amount,
         "null",
         Where::Scope,
-        "the most podio confirms in payouts under this strategy, all tasks together; unset refuses none",
+        "the most podio confirms in payouts under this strategy, all tasks together; unset refuses none; deprecated for a taskmarket strategy, read as its network's block",
     ),
     key(
         "strategies.<name>.payout",
@@ -1320,17 +1362,64 @@ fn entry(r: &Resolved) -> Value {
     Value::Object(o)
 }
 
+const PER_NETWORK: &[&str] = &[
+    "project",
+    "evaluator",
+    "review_reward",
+    "spend.runner_cap",
+    "spend.budget",
+];
+
+/// A taskmarket strategy's flat per-network keys that are set, each with the block key it is
+/// read as: `{key, use}`.
+pub(crate) fn deprecated(meta: &Map<String, Value>) -> Vec<Value> {
+    let Some(strategies) = meta.get("strategies").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for (name, s) in strategies {
+        let kind = s["kind"].as_str().unwrap_or(if name == "outsourced" {
+            "outsourced"
+        } else {
+            ""
+        });
+        if kind != "outsourced" || s["provider"] == "command" {
+            continue;
+        }
+        let network = s["network"].as_str().unwrap_or("<network>");
+        for field in PER_NETWORK {
+            let flat = format!("strategies.{name}.{field}");
+            if at(meta, &flat).is_some_and(|v| !v.is_null()) {
+                found.push(json!({
+                    "key": flat,
+                    "use": format!("strategies.{name}.networks.{network}.{field}"),
+                }));
+            }
+        }
+    }
+    found
+}
+
 fn show(a: &Args, ctx: &Ctx) -> Result<(), String> {
     let meta = scope_meta(ctx)?;
     let repo = repo_doc(a.repo.as_deref())?;
+    let old = deprecated(&meta);
     if let Some(Sub::Get { key }) = &a.cmd {
-        out(&entry(&resolve(key, repo.as_ref(), &meta)?));
+        let mut e = entry(&resolve(key, repo.as_ref(), &meta)?);
+        if let Some(d) = old.iter().find(|d| d["key"] == key.as_str()) {
+            e["deprecated"] = json!(format!("set {} instead", d["use"].as_str().unwrap_or("")));
+        }
+        out(&e);
     } else {
         let keys = KEYS
             .iter()
             .map(|k| resolve(k.name, repo.as_ref(), &meta).map(|r| entry(&r)))
             .collect::<Result<Vec<_>, _>>()?;
-        out(&json!({ "keys": keys }));
+        let mut res = json!({ "keys": keys });
+        if !old.is_empty() {
+            res["deprecated"] = json!(old);
+        }
+        out(&res);
     }
     Ok(())
 }

@@ -414,24 +414,22 @@ fn proposal_pending(fresh: &Value) -> Result<(), Refusal> {
     ))
 }
 
-fn setting(meta: &Map<String, Value>, strategy: &str, field: &str) -> Result<Value, String> {
-    let r = crate::settings::resolve(&format!("strategies.{strategy}.{field}"), None, meta)?;
-    if r.invalid {
-        return Err(r.problems.join("; "));
-    }
-    Ok(r.value)
-}
-
 /// Money podio may already have moved on a row: a payout it started, or one the market reported.
 fn committed(row: &Value) -> bool {
     !row["payout"].is_null() || row["payout_ref"].as_str().is_some_and(|r| !r.is_empty())
 }
 
-/// The runner cap and the strategy's budget (RFC-4 section 3).
-fn within_spend(st: &State, id: &str, strategy: &str, p: &Pinned) -> Result<(), Refusal> {
+/// The runner cap and the strategy's budget (RFC-4 section 3), on the task's own network: a
+/// Task Market strategy's limits and spent total are each network's.
+fn within_spend(st: &State, id: &str, s: &Strategy, p: &Pinned) -> Result<(), Refusal> {
+    let strategy = s.name.as_str();
+    let network = match &s.provider {
+        Some(super::strategy::Provider::TaskMarket(tm)) => Some(tm.network.as_str()),
+        _ => None,
+    };
     let reward = units(&p.amount).unwrap_or(u128::MAX);
     let amount_setting = |field: &str| -> Result<Option<u128>, Refusal> {
-        let v = setting(&st.meta, strategy, field)
+        let v = super::strategy::per_network(&st.meta, strategy, network, field)
             .map_err(|e| Refusal::new(OVER_CAP, format!("strategies.{strategy}.{field}: {e}")))?;
         match v.as_str() {
             None => Ok(None),
@@ -484,6 +482,10 @@ fn within_spend(st: &State, id: &str, strategy: &str, p: &Pinned) -> Result<(), 
         if text(&row["reward"], "currency") != p.currency {
             continue;
         }
+        if network.is_some() && super::strategy::pinned_network(row, &st.meta).as_deref() != network
+        {
+            continue;
+        }
         spent = spent.saturating_add(cost(row));
     }
     let this = st.get(Collection::Tasks, id).map_or(0, review_of);
@@ -497,9 +499,10 @@ fn within_spend(st: &State, id: &str, strategy: &str, p: &Pinned) -> Result<(), 
         return Err(Refusal::new(
             OVER_BUDGET,
             format!(
-                "{} {} already spent under {strategy}, plus this reward of {}{with_review}, is over strategies.{strategy}.spend.budget of {}",
+                "{} {} already spent under {strategy}{}, plus this reward of {}{with_review}, is over strategies.{strategy}.spend.budget of {}",
                 shown(spent),
                 p.currency,
+                network.map(|n| format!(" on {n}")).unwrap_or_default(),
                 p.amount,
                 shown(budget)
             ),
@@ -779,10 +782,12 @@ impl Run<'_> {
 }
 
 fn mode_of(meta: &Map<String, Value>, strategy: &str) -> Result<Mode, String> {
-    Ok(match setting(meta, strategy, "payout")?.as_str() {
-        Some("auto") => Mode::Auto,
-        _ => Mode::Confirm,
-    })
+    Ok(
+        match super::strategy::value(meta, strategy, "payout")?.as_str() {
+            Some("auto") => Mode::Auto,
+            _ => Mode::Confirm,
+        },
+    )
 }
 
 /// The checks on the row, the config and GitHub. `spend` is false for a payout already made.
@@ -806,7 +811,7 @@ fn local_checks(
     };
     let first = first.and_then(|()| {
         if spend {
-            within_spend(st, run.id, &run.strategy.name, p)
+            within_spend(st, run.id, &run.strategy, p)
         } else {
             Ok(())
         }
@@ -1022,7 +1027,7 @@ pub(super) fn confirm(id: &str, ctx: &Ctx) -> Result<(), Failure> {
                 format!("another confirm moved task {id}'s payout to {busy} meanwhile"),
             )));
         }
-        if let Err(r) = within_spend(st, id, &name, &p) {
+        if let Err(r) = within_spend(st, id, &run.strategy, &p) {
             return Ok(Err(r));
         }
         if let Some(r) = st
@@ -1343,7 +1348,12 @@ mod tests {
     #[test]
     fn the_reviewer_is_held_to_the_class_floor() {
         let meta = json!({"strategies": {"outsourced": {"trust": {"classes": {"guarded": {"floor": {"min_completed_jobs": 20}}}}}}});
-        let s = super::super::strategy::resolve("outsourced", meta.as_object().unwrap()).unwrap();
+        let s = super::super::strategy::resolve(
+            "outsourced",
+            meta.as_object().unwrap(),
+            super::super::strategy::On::Pinned("base"),
+        )
+        .unwrap();
         let rec = |jobs: u64, rating: f64| json!({"reviewer": "0xRev", "completed_jobs": jobs, "rating": rating, "source": "t"});
         assert!(admitted(&s, "standard", "0xrev", &rec(5, 3.0)).is_ok());
         let r = admitted(&s, "standard", "0xRev", &rec(4, 5.0)).unwrap_err();

@@ -342,6 +342,10 @@ fn config(fields: &[String], ctx: &Ctx) -> Res {
             res.insert(k.into(), current(&st.meta, k));
         }
         res.extend(policy_of(&st.meta));
+        let old = settings::deprecated(&st.meta);
+        if !old.is_empty() {
+            res.insert("deprecated".into(), Value::Array(old));
+        }
         Ok((res, proposed))
     })?;
     if !proposed.is_empty() {
