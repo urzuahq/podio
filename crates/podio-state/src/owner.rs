@@ -569,6 +569,8 @@ mod tests {
         let web = Actor::Domain("web".into());
         assert!(check_event(&web, "pr.hold", Some(URL)).is_ok());
         assert!(check_event(&web, "pr.after", Some(URL)).is_ok());
+    }
+
     fn scope(meta: Value, msgs: Vec<Value>) -> State {
         let mut st = State::default();
         if let Value::Object(o) = meta {
@@ -632,6 +634,17 @@ mod tests {
         assert!(
             add_message("domain/prs", &st, &forged).is_err(),
             "forged chain"
+        );
+        forged.as_object_mut().unwrap().remove("chain");
+        assert!(
+            add_message("domain/prs", &st, &forged).is_err(),
+            "a reply that drops its chain starts a fresh one"
+        );
+        let mut old = reply.clone();
+        old["sent"] = "2020-01-01T00:00:00Z".into();
+        assert!(
+            add_message("domain/prs", &st, &old).is_err(),
+            "backdated past the caps"
         );
         let mut root = sent(9, "domain/web", "prs", "fyi", false);
         root["chain"] = 1.into();

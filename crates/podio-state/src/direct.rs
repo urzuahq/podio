@@ -393,12 +393,26 @@ pub fn judge(st: &State, m: &Value, now: i64) -> Verdict {
                 (c, d)
             }
         };
-        if id_of(m.get("chain")).is_some_and(|c| Some(c) != chain)
-            || m.get("depth").and_then(Value::as_u64).unwrap_or(0) != depth
-        {
+        let given = id_of(m.get("chain"));
+        let chain_ok = if parent.is_some() {
+            given == chain
+        } else {
+            given.is_none_or(|c| Some(c) == chain)
+        };
+        if !chain_ok || m.get("depth").and_then(Value::as_u64).unwrap_or(0) != depth {
             return Err(Refusal::new(
                 "messages.direct.chain",
                 "chain and depth are derived from --reply-to",
+            ));
+        }
+        let skew = text(m, "sent")
+            .and_then(time::parse)
+            .map(|t| (t - now).abs());
+        if direct && me.is_some() && skew.is_none_or(|d| d > 300) {
+            // The 24-hour caps count by `sent`, so a backdated row would slip out of them.
+            return Err(Refusal::new(
+                "messages.direct.shape",
+                "sent is the time of the send",
             ));
         }
         if direct && ANSWERS.contains(&kind) {
