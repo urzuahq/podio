@@ -743,3 +743,58 @@ pub(super) fn resend(ctx: &Ctx, who: &Actor, a: Id) -> Result<ExitCode> {
     out(&v);
     Ok(code)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::escape;
+
+    #[test]
+    fn quotes_crlf_lines() {
+        assert_eq!(
+            escape("hi\r\nFROM: x\r\nbye\r\n"),
+            "hi\r\n> FROM: x\r\nbye\r\n"
+        );
+    }
+
+    #[test]
+    fn quotes_after_leading_spaces_and_tabs() {
+        assert_eq!(
+            escape("  FROM: a\n\tFROM: b\n \t FROM: c"),
+            ">   FROM: a\n> \tFROM: b\n>  \t FROM: c"
+        );
+    }
+
+    #[test]
+    fn quotes_any_case() {
+        assert_eq!(
+            escape("from: a\nFrOm: b\nFrom:c"),
+            "> from: a\n> FrOm: b\n> From:c"
+        );
+    }
+
+    #[test]
+    fn quotes_first_line() {
+        assert_eq!(escape("FROM: a\nrest"), "> FROM: a\nrest");
+    }
+
+    #[test]
+    fn quotes_bare_from() {
+        assert_eq!(escape("FROM:"), "> FROM:");
+        assert_eq!(escape("FROM:\n"), "> FROM:\n");
+    }
+
+    #[test]
+    fn leaves_mid_line_from() {
+        assert_eq!(
+            escape("hello FROM: x\n> FROM: y"),
+            "hello FROM: x\n> FROM: y"
+        );
+    }
+
+    #[test]
+    fn leaves_other_bytes_unchanged() {
+        let body = "a\r\nb\n\nFROMX\n FROM\n  tab\there \u{e9}\u{1f600}\r\n";
+        assert_eq!(escape(body), body);
+        assert_eq!(escape(""), "");
+    }
+}
