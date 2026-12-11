@@ -7,6 +7,7 @@ use serde_json::Value;
 
 use super::merge::{ready_step, when_green};
 use super::render::{esc, s};
+use super::status::rel;
 use crate::records::common::{is_set, py_str};
 
 fn short(h: &str) -> &str {
@@ -426,19 +427,23 @@ pub(super) fn card(card: &Value) -> String {
             ),
             Some(a) => {
                 let mut t = format!(
-                    "Approved by {} at {}; merges when its checks are green.",
-                    s(a, "by"),
-                    s(a, "approved_at")
+                    "Approved by {} {}; merges when its checks are green.",
+                    esc(s(a, "by")),
+                    rel(s(a, "approved_at"), false)
                 );
                 let fb = s(a, "fallback");
                 if !fb.is_empty() {
-                    let _ = write!(t, " ({fb})");
+                    let _ = write!(t, " ({})", esc(fb));
                 }
                 let last = s(a, "last_error");
                 if !last.is_empty() {
-                    let _ = write!(t, " Last try: {}", last.lines().next().unwrap_or_default());
+                    let _ = write!(
+                        t,
+                        " Last try: {}",
+                        esc(last.lines().next().unwrap_or_default())
+                    );
                 }
-                line("merge-status ok", &t)
+                format!("<div class=\"merge-status ok\">{t}</div>")
             }
             None => {
                 let mut parts = Vec::new();
@@ -605,4 +610,28 @@ pub(super) fn merge_all(doc: &Value) -> String {
         esc(&Value::Array(items.clone()).to_string())
     );
     h
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::records::{clock, tz::Zone};
+    use crate::web::status::with_clock;
+    use serde_json::json;
+
+    #[test]
+    fn the_awaiting_note_shows_a_relative_approval_time_with_the_instant_in_its_title() {
+        let card = json!({
+            "merge": {
+                "url": "https://github.com/o/r/pull/7", "head": "abc1234", "when_green": true,
+                "awaiting": {"head": "abc1234", "by": "ann", "approved_at": "2026-12-11T09:32:44+00:00"}
+            },
+            "merge_check": {"ok": false, "waiting": ["ci (pending)"], "failing": [], "blocked": []}
+        });
+        let now = clock::parse("2026-12-11T12:32:44+00:00").unwrap();
+        let html = with_clock(Zone::named(Some("Asia/Tokyo")), now, || super::card(&card));
+        assert!(html.contains("Approved by ann <time"), "{html}");
+        assert!(html.contains(">3 h ago</time>; merges when"), "{html}");
+        assert!(html.contains("title=\"Fri 11 Dec, 18:32\""), "{html}");
+        assert!(!html.contains("2026-12-11T09:32:44+00:00</"), "{html}");
+    }
 }
