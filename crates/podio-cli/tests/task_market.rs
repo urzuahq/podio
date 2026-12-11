@@ -147,6 +147,18 @@ fn main() {
             a_run_with_a_live_entry_is_not_cancelled,
         ),
         (
+            "a_rejecting_review_is_cancelled_through_its_refund",
+            a_rejecting_review_is_cancelled_through_its_refund,
+        ),
+        (
+            "a_refund_that_is_not_the_live_entries_is_refused",
+            a_refund_that_is_not_the_live_entries_is_refused,
+        ),
+        (
+            "a_run_whose_review_does_not_reject_is_not_cancelled",
+            a_run_whose_review_does_not_reject_is_not_cancelled,
+        ),
+        (
             "a_moved_head_blocks_the_merge_card_and_the_payout",
             a_moved_head_blocks_the_merge_card_and_the_payout,
         ),
@@ -724,9 +736,22 @@ mod mock {
                 "gatedStep": "work", "reviewStep": "review", "taskId": r["work"],
                 "reviewTaskId": r["review"], "reviewSubmissionId": review_sub["id"],
                 "accept": if refund { Value::Null } else { json!({"taskId": r["work"], "winners": winners}) },
+                "refund": if refund { refund_of(dir, &r["work"]) } else { Value::Null },
             });
             r["proposals"].as_array_mut().unwrap().push(proposal);
             write(dir, "runs", run, &r);
+        }
+
+        fn refund_of(dir: &Path, work: &Value) -> Value {
+            let t = load(dir, work.as_str().unwrap()).unwrap();
+            let rejects: Vec<Value> = t["submissions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|s| s["rejectedAt"].is_null())
+                .map(|s| json!({"worker": s["workerAddress"], "submissionId": s["id"]}))
+                .collect();
+            json!({"taskId": work, "rejects": rejects})
         }
 
         fn confirm(dir: &Path, pid: &str, key: Option<&str>) -> i32 {
@@ -752,6 +777,17 @@ mod mock {
                 let work = r["work"].as_str().unwrap().to_string();
                 write(dir, "runs", r["runId"].as_str().unwrap(), &r);
                 let mut t = load(dir, &work).unwrap();
+                if r["proposals"][i]["kind"] == "refund" {
+                    let at = json!("2026-12-11T01:00:00.000Z");
+                    for s in t["submissions"].as_array_mut().unwrap() {
+                        if s["rejectedAt"].is_null() {
+                            s["rejectedAt"] = at.clone();
+                        }
+                    }
+                    t["status"] = json!("cancelled");
+                    save(dir, &t);
+                    return ok(json!({"proposalId": pid, "txHash": "0xfe0d"}), key);
+                }
                 t["status"] = json!("completed");
                 t["awards"] = json!([{
                     "workerAddress": w["worker"].as_str().unwrap().to_lowercase(), "rank": 1, "isPrimary": true,
@@ -3269,6 +3305,107 @@ fn a_run_with_a_live_entry_is_not_cancelled() {
     assert!(
         market_calls(&e, &["workflow", "cancel"]).is_empty(),
         "the run keeps going"
+    );
+}
+
+/// Dispatches `id` through the project, a worker submits, the review recommends no payout and
+/// podio accepts it, so the run holds a pending refund. Returns the run and the work task.
+fn rejected_workflow(e: &Env, id: &str) -> (String, String) {
+    reviewer_record(&e.market(), REVIEWER, 12, Some(4.25));
+    let d = line(&dispatch_wf(e, id, &json!({})));
+    let run = d["handle"].as_str().unwrap().to_string();
+    let work = run_of(e, &run)["work"].as_str().unwrap().to_string();
+    worker_submits(&e.market(), &work, "example/app", 7, WORKER);
+    review_delivers(e, &run, REVIEWER, &json!([]));
+    let a = e.ok("central", &["task", "confirm", id]);
+    assert_eq!(a["review_accepted"], true, "{a}");
+    let c = e.ok("central", &["task", "collect", id]);
+    assert_eq!(c["review"]["verdict"], "reject", "{c}");
+    assert_eq!(
+        run_of(e, &run)["proposals"][0]["kind"],
+        "refund",
+        "the review rejects"
+    );
+    (run, work)
+}
+
+fn a_rejecting_review_is_cancelled_through_its_refund() {
+    let e = Env::new("workflow-refund");
+    use_project(&e);
+    let (run, work) = rejected_workflow(&e, "W-R");
+    let x = e.ok("central", &["task", "cancel", "W-R"]);
+    assert_eq!(
+        (&x["state"], &x["sent"], &x["cancel"]["ref"]),
+        (&json!("cancelled"), &json!(true), &json!("0xfe0d")),
+        "{x}"
+    );
+    let pid = run_of(&e, &run)["proposals"][0]["proposalId"].clone();
+    let confirms = market_calls(&e, &["workflow", "payout", "confirm"]);
+    assert_eq!(confirms.len(), 1, "{confirms:?}");
+    assert_eq!(
+        confirms[0]["args"].as_array().unwrap().last(),
+        Some(&pid),
+        "{confirms:?}"
+    );
+    assert!(confirms[0]["key"].is_string(), "{confirms:?}");
+    assert_eq!(
+        run_of(&e, &run)["proposals"][0]["status"],
+        "confirmed",
+        "the refund is confirmed"
+    );
+    assert_eq!(
+        mock::load(&e.market(), &work).unwrap()["status"],
+        "cancelled",
+        "the market refunded the work task"
+    );
+    let again = e.ok("central", &["task", "cancel", "W-R"]);
+    assert_eq!(again["already"], true, "{again}");
+    assert_eq!(
+        market_calls(&e, &["workflow", "payout", "confirm"]).len(),
+        1,
+        "nothing more is sent"
+    );
+}
+
+fn a_refund_that_is_not_the_live_entries_is_refused() {
+    let e = Env::new("workflow-refund-mismatch");
+    use_project(&e);
+    let (run, work) = rejected_workflow(&e, "W-Y");
+    let mut r = run_of(&e, &run);
+    r["proposals"][0]["refund"]["rejects"][0]["worker"] = json!(OTHER);
+    mock::workflow::write(&e.market(), "runs", &run, &r);
+    let x = e.refusal(&["task", "cancel", "W-Y"]);
+    assert_eq!(x["reason"], "payout_mismatch", "{x}");
+    let mut r = run_of(&e, &run);
+    r["proposals"][0]["refund"]["rejects"] = json!([]);
+    mock::workflow::write(&e.market(), "runs", &run, &r);
+    let x = e.refusal(&["task", "cancel", "W-Y"]);
+    assert_eq!(x["reason"], "payout_mismatch", "{x}");
+    assert!(
+        market_calls(&e, &["payout", "confirm"]).is_empty()
+            && market_calls(&e, &["workflow", "cancel"]).is_empty(),
+        "nothing was sent"
+    );
+    assert_eq!(
+        mock::load(&e.market(), &work).unwrap()["status"],
+        "open",
+        "the escrow stays"
+    );
+    let row = e.ok("central", &["task", "show", "W-Y"]);
+    assert_eq!(row["state"], "collected", "{row}");
+}
+
+fn a_run_whose_review_does_not_reject_is_not_cancelled() {
+    let e = Env::new("workflow-cancel-approved");
+    use_project(&e);
+    reviewer_record(&e.market(), REVIEWER, 12, Some(4.25));
+    reviewed_workflow(&e, "W-A");
+    let r = e.refusal(&["task", "cancel", "W-A"]);
+    assert!(r["error"].as_str().unwrap().contains("live entries"), "{r}");
+    assert!(
+        market_calls(&e, &["payout", "confirm"]).is_empty()
+            && market_calls(&e, &["workflow", "cancel"]).is_empty(),
+        "nothing was sent"
     );
 }
 
