@@ -637,7 +637,10 @@ mod mock {
                             &id,
                             &json!({"id": id, "projectId": project, "document": doc}),
                         );
-                        ok(json!({"workflow": {"id": id}}), key)
+                        ok(
+                            json!({"workflow": {"workflowId": id, "projectId": 80}}),
+                            key,
+                        )
                     }
                     Err(e) => fail(&e),
                 },
