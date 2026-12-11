@@ -1,6 +1,6 @@
 ---
 Stable-Id: 01M9K9YFE51Z1Z0W7TQP2CM4CE
-Status: Draft
+Status: Accepted
 Date: 2026-12-11
 Author: beauwilliams
 Deciders: beauwilliams
@@ -286,3 +286,4 @@ Two points split the council, and the person decided both: a general allowlist (
 > | 2026-12-11 | Council review: holds and order on `pr`, off by default, `--reply-to`, guards in the store, receiver wake caps, digest only, two splits recorded. | **structural** |
 > | 2026-12-11 | The person decided the allowlist split: a general `messages.direct.allow`, any pair openable by config. | **structural** |
 > | 2026-12-11 | The person decided the stale-asks split: both, by `messages.direct.stale` (`pull` or `inbox`) with a configurable `stale_after`. | **structural** |
+> | 2026-12-11 | Accepted by the person. | **status** |
