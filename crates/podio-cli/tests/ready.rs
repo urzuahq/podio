@@ -349,6 +349,10 @@ fn a_stored_release_key_is_ignored_and_central_can_unset_it() {
     let e = Env::new();
     e.ok("central", &["config"]);
     e.meta("release", json!("domain"));
+    e.meta(
+        "policy_via",
+        json!({"release": {"via": "page", "when": "2026-11-28T23:58:22+00:00"}, "deploy": {"via": "page", "when": "2026-11-28T23:58:22+00:00"}}),
+    );
     let policy = e.ok("central", &["policy"]);
     assert!(policy.get("release").is_none(), "{policy}");
     assert_eq!(policy["unconfirmed"], json!([]));
@@ -365,6 +369,9 @@ fn a_stored_release_key_is_ignored_and_central_can_unset_it() {
         e.ok("central", &["config", "unset", "release"])["removed"],
         true
     );
+    let via = e.ok("central", &["policy"])["via"].clone();
+    assert!(via.get("release").is_none(), "{via}");
+    assert!(via.get("deploy").is_some(), "{via}");
     assert_eq!(
         e.ok("central", &["config", "unset", "release"])["removed"],
         false

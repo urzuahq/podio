@@ -1490,7 +1490,12 @@ fn unset(name: &str, ctx: &Ctx) -> Result<(), Error> {
         Err(e) => return Err(bad(e)),
     }
     let removed = crate::records::write(ctx, |st, _| {
-        let had = st.meta.remove(name).is_some();
+        let via = st
+            .meta
+            .get_mut("policy_via")
+            .and_then(Value::as_object_mut)
+            .and_then(|v| v.remove(name));
+        let had = st.meta.remove(name).is_some() || via.is_some();
         if had {
             crate::records::common::log_change(st, &format!("{name} removed from the store."));
         }
