@@ -535,13 +535,6 @@ pub(crate) static KEYS: &[Key] = &[
         "deploy policy; loosening it waits for the person on the page",
     ),
     key(
-        "release",
-        Kind::Enum(POLICY_RELEASE),
-        "\"deploy\"",
-        Where::Scope,
-        "who releases: the deploy thread or the domain; loosening it waits for the person on the page",
-    ),
-    key(
         "routing.default",
         Kind::Text,
         "\"subagent\"",
@@ -897,7 +890,6 @@ pub(crate) static KEYS: &[Key] = &[
 
 /// Policy values from strictest to loosest.
 pub(crate) const POLICY_DEPLOY: &[&str] = &["ask", "auto"];
-pub(crate) const POLICY_RELEASE: &[&str] = &["deploy", "domain"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Source {
@@ -1333,6 +1325,8 @@ enum Sub {
     Get { key: String },
     /// Set a scope-level key in the scope's store (central only).
     Set { key: String, value: String },
+    /// Remove a retired key an older engine left in the scope's store (central only).
+    Unset { key: String },
 }
 
 pub(crate) fn scope_meta(ctx: &Ctx) -> Result<Map<String, Value>, String> {
@@ -1375,6 +1369,9 @@ fn entry(r: &Resolved) -> Value {
     }
     Value::Object(o)
 }
+
+/// Keys an older engine stored at the top of the meta that `config unset` still removes.
+const RETIRED_STORED: [&str; 1] = ["release"];
 
 const PER_NETWORK: &[&str] = &[
     "project",
@@ -1476,6 +1473,33 @@ fn set(name: &str, text: &str, ctx: &Ctx) -> Result<(), Error> {
     Ok(())
 }
 
+fn unset(name: &str, ctx: &Ctx) -> Result<(), Error> {
+    let bad = |m: String| Error::Invalid {
+        field: String::new(),
+        message: m,
+    };
+    if !RETIRED_STORED.contains(&name) {
+        return Err(bad(format!(
+            "unset removes only retired keys ({}); {name} is not one",
+            RETIRED_STORED.join(", ")
+        )));
+    }
+    match ctx.actor() {
+        Ok(Actor::Central) => {}
+        Ok(a) => return Err(bad(format!("{a} may not set config: it is central's"))),
+        Err(e) => return Err(bad(e)),
+    }
+    let removed = crate::records::write(ctx, |st, _| {
+        let had = st.meta.remove(name).is_some();
+        if had {
+            crate::records::common::log_change(st, &format!("{name} removed from the store."));
+        }
+        Ok(had)
+    })?;
+    out(&json!({"key": name, "removed": removed}));
+    Ok(())
+}
+
 /// The stale list is built from unexpired messages, so a direct message must go stale first.
 /// Checked once direct messaging is used or the window is set, so `off` keeps today's setter.
 fn stale_inside_expiry(meta: &Map<String, Value>) -> Result<(), String> {
@@ -1507,6 +1531,10 @@ pub(crate) fn run(a: Args, ctx: &Ctx) -> ExitCode {
     }
     let result = match &a.cmd {
         Some(Sub::Set { key, value }) => set(key, value, ctx).map_err(|e| match e {
+            Error::Invalid { message, .. } if !message.is_empty() => message,
+            e => e.to_string(),
+        }),
+        Some(Sub::Unset { key }) => unset(key, ctx).map_err(|e| match e {
             Error::Invalid { message, .. } if !message.is_empty() => message,
             e => e.to_string(),
         }),

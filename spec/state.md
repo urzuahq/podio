@@ -54,7 +54,6 @@ The meta table read as one object is `$defs.meta`. Unknown meta keys are kept as
 | **Policy** | | | | |
 | `merge` | `person`, `class`, `auto` | `class` | Who merges a PR: always the person, by its class, or the domain unless the class needs a person. | central to tighten; the person on the page to loosen |
 | `deploy` | `ask`, `auto` | `ask` | Whether a deploy waits for the person. | same |
-| `release` | `deploy`, `domain` | `deploy` | Who releases. | same |
 | `guard` | class names | `[]` | Classes only the person merges. | same; removing a class loosens |
 | `policy_set` | time | | Last policy change. | the engine |
 | `policy_via` | object | `{}` | Per policy key: `{via: chat or page, by, when, decision}`. A loosened value counts only with `via: page`. | the engine |

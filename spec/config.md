@@ -55,7 +55,6 @@ Every number the engine uses is a key with a default. A key is read from **repo 
 | `central_pull` | `enum` | `ask` | `scope` | when central pulls its messages on its own |
 | `page_wake` | `enum` | `follow` | `scope` | always: a page action wakes the thread that owns it; follow: central follows central_wake |
 | `deploy` | `enum` | `ask` | `scope` | deploy policy; loosening it waits for the person on the page |
-| `release` | `enum` | `deploy` | `scope` | who releases: the deploy thread or the domain; loosening it waits for the person on the page |
 | `routing.default` | `text` | `subagent` | `scope` | the strategy a task dispatched without --strategy uses |
 | `strategies.<name>.kind` | `enum` | `unset` | `scope` | how a strategy runs a task; subagent and outsourced are built in under their own names |
 | `strategies.<name>.provider` | `enum` | `taskmarket` | `scope` | the adapter an outsourced strategy posts tasks through |
@@ -127,7 +126,7 @@ By default the tool guard records a write its thread's profile would refuse (`gu
 
 ## Names
 
-The scope settings the running engine kept at the top of the store's meta (`title` to `release` in the table) keep those names and that place, so the page and the store's ownership checks read them where they always did.
+The scope settings the running engine kept at the top of the store's meta (`title` to `deploy` in the table) keep those names and that place, so the page and the store's ownership checks read them where they always did.
 
 `strategies.<name>.trust.rule` was `strategies.<name>.trust`: the floors nest under `trust` (RFC-6 section 4), so the rule moved beside them. A rule stored under the old name is read as the new one, and moves there when a key under `trust` is set.
 
@@ -142,5 +141,6 @@ The scope settings the running engine kept at the top of the store's meta (`titl
 - `podio config set <key> <value>` sets a key in the scope's store, validated by its type. It is central's, and refuses a key whose `where` is `repo` (set those in `.podio/config.yml`).
 - `--repo OWNER/REPO` on `get` and `--defaults` adds that repo's config as the first layer.
 - `podio config key=value ...` sets each key as `set` does, in order, in one write, and prints the scope's settings and policy; `podio config` alone prints them. A field that fails stops the whole write.
-- `deploy` and `release` are policy: a stricter value applies at once, a looser one becomes a decision the person confirms on the page (it needs `answerers`). Only the page answers it (one of its offered replies, from an answerer with a passkey session and a fresh passkey step-up, `spec/page.md`), and the page applies the chosen value in the same write. `podio policy` and `podio build` apply any confirmed decision not yet applied; `podio policy` reports the policy, and `podio policy --confirm` asks the person to confirm loosened values set before the page could confirm them.
+- `release` is gone: it is an unknown key, release work belongs to a release-skill domain, and a store that still holds a top-level `release` is read as before and ignores it. Central removes the stored key with `podio config unset release`, which logs the change.
+- `deploy` is policy: a stricter value applies at once, a looser one becomes a decision the person confirms on the page (it needs `answerers`). Only the page answers it (one of its offered replies, from an answerer with a passkey session and a fresh passkey step-up, `spec/page.md`), and the page applies the chosen value in the same write. `podio policy` and `podio build` apply any confirmed decision not yet applied; `podio policy` reports the policy, and `podio policy --confirm` asks the person to confirm loosened values set before the page could confirm them.
 - `merge` and `guard` are gone: merging reads the repo's CI gate verdict on the exact PR head (RFC-5 section 3), and who must approve which paths is the gate's config. `merge_owners`, `accept_repos` and `apply_repos` are gone too.

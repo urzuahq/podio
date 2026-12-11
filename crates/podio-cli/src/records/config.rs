@@ -7,15 +7,15 @@ use super::clock;
 use super::common::{die, is_set, log_change, now, out, pairs, py_str, text, Res};
 use super::derive::settled;
 use crate::scope::Ctx;
-use crate::settings::{self, Where, POLICY_DEPLOY, POLICY_RELEASE};
+use crate::settings::{self, Where, POLICY_DEPLOY};
 
 /// Tightening applies at once; loosening waits for the person on the page.
-const POLICIES: [&str; 2] = ["deploy", "release"];
+const POLICIES: [&str; 1] = ["deploy"];
 /// Merge policy is the repo's CI gate's (RFC-5 section 3).
 const MERGE_POLICY: [&str; 2] = ["merge", "guard"];
 const RETIRED: [&str; 3] = ["merge_owners", "accept_repos", "apply_repos"];
 const LABEL: &str = ".podio/config.yml (or .orch/config.yml)";
-const SHOWN: [&str; 10] = [
+const SHOWN: [&str; 9] = [
     "title",
     "timezone",
     "answerers",
@@ -25,7 +25,6 @@ const SHOWN: [&str; 10] = [
     "central_pull",
     "page_wake",
     "deploy",
-    "release",
 ];
 
 #[derive(clap::Args)]
@@ -35,12 +34,8 @@ pub(crate) struct Policy {
     confirm: bool,
 }
 
-fn order(k: &str) -> &'static [&'static str] {
-    if k == "deploy" {
-        POLICY_DEPLOY
-    } else {
-        POLICY_RELEASE
-    }
+fn order(_k: &str) -> &'static [&'static str] {
+    POLICY_DEPLOY
 }
 
 fn current(meta: &Map<String, Value>, k: &str) -> Value {
@@ -248,7 +243,7 @@ fn answerers_set(meta: &Map<String, Value>) -> bool {
 /// Stores a validated value at its key's path, with what the key does on a change.
 pub(crate) fn assign(st: &mut State, path: &str, v: Value, proposed: &mut Vec<Value>) -> Res {
     match path {
-        "deploy" | "release" => {
+        "deploy" => {
             let cur = current(&st.meta, path);
             if v == cur {
                 return Ok(());
@@ -454,7 +449,6 @@ mod tests {
     fn a_loosened_value_set_from_chat_is_unconfirmed() {
         let mut meta = Map::new();
         meta.insert("deploy".into(), json!("auto"));
-        meta.insert("release".into(), json!("deploy"));
         meta.insert("merge".into(), json!("auto"));
         assert_eq!(unconfirmed(&meta), vec!["deploy"]);
     }
