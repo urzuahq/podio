@@ -31,6 +31,8 @@ pub(crate) struct TaskMarket {
     pub duration: u64,
     pub runner_cap: Option<String>,
     pub evaluator: Option<String>,
+    pub project: Option<u64>,
+    pub review_reward: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,6 +146,10 @@ pub(crate) fn resolve(name: &str, meta: &Map<String, Value>) -> Result<Strategy,
                         .as_str()
                         .map(str::to_string),
                     evaluator: value(meta, name, "evaluator")?.as_str().map(str::to_string),
+                    project: value(meta, name, "project")?.as_u64(),
+                    review_reward: value(meta, name, "review_reward")?
+                        .as_str()
+                        .map(str::to_string),
                 })
             };
             ("review".to_string(), Some(provider))
@@ -186,6 +192,8 @@ mod tests {
                 duration: 72 * 3600,
                 runner_cap: None,
                 evaluator: None,
+                project: None,
+                review_reward: None,
             }))
         );
         assert_eq!(s.timeout, Duration::from_secs(300));
@@ -198,12 +206,14 @@ mod tests {
         let m = meta(json!({"strategies": {
             "tm": {"kind": "outsourced", "network": "base", "cli": ["node", "/x/index.js"],
                    "duration": "2h", "timeout": 30, "spend": {"runner_cap": "5"},
-                   "evaluator": "0x701fd04fF67044b25941C4a2af62AbC33F118e73"},
+                   "evaluator": "0x701fd04fF67044b25941C4a2af62AbC33F118e73",
+                   "project": 42, "review_reward": "0.2"},
             "other": {"kind": "outsourced", "provider": "command", "command": ["adapter", "-v"]},
             "mine": {"kind": "command", "command": ["run-it"], "trust": "receipts"},
             "broken": {"kind": "command", "command": ["run-it"]},
             "badnet": {"kind": "outsourced", "network": 5},
-            "badeval": {"kind": "outsourced", "evaluator": "0x12"}
+            "badeval": {"kind": "outsourced", "evaluator": "0x12"},
+            "badproject": {"kind": "outsourced", "project": 0}
         }}));
         let tm = resolve("tm", &m).unwrap();
         assert_eq!(tm.timeout, Duration::from_secs(30));
@@ -215,6 +225,8 @@ mod tests {
                 duration: 7200,
                 runner_cap: Some("5".into()),
                 evaluator: Some("0x701fd04fF67044b25941C4a2af62AbC33F118e73".into()),
+                project: Some(42),
+                review_reward: Some("0.2".into()),
             }))
         );
         assert_eq!(
@@ -229,6 +241,7 @@ mod tests {
         assert!(resolve("broken", &m).unwrap_err().contains("trust"));
         assert!(resolve("badnet", &m).unwrap_err().contains("network"));
         assert!(resolve("badeval", &m).unwrap_err().contains("evaluator"));
+        assert!(resolve("badproject", &m).unwrap_err().contains("project"));
         assert!(resolve("nope", &m)
             .unwrap_err()
             .contains("no strategy named nope"));

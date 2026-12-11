@@ -1,0 +1,562 @@
+//! A project strategy posts each task as a Task Market workflow run on its project: a `work` step,
+//! the task as a bounty whose payout the `review` step gates (`payoutGate.gatedBy`), and a
+//! `review` step taken by an eligible reviewer the market holds to the class's floor
+//! (`requireTrackRecord`), accepted by the owner (`reviewAccept: owner`) and paid out only when the
+//! owner confirms the review's proposal (`payout: confirm`). The owner is podio: it accepts the
+//! review and confirms the payout only after its own checks.
+
+use std::time::Duration;
+
+use serde_json::{json, Value};
+
+use super::super::adapter::{Refusal, Reply, PAYOUT_MISMATCH};
+use super::super::review::REVIEWER_BELOW_FLOOR;
+use super::super::strategy::TaskMarket;
+use super::{
+    base_units, cli, entries, lower, market, payout, posting, state_of, task_and_entries, token,
+    trust_of, Posting, DESCRIPTION_MAX,
+};
+
+const WORK: &str = "work";
+const REVIEW: &str = "review";
+/// The file a gating review delivers its recommendation in.
+const RECOMMENDATION: &str = "payout-recommendation.json";
+const FULL_SHARE: u64 = 10_000;
+
+/// The key of one of a dispatch's writes, derived from the dispatch's own.
+fn key_for(key: Option<&str>, write: &str) -> Option<String> {
+    key.map(|k| super::super::write_key(write, k, "", ""))
+}
+
+fn below(message: String, detail: Value) -> Refusal {
+    let mut detail = detail;
+    detail["reason"] = json!(REVIEWER_BELOW_FLOOR);
+    Refusal { message, detail }
+}
+
+/// The review step's reviewer: an eligible one, held by the market to the class's floor. Refused
+/// when the class names its reviewers, or when the floor the document carries is under podio's.
+fn reviewer(policy: &Value) -> Result<Value, Refusal> {
+    let kind = policy["reviewer"].as_str().unwrap_or("any");
+    if kind != "any" {
+        return Err(Refusal::new(format!(
+            "class {} names {kind} reviewers; a project workflow's review step takes an eligible \
+             reviewer, so set the class's reviewer to any",
+            policy["class"].as_str().unwrap_or_default()
+        )));
+    }
+    let required = &policy["require_track_record"];
+    let floor = &policy["floor"];
+    let detail = json!({"floor": floor, "require_track_record": required});
+    if !required.is_object() {
+        return Err(below(
+            "the class's reviewer floor sets no track record, and the review step's eligible \
+             reviewer needs one; nothing was posted"
+                .into(),
+            detail,
+        ));
+    }
+    let jobs = floor["min_completed_jobs"].as_u64().unwrap_or(0);
+    let rating = floor["min_rating"].as_f64().unwrap_or(0.0);
+    let sent_jobs = required["minCompletedJobs"].as_u64().unwrap_or(0);
+    let sent_rating = required["minRating"].as_f64().unwrap_or(0.0);
+    if sent_jobs < jobs || sent_rating < rating {
+        return Err(below(
+            format!(
+                "the review step would admit reviewers with {sent_jobs} jobs and a rating of \
+                 {sent_rating}, under the class's floor of {jobs} and {rating}; nothing was posted"
+            ),
+            detail,
+        ));
+    }
+    Ok(json!({"kind": "eligible", "requireTrackRecord": required}))
+}
+
+fn review_brief(post: &Posting) -> String {
+    format!(
+        "Review the entries to the `{WORK}` step of this workflow run against the task below. \
+         Read each entry's pull request at the head commit it submitted, and deliver \
+         `{RECOMMENDATION}` in your submission: `payout` names exactly one entry, the one whose \
+         pull request meets every acceptance criterion and passes every check, as \
+         `{{\"submissionId\": \"<id>\", \"share\": {FULL_SHARE}}}`, with every entry in \
+         `ranking`; or `payout` is empty, with a `rationale`, when none does.\n\n---\n\n{}",
+        post.text
+    )
+}
+
+/// The workflow document: the task, gated by its review.
+fn document(post: &Posting, review_units: u128, reviewer: Value, worker_floor: &Value) -> Value {
+    let mut work = json!({
+        "description": post.text, "reward": post.units.to_string(),
+        "duration": post.hours.parse::<u64>().unwrap_or(1), "mode": "bounty",
+        "payoutGate": {"gatedBy": REVIEW},
+    });
+    if worker_floor.is_object() {
+        work["trackRecord"] = worker_floor.clone();
+    }
+    json!({
+        "name": format!("podio {} attempt {}", post.task.id, post.task.attempt),
+        "description": format!("podio task {} (attempt {}) on {}", post.task.id, post.task.attempt, post.task.repo),
+        "steps": {"pattern": "sequence", "steps": [
+            {"id": WORK, "task": work},
+            {"id": REVIEW, "task": {
+                "description": review_brief(post), "reward": review_units.to_string(),
+                "duration": post.hours.parse::<u64>().unwrap_or(1), "mode": "claim",
+             },
+             "startWhen": "closed", "reviewer": reviewer, "reviewAccept": "owner", "payout": "confirm"},
+        ]},
+    })
+}
+
+fn first_text<'a>(v: &'a Value, paths: &[&[&str]]) -> Option<&'a str> {
+    paths.iter().find_map(|p| {
+        p.iter()
+            .try_fold(v, |at, k| at.get(*k))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+    })
+}
+
+/// Validates the document against the project, creates the workflow and starts one run, each
+/// write under its own key derived from the dispatch's.
+pub(super) fn dispatch(tm: &TaskMarket, request: &Value, limit: Duration) -> Reply {
+    let project = tm.project.expect("a project strategy").to_string();
+    let post = posting(tm, request)?;
+    let review_units = tm
+        .review_reward
+        .as_deref()
+        .and_then(base_units)
+        .ok_or_else(|| {
+            Refusal::new(
+                "a project strategy needs strategies.<name>.review_reward, what its review step pays",
+            )
+        })?;
+    if let Some(cap) = &tm.runner_cap {
+        if review_units > base_units(cap).unwrap_or(0) {
+            return Err(Refusal::new(format!(
+                "review reward {} is over the strategy's runner cap of {cap}",
+                tm.review_reward.as_deref().unwrap_or_default()
+            )));
+        }
+    }
+    let policy = &request["review"];
+    let reviewer = reviewer(policy)?;
+    let brief = review_brief(&post);
+    if brief.chars().count() > DESCRIPTION_MAX {
+        return Err(Refusal::new(format!(
+            "the review step's brief is over Task Market's {DESCRIPTION_MAX} characters; shorten the task's brief"
+        )));
+    }
+    let doc = document(&post, review_units, reviewer, &policy["track_record"]);
+    let key = request["idempotency_key"].as_str();
+    let path = std::env::temp_dir().join(format!(
+        "podio-workflow-{}-{}.json",
+        std::process::id(),
+        key.unwrap_or("unkeyed")
+    ));
+    // create_new: never write through a file or link someone else left at that path.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, doc.to_string().as_bytes()))
+        .map_err(|e| Refusal::new(format!("can't write the workflow document: {e}")))?;
+    let file = path.to_string_lossy().into_owned();
+    let posted = (|| {
+        cli(
+            tm,
+            &[
+                "workflow",
+                "validate",
+                "--project",
+                &project,
+                "--file",
+                &file,
+            ],
+            None,
+            limit,
+        )?;
+        let created = cli(
+            tm,
+            &["workflow", "create", &project, "--file", &file],
+            key_for(key, "workflow create").as_deref(),
+            limit,
+        )?;
+        let workflow = first_text(&created, &[&["workflow", "id"], &["workflowId"], &["id"]])
+            .ok_or_else(|| Refusal {
+                message: "taskmarket workflow create answered without a workflow id".into(),
+                detail: created.clone(),
+            })?
+            .to_string();
+        let started = cli(
+            tm,
+            &["workflow", "run", &workflow],
+            key_for(key, "workflow run").as_deref(),
+            limit,
+        )?;
+        let run = first_text(
+            &started,
+            &[&["run", "runId"], &["runId"], &["run", "id"], &["id"]],
+        )
+        .ok_or_else(|| Refusal {
+            message: "taskmarket workflow run answered without a run id".into(),
+            detail: started.clone(),
+        })?
+        .to_string();
+        Ok((workflow, run))
+    })();
+    let _ = std::fs::remove_file(&path);
+    let (workflow, run) = posted?;
+    Ok(json!({
+        "handle": run,
+        "state": "open",
+        "market": {"network": tm.network, "project": tm.project, "workflow": workflow, "run": run,
+                   "reward": post.units.to_string(), "review_reward": review_units.to_string(),
+                   "hours": post.hours},
+    }))
+}
+
+/// The run as `workflow status` shows it, and the newest task of each step.
+struct Run {
+    view: Value,
+    work: Option<String>,
+    review: Option<String>,
+}
+
+fn read_run(tm: &TaskMarket, run: &str, limit: Duration) -> Result<Run, Refusal> {
+    let view = cli(tm, &["workflow", "status", run], None, limit)?;
+    let task = |step: &str| {
+        view["steps"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|s| s["stepId"] == step)
+            .filter_map(|s| s["taskId"].as_str())
+            .next_back()
+            .map(str::to_string)
+    };
+    Ok(Run {
+        work: task(WORK),
+        review: task(REVIEW),
+        view,
+    })
+}
+
+fn run_market(run: &Run) -> Value {
+    json!({
+        "run": run.view["run"]["runId"], "run_status": run.view["run"]["status"],
+        "next": run.view["nextAction"]["message"],
+        "work_task": run.work, "review_task": run.review,
+    })
+}
+
+pub(super) fn status(tm: &TaskMarket, run: &str, limit: Duration) -> Reply {
+    let r = read_run(tm, run, limit)?;
+    let mut m = run_market(&r);
+    let state = match (&r.work, r.view["run"]["status"].as_str()) {
+        (_, Some("cancelled")) => "cancelled",
+        (None, _) => "open",
+        (Some(work), _) => {
+            let task = cli(tm, &["task", "get", work], None, limit)?;
+            m["work"] = market(&task);
+            state_of(&task)?
+        }
+    };
+    Ok(
+        json!({"state": state, "next": m["next"].as_str().unwrap_or("the workflow run is under way"), "market": m}),
+    )
+}
+
+/// The run's payout proposal for the work task, newest last.
+fn proposal(tm: &TaskMarket, run: &str, work: &str, limit: Duration) -> Result<Value, Refusal> {
+    let list = cli(tm, &["workflow", "payout", "list", run], None, limit)?;
+    let all = list
+        .as_array()
+        .or_else(|| list["payouts"].as_array())
+        .cloned()
+        .unwrap_or_default();
+    Ok(all
+        .into_iter()
+        .rfind(|p| lower(&p["taskId"]).as_deref() == Some(work.to_ascii_lowercase().as_str()))
+        .unwrap_or(Value::Null))
+}
+
+/// The one winner a payout proposal names with the whole reward, if it names exactly that.
+fn sole_winner(p: &Value) -> Option<&Value> {
+    let winners = p["accept"]["winners"].as_array()?;
+    match winners.as_slice() {
+        [w] if w["share"].as_u64() == Some(FULL_SHARE) => Some(w),
+        _ => None,
+    }
+}
+
+/// The review the proposal carries: approve with its one winner, reject for a refund, partial
+/// for a split; none while the review isn't accepted or its recommendation is unavailable.
+fn review_of(p: &Value, reviewer: Option<&str>) -> Value {
+    let Some(reviewer) = reviewer else {
+        return Value::Null;
+    };
+    if p.is_null() || p["status"] == "unavailable" {
+        return Value::Null;
+    }
+    let (verdict, submission) = if p["kind"] == "refund" {
+        ("reject", Value::Null)
+    } else if let Some(w) = sole_winner(p) {
+        ("approve", w["submissionId"].clone())
+    } else {
+        ("partial", Value::Null)
+    };
+    json!({"reviewer": reviewer, "verdict": verdict, "submission": submission})
+}
+
+fn live(subs: &[Value]) -> Option<&Value> {
+    subs.iter()
+        .filter(|s| s["rejectedAt"].is_null())
+        .max_by(|a, b| a["submittedAt"].as_str().cmp(&b["submittedAt"].as_str()))
+}
+
+pub(super) fn collect(tm: &TaskMarket, run: &str, limit: Duration) -> Reply {
+    let r = read_run(tm, run, limit)?;
+    let mut m = run_market(&r);
+    let Some(work) = r.work.clone() else {
+        return Ok(json!({
+            "state": "open", "deliverable": null, "submissions": [], "review": null,
+            "payout": null, "reviewer_trust": null, "payout_mode": "confirm", "market": m,
+        }));
+    };
+    let (task, subs) = task_and_entries(tm, &work, limit)?;
+    let p = proposal(tm, run, &work, limit)?;
+    let (review_task, review_subs) = match &r.review {
+        Some(id) => {
+            let (t, s) = task_and_entries(tm, id, limit)?;
+            (t, s)
+        }
+        None => (Value::Null, Vec::new()),
+    };
+    let by_id = |id: &str| review_subs.iter().find(|s| s["id"] == id);
+    let reviewer = p["reviewSubmissionId"]
+        .as_str()
+        .and_then(by_id)
+        .and_then(|s| s["workerAddress"].as_str())
+        .or_else(|| review_task["winningSubmission"]["workerAddress"].as_str())
+        .filter(|_| !p.is_null())
+        .map(str::to_string);
+    let review = review_of(&p, reviewer.as_deref());
+    let delivered = if p.is_null() && review_task["status"] != "completed" {
+        live(&review_subs)
+    } else {
+        None
+    };
+    if let (Some(s), Some(id)) = (delivered, &r.review) {
+        m["review_delivered"] =
+            json!({"task": id, "submission": s["id"], "worker": s["workerAddress"]});
+    }
+    let read = reviewer.or_else(|| {
+        delivered
+            .and_then(|s| s["workerAddress"].as_str())
+            .map(str::to_string)
+    });
+    let reviewer_trust = match read {
+        Some(rv) => trust_of(tm, &rv, limit)?,
+        None => Value::Null,
+    };
+    let won = review["submission"]
+        .as_str()
+        .map(str::to_string)
+        .or_else(|| super::winner(&task, &subs));
+    let (submissions, deliverable) = entries(&subs, won.as_deref());
+    m["work"] = market(&task);
+    if !p.is_null() {
+        m["proposal"] = json!({"id": p["proposalId"], "status": p["status"], "kind": p["kind"],
+                               "winners": p["accept"]["winners"], "reason": p["reason"]});
+    }
+    Ok(json!({
+        "state": state_of(&task)?,
+        "deliverable": deliverable,
+        "submissions": submissions,
+        "review": review,
+        "payout": payout(&task, token(&tm.network)?),
+        "reviewer_trust": reviewer_trust,
+        "payout_mode": "confirm",
+        "market": m,
+    }))
+}
+
+fn mismatch(message: String, detail: Value) -> Refusal {
+    let mut detail = detail;
+    detail["reason"] = json!(PAYOUT_MISMATCH);
+    Refusal { message, detail }
+}
+
+/// Confirms the run's payout proposal, as the project owner, once it is exactly the accept podio
+/// checked: the whole reward to the reviewed submission's worker.
+pub(super) fn confirm(tm: &TaskMarket, run: &str, request: &Value, limit: Duration) -> Reply {
+    let r = read_run(tm, run, limit)?;
+    let work = r
+        .work
+        .ok_or_else(|| Refusal::new("the workflow run has no work task yet; nothing was sent"))?;
+    let p = proposal(tm, run, &work, limit)?;
+    let id = p["proposalId"].as_str().unwrap_or_default().to_string();
+    let mut confirmed = Value::Null;
+    match p["status"].as_str() {
+        Some("confirmed" | "auto_paid" | "accepted_by_owner") => {}
+        Some("pending") => {
+            let ok = p["kind"] == "payout"
+                && lower(&p["accept"]["taskId"]).as_deref()
+                    == Some(work.to_ascii_lowercase().as_str())
+                && sole_winner(&p).is_some_and(|w| {
+                    w["submissionId"] == request["submission"]
+                        && lower(&w["worker"]) == lower(&request["worker"])
+                });
+            if !ok {
+                return Err(mismatch(
+                    format!(
+                        "payout proposal {id} would send {}, not the whole reward to submission {} \
+                         of {}; nothing was sent",
+                        p["accept"], request["submission"], request["worker"]
+                    ),
+                    json!({"proposal": p}),
+                ));
+            }
+            confirmed = cli(
+                tm,
+                &["workflow", "payout", "confirm", &id],
+                request["idempotency_key"].as_str(),
+                limit,
+            )?;
+        }
+        other => {
+            return Err(Refusal {
+                message: format!(
+                "the run has no pending payout proposal for its work task ({}); nothing was sent",
+                other.unwrap_or("none")
+            ),
+                detail: p,
+            })
+        }
+    }
+    let task = cli(tm, &["task", "get", &work], None, limit)?;
+    let paid = payout(&task, token(&tm.network)?);
+    Ok(json!({
+        "state": state_of(&task)?,
+        "ref": paid["ref"],
+        "payout": paid,
+        "market": {"proposal": id, "confirm": confirmed, "status": task["status"]},
+    }))
+}
+
+/// Accepts the review step's delivered submission, as the project owner: the reviewer is paid
+/// and the market turns its recommendation into the work task's payout proposal.
+pub(super) fn accept_review(tm: &TaskMarket, run: &str, request: &Value, limit: Duration) -> Reply {
+    let r = read_run(tm, run, limit)?;
+    let review = r
+        .review
+        .ok_or_else(|| Refusal::new("the workflow run has no review task yet; nothing was sent"))?;
+    let (_, subs) = task_and_entries(tm, &review, limit)?;
+    let sub = request["submission"].as_str().unwrap_or_default();
+    let worker = request["worker"].as_str().unwrap_or_default();
+    let delivered = live(&subs).filter(|s| {
+        s["id"] == sub
+            && lower(&s["workerAddress"]).as_deref() == Some(worker.to_ascii_lowercase().as_str())
+    });
+    if delivered.is_none() || sub.starts_with('-') || worker.starts_with('-') {
+        return Err(Refusal::new(format!(
+            "review submission {sub} by {worker} isn't the review task's live entry; nothing was sent"
+        )));
+    }
+    let accepted = cli(
+        tm,
+        &[
+            "task",
+            "accept",
+            &review,
+            "--submission",
+            sub,
+            "--worker",
+            worker,
+        ],
+        request["idempotency_key"].as_str(),
+        limit,
+    )?;
+    Ok(
+        json!({"state": "accepted", "ref": accepted["txHash"], "market": {"review_task": review, "accept": accepted}}),
+    )
+}
+
+/// Cancels the run, then refunds its work task while it is still open.
+pub(super) fn cancel(tm: &TaskMarket, run: &str, request: &Value, limit: Duration) -> Reply {
+    let key = request["idempotency_key"].as_str();
+    let r = read_run(tm, run, limit)?;
+    let stopped = cli(tm, &["workflow", "cancel", run], key, limit)?;
+    let mut refund = Value::Null;
+    if let Some(work) = &r.work {
+        let task = cli(tm, &["task", "get", work], None, limit)?;
+        if task["status"] == "open" {
+            refund = cli(
+                tm,
+                &["task", "cancel", work],
+                key_for(key, "work cancel").as_deref(),
+                limit,
+            )?;
+        }
+    }
+    let reference = refund["txHash"].as_str().or(stopped["txHash"].as_str());
+    Ok(json!({"state": "cancelled", "ref": reference, "market": {"run": stopped, "work": refund}}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn policy(extra: Value) -> Value {
+        let mut p = json!({"class": "standard", "reviewer": "any",
+            "floor": {"min_completed_jobs": 5, "min_rating": 3.0},
+            "require_track_record": {"minCompletedJobs": 5, "minRating": 3.0}});
+        for (k, v) in extra.as_object().unwrap() {
+            p[k] = v.clone();
+        }
+        p
+    }
+
+    #[test]
+    fn the_review_step_takes_an_eligible_reviewer_at_the_class_floor() {
+        assert_eq!(
+            reviewer(&policy(json!({}))).unwrap(),
+            json!({"kind": "eligible", "requireTrackRecord": {"minCompletedJobs": 5, "minRating": 3.0}})
+        );
+        let under = reviewer(&policy(
+            json!({"require_track_record": {"minCompletedJobs": 4, "minRating": 3.0}}),
+        ))
+        .unwrap_err();
+        assert_eq!(under.detail["reason"], REVIEWER_BELOW_FLOOR, "{under:?}");
+        let none = reviewer(&policy(json!({"require_track_record": null}))).unwrap_err();
+        assert_eq!(none.detail["reason"], REVIEWER_BELOW_FLOOR, "{none:?}");
+        let named = reviewer(&policy(json!({"reviewer": "named"}))).unwrap_err();
+        assert!(named.message.contains("eligible"), "{}", named.message);
+    }
+
+    #[test]
+    fn a_proposal_is_a_review_only_with_one_whole_winner() {
+        let p = |winners: Value, kind: &str| json!({"status": "pending", "kind": kind, "accept": {"winners": winners}});
+        let one = p(
+            json!([{"submissionId": "s1", "worker": "0xa", "share": 10000}]),
+            "payout",
+        );
+        assert_eq!(review_of(&one, Some("0xr"))["verdict"], "approve");
+        assert_eq!(review_of(&one, Some("0xr"))["submission"], "s1");
+        let split = p(
+            json!([{"submissionId": "s1", "share": 5000}, {"submissionId": "s2", "share": 5000}]),
+            "payout",
+        );
+        assert_eq!(review_of(&split, Some("0xr"))["verdict"], "partial");
+        assert_eq!(
+            review_of(&p(json!([]), "refund"), Some("0xr"))["verdict"],
+            "reject"
+        );
+        assert_eq!(review_of(&one, None), Value::Null);
+        assert_eq!(
+            review_of(&json!({"status": "unavailable"}), Some("0xr")),
+            Value::Null
+        );
+    }
+}

@@ -413,6 +413,8 @@ struct Run<'a> {
     by: String,
     strategy: Strategy,
     handle: String,
+    domain: String,
+    attempt: u64,
 }
 
 impl Run<'_> {
@@ -500,6 +502,38 @@ impl Run<'_> {
         })
     }
 
+    /// Files the Merge card pinned to the reviewed head, and records its id on the row. A card
+    /// that can't be filed is said, not fatal: the payout it follows is already verified.
+    fn merge_card(&self, p: &Pinned) -> Value {
+        let filed = crate::records::todo::merge_card(
+            self.ctx,
+            self.id,
+            self.attempt,
+            &self.domain,
+            &p.pr,
+            &p.head,
+        );
+        match filed {
+            Ok(card) => {
+                let todo = card["id"].clone();
+                if let Err(e) = update(self.ctx, self.id, |r| {
+                    r.insert("merge_todo".into(), todo);
+                }) {
+                    eprintln!(
+                        "podio: merge card filed but not recorded on the task: {}",
+                        e.text()
+                    );
+                }
+                card
+            }
+            Err(e) => {
+                let e = Failure::from(e).text();
+                eprintln!("podio: no merge card for task {}: {e}", self.id);
+                json!({"filed": false, "error": e})
+            }
+        }
+    }
+
     /// Records what the market paid, checked against the review; a mismatch is loud.
     fn verify(
         &self,
@@ -526,9 +560,11 @@ impl Run<'_> {
         let row = self.record_payout(payout, reference)?;
         match check {
             Ok(()) => {
+                let card = self.merge_card(p);
                 out(&json!({
                     "ok": true, "id": self.id, "strategy": self.strategy.name, "handle": self.handle,
                     "paid": true, "sent": sent, "payout": row["payout"], "payout_ref": row["payout_ref"],
+                    "merge_card": card,
                 }));
                 Ok(())
             }
@@ -629,6 +665,8 @@ pub(super) fn confirm(id: &str, ctx: &Ctx) -> Result<(), Failure> {
         by: crate::records::actor(ctx)?.to_string(),
         strategy,
         handle,
+        domain: text(&row, "domain").to_string(),
+        attempt: row["attempt"].as_u64().unwrap_or(1),
     };
     let mode = mode_of(&st.meta, &name)?;
     let had = row["payout"]["state"].as_str().unwrap_or_default();
@@ -649,6 +687,12 @@ pub(super) fn confirm(id: &str, ctx: &Ctx) -> Result<(), Failure> {
             return Err(Failure::Said);
         }
         _ => {}
+    }
+    if text(&row, "state") != "verified" && !row["project"].is_null() {
+        let fresh = run.reread()?;
+        if fresh["market"]["review_delivered"].is_object() {
+            return accept_review(&run, &row, &fresh);
+        }
     }
     let p = pinned(&row).map_err(|r| run.refused("confirm", &r))?;
     let was = text(&row["payout"], "submission");
@@ -761,6 +805,15 @@ pub(super) fn confirm(id: &str, ctx: &Ctx) -> Result<(), Failure> {
         "idempotency_key": key,
     });
     let reply = run.call(Verb::Confirm, &request).map_err(|r| {
+        if r.reason() == Some(PAYOUT_MISMATCH) {
+            if let Err(e) = run.record_payout(Value::Null, None) {
+                eprintln!("podio: the claimed payout wasn't released: {}", e.text());
+            }
+            return run.refused(
+                "confirm",
+                &Refusal::new(PAYOUT_MISMATCH, r.message).with(r.detail),
+            );
+        }
         said(
             "confirm refused by the market",
             &r,
@@ -794,6 +847,62 @@ pub(super) fn confirm(id: &str, ctx: &Ctx) -> Result<(), Failure> {
     }
 }
 
+/// The owner's acceptance of a delivered review, which pays the reviewer and turns its
+/// recommendation into the payout proposal; only for a reviewer the class's policy and floor admit
+/// on the record re-read now. The worker is paid only by a later confirm, after settle.
+fn accept_review(run: &Run<'_>, row: &Value, fresh: &Value) -> Result<(), Failure> {
+    let d = &fresh["market"]["review_delivered"];
+    let (sub, worker) = (text(d, "submission"), text(d, "worker"));
+    let entrant = fresh["submissions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|s| same_address(text(s, "worker"), worker));
+    if entrant {
+        return Err(run.refused(
+            "confirm",
+            &Refusal::new(
+                REVIEWER_BELOW_FLOOR,
+                format!("reviewer {worker} also entered the work it reviewed"),
+            ),
+        ));
+    }
+    if let Err(r) = admitted(
+        &run.strategy,
+        text(row, "class"),
+        worker,
+        &fresh["reviewer_trust"],
+    ) {
+        return Err(run.refused("confirm", &r));
+    }
+    let key = write_key(
+        "accept review",
+        run.ctx.scope().unwrap_or_default(),
+        &run.strategy.name,
+        &format!("{}\n{}\n{sub}", text(row, "content_id"), row["attempt"]),
+    );
+    let request =
+        json!({"handle": run.handle, "submission": sub, "worker": worker, "idempotency_key": key});
+    let reply = run.call(Verb::AcceptReview, &request).map_err(|r| {
+        said(
+            "accepting the review was refused by the market",
+            &r,
+            json!({"id": run.id, "handle": run.handle, "idempotency_key": key, "sent": false}),
+        )
+    })?;
+    let record = json!({"submission": sub, "worker": worker, "ref": reply["ref"], "key": key,
+                        "by": run.by, "at": podio_state::now()});
+    update(run.ctx, run.id, |r| {
+        r.insert("review_accept".into(), record.clone());
+    })?;
+    out(&json!({
+        "ok": true, "id": run.id, "review_accepted": true, "paid": false, "sent": true,
+        "review_accept": record,
+        "next": format!("podio task collect {} reads the review's payout proposal; settle it, then confirm again to pay", run.id),
+    }));
+    Ok(())
+}
+
 pub(super) fn cancel(id: &str, ctx: &Ctx) -> Result<(), Failure> {
     let (row, strategy, handle) = followed(id, ctx)?;
     let run = Run {
@@ -802,6 +911,8 @@ pub(super) fn cancel(id: &str, ctx: &Ctx) -> Result<(), Failure> {
         by: crate::records::actor(ctx)?.to_string(),
         strategy,
         handle,
+        domain: text(&row, "domain").to_string(),
+        attempt: row["attempt"].as_u64().unwrap_or(1),
     };
     let state = text(&row, "state");
     if committed(&row) {
