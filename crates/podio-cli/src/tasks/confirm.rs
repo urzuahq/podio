@@ -434,30 +434,49 @@ fn within_spend(st: &State, id: &str, strategy: &str, p: &Pinned) -> Result<(), 
     let Some(budget) = amount_setting("spend.budget")? else {
         return Ok(());
     };
+    // A project run also spends its review step's reward (a panel's total) from the budget.
+    let review = amount_setting("review_reward")?.unwrap_or(0);
+    let cost = |row: &Value| {
+        let base = units(text(&row["reward"], "amount")).unwrap_or(u128::MAX);
+        if row["project"].is_null() {
+            base
+        } else {
+            base.saturating_add(review)
+        }
+    };
     let mut spent: u128 = 0;
     for row in st.list(Collection::Tasks) {
         if text(row, "id") == id || text(row, "executor") != strategy || !committed(row) {
             continue;
         }
-        let r = &row["reward"];
-        if text(r, "currency") != p.currency {
+        if text(&row["reward"], "currency") != p.currency {
             continue;
         }
-        spent = spent.saturating_add(units(text(r, "amount")).unwrap_or(u128::MAX));
+        spent = spent.saturating_add(cost(row));
     }
-    let after = spent.saturating_add(reward);
+    let this = st
+        .get(Collection::Tasks, id)
+        .filter(|r| !r["project"].is_null())
+        .map_or(0, |_| review);
+    let after = spent.saturating_add(reward).saturating_add(this);
     if after > budget {
+        let with_review = if this > 0 {
+            format!(" and its review reward of {}", shown(this))
+        } else {
+            String::new()
+        };
         return Err(Refusal::new(
             OVER_BUDGET,
             format!(
-                "{} {} already paid under {strategy}, plus this reward of {}, is over strategies.{strategy}.spend.budget of {}",
+                "{} {} already spent under {strategy}, plus this reward of {}{with_review}, is over strategies.{strategy}.spend.budget of {}",
                 shown(spent),
                 p.currency,
                 p.amount,
                 shown(budget)
             ),
         )
-        .with(json!({"spent": shown(spent), "reward": p.amount, "budget": shown(budget)})));
+        .with(json!({"spent": shown(spent), "reward": p.amount, "review_reward": shown(this),
+                     "budget": shown(budget)})));
     }
     Ok(())
 }

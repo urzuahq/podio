@@ -188,6 +188,18 @@ fn main() {
         ),
         ("a_dissenter_is_not_counted", a_dissenter_is_not_counted),
         (
+            "a_member_with_a_rejected_entry_is_not_counted",
+            a_member_with_a_rejected_entry_is_not_counted,
+        ),
+        (
+            "a_malformed_recommendation_casts_no_vote",
+            a_malformed_recommendation_casts_no_vote,
+        ),
+        (
+            "the_review_reward_counts_against_the_budget",
+            the_review_reward_counts_against_the_budget,
+        ),
+        (
             "a_member_who_entered_the_work_is_not_counted",
             a_member_who_entered_the_work_is_not_counted,
         ),
@@ -4172,4 +4184,113 @@ fn a_proposal_other_than_the_panels_agreement_is_refused() {
         "nothing is paid"
     );
     nothing_sent_for_the_review(&e);
+}
+
+fn a_member_with_a_rejected_entry_is_not_counted() {
+    let e = Env::new("panel-rejected-entry");
+    use_panel(&e, "2");
+    let (run, sub) = panel_run(&e, "P-R");
+    let work = run_of(&e, &run)["work"].as_str().unwrap().to_string();
+    let own = worker_submits(&e.market(), &work, "example/app", 9, PANEL[0]);
+    let mut t = mock::load(&e.market(), &work).unwrap();
+    for s in t["submissions"].as_array_mut().unwrap() {
+        if s["id"] == own.as_str() {
+            s["rejectedAt"] = json!("2026-12-10T09:00:00.000Z");
+        }
+    }
+    mock::save(&e.market(), &t);
+    panel_delivers(
+        &e,
+        &run,
+        &[
+            (PANEL[0], whole(&sub)),
+            (PANEL[1], whole(&sub)),
+            (PANEL[2], json!([])),
+        ],
+    );
+    assert_eq!(
+        run_of(&e, &run)["proposals"][0]["status"],
+        "pending",
+        "the market counts a member whose entry was rejected"
+    );
+    let c = e.ok("central", &["task", "collect", "P-R"]);
+    assert_eq!(c["panel"]["members"][0]["entered"], true, "{c}");
+    assert!(c["panel"]["agreement"].is_null(), "podio doesn't: {c}");
+    let o = settle(
+        &e,
+        &panel_settlement(&e, "P-R", &[PANEL[0], PANEL[1]], &sub),
+    );
+    assert_ne!(o.status.code(), Some(0), "{}", line(&o));
+    let x = e.refusal(&["task", "confirm", "P-R"]);
+    assert_eq!(x["sent"], false, "{x}");
+    assert!(
+        market_calls(&e, &["payout", "confirm"]).is_empty(),
+        "nothing is paid"
+    );
+    nothing_sent_for_the_review(&e);
+}
+
+fn a_malformed_recommendation_casts_no_vote() {
+    let e = Env::new("panel-malformed");
+    use_panel(&e, "2");
+    let (run, sub) = panel_run(&e, "P-B");
+    panel_delivers(
+        &e,
+        &run,
+        &[
+            (PANEL[0], whole(&sub)),
+            (PANEL[1], json!([{"submissionId": sub, "share": 5000}])),
+            (PANEL[2], whole("not-an-entry")),
+        ],
+    );
+    let c = e.ok("central", &["task", "collect", "P-B"]);
+    let members = &c["panel"]["members"];
+    assert!(
+        members[1]["no_vote"]
+            .as_str()
+            .unwrap()
+            .contains("total 5000"),
+        "{c}"
+    );
+    assert!(
+        members[2]["no_vote"]
+            .as_str()
+            .unwrap()
+            .contains("isn't an entry on the work"),
+        "{c}"
+    );
+    assert!(members[0]["no_vote"].is_null(), "{c}");
+    assert!(c["panel"]["agreement"].is_null(), "{c}");
+}
+
+fn the_review_reward_counts_against_the_budget() {
+    let e = Env::new("panel-budget");
+    use_panel(&e, "2");
+    e.ok(
+        "central",
+        &["config", "set", "strategies.wf.spend.budget", "1.6"],
+    );
+    let (run, sub) = panel_run(&e, "P-G");
+    panel_delivers(
+        &e,
+        &run,
+        &[
+            (PANEL[0], whole(&sub)),
+            (PANEL[1], whole(&sub)),
+            (PANEL[2], whole(&sub)),
+        ],
+    );
+    e.ok("central", &["task", "collect", "P-G"]);
+    let o = settle(&e, &panel_settlement(&e, "P-G", &PANEL, &sub));
+    assert_eq!(o.status.code(), Some(0), "{}", line(&o));
+    let x = e.refusal(&["task", "confirm", "P-G"]);
+    assert_eq!(
+        (&x["reason"], &x["sent"]),
+        (&json!("over_budget"), &json!(false)),
+        "the work's 1.5 fits 1.6, the review's 0.2 with it doesn't: {x}"
+    );
+    assert!(
+        market_calls(&e, &["payout", "confirm"]).is_empty(),
+        "nothing is paid"
+    );
 }

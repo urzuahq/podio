@@ -43,13 +43,16 @@ const PANEL_MAX: usize = 10;
 /// a quorum from a majority up to all of them (unset is all of them).
 fn panel_shape(policy: &Value) -> Result<(Vec<String>, u64), Refusal> {
     let class = policy["class"].as_str().unwrap_or_default();
-    let wallets: Vec<String> = policy["reviewers"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(str::to_string)
-        .collect();
+    let listed = policy["reviewers"].as_array().cloned().unwrap_or_default();
+    let wallets = listed
+        .iter()
+        .map(|w| w.as_str().map(str::to_string))
+        .collect::<Option<Vec<String>>>()
+        .ok_or_else(|| {
+            Refusal::new(format!(
+                "class {class}'s panel lists a reviewer that isn't a wallet address string"
+            ))
+        })?;
     let n = wallets.len();
     if !(PANEL_MIN..=PANEL_MAX).contains(&n) {
         return Err(Refusal::new(format!(
@@ -69,7 +72,14 @@ fn panel_shape(policy: &Value) -> Result<(Vec<String>, u64), Refusal> {
             "class {class}'s panel names a wallet twice"
         )));
     }
-    let quorum = policy["quorum"].as_u64().unwrap_or(n as u64);
+    let quorum = match &policy["quorum"] {
+        Value::Null => n as u64,
+        q => q.as_u64().filter(|&q| q > 0).ok_or_else(|| {
+            Refusal::new(format!(
+                "class {class}'s quorum is {q}, not a positive whole number"
+            ))
+        })?,
+    };
     let least = (n / 2 + 1) as u64;
     if !(least..=n as u64).contains(&quorum) {
         return Err(Refusal::new(format!(
@@ -476,6 +486,12 @@ fn payout_pairs(content: &str) -> Result<Pairs, String> {
             "{RECOMMENDATION} has a payout entry without a submissionId and a whole share"
         ))?;
     pairs.sort();
+    let total: u64 = pairs.iter().map(|(_, s)| s).sum();
+    if total != FULL_SHARE && !pairs.is_empty() {
+        return Err(format!(
+            "{RECOMMENDATION}'s shares total {total}, not {FULL_SHARE}"
+        ));
+    }
     Ok(pairs)
 }
 
@@ -568,13 +584,22 @@ fn panel_review(
         let w = wallet.to_ascii_lowercase();
         let latest = review_subs
             .iter()
-            .filter(|s| mine(&w, s))
+            .filter(|s| mine(&w, s) && s["rejectedAt"].is_null())
             .max_by(|a, b| a["submittedAt"].as_str().cmp(&b["submittedAt"].as_str()));
-        let entered = work_subs
-            .iter()
-            .any(|s| mine(&w, s) && s["rejectedAt"].is_null());
+        // Any entry, rejected or not, disqualifies, as for a single reviewer.
+        let entered = work_subs.iter().any(|s| mine(&w, s));
         let read = match (latest, r.review.as_deref()) {
-            (Some(s), Some(task)) => recommendation(tm, task, s, limit),
+            (Some(s), Some(task)) => recommendation(tm, task, s, limit).and_then(|p| {
+                match p
+                    .iter()
+                    .find(|(id, _)| !work_subs.iter().any(|s| s["id"] == id.as_str()))
+                {
+                    Some((id, _)) => {
+                        Err(format!("it names {id}, which isn't an entry on the work"))
+                    }
+                    None => Ok(p),
+                }
+            }),
             _ => Err("it delivered no review".to_string()),
         };
         let (pairs, no_vote) = match read {
@@ -989,6 +1014,15 @@ mod tests {
             json!(2),
         );
         assert!(twice.unwrap_err().message.contains("twice"));
+        let odd = panel_shape(&policy(
+            json!({"reviewer": "panel", "reviewers": [w(1), 7, w(3)], "quorum": 2}),
+        ))
+        .unwrap_err();
+        assert!(odd.message.contains("isn't a wallet"), "{}", odd.message);
+        for q in [json!(0), json!("2"), json!(2.5), json!(-1)] {
+            let e = panel(vec![w(1), w(2), w(3)], q.clone()).unwrap_err();
+            assert!(e.message.contains("positive whole"), "{q}: {}", e.message);
+        }
         let bad = panel(vec![w(1), "alice".into()], json!(2)).unwrap_err();
         assert!(bad.message.contains("not a 0x wallet"), "{}", bad.message);
     }
@@ -1003,6 +1037,8 @@ mod tests {
         assert!(payout_pairs(r#"{"payout": [{"share": 1}]}"#).is_err());
         assert!(payout_pairs("not json").unwrap_err().contains("isn't JSON"));
         assert!(payout_pairs("{}").unwrap_err().contains("no payout"));
+        let short = payout_pairs(r#"{"payout": [{"submissionId": "s1", "share": 9000}]}"#);
+        assert!(short.unwrap_err().contains("total 9000"));
         assert_eq!(
             verdict_of(&[("s1".into(), FULL_SHARE)]),
             ("approve", json!("s1"))
