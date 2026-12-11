@@ -59,11 +59,23 @@ pub struct Settlement {
     pub review: Option<Review>,
 }
 
-/// The review a `done` settles by under the review rule: who reviewed, and the submission it chose.
+/// The review a `done` settles by under the review rule: who reviewed (one `reviewer`, or the
+/// `panel` members whose agreement counted), and the submission it chose.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Review {
-    pub reviewer: String,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reviewer: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub panel: Option<Vec<String>>,
     pub submission: String,
 }
 
@@ -177,7 +189,30 @@ impl Settlement {
             check::length("needs.detail", &needs.detail, 1, 2000)?;
         }
         if let Some(review) = &self.review {
-            check::length("review.reviewer", &review.reviewer, 1, 200)?;
+            match (&review.reviewer, &review.panel) {
+                (Some(reviewer), None) => check::length("review.reviewer", reviewer, 1, 200)?,
+                (None, Some(panel)) => {
+                    if panel.is_empty() || panel.len() > 10 {
+                        return Err(Error::field("review.panel", "must have 1 to 10 items"));
+                    }
+                    let mut seen = HashSet::new();
+                    for (i, member) in panel.iter().enumerate() {
+                        check::length(&format!("review.panel.{i}"), member, 1, 200)?;
+                        if !seen.insert(member.to_ascii_lowercase()) {
+                            return Err(Error::field(
+                                "review.panel",
+                                format!("{member} appears twice"),
+                            ));
+                        }
+                    }
+                }
+                _ => {
+                    return Err(Error::field(
+                        "review",
+                        "names exactly one of reviewer and panel",
+                    ))
+                }
+            }
             check::length("review.submission", &review.submission, 1, 200)?;
         }
         self.outcome_rules()
@@ -303,6 +338,29 @@ mod tests {
         let text = r#"{"settlement":1,"task":"t","agent":{"id":"a","model":null},"at":"2026-12-07T10:42:00Z","outcome":"blocked","reason":"r","needs":{"kind":"other","detail":"d"}}"#;
         let err = Settlement::from_json(text).unwrap_err().to_string();
         assert!(err.starts_with("agent.model: invalid type: null"), "{err}");
+    }
+
+    #[test]
+    fn a_review_names_one_reviewer_or_a_panel() {
+        let with = |review: &str| {
+            Settlement::from_json(&format!(
+                r#"{{"settlement":1,"task":"t","agent":{{"id":"a"}},"at":"2026-12-07T10:42:00Z","outcome":"done","summary":"s","pr":{{"url":"https://github.com/example/app/pull/7","head":"9c1f2e3d4b5a69788796a5b4c3d2e1f0a9b8c7d6"}},"review":{review}}}"#
+            ))
+        };
+        assert!(with(r#"{"reviewer":"0xa","submission":"s1"}"#).is_ok());
+        let panel = with(r#"{"panel":["0xa","0xb"],"submission":"s1"}"#).unwrap();
+        assert_eq!(
+            panel.review.unwrap().panel,
+            Some(vec!["0xa".to_string(), "0xb".to_string()])
+        );
+        for bad in [
+            r#"{"submission":"s1"}"#,
+            r#"{"reviewer":"0xa","panel":["0xb"],"submission":"s1"}"#,
+            r#"{"panel":[],"submission":"s1"}"#,
+            r#"{"panel":["0xa","0xA"],"submission":"s1"}"#,
+        ] {
+            assert!(with(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

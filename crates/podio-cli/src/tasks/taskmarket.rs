@@ -25,7 +25,7 @@ pub(crate) fn call(tm: &TaskMarket, verb: Verb, request: &Value, limit: Duration
         (Verb::Dispatch, _) if tm.project.is_some() => workflow::dispatch(tm, request, limit),
         (Verb::Dispatch, _) => dispatch(tm, request, limit),
         (Verb::Status, Some(run)) => workflow::status(tm, run, limit),
-        (Verb::Collect, Some(run)) => workflow::collect(tm, run, limit),
+        (Verb::Collect, Some(run)) => workflow::collect(tm, run, request, limit),
         (Verb::Confirm, Some(run)) => workflow::confirm(tm, run, request, limit),
         (Verb::Cancel, Some(run)) => workflow::cancel(tm, run, request, limit),
         (Verb::AcceptReview, Some(run)) => workflow::accept_review(tm, run, request, limit),

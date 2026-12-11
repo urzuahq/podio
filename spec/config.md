@@ -56,8 +56,8 @@ Every number the engine uses is a key with a default. A key is read from **repo 
 | `strategies.<name>.trust.worker_floor.min_completed_jobs` | `integer` | `unset` | `scope` | the fewest completed jobs, as Task Market counts them, a worker needs to take a task; unset sets none |
 | `strategies.<name>.trust.worker_floor.min_rating` | `rating` | `unset` | `scope` | the lowest rating, out of 5, a worker needs to take a task; unset sets none |
 | `strategies.<name>.trust.classes.<class>.reviewer` | `enum` | `any` | `scope` | who may review a task of this class: any reviewer above the floor, a named one, or a panel |
-| `strategies.<name>.trust.classes.<class>.reviewers` | `list` | `unset` | `scope` | the reviewers a named or panel class allows, as the provider names them |
-| `strategies.<name>.trust.classes.<class>.quorum` | `integer` | `unset` | `scope` | how many of a panel class's reviewers must agree; unset is all of them |
+| `strategies.<name>.trust.classes.<class>.reviewers` | `list` | `unset` | `scope` | the reviewers a named or panel class allows, as the provider names them; a Task Market panel takes 2 to 10 distinct wallets |
+| `strategies.<name>.trust.classes.<class>.quorum` | `integer` | `unset` | `scope` | how many of a panel class's reviewers must agree; unset is all of them; Task Market takes a majority up to all |
 | `strategies.<name>.trust.classes.<class>.floor.min_completed_jobs` | `integer` | `unset` | `scope` | this class's completed-jobs floor; unset uses the strategy's |
 | `strategies.<name>.trust.classes.<class>.floor.min_rating` | `rating` | `unset` | `scope` | this class's rating floor, out of 5; unset uses the strategy's |
 | `strategies.<name>.trust.classes.<class>.worker_floor.min_completed_jobs` | `integer` | `unset` | `scope` | this class's worker completed-jobs floor; unset uses the strategy's |

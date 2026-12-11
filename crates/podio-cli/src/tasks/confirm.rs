@@ -12,7 +12,7 @@ use podio_state::{Collection, State};
 use serde_json::{json, Map, Value};
 
 use super::adapter::{self, Verb};
-use super::review::{self, ReviewerTrust, HEAD_MOVED, REVIEWER_BELOW_FLOOR};
+use super::review::{self, ReviewerKind, ReviewerTrust, HEAD_MOVED, REVIEWER_BELOW_FLOOR};
 use super::strategy::Strategy;
 use super::{followed, said, update, write_key, Failure, ACTIVE};
 use crate::records::common::out;
@@ -25,6 +25,7 @@ pub(super) const OVER_CAP: &str = "over_cap";
 pub(super) const OVER_BUDGET: &str = "over_budget";
 pub(super) const ALREADY_PAID: &str = "already_paid";
 pub(super) const ALREADY_ACCEPTED: &str = "already_accepted";
+pub(super) const NO_QUORUM: &str = "no_quorum";
 
 /// Decimal places amounts are compared at; a task's reward has at most this many.
 const SCALE: usize = 18;
@@ -104,7 +105,9 @@ fn same_address(a: &str, b: &str) -> bool {
 
 /// The submission an approving review chose, or why there is none to pay.
 fn approved(review: &Value) -> Result<&str, Refusal> {
-    if !review.is_object() || text(review, "reviewer").is_empty() {
+    if !review.is_object()
+        || (text(review, "reviewer").is_empty() && review::panel_members(review).is_empty())
+    {
         return Err(Refusal::new(
             PAYOUT_MISMATCH,
             "no review is recorded, so nothing it chose can be paid",
@@ -241,8 +244,18 @@ fn admitted(
     reviewer: &str,
     trust: &Value,
 ) -> Result<(), Refusal> {
+    review::policy_for(strategy, class).allows(reviewer)?;
+    floor_met(strategy, class, reviewer, trust)
+}
+
+/// The class's floor for `reviewer`, on its record `trust`.
+fn floor_met(
+    strategy: &Strategy,
+    class: &str,
+    reviewer: &str,
+    trust: &Value,
+) -> Result<(), Refusal> {
     let policy = review::policy_for(strategy, class);
-    policy.allows(reviewer)?;
     let whose = text(trust, "reviewer");
     if !whose.is_empty() && !same_address(whose, reviewer) {
         return Err(Refusal::new(
@@ -262,6 +275,143 @@ fn admitted(
             Refusal::from(r)
                 .with(json!({"reviewer_trust": trust, "floor": policy.floor.to_value()}))
         })
+}
+
+/// Whether a verifier panel reviews the task: its review is a panel's, or it runs through a
+/// project and the policy dispatch sent, or the class's now, is a panel.
+fn by_panel(strategy: &Strategy, row: &Value) -> bool {
+    row["review"]["panel"].is_array()
+        || (!row["project"].is_null()
+            && (row["review_policy"]["reviewer"] == "panel"
+                || review::policy_for(strategy, text(row, "class")).reviewer
+                    == ReviewerKind::Panel))
+}
+
+/// The agreement in a `collect` reply's `panel`, as a review.
+fn panel_agreement(panel: &Value) -> Value {
+    let a = &panel["agreement"];
+    if !a.is_object() {
+        return Value::Null;
+    }
+    json!({"panel": a["members"], "verdict": a["verdict"], "submission": a["submission"],
+           "winners": a["winners"]})
+}
+
+/// The class's panel and floor for the members of `review` who agreed: each is on the panel,
+/// they reach its quorum, none entered the work, and each meets the floor on its record in
+/// `panel`.
+fn panel_admitted(
+    strategy: &Strategy,
+    class: &str,
+    review: &Value,
+    panel: &Value,
+) -> Result<(), Refusal> {
+    let members = review::panel_members(review);
+    review::policy_for(strategy, class).admits_panel(&members)?;
+    for m in members {
+        let record = panel["members"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|x| same_address(text(x, "reviewer"), m))
+            .cloned()
+            .unwrap_or(Value::Null);
+        if record["entered"] == true {
+            return Err(Refusal::new(
+                REVIEWER_BELOW_FLOOR,
+                format!("panel member {m} also entered the work it reviewed"),
+            ));
+        }
+        floor_met(strategy, class, m, &record["trust"])?;
+    }
+    Ok(())
+}
+
+/// The market reached a quorum: a panel whose runner refused the review has an unavailable
+/// payout proposal, and nothing can be confirmed.
+fn quorum_reached(fresh: &Value) -> Result<(), Refusal> {
+    let panel = &fresh["panel"];
+    let result = text(&panel["auto_accept"], "result");
+    let unavailable = panel["proposal"]["status"] == "unavailable";
+    if unavailable || result.starts_with("refused:") {
+        return Err(Refusal::new(
+            NO_QUORUM,
+            format!(
+                "the panel reached no quorum ({}), so the market's payout proposal is {}; nothing \
+                 was sent",
+                if result.is_empty() {
+                    "no result recorded"
+                } else {
+                    result
+                },
+                panel["proposal"]["status"].as_str().unwrap_or("missing")
+            ),
+        )
+        .with(json!({"auto_accept": panel["auto_accept"], "proposal": panel["proposal"]})));
+    }
+    Ok(())
+}
+
+/// The market's pending proposal names exactly the winners and shares the panel agreed on.
+fn proposal_agrees(fresh: &Value) -> Result<(), Refusal> {
+    let paid = &fresh["payout"];
+    if text(paid, "state") != "proposed" {
+        return Ok(());
+    }
+    let set = |v: &Value| {
+        let mut s: Vec<(String, String, u64)> = v
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|w| {
+                (
+                    text(w, "submission").to_string(),
+                    text(w, "worker").to_ascii_lowercase(),
+                    w["share"].as_u64().unwrap_or(0),
+                )
+            })
+            .collect();
+        s.sort();
+        s
+    };
+    let agreed = &fresh["panel"]["agreement"]["winners"];
+    if set(&paid["winners"]) != set(agreed) {
+        return Err(Refusal::new(
+            PAYOUT_MISMATCH,
+            format!(
+                "the market's payout proposal names {}, not the winners the panel agreed on, {}; \
+                 nothing was sent",
+                paid["winners"], agreed
+            ),
+        )
+        .with(json!({"proposal": paid, "agreed": agreed})));
+    }
+    Ok(())
+}
+
+fn payout_read(strategy: &Strategy, row: &Value) -> Value {
+    let handle = text(row, "handle");
+    if by_panel(strategy, row) {
+        json!({"handle": handle, "payout_only": true})
+    } else {
+        adapter::collect_request(handle, row)
+    }
+}
+
+/// A panel's pending payout proposal, which confirm needs before it claims the payout.
+fn proposal_pending(fresh: &Value) -> Result<(), Refusal> {
+    let p = &fresh["payout"];
+    if text(p, "state") == "proposed" && text(p, "status") == "pending" {
+        return Ok(());
+    }
+    Err(Refusal::new(
+        NOT_READY,
+        format!(
+            "the market lists no pending payout proposal for the panel's agreement yet ({}); \
+             nothing was sent",
+            p["status"].as_str().unwrap_or("none")
+        ),
+    ))
 }
 
 fn setting(meta: &Map<String, Value>, strategy: &str, field: &str) -> Result<Value, String> {
@@ -309,30 +459,53 @@ fn within_spend(st: &State, id: &str, strategy: &str, p: &Pinned) -> Result<(), 
     let Some(budget) = amount_setting("spend.budget")? else {
         return Ok(());
     };
+    // A project run also spends its review step's reward (a panel's total) from the budget.
+    let setting_now = amount_setting("review_reward")?.unwrap_or(0);
+    // Rows dispatched before review_reward was recorded fall back to the setting now.
+    let review_of = |row: &Value| -> u128 {
+        if row["project"].is_null() {
+            return 0;
+        }
+        match row.get("review_reward") {
+            Some(Value::String(r)) => units(r).unwrap_or(u128::MAX),
+            _ => setting_now,
+        }
+    };
+    let cost = |row: &Value| {
+        units(text(&row["reward"], "amount"))
+            .unwrap_or(u128::MAX)
+            .saturating_add(review_of(row))
+    };
     let mut spent: u128 = 0;
     for row in st.list(Collection::Tasks) {
         if text(row, "id") == id || text(row, "executor") != strategy || !committed(row) {
             continue;
         }
-        let r = &row["reward"];
-        if text(r, "currency") != p.currency {
+        if text(&row["reward"], "currency") != p.currency {
             continue;
         }
-        spent = spent.saturating_add(units(text(r, "amount")).unwrap_or(u128::MAX));
+        spent = spent.saturating_add(cost(row));
     }
-    let after = spent.saturating_add(reward);
+    let this = st.get(Collection::Tasks, id).map_or(0, review_of);
+    let after = spent.saturating_add(reward).saturating_add(this);
     if after > budget {
+        let with_review = if this > 0 {
+            format!(" and its review reward of {}", shown(this))
+        } else {
+            String::new()
+        };
         return Err(Refusal::new(
             OVER_BUDGET,
             format!(
-                "{} {} already paid under {strategy}, plus this reward of {}, is over strategies.{strategy}.spend.budget of {}",
+                "{} {} already spent under {strategy}, plus this reward of {}{with_review}, is over strategies.{strategy}.spend.budget of {}",
                 shown(spent),
                 p.currency,
                 p.amount,
                 shown(budget)
             ),
         )
-        .with(json!({"spent": shown(spent), "reward": p.amount, "budget": shown(budget)})));
+        .with(json!({"spent": shown(spent), "reward": p.amount, "review_reward": shown(this),
+                     "budget": shown(budget)})));
     }
     Ok(())
 }
@@ -427,6 +600,11 @@ struct Run<'a> {
     handle: String,
     domain: String,
     attempt: u64,
+    /// The `collect` request that re-reads the task.
+    collect: Value,
+    /// The `collect` request that reads back a payout podio sent: a panel's skips its ballots
+    /// and records, which the payout no longer depends on.
+    payout_read: Value,
 }
 
 impl Run<'_> {
@@ -495,14 +673,18 @@ impl Run<'_> {
 
     /// Re-reads the task from the market: its review, the reviewer's record and any payout.
     fn reread(&self) -> Result<Value, Failure> {
-        self.call(Verb::Collect, &adapter::handle_request(&self.handle))
-            .map_err(|r| {
-                said(
-                    "re-reading the task from the market failed; nothing was sent",
-                    &r,
-                    json!({"id": self.id, "handle": self.handle, "sent": false}),
-                )
-            })
+        self.call(Verb::Collect, &self.collect).map_err(|r| {
+            said(
+                "re-reading the task from the market failed; nothing was sent",
+                &r,
+                json!({"id": self.id, "handle": self.handle, "sent": false}),
+            )
+        })
+    }
+
+    /// Reads back the payout the market recorded for the task.
+    fn read_payout(&self) -> Result<Value, adapter::Refusal> {
+        self.call(Verb::Collect, &self.payout_read)
     }
 
     fn record_payout(&self, payout: Value, payout_ref: Option<&str>) -> Result<Value, Failure> {
@@ -611,13 +793,18 @@ fn local_checks(
     p: &Pinned,
     spend: bool,
 ) -> Result<Result<(), Refusal>, String> {
-    let first = admitted(
-        &run.strategy,
-        text(row, "class"),
-        text(&row["review"], "reviewer"),
-        &row["reviewer_trust"],
-    )
-    .and_then(|()| {
+    let class = text(row, "class");
+    let first = if by_panel(&run.strategy, row) {
+        panel_admitted(&run.strategy, class, &row["review"], &row["panel"])
+    } else {
+        admitted(
+            &run.strategy,
+            class,
+            text(&row["review"], "reviewer"),
+            &row["reviewer_trust"],
+        )
+    };
+    let first = first.and_then(|()| {
         if spend {
             within_spend(st, run.id, &run.strategy.name, p)
         } else {
@@ -633,7 +820,17 @@ fn local_checks(
 /// The backstop just before paying (RFC-4 section 4): the market's own copy of the review, the
 /// head and the reviewer's record, re-read now.
 fn backstop(fresh: &Value, p: &Pinned, row: &Value, strategy: &Strategy) -> Result<(), Refusal> {
-    review_matches(&fresh["review"], p)?;
+    let panel = by_panel(strategy, row);
+    let review = if panel {
+        quorum_reached(fresh)?;
+        panel_agreement(&fresh["panel"])
+    } else {
+        fresh["review"].clone()
+    };
+    review_matches(&review, p)?;
+    if panel {
+        proposal_agrees(fresh)?;
+    }
     let d = &fresh["deliverable"];
     if !d.is_null() && (text(d, "head") != p.head || text(d, "pr") != p.pr) {
         return Err(Refusal::new(
@@ -647,13 +844,18 @@ fn backstop(fresh: &Value, p: &Pinned, row: &Value, strategy: &Strategy) -> Resu
             ),
         ));
     }
-    admitted(
-        strategy,
-        text(row, "class"),
-        text(&fresh["review"], "reviewer"),
-        &fresh["reviewer_trust"],
-    )
-    .map_err(|r| Refusal {
+    let class = text(row, "class");
+    let met = if panel {
+        panel_admitted(strategy, class, &review, &fresh["panel"])
+    } else {
+        admitted(
+            strategy,
+            class,
+            text(&review, "reviewer"),
+            &fresh["reviewer_trust"],
+        )
+    };
+    met.map_err(|r| Refusal {
         reason: REVIEWER_DROPPED,
         message: format!("re-read just before paying: {}", r.message),
         detail: r.detail,
@@ -671,7 +873,7 @@ pub(super) fn confirm(id: &str, ctx: &Ctx) -> Result<(), Failure> {
     }
     let st: State = ctx.open_read_only()?.read().map_err(|e| e.to_string())?;
     let name = strategy.name.clone();
-    let run = Run {
+    let mut run = Run {
         ctx,
         id,
         by: crate::records::actor(ctx)?.to_string(),
@@ -679,8 +881,15 @@ pub(super) fn confirm(id: &str, ctx: &Ctx) -> Result<(), Failure> {
         handle,
         domain: text(&row, "domain").to_string(),
         attempt: row["attempt"].as_u64().unwrap_or(1),
+        collect: adapter::collect_request(text(&row, "handle"), &row),
+        payout_read: Value::Null,
     };
-    let mode = mode_of(&st.meta, &name)?;
+    run.payout_read = payout_read(&run.strategy, &row);
+    let mode = if row["project"].is_null() {
+        mode_of(&st.meta, &name)?
+    } else {
+        Mode::Confirm
+    };
     let had = row["payout"]["state"].as_str().unwrap_or_default();
     match had {
         "verified" => {
@@ -702,7 +911,12 @@ pub(super) fn confirm(id: &str, ctx: &Ctx) -> Result<(), Failure> {
     }
     if text(&row, "state") != "verified" && !row["project"].is_null() {
         let fresh = run.reread()?;
-        if fresh["market"]["review_delivered"].is_object() {
+        // A panel's review is accepted by the market's runner, never by podio.
+        if by_panel(&run.strategy, &row) {
+            if let Err(r) = quorum_reached(&fresh) {
+                return Err(run.refused("confirm", &r));
+            }
+        } else if fresh["market"]["review_delivered"].is_object() {
             return accept_review(&run, &row, &fresh);
         }
     }
@@ -738,7 +952,13 @@ pub(super) fn confirm(id: &str, ctx: &Ctx) -> Result<(), Failure> {
     );
 
     if matches!(had, "sending" | "unverified") {
-        let fresh = run.reread()?;
+        let fresh = run.read_payout().map_err(|r| {
+            said(
+                "reading the payout back from the market failed; nothing was sent",
+                &r,
+                json!({"id": id, "handle": run.handle, "sent": false}),
+            )
+        })?;
         if let Some(paid) = settled(&fresh) {
             return run.verify(paid, &p, mode, &key, false, None);
         }
@@ -752,7 +972,9 @@ pub(super) fn confirm(id: &str, ctx: &Ctx) -> Result<(), Failure> {
     }
 
     let fresh = run.reread()?;
-    let auto = mode == Mode::Auto || fresh["payout_mode"] == "auto";
+    // A project run's workflow was posted with payout: confirm, whatever the setting says.
+    let posted = !row["project"].is_null();
+    let auto = !posted && (mode == Mode::Auto || fresh["payout_mode"] == "auto");
     let mode = if auto { Mode::Auto } else { Mode::Confirm };
     if let Some(paid) = settled(&fresh) {
         // Paid without podio's confirm (auto, the market's own review, or by hand): every
@@ -775,6 +997,11 @@ pub(super) fn confirm(id: &str, ctx: &Ctx) -> Result<(), Failure> {
     }
     if let Err(r) = backstop(&fresh, &p, &row, &run.strategy) {
         return Err(run.refused("confirm", &r));
+    }
+    if by_panel(&run.strategy, &row) {
+        if let Err(r) = proposal_pending(&fresh) {
+            return Err(run.refused("confirm", &r));
+        }
     }
 
     let mut payout = json!({
@@ -841,9 +1068,9 @@ pub(super) fn confirm(id: &str, ctx: &Ctx) -> Result<(), Failure> {
         .filter(|p| !text(p, "to").is_empty())
         .cloned();
     // The market can take a few seconds to show a payout it has accepted; only reads repeat.
-    for wait in READ_BACK {
-        std::thread::sleep(wait);
-        let after = match run.call(Verb::Collect, &adapter::handle_request(&run.handle)) {
+    for wait in READ_BACK.iter().filter(|_| paid.is_none()) {
+        std::thread::sleep(*wait);
+        let after = match run.read_payout() {
             Ok(after) => after,
             Err(r) => return Err(said(
                 "the market accepted the confirm, but reading the payout back failed; re-run podio task confirm to verify it",
@@ -928,7 +1155,7 @@ fn accept_review(run: &Run<'_>, row: &Value, fresh: &Value) -> Result<(), Failur
 
 pub(super) fn cancel(id: &str, ctx: &Ctx) -> Result<(), Failure> {
     let (row, strategy, handle) = followed(id, ctx)?;
-    let run = Run {
+    let mut run = Run {
         ctx,
         id,
         by: crate::records::actor(ctx)?.to_string(),
@@ -936,7 +1163,10 @@ pub(super) fn cancel(id: &str, ctx: &Ctx) -> Result<(), Failure> {
         handle,
         domain: text(&row, "domain").to_string(),
         attempt: row["attempt"].as_u64().unwrap_or(1),
+        collect: adapter::collect_request(text(&row, "handle"), &row),
+        payout_read: Value::Null,
     };
+    run.payout_read = payout_read(&run.strategy, &row);
     let state = text(&row, "state");
     if committed(&row) {
         return Err(run.refused(

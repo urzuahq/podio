@@ -309,6 +309,7 @@ Each says whether the running engine already has it. All are optional to a reade
 | `payout` | object or null | What confirm paid: `state` (`sending`, `unverified`, `verified`, `mismatch`), `mode` (`confirm`, `auto`), `submission`, `worker`, `amount`, `currency`, `ref`, the market's `market` record, `reason` and `error` on a mismatch, the write's `key`, and `by` and `at` ([task.md](task.md#confirm)). | the engine, from `confirm` |
 | `cancel` | object | Who cancelled and when: `by`, `at`, `ref`, `key`. | the engine, from `cancel` |
 | `project` | integer or null | The Task Market project a project strategy posted the task through, as a workflow run ([task.md](task.md#through-a-project-a-review-gated-workflow)). | the engine, at dispatch |
+| `review_reward` | string or null | A project run's review step reward (a panel's total), `strategies.<name>.review_reward` as dispatched, in the reward's currency; null outside a project. The budget counts it at this amount ([task.md](task.md#confirm)); a project row without it, dispatched before it was recorded, is counted at the setting now. | the engine, at dispatch |
 | `review_accept` | object | The owner's acceptance of the delivered review: `submission`, `worker`, `ref`, `key`, `by`, `at`. | the engine, from `confirm` |
 | `merge_todo` | integer | The Merge card confirm filed for the reviewed head ([task.md](task.md#the-merge-card)). | the engine, from `confirm` |
 | `reward` | `{amount, currency}` or null | The task's reward; confirm pays exactly this. | the engine, at dispatch |
@@ -320,7 +321,8 @@ Each says whether the running engine already has it. All are optional to a reade
 | `candidates` | list of `{submission, worker, repo, pr, head, repo_matches, winner}` | Each submission's pinned pull request head. | the engine, from `collect` |
 | `class` | string | The task's risk class. | the engine, at dispatch |
 | `review_policy` | `{class, reviewer, reviewers, quorum, floor: {min_completed_jobs, min_rating}, worker_floor?, track_record?, require_track_record?}` or null | Who may review the task, the floor they must meet and the worker's floor, as dispatched, with both floors in Task Market's shape; null for a `receipts` strategy ([task.md](task.md#trust-floors)). | the engine, at dispatch |
-| `review` | `{handle, reviewer, verdict, submission}` or null | The review the provider reported for the attempt `handle`: who, `approve`, `reject` or `partial`, and the submission it chose. | the engine, from `collect` |
+| `review` | `{handle, reviewer, verdict, submission}`, `{handle, panel, quorum, verdict, submission, winners}`, or null | The review the provider reported for the attempt `handle`: who (one `reviewer`, or the `panel` members whose agreement counted), `approve`, `reject` or `partial`, and the submission it chose. | the engine, from `collect` |
+| `panel` | object or null | A panel class's review as `collect` read it: `handle`, `read_at`, `quorum`, `wallets`, `auto_accept`, `proposal`, each of the `members` and the `agreement` ([task.md](task.md#a-verifier-panel)). | the engine, from `collect` |
 | `reviewer_trust` | `{reviewer, completed_jobs, rating, source, read_at}` or null | The reviewer's record when `collect` read it; `rating` out of 5, null while unrated. | the engine, from `collect` |
 | `settlement`, `reason_code` | `r_<hex>`; string or null | The last review settlement's record and its reason code. | the engine, from `settle` |
 | **`dispatched_at`**, `updated` | time | | the engine |

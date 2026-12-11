@@ -297,18 +297,57 @@ impl Policy {
             ))),
             ReviewerKind::Named => Ok(()),
             ReviewerKind::Panel => {
-                let need = self.quorum.unwrap_or(self.reviewers.len() as u64);
+                let need = self.quorum_needed();
                 if need <= 1 {
                     Ok(())
                 } else {
                     Err(Refusal::below(format!(
-                        "class {} needs {need} of its panel to agree, and podio records one \
-                         reviewer per task",
+                        "class {} needs {need} of its panel to agree, and one review isn't a quorum",
                         self.class
                     )))
                 }
             }
         }
+    }
+
+    /// How many of a panel's reviewers must agree: `quorum`, or all of them when unset.
+    pub(crate) fn quorum_needed(&self) -> u64 {
+        self.quorum.unwrap_or(self.reviewers.len() as u64)
+    }
+
+    /// Ok when `members`, as a panel's agreement, may review this class's work: the class is a
+    /// panel, each member is one of its reviewers, they are distinct and at least its quorum.
+    pub(crate) fn admits_panel(&self, members: &[&str]) -> Result<(), Refusal> {
+        if self.reviewer != ReviewerKind::Panel {
+            return Err(Refusal::below(format!(
+                "class {} takes {} reviewers, not a panel",
+                self.class,
+                self.reviewer.label()
+            )));
+        }
+        let mut seen: Vec<String> = Vec::new();
+        for m in members {
+            if !self.reviewers.iter().any(|r| r.eq_ignore_ascii_case(m)) {
+                return Err(Refusal::below(format!(
+                    "{m} isn't on class {}'s panel ({})",
+                    self.class,
+                    self.reviewers.join(", ")
+                )));
+            }
+            let m = m.to_ascii_lowercase();
+            if !seen.contains(&m) {
+                seen.push(m);
+            }
+        }
+        let need = self.quorum_needed();
+        if (seen.len() as u64) < need {
+            return Err(Refusal::below(format!(
+                "{} of class {}'s panel agree, under its quorum of {need}",
+                seen.len(),
+                self.class
+            )));
+        }
+        Ok(())
     }
 
     pub(crate) fn to_value(&self) -> Value {
@@ -431,6 +470,44 @@ pub(crate) fn review_shape(v: &Value) -> Result<(), String> {
     }
 }
 
+/// A panel review a provider's `collect` reported, if it is well formed: `members`, each naming
+/// its `reviewer`, and `agreement` null or `{members, verdict, submission, winners}`.
+pub(crate) fn panel_shape(v: &Value) -> Result<(), String> {
+    let members = v["members"]
+        .as_array()
+        .ok_or("panel.members lists each member's review")?;
+    if members
+        .iter()
+        .any(|m| m["reviewer"].as_str().is_none_or(str::is_empty))
+    {
+        return Err("each panel member names its reviewer".into());
+    }
+    let a = &v["agreement"];
+    if a.is_null() {
+        return Ok(());
+    }
+    if !a["members"]
+        .as_array()
+        .is_some_and(|m| !m.is_empty() && m.iter().all(Value::is_string))
+    {
+        return Err("panel.agreement.members names the members who agreed".into());
+    }
+    let winners_ok = a["winners"].as_array().is_some_and(|w| {
+        w.iter().all(|x| {
+            x["submission"].as_str().is_some_and(|s| !s.is_empty()) && x["share"].as_u64().is_some()
+        })
+    });
+    if !winners_ok {
+        return Err(
+            "panel.agreement.winners lists each winner's submission and share, or is empty".into(),
+        );
+    }
+    review_shape(
+        &json!({"reviewer": "panel", "verdict": a["verdict"], "submission": a["submission"]}),
+    )
+    .map_err(|e| format!("panel.agreement: {e}"))
+}
+
 /// `v` with every non-integer number as its decimal text: a settlement record's id hashes
 /// integers only, and ratings aren't whole.
 fn hashable(v: Value) -> Value {
@@ -453,25 +530,128 @@ fn text<'a>(v: &'a Value, key: &str) -> &'a str {
     v.get(key).and_then(Value::as_str).unwrap_or_default()
 }
 
+type Problems = Vec<(String, Option<&'static str>)>;
+
+/// What every review settlement checks of the recorded review: it is this attempt's, it
+/// approves, it chose the cited submission, and that submission pins `repo@head`. Returns the
+/// chosen candidate.
+fn chose(
+    row: &Value,
+    r: &Value,
+    cited_submission: &str,
+    repo: &str,
+    head: &str,
+    happened: &mut Problems,
+) -> Value {
+    let handle = text(row, "handle");
+    if text(r, "handle") != handle {
+        happened.push((
+            format!(
+                "the recorded review is for {}, not this attempt's {handle}",
+                text(r, "handle")
+            ),
+            None,
+        ));
+    }
+    if text(r, "verdict") != "approve" {
+        happened.push((
+            format!(
+                "the review's verdict is {}, not approve",
+                text(r, "verdict")
+            ),
+            None,
+        ));
+    }
+    let submission = text(r, "submission");
+    if submission.is_empty() {
+        happened.push(("the review chose no submission".into(), None));
+    } else if cited_submission != submission {
+        happened.push((
+            format!(
+                "the settlement cites submission {cited_submission}, and the review chose {submission}"
+            ),
+            None,
+        ));
+    }
+    let mut chosen = Value::Null;
+    match row["candidates"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|x| !submission.is_empty() && text(x, "submission") == submission)
+    {
+        None if !submission.is_empty() => happened.push((
+            format!("the chosen submission {submission} pins no pull request"),
+            None,
+        )),
+        None => {}
+        Some(x) => {
+            chosen = x.clone();
+            if !text(x, "repo").eq_ignore_ascii_case(repo) || text(x, "head") != head {
+                happened.push((
+                    format!(
+                        "the review chose {}@{}, not {repo}@{head}",
+                        text(x, "repo"),
+                        text(x, "head")
+                    ),
+                    Some(HEAD_MOVED),
+                ));
+            }
+        }
+    }
+    chosen
+}
+
+fn rule_problems(row: &Value) -> Problems {
+    let rule = text(row, "rule");
+    if rule == "review" {
+        return Vec::new();
+    }
+    vec![(
+        format!(
+            "task {} settles by {rule}, not by a review",
+            text(row, "id")
+        ),
+        None,
+    )]
+}
+
+fn check_of(step: &str, happened: Problems, evidence: Value) -> Check {
+    Check {
+        step: step.into(),
+        reason_code: happened.first().and_then(|(_, c)| c.map(str::to_string)),
+        problems: happened.into_iter().map(|(p, _)| p).collect(),
+        evidence: hashable(evidence),
+    }
+}
+
+/// The members of a recorded panel review whose agreement counted.
+pub(crate) fn panel_members(review: &Value) -> Vec<&str> {
+    review["panel"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect()
+}
+
 /// RFC-4 section 4 checks 1 and 2 for a settlement of the task in `row` at `repo@head`: the
-/// review happened and chose this work, and its reviewer meets the class's floor.
+/// review happened and chose this work, and its reviewer meets the class's floor. A panel's
+/// review re-reads its members' records with `reread`.
 pub(crate) fn settle_checks(
     row: &Value,
     cited: Option<&Cited>,
     repo: &str,
     head: &str,
     meta: &Map<String, Value>,
+    reread: &dyn Fn() -> Result<Value, String>,
 ) -> Vec<Check> {
     let id = text(row, "id");
     let recorded = row.get("review").filter(|r| r.is_object());
-    let mut happened: Vec<(String, Option<&'static str>)> = Vec::new();
-    let rule = text(row, "rule");
-    if rule != "review" {
-        happened.push((
-            format!("task {id} settles by {rule}, not by a review"),
-            None,
-        ));
+    if recorded.is_some_and(|r| r["panel"].is_array()) || cited.is_some_and(|c| c.panel.is_some()) {
+        return panel_checks(row, cited, recorded, repo, head, meta, reread);
     }
+    let mut happened = rule_problems(row);
     let mut chosen = Value::Null;
     match (cited, recorded) {
         (None, _) => happened.push((
@@ -485,85 +665,233 @@ pub(crate) fn settle_checks(
             None,
         )),
         (Some(c), Some(r)) => {
-            let handle = text(row, "handle");
-            if text(r, "handle") != handle {
+            let cited_reviewer = c.reviewer.as_deref().unwrap_or_default();
+            if !cited_reviewer.eq_ignore_ascii_case(text(r, "reviewer")) {
                 happened.push((
                     format!(
-                        "the recorded review is for {}, not this attempt's {handle}",
-                        text(r, "handle")
-                    ),
-                    None,
-                ));
-            }
-            if text(r, "verdict") != "approve" {
-                happened.push((
-                    format!(
-                        "the review's verdict is {}, not approve",
-                        text(r, "verdict")
-                    ),
-                    None,
-                ));
-            }
-            if !c.reviewer.eq_ignore_ascii_case(text(r, "reviewer")) {
-                happened.push((
-                    format!(
-                        "the settlement cites reviewer {}, and the review recorded is {}'s",
-                        c.reviewer,
+                        "the settlement cites reviewer {cited_reviewer}, and the review recorded is {}'s",
                         text(r, "reviewer")
                     ),
                     None,
                 ));
             }
-            let submission = text(r, "submission");
-            if submission.is_empty() {
-                happened.push(("the review chose no submission".into(), None));
-            } else if c.submission != submission {
-                happened.push((
+            chosen = chose(row, r, &c.submission, repo, head, &mut happened);
+        }
+    }
+    let review = check_of(
+        "review",
+        happened,
+        json!({"handle": row.get("handle"), "review": recorded, "chosen": chosen}),
+    );
+    vec![review, floor_check(row, recorded, meta)]
+}
+
+/// Checks 1 and 2 for a panel's review: at least the quorum of the class's panel, none of whom
+/// entered the work, recommended the cited submission with the whole reward, each meeting the
+/// floor on its record re-read now.
+fn panel_checks(
+    row: &Value,
+    cited: Option<&Cited>,
+    recorded: Option<&Value>,
+    repo: &str,
+    head: &str,
+    meta: &Map<String, Value>,
+    reread: &dyn Fn() -> Result<Value, String>,
+) -> Vec<Check> {
+    let id = text(row, "id");
+    let mut happened = rule_problems(row);
+    let mut chosen = Value::Null;
+    let members: Vec<&str> = recorded.map(panel_members).unwrap_or_default();
+    match (cited, recorded) {
+        (None, _) => happened.push((
+            format!("the settlement cites no review, and task {id} settles by review"),
+            None,
+        )),
+        (_, None) => happened.push((
+            format!(
+                "no panel review is recorded for task {id}; run `podio task collect {id}` once \
+                 the panel has agreed"
+            ),
+            None,
+        )),
+        (Some(c), Some(r)) => {
+            match (&c.panel, r["panel"].is_array()) {
+                (None, _) => happened.push((
                     format!(
-                        "the settlement cites submission {}, and the review chose {submission}",
-                        c.submission
+                        "the settlement cites reviewer {}, and the review recorded is a panel's",
+                        c.reviewer.as_deref().unwrap_or_default()
                     ),
                     None,
-                ));
-            }
-            match row["candidates"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .find(|x| !submission.is_empty() && text(x, "submission") == submission)
-            {
-                None if !submission.is_empty() => happened.push((
-                    format!("the chosen submission {submission} pins no pull request"),
+                )),
+                (Some(_), false) => happened.push((
+                    format!(
+                        "the settlement cites a panel, and the review recorded is {}'s",
+                        text(r, "reviewer")
+                    ),
                     None,
                 )),
-                None => {}
-                Some(x) => {
-                    chosen = x.clone();
-                    if !text(x, "repo").eq_ignore_ascii_case(repo) || text(x, "head") != head {
+                (Some(panel), true) => {
+                    let norm = |v: &[&str]| {
+                        let mut v: Vec<String> = v.iter().map(|m| m.to_ascii_lowercase()).collect();
+                        v.sort();
+                        v.dedup();
+                        v
+                    };
+                    let cited_members: Vec<&str> = panel.iter().map(String::as_str).collect();
+                    if norm(&cited_members) != norm(&members) {
                         happened.push((
                             format!(
-                                "the review chose {}@{}, not {repo}@{head}",
-                                text(x, "repo"),
-                                text(x, "head")
+                                "the settlement cites panel {}, and the members who agreed are {}",
+                                panel.join(", "),
+                                members.join(", ")
                             ),
-                            Some(HEAD_MOVED),
+                            None,
                         ));
                     }
                 }
             }
+            chosen = chose(row, r, &c.submission, repo, head, &mut happened);
         }
     }
-    let review = Check {
-        step: "review".into(),
-        reason_code: happened.first().and_then(|(_, c)| c.map(str::to_string)),
-        problems: happened.into_iter().map(|(p, _)| p).collect(),
-        evidence: hashable(json!({
-            "handle": row.get("handle"),
-            "review": recorded,
-            "chosen": chosen,
-        })),
+    let review = check_of(
+        "review",
+        happened,
+        json!({"handle": row.get("handle"), "review": recorded, "panel": row.get("panel"),
+               "chosen": chosen}),
+    );
+    vec![review, panel_floor_check(row, &members, meta, reread)]
+}
+
+fn member_of<'a>(panel: &'a Value, who: &str) -> Option<&'a Value> {
+    panel["members"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|x| text(x, "reviewer").eq_ignore_ascii_case(who))
+}
+
+/// The panel's agreement read now is the one recorded: the same members, verdict, submission
+/// and winners.
+fn still_agrees(recorded: &Value, now: &Value) -> Result<(), (String, Option<&'static str>)> {
+    let members = |v: &Value| {
+        let mut m: Vec<String> = v
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_ascii_lowercase)
+            .collect();
+        m.sort();
+        m
     };
-    vec![review, floor_check(row, recorded, meta)]
+    let winners = |v: &Value| {
+        let mut w: Vec<(String, String, u64)> = v
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|x| {
+                (
+                    text(x, "submission").to_string(),
+                    text(x, "worker").to_ascii_lowercase(),
+                    x["share"].as_u64().unwrap_or(0),
+                )
+            })
+            .collect();
+        w.sort();
+        w
+    };
+    let same = now.is_object()
+        && members(&recorded["panel"]) == members(&now["members"])
+        && recorded["verdict"] == now["verdict"]
+        && recorded["submission"] == now["submission"]
+        && winners(&recorded["winners"]) == winners(&now["winners"]);
+    if same {
+        return Ok(());
+    }
+    Err((
+        format!("the panel's agreement read now ({now}) isn't the one recorded; collect it again"),
+        None,
+    ))
+}
+
+fn panel_floor_check(
+    row: &Value,
+    members: &[&str],
+    meta: &Map<String, Value>,
+    reread: &dyn Fn() -> Result<Value, String>,
+) -> Check {
+    let class = text(row, "class");
+    let mut evidence = json!({"class": row.get("class"), "members": []});
+    let problem = (|| -> Result<(), (String, Option<&'static str>)> {
+        if class.is_empty() {
+            return Err((
+                format!(
+                    "task {}'s class isn't recorded; dispatch it again",
+                    text(row, "id")
+                ),
+                None,
+            ));
+        }
+        let strategy = strategy::resolve(text(row, "executor"), meta).map_err(|e| (e, None))?;
+        let policy = policy_for(&strategy, class);
+        evidence["policy"] = policy.to_value();
+        if members.is_empty() {
+            return Err(("no panel agreement to check against the floor".into(), None));
+        }
+        policy
+            .admits_panel(members)
+            .map_err(|r| (r.message, Some(r.reason)))?;
+        let fresh = reread().map_err(|e| {
+            (
+                format!(
+                    "the panel's records couldn't be re-read, so they aren't shown to meet the \
+                     floor: {e}"
+                ),
+                Some(REVIEWER_BELOW_FLOOR),
+            )
+        })?;
+        still_agrees(&row["review"], &fresh["agreement"])?;
+        let mut seen = Vec::new();
+        let mut first = None;
+        for m in members {
+            let was = member_of(&row["panel"], m).cloned().unwrap_or(Value::Null);
+            let now = member_of(&fresh, m).cloned().unwrap_or(Value::Null);
+            seen.push(json!({"reviewer": m, "recorded": was, "reread": now["trust"]}));
+            if first.is_some() {
+                continue;
+            }
+            if was["entered"] == true || now["entered"] == true {
+                first = Some((
+                    format!("panel member {m} also entered the work it reviewed"),
+                    Some(REVIEWER_BELOW_FLOOR),
+                ));
+                continue;
+            }
+            first = match ReviewerTrust::from_value(&now["trust"]) {
+                Err(e) => Some((
+                    format!("no usable record of panel member {m} was re-read: {e}"),
+                    Some(REVIEWER_BELOW_FLOOR),
+                )),
+                Ok(t) => policy.floor.admits(&t).err().map(|r| {
+                    (
+                        format!(
+                            "panel member {m}: {}; class {class}'s floor is {} completed jobs \
+                             and a rating of {}",
+                            r.message, policy.floor.min_completed_jobs, policy.floor.min_rating
+                        ),
+                        Some(r.reason),
+                    )
+                }),
+            };
+        }
+        evidence["members"] = json!(seen);
+        first.map_or(Ok(()), Err)
+    })();
+    check_of(
+        "reviewer_floor",
+        problem.err().into_iter().collect(),
+        evidence,
+    )
 }
 
 fn floor_check(row: &Value, recorded: Option<&Value>, meta: &Map<String, Value>) -> Check {
@@ -707,11 +1035,24 @@ mod tests {
             solo.allows("0xb").unwrap_err().reason,
             "reviewer_below_floor"
         );
-        assert!(policy_for(&s, "guarded")
+        let guarded = policy_for(&s, "guarded");
+        assert!(guarded
             .allows("0xa")
             .unwrap_err()
             .message
             .contains("needs 2 of its panel"));
+        assert_eq!(guarded.admits_panel(&["0xa", "0xC"]), Ok(()));
+        assert!(guarded
+            .admits_panel(&["0xa", "0xA"])
+            .unwrap_err()
+            .message
+            .contains("under its quorum of 2"));
+        assert!(guarded
+            .admits_panel(&["0xa", "0xd"])
+            .unwrap_err()
+            .message
+            .contains("isn't on class guarded's panel"));
+        assert!(solo.admits_panel(&["0xa"]).is_err());
         assert_eq!(policy_for(&s, "standard").allows("anyone"), Ok(()));
     }
 

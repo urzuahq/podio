@@ -545,14 +545,14 @@ pub(crate) static KEYS: &[Key] = &[
         Kind::Names,
         "null",
         Where::Scope,
-        "the reviewers a named or panel class allows, as the provider names them",
+        "the reviewers a named or panel class allows, as the provider names them; a Task Market panel takes 2 to 10 distinct wallets",
     ),
     key(
         "strategies.<name>.trust.classes.<class>.quorum",
         Kind::Integer { min: 1, max: 100 },
         "null",
         Where::Scope,
-        "how many of a panel class's reviewers must agree; unset is all of them",
+        "how many of a panel class's reviewers must agree; unset is all of them; Task Market takes a majority up to all",
     ),
     key(
         "strategies.<name>.trust.classes.<class>.floor.min_completed_jobs",

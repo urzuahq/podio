@@ -195,6 +195,10 @@ fn check(verb: Verb, v: &Value) -> Result<(), String> {
                 None | Some(Value::Null) => {}
                 Some(r) => review::review_shape(r)?,
             }
+            match obj.get("panel") {
+                None | Some(Value::Null) => {}
+                Some(p) => review::panel_shape(p)?,
+            }
             match obj.get("reviewer_trust") {
                 None | Some(Value::Null) => Ok(()),
                 Some(t) => review::ReviewerTrust::from_value(t).map(|_| ()),
@@ -287,6 +291,16 @@ pub(crate) fn tail(s: &str) -> String {
 /// The request each verb sends after `dispatch`.
 pub(crate) fn handle_request(handle: &str) -> Value {
     json!({ "handle": handle })
+}
+
+/// A `collect` request: the handle, and the review policy dispatch sent, which says whether a
+/// panel reviews the task.
+pub(crate) fn collect_request(handle: &str, row: &Value) -> Value {
+    let mut r = handle_request(handle);
+    if row["review_policy"].is_object() {
+        r["review"] = row["review_policy"].clone();
+    }
+    r
 }
 
 #[cfg(all(test, unix))]

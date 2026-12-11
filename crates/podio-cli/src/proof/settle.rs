@@ -294,7 +294,14 @@ pub(super) fn run_at_head(
             }
         }
         Rule::Review(match &row {
-            Some(r) => review::settle_checks(r, s.review.as_ref(), &pr.repo, &pr.head, &state.meta),
+            Some(r) => review::settle_checks(
+                r,
+                s.review.as_ref(),
+                &pr.repo,
+                &pr.head,
+                &state.meta,
+                &|| crate::tasks::reread_panel(r, &state.meta),
+            ),
             None => vec![Check {
                 step: "review".into(),
                 problems: vec![format!(
@@ -327,20 +334,44 @@ pub(super) fn run_at_head(
     };
     if let (true, Some(_), Some(verdict)) = (by_review, &row, verdict) {
         let code = settled.record["reason_code"].clone();
-        crate::records::write(ctx, |st, _| {
-            if let Some(r) = st
+        let checked = row.as_ref().map(|r| {
+            (
+                r["attempt"].clone(),
+                r["handle"].clone(),
+                r["review"]["submission"].clone(),
+            )
+        });
+        let applied = crate::records::write(ctx, |st, _| {
+            let Some(r) = st
                 .get_mut(Collection::Tasks, &s.task)
                 .and_then(Value::as_object_mut)
                 .filter(|r| r.get("state").and_then(Value::as_str) != Some("cancelled"))
-            {
-                r.insert("state".into(), json!(verdict));
-                r.insert("settlement".into(), json!(settled.id));
-                r.insert("reason_code".into(), code);
-                r.insert("updated".into(), json!(podio_state::now()));
+            else {
+                return Ok(true);
+            };
+            let field = |k: &str| r.get(k).cloned().unwrap_or(Value::Null);
+            let now = (
+                field("attempt"),
+                field("handle"),
+                field("review")["submission"].clone(),
+            );
+            if Some(&now) != checked.as_ref() {
+                return Ok(false);
             }
-            Ok(())
+            r.insert("state".into(), json!(verdict));
+            r.insert("settlement".into(), json!(settled.id));
+            r.insert("reason_code".into(), code);
+            r.insert("updated".into(), json!(podio_state::now()));
+            Ok(true)
         })
         .map_err(super::state_error)?;
+        if !applied {
+            return die(format!(
+                "settle: task {}'s attempt, handle or review changed while it was being checked; \
+                 the verdict wasn't applied to it. Settle it again.",
+                s.task
+            ));
+        }
     }
     let code = settled.status.exit_code();
     out(&if full {
