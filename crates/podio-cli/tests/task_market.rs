@@ -3240,8 +3240,14 @@ fn a_reviewer_who_entered_the_work_is_never_accepted() {
             .contains("also entered the work"),
         "{r}"
     );
-    assert!(market_calls(&e, &["task", "accept"]).is_empty());
-    assert!(market_calls(&e, &["payout", "confirm"]).is_empty());
+    assert!(
+        market_calls(&e, &["task", "accept"]).is_empty(),
+        "the review isn't accepted"
+    );
+    assert!(
+        market_calls(&e, &["payout", "confirm"]).is_empty(),
+        "nothing is paid"
+    );
 }
 
 fn a_moved_head_blocks_the_merge_card_and_the_payout() {
