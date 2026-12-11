@@ -563,7 +563,13 @@ impl Scan<'_> {
         started: Option<i64>,
     ) {
         let subject = py_str(item.get("subject"));
-        let last = self.progress.get(&subject).copied().max(started);
+        // An event logged after `now` (a page built for an earlier --at) isn't progress yet.
+        let seen = self
+            .progress
+            .get(&subject)
+            .copied()
+            .filter(|t| *t <= self.now);
+        let last = seen.max(started);
         item.insert("last_progress".into(), json!(last.map(clock::iso)));
         let stale = last.is_some_and(|t| self.now - t > self.cfg.stale_after);
         if !stale {
