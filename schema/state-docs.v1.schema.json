@@ -725,6 +725,29 @@
           "type": ["object", "null"],
           "properties": {"trust": {"const": "untrusted_data"}}
         },
+        "review_loop": {
+          "type": ["object", "null"],
+          "required": ["max_rounds", "reject_fee_bps", "window_hours", "worst_case"],
+          "properties": {
+            "max_rounds": {"type": "integer", "minimum": 1, "maximum": 3},
+            "reject_fee_bps": {"type": "integer", "minimum": 0, "maximum": 5000},
+            "window_hours": {"type": "integer", "minimum": 24, "maximum": 720},
+            "worst_case": {"type": "string", "minLength": 1}
+          },
+          "additionalProperties": false
+        },
+        "review_rounds": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["round", "trust"],
+            "properties": {"round": {"type": ["integer", "null"]}, "trust": {"const": "untrusted_data"}}
+          }
+        },
+        "revision_response": {
+          "type": ["object", "null"],
+          "properties": {"trust": {"const": "untrusted_data"}}
+        },
         "candidates": {
           "type": "array",
           "items": {

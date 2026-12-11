@@ -287,45 +287,71 @@ fn posting(tm: &TaskMarket, request: &Value) -> Result<Posting, Refusal> {
     })
 }
 
-fn dispatch(tm: &TaskMarket, request: &Value, limit: Duration) -> Reply {
-    let Posting {
-        task,
-        units,
-        text,
-        hours,
-    } = posting(tm, request)?;
+/// `task create`'s arguments for a plain task.
+fn create_args(tm: &TaskMarket, request: &Value, post: &Posting) -> Vec<String> {
+    let task = &post.task;
     let reward = task.reward.as_ref().expect("posting checks the reward");
     let accept = format!(
         "pull_request:required,repo={},baseBranch={}",
         task.repo, task.base.git_ref
     );
-    let key = request["idempotency_key"].as_str();
-    let mut args = vec![
+    let mut args: Vec<String> = [
         "task",
         "create",
         "--description",
-        &text,
+        &post.text,
         "--reward",
         &reward.amount,
         "--duration",
-        &hours,
+        &post.hours,
         "--mode",
         "bounty",
         "--accept",
         &accept,
-    ];
+    ]
+    .iter()
+    .map(|s| (*s).to_string())
+    .collect();
     if let Some(e) = &tm.evaluator {
-        args.extend(["--evaluator", e]);
+        args.extend(["--evaluator".to_string(), e.clone()]);
     }
     let floor = &request["review"]["track_record"];
-    let jobs = floor["minCompletedJobs"].as_u64().map(|n| n.to_string());
-    let rating = floor["minRating"].as_f64().map(|r| r.to_string());
-    if let Some(n) = &jobs {
-        args.extend(["--min-completed-jobs", n]);
+    if let Some(n) = floor["minCompletedJobs"].as_u64() {
+        args.extend(["--min-completed-jobs".to_string(), n.to_string()]);
     }
-    if let Some(r) = &rating {
-        args.extend(["--min-rating", r]);
+    if let Some(r) = floor["minRating"].as_f64() {
+        args.extend(["--min-rating".to_string(), r.to_string()]);
     }
+    args
+}
+
+/// What a dispatch would send, after every check it makes before sending, with nothing read from
+/// or sent to the market.
+pub(crate) fn dry_run(tm: &TaskMarket, request: &Value) -> Reply {
+    if tm.project.is_some() {
+        return workflow::dry_run(tm, request);
+    }
+    let post = posting(tm, request)?;
+    let command: Vec<String> = tm
+        .cli
+        .iter()
+        .cloned()
+        .chain(["--network".to_string(), tm.network.clone()])
+        .chain(create_args(tm, request, &post))
+        .collect();
+    Ok(json!({
+        "commands": [command], "network": tm.network, "project": null,
+        "reward": decimal(&post.units.to_string()), "worst_case": decimal(&post.units.to_string()),
+        "review_loop": null, "unchecked": [],
+    }))
+}
+
+fn dispatch(tm: &TaskMarket, request: &Value, limit: Duration) -> Reply {
+    let post = posting(tm, request)?;
+    let owned = create_args(tm, request, &post);
+    let args: Vec<&str> = owned.iter().map(String::as_str).collect();
+    let (units, hours) = (post.units, post.hours);
+    let key = request["idempotency_key"].as_str();
     let data = cli(tm, &args, key, limit).map_err(|mut r| {
         if ["'--min-completed-jobs'", "'--min-rating'"]
             .iter()
@@ -706,6 +732,8 @@ mod tests {
             evaluator: None,
             project: None,
             review_reward: None,
+            max_rounds: 0,
+            reject_fee_bps: 2000,
         }
     }
 
