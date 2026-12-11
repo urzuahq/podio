@@ -25,7 +25,7 @@ Every scope that runs podio writes its own charter for a PR-handling domain, and
 - The release skill never merges alone. It opens the Merge card, and the scope's policy and the person decide.
 - **No release route in the framework.** The scope policy key `release` (`deploy|domain`) is removed: no policy key and no `podio policy` entry. Who tags and publishes isn't framework policy. It lives only in the release skill's charter: the release domain prepares, tags and publishes releases. Ordinary domains never ship a release; a scope with no release domain sends releases through central to the deploy thread, like other production work.
 - **Launching a domain with the release skill is a step the person approves** (section 3).
-- **Migration of the key:** podio ignores a stored `release` key and warns that it is deprecated for one version, then removes the warning. The key isn't deleted from the store.
+- **Migration of the key:** none. The key is removed outright in the same change, with no deprecation period and no read path, and the rollout deletes it from every scope's stored policy.
 
 ## Motivation
 
@@ -149,4 +149,4 @@ None.
 > |---|---|---|
 > | 2026-12-11 | Initial draft. | **structural** |
 > | 2026-12-11 | Council review folded in: skills are kit files, the mark and render carry version and hash, pins go through the page, the PR domain only clears holds, tag and publish check the route, scope skills deferred, and the release skill never merging alone recorded as decided. | **structural** |
-> | 2026-12-11 | Accepted, revised by the person's decision: the release route is removed from the framework, so no naming question and no route gate on tag and publish; release work lives in the release skill's charter, launching it needs the person's approval, and the stored `release` key is ignored with a deprecation warning for one version. | **structural** |
+> | 2026-12-11 | Accepted, revised by the person's decision: the release route is removed from the framework, so no naming question and no route gate on tag and publish; release work lives in the release skill's charter, launching it needs the person's approval, and the `release` key is removed outright, deleted from each scope's stored policy at rollout. | **structural** |
