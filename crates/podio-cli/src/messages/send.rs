@@ -1,7 +1,7 @@
 use std::io::Read;
 use std::process::ExitCode;
 
-use podio_state::{Actor, Collection, State};
+use podio_state::{direct, Actor, Collection, State};
 use serde_json::{json, Map, Value};
 
 use super::deliver::{deliver, hint, plan, Outcome, Plan};
@@ -21,6 +21,7 @@ const KINDS: [&str; 7] = [
 const QUIET_KINDS: [&str; 3] = ["fyi", "report", "ack"];
 
 #[derive(clap::Args)]
+#[expect(clippy::struct_excessive_bools, reason = "each bool is a clap flag")]
 pub(crate) struct Args {
     /// The roster thread to message.
     to: String,
@@ -42,9 +43,18 @@ pub(crate) struct Args {
     /// Log it as not delivered and print it, without sending.
     #[arg(long = "print")]
     print_only: bool,
-    /// Wake central for an fyi, report or ack that can't wait.
+    /// Wake the receiver for an fyi, report or ack that can't wait.
     #[arg(long)]
     wake: bool,
+    /// Answer this message: one the thread you send to sent you.
+    #[arg(long = "reply-to")]
+    reply_to: Option<String>,
+    /// Send a request as a notice that needs no reply.
+    #[arg(long)]
+    no_reply: bool,
+    /// Central only: the message this forwards, kept for audit; it grants nothing.
+    #[arg(long = "forward-of")]
+    forward_of: Option<String>,
 }
 
 #[derive(clap::Args)]
@@ -147,14 +157,16 @@ pub(crate) struct Sent {
 }
 
 /// Logs a message as not yet delivered. Returns its id.
-fn log(st: &mut State, m: &Outgoing) -> Value {
+fn log(st: &mut State, m: &Outgoing, extra: &Map<String, Value>) -> Value {
     let id = st.next_id();
     let reference = m.reference.clone().map_or(Value::Null, Value::String);
-    st.list_mut(Collection::Messages).push(
-        json!({"id": id, "to": m.to, "kind": m.kind, "ref": reference,
+    let mut doc = json!({"id": id, "to": m.to, "kind": m.kind, "ref": reference,
                "sent": podio_state::now(), "needs_reply": m.needs_reply, "from": m.from,
-               "summary": m.summary, "text": m.text, "delivered": false}),
-    );
+               "summary": m.summary, "text": m.text, "delivered": false});
+    for (k, v) in extra {
+        doc[k] = v.clone();
+    }
+    st.list_mut(Collection::Messages).push(doc);
     json!(id)
 }
 
@@ -194,7 +206,7 @@ pub(crate) fn send_logged(ctx: &Ctx, writer: &Actor, m: &Outgoing) -> Result<Sen
             to: name.clone(),
             ..m.clone()
         };
-        Ok((log(st, &logged), name, route))
+        Ok((log(st, &logged, &Map::new()), name, route))
     };
     tx_then(ctx, writer, decide, |(id, name, route), st| {
         let d = match route {
@@ -226,13 +238,104 @@ struct Pending {
     plan: Plan,
     text: String,
     needs_reply: bool,
+    receipt: Option<Value>,
 }
 
 type Shown = (Option<Value>, ExitCode, Option<(String, String)>);
 
+/// Events a send logs once its transaction is done.
+type Events = Vec<(&'static str, Value)>;
+
 enum Decided {
-    Done(Shown),
-    Deliver(Pending),
+    Done(Shown, Events),
+    Deliver(Box<Pending>, Events),
+    Refused(Shown, Events),
+}
+
+/// A body line that would read as a header is quoted, so only the engine writes `FROM:`.
+pub(super) fn escape(body: &str) -> String {
+    body.split_inclusive(is_break)
+        .map(|line| {
+            let head = line.trim_start();
+            if head
+                .get(..5)
+                .is_some_and(|p| p.eq_ignore_ascii_case("FROM:"))
+            {
+                format!("> {line}")
+            } else {
+                line.to_string()
+            }
+        })
+        .collect()
+}
+
+fn refused(r: &direct::Refusal, doc: &Value) -> (Value, Value) {
+    let from = display(doc.get("from"));
+    let to = display(doc.get("to"));
+    let shown = r.json(&from, &to);
+    let mut event = shown.clone();
+    event["summary"] = doc.get("summary").cloned().unwrap_or(Value::Null);
+    event["kind"] = doc.get("kind").cloned().unwrap_or(Value::Null);
+    (shown, event)
+}
+
+/// Summaries this domain was refused, or would be, for another receiver in the last day.
+fn refused_lately(ctx: &Ctx, sender: &str) -> Vec<(String, String)> {
+    let Ok(store) = ctx.open_read_only() else {
+        return Vec::new();
+    };
+    let day_ago = super::time::now() - 86_400.0;
+    ["message.refused", "message.would_refuse"]
+        .iter()
+        .flat_map(|k| store.events(Some(k), 0).unwrap_or_default())
+        .filter(|e| e.actor == sender)
+        .filter(|e| super::time::parse(&e.ts).is_some_and(|t| t > day_ago))
+        .filter_map(|e| {
+            Some((
+                e.payload.get("summary")?.as_str()?.to_string(),
+                e.payload.get("to")?.as_str()?.to_string(),
+            ))
+        })
+        .collect()
+}
+
+fn log_events(ctx: &Ctx, who: &Actor, events: &Events) {
+    if events.is_empty() {
+        return;
+    }
+    let logged = ctx.open().and_then(|store| {
+        events.iter().try_for_each(|(kind, payload)| {
+            let key = payload.get("to").and_then(Value::as_str);
+            store
+                .append_event(who, kind, key, payload)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        })
+    });
+    if let Err(e) = logged {
+        eprintln!("podio: the send's events were not logged: {e}");
+    }
+}
+
+/// Records `id` as the answer to the message it replies to.
+fn answered(st: &mut State, reply_to: Option<i64>, id: &Value) -> Result<()> {
+    let Some(parent) = reply_to else {
+        return Ok(());
+    };
+    let slot = find_mut(st, Collection::Messages, &parent.to_string(), "message")?;
+    if !truthy(slot.get("replied_at")) {
+        set(slot, "replied_at", podio_state::now().into());
+    }
+    set(slot, "reply_id", id.clone());
+    Ok(())
+}
+
+fn parse_id(flag: &str, v: Option<&String>) -> Result<Option<i64>> {
+    v.map(|s| {
+        s.parse::<i64>()
+            .map_err(|_| format!("{flag} {}: a message id", super::out::repr(s)))
+    })
+    .transpose()
 }
 
 pub(super) fn run(ctx: &Ctx, who: &Actor, a: Args) -> Result<ExitCode> {
@@ -251,6 +354,7 @@ pub(super) fn run(ctx: &Ctx, who: &Actor, a: Args) -> Result<ExitCode> {
     } else {
         a.message
     };
+    let body = escape(&body);
     if std::env::var_os("PODIO_RELAYED").is_some_and(|v| !v.is_empty())
         && a.sender
             .as_deref()
@@ -266,11 +370,124 @@ pub(super) fn run(ctx: &Ctx, who: &Actor, a: Args) -> Result<ExitCode> {
     if matches!(who, Actor::Domain(_)) && sender != who.to_string() {
         return Err("a domain sends as itself: --from may only name you".into());
     }
-    let needs_reply = a.needs_reply || a.kind == "ask";
+    let reply_to = parse_id("--reply-to", a.reply_to.as_ref())?;
+    let forward_of = parse_id("--forward-of", a.forward_of.as_ref())?;
+    if forward_of.is_some() && *who != Actor::Central {
+        return Err("only central forwards a message: --forward-of is central's".into());
+    }
+    if a.no_reply && a.needs_reply {
+        return Err("--no-reply and --needs-reply contradict each other".into());
+    }
+    let domain = direct::domain_of(&sender).map(str::to_string);
+    let lately = if domain.is_some() {
+        refused_lately(ctx, &sender)
+    } else {
+        Vec::new()
+    };
     let reference = a.reference.clone().map_or(Value::Null, Value::String);
     let decided = |st: &mut State| -> Result<Decided> {
         let to = roster_thread(st, &a.to)?;
-        if to.get("tier").and_then(Value::as_str) == Some("central") {
+        let to_name = display(to.get("name"));
+        let to_central = to.get("tier").and_then(Value::as_str) == Some("central");
+        let mode = direct::mode(&st.meta);
+        let now_s = super::time::now() as i64;
+        if let Some(f) = forward_of {
+            let in_inbox = st
+                .list(Collection::Inbox)
+                .iter()
+                .any(|i| i.get("id").and_then(Value::as_i64) == Some(f));
+            if !in_inbox && direct::find(st, f).is_none() {
+                return Err(format!("--forward-of {f}: no such message or inbox item"));
+            }
+        }
+        let parent = match reply_to {
+            Some(p) => Some(
+                direct::find(st, p)
+                    .cloned()
+                    .ok_or_else(|| format!("--reply-to {p}: no such message"))?,
+            ),
+            None => None,
+        };
+        let is_direct = domain.is_some() && !to_central;
+        let marked = mode != direct::Mode::Off || parent.is_some();
+        let woke = direct::wakes(&a.kind, a.wake);
+        let owner_pair = is_direct && direct::pr_owners(&st.meta).contains(&to_name);
+        let needs_reply = a.needs_reply
+            || a.kind == "ask"
+            || (a.kind == "request" && !a.no_reply && mode == direct::Mode::On && owner_pair);
+        let mut extra = Map::new();
+        if let Some(p) = &parent {
+            let (chain, depth) = direct::link(p);
+            extra.insert("reply_to".into(), reply_to.into());
+            extra.insert("chain".into(), chain.into());
+            extra.insert("depth".into(), depth.into());
+        }
+        if is_direct && marked {
+            extra.insert("woke".into(), woke.into());
+            if a.wake {
+                extra.insert("wake_asked".into(), true.into());
+            }
+        }
+        if let Some(f) = forward_of {
+            extra.insert("forward_of".into(), f.into());
+        }
+        let summary = first_line(&body, 120)?;
+        let mut doc = json!({"to": to_name, "kind": a.kind, "from": sender,
+                             "needs_reply": needs_reply, "summary": summary,
+                             "sent": podio_state::now()});
+        for (k, v) in &extra {
+            doc[k] = v.clone();
+        }
+        let v = direct::judge(st, &doc, now_s);
+        let mut events: Events = Vec::new();
+        if let Some(f) = forward_of {
+            events.push(("message.forwarded", json!({"to": to_name, "forward_of": f})));
+        }
+        if domain.is_some() {
+            let refuse = |r: &direct::Refusal, mut events: Events| {
+                let (shown, event) = refused(r, &doc);
+                events.push(("message.refused", event));
+                Decided::Refused((Some(shown), ExitCode::from(3), None), events)
+            };
+            if let Err(r) = &v.always {
+                return Ok(refuse(r, events));
+            }
+            if mode == direct::Mode::Shadow {
+                let would = match &v.rule {
+                    Ok(()) => (
+                        "message.would_allow",
+                        json!({"from": sender, "to": to_name, "kind": a.kind}),
+                    ),
+                    Err(r) => ("message.would_refuse", refused(r, &doc).1),
+                };
+                events.push(would);
+                if v.holds {
+                    events.push((
+                        "message.would_refuse",
+                        json!({"refused": "messages.direct.max_rounds",
+                        "from": sender, "to": to_name, "chain": doc.get("chain")}),
+                    ));
+                }
+            }
+            if mode != direct::Mode::Off
+                && lately.iter().any(|(s, t)| *s == summary && *t != to_name)
+            {
+                events.push((
+                    "message.would_route_around",
+                    json!({"from": sender, "to": to_name, "summary": summary}),
+                ));
+            }
+            match v.enforced(mode) {
+                Ok(()) => {}
+                Err(r) if r.rule == "messages.direct" && events.is_empty() => return Err(r.why),
+                Err(r) if r.rule == "messages.direct" => {
+                    eprintln!("podio: {}", r.why);
+                    return Ok(Decided::Refused((None, ExitCode::from(1), None), events));
+                }
+                Err(r) => return Ok(refuse(&r, events)),
+            }
+        }
+        if to_central {
             let mode = st
                 .meta
                 .get("central_wake")
@@ -296,8 +513,12 @@ pub(super) fn run(ctx: &Ctx, who: &Actor, a: Args) -> Result<ExitCode> {
             if a.wake {
                 item.insert("wake_asked".into(), true.into());
             }
+            if let Some(p) = reply_to {
+                item.insert("reply_to".into(), p.into());
+            }
             let id = item["id"].clone();
             st.list_mut(Collection::Inbox).push(Value::Object(item));
+            answered(st, reply_to, &id)?;
             if quiet && !QUIET_KINDS.contains(&a.kind.as_str()) && truthy(st.meta.get("idle_since"))
             {
                 st.meta.remove("idle_since");
@@ -307,19 +528,16 @@ pub(super) fn run(ctx: &Ctx, who: &Actor, a: Args) -> Result<ExitCode> {
             }
             if quiet {
                 let last = st.meta.get("last_pull").cloned().unwrap_or(Value::Null);
-                return Ok(Decided::Done((
-                    Some(json!({"id": id, "to": a.to, "inbox": true, "woke": false,
-                                "central_wake": mode, "central_last_pulled": last})),
-                    ExitCode::SUCCESS,
-                    None,
-                )));
+                return Ok(Decided::Done(
+                    (
+                        Some(json!({"id": id, "to": a.to, "inbox": true, "woke": false,
+                                    "central_wake": mode, "central_last_pulled": last})),
+                        ExitCode::SUCCESS,
+                        None,
+                    ),
+                    events,
+                ));
             }
-        }
-        let to_central = to.get("tier").and_then(Value::as_str) == Some("central");
-        if matches!(who, Actor::Domain(_)) && !to_central && a.kind != "ask" {
-            return Err(
-                "domains message other threads through central, or `--kind ask` another domain: podio send central ...".into(),
-            );
         }
         let header = format!(
             "FROM: {sender} · KIND: {} · REF: {}",
@@ -335,41 +553,99 @@ pub(super) fn run(ctx: &Ctx, who: &Actor, a: Args) -> Result<ExitCode> {
             from: sender.clone(),
             kind: a.kind.clone(),
             reference: a.reference.clone(),
-            summary: first_line(&body, 120)?,
+            summary,
             text: text.clone(),
             needs_reply,
         };
+        let receipt = (is_direct && mode == direct::Mode::On).then(|| {
+            let used = direct::used(st, &sender, &to_name, now_s);
+            let left: Vec<u64> = direct::caps(&st.meta)
+                .iter()
+                .zip(used)
+                .enumerate()
+                .map(|(i, ((_, cap), (n, _)))| {
+                    let this = u64::from(i < 2 || woke);
+                    cap.saturating_sub(n + this)
+                })
+                .collect();
+            json!({"chain": extra.get("chain"), "depth": extra.get("depth").cloned().unwrap_or(json!(0)),
+                   "left": {"pair": left[0], "sender": left[1], "wake": left[2]}})
+        });
+        if v.holds && is_direct && mode == direct::Mode::On {
+            let chain = extra.get("chain").cloned().unwrap_or(Value::Null);
+            let line = format!(
+                "chain {} {}<->{to_name}: {} woken rounds without central; held until central sends on it or runs podio messages release {}",
+                display(Some(&chain)),
+                domain.as_deref().unwrap_or_default(),
+                direct::max_rounds(&st.meta, domain.as_deref().unwrap_or_default(), &to_name),
+                display(Some(&chain)),
+            );
+            let item = json!({"id": st.next_id(), "from": sender, "kind": "fyi", "ref": Value::Null,
+                              "at": podio_state::now(), "woke": false, "summary": line.chars().take(160).collect::<String>(), "text": line});
+            st.list_mut(Collection::Inbox).push(item);
+            events.push((
+                "message.escalated",
+                json!({"to": to_name, "from": sender, "chain": chain, "line": line}),
+            ));
+        }
         let thread_id = truthy(to.get("thread_id"));
+        if is_direct && mode == direct::Mode::On && !woke {
+            let id = log(st, &m, &extra);
+            answered(st, reply_to, &id)?;
+            let slot = find_mut(st, Collection::Messages, &display(Some(&id)), "message")?;
+            set(slot, "delivered", true.into());
+            set(slot, "delivered_at", podio_state::now().into());
+            set(slot, "route", "inbox".into());
+            let mut shown = json!({"id": id, "to": to_name, "route": "inbox", "woke": false, "needs_reply": needs_reply});
+            if let Some(r) = receipt {
+                for (k, v) in r.as_object().into_iter().flatten() {
+                    shown[k] = v.clone();
+                }
+            }
+            return Ok(Decided::Done(
+                (Some(shown), ExitCode::SUCCESS, None),
+                events,
+            ));
+        }
         if a.print_only || !thread_id {
-            let id = log(st, &m);
+            let id = log(st, &m, &extra);
+            answered(st, reply_to, &id)?;
             let note = format!(
                 "\n[podio: message {id} logged as not delivered; run `podio delivered {id}` once sent]\n"
             );
-            return Ok(Decided::Done((None, ExitCode::SUCCESS, Some((text, note)))));
+            return Ok(Decided::Done(
+                (None, ExitCode::SUCCESS, Some((text, note))),
+                events,
+            ));
         }
         let route = plan(&to)?;
-        let id = log(st, &m);
-        Ok(Decided::Deliver(Pending {
-            id,
-            to_name: a.to.clone(),
-            to,
-            plan: route,
-            text,
-            needs_reply,
-        }))
+        let id = log(st, &m, &extra);
+        answered(st, reply_to, &id)?;
+        Ok(Decided::Deliver(
+            Box::new(Pending {
+                id,
+                to_name: a.to.clone(),
+                to,
+                plan: route,
+                text,
+                needs_reply,
+                receipt,
+            }),
+            events,
+        ))
     };
-    let (shown, code, note) = tx_then(ctx, who, decided, |d, st| match d {
-        Decided::Done(shown) => Ok(shown),
-        Decided::Deliver(p) => {
+    let (shown, code, note, events) = tx_then(ctx, who, decided, |d, st| match d {
+        Decided::Done((s, c, n), e) | Decided::Refused((s, c, n), e) => Ok((s, c, n, e)),
+        Decided::Deliver(p, e) => {
             let d = complete(st, &p.id, &p.plan, &p.text)?;
             Ok(if d.delivered {
-                (
-                    Some(
-                        json!({"id": p.id, "to": p.to_name, "route": d.route, "needs_reply": p.needs_reply}),
-                    ),
-                    ExitCode::SUCCESS,
-                    None,
-                )
+                let mut shown = json!({"id": p.id, "to": p.to_name, "route": d.route, "needs_reply": p.needs_reply});
+                if let Some(r) = &p.receipt {
+                    for (k, v) in r.as_object().into_iter().flatten() {
+                        shown[k] = v.clone();
+                    }
+                }
+                (Some(shown), ExitCode::SUCCESS, None, e)
             } else {
                 let err = d.error.map_or(Value::Null, Value::String);
                 (
@@ -379,10 +655,12 @@ pub(super) fn run(ctx: &Ctx, who: &Actor, a: Args) -> Result<ExitCode> {
                     ),
                     ExitCode::from(2),
                     None,
+                    e,
                 )
             })
         }
     })?;
+    log_events(ctx, who, &events);
     if let Some(v) = shown {
         out(&v);
     }

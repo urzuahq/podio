@@ -55,6 +55,8 @@ pub(crate) enum Kind {
     Rating,
     /// An EVM address: 0x and 40 hex digits.
     Address,
+    /// `<from>=<to>[,<to>...]` pairs of domain names or `*`, stored as `{from: [to, ...]}`.
+    Allow,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,7 +90,7 @@ impl Kind {
             Kind::Enum(_) | Kind::Freshness => "enum",
             Kind::List(_) | Kind::Names => "list",
             Kind::TimeOfDay => "time-of-day",
-            Kind::Map(_) | Kind::Pairs(_) => "map",
+            Kind::Map(_) | Kind::Pairs(_) | Kind::Allow => "map",
             Kind::Text => "text",
             Kind::Amount => "amount",
             Kind::Rating => "rating",
@@ -130,6 +132,9 @@ impl Kind {
             Kind::Amount => "a decimal amount such as 5 or 2.50".into(),
             Kind::Rating => format!("a number from 0 to {RATING_MAX}, such as 3 or 4.5"),
             Kind::Address => "an address, 0x and 40 hex digits".into(),
+            Kind::Allow => {
+                "comma-separated <from>=<to>[,<to>...], * for any domain; empty to clear".into()
+            }
         }
     }
 }
@@ -255,6 +260,79 @@ pub(crate) static KEYS: &[Key] = &[
         "\"24h\"",
         Where::Scope,
         "when an unanswered message expires",
+    ),
+    Key {
+        aliases: &["messages.direct"],
+        ..key(
+            "messages.direct.mode",
+            Kind::Enum(&["off", "shadow", "on", "stop"]),
+            "\"off\"",
+            Where::Scope,
+            "direct messages between domains: off is central-only but asks, shadow logs what on would do, stop refuses every domain-to-domain send",
+        )
+    },
+    key(
+        "messages.direct.to_pr_owners",
+        Kind::Bool,
+        "true",
+        Where::Scope,
+        "when on, every domain may send the direct kinds to a PR-owner domain",
+    ),
+    key(
+        "messages.direct.allow",
+        Kind::Allow,
+        "null",
+        Where::Scope,
+        "further pairs that may send the direct kinds when on, as <from>=<to>[,<to>...], * for any domain",
+    ),
+    key(
+        "messages.direct.stale",
+        Kind::Enum(&["pull", "inbox"]),
+        "\"pull\"",
+        Where::Scope,
+        "pull lists a stale owed direct message; inbox also copies it once to central's inbox",
+    ),
+    key(
+        "messages.direct.stale_after",
+        Kind::Duration { never: false },
+        "\"4h\"",
+        Where::Scope,
+        "how long a direct message may stay owed before it is stale; shorter than messages.expire_after",
+    ),
+    key(
+        "messages.direct.per_pair_day",
+        COUNT,
+        "20",
+        Where::Scope,
+        "direct sends from one domain to another in 24 hours",
+    ),
+    key(
+        "messages.direct.per_sender_day",
+        COUNT,
+        "100",
+        Where::Scope,
+        "direct sends from one domain to all domains in 24 hours",
+    ),
+    key(
+        "messages.direct.wake_per_receiver_day",
+        COUNT,
+        "15",
+        Where::Scope,
+        "direct sends that wake one domain in 24 hours",
+    ),
+    key(
+        "messages.direct.max_depth",
+        COUNT,
+        "8",
+        Where::Scope,
+        "the deepest reply on a direct chain",
+    ),
+    key(
+        "messages.direct.max_rounds",
+        COUNT,
+        "null",
+        Where::Scope,
+        "woken rounds on a chain without central before it is held; unset is 3, or 6 with a PR-owner domain",
     ),
     Key {
         aliases: &["audit.strategy"],
@@ -923,6 +1001,15 @@ fn validate(key: &Key, v: &Value) -> Result<(), String> {
         Kind::Names => v
             .as_array()
             .is_some_and(|a| a.iter().all(|x| x.as_str().is_some_and(is_word))),
+        Kind::Allow => v.as_object().is_some_and(|m| {
+            let name = |s: &str| s == "*" || DOMAIN.is_match(s);
+            m.iter().all(|(k, tos)| {
+                name(k)
+                    && tos.as_array().is_some_and(|a| {
+                        !a.is_empty() && a.iter().all(|t| t.as_str().is_some_and(name))
+                    })
+            })
+        }),
         Kind::Pairs(rule) => v.as_object().is_some_and(|m| {
             m.iter()
                 .all(|(k, x)| x.as_str().is_some_and(|s| rule.fits(k, s)))
@@ -992,6 +1079,25 @@ pub(crate) fn parse_input(key: &Key, text: &str) -> Result<Value, String> {
             _ => return Err(wrong()),
         },
         Kind::List(_) | Kind::Names => json!(items()),
+        Kind::Allow => {
+            let mut m = Map::new();
+            let mut from: Option<String> = None;
+            for item in items() {
+                let to = match item.split_once('=') {
+                    Some((f, t)) => {
+                        from = Some(f.trim().to_string());
+                        t.trim()
+                    }
+                    None => item,
+                };
+                let f = from.clone().ok_or_else(wrong)?;
+                let list = m.entry(f).or_insert_with(|| json!([]));
+                if let Some(a) = list.as_array_mut() {
+                    a.push(json!(to));
+                }
+            }
+            Value::Object(m)
+        }
         Kind::Map(_) | Kind::Pairs(_) => {
             let mut m = Map::new();
             for pair in items() {
@@ -1255,6 +1361,7 @@ fn set(name: &str, text: &str, ctx: &Ctx) -> Result<(), Error> {
     let (now, proposed) = crate::records::write(ctx, |st, _| {
         let mut proposed = Vec::new();
         crate::records::config::assign(st, &path, value, &mut proposed)?;
+        stale_inside_expiry(&st.meta).map_err(bad)?;
         let r = resolve(&path, None, &st.meta).map_err(bad)?;
         Ok((r.value, proposed))
     })?;
@@ -1264,6 +1371,31 @@ fn set(name: &str, text: &str, ctx: &Ctx) -> Result<(), Error> {
     }
     out(&res);
     Ok(())
+}
+
+/// The stale list is built from unexpired messages, so a direct message must go stale first.
+/// Checked once direct messaging is used or the window is set, so `off` keeps today's setter.
+fn stale_inside_expiry(meta: &Map<String, Value>) -> Result<(), String> {
+    let in_use = podio_state::direct::mode(meta) != podio_state::direct::Mode::Off
+        || resolve("messages.direct.stale_after", None, meta)
+            .is_ok_and(|r| r.source != Source::Default);
+    if !in_use {
+        return Ok(());
+    }
+    let secs = |name: &str| {
+        let r = resolve(name, None, meta).ok()?;
+        match duration(&r.value, true)? {
+            Span::Never => None,
+            Span::Secs(n) => Some(n),
+        }
+    };
+    let stale = secs("messages.direct.stale_after");
+    match (stale, secs("messages.expire_after")) {
+        (Some(s), Some(e)) if s >= e => Err(format!(
+            "messages.direct.stale_after ({s}s) must be shorter than messages.expire_after ({e}s)"
+        )),
+        _ => Ok(()),
+    }
 }
 
 pub(crate) fn run(a: Args, ctx: &Ctx) -> ExitCode {

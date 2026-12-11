@@ -2,10 +2,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The current time, RFC 3339 in UTC to the second with a `+00:00` offset.
 pub fn now() -> String {
-    let secs = SystemTime::now()
+    stamp(secs())
+}
+
+pub(crate) fn secs() -> i64 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    let (days, rem) = ((secs / 86_400) as i64, secs % 86_400);
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+/// Seconds since the epoch in the form `now` writes.
+pub(crate) fn stamp(secs: i64) -> String {
+    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
     let (y, m, d) = civil_from_days(days);
     format!(
         "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}+00:00",
@@ -90,9 +98,48 @@ pub(crate) fn is_date_time(s: &str) -> bool {
     }
 }
 
+/// Seconds since the epoch of a time `is_date_time` accepts; a fraction is dropped.
+pub(crate) fn parse(s: &str) -> Option<i64> {
+    if !is_date_time(s) {
+        return None;
+    }
+    let n = |r: std::ops::Range<usize>| s[r].parse::<i64>().ok();
+    let (y, m, d) = (n(0..4)?, n(5..7)?, n(8..10)?);
+    let (hh, mm, ss) = (n(11..13)?, n(14..16)?, n(17..19)?);
+    let tail = s[19..].trim_start_matches(|c: char| c == '.' || c.is_ascii_digit());
+    let offset = match tail.as_bytes().first() {
+        Some(b'+' | b'-') => {
+            let secs =
+                tail[1..3].parse::<i64>().ok()? * 3600 + tail[4..6].parse::<i64>().ok()? * 60;
+            if tail.starts_with('-') {
+                -secs
+            } else {
+                secs
+            }
+        }
+        _ => 0,
+    };
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468;
+    Some(days * 86_400 + hh * 3600 + mm * 60 + ss - offset)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_round_trips_stamp() {
+        for t in [0, 86_399, 1_800_000_000] {
+            assert_eq!(parse(&stamp(t)), Some(t));
+        }
+        assert_eq!(parse("1970-01-01T01:00:00+01:00"), Some(0));
+        assert_eq!(parse("1970-01-01T00:00:00.5Z"), Some(0));
+        assert_eq!(parse("2026-12-09"), None);
+    }
 
     #[test]
     fn times() {

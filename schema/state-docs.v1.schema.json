@@ -66,6 +66,8 @@
         },
         "pr_owners": {"type": "object", "additionalProperties": {"$ref": "#/$defs/name"}},
         "central_wake": {"enum": ["never", "urgent", "default"]},
+        "direct_muted": {"type": "object", "additionalProperties": {"anyOf": [{"$ref": "#/$defs/time"}, {"type": "null"}]}},
+        "direct_released": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0}},
         "central_pull": {"enum": ["ask", "hourly", "hourly-until-idle"]},
         "page_wake": {"enum": ["always", "follow"]},
         "last_pull": {"$ref": "#/$defs/time"},
@@ -86,7 +88,26 @@
         "messages": {
           "type": "object",
           "properties": {
-            "expire_after": {"anyOf": [{"type": "integer", "minimum": 1}, {"type": "string", "pattern": "^([1-9][0-9]*[smhd]|never)$"}]}
+            "expire_after": {"anyOf": [{"type": "integer", "minimum": 1}, {"type": "string", "pattern": "^([1-9][0-9]*[smhd]|never)$"}]},
+            "direct": {"anyOf": [
+              {"enum": ["off", "shadow", "on", "stop"]},
+              {
+                "type": "object",
+                "properties": {
+                  "mode": {"enum": ["off", "shadow", "on", "stop"]},
+                  "to_pr_owners": {"type": "boolean"},
+                  "allow": {"type": "object", "additionalProperties": {"type": "array", "minItems": 1, "items": {"type": "string", "pattern": "^(\\*|[a-z0-9][a-z0-9-]*)$"}}},
+                  "stale": {"enum": ["pull", "inbox"]},
+                  "stale_after": {"anyOf": [{"type": "integer", "minimum": 1}, {"type": "string", "pattern": "^[1-9][0-9]*[smhd]$"}]},
+                  "per_pair_day": {"type": "integer", "minimum": 1},
+                  "per_sender_day": {"type": "integer", "minimum": 1},
+                  "wake_per_receiver_day": {"type": "integer", "minimum": 1},
+                  "max_depth": {"type": "integer", "minimum": 1},
+                  "max_rounds": {"type": "integer", "minimum": 1}
+                },
+                "additionalProperties": false
+              }
+            ]}
           },
           "additionalProperties": false
         },
@@ -375,10 +396,21 @@
         "summary": {"type": "string", "maxLength": 120},
         "text": {"type": "string"},
         "delivered": {"type": "boolean"},
-        "route": {"enum": ["local", "ssh", "mcp"]},
+        "route": {"enum": ["local", "ssh", "mcp", "inbox"]},
         "delivered_at": {"$ref": "#/$defs/time"},
         "error": {"$ref": "#/$defs/optString"},
-        "replied_at": {"$ref": "#/$defs/time"}
+        "replied_at": {"$ref": "#/$defs/time"},
+        "reply_to": {"type": "integer", "minimum": 1},
+        "reply_id": {"type": "integer", "minimum": 1},
+        "chain": {"type": "integer", "minimum": 1},
+        "depth": {"type": "integer", "minimum": 0},
+        "woke": {"type": "boolean"},
+        "wake_asked": {"type": "boolean"},
+        "read_at": {"$ref": "#/$defs/time"},
+        "forward_of": {"type": "integer", "minimum": 1},
+        "escalated_at": {"$ref": "#/$defs/time"},
+        "held": {"type": "boolean"},
+        "muted": {"type": "boolean"}
       },
       "additionalProperties": false
     },
@@ -396,7 +428,8 @@
         "wake_asked": {"type": "boolean"},
         "summary": {"type": "string", "maxLength": 160},
         "text": {"type": "string"},
-        "read_at": {"$ref": "#/$defs/time"}
+        "read_at": {"$ref": "#/$defs/time"},
+        "reply_to": {"type": "integer", "minimum": 1}
       },
       "additionalProperties": false
     },

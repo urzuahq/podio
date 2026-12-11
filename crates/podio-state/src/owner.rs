@@ -2,6 +2,7 @@
 
 use serde_json::Value;
 
+use crate::direct;
 use crate::store::{MetaChange, RecordChange};
 use crate::{Actor, Collection, Error, State};
 
@@ -68,8 +69,9 @@ pub(crate) fn stamp(actor: &Actor, before: &State, after: &mut State) -> Result<
 }
 
 /// Event kinds the commands a domain or task runs write: gates, the guard, receipts, settlements,
-/// audits, lessons and briefs (spec/state.md, Actors and ownership).
-const AGENT_EVENTS: [&str; 19] = [
+/// audits, lessons, briefs and what a direct send was refused or would be (spec/state.md, Actors
+/// and ownership).
+const AGENT_EVENTS: [&str; 24] = [
     "gate.state",
     "gate.triggered",
     "guard.denied",
@@ -89,6 +91,11 @@ const AGENT_EVENTS: [&str; 19] = [
     "brief",
     "pr.hold",
     "pr.after",
+    "message.refused",
+    "message.escalated",
+    "message.would_allow",
+    "message.would_refuse",
+    "message.would_route_around",
 ];
 
 /// Whether `actor` may log an event of `kind` about `key` outside a record change.
@@ -219,39 +226,7 @@ fn domain(
                     && r.after.and_then(|d| d.get("from")).and_then(Value::as_str)
                         == Some(actor.to_string().as_str())
             }
-            Collection::Messages => {
-                let field = |d: Option<&Value>, k: &str| {
-                    d.and_then(|d| d.get(k))
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                };
-                let ask = |d: Option<&Value>| field(d, "kind").as_deref() == Some("ask");
-                let me = actor.to_string();
-                let to_central = |d: Option<&Value>| {
-                    field(d, "to").is_some_and(|to| {
-                        to == "central"
-                            || before.list(Collection::Threads).iter().any(|t| {
-                                t.get("name").and_then(Value::as_str) == Some(to.as_str())
-                                    && t.get("tier").and_then(Value::as_str) == Some("central")
-                            })
-                    })
-                };
-                match (r.before, r.after) {
-                    (_, None) => false,
-                    (None, a) if ask(a) => field(a, "from").as_deref() == Some(me.as_str()),
-                    (b, a) if ask(a) => {
-                        ask(b)
-                            && ["to", "from", "text", "summary", "sent"]
-                                .iter()
-                                .all(|k| field(b, k) == field(a, k))
-                            && (field(b, "to").as_deref() == Some(dom)
-                                || field(b, "from").as_deref() == Some(me.as_str()))
-                    }
-                    (b, a) => {
-                        to_central(a) && b.is_none_or(|b| !ask(Some(b)) && to_central(Some(b)))
-                    }
-                }
-            }
+            Collection::Messages => message(dom, &actor.to_string(), before, r),
             Collection::Usage | Collection::Tasks | Collection::Deploys => {
                 r.after.is_some()
                     && is(r.after, "domain")
@@ -264,6 +239,72 @@ fn domain(
         }
     }
     Ok(())
+}
+
+/// Fields fixed once a message is sent, beyond today's ask rule.
+const SENT_FIELDS: [&str; 5] = ["chain", "depth", "reply_to", "woke", "wake_asked"];
+/// What the addressee of a message may set on it: the answer, and reading it.
+const ANSWER_FIELDS: [&str; 3] = ["replied_at", "reply_id", "read_at"];
+/// What the sender of an undelivered message may set on it by resending it.
+const RESEND_FIELDS: [&str; 4] = ["delivered", "delivered_at", "route", "error"];
+
+fn message(dom: &str, me: &str, before: &State, r: &RecordChange<'_>) -> bool {
+    fn field<'a>(d: Option<&'a Value>, k: &str) -> Option<&'a str> {
+        d.and_then(|d| d.get(k)).and_then(Value::as_str)
+    }
+    let ask = |d: Option<&Value>| field(d, "kind") == Some("ask");
+    let to_central =
+        |d: Option<&Value>| field(d, "to").is_some_and(|to| direct::is_central(before, to));
+    match (r.before, r.after) {
+        (_, None) => false,
+        (None, Some(a)) => {
+            if (ask(Some(a)) || !to_central(Some(a)) || a.get("reply_to").is_some())
+                && field(Some(a), "from") != Some(me)
+            {
+                return false;
+            }
+            if direct::CENTRAL_FIELDS.iter().any(|k| a.get(*k).is_some()) {
+                return false;
+            }
+            let v = direct::judge(before, a, crate::time::secs());
+            v.enforced(direct::mode(&before.meta)).is_ok()
+        }
+        (Some(b), Some(a)) => {
+            let unchanged = |keys: &[&str]| keys.iter().all(|k| b.get(*k) == a.get(*k));
+            if !unchanged(&SENT_FIELDS) || !unchanged(&direct::CENTRAL_FIELDS) {
+                return false;
+            }
+            if ask(Some(a)) {
+                return ask(Some(b))
+                    && unchanged(&["to", "from", "text", "summary", "sent"])
+                    && (field(Some(b), "to") == Some(dom) || field(Some(b), "from") == Some(me));
+            }
+            if ask(Some(b)) {
+                return false;
+            }
+            if to_central(Some(a)) && to_central(Some(b)) {
+                return true;
+            }
+            let (Some(bo), Some(ao)) = (b.as_object(), a.as_object()) else {
+                return false;
+            };
+            let changed: Vec<&str> = ao
+                .iter()
+                .filter(|(k, v)| bo.get(*k) != Some(*v))
+                .map(|(k, _)| k.as_str())
+                .chain(
+                    bo.keys()
+                        .filter(|k| !ao.contains_key(*k))
+                        .map(String::as_str),
+                )
+                .collect();
+            let only = |allowed: &[&str]| changed.iter().all(|k| allowed.contains(k));
+            (field(Some(b), "to") == Some(dom) && only(&ANSWER_FIELDS))
+                || (field(Some(b), "from") == Some(me)
+                    && b.get("delivered") == Some(&Value::Bool(false))
+                    && only(&RESEND_FIELDS))
+        }
+    }
 }
 
 fn pr(dom: &str, before: &State, r: &RecordChange<'_>) -> bool {
@@ -528,5 +569,210 @@ mod tests {
         let web = Actor::Domain("web".into());
         assert!(check_event(&web, "pr.hold", Some(URL)).is_ok());
         assert!(check_event(&web, "pr.after", Some(URL)).is_ok());
+    fn scope(meta: Value, msgs: Vec<Value>) -> State {
+        let mut st = State::default();
+        if let Value::Object(o) = meta {
+            st.meta = o;
+        }
+        st.list_mut(Collection::Threads).extend([
+            json!({"name": "boss", "tier": "central"}),
+            json!({"name": "web", "tier": "domain"}),
+            json!({"name": "prs", "tier": "domain"}),
+        ]);
+        st.list_mut(Collection::Messages).extend(msgs);
+        st
+    }
+
+    fn on(extra: Value) -> Value {
+        let mut meta = json!({"messages": {"direct": {"mode": "on"}}, "pr_owners": {"*": "prs"}});
+        if let (Some(m), Value::Object(x)) = (meta.as_object_mut(), extra) {
+            m.extend(x);
+        }
+        meta
+    }
+
+    fn sent(id: i64, from: &str, to: &str, kind: &str, woke: bool) -> Value {
+        json!({"id": id, "from": from, "to": to, "kind": kind, "sent": crate::now(),
+               "needs_reply": false, "summary": "s", "woke": woke})
+    }
+
+    fn add_message(actor: &str, before: &State, m: &Value) -> Result<(), Error> {
+        let r = RecordChange {
+            coll: Collection::Messages,
+            key: "9".into(),
+            before: None,
+            after: Some(m),
+        };
+        check(&Actor::parse(actor).unwrap(), before, &[], &[r])
+    }
+
+    #[test]
+    fn the_store_refuses_a_direct_write_that_skips_send() {
+        let st = scope(
+            on(json!({})),
+            vec![sent(1, "domain/web", "prs", "request", true)],
+        );
+        let mut reply = sent(9, "domain/prs", "web", "reply", true);
+        reply["reply_to"] = 1.into();
+        assert!(
+            add_message("domain/prs", &st, &reply).is_err(),
+            "no chain or depth"
+        );
+        reply["chain"] = 1.into();
+        reply["depth"] = 1.into();
+        assert!(add_message("domain/prs", &st, &reply).is_ok());
+        let mut forged = reply.clone();
+        forged["depth"] = 0.into();
+        assert!(
+            add_message("domain/prs", &st, &forged).is_err(),
+            "forged depth"
+        );
+        forged["depth"] = 1.into();
+        forged["chain"] = 7.into();
+        assert!(
+            add_message("domain/prs", &st, &forged).is_err(),
+            "forged chain"
+        );
+        let mut root = sent(9, "domain/web", "prs", "fyi", false);
+        root["chain"] = 1.into();
+        assert!(
+            add_message("domain/web", &st, &root).is_err(),
+            "a chain without --reply-to"
+        );
+        assert!(
+            add_message(
+                "domain/web",
+                &st,
+                &sent(9, "domain/web", "prs", "fyi", true)
+            )
+            .is_err(),
+            "woke is derived"
+        );
+        assert!(add_message(
+            "domain/web",
+            &st,
+            &sent(9, "domain/web", "prs", "request", true)
+        )
+        .is_ok());
+        assert!(
+            add_message(
+                "domain/web",
+                &st,
+                &sent(9, "domain/prs", "web", "request", true)
+            )
+            .is_err(),
+            "as another"
+        );
+        for field in ["held", "muted", "forward_of", "escalated_at"] {
+            let mut m = sent(9, "domain/web", "prs", "request", true);
+            m[field] = json!(1);
+            assert!(
+                add_message("domain/web", &st, &m).is_err(),
+                "{field} is central's"
+            );
+        }
+        let off = scope(json!({}), vec![]);
+        assert!(
+            add_message(
+                "domain/web",
+                &off,
+                &sent(9, "domain/web", "prs", "request", true)
+            )
+            .is_err(),
+            "off"
+        );
+        let stop = scope(json!({"messages": {"direct": "stop"}}), vec![]);
+        assert!(
+            add_message(
+                "domain/web",
+                &stop,
+                &sent(9, "domain/web", "prs", "ask", true)
+            )
+            .is_err(),
+            "stop"
+        );
+        assert!(add_message(
+            "central",
+            &stop,
+            &sent(9, "central", "prs", "request", true)
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn a_held_chain_and_a_muted_sender_are_refused_on_the_write() {
+        let mut reply = sent(2, "domain/prs", "web", "reply", true);
+        reply["reply_to"] = 1.into();
+        reply["chain"] = 1.into();
+        reply["depth"] = 1.into();
+        let msgs = vec![sent(1, "domain/web", "prs", "request", true), reply];
+        let held = scope(
+            on(json!({"messages": {"direct": {"mode": "on", "max_rounds": 1}}})),
+            msgs.clone(),
+        );
+        let mut next = sent(9, "domain/web", "prs", "request", true);
+        next["reply_to"] = 2.into();
+        next["chain"] = 1.into();
+        next["depth"] = 2.into();
+        assert!(add_message("domain/web", &held, &next).is_err(), "held");
+        let mut released = held;
+        released
+            .meta
+            .insert(direct::RELEASED.into(), json!({"1": 2}));
+        assert!(add_message("domain/web", &released, &next).is_ok());
+        let muted = scope(on(json!({"direct_muted": {"web": null}})), msgs);
+        assert!(add_message(
+            "domain/web",
+            &muted,
+            &sent(9, "domain/web", "prs", "ask", true)
+        )
+        .is_err());
+        assert!(
+            add_message(
+                "domain/web",
+                &muted,
+                &sent(9, "domain/web", "boss", "fyi", true)
+            )
+            .is_ok(),
+            "central still"
+        );
+        let all = json!({"web": null});
+        let mute = MetaChange {
+            key: direct::MUTED,
+            before: None,
+            after: Some(&all),
+        };
+        assert!(check(&Actor::Domain("api".into()), &muted, &[mute], &[]).is_err());
+    }
+
+    #[test]
+    fn a_domain_changes_only_the_answer_or_its_own_resend() {
+        let mut to_web = sent(1, "domain/prs", "web", "request", true);
+        to_web["delivered"] = false.into();
+        let st = scope(on(json!({})), vec![to_web.clone()]);
+        let change = |actor: &str, f: &dyn Fn(&mut Value)| {
+            let mut a = to_web.clone();
+            f(&mut a);
+            let r = RecordChange {
+                coll: Collection::Messages,
+                key: "1".into(),
+                before: Some(&to_web),
+                after: Some(&a),
+            };
+            check(&Actor::parse(actor).unwrap(), &st, &[], &[r])
+        };
+        assert!(change("domain/web", &|a| a["replied_at"] = json!(crate::now())).is_ok());
+        assert!(change("domain/web", &|a| a["reply_id"] = json!(5)).is_ok());
+        assert!(change("domain/web", &|a| a["summary"] = json!("x")).is_err());
+        assert!(
+            change("domain/web", &|a| a["delivered"] = json!(true)).is_err(),
+            "not its message"
+        );
+        assert!(
+            change("domain/prs", &|a| a["delivered"] = json!(true)).is_ok(),
+            "its resend"
+        );
+        assert!(change("domain/prs", &|a| a["replied_at"] = json!(crate::now())).is_err());
+        assert!(change("domain/prs", &|a| a["chain"] = json!(3)).is_err());
     }
 }
