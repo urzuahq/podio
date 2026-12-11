@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 
 use serde_json::Value;
 
-use super::merge::ready_step;
+use super::merge::{ready_step, when_green};
 use super::render::{esc, s};
 use crate::records::common::{is_set, py_str};
 
@@ -265,6 +265,24 @@ fn status_text(c: &Value, ready: bool) -> String {
     parts.join(" · ")
 }
 
+/// What a merge-when-green card still waits on: GitHub's last read once there is one, else what
+/// `ready` saw running.
+fn running(m: &Value, c: &Value) -> String {
+    if !c.get("ok").is_some_and(Value::is_boolean) {
+        return format!(
+            "Checks running: {}. Merges when green.",
+            list(&m["pending"]).join(", ")
+        );
+    }
+    let mut t = format!("Checks running: {}.", list(&c["waiting"]).join(", "));
+    let failing = list(&c["failing"]);
+    if !failing.is_empty() {
+        let _ = write!(t, " Failing: {}.", failing.join(", "));
+    }
+    t.push_str(" Merges when green.");
+    t
+}
+
 /// The Merge card's body and buttons: what GitHub says, the gates, and the one action that fits
 /// (merge, merge anyway, approve and merge when green, or approve only).
 pub(super) fn card(card: &Value) -> String {
@@ -378,7 +396,8 @@ pub(super) fn card(card: &Value) -> String {
         return h;
     }
     let needs_approval = is_set(m.get("needs_approval")) || c["needs_approval"] == true;
-    if needs_approval || is_set(m.get("when_green")) {
+    let green = when_green(m, Some(c));
+    if needs_approval || green {
         let aw = if at_head("awaiting") {
             Some(&m["awaiting"])
         } else {
@@ -431,11 +450,8 @@ pub(super) fn card(card: &Value) -> String {
                     }
                     parts.push(t);
                 }
-                if is_set(m.get("when_green")) {
-                    parts.push(format!(
-                        "Checks running: {}. Merges when green.",
-                        list(&m["pending"]).join(", ")
-                    ));
+                if green {
+                    parts.push(running(m, c));
                 }
                 line("merge-status", &parts.join(" "))
             }

@@ -754,13 +754,27 @@ fn batch_items(items: Option<&Value>) -> Option<Vec<(String, String)>> {
         .collect()
 }
 
-/// Whether a card is red only until the person approves: then a batch approves it and the watch
-/// merges it once green.
+/// Whether a card still merges when green. `ready` stores `when_green` and `pending` while CI
+/// runs; once GitHub was read for the card only that read counts: it holds while the read still
+/// waits on something, or while the watch holds an approval at the head.
+pub(super) fn when_green(m: &Value, check: Option<&Value>) -> bool {
+    if !is_set(m.get("when_green")) {
+        return false;
+    }
+    let Some(c) = check.filter(|c| c.get("ok").is_some_and(Value::is_boolean)) else {
+        return true;
+    };
+    c["waiting"].as_array().is_some_and(|w| !w.is_empty())
+        || (m["awaiting"].is_object() && m["awaiting"]["head"] == m["head"])
+}
+
+/// Whether a card is red only until the person approves, or still waits on checks: then a batch
+/// approves it and the watch merges it once green.
 fn wants_approval(t: Option<&Value>, check: Option<&Value>) -> bool {
-    let m = t.and_then(|t| t.get("merge"));
-    let flag =
-        |v: Option<&Value>, k: &str| v.and_then(|v| v.get(k)).is_some_and(|x| is_set(Some(x)));
-    flag(m, "needs_approval") || flag(m, "when_green") || flag(check, "needs_approval")
+    let m = t.and_then(|t| t.get("merge")).unwrap_or(&Value::Null);
+    is_set(m.get("needs_approval"))
+        || when_green(m, check)
+        || check.is_some_and(|c| c["needs_approval"] == true)
 }
 
 /// `POST /merge-batch {items: [[todo, head], ...], card}`: each in order, merge it (no override),
@@ -790,7 +804,13 @@ pub(super) fn merge_batch(app: &App, login: &str, body: &Value, su: &StepUp) -> 
         let t = read(app).ok().and_then(|st| {
             find(&st, Collection::Todos, id).map(|i| st.list(Collection::Todos)[i].clone())
         });
-        let approve = wants_approval(t.as_ref(), cached_check(id).as_ref());
+        let m = t.as_ref().map_or(&Value::Null, |t| &t["merge"]);
+        // A failed merge drops the kept check; read a fresh one so a green card still merges.
+        let check = cached_check(id).or_else(|| {
+            let url = text(m, "url").filter(|_| is_set(m.get("when_green")))?;
+            Some(check_of(m, &gh::requirements(url, head), &app.scope))
+        });
+        let approve = wants_approval(t.as_ref(), check.as_ref());
         let (status, out) = if approve {
             approve_merge_now(app, id, login, Some(head), &auth)
         } else {
@@ -1002,7 +1022,7 @@ pub(super) fn ready_step(c: &Value) -> Option<&'static str> {
         return None;
     }
     if is_set(m.get("needs_approval"))
-        || is_set(m.get("when_green"))
+        || when_green(m, Some(check))
         || check["needs_approval"] == true
     {
         let aw = &m["awaiting"];
@@ -1350,4 +1370,52 @@ pub(super) fn refresh_gates(app: &App, id: &str, url: &str, head: &str) -> Resul
     });
     forget_check(id);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const H: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    fn stored() -> Value {
+        json!({"head": H, "when_green": true, "pending": ["ci"]})
+    }
+
+    #[test]
+    fn when_green_follows_the_live_check_once_github_was_read() {
+        let m = stored();
+        assert!(when_green(&m, None), "nothing read yet");
+        let paused = json!({"blocked": ["GitHub reads are paused"]});
+        assert!(when_green(&m, Some(&paused)), "a pause is no read");
+        let running =
+            json!({"ok": false, "waiting": ["ci (pending)"], "failing": [], "blocked": []});
+        assert!(when_green(&m, Some(&running)));
+        let green = json!({"ok": true, "waiting": [], "failing": [], "blocked": []});
+        assert!(!when_green(&m, Some(&green)), "stored pending is stale");
+        let red = json!({"ok": false, "waiting": [], "failing": ["ci (failure)"], "blocked": []});
+        assert!(!when_green(&m, Some(&red)));
+        assert!(!when_green(&json!({"head": H}), Some(&running)));
+    }
+
+    #[test]
+    fn an_approval_the_watch_holds_keeps_when_green() {
+        let mut m = stored();
+        m["awaiting"] = json!({"head": H, "by": "me"});
+        let green = json!({"ok": true, "waiting": [], "failing": [], "blocked": []});
+        assert!(when_green(&m, Some(&green)));
+        m["awaiting"]["head"] = json!("b".repeat(40));
+        assert!(!when_green(&m, Some(&green)));
+    }
+
+    #[test]
+    fn merge_all_merges_a_when_green_card_whose_checks_are_green() {
+        let green = json!({"ok": true, "waiting": [], "failing": [], "blocked": []});
+        let card = json!({"kind": "merge", "merge": stored(), "merge_check": green});
+        assert_eq!(ready_step(&card), Some("merge"));
+        let running =
+            json!({"ok": false, "waiting": ["ci (pending)"], "failing": [], "blocked": []});
+        let card = json!({"kind": "merge", "merge": stored(), "merge_check": running});
+        assert_eq!(ready_step(&card), Some("approve"));
+    }
 }

@@ -4032,6 +4032,66 @@ fn approve_merge_approves_at_the_head_and_leaves_the_merge_to_the_watch() {
     assert_eq!(r.status, 409, "already approved: {}", r.text);
 }
 
+/// The card's merge button for `action`, as the server rendered it.
+fn merge_button(page: &str, id: i64, action: &str) -> Option<String> {
+    let needle = format!("data-action=\"{action}\" data-subject=\"todo:{id}\"");
+    let at = page.find(&needle)?;
+    let start = page[..at].rfind("<button")?;
+    let end = at + page[at..].find("</button>")?;
+    Some(page[start..end].to_string())
+}
+
+#[test]
+fn a_when_green_card_whose_checks_finished_is_a_plain_enabled_merge() {
+    let e = Env::new();
+    github_pr(&e, HEAD, "APPROVED", true);
+    let stale = json!({"when_green": true, "pending": ["quality-js", "pr-unit-tests"]});
+    let id = merge_todo(&e, 7, HEAD, "standard", &stale);
+    let other = merge_todo(&e, 8, HEAD, "standard", &json!({}));
+    let (s, _a) = signed_in(&e);
+    let c = checked_card(&s, &format!("todo:{id}"));
+    checked_card(&s, &format!("todo:{other}"));
+    assert_eq!(c["merge_check"]["ok"], true, "{c}");
+    assert_eq!(c["merge_check"]["waiting"], json!([]), "{c}");
+
+    let page = s.get("/").text;
+    assert!(!page.contains("Checks running"), "{page}");
+    assert!(!page.contains("Merge when green"), "{page}");
+    let b = merge_button(&page, id, "merge").expect("a plain Merge button");
+    assert!(b.contains("Merge r#7 at aaaaaaa"), "{b}");
+    assert!(!b.contains("data-blocked"), "enabled once signed in: {b}");
+    assert!(merge_button(&page, id, "approve-merge").is_none(), "{page}");
+
+    let bar = s.get("/cards.json").body["page"]["merge_all"].clone();
+    assert_eq!(bar["items"].as_array().map(Vec::len), Some(2), "{bar}");
+    assert!(!page.contains("approve, then merges when green"), "{page}");
+}
+
+#[test]
+fn a_when_green_card_names_the_checks_github_still_runs() {
+    let e = Env::new();
+    github_pr(&e, HEAD, "APPROVED", true);
+    fs::write(
+        e.dir.join("gh/checks.json"),
+        json!([{"name": "e2e", "state": "IN_PROGRESS", "bucket": "pending", "startedAt": "2026-12-10T00:00:00Z"}])
+            .to_string(),
+    )
+    .unwrap();
+    let stale = json!({"when_green": true, "pending": ["quality-js", "pr-unit-tests"]});
+    let id = merge_todo(&e, 7, HEAD, "standard", &stale);
+    let (s, _a) = signed_in(&e);
+    checked_card(&s, &format!("todo:{id}"));
+    let page = s.get("/").text;
+    assert!(
+        page.contains("Checks running: e2e (pending). Merges when green."),
+        "{page}"
+    );
+    assert!(!page.contains("quality-js"), "{page}");
+    let b = merge_button(&page, id, "approve-merge").expect("Merge when green");
+    assert!(b.contains("Merge when green r#7"), "{b}");
+    assert!(!b.contains("data-blocked"), "{b}");
+}
+
 #[test]
 fn approve_on_an_approve_card_approves_and_settles_without_merging() {
     let e = Env::new();
