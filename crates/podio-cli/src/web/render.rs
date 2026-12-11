@@ -1183,4 +1183,18 @@ mod tests {
         let refs = [&ready, &waiting];
         assert_eq!(summary(&refs), "1 one click · 1 task");
     }
+
+    #[test]
+    fn accept_apply_and_approve_buttons_carry_go_and_others_do_not() {
+        let card = json!({"id": "c1", "subject": "s1"});
+        for action in ["accept", "apply", "approve"] {
+            let h = button(action, &card, "Label", &[]);
+            assert!(h.contains("class=\"act go\""), "{action}: {h}");
+        }
+        for action in ["done", "skip", "gate"] {
+            let h = button(action, &card, "Label", &[]);
+            assert!(h.contains("class=\"act\""), "{action}: {h}");
+            assert!(!h.contains(" go"), "{action}: {h}");
+        }
+    }
 }
