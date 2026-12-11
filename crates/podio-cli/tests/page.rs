@@ -473,7 +473,15 @@ fn a_new_head_is_progress_as_of_its_commit() {
         item["last_progress"], "2026-12-10T00:00:00+00:00",
         "{fresh}"
     );
-    let later = e.cards(&["--at", "2026-12-12T00:00:00Z"]);
+    // The repin is logged at the wall clock, so "later" is days past it, not a fixed date.
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+        + 3 * 86_400;
+    let after = chrono::DateTime::from_timestamp(i64::try_from(secs).unwrap_or(i64::MAX), 0)
+        .map(|t| t.date_naive().to_string())
+        .unwrap_or_default();
+    let later = e.cards(&["--at", &after]);
     assert_eq!(later["cards"][0]["kind"], "stale", "{later}");
     assert_eq!(
         later["cards"][0]["repinned_from"],
