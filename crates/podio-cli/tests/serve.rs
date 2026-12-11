@@ -34,7 +34,8 @@ case "$1 $2" in
   "api graphql") case "$*" in *isInMergeQueue*) cat "$d/mergestate.json" ;; *) cat "$d/graphql.json" ;; esac; exit 0 ;;
   "api user") echo me; exit 0 ;;
   "pr checks") [ -e "$d/checks.json" ] && { cat "$d/checks.json"; exit 0; }; echo "no required checks reported on the 'x' branch" >&2; exit 1 ;;
-  "pr merge") [ -e "$d/merge.fail" ] && { echo "merge refused by GitHub" >&2; exit 1; }; exit 0 ;;
+  "pr merge") [ -e "$d/merge.fail" ] && { echo "merge refused by GitHub" >&2; exit 1; }
+    case "$*" in *--disable-auto*) [ -e "$d/mergestate.disabled.json" ] && mv "$d/mergestate.disabled.json" "$d/mergestate.json" ;; esac; exit 0 ;;
   "pr comment") exit 0 ;;
   "repo view") echo '{"squashMergeAllowed": true}'; exit 0 ;;
   "api -H") cat "$d/diff.txt"; exit 0 ;;
@@ -4213,7 +4214,7 @@ fn refused_as_held(r: &Resp, waits: &str) {
 #[test]
 fn a_hold_or_order_refuses_merge_and_approve_merge_until_met() {
     let e = Env::new();
-    github_pr(&e, HEAD, "APPROVED", true);
+    github_pr(&e, HEAD, "APPROVED", false);
     let id = merge_todo(&e, 7, HEAD, "standard", &json!({}));
     e.thread("api", "domain", "here");
     track(&e, 6, "green");
@@ -4280,6 +4281,7 @@ fn a_hold_or_order_refuses_merge_and_approve_merge_until_met() {
         "central",
         &["pr", "hold", "7", "--until", "2000-01-01T00:00:00Z"],
     );
+    github_pr(&e, HEAD, "APPROVED", true);
     let body = merge_body(&s, id, HEAD, false);
     let r = s.post("/merge", s.step_up(&mut a, "/merge", &body));
     assert_eq!(r.status, 200, "a lapsed hold and a met order: {}", r.text);
@@ -4302,10 +4304,12 @@ fn merge_all_skips_a_held_card_and_says_so() {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
+    github_pr(&e, HEAD, "APPROVED", false);
     e.ok(
         "central",
         &["pr", "after", "https://github.com/o/r/pull/8", "7", "9"],
     );
+    github_pr(&e, HEAD, "APPROVED", true);
     let body = json!({"items": bar["items"], "card": bar["card"]});
     let r = s.post("/merge-batch", s.step_up(&mut a, "/merge-batch", &body));
     assert_eq!(r.status, 200, "{}", r.text);
@@ -4363,13 +4367,22 @@ fn a_hold_turns_off_githubs_auto_merge_before_it_is_recorded() {
     );
     assert!(!e.gh_calls().contains("--disable-auto"), "{}", e.gh_calls());
 
-    let id = merge_todo(
-        &e,
-        7,
-        HEAD,
-        "standard",
-        &json!({"auto": {"head": HEAD, "at": "2026-12-10T00:00:00+00:00", "by": "me"}}),
-    );
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+    let state = |auto: Value| {
+        json!({"data": {"repository": {"pullRequest": {"state": "OPEN", "headRefOid": HEAD,
+            "isInMergeQueue": false, "mergeCommit": null, "autoMergeRequest": auto}}}})
+        .to_string()
+    };
+    fs::write(
+        e.dir.join("gh/mergestate.json"),
+        state(json!({"enabledAt": "2026-12-10T00:00:00Z"})),
+    )
+    .unwrap();
+    fs::write(
+        e.dir.join("gh/mergestate.disabled.json"),
+        state(Value::Null),
+    )
+    .unwrap();
     e.thread("api", "domain", "here");
     assert!(!e
         .run("domain/api", &["pr", "hold", PR7, "--until-pr", "6"])
@@ -4404,9 +4417,9 @@ fn a_hold_turns_off_githubs_auto_merge_before_it_is_recorded() {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    assert!(page.contains("Held: o/r#6 to merge"), "{page}");
+    assert!(page.contains("Merge waits on: o/r#6 to merge"), "{page}");
     assert!(
-        page.contains("auto-merge or queue not confirmed off (merge refused by GitHub)"),
+        page.contains("auto-merge or queue not confirmed off (GitHub can&#39;t be read)"),
         "{page}"
     );
     drop(s);

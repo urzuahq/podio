@@ -9,10 +9,10 @@ use podio_state::Actor;
 
 use super::clock;
 use super::common::{die, domain_of, find, is_set, log_change, now, obj, out, py_str, text, Res};
-use super::derive::{observe_report, todo_open, uncovered_prs};
+use super::derive::{observe_report, pr_open, todo_open, uncovered_prs};
 use super::policy::merged_by;
 use crate::scope::Ctx;
-use crate::web::merge_gh::{withdraw_handoff, Withdrawn};
+use crate::web::merge_gh::{hold_handoff, Withdrawn};
 
 static PR_URL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^https://github\.com/([^/]+/[^/]+)/pull/(\d+)").expect("pattern compiles")
@@ -189,14 +189,14 @@ fn set_wait(
 ) -> Res<Value> {
     let actor = super::actor(ctx)?;
     let mut store = ctx.open().or_else(die)?;
-    let apply = |st: &mut State| -> Res<(usize, bool, String)> {
+    let apply = |st: &mut State| -> Res<(usize, Option<bool>, String)> {
         let i = pr_index(st, arg)?;
         let p = &st.list(Collection::Prs)[i];
         let repo = py_str(p.get("repo"));
         let url = py_str(p.get("url"));
         let own = p.get("number").and_then(Value::as_i64).unwrap_or(0);
         let v = value(&repo, own, &actor)?;
-        let setting = v.is_some();
+        let setting = v.is_some() && pr_open(p);
         let pr = obj(&mut st.list_mut(Collection::Prs)[i]);
         match v {
             Some(v) => pr.insert(field.into(), v),
@@ -205,7 +205,7 @@ fn set_wait(
         if !pr.contains_key("hold") && !pr.contains_key("after") {
             pr.shift_remove("handoff");
         }
-        Ok((i, setting && handed_to_github(st, &url), url))
+        Ok((i, setting.then(|| handed_to_github(st, &url)), url))
     };
     // The store checks the change, then it is dropped: GitHub is asked outside any write.
     let mut probed = None;
@@ -213,11 +213,11 @@ fn set_wait(
         probed = Some(d);
         die("checked")
     });
-    let Some((_, handed, url)) = probed else {
+    let Some((_, hint, url)) = probed else {
         return checked.map(|()| Value::Null);
     };
-    let handoff = handed.then(|| {
-        let mut h = match withdraw_handoff(&url) {
+    let handoff = hint.and_then(|hint| hold_handoff(&url, hint)).map(|w| {
+        let mut h = match w {
             Withdrawn::Off => json!({"state": "off"}),
             Withdrawn::Merged(sha) => json!({"state": "too_late", "merged": sha}),
             Withdrawn::Unknown(why) => json!({"state": "unknown", "why": why}),

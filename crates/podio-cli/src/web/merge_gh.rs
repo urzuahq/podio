@@ -865,6 +865,22 @@ pub(crate) enum Withdrawn {
     Unknown(String),
 }
 
+/// Reads GitHub fresh for a PR about to be held: None when GitHub won't merge it by itself,
+/// else what turning that off came to. `hint` (podio's card says GitHub holds it) is used only
+/// when GitHub can't be read.
+pub(crate) fn hold_handoff(url: &str, hint: bool) -> Option<Withdrawn> {
+    let ms = merge_state(url);
+    match ms.state.as_deref() {
+        Some("MERGED") => Some(Withdrawn::Merged(
+            ms.sha.unwrap_or_else(|| "unknown".into()),
+        )),
+        None if hint => Some(withdraw_handoff(url)),
+        None => Some(Withdrawn::Unknown("GitHub can't be read".into())),
+        Some(_) if ms.auto || ms.queued => Some(withdraw_handoff(url)),
+        Some(_) => None,
+    }
+}
+
 /// Turns off auto-merge (and takes the PR out of the merge queue), then reads GitHub to confirm.
 pub(crate) fn withdraw_handoff(url: &str) -> Withdrawn {
     let (ok, _, se) = gh_long(&["pr", "merge", url, "--disable-auto"]);
