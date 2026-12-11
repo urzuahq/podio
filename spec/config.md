@@ -68,6 +68,8 @@ Every number the engine uses is a key with a default. A key is read from **repo 
 | `strategies.<name>.timeout` | `integer` | `300` | `scope` | seconds one adapter call may run |
 | `strategies.<name>.spend.runner_cap` | `amount` | `unset` | `scope` | the largest reward one dispatched task may carry; unset refuses none |
 | `strategies.<name>.evaluator` | `address` | `unset` | `scope` | the wallet named as evaluator on each task the taskmarket provider posts; its verdict reviews and pays the task |
+| `strategies.<name>.project` | `integer` | `unset` | `scope` | the Task Market project the taskmarket provider posts through, as a workflow whose work step a review step gates |
+| `strategies.<name>.review_reward` | `amount` | `unset` | `scope` | what the review step of a project workflow pays its reviewer, from the project budget |
 | `strategies.<name>.spend.budget` | `amount` | `unset` | `scope` | the most podio confirms in payouts under this strategy, all tasks together; unset refuses none |
 | `strategies.<name>.payout` | `enum` | `confirm` | `scope` | confirm: the market pays only when podio task confirm does; auto: the market pays on its own and confirm verifies |
 | `hosts.connect_timeout` | `duration` | `6s` | `scope` | how long ssh waits to connect to a host |

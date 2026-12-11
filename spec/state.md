@@ -308,6 +308,9 @@ Each says whether the running engine already has it. All are optional to a reade
 | `payout_ref` | string or null | The executor's payout reference. | the engine, from `collect` or `confirm` |
 | `payout` | object or null | What confirm paid: `state` (`sending`, `unverified`, `verified`, `mismatch`), `mode` (`confirm`, `auto`), `submission`, `worker`, `amount`, `currency`, `ref`, the market's `market` record, `reason` and `error` on a mismatch, the write's `key`, and `by` and `at` ([task.md](task.md#confirm)). | the engine, from `confirm` |
 | `cancel` | object | Who cancelled and when: `by`, `at`, `ref`, `key`. | the engine, from `cancel` |
+| `project` | integer or null | The Task Market project a project strategy posted the task through, as a workflow run ([task.md](task.md#through-a-project-a-review-gated-workflow)). | the engine, at dispatch |
+| `review_accept` | object | The owner's acceptance of the delivered review: `submission`, `worker`, `ref`, `key`, `by`, `at`. | the engine, from `confirm` |
+| `merge_todo` | integer | The Merge card confirm filed for the reviewed head ([task.md](task.md#the-merge-card)). | the engine, from `confirm` |
 | `reward` | `{amount, currency}` or null | The task's reward; confirm pays exactly this. | the engine, at dispatch |
 | `repo` | `owner/name` | The task's repo; a deliverable in another repo is not recorded. | the engine, at dispatch |
 | `provider` | string | The adapter: `taskmarket` or `command`. | the engine, at dispatch |
