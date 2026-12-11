@@ -43,7 +43,7 @@ dl.accept { display: grid; grid-template-columns: max-content 1fr; gap: 2px 10px
 dl.accept dt { color: var(--muted); font-size: 13px; }
 dl.accept dd { margin: 0; overflow-wrap: anywhere; }
 div.record { margin: 8px 0; padding: 8px 10px; background: var(--surface-2); border-radius: 8px; font-size: 14px; }
-.record-label { margin: 0 0 4px; font-size: 12px; font-weight: 650; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); }
+.record-label { margin: 0 0 4px; font-size: 13px; font-weight: 650; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); }
 div.record p, div.record ul { margin: 4px 0; }
 .error .pre { white-space: pre-wrap; font-weight: 400; }
 code { font: 13px ui-monospace, SFMono-Regular, Menlo, monospace; background: var(--surface-2); border-radius: 4px; padding: 0 4px; }
@@ -157,13 +157,6 @@ th { font-size: 12px; color: var(--muted); font-weight: 600; border-top: 0; }
 .merge-error:empty { display: none; }
 .pr-detail details { margin: 4px 0; font-size: 14px; }
 .pr-detail ul { margin: 4px 0; padding-left: 20px; }
-pre.diff { font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; background: var(--surface-2); border-radius: 8px; padding: 8px; overflow-x: auto; max-height: 32em; white-space: pre; margin: 4px 0; }
-pre.diff span { display: block; }
-pre.diff .add { color: var(--good); }
-pre.diff .del { color: var(--bad); }
-pre.diff .hunk, pre.diff .file { color: var(--muted); }
-.record { margin: 6px 0; font-size: 14px; }
-.record-label { color: var(--muted); font-size: 13px; }
 ul.gates { margin: 4px 0; padding-left: 20px; }
 .batch { border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; margin-bottom: 10px; display: grid; gap: 6px; }
 .batch ul { margin: 0; padding-left: 18px; font-size: 13px; }
