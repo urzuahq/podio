@@ -28,11 +28,15 @@ pub(crate) fn call(tm: &TaskMarket, verb: Verb, request: &Value, limit: Duration
         (Verb::Collect, Some(run)) => workflow::collect(tm, run, request, limit),
         (Verb::Confirm, Some(run)) => workflow::confirm(tm, run, request, limit),
         (Verb::Cancel, Some(run)) => workflow::cancel(tm, run, request, limit),
+        (Verb::Revise, Some(_)) => Err(Refusal::new(
+            "a project workflow's delivery is not sent back by podio; only a plain task's is",
+        )),
         (Verb::AcceptReview, Some(run)) => workflow::accept_review(tm, run, request, limit),
         (Verb::Status, None) => status(tm, handle(request)?, limit),
         (Verb::Collect, None) => collect(tm, handle(request)?, limit),
         (Verb::Confirm, None) => confirm(tm, request, limit),
         (Verb::Cancel, None) => cancel(tm, request, limit),
+        (Verb::Revise, None) => revise(tm, request, limit),
         (Verb::AcceptReview, None) => Err(Refusal::new(
             "only a project workflow's review step is accepted by podio; a plain task has none",
         )),
@@ -524,6 +528,7 @@ fn collect(tm: &TaskMarket, handle: &str, limit: Duration) -> Reply {
         "reviewer_trust": reviewer_trust,
         "payout_mode": if evaluator(&task).is_some() { "auto" } else { "confirm" },
         "market": market(&task),
+        "revision_feedback": task.get("revisionFeedback").cloned().unwrap_or(Value::Null),
     }))
 }
 
@@ -648,6 +653,28 @@ fn cancel(tm: &TaskMarket, request: &Value, limit: Duration) -> Reply {
         .find_map(|k| data[*k].as_str())
         .map_or(Value::Null, Value::from);
     Ok(json!({"state": "cancelled", "ref": reference, "market": data}))
+}
+
+/// `task request-revision`: the note, items and files go to the CLI as separate arguments.
+fn revise(tm: &TaskMarket, request: &Value, limit: Duration) -> Reply {
+    let handle = handle(request)?;
+    let mut args: Vec<&str> = vec!["task", "request-revision", handle];
+    for (key, flag) in [
+        ("note", "--note"),
+        ("note_file", "--note-file"),
+        ("feedback_file", "--feedback-file"),
+    ] {
+        if let Some(v) = request[key].as_str() {
+            args.extend([flag, v]);
+        }
+    }
+    for item in request["items"].as_array().into_iter().flatten() {
+        if let Some(i) = item.as_str() {
+            args.extend(["--item", i]);
+        }
+    }
+    let data = cli(tm, &args, None, limit)?;
+    Ok(json!({"state": "submitted", "market": data}))
 }
 
 #[cfg(test)]

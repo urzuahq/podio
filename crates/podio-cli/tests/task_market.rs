@@ -111,6 +111,10 @@ fn main() {
             an_evaluator_task_is_verified_never_accepted,
         ),
         (
+            "revise_sends_the_feedback_and_collect_records_it",
+            revise_sends_the_feedback_and_collect_records_it,
+        ),
+        (
             "cancel_refunds_until_someone_is_paid",
             cancel_refunds_until_someone_is_paid,
         ),
@@ -395,6 +399,7 @@ mod mock {
             },
             ["task", "accept", id, ..] => accept(dir, id, args, key.as_deref()),
             ["task", "cancel", id] => cancel(dir, id, key.as_deref()),
+            ["task", "request-revision", id, ..] => request_revision(dir, id, args),
             _ => fail(&format!("the mock doesn't answer {rest:?}")),
         }
     }
@@ -664,6 +669,47 @@ mod mock {
     }
 
     /// `task cancel`: refunds the escrow of a task still open.
+    /// `task request-revision`: feedback is required, from `--note`, `--note-file` or
+    /// `--feedback-file`, and the task shows it back as `revisionFeedback`.
+    fn request_revision(dir: &Path, id: &str, args: &[String]) -> i32 {
+        let Some(mut t) = load(dir, id) else {
+            return fail(&format!("Task not found: {id}"));
+        };
+        let read = |p: &str| fs::read_to_string(p).unwrap();
+        let feedback = if let Some(p) = flag(args, "--feedback-file") {
+            serde_json::from_str::<Value>(&read(p)).unwrap()
+        } else {
+            let text = match (flag(args, "--note"), flag(args, "--note-file")) {
+                (Some(n), _) => n.to_string(),
+                (None, Some(p)) => read(p).trim().to_string(),
+                (None, None) => {
+                    return fail("feedback is required: pass --note or --feedback-file")
+                }
+            };
+            let items: Vec<Value> = args
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| *a == "--item")
+                .enumerate()
+                .map(|(n, (i, _))| json!({"id": format!("f{}", n + 1), "level": "must", "text": args[i + 1]}))
+                .collect();
+            if items.is_empty() {
+                json!({"text": text})
+            } else {
+                json!({"text": text, "items": items})
+            }
+        };
+        t["revisionFeedback"] = json!({
+            "revisionNumber": 1, "feedbackHash": "0x00", "signer": "0xrequester",
+            "from": "requester", "trust": "untrusted_data", "feedback": feedback,
+        });
+        save(dir, &t);
+        ok(
+            json!({"revisionRequested": true, "revisionNumber": 1}),
+            None,
+        )
+    }
+
     fn cancel(dir: &Path, id: &str, key: Option<&str>) -> i32 {
         let Some(mut t) = load(dir, id) else {
             return fail(&format!("Task not found: {id}"));
@@ -2643,6 +2689,198 @@ fn auto_payout_is_verified_not_sent() {
         "an auto payout that fails a check is recorded against it: {r}"
     );
     assert!(e.adapter_calls("confirm").is_empty(), "auto never confirms");
+}
+
+fn has(text: &str, needle: &str) {
+    assert!(text.contains(needle), "{needle:?} not in {text}");
+}
+
+fn revise_sends_the_feedback_and_collect_records_it() {
+    let e = Env::new("revise");
+    let file = e.task_file("T-RV", &json!({}));
+    let d = e.ok(
+        "central",
+        &[
+            "task",
+            "dispatch",
+            &file,
+            "--strategy",
+            "outsourced",
+            "--domain",
+            "api",
+        ],
+    );
+    let handle = d["handle"].as_str().unwrap().to_string();
+    let worker = "0xFeb7675211474763da5acc6db36eAf55495A4C73";
+    let revisions = |e: &Env| -> Vec<Value> {
+        e.calls()
+            .into_iter()
+            .filter(|c| {
+                c["args"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|a| a == "request-revision")
+            })
+            .collect()
+    };
+    let r = e.refused(
+        "central",
+        &["task", "revise", "T-RV", "--note", "tighten it"],
+    );
+    assert!(r.contains("status or collect first"), "{r}");
+    worker_submits(&e.market(), &handle, "example/app", 7, worker);
+    e.ok("central", &["task", "status", "T-RV"]);
+    e.ok("central", &["task", "collect", "T-RV"]);
+
+    let usage = |args: &[&str]| {
+        let o = e.run("central", args);
+        assert_eq!(o.status.code(), Some(2), "{args:?}");
+        String::from_utf8_lossy(&o.stderr).into_owned()
+    };
+    has(&usage(&["task", "revise", "T-RV"]), "--note");
+    let both = ["task", "revise", "T-RV", "--note", "a", "--note-file", "b"];
+    has(&usage(&both), "cannot be used with");
+
+    let bad = |body: &str| {
+        let p = e.dir.join("bad.json");
+        fs::write(&p, body).unwrap();
+        e.refused(
+            "central",
+            &[
+                "task",
+                "revise",
+                "T-RV",
+                "--feedback-file",
+                p.to_str().unwrap(),
+            ],
+        )
+    };
+    has(&bad("not json"), "isn't JSON");
+    has(&bad(r#"{"items": []}"#), "text is required");
+    has(&bad(r#"{"text": "x", "extra": 1}"#), "unknown key");
+    has(
+        &bad(r#"{"text": "x", "items": [{"id": "f1", "level": "nice", "text": "y"}]}"#),
+        "level",
+    );
+    has(
+        &bad(
+            r#"{"text": "x", "items": [{"id": "f1", "level": "must", "text": "y"}, {"id": "f1", "level": "should", "text": "z"}]}"#,
+        ),
+        "used twice",
+    );
+    let items = e.refused(
+        "central",
+        &[
+            "task",
+            "revise",
+            "T-RV",
+            "--feedback-file",
+            "/dev/null",
+            "--item",
+            "x",
+        ],
+    );
+    assert!(items.contains("--item can't be combined"), "{items}");
+    assert!(
+        revisions(&e).is_empty(),
+        "a bad file reaches no market call"
+    );
+
+    let o = e.ok(
+        "central",
+        &[
+            "task",
+            "revise",
+            "T-RV",
+            "--note",
+            "Reject entries outside dest",
+            "--item",
+            "no test for ..",
+            "--item",
+            "docs missing",
+        ],
+    );
+    assert_eq!(o["sent"], true, "{o}");
+    let calls = revisions(&e);
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    let args: Vec<&str> = calls[0]["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        args,
+        [
+            "--network",
+            "base-sepolia",
+            "task",
+            "request-revision",
+            &handle,
+            "--note",
+            "Reject entries outside dest",
+            "--item",
+            "no test for ..",
+            "--item",
+            "docs missing",
+        ],
+        "{calls:?}"
+    );
+    assert!(calls[0]["key"].is_null(), "{calls:?}");
+
+    let p = e.dir.join("feedback.json");
+    let body = json!({"text": "See findings", "items": [{"id": "f1", "level": "should", "text": "rename"}]});
+    fs::write(&p, body.to_string()).unwrap();
+    e.ok(
+        "central",
+        &[
+            "task",
+            "revise",
+            "T-RV",
+            "--feedback-file",
+            p.to_str().unwrap(),
+        ],
+    );
+    let calls = revisions(&e);
+    let args: Vec<&str> = calls[1]["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        args[5..],
+        ["--feedback-file", p.to_str().unwrap()],
+        "{args:?}"
+    );
+
+    let c = e.ok("central", &["task", "collect", "T-RV"]);
+    let f = &c["revision_feedback"];
+    assert_eq!(f["trust"], "untrusted_data", "{c}");
+    assert_eq!(f["feedback"], body, "{c}");
+    let row = e.ok("central", &["task", "show", "T-RV"]);
+    assert_eq!(row["revision_feedback"], *f, "{row}");
+    assert!(row["revision_request"]["by"].is_string(), "{row}");
+
+    e.use_reviewed_market();
+    let file = e.task_file("T-RC", &json!({}));
+    e.ok(
+        "central",
+        &[
+            "task",
+            "dispatch",
+            &file,
+            "--strategy",
+            "market",
+            "--domain",
+            "api",
+        ],
+    );
+    let n = revisions(&e).len();
+    let r = e.refused("central", &["task", "revise", "T-RC", "--note", "x"]);
+    assert!(r.contains("isn't the taskmarket provider"), "{r}");
+    assert_eq!(revisions(&e).len(), n, "a refused row sends nothing");
 }
 
 fn cancel_refunds_until_someone_is_paid() {
