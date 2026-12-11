@@ -309,6 +309,7 @@ Each says whether the running engine already has it. All are optional to a reade
 | `payout` | object or null | What confirm paid: `state` (`sending`, `unverified`, `verified`, `mismatch`), `mode` (`confirm`, `auto`), `submission`, `worker`, `amount`, `currency`, `ref`, the market's `market` record, `reason` and `error` on a mismatch, the write's `key`, and `by` and `at` ([task.md](task.md#confirm)). | the engine, from `confirm` |
 | `cancel` | object | Who cancelled and when: `by`, `at`, `ref`, `key`. | the engine, from `cancel` |
 | `project` | integer or null | The Task Market project a project strategy posted the task through, as a workflow run ([task.md](task.md#through-a-project-a-review-gated-workflow)). | the engine, at dispatch |
+| `review_reward` | string or null | A project run's review step reward (a panel's total), `strategies.<name>.review_reward` as dispatched, in the reward's currency; null outside a project. The budget counts it at this amount ([task.md](task.md#confirm)); a project row without it, dispatched before it was recorded, is counted at the setting now. | the engine, at dispatch |
 | `review_accept` | object | The owner's acceptance of the delivered review: `submission`, `worker`, `ref`, `key`, `by`, `at`. | the engine, from `confirm` |
 | `merge_todo` | integer | The Merge card confirm filed for the reviewed head ([task.md](task.md#the-merge-card)). | the engine, from `confirm` |
 | `reward` | `{amount, currency}` or null | The task's reward; confirm pays exactly this. | the engine, at dispatch |

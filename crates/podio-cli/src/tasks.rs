@@ -407,6 +407,10 @@ fn dispatch(
         "state": "dispatched", "deliverable": null, "reviewer": null, "payout_ref": null,
         "market": market, "class": task.class, "review_policy": policy,
         "project": match provider { strategy::Provider::TaskMarket(tm) => json!(tm.project), strategy::Provider::Command(_) => Value::Null },
+        "review_reward": match provider {
+            strategy::Provider::TaskMarket(tm) if tm.project.is_some() => json!(tm.review_reward),
+            _ => Value::Null,
+        },
         "dispatched_at": now, "updated": now,
     });
     let written = crate::records::write(ctx, |st, _| {

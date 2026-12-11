@@ -200,6 +200,10 @@ fn main() {
             the_review_reward_counts_against_the_budget,
         ),
         (
+            "the_budget_counts_the_review_reward_each_run_was_dispatched_with",
+            the_budget_counts_the_review_reward_each_run_was_dispatched_with,
+        ),
+        (
             "a_member_who_entered_the_work_is_not_counted",
             a_member_who_entered_the_work_is_not_counted,
         ),
@@ -4292,5 +4296,46 @@ fn the_review_reward_counts_against_the_budget() {
     assert!(
         market_calls(&e, &["payout", "confirm"]).is_empty(),
         "nothing is paid"
+    );
+}
+
+fn the_budget_counts_the_review_reward_each_run_was_dispatched_with() {
+    let e = Env::new("panel-budget-raised");
+    use_panel(&e, "2");
+    e.ok(
+        "central",
+        &["config", "set", "strategies.wf.spend.budget", "3.5"],
+    );
+    let mut runs = Vec::new();
+    for id in ["P-1", "P-2"] {
+        let (run, sub) = panel_run(&e, id);
+        let row = e.ok("central", &["task", "show", id]);
+        assert_eq!(row["review_reward"], "0.2", "recorded at dispatch: {row}");
+        runs.push((id, run, sub));
+    }
+    e.ok(
+        "central",
+        &["config", "set", "strategies.wf.review_reward", "3"],
+    );
+    for (id, run, sub) in &runs {
+        panel_delivers(
+            &e,
+            run,
+            &[
+                (PANEL[0], whole(sub)),
+                (PANEL[1], whole(sub)),
+                (PANEL[2], whole(sub)),
+            ],
+        );
+        e.ok("central", &["task", "collect", id]);
+        let o = settle(&e, &panel_settlement(&e, id, &PANEL, sub));
+        assert_eq!(o.status.code(), Some(0), "{}", line(&o));
+    }
+    let p = e.ok("central", &["task", "confirm", "P-1"]);
+    assert_eq!(p["payout"]["state"], "verified", "{p}");
+    let p = e.ok("central", &["task", "confirm", "P-2"]);
+    assert_eq!(
+        p["payout"]["state"], "verified",
+        "1.7 + 1.7 fits 3.5 at the dispatched 0.2; at the raised 3 it wouldn't: {p}"
     );
 }

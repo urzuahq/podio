@@ -435,14 +435,21 @@ fn within_spend(st: &State, id: &str, strategy: &str, p: &Pinned) -> Result<(), 
         return Ok(());
     };
     // A project run also spends its review step's reward (a panel's total) from the budget.
-    let review = amount_setting("review_reward")?.unwrap_or(0);
-    let cost = |row: &Value| {
-        let base = units(text(&row["reward"], "amount")).unwrap_or(u128::MAX);
+    let setting_now = amount_setting("review_reward")?.unwrap_or(0);
+    // Rows dispatched before review_reward was recorded fall back to the setting now.
+    let review_of = |row: &Value| -> u128 {
         if row["project"].is_null() {
-            base
-        } else {
-            base.saturating_add(review)
+            return 0;
         }
+        match row.get("review_reward") {
+            Some(Value::String(r)) => units(r).unwrap_or(u128::MAX),
+            _ => setting_now,
+        }
+    };
+    let cost = |row: &Value| {
+        units(text(&row["reward"], "amount"))
+            .unwrap_or(u128::MAX)
+            .saturating_add(review_of(row))
     };
     let mut spent: u128 = 0;
     for row in st.list(Collection::Tasks) {
@@ -454,10 +461,7 @@ fn within_spend(st: &State, id: &str, strategy: &str, p: &Pinned) -> Result<(), 
         }
         spent = spent.saturating_add(cost(row));
     }
-    let this = st
-        .get(Collection::Tasks, id)
-        .filter(|r| !r["project"].is_null())
-        .map_or(0, |_| review);
+    let this = st.get(Collection::Tasks, id).map_or(0, review_of);
     let after = spent.saturating_add(reward).saturating_add(this);
     if after > budget {
         let with_review = if this > 0 {
