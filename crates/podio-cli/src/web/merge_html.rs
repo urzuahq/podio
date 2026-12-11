@@ -606,3 +606,41 @@ pub(super) fn merge_all(doc: &Value) -> String {
     );
     h
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn card() -> Value {
+        json!({"id": "c1", "subject": "s1", "merge": {"head": "abcdef1234"}})
+    }
+
+    #[test]
+    fn merge_button_carries_go() {
+        let h = button(&card(), "merge", "Merge", &[], false);
+        assert!(h.contains("class=\"act merge-btn go\""), "{h}");
+        assert!(!h.contains("merge-anyway"), "{h}");
+    }
+
+    #[test]
+    fn override_merge_button_carries_merge_anyway_not_go() {
+        let h = button(
+            &card(),
+            "merge",
+            "Merge anyway",
+            &[("override", "1")],
+            false,
+        );
+        assert!(h.contains("class=\"act merge-btn merge-anyway\""), "{h}");
+        assert!(!h.contains(" go"), "{h}");
+    }
+
+    #[test]
+    fn gate_button_carries_neither_class() {
+        let h = button(&card(), "gate", "Request", &[("gate", "ci")], false);
+        assert!(h.contains("class=\"act merge-btn\""), "{h}");
+        assert!(!h.contains(" go"), "{h}");
+        assert!(!h.contains("merge-anyway"), "{h}");
+    }
+}
