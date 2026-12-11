@@ -647,13 +647,27 @@
     pending = true;
     settle();
   }
+  function refreshError(why) {
+    let n = $("#refresh-error");
+    if (!why) { if (n) n.hidden = true; return; }
+    if (!n) {
+      const live = $("#live");
+      if (!live) return;
+      n = el("span", { id: "refresh-error", class: "error" });
+      live.after(n);
+    }
+    n.textContent = "Couldn't refresh: " + why;
+    n.hidden = false;
+  }
   async function check() {
     try {
       const r = await fetch("/cards.json", { cache: "no-store", credentials: "same-origin" });
-      if (!r.ok) return false;
-      onVersion((await r.json()).version);
+      if (!r.ok) { refreshError("HTTP " + r.status); return false; }
+      const doc = await r.json();
+      refreshError(null);
+      onVersion(doc.version);
       return true;
-    } catch (_) { return false; }
+    } catch (e) { refreshError(String(e && e.message || e)); return false; }
   }
 
   const FALLBACK_MS = 60000;
