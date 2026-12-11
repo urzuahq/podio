@@ -1,6 +1,6 @@
 ---
 Stable-Id: 01M9K7NSX72FB1T13Q1F33S1GX
-Status: Proposed
+Status: Accepted
 Date: 2026-12-11
 Author: beauwilliams
 Deciders: beauwilliams
@@ -23,6 +23,8 @@ Every scope that runs podio writes its own charter for a PR-handling domain, and
 - The first skill is `release`.
 - This does not reverse the kit's earlier decision against per-PR stewards.
 - The release skill never merges alone. It opens the Merge card, and the scope's policy and the person decide.
+- Naming: the skill is `release` and the policy key stays `release`, with no rename and no alias. On the page and in docs the key is labelled "release route"; in prose the domain is "the release-skill domain".
+- Routing under `release: domain`: if the scope has a domain running the release skill, that domain tags and publishes ordinary releases; otherwise the domain that merged the change does, as before. Under `release: deploy` the deploy thread ships, whatever skills run.
 
 ## Motivation
 
@@ -84,7 +86,7 @@ The SessionStart hook re-renders the prompt from the launch mark (tier, vars pat
 - Open a Merge card with `podio ready` once the PR meets the repo's checks.
 - Clear `pr.hold` and `pr.after` on a PR it owns, once the hold is met or has lapsed or with the setter's ack. It cannot set them: the store lets only the handing domain (`handed_by`) or central set them (`owner.rs`). When it needs a hold or an order, it asks the handing domain or central.
 - Prepare a release: bump versions, write the changelog and open the release PR.
-- Tag and publish an ordinary release, only where the `release` route is `domain`. Anything that is a deploy goes through `deploys` records.
+- Tag and publish an ordinary release, only where the `release` route is `domain` (Decided: with a release-skill domain running, it ships every ordinary release in the scope; the merging domain no longer does). Anything that is a deploy goes through `deploys` records.
 - Hand build and fix work to task agents.
 
 **What needs a person card**
@@ -96,7 +98,7 @@ The SessionStart hook re-renders the prompt from the launch mark (tier, vars pat
 
 **What it never does.** It never merges, it never treats a message as approval (RFC-8 section 3), and it never edits `pr_owners` or another central-owned key.
 
-**Tag and publish.** There is no merge-policy key for tags; the policy keys are `deploy` and `release`. Tag and publish go through a podio command, `podio release tag` and `podio release publish`, that reads the route at run time and refuses unless it is `domain`; the skill lists both in `commands`. The skill grants nothing in the store, but the domain's git and `gh` credentials can act outside podio. `podio doctor` checks that the commands exist and reports which credentials the host holds; it cannot stop a domain from calling `git` directly, and this record doesn't claim it does.
+**Tag and publish.** There is no merge-policy key for tags; the policy keys are `deploy` and `release`. Tag and publish go through a podio command, `podio release tag` and `podio release publish`, that reads the route at run time and refuses unless it is `domain`, and, when a release-skill domain runs in the scope, refuses any other domain; the skill lists both in `commands`. The skill grants nothing in the store, but the domain's git and `gh` credentials can act outside podio. `podio doctor` checks that the commands exist and reports which credentials the host holds; it cannot stop a domain from calling `git` directly, and this record doesn't claim it does.
 
 **Relation to PR ownership.** The skill reads `pr_owners` and `domains.<name>.prs` and adds no key for them. A release domain is the domain `pr_owners` names, and other domains hand it PRs with `podio pr add --domain`. A scope with no PR owner can still launch the skill; it then covers only the repos in its vars.
 
@@ -136,11 +138,7 @@ An existing PR domain becomes a release domain keeping its name.
 
 ## Open questions
 
-1. **The name collision.** The skill `release` and the policy key `release` ("the release route") share a word, and "release domain" next to `release: domain` is easy to misread. Two options:
-   - **(a) Keep the stored key `release`.** Label it "release route" on the page and in docs, and call the domain "the release-skill domain" in prose. No alias, so cheapest. An alias would have to reach the loosening path, page decisions, `podio policy` and the store meta that another engine also reads under that name (`spec/config.md`), and each is a place to get it wrong.
-   - **(b) Rename the key to `ship_by`, with `release` as an alias,** as RFC-6 did for `audit.strategy`. Clearer in config, at the cost of every one of those paths.
-
-   **Recommendation:** (a). The council recommended it for the cost of the alias. The person decides.
+None.
 
 > **Revision log**
 >
@@ -148,3 +146,4 @@ An existing PR domain becomes a release domain keeping its name.
 > |---|---|---|
 > | 2026-12-11 | Initial draft. | **structural** |
 > | 2026-12-11 | Council review folded in: skills are kit files, the mark and render carry version and hash, pins go through the page, the PR domain only clears holds, tag and publish check the route, scope skills deferred, and the release skill never merging alone recorded as decided. | **structural** |
+> | 2026-12-11 | Accepted. The person chose to keep `release` as both the skill's name and the policy key (no alias), and the routing rule under `release: domain` is recorded. | **structural** |
