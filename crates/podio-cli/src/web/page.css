@@ -1,18 +1,18 @@
 :root {
-  --bg: #f6f5f2; --surface: #ffffff; --surface-2: #f0eee9; --text: #1c1b19; --muted: #6b6862; --line: #e3e0d9;
-  --accent: #2f5bd3; --accent-soft: #e6ecfb; --good: #2e7d4f; --good-soft: #e3f2e9; --warn: #a36100; --warn-soft: #fbefd9;
+  --bg: #f6f5f2; --surface: #ffffff; --surface-2: #f0eee9; --text: #1c1b19; --muted: #6b6862; --line: #8c887f;
+  --accent: #2f5bd3; --accent-soft: #e6ecfb; --good: #25693f; --good-soft: #e3f2e9; --warn: #8f5400; --warn-soft: #fbefd9;
   --bad: #b3261e; --bad-soft: #fbe5e3; --radius: 12px; --shadow: 0 1px 2px rgba(0,0,0,.05), 0 2px 8px rgba(0,0,0,.04);
   color-scheme: light;
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
-    --bg: #131312; --surface: #1c1c1a; --surface-2: #252522; --text: #ecebe7; --muted: #a09d96; --line: #33322e;
+    --bg: #131312; --surface: #1c1c1a; --surface-2: #252522; --text: #ecebe7; --muted: #a09d96; --line: #6e6b64;
     --accent: #8aa8ff; --accent-soft: #232c45; --good: #6fcf97; --good-soft: #1d3326; --warn: #f0b45a; --warn-soft: #3a2d17;
     --bad: #ff8a80; --bad-soft: #3d201d; --shadow: none; color-scheme: dark;
   }
 }
 :root[data-theme="dark"] {
-  --bg: #131312; --surface: #1c1c1a; --surface-2: #252522; --text: #ecebe7; --muted: #a09d96; --line: #33322e;
+  --bg: #131312; --surface: #1c1c1a; --surface-2: #252522; --text: #ecebe7; --muted: #a09d96; --line: #6e6b64;
   --accent: #8aa8ff; --accent-soft: #232c45; --good: #6fcf97; --good-soft: #1d3326; --warn: #f0b45a; --warn-soft: #3a2d17;
   --bad: #ff8a80; --bad-soft: #3d201d; --shadow: none; color-scheme: dark;
 }
@@ -33,9 +33,13 @@ section { margin-top: 28px; }
 h2 { font-size: 13px; font-weight: 650; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); margin: 0 0 10px; display: flex; align-items: center; gap: 8px; }
 .count { background: var(--surface-2); color: var(--text); border-radius: 999px; padding: 0 8px; font-size: 12px; letter-spacing: 0; }
 .card { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow); padding: 14px 16px; margin-bottom: 10px; }
-.card.urgent, .card.gate { border-color: var(--accent); }
 .card, .box, details.domain, .stepbox, .merge-status, .merge-error, ul, ol, dl { overflow-wrap: anywhere; }
 .cmd pre, pre.diff { overflow-wrap: normal; }
+.card.gate { border-color: var(--accent); }
+.card.urgent { border-color: var(--bad); border-left: 6px solid var(--bad); }
+.urgent-tag { font-size: 11px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: var(--surface); background: var(--bad); border-radius: 4px; padding: 0 6px; margin-right: 6px; vertical-align: 2px; }
+details.more { margin-top: 8px; }
+details.more > summary { cursor: pointer; color: var(--muted); font-size: 13px; }
 .card.stale { border-color: var(--warn); }
 .kind { font-size: 11px; font-weight: 650; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); border: 1px solid var(--line); border-radius: 999px; padding: 0 7px; margin-right: 6px; vertical-align: 2px; white-space: nowrap; }
 .title { font-weight: 650; font-size: 16px; line-height: 1.35; margin: 2px 0 6px; }
@@ -174,3 +178,18 @@ ul.gates { margin: 4px 0; padding-left: 20px; }
 details.settings { width: 100%; }
 details.settings ul { list-style: none; padding: 0; margin: 6px 0; }
 details.settings select, details.settings input[type=text] { font: inherit; font-size: 13px; }
+@media (max-width: 480px) {
+  main { padding: 10px 12px 48px; }
+  header { margin-bottom: 10px; }
+  .headline { font-size: 18px; margin: 0 0 4px; }
+  .meta { gap: 4px 8px; }
+  .auth { margin-top: 6px; }
+  section { margin-top: 16px; }
+}
+@media (pointer: coarse) {
+  button, select, summary, input[type=text], input[type=password], input[type=checkbox], textarea.reason { min-height: 44px; min-width: 44px; }
+  button, .urgent-tag { padding-top: 8px; padding-bottom: 8px; }
+  .urgent-tag { padding-top: 0; padding-bottom: 0; min-height: 0; }
+  summary { display: flex; align-items: center; }
+  button.theme, button.copy-all, button.show-all { padding-left: 12px; padding-right: 12px; }
+}

@@ -132,6 +132,11 @@ fn actions_list(card: &Value) -> impl Iterator<Item = &str> {
 
 fn one_click(card: &Value) -> bool {
     actions_list(card).any(|a| matches!(a, "accept" | "apply" | "approve"))
+        || super::merge::ready_step(card).is_some()
+}
+
+fn informational(card: &Value) -> bool {
+    s(card, "kind") == "stale"
 }
 
 fn button(action: &str, card: &Value, label: &str, extra: &[(&str, &str)]) -> String {
@@ -631,6 +636,8 @@ fn actions_of(card: &Value) -> String {
     }
     if h.is_empty() {
         String::new()
+    } else if s(card, "kind") == "merge" {
+        format!("<details class=\"more\"><summary>Other actions</summary><div class=\"actions\">{h}</div></details><p class=\"result\" role=\"status\"></p>")
     } else {
         format!("<div class=\"actions\">{h}</div><p class=\"result\" role=\"status\"></p>")
     }
@@ -714,7 +721,7 @@ fn card_html(card: &Value, now: i64) -> String {
         }
     }
     format!(
-        "<article class=\"card {kind}{urgent_class}\" data-id=\"{id}\" data-urgent=\"{urgent}\" data-since=\"{since}\" data-domain=\"{domain}\" data-mins=\"{mins}\"><div class=\"title\"><span class=\"kind\">{cat}</span>{head}<span class=\"side\">{side}</span></div><div class=\"meta\">{meta}</div>{notes}{body}{acts}{fold}</article>",
+        "<article class=\"card {kind}{urgent_class}\" data-id=\"{id}\" data-urgent=\"{urgent}\" data-since=\"{since}\" data-domain=\"{domain}\" data-mins=\"{mins}\" data-click=\"{click}\"><div class=\"title\">{tag}<span class=\"kind\">{cat}</span>{head}<span class=\"side\">{side}</span></div><div class=\"meta\">{meta}</div>{notes}{body}{acts}{fold}</article>",
         kind = esc(kind),
         urgent_class = if urgent { " urgent" } else { "" },
         urgent = u8::from(urgent),
@@ -722,6 +729,12 @@ fn card_html(card: &Value, now: i64) -> String {
         since = since.map(|t| t.to_string()).unwrap_or_default(),
         domain = esc(domain),
         mins = minutes(card),
+        click = u8::from(one_click(card)),
+        tag = if urgent {
+            "<span class=\"urgent-tag\">Urgent</span>"
+        } else {
+            ""
+        },
         cat = esc(s(card, "category")),
         meta = meta.join(" · "),
         notes = notes_html(card, now),
@@ -741,8 +754,9 @@ fn card_html(card: &Value, now: i64) -> String {
 fn summary(cards: &[&Value]) -> String {
     let n = |f: &dyn Fn(&Value) -> bool| cards.iter().filter(|c| f(c)).count();
     let decisions = n(&|c| s(c, "kind") == "decision");
+    let fyi = n(&informational);
     let clicks = n(&|c| s(c, "kind") != "decision" && one_click(c));
-    let tasks = n(&|c| s(c, "kind") != "decision" && !one_click(c));
+    let tasks = n(&|c| s(c, "kind") != "decision" && !informational(c) && !one_click(c));
     let mut parts: Vec<String> = Vec::new();
     if clicks > 0 {
         parts.push(format!("{clicks} one click"));
@@ -755,6 +769,9 @@ fn summary(cards: &[&Value]) -> String {
     }
     if tasks > 0 {
         parts.push(format!("{tasks} task{}", if tasks > 1 { "s" } else { "" }));
+    }
+    if fyi > 0 {
+        parts.push(format!("{fyi} FYI"));
     }
     if cards
         .iter()
@@ -853,7 +870,11 @@ fn page_at(
         .collect();
     cards.sort_by_key(|c| {
         let urgent = c.get("urgent") == Some(&Value::Bool(true));
-        (!urgent, clock::parse(s(c, "since")).unwrap_or(i64::MAX))
+        (
+            !one_click(c),
+            !urgent,
+            clock::parse(s(c, "since")).unwrap_or(i64::MAX),
+        )
     });
     let now = clock::parse(s(doc, "at")).unwrap_or(0);
     let merged: Vec<&Value> = doc
@@ -877,14 +898,12 @@ fn page_at(
     );
     let headline = if let Some(h) = headline {
         h.to_string()
-    } else if cards.is_empty() {
-        "Nothing needs you.".to_string()
     } else {
-        format!(
-            "{} need{} you.",
-            cards.len(),
-            if cards.len() == 1 { "s" } else { "" }
-        )
+        match cards.iter().filter(|c| !informational(c)).count() {
+            0 => "Nothing needs you.".to_string(),
+            1 => "1 needs you.".to_string(),
+            n => format!("{n} need you."),
+        }
     };
     let gh = doc
         .get("github")
@@ -942,10 +961,11 @@ fn page_at(
             esc(&summary(&cards))
         );
         for (v, l) in [
+            ("quick", "Quickest first"),
             ("oldest", "Urgent first, oldest first"),
             ("newest", "Newest first"),
             ("domain", "By domain"),
-            ("size", "Quickest first"),
+            ("size", "Shortest task first"),
         ] {
             let _ = write!(h, "<option value=\"{v}\">{l}</option>");
         }
@@ -1137,5 +1157,29 @@ mod tests {
             summary(&refs),
             "2 one click · 2 decisions · 1 task · urgent first"
         );
+    }
+
+    #[test]
+    fn informational_cards_are_not_counted_as_needing_you() {
+        let cards = [
+            json!({"kind": "stale", "actions": []}),
+            json!({"kind": "todo", "actions": ["done"]}),
+        ];
+        let refs: Vec<&Value> = cards.iter().collect();
+        assert_eq!(summary(&refs), "1 task · 1 FYI");
+        let doc = json!({"at": "2026-12-10T10:00:00Z", "cards": [cards[0].clone()]});
+        let h = page("podio", &doc, "v");
+        assert!(h.contains("Nothing needs you."), "{h}");
+    }
+
+    #[test]
+    fn a_ready_merge_card_counts_as_one_click_and_sorts_first() {
+        let ready = json!({"kind": "merge", "actions": ["merge", "done"],
+            "merge": {"head": "abc"}, "merge_check": {"ok": true}});
+        let waiting = json!({"kind": "merge", "actions": ["merge", "done"], "merge": {"head": "abc"}});
+        assert_eq!(minutes(&ready), 0);
+        assert!(!one_click(&waiting));
+        let refs = [&ready, &waiting];
+        assert_eq!(summary(&refs), "1 one click · 1 task");
     }
 }
