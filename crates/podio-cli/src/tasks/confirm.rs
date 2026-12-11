@@ -6,6 +6,8 @@
 //! the market), GitHub still shows the pinned head, and the reward fits the runner cap and the
 //! strategy's budget. Any failed check is a refusal with a reason code, and nothing is sent.
 
+use std::time::Duration;
+
 use podio_state::{Collection, State};
 use serde_json::{json, Map, Value};
 
@@ -394,6 +396,16 @@ fn payout_matches(paid: &Value, p: &Pinned) -> Result<(), Refusal> {
     }
     Ok(())
 }
+
+/// The pauses before each read of the payout after the market accepts a confirm.
+const READ_BACK: [Duration; 6] = [
+    Duration::ZERO,
+    Duration::from_secs(2),
+    Duration::from_secs(2),
+    Duration::from_secs(2),
+    Duration::from_secs(2),
+    Duration::from_secs(2),
+];
 
 /// The market's payout record from a `collect` reply, when it shows one.
 fn settled(reply: &Value) -> Option<&Value> {
@@ -824,8 +836,14 @@ pub(super) fn confirm(id: &str, ctx: &Ctx) -> Result<(), Failure> {
     payout["state"] = json!("unverified");
     payout["ref"] = reply["ref"].clone();
     run.record_payout(payout, reply["ref"].as_str())?;
-    let after =
-        match run.call(Verb::Collect, &adapter::handle_request(&run.handle)) {
+    let mut paid = reply
+        .get("payout")
+        .filter(|p| !text(p, "to").is_empty())
+        .cloned();
+    // The market can take a few seconds to show a payout it has accepted; only reads repeat.
+    for wait in READ_BACK {
+        std::thread::sleep(wait);
+        let after = match run.call(Verb::Collect, &adapter::handle_request(&run.handle)) {
             Ok(after) => after,
             Err(r) => return Err(said(
                 "the market accepted the confirm, but reading the payout back failed; re-run podio task confirm to verify it",
@@ -833,9 +851,14 @@ pub(super) fn confirm(id: &str, ctx: &Ctx) -> Result<(), Failure> {
                 json!({"id": id, "paid": true, "sent": true, "ref": reply["ref"]}),
             )),
         };
-    let paid = settled(&after)
-        .or_else(|| reply.get("payout").filter(|p| !text(p, "to").is_empty()))
-        .cloned();
+        if let Some(p) = settled(&after) {
+            paid = Some(p.clone());
+            break;
+        }
+        if paid.is_some() {
+            break;
+        }
+    }
     match paid {
         Some(paid) => run.verify(&paid, &p, mode, &key, true, None),
         None => Err(format!(
