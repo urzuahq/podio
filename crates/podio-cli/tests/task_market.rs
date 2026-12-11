@@ -143,6 +143,10 @@ fn main() {
             a_reviewer_who_entered_the_work_is_never_accepted,
         ),
         (
+            "a_run_with_a_live_entry_is_not_cancelled",
+            a_run_with_a_live_entry_is_not_cancelled,
+        ),
+        (
             "a_moved_head_blocks_the_merge_card_and_the_payout",
             a_moved_head_blocks_the_merge_card_and_the_payout,
         ),
@@ -3250,6 +3254,21 @@ fn a_reviewer_who_entered_the_work_is_never_accepted() {
     assert!(
         market_calls(&e, &["payout", "confirm"]).is_empty(),
         "nothing is paid"
+    );
+}
+
+fn a_run_with_a_live_entry_is_not_cancelled() {
+    let e = Env::new("workflow-cancel");
+    use_project(&e);
+    let d = line(&dispatch_wf(&e, "W-C", &json!({})));
+    let run = d["handle"].as_str().unwrap().to_string();
+    let work = run_of(&e, &run)["work"].as_str().unwrap().to_string();
+    worker_submits(&e.market(), &work, "example/app", 7, WORKER);
+    let r = e.refusal(&["task", "cancel", "W-C"]);
+    assert!(r["error"].as_str().unwrap().contains("live entries"), "{r}");
+    assert!(
+        market_calls(&e, &["workflow", "cancel"]).is_empty(),
+        "the run keeps going"
     );
 }
 

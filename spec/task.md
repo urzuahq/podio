@@ -195,7 +195,7 @@ A strategy with `strategies.<name>.project` posts each task as one run of a Task
 1. On a collected row whose review is delivered, confirm checks the class's policy and floor against the reviewer's record read now (`reviewer_below_floor`), then accepts the review (`task accept <review task> --submission --worker`, the `accept_review` verb). That pays the reviewer from the budget and makes the payout proposal; it pays the worker nothing. The row records `review_accept`. `collect` then records the review, and `podio settle` verifies it as usual.
 2. On the verified row, confirm runs checks 1 to 7 and then confirms the proposal (`workflow payout confirm <proposal>`) only when it is exactly the accept podio checked: one winner, the reviewed submission and its worker, the whole reward, on the work task. Otherwise it refuses with `payout_mismatch`, sends nothing and releases the payout it claimed.
 
-`cancel` is `workflow cancel <run>`, then `task cancel` on the work task while it is open.
+`cancel` is `workflow cancel <run>`, then `task cancel` on the work task while it is open. While the open work task holds a live entry the market won't refund it, so cancel refuses and sends nothing; the entry is settled or rejected first.
 
 ### The Merge card
 

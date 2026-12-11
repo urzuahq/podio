@@ -495,11 +495,22 @@ pub(super) fn accept_review(tm: &TaskMarket, run: &str, request: &Value, limit: 
 pub(super) fn cancel(tm: &TaskMarket, run: &str, request: &Value, limit: Duration) -> Reply {
     let key = request["idempotency_key"].as_str();
     let r = read_run(tm, run, limit)?;
+    let mut open_work = false;
+    if let Some(work) = &r.work {
+        let (task, subs) = task_and_entries(tm, work, limit)?;
+        let live = subs.iter().filter(|s| s["rejectedAt"].is_null()).count();
+        if live > 0 && task["status"] == "open" {
+            return Err(Refusal::new(format!(
+                "work task {work} has {live} live entries, and the market refunds it only once \
+                 they are settled or rejected; nothing was sent"
+            )));
+        }
+        open_work = task["status"] == "open";
+    }
     let stopped = cli(tm, &["workflow", "cancel", run], key, limit)?;
     let mut refund = Value::Null;
     if let Some(work) = &r.work {
-        let task = cli(tm, &["task", "get", work], None, limit)?;
-        if task["status"] == "open" {
+        if open_work {
             refund = cli(
                 tm,
                 &["task", "cancel", work],
