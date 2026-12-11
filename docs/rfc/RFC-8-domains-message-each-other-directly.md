@@ -12,7 +12,7 @@ Deciders: beauwilliams
 Today a domain can send another domain only an `ask`. A hold, a merge order or a release request has to go through central, and central passes it on by hand. This record moves holds and merge order onto the `pr` record, and lets domains send each other a fixed set of kinds directly where central turns that on:
 
 1. **Holds and order are records.** `pr.hold` and `pr.after` say what a PR waits for. Only the domain that handed the PR, or central, sets them; the PR domain clears them. The merge path and the Merge card check them. Release asks stay messages.
-2. **One switch, off by default.** Central turns direct messaging on per scope. The first version allows it only to and from the domain `pr_owners` names.
+2. **One switch, off by default.** Central turns direct messaging on per scope. Sends to the domain `pr_owners` names are allowed once it is on; any other pair is opened by naming it in `messages.direct.allow`.
 3. **Replies are bound.** A reply needs `--reply-to <id>`, and only to a message addressed to the replier. `ack --reply-to` closes an owed request.
 4. **The store enforces it.** Every guard lives in the owner rule (`owner.rs`) and in the authoritative path behind the relay, not only in `podio send`. The store derives chain and depth, counts caps, and refuses sends on held chains and from muted senders.
 5. **Caps and loops.** Caps cover every domain-to-domain send, asks included. Wakes are capped per receiver. Rounds count only when both sides were woken. Central can switch it off or mute one domain, and mute stops asks too.
@@ -68,21 +68,17 @@ Two central-owned meta keys:
 |---|---|---|---|
 | `messages.direct` | `off`, `shadow`, `on` | `off` | `off` is exactly today's rule: domains send to central, and `ask` to any thread. `shadow` keeps today's rule and logs what the direct rule would do (§12). `on` allows direct sends in this scope. |
 | `messages.direct.to_pr_owners` | boolean | `true` | When `messages.direct` is `on`, every domain may send the direct kinds to a domain named in `pr_owners` or a `domains.<name>.prs` value, and that domain may answer only with `--reply-to` (§4). |
+| `messages.direct.allow` | list of `<from>=<to>[,<to>…]` | empty | When `messages.direct` is `on`, further pairs that may send the direct kinds, `*` on either side. The addressee answers only with `--reply-to` (§4). |
 
 Central turns it on per scope with `podio config set messages.direct on`. A scope that sets nothing behaves as today.
 
-The first version has no other pairs. Every domain-to-domain send outside the PR-owner case keeps today's rule: `ask` only.
+Any other pair is opened by naming it in `messages.direct.allow`. A pair not named keeps today's rule: `ask` only. Every pair, the PR-owner case included, goes through the same guards (§6) and caps (§9).
 
-**Recommendation: the PR-owner case only, off by default.** It is the one case where this repo's evidence (the Motivation) shows central as the bottleneck, and `pr_owners` already declares it. With holds and order on `pr` (§1), what is left for direct messages is release asks and their answers.
-
-**Council split: a general allowlist.**
-
-- *Keep it.* `messages.direct.allow` (`<from>=<to>[,<to>…]`, `*` on either side) lets a scope name further pairs in one config line.
-- *Cut it* until a second pair shows the evidence the PR-owner case does. The PR-owner rule is all the motivating case needs, and every extra pair adds load to the guards in §9.
+**Decided: a general allowlist.** The council split on keeping `messages.direct.allow` or cutting it to the PR-owner case for a first version; the person decided to keep it, so any domain pair can be opened by config. The PR-owner case stays on by default, because it is the one this repo's evidence (the Motivation) shows central relaying by hand. Every other pair stays closed until central names it.
 
 ### 3. Kinds: direct, and central's alone
 
-| Kind | To the PR-owner domain, when on | Notes |
+| Kind | To the PR-owner domain or an allowed pair, when on | Notes |
 |---|---|---|
 | `ask` | yes | Owed, as today (`needs_reply`). |
 | `request` | yes | Owed by default; `--no-reply` sends it as a notice. |
@@ -236,7 +232,7 @@ A three-member council reviewed the first draft, one member per lens: **security
 - The shadow phase stays and also measures routes around refusals and central's relays (2/3).
 - Actions the PR domain takes on a message record its id.
 
-Two points split the council and are recorded, not decided: a general allowlist (§2) and copying stale direct asks to central (§8).
+Two points split the council. The person decided the first: a general allowlist (§2). The second, copying stale direct asks to central (§8), is still open.
 
 ## Alternatives
 
@@ -284,3 +280,4 @@ Two points split the council and are recorded, not decided: a general allowlist 
 > |---|---|---|
 > | 2026-12-11 | Initial draft. | **structural** |
 > | 2026-12-11 | Council review: holds and order on `pr`, off by default, `--reply-to`, guards in the store, receiver wake caps, digest only, two splits recorded. | **structural** |
+> | 2026-12-11 | The person decided the allowlist split: a general `messages.direct.allow`, any pair openable by config. | **structural** |
