@@ -2,6 +2,7 @@
 //! records and the event log, shared with the running engine.
 
 mod actor;
+pub mod direct;
 mod json;
 mod owner;
 pub mod schema;

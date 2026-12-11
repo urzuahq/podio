@@ -284,6 +284,20 @@ pub(super) fn run_pull(a: &PullArgs, ctx: &Ctx) -> Res<ExitCode> {
             local: false,
         },
     )?;
+    let events: Vec<podio_state::Event> = {
+        let store = super::read(ctx)?;
+        [
+            "message.refused",
+            "message.escalated",
+            "message.would_refuse",
+        ]
+        .iter()
+        .map(|k| store.events(Some(k), 0))
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .flatten()
+        .collect()
+    };
     let (r, new, status) = super::write(ctx, |st, _| {
         let mut lim = limits(st);
         if let Some(h) = a.stale_hours {
@@ -292,7 +306,7 @@ pub(super) fn run_pull(a: &PullArgs, ctx: &Ctx) -> Res<ExitCode> {
         if let Some(h) = a.stall_hours {
             lim.stall = h;
         }
-        let r = derived::pull_report(st, lim, super::clock::now_secs())?;
+        let r = derived::pull_report(st, lim, super::clock::now_secs(), &events)?;
         let mut stalled: Vec<String> = strings(&r["stalled"])
             .iter()
             .map(|x| x.split_once(':').map_or(x.as_str(), |(n, _)| n).to_string())
@@ -368,6 +382,7 @@ pub(super) fn run_pull(a: &PullArgs, ctx: &Ctx) -> Res<ExitCode> {
         "open PRs with no Merge card, by owning domain (tell it; unowned ones are yours to assign):".into(),
         "uncovered",
     );
+    println!("direct: {}", dumps(&r["direct"]));
     for p in strings(built.get("problems").unwrap_or(&Value::Null)) {
         println!("problem: {p}");
     }

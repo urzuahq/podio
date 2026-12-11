@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use podio_state::{Collection, State};
+use podio_state::{direct, Collection, Event, State};
 use serde_json::{json, Map, Value};
 
 use super::clock;
@@ -343,7 +343,7 @@ pub(crate) fn pull_status(st: &State) -> Value {
 
 /// What a scheduled pull shows: unread inbox lines, owed and undelivered, and anything stale.
 /// Marks the inbox read and records the pull.
-pub(crate) fn pull_report(st: &mut State, lim: Limits, now_s: i64) -> Res<Value> {
+pub(crate) fn pull_report(st: &mut State, lim: Limits, now_s: i64, events: &[Event]) -> Res<Value> {
     let cutoff = now_s - (lim.stale * 3600.0) as i64;
     let old = |s: Option<&str>| s.and_then(clock::parse).is_some_and(|t| t < cutoff);
     let unread: Vec<Value> = {
@@ -403,14 +403,40 @@ pub(crate) fn pull_report(st: &mut State, lim: Limits, now_s: i64) -> Res<Value>
         })
         .collect();
     let owed = crate::messages::ledger::owed(st).map_err(|e| super::common::invalid(&e))?;
-    stale.extend(owed.iter().filter(|m| old(text(m, "sent"))).map(|m| {
-        format!(
-            "message {} to {} unanswered since {}",
-            py(m.get("id")),
-            py(m.get("to")),
-            first16(text(m, "sent").unwrap_or(""))
-        )
-    }));
+    let directly = direct::mode(&st.meta) != direct::Mode::Off;
+    let direct_cutoff = now_s - direct::stale_after(&st.meta);
+    let stale_direct = |m: &Value| {
+        directly
+            && direct::is_direct(st, m)
+            && text(m, "sent")
+                .and_then(clock::parse)
+                .is_some_and(|t| t < direct_cutoff)
+    };
+    let to_copy: Vec<Value> = owed
+        .iter()
+        .filter(|m| {
+            direct::stale_to_inbox(&st.meta) && stale_direct(m) && !is_set(m.get("escalated_at"))
+        })
+        .map(|m| (*m).clone())
+        .collect();
+    stale.extend(
+        owed.iter()
+            .filter(|m| {
+                if direct::is_direct(st, m) && directly {
+                    stale_direct(m)
+                } else {
+                    old(text(m, "sent"))
+                }
+            })
+            .map(|m| {
+                format!(
+                    "message {} to {} unanswered since {}",
+                    py(m.get("id")),
+                    py(m.get("to")),
+                    first16(text(m, "sent").unwrap_or(""))
+                )
+            }),
+    );
     let owed_n = owed.len();
     let undelivered: Vec<String> = crate::messages::ledger::undelivered(st)
         .map_err(|e| super::common::invalid(&e))?
@@ -424,7 +450,30 @@ pub(crate) fn pull_report(st: &mut State, lim: Limits, now_s: i64) -> Res<Value>
             )
         })
         .collect();
+    for m in &to_copy {
+        let line = format!(
+            "message {} from {} to {} unanswered since {}: {}",
+            py(m.get("id")),
+            py(m.get("from")),
+            py(m.get("to")),
+            first16(text(m, "sent").unwrap_or("")),
+            py(m.get("summary"))
+        );
+        let item = json!({"id": st.next_id(), "from": "kit/messages", "kind": "fyi", "ref": Value::Null,
+                          "at": now(), "woke": false, "summary": line.chars().take(160).collect::<String>(), "text": line});
+        st.list_mut(Collection::Inbox).push(item);
+        let at = now();
+        if let Some(o) = st
+            .list_mut(Collection::Messages)
+            .iter_mut()
+            .find(|x| x.get("id") == m.get("id"))
+            .and_then(Value::as_object_mut)
+        {
+            o.insert("escalated_at".into(), json!(at));
+        }
+    }
     let previous = meta(st, "last_pull").cloned();
+    let digest = direct_digest(st, previous.as_ref().and_then(Value::as_str), events);
     st.meta.insert("last_pull".into(), json!(now()));
     st.meta.shift_remove("pull_needed_since");
     Ok(json!({
@@ -436,7 +485,91 @@ pub(crate) fn pull_report(st: &mut State, lim: Limits, now_s: i64) -> Res<Value>
         "stale_hours": hours_value(lim.stale),
         "stalled": stalled_threads(st, lim, now_s)?,
         "uncovered": uncovered_lines(st),
+        "direct": digest,
     }))
+}
+
+/// Central's view of direct messages since the last pull: counts per pair, and refusals,
+/// escalations, mutes and would-refuse counts, which always appear.
+fn direct_digest(st: &State, since: Option<&str>, events: &[Event]) -> Value {
+    let after = since.and_then(clock::parse).unwrap_or(i64::MIN);
+    let recent = |ts: Option<&str>| ts.and_then(clock::parse).is_some_and(|t| t > after);
+    let fresh: Vec<&Event> = events.iter().filter(|e| recent(Some(&e.ts))).collect();
+    let mut pairs: BTreeMap<(String, String), [u64; 4]> = BTreeMap::new();
+    for m in st.list(Collection::Messages) {
+        if !direct::is_direct(st, m) || !recent(text(m, "sent")) {
+            continue;
+        }
+        let from = text(m, "from")
+            .and_then(direct::domain_of)
+            .unwrap_or("")
+            .to_string();
+        let c = pairs
+            .entry((from, text(m, "to").unwrap_or("").to_string()))
+            .or_default();
+        c[0] += 1;
+        if is_set(m.get("replied_at")) {
+            c[1] += 1;
+        } else if is_set(m.get("needs_reply")) {
+            c[2] += 1;
+        }
+    }
+    let mut refused = Vec::new();
+    let mut escalated = Vec::new();
+    let mut would: BTreeMap<String, u64> = BTreeMap::new();
+    for e in &fresh {
+        let p = &e.payload;
+        match e.kind.as_str() {
+            "message.refused" => {
+                let from = text(p, "from")
+                    .and_then(direct::domain_of)
+                    .unwrap_or("")
+                    .to_string();
+                if let Some(c) =
+                    pairs.get_mut(&(from.clone(), text(p, "to").unwrap_or("").to_string()))
+                {
+                    c[3] += 1;
+                } else {
+                    pairs.insert(
+                        (from, text(p, "to").unwrap_or("").to_string()),
+                        [0, 0, 0, 1],
+                    );
+                }
+                refused.push(p.clone());
+            }
+            "message.escalated" => escalated.push(p.get("line").cloned().unwrap_or(Value::Null)),
+            "message.would_refuse" => {
+                *would
+                    .entry(text(p, "refused").unwrap_or("").to_string())
+                    .or_default() += 1;
+            }
+            _ => {}
+        }
+    }
+    let now_s = clock::now_secs();
+    let muted: Vec<Value> = st
+        .meta
+        .get(direct::MUTED)
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter(|(d, _)| direct::muted(&st.meta, d, now_s))
+        .map(|(d, until)| json!({"domain": d, "until": until}))
+        .collect();
+    let pairs: Vec<Value> = pairs
+        .into_iter()
+        .map(|((from, to), [sent, replied, owed, refused])| {
+            json!({"from": from, "to": to, "sent": sent, "replied": replied, "owed": owed, "refused": refused})
+        })
+        .collect();
+    json!({"mode": match direct::mode(&st.meta) {
+               direct::Mode::Off => "off",
+               direct::Mode::Shadow => "shadow",
+               direct::Mode::On => "on",
+               direct::Mode::Stop => "stop",
+           },
+           "pairs": pairs, "refused": refused, "escalated": escalated,
+           "muted": muted, "would_refuse": would})
 }
 
 /// Hours as Python prints a float flag: `24` given as a whole number prints as `24.0`.

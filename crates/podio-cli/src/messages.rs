@@ -28,15 +28,15 @@ pub(crate) enum Cmd {
     Waiting(waiting::Args),
     /// Central's inbox: unread first, one line each; marks them read unless --peek.
     Inbox(inbox::Args),
-    /// Messages still waiting for a reply.
-    Owed,
+    /// Messages still waiting for a reply; `--by` who owes, `--to` who is owed.
+    Owed(ledger::Filter),
     /// Messages logged but not delivered.
-    Undelivered,
+    Undelivered(ledger::Filter),
     /// Spend ledger: add | report | measure.
     Spend(spend::Args),
     /// Message a roster thread with the standard header, and log it.
     Send(send::Args),
-    /// Message expiry: list.
+    /// Messages: list, and central's release, mute and unmute of direct messages.
     Messages(expiry::Args),
     /// Mark a sent message as answered.
     Replied(send::Id),
@@ -65,10 +65,10 @@ fn dispatch(cmd: Cmd, ctx: &Ctx) -> Result<ExitCode> {
     match cmd {
         Cmd::Waiting(a) => waiting::run(ctx, a)?,
         Cmd::Inbox(a) => inbox::run(ctx, &who, a)?,
-        Cmd::Owed => ledger::run_owed(ctx)?,
-        Cmd::Undelivered => ledger::run_undelivered(ctx)?,
+        Cmd::Owed(f) => ledger::run_owed(ctx, &who, &f)?,
+        Cmd::Undelivered(f) => ledger::run_undelivered(ctx, &who, &f)?,
         Cmd::Spend(a) => spend::run(ctx, &who, a)?,
-        Cmd::Messages(a) => expiry::run(ctx, a)?,
+        Cmd::Messages(a) => expiry::run(ctx, &who, a)?,
         Cmd::Send(a) => return send::run(ctx, &who, a),
         Cmd::Replied(a) => send::replied(ctx, &who, a)?,
         Cmd::Delivered(a) => send::delivered(ctx, &who, a)?,

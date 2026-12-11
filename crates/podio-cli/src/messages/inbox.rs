@@ -88,14 +88,66 @@ pub(super) fn last(items: &[Value], limit: i64) -> &[Value] {
     &items[start as usize..]
 }
 
+/// A domain's inbox: the direct messages to it that did not wake it.
+fn domain_inbox(ctx: &Ctx, who: &Actor, dom: &str, peek: bool) -> Result<()> {
+    let waiting = |m: &Value| {
+        m.get("to").and_then(Value::as_str) == Some(dom)
+            && m.get("route").and_then(Value::as_str) == Some("inbox")
+            && !truthy(m.get("read_at"))
+    };
+    let line = |m: &Value| {
+        format!(
+            "* #{} {} {} {}: {}",
+            display(m.get("id")),
+            display(m.get("kind")),
+            display(m.get("from")),
+            if truthy(m.get("ref")) {
+                display(m.get("ref"))
+            } else {
+                "-".into()
+            },
+            display(m.get("summary"))
+        )
+    };
+    let shown: Vec<String> = if peek {
+        let st = read_only(ctx)?.read().map_err(|e| e.to_string())?;
+        st.list(Collection::Messages)
+            .iter()
+            .filter(|m| waiting(m))
+            .map(line)
+            .collect()
+    } else {
+        tx(ctx, who, |st| {
+            let at = podio_state::now();
+            let mut shown = Vec::new();
+            for m in st.list_mut(Collection::Messages) {
+                if waiting(m) {
+                    shown.push(line(m));
+                    if let Some(o) = m.as_object_mut() {
+                        o.insert("read_at".into(), at.clone().into());
+                    }
+                }
+            }
+            Ok(shown)
+        })?
+    };
+    for l in &shown {
+        println!("{l}");
+    }
+    if shown.is_empty() {
+        println!("inbox: nothing unread");
+    }
+    Ok(())
+}
+
 pub(super) fn run(ctx: &Ctx, who: &Actor, a: Args) -> Result<()> {
     if a.status {
         let st = read_only(ctx)?.read().map_err(|e| e.to_string())?;
         out(&status(&st, who)?);
         return Ok(());
     }
-    if matches!(who, Actor::Domain(_)) {
-        return Err("the inbox is central's; a domain can check `podio inbox --status`".into());
+    if let Actor::Domain(dom) = who {
+        return domain_inbox(ctx, who, dom, a.peek);
     }
     if let Some(id) = &a.id {
         let st = read_only(ctx)?.read().map_err(|e| e.to_string())?;

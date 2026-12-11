@@ -16,6 +16,16 @@ Every number the engine uses is a key with a default. A key is read from **repo 
 | `page.stepup_ttl` | `duration` | `always` | `scope` | how long one passkey step-up covers the session's later approvals, accepts and merges; always asks each time, the server caps it at 24h and the session's end |
 | `page.github_every` | `duration` | `60s` | `scope` | how often the page server re-reads GitHub for its cards |
 | `messages.expire_after` | `duration` | `24h` | `scope` | when an unanswered message expires |
+| `messages.direct.mode` | `enum` | `off` | `scope` | direct messages between domains: off is central-only but asks, shadow logs what on would do, stop refuses every domain-to-domain send |
+| `messages.direct.to_pr_owners` | `bool` | `true` | `scope` | when on, every domain may send the direct kinds to a PR-owner domain |
+| `messages.direct.allow` | `map` | `unset` | `scope` | further pairs that may send the direct kinds when on, as <from>=<to>[,<to>...], * for any domain |
+| `messages.direct.stale` | `enum` | `pull` | `scope` | pull lists a stale owed direct message; inbox also copies it once to central's inbox |
+| `messages.direct.stale_after` | `duration` | `4h` | `scope` | how long a direct message may stay owed before it is stale; shorter than messages.expire_after |
+| `messages.direct.per_pair_day` | `integer` | `20` | `scope` | direct sends from one domain to another in 24 hours |
+| `messages.direct.per_sender_day` | `integer` | `100` | `scope` | direct sends from one domain to all domains in 24 hours |
+| `messages.direct.wake_per_receiver_day` | `integer` | `15` | `scope` | direct sends that wake one domain in 24 hours |
+| `messages.direct.max_depth` | `integer` | `8` | `scope` | the deepest reply on a direct chain |
+| `messages.direct.max_rounds` | `integer` | `unset` | `scope` | woken rounds on a chain without central before it is held; unset is 3, or 6 with a PR-owner domain |
 | `audit.level` | `enum` | `by-class` | `repo` | the audit level |
 | `audit.classes` | `map` | `{"routine":"trust","standard":"sample","guarded":"full"}` | `repo` | the level for each PR class under by-class |
 | `audit.sample` | `integer` | `10` | `repo` | 1 in N task receipts audited under sample |
@@ -89,7 +99,7 @@ Every number the engine uses is a key with a default. A key is read from **repo 
 
 ## Types
 
-- `duration`: whole seconds, or a number with `s`, `m`, `h` or `d` (`90`, `15m`, `24h`), no leading zero. At least 1. `messages.expire_after` also takes `never`.
+- `duration`: whole seconds, or a number with `s`, `m`, `h` or `d` (`90`, `15m`, `24h`), no leading zero. At least 1. `messages.expire_after` also takes `never`. `messages.direct.mode` is also set by its short name, `podio config set messages.direct on`; `messages.direct.stale_after` must be shorter than `messages.expire_after`, and setting either so it isn't is refused.
 - `integer`: a whole number within the key's range.
 - `bool`: `true` or `false`.
 - `enum`: one of the key's words. `report.freshness` takes `always`, `on-pull` or `max-age:<minutes>`.

@@ -1,4 +1,4 @@
-use podio_state::{Collection, State};
+use podio_state::{direct, Actor, Collection, State};
 use serde_json::{Map, Value};
 
 use super::out::{num, out, round, truthy};
@@ -32,17 +32,45 @@ pub(crate) fn owed(st: &State) -> Result<Vec<&Value>> {
     expiry::live(st, owed_all(st), "sent")
 }
 
-pub(super) fn run_undelivered(ctx: &Ctx) -> Result<()> {
+#[derive(clap::Args)]
+pub(crate) struct Filter {
+    /// Only what this thread owes: messages addressed to it.
+    #[arg(long)]
+    by: Option<String>,
+    /// Only what is owed to this thread: messages it sent.
+    #[arg(long)]
+    to: Option<String>,
+}
+
+/// Whether `m` passes the filter; a domain with none sees what it owes and is owed.
+fn kept(m: &Value, f: &Filter, who: &Actor) -> bool {
+    let to = m.get("to").and_then(Value::as_str);
+    let from = m.get("from").and_then(Value::as_str);
+    let sent_by = |n: &str| from.is_some_and(|f| f == n || direct::domain_of(f) == Some(n));
+    match (&f.by, &f.to, who) {
+        (None, None, Actor::Domain(d)) => to == Some(d.as_str()) || sent_by(d),
+        (by, sent, _) => {
+            by.as_deref().is_none_or(|b| to == Some(b)) && sent.as_deref().is_none_or(sent_by)
+        }
+    }
+}
+
+pub(super) fn run_undelivered(ctx: &Ctx, who: &Actor, f: &Filter) -> Result<()> {
     let st = read_only(ctx)?.read().map_err(|e| e.to_string())?;
     let rows: Vec<Value> = undelivered(&st)?
         .into_iter()
+        .filter(|m| kept(m, f, who))
         .map(|m| {
             let mut row = Map::new();
             for k in [
-                "id", "to", "kind", "ref", "sent", "summary", "route", "error",
+                "id", "to", "from", "kind", "ref", "sent", "summary", "route", "error",
             ] {
                 row.insert(k.into(), m.get(k).cloned().unwrap_or(Value::Null));
             }
+            row.insert(
+                "owed_by".into(),
+                m.get("to").cloned().unwrap_or(Value::Null),
+            );
             Value::Object(row)
         })
         .collect();
@@ -50,11 +78,11 @@ pub(super) fn run_undelivered(ctx: &Ctx) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn run_owed(ctx: &Ctx) -> Result<()> {
+pub(super) fn run_owed(ctx: &Ctx, who: &Actor, f: &Filter) -> Result<()> {
     let st = read_only(ctx)?.read().map_err(|e| e.to_string())?;
     let now = time::now();
     let mut rows = Vec::new();
-    for m in owed(&st)? {
+    for m in owed(&st)?.into_iter().filter(|m| kept(m, f, who)) {
         let sent = m
             .get("sent")
             .and_then(Value::as_str)
@@ -62,9 +90,13 @@ pub(super) fn run_owed(ctx: &Ctx) -> Result<()> {
             .ok_or_else(|| "a message has no readable sent time".to_string())?;
         let mut row = m.clone();
         let hours = round((now - sent) / 3600.0, 1);
-        row.as_object_mut()
-            .ok_or("a message is not an object")?
-            .insert("waiting_hours".into(), num(hours));
+        let o = row.as_object_mut().ok_or("a message is not an object")?;
+        o.entry("from").or_insert(Value::Null);
+        o.insert(
+            "owed_by".into(),
+            m.get("to").cloned().unwrap_or(Value::Null),
+        );
+        o.insert("waiting_hours".into(), num(hours));
         rows.push(row);
     }
     out(&Value::Array(rows));
