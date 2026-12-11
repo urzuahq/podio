@@ -72,12 +72,12 @@ button.copy-all, button.show-all { font-size: 13px; padding: 2px 10px; }
 details.by-hand { margin: 8px 0; }
 details.by-hand > summary { cursor: pointer; color: var(--muted); font-size: 13px; }
 .offscreen { position: fixed; opacity: 0; }
-pre.diff { font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; background: var(--surface-2); border-radius: 8px; padding: 8px; margin: 6px 0; overflow-x: auto; white-space: pre; }
+pre.diff { font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; background: var(--surface-2); border-radius: 8px; padding: 8px; margin: 4px 0; overflow-x: auto; max-height: 32em; white-space: pre; }
 pre.diff.long:not(.all) { max-height: 28em; overflow-y: hidden; }
 pre.diff span { display: block; }
 pre.diff .add { background: var(--good-soft); color: var(--good); }
 pre.diff .del { background: var(--bad-soft); color: var(--bad); }
-pre.diff .hunk { color: var(--accent); }
+pre.diff .hunk { color: var(--muted); }
 pre.diff .file { color: var(--muted); font-weight: 600; }
 .result { min-height: 1em; margin: 6px 0 0; font-size: 13px; }
 .result.ok { color: var(--good); }
