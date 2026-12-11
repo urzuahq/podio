@@ -804,7 +804,13 @@ pub(super) fn merge_batch(app: &App, login: &str, body: &Value, su: &StepUp) -> 
         let t = read(app).ok().and_then(|st| {
             find(&st, Collection::Todos, id).map(|i| st.list(Collection::Todos)[i].clone())
         });
-        let approve = wants_approval(t.as_ref(), cached_check(id).as_ref());
+        let m = t.as_ref().map_or(&Value::Null, |t| &t["merge"]);
+        // A failed merge drops the kept check; read a fresh one so a green card still merges.
+        let check = cached_check(id).or_else(|| {
+            let url = text(m, "url").filter(|_| is_set(m.get("when_green")))?;
+            Some(check_of(m, &gh::requirements(url, head), &app.scope))
+        });
+        let approve = wants_approval(t.as_ref(), check.as_ref());
         let (status, out) = if approve {
             approve_merge_now(app, id, login, Some(head), &auth)
         } else {
