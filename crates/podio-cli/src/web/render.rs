@@ -1176,7 +1176,8 @@ mod tests {
     fn a_ready_merge_card_counts_as_one_click_and_sorts_first() {
         let ready = json!({"kind": "merge", "actions": ["merge", "done"],
             "merge": {"head": "abc"}, "merge_check": {"ok": true}});
-        let waiting = json!({"kind": "merge", "actions": ["merge", "done"], "merge": {"head": "abc"}});
+        let waiting =
+            json!({"kind": "merge", "actions": ["merge", "done"], "merge": {"head": "abc"}});
         assert_eq!(minutes(&ready), 0);
         assert!(!one_click(&waiting));
         let refs = [&ready, &waiting];
