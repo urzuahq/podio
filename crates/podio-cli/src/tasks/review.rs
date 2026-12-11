@@ -492,6 +492,16 @@ pub(crate) fn panel_shape(v: &Value) -> Result<(), String> {
     {
         return Err("panel.agreement.members names the members who agreed".into());
     }
+    let winners_ok = a["winners"].as_array().is_some_and(|w| {
+        w.iter().all(|x| {
+            x["submission"].as_str().is_some_and(|s| !s.is_empty()) && x["share"].as_u64().is_some()
+        })
+    });
+    if !winners_ok {
+        return Err(
+            "panel.agreement.winners lists each winner's submission and share, or is empty".into(),
+        );
+    }
     review_shape(
         &json!({"reviewer": "panel", "verdict": a["verdict"], "submission": a["submission"]}),
     )
@@ -760,6 +770,50 @@ fn member_of<'a>(panel: &'a Value, who: &str) -> Option<&'a Value> {
         .find(|x| text(x, "reviewer").eq_ignore_ascii_case(who))
 }
 
+/// The panel's agreement read now is the one recorded: the same members, verdict, submission
+/// and winners.
+fn still_agrees(recorded: &Value, now: &Value) -> Result<(), (String, Option<&'static str>)> {
+    let members = |v: &Value| {
+        let mut m: Vec<String> = v
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_ascii_lowercase)
+            .collect();
+        m.sort();
+        m
+    };
+    let winners = |v: &Value| {
+        let mut w: Vec<(String, String, u64)> = v
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|x| {
+                (
+                    text(x, "submission").to_string(),
+                    text(x, "worker").to_ascii_lowercase(),
+                    x["share"].as_u64().unwrap_or(0),
+                )
+            })
+            .collect();
+        w.sort();
+        w
+    };
+    let same = now.is_object()
+        && members(&recorded["panel"]) == members(&now["members"])
+        && recorded["verdict"] == now["verdict"]
+        && recorded["submission"] == now["submission"]
+        && winners(&recorded["winners"]) == winners(&now["winners"]);
+    if same {
+        return Ok(());
+    }
+    Err((
+        format!("the panel's agreement read now ({now}) isn't the one recorded; collect it again"),
+        None,
+    ))
+}
+
 fn panel_floor_check(
     row: &Value,
     members: &[&str],
@@ -796,6 +850,7 @@ fn panel_floor_check(
                 Some(REVIEWER_BELOW_FLOOR),
             )
         })?;
+        still_agrees(&row["review"], &fresh["agreement"])?;
         let mut seen = Vec::new();
         let mut first = None;
         for m in members {

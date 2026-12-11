@@ -389,6 +389,31 @@ fn proposal_agrees(fresh: &Value) -> Result<(), Refusal> {
     Ok(())
 }
 
+fn payout_read(strategy: &Strategy, row: &Value) -> Value {
+    let handle = text(row, "handle");
+    if by_panel(strategy, row) {
+        json!({"handle": handle, "payout_only": true})
+    } else {
+        adapter::collect_request(handle, row)
+    }
+}
+
+/// A panel's pending payout proposal, which confirm needs before it claims the payout.
+fn proposal_pending(fresh: &Value) -> Result<(), Refusal> {
+    let p = &fresh["payout"];
+    if text(p, "state") == "proposed" && text(p, "status") == "pending" {
+        return Ok(());
+    }
+    Err(Refusal::new(
+        NOT_READY,
+        format!(
+            "the market lists no pending payout proposal for the panel's agreement yet ({}); \
+             nothing was sent",
+            p["status"].as_str().unwrap_or("none")
+        ),
+    ))
+}
+
 fn setting(meta: &Map<String, Value>, strategy: &str, field: &str) -> Result<Value, String> {
     let r = crate::settings::resolve(&format!("strategies.{strategy}.{field}"), None, meta)?;
     if r.invalid {
@@ -577,6 +602,9 @@ struct Run<'a> {
     attempt: u64,
     /// The `collect` request that re-reads the task.
     collect: Value,
+    /// The `collect` request that reads back a payout podio sent: a panel's skips its ballots
+    /// and records, which the payout no longer depends on.
+    payout_read: Value,
 }
 
 impl Run<'_> {
@@ -652,6 +680,11 @@ impl Run<'_> {
                 json!({"id": self.id, "handle": self.handle, "sent": false}),
             )
         })
+    }
+
+    /// Reads back the payout the market recorded for the task.
+    fn read_payout(&self) -> Result<Value, adapter::Refusal> {
+        self.call(Verb::Collect, &self.payout_read)
     }
 
     fn record_payout(&self, payout: Value, payout_ref: Option<&str>) -> Result<Value, Failure> {
@@ -840,7 +873,7 @@ pub(super) fn confirm(id: &str, ctx: &Ctx) -> Result<(), Failure> {
     }
     let st: State = ctx.open_read_only()?.read().map_err(|e| e.to_string())?;
     let name = strategy.name.clone();
-    let run = Run {
+    let mut run = Run {
         ctx,
         id,
         by: crate::records::actor(ctx)?.to_string(),
@@ -849,8 +882,14 @@ pub(super) fn confirm(id: &str, ctx: &Ctx) -> Result<(), Failure> {
         domain: text(&row, "domain").to_string(),
         attempt: row["attempt"].as_u64().unwrap_or(1),
         collect: adapter::collect_request(text(&row, "handle"), &row),
+        payout_read: Value::Null,
     };
-    let mode = mode_of(&st.meta, &name)?;
+    run.payout_read = payout_read(&run.strategy, &row);
+    let mode = if row["project"].is_null() {
+        mode_of(&st.meta, &name)?
+    } else {
+        Mode::Confirm
+    };
     let had = row["payout"]["state"].as_str().unwrap_or_default();
     match had {
         "verified" => {
@@ -913,7 +952,13 @@ pub(super) fn confirm(id: &str, ctx: &Ctx) -> Result<(), Failure> {
     );
 
     if matches!(had, "sending" | "unverified") {
-        let fresh = run.reread()?;
+        let fresh = run.read_payout().map_err(|r| {
+            said(
+                "reading the payout back from the market failed; nothing was sent",
+                &r,
+                json!({"id": id, "handle": run.handle, "sent": false}),
+            )
+        })?;
         if let Some(paid) = settled(&fresh) {
             return run.verify(paid, &p, mode, &key, false, None);
         }
@@ -927,7 +972,9 @@ pub(super) fn confirm(id: &str, ctx: &Ctx) -> Result<(), Failure> {
     }
 
     let fresh = run.reread()?;
-    let auto = mode == Mode::Auto || fresh["payout_mode"] == "auto";
+    // A project run's workflow was posted with payout: confirm, whatever the setting says.
+    let posted = !row["project"].is_null();
+    let auto = !posted && (mode == Mode::Auto || fresh["payout_mode"] == "auto");
     let mode = if auto { Mode::Auto } else { Mode::Confirm };
     if let Some(paid) = settled(&fresh) {
         // Paid without podio's confirm (auto, the market's own review, or by hand): every
@@ -950,6 +997,11 @@ pub(super) fn confirm(id: &str, ctx: &Ctx) -> Result<(), Failure> {
     }
     if let Err(r) = backstop(&fresh, &p, &row, &run.strategy) {
         return Err(run.refused("confirm", &r));
+    }
+    if by_panel(&run.strategy, &row) {
+        if let Err(r) = proposal_pending(&fresh) {
+            return Err(run.refused("confirm", &r));
+        }
     }
 
     let mut payout = json!({
@@ -1016,9 +1068,9 @@ pub(super) fn confirm(id: &str, ctx: &Ctx) -> Result<(), Failure> {
         .filter(|p| !text(p, "to").is_empty())
         .cloned();
     // The market can take a few seconds to show a payout it has accepted; only reads repeat.
-    for wait in READ_BACK {
-        std::thread::sleep(wait);
-        let after = match run.call(Verb::Collect, &run.collect) {
+    for wait in READ_BACK.iter().filter(|_| paid.is_none()) {
+        std::thread::sleep(*wait);
+        let after = match run.read_payout() {
             Ok(after) => after,
             Err(r) => return Err(said(
                 "the market accepted the confirm, but reading the payout back failed; re-run podio task confirm to verify it",
@@ -1103,7 +1155,7 @@ fn accept_review(run: &Run<'_>, row: &Value, fresh: &Value) -> Result<(), Failur
 
 pub(super) fn cancel(id: &str, ctx: &Ctx) -> Result<(), Failure> {
     let (row, strategy, handle) = followed(id, ctx)?;
-    let run = Run {
+    let mut run = Run {
         ctx,
         id,
         by: crate::records::actor(ctx)?.to_string(),
@@ -1112,7 +1164,9 @@ pub(super) fn cancel(id: &str, ctx: &Ctx) -> Result<(), Failure> {
         domain: text(&row, "domain").to_string(),
         attempt: row["attempt"].as_u64().unwrap_or(1),
         collect: adapter::collect_request(text(&row, "handle"), &row),
+        payout_read: Value::Null,
     };
+    run.payout_read = payout_read(&run.strategy, &row);
     let state = text(&row, "state");
     if committed(&row) {
         return Err(run.refused(

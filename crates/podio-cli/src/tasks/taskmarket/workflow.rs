@@ -690,8 +690,25 @@ fn collect_panel(tm: &TaskMarket, run: &str, r: Run, policy: &Value, limit: Dura
     }))
 }
 
+/// Only the work task's state and payout, for confirm to verify a payout it sent.
+fn collect_payout(tm: &TaskMarket, r: &Run, limit: Duration) -> Reply {
+    let m = run_market(r);
+    let Some(work) = &r.work else {
+        return Err(Refusal::new("the workflow run has no work task"));
+    };
+    let task = cli(tm, &["task", "get", work], None, limit)?;
+    Ok(json!({
+        "state": state_of(&task)?, "deliverable": null, "submissions": [], "review": null,
+        "payout": payout(&task, token(&tm.network)?), "reviewer_trust": null,
+        "payout_mode": "confirm", "market": m,
+    }))
+}
+
 pub(super) fn collect(tm: &TaskMarket, run: &str, request: &Value, limit: Duration) -> Reply {
     let r = read_run(tm, run, limit)?;
+    if request["payout_only"] == true {
+        return collect_payout(tm, &r, limit);
+    }
     let policy = &request["review"];
     if policy["reviewer"] == "panel" {
         return collect_panel(tm, run, r, policy, limit);

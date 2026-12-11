@@ -579,22 +579,26 @@ fn candidate(sub: &Value, repo: &str) -> Option<Value> {
 
 /// What the row keeps of a panel review: every member's recommendation and record, stamped with
 /// who and when, and, once a quorum agreed, the review that agreement is.
-fn recorded_panel(p: &Value, handle: &str) -> (Value, Option<Value>) {
+fn recorded_panel(p: &Value, handle: &str) -> Result<(Value, Option<Value>), String> {
     let now = podio_state::now();
     let mut kept = p.clone();
     kept["handle"] = json!(handle);
     kept["read_at"] = json!(now);
     if let Some(members) = kept["members"].as_array_mut() {
         for m in members {
-            m["trust"] = match review::ReviewerTrust::from_value(&m["trust"]) {
-                Ok(t) => {
-                    let mut t = t.to_value();
-                    t["reviewer"] = m["reviewer"].clone();
-                    t["read_at"] = json!(now);
-                    t
-                }
-                Err(_) => Value::Null,
-            };
+            if m["trust"].is_null() {
+                continue;
+            }
+            let t = review::ReviewerTrust::from_value(&m["trust"]).map_err(|e| {
+                format!(
+                    "the provider's record of panel member {} is malformed: {e}",
+                    m["reviewer"]
+                )
+            })?;
+            let mut t = t.to_value();
+            t["reviewer"] = m["reviewer"].clone();
+            t["read_at"] = json!(now);
+            m["trust"] = t;
         }
     }
     let agreed = &p["agreement"];
@@ -605,7 +609,22 @@ fn recorded_panel(p: &Value, handle: &str) -> (Value, Option<Value>) {
             "winners": agreed["winners"],
         })
     });
-    (kept, review)
+    Ok((kept, review))
+}
+
+/// What a verified settlement is bound to: the review's attempt, the submission it chose, and
+/// the head that submission pins.
+fn settled_binding(r: &Map<String, Value>) -> (Value, Value, Value) {
+    let review = r.get("review").cloned().unwrap_or(Value::Null);
+    let sub = review["submission"].clone();
+    let head = r
+        .get("candidates")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .find(|c| !sub.is_null() && c["submission"] == sub)
+        .map_or(Value::Null, |c| c["head"].clone());
+    (review["handle"].clone(), sub, head)
 }
 
 /// The panel review of `row` as its provider reports it now, for `podio settle` to check each
@@ -701,7 +720,7 @@ fn collect(id: &str, ctx: &Ctx) -> Result<(), Failure> {
     });
     let (panel, panel_review) = match reply.get("panel").filter(|p| p.is_object()) {
         Some(p) => {
-            let (p, rv) = recorded_panel(p, &handle);
+            let (p, rv) = recorded_panel(p, &handle)?;
             (Some(p), rv)
         }
         None => (None, None),
@@ -717,6 +736,7 @@ fn collect(id: &str, ctx: &Ctx) -> Result<(), Failure> {
     };
     let market = market_of(&reply);
     let row = update(ctx, id, |r| {
+        let bound = settled_binding(r);
         r.insert("state".into(), json!(to));
         r.insert("market".into(), Value::Object(market));
         r.insert("candidates".into(), json!(candidates));
@@ -736,9 +756,13 @@ fn collect(id: &str, ctx: &Ctx) -> Result<(), Failure> {
         if let Some(p) = &panel {
             r.insert("panel".into(), p.clone());
             r.insert("reviewer_trust".into(), Value::Null);
-            if let Some(rv) = &panel_review {
-                r.insert("review".into(), rv.clone());
-            }
+            r.insert("review".into(), panel_review.clone().unwrap_or(Value::Null));
+        }
+        let unpaid = r.get("payout").is_none_or(Value::is_null)
+            && r.get("payout_ref").is_none_or(Value::is_null);
+        // A verified settlement covers only the review it checked; a new choice needs settling again.
+        if to == "verified" && unpaid && settled_binding(r) != bound {
+            r.insert("state".into(), json!("collected"));
         }
     })?;
     out(&json!({

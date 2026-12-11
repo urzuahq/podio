@@ -204,6 +204,22 @@ fn main() {
             the_budget_counts_the_review_reward_each_run_was_dispatched_with,
         ),
         (
+            "a_new_agreement_needs_a_new_settlement",
+            a_new_agreement_needs_a_new_settlement,
+        ),
+        (
+            "agreeing_ballots_without_a_proposal_claim_nothing",
+            agreeing_ballots_without_a_proposal_claim_nothing,
+        ),
+        (
+            "a_sent_payout_is_verified_without_rereading_the_panel",
+            a_sent_payout_is_verified_without_rereading_the_panel,
+        ),
+        (
+            "settle_fails_when_the_panel_no_longer_agrees",
+            settle_fails_when_the_panel_no_longer_agrees,
+        ),
+        (
             "a_member_who_entered_the_work_is_not_counted",
             a_member_who_entered_the_work_is_not_counted,
         ),
@@ -3768,7 +3784,10 @@ fn panel_delivers(e: &Env, run: &str, votes: &[(&str, Value)]) -> String {
                 .eq_ignore_ascii_case(who)
         })
     };
-    let counted: Vec<&(&str, Value)> = votes.iter().filter(|(w, _)| !entered(w)).collect();
+    let counted: Vec<&(&str, Value)> = votes
+        .iter()
+        .filter(|(w, p)| !entered(w) && p.is_array())
+        .collect();
     let agreed = counted
         .iter()
         .find(|(_, p)| counted.iter().filter(|(_, q)| q == p).count() >= quorum);
@@ -3778,8 +3797,8 @@ fn panel_delivers(e: &Env, run: &str, votes: &[(&str, Value)]) -> String {
         Some((_, payout)) => {
             let winners: Vec<Value> = payout
                 .as_array()
-                .unwrap()
-                .iter()
+                .into_iter()
+                .flatten()
                 .map(|w| {
                     let worker = live
                         .iter()
@@ -4338,4 +4357,195 @@ fn the_budget_counts_the_review_reward_each_run_was_dispatched_with() {
         p["payout"]["state"], "verified",
         "1.7 + 1.7 fits 3.5 at the dispatched 0.2; at the raised 3 it wouldn't: {p}"
     );
+}
+
+/// Dispatches `id` in the panel class; all three members approve the worker's entry, collect
+/// records it and settle verifies it. Returns the run and the submission.
+fn settled_panel(e: &Env, id: &str) -> (String, String) {
+    let (run, sub) = panel_run(e, id);
+    panel_delivers(
+        e,
+        &run,
+        &[
+            (PANEL[0], whole(&sub)),
+            (PANEL[1], whole(&sub)),
+            (PANEL[2], whole(&sub)),
+        ],
+    );
+    e.ok("central", &["task", "collect", id]);
+    let o = settle(e, &panel_settlement(e, id, &PANEL, &sub));
+    assert_eq!(o.status.code(), Some(0), "{}", line(&o));
+    (run, sub)
+}
+
+fn a_new_agreement_needs_a_new_settlement() {
+    let e = Env::new("panel-rebound");
+    use_panel(&e, "2");
+    let (_, _) = settled_panel(&e, "P-U");
+    e.ok("central", &["task", "collect", "P-U"]);
+    let row = e.ok("central", &["task", "show", "P-U"]);
+    assert_eq!(
+        row["state"], "verified",
+        "an unchanged agreement stays verified: {row}"
+    );
+
+    let (run, _) = settled_panel(&e, "P-S");
+    let work = run_of(&e, &run)["work"].as_str().unwrap().to_string();
+    let other = worker_submits(&e.market(), &work, "example/app", 8, OTHER);
+    panel_delivers(
+        &e,
+        &run,
+        &[
+            (PANEL[0], whole(&other)),
+            (PANEL[1], whole(&other)),
+            (PANEL[2], whole(&other)),
+        ],
+    );
+    let c = e.ok("central", &["task", "collect", "P-S"]);
+    assert_eq!(c["review"]["submission"], json!(other), "{c}");
+    assert_eq!(
+        c["state"], "collected",
+        "the settlement covered the old choice: {c}"
+    );
+    let x = e.refusal(&["task", "confirm", "P-S"]);
+    assert_eq!(
+        (&x["reason"], &x["sent"]),
+        (&json!("not_ready"), &json!(false)),
+        "{x}"
+    );
+    assert_eq!(
+        market_calls(&e, &["payout", "confirm"]).len(),
+        0,
+        "nothing is paid"
+    );
+}
+
+fn agreeing_ballots_without_a_proposal_claim_nothing() {
+    let e = Env::new("panel-no-proposal");
+    use_panel(&e, "2");
+    let (run, sub) = panel_run(&e, "P-W");
+    panel_delivers(
+        &e,
+        &run,
+        &[
+            (PANEL[0], whole(&sub)),
+            (PANEL[1], whole(&sub)),
+            (PANEL[2], whole(&sub)),
+        ],
+    );
+    let mut r = run_of(&e, &run);
+    r["proposals"] = json!([]);
+    r["auto_accept"] = Value::Null;
+    mock::workflow::write(&e.market(), "runs", &run, &r);
+    e.ok("central", &["task", "collect", "P-W"]);
+    let o = settle(&e, &panel_settlement(&e, "P-W", &PANEL, &sub));
+    assert_eq!(o.status.code(), Some(0), "{}", line(&o));
+    let x = e.refusal(&["task", "confirm", "P-W"]);
+    assert_eq!(
+        (&x["reason"], &x["sent"]),
+        (&json!("not_ready"), &json!(false)),
+        "{x}"
+    );
+    let row = e.ok("central", &["task", "show", "P-W"]);
+    assert!(row["payout"].is_null(), "no payout is claimed: {row}");
+    assert!(
+        market_calls(&e, &["payout", "confirm"]).is_empty(),
+        "nothing is sent"
+    );
+}
+
+/// The calls made after the payout confirm that read the panel's ballots or records.
+fn panel_reads_after_paying(e: &Env) -> usize {
+    let calls = e.calls();
+    let words = |c: &Value| -> Vec<String> {
+        c["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|a| a.as_str().map(str::to_string))
+            .collect()
+    };
+    let Some(at) = calls
+        .iter()
+        .position(|c| words(c).windows(2).any(|w| w == ["payout", "confirm"]))
+    else {
+        return 0;
+    };
+    calls[at + 1..]
+        .iter()
+        .filter(|c| {
+            let w = words(c);
+            w.iter().any(|a| a == "download") || w.iter().any(|a| a == "agents")
+        })
+        .count()
+}
+
+fn a_sent_payout_is_verified_without_rereading_the_panel() {
+    let e = Env::new("panel-readback");
+    use_panel(&e, "2");
+    let (_, _) = settled_panel(&e, "P-V");
+    let p = e.ok("central", &["task", "confirm", "P-V"]);
+    assert_eq!(p["payout"]["state"], "verified", "{p}");
+    assert_eq!(panel_reads_after_paying(&e), 0, "the reply's award is used");
+
+    let e = Env::new("panel-readback-slow");
+    use_panel(&e, "2");
+    let (run, _) = settled_panel(&e, "P-Y");
+    fs::write(e.market().join("award-after"), "1000").unwrap();
+    let o = e.run("central", &["task", "confirm", "P-Y"]);
+    assert_eq!(o.status.code(), Some(1), "the payout never showed");
+    let o = e.run("central", &["task", "confirm", "P-Y"]);
+    assert_eq!(o.status.code(), Some(1), "still unverified");
+    let work = run_of(&e, &run)["work"].as_str().unwrap().to_string();
+    let mut t = mock::load(&e.market(), &work).unwrap();
+    t["award_after"] = json!(0);
+    mock::save(&e.market(), &t);
+    let p = e.ok("central", &["task", "confirm", "P-Y"]);
+    assert_eq!(
+        (&p["payout"]["state"], &p["sent"]),
+        (&json!("verified"), &json!(false)),
+        "{p}"
+    );
+    assert_eq!(
+        panel_reads_after_paying(&e),
+        0,
+        "the polls and retries read only the work award"
+    );
+    assert_eq!(
+        market_calls(&e, &["payout", "confirm"]).len(),
+        1,
+        "sent once"
+    );
+}
+
+fn settle_fails_when_the_panel_no_longer_agrees() {
+    let e = Env::new("panel-changed-vote");
+    use_panel(&e, "2");
+    let (run, sub) = panel_run(&e, "P-C");
+    panel_delivers(
+        &e,
+        &run,
+        &[
+            (PANEL[0], whole(&sub)),
+            (PANEL[1], whole(&sub)),
+            (PANEL[2], json!([])),
+        ],
+    );
+    e.ok("central", &["task", "collect", "P-C"]);
+    panel_delivers(
+        &e,
+        &run,
+        &[
+            (PANEL[0], whole(&sub)),
+            (PANEL[1], json!([])),
+            (PANEL[2], json!([])),
+        ],
+    );
+    let o = settle(
+        &e,
+        &panel_settlement(&e, "P-C", &[PANEL[0], PANEL[1]], &sub),
+    );
+    let out = line(&o);
+    assert_ne!(o.status.code(), Some(0), "{out}");
+    assert!(out.to_string().contains("isn't the one recorded"), "{out}");
 }
