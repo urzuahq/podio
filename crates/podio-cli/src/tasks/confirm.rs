@@ -515,7 +515,10 @@ fn spend_fits(
     };
     let mut spent: u128 = 0;
     for row in st.list(Collection::Tasks) {
-        if text(row, "id") == id || text(row, "executor") != strategy || !committed(row) {
+        // A loop's reviews are paid by the market's runner before any work payout starts.
+        let looped = !row["review_loop"].is_null() && !row["project"].is_null();
+        if text(row, "id") == id || text(row, "executor") != strategy || !(committed(row) || looped)
+        {
             continue;
         }
         if text(&row["reward"], "currency") != p.1 {
@@ -525,7 +528,12 @@ fn spend_fits(
         {
             continue;
         }
-        spent = spent.saturating_add(cost(row));
+        let reviews_only = looped && !committed(row) && text(row, "state") == "cancelled";
+        spent = spent.saturating_add(if reviews_only {
+            review_of(row)
+        } else {
+            cost(row)
+        });
     }
     let this = match planned {
         Some(row) => review_of(row),

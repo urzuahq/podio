@@ -211,6 +211,10 @@ fn main() {
             a_loop_past_the_markets_window_is_refused,
         ),
         (
+            "loops_reserve_their_worst_case_before_any_payout",
+            loops_reserve_their_worst_case_before_any_payout,
+        ),
+        (
             "a_panel_class_posts_a_verifier_panel",
             a_panel_class_posts_a_verifier_panel,
         ),
@@ -5555,6 +5559,30 @@ fn a_loops_worst_case_over_budget_or_cap_is_refused() {
     );
     let d = line(&dispatch_wf(&e, "L-B", &json!({})));
     assert_eq!(d["ok"], true, "2.1 fits both: {d}");
+}
+
+fn loops_reserve_their_worst_case_before_any_payout() {
+    let e = Env::new("loop-reserve");
+    use_loop(&e, "3");
+    reviewer_record(&e.market(), REVIEWER, 12, Some(4.25));
+    e.ok(
+        "central",
+        &["config", "set", "strategies.wf.spend.runner_cap", "2.1"],
+    );
+    e.ok(
+        "central",
+        &["config", "set", "strategies.wf.spend.budget", "4.2"],
+    );
+    for id in ["L-R1", "L-R2"] {
+        let d = line(&dispatch_wf(&e, id, &json!({})));
+        assert_eq!(d["ok"], true, "{id}: {d}");
+    }
+    let x = line(&dispatch_wf(&e, "L-R3", &json!({})));
+    assert_eq!(
+        (&x["ok"], &x["reason"]),
+        (&json!(false), &json!("over_budget")),
+        "two unpaid loops already reserve 4.2: {x}"
+    );
 }
 
 fn a_loop_past_the_markets_window_is_refused() {

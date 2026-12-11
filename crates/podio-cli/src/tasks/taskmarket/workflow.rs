@@ -347,7 +347,8 @@ impl Prepared {
 
     fn reject_fee(&self) -> Value {
         self.rounds.map_or(Value::Null, |l| {
-            let fee = self.post.units * u128::from(l.fee_bps) / u128::from(FULL_SHARE);
+            let (full, bps) = (u128::from(FULL_SHARE), u128::from(l.fee_bps));
+            let fee = self.post.units / full * bps + self.post.units % full * bps / full;
             json!(decimal(&fee.to_string()))
         })
     }

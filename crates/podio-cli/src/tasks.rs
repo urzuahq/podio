@@ -474,6 +474,17 @@ fn dispatch(
         }
     }
     if dry_run {
+        let empty = match provider {
+            strategy::Provider::TaskMarket(tm) => tm.cli.is_empty(),
+            strategy::Provider::Command(c) => c.is_empty(),
+        };
+        if empty {
+            return Err(format!(
+                "strategy {}'s program is empty: set its cli or command",
+                strategy.name
+            )
+            .into());
+        }
         let plan = match provider {
             strategy::Provider::TaskMarket(tm) => taskmarket::dry_run(tm, &request),
             strategy::Provider::Command(c) => Ok(json!({
