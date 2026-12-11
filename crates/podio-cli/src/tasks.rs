@@ -43,6 +43,10 @@ pub(crate) enum Cmd {
         /// The strategy to use, overriding `routing.default`; the override is recorded.
         #[arg(long)]
         strategy: Option<String>,
+        /// The Task Market network to post on, overriding `strategies.<name>.network`; the
+        /// override is recorded, and the task stays on that network.
+        #[arg(long)]
+        network: Option<String>,
         /// The domain that owns the task; a domain actor owns what it dispatches.
         #[arg(long)]
         domain: Option<String>,
@@ -96,8 +100,15 @@ pub(crate) fn run(cmd: Cmd, ctx: &Ctx) -> ExitCode {
         Cmd::Dispatch {
             file,
             strategy,
+            network,
             domain,
-        } => dispatch(&file, strategy.as_deref(), domain.as_deref(), ctx),
+        } => dispatch(
+            &file,
+            strategy.as_deref(),
+            network.as_deref(),
+            domain.as_deref(),
+            ctx,
+        ),
         Cmd::Show { id } => show(&id, ctx),
         Cmd::Status { id } => status(&id, ctx),
         Cmd::Collect { id } => collect(&id, ctx),
@@ -345,6 +356,7 @@ fn meta(ctx: &Ctx) -> Result<Map<String, Value>, String> {
 fn dispatch(
     file: &Path,
     named: Option<&str>,
+    network: Option<&str>,
     domain: Option<&str>,
     ctx: &Ctx,
 ) -> Result<(), Failure> {
@@ -361,7 +373,7 @@ fn dispatch(
             .unwrap_or("subagent")
             .to_string(),
     };
-    let strategy = strategy::resolve(&name, &meta)?;
+    let strategy = strategy::resolve(&name, &meta, strategy::On::Dispatch(network))?;
     let Some(provider) = strategy.provider.as_ref() else {
         return Err(format!(
             "strategy {name} is a subagent: the domain launches it in its own harness; \
@@ -385,6 +397,13 @@ fn dispatch(
             return Err(why.into());
         }
     }
+    let pinned = match provider {
+        strategy::Provider::TaskMarket(tm) => Some((
+            tm.network.as_str(),
+            taskmarket::token(&tm.network).map_err(|r| r.message)?,
+        )),
+        strategy::Provider::Command(_) => None,
+    };
     let content_id = task.id().map_err(|e| e.to_string())?;
     let key = idempotency_key(&scope, &strategy.name, &content_id);
     let policy = if strategy.trust == "review" {
@@ -441,6 +460,8 @@ fn dispatch(
         "state": "dispatched", "deliverable": null, "reviewer": null, "payout_ref": null,
         "market": market, "class": task.class, "review_policy": policy,
         "project": match provider { strategy::Provider::TaskMarket(tm) => json!(tm.project), strategy::Provider::Command(_) => Value::Null },
+        "network": pinned.map(|(n, _)| n), "token": pinned.map(|(_, t)| t),
+        "network_override": network.is_some(),
         "review_reward": match provider {
             strategy::Provider::TaskMarket(tm) if tm.project.is_some() => json!(tm.review_reward),
             _ => Value::Null,
@@ -469,6 +490,7 @@ fn dispatch(
     out(&json!({
         "ok": true, "id": task.id, "attempt": task.attempt, "strategy": strategy.name,
         "kind": strategy.kind.label(), "override": named.is_some(), "handle": handle, "state": "dispatched",
+        "network": row["network"], "network_override": network.is_some(),
         "content_id": content_id, "market": row["market"],
     }));
     Ok(())
@@ -509,7 +531,7 @@ fn followed(id: &str, ctx: &Ctx) -> Result<(Value, Strategy, String), Failure> {
         }
     }
     let name = row["executor"].as_str().unwrap_or_default();
-    let strategy = strategy::resolve(name, &st.meta)?;
+    let strategy = strategy::for_row(&row, &st.meta)?;
     let handle = row["handle"]
         .as_str()
         .filter(|h| !h.is_empty())
@@ -664,7 +686,7 @@ fn settled_binding(r: &Map<String, Value>) -> (Value, Value, Value) {
 /// The panel review of `row` as its provider reports it now, for `podio settle` to check each
 /// member's record against the floor.
 pub(crate) fn reread_panel(row: &Value, meta: &Map<String, Value>) -> Result<Value, String> {
-    let strategy = strategy::resolve(row["executor"].as_str().unwrap_or_default(), meta)?;
+    let strategy = strategy::for_row(row, meta)?;
     let provider = strategy
         .provider
         .as_ref()

@@ -87,8 +87,96 @@ fn words(v: &Value) -> Option<Vec<String>> {
         .collect()
 }
 
+/// Which network a strategy's Task Market provider runs on.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum On<'a> {
+    /// A dispatch: `--network`, else the scope's `strategies.<name>.network`; refused without one
+    /// or when it has no block.
+    Dispatch(Option<&'a str>),
+    /// A dispatched task: the network its row is pinned to, whatever the config says now.
+    Pinned(&'a str),
+}
+
+fn block<'a>(meta: &'a Map<String, Value>, name: &str, network: &str) -> Option<&'a Value> {
+    meta.get("strategies")?
+        .get(name)?
+        .get("networks")?
+        .get(network)
+        .filter(|b| b.is_object())
+}
+
+/// A per-network key (`project`, `evaluator`, `review_reward`, `spend.*`) for `network`: its
+/// block when it has one, which wins over the flat keys; else the flat keys.
+pub(crate) fn per_network(
+    meta: &Map<String, Value>,
+    name: &str,
+    network: Option<&str>,
+    field: &str,
+) -> Result<Value, String> {
+    match network {
+        Some(n) if block(meta, name, n).is_some() => {
+            value(meta, name, &format!("networks.{n}.{field}"))
+        }
+        _ => value(meta, name, field),
+    }
+}
+
+/// The network a row was dispatched on: its pin, or for a row written before the pin, its
+/// dispatch's `market.network`, else the scope's network now, else `base-sepolia`, which is what
+/// the provider ran such a row on. None for a row no Task Market provider ran.
+pub(crate) fn pinned_network(row: &Value, meta: &Map<String, Value>) -> Option<String> {
+    if let Some(n) = row["network"].as_str() {
+        return Some(n.to_string());
+    }
+    if row["provider"] != "taskmarket" {
+        return None;
+    }
+    if let Some(n) = row["market"]["network"].as_str() {
+        return Some(n.to_string());
+    }
+    let name = row["executor"].as_str().unwrap_or_default();
+    Some(
+        value(meta, name, "network")
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_else(|| "base-sepolia".into()),
+    )
+}
+
+/// The strategy a dispatched task's row runs under, on the network and project the row pins.
+pub(crate) fn for_row(row: &Value, meta: &Map<String, Value>) -> Result<Strategy, String> {
+    let name = row["executor"].as_str().unwrap_or_default();
+    let network = pinned_network(row, meta).unwrap_or_default();
+    let mut s = resolve(name, meta, On::Pinned(&network))?;
+    if let (Some(Provider::TaskMarket(tm)), Some(project)) = (&mut s.provider, row.get("project")) {
+        tm.project = project.as_u64();
+    }
+    Ok(s)
+}
+
+fn network_for(meta: &Map<String, Value>, name: &str, on: On<'_>) -> Result<String, String> {
+    let scope = value(meta, name, "network")?.as_str().map(str::to_string);
+    let chosen = match on {
+        On::Pinned(n) => return Ok(n.to_string()),
+        On::Dispatch(n) => n.map(str::to_string).or_else(|| scope.clone()),
+    };
+    let network = chosen.ok_or_else(|| {
+        format!("strategy {name} names no network: pass --network or set strategies.{name}.network")
+    })?;
+    if block(meta, name, &network).is_none() && scope.as_deref() != Some(network.as_str()) {
+        return Err(format!(
+            "strategy {name} has no block for network {network}: set strategies.{name}.networks.{network}.*"
+        ));
+    }
+    Ok(network)
+}
+
 /// The strategy `name`, from the scope's config, or the built-in one of that name.
-pub(crate) fn resolve(name: &str, meta: &Map<String, Value>) -> Result<Strategy, String> {
+pub(crate) fn resolve(
+    name: &str,
+    meta: &Map<String, Value>,
+    on: On<'_>,
+) -> Result<Strategy, String> {
     if !valid_name(name) {
         return Err(format!(
             "strategy {name:?}: lowercase letters, digits, - and _"
@@ -134,22 +222,25 @@ pub(crate) fn resolve(name: &str, meta: &Map<String, Value>) -> Result<Strategy,
                     Some(Span::Secs(s)) => s,
                     _ => 72 * 3600,
                 };
+                let network = network_for(meta, name, on)?;
+                let net = |field: &str| per_network(meta, name, Some(&network), field);
+                let text = |v: Value| v.as_str().map(str::to_string);
+                let cli = match block(meta, name, &network) {
+                    Some(_) => words(&net("cli")?),
+                    None => None,
+                };
+                let cli = match cli {
+                    Some(c) => Some(c),
+                    None => words(&value(meta, name, "cli")?),
+                };
                 Provider::TaskMarket(TaskMarket {
-                    cli: words(&value(meta, name, "cli")?)
-                        .unwrap_or_else(|| vec!["taskmarket".into()]),
-                    network: value(meta, name, "network")?
-                        .as_str()
-                        .unwrap_or("base-sepolia")
-                        .to_string(),
+                    cli: cli.unwrap_or_else(|| vec!["taskmarket".into()]),
                     duration,
-                    runner_cap: value(meta, name, "spend.runner_cap")?
-                        .as_str()
-                        .map(str::to_string),
-                    evaluator: value(meta, name, "evaluator")?.as_str().map(str::to_string),
-                    project: value(meta, name, "project")?.as_u64(),
-                    review_reward: value(meta, name, "review_reward")?
-                        .as_str()
-                        .map(str::to_string),
+                    runner_cap: text(net("spend.runner_cap")?),
+                    evaluator: text(net("evaluator")?),
+                    project: net("project")?.as_u64(),
+                    review_reward: text(net("review_reward")?),
+                    network,
                 })
             };
             ("review".to_string(), Some(provider))
@@ -179,9 +270,13 @@ mod tests {
         v.as_object().cloned().unwrap_or_default()
     }
 
+    const D: On<'static> = On::Dispatch(None);
+
     #[test]
-    fn built_ins_need_no_config() {
-        let s = resolve("outsourced", &Map::new()).unwrap();
+    fn built_ins_need_no_config_but_a_market_needs_a_network() {
+        let r = resolve("outsourced", &Map::new(), D).unwrap_err();
+        assert!(r.contains("names no network"), "{r}");
+        let s = resolve("outsourced", &Map::new(), On::Pinned("base-sepolia")).unwrap();
         assert_eq!(s.kind, Kind::Outsourced);
         assert_eq!(s.trust, "review");
         assert_eq!(
@@ -197,7 +292,7 @@ mod tests {
             }))
         );
         assert_eq!(s.timeout, Duration::from_secs(300));
-        let s = resolve("subagent", &Map::new()).unwrap();
+        let s = resolve("subagent", &Map::new(), D).unwrap();
         assert_eq!((s.kind, s.provider), (Kind::Subagent, None));
     }
 
@@ -212,10 +307,10 @@ mod tests {
             "mine": {"kind": "command", "command": ["run-it"], "trust": "receipts"},
             "broken": {"kind": "command", "command": ["run-it"]},
             "badnet": {"kind": "outsourced", "network": 5},
-            "badeval": {"kind": "outsourced", "evaluator": "0x12"},
-            "badproject": {"kind": "outsourced", "project": 0}
+            "badeval": {"kind": "outsourced", "network": "base", "evaluator": "0x12"},
+            "badproject": {"kind": "outsourced", "network": "base", "project": 0}
         }}));
-        let tm = resolve("tm", &m).unwrap();
+        let tm = resolve("tm", &m, D).unwrap();
         assert_eq!(tm.timeout, Duration::from_secs(30));
         assert_eq!(
             tm.provider,
@@ -230,21 +325,150 @@ mod tests {
             }))
         );
         assert_eq!(
-            resolve("other", &m).unwrap().provider,
+            resolve("other", &m, D).unwrap().provider,
             Some(Provider::Command(vec!["adapter".into(), "-v".into()]))
         );
-        let mine = resolve("mine", &m).unwrap();
+        let mine = resolve("mine", &m, D).unwrap();
         assert_eq!(
             (mine.kind, mine.trust.as_str()),
             (Kind::Command, "receipts")
         );
-        assert!(resolve("broken", &m).unwrap_err().contains("trust"));
-        assert!(resolve("badnet", &m).unwrap_err().contains("network"));
-        assert!(resolve("badeval", &m).unwrap_err().contains("evaluator"));
-        assert!(resolve("badproject", &m).unwrap_err().contains("project"));
-        assert!(resolve("nope", &m)
+        assert!(resolve("broken", &m, D).unwrap_err().contains("trust"));
+        assert!(resolve("badnet", &m, D).unwrap_err().contains("network"));
+        assert!(resolve("badeval", &m, D).unwrap_err().contains("evaluator"));
+        assert!(resolve("badproject", &m, D)
+            .unwrap_err()
+            .contains("project"));
+        assert!(resolve("nope", &m, D)
             .unwrap_err()
             .contains("no strategy named nope"));
-        assert!(resolve("a.b", &m).is_err());
+        assert!(resolve("a.b", &m, D).is_err());
+    }
+
+    fn gated() -> Map<String, Value> {
+        meta(json!({"strategies": {"taskmarket-review-gated": {
+            "kind": "outsourced", "cli": ["tm"], "network": "tempo-testnet",
+            "project": 9, "review_reward": "9", "spend": {"runner_cap": "9", "budget": "99"},
+            "networks": {
+                "tempo-testnet": {"project": 80, "review_reward": "1", "evaluator": null,
+                                  "spend": {"runner_cap": "1", "budget": "5"}},
+                "base": {"project": 3, "review_reward": "0.5", "cli": ["tm-base"],
+                         "spend": {"runner_cap": "2", "budget": "10"}}
+            }
+        }}}))
+    }
+
+    fn market(s: Strategy) -> TaskMarket {
+        match s.provider {
+            Some(Provider::TaskMarket(tm)) => tm,
+            p => panic!("not a market: {p:?}"),
+        }
+    }
+
+    #[test]
+    fn a_network_block_wins_over_the_flat_keys() {
+        let m = gated();
+        let tm = market(resolve("taskmarket-review-gated", &m, D).unwrap());
+        assert_eq!(
+            tm,
+            TaskMarket {
+                cli: vec!["tm".into()],
+                network: "tempo-testnet".into(),
+                duration: 72 * 3600,
+                runner_cap: Some("1".into()),
+                evaluator: None,
+                project: Some(80),
+                review_reward: Some("1".into()),
+            }
+        );
+        assert_eq!(
+            per_network(
+                &m,
+                "taskmarket-review-gated",
+                Some("tempo-testnet"),
+                "spend.budget"
+            )
+            .unwrap(),
+            json!("5")
+        );
+        let tm =
+            market(resolve("taskmarket-review-gated", &m, On::Dispatch(Some("base"))).unwrap());
+        assert_eq!(
+            (tm.network.as_str(), tm.project, tm.cli, tm.runner_cap),
+            (
+                "base",
+                Some(3),
+                vec!["tm-base".to_string()],
+                Some("2".into())
+            )
+        );
+    }
+
+    #[test]
+    fn a_dispatch_refuses_a_network_without_a_block() {
+        let m = gated();
+        let r = resolve("taskmarket-review-gated", &m, On::Dispatch(Some("solana"))).unwrap_err();
+        assert!(r.contains("no block for network solana"), "{r}");
+        let flat = meta(json!({"strategies": {"tm": {"kind": "outsourced", "project": 4}}}));
+        let r = resolve("tm", &flat, On::Dispatch(Some("base"))).unwrap_err();
+        assert!(r.contains("no block for network base"), "{r}");
+    }
+
+    #[test]
+    fn flat_keys_are_the_block_of_the_scopes_network() {
+        let m = meta(
+            json!({"strategies": {"tm": {"kind": "outsourced", "network": "base",
+            "project": 4, "spend": {"runner_cap": "3", "budget": "7"}}}}),
+        );
+        let tm = market(resolve("tm", &m, D).unwrap());
+        assert_eq!((tm.network.as_str(), tm.project), ("base", Some(4)));
+        assert_eq!(tm.runner_cap.as_deref(), Some("3"));
+        assert_eq!(
+            per_network(&m, "tm", Some("base"), "spend.budget").unwrap(),
+            json!("7")
+        );
+    }
+
+    #[test]
+    fn a_row_runs_on_the_network_and_project_it_was_dispatched_with() {
+        let m = gated();
+        let row = json!({"executor": "taskmarket-review-gated", "provider": "taskmarket",
+                         "network": "base", "project": 3});
+        let tm = market(for_row(&row, &m).unwrap());
+        assert_eq!((tm.network.as_str(), tm.project), ("base", Some(3)));
+        let row = json!({"executor": "taskmarket-review-gated", "provider": "taskmarket",
+                         "network": "tempo-testnet", "project": 79});
+        let tm = market(for_row(&row, &m).unwrap());
+        assert_eq!(
+            (tm.network.as_str(), tm.project),
+            ("tempo-testnet", Some(79)),
+            "the row's project, not the block's"
+        );
+    }
+
+    #[test]
+    fn a_row_from_before_the_pin_reads_the_network_it_ran_on() {
+        let m = meta(json!({"strategies": {"tm": {"kind": "outsourced", "network": "base"}}}));
+        let row = |market: Value| json!({"executor": "tm", "provider": "taskmarket", "project": null, "market": market});
+        assert_eq!(
+            pinned_network(&row(json!({"network": "tempo"})), &m).as_deref(),
+            Some("tempo"),
+            "its dispatch's market.network"
+        );
+        assert_eq!(
+            pinned_network(&row(json!({"state": "open"})), &m).as_deref(),
+            Some("base"),
+            "the scope's network, as the provider read it on every call"
+        );
+        assert_eq!(
+            pinned_network(&row(json!({})), &Map::new()).as_deref(),
+            Some("base-sepolia"),
+            "the provider's network when the scope named none"
+        );
+        let unset = meta(json!({"strategies": {"tm": {"kind": "outsourced"}}}));
+        let tm = market(for_row(&row(json!({})), &unset).unwrap());
+        assert_eq!(tm.network, "base-sepolia");
+        let cmd = json!({"executor": "x", "provider": "command"});
+        assert_eq!(pinned_network(&cmd, &m), None);
     }
 }

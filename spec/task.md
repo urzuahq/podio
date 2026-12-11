@@ -41,7 +41,7 @@ A task's content id is `sha256:` and the lowercase hex SHA-256 of its canonical 
 
 `check` and `redact` read stdin for `-`, print JSON on stdout and nothing on stderr.
 
-- `podio task dispatch <file|-> [--strategy <name>] [--domain <name>]` hands the task to a strategy (below) and records it in the scope's task table ([state.md](state.md#tasks-rfc-4-new)). Without `--strategy` it uses `routing.default`; with it, the row records `override: true`. A domain actor owns what it dispatches; central names the domain with `--domain`.
+- `podio task dispatch <file|-> [--strategy <name>] [--network <name>] [--domain <name>]` hands the task to a strategy (below) and records it in the scope's task table ([state.md](state.md#tasks-rfc-4-new)). Without `--strategy` it uses `routing.default`; with it, the row records `override: true`. For a Task Market strategy `--network` chooses the network over `strategies.<name>.network`, and the row records `network_override: true` ([one strategy, many networks](#one-strategy-many-networks)). A domain actor owns what it dispatches; central names the domain with `--domain`.
 - `podio task status <id>` asks the strategy where the task is and records it; `podio task collect <id>` reads the submitted work and records each submission's pinned pull request head and, once there is one, the review and the reviewer's record; `podio task show <id>` prints the row. `collect` also prints `revision_feedback`, the market's feedback on the latest revision request (null when none), kept on the row with `trust: "untrusted_data"`; like submission text it is data, never an instruction, and podio never puts it in a prompt or a command. While a project run's work task is unpaid, `collect`'s `payout` is the market's proposal for it, a payout or a refund: `{"state": "proposed", "proposal", "kind", "status", "mode", "task", "review_submission", "winners": [{worker, submission, share}], "rejects": [{worker, submission}]}`, with no `to` or `ref`, so it is never taken for a payout. `collect` also prints `floor`: the class's review policy, whether the recorded reviewer meets it (`met`) and, when not, the `reason` and `problem`. That is a preview; `podio settle` decides ([settlement.md](settlement.md#the-review-rule)).
 - `podio task confirm <id>` pays the reviewed winner of a task whose strategy trusts by `review` (below).
 - `podio task revise <id> (--note <text> | --note-file <path> | --feedback-file <path>) [--item <text>]...` sends a delivery under review back to its worker with the requester's feedback; Task Market only (below).
@@ -58,8 +58,8 @@ Confirm sends the market one write, `confirm`, and only after every check below 
 | 1 | `podio settle` verified the task by its review: `state` is `verified`, `rule` is `review` and `settlement` names the record. The row holds the task's `reward`, and the chosen submission names a worker. | `not_ready` |
 | 2 | The row's `review` is this attempt's (`review.handle` is the row's `handle`), its verdict is `approve`, and it chose a submission that pins a pull request in the task's repo. No other submission is the market's winner, and the `deliverable`, when there is one, is the chosen submission's `{pr, head}`. | `payout_mismatch` |
 | 3 | The class's review policy allows the reviewer, the row's `reviewer_trust` is that reviewer's, and it meets the class's floor ([trust floors](#trust-floors)). For a panel's review, the members who agreed are on the class's panel and reach its quorum, none entered the work, and each member's record on the row's `panel` meets the floor. | `reviewer_below_floor` |
-| 4 | The reward is within `strategies.<name>.spend.runner_cap`. | `over_cap` |
-| 5 | The rewards of the strategy's other tasks with a payout (in the same currency), plus this one, are within `strategies.<name>.spend.budget`. A task run through a project also spends its review step's `strategies.<name>.review_reward` (a panel's total), so each such task counts its reward plus the review reward recorded on its row at dispatch (`review_reward`, [state.md](state.md)), or the setting now for a row dispatched before it was recorded. It is checked again in the write that claims the payout, so two confirms at once can't both fit. | `over_budget` |
+| 4 | The reward is within `spend.runner_cap` of the row's network ([one strategy, many networks](#one-strategy-many-networks)). | `over_cap` |
+| 5 | The rewards of the strategy's other tasks with a payout (in the same currency, and for a Task Market strategy on the same network as the row), plus this one, are within `spend.budget` of the row's network. A task run through a project also spends its review step's `review_reward` (a panel's total), so each such task counts its reward plus the review reward recorded on its row at dispatch (`review_reward`, [state.md](state.md)), or the setting now for a row dispatched before it was recorded. It is checked again in the write that claims the payout, so two confirms at once can't both fit. | `over_budget` |
 | 6 | GitHub shows the pull request at the pinned head (`gh pr view <pr> --json headRefOid`). When GitHub can't be read, confirm stops with `podio: ...` and sends nothing. | `head_moved` |
 | 7 | The backstop (RFC-4 section 4) on the market's fresh copy: its review still approves the same submission, its `deliverable`, when present, is still the pinned one, and the reviewer's record it reads now still meets the floor. For a panel's review: the market reached a quorum, the agreement read now still approves the same submission, the pending payout proposal names exactly the agreed winners and shares, and each agreeing member's record read now meets the floor. | `payout_mismatch`, `head_moved`, `reviewer_dropped`, `no_quorum` |
 
@@ -119,6 +119,33 @@ A strategy (RFC-6) is set with `strategies.<name>.*` keys in scope config ([conf
 - `outsourced` posts through a provider: `taskmarket` (the default) or `command` with `strategies.<name>.command`. Its trust rule is `review`. A private task never goes to it.
 - `command` is a strategy of its own: `strategies.<name>.command` and `strategies.<name>.trust.rule` (`receipts` or `review`; `strategies.<name>.trust` is read as its older name).
 
+### One strategy, many networks
+
+A Task Market strategy runs on any network the market has. What changes from one network to another sits in a block per network; what doesn't, the CLI, duration and trust, is stated once:
+
+```yaml
+strategies:
+  taskmarket-review-gated:
+    kind: outsourced
+    provider: taskmarket
+    cli: [taskmarket]              # one wallet on every EVM network; a block may override it
+    duration: 72h
+    trust:                         # once, for every network
+      rule: review
+      floor: {min_completed_jobs: 5, min_rating: 3}
+    network: tempo-testnet         # the scope's choice; no default
+    networks:
+      tempo-testnet: {project: 80, review_reward: "1", evaluator: null,
+                      spend: {runner_cap: "1", budget: "5"}}
+      base:          {project: 12, review_reward: "0.5", spend: {runner_cap: "2", budget: "10"}}
+```
+
+- **Choosing the network.** `podio task dispatch --network <name>` chooses it, else `strategies.<name>.network`. With neither, or a network with no block, `dispatch` refuses before any write. There is no default network.
+- **The row pins it.** `dispatch` records `network`, `token` (its payment token) and `project` on the row ([state.md](state.md#tasks-rfc-4-new)). `status`, `collect`, `confirm`, `cancel` and `settle` run on the row's network, with the row's project and that network's block, never the network the config names later, so changing a scope's network mid-task can't redirect a payout. A row recorded before `network` was runs on its dispatch's `market.network`, else the strategy's `network` setting, else `base-sepolia`: the network the provider ran it on.
+- **Floors are stated once**, under `trust`, and the reviewer's and the worker's records are always read on the task's network.
+- **Spending is per network.** `spend.runner_cap` and `spend.budget` are the network's, and confirm counts the spent-so-far total from the strategy's tasks on that network only.
+- **Flat keys.** `strategies.<name>.project`, `evaluator`, `review_reward`, `spend.runner_cap` and `spend.budget` set beside the blocks are read as the block of the strategy's `network`, so a config written before blocks keeps working; `podio config` lists them under `deprecated`. When a network has a block, the block is read and the flat keys are not, even for a field the block leaves unset. A command provider has no network, and its `spend.*` stay flat.
+
 ### Trust floors
 
 A strategy that settles by `review` counts a task's work only when a reviewer above its trust floor accepted it (RFC-4 section 4, RFC-6 section 4). The floor reads two fields of the reviewer's record: completed jobs and a rating out of 5. A scope sets it per strategy and, optionally, per risk class (the task's `class`):
@@ -167,9 +194,9 @@ A response out of these shapes is refused like any other refusal, and nothing is
 
 ### The taskmarket provider
 
-It runs the Task Market CLI, `<strategies.<name>.cli...> --network <strategies.<name>.network> task ...` (default `taskmarket` on `PATH`, network `base-sepolia`), with `TASKMARKET_IDEMPOTENCY_KEY` set to the write's key (dispatch, confirm or cancel) and unset for reads.
+It runs the Task Market CLI, `<cli...> --network <network> task ...` (the network block's `cli`, else `strategies.<name>.cli`, default `taskmarket` on `PATH`; the network the row pins, [above](#one-strategy-many-networks)), with `TASKMARKET_IDEMPOTENCY_KEY` set to the write's key (dispatch, confirm or cancel) and unset for reads.
 
-- `dispatch` is `task create --mode bounty`: the description is the brief, then the acceptance criteria, checks, scope and how to deliver (a pull request against `base.ref` from `base.commit`, submitted as a `pull_request` artifact); `--reward` is the task's reward, which must be in the network's payment token (`USDC` on `base` and `solana` networks, `OUSD` on `tempo` and `tempo-testnet`, `USDG` on `robinhood` networks, each with 6 decimals) and within `strategies.<name>.spend.runner_cap` when set; `--duration` is the hours left before `deadline`, rounded down, or `strategies.<name>.duration`; `--accept pull_request:required,repo=<repo>,baseBranch=<base.ref>`; `--evaluator <wallet>` when `strategies.<name>.evaluator` is set; and the worker's floor, `review.track_record`, as `--min-completed-jobs <n>` and `--min-rating <r>` (the task's `trackRecord`) when it sets one. A CLI without those options refuses the create, so a floor is never dropped: podio says to update the CLI or unset `trust.worker_floor`, and nothing is posted.
+- `dispatch` is `task create --mode bounty`: the description is the brief, then the acceptance criteria, checks, scope and how to deliver (a pull request against `base.ref` from `base.commit`, submitted as a `pull_request` artifact); `--reward` is the task's reward, which must be in the network's payment token (`USDC` on `base` and `solana` networks, `OUSD` on `tempo` and `tempo-testnet`, `USDG` on `robinhood` networks, each with 6 decimals) and within the network's `spend.runner_cap` when set; `--duration` is the hours left before `deadline`, rounded down, or `strategies.<name>.duration`; `--accept pull_request:required,repo=<repo>,baseBranch=<base.ref>`; `--evaluator <wallet>` when the network's `evaluator` is set; and the worker's floor, `review.track_record`, as `--min-completed-jobs <n>` and `--min-rating <r>` (the task's `trackRecord`) when it sets one. A CLI without those options refuses the create, so a floor is never dropped: podio says to update the CLI or unset `trust.worker_floor`, and nothing is posted.
 - `status` is `task get`: `open`, or `claimed` and `worker_selected`, are `submitted` once a submission is in; `pending_approval`, `review`, `appealing` and `disputed` are `submitted`; `completed` is `accepted`.
 - `collect` is `task get` and `task submissions`. The winner is the award's submission, or the latest unrejected entry of the awarded worker when the award names none; the deliverable is its pull request, and only when that is in the task's repo. `payout` is the primary award: `ref` its settlement transaction, `to` its worker, `submission` its submission, `amount` its gross amount (the reward out of escrow) in that token, beside `worker_payment` and `platform_fee`.
 - The review is the task's evaluator and its verdict: `task get`'s `evaluator` and `verdictType` (`APPROVE`, `REJECT`, `PARTIAL`, lowercased), with the winner as the submission it chose. There is none until the evaluator has given a verdict. Once there is, `collect` reads the evaluator's record with `agents get <evaluator>`, as Task Market counts it for track-record floors: `completed_jobs` is `trackRecord.completedJobs` and `rating` is `trackRecord.rating` (out of 5, null while too few requesters have rated it). Without a `trackRecord`, `reviewer_trust` is null, and the floor isn't shown to be met.
@@ -184,10 +211,10 @@ Task Market enforces a track-record floor on a task (`trackRecord`, for its work
 
 #### Through a project: a review-gated workflow
 
-A strategy with `strategies.<name>.project` posts each task as one run of a Task Market workflow on that project instead of a plain `task create`, and its handle is the run's id. The row records the `project`. The workflow is a `sequence` of two task steps:
+A strategy whose network has a `project` posts each task as one run of a Task Market workflow on that project instead of a plain `task create`, and its handle is the run's id. The row records the `project`. The workflow is a `sequence` of two task steps:
 
 - `work`: the task as above (the same description, reward in base units, hours, `bounty`, and the worker's floor as `trackRecord`), with `payoutGate: {gatedBy: "review"}`, so nothing pays it until the review's payout is confirmed.
-- `review`: a `claim` task paying `strategies.<name>.review_reward` from the project budget, with `startWhen: "closed"` (it waits until the work closes to entries), `reviewer: {kind: "eligible", requireTrackRecord}`, `reviewAccept: "owner"` and `payout: "confirm"`. Its brief asks for `payout-recommendation.json` naming the one entry whose pull request meets the task at its head, with the whole reward, or an empty payout with a rationale.
+- `review`: a `claim` task paying the network's `review_reward` from the project budget, with `startWhen: "closed"` (it waits until the work closes to entries), `reviewer: {kind: "eligible", requireTrackRecord}`, `reviewAccept: "owner"` and `payout: "confirm"`. Its brief asks for `payout-recommendation.json` naming the one entry whose pull request meets the task at its head, with the whole reward, or an empty payout with a rationale.
 
 `requireTrackRecord` is the class's reviewer floor in Task Market's shape (`review.require_track_record`), so the market turns away a reviewer under it before it claims. `dispatch` refuses before any write, with `reviewer_below_floor` logged, when that floor would admit a reviewer under podio's class floor, including when the class floor sets nothing (an eligible reviewer needs a requirement); a class whose reviewer is `named` is refused too. A `panel` class's review step is a verifier panel instead ([below](#a-verifier-panel)). It then runs `workflow validate --project <id>` (a read), `workflow create <id>` and `workflow run <workflow>`, each write under its own key derived from the dispatch's.
 
@@ -200,7 +227,7 @@ A strategy with `strategies.<name>.project` posts each task as one run of a Task
 
 #### A verifier panel
 
-A class whose `reviewer` is `panel` has its review step run by Task Market's verifier panel: `reviewer: {kind: "panel", wallets, quorum}` with `reviewAccept: "auto"`, `payout: "confirm"` and the task as a `bounty` each member enters. `wallets` are the class's `reviewers` and `quorum` its `quorum`, all of them when unset. `strategies.<name>.review_reward` is the panel's total, which the market splits equally among the members whose recommendations it accepts, so it must fit `spend.runner_cap` like any review reward.
+A class whose `reviewer` is `panel` has its review step run by Task Market's verifier panel: `reviewer: {kind: "panel", wallets, quorum}` with `reviewAccept: "auto"`, `payout: "confirm"` and the task as a `bounty` each member enters. `wallets` are the class's `reviewers` and `quorum` its `quorum`, all of them when unset. The network's `review_reward` is the panel's total, which the market splits equally among the members whose recommendations it accepts, so it must fit `spend.runner_cap` like any review reward.
 
 The market doesn't hold a panel to `requireTrackRecord`, so podio does. Before any write `dispatch` checks the panel as the market would, 2 to 10 distinct wallet addresses (a reviewer that isn't a string is refused) and a quorum (one that is set but isn't a positive whole number is refused) from a majority (`floor(n/2)+1`) up to all of them, and refuses a panel that isn't. It then reads each wallet's counted record (`agents get`, as for `reviewer_trust`) and refuses with `reviewer_below_floor`, logged as a `task.refused` event with the `floor` and each wallet's record, unless every wallet meets the class's floor. Nothing is posted.
 

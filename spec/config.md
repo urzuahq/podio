@@ -72,15 +72,21 @@ Every number the engine uses is a key with a default. A key is read from **repo 
 | `strategies.<name>.trust.classes.<class>.floor.min_rating` | `rating` | `unset` | `scope` | this class's rating floor, out of 5; unset uses the strategy's |
 | `strategies.<name>.trust.classes.<class>.worker_floor.min_completed_jobs` | `integer` | `unset` | `scope` | this class's worker completed-jobs floor; unset uses the strategy's |
 | `strategies.<name>.trust.classes.<class>.worker_floor.min_rating` | `rating` | `unset` | `scope` | this class's worker rating floor, out of 5; unset uses the strategy's |
-| `strategies.<name>.network` | `text` | `base-sepolia` | `scope` | the Task Market network the taskmarket provider posts to |
+| `strategies.<name>.network` | `text` | `unset` | `scope` | the Task Market network a dispatch posts to unless --network names one; it needs a block under networks, or the flat keys; unset, dispatch refuses |
 | `strategies.<name>.cli` | `list` | `["taskmarket"]` | `scope` | the Task Market CLI and any leading arguments, e.g. node,/path/to/dist/index.js |
+| `strategies.<name>.networks.<network>.cli` | `list` | `unset` | `scope` | the Task Market CLI on this network; unset uses the strategy's |
+| `strategies.<name>.networks.<network>.project` | `integer` | `unset` | `scope` | the Task Market project on this network the taskmarket provider posts through, as a workflow whose work step a review step gates |
+| `strategies.<name>.networks.<network>.evaluator` | `address` | `unset` | `scope` | the wallet named as evaluator on each task posted on this network; its verdict reviews and pays the task |
+| `strategies.<name>.networks.<network>.review_reward` | `amount` | `unset` | `scope` | what the review step of a project workflow on this network pays its reviewer, from the project budget |
+| `strategies.<name>.networks.<network>.spend.runner_cap` | `amount` | `unset` | `scope` | the largest reward one task dispatched on this network may carry; unset refuses none |
+| `strategies.<name>.networks.<network>.spend.budget` | `amount` | `unset` | `scope` | the most podio confirms in payouts under this strategy on this network, all its tasks together; unset refuses none |
 | `strategies.<name>.duration` | `duration` | `72h` | `scope` | how long a posted task stays open when the task names no deadline |
 | `strategies.<name>.timeout` | `integer` | `300` | `scope` | seconds one adapter call may run |
-| `strategies.<name>.spend.runner_cap` | `amount` | `unset` | `scope` | the largest reward one dispatched task may carry; unset refuses none |
-| `strategies.<name>.evaluator` | `address` | `unset` | `scope` | the wallet named as evaluator on each task the taskmarket provider posts; its verdict reviews and pays the task |
-| `strategies.<name>.project` | `integer` | `unset` | `scope` | the Task Market project the taskmarket provider posts through, as a workflow whose work step a review step gates |
-| `strategies.<name>.review_reward` | `amount` | `unset` | `scope` | what the review step of a project workflow pays its reviewer, from the project budget |
-| `strategies.<name>.spend.budget` | `amount` | `unset` | `scope` | the most podio confirms in payouts under this strategy, all tasks together; unset refuses none |
+| `strategies.<name>.spend.runner_cap` | `amount` | `unset` | `scope` | the largest reward one dispatched task may carry; unset refuses none; deprecated for a taskmarket strategy, read as its network's block |
+| `strategies.<name>.evaluator` | `address` | `unset` | `scope` | deprecated: read as networks.<network>.evaluator for the strategy's network |
+| `strategies.<name>.project` | `integer` | `unset` | `scope` | deprecated: read as networks.<network>.project for the strategy's network |
+| `strategies.<name>.review_reward` | `amount` | `unset` | `scope` | deprecated: read as networks.<network>.review_reward for the strategy's network |
+| `strategies.<name>.spend.budget` | `amount` | `unset` | `scope` | the most podio confirms in payouts under this strategy, all tasks together; unset refuses none; deprecated for a taskmarket strategy, read as its network's block |
 | `strategies.<name>.payout` | `enum` | `confirm` | `scope` | confirm: the market pays only when podio task confirm does; auto: the market pays on its own and confirm verifies |
 | `hosts.connect_timeout` | `duration` | `6s` | `scope` | how long ssh waits to connect to a host |
 | `hosts.probe_timeout` | `duration` | `25s` | `scope` | how long one host's health probe may run |
@@ -122,6 +128,8 @@ By default the tool guard records a write its thread's profile would refuse (`gu
 The scope settings the running engine kept at the top of the store's meta (`title` to `release` in the table) keep those names and that place, so the page and the store's ownership checks read them where they always did.
 
 `strategies.<name>.trust.rule` was `strategies.<name>.trust`: the floors nest under `trust` (RFC-6 section 4), so the rule moved beside them. A rule stored under the old name is read as the new one, and moves there when a key under `trust` is set.
+
+`strategies.<name>.project`, `evaluator`, `review_reward`, `spend.runner_cap` and `spend.budget` were set once per strategy. A Task Market strategy reads them per network, from `strategies.<name>.networks.<network>.*` ([task.md](task.md#one-strategy-many-networks)); the flat keys are read as the block of the strategy's `network`, and a block for that network wins over them. `podio config` and `podio config --defaults` list the flat keys a taskmarket strategy still sets under `deprecated` (`{key, use}`), and `podio config get` marks one with `deprecated`. A command provider's `spend.*` stay flat.
 
 `audit.level` was `audit.strategy` (RFC-6). The old name is read as an alias wherever the new one is absent, and the repo config schema accepts both; setting both to different values is an error.
 

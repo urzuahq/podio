@@ -832,7 +832,7 @@ fn panel_floor_check(
                 None,
             ));
         }
-        let strategy = strategy::resolve(text(row, "executor"), meta).map_err(|e| (e, None))?;
+        let strategy = strategy::for_row(row, meta).map_err(|e| (e, None))?;
         let policy = policy_for(&strategy, class);
         evidence["policy"] = policy.to_value();
         if members.is_empty() {
@@ -908,7 +908,7 @@ fn floor_check(row: &Value, recorded: Option<&Value>, meta: &Map<String, Value>)
                 None,
             ));
         }
-        let strategy = strategy::resolve(text(row, "executor"), meta).map_err(|e| (e, None))?;
+        let strategy = strategy::for_row(row, meta).map_err(|e| (e, None))?;
         let policy = policy_for(&strategy, class);
         evidence["policy"] = policy.to_value();
         let Some(review) = recorded else {
@@ -974,7 +974,7 @@ mod tests {
 
     #[test]
     fn the_default_floor_is_five_jobs_and_three_stars() {
-        let s = strategy::resolve("outsourced", &Map::new()).unwrap();
+        let s = strategy::resolve("outsourced", &Map::new(), strategy::On::Pinned("base")).unwrap();
         let floor = floor_for(&s, "standard");
         assert_eq!(
             floor,
@@ -1007,7 +1007,7 @@ mod tests {
             "routine": {"floor": {"min_completed_jobs": 1, "min_rating": 2.5}},
             "solo": {"reviewer": "named", "reviewers": ["0xA"]}
         }}}}}));
-        let s = strategy::resolve("outsourced", &m).unwrap();
+        let s = strategy::resolve("outsourced", &m, strategy::On::Pinned("base")).unwrap();
         assert_eq!(
             floor_for(&s, "standard"),
             Floor {
@@ -1094,7 +1094,7 @@ mod tests {
         let m = meta(json!({"strategies": {"outsourced": {"trust": {
             "worker_floor": {"min_completed_jobs": 3, "min_rating": 4},
             "classes": {"guarded": {"worker_floor": {"min_completed_jobs": 10}}}}}}}));
-        let s = strategy::resolve("outsourced", &m).unwrap();
+        let s = strategy::resolve("outsourced", &m, strategy::On::Pinned("base")).unwrap();
         let guarded = policy_for(&s, "guarded");
         assert_eq!(
             guarded.worker_floor,
@@ -1116,16 +1116,19 @@ mod tests {
             policy_for(&s, "standard").worker_floor.min_completed_jobs,
             Some(3)
         );
-        let none = strategy::resolve("outsourced", &Map::new()).unwrap();
+        let none =
+            strategy::resolve("outsourced", &Map::new(), strategy::On::Pinned("base")).unwrap();
         assert_eq!(
             policy_for(&none, "standard").dispatched()["track_record"],
             Value::Null
         );
         let bad = meta(json!({"strategies": {"outsourced": {"trust": {
             "worker_floor": {"min_completed_jobs": 0}}}}}));
-        assert!(strategy::resolve("outsourced", &bad)
-            .unwrap_err()
-            .contains("worker_floor.min_completed_jobs"));
+        assert!(
+            strategy::resolve("outsourced", &bad, strategy::On::Pinned("base"))
+                .unwrap_err()
+                .contains("worker_floor.min_completed_jobs")
+        );
     }
 
     #[test]
@@ -1134,7 +1137,7 @@ mod tests {
             let m = meta(
                 json!({"strategies": {"tm": {"kind": "outsourced", "trust": {"classes": {"c": class}}}}}),
             );
-            strategy::resolve("tm", &m).unwrap_err()
+            strategy::resolve("tm", &m, strategy::On::Pinned("base")).unwrap_err()
         };
         assert!(bad(json!({"reviewer": "named"}))
             .contains("needs strategies.tm.trust.classes.c.reviewers"));

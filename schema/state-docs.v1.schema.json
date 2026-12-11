@@ -642,6 +642,9 @@
         },
         "project": {"type": ["integer", "null"], "minimum": 1},
         "review_reward": {"type": ["string", "null"], "minLength": 1},
+        "network": {"type": ["string", "null"], "minLength": 1},
+        "token": {"type": ["string", "null"], "minLength": 1},
+        "network_override": {"type": "boolean"},
         "review_accept": {
           "type": "object",
           "required": ["submission", "worker", "key", "by", "at"],

@@ -63,6 +63,18 @@ fn main() {
             the_network_and_cli_come_from_config,
         ),
         (
+            "a_dispatch_names_its_network_or_is_refused",
+            a_dispatch_names_its_network_or_is_refused,
+        ),
+        (
+            "rows_without_a_pin_run_where_they_were_dispatched",
+            rows_without_a_pin_run_where_they_were_dispatched,
+        ),
+        (
+            "each_network_has_its_own_budget_and_keeps_its_tasks",
+            each_network_has_its_own_budget_and_keeps_its_tasks,
+        ),
+        (
             "a_command_provider_speaks_the_same_protocol",
             a_command_provider_speaks_the_same_protocol,
         ),
@@ -1290,6 +1302,15 @@ impl Env {
                 script.to_str().unwrap(),
             ],
         );
+        e.ok(
+            "central",
+            &[
+                "config",
+                "set",
+                "strategies.outsourced.network",
+                "base-sepolia",
+            ],
+        );
         e
     }
 
@@ -1824,8 +1845,329 @@ fn the_network_and_cli_come_from_config() {
         "central",
         &["config", "set", "strategies.outsourced.network", "mars"],
     );
-    let r = e.refused("central", &["task", "status", "A"]);
-    assert!(r.contains("Unknown network: mars"), "{r}");
+    let s = e.ok("central", &["task", "status", "A"]);
+    assert_eq!(s["state"], "dispatched", "{s}");
+    let calls = e.calls();
+    assert_eq!(
+        arg_after(calls.last().unwrap(), "--network"),
+        "base",
+        "the row's network, not the scope's now"
+    );
+    let r = e.refused(
+        "central",
+        &[
+            "task",
+            "dispatch",
+            &e.task_file("C", &json!({})),
+            "--strategy",
+            "outsourced",
+            "--domain",
+            "api",
+        ],
+    );
+    assert!(r.contains("network mars"), "{r}");
+}
+
+const GATED: &str = "taskmarket-review-gated";
+
+/// `taskmarket-review-gated`: one strategy with a block per network and no network chosen.
+fn use_gated(e: &Env) {
+    let cli = e.dir.join("taskmarket");
+    for (k, v) in [
+        ("kind", "outsourced"),
+        ("cli", cli.to_str().unwrap()),
+        ("networks.base-sepolia.spend.runner_cap", "5"),
+        ("networks.base.spend.runner_cap", "5"),
+    ] {
+        e.ok(
+            "central",
+            &["config", "set", &format!("strategies.{GATED}.{k}"), v],
+        );
+    }
+}
+
+fn dispatch_gated(e: &Env, id: &str, network: Option<&str>) -> Output {
+    let file = e.task_file(id, &json!({}));
+    let mut args = vec![
+        "task",
+        "dispatch",
+        &file,
+        "--strategy",
+        GATED,
+        "--domain",
+        "api",
+    ];
+    if let Some(n) = network {
+        args.extend(["--network", n]);
+    }
+    e.run("central", &args)
+}
+
+fn a_dispatch_names_its_network_or_is_refused() {
+    let e = Env::new("network-chosen");
+    use_gated(&e);
+    let o = dispatch_gated(&e, "N", None);
+    assert_eq!(o.status.code(), Some(1), "no network is refused");
+    let r = String::from_utf8_lossy(&o.stderr).to_string();
+    assert!(r.contains("names no network"), "{r}");
+    let o = dispatch_gated(&e, "N", Some("solana"));
+    assert_eq!(
+        o.status.code(),
+        Some(1),
+        "a network with no block is refused"
+    );
+    let r = String::from_utf8_lossy(&o.stderr).to_string();
+    assert!(r.contains("no block for network solana"), "{r}");
+    assert!(e.calls().is_empty(), "nothing posted: {:?}", e.calls());
+    e.refused("central", &["task", "show", "N"]);
+
+    let d = line(&dispatch_gated(&e, "A", Some("base")));
+    assert_eq!(
+        (&d["network"], &d["network_override"]),
+        (&json!("base"), &json!(true)),
+        "{d}"
+    );
+    let row = e.ok("central", &["task", "show", "A"]);
+    assert_eq!(
+        (&row["network"], &row["token"], &row["network_override"]),
+        (&json!("base"), &json!("USDC"), &json!(true)),
+        "{row}"
+    );
+    assert_eq!(
+        arg_after(&e.calls()[0], "--network"),
+        "base",
+        "posted on --network"
+    );
+
+    e.ok(
+        "central",
+        &[
+            "config",
+            "set",
+            &format!("strategies.{GATED}.network"),
+            "base-sepolia",
+        ],
+    );
+    line(&dispatch_gated(&e, "B", None));
+    let row = e.ok("central", &["task", "show", "B"]);
+    assert_eq!(
+        (&row["network"], &row["network_override"]),
+        (&json!("base-sepolia"), &json!(false)),
+        "{row}"
+    );
+
+    e.ok(
+        "central",
+        &[
+            "config",
+            "set",
+            &format!("strategies.{GATED}.network"),
+            "base",
+        ],
+    );
+    e.ok("central", &["task", "status", "B"]);
+    e.ok("central", &["task", "cancel", "B"]);
+    e.ok("central", &["task", "status", "A"]);
+    let calls = e.calls();
+    let nets: Vec<&str> = calls[2..]
+        .iter()
+        .map(|c| arg_after(c, "--network"))
+        .collect();
+    assert!(
+        nets.len() >= 3 && nets[..nets.len() - 1].iter().all(|n| *n == "base-sepolia"),
+        "B's status and cancel stay on the network it was dispatched on: {nets:?}"
+    );
+    assert_eq!(nets.last(), Some(&"base"), "A stays on base");
+    let c = e.ok("central", &["config"]);
+    assert!(c.get("deprecated").is_none(), "{c}");
+}
+
+fn store(e: &Env) -> podio_state::Store {
+    podio_state::Store::open(e.dir.join("state/t/state.db"), "t").unwrap()
+}
+
+/// Strips the network pin from `id`'s row, as a row dispatched before it was recorded.
+fn unpinned(e: &Env, id: &str) {
+    store(e)
+        .edit(&podio_state::Actor::Central, |st| {
+            let row = st
+                .get_mut(podio_state::Collection::Tasks, id)
+                .and_then(Value::as_object_mut)
+                .unwrap();
+            for k in ["network", "token", "network_override"] {
+                row.remove(k);
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+fn rows_without_a_pin_run_where_they_were_dispatched() {
+    let e = Env::new("network-old-rows");
+    let dispatch = |id: &str| {
+        let file = e.task_file(id, &json!({}));
+        e.ok(
+            "central",
+            &[
+                "task",
+                "dispatch",
+                &file,
+                "--strategy",
+                "outsourced",
+                "--domain",
+                "api",
+            ],
+        )
+    };
+    dispatch("A");
+    dispatch("B");
+    e.ok("central", &["task", "status", "A"]);
+    unpinned(&e, "A");
+    unpinned(&e, "B");
+    let row = e.ok("central", &["task", "show", "A"]);
+    assert!(
+        row.get("network").is_none() && row["market"].get("network").is_none(),
+        "{row}"
+    );
+    e.ok("central", &["task", "status", "A"]);
+    assert_eq!(
+        arg_after(e.calls().last().unwrap(), "--network"),
+        "base-sepolia",
+        "its dispatch's market.network went with the first status; the scope's network is base-sepolia"
+    );
+    e.ok(
+        "central",
+        &["config", "set", "strategies.outsourced.network", "base"],
+    );
+    e.ok("central", &["task", "status", "B"]);
+    assert_eq!(
+        arg_after(e.calls().last().unwrap(), "--network"),
+        "base-sepolia",
+        "B's dispatch recorded market.network"
+    );
+    e.ok("central", &["task", "status", "A"]);
+    assert_eq!(
+        arg_after(e.calls().last().unwrap(), "--network"),
+        "base",
+        "A kept nothing, so it runs where the provider always ran it: the scope's network"
+    );
+}
+
+fn panel_run_on(e: &Env, id: &str, network: &str) -> (String, String) {
+    let file = e.task_file(
+        id,
+        &json!({"class": "guarded", "reward": {"amount": "1.5", "currency": "OUSD"}}),
+    );
+    let d = e.ok(
+        "central",
+        &[
+            "task",
+            "dispatch",
+            &file,
+            "--strategy",
+            "wf",
+            "--domain",
+            "api",
+            "--network",
+            network,
+        ],
+    );
+    let run = d["handle"].as_str().unwrap().to_string();
+    let work = run_of(e, &run)["work"].as_str().unwrap().to_string();
+    let sub = worker_submits(&e.market(), &work, "example/app", 7, WORKER);
+    (run, sub)
+}
+
+fn panel_settles(e: &Env, id: &str, run: &str, sub: &str) {
+    panel_delivers(
+        e,
+        run,
+        &[
+            (PANEL[0], whole(sub)),
+            (PANEL[1], whole(sub)),
+            (PANEL[2], whole(sub)),
+        ],
+    );
+    e.ok("central", &["task", "collect", id]);
+    let o = settle(e, &panel_settlement(e, id, &PANEL, sub));
+    assert_eq!(o.status.code(), Some(0), "{}", line(&o));
+}
+
+fn each_network_has_its_own_budget_and_keeps_its_tasks() {
+    let e = Env::new("network-budget");
+    use_panel(&e, "2");
+    let c = e.ok("central", &["config"]);
+    let old: Vec<&str> = c["deprecated"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|d| d["key"].as_str())
+        .collect();
+    assert_eq!(
+        old,
+        ["strategies.wf.project", "strategies.wf.review_reward"],
+        "{c}"
+    );
+    assert_eq!(
+        c["deprecated"][0]["use"], "strategies.wf.networks.tempo-testnet.project",
+        "read as the scope network's block"
+    );
+    for net in ["tempo-testnet", "tempo"] {
+        for (k, v) in [
+            ("project", "7"),
+            ("review_reward", "0.2"),
+            ("spend.budget", "2"),
+        ] {
+            e.ok(
+                "central",
+                &[
+                    "config",
+                    "set",
+                    &format!("strategies.wf.networks.{net}.{k}"),
+                    v,
+                ],
+            );
+        }
+    }
+    let (run, sub) = panel_run(&e, "P-1");
+    panel_settles(&e, "P-1", &run, &sub);
+    let p = e.ok("central", &["task", "confirm", "P-1"]);
+    assert_eq!(p["payout"]["state"], "verified", "{p}");
+
+    let (run, sub) = panel_run_on(&e, "P-2", "tempo");
+    let row = e.ok("central", &["task", "show", "P-2"]);
+    assert_eq!(
+        (&row["network"], &row["token"], &row["project"]),
+        (&json!("tempo"), &json!("OUSD"), &json!(7)),
+        "{row}"
+    );
+    panel_settles(&e, "P-2", &run, &sub);
+    e.ok(
+        "central",
+        &["config", "set", "strategies.wf.networks.tempo.project", "8"],
+    );
+    let before = e.calls().len();
+    let p = e.ok("central", &["task", "confirm", "P-2"]);
+    assert_eq!(
+        p["payout"]["state"], "verified",
+        "tempo's budget holds only this run's 1.7; pooled with tempo-testnet's it would be over 2: {p}"
+    );
+    let calls = e.calls();
+    assert!(
+        calls[before..]
+            .iter()
+            .all(|c| arg_after(c, "--network") == "tempo"),
+        "confirm runs on the row's network"
+    );
+
+    let (run, sub) = panel_run(&e, "P-3");
+    panel_settles(&e, "P-3", &run, &sub);
+    let x = e.refusal(&["task", "confirm", "P-3"]);
+    assert_eq!(x["reason"], "over_budget", "{x}");
+    assert!(
+        x["error"].as_str().unwrap().contains("on tempo-testnet"),
+        "{x}"
+    );
 }
 
 fn civil(z: i64) -> (i64, u32, u32) {
