@@ -283,9 +283,10 @@ fn proposal(tm: &TaskMarket, run: &str, work: &str, limit: Duration) -> Result<V
         .or_else(|| list["payouts"].as_array())
         .cloned()
         .unwrap_or_default();
+    let work = Some(work.to_ascii_lowercase());
     Ok(all
         .into_iter()
-        .rfind(|p| lower(&p["taskId"]).as_deref() == Some(work.to_ascii_lowercase().as_str()))
+        .rfind(|p| lower(&p["taskId"]) == work || lower(&p["refund"]["taskId"]) == work)
         .unwrap_or(Value::Null))
 }
 
@@ -491,15 +492,76 @@ pub(super) fn accept_review(tm: &TaskMarket, run: &str, request: &Value, limit: 
     )
 }
 
-/// Cancels the run, then refunds its work task while it is still open.
+/// The run's pending refund of the work task, when it rejects exactly the live entries.
+fn refund_of(
+    tm: &TaskMarket,
+    run: &str,
+    work: &str,
+    live: &[&Value],
+    limit: Duration,
+) -> Result<Value, Refusal> {
+    let p = proposal(tm, run, work, limit)?;
+    let id = p["proposalId"].as_str().unwrap_or_default();
+    if p["kind"] != "refund" || p["status"] != "pending" || id.is_empty() || id.starts_with('-') {
+        return Err(Refusal {
+            message: format!(
+                "the review rejects work task {work}, but the run has no pending refund for it; \
+                 nothing was sent"
+            ),
+            detail: json!({"proposal": p}),
+        });
+    }
+    let pair = |worker: &Value, sub: &Value| (lower(worker), sub.as_str().map(str::to_string));
+    let mut want: Vec<_> = live
+        .iter()
+        .map(|s| pair(&s["workerAddress"], &s["id"]))
+        .collect();
+    let mut got: Vec<_> = p["refund"]["rejects"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|x| pair(&x["worker"], &x["submissionId"]))
+        .collect();
+    want.sort();
+    got.sort();
+    let ours = lower(&p["refund"]["taskId"]).as_deref() == Some(work.to_ascii_lowercase().as_str());
+    if !ours || want != got || got.iter().any(|(w, s)| w.is_none() || s.is_none()) {
+        return Err(mismatch(
+            format!(
+                "refund proposal {id} rejects {}, not the live entries of work task {work}; \
+                 nothing was sent",
+                p["refund"]
+            ),
+            json!({"proposal": p}),
+        ));
+    }
+    Ok(p)
+}
+
+/// Cancels the run, then refunds its work task while it is still open. An open work task with
+/// live entries is refunded only by confirming the run's refund proposal, after a reject review.
 pub(super) fn cancel(tm: &TaskMarket, run: &str, request: &Value, limit: Duration) -> Reply {
     let key = request["idempotency_key"].as_str();
     let r = read_run(tm, run, limit)?;
     let mut open_work = false;
     if let Some(work) = &r.work {
         let (task, subs) = task_and_entries(tm, work, limit)?;
-        let live = subs.iter().filter(|s| s["rejectedAt"].is_null()).count();
-        if live > 0 && task["status"] == "open" {
+        let live: Vec<&Value> = subs.iter().filter(|s| s["rejectedAt"].is_null()).collect();
+        let open = task["status"] == "open";
+        if !live.is_empty() && open && request["review"]["verdict"] == "reject" {
+            let p = refund_of(tm, run, work, &live, limit)?;
+            let id = p["proposalId"].as_str().unwrap_or_default();
+            let refunded = cli(
+                tm,
+                &["workflow", "payout", "confirm", id],
+                key_for(key, "work refund").as_deref(),
+                limit,
+            )?;
+            return Ok(json!({"state": "cancelled", "ref": refunded["txHash"],
+                             "market": {"proposal": id, "refund": refunded}}));
+        }
+        let live = live.len();
+        if live > 0 && open {
             return Err(Refusal::new(format!(
                 "work task {work} has {live} live entries, and the market refunds it only once \
                  they are settled or rejected; nothing was sent"

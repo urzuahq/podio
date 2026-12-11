@@ -965,9 +965,13 @@ pub(super) fn cancel(id: &str, ctx: &Ctx) -> Result<(), Failure> {
     );
     let sent = status["state"] != "cancelled";
     let reply = if sent {
+        let review = Some(&row["review"])
+            .filter(|r| r["handle"] == run.handle.as_str())
+            .cloned()
+            .unwrap_or(Value::Null);
         run.call(
             Verb::Cancel,
-            &json!({"handle": run.handle, "idempotency_key": key}),
+            &json!({"handle": run.handle, "idempotency_key": key, "review": review}),
         )
         .map_err(|r| {
             said(
