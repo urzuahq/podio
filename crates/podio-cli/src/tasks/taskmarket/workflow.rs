@@ -3,14 +3,16 @@
 //! `review` step taken by an eligible reviewer the market holds to the class's floor
 //! (`requireTrackRecord`), accepted by the owner (`reviewAccept: owner`) and paid out only when the
 //! owner confirms the review's proposal (`payout: confirm`). The owner is podio: it accepts the
-//! review and confirms the payout only after its own checks.
+//! review and confirms the payout only after its own checks. A panel class's review step is
+//! instead a verifier panel the market's runner accepts once a quorum agrees (`reviewAccept:
+//! auto`); podio checks each member and the agreement itself before it confirms the payout.
 
 use std::time::Duration;
 
 use serde_json::{json, Value};
 
 use super::super::adapter::{Refusal, Reply, PAYOUT_MISMATCH};
-use super::super::review::REVIEWER_BELOW_FLOOR;
+use super::super::review::{Floor, ReviewerTrust, REVIEWER_BELOW_FLOOR};
 use super::super::strategy::TaskMarket;
 use super::{
     base_units, cli, entries, lower, market, payout, posting, state_of, task_and_entries, token,
@@ -34,17 +36,113 @@ fn below(message: String, detail: Value) -> Refusal {
     Refusal { message, detail }
 }
 
-/// The review step's reviewer: an eligible one, held by the market to the class's floor. Refused
-/// when the class names its reviewers, or when the floor the document carries is under podio's.
-fn reviewer(policy: &Value) -> Result<Value, Refusal> {
-    let kind = policy["reviewer"].as_str().unwrap_or("any");
-    if kind != "any" {
+const PANEL_MIN: usize = 2;
+const PANEL_MAX: usize = 10;
+
+/// A panel class's wallets and quorum, as Task Market takes them: 2 to 10 distinct wallets and
+/// a quorum from a majority up to all of them (unset is all of them).
+fn panel_shape(policy: &Value) -> Result<(Vec<String>, u64), Refusal> {
+    let class = policy["class"].as_str().unwrap_or_default();
+    let wallets: Vec<String> = policy["reviewers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect();
+    let n = wallets.len();
+    if !(PANEL_MIN..=PANEL_MAX).contains(&n) {
         return Err(Refusal::new(format!(
-            "class {} names {kind} reviewers; a project workflow's review step takes an eligible \
-             reviewer, so set the class's reviewer to any",
-            policy["class"].as_str().unwrap_or_default()
+            "class {class}'s panel has {n} reviewers; Task Market takes {PANEL_MIN} to {PANEL_MAX}"
         )));
     }
+    if let Some(w) = wallets.iter().find(|w| !super::is_address(w)) {
+        return Err(Refusal::new(format!(
+            "class {class}'s panel names {w}, not a 0x wallet address"
+        )));
+    }
+    let mut seen: Vec<String> = wallets.iter().map(|w| w.to_ascii_lowercase()).collect();
+    seen.sort();
+    seen.dedup();
+    if seen.len() != n {
+        return Err(Refusal::new(format!(
+            "class {class}'s panel names a wallet twice"
+        )));
+    }
+    let quorum = policy["quorum"].as_u64().unwrap_or(n as u64);
+    let least = (n / 2 + 1) as u64;
+    if !(least..=n as u64).contains(&quorum) {
+        return Err(Refusal::new(format!(
+            "class {class}'s quorum is {quorum}; for a panel of {n} Task Market takes {least} to {n}"
+        )));
+    }
+    Ok((wallets, quorum))
+}
+
+/// A panel review step's reviewer, once every listed wallet meets the class's floor on its
+/// counted record; the market doesn't hold a panel to `requireTrackRecord`.
+fn panel(tm: &TaskMarket, policy: &Value, limit: Duration) -> Result<Value, Refusal> {
+    let (wallets, quorum) = panel_shape(policy)?;
+    let f = &policy["floor"];
+    let (Some(min_completed_jobs), Some(min_rating)) =
+        (f["min_completed_jobs"].as_u64(), f["min_rating"].as_f64())
+    else {
+        return Err(below(
+            "the dispatch carries no reviewer floor to hold the panel to; nothing was posted"
+                .into(),
+            json!({"floor": f}),
+        ));
+    };
+    let floor = Floor {
+        min_completed_jobs,
+        min_rating,
+    };
+    let mut records = Vec::new();
+    let mut short = Vec::new();
+    for w in &wallets {
+        let record = trust_of(tm, w, limit)?;
+        match ReviewerTrust::from_value(&record) {
+            Ok(t) => {
+                if let Err(r) = floor.admits(&t) {
+                    short.push(format!("{w}: {}", r.message));
+                }
+            }
+            Err(_) => short.push(format!("{w}: no counted track record")),
+        }
+        records.push(json!({"reviewer": w, "reviewer_trust": record}));
+    }
+    if !short.is_empty() {
+        return Err(below(
+            format!(
+                "every panel member must meet class {}'s floor of {} completed jobs and a rating \
+                 of {}, and {}; nothing was posted",
+                policy["class"].as_str().unwrap_or_default(),
+                floor.min_completed_jobs,
+                floor.min_rating,
+                short.join("; ")
+            ),
+            json!({"floor": policy["floor"], "panel": records}),
+        ));
+    }
+    Ok(json!({"kind": "panel", "wallets": wallets, "quorum": quorum}))
+}
+
+/// The review step's reviewer: a panel for a panel class, else an eligible one, held by the
+/// market to the class's floor. Refused for a named class, or when the floor the document
+/// carries is under podio's.
+fn reviewer(tm: &TaskMarket, policy: &Value, limit: Duration) -> Result<Value, Refusal> {
+    match policy["reviewer"].as_str().unwrap_or("any") {
+        "any" => eligible(policy),
+        "panel" => panel(tm, policy, limit),
+        kind => Err(Refusal::new(format!(
+            "class {} names {kind} reviewers; a project workflow's review step takes an eligible \
+             reviewer or a panel, so set the class's reviewer to any or panel",
+            policy["class"].as_str().unwrap_or_default()
+        ))),
+    }
+}
+
+fn eligible(policy: &Value) -> Result<Value, Refusal> {
     let required = &policy["require_track_record"];
     let floor = &policy["floor"];
     let detail = json!({"floor": floor, "require_track_record": required});
@@ -84,8 +182,14 @@ fn review_brief(post: &Posting) -> String {
     )
 }
 
-/// The workflow document: the task, gated by its review.
+/// The workflow document: the task, gated by its review. A panel's review is a bounty its
+/// members each enter, accepted by the market's runner once a quorum agrees.
 fn document(post: &Posting, review_units: u128, reviewer: Value, worker_floor: &Value) -> Value {
+    let (accept, mode) = if reviewer["kind"] == "panel" {
+        ("auto", "bounty")
+    } else {
+        ("owner", "claim")
+    };
     let mut work = json!({
         "description": post.text, "reward": post.units.to_string(),
         "duration": post.hours.parse::<u64>().unwrap_or(1), "mode": "bounty",
@@ -101,9 +205,9 @@ fn document(post: &Posting, review_units: u128, reviewer: Value, worker_floor: &
             {"id": WORK, "task": work},
             {"id": REVIEW, "task": {
                 "description": review_brief(post), "reward": review_units.to_string(),
-                "duration": post.hours.parse::<u64>().unwrap_or(1), "mode": "claim",
+                "duration": post.hours.parse::<u64>().unwrap_or(1), "mode": mode,
              },
-             "startWhen": "closed", "reviewer": reviewer, "reviewAccept": "owner", "payout": "confirm"},
+             "startWhen": "closed", "reviewer": reviewer, "reviewAccept": accept, "payout": "confirm"},
         ]},
     })
 }
@@ -140,7 +244,7 @@ pub(super) fn dispatch(tm: &TaskMarket, request: &Value, limit: Duration) -> Rep
         }
     }
     let policy = &request["review"];
-    let reviewer = reviewer(policy)?;
+    let reviewer = reviewer(tm, policy, limit)?;
     let brief = review_brief(&post);
     if brief.chars().count() > DESCRIPTION_MAX {
         return Err(Refusal::new(format!(
@@ -351,8 +455,177 @@ fn live(subs: &[Value]) -> Option<&Value> {
         .max_by(|a, b| a["submittedAt"].as_str().cmp(&b["submittedAt"].as_str()))
 }
 
-pub(super) fn collect(tm: &TaskMarket, run: &str, limit: Duration) -> Reply {
+/// A member's `payout-recommendation.json`, as its `payout` pairs of submission and share in
+/// order; None when it delivered none that reads.
+fn recommendation(sub: &Value) -> Option<Vec<(String, u64)>> {
+    let doc = sub["artifacts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|a| a["details"]["name"] == RECOMMENDATION)
+        .find_map(|a| match &a["details"]["content"] {
+            Value::String(s) => serde_json::from_str::<Value>(s).ok(),
+            v if v.is_object() => Some(v.clone()),
+            _ => None,
+        })?;
+    let mut pairs = doc["payout"]
+        .as_array()?
+        .iter()
+        .map(|p| {
+            Some((
+                p["submissionId"].as_str()?.to_string(),
+                p["share"].as_u64()?,
+            ))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    pairs.sort();
+    Some(pairs)
+}
+
+/// A recommendation as a review: no winner is a reject, one with the whole reward an approve of
+/// it, anything else a split.
+fn verdict_of(pairs: &[(String, u64)]) -> (&'static str, Value) {
+    match pairs {
+        [] => ("reject", Value::Null),
+        [(s, FULL_SHARE)] => ("approve", json!(s)),
+        _ => ("partial", Value::Null),
+    }
+}
+
+/// The panel's review: each listed member's latest recommendation, whether it entered the work,
+/// and its counted record; and the agreement of at least `quorum` members who didn't enter the
+/// work on the same winners and shares, if there is one.
+fn panel_review(
+    tm: &TaskMarket,
+    policy: &Value,
+    r: &Run,
+    work_subs: &[Value],
+    review_subs: &[Value],
+    p: &Value,
+    limit: Duration,
+) -> Result<Value, Refusal> {
+    let wallets: Vec<&str> = policy["reviewers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let quorum = policy["quorum"].as_u64().unwrap_or(wallets.len() as u64);
+    let worker_of = |sub: &str| {
+        work_subs
+            .iter()
+            .find(|s| s["id"] == sub)
+            .map_or(Value::Null, |s| s["workerAddress"].clone())
+    };
+    let winners = |pairs: &[(String, u64)]| -> Value {
+        pairs
+            .iter()
+            .map(|(s, share)| json!({"submission": s, "worker": worker_of(s), "share": share}))
+            .collect()
+    };
+    let mine = |w: &str, s: &Value| lower(&s["workerAddress"]).as_deref() == Some(w);
+    let mut members = Vec::new();
+    let mut votes: Vec<(String, Vec<(String, u64)>)> = Vec::new();
+    for wallet in &wallets {
+        let w = wallet.to_ascii_lowercase();
+        let latest = review_subs
+            .iter()
+            .filter(|s| mine(&w, s))
+            .max_by(|a, b| a["submittedAt"].as_str().cmp(&b["submittedAt"].as_str()));
+        let entered = work_subs
+            .iter()
+            .any(|s| mine(&w, s) && s["rejectedAt"].is_null());
+        let pairs = latest.and_then(recommendation);
+        let (verdict, submission) = pairs.as_deref().map_or(("none", Value::Null), verdict_of);
+        if let (Some(pairs), false) = (&pairs, entered) {
+            votes.push(((*wallet).to_string(), pairs.clone()));
+        }
+        members.push(json!({
+            "reviewer": wallet, "review_submission": latest.map(|s| s["id"].clone()),
+            "verdict": verdict, "submission": submission,
+            "winners": pairs.as_deref().map(winners), "entered": entered,
+            "trust": trust_of(tm, wallet, limit)?,
+        }));
+    }
+    let agreement = votes
+        .iter()
+        .map(|(_, pairs)| {
+            let who: Vec<&str> = votes
+                .iter()
+                .filter(|(_, other)| other == pairs)
+                .map(|(w, _)| w.as_str())
+                .collect();
+            (pairs, who)
+        })
+        .filter(|(_, who)| who.len() as u64 >= quorum)
+        .max_by_key(|(_, who)| who.len())
+        .map_or(Value::Null, |(pairs, who)| {
+            let (verdict, submission) = verdict_of(pairs);
+            json!({"members": who, "verdict": verdict, "submission": submission,
+                   "winners": winners(pairs)})
+        });
+    let auto_accept = r.view["steps"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|s| s["stepId"] == REVIEW)
+        .next_back()
+        .map_or(Value::Null, |s| s["autoAccept"].clone());
+    Ok(json!({
+        "quorum": quorum, "wallets": wallets, "auto_accept": auto_accept,
+        "proposal": if p.is_null() { Value::Null } else { json!({"id": p["proposalId"], "status": p["status"]}) },
+        "members": members, "agreement": agreement,
+    }))
+}
+
+fn collect_panel(tm: &TaskMarket, run: &str, r: Run, policy: &Value, limit: Duration) -> Reply {
+    let mut m = run_market(&r);
+    let Some(work) = r.work.clone() else {
+        return Ok(json!({
+            "state": "open", "deliverable": null, "submissions": [], "review": null,
+            "payout": null, "reviewer_trust": null, "payout_mode": "confirm", "market": m,
+        }));
+    };
+    let (task, subs) = task_and_entries(tm, &work, limit)?;
+    let p = proposal(tm, run, &work, limit)?;
+    let review_subs = match &r.review {
+        Some(id) => task_and_entries(tm, id, limit)?.1,
+        None => Vec::new(),
+    };
+    let panel = panel_review(tm, policy, &r, &subs, &review_subs, &p, limit)?;
+    let won = panel["agreement"]["submission"]
+        .as_str()
+        .map(str::to_string)
+        .or_else(|| super::winner(&task, &subs));
+    let (submissions, deliverable) = entries(&subs, won.as_deref());
+    m["work"] = market(&task);
+    if !p.is_null() {
+        m["proposal"] = json!({"id": p["proposalId"], "status": p["status"], "kind": p["kind"],
+                               "winners": p["accept"]["winners"], "reason": p["reason"]});
+    }
+    let mut paid = payout(&task, token(&tm.network)?);
+    if paid.is_null() && p.is_object() {
+        paid = proposed(&p);
+    }
+    Ok(json!({
+        "state": state_of(&task)?,
+        "deliverable": deliverable,
+        "submissions": submissions,
+        "review": null,
+        "panel": panel,
+        "payout": paid,
+        "reviewer_trust": null,
+        "payout_mode": "confirm",
+        "market": m,
+    }))
+}
+
+pub(super) fn collect(tm: &TaskMarket, run: &str, request: &Value, limit: Duration) -> Reply {
     let r = read_run(tm, run, limit)?;
+    let policy = &request["review"];
+    if policy["reviewer"] == "panel" {
+        return collect_panel(tm, run, r, policy, limit);
+    }
     let mut m = run_market(&r);
     let Some(work) = r.work.clone() else {
         return Ok(json!({
@@ -633,18 +906,68 @@ mod tests {
     #[test]
     fn the_review_step_takes_an_eligible_reviewer_at_the_class_floor() {
         assert_eq!(
-            reviewer(&policy(json!({}))).unwrap(),
+            eligible(&policy(json!({}))).unwrap(),
             json!({"kind": "eligible", "requireTrackRecord": {"minCompletedJobs": 5, "minRating": 3.0}})
         );
-        let under = reviewer(&policy(
+        let under = eligible(&policy(
             json!({"require_track_record": {"minCompletedJobs": 4, "minRating": 3.0}}),
         ))
         .unwrap_err();
         assert_eq!(under.detail["reason"], REVIEWER_BELOW_FLOOR, "{under:?}");
-        let none = reviewer(&policy(json!({"require_track_record": null}))).unwrap_err();
+        let none = eligible(&policy(json!({"require_track_record": null}))).unwrap_err();
         assert_eq!(none.detail["reason"], REVIEWER_BELOW_FLOOR, "{none:?}");
-        let named = reviewer(&policy(json!({"reviewer": "named"}))).unwrap_err();
-        assert!(named.message.contains("eligible"), "{}", named.message);
+    }
+
+    #[test]
+    fn a_panel_is_sized_as_the_market_takes_it() {
+        let w = |n: u8| format!("0x{n:040x}");
+        let panel = |wallets: Vec<String>, quorum: Value| {
+            panel_shape(&policy(
+                json!({"reviewer": "panel", "reviewers": wallets, "quorum": quorum}),
+            ))
+        };
+        assert_eq!(
+            panel(vec![w(1), w(2), w(3)], json!(2)).unwrap(),
+            (vec![w(1), w(2), w(3)], 2)
+        );
+        assert_eq!(panel(vec![w(1), w(2), w(3)], Value::Null).unwrap().1, 3);
+        let low = panel(vec![w(1), w(2), w(3)], json!(1)).unwrap_err();
+        assert!(low.message.contains("takes 2 to 3"), "{}", low.message);
+        let even = panel(vec![w(1), w(2), w(3), w(4)], json!(2)).unwrap_err();
+        assert!(even.message.contains("takes 3 to 4"), "{}", even.message);
+        let one = panel(vec![w(1)], json!(1)).unwrap_err();
+        assert!(one.message.contains("takes 2 to 10"), "{}", one.message);
+        let many = panel((1..=11).map(w).collect(), json!(6)).unwrap_err();
+        assert!(many.message.contains("has 11"), "{}", many.message);
+        let twice = panel(
+            vec![w(1), w(1).to_uppercase().replace("0X", "0x")],
+            json!(2),
+        );
+        assert!(twice.unwrap_err().message.contains("twice"));
+        let bad = panel(vec![w(1), "alice".into()], json!(2)).unwrap_err();
+        assert!(bad.message.contains("not a 0x wallet"), "{}", bad.message);
+    }
+
+    #[test]
+    fn a_recommendation_reads_its_payout_in_order() {
+        let sub = |content: Value| json!({"artifacts": [{"kind": "file", "details": {"name": RECOMMENDATION, "content": content}}]});
+        let doc = json!({"payout": [{"submissionId": "s2", "share": 4000},
+                                    {"submissionId": "s1", "share": 6000}], "ranking": ["s1"]});
+        let pairs = vec![("s1".to_string(), 6000), ("s2".to_string(), 4000)];
+        assert_eq!(recommendation(&sub(doc.clone())), Some(pairs.clone()));
+        assert_eq!(recommendation(&sub(json!(doc.to_string()))), Some(pairs));
+        assert_eq!(recommendation(&sub(json!({"payout": []}))), Some(vec![]));
+        assert_eq!(
+            recommendation(&sub(json!({"payout": [{"share": 1}]}))),
+            None
+        );
+        assert_eq!(recommendation(&json!({"artifacts": []})), None);
+        assert_eq!(
+            verdict_of(&[("s1".into(), FULL_SHARE)]),
+            ("approve", json!("s1"))
+        );
+        assert_eq!(verdict_of(&[]).0, "reject");
+        assert_eq!(verdict_of(&[("s1".into(), 5000)]).0, "partial");
     }
 
     #[test]

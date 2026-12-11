@@ -174,6 +174,31 @@ fn main() {
             "confirm_waits_briefly_for_the_payout_it_sent",
             confirm_waits_briefly_for_the_payout_it_sent,
         ),
+        (
+            "a_panel_class_posts_a_verifier_panel",
+            a_panel_class_posts_a_verifier_panel,
+        ),
+        (
+            "a_panel_member_below_the_floor_stops_dispatch",
+            a_panel_member_below_the_floor_stops_dispatch,
+        ),
+        (
+            "two_of_three_agreeing_settles_and_pays",
+            two_of_three_agreeing_settles_and_pays,
+        ),
+        ("a_dissenter_is_not_counted", a_dissenter_is_not_counted),
+        (
+            "a_member_who_entered_the_work_is_not_counted",
+            a_member_who_entered_the_work_is_not_counted,
+        ),
+        (
+            "no_quorum_means_confirm_sends_nothing",
+            no_quorum_means_confirm_sends_nothing,
+        ),
+        (
+            "a_proposal_other_than_the_panels_agreement_is_refused",
+            a_proposal_other_than_the_panels_agreement_is_refused,
+        ),
     ];
     let filter: Vec<String> = std::env::args()
         .skip(1)
@@ -649,6 +674,36 @@ mod mock {
             if r["kind"] == "eligible" && !r["requireTrackRecord"].is_object() {
                 return Err("An eligible reviewer names at least one requirement".into());
             }
+            if r["kind"] == "panel" {
+                let wallets: Vec<String> = r["wallets"]
+                    .as_array()
+                    .map(|w| {
+                        w.iter()
+                            .filter_map(|x| x.as_str().map(str::to_lowercase))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let n = wallets.len();
+                if !(2..=10).contains(&n) {
+                    return Err("panel_wallet_count: a panel has 2 to 10 wallets".into());
+                }
+                let mut distinct = wallets;
+                distinct.sort();
+                distinct.dedup();
+                if distinct.len() != n {
+                    return Err("panel_duplicate_wallet: a panel names a wallet twice".into());
+                }
+                let q = r["quorum"].as_u64().unwrap_or(0) as usize;
+                if q < n / 2 + 1 || q > n {
+                    return Err("panel_quorum_range: quorum is a majority up to all".into());
+                }
+                if review["reviewAccept"] != "auto" || review["payout"] != "confirm" {
+                    return Err("A panel review needs reviewAccept auto and payout confirm".into());
+                }
+                if r.get("requireTrackRecord").is_some() {
+                    return Err("requireTrackRecord isn't available on a panel".into());
+                }
+            }
             Ok(doc)
         }
 
@@ -718,7 +773,11 @@ mod mock {
                             json!({"key": "work", "stepId": "work", "kind": "task", "status": "open", "taskId": r["work"]}),
                         ];
                         if !r["review"].is_null() {
-                            steps.push(json!({"key": "review", "stepId": "review", "kind": "task", "status": "open", "taskId": r["review"]}));
+                            let mut step = json!({"key": "review", "stepId": "review", "kind": "task", "status": "open", "taskId": r["review"]});
+                            if !r["auto_accept"].is_null() {
+                                step["autoAccept"] = r["auto_accept"].clone();
+                            }
+                            steps.push(step);
                         }
                         ok(
                             json!({"run": {"runId": id, "status": r["status"], "projectId": 7}, "outline": [],
@@ -3581,4 +3640,489 @@ fn a_payout_proposal_that_is_not_the_review_is_refused() {
         market_calls(&e, &["payout", "confirm"]).is_empty(),
         "nothing is paid"
     );
+}
+
+const PANEL: [&str; 3] = [
+    "0x00000000000000000000000000000000000000a1",
+    "0x00000000000000000000000000000000000000A2",
+    "0x00000000000000000000000000000000000000a3",
+];
+
+/// The `wf` strategy with a `guarded` class reviewed by `PANEL`, `quorum` of whom must agree,
+/// each with a record above the floor.
+fn use_panel(e: &Env, quorum: &str) {
+    use_project(e);
+    let wallets = PANEL.join(",");
+    for (k, v) in [
+        ("strategies.wf.trust.classes.guarded.reviewer", "panel"),
+        ("strategies.wf.trust.classes.guarded.reviewers", &wallets),
+        ("strategies.wf.trust.classes.guarded.quorum", quorum),
+    ] {
+        e.ok("central", &["config", "set", k, v]);
+    }
+    for w in PANEL {
+        reviewer_record(&e.market(), w, 12, Some(4.5));
+    }
+}
+
+fn whole(sub: &str) -> Value {
+    json!([{"submissionId": sub, "share": 10000}])
+}
+
+/// The panel's review task: each `(member, payout)` delivers its recommendation; then, as the
+/// market's runner does at the deadline, the votes of members without a live entry on the work
+/// are counted, and a quorum makes a pending payout proposal, or none an unavailable one.
+fn panel_delivers(e: &Env, run: &str, votes: &[(&str, Value)]) -> String {
+    let mut r = run_of(e, run);
+    let work = r["work"].as_str().unwrap().to_string();
+    let wt = mock::load(&e.market(), &work).unwrap();
+    let live: Vec<Value> = wt["submissions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["rejectedAt"].is_null())
+        .cloned()
+        .collect();
+    let task = format!(
+        "0x{:x}",
+        Sha256::digest(format!("panel review of {run}").as_bytes())
+    );
+    let subs: Vec<Value> = votes
+        .iter()
+        .enumerate()
+        .map(|(i, (who, payout))| {
+            json!({"id": format!("rv-{i}"), "workerAddress": who, "workerAgentId": "9",
+                   "submittedAt": format!("2026-12-11T0{i}:00:00.000Z"), "rejectedAt": null,
+                   "artifacts": [{"kind": "file", "details": {"name": "payout-recommendation.json",
+                       "content": json!({"payout": payout, "ranking": [], "rationale": "read at head"}).to_string()}}]})
+        })
+        .collect();
+    mock::save(
+        &e.market(),
+        &json!({"id": task, "status": "completed", "phase": "resolved", "mode": "bounty",
+                "reward": "200000", "evaluator": null, "verdictType": null, "awards": [],
+                "submissions": subs}),
+    );
+    let doc =
+        mock::workflow::read(&e.market(), "workflows", r["workflowId"].as_str().unwrap()).unwrap();
+    let quorum = doc["document"]["steps"]["steps"][1]["reviewer"]["quorum"]
+        .as_u64()
+        .unwrap() as usize;
+    let entered = |who: &str| {
+        live.iter().any(|s| {
+            s["workerAddress"]
+                .as_str()
+                .unwrap()
+                .eq_ignore_ascii_case(who)
+        })
+    };
+    let counted: Vec<&(&str, Value)> = votes.iter().filter(|(w, _)| !entered(w)).collect();
+    let agreed = counted
+        .iter()
+        .find(|(_, p)| counted.iter().filter(|(_, q)| q == p).count() >= quorum);
+    let n = r["proposals"].as_array().unwrap().len();
+    let id = mock::workflow::uuid(&format!("proposal {run} {n}"));
+    let (proposal, result) = match agreed {
+        Some((_, payout)) => {
+            let winners: Vec<Value> = payout
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|w| {
+                    let worker = live
+                        .iter()
+                        .find(|s| s["id"] == w["submissionId"])
+                        .map_or(Value::Null, |s| s["workerAddress"].clone());
+                    json!({"submissionId": w["submissionId"], "worker": worker, "share": w["share"]})
+                })
+                .collect();
+            (
+                json!({"proposalId": id, "runId": run, "status": "pending", "mode": "confirm",
+                       "kind": "payout", "taskId": work, "reviewTaskId": task,
+                       "accept": {"taskId": work, "winners": winners}, "refund": null}),
+                format!("accepted: {quorum} of {} agreed", PANEL.len()),
+            )
+        }
+        None => (
+            json!({"proposalId": id, "runId": run, "status": "unavailable", "mode": "confirm",
+                   "kind": "payout", "taskId": work, "reviewTaskId": task, "accept": null,
+                   "refund": null, "reason": "no quorum"}),
+            format!("refused: no {quorum} members named the same winners"),
+        ),
+    };
+    r["review"] = json!(task);
+    r["proposals"].as_array_mut().unwrap().push(proposal);
+    r["auto_accept"] = json!({"at": "2026-12-11T09:00:00.000Z", "result": result});
+    mock::workflow::write(&e.market(), "runs", run, &r);
+    task
+}
+
+fn panel_settlement(e: &Env, id: &str, members: &[&str], submission: &str) -> String {
+    let s = json!({
+        "settlement": 1, "task": id, "agent": {"id": WORKER.to_lowercase()},
+        "at": "2026-12-12T09:00:00Z", "outcome": "done", "summary": "Reviewed by the panel.",
+        "pr": {"url": "https://github.com/example/app/pull/7", "head": HEAD},
+        "review": {"panel": members, "submission": submission},
+    });
+    let path = e.dir.join(format!("{id}.settlement.json"));
+    fs::write(&path, s.to_string()).unwrap();
+    path.to_string_lossy().into_owned()
+}
+
+/// Dispatches `id` in the panel class, and a worker enters pull request 7. Returns the run and
+/// the worker's submission.
+fn panel_run(e: &Env, id: &str) -> (String, String) {
+    let d = line(&dispatch_wf(e, id, &json!({"class": "guarded"})));
+    assert_eq!(d["ok"], true, "{d}");
+    let run = d["handle"].as_str().unwrap().to_string();
+    let work = run_of(e, &run)["work"].as_str().unwrap().to_string();
+    let sub = worker_submits(&e.market(), &work, "example/app", 7, WORKER);
+    (run, sub)
+}
+
+fn nothing_sent_for_the_review(e: &Env) {
+    assert!(
+        market_calls(e, &["task", "accept"]).is_empty(),
+        "podio never accepts a panel's review"
+    );
+}
+
+fn a_panel_class_posts_a_verifier_panel() {
+    let e = Env::new("panel-doc");
+    use_panel(&e, "2");
+    let d = line(&dispatch_wf(&e, "P-D", &json!({"class": "guarded"})));
+    assert_eq!(d["ok"], true, "{d}");
+    let reads = market_calls(&e, &["agents", "get"]);
+    assert_eq!(reads.len(), 3, "each member's record is read: {reads:?}");
+    let first_write = e
+        .calls()
+        .iter()
+        .position(|c| {
+            c["args"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a == "workflow")
+        })
+        .unwrap();
+    assert!(
+        e.calls()[first_write..].iter().all(|c| !c["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a == "agents")),
+        "every record is read before anything is posted"
+    );
+    let doc: Value =
+        serde_json::from_str(&fs::read_to_string(e.market().join("last-document.json")).unwrap())
+            .unwrap();
+    let review = &doc["steps"]["steps"][1];
+    assert_eq!(
+        review["reviewer"],
+        json!({"kind": "panel", "wallets": PANEL, "quorum": 2}),
+        "{doc}"
+    );
+    assert_eq!(
+        (
+            &review["reviewAccept"],
+            &review["payout"],
+            &review["task"]["mode"]
+        ),
+        (&json!("auto"), &json!("confirm"), &json!("bounty")),
+        "{doc}"
+    );
+    assert_eq!(
+        review["task"]["reward"], "200000",
+        "the panel's total: {doc}"
+    );
+
+    e.ok(
+        "central",
+        &[
+            "config",
+            "set",
+            "strategies.wf.trust.classes.guarded.quorum",
+            "1",
+        ],
+    );
+    let before = e.calls().len();
+    let r = line(&dispatch_wf(&e, "P-Q", &json!({"class": "guarded"})));
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(r["error"].as_str().unwrap().contains("takes 2 to 3"), "{r}");
+    assert_eq!(e.calls().len(), before, "a bad quorum reaches no market");
+}
+
+fn a_panel_member_below_the_floor_stops_dispatch() {
+    let e = Env::new("panel-low");
+    use_panel(&e, "2");
+    reviewer_record(&e.market(), PANEL[2], 2, Some(4.5));
+    let r = line(&dispatch_wf(&e, "P-L", &json!({"class": "guarded"})));
+    assert_eq!(
+        (&r["ok"], &r["reason"]),
+        (&json!(false), &json!("reviewer_below_floor")),
+        "{r}"
+    );
+    assert!(r["error"].as_str().unwrap().contains(PANEL[2]), "{r}");
+    assert!(
+        market_calls(&e, &["workflow"]).is_empty(),
+        "nothing is posted: {:?}",
+        e.calls()
+    );
+    let events = e.refused_events();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(
+        (&events[0]["reason"], &events[0]["verb"]),
+        (&json!("reviewer_below_floor"), &json!("dispatch")),
+        "{events:?}"
+    );
+}
+
+fn two_of_three_agreeing_settles_and_pays() {
+    let e = Env::new("panel-pay");
+    use_panel(&e, "2");
+    merge_enabled(&e);
+    let (run, sub) = panel_run(&e, "P-P");
+    panel_delivers(
+        &e,
+        &run,
+        &[
+            (PANEL[0], whole(&sub)),
+            (PANEL[1], whole(&sub)),
+            (PANEL[2], json!([])),
+        ],
+    );
+    let early = e.refusal(&["task", "confirm", "P-P"]);
+    assert_eq!(early["reason"], "not_ready", "settle comes first: {early}");
+    nothing_sent_for_the_review(&e);
+
+    let c = e.ok("central", &["task", "collect", "P-P"]);
+    assert_eq!(
+        c["review"]["panel"],
+        json!([PANEL[0], PANEL[1]]),
+        "the agreeing members: {c}"
+    );
+    assert_eq!(
+        (&c["review"]["verdict"], &c["review"]["submission"]),
+        (&json!("approve"), &json!(sub)),
+        "{c}"
+    );
+    let members = c["panel"]["members"].as_array().unwrap();
+    assert_eq!(members.len(), 3, "{c}");
+    assert_eq!(members[2]["verdict"], "reject", "{c}");
+    assert_eq!(members[0]["trust"]["completed_jobs"], 12, "{c}");
+    assert!(
+        c["panel"]["auto_accept"]["result"]
+            .as_str()
+            .unwrap()
+            .starts_with("accepted:"),
+        "{c}"
+    );
+    let o = settle(
+        &e,
+        &panel_settlement(&e, "P-P", &[PANEL[0], PANEL[1]], &sub),
+    );
+    let settled = line(&o);
+    assert_eq!(o.status.code(), Some(0), "{settled}");
+    let rid = settled["receipt"].as_str().unwrap();
+    let record = e.ok("domain/api", &["receipt", "show", rid]);
+    let review = record["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["step"] == "review")
+        .unwrap();
+    assert_eq!(
+        review["evidence"]["panel"]["members"][2]["verdict"], "reject",
+        "every member's verdict is evidence: {record}"
+    );
+    let floor = record["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["step"] == "reviewer_floor")
+        .unwrap();
+    assert_eq!(
+        floor["evidence"]["members"][1]["reread"]["completed_jobs"], 12,
+        "{record}"
+    );
+
+    let p = e.ok("central", &["task", "confirm", "P-P"]);
+    assert_eq!(
+        (&p["paid"], &p["sent"], &p["payout"]["state"]),
+        (&json!(true), &json!(true), &json!("verified")),
+        "{p}"
+    );
+    assert_eq!(p["merge_card"]["filed"], true, "{p}");
+    assert_eq!(
+        market_calls(&e, &["payout", "confirm"]).len(),
+        1,
+        "one payout confirm"
+    );
+    nothing_sent_for_the_review(&e);
+}
+
+fn a_dissenter_is_not_counted() {
+    let e = Env::new("panel-dissent");
+    use_panel(&e, "2");
+    let (run, sub) = panel_run(&e, "P-X");
+    let work = run_of(&e, &run)["work"].as_str().unwrap().to_string();
+    let other = worker_submits(&e.market(), &work, "example/app", 8, OTHER);
+    panel_delivers(
+        &e,
+        &run,
+        &[
+            (PANEL[0], whole(&sub)),
+            (PANEL[1], whole(&other)),
+            (PANEL[2], whole(&sub)),
+        ],
+    );
+    let c = e.ok("central", &["task", "collect", "P-X"]);
+    assert_eq!(c["review"]["panel"], json!([PANEL[0], PANEL[2]]), "{c}");
+    let dissent = &c["panel"]["members"][1];
+    assert_eq!(
+        (&dissent["verdict"], &dissent["submission"]),
+        (&json!("approve"), &json!(other)),
+        "the dissent is recorded: {c}"
+    );
+    assert_eq!(dissent["winners"][0]["worker"], json!(OTHER), "{c}");
+
+    let o = settle(&e, &panel_settlement(&e, "P-X", &PANEL, &sub));
+    assert_ne!(
+        o.status.code(),
+        Some(0),
+        "the dissenter isn't one who agreed"
+    );
+    let o = settle(
+        &e,
+        &panel_settlement(&e, "P-X", &[PANEL[0], PANEL[1]], &sub),
+    );
+    assert_ne!(o.status.code(), Some(0), "nor counted in a quorum");
+
+    reviewer_record(&e.market(), PANEL[2], 3, Some(4.5));
+    let o = settle(
+        &e,
+        &panel_settlement(&e, "P-X", &[PANEL[0], PANEL[2]], &sub),
+    );
+    let low = line(&o);
+    assert_ne!(o.status.code(), Some(0), "{low}");
+    assert!(
+        low.to_string().contains("reviewer_below_floor"),
+        "a member's record is re-read at settle: {low}"
+    );
+    reviewer_record(&e.market(), PANEL[2], 12, Some(4.5));
+    let o = settle(
+        &e,
+        &panel_settlement(&e, "P-X", &[PANEL[0], PANEL[2]], &sub),
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", line(&o));
+}
+
+fn a_member_who_entered_the_work_is_not_counted() {
+    let e = Env::new("panel-entered");
+    use_panel(&e, "2");
+    let (run, sub) = panel_run(&e, "P-E");
+    let work = run_of(&e, &run)["work"].as_str().unwrap().to_string();
+    worker_submits(&e.market(), &work, "example/app", 9, PANEL[0]);
+    panel_delivers(
+        &e,
+        &run,
+        &[
+            (PANEL[0], whole(&sub)),
+            (PANEL[1], whole(&sub)),
+            (PANEL[2], json!([])),
+        ],
+    );
+    let mut r = run_of(&e, &run);
+    let p = &mut r["proposals"][0];
+    p["status"] = json!("pending");
+    p["accept"] = json!({"taskId": work, "winners": [{"submissionId": sub, "worker": WORKER, "share": 10000}]});
+    r["auto_accept"]["result"] = json!("accepted: counted as if the entrant voted");
+    mock::workflow::write(&e.market(), "runs", &run, &r);
+
+    let c = e.ok("central", &["task", "collect", "P-E"]);
+    assert_eq!(c["panel"]["members"][0]["entered"], true, "{c}");
+    assert!(c["panel"]["agreement"].is_null(), "one vote counts: {c}");
+    let o = settle(
+        &e,
+        &panel_settlement(&e, "P-E", &[PANEL[0], PANEL[1]], &sub),
+    );
+    assert_ne!(o.status.code(), Some(0), "{}", line(&o));
+    let x = e.refusal(&["task", "confirm", "P-E"]);
+    assert_eq!(x["sent"], false, "{x}");
+    assert!(
+        market_calls(&e, &["payout", "confirm"]).is_empty(),
+        "nothing is paid"
+    );
+    nothing_sent_for_the_review(&e);
+}
+
+fn no_quorum_means_confirm_sends_nothing() {
+    let e = Env::new("panel-none");
+    use_panel(&e, "2");
+    let (run, sub) = panel_run(&e, "P-N");
+    panel_delivers(
+        &e,
+        &run,
+        &[
+            (PANEL[0], whole(&sub)),
+            (PANEL[1], json!([])),
+            (PANEL[2], json!([{"submissionId": sub, "share": 5000}])),
+        ],
+    );
+    let c = e.ok("central", &["task", "collect", "P-N"]);
+    assert!(c["panel"]["agreement"].is_null(), "{c}");
+    assert_eq!(c["panel"]["proposal"]["status"], "unavailable", "{c}");
+    let x = e.refusal(&["task", "confirm", "P-N"]);
+    assert_eq!(
+        (&x["reason"], &x["sent"]),
+        (&json!("no_quorum"), &json!(false)),
+        "{x}"
+    );
+    assert!(x["error"].as_str().unwrap().contains("refused:"), "{x}");
+    assert!(
+        market_calls(&e, &["payout", "confirm"]).is_empty(),
+        "nothing is paid"
+    );
+    nothing_sent_for_the_review(&e);
+    let o = settle(&e, &panel_settlement(&e, "P-N", &[PANEL[0]], &sub));
+    assert_ne!(o.status.code(), Some(0), "{}", line(&o));
+}
+
+fn a_proposal_other_than_the_panels_agreement_is_refused() {
+    let e = Env::new("panel-mismatch");
+    use_panel(&e, "2");
+    let (run, sub) = panel_run(&e, "P-M");
+    panel_delivers(
+        &e,
+        &run,
+        &[
+            (PANEL[0], whole(&sub)),
+            (PANEL[1], whole(&sub)),
+            (PANEL[2], whole(&sub)),
+        ],
+    );
+    e.ok("central", &["task", "collect", "P-M"]);
+    let o = settle(&e, &panel_settlement(&e, "P-M", &PANEL, &sub));
+    assert_eq!(o.status.code(), Some(0), "{}", line(&o));
+    let mut r = run_of(&e, &run);
+    r["proposals"][0]["accept"]["winners"] = json!([
+        {"submissionId": sub, "worker": WORKER, "share": 6000},
+        {"submissionId": "other", "worker": OTHER, "share": 4000},
+    ]);
+    mock::workflow::write(&e.market(), "runs", &run, &r);
+    let x = e.refusal(&["task", "confirm", "P-M"]);
+    assert_eq!(
+        (&x["reason"], &x["sent"]),
+        (&json!("payout_mismatch"), &json!(false)),
+        "{x}"
+    );
+    assert!(
+        x["error"].as_str().unwrap().contains("the panel agreed on"),
+        "{x}"
+    );
+    assert!(
+        market_calls(&e, &["payout", "confirm"]).is_empty(),
+        "nothing is paid"
+    );
+    nothing_sent_for_the_review(&e);
 }

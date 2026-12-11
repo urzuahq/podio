@@ -294,7 +294,14 @@ pub(super) fn run_at_head(
             }
         }
         Rule::Review(match &row {
-            Some(r) => review::settle_checks(r, s.review.as_ref(), &pr.repo, &pr.head, &state.meta),
+            Some(r) => review::settle_checks(
+                r,
+                s.review.as_ref(),
+                &pr.repo,
+                &pr.head,
+                &state.meta,
+                &|| crate::tasks::reread_panel(r, &state.meta),
+            ),
             None => vec![Check {
                 step: "review".into(),
                 problems: vec![format!(

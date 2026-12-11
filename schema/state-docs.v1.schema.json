@@ -529,6 +529,39 @@
                 "submission": {"type": ["string", "null"], "minLength": 1}
               },
               "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "required": ["handle", "panel", "verdict", "submission"],
+              "properties": {
+                "handle": {"type": "string", "minLength": 1},
+                "panel": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}},
+                "quorum": {"type": ["integer", "null"], "minimum": 1},
+                "verdict": {"enum": ["approve", "reject", "partial"]},
+                "submission": {"type": ["string", "null"], "minLength": 1},
+                "winners": {"type": "array", "items": {"type": "object"}}
+              },
+              "additionalProperties": false
+            }
+          ]
+        },
+        "panel": {
+          "anyOf": [
+            {"type": "null"},
+            {
+              "type": "object",
+              "required": ["handle", "members", "read_at"],
+              "properties": {
+                "handle": {"type": "string", "minLength": 1},
+                "read_at": {"type": "string", "minLength": 1},
+                "quorum": {"type": ["integer", "null"], "minimum": 1},
+                "wallets": {"type": "array", "items": {"type": "string"}},
+                "auto_accept": {"type": ["object", "null"]},
+                "proposal": {"type": ["object", "null"]},
+                "members": {"type": "array", "items": {"type": "object"}},
+                "agreement": {"type": ["object", "null"]}
+              },
+              "additionalProperties": false
             }
           ]
         },
