@@ -395,6 +395,7 @@
     b.dataset.armed = "1";
     b.textContent = b.dataset.arm;
     b.classList.add("armed");
+    batchOpen(b, true);
     const wait = b.dataset.action === "merge-batch" ? 60000 : 6000;
     b._disarm = setTimeout(() => disarmMerge(b), wait);
     return true;
@@ -405,7 +406,17 @@
     delete b.dataset.armed;
     b.textContent = b.dataset.label;
     b.classList.remove("armed");
+    batchOpen(b, false);
   }
+  function batchOpen(b, open) {
+    const bar = b.dataset.action === "merge-batch" && b.closest(".batch");
+    if (!bar) return;
+    for (const el of bar.querySelectorAll(".batch-list, .batch-cancel")) el.hidden = !open;
+  }
+  document.addEventListener("click", (e) => {
+    const c = e.target.closest("button.batch-cancel");
+    if (c) disarmMerge($("button.merge-btn", c.closest(".batch")));
+  });
   function mergeRequest(b) {
     const todo = b.dataset.todo, head = b.dataset.head, card = b.dataset.card;
     switch (b.dataset.action) {

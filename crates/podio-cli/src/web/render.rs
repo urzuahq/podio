@@ -135,8 +135,13 @@ fn one_click(card: &Value) -> bool {
 }
 
 fn button(action: &str, card: &Value, label: &str, extra: &[(&str, &str)]) -> String {
+    let go = if matches!(action, "accept" | "apply" | "approve") {
+        " go"
+    } else {
+        ""
+    };
     let mut b = format!(
-        "<button type=\"button\" class=\"act\" data-action=\"{}\" data-subject=\"{}\" data-card=\"{}\"",
+        "<button type=\"button\" class=\"act{go}\" data-action=\"{}\" data-subject=\"{}\" data-card=\"{}\"",
         esc(action),
         esc(s(card, "subject")),
         esc(s(card, "id"))
