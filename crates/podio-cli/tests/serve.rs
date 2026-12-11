@@ -4137,7 +4137,9 @@ fn merge_all_merges_the_ready_cards_in_the_listed_order() {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    assert!(s.get("/").text.contains("Merge all ready (2)"));
+    let page = s.get("/").text;
+    assert!(page.contains("class=\"act merge-btn go\" data-action=\"merge-batch\""));
+    assert!(page.contains("Merge all ready (2)") && !page.contains("What it does"));
     let items = json!([[second, HEAD], [first, HEAD]]);
     let wrong = json!({"items": items, "card": bar["card"]});
     let r = s.post("/merge-batch", s.step_up(&mut a, "/merge-batch", &wrong));

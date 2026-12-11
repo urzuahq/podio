@@ -96,8 +96,15 @@ fn button(
     extra: &[(&str, &str)],
     blocked: bool,
 ) -> String {
+    let class = if extra.iter().any(|(k, _)| *k == "override") {
+        " merge-anyway"
+    } else if action == "gate" {
+        ""
+    } else {
+        " go"
+    };
     let mut b = format!(
-        "<button type=\"button\" class=\"act merge-btn\" data-action=\"{}\" data-subject=\"{}\" data-card=\"{}\" data-todo=\"{}\" data-head=\"{}\"",
+        "<button type=\"button\" class=\"act merge-btn{class}\" data-action=\"{}\" data-subject=\"{}\" data-card=\"{}\" data-todo=\"{}\" data-head=\"{}\"",
         esc(action),
         esc(s(card, "subject")),
         esc(s(card, "id")),
@@ -551,9 +558,7 @@ pub(super) fn merge_all(doc: &Value) -> String {
         .flatten()
         .filter(|c| ready_step(c).is_some())
         .collect();
-    let mut h = String::from(
-        "<div class=\"batch\"><details class=\"batch-list\"><summary>What it does</summary><ul>",
-    );
+    let mut h = String::from("<div class=\"batch\"><ul class=\"batch-list\" hidden>");
     for c in &cards {
         let url = s(&c["merge"], "url");
         let d = &c["merge_check"]["detail"];
@@ -595,7 +600,7 @@ pub(super) fn merge_all(doc: &Value) -> String {
     let n = items.len();
     let _ = write!(
         h,
-        "</ul></details><div class=\"actions\"><button type=\"button\" class=\"act merge-btn\" data-action=\"merge-batch\" data-card=\"{}\" data-items=\"{}\" data-arm=\"Tap again to do these {n}\" disabled>Merge all ready ({n})</button></div><p class=\"result\" role=\"status\"></p></div>",
+        "</ul><div class=\"actions\"><button type=\"button\" class=\"act merge-btn go\" data-action=\"merge-batch\" data-card=\"{}\" data-items=\"{}\" data-arm=\"Tap again to do these {n}\" disabled>Merge all ready ({n})</button><button type=\"button\" class=\"batch-cancel\" hidden>Cancel</button></div><p class=\"result\" role=\"status\"></p></div>",
         esc(s(bar, "card")),
         esc(&Value::Array(items.clone()).to_string())
     );
