@@ -663,7 +663,8 @@
     try {
       const r = await fetch("/cards.json", { cache: "no-store", credentials: "same-origin" });
       if (!r.ok) { refreshError("HTTP " + r.status); return false; }
-      const doc = await r.json();
+      let doc;
+      try { doc = await r.json(); } catch (_) { refreshError("not JSON"); return false; }
       refreshError(null);
       onVersion(doc.version);
       return true;
@@ -690,6 +691,7 @@
     es.addEventListener("status", (ev) => {
       let v = "";
       try { v = JSON.parse(ev.data).version; } catch (_) { return; }
+      refreshError(null);
       onVersion(v);
     });
     es.addEventListener("error", () => {
