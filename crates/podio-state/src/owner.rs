@@ -163,7 +163,12 @@ fn user(
     for r in records {
         let ok = match r.coll {
             Collection::Decisions | Collection::Todos => r.before.is_some() && r.after.is_some(),
-            Collection::Changes | Collection::Inbox => r.before.is_none(),
+            Collection::Changes => r.before.is_none(),
+            Collection::Inbox => {
+                r.before.is_none()
+                    && r.after.and_then(|d| d.get("from")).and_then(Value::as_str)
+                        == Some(format!("user (page, {login})").as_str())
+            }
             _ => false,
         };
         if !ok {
@@ -359,6 +364,31 @@ mod tests {
     fn domain_adds_its_own_inbox_item() {
         let web = Actor::Domain("web".into());
         assert!(add_inbox(&web, &item("domain/web")).is_ok());
+    }
+
+    fn answerer(login: &str) -> State {
+        let mut st = State::default();
+        st.meta.insert("answerers".into(), json!([login]));
+        st
+    }
+
+    #[test]
+    fn user_adds_only_its_own_page_inbox_item() {
+        let ann = Actor::User("ann".into());
+        let add = |from: &str| {
+            let it = item(from);
+            let r = RecordChange {
+                coll: Collection::Inbox,
+                key: "1".into(),
+                before: None,
+                after: Some(&it),
+            };
+            check(&ann, &answerer("ann"), &[], &[r])
+        };
+        assert!(add("user (page, ann)").is_ok());
+        for forged in ["kit/messages", "domain/web", "user (page, bob)", "user/ann"] {
+            assert!(add(forged).is_err(), "{forged}");
+        }
     }
 
     #[test]
