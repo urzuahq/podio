@@ -182,12 +182,20 @@ pub(super) fn dispatch(tm: &TaskMarket, request: &Value, limit: Duration) -> Rep
             key_for(key, "workflow create").as_deref(),
             limit,
         )?;
-        let workflow = first_text(&created, &[&["workflow", "id"], &["workflowId"], &["id"]])
-            .ok_or_else(|| Refusal {
-                message: "taskmarket workflow create answered without a workflow id".into(),
-                detail: created.clone(),
-            })?
-            .to_string();
+        let workflow = first_text(
+            &created,
+            &[
+                &["workflow", "workflowId"],
+                &["workflow", "id"],
+                &["workflowId"],
+                &["id"],
+            ],
+        )
+        .ok_or_else(|| Refusal {
+            message: "taskmarket workflow create answered without a workflow id".into(),
+            detail: created.clone(),
+        })?
+        .to_string();
         let started = cli(
             tm,
             &["workflow", "run", &workflow],
