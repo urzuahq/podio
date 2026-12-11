@@ -609,6 +609,7 @@
   const SORT_KEY = "for-you-sort";
   const cmp = (x, y) => (x < y ? -1 : x > y ? 1 : 0);
   const SORTS = {
+    quick: (a, b) => cmp(+b.dataset.click, +a.dataset.click) || cmp(+b.dataset.urgent, +a.dataset.urgent) || SORTS.oldest(a, b),
     oldest: (a, b) => cmp(+(a.dataset.since || Infinity), +(b.dataset.since || Infinity)),
     newest: (a, b) => cmp(+(b.dataset.since || -Infinity), +(a.dataset.since || -Infinity)),
     domain: (a, b) => (a.dataset.domain || "~").localeCompare(b.dataset.domain || "~") || SORTS.newest(a, b),
@@ -618,7 +619,7 @@
     const box = $(".cards");
     if (!box || !SORTS[how]) return;
     const by = SORTS[how];
-    const cards = [...box.children].sort((a, b) => cmp(+b.dataset.urgent, +a.dataset.urgent) || by(a, b));
+    const cards = [...box.children].sort((a, b) => (how === "quick" ? 0 : cmp(+b.dataset.urgent, +a.dataset.urgent)) || by(a, b));
     box.append(...cards);
   }
   function setupSort() {
