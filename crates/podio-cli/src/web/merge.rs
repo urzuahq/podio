@@ -218,13 +218,15 @@ fn answering_as_central(st: &State, login: &str) -> Result<String, Outcome> {
 struct Auth<'a> {
     stamp: &'a str,
     passkey: Option<&'a str>,
+    at: Option<String>,
 }
 
 impl<'a> Auth<'a> {
     fn of(su: &'a StepUp) -> Self {
         Auth {
-            stamp: STEP_UP_AUTH,
+            stamp: su.auth(),
             passkey: Some(&su.credential),
+            at: su.at(),
         }
     }
 
@@ -232,6 +234,9 @@ impl<'a> Auth<'a> {
         payload["auth"] = json!(self.stamp);
         if let Some(p) = self.passkey {
             payload["stepup_passkey"] = json!(p);
+        }
+        if let Some(at) = &self.at {
+            payload["stepup_at"] = json!(at);
         }
     }
 }
@@ -1088,6 +1093,7 @@ fn watch_held(app: &App, did: &mut Vec<Value>) {
             let auth = Auth {
                 stamp: text(&q, "auth").unwrap_or(STEP_UP_AUTH),
                 passkey: None,
+                at: None,
             };
             settle_merged(app, &id, &by, &mt, &sha, None, &auth);
             let mut p = json!({"todo": t["id"], "head": mt.head, "by": by, "via": q.get("via"), "merged": ms.sha});
@@ -1259,6 +1265,7 @@ pub(super) fn watch_awaiting(app: &App) -> Vec<Value> {
             let auth = Auth {
                 stamp: text(aw, "auth").unwrap_or(STEP_UP_AUTH),
                 passkey: None,
+                at: None,
             };
             let (status, body) = merge_todo_now(app, &id, &by, false, Some(&mt.head), &auth);
             let err = py_str(body.get("error"));

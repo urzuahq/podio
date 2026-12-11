@@ -37,6 +37,8 @@ const STEP_UP_SOME: &[&str] = &["/answer", SECURITY_SET];
 pub(crate) const SECURITY_SET: &str = "/security/set";
 /// The `auth` stamp of an action taken with a step-up.
 pub(crate) const STEP_UP_AUTH: &str = "passkey+stepup";
+/// The `auth` stamp of an action taken inside the window an earlier step-up opened.
+pub(crate) const WINDOW_AUTH: &str = "passkey+window";
 const CHALLENGE_TTL: Duration = Duration::from_secs(120);
 const MAX_PENDING: usize = 256;
 const MAX_PENDING_PER_LOGIN: usize = 16;
@@ -104,6 +106,38 @@ pub(crate) struct Session {
     pub credential: String,
     pub created: i64,
     pub expires: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stepped_up: Option<Window>,
+}
+
+/// The window a step-up opened on its session (`page.stepup_ttl`): the passkey that made it,
+/// when, and until when the session's step-up actions accept without a new assertion.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct Window {
+    pub credential: String,
+    pub at: i64,
+    pub until: i64,
+}
+
+impl Session {
+    /// The live window as a step-up, if the session has one no longer than `ttl`, the window
+    /// `page.stepup_ttl` allows now (None for `always`, which honours no window).
+    pub(crate) fn window(&self, now: i64, ttl: Option<i64>) -> Option<StepUp> {
+        self.live_window(now, ttl).map(|w| StepUp {
+            credential: w.credential.clone(),
+            window_at: Some(w.at),
+        })
+    }
+
+    pub(crate) fn window_until(&self, now: i64, ttl: Option<i64>) -> Option<i64> {
+        self.live_window(now, ttl).map(|w| w.until)
+    }
+
+    fn live_window(&self, now: i64, ttl: Option<i64>) -> Option<&Window> {
+        let (w, ttl) = (self.stepped_up.as_ref()?, ttl?);
+        (w.until > now && w.until <= self.expires && w.until - w.at <= ttl && w.at <= now)
+            .then_some(w)
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -278,10 +312,39 @@ impl Files {
                 credential: cred.to_string(),
                 created: now,
                 expires: now + ttl,
+                stepped_up: None,
             },
         );
         self.write("page-sessions.json", &doc)?;
         Ok((token, now + ttl))
+    }
+
+    /// Opens (or renews) the step-up window on the session the token names, never past the
+    /// session's end; returns the window's end, or None when the session is gone.
+    pub(crate) fn open_window(
+        &self,
+        token: &str,
+        login: &str,
+        credential: &str,
+        now: i64,
+        ttl: i64,
+    ) -> Result<Option<i64>> {
+        let _l = self.lock()?;
+        let mut doc = self.read::<Sessions>("page-sessions.json")?;
+        let Some(s) = doc.sessions.get_mut(&hash_hex(token)) else {
+            return Ok(None);
+        };
+        if s.expires <= now || !same(s.login.as_bytes(), login.as_bytes()) {
+            return Ok(None);
+        }
+        let until = (now + ttl).min(s.expires);
+        s.stepped_up = Some(Window {
+            credential: credential.to_string(),
+            at: now,
+            until,
+        });
+        self.write("page-sessions.json", &doc)?;
+        Ok(Some(until))
     }
 
     pub(crate) fn end_session(&self, token: Option<&str>) -> Result<()> {
@@ -546,10 +609,37 @@ pub(crate) struct LoginBody {
 /// The `stepup` field of an action: an assertion over a challenge from `/auth/stepup/options`.
 pub(crate) type StepUpBody = LoginBody;
 
-/// A verified step-up: the passkey that made it, as its short id.
+/// A verified step-up: the passkey that made it, as its short id, and for one taken inside a
+/// window, when the window's own step-up was made.
 #[derive(Debug, Clone)]
 pub(crate) struct StepUp {
     pub credential: String,
+    pub window_at: Option<i64>,
+}
+
+impl StepUp {
+    pub(crate) fn auth(&self) -> &'static str {
+        if self.window_at.is_some() {
+            WINDOW_AUTH
+        } else {
+            STEP_UP_AUTH
+        }
+    }
+
+    pub(crate) fn at(&self) -> Option<String> {
+        self.window_at.map(crate::records::clock::iso)
+    }
+
+    /// The payload with how the person was checked: `auth`, `stepup_passkey` and, for a window,
+    /// `stepup_at`.
+    pub(crate) fn stamped(&self, mut payload: Value) -> Value {
+        payload["auth"] = json!(self.auth());
+        payload["stepup_passkey"] = json!(self.credential);
+        if let Some(at) = self.at() {
+            payload["stepup_at"] = json!(at);
+        }
+        payload
+    }
 }
 
 /// The action a step-up is for: its path and its exact body, without `stepup`.
@@ -769,6 +859,7 @@ impl Auth {
         let id = self.verify(&state, &body.credential, site, login, now)?;
         Ok(StepUp {
             credential: short(&id),
+            window_at: None,
         })
     }
 

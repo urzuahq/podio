@@ -288,6 +288,7 @@ async fn whoami(State(app): State<Arc<App>>, h: HeaderMap) -> Response {
             "github_login": github_login,
             "session": session.is_some(),
             "session_expires": session.as_ref().map(|s| clock::iso(s.expires)),
+            "stepped_up_until": session.as_ref().and_then(|s| s.window_until(now, stepup_ttl(&app))).map(clock::iso),
             "csrf": session.as_ref().and(token.as_deref()).map(auth::csrf_for),
             "passkeys": mine,
             "first_enrollment": first,
@@ -398,7 +399,7 @@ fn handle(app: &App, method: &Method, path: &str, h: &HeaderMap, body: &[u8]) ->
                 );
             };
             let target = auth::Target { path, body: &body };
-            match step_up(app, sent, &site, &login, token, target, now) {
+            match step_up(app, sent, &site, &login, token, target, now, None) {
                 Ok(s) => Some(s),
                 Err(r) => return r,
             }
@@ -455,10 +456,23 @@ fn handle(app: &App, method: &Method, path: &str, h: &HeaderMap, body: &[u8]) ->
     let sent = body.as_object_mut().and_then(|o| o.remove("stepup"));
     let stepped = if auth::needs_step_up(path) || (path == "/answer" && sent.is_some()) {
         let target = auth::Target { path, body: &body };
-        match step_up(app, sent, &site, &login, &token, target, now) {
+        match step_up(
+            app,
+            sent,
+            &site,
+            &login,
+            &token,
+            target,
+            now,
+            session.as_ref(),
+        ) {
             Ok(s) => Some(s),
             Err(r) => return r,
         }
+    } else if path == "/answer" {
+        session
+            .as_ref()
+            .and_then(|s| s.window(now, stepup_ttl(app)))
     } else {
         None
     };
@@ -487,8 +501,26 @@ fn handle(app: &App, method: &Method, path: &str, h: &HeaderMap, body: &[u8]) ->
     reply(status, &out)
 }
 
+/// The step-up window `page.stepup_ttl` sets, in seconds; None for `always`.
+fn stepup_ttl(app: &App) -> Option<i64> {
+    let st = app.ctx.open_read_only().ok()?.read().ok()?;
+    let r = crate::settings::resolve("page.stepup_ttl", None, &st.meta).ok()?;
+    if r.invalid {
+        return None;
+    }
+    match crate::settings::duration(&r.value, false)? {
+        crate::settings::Span::Secs(n) => Some(i64::try_from(n).ok()?.min(MAX_SESSION_TTL)),
+        crate::settings::Span::Never => None,
+    }
+}
+
 /// Checks the `stepup` sent with an action against that exact action; the 401 to answer if it
-/// is missing or doesn't check out.
+/// is missing or doesn't check out. With `session`, an action sent without one rides the
+/// session's live step-up window, and a fresh step-up opens that window.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the route's request parts, each checked by the caller"
+)]
 fn step_up(
     app: &App,
     sent: Option<Value>,
@@ -497,15 +529,29 @@ fn step_up(
     token: &str,
     target: auth::Target<'_>,
     now: i64,
+    session: Option<&auth::Session>,
 ) -> Result<auth::StepUp, Response> {
     let sent = sent.and_then(|v| serde_json::from_value::<auth::StepUpBody>(v).ok());
+    let ttl = session.and(stepup_ttl(app));
     let checked = match sent {
         Some(su) => app
             .auth
             .step_up(&su, site, login, token, target, now)
             .map_err(|e| e.0),
-        None => Err("confirm this with your passkey".into()),
+        None => match session.and_then(|s| s.window(now, ttl)) {
+            Some(w) => return Ok(w),
+            None => Err("confirm this with your passkey".into()),
+        },
     };
+    if let (Ok(su), Some(ttl)) = (&checked, ttl) {
+        if let Err(e) = app
+            .auth
+            .files
+            .open_window(token, login, &su.credential, now, ttl)
+        {
+            eprintln!("podio serve: can't open the step-up window: {e}");
+        }
+    }
     checked.map_err(|why| {
         eprintln!("podio serve: {} by {login}: 401 step-up", target.path);
         let (status, out) = actions::step_up_required(why);
