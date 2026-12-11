@@ -634,4 +634,34 @@ mod tests {
         assert!(html.contains("title=\"Fri 11 Dec, 18:32\""), "{html}");
         assert!(!html.contains("2026-12-11T09:32:44+00:00</"), "{html}");
     }
+
+    #[test]
+    fn the_awaiting_note_escapes_hostile_names_errors_and_times() {
+        let evil = "<script>\"'";
+        let card = json!({
+            "merge": {
+                "url": "https://github.com/o/r/pull/7", "head": "abc1234", "when_green": true,
+                "awaiting": {"head": "abc1234", "by": evil, "last_error": evil,
+                             "approved_at": "2026-12-11T09:32:44+00:00"}
+            },
+            "merge_check": {"ok": false, "waiting": ["ci (pending)"], "failing": [], "blocked": []}
+        });
+        let now = clock::parse("2026-12-11T12:32:44+00:00").unwrap();
+        let html = with_clock(Zone::named(Some("Asia/Tokyo")), now, || super::card(&card));
+        assert!(!html.contains("<script>"), "{html}");
+        assert!(
+            html.contains("Approved by &lt;script&gt;&quot;&#39;"),
+            "{html}"
+        );
+        assert!(
+            html.contains("Last try: &lt;script&gt;&quot;&#39;"),
+            "{html}"
+        );
+
+        let mut bad = card.clone();
+        bad["merge"]["awaiting"]["approved_at"] = json!(evil);
+        let html = with_clock(Zone::named(Some("Asia/Tokyo")), now, || super::card(&bad));
+        assert!(!html.contains("<script>"), "{html}");
+        assert!(!html.contains("title=\"<"), "{html}");
+    }
 }
