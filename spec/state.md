@@ -137,12 +137,19 @@ Every PR a Merge or Approve card names has a row here. `ready` writes the row, i
 | **`added`** | time | First tracked. | `pr add`, `ready` |
 | `domain` | name or null | Owning domain (see Ownership). | `pr add`, `ready` |
 | `handed_by` | name | The domain that handed it to `domain`. | `pr add` |
+| `hold` | object | Don't merge before another PR merges or a time passes: `until_pr` (a PR number in the same repo) or `until` (a time), with `by` (the actor), `at` and `reason`. | `pr hold` |
+| `after` | list of PR numbers | Merge only after each of these, in the same repo, has merged or closed. | `pr after` |
+| `handoff` | object | How GitHub's own merge stood when `hold` or `after` was set: absent when GitHub said it wouldn't merge the PR by itself: `state` (`off`, `too_late` with `merged`, the merge commit, or `unknown` with `why`), `at`. Removed when both `hold` and `after` are. | `pr hold`, `pr after` |
 | **`class`** | string | Risk class from garita, or `unknown`. | `pr add`, `ready` |
 | `needs_person` | boolean | garita says the class needs a person. | `pr add`, `ready` |
 | `garita` | object | garita's verdict: `source`, `enforced`, `approvals`, `author_counts`, `required`. | `pr add` |
 | `user_class` | string | The class the person gave it, while a repo is observed. | `pr user-class` |
 | `title`, `state`, `merged_at`, `checked` | | From GitHub: `state` is `draft`, `running`, `failing`, `conflicts`, `green`, `merged` or `closed`; `checked` is the last read. | the engine |
 | `gates` | object | Per gate: `state`, `why`, `head`, `triggered_at`, `by` (null for a gate that did not run), `mode`, `wait`. | the engine |
+
+**Holds and merge order** (RFC-8). `podio pr hold <pr> --until-pr <pr#> | --until <time> [--reason <text>]` sets `hold`; `podio pr after <pr> <pr#>…` sets `after` (repeats dropped). Each takes `--clear` to remove it and `--message <id>` for the message that prompted it. `<pr>` is the PR's URL, or its number when only one tracked PR has it; `<pr#>` is a number or a URL in the same repo, and a PR can't wait on itself. Each logs `pr.hold` or `pr.after` keyed by the PR's URL, `{url, hold | after, by, message, handoff}`. A hold is met once the named PR's `state` is `merged` (or `merged_at` is set), or the time has passed; an order once each listed PR is `merged` or `closed`. A listed PR the store doesn't track is not met. The store learns a PR merged when GitHub is next read, so a PR ordered after another in the same Merge all waits for the next one.
+
+Setting either on a PR the store doesn't record as merged or closed first reads GitHub fresh (`state`, `mergeCommit`, `autoMergeRequest`, `isInMergeQueue`, one GraphQL read), since auto-merge can be turned on outside podio. If auto-merge is on or the PR is queued, it runs `gh pr merge <url> --disable-auto`, reads GitHub again, and only then writes, with `handoff`. The store checks the change first, so a write it would refuse asks GitHub nothing, and no write transaction is held while GitHub answers. If GitHub already merged it, the hold is written with `handoff.state: too_late` and the merge commit, and the command exits non-zero: the merge stands. If GitHub can't be read, or can't confirm auto-merge is off, `handoff.state` is `unknown` and the Merge card says so; when the read fails and podio's own card says GitHub holds the merge (`queued` or `auto` at its head), it still tries `--disable-auto`.
 
 ### decisions: questions for the person
 
@@ -235,6 +242,7 @@ Other kinds record things that happened outside the records, each written on its
 | `guard.would_deny`, `guard.denied` | rule, or `garita.<reason>` for the repo gate's answer | `{tier, thread, tool, input, rule, mode, session, count}`; `mode` is `audit` (would deny), `enforce` or `ask` |
 | `hook.error` | the hook (`guard-hook`, `prompt-hook`) | `{error}`: the hook failed and let the call through; actor `kit/<hook>` |
 | `security.changed` | setting | `{key, from, to, scope, via}` |
+| `pr.hold`, `pr.after` | PR url | `{url, hold \| after, by, message, handoff}` |
 | `github.read_fallback` | `github_reads` | `{why}`: a GitHub read fell back to another token |
 
 A domain's lessons exist only as `domain.lesson` events. Older stores also hold `steward.lesson`; read it as `domain.lesson`. Events written from the page carry `auth` in the payload. A reader ignores kinds it doesn't know.
@@ -253,10 +261,10 @@ An actor is `central`, or `<tier>/<name>`: `domain/<name>`, `task/<name>`, `user
 - **Scope.** An actor acts in one scope, the store it opened (`PODIO_SCOPE`).
 - **Central** may change anything in the scope.
 - **A domain** may set only its own thread's `state`, `note`, `outcome`, `next`, `parked_until`, `waiting_on` and `finished`. A decision or todo it adds is stamped `domain` and `owner` with its name, and it may change or remove only items it owns; an item without `owner` is central's. It records only its own PRs, spend and lessons, and messages central (by `central` or its thread's name) or, as `ask`, any thread.
-- **PRs.** A PR has one owning domain, `pr.domain`. `pr add` by a domain sets itself as owner. A domain may also take a tracked PR that has no owning domain (`pr.domain` null): `pr add` on it sets the domain as owner. A domain may hand a PR it owns (or a new one) to the domain `pr_owners` names for the repo (or `*`); the PR then records `handed_by`. Central may set any owner.
+- **PRs.** A PR has one owning domain, `pr.domain`. `pr add` by a domain sets itself as owner. A domain may also take a tracked PR that has no owning domain (`pr.domain` null): `pr add` on it sets the domain as owner. A domain may hand a PR it owns (or a new one) to the domain `pr_owners` names for the repo (or `*`); the PR then records `handed_by`. Central may set any owner. The domain the PR names as `handed_by` may change exactly `hold`, `after` and `handoff` on it, even once it belongs to the PR domain. The owning domain may clear those three but not set or change them. Central may set or clear them.
 - **What a domain's commands also touch.** Beyond the above, a domain's commands may: raise `meta.seq` and set `idle_since` and `pull_needed_since`; append to `changes`, and to `inbox` with `from` set to the domain itself; add or update deploys whose `domain` is its own; add messages to central, or of kind `ask` to any thread, and update them while they stay so; an `ask` is created only with `from` set to the domain itself and changed only by its sender or its addressee, and its `to`, `from` and `kind` stay as they were. Other messages carry no sender, so for them "its own messages" is checked by `to`.
 - **The person** acts through the page as `user/<login>`, and only if the login is in `answerers`: answering a decision, Done, Not doing and notes on a todo, and the card buttons. In the store that is: updating decisions and todos (never adding or removing them), appending to `changes`, and to `inbox` with `from` set to `user (page, <login>)` for its own login, raising `meta.seq`, and the policy meta keys. Loosening a policy counts only from the page; which fields each button may set is the command's rule, not the store's.
-- **Events outside a record change.** A domain or task may log only `gate.state`, `gate.triggered`, `guard.denied`, `guard.would_deny`, `proof.*` (`receipt`, `verified`, `rejected`), `settlement`, `settlement.record`, `task.refused`, `audit.*` (`result`, `skipped`, `setup_failed`, `void`), `brief` and lessons; a domain logs lessons only keyed by its own name.
+- **Events outside a record change.** A domain or task may log only `gate.state`, `gate.triggered`, `guard.denied`, `guard.would_deny`, `proof.*` (`receipt`, `verified`, `rejected`), `settlement`, `settlement.record`, `task.refused`, `audit.*` (`result`, `skipped`, `setup_failed`, `void`), `brief`, `pr.hold`, `pr.after` and lessons; a domain logs lessons only keyed by its own name.
 - **A task** (`task/<name>`) changes no records; it may only append events. What it reports reaches the store through its domain.
 - **The engine's processes** (`kit/<part>`) may change what central may.
 

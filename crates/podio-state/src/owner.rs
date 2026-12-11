@@ -16,6 +16,8 @@ const DOMAIN_THREAD_FIELDS: [&str; 8] = [
     "finished",
     "updated",
 ];
+/// The `pr` fields that say what a PR waits for before it merges, and how GitHub took it (RFC-8).
+const PR_WAITS: [&str; 3] = ["hold", "after", "handoff"];
 /// Meta keys a domain's own writes touch: ids, and the wake state a message to central sets.
 const DOMAIN_META: [&str; 3] = ["seq", "idle_since", "pull_needed_since"];
 /// Meta keys the person changes from the page: policy.
@@ -67,7 +69,7 @@ pub(crate) fn stamp(actor: &Actor, before: &State, after: &mut State) -> Result<
 
 /// Event kinds the commands a domain or task runs write: gates, the guard, receipts, settlements,
 /// audits, lessons and briefs (spec/state.md, Actors and ownership).
-const AGENT_EVENTS: [&str; 17] = [
+const AGENT_EVENTS: [&str; 19] = [
     "gate.state",
     "gate.triggered",
     "guard.denied",
@@ -85,6 +87,8 @@ const AGENT_EVENTS: [&str; 17] = [
     "domain.lesson",
     "steward.lesson",
     "brief",
+    "pr.hold",
+    "pr.after",
 ];
 
 /// Whether `actor` may log an event of `kind` about `key` outside a record change.
@@ -276,11 +280,21 @@ fn pr(dom: &str, before: &State, r: &RecordChange<'_>) -> bool {
             .before
             .is_some_and(|b| owner(Some(b)).as_deref() == Some(dom));
     };
+    if let Some(b) = r.before {
+        if b.get("handed_by").and_then(Value::as_str) == Some(dom)
+            && only_changes(b, after, &PR_WAITS)
+        {
+            return true;
+        }
+    }
     if !mine_before {
         return false;
     }
     match owner(Some(after)) {
-        Some(o) if o == dom => true,
+        Some(o) if o == dom => PR_WAITS.iter().all(|k| {
+            r.before.and_then(|b| b.get(*k)) == after.get(*k)
+                || after.get(*k).is_none_or(Value::is_null)
+        }),
         Some(target) => {
             let repo = after
                 .get("repo")
@@ -298,10 +312,15 @@ fn pr(dom: &str, before: &State, r: &RecordChange<'_>) -> bool {
 }
 
 fn thread_fields_only(r: &RecordChange<'_>) -> bool {
-    let (Some(b), Some(a)) = (
-        r.before.and_then(Value::as_object),
-        r.after.and_then(Value::as_object),
-    ) else {
+    match (r.before, r.after) {
+        (Some(b), Some(a)) => only_changes(b, a, &DOMAIN_THREAD_FIELDS),
+        _ => false,
+    }
+}
+
+/// Whether `a` differs from `b` only in `fields`.
+fn only_changes(b: &Value, a: &Value, fields: &[&str]) -> bool {
+    let (Some(b), Some(a)) = (b.as_object(), a.as_object()) else {
         return false;
     };
     let changed = a
@@ -309,9 +328,7 @@ fn thread_fields_only(r: &RecordChange<'_>) -> bool {
         .filter(|(k, v)| b.get(*k) != Some(*v))
         .map(|(k, _)| k);
     let unset = b.keys().filter(|k| !a.contains_key(*k));
-    changed
-        .chain(unset)
-        .all(|k| DOMAIN_THREAD_FIELDS.contains(&k.as_str()))
+    changed.chain(unset).all(|k| fields.contains(&k.as_str()))
 }
 
 fn same(b: Option<&Value>, a: Option<&Value>, field: &str) -> bool {
@@ -397,5 +414,119 @@ mod tests {
             assert!(add_inbox(&actor, &item("kit/messages")).is_ok());
             assert!(add_inbox(&actor, &item("domain/api")).is_ok());
         }
+    }
+
+    const URL: &str = "https://github.com/o/r/pull/41";
+
+    fn handed() -> Value {
+        json!({"url": URL, "repo": "o/r", "number": 41, "added": "2026-01-01T00:00:00Z",
+               "class": "c", "domain": "prs", "handed_by": "web"})
+    }
+
+    fn change_pr(actor: &Actor, before: &Value, after: &Value) -> Result<(), Error> {
+        let r = RecordChange {
+            coll: Collection::Prs,
+            key: URL.into(),
+            before: Some(before),
+            after: Some(after),
+        };
+        check(actor, &State::default(), &[], &[r])
+    }
+
+    fn with(base: &Value, k: &str, v: Value) -> Value {
+        let mut d = base.clone();
+        d[k] = v;
+        d
+    }
+
+    fn without(base: &Value, k: &str) -> Value {
+        let mut d = base.clone();
+        d.as_object_mut().unwrap().remove(k);
+        d
+    }
+
+    #[test]
+    fn handing_domain_sets_and_clears_hold_and_after() {
+        let web = Actor::Domain("web".into());
+        let b = handed();
+        let held = with(&b, "hold", json!({"until_pr": 39, "by": "domain/web"}));
+        assert!(change_pr(&web, &b, &held).is_ok());
+        assert!(change_pr(&web, &held, &b).is_ok());
+        let after = with(&b, "after", json!([39, 40]));
+        assert!(change_pr(&web, &b, &after).is_ok());
+        assert!(change_pr(&web, &after, &b).is_ok());
+    }
+
+    #[test]
+    fn handing_domain_writes_no_other_pr_field() {
+        let web = Actor::Domain("web".into());
+        let b = handed();
+        for (k, v) in [
+            ("class", json!("other")),
+            ("domain", json!("web")),
+            ("needs_person", json!(false)),
+        ] {
+            let mut a = with(
+                &b,
+                "hold",
+                json!({"until": "2026-02-01T00:00:00Z", "by": "domain/web"}),
+            );
+            a[k] = v;
+            assert!(change_pr(&web, &b, &a).is_err(), "{k}");
+        }
+        assert!(change_pr(&web, &b, &without(&b, "handed_by")).is_err());
+    }
+
+    #[test]
+    fn another_domain_may_not_set_a_hold() {
+        let api = Actor::Domain("api".into());
+        let b = handed();
+        assert!(change_pr(&api, &b, &with(&b, "after", json!([39]))).is_err());
+    }
+
+    #[test]
+    fn pr_domain_clears_but_does_not_set_hold_or_after() {
+        let prs = Actor::Domain("prs".into());
+        let b = handed();
+        let held = with(
+            &with(&b, "hold", json!({"until_pr": 39, "by": "domain/web"})),
+            "after",
+            json!([39]),
+        );
+        assert!(change_pr(&prs, &held, &without(&held, "hold")).is_ok());
+        assert!(change_pr(&prs, &held, &without(&held, "after")).is_ok());
+        assert!(change_pr(&prs, &held, &with(&held, "title", json!("t"))).is_ok());
+        assert!(change_pr(
+            &prs,
+            &b,
+            &with(&b, "hold", json!({"until_pr": 1, "by": "domain/prs"}))
+        )
+        .is_err());
+        assert!(change_pr(&prs, &held, &with(&held, "after", json!([39, 40]))).is_err());
+        assert!(change_pr(
+            &prs,
+            &held,
+            &with(&held, "hold", json!({"until_pr": 2, "by": "domain/prs"}))
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn central_sets_and_clears_hold_and_after() {
+        let b = handed();
+        let held = with(
+            &with(&b, "hold", json!({"until_pr": 39, "by": "central"})),
+            "after",
+            json!([39]),
+        );
+        assert!(change_pr(&Actor::Central, &b, &held).is_ok());
+        assert!(change_pr(&Actor::Central, &held, &b).is_ok());
+    }
+
+    #[test]
+    fn domains_log_pr_hold_and_after_events() {
+        let web = Actor::Domain("web".into());
+        assert!(check_event(&web, "pr.hold", Some(URL)).is_ok());
+        assert!(check_event(&web, "pr.after", Some(URL)).is_ok());
     }
 }

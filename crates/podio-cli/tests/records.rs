@@ -549,3 +549,96 @@ fn a_domain_unskips_only_its_own_todo() {
     assert!(msg.contains("belongs to central"), "{msg}");
     e.ok("domain/web", &["todo", "unskip", &own]);
 }
+
+#[test]
+fn the_handing_domain_holds_and_orders_a_pr_the_pr_domain_clears() {
+    let e = Env::new();
+    let url = "https://github.com/acme/web/pull/41";
+    for d in ["web", "prs", "api"] {
+        e.ok("central", &["thread", "add", d, "--tier", "domain"]);
+    }
+    e.ok("central", &["config", "set", "pr_owners", "*=prs"]);
+    e.ok("domain/web", &["pr", "add", url, "--class", "code"]);
+    e.ok("domain/web", &["pr", "add", url, "--domain", "prs"]);
+    e.ok(
+        "central",
+        &[
+            "pr",
+            "add",
+            "https://github.com/acme/api/pull/41",
+            "--class",
+            "code",
+        ],
+    );
+    assert!(e
+        .fails("domain/web", &["pr", "hold", "41", "--until-pr", "39"])
+        .contains("several tracked PRs are #41"));
+
+    let pr = e.ok(
+        "domain/web",
+        &[
+            "pr",
+            "hold",
+            url,
+            "--until-pr",
+            "#39",
+            "--reason",
+            "schema",
+            "--message",
+            "7",
+        ],
+    );
+    assert_eq!(pr["hold"]["until_pr"], 39, "{pr}");
+    assert_eq!(pr["hold"]["by"], "domain/web", "{pr}");
+    assert_eq!(pr["domain"], "prs", "{pr}");
+    let pr = e.ok("domain/web", &["pr", "after", url, "39", "40", "39"]);
+    assert_eq!(pr["after"], serde_json::json!([39, 40]), "{pr}");
+
+    for (who, args) in [
+        ("domain/api", &["pr", "hold", url, "--clear"][..]),
+        ("domain/prs", &["pr", "hold", url, "--until-pr", "38"]),
+        ("domain/prs", &["pr", "after", url, "38"]),
+    ] {
+        e.fails(who, args);
+    }
+    assert!(e
+        .fails(
+            "domain/web",
+            &["pr", "after", url, "https://github.com/acme/api/pull/3"]
+        )
+        .contains("a hold or order names a PR in acme/web"));
+    assert!(e
+        .fails("domain/web", &["pr", "after", url, "41"])
+        .contains("can't wait on itself"));
+    e.fails("domain/web", &["pr", "hold", url]);
+    e.fails("domain/web", &["pr", "hold", url, "--until", "soon"]);
+
+    let pr = e.ok(
+        "domain/prs",
+        &["pr", "hold", url, "--clear", "--message", "8"],
+    );
+    assert!(pr.get("hold").is_none(), "{pr}");
+    let pr = e.ok("domain/prs", &["pr", "after", url, "--clear"]);
+    assert!(pr.get("after").is_none(), "{pr}");
+    let pr = e.ok(
+        "central",
+        &["pr", "hold", url, "--until", "2027-01-02T03:04:05Z"],
+    );
+    assert_eq!(pr["hold"]["until"], "2027-01-02T03:04:05+00:00", "{pr}");
+
+    let store = podio_state::Store::open(e.dir.join("state/t/state.db"), "t").unwrap();
+    let holds = store.events(Some("pr.hold"), 0).unwrap();
+    let who: Vec<(&str, &Value)> = holds
+        .iter()
+        .map(|ev| (ev.actor.as_str(), &ev.payload["message"]))
+        .collect();
+    assert_eq!(
+        who,
+        [
+            ("domain/web", &serde_json::json!(7)),
+            ("domain/prs", &serde_json::json!(8)),
+            ("central", &Value::Null)
+        ]
+    );
+    assert_eq!(store.events(Some("pr.after"), 0).unwrap().len(), 2);
+}

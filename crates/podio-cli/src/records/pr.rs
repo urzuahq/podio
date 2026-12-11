@@ -5,10 +5,14 @@ use podio_state::{Collection, State};
 use regex::Regex;
 use serde_json::{json, Value};
 
+use podio_state::Actor;
+
+use super::clock;
 use super::common::{die, domain_of, find, is_set, log_change, now, obj, out, py_str, text, Res};
-use super::derive::{observe_report, uncovered_prs};
+use super::derive::{observe_report, pr_open, todo_open, uncovered_prs};
 use super::policy::merged_by;
 use crate::scope::Ctx;
+use crate::web::merge_gh::{hold_handoff, Withdrawn};
 
 static PR_URL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^https://github\.com/([^/]+/[^/]+)/pull/(\d+)").expect("pattern compiles")
@@ -41,6 +45,36 @@ pub(crate) enum Verb {
     ObserveOff { url: String },
     /// Stop tracking a PR.
     Rm { url: String },
+    /// Hold a PR: it may not merge until another PR merges or a time passes.
+    Hold {
+        /// The held PR: its URL, or its number when one tracked PR has it.
+        pr: String,
+        /// The PR, in the same repo, that must merge first.
+        #[arg(long, value_name = "PR#", conflicts_with = "until")]
+        until_pr: Option<String>,
+        /// The time the hold lapses.
+        #[arg(long, value_name = "TIME")]
+        until: Option<String>,
+        #[arg(long)]
+        reason: Option<String>,
+        /// Remove the hold.
+        #[arg(long, conflicts_with_all = ["until_pr", "until", "reason"])]
+        clear: bool,
+        /// The message that prompted this, recorded on the event.
+        #[arg(long, value_name = "ID")]
+        message: Option<String>,
+    },
+    /// Merge a PR only after each listed PR, in the same repo, has merged or closed.
+    After {
+        pr: String,
+        #[arg(value_name = "PR#")]
+        prs: Vec<String>,
+        /// Remove the order.
+        #[arg(long, conflicts_with = "prs")]
+        clear: bool,
+        #[arg(long, value_name = "ID")]
+        message: Option<String>,
+    },
     /// Tracked pull requests.
     List {
         /// Open PRs with no Merge or Approve card.
@@ -90,8 +124,200 @@ fn garita_report(source: &str) -> Res<Value> {
     }
 }
 
+/// The tracked PR `arg` names: its URL, or a number only one tracked PR has.
+fn pr_index(st: &State, arg: &str) -> Res<usize> {
+    if PR_URL.is_match(arg) {
+        return find(st, Collection::Prs, "url", arg, "PR");
+    }
+    let n = number(arg)?;
+    let hits: Vec<usize> = st
+        .list(Collection::Prs)
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.get("number").and_then(Value::as_i64) == Some(n))
+        .map(|(i, _)| i)
+        .collect();
+    match hits[..] {
+        [i] => Ok(i),
+        [] => die(format!("no tracked PR #{n}")),
+        _ => die(format!("several tracked PRs are #{n}; name it by its URL")),
+    }
+}
+
+fn number(arg: &str) -> Res<i64> {
+    match arg.trim_start_matches('#').parse::<i64>() {
+        Ok(n) if n > 0 => Ok(n),
+        _ => die(format!("not a PR number or URL: {arg}")),
+    }
+}
+
+/// The number of the PR `arg` names in `repo`, which a hold or order may only name.
+fn number_in(repo: &str, arg: &str) -> Res<i64> {
+    let Some(m) = PR_URL.captures(arg) else {
+        return number(arg);
+    };
+    if &m[1] != repo {
+        return die(format!(
+            "{arg} is in {}; a hold or order names a PR in {repo}",
+            &m[1]
+        ));
+    }
+    number(&m[2])
+}
+
+/// Whether GitHub holds the merge of `url` for an open Merge card: queued, or auto-merge on.
+fn handed_to_github(st: &State, url: &str) -> bool {
+    st.list(Collection::Todos).iter().any(|t| {
+        let m = &t["merge"];
+        todo_open(t)
+            && text(m, "url") == Some(url)
+            && ["queued", "auto"]
+                .iter()
+                .any(|k| m[*k].is_object() && m[*k]["head"] == m["head"])
+    })
+}
+
+/// Sets or clears `field` on the PR `arg` names with `value`, and logs `pr.<field>` naming the
+/// actor and the prompting message. Setting it on a PR GitHub would merge by itself first turns
+/// that off, and records the hold only once GitHub answered.
+fn set_wait(
+    ctx: &Ctx,
+    arg: &str,
+    field: &str,
+    message: Option<&str>,
+    value: impl Fn(&str, i64, &Actor) -> Res<Option<Value>>,
+) -> Res<Value> {
+    let actor = super::actor(ctx)?;
+    let mut store = ctx.open().or_else(die)?;
+    let apply = |st: &mut State| -> Res<(usize, Option<bool>, String)> {
+        let i = pr_index(st, arg)?;
+        let p = &st.list(Collection::Prs)[i];
+        let repo = py_str(p.get("repo"));
+        let url = py_str(p.get("url"));
+        let own = p.get("number").and_then(Value::as_i64).unwrap_or(0);
+        let v = value(&repo, own, &actor)?;
+        let setting = v.is_some() && pr_open(p);
+        let pr = obj(&mut st.list_mut(Collection::Prs)[i]);
+        match v {
+            Some(v) => pr.insert(field.into(), v),
+            None => pr.shift_remove(field),
+        };
+        if !pr.contains_key("hold") && !pr.contains_key("after") {
+            pr.shift_remove("handoff");
+        }
+        Ok((i, setting.then(|| handed_to_github(st, &url)), url))
+    };
+    // The store checks the change, then it is dropped: GitHub is asked outside any write.
+    let mut probed = None;
+    let checked = store.edit_then(&actor, apply, |d, _| -> Res<()> {
+        probed = Some(d);
+        die("checked")
+    });
+    let Some((_, hint, url)) = probed else {
+        return checked.map(|()| Value::Null);
+    };
+    let handoff = hint.and_then(|hint| hold_handoff(&url, hint)).map(|w| {
+        let mut h = match w {
+            Withdrawn::Off => json!({"state": "off"}),
+            Withdrawn::Merged(sha) => json!({"state": "too_late", "merged": sha}),
+            Withdrawn::Unknown(why) => json!({"state": "unknown", "why": why}),
+        };
+        h["at"] = json!(now());
+        h
+    });
+    let pr = store.edit(&actor, |st| {
+        let (i, _, _) = apply(st)?;
+        if let Some(h) = &handoff {
+            obj(&mut st.list_mut(Collection::Prs)[i]).insert("handoff".into(), h.clone());
+        }
+        Ok(st.list(Collection::Prs)[i].clone())
+    })?;
+    let message = message.map(|m| m.parse::<i64>().map_or_else(|_| json!(m), Value::from));
+    let event = json!({"url": pr["url"], field: pr.get(field), "by": actor.to_string(),
+                       "message": message, "handoff": pr.get("handoff")});
+    let url = py_str(pr.get("url"));
+    store.append_event(&actor, &format!("pr.{field}"), Some(&url), &event)?;
+    if pr["handoff"]["state"] == "too_late" {
+        out(&pr);
+        return die(format!(
+            "too late: GitHub already merged {url} as {}; the merge stands",
+            py_str(pr["handoff"].get("merged"))
+        ));
+    }
+    Ok(pr)
+}
+
 pub(super) fn run(verb: Verb, ctx: &Ctx) -> Res {
     match verb {
+        Verb::Hold {
+            pr,
+            until_pr,
+            until,
+            reason,
+            clear,
+            message,
+        } => {
+            if !clear && until_pr.is_none() && until.is_none() {
+                return die("pr hold needs --until-pr <pr#>, --until <time> or --clear");
+            }
+            let until = match until.as_deref() {
+                Some(t) => match clock::parse(t) {
+                    Some(s) => Some(clock::iso(s)),
+                    None => return die(format!("--until: not a time: {t}")),
+                },
+                None => None,
+            };
+            let doc = set_wait(ctx, &pr, "hold", message.as_deref(), |repo, own, actor| {
+                if clear {
+                    return Ok(None);
+                }
+                let mut h = json!({"by": actor.to_string(), "at": now()});
+                if let Some(p) = &until_pr {
+                    let n = number_in(repo, p)?;
+                    if n == own {
+                        return die("a PR can't wait on itself");
+                    }
+                    h["until_pr"] = json!(n);
+                }
+                if let Some(t) = &until {
+                    h["until"] = json!(t);
+                }
+                if let Some(r) = reason.as_deref().filter(|r| !r.is_empty()) {
+                    h["reason"] = json!(r);
+                }
+                Ok(Some(h))
+            })?;
+            out(&doc);
+            Ok(())
+        }
+        Verb::After {
+            pr,
+            prs,
+            clear,
+            message,
+        } => {
+            if !clear && prs.is_empty() {
+                return die("pr after needs the PRs to merge first, or --clear");
+            }
+            let doc = set_wait(ctx, &pr, "after", message.as_deref(), |repo, own, _| {
+                if clear {
+                    return Ok(None);
+                }
+                let mut ns = Vec::new();
+                for p in &prs {
+                    let n = number_in(repo, p)?;
+                    if n == own {
+                        return die("a PR can't wait on itself");
+                    }
+                    if !ns.contains(&n) {
+                        ns.push(n);
+                    }
+                }
+                Ok(Some(json!(ns)))
+            })?;
+            out(&doc);
+            Ok(())
+        }
         Verb::List { uncovered } => {
             let docs = if uncovered {
                 let st = super::read(ctx)?.read()?;
