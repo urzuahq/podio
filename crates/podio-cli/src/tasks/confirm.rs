@@ -537,8 +537,8 @@ fn spend_fits(
             return 0;
         }
         let reward = units(text(&row["reward"], "amount")).unwrap_or(u128::MAX);
-        let bps = u128::from(l["reject_fee_bps"].as_u64().unwrap_or(0));
-        let fee = reward / 10_000 * bps + reward % 10_000 * bps / 10_000;
+        let bps = l["reject_fee_bps"].as_u64().unwrap_or(0);
+        let fee = reject_fee(reward, bps);
         let tasks = l["max_rounds"]
             .as_u64()
             .unwrap_or(1)
@@ -715,6 +715,49 @@ impl Run<'_> {
         adapter::call(self.provider(), verb, request, self.strategy.timeout)
     }
 
+    /// Settles the reward each earlier work task of a paid chain still holds, as its own step after
+    /// the payout, and records it on the row as `chain_settle`. A chain left with a task unsettled
+    /// keeps `settled: false`, and confirm on the paid row runs this step again under the same keys.
+    fn settle_chain(&self, row: &Value) -> Result<Value, Failure> {
+        let was = &row["chain_settle"];
+        if row["review_loop"]["on_exhausted"] != "new_task" || was["settled"] == true {
+            return Ok(was.clone());
+        }
+        let key = write_key(
+            "chain settle",
+            self.ctx.scope().unwrap_or_default(),
+            &self.strategy.name,
+            &format!("{}\n{}", text(row, "content_id"), row["attempt"]),
+        );
+        let request = json!({"handle": self.handle, "settle_chain": true, "idempotency_key": key,
+                             "review_loop": row["review_loop"]});
+        let (chained, unsettled) = match self.call(Verb::Confirm, &request) {
+            Ok(reply) => (
+                reply["chained"].as_array().cloned().unwrap_or_default(),
+                reply["unsettled"].as_array().cloned().unwrap_or_default(),
+            ),
+            Err(r) => (
+                Vec::new(),
+                vec![json!({"error": r.message, "detail": r.detail})],
+            ),
+        };
+        let mut all = was["chained"].as_array().cloned().unwrap_or_default();
+        all.extend(chained);
+        let record = json!({"settled": unsettled.is_empty(), "chained": all,
+                            "unsettled": unsettled, "key": key, "at": podio_state::now()});
+        update(self.ctx, self.id, |r| {
+            r.insert("chain_settle".into(), record.clone());
+        })?;
+        if !unsettled.is_empty() {
+            eprintln!(
+                "podio: task {} is paid, but an earlier work task of its chain still holds its reward; \
+                 re-run podio task confirm {} to settle it.",
+                self.id, self.id
+            );
+        }
+        Ok(record)
+    }
+
     /// Logs a refusal as a `task.refused` event keyed by the task id.
     fn log(&self, verb: &str, r: &Refusal, paid: bool) {
         let mut payload = Map::new();
@@ -851,10 +894,11 @@ impl Run<'_> {
         match check {
             Ok(()) => {
                 let card = self.merge_card(p);
+                let chain = self.settle_chain(&row)?;
                 out(&json!({
                     "ok": true, "id": self.id, "strategy": self.strategy.name, "handle": self.handle,
                     "paid": true, "sent": sent, "payout": row["payout"], "payout_ref": row["payout_ref"],
-                    "merge_card": card,
+                    "merge_card": card, "chain_settle": chain,
                 }));
                 Ok(())
             }
@@ -991,9 +1035,11 @@ pub(super) fn confirm(id: &str, ctx: &Ctx) -> Result<(), Failure> {
     let had = row["payout"]["state"].as_str().unwrap_or_default();
     match had {
         "verified" => {
+            let chain = run.settle_chain(&row)?;
             out(
                 &json!({"ok": true, "id": id, "paid": true, "sent": false, "already": true,
-                        "payout": row["payout"], "payout_ref": row["payout_ref"]}),
+                        "payout": row["payout"], "payout_ref": row["payout_ref"],
+                        "chain_settle": chain}),
             );
             return Ok(());
         }
@@ -1136,11 +1182,14 @@ pub(super) fn confirm(id: &str, ctx: &Ctx) -> Result<(), Failure> {
     if let Err(r) = claimed {
         return Err(run.refused("confirm", &r));
     }
-    let request = json!({
+    let mut request = json!({
         "handle": run.handle, "submission": p.submission, "worker": p.worker,
         "amount": p.amount, "currency": p.currency, "repo": p.repo, "pr": p.pr, "head": p.head,
         "idempotency_key": key,
     });
+    if row["review_loop"].is_object() {
+        request["review_loop"] = row["review_loop"].clone();
+    }
     let reply = run.call(Verb::Confirm, &request).map_err(|r| {
         if r.reason() == Some(PAYOUT_MISMATCH) {
             if let Err(e) = run.record_payout(Value::Null, None) {
@@ -1320,11 +1369,11 @@ pub(super) fn cancel(id: &str, ctx: &Ctx) -> Result<(), Failure> {
             .filter(|r| r["handle"] == run.handle.as_str())
             .cloned()
             .unwrap_or(Value::Null);
-        run.call(
-            Verb::Cancel,
-            &json!({"handle": run.handle, "idempotency_key": key, "review": review}),
-        )
-        .map_err(|r| {
+        let mut request = json!({"handle": run.handle, "idempotency_key": key, "review": review});
+        if row["review_loop"].is_object() {
+            request["review_loop"] = row["review_loop"].clone();
+        }
+        run.call(Verb::Cancel, &request).map_err(|r| {
             said(
                 "cancel refused by the market",
                 &r,
@@ -1351,9 +1400,30 @@ pub(super) fn cancel(id: &str, ctx: &Ctx) -> Result<(), Failure> {
     Ok(())
 }
 
+/// The reject fee `bps` basis points of `reward` pay, rounded up: a bound must not fall short.
+fn reject_fee(reward: u128, bps: u64) -> u128 {
+    let bps = u128::from(bps);
+    (reward / 10_000)
+        .saturating_mul(bps)
+        .saturating_add((reward % 10_000 * bps).div_ceil(10_000))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reject_fee_rounds_up() {
+        assert_eq!(reject_fee(1_500_000, 2000), 300_000, "exact");
+        assert_eq!(reject_fee(1_000_001, 2000), 200_001, "200000.2 rounds up");
+        assert_eq!(reject_fee(3, 3333), 1, "0.9999 rounds up");
+        assert_eq!(reject_fee(0, 2000), 0, "nothing");
+        assert_eq!(
+            reject_fee(u128::MAX, 10_000),
+            u128::MAX,
+            "no overflow at the whole reward"
+        );
+    }
 
     fn row(extra: Value) -> Value {
         let head = "a".repeat(40);
