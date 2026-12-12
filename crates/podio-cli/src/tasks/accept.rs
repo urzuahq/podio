@@ -36,7 +36,8 @@ struct Refused {
     error: Value,
     detail: Value,
     paid: bool,
-    sent: bool,
+    /// None when the market may or may not have taken the confirm.
+    sent: Option<bool>,
 }
 
 impl Refused {
@@ -47,7 +48,7 @@ impl Refused {
             error: Value::String(error.into()),
             detail: Value::Null,
             paid: false,
-            sent: false,
+            sent: Some(false),
         }
     }
 
@@ -64,7 +65,7 @@ impl Refused {
             error,
             detail: held["detail"].clone(),
             paid: held["paid"] == true,
-            sent: held["sent"] == true,
+            sent: Some(held["sent"] == true),
         }
     }
 }
@@ -276,13 +277,16 @@ pub(super) fn accept(id: &str, opts: &Opts<'_>, ctx: &Ctx) -> Result<(), Failure
     let row = a.stored_row();
     if let Err(f) = confirmed {
         let mut r = Refused::said("confirm", f, held);
-        // A failure after the market took the confirm prints no line; the stored payout says it went.
+        // A failure after the send prints no line, so the stored payout state tells: `sending` is
+        // written before the market call, so it can't say whether the market took it.
         let state = row
             .as_ref()
             .map(|r| r["payout"]["state"].clone())
             .unwrap_or_default();
-        if matches!(state.as_str(), Some("sending" | "unverified" | "verified")) {
-            r.sent = true;
+        match state.as_str() {
+            Some("unverified" | "verified") => r.sent = Some(true),
+            Some("sending") => r.sent = None,
+            _ => {}
         }
         return Err(a.refused(r, row.as_ref(), Some(&strategy), None));
     }
