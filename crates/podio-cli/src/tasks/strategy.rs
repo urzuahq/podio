@@ -445,7 +445,7 @@ mod tests {
             Ok(Some("24".into()))
         );
         assert_eq!(
-            window(json!({"evaluator": ev, "appeal_window": 0.0000001})),
+            window(json!({"evaluator": ev, "appeal_window": 0.000_000_1})),
             Ok(Some("0.0000001".into()))
         );
         assert_eq!(
