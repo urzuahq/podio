@@ -12,9 +12,16 @@ fn framework_skills() {
         std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("set by cargo"));
     let root = manifest.join("../../kit/skills");
     println!("cargo:rerun-if-changed={}", root.display());
-    let mut dirs: Vec<_> = std::fs::read_dir(&root)
-        .map(|rd| rd.filter_map(|e| e.ok().map(|e| e.path())).collect())
-        .unwrap_or_default();
+    let mut dirs: Vec<_> = match std::fs::read_dir(&root) {
+        Ok(rd) => rd.filter_map(|e| e.ok().map(|e| e.path())).collect(),
+        Err(e) => {
+            println!(
+                "cargo:warning=no framework skills: can't read {}: {e}",
+                root.display()
+            );
+            Vec::new()
+        }
+    };
     dirs.retain(|d| d.join("skill.json").is_file());
     dirs.sort();
     let mut code = String::from("&[\n");

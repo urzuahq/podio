@@ -471,6 +471,26 @@ fn the_hook_renders_the_pinned_snapshot_when_the_files_moved_and_refuses_when_it
 }
 
 #[test]
+fn a_thread_renders_its_snapshot_when_the_kit_skill_is_broken_or_gone() {
+    let e = Env::new();
+    approved_launch(&e);
+    e.write("kit/skills/sample/skill.json", "not json");
+    let ctx = e.hook(&[]);
+    assert!(ctx.contains("# Sample skill for rel"), "{ctx}");
+    assert!(!ctx.contains("refused to re-load"), "{ctx}");
+    fs::remove_dir_all(e.0.join("kit/skills/sample")).unwrap();
+    let ctx = e.hook(&[]);
+    assert!(ctx.contains("# Sample skill for rel"), "{ctx}");
+    fs::remove_dir_all(e.0.join("state/t/skills/sample")).unwrap();
+    let ctx = e.hook(&[]);
+    assert!(ctx.contains("refused to re-load"), "{ctx}");
+    assert!(
+        ctx.contains("no skill sample"),
+        "the load error is kept: {ctx}"
+    );
+}
+
+#[test]
 fn a_thread_keeps_its_launched_version_after_a_bump_without_update_or_reload() {
     let e = Env::new();
     approved_launch(&e);

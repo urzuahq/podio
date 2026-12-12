@@ -362,6 +362,9 @@ pub(crate) fn pinned_snapshot(scope_dir: &Path, name: &str, hash: &str) -> Resul
     Ok(s)
 }
 
+/// The most bytes a snapshot file may hold for a render to read it.
+const SNAPSHOT_FILE_MAX: u64 = 256 * 1024;
+
 /// The scope's snapshot of `name` at `version` that `fits`, so a thread keeps rendering the files
 /// it launched with after the kit or the binary moves on. Each snapshot must be a plain folder of
 /// plain files that hash to its name.
@@ -385,12 +388,14 @@ pub(crate) fn launched_snapshot(
         .map(|e| e.path())
         .collect();
     dirs.sort();
+    let small_file_or_none = |p: &Path| match std::fs::symlink_metadata(p) {
+        Ok(m) => m.is_file() && m.len() <= SNAPSHOT_FILE_MAX,
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    };
     dirs.into_iter().find_map(|d| {
         let hash = d.file_name()?.to_str()?.to_string();
-        let all_plain = plain(&d)
-            && FILES
-                .iter()
-                .all(|f| !d.join(f).exists() || plain(&d.join(f)));
+        let all_plain = std::fs::symlink_metadata(&d).is_ok_and(|m| m.is_dir())
+            && FILES.iter().all(|f| small_file_or_none(&d.join(f)));
         let s = all_plain.then(|| pinned_snapshot(scope_dir, name, &hash).ok())??;
         (s.version == version && fits(&s)).then_some(s)
     })

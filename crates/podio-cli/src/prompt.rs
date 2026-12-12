@@ -574,18 +574,23 @@ fn skill_for(
             "skills are for domains: {name} can't render a {tier} prompt"
         ));
     }
-    let mut skill = crate::skill::from_kit(name)?;
-    let mut hash = skill.launch_hash(vars_text.as_bytes(), common);
-    if let (Some(dir), Some(v), Some(h)) = (&want.scope_dir, want.version, &want.hash) {
-        if (v, h) != (skill.version, &hash) {
-            if let Some(s) = crate::skill::launched_snapshot(dir, name, v, |s| {
-                s.launch_hash(vars_text.as_bytes(), common) == *h
-            }) {
-                hash.clone_from(h);
-                skill = s;
-            }
+    let launch_hash = |s: &crate::skill::Skill| s.launch_hash(vars_text.as_bytes(), common);
+    let current = crate::skill::from_kit(name);
+    let launched = match (&want.scope_dir, want.version, &want.hash) {
+        (Some(dir), Some(v), Some(h))
+            if current
+                .as_ref()
+                .map_or(true, |s| (v, h) != (s.version, &launch_hash(s))) =>
+        {
+            crate::skill::launched_snapshot(dir, name, v, |s| launch_hash(s) == *h)
         }
-    }
+        _ => None,
+    };
+    let skill = match launched {
+        Some(s) => s,
+        None => current?,
+    };
+    let hash = launch_hash(&skill);
     let at = |v: Option<u64>, h: Option<&str>| {
         format!(
             "{name}@{} ({})",
@@ -597,7 +602,7 @@ fn skill_for(
         || want.hash.as_deref().is_some_and(|h| h != hash)
     {
         return Err(format!(
-            "SKILL MISMATCH: this thread runs {}, but the files on disk are {} and no pinned snapshot of the scope holds the files it launched with; refusing to render. Central restores them, or takes the change with `podio skill update {name}` and `podio skill reload <domain>`.",
+            "SKILL MISMATCH: this thread runs {}, but the files on disk are {} and no snapshot of the scope holds the files it launched with; refusing to render. Central restores them, or takes the change with `podio skill update {name}` and `podio skill reload <domain>`.",
             at(want.version, want.hash.as_deref()),
             at(Some(skill.version), Some(&hash))
         ));
