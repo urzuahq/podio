@@ -170,7 +170,7 @@ fn thread_id(started: &Map<String, Value>) -> Option<String> {
         })
 }
 
-fn markable(id: &str) -> bool {
+pub(crate) fn markable(id: &str) -> bool {
     let n = id.chars().count();
     (1..=200).contains(&n)
         && id
@@ -249,8 +249,20 @@ fn skill_gate(ctx: &Ctx, a: &Args, name: &str) -> std::result::Result<Option<Ski
         }
     }
     let vars_path = absolute(&a.vars);
+    if vars_path
+        .display()
+        .to_string()
+        .chars()
+        .any(char::is_whitespace)
+    {
+        return Err("a skill launch's vars path can't hold whitespace: the launch mark carries it as one word".into());
+    }
     let bytes = std::fs::read(&vars_path).map_err(|e| format!("{}: {e}", vars_path.display()))?;
     let ask = crate::skill::LaunchAsk {
+        start: json!({
+            "title": a.title, "provider": a.provider, "model": a.model,
+            "options": a.options, "worktree": a.worktree,
+        }),
         skill_hash: skill.launch_hash(&bytes, crate::skill::scope_common(&vars_path).as_deref()),
         skill,
         vars: vars_path.display().to_string(),
@@ -303,8 +315,15 @@ pub(super) fn run(sys: &dyn Sys, ctx: &Ctx, a: &Args) -> std::result::Result<(),
             .map_err(|e| format!("stdin: {e}"))?;
         Some(s)
     };
-    let mut text = render(sys, &a.tier, &a.vars, stdin.as_deref(), skilled.as_ref())?;
-    let vars_path = absolute(&a.vars);
+    let vars_path = skilled
+        .as_ref()
+        .map_or_else(|| absolute(&a.vars), |s| PathBuf::from(&s.ask.vars));
+    let vars_arg = if skilled.is_some() {
+        vars_path.display().to_string()
+    } else {
+        a.vars.clone()
+    };
+    let mut text = render(sys, &a.tier, &vars_arg, stdin.as_deref(), skilled.as_ref())?;
     let marked_skill = skilled.as_ref().map(|s| {
         (
             s.ask.skill.name.as_str(),
@@ -350,14 +369,33 @@ pub(super) fn run(sys: &dyn Sys, ctx: &Ctx, a: &Args) -> std::result::Result<(),
             "thread": id,
             "at": crate::records::clock::iso_local(crate::records::clock::now_secs()),
         });
-        if let Some((n, v, h)) = marked_skill {
+        if let (Some((n, v, h)), Some(s)) = (marked_skill, &skilled) {
             mark["skill"] = json!(n);
             mark["skill_version"] = json!(v);
             mark["skill_hash"] = json!(h);
+            mark["scope"] = json!(ctx.scope()?);
+            mark["decision"] = json!(s.decision);
         }
         let dir = marks_dir()?;
         std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         super::status::atomic_write(&dir.join(format!("{}.json", id.replace(':', "_"))), &mark)?;
+    }
+    if let Some(s) = &skilled {
+        let bound = match id.as_deref().filter(|i| markable(i)) {
+            Some(i) => {
+                crate::records::write(ctx, |st, _| crate::skill::record_thread(st, &s.decision, i))
+                    .map_err(|e| store_err(e).message.unwrap_or_default())
+            }
+            None => Err("t3 returned no thread id to bind the approval to".to_string()),
+        };
+        if let Err(e) = bound {
+            started.insert(
+                "skill_unbound".into(),
+                json!(format!(
+                    "{e}; the hook will refuse to re-render this thread's skill"
+                )),
+            );
+        }
     }
     if let Some(name) = &a.roster {
         let mut roster = vec![
@@ -389,14 +427,13 @@ pub(super) fn run(sys: &dyn Sys, ctx: &Ctx, a: &Args) -> std::result::Result<(),
             Err(Fail::Timeout) => json!("not added: timed out"),
             Err(Fail::Spawn(e)) => json!(format!("not added: {e}")),
         };
-        if let (Some(s), true) = (&skilled, added == json!(name)) {
+        if let (Some(s), true, Some(tid)) = (&skilled, added == json!(name), &id) {
             let recorded = crate::records::write(ctx, |st, _| {
                 crate::skill::set_row(
                     st,
                     name,
-                    &s.ask.skill.name,
-                    s.ask.skill.version,
-                    &s.ask.skill_hash,
+                    tid,
+                    (&s.ask.skill.name, s.ask.skill.version, &s.ask.skill_hash),
                 )
             });
             if let Err(e) = recorded {
@@ -417,7 +454,7 @@ pub(super) fn run(sys: &dyn Sys, ctx: &Ctx, a: &Args) -> std::result::Result<(),
             json!({"name": s.ask.skill.name, "version": s.ask.skill.version, "skill_hash": s.ask.skill_hash}),
         );
         if a.roster.is_none() {
-            started.insert("skill_next".into(), json!("Point the roster row at this thread (podio thread set <name> --id <thread>), then podio skill reload <name> records the skill on it."));
+            started.insert("skill_next".into(), json!("Point the roster row at this thread (podio thread set <name> thread_id=<thread>), then podio skill reload <name> records the skill on it."));
         }
     }
     started.insert(

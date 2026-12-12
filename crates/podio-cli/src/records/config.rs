@@ -170,8 +170,8 @@ pub(crate) fn apply_page_policies(st: &mut State) -> Res<Vec<Value>> {
                 .get("policy")
                 .and_then(|p| p.get("on"))
                 .and_then(|o| o.get(py_str(d.get("answer"))));
-            if let Some(chosen) = chosen.cloned() {
-                crate::skill::apply_answered(st, &k, &chosen);
+            if chosen.is_some() {
+                crate::skill::apply_answered(st, &k, &d);
                 let o = super::common::obj(&mut st.list_mut(Collection::Decisions)[i]);
                 o.insert("applied_at".into(), json!(now()));
                 done.push(id);

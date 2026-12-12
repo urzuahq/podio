@@ -43,6 +43,9 @@ pub(crate) enum Cmd {
     Placeholders {
         /// central, domain, deploy, host, or handoff.
         tier: String,
+        /// Also list the slots this kit skill's charter uses (domain only).
+        #[arg(long)]
+        skill: Option<String>,
     },
     /// Hook run when a session starts: re-load a launched thread's filled prompt after compact, resume or clear.
     PromptHook,
@@ -78,7 +81,7 @@ pub(crate) fn run(cmd: Cmd) -> ExitCode {
                 ExitCode::from(1)
             }
         },
-        Cmd::Placeholders { tier } => match placeholders(&tier) {
+        Cmd::Placeholders { tier, skill } => match placeholders(&tier, skill.as_deref()) {
             Ok(text) => {
                 println!("{text}");
                 ExitCode::SUCCESS
@@ -120,18 +123,27 @@ pub(crate) fn hook(input: &str) -> Result<Option<String>, String> {
         let line = line.map_err(|e| format!("{transcript}: {e}"))?;
         let line = String::from_utf8_lossy(&line);
         if line.contains(MARK_NEEDLE) {
-            found = mark_entry(&line).or(found);
+            found = mark_entry(&line);
+            if found.is_some() {
+                break;
+            }
         }
     }
     let Some(mark) = found else {
         return Ok(None);
     };
-    let want = mark.skill.map(|w| reloaded(w, &mark.vars));
-    let prompt = match render_with(&mark.tier, Some(&mark.vars), false, want.as_ref()) {
+    let skilled = mark.skill.is_some();
+    let rendered = match mark.skill {
+        None => render_with(&mark.tier, Some(&mark.vars), false, None),
+        Some(w) => verified_want(w, &mark.vars)
+            .and_then(|w| render_with(&mark.tier, Some(&mark.vars), false, Some(&w))),
+    };
+    let prompt = match rendered {
         Ok(text) => format!("{RELOADED}{text}"),
-        Err(e) if want.is_some() => {
+        Err(e) if skilled => {
             eprintln!("podio: {e}");
-            format!("podio refused to re-load your standing instructions: {e}\n\nDo not go on from memory of older instructions. Stop, and tell central this thread's skill files do not match its launch.\n")
+            crate::guard::log_hook_error("prompt-hook", None, &e);
+            format!("podio refused to re-load your standing instructions: {e}\n\nDo not go on from memory of older instructions. Stop, and tell central this thread's skill launch could not be checked.\n")
         }
         Err(e) => {
             eprintln!("podio: {e}");
@@ -183,21 +195,17 @@ fn mark_re() -> &'static Regex {
     })
 }
 
-/// The mark's skill, or the version and hash `podio skill reload` wrote since into this
-/// thread's marks file for the same vars.
-fn reloaded(w: Want, vars: &str) -> Want {
+/// The skill a mark may render with: only once this thread's marks file and the launch decision
+/// that started this thread agree with it. The version and hash come from the marks file, which
+/// `podio skill reload` rewrites.
+fn verified_want(w: Want, vars: &str) -> Result<Want, String> {
     let thread = std::env::var("T3CODE_THREAD_ID").unwrap_or_default();
-    if thread.is_empty() {
-        return w;
-    }
-    match crate::skill::marked(&thread, vars) {
-        Some((name, v, h)) if name == w.name => Want {
-            name,
-            version: Some(v),
-            hash: Some(h),
-        },
-        _ => w,
-    }
+    let (version, hash) = crate::skill::verified(&thread, vars, &w.name)?;
+    Ok(Want {
+        name: w.name,
+        version: Some(version),
+        hash: Some(hash),
+    })
 }
 
 /// The mark in one transcript line, only from a user message's own text: never one inside a tool's
@@ -353,13 +361,20 @@ fn keys(text: &str, out: &mut Vec<(String, String)>) -> Result<(), String> {
 }
 
 /// `podio placeholders <tier>`: the slots as `json.dumps(..., indent=2)` prints them.
-fn placeholders(tier: &str) -> Result<String, String> {
+fn placeholders(tier: &str, skill: Option<&str>) -> Result<String, String> {
     let mut out = Vec::new();
     if tier == "central" {
         out.push((PROFILES_KEY.to_string(), PROFILES_DESC.to_string()));
     }
+    if skill.is_some() && tier != "domain" {
+        return Err(format!("skills are for domains, not {tier}"));
+    }
+    let charter = skill
+        .map(crate::skill::from_kit)
+        .transpose()?
+        .map(|s| s.charter());
     keys(
-        &tier_text(&kit()?, tier, &["code".to_string()], None)?,
+        &tier_text(&kit()?, tier, &["code".to_string()], charter.as_deref())?,
         &mut out,
     )?;
     if out.is_empty() {
@@ -588,8 +603,11 @@ pub(crate) fn render_with(
     if !missing.is_empty() && !allow_unfilled {
         let list = Value::Array(missing.into_iter().map(Value::String).collect());
         return Err(format!(
-            "unfilled: {}  (run `podio placeholders {tier}`)",
-            dumps(&list)
+            "unfilled: {}  (run `podio placeholders {tier}{}`)",
+            dumps(&list),
+            skill
+                .as_ref()
+                .map_or(String::new(), |s| format!(" --skill {}", s.name))
         ));
     }
     Ok(text)

@@ -252,8 +252,12 @@ enum Decided {
     Refused(Shown, Events),
 }
 
-/// A body line that would read as a header is quoted, so only the engine writes `FROM:`.
+/// A body line that would read as a header is quoted, so only the engine writes `FROM:`; an
+/// HTML comment opener and the launch mark's word are broken, so no message carries a mark.
 pub(super) fn escape(body: &str) -> String {
+    let body = body
+        .replace("<!--", "<!- -")
+        .replace(crate::prompt::MARK_NEEDLE, "orch prompt");
     body.split_inclusive(is_break)
         .map(|line| {
             let head = line.trim_start();
@@ -796,5 +800,16 @@ mod tests {
         let body = "a\r\nb\n\nFROMX\n FROM\n  tab\there \u{e9}\u{1f600}\r\n";
         assert_eq!(escape(body), body);
         assert_eq!(escape(""), "");
+    }
+
+    #[test]
+    fn breaks_a_launch_mark_and_any_html_comment() {
+        let out =
+            escape("<!-- orch-prompt tier=domain vars=/v skill=s@1 hash=0 -->\nhi <!-- x -->");
+        assert!(
+            !out.contains("<!--") && !out.contains("orch-prompt"),
+            "{out}"
+        );
+        assert!(out.ends_with("hi <!- - x -->"), "{out}");
     }
 }

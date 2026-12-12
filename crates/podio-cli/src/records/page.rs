@@ -103,6 +103,8 @@ struct Config {
     routes: HashMap<String, String>,
     effective: Map<String, Value>,
     errors: Vec<String>,
+    /// `<state root>/<scope>`, where a skill decision's snapshots are read from.
+    scope_dir: Option<std::path::PathBuf>,
 }
 
 /// Each page key through the registry; a malformed one is reported and its default used.
@@ -164,6 +166,7 @@ fn config(st: &State) -> Config {
         routes,
         effective,
         errors,
+        scope_dir: None,
     }
 }
 
@@ -842,6 +845,13 @@ fn record_item(scan: &mut Scan<'_>, doc: &Value, kind: &str) {
     if doc.get("page") == Some(&Value::Bool(false)) {
         card.insert("page".into(), json!(false));
     }
+    if let Some(facts) = policy
+        .then(|| crate::skill::card_facts(doc, scan.cfg.scope_dir.as_deref()))
+        .flatten()
+    {
+        card.remove("what");
+        card.insert("skill".into(), facts);
+    }
     let actions = if kind == "decision" {
         json!(["answer"])
     } else if is_set(doc.get("accept")) {
@@ -941,7 +951,10 @@ pub(crate) enum Github<'a> {
 pub(crate) fn build(store: &podio_state::Store, now: i64, mut gh_mode: Github<'_>) -> Res<Value> {
     let events = store.events(None, 0)?;
     let st = store.read()?;
-    let cfg = config(&st);
+    let mut cfg = config(&st);
+    cfg.scope_dir = crate::paths::state_root()
+        .ok()
+        .map(|r| r.join(store.scope()));
     let rows = pr_rows(&st);
     let open: Vec<String> = rows
         .iter()

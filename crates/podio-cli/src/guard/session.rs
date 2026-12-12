@@ -104,6 +104,32 @@ fn prune(dir: &Path) {
     }
 }
 
+/// Sets the session's mark from the first one in `whole`, unless it has one: only the launch
+/// message's mark counts, since a later one may be another thread's text.
+fn first_mark(doc: &mut Map<String, Value>, whole: &[u8]) {
+    if doc.get("mark").is_some_and(|m| !m.is_null())
+        || !whole
+            .windows(MARK_NEEDLE.len())
+            .any(|w| w == MARK_NEEDLE.as_bytes())
+    {
+        return;
+    }
+    for line in whole.split(|b| *b == b'\n') {
+        let line = String::from_utf8_lossy(line);
+        if let Some(m) = line
+            .contains(MARK_NEEDLE)
+            .then(|| mark_entry(&line))
+            .flatten()
+        {
+            doc.insert(
+                "mark".into(),
+                json!({"tier": m.tier, "vars": m.vars, "pr": null, "cwd": m.cwd}),
+            );
+            return;
+        }
+    }
+}
+
 /// The session's cache, with its mark brought up to date. None for a session id that can't name
 /// a file.
 pub(crate) fn open(data: &Value) -> Result<Option<Session>, String> {
@@ -153,22 +179,7 @@ pub(crate) fn open(data: &Value) -> Result<Option<Session>, String> {
             .map_err(|e| format!("{tp}: {e}"))?;
         let end = buf.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
         let whole = &buf[..end];
-        if whole
-            .windows(MARK_NEEDLE.len())
-            .any(|w| w == MARK_NEEDLE.as_bytes())
-        {
-            for line in whole.split(|b| *b == b'\n') {
-                let line = String::from_utf8_lossy(line);
-                if line.contains(MARK_NEEDLE) {
-                    if let Some(m) = mark_entry(&line) {
-                        doc.insert(
-                            "mark".into(),
-                            json!({"tier": m.tier, "vars": m.vars, "pr": null, "cwd": m.cwd}),
-                        );
-                    }
-                }
-            }
-        }
+        first_mark(&mut doc, whole);
         if end > 0 {
             doc.insert("offset".into(), json!(offset + end as u64));
             changed = true;
@@ -291,4 +302,27 @@ fn thread_mark(tid: Option<&str>, cwd: Option<&str>) -> Option<Value> {
         }
     }
     None
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line(tier: &str) -> String {
+        json!({"type": "user", "message": {"role": "user", "content":
+            format!("<!-- orch-prompt tier={tier} vars=/v/a.json -->\nGo.")}})
+        .to_string()
+    }
+
+    #[test]
+    fn only_the_first_mark_sets_the_tier() {
+        let mut doc = Map::new();
+        let text = format!("{}\n{}\n", line("domain"), line("central"));
+        first_mark(&mut doc, text.as_bytes());
+        assert_eq!(doc["mark"]["tier"], "domain");
+        first_mark(&mut doc, format!("{}\n", line("host")).as_bytes());
+        assert_eq!(
+            doc["mark"]["tier"], "domain",
+            "a later chunk's mark changes nothing"
+        );
+    }
 }

@@ -203,8 +203,74 @@ fn by_hand_html(card: &Value) -> String {
     format!("<details class=\"by-hand\"><summary>Or do it by hand</summary>{steps}</details>")
 }
 
+/// A skill decision's facts, from its recorded policy and the files, never its editable text.
+fn skill_html(f: &Value) -> String {
+    let mut h = String::from("<div class=\"skill\">");
+    let pre = |h: &mut String, label: &str, t: &str| {
+        let _ = write!(h, "<p><b>{label}:</b></p><pre>{}</pre>", esc(t));
+    };
+    let v = |k: &str| py_str(f.get(k));
+    if s(f, "kind") == "launch" {
+        let _ = write!(
+            h,
+            "<p><b>Launch:</b> a domain with the {} skill v{} (files {}, launch {})</p><p><b>Project:</b> <code>{}</code> · <b>Roster:</b> {} · <b>Vars:</b> <code>{}</code></p>",
+            esc(&v("skill")),
+            esc(&v("version")),
+            esc(v("hash").get(..12).unwrap_or("")),
+            esc(v("skill_hash").get(..12).unwrap_or("")),
+            esc(&v("project")),
+            esc(&v("roster")),
+            esc(&v("vars"))
+        );
+        if let Some(start) = f.get("start").filter(|x| x.is_object()) {
+            let _ = write!(
+                h,
+                "<p><b>Start:</b> <code>{}</code></p>",
+                esc(&start.to_string())
+            );
+        }
+        if f.get("unchanged") != Some(&Value::Bool(true)) {
+            h.push_str("<p class=\"error\">The skill, the vars or the scope's common.md changed since this was asked; the launch will be refused.</p>");
+        }
+        pre(&mut h, "Vars", s(f, "vars_text"));
+        pre(&mut h, "Scope common.md", s(f, "common_text"));
+    } else {
+        let from = f
+            .get("from")
+            .filter(|x| !x.is_null())
+            .map_or("no pin".to_string(), |x| format!("v{x}"));
+        let _ = write!(
+            h,
+            "<p><b>Pin:</b> the {} skill from {} to v{}</p>",
+            esc(&v("skill")),
+            esc(&from),
+            esc(&v("to"))
+        );
+        match f.get("diff").and_then(Value::as_object) {
+            Some(d) if d.contains_key("error") => {
+                let _ = write!(
+                    h,
+                    "<p class=\"error\">No diff: {}</p>",
+                    esc(&py_str(d.get("error")))
+                );
+            }
+            Some(d) => {
+                for (file, text) in d {
+                    pre(&mut h, file, text.as_str().unwrap_or(""));
+                }
+            }
+            None => {}
+        }
+    }
+    h.push_str("</div>");
+    h
+}
+
 fn body_of(card: &Value) -> String {
     let mut h = String::new();
+    if let Some(f) = card.get("skill").filter(|f| f.is_object()) {
+        h.push_str(&skill_html(f));
+    }
     for (k, label) in [
         ("what", "What"),
         ("why", "Why"),

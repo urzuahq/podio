@@ -14,7 +14,8 @@ use crate::scope::Ctx;
 
 /// The skill's files, in the order the files hash reads them.
 pub(crate) const FILES: [&str; 3] = ["charter.md", "skill.json", "vars.schema.json"];
-const DIFF_MAX: usize = 6000;
+const TEXT_MAX: usize = 6000;
+use crate::web::auth::STEP_UP_AUTH as STEP_UP;
 
 /// A kit skill as read from one folder: the kit's, or a scope's snapshot of a pin.
 #[derive(Debug, Clone)]
@@ -223,18 +224,84 @@ pub(crate) fn snapshot_dir(ctx: &Ctx, name: &str, hash: &str) -> Result<PathBuf,
     Ok(scope_dir.join("skills").join(name).join(hash))
 }
 
-/// Copies the skill's files into its snapshot folder, unless they are there already.
+/// Makes `dir` if it is missing, refusing one that is a link.
+fn real_dir(dir: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(m) if m.file_type().is_symlink() || !m.is_dir() => {
+            Err(format!("{} is not a plain folder", dir.display()))
+        }
+        Ok(_) => Ok(()),
+        Err(_) => std::fs::create_dir(dir).map_err(|e| format!("{}: {e}", dir.display())),
+    }
+}
+
+/// Writes through a fresh temp file opened without following links, then renames it over `path`.
+fn write_nofollow(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt;
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|e| format!("{}: {e}", tmp.display()))?;
+    f.write_all(bytes)
+        .map_err(|e| format!("{}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Copies the skill's files into its snapshot folder, unless they are there already. No link
+/// along the way is followed, a file the skill lacks is removed, and the result is re-read.
 pub(crate) fn snapshot(ctx: &Ctx, s: &Skill) -> Result<PathBuf, String> {
-    let dir = snapshot_dir(ctx, &s.name, &s.files_hash())?;
-    if load(&dir, &s.name).is_ok_and(|old| old.files_hash() == s.files_hash()) {
+    let hash = s.files_hash();
+    let dir = snapshot_dir(ctx, &s.name, &hash)?;
+    if load(&dir, &s.name).is_ok_and(|old| old.files_hash() == hash) {
         return Ok(dir);
     }
-    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    for (f, b) in &s.files {
-        let p = dir.join(f);
-        std::fs::write(&p, b).map_err(|e| format!("{}: {e}", p.display()))?;
+    let skills = dir
+        .parent()
+        .and_then(Path::parent)
+        .ok_or("no skills folder")?;
+    for d in [skills, dir.parent().ok_or("no skill folder")?, &dir] {
+        real_dir(d)?;
     }
-    Ok(dir)
+    for f in FILES {
+        let p = dir.join(f);
+        match s.file(f) {
+            Some(b) => write_nofollow(&p, b)?,
+            None => match std::fs::remove_file(&p) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(format!("{}: {e}", p.display()))
+                }
+                _ => {}
+            },
+        }
+    }
+    match load(&dir, &s.name) {
+        Ok(got) if got.files_hash() == hash => Ok(dir),
+        _ => Err(format!(
+            "{} does not hold the files it was written with",
+            dir.display()
+        )),
+    }
+}
+
+/// The pinned snapshot of `name`, refused unless its files still hash to the pin.
+pub(crate) fn pinned_snapshot(scope_dir: &Path, name: &str, hash: &str) -> Result<Skill, String> {
+    let dir = scope_dir.join("skills").join(name).join(hash);
+    let s = load(&dir, name).map_err(|e| {
+        format!("the pinned snapshot is unreadable ({e}); restore it from the kit's history")
+    })?;
+    if s.files_hash() != hash {
+        return Err(format!(
+            "the pinned snapshot in {} no longer hashes to the pin; restore it from the kit's history",
+            dir.display()
+        ));
+    }
+    Ok(s)
 }
 
 /// The entries of `commands` that name no command in the clap tree: each is the words of a
@@ -259,20 +326,26 @@ pub(crate) fn missing_commands(root: &clap::Command, commands: &[String]) -> Vec
 }
 
 /// The kit's skill names: each folder under `<kit>/skills` with a `skill.json`.
-pub(crate) fn kit_names() -> Vec<String> {
-    let Ok(k) = kit() else {
-        return Vec::new();
+/// A kit without a `skills` folder has none; one that can't be read is an error.
+pub(crate) fn kit_names() -> Result<Vec<String>, String> {
+    let dir = kit()?.join("skills");
+    let rd = match std::fs::read_dir(&dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("{}: {e}", dir.display())),
     };
-    let mut names: Vec<String> = std::fs::read_dir(k.join("skills"))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.path().join("skill.json").is_file())
-        .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|n| valid_name(n))
-        .collect();
+    let mut names = Vec::new();
+    for e in rd {
+        let e = e.map_err(|e| format!("{}: {e}", dir.display()))?;
+        if !e.path().join("skill.json").is_file() {
+            continue;
+        }
+        if let Some(n) = e.file_name().to_str().filter(|n| valid_name(n)) {
+            names.push(n.to_string());
+        }
+    }
     names.sort();
-    names
+    Ok(names)
 }
 
 /// A line diff, `-` for a removed line, `+` for an added one and a space for one kept.
@@ -328,20 +401,30 @@ pub(crate) fn decision_key(name: &str, what: &str) -> String {
 
 /// Applies one answered skill decision in the page's write: a pin decision moves the pin; a
 /// launch decision only records that it was answered, and `podio launch --approved` acts on it.
-/// A pin never moves to a version at or below the one it holds.
-pub(crate) fn apply_answered(st: &mut State, key: &str, chosen: &Value) {
+/// A pin moves only from the pin the decision was opened against, and only to a higher version.
+pub(crate) fn apply_answered(st: &mut State, key: &str, d: &Value) {
     let Some(name) = key
         .strip_prefix("skills.")
         .and_then(|k| k.strip_suffix(".pin"))
     else {
         return;
     };
+    let on = d.get("policy").and_then(|p| p.get("on"));
+    let answer = py_str(d.get("answer"));
+    let Some(chosen) = on.and_then(|o| o.get(&answer)) else {
+        return;
+    };
+    let opened_against = on
+        .and_then(Value::as_object)
+        .and_then(|o| o.iter().find(|(k, _)| k.as_str() != "apply"))
+        .map_or(Value::Null, |(_, v)| v.clone());
+    let current = pin_json(&st.meta, name);
     let newer = chosen
         .get("version")
         .and_then(Value::as_u64)
         .is_some_and(|v| pin_of(&st.meta, name).is_none_or(|(p, _)| v > p));
-    // An older pin decision answered after a newer one must not move the pin back.
-    if newer {
+    if answer == "apply" && newer && current == opened_against {
+        let chosen = chosen.clone();
         crate::settings::put(&mut st.meta, key, chosen.clone());
         log_change(
             st,
@@ -378,6 +461,8 @@ pub(crate) struct LaunchAsk {
     pub vars: String,
     pub project: String,
     pub roster: Option<String>,
+    /// The rest of the `t3 thread start` arguments: title, provider, model, options, worktree.
+    pub start: Value,
 }
 
 impl LaunchAsk {
@@ -390,7 +475,18 @@ impl LaunchAsk {
             "vars": self.vars,
             "project": self.project,
             "roster": self.roster,
+            "start": self.start,
         })
+    }
+}
+
+/// Refuses when the scope pins `name` at files other than `hash`.
+fn pin_allows(meta: &Map<String, Value>, name: &str, hash: &str) -> Res {
+    match pin_of(meta, name) {
+        Some((v, h)) if h != hash => die(format!(
+            "this scope pins the {name} skill at v{v}, not the files this launch was approved with: open a new launch"
+        )),
+        _ => Ok(()),
     }
 }
 
@@ -464,13 +560,14 @@ pub(crate) fn take_launch(st: &mut State, id: &str, ask: &LaunchAsk, consume: bo
         .unwrap_or(Value::Null);
     if asked != ask.record() {
         return die(format!(
-            "decision {id} approved a different launch (skill, version, hash, vars, project or roster); open a new one without --approved"
+            "decision {id} approved a different launch (skill, version, hash, vars, project, roster, title, model, options or worktree); open a new one without --approved"
         ));
     }
     let answered = text(&d, "answer") == Some("approve")
         && text(&d, "via") == Some("page")
         && is_set(d.get("applied_at"))
         && !is_set(d.get("superseded"))
+        && text(&d, "auth") == Some(STEP_UP)
         && is_set(d.get("stepup_passkey"));
     if !answered {
         return die(format!(
@@ -482,6 +579,7 @@ pub(crate) fn take_launch(st: &mut State, id: &str, ask: &LaunchAsk, consume: bo
             "decision {id} already launched a thread; a relaunch needs a new approval"
         ));
     }
+    pin_allows(&st.meta, name, &ask.skill.files_hash())?;
     if !consume {
         return Ok(());
     }
@@ -503,8 +601,23 @@ pub(crate) fn take_launch(st: &mut State, id: &str, ask: &LaunchAsk, consume: bo
     Ok(())
 }
 
-/// Records the skill a roster row runs, as a `thread.update`.
-pub(crate) fn set_row(st: &mut State, name: &str, skill: &str, version: u64, hash: &str) -> Res {
+/// Records the thread a used launch decision started, which the hook checks a skill mark against.
+pub(crate) fn record_thread(st: &mut State, id: &str, thread: &str) -> Res {
+    let Some(d) = st
+        .list_mut(Collection::Decisions)
+        .iter_mut()
+        .find(|d| py_str(d.get("id")) == id)
+    else {
+        return die(format!("no decision {id}"));
+    };
+    obj(d).insert("launched_thread".into(), json!(thread));
+    Ok(())
+}
+
+/// Records the skill a roster row runs, as a `thread.update`, only while the row still points at
+/// `thread`.
+pub(crate) fn set_row(st: &mut State, name: &str, thread: &str, skill: (&str, u64, &str)) -> Res {
+    let (skill, version, hash) = skill;
     let Some(t) = st
         .list_mut(Collection::Threads)
         .iter_mut()
@@ -512,6 +625,11 @@ pub(crate) fn set_row(st: &mut State, name: &str, skill: &str, version: u64, has
     else {
         return die(format!("no thread {name}"));
     };
+    if text(t, "thread_id") != Some(thread) {
+        return die(format!(
+            "{name} no longer points at thread {thread}; its skill was not recorded"
+        ));
+    }
     let o = obj(t);
     o.insert("skill".into(), json!(skill));
     o.insert("skill_version".into(), json!(version));
@@ -549,10 +667,7 @@ pub(crate) enum Cmd {
 
 pub(crate) fn run(cmd: Cmd, ctx: &Ctx) -> ExitCode {
     crate::records::finish(ctx, |ctx| match cmd {
-        Cmd::List => {
-            list(ctx);
-            Ok(())
-        }
+        Cmd::List => list(ctx),
         Cmd::Show { name } => show(&name, ctx),
         Cmd::Update { name, accept } => update(&name, accept, ctx),
         Cmd::Reload { domain } => reload(&domain, ctx),
@@ -567,9 +682,10 @@ fn pin_json(meta: &Map<String, Value>, name: &str) -> Value {
     pin_of(meta, name).map_or(Value::Null, |(v, h)| json!({"version": v, "hash": h}))
 }
 
-fn list(ctx: &Ctx) {
+fn list(ctx: &Ctx) -> Res {
     let meta = meta_if_any(ctx);
     let rows: Vec<Value> = kit_names()
+        .or_else(die)?
         .iter()
         .map(|n| match from_kit(n) {
             Ok(s) => json!({"name": n, "version": s.version, "hash": s.files_hash(), "summary": s.summary(), "pin": pin_json(&meta, n)}),
@@ -577,6 +693,7 @@ fn list(ctx: &Ctx) {
         })
         .collect();
     out(&Value::Array(rows));
+    Ok(())
 }
 
 fn show(name: &str, ctx: &Ctx) -> Res {
@@ -602,14 +719,9 @@ fn update(name: &str, accept: bool, ctx: &Ctx) -> Res {
     let new = from_kit(name).or_else(die)?;
     let meta = crate::settings::scope_meta(ctx).or_else(die)?;
     let pin = pin_of(&meta, name);
+    let scope_dir = scope_dir(ctx).or_else(die)?;
     let old = match &pin {
-        Some((_, h)) => Some(
-            load(&snapshot_dir(ctx, name, h).or_else(die)?, name).or_else(|e| {
-                die(format!(
-                    "the pinned snapshot is unreadable ({e}); restore it from the kit's history"
-                ))
-            })?,
-        ),
+        Some((_, h)) => Some(pinned_snapshot(&scope_dir, name, h).or_else(die)?),
         None => None,
     };
     let kit = json!({"version": new.version, "hash": new.files_hash()});
@@ -643,14 +755,13 @@ fn update(name: &str, accept: bool, ctx: &Ctx) -> Res {
     }
     snapshot(ctx, &new).or_else(die)?;
     let applied = pin_value(&new);
-    let shown_diff = {
-        let all: String = diffs(old.as_ref(), &new)
-            .iter()
-            .map(|(f, d)| format!("{f}:\n{}", d.as_str().unwrap_or("")))
-            .collect();
-        all.chars().take(DIFF_MAX).collect::<String>()
-    };
+    let read_pin = pin_json(&meta, name);
     let r = crate::records::write(ctx, |st, _| {
+        if pin_json(&st.meta, name) != read_pin {
+            return die(format!(
+                "the {name} pin moved while this ran; run podio skill update {name} again"
+            ));
+        }
         if !person {
             crate::settings::put(&mut st.meta, &decision_key(name, "pin"), applied.clone());
             log_change(
@@ -684,7 +795,7 @@ fn update(name: &str, accept: bool, ctx: &Ctx) -> Res {
         st.list_mut(Collection::Decisions).push(json!({
             "id": id,
             "title": format!("Take the {name} skill v{}", new.version),
-            "what": format!("Move this scope's {name} pin from {from} to v{}. What changed:\n{shown_diff}", new.version),
+            "what": format!("Move this scope's {name} pin from {from} to v{}. The page shows the diff between the two snapshots.", new.version),
             "why": "A charter that changes changes what a running domain may do, so a pin moves only once you confirm it on this page.",
             "recommendation": "Apply it if you read the diff and want it",
             "replies": ["apply", keep],
@@ -710,8 +821,12 @@ fn update(name: &str, accept: bool, ctx: &Ctx) -> Res {
     Ok(())
 }
 
-/// The ids a marks file may be stored under for a thread id.
+/// The ids a marks file may be stored under for a thread id; none for an id `podio launch`
+/// would not mark.
 fn mark_files(id: &str) -> Vec<PathBuf> {
+    if !crate::machine::launch::markable(id) || id.contains("..") {
+        return Vec::new();
+    }
     let Ok(dir) = crate::paths::state_root().map(|r| r.join("marks")) else {
         return Vec::new();
     };
@@ -723,20 +838,74 @@ fn mark_files(id: &str) -> Vec<PathBuf> {
         .collect()
 }
 
-/// The skill a marks file names for `vars`, as `(name, version, hash)`: how a reload reaches the
-/// next render.
-pub(crate) fn marked(thread: &str, vars: &str) -> Option<(String, u64, String)> {
+fn read_mark(thread: &str) -> Option<(PathBuf, Value)> {
     mark_files(thread).into_iter().find_map(|f| {
-        let m: Value = serde_json::from_str(&std::fs::read_to_string(f).ok()?).ok()?;
-        if text(&m, "vars") != Some(vars) {
-            return None;
-        }
-        Some((
-            text(&m, "skill")?.to_string(),
-            m.get("skill_version")?.as_u64()?,
-            text(&m, "skill_hash")?.to_string(),
-        ))
+        let m: Value = serde_json::from_str(&std::fs::read_to_string(&f).ok()?).ok()?;
+        m.is_object().then_some((f, m))
     })
+}
+
+fn bare(id: &str) -> &str {
+    id.strip_prefix("mcp:").unwrap_or(id)
+}
+
+/// The version and hash a skill mark may render with. The thread's marks file must name the same
+/// vars and skill, and the launch decision it records must have started this very thread, so a
+/// mark that arrives in a message from elsewhere attaches nothing.
+pub(crate) fn verified(thread: &str, vars: &str, name: &str) -> Result<(u64, String), String> {
+    let refused = |why: &str| {
+        Err(format!(
+            "can't verify this thread's {name} skill launch: {why}"
+        ))
+    };
+    if thread.is_empty() {
+        return refused("no T3CODE_THREAD_ID");
+    }
+    let Some((_, m)) = read_mark(thread) else {
+        return refused("no launch mark for this thread on this machine");
+    };
+    if text(&m, "vars") != Some(vars) || text(&m, "skill") != Some(name) {
+        return refused("its launch mark names other vars or another skill");
+    }
+    let (Some(version), Some(hash), Some(scope), Some(decision)) = (
+        m.get("skill_version").and_then(Value::as_u64),
+        text(&m, "skill_hash"),
+        text(&m, "scope"),
+        m.get("decision"),
+    ) else {
+        return refused("its launch mark has no version, hash, scope or decision");
+    };
+    let path = crate::paths::state_root()?
+        .join(scope)
+        .join(crate::paths::state_file()?);
+    let st = podio_state::Store::open_read_only(&path, scope)
+        .and_then(|s| s.read())
+        .map_err(|e| format!("can't verify this thread's {name} skill launch: {e}"))?;
+    let id = py_str(Some(decision));
+    let Some(d) = st
+        .list(Collection::Decisions)
+        .iter()
+        .find(|d| py_str(d.get("id")) == id)
+    else {
+        return refused(&format!("decision {id} is gone"));
+    };
+    let launch = d
+        .get("policy")
+        .and_then(|p| p.get("on"))
+        .and_then(|o| o.get("approve"));
+    let ok = d
+        .get("policy")
+        .and_then(|p| p.get("key"))
+        .and_then(Value::as_str)
+        == Some(decision_key(name, "launch").as_str())
+        && text(d, "launched_thread").is_some_and(|t| bare(t) == bare(thread))
+        && launch.and_then(|l| l.get("vars")).and_then(Value::as_str) == Some(vars);
+    if !ok {
+        return refused(&format!(
+            "decision {id} did not launch this thread with these vars"
+        ));
+    }
+    Ok((version, hash.to_string()))
 }
 
 /// The scope's `common.md` beside a vars file, the one the prompt appends.
@@ -744,10 +913,79 @@ pub(crate) fn scope_common(vars: &Path) -> Option<Vec<u8>> {
     std::fs::read(vars.parent()?.join("common.md")).ok()
 }
 
+/// `<state root>/<scope>`, where the scope's store and its skill snapshots live.
+pub(crate) fn scope_dir(ctx: &Ctx) -> Result<PathBuf, String> {
+    let store = ctx.store_path()?;
+    store
+        .parent()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| "the store has no folder".to_string())
+}
+
+fn cut(bytes: Option<Vec<u8>>) -> Value {
+    bytes.map_or(Value::Null, |b| {
+        json!(String::from_utf8_lossy(&b)
+            .chars()
+            .take(TEXT_MAX)
+            .collect::<String>())
+    })
+}
+
+/// What a skill decision's card shows, read from its `policy` and from the files themselves,
+/// never from its editable text: the launch it approves, or the diff between two pinned snapshots.
+pub(crate) fn card_facts(d: &Value, scope_dir: Option<&Path>) -> Option<Value> {
+    let key = d.get("policy")?.get("key")?.as_str()?;
+    let rest = key.strip_prefix("skills.")?;
+    let on = d.get("policy")?.get("on")?;
+    if let Some(name) = rest.strip_suffix(".launch") {
+        let a = on.get("approve")?;
+        let vars = text(a, "vars").unwrap_or("");
+        let vars_bytes = std::fs::read(vars).ok();
+        let common = scope_common(Path::new(vars));
+        let now_hash = from_kit(name)
+            .ok()
+            .zip(vars_bytes.as_ref())
+            .map(|(s, b)| (s.files_hash(), s.launch_hash(b, common.as_deref())));
+        let unchanged = now_hash.is_some_and(|(f, l)| {
+            Some(f.as_str()) == text(a, "hash") && Some(l.as_str()) == text(a, "skill_hash")
+        });
+        return Some(json!({
+            "kind": "launch", "skill": name, "version": a.get("version"), "hash": a.get("hash"),
+            "skill_hash": a.get("skill_hash"), "project": a.get("project"), "roster": a.get("roster"),
+            "start": a.get("start"), "vars": vars, "vars_text": cut(vars_bytes),
+            "common_text": cut(common), "unchanged": unchanged,
+        }));
+    }
+    let name = rest.strip_suffix(".pin")?;
+    let new = on.get("apply")?;
+    let old = on
+        .as_object()?
+        .iter()
+        .find(|(k, _)| k.as_str() != "apply")
+        .map_or(Value::Null, |(_, v)| v.clone());
+    let snap = |p: &Value| -> Result<Option<Skill>, String> {
+        match (text(p, "hash"), scope_dir) {
+            (None, _) => Ok(None),
+            (Some(h), Some(dir)) => pinned_snapshot(dir, name, h).map(Some),
+            (Some(_), None) => Err("no scope folder".into()),
+        }
+    };
+    let diff = match (snap(&old), snap(new)) {
+        (Ok(o), Ok(Some(n))) => Value::Object(diffs(o.as_ref(), &n)),
+        (Err(e), _) | (_, Err(e)) => json!({"error": e}),
+        (Ok(_), Ok(None)) => json!({"error": "the decision names no new pin"}),
+    };
+    Some(json!({
+        "kind": "pin", "skill": name, "from": old.get("version"), "to": new.get("version"),
+        "diff": diff,
+    }))
+}
+
 fn reload(domain: &str, ctx: &Ctx) -> Res {
     central(ctx, "reload a skill")?;
     let store = ctx.open_read_only().or_else(die)?;
     let st = store.read()?;
+    drop(store);
     let Some(row) = st
         .list(Collection::Threads)
         .iter()
@@ -756,7 +994,20 @@ fn reload(domain: &str, ctx: &Ctx) -> Res {
     else {
         return die(format!("no thread {domain}"));
     };
-    let Some(name) = text(&row, "skill").map(str::to_string) else {
+    let Some(id) = text(&row, "thread_id").map(str::to_string) else {
+        return die(format!(
+            "{domain} has no thread_id: podio thread set {domain} thread_id=<thread>"
+        ));
+    };
+    let Some((file, mut mark)) = read_mark(&id) else {
+        return die(format!(
+            "no launch mark for {domain}'s thread {id} on this machine"
+        ));
+    };
+    let Some(name) = text(&row, "skill")
+        .or_else(|| text(&mark, "skill"))
+        .map(str::to_string)
+    else {
         return die(format!("{domain} runs no skill"));
     };
     let skill = from_kit(&name).or_else(die)?;
@@ -770,39 +1021,53 @@ fn reload(domain: &str, ctx: &Ctx) -> Res {
         }
         None => return die(format!("the scope has no {name} pin: run podio skill update {name}")),
     }
-    let Some(id) = text(&row, "thread_id").map(str::to_string) else {
-        return die(format!(
-            "{domain} has no thread_id: podio thread set {domain} --id <thread>"
-        ));
-    };
-    let Some(file) = mark_files(&id).into_iter().find(|f| f.is_file()) else {
-        return die(format!(
-            "no launch mark for {domain}'s thread {id} on this machine"
-        ));
-    };
-    let mut mark: Value = std::fs::read_to_string(&file)
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .filter(Value::is_object)
-        .map_or_else(|| die(format!("{}: not a launch mark", file.display())), Ok)?;
     let vars = text(&mark, "vars").unwrap_or("").to_string();
     let bytes = std::fs::read(&vars).or_else(|e| die(format!("can't read {vars}: {e}")))?;
     let hash = skill.launch_hash(&bytes, scope_common(Path::new(&vars)).as_deref());
-    let m = obj(&mut mark);
-    m.insert("skill".into(), json!(name));
-    m.insert("skill_version".into(), json!(skill.version));
-    m.insert("skill_hash".into(), json!(hash));
-    m.insert("reloaded".into(), json!(now()));
-    crate::machine::status::atomic_write(&file, &mark).or_else(die)?;
-    drop(store);
+    let before = (
+        row.get("skill").cloned(),
+        row.get("skill_version").cloned(),
+        row.get("skill_hash").cloned(),
+    );
     crate::records::write(ctx, |st, _| {
-        set_row(st, domain, &name, skill.version, &hash)?;
+        set_row(st, domain, &id, (&name, skill.version, &hash))?;
         log_change(
             st,
             &format!("{domain} reloaded to the {name} skill v{}.", skill.version),
         );
         Ok(())
     })?;
+    let m = obj(&mut mark);
+    m.insert("skill".into(), json!(name));
+    m.insert("skill_version".into(), json!(skill.version));
+    m.insert("skill_hash".into(), json!(hash));
+    m.insert("reloaded".into(), json!(now()));
+    if let Err(e) = crate::machine::status::atomic_write(&file, &mark) {
+        // The row moved first; put it back so it never claims a version the mark doesn't carry.
+        let _ = crate::records::write(ctx, |st, _| {
+            if let Some(t) = st
+                .list_mut(Collection::Threads)
+                .iter_mut()
+                .find(|t| text(t, "name") == Some(domain))
+            {
+                let o = obj(t);
+                for (k, v) in [
+                    ("skill", &before.0),
+                    ("skill_version", &before.1),
+                    ("skill_hash", &before.2),
+                ] {
+                    match v {
+                        Some(v) => o.insert(k.into(), v.clone()),
+                        None => o.shift_remove(k),
+                    };
+                }
+            }
+            Ok(())
+        });
+        return die(format!(
+            "can't rewrite the launch mark: {e}; the row is as it was"
+        ));
+    }
     out(
         &json!({"thread": domain, "skill": name, "skill_version": skill.version, "skill_hash": hash,
                 "next": "It takes effect at the domain's next render (compaction, resume or clear), never mid-turn."}),
@@ -928,15 +1193,83 @@ mod tests {
     }
 
     #[test]
-    fn a_late_answer_for_an_older_pin_does_not_move_it_back() {
+    fn a_pin_moves_only_from_the_pin_its_decision_was_opened_against() {
         let mut st = State::default();
         let pin = |v: u64| json!({"version": v, "hash": "a".repeat(64)});
-        apply_answered(&mut st, "skills.release.pin", &pin(3));
-        apply_answered(&mut st, "skills.release.pin", &pin(2));
+        let d = |answer: &str, to: Value, from: Value| json!({"answer": answer, "policy": {"on": {"apply": to, "keep": from}}});
+        let key = "skills.release.pin";
+        apply_answered(&mut st, key, &d("apply", pin(3), Value::Null));
         assert_eq!(pin_of(&st.meta, "release").map(|p| p.0), Some(3));
-        apply_answered(&mut st, "skills.release.pin", &Value::Null);
-        apply_answered(&mut st, "skills.release.launch", &pin(9));
+        apply_answered(&mut st, key, &d("apply", pin(2), Value::Null));
+        apply_answered(&mut st, key, &d("apply", pin(4), pin(1)));
+        apply_answered(&mut st, key, &d("keep", pin(5), pin(3)));
+        apply_answered(
+            &mut st,
+            "skills.release.launch",
+            &d("apply", pin(9), pin(3)),
+        );
         assert_eq!(pin_of(&st.meta, "release").map(|p| p.0), Some(3));
+        apply_answered(&mut st, key, &d("apply", pin(4), pin(3)));
+        assert_eq!(pin_of(&st.meta, "release").map(|p| p.0), Some(4));
+    }
+
+    fn approved(ask: &LaunchAsk) -> State {
+        let mut st = State::default();
+        st.list_mut(Collection::Decisions).push(json!({
+            "id": 7, "answer": "approve", "via": "page", "applied_at": "t",
+            "auth": STEP_UP, "stepup_passkey": "c",
+            "policy": {"key": "skills.sample.launch", "on": {"approve": ask.record(), "refuse": null}},
+        }));
+        st
+    }
+
+    fn sample_ask() -> LaunchAsk {
+        let skill = load(&fixtures().join("sample"), "sample").expect("loads");
+        LaunchAsk {
+            skill_hash: skill.launch_hash(b"{}", None),
+            skill,
+            vars: "/v.json".into(),
+            project: "/p".into(),
+            roster: None,
+            start: json!({}),
+        }
+    }
+
+    #[test]
+    fn the_consuming_write_rechecks_the_pin_against_the_approved_files() {
+        let ask = sample_ask();
+        let mut st = approved(&ask);
+        st.meta.insert(
+            "skills".into(),
+            json!({"sample": {"pin": {"version": 2, "hash": "b".repeat(64)}}}),
+        );
+        let e = take_launch(&mut st, "7", &ask, true).expect_err("a moved pin refuses");
+        assert!(e.to_string().contains("open a new launch"), "{e}");
+        assert!(!is_set(
+            st.list(Collection::Decisions)[0].get("launched_at")
+        ));
+        st.meta.remove("skills");
+        take_launch(&mut st, "7", &ask, true).expect("no pin: the launch pins");
+        assert_eq!(pin_of(&st.meta, "sample").map(|p| p.0), Some(1));
+    }
+
+    #[test]
+    fn a_row_moved_to_another_thread_does_not_take_the_skill() {
+        let mut st = State::default();
+        st.list_mut(Collection::Threads)
+            .push(json!({"name": "rel", "thread_id": "mcp:b"}));
+        let e = set_row(&mut st, "rel", "mcp:a", ("sample", 1, "h")).expect_err("moved");
+        assert!(e.to_string().contains("no longer points"), "{e}");
+        set_row(&mut st, "rel", "mcp:b", ("sample", 1, "h")).expect("same thread");
+        assert_eq!(st.list(Collection::Threads)[0]["skill_version"], 1);
+    }
+
+    #[test]
+    fn a_thread_id_that_launch_would_not_mark_names_no_marks_file() {
+        assert!(mark_files("../../etc/x").is_empty());
+        assert!(mark_files("a/b").is_empty());
+        assert!(mark_files("mcp:a..b").is_empty());
+        assert!(!mark_files("mcp:abc-1").is_empty());
     }
 
     #[test]

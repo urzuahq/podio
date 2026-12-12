@@ -99,7 +99,14 @@ fn page_port(dir: &Path) -> Option<u64> {
 fn skills(r: &mut Report) {
     use clap::CommandFactory;
     let root = crate::Cli::command();
-    for name in crate::skill::kit_names() {
+    let names = match crate::skill::kit_names() {
+        Ok(n) => n,
+        Err(e) => {
+            r.check("kit skills readable", false, &e);
+            return;
+        }
+    };
+    for name in names {
         match crate::skill::from_kit(&name) {
             Ok(s) => {
                 let missing = crate::skill::missing_commands(&root, &s.commands());
@@ -119,8 +126,16 @@ fn skill_pins(r: &mut Report, dir: &Path, scope: &str, meta: &Map<String, Value>
     let Some(pins) = meta.get("skills").and_then(Value::as_object) else {
         return;
     };
-    for name in pins.keys() {
+    for (name, entry) in pins {
+        let Some(raw) = entry.get("pin") else {
+            continue;
+        };
         let Some((v, hash)) = crate::skill::pin_of(meta, name) else {
+            r.check(
+                &format!("skill {name} in {scope} has a well-formed pin"),
+                false,
+                &format!("skills.{name}.pin is {raw}, not {{version, hash}}: podio skill update {name} --scope {scope}"),
+            );
             continue;
         };
         let kit = crate::skill::from_kit(name);

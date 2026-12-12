@@ -185,6 +185,11 @@ pub(super) fn run(verb: Verb, ctx: &Ctx) -> Res {
             if settled(d) {
                 return die(format!("decision {id} is already settled"));
             }
+            if is_set(d.get("policy")) {
+                return die(format!(
+                    "decision {id} is one only the page answers; its text can't change: close it and open a new one"
+                ));
+            }
             let mut d = d.clone();
             overlay(&mut d, f, domain_of(actor).is_some())?;
             preapproval(&scope, &d, &probe)?;

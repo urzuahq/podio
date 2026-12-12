@@ -171,6 +171,12 @@ fn user(
         if !USER_META.contains(&m.key) {
             return Err(Error::denied(actor, format!("change meta.{}", m.key)));
         }
+        if m.key == "skills" && !raises_pins_only(m.before, m.after) {
+            return Err(Error::denied(
+                actor,
+                "change meta.skills other than raising a pin's version",
+            ));
+        }
     }
     for r in records {
         let ok = match r.coll {
@@ -188,6 +194,34 @@ fn user(
         }
     }
     Ok(())
+}
+
+/// Whether a change to `meta.skills` only sets `<name>.pin` entries to a higher version.
+fn raises_pins_only(before: Option<&Value>, after: Option<&Value>) -> bool {
+    let obj = |v: Option<&Value>| v.and_then(Value::as_object).cloned();
+    let b = obj(before).unwrap_or_default();
+    let Some(a) = obj(after) else {
+        return false;
+    };
+    let names: std::collections::BTreeSet<String> = b.keys().chain(a.keys()).cloned().collect();
+    names.iter().all(|n| {
+        let (was, now) = (b.get(n), a.get(n));
+        if was == now {
+            return true;
+        }
+        let rest = |v: Option<&Value>| {
+            let mut m = v.and_then(Value::as_object).cloned().unwrap_or_default();
+            let pin = m.remove("pin");
+            (m, pin)
+        };
+        let ((wr, wp), (nr, np)) = (rest(was), rest(now));
+        let version = |p: &Option<Value>| {
+            p.as_ref()
+                .and_then(|p| p.get("version"))
+                .and_then(Value::as_u64)
+        };
+        wr == nr && version(&np).is_some_and(|v| version(&wp).is_none_or(|w| v > w))
+    })
 }
 
 fn domain(
@@ -391,6 +425,31 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn the_page_may_only_raise_a_skill_pin() {
+        let pin = |v: u64| json!({"version": v, "hash": "h"});
+        let ok = |b: Value, a: Value| raises_pins_only(Some(&b), Some(&a));
+        assert!(ok(json!({}), json!({"r": {"pin": pin(1)}})));
+        assert!(ok(
+            json!({"r": {"pin": pin(1), "nudge_after": "1h"}}),
+            json!({"r": {"pin": pin(2), "nudge_after": "1h"}})
+        ));
+        assert!(raises_pins_only(None, Some(&json!({"r": {"pin": pin(1)}}))));
+        assert!(!ok(
+            json!({"r": {"pin": pin(2)}}),
+            json!({"r": {"pin": pin(1)}})
+        ));
+        assert!(!ok(
+            json!({"r": {"pin": pin(1)}}),
+            json!({"r": {"pin": pin(1), "nudge_after": "1h"}})
+        ));
+        assert!(!ok(json!({"r": {"pin": pin(1)}}), json!({})));
+        assert!(!raises_pins_only(
+            Some(&json!({"r": {"pin": pin(1)}})),
+            None
+        ));
+    }
 
     fn add_inbox(actor: &Actor, item: &Value) -> Result<(), Error> {
         let r = RecordChange {
