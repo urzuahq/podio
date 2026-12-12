@@ -737,8 +737,10 @@ fn run_market(run: &Run) -> Value {
     })
 }
 
-/// The run statuses of a run still going; any other has ended.
+/// The run statuses of a run still going.
 const RUN_LIVE: [&str; 2] = ["running", "pending"];
+/// The run statuses of a run that ended.
+const RUN_ENDED: [&str; 3] = ["completed", "failed", "cancelled"];
 
 /// The state the last work task reports. A chaining loop's runner refunds an exhausted task
 /// before it opens the next, so between them the last listed task reads cancelled while the run
@@ -746,31 +748,61 @@ const RUN_LIVE: [&str; 2] = ["running", "pending"];
 fn work_state(task: &Value, r: &Run, request: &Value) -> Result<&'static str, Refusal> {
     let state = state_of(task)?;
     let l = &request["review_loop"];
-    let rounds_left = (r.reviews.len() as u64) < l["max_rounds"].as_u64().unwrap_or(0);
-    let run_on = RUN_LIVE.contains(&r.view["run"]["status"].as_str().unwrap_or_default());
-    if state == "cancelled" && chaining(request) && rounds_left && run_on {
-        return Ok("working");
+    if state != "cancelled" || !chaining(request) {
+        return Ok(state);
     }
-    Ok(state)
+    let rounds_left = (r.reviews.len() as u64) < l["max_rounds"].as_u64().unwrap_or(0);
+    match r.view["run"]["status"].as_str() {
+        Some(s) if RUN_LIVE.contains(&s) && rounds_left => Ok("working"),
+        Some(s) if RUN_LIVE.contains(&s) || RUN_ENDED.contains(&s) => Ok(state),
+        other => Err(Refusal::new(format!(
+            "unknown run status {}; nothing was sent",
+            other.map_or_else(|| "(none)".to_string(), str::to_string)
+        ))),
+    }
 }
 
-/// Whether any work task of the run still holds its reward: a cancelled run's chain may still
-/// hold one the cancel couldn't settle yet, and the row must stay open for cancel to reach it.
-fn holds_reward(tm: &TaskMarket, r: &Run, limit: Duration) -> Result<bool, Refusal> {
+/// Each work task of the run that still holds its reward, with the reward and whether podio can
+/// settle it now: a cancelled run's chain may still hold one the cancel couldn't settle yet.
+fn held_rewards(
+    tm: &TaskMarket,
+    run: &str,
+    r: &Run,
+    limit: Duration,
+) -> Result<Vec<Value>, Refusal> {
+    let mut held = Vec::new();
     for work in &r.works {
         let task = cli(tm, &["task", "get", work], None, limit)?;
-        if !TASK_ENDED.contains(&task["status"].as_str().unwrap_or_default()) {
-            return Ok(true);
+        if TASK_ENDED.contains(&task["status"].as_str().unwrap_or_default()) {
+            continue;
         }
+        let blocked = plan_tasks(tm, run, [work], limit).err().map(|e| e.message);
+        held.push(json!({
+            "task": work, "reward": task["reward"].as_str().and_then(decimal),
+            "settleable": blocked.is_none(), "reason": blocked,
+        }));
     }
-    Ok(false)
+    Ok(held)
 }
 
 pub(super) fn status(tm: &TaskMarket, run: &str, request: &Value, limit: Duration) -> Reply {
     let r = read_run(tm, run, request, limit)?;
     let mut m = run_market(&r);
+    let held = if chaining(request) && r.view["run"]["status"] == "cancelled" {
+        held_rewards(tm, run, &r, limit)?
+    } else {
+        Vec::new()
+    };
+    if !held.is_empty() {
+        m["held"] = json!(held);
+    }
+    // A held reward podio can't settle waits on the market, not on another cancel; the protocol's
+    // state stays working, and the row records the market state as cancel_pending.
+    if held.iter().any(|h| h["settleable"] == false) {
+        m["cancel_pending"] = json!(true);
+    }
     let state = match (&r.work, r.view["run"]["status"].as_str()) {
-        (_, Some("cancelled")) if chaining(request) && holds_reward(tm, &r, limit)? => "working",
+        (_, Some("cancelled")) if !held.is_empty() => "working",
         (_, Some("cancelled")) => "cancelled",
         (None, _) => "open",
         (Some(work), _) => {
@@ -1520,7 +1552,19 @@ fn plan_tasks<'a>(
         if live.is_empty() {
             plan.push(Earlier::Cancel(work.clone()));
         } else {
-            let p = refund_of(tm, run, work, &live, limit)?;
+            let p = refund_of(tm, run, work, &live, limit).map_err(|e| {
+                if e.detail["reason"].is_string() {
+                    return e;
+                }
+                Refusal {
+                    message: format!(
+                        "work task {work} holds a live delivery and the run has no pending refund \
+                         for it, so podio can't refund it: it must be settled on the market first \
+                         (the delivery accepted or rejected there); nothing was sent"
+                    ),
+                    detail: e.detail,
+                }
+            })?;
             let id = p["proposalId"].as_str().unwrap_or_default().to_string();
             plan.push(Earlier::Refund(work.clone(), id));
         }
@@ -1623,7 +1667,11 @@ pub(super) fn cancel(tm: &TaskMarket, run: &str, request: &Value, limit: Duratio
         let refunded = cli(
             tm,
             &["workflow", "payout", "confirm", &id],
-            key_for(key, "work refund").as_deref(),
+            key_for(
+                key,
+                &format!("work refund {}", r.work.as_deref().unwrap_or_default()),
+            )
+            .as_deref(),
             limit,
         )?;
         let mut market = json!({"proposal": id, "refund": refunded});
@@ -1639,7 +1687,7 @@ pub(super) fn cancel(tm: &TaskMarket, run: &str, request: &Value, limit: Duratio
             refund = cli(
                 tm,
                 &["task", "cancel", work],
-                key_for(key, "work cancel").as_deref(),
+                key_for(key, &format!("work cancel {work}")).as_deref(),
                 limit,
             )?;
         }

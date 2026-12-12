@@ -390,12 +390,21 @@ fn proposal_agrees(fresh: &Value) -> Result<(), Refusal> {
 }
 
 fn payout_read(strategy: &Strategy, row: &Value) -> Value {
+    payout_request(by_panel(strategy, row), row)
+}
+
+/// The read confirm verifies a payout with: a panel's only the work task's payout, which still
+/// needs the row's loop to find the last task of a chain.
+fn payout_request(panel: bool, row: &Value) -> Value {
     let handle = text(row, "handle");
-    if by_panel(strategy, row) {
-        json!({"handle": handle, "payout_only": true})
-    } else {
-        adapter::collect_request(handle, row)
+    if !panel {
+        return adapter::collect_request(handle, row);
     }
+    let mut r = json!({"handle": handle, "payout_only": true});
+    if row["review_loop"].is_object() {
+        r["review_loop"] = row["review_loop"].clone();
+    }
+    r
 }
 
 /// A panel's pending payout proposal, which confirm needs before it claims the payout.
@@ -562,7 +571,20 @@ fn spend_fits(
             continue;
         }
         let reviews_only = looped && !committed(row) && text(row, "state") == "cancelled";
-        spent = spent.saturating_add(if reviews_only {
+        // A cancel the market must finish holds only the rewards it names, besides the reviews.
+        let pending_cancel =
+            looped && !committed(row) && row["market"]["state"] == "cancel_pending";
+        spent = spent.saturating_add(if pending_cancel {
+            let held: u128 = row["market"]["held"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|h| h["reward"].as_str().and_then(units).unwrap_or(u128::MAX))
+                .fold(0, u128::saturating_add);
+            review_of(row)
+                .saturating_add(fees_of(row))
+                .saturating_add(held)
+        } else if reviews_only {
             review_of(row).saturating_add(fees_of(row))
         } else {
             cost(row)
@@ -742,7 +764,12 @@ impl Run<'_> {
             ),
         };
         let mut all = was["chained"].as_array().cloned().unwrap_or_default();
-        all.extend(chained);
+        // A replayed reply under the same key lists a task again; its first record stands.
+        for c in chained {
+            if !all.iter().any(|x| x["task"] == c["task"]) {
+                all.push(c);
+            }
+        }
         let record = json!({"settled": unsettled.is_empty(), "chained": all,
                             "unsettled": unsettled, "key": key, "at": podio_state::now()});
         update(self.ctx, self.id, |r| {
@@ -894,7 +921,10 @@ impl Run<'_> {
         match check {
             Ok(()) => {
                 let card = self.merge_card(p);
-                let chain = self.settle_chain(&row)?;
+                // The payout is verified: a settle step that can't be recorded is a warning on it.
+                let chain = self
+                    .settle_chain(&row)
+                    .unwrap_or_else(|e| json!({"settled": false, "warning": e.text()}));
                 out(&json!({
                     "ok": true, "id": self.id, "strategy": self.strategy.name, "handle": self.handle,
                     "paid": true, "sent": sent, "payout": row["payout"], "payout_ref": row["payout_ref"],
@@ -1035,7 +1065,9 @@ pub(super) fn confirm(id: &str, ctx: &Ctx) -> Result<(), Failure> {
     let had = row["payout"]["state"].as_str().unwrap_or_default();
     match had {
         "verified" => {
-            let chain = run.settle_chain(&row)?;
+            let chain = run
+                .settle_chain(&row)
+                .unwrap_or_else(|e| json!({"settled": false, "warning": e.text()}));
             out(
                 &json!({"ok": true, "id": id, "paid": true, "sent": false, "already": true,
                         "payout": row["payout"], "payout_ref": row["payout_ref"],
@@ -1411,6 +1443,25 @@ fn reject_fee(reward: u128, bps: u64) -> u128 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_panel_payout_read_carries_the_loop() {
+        let looped = row(json!({"review_loop": {"max_rounds": 6, "on_exhausted": "new_task"}}));
+        let r = payout_request(true, &looped);
+        assert_eq!(r["payout_only"], true, "{r}");
+        assert_eq!(r["review_loop"], looped["review_loop"], "{r}");
+        assert!(
+            payout_request(true, &row(json!({})))
+                .get("review_loop")
+                .is_none(),
+            "a row without a loop sends none"
+        );
+        assert_eq!(
+            payout_request(false, &looped)["review_loop"],
+            looped["review_loop"],
+            "a single reviewer's read is the collect request"
+        );
+    }
 
     #[test]
     fn a_reject_fee_rounds_up() {

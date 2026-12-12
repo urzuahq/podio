@@ -6163,10 +6163,20 @@ fn a_chain_between_work_tasks_is_not_cancelled() {
     let mut r = run_of(&e, &run);
     r["status"] = json!("paused");
     mock::workflow::write(&e.market(), "runs", &run, &r);
+    let before = e.ok("central", &["task", "show", "C-G"]);
+    let x = e.refusal(&["task", "status", "C-G"]);
+    assert!(
+        x.to_string().contains("unknown run status paused"),
+        "a status podio doesn't know isn't guessed: {x}"
+    );
+    let after = e.ok("central", &["task", "show", "C-G"]);
+    assert_eq!(after["state"], before["state"], "the row is left as it was");
+    r["status"] = json!("completed");
+    mock::workflow::write(&e.market(), "runs", &run, &r);
     let s = e.ok("central", &["task", "status", "C-G"]);
     assert_eq!(
         s["market_state"], "cancelled",
-        "a run that isn't running or pending has ended: {s}"
+        "a run that ended leaves the task cancelled: {s}"
     );
 }
 
@@ -6395,6 +6405,32 @@ fn a_failed_chain_refund_after_the_payout_is_retried() {
         .collect();
     assert_eq!(keys.len(), 2, "{keys:?}");
     assert_eq!(keys[0], keys[1], "the retry sends under the same key");
+
+    // The market replays the refund under the same key: the row lists the task once.
+    store(&e)
+        .edit(&podio_state::Actor::Central, |st| {
+            let row = st
+                .get_mut(podio_state::Collection::Tasks, "C-T")
+                .and_then(Value::as_object_mut)
+                .unwrap();
+            row["chain_settle"]["settled"] = json!(false);
+            Ok(())
+        })
+        .unwrap();
+    let mut t = mock::load(&e.market(), &first).unwrap();
+    t["status"] = json!("open");
+    mock::save(&e.market(), &t);
+    let mut r = run_of(&e, &run);
+    r["proposals"][0]["status"] = json!("pending");
+    mock::workflow::write(&e.market(), "runs", &run, &r);
+    let p = e.ok("central", &["task", "confirm", "C-T"]);
+    let tasks: Vec<Value> = p["chain_settle"]["chained"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["task"].clone())
+        .collect();
+    assert_eq!(tasks, vec![json!(first)], "each task once: {p}");
 }
 
 fn late_task(e: &Env, from: &str, entry: bool) -> Value {
@@ -6444,10 +6480,40 @@ fn cancel_settles_a_task_chained_during_the_cancel() {
     assert_eq!(x["ok"], false, "{x}");
     let id = late["id"].as_str().unwrap();
     assert!(x.to_string().contains(id), "names the task left open: {x}");
+    assert!(
+        x.to_string().contains("settled on the market"),
+        "says where it must be settled: {x}"
+    );
     let s = e.ok("central", &["task", "status", "C-S2"]);
-    assert_ne!(
-        s["state"], "cancelled",
-        "a cancelled run whose task still holds its reward isn't done: {s}"
+    assert_eq!(
+        s["market"]["state"], "cancel_pending",
+        "a reward podio can't settle waits on the market: {s}"
+    );
+    assert_ne!(s["state"], "cancelled", "{s}");
+    let held = &s["market"]["held"];
+    assert_eq!(
+        (&held[0]["task"], &held[0]["reward"], &held[0]["settleable"]),
+        (&json!(id), &json!("1.5"), &json!(false)),
+        "{s}"
+    );
+    e.ok(
+        "central",
+        &["config", "set", "strategies.wf.spend.budget", "15.2"],
+    );
+    let d = line(&dispatch_wf(&e, "C-S3", &json!({})));
+    assert_eq!(
+        (&d["ok"], &d["reason"]),
+        (&json!(false), &json!("over_budget")),
+        "C-S's 1.8, C-S2's held 1.5 with its 1.8 and C-S3's 10.2 are 15.3: {d}"
+    );
+    e.ok(
+        "central",
+        &["config", "set", "strategies.wf.spend.budget", "15.3"],
+    );
+    let d = line(&dispatch_wf(&e, "C-S3", &json!({})));
+    assert_eq!(
+        d["ok"], true,
+        "only the held reward is reserved, not the worst case: {d}"
     );
     let mut r = run_of(&e, &run);
     r["recommendation"] = json!([]);
@@ -6478,6 +6544,15 @@ fn a_cancel_that_fails_after_cancelling_the_run_is_retried() {
     assert_eq!(x["ok"], false, "{x}");
     let x = e.ok("central", &["task", "cancel", "C-K"]);
     assert_eq!(x["state"], "cancelled", "{x}");
+    let keys: Vec<Value> = market_calls(&e, &["task", "cancel", &first])
+        .iter()
+        .map(|c| c["key"].clone())
+        .collect();
+    assert_eq!(keys.len(), 2, "{keys:?}");
+    assert_eq!(
+        keys[0], keys[1],
+        "the last task's cancel keeps its key on the already-cancelled retry"
+    );
     assert_eq!(
         mock::load(&e.market(), &first).unwrap()["status"],
         "cancelled",

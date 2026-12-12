@@ -681,7 +681,12 @@ fn market_of(reply: &Value) -> Map<String, Value> {
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
-    m.insert("state".into(), reply["state"].clone());
+    let state = if reply["market"]["cancel_pending"] == true {
+        json!("cancel_pending")
+    } else {
+        reply["state"].clone()
+    };
+    m.insert("state".into(), state);
     m.insert("checked".into(), json!(podio_state::now()));
     m
 }
