@@ -93,6 +93,10 @@ pub(crate) enum Cmd {
         /// Print the full settlement record instead of the one line.
         #[arg(long, requires = "pr")]
         full: bool,
+        /// Print the report with the compact proof of a review-settled task: heads, review
+        /// certificate, payout and the named checks settle made.
+        #[arg(long, requires = "pr", conflicts_with = "full")]
+        proof: bool,
     },
     /// Settlement records `podio settle --pr` keeps.
     Receipt {
@@ -141,8 +145,16 @@ pub(crate) fn run(cmd: Cmd, ctx: &Ctx) -> ExitCode {
             repo,
             receipts,
             full,
+            proof,
             ..
-        } => settle::run_at_head(ctx, &file, &pr, &repo, &receipts, full),
+        } => settle::run_at_head(
+            ctx,
+            &file,
+            &pr,
+            &repo,
+            &receipts,
+            settle::Print { full, proof },
+        ),
         Cmd::Receipt {
             command: ReceiptCmd::Show { id },
         } => settle::show(ctx, &id),

@@ -18,6 +18,7 @@ use strategy::{Kind, Strategy};
 
 mod adapter;
 mod confirm;
+pub(crate) mod proof;
 pub(crate) mod review;
 mod revise;
 mod strategy;
@@ -60,10 +61,20 @@ pub(crate) enum Cmd {
     /// Ask the task's strategy where the task is, and record it.
     Status { id: String },
     /// Read the work submitted for a task, and record the pinned heads.
-    Collect { id: String },
+    Collect {
+        id: String,
+        /// Print only the compact proof: heads, review certificate, payout and the settle checks.
+        #[arg(long)]
+        proof: bool,
+    },
     /// Pay a collected task's reviewed winner, once the review, the reviewer's floor, the pinned
     /// head and the spending ceiling all check out; refuses with a reason otherwise.
-    Confirm { id: String },
+    Confirm {
+        id: String,
+        /// Print only the compact proof: heads, review certificate, payout and the checks made.
+        #[arg(long)]
+        proof: bool,
+    },
     /// Send a delivery under review back to its worker with feedback (Task Market only).
     #[command(group(clap::ArgGroup::new("feedback").required(true).args(["note", "note_file", "feedback_file"])))]
     Revise {
@@ -117,8 +128,8 @@ pub(crate) fn run(cmd: Cmd, ctx: &Ctx) -> ExitCode {
         ),
         Cmd::Show { id } => show(&id, ctx),
         Cmd::Status { id } => status(&id, ctx),
-        Cmd::Collect { id } => collect(&id, ctx),
-        Cmd::Confirm { id } => confirm::confirm(&id, ctx),
+        Cmd::Collect { id, proof } => collect(&id, proof, ctx),
+        Cmd::Confirm { id, proof } => confirm::confirm(&id, proof, ctx),
         Cmd::Revise {
             id,
             note,
@@ -783,6 +794,11 @@ fn settled_binding(r: &Map<String, Value>) -> (Value, Value, Value) {
     (review["handle"].clone(), sub, head)
 }
 
+/// The strategy a task row runs under.
+pub(crate) fn strategy_for_row(row: &Value, meta: &Map<String, Value>) -> Result<Strategy, String> {
+    strategy::for_row(row, meta)
+}
+
 /// The panel review of `row` as its provider reports it now, for `podio settle` to check each
 /// member's record against the floor.
 pub(crate) fn reread_panel(row: &Value, meta: &Map<String, Value>) -> Result<Value, String> {
@@ -855,7 +871,40 @@ fn settlement_draft(id: &str, row: &Value) -> (Value, Value) {
     )
 }
 
-fn collect(id: &str, ctx: &Ctx) -> Result<(), Failure> {
+/// The proof after a collect: settle's own review checks, run now against the drafted
+/// settlement at the delivered head, with the panel just read standing in for settle's re-read.
+fn collect_proof(
+    ctx: &Ctx,
+    row: &Value,
+    strategy: &Strategy,
+    draft: &Value,
+    panel: Option<Value>,
+) -> Result<Value, Failure> {
+    let meta = ctx
+        .open_read_only()?
+        .read()
+        .map_err(|e| e.to_string())?
+        .meta;
+    let cited: Option<podio_contracts::settlement::Review> =
+        serde_json::from_value(draft["review"].clone()).ok();
+    let checks = proof::Checks::default();
+    review::settle_checks(
+        row,
+        cited.as_ref(),
+        row["repo"].as_str().unwrap_or_default(),
+        proof::delivered_head(row).unwrap_or_default(),
+        &meta,
+        &|| {
+            panel
+                .clone()
+                .ok_or_else(|| "the provider reported no panel review".to_string())
+        },
+        &checks,
+    );
+    Ok(proof::view(row, Some(strategy), None, &checks))
+}
+
+fn collect(id: &str, proof: bool, ctx: &Ctx) -> Result<(), Failure> {
     let (row, strategy, handle) = followed(id, ctx)?;
     let provider = strategy
         .provider
@@ -998,6 +1047,12 @@ fn collect(id: &str, ctx: &Ctx) -> Result<(), Failure> {
         }
     })?;
     let (settlement, settle) = settlement_draft(id, &row);
+    if proof {
+        let fresh_panel = reply.get("panel").filter(|p| p.is_object()).cloned();
+        let shown = collect_proof(ctx, &row, &strategy, &settlement, fresh_panel)?;
+        out(&json!({"ok": true, "id": id, "state": row["state"], "proof": shown}));
+        return Ok(());
+    }
     out(&json!({
         "ok": true, "id": id, "attempt": row["attempt"], "strategy": strategy.name,
         "handle": handle, "state": row["state"], "market_state": market_state,

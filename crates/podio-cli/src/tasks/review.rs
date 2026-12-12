@@ -7,6 +7,7 @@ use podio_contracts::settlement::Review as Cited;
 use podio_receipts::settle::Check;
 use serde_json::{json, Map, Value};
 
+use super::proof::Checks;
 use super::strategy::{self, Strategy};
 use crate::settings::{self, RATING_MAX};
 
@@ -315,9 +316,8 @@ impl Policy {
         self.quorum.unwrap_or(self.reviewers.len() as u64)
     }
 
-    /// Ok when `members`, as a panel's agreement, may review this class's work: the class is a
-    /// panel, each member is one of its reviewers, they are distinct and at least its quorum.
-    pub(crate) fn admits_panel(&self, members: &[&str]) -> Result<(), Refusal> {
+    /// Ok when the class is a panel and each of `members` is one of its reviewers.
+    pub(crate) fn panel_named(&self, members: &[&str]) -> Result<(), Refusal> {
         if self.reviewer != ReviewerKind::Panel {
             return Err(Refusal::below(format!(
                 "class {} takes {} reviewers, not a panel",
@@ -325,7 +325,6 @@ impl Policy {
                 self.reviewer.label()
             )));
         }
-        let mut seen: Vec<String> = Vec::new();
         for m in members {
             if !self.reviewers.iter().any(|r| r.eq_ignore_ascii_case(m)) {
                 return Err(Refusal::below(format!(
@@ -334,6 +333,14 @@ impl Policy {
                     self.reviewers.join(", ")
                 )));
             }
+        }
+        Ok(())
+    }
+
+    /// Ok when `members`, counted once each, reach the class's quorum.
+    pub(crate) fn quorum_met(&self, members: &[&str]) -> Result<(), Refusal> {
+        let mut seen: Vec<String> = Vec::new();
+        for m in members {
             let m = m.to_ascii_lowercase();
             if !seen.contains(&m) {
                 seen.push(m);
@@ -602,6 +609,23 @@ fn chose(
     chosen
 }
 
+/// [`chose`], noting `review_cited` for the citation problems found since the rule's (the first
+/// `rules` of `happened`) and `review_approves_head` for its own.
+fn chose_noted(
+    row: &Value,
+    r: &Value,
+    cited_submission: &str,
+    (repo, head): (&str, &str),
+    (happened, rules): (&mut Problems, usize),
+    checks: &Checks,
+) -> Value {
+    checks.mark("review_cited", happened.len() == rules);
+    let before = happened.len();
+    let chosen = chose(row, r, cited_submission, repo, head, happened);
+    checks.mark("review_approves_head", happened.len() == before);
+    chosen
+}
+
 fn rule_problems(row: &Value) -> Problems {
     let rule = text(row, "rule");
     if rule == "review" {
@@ -645,13 +669,31 @@ pub(crate) fn settle_checks(
     head: &str,
     meta: &Map<String, Value>,
     reread: &dyn Fn() -> Result<Value, String>,
+    checks: &Checks,
+) -> Vec<Check> {
+    let all = review_steps(row, cited, repo, head, meta, reread, checks);
+    for c in &all {
+        checks.fail_unnamed(&c.step, !c.problems.is_empty());
+    }
+    all
+}
+
+fn review_steps(
+    row: &Value,
+    cited: Option<&Cited>,
+    repo: &str,
+    head: &str,
+    meta: &Map<String, Value>,
+    reread: &dyn Fn() -> Result<Value, String>,
+    checks: &Checks,
 ) -> Vec<Check> {
     let id = text(row, "id");
     let recorded = row.get("review").filter(|r| r.is_object());
     if recorded.is_some_and(|r| r["panel"].is_array()) || cited.is_some_and(|c| c.panel.is_some()) {
-        return panel_checks(row, cited, recorded, repo, head, meta, reread);
+        return panel_checks(row, cited, recorded, (repo, head), meta, reread, checks);
     }
     let mut happened = rule_problems(row);
+    let rules = happened.len();
     let mut chosen = Value::Null;
     match (cited, recorded) {
         (None, _) => happened.push((
@@ -675,15 +717,25 @@ pub(crate) fn settle_checks(
                     None,
                 ));
             }
-            chosen = chose(row, r, &c.submission, repo, head, &mut happened);
+            chosen = chose_noted(
+                row,
+                r,
+                &c.submission,
+                (repo, head),
+                (&mut happened, rules),
+                checks,
+            );
         }
+    }
+    if chosen.is_null() && checks.get("review_approves_head").is_none() {
+        checks.mark("review_cited", false);
     }
     let review = check_of(
         "review",
         happened,
         json!({"handle": row.get("handle"), "review": recorded, "chosen": chosen}),
     );
-    vec![review, floor_check(row, recorded, meta)]
+    vec![review, floor_check(row, recorded, meta, checks)]
 }
 
 /// Checks 1 and 2 for a panel's review: at least the quorum of the class's panel, none of whom
@@ -693,13 +745,14 @@ fn panel_checks(
     row: &Value,
     cited: Option<&Cited>,
     recorded: Option<&Value>,
-    repo: &str,
-    head: &str,
+    at: (&str, &str),
     meta: &Map<String, Value>,
     reread: &dyn Fn() -> Result<Value, String>,
+    checks: &Checks,
 ) -> Vec<Check> {
     let id = text(row, "id");
     let mut happened = rule_problems(row);
+    let rules = happened.len();
     let mut chosen = Value::Null;
     let members: Vec<&str> = recorded.map(panel_members).unwrap_or_default();
     match (cited, recorded) {
@@ -750,8 +803,11 @@ fn panel_checks(
                     }
                 }
             }
-            chosen = chose(row, r, &c.submission, repo, head, &mut happened);
+            chosen = chose_noted(row, r, &c.submission, at, (&mut happened, rules), checks);
         }
+    }
+    if chosen.is_null() && checks.get("review_approves_head").is_none() {
+        checks.mark("review_cited", false);
     }
     let review = check_of(
         "review",
@@ -759,7 +815,10 @@ fn panel_checks(
         json!({"handle": row.get("handle"), "review": recorded, "panel": row.get("panel"),
                "chosen": chosen}),
     );
-    vec![review, panel_floor_check(row, &members, meta, reread)]
+    vec![
+        review,
+        panel_floor_check(row, &members, meta, reread, checks),
+    ]
 }
 
 fn member_of<'a>(panel: &'a Value, who: &str) -> Option<&'a Value> {
@@ -819,6 +878,7 @@ fn panel_floor_check(
     members: &[&str],
     meta: &Map<String, Value>,
     reread: &dyn Fn() -> Result<Value, String>,
+    checks: &Checks,
 ) -> Check {
     let class = text(row, "class");
     let mut evidence = json!({"class": row.get("class"), "members": []});
@@ -838,10 +898,15 @@ fn panel_floor_check(
         if members.is_empty() {
             return Err(("no panel agreement to check against the floor".into(), None));
         }
-        policy
-            .admits_panel(members)
-            .map_err(|r| (r.message, Some(r.reason)))?;
+        let refused = |r: Refusal| (r.message, Some(r.reason));
+        checks
+            .note("reviewer_named", policy.panel_named(members))
+            .map_err(refused)?;
+        checks
+            .note("quorum_met", policy.quorum_met(members))
+            .map_err(refused)?;
         let fresh = reread().map_err(|e| {
+            checks.mark("floor_cleared", false);
             (
                 format!(
                     "the panel's records couldn't be re-read, so they aren't shown to meet the \
@@ -850,7 +915,10 @@ fn panel_floor_check(
                 Some(REVIEWER_BELOW_FLOOR),
             )
         })?;
-        still_agrees(&row["review"], &fresh["agreement"])?;
+        checks.note(
+            "panel_agrees",
+            still_agrees(&row["review"], &fresh["agreement"]),
+        )?;
         let mut seen = Vec::new();
         let mut first = None;
         for m in members {
@@ -885,7 +953,7 @@ fn panel_floor_check(
             };
         }
         evidence["members"] = json!(seen);
-        first.map_or(Ok(()), Err)
+        checks.note("floor_cleared", first.map_or(Ok(()), Err))
     })();
     check_of(
         "reviewer_floor",
@@ -894,7 +962,12 @@ fn panel_floor_check(
     )
 }
 
-fn floor_check(row: &Value, recorded: Option<&Value>, meta: &Map<String, Value>) -> Check {
+fn floor_check(
+    row: &Value,
+    recorded: Option<&Value>,
+    meta: &Map<String, Value>,
+    checks: &Checks,
+) -> Check {
     let class = text(row, "class");
     let trust_seen = row.get("reviewer_trust").cloned().unwrap_or(Value::Null);
     let mut evidence = json!({"class": row.get("class"), "reviewer_trust": trust_seen});
@@ -916,32 +989,37 @@ fn floor_check(row: &Value, recorded: Option<&Value>, meta: &Map<String, Value>)
         };
         let reviewer = text(review, "reviewer");
         let refused = |r: Refusal| (r.message, Some(r.reason));
-        policy.allows(reviewer).map_err(refused)?;
-        if trust_seen.is_null() {
-            return Err((
+        checks
+            .note("reviewer_named", policy.allows(reviewer))
+            .map_err(refused)?;
+        let floor = || -> Result<(), (String, Option<&'static str>)> {
+            if trust_seen.is_null() {
+                return Err((
                 format!("no record of reviewer {reviewer} was read, so it isn't shown to meet the floor"),
                 Some(REVIEWER_BELOW_FLOOR),
             ));
-        }
-        if !text(&trust_seen, "reviewer").eq_ignore_ascii_case(reviewer) {
-            return Err((
-                format!(
-                    "the reviewer record read is {}'s, not {reviewer}'s",
-                    text(&trust_seen, "reviewer")
-                ),
-                Some(REVIEWER_BELOW_FLOOR),
-            ));
-        }
-        let trust = ReviewerTrust::from_value(&trust_seen).map_err(|e| (e, None))?;
-        floor_for(&strategy, class).admits(&trust).map_err(|r| {
-            (
-                format!(
-                    "{}; class {class}'s floor is {} completed jobs and a rating of {}",
-                    r.message, policy.floor.min_completed_jobs, policy.floor.min_rating
-                ),
-                Some(r.reason),
-            )
-        })
+            }
+            if !text(&trust_seen, "reviewer").eq_ignore_ascii_case(reviewer) {
+                return Err((
+                    format!(
+                        "the reviewer record read is {}'s, not {reviewer}'s",
+                        text(&trust_seen, "reviewer")
+                    ),
+                    Some(REVIEWER_BELOW_FLOOR),
+                ));
+            }
+            let trust = ReviewerTrust::from_value(&trust_seen).map_err(|e| (e, None))?;
+            floor_for(&strategy, class).admits(&trust).map_err(|r| {
+                (
+                    format!(
+                        "{}; class {class}'s floor is {} completed jobs and a rating of {}",
+                        r.message, policy.floor.min_completed_jobs, policy.floor.min_rating
+                    ),
+                    Some(r.reason),
+                )
+            })
+        };
+        checks.note("floor_cleared", floor())
     })();
     let (problems, reason_code) = match problem {
         Ok(()) => (Vec::new(), None),
@@ -1041,18 +1119,17 @@ mod tests {
             .unwrap_err()
             .message
             .contains("needs 2 of its panel"));
-        assert_eq!(guarded.admits_panel(&["0xa", "0xC"]), Ok(()));
-        assert!(guarded
-            .admits_panel(&["0xa", "0xA"])
+        let admits = |p: &Policy, m: &[&str]| p.panel_named(m).and_then(|()| p.quorum_met(m));
+        assert_eq!(admits(&guarded, &["0xa", "0xC"]), Ok(()));
+        assert!(admits(&guarded, &["0xa", "0xA"])
             .unwrap_err()
             .message
             .contains("under its quorum of 2"));
-        assert!(guarded
-            .admits_panel(&["0xa", "0xd"])
+        assert!(admits(&guarded, &["0xa", "0xd"])
             .unwrap_err()
             .message
             .contains("isn't on class guarded's panel"));
-        assert!(solo.admits_panel(&["0xa"]).is_err());
+        assert!(admits(&solo, &["0xa"]).is_err());
         assert_eq!(policy_for(&s, "standard").allows("anyone"), Ok(()));
     }
 

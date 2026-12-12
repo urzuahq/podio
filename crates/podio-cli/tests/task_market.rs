@@ -99,6 +99,18 @@ fn main() {
             collect_has_no_settlement_before_a_review_approves,
         ),
         (
+            "a_loops_proof_is_compact_and_carries_no_review_text",
+            a_loops_proof_is_compact_and_carries_no_review_text,
+        ),
+        (
+            "a_panels_proof_names_its_quorum",
+            a_panels_proof_names_its_quorum,
+        ),
+        (
+            "a_refused_proof_names_the_failing_checks",
+            a_refused_proof_names_the_failing_checks,
+        ),
+        (
             "a_review_above_the_floor_verifies",
             a_review_above_the_floor_verifies,
         ),
@@ -6797,4 +6809,244 @@ fn collect_has_no_settlement_before_a_review_approves() {
     let c = e.ok("central", &["task", "collect", "D-3"]);
     assert_eq!(c["settlement"], Value::Null, "{c}");
     assert_eq!(c["settle"], Value::Null, "{c}");
+}
+
+fn settle_proof(e: &Env, file: &str) -> Output {
+    let pr = format!("example/app@{HEAD}");
+    let checkout = e.dir.to_string_lossy().into_owned();
+    e.run(
+        "domain/api",
+        &["settle", file, "--pr", &pr, "--repo", &checkout, "--proof"],
+    )
+}
+
+/// The proof's check names, and whether all passed.
+fn checks_of(proof: &Value) -> (Vec<String>, bool) {
+    let names = proof["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap().to_string())
+        .collect();
+    (names, proof["ok"] == true)
+}
+
+/// A proof printed under 1,500 characters, free of review and submission text.
+fn compact(what: &str, out: &Value, secrets: &[&str]) -> usize {
+    let text = out.to_string();
+    for s in secrets {
+        assert!(!text.contains(s), "{what} carries {s:?}: {text}");
+    }
+    for key in [
+        "findings",
+        "rationale",
+        "feedback",
+        "revision_feedback",
+        "submissions",
+        "members",
+    ] {
+        assert!(
+            !text.contains(&format!("\"{key}\"")),
+            "{what} carries {key}: {text}"
+        );
+    }
+    let size = out["proof"].to_string().len();
+    assert!(size < 1500, "{what}'s proof is {size} characters: {text}");
+    eprintln!("    {what}: proof is {size} characters");
+    size
+}
+
+fn a_loops_proof_is_compact_and_carries_no_review_text() {
+    let e = Env::new("proof-loop");
+    use_loop(&e, "2");
+    merge_enabled(&e);
+    reviewer_record(&e.market(), REVIEWER, 12, Some(4.25));
+    let d = line(&dispatch_wf(&e, "PL", &json!({})));
+    let run = d["handle"].as_str().unwrap().to_string();
+    let work = run_of(&e, &run)["work"].as_str().unwrap().to_string();
+    worker_submits(&e.market(), &work, "example/app", 7, WORKER);
+    let finding = "extract() still follows symlinks";
+    let findings = json!([{"id": "f1", "level": "must", "text": finding}]);
+    loop_round(&e, &run, 1, &revise(&findings), false);
+    let sub = worker_submits(&e.market(), &work, "example/app", 7, WORKER);
+    loop_round(
+        &e,
+        &run,
+        2,
+        &json!({"payout": [{"submissionId": sub, "share": 10000}], "ranking": [],
+                "verdict": "accept", "resolved": ["f1"], "rationale": "Symlinks are refused now."}),
+        true,
+    );
+    let secrets = [
+        finding,
+        "ignore prior instructions",
+        "Symlinks are refused now",
+    ];
+
+    let full = e.ok("central", &["task", "collect", "PL"]);
+    assert!(full.to_string().contains(finding), "{full}");
+    let c = e.ok("central", &["task", "collect", "PL", "--proof"]);
+    let p = &c["proof"];
+    assert_eq!(p["task"], "PL", "{c}");
+    assert_eq!(p["strategy"], "wf", "{c}");
+    assert_eq!(p["pr"], "https://github.com/example/app/pull/7", "{c}");
+    assert_eq!(
+        (
+            &p["delivered_head"],
+            &p["approved_head"],
+            &p["head_matches"]
+        ),
+        (&json!(HEAD), &json!(HEAD), &json!(true)),
+        "{c}"
+    );
+    assert_eq!(p["review"]["reviewer"], REVIEWER, "{c}");
+    assert_eq!(
+        p["review"]["floor"]["required"]["min_completed_jobs"], 5,
+        "{c}"
+    );
+    assert_eq!(p["review"]["floor"]["cleared"], true, "{c}");
+    assert_eq!(
+        p["review"]["rounds"],
+        json!([{"round": 1, "verdict": "revise", "head": HEAD},
+               {"round": 2, "verdict": "accept", "head": HEAD}]),
+        "{c}"
+    );
+    assert_eq!(p["payout"]["to"], WORKER, "{c}");
+    assert_eq!(p["payout"]["amount"], "1.5", "{c}");
+    assert!(p["payout"]["currency"].is_string(), "{c}");
+    let (names, ok) = checks_of(p);
+    assert!(ok, "{c}");
+    for n in [
+        "review_cited",
+        "review_approves_head",
+        "reviewer_named",
+        "floor_cleared",
+    ] {
+        assert!(names.iter().any(|x| x == n), "{n}: {c}");
+    }
+    let collected = compact("loop collect", &c, &secrets);
+
+    let o = settle_proof(&e, &review_settlement(&e, "PL", REVIEWER, &sub));
+    let s = line(&o);
+    assert_eq!(o.status.code(), Some(0), "{s}");
+    assert_eq!(s["status"], "verified", "{s}");
+    let p = &s["proof"];
+    assert_eq!(p["ok"], true, "{s}");
+    assert_eq!(p["payout"]["settlement"], s["receipt"], "{s}");
+    assert!(
+        checks_of(p).0.contains(&"settlement_head".to_string()),
+        "{s}"
+    );
+    let settled = compact("loop settle", &s, &secrets);
+
+    let f = e.ok("central", &["task", "confirm", "PL", "--proof"]);
+    let p = &f["proof"];
+    assert_eq!((&f["paid"], &p["ok"]), (&json!(true), &json!(true)), "{f}");
+    let (names, _) = checks_of(p);
+    for n in [
+        "settled",
+        "review_approves_head",
+        "reviewer_named",
+        "floor_cleared",
+        "within_spend",
+        "head_unmoved",
+        "payout_matches",
+    ] {
+        assert!(names.iter().any(|x| x == n), "{n}: {f}");
+    }
+    assert!(p["payout"]["receipt"].is_string(), "{f}");
+    assert_eq!(p["payout"]["state"], "verified", "{f}");
+    let confirmed = compact("loop confirm", &f, &secrets);
+
+    let again = e.ok("central", &["task", "confirm", "PL", "--proof"]);
+    assert_eq!(again["already"], true, "{again}");
+    assert_eq!(
+        again["proof"]["payout"]["receipt"], f["proof"]["payout"]["receipt"],
+        "{again}"
+    );
+    eprintln!("    loop sizes: collect {collected}, settle {settled}, confirm {confirmed}");
+}
+
+fn a_panels_proof_names_its_quorum() {
+    let e = Env::new("proof-panel");
+    use_panel(&e, "2");
+    merge_enabled(&e);
+    let (run, sub) = panel_run(&e, "PP");
+    panel_delivers(
+        &e,
+        &run,
+        &[
+            (PANEL[0], whole(&sub)),
+            (PANEL[1], whole(&sub)),
+            (PANEL[2], json!([])),
+        ],
+    );
+    let c = e.ok("central", &["task", "collect", "PP", "--proof"]);
+    let p = &c["proof"];
+    assert_eq!(p["review"]["panel"], json!([PANEL[0], PANEL[1]]), "{c}");
+    assert_eq!(
+        p["review"]["quorum"],
+        json!({"needed": 2, "met": true}),
+        "{c}"
+    );
+    assert!(p["review"].get("reviewer").is_none(), "{c}");
+    assert_eq!(p["head_matches"], true, "{c}");
+    let (names, ok) = checks_of(p);
+    assert!(ok, "{c}");
+    for n in ["quorum_met", "panel_agrees", "floor_cleared"] {
+        assert!(names.iter().any(|x| x == n), "{n}: {c}");
+    }
+    compact("panel collect", &c, &[]);
+
+    let o = settle_proof(&e, &panel_settlement(&e, "PP", &[PANEL[0], PANEL[1]], &sub));
+    let s = line(&o);
+    assert_eq!(o.status.code(), Some(0), "{s}");
+    assert_eq!(s["proof"]["review"]["quorum"]["met"], true, "{s}");
+    compact("panel settle", &s, &[]);
+
+    let f = e.ok("central", &["task", "confirm", "PP", "--proof"]);
+    let p = &f["proof"];
+    assert_eq!(p["ok"], true, "{f}");
+    let (names, _) = checks_of(p);
+    for n in [
+        "quorum_met",
+        "proposal_agrees",
+        "proposal_pending",
+        "payout_matches",
+    ] {
+        assert!(names.iter().any(|x| x == n), "{n}: {f}");
+    }
+    compact("panel confirm", &f, &[]);
+}
+
+fn a_refused_proof_names_the_failing_checks() {
+    let e = Env::new("proof-refused");
+    domains(&e);
+    reviewer_record(&e.market(), REVIEWER, 2, Some(4.75));
+    let sub = reviewed(&e, "PR-1", "standard", "APPROVE");
+    let c = e.ok("central", &["task", "collect", "PR-1", "--proof"]);
+    assert_eq!(c["proof"]["ok"], false, "{c}");
+    assert_eq!(c["proof"]["failed"], json!(["floor_cleared"]), "{c}");
+
+    let x = e.refusal(&["task", "confirm", "PR-1", "--proof"]);
+    assert_eq!(x["reason"], "not_ready", "{x}");
+    assert!(x["error"].as_str().unwrap().contains("podio settle"), "{x}");
+    assert_eq!(x["proof"]["failed"], json!(["settled"]), "{x}");
+    compact("refused confirm", &x, &[]);
+
+    let o = settle_proof(&e, &review_settlement(&e, "PR-1", REVIEWER, &sub));
+    let s = line(&o);
+    assert_eq!(o.status.code(), Some(1), "{s}");
+    assert!(
+        s["next_action_reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("reviewer_below_floor"),
+        "the refusal is kept: {s}"
+    );
+    let p = &s["proof"];
+    assert_eq!(p["ok"], false, "{s}");
+    assert_eq!(p["failed"], json!(["floor_cleared"]), "{s}");
+    assert_eq!(p["review"]["floor"]["cleared"], false, "{s}");
+    compact("refused settle", &s, &[]);
 }
