@@ -258,8 +258,8 @@ pub(super) fn run_at_head(
     receipt_files: &[PathBuf],
     print: Print,
 ) -> R<u8> {
-    let scope = scope_of(ctx)?;
-    let actor = actor(ctx, false)?;
+    scope_of(ctx)?;
+    actor(ctx, false)?;
     if std::env::var_os("PODIO_RELAYED").is_some_and(|v| !v.is_empty()) {
         return die("over the relay settle reads only stdin, without --pr");
     }
@@ -276,6 +276,62 @@ pub(super) fn run_at_head(
             .ok_or_else(|| Fail(format!("settle: {} has no receipt id", path.display()), 2))?;
         given.insert(id, text);
     }
+    let checks = Checks::default();
+    let settling = check_at_head(ctx, &s, pr, checkout, &given, None, &checks)?;
+    record(ctx, &s, &settling)?;
+    let Settling {
+        settled,
+        row,
+        strategy,
+        verdict,
+        ..
+    } = settling;
+    let code = settled.status.exit_code();
+    if print.proof {
+        let mut report = settled.report();
+        report["proof"] = row.map_or(Value::Null, |mut r| {
+            if let (Some(verdict), Some(o)) = (verdict, r.as_object_mut()) {
+                o.insert("state".into(), json!(verdict));
+                o.insert("settlement".into(), json!(settled.id));
+            }
+            proof::view(&r, strategy.as_ref(), Some(&pr.head), &checks)
+        });
+        out(&report);
+        return Ok(code);
+    }
+    out(&if print.full {
+        settled.record
+    } else {
+        settled.report()
+    });
+    Ok(code)
+}
+
+/// What settle found for a settlement at a head, before it records anything.
+pub(crate) struct Settling {
+    pub settled: podio_receipts::Settled,
+    /// The task's row as checked.
+    pub row: Option<Value>,
+    pub strategy: Option<crate::tasks::Strategy>,
+    /// The state a review-settled row moves to: verified or failed.
+    pub verdict: Option<&'static str>,
+    by_review: bool,
+    actor: Actor,
+}
+
+/// Every check `podio settle --pr` makes of `s` at `pr`, noted in `checks`; writes nothing.
+/// `row` stands in for the task table's row of the task.
+pub(crate) fn check_at_head(
+    ctx: &Ctx,
+    s: &Settlement,
+    pr: &PullHead,
+    checkout: &Path,
+    given: &HashMap<String, String>,
+    row: Option<Value>,
+    checks: &Checks,
+) -> R<Settling> {
+    let scope = scope_of(ctx)?;
+    let actor = actor(ctx, false)?;
     let store = open(ctx)?;
     let recorded = |id: &str| -> Option<String> {
         if let Some(text) = given.get(id) {
@@ -285,9 +341,8 @@ pub(super) fn run_at_head(
         Some(rec["receipt"].to_string())
     };
     let state = store.read().map_err(super::state_error)?;
-    let row = state.get(Collection::Tasks, &s.task).cloned();
+    let row = row.or_else(|| state.get(Collection::Tasks, &s.task).cloned());
     let by_review = s.review.is_some() || row.as_ref().is_some_and(|r| r["rule"] == "review");
-    let checks = Checks::default();
     let rule = if by_review {
         if let (Actor::Domain(me), Some(r)) = (&actor, &row) {
             let owner = r["domain"].as_str().unwrap_or_default();
@@ -309,7 +364,7 @@ pub(super) fn run_at_head(
                 &pr.head,
                 &state.meta,
                 &|| crate::tasks::reread_panel(r, &state.meta),
-                &checks,
+                checks,
             ),
             None => vec![Check {
                 step: "review".into(),
@@ -324,27 +379,50 @@ pub(super) fn run_at_head(
     } else {
         Rule::Receipts
     };
-    let settled = podio_receipts::settle_by(&s, recorded, pr, checkout, rule)
+    let settled = podio_receipts::settle_by(s, recorded, pr, checkout, rule)
         .map_err(|e| Fail(format!("settle: {e}"), 2))?;
+    note_steps(checks, &settled.record);
     let strategy = row
         .as_ref()
         .and_then(|r| crate::tasks::strategy_for_row(r, &state.meta).ok());
+    let verdict = match settled.status {
+        Status::Verified => Some("verified"),
+        Status::Failed => Some("failed"),
+        Status::Partial | Status::Blocked => None,
+    };
+    Ok(Settling {
+        settled,
+        row,
+        strategy,
+        verdict,
+        by_review,
+        actor,
+    })
+}
+
+/// Keeps the settlement record as a `settlement.record` event and applies a review-settled
+/// task's verdict to its row, as `podio settle --pr` does.
+pub(crate) fn record(ctx: &Ctx, s: &Settlement, settling: &Settling) -> R {
+    let Settling {
+        settled,
+        row,
+        verdict,
+        by_review,
+        actor,
+        ..
+    } = settling;
+    let store = open(ctx)?;
     if events_of(&store, "settlement.record", Some(&settled.id))?.is_empty() {
         log_event(
             &store,
-            &actor,
+            actor,
             "settlement.record",
             &settled.id,
             &settled.record,
         )?;
     }
     drop(store);
-    let verdict = match settled.status {
-        Status::Verified => Some("verified"),
-        Status::Failed => Some("failed"),
-        Status::Partial | Status::Blocked => None,
-    };
-    if let (true, Some(_), Some(verdict)) = (by_review, &row, verdict) {
+    if let (true, Some(_), Some(verdict)) = (by_review, row, verdict) {
         let code = settled.record["reason_code"].clone();
         let checked = row.as_ref().map(|r| {
             (
@@ -385,26 +463,7 @@ pub(super) fn run_at_head(
             ));
         }
     }
-    let code = settled.status.exit_code();
-    if print.proof {
-        let mut report = settled.report();
-        report["proof"] = row.map_or(Value::Null, |mut r| {
-            note_steps(&checks, &settled.record);
-            if let (Some(verdict), Some(o)) = (verdict, r.as_object_mut()) {
-                o.insert("state".into(), json!(verdict));
-                o.insert("settlement".into(), json!(settled.id));
-            }
-            proof::view(&r, strategy.as_ref(), Some(&pr.head), &checks)
-        });
-        out(&report);
-        return Ok(code);
-    }
-    out(&if print.full {
-        settled.record
-    } else {
-        settled.report()
-    });
-    Ok(code)
+    Ok(())
 }
 
 /// Notes the steps settle made besides the review rule's: the settlement's own PR head and each

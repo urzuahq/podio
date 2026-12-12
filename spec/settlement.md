@@ -71,6 +71,8 @@ The id in the report names a settlement record, kept in the scope's store as a `
 
 Settling the same settlement at the same head again gives the same id and keeps one record. Audits and cost are not on the record yet.
 
+`podio task accept <id>` settles a review-approved task's drafted settlement at its delivered head with these same checks, and records a verified one exactly as `podio settle --pr` does; a settlement that doesn't verify there is not recorded ([task.md](task.md#accept)).
+
 ## The review rule
 
 A task whose row in the scope's task table ([state.md](state.md#tasks-rfc-4-new)) has `rule: review`, or a settlement that cites a `review`, settles by the review rule (RFC-4 section 4): podio checks the review, not the work. `podio settle --pr` then adds two steps after the `pr` step and any receipt steps (receipts a review settlement cites are checked as usual):
