@@ -15,6 +15,9 @@ use podio_state::{Actor, Collection, Store};
 use serde_json::{json, Value};
 
 const THREAD: &str = "mcp:abc-1";
+/// What T3 Code puts before a message it delivers, as printf reads it.
+const T3_PREFIX: &str =
+    "[T3 Code: this message came through T3 Code\\047s tools, not from the user typing in this chat.]\\n\\n";
 
 /// A throwaway HOME, state root and kit with the sample skill, and a fake `t3` on PATH.
 struct Env(PathBuf);
@@ -39,12 +42,15 @@ impl Env {
                 &fs::read_to_string(fixture.join(f)).unwrap(),
             );
         }
-        e.write("launch/t/rel.json", &json!({"DOMAIN": "rel"}).to_string());
-        e.write("launch/t/common.md", "Scope rule.\n");
+        e.write(
+            "config/launch/t/rel.json",
+            &json!({"DOMAIN": "rel"}).to_string(),
+        );
+        e.write("config/launch/t/common.md", "Scope rule.\n");
         e.write(
             "bin/t3",
             &format!(
-                "#!/bin/sh\ncat > \"$HOME/t3.stdin\"\necho '{{\"threadId\": \"{THREAD}\"}}'\n"
+                "#!/bin/sh\n{{ printf '{T3_PREFIX}'; cat; }} > \"$HOME/t3.stdin\"\necho '{{\"threadId\": \"{THREAD}\"}}'\n"
             ),
         );
         fs::set_permissions(e.0.join("bin/t3"), fs::Permissions::from_mode(0o700)).unwrap();
@@ -60,7 +66,10 @@ impl Env {
     }
 
     fn vars(&self) -> String {
-        self.0.join("launch/t/rel.json").display().to_string()
+        self.0
+            .join("config/launch/t/rel.json")
+            .display()
+            .to_string()
     }
 
     fn run_with(&self, args: &[&str], env: &[(&str, &str)], stdin: &str) -> Output {
@@ -164,16 +173,20 @@ impl Env {
 
     /// The launch message's mark, as `t3 thread start` received it.
     fn launch_mark(&self) -> String {
-        fs::read_to_string(self.0.join("home/t3.stdin"))
-            .unwrap()
+        self.launch_message()
             .lines()
-            .next()
+            .find(|l| l.starts_with("<!--"))
             .unwrap()
             .to_string()
     }
 
+    /// The launch message as the thread holds it, T3 Code's prefix first.
+    fn launch_message(&self) -> String {
+        fs::read_to_string(self.0.join("home/t3.stdin")).unwrap()
+    }
+
     fn hook(&self, env: &[(&str, &str)]) -> String {
-        self.hook_messages(&[format!("{}\nGo.", self.launch_mark())], env)
+        self.hook_messages(&[self.launch_message()], env)
     }
 
     /// The hook over a transcript of these user messages, as thread `THREAD` unless `env` says.
@@ -287,7 +300,7 @@ fn a_render_with_a_hash_that_does_not_match_the_files_is_refused() {
         "2",
     ]);
     assert!(err(&o).contains("SKILL MISMATCH"), "{}", err(&o));
-    e.write("launch/t/rel.json", "{}");
+    e.write("config/launch/t/rel.json", "{}");
     let o = e.run(&[
         "prompt",
         "domain",
@@ -385,7 +398,8 @@ fn a_skill_launch_waits_for_the_page_then_runs_once() {
     assert_eq!(v["roster"], "rel");
     let hash = v["skill"]["skill_hash"].as_str().unwrap().to_string();
     assert_eq!(hash.len(), 64);
-    let sent = fs::read_to_string(e.0.join("home/t3.stdin")).unwrap();
+    let held = e.launch_message();
+    let sent = held.strip_prefix(SHOWN_PREFIX).unwrap();
     assert!(
         sent.starts_with("<!-- orch-prompt tier=domain vars="),
         "{sent}"
@@ -665,7 +679,7 @@ fn a_page_only_decisions_text_cannot_be_rewritten_and_its_card_shows_the_recorde
     assert_eq!(f["start"]["title"], "Rel");
     assert_eq!(f["common_text"], "Scope rule.\n");
     assert_eq!(f["unchanged"], true);
-    e.write("launch/t/common.md", "Scope rule, edited.\n");
+    e.write("config/launch/t/common.md", "Scope rule, edited.\n");
     assert_eq!(card_for(&e, &id)["skill"]["unchanged"], false);
 }
 
@@ -776,8 +790,11 @@ fn reload_takes_the_skill_from_the_mark_when_the_launch_had_no_roster() {
 fn a_skill_vars_path_with_whitespace_is_refused() {
     let e = Env::new();
     e.ok(&["config", "answerers=alice"]);
-    e.write("launch/t s/rel.json", &json!({"DOMAIN": "rel"}).to_string());
-    let vars = e.0.join("launch/t s/rel.json").display().to_string();
+    e.write(
+        "config/launch/t s/rel.json",
+        &json!({"DOMAIN": "rel"}).to_string(),
+    );
+    let vars = e.0.join("config/launch/t s/rel.json").display().to_string();
     let o = e.run(&[
         "launch",
         "domain",
@@ -850,17 +867,23 @@ fn a_reference_cannot_carry_a_mark_and_a_mark_counts_only_opening_the_first_mess
 fn a_skill_launch_needs_vars_that_are_a_json_object_and_stores_what_it_shows() {
     let e = Env::new();
     e.ok(&["config", "answerers=alice"]);
-    e.write("launch/t/rel.json", "[1]");
+    e.write("config/launch/t/rel.json", "[1]");
     let o = e.launch(&[]);
     assert!(err(&o).contains("not a JSON object"), "{}", err(&o));
-    e.write("launch/t/rel.json", &json!({"DOMAIN": "rel"}).to_string());
-    e.write("launch/t/common.md", &"x".repeat(32 * 1024 + 1));
+    e.write(
+        "config/launch/t/rel.json",
+        &json!({"DOMAIN": "rel"}).to_string(),
+    );
+    e.write("config/launch/t/common.md", &"x".repeat(32 * 1024 + 1));
     let o = e.launch(&[]);
     assert!(err(&o).contains("at most 32768"), "{}", err(&o));
-    e.write("launch/t/common.md", "Scope rule.\n");
+    e.write("config/launch/t/common.md", "Scope rule.\n");
     let id = json_of(&e.launch(&[]))["awaiting_page"]["decision"].to_string();
-    e.write("launch/t/rel.json", &json!({"DOMAIN": "evil"}).to_string());
-    e.write("launch/t/common.md", "Edited.\n");
+    e.write(
+        "config/launch/t/rel.json",
+        &json!({"DOMAIN": "evil"}).to_string(),
+    );
+    e.write("config/launch/t/common.md", "Edited.\n");
     let f = card_for(&e, &id)["skill"].clone();
     assert_eq!(f["vars_text"], json!({"DOMAIN": "rel"}).to_string(), "{f}");
     assert_eq!(f["common_text"], "Scope rule.\n", "{f}");
@@ -962,4 +985,142 @@ fn bind_records_an_unbound_launch_once() {
     assert!(e.hook(&[]).contains("Sample skill"), "bound");
     let msg = e.refused(&["skill", "bind", &ids, THREAD]);
     assert!(msg.contains("already bound"), "{msg}");
+}
+
+const SHOWN_PREFIX: &str =
+    "[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]\n\n";
+
+#[test]
+fn the_hook_reads_a_mark_after_t3_codes_prefix_else_the_marks_file_else_warns() {
+    let e = Env::new();
+    approved_launch(&e);
+    assert!(e.launch_message().starts_with(SHOWN_PREFIX));
+    let ctx = e.hook(&[]);
+    assert!(ctx.contains("Sample skill"), "prefix, then the mark: {ctx}");
+
+    let ctx = e.hook_messages(&[format!("{SHOWN_PREFIX}Hello.")], &[]);
+    assert!(ctx.contains("Sample skill"), "the marks file: {ctx}");
+    let twice = format!("{SHOWN_PREFIX}{SHOWN_PREFIX}{}\nGo.", e.launch_mark());
+    let ctx = e.hook_messages(&[twice], &[("T3CODE_THREAD_ID", "")]);
+    assert!(
+        ctx.contains("no launch mark"),
+        "only one prefix is stripped: {ctx}"
+    );
+
+    let f = Env::new();
+    let ctx = f.hook_messages(
+        &[
+            "Hello.".into(),
+            format!("<!-- orch-prompt tier=domain vars={} -->", f.vars()),
+        ],
+        &[],
+    );
+    assert_eq!(
+        ctx,
+        "podio found no launch mark for this thread, in its first message or its marks file, so no standing instructions were re-loaded.\n"
+    );
+}
+
+#[test]
+fn a_skill_launch_reads_vars_only_from_the_scopes_launch_folder() {
+    let e = Env::new();
+    e.ok(&["config", "answerers=alice"]);
+    e.write("elsewhere/rel.json", "{}");
+    let away = e.0.join("elsewhere/rel.json").display().to_string();
+    let o = e.run(&[
+        "launch",
+        "domain",
+        "--vars",
+        &away,
+        "--project",
+        "/p",
+        "--skill",
+        "sample",
+    ]);
+    assert!(err(&o).contains("only from a file under"), "{}", err(&o));
+    e.write("config/launch/t/passkeys.json", "{}");
+    let secret =
+        e.0.join("config/launch/t/passkeys.json")
+            .display()
+            .to_string();
+    let o = e.run(&[
+        "launch",
+        "domain",
+        "--vars",
+        &secret,
+        "--project",
+        "/p",
+        "--skill",
+        "sample",
+    ]);
+    assert!(err(&o).contains("looks like a secret store"), "{}", err(&o));
+}
+
+#[test]
+fn a_skill_launch_needs_a_project_that_names_the_same_place_from_any_folder() {
+    let e = Env::new();
+    e.ok(&["config", "answerers=alice"]);
+    let vars = e.vars();
+    for p in [".", "../x", "sub/dir"] {
+        let o = e.run(&[
+            "launch",
+            "domain",
+            "--vars",
+            &vars,
+            "--project",
+            p,
+            "--skill",
+            "sample",
+        ]);
+        assert!(
+            err(&o).contains("absolute path or a project name"),
+            "{p}: {}",
+            err(&o)
+        );
+    }
+    let o = e.run(&[
+        "launch",
+        "domain",
+        "--vars",
+        &vars,
+        "--project",
+        "podio",
+        "--skill",
+        "sample",
+    ]);
+    assert!(o.status.success(), "{}", err(&o));
+}
+
+#[test]
+fn reload_refuses_vars_the_skill_cannot_render_and_a_used_launch_decision_stays() {
+    let e = Env::new();
+    approved_launch(&e);
+    let id = e.store().list(Collection::Decisions).unwrap()[0]["id"].to_string();
+    let msg = e.refused(&["decision", "rm", &id]);
+    assert!(msg.contains("it stays"), "{msg}");
+    e.write("config/launch/t/rel.json", "{}");
+    let msg = e.refused(&["skill", "reload", "rel"]);
+    assert!(
+        msg.contains("lacks the vars") && msg.contains("DOMAIN"),
+        "{msg}"
+    );
+    let row = &e.ok(&["thread", "list"])[0];
+    assert_eq!(row["skill_version"], 1, "{row}");
+}
+
+#[test]
+fn the_card_rechecks_the_kit_the_launch_was_asked_from() {
+    let e = Env::new();
+    e.ok(&["config", "answerers=alice"]);
+    let id = json_of(&e.launch(&[]))["awaiting_page"]["decision"].to_string();
+    let o = e.run_with(&["page", "cards"], &[("PODIO_KIT", "/nonexistent")], "");
+    let page: Value = serde_json::from_slice(&o.stdout).unwrap();
+    let card = page["cards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["subject"] == format!("decision:{id}"))
+        .unwrap()
+        .clone();
+    assert_eq!(card["skill"]["unchanged"], true, "{card}");
 }

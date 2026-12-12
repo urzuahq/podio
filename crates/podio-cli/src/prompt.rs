@@ -133,8 +133,9 @@ pub(crate) fn hook(input: &str) -> Result<Option<String>, String> {
             break;
         }
     }
-    let Some(mark) = found else {
-        return Ok(None);
+    let thread = std::env::var("T3CODE_THREAD_ID").unwrap_or_default();
+    let Some(mark) = found.or_else(|| marks_file_mark(&thread)) else {
+        return Ok(Some(context(NO_MARK)));
     };
     let skilled = mark.skill.is_some();
     let rendered = match mark.skill {
@@ -154,10 +155,33 @@ pub(crate) fn hook(input: &str) -> Result<Option<String>, String> {
             return Err(e);
         }
     };
-    Ok(Some(dumps(&json!({"hookSpecificOutput": {
+    Ok(Some(context(&prompt)))
+}
+
+const NO_MARK: &str = "podio found no launch mark for this thread, in its first message or its marks file, so no standing instructions were re-loaded.\n";
+
+fn context(text: &str) -> String {
+    dumps(&json!({"hookSpecificOutput": {
         "hookEventName": "SessionStart",
-        "additionalContext": prompt,
-    }}))))
+        "additionalContext": text,
+    }}))
+}
+
+/// The mark `podio launch` recorded in this thread's marks file, for a launch message T3 Code
+/// delivered in a form the transcript search can't read.
+fn marks_file_mark(thread: &str) -> Option<Mark> {
+    let m = crate::skill::thread_marks(thread)?;
+    let s = |k: &str| m.get(k).and_then(Value::as_str).filter(|v| !v.is_empty());
+    Some(Mark {
+        tier: s("tier")?.to_string(),
+        vars: s("vars")?.to_string(),
+        cwd: s("cwd").map(str::to_string),
+        skill: s("skill").map(|n| Want {
+            name: n.to_string(),
+            version: m.get("skill_version").and_then(Value::as_u64),
+            hash: s("skill_hash").map(str::to_string),
+        }),
+    })
 }
 
 /// The launch mark in a message sent to this thread itself.
@@ -197,6 +221,13 @@ fn mark_re() -> &'static Regex {
         )
         .expect("a valid pattern")
     })
+}
+
+/// The one line T3 Code puts before a message it delivers through its tools, `t3 thread start`'s
+/// included.
+fn t3_prefix() -> &'static Regex {
+    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^\[T3 Code: [^\]\n]*\]\n\n").expect("a valid pattern"))
 }
 
 /// The skill a mark may render with: only once this thread's marks file and the launch decision
@@ -244,6 +275,9 @@ pub(crate) fn opening(line: &str) -> Line {
     let Some(first) = texts.first() else {
         return Line::Other;
     };
+    let first = t3_prefix()
+        .find(first)
+        .map_or(*first, |p| &first[p.end()..]);
     let Some(c) = mark_re()
         .captures(first)
         .filter(|c| c.get(0).is_some_and(|m| m.start() == 0))

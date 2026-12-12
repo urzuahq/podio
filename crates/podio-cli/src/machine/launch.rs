@@ -248,6 +248,12 @@ fn skill_gate(ctx: &Ctx, a: &Args, name: &str) -> std::result::Result<Option<Ski
             .into());
         }
     }
+    let p = &a.project;
+    let relative =
+        (p.contains('/') || p == "." || p == "..") && !p.starts_with('/') && !p.starts_with("~/");
+    if relative {
+        return Err(format!("a skill launch's --project is an absolute path or a project name, so the one the person approves is the one that starts: not {p}").into());
+    }
     let vars_path = absolute(&a.vars);
     if vars_path
         .display()
@@ -256,6 +262,10 @@ fn skill_gate(ctx: &Ctx, a: &Args, name: &str) -> std::result::Result<Option<Ski
         .any(char::is_whitespace)
     {
         return Err("a skill launch's vars path can't hold whitespace: the launch mark carries it as one word".into());
+    }
+    let real = crate::skill::launch_vars(&vars_path, ctx.scope()?)?;
+    if real != vars_path {
+        return Err(format!("give the vars file by its real path, {}", real.display()).into());
     }
     let (vars_text, common_text) = crate::skill::launch_texts(&vars_path)?;
     let ask = crate::skill::LaunchAsk {
@@ -269,6 +279,7 @@ fn skill_gate(ctx: &Ctx, a: &Args, name: &str) -> std::result::Result<Option<Ski
         ),
         skill,
         vars: vars_path.display().to_string(),
+        kit: crate::skill::kit_dir(name)?.display().to_string(),
         vars_text,
         common_text,
         project: a.project.clone(),

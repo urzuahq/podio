@@ -145,7 +145,10 @@ pub(super) fn answer(
                 "a policy decision takes one of its offered replies",
             )));
         }
-        let su = su.filter(|s| policy || s.window_at.is_none());
+        let key = py_str(d.get("policy").and_then(|p| p.get("key")));
+        let skill = key.starts_with("skills.");
+        // A skill decision acts only on a fresh step-up, so a window would be spent for nothing.
+        let su = su.filter(|s| (policy && !skill) || s.window_at.is_none());
         if policy && su.is_none() {
             return Ok(Err(step_up_required(
                 "confirm this policy with your passkey",
@@ -164,8 +167,7 @@ pub(super) fn answer(
         {
             return Ok(Err(no(400, "reply must be one of the offered replies")));
         }
-        let key = py_str(d.get("policy").and_then(|p| p.get("key")));
-        if reply == "approve" && key.starts_with("skills.") && key.ends_with(".launch") {
+        if reply == "approve" && skill && key.ends_with(".launch") {
             if let Err(e) = crate::skill::launch_still_matches(d) {
                 return Ok(Err(no(409, e)));
             }

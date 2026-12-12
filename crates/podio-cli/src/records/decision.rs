@@ -247,7 +247,17 @@ pub(super) fn run(verb: Verb, ctx: &Ctx) -> Res {
         }
         Verb::Rm { id } => {
             let i = find(st, Collection::Decisions, "id", &id, "decision")?;
-            guard_owner(actor, &st.list(Collection::Decisions)[i], "decision")?;
+            let d = &st.list(Collection::Decisions)[i];
+            guard_owner(actor, d, "decision")?;
+            let key = py_str(d.get("policy").and_then(|p| p.get("key")));
+            if key.starts_with("skills.")
+                && key.ends_with(".launch")
+                && is_set(d.get("launched_at"))
+            {
+                return die(format!(
+                    "decision {id} launched a skill domain, whose every re-render checks it: it stays"
+                ));
+            }
             st.list_mut(Collection::Decisions).remove(i);
             Ok(json!({"removed": id}))
         }

@@ -127,6 +127,25 @@ fn first_mark(doc: &mut Map<String, Value>, whole: &[u8]) {
     }
 }
 
+const CACHE_VERSION: u64 = 2;
+
+/// Starts the cache over for another transcript, a shrunk one, or a cache from before the
+/// first-message rule, which may hold a later message's mark. Returns the offset to read from.
+fn restart_if_stale(doc: &mut Map<String, Value>, tp: &str, size: u64) -> u64 {
+    let offset = doc.get("offset").and_then(Value::as_u64).unwrap_or(0);
+    let stale = doc.get("transcript").and_then(Value::as_str) != Some(tp)
+        || doc.get("v").and_then(Value::as_u64) != Some(CACHE_VERSION)
+        || size < offset;
+    if stale {
+        *doc = json!({"transcript": tp, "offset": 0, "mark": null, "v": CACHE_VERSION})
+            .as_object()
+            .cloned()
+            .expect("an object");
+        return 0;
+    }
+    offset
+}
+
 /// The session's cache, with its mark brought up to date. None for a session id that can't name
 /// a file.
 pub(crate) fn open(data: &Value) -> Result<Option<Session>, String> {
@@ -147,24 +166,13 @@ pub(crate) fn open(data: &Value) -> Result<Option<Session>, String> {
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok())
         .unwrap_or_default();
-    if doc.get("transcript").and_then(Value::as_str) != Some(tp) {
-        if doc.is_empty() {
-            prune(&dir);
-        }
-        doc = json!({"transcript": tp, "offset": 0, "mark": null})
-            .as_object()
-            .cloned()
-            .expect("an object");
+    if doc.is_empty() {
+        prune(&dir);
     }
     let size = std::fs::metadata(tp)
         .map_err(|e| format!("{tp}: {e}"))?
         .len();
-    let mut offset = doc.get("offset").and_then(Value::as_u64).unwrap_or(0);
-    if size < offset {
-        offset = 0;
-        doc.insert("offset".into(), json!(0));
-        doc.insert("mark".into(), Value::Null);
-    }
+    let offset = restart_if_stale(&mut doc, tp, size);
     let mut changed = false;
     if size > offset {
         let mut f = std::fs::File::open(tp).map_err(|e| format!("{tp}: {e}"))?;
@@ -321,6 +329,23 @@ mod tests {
             doc["mark"]["tier"], "domain",
             "a later chunk's mark changes nothing"
         );
+    }
+
+    #[test]
+    fn a_legacy_or_shrunk_cache_is_read_again_from_the_start() {
+        let legacy = json!({"transcript": "/t", "offset": 500, "mark": null})
+            .as_object()
+            .cloned()
+            .unwrap();
+        let mut doc = legacy;
+        assert_eq!(restart_if_stale(&mut doc, "/t", 900), 0, "no version");
+        assert_eq!(doc["v"], CACHE_VERSION);
+        doc.insert("offset".into(), json!(500));
+        doc.insert("first_seen".into(), json!(true));
+        doc.insert("looked_up".into(), json!(true));
+        assert_eq!(restart_if_stale(&mut doc, "/t", 900), 500, "appended");
+        assert_eq!(restart_if_stale(&mut doc, "/t", 100), 0, "shrunk");
+        assert!(doc.get("first_seen").is_none() && doc.get("looked_up").is_none());
     }
 
     #[test]

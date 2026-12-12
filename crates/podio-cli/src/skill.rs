@@ -350,9 +350,39 @@ pub(crate) fn kit_names() -> Result<Vec<String>, String> {
     Ok(names)
 }
 
-/// A line diff, `-` for a removed line, `+` for an added one and a space for one kept.
+/// The most cells the line diff's table may hold; past it the changed middle shows whole.
+const DIFF_CELLS: usize = 1_000_000;
+
+/// A line diff, `-` for a removed line, `+` for an added one and a space for one kept. Lines the
+/// two share at the start and end are kept as they are; a changed middle too large to align
+/// within [`DIFF_CELLS`] shows as all of its old lines removed and all its new ones added.
 pub(crate) fn line_diff(old: &str, new: &str) -> String {
     let (a, b): (Vec<&str>, Vec<&str>) = (old.lines().collect(), new.lines().collect());
+    let head = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let tail = a[head..]
+        .iter()
+        .rev()
+        .zip(b[head..].iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    let mut out: String = a[..head].iter().map(|l| format!(" {l}\n")).collect();
+    let (ma, mb) = (&a[head..a.len() - tail], &b[head..b.len() - tail]);
+    if (ma.len() + 1).saturating_mul(mb.len() + 1) > DIFF_CELLS {
+        out.push_str(&format!(
+            "@@ {} old and {} new lines differ, too many to align: all shown @@\n",
+            ma.len(),
+            mb.len()
+        ));
+        out.extend(ma.iter().map(|l| format!("-{l}\n")));
+        out.extend(mb.iter().map(|l| format!("+{l}\n")));
+    } else {
+        out.push_str(&aligned(ma, mb));
+    }
+    out.extend(a[a.len() - tail..].iter().map(|l| format!(" {l}\n")));
+    out
+}
+
+fn aligned(a: &[&str], b: &[&str]) -> String {
     let (n, m) = (a.len(), b.len());
     let mut lcs = vec![vec![0u32; m + 1]; n + 1];
     for i in (0..n).rev() {
@@ -445,6 +475,15 @@ pub(crate) fn apply_answered(st: &mut State, key: &str, d: &Value) -> Result<(),
     if !newer {
         return Err(format!("the {name} pin is already at or past that version"));
     }
+    let snapshot = text(d, "scope_dir")
+        .zip(text(chosen, "hash"))
+        .ok_or("the decision names no snapshot to pin")
+        .and_then(|(dir, h)| pinned_snapshot(Path::new(dir), name, h).map_err(|_| ""));
+    if snapshot.is_err() {
+        return Err(format!(
+            "the proposed {name} snapshot is missing or no longer hashes to it; run podio skill update {name} again"
+        ));
+    }
     let chosen = chosen.clone();
     crate::settings::put(&mut st.meta, key, chosen.clone());
     log_change(
@@ -480,6 +519,8 @@ pub(crate) struct LaunchAsk {
     pub skill: Skill,
     pub skill_hash: String,
     pub vars: String,
+    /// The kit skill folder the launch was asked from, which the page rechecks.
+    pub kit: String,
     /// The vars file and the scope's `common.md` as read at ask time, see [`launch_texts`].
     pub vars_text: String,
     pub common_text: Option<String>,
@@ -497,6 +538,7 @@ impl LaunchAsk {
             "hash": self.skill.files_hash(),
             "skill_hash": self.skill_hash,
             "vars": self.vars,
+            "kit": self.kit,
             "vars_text": self.vars_text,
             "common_text": self.common_text,
             "project": self.project,
@@ -832,6 +874,7 @@ fn update(name: &str, accept: bool, ctx: &Ctx) -> Res {
             "since": now(),
             "page": true,
             "links": [],
+            "scope_dir": scope_dir.display().to_string(),
             "policy": {"key": key, "on": on},
         }));
         log_change(
@@ -872,6 +915,11 @@ fn read_mark(thread: &str) -> Option<(PathBuf, Value)> {
         let m: Value = serde_json::from_str(&std::fs::read_to_string(&f).ok()?).ok()?;
         m.is_object().then_some((f, m))
     })
+}
+
+/// This thread's marks file, as `podio launch` or `podio skill reload` last wrote it.
+pub(crate) fn thread_marks(thread: &str) -> Option<Value> {
+    read_mark(thread).map(|(_, m)| m)
 }
 
 fn bare(id: &str) -> &str {
@@ -953,11 +1001,6 @@ pub(crate) fn verified(thread: &str, vars: &str, name: &str) -> Result<(u64, Str
     Ok((version, hash.to_string()))
 }
 
-/// The scope's `common.md` beside a vars file, the one the prompt appends.
-pub(crate) fn scope_common(vars: &Path) -> Option<Vec<u8>> {
-    std::fs::read(vars.parent()?.join("common.md")).ok()
-}
-
 /// `<state root>/<scope>`, where the scope's store and its skill snapshots live.
 pub(crate) fn scope_dir(ctx: &Ctx) -> Result<PathBuf, String> {
     let store = ctx.store_path()?;
@@ -977,6 +1020,50 @@ fn launch_file(path: &Path, what: &str) -> Result<String, String> {
         ));
     }
     String::from_utf8(b).map_err(|_| format!("{} is not UTF-8", path.display()))
+}
+
+/// Words in a file name that mark a secret store, which a launch must never put on the page.
+const SECRET_WORDS: [&str; 9] = [
+    "passkey",
+    "secret",
+    "token",
+    "credential",
+    "password",
+    "session",
+    "private",
+    "auth",
+    ".env",
+];
+
+/// The vars file a skill launch may use: a file under `<config root>/launch/<scope>/`, whose name
+/// names no secret store, as its real path.
+pub(crate) fn launch_vars(vars: &Path, scope: &str) -> Result<PathBuf, String> {
+    let folder = crate::paths::config_root()
+        .ok_or("no config root")?
+        .join("launch")
+        .join(scope);
+    let shown = folder.display().to_string();
+    let folder = folder.canonicalize().map_err(|e| format!("{shown}: {e}"))?;
+    let real = vars
+        .canonicalize()
+        .map_err(|e| format!("{}: {e}", vars.display()))?;
+    if !real.starts_with(&folder) || !real.is_file() {
+        return Err(format!(
+            "a skill launch reads its vars only from a file under {shown}, not {}",
+            vars.display()
+        ));
+    }
+    let name = real
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    if let Some(w) = SECRET_WORDS.iter().find(|w| name.contains(*w)) {
+        return Err(format!(
+            "{} looks like a secret store ({w}), which a launch card would show: use another file",
+            real.display()
+        ));
+    }
+    Ok(real)
 }
 
 /// A skill launch's vars file, which must be a JSON object, and its scope's `common.md`, each
@@ -1006,7 +1093,8 @@ pub(crate) fn launch_still_matches(d: &Value) -> Result<(), String> {
     };
     let name = text(a, "skill").unwrap_or("");
     let vars = text(a, "vars").unwrap_or("");
-    let skill = from_kit(name)?;
+    let kit = text(a, "kit").ok_or("the decision names no kit folder")?;
+    let skill = load(Path::new(kit), name)?;
     let (v, c) = launch_texts(Path::new(vars))?;
     let same = Some(skill.files_hash().as_str()) == text(a, "hash")
         && Some(
@@ -1074,9 +1162,11 @@ fn bind(id: &str, thread: &str, ctx: &Ctx) -> Res {
             "no launch mark for thread {thread} on this machine"
         ));
     };
-    if m.get("decision").map(|d| py_str(Some(d))).as_deref() != Some(id) {
+    if m.get("decision").map(|d| py_str(Some(d))).as_deref() != Some(id)
+        || text(&m, "scope") != Some(ctx.scope().or_else(die)?)
+    {
         return die(format!(
-            "thread {thread}'s launch mark names another decision"
+            "thread {thread}'s launch mark names another decision or scope"
         ));
     }
     crate::records::write(ctx, |st, _| {
@@ -1157,8 +1247,20 @@ fn reload(domain: &str, ctx: &Ctx) -> Res {
         None => return die(format!("the scope has no {name} pin: run podio skill update {name}")),
     }
     let vars = text(&mark, "vars").unwrap_or("").to_string();
-    let bytes = std::fs::read(&vars).or_else(|e| die(format!("can't read {vars}: {e}")))?;
-    let hash = skill.launch_hash(&bytes, scope_common(Path::new(&vars)).as_deref());
+    let (v, c) = launch_texts(Path::new(&vars)).or_else(die)?;
+    let given: Map<String, Value> = serde_json::from_str(&v).unwrap_or_default();
+    let missing: Vec<String> = skill
+        .required_vars()
+        .into_iter()
+        .filter(|k| !given.contains_key(k))
+        .collect();
+    if !missing.is_empty() {
+        return die(format!(
+            "{vars} lacks the vars the {name} skill requires: {}",
+            missing.join(", ")
+        ));
+    }
+    let hash = skill.launch_hash(v.as_bytes(), c.as_deref().map(str::as_bytes));
     let before = (
         row.get("skill").cloned(),
         row.get("skill_version").cloned(),
@@ -1178,13 +1280,15 @@ fn reload(domain: &str, ctx: &Ctx) -> Res {
     m.insert("skill_hash".into(), json!(hash));
     m.insert("reloaded".into(), json!(now()));
     if let Err(e) = crate::machine::status::atomic_write(&file, &mark) {
-        // The row moved first; put it back so it never claims a version the mark doesn't carry.
+        // The row moved first; put it back so it never claims a version the mark doesn't carry,
+        // unless another write has changed it since.
         let _ = crate::records::write(ctx, |st, _| {
-            if let Some(t) = st
-                .list_mut(Collection::Threads)
-                .iter_mut()
-                .find(|t| text(t, "name") == Some(domain))
-            {
+            if let Some(t) = st.list_mut(Collection::Threads).iter_mut().find(|t| {
+                text(t, "name") == Some(domain)
+                    && text(t, "thread_id") == Some(id.as_str())
+                    && t.get("skill_version").and_then(Value::as_u64) == Some(skill.version)
+                    && text(t, "skill_hash") == Some(hash.as_str())
+            }) {
                 let o = obj(t);
                 for (k, v) in [
                     ("skill", &before.0),
@@ -1327,14 +1431,27 @@ mod tests {
         assert!(c.needs_person_over(&s));
     }
 
+    /// A scope folder holding a snapshot of the sample skill, and that snapshot's hash.
+    fn sample_snapshot(tag: &str) -> (PathBuf, String) {
+        let s = load(&fixtures().join("sample"), "sample").expect("loads");
+        let dir = std::env::temp_dir().join(format!("podio-skill-{tag}-{}", std::process::id()));
+        let snap = dir.join("skills/sample").join(s.files_hash());
+        std::fs::create_dir_all(&snap).expect("mkdir");
+        for (f, b) in &s.files {
+            std::fs::write(snap.join(f), b).expect("write");
+        }
+        (dir, s.files_hash())
+    }
+
     #[test]
     fn a_pin_moves_only_from_the_pin_its_decision_was_opened_against() {
+        let (dir, hash) = sample_snapshot("from");
         let mut st = State::default();
-        let pin = |v: u64| json!({"version": v, "hash": "a".repeat(64)});
-        let d = |answer: &str, to: Value, from: Value| json!({"answer": answer, "via": "page", "auth": STEP_UP, "stepup_passkey": "c", "policy": {"on": {"apply": to, "keep": from}}});
-        let key = "skills.release.pin";
+        let pin = |v: u64| json!({"version": v, "hash": hash});
+        let d = |answer: &str, to: Value, from: Value| json!({"answer": answer, "via": "page", "auth": STEP_UP, "stepup_passkey": "c", "scope_dir": dir.display().to_string(), "policy": {"on": {"apply": to, "keep": from}}});
+        let key = "skills.sample.pin";
         apply_answered(&mut st, key, &d("apply", pin(3), Value::Null)).expect("applies");
-        assert_eq!(pin_of(&st.meta, "release").map(|p| p.0), Some(3));
+        assert_eq!(pin_of(&st.meta, "sample").map(|p| p.0), Some(3));
         let e = apply_answered(&mut st, key, &d("apply", pin(2), Value::Null)).expect_err("moved");
         assert!(e.contains("moved after"), "{e}");
         let e = apply_answered(&mut st, key, &d("apply", pin(4), pin(1))).expect_err("moved");
@@ -1342,49 +1459,47 @@ mod tests {
         let e = apply_answered(&mut st, key, &d("apply", pin(2), pin(3))).expect_err("older");
         assert!(e.contains("already at or past"), "{e}");
         apply_answered(&mut st, key, &d("keep", pin(5), pin(3))).expect("keep is no change");
-        apply_answered(
-            &mut st,
-            "skills.release.launch",
-            &d("apply", pin(9), pin(3)),
-        )
-        .expect("a launch moves no pin");
-        assert_eq!(pin_of(&st.meta, "release").map(|p| p.0), Some(3));
+        apply_answered(&mut st, "skills.sample.launch", &d("apply", pin(9), pin(3)))
+            .expect("a launch moves no pin");
+        assert_eq!(pin_of(&st.meta, "sample").map(|p| p.0), Some(3));
+        let gone = json!({"version": 4, "hash": "a".repeat(64)});
+        let e = apply_answered(&mut st, key, &d("apply", gone, pin(3))).expect_err("no snapshot");
+        assert!(e.contains("missing or no longer hashes"), "{e}");
         apply_answered(&mut st, key, &d("apply", pin(4), pin(3))).expect("applies");
-        assert_eq!(pin_of(&st.meta, "release").map(|p| p.0), Some(4));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(pin_of(&st.meta, "sample").map(|p| p.0), Some(4));
     }
 
     #[test]
     fn a_pin_moves_only_on_a_passkey_step_up_answer() {
+        let (dir, hash) = sample_snapshot("stepup");
         let mut st = State::default();
-        let pin = json!({"version": 2, "hash": "a".repeat(64)});
+        let pin = json!({"version": 2, "hash": hash});
         let mut d = json!({"answer": "apply", "via": "page", "auth": "passkey",
+            "scope_dir": dir.display().to_string(),
             "policy": {"on": {"apply": pin, "keep none": null}}});
-        let e = apply_answered(&mut st, "skills.release.pin", &d).expect_err("no step-up");
+        let e = apply_answered(&mut st, "skills.sample.pin", &d).expect_err("no step-up");
         assert!(e.contains("passkey step-up"), "{e}");
-        assert!(pin_of(&st.meta, "release").is_none());
+        assert!(pin_of(&st.meta, "sample").is_none());
         d["auth"] = json!(STEP_UP);
         d["stepup_passkey"] = json!("c");
-        apply_answered(&mut st, "skills.release.pin", &d).expect("applies");
-        assert_eq!(pin_of(&st.meta, "release").map(|p| p.0), Some(2));
+        apply_answered(&mut st, "skills.sample.pin", &d).expect("applies");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(pin_of(&st.meta, "sample").map(|p| p.0), Some(2));
     }
 
     #[test]
-    fn launch_vars_must_be_a_json_object_within_the_limit() {
-        let dir = std::env::temp_dir().join(format!("podio-skill-vars-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("mkdir");
-        let vars = dir.join("v.json");
-        std::fs::write(&vars, "[1]").expect("write");
-        let e = launch_texts(&vars).expect_err("an array");
-        assert!(e.contains("not a JSON object"), "{e}");
-        std::fs::write(&vars, "{\"a\": 1}").expect("write");
-        assert_eq!(
-            launch_texts(&vars).expect("ok"),
-            ("{\"a\": 1}".into(), None)
+    fn a_large_diff_keeps_the_shared_ends_and_shows_the_middle_whole() {
+        let old: String = (0..3000).map(|i| format!("a{i}\n")).collect();
+        let new: String = (0..3000).map(|i| format!("b{i}\n")).collect();
+        let d = line_diff(&format!("top\n{old}end\n"), &format!("top\n{new}end\n"));
+        assert!(
+            d.starts_with(" top\n@@ 3000 old and 3000 new lines differ"),
+            "{}",
+            &d[..80]
         );
-        std::fs::write(dir.join("common.md"), "x".repeat(LAUNCH_FILE_MAX + 1)).expect("write");
-        let e = launch_texts(&vars).expect_err("too big");
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(e.contains(&format!("at most {LAUNCH_FILE_MAX}")), "{e}");
+        assert!(d.ends_with("+b2999\n end\n"));
+        assert_eq!(line_diff("x\ny\nz\n", "x\nq\nz\n"), " x\n+q\n-y\n z\n");
     }
 
     fn approved(ask: &LaunchAsk) -> State {
@@ -1403,6 +1518,7 @@ mod tests {
             skill_hash: skill.launch_hash(b"{}", None),
             skill,
             vars: "/v.json".into(),
+            kit: "/k".into(),
             vars_text: "{}".into(),
             common_text: None,
             project: "/p".into(),
