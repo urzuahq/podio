@@ -12,6 +12,7 @@ use serde_json::{json, Map, Value};
 
 use super::confirm::{self, NOT_READY};
 use super::proof::{self, Checks};
+use super::review;
 use super::strategy::Strategy;
 use super::{collect_row, holding, out, settlement_draft, Collected, Failure};
 use crate::proof::settle;
@@ -272,6 +273,18 @@ pub(super) fn accept(id: &str, opts: &Opts<'_>, ctx: &Ctx) -> Result<(), Failure
     if opts.dry_run {
         a.said(stage, Some(&row), Some(&strategy), at, Map::new());
         return Ok(());
+    }
+    let ranking_payout = &row["ranking"]["payout"];
+    if review::is_ranked(&row)
+        && ranking_payout["status"] == "pending"
+        && !ranking_payout["paid"]["to"].is_string()
+    {
+        let (released, held) = holding(|| confirm::confirm_payout_noting(id, ctx, &a.checks));
+        if let Err(f) = released {
+            let r = Refused::said("confirm_payout", f, held);
+            let row = a.stored_row();
+            return Err(a.refused(r, row.as_ref(), Some(&strategy), None));
+        }
     }
     let (confirmed, held) = holding(|| confirm::confirm_noting(id, true, ctx, &a.checks));
     let row = a.stored_row();

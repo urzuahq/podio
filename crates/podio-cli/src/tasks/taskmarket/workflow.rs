@@ -19,6 +19,10 @@ use super::{
     token, trust_of, Posting, DESCRIPTION_MAX,
 };
 
+mod ranked;
+
+use ranked::Ranked;
+
 const WORK: &str = "work";
 const REVIEW: &str = "review";
 /// The file a gating review delivers its recommendation in.
@@ -93,13 +97,26 @@ fn panel_shape(policy: &Value) -> Result<(Vec<String>, u64), Refusal> {
 /// counted record; the market doesn't hold a panel to `requireTrackRecord`.
 fn panel(tm: &TaskMarket, policy: &Value, limit: Duration) -> Result<Value, Refusal> {
     let (wallets, quorum) = panel_shape(policy)?;
+    all_meet_floor(tm, policy, &wallets, "panel member", limit)?;
+    Ok(json!({"kind": "panel", "wallets": wallets, "quorum": quorum}))
+}
+
+/// Every one of `wallets` meets the class's floor on its counted record, read from the market.
+fn all_meet_floor(
+    tm: &TaskMarket,
+    policy: &Value,
+    wallets: &[String],
+    who: &str,
+    limit: Duration,
+) -> Result<(), Refusal> {
     let f = &policy["floor"];
     let (Some(min_completed_jobs), Some(min_rating)) =
         (f["min_completed_jobs"].as_u64(), f["min_rating"].as_f64())
     else {
         return Err(below(
-            "the dispatch carries no reviewer floor to hold the panel to; nothing was posted"
-                .into(),
+            format!(
+                "the dispatch carries no reviewer floor to hold each {who} to; nothing was posted"
+            ),
             json!({"floor": f}),
         ));
     };
@@ -109,7 +126,7 @@ fn panel(tm: &TaskMarket, policy: &Value, limit: Duration) -> Result<Value, Refu
     };
     let mut records = Vec::new();
     let mut short = Vec::new();
-    for w in &wallets {
+    for w in wallets {
         let record = trust_of(tm, w, limit)?;
         match ReviewerTrust::from_value(&record) {
             Ok(t) => {
@@ -124,8 +141,8 @@ fn panel(tm: &TaskMarket, policy: &Value, limit: Duration) -> Result<Value, Refu
     if !short.is_empty() {
         return Err(below(
             format!(
-                "every panel member must meet class {}'s floor of {} completed jobs and a rating \
-                 of {}, and {}; nothing was posted",
+                "every {who} must meet class {}'s floor of {} completed jobs and a rating of {}, \
+                 and {}; nothing was posted",
                 policy["class"].as_str().unwrap_or_default(),
                 floor.min_completed_jobs,
                 floor.min_rating,
@@ -134,7 +151,7 @@ fn panel(tm: &TaskMarket, policy: &Value, limit: Duration) -> Result<Value, Refu
             json!({"floor": policy["floor"], "panel": records}),
         ));
     }
-    Ok(json!({"kind": "panel", "wallets": wallets, "quorum": quorum}))
+    Ok(())
 }
 
 /// The review step's reviewer: a panel for a panel class, else an eligible one, held by the
@@ -181,6 +198,10 @@ fn eligible(policy: &Value) -> Result<Value, Refusal> {
 }
 
 fn review_brief(post: &Posting, rounds: Option<&Loop>) -> String {
+    review_brief_of(post, rounds, WORK)
+}
+
+fn review_brief_of(post: &Posting, rounds: Option<&Loop>, step: &str) -> String {
     let ask = match rounds {
         None => format!(
             "deliver `{RECOMMENDATION}` in your submission: `payout` names exactly one entry, the \
@@ -202,7 +223,7 @@ fn review_brief(post: &Posting, rounds: Option<&Loop>) -> String {
         ),
     };
     format!(
-        "Review the entries to the `{WORK}` step of this workflow run against the task below. \
+        "Review the entries to the `{step}` step of this workflow run against the task below. \
          Read each entry's pull request at the head commit it submitted, and {ask}\n\n---\n\n{}",
         post.text
     )
@@ -347,6 +368,7 @@ struct Prepared {
     post: Posting,
     review_units: u128,
     rounds: Option<Loop>,
+    ranked: Option<Ranked>,
     doc: Value,
 }
 
@@ -356,10 +378,18 @@ impl Prepared {
     fn worst_case(&self) -> u128 {
         let rounds = self.rounds.map_or(1, |l| u128::from(l.rounds));
         let rewards = self.rounds.map_or(1, |l| u128::from(l.rewards));
-        self.post
+        let looped = self
+            .post
             .units
             .saturating_mul(rewards)
-            .saturating_add(self.review_units.saturating_mul(rounds))
+            .saturating_add(self.review_units.saturating_mul(rounds));
+        // A ranked run also pays the entries bounty to rank 1 and its ranking review.
+        match self.ranked {
+            Some(_) => looped
+                .saturating_add(self.post.units)
+                .saturating_add(self.review_units),
+            None => looped,
+        }
     }
 
     /// What the dispatch records of its loop, or null.
@@ -372,6 +402,9 @@ impl Prepared {
             if l.new_task {
                 r["on_exhausted"] = json!("new_task");
                 r["rewards"] = json!(l.rewards);
+            }
+            if let Some(rk) = &self.ranked {
+                r["ranked"] = rk.record();
             }
             r
         })
@@ -415,31 +448,46 @@ fn prepare(
     }
     let hours = post.hours.parse::<u64>().unwrap_or(1);
     let rounds = review_loop(tm, hours)?;
+    let ranked = Ranked::of(tm, rounds.is_some())?;
     let policy = &request["review"];
-    let reviewer = if read || policy["reviewer"] != "panel" {
+    let reviewer = if ranked.is_some() {
+        ranked::reviewer(tm, policy, limit, read)?
+    } else if read || policy["reviewer"] != "panel" {
         reviewer(tm, policy, limit)?
     } else {
         let (wallets, quorum) = panel_shape(policy)?;
         json!({"kind": "panel", "wallets": wallets, "quorum": quorum})
     };
-    let brief = review_brief(&post, rounds.as_ref());
-    if brief.chars().count() > DESCRIPTION_MAX {
+    let briefs = match &ranked {
+        Some(rk) => rk.briefs(&post, rounds.as_ref()),
+        None => vec![("review", review_brief(&post, rounds.as_ref()))],
+    };
+    if let Some((step, _)) = briefs
+        .iter()
+        .find(|(_, b)| b.chars().count() > DESCRIPTION_MAX)
+    {
         return Err(Refusal::new(format!(
-            "the review step's brief is over Task Market's {DESCRIPTION_MAX} characters; shorten the task's brief"
+            "the {step} step's brief is over Task Market's {DESCRIPTION_MAX} characters; shorten the task's brief"
         )));
     }
-    let doc = document(
-        &post,
-        review_units,
-        reviewer,
-        &policy["track_record"],
-        rounds.as_ref(),
-    );
+    let doc = match (&ranked, &rounds) {
+        (Some(rk), Some(l)) => {
+            rk.document(&post, review_units, reviewer, &policy["track_record"], l)
+        }
+        _ => document(
+            &post,
+            review_units,
+            reviewer,
+            &policy["track_record"],
+            rounds.as_ref(),
+        ),
+    };
     let prepared = Prepared {
         project,
         post,
         review_units,
         rounds,
+        ranked,
         doc,
     };
     if let (Some(cap), Some(l)) = (&tm.runner_cap, prepared.rounds) {
@@ -447,8 +495,13 @@ fn prepare(
         if worst > base_units(cap).unwrap_or(0) {
             return Err(Refusal {
                 message: format!(
-                    "{} reward and {} rounds of review come to {}, over the strategy's runner \
+                    "{}{} reward and {} rounds of review come to {}, over the strategy's runner \
                      cap of {cap}; nothing was posted",
+                    if prepared.ranked.is_some() {
+                        "the entries reward, its ranking review, "
+                    } else {
+                        ""
+                    },
                     if l.rewards > 1 {
                         format!("{} rewards'", l.rewards)
                     } else {
@@ -492,6 +545,8 @@ pub(super) fn dry_run(tm: &TaskMarket, request: &Value) -> Reply {
     ];
     let unchecked: Vec<&str> = if request["review"]["reviewer"] == "panel" {
         vec!["each panel member's counted record against the class floor (a market read)"]
+    } else if p.ranked.is_some() {
+        vec!["the nominated reviewer's counted record against the class floor (a market read)"]
     } else {
         Vec::new()
     };
@@ -612,7 +667,7 @@ fn id_of(step: &Value, field: &str) -> Option<String> {
 /// The run's work tasks as one chain, followed by `parentTaskId` from the root. A step without a
 /// parent says nothing about it, and a task naming itself is read as naming none. Refused when
 /// they aren't one linear chain: a task with two different parents, two roots, a fork or a cycle.
-fn work_chain(view: &Value) -> Result<Vec<String>, Refusal> {
+fn work_chain(view: &Value, step_id: &str) -> Result<Vec<String>, Refusal> {
     let refuse = |why: String| Refusal {
         message: format!("the run's work tasks aren't one chain ({why}); nothing was sent"),
         detail: json!({"steps": view["steps"]}),
@@ -622,7 +677,7 @@ fn work_chain(view: &Value) -> Result<Vec<String>, Refusal> {
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|s| s["stepId"] == WORK)
+        .filter(|s| s["stepId"] == step_id)
     {
         let Some(task) = id_of(step, "taskId") else {
             continue;
@@ -684,13 +739,13 @@ fn chaining(request: &Value) -> bool {
 
 /// Every work task the run lists, each once, in listing order: the run of a loop that never
 /// chains has one.
-fn listed_works(view: &Value) -> Vec<String> {
+fn listed_works(view: &Value, step_id: &str) -> Vec<String> {
     let mut seen: Vec<String> = Vec::new();
     for t in view["steps"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|s| s["stepId"] == WORK)
+        .filter(|s| s["stepId"] == step_id)
         .filter_map(|s| s["taskId"].as_str())
         .filter(|t| !t.starts_with('-'))
     {
@@ -703,10 +758,11 @@ fn listed_works(view: &Value) -> Vec<String> {
 
 fn read_run(tm: &TaskMarket, run: &str, request: &Value, limit: Duration) -> Result<Run, Refusal> {
     let view = cli(tm, &["workflow", "status", run], None, limit)?;
+    let step = ranked::work_step(request);
     let works = if chaining(request) {
-        work_chain(&view)?
+        work_chain(&view, step)?
     } else {
-        listed_works(&view)
+        listed_works(&view, step)
     };
     let mut reviews: Vec<Value> = view["steps"]
         .as_array()
@@ -1273,6 +1329,19 @@ pub(super) fn collect(tm: &TaskMarket, run: &str, request: &Value, limit: Durati
     if request["payout_only"] == true {
         return collect_payout(tm, &r, limit);
     }
+    let ranking = if ranked::is_ranked(request) {
+        Some(ranked::view(tm, run, &r, &request["review"], limit)?)
+    } else {
+        None
+    };
+    let mut reply = collect_work(tm, run, r, request, limit)?;
+    if let Some(rk) = ranking {
+        reply["ranking"] = rk;
+    }
+    Ok(reply)
+}
+
+fn collect_work(tm: &TaskMarket, run: &str, r: Run, request: &Value, limit: Duration) -> Reply {
     let policy = &request["review"];
     // The runner accepts a loop's reviews, so a delivered one is never offered to podio.
     let looping = request["review_loop"].is_object();
@@ -1369,6 +1438,9 @@ pub(super) fn confirm(tm: &TaskMarket, run: &str, request: &Value, limit: Durati
     let r = read_run(tm, run, request, limit)?;
     if request["settle_chain"] == true {
         return Ok(settle_chain(tm, run, &r, request, limit));
+    }
+    if request["entries_payout"] == true {
+        return ranked::confirm_payout(tm, run, &r, request, limit);
     }
     let work = r
         .work

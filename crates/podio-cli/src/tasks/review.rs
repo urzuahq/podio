@@ -15,6 +15,12 @@ use crate::settings::{self, RATING_MAX};
 pub(crate) const REVIEWER_BELOW_FLOOR: &str = "reviewer_below_floor";
 /// The reason code for a settled head that isn't the one the review chose.
 pub(crate) const HEAD_MOVED: &str = "head_moved";
+/// The reason code for a ranked run whose `build` isn't the rank-1 entrant's.
+pub(crate) const WINNER_NOT_HIRED: &str = "winner_not_hired";
+/// The reason code for a ranking panel whose agreement is under its quorum.
+pub(crate) const RANK_NO_QUORUM: &str = "no_quorum";
+/// The reason code for a ranking that names no winner yet.
+pub(crate) const NOT_RANKED: &str = "not_ranked";
 
 /// The least track record a reviewer needs: completed jobs and a rating out of 5.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -671,7 +677,13 @@ pub(crate) fn settle_checks(
     reread: &dyn Fn() -> Result<Value, String>,
     checks: &Checks,
 ) -> Vec<Check> {
-    let all = review_steps(row, cited, repo, head, meta, reread, checks);
+    let mut all = review_steps(row, cited, repo, head, meta, reread, checks);
+    if is_ranked(row) {
+        all.push(ranking_check(row, meta, checks));
+    }
+    if row["finality"].is_object() {
+        all.push(finality_check(row, checks));
+    }
     for c in &all {
         checks.fail_unnamed(&c.step, !c.problems.is_empty());
     }
@@ -1031,6 +1043,216 @@ fn floor_check(
         evidence: hashable(evidence),
         reason_code,
     }
+}
+
+/// The reason code for an evaluator's verdict the market hasn't made final.
+pub(crate) const NOT_FINAL: &str = "not_final";
+
+/// Whether `row`'s evaluator verdict is recorded and not yet final.
+pub(crate) fn verdict_pending(row: &Value) -> bool {
+    row["finality"].is_object() && row["finality"]["final"] != true
+}
+
+/// An evaluator's verdict is final: the market finalized it and its appeal deadline passed
+/// (`verdict_final`).
+pub(crate) fn verdict_final(row: &Value, checks: &Checks) -> Result<(), Refusal> {
+    let f = &row["finality"];
+    let held = if f["final"] == true {
+        Ok(())
+    } else {
+        Err(Refusal {
+            reason: NOT_FINAL,
+            message: format!(
+                "the evaluator's verdict isn't final ({}, appeal deadline {}); settle once it is",
+                if f["finalized_at"].is_string() {
+                    "finalized"
+                } else {
+                    "not finalized"
+                },
+                f["appeal_deadline"].as_str().unwrap_or("unknown")
+            ),
+        })
+    };
+    checks.note("verdict_final", held)
+}
+
+fn finality_check(row: &Value, checks: &Checks) -> Check {
+    let problem = verdict_final(row, checks).err();
+    Check {
+        step: "verdict_final".into(),
+        reason_code: problem.as_ref().map(|r| r.reason.to_string()),
+        problems: problem.into_iter().map(|r| r.message).collect(),
+        evidence: hashable(row["finality"].clone()),
+    }
+}
+
+/// Whether `row` was dispatched as a ranked run.
+pub(crate) fn is_ranked(row: &Value) -> bool {
+    row["review_loop"]["ranked"].is_object()
+}
+
+/// The worker of the submission the recorded review chose, if it names one.
+pub(crate) fn chosen_worker(row: &Value) -> Option<&str> {
+    let sub = text(&row["review"], "submission");
+    row["candidates"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|c| !sub.is_empty() && text(c, "submission") == sub)
+        .map(|c| text(c, "worker"))
+        .filter(|w| !w.is_empty())
+}
+
+/// A ranked run's ranking holds under `policy`: the reviewer who ranked, or each panel member
+/// whose agreement counted, is the class's and entered nothing (`rank_reviewer_named`); a panel's
+/// agreement reaches its quorum (`rank_quorum_met`); each meets the floor on its record
+/// (`rank_floor_cleared`); and the ranking names a winner. With `hired`, the `build` hire is the
+/// rank-1 entrant's and accepted, and `built_by`, the worker of the approved build, is that
+/// entrant too (`winner_hired`).
+pub(crate) fn ranking_holds(
+    ranking: &Value,
+    policy: &Policy,
+    hired: bool,
+    built_by: Option<&str>,
+    checks: &Checks,
+) -> Result<(), Refusal> {
+    let panel = policy.reviewer == ReviewerKind::Panel;
+    let records: Vec<&Value> = if panel {
+        let agreed: Vec<&str> = ranking["panel"]["agreement"]["members"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        ranking["panel"]["members"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|m| {
+                agreed
+                    .iter()
+                    .any(|a| a.eq_ignore_ascii_case(text(m, "reviewer")))
+            })
+            .collect()
+    } else {
+        Some(&ranking["review"])
+            .filter(|r| r.is_object())
+            .into_iter()
+            .collect()
+    };
+    let members: Vec<&str> = records.iter().map(|r| text(r, "reviewer")).collect();
+    if !panel && records.is_empty() {
+        checks.mark("rank_reviewer_named", false);
+        return Err(Refusal {
+            reason: NOT_RANKED,
+            message: "no ranking review has been delivered yet".into(),
+        });
+    }
+    let named = || -> Result<(), Refusal> {
+        if panel {
+            policy.panel_named(&members)?;
+        } else {
+            let [one] = members.as_slice() else {
+                return Err(Refusal::below("no ranking review is recorded".into()));
+            };
+            if policy.reviewer != ReviewerKind::Named {
+                return Err(Refusal::below(format!(
+                    "class {} takes {} reviewers, and a ranked run's ranking is a nominated \
+                     reviewer's or a panel's",
+                    policy.class,
+                    policy.reviewer.label()
+                )));
+            }
+            policy.allows(one)?;
+        }
+        match records.iter().find(|r| r["entered"] == true) {
+            Some(r) => Err(Refusal::below(format!(
+                "ranking reviewer {} also entered the entries it ranked",
+                text(r, "reviewer")
+            ))),
+            None => Ok(()),
+        }
+    };
+    checks.note("rank_reviewer_named", named())?;
+    if panel {
+        let met = policy.quorum_met(&members).map_err(|r| Refusal {
+            reason: RANK_NO_QUORUM,
+            message: format!("the ranking: {}", r.message),
+        });
+        checks.note("rank_quorum_met", met)?;
+    }
+    let floor = || -> Result<(), Refusal> {
+        for r in &records {
+            let t = ReviewerTrust::from_value(&r["trust"]).map_err(|e| {
+                Refusal::below(format!(
+                    "no usable record of ranking reviewer {}: {e}",
+                    text(r, "reviewer")
+                ))
+            })?;
+            policy.floor.admits(&t)?;
+        }
+        Ok(())
+    };
+    checks.note("rank_floor_cleared", floor())?;
+    let winner = text(&ranking["winner"], "worker");
+    if winner.is_empty() {
+        checks.mark("winner_hired", false);
+        return Err(Refusal {
+            reason: NOT_RANKED,
+            message: "the ranking names no winner yet: no ranking gives one live entry the full \
+                      share with every entry ranked"
+                .into(),
+        });
+    }
+    if !hired {
+        return Ok(());
+    }
+    let hire = &ranking["hire"];
+    let refused = |message: String| Refusal {
+        reason: WINNER_NOT_HIRED,
+        message,
+    };
+    let held = if !text(hire, "worker").eq_ignore_ascii_case(winner) {
+        Err(refused(format!(
+            "the build is hired to {}, not {winner}, the rank-1 entrant",
+            if text(hire, "worker").is_empty() {
+                "nobody yet"
+            } else {
+                text(hire, "worker")
+            }
+        )))
+    } else if text(hire, "state") != "accepted" {
+        Err(refused(format!(
+            "rank-1 entrant {winner} hasn't accepted the build hire (it is {})",
+            hire["state"].as_str().unwrap_or("missing")
+        )))
+    } else {
+        match built_by.filter(|b| !b.eq_ignore_ascii_case(winner)) {
+            Some(b) => Err(refused(format!(
+                "the approved build is {b}'s, not {winner}'s, the rank-1 entrant's"
+            ))),
+            None => Ok(()),
+        }
+    };
+    checks.note("winner_hired", held)
+}
+
+/// The ranking check settle and collect make on a ranked row.
+fn ranking_check(row: &Value, meta: &Map<String, Value>, checks: &Checks) -> Check {
+    let ranking = &row["ranking"];
+    let problem = (|| -> Result<(), (String, Option<&'static str>)> {
+        let strategy = strategy::for_row(row, meta).map_err(|e| (e, None))?;
+        let policy = policy_for(&strategy, text(row, "class"));
+        ranking_holds(ranking, &policy, true, chosen_worker(row), checks)
+            .map_err(|r| (r.message, Some(r.reason)))
+    })();
+    check_of(
+        "ranking",
+        problem.err().into_iter().collect(),
+        json!({"winner": ranking["winner"], "hire": ranking["hire"],
+               "reviewer": ranking["review"]["reviewer"],
+               "agreement": ranking["panel"]["agreement"]}),
+    )
 }
 
 #[cfg(test)]

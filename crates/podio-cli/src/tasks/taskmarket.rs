@@ -493,6 +493,38 @@ fn review_of(task: &Value, won: Option<&str>) -> Value {
     }
 }
 
+/// Whether an evaluator's verdict is final, from the task: when it was given (`verdictAt`), its
+/// appeal deadline (`appealDeadline`, else the verdict plus `appealWindowHours`), when the market
+/// finalized it (`finalizedAt`) and whether an appeal was possible (`appealPossible`, else a
+/// window over 0). Final once finalized and the deadline has passed; null with no verdict.
+fn finality(task: &Value) -> Value {
+    if evaluator(task).is_none() || task["verdictType"].is_null() {
+        return Value::Null;
+    }
+    let at = |k: &str| task[k].as_str().filter(|s| !s.is_empty());
+    let verdict_at = at("verdictAt");
+    let window = task["appealWindowHours"]
+        .as_f64()
+        .or_else(|| task["appealWindowHours"].as_str()?.parse().ok());
+    let clock = |s: &str| crate::records::clock::parse(s);
+    let deadline = at("appealDeadline").map(str::to_string).or_else(|| {
+        let start = clock(verdict_at?)?;
+        Some(crate::records::clock::iso(
+            start + (window? * 3600.0).round() as i64,
+        ))
+    });
+    let finalized = at("finalizedAt");
+    let passed = deadline
+        .as_deref()
+        .and_then(clock)
+        .is_some_and(|d| crate::records::clock::now_secs() >= d);
+    json!({
+        "final": finalized.is_some() && passed,
+        "verdict_at": verdict_at, "appeal_deadline": deadline, "finalized_at": finalized,
+        "appealPossible": task["appealPossible"].as_bool().unwrap_or(window.is_some_and(|w| w > 0.0)),
+    })
+}
+
 /// The reviewer's record as Task Market counts it for track-record floors: `agents get`'s
 /// `trackRecord`, rating out of 5 and null while too few requesters rated it. Null when the
 /// market reports no `trackRecord`, so the floor isn't shown to be met.
@@ -549,6 +581,7 @@ fn collect(tm: &TaskMarket, handle: &str, limit: Duration) -> Reply {
     };
     let payout = payout(&task, token(&tm.network)?);
     Ok(json!({
+        "finality": finality(&task),
         "state": state,
         "deliverable": deliverable,
         "submissions": submissions,
@@ -739,6 +772,8 @@ mod tests {
             max_rounds: 0,
             reject_fee_bps: 2000,
             new_task: false,
+            entries: None,
+            entries_hours: 1,
         }
     }
 
