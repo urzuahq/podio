@@ -935,7 +935,9 @@ fn settlement_draft(id: &str, row: &Value) -> (Value, Value) {
     });
     (
         draft,
-        json!(format!("podio settle <file> --pr {repo}@{head}")),
+        json!(format!(
+            "podio settle task:{id} --pr {repo}@{head} --repo {repo} --proof"
+        )),
     )
 }
 
@@ -972,6 +974,30 @@ fn collect_proof(
     Ok(proof::view(row, Some(strategy), None, &checks))
 }
 
+/// The settlement `podio settle task:<id>` files: the draft a collect makes now, or the reason
+/// none can be made.
+pub(crate) fn settle_draft(id: &str, ctx: &Ctx) -> Result<Value, (String, Option<&'static str>)> {
+    let Collected { row, .. } = collect_row(id, ctx, true).map_err(|f| match f {
+        Failure::Message(m) => (m, None),
+        Failure::Said => (format!("task {id} could not be collected"), None),
+    })?;
+    if review::verdict_pending(&row) {
+        return Err((
+            format!("task {id}: the evaluator's verdict isn't final; settle once it is"),
+            Some(review::NOT_FINAL),
+        ));
+    }
+    let (mut draft, _) = settlement_draft(id, &row);
+    if draft.is_null() {
+        return Err((
+            format!("task {id} has no approving review of a submission whose pull request is known, so there is nothing to settle"),
+            None,
+        ));
+    }
+    draft["summary"] = json!("settled from the task's review");
+    Ok(draft)
+}
+
 /// What a collect read and recorded.
 struct Collected {
     row: Value,
@@ -1000,7 +1026,9 @@ fn collect(id: &str, proof: bool, ctx: &Ctx) -> Result<(), Failure> {
     if proof {
         let fresh_panel = reply.get("panel").filter(|p| p.is_object()).cloned();
         let shown = collect_proof(ctx, &row, &strategy, &settlement, fresh_panel)?;
-        out(&json!({"ok": true, "id": id, "state": row["state"], "proof": shown}));
+        out(
+            &json!({"ok": true, "id": id, "state": row["state"], "proof": shown, "settle": settle}),
+        );
         return Ok(());
     }
     out(&json!({

@@ -19,6 +19,9 @@ use super::{
 
 const ENTRIES: &str = "entries";
 const RANK: &str = "rank";
+/// The accept window the market requires of a step that hires one wallet.
+const HIRE_MIN_HOURS: u64 = 72;
+
 /// A counted ranking: every entry best first, and rank 1.
 type Ranks = (Vec<String>, String);
 pub(super) const BUILD: &str = "build";
@@ -123,6 +126,12 @@ impl Ranked {
         l: &Loop,
     ) -> Value {
         let hours = post.hours.parse::<u64>().unwrap_or(1);
+        let hired = hours.max(HIRE_MIN_HOURS);
+        let reviewed = if reviewer["kind"] == "nominated" {
+            hired
+        } else {
+            hours
+        };
         let mut entries = json!({
             "description": post.text, "reward": post.units.to_string(),
             "duration": self.hours, "mode": "bounty", "payoutGate": {"gatedBy": RANK},
@@ -134,7 +143,7 @@ impl Ranked {
             "id": RANK, "startWhen": "closed", "payout": "auto", "reviewAccept": "auto",
             "reviewer": reviewer,
             "task": {"description": self.rank_brief(post), "reward": review_units.to_string(),
-                     "duration": hours, "mode": "claim"},
+                     "duration": reviewed, "mode": "claim"},
             "inputs": [ENTRIES], "outputs": ["ranking"],
         });
         let mut looped = json!({
@@ -145,13 +154,13 @@ impl Ranked {
                 "id": BUILD, "hireWinnerOf": ENTRIES, "inputs": [ENTRIES, "ranking"],
                 "outputs": ["code"],
                 "task": {"description": Self::build_brief(post), "reward": post.units.to_string(),
-                         "duration": hours, "mode": "claim", "payoutGate": {"gatedBy": REVIEW}},
+                         "duration": hired, "mode": "claim", "payoutGate": {"gatedBy": REVIEW}},
             },
             "review": {
                 "id": REVIEW, "reviewAccept": "auto", "reviewer": reviewer,
                 "inputs": [ENTRIES, "code"], "outputs": ["findings"],
                 "task": {"description": review_brief_of(post, Some(l), BUILD),
-                         "reward": review_units.to_string(), "duration": hours, "mode": "claim"},
+                         "reward": review_units.to_string(), "duration": reviewed, "mode": "claim"},
                 "payout": "confirm",
             },
             "reviewWindowHours": l.window, "rejectFeeBps": l.fee_bps,

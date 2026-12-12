@@ -248,6 +248,15 @@ pub(super) struct Print {
     pub proof: bool,
 }
 
+fn read_settlement(file: &str, ctx: &Ctx) -> Result<String, String> {
+    match file.strip_prefix("task:") {
+        Some(id) => crate::tasks::settle_draft(id, ctx)
+            .map(|d| d.to_string())
+            .map_err(|(m, reason)| reason.map_or(m.clone(), |r| format!("{r}: {m}"))),
+        None => read_input(file),
+    }
+}
+
 /// `podio settle --pr`: the one-line report, with the full record kept as a
 /// `settlement.record` event keyed by its id.
 pub(super) fn run_at_head(
@@ -263,7 +272,7 @@ pub(super) fn run_at_head(
     if std::env::var_os("PODIO_RELAYED").is_some_and(|v| !v.is_empty()) {
         return die("over the relay settle reads only stdin, without --pr");
     }
-    let raw = read_input(file).map_err(|e| Fail(format!("settle: {e}"), 2))?;
+    let raw = read_settlement(file, ctx).map_err(|e| Fail(format!("settle: {e}"), 2))?;
     let s = Settlement::from_json(&raw)
         .map_err(|e| Fail(format!("settle: invalid settlement: {e}"), 2))?;
     let mut given = HashMap::new();
