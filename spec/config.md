@@ -76,6 +76,7 @@ Every number the engine uses is a key with a default. A key is read from **repo 
 | `strategies.<name>.networks.<network>.cli` | `list` | `unset` | `scope` | the Task Market CLI on this network; unset uses the strategy's |
 | `strategies.<name>.networks.<network>.project` | `integer` | `unset` | `scope` | the Task Market project on this network the taskmarket provider posts through, as a workflow whose work step a review step gates |
 | `strategies.<name>.networks.<network>.evaluator` | `address` | `unset` | `scope` | the wallet named as evaluator on each task posted on this network; its verdict reviews and pays the task |
+| `strategies.<name>.networks.<network>.appeal_window` | `hours` | `unset` | `scope` | hours after the evaluator's verdict before it can be finalized and paid, for each task posted on this network; needs evaluator; unset is the market's default, 24h |
 | `strategies.<name>.networks.<network>.review_reward` | `amount` | `unset` | `scope` | what the review step of a project workflow on this network pays its reviewer, from the project budget |
 | `strategies.<name>.networks.<network>.spend.runner_cap` | `amount` | `unset` | `scope` | the largest reward one task dispatched on this network may carry; unset refuses none |
 | `strategies.<name>.networks.<network>.spend.budget` | `amount` | `unset` | `scope` | the most podio confirms in payouts under this strategy on this network, all its tasks together; unset refuses none |
@@ -118,6 +119,7 @@ Every number the engine uses is a key with a default. A key is read from **repo 
 - `map`: `name=value` pairs on the command line, an object in storage. `github_logins` and `pr_owners` may be empty; an empty `pr_owners` clears it.
 - `text`: a non-empty string. `unset` in the default column means the key does nothing until set.
 - `amount`: a decimal string such as `5` or `2.50`.
+- `hours`: a positive number of hours, a decimal string such as `0.1` or a number such as `24`.
 - `rating`: a number from 0 to 5, such as `3` or `4.5`.
 - `address`: an EVM address, `0x` and 40 hex digits.
 - `pin`: `{version, hash}`, a skill's whole-number version and the 64-hex files hash ([skills.md](skills.md#pins)). No command line form: `config set` and `config key=value` refuse it.

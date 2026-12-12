@@ -31,6 +31,8 @@ pub(crate) struct TaskMarket {
     pub duration: u64,
     pub runner_cap: Option<String>,
     pub evaluator: Option<String>,
+    /// Hours after the evaluator's verdict before it can be finalized; None is the market's default.
+    pub appeal_window: Option<String>,
     pub project: Option<u64>,
     pub review_reward: Option<String>,
     /// The most review rounds of a project run's review loop; 0 runs one review, with no loop.
@@ -192,6 +194,33 @@ fn network_for(meta: &Map<String, Value>, name: &str, on: On<'_>) -> Result<Stri
     Ok(network)
 }
 
+fn appeal_window(
+    v: &Value,
+    name: &str,
+    network: &str,
+    evaluator: bool,
+) -> Result<Option<String>, String> {
+    let key = format!("strategies.{name}.networks.{network}.appeal_window");
+    let hours = match v {
+        Value::Null => return Ok(None),
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        _ => String::new(),
+    };
+    if !settings::is_hours(v) {
+        return Err(format!(
+            "{key} is {v}: expected a positive number of hours such as 24 or 0.1"
+        ));
+    }
+    if !evaluator {
+        return Err(format!(
+            "{key} is set but the network names no evaluator: the appeal window only applies to an \
+             evaluator's verdict; set strategies.{name}.networks.{network}.evaluator or unset {key}"
+        ));
+    }
+    Ok(Some(hours))
+}
+
 /// The strategy `name`, from the scope's config, or the built-in one of that name.
 pub(crate) fn resolve(
     name: &str,
@@ -254,11 +283,22 @@ pub(crate) fn resolve(
                     Some(c) => Some(c),
                     None => words(&value(meta, name, "cli")?),
                 };
+                let evaluator = text(net("evaluator")?);
+                let appeal_window = match block(meta, name, &network) {
+                    Some(_) => appeal_window(
+                        &value(meta, name, &format!("networks.{network}.appeal_window"))?,
+                        name,
+                        &network,
+                        evaluator.is_some(),
+                    )?,
+                    None => None,
+                };
                 Provider::TaskMarket(TaskMarket {
                     cli: cli.unwrap_or_else(|| vec!["taskmarket".into()]),
                     duration,
                     runner_cap: text(net("spend.runner_cap")?),
-                    evaluator: text(net("evaluator")?),
+                    evaluator,
+                    appeal_window,
                     project: net("project")?.as_u64(),
                     review_reward: text(net("review_reward")?),
                     max_rounds: value(meta, name, "review_loop.max_rounds")?
@@ -315,6 +355,7 @@ mod tests {
                 duration: 72 * 3600,
                 runner_cap: None,
                 evaluator: None,
+                appeal_window: None,
                 project: None,
                 review_reward: None,
                 max_rounds: 0,
@@ -351,6 +392,7 @@ mod tests {
                 duration: 7200,
                 runner_cap: Some("5".into()),
                 evaluator: Some("0x701fd04fF67044b25941C4a2af62AbC33F118e73".into()),
+                appeal_window: None,
                 project: Some(42),
                 review_reward: Some("0.2".into()),
                 max_rounds: 0,
@@ -377,6 +419,38 @@ mod tests {
             .unwrap_err()
             .contains("no strategy named nope"));
         assert!(resolve("a.b", &m, D).is_err());
+    }
+
+    #[test]
+    fn an_appeal_window_needs_a_positive_number_and_an_evaluator() {
+        let ev = "0x701fd04fF67044b25941C4a2af62AbC33F118e73";
+        let with = |block: Value| {
+            meta(json!({"strategies": {"tm": {
+                "kind": "outsourced", "network": "base", "networks": {"base": block}
+            }}}))
+        };
+        let window = |block: Value| resolve("tm", &with(block), D).map(|s| market(s).appeal_window);
+        assert_eq!(window(json!({"evaluator": ev})), Ok(None));
+        assert_eq!(
+            window(json!({"evaluator": ev, "appeal_window": "0.1"})),
+            Ok(Some("0.1".into()))
+        );
+        assert_eq!(
+            window(json!({"evaluator": ev, "appeal_window": 2})),
+            Ok(Some("2".into()))
+        );
+        for bad in [
+            json!("0"),
+            json!(0),
+            json!("-1"),
+            json!("soon"),
+            json!(true),
+        ] {
+            let r = window(json!({"evaluator": ev, "appeal_window": bad})).unwrap_err();
+            assert!(r.contains("positive number of hours"), "{bad}: {r}");
+        }
+        let r = window(json!({"appeal_window": "0.1"})).unwrap_err();
+        assert!(r.contains("names no evaluator"), "{r}");
     }
 
     fn gated() -> Map<String, Value> {
@@ -411,6 +485,7 @@ mod tests {
                 duration: 72 * 3600,
                 runner_cap: Some("1".into()),
                 evaluator: None,
+                appeal_window: None,
                 project: Some(80),
                 review_reward: Some("1".into()),
                 max_rounds: 0,

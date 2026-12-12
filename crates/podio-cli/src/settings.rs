@@ -51,6 +51,8 @@ pub(crate) enum Kind {
     /// `name=value` pairs that may be empty, each checked by the pairing's rule.
     Pairs(Pairing),
     Amount,
+    /// A positive number of hours, as a decimal string or a number.
+    Hours,
     /// A number from 0 to [`RATING_MAX`].
     Rating,
     /// An EVM address: 0x and 40 hex digits.
@@ -95,6 +97,7 @@ impl Kind {
             Kind::Map(_) | Kind::Pairs(_) | Kind::Allow => "map",
             Kind::Text => "text",
             Kind::Amount => "amount",
+            Kind::Hours => "hours",
             Kind::Rating => "rating",
             Kind::Address => "address",
             Kind::Pin => "pin",
@@ -133,6 +136,7 @@ impl Kind {
                     .into()
             }
             Kind::Amount => "a decimal amount such as 5 or 2.50".into(),
+            Kind::Hours => "a positive number of hours such as 24 or 0.1".into(),
             Kind::Rating => format!("a number from 0 to {RATING_MAX}, such as 3 or 4.5"),
             Kind::Address => "an address, 0x and 40 hex digits".into(),
             Kind::Allow => {
@@ -699,6 +703,13 @@ pub(crate) static KEYS: &[Key] = &[
         "the wallet named as evaluator on each task posted on this network; its verdict reviews and pays the task",
     ),
     key(
+        "strategies.<name>.networks.<network>.appeal_window",
+        Kind::Hours,
+        "null",
+        Where::Scope,
+        "hours after the evaluator's verdict before it can be finalized and paid, for each task posted on this network; needs evaluator; unset is the market's default, 24h",
+    ),
+    key(
         "strategies.<name>.networks.<network>.review_reward",
         Kind::Amount,
         "null",
@@ -1071,6 +1082,7 @@ fn validate(key: &Key, v: &Value) -> Result<(), String> {
         }),
         Kind::Text => v.as_str().is_some_and(is_word),
         Kind::Amount => v.as_str().is_some_and(is_amount),
+        Kind::Hours => is_hours(v),
         Kind::Rating => v.as_f64().is_some_and(|r| (0.0..=RATING_MAX).contains(&r)),
         Kind::Address => v.as_str().is_some_and(is_address),
         Kind::Freshness => v.as_str().is_some_and(|s| {
@@ -1120,6 +1132,15 @@ pub(crate) fn is_amount(s: &str) -> bool {
             Some((whole, frac)) => digits(whole) && digits(frac),
             None => digits(s),
         }
+}
+
+pub(crate) fn is_hours(v: &Value) -> bool {
+    let n = match v {
+        Value::String(s) if is_amount(s) => s.parse::<f64>().ok(),
+        Value::Number(n) => n.as_f64(),
+        _ => None,
+    };
+    n.is_some_and(|h| h.is_finite() && h > 0.0)
 }
 
 pub(crate) fn is_address(s: &str) -> bool {

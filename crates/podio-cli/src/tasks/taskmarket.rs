@@ -314,6 +314,9 @@ fn create_args(tm: &TaskMarket, request: &Value, post: &Posting) -> Vec<String> 
     .collect();
     if let Some(e) = &tm.evaluator {
         args.extend(["--evaluator".to_string(), e.clone()]);
+        if let Some(h) = &tm.appeal_window {
+            args.extend(["--appeal-window".to_string(), h.clone()]);
+        }
     }
     let floor = &request["review"]["track_record"];
     if let Some(n) = floor["minCompletedJobs"].as_u64() {
@@ -730,6 +733,7 @@ mod tests {
             duration: 72 * 3600,
             runner_cap: Some("5".into()),
             evaluator: None,
+            appeal_window: None,
             project: None,
             review_reward: None,
             max_rounds: 0,
@@ -843,6 +847,12 @@ esac
                 .count(),
             1,
             "{log}"
+        );
+        t.appeal_window = Some("0.1".into());
+        let shown = dry_run(&t, &req).unwrap()["commands"][0].to_string();
+        assert!(
+            shown.contains(&format!(r#""--evaluator","{ev}","--appeal-window","0.1""#)),
+            "{shown}"
         );
         let _ = std::fs::remove_dir_all(dir);
     }

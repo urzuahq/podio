@@ -139,6 +139,10 @@ fn main() {
             an_evaluator_task_is_verified_never_accepted,
         ),
         (
+            "the_appeal_window_goes_to_task_create_with_the_evaluator",
+            the_appeal_window_goes_to_task_create_with_the_evaluator,
+        ),
+        (
             "revise_sends_the_feedback_and_collect_records_it",
             revise_sends_the_feedback_and_collect_records_it,
         ),
@@ -3554,6 +3558,48 @@ fn cancel_refunds_until_someone_is_paid() {
     );
     let row = tm.ok("central", &["task", "show", "T-TM"]);
     assert_eq!(row["state"], "cancelled", "{row}");
+}
+
+fn the_appeal_window_goes_to_task_create_with_the_evaluator() {
+    let e = Env::new("appeal-window");
+    domains(&e);
+    let key = "strategies.outsourced.networks.base-sepolia.appeal_window";
+    let refused = e.refused("central", &["config", "set", key, "0"]);
+    assert!(refused.contains("positive number of hours"), "{refused}");
+    for (k, v) in [
+        (
+            "strategies.outsourced.networks.base-sepolia.evaluator",
+            REVIEWER,
+        ),
+        (key, "0.1"),
+    ] {
+        e.ok("central", &["config", "set", k, v]);
+    }
+    let file = e.task_file("W-1", &json!({}));
+    e.ok(
+        "central",
+        &[
+            "task",
+            "dispatch",
+            &file,
+            "--strategy",
+            "outsourced",
+            "--domain",
+            "api",
+        ],
+    );
+    let args: Vec<String> = e.calls()[0]["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a.as_str().unwrap().to_string())
+        .collect();
+    let at = args.iter().position(|a| a == "--evaluator").unwrap();
+    assert_eq!(
+        &args[at..at + 4],
+        ["--evaluator", REVIEWER, "--appeal-window", "0.1"],
+        "{args:?}"
+    );
 }
 
 fn an_evaluator_task_is_verified_never_accepted() {
