@@ -199,11 +199,20 @@ impl Accept<'_> {
         .map_err(|e| failed(e.0))?;
         let settled = &settling.settled;
         if settled.status != Status::Verified {
-            return Err(Box::new(Refused::new(
+            let r = Refused::new(
                 "settle",
                 settled.record["reason_code"].clone(),
                 settled.reason.clone().unwrap_or_default(),
-            )));
+            );
+            if !self.opts.dry_run {
+                // No settlement is written, so the event is the refusal's only trace.
+                super::log_refused(
+                    self.ctx,
+                    self.id,
+                    &json!({"verb": "settle", "reason": r.reason, "error": r.error, "paid": false}),
+                );
+            }
+            return Err(Box::new(r));
         }
         if !self.opts.dry_run {
             settle::record(self.ctx, &s, &settling).map_err(|e| failed(e.0))?;
@@ -254,12 +263,16 @@ pub(super) fn accept(id: &str, opts: &Opts<'_>, ctx: &Ctx) -> Result<(), Failure
     let (confirmed, held) = holding(|| confirm::confirm_noting(id, true, ctx, &a.checks));
     let row = a.stored_row();
     if let Err(f) = confirmed {
-        return Err(a.refused(
-            Refused::said("confirm", f, held),
-            row.as_ref(),
-            Some(&strategy),
-            None,
-        ));
+        let mut r = Refused::said("confirm", f, held);
+        // A failure after the market took the confirm prints no line; the stored payout says it went.
+        let state = row
+            .as_ref()
+            .map(|r| r["payout"]["state"].clone())
+            .unwrap_or_default();
+        if matches!(state.as_str(), Some("sending" | "unverified" | "verified")) {
+            r.sent = true;
+        }
+        return Err(a.refused(r, row.as_ref(), Some(&strategy), None));
     }
     let held = held.unwrap_or(Value::Null);
     let mut extra = Map::new();
