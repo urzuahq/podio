@@ -725,6 +725,18 @@
           "type": ["object", "null"],
           "properties": {"trust": {"const": "untrusted_data"}}
         },
+        "chain_settle": {
+          "type": ["object", "null"],
+          "required": ["settled", "chained", "unsettled"],
+          "properties": {
+            "settled": {"type": "boolean"},
+            "chained": {"type": "array"},
+            "unsettled": {"type": "array"},
+            "key": {"type": "string"},
+            "at": {"type": "string"}
+          },
+          "additionalProperties": false
+        },
         "review_loop": {
           "type": ["object", "null"],
           "required": ["max_rounds", "reject_fee_bps", "window_hours", "worst_case"],

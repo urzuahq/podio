@@ -390,12 +390,21 @@ fn proposal_agrees(fresh: &Value) -> Result<(), Refusal> {
 }
 
 fn payout_read(strategy: &Strategy, row: &Value) -> Value {
+    payout_request(by_panel(strategy, row), row)
+}
+
+/// The read confirm verifies a payout with: a panel's only the work task's payout, which still
+/// needs the row's loop to find the last task of a chain.
+fn payout_request(panel: bool, row: &Value) -> Value {
     let handle = text(row, "handle");
-    if by_panel(strategy, row) {
-        json!({"handle": handle, "payout_only": true})
-    } else {
-        adapter::collect_request(handle, row)
+    if !panel {
+        return adapter::collect_request(handle, row);
     }
+    let mut r = json!({"handle": handle, "payout_only": true});
+    if row["review_loop"].is_object() {
+        r["review_loop"] = row["review_loop"].clone();
+    }
+    r
 }
 
 /// A panel's pending payout proposal, which confirm needs before it claims the payout.
@@ -529,6 +538,23 @@ fn spend_fits(
             .saturating_add(chain_of(row, reward))
             .saturating_add(review_of(row))
     };
+    // A cancelled chain still paid the reject fee of every work task it refunded: at most one per
+    // task it could open, each out of that task's reward.
+    let fees_of = |row: &Value| -> u128 {
+        let l = &row["review_loop"];
+        if l["on_exhausted"] != "new_task" {
+            return 0;
+        }
+        let reward = units(text(&row["reward"], "amount")).unwrap_or(u128::MAX);
+        let bps = l["reject_fee_bps"].as_u64().unwrap_or(0);
+        let fee = reject_fee(reward, bps);
+        let tasks = l["max_rounds"]
+            .as_u64()
+            .unwrap_or(1)
+            .div_ceil(super::strategy::ROUNDS_PER_TASK)
+            .max(1);
+        fee.saturating_mul(u128::from(tasks))
+    };
     let mut spent: u128 = 0;
     for row in st.list(Collection::Tasks) {
         // A loop's reviews are paid by the market's runner before any work payout starts.
@@ -545,8 +571,21 @@ fn spend_fits(
             continue;
         }
         let reviews_only = looped && !committed(row) && text(row, "state") == "cancelled";
-        spent = spent.saturating_add(if reviews_only {
+        // A cancel the market must finish holds only the rewards it names, besides the reviews.
+        let pending_cancel =
+            looped && !committed(row) && row["market"]["state"] == "cancel_pending";
+        spent = spent.saturating_add(if pending_cancel {
+            let held: u128 = row["market"]["held"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|h| h["reward"].as_str().and_then(units).unwrap_or(u128::MAX))
+                .fold(0, u128::saturating_add);
             review_of(row)
+                .saturating_add(fees_of(row))
+                .saturating_add(held)
+        } else if reviews_only {
+            review_of(row).saturating_add(fees_of(row))
         } else {
             cost(row)
         });
@@ -698,6 +737,54 @@ impl Run<'_> {
         adapter::call(self.provider(), verb, request, self.strategy.timeout)
     }
 
+    /// Settles the reward each earlier work task of a paid chain still holds, as its own step after
+    /// the payout, and records it on the row as `chain_settle`. A chain left with a task unsettled
+    /// keeps `settled: false`, and confirm on the paid row runs this step again under the same keys.
+    fn settle_chain(&self, row: &Value) -> Result<Value, Failure> {
+        let was = &row["chain_settle"];
+        if row["review_loop"]["on_exhausted"] != "new_task" || was["settled"] == true {
+            return Ok(was.clone());
+        }
+        let key = write_key(
+            "chain settle",
+            self.ctx.scope().unwrap_or_default(),
+            &self.strategy.name,
+            &format!("{}\n{}", text(row, "content_id"), row["attempt"]),
+        );
+        let request = json!({"handle": self.handle, "settle_chain": true, "idempotency_key": key,
+                             "review_loop": row["review_loop"]});
+        let (chained, unsettled) = match self.call(Verb::Confirm, &request) {
+            Ok(reply) => (
+                reply["chained"].as_array().cloned().unwrap_or_default(),
+                reply["unsettled"].as_array().cloned().unwrap_or_default(),
+            ),
+            Err(r) => (
+                Vec::new(),
+                vec![json!({"error": r.message, "detail": r.detail})],
+            ),
+        };
+        let mut all = was["chained"].as_array().cloned().unwrap_or_default();
+        // A replayed reply under the same key lists a task again; its first record stands.
+        for c in chained {
+            if !all.iter().any(|x| x["task"] == c["task"]) {
+                all.push(c);
+            }
+        }
+        let record = json!({"settled": unsettled.is_empty(), "chained": all,
+                            "unsettled": unsettled, "key": key, "at": podio_state::now()});
+        update(self.ctx, self.id, |r| {
+            r.insert("chain_settle".into(), record.clone());
+        })?;
+        if !unsettled.is_empty() {
+            eprintln!(
+                "podio: task {} is paid, but an earlier work task of its chain still holds its reward; \
+                 re-run podio task confirm {} to settle it.",
+                self.id, self.id
+            );
+        }
+        Ok(record)
+    }
+
     /// Logs a refusal as a `task.refused` event keyed by the task id.
     fn log(&self, verb: &str, r: &Refusal, paid: bool) {
         let mut payload = Map::new();
@@ -834,10 +921,14 @@ impl Run<'_> {
         match check {
             Ok(()) => {
                 let card = self.merge_card(p);
+                // The payout is verified: a settle step that can't be recorded is a warning on it.
+                let chain = self
+                    .settle_chain(&row)
+                    .unwrap_or_else(|e| json!({"settled": false, "warning": e.text()}));
                 out(&json!({
                     "ok": true, "id": self.id, "strategy": self.strategy.name, "handle": self.handle,
                     "paid": true, "sent": sent, "payout": row["payout"], "payout_ref": row["payout_ref"],
-                    "merge_card": card,
+                    "merge_card": card, "chain_settle": chain,
                 }));
                 Ok(())
             }
@@ -974,9 +1065,13 @@ pub(super) fn confirm(id: &str, ctx: &Ctx) -> Result<(), Failure> {
     let had = row["payout"]["state"].as_str().unwrap_or_default();
     match had {
         "verified" => {
+            let chain = run
+                .settle_chain(&row)
+                .unwrap_or_else(|e| json!({"settled": false, "warning": e.text()}));
             out(
                 &json!({"ok": true, "id": id, "paid": true, "sent": false, "already": true,
-                        "payout": row["payout"], "payout_ref": row["payout_ref"]}),
+                        "payout": row["payout"], "payout_ref": row["payout_ref"],
+                        "chain_settle": chain}),
             );
             return Ok(());
         }
@@ -1119,11 +1214,14 @@ pub(super) fn confirm(id: &str, ctx: &Ctx) -> Result<(), Failure> {
     if let Err(r) = claimed {
         return Err(run.refused("confirm", &r));
     }
-    let request = json!({
+    let mut request = json!({
         "handle": run.handle, "submission": p.submission, "worker": p.worker,
         "amount": p.amount, "currency": p.currency, "repo": p.repo, "pr": p.pr, "head": p.head,
         "idempotency_key": key,
     });
+    if row["review_loop"].is_object() {
+        request["review_loop"] = row["review_loop"].clone();
+    }
     let reply = run.call(Verb::Confirm, &request).map_err(|r| {
         if r.reason() == Some(PAYOUT_MISMATCH) {
             if let Err(e) = run.record_payout(Value::Null, None) {
@@ -1272,7 +1370,7 @@ pub(super) fn cancel(id: &str, ctx: &Ctx) -> Result<(), Failure> {
         return Err(format!("task {id} is {state}; there is nothing to cancel").into());
     }
     let status = run
-        .call(Verb::Status, &adapter::handle_request(&run.handle))
+        .call(Verb::Status, &adapter::status_request(&run.handle, &row))
         .map_err(|r| {
             said(
                 "status failed; nothing was sent",
@@ -1303,11 +1401,11 @@ pub(super) fn cancel(id: &str, ctx: &Ctx) -> Result<(), Failure> {
             .filter(|r| r["handle"] == run.handle.as_str())
             .cloned()
             .unwrap_or(Value::Null);
-        run.call(
-            Verb::Cancel,
-            &json!({"handle": run.handle, "idempotency_key": key, "review": review}),
-        )
-        .map_err(|r| {
+        let mut request = json!({"handle": run.handle, "idempotency_key": key, "review": review});
+        if row["review_loop"].is_object() {
+            request["review_loop"] = row["review_loop"].clone();
+        }
+        run.call(Verb::Cancel, &request).map_err(|r| {
             said(
                 "cancel refused by the market",
                 &r,
@@ -1334,9 +1432,49 @@ pub(super) fn cancel(id: &str, ctx: &Ctx) -> Result<(), Failure> {
     Ok(())
 }
 
+/// The reject fee `bps` basis points of `reward` pay, rounded up: a bound must not fall short.
+fn reject_fee(reward: u128, bps: u64) -> u128 {
+    let bps = u128::from(bps);
+    (reward / 10_000)
+        .saturating_mul(bps)
+        .saturating_add((reward % 10_000 * bps).div_ceil(10_000))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_panel_payout_read_carries_the_loop() {
+        let looped = row(json!({"review_loop": {"max_rounds": 6, "on_exhausted": "new_task"}}));
+        let r = payout_request(true, &looped);
+        assert_eq!(r["payout_only"], true, "{r}");
+        assert_eq!(r["review_loop"], looped["review_loop"], "{r}");
+        assert!(
+            payout_request(true, &row(json!({})))
+                .get("review_loop")
+                .is_none(),
+            "a row without a loop sends none"
+        );
+        assert_eq!(
+            payout_request(false, &looped)["review_loop"],
+            looped["review_loop"],
+            "a single reviewer's read is the collect request"
+        );
+    }
+
+    #[test]
+    fn a_reject_fee_rounds_up() {
+        assert_eq!(reject_fee(1_500_000, 2000), 300_000, "exact");
+        assert_eq!(reject_fee(1_000_001, 2000), 200_001, "200000.2 rounds up");
+        assert_eq!(reject_fee(3, 3333), 1, "0.9999 rounds up");
+        assert_eq!(reject_fee(0, 2000), 0, "nothing");
+        assert_eq!(
+            reject_fee(u128::MAX, 10_000),
+            u128::MAX,
+            "no overflow at the whole reward"
+        );
+    }
 
     fn row(extra: Value) -> Value {
         let head = "a".repeat(40);
