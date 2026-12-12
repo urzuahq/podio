@@ -461,16 +461,25 @@ fn spend_fits(
         _ => None,
     };
     let reward = units(p.0).unwrap_or(u128::MAX);
+    let has_block = network.is_some_and(|n| {
+        st.meta
+            .get("strategies")
+            .and_then(|v| v.get(strategy))
+            .and_then(|v| v.get("networks"))
+            .and_then(|v| v.get(n))
+            .is_some_and(Value::is_object)
+    });
+    let key_of = |field: &str| match network {
+        Some(n) if has_block => format!("strategies.{strategy}.networks.{n}.{field}"),
+        _ => format!("strategies.{strategy}.{field}"),
+    };
     let amount_setting = |field: &str| -> Result<Option<u128>, Refusal> {
         let v = super::strategy::per_network(&st.meta, strategy, network, field)
-            .map_err(|e| Refusal::new(OVER_CAP, format!("strategies.{strategy}.{field}: {e}")))?;
+            .map_err(|e| Refusal::new(OVER_CAP, format!("{}: {e}", key_of(field))))?;
         match v.as_str() {
             None => Ok(None),
             Some(s) => units(s).map(Some).ok_or_else(|| {
-                Refusal::new(
-                    OVER_CAP,
-                    format!("strategies.{strategy}.{field} {s:?} isn't an amount"),
-                )
+                Refusal::new(OVER_CAP, format!("{} {s:?} isn't an amount", key_of(field)))
             }),
         }
     };
@@ -479,9 +488,10 @@ fn spend_fits(
             return Err(Refusal::new(
                 OVER_CAP,
                 format!(
-                    "reward {} {} is over strategies.{strategy}.spend.runner_cap of {}",
+                    "reward {} {} is over {} of {}",
                     p.0,
                     p.1,
+                    key_of("spend.runner_cap"),
                     shown(cap)
                 ),
             ));
@@ -549,16 +559,17 @@ fn spend_fits(
         return Err(Refusal::new(
             OVER_BUDGET,
             format!(
-                "{} {} already spent under {strategy}{}, plus this reward of {}{with_review}, is over strategies.{strategy}.spend.budget of {}",
+                "{} {} already spent under {strategy}{}, plus this reward of {}{with_review}, is over {} of {}",
                 shown(spent),
                 p.1,
                 network.map(|n| format!(" on {n}")).unwrap_or_default(),
                 p.0,
+                key_of("spend.budget"),
                 shown(budget)
             ),
         )
         .with(json!({"spent": shown(spent), "reward": p.0, "review_reward": shown(this),
-                     "budget": shown(budget)})));
+                     "budget": shown(budget), "key": key_of("spend.budget")})));
     }
     Ok(())
 }
