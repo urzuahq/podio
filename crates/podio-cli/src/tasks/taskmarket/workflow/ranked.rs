@@ -282,10 +282,20 @@ fn read_rank(
 fn ranking_order(ranking: &Value) -> Result<Vec<String>, String> {
     let items = ranking.as_array().map(Vec::as_slice).unwrap_or_default();
     if items.iter().all(Value::is_string) {
-        return Ok(items
+        let ids: Vec<String> = items
             .iter()
             .filter_map(|x| x.as_str().map(str::to_string))
-            .collect());
+            .collect();
+        if ids.iter().any(String::is_empty) {
+            return Err("its ranking lists an empty entry id".into());
+        }
+        let mut sorted: Vec<&String> = ids.iter().collect();
+        sorted.sort();
+        sorted.dedup();
+        if sorted.len() != ids.len() {
+            return Err("its ranking repeats an entry".into());
+        }
+        return Ok(ids);
     }
     let mut ranked = Vec::with_capacity(items.len());
     for x in items {
@@ -294,7 +304,7 @@ fn ranking_order(ranking: &Value) -> Result<Vec<String>, String> {
             x["rank"].as_u64(),
         ) else {
             return Err(format!(
-                "its ranking entry {x} has no submissionId and whole-number rank"
+                "its ranking entry {x} lacks a submissionId or a whole-number rank"
             ));
         };
         ranked.push((rank, id.to_string()));
@@ -576,6 +586,8 @@ mod tests {
             json!([{"submissionId": "s1", "rank": 1}, {"submissionId": "s1", "rank": 2}]),
             json!([{"submissionId": "s1", "rank": 1}, "s2"]),
             json!([{"submissionId": "s1", "rank": 0}, {"submissionId": "s2", "rank": 1}]),
+            json!(["s1", "s2", "s2"]),
+            json!(["s1", ""]),
             json!([{"submissionId": "s1", "rank": 1}, {"submissionId": "s2", "rank": 3}]),
         ] {
             assert!(ranking_order(&bad).is_err(), "{bad}");
