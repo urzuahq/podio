@@ -1140,7 +1140,7 @@ pub(crate) fn is_hours(v: &Value) -> bool {
         Value::Number(n) => n.as_f64(),
         _ => None,
     };
-    // Task Market stores whole seconds and refuses windows over 720 hours (30 days).
+    // Task Market keeps the window in seconds (under one is zero) and refuses over 720 hours.
     n.is_some_and(|h| h.is_finite() && h * 3600.0 >= 1.0 && h <= 720.0)
 }
 
