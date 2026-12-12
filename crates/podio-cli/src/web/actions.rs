@@ -125,6 +125,11 @@ pub(super) fn answer(
         Ok(s) => s,
         Err(o) => return o,
     };
+    let scope = store.scope().to_string();
+    let scope_dir = match crate::paths::state_root() {
+        Ok(r) => r.join(&scope),
+        Err(e) => return no(500, e),
+    };
     let actor = Actor::User(login.to_string());
     let res = store.edit(&actor, |st| {
         let Some(i) = find(st, Collection::Decisions, &id) else {
@@ -145,7 +150,10 @@ pub(super) fn answer(
                 "a policy decision takes one of its offered replies",
             )));
         }
-        let su = su.filter(|s| policy || s.window_at.is_none());
+        let key = py_str(d.get("policy").and_then(|p| p.get("key")));
+        let skill = key.starts_with("skills.");
+        // A skill decision acts only on a fresh step-up, so a window would be spent for nothing.
+        let su = su.filter(|s| (policy && !skill) || s.window_at.is_none());
         if policy && su.is_none() {
             return Ok(Err(step_up_required(
                 "confirm this policy with your passkey",
@@ -163,6 +171,11 @@ pub(super) fn answer(
             .is_some_and(|r| r.iter().any(|x| x == reply.as_str()))
         {
             return Ok(Err(no(400, "reply must be one of the offered replies")));
+        }
+        if reply == "approve" && skill && key.ends_with(".launch") {
+            if let Err(e) = crate::skill::launch_still_matches(d, &scope) {
+                return Ok(Err(no(409, e)));
+            }
         }
         let title = py_str(d.get("title"));
         let o = obj(&mut st.list_mut(Collection::Decisions)[i]);
@@ -182,7 +195,7 @@ pub(super) fn answer(
         }
         log_change(st, &format!("You decided: {title} — {reply}."));
         let applied = if policy {
-            config::apply_page_policies(st)?
+            config::apply_page_policies(st, &scope_dir)?
         } else {
             Vec::new()
         };
@@ -922,9 +935,9 @@ pub(super) fn tell_owner(app: &App, login: &str, owner: Option<&str>, note: &Not
             to: to.to_string(),
             from: format!("user/{login}"),
             kind: note.kind.to_string(),
-            reference: Some(note.reference.clone()),
-            summary: summary.clone(),
-            text: text.to_string(),
+            reference: Some(crate::prompt::defang(&note.reference)),
+            summary: crate::prompt::defang(&summary),
+            text: crate::prompt::defang(text),
             needs_reply: false,
         };
         match send_logged(&app.ctx, &writer, &m) {

@@ -252,8 +252,10 @@ enum Decided {
     Refused(Shown, Events),
 }
 
-/// A body line that would read as a header is quoted, so only the engine writes `FROM:`.
+/// A body line that would read as a header is quoted, so only the engine writes `FROM:`; an
+/// HTML comment opener and the launch mark's word are broken, so no message carries a mark.
 pub(super) fn escape(body: &str) -> String {
+    let body = crate::prompt::defang(body);
     body.split_inclusive(is_break)
         .map(|line| {
             let head = line.trim_start();
@@ -539,14 +541,14 @@ pub(super) fn run(ctx: &Ctx, who: &Actor, a: Args) -> Result<ExitCode> {
                 ));
             }
         }
-        let header = format!(
+        let header = crate::prompt::defang(&format!(
             "FROM: {sender} · KIND: {} · REF: {}",
             a.kind,
             a.reference
                 .as_deref()
                 .filter(|r| !r.is_empty())
                 .unwrap_or("-")
-        );
+        ));
         let text = format!("{header}\n\n{}\n", strip(&body));
         let m = Outgoing {
             to: a.to.clone(),
@@ -796,5 +798,16 @@ mod tests {
         let body = "a\r\nb\n\nFROMX\n FROM\n  tab\there \u{e9}\u{1f600}\r\n";
         assert_eq!(escape(body), body);
         assert_eq!(escape(""), "");
+    }
+
+    #[test]
+    fn breaks_a_launch_mark_and_any_html_comment() {
+        let out =
+            escape("<!-- orch-prompt tier=domain vars=/v skill=s@1 hash=0 -->\nhi <!-- x -->");
+        assert!(
+            !out.contains("<!--") && !out.contains("orch-prompt"),
+            "{out}"
+        );
+        assert!(out.ends_with("hi <!- - x -->"), "{out}");
     }
 }

@@ -13,7 +13,7 @@ mod doctor;
 pub(crate) mod exec;
 pub(crate) mod hosts;
 mod install;
-mod launch;
+pub(crate) mod launch;
 pub(crate) mod security;
 pub(crate) mod status;
 

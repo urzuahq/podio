@@ -18,6 +18,7 @@ mod relay;
 mod scope;
 mod settings;
 mod shadow;
+mod skill;
 mod tasks;
 pub(crate) mod web;
 
@@ -77,6 +78,11 @@ enum Cmd {
     },
     #[command(flatten)]
     Fallback(fallback::Cmd),
+    /// Kit domain skills (RFC-9): list, show, update a scope's pin, reload a domain onto it.
+    Skill {
+        #[command(subcommand)]
+        command: skill::Cmd,
+    },
 }
 
 fn main() -> ExitCode {
@@ -111,6 +117,7 @@ fn main() -> ExitCode {
         Cmd::Task { command } => tasks::run(command, &cli.ctx),
         Cmd::Shadow { command } => shadow::run(command),
         Cmd::Fallback(c) => fallback::run(c),
+        Cmd::Skill { command } => skill::run(command, &cli.ctx),
     }
 }
 

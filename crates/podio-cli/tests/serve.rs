@@ -4927,3 +4927,67 @@ fn page_stepup_ttl_takes_always_or_a_duration() {
         assert!(!o.status.success(), "{bad} is refused");
     }
 }
+
+#[test]
+fn a_skill_launch_is_approved_only_on_a_fresh_step_up_while_its_files_match_the_card() {
+    let e = Env::new();
+    e.ok("central", &["config", "set", "page.stepup_ttl", "24h"]);
+    let kit = e.dir.join("home/.config/podio/kit/skills/sample");
+    fs::create_dir_all(&kit).unwrap();
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/skills/sample");
+    for f in fs::read_dir(&fixtures).unwrap() {
+        let f = f.unwrap();
+        fs::copy(f.path(), kit.join(f.file_name())).unwrap();
+    }
+    let vars = e.dir.join("home/.config/podio/launch/t/v.json");
+    fs::create_dir_all(vars.parent().unwrap()).unwrap();
+    fs::write(&vars, r#"{"DOMAIN": "rel"}"#).unwrap();
+    let vars_arg = vars.display().to_string();
+    let r = e.ok(
+        "central",
+        &[
+            "launch",
+            "domain",
+            "--vars",
+            &vars_arg,
+            "--project",
+            "/p",
+            "--skill",
+            "sample",
+        ],
+    );
+    let id = r["awaiting_page"]["decision"].as_i64().unwrap();
+    let (s, mut a) = signed_in(&e);
+    let card = s.card_id(&format!("decision:{id}"));
+    let body = json!({"id": id, "reply": "approve", "card": card});
+
+    gate_pr(&e, HEAD, 0);
+    let pr = approve_body(&s);
+    let r = s.post("/approve", s.step_up(&mut a, "/approve", &pr));
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert!(s.get("/whoami").body["stepped_up_until"].is_string());
+    step_up_refused(
+        &s.post("/answer", body.clone()),
+        "a skill decision inside the window",
+    );
+
+    fs::write(&vars, r#"{"DOMAIN": "other"}"#).unwrap();
+    let r = s.post("/answer", s.step_up(&mut a, "/answer", &body));
+    assert_eq!(r.status, 409, "{}", r.text);
+    assert!(
+        r.text.contains("changed since this launch was asked"),
+        "{}",
+        r.text
+    );
+    let st = e.state();
+    let d = st
+        .list(Collection::Decisions)
+        .iter()
+        .find(|d| d["id"] == id)
+        .unwrap();
+    assert!(d.get("answer").is_none(), "{d}");
+
+    fs::write(&vars, r#"{"DOMAIN": "rel"}"#).unwrap();
+    let r = s.post("/answer", s.step_up(&mut a, "/answer", &body));
+    assert_eq!(r.status, 200, "{}", r.text);
+}

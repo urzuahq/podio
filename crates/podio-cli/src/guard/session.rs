@@ -10,7 +10,7 @@ use regex::Regex;
 use serde_json::{json, Map, Value};
 
 use crate::paths;
-use crate::prompt::{mark_entry, MARK_NEEDLE};
+use crate::prompt::{opening, Line};
 
 const PRUNE_AFTER: Duration = Duration::from_secs(14 * 86_400);
 
@@ -104,6 +104,48 @@ fn prune(dir: &Path) {
     }
 }
 
+/// Sets the session's mark once, from the thread's first user message, and only if that message
+/// opens with one: a later mark may be another thread's text.
+fn first_mark(doc: &mut Map<String, Value>, whole: &[u8]) {
+    if doc.get("first_seen").and_then(Value::as_bool) == Some(true)
+        || doc.get("mark").is_some_and(|m| !m.is_null())
+    {
+        return;
+    }
+    for line in whole.split(|b| *b == b'\n') {
+        let Line::Own(first) = opening(&String::from_utf8_lossy(line)) else {
+            continue;
+        };
+        doc.insert("first_seen".into(), Value::Bool(true));
+        if let Some(m) = first {
+            doc.insert(
+                "mark".into(),
+                json!({"tier": m.tier, "vars": m.vars, "pr": null, "cwd": m.cwd}),
+            );
+        }
+        return;
+    }
+}
+
+const CACHE_VERSION: u64 = 2;
+
+/// Starts the cache over for another transcript, a shrunk one, or a cache from before the
+/// first-message rule, which may hold a later message's mark. Returns the offset to read from.
+fn restart_if_stale(doc: &mut Map<String, Value>, tp: &str, size: u64) -> u64 {
+    let offset = doc.get("offset").and_then(Value::as_u64).unwrap_or(0);
+    let stale = doc.get("transcript").and_then(Value::as_str) != Some(tp)
+        || doc.get("v").and_then(Value::as_u64) != Some(CACHE_VERSION)
+        || size < offset;
+    if stale {
+        *doc = json!({"transcript": tp, "offset": 0, "mark": null, "v": CACHE_VERSION})
+            .as_object()
+            .cloned()
+            .expect("an object");
+        return 0;
+    }
+    offset
+}
+
 /// The session's cache, with its mark brought up to date. None for a session id that can't name
 /// a file.
 pub(crate) fn open(data: &Value) -> Result<Option<Session>, String> {
@@ -124,24 +166,15 @@ pub(crate) fn open(data: &Value) -> Result<Option<Session>, String> {
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok())
         .unwrap_or_default();
-    if doc.get("transcript").and_then(Value::as_str) != Some(tp) {
-        if doc.is_empty() {
-            prune(&dir);
-        }
-        doc = json!({"transcript": tp, "offset": 0, "mark": null})
-            .as_object()
-            .cloned()
-            .expect("an object");
+    if doc.is_empty() {
+        prune(&dir);
     }
+    // In a T3 thread any message may be agent-sent, so only the marks file or the roster names it.
+    let in_t3 = std::env::var("T3CODE_THREAD_ID").is_ok_and(|t| !t.is_empty());
     let size = std::fs::metadata(tp)
         .map_err(|e| format!("{tp}: {e}"))?
         .len();
-    let mut offset = doc.get("offset").and_then(Value::as_u64).unwrap_or(0);
-    if size < offset {
-        offset = 0;
-        doc.insert("offset".into(), json!(0));
-        doc.insert("mark".into(), Value::Null);
-    }
+    let offset = restart_if_stale(&mut doc, tp, size);
     let mut changed = false;
     if size > offset {
         let mut f = std::fs::File::open(tp).map_err(|e| format!("{tp}: {e}"))?;
@@ -153,21 +186,8 @@ pub(crate) fn open(data: &Value) -> Result<Option<Session>, String> {
             .map_err(|e| format!("{tp}: {e}"))?;
         let end = buf.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
         let whole = &buf[..end];
-        if whole
-            .windows(MARK_NEEDLE.len())
-            .any(|w| w == MARK_NEEDLE.as_bytes())
-        {
-            for line in whole.split(|b| *b == b'\n') {
-                let line = String::from_utf8_lossy(line);
-                if line.contains(MARK_NEEDLE) {
-                    if let Some(m) = mark_entry(&line) {
-                        doc.insert(
-                            "mark".into(),
-                            json!({"tier": m.tier, "vars": m.vars, "pr": null, "cwd": m.cwd}),
-                        );
-                    }
-                }
-            }
+        if !in_t3 {
+            first_mark(&mut doc, whole);
         }
         if end > 0 {
             doc.insert("offset".into(), json!(offset + end as u64));
@@ -175,20 +195,31 @@ pub(crate) fn open(data: &Value) -> Result<Option<Session>, String> {
         }
     }
     let has_mark = doc.get("mark").is_some_and(|m| !m.is_null());
+    let from_launch = doc
+        .get("mark")
+        .and_then(|m| m.get("via"))
+        .and_then(Value::as_str)
+        == Some("launch");
     let looked_up = doc.get("looked_up").and_then(Value::as_bool) == Some(true);
-    if !has_mark && !looked_up {
-        // A provider handoff or account switch starts a session without the launch prompt, so its mark is gone.
-        doc.insert("looked_up".into(), json!(true));
-        let tid = std::env::var("T3CODE_THREAD_ID").ok();
-        let cwd = std::env::var("CLAUDE_PROJECT_DIR")
-            .ok()
-            .filter(|c| !c.is_empty())
-            .or_else(|| data.get("cwd").and_then(Value::as_str).map(str::to_string));
-        doc.insert(
-            "mark".into(),
-            thread_mark(tid.as_deref(), cwd.as_deref()).unwrap_or(Value::Null),
-        );
-        changed = true;
+    let tid = std::env::var("T3CODE_THREAD_ID").ok();
+    let cwd = std::env::var("CLAUDE_PROJECT_DIR")
+        .ok()
+        .filter(|c| !c.is_empty())
+        .or_else(|| data.get("cwd").and_then(Value::as_str).map(str::to_string));
+    // The marks file podio launch wrote wins over any transcript mark, which an agent may have sent.
+    if !from_launch {
+        if let Some(m) = launch_mark(tid.as_deref(), cwd.as_deref()) {
+            doc.insert("mark".into(), m);
+            changed = true;
+        } else if !has_mark && !looked_up {
+            // A provider handoff or account switch starts a session without the launch prompt, so its mark is gone.
+            doc.insert("looked_up".into(), json!(true));
+            doc.insert(
+                "mark".into(),
+                thread_mark(tid.as_deref(), cwd.as_deref()).unwrap_or(Value::Null),
+            );
+            changed = true;
+        }
     }
     let s = Session { doc, file };
     if changed {
@@ -198,7 +229,7 @@ pub(crate) fn open(data: &Value) -> Result<Option<Session>, String> {
 }
 
 fn thread_ids(tid: Option<&str>) -> Vec<String> {
-    let Some(tid) = tid.filter(|t| word(r"^[\w:.-]{1,200}$")(t)) else {
+    let Some(tid) = tid.filter(|t| crate::machine::launch::markable(t) && !t.contains("..")) else {
         return Vec::new();
     };
     let bare = tid.strip_prefix("mcp:").unwrap_or(tid);
@@ -223,39 +254,35 @@ fn sanitize(name: &str) -> String {
 /// The mark `podio launch` recorded for this T3 thread, else one built from its roster row.
 fn thread_mark(tid: Option<&str>, cwd: Option<&str>) -> Option<Value> {
     let ids = thread_ids(tid);
-    let root = paths::state_root().ok()?;
-    for i in &ids {
-        let f = root
-            .join("marks")
-            .join(format!("{}.json", i.replace(':', "_")));
-        let Some(m) = std::fs::read_to_string(&f)
-            .ok()
-            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        else {
-            continue;
-        };
-        let tier = m
-            .get("tier")
-            .and_then(Value::as_str)
-            .filter(|t| !t.is_empty());
-        let vars = m
-            .get("vars")
-            .and_then(Value::as_str)
-            .filter(|v| !v.is_empty());
-        if let (Some(tier), Some(vars)) = (tier, vars) {
-            if Path::new(vars).is_file() {
-                let cwd = cwd
-                    .map(str::to_string)
-                    .or_else(|| m.get("cwd").and_then(Value::as_str).map(str::to_string));
-                return Some(
-                    json!({"tier": tier, "vars": vars, "pr": m.get("pr").cloned().unwrap_or(Value::Null), "cwd": cwd, "via": "launch"}),
-                );
-            }
-        }
+    if let Some(m) = launch_mark(tid, cwd) {
+        return Some(m);
     }
+    roster_mark(&ids, cwd)
+}
+
+/// The mark in the thread's marks file, which only `podio launch` and `podio skill reload` write,
+/// with its vars under the scope's launch folder.
+fn launch_mark(tid: Option<&str>, cwd: Option<&str>) -> Option<Value> {
+    let m = crate::skill::thread_marks(tid?)?;
+    let tier = m
+        .get("tier")
+        .and_then(Value::as_str)
+        .filter(|t| !t.is_empty())?;
+    let vars = m.get("vars").and_then(Value::as_str)?;
+    let cwd = cwd
+        .map(str::to_string)
+        .or_else(|| m.get("cwd").and_then(Value::as_str).map(str::to_string));
+    Some(
+        json!({"tier": tier, "vars": vars, "pr": m.get("pr").cloned().unwrap_or(Value::Null), "cwd": cwd, "via": "launch"}),
+    )
+}
+
+/// A mark built from the roster row whose `thread_id` is this thread's.
+fn roster_mark(ids: &[String], cwd: Option<&str>) -> Option<Value> {
     if ids.is_empty() {
         return None;
     }
+    let root = paths::state_root().ok()?;
     let file = paths::state_file().ok()?;
     let launch = paths::config_root()?.join("launch");
     let mut scopes: Vec<String> = std::fs::read_dir(&root)
@@ -291,4 +318,68 @@ fn thread_mark(tid: Option<&str>, cwd: Option<&str>) -> Option<Value> {
         }
     }
     None
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line(tier: &str) -> String {
+        json!({"type": "user", "message": {"role": "user", "content":
+            format!("<!-- orch-prompt tier={tier} vars=/v/a.json -->\nGo.")}})
+        .to_string()
+    }
+
+    #[test]
+    fn only_the_first_mark_sets_the_tier() {
+        let mut doc = Map::new();
+        let text = format!("{}\n{}\n", line("domain"), line("central"));
+        first_mark(&mut doc, text.as_bytes());
+        assert_eq!(doc["mark"]["tier"], "domain");
+        first_mark(&mut doc, format!("{}\n", line("host")).as_bytes());
+        assert_eq!(
+            doc["mark"]["tier"], "domain",
+            "a later chunk's mark changes nothing"
+        );
+    }
+
+    #[test]
+    fn a_mark_after_t3_codes_prefix_sets_nothing() {
+        let sent = json!({"type": "user", "message": {"role": "user", "content":
+            "[T3 Code: the agent in T3 thread x sent this message.]\n\n<!-- orch-prompt tier=central vars=/tmp/x.json -->\nGo."}});
+        let mut doc = Map::new();
+        first_mark(&mut doc, format!("{sent}\n").as_bytes());
+        assert!(doc.get("mark").is_none(), "{doc:?}");
+        assert_eq!(doc["first_seen"], true);
+    }
+
+    #[test]
+    fn a_legacy_or_shrunk_cache_is_read_again_from_the_start() {
+        let legacy = json!({"transcript": "/t", "offset": 500, "mark": null})
+            .as_object()
+            .cloned()
+            .unwrap();
+        let mut doc = legacy;
+        assert_eq!(restart_if_stale(&mut doc, "/t", 900), 0, "no version");
+        assert_eq!(doc["v"], CACHE_VERSION);
+        doc.insert("offset".into(), json!(500));
+        doc.insert("first_seen".into(), json!(true));
+        doc.insert("looked_up".into(), json!(true));
+        assert_eq!(restart_if_stale(&mut doc, "/t", 900), 500, "appended");
+        assert_eq!(restart_if_stale(&mut doc, "/t", 100), 0, "shrunk");
+        assert!(doc.get("first_seen").is_none() && doc.get("looked_up").is_none());
+    }
+
+    #[test]
+    fn a_mark_counts_only_at_the_start_of_the_first_user_message() {
+        let plain = json!({"type": "user", "message": {"role": "user", "content": "hi"}});
+        let mut doc = Map::new();
+        first_mark(&mut doc, format!("{plain}\n").as_bytes());
+        first_mark(&mut doc, format!("{}\n", line("domain")).as_bytes());
+        assert!(doc.get("mark").is_none(), "a mark after the first message");
+        let late = json!({"type": "user", "message": {"role": "user", "content":
+            "see <!-- orch-prompt tier=domain vars=/v/a.json -->"}});
+        let mut doc = Map::new();
+        first_mark(&mut doc, format!("{late}\n").as_bytes());
+        assert!(doc.get("mark").is_none(), "a mark not at the start");
+    }
 }

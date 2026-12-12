@@ -185,6 +185,11 @@ pub(super) fn run(verb: Verb, ctx: &Ctx) -> Res {
             if settled(d) {
                 return die(format!("decision {id} is already settled"));
             }
+            if is_set(d.get("policy")) {
+                return die(format!(
+                    "decision {id} is one only the page answers; its text can't change: close it and open a new one"
+                ));
+            }
             let mut d = d.clone();
             overlay(&mut d, f, domain_of(actor).is_some())?;
             preapproval(&scope, &d, &probe)?;
@@ -242,7 +247,17 @@ pub(super) fn run(verb: Verb, ctx: &Ctx) -> Res {
         }
         Verb::Rm { id } => {
             let i = find(st, Collection::Decisions, "id", &id, "decision")?;
-            guard_owner(actor, &st.list(Collection::Decisions)[i], "decision")?;
+            let d = &st.list(Collection::Decisions)[i];
+            guard_owner(actor, d, "decision")?;
+            let key = py_str(d.get("policy").and_then(|p| p.get("key")));
+            if key.starts_with("skills.")
+                && key.ends_with(".launch")
+                && is_set(d.get("launched_at"))
+            {
+                return die(format!(
+                    "decision {id} launched a skill domain, whose every re-render checks it: it stays"
+                ));
+            }
             st.list_mut(Collection::Decisions).remove(i);
             Ok(json!({"removed": id}))
         }

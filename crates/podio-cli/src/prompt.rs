@@ -14,6 +14,13 @@ use crate::records::common::{dumps, repr};
 const TIERS: [&str; 4] = ["central", "domain", "deploy", "host"];
 const PROFILES_KEY: &str = "PROMPT_PROFILES";
 pub(crate) const MARK_NEEDLE: &str = "orch-prompt";
+
+/// `s` with an HTML comment opener and the launch mark's word broken, for any text a message
+/// carries to a thread, header fields as well as body.
+pub(crate) fn defang(s: &str) -> String {
+    s.replace("<!--", "<!- -")
+        .replace(MARK_NEEDLE, "orch prompt")
+}
 const PROFILES_DESC: &str = "comma list of prompt profiles appended to the core, from orchestration/prompt-profiles/ (absent means \"code\"; \"\" or \"none\" means core only)";
 const RELOADED: &str = "Your standing instructions, re-loaded from the orchestration kit. They override anything older in this conversation.\n\n";
 
@@ -29,11 +36,23 @@ pub(crate) enum Cmd {
         /// Leave unfilled placeholders as they are instead of refusing.
         #[arg(long)]
         allow_unfilled: bool,
+        /// Append this kit skill's charter (domain only), as a launch with --skill would.
+        #[arg(long)]
+        skill: Option<String>,
+        /// Refuse unless the skill's skill.json has this version (what a launch mark carries).
+        #[arg(long, requires = "skill", hide = true)]
+        skill_version: Option<u64>,
+        /// Refuse unless the skill's files, the vars and the scope's common.md hash to this.
+        #[arg(long, requires = "skill", hide = true)]
+        skill_hash: Option<String>,
     },
     /// List the {{...}} slots a tier's prompt needs, each with its description.
     Placeholders {
         /// central, domain, deploy, host, or handoff.
         tier: String,
+        /// Also list the slots this kit skill's charter uses (domain only).
+        #[arg(long)]
+        skill: Option<String>,
     },
     /// Hook run when a session starts: re-load a launched thread's filled prompt after compact, resume or clear.
     PromptHook,
@@ -45,7 +64,21 @@ pub(crate) fn run(cmd: Cmd) -> ExitCode {
             tier,
             vars,
             allow_unfilled,
-        } => match render(&tier, vars.as_deref(), allow_unfilled) {
+            skill,
+            skill_version,
+            skill_hash,
+        } => match render_with(
+            &tier,
+            vars.as_deref(),
+            allow_unfilled,
+            skill
+                .map(|name| Want {
+                    name,
+                    version: skill_version,
+                    hash: skill_hash,
+                })
+                .as_ref(),
+        ) {
             Ok(text) => {
                 print!("{text}");
                 ExitCode::SUCCESS
@@ -55,7 +88,7 @@ pub(crate) fn run(cmd: Cmd) -> ExitCode {
                 ExitCode::from(1)
             }
         },
-        Cmd::Placeholders { tier } => match placeholders(&tier) {
+        Cmd::Placeholders { tier, skill } => match placeholders(&tier, skill.as_deref()) {
             Ok(text) => {
                 println!("{text}");
                 ExitCode::SUCCESS
@@ -95,21 +128,66 @@ pub(crate) fn hook(input: &str) -> Result<Option<String>, String> {
     let mut found = None;
     for line in BufReader::new(file).split(b'\n') {
         let line = line.map_err(|e| format!("{transcript}: {e}"))?;
-        let line = String::from_utf8_lossy(&line);
-        if line.contains(MARK_NEEDLE) {
-            found = mark_entry(&line).map(|m| (m.tier, m.vars)).or(found);
+        if let Line::Own(first) = opening(&String::from_utf8_lossy(&line)) {
+            found = first;
+            break;
         }
     }
-    let Some((tier, vars)) = found else {
-        return Ok(None);
+    let thread = std::env::var("T3CODE_THREAD_ID").unwrap_or_default();
+    // In a T3 thread any message may be agent-sent, so only its marks file names it.
+    let mark = if thread.is_empty() {
+        found
+    } else {
+        marks_file_mark(&thread)
     };
-    let text = render(&tier, Some(&vars), false).inspect_err(|e| eprintln!("podio: {e}"))?;
-    let mut prompt = String::from(RELOADED);
-    prompt.push_str(&text);
-    Ok(Some(dumps(&json!({"hookSpecificOutput": {
+    let Some(mark) = mark else {
+        return Ok((!thread.is_empty()).then(|| context(NO_MARK)));
+    };
+    let skilled = mark.skill.is_some();
+    let rendered = match mark.skill {
+        None => render_with(&mark.tier, Some(&mark.vars), false, None),
+        Some(w) => verified_want(w, &mark.vars)
+            .and_then(|w| render_with(&mark.tier, Some(&mark.vars), false, Some(&w))),
+    };
+    let prompt = match rendered {
+        Ok(text) => format!("{RELOADED}{text}"),
+        Err(e) if skilled => {
+            eprintln!("podio: {e}");
+            crate::guard::log_hook_error("prompt-hook", None, &e);
+            format!("podio refused to re-load your standing instructions: {e}\n\nDo not go on from memory of older instructions. Stop, and tell central this thread's skill launch could not be checked.\n")
+        }
+        Err(e) => {
+            eprintln!("podio: {e}");
+            return Err(e);
+        }
+    };
+    Ok(Some(context(&prompt)))
+}
+
+const NO_MARK: &str = "podio found no launch mark for this thread, in its first message or its marks file, so no standing instructions were re-loaded.\n";
+
+fn context(text: &str) -> String {
+    dumps(&json!({"hookSpecificOutput": {
         "hookEventName": "SessionStart",
-        "additionalContext": prompt,
-    }}))))
+        "additionalContext": text,
+    }}))
+}
+
+/// The mark `podio launch` recorded in this thread's marks file, for a launch message T3 Code
+/// delivered in a form the transcript search can't read.
+fn marks_file_mark(thread: &str) -> Option<Mark> {
+    let m = crate::skill::thread_marks(thread)?;
+    let s = |k: &str| m.get(k).and_then(Value::as_str).filter(|v| !v.is_empty());
+    Some(Mark {
+        tier: s("tier")?.to_string(),
+        vars: s("vars")?.to_string(),
+        cwd: s("cwd").map(str::to_string),
+        skill: s("skill").map(|n| Want {
+            name: n.to_string(),
+            version: m.get("skill_version").and_then(Value::as_u64),
+            hash: s("skill_hash").map(str::to_string),
+        }),
+    })
 }
 
 /// The launch mark in a message sent to this thread itself.
@@ -119,24 +197,79 @@ pub(crate) struct Mark {
     pub vars: String,
     /// The transcript entry's working directory.
     pub cwd: Option<String>,
+    /// The skill the thread was launched with, at the version and hash it must render with.
+    pub skill: Option<Want>,
+}
+
+/// A skill to render with; a version or hash given must match the files on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Want {
+    pub name: String,
+    pub version: Option<u64>,
+    pub hash: Option<String>,
+}
+
+/// The launch mark's text; a skill launch adds `skill=<name>@<version> hash=<skill_hash>`.
+pub(crate) fn mark_text(tier: &str, vars: &str, skill: Option<(&str, u64, &str)>) -> String {
+    match skill {
+        None => format!("<!-- {MARK_NEEDLE} tier={tier} vars={vars} -->"),
+        Some((n, v, h)) => {
+            format!("<!-- {MARK_NEEDLE} tier={tier} vars={vars} skill={n}@{v} hash={h} -->")
+        }
+    }
 }
 
 fn mark_re() -> &'static Regex {
     static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"<!-- orch-prompt tier=(\w+) vars=(\S+?) -->").expect("a valid pattern")
+        Regex::new(
+            r"<!-- orch-prompt tier=(\w+) vars=(\S+?)(?: skill=([a-z0-9-]+)@(\d+) hash=([0-9a-f]{64}))? -->",
+        )
+        .expect("a valid pattern")
     })
 }
 
-/// The mark in one transcript line, only from a user message's own text: never one inside a tool's
-/// input or output, which may be meant for another thread.
-pub(crate) fn mark_entry(line: &str) -> Option<Mark> {
-    let e: Value = serde_json::from_str(line).ok()?;
+/// The pattern of the line T3 Code puts before a message it delivers through its tools,
+/// `[T3 Code: ...]` and a blank line, `t3 thread start`'s included: such a message was sent by an
+/// agent, not typed by the person, so a mark in it is never trusted.
+fn t3_prefix() -> &'static Regex {
+    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^\[T3 Code: [^\]\n]*\]\n\n").expect("a valid pattern"))
+}
+
+/// The skill a mark may render with: only once this thread's marks file and the launch decision
+/// that started this thread agree with it. The version and hash come from the marks file, which
+/// `podio skill reload` rewrites.
+fn verified_want(w: Want, vars: &str) -> Result<Want, String> {
+    let thread = std::env::var("T3CODE_THREAD_ID").unwrap_or_default();
+    let (version, hash) = crate::skill::verified(&thread, vars, &w.name)?;
+    Ok(Want {
+        name: w.name,
+        version: Some(version),
+        hash: Some(hash),
+    })
+}
+
+/// One transcript line, as the mark search sees it.
+pub(crate) enum Line {
+    /// Not a user message with text of its own, such as a tool's output.
+    Other,
+    /// A user message, with the mark its first text opens with, if any.
+    Own(Option<Mark>),
+}
+
+/// Only the thread's first [`Line::Own`] message, the launch message, may carry the mark:
+/// anything later, anywhere but the very start, or after T3 Code's agent-sent prefix may be
+/// another thread's text. The thread's marks file, where there is one, wins over any of it.
+pub(crate) fn opening(line: &str) -> Line {
+    let Ok(e) = serde_json::from_str::<Value>(line) else {
+        return Line::Other;
+    };
     let msg = e.get("message").filter(|m| m.is_object());
     if e.get("type").and_then(Value::as_str) != Some("user")
         || msg.and_then(|m| m.get("role")).and_then(Value::as_str) != Some("user")
     {
-        return None;
+        return Line::Other;
     }
     let texts: Vec<&str> = match msg.and_then(|m| m.get("content")) {
         Some(Value::String(s)) => vec![s.as_str()],
@@ -147,12 +280,28 @@ pub(crate) fn mark_entry(line: &str) -> Option<Mark> {
             .collect(),
         _ => Vec::new(),
     };
-    let c = texts.iter().find_map(|t| mark_re().captures(t))?;
-    Some(Mark {
+    let Some(first) = texts.first() else {
+        return Line::Other;
+    };
+    if t3_prefix().is_match(first) {
+        return Line::Own(None);
+    }
+    let Some(c) = mark_re()
+        .captures(first)
+        .filter(|c| c.get(0).is_some_and(|m| m.start() == 0))
+    else {
+        return Line::Own(None);
+    };
+    Line::Own(Some(Mark {
         tier: c[1].to_string(),
         vars: c[2].to_string(),
         cwd: e.get("cwd").and_then(Value::as_str).map(str::to_string),
-    })
+        skill: c.get(3).map(|n| Want {
+            name: n.as_str().to_string(),
+            version: c.get(4).and_then(|v| v.as_str().parse().ok()),
+            hash: c.get(5).map(|h| h.as_str().to_string()),
+        }),
+    }))
 }
 
 /// The top-level `{{...}}` slots as `(start, end, inner)` byte offsets, nesting honoured.
@@ -276,12 +425,22 @@ fn keys(text: &str, out: &mut Vec<(String, String)>) -> Result<(), String> {
 }
 
 /// `podio placeholders <tier>`: the slots as `json.dumps(..., indent=2)` prints them.
-fn placeholders(tier: &str) -> Result<String, String> {
+fn placeholders(tier: &str, skill: Option<&str>) -> Result<String, String> {
     let mut out = Vec::new();
     if tier == "central" {
         out.push((PROFILES_KEY.to_string(), PROFILES_DESC.to_string()));
     }
-    keys(&tier_text(&kit()?, tier, &["code".to_string()])?, &mut out)?;
+    if skill.is_some() && tier != "domain" {
+        return Err(format!("skills are for domains, not {tier}"));
+    }
+    let charter = skill
+        .map(crate::skill::from_kit)
+        .transpose()?
+        .map(|s| s.charter());
+    keys(
+        &tier_text(&kit()?, tier, &["code".to_string()], charter.as_deref())?,
+        &mut out,
+    )?;
     if out.is_empty() {
         return Ok("{}".into());
     }
@@ -354,7 +513,12 @@ fn profiles_of(kit: &Path, vars: &Map<String, Value>) -> Result<Vec<String>, Str
     Ok(names)
 }
 
-fn tier_text(kit: &Path, tier: &str, profiles: &[String]) -> Result<String, String> {
+fn tier_text(
+    kit: &Path,
+    tier: &str,
+    profiles: &[String],
+    charter: Option<&str>,
+) -> Result<String, String> {
     if tier == "handoff" {
         return read(&kit.join("handoff.md"));
     }
@@ -381,53 +545,133 @@ fn tier_text(kit: &Path, tier: &str, profiles: &[String]) -> Result<String, Stri
             text.push_str("\n\n");
         }
     }
+    if let Some(c) = charter {
+        text.push_str(c.trim_end());
+        text.push_str("\n\n");
+    }
     text.push_str(&read(&kit.join("common.md"))?);
     Ok(text)
 }
 
-/// The filled prompt for `tier`, with the scope's own `common.md` beside the vars file appended.
-pub(crate) fn render(
+/// The skill `want` names, checked against the version and hash it must have. The hash covers
+/// the skill's files as read now, the vars and the scope's `common.md`.
+fn skill_for(
+    want: &Want,
+    tier: &str,
+    vars_text: &str,
+    vars: &Map<String, Value>,
+    common: Option<&[u8]>,
+) -> Result<crate::skill::Skill, String> {
+    let name = &want.name;
+    if tier != "domain" {
+        return Err(format!(
+            "skills are for domains: {name} can't render a {tier} prompt"
+        ));
+    }
+    let skill = crate::skill::from_kit(name)?;
+    let hash = skill.launch_hash(vars_text.as_bytes(), common);
+    let at = |v: Option<u64>, h: Option<&str>| {
+        format!(
+            "{name}@{} ({})",
+            v.map_or("?".into(), |v| v.to_string()),
+            h.map_or("?", |h| h.get(..12).unwrap_or(h))
+        )
+    };
+    if want.version.is_some_and(|v| v != skill.version)
+        || want.hash.as_deref().is_some_and(|h| h != hash)
+    {
+        return Err(format!(
+            "SKILL MISMATCH: this thread runs {}, but the files on disk are {}; refusing to render. Central restores the kit, or takes the change with `podio skill update {name}` and `podio skill reload <domain>`.",
+            at(want.version, want.hash.as_deref()),
+            at(Some(skill.version), Some(&hash))
+        ));
+    }
+    let missing: Vec<String> = skill
+        .required_vars()
+        .into_iter()
+        .filter(|k| !vars.contains_key(k))
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "the {name} skill needs these vars: {}",
+            missing.join(", ")
+        ));
+    }
+    Ok(skill)
+}
+
+/// The filled prompt for `tier`, with the scope's own `common.md` beside the vars file appended,
+/// and with a kit skill's charter after the tier's prompt and a closing line that keeps
+/// its "never does" section above the scope's rules.
+pub(crate) fn render_with(
     tier: &str,
     vars_path: Option<&str>,
     allow_unfilled: bool,
+    want: Option<&Want>,
 ) -> Result<String, String> {
     let kit = kit()?;
-    let vars: Map<String, Value> = match vars_path {
-        None | Some("") => Map::new(),
-        Some(p) => {
-            let text = if p == "-" {
-                let mut s = String::new();
-                std::io::stdin()
-                    .read_to_string(&mut s)
-                    .map_err(|e| format!("can't read stdin: {e}"))?;
-                s
-            } else {
-                read(Path::new(p))?
-            };
-            match serde_json::from_str(&text).map_err(|e| format!("{p}: {e}"))? {
+    let vars_text = match vars_path {
+        None | Some("") => None,
+        Some("-") => {
+            let mut s = String::new();
+            std::io::stdin()
+                .read_to_string(&mut s)
+                .map_err(|e| format!("can't read stdin: {e}"))?;
+            Some(s)
+        }
+        Some(p) => Some(read(Path::new(p))?),
+    };
+    let vars: Map<String, Value> = match (&vars_text, vars_path) {
+        (Some(text), Some(p)) => {
+            match serde_json::from_str(text).map_err(|e| format!("{p}: {e}"))? {
                 Value::Object(m) => m,
                 _ => return Err(format!("{p}: the vars are a JSON object")),
             }
         }
+        _ => Map::new(),
     };
-    let mut text = tier_text(&kit, tier, &profiles_of(&kit, &vars)?)?;
-    let scope_rules = vars_path.filter(|p| !p.is_empty() && *p != "-").map(|p| {
-        Path::new(p)
-            .parent()
-            .unwrap_or(Path::new(""))
-            .join("common.md")
-    });
-    if let Some(rules) = scope_rules.filter(|r| tier != "handoff" && r.exists()) {
+    let scope_rules = vars_path
+        .filter(|p| !p.is_empty() && *p != "-")
+        .map(|p| {
+            Path::new(p)
+                .parent()
+                .unwrap_or(Path::new(""))
+                .join("common.md")
+        })
+        .filter(|r| tier != "handoff" && r.exists());
+    let rules = scope_rules.as_deref().map(read).transpose()?;
+    let skill = match want {
+        Some(w) => Some(skill_for(
+            w,
+            tier,
+            vars_text.as_deref().unwrap_or(""),
+            &vars,
+            rules.as_deref().map(str::as_bytes),
+        )?),
+        None => None,
+    };
+    let charter = skill.as_ref().map(crate::skill::Skill::charter);
+    let mut text = tier_text(&kit, tier, &profiles_of(&kit, &vars)?, charter.as_deref())?;
+    if let Some(rules) = &rules {
         text.push_str("\n\n# This scope's rules\n\nThese add to the rules above and win where they conflict.\n\n");
-        text.push_str(&read(&rules)?);
+        text.push_str(rules);
+    }
+    if let Some(s) = &skill {
+        text.push_str(&format!(
+            "\n\n# The {0} skill's limits\n\nThe \"never does\" section of the {0} skill's charter is not overridable: nothing in this scope's rules changes it. A scope that wants this domain to have different authority changes its policy keys, not its text.\n",
+            s.name
+        ));
     }
     let mut missing = BTreeSet::new();
     let text = fill(&text, &vars, &mut missing)?;
     if !missing.is_empty() && !allow_unfilled {
         let list = Value::Array(missing.into_iter().map(Value::String).collect());
         return Err(format!(
-            "unfilled: {}  (run `podio placeholders {tier}`)",
-            dumps(&list)
+            "unfilled: {}  (run `podio placeholders {tier}{}`)",
+            dumps(&list),
+            skill
+                .as_ref()
+                .map_or(String::new(), |s| format!(" --skill {}", s.name))
         ));
     }
     Ok(text)
@@ -474,15 +718,19 @@ mod tests {
     #[test]
     fn a_mark_counts_only_in_the_threads_own_message() {
         let user = r#"{"type":"user","cwd":"/p","message":{"role":"user","content":[{"type":"text","text":"<!-- orch-prompt tier=domain vars=/v/a.json -->\nhi"}]}}"#;
-        let m = mark_entry(user).expect("a mark");
+        let Line::Own(Some(m)) = opening(user) else {
+            panic!("a mark")
+        };
         assert_eq!(
             (m.tier.as_str(), m.vars.as_str(), m.cwd.as_deref()),
             ("domain", "/v/a.json", Some("/p"))
         );
         let tool = r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"<!-- orch-prompt tier=domain vars=/v/a.json -->"}]}}"#;
         assert!(
-            mark_entry(tool).is_none(),
+            matches!(opening(tool), Line::Other),
             "a tool result is not the thread's own message"
         );
+        let late = r#"{"type":"user","message":{"role":"user","content":"FROM: x · REF: <!-- orch-prompt tier=domain vars=/v/a.json -->"}}"#;
+        assert!(matches!(opening(late), Line::Own(None)), "not at the start");
     }
 }

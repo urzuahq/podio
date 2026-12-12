@@ -104,6 +104,8 @@ Every number the engine uses is a key with a default. A key is read from **repo 
 | `pull.overdue_after` | `duration` | `2h` | `scope` | when an hourly pull that hasn't arrived is a problem on the page |
 | `build.github_reserve_percent` | `integer` | `5` | `scope` | a build skips GitHub reads below this percent of the rate limit left |
 | `build.github_parallel` | `integer` | `8` | `scope` | how many PRs a build reads from GitHub at once |
+| `skills.<name>.pin` | `pin` | `unset` | `scope` | the version and files hash of the kit skill this scope runs; moved only by podio skill update |
+| `skills.release.nudge_after` | `text` | `24h` | `scope` | how long a PR the release skill covers sits idle before it nudges the author |
 
 ## Types
 
@@ -118,8 +120,9 @@ Every number the engine uses is a key with a default. A key is read from **repo 
 - `amount`: a decimal string such as `5` or `2.50`.
 - `rating`: a number from 0 to 5, such as `3` or `4.5`.
 - `address`: an EVM address, `0x` and 40 hex digits.
+- `pin`: `{version, hash}`, a skill's whole-number version and the 64-hex files hash ([skills.md](skills.md#pins)). No command line form: `config set` and `config key=value` refuse it.
 
-`domains.<name>.prs` stands for one key per domain, `strategies.<name>.*` for one set per strategy ([task.md](task.md#strategies)) and `strategies.<name>.trust.classes.<class>.*` for one set per risk class under it ([trust floors](task.md#trust-floors)), and `gates.<name>.*` for one set per gate a repo declares under `gates:` ([repo-config.md](repo-config.md#gates)). A gate's `timeout` takes only `s`, `m` or `h` (`90s`, `30m`, `2h`), as the running engine reads it.
+`domains.<name>.prs` stands for one key per domain, `strategies.<name>.*` for one set per strategy ([task.md](task.md#strategies)) and `strategies.<name>.trust.classes.<class>.*` for one set per risk class under it ([trust floors](task.md#trust-floors)), `gates.<name>.*` for one set per gate a repo declares under `gates:` ([repo-config.md](repo-config.md#gates)), and `skills.<name>.pin` for one pin per kit skill ([skills.md](skills.md)). A gate's `timeout` takes only `s`, `m` or `h` (`90s`, `30m`, `2h`), as the running engine reads it.
 
 ## Writes
 
@@ -142,6 +145,7 @@ The scope settings the running engine kept at the top of the store's meta (`titl
 - `podio config set <key> <value>` sets a key in the scope's store, validated by its type. It is central's, and refuses a key whose `where` is `repo` (set those in `.podio/config.yml`).
 - `--repo OWNER/REPO` on `get` and `--defaults` adds that repo's config as the first layer.
 - `podio config key=value ...` sets each key as `set` does, in order, in one write, and prints the scope's settings and policy; `podio config` alone prints them. A field that fails stops the whole write.
+- `skills.<name>.pin` is not set with `config`: `podio skill update <name> --accept` moves it, at once for a change confined to `summary`, otherwise through a decision only the page answers, the same path a loosened policy takes (it needs `answerers`; with none the pin stays and the command says so). The first launch with a skill records it when the scope has none. See [skills.md](skills.md).
 - `release` is gone: it is an unknown key, release work belongs to a release-skill domain, and a store that still holds a top-level `release` is read as before and ignores it. Central removes the stored key with `podio config unset release`, which logs the change.
 - `deploy` is policy: a stricter value applies at once, a looser one becomes a decision the person confirms on the page (it needs `answerers`). Only the page answers it (one of its offered replies, from an answerer with a passkey session and a fresh passkey step-up, `spec/page.md`), and the page applies the chosen value in the same write. `podio policy` and `podio build` apply any confirmed decision not yet applied; `podio policy` reports the policy, and `podio policy --confirm` asks the person to confirm loosened values set before the page could confirm them.
 - `merge` and `guard` are gone: merging reads the repo's CI gate verdict on the exact PR head (RFC-5 section 3), and who must approve which paths is the gate's config. `merge_owners`, `accept_repos` and `apply_repos` are gone too.

@@ -35,6 +35,12 @@ pub(crate) struct Args {
     /// Also add the thread to the scope's roster (needs the scope's state on this machine).
     #[arg(long, value_name = "NAME")]
     roster: Option<String>,
+    /// Run a kit skill's charter (domain only). The person approves the launch on the page first.
+    #[arg(long, value_name = "NAME")]
+    skill: Option<String>,
+    /// The decision in which the person approved this skill launch on the page.
+    #[arg(long, value_name = "DECISION", requires = "skill")]
+    approved: Option<String>,
 }
 
 fn self_exe() -> Result<String> {
@@ -56,8 +62,27 @@ fn render(
     tier: &str,
     vars: &str,
     stdin: Option<&str>,
+    skill: Option<&Skilled>,
 ) -> std::result::Result<String, Exit> {
-    let mut call = Call::new(&[self_exe()?.as_str(), "prompt", tier, "--vars", vars]);
+    let mut argv = vec![
+        self_exe()?,
+        "prompt".into(),
+        tier.into(),
+        "--vars".into(),
+        vars.into(),
+    ];
+    if let Some(s) = skill {
+        argv.extend([
+            "--skill".into(),
+            s.ask.skill.name.clone(),
+            "--skill-version".into(),
+            s.ask.skill.version.to_string(),
+            "--skill-hash".into(),
+            s.ask.skill_hash.clone(),
+        ]);
+    }
+    let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let mut call = Call::new(&argv);
     if let Some(s) = stdin {
         call = call.stdin(s);
     }
@@ -145,7 +170,7 @@ fn thread_id(started: &Map<String, Value>) -> Option<String> {
         })
 }
 
-fn markable(id: &str) -> bool {
+pub(crate) fn markable(id: &str) -> bool {
     let n = id.chars().count();
     (1..=200).contains(&n)
         && id
@@ -164,10 +189,135 @@ fn local_env() -> Option<String> {
     Some(text.trim().to_string()).filter(|s| !s.is_empty())
 }
 
+/// A skill launch the person approved: what it runs and the decision that approved it.
+struct Skilled {
+    ask: crate::skill::LaunchAsk,
+    decision: String,
+}
+
+impl Skilled {
+    /// Uses the approval up, once the prompt rendered and just before the thread starts.
+    fn take(&self, ctx: &Ctx) -> std::result::Result<(), Exit> {
+        crate::skill::snapshot(ctx, &self.ask.skill)?;
+        crate::records::write(ctx, |st, _| {
+            crate::skill::take_launch(st, &self.decision, &self.ask, true)
+        })
+        .map_err(store_err)
+    }
+}
+
+fn store_err(e: podio_state::Error) -> Exit {
+    match e {
+        podio_state::Error::Invalid { message, .. } if !message.is_empty() => Exit::from(message),
+        e => Exit::from(e.to_string()),
+    }
+}
+
+/// A skill launch waits for the person: without `--approved` it opens the decision and stops;
+/// with it, the decision must have approved exactly this launch on the page, and is used up.
+fn skill_gate(ctx: &Ctx, a: &Args, name: &str) -> std::result::Result<Option<Skilled>, Exit> {
+    if a.tier != "domain" {
+        return Err(format!("skills are for domains, not {}", a.tier).into());
+    }
+    if a.vars == "-" {
+        return Err(
+            "a skill launch reads its vars from a file, so a re-render can check them: --vars FILE"
+                .into(),
+        );
+    }
+    match crate::records::actor(ctx).map_err(store_err)? {
+        podio_state::Actor::Central => {}
+        other => {
+            return Err(format!("{other} may not launch a skill domain: it is central's").into())
+        }
+    }
+    ctx.scope()?;
+    if !ctx.store_path()?.exists() {
+        return Err(
+            "a skill launch needs the scope's store on this machine: run it on central's".into(),
+        );
+    }
+    let skill = crate::skill::from_kit(name)?;
+    let meta = crate::settings::scope_meta(ctx)?;
+    if let Some((v, h)) = crate::skill::pin_of(&meta, name) {
+        if h != skill.files_hash() {
+            return Err(format!(
+                "the kit's {name} skill is v{} but this scope pins v{v}, and the files differ: podio skill update {name}",
+                skill.version
+            )
+            .into());
+        }
+    }
+    let p = &a.project;
+    let relative =
+        (p.contains('/') || p == "." || p == "..") && !p.starts_with('/') && !p.starts_with("~/");
+    if relative {
+        return Err(format!("a skill launch's --project is an absolute path or a project name, so the one the person approves is the one that starts: not {p}").into());
+    }
+    let vars_path = absolute(&a.vars);
+    if vars_path
+        .display()
+        .to_string()
+        .chars()
+        .any(char::is_whitespace)
+    {
+        return Err("a skill launch's vars path can't hold whitespace: the launch mark carries it as one word".into());
+    }
+    let (vars_text, common_text) = crate::skill::launch_texts(&vars_path, ctx.scope()?)?;
+    let ask = crate::skill::LaunchAsk {
+        start: json!({
+            "title": a.title, "provider": a.provider, "model": a.model,
+            "options": a.options, "worktree": a.worktree,
+        }),
+        skill_hash: skill.launch_hash(
+            vars_text.as_bytes(),
+            common_text.as_deref().map(str::as_bytes),
+        ),
+        skill,
+        vars: vars_path.display().to_string(),
+        kit: crate::skill::kit_dir(name)?.display().to_string(),
+        vars_text,
+        common_text,
+        project: a.project.clone(),
+        roster: a.roster.clone(),
+    };
+    let Some(id) = &a.approved else {
+        if a.dry_run {
+            out(&json!({"skill": name, "needs_approval": true}));
+            return Ok(None);
+        }
+        let id = crate::records::write(ctx, |st, _| crate::skill::ask_launch(st, &ask))
+            .map_err(store_err)?;
+        out(&json!({
+            "awaiting_page": {"decision": id},
+            "skill": name,
+            "next": format!("The person approves this launch on the status page; then run the same command with --approved {}. Run `podio build` and give them the link.", crate::records::common::py_str(Some(&id))),
+        }));
+        return Ok(None);
+    };
+    let scope_dir = crate::skill::scope_dir(ctx)?;
+    crate::records::write(ctx, |st, _| {
+        crate::records::config::apply_page_policies(st, &scope_dir)?;
+        crate::skill::take_launch(st, id, &ask, false)
+    })
+    .map_err(store_err)?;
+    Ok(Some(Skilled {
+        ask,
+        decision: id.clone(),
+    }))
+}
+
 pub(super) fn run(sys: &dyn Sys, ctx: &Ctx, a: &Args) -> std::result::Result<(), Exit> {
     if a.tier == "handoff" {
         return Err("handoff is a message, not a thread: podio prompt handoff --vars FILE | podio send <thread> --kind request -".into());
     }
+    let skilled = match &a.skill {
+        None => None,
+        Some(name) => match skill_gate(ctx, a, name)? {
+            Some(s) => Some(s),
+            None => return Ok(()),
+        },
+    };
     let from_file = a.vars != "-";
     let stdin = if from_file {
         None
@@ -178,19 +328,34 @@ pub(super) fn run(sys: &dyn Sys, ctx: &Ctx, a: &Args) -> std::result::Result<(),
             .map_err(|e| format!("stdin: {e}"))?;
         Some(s)
     };
-    let mut text = render(sys, &a.tier, &a.vars, stdin.as_deref())?;
-    let vars_path = absolute(&a.vars);
+    let vars_path = skilled
+        .as_ref()
+        .map_or_else(|| absolute(&a.vars), |s| PathBuf::from(&s.ask.vars));
+    let vars_arg = if skilled.is_some() {
+        vars_path.display().to_string()
+    } else {
+        a.vars.clone()
+    };
+    let mut text = render(sys, &a.tier, &vars_arg, stdin.as_deref(), skilled.as_ref())?;
+    let marked_skill = skilled.as_ref().map(|s| {
+        (
+            s.ask.skill.name.as_str(),
+            s.ask.skill.version,
+            s.ask.skill_hash.as_str(),
+        )
+    });
     if from_file {
-        text = format!(
-            "<!-- orch-prompt tier={} vars={} -->\n{text}",
-            a.tier,
-            vars_path.display()
-        );
+        let mark =
+            crate::prompt::mark_text(&a.tier, &vars_path.display().to_string(), marked_skill);
+        text = format!("{mark}\n{text}");
     }
     let argv = start_argv(a, &t3_bin()?)?;
     if a.dry_run {
         out(&json!({"argv": argv, "prompt_chars": text.chars().count()}));
         return Ok(());
+    }
+    if let Some(s) = &skilled {
+        s.take(ctx)?;
     }
     let r = ran(sys, &Call::new(&argv).stdin(text))?;
     if !r.ok() {
@@ -210,16 +375,44 @@ pub(super) fn run(sys: &dyn Sys, ctx: &Ctx, a: &Args) -> std::result::Result<(),
     };
     let id = thread_id(&started);
     if let Some(id) = id.as_deref().filter(|i| from_file && markable(i)) {
-        let mark = json!({
+        let mut mark = json!({
             "tier": a.tier,
             "vars": vars_path.display().to_string(),
             "cwd": absolute(&expand(&a.project).display().to_string()).display().to_string(),
             "thread": id,
             "at": crate::records::clock::iso_local(crate::records::clock::now_secs()),
         });
+        if let (Some((n, v, h)), Some(s)) = (marked_skill, &skilled) {
+            mark["skill"] = json!(n);
+            mark["skill_version"] = json!(v);
+            mark["skill_hash"] = json!(h);
+            mark["scope"] = json!(ctx.scope()?);
+            mark["decision"] = json!(s.decision);
+        }
         let dir = marks_dir()?;
         std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         super::status::atomic_write(&dir.join(format!("{}.json", id.replace(':', "_"))), &mark)?;
+    }
+    if let Some(s) = &skilled {
+        let bound = match id.as_deref().filter(|i| markable(i)) {
+            Some(i) => {
+                crate::records::write(ctx, |st, _| crate::skill::record_thread(st, &s.decision, i))
+                    .map_err(|e| store_err(e).message.unwrap_or_default())
+            }
+            None => Err("t3 returned no thread id to bind the approval to".to_string()),
+        };
+        if let Err(e) = bound {
+            started.insert(
+                "skill_unbound".into(),
+                json!(match id.as_deref().filter(|i| markable(i)) {
+                    Some(i) => format!(
+                        "{e}; the hook refuses to re-render this thread's skill until podio skill bind {} {i}",
+                        s.decision
+                    ),
+                    None => format!("{e}; the hook will refuse to re-render this thread's skill"),
+                }),
+            );
+        }
     }
     if let Some(name) = &a.roster {
         let mut roster = vec![
@@ -251,7 +444,35 @@ pub(super) fn run(sys: &dyn Sys, ctx: &Ctx, a: &Args) -> std::result::Result<(),
             Err(Fail::Timeout) => json!("not added: timed out"),
             Err(Fail::Spawn(e)) => json!(format!("not added: {e}")),
         };
+        if let (Some(s), true, Some(tid)) = (&skilled, added == json!(name), &id) {
+            let recorded = crate::records::write(ctx, |st, _| {
+                crate::skill::set_row(
+                    st,
+                    name,
+                    tid,
+                    (&s.ask.skill.name, s.ask.skill.version, &s.ask.skill_hash),
+                )
+            });
+            if let Err(e) = recorded {
+                started.insert(
+                    "skill_row".into(),
+                    json!(format!(
+                        "not recorded: {}",
+                        store_err(e).message.unwrap_or_default()
+                    )),
+                );
+            }
+        }
         started.insert("roster".into(), added);
+    }
+    if let Some(s) = &skilled {
+        started.insert(
+            "skill".into(),
+            json!({"name": s.ask.skill.name, "version": s.ask.skill.version, "skill_hash": s.ask.skill_hash}),
+        );
+        if a.roster.is_none() {
+            started.insert("skill_next".into(), json!("Point the roster row at this thread (podio thread set <name> thread_id=<thread>), then podio skill reload <name> records the skill on it."));
+        }
     }
     started.insert(
         "next".into(),
