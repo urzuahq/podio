@@ -85,7 +85,8 @@ Every number the engine uses is a key with a default. A key is read from **repo 
 | `strategies.<name>.evaluator` | `address` | `unset` | `scope` | deprecated: read as networks.<network>.evaluator for the strategy's network |
 | `strategies.<name>.project` | `integer` | `unset` | `scope` | deprecated: read as networks.<network>.project for the strategy's network |
 | `strategies.<name>.review_reward` | `amount` | `unset` | `scope` | deprecated: read as networks.<network>.review_reward for the strategy's network |
-| `strategies.<name>.review_loop.max_rounds` | `integer` | `0` | `scope` | the most review rounds a project run's review loop takes, each fix a revision of the same work task; 0 runs one review with no loop |
+| `strategies.<name>.review_loop.max_rounds` | `integer` | `0` | `scope` | the most review rounds a project run's review loop takes, each fix a revision of the work task; 0 runs one review with no loop; at most 3 unless review_loop.on_exhausted is new_task |
+| `strategies.<name>.review_loop.on_exhausted` | `enum` | `refund` | `scope` | what a review loop does when a work task's 2 revisions run out without an accept: refund it, or chain a fresh work task for the next rounds |
 | `strategies.<name>.review_loop.reject_fee_bps` | `integer` | `2000` | `scope` | the share of the reward, in basis points, a delivery the loop rejects pays its worker |
 | `strategies.<name>.spend.budget` | `amount` | `unset` | `scope` | the most podio confirms in payouts under this strategy, all tasks together; unset refuses none; deprecated for a taskmarket strategy, read as its network's block |
 | `strategies.<name>.payout` | `enum` | `confirm` | `scope` | confirm: the market pays only when podio task confirm does; auto: the market pays on its own and confirm verifies |

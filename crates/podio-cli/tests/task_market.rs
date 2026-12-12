@@ -231,6 +231,18 @@ fn main() {
             loops_reserve_their_worst_case_before_any_payout,
         ),
         (
+            "a_chained_loop_accepts_on_its_second_work_task",
+            a_chained_loop_accepts_on_its_second_work_task,
+        ),
+        (
+            "a_chained_loop_exhausted_refunds_every_task",
+            a_chained_loop_exhausted_refunds_every_task,
+        ),
+        (
+            "a_chained_loop_reserves_every_work_task",
+            a_chained_loop_reserves_every_work_task,
+        ),
+        (
             "a_panel_class_posts_a_verifier_panel",
             a_panel_class_posts_a_verifier_panel,
         ),
@@ -823,8 +835,19 @@ mod mock {
                         return Err("review_loop_revision_mode: a revision loop needs a claim work task and reviewAccept auto".into());
                     }
                     let rounds = l["maxRounds"].as_u64().unwrap_or(0);
-                    if !(1..=3).contains(&rounds) {
-                        return Err("review_loop_revision_rounds: maxRounds 1 to 3".into());
+                    if !(1..=10).contains(&rounds) {
+                        return Err("invalid_bound: maxRounds is an integer from 1 to 10".into());
+                    }
+                    if rounds > 3 && l["onExhausted"] != "newTask" {
+                        return Err("review_loop_revision_rounds: maxRounds past 3 needs onExhausted newTask".into());
+                    }
+                    if let Some(w) = l.get("newTaskWorker") {
+                        if w != "same" && w != "open" {
+                            return Err(
+                                "invalid_review_loop_option: newTaskWorker is one of same, open"
+                                    .into(),
+                            );
+                        }
                     }
                     let window = l["reviewWindowHours"].as_u64().unwrap_or(0);
                     if !(24..=720).contains(&window)
@@ -956,9 +979,19 @@ mod mock {
                 }
                 ["workflow", "status", id] => match read(dir, "runs", id) {
                     Some(r) => {
-                        let mut steps = vec![
-                            json!({"key": "work", "stepId": "work", "kind": "task", "status": "open", "taskId": r["work"]}),
-                        ];
+                        let works = r["works"]
+                            .as_array()
+                            .cloned()
+                            .unwrap_or_else(|| vec![r["work"].clone()]);
+                        let mut steps: Vec<Value> = works
+                            .iter()
+                            .enumerate()
+                            .map(|(i, t)| {
+                                json!({"key": format!("work[round={}]", i * 3 + 1), "stepId": "work",
+                                       "kind": "task", "status": "open", "taskId": t,
+                                       "parentTaskId": if i == 0 { Value::Null } else { works[i - 1].clone() }})
+                            })
+                            .collect();
                         if let Some(rounds) = r["rounds"].as_array() {
                             for x in rounds {
                                 steps.push(json!({
@@ -1051,7 +1084,7 @@ mod mock {
                 }
                 r["proposals"][i]["status"] = json!("confirmed");
                 let w = r["proposals"][i]["accept"]["winners"][0].clone();
-                let work = r["work"].as_str().unwrap().to_string();
+                let work = r["proposals"][i]["taskId"].as_str().unwrap().to_string();
                 write(dir, "runs", r["runId"].as_str().unwrap(), &r);
                 let mut t = load(dir, &work).unwrap();
                 if r["proposals"][i]["kind"] == "refund" {
@@ -5393,6 +5426,10 @@ fn a_loop_opts_in_and_a_dry_run_sends_nothing() {
         "{d}"
     );
     assert!(steps["review"]["startWhen"].is_null(), "{d}");
+    assert!(
+        steps.get("newTaskWorker").is_none(),
+        "a refunding loop names no new task: {d}"
+    );
     assert_eq!(
         (
             &d["worst_case"],
@@ -5667,6 +5704,338 @@ fn a_loop_past_the_markets_window_is_refused() {
     );
     let d = line(&dispatch_wf(&e, "L-W", &json!({})));
     assert_eq!(d["ok"], true, "300 hours and one 336-hour round fit: {d}");
+}
+
+/// The `wf` project strategy with a review loop of `rounds` that chains a fresh work task when
+/// one runs out of revisions.
+fn use_chain(e: &Env, rounds: &str) {
+    use_loop(e, "0");
+    e.ok(
+        "central",
+        &[
+            "config",
+            "set",
+            "strategies.wf.review_loop.on_exhausted",
+            "new_task",
+        ],
+    );
+    e.ok(
+        "central",
+        &[
+            "config",
+            "set",
+            "strategies.wf.review_loop.max_rounds",
+            rounds,
+        ],
+    );
+}
+
+/// The runner chains a fresh work task once the current one's revisions ran out. With
+/// `refunded`, the market already refunded the old one; else its refund proposal waits.
+fn chain(e: &Env, run: &str, refunded: bool) -> String {
+    let mut r = run_of(e, run);
+    let old = r["work"].as_str().unwrap().to_string();
+    if refunded {
+        let mut t = mock::load(&e.market(), &old).unwrap();
+        for s in t["submissions"].as_array_mut().unwrap() {
+            s["rejectedAt"] = json!("2026-12-11T05:00:00.000Z");
+        }
+        t["status"] = json!("cancelled");
+        mock::save(&e.market(), &t);
+    } else {
+        r["recommendation"] = json!([]);
+        mock::workflow::write(&e.market(), "runs", run, &r);
+        let sub = json!({"id": format!("rv-exhausted-{old}")});
+        mock::workflow::propose(&e.market(), run, &sub);
+        r = run_of(e, run);
+    }
+    let mut t = mock::load(&e.market(), &old).unwrap();
+    let new = format!(
+        "0x{:x}",
+        Sha256::digest(format!("next of {old}").as_bytes())
+    );
+    t["id"] = json!(new);
+    t["status"] = json!("open");
+    t["submissions"] = json!([]);
+    t.as_object_mut().unwrap().remove("revisionFeedback");
+    mock::save(&e.market(), &t);
+    let works = r["works"]
+        .as_array()
+        .cloned()
+        .unwrap_or_else(|| vec![json!(old)]);
+    r["works"] = json!([works, vec![json!(new)]].concat());
+    r["work"] = json!(new);
+    mock::workflow::write(&e.market(), "runs", run, &r);
+    new
+}
+
+/// A delivery on a chained work task, its id and time after every earlier task's, with `reply`
+/// as its `revision_response` items when given.
+fn chained_delivery(e: &Env, task: &str, k: u64, reply: Option<&Value>) -> String {
+    worker_submits(&e.market(), task, "example/app", 7, WORKER);
+    let mut t = mock::load(&e.market(), task).unwrap();
+    let id = format!("00000000-0000-4000-8000-1000000000{k:02}");
+    let last = t["submissions"].as_array_mut().unwrap().last_mut().unwrap();
+    last["id"] = json!(id);
+    last["submittedAt"] = json!(format!("2026-12-10T1{k}:00:00.000Z"));
+    last["artifacts"][0]["submissionId"] = json!(id);
+    if let Some(items) = reply {
+        last["artifacts"].as_array_mut().unwrap().push(
+            json!({"id": format!("reply-{k}"), "kind": "revision_response",
+                         "details": {"items": items}}),
+        );
+    }
+    mock::save(&e.market(), &t);
+    id
+}
+
+fn a_chained_loop_accepts_on_its_second_work_task() {
+    let e = Env::new("chain-accept");
+    use_chain(&e, "6");
+    merge_enabled(&e);
+    reviewer_record(&e.market(), REVIEWER, 12, Some(4.25));
+    let d = line(&dispatch_wf(&e, "C-1", &json!({})));
+    assert_eq!(d["ok"], true, "{d}");
+    let steps = &last_document(&e)["steps"];
+    assert_eq!(
+        (
+            &steps["maxRounds"],
+            &steps["onExhausted"],
+            &steps["newTaskWorker"]
+        ),
+        (&json!(6), &json!("newTask"), &json!("same")),
+        "{steps}"
+    );
+    let row = e.ok("central", &["task", "show", "C-1"]);
+    assert_eq!(
+        row["review_loop"],
+        json!({"max_rounds": 6, "reject_fee_bps": 2000, "window_hours": 108,
+               "worst_case": "10.2", "on_exhausted": "new_task", "rewards": 6}),
+        "six rounds of a 1.5 reward and a 0.2 review, as the market counts them: {row}"
+    );
+
+    let run = d["handle"].as_str().unwrap().to_string();
+    let first = run_of(&e, &run)["work"].as_str().unwrap().to_string();
+    let f = json!([{"id": "f1", "level": "must", "text": "still broken"}]);
+    for n in 1..=3 {
+        worker_submits(&e.market(), &first, "example/app", 7, WORKER);
+        loop_round(&e, &run, n, &revise(&f), false);
+    }
+    let second = chain(&e, &run, true);
+    let items = json!([{"id": "f1", "status": "fixed"}]);
+    let sub = chained_delivery(&e, &second, 1, Some(&items));
+    let c = e.ok("central", &["task", "collect", "C-1"]);
+    assert!(c["review"].is_null(), "no proposal yet: {c}");
+    assert!(
+        market_calls(&e, &["payout", "confirm"]).is_empty(),
+        "collect sends nothing"
+    );
+
+    loop_round(
+        &e,
+        &run,
+        4,
+        &json!({"payout": [{"submissionId": sub, "share": 10000}], "ranking": [],
+                "verdict": "accept", "resolved": ["f1"]}),
+        true,
+    );
+    let c = e.ok("central", &["task", "collect", "C-1"]);
+    let m = &e.ok("central", &["task", "show", "C-1"])["market"];
+    assert_eq!(
+        m["work_tasks"],
+        json!([first, second]),
+        "every work task in order: {m}"
+    );
+    assert_eq!(
+        (&m["work_task"], &m["proposal"]["task"]),
+        (&json!(second), &json!(second)),
+        "the accept is on the last task: {m}"
+    );
+    assert_eq!(
+        (&c["review"]["verdict"], &c["review"]["submission"]),
+        (&json!("approve"), &json!(sub)),
+        "{c}"
+    );
+    let rounds = c["review_rounds"].as_array().unwrap();
+    assert_eq!(rounds.len(), 4, "{c}");
+    assert_eq!(
+        rounds
+            .iter()
+            .map(|r| r["work_task"].clone())
+            .collect::<Vec<_>>(),
+        vec![json!(first), json!(first), json!(first), json!(second)],
+        "{c}"
+    );
+    assert!(rounds.iter().all(|r| r["trust"] == "untrusted_data"), "{c}");
+    assert_eq!(
+        rounds[2]["worker_reply"]["submission"], sub,
+        "round 3's findings are answered on the chained task: {c}"
+    );
+    let candidates = c["candidates"].as_array().unwrap();
+    assert!(
+        candidates.iter().all(|x| x["submission"] == sub),
+        "candidates come from the last task: {c}"
+    );
+
+    let o = settle(&e, &review_settlement(&e, "C-1", REVIEWER, &sub));
+    assert_eq!(o.status.code(), Some(0), "{}", line(&o));
+    let p = e.ok("central", &["task", "confirm", "C-1"]);
+    assert_eq!(p["payout"]["state"], "verified", "{p}");
+    let confirms = market_calls(&e, &["payout", "confirm"]);
+    assert_eq!(confirms.len(), 1, "one confirm");
+    let proposal = &run_of(&e, &run)["proposals"][0];
+    assert_eq!(
+        (&proposal["taskId"], &proposal["status"]),
+        (&json!(second), &json!("confirmed")),
+        "{proposal}"
+    );
+    assert!(
+        confirms[0]
+            .to_string()
+            .contains(proposal["proposalId"].as_str().unwrap()),
+        "{confirms:?}"
+    );
+    assert_eq!(
+        mock::load(&e.market(), &second).unwrap()["status"],
+        "completed",
+        "the chained task is paid"
+    );
+    assert!(
+        market_calls(&e, &["task", "accept"]).is_empty(),
+        "no review accepted"
+    );
+}
+
+fn a_chained_loop_exhausted_refunds_every_task() {
+    let e = Env::new("chain-refund");
+    use_chain(&e, "4");
+    reviewer_record(&e.market(), REVIEWER, 12, Some(4.25));
+    let d = line(&dispatch_wf(&e, "C-R", &json!({})));
+    let run = d["handle"].as_str().unwrap().to_string();
+    let first = run_of(&e, &run)["work"].as_str().unwrap().to_string();
+    let f = json!([{"id": "f1", "level": "must", "text": "still broken"}]);
+    for n in 1..=3 {
+        worker_submits(&e.market(), &first, "example/app", 7, WORKER);
+        loop_round(&e, &run, n, &revise(&f), false);
+    }
+    let second = chain(&e, &run, false);
+    chained_delivery(&e, &second, 1, None);
+    loop_round(&e, &run, 4, &revise(&f), true);
+
+    let c = e.ok("central", &["task", "collect", "C-R"]);
+    assert_eq!(c["review"]["verdict"], "reject", "{c}");
+    assert_eq!(
+        (&c["payout"]["kind"], &c["payout"]["task"]),
+        (&json!("refund"), &json!(second)),
+        "the final refund is on the last task: {c}"
+    );
+
+    let good = run_of(&e, &run);
+    let mut r = good.clone();
+    r["proposals"][0]["refund"]["rejects"][0]["worker"] = json!(OTHER);
+    mock::workflow::write(&e.market(), "runs", &run, &r);
+    let x = e.refusal(&["task", "cancel", "C-R"]);
+    assert_eq!(x["ok"], false, "{x}");
+    assert!(
+        market_calls(&e, &["payout", "confirm"]).is_empty()
+            && market_calls(&e, &["workflow", "cancel"]).is_empty(),
+        "an earlier task's mismatched refund stops the cancel before any write"
+    );
+    mock::workflow::write(&e.market(), "runs", &run, &good);
+
+    let x = e.ok("central", &["task", "cancel", "C-R"]);
+    assert_eq!(x["state"], "cancelled", "{x}");
+    assert_eq!(
+        market_calls(&e, &["payout", "confirm"]).len(),
+        2,
+        "both refunds confirmed"
+    );
+    for t in [&first, &second] {
+        assert_eq!(
+            mock::load(&e.market(), t).unwrap()["status"],
+            "cancelled",
+            "{t} refunded"
+        );
+    }
+}
+
+fn a_chained_loop_reserves_every_work_task() {
+    let e = Env::new("chain-budget");
+    reviewer_record(&e.market(), REVIEWER, 12, Some(4.25));
+    use_loop(&e, "3");
+    let refused = e.run(
+        "central",
+        &[
+            "config",
+            "set",
+            "strategies.wf.review_loop.max_rounds",
+            "11",
+        ],
+    );
+    assert_ne!(refused.status.code(), Some(0), "11 is past the market's 10");
+    e.ok(
+        "central",
+        &["config", "set", "strategies.wf.review_loop.max_rounds", "4"],
+    );
+    let x = line(&dispatch_wf(&e, "C-B", &json!({})));
+    assert_eq!(x["ok"], false, "{x}");
+    assert!(
+        x["error"]
+            .as_str()
+            .unwrap()
+            .contains("on_exhausted to new_task"),
+        "{x}"
+    );
+    assert!(e.calls().is_empty(), "{:?}", e.calls());
+
+    for (k, v) in [("on_exhausted", "new_task"), ("max_rounds", "7")] {
+        e.ok(
+            "central",
+            &[
+                "config",
+                "set",
+                &format!("strategies.wf.review_loop.{k}"),
+                v,
+            ],
+        );
+    }
+    e.ok(
+        "central",
+        &["config", "set", "strategies.wf.spend.budget", "11.8"],
+    );
+    let x = line(&dispatch_wf(&e, "C-B", &json!({})));
+    assert_eq!(
+        (&x["ok"], &x["reason"]),
+        (&json!(false), &json!("over_budget")),
+        "seven rounds of a 1.5 reward and a 0.2 review are 11.9: {x}"
+    );
+    assert!(e.calls().is_empty(), "{:?}", e.calls());
+    e.ok(
+        "central",
+        &["config", "set", "strategies.wf.spend.budget", "11.9"],
+    );
+    e.ok(
+        "central",
+        &["config", "set", "strategies.wf.spend.runner_cap", "11.8"],
+    );
+    let x = line(&dispatch_wf(&e, "C-B", &json!({})));
+    assert_eq!(x["ok"], false, "{x}");
+    assert!(x["error"].as_str().unwrap().contains("7 rewards'"), "{x}");
+    assert!(e.calls().is_empty(), "{:?}", e.calls());
+    e.ok(
+        "central",
+        &["config", "set", "strategies.wf.spend.runner_cap", "11.9"],
+    );
+    let d = line(&dispatch_wf(&e, "C-B", &json!({})));
+    assert_eq!(d["ok"], true, "11.9 fits both: {d}");
+    let row = e.ok("central", &["task", "show", "C-B"]);
+    assert_eq!(row["review_loop"]["worst_case"], "11.9", "{row}");
+    let x = line(&dispatch_wf(&e, "C-B2", &json!({})));
+    assert_eq!(
+        (&x["ok"], &x["reason"]),
+        (&json!(false), &json!("over_budget")),
+        "the first chain reserves its worst case: {x}"
+    );
 }
 
 fn settle_draft(e: &Env, id: &str, c: &Value) -> Output {
