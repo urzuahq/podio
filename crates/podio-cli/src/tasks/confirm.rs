@@ -518,9 +518,18 @@ fn spend_fits(
             .max(1);
         one.saturating_mul(u128::from(rounds))
     };
+    // A loop that chains work tasks may escrow the reward once per task it can open.
+    let chain_of = |row: &Value, reward: u128| -> u128 {
+        let tasks = row["review_loop"]["work_tasks"]
+            .as_u64()
+            .unwrap_or(1)
+            .max(1);
+        reward.saturating_mul(u128::from(tasks - 1))
+    };
     let cost = |row: &Value| {
-        units(text(&row["reward"], "amount"))
-            .unwrap_or(u128::MAX)
+        let reward = units(text(&row["reward"], "amount")).unwrap_or(u128::MAX);
+        reward
+            .saturating_add(chain_of(row, reward))
             .saturating_add(review_of(row))
     };
     let mut spent: u128 = 0;
@@ -545,17 +554,26 @@ fn spend_fits(
             cost(row)
         });
     }
-    let this = match planned {
-        Some(row) => review_of(row),
-        None => st.get(Collection::Tasks, id).map_or(0, review_of),
-    };
-    let after = spent.saturating_add(reward).saturating_add(this);
+    let stored = st.get(Collection::Tasks, id);
+    let this_row = planned.or(stored);
+    let this = this_row.map_or(0, review_of);
+    let chain = this_row.map_or(0, |row| chain_of(row, reward));
+    let after = spent
+        .saturating_add(reward)
+        .saturating_add(chain)
+        .saturating_add(this);
     if after > budget {
-        let with_review = if this > 0 {
+        let mut with_review = if this > 0 {
             format!(" and its review reward of {}", shown(this))
         } else {
             String::new()
         };
+        if chain > 0 {
+            with_review.push_str(&format!(
+                " and {} for the further work tasks its loop may chain",
+                shown(chain)
+            ));
+        }
         return Err(Refusal::new(
             OVER_BUDGET,
             format!(

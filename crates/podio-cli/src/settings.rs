@@ -759,10 +759,17 @@ pub(crate) static KEYS: &[Key] = &[
     ),
     key(
         "strategies.<name>.review_loop.max_rounds",
-        Kind::Integer { min: 0, max: 3 },
+        Kind::Integer { min: 0, max: 10 },
         "0",
         Where::Scope,
-        "the most review rounds a project run's review loop takes, each fix a revision of the same work task; 0 runs one review with no loop",
+        "the most review rounds a project run's review loop takes, each fix a revision of the work task; 0 runs one review with no loop; at most 3 unless review_loop.on_exhausted is new_task",
+    ),
+    key(
+        "strategies.<name>.review_loop.on_exhausted",
+        Kind::Enum(&["refund", "new_task"]),
+        "\"refund\"",
+        Where::Scope,
+        "what a review loop does when a work task's 2 revisions run out without an accept: refund it, or chain a fresh work task for the next rounds",
     ),
     key(
         "strategies.<name>.review_loop.reject_fee_bps",

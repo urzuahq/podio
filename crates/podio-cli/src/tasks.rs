@@ -428,14 +428,14 @@ fn dispatch(
     }
     let rounds = match provider {
         strategy::Provider::TaskMarket(tm) if tm.project.is_some() && tm.max_rounds > 0 => {
-            Some(tm.max_rounds)
+            Some((tm.max_rounds, tm.work_tasks()))
         }
         _ => None,
     };
-    if let (Some(n), true) = (rounds, ctx.store_path()?.exists()) {
+    if let (Some((n, work_tasks)), true) = (rounds, ctx.store_path()?.exists()) {
         let st = ctx.open_read_only()?.read().map_err(|e| e.to_string())?;
         let priced = json!({
-            "project": 1, "review_loop": {"max_rounds": n},
+            "project": 1, "review_loop": {"max_rounds": n, "work_tasks": work_tasks},
             "reward": task.reward.as_ref().map(|r| json!({"amount": r.amount, "currency": r.currency})),
             "review_reward": match provider {
                 strategy::Provider::TaskMarket(tm) => json!(tm.review_reward),

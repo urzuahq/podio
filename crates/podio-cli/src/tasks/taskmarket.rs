@@ -734,6 +734,7 @@ mod tests {
             review_reward: None,
             max_rounds: 0,
             reject_fee_bps: 2000,
+            new_task: false,
         }
     }
 

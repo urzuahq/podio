@@ -37,6 +37,22 @@ pub(crate) struct TaskMarket {
     pub max_rounds: u64,
     /// The share of the reward, in basis points, a rejected delivery pays its worker in a loop.
     pub reject_fee_bps: u64,
+    /// The loop chains a fresh work task once one runs out of revisions, instead of refunding.
+    pub new_task: bool,
+}
+
+/// The rounds one work task takes on Task Market: its terms allow 2 revisions.
+pub(crate) const ROUNDS_PER_TASK: u64 = 3;
+
+impl TaskMarket {
+    /// The most work tasks a loop may escrow a reward for: one, or one per 3 rounds when chained.
+    pub(crate) fn work_tasks(&self) -> u64 {
+        if self.new_task {
+            self.max_rounds.div_ceil(ROUNDS_PER_TASK).max(1)
+        } else {
+            1
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -250,6 +266,7 @@ pub(crate) fn resolve(
                     reject_fee_bps: value(meta, name, "review_loop.reject_fee_bps")?
                         .as_u64()
                         .unwrap_or(2000),
+                    new_task: value(meta, name, "review_loop.on_exhausted")? == "new_task",
                     network,
                 })
             };
@@ -301,6 +318,7 @@ mod tests {
                 review_reward: None,
                 max_rounds: 0,
                 reject_fee_bps: 2000,
+                new_task: false,
             }))
         );
         assert_eq!(s.timeout, Duration::from_secs(300));
@@ -336,6 +354,7 @@ mod tests {
                 review_reward: Some("0.2".into()),
                 max_rounds: 0,
                 reject_fee_bps: 2000,
+                new_task: false,
             }))
         );
         assert_eq!(
@@ -395,6 +414,7 @@ mod tests {
                 review_reward: Some("1".into()),
                 max_rounds: 0,
                 reject_fee_bps: 2000,
+                new_task: false,
             }
         );
         assert_eq!(

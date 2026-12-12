@@ -729,10 +729,12 @@
           "type": ["object", "null"],
           "required": ["max_rounds", "reject_fee_bps", "window_hours", "worst_case"],
           "properties": {
-            "max_rounds": {"type": "integer", "minimum": 1, "maximum": 3},
+            "max_rounds": {"type": "integer", "minimum": 1, "maximum": 10},
             "reject_fee_bps": {"type": "integer", "minimum": 0, "maximum": 5000},
             "window_hours": {"type": "integer", "minimum": 24, "maximum": 720},
-            "worst_case": {"type": "string", "minLength": 1}
+            "worst_case": {"type": "string", "minLength": 1},
+            "on_exhausted": {"enum": ["new_task"]},
+            "work_tasks": {"type": "integer", "minimum": 1, "maximum": 4}
           },
           "additionalProperties": false
         },
