@@ -829,8 +829,13 @@ fn settlement_draft(id: &str, row: &Value) -> (Value, Value) {
     let Some(c) = chosen else {
         return (Value::Null, Value::Null);
     };
-    let repo = c["repo"].as_str().unwrap_or_default();
-    let head = c["head"].as_str().unwrap_or_default();
+    let (Some(repo), Some(head), true) = (
+        c["repo"].as_str().filter(|s| !s.is_empty()),
+        c["head"].as_str().filter(|s| !s.is_empty()),
+        c["pr"].is_string(),
+    ) else {
+        return (Value::Null, Value::Null);
+    };
     let draft = json!({
         "settlement": 1, "task": id, "at": podio_state::now(), "agent": {"id": c["worker"]},
         "outcome": "done", "summary": "",
