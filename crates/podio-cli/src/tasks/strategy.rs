@@ -204,7 +204,8 @@ fn appeal_window(
     let hours = match v {
         Value::Null => return Ok(None),
         Value::String(s) => s.clone(),
-        Value::Number(n) => n.to_string(),
+        // f64 Display is plain decimal: 1e-7 prints 0.0000001 and 24.0 prints 24.
+        Value::Number(n) => n.as_f64().map(|h| h.to_string()).unwrap_or_default(),
         _ => String::new(),
     };
     if !settings::is_hours(v) {
@@ -438,6 +439,14 @@ mod tests {
         assert_eq!(
             window(json!({"evaluator": ev, "appeal_window": 2})),
             Ok(Some("2".into()))
+        );
+        assert_eq!(
+            window(json!({"evaluator": ev, "appeal_window": 24.0})),
+            Ok(Some("24".into()))
+        );
+        assert_eq!(
+            window(json!({"evaluator": ev, "appeal_window": 0.0000001})),
+            Ok(Some("0.0000001".into()))
         );
         assert_eq!(
             window(json!({"evaluator": ev, "appeal_window": 720})),
