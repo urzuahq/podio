@@ -744,7 +744,7 @@ fn update(ctx: &Ctx, id: &str, f: impl FnOnce(&mut Map<String, Value>)) -> Resul
 }
 
 /// States a collect never moves a row out of.
-const ENDED: &[&str] = &["cancelled", "failed"];
+const ENDED: &[&str] = &["cancelled"];
 
 /// `update`, but when `to` is given, refuses (before changing the row) a move to a state other
 /// than the one the row holds now if the row has ended meanwhile, e.g. a cancel that landed
@@ -1030,14 +1030,17 @@ pub(crate) fn settle_draft(
     ctx: &Ctx,
     pr: (&str, &str),
 ) -> Result<Value, (String, Option<&'static str>)> {
-    let draft = draft_of(id, ctx, false)?;
-    let url = draft["pr"]["url"].as_str().unwrap_or_default();
-    let repo = url
-        .strip_prefix("https://github.com/")
-        .map(|r| r.split('/').take(2).collect::<Vec<_>>().join("/"))
-        .unwrap_or_default();
-    let head = draft["pr"]["head"].as_str().unwrap_or_default();
-    if !repo.eq_ignore_ascii_case(pr.0) || head != pr.1 {
+    let at = |draft: &Value| {
+        let url = draft["pr"]["url"].as_str().unwrap_or_default();
+        let repo = url
+            .strip_prefix("https://github.com/")
+            .map(|r| r.split('/').take(2).collect::<Vec<_>>().join("/"))
+            .unwrap_or_default();
+        let head = draft["pr"]["head"].as_str().unwrap_or_default().to_string();
+        (repo.eq_ignore_ascii_case(pr.0) && head == pr.1, repo, head)
+    };
+    let (same, repo, head) = at(&draft_of(id, ctx, false)?);
+    if !same {
         return Err((
             format!(
                 "task {id} settles at {repo}@{head}, not {}@{}; nothing was recorded",
@@ -1046,7 +1049,18 @@ pub(crate) fn settle_draft(
             None,
         ));
     }
-    draft_of(id, ctx, true)
+    let draft = draft_of(id, ctx, true)?;
+    let (same, repo, head) = at(&draft);
+    if !same {
+        return Err((
+            format!(
+                "task {id} moved to {repo}@{head} while settling, not {}@{}; the collect was recorded, no settlement was",
+                pr.0, pr.1
+            ),
+            None,
+        ));
+    }
+    Ok(draft)
 }
 
 /// What a collect read and recorded.
