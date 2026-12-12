@@ -921,8 +921,28 @@ fn read_mark(thread: &str) -> Option<(PathBuf, Value)> {
 }
 
 /// This thread's marks file, as `podio launch` or `podio skill reload` last wrote it.
+/// None when its vars lie outside `<config root>/launch/` (its own scope's folder when it names
+/// one), since a marks file written there by hand must not point the thread at other vars.
 pub(crate) fn thread_marks(thread: &str) -> Option<Value> {
-    read_mark(thread).map(|(_, m)| m)
+    let (_, m) = read_mark(thread)?;
+    let vars = text(&m, "vars")?;
+    vars_in_launch_folder(Path::new(vars), text(&m, "scope")).then_some(m)
+}
+
+/// Whether `vars` is a file whose real path lies under the scope's launch folder, or under
+/// `<config root>/launch/` for no scope.
+pub(crate) fn vars_in_launch_folder(vars: &Path, scope: Option<&str>) -> bool {
+    let folder = match scope {
+        Some(s) => launch_folder(s),
+        None => crate::paths::config_root()
+            .ok_or_else(String::new)
+            .and_then(|c| c.join("launch").canonicalize().map_err(|e| e.to_string())),
+    };
+    let real = vars.canonicalize();
+    match (folder, real) {
+        (Ok(f), Ok(r)) => r.starts_with(f) && r.is_file(),
+        _ => false,
+    }
 }
 
 fn bare(id: &str) -> &str {
@@ -1512,6 +1532,35 @@ mod tests {
         apply(&mut st, "skills.sample.pin", &d).expect("applies");
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(pin_of(&st.meta, "sample").map(|p| p.0), Some(2));
+    }
+
+    #[test]
+    fn a_launch_file_is_a_plain_file_under_the_folder_read_within_the_limit() {
+        let root = std::env::temp_dir().join(format!("podio-launch-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let folder = root.join("launch/t");
+        std::fs::create_dir_all(&folder).expect("mkdir");
+        let folder = folder.canonicalize().expect("real");
+        std::fs::write(folder.join("v.json"), "{}").expect("write");
+        std::os::unix::fs::symlink(&folder, root.join("via")).expect("link");
+        assert_eq!(
+            launch_file(&root.join("via/v.json"), &folder, "vars file").as_deref(),
+            Ok("{}"),
+            "a linked parent whose real path is under the folder"
+        );
+        let fifo = folder.join("f.json");
+        let c = std::ffi::CString::new(fifo.display().to_string()).expect("path");
+        // SAFETY: `c` is a valid NUL-terminated path that outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let e = launch_file(&fifo, &folder, "vars file").expect_err("a fifo");
+        assert!(e.contains("plain file"), "{e}");
+        std::fs::write(folder.join("big.json"), "x".repeat(LAUNCH_FILE_MAX + 1)).expect("write");
+        let e = launch_file(&folder.join("big.json"), &folder, "vars file").expect_err("big");
+        assert!(e.contains("over 32768 bytes"), "{e}");
+        std::fs::write(root.join("out.json"), "{}").expect("write");
+        let e = launch_file(&root.join("out.json"), &folder, "vars file").expect_err("outside");
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(e.contains("only from under"), "{e}");
     }
 
     #[test]

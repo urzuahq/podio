@@ -169,6 +169,8 @@ pub(crate) fn open(data: &Value) -> Result<Option<Session>, String> {
     if doc.is_empty() {
         prune(&dir);
     }
+    // In a T3 thread any message may be agent-sent, so only the marks file or the roster names it.
+    let in_t3 = std::env::var("T3CODE_THREAD_ID").is_ok_and(|t| !t.is_empty());
     let size = std::fs::metadata(tp)
         .map_err(|e| format!("{tp}: {e}"))?
         .len();
@@ -184,7 +186,9 @@ pub(crate) fn open(data: &Value) -> Result<Option<Session>, String> {
             .map_err(|e| format!("{tp}: {e}"))?;
         let end = buf.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
         let whole = &buf[..end];
-        first_mark(&mut doc, whole);
+        if !in_t3 {
+            first_mark(&mut doc, whole);
+        }
         if end > 0 {
             doc.insert("offset".into(), json!(offset + end as u64));
             changed = true;
@@ -204,7 +208,7 @@ pub(crate) fn open(data: &Value) -> Result<Option<Session>, String> {
         .or_else(|| data.get("cwd").and_then(Value::as_str).map(str::to_string));
     // The marks file podio launch wrote wins over any transcript mark, which an agent may have sent.
     if !from_launch {
-        if let Some(m) = launch_mark(&thread_ids(tid.as_deref()), cwd.as_deref()) {
+        if let Some(m) = launch_mark(tid.as_deref(), cwd.as_deref()) {
             doc.insert("mark".into(), m);
             changed = true;
         } else if !has_mark && !looked_up {
@@ -225,7 +229,7 @@ pub(crate) fn open(data: &Value) -> Result<Option<Session>, String> {
 }
 
 fn thread_ids(tid: Option<&str>) -> Vec<String> {
-    let Some(tid) = tid.filter(|t| word(r"^[\w:.-]{1,200}$")(t)) else {
+    let Some(tid) = tid.filter(|t| crate::machine::launch::markable(t) && !t.contains("..")) else {
         return Vec::new();
     };
     let bare = tid.strip_prefix("mcp:").unwrap_or(tid);
@@ -250,45 +254,27 @@ fn sanitize(name: &str) -> String {
 /// The mark `podio launch` recorded for this T3 thread, else one built from its roster row.
 fn thread_mark(tid: Option<&str>, cwd: Option<&str>) -> Option<Value> {
     let ids = thread_ids(tid);
-    if let Some(m) = launch_mark(&ids, cwd) {
+    if let Some(m) = launch_mark(tid, cwd) {
         return Some(m);
     }
     roster_mark(&ids, cwd)
 }
 
-/// The mark in the thread's marks file, which only `podio launch` and `podio skill reload` write.
-fn launch_mark(ids: &[String], cwd: Option<&str>) -> Option<Value> {
-    let root = paths::state_root().ok()?;
-    for i in ids {
-        let f = root
-            .join("marks")
-            .join(format!("{}.json", i.replace(':', "_")));
-        let Some(m) = std::fs::read_to_string(&f)
-            .ok()
-            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        else {
-            continue;
-        };
-        let tier = m
-            .get("tier")
-            .and_then(Value::as_str)
-            .filter(|t| !t.is_empty());
-        let vars = m
-            .get("vars")
-            .and_then(Value::as_str)
-            .filter(|v| !v.is_empty());
-        if let (Some(tier), Some(vars)) = (tier, vars) {
-            if Path::new(vars).is_file() {
-                let cwd = cwd
-                    .map(str::to_string)
-                    .or_else(|| m.get("cwd").and_then(Value::as_str).map(str::to_string));
-                return Some(
-                    json!({"tier": tier, "vars": vars, "pr": m.get("pr").cloned().unwrap_or(Value::Null), "cwd": cwd, "via": "launch"}),
-                );
-            }
-        }
-    }
-    None
+/// The mark in the thread's marks file, which only `podio launch` and `podio skill reload` write,
+/// with its vars under the scope's launch folder.
+fn launch_mark(tid: Option<&str>, cwd: Option<&str>) -> Option<Value> {
+    let m = crate::skill::thread_marks(tid?)?;
+    let tier = m
+        .get("tier")
+        .and_then(Value::as_str)
+        .filter(|t| !t.is_empty())?;
+    let vars = m.get("vars").and_then(Value::as_str)?;
+    let cwd = cwd
+        .map(str::to_string)
+        .or_else(|| m.get("cwd").and_then(Value::as_str).map(str::to_string));
+    Some(
+        json!({"tier": tier, "vars": vars, "pr": m.get("pr").cloned().unwrap_or(Value::Null), "cwd": cwd, "via": "launch"}),
+    )
 }
 
 /// A mark built from the roster row whose `thread_id` is this thread's.

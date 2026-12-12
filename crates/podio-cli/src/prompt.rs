@@ -134,7 +134,13 @@ pub(crate) fn hook(input: &str) -> Result<Option<String>, String> {
         }
     }
     let thread = std::env::var("T3CODE_THREAD_ID").unwrap_or_default();
-    let Some(mark) = marks_file_mark(&thread).or(found) else {
+    // In a T3 thread any message may be agent-sent, so only its marks file names it.
+    let mark = if thread.is_empty() {
+        found
+    } else {
+        marks_file_mark(&thread)
+    };
+    let Some(mark) = mark else {
         return Ok((!thread.is_empty()).then(|| context(NO_MARK)));
     };
     let skilled = mark.skill.is_some();

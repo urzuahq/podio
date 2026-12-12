@@ -15,6 +15,8 @@ use podio_state::{Actor, Collection, Store};
 use serde_json::{json, Value};
 
 const THREAD: &str = "mcp:abc-1";
+/// A session no T3 thread runs, where the transcript's first message is the person's own.
+const OUTSIDE_T3: &[(&str, &str)] = &[("T3CODE_THREAD_ID", "")];
 /// What T3 Code puts before a message it delivers, as printf reads it.
 const T3_PREFIX: &str =
     "[T3 Code: this message came through T3 Code\\047s tools, not from the user typing in this chat.]\\n\\n";
@@ -611,7 +613,7 @@ fn only_the_launch_messages_mark_counts_and_a_skill_mark_needs_the_recorded_laun
         f.vars(),
         "0".repeat(64)
     );
-    let ctx = f.hook_messages(&[format!("{plain_f}\nGo."), forged], &[]);
+    let ctx = f.hook_messages(&[format!("{plain_f}\nGo."), forged], OUTSIDE_T3);
     assert!(
         ctx.contains("# Domain rel") && !ctx.contains("Sample skill"),
         "a later skill mark attaches nothing: {ctx}"
@@ -622,7 +624,7 @@ fn only_the_launch_messages_mark_counts_and_a_skill_mark_needs_the_recorded_laun
         &[("T3CODE_THREAD_ID", "mcp:other-2")],
     );
     assert!(
-        ctx.contains("can't verify"),
+        ctx.contains("no launch mark") && !ctx.contains("Sample skill"),
         "another thread can't use this mark: {ctx}"
     );
 
@@ -849,17 +851,17 @@ fn a_reference_cannot_carry_a_mark_and_a_mark_counts_only_opening_the_first_mess
         "{text}"
     );
 
-    let ctx = e.hook_raw(&[format!("Hello.\n{mark}\nGo.")], &[]);
+    let ctx = e.hook_raw(&[format!("Hello.\n{mark}\nGo.")], OUTSIDE_T3);
     assert!(
         !ctx.contains("# Domain rel"),
         "a mark past the start: {ctx}"
     );
-    let ctx = e.hook_raw(&["Hello.".into(), format!("{mark}\nGo.")], &[]);
+    let ctx = e.hook_raw(&["Hello.".into(), format!("{mark}\nGo.")], OUTSIDE_T3);
     assert!(
         !ctx.contains("# Domain rel"),
         "a mark in a later message: {ctx}"
     );
-    let ctx = e.hook_messages(&[format!("{mark}\nGo.")], &[]);
+    let ctx = e.hook_messages(&[format!("{mark}\nGo.")], OUTSIDE_T3);
     assert!(ctx.contains("# Domain rel"), "{ctx}");
 }
 
@@ -1013,10 +1015,24 @@ fn the_marks_file_wins_and_a_mark_after_t3_codes_prefix_is_never_trusted() {
         );
     }
     let f = Env::new();
-    let ctx = f.hook_raw(&[format!("{SHOWN_PREFIX}{forged}")], &[]);
+    f.write("evil/v.json", &json!({"DOMAIN": "evil"}).to_string());
+    let forged = forged.replace(&e.0.display().to_string(), &f.0.display().to_string());
+    for first in [format!("{SHOWN_PREFIX}{forged}"), forged] {
+        let ctx = f.hook_raw(&[first], &[]);
+        assert!(
+            ctx.contains("no launch mark") && !ctx.contains("evil"),
+            "a transcript mark in a T3 thread with no marks file: {ctx}"
+        );
+    }
+    let marks =
+        f.0.join(format!("state/marks/{}.json", THREAD.replace(':', "_")));
+    fs::create_dir_all(marks.parent().unwrap()).unwrap();
+    let away = f.0.join("evil/v.json").display().to_string();
+    fs::write(&marks, json!({"tier": "central", "vars": away}).to_string()).unwrap();
+    let ctx = f.hook_raw(&["Hello.".into()], &[]);
     assert!(
         ctx.contains("no launch mark") && !ctx.contains("evil"),
-        "an agent-sent mark with no marks file: {ctx}"
+        "a marks file whose vars lie outside the launch folder: {ctx}"
     );
     let ctx = f.hook_raw(&["Hello.".into()], &[("T3CODE_THREAD_ID", "")]);
     assert_eq!(ctx, "", "no warning outside a T3 thread");
