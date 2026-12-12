@@ -439,7 +439,7 @@ fn a_skill_launch_waits_for_the_page_then_runs_once() {
 }
 
 #[test]
-fn the_hook_re_renders_at_the_launch_hash_and_refuses_loudly_when_the_files_moved() {
+fn the_hook_renders_the_pinned_snapshot_when_the_files_moved_and_refuses_when_it_is_tampered() {
     let e = Env::new();
     approved_launch(&e);
     let ctx = e.hook(&[]);
@@ -447,9 +447,47 @@ fn the_hook_re_renders_at_the_launch_hash_and_refuses_loudly_when_the_files_move
     assert!(ctx.contains("# The sample skill's limits"), "{ctx}");
     e.write("kit/skills/sample/charter.md", "Edited in place.\n");
     let ctx = e.hook(&[]);
+    assert!(ctx.contains("# Sample skill for rel"), "{ctx}");
+    assert!(!ctx.contains("Edited in place."), "{ctx}");
+    assert!(!ctx.contains("SKILL MISMATCH"), "{ctx}");
+
+    let snaps = e.0.join("state/t/skills/sample");
+    let snap = fs::read_dir(&snaps)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    fs::write(snap.join("charter.md"), "Tampered.\n").unwrap();
+    let ctx = e.hook(&[]);
     assert!(ctx.contains("refused to re-load"), "{ctx}");
     assert!(ctx.contains("SKILL MISMATCH"), "{ctx}");
+    assert!(!ctx.contains("Tampered."), "{ctx}");
     assert!(!ctx.contains("Edited in place."), "{ctx}");
+
+    fs::remove_dir_all(&snaps).unwrap();
+    let ctx = e.hook(&[]);
+    assert!(ctx.contains("SKILL MISMATCH"), "{ctx}");
+}
+
+#[test]
+fn a_thread_keeps_its_launched_version_after_a_bump_without_update_or_reload() {
+    let e = Env::new();
+    approved_launch(&e);
+    let fixture = fs::read_to_string(e.0.join("kit/skills/sample/skill.json")).unwrap();
+    let mut doc: Value = serde_json::from_str(&fixture).unwrap();
+    doc["version"] = json!(2);
+    e.write("kit/skills/sample/skill.json", &doc.to_string());
+    e.write("kit/skills/sample/charter.md", "# Sample v2\n");
+    let ctx = e.hook(&[]);
+    assert!(ctx.contains("# Sample skill for rel"), "{ctx}");
+    assert!(!ctx.contains("# Sample v2"), "{ctx}");
+    assert!(!ctx.contains("SKILL MISMATCH"), "{ctx}");
+    assert_eq!(
+        e.ok(&["thread", "list"])[0]["skill_shown"],
+        "sample@1",
+        "stale marks a moved pin, and the pin has not moved"
+    );
 }
 
 #[test]
@@ -487,8 +525,8 @@ fn skill_update_diffs_and_moves_the_pin_by_who_may_take_the_change() {
 
     let ctx = e.hook(&[]);
     assert!(
-        ctx.contains("SKILL MISMATCH"),
-        "the old mark no longer matches: {ctx}"
+        ctx.contains("# Sample skill for rel") && !ctx.contains("SKILL MISMATCH"),
+        "the old mark renders its pinned snapshot: {ctx}"
     );
     let v = e.ok(&["skill", "reload", "rel"]);
     assert_eq!(v["skill_version"], 2, "{v}");

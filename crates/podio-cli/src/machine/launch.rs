@@ -242,7 +242,7 @@ fn skill_gate(ctx: &Ctx, a: &Args, name: &str) -> std::result::Result<Option<Ski
     if let Some((v, h)) = crate::skill::pin_of(&meta, name) {
         if h != skill.files_hash() {
             return Err(format!(
-                "the kit's {name} skill is v{} but this scope pins v{v}, and the files differ: podio skill update {name}",
+                "the {name} skill is v{} but this scope pins v{v}, and the files differ: podio skill update {name}",
                 skill.version
             )
             .into());

@@ -142,7 +142,7 @@ fn skill_pins(r: &mut Report, dir: &Path, scope: &str, meta: &Map<String, Value>
         let fix = match &kit {
             Ok(s) if s.files_hash() == hash => String::new(),
             Ok(s) => format!(
-                "the kit's {name} is v{} but {scope} pins v{v}: podio skill update {name} --scope {scope}, or restore the kit",
+                "the {name} skill is v{} but {scope} pins v{v}: podio skill update {name} --scope {scope}, or restore its files",
                 s.version
             ),
             Err(e) => e.clone(),

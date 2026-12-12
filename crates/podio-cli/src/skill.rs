@@ -351,15 +351,49 @@ pub(crate) fn snapshot(ctx: &Ctx, s: &Skill) -> Result<PathBuf, String> {
 pub(crate) fn pinned_snapshot(scope_dir: &Path, name: &str, hash: &str) -> Result<Skill, String> {
     let dir = scope_dir.join("skills").join(name).join(hash);
     let s = load(&dir, name).map_err(|e| {
-        format!("the pinned snapshot is unreadable ({e}); restore it from the kit's history")
+        format!("the pinned snapshot is unreadable ({e}); restore it from the skill's history")
     })?;
     if s.files_hash() != hash {
         return Err(format!(
-            "the pinned snapshot in {} no longer hashes to the pin; restore it from the kit's history",
+            "the pinned snapshot in {} no longer hashes to the pin; restore it from the skill's history",
             dir.display()
         ));
     }
     Ok(s)
+}
+
+/// The scope's snapshot of `name` at `version` that `fits`, so a thread keeps rendering the files
+/// it launched with after the kit or the binary moves on. Each snapshot must be a plain folder of
+/// plain files that hash to its name.
+pub(crate) fn launched_snapshot(
+    scope_dir: &Path,
+    name: &str,
+    version: u64,
+    fits: impl Fn(&Skill) -> bool,
+) -> Option<Skill> {
+    let plain = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| !m.file_type().is_symlink());
+    let root = scope_dir.join("skills").join(name);
+    if ![scope_dir.join("skills"), root.clone()]
+        .iter()
+        .all(|p| plain(p))
+    {
+        return None;
+    }
+    let mut dirs: Vec<PathBuf> = std::fs::read_dir(&root)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    dirs.sort();
+    dirs.into_iter().find_map(|d| {
+        let hash = d.file_name()?.to_str()?.to_string();
+        let all_plain = plain(&d)
+            && FILES
+                .iter()
+                .all(|f| !d.join(f).exists() || plain(&d.join(f)));
+        let s = all_plain.then(|| pinned_snapshot(scope_dir, name, &hash).ok())??;
+        (s.version == version && fits(&s)).then_some(s)
+    })
 }
 
 /// The entries of `commands` that name no command in the clap tree: each is the words of a
@@ -646,7 +680,7 @@ pub(crate) fn ask_launch(st: &mut State, ask: &LaunchAsk) -> Res<Value> {
             "Start a domain thread with the {name} skill v{} ({}) and the vars {}{roster}. The skill: {}",
             ask.skill.version, ask.skill.files_hash().get(..12).unwrap_or(""), ask.vars, ask.skill.summary()
         ),
-        "why": "A domain launched with a skill runs the kit's charter for it, so only you start one.",
+        "why": "A domain launched with a skill runs that skill's charter, so only you start one.",
         "recommendation": "Approve it if you asked for this domain",
         "replies": ["approve", "refuse"],
         "urgent": false,
@@ -870,7 +904,7 @@ fn update(name: &str, accept: bool, ctx: &Ctx) -> Res {
     if let Some((v, _)) = &pin {
         if new.version <= *v {
             return die(format!(
-                "the kit's {name} skill changed without a version bump (still v{}, pinned v{v}): bump version in skill.json",
+                "the {name} skill changed without a version bump (still v{}, pinned v{v}): bump version in skill.json",
                 new.version
             ));
         }
@@ -1010,7 +1044,11 @@ fn bare(id: &str) -> &str {
 /// The version and hash a skill mark may render with. The thread's marks file must name the same
 /// vars and skill, and the launch decision it records must have started this very thread, so a
 /// mark that arrives in a message from elsewhere attaches nothing.
-pub(crate) fn verified(thread: &str, vars: &str, name: &str) -> Result<(u64, String), String> {
+pub(crate) fn verified(
+    thread: &str,
+    vars: &str,
+    name: &str,
+) -> Result<(u64, String, PathBuf), String> {
     let refused = |why: &str| {
         Err(format!(
             "can't verify this thread's {name} skill launch: {why}"
@@ -1033,9 +1071,8 @@ pub(crate) fn verified(thread: &str, vars: &str, name: &str) -> Result<(u64, Str
     ) else {
         return refused("its launch mark has no version, hash, scope or decision");
     };
-    let path = crate::paths::state_root()?
-        .join(scope)
-        .join(crate::paths::state_file()?);
+    let scope_dir = crate::paths::state_root()?.join(scope);
+    let path = scope_dir.join(crate::paths::state_file()?);
     let st = podio_state::Store::open_read_only(&path, scope)
         .and_then(|s| s.read())
         .map_err(|e| format!("can't verify this thread's {name} skill launch: {e}"))?;
@@ -1079,7 +1116,7 @@ pub(crate) fn verified(thread: &str, vars: &str, name: &str) -> Result<(u64, Str
             "its launch mark's v{version} is neither what decision {id} approved nor what reload recorded for this thread"
         ));
     }
-    Ok((version, hash.to_string()))
+    Ok((version, hash.to_string(), scope_dir))
 }
 
 /// `<state root>/<scope>`, where the scope's store and its skill snapshots live.
@@ -1343,7 +1380,7 @@ fn reload(domain: &str, ctx: &Ctx) -> Res {
         Some((_, h)) if h == skill.files_hash() => {}
         Some((v, _)) => {
             return die(format!(
-                "the kit's {name} skill (v{}) is not the scope's pin (v{v}): run podio skill update {name} first",
+                "the {name} skill (v{}) is not the scope's pin (v{v}): run podio skill update {name} first",
                 skill.version
             ))
         }
