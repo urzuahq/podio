@@ -71,7 +71,9 @@ pub(crate) enum Cmd {
     /// Record a receipt podio prove made on another machine (FILE or -).
     #[command(name = "receipt-add")]
     ReceiptAdd { file: String },
-    /// Record a task's settlement (FILE or -) and verify a done one.
+    /// Record a task's settlement (FILE, - or task:<id>) and verify a done one.
+    ///
+    /// task:<id> files the settlement `podio task collect <id>` drafts for the task now.
     ///
     /// With --pr: check each cited receipt at that exact head and print the one-line report
     /// (status verified, failed, partial or blocked; exit 0, 1, 3 or 4), keeping the full record
@@ -84,9 +86,9 @@ pub(crate) enum Cmd {
         /// OWNER/REPO@<full head sha>; the head must exist in --repo.
         #[arg(long)]
         pr: Option<podio_receipts::PullHead>,
-        /// The checkout that holds the head.
+        /// The checkout that holds the head, or OWNER/REPO for one on this machine or podio's cache.
         #[arg(long, default_value = ".", requires = "pr")]
-        repo: PathBuf,
+        repo: String,
         /// A receipt file to check by its id, besides those recorded in the scope (repeatable).
         #[arg(long = "receipt", requires = "pr")]
         receipts: Vec<PathBuf>,
@@ -147,14 +149,16 @@ pub(crate) fn run(cmd: Cmd, ctx: &Ctx) -> ExitCode {
             full,
             proof,
             ..
-        } => settle::run_at_head(
-            ctx,
-            &file,
-            &pr,
-            &repo,
-            &receipts,
-            settle::Print { full, proof },
-        ),
+        } => repo_arg(&repo, "--repo").and_then(|repo| {
+            settle::run_at_head(
+                ctx,
+                &file,
+                &pr,
+                &repo,
+                &receipts,
+                settle::Print { full, proof },
+            )
+        }),
         Cmd::Receipt {
             command: ReceiptCmd::Show { id },
         } => settle::show(ctx, &id),
@@ -162,7 +166,9 @@ pub(crate) fn run(cmd: Cmd, ctx: &Ctx) -> ExitCode {
     match res {
         Ok(code) => ExitCode::from(code),
         Err(Fail(message, code)) => {
-            eprintln!("podio: {message}");
+            if !message.is_empty() {
+                eprintln!("podio: {message}");
+            }
             ExitCode::from(code)
         }
     }

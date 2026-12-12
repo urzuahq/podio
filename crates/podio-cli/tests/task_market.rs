@@ -401,6 +401,18 @@ fn main() {
             a_ranking_panel_without_quorum_releases_nothing,
         ),
         (
+            "a_ranked_nominated_reviewer_hires_for_72_hours",
+            a_ranked_nominated_reviewer_hires_for_72_hours,
+        ),
+        (
+            "a_ranked_panel_hires_only_the_build_for_72_hours",
+            a_ranked_panel_hires_only_the_build_for_72_hours,
+        ),
+        (
+            "a_hire_under_72_hours_is_refused_by_validate",
+            a_hire_under_72_hours_is_refused_by_validate,
+        ),
+        (
             "a_ranking_panel_with_quorum_is_certified",
             a_ranking_panel_with_quorum_is_certified,
         ),
@@ -423,6 +435,26 @@ fn main() {
         (
             "an_evaluator_verdict_not_yet_final_does_not_settle",
             an_evaluator_verdict_not_yet_final_does_not_settle,
+        ),
+        (
+            "settle_from_a_task_runs_the_printed_command",
+            settle_from_a_task_runs_the_printed_command,
+        ),
+        (
+            "settle_from_a_task_refuses_what_collect_drafts_no_settlement_for",
+            settle_from_a_task_refuses_what_collect_drafts_no_settlement_for,
+        ),
+        (
+            "a_collect_that_loses_a_race_to_a_cancel_leaves_it_cancelled",
+            a_collect_that_loses_a_race_to_a_cancel_leaves_it_cancelled,
+        ),
+        (
+            "the_printed_settle_command_round_trips_an_awkward_task_id",
+            the_printed_settle_command_round_trips_an_awkward_task_id,
+        ),
+        (
+            "settle_from_a_review_loop_task_runs_the_printed_command",
+            settle_from_a_review_loop_task_runs_the_printed_command,
         ),
         (
             "an_evaluator_reject_settles_nothing",
@@ -1025,6 +1057,14 @@ mod mock {
                 return Err("a ranked run is entries, rank and a review loop".into());
             };
             let whole = |t: &Value| t["duration"].as_u64().is_some_and(|h| h >= 1);
+            let hire = |t: &Value, at: &str| {
+                match t["duration"].as_u64() {
+                Some(h) if h >= 72 => Ok(()),
+                _ => Err(format!(
+                    "hire_duration: A step that hires one wallet (a nominated reviewer or hireWinnerOf) needs a duration of at least 72 hours, its accept window, at {at}"
+                )),
+            }
+            };
             let e = &entries["task"];
             if entries["id"] != "entries" || e["mode"] != "bounty" || !whole(e) {
                 return Err("invalid_step: entries is a bounty of whole hours".into());
@@ -1046,6 +1086,9 @@ mod mock {
                 _ => Err("invalid_reviewer: nominated or panel".to_string()),
             };
             reviewer_ok(r)?;
+            if r["kind"] == "nominated" {
+                hire(&rank["task"], "/steps/steps/1/task/duration")?;
+            }
             if rank["id"] != "rank"
                 || rank["startWhen"] != "closed"
                 || rank["payout"] != "auto"
@@ -1093,7 +1136,11 @@ mod mock {
                     "review_loop_revision_mode: the loop review is accepted by the runner".into(),
                 );
             }
+            hire(&w["task"], "/steps/steps/2/work/task/duration")?;
             reviewer_ok(&v["reviewer"])?;
+            if v["reviewer"]["kind"] == "nominated" {
+                hire(&v["task"], "/steps/steps/2/review/task/duration")?;
+            }
             let window = l["reviewWindowHours"].as_u64().unwrap_or(0);
             if !(24..=720).contains(&window) || window < v["task"]["duration"].as_u64().unwrap_or(0)
             {
@@ -7004,7 +7051,7 @@ fn collect_hands_back_a_settlement_for_a_single_reviewer() {
     assert!(d.get("receipts").is_none(), "{c}");
     assert_eq!(
         c["settle"],
-        format!("podio settle <file> --pr example/app@{HEAD}"),
+        format!("podio settle task:D-1 --pr example/app@{HEAD} --repo example/app --proof"),
         "{c}"
     );
     let o = settle_draft(&e, "D-1", &c);
@@ -8438,6 +8485,80 @@ fn a_ranking_panel_without_quorum_releases_nothing() {
     );
 }
 
+fn five_hours(e: &Env) {
+    e.ok(
+        "central",
+        &["config", "set", "strategies.wf.duration", "5h"],
+    );
+}
+
+fn durations(e: &Env) -> [u64; 3] {
+    let doc = last_document(e);
+    let steps = &doc["steps"]["steps"];
+    [
+        steps[1]["task"]["duration"].as_u64().unwrap(),
+        steps[2]["work"]["task"]["duration"].as_u64().unwrap(),
+        steps[2]["review"]["task"]["duration"].as_u64().unwrap(),
+    ]
+}
+
+fn a_ranked_nominated_reviewer_hires_for_72_hours() {
+    let e = Env::new("ranked-hire-72");
+    use_ranked(&e, "3");
+    five_hours(&e);
+    let d = line(&dispatch_wf(&e, "H1", &json!({})));
+    assert_eq!(d["ok"], true, "the market takes the document: {d}");
+    assert_eq!(durations(&e), [72, 72, 72], "{}", line!());
+    assert_eq!(
+        last_document(&e)["steps"]["steps"][0]["task"]["duration"],
+        1,
+        "{d}"
+    );
+    assert_eq!(d["market"]["review_loop"]["worst_case"], "5.1", "{d}");
+}
+
+fn a_ranked_panel_hires_only_the_build_for_72_hours() {
+    let e = Env::new("ranked-panel-72");
+    use_ranked_panel(&e, "2");
+    five_hours(&e);
+    let d = line(&dispatch_wf(&e, "H2", &json!({"class": "guarded"})));
+    assert_eq!(d["ok"], true, "{d}");
+    assert_eq!(durations(&e), [5, 72, 5], "{}", line!());
+}
+
+fn a_hire_under_72_hours_is_refused_by_validate() {
+    let e = Env::new("ranked-hire-refused");
+    use_ranked(&e, "3");
+    five_hours(&e);
+    line(&dispatch_wf(&e, "H3", &json!({})));
+    let mut doc = last_document(&e);
+    doc["steps"]["steps"][1]["task"]["duration"] = json!(5);
+    let file = e.dir.join("short.json");
+    fs::write(&file, doc.to_string()).unwrap();
+    let o = Command::new(e.dir.join("taskmarket"))
+        .args([
+            "--network",
+            "tempo-testnet",
+            "workflow",
+            "validate",
+            "--project",
+            "7",
+            "--file",
+        ])
+        .arg(&file)
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(
+        !o.status.success() && text.contains("hire_duration"),
+        "{text}"
+    );
+}
+
 fn a_ranking_panel_with_quorum_is_certified() {
     let e = Env::new("ranked-panel");
     use_ranked_panel(&e, "2");
@@ -8638,6 +8759,198 @@ fn an_evaluator_award_that_is_final_settles_without_a_second_payment() {
         market_calls(&e, &["task", "accept"]).is_empty(),
         "the market already paid it"
     );
+}
+
+fn local_checkout(e: &Env) {
+    let dir = e.dir.join("home/code/app");
+    fs::create_dir_all(&dir).unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["remote", "add", "origin", "https://github.com/example/app"],
+    ] {
+        let ok = Command::new("git")
+            .args(args)
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+        assert!(ok.success(), "{}", line!());
+    }
+}
+
+fn run_printed(e: &Env, printed: &Value) -> Output {
+    let cmd = printed.as_str().expect("a printed settle command");
+    let args = shlex::split(cmd).expect("a quoted command");
+    assert_eq!(args[0], "podio", "{cmd}");
+    let rest: Vec<&str> = args[1..].iter().map(String::as_str).collect();
+    e.run("domain/api", &rest)
+}
+
+fn settle_from_a_task_runs_the_printed_command() {
+    let e = Env::new("settle-task");
+    domains(&e);
+    local_checkout(&e);
+    reviewer_record(&e.market(), REVIEWER, 12, Some(4.25));
+    reviewed(&e, "ST", "standard", "APPROVE");
+    let c = e.ok("central", &["task", "collect", "ST", "--proof"]);
+    let want = format!("podio settle task:ST --pr example/app@{HEAD} --repo example/app --proof");
+    assert_eq!(c["settle"], json!(want), "{c}");
+    assert!(c["proof"]["ok"] == true, "{c}");
+    let plain = e.ok("central", &["task", "collect", "ST"]);
+    assert_eq!(plain["settle"], json!(want), "{plain}");
+    assert!(plain["settlement"].is_object(), "{plain}");
+    let before = e.ok("central", &["task", "show", "ST"]);
+    let moved = format!("example/app@{MOVED}");
+    let o = e.run(
+        "domain/api",
+        &["settle", "task:ST", "--pr", &moved, "--repo", "example/app"],
+    );
+    assert_eq!(o.status.code(), Some(2), "{}", line!());
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains(HEAD) && err.contains(MOVED), "{err}");
+    assert!(o.stdout.is_empty(), "nothing is reported as settled");
+    assert_eq!(
+        e.ok("central", &["task", "show", "ST"]),
+        before,
+        "the row is unchanged"
+    );
+    let o = run_printed(&e, &c["settle"]);
+    assert_eq!(o.status.code(), Some(0), "{}", line(&o));
+    assert!(line(&o)["proof"].is_object(), "{}", line(&o));
+    let f = e.ok("central", &["task", "confirm", "ST", "--proof"]);
+    assert_eq!(
+        (&f["paid"], &f["sent"]),
+        (&json!(true), &json!(false)),
+        "{f}"
+    );
+    assert!(
+        market_calls(&e, &["task", "accept"]).is_empty(),
+        "the market already paid it"
+    );
+}
+
+fn settle_from_a_task_refuses_what_collect_drafts_no_settlement_for() {
+    let e = Env::new("settle-task-refused");
+    domains(&e);
+    local_checkout(&e);
+    reviewer_record(&e.market(), REVIEWER, 12, Some(4.25));
+    reviewed(&e, "SN", "standard", "APPROVE");
+    let handle = e.ok("central", &["task", "show", "SN"])["handle"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    not_final(&e.market(), &handle);
+    let c = e.ok("central", &["task", "collect", "SN", "--proof"]);
+    assert!(c["settle"].is_null(), "{c}");
+    let pr = format!("example/app@{HEAD}");
+    let o = e.run(
+        "domain/api",
+        &["settle", "task:SN", "--pr", &pr, "--repo", "example/app"],
+    );
+    assert_eq!(o.status.code(), Some(2), "{}", line!());
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("not_final"), "{err}");
+    let o = e.run(
+        "domain/api",
+        &["settle", "task:NOPE", "--pr", &pr, "--repo", "example/app"],
+    );
+    assert_eq!(o.status.code(), Some(2), "{}", line!());
+    let out = String::from_utf8_lossy(&o.stdout);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        out.lines().count() <= 1 && (out.contains("NOPE") || err.contains("NOPE")),
+        "{out}{err}"
+    );
+    assert!(
+        out.trim().is_empty() || err.trim().is_empty(),
+        "a refusal is said once: {out}{err}"
+    );
+}
+
+fn a_collect_that_loses_a_race_to_a_cancel_leaves_it_cancelled() {
+    let e = Env::new("collect-cancel-race");
+    domains(&e);
+    let file = e.task_file("RC", &json!({}));
+    e.ok(
+        "central",
+        &[
+            "task",
+            "dispatch",
+            &file,
+            "--strategy",
+            "outsourced",
+            "--domain",
+            "api",
+        ],
+    );
+    let script = e.dir.join("taskmarket");
+    let real = fs::read_to_string(&script).unwrap();
+    let path = format!(
+        "{}:{}",
+        e.dir.join("bin").display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let real = real.lines().nth(1).unwrap().replace(" exec ", " ");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nout=$({real})\ncode=$?\ncase \"$*\" in *submissions*) env PATH='{path}' HOME='{home}' PODIO_STATE_ROOT='{state}' PODIO_SCOPE=t PODIO_ACTOR=central '{podio}' task cancel RC >'{dir}/hook.log' 2>&1;; esac\nprintf '%s\\n' \"$out\"\nexit $code\n",
+            path = path,
+            home = e.dir.join("home").display(),
+            state = e.dir.join("state").display(),
+            podio = env!("CARGO_BIN_EXE_podio"),
+            dir = e.dir.display(),
+        ),
+    )
+    .unwrap();
+    let o = e.run("central", &["task", "collect", "RC"]);
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(o.status.code(), Some(1), "{said}");
+    let shown = e.ok("central", &["task", "show", "RC"]);
+    let log = fs::read_to_string(e.dir.join("hook.log")).unwrap_or_default();
+    assert_eq!(shown["state"], "cancelled", "{said} // {log}");
+}
+
+fn the_printed_settle_command_round_trips_an_awkward_task_id() {
+    let e = Env::new("settle-task-quoting");
+    domains(&e);
+    local_checkout(&e);
+    reviewer_record(&e.market(), REVIEWER, 12, Some(4.25));
+    let id = "S T$X";
+    reviewed(&e, id, "standard", "APPROVE");
+    let c = e.ok("central", &["task", "collect", id, "--proof"]);
+    let o = run_printed(&e, &c["settle"]);
+    assert_eq!(o.status.code(), Some(0), "{}", line(&o));
+}
+
+fn settle_from_a_review_loop_task_runs_the_printed_command() {
+    let e = Env::new("settle-task-loop");
+    use_loop(&e, "2");
+    merge_enabled(&e);
+    local_checkout(&e);
+    reviewer_record(&e.market(), REVIEWER, 12, Some(4.25));
+    let d = line(&dispatch_wf(&e, "SL", &json!({})));
+    let run = d["handle"].as_str().unwrap().to_string();
+    let work = run_of(&e, &run)["work"].as_str().unwrap().to_string();
+    let sub = worker_submits(&e.market(), &work, "example/app", 7, WORKER);
+    loop_round(
+        &e,
+        &run,
+        1,
+        &json!({"payout": [{"submissionId": sub, "share": 10000}], "ranking": [],
+                "verdict": "accept", "resolved": [], "rationale": "Fine."}),
+        true,
+    );
+    let c = e.ok("central", &["task", "collect", "SL", "--proof"]);
+    let want = format!("podio settle task:SL --pr example/app@{HEAD} --repo example/app --proof");
+    assert_eq!(c["settle"], json!(want), "{c}");
+    let o = run_printed(&e, &c["settle"]);
+    assert_eq!(o.status.code(), Some(0), "{}", line(&o));
+    let f = e.ok("central", &["task", "confirm", "SL", "--proof"]);
+    assert_eq!(f["paid"], true, "{f}");
 }
 
 fn an_evaluator_verdict_not_yet_final_does_not_settle() {

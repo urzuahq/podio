@@ -40,7 +40,7 @@ No other fields are allowed, so a typo fails validation instead of being ignored
 
 ## Settling
 
-`podio settle <settlement.json> --pr OWNER/REPO@<sha> [--repo <checkout>] [--receipt <file>]... [--full | --proof]` checks the settlement at that exact head and prints one line, the agent CLI contract's base report (RFC-5 §4), with `--proof` adding the compact proof of a review-settled task ([task.md](task.md#proof)):
+`podio settle <settlement.json|-|task:<id>> --pr OWNER/REPO@<sha> [--repo <checkout|OWNER/REPO>] [--receipt <file>]... [--full | --proof]` checks the settlement at that exact head (`task:<id>` files the draft `podio task collect <id>` makes for the task now, [task.md](task.md#proof)) and prints one line, the agent CLI contract's base report (RFC-5 §4), with `--proof` adding the compact proof of a review-settled task ([task.md](task.md#proof)):
 
 ```json
 {"status":"failed","receipt":"r_…","next_action":"podio receipt show r_…","next_action_reason":"receipt sha256:3f1c9a0e7b2d: its command exited 1","next_action_inputs":[]}

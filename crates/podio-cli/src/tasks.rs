@@ -740,6 +740,21 @@ fn moved(row_state: &str, market_state: &str) -> String {
 }
 
 fn update(ctx: &Ctx, id: &str, f: impl FnOnce(&mut Map<String, Value>)) -> Result<Value, Failure> {
+    update_unless_ended(ctx, id, None, f)
+}
+
+/// States a collect never moves a row out of.
+const ENDED: &[&str] = &["cancelled"];
+
+/// `update`, but when `to` is given, refuses (before changing the row) a move to a state other
+/// than the one the row holds now if the row has ended meanwhile, e.g. a cancel that landed
+/// between a collect's read and its write.
+fn update_unless_ended(
+    ctx: &Ctx,
+    id: &str,
+    to: Option<&str>,
+    f: impl FnOnce(&mut Map<String, Value>),
+) -> Result<Value, Failure> {
     let row = crate::records::write(ctx, |st, _| {
         let Some(row) = st
             .get_mut(Collection::Tasks, id)
@@ -747,6 +762,13 @@ fn update(ctx: &Ctx, id: &str, f: impl FnOnce(&mut Map<String, Value>)) -> Resul
         else {
             return refuse(format!("task {id} was removed meanwhile"));
         };
+        if let (Some(to), Some(now)) = (to, row.get("state").and_then(Value::as_str)) {
+            if ENDED.contains(&now) && now != to {
+                return refuse(format!(
+                    "task {id} is {now} now; this collect read it earlier and wrote nothing"
+                ));
+            }
+        }
         f(row);
         row.insert("updated".into(), json!(podio_state::now()));
         Ok(Value::Object(row.clone()))
@@ -935,7 +957,12 @@ fn settlement_draft(id: &str, row: &Value) -> (Value, Value) {
     });
     (
         draft,
-        json!(format!("podio settle <file> --pr {repo}@{head}")),
+        json!(format!(
+            "podio settle {} --pr {} --repo {} --proof",
+            shlex::try_quote(&format!("task:{id}")).unwrap_or_default(),
+            shlex::try_quote(&format!("{repo}@{head}")).unwrap_or_default(),
+            shlex::try_quote(repo).unwrap_or_default(),
+        )),
     )
 }
 
@@ -972,6 +999,70 @@ fn collect_proof(
     Ok(proof::view(row, Some(strategy), None, &checks))
 }
 
+/// The settlement draft a collect makes now, or the reason there is none. An empty message means
+/// collect already printed its refusal.
+fn draft_of(id: &str, ctx: &Ctx, write: bool) -> Result<Value, (String, Option<&'static str>)> {
+    let Collected { row, .. } = collect_row(id, ctx, write).map_err(|f| match f {
+        Failure::Message(m) => (m, None),
+        Failure::Said => (String::new(), None),
+    })?;
+    if review::verdict_pending(&row) {
+        return Err((
+            format!("task {id}: the evaluator's verdict isn't final; settle once it is"),
+            Some(review::NOT_FINAL),
+        ));
+    }
+    let (mut draft, _) = settlement_draft(id, &row);
+    if draft.is_null() {
+        return Err((
+            format!("task {id} has no approving review of a submission whose pull request is known, so there is nothing to settle"),
+            None,
+        ));
+    }
+    draft["summary"] = json!("settled from the task's review");
+    Ok(draft)
+}
+
+/// The settlement `podio settle task:<id>` files, checked first against the `--pr` repo and head
+/// without writing the row, so a mismatch changes nothing.
+pub(crate) fn settle_draft(
+    id: &str,
+    ctx: &Ctx,
+    pr: (&str, &str),
+) -> Result<Value, (String, Option<&'static str>)> {
+    let at = |draft: &Value| {
+        let url = draft["pr"]["url"].as_str().unwrap_or_default();
+        let repo = url
+            .strip_prefix("https://github.com/")
+            .map(|r| r.split('/').take(2).collect::<Vec<_>>().join("/"))
+            .unwrap_or_default();
+        let head = draft["pr"]["head"].as_str().unwrap_or_default().to_string();
+        (repo.eq_ignore_ascii_case(pr.0) && head == pr.1, repo, head)
+    };
+    let (same, repo, head) = at(&draft_of(id, ctx, false)?);
+    if !same {
+        return Err((
+            format!(
+                "task {id} settles at {repo}@{head}, not {}@{}; nothing was recorded",
+                pr.0, pr.1
+            ),
+            None,
+        ));
+    }
+    let draft = draft_of(id, ctx, true)?;
+    let (same, repo, head) = at(&draft);
+    if !same {
+        return Err((
+            format!(
+                "task {id} moved to {repo}@{head} while settling, not {}@{}; the collect was recorded, no settlement was",
+                pr.0, pr.1
+            ),
+            None,
+        ));
+    }
+    Ok(draft)
+}
+
 /// What a collect read and recorded.
 struct Collected {
     row: Value,
@@ -1000,7 +1091,9 @@ fn collect(id: &str, proof: bool, ctx: &Ctx) -> Result<(), Failure> {
     if proof {
         let fresh_panel = reply.get("panel").filter(|p| p.is_object()).cloned();
         let shown = collect_proof(ctx, &row, &strategy, &settlement, fresh_panel)?;
-        out(&json!({"ok": true, "id": id, "state": row["state"], "proof": shown}));
+        out(
+            &json!({"ok": true, "id": id, "state": row["state"], "proof": shown, "settle": settle}),
+        );
         return Ok(());
     }
     out(&json!({
@@ -1177,7 +1270,7 @@ fn collect_row(id: &str, ctx: &Ctx, write: bool) -> Result<Collected, Failure> {
         }
     };
     let row = if write {
-        update(ctx, id, apply)?
+        update_unless_ended(ctx, id, Some(&to), apply)?
     } else {
         let mut r = row.as_object().cloned().unwrap_or_default();
         apply(&mut r);
