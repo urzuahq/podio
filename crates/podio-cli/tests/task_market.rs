@@ -7367,6 +7367,36 @@ fn accept_refused_at_confirm_keeps_the_settlement_and_pays_nothing() {
     assert!(row["payout"].is_null(), "{row}");
     assert_eq!(x["proof"]["payout"]["settlement"], row["settlement"], "{x}");
     assert_eq!(settlement_records(&e).len(), 2, "both settlements kept");
+
+    let o = e.run("central", &["task", "accept", "AB2", "--pr", "other/repo"]);
+    assert_eq!(o.status.code(), Some(1), "{}", line(&o));
+    let x = line(&o);
+    assert_eq!(
+        (&x["stage"], &x["reason"], &x["sent"]),
+        (
+            &json!("refused_at:settle"),
+            &json!("pr_mismatch"),
+            &json!(false)
+        ),
+        "a settled row still checks --pr: {x}"
+    );
+    let o = e.run("central", &["task", "accept", "AB2", "--dry-run"]);
+    let x = line(&o);
+    assert_eq!(
+        (&x["stage"], &x["dry_run"]),
+        (&json!("collected"), &json!(true)),
+        "a dry run makes settle's checks on a settled row too: {x}"
+    );
+    assert_eq!(
+        e.adapter_calls("confirm").len(),
+        1,
+        "still nothing sent for AB2"
+    );
+    assert_eq!(
+        settlement_records(&e).len(),
+        2,
+        "the dry run recorded nothing"
+    );
 }
 
 fn accept_dry_run_writes_nothing() {

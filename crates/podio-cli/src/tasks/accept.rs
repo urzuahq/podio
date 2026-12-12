@@ -149,6 +149,22 @@ impl Accept<'_> {
         Failure::Said
     }
 
+    /// Refuses with `pr_mismatch` when `--pr` names another repo than `repo`, the chosen pull
+    /// request's.
+    fn same_repo(&self, repo: &str) -> Result<(), Box<Refused>> {
+        match self.opts.pr.filter(|p| !p.eq_ignore_ascii_case(repo)) {
+            Some(given) => Err(Box::new(Refused::new(
+                "settle",
+                PR_MISMATCH,
+                format!(
+                    "--pr {given} isn't {repo}, where task {}'s pull request is",
+                    self.id
+                ),
+            ))),
+            None => Ok(()),
+        }
+    }
+
     /// Settles the drafted settlement at the delivered head with settle's own checks, and
     /// records it as `podio settle --pr` would unless this is a dry run or a check refused.
     fn settle(&self, row: &Value) -> Result<(), Box<Refused>> {
@@ -167,16 +183,7 @@ impl Accept<'_> {
         let repo = pr_repo(draft["pr"]["url"].as_str().unwrap_or_default()).ok_or_else(|| {
             Refused::new("collect", NOT_READY, "the chosen pull request has no repo")
         })?;
-        if let Some(given) = self.opts.pr.filter(|p| !p.eq_ignore_ascii_case(&repo)) {
-            return Err(Box::new(Refused::new(
-                "settle",
-                PR_MISMATCH,
-                format!(
-                    "--pr {given} isn't {repo}, where task {}'s pull request is",
-                    self.id
-                ),
-            )));
-        }
+        self.same_repo(&repo)?;
         let mut draft = draft;
         draft["summary"] = json!(SUMMARY);
         draft["pr"]["head"] = json!(head);
@@ -247,7 +254,12 @@ pub(super) fn accept(id: &str, opts: &Opts<'_>, ctx: &Ctx) -> Result<(), Failure
     let delivered = proof::delivered_head(&row).map(str::to_string);
     let at = delivered.as_deref();
     let mut stage = "collected";
-    if settled_already(&row) {
+    if settled_already(&row) && !opts.dry_run {
+        let (draft, _) = settlement_draft(id, &row);
+        if let Some(repo) = pr_repo(draft["pr"]["url"].as_str().unwrap_or_default()) {
+            a.same_repo(&repo)
+                .map_err(|r| a.refused(*r, Some(&row), Some(&strategy), at))?;
+        }
         stage = "settled";
     } else {
         a.settle(&row)
