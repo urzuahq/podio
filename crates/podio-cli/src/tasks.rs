@@ -740,6 +740,21 @@ fn moved(row_state: &str, market_state: &str) -> String {
 }
 
 fn update(ctx: &Ctx, id: &str, f: impl FnOnce(&mut Map<String, Value>)) -> Result<Value, Failure> {
+    update_unless_ended(ctx, id, None, f)
+}
+
+/// States a collect never moves a row out of.
+const ENDED: &[&str] = &["cancelled", "failed"];
+
+/// `update`, but when `to` is given, refuses (before changing the row) a move to a state other
+/// than the one the row holds now if the row has ended meanwhile, e.g. a cancel that landed
+/// between a collect's read and its write.
+fn update_unless_ended(
+    ctx: &Ctx,
+    id: &str,
+    to: Option<&str>,
+    f: impl FnOnce(&mut Map<String, Value>),
+) -> Result<Value, Failure> {
     let row = crate::records::write(ctx, |st, _| {
         let Some(row) = st
             .get_mut(Collection::Tasks, id)
@@ -747,6 +762,13 @@ fn update(ctx: &Ctx, id: &str, f: impl FnOnce(&mut Map<String, Value>)) -> Resul
         else {
             return refuse(format!("task {id} was removed meanwhile"));
         };
+        if let (Some(to), Some(now)) = (to, row.get("state").and_then(Value::as_str)) {
+            if ENDED.contains(&now) && now != to {
+                return refuse(format!(
+                    "task {id} is {now} now; this collect read it earlier and wrote nothing"
+                ));
+            }
+        }
         f(row);
         row.insert("updated".into(), json!(podio_state::now()));
         Ok(Value::Object(row.clone()))
@@ -936,7 +958,10 @@ fn settlement_draft(id: &str, row: &Value) -> (Value, Value) {
     (
         draft,
         json!(format!(
-            "podio settle task:{id} --pr {repo}@{head} --repo {repo} --proof"
+            "podio settle {} --pr {} --repo {} --proof",
+            shlex::try_quote(&format!("task:{id}")).unwrap_or_default(),
+            shlex::try_quote(&format!("{repo}@{head}")).unwrap_or_default(),
+            shlex::try_quote(repo).unwrap_or_default(),
         )),
     )
 }
@@ -1231,7 +1256,7 @@ fn collect_row(id: &str, ctx: &Ctx, write: bool) -> Result<Collected, Failure> {
         }
     };
     let row = if write {
-        update(ctx, id, apply)?
+        update_unless_ended(ctx, id, Some(&to), apply)?
     } else {
         let mut r = row.as_object().cloned().unwrap_or_default();
         apply(&mut r);

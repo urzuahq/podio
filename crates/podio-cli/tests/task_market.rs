@@ -445,6 +445,14 @@ fn main() {
             settle_from_a_task_refuses_what_collect_drafts_no_settlement_for,
         ),
         (
+            "a_collect_that_loses_a_race_to_a_cancel_leaves_it_cancelled",
+            a_collect_that_loses_a_race_to_a_cancel_leaves_it_cancelled,
+        ),
+        (
+            "the_printed_settle_command_round_trips_an_awkward_task_id",
+            the_printed_settle_command_round_trips_an_awkward_task_id,
+        ),
+        (
             "settle_from_a_review_loop_task_runs_the_printed_command",
             settle_from_a_review_loop_task_runs_the_printed_command,
         ),
@@ -8771,9 +8779,10 @@ fn local_checkout(e: &Env) {
 
 fn run_printed(e: &Env, printed: &Value) -> Output {
     let cmd = printed.as_str().expect("a printed settle command");
-    let args: Vec<&str> = cmd.split_whitespace().collect();
+    let args = shlex::split(cmd).expect("a quoted command");
     assert_eq!(args[0], "podio", "{cmd}");
-    e.run("domain/api", &args[1..])
+    let rest: Vec<&str> = args[1..].iter().map(String::as_str).collect();
+    e.run("domain/api", &rest)
 }
 
 fn settle_from_a_task_runs_the_printed_command() {
@@ -8855,6 +8864,66 @@ fn settle_from_a_task_refuses_what_collect_drafts_no_settlement_for() {
         out.trim().is_empty() || err.trim().is_empty(),
         "a refusal is said once: {out}{err}"
     );
+}
+
+fn a_collect_that_loses_a_race_to_a_cancel_leaves_it_cancelled() {
+    let e = Env::new("collect-cancel-race");
+    domains(&e);
+    let file = e.task_file("RC", &json!({}));
+    e.ok(
+        "central",
+        &[
+            "task",
+            "dispatch",
+            &file,
+            "--strategy",
+            "outsourced",
+            "--domain",
+            "api",
+        ],
+    );
+    let script = e.dir.join("taskmarket");
+    let real = fs::read_to_string(&script).unwrap();
+    let path = format!(
+        "{}:{}",
+        e.dir.join("bin").display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let real = real.lines().nth(1).unwrap().replace(" exec ", " ");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nout=$({real})\ncode=$?\ncase \"$*\" in *submissions*) env PATH='{path}' HOME='{home}' PODIO_STATE_ROOT='{state}' PODIO_SCOPE=t PODIO_ACTOR=central '{podio}' task cancel RC >'{dir}/hook.log' 2>&1;; esac\nprintf '%s\\n' \"$out\"\nexit $code\n",
+            path = path,
+            home = e.dir.join("home").display(),
+            state = e.dir.join("state").display(),
+            podio = env!("CARGO_BIN_EXE_podio"),
+            dir = e.dir.display(),
+        ),
+    )
+    .unwrap();
+    let o = e.run("central", &["task", "collect", "RC"]);
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(o.status.code(), Some(1), "{said}");
+    let shown = e.ok("central", &["task", "show", "RC"]);
+    let log = fs::read_to_string(e.dir.join("hook.log")).unwrap_or_default();
+    assert_eq!(shown["state"], "cancelled", "{said} // {log}");
+}
+
+fn the_printed_settle_command_round_trips_an_awkward_task_id() {
+    let e = Env::new("settle-task-quoting");
+    domains(&e);
+    local_checkout(&e);
+    reviewer_record(&e.market(), REVIEWER, 12, Some(4.25));
+    let id = "S T$X";
+    reviewed(&e, id, "standard", "APPROVE");
+    let c = e.ok("central", &["task", "collect", id, "--proof"]);
+    let o = run_printed(&e, &c["settle"]);
+    assert_eq!(o.status.code(), Some(0), "{}", line(&o));
 }
 
 fn settle_from_a_review_loop_task_runs_the_printed_command() {
