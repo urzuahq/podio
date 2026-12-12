@@ -804,6 +804,45 @@ pub(crate) fn reread_panel(row: &Value, meta: &Map<String, Value>) -> Result<Val
         .ok_or_else(|| "the provider reported no panel review".to_string())
 }
 
+/// The settlement a delegator files for an approved review: the chosen submission's worker and
+/// pull request, and the review cited as the settle check expects, with no receipts. Null until a
+/// review approves one submission whose pull request is known.
+fn settlement_draft(id: &str, row: &Value) -> (Value, Value) {
+    let review = &row["review"];
+    let cited = if review["panel"].is_array() {
+        json!({"panel": review["panel"], "submission": review["submission"]})
+    } else if review["reviewer"].is_string() {
+        json!({"reviewer": review["reviewer"], "submission": review["submission"]})
+    } else {
+        return (Value::Null, Value::Null);
+    };
+    let chosen = row["candidates"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|c| {
+            review["verdict"] == "approve"
+                && review["submission"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty() && c["submission"] == s)
+        });
+    let Some(c) = chosen else {
+        return (Value::Null, Value::Null);
+    };
+    let repo = c["repo"].as_str().unwrap_or_default();
+    let head = c["head"].as_str().unwrap_or_default();
+    let draft = json!({
+        "settlement": 1, "task": id, "at": podio_state::now(), "agent": {"id": c["worker"]},
+        "outcome": "done", "summary": "",
+        "pr": {"url": c["pr"], "head": head},
+        "review": cited,
+    });
+    (
+        draft,
+        json!(format!("podio settle <file> --pr {repo}@{head}")),
+    )
+}
+
 fn collect(id: &str, ctx: &Ctx) -> Result<(), Failure> {
     let (row, strategy, handle) = followed(id, ctx)?;
     let provider = strategy
@@ -946,9 +985,11 @@ fn collect(id: &str, ctx: &Ctx) -> Result<(), Failure> {
             r.insert("state".into(), json!("collected"));
         }
     })?;
+    let (settlement, settle) = settlement_draft(id, &row);
     out(&json!({
         "ok": true, "id": id, "attempt": row["attempt"], "strategy": strategy.name,
         "handle": handle, "state": row["state"], "market_state": market_state,
+        "settlement": settlement, "settle": settle,
         "deliverable": row["deliverable"], "candidates": row["candidates"],
         "payout": reply["payout"], "review": row.get("review"), "panel": row.get("panel"),
         "reviewer_trust": row.get("reviewer_trust"), "floor": floor,
