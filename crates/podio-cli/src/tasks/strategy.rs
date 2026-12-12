@@ -201,10 +201,10 @@ fn appeal_window(
     evaluator: bool,
 ) -> Result<Option<String>, String> {
     let key = format!("strategies.{name}.networks.{network}.appeal_window");
+    // The checked value is what's sent: f64 Display is plain decimal (24.0 prints 24).
     let hours = match v {
         Value::Null => return Ok(None),
-        Value::String(s) => s.clone(),
-        // f64 Display is plain decimal: 1e-7 prints 0.0000001 and 24.0 prints 24.
+        Value::String(s) => s.parse::<f64>().map(|h| h.to_string()).unwrap_or_default(),
         Value::Number(n) => n.as_f64().map(|h| h.to_string()).unwrap_or_default(),
         _ => String::new(),
     };
@@ -447,6 +447,10 @@ mod tests {
         assert_eq!(
             window(json!({"evaluator": ev, "appeal_window": 0.0005})),
             Ok(Some("0.0005".into()))
+        );
+        assert_eq!(
+            window(json!({"evaluator": ev, "appeal_window": "720.00000000000000000001"})),
+            Ok(Some("720".into()))
         );
         assert_eq!(
             window(json!({"evaluator": ev, "appeal_window": 720})),
