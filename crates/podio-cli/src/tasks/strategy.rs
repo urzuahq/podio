@@ -41,6 +41,10 @@ pub(crate) struct TaskMarket {
     pub reject_fee_bps: u64,
     /// The loop chains a fresh work task once one runs out of revisions, instead of refunding.
     pub new_task: bool,
+    /// Competing entries a ranked run asks for before its ranking review; None runs no ranking.
+    pub entries: Option<u64>,
+    /// Whole hours the entries step stays open.
+    pub entries_hours: u64,
 }
 
 /// The rounds one work task takes on Task Market: its terms allow 2 revisions.
@@ -309,6 +313,8 @@ pub(crate) fn resolve(
                         .as_u64()
                         .unwrap_or(2000),
                     new_task: value(meta, name, "review_loop.on_exhausted")? == "new_task",
+                    entries: value(meta, name, "entries")?.as_u64(),
+                    entries_hours: value(meta, name, "entries_hours")?.as_u64().unwrap_or(1),
                     network,
                 })
             };
@@ -362,6 +368,8 @@ mod tests {
                 max_rounds: 0,
                 reject_fee_bps: 2000,
                 new_task: false,
+                entries: None,
+                entries_hours: 1,
             }))
         );
         assert_eq!(s.timeout, Duration::from_secs(300));
@@ -399,6 +407,8 @@ mod tests {
                 max_rounds: 0,
                 reject_fee_bps: 2000,
                 new_task: false,
+                entries: None,
+                entries_hours: 1,
             }))
         );
         assert_eq!(
@@ -512,6 +522,8 @@ mod tests {
                 max_rounds: 0,
                 reject_fee_bps: 2000,
                 new_task: false,
+                entries: None,
+                entries_hours: 1,
             }
         );
         assert_eq!(

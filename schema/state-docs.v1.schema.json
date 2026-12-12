@@ -746,7 +746,52 @@
             "window_hours": {"type": "integer", "minimum": 24, "maximum": 720},
             "worst_case": {"type": "string", "minLength": 1},
             "on_exhausted": {"enum": ["new_task"]},
-            "rewards": {"type": "integer", "minimum": 1, "maximum": 10}
+            "rewards": {"type": "integer", "minimum": 1, "maximum": 10},
+            "ranked": {
+              "type": "object",
+              "required": ["entries", "entries_hours"],
+              "properties": {
+                "entries": {"type": "integer", "minimum": 2, "maximum": 10},
+                "entries_hours": {"type": "integer", "minimum": 1, "maximum": 720}
+              },
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false
+        },
+        "ranking": {
+          "type": ["object", "null"],
+          "required": ["trust"],
+          "properties": {"trust": {"const": "untrusted_data"}}
+        },
+        "finality": {
+          "type": ["object", "null"],
+          "properties": {
+            "final": {"type": "boolean"},
+            "verdict_at_derived": {"type": ["string", "null"]},
+            "appeal_window_secs": {"type": ["integer", "null"]},
+            "finalized": {"type": "boolean"},
+            "appeal_unavailable_reason": {"type": ["string", "null"]},
+            "submission_count": {"type": ["integer", "null"]},
+            "appeal_deadline": {"type": ["string", "null"]},
+            "finalized_at": {"type": ["string", "null"]},
+            "appealPossible": {"type": "boolean"}
+          },
+          "additionalProperties": false
+        },
+        "entries_payout": {
+          "type": ["object", "null"],
+          "required": ["proposal", "at", "by"],
+          "properties": {
+            "state": {"enum": ["sending", "sent"]},
+            "sent": {"type": "boolean"},
+            "released_by": {"type": "string"},
+            "proposal": {},
+            "ref": {},
+            "paid": {},
+            "key": {"type": "string"},
+            "at": {"$ref": "#/$defs/time"},
+            "by": {"type": "string"}
           },
           "additionalProperties": false
         },

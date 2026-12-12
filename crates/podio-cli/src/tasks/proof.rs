@@ -72,22 +72,74 @@ fn text<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
 }
 
-/// Each round of a review loop as its verdict and the head it reviewed.
+/// Each round of a review loop as its verdict and the head it reviewed; a ranked run's ranking is
+/// round 0, at the winning entry's head.
 fn rounds(row: &Value) -> Option<Value> {
     let rounds = row["review_rounds"].as_array()?;
+    let winner = &row["ranking"]["winner"];
+    let ranked = winner
+        .is_object()
+        .then(|| json!({"round": 0, "verdict": "ranked", "head": winner["head"]}));
     Some(Value::Array(
-        rounds
-            .iter()
-            .map(|r| {
+        ranked
+            .into_iter()
+            .chain(rounds.iter().map(|r| {
                 let reviews = r["reviews"].as_array().map_or(&[][..], Vec::as_slice);
                 let verdict = match reviews {
                     [one] => one["verdict"].clone(),
                     _ => r["step_verdict"].clone(),
                 };
                 json!({"round": r["round"], "verdict": verdict, "head": r["head"]})
-            })
+            }))
             .collect(),
     ))
+}
+
+/// A ranked run's certificate: who ranked (one reviewer, or the panel members whose agreement
+/// counted, with the quorum), the floor result, the entries, the winner and whether the build
+/// was hired to it. The ranked list, findings and member detail stay out.
+fn ranking(row: &Value, checks: &Checks) -> Value {
+    let rk = &row["ranking"];
+    let mut v = Map::new();
+    if rk["panel"].is_object() {
+        v.insert("panel".into(), rk["panel"]["agreement"]["members"].clone());
+        v.insert(
+            "quorum".into(),
+            json!({"needed": rk["panel"]["quorum"], "met": checks.get("rank_quorum_met")}),
+        );
+    } else {
+        v.insert("reviewer".into(), rk["review"]["reviewer"].clone());
+    }
+    v.insert(
+        "floor_cleared".into(),
+        json!(checks.get("rank_floor_cleared")),
+    );
+    v.insert(
+        "entries".into(),
+        json!(rk["entries"].as_array().map_or(0, Vec::len)),
+    );
+    v.insert("winner".into(), rk["winner"]["worker"].clone());
+    v.insert(
+        "hired".into(),
+        json!({"worker": rk["hire"]["worker"], "is_winner": checks.get("winner_hired")}),
+    );
+    Value::Object(v)
+}
+
+/// The entries bounty's payout to rank 1, and how `payout_matches` matches it.
+fn entries_payout(row: &Value) -> Value {
+    let pay = &row["ranking"]["payout"];
+    let paid = &pay["paid"];
+    let mut v = json!({
+        "to": if paid["to"].is_string() { paid["to"].clone() } else { row["ranking"]["winner"]["worker"].clone() },
+        "state": if paid["to"].is_string() { json!("paid") } else { pay["status"].clone() },
+        "paid": paid["amount"], "receipt": paid["ref"],
+        "match": "rank 1's worker and entry, full reward",
+    });
+    if !paid["to"].is_string() && pay["hold_until"].is_string() {
+        v["hold_until"] = pay["hold_until"].clone();
+    }
+    v
 }
 
 fn chosen(row: &Value) -> &Value {
@@ -166,6 +218,25 @@ pub(crate) fn view(
         "checks": checks.to_value(),
         "ok": checks.passed(),
     });
+    let f = &row["finality"];
+    if f.is_object() {
+        proof["finality"] = json!({
+            "final": f["final"], "verdict_at_derived": f["verdict_at_derived"],
+            "appeal_deadline": f["appeal_deadline"], "finalized_at": f["finalized_at"],
+            "appealPossible": f["appealPossible"],
+        });
+        proof["submission_count"] = if f["submission_count"].is_u64() {
+            f["submission_count"].clone()
+        } else {
+            json!(row["candidates"].as_array().map_or(0, Vec::len))
+        };
+        proof["payout"]["match"] = json!("the award's worker and submission, full reward");
+    }
+    if review::is_ranked(row) {
+        proof["ranking"] = ranking(row, checks);
+        proof["payout"]["match"] = json!("approved build's worker and submission, full reward");
+        proof["payout"]["entries"] = entries_payout(row);
+    }
     if !failed.is_empty() {
         proof["failed"] = json!(failed);
     }

@@ -376,6 +376,62 @@ fn main() {
             "a_proposal_other_than_the_panels_agreement_is_refused",
             a_proposal_other_than_the_panels_agreement_is_refused,
         ),
+        (
+            "a_ranked_strategy_posts_entries_a_ranking_and_a_hired_build",
+            a_ranked_strategy_posts_entries_a_ranking_and_a_hired_build,
+        ),
+        (
+            "a_strategy_without_entries_posts_what_it_did",
+            a_strategy_without_entries_posts_what_it_did,
+        ),
+        (
+            "a_ranked_run_ranks_hires_builds_and_accepts_on_its_proof",
+            a_ranked_run_ranks_hires_builds_and_accepts_on_its_proof,
+        ),
+        (
+            "accept_releases_a_held_entries_payout_first",
+            accept_releases_a_held_entries_payout_first,
+        ),
+        (
+            "a_build_not_hired_to_rank_one_is_refused",
+            a_build_not_hired_to_rank_one_is_refused,
+        ),
+        (
+            "a_ranking_panel_without_quorum_releases_nothing",
+            a_ranking_panel_without_quorum_releases_nothing,
+        ),
+        (
+            "a_ranking_panel_with_quorum_is_certified",
+            a_ranking_panel_with_quorum_is_certified,
+        ),
+        (
+            "a_moved_build_head_is_not_paid",
+            a_moved_build_head_is_not_paid,
+        ),
+        (
+            "a_build_paid_while_entries_are_held_waits_without_a_mismatch",
+            a_build_paid_while_entries_are_held_waits_without_a_mismatch,
+        ),
+        (
+            "a_paid_entries_payout_stays_spent_after_a_cancel",
+            a_paid_entries_payout_stays_spent_after_a_cancel,
+        ),
+        (
+            "an_evaluator_award_that_is_final_settles_without_a_second_payment",
+            an_evaluator_award_that_is_final_settles_without_a_second_payment,
+        ),
+        (
+            "an_evaluator_verdict_not_yet_final_does_not_settle",
+            an_evaluator_verdict_not_yet_final_does_not_settle,
+        ),
+        (
+            "an_evaluator_reject_settles_nothing",
+            an_evaluator_reject_settles_nothing,
+        ),
+        (
+            "an_evaluator_award_among_three_entries_is_the_delivered_head",
+            an_evaluator_award_among_three_entries_is_the_delivered_head,
+        ),
     ];
     let filter: Vec<String> = std::env::args()
         .skip(1)
@@ -925,11 +981,140 @@ mod mock {
             fs::write(path(dir, kind, id), v.to_string()).unwrap();
         }
 
+        /// A panel reviewer as the market takes it: 2 to 10 distinct wallets, a quorum from a
+        /// majority up to all, and no track record.
+        fn panel_ok(r: &Value) -> Result<(), String> {
+            let wallets: Vec<String> = r["wallets"]
+                .as_array()
+                .map(|w| {
+                    w.iter()
+                        .filter_map(|x| x.as_str().map(str::to_lowercase))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let n = wallets.len();
+            if !(2..=10).contains(&n) {
+                return Err("panel_wallet_count: a panel has 2 to 10 wallets".into());
+            }
+            let mut distinct = wallets;
+            distinct.sort();
+            distinct.dedup();
+            if distinct.len() != n {
+                return Err("panel_duplicate_wallet: a panel names a wallet twice".into());
+            }
+            let q = r["quorum"].as_u64().unwrap_or(0) as usize;
+            if q < n / 2 + 1 || q > n {
+                return Err("panel_quorum_range: quorum is a majority up to all".into());
+            }
+            if r.get("requireTrackRecord").is_some() {
+                return Err("requireTrackRecord isn't available on a panel".into());
+            }
+            Ok(())
+        }
+
+        /// A ranked run as the market validated it live: an `entries` bounty gated by `rank`,
+        /// which opens when the entries close, then a review loop whose work is a reserved hire
+        /// of the entries' winner. Durations are whole hours from 1, and a loop step names no
+        /// evaluator.
+        fn ranked(doc: &Value) -> Result<(), String> {
+            let top = doc["steps"]["steps"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            let [entries, rank, l] = top.as_slice() else {
+                return Err("a ranked run is entries, rank and a review loop".into());
+            };
+            let whole = |t: &Value| t["duration"].as_u64().is_some_and(|h| h >= 1);
+            let e = &entries["task"];
+            if entries["id"] != "entries" || e["mode"] != "bounty" || !whole(e) {
+                return Err("invalid_step: entries is a bounty of whole hours".into());
+            }
+            if e["payoutGate"]["gatedBy"] != "rank" {
+                return Err("payout_gate: the entries aren't gated by the rank step".into());
+            }
+            let r = &rank["reviewer"];
+            let reviewer_ok = |r: &Value| match r["kind"].as_str() {
+                Some("nominated") => {
+                    let w = r["wallet"].as_str().unwrap_or_default();
+                    if w.len() == 42 && w.starts_with("0x") {
+                        Ok(())
+                    } else {
+                        Err("a nominated reviewer names one wallet".to_string())
+                    }
+                }
+                Some("panel") => panel_ok(r),
+                _ => Err("invalid_reviewer: nominated or panel".to_string()),
+            };
+            reviewer_ok(r)?;
+            if rank["id"] != "rank"
+                || rank["startWhen"] != "closed"
+                || rank["payout"] != "auto"
+                || rank["reviewAccept"] != "auto"
+                || rank["task"]["mode"] != "claim"
+                || !whole(&rank["task"])
+                || !rank["inputs"]
+                    .as_array()
+                    .is_some_and(|i| i.contains(&json!("entries")))
+            {
+                return Err(
+                    "invalid_step: rank starts when the entries close and pays itself".into(),
+                );
+            }
+            if l["pattern"] != "reviewLoop" {
+                return Err("the third step is a review loop".into());
+            }
+            if l.to_string().contains("\"evaluator\"") {
+                return Err("loop_evaluator: a loop step can't name an evaluator".into());
+            }
+            let rounds = l["maxRounds"].as_u64().unwrap_or(0);
+            if !(1..=10).contains(&rounds) {
+                return Err("invalid_bound: maxRounds is an integer from 1 to 10".into());
+            }
+            if rounds > 3 && l["onExhausted"] != "newTask" {
+                return Err(
+                    "review_loop_revision_rounds: maxRounds past 3 needs onExhausted newTask"
+                        .into(),
+                );
+            }
+            let w = &l["work"];
+            if w["id"] != "build"
+                || w["hireWinnerOf"] != "entries"
+                || w["task"]["mode"] != "claim"
+                || w["task"]["payoutGate"]["gatedBy"] != "review"
+                || !whole(&w["task"])
+            {
+                return Err(
+                    "invalid_step: build hires the entries' winner, gated by review".into(),
+                );
+            }
+            let v = &l["review"];
+            if v["reviewAccept"] != "auto" || v["payout"] != "confirm" || !whole(&v["task"]) {
+                return Err(
+                    "review_loop_revision_mode: the loop review is accepted by the runner".into(),
+                );
+            }
+            reviewer_ok(&v["reviewer"])?;
+            let window = l["reviewWindowHours"].as_u64().unwrap_or(0);
+            if !(24..=720).contains(&window) || window < v["task"]["duration"].as_u64().unwrap_or(0)
+            {
+                return Err("review_loop_review_window: the window must cover the review".into());
+            }
+            Ok(())
+        }
+
         fn document(args: &[String]) -> Result<Value, String> {
             let file = flag(args, "--file").ok_or("--file is required")?;
             let doc: Value =
                 serde_json::from_str(&fs::read_to_string(file).map_err(|e| e.to_string())?)
                     .map_err(|e| format!("The file is not valid JSON: {e}"))?;
+            let top = doc["steps"]["steps"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            if top.iter().any(|s| s["pattern"] == "reviewLoop") {
+                ranked(&doc)?;
+                return Ok(doc);
+            }
             let steps = match doc["steps"]["pattern"].as_str() {
                 Some("reviewLoop") => {
                     let l = &doc["steps"];
@@ -1050,8 +1235,35 @@ mod mock {
                         return fail("Workflow not found");
                     };
                     let id = uuid(&format!("run {}", key.unwrap_or("fresh")));
+                    let steps = &w["document"]["steps"];
+                    let ranked = steps["steps"][2]["pattern"] == "reviewLoop";
+                    if read(dir, "runs", &id).is_none() && ranked {
+                        let e = &steps["steps"][0]["task"];
+                        let task = format!(
+                            "0x{:x}",
+                            Sha256::digest(format!("entries of {id}").as_bytes())
+                        );
+                        save(
+                            dir,
+                            &json!({
+                                "id": task, "chainId": 84532, "referenceCode": format!("TSK-{}", task[2..10].to_uppercase()),
+                                "requester": "0x0000000000000000000000000000000000000001",
+                                "description": e["description"], "reward": e["reward"],
+                                "status": "open", "phase": "active", "mode": "bounty",
+                                "evaluator": null, "verdictType": null, "trackRecord": e["trackRecord"],
+                                "awards": [], "submissions": [],
+                            }),
+                        );
+                        write(
+                            dir,
+                            "runs",
+                            &id,
+                            &json!({"runId": id, "workflowId": workflow, "status": "running",
+                            "work_step": "build", "entries": task, "rank": null, "works": [],
+                            "work": null, "review": null, "proposals": [], "recommendation": null}),
+                        );
+                    }
                     if read(dir, "runs", &id).is_none() {
-                        let steps = &w["document"]["steps"];
                         let work = if steps["pattern"] == "reviewLoop" {
                             &steps["work"]["task"]
                         } else {
@@ -1086,15 +1298,26 @@ mod mock {
                             .as_array()
                             .cloned()
                             .unwrap_or_else(|| vec![r["work"].clone()]);
-                        let mut steps: Vec<Value> = works
+                        let step_id = r["work_step"].as_str().unwrap_or("work");
+                        let mut steps: Vec<Value> = Vec::new();
+                        if let Some(e) = r["entries"].as_str() {
+                            steps.push(json!({"key": "entries", "stepId": "entries", "kind": "task",
+                                              "status": if r["rank"].is_null() { "open" } else { "closed" },
+                                              "taskId": e}));
+                        }
+                        if !r["rank"].is_null() {
+                            steps.push(json!({"key": "rank", "stepId": "rank", "kind": "task",
+                                              "status": r["rank_status"], "taskId": r["rank"],
+                                              "autoAccept": r["rank_auto_accept"]}));
+                        }
+                        steps.extend(works
                             .iter()
                             .enumerate()
                             .map(|(i, t)| {
-                                json!({"key": format!("work[round={}]", i * 3 + 1), "stepId": "work",
+                                json!({"key": format!("{step_id}[round={}]", i * 3 + 1), "stepId": step_id,
                                        "kind": "task", "status": "open", "taskId": t,
                                        "parentTaskId": if i == 0 { Value::Null } else { works[i - 1].clone() }})
-                            })
-                            .collect();
+                            }));
                         if let Some(rounds) = r["rounds"].as_array() {
                             for (i, x) in rounds.iter().enumerate() {
                                 steps.push(json!({
@@ -1428,6 +1651,7 @@ fn award(market: &Path, task: &str, submission: Option<&str>, worker: &str) {
         "workerAddress": worker.to_lowercase(), "workerAgentId": "10476", "rank": 1,
         "isPrimary": true, "grossAmount": t["reward"], "workerPayment": t["reward"],
         "settlementTxHash": "0x39794204a7cf5c379e06ac92880e546a97a429add6bdf4f7f2a2b243b5809d13",
+        "settledAt": "2026-12-11T12:05:00.000Z",
         "submissionId": submission,
     }]);
     mock::save(market, &t);
@@ -1438,6 +1662,19 @@ fn evaluate(market: &Path, task: &str, evaluator: &str, verdict: &str) {
     let mut t = mock::load(market, task).unwrap();
     t["evaluator"] = json!(evaluator);
     t["verdictType"] = json!(verdict);
+    t["verdictScore"] = json!(1000);
+    t["appealWindow"] = json!(86400);
+    t["appealDeadline"] = json!("2026-12-11T12:00:00.000Z");
+    t["disputeResolver"] = json!("0x00000000000000000000000000000000000000d1");
+    t["workerVisibility"] =
+        json!({"hooks": [], "payoutCanBeReduced": false, "appealPossible": true});
+    mock::save(market, &t);
+}
+
+/// The verdict on `task` was given just now: its appeal window is open and nothing is final.
+fn not_final(market: &Path, task: &str) {
+    let mut t = mock::load(market, task).unwrap();
+    t["appealDeadline"] = json!("2099-01-02T00:00:00.000Z");
     mock::save(market, &t);
 }
 
@@ -2672,7 +2909,12 @@ fn a_review_above_the_floor_verifies() {
         .collect();
     assert_eq!(
         steps,
-        [("pr", true), ("review", true), ("reviewer_floor", true)],
+        [
+            ("pr", true),
+            ("review", true),
+            ("reviewer_floor", true),
+            ("verdict_final", true)
+        ],
         "{record}"
     );
     assert_eq!(
@@ -7455,4 +7697,1082 @@ fn accept_twice_pays_once() {
     );
     assert_eq!(e.adapter_calls("confirm").len(), 1, "paid once");
     assert_eq!(settlement_records(&e).len(), 1, "settled once");
+}
+
+const UNRANKED_ONE: &str = "947ee3c4b07cff479a2e28a5aff36ec5a51ef0c244a3d7725ec74b0ec41b02f8";
+const UNRANKED_LOOP: &str = "02df69eae50f648c12e7dee3ab14ed1d040712a71f137179e9fd812fd895d40b";
+const UNRANKED_PANEL: &str = "793ef4a282d81e12c3611c227e0271c314e561ab04ef3f7e379d5bfa192fa62c";
+const THIRD: &str = "0x00000000000000000000000000000000000000c0";
+const RANK_FINDING: &str = "the symlink check misses hard links";
+
+/// The `wf` strategy as a ranked run of `entries` entries and a two-round chaining loop, its
+/// standard class ranked and reviewed by `REVIEWER`, nominated.
+fn use_ranked(e: &Env, entries: &str) {
+    use_loop(e, "2");
+    for (k, v) in [
+        ("strategies.wf.entries", entries),
+        ("strategies.wf.review_loop.on_exhausted", "new_task"),
+        ("strategies.wf.trust.classes.standard.reviewer", "named"),
+        ("strategies.wf.trust.classes.standard.reviewers", REVIEWER),
+    ] {
+        e.ok("central", &["config", "set", k, v]);
+    }
+    reviewer_record(&e.market(), REVIEWER, 12, Some(4.25));
+}
+
+/// A ranked run whose guarded class is ranked and reviewed by `PANEL`, `quorum` agreeing.
+fn use_ranked_panel(e: &Env, quorum: &str) {
+    use_panel(e, quorum);
+    for (k, v) in [
+        ("strategies.wf.review_loop.max_rounds", "2"),
+        ("strategies.wf.review_loop.on_exhausted", "new_task"),
+        ("strategies.wf.entries", "3"),
+    ] {
+        e.ok("central", &["config", "set", k, v]);
+    }
+}
+
+/// `WORKER`, `OTHER` and `THIRD` enter pull requests 7, 8 and 9; their submissions in order.
+fn enter(e: &Env, run: &str) -> Vec<String> {
+    let entries = run_of(e, run)["entries"].as_str().unwrap().to_string();
+    [(7, WORKER), (8, OTHER), (9, THIRD)]
+        .iter()
+        .map(|(pr, who)| worker_submits(&e.market(), &entries, "example/app", *pr, who))
+        .collect()
+}
+
+/// The ranking review: each `(reviewer, ranking)` delivers its recommendation, rank 1 paid in
+/// full with findings for it. As the market's runner does at the rank step's deadline, a ranking
+/// that stands (the nominated reviewer's, or `quorum` members' on the same rank 1) is accepted:
+/// the entries' payout to rank 1 is proposed under its 24-hour hold and the build opens as a
+/// reserved hire offered to rank 1, or to `hire` when a test says. Returns the build task.
+fn rank(
+    e: &Env,
+    run: &str,
+    votes: &[(&str, Vec<String>)],
+    quorum: usize,
+    hire: Option<&str>,
+) -> Option<String> {
+    let mut r = run_of(e, run);
+    let entries = r["entries"].as_str().unwrap().to_string();
+    let et = mock::load(&e.market(), &entries).unwrap();
+    let worker_of = |sub: &str| {
+        et["submissions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == sub)
+            .map(|s| s["workerAddress"].as_str().unwrap().to_string())
+            .unwrap()
+    };
+    let task = format!(
+        "0x{:x}",
+        Sha256::digest(format!("rank of {run}").as_bytes())
+    );
+    let subs: Vec<Value> = votes
+        .iter()
+        .enumerate()
+        .map(|(i, (who, ranking))| {
+            let doc = json!({"ranking": ranking, "payout": [{"submissionId": ranking[0], "share": 10000}],
+                             "findings": [{"id": "r1", "level": "must", "text": RANK_FINDING}],
+                             "rationale": "Ranked at each entry's head."});
+            json!({"id": format!("rk-{i}"), "workerAddress": who, "workerAgentId": "9",
+                   "submittedAt": format!("2026-12-11T0{i}:00:00.000Z"), "rejectedAt": null,
+                   "artifacts": [{"id": format!("rka-{i}"), "submissionId": format!("rk-{i}"),
+                       "workerAddress": who, "role": "attachment", "kind": "file",
+                       "fileName": "payout-recommendation.json", "mimeType": "application/json",
+                       "mock_content": doc.to_string()}]})
+        })
+        .collect();
+    mock::save(
+        &e.market(),
+        &json!({"id": task, "status": "completed", "phase": "resolved", "mode": "claim",
+                "reward": "200000", "evaluator": null, "verdictType": null, "awards": [],
+                "submissions": subs}),
+    );
+    let firsts: Vec<&String> = votes.iter().map(|(_, rk)| &rk[0]).collect();
+    let agreed = firsts
+        .iter()
+        .find(|f| firsts.iter().filter(|g| g == f).count() >= quorum)
+        .map(|f| (*f).clone());
+    r["rank"] = json!(task);
+    r["rank_status"] = json!(if agreed.is_some() {
+        "accepted"
+    } else {
+        "failed"
+    });
+    r["rank_auto_accept"] = json!({"at": "2026-12-11T09:00:00.000Z",
+        "result": if agreed.is_some() { "accepted".to_string() } else { format!("refused: no {quorum} reviewers named the same rank 1") }});
+    let Some(winner) = agreed else {
+        mock::workflow::write(&e.market(), "runs", run, &r);
+        return None;
+    };
+    let worker = worker_of(&winner);
+    let n = r["proposals"].as_array().unwrap().len();
+    r["proposals"].as_array_mut().unwrap().push(json!({
+        "proposalId": mock::workflow::uuid(&format!("proposal {run} {n}")), "runId": run,
+        "status": "pending", "mode": "auto", "kind": "payout", "reason": null,
+        "gatedStep": "entries", "reviewStep": "rank", "taskId": entries, "reviewTaskId": task,
+        "holdUntil": "2026-12-12T09:00:00.000Z",
+        "accept": {"taskId": entries, "winners": [{"submissionId": winner, "worker": worker, "share": 10000}]},
+        "refund": null,
+    }));
+    let build = format!(
+        "0x{:x}",
+        Sha256::digest(format!("build of {run}").as_bytes())
+    );
+    mock::save(
+        &e.market(),
+        &json!({"id": build, "status": "open", "phase": "active", "mode": "claim",
+                "reward": et["reward"], "evaluator": null, "verdictType": null, "awards": [],
+                "submissions": [],
+                "hire": {"kind": "reserved", "worker": hire.unwrap_or(&worker), "state": "offered"}}),
+    );
+    r["works"] = json!([build]);
+    r["work"] = json!(build);
+    mock::workflow::write(&e.market(), "runs", run, &r);
+    Some(build)
+}
+
+/// `hires accept` on the build, as `who`: only the worker the hire is offered to may take it.
+fn hire_accept(e: &Env, build: &str, who: &str) -> Result<(), String> {
+    let mut t = mock::load(&e.market(), build).unwrap();
+    let offered = t["hire"]["worker"].as_str().unwrap();
+    if !offered.eq_ignore_ascii_case(who) {
+        return Err("not_hired_worker".into());
+    }
+    t["hire"]["state"] = json!("accepted");
+    t["status"] = json!("claimed");
+    mock::save(&e.market(), &t);
+    Ok(())
+}
+
+/// A ranked run of three entries through the ranking, `builder` taking the build hire `hire`
+/// offers (rank 1 when None) and two loop rounds, a revise then an accept. Returns the run.
+fn ranked_built(e: &Env, id: &str, hire: Option<&str>, builder: &str) -> String {
+    let d = line(&dispatch_wf(e, id, &json!({})));
+    assert_eq!(d["ok"], true, "{d}");
+    let run = d["handle"].as_str().unwrap().to_string();
+    let s = enter(e, &run);
+    let build = rank(
+        e,
+        &run,
+        &[(REVIEWER, vec![s[0].clone(), s[2].clone(), s[1].clone()])],
+        1,
+        hire,
+    )
+    .unwrap();
+    hire_accept(e, &build, builder).unwrap();
+    worker_submits(&e.market(), &build, "example/app", 7, builder);
+    let findings =
+        json!([{"id": "f1", "level": "must", "text": "extract() still follows symlinks"}]);
+    loop_round(e, &run, 1, &revise(&findings), false);
+    let sub = worker_submits(&e.market(), &build, "example/app", 7, builder);
+    loop_round(
+        e,
+        &run,
+        2,
+        &json!({"payout": [{"submissionId": sub, "share": 10000}], "ranking": [],
+                "verdict": "accept", "resolved": ["f1"], "rationale": "Symlinks are refused now."}),
+        true,
+    );
+    run
+}
+
+fn a_ranked_strategy_posts_entries_a_ranking_and_a_hired_build() {
+    let e = Env::new("ranked-doc");
+    use_ranked(&e, "3");
+    let file = e.task_file(
+        "R-0",
+        &json!({"reward": {"amount": "1.5", "currency": "OUSD"}}),
+    );
+    let dry = |e: &Env| {
+        e.ok(
+            "central",
+            &[
+                "task",
+                "dispatch",
+                &file,
+                "--strategy",
+                "wf",
+                "--domain",
+                "api",
+                "--dry-run",
+            ],
+        )
+    };
+    let d = dry(&e);
+    let steps = &d["document"]["steps"];
+    assert_eq!(steps["pattern"], "sequence", "{d}");
+    let [entries, rank, l] = steps["steps"].as_array().unwrap().as_slice() else {
+        panic!("three steps: {d}");
+    };
+    assert_eq!(
+        (
+            &entries["id"],
+            &entries["outputs"],
+            &entries["task"]["mode"]
+        ),
+        (&json!("entries"), &json!(["entries"]), &json!("bounty")),
+        "{d}"
+    );
+    assert_eq!(
+        (
+            &entries["task"]["payoutGate"],
+            &entries["task"]["duration"],
+            &entries["task"]["reward"]
+        ),
+        (&json!({"gatedBy": "rank"}), &json!(1), &json!("1500000")),
+        "{d}"
+    );
+    let nominated = json!({"kind": "nominated", "wallet": REVIEWER});
+    assert_eq!(
+        (
+            &rank["id"],
+            &rank["startWhen"],
+            &rank["payout"],
+            &rank["reviewAccept"],
+            &rank["reviewer"]
+        ),
+        (
+            &json!("rank"),
+            &json!("closed"),
+            &json!("auto"),
+            &json!("auto"),
+            &nominated
+        ),
+        "{d}"
+    );
+    assert_eq!(
+        (&rank["inputs"], &rank["outputs"], &rank["task"]["mode"]),
+        (&json!(["entries"]), &json!(["ranking"]), &json!("claim")),
+        "{d}"
+    );
+    let brief = rank["task"]["description"].as_str().unwrap();
+    for needle in [
+        "`ranking`",
+        "best first",
+        "full share",
+        "`findings`",
+        "round 0",
+        "3 competing entries",
+    ] {
+        has(brief, needle);
+    }
+    assert_eq!(
+        (
+            &l["pattern"],
+            &l["maxRounds"],
+            &l["onRevise"],
+            &l["onExhausted"],
+            &l["newTaskWorker"],
+            &l["onReject"]
+        ),
+        (
+            &json!("reviewLoop"),
+            &json!(2),
+            &json!("revision"),
+            &json!("newTask"),
+            &json!("same"),
+            &json!("failStep")
+        ),
+        "{d}"
+    );
+    let build = &l["work"];
+    assert_eq!(
+        (
+            &build["id"],
+            &build["hireWinnerOf"],
+            &build["inputs"],
+            &build["outputs"]
+        ),
+        (
+            &json!("build"),
+            &json!("entries"),
+            &json!(["entries", "ranking"]),
+            &json!(["code"])
+        ),
+        "{d}"
+    );
+    assert_eq!(
+        (&build["task"]["mode"], &build["task"]["payoutGate"]),
+        (&json!("claim"), &json!({"gatedBy": "review"})),
+        "{d}"
+    );
+    has(
+        build["task"]["description"].as_str().unwrap(),
+        "Bring your winning entry to the rubric",
+    );
+    let review = &l["review"];
+    assert_eq!(
+        (
+            &review["reviewer"],
+            &review["reviewAccept"],
+            &review["payout"],
+            &review["inputs"],
+            &review["outputs"]
+        ),
+        (
+            &nominated,
+            &json!("auto"),
+            &json!("confirm"),
+            &json!(["entries", "code"]),
+            &json!(["findings"])
+        ),
+        "{d}"
+    );
+    has(
+        review["task"]["description"].as_str().unwrap(),
+        "`build` step",
+    );
+    assert_eq!(
+        (&l["reviewWindowHours"], &l["rejectFeeBps"]),
+        (&json!(108), &json!(2000)),
+        "{d}"
+    );
+    assert_eq!(
+        (&d["worst_case"], &d["review_loop"]["ranked"]),
+        (&json!("5.1"), &json!({"entries": 3, "entries_hours": 1})),
+        "the entries reward and ranking review, then two rewards and two reviews: {d}"
+    );
+    assert!(
+        d["unchecked"].to_string().contains("nominated reviewer"),
+        "{d}"
+    );
+
+    let r = line(&dispatch_wf(&e, "R-1", &json!({})));
+    assert_eq!(r["ok"], true, "the market takes the document: {r}");
+    assert_eq!(last_document(&e)["steps"]["steps"][2]["id"], "loop", "{r}");
+    let row = e.ok("central", &["task", "show", "R-1"]);
+    assert_eq!(row["review_loop"]["ranked"]["entries"], 3, "{row}");
+
+    e.ok(
+        "central",
+        &["config", "set", "strategies.wf.entries_hours", "6"],
+    );
+    assert_eq!(
+        dry(&e)["document"]["steps"]["steps"][0]["task"]["duration"],
+        6,
+        "entries_hours sets the entries step's duration"
+    );
+    e.refused("central", &["config", "set", "strategies.wf.entries", "11"]);
+    e.ok(
+        "central",
+        &[
+            "config",
+            "set",
+            "strategies.wf.trust.classes.standard.reviewer",
+            "any",
+        ],
+    );
+    let x = e.refused(
+        "central",
+        &[
+            "task",
+            "dispatch",
+            &file,
+            "--strategy",
+            "wf",
+            "--domain",
+            "api",
+            "--dry-run",
+        ],
+    );
+    has(&x, "nominated reviewer or a panel");
+    e.ok(
+        "central",
+        &[
+            "config",
+            "set",
+            "strategies.wf.trust.classes.standard.reviewer",
+            "named",
+        ],
+    );
+    e.ok(
+        "central",
+        &["config", "set", "strategies.wf.review_loop.max_rounds", "0"],
+    );
+    let x = e.refused(
+        "central",
+        &[
+            "task",
+            "dispatch",
+            &file,
+            "--strategy",
+            "wf",
+            "--domain",
+            "api",
+            "--dry-run",
+        ],
+    );
+    has(&x, "review_loop.max_rounds of 1 or more");
+
+    let p = Env::new("ranked-doc-panel");
+    use_ranked_panel(&p, "2");
+    let file = p.task_file(
+        "R-P",
+        &json!({"class": "guarded", "reward": {"amount": "1.5", "currency": "OUSD"}}),
+    );
+    let d = p.ok(
+        "central",
+        &[
+            "task",
+            "dispatch",
+            &file,
+            "--strategy",
+            "wf",
+            "--domain",
+            "api",
+            "--dry-run",
+        ],
+    );
+    let panel = json!({"kind": "panel", "wallets": PANEL, "quorum": 2});
+    let steps = &d["document"]["steps"]["steps"];
+    assert_eq!(steps[1]["reviewer"], panel, "{d}");
+    assert_eq!(steps[2]["review"]["reviewer"], panel, "{d}");
+    let r = line(&dispatch_wf(&p, "R-P1", &json!({"class": "guarded"})));
+    assert_eq!(r["ok"], true, "{r}");
+}
+
+/// A strategy without `entries` posts exactly the document it posted before ranked runs: the
+/// documents' digests were taken on the commit before them.
+fn a_strategy_without_entries_posts_what_it_did() {
+    let digest = |d: &Value| format!("{:x}", Sha256::digest(d["document"].to_string().as_bytes()));
+    let e = Env::new("unranked-doc");
+    use_project(&e);
+    reviewer_record(&e.market(), REVIEWER, 12, Some(4.25));
+    let file = e.task_file(
+        "U-0",
+        &json!({"reward": {"amount": "1.5", "currency": "OUSD"}}),
+    );
+    let dry = |e: &Env, file: &str| {
+        e.ok(
+            "central",
+            &[
+                "task",
+                "dispatch",
+                file,
+                "--strategy",
+                "wf",
+                "--domain",
+                "api",
+                "--dry-run",
+            ],
+        )
+    };
+    let one = dry(&e, &file);
+    e.ok(
+        "central",
+        &["config", "set", "strategies.wf.review_loop.max_rounds", "2"],
+    );
+    let looped = dry(&e, &file);
+    let p = Env::new("unranked-panel");
+    use_panel(&p, "2");
+    let file = p.task_file(
+        "U-1",
+        &json!({"class": "guarded", "reward": {"amount": "1.5", "currency": "OUSD"}}),
+    );
+    let panel = dry(&p, &file);
+    assert_eq!(
+        [digest(&one), digest(&looped), digest(&panel)],
+        [UNRANKED_ONE, UNRANKED_LOOP, UNRANKED_PANEL].map(String::from),
+        "{one}\n{looped}\n{panel}"
+    );
+    assert!(looped["review_loop"].get("ranked").is_none(), "{looped}");
+}
+
+fn a_ranked_run_ranks_hires_builds_and_accepts_on_its_proof() {
+    let e = Env::new("ranked-happy");
+    use_ranked(&e, "3");
+    merge_enabled(&e);
+    let d = line(&dispatch_wf(&e, "RK", &json!({})));
+    let run = d["handle"].as_str().unwrap().to_string();
+    let s = enter(&e, &run);
+    let c = e.ok("central", &["task", "collect", "RK"]);
+    assert_eq!(
+        (
+            c["ranking"]["entries"].as_array().unwrap().len(),
+            &c["ranking"]["winner"]
+        ),
+        (3, &Value::Null),
+        "{c}"
+    );
+    let x = e.refusal(&["task", "confirm-payout", "RK"]);
+    assert_eq!(
+        (&x["reason"], &x["sent"]),
+        (&json!("not_ranked"), &json!(false)),
+        "{x}"
+    );
+
+    let build = rank(
+        &e,
+        &run,
+        &[(REVIEWER, vec![s[0].clone(), s[2].clone(), s[1].clone()])],
+        1,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        hire_accept(&e, &build, OTHER),
+        Err("not_hired_worker".into()),
+        "only rank 1 takes the build"
+    );
+    hire_accept(&e, &build, WORKER).unwrap();
+    let c = e.ok("central", &["task", "collect", "RK"]);
+    let rk = &c["ranking"];
+    assert_eq!(
+        (
+            &rk["winner"]["submission"],
+            &rk["winner"]["worker"],
+            &rk["hire"]["state"]
+        ),
+        (&json!(s[0]), &json!(WORKER), &json!("accepted")),
+        "{c}"
+    );
+    assert_eq!(
+        rk["review"]["findings"][0]["text"], RANK_FINDING,
+        "round 0's findings: {c}"
+    );
+    assert_eq!(
+        (&rk["payout"]["status"], &rk["payout"]["hold_until"]),
+        (&json!("pending"), &json!("2026-12-12T09:00:00.000Z")),
+        "{c}"
+    );
+    assert_eq!(rk["trust"], "untrusted_data", "{c}");
+
+    let p = e.ok("central", &["task", "confirm-payout", "RK"]);
+    assert_eq!(
+        (&p["sent"], &p["paid"], &p["entries_payout"]["paid"]["to"]),
+        (&json!(true), &json!(true), &json!(WORKER.to_lowercase())),
+        "{p}"
+    );
+    let again = e.ok("central", &["task", "confirm-payout", "RK"]);
+    assert_eq!(
+        (&again["already"], &again["sent"]),
+        (&json!(true), &json!(false)),
+        "{again}"
+    );
+    assert_eq!(
+        market_calls(&e, &["payout", "confirm"]).len(),
+        1,
+        "one entries confirm"
+    );
+
+    worker_submits(&e.market(), &build, "example/app", 7, WORKER);
+    let findings =
+        json!([{"id": "f1", "level": "must", "text": "extract() still follows symlinks"}]);
+    loop_round(&e, &run, 1, &revise(&findings), false);
+    let sub = worker_submits(&e.market(), &build, "example/app", 7, WORKER);
+    loop_round(
+        &e,
+        &run,
+        2,
+        &json!({"payout": [{"submissionId": sub, "share": 10000}], "ranking": [],
+                "verdict": "accept", "resolved": ["f1"], "rationale": "Symlinks are refused now."}),
+        true,
+    );
+    let o = accept(&e, "RK", &[]);
+    assert_eq!(o.status.code(), Some(0), "{}", line(&o));
+    let x = line(&o);
+    assert_eq!(
+        (&x["ok"], &x["stage"], &x["paid"]),
+        (&json!(true), &json!("paid"), &json!(true)),
+        "{x}"
+    );
+    let p = &x["proof"];
+    assert_eq!(p["ok"], true, "{x}");
+    let checks = names(p);
+    for n in [
+        "rank_reviewer_named",
+        "rank_floor_cleared",
+        "winner_hired",
+        "review_approves_head",
+        "reviewer_named",
+        "floor_cleared",
+        "head_unmoved",
+        "payout_matches",
+    ] {
+        assert!(checks.iter().any(|c| c == n), "{n}: {x}");
+    }
+    assert!(
+        !checks.iter().any(|c| c == "rank_quorum_met"),
+        "no panel: {x}"
+    );
+    assert_eq!(
+        p["ranking"],
+        json!({"reviewer": REVIEWER, "floor_cleared": true, "entries": 3, "winner": WORKER,
+               "hired": {"worker": WORKER, "is_winner": true}}),
+        "{x}"
+    );
+    assert_eq!(
+        p["review"]["rounds"],
+        json!([{"round": 0, "verdict": "ranked", "head": HEAD},
+               {"round": 1, "verdict": "revise", "head": HEAD},
+               {"round": 2, "verdict": "accept", "head": HEAD}]),
+        "{x}"
+    );
+    assert_eq!(
+        (&p["approved_head"], &p["head_matches"], &p["payout"]["to"]),
+        (&json!(HEAD), &json!(true), &json!(WORKER)),
+        "{x}"
+    );
+    let entries = &p["payout"]["entries"];
+    assert_eq!(
+        (&entries["state"], &entries["to"], &entries["paid"]),
+        (&json!("paid"), &json!(WORKER.to_lowercase()), &json!("1.5")),
+        "{x}"
+    );
+    assert!(
+        entries["receipt"].is_string() && p["payout"]["match"].is_string(),
+        "{x}"
+    );
+    let text = x.to_string();
+    for secret in [
+        RANK_FINDING,
+        "Ranked at each entry",
+        "Symlinks are refused now",
+    ] {
+        assert!(!text.contains(secret), "{secret}: {text}");
+    }
+    let size = p.to_string().len();
+    assert!(size < 2000, "the ranked proof is {size} characters: {text}");
+    eprintln!("    ranked accept: proof is {size} characters");
+    assert_eq!(
+        market_calls(&e, &["payout", "confirm"]).len(),
+        2,
+        "the entries payout and the build's"
+    );
+}
+
+fn accept_releases_a_held_entries_payout_first() {
+    let e = Env::new("ranked-accept-release");
+    use_ranked(&e, "3");
+    merge_enabled(&e);
+    ranked_built(&e, "RA", None, WORKER);
+    let o = accept(&e, "RA", &[]);
+    assert_eq!(o.status.code(), Some(0), "{}", line(&o));
+    let x = line(&o);
+    assert_eq!(x["proof"]["payout"]["entries"]["state"], "paid", "{x}");
+    assert!(
+        names(&x["proof"])
+            .iter()
+            .any(|c| c == "entries_proposal_agrees"),
+        "{x}"
+    );
+    let confirms = market_calls(&e, &["payout", "confirm"]);
+    assert_eq!(confirms.len(), 2, "entries, then the build");
+}
+
+fn a_build_not_hired_to_rank_one_is_refused() {
+    let e = Env::new("ranked-not-hired");
+    use_ranked(&e, "3");
+    merge_enabled(&e);
+    ranked_built(&e, "RN", Some(OTHER), OTHER);
+    let o = accept(&e, "RN", &[]);
+    let x = line(&o);
+    assert_eq!(o.status.code(), Some(1), "{x}");
+    assert_eq!(
+        (&x["stage"], &x["reason"], &x["paid"]),
+        (
+            &json!("refused_at:settle"),
+            &json!("winner_not_hired"),
+            &json!(false)
+        ),
+        "{x}"
+    );
+    assert!(
+        x["proof"]["failed"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("winner_hired")),
+        "{x}"
+    );
+    assert_eq!(x["proof"]["ranking"]["hired"]["is_winner"], false, "{x}");
+    assert!(
+        market_calls(&e, &["payout", "confirm"]).is_empty(),
+        "nothing is paid"
+    );
+}
+
+fn a_ranking_panel_without_quorum_releases_nothing() {
+    let e = Env::new("ranked-no-quorum");
+    use_ranked_panel(&e, "2");
+    let d = line(&dispatch_wf(&e, "RQ", &json!({"class": "guarded"})));
+    let run = d["handle"].as_str().unwrap().to_string();
+    let s = enter(&e, &run);
+    let built = rank(
+        &e,
+        &run,
+        &[
+            (PANEL[0], vec![s[0].clone(), s[1].clone(), s[2].clone()]),
+            (PANEL[1], vec![s[1].clone(), s[0].clone(), s[2].clone()]),
+        ],
+        2,
+        None,
+    );
+    assert!(built.is_none(), "no quorum opens no build");
+    let c = e.ok("central", &["task", "collect", "RQ", "--proof"]);
+    let p = &c["proof"];
+    assert_eq!(p["ok"], false, "{c}");
+    assert!(
+        p["failed"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("rank_quorum_met")),
+        "{c}"
+    );
+    assert_eq!(
+        p["ranking"]["quorum"],
+        json!({"needed": 2, "met": false}),
+        "{c}"
+    );
+    let x = e.refusal(&["task", "confirm-payout", "RQ"]);
+    assert_eq!(
+        (&x["reason"], &x["sent"]),
+        (&json!("no_quorum"), &json!(false)),
+        "{x}"
+    );
+    assert!(
+        market_calls(&e, &["payout", "confirm"]).is_empty(),
+        "nothing is released"
+    );
+}
+
+fn a_ranking_panel_with_quorum_is_certified() {
+    let e = Env::new("ranked-panel");
+    use_ranked_panel(&e, "2");
+    let d = line(&dispatch_wf(&e, "RP", &json!({"class": "guarded"})));
+    let run = d["handle"].as_str().unwrap().to_string();
+    let s = enter(&e, &run);
+    let build = rank(
+        &e,
+        &run,
+        &[
+            (PANEL[0], vec![s[0].clone(), s[1].clone(), s[2].clone()]),
+            (PANEL[1], vec![s[0].clone(), s[2].clone(), s[1].clone()]),
+            (PANEL[2], vec![s[1].clone(), s[0].clone(), s[2].clone()]),
+        ],
+        2,
+        None,
+    )
+    .unwrap();
+    hire_accept(&e, &build, WORKER).unwrap();
+    let p = e.ok("central", &["task", "confirm-payout", "RP"]);
+    assert_eq!(p["paid"], true, "{p}");
+    let c = e.ok("central", &["task", "collect", "RP", "--proof"]);
+    let rk = &c["proof"]["ranking"];
+    assert_eq!(rk["panel"], json!([PANEL[0], PANEL[1]]), "{c}");
+    assert_eq!(rk["quorum"], json!({"needed": 2, "met": true}), "{c}");
+    assert_eq!(c["proof"]["payout"]["entries"]["state"], "paid", "{c}");
+}
+
+/// Sets the status of the run's entries payout proposal, as the market would.
+fn entries_status(e: &Env, run: &str, status: &str) {
+    let mut r = run_of(e, run);
+    let entries = r["entries"].clone();
+    for p in r["proposals"].as_array_mut().unwrap() {
+        if p["taskId"] == entries {
+            p["status"] = json!(status);
+        }
+    }
+    mock::workflow::write(&e.market(), "runs", run, &r);
+}
+
+fn a_build_paid_while_entries_are_held_waits_without_a_mismatch() {
+    let e = Env::new("ranked-held");
+    use_ranked(&e, "3");
+    merge_enabled(&e);
+    let run = ranked_built(&e, "RH", None, WORKER);
+    entries_status(&e, &run, "held");
+    let mut r = run_of(&e, &run);
+    let build = r["works"][0].as_str().unwrap().to_string();
+    for p in r["proposals"].as_array_mut().unwrap() {
+        if p["taskId"] == build.as_str() {
+            p["status"] = json!("auto_paid");
+        }
+    }
+    mock::workflow::write(&e.market(), "runs", &run, &r);
+    let sub = mock::load(&e.market(), &build).unwrap()["submissions"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    award(&e.market(), &build, Some(&sub), WORKER);
+    let o = accept(&e, "RH", &[]);
+    let x = line(&o);
+    assert_eq!(o.status.code(), Some(1), "{x}");
+    assert_eq!(
+        (&x["stage"], &x["reason"]),
+        (&json!("refused_at:confirm"), &json!("not_ready")),
+        "{x}"
+    );
+    let row = e.ok("central", &["task", "show", "RH"]);
+    assert_ne!(row["payout"]["state"], "mismatch", "{row}");
+    entries_status(&e, &run, "pending");
+    let o = accept(&e, "RH", &[]);
+    assert_eq!(o.status.code(), Some(0), "{}", line(&o));
+    let x = line(&o);
+    assert_eq!(
+        (&x["entries_payout"]["sent"], &x["sent"]),
+        (&json!(true), &json!(true)),
+        "{x}"
+    );
+}
+
+fn spent_after_cancel(name: &str, release: bool) -> f64 {
+    let e = Env::new(name);
+    use_ranked(&e, "3");
+    let d = line(&dispatch_wf(&e, "RC", &json!({})));
+    let run = d["handle"].as_str().unwrap().to_string();
+    let s = enter(&e, &run);
+    rank(
+        &e,
+        &run,
+        &[(REVIEWER, vec![s[0].clone(), s[2].clone(), s[1].clone()])],
+        1,
+        None,
+    )
+    .unwrap();
+    if release {
+        e.ok("central", &["task", "confirm-payout", "RC"]);
+    }
+    e.run("central", &["task", "cancel", "RC"]);
+    e.ok(
+        "central",
+        &["config", "set", "strategies.wf.spend.budget", "0.01"],
+    );
+    let x = line(&dispatch_wf(&e, "RD", &json!({})));
+    assert_eq!(x["reason"], "over_budget", "{x}");
+    x["detail"]["spent"].as_str().unwrap().parse().unwrap()
+}
+
+fn a_paid_entries_payout_stays_spent_after_a_cancel() {
+    let held = spent_after_cancel("ranked-cancel-held", false);
+    let paid = spent_after_cancel("ranked-cancel-paid", true);
+    assert!((paid - held - 1.5).abs() < 1e-9, "{held} then {paid}");
+}
+
+fn a_moved_build_head_is_not_paid() {
+    let e = Env::new("ranked-moved");
+    use_ranked(&e, "3");
+    merge_enabled(&e);
+    ranked_built(&e, "RM", None, WORKER);
+    e.ok("central", &["task", "confirm-payout", "RM"]);
+    e.set_head(MOVED);
+    let o = accept(&e, "RM", &[]);
+    let x = line(&o);
+    assert_eq!(o.status.code(), Some(1), "{x}");
+    assert_eq!(
+        (&x["stage"], &x["reason"], &x["paid"]),
+        (
+            &json!("refused_at:confirm"),
+            &json!("head_moved"),
+            &json!(false)
+        ),
+        "{x}"
+    );
+    assert!(
+        x["proof"]["failed"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("head_unmoved")),
+        "{x}"
+    );
+    assert_eq!(
+        market_calls(&e, &["payout", "confirm"]).len(),
+        1,
+        "only the entries payout, released before the head moved"
+    );
+}
+
+fn an_evaluator_award_that_is_final_settles_without_a_second_payment() {
+    let e = Env::new("eval-final");
+    domains(&e);
+    reviewer_record(&e.market(), REVIEWER, 12, Some(4.25));
+    let sub = reviewed(&e, "EF", "standard", "APPROVE");
+    let c = e.ok("central", &["task", "collect", "EF"]);
+    assert!(
+        c["settle"].is_string() && c["settlement"].is_object(),
+        "{c}"
+    );
+    let c = e.ok("central", &["task", "collect", "EF", "--proof"]);
+    let p = &c["proof"];
+    assert_eq!(
+        p["finality"],
+        json!({"final": true, "verdict_at_derived": "2026-12-10T12:00:00+00:00",
+               "appeal_deadline": "2026-12-11T12:00:00.000Z", "finalized_at": "2026-12-11T12:05:00.000Z",
+               "appealPossible": true}),
+        "{c}"
+    );
+    assert!(
+        names(p).iter().any(|n| n == "verdict_final") && p["ok"] == true,
+        "{c}"
+    );
+    let o = settle(
+        &e,
+        &review_settlement(&e, "EF", &REVIEWER.to_lowercase(), &sub),
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", line(&o));
+    let f = e.ok("central", &["task", "confirm", "EF", "--proof"]);
+    assert_eq!(
+        (&f["paid"], &f["sent"]),
+        (&json!(true), &json!(false)),
+        "{f}"
+    );
+    let p = &f["proof"];
+    assert_eq!(p["ok"], true, "{f}");
+    for n in ["verdict_final", "payout_matches"] {
+        assert!(names(p).iter().any(|x| x == n), "{n}: {f}");
+    }
+    assert!(p["payout"]["receipt"].is_string(), "{f}");
+    let again = e.ok("central", &["task", "confirm", "EF", "--proof"]);
+    assert_eq!(again["already"], true, "{again}");
+    assert!(
+        names(&again["proof"]).iter().any(|x| x == "paid_earlier"),
+        "{again}"
+    );
+    assert!(
+        market_calls(&e, &["task", "accept"]).is_empty(),
+        "the market already paid it"
+    );
+}
+
+fn an_evaluator_verdict_not_yet_final_does_not_settle() {
+    let e = Env::new("eval-pending");
+    domains(&e);
+    reviewer_record(&e.market(), REVIEWER, 12, Some(4.25));
+    let sub = reviewed(&e, "EP", "standard", "APPROVE");
+    let handle = e.ok("central", &["task", "show", "EP"])["handle"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    not_final(&e.market(), &handle);
+    let c = e.ok("central", &["task", "collect", "EP"]);
+    assert!(c["settle"].is_null() && c["settlement"].is_null(), "{c}");
+    let c = e.ok("central", &["task", "collect", "EP", "--proof"]);
+    let p = &c["proof"];
+    assert_eq!(
+        (&p["finality"]["final"], &p["finality"]["appeal_deadline"]),
+        (&json!(false), &json!("2099-01-02T00:00:00.000Z")),
+        "{c}"
+    );
+    assert!(
+        p["failed"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("verdict_final")),
+        "{c}"
+    );
+    let o = settle(
+        &e,
+        &review_settlement(&e, "EP", &REVIEWER.to_lowercase(), &sub),
+    );
+    let s = line(&o);
+    assert_eq!(o.status.code(), Some(1), "{s}");
+    assert!(
+        s["next_action_reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("not_final"),
+        "{s}"
+    );
+    let x = e.refusal(&["task", "confirm", "EP"]);
+    assert_eq!(x["reason"], "not_ready", "unsettled: {x}");
+}
+
+fn an_evaluator_reject_settles_nothing() {
+    let e = Env::new("eval-reject");
+    domains(&e);
+    reviewer_record(&e.market(), REVIEWER, 12, Some(4.25));
+    let file = e.task_file("ER", &json!({}));
+    let d = e.ok(
+        "central",
+        &[
+            "task",
+            "dispatch",
+            &file,
+            "--strategy",
+            "outsourced",
+            "--domain",
+            "api",
+        ],
+    );
+    let handle = d["handle"].as_str().unwrap().to_string();
+    worker_submits(&e.market(), &handle, "example/app", 7, WORKER);
+    evaluate(&e.market(), &handle, REVIEWER, "REJECT");
+    let c = e.ok("central", &["task", "collect", "ER"]);
+    assert!(c["settle"].is_null(), "{c}");
+    let c = e.ok("central", &["task", "collect", "ER", "--proof"]);
+    assert_eq!(
+        (
+            &c["proof"]["review"]["verdict"],
+            &c["proof"]["finality"]["final"],
+            &c["proof"]["ok"]
+        ),
+        (&json!("reject"), &json!(false), &json!(false)),
+        "{c}"
+    );
+    let x = e.refusal(&["task", "confirm", "ER"]);
+    assert_eq!(x["reason"], "not_ready", "{x}");
+}
+
+fn an_evaluator_award_among_three_entries_is_the_delivered_head() {
+    let e = Env::new("eval-three");
+    domains(&e);
+    reviewer_record(&e.market(), REVIEWER, 12, Some(4.25));
+    let file = e.task_file("E3", &json!({}));
+    let d = e.ok(
+        "central",
+        &[
+            "task",
+            "dispatch",
+            &file,
+            "--strategy",
+            "outsourced",
+            "--domain",
+            "api",
+        ],
+    );
+    let handle = d["handle"].as_str().unwrap().to_string();
+    let subs: Vec<String> = [(7, WORKER), (8, OTHER), (9, THIRD)]
+        .iter()
+        .map(|(pr, w)| worker_submits(&e.market(), &handle, "example/app", *pr, w))
+        .collect();
+    evaluate(&e.market(), &handle, REVIEWER, "APPROVE");
+    award(&e.market(), &handle, Some(&subs[1]), OTHER);
+    let c = e.ok("central", &["task", "collect", "E3", "--proof"]);
+    let p = &c["proof"];
+    assert_eq!(
+        (
+            &p["pr"],
+            &p["delivered_head"],
+            &p["approved_head"],
+            &p["submission_count"],
+            &p["payout"]["to"]
+        ),
+        (
+            &json!("https://github.com/example/app/pull/8"),
+            &json!(HEAD),
+            &json!(HEAD),
+            &json!(3),
+            &json!(OTHER)
+        ),
+        "{c}"
+    );
+    assert_eq!(p["ok"], true, "{c}");
+    let o = accept(&e, "E3", &["--pr", "example/app"]);
+    let x = line(&o);
+    assert_eq!(o.status.code(), Some(0), "{x}");
+    assert_eq!(
+        (&x["paid"], &x["sent"], &x["proof"]["ok"]),
+        (&json!(true), &json!(false), &json!(true)),
+        "{x}"
+    );
+    assert!(
+        market_calls(&e, &["task", "accept"]).is_empty(),
+        "no second payment"
+    );
 }

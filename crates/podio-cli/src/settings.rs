@@ -794,6 +794,20 @@ pub(crate) static KEYS: &[Key] = &[
         "the share of the reward, in basis points, a delivery the loop rejects pays its worker",
     ),
     key(
+        "strategies.<name>.entries",
+        Kind::Integer { min: 2, max: 10 },
+        "null",
+        Where::Scope,
+        "the competing entries a ranked project run asks for: a bounty a ranking review ranks, whose rank-1 entrant is hired to build its entry through the review loop; unset runs no ranking; needs review_loop.max_rounds of 1 or more",
+    ),
+    key(
+        "strategies.<name>.entries_hours",
+        Kind::Integer { min: 1, max: 720 },
+        "1",
+        Where::Scope,
+        "whole hours a ranked run's entries step stays open; the ranking review opens when it closes",
+    ),
+    key(
         "strategies.<name>.spend.budget",
         Kind::Amount,
         "null",

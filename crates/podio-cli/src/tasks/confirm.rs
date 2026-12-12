@@ -546,16 +546,20 @@ fn spend_fits(
             Some(Value::String(r)) => units(r).unwrap_or(u128::MAX),
             _ => setting_now,
         };
-        // A review loop is priced at its worst case: every round's review is paid.
+        // A review loop is priced at its worst case: every round's review is paid, and a ranked
+        // run's ranking review besides.
         let rounds = row["review_loop"]["max_rounds"]
             .as_u64()
             .unwrap_or(1)
-            .max(1);
+            .max(1)
+            + u64::from(review::is_ranked(row));
         one.saturating_mul(u128::from(rounds))
     };
-    // A chaining loop is priced at the reward once per round, as the market prices it.
+    // A chaining loop is priced at the reward once per round, as the market prices it, and a
+    // ranked run at one more for its entries bounty.
     let chain_of = |row: &Value, reward: u128| -> u128 {
-        let rewards = row["review_loop"]["rewards"].as_u64().unwrap_or(1).max(1);
+        let rewards = row["review_loop"]["rewards"].as_u64().unwrap_or(1).max(1)
+            + u64::from(review::is_ranked(row));
         reward.saturating_mul(u128::from(rewards - 1))
     };
     let cost = |row: &Value| {
@@ -597,6 +601,18 @@ fn spend_fits(
             continue;
         }
         let reviews_only = looped && !committed(row) && text(row, "state") == "cancelled";
+        // A ranked run's entries payout, once the market paid it, is spent whatever follows.
+        let entries = if review::is_ranked(row) {
+            let paid = [
+                &row["entries_payout"]["paid"],
+                &row["ranking"]["payout"]["paid"],
+            ]
+            .into_iter()
+            .find(|p| !text(p, "to").is_empty());
+            paid.map_or(0, |p| units(text(p, "amount")).unwrap_or(u128::MAX))
+        } else {
+            0
+        };
         // A cancel the market must finish holds only the rewards it names, besides the reviews.
         let pending_cancel =
             looped && !committed(row) && row["market"]["state"] == "cancel_pending";
@@ -610,8 +626,11 @@ fn spend_fits(
             review_of(row)
                 .saturating_add(fees_of(row))
                 .saturating_add(held)
+                .saturating_add(entries)
         } else if reviews_only {
-            review_of(row).saturating_add(fees_of(row))
+            review_of(row)
+                .saturating_add(fees_of(row))
+                .saturating_add(entries)
         } else {
             cost(row)
         });
@@ -1030,6 +1049,14 @@ fn local_checks(
             c,
         )
     };
+    let first = first.and_then(|()| ranking_held(&run.strategy, row, &row["ranking"], p, c));
+    let first = first.and_then(|()| {
+        if row["finality"].is_object() {
+            review::verdict_final(row, c).map_err(Refusal::from)
+        } else {
+            Ok(())
+        }
+    });
     let first = first.and_then(|()| {
         if spend {
             c.note("within_spend", within_spend(st, run.id, &run.strategy, p))
@@ -1080,7 +1107,281 @@ fn backstop(
         reason: REVIEWER_DROPPED,
         message: format!("re-read just before paying: {}", r.message),
         detail: r.detail,
-    })
+    })?;
+    if review::is_ranked(row) {
+        ranking_held(strategy, row, &fresh["ranking"], p, c)?;
+        c.note("payout_matches", entries_paid(row, &fresh["ranking"]))?;
+    }
+    Ok(())
+}
+
+/// A ranked row's ranking, as `ranking` reports it, holds: see [`review::ranking_holds`]. The
+/// approved build must be the rank-1 entrant's.
+fn ranking_held(
+    strategy: &Strategy,
+    row: &Value,
+    ranking: &Value,
+    p: &Pinned,
+    c: &Checks,
+) -> Result<(), Refusal> {
+    if !review::is_ranked(row) {
+        return Ok(());
+    }
+    let policy = review::policy_for(strategy, text(row, "class"));
+    review::ranking_holds(ranking, &policy, true, Some(&p.worker), c).map_err(Refusal::from)
+}
+
+/// The entries bounty paid rank 1: its award is the winner's submission and worker, for the
+/// whole reward. A payout still proposed is not ready, with what releases it.
+fn entries_paid(row: &Value, ranking: &Value) -> Result<(), Refusal> {
+    let id = text(row, "id");
+    let w = &ranking["winner"];
+    let pay = &ranking["payout"];
+    let paid = &pay["paid"];
+    if text(paid, "to").is_empty() {
+        let held = match pay["hold_until"].as_str() {
+            Some(t) => format!(", held until {t}"),
+            None => String::new(),
+        };
+        return Err(Refusal::new(
+            NOT_READY,
+            if pay["status"] == "pending" {
+                format!(
+                    "the entries bounty's payout to rank 1 is proposed{held}; podio task \
+                     confirm-payout {id} releases it, then confirm again; nothing was sent"
+                )
+            } else {
+                format!(
+                    "the market shows no payout of the entries bounty to rank 1 ({}); nothing was \
+                     sent",
+                    pay["status"].as_str().unwrap_or("no proposal")
+                )
+            },
+        )
+        .with(json!({"entries_payout": pay})));
+    }
+    let reward = &row["reward"];
+    let to = text(paid, "to");
+    let sub = text(paid, "submission");
+    let why = if !same_address(to, text(w, "worker")) {
+        Some(format!("paid {to}, not rank 1's {}", text(w, "worker")))
+    } else if !sub.is_empty() && sub != text(w, "submission") {
+        Some(format!(
+            "paid submission {sub}, not rank 1's {}",
+            text(w, "submission")
+        ))
+    } else if units(text(paid, "amount")).is_none()
+        || units(text(paid, "amount")) != units(text(reward, "amount"))
+    {
+        Some(format!(
+            "paid {:?}, not the entries reward of {}",
+            text(paid, "amount"),
+            text(reward, "amount")
+        ))
+    } else {
+        None
+    };
+    match why {
+        Some(why) => Err(Refusal::new(
+            PAYOUT_MISMATCH,
+            format!("the entries bounty {why}; nothing was sent"),
+        )
+        .with(json!({"entries_payout": pay, "winner": w}))),
+        None => Ok(()),
+    }
+}
+
+/// `podio task confirm-payout`: releases a ranked run's entries payout to rank 1, which the market
+/// otherwise holds 24 hours, as the project owner, once the ranking is final and holds (its
+/// reviewer or panel is the class's and meets the floor, a panel reached its quorum) and the
+/// market's proposal pays exactly rank 1's submission and worker. The build hire is not checked:
+/// the entries are paid for the ranking, whoever builds.
+pub(super) fn confirm_payout(id: &str, ctx: &Ctx) -> Result<(), Failure> {
+    confirm_payout_noting(id, ctx, &Checks::default())
+}
+
+/// [`confirm_payout`], noting its checks in `checks`.
+pub(super) fn confirm_payout_noting(id: &str, ctx: &Ctx, checks: &Checks) -> Result<(), Failure> {
+    let (row, strategy, handle) = followed(id, ctx)?;
+    if !review::is_ranked(&row) {
+        return Err(format!(
+            "task {id} isn't a ranked run; confirm-payout releases only a ranked run's entries \
+             payout (strategies.<name>.entries)"
+        )
+        .into());
+    }
+    let run = Run {
+        ctx,
+        id,
+        by: crate::records::actor(ctx)?.to_string(),
+        handle,
+        domain: text(&row, "domain").to_string(),
+        attempt: row["attempt"].as_u64().unwrap_or(1),
+        collect: adapter::collect_request(text(&row, "handle"), &row),
+        payout_read: Value::Null,
+        proof: None,
+        checks,
+        strategy,
+    };
+    let fresh = run.reread()?;
+    let ranking = &fresh["ranking"];
+    let pay = &ranking["payout"];
+    let w = &ranking["winner"];
+    let policy = review::policy_for(&run.strategy, text(&row, "class"));
+    if let Err(r) = review::ranking_holds(ranking, &policy, false, None, checks) {
+        return Err(run.refused("confirm-payout", &Refusal::from(r)));
+    }
+    let final_rank = ranking["auto_accept"]["result"] == "accepted"
+        || matches!(text(ranking, "rank_status"), "accepted" | "completed");
+    if let Err(r) = checks.note(
+        "ranking_final",
+        if final_rank {
+            Ok(())
+        } else {
+            Err(Refusal::new(
+                NOT_READY,
+                format!(
+                    "the market's runner hasn't accepted the ranking review yet (rank step {}); \
+                     nothing was sent",
+                    ranking["rank_status"].as_str().unwrap_or("not open")
+                ),
+            ))
+        },
+    ) {
+        return Err(run.refused("confirm-payout", &r));
+    }
+    if !text(&pay["paid"], "to").is_empty() {
+        let checked = checks.note("payout_matches", entries_paid(&row, ranking));
+        let released_by = if row["entries_payout"]["sent"] == true {
+            "podio"
+        } else if pay["status"] == "auto_paid" {
+            "the market, after its hold"
+        } else {
+            "the market or the project owner, outside podio"
+        };
+        let record = json!({"state": "sent", "proposal": pay["proposal"], "ref": pay["paid"]["ref"],
+                            "paid": pay["paid"], "at": podio_state::now(), "by": run.by,
+                            "sent": row["entries_payout"]["sent"] == true,
+                            "released_by": released_by});
+        update(ctx, id, |r| {
+            r.insert("entries_payout".into(), record.clone());
+        })?;
+        if let Err(r) = checked {
+            return Err(run.refused("confirm-payout", &r));
+        }
+        out(
+            &json!({"ok": true, "id": id, "paid": true, "sent": false, "already": true,
+                    "entries_payout": record}),
+        );
+        return Ok(());
+    }
+    let pending = pay["status"] == "pending";
+    let agrees = pay["winners"].as_array().is_some_and(|ws| {
+        matches!(ws.as_slice(), [one] if one["share"].as_u64() == Some(10_000)
+            && !text(w, "submission").trim().is_empty()
+            && !text(w, "worker").trim().is_empty()
+            && one["submission"] == w["submission"]
+            && same_address(text(one, "worker"), text(w, "worker")))
+    });
+    let proposed = if !pending {
+        Err(Refusal::new(
+            NOT_READY,
+            format!(
+                "the run has no pending payout proposal on its entries bounty ({}); nothing was \
+                 sent",
+                pay["status"].as_str().unwrap_or("none")
+            ),
+        ))
+    } else if !agrees {
+        Err(Refusal::new(
+            PAYOUT_MISMATCH,
+            format!(
+                "the entries payout proposal names {}, not the whole reward to rank 1's \
+                 submission {} of {}; nothing was sent",
+                pay["winners"], w["submission"], w["worker"]
+            ),
+        )
+        .with(json!({"entries_payout": pay, "winner": w})))
+    } else {
+        Ok(())
+    };
+    if let Err(r) = checks.note("entries_proposal_agrees", proposed) {
+        return Err(run.refused("confirm-payout", &r));
+    }
+    let key = write_key(
+        "confirm payout",
+        ctx.scope().unwrap_or_default(),
+        &run.strategy.name,
+        &format!(
+            "{}\n{}\n{}",
+            text(&row, "content_id"),
+            row["attempt"],
+            text(pay, "proposal")
+        ),
+    );
+    let request = json!({"handle": run.handle, "entries_payout": true,
+                         "submission": w["submission"], "worker": w["worker"],
+                         "idempotency_key": key, "review_loop": row["review_loop"]});
+    let sending = json!({"state": "sending", "proposal": pay["proposal"], "key": key,
+                         "at": podio_state::now(), "by": run.by});
+    update(ctx, id, |r| {
+        r.insert("entries_payout".into(), sending.clone());
+    })?;
+    let reply = run.call(Verb::Confirm, &request).map_err(|r| {
+        if r.reason() == Some(PAYOUT_MISMATCH) {
+            return run.refused(
+                "confirm-payout",
+                &Refusal::new(PAYOUT_MISMATCH, r.message).with(r.detail),
+            );
+        }
+        said(
+            "confirming the entries payout was refused by the market",
+            &r,
+            json!({"id": id, "handle": run.handle, "idempotency_key": key,
+                   "retry": "re-running podio task confirm-payout re-presents the same write under the same key"}),
+        )
+    })?;
+    let paid = reply["payout"].clone();
+    let sent = !reply["market"]["confirm"].is_null();
+    let released_by = if sent {
+        "podio"
+    } else {
+        "the market or the project owner, before this call"
+    };
+    let mut read_back = ranking.clone();
+    read_back["payout"]["paid"] = paid.clone();
+    let checked = if text(&paid, "to").is_empty() {
+        Ok(())
+    } else {
+        checks.note("payout_matches", entries_paid(&row, &read_back))
+    };
+    let record = json!({"state": "sent", "proposal": pay["proposal"], "ref": reply["ref"],
+                        "paid": paid, "key": key, "at": podio_state::now(), "by": run.by,
+                        "sent": sent, "released_by": released_by});
+    update(ctx, id, |r| {
+        r.insert("entries_payout".into(), record.clone());
+        if let Some(rk) = r.get_mut("ranking").filter(|v| v.is_object()) {
+            rk["payout"]["paid"] = paid.clone();
+            rk["payout"]["status"] = json!("confirmed");
+        }
+    })?;
+    if let Err(r) = checked {
+        eprintln!(
+            "podio: PAYOUT MISMATCH on task {id}'s entries bounty: {}. The money has moved; raise \
+             it with the market.",
+            r.message
+        );
+        out(
+            &json!({"ok": false, "id": id, "reason": r.reason, "error": r.message,
+                    "paid": true, "sent": sent, "entries_payout": record}),
+        );
+        return Err(Failure::Said);
+    }
+    out(
+        &json!({"ok": true, "id": id, "paid": !text(&paid, "to").is_empty(), "sent": true,
+                "entries_payout": record}),
+    );
+    Ok(())
 }
 
 /// The market's deliverable, when it names one, is still the pinned head.
@@ -1255,6 +1556,13 @@ pub(super) fn confirm_noting(
         let failed = local_checks(&st, &row, &run, &p, false)?
             .and_then(|()| backstop(&fresh, &p, &row, &run.strategy, run.checks))
             .err();
+        // A check still waiting on the market isn't a mismatch: refuse and record nothing.
+        if let Some(r) = failed
+            .as_ref()
+            .filter(|r| [NOT_READY, review::NOT_FINAL].contains(&r.reason))
+        {
+            return Err(run.refused("confirm", r));
+        }
         return run.verify(paid, &p, mode, &key, false, failed);
     }
     if auto {
@@ -1270,6 +1578,14 @@ pub(super) fn confirm_noting(
     }
     if let Err(r) = backstop(&fresh, &p, &row, &run.strategy, run.checks) {
         return Err(run.refused("confirm", &r));
+    }
+    if review::is_ranked(&row) {
+        // The proof reads the ranking from the row, so it shows the one just checked.
+        let mut checked = fresh["ranking"].clone();
+        checked["trust"] = json!("untrusted_data");
+        update(ctx, id, |r| {
+            r.insert("ranking".into(), checked.clone());
+        })?;
     }
     if by_panel(&run.strategy, &row) {
         if let Err(r) = run

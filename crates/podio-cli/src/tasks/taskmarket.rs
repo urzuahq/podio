@@ -334,6 +334,7 @@ pub(crate) fn dry_run(tm: &TaskMarket, request: &Value) -> Reply {
     if tm.project.is_some() {
         return workflow::dry_run(tm, request);
     }
+    unranked(tm)?;
     let post = posting(tm, request)?;
     let command: Vec<String> = tm
         .cli
@@ -349,7 +350,20 @@ pub(crate) fn dry_run(tm: &TaskMarket, request: &Value) -> Reply {
     }))
 }
 
+/// Refuses `entries` on a strategy that posts plain tasks: only a project run has steps to rank.
+fn unranked(tm: &TaskMarket) -> Result<(), Refusal> {
+    match tm.entries {
+        Some(_) => Err(Refusal::new(
+            "strategies.<name>.entries ranks competing entries in a project workflow run, and this \
+             strategy's network names no project; set strategies.<name>.networks.<network>.project \
+             or unset entries; nothing was posted",
+        )),
+        None => Ok(()),
+    }
+}
+
 fn dispatch(tm: &TaskMarket, request: &Value, limit: Duration) -> Reply {
+    unranked(tm)?;
     let post = posting(tm, request)?;
     let owned = create_args(tm, request, &post);
     let args: Vec<&str> = owned.iter().map(String::as_str).collect();
@@ -493,6 +507,51 @@ fn review_of(task: &Value, won: Option<&str>) -> Value {
     }
 }
 
+/// Whether an evaluator's verdict is final, from `task get`: the market gives the appeal deadline
+/// (`appealDeadline`) and window (`appealWindow`, seconds) but no verdict time, so the verdict
+/// time is derived as their difference. The market finalizes a verdict by paying the award, so
+/// the task is finalized once it is `completed` and `resolved` with a primary award settled
+/// (`settlementTxHash`), at that award's `settledAt`. Final once finalized and the deadline has
+/// passed; null with no verdict.
+fn finality(task: &Value) -> Value {
+    if evaluator(task).is_none() || task["verdictType"].is_null() {
+        return Value::Null;
+    }
+    let clock = |s: &str| crate::records::clock::parse(s);
+    let deadline = task["appealDeadline"].as_str().filter(|s| !s.is_empty());
+    let window = task["appealWindow"].as_i64();
+    let verdict_at = deadline
+        .and_then(clock)
+        .zip(window)
+        .map(|(d, w)| crate::records::clock::iso(d - w));
+    let award = task["awards"].as_array().and_then(|a| {
+        a.iter()
+            .find(|x| x["isPrimary"] == true)
+            .or_else(|| a.first())
+    });
+    let settled = award.filter(|a| {
+        a["settlementTxHash"]
+            .as_str()
+            .is_some_and(|h| !h.is_empty())
+    });
+    let finalized =
+        task["status"] == "completed" && task["phase"] == "resolved" && settled.is_some();
+    let passed = deadline
+        .and_then(clock)
+        .is_some_and(|d| crate::records::clock::now_secs() >= d);
+    let seen = &task["workerVisibility"];
+    json!({
+        "final": finalized && passed,
+        "verdict_at_derived": verdict_at, "appeal_window_secs": window,
+        "appeal_deadline": deadline,
+        "finalized": finalized,
+        "finalized_at": settled.and_then(|a| a["settledAt"].as_str()).filter(|_| finalized),
+        "appealPossible": seen["appealPossible"].as_bool().unwrap_or(false),
+        "appeal_unavailable_reason": seen["appealUnavailableReason"],
+        "submission_count": task["submissionCount"],
+    })
+}
+
 /// The reviewer's record as Task Market counts it for track-record floors: `agents get`'s
 /// `trackRecord`, rating out of 5 and null while too few requesters rated it. Null when the
 /// market reports no `trackRecord`, so the floor isn't shown to be met.
@@ -549,6 +608,7 @@ fn collect(tm: &TaskMarket, handle: &str, limit: Duration) -> Reply {
     };
     let payout = payout(&task, token(&tm.network)?);
     Ok(json!({
+        "finality": finality(&task),
         "state": state,
         "deliverable": deliverable,
         "submissions": submissions,
@@ -708,6 +768,59 @@ fn revise(tm: &TaskMarket, request: &Value, limit: Duration) -> Reply {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_live_finalized_evaluator_task_is_a_final_approve() {
+        let task: Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/evaluator-task-live.json"
+        ))
+        .unwrap();
+        let f = finality(&task);
+        assert_eq!(
+            (&f["final"], &f["finalized"], &f["appealPossible"]),
+            (&json!(true), &json!(true), &json!(false)),
+            "{f}"
+        );
+        assert_eq!(f["verdict_at_derived"], "2026-12-12T16:35:32+00:00", "{f}");
+        assert_eq!(f["finalized_at"], "2026-12-12T16:41:42.000Z", "{f}");
+        assert_eq!(
+            (&f["appeal_unavailable_reason"], &f["submission_count"]),
+            (&json!("no_dispute_resolver"), &json!(1)),
+            "{f}"
+        );
+        let won = winner(&task, &[]);
+        let review = review_of(&task, won.as_deref());
+        assert_eq!(
+            (&review["verdict"], &review["submission"]),
+            (
+                &json!("approve"),
+                &json!("5de65cff-4b88-4372-acdc-45d5cc314913")
+            ),
+            "{review}"
+        );
+        let paid = payout(&task, "USDC");
+        assert_eq!(
+            paid["to"], task["winningSubmission"]["workerAddress"],
+            "{paid}"
+        );
+        assert!(paid["ref"].is_string(), "{paid}");
+        let row = json!({"id": "LIVE", "executor": "outsourced", "review": review, "finality": f,
+                         "reward": {"amount": "0.001", "currency": "USDC"}, "payout": paid,
+                         "candidates": [{"submission": review["submission"], "worker": paid["to"],
+                                         "pr": "https://github.com/o/r/pull/1", "head": "h1"}]});
+        let c = super::super::proof::Checks::default();
+        c.mark("verdict_final", f["final"] == true);
+        let shown = super::super::proof::view(&row, None, None, &c);
+        assert_eq!(
+            (
+                &shown["ok"],
+                &shown["finality"]["final"],
+                &shown["approved_head"]
+            ),
+            (&json!(true), &json!(true), &json!("h1")),
+            "{shown}"
+        );
+    }
+
     use super::*;
 
     fn task(extra: Value) -> Task {
@@ -739,6 +852,8 @@ mod tests {
             max_rounds: 0,
             reject_fee_bps: 2000,
             new_task: false,
+            entries: None,
+            entries_hours: 1,
         }
     }
 
