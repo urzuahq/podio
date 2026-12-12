@@ -768,7 +768,11 @@
           "type": ["object", "null"],
           "properties": {
             "final": {"type": "boolean"},
-            "verdict_at": {"type": ["string", "null"]},
+            "verdict_at_derived": {"type": ["string", "null"]},
+            "appeal_window_secs": {"type": ["integer", "null"]},
+            "finalized": {"type": "boolean"},
+            "appeal_unavailable_reason": {"type": ["string", "null"]},
+            "submission_count": {"type": ["integer", "null"]},
             "appeal_deadline": {"type": ["string", "null"]},
             "finalized_at": {"type": ["string", "null"]},
             "appealPossible": {"type": "boolean"}

@@ -1643,6 +1643,7 @@ fn award(market: &Path, task: &str, submission: Option<&str>, worker: &str) {
         "workerAddress": worker.to_lowercase(), "workerAgentId": "10476", "rank": 1,
         "isPrimary": true, "grossAmount": t["reward"], "workerPayment": t["reward"],
         "settlementTxHash": "0x39794204a7cf5c379e06ac92880e546a97a429add6bdf4f7f2a2b243b5809d13",
+        "settledAt": "2026-12-11T12:05:00.000Z",
         "submissionId": submission,
     }]);
     mock::save(market, &t);
@@ -1653,18 +1654,19 @@ fn evaluate(market: &Path, task: &str, evaluator: &str, verdict: &str) {
     let mut t = mock::load(market, task).unwrap();
     t["evaluator"] = json!(evaluator);
     t["verdictType"] = json!(verdict);
-    t["verdictAt"] = json!("2026-12-10T12:00:00.000Z");
-    t["appealWindowHours"] = json!(24);
-    t["appealPossible"] = json!(true);
-    t["finalizedAt"] = json!("2026-12-11T12:05:00.000Z");
+    t["verdictScore"] = json!(1000);
+    t["appealWindow"] = json!(86400);
+    t["appealDeadline"] = json!("2026-12-11T12:00:00.000Z");
+    t["disputeResolver"] = json!("0x00000000000000000000000000000000000000d1");
+    t["workerVisibility"] =
+        json!({"hooks": [], "payoutCanBeReduced": false, "appealPossible": true});
     mock::save(market, &t);
 }
 
 /// The verdict on `task` was given just now: its appeal window is open and nothing is final.
 fn not_final(market: &Path, task: &str) {
     let mut t = mock::load(market, task).unwrap();
-    t["verdictAt"] = json!("2099-01-01T00:00:00.000Z");
-    t["finalizedAt"] = Value::Null;
+    t["appealDeadline"] = json!("2099-01-02T00:00:00.000Z");
     mock::save(market, &t);
 }
 
@@ -8503,8 +8505,8 @@ fn an_evaluator_award_that_is_final_settles_without_a_second_payment() {
     let p = &c["proof"];
     assert_eq!(
         p["finality"],
-        json!({"final": true, "verdict_at": "2026-12-10T12:00:00.000Z",
-               "appeal_deadline": "2026-12-11T12:00:00+00:00", "finalized_at": "2026-12-11T12:05:00.000Z",
+        json!({"final": true, "verdict_at_derived": "2026-12-10T12:00:00+00:00",
+               "appeal_deadline": "2026-12-11T12:00:00.000Z", "finalized_at": "2026-12-11T12:05:00.000Z",
                "appealPossible": true}),
         "{c}"
     );
@@ -8557,7 +8559,7 @@ fn an_evaluator_verdict_not_yet_final_does_not_settle() {
     let p = &c["proof"];
     assert_eq!(
         (&p["finality"]["final"], &p["finality"]["appeal_deadline"]),
-        (&json!(false), &json!("2099-01-02T00:00:00+00:00")),
+        (&json!(false), &json!("2099-01-02T00:00:00.000Z")),
         "{c}"
     );
     assert!(
@@ -8613,7 +8615,7 @@ fn an_evaluator_reject_settles_nothing() {
             &c["proof"]["finality"]["final"],
             &c["proof"]["ok"]
         ),
-        (&json!("reject"), &json!(true), &json!(false)),
+        (&json!("reject"), &json!(false), &json!(false)),
         "{c}"
     );
     let x = e.refusal(&["task", "confirm", "ER"]);

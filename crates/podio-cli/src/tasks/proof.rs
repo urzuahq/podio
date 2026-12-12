@@ -221,11 +221,15 @@ pub(crate) fn view(
     let f = &row["finality"];
     if f.is_object() {
         proof["finality"] = json!({
-            "final": f["final"], "verdict_at": f["verdict_at"],
+            "final": f["final"], "verdict_at_derived": f["verdict_at_derived"],
             "appeal_deadline": f["appeal_deadline"], "finalized_at": f["finalized_at"],
             "appealPossible": f["appealPossible"],
         });
-        proof["submission_count"] = json!(row["candidates"].as_array().map_or(0, Vec::len));
+        proof["submission_count"] = if f["submission_count"].is_u64() {
+            f["submission_count"].clone()
+        } else {
+            json!(row["candidates"].as_array().map_or(0, Vec::len))
+        };
         proof["payout"]["match"] = json!("the award's worker and submission, full reward");
     }
     if review::is_ranked(row) {

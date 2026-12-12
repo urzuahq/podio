@@ -1064,7 +1064,7 @@ pub(crate) fn verdict_final(row: &Value, checks: &Checks) -> Result<(), Refusal>
             reason: NOT_FINAL,
             message: format!(
                 "the evaluator's verdict isn't final ({}, appeal deadline {}); settle once it is",
-                if f["finalized_at"].is_string() {
+                if f["finalized"] == true {
                     "finalized"
                 } else {
                     "not finalized"
