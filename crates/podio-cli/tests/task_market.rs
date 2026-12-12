@@ -409,7 +409,7 @@ fn main() {
             a_ranked_panel_hires_only_the_build_for_72_hours,
         ),
         (
-            "a_ranked_nominated_reviewer_hires_for_72_hours_is_enforced",
+            "a_hire_under_72_hours_is_refused_by_validate",
             a_hire_under_72_hours_is_refused_by_validate,
         ),
         (
@@ -8789,6 +8789,17 @@ fn settle_from_a_task_runs_the_printed_command() {
     let plain = e.ok("central", &["task", "collect", "ST"]);
     assert_eq!(plain["settle"], json!(want), "{plain}");
     assert!(plain["settlement"].is_object(), "{plain}");
+    let before = e.ok("central", &["task", "show", "ST"]);
+    let moved = format!("example/app@{MOVED}");
+    let o = e.run(
+        "domain/api",
+        &["settle", "task:ST", "--pr", &moved, "--repo", "example/app"],
+    );
+    assert_eq!(o.status.code(), Some(2), "{}", line!());
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains(HEAD) && err.contains(MOVED), "{err}");
+    assert!(o.stdout.is_empty(), "nothing is reported as settled");
+    assert_eq!(e.ok("central", &["task", "show", "ST"]), before);
     let o = run_printed(&e, &c["settle"]);
     assert_eq!(o.status.code(), Some(0), "{}", line(&o));
     assert!(line(&o)["proof"].is_object(), "{}", line(&o));
@@ -8830,8 +8841,16 @@ fn settle_from_a_task_refuses_what_collect_drafts_no_settlement_for() {
         &["settle", "task:NOPE", "--pr", &pr, "--repo", "example/app"],
     );
     assert_eq!(o.status.code(), Some(2), "{}", line!());
+    let out = String::from_utf8_lossy(&o.stdout);
     let err = String::from_utf8_lossy(&o.stderr);
-    assert!(err.contains("NOPE"), "{err}");
+    assert!(
+        out.lines().count() <= 1 && (out.contains("NOPE") || err.contains("NOPE")),
+        "{out}{err}"
+    );
+    assert!(
+        out.trim().is_empty() || err.trim().is_empty(),
+        "a refusal is said once: {out}{err}"
+    );
 }
 
 fn settle_from_a_review_loop_task_runs_the_printed_command() {

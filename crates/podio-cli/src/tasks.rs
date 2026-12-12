@@ -974,12 +974,12 @@ fn collect_proof(
     Ok(proof::view(row, Some(strategy), None, &checks))
 }
 
-/// The settlement `podio settle task:<id>` files: the draft a collect makes now, or the reason
-/// none can be made.
-pub(crate) fn settle_draft(id: &str, ctx: &Ctx) -> Result<Value, (String, Option<&'static str>)> {
-    let Collected { row, .. } = collect_row(id, ctx, true).map_err(|f| match f {
+/// The settlement draft a collect makes now, or the reason there is none. An empty message means
+/// collect already printed its refusal.
+fn draft_of(id: &str, ctx: &Ctx, write: bool) -> Result<Value, (String, Option<&'static str>)> {
+    let Collected { row, .. } = collect_row(id, ctx, write).map_err(|f| match f {
         Failure::Message(m) => (m, None),
-        Failure::Said => (format!("task {id} could not be collected"), None),
+        Failure::Said => (String::new(), None),
     })?;
     if review::verdict_pending(&row) {
         return Err((
@@ -996,6 +996,32 @@ pub(crate) fn settle_draft(id: &str, ctx: &Ctx) -> Result<Value, (String, Option
     }
     draft["summary"] = json!("settled from the task's review");
     Ok(draft)
+}
+
+/// The settlement `podio settle task:<id>` files, checked first against the `--pr` repo and head
+/// without writing the row, so a mismatch changes nothing.
+pub(crate) fn settle_draft(
+    id: &str,
+    ctx: &Ctx,
+    pr: (&str, &str),
+) -> Result<Value, (String, Option<&'static str>)> {
+    let draft = draft_of(id, ctx, false)?;
+    let url = draft["pr"]["url"].as_str().unwrap_or_default();
+    let repo = url
+        .strip_prefix("https://github.com/")
+        .map(|r| r.split('/').take(2).collect::<Vec<_>>().join("/"))
+        .unwrap_or_default();
+    let head = draft["pr"]["head"].as_str().unwrap_or_default();
+    if !repo.eq_ignore_ascii_case(pr.0) || head != pr.1 {
+        return Err((
+            format!(
+                "task {id} settles at {repo}@{head}, not {}@{}; nothing was recorded",
+                pr.0, pr.1
+            ),
+            None,
+        ));
+    }
+    draft_of(id, ctx, true)
 }
 
 /// What a collect read and recorded.

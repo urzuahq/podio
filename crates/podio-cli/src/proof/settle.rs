@@ -248,13 +248,22 @@ pub(super) struct Print {
     pub proof: bool,
 }
 
-fn read_settlement(file: &str, ctx: &Ctx) -> Result<String, String> {
-    match file.strip_prefix("task:") {
-        Some(id) => crate::tasks::settle_draft(id, ctx)
-            .map(|d| d.to_string())
-            .map_err(|(m, reason)| reason.map_or(m.clone(), |r| format!("{r}: {m}"))),
-        None => read_input(file),
-    }
+fn read_settlement(file: &str, ctx: &Ctx, pr: &PullHead) -> R<String> {
+    let Some(id) = file.strip_prefix("task:") else {
+        return read_input(file).map_err(|e| Fail(format!("settle: {e}"), 2));
+    };
+    crate::tasks::settle_draft(id, ctx, (&pr.repo, &pr.head))
+        .map(|d| d.to_string())
+        .map_err(|(m, reason)| {
+            Fail(
+                match reason {
+                    Some(r) => format!("settle: {r}: {m}"),
+                    None if m.is_empty() => m,
+                    None => format!("settle: {m}"),
+                },
+                2,
+            )
+        })
 }
 
 /// `podio settle --pr`: the one-line report, with the full record kept as a
@@ -270,9 +279,14 @@ pub(super) fn run_at_head(
     scope_of(ctx)?;
     actor(ctx, false)?;
     if std::env::var_os("PODIO_RELAYED").is_some_and(|v| !v.is_empty()) {
+        if file.starts_with("task:") {
+            return die(
+                "settle task:<id> runs on the machine that holds the task, not over the relay",
+            );
+        }
         return die("over the relay settle reads only stdin, without --pr");
     }
-    let raw = read_settlement(file, ctx).map_err(|e| Fail(format!("settle: {e}"), 2))?;
+    let raw = read_settlement(file, ctx, pr)?;
     let s = Settlement::from_json(&raw)
         .map_err(|e| Fail(format!("settle: invalid settlement: {e}"), 2))?;
     let mut given = HashMap::new();

@@ -166,7 +166,9 @@ pub(crate) fn run(cmd: Cmd, ctx: &Ctx) -> ExitCode {
     match res {
         Ok(code) => ExitCode::from(code),
         Err(Fail(message, code)) => {
-            eprintln!("podio: {message}");
+            if !message.is_empty() {
+                eprintln!("podio: {message}");
+            }
             ExitCode::from(code)
         }
     }
