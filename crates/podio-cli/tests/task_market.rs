@@ -5810,8 +5810,8 @@ fn a_chained_loop_accepts_on_its_second_work_task() {
     assert_eq!(
         row["review_loop"],
         json!({"max_rounds": 6, "reject_fee_bps": 2000, "window_hours": 108,
-               "worst_case": "4.2", "on_exhausted": "new_task", "work_tasks": 2}),
-        "two rewards of 1.5 and six reviews of 0.2: {row}"
+               "worst_case": "10.2", "on_exhausted": "new_task", "rewards": 6}),
+        "six rounds of a 1.5 reward and a 0.2 review, as the market counts them: {row}"
     );
 
     let run = d["handle"].as_str().unwrap().to_string();
@@ -6001,38 +6001,35 @@ fn a_chained_loop_reserves_every_work_task() {
     }
     e.ok(
         "central",
-        &["config", "set", "strategies.wf.spend.budget", "5.8"],
+        &["config", "set", "strategies.wf.spend.budget", "11.8"],
     );
     let x = line(&dispatch_wf(&e, "C-B", &json!({})));
     assert_eq!(
         (&x["ok"], &x["reason"]),
         (&json!(false), &json!("over_budget")),
-        "three rewards of 1.5 and seven reviews of 0.2 are 5.9: {x}"
+        "seven rounds of a 1.5 reward and a 0.2 review are 11.9: {x}"
     );
     assert!(e.calls().is_empty(), "{:?}", e.calls());
     e.ok(
         "central",
-        &["config", "set", "strategies.wf.spend.budget", "5.9"],
+        &["config", "set", "strategies.wf.spend.budget", "11.9"],
     );
     e.ok(
         "central",
-        &["config", "set", "strategies.wf.spend.runner_cap", "5.8"],
+        &["config", "set", "strategies.wf.spend.runner_cap", "11.8"],
     );
     let x = line(&dispatch_wf(&e, "C-B", &json!({})));
     assert_eq!(x["ok"], false, "{x}");
-    assert!(
-        x["error"].as_str().unwrap().contains("3 work tasks'"),
-        "{x}"
-    );
+    assert!(x["error"].as_str().unwrap().contains("7 rewards'"), "{x}");
     assert!(e.calls().is_empty(), "{:?}", e.calls());
     e.ok(
         "central",
-        &["config", "set", "strategies.wf.spend.runner_cap", "5.9"],
+        &["config", "set", "strategies.wf.spend.runner_cap", "11.9"],
     );
     let d = line(&dispatch_wf(&e, "C-B", &json!({})));
-    assert_eq!(d["ok"], true, "5.9 fits both: {d}");
+    assert_eq!(d["ok"], true, "11.9 fits both: {d}");
     let row = e.ok("central", &["task", "show", "C-B"]);
-    assert_eq!(row["review_loop"]["worst_case"], "5.9", "{row}");
+    assert_eq!(row["review_loop"]["worst_case"], "11.9", "{row}");
     let x = line(&dispatch_wf(&e, "C-B2", &json!({})));
     assert_eq!(
         (&x["ok"], &x["reason"]),

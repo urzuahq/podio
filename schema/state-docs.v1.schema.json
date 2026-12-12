@@ -734,7 +734,7 @@
             "window_hours": {"type": "integer", "minimum": 24, "maximum": 720},
             "worst_case": {"type": "string", "minLength": 1},
             "on_exhausted": {"enum": ["new_task"]},
-            "work_tasks": {"type": "integer", "minimum": 1, "maximum": 4}
+            "rewards": {"type": "integer", "minimum": 1, "maximum": 10}
           },
           "additionalProperties": false
         },

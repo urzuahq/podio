@@ -216,15 +216,16 @@ const WINDOW_STANDARD_HOURS: u64 = 72;
 const WINDOW_MARGIN_HOURS: u64 = 36;
 
 /// A project run's review loop: up to `rounds` reviews, each failing round a revision of the work
-/// task, each round's delivery held for `window` hours. With `tasks` over 1, a work task whose
-/// revisions run out is refunded and a fresh one takes the next rounds.
+/// task, each round's delivery held for `window` hours. With `new_task`, a work task whose
+/// revisions run out is refunded and a fresh one takes the next rounds; the worst case then counts
+/// `rewards`, one per round, as the market does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Loop {
     rounds: u64,
     fee_bps: u64,
     window: u64,
     new_task: bool,
-    tasks: u64,
+    rewards: u64,
 }
 
 /// The strategy's loop for a run whose work and review each take `hours`, or None when it runs
@@ -265,7 +266,7 @@ fn review_loop(tm: &TaskMarket, hours: u64) -> Result<Option<Loop>, Refusal> {
         fee_bps: tm.reject_fee_bps,
         window,
         new_task: tm.new_task,
-        tasks: tm.work_tasks(),
+        rewards: tm.rewards(),
     }))
 }
 
@@ -350,14 +351,14 @@ struct Prepared {
 }
 
 impl Prepared {
-    /// The most the run can spend: the reward of every work task it may escrow, and every
-    /// round's review. A reject fee is paid out of the escrowed reward, so it is inside this.
+    /// The most the run can spend: the reward (once per round for a chaining
+    /// loop, as the market counts it) and every round's review. A reject fee is paid out of the escrowed reward, so it is inside this.
     fn worst_case(&self) -> u128 {
         let rounds = self.rounds.map_or(1, |l| u128::from(l.rounds));
-        let tasks = self.rounds.map_or(1, |l| u128::from(l.tasks));
+        let rewards = self.rounds.map_or(1, |l| u128::from(l.rewards));
         self.post
             .units
-            .saturating_mul(tasks)
+            .saturating_mul(rewards)
             .saturating_add(self.review_units.saturating_mul(rounds))
     }
 
@@ -370,7 +371,7 @@ impl Prepared {
             });
             if l.new_task {
                 r["on_exhausted"] = json!("new_task");
-                r["work_tasks"] = json!(l.tasks);
+                r["rewards"] = json!(l.rewards);
             }
             r
         })
@@ -448,8 +449,8 @@ fn prepare(
                 message: format!(
                     "{} reward and {} rounds of review come to {}, over the strategy's runner \
                      cap of {cap}; nothing was posted",
-                    if l.tasks > 1 {
-                        format!("{} work tasks'", l.tasks)
+                    if l.rewards > 1 {
+                        format!("{} rewards'", l.rewards)
                     } else {
                         "the".into()
                     },

@@ -518,13 +518,10 @@ fn spend_fits(
             .max(1);
         one.saturating_mul(u128::from(rounds))
     };
-    // A loop that chains work tasks may escrow the reward once per task it can open.
+    // A chaining loop is priced at the reward once per round, as the market prices it.
     let chain_of = |row: &Value, reward: u128| -> u128 {
-        let tasks = row["review_loop"]["work_tasks"]
-            .as_u64()
-            .unwrap_or(1)
-            .max(1);
-        reward.saturating_mul(u128::from(tasks - 1))
+        let rewards = row["review_loop"]["rewards"].as_u64().unwrap_or(1).max(1);
+        reward.saturating_mul(u128::from(rewards - 1))
     };
     let cost = |row: &Value| {
         let reward = units(text(&row["reward"], "amount")).unwrap_or(u128::MAX);
@@ -570,7 +567,7 @@ fn spend_fits(
         };
         if chain > 0 {
             with_review.push_str(&format!(
-                " and {} for the further work tasks its loop may chain",
+                " and {} for the further rewards its chaining loop counts",
                 shown(chain)
             ));
         }

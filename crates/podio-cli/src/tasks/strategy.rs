@@ -45,10 +45,11 @@ pub(crate) struct TaskMarket {
 pub(crate) const ROUNDS_PER_TASK: u64 = 3;
 
 impl TaskMarket {
-    /// The most work tasks a loop may escrow a reward for: one, or one per 3 rounds when chained.
-    pub(crate) fn work_tasks(&self) -> u64 {
+    /// The rewards a loop's worst case counts: one, or one per round when it chains work tasks,
+    /// as the market's own worst case does, so a dispatch podio accepts the market runs.
+    pub(crate) fn rewards(&self) -> u64 {
         if self.new_task {
-            self.max_rounds.div_ceil(ROUNDS_PER_TASK).max(1)
+            self.max_rounds.max(1)
         } else {
             1
         }
