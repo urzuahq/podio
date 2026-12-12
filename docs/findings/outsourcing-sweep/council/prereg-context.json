@@ -1,0 +1,63 @@
+{
+  "verdict": "freeze-with-fixes",
+  "fixes": [
+    {
+      "id": "context cost: whether the token metrics and segment tags measure what the hypotheses claim-f1",
+      "what": "In Metrics > Verification cost, name a single unit for the H1a/H1b tests: total tokens (uncached + cache read + cache writes + output) summed over the segment's calls, delegator plus any subagent it starts in the segment. Make list-price dollars and an 'incremental' figure (uncached + cache writes + output, i.e. tokens newly added to context) secondary and labelled. Then replace the H1 threshold rationale (17.8K-char diffs vs a 600-char proof view) with figures in that unit. Get them by running the frozen segment tagger (f2) over the pilot transcripts: B's review segments, and C1's final-wake-to-confirm segment. Use the corrected-C exploratory runs where they exist. State the expected C/B ratio at N = 1, and its extrapolation to N = 5, next to the 0.20 line.",
+      "why": "H1 says 'tokens or dollars', so an analyst can pick whichever passes. The threshold is argued in characters read, but the metric sums every call's full input. Each call in the verify segment re-reads the fixed prefix (system prompt, tool definitions, brief), so a short segment's cost is set by how many calls it makes times the prefix size, not by the 600-char proof. In the pilot, a two-call nudge wake already cost about 24.6K input tokens. A collect + gh + settle + confirm segment of 6–10 calls could reach 80–200K. B's whole N = 1 delegator total input was 243K. So the 0.20 line may be met or missed for reasons that have nothing to do with 'not reading diffs', and nobody has checked it in the unit actually tested.",
+      "severity": "must"
+    },
+    {
+      "id": "context cost: whether the token metrics and segment tags measure what the hypotheses claim-f2",
+      "what": "Replace the sentence 'tags are set from the harness events (delivery, signal, resume), not from model text' with a call-level rule, implemented in a tagging script whose sha256 is added to the hash manifest. Each API call takes the segment of the tool call it issues. A call with no tool call takes the segment of the next tool call in that turn. A frozen table maps tool-call classes to segments: diff/show/file reads in a delivery worktree, check commands, local reviewer calls and `podio task collect` → review/verify; `worker fix`, `gh pr review`, `task evaluate`, `accept` → close the review segment; settle/confirm → settle; dispatch → dispatch. The table also says how harness resumes open segments. Freeze it before any sweep run and apply it unchanged.",
+      "why": "In A and A' a delivery arrives as a tool result inside the delegator's own turn, so no harness event exists to tag it. In B a review ends with the model's own `gh pr review` / `task evaluate` call, not a harness event. As written, the boundaries of the A/A'/B review cost, the denominator of H1, are undefined and could be drawn after the data is in.",
+      "severity": "must"
+    },
+    {
+      "id": "context cost: whether the token metrics and segment tags measure what the hypotheses claim-f3",
+      "what": "Make the H1 segment definitions symmetric and fix how wakes are handled. (1) Primary H1: for C/C+spot/C-council/D, from the final wake to the `settle` call, not including it (collect + certificate checks + spot). For A/A'/B, the review segments. Report a secondary 'verify + settle' figure for every arm, which includes B's post-appeal collect/settle/confirm. (2) In C-type arms, any diff read, PR file read or check run in any segment (dispatch, wait, harness wakes) counts toward verification cost and is flagged as a protocol breach. (3) The primary analysis includes harness_wake/early_wake runs and their tokens. The without-wake figures are a pre-named sensitivity analysis.",
+      "why": "Today C's cost includes settle and confirm, but B's review cost stops at the award, which leaves out B's collect/settle/confirm. Breaches made outside the final wake would escape C's verification cost. And 'reported with and without' leaves open which version is the test, which is an analyst choice after unblinding. In the pilot the wake segments were 25–140K input tokens, enough to move a ratio near 0.20.",
+      "severity": "must"
+    },
+    {
+      "id": "context cost: whether the token metrics and segment tags measure what the hypotheses claim-f4",
+      "what": "Add to Metrics: (a) Any subagent (Task tool or similar) the delegator starts during a review or verify segment has its tokens added to that segment's verification cost. Alternatively, the Task tool is disabled in every delegator session. State which, and log it. (b) For H1b, make the primary comparison A' requester-side verification: the delegator's review segments plus the local reviewer's tokens, since both are on the requester's bill. Report A' delegator-only alongside it, labelled.",
+      "why": "Without (a), a delegator in any arm can push reviewing into an uncounted subagent and lower its 'verification cost'. With H1b as delegator-only, it compares C's certificate check against an A' delegator who only reads the verdict from its reviewer. That is not 'reviewing', so H1b does not test the claim the thesis makes about A'. It leaves the reviewer cost, which the requester pays for, out of the comparison.",
+      "severity": "should"
+    },
+    {
+      "id": "context cost: whether the token metrics and segment tags measure what the hypotheses claim-f5",
+      "what": "Recompute the H2 rep justification on H2's actual metric. That is requester-side total tokens, A' delegator + local reviewer vs C delegator, taken from the pilot transcripts, and for C from the corrected-C exploratory runs with the certificate prompt. Report that SD. If n > 9, either raise the reps for P5/P10 now, before the freeze, or state now that H2 is underpowered at 9.",
+      "why": "The 0.185 SD comes from delegator-only total input under the old re-review C prompt. H2 now compares delegator plus local reviewer against a certificate-only C delegator. Both the numerator and the denominator changed, and the pilot shows the A' reviewer adds about 80K tokens per run (246K vs 167K), so the variance claimed to justify 9 reps is not the variance of the test.",
+      "severity": "should"
+    },
+    {
+      "id": "context cost: whether the token metrics and segment tags measure what the hypotheses claim-f6",
+      "what": "Add to Metrics and Design: (a) Each delegator session's first user message starts with a per-run nonce, so prompt cache entries are never shared across runs. (b) Per run and per segment, log the first-call prefix size (input tokens on the segment's first call) and whether that call was a cache write or a cache read. (c) Report each arm's fixed prompt size: delegator.md + rubric vs delegator-cert.md without it. Use this to break H2 and peak context into prompt-size saving and work saving.",
+      "why": "With 13-min C waits, 24h B appeal windows and interleaved runs that share an identical prefix, the read/write split, and so the uncached-input and dollar figures, depends on run order and timing rather than on the arm. delegator-cert.md also leaves out the rubric that delegator.md carries. Part of C's requester and peak saving is therefore a prompt-length choice that every call re-reads, not a market effect, and readers should see how large that part is.",
+      "severity": "should"
+    }
+  ],
+  "risks": [
+    {
+      "id": "context cost: whether the token metrics and segment tags measure what the hypotheses claim-r1",
+      "risk": "'Diffs avoided' and C's breach detection rely on a list of commands (git diff/show, gh pr diff, worktree reads). A delegator can see the same content through other routes, such as `gh api .../files`, `gh pr view --json files`, `git log -p`, curl on raw.githubusercontent, or podio output that includes hunks, and none of these would be counted.",
+      "mitigation": "Detect by content, not by command. Flag any tool result containing a minimum-length line sequence from that run's delivered patches (match against the logged delivery diffs). Freeze that rule in the tagger."
+    },
+    {
+      "id": "context cost: whether the token metrics and segment tags measure what the hypotheses claim-r2",
+      "risk": "In B at N = 10 and in F (N = 10, k = 4), the delegator's context may reach auto-compaction. Compaction resets the peak, adds summarisation calls, and drops diff text, which changes both peak context and total tokens in ways that are not about the arm.",
+      "mitigation": "Log compaction events per run, count the summarisation calls in the segment they occur in, and report peak both before compaction and as observed. Pre-state that runs with compaction stay in and are flagged."
+    },
+    {
+      "id": "context cost: whether the token metrics and segment tags measure what the hypotheses claim-r3",
+      "risk": "H1 can pass because reviewing moves to the market (market-side tokens grow with N and with rounds, as C3 at $4.89 in the pilot shows), and a headline about 'verification far below reviewing' could be read as a saving in total cost.",
+      "mitigation": "Every H1 table shows the market-side review tokens per cell next to it, along with the break-even X. The report says that H1 is a statement about the requester's context only."
+    },
+    {
+      "id": "context cost: whether the token metrics and segment tags measure what the hypotheses claim-r4",
+      "risk": "Scripted local workers spend 0 tokens, so requester-side figures for A and A' in this sweep leave out the worker. plan.md says the real-worker cells give the H1 headline for A and A', but H2 here is tested on scripted cells with an imputation 'beside it'. The test and plan.md's headline rule can then disagree on which number counts.",
+      "mitigation": "State in H2 that the test uses the scripted figure (delegator + local reviewer) and is conservative against C. The imputed real-worker figure is descriptive only, and this wording is a recorded deviation from plan.md's headline rule."
+    }
+  ]
+}

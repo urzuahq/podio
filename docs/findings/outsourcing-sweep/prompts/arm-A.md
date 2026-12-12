@@ -1,0 +1,1 @@
+A local subagent does the work. Start it with `{bin}/worker deliver`; it replies with the branch, head and worktree. Review the delivery yourself in that worktree against the rubric (the check command is `{check}`). If it has a must finding, send the findings back with `{bin}/worker fix "<findings>"` and review the new head. When it has no must finding, run `{bin}/accept`.

@@ -166,6 +166,19 @@ Hashes (frozen 2026-12-12 at the gate, after the task writer's verify pass 207/0
   The refused dispatch and the wake cost those delegators tokens (headline 2). They are flagged `harness_wake` in runs.jsonl, with those segments' tokens shown, and pilot.md reports C with and without them, as for `early_wake`. Wall-clock for those runs includes the wait and is flagged too.
 - **Discarded start:** demo-M1-k1-A' r1's first attempt was discarded about a minute in. The driver was relaunched detached because the background command had a 2h limit. No record and no market items. Logged in `sweep/pilot-restarts.log`.
 
+### Exploratory runs before the freeze
+
+- **The multi-call C pilot is trimmed to its paired runs (coordinator, 2026-12-12).**
+  - *What:* the exploratory multi-call C pilot (`C (multi-call verify)`) was planned at 18 runs: C and C+spot, 9 reps each. It is cut to reps 1–3 of both arms (6 runs), plus runs already finished when the cut was made.
+    - Rep 4 of C+spot had finished, so it stays as an unpaired exploratory record.
+    - Rep 4 of C and rep 5 of C were in flight and were stopped. Their workflow runs were cancelled, the review tasks cancelled and the deliveries rejected, with escrow refunded to the project. podio's rows are cancelled, and runs.jsonl keeps both with status `cancelled_by_design`.
+    - The 9 runs still queued never started, so they have no record.
+  - *Why:* multi-call is not a sweep arm. The only use of these runs is the multi-call vs one-call comparison against the accept-verb check, which runs the same tasks and defects (reps 1–3, M1–M3). That comparison needs only the pairs, and market run slots were the bottleneck.
+- **Three market projects.** Central approved (3439) two more projects for the C strategies: 81 and 82, owned and funded by the same test wallet, 4 OUSD each.
+  - Each C strategy has a copy per project (`<strategy>-p81`, `-p82`), identical except for the project.
+  - The harness gives each C run a slot on the least-loaded project with fewer than 4 runs in flight. The count spans every driver process.
+  - The accept-verb check and the multi-call pilot's remaining runs already use all three projects.
+
 ## Blocks after the pilot
 
 Cells are grouped where they share mechanics. Each block is reported to central as kind `request`.

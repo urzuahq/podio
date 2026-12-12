@@ -112,6 +112,40 @@ Throughput is bound by C runs. A C run takes about 13 min, and one market projec
 
 **Total:** about 1,700 runs, about 7.5 days of wall-clock and about $1,750 of model spend. Two more market projects for the C strategies would roughly triple C throughput and cut about 2 days.
 
+## C pilot: multi-call verify vs one-call accept (exploratory)
+
+**Status: exploratory.** Not counted toward any hypothesis. All runs are at size M, k = 1, N = 1, with tasks M1–M3 and the rotated defects. Each multi-call run (design `C (multi-call verify)`) is paired with a one-call run (design `C (one-call accept)`) on the same task and the same must defect (occ 0, reps 1–3). Every one of the 12 paired runs accepted the good patch, with no override and no ground-truth contact.
+- The C delegators read no delivery content.
+- Every C+spot delivery read was part of its spot check: a fetch and checkout of the approved head, then a source diff. C+spot reads the whole `src` diff rather than one criterion's code, in both designs.
+
+- **Multi-call** delegators ran `podio task collect --proof`, checked the certificate, checked the PR head with `gh pr view`, then ran `podio settle` and `podio task confirm`.
+- **One-call** delegators ran `podio task accept --pr --repo --proof` once, then checked the proof. C+spot first spot-checks one criterion in both designs.
+
+**Verification cost**: every delegator call after the dispatch, tagged with the frozen tagger, where `podio task accept` is `verify`. Total tokens are uncached input plus cache reads plus cache writes plus output.
+
+| Task | Arm | Multi-call: calls | total | marginal | Multi-call: run $ | One-call: calls | total | marginal | One-call: run $ | One / multi (total) |
+|---|---|---|---|---|---|---|---|---|---|---|
+| M1 | C | 10 | 127.9K | 14.5K | 0.225 | 2 | 21.1K | 2.0K | 0.078 | 0.16 |
+| M2 | C | 10 | 131.3K | 10.7K | 0.197 | 2 | 21.0K | 2.0K | 0.077 | 0.16 |
+| M3 | C | 10 | 137.7K | 11.6K | 0.207 | 2 | 21.3K | 1.9K | 0.078 | 0.15 |
+| M1 | C+spot | 11 | 181.3K | 11.8K | 0.237 | 6 | 97.6K | 10.0K | 0.177 | 0.54 |
+| M2 | C+spot | 13 | 243.4K | 16.5K | 0.281 | 7 | 115.5K | 10.4K | 0.201 | 0.47 |
+| M3 | C+spot | 9 | 164.7K | 18.6K | 0.280 | 7 | 120.6K | 12.3K | 0.209 | 0.73 |
+
+"Run $" is the whole delegator session at list price, dispatch included.
+
+- **C.** The accept verb cuts verification from about 10 calls and 130K total tokens to 2 calls and 21K, a ratio of 0.15–0.16 in every pair. Marginal tokens fall from 11–15K to 2K. In the multi-call design, verification was almost all per-call overhead: each call re-reads a base context of about 11–14K.
+  - Delegator peak context falls from 16–18K to 10.6–10.8K.
+  - The whole delegator session falls from $0.20–0.23 to $0.08.
+- **C+spot.** The ratio is 0.47–0.73. The spot check (fetch, checkout, read one criterion's code) is the same work in both designs, so it dominates once the accept is one call. It is now the larger part of C+spot's cost: 45–63K of its 98–121K.
+- **Not shown here.** These are N = 1, k = 1 runs. H1 is about N ≥ 5, where B's review cost grows with every submission and C's should not. Nothing here tests H1.
+
+**Run notes.**
+- *Settings home.* The plain C runs in both designs ran first with their market reviewer under the delegator's certificate-only settings home. The reviewer could not fetch the delivery and stalled at round 1. The harness was fixed, and each stalled run got a fresh reviewer on its existing review task. Those runs are flagged `harness_reviewer_denied`. Their delegator tokens are unaffected (the delegator was waiting), but their wall-clock is not, and their market-side tokens include the failed reviewer session.
+- *Excluded run.* One multi-call C+spot run (M3) was excluded under rule (a) and re-run once as `demo-M3-k1-C-spot-r3-rerun`. Its reviewer's first file was refused by the market as invalid. The harness's two hand fixes then ended the run (see preregistration.md, Deviations before the freeze). The re-run used the tightened reviewer prompt. The table uses the re-run.
+- *Trimmed and unpaired runs.* The multi-call pilot was trimmed to its pairs (plan.md, Deviations): two runs `cancelled_by_design`, and one finished unpaired run (C+spot rep 4) kept as an exploratory record.
+- *Spend.* Delegator plus market-side sessions at list price: about $2.34 for the 6 one-call runs and about $3.85 for the multi-call runs (cancelled, excluded and re-run included). Grading is extra. None of it counts toward the sweep's cap.
+
 ## For central
 
 1. **Rep count:** 9 per cell.
