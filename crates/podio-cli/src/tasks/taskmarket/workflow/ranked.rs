@@ -443,10 +443,7 @@ pub(super) fn confirm_payout(
             let ok = p["kind"] == "payout"
                 && lower(&p["accept"]["taskId"]).as_deref()
                     == Some(et.to_ascii_lowercase().as_str())
-                && sole_winner(&p).is_some_and(|w| {
-                    w["submissionId"] == request["submission"]
-                        && lower(&w["worker"]) == lower(&request["worker"])
-                });
+                && sole_winner(&p).is_some_and(|w| pays_request(w, request));
             if !ok || id.is_empty() || id.starts_with('-') {
                 return Err(mismatch(
                     format!(
@@ -483,4 +480,36 @@ pub(super) fn confirm_payout(
         "payout": paid,
         "market": {"proposal": id, "confirm": confirmed, "entries_task": et},
     }))
+}
+
+/// Whether a proposal's winner is the request's submission and worker, both named.
+fn pays_request(w: &Value, request: &Value) -> bool {
+    let named = |v: &Value| v.as_str().is_some_and(|s| !s.trim().is_empty());
+    named(&request["submission"])
+        && named(&request["worker"])
+        && w["submissionId"] == request["submission"]
+        && lower(&w["worker"]) == lower(&request["worker"])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_winner_is_never_matched_against_an_unnamed_request() {
+        let w = json!({"submissionId": "s1", "worker": "0xAB"});
+        assert!(pays_request(
+            &w,
+            &json!({"submission": "s1", "worker": "0xab"})
+        ));
+        for request in [
+            json!({}),
+            json!({"submission": "s1"}),
+            json!({"worker": "0xab"}),
+            json!({"submission": "", "worker": ""}),
+        ] {
+            assert!(!pays_request(&json!({}), &request), "{request}");
+            assert!(!pays_request(&w, &request), "{request}");
+        }
+    }
 }

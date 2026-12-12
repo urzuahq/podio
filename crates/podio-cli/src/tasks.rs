@@ -80,7 +80,7 @@ pub(crate) enum Cmd {
     /// hours, once the ranking is final and holds and the proposal pays exactly rank 1.
     ConfirmPayout { id: String },
     /// Collect, settle and confirm a task the market's review approved, in one call: stops at
-    /// the first refusal, before any payment, and prints one result.
+    /// the first refusal, paying nothing before settle passes, and prints one result.
     Accept {
         id: String,
         /// OWNER/REPO the work was delivered to; refused unless it is the row's pull request's.

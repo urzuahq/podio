@@ -334,6 +334,7 @@ pub(crate) fn dry_run(tm: &TaskMarket, request: &Value) -> Reply {
     if tm.project.is_some() {
         return workflow::dry_run(tm, request);
     }
+    unranked(tm)?;
     let post = posting(tm, request)?;
     let command: Vec<String> = tm
         .cli
@@ -349,7 +350,20 @@ pub(crate) fn dry_run(tm: &TaskMarket, request: &Value) -> Reply {
     }))
 }
 
+/// Refuses `entries` on a strategy that posts plain tasks: only a project run has steps to rank.
+fn unranked(tm: &TaskMarket) -> Result<(), Refusal> {
+    match tm.entries {
+        Some(_) => Err(Refusal::new(
+            "strategies.<name>.entries ranks competing entries in a project workflow run, and this \
+             strategy's network names no project; set strategies.<name>.networks.<network>.project \
+             or unset entries; nothing was posted",
+        )),
+        None => Ok(()),
+    }
+}
+
 fn dispatch(tm: &TaskMarket, request: &Value, limit: Duration) -> Reply {
+    unranked(tm)?;
     let post = posting(tm, request)?;
     let owned = create_args(tm, request, &post);
     let args: Vec<&str> = owned.iter().map(String::as_str).collect();

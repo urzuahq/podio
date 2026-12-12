@@ -783,6 +783,9 @@
           "type": ["object", "null"],
           "required": ["proposal", "at", "by"],
           "properties": {
+            "state": {"enum": ["sending", "sent"]},
+            "sent": {"type": "boolean"},
+            "released_by": {"type": "string"},
             "proposal": {},
             "ref": {},
             "paid": {},

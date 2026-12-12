@@ -1,6 +1,8 @@
 //! `podio task accept`: collect, settle and confirm a task the market's review approved, in one
-//! call, through the same code each of those commands runs. It stops at the first refusal, before
-//! any payment, and prints one result with the proof of every check the steps made.
+//! call, through the same code each of those commands runs. It stops at the first refusal and
+//! prints one result with the proof of every check the steps made. Nothing is paid before settle
+//! passes; a ranked run's held entries payout is released after it and before confirm, so a
+//! confirm refused later still reports that release as `entries_payout`.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -76,6 +78,9 @@ struct Accept<'a> {
     id: &'a str,
     opts: &'a Opts<'a>,
     checks: Checks,
+    /// The entries payout this accept released, or tried to: `sent` true, or null when it can't
+    /// tell whether the market took it.
+    entries: std::cell::RefCell<Option<Value>>,
 }
 
 impl Accept<'_> {
@@ -104,6 +109,17 @@ impl Accept<'_> {
         o.insert("paid".into(), json!(false));
         o.insert("sent".into(), json!(false));
         o.extend(extra);
+        if let Some(e) = self.entries.borrow().clone() {
+            // Money the entries release moved, or may have, is never reported as nothing sent.
+            if o.get("sent") != Some(&json!(true)) {
+                match &e["sent"] {
+                    Value::Bool(true) => o.insert("sent".into(), json!(true)),
+                    Value::Null => o.insert("sent".into(), Value::Null),
+                    _ => None,
+                };
+            }
+            o.insert("entries_payout".into(), e);
+        }
         if self.opts.dry_run {
             o.insert("dry_run".into(), json!(true));
         }
@@ -170,6 +186,20 @@ impl Accept<'_> {
     /// Settles the drafted settlement at the delivered head with settle's own checks, and
     /// records it as `podio settle --pr` would unless this is a dry run or a check refused.
     fn settle(&self, row: &Value) -> Result<(), Box<Refused>> {
+        if review::verdict_pending(row) {
+            return Err(Box::new(Refused::new(
+                "settle",
+                review::NOT_FINAL,
+                format!(
+                    "task {}'s evaluator verdict isn't final yet (appeal deadline {}); accept it \
+                     once it is",
+                    self.id,
+                    row["finality"]["appeal_deadline"]
+                        .as_str()
+                        .unwrap_or("unknown")
+                ),
+            )));
+        }
         let (draft, _) = settlement_draft(self.id, row);
         let Some(head) = proof::delivered_head(row).filter(|_| draft.is_object()) else {
             return Err(Box::new(Refused::new(
@@ -249,6 +279,7 @@ pub(super) fn accept(id: &str, opts: &Opts<'_>, ctx: &Ctx) -> Result<(), Failure
         id,
         opts,
         checks: Checks::default(),
+        entries: std::cell::RefCell::new(None),
     };
     let (collected, held) = holding(|| collect_row(id, ctx, !opts.dry_run));
     let Collected { row, strategy, .. } =
@@ -280,10 +311,29 @@ pub(super) fn accept(id: &str, opts: &Opts<'_>, ctx: &Ctx) -> Result<(), Failure
         && !ranking_payout["paid"]["to"].is_string()
     {
         let (released, held) = holding(|| confirm::confirm_payout_noting(id, ctx, &a.checks));
+        let stored = a.stored_row();
+        let record = stored
+            .as_ref()
+            .map_or(Value::Null, |r| r["entries_payout"].clone());
+        // `sending` is written before the market call, so it can't say whether the market took it.
+        let sent = match (&released, record["state"].as_str()) {
+            (_, Some("sending")) => Value::Null,
+            (Ok(()), _) => held.as_ref().map_or(Value::Null, |h| h["sent"].clone()),
+            (Err(_), Some("sent")) => json!(true),
+            (Err(_), _) => held.as_ref().map_or(json!(false), |h| h["sent"].clone()),
+        };
+        if sent != json!(false) {
+            let mut e = record;
+            if !e.is_object() {
+                e = json!({});
+            }
+            e["sent"] = sent;
+            *a.entries.borrow_mut() = Some(e);
+        }
         if let Err(f) = released {
-            let r = Refused::said("confirm_payout", f, held);
-            let row = a.stored_row();
-            return Err(a.refused(r, row.as_ref(), Some(&strategy), None));
+            let mut r = Refused::said("confirm_payout", f, held);
+            r.sent = Some(false);
+            return Err(a.refused(r, stored.as_ref(), Some(&strategy), None));
         }
     }
     let (confirmed, held) = holding(|| confirm::confirm_noting(id, true, ctx, &a.checks));

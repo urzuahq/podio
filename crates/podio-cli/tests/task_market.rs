@@ -409,6 +409,14 @@ fn main() {
             a_moved_build_head_is_not_paid,
         ),
         (
+            "a_build_paid_while_entries_are_held_waits_without_a_mismatch",
+            a_build_paid_while_entries_are_held_waits_without_a_mismatch,
+        ),
+        (
+            "a_paid_entries_payout_stays_spent_after_a_cancel",
+            a_paid_entries_payout_stays_spent_after_a_cancel,
+        ),
+        (
             "an_evaluator_award_that_is_final_settles_without_a_second_payment",
             an_evaluator_award_that_is_final_settles_without_a_second_payment,
         ),
@@ -8456,6 +8464,95 @@ fn a_ranking_panel_with_quorum_is_certified() {
     assert_eq!(rk["panel"], json!([PANEL[0], PANEL[1]]), "{c}");
     assert_eq!(rk["quorum"], json!({"needed": 2, "met": true}), "{c}");
     assert_eq!(c["proof"]["payout"]["entries"]["state"], "paid", "{c}");
+}
+
+/// Sets the status of the run's entries payout proposal, as the market would.
+fn entries_status(e: &Env, run: &str, status: &str) {
+    let mut r = run_of(e, run);
+    let entries = r["entries"].clone();
+    for p in r["proposals"].as_array_mut().unwrap() {
+        if p["taskId"] == entries {
+            p["status"] = json!(status);
+        }
+    }
+    mock::workflow::write(&e.market(), "runs", run, &r);
+}
+
+fn a_build_paid_while_entries_are_held_waits_without_a_mismatch() {
+    let e = Env::new("ranked-held");
+    use_ranked(&e, "3");
+    merge_enabled(&e);
+    let run = ranked_built(&e, "RH", None, WORKER);
+    entries_status(&e, &run, "held");
+    let mut r = run_of(&e, &run);
+    let build = r["works"][0].as_str().unwrap().to_string();
+    for p in r["proposals"].as_array_mut().unwrap() {
+        if p["taskId"] == build.as_str() {
+            p["status"] = json!("auto_paid");
+        }
+    }
+    mock::workflow::write(&e.market(), "runs", &run, &r);
+    let sub = mock::load(&e.market(), &build).unwrap()["submissions"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    award(&e.market(), &build, Some(&sub), WORKER);
+    let o = accept(&e, "RH", &[]);
+    let x = line(&o);
+    assert_eq!(o.status.code(), Some(1), "{x}");
+    assert_eq!(
+        (&x["stage"], &x["reason"]),
+        (&json!("refused_at:confirm"), &json!("not_ready")),
+        "{x}"
+    );
+    let row = e.ok("central", &["task", "show", "RH"]);
+    assert_ne!(row["payout"]["state"], "mismatch", "{row}");
+    entries_status(&e, &run, "pending");
+    let o = accept(&e, "RH", &[]);
+    assert_eq!(o.status.code(), Some(0), "{}", line(&o));
+    let x = line(&o);
+    assert_eq!(
+        (&x["entries_payout"]["sent"], &x["sent"]),
+        (&json!(true), &json!(true)),
+        "{x}"
+    );
+}
+
+fn spent_after_cancel(name: &str, release: bool) -> f64 {
+    let e = Env::new(name);
+    use_ranked(&e, "3");
+    let d = line(&dispatch_wf(&e, "RC", &json!({})));
+    let run = d["handle"].as_str().unwrap().to_string();
+    let s = enter(&e, &run);
+    rank(
+        &e,
+        &run,
+        &[(REVIEWER, vec![s[0].clone(), s[2].clone(), s[1].clone()])],
+        1,
+        None,
+    )
+    .unwrap();
+    if release {
+        e.ok("central", &["task", "confirm-payout", "RC"]);
+    }
+    e.run("central", &["task", "cancel", "RC"]);
+    e.ok(
+        "central",
+        &["config", "set", "strategies.wf.spend.budget", "0.01"],
+    );
+    let x = line(&dispatch_wf(&e, "RD", &json!({})));
+    assert_eq!(x["reason"], "over_budget", "{x}");
+    x["detail"]["spent"].as_str().unwrap().parse().unwrap()
+}
+
+fn a_paid_entries_payout_stays_spent_after_a_cancel() {
+    let held = spent_after_cancel("ranked-cancel-held", false);
+    let paid = spent_after_cancel("ranked-cancel-paid", true);
+    assert!((paid - held - 1.5).abs() < 1e-9, "{held} then {paid}");
 }
 
 fn a_moved_build_head_is_not_paid() {

@@ -1227,11 +1227,16 @@ pub(crate) fn ranking_holds(
             hire["state"].as_str().unwrap_or("missing")
         )))
     } else {
-        match built_by.filter(|b| !b.eq_ignore_ascii_case(winner)) {
-            Some(b) => Err(refused(format!(
+        match built_by {
+            None => Err(refused(
+                "no approved build names its worker yet, so it isn't shown to be the rank-1 \
+                 entrant's"
+                    .into(),
+            )),
+            Some(b) if !b.eq_ignore_ascii_case(winner) => Err(refused(format!(
                 "the approved build is {b}'s, not {winner}'s, the rank-1 entrant's"
             ))),
-            None => Ok(()),
+            Some(_) => Ok(()),
         }
     };
     checks.note("winner_hired", held)

@@ -601,6 +601,18 @@ fn spend_fits(
             continue;
         }
         let reviews_only = looped && !committed(row) && text(row, "state") == "cancelled";
+        // A ranked run's entries payout, once the market paid it, is spent whatever follows.
+        let entries = if review::is_ranked(row) {
+            let paid = [
+                &row["entries_payout"]["paid"],
+                &row["ranking"]["payout"]["paid"],
+            ]
+            .into_iter()
+            .find(|p| !text(p, "to").is_empty());
+            paid.map_or(0, |p| units(text(p, "amount")).unwrap_or(u128::MAX))
+        } else {
+            0
+        };
         // A cancel the market must finish holds only the rewards it names, besides the reviews.
         let pending_cancel =
             looped && !committed(row) && row["market"]["state"] == "cancel_pending";
@@ -614,8 +626,11 @@ fn spend_fits(
             review_of(row)
                 .saturating_add(fees_of(row))
                 .saturating_add(held)
+                .saturating_add(entries)
         } else if reviews_only {
-            review_of(row).saturating_add(fees_of(row))
+            review_of(row)
+                .saturating_add(fees_of(row))
+                .saturating_add(entries)
         } else {
             cost(row)
         });
@@ -1237,8 +1252,17 @@ pub(super) fn confirm_payout_noting(id: &str, ctx: &Ctx, checks: &Checks) -> Res
     }
     if !text(&pay["paid"], "to").is_empty() {
         let checked = checks.note("payout_matches", entries_paid(&row, ranking));
-        let record = json!({"proposal": pay["proposal"], "ref": pay["paid"]["ref"],
-                            "paid": pay["paid"], "at": podio_state::now(), "by": run.by});
+        let released_by = if row["entries_payout"]["sent"] == true {
+            "podio"
+        } else if pay["status"] == "auto_paid" {
+            "the market, after its hold"
+        } else {
+            "the market or the project owner, outside podio"
+        };
+        let record = json!({"state": "sent", "proposal": pay["proposal"], "ref": pay["paid"]["ref"],
+                            "paid": pay["paid"], "at": podio_state::now(), "by": run.by,
+                            "sent": row["entries_payout"]["sent"] == true,
+                            "released_by": released_by});
         update(ctx, id, |r| {
             r.insert("entries_payout".into(), record.clone());
         })?;
@@ -1254,6 +1278,8 @@ pub(super) fn confirm_payout_noting(id: &str, ctx: &Ctx, checks: &Checks) -> Res
     let pending = pay["status"] == "pending";
     let agrees = pay["winners"].as_array().is_some_and(|ws| {
         matches!(ws.as_slice(), [one] if one["share"].as_u64() == Some(10_000)
+            && !text(w, "submission").trim().is_empty()
+            && !text(w, "worker").trim().is_empty()
             && one["submission"] == w["submission"]
             && same_address(text(one, "worker"), text(w, "worker")))
     });
@@ -1296,6 +1322,11 @@ pub(super) fn confirm_payout_noting(id: &str, ctx: &Ctx, checks: &Checks) -> Res
     let request = json!({"handle": run.handle, "entries_payout": true,
                          "submission": w["submission"], "worker": w["worker"],
                          "idempotency_key": key, "review_loop": row["review_loop"]});
+    let sending = json!({"state": "sending", "proposal": pay["proposal"], "key": key,
+                         "at": podio_state::now(), "by": run.by});
+    update(ctx, id, |r| {
+        r.insert("entries_payout".into(), sending.clone());
+    })?;
     let reply = run.call(Verb::Confirm, &request).map_err(|r| {
         if r.reason() == Some(PAYOUT_MISMATCH) {
             return run.refused(
@@ -1311,6 +1342,12 @@ pub(super) fn confirm_payout_noting(id: &str, ctx: &Ctx, checks: &Checks) -> Res
         )
     })?;
     let paid = reply["payout"].clone();
+    let sent = !reply["market"]["confirm"].is_null();
+    let released_by = if sent {
+        "podio"
+    } else {
+        "the market or the project owner, before this call"
+    };
     let mut read_back = ranking.clone();
     read_back["payout"]["paid"] = paid.clone();
     let checked = if text(&paid, "to").is_empty() {
@@ -1318,8 +1355,9 @@ pub(super) fn confirm_payout_noting(id: &str, ctx: &Ctx, checks: &Checks) -> Res
     } else {
         checks.note("payout_matches", entries_paid(&row, &read_back))
     };
-    let record = json!({"proposal": pay["proposal"], "ref": reply["ref"], "paid": paid,
-                        "key": key, "at": podio_state::now(), "by": run.by});
+    let record = json!({"state": "sent", "proposal": pay["proposal"], "ref": reply["ref"],
+                        "paid": paid, "key": key, "at": podio_state::now(), "by": run.by,
+                        "sent": sent, "released_by": released_by});
     update(ctx, id, |r| {
         r.insert("entries_payout".into(), record.clone());
         if let Some(rk) = r.get_mut("ranking").filter(|v| v.is_object()) {
@@ -1335,7 +1373,7 @@ pub(super) fn confirm_payout_noting(id: &str, ctx: &Ctx, checks: &Checks) -> Res
         );
         out(
             &json!({"ok": false, "id": id, "reason": r.reason, "error": r.message,
-                    "paid": true, "sent": true, "entries_payout": record}),
+                    "paid": true, "sent": sent, "entries_payout": record}),
         );
         return Err(Failure::Said);
     }
@@ -1518,6 +1556,13 @@ pub(super) fn confirm_noting(
         let failed = local_checks(&st, &row, &run, &p, false)?
             .and_then(|()| backstop(&fresh, &p, &row, &run.strategy, run.checks))
             .err();
+        // A check still waiting on the market isn't a mismatch: refuse and record nothing.
+        if let Some(r) = failed
+            .as_ref()
+            .filter(|r| [NOT_READY, review::NOT_FINAL].contains(&r.reason))
+        {
+            return Err(run.refused("confirm", r));
+        }
         return run.verify(paid, &p, mode, &key, false, failed);
     }
     if auto {
