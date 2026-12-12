@@ -286,7 +286,7 @@ fn ranking_order(ranking: &Value) -> Result<Vec<String>, String> {
             .iter()
             .filter_map(|x| x.as_str().map(str::to_string))
             .collect();
-        if ids.iter().any(String::is_empty) {
+        if ids.iter().any(|id| id.trim().is_empty()) {
             return Err("its ranking lists an empty entry id".into());
         }
         let mut sorted: Vec<&String> = ids.iter().collect();
@@ -300,7 +300,7 @@ fn ranking_order(ranking: &Value) -> Result<Vec<String>, String> {
     let mut ranked = Vec::with_capacity(items.len());
     for x in items {
         let (Some(id), Some(rank)) = (
-            x["submissionId"].as_str().filter(|s| !s.is_empty()),
+            x["submissionId"].as_str().filter(|s| !s.trim().is_empty()),
             x["rank"].as_u64(),
         ) else {
             return Err(format!(
@@ -588,6 +588,8 @@ mod tests {
             json!([{"submissionId": "s1", "rank": 0}, {"submissionId": "s2", "rank": 1}]),
             json!(["s1", "s2", "s2"]),
             json!(["s1", ""]),
+            json!(["s1", " "]),
+            json!([{"submissionId": "s1", "rank": 1}, {"submissionId": " ", "rank": 2}]),
             json!([{"submissionId": "s1", "rank": 1}, {"submissionId": "s2", "rank": 3}]),
         ] {
             assert!(ranking_order(&bad).is_err(), "{bad}");
