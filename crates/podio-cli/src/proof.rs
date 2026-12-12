@@ -16,7 +16,7 @@ use crate::scope::Ctx;
 mod audit;
 mod prove;
 mod run;
-mod settle;
+pub(crate) mod settle;
 
 pub(crate) use run::{git, tool_env};
 

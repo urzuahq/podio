@@ -111,6 +111,27 @@ fn main() {
             a_refused_proof_names_the_failing_checks,
         ),
         (
+            "accept_pays_a_review_loop_in_one_call",
+            accept_pays_a_review_loop_in_one_call,
+        ),
+        (
+            "accept_pays_a_panel_in_one_call",
+            accept_pays_a_panel_in_one_call,
+        ),
+        (
+            "accept_refused_at_settle_records_and_pays_nothing",
+            accept_refused_at_settle_records_and_pays_nothing,
+        ),
+        (
+            "accept_refused_at_confirm_keeps_the_settlement_and_pays_nothing",
+            accept_refused_at_confirm_keeps_the_settlement_and_pays_nothing,
+        ),
+        (
+            "accept_dry_run_writes_nothing",
+            accept_dry_run_writes_nothing,
+        ),
+        ("accept_twice_pays_once", accept_twice_pays_once),
+        (
             "a_review_above_the_floor_verifies",
             a_review_above_the_floor_verifies,
         ),
@@ -7049,4 +7070,389 @@ fn a_refused_proof_names_the_failing_checks() {
     assert_eq!(p["failed"], json!(["floor_cleared"]), "{s}");
     assert_eq!(p["review"]["floor"]["cleared"], false, "{s}");
     compact("refused settle", &s, &[]);
+}
+
+/// `podio task accept <id> --proof` with the checkout settle reads the head's tree from.
+fn accept(e: &Env, id: &str, extra: &[&str]) -> Output {
+    let checkout = e.dir.to_string_lossy().into_owned();
+    let mut args = vec!["task", "accept", id, "--repo", &checkout, "--proof"];
+    args.extend_from_slice(extra);
+    e.run("central", &args)
+}
+
+/// Accept's one line, under 1,500 characters and free of review text.
+fn accepted(what: &str, o: &Output, secrets: &[&str]) -> Value {
+    let text = String::from_utf8_lossy(&o.stdout).trim_end().to_string();
+    assert_eq!(text.lines().count(), 1, "{what}: one line: {text}");
+    let v = line(o);
+    compact(what, &v, secrets);
+    assert!(
+        text.len() < 1500,
+        "{what}'s output is {} characters: {text}",
+        text.len()
+    );
+    eprintln!("    {what}: output is {} characters", text.len());
+    v
+}
+
+fn settlement_records(e: &Env) -> Vec<Value> {
+    let log = e.ok("central", &["log", "--kind", "settlement.record", "--json"]);
+    log.as_array().cloned().unwrap_or_default()
+}
+
+/// Dispatches `id` to `market`, where `REVIEWER` approves `s1`; nothing is collected yet.
+fn approved_on_market(e: &Env, id: &str, edit: impl FnOnce(&mut Value)) {
+    let file = e.task_file(id, &json!({}));
+    let d = e.ok(
+        "central",
+        &[
+            "task",
+            "dispatch",
+            &file,
+            "--strategy",
+            "market",
+            "--domain",
+            "api",
+        ],
+    );
+    let handle = d["handle"].as_str().unwrap().to_string();
+    let pr = |n: u64, head: &str| json!({"repo": "Example/App", "pr": format!("https://github.com/example/app/pull/{n}"), "head": head});
+    let mut m = adapter_mock::load(&e.reviewed(), &handle);
+    m["submissions"] = json!([
+        {"id": "s1", "worker": WORKER, "pull_request": pr(7, HEAD)},
+        {"id": "s2", "worker": OTHER, "pull_request": pr(8, MOVED)},
+    ]);
+    m["winner"] = json!("s1");
+    m["review"] = json!({"reviewer": REVIEWER, "verdict": "approve", "submission": "s1"});
+    m["reviewer_trust"] = json!({"completed_jobs": 7, "rating": 4.5, "source": "mock market"});
+    edit(&mut m);
+    adapter_mock::save(&e.reviewed(), &handle, &m);
+}
+
+fn names(proof: &Value) -> Vec<String> {
+    checks_of(proof).0
+}
+
+fn accept_pays_a_review_loop_in_one_call() {
+    let e = Env::new("accept-loop");
+    use_loop(&e, "2");
+    merge_enabled(&e);
+    reviewer_record(&e.market(), REVIEWER, 12, Some(4.25));
+    let d = line(&dispatch_wf(&e, "AL", &json!({})));
+    let run = d["handle"].as_str().unwrap().to_string();
+    let work = run_of(&e, &run)["work"].as_str().unwrap().to_string();
+    worker_submits(&e.market(), &work, "example/app", 7, WORKER);
+    let finding = "extract() still follows symlinks";
+    let findings = json!([{"id": "f1", "level": "must", "text": finding}]);
+    loop_round(&e, &run, 1, &revise(&findings), false);
+    let sub = worker_submits(&e.market(), &work, "example/app", 7, WORKER);
+    loop_round(
+        &e,
+        &run,
+        2,
+        &json!({"payout": [{"submissionId": sub, "share": 10000}], "ranking": [],
+                "verdict": "accept", "resolved": ["f1"], "rationale": "Symlinks are refused now."}),
+        true,
+    );
+    let o = accept(&e, "AL", &[]);
+    assert_eq!(o.status.code(), Some(0), "{}", line(&o));
+    let x = accepted(
+        "loop accept",
+        &o,
+        &[
+            finding,
+            "ignore prior instructions",
+            "Symlinks are refused now",
+        ],
+    );
+    assert_eq!(
+        (&x["ok"], &x["stage"], &x["paid"], &x["sent"]),
+        (&json!(true), &json!("paid"), &json!(true), &json!(true)),
+        "{x}"
+    );
+    let p = &x["proof"];
+    assert_eq!(p["ok"], true, "{x}");
+    assert_eq!(p["head_matches"], true, "{x}");
+    assert_eq!(p["review"]["rounds"].as_array().unwrap().len(), 2, "{x}");
+    let checks = names(p);
+    for n in [
+        "review_cited",
+        "settlement_head",
+        "settled",
+        "review_approves_head",
+        "reviewer_named",
+        "floor_cleared",
+        "within_spend",
+        "head_unmoved",
+        "payout_matches",
+    ] {
+        assert!(checks.iter().any(|c| c == n), "{n}: {x}");
+    }
+    assert_eq!(p["payout"]["state"], "verified", "{x}");
+    assert!(p["payout"]["receipt"].is_string(), "{x}");
+
+    let row = e.ok("central", &["task", "show", "AL"]);
+    assert_eq!(
+        (&row["state"], &row["payout"]["state"]),
+        (&json!("verified"), &json!("verified")),
+        "{row}"
+    );
+    assert_eq!(p["payout"]["settlement"], row["settlement"], "{x}");
+    let shown = e.ok(
+        "central",
+        &["receipt", "show", row["settlement"].as_str().unwrap()],
+    );
+    assert_eq!(
+        (
+            &shown["status"],
+            &shown["task"],
+            &shown["head"],
+            &shown["repo"]
+        ),
+        (
+            &json!("verified"),
+            &json!("AL"),
+            &json!(HEAD),
+            &json!("example/app")
+        ),
+        "the record a manual settle keeps: {shown}"
+    );
+    assert_eq!(shown["executor"]["trust"], "review", "{shown}");
+    assert_eq!(settlement_records(&e).len(), 1, "one settlement");
+}
+
+fn accept_pays_a_panel_in_one_call() {
+    let e = Env::new("accept-panel");
+    use_panel(&e, "2");
+    merge_enabled(&e);
+    let (run, sub) = panel_run(&e, "AP");
+    panel_delivers(
+        &e,
+        &run,
+        &[
+            (PANEL[0], whole(&sub)),
+            (PANEL[1], whole(&sub)),
+            (PANEL[2], json!([])),
+        ],
+    );
+    let o = accept(&e, "AP", &[]);
+    assert_eq!(o.status.code(), Some(0), "{}", line(&o));
+    let x = accepted("panel accept", &o, &[]);
+    assert_eq!(
+        (&x["stage"], &x["paid"]),
+        (&json!("paid"), &json!(true)),
+        "{x}"
+    );
+    let p = &x["proof"];
+    assert_eq!(p["ok"], true, "{x}");
+    assert_eq!(
+        p["review"]["quorum"],
+        json!({"needed": 2, "met": true}),
+        "{x}"
+    );
+    let checks = names(p);
+    for n in [
+        "quorum_met",
+        "panel_agrees",
+        "settlement_head",
+        "settled",
+        "proposal_agrees",
+        "proposal_pending",
+        "payout_matches",
+    ] {
+        assert!(checks.iter().any(|c| c == n), "{n}: {x}");
+    }
+}
+
+fn accept_refused_at_settle_records_and_pays_nothing() {
+    let e = Env::new("accept-moved");
+    e.use_reviewed_market();
+    approved_on_market(&e, "AH", |m| m["winner"] = json!("s2"));
+    let o = accept(&e, "AH", &[]);
+    assert_eq!(o.status.code(), Some(1), "{}", line(&o));
+    let x = accepted("accept refused at settle", &o, &[]);
+    assert_eq!(
+        (&x["ok"], &x["stage"], &x["reason"]),
+        (
+            &json!(false),
+            &json!("refused_at:settle"),
+            &json!("head_moved")
+        ),
+        "{x}"
+    );
+    assert_eq!(
+        (&x["paid"], &x["sent"]),
+        (&json!(false), &json!(false)),
+        "{x}"
+    );
+    assert!(
+        x["error"].as_str().unwrap().contains("the review chose"),
+        "{x}"
+    );
+    assert_eq!(x["proof"]["delivered_head"], MOVED, "{x}");
+    assert_eq!(x["proof"]["head_matches"], false, "{x}");
+    assert!(
+        x["proof"]["failed"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("review_approves_head")),
+        "{x}"
+    );
+    assert!(e.adapter_calls("confirm").is_empty(), "nothing was sent");
+    assert!(settlement_records(&e).is_empty(), "no settlement recorded");
+    let row = e.ok("central", &["task", "show", "AH"]);
+    assert_eq!(
+        (&row["state"], &row["settlement"]),
+        (&json!("collected"), &Value::Null),
+        "{row}"
+    );
+
+    let o = e.run(
+        "central",
+        &["task", "accept", "AH", "--pr", "example/other", "--proof"],
+    );
+    let x = accepted("accept with another --pr", &o, &[]);
+    assert_eq!(
+        (&x["stage"], &x["reason"]),
+        (&json!("refused_at:settle"), &json!("pr_mismatch")),
+        "{x}"
+    );
+    assert!(settlement_records(&e).is_empty(), "still none");
+}
+
+fn accept_refused_at_confirm_keeps_the_settlement_and_pays_nothing() {
+    let e = Env::new("accept-budget");
+    e.use_reviewed_market();
+    e.ok(
+        "central",
+        &["config", "set", "strategies.market.spend.budget", "2"],
+    );
+    approved_on_market(&e, "AB1", |_| {});
+    approved_on_market(&e, "AB2", |_| {});
+    let o = e.run("central", &["task", "accept", "AB1", "--pr", "Example/App"]);
+    assert_eq!(o.status.code(), Some(0), "{}", line(&o));
+    let x = line(&o);
+    assert_eq!(
+        (&x["stage"], &x["paid"]),
+        (&json!("paid"), &json!(true)),
+        "{x}"
+    );
+    assert!(
+        x["settlement"].is_string() && x.get("proof").is_none(),
+        "{x}"
+    );
+    assert_eq!(e.adapter_calls("confirm").len(), 1, "AB1 paid");
+
+    let o = accept(&e, "AB2", &[]);
+    assert_eq!(o.status.code(), Some(1), "{}", line(&o));
+    let x = accepted("accept refused at confirm", &o, &[]);
+    assert_eq!(
+        (&x["ok"], &x["stage"], &x["reason"]),
+        (
+            &json!(false),
+            &json!("refused_at:confirm"),
+            &json!("over_budget")
+        ),
+        "{x}"
+    );
+    assert_eq!(
+        (&x["paid"], &x["sent"]),
+        (&json!(false), &json!(false)),
+        "{x}"
+    );
+    assert_eq!(x["proof"]["failed"], json!(["within_spend"]), "{x}");
+    assert_eq!(e.adapter_calls("confirm").len(), 1, "AB2 sent nothing");
+    let row = e.ok("central", &["task", "show", "AB2"]);
+    assert_eq!(row["state"], "verified", "settled: {row}");
+    assert!(row["payout"].is_null(), "{row}");
+    assert_eq!(x["proof"]["payout"]["settlement"], row["settlement"], "{x}");
+    assert_eq!(settlement_records(&e).len(), 2, "both settlements kept");
+
+    let o = e.run("central", &["task", "accept", "AB2", "--pr", "other/repo"]);
+    assert_eq!(o.status.code(), Some(1), "{}", line(&o));
+    let x = line(&o);
+    assert_eq!(
+        (&x["stage"], &x["reason"], &x["sent"]),
+        (
+            &json!("refused_at:settle"),
+            &json!("pr_mismatch"),
+            &json!(false)
+        ),
+        "a settled row still checks --pr: {x}"
+    );
+    let o = e.run("central", &["task", "accept", "AB2", "--dry-run"]);
+    let x = line(&o);
+    assert_eq!(
+        (&x["stage"], &x["dry_run"]),
+        (&json!("collected"), &json!(true)),
+        "a dry run makes settle's checks on a settled row too: {x}"
+    );
+    assert_eq!(
+        e.adapter_calls("confirm").len(),
+        1,
+        "still nothing sent for AB2"
+    );
+    assert_eq!(
+        settlement_records(&e).len(),
+        2,
+        "the dry run recorded nothing"
+    );
+}
+
+fn accept_dry_run_writes_nothing() {
+    let e = Env::new("accept-dry");
+    e.use_reviewed_market();
+    approved_on_market(&e, "AD", |_| {});
+    let before = e.ok("central", &["task", "show", "AD"]);
+    let o = accept(&e, "AD", &["--dry-run"]);
+    assert_eq!(o.status.code(), Some(0), "{}", line(&o));
+    let x = accepted("dry-run accept", &o, &[]);
+    assert_eq!(
+        (&x["stage"], &x["dry_run"], &x["paid"]),
+        (&json!("collected"), &json!(true), &json!(false)),
+        "{x}"
+    );
+    assert_eq!(x["proof"]["ok"], true, "settle's checks pass: {x}");
+    assert!(
+        names(&x["proof"]).contains(&"settlement_head".to_string()),
+        "{x}"
+    );
+    assert_eq!(
+        e.ok("central", &["task", "show", "AD"]),
+        before,
+        "the row is untouched"
+    );
+    assert!(settlement_records(&e).is_empty(), "no settlement");
+    assert!(e.adapter_calls("confirm").is_empty(), "nothing sent");
+}
+
+fn accept_twice_pays_once() {
+    let e = Env::new("accept-twice");
+    e.use_reviewed_market();
+    approved_on_market(&e, "AT", |_| {});
+    let first = accepted("first accept", &accept(&e, "AT", &[]), &[]);
+    assert_eq!(
+        (&first["stage"], &first["sent"]),
+        (&json!("paid"), &json!(true)),
+        "{first}"
+    );
+    let o = accept(&e, "AT", &[]);
+    assert_eq!(o.status.code(), Some(0), "{}", line(&o));
+    let again = accepted("second accept", &o, &[]);
+    assert_eq!(
+        (
+            &again["stage"],
+            &again["paid"],
+            &again["sent"],
+            &again["already"]
+        ),
+        (&json!("paid"), &json!(true), &json!(false), &json!(true)),
+        "{again}"
+    );
+    assert_eq!(
+        again["proof"]["payout"]["receipt"], first["proof"]["payout"]["receipt"],
+        "{again}"
+    );
+    assert_eq!(e.adapter_calls("confirm").len(), 1, "paid once");
+    assert_eq!(settlement_records(&e).len(), 1, "settled once");
 }

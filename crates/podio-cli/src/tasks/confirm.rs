@@ -15,8 +15,7 @@ use super::adapter::{self, Verb};
 use super::proof::{self, Checks};
 use super::review::{self, ReviewerKind, ReviewerTrust, HEAD_MOVED, REVIEWER_BELOW_FLOOR};
 use super::strategy::Strategy;
-use super::{followed, said, update, write_key, Failure, ACTIVE};
-use crate::records::common::out;
+use super::{followed, out, said, update, write_key, Failure, ACTIVE};
 use crate::scope::Ctx;
 
 pub(super) const NOT_READY: &str = "not_ready";
@@ -752,7 +751,7 @@ struct Run<'a> {
     payout_read: Value,
     /// The row confirm started from, for `--proof`; None prints the full output.
     proof: Option<Value>,
-    checks: Checks,
+    checks: &'a Checks,
 }
 
 impl Run<'_> {
@@ -872,7 +871,7 @@ impl Run<'_> {
     }
 
     fn proof_of(&self, row: &Value) -> Value {
-        proof::view(row, Some(&self.strategy), None, &self.checks)
+        proof::view(row, Some(&self.strategy), None, self.checks)
     }
 
     /// Re-reads the task from the market: its review, the reviewer's record and any payout.
@@ -1103,6 +1102,16 @@ fn market_head(fresh: &Value, p: &Pinned) -> Result<(), Refusal> {
 }
 
 pub(super) fn confirm(id: &str, proof: bool, ctx: &Ctx) -> Result<(), Failure> {
+    confirm_noting(id, proof, ctx, &Checks::default())
+}
+
+/// [`confirm`], noting its checks in `checks` beside any already made.
+pub(super) fn confirm_noting(
+    id: &str,
+    proof: bool,
+    ctx: &Ctx,
+    checks: &Checks,
+) -> Result<(), Failure> {
     let (row, strategy, handle) = followed(id, ctx)?;
     if strategy.trust != "review" {
         return Err(format!(
@@ -1124,7 +1133,7 @@ pub(super) fn confirm(id: &str, proof: bool, ctx: &Ctx) -> Result<(), Failure> {
         collect: adapter::collect_request(text(&row, "handle"), &row),
         payout_read: Value::Null,
         proof: proof.then(|| row.clone()),
-        checks: Checks::default(),
+        checks,
     };
     run.payout_read = payout_read(&run.strategy, &row);
     let mode = if row["project"].is_null() {
@@ -1244,7 +1253,7 @@ pub(super) fn confirm(id: &str, proof: bool, ctx: &Ctx) -> Result<(), Failure> {
         // Paid without podio's confirm (auto, the market's own review, or by hand): every
         // check still runs, and a failure is recorded against the payout.
         let failed = local_checks(&st, &row, &run, &p, false)?
-            .and_then(|()| backstop(&fresh, &p, &row, &run.strategy, &run.checks))
+            .and_then(|()| backstop(&fresh, &p, &row, &run.strategy, run.checks))
             .err();
         return run.verify(paid, &p, mode, &key, false, failed);
     }
@@ -1259,7 +1268,7 @@ pub(super) fn confirm(id: &str, proof: bool, ctx: &Ctx) -> Result<(), Failure> {
     if let Err(r) = local_checks(&st, &row, &run, &p, true)? {
         return Err(run.refused("confirm", &r));
     }
-    if let Err(r) = backstop(&fresh, &p, &row, &run.strategy, &run.checks) {
+    if let Err(r) = backstop(&fresh, &p, &row, &run.strategy, run.checks) {
         return Err(run.refused("confirm", &r));
     }
     if by_panel(&run.strategy, &row) {
@@ -1395,7 +1404,7 @@ fn accept_review(run: &Run<'_>, row: &Value, fresh: &Value) -> Result<(), Failur
         text(row, "class"),
         worker,
         &fresh["reviewer_trust"],
-        &run.checks,
+        run.checks,
     ) {
         return Err(run.refused("confirm", &r));
     }
@@ -1429,6 +1438,7 @@ fn accept_review(run: &Run<'_>, row: &Value, fresh: &Value) -> Result<(), Failur
 
 pub(super) fn cancel(id: &str, ctx: &Ctx) -> Result<(), Failure> {
     let (row, strategy, handle) = followed(id, ctx)?;
+    let checks = Checks::default();
     let mut run = Run {
         ctx,
         id,
@@ -1440,7 +1450,7 @@ pub(super) fn cancel(id: &str, ctx: &Ctx) -> Result<(), Failure> {
         collect: adapter::collect_request(text(&row, "handle"), &row),
         payout_read: Value::Null,
         proof: None,
-        checks: Checks::default(),
+        checks: &checks,
     };
     run.payout_read = payout_read(&run.strategy, &row);
     let state = text(&row, "state");
