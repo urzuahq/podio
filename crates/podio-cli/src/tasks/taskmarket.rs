@@ -322,6 +322,9 @@ fn create_args(tm: &TaskMarket, request: &Value, post: &Posting) -> Vec<String> 
     if let Some(r) = floor["minRating"].as_f64() {
         args.extend(["--min-rating".to_string(), r.to_string()]);
     }
+    if let Some(n) = tm.max_revisions {
+        args.extend(["--max-revisions".to_string(), n.to_string()]);
+    }
     args
 }
 
@@ -734,6 +737,7 @@ mod tests {
             review_reward: None,
             max_rounds: 0,
             reject_fee_bps: 2000,
+            max_revisions: None,
         }
     }
 
@@ -821,6 +825,16 @@ esac
             "an evaluator's task is never accepted: {log}"
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn max_revisions_is_sent_only_when_set() {
+        let mut t = tm();
+        let req = json!({"task": task(json!({"reward": {"amount": "1", "currency": "USDC"}}))});
+        let cmd = |t: &TaskMarket| dry_run(t, &req).unwrap()["commands"][0].to_string();
+        assert!(!cmd(&t).contains("--max-revisions"));
+        t.max_revisions = Some(3);
+        assert!(cmd(&t).contains(r#""--max-revisions","3""#));
     }
 
     #[cfg(unix)]

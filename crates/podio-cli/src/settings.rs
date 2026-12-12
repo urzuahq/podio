@@ -758,6 +758,13 @@ pub(crate) static KEYS: &[Key] = &[
         "deprecated: read as networks.<network>.review_reward for the strategy's network",
     ),
     key(
+        "strategies.<name>.max_revisions",
+        Kind::Integer { min: 0, max: 1000 },
+        "null",
+        Where::Scope,
+        "the most revisions a plain Task Market task allows, sent as --max-revisions; unset sends none, and a project run uses review_loop instead",
+    ),
+    key(
         "strategies.<name>.review_loop.max_rounds",
         Kind::Integer { min: 0, max: 3 },
         "0",

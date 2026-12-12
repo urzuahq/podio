@@ -37,6 +37,7 @@ pub(crate) struct TaskMarket {
     pub max_rounds: u64,
     /// The share of the reward, in basis points, a rejected delivery pays its worker in a loop.
     pub reject_fee_bps: u64,
+    pub max_revisions: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -250,6 +251,7 @@ pub(crate) fn resolve(
                     reject_fee_bps: value(meta, name, "review_loop.reject_fee_bps")?
                         .as_u64()
                         .unwrap_or(2000),
+                    max_revisions: value(meta, name, "max_revisions")?.as_u64(),
                     network,
                 })
             };
@@ -301,6 +303,7 @@ mod tests {
                 review_reward: None,
                 max_rounds: 0,
                 reject_fee_bps: 2000,
+                max_revisions: None,
             }))
         );
         assert_eq!(s.timeout, Duration::from_secs(300));
@@ -336,6 +339,7 @@ mod tests {
                 review_reward: Some("0.2".into()),
                 max_rounds: 0,
                 reject_fee_bps: 2000,
+                max_revisions: None,
             }))
         );
         assert_eq!(
@@ -395,6 +399,7 @@ mod tests {
                 review_reward: Some("1".into()),
                 max_rounds: 0,
                 reject_fee_bps: 2000,
+                max_revisions: None,
             }
         );
         assert_eq!(

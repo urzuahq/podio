@@ -85,6 +85,7 @@ Every number the engine uses is a key with a default. A key is read from **repo 
 | `strategies.<name>.evaluator` | `address` | `unset` | `scope` | deprecated: read as networks.<network>.evaluator for the strategy's network |
 | `strategies.<name>.project` | `integer` | `unset` | `scope` | deprecated: read as networks.<network>.project for the strategy's network |
 | `strategies.<name>.review_reward` | `amount` | `unset` | `scope` | deprecated: read as networks.<network>.review_reward for the strategy's network |
+| `strategies.<name>.max_revisions` | `integer` | `unset` | `scope` | the most revisions a plain Task Market task allows, sent as --max-revisions; unset sends none, and a project run uses review_loop instead |
 | `strategies.<name>.review_loop.max_rounds` | `integer` | `0` | `scope` | the most review rounds a project run's review loop takes, each fix a revision of the same work task; 0 runs one review with no loop |
 | `strategies.<name>.review_loop.reject_fee_bps` | `integer` | `2000` | `scope` | the share of the reward, in basis points, a delivery the loop rejects pays its worker |
 | `strategies.<name>.spend.budget` | `amount` | `unset` | `scope` | the most podio confirms in payouts under this strategy, all tasks together; unset refuses none; deprecated for a taskmarket strategy, read as its network's block |
