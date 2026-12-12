@@ -64,7 +64,10 @@ fn kit_dir(name: &str) -> Result<PathBuf, String> {
 
 /// The skill `name`: the kit's folder when it holds a `skill.json`, else the framework's.
 pub(crate) fn from_kit(name: &str) -> Result<Skill, String> {
-    let dir = kit_dir(name)?;
+    let dir = match kit_dir(name) {
+        Ok(d) => d,
+        Err(e) => return framework(name).unwrap_or(Err(e)),
+    };
     if dir.join("skill.json").is_file() {
         return load(&dir, name);
     }
