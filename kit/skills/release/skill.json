@@ -1,0 +1,11 @@
+{
+  "name": "release",
+  "version": 1,
+  "summary": "A release domain: keeps covered PRs moving to a Merge card, a named wait or a close; prepares, tags and publishes releases; never merges.",
+  "commands": ["ready", "pr add", "pr list", "pr hold", "pr after", "send", "learn", "settle", "prove", "audit", "gate", "waiting", "thread set", "todo add", "decision add", "spend"],
+  "config": {
+    "skills.release.nudge_after": "24h",
+    "pr_owners": null,
+    "messages.direct": null
+  }
+}

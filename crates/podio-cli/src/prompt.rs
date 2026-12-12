@@ -76,6 +76,7 @@ pub(crate) fn run(cmd: Cmd) -> ExitCode {
                     name,
                     version: skill_version,
                     hash: skill_hash,
+                    scope_dir: None,
                 })
                 .as_ref(),
         ) {
@@ -186,6 +187,7 @@ fn marks_file_mark(thread: &str) -> Option<Mark> {
             name: n.to_string(),
             version: m.get("skill_version").and_then(Value::as_u64),
             hash: s("skill_hash").map(str::to_string),
+            scope_dir: None,
         }),
     })
 }
@@ -207,6 +209,8 @@ pub(crate) struct Want {
     pub name: String,
     pub version: Option<u64>,
     pub hash: Option<String>,
+    /// `<state root>/<scope>` of a verified launch, whose pinned snapshots the render may use.
+    pub scope_dir: Option<PathBuf>,
 }
 
 /// The launch mark's text; a skill launch adds `skill=<name>@<version> hash=<skill_hash>`.
@@ -242,11 +246,12 @@ fn t3_prefix() -> &'static Regex {
 /// `podio skill reload` rewrites.
 fn verified_want(w: Want, vars: &str) -> Result<Want, String> {
     let thread = std::env::var("T3CODE_THREAD_ID").unwrap_or_default();
-    let (version, hash) = crate::skill::verified(&thread, vars, &w.name)?;
+    let (version, hash, scope_dir) = crate::skill::verified(&thread, vars, &w.name)?;
     Ok(Want {
         name: w.name,
         version: Some(version),
         hash: Some(hash),
+        scope_dir: Some(scope_dir),
     })
 }
 
@@ -300,6 +305,7 @@ pub(crate) fn opening(line: &str) -> Line {
             name: n.as_str().to_string(),
             version: c.get(4).and_then(|v| v.as_str().parse().ok()),
             hash: c.get(5).map(|h| h.as_str().to_string()),
+            scope_dir: None,
         }),
     }))
 }
@@ -568,8 +574,23 @@ fn skill_for(
             "skills are for domains: {name} can't render a {tier} prompt"
         ));
     }
-    let skill = crate::skill::from_kit(name)?;
-    let hash = skill.launch_hash(vars_text.as_bytes(), common);
+    let launch_hash = |s: &crate::skill::Skill| s.launch_hash(vars_text.as_bytes(), common);
+    let current = crate::skill::from_kit(name);
+    let launched = match (&want.scope_dir, want.version, &want.hash) {
+        (Some(dir), Some(v), Some(h))
+            if current
+                .as_ref()
+                .map_or(true, |s| (v, h) != (s.version, &launch_hash(s))) =>
+        {
+            crate::skill::launched_snapshot(dir, name, v, |s| launch_hash(s) == *h)
+        }
+        _ => None,
+    };
+    let skill = match launched {
+        Some(s) => s,
+        None => current?,
+    };
+    let hash = launch_hash(&skill);
     let at = |v: Option<u64>, h: Option<&str>| {
         format!(
             "{name}@{} ({})",
@@ -581,7 +602,7 @@ fn skill_for(
         || want.hash.as_deref().is_some_and(|h| h != hash)
     {
         return Err(format!(
-            "SKILL MISMATCH: this thread runs {}, but the files on disk are {}; refusing to render. Central restores the kit, or takes the change with `podio skill update {name}` and `podio skill reload <domain>`.",
+            "SKILL MISMATCH: this thread runs {}, but the files on disk are {} and no snapshot of the scope holds the files it launched with; refusing to render. Central restores them, or takes the change with `podio skill update {name}` and `podio skill reload <domain>`.",
             at(want.version, want.hash.as_deref()),
             at(Some(skill.version), Some(&hash))
         ));

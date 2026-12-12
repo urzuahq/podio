@@ -439,7 +439,7 @@ fn a_skill_launch_waits_for_the_page_then_runs_once() {
 }
 
 #[test]
-fn the_hook_re_renders_at_the_launch_hash_and_refuses_loudly_when_the_files_moved() {
+fn the_hook_renders_the_pinned_snapshot_when_the_files_moved_and_refuses_when_it_is_tampered() {
     let e = Env::new();
     approved_launch(&e);
     let ctx = e.hook(&[]);
@@ -447,9 +447,67 @@ fn the_hook_re_renders_at_the_launch_hash_and_refuses_loudly_when_the_files_move
     assert!(ctx.contains("# The sample skill's limits"), "{ctx}");
     e.write("kit/skills/sample/charter.md", "Edited in place.\n");
     let ctx = e.hook(&[]);
+    assert!(ctx.contains("# Sample skill for rel"), "{ctx}");
+    assert!(!ctx.contains("Edited in place."), "{ctx}");
+    assert!(!ctx.contains("SKILL MISMATCH"), "{ctx}");
+
+    let snaps = e.0.join("state/t/skills/sample");
+    let snap = fs::read_dir(&snaps)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    fs::write(snap.join("charter.md"), "Tampered.\n").unwrap();
+    let ctx = e.hook(&[]);
     assert!(ctx.contains("refused to re-load"), "{ctx}");
     assert!(ctx.contains("SKILL MISMATCH"), "{ctx}");
+    assert!(!ctx.contains("Tampered."), "{ctx}");
     assert!(!ctx.contains("Edited in place."), "{ctx}");
+
+    fs::remove_dir_all(&snaps).unwrap();
+    let ctx = e.hook(&[]);
+    assert!(ctx.contains("SKILL MISMATCH"), "{ctx}");
+}
+
+#[test]
+fn a_thread_renders_its_snapshot_when_the_kit_skill_is_broken_or_gone() {
+    let e = Env::new();
+    approved_launch(&e);
+    e.write("kit/skills/sample/skill.json", "not json");
+    let ctx = e.hook(&[]);
+    assert!(ctx.contains("# Sample skill for rel"), "{ctx}");
+    assert!(!ctx.contains("refused to re-load"), "{ctx}");
+    fs::remove_dir_all(e.0.join("kit/skills/sample")).unwrap();
+    let ctx = e.hook(&[]);
+    assert!(ctx.contains("# Sample skill for rel"), "{ctx}");
+    fs::remove_dir_all(e.0.join("state/t/skills/sample")).unwrap();
+    let ctx = e.hook(&[]);
+    assert!(ctx.contains("refused to re-load"), "{ctx}");
+    assert!(
+        ctx.contains("no skill sample"),
+        "the load error is kept: {ctx}"
+    );
+}
+
+#[test]
+fn a_thread_keeps_its_launched_version_after_a_bump_without_update_or_reload() {
+    let e = Env::new();
+    approved_launch(&e);
+    let fixture = fs::read_to_string(e.0.join("kit/skills/sample/skill.json")).unwrap();
+    let mut doc: Value = serde_json::from_str(&fixture).unwrap();
+    doc["version"] = json!(2);
+    e.write("kit/skills/sample/skill.json", &doc.to_string());
+    e.write("kit/skills/sample/charter.md", "# Sample v2\n");
+    let ctx = e.hook(&[]);
+    assert!(ctx.contains("# Sample skill for rel"), "{ctx}");
+    assert!(!ctx.contains("# Sample v2"), "{ctx}");
+    assert!(!ctx.contains("SKILL MISMATCH"), "{ctx}");
+    assert_eq!(
+        e.ok(&["thread", "list"])[0]["skill_shown"],
+        "sample@1",
+        "stale marks a moved pin, and the pin has not moved"
+    );
 }
 
 #[test]
@@ -487,8 +545,8 @@ fn skill_update_diffs_and_moves_the_pin_by_who_may_take_the_change() {
 
     let ctx = e.hook(&[]);
     assert!(
-        ctx.contains("SKILL MISMATCH"),
-        "the old mark no longer matches: {ctx}"
+        ctx.contains("# Sample skill for rel") && !ctx.contains("SKILL MISMATCH"),
+        "the old mark renders its pinned snapshot: {ctx}"
     );
     let v = e.ok(&["skill", "reload", "rel"]);
     assert_eq!(v["skill_version"], 2, "{v}");
@@ -1174,4 +1232,50 @@ fn the_card_rechecks_the_kit_the_launch_was_asked_from() {
         .unwrap()
         .clone();
     assert_eq!(card["skill"]["unchanged"], true, "{card}");
+}
+
+#[test]
+fn the_framework_release_skill_resolves_and_a_kit_folder_overrides_it() {
+    let e = Env::new();
+    let list = e.ok(&["skill", "list"]);
+    let row = |l: &Value, n: &str| {
+        l.as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["name"] == n)
+            .cloned()
+    };
+    let release = row(&list, "release").expect("the framework release skill is listed");
+    assert_eq!(release["source"], "framework", "{list}");
+    assert_eq!(row(&list, "sample").unwrap()["source"], "kit", "{list}");
+    let shown = e.ok(&["skill", "show", "release"]);
+    assert_eq!(shown["source"], "framework", "{shown}");
+    let framework_hash = shown["hash"].clone();
+
+    e.ok(&["config", "answerers=alice"]);
+    let v = e.ok(&["skill", "update", "release", "--accept"]);
+    e.answer_on_page(&v["awaiting_page"]["decision"], "apply");
+    e.ok(&["policy"]);
+    assert_eq!(e.meta()["skills"]["release"]["pin"]["hash"], framework_hash);
+
+    let mut doc = shown["skill"].clone();
+    doc["version"] = json!(2);
+    e.write("kit/skills/release/skill.json", &doc.to_string());
+    e.write(
+        "kit/skills/release/charter.md",
+        "# The operator's release\n",
+    );
+    let shown = e.ok(&["skill", "show", "release"]);
+    assert_eq!(shown["source"], "kit", "{shown}");
+    assert_ne!(shown["hash"], framework_hash, "{shown}");
+    let v = e.ok(&["skill", "update", "release"]);
+    assert_ne!(v["current"], true, "the override is not the pin: {v}");
+    assert!(
+        v["diff"]["charter.md"]
+            .as_str()
+            .unwrap()
+            .contains("+# The operator's release"),
+        "{v}"
+    );
+    assert_eq!(e.meta()["skills"]["release"]["pin"]["hash"], framework_hash);
 }

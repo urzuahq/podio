@@ -242,7 +242,7 @@ fn skill_gate(ctx: &Ctx, a: &Args, name: &str) -> std::result::Result<Option<Ski
     if let Some((v, h)) = crate::skill::pin_of(&meta, name) {
         if h != skill.files_hash() {
             return Err(format!(
-                "the kit's {name} skill is v{} but this scope pins v{v}, and the files differ: podio skill update {name}",
+                "the {name} skill is v{} but this scope pins v{v}, and the files differ: podio skill update {name}",
                 skill.version
             )
             .into());
@@ -265,6 +265,7 @@ fn skill_gate(ctx: &Ctx, a: &Args, name: &str) -> std::result::Result<Option<Ski
     }
     let (vars_text, common_text) = crate::skill::launch_texts(&vars_path, ctx.scope()?)?;
     let ask = crate::skill::LaunchAsk {
+        kit: skill.origin.clone(),
         start: json!({
             "title": a.title, "provider": a.provider, "model": a.model,
             "options": a.options, "worktree": a.worktree,
@@ -275,7 +276,6 @@ fn skill_gate(ctx: &Ctx, a: &Args, name: &str) -> std::result::Result<Option<Ski
         ),
         skill,
         vars: vars_path.display().to_string(),
-        kit: crate::skill::kit_dir(name)?.display().to_string(),
         vars_text,
         common_text,
         project: a.project.clone(),

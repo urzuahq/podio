@@ -95,7 +95,7 @@ fn page_port(dir: &Path) -> Option<u64> {
         .filter(|p| *p > 0)
 }
 
-/// Each kit skill loads, and every command its `commands` names exists in this binary.
+/// Each skill, framework or kit override, loads, and every command its `commands` names exists in this binary.
 fn skills(r: &mut Report) {
     use clap::CommandFactory;
     let root = crate::Cli::command();
@@ -142,7 +142,7 @@ fn skill_pins(r: &mut Report, dir: &Path, scope: &str, meta: &Map<String, Value>
         let fix = match &kit {
             Ok(s) if s.files_hash() == hash => String::new(),
             Ok(s) => format!(
-                "the kit's {name} is v{} but {scope} pins v{v}: podio skill update {name} --scope {scope}, or restore the kit",
+                "the {name} skill is v{} but {scope} pins v{v}: podio skill update {name} --scope {scope}, or restore its files",
                 s.version
             ),
             Err(e) => e.clone(),

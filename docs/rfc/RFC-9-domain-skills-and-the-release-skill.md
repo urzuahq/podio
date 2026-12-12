@@ -41,7 +41,9 @@ A release domain is a different thing. It is a true domain agent. Its domain is 
 
 ### 1. Where skills live
 
-Skills are kit files. The kit (`PODIO_KIT`, else `<config root>/kit`, `paths.rs`) already holds the tier prompts and `prompt-profiles/<n>.md`, and `prompt.rs` already appends named profiles, today only for central. A skill extends that: the kit gets `skills/<name>/`, and the prompt builder appends the skill's charter to the domain tier the way it appends profiles. A tree shipped inside the binary would be a second source of prompts with its own update path; the kit is where an operator already edits and versions prompts.
+Framework skills ship in the podio repo under `kit/skills/<name>/`. They are built into the binary, so `podio machine install`, which already ships the binary to every host, ships them too, and every host running a given podio build has exactly that build's skills with no separate update step. Syncing them into the operator's kit instead would dirty what is usually the operator's own git checkout.
+
+The operator kit (`PODIO_KIT`, else `<config root>/kit`, `paths.rs`) holds the tier prompts and `prompt-profiles/<n>.md`, and its `skills/<name>/` is an override, for a scope or an operator: a kit folder with a `skill.json` is resolved first, else the framework skill of that name. The prompt builder appends the resolved skill's charter to the domain tier the way it appends profiles. `skill list` and `skill show` report each skill's `source`, `framework` or `kit`, and a launch records where its files came from (the kit folder, or `framework:<name>`). The pin hash covers the files whatever their source, so a switch between the two is a change of files the pin flow below catches.
 
 | File | Contents |
 |---|---|
@@ -55,7 +57,7 @@ Scope-specific text (repo names, branch rules) comes from the scope's vars and `
 
 **Order.** Core domain prompt, then the skill's charter, then the scope's vars and `common.md`. The scope's text keeps its existing rule, that it adds to the rules above and wins where they conflict, with one exception: the charter's "never does" section is not overridable, and the builder appends a line after the scope text saying so. A scope that wants different authority changes its policy keys, not its text.
 
-**Scope-supplied skills are deferred** to a later record. A scope is a store, not a repo, so there is no natural place to read its skills from. Everything below concerns kit skills.
+**Scope-supplied skills are deferred** to a later record. A scope is a store, not a repo, so there is no natural place to read its skills from. Everything below concerns framework skills and their kit overrides.
 
 ### 2. Pins, hashes and the person
 
@@ -70,7 +72,7 @@ Scope-specific text (repo names, branch rules) comes from the scope's vars and `
 
 `podio launch <tier> --vars F --project P [--roster NAME]` has no name argument and starts a new T3 thread every time; `--roster` with a name already on the roster is refused. The skill launch is `podio launch domain --vars F --roster <name> --skill release`.
 
-The SessionStart hook re-renders the prompt from the launch mark (tier, vars path) using files on disk. So the mark carries `skill`, `skill_version` and `skill_hash` too, and the render uses exactly those: the builder recomputes the hash from the files it reads and refuses loudly on a mismatch, at launch and at every render. Without this, "keeps the version it started with" is false, because a compaction would pick up whatever is on disk.
+The SessionStart hook re-renders the prompt from the launch mark (tier, vars path) using files on disk. So the mark carries `skill`, `skill_version` and `skill_hash` too, and the render uses exactly those: the builder recomputes the hash from the files it reads. When the current skill (kit override or framework) no longer matches, it renders from the scope's verified snapshot of the launched version (a plain folder whose files hash to its name, and whose version and launch hash are the mark's), so a kit edit or a podio upgrade never breaks a running thread; only when no snapshot matches does it refuse loudly, at launch and at every render. A launch snapshots the skill's files before the thread starts. The fallback ignores the current pin: a thread keeps rendering its launched version until `podio skill reload`, until the thread stops, or until its snapshot is removed, and those are the ways to stop a bad version. The status page checks a launch against its own build's framework skills, so it must run the same podio build as the CLI that asked; an approval made across a build change is refused until the page restarts on the new build. Without this, "keeps the version it started with" is false, because a compaction would pick up whatever is on disk.
 
 **Reload** rewrites the mark with the new version and hash, and the next render picks it up. It is not a `request` message: any domain on an open RFC-8 pair can send a `request`, and a message is never authority (`spec/state.md`). `podio skill reload <domain>` is central's, updates `skill_hash` on the row, and takes effect at the domain's next render, never mid-turn.
 
@@ -137,7 +139,7 @@ An existing PR domain becomes a release domain keeping its name.
 - **A new tier.** The reason the kit removed stewards.
 - **Charter text in each scope's vars.** What we have, and what drifts.
 - **Auto-update to the newest charter.** A charter that gains a command changes what a running agent may do, so a person has to see it.
-- **A skills tree shipped in the binary.** A second source of prompts beside the kit.
+- **Skills only in the operator kit.** Every host's kit would need its own copy and update step. Framework skills are a tree shipped in the binary instead; the objection to that, a second source of prompts beside the kit, is answered by the fixed order (kit override first, then the framework) and by the pin hash, which ties a scope to exact files whatever their source.
 
 ## Open questions
 
@@ -150,3 +152,5 @@ None.
 > | 2026-12-11 | Initial draft. | **structural** |
 > | 2026-12-11 | Council review folded in: skills are kit files, the mark and render carry version and hash, pins go through the page, the PR domain only clears holds, tag and publish check the route, scope skills deferred, and the release skill never merging alone recorded as decided. | **structural** |
 > | 2026-12-11 | Accepted, revised by the person's decision: the release route is removed from the framework, so no naming question and no route gate on tag and publish; release work lives in the release skill's charter, launching it needs the person's approval, and the `release` key is removed outright, deleted from each scope's stored policy at rollout. | **structural** |
+> | 2026-12-12 | Framework skills ship from the podio repo, built into the binary; the kit holds only overrides (the person's request). | **structural** |
+> | 2026-12-12 | A render whose skill files moved falls back to the scope's verified snapshot of the launched version, so a podio upgrade does not stop running threads. | **structural** |
