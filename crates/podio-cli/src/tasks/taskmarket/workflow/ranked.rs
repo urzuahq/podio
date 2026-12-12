@@ -437,13 +437,23 @@ pub(super) fn confirm_payout(
     let p = proposal(tm, run, &et, limit)?;
     let id = p["proposalId"].as_str().unwrap_or_default().to_string();
     let mut confirmed = Value::Null;
+    let ok = p["kind"] == "payout"
+        && lower(&p["accept"]["taskId"]).as_deref() == Some(et.to_ascii_lowercase().as_str())
+        && sole_winner(&p).is_some_and(|w| pays_request(w, request));
     match p["status"].as_str() {
-        Some("confirmed" | "auto_paid" | "accepted_by_owner") => {}
+        Some(s @ ("confirmed" | "auto_paid" | "accepted_by_owner")) => {
+            if !ok {
+                return Err(mismatch(
+                    format!(
+                        "the entries payout proposal {id} was already {s} by the market and pays {}, \
+                         not the whole reward to rank 1's submission {} of {}; podio sent nothing",
+                        p["accept"], request["submission"], request["worker"]
+                    ),
+                    json!({"proposal": p}),
+                ));
+            }
+        }
         Some("pending") => {
-            let ok = p["kind"] == "payout"
-                && lower(&p["accept"]["taskId"]).as_deref()
-                    == Some(et.to_ascii_lowercase().as_str())
-                && sole_winner(&p).is_some_and(|w| pays_request(w, request));
             if !ok || id.is_empty() || id.starts_with('-') {
                 return Err(mismatch(
                     format!(
@@ -474,6 +484,15 @@ pub(super) fn confirm_payout(
     }
     let task = cli(tm, &["task", "get", &et], None, limit)?;
     let paid = payout(&task, token(&tm.network)?);
+    if paid["ref"].is_null() && confirmed["txHash"].is_null() {
+        return Err(Refusal {
+            message: format!(
+                "the entries payout proposal {id} shows no payment on the entries task yet; read \
+                 it back again later"
+            ),
+            detail: json!({"proposal": p, "payout": paid}),
+        });
+    }
     Ok(json!({
         "state": "accepted",
         "ref": paid["ref"].as_str().map_or_else(|| confirmed["txHash"].clone(), |r| json!(r)),
