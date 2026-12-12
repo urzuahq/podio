@@ -303,8 +303,15 @@ fn ranking_order(ranking: &Value) -> Result<Vec<String>, String> {
     let mut ids: Vec<&String> = ranked.iter().map(|(_, id)| id).collect();
     ids.sort();
     ids.dedup();
-    if ids.len() != ranked.len() || ranked.windows(2).any(|w| w[0].0 == w[1].0) {
-        return Err("its ranking repeats an entry or a rank".into());
+    if ids.len() != ranked.len() {
+        return Err("its ranking repeats an entry".into());
+    }
+    if ranked
+        .iter()
+        .zip(1u64..)
+        .any(|((rank, _), want)| *rank != want)
+    {
+        return Err("its ranking's ranks aren't 1 to the number of entries".into());
     }
     Ok(ranked.into_iter().map(|(_, id)| id).collect())
 }
@@ -548,6 +555,7 @@ fn pays_request(w: &Value, request: &Value) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
 
     #[test]
     fn a_ranking_reads_the_markets_objects_by_rank_or_plain_ids() {
@@ -567,11 +575,12 @@ mod tests {
             json!([{"submissionId": "s1", "rank": 1}, {"submissionId": "s2", "rank": 1}]),
             json!([{"submissionId": "s1", "rank": 1}, {"submissionId": "s1", "rank": 2}]),
             json!([{"submissionId": "s1", "rank": 1}, "s2"]),
+            json!([{"submissionId": "s1", "rank": 0}, {"submissionId": "s2", "rank": 1}]),
+            json!([{"submissionId": "s1", "rank": 1}, {"submissionId": "s2", "rank": 3}]),
         ] {
             assert!(ranking_order(&bad).is_err(), "{bad}");
         }
     }
-    use super::*;
 
     #[test]
     fn a_winner_is_never_matched_against_an_unnamed_request() {
