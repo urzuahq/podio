@@ -8799,7 +8799,11 @@ fn settle_from_a_task_runs_the_printed_command() {
     let err = String::from_utf8_lossy(&o.stderr);
     assert!(err.contains(HEAD) && err.contains(MOVED), "{err}");
     assert!(o.stdout.is_empty(), "nothing is reported as settled");
-    assert_eq!(e.ok("central", &["task", "show", "ST"]), before);
+    assert_eq!(
+        e.ok("central", &["task", "show", "ST"]),
+        before,
+        "the row is unchanged"
+    );
     let o = run_printed(&e, &c["settle"]);
     assert_eq!(o.status.code(), Some(0), "{}", line(&o));
     assert!(line(&o)["proof"].is_object(), "{}", line(&o));
