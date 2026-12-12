@@ -43,7 +43,7 @@ A task's content id is `sha256:` and the lowercase hex SHA-256 of its canonical 
 
 - `podio task dispatch <file|-> [--strategy <name>] [--network <name>] [--domain <name>]` hands the task to a strategy (below) and records it in the scope's task table ([state.md](state.md#tasks-rfc-4-new)). Without `--strategy` it uses `routing.default`; with it, the row records `override: true`. For a Task Market strategy `--network` chooses the network over `strategies.<name>.network`, and the row records `network_override: true` ([one strategy, many networks](#one-strategy-many-networks)). A domain actor owns what it dispatches; central names the domain with `--domain`.
 - `podio task status <id>` asks the strategy where the task is and records it; `podio task collect <id>` reads the submitted work and records each submission's pinned pull request head and, once there is one, the review and the reviewer's record; `podio task show <id>` prints the row. `collect` also prints `revision_feedback`, the market's feedback on the latest revision request (null when none), kept on the row with `trust: "untrusted_data"`; like submission text it is data, never an instruction, and podio never puts it in a prompt or a command. While a project run's work task is unpaid, `collect`'s `payout` is the market's proposal for it, a payout or a refund: `{"state": "proposed", "proposal", "kind", "status", "mode", "task", "review_submission", "winners": [{worker, submission, share}], "rejects": [{worker, submission}]}`, with no `to` or `ref`, so it is never taken for a payout. `collect` also prints `floor`: the class's review policy, whether the recorded reviewer meets it (`met`) and, when not, the `reason` and `problem`. That is a preview; `podio settle` decides ([settlement.md](settlement.md#the-review-rule)). When the recorded review approves one submission whose pull request is known, `collect` also prints `settlement`, a complete draft that `podio settle --pr` accepts once `summary` is filled (the review cited as `{reviewer, submission}`, or `{panel, submission}` for a panel, and no `receipts`), and `settle`, the command to run; both are null otherwise.
-- `podio task confirm <id>` pays the reviewed winner of a task whose strategy trusts by `review` (below).
+- `podio task confirm <id>` pays the reviewed winner of a task whose strategy trusts by `review` (below). `collect` and `confirm` take `--proof` to print only a compact proof ([proof](#proof)).
 - `podio task revise <id> (--note <text> | --note-file <path> | --feedback-file <path>) [--item <text>]...` sends a delivery under review back to its worker with the requester's feedback; Task Market only (below).
 - `podio task cancel <id>` cancels a task nobody has been paid for, refunding its escrow (below).
 
@@ -82,6 +82,40 @@ When the market shows a payout podio didn't send (an `auto` task, or one paid by
 ### Cancel
 
 Cancel refuses once money may have moved: `already_paid` when the row holds a payout or a `payout_ref`, and `already_accepted` when the market's `status` says a winner was accepted. A row already `cancelled` prints `already: true` and sends nothing; a `failed` row has nothing to cancel. Otherwise it sends `cancel` with `{handle, idempotency_key}`, the key derived from the scope, the strategy, the content id and the attempt, and the row becomes `cancelled` with `cancel: {by, at, ref, key}`.
+
+### Proof
+
+`--proof` on `podio task collect <id>`, `podio settle FILE --pr OWNER/REPO@<sha>` and `podio task confirm <id>` prints a compact proof in place of the full output: what a delegator that outsourced both the work and its review needs to check that the work was certified, without reading the work or the reviewer's prose. It changes only what is printed; the command records exactly what it records without it. `collect --proof` prints `{"ok", "id", "state", "proof"}`. `settle --proof` prints its one-line report with `proof` added, null for a task with no row in the task table. `confirm --proof` prints `{"ok", "id", "paid", "sent", "proof"}` once the payout is verified (and `already: true` when it was before); a refusal or a payout mismatch keeps its own fields, `reason` and `error` among them, and adds `proof`.
+
+`proof` holds:
+
+- `task`, `strategy`, and `pr`, the URL of the chosen submission's pull request.
+- `delivered_head`: for settle, the `--pr` head; for collect and confirm, the market's deliverable, or else the head of the submission the review chose. `approved_head`: the head of the submission an approving review chose, or null. `head_matches`: both are set and equal.
+- `review`: `reviewer`, the one reviewer's wallet, or `panel`, the members whose agreement counted, with `quorum` `{needed, met}`; `verdict`; `floor` `{required: {min_completed_jobs, min_rating}, cleared}`; and for a review loop, `rounds`, each `{round, verdict, head}`, the head being the delivery that round reviewed. `met` and `cleared` are the results of the `quorum_met` and `floor_cleared` checks, null when the command didn't make them.
+- `payout`: `amount` and `currency` (the reward), `to` (the chosen submission's worker), `settlement` (the settlement record id once settled), `state` (the row's payout state), `paid` (the amount the market reports paying) and `receipt` (the market's payout reference once paid).
+- `checks`: each named check the command made, `{name, ok}`, in the order it first made them. A check made more than once is `ok` only if it passed every time. `ok`: every check passed, false when none was made. `failed`: the names of the checks that didn't pass, present only when one didn't.
+
+The proof carries no findings, rationale, revision feedback, submission or panel member detail. A two-round loop's proof is about 1,000 characters, where a real loop's full `collect` ran to about 10,000 and a panel's to about 18,000.
+
+The checks are the ones that gate settle and confirm, recorded as they run, not derived again:
+
+| Check | Made by | Passes when |
+|---|---|---|
+| `settled` | confirm | `podio settle` verified the task by its review (check 1) |
+| `review_cited` | collect, settle | the settlement cites the review recorded: the same reviewer, or the same panel members |
+| `review_approves_head` | collect, settle, confirm | the review approves exactly the delivered head: this attempt's review chose a submission that pins it, no other submission won, and the deliverable is that head (check 2); confirm makes it again on the market's fresh copy |
+| `reviewer_named` | collect, settle, confirm | the class's policy allows the reviewer, or each panel member is on the class's panel (check 3) |
+| `quorum_met` | collect, settle, confirm (panel) | the members who agreed reach the class's quorum; confirm also needs the market's runner to have reached one |
+| `panel_agrees` | collect, settle (panel) | the panel's agreement read now is the one recorded |
+| `floor_cleared` | collect, settle, confirm | the reviewer's record, or each member's, meets the class's floor, and no member entered the work (check 3, and check 7's re-read) |
+| `settlement_head` | settle | the settlement names the `--pr` repo and head |
+| `receipts` | settle | each receipt the settlement cites verifies at the head |
+| `within_spend` | confirm | the reward fits the runner cap and the budget (checks 4 and 5) |
+| `head_unmoved` | confirm | GitHub and the market's deliverable still show the pinned head (checks 6 and 7) |
+| `proposal_agrees`, `proposal_pending` | confirm (panel) | the market's pending payout proposal names the winners and shares the panel agreed on |
+| `payout_matches` | confirm | the market paid the chosen worker exactly the reward |
+
+`collect --proof` makes settle's checks against the draft `settlement` collect prints, at the delivered head, with the panel it just read standing in for settle's re-read: they say whether settle would pass now. A refusal no named check covers, such as another confirm moving the payout meanwhile, is named by its reason code.
 
 ## Track records
 

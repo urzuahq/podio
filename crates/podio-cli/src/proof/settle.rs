@@ -16,6 +16,7 @@ use super::{
 };
 use crate::records::common::{is_set, py_str};
 use crate::scope::Ctx;
+use crate::tasks::proof::{self, Checks};
 use crate::tasks::review;
 
 const OUTCOMES: [&str; 3] = ["done", "partial", "blocked"];
@@ -241,6 +242,12 @@ pub(super) fn run(ctx: &Ctx, file: &str, outside: bool) -> R<u8> {
     Ok(u8::from(failed))
 }
 
+/// What `podio settle --pr` prints besides its one-line report.
+pub(super) struct Print {
+    pub full: bool,
+    pub proof: bool,
+}
+
 /// `podio settle --pr`: the one-line report, with the full record kept as a
 /// `settlement.record` event keyed by its id.
 pub(super) fn run_at_head(
@@ -249,7 +256,7 @@ pub(super) fn run_at_head(
     pr: &PullHead,
     checkout: &Path,
     receipt_files: &[PathBuf],
-    full: bool,
+    print: Print,
 ) -> R<u8> {
     let scope = scope_of(ctx)?;
     let actor = actor(ctx, false)?;
@@ -280,6 +287,7 @@ pub(super) fn run_at_head(
     let state = store.read().map_err(super::state_error)?;
     let row = state.get(Collection::Tasks, &s.task).cloned();
     let by_review = s.review.is_some() || row.as_ref().is_some_and(|r| r["rule"] == "review");
+    let checks = Checks::default();
     let rule = if by_review {
         if let (Actor::Domain(me), Some(r)) = (&actor, &row) {
             let owner = r["domain"].as_str().unwrap_or_default();
@@ -301,6 +309,7 @@ pub(super) fn run_at_head(
                 &pr.head,
                 &state.meta,
                 &|| crate::tasks::reread_panel(r, &state.meta),
+                &checks,
             ),
             None => vec![Check {
                 step: "review".into(),
@@ -317,6 +326,9 @@ pub(super) fn run_at_head(
     };
     let settled = podio_receipts::settle_by(&s, recorded, pr, checkout, rule)
         .map_err(|e| Fail(format!("settle: {e}"), 2))?;
+    let strategy = row
+        .as_ref()
+        .and_then(|r| crate::tasks::strategy_for_row(r, &state.meta).ok());
     if events_of(&store, "settlement.record", Some(&settled.id))?.is_empty() {
         log_event(
             &store,
@@ -374,12 +386,39 @@ pub(super) fn run_at_head(
         }
     }
     let code = settled.status.exit_code();
-    out(&if full {
+    if print.proof {
+        let mut report = settled.report();
+        report["proof"] = row.map_or(Value::Null, |mut r| {
+            note_steps(&checks, &settled.record);
+            if let (Some(verdict), Some(o)) = (verdict, r.as_object_mut()) {
+                o.insert("state".into(), json!(verdict));
+                o.insert("settlement".into(), json!(settled.id));
+            }
+            proof::view(&r, strategy.as_ref(), Some(&pr.head), &checks)
+        });
+        out(&report);
+        return Ok(code);
+    }
+    out(&if print.full {
         settled.record
     } else {
         settled.report()
     });
     Ok(code)
+}
+
+/// Notes the steps settle made besides the review rule's: the settlement's own PR head and each
+/// receipt it cites.
+fn note_steps(checks: &Checks, record: &Value) {
+    for step in record["steps"].as_array().into_iter().flatten() {
+        let ok = step["ok"] == true;
+        match step["step"].as_str() {
+            Some("pr") => checks.mark("settlement_head", ok),
+            Some("receipt") => checks.mark("receipts", ok),
+            _ => {}
+        }
+    }
+    checks.fail_unnamed("settle", record["status"] != "verified");
 }
 
 /// `podio receipt show <id>`: the settlement record as `podio settle --pr` kept it.

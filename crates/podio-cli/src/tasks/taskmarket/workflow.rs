@@ -1049,6 +1049,7 @@ fn loop_rounds(
             "status": step["status"], "step_verdict": step["verdict"],
             "auto_accept": step.get("autoAccept"),
             "work_task": reviewed.map(|(t, _)| t),
+            "head": reviewed.map_or(Value::Null, |(_, s)| super::pull_request(s)["head"].clone()),
             "reviews": reviews, "worker_reply": next.map_or(Value::Null, |(_, s)| reply_of(s)),
         }));
     }
