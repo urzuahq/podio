@@ -7820,7 +7820,12 @@ fn rank(
         .iter()
         .enumerate()
         .map(|(i, (who, ranking))| {
-            let doc = json!({"ranking": ranking, "payout": [{"submissionId": ranking[0], "share": 10000}],
+            let listed: Vec<Value> = ranking
+                .iter()
+                .enumerate()
+                .map(|(i, id)| json!({"submissionId": id, "rank": i + 1, "note": "read at head"}))
+                .collect();
+            let doc = json!({"ranking": listed, "payout": [{"submissionId": ranking[0], "share": 10000}],
                              "findings": [{"id": "r1", "level": "must", "text": RANK_FINDING}],
                              "rationale": "Ranked at each entry's head."});
             json!({"id": format!("rk-{i}"), "workerAddress": who, "workerAgentId": "9",
