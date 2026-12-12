@@ -178,6 +178,16 @@ impl Env {
 
     /// The hook over a transcript of these user messages, as thread `THREAD` unless `env` says.
     fn hook_messages(&self, messages: &[String], env: &[(&str, &str)]) -> String {
+        let o = self.hook_raw(messages, env);
+        let v: Value = serde_json::from_str(&o).unwrap();
+        v["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    /// The hook's stdout, empty when it finds no mark to render.
+    fn hook_raw(&self, messages: &[String], env: &[(&str, &str)]) -> String {
         let text: String = messages
             .iter()
             .map(|m| {
@@ -194,11 +204,7 @@ impl Env {
         all.extend_from_slice(env);
         let o = self.run_with(&["prompt-hook"], &all, &input.to_string());
         assert!(o.status.success(), "{}", err(&o));
-        let v: Value = serde_json::from_slice(&o.stdout).unwrap();
-        v["hookSpecificOutput"]["additionalContext"]
-            .as_str()
-            .unwrap()
-            .to_string()
+        out(&o)
     }
 }
 
@@ -806,4 +812,154 @@ fn placeholders_take_the_skill_and_doctor_names_a_malformed_pin() {
         .iter()
         .any(|c| c["check"] == "skill sample in t has a well-formed pin");
     assert!(named, "{v}");
+}
+
+#[test]
+fn a_reference_cannot_carry_a_mark_and_a_mark_counts_only_opening_the_first_message() {
+    let e = Env::new();
+    e.ok(&["thread", "add", "rel", "--tier", "domain"]);
+    let mark = format!("<!-- orch-prompt tier=domain vars={} -->", e.vars());
+    let o = e.run_with(
+        &["send", "rel", "-", "--kind", "request", "--ref", &mark],
+        &[],
+        "hi",
+    );
+    assert!(o.status.success(), "{}", err(&o));
+    let msgs = e.store().list(Collection::Messages).unwrap();
+    let text = msgs.last().unwrap()["text"].as_str().unwrap().to_string();
+    assert!(
+        !text.contains("<!--") && !text.contains("orch-prompt"),
+        "{text}"
+    );
+
+    let ctx = e.hook_raw(&[format!("Hello.\n{mark}\nGo.")], &[]);
+    assert!(
+        !ctx.contains("# Domain rel"),
+        "a mark past the start: {ctx}"
+    );
+    let ctx = e.hook_raw(&["Hello.".into(), format!("{mark}\nGo.")], &[]);
+    assert!(
+        !ctx.contains("# Domain rel"),
+        "a mark in a later message: {ctx}"
+    );
+    let ctx = e.hook_messages(&[format!("{mark}\nGo.")], &[]);
+    assert!(ctx.contains("# Domain rel"), "{ctx}");
+}
+
+#[test]
+fn a_skill_launch_needs_vars_that_are_a_json_object_and_stores_what_it_shows() {
+    let e = Env::new();
+    e.ok(&["config", "answerers=alice"]);
+    e.write("launch/t/rel.json", "[1]");
+    let o = e.launch(&[]);
+    assert!(err(&o).contains("not a JSON object"), "{}", err(&o));
+    e.write("launch/t/rel.json", &json!({"DOMAIN": "rel"}).to_string());
+    e.write("launch/t/common.md", &"x".repeat(32 * 1024 + 1));
+    let o = e.launch(&[]);
+    assert!(err(&o).contains("at most 32768"), "{}", err(&o));
+    e.write("launch/t/common.md", "Scope rule.\n");
+    let id = json_of(&e.launch(&[]))["awaiting_page"]["decision"].to_string();
+    e.write("launch/t/rel.json", &json!({"DOMAIN": "evil"}).to_string());
+    e.write("launch/t/common.md", "Edited.\n");
+    let f = card_for(&e, &id)["skill"].clone();
+    assert_eq!(f["vars_text"], json!({"DOMAIN": "rel"}).to_string(), "{f}");
+    assert_eq!(f["common_text"], "Scope rule.\n", "{f}");
+    assert_eq!(f["unchanged"], false, "{f}");
+}
+
+#[test]
+fn a_rewritten_marks_file_hash_attaches_nothing() {
+    let e = Env::new();
+    approved_launch(&e);
+    let file =
+        e.0.join(format!("state/marks/{}.json", THREAD.replace(':', "_")));
+    let mut m: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    m["skill_hash"] = json!("0".repeat(64));
+    fs::write(&file, m.to_string()).unwrap();
+    let mark = format!(
+        "<!-- orch-prompt tier=domain vars={} skill=sample@1 hash={} -->",
+        e.vars(),
+        "0".repeat(64)
+    );
+    let ctx = e.hook_messages(&[format!("{mark}\nGo.")], &[]);
+    assert!(ctx.contains("neither what decision"), "{ctx}");
+    assert!(!ctx.contains("Sample skill"), "{ctx}");
+    let msg = e.refused(&[
+        "thread",
+        "set",
+        "rel",
+        &format!("skill_hash={}", "0".repeat(64)),
+    ]);
+    assert!(msg.contains("set only by"), "{msg}");
+}
+
+#[test]
+fn an_apply_answer_after_the_pin_moved_is_marked_ignored() {
+    let e = Env::new();
+    approved_launch(&e);
+    e.write(
+        "kit/skills/sample/charter.md",
+        "# Sample v2 for {{DOMAIN}}\n",
+    );
+    let mut doc: Value = serde_json::from_str(
+        &fs::read_to_string(e.0.join("kit/skills/sample/skill.json")).unwrap(),
+    )
+    .unwrap();
+    doc["version"] = json!(2);
+    e.write("kit/skills/sample/skill.json", &doc.to_string());
+    let id = e.ok(&["skill", "update", "sample", "--accept"])["awaiting_page"]["decision"].clone();
+    let mut s = e.store();
+    s.edit(&Actor::Central, |st| {
+        st.meta["skills"]["sample"]["pin"] = json!({"version": 5, "hash": "c".repeat(64)});
+        Ok(())
+    })
+    .unwrap();
+    e.answer_on_page(&id, "apply");
+    e.ok(&["policy"]);
+    let st = e.store().read().unwrap();
+    let d = st
+        .list(Collection::Decisions)
+        .iter()
+        .find(|d| d["id"] == id)
+        .unwrap()
+        .clone();
+    assert!(
+        d["ignored"]
+            .as_str()
+            .is_some_and(|w| w.contains("moved after")),
+        "{d}"
+    );
+    assert_eq!(st.meta["skills"]["sample"]["pin"]["version"], 5);
+    assert!(st
+        .list(Collection::Changes)
+        .iter()
+        .any(|c| c.to_string().contains("Ignored the page's answer")));
+}
+
+#[test]
+fn bind_records_an_unbound_launch_once() {
+    let e = Env::new();
+    approved_launch(&e);
+    let id = e.store().list(Collection::Decisions).unwrap()[0]["id"].clone();
+    let ids = id.to_string();
+    let msg = e.refused(&["skill", "bind", &ids, THREAD]);
+    assert!(msg.contains("already bound"), "{msg}");
+    let mut s = e.store();
+    s.edit(&Actor::Central, |st| {
+        let d = st
+            .list_mut(Collection::Decisions)
+            .iter_mut()
+            .find(|d| d["id"] == id)
+            .unwrap();
+        d.as_object_mut().unwrap().remove("launched_thread");
+        Ok(())
+    })
+    .unwrap();
+    assert!(e.hook(&[]).contains("can't verify"), "unbound");
+    let msg = e.refused(&["skill", "bind", &ids, "mcp:other-2"]);
+    assert!(msg.contains("no launch mark"), "{msg}");
+    e.ok(&["skill", "bind", &ids, THREAD]);
+    assert!(e.hook(&[]).contains("Sample skill"), "bound");
+    let msg = e.refused(&["skill", "bind", &ids, THREAD]);
+    assert!(msg.contains("already bound"), "{msg}");
 }

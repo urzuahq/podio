@@ -171,9 +171,18 @@ pub(crate) fn apply_page_policies(st: &mut State) -> Res<Vec<Value>> {
                 .and_then(|p| p.get("on"))
                 .and_then(|o| o.get(py_str(d.get("answer"))));
             if chosen.is_some() {
-                crate::skill::apply_answered(st, &k, &d);
+                let ignored = crate::skill::apply_answered(st, &k, &d).err();
+                if let Some(why) = &ignored {
+                    log_change(
+                        st,
+                        &format!("Ignored the page's answer to {}: {why}.", py_str(Some(&id))),
+                    );
+                }
                 let o = super::common::obj(&mut st.list_mut(Collection::Decisions)[i]);
                 o.insert("applied_at".into(), json!(now()));
+                if let Some(why) = ignored {
+                    o.insert("ignored".into(), json!(why));
+                }
                 done.push(id);
             }
             continue;

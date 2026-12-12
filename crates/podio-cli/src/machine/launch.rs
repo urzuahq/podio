@@ -257,15 +257,20 @@ fn skill_gate(ctx: &Ctx, a: &Args, name: &str) -> std::result::Result<Option<Ski
     {
         return Err("a skill launch's vars path can't hold whitespace: the launch mark carries it as one word".into());
     }
-    let bytes = std::fs::read(&vars_path).map_err(|e| format!("{}: {e}", vars_path.display()))?;
+    let (vars_text, common_text) = crate::skill::launch_texts(&vars_path)?;
     let ask = crate::skill::LaunchAsk {
         start: json!({
             "title": a.title, "provider": a.provider, "model": a.model,
             "options": a.options, "worktree": a.worktree,
         }),
-        skill_hash: skill.launch_hash(&bytes, crate::skill::scope_common(&vars_path).as_deref()),
+        skill_hash: skill.launch_hash(
+            vars_text.as_bytes(),
+            common_text.as_deref().map(str::as_bytes),
+        ),
         skill,
         vars: vars_path.display().to_string(),
+        vars_text,
+        common_text,
         project: a.project.clone(),
         roster: a.roster.clone(),
     };
@@ -391,9 +396,13 @@ pub(super) fn run(sys: &dyn Sys, ctx: &Ctx, a: &Args) -> std::result::Result<(),
         if let Err(e) = bound {
             started.insert(
                 "skill_unbound".into(),
-                json!(format!(
-                    "{e}; the hook will refuse to re-render this thread's skill"
-                )),
+                json!(match id.as_deref().filter(|i| markable(i)) {
+                    Some(i) => format!(
+                        "{e}; the hook refuses to re-render this thread's skill until podio skill bind {} {i}",
+                        s.decision
+                    ),
+                    None => format!("{e}; the hook will refuse to re-render this thread's skill"),
+                }),
             );
         }
     }

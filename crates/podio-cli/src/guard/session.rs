@@ -10,7 +10,7 @@ use regex::Regex;
 use serde_json::{json, Map, Value};
 
 use crate::paths;
-use crate::prompt::{mark_entry, MARK_NEEDLE};
+use crate::prompt::{opening, Line};
 
 const PRUNE_AFTER: Duration = Duration::from_secs(14 * 86_400);
 
@@ -104,29 +104,26 @@ fn prune(dir: &Path) {
     }
 }
 
-/// Sets the session's mark from the first one in `whole`, unless it has one: only the launch
-/// message's mark counts, since a later one may be another thread's text.
+/// Sets the session's mark once, from the thread's first user message, and only if that message
+/// opens with one: a later mark may be another thread's text.
 fn first_mark(doc: &mut Map<String, Value>, whole: &[u8]) {
-    if doc.get("mark").is_some_and(|m| !m.is_null())
-        || !whole
-            .windows(MARK_NEEDLE.len())
-            .any(|w| w == MARK_NEEDLE.as_bytes())
+    if doc.get("first_seen").and_then(Value::as_bool) == Some(true)
+        || doc.get("mark").is_some_and(|m| !m.is_null())
     {
         return;
     }
     for line in whole.split(|b| *b == b'\n') {
-        let line = String::from_utf8_lossy(line);
-        if let Some(m) = line
-            .contains(MARK_NEEDLE)
-            .then(|| mark_entry(&line))
-            .flatten()
-        {
+        let Line::Own(first) = opening(&String::from_utf8_lossy(line)) else {
+            continue;
+        };
+        doc.insert("first_seen".into(), Value::Bool(true));
+        if let Some(m) = first {
             doc.insert(
                 "mark".into(),
                 json!({"tier": m.tier, "vars": m.vars, "pr": null, "cwd": m.cwd}),
             );
-            return;
         }
+        return;
     }
 }
 
@@ -324,5 +321,19 @@ mod tests {
             doc["mark"]["tier"], "domain",
             "a later chunk's mark changes nothing"
         );
+    }
+
+    #[test]
+    fn a_mark_counts_only_at_the_start_of_the_first_user_message() {
+        let plain = json!({"type": "user", "message": {"role": "user", "content": "hi"}});
+        let mut doc = Map::new();
+        first_mark(&mut doc, format!("{plain}\n").as_bytes());
+        first_mark(&mut doc, format!("{}\n", line("domain")).as_bytes());
+        assert!(doc.get("mark").is_none(), "a mark after the first message");
+        let late = json!({"type": "user", "message": {"role": "user", "content":
+            "see <!-- orch-prompt tier=domain vars=/v/a.json -->"}});
+        let mut doc = Map::new();
+        first_mark(&mut doc, format!("{late}\n").as_bytes());
+        assert!(doc.get("mark").is_none(), "a mark not at the start");
     }
 }

@@ -164,6 +164,12 @@ pub(super) fn answer(
         {
             return Ok(Err(no(400, "reply must be one of the offered replies")));
         }
+        let key = py_str(d.get("policy").and_then(|p| p.get("key")));
+        if reply == "approve" && key.starts_with("skills.") && key.ends_with(".launch") {
+            if let Err(e) = crate::skill::launch_still_matches(d) {
+                return Ok(Err(no(409, e)));
+            }
+        }
         let title = py_str(d.get("title"));
         let o = obj(&mut st.list_mut(Collection::Decisions)[i]);
         o.insert("answered_at".into(), json!(now()));
@@ -922,9 +928,9 @@ pub(super) fn tell_owner(app: &App, login: &str, owner: Option<&str>, note: &Not
             to: to.to_string(),
             from: format!("user/{login}"),
             kind: note.kind.to_string(),
-            reference: Some(note.reference.clone()),
-            summary: summary.clone(),
-            text: text.to_string(),
+            reference: Some(crate::prompt::defang(&note.reference)),
+            summary: crate::prompt::defang(&summary),
+            text: crate::prompt::defang(text),
             needs_reply: false,
         };
         match send_logged(&app.ctx, &writer, &m) {

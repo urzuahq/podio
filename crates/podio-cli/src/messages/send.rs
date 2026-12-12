@@ -255,9 +255,7 @@ enum Decided {
 /// A body line that would read as a header is quoted, so only the engine writes `FROM:`; an
 /// HTML comment opener and the launch mark's word are broken, so no message carries a mark.
 pub(super) fn escape(body: &str) -> String {
-    let body = body
-        .replace("<!--", "<!- -")
-        .replace(crate::prompt::MARK_NEEDLE, "orch prompt");
+    let body = crate::prompt::defang(body);
     body.split_inclusive(is_break)
         .map(|line| {
             let head = line.trim_start();
@@ -543,14 +541,14 @@ pub(super) fn run(ctx: &Ctx, who: &Actor, a: Args) -> Result<ExitCode> {
                 ));
             }
         }
-        let header = format!(
+        let header = crate::prompt::defang(&format!(
             "FROM: {sender} · KIND: {} · REF: {}",
             a.kind,
             a.reference
                 .as_deref()
                 .filter(|r| !r.is_empty())
                 .unwrap_or("-")
-        );
+        ));
         let text = format!("{header}\n\n{}\n", strip(&body));
         let m = Outgoing {
             to: a.to.clone(),

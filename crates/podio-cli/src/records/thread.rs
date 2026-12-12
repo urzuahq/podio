@@ -220,6 +220,11 @@ pub(super) fn run(verb: Verb, ctx: &Ctx) -> Res {
 }
 
 fn set_field(t: &mut serde_json::Map<String, Value>, roster: &[String], k: &str, v: &str) -> Res {
+    if ["skill", "skill_version", "skill_hash"].contains(&k) {
+        return die(format!(
+            "{k} is set only by podio launch --skill and podio skill reload"
+        ));
+    }
     if k == "repo" && !REPO.is_match(v) {
         return die("repo: <owner>/<repo>, as on GitHub");
     }
