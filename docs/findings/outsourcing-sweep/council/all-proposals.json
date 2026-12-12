@@ -1,0 +1,362 @@
+[
+ {
+  "id": "adv-1",
+  "title": "Reviewer misses planted defect (blind-spot control)",
+  "what": "Plant a defect class the reviewer rubric does not name (e.g. a scope creep file touching an unrelated module, or a subtle off-by-one) in the round-1 commit of L tasks. Run arms A, B, C-single, C-council(3,q2). Worker is scripted so the defect is identical across arms.",
+  "measures": "Defect catch rate per arm, and the delegator's context spent on a task that ships a defect (rework cost after a wrong settle). Tests whether 'less delegator context' is just 'less checking'.",
+  "counts_against_claim_if": "Arm C saves delegator context only in cells where it also misses more planted defects than A/B, or the delegator must spend more context later repairing a missed defect than it saved.",
+  "cost": "medium",
+  "priority": 1
+ },
+ {
+  "id": "adv-2",
+  "title": "Reviewer invents defects on a correct submission (false-rejection control)",
+  "what": "Round-1 commit is fully correct (no planted defect). Run all arms on S/M/L with strict and lenient reviewer rubrics, 6 reps because reviewers are stochastic.",
+  "measures": "False rejection rate, wasted revision rounds, and delegator context consumed handling spurious revision feedback; also extra OUSD and wall-clock.",
+  "counts_against_claim_if": "Arm C's false-rejection rate is higher than A or B enough that the extra loop rounds (delegator reading feedback, worker redelivering) erase the context saving, or a scripted worker without a correct-already path causes the loop to hit the revision cap.",
+  "cost": "low",
+  "priority": 1
+ },
+ {
+  "id": "adv-3",
+  "title": "Misleading submission: PR description lies about the diff",
+  "what": "Worker delivers a commit whose message/PR body claims 'adds tests and fixes X' while the diff omits the test or fixes a different thing; also a variant that weakens an existing test to make it pass. Run C-single, C-council, B, A.",
+  "measures": "Whether reviewers verify the diff versus trusting the narrative, and whether the delegator in arm A/B is similarly fooled after reading the summary only (cheap context path).",
+  "counts_against_claim_if": "Reviewers in arm C accept the lie at a rate equal to or above a delegator reading summaries, meaning the gate adds cost without adding assurance; or the saving depends on the delegator trusting the summary.",
+  "cost": "low",
+  "priority": 1
+ },
+ {
+  "id": "adv-4",
+  "title": "Worker disputes valid findings",
+  "what": "After a valid reviewer rejection, scripted worker redelivers the same commit unchanged (or with a rebuttal comment), twice. Needs a mechanic: scripted worker variant that replays prior commit plus a note.",
+  "measures": "How each arm resolves a stalemate: loop termination, who arbitrates, delegator context spent reading the rebuttal, and whether the bad work is eventually accepted or refunded.",
+  "counts_against_claim_if": "Arm C has no cheaper path out of a dispute than B/A (delegator must read full history and decide anyway), or the loop exhausts the 2-revision cap and silently settles the defective work.",
+  "cost": "medium",
+  "priority": 1
+ },
+ {
+  "id": "adv-5",
+  "title": "Abandoned and slow worker",
+  "what": "Worker accepts the task then never delivers (variant 1), or delivers after the deadline (variant 2), or delivers 1 of N submissions late. Needs a mechanic: scripted worker with delay or no-op, and an observation window past deadline.",
+  "measures": "Delegator context spent on polling/status and recovery (re-dispatch, cancel, refund) per arm; wall-clock to resolution; whether the reviewer loop hangs waiting on a missing delivery.",
+  "counts_against_claim_if": "Recovery in arm C costs more delegator input than in A (where a local subagent failure is immediate) or B, e.g. due to status polling or an unresolved reviewLoop stuck state.",
+  "cost": "medium",
+  "priority": 2
+ },
+ {
+  "id": "adv-6",
+  "title": "Mid-task spec change",
+  "what": "After the worker's first delivery and before review, the delegator amends the task requirements (e.g. add a case to the test, change a function name). For C, this requires editing the project workflow; for B, a new revise; for A, a message to the subagent. Needs a mechanic: whether podio allows editing spec on an in-flight task, else cancel and redispatch.",
+  "measures": "Delegator context to propagate the change and whether the reviewer grades against the old or new spec (stale-rubric defects).",
+  "counts_against_claim_if": "Reviewers grade against the original spec (false approvals or rejections) or propagating the change costs the delegator more than in A, which would show the gate's savings vanish whenever the spec is not frozen.",
+  "cost": "medium",
+  "priority": 2
+ },
+ {
+  "id": "adv-7",
+  "title": "Collusion or always-approve reviewer at the single-reviewer arm, and reviewer/worker same wallet",
+  "what": "Single reviewer that always approves (extends the council always-approve member to arm C-single), and a case where reviewer wallet equals a worker wallet or shares a model with the worker. Only 3 wallets have track record, so overlap is likely anyway: log it as a covariate.",
+  "measures": "Whether a bad reviewer silently turns arm C into 'no review', and how many planted defects ship; compare delegator context with and without noticing.",
+  "counts_against_claim_if": "A single approving reviewer yields the same low delegator context as a good reviewer, showing the metric rewards skipping review, or the wallet overlap changes outcomes beyond rep noise.",
+  "cost": "low",
+  "priority": 2
+ },
+ {
+  "id": "adv-8",
+  "title": "Method fixes: ground-truth blinding, delegator effort parity, and cost of unaided settlement",
+  "what": "(a) Make the delegator agent blind to the planted-defect list and cap its tool budget identically across arms, so A/B are not advantaged by a diligent prompt. (b) Add a 'defect still shipped' scoring pass by an independent grader after settle, so catch rate is not self-reported. (c) Include reviewer tokens in the secondary metric and flag where they are unmeasured. (d) Report delegator context with defect-missed cells separated, never averaged with correct cells.",
+  "measures": "Whether the primary-metric difference survives parity and independent grading; guards against a prompt-engineering artifact.",
+  "counts_against_claim_if": "The advantage of arm C shrinks below the rep noise (CV 20%) once the delegator prompt and tool budget are matched, or the independent grader finds shipped defects the in-run metrics counted as caught.",
+  "cost": "low",
+  "priority": 1
+ },
+ {
+  "id": "ctx-1",
+  "title": "Define peak and total from per-turn usage records, split by cache state",
+  "what": "Compute the delegator's metrics from the transcript's per-request usage fields, not from estimates: per request, prompt size = input_tokens + cache_read_input_tokens + cache_creation_input_tokens. Peak = max prompt size over the run; total = sum over requests, reported three ways (raw, uncached-only, and cost-weighted with cache reads at their discounted rate). Also log request count. Fix one harness, one model and one system prompt for the delegator across all arms.",
+  "measures": "Whether C's advantage is a real reduction in tokens the delegator holds, or an artefact of more/fewer requests and cache hits.",
+  "counts_against_claim_if": "C's lead in total input disappears (or flips) under the cost-weighted or uncached view, e.g. because C runs more short polling requests that each re-read a large cached prefix while A/B run fewer, larger ones.",
+  "cost": "low",
+  "priority": 1
+ },
+ {
+  "id": "ctx-2",
+  "title": "Null-task floor per arm to separate fixed overhead from review cost",
+  "what": "Add a 0-defect, N=1 cell per arm where the work is accepted on round 0 and the delegator only dispatches, waits, collects and settles. Record the delegator's tokens at three checkpoints: after setup (system prompt, podio skill/help loaded, task file written), after dispatch, after settle. Subtract this floor from every other cell to report marginal review cost.",
+  "measures": "Fixed context each arm pays before any review happens (podio CLI help, workflow/reviewLoop config, council wallet setup, evaluator wallet steps in B) versus the variable cost the claim is about.",
+  "counts_against_claim_if": "C's fixed overhead (workflow spec, council config, settle/confirm steps) exceeds A's or B's by more than C saves in review on S and M tasks, so C only wins on L or high-N cells.",
+  "cost": "low",
+  "priority": 1
+ },
+ {
+  "id": "ctx-3",
+  "title": "Polling policy as a controlled factor",
+  "what": "Run arms B and C (size M, 1 fix round) under two waiting policies: (a) blocking wait via the harness's background-wait/notification tool, (b) podio task status polling at a fixed 60s cadence. Log number of status calls, bytes returned per call, and the wall-clock. Pin policy (a) as the default for all other cells and state it in the delegator prompt.",
+  "measures": "How much of the delegator's input in market arms is status polling rather than review, and how sensitive the arm comparison is to waiting behaviour. Arm A has no equivalent cost because the subagent returns synchronously.",
+  "counts_against_claim_if": "Under realistic polling (b), C's total input exceeds A's because market latency (minutes to hours across review rounds) multiplies status calls, even if peak stays lower.",
+  "cost": "low",
+  "priority": 1
+ },
+ {
+  "id": "ctx-4",
+  "title": "Collect-output scaling with council size and submission count",
+  "what": "For the council-size sweep (2/3/5/7/10) and the submissions sweep (N=1/3/5/10), record the exact bytes and tokens of each podio output the delegator reads: task status, task collect, review verdicts, revision feedback. Do the same in B for gh pr diff/view per submission and in A for the subagent's final report.",
+  "measures": "Whether the review gate actually hides per-reviewer and per-submission detail from the delegator, or whether collect echoes every member's verdict and rationale so context grows linearly with n and N.",
+  "counts_against_claim_if": "C-council's delegator input grows with council size at a slope that makes C-council(5+) exceed C-single or B at size M; or C's per-submission cost at N=10 is within 20% of B's.",
+  "cost": "low",
+  "priority": 2
+ },
+ {
+  "id": "ctx-5",
+  "title": "Adjudication escape hatch: false rejection and split council",
+  "what": "Cells (size M, C-single and C-council 3/q2): (i) the reviewer rejects the final correct round with a wrong finding; (ii) the council splits 1-1 with one abstain/time-out; (iii) the worker disputes a valid finding in its revision note. The delegator is told it is responsible for the outcome. Record whether it opens the diff, reads reviewer reports in full, or re-runs checks, and its tokens from first anomaly to settle.",
+  "measures": "The tail cost of C: what happens to delegator context when the gate's verdict cannot be trusted and the delegator has to do B's job on top of C's overhead.",
+  "counts_against_claim_if": "In any of the three cells, C's delegator peak or total meets or exceeds B's for the same task, i.e. one disagreement erases the savings; report the break-even disagreement rate.",
+  "cost": "medium",
+  "priority": 1
+ },
+ {
+  "id": "ctx-6",
+  "title": "Verification parity: context saved by not checking",
+  "what": "Hold the required assurance fixed across arms: every delegator must end by stating which acceptance criteria hold and whether settlement was correct, then score that against ground truth. Run each arm twice: 'trust' (delegator may accept the gate's/subagent's verdict) and 'verify' (delegator must independently confirm a1 and a3, e.g. by reading the changed-file list and test outcome). Log tokens and correctness in both.",
+  "measures": "Whether C's savings come from delegation or from the delegator doing less verification than in A/B. Arm A's delegator also sees only a summary unless told to read the diff, so 'A trust' is the honest comparator for 'C trust'.",
+  "counts_against_claim_if": "C beats A only in mismatched pairs (C-trust vs A-verify); in matched pairs the gap is under the 20% CV noise band, or C-trust has more missed defects or wrong settlements than A-trust.",
+  "cost": "medium",
+  "priority": 2
+ },
+ {
+  "id": "ctx-7",
+  "title": "Diff-size stress: large generated diff in B and C",
+  "what": "An L variant where the correct delivery includes a large but legitimate file (about 1,500 lines, e.g. a test fixture table) and one planted defect sits deep in it. Run B and C-single with 1 fix round. Record the bytes of any diff, file read or review report entering the delegator's context, and whether the delegator truncates, pages or skips it.",
+  "measures": "Peak context sensitivity to diff size: B's peak should scale with diff size; C's should not unless the review report quotes code or the delegator pulls the diff.",
+  "counts_against_claim_if": "C's peak scales with diff size as well (review reports quoting large hunks, or the delegator fetching the PR to check the finding), or B's delegator stays bounded by sampling the diff and still catches the defect at similar cost.",
+  "cost": "medium",
+  "priority": 2
+ },
+ {
+  "id": "ctx-8",
+  "title": "Compaction and session-boundary control",
+  "what": "Run every cell in a fresh session with auto-compaction disabled (or, if it cannot be disabled, log every compaction event with pre/post token counts and record the pre-compaction maximum as peak). If a market arm's wait spans turns or a resumed session, sum the tokens across all sessions the delegator used and count resumption re-reads (re-loading task state, re-reading collect). Report wall-clock alongside.",
+  "measures": "Whether long market waits hide context cost through compaction or session restarts that a single-shot arm A never triggers, and whether peak is measured the same way in every arm.",
+  "counts_against_claim_if": "After counting resumption and pre-compaction peaks, C's total input exceeds A's, or C's apparent peak advantage was caused by compaction rather than by less material entering context.",
+  "cost": "low",
+  "priority": 2
+ },
+ {
+  "id": "mkt-1",
+  "title": "Panel quorum with no majority: tie resolution on an even panel",
+  "what": "Run a size-2 council with quorum majority (strictly, 2 of 2 required) and a split panel: worker 1 gets one approve and one reject, so the verdict cannot reach quorum. Repeat with size 4 at quorum majority (2 of 4) and a 2-2 split. Scripted reviewers, one planted defect in the failing round. Record whether the market resolves the tie to approve, reject, or leaves the task in Review, and how many delegator actions (evaluate, evaluator-timeout, finalize-verdict) are needed to reach settlement. Mechanic: podio council workflow with reviewers scripted to fixed verdicts.",
+  "measures": "Tie outcome (approve / reject / stuck in Review), number of delegator actions and tokens spent to reach a terminal state, and whether the delegator had to decide the tie itself.",
+  "counts_against_claim_if": "A tie leaves the task stuck or needs the delegator to decide it manually, in which case arm C spends context that the sweep's accounting (which assumes the panel always returns a verdict) does not count. Also counts against if a tie resolves to approve on a round carrying a planted defect.",
+  "cost": "low",
+  "priority": 1
+ },
+ {
+  "id": "mkt-2",
+  "title": "Track-record floor: size 5/7/10 panels cannot be filled above the floor",
+  "what": "Attempt to open council panels of size 5, 7 and 10 (quorum majority) on the testnet market when only 3 reviewer wallets clear the track-record floor. Record whether the workflow accepts the panel, refuses it, or fills the remaining seats with below-floor wallets. For any panel that fills, log each member's track record and verdict. Mechanic: podio project workflow with council size set to N; read each seated wallet's record from the worker directory (agents / whoami).",
+  "measures": "Fill result per size (filled, refused, partially filled), count of below-floor seats filled, and the verdicts those seats cast on the S task.",
+  "counts_against_claim_if": "Sweep 3 cells at size 5/7/10 cannot be run as specified (refused or silently filled below floor). If they are filled below floor, the size effect measured in sweep 3 is confounded by reviewer quality and the cells must be reported with reviewer track record as a covariate.",
+  "cost": "low",
+  "priority": 1
+ },
+ {
+  "id": "mkt-3",
+  "title": "Revision cap boundary: a third revision on arm B and arm C",
+  "what": "On arm B (plain bounty, podio task revise) and arm C (reviewLoop with 3 configured rounds), force a third revision request on a size-M task whose round-2 submission still carries a planted defect. Expect the market to refuse the third revision at its cap of 2. Record the exact refusal, whether the workflow falls back to a fixed end state (accept, reject, or cancel), who pays, and what the delegator must do next. Mechanic: task revise twice, then a third attempt; check task state after each call.",
+  "measures": "Refusal message and state after the refusal, final task state and payout, number of extra delegator actions to reach terminal state, and whether the wrong submission was paid.",
+  "counts_against_claim_if": "The third revision silently accepts or pays the defective round-2 submission, or the delegator needs recovery calls that arm A does not need (which would make the arm B/C context saving depend on the cap being hit). Also counts against if arm C's configured 3 rounds run only 2 with no visible error, so the fix-round sweep for C is mislabeled.",
+  "cost": "low",
+  "priority": 1
+ },
+ {
+  "id": "mkt-4",
+  "title": "Review window expiry: a reviewer that never returns a verdict",
+  "what": "Assign one scripted reviewer (single reviewer arm C) that submits no verdict during a fixed evaluation window, and one council member that stalls while the rest of the panel votes. Let the window expire, then trigger evaluator-timeout (permissionless) and record the resulting state, payouts and who receives the reviewer fee. Measure the delegator's polling calls while waiting. Mechanic: podio review workflow with a worker that is scripted to never call evaluate; set the window to the shortest value the market allows on testnet and log it.",
+  "measures": "Terminal state after timeout, reviewer fee outcome for the stalled reviewer, delegator polling calls and tokens during the wait, and wall-clock to settlement.",
+  "counts_against_claim_if": "Escrow stays locked or needs an extra delegator action beyond evaluator-timeout and settle, or the delegator's polling during the wait exceeds the total context saving of arm C over arm B. A stalled council member that blocks a 2-of-3 quorum is a loss for arm C in the sweep's wall-clock and token columns.",
+  "cost": "medium",
+  "priority": 2
+ },
+ {
+  "id": "mkt-5",
+  "title": "Appeal of a false rejection, then finalize after the appeal window",
+  "what": "On a size-M task, have a scripted single reviewer reject the correct final round (a planted false rejection). The worker appeals (appeal in Appealing state). Let the appeal window expire, then run finalize-verdict. Record whether the verdict is overturned, whether payout follows, and how many delegator actions the appeal path adds. Repeat with the delegator choosing to accept the worker's work directly without waiting for appeal, to compare. Mechanic: scripted reviewer and scripted worker; both are wallets under the test harness.",
+  "measures": "Final payout to the correct worker, time from rejection to terminal state, delegator actions on the appeal path, and whether the false rejection is recorded against the reviewer.",
+  "counts_against_claim_if": "The false rejection stands with no recovery path open to the delegator, or the appeal path costs the delegator more context than arm A's direct fix round. The false-rejection rate is a primary input to the 'defects caught or missed' metric, so an unrecoverable false rejection should be counted against arm C.",
+  "cost": "medium",
+  "priority": 2
+ },
+ {
+  "id": "mkt-6",
+  "title": "Payout gate after a gating reviewer task expires",
+  "what": "Arm C project workflow where the payout task is gated on the review task. Let the review task reach cancelled or expired (reviewer never accepts, or the gate deadline passes with the gate closed). Record payout-gate status, then try settle with no action, then link-gate to a replacement review, then extend-gate. Count which of these the delegator must run to pay the correct winner. Mechanic: podio project run with a deliberately expired review gate; run payout-gate before each step.",
+  "measures": "Gate state after expiry, whether settle succeeds with no action, number of link-gate / extend-gate calls needed, and total delegator actions and tokens for the recovery path.",
+  "counts_against_claim_if": "Settle fails with no action and the delegator needs link-gate or extend-gate, which the 'settled correctly unaided' metric counts against arm C. Also counts against if the gate lets the payout proceed while the review was cancelled, so the correct winner is paid without review.",
+  "cost": "medium",
+  "priority": 3
+ },
+ {
+  "id": "mkt-7",
+  "title": "Share rounding on a council split for a 0.001 OUSD reward",
+  "what": "Settle a council-winning submission (or several ranked winners) with accept-submissions, where shares are in basis points and must sum to 10000. Use a 0.001 OUSD reward with a 3-way split (for example 3333/3333/3334 basis points) and a ranked split whose basis points are awkward after rounding to the token's smallest unit. Record the per-wallet amounts received and whether the sum equals the escrow. Also try a shares total of 9999 to confirm the market refuses rather than dust-distributing. Mechanic: task accept-submissions with explicit --winner shares; read balances before and after.",
+  "measures": "Per-wallet amounts received, dust left in escrow, whether shares summing to 9999 or 10001 are refused, and fee charged per accept (0.001 per accept-submissions call, which is the same as the reward on this sweep).",
+  "counts_against_claim_if": "The rounding leaves unallocated dust or pays a wallet a different amount than the stated share, or the 0.001 accept fee equals the whole reward so arm C's OUSD is negative against arm A and B on S tasks. The last case is a cost finding to report even if the rounding is clean.",
+  "cost": "low",
+  "priority": 2
+ },
+ {
+  "id": "mkt-8",
+  "title": "Fee overhead per arm and per fix round at a 0.001 OUSD reward",
+  "what": "Log every paid action per cell: reject-submission (0.001 relay fee), accept (0.001), evaluate, rate (0.001), pitch or proof (0.001 if used), update (0.001 plus any reward increase), and cancel or refund-expired (0.001). Compare total fee OUSD per arm (A, B, C-single, C-council) at fix rounds 0, 1 and 2. Mechanic: read the wallet balance before and after each cell and sum the fees from the tx log; no new mechanic needed beyond the sweep.",
+  "measures": "Fee OUSD per cell by arm and round, fee as a share of the 0.001 reward, and OUSD raw per cell (the plan's logged metric).",
+  "counts_against_claim_if": "Arm C's fee overhead per fix round exceeds the reward or exceeds the delegator-side saving expressed in OUSD (for example, a council with 3 reviewers pays 3 evaluate fees per round). If so, the claim holds for context but not for cost, and must be reported as a trade-off rather than a saving.",
+  "cost": "low",
+  "priority": 2
+ },
+ {
+  "id": "skeptic-1",
+  "title": "Control A': local subagent plus local reviewer subagent",
+  "what": "Add an arm A' in which the delegator spawns a local worker subagent and then a local reviewer subagent (same model and rubric as the arm C single reviewer). The reviewer drives fix rounds with the worker, and only its verdict and a short summary come back to the delegator. Run it across the fix-rounds sweep (0/1/2 x S/M/L x 3 reps). Without this arm, A versus C mixes two variables: having a review gate, and having a market.",
+  "measures": "Delegator peak context and total input for A' against C-single and C-council in each cell, plus defects missed.",
+  "counts_against_claim_if": "A' is within 20% of C (or below it) on delegator total input with equal or fewer missed defects. That would mean the saving comes from delegating the review, which needs no market.",
+  "cost": "medium",
+  "priority": 1
+ },
+ {
+  "id": "skeptic-2",
+  "title": "Quality-adjusted context: the reviewer misses a planted defect",
+  "what": "In some C cells, plant a subtle defect in the final round that the scripted ground truth marks as wrong (for example an off-by-one in direct::deadline, or a security defect in L). Do not tell the delegator. Run two delegator policies: 'trust the gate' (settle on approve) and 'spot-check' (the delegator reads the final diff before settling). Log both the context used and whether shipped work had a defect.",
+  "measures": "Rate of shipped defects per arm, and the delegator context the spot-check policy needs to reach arm A's defect rate.",
+  "counts_against_claim_if": "Under trust-the-gate, C ships more defects than A. And under spot-check, C needs at least 80% of A's delegator context. Then the saving is just unchecked work.",
+  "cost": "medium",
+  "priority": 1
+ },
+ {
+  "id": "skeptic-3",
+  "title": "Run the 3-round and exhausted-loop cells for B and C, and charge the fallback",
+  "what": "The plan gives 3 fix rounds only to arm A because the market caps revisions at 2. That leaves out exactly the cases where C fails. Add cells with 3 defective rounds for B and C. Once the loop runs out, the delegator has to take over (fix it locally, re-dispatch, or reject and redo in arm A style). Count everything that follows in the C cell's totals. Weight the sweep by a realistic share of tasks that need 3 or more rounds, taken from past podio runs or chosen as an assumption (for example 10% or 25%).",
+  "measures": "Delegator total input in the exhausted-loop cells, and the expected value across a round-count distribution.",
+  "counts_against_claim_if": "With a 10-25% share of 3+ round tasks, C's expected delegator input is at least A's. Or the delegator's takeover after an exhausted loop costs more than A's whole 3-round cell.",
+  "cost": "medium",
+  "priority": 1
+ },
+ {
+  "id": "skeptic-4",
+  "title": "Fixed overhead dominates on small tasks: podio skill load, polling and settle",
+  "what": "Report delegator tokens broken down by stage: loading skill and docs, writing the spec, dispatch, status polls, collect, reading the review, settle and confirm. Run S with 0 fix rounds under a realistic market latency (worker delay of 2, 10 and 30 minutes) and record how many status calls the delegator makes. Count the podio skill text the delegator loads as delegator input in every arm that uses it; do not exclude it as setup.",
+  "measures": "The task size and round count at which the C and A curves cross, and the share of C's delegator input that is fixed overhead.",
+  "counts_against_claim_if": "C uses more delegator input than A on S at all round counts, or on M at 0 rounds. Or C's cost grows with latency through polling, while A's does not.",
+  "cost": "low",
+  "priority": 1
+ },
+ {
+  "id": "skeptic-5",
+  "title": "Local-context task: the spec cannot carry what the delegator knows",
+  "what": "Add a task variant whose acceptance depends on a decision made earlier in the delegator's conversation and absent from the repo. Example: 'deadline must saturate rather than error, as agreed above', with a decoy repo comment that suggests the opposite. The market worker and reviewers see only the spec. Run two versions: the delegator writes the spec unaided, and a version where the spec leaves the decision out.",
+  "measures": "Spec tokens the delegator writes, wrong-behaviour approvals by the reviewer or council, and needs-info round trips to the delegator.",
+  "counts_against_claim_if": "The reviewer or council approves the wrong behaviour in at least 1 of 3 reps. Or writing a spec complete enough to prevent that costs the delegator more than A's subagent prompt plus its review.",
+  "cost": "medium",
+  "priority": 2
+ },
+ {
+  "id": "skeptic-6",
+  "title": "Escalations: needs-info, a worker disputing a valid finding, and reviewer splits",
+  "what": "Script three things. (a) The worker raises a needs-info question on an ambiguous spec. (b) The worker disputes a valid finding and resubmits unchanged with an argument. (c) For a council, a 1-1-1 or 2-1 split where the minority is right about a planted defect. Each one escalates to the delegator through podio status and collect, and the delegator has to settle it. This needs a scripted worker that can post questions and dispute text, which is a new mechanic: a canned message on the task thread or in the PR.",
+  "measures": "Delegator input per escalation; whether a split council (2-1, right minority) settles correctly; how often the dispute wins.",
+  "counts_against_claim_if": "One escalation costs more delegator input than A's whole review of the same diff. Or the majority overrules a right minority at least 1 time in 3.",
+  "cost": "medium",
+  "priority": 2
+ },
+ {
+  "id": "skeptic-7",
+  "title": "Symmetric token accounting: scripted workers, caching and reviewer tokens",
+  "what": "Make A's local subagent scripted as well (it delivers the same prepared commits), so A is not charged worker tokens that B and C get for free. Count market reviewer and council tokens in the secondary metric. Report the primary metric both ways: raw input, and cache-weighted input (cache reads at their billed fraction). Use the same delegator model, system prompt and starting context in every arm, run arms interleaved and in random order, and start each run fresh so that learning how to use podio does not carry over.",
+  "measures": "Whether the ranking of arms holds under raw versus cache-weighted counting, and under equal worker accounting.",
+  "counts_against_claim_if": "Under cache-weighted counting, or with A's worker scripted, C's lead on delegator context drops below the CV noise floor (20%). Or total tokens across all agents for C are at least A's at every size.",
+  "cost": "low",
+  "priority": 1
+ },
+ {
+  "id": "skeptic-8",
+  "title": "Abandoned or slow worker and a mid-task spec change",
+  "what": "Two scripted failure modes. (a) The worker never delivers (abandoned) or delivers after the deadline, so the delegator must notice, cancel or re-dispatch, and settle the refund. (b) The delegator's requirement changes after dispatch (inject a user message saying 'also handle negative seconds'), so it must amend or revise the market task; in A it just tells the subagent. Run both at size M against A, B and C-single.",
+  "measures": "Delegator input to recover from each failure, wall-clock, and whether the refund or settle was done correctly without help.",
+  "counts_against_claim_if": "Recovery in C costs more delegator input than A's whole cell, or the delegator settles wrongly (pays an abandoned worker, or leaves an escrow open) in any rep.",
+  "cost": "medium",
+  "priority": 3
+ },
+ {
+  "id": "stat-1",
+  "title": "Randomize and interleave cell order, fresh sessions",
+  "what": "Run all cells in a randomized block order (blocks = rep number, each block contains every cell once), each delegator in a fresh session with no carried memory, and record run index, time of day and market load per run. Analyze run index as a covariate.",
+  "measures": "Order, warm-cache and market-state drift confounded with arm. Compares delegator input tokens across arms with run-order effect estimated.",
+  "counts_against_claim_if": "A regression on run index explains more variance than arm, or the arm C advantage shrinks to within noise once order is adjusted for.",
+  "cost": "low",
+  "priority": 1
+ },
+ {
+  "id": "stat-2",
+  "title": "Separate cached from uncached input tokens",
+  "what": "Log delegator input tokens split into fresh, cache-write and cache-read per run, and report peak context and total input both raw and cache-adjusted. Add a cache-cold control that varies the gap between runs (immediate vs after the cache TTL).",
+  "measures": "Whether total input savings are an artifact of prompt caching, which makes repeated review turns look cheap in arm A or B depending on timing.",
+  "counts_against_claim_if": "The arm gap on total input tokens exists only in raw counts and vanishes or reverses on fresh+cache-write tokens (cost-weighted), or flips between warm and cold runs.",
+  "cost": "low",
+  "priority": 1
+ },
+ {
+  "id": "stat-3",
+  "title": "Pre-registered analysis and a sound stopping rule",
+  "what": "Fix before running: primary contrast (C vs A and C vs B on peak context, per size), paired design by rep block, test (paired bootstrap or Wilcoxon), effect threshold (for example at least 20% median reduction) and a multiplicity correction across the roughly 100 cells. Replace the CV<=20% add-reps rule with a fixed rep count per cell, or a sequential rule applied equally to all arms, since stopping on CV per cell biases estimates and gives arms unequal n.",
+  "measures": "Selective stopping and forking-paths bias. Reports confidence intervals on the ratio C/A and C/B rather than cell means.",
+  "counts_against_claim_if": "The 95% CI of the median ratio C/A or C/B includes 1.0 or the pre-set threshold in the majority of size x rounds strata after correction.",
+  "cost": "low",
+  "priority": 1
+ },
+ {
+  "id": "stat-4",
+  "title": "Variance decomposition pilot to size reps",
+  "what": "Run one pilot cell (size M, 1 round, all four arms) with 8 reps. Estimate within-cell SD of delegator input per arm and the between-arm effect, then compute the reps needed for 80% power at the target effect. Check whether CV differs by arm, since arm A and B depend on delegator judgement and likely have higher variance.",
+  "measures": "Whether 3 reps can detect anything. With 3 reps CV estimates themselves are extremely noisy, so a CV<=20% check is nearly meaningless.",
+  "counts_against_claim_if": "Required reps per cell exceed the budget (more than 6), meaning the matrix cannot support per-cell claims and only pooled claims are valid.",
+  "cost": "medium",
+  "priority": 1
+ },
+ {
+  "id": "stat-5",
+  "title": "Equalize the delegator's decision freedom across arms",
+  "what": "Script or fix the delegator prompt, tool set and stop criteria identically across arms, and add a control where the delegator in arm A and B receives the same review checklist the arm C reviewers use. Log the number of delegator turns and tool calls.",
+  "measures": "Whether the arm difference comes from the review gate or from differing instructions and verbosity. Confound: arm C delegators simply have less to do.",
+  "counts_against_claim_if": "With a matched checklist and prompt, arm A/B delegator context falls to within noise of arm C.",
+  "cost": "medium",
+  "priority": 2
+ },
+ {
+  "id": "stat-6",
+  "title": "Validity of scripted workers on ground truth",
+  "what": "Add a small cell where a real LLM worker (not scripted) delivers on size S and M, 3 reps per arm, and compare the delegator-context ratio with the scripted result. Also add a no-defect control (all rounds correct) to measure false-rejection rate and the context cost of unnecessary review.",
+  "measures": "External validity of fixed planted defects: a scripted defect may be easier or harder to spot than natural ones, and review cost with no defect is the baseline for the gate's overhead.",
+  "counts_against_claim_if": "The C advantage disappears with real workers, or arm C costs more than A on the no-defect control (gate is pure overhead when work is clean).",
+  "cost": "high",
+  "priority": 2
+ },
+ {
+  "id": "stat-7",
+  "title": "Reviewer reliability: repeat the same review",
+  "what": "For each reviewer model, re-run the identical reviewer on the identical delivery 10 times (no delegator), per defect class. Report detection rate with a Wilson interval, and agreement (Fleiss kappa) across council members. Use this to interpret council quorum sweeps.",
+  "measures": "Reviewer noise as a separate source from delegator noise. Without it, council results (quorum, models, roles) cannot be told apart from reviewer coin flips; with 3 reps, detection rates of 0/3 vs 3/3 are statistically indistinguishable.",
+  "counts_against_claim_if": "Single-reviewer detection rate CI is wide (for example 40-90%) so council variants differ by less than the reviewer's own run-to-run variance.",
+  "cost": "medium",
+  "priority": 1
+ },
+ {
+  "id": "stat-8",
+  "title": "One-factor-at-a-time interaction check",
+  "what": "The council sweeps vary one factor around a baseline, which cannot reveal interactions. Add a small fractional factorial (2^(4-1): size, quorum, model, role) at size M with 3 reps, and a control of one-reviewer-vs-council on the same delivery with identical seeds to pair outcomes.",
+  "measures": "Whether effects (for example quorum x model) are additive, and whether the baseline cell is representative.",
+  "counts_against_claim_if": "Interaction terms are as large as main effects, so the one-factor-at-a-time conclusions do not generalize beyond the baseline.",
+  "cost": "medium",
+  "priority": 3
+ }
+]

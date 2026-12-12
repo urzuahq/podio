@@ -1,0 +1,162 @@
+{
+ "adv-1": {
+  "vote": "adopt",
+  "why": "Needed for detection rate; pairs with stat-7 reliability."
+ },
+ "adv-2": {
+  "vote": "adopt",
+  "why": "False-rejection control; same as my no-defect control."
+ },
+ "adv-3": {
+  "vote": "reject",
+  "why": "Niche adversarial case; low power at 3 reps."
+ },
+ "adv-4": {
+  "vote": "reject",
+  "why": "Anecdotal edge case; skeptic-6 covers escalations better."
+ },
+ "adv-5": {
+  "vote": "reject",
+  "why": "Duplicate of skeptic-8; low statistical value."
+ },
+ "adv-6": {
+  "vote": "reject",
+  "why": "Duplicate of skeptic-8."
+ },
+ "adv-7": {
+  "vote": "reject",
+  "why": "Covered by council always-approve member sweep."
+ },
+ "adv-8": {
+  "vote": "adopt",
+  "why": "Blinding and effort parity are valid method fixes."
+ },
+ "ctx-1": {
+  "vote": "adopt",
+  "why": "Precise metric definition by cache state; merges with stat-2."
+ },
+ "ctx-2": {
+  "vote": "adopt",
+  "why": "Null-task floor separates fixed overhead; useful baseline."
+ },
+ "ctx-3": {
+  "vote": "adopt",
+  "why": "Polling is a major uncontrolled confound on context."
+ },
+ "ctx-4": {
+  "vote": "reject",
+  "why": "Marginal; collect size already logged by sweeps."
+ },
+ "ctx-5": {
+  "vote": "reject",
+  "why": "Duplicate of skeptic-6 escalation coverage."
+ },
+ "ctx-6": {
+  "vote": "reject",
+  "why": "Hard to measure; verification parity covered by stat-5."
+ },
+ "ctx-7": {
+  "vote": "adopt",
+  "why": "Diff size drives delegator review cost; tests scaling."
+ },
+ "ctx-8": {
+  "vote": "reject",
+  "why": "Compaction handled by fresh sessions in stat-1."
+ },
+ "mkt-1": {
+  "vote": "reject",
+  "why": "Market mechanics edge, not the context claim."
+ },
+ "mkt-2": {
+  "vote": "adopt",
+  "why": "Large panels infeasible; invalidates sweep validity."
+ },
+ "mkt-3": {
+  "vote": "reject",
+  "why": "Duplicate of skeptic-3, which is better."
+ },
+ "mkt-4": {
+  "vote": "reject",
+  "why": "Duplicate of skeptic-8 style slow-actor cases."
+ },
+ "mkt-5": {
+  "vote": "reject",
+  "why": "Appeal path is market testing, not context."
+ },
+ "mkt-6": {
+  "vote": "reject",
+  "why": "Market payout mechanics, off claim."
+ },
+ "mkt-7": {
+  "vote": "reject",
+  "why": "Rounding is off claim."
+ },
+ "mkt-8": {
+  "vote": "reject",
+  "why": "Fee overhead is secondary; OUSD logged anyway."
+ },
+ "skeptic-1": {
+  "vote": "adopt",
+  "why": "Key control: local reviewer isolates the market's contribution."
+ },
+ "skeptic-2": {
+  "vote": "adopt",
+  "why": "Quality-adjusted context is required for fair comparison."
+ },
+ "skeptic-3": {
+  "vote": "adopt",
+  "why": "Exhausted-loop cells matter; replaces mkt-3."
+ },
+ "skeptic-4": {
+  "vote": "reject",
+  "why": "Subsumed by ctx-2 null-task floor."
+ },
+ "skeptic-5": {
+  "vote": "adopt",
+  "why": "Local context could reverse the conclusion."
+ },
+ "skeptic-6": {
+  "vote": "adopt",
+  "why": "Escalations can add large delegator cost."
+ },
+ "skeptic-7": {
+  "vote": "adopt",
+  "why": "Symmetric accounting is essential; overlaps stat-2, keep both."
+ },
+ "skeptic-8": {
+  "vote": "adopt",
+  "why": "Best slow-worker/spec-change cell; replaces adv-5, adv-6."
+ },
+ "stat-1": {
+  "vote": "adopt",
+  "why": "Randomization controls order and drift confounds."
+ },
+ "stat-2": {
+  "vote": "adopt",
+  "why": "Cache split can flip raw token comparisons."
+ },
+ "stat-3": {
+  "vote": "adopt",
+  "why": "Pre-registration and fixed stopping avoid bias."
+ },
+ "stat-4": {
+  "vote": "adopt",
+  "why": "Pilot sizes reps; 3 reps likely underpowered."
+ },
+ "stat-5": {
+  "vote": "reject",
+  "why": "Overlaps adv-8 effort parity, which is broader."
+ },
+ "stat-6": {
+  "vote": "reject",
+  "why": "High cost; known limit, run only if budget remains."
+ },
+ "stat-7": {
+  "vote": "adopt",
+  "why": "Reviewer noise needed to interpret council results."
+ },
+ "stat-8": {
+  "vote": "reject",
+  "why": "Low priority; fractional factorial too costly for gain."
+ }
+}

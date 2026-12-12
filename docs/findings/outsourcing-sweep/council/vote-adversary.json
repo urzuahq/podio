@@ -1,0 +1,162 @@
+{
+ "adv-1": {
+  "vote": "adopt",
+  "why": "Core quality-adjusted check; catches savings from missed defects."
+ },
+ "adv-2": {
+  "vote": "adopt",
+  "why": "False rejections inflate loop cost; needed control."
+ },
+ "adv-3": {
+  "vote": "adopt",
+  "why": "Tests whether reviewers verify diffs versus trusting narrative."
+ },
+ "adv-4": {
+  "vote": "reject",
+  "why": "Duplicate of skeptic-6, which bundles disputes and splits; adopt that."
+ },
+ "adv-5": {
+  "vote": "reject",
+  "why": "Duplicate of skeptic-8 and mkt-4; adopt mkt-4 for mechanics."
+ },
+ "adv-6": {
+  "vote": "reject",
+  "why": "Duplicate of skeptic-8; low value, mechanic uncertain."
+ },
+ "adv-7": {
+  "vote": "adopt",
+  "why": "Always-approve single reviewer shows whether metric rewards skipping review."
+ },
+ "adv-8": {
+  "vote": "reject",
+  "why": "Split across stat-5, skeptic-7; independent grading folded into adv-1."
+ },
+ "ctx-1": {
+  "vote": "adopt",
+  "why": "Metric definition prerequisite for everything else."
+ },
+ "ctx-2": {
+  "vote": "adopt",
+  "why": "Null-task floor separates fixed overhead from review cost."
+ },
+ "ctx-3": {
+  "vote": "adopt",
+  "why": "Polling policy could dominate delegator input."
+ },
+ "ctx-4": {
+  "vote": "reject",
+  "why": "Minor; covered by submissions sweep."
+ },
+ "ctx-5": {
+  "vote": "reject",
+  "why": "Duplicate of skeptic-6 and mkt-5."
+ },
+ "ctx-6": {
+  "vote": "reject",
+  "why": "Duplicate of adv-3 and skeptic-2 in effect."
+ },
+ "ctx-7": {
+  "vote": "adopt",
+  "why": "Large diffs could flip arm B versus C costs."
+ },
+ "ctx-8": {
+  "vote": "reject",
+  "why": "Low relevance at these task sizes."
+ },
+ "mkt-1": {
+  "vote": "adopt",
+  "why": "Even-panel ties are a real failure path."
+ },
+ "mkt-2": {
+  "vote": "adopt",
+  "why": "Large panels may be unfillable; limits the council sweep."
+ },
+ "mkt-3": {
+  "vote": "reject",
+  "why": "Duplicate of skeptic-3, which also charges fallback."
+ },
+ "mkt-4": {
+  "vote": "adopt",
+  "why": "Non-returning reviewer is a real failure; best abandonment design."
+ },
+ "mkt-5": {
+  "vote": "reject",
+  "why": "Appeals are narrow market mechanics; skeptic-6 covers escalation."
+ },
+ "mkt-6": {
+  "vote": "reject",
+  "why": "Edge case unlikely to change the conclusion."
+ },
+ "mkt-7": {
+  "vote": "reject",
+  "why": "Rounding trivia, not context cost."
+ },
+ "mkt-8": {
+  "vote": "reject",
+  "why": "Fees are not the primary metric."
+ },
+ "skeptic-1": {
+  "vote": "adopt",
+  "why": "Fair control: local reviewer subagent is the strongest rival."
+ },
+ "skeptic-2": {
+  "vote": "reject",
+  "why": "Duplicate of adv-1; adopt adv-1."
+ },
+ "skeptic-3": {
+  "vote": "adopt",
+  "why": "Exhausted loops and fallback cost must be charged."
+ },
+ "skeptic-4": {
+  "vote": "reject",
+  "why": "Duplicate of ctx-2; adopt ctx-2."
+ },
+ "skeptic-5": {
+  "vote": "adopt",
+  "why": "Local-context tasks are where outsourcing may fail."
+ },
+ "skeptic-6": {
+  "vote": "adopt",
+  "why": "Covers disputes, needs-info and splits in one cell."
+ },
+ "skeptic-7": {
+  "vote": "adopt",
+  "why": "Asymmetric token accounting could bias the headline."
+ },
+ "skeptic-8": {
+  "vote": "reject",
+  "why": "Duplicate of mkt-4 and adv-6; adopt mkt-4."
+ },
+ "stat-1": {
+  "vote": "adopt",
+  "why": "Interleaving guards against drift and cache effects."
+ },
+ "stat-2": {
+  "vote": "reject",
+  "why": "Duplicate of ctx-1; adopt ctx-1."
+ },
+ "stat-3": {
+  "vote": "adopt",
+  "why": "Pre-registration prevents rep-until-significant bias."
+ },
+ "stat-4": {
+  "vote": "reject",
+  "why": "Plan's CV rule already sizes reps."
+ },
+ "stat-5": {
+  "vote": "adopt",
+  "why": "Delegator freedom confound could explain any arm gap."
+ },
+ "stat-6": {
+  "vote": "reject",
+  "why": "High cost; scripted workers accepted as known limit."
+ },
+ "stat-7": {
+  "vote": "adopt",
+  "why": "Reviewer noise determines whether single cells are interpretable."
+ },
+ "stat-8": {
+  "vote": "reject",
+  "why": "Low priority; costly interaction grid."
+ }
+}

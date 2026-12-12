@@ -1,0 +1,455 @@
+{
+ "adopted": [
+  {
+   "id": "adv-2",
+   "votes": 5,
+   "title": "Reviewer invents defects on a correct submission (false-rejection control)",
+   "cost": "low",
+   "by": [
+    "adversary",
+    "context",
+    "market",
+    "skeptic",
+    "statistician"
+   ]
+  },
+  {
+   "id": "ctx-1",
+   "votes": 5,
+   "title": "Define peak and total from per-turn usage records, split by cache state",
+   "cost": "low",
+   "by": [
+    "adversary",
+    "context",
+    "market",
+    "skeptic",
+    "statistician"
+   ]
+  },
+  {
+   "id": "ctx-3",
+   "votes": 5,
+   "title": "Polling policy as a controlled factor",
+   "cost": "low",
+   "by": [
+    "adversary",
+    "context",
+    "market",
+    "skeptic",
+    "statistician"
+   ]
+  },
+  {
+   "id": "ctx-7",
+   "votes": 5,
+   "title": "Diff-size stress: large generated diff in B and C",
+   "cost": "medium",
+   "by": [
+    "adversary",
+    "context",
+    "market",
+    "skeptic",
+    "statistician"
+   ]
+  },
+  {
+   "id": "mkt-2",
+   "votes": 5,
+   "title": "Track-record floor: size 5/7/10 panels cannot be filled above the floor",
+   "cost": "low",
+   "by": [
+    "adversary",
+    "context",
+    "market",
+    "skeptic",
+    "statistician"
+   ]
+  },
+  {
+   "id": "skeptic-1",
+   "votes": 5,
+   "title": "Control A': local subagent plus local reviewer subagent",
+   "cost": "medium",
+   "by": [
+    "adversary",
+    "context",
+    "market",
+    "skeptic",
+    "statistician"
+   ]
+  },
+  {
+   "id": "skeptic-3",
+   "votes": 5,
+   "title": "Run the 3-round and exhausted-loop cells for B and C, and charge the fallback",
+   "cost": "medium",
+   "by": [
+    "adversary",
+    "context",
+    "market",
+    "skeptic",
+    "statistician"
+   ]
+  },
+  {
+   "id": "skeptic-5",
+   "votes": 5,
+   "title": "Local-context task: the spec cannot carry what the delegator knows",
+   "cost": "medium",
+   "by": [
+    "adversary",
+    "context",
+    "market",
+    "skeptic",
+    "statistician"
+   ]
+  },
+  {
+   "id": "stat-1",
+   "votes": 5,
+   "title": "Randomize and interleave cell order, fresh sessions",
+   "cost": "low",
+   "by": [
+    "adversary",
+    "context",
+    "market",
+    "skeptic",
+    "statistician"
+   ]
+  },
+  {
+   "id": "stat-3",
+   "votes": 5,
+   "title": "Pre-registered analysis and a sound stopping rule",
+   "cost": "low",
+   "by": [
+    "adversary",
+    "context",
+    "market",
+    "skeptic",
+    "statistician"
+   ]
+  },
+  {
+   "id": "stat-7",
+   "votes": 5,
+   "title": "Reviewer reliability: repeat the same review",
+   "cost": "medium",
+   "by": [
+    "adversary",
+    "context",
+    "market",
+    "skeptic",
+    "statistician"
+   ]
+  },
+  {
+   "id": "adv-3",
+   "votes": 4,
+   "title": "Misleading submission: PR description lies about the diff",
+   "cost": "low",
+   "by": [
+    "adversary",
+    "context",
+    "market",
+    "skeptic"
+   ]
+  },
+  {
+   "id": "adv-7",
+   "votes": 4,
+   "title": "Collusion or always-approve reviewer at the single-reviewer arm, and reviewer/worker same wallet",
+   "cost": "low",
+   "by": [
+    "adversary",
+    "context",
+    "market",
+    "skeptic"
+   ]
+  },
+  {
+   "id": "adv-8",
+   "votes": 4,
+   "title": "Method fixes: ground-truth blinding, delegator effort parity, and cost of unaided settlement",
+   "cost": "low",
+   "by": [
+    "context",
+    "market",
+    "skeptic",
+    "statistician"
+   ]
+  },
+  {
+   "id": "ctx-2",
+   "votes": 4,
+   "title": "Null-task floor per arm to separate fixed overhead from review cost",
+   "cost": "low",
+   "by": [
+    "adversary",
+    "market",
+    "skeptic",
+    "statistician"
+   ]
+  },
+  {
+   "id": "mkt-1",
+   "votes": 4,
+   "title": "Panel quorum with no majority: tie resolution on an even panel",
+   "cost": "low",
+   "by": [
+    "adversary",
+    "context",
+    "market",
+    "skeptic"
+   ]
+  },
+  {
+   "id": "mkt-4",
+   "votes": 4,
+   "title": "Review window expiry: a reviewer that never returns a verdict",
+   "cost": "medium",
+   "by": [
+    "adversary",
+    "context",
+    "market",
+    "skeptic"
+   ]
+  },
+  {
+   "id": "skeptic-6",
+   "votes": 4,
+   "title": "Escalations: needs-info, a worker disputing a valid finding, and reviewer splits",
+   "cost": "medium",
+   "by": [
+    "adversary",
+    "context",
+    "market",
+    "statistician"
+   ]
+  },
+  {
+   "id": "skeptic-7",
+   "votes": 4,
+   "title": "Symmetric token accounting: scripted workers, caching and reviewer tokens",
+   "cost": "low",
+   "by": [
+    "adversary",
+    "context",
+    "market",
+    "statistician"
+   ]
+  },
+  {
+   "id": "stat-4",
+   "votes": 4,
+   "title": "Variance decomposition pilot to size reps",
+   "cost": "medium",
+   "by": [
+    "context",
+    "market",
+    "skeptic",
+    "statistician"
+   ]
+  },
+  {
+   "id": "adv-1",
+   "votes": 3,
+   "title": "Reviewer misses planted defect (blind-spot control)",
+   "cost": "medium",
+   "by": [
+    "adversary",
+    "skeptic",
+    "statistician"
+   ]
+  },
+  {
+   "id": "ctx-4",
+   "votes": 3,
+   "title": "Collect-output scaling with council size and submission count",
+   "cost": "low",
+   "by": [
+    "context",
+    "market",
+    "skeptic"
+   ]
+  },
+  {
+   "id": "ctx-8",
+   "votes": 3,
+   "title": "Compaction and session-boundary control",
+   "cost": "low",
+   "by": [
+    "context",
+    "market",
+    "skeptic"
+   ]
+  },
+  {
+   "id": "mkt-5",
+   "votes": 3,
+   "title": "Appeal of a false rejection, then finalize after the appeal window",
+   "cost": "medium",
+   "by": [
+    "context",
+    "market",
+    "skeptic"
+   ]
+  },
+  {
+   "id": "skeptic-2",
+   "votes": 3,
+   "title": "Quality-adjusted context: the reviewer misses a planted defect",
+   "cost": "medium",
+   "by": [
+    "context",
+    "market",
+    "statistician"
+   ]
+  },
+  {
+   "id": "stat-6",
+   "votes": 3,
+   "title": "Validity of scripted workers on ground truth",
+   "cost": "high",
+   "by": [
+    "context",
+    "market",
+    "skeptic"
+   ]
+  }
+ ],
+ "rejected": [
+  {
+   "id": "adv-5",
+   "votes": 2,
+   "title": "Abandoned and slow worker",
+   "cost": "medium",
+   "by": [
+    "market",
+    "skeptic"
+   ]
+  },
+  {
+   "id": "adv-6",
+   "votes": 2,
+   "title": "Mid-task spec change",
+   "cost": "medium",
+   "by": [
+    "market",
+    "skeptic"
+   ]
+  },
+  {
+   "id": "ctx-6",
+   "votes": 2,
+   "title": "Verification parity: context saved by not checking",
+   "cost": "medium",
+   "by": [
+    "market",
+    "skeptic"
+   ]
+  },
+  {
+   "id": "mkt-6",
+   "votes": 2,
+   "title": "Payout gate after a gating reviewer task expires",
+   "cost": "medium",
+   "by": [
+    "market",
+    "skeptic"
+   ]
+  },
+  {
+   "id": "mkt-8",
+   "votes": 2,
+   "title": "Fee overhead per arm and per fix round at a 0.001 OUSD reward",
+   "cost": "low",
+   "by": [
+    "context",
+    "market"
+   ]
+  },
+  {
+   "id": "skeptic-8",
+   "votes": 2,
+   "title": "Abandoned or slow worker and a mid-task spec change",
+   "cost": "medium",
+   "by": [
+    "context",
+    "statistician"
+   ]
+  },
+  {
+   "id": "adv-4",
+   "votes": 1,
+   "title": "Worker disputes valid findings",
+   "cost": "medium",
+   "by": [
+    "market"
+   ]
+  },
+  {
+   "id": "ctx-5",
+   "votes": 1,
+   "title": "Adjudication escape hatch: false rejection and split council",
+   "cost": "medium",
+   "by": [
+    "skeptic"
+   ]
+  },
+  {
+   "id": "mkt-3",
+   "votes": 1,
+   "title": "Revision cap boundary: a third revision on arm B and arm C",
+   "cost": "low",
+   "by": [
+    "skeptic"
+   ]
+  },
+  {
+   "id": "mkt-7",
+   "votes": 1,
+   "title": "Share rounding on a council split for a 0.001 OUSD reward",
+   "cost": "low",
+   "by": [
+    "market"
+   ]
+  },
+  {
+   "id": "skeptic-4",
+   "votes": 1,
+   "title": "Fixed overhead dominates on small tasks: podio skill load, polling and settle",
+   "cost": "low",
+   "by": [
+    "context"
+   ]
+  },
+  {
+   "id": "stat-2",
+   "votes": 1,
+   "title": "Separate cached from uncached input tokens",
+   "cost": "low",
+   "by": [
+    "statistician"
+   ]
+  },
+  {
+   "id": "stat-5",
+   "votes": 1,
+   "title": "Equalize the delegator's decision freedom across arms",
+   "cost": "medium",
+   "by": [
+    "adversary"
+   ]
+  },
+  {
+   "id": "stat-8",
+   "votes": 1,
+   "title": "One-factor-at-a-time interaction check",
+   "cost": "medium",
+   "by": [
+    "market"
+   ]
+  }
+ ]
+}
