@@ -41,7 +41,9 @@ A release domain is a different thing. It is a true domain agent. Its domain is 
 
 ### 1. Where skills live
 
-Skills are kit files. The kit (`PODIO_KIT`, else `<config root>/kit`, `paths.rs`) already holds the tier prompts and `prompt-profiles/<n>.md`, and `prompt.rs` already appends named profiles, today only for central. A skill extends that: the kit gets `skills/<name>/`, and the prompt builder appends the skill's charter to the domain tier the way it appends profiles. A tree shipped inside the binary would be a second source of prompts with its own update path; the kit is where an operator already edits and versions prompts.
+Framework skills ship in the podio repo under `kit/skills/<name>/`. They are built into the binary, so `podio machine install`, which already ships the binary to every host, ships them too, and every host running a given podio build has exactly that build's skills with no separate update step. Syncing them into the operator's kit instead would dirty what is usually the operator's own git checkout.
+
+The operator kit (`PODIO_KIT`, else `<config root>/kit`, `paths.rs`) holds the tier prompts and `prompt-profiles/<n>.md`, and its `skills/<name>/` is an override, for a scope or an operator: a kit folder with a `skill.json` is resolved first, else the framework skill of that name. The prompt builder appends the resolved skill's charter to the domain tier the way it appends profiles. `skill list` and `skill show` report each skill's `source`, `framework` or `kit`, and a launch records where its files came from (the kit folder, or `framework:<name>`). The pin hash covers the files whatever their source, so a switch between the two is a change of files the pin flow below catches.
 
 | File | Contents |
 |---|---|
@@ -55,7 +57,7 @@ Scope-specific text (repo names, branch rules) comes from the scope's vars and `
 
 **Order.** Core domain prompt, then the skill's charter, then the scope's vars and `common.md`. The scope's text keeps its existing rule, that it adds to the rules above and wins where they conflict, with one exception: the charter's "never does" section is not overridable, and the builder appends a line after the scope text saying so. A scope that wants different authority changes its policy keys, not its text.
 
-**Scope-supplied skills are deferred** to a later record. A scope is a store, not a repo, so there is no natural place to read its skills from. Everything below concerns kit skills.
+**Scope-supplied skills are deferred** to a later record. A scope is a store, not a repo, so there is no natural place to read its skills from. Everything below concerns framework skills and their kit overrides.
 
 ### 2. Pins, hashes and the person
 
@@ -137,7 +139,7 @@ An existing PR domain becomes a release domain keeping its name.
 - **A new tier.** The reason the kit removed stewards.
 - **Charter text in each scope's vars.** What we have, and what drifts.
 - **Auto-update to the newest charter.** A charter that gains a command changes what a running agent may do, so a person has to see it.
-- **A skills tree shipped in the binary.** A second source of prompts beside the kit.
+- **Skills only in the operator kit.** Every host's kit would need its own copy and update step. Framework skills are a tree shipped in the binary instead; the objection to that, a second source of prompts beside the kit, is answered by the fixed order (kit override first, then the framework) and by the pin hash, which ties a scope to exact files whatever their source.
 
 ## Open questions
 
@@ -150,3 +152,4 @@ None.
 > | 2026-12-11 | Initial draft. | **structural** |
 > | 2026-12-11 | Council review folded in: skills are kit files, the mark and render carry version and hash, pins go through the page, the PR domain only clears holds, tag and publish check the route, scope skills deferred, and the release skill never merging alone recorded as decided. | **structural** |
 > | 2026-12-11 | Accepted, revised by the person's decision: the release route is removed from the framework, so no naming question and no route gate on tag and publish; release work lives in the release skill's charter, launching it needs the person's approval, and the `release` key is removed outright, deleted from each scope's stored policy at rollout. | **structural** |
+> | 2026-12-12 | Framework skills ship from the podio repo, built into the binary; the kit holds only overrides (the person's request). | **structural** |

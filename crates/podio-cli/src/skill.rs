@@ -27,7 +27,18 @@ pub(crate) struct Skill {
     pub doc: Map<String, Value>,
     /// `(file, bytes)` for each of [`FILES`] that exists, in that order.
     pub files: Vec<(&'static str, Vec<u8>)>,
+    /// Where the files were read: a folder, or `framework:<name>` for one built into podio.
+    pub origin: String,
 }
+
+const FRAMEWORK_PREFIX: &str = "framework:";
+
+/// `(file, bytes)` of one framework skill.
+type Files = &'static [(&'static str, &'static [u8])];
+
+/// The framework skills: this repo's `kit/skills/<name>/`, built into the binary.
+pub(crate) const FRAMEWORK: &[(&str, Files)] =
+    include!(concat!(env!("OUT_DIR"), "/framework_skills.rs"));
 
 /// A skill name: lowercase letters, digits and dashes.
 pub(crate) fn valid_name(name: &str) -> bool {
@@ -40,8 +51,8 @@ fn kit() -> Result<PathBuf, String> {
     crate::paths::kit().ok_or_else(|| "no kit: set PODIO_KIT or HOME".to_string())
 }
 
-/// `<kit>/skills/<name>`.
-pub(crate) fn kit_dir(name: &str) -> Result<PathBuf, String> {
+/// `<kit>/skills/<name>`, the operator's override of a framework skill of that name.
+fn kit_dir(name: &str) -> Result<PathBuf, String> {
     if !valid_name(name) {
         return Err(format!(
             "skill {}: lowercase letters, digits and dashes",
@@ -51,8 +62,38 @@ pub(crate) fn kit_dir(name: &str) -> Result<PathBuf, String> {
     Ok(kit()?.join("skills").join(name))
 }
 
+/// The skill `name`: the kit's folder when it holds a `skill.json`, else the framework's.
 pub(crate) fn from_kit(name: &str) -> Result<Skill, String> {
-    load(&kit_dir(name)?, name)
+    let dir = kit_dir(name)?;
+    if dir.join("skill.json").is_file() {
+        return load(&dir, name);
+    }
+    framework(name).unwrap_or_else(|| load(&dir, name))
+}
+
+/// The framework skill `name` built into this binary, if there is one.
+pub(crate) fn framework(name: &str) -> Option<Result<Skill, String>> {
+    let (_, files) = FRAMEWORK.iter().find(|(n, _)| *n == name)?;
+    let files = FILES
+        .iter()
+        .filter_map(|f| {
+            files
+                .iter()
+                .find(|(g, _)| g == f)
+                .map(|(_, b)| (*f, b.to_vec()))
+        })
+        .collect();
+    Some(parse(files, format!("{FRAMEWORK_PREFIX}{name}"), name))
+}
+
+/// Reads a skill from where [`Skill::origin`] says it was read.
+pub(crate) fn from_origin(origin: &str, name: &str) -> Result<Skill, String> {
+    match origin.strip_prefix(FRAMEWORK_PREFIX) {
+        Some(n) if n == name => framework(name)
+            .unwrap_or_else(|| Err(format!("this podio has no framework skill {name}"))),
+        Some(_) => Err(format!("{origin} is not the {name} skill")),
+        None => load(Path::new(origin), name),
+    }
 }
 
 /// Reads and checks a skill folder: `charter.md` and `skill.json` are required.
@@ -72,6 +113,11 @@ pub(crate) fn load(dir: &Path, name: &str) -> Result<Skill, String> {
             Err(e) => return Err(format!("can't read {}: {e}", p.display())),
         }
     }
+    parse(files, dir.display().to_string(), name)
+}
+
+fn parse(files: Vec<(&'static str, Vec<u8>)>, origin: String, name: &str) -> Result<Skill, String> {
+    let dir = &origin;
     let raw = files
         .iter()
         .find(|(f, _)| *f == "skill.json")
@@ -79,10 +125,10 @@ pub(crate) fn load(dir: &Path, name: &str) -> Result<Skill, String> {
         .unwrap_or_default();
     let doc = match serde_json::from_slice::<Value>(raw) {
         Ok(Value::Object(m)) => m,
-        Ok(_) => return Err(format!("{}: skill.json is a JSON object", dir.display())),
-        Err(e) => return Err(format!("{}/skill.json: {e}", dir.display())),
+        Ok(_) => return Err(format!("{dir}: skill.json is a JSON object")),
+        Err(e) => return Err(format!("{dir}/skill.json: {e}")),
     };
-    let bad = |what: &str| format!("{}/skill.json: {what}", dir.display());
+    let bad = |what: &str| format!("{dir}/skill.json: {what}");
     if doc.get("name").and_then(Value::as_str) != Some(name) {
         return Err(bad(&format!("name must be {name:?}")));
     }
@@ -106,13 +152,14 @@ pub(crate) fn load(dir: &Path, name: &str) -> Result<Skill, String> {
     }
     if let Some((_, schema)) = files.iter().find(|(f, _)| *f == "vars.schema.json") {
         serde_json::from_slice::<Value>(schema)
-            .map_err(|e| format!("{}/vars.schema.json: {e}", dir.display()))?;
+            .map_err(|e| format!("{dir}/vars.schema.json: {e}"))?;
     }
     Ok(Skill {
         name: name.to_string(),
         version,
         doc,
         files,
+        origin,
     })
 }
 
@@ -130,6 +177,15 @@ fn digest(parts: &[(&str, &[u8])]) -> String {
 }
 
 impl Skill {
+    /// `framework` for a skill built into podio, `kit` for one read from a folder.
+    pub(crate) fn source(&self) -> &'static str {
+        if self.origin.starts_with(FRAMEWORK_PREFIX) {
+            "framework"
+        } else {
+            "kit"
+        }
+    }
+
     pub(crate) fn file(&self, name: &str) -> Option<&[u8]> {
         self.files
             .iter()
@@ -327,17 +383,17 @@ pub(crate) fn missing_commands(root: &clap::Command, commands: &[String]) -> Vec
         .collect()
 }
 
-/// The kit's skill names: each folder under `<kit>/skills` with a `skill.json`.
+/// The skill names: the framework's, and each folder under `<kit>/skills` with a `skill.json`.
 /// A kit without a `skills` folder has none; one that can't be read is an error.
 pub(crate) fn kit_names() -> Result<Vec<String>, String> {
     let dir = kit()?.join("skills");
     let rd = match std::fs::read_dir(&dir) {
-        Ok(rd) => rd,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Ok(rd) => Some(rd),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(format!("{}: {e}", dir.display())),
     };
     let mut names = Vec::new();
-    for e in rd {
+    for e in rd.into_iter().flatten() {
         let e = e.map_err(|e| format!("{}: {e}", dir.display()))?;
         if !e.path().join("skill.json").is_file() {
             continue;
@@ -346,7 +402,9 @@ pub(crate) fn kit_names() -> Result<Vec<String>, String> {
             names.push(n.to_string());
         }
     }
+    names.extend(FRAMEWORK.iter().map(|(n, _)| (*n).to_string()));
     names.sort();
+    names.dedup();
     Ok(names)
 }
 
@@ -523,7 +581,7 @@ pub(crate) struct LaunchAsk {
     pub skill: Skill,
     pub skill_hash: String,
     pub vars: String,
-    /// The kit skill folder the launch was asked from, which the page rechecks.
+    /// The [`Skill::origin`] the launch was asked from, which the page rechecks.
     pub kit: String,
     /// The vars file and the scope's `common.md` as read at ask time, see [`launch_texts`].
     pub vars_text: String,
@@ -763,7 +821,7 @@ fn list(ctx: &Ctx) -> Res {
         .or_else(die)?
         .iter()
         .map(|n| match from_kit(n) {
-            Ok(s) => json!({"name": n, "version": s.version, "hash": s.files_hash(), "summary": s.summary(), "pin": pin_json(&meta, n)}),
+            Ok(s) => json!({"name": n, "version": s.version, "hash": s.files_hash(), "source": s.source(), "summary": s.summary(), "pin": pin_json(&meta, n)}),
             Err(e) => json!({"name": n, "error": e}),
         })
         .collect();
@@ -775,7 +833,7 @@ fn show(name: &str, ctx: &Ctx) -> Res {
     let s = from_kit(name).or_else(die)?;
     let meta = meta_if_any(ctx);
     out(
-        &json!({"name": name, "version": s.version, "hash": s.files_hash(), "skill": s.doc,
+        &json!({"name": name, "version": s.version, "hash": s.files_hash(), "source": s.source(), "skill": s.doc,
                 "files": s.files.iter().map(|(f, _)| *f).collect::<Vec<_>>(), "pin": pin_json(&meta, name)}),
     );
     Ok(())
@@ -1136,7 +1194,7 @@ pub(crate) fn launch_still_matches(d: &Value, scope: &str) -> Result<(), String>
     let name = text(a, "skill").unwrap_or("");
     let vars = text(a, "vars").unwrap_or("");
     let kit = text(a, "kit").ok_or("the decision names no kit folder")?;
-    let skill = load(Path::new(kit), name)?;
+    let skill = from_origin(kit, name)?;
     let (v, c) = launch_texts(Path::new(vars), scope)?;
     let same = Some(skill.files_hash().as_str()) == text(a, "hash")
         && Some(
@@ -1418,6 +1476,51 @@ mod tests {
             version_problems(&fixtures(), &recorded()),
             Vec::<String>::new()
         );
+    }
+
+    fn framework_root() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../kit/skills")
+    }
+
+    #[test]
+    fn every_framework_skill_matches_the_hash_recorded_for_its_version() {
+        let t = std::fs::read_to_string(framework_root().join("hashes.json")).expect("hashes.json");
+        let recorded: Map<String, Value> = serde_json::from_str(&t).expect("an object");
+        assert_eq!(
+            version_problems(&framework_root(), &recorded),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn the_built_in_framework_skills_are_the_repo_folders() {
+        assert!(FRAMEWORK.iter().any(|(n, _)| *n == "release"));
+        for (n, _) in FRAMEWORK {
+            let built = framework(n).expect("listed").expect("loads");
+            let repo = load(&framework_root().join(n), n).expect("loads");
+            assert_eq!(built.files_hash(), repo.files_hash(), "{n}: rebuild podio");
+            assert_eq!(built.source(), "framework");
+            assert_eq!(built.origin, format!("framework:{n}"));
+            assert_eq!(
+                from_origin(&built.origin, n).expect("loads").files_hash(),
+                built.files_hash()
+            );
+        }
+        assert!(from_origin("framework:release", "other").is_err());
+    }
+
+    #[test]
+    fn every_framework_skill_names_only_podio_commands() {
+        use clap::CommandFactory;
+        let root = crate::Cli::command();
+        for (n, _) in FRAMEWORK {
+            let s = framework(n).expect("listed").expect("loads");
+            assert_eq!(
+                missing_commands(&root, &s.commands()),
+                Vec::<String>::new(),
+                "{n}"
+            );
+        }
     }
 
     #[test]

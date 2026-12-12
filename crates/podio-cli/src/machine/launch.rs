@@ -265,6 +265,7 @@ fn skill_gate(ctx: &Ctx, a: &Args, name: &str) -> std::result::Result<Option<Ski
     }
     let (vars_text, common_text) = crate::skill::launch_texts(&vars_path, ctx.scope()?)?;
     let ask = crate::skill::LaunchAsk {
+        kit: skill.origin.clone(),
         start: json!({
             "title": a.title, "provider": a.provider, "model": a.model,
             "options": a.options, "worktree": a.worktree,
@@ -275,7 +276,6 @@ fn skill_gate(ctx: &Ctx, a: &Args, name: &str) -> std::result::Result<Option<Ski
         ),
         skill,
         vars: vars_path.display().to_string(),
-        kit: crate::skill::kit_dir(name)?.display().to_string(),
         vars_text,
         common_text,
         project: a.project.clone(),

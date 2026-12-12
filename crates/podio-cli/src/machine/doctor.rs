@@ -95,7 +95,7 @@ fn page_port(dir: &Path) -> Option<u64> {
         .filter(|p| *p > 0)
 }
 
-/// Each kit skill loads, and every command its `commands` names exists in this binary.
+/// Each skill, framework or kit override, loads, and every command its `commands` names exists in this binary.
 fn skills(r: &mut Report) {
     use clap::CommandFactory;
     let root = crate::Cli::command();
