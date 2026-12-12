@@ -264,12 +264,7 @@ fn read_rank(
     if !live.iter().any(|s| s["id"] == first.as_str()) {
         return Err(format!("it pays {first}, which isn't a live entry"));
     }
-    let ranking: Vec<String> = doc["ranking"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|x| x.as_str().map(str::to_string))
-        .collect();
+    let ranking = ranking_order(&doc["ranking"])?;
     if ranking.first() != Some(&first) {
         return Err("its ranking doesn't put the entry it pays first".into());
     }
@@ -280,6 +275,55 @@ fn read_rank(
         return Err(format!("its ranking leaves out entry {}", s["id"]));
     }
     Ok((ranking, first, doc))
+}
+
+/// The entries a recommendation's `ranking` lists, best first: the market's
+/// `[{submissionId, rank, note?}]` ordered by `rank`, or a plain list of submission ids.
+fn ranking_order(ranking: &Value) -> Result<Vec<String>, String> {
+    let items = ranking.as_array().map(Vec::as_slice).unwrap_or_default();
+    if items.iter().all(Value::is_string) {
+        let ids: Vec<String> = items
+            .iter()
+            .filter_map(|x| x.as_str().map(str::to_string))
+            .collect();
+        if ids.iter().any(|id| id.trim().is_empty()) {
+            return Err("its ranking lists an empty entry id".into());
+        }
+        let mut sorted: Vec<&String> = ids.iter().collect();
+        sorted.sort();
+        sorted.dedup();
+        if sorted.len() != ids.len() {
+            return Err("its ranking repeats an entry".into());
+        }
+        return Ok(ids);
+    }
+    let mut ranked = Vec::with_capacity(items.len());
+    for x in items {
+        let (Some(id), Some(rank)) = (
+            x["submissionId"].as_str().filter(|s| !s.trim().is_empty()),
+            x["rank"].as_u64(),
+        ) else {
+            return Err(format!(
+                "its ranking entry {x} lacks a submissionId or a whole-number rank"
+            ));
+        };
+        ranked.push((rank, id.to_string()));
+    }
+    ranked.sort();
+    let mut ids: Vec<&String> = ranked.iter().map(|(_, id)| id).collect();
+    ids.sort();
+    ids.dedup();
+    if ids.len() != ranked.len() {
+        return Err("its ranking repeats an entry".into());
+    }
+    if ranked
+        .iter()
+        .zip(1u64..)
+        .any(|((rank, _), want)| *rank != want)
+    {
+        return Err("its ranking's ranks aren't 1 to the number of entries".into());
+    }
+    Ok(ranked.into_iter().map(|(_, id)| id).collect())
 }
 
 /// What `collect` reports of a ranked run's first two steps: each live entry, the ranking
@@ -522,6 +566,35 @@ fn pays_request(w: &Value, request: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_ranking_reads_the_markets_objects_by_rank_or_plain_ids() {
+        let objects = json!([
+            {"submissionId": "s2", "rank": 2, "note": "second"},
+            {"submissionId": "s1", "rank": 1}
+        ]);
+        assert_eq!(ranking_order(&objects), Ok(vec!["s1".into(), "s2".into()]));
+        assert_eq!(
+            ranking_order(&json!(["s1", "s2"])),
+            Ok(vec!["s1".into(), "s2".into()])
+        );
+        assert_eq!(ranking_order(&json!(null)), Ok(vec![]));
+        for bad in [
+            json!([{"submissionId": "s1"}]),
+            json!([{"rank": 1}]),
+            json!([{"submissionId": "s1", "rank": 1}, {"submissionId": "s2", "rank": 1}]),
+            json!([{"submissionId": "s1", "rank": 1}, {"submissionId": "s1", "rank": 2}]),
+            json!([{"submissionId": "s1", "rank": 1}, "s2"]),
+            json!([{"submissionId": "s1", "rank": 0}, {"submissionId": "s2", "rank": 1}]),
+            json!(["s1", "s2", "s2"]),
+            json!(["s1", ""]),
+            json!(["s1", " "]),
+            json!([{"submissionId": "s1", "rank": 1}, {"submissionId": " ", "rank": 2}]),
+            json!([{"submissionId": "s1", "rank": 1}, {"submissionId": "s2", "rank": 3}]),
+        ] {
+            assert!(ranking_order(&bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn a_winner_is_never_matched_against_an_unnamed_request() {
