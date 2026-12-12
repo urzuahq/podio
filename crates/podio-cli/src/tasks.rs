@@ -832,7 +832,9 @@ fn settlement_draft(id: &str, row: &Value) -> (Value, Value) {
     let (Some(repo), Some(head), true) = (
         c["repo"].as_str().filter(|s| !s.is_empty()),
         c["head"].as_str().filter(|s| !s.is_empty()),
-        c["pr"].is_string(),
+        c["pr"].is_string()
+            && c["repo_matches"] == true
+            && c["worker"].as_str().is_some_and(|w| !w.is_empty()),
     ) else {
         return (Value::Null, Value::Null);
     };

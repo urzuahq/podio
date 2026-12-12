@@ -5742,13 +5742,19 @@ fn collect_hands_back_a_settlement_for_a_panel() {
         &[
             (PANEL[0], whole(&sub)),
             (PANEL[1], whole(&sub)),
-            (PANEL[2], whole(&sub)),
+            (PANEL[2], json!([])),
         ],
     );
     let c = e.ok("central", &["task", "collect", "D-2"]);
     let d = &c["settlement"];
     let members = d["review"]["panel"].as_array().unwrap();
-    assert_eq!(members.len(), 3, "{c}");
+    assert_eq!(members.len(), 2, "{c}");
+    assert!(
+        !members
+            .iter()
+            .any(|m| m.as_str().unwrap().eq_ignore_ascii_case(PANEL[2])),
+        "{c}"
+    );
     assert_eq!(d["review"]["submission"], sub, "{c}");
     assert!(d["review"].get("reviewer").is_none(), "{c}");
     assert!(d.get("receipts").is_none(), "{c}");
