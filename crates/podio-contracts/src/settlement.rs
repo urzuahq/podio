@@ -168,6 +168,12 @@ impl Settlement {
             }
             let mut seen = HashSet::new();
             for (i, id) in receipts.iter().enumerate() {
+                if self.review.is_some() && check::receipt_id("receipts", id).is_err() {
+                    return Err(Error::field(
+                        format!("receipts.{i}"),
+                        "must be sha256: and 64 lowercase hex characters; a review settlement needs no receipts, and a market submission id is not a receipt",
+                    ));
+                }
                 check::receipt_id(&format!("receipts.{i}"), id)?;
                 if !seen.insert(id) {
                     return Err(Error::field("receipts", format!("{id} appears twice")));

@@ -718,15 +718,15 @@ fn panel_checks(
             match (&c.panel, r["panel"].is_array()) {
                 (None, _) => happened.push((
                     format!(
-                        "the settlement cites reviewer {}, and the review recorded is a panel's",
+                        "the settlement cites reviewer {}, and the review recorded is a panel's; cite it as \"review\": {{\"panel\": [the members who agreed], \"submission\": ...}}",
                         c.reviewer.as_deref().unwrap_or_default()
                     ),
                     None,
                 )),
                 (Some(_), false) => happened.push((
                     format!(
-                        "the settlement cites a panel, and the review recorded is {}'s",
-                        text(r, "reviewer")
+                        "the settlement cites a panel, and the review recorded is {reviewer}'s alone; cite it as \"review\": {{\"reviewer\": \"{reviewer}\", \"submission\": ...}}",
+                        reviewer = text(r, "reviewer")
                     ),
                     None,
                 )),

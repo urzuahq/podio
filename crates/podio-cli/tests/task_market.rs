@@ -87,6 +87,18 @@ fn main() {
             domains_follow_only_their_own_tasks,
         ),
         (
+            "collect_hands_back_a_settlement_for_a_single_reviewer",
+            collect_hands_back_a_settlement_for_a_single_reviewer,
+        ),
+        (
+            "collect_hands_back_a_settlement_for_a_panel",
+            collect_hands_back_a_settlement_for_a_panel,
+        ),
+        (
+            "collect_has_no_settlement_before_a_review_approves",
+            collect_has_no_settlement_before_a_review_approves,
+        ),
+        (
             "a_review_above_the_floor_verifies",
             a_review_above_the_floor_verifies,
         ),
@@ -5655,4 +5667,107 @@ fn a_loop_past_the_markets_window_is_refused() {
     );
     let d = line(&dispatch_wf(&e, "L-W", &json!({})));
     assert_eq!(d["ok"], true, "300 hours and one 336-hour round fit: {d}");
+}
+
+fn settle_draft(e: &Env, id: &str, c: &Value) -> Output {
+    let mut draft = c["settlement"].clone();
+    assert_eq!(draft["summary"], "", "{c}");
+    draft["summary"] = json!("Reviewed.");
+    let path = e.dir.join(format!("{id}.draft.json"));
+    fs::write(&path, draft.to_string()).unwrap();
+    settle(e, &path.to_string_lossy())
+}
+
+fn collect_hands_back_a_settlement_for_a_single_reviewer() {
+    let e = Env::new("draft-single");
+    domains(&e);
+    reviewer_record(&e.market(), REVIEWER, 12, Some(4.25));
+    let sub = reviewed(&e, "D-1", "standard", "APPROVE");
+    let c = e.ok("central", &["task", "collect", "D-1"]);
+    let d = &c["settlement"];
+    assert_eq!(d["settlement"], 1, "{c}");
+    assert_eq!(d["task"], "D-1", "{c}");
+    assert_eq!(d["outcome"], "done", "{c}");
+    assert_eq!(d["agent"]["id"], WORKER, "{c}");
+    assert_eq!(
+        d["pr"],
+        json!({"url": "https://github.com/example/app/pull/7", "head": HEAD}),
+        "{c}"
+    );
+    assert_eq!(
+        d["review"],
+        json!({"reviewer": REVIEWER, "submission": sub}),
+        "{c}"
+    );
+    assert!(d.get("receipts").is_none(), "{c}");
+    assert_eq!(
+        c["settle"],
+        format!("podio settle <file> --pr example/app@{HEAD}"),
+        "{c}"
+    );
+    let o = settle_draft(&e, "D-1", &c);
+    assert_eq!(o.status.code(), Some(0), "{}", line(&o));
+
+    let file = review_settlement(&e, "D-1", &REVIEWER.to_lowercase(), &sub);
+    let mut s: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    s["review"] = json!({"panel": [REVIEWER], "submission": sub});
+    fs::write(&file, s.to_string()).unwrap();
+    let o = settle(&e, &file);
+    assert_eq!(o.status.code(), Some(1), "{}", line(&o));
+    assert!(
+        String::from_utf8_lossy(&o.stdout).contains("cite it as"),
+        "names the form to cite: {}",
+        String::from_utf8_lossy(&o.stdout)
+    );
+
+    s["review"] = json!({"reviewer": REVIEWER, "submission": sub});
+    s["receipts"] = json!([sub]);
+    fs::write(&file, s.to_string()).unwrap();
+    let o = settle(&e, &file);
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(said.contains("needs no receipts"), "{said}");
+}
+
+fn collect_hands_back_a_settlement_for_a_panel() {
+    let e = Env::new("draft-panel");
+    use_panel(&e, "2");
+    let (run, sub) = panel_run(&e, "D-2");
+    panel_delivers(
+        &e,
+        &run,
+        &[
+            (PANEL[0], whole(&sub)),
+            (PANEL[1], whole(&sub)),
+            (PANEL[2], json!([])),
+        ],
+    );
+    let c = e.ok("central", &["task", "collect", "D-2"]);
+    let d = &c["settlement"];
+    let members = d["review"]["panel"].as_array().unwrap();
+    assert_eq!(members.len(), 2, "{c}");
+    assert!(
+        !members
+            .iter()
+            .any(|m| m.as_str().unwrap().eq_ignore_ascii_case(PANEL[2])),
+        "{c}"
+    );
+    assert_eq!(d["review"]["submission"], sub, "{c}");
+    assert!(d["review"].get("reviewer").is_none(), "{c}");
+    assert!(d.get("receipts").is_none(), "{c}");
+    let o = settle_draft(&e, "D-2", &c);
+    assert_eq!(o.status.code(), Some(0), "{}", line(&o));
+}
+
+fn collect_has_no_settlement_before_a_review_approves() {
+    let e = Env::new("draft-none");
+    domains(&e);
+    reviewer_record(&e.market(), REVIEWER, 12, Some(4.25));
+    reviewed(&e, "D-3", "standard", "REJECT");
+    let c = e.ok("central", &["task", "collect", "D-3"]);
+    assert_eq!(c["settlement"], Value::Null, "{c}");
+    assert_eq!(c["settle"], Value::Null, "{c}");
 }
