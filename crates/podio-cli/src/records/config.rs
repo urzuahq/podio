@@ -133,7 +133,7 @@ fn policy_of(meta: &Map<String, Value>) -> Map<String, Value> {
 /// Applies every policy decision an answerer answered on the page and that isn't applied yet.
 /// The page server runs it in the transaction that records an answer; `podio policy` and
 /// `podio build` run it too, so an answer another server recorded still takes effect.
-pub(crate) fn apply_page_policies(st: &mut State) -> Res<Vec<Value>> {
+pub(crate) fn apply_page_policies(st: &mut State, scope_dir: &std::path::Path) -> Res<Vec<Value>> {
     let allowed = st.meta.get("answerers").cloned().unwrap_or(json!([]));
     let allowed = allowed.as_array().cloned().unwrap_or_default();
     let mut due: Vec<(String, Value)> = st
@@ -171,7 +171,7 @@ pub(crate) fn apply_page_policies(st: &mut State) -> Res<Vec<Value>> {
                 .and_then(|p| p.get("on"))
                 .and_then(|o| o.get(py_str(d.get("answer"))));
             if chosen.is_some() {
-                let ignored = crate::skill::apply_answered(st, &k, &d).err();
+                let ignored = crate::skill::apply_answered(st, &k, &d, scope_dir).err();
                 if let Some(why) = &ignored {
                     log_change(
                         st,
@@ -377,8 +377,9 @@ fn config(fields: &[String], ctx: &Ctx) -> Res {
 }
 
 pub(super) fn policy(a: Policy, ctx: &Ctx) -> Res {
+    let scope_dir = crate::skill::scope_dir(ctx).or_else(die)?;
     let res = super::write(ctx, |st, _| {
-        let applied = apply_page_policies(st)?;
+        let applied = apply_page_policies(st, &scope_dir)?;
         if !a.confirm {
             let mut res = policy_of(&st.meta);
             res.insert("unconfirmed".into(), json!(unconfirmed(&st.meta)));
@@ -435,12 +436,19 @@ mod tests {
                 "2026-12-01T11:00:00+00:00",
             ),
         ]);
-        assert_eq!(apply_page_policies(&mut st).unwrap(), vec![json!(1)]);
+        assert_eq!(
+            apply_page_policies(&mut st, std::path::Path::new("/nonexistent")).unwrap(),
+            vec![json!(1)]
+        );
         assert_eq!(st.meta["deploy"], "auto");
         assert_eq!(st.meta["policy_via"]["deploy"]["via"], "page");
         assert_eq!(st.meta["policy_via"]["deploy"]["decision"], 1);
         assert!(unconfirmed(&st.meta).is_empty());
-        assert!(apply_page_policies(&mut st).unwrap().is_empty());
+        assert!(
+            apply_page_policies(&mut st, std::path::Path::new("/nonexistent"))
+                .unwrap()
+                .is_empty()
+        );
 
         st.list_mut(Collection::Decisions).push(decision(
             3,
@@ -449,7 +457,11 @@ mod tests {
             "a@x",
             "2000-01-01T00:00:00+00:00",
         ));
-        assert!(apply_page_policies(&mut st).unwrap().is_empty());
+        assert!(
+            apply_page_policies(&mut st, std::path::Path::new("/nonexistent"))
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(st.list(Collection::Decisions)[2]["superseded"], true);
         assert_eq!(st.meta["deploy"], "auto");
     }
@@ -465,7 +477,11 @@ mod tests {
             "a@x",
             "2026-12-01T10:00:00+00:00",
         ));
-        assert!(apply_page_policies(&mut st).unwrap().is_empty());
+        assert!(
+            apply_page_policies(&mut st, std::path::Path::new("/nonexistent"))
+                .unwrap()
+                .is_empty()
+        );
         assert!(!st.meta.contains_key("merge"));
         assert_eq!(st.list(Collection::Decisions)[0]["superseded"], true);
     }

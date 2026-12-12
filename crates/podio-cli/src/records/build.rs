@@ -181,9 +181,10 @@ fn build(ctx: &Ctx, a: &BuildArgs) -> Res<Value> {
         _ => (Vec::new(), Vec::new()),
     };
     let mark = !(a.no_mark || a.print);
+    let scope_dir = crate::skill::scope_dir(ctx).or_else(die)?;
     let (st, news) = super::write(ctx, |st, _| {
         derived::apply_pr_facts(st, &facts);
-        super::config::apply_page_policies(st)?;
+        super::config::apply_page_policies(st, &scope_dir)?;
         let news = derived::since_last_build(st, mark);
         Ok((st.clone(), news))
     })?;

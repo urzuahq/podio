@@ -435,7 +435,12 @@ pub(crate) fn decision_key(name: &str, what: &str) -> String {
 /// launch decision only records that it was answered, and `podio launch --approved` acts on it.
 /// A pin moves only on a passkey step-up answer, from the pin the decision was opened against,
 /// and only to a higher version. `Err` says why an apply answer changed nothing.
-pub(crate) fn apply_answered(st: &mut State, key: &str, d: &Value) -> Result<(), String> {
+pub(crate) fn apply_answered(
+    st: &mut State,
+    key: &str,
+    d: &Value,
+    scope_dir: &Path,
+) -> Result<(), String> {
     let Some(name) = key
         .strip_prefix("skills.")
         .and_then(|k| k.strip_suffix(".pin"))
@@ -475,10 +480,9 @@ pub(crate) fn apply_answered(st: &mut State, key: &str, d: &Value) -> Result<(),
     if !newer {
         return Err(format!("the {name} pin is already at or past that version"));
     }
-    let snapshot = text(d, "scope_dir")
-        .zip(text(chosen, "hash"))
+    let snapshot = text(chosen, "hash")
         .ok_or("the decision names no snapshot to pin")
-        .and_then(|(dir, h)| pinned_snapshot(Path::new(dir), name, h).map_err(|_| ""));
+        .and_then(|h| pinned_snapshot(scope_dir, name, h).map_err(|_| ""));
     if snapshot.is_err() {
         return Err(format!(
             "the proposed {name} snapshot is missing or no longer hashes to it; run podio skill update {name} again"
@@ -874,7 +878,6 @@ fn update(name: &str, accept: bool, ctx: &Ctx) -> Res {
             "since": now(),
             "page": true,
             "links": [],
-            "scope_dir": scope_dir.display().to_string(),
             "policy": {"key": key, "on": on},
         }));
         log_change(
@@ -1010,16 +1013,65 @@ pub(crate) fn scope_dir(ctx: &Ctx) -> Result<PathBuf, String> {
         .ok_or_else(|| "the store has no folder".to_string())
 }
 
-fn launch_file(path: &Path, what: &str) -> Result<String, String> {
-    let b = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    if b.len() > LAUNCH_FILE_MAX {
+/// `<config root>/launch/<scope>`, the only folder a skill launch reads its vars and
+/// `common.md` from, as its real path.
+fn launch_folder(scope: &str) -> Result<PathBuf, String> {
+    let folder = crate::paths::config_root()
+        .ok_or("no config root")?
+        .join("launch")
+        .join(scope);
+    folder
+        .canonicalize()
+        .map_err(|e| format!("{}: {e}", folder.display()))
+}
+
+/// Reads one launch file through a single handle: opened without following a link, a regular
+/// file with no other hard link, whose real path lies under `folder`, at most
+/// [`LAUNCH_FILE_MAX`] bytes of UTF-8.
+fn launch_file(path: &Path, folder: &Path, what: &str) -> Result<String, String> {
+    use std::io::Read as _;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let shown = path.display();
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| format!("{shown}: {e} (a skill launch's {what} can't be a link)"))?;
+    let meta = f.metadata().map_err(|e| format!("{shown}: {e}"))?;
+    if !meta.is_file() || meta.nlink() != 1 {
         return Err(format!(
-            "{} is {} bytes; a skill launch's {what} may hold at most {LAUNCH_FILE_MAX}",
-            path.display(),
-            b.len()
+            "{shown}: a skill launch's {what} must be a plain file with no other link"
         ));
     }
-    String::from_utf8(b).map_err(|_| format!("{} is not UTF-8", path.display()))
+    let real = path.canonicalize().map_err(|e| format!("{shown}: {e}"))?;
+    let same = std::fs::symlink_metadata(&real)
+        .is_ok_and(|m| m.dev() == meta.dev() && m.ino() == meta.ino());
+    if !real.starts_with(folder) || !same {
+        return Err(format!(
+            "a skill launch reads its {what} only from under {}, not {shown}",
+            folder.display()
+        ));
+    }
+    let name = real
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    if let Some(w) = SECRET_WORDS.iter().find(|w| name.contains(*w)) {
+        return Err(format!(
+            "{} looks like a secret store ({w}), which a launch card would show: use another file",
+            real.display()
+        ));
+    }
+    let mut b = Vec::new();
+    f.take(LAUNCH_FILE_MAX as u64 + 1)
+        .read_to_end(&mut b)
+        .map_err(|e| format!("{shown}: {e}"))?;
+    if b.len() > LAUNCH_FILE_MAX {
+        return Err(format!(
+            "{shown} is over {LAUNCH_FILE_MAX} bytes, the most a skill launch's {what} may hold"
+        ));
+    }
+    String::from_utf8(b).map_err(|_| format!("{shown} is not UTF-8"))
 }
 
 /// Words in a file name that mark a secret store, which a launch must never put on the page.
@@ -1035,47 +1087,17 @@ const SECRET_WORDS: [&str; 9] = [
     ".env",
 ];
 
-/// The vars file a skill launch may use: a file under `<config root>/launch/<scope>/`, whose name
-/// names no secret store, as its real path.
-pub(crate) fn launch_vars(vars: &Path, scope: &str) -> Result<PathBuf, String> {
-    let folder = crate::paths::config_root()
-        .ok_or("no config root")?
-        .join("launch")
-        .join(scope);
-    let shown = folder.display().to_string();
-    let folder = folder.canonicalize().map_err(|e| format!("{shown}: {e}"))?;
-    let real = vars
-        .canonicalize()
-        .map_err(|e| format!("{}: {e}", vars.display()))?;
-    if !real.starts_with(&folder) || !real.is_file() {
-        return Err(format!(
-            "a skill launch reads its vars only from a file under {shown}, not {}",
-            vars.display()
-        ));
-    }
-    let name = real
-        .file_name()
-        .map(|n| n.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
-    if let Some(w) = SECRET_WORDS.iter().find(|w| name.contains(*w)) {
-        return Err(format!(
-            "{} looks like a secret store ({w}), which a launch card would show: use another file",
-            real.display()
-        ));
-    }
-    Ok(real)
-}
-
-/// A skill launch's vars file, which must be a JSON object, and its scope's `common.md`, each
-/// refused past [`LAUNCH_FILE_MAX`].
-pub(crate) fn launch_texts(vars: &Path) -> Result<(String, Option<String>), String> {
-    let v = launch_file(vars, "vars file")?;
+/// A skill launch's vars file, a JSON object, and the scope's `common.md` beside it, each read
+/// as [`launch_file`] reads it from `<config root>/launch/<scope>/`.
+pub(crate) fn launch_texts(vars: &Path, scope: &str) -> Result<(String, Option<String>), String> {
+    let folder = launch_folder(scope)?;
+    let v = launch_file(vars, &folder, "vars file")?;
     if !serde_json::from_str::<Value>(&v).is_ok_and(|j| j.is_object()) {
         return Err(format!("{} is not a JSON object", vars.display()));
     }
     let common = vars.parent().map(|p| p.join("common.md"));
-    let c = match common.filter(|c| c.exists()) {
-        Some(c) => Some(launch_file(&c, "common.md")?),
+    let c = match common.filter(|c| std::fs::symlink_metadata(c).is_ok()) {
+        Some(c) => Some(launch_file(&c, &folder, "common.md")?),
         None => None,
     };
     Ok((v, c))
@@ -1083,7 +1105,7 @@ pub(crate) fn launch_texts(vars: &Path) -> Result<(String, Option<String>), Stri
 
 /// Refuses a launch decision whose kit files, vars or `common.md` no longer match what it stores,
 /// so the person never approves files other than those the card shows.
-pub(crate) fn launch_still_matches(d: &Value) -> Result<(), String> {
+pub(crate) fn launch_still_matches(d: &Value, scope: &str) -> Result<(), String> {
     let Some(a) = d
         .get("policy")
         .and_then(|p| p.get("on"))
@@ -1095,7 +1117,7 @@ pub(crate) fn launch_still_matches(d: &Value) -> Result<(), String> {
     let vars = text(a, "vars").unwrap_or("");
     let kit = text(a, "kit").ok_or("the decision names no kit folder")?;
     let skill = load(Path::new(kit), name)?;
-    let (v, c) = launch_texts(Path::new(vars))?;
+    let (v, c) = launch_texts(Path::new(vars), scope)?;
     let same = Some(skill.files_hash().as_str()) == text(a, "hash")
         && Some(
             skill
@@ -1120,7 +1142,10 @@ pub(crate) fn card_facts(d: &Value, scope_dir: Option<&Path>) -> Option<Value> {
     if let Some(name) = rest.strip_suffix(".launch") {
         let a = on.get("approve")?;
         let vars = text(a, "vars").unwrap_or("");
-        let unchanged = launch_still_matches(d).is_ok();
+        let scope = scope_dir
+            .and_then(Path::file_name)
+            .map(|s| s.to_string_lossy().into_owned());
+        let unchanged = scope.is_some_and(|s| launch_still_matches(d, &s).is_ok());
         return Some(json!({
             "kind": "launch", "skill": name, "version": a.get("version"), "hash": a.get("hash"),
             "skill_hash": a.get("skill_hash"), "project": a.get("project"), "roster": a.get("roster"),
@@ -1247,7 +1272,7 @@ fn reload(domain: &str, ctx: &Ctx) -> Res {
         None => return die(format!("the scope has no {name} pin: run podio skill update {name}")),
     }
     let vars = text(&mark, "vars").unwrap_or("").to_string();
-    let (v, c) = launch_texts(Path::new(&vars)).or_else(die)?;
+    let (v, c) = launch_texts(Path::new(&vars), ctx.scope().or_else(die)?).or_else(die)?;
     let given: Map<String, Value> = serde_json::from_str(&v).unwrap_or_default();
     let missing: Vec<String> = skill
         .required_vars()
@@ -1446,26 +1471,27 @@ mod tests {
     #[test]
     fn a_pin_moves_only_from_the_pin_its_decision_was_opened_against() {
         let (dir, hash) = sample_snapshot("from");
+        let apply = |st: &mut State, k: &str, d: &Value| apply_answered(st, k, d, &dir);
         let mut st = State::default();
         let pin = |v: u64| json!({"version": v, "hash": hash});
-        let d = |answer: &str, to: Value, from: Value| json!({"answer": answer, "via": "page", "auth": STEP_UP, "stepup_passkey": "c", "scope_dir": dir.display().to_string(), "policy": {"on": {"apply": to, "keep": from}}});
+        let d = |answer: &str, to: Value, from: Value| json!({"answer": answer, "via": "page", "auth": STEP_UP, "stepup_passkey": "c", "policy": {"on": {"apply": to, "keep": from}}});
         let key = "skills.sample.pin";
-        apply_answered(&mut st, key, &d("apply", pin(3), Value::Null)).expect("applies");
+        apply(&mut st, key, &d("apply", pin(3), Value::Null)).expect("applies");
         assert_eq!(pin_of(&st.meta, "sample").map(|p| p.0), Some(3));
-        let e = apply_answered(&mut st, key, &d("apply", pin(2), Value::Null)).expect_err("moved");
+        let e = apply(&mut st, key, &d("apply", pin(2), Value::Null)).expect_err("moved");
         assert!(e.contains("moved after"), "{e}");
-        let e = apply_answered(&mut st, key, &d("apply", pin(4), pin(1))).expect_err("moved");
+        let e = apply(&mut st, key, &d("apply", pin(4), pin(1))).expect_err("moved");
         assert!(e.contains("moved after"), "{e}");
-        let e = apply_answered(&mut st, key, &d("apply", pin(2), pin(3))).expect_err("older");
+        let e = apply(&mut st, key, &d("apply", pin(2), pin(3))).expect_err("older");
         assert!(e.contains("already at or past"), "{e}");
-        apply_answered(&mut st, key, &d("keep", pin(5), pin(3))).expect("keep is no change");
-        apply_answered(&mut st, "skills.sample.launch", &d("apply", pin(9), pin(3)))
+        apply(&mut st, key, &d("keep", pin(5), pin(3))).expect("keep is no change");
+        apply(&mut st, "skills.sample.launch", &d("apply", pin(9), pin(3)))
             .expect("a launch moves no pin");
         assert_eq!(pin_of(&st.meta, "sample").map(|p| p.0), Some(3));
         let gone = json!({"version": 4, "hash": "a".repeat(64)});
-        let e = apply_answered(&mut st, key, &d("apply", gone, pin(3))).expect_err("no snapshot");
+        let e = apply(&mut st, key, &d("apply", gone, pin(3))).expect_err("no snapshot");
         assert!(e.contains("missing or no longer hashes"), "{e}");
-        apply_answered(&mut st, key, &d("apply", pin(4), pin(3))).expect("applies");
+        apply(&mut st, key, &d("apply", pin(4), pin(3))).expect("applies");
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(pin_of(&st.meta, "sample").map(|p| p.0), Some(4));
     }
@@ -1473,17 +1499,17 @@ mod tests {
     #[test]
     fn a_pin_moves_only_on_a_passkey_step_up_answer() {
         let (dir, hash) = sample_snapshot("stepup");
+        let apply = |st: &mut State, k: &str, d: &Value| apply_answered(st, k, d, &dir);
         let mut st = State::default();
         let pin = json!({"version": 2, "hash": hash});
         let mut d = json!({"answer": "apply", "via": "page", "auth": "passkey",
-            "scope_dir": dir.display().to_string(),
             "policy": {"on": {"apply": pin, "keep none": null}}});
-        let e = apply_answered(&mut st, "skills.sample.pin", &d).expect_err("no step-up");
+        let e = apply(&mut st, "skills.sample.pin", &d).expect_err("no step-up");
         assert!(e.contains("passkey step-up"), "{e}");
         assert!(pin_of(&st.meta, "sample").is_none());
         d["auth"] = json!(STEP_UP);
         d["stepup_passkey"] = json!("c");
-        apply_answered(&mut st, "skills.sample.pin", &d).expect("applies");
+        apply(&mut st, "skills.sample.pin", &d).expect("applies");
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(pin_of(&st.meta, "sample").map(|p| p.0), Some(2));
     }

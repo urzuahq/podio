@@ -134,8 +134,8 @@ pub(crate) fn hook(input: &str) -> Result<Option<String>, String> {
         }
     }
     let thread = std::env::var("T3CODE_THREAD_ID").unwrap_or_default();
-    let Some(mark) = found.or_else(|| marks_file_mark(&thread)) else {
-        return Ok(Some(context(NO_MARK)));
+    let Some(mark) = marks_file_mark(&thread).or(found) else {
+        return Ok((!thread.is_empty()).then(|| context(NO_MARK)));
     };
     let skilled = mark.skill.is_some();
     let rendered = match mark.skill {
@@ -223,8 +223,9 @@ fn mark_re() -> &'static Regex {
     })
 }
 
-/// The one line T3 Code puts before a message it delivers through its tools, `t3 thread start`'s
-/// included.
+/// The pattern of the line T3 Code puts before a message it delivers through its tools,
+/// `[T3 Code: ...]` and a blank line, `t3 thread start`'s included: such a message was sent by an
+/// agent, not typed by the person, so a mark in it is never trusted.
 fn t3_prefix() -> &'static Regex {
     static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     RE.get_or_init(|| Regex::new(r"^\[T3 Code: [^\]\n]*\]\n\n").expect("a valid pattern"))
@@ -252,7 +253,8 @@ pub(crate) enum Line {
 }
 
 /// Only the thread's first [`Line::Own`] message, the launch message, may carry the mark:
-/// anything later, or anywhere but the very start, may be another thread's text.
+/// anything later, anywhere but the very start, or after T3 Code's agent-sent prefix may be
+/// another thread's text. The thread's marks file, where there is one, wins over any of it.
 pub(crate) fn opening(line: &str) -> Line {
     let Ok(e) = serde_json::from_str::<Value>(line) else {
         return Line::Other;
@@ -275,9 +277,9 @@ pub(crate) fn opening(line: &str) -> Line {
     let Some(first) = texts.first() else {
         return Line::Other;
     };
-    let first = t3_prefix()
-        .find(first)
-        .map_or(*first, |p| &first[p.end()..]);
+    if t3_prefix().is_match(first) {
+        return Line::Own(None);
+    }
     let Some(c) = mark_re()
         .captures(first)
         .filter(|c| c.get(0).is_some_and(|m| m.start() == 0))

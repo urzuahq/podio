@@ -263,11 +263,7 @@ fn skill_gate(ctx: &Ctx, a: &Args, name: &str) -> std::result::Result<Option<Ski
     {
         return Err("a skill launch's vars path can't hold whitespace: the launch mark carries it as one word".into());
     }
-    let real = crate::skill::launch_vars(&vars_path, ctx.scope()?)?;
-    if real != vars_path {
-        return Err(format!("give the vars file by its real path, {}", real.display()).into());
-    }
-    let (vars_text, common_text) = crate::skill::launch_texts(&vars_path)?;
+    let (vars_text, common_text) = crate::skill::launch_texts(&vars_path, ctx.scope()?)?;
     let ask = crate::skill::LaunchAsk {
         start: json!({
             "title": a.title, "provider": a.provider, "model": a.model,
@@ -299,8 +295,9 @@ fn skill_gate(ctx: &Ctx, a: &Args, name: &str) -> std::result::Result<Option<Ski
         }));
         return Ok(None);
     };
+    let scope_dir = crate::skill::scope_dir(ctx)?;
     crate::records::write(ctx, |st, _| {
-        crate::records::config::apply_page_policies(st)?;
+        crate::records::config::apply_page_policies(st, &scope_dir)?;
         crate::skill::take_launch(st, id, &ask, false)
     })
     .map_err(store_err)?;

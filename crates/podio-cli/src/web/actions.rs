@@ -125,6 +125,11 @@ pub(super) fn answer(
         Ok(s) => s,
         Err(o) => return o,
     };
+    let scope = store.scope().to_string();
+    let scope_dir = match crate::paths::state_root() {
+        Ok(r) => r.join(&scope),
+        Err(e) => return no(500, e),
+    };
     let actor = Actor::User(login.to_string());
     let res = store.edit(&actor, |st| {
         let Some(i) = find(st, Collection::Decisions, &id) else {
@@ -168,7 +173,7 @@ pub(super) fn answer(
             return Ok(Err(no(400, "reply must be one of the offered replies")));
         }
         if reply == "approve" && skill && key.ends_with(".launch") {
-            if let Err(e) = crate::skill::launch_still_matches(d) {
+            if let Err(e) = crate::skill::launch_still_matches(d, &scope) {
                 return Ok(Err(no(409, e)));
             }
         }
@@ -190,7 +195,7 @@ pub(super) fn answer(
         }
         log_change(st, &format!("You decided: {title} — {reply}."));
         let applied = if policy {
-            config::apply_page_policies(st)?
+            config::apply_page_policies(st, &scope_dir)?
         } else {
             Vec::new()
         };
