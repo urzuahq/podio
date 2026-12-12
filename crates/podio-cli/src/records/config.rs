@@ -165,6 +165,19 @@ pub(crate) fn apply_page_policies(st: &mut State) -> Res<Vec<Value>> {
         };
         let d = st.list(Collection::Decisions)[i].clone();
         let k = py_str(d.get("policy").and_then(|p| p.get("key")));
+        if k.starts_with("skills.") {
+            let chosen = d
+                .get("policy")
+                .and_then(|p| p.get("on"))
+                .and_then(|o| o.get(py_str(d.get("answer"))));
+            if let Some(chosen) = chosen.cloned() {
+                crate::skill::apply_answered(st, &k, &chosen);
+                let o = super::common::obj(&mut st.list_mut(Collection::Decisions)[i]);
+                o.insert("applied_at".into(), json!(now()));
+                done.push(id);
+            }
+            continue;
+        }
         if !POLICIES.contains(&k.as_str()) {
             let o = super::common::obj(&mut st.list_mut(Collection::Decisions)[i]);
             o.insert("applied_at".into(), json!(now()));
@@ -320,6 +333,9 @@ fn config(fields: &[String], ctx: &Ctx) -> Res {
                 "{} is repo config: set it in .podio/config.yml",
                 key.name
             ));
+        }
+        if let Some(why) = settings::not_settable(key) {
+            return die(why);
         }
         let path = settings::concrete(key, &k);
         parsed.push((path, settings::parse_input(key, &v).or_else(die)?));

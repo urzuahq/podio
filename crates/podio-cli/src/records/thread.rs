@@ -102,7 +102,19 @@ pub(super) fn run(verb: Verb, ctx: &Ctx) -> Res {
         return retire_stewards(ctx, dry_run);
     }
     if let Verb::List = verb {
-        out(&Value::Array(super::read(ctx)?.list(Collection::Threads)?));
+        let st = super::read(ctx)?.read()?;
+        let rows = st
+            .list(Collection::Threads)
+            .iter()
+            .map(|t| {
+                let mut t = t.clone();
+                if let Some(label) = crate::skill::row_label(&st.meta, &t) {
+                    obj(&mut t).insert("skill_shown".into(), json!(label));
+                }
+                t
+            })
+            .collect();
+        out(&Value::Array(rows));
         return Ok(());
     }
     let actor = super::actor(ctx)?;

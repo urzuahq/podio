@@ -1,0 +1,7 @@
+{
+  "name": "sample",
+  "version": 1,
+  "summary": "A sample skill for tests: keeps the domain's PRs moving.",
+  "commands": ["ready", "send", "pr add", "thread set"],
+  "config": {"skills.sample.nudge_after": "24h"}
+}

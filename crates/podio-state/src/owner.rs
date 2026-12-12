@@ -21,8 +21,8 @@ const DOMAIN_THREAD_FIELDS: [&str; 8] = [
 const PR_WAITS: [&str; 3] = ["hold", "after", "handoff"];
 /// Meta keys a domain's own writes touch: ids, and the wake state a message to central sets.
 const DOMAIN_META: [&str; 3] = ["seq", "idle_since", "pull_needed_since"];
-/// Meta keys the person changes from the page: policy.
-const USER_META: [&str; 7] = [
+/// Meta keys the person changes from the page: policy, and the skill pins it confirms (RFC-9).
+const USER_META: [&str; 8] = [
     "seq",
     "merge",
     "deploy",
@@ -30,6 +30,7 @@ const USER_META: [&str; 7] = [
     "guard",
     "policy_set",
     "policy_via",
+    "skills",
 ];
 
 /// Stamp decisions and todos a domain adds with its name as `domain` and `owner`.

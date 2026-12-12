@@ -1,0 +1,78 @@
+# Domain skills v1
+
+Status: draft. Source: RFC-9. Code: `crates/podio-cli/src/skill.rs`, the prompt builder (`prompt.rs`) and `podio launch` (`machine/launch.rs`).
+
+A skill is a versioned charter the kit ships for a common domain role. A domain launched with a skill is an ordinary domain: same tier, roster, owner rule and guard profile. Nothing in the owner rule, the guards or the relay reads `skill`.
+
+## Files
+
+A skill is the folder `<kit>/skills/<name>/`, where the kit is `PODIO_KIT`, else `<config root>/kit`. A name is lowercase letters, digits and dashes.
+
+| File | Required | Contents |
+|---|---|---|
+| `skill.json` | yes | `name` (the folder's name), `version` (a whole number of at least 1, bumped on every change to any of the three files), `summary` (text), `commands` (the podio command paths the charter uses, such as `pr add`), `config` (the keys it reads, each with its assumed default). |
+| `charter.md` | yes | The prompt, with a "never does" section. It may use the vars' `{{...}}` slots. |
+| `vars.schema.json` | no | The launch vars the skill accepts, as JSON Schema. The prompt builder checks only its `required` list: a render missing one of them is refused. |
+
+A skill file holds no secrets and no repo names; scope-specific text comes from the scope's vars and `common.md`.
+
+## The prompt
+
+`podio prompt domain --vars F --skill <name>` renders, and `podio launch domain ... --skill <name>` launches with, in order:
+
+1. the tier's prompt (`domain.md`);
+2. the skill's `charter.md`, where central's prompt profiles go;
+3. the kit's `common.md`;
+4. the scope's `common.md` beside the vars file, under "This scope's rules", as without a skill;
+5. a fixed closing section, "The `<name>` skill's limits": the charter's "never does" section is not overridable by the scope's rules, and a scope that wants different authority changes its policy keys, not its text.
+
+The vars fill every slot of the whole text. A skill renders only the `domain` tier.
+
+## Hashes
+
+Each hash is sha256, hex, over its parts in the order listed, each part framed as `<label> NUL <decimal byte length> NUL <bytes>`. A part that doesn't exist is left out, label and all.
+
+- **Files hash**, the pin's `hash`: `charter.md`, `skill.json`, `vars.schema.json`.
+- **Launch hash**, a thread's `skill_hash`: `charter.md`, `skill.json`, `vars.schema.json`, `vars` (the vars file's bytes), `common.md` (the scope's, beside the vars file).
+
+The pin is per scope and the vars are per domain, so the pin carries the files hash and each thread the launch hash.
+
+## Pins
+
+`skills.<name>.pin` in scope config is `{version, hash}` (files hash). `config set` and `config key=value` refuse it. Pinning copies the pinned files into `<state root>/<scope>/skills/<name>/<files hash>/`; diffs are against that snapshot.
+
+- **`podio skill update <name>`** (central) prints the pin, the kit's version and hash, and each of the three files that differ with a line diff (`-` removed, `+` added, a space kept). It says `current: true` when the kit's files hash is the pin's. Files that changed under the same or a lower version are refused: the version must go up.
+- **`--accept`** snapshots the kit's files and moves the pin:
+  - A change confined to `summary` (and the `version` bump) in `skill.json`: central sets the pin at once and the change is logged.
+  - Anything else, or a scope with no pin: a decision only the page answers, the path a loosened policy takes. Its `policy` is `{key: "skills.<name>.pin", on: {"apply": <new pin>, "keep v<N>": <old pin>}}`, it needs an answerer with a passkey session and a fresh step-up (`spec/page.md`), and the page sets the pin in the same write; `podio policy` and `podio build` apply any answered one not yet applied. With `answerers` unset the command refuses, the pin stays, and it says so. An open decision for the same new pin is reused. An answer never moves the pin to a version at or below the one it holds, so an older decision answered late does nothing.
+- **`podio skill list`** and **`podio skill show <name>`** print the kit's skills with version, files hash and the scope's pin.
+
+## Launch
+
+`podio launch domain --vars F --project P [--roster NAME] --skill <name>` starts no thread at once. It needs `--vars` to be a file, central, and the scope's store on this machine. When the scope has a pin, the kit's files hash must equal it (else: run `podio skill update`).
+
+1. **Ask.** Without `--approved`, it opens a decision only the page answers, `{key: "skills.<name>.launch", on: {"approve": <launch>, "refuse": null}}`, where `<launch>` is `{skill, version, hash, skill_hash, vars, project, roster}`, prints `awaiting_page: {decision}`, and exits 0. With no `answerers` it is refused. An open decision for the same launch is reused. `--dry-run` reports `needs_approval` and writes nothing.
+2. **Approve.** The person answers `approve` on the page with a step-up. The page records the answer and marks it applied; it starts nothing, since the page server can't start a thread on the launching machine. Central is told of the answer as for any decision.
+3. **Run.** Central re-runs the same command with `--approved <decision>`. In one write it applies any answered page decision, then checks that the decision is a `skills.<name>.launch` one, that its `approve` value is exactly this launch (same skill, version, files hash, launch hash, vars, project and roster), that it was answered `approve` via the page with a step-up and applied, and that it has no `launched_at`. Once the prompt has rendered, a second write repeats the checks, sets `launched_at`, so one approval starts one thread, and records the pin when the scope has none; then the thread starts. A render that fails leaves the approval unused; a `t3 thread start` that fails after it does not. A relaunch, for a migration or a new pin, needs a new approval.
+
+The launched thread's first message carries the mark `<!-- orch-prompt tier=domain vars=<path> skill=<name>@<version> hash=<launch hash> -->`, and `<state root>/marks/<thread>.json` carries `skill`, `skill_version` and `skill_hash`. With `--roster`, the row is added and then given `skill`, `skill_version` and `skill_hash` in a `thread.update`.
+
+## Render checks
+
+Every render with a skill recomputes the launch hash from the files it reads. `podio launch` renders through `podio prompt --skill <name> --skill-version <v> --skill-hash <h>`, and the SessionStart hook (`podio prompt-hook`) re-renders from the mark with the same three. A version or hash that differs is refused with `SKILL MISMATCH`; the hook then gives the thread a message that its instructions could not be re-loaded and that it should stop and tell central, instead of the prompt. Without a version or hash (`podio prompt --skill` alone) the render is not checked, which is how a new version is tried before it is pinned.
+
+## Reload
+
+`podio skill reload <domain>` (central) takes a domain whose row has a `skill` onto the scope's pin. The kit's files hash must equal the pin. It rewrites the thread's marks file (`skill_version`, `skill_hash`, `reloaded`) and the row's `skill_version` and `skill_hash`. The hook prefers the marks file of the thread it runs in (`T3CODE_THREAD_ID`), for the same vars and skill, over the mark in the transcript, so the change takes effect at the domain's next render, never mid-turn. A reload is not a message: no `request` carries it.
+
+## Display
+
+`podio thread list` adds `skill_shown` to a row with a skill: `<name>@<version>`, then ` stale` when the row's version is below the scope's pin. The page's in-flight list shows the same as a pill on the domain, marked when stale.
+
+## Doctor
+
+`podio doctor` checks, on the machine it runs on, that each kit skill loads and that every entry in its `commands` is a podio command, and, for each scope store on the machine and each pin in it, that the kit's files hash equals the pin and that the pin's snapshot is there and unchanged. A far machine's kit is checked by running `podio doctor` on that machine.
+
+## Tests
+
+A test recomputes the files hash of each fixture skill and compares it with the hash recorded for its version; a change to a file without a version bump and a recorded hash fails it. Another walks each `commands` entry through the clap command tree.

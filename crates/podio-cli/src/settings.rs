@@ -57,6 +57,8 @@ pub(crate) enum Kind {
     Address,
     /// `<from>=<to>[,<to>...]` pairs of domain names or `*`, stored as `{from: [to, ...]}`.
     Allow,
+    /// A skill pin, `{version, hash}`; only `podio skill update` and the page move it.
+    Pin,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,6 +97,7 @@ impl Kind {
             Kind::Amount => "amount",
             Kind::Rating => "rating",
             Kind::Address => "address",
+            Kind::Pin => "pin",
         }
     }
 
@@ -135,6 +138,7 @@ impl Kind {
             Kind::Allow => {
                 "comma-separated <from>=<to>[,<to>...], * for any domain; empty to clear".into()
             }
+            Kind::Pin => "{version, hash}, set only by podio skill update".into(),
         }
     }
 }
@@ -893,7 +897,31 @@ pub(crate) static KEYS: &[Key] = &[
         Where::Scope,
         "how many PRs a build reads from GitHub at once",
     ),
+    key(
+        "skills.<name>.pin",
+        Kind::Pin,
+        "null",
+        Where::Scope,
+        "the version and files hash of the kit skill this scope runs; moved only by podio skill update",
+    ),
+    key(
+        "skills.release.nudge_after",
+        Kind::Text,
+        "\"24h\"",
+        Where::Scope,
+        "how long a PR the release skill covers sits idle before it nudges the author",
+    ),
 ];
+
+/// Why `config set` refuses a key it never writes, or None.
+pub(crate) fn not_settable(key: &Key) -> Option<String> {
+    (key.kind == Kind::Pin).then(|| {
+        format!(
+            "{} moves only through podio skill update <name>, and a change to the charter needs the person on the page",
+            key.name
+        )
+    })
+}
 
 /// Policy values from strictest to loosest.
 pub(crate) const POLICY_DEPLOY: &[&str] = &["ask", "auto"];
@@ -1065,6 +1093,14 @@ fn validate(key: &Key, v: &Value) -> Result<(), String> {
                     })
             })
         }),
+        Kind::Pin => {
+            v.get("version")
+                .and_then(Value::as_u64)
+                .is_some_and(|n| n >= 1)
+                && v.get("hash")
+                    .and_then(Value::as_str)
+                    .is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+        }
         Kind::Pairs(rule) => v.as_object().is_some_and(|m| {
             m.iter()
                 .all(|(k, x)| x.as_str().is_some_and(|s| rule.fits(k, s)))
@@ -1462,6 +1498,9 @@ fn set(name: &str, text: &str, ctx: &Ctx) -> Result<(), Error> {
         Ok(Actor::Central) => {}
         Ok(a) => return Err(bad(format!("{a} may not set config: it is central's"))),
         Err(e) => return Err(bad(e)),
+    }
+    if let Some(why) = not_settable(key) {
+        return Err(bad(why));
     }
     let path = concrete(key, name);
     let value = parse_input(key, text).map_err(bad)?;

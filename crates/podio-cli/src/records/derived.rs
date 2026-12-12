@@ -758,6 +758,10 @@ pub(crate) fn build_status(
             ("thread", t.get("link").cloned().unwrap_or(Value::Null)),
             ("outcome", t.get("outcome").cloned().unwrap_or(Value::Null)),
             (
+                "skill",
+                crate::skill::row_label(&st.meta, t).map_or(Value::Null, Value::from),
+            ),
+            (
                 "state",
                 t.get("state").cloned().unwrap_or_else(|| json!("moving")),
             ),

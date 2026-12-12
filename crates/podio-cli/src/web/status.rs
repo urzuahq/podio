@@ -329,8 +329,15 @@ fn in_flight(status: &Value) -> String {
                 link(thread, &name)
             };
             let stalled = text(d, "stalled");
+            let skill = text(d, "skill");
             let flags = format!(
-                "<span>{}{}{}</span>",
+                "<span>{}{}{}{}</span>",
+                if skill.is_empty() {
+                    String::new()
+                } else {
+                    let stale = skill.ends_with(" stale");
+                    format!("{} ", pill(&skill, if stale { "bad" } else { "" }))
+                },
                 if stalled.is_empty() {
                     String::new()
                 } else {
