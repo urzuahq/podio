@@ -51,7 +51,7 @@ pub(crate) enum Kind {
     /// `name=value` pairs that may be empty, each checked by the pairing's rule.
     Pairs(Pairing),
     Amount,
-    /// A positive number of hours up to 720, as a decimal string or a number.
+    /// A number of hours from one second (about 0.0003) up to 720, as a decimal string or a number.
     Hours,
     /// A number from 0 to [`RATING_MAX`].
     Rating,
@@ -136,7 +136,7 @@ impl Kind {
                     .into()
             }
             Kind::Amount => "a decimal amount such as 5 or 2.50".into(),
-            Kind::Hours => "a positive number of hours up to 720, such as 24 or 0.1".into(),
+            Kind::Hours => "a number of hours from one second up to 720, such as 24 or 0.1".into(),
             Kind::Rating => format!("a number from 0 to {RATING_MAX}, such as 3 or 4.5"),
             Kind::Address => "an address, 0x and 40 hex digits".into(),
             Kind::Allow => {
@@ -1140,8 +1140,8 @@ pub(crate) fn is_hours(v: &Value) -> bool {
         Value::Number(n) => n.as_f64(),
         _ => None,
     };
-    // Task Market refuses windows over 720 hours (30 days).
-    n.is_some_and(|h| h.is_finite() && h > 0.0 && h <= 720.0)
+    // Task Market stores whole seconds and refuses windows over 720 hours (30 days).
+    n.is_some_and(|h| h.is_finite() && h * 3600.0 >= 1.0 && h <= 720.0)
 }
 
 pub(crate) fn is_address(s: &str) -> bool {

@@ -3565,7 +3565,10 @@ fn the_appeal_window_goes_to_task_create_with_the_evaluator() {
     domains(&e);
     let key = "strategies.outsourced.networks.base-sepolia.appeal_window";
     let refused = e.refused("central", &["config", "set", key, "0"]);
-    assert!(refused.contains("positive number of hours"), "{refused}");
+    assert!(
+        refused.contains("number of hours from one second"),
+        "{refused}"
+    );
     for (k, v) in [
         (
             "strategies.outsourced.networks.base-sepolia.evaluator",

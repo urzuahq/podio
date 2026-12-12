@@ -210,7 +210,7 @@ fn appeal_window(
     };
     if !settings::is_hours(v) {
         return Err(format!(
-            "{key} is {v}: expected a positive number of hours up to 720, such as 24 or 0.1"
+            "{key} is {v}: expected a number of hours from one second up to 720, such as 24 or 0.1"
         ));
     }
     if !evaluator {
@@ -445,8 +445,8 @@ mod tests {
             Ok(Some("24".into()))
         );
         assert_eq!(
-            window(json!({"evaluator": ev, "appeal_window": 0.000_000_1})),
-            Ok(Some("0.0000001".into()))
+            window(json!({"evaluator": ev, "appeal_window": 0.0005})),
+            Ok(Some("0.0005".into()))
         );
         assert_eq!(
             window(json!({"evaluator": ev, "appeal_window": 720})),
@@ -454,6 +454,8 @@ mod tests {
         );
         for bad in [
             json!(721),
+            json!(0.000_000_1),
+            json!("0.0000000001"),
             json!("720.5"),
             json!("0"),
             json!(0),
@@ -462,7 +464,7 @@ mod tests {
             json!(true),
         ] {
             let r = window(json!({"evaluator": ev, "appeal_window": bad})).unwrap_err();
-            assert!(r.contains("positive number of hours"), "{bad}: {r}");
+            assert!(r.contains("number of hours from one second"), "{bad}: {r}");
         }
         let r = window(json!({"appeal_window": "0.1"})).unwrap_err();
         assert!(r.contains("names no evaluator"), "{r}");

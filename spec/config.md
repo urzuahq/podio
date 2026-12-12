@@ -119,7 +119,7 @@ Every number the engine uses is a key with a default. A key is read from **repo 
 - `map`: `name=value` pairs on the command line, an object in storage. `github_logins` and `pr_owners` may be empty; an empty `pr_owners` clears it.
 - `text`: a non-empty string. `unset` in the default column means the key does nothing until set.
 - `amount`: a decimal string such as `5` or `2.50`.
-- `hours`: a positive number of hours up to 720 (Task Market's limit), a decimal string such as `0.1` or a number such as `24`.
+- `hours`: a number of hours from one second up to 720 (Task Market stores whole seconds and refuses more than 720 hours), a decimal string such as `0.1` or a number such as `24`.
 - `rating`: a number from 0 to 5, such as `3` or `4.5`.
 - `address`: an EVM address, `0x` and 40 hex digits.
 - `pin`: `{version, hash}`, a skill's whole-number version and the 64-hex files hash ([skills.md](skills.md#pins)). No command line form: `config set` and `config key=value` refuse it.
