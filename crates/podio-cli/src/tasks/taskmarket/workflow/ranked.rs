@@ -441,7 +441,8 @@ pub(super) fn confirm_payout(
         Some("confirmed" | "auto_paid" | "accepted_by_owner") => {}
         Some("pending") => {
             let ok = p["kind"] == "payout"
-                && lower(&p["accept"]["taskId"]).as_deref() == Some(et.as_str())
+                && lower(&p["accept"]["taskId"]).as_deref()
+                    == Some(et.to_ascii_lowercase().as_str())
                 && sole_winner(&p).is_some_and(|w| {
                     w["submissionId"] == request["submission"]
                         && lower(&w["worker"]) == lower(&request["worker"])
