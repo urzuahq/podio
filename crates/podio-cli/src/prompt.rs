@@ -597,7 +597,7 @@ fn skill_for(
         || want.hash.as_deref().is_some_and(|h| h != hash)
     {
         return Err(format!(
-            "SKILL MISMATCH: this thread runs {}, but the files on disk are {}; refusing to render. and no pinned snapshot of the scope holds the files it launched with. Central restores them, or takes the change with `podio skill update {name}` and `podio skill reload <domain>`.",
+            "SKILL MISMATCH: this thread runs {}, but the files on disk are {} and no pinned snapshot of the scope holds the files it launched with; refusing to render. Central restores them, or takes the change with `podio skill update {name}` and `podio skill reload <domain>`.",
             at(want.version, want.hash.as_deref()),
             at(Some(skill.version), Some(&hash))
         ));
