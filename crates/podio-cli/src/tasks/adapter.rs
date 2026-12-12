@@ -301,6 +301,16 @@ pub(crate) fn handle_request(handle: &str) -> Value {
     json!({ "handle": handle })
 }
 
+/// A `status` request: the handle, and the review loop dispatch posted, which says whether the
+/// run may chain work tasks.
+pub(crate) fn status_request(handle: &str, row: &Value) -> Value {
+    let mut r = handle_request(handle);
+    if row["review_loop"].is_object() {
+        r["review_loop"] = row["review_loop"].clone();
+    }
+    r
+}
+
 /// A `collect` request: the handle, and the review policy dispatch sent, which says whether a
 /// panel reviews the task.
 pub(crate) fn collect_request(handle: &str, row: &Value) -> Value {

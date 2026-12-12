@@ -529,6 +529,23 @@ fn spend_fits(
             .saturating_add(chain_of(row, reward))
             .saturating_add(review_of(row))
     };
+    // A cancelled chain still paid the reject fee of every work task it refunded: at most one per
+    // task it could open, each out of that task's reward.
+    let fees_of = |row: &Value| -> u128 {
+        let l = &row["review_loop"];
+        if l["on_exhausted"] != "new_task" {
+            return 0;
+        }
+        let reward = units(text(&row["reward"], "amount")).unwrap_or(u128::MAX);
+        let bps = u128::from(l["reject_fee_bps"].as_u64().unwrap_or(0));
+        let fee = reward / 10_000 * bps + reward % 10_000 * bps / 10_000;
+        let tasks = l["max_rounds"]
+            .as_u64()
+            .unwrap_or(1)
+            .div_ceil(super::strategy::ROUNDS_PER_TASK)
+            .max(1);
+        fee.saturating_mul(u128::from(tasks))
+    };
     let mut spent: u128 = 0;
     for row in st.list(Collection::Tasks) {
         // A loop's reviews are paid by the market's runner before any work payout starts.
@@ -546,7 +563,7 @@ fn spend_fits(
         }
         let reviews_only = looped && !committed(row) && text(row, "state") == "cancelled";
         spent = spent.saturating_add(if reviews_only {
-            review_of(row)
+            review_of(row).saturating_add(fees_of(row))
         } else {
             cost(row)
         });
@@ -1272,7 +1289,7 @@ pub(super) fn cancel(id: &str, ctx: &Ctx) -> Result<(), Failure> {
         return Err(format!("task {id} is {state}; there is nothing to cancel").into());
     }
     let status = run
-        .call(Verb::Status, &adapter::handle_request(&run.handle))
+        .call(Verb::Status, &adapter::status_request(&run.handle, &row))
         .map_err(|r| {
             said(
                 "status failed; nothing was sent",

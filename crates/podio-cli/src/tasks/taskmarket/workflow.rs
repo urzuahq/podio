@@ -596,33 +596,102 @@ struct Run {
     view: Value,
     work: Option<String>,
     review: Option<String>,
-    /// Every work task in the order the run opened them; past one, a loop chained fresh tasks.
+    /// Every work task in chain order, root first, each continuing the one before it.
     works: Vec<String>,
+    /// The review steps in the order they opened.
+    reviews: Vec<Value>,
+}
+
+fn id_of(step: &Value, field: &str) -> Option<String> {
+    step[field]
+        .as_str()
+        .filter(|t| !t.is_empty() && !t.starts_with('-'))
+        .map(str::to_ascii_lowercase)
+}
+
+/// The run's work tasks as one chain, followed by `parentTaskId` from the root. Refused when they
+/// aren't one linear chain: a task with two parents, two roots, a fork or a cycle.
+fn work_chain(view: &Value) -> Result<Vec<String>, Refusal> {
+    let refuse = |why: String| Refusal {
+        message: format!("the run's work tasks aren't one chain ({why}); nothing was sent"),
+        detail: json!({"steps": view["steps"]}),
+    };
+    let mut parent_of: Vec<(String, Option<String>)> = Vec::new();
+    for step in view["steps"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|s| s["stepId"] == WORK)
+    {
+        let Some(task) = id_of(step, "taskId") else {
+            continue;
+        };
+        let parent = id_of(step, "parentTaskId");
+        match parent_of.iter().find(|(t, _)| *t == task) {
+            Some((_, p)) if *p != parent => {
+                return Err(refuse(format!("{task} names two parents")));
+            }
+            Some(_) => {}
+            None => parent_of.push((task, parent)),
+        }
+    }
+    let known = |t: &Option<String>| {
+        t.as_ref()
+            .is_some_and(|t| parent_of.iter().any(|(x, _)| x == t))
+    };
+    let roots: Vec<&String> = parent_of
+        .iter()
+        .filter(|(_, p)| !known(p))
+        .map(|(t, _)| t)
+        .collect();
+    let Some(root) = (match roots.as_slice() {
+        [] if parent_of.is_empty() => None,
+        [r] => Some((*r).clone()),
+        _ => return Err(refuse(format!("{} roots", roots.len()))),
+    }) else {
+        return Ok(Vec::new());
+    };
+    let mut chain = vec![root];
+    loop {
+        let last = chain.last().cloned();
+        let next: Vec<&String> = parent_of
+            .iter()
+            .filter(|(_, p)| *p == last)
+            .map(|(t, _)| t)
+            .collect();
+        match next.as_slice() {
+            [] => break,
+            [n] if !chain.contains(n) => chain.push((*n).clone()),
+            [n] => return Err(refuse(format!("{n} continues itself"))),
+            _ => return Err(refuse(format!("{} continue one task", next.len()))),
+        }
+    }
+    if let Some((t, _)) = parent_of.iter().find(|(t, _)| !chain.contains(t)) {
+        return Err(refuse(format!("{t} isn't in the chain")));
+    }
+    Ok(chain)
 }
 
 fn read_run(tm: &TaskMarket, run: &str, limit: Duration) -> Result<Run, Refusal> {
     let view = cli(tm, &["workflow", "status", run], None, limit)?;
-    let tasks = |step: &str| -> Vec<String> {
-        let mut seen: Vec<String> = Vec::new();
-        for t in view["steps"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|s| s["stepId"] == step)
-            .filter_map(|s| s["taskId"].as_str())
-            .filter(|t| !t.starts_with('-'))
-        {
-            if !seen.iter().any(|x| x.eq_ignore_ascii_case(t)) {
-                seen.push(t.to_string());
-            }
-        }
-        seen
-    };
-    let works = tasks(WORK);
+    let works = work_chain(&view)?;
+    let mut reviews: Vec<Value> = view["steps"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|s| s["stepId"] == REVIEW)
+        .cloned()
+        .collect();
+    // The listing order isn't the opening order; a market that restarts rounds per work task
+    // leaves no global round to sort by either.
+    if reviews.iter().all(|s| s["openedAt"].is_string()) {
+        reviews.sort_by(|a, b| a["openedAt"].as_str().cmp(&b["openedAt"].as_str()));
+    }
     Ok(Run {
         work: works.last().cloned(),
-        review: tasks(REVIEW).pop(),
+        review: reviews.iter().rev().find_map(|s| id_of(s, "taskId")),
         works,
+        reviews,
         view,
     })
 }
@@ -635,7 +704,24 @@ fn run_market(run: &Run) -> Value {
     })
 }
 
-pub(super) fn status(tm: &TaskMarket, run: &str, limit: Duration) -> Reply {
+const RUN_ENDED: [&str; 3] = ["completed", "failed", "cancelled"];
+
+/// The state the last work task reports. A chaining loop's runner refunds an exhausted task
+/// before it opens the next, so between them the last listed task reads cancelled while the run
+/// goes on: that is still work under way, not a cancelled task.
+fn work_state(task: &Value, r: &Run, request: &Value) -> Result<&'static str, Refusal> {
+    let state = state_of(task)?;
+    let l = &request["review_loop"];
+    let chaining = l["on_exhausted"] == "new_task";
+    let rounds_left = (r.reviews.len() as u64) < l["max_rounds"].as_u64().unwrap_or(0);
+    let run_on = !RUN_ENDED.contains(&r.view["run"]["status"].as_str().unwrap_or("running"));
+    if state == "cancelled" && chaining && rounds_left && run_on {
+        return Ok("working");
+    }
+    Ok(state)
+}
+
+pub(super) fn status(tm: &TaskMarket, run: &str, request: &Value, limit: Duration) -> Reply {
     let r = read_run(tm, run, limit)?;
     let mut m = run_market(&r);
     let state = match (&r.work, r.view["run"]["status"].as_str()) {
@@ -644,7 +730,7 @@ pub(super) fn status(tm: &TaskMarket, run: &str, limit: Duration) -> Reply {
         (Some(work), _) => {
             let task = cli(tm, &["task", "get", work], None, limit)?;
             m["work"] = market(&task);
-            state_of(&task)?
+            work_state(&task, &r, request)?
         }
     };
     Ok(
@@ -858,29 +944,18 @@ fn loop_rounds(
     limit: Duration,
 ) -> Result<Vec<Value>, Refusal> {
     let last = r.work.as_deref().unwrap_or_default();
-    let mut chained: Vec<(&str, Value)> = Vec::new();
-    for t in r.works.iter().filter(|t| *t != last) {
-        for s in task_and_entries(tm, t, limit)?.1 {
-            chained.push((t, s));
-        }
+    let mut deliveries: Vec<(String, Value)> = Vec::new();
+    for t in &r.works {
+        let mut subs = if t == last {
+            work_subs.to_vec()
+        } else {
+            task_and_entries(tm, t, limit)?.1
+        };
+        subs.sort_by(|a, b| a["submittedAt"].as_str().cmp(&b["submittedAt"].as_str()));
+        deliveries.extend(subs.into_iter().map(|s| (t.clone(), s)));
     }
-    let mut deliveries: Vec<(&str, &Value)> = chained
-        .iter()
-        .map(|(t, s)| (*t, s))
-        .chain(work_subs.iter().map(|s| (last, s)))
-        .collect();
-    deliveries.sort_by(|a, b| {
-        a.1["submittedAt"]
-            .as_str()
-            .cmp(&b.1["submittedAt"].as_str())
-    });
     let mut rounds = Vec::new();
-    for step in r.view["steps"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|s| s["stepId"] == REVIEW)
-    {
+    for (i, step) in r.reviews.iter().enumerate() {
         let task = step["taskId"].as_str().filter(|t| !t.starts_with('-'));
         let mut reviews = Vec::new();
         if let Some(t) = task {
@@ -889,13 +964,13 @@ fn loop_rounds(
                 reviews.push(round_entry(tm, t, sub, limit));
             }
         }
-        let n = step["round"].as_u64().and_then(|n| usize::try_from(n).ok());
-        let reviewed = n.and_then(|n| deliveries.get(n.checked_sub(1)?));
-        let next = n.and_then(|n| deliveries.get(n));
+        let reviewed = deliveries.get(i);
+        let next = deliveries.get(i + 1);
         rounds.push(json!({
-            "round": step["round"], "review_task": task, "status": step["status"],
-            "step_verdict": step["verdict"], "auto_accept": step.get("autoAccept"),
-            "work_task": reviewed.map(|(t, _)| *t),
+            "round": i + 1, "market_round": step["round"], "review_task": task,
+            "status": step["status"], "step_verdict": step["verdict"],
+            "auto_accept": step.get("autoAccept"),
+            "work_task": reviewed.map(|(t, _)| t),
             "reviews": reviews, "worker_reply": next.map_or(Value::Null, |(_, s)| reply_of(s)),
         }));
     }
@@ -1031,12 +1106,9 @@ fn panel_review(
             json!({"members": who, "verdict": verdict, "submission": submission,
                    "winners": winners(pairs)})
         });
-    let auto_accept = r.view["steps"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|s| s["stepId"] == REVIEW)
-        .next_back()
+    let auto_accept = r
+        .reviews
+        .last()
         .map_or(Value::Null, |s| s["autoAccept"].clone());
     Ok(json!({
         "quorum": quorum, "wallets": wallets, "auto_accept": auto_accept,
@@ -1049,7 +1121,7 @@ fn collect_panel(
     tm: &TaskMarket,
     run: &str,
     r: Run,
-    policy: &Value,
+    request: &Value,
     looping: bool,
     limit: Duration,
 ) -> Reply {
@@ -1066,7 +1138,7 @@ fn collect_panel(
         Some(id) => task_and_entries(tm, id, limit)?.1,
         None => Vec::new(),
     };
-    let panel = panel_review(tm, policy, &r, &subs, &review_subs, &p, limit)?;
+    let panel = panel_review(tm, &request["review"], &r, &subs, &review_subs, &p, limit)?;
     let looped = if looping {
         Some(loop_view(tm, &r, &task, &subs, limit)?)
     } else {
@@ -1089,7 +1161,7 @@ fn collect_panel(
     }
     Ok(with_loop(
         json!({
-            "state": state_of(&task)?,
+            "state": work_state(&task, &r, request)?,
             "deliverable": deliverable,
             "submissions": submissions,
             "review": null,
@@ -1126,7 +1198,7 @@ pub(super) fn collect(tm: &TaskMarket, run: &str, request: &Value, limit: Durati
     // The runner accepts a loop's reviews, so a delivered one is never offered to podio.
     let looping = request["review_loop"].is_object();
     if policy["reviewer"] == "panel" {
-        return collect_panel(tm, run, r, policy, looping, limit);
+        return collect_panel(tm, run, r, request, looping, limit);
     }
     let mut m = run_market(&r);
     let Some(work) = r.work.clone() else {
@@ -1193,7 +1265,7 @@ pub(super) fn collect(tm: &TaskMarket, run: &str, request: &Value, limit: Durati
     };
     Ok(with_loop(
         json!({
-            "state": state_of(&task)?,
+            "state": work_state(&task, &r, request)?,
             "deliverable": deliverable,
             "submissions": submissions,
             "review": review,
@@ -1218,12 +1290,16 @@ pub(super) fn confirm(tm: &TaskMarket, run: &str, request: &Value, limit: Durati
     let r = read_run(tm, run, limit)?;
     let work = r
         .work
+        .clone()
         .ok_or_else(|| Refusal::new("the workflow run has no work task yet; nothing was sent"))?;
     let p = proposal(tm, run, &work, limit)?;
     let id = p["proposalId"].as_str().unwrap_or_default().to_string();
     let mut confirmed = Value::Null;
-    match p["status"].as_str() {
-        Some("confirmed" | "auto_paid" | "accepted_by_owner") => {}
+    let key = request["idempotency_key"].as_str();
+    // A chain that ends in an accept still escrows the reward of any earlier task whose refund
+    // waits; confirm settles them after the payout, under keys derived from its own.
+    let plan = match p["status"].as_str() {
+        Some("confirmed" | "auto_paid" | "accepted_by_owner") => earlier_tasks(tm, run, &r, limit),
         Some("pending") => {
             let ok = p["kind"] == "payout"
                 && lower(&p["accept"]["taskId"]).as_deref()
@@ -1242,12 +1318,10 @@ pub(super) fn confirm(tm: &TaskMarket, run: &str, request: &Value, limit: Durati
                     json!({"proposal": p}),
                 ));
             }
-            confirmed = cli(
-                tm,
-                &["workflow", "payout", "confirm", &id],
-                request["idempotency_key"].as_str(),
-                limit,
-            )?;
+            // Checked before paying: a chain whose earlier refunds don't match pays nothing.
+            let plan = earlier_tasks(tm, run, &r, limit)?;
+            confirmed = cli(tm, &["workflow", "payout", "confirm", &id], key, limit)?;
+            Ok(plan)
         }
         other => {
             return Err(Refusal {
@@ -1258,14 +1332,21 @@ pub(super) fn confirm(tm: &TaskMarket, run: &str, request: &Value, limit: Durati
                 detail: p,
             })
         }
-    }
+    };
     let task = cli(tm, &["task", "get", &work], None, limit)?;
     let paid = payout(&task, token(&tm.network)?);
+    let mut market = json!({"proposal": id, "confirm": confirmed, "status": task["status"]});
+    // The payout is sent: a chained refund that fails is reported, never undoes it.
+    match plan.and_then(|plan| settle_earlier(tm, &plan, key, limit)) {
+        Ok(chained) if chained.is_empty() => {}
+        Ok(chained) => market["chained"] = json!(chained),
+        Err(e) => market["chained_unsettled"] = json!({"error": e.message, "detail": e.detail}),
+    }
     Ok(json!({
         "state": state_of(&task)?,
         "ref": paid["ref"],
         "payout": paid,
-        "market": {"proposal": id, "confirm": confirmed, "status": task["status"]},
+        "market": market,
     }))
 }
 
@@ -1353,24 +1434,27 @@ fn refund_of(
     Ok(p)
 }
 
-/// How cancel settles a work task a loop chained past: still open, it is refunded through the
-/// run's refund proposal for it when it holds live entries, else cancelled.
+/// How a work task a loop chained past is settled while it still holds the reward: refunded
+/// through the run's refund proposal for it when it holds live entries, else cancelled.
 enum Earlier {
     Refund(String, String),
     Cancel(String),
 }
 
-/// What cancel sends for each work task before the run's last, checked before anything is sent.
-fn earlier_tasks(
+/// A work task's statuses that hold no reward any more.
+const TASK_ENDED: [&str; 3] = ["completed", "cancelled", "expired"];
+
+/// What settles each of `works` that still holds its reward, checked before anything is sent.
+fn plan_tasks<'a>(
     tm: &TaskMarket,
     run: &str,
-    r: &Run,
+    works: impl IntoIterator<Item = &'a String>,
     limit: Duration,
 ) -> Result<Vec<Earlier>, Refusal> {
     let mut plan = Vec::new();
-    for work in r.works.iter().filter(|t| Some(*t) != r.work.as_ref()) {
+    for work in works {
         let (task, subs) = task_and_entries(tm, work, limit)?;
-        if task["status"] != "open" {
+        if TASK_ENDED.contains(&task["status"].as_str().unwrap_or_default()) {
             continue;
         }
         let live: Vec<&Value> = subs.iter().filter(|s| s["rejectedAt"].is_null()).collect();
@@ -1385,7 +1469,23 @@ fn earlier_tasks(
     Ok(plan)
 }
 
-/// Settles the chained work tasks `plan` names, each write under its own key.
+/// What settles each work task before the run's last.
+fn earlier_tasks(
+    tm: &TaskMarket,
+    run: &str,
+    r: &Run,
+    limit: Duration,
+) -> Result<Vec<Earlier>, Refusal> {
+    plan_tasks(
+        tm,
+        run,
+        r.works.iter().filter(|t| Some(*t) != r.work.as_ref()),
+        limit,
+    )
+}
+
+/// Settles the chained work tasks `plan` names, each write under its own key derived from `key`
+/// and the task, so a retry repeats none.
 fn settle_earlier(
     tm: &TaskMarket,
     plan: &[Earlier],
@@ -1418,8 +1518,10 @@ fn settle_earlier(
 
 /// Cancels the run, then refunds its work task while it is still open. An open work task with
 /// live entries is refunded only by confirming the run's refund proposal, after a reject review.
-/// A loop that chained work tasks has each earlier one still open refunded too, every check made
-/// before the first write.
+/// A loop that chained work tasks has each earlier one still holding its reward refunded too,
+/// every check made before the first write; and since the runner may have chained another task
+/// before it saw the cancel, the run is read again after it and any task that appeared is settled
+/// as well.
 pub(super) fn cancel(tm: &TaskMarket, run: &str, request: &Value, limit: Duration) -> Reply {
     let key = request["idempotency_key"].as_str();
     let r = read_run(tm, run, limit)?;
@@ -1442,7 +1544,7 @@ pub(super) fn cancel(tm: &TaskMarket, run: &str, request: &Value, limit: Duratio
         }
         open_work = open;
     }
-    let chained = settle_earlier(tm, &plan, key, limit)?;
+    let mut chained = settle_earlier(tm, &plan, key, limit)?;
     if let Some(id) = final_refund {
         let refunded = cli(
             tm,
@@ -1467,6 +1569,28 @@ pub(super) fn cancel(tm: &TaskMarket, run: &str, request: &Value, limit: Duratio
                 limit,
             )?;
         }
+    }
+    let after = read_run(tm, run, limit)?;
+    let fresh: Vec<&String> = after
+        .works
+        .iter()
+        .filter(|t| !r.works.contains(t))
+        .collect();
+    if !fresh.is_empty() {
+        let names = fresh
+            .iter()
+            .map(|t| t.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let late = plan_tasks(tm, run, fresh, limit).map_err(|e| Refusal {
+            message: format!(
+                "the run was cancelled, but it had chained work task {names}, which can't be \
+                 settled yet: {}; run cancel again once it can",
+                e.message
+            ),
+            detail: e.detail,
+        })?;
+        chained.extend(settle_earlier(tm, &late, key, limit)?);
     }
     let reference = refund["txHash"].as_str().or(stopped["txHash"].as_str());
     let mut market = json!({"run": stopped, "work": refund});

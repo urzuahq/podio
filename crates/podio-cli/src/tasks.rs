@@ -695,7 +695,7 @@ fn status(id: &str, ctx: &Ctx) -> Result<(), Failure> {
     let reply = adapter::call(
         provider,
         Verb::Status,
-        &adapter::handle_request(&handle),
+        &adapter::status_request(&handle, &row),
         strategy.timeout,
     )
     .map_err(|r| said("status failed", &r, json!({"id": id, "handle": handle})))?;
