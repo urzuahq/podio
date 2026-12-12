@@ -609,17 +609,17 @@ fn chose(
     chosen
 }
 
-/// [`chose`], noting `review_cited` for the problems found before it and `review_approves_head`
-/// for its own.
+/// [`chose`], noting `review_cited` for the citation problems found since the rule's (the first
+/// `rules` of `happened`) and `review_approves_head` for its own.
 fn chose_noted(
     row: &Value,
     r: &Value,
     cited_submission: &str,
     (repo, head): (&str, &str),
-    happened: &mut Problems,
+    (happened, rules): (&mut Problems, usize),
     checks: &Checks,
 ) -> Value {
-    checks.mark("review_cited", happened.is_empty());
+    checks.mark("review_cited", happened.len() == rules);
     let before = happened.len();
     let chosen = chose(row, r, cited_submission, repo, head, happened);
     checks.mark("review_approves_head", happened.len() == before);
@@ -693,6 +693,7 @@ fn review_steps(
         return panel_checks(row, cited, recorded, (repo, head), meta, reread, checks);
     }
     let mut happened = rule_problems(row);
+    let rules = happened.len();
     let mut chosen = Value::Null;
     match (cited, recorded) {
         (None, _) => happened.push((
@@ -716,7 +717,14 @@ fn review_steps(
                     None,
                 ));
             }
-            chosen = chose_noted(row, r, &c.submission, (repo, head), &mut happened, checks);
+            chosen = chose_noted(
+                row,
+                r,
+                &c.submission,
+                (repo, head),
+                (&mut happened, rules),
+                checks,
+            );
         }
     }
     if chosen.is_null() && checks.get("review_approves_head").is_none() {
@@ -744,6 +752,7 @@ fn panel_checks(
 ) -> Vec<Check> {
     let id = text(row, "id");
     let mut happened = rule_problems(row);
+    let rules = happened.len();
     let mut chosen = Value::Null;
     let members: Vec<&str> = recorded.map(panel_members).unwrap_or_default();
     match (cited, recorded) {
@@ -794,7 +803,7 @@ fn panel_checks(
                     }
                 }
             }
-            chosen = chose_noted(row, r, &c.submission, at, &mut happened, checks);
+            chosen = chose_noted(row, r, &c.submission, at, (&mut happened, rules), checks);
         }
     }
     if chosen.is_null() && checks.get("review_approves_head").is_none() {

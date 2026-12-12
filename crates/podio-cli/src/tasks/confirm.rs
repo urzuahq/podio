@@ -1139,7 +1139,7 @@ pub(super) fn confirm(id: &str, proof: bool, ctx: &Ctx) -> Result<(), Failure> {
                 .settle_chain(&row)
                 .unwrap_or_else(|e| json!({"settled": false, "warning": e.text()}));
             if proof {
-                run.checks.mark("payout_matches", true);
+                run.checks.mark("paid_earlier", true);
                 out(
                     &json!({"ok": true, "id": id, "paid": true, "sent": false, "already": true,
                             "proof": run.proof_of(&row)}),
