@@ -341,10 +341,13 @@ impl Store {
         if items.is_empty() {
             return Ok(Vec::new());
         }
-        let clauses = vec!["kind LIKE ? || '.%'"; items.len()].join(" OR ");
+        // A range on `kind` is an exact prefix match that can use the kind index; LIKE is neither.
+        let clauses = vec!["(kind >= ? || '.' AND kind < ? || '/')"; items.len()].join(" OR ");
         let sql = format!("SELECT kind, key, ts FROM events WHERE {clauses} ORDER BY id");
-        let args: Vec<&dyn rusqlite::ToSql> =
-            items.iter().map(|k| k as &dyn rusqlite::ToSql).collect();
+        let args: Vec<&dyn rusqlite::ToSql> = items
+            .iter()
+            .flat_map(|k| [k as &dyn rusqlite::ToSql, k as &dyn rusqlite::ToSql])
+            .collect();
         let mut q = self.conn.prepare(&sql)?;
         let rows = q.query_map(args.as_slice(), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         rows.collect::<Result<_, _>>().map_err(Into::into)
