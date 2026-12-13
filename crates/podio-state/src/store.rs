@@ -335,6 +335,21 @@ impl Store {
         Ok(self.conn.last_insert_rowid())
     }
 
+    /// Each event whose kind is `<item>.*` for one of `items`, oldest first, as `(kind, key, ts)`
+    /// without its payload, which can be large.
+    pub fn marks(&self, items: &[&str]) -> Result<Vec<(String, Option<String>, String)>, Error> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let clauses = vec!["kind LIKE ? || '.%'"; items.len()].join(" OR ");
+        let sql = format!("SELECT kind, key, ts FROM events WHERE {clauses} ORDER BY id");
+        let args: Vec<&dyn rusqlite::ToSql> =
+            items.iter().map(|k| k as &dyn rusqlite::ToSql).collect();
+        let mut q = self.conn.prepare(&sql)?;
+        let rows = q.query_map(args.as_slice(), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        rows.collect::<Result<_, _>>().map_err(Into::into)
+    }
+
     /// Events with id above `after`, oldest first, optionally of one kind.
     /// An older store's `steward.lesson` reads as `domain.lesson`.
     pub fn events(&self, kind: Option<&str>, after: i64) -> Result<Vec<Event>, Error> {

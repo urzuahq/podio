@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::LazyLock;
 
-use podio_state::{Collection, Event, State};
+use podio_state::{Collection, State};
 use regex::{Regex, RegexBuilder};
 use serde_json::{json, Map, Value};
 
@@ -485,16 +485,16 @@ fn epoch(v: Option<&Value>) -> Option<i64> {
 }
 
 /// When each item last changed by `now`, from the event log: `pr:<url>`, `todo:<id>`, `decision:<id>`.
-fn progress(events: &[Event], now: i64) -> HashMap<String, i64> {
+fn progress(marks: &[(String, Option<String>, String)], now: i64) -> HashMap<String, i64> {
     let mut m: HashMap<String, i64> = HashMap::new();
-    for e in events {
-        let Some((item, _)) = e.kind.split_once('.') else {
+    for (kind, key, ts) in marks {
+        let Some((item, _)) = kind.split_once('.') else {
             continue;
         };
         if !matches!(item, "pr" | "todo" | "decision") {
             continue;
         }
-        let (Some(key), Some(t)) = (e.key.as_deref(), clock::parse(&e.ts)) else {
+        let (Some(key), Some(t)) = (key.as_deref(), clock::parse(ts)) else {
             continue;
         };
         if t > now {
@@ -949,7 +949,7 @@ pub(crate) enum Github<'a> {
 
 /// The `page cards` document for the store as it stands at `now`.
 pub(crate) fn build(store: &podio_state::Store, now: i64, mut gh_mode: Github<'_>) -> Res<Value> {
-    let events = store.events(None, 0)?;
+    let marks = store.marks(&["pr", "todo", "decision"])?;
     let st = store.read()?;
     let mut cfg = config(&st);
     cfg.scope_dir = crate::paths::state_root()
@@ -992,7 +992,7 @@ pub(crate) fn build(store: &podio_state::Store, now: i64, mut gh_mode: Github<'_
     let mut scan = Scan {
         cfg: &cfg,
         now,
-        progress: progress(&events, now),
+        progress: progress(&marks, now),
         cards: Vec::new(),
         merged: Vec::new(),
         domains: Vec::new(),
