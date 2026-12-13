@@ -7248,6 +7248,7 @@ fn a_ranked_chain_revises_on_its_chained_task_while_the_outline_reads_failed() {
         ),
         "a completed run whose outline still reads failed: {st}"
     );
+    assert!(st["untrusted"].is_string(), "{st}");
 }
 
 fn a_failed_loop_run_is_collected_as_loop_failed() {
