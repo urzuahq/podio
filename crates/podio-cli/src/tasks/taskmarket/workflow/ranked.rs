@@ -10,7 +10,8 @@ use serde_json::{json, Value};
 use super::super::super::adapter::{Refusal, Reply};
 use super::super::super::strategy::TaskMarket;
 use super::super::{
-    cli, is_address, lower, payout, pull_request, task_and_entries, token, trust_or_unread, Posting,
+    cli, is_address, lower, payout, pull_request, read, task_and_entries, token, trust_or_unread,
+    Posting,
 };
 use super::{
     all_meet_floor, download, id_of, key_for, mismatch, panel, panel_shape, payout_pairs, proposal,
@@ -453,7 +454,7 @@ pub(super) fn view(
     }
     out["hire"] = match r.works.first() {
         Some(b) => {
-            let task = cli(tm, &["task", "get", b], None, limit)?;
+            let task = read(tm, &["task", "get", b], limit)?;
             let hire = if task["hire"].is_object() {
                 task["hire"].clone()
             } else {
@@ -535,7 +536,7 @@ pub(super) fn confirm_payout(
             })
         }
     }
-    let task = cli(tm, &["task", "get", &et], None, limit)?;
+    let task = read(tm, &["task", "get", &et], limit)?;
     let paid = payout(&task, token(&tm.network)?);
     if paid["ref"].is_null() && confirmed["txHash"].is_null() {
         return Err(Refusal {

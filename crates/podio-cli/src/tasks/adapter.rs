@@ -87,6 +87,7 @@ impl Refusal {
             [
                 review::REVIEWER_BELOW_FLOOR,
                 review::FLOOR_UNKNOWN,
+                review::MARKET_UNREACHABLE,
                 PAYOUT_MISMATCH,
                 "over_cap",
                 "over_budget",

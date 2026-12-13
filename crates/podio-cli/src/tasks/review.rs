@@ -16,6 +16,8 @@ use crate::settings::{self, RATING_MAX};
 pub(crate) const REVIEWER_BELOW_FLOOR: &str = "reviewer_below_floor";
 /// The reason code for a reviewer record the market couldn't be asked for; retryable.
 pub(crate) const FLOOR_UNKNOWN: &str = "floor_unknown";
+/// The reason code for a collect whose market reads kept failing to reach the market; retryable.
+pub(crate) const MARKET_UNREACHABLE: &str = "market_unreachable";
 /// The reason code for an evaluator verdict given by a wallet the strategy doesn't name.
 pub(crate) const EVALUATOR_NOT_NAMED: &str = "evaluator_not_named";
 /// The reason code for a settled head that isn't the one the review chose.

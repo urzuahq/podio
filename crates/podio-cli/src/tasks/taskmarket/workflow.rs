@@ -15,8 +15,8 @@ use super::super::adapter::{Refusal, Reply, PAYOUT_MISMATCH};
 use super::super::review::{Floor, ReviewerTrust, REVIEWER_BELOW_FLOOR};
 use super::super::strategy::{TaskMarket, ROUNDS_PER_TASK};
 use super::{
-    base_units, cli, decimal, entries, lower, market, payout, posting, state_of, task_and_entries,
-    token, trust_of, trust_or_unread, Posting, DESCRIPTION_MAX,
+    base_units, cli, decimal, entries, lower, market, payout, posting, read, state_of,
+    task_and_entries, token, trust_of, trust_or_unread, Posting, DESCRIPTION_MAX,
 };
 
 mod ranked;
@@ -757,7 +757,10 @@ fn listed_works(view: &Value, step_id: &str) -> Vec<String> {
 }
 
 fn read_run(tm: &TaskMarket, run: &str, request: &Value, limit: Duration) -> Result<Run, Refusal> {
-    let view = cli(tm, &["workflow", "status", run], None, limit)?;
+    run_of_view(read(tm, &["workflow", "status", run], limit)?, request)
+}
+
+fn run_of_view(view: Value, request: &Value) -> Result<Run, Refusal> {
     let step = ranked::work_step(request);
     let works = if chaining(request) {
         work_chain(&view, step)?
@@ -828,7 +831,7 @@ fn held_rewards(
 ) -> Result<Vec<Value>, Refusal> {
     let mut held = Vec::new();
     for work in &r.works {
-        let task = cli(tm, &["task", "get", work], None, limit)?;
+        let task = read(tm, &["task", "get", work], limit)?;
         if TASK_ENDED.contains(&task["status"].as_str().unwrap_or_default()) {
             continue;
         }
@@ -862,7 +865,7 @@ pub(super) fn status(tm: &TaskMarket, run: &str, request: &Value, limit: Duratio
         (_, Some("cancelled")) => "cancelled",
         (None, _) => "open",
         (Some(work), _) => {
-            let task = cli(tm, &["task", "get", work], None, limit)?;
+            let task = read(tm, &["task", "get", work], limit)?;
             m["work"] = market(&task);
             work_state(&task, &r, request)?
         }
@@ -874,7 +877,7 @@ pub(super) fn status(tm: &TaskMarket, run: &str, request: &Value, limit: Duratio
 
 /// The run's payout proposal for the work task, newest last.
 fn proposal(tm: &TaskMarket, run: &str, work: &str, limit: Duration) -> Result<Value, Refusal> {
-    let list = cli(tm, &["workflow", "payout", "list", run], None, limit)?;
+    let list = read(tm, &["workflow", "payout", "list", run], limit)?;
     let all = list
         .as_array()
         .or_else(|| list["payouts"].as_array())
@@ -1316,7 +1319,7 @@ fn collect_payout(tm: &TaskMarket, r: &Run, limit: Duration) -> Reply {
     let Some(work) = &r.work else {
         return Err(Refusal::new("the workflow run has no work task"));
     };
-    let task = cli(tm, &["task", "get", work], None, limit)?;
+    let task = read(tm, &["task", "get", work], limit)?;
     Ok(json!({
         "state": state_of(&task)?, "deliverable": null, "submissions": [], "review": null,
         "payout": payout(&task, token(&tm.network)?), "reviewer_trust": null,
@@ -1485,7 +1488,7 @@ pub(super) fn confirm(tm: &TaskMarket, run: &str, request: &Value, limit: Durati
             })
         }
     }
-    let task = cli(tm, &["task", "get", &work], None, limit)?;
+    let task = read(tm, &["task", "get", &work], limit)?;
     let paid = payout(&task, token(&tm.network)?);
     Ok(json!({
         "state": state_of(&task)?,
@@ -1765,7 +1768,7 @@ pub(super) fn cancel(tm: &TaskMarket, run: &str, request: &Value, limit: Duratio
             )?;
         }
     }
-    let after = read_run(tm, run, request, limit)?;
+    let after = run_of_view(cli(tm, &["workflow", "status", run], None, limit)?, request)?;
     let fresh: Vec<&String> = after
         .works
         .iter()
