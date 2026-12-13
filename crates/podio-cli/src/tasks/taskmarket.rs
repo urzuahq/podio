@@ -616,6 +616,7 @@ fn transient(r: &Refusal) -> bool {
             "can't run",
             "bad gateway",
             "service unavailable",
+            "application failed to respond",
             "econnreset",
             "econnrefused",
             "etimedout",
