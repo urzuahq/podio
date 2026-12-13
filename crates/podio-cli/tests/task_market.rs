@@ -3378,8 +3378,15 @@ fn an_accept_whose_workflow_read_stays_502_is_refused_at_collect_then_succeeds()
         ),
         "{x}"
     );
-    assert_eq!(e.ok("central", &["task", "show", "A5"]), before, "the row is unchanged");
-    assert!(market_calls(&e, &["payout", "confirm"]).is_empty(), "nothing is paid");
+    assert_eq!(
+        e.ok("central", &["task", "show", "A5"]),
+        before,
+        "the row is unchanged"
+    );
+    assert!(
+        market_calls(&e, &["payout", "confirm"]).is_empty(),
+        "nothing is paid"
+    );
     fs::remove_file(e.market().join("reads-502").join(&name)).unwrap();
     let o = accept(&e, "A5", &[]);
     assert_eq!(o.status.code(), Some(0), "{}", line(&o));
