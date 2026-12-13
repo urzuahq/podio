@@ -302,7 +302,11 @@ pub(super) fn run_at_head(
     let checks = Checks::default();
     let settling = check_at_head(ctx, &s, pr, checkout, &given, None, &checks)?;
     if floor_unknown_only(&settling.settled) {
-        let mut report = settling.settled.report();
+        let mut report = if print.full && !print.proof {
+            settling.settled.record.clone()
+        } else {
+            settling.settled.report()
+        };
         if let Some(o) = report.as_object_mut() {
             o.remove("receipt");
             o.insert("recorded".into(), json!(false));

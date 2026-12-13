@@ -1326,7 +1326,14 @@ pub(crate) fn ranking_holds(
         }
         unknown.map_or(Ok(()), Err)
     };
-    checks.note("rank_floor_cleared", floor())?;
+    let unknown = match checks.note("rank_floor_cleared", floor()) {
+        Err(r) if r.reason == FLOOR_UNKNOWN => Some(r),
+        other => {
+            other?;
+            None
+        }
+    };
+    let unknown = || unknown.clone().map_or(Ok(()), Err);
     let winner = text(&ranking["winner"], "worker");
     if winner.is_empty() {
         checks.mark("winner_hired", false);
@@ -1338,7 +1345,7 @@ pub(crate) fn ranking_holds(
         });
     }
     if !hired {
-        return Ok(());
+        return unknown();
     }
     let hire = &ranking["hire"];
     let refused = |message: String| Refusal {
@@ -1372,7 +1379,8 @@ pub(crate) fn ranking_holds(
             Some(_) => Ok(()),
         }
     };
-    checks.note("winner_hired", held)
+    checks.note("winner_hired", held)?;
+    unknown()
 }
 
 /// The ranking check settle and collect make on a ranked row.

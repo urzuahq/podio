@@ -601,16 +601,19 @@ fn retried(backoff: &[Duration], mut read: impl FnMut() -> Reply) -> Reply {
 /// address.
 fn unreachable(r: &Refusal) -> bool {
     static STATUS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r#"(?i)(\(5\d\d\)|status(?: code)?:? 5\d\d\b|"code":\s*5\d\d\b)"#)
+        regex::Regex::new(
+            r#"(?i)(failed \((5\d\d|429)\)|status(?: code)?:? (5\d\d|429)\b|"code":\s*(5\d\d|429)\b)"#,
+        )
             .expect("a valid pattern")
     });
     let m = r.message.to_ascii_lowercase();
     r.detail["status"]
         .as_u64()
-        .is_some_and(|s| (500..600).contains(&s))
+        .is_some_and(|s| s == 429 || (500..600).contains(&s))
         || STATUS.is_match(&r.message)
         || [
             "bad gateway",
+            "too many requests",
             "service unavailable",
             "gateway timeout",
             "application failed to respond",
@@ -919,12 +922,15 @@ mod tests {
             "taskmarket agents get: no agent 0x5120000000000000000000000000000000000501",
             "taskmarket agents get: rating 4.512 out of range",
             "taskmarket agents get: reward 550 USDC is over the cap",
+            "taskmarket agents get: over the cap (550)",
             "taskmarket agents get: can't run taskmarket: not found",
             "taskmarket agents get printed no result: oops",
         ] {
             assert!(!transient(&Refusal::new(answer)), "{answer}");
         }
         for down in [
+            "taskmarket agents get: GET /api/agents/0xab failed (502): {\"status\":\"error\",\"code\":502,\"message\":\"Application failed to respond\"}",
+            "taskmarket agents get: GET /api/agents/0xab failed (429): Too Many Requests",
             "taskmarket agents get: Request failed (503)",
             "taskmarket agents get: Request failed with status code 500",
             r#"taskmarket agents get: {"code":502,"message":"x"}"#,

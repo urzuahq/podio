@@ -71,6 +71,14 @@ fn main() {
             an_unpaid_task_unread_at_confirm_sends_nothing,
         ),
         (
+            "a_wrong_auto_payout_is_recorded_while_the_floor_is_unread",
+            a_wrong_auto_payout_is_recorded_while_the_floor_is_unread,
+        ),
+        (
+            "a_ranked_build_not_hired_is_refused_though_the_floor_is_unread",
+            a_ranked_build_not_hired_is_refused_though_the_floor_is_unread,
+        ),
+        (
             "an_evaluator_rotated_after_dispatch_is_checked_against_the_recorded_one",
             an_evaluator_rotated_after_dispatch_is_checked_against_the_recorded_one,
         ),
@@ -3374,6 +3382,48 @@ fn a_paid_evaluator_task_unread_at_confirm_is_not_a_mismatch() {
     assert_eq!(
         c["payout"]["state"], "verified",
         "a later confirm verifies: {c}"
+    );
+}
+
+fn a_wrong_auto_payout_is_recorded_while_the_floor_is_unread() {
+    let e = Env::new("stats-502-mismatch");
+    domains(&e);
+    reviewer_record(&e.market(), REVIEWER, 12, Some(4.25));
+    let sub = reviewed(&e, "R-54", "standard", "APPROVE");
+    e.ok("central", &["task", "collect", "R-54"]);
+    let o = settle(&e, &review_settlement(&e, "R-54", REVIEWER, &sub));
+    assert_eq!(o.status.code(), Some(0), "{}", line(&o));
+    let handle = e.ok("central", &["task", "show", "R-54"])["handle"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut t = mock::load(&e.market(), &handle).unwrap();
+    t["awards"][0]["workerAddress"] = json!(OTHER.to_lowercase());
+    mock::save(&e.market(), &t);
+    stats_502(&e.market(), REVIEWER, "always");
+    let o = e.run("central", &["task", "confirm", "R-54"]);
+    assert_eq!(o.status.code(), Some(1), "a mismatch exits 1");
+    let row = e.ok("central", &["task", "show", "R-54"]);
+    assert_eq!(
+        (&row["payout"]["state"], &row["payout"]["reason"]),
+        (&json!("mismatch"), &json!("payout_mismatch")),
+        "a wrong payout is recorded though the floor is unknown: {row}"
+    );
+}
+
+fn a_ranked_build_not_hired_is_refused_though_the_floor_is_unread() {
+    let e = Env::new("stats-502-ranked-hire");
+    use_ranked(&e, "3");
+    merge_enabled(&e);
+    ranked_built(&e, "RV", Some(OTHER), OTHER);
+    stats_502(&e.market(), REVIEWER, "always");
+    let o = accept(&e, "RV", &[]);
+    let x = line(&o);
+    assert_eq!(o.status.code(), Some(1), "{x}");
+    let failed = x["proof"]["failed"].as_array().cloned().unwrap_or_default();
+    assert!(
+        failed.contains(&json!("winner_hired")) && failed.contains(&json!("rank_floor_cleared")),
+        "the hire is still checked: {x}"
     );
 }
 

@@ -1582,6 +1582,27 @@ pub(super) fn confirm_noting(
         let failed = local_checks(&st, &row, &run, &p, false)?
             .and_then(|()| backstop(&fresh, &p, &row, &run.strategy, run.checks))
             .err();
+        // An unread floor defers only a payout that matches: a wrong one is recorded now.
+        if let Some(r) = failed
+            .as_ref()
+            .filter(|r| r.reason == review::FLOOR_UNKNOWN)
+        {
+            let pay = run
+                .checks
+                .note("payout_matches", payout_matches(paid, &p))
+                .and_then(|()| {
+                    if review::is_ranked(&row) {
+                        run.checks
+                            .note("payout_matches", entries_paid(&row, &fresh["ranking"]))
+                    } else {
+                        Ok(())
+                    }
+                });
+            if let Err(m) = pay {
+                return run.verify(paid, &p, mode, &key, false, Some(m));
+            }
+            return Err(run.refused("confirm", r));
+        }
         // A check still waiting on the market isn't a mismatch: refuse and record nothing.
         if let Some(r) = failed
             .as_ref()
