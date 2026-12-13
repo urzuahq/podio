@@ -54,8 +54,18 @@ fn unreachable_at_collect(r: Refusal) -> Refusal {
     }
     Refusal {
         message: format!("the market couldn't be reached: {}", r.message),
-        detail: json!({"reason": super::review::MARKET_UNREACHABLE}),
+        detail: with_reason(r.detail),
     }
+}
+
+fn with_reason(detail: Value) -> Value {
+    let mut o = match detail {
+        Value::Object(o) => o,
+        Value::Null => Map::new(),
+        body => Map::from_iter([("body".to_string(), body)]),
+    };
+    o.insert("reason".into(), json!(super::review::MARKET_UNREACHABLE));
+    Value::Object(o)
 }
 
 fn run_of(request: &Value) -> Option<&str> {
@@ -595,12 +605,13 @@ fn trust_of(tm: &TaskMarket, reviewer: &str, limit: Duration) -> Reply {
 const MARKET_READ_BACKOFF: [Duration; 2] = [Duration::from_millis(250), Duration::from_millis(750)];
 
 /// The commands that only read the market; anything else is never tried again.
-const READS: [&[&str]; 5] = [
+const READS: [&[&str]; 6] = [
     &["agents", "get"],
     &["task", "get"],
     &["task", "submissions"],
     &["workflow", "status"],
     &["workflow", "payout", "list"],
+    &["task", "download"],
 ];
 
 fn is_read(args: &[&str]) -> bool {

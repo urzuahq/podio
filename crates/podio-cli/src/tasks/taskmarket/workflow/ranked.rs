@@ -15,7 +15,7 @@ use super::super::{
 };
 use super::{
     all_meet_floor, download, id_of, key_for, mismatch, panel, panel_shape, payout_pairs, proposal,
-    review_brief_of, sole_winner, Loop, Run, FULL_SHARE, RECOMMENDATION, REVIEW, WORK,
+    review_brief_of, sole_winner, Loop, Run, Unread, FULL_SHARE, RECOMMENDATION, REVIEW, WORK,
 };
 
 const ENTRIES: &str = "entries";
@@ -254,11 +254,15 @@ fn read_rank(
     sub: &Value,
     live: &[&Value],
     limit: Duration,
-) -> Result<(Vec<String>, String, Value), String> {
+) -> Result<(Vec<String>, String, Value), Unread> {
     let text = download(tm, rank_task, sub, limit)?;
+    Ok(rank_of(&text, live)?)
+}
+
+fn rank_of(text: &str, live: &[&Value]) -> Result<(Vec<String>, String, Value), String> {
     let doc: Value =
-        serde_json::from_str(&text).map_err(|e| format!("{RECOMMENDATION} isn't JSON: {e}"))?;
-    let first = match payout_pairs(&text)?.as_slice() {
+        serde_json::from_str(text).map_err(|e| format!("{RECOMMENDATION} isn't JSON: {e}"))?;
+    let first = match payout_pairs(text)?.as_slice() {
         [(s, FULL_SHARE)] => s.clone(),
         _ => return Err("its payout doesn't give one entry the full share".into()),
     };
@@ -370,7 +374,10 @@ pub(super) fn view(
     };
     let review_of = |sub: Option<&Value>, who: &str| -> Result<(Value, Option<Ranks>), Refusal> {
         let read = match (sub, rank_task.as_deref()) {
-            (Some(s), Some(t)) => read_rank(tm, t, s, &live, limit),
+            (Some(s), Some(t)) => match read_rank(tm, t, s, &live, limit) {
+                Err(u) => Err(u.said()?),
+                Ok(v) => Ok(v),
+            },
             _ => Err("it delivered no ranking".to_string()),
         };
         let mut rec = json!({
