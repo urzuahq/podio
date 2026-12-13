@@ -25,7 +25,9 @@ pub(crate) fn call(tm: &TaskMarket, verb: Verb, request: &Value, limit: Duration
         (Verb::Dispatch, _) if tm.project.is_some() => workflow::dispatch(tm, request, limit),
         (Verb::Dispatch, _) => dispatch(tm, request, limit),
         (Verb::Status, Some(run)) => workflow::status(tm, run, request, limit),
-        (Verb::Collect, Some(run)) => workflow::collect(tm, run, request, limit),
+        (Verb::Collect, Some(run)) => {
+            workflow::collect(tm, run, request, limit).map_err(unreachable_at_collect)
+        }
         (Verb::Confirm, Some(run)) => workflow::confirm(tm, run, request, limit),
         (Verb::Cancel, Some(run)) => workflow::cancel(tm, run, request, limit),
         (Verb::Revise, Some(_)) => Err(Refusal::new(
@@ -33,7 +35,9 @@ pub(crate) fn call(tm: &TaskMarket, verb: Verb, request: &Value, limit: Duration
         )),
         (Verb::AcceptReview, Some(run)) => workflow::accept_review(tm, run, request, limit),
         (Verb::Status, None) => status(tm, handle(request)?, limit),
-        (Verb::Collect, None) => collect(tm, handle(request)?, limit),
+        (Verb::Collect, None) => {
+            collect(tm, handle(request)?, limit).map_err(unreachable_at_collect)
+        }
         (Verb::Confirm, None) => confirm(tm, request, limit),
         (Verb::Cancel, None) => cancel(tm, request, limit),
         (Verb::Revise, None) => revise(tm, request, limit),
@@ -41,6 +45,27 @@ pub(crate) fn call(tm: &TaskMarket, verb: Verb, request: &Value, limit: Duration
             "only a project workflow's review step is accepted by podio; a plain task has none",
         )),
     }
+}
+
+/// A collect that couldn't reach the market after its retries, as a retryable refusal.
+fn unreachable_at_collect(r: Refusal) -> Refusal {
+    if !transient(&r) {
+        return r;
+    }
+    Refusal {
+        message: format!("the market couldn't be reached: {}", r.message),
+        detail: with_reason(r.detail),
+    }
+}
+
+fn with_reason(detail: Value) -> Value {
+    let mut o = match detail {
+        Value::Object(o) => o,
+        Value::Null => Map::new(),
+        body => Map::from_iter([("body".to_string(), body)]),
+    };
+    o.insert("reason".into(), json!(super::review::MARKET_UNREACHABLE));
+    Value::Object(o)
 }
 
 fn run_of(request: &Value) -> Option<&str> {
@@ -444,7 +469,7 @@ fn market(task: &Value) -> Value {
 }
 
 fn status(tm: &TaskMarket, handle: &str, limit: Duration) -> Reply {
-    let task = cli(tm, &["task", "get", handle], None, limit)?;
+    let task = read(tm, &["task", "get", handle], limit)?;
     let state = state_of(&task)?;
     Ok(json!({"state": state, "next": next(state), "market": market(&task)}))
 }
@@ -556,9 +581,7 @@ fn finality(task: &Value) -> Value {
 /// `trackRecord`, rating out of 5 and null while too few requesters rated it. Null when the
 /// market reports no `trackRecord`, so the floor isn't shown to be met.
 fn trust_of(tm: &TaskMarket, reviewer: &str, limit: Duration) -> Reply {
-    let stats = retried(&STATS_BACKOFF, || {
-        cli(tm, &["agents", "get", reviewer], None, limit)
-    })?;
+    let stats = read(tm, &["agents", "get", reviewer], limit)?;
     let record = &stats["trackRecord"];
     let Some(completed_jobs) = record["completedJobs"].as_u64() else {
         return Ok(Value::Null);
@@ -578,8 +601,30 @@ fn trust_of(tm: &TaskMarket, reviewer: &str, limit: Duration) -> Reply {
     }))
 }
 
-/// The waits between the three tries of a stats read.
-const STATS_BACKOFF: [Duration; 2] = [Duration::from_millis(250), Duration::from_millis(750)];
+/// The waits between the three tries of a market read.
+const MARKET_READ_BACKOFF: [Duration; 2] = [Duration::from_millis(250), Duration::from_millis(750)];
+
+/// The commands that only read the market; anything else is never tried again.
+const READS: [&[&str]; 6] = [
+    &["agents", "get"],
+    &["task", "get"],
+    &["task", "submissions"],
+    &["workflow", "status"],
+    &["workflow", "payout", "list"],
+    &["task", "download"],
+];
+
+fn is_read(args: &[&str]) -> bool {
+    READS.iter().any(|r| args.starts_with(r))
+}
+
+/// One market read, tried again while the market can't be reached; a write runs once.
+fn read(tm: &TaskMarket, args: &[&str], limit: Duration) -> Reply {
+    if !is_read(args) {
+        return cli(tm, args, None, limit);
+    }
+    retried(&MARKET_READ_BACKOFF, || cli(tm, args, None, limit))
+}
 
 /// `read`, tried again after each wait in `backoff` while the market can't be reached; a timeout
 /// isn't tried again, so a stats read never waits more than one limit.
@@ -647,8 +692,8 @@ fn task_and_entries(
     id: &str,
     limit: Duration,
 ) -> Result<(Value, Vec<Value>), Refusal> {
-    let task = cli(tm, &["task", "get", id], None, limit)?;
-    let page = cli(tm, &["task", "submissions", id], None, limit)?;
+    let task = read(tm, &["task", "get", id], limit)?;
+    let page = read(tm, &["task", "submissions", id], limit)?;
     let subs = match page {
         Value::Array(a) => a,
         Value::Object(ref o) => o
@@ -763,7 +808,7 @@ fn confirm(tm: &TaskMarket, request: &Value, limit: Duration) -> Reply {
     let key = request["idempotency_key"].as_str();
     // An evaluator's verdict pays the task once its appeal window closes (finalize-verdict is
     // permissionless), so podio never also accepts one.
-    let before = cli(tm, &["task", "get", handle], None, limit)?;
+    let before = read(tm, &["task", "get", handle], limit)?;
     if let Some(e) = evaluator(&before) {
         return Err(Refusal::new(format!(
             "task {handle} has evaluator {e}, whose verdict pays it; podio doesn't accept it"
@@ -783,7 +828,7 @@ fn confirm(tm: &TaskMarket, request: &Value, limit: Duration) -> Reply {
         key,
         limit,
     )?;
-    let task = cli(tm, &["task", "get", handle], None, limit)?;
+    let task = read(tm, &["task", "get", handle], limit)?;
     let payout = payout(&task, token(&tm.network)?);
     Ok(json!({
         "state": state_of(&task)?,
@@ -941,6 +986,40 @@ mod tests {
         let mut with_status = Refusal::new("taskmarket agents get: failed");
         with_status.detail = json!({"status": 504});
         assert!(transient(&with_status));
+    }
+
+    #[test]
+    fn only_reads_are_retried() {
+        for read in [
+            vec!["agents", "get", "0xab"],
+            vec!["task", "get", "0xab"],
+            vec!["task", "submissions", "0xab"],
+            vec!["workflow", "status", "r"],
+            vec!["workflow", "payout", "list", "r"],
+        ] {
+            assert!(is_read(&read), "{read:?}");
+        }
+        for write in [
+            vec!["task", "submit", "0xab"],
+            vec!["task", "settle", "0xab"],
+            vec!["task", "accept", "0xab"],
+            vec!["task", "claim", "0xab"],
+            vec!["task", "request-revision", "0xab"],
+            vec!["workflow", "payout", "confirm", "p"],
+            vec!["workflow", "cancel", "r"],
+        ] {
+            assert!(!is_read(&write), "{write:?}");
+        }
+    }
+
+    #[test]
+    fn a_collect_that_cannot_reach_the_market_is_retryable() {
+        let down = unreachable_at_collect(Refusal::new("task get failed (502): x"));
+        assert_eq!(down.reason(), Some("market_unreachable"));
+        assert!(down.message.starts_with("the market couldn't be reached"));
+        let other = unreachable_at_collect(Refusal::new("no such task"));
+        assert_eq!(other.reason(), None);
+        assert_eq!(other.message, "no such task");
     }
 
     #[test]

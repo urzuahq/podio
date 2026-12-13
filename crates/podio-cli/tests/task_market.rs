@@ -55,6 +55,38 @@ fn main() {
             a_stats_502_that_clears_is_retried_and_the_floor_is_met,
         ),
         (
+            "a_collect_read_502_that_clears_is_retried",
+            a_collect_read_502_that_clears_is_retried,
+        ),
+        (
+            "a_persistent_collect_read_502_is_market_unreachable_and_records_nothing",
+            a_persistent_collect_read_502_is_market_unreachable_and_records_nothing,
+        ),
+        (
+            "an_accept_whose_workflow_read_stays_502_is_refused_at_collect_then_succeeds",
+            an_accept_whose_workflow_read_stays_502_is_refused_at_collect_then_succeeds,
+        ),
+        (
+            "a_download_502_on_a_ranked_run_is_market_unreachable_not_no_vote",
+            a_download_502_on_a_ranked_run_is_market_unreachable_not_no_vote,
+        ),
+        (
+            "a_download_502_on_a_panel_is_market_unreachable_not_no_vote",
+            a_download_502_on_a_panel_is_market_unreachable_not_no_vote,
+        ),
+        (
+            "a_502_on_the_payout_listing_is_market_unreachable",
+            a_502_on_the_payout_listing_is_market_unreachable,
+        ),
+        (
+            "a_write_that_gets_a_502_runs_exactly_once",
+            a_write_that_gets_a_502_runs_exactly_once,
+        ),
+        (
+            "a_timed_out_read_is_market_unreachable_and_not_retried",
+            a_timed_out_read_is_market_unreachable_and_not_retried,
+        ),
+        (
             "a_panel_member_below_the_floor_outranks_one_unread",
             a_panel_member_below_the_floor_outranks_one_unread,
         ),
@@ -626,6 +658,11 @@ mod mock {
         if !NETWORKS.contains(&network) {
             return fail(&format!("Unknown network: {network}"));
         }
+        if let Some(verb) = args.iter().position(|a| a == "task" || a == "workflow") {
+            if let Some(message) = read_502(dir, &args[verb..].join("_")) {
+                return fail(message);
+            }
+        }
         let rest: Vec<&str> = args
             .iter()
             .skip_while(|a| *a != "task")
@@ -805,6 +842,32 @@ mod mock {
             }
             if !BARE_FLAGS.contains(&a.as_str()) {
                 rest.next();
+            }
+        }
+        None
+    }
+
+    /// The failure the read whose arguments joined with `_` are `name` answers this time, if
+    /// any: `reads-502/<prefix>` holds how many more reads fail with a 502, `always`, or
+    /// `timeout` for a read that times out; the file applies to every read it prefixes.
+    fn read_502(dir: &Path, name: &str) -> Option<&'static str> {
+        let entries = fs::read_dir(dir.join("reads-502")).ok()?;
+        for entry in entries.flatten() {
+            if !name.starts_with(entry.file_name().to_str()?) {
+                continue;
+            }
+            let path = entry.path();
+            let left = fs::read_to_string(&path).ok()?;
+            let bad = "Request failed with status 502: Bad Gateway";
+            match left.trim() {
+                "always" => return Some(bad),
+                "timeout" => return Some("Request timed out"),
+                n => {
+                    if let Ok(n @ 1..) = n.parse::<u64>() {
+                        fs::write(&path, (n - 1).to_string()).unwrap();
+                        return Some(bad);
+                    }
+                }
             }
         }
         None
@@ -1815,6 +1878,13 @@ fn reviewer_record(market: &Path, who: &str, completed: u64, rating: Option<f64>
                                 "rules": {"minJobValueUsd": 1, "maxJobsPerRequester": 5,
                                           "minRatingRequesters": 3, "allTime": true}}}),
     );
+}
+
+/// The market read `name` (its arguments after the CLI's flags, joined with `_`, such as
+/// `task_get_<id>`) answers 502 for its next `times` calls, or every call with `always`.
+fn read_502(market: &Path, name: &str, times: &str) {
+    fs::create_dir_all(market.join("reads-502")).unwrap();
+    fs::write(market.join("reads-502").join(name), times).unwrap();
 }
 
 /// The stats endpoint answers 502 for `who`'s next `times` reads, or every read with `always`.
@@ -3253,6 +3323,213 @@ fn a_stats_502_that_clears_is_retried_and_the_floor_is_met() {
     assert_eq!(c["reviewer_trust"]["completed_jobs"], 12, "{c}");
     let report = line(&settle(&e, &review_settlement(&e, "R-50", REVIEWER, &sub)));
     assert_eq!(report["status"], "verified", "{report}");
+}
+
+fn a_collect_read_502_that_clears_is_retried() {
+    for read in ["task_get", "task_submissions"] {
+        let e = Env::new("collect-502-once");
+        domains(&e);
+        reviewer_record(&e.market(), REVIEWER, 12, Some(4.25));
+        let sub = reviewed(&e, "R-60", "standard", "APPROVE");
+        let handle = e.ok("central", &["task", "show", "R-60"])["handle"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        read_502(&e.market(), &format!("{read}_{handle}"), "1");
+        let c = e.ok("central", &["task", "collect", "R-60"]);
+        assert_eq!(c["state"], "collected", "{read}: {c}");
+        let report = line(&settle(&e, &review_settlement(&e, "R-60", REVIEWER, &sub)));
+        assert_eq!(report["status"], "verified", "{read}: {report}");
+    }
+}
+
+fn a_persistent_collect_read_502_is_market_unreachable_and_records_nothing() {
+    for read in ["task_get", "task_submissions"] {
+        let e = Env::new("collect-502-always");
+        domains(&e);
+        reviewer_record(&e.market(), REVIEWER, 12, Some(4.25));
+        let sub = reviewed(&e, "R-61", "standard", "APPROVE");
+        let before = e.ok("central", &["task", "show", "R-61"]);
+        let handle = before["handle"].as_str().unwrap().to_string();
+        let name = format!("{read}_{handle}");
+        read_502(&e.market(), &name, "always");
+        let x = e.refusal(&["task", "collect", "R-61"]);
+        assert_eq!(x["reason"], "market_unreachable", "{read}: {x}");
+        assert!(
+            x["error"].as_str().unwrap().contains("couldn't be reached")
+                && x["error"].as_str().unwrap().contains("502"),
+            "{read}: {x}"
+        );
+        assert_eq!(e.ok("central", &["task", "show", "R-61"]), before, "{read}");
+        fs::remove_file(e.market().join("reads-502").join(&name)).unwrap();
+        let c = e.ok("central", &["task", "collect", "R-61"]);
+        assert_eq!(c["state"], "collected", "{read}: {c}");
+        let report = line(&settle(&e, &review_settlement(&e, "R-61", REVIEWER, &sub)));
+        assert_eq!(report["status"], "verified", "{read}: {report}");
+    }
+}
+
+fn loop_ready(e: &Env, id: &str) -> String {
+    use_loop(e, "2");
+    merge_enabled(e);
+    reviewer_record(&e.market(), REVIEWER, 12, Some(4.25));
+    let d = line(&dispatch_wf(e, id, &json!({})));
+    let run = d["handle"].as_str().unwrap().to_string();
+    let work = run_of(e, &run)["work"].as_str().unwrap().to_string();
+    worker_submits(&e.market(), &work, "example/app", 7, WORKER);
+    let findings = json!([{"id": "f1", "level": "must", "text": "extract() follows symlinks"}]);
+    loop_round(e, &run, 1, &revise(&findings), false);
+    let sub = worker_submits(&e.market(), &work, "example/app", 7, WORKER);
+    loop_round(
+        e,
+        &run,
+        2,
+        &json!({"payout": [{"submissionId": sub, "share": 10000}], "ranking": [],
+                "verdict": "accept", "resolved": ["f1"], "rationale": "Refused now."}),
+        true,
+    );
+    run
+}
+
+/// Collect refuses with `market_unreachable` while `read` answers 502, records nothing, and
+/// reads normally once it clears.
+fn collects_only_after(e: &Env, id: &str, read: &str) {
+    let before = e.ok("central", &["task", "show", id]);
+    read_502(&e.market(), read, "always");
+    let x = e.refusal(&["task", "collect", id]);
+    assert_eq!(x["reason"], "market_unreachable", "{read}: {x}");
+    assert_eq!(e.ok("central", &["task", "show", id]), before, "{read}");
+    fs::remove_file(e.market().join("reads-502").join(read)).unwrap();
+    e.ok("central", &["task", "collect", id]);
+}
+
+fn a_download_502_on_a_ranked_run_is_market_unreachable_not_no_vote() {
+    let e = Env::new("ranked-download-502");
+    use_ranked_panel(&e, "2");
+    let d = line(&dispatch_wf(&e, "RD", &json!({"class": "guarded"})));
+    let run = d["handle"].as_str().unwrap().to_string();
+    let s = enter(&e, &run);
+    rank(
+        &e,
+        &run,
+        &[
+            (PANEL[0], vec![s[0].clone(), s[1].clone(), s[2].clone()]),
+            (PANEL[1], vec![s[0].clone(), s[2].clone(), s[1].clone()]),
+            (PANEL[2], vec![s[1].clone(), s[0].clone(), s[2].clone()]),
+        ],
+        2,
+        None,
+    )
+    .unwrap();
+    collects_only_after(&e, "RD", "task_download");
+}
+
+fn a_download_502_on_a_panel_is_market_unreachable_not_no_vote() {
+    let e = Env::new("panel-download-502");
+    use_panel(&e, "2");
+    let (run, sub) = panel_run(&e, "PD");
+    panel_delivers(
+        &e,
+        &run,
+        &[
+            (PANEL[0], whole(&sub)),
+            (PANEL[1], whole(&sub)),
+            (PANEL[2], json!([])),
+        ],
+    );
+    collects_only_after(&e, "PD", "task_download");
+}
+
+fn a_502_on_the_payout_listing_is_market_unreachable() {
+    let e = Env::new("payout-list-502");
+    let run = loop_ready(&e, "PL");
+    collects_only_after(&e, "PL", &format!("workflow_payout_list_{run}"));
+}
+
+fn a_write_that_gets_a_502_runs_exactly_once() {
+    let e = Env::new("write-502");
+    loop_ready(&e, "W5");
+    read_502(&e.market(), "workflow_payout_confirm", "always");
+    let o = accept(&e, "W5", &[]);
+    let x = line(&o);
+    assert_eq!(o.status.code(), Some(1), "{x}");
+    assert_ne!(x["reason"], "market_unreachable", "{x}");
+    assert_eq!(
+        market_calls(&e, &["payout", "confirm"]).len(),
+        1,
+        "the confirm write was not retried: {x}"
+    );
+}
+
+fn a_timed_out_read_is_market_unreachable_and_not_retried() {
+    let e = Env::new("read-timeout");
+    domains(&e);
+    reviewer_record(&e.market(), REVIEWER, 12, Some(4.25));
+    reviewed(&e, "TO", "standard", "APPROVE");
+    let handle = e.ok("central", &["task", "show", "TO"])["handle"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let seen = market_calls(&e, &["task", "get", &handle]).len();
+    read_502(&e.market(), &format!("task_get_{handle}"), "timeout");
+    let x = e.refusal(&["task", "collect", "TO"]);
+    assert_eq!(x["reason"], "market_unreachable", "{x}");
+    assert_eq!(
+        market_calls(&e, &["task", "get", &handle]).len(),
+        seen + 1,
+        "a timeout is read once"
+    );
+}
+
+fn an_accept_whose_workflow_read_stays_502_is_refused_at_collect_then_succeeds() {
+    let e = Env::new("accept-502");
+    use_loop(&e, "2");
+    merge_enabled(&e);
+    reviewer_record(&e.market(), REVIEWER, 12, Some(4.25));
+    let d = line(&dispatch_wf(&e, "A5", &json!({})));
+    let run = d["handle"].as_str().unwrap().to_string();
+    let work = run_of(&e, &run)["work"].as_str().unwrap().to_string();
+    worker_submits(&e.market(), &work, "example/app", 7, WORKER);
+    let findings = json!([{"id": "f1", "level": "must", "text": "extract() follows symlinks"}]);
+    loop_round(&e, &run, 1, &revise(&findings), false);
+    let sub = worker_submits(&e.market(), &work, "example/app", 7, WORKER);
+    loop_round(
+        &e,
+        &run,
+        2,
+        &json!({"payout": [{"submissionId": sub, "share": 10000}], "ranking": [],
+                "verdict": "accept", "resolved": ["f1"], "rationale": "Refused now."}),
+        true,
+    );
+    let before = e.ok("central", &["task", "show", "A5"]);
+    let name = format!("workflow_status_{run}");
+    read_502(&e.market(), &name, "always");
+    let o = accept(&e, "A5", &[]);
+    let x = line(&o);
+    assert_eq!(o.status.code(), Some(1), "{x}");
+    assert_eq!(
+        (&x["stage"], &x["reason"], &x["paid"], &x["sent"]),
+        (
+            &json!("refused_at:collect"),
+            &json!("market_unreachable"),
+            &json!(false),
+            &json!(false)
+        ),
+        "{x}"
+    );
+    assert_eq!(
+        e.ok("central", &["task", "show", "A5"]),
+        before,
+        "the row is unchanged"
+    );
+    assert!(
+        market_calls(&e, &["payout", "confirm"]).is_empty(),
+        "nothing is paid"
+    );
+    fs::remove_file(e.market().join("reads-502").join(&name)).unwrap();
+    let o = accept(&e, "A5", &[]);
+    assert_eq!(o.status.code(), Some(0), "{}", line(&o));
+    assert_eq!(line(&o)["stage"], "paid", "the later accept pays");
 }
 
 fn a_persistent_stats_502_is_floor_unknown_not_below_floor() {
