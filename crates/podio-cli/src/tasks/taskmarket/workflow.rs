@@ -828,7 +828,7 @@ fn loop_state(view: &Value) -> Option<Value> {
     let state = match (run_status, outline_status) {
         ("failed", "failed") => "loop_failed",
         ("failed", _) => "run_failed",
-        (s, "failed") if RUN_LIVE.contains(&s) => "round_failed",
+        (_, "failed") => "round_failed",
         (_, s) => s,
     };
     let reason = view["run"]["reason"]
@@ -844,9 +844,12 @@ fn loop_state(view: &Value) -> Option<Value> {
         })
         .filter(|_| matches!(state, "loop_failed" | "run_failed" | "round_failed"));
     let note = match state {
-        "round_failed" => {
+        "round_failed" if RUN_LIVE.contains(&run_status) => {
             json!("the outline counts an ended round as failed; the run is still running")
         }
+        "round_failed" => json!(format!(
+            "the outline counts an ended round as failed; the run itself ended {run_status}"
+        )),
         "loop_failed" | "run_failed" => {
             json!("the run ended failed; the owner decides between cancel and acting on the market")
         }

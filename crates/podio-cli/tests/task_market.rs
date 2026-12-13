@@ -7235,6 +7235,19 @@ fn a_ranked_chain_revises_on_its_chained_task_while_the_outline_reads_failed() {
             .is_some_and(|n| n.contains("still running")),
         "{p}"
     );
+
+    let mut r = run_of(&e, &run);
+    r["status"] = json!("completed");
+    mock::workflow::write(&e.market(), "runs", &run, &r);
+    let st = e.ok("central", &["task", "status", "RC"]);
+    assert_eq!(
+        (&st["loop"]["state"], &st["loop"]["note"]),
+        (
+            &json!("round_failed"),
+            &json!("the outline counts an ended round as failed; the run itself ended completed")
+        ),
+        "a completed run whose outline still reads failed: {st}"
+    );
 }
 
 fn a_failed_loop_run_is_collected_as_loop_failed() {
