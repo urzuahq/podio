@@ -253,6 +253,10 @@ pub(crate) fn view(
         proof["payout"]["match"] = json!("approved build's worker and submission, full reward");
         proof["payout"]["entries"] = entries_payout(row);
     }
+    let lp = &row["market"]["loop"];
+    if lp.is_object() {
+        proof["review"]["loop"] = json!({"state": lp["state"], "note": lp["note"]});
+    }
     if !failed.is_empty() {
         proof["failed"] = json!(failed);
     }

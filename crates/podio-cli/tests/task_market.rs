@@ -364,6 +364,14 @@ fn main() {
             a_chained_loop_reserves_every_work_task,
         ),
         (
+            "a_ranked_chain_revises_on_its_chained_task_while_the_outline_reads_failed",
+            a_ranked_chain_revises_on_its_chained_task_while_the_outline_reads_failed,
+        ),
+        (
+            "a_failed_loop_run_is_collected_as_loop_failed",
+            a_failed_loop_run_is_collected_as_loop_failed,
+        ),
+        (
             "a_chain_between_work_tasks_is_not_cancelled",
             a_chain_between_work_tasks_is_not_cancelled,
         ),
@@ -1500,8 +1508,13 @@ mod mock {
                             .iter()
                             .enumerate()
                             .map(|(i, t)| {
+                                let ended = r["failed_works"].as_array().is_some_and(|f| f.contains(t));
                                 json!({"key": format!("{step_id}[round={}]", i * 3 + 1), "stepId": step_id,
-                                       "kind": "task", "status": "open", "taskId": t,
+                                       "kind": "task", "status": if ended { "failed" } else { "open" },
+                                       "verdict": if ended { json!("rejected") } else { Value::Null },
+                                       "decidedAt": if ended { json!("2026-12-11T04:00:00.000Z") } else { Value::Null },
+                                       "reason": if ended { json!(format!("task {} ended rejected", t.as_str().unwrap_or_default())) } else { Value::Null },
+                                       "taskId": t,
                                        "parentTaskId": if i == 0 { Value::Null } else { works[i - 1].clone() }})
                             }));
                         if let Some(rounds) = r["rounds"].as_array() {
@@ -1528,7 +1541,8 @@ mod mock {
                             steps.reverse();
                         }
                         ok(
-                            json!({"run": {"runId": id, "status": r["status"], "projectId": 7}, "outline": [],
+                            json!({"run": {"runId": id, "status": r["status"], "projectId": 7, "reason": r["reason"]},
+                                  "outline": r.get("outline").cloned().unwrap_or_else(|| json!([])),
                                   "steps": steps, "nextAction": {"kind": "review_task", "message": "mock run"}}),
                             None,
                         )
@@ -7112,6 +7126,174 @@ fn a_chained_loop_exhausted_refunds_every_task() {
             "{t} refunded"
         );
     }
+}
+
+/// The outline as seen live after a chained loop's first task ran out of revisions.
+fn outline_failed_after_exhaustion(e: &Env, run: &str, exhausted: &str) {
+    let mut r = run_of(e, run);
+    r["failed_works"] = json!([exhausted]);
+    r["outline"] = json!([
+        {"stepId": "sequence-1", "pattern": "sequence", "depth": 0, "status": "failed"},
+        {"stepId": "loop", "pattern": "reviewLoop", "depth": 1, "status": "failed"},
+    ]);
+    mock::workflow::write(&e.market(), "runs", run, &r);
+}
+
+fn a_ranked_chain_revises_on_its_chained_task_while_the_outline_reads_failed() {
+    let e = Env::new("ranked-chain-exhaust");
+    use_ranked(&e, "3");
+    e.ok(
+        "central",
+        &["config", "set", "strategies.wf.review_loop.max_rounds", "7"],
+    );
+    let d = line(&dispatch_wf(&e, "RC", &json!({})));
+    assert_eq!(d["ok"], true, "{d}");
+    let lp = &last_document(&e)["steps"]["steps"][2];
+    assert_eq!(
+        (&lp["onReject"], &lp["onExhausted"], &lp["newTaskWorker"]),
+        (&json!("failStep"), &json!("newTask"), &json!("same")),
+        "a reject stops the run; running out of revisions chains: {lp}"
+    );
+    let run = d["handle"].as_str().unwrap().to_string();
+    let s = enter(&e, &run);
+    let first = rank(
+        &e,
+        &run,
+        &[(REVIEWER, vec![s[0].clone(), s[2].clone(), s[1].clone()])],
+        1,
+        None,
+    )
+    .unwrap();
+    hire_accept(&e, &first, WORKER).unwrap();
+    let f = json!([{"id": "f8", "level": "must", "text": "a body without note clears it"}]);
+    for n in 1..=3 {
+        worker_submits(&e.market(), &first, "example/app", 7, WORKER);
+        loop_round(&e, &run, n, &revise(&f), false);
+    }
+    let second = chain(&e, &run, true);
+    outline_failed_after_exhaustion(&e, &run, &first);
+    chained_delivery(&e, &second, 1, None);
+    loop_round(&e, &run, 4, &revise(&f), false);
+
+    let c = e.ok("central", &["task", "collect", "RC"]);
+    let l = &c["loop"];
+    assert_eq!(
+        (&l["state"], &l["outline_status"]),
+        (&json!("round_failed"), &json!("failed")),
+        "a live run whose outline reads failed: {c}"
+    );
+    assert!(
+        l["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains(&first) && r.contains("ended rejected")),
+        "the reason is the failed step's, naming the exhausted task: {c}"
+    );
+    assert_ne!(c["market_state"], "loop_failed", "{c}");
+    assert!(
+        !matches!(c["state"].as_str(), Some("failed" | "cancelled")),
+        "the row keeps running: {c}"
+    );
+    let row = e.ok("central", &["task", "show", "RC"]);
+    assert_eq!(
+        (
+            &row["market"]["work_task"],
+            &row["revision_feedback"]["revisionNumber"]
+        ),
+        (&json!(second), &json!(4)),
+        "round 4's findings are on the chained task: {row}"
+    );
+
+    let sub = chained_delivery(&e, &second, 2, None);
+    loop_round(
+        &e,
+        &run,
+        5,
+        &json!({"payout": [{"submissionId": sub, "share": 10000}], "ranking": [],
+                "verdict": "accept", "resolved": ["f8"]}),
+        true,
+    );
+    let c = e.ok("central", &["task", "collect", "RC"]);
+    assert_eq!(
+        (&c["review"]["verdict"], &c["review"]["submission"]),
+        (&json!("approve"), &json!(sub)),
+        "round 5 on the chained task settles the loop: {c}"
+    );
+    assert_eq!(c["review_rounds"].as_array().unwrap().len(), 5, "{c}");
+    let st = e.ok("central", &["task", "status", "RC"]);
+    assert!(
+        !matches!(st["state"].as_str(), Some("failed" | "cancelled")),
+        "status isn't terminal either: {st}"
+    );
+    let p = e.ok("central", &["task", "collect", "RC", "--proof"]);
+    assert_eq!(
+        p["proof"]["review"]["loop"]["state"], "round_failed",
+        "the proof explains the outline: {p}"
+    );
+    assert!(
+        p["proof"]["review"]["loop"]["note"]
+            .as_str()
+            .is_some_and(|n| n.contains("still running")),
+        "{p}"
+    );
+
+    let mut r = run_of(&e, &run);
+    r["status"] = json!("completed");
+    mock::workflow::write(&e.market(), "runs", &run, &r);
+    let st = e.ok("central", &["task", "status", "RC"]);
+    assert_eq!(
+        (&st["loop"]["state"], &st["loop"]["note"]),
+        (
+            &json!("round_failed"),
+            &json!("the outline counts an ended round as failed; the run itself ended completed")
+        ),
+        "a completed run whose outline still reads failed: {st}"
+    );
+    assert!(st["untrusted"].is_string(), "{st}");
+}
+
+fn a_failed_loop_run_is_collected_as_loop_failed() {
+    let e = Env::new("chain-loop-failed");
+    use_chain(&e, "6");
+    reviewer_record(&e.market(), REVIEWER, 12, Some(4.25));
+    let d = line(&dispatch_wf(&e, "LF", &json!({})));
+    let run = d["handle"].as_str().unwrap().to_string();
+    let work = run_of(&e, &run)["work"].as_str().unwrap().to_string();
+    worker_submits(&e.market(), &work, "example/app", 7, WORKER);
+    let mut r = run_of(&e, &run);
+    r["status"] = json!("failed");
+    r["reason"] = json!("mock run reason");
+    r["outline"] =
+        json!([{"stepId": "loop", "pattern": "reviewLoop", "depth": 0, "status": "failed"}]);
+    mock::workflow::write(&e.market(), "runs", &run, &r);
+
+    let c = e.ok("central", &["task", "collect", "LF"]);
+    assert_eq!(c["market_state"], "loop_failed", "{c}");
+    assert_eq!(
+        (&c["loop"]["state"], &c["loop"]["reason"]),
+        (&json!("loop_failed"), &json!("mock run reason")),
+        "the run's own reason is carried over: {c}"
+    );
+    assert_eq!(c["loop"]["trust"], "untrusted_data", "{c}");
+    assert!(c["review"].is_null(), "{c}");
+    let row = e.ok("central", &["task", "show", "LF"]);
+    assert_eq!(
+        (&row["market"]["state"], &row["market"]["loop"]["state"]),
+        (&json!("submitted"), &json!("loop_failed")),
+        "the row keeps the work task's own state: {row}"
+    );
+    let st = e.ok("central", &["task", "status", "LF"]);
+    assert_eq!(st["market_state"], "loop_failed", "{st}");
+
+    let mut t = mock::load(&e.market(), &work).unwrap();
+    t["status"] = json!("expired");
+    mock::save(&e.market(), &t);
+    let c = e.ok("central", &["task", "collect", "LF"]);
+    assert_eq!(c["market_state"], "loop_failed", "{c}");
+    let rec = e.ok("central", &["task", "records"]);
+    assert!(
+        rec.to_string().contains("\"expired\":1"),
+        "an expired work task under a failed loop still counts as expired: {rec}"
+    );
 }
 
 fn a_chained_loop_reserves_every_work_task() {
