@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use super::super::super::adapter::{Refusal, Reply};
 use super::super::super::strategy::TaskMarket;
 use super::super::{
-    cli, is_address, lower, payout, pull_request, task_and_entries, token, trust_of, Posting,
+    cli, is_address, lower, payout, pull_request, task_and_entries, token, trust_or_unread, Posting,
 };
 use super::{
     all_meet_floor, download, id_of, key_for, mismatch, panel, panel_shape, payout_pairs, proposal,
@@ -374,7 +374,7 @@ pub(super) fn view(
         };
         let mut rec = json!({
             "reviewer": who, "review_submission": sub.map(|s| s["id"].clone()),
-            "entered": entered(who), "trust": trust_of(tm, who, limit)?,
+            "entered": entered(who), "trust": trust_or_unread(tm, who, limit)?,
         });
         let counted = match read {
             Ok((ranking, first, doc)) => {

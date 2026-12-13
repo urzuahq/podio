@@ -51,6 +51,26 @@ fn main() {
             dispatch_status_collect_end_to_end,
         ),
         (
+            "a_stats_502_that_clears_is_retried_and_the_floor_is_met",
+            a_stats_502_that_clears_is_retried_and_the_floor_is_met,
+        ),
+        (
+            "an_evaluators_certificate_names_its_evaluator",
+            an_evaluators_certificate_names_its_evaluator,
+        ),
+        (
+            "a_verdict_from_another_evaluator_fails_evaluator_named",
+            a_verdict_from_another_evaluator_fails_evaluator_named,
+        ),
+        (
+            "a_persistent_stats_502_is_floor_unknown_not_below_floor",
+            a_persistent_stats_502_is_floor_unknown_not_below_floor,
+        ),
+        (
+            "a_persistent_stats_502_on_a_panel_is_floor_unknown",
+            a_persistent_stats_502_on_a_panel_is_floor_unknown,
+        ),
+        (
             "a_failed_dispatch_records_nothing_and_retries_under_the_same_key",
             a_failed_dispatch_records_nothing_and_retries_under_the_same_key,
         ),
@@ -586,6 +606,9 @@ mod mock {
             .collect::<Vec<_>>()
             .as_slice()
         {
+            if bad_gateway(dir, who) {
+                return fail("Request failed with status 502: Bad Gateway");
+            }
             return ok(agent(dir, who), None);
         }
         let wf: Vec<&str> = args
@@ -753,6 +776,27 @@ mod mock {
             }
         }
         None
+    }
+
+    /// Whether the stats endpoint answers 502 for `who` this time: `agents/<who>.502` holds how
+    /// many more reads fail, or `always`.
+    fn bad_gateway(dir: &Path, who: &str) -> bool {
+        let path = dir
+            .join("agents")
+            .join(format!("{}.502", who.to_lowercase()));
+        let Ok(left) = fs::read_to_string(&path) else {
+            return false;
+        };
+        match left.trim() {
+            "always" => true,
+            n => match n.parse::<u64>() {
+                Ok(n) if n > 0 => {
+                    fs::write(&path, (n - 1).to_string()).unwrap();
+                    true
+                }
+                _ => false,
+            },
+        }
     }
 
     /// `agents get`: the worker's stats on this chain, all zero for a wallet with no record.
@@ -1739,6 +1783,18 @@ fn reviewer_record(market: &Path, who: &str, completed: u64, rating: Option<f64>
                                 "rules": {"minJobValueUsd": 1, "maxJobsPerRequester": 5,
                                           "minRatingRequesters": 3, "allTime": true}}}),
     );
+}
+
+/// The stats endpoint answers 502 for `who`'s next `times` reads, or every read with `always`.
+fn stats_502(market: &Path, who: &str, times: &str) {
+    fs::create_dir_all(market.join("agents")).unwrap();
+    fs::write(
+        market
+            .join("agents")
+            .join(format!("{}.502", who.to_lowercase())),
+        times,
+    )
+    .unwrap();
 }
 
 fn agent_stats(market: &Path, who: &str, stats: &Value) {
@@ -3043,6 +3099,159 @@ fn a_reviewer_below_the_floor_is_refused_and_nothing_is_verified() {
             .unwrap()
             .contains("no rating, under 3"),
         "an unrated reviewer is under a rating floor: {report}"
+    );
+}
+
+fn name_evaluator(e: &Env, wallet: &str) {
+    e.ok(
+        "central",
+        &[
+            "config",
+            "set",
+            "strategies.outsourced.networks.base-sepolia.evaluator",
+            wallet,
+        ],
+    );
+}
+
+fn an_evaluators_certificate_names_its_evaluator() {
+    let e = Env::new("evaluator-named");
+    domains(&e);
+    name_evaluator(&e, &REVIEWER.to_uppercase().replacen("0X", "0x", 1));
+    reviewer_record(&e.market(), REVIEWER, 12, Some(4.25));
+    let sub = reviewed(&e, "EN-1", "standard", "APPROVE");
+
+    let row = e.ok("central", &["task", "show", "EN-1"]);
+    assert_eq!(row["review_policy"]["reviewer"], "any", "{row}");
+    assert!(
+        row["evaluator"]
+            .as_str()
+            .is_some_and(|v| v.eq_ignore_ascii_case(REVIEWER)),
+        "task show names the evaluator beside the review policy: {row}"
+    );
+
+    let c = e.ok("central", &["task", "collect", "EN-1", "--proof"]);
+    let p = &c["proof"];
+    assert_eq!(p["ok"], true, "{c}");
+    assert!(names(p).iter().any(|n| n == "evaluator_named"), "{c}");
+    let ev = &p["review"]["evaluator"];
+    assert!(
+        ev["named"].as_str().unwrap().eq_ignore_ascii_case(REVIEWER) && ev["acted"] == REVIEWER,
+        "{c}"
+    );
+    assert_eq!(ev["matches"], true, "{c}");
+    let o = settle(
+        &e,
+        &review_settlement(&e, "EN-1", &REVIEWER.to_lowercase(), &sub),
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", line(&o));
+}
+
+fn a_verdict_from_another_evaluator_fails_evaluator_named() {
+    let e = Env::new("evaluator-other");
+    domains(&e);
+    let named = "0x00000000000000000000000000000000000000e9";
+    name_evaluator(&e, named);
+    reviewer_record(&e.market(), REVIEWER, 12, Some(4.25));
+    let sub = reviewed(&e, "EN-2", "standard", "APPROVE");
+
+    let c = e.ok("central", &["task", "collect", "EN-2", "--proof"]);
+    let p = &c["proof"];
+    assert_eq!(p["ok"], false, "{c}");
+    assert_eq!(p["failed"], json!(["evaluator_named"]), "{c}");
+    assert_eq!(p["review"]["evaluator"]["named"], named, "{c}");
+    assert_eq!(p["review"]["evaluator"]["acted"], REVIEWER, "{c}");
+
+    let o = settle(&e, &review_settlement(&e, "EN-2", REVIEWER, &sub));
+    let report = line(&o);
+    assert_eq!(o.status.code(), Some(1), "{report}");
+    let reason = report["next_action_reason"].as_str().unwrap();
+    assert!(
+        reason.starts_with("evaluator_not_named:") && reason.contains(named),
+        "{reason}"
+    );
+}
+
+fn a_stats_502_that_clears_is_retried_and_the_floor_is_met() {
+    let e = Env::new("stats-502-once");
+    domains(&e);
+    reviewer_record(&e.market(), REVIEWER, 12, Some(4.25));
+    let sub = reviewed(&e, "R-50", "standard", "APPROVE");
+    stats_502(&e.market(), REVIEWER, "2");
+    let c = e.ok("central", &["task", "collect", "R-50"]);
+    assert_eq!(c["floor"]["met"], true, "{c}");
+    assert_eq!(c["reviewer_trust"]["completed_jobs"], 12, "{c}");
+    let report = line(&settle(&e, &review_settlement(&e, "R-50", REVIEWER, &sub)));
+    assert_eq!(report["status"], "verified", "{report}");
+}
+
+fn a_persistent_stats_502_is_floor_unknown_not_below_floor() {
+    let e = Env::new("stats-502-always");
+    domains(&e);
+    reviewer_record(&e.market(), REVIEWER, 12, Some(4.25));
+    let sub = reviewed(&e, "R-51", "standard", "APPROVE");
+    stats_502(&e.market(), REVIEWER, "always");
+    let c = e.ok("central", &["task", "collect", "R-51"]);
+    assert_eq!(c["floor"]["met"], false, "{c}");
+    assert_eq!(c["floor"]["reason"], "floor_unknown", "{c}");
+    assert!(
+        c["reviewer_trust"]["unread"]
+            .as_str()
+            .unwrap()
+            .contains("502"),
+        "{c}"
+    );
+
+    let file = review_settlement(&e, "R-51", REVIEWER, &sub);
+    let o = settle(&e, &file);
+    let report = line(&o);
+    assert_eq!(o.status.code(), Some(1), "{report}");
+    let reason = report["next_action_reason"].as_str().unwrap();
+    assert!(
+        reason.starts_with("floor_unknown: the floor couldn't be checked")
+            && reason.contains("502"),
+        "{reason}"
+    );
+    let rid = report["receipt"].as_str().unwrap();
+    let record = e.ok("domain/api", &["receipt", "show", rid]);
+    assert_eq!(record["reason_code"], "floor_unknown", "{record}");
+
+    let _ = std::fs::remove_file(
+        e.market()
+            .join("agents")
+            .join(format!("{}.502", REVIEWER.to_lowercase())),
+    );
+    e.ok("central", &["task", "collect", "R-51"]);
+    let report = line(&settle(&e, &file));
+    assert_eq!(
+        report["status"], "verified",
+        "a later collect and settle succeed with no change to the task: {report}"
+    );
+}
+
+fn a_persistent_stats_502_on_a_panel_is_floor_unknown() {
+    let e = Env::new("stats-502-panel");
+    use_panel(&e, "3");
+    let (run, sub) = panel_run(&e, "P-50");
+    panel_delivers(
+        &e,
+        &run,
+        &[
+            (PANEL[0], whole(&sub)),
+            (PANEL[1], whole(&sub)),
+            (PANEL[2], whole(&sub)),
+        ],
+    );
+    stats_502(&e.market(), PANEL[1], "always");
+    let c = e.ok("central", &["task", "collect", "P-50"]);
+    let o = settle(&e, &panel_settlement(&e, "P-50", &PANEL, &sub));
+    let report = line(&o);
+    assert_eq!(o.status.code(), Some(1), "{c}\n{report}");
+    let reason = report["next_action_reason"].as_str().unwrap();
+    assert!(
+        reason.starts_with("floor_unknown: the floor couldn't be checked")
+            && reason.contains("502"),
+        "not reviewer_below_floor: {reason}"
     );
 }
 

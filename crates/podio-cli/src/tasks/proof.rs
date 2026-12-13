@@ -231,6 +231,11 @@ pub(crate) fn view(
             json!(row["candidates"].as_array().map_or(0, Vec::len))
         };
         proof["payout"]["match"] = json!("the award's worker and submission, full reward");
+        proof["review"]["evaluator"] = json!({
+            "named": strategy.and_then(review::named_evaluator),
+            "acted": review["reviewer"],
+            "matches": checks.get("evaluator_named"),
+        });
     }
     if review::is_ranked(row) {
         proof["ranking"] = ranking(row, checks);

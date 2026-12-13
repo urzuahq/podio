@@ -273,6 +273,14 @@ fn floor_met(
             format!("the reviewer record read is {whose}'s, not {reviewer}'s"),
         ));
     }
+    if let Some(e) = ReviewerTrust::unread(trust) {
+        return Err(Refusal::new(
+            review::FLOOR_UNKNOWN,
+            format!(
+                "the floor couldn't be checked: reviewer {reviewer}'s record couldn't be read: {e}"
+            ),
+        ));
+    }
     let record = ReviewerTrust::from_value(trust).map_err(|e| {
         Refusal::new(
             REVIEWER_BELOW_FLOOR,
@@ -1052,7 +1060,12 @@ fn local_checks(
     let first = first.and_then(|()| ranking_held(&run.strategy, row, &row["ranking"], p, c));
     let first = first.and_then(|()| {
         if row["finality"].is_object() {
-            review::verdict_final(row, c).map_err(Refusal::from)
+            review::named_evaluator(&run.strategy)
+                .map_or(Ok(()), |n| {
+                    review::evaluator_named(n, text(&row["review"], "reviewer"), c)
+                })
+                .and_then(|()| review::verdict_final(row, c))
+                .map_err(Refusal::from)
         } else {
             Ok(())
         }
@@ -1559,7 +1572,7 @@ pub(super) fn confirm_noting(
         // A check still waiting on the market isn't a mismatch: refuse and record nothing.
         if let Some(r) = failed
             .as_ref()
-            .filter(|r| [NOT_READY, review::NOT_FINAL].contains(&r.reason))
+            .filter(|r| [NOT_READY, review::NOT_FINAL, review::FLOOR_UNKNOWN].contains(&r.reason))
         {
             return Err(run.refused("confirm", r));
         }

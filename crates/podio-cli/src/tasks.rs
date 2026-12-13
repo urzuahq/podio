@@ -680,10 +680,17 @@ impl Failure {
 }
 
 fn show(id: &str, ctx: &Ctx) -> Result<(), Failure> {
-    let row = ctx
-        .open_read_only()?
-        .get(Collection::Tasks, id)?
+    let st: State = ctx.open_read_only()?.read().map_err(|e| e.to_string())?;
+    let mut row = st
+        .get(Collection::Tasks, id)
+        .cloned()
         .ok_or_else(|| format!("no task {id} in scope {}", ctx.scope().unwrap_or("")))?;
+    let named = strategy::for_row(&row, &st.meta)
+        .ok()
+        .and_then(|s| review::named_evaluator(&s).map(str::to_string));
+    if let (Some(o), Some(e)) = (row.as_object_mut(), named) {
+        o.insert("evaluator".into(), json!(e));
+    }
     out(&row);
     Ok(())
 }
@@ -843,7 +850,7 @@ fn recorded_panel(p: &Value, handle: &str) -> Result<(Value, Option<Value>), Str
     kept["read_at"] = json!(now);
     if let Some(members) = kept["members"].as_array_mut() {
         for m in members {
-            if m["trust"].is_null() {
+            if m["trust"].is_null() || review::ReviewerTrust::unread(&m["trust"]).is_some() {
                 continue;
             }
             let t = review::ReviewerTrust::from_value(&m["trust"]).map_err(|e| {
@@ -1151,12 +1158,18 @@ fn collect_row(id: &str, ctx: &Ctx, write: bool) -> Result<Collected, Failure> {
             "submission": reply["review"].get("submission").cloned().unwrap_or(Value::Null),
         })
     });
+    let unread = reply
+        .get("reviewer_trust")
+        .and_then(review::ReviewerTrust::unread);
     let reviewer_trust = match (
         &reviewer,
         reply
             .get("reviewer_trust")
             .map(review::ReviewerTrust::from_value),
     ) {
+        (Some(rv), _) if unread.is_some() => {
+            json!({"reviewer": rv, "unread": unread, "read_at": podio_state::now()})
+        }
         (Some(rv), Some(Ok(t))) => {
             let mut t = t.to_value();
             t["reviewer"] = json!(rv);
@@ -1168,6 +1181,14 @@ fn collect_row(id: &str, ctx: &Ctx, write: bool) -> Result<Collected, Failure> {
     let floor = reviewer.as_deref().map(|rv| {
         let policy = review::policy_for(&strategy, row["class"].as_str().unwrap_or_default());
         let met = policy.allows(rv).and_then(|()| {
+            if let Some(e) = unread {
+                return Err(review::Refusal {
+                    reason: review::FLOOR_UNKNOWN,
+                    message: format!(
+                        "the floor couldn't be checked: reviewer {rv}'s record couldn't be read: {e}"
+                    ),
+                });
+            }
             review::ReviewerTrust::from_value(&reviewer_trust)
                 .map_err(|e| review::Refusal {
                     reason: review::REVIEWER_BELOW_FLOOR,

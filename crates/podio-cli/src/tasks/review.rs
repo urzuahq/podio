@@ -13,6 +13,10 @@ use crate::settings::{self, RATING_MAX};
 
 /// The reason code for a reviewer the class doesn't allow or whose record is under its floor.
 pub(crate) const REVIEWER_BELOW_FLOOR: &str = "reviewer_below_floor";
+/// The reason code for a reviewer record the market couldn't be asked for; retryable.
+pub(crate) const FLOOR_UNKNOWN: &str = "floor_unknown";
+/// The reason code for an evaluator verdict given by a wallet the strategy doesn't name.
+pub(crate) const EVALUATOR_NOT_NAMED: &str = "evaluator_not_named";
 /// The reason code for a settled head that isn't the one the review chose.
 pub(crate) const HEAD_MOVED: &str = "head_moved";
 /// The reason code for a ranked run whose `build` isn't the rank-1 entrant's.
@@ -250,6 +254,11 @@ impl Floor {
 }
 
 impl ReviewerTrust {
+    /// The error of a record the market couldn't be reached for: `{"unread": <error>}`.
+    pub(crate) fn unread(v: &Value) -> Option<&str> {
+        v.get("unread").and_then(Value::as_str)
+    }
+
     /// A record in the adapter protocol's shape: `{completed_jobs, rating, source}`.
     pub(crate) fn from_value(v: &Value) -> Result<Self, String> {
         let o = v
@@ -682,6 +691,7 @@ pub(crate) fn settle_checks(
         all.push(ranking_check(row, meta, checks));
     }
     if row["finality"].is_object() {
+        all.extend(evaluator_check(row, meta, checks));
         all.push(finality_check(row, checks));
     }
     for c in &all {
@@ -921,10 +931,9 @@ fn panel_floor_check(
             checks.mark("floor_cleared", false);
             (
                 format!(
-                    "the panel's records couldn't be re-read, so they aren't shown to meet the \
-                     floor: {e}"
+                    "the floor couldn't be checked: the panel's records couldn't be re-read: {e}"
                 ),
-                Some(REVIEWER_BELOW_FLOOR),
+                Some(FLOOR_UNKNOWN),
             )
         })?;
         checks.note(
@@ -944,6 +953,16 @@ fn panel_floor_check(
                 first = Some((
                     format!("panel member {m} also entered the work it reviewed"),
                     Some(REVIEWER_BELOW_FLOOR),
+                ));
+                continue;
+            }
+            if let Some(e) = ReviewerTrust::unread(&now["trust"]) {
+                first = Some((
+                    format!(
+                        "the floor couldn't be checked: panel member {m}'s record couldn't be \
+                         read: {e}"
+                    ),
+                    Some(FLOOR_UNKNOWN),
                 ));
                 continue;
             }
@@ -1011,6 +1030,15 @@ fn floor_check(
                 Some(REVIEWER_BELOW_FLOOR),
             ));
             }
+            if let Some(e) = ReviewerTrust::unread(&trust_seen) {
+                return Err((
+                    format!(
+                        "the floor couldn't be checked: reviewer {reviewer}'s record couldn't be \
+                         read: {e}"
+                    ),
+                    Some(FLOOR_UNKNOWN),
+                ));
+            }
             if !text(&trust_seen, "reviewer").eq_ignore_ascii_case(reviewer) {
                 return Err((
                     format!(
@@ -1074,6 +1102,46 @@ pub(crate) fn verdict_final(row: &Value, checks: &Checks) -> Result<(), Refusal>
         })
     };
     checks.note("verdict_final", held)
+}
+
+/// The evaluator wallet a strategy names on its network, as dispatch sends it.
+pub(crate) fn named_evaluator(strategy: &Strategy) -> Option<&str> {
+    match &strategy.provider {
+        Some(strategy::Provider::TaskMarket(tm)) => tm.evaluator.as_deref(),
+        _ => None,
+    }
+}
+
+/// The evaluator who gave the verdict, `acted`, is the one the strategy names
+/// (`evaluator_named`), compared case-insensitively.
+pub(crate) fn evaluator_named(named: &str, acted: &str, checks: &Checks) -> Result<(), Refusal> {
+    let held = if !acted.is_empty() && named.eq_ignore_ascii_case(acted) {
+        Ok(())
+    } else {
+        Err(Refusal {
+            reason: EVALUATOR_NOT_NAMED,
+            message: format!(
+                "the verdict is evaluator {}'s, and the strategy names evaluator {named}",
+                if acted.is_empty() { "nobody" } else { acted }
+            ),
+        })
+    };
+    checks.note("evaluator_named", held)
+}
+
+/// `evaluator_named` for a strategy that names an evaluator; None when it names none.
+fn evaluator_check(row: &Value, meta: &Map<String, Value>, checks: &Checks) -> Option<Check> {
+    let strategy = strategy::for_row(row, meta).ok()?;
+    let named = named_evaluator(&strategy)?;
+    let acted = text(&row["review"], "reviewer");
+    let problem = evaluator_named(named, acted, checks)
+        .err()
+        .map(|r| (r.message, Some(r.reason)));
+    Some(check_of(
+        "evaluator_named",
+        problem.into_iter().collect(),
+        json!({"named": named, "acted": acted}),
+    ))
 }
 
 fn finality_check(row: &Value, checks: &Checks) -> Check {
