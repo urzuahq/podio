@@ -800,26 +800,38 @@ fn run_market(run: &Run) -> Value {
     m
 }
 
-/// The run's `loop` step as the market reports it, when the run has one. `loop_failed` is a run
-/// that ended `failed`, with the market's reason; `round_failed` a live run whose outline reads
-/// the loop as failed because one of its rounds ended unaccepted, which a chained loop does each
-/// time a work task runs out of revisions.
+/// The outline marks a parent failed when any child round failed, so a live chained loop reads failed.
 fn loop_state(view: &Value) -> Option<Value> {
     let outline = view["outline"]
         .as_array()?
         .iter()
         .find(|s| s["stepId"] == "loop" && s["pattern"] == "reviewLoop")?;
-    let failed: Vec<Value> = view["steps"]
+    let mut steps: Vec<&Value> = view["steps"]
         .as_array()
         .into_iter()
         .flatten()
         .filter(|s| s["status"] == "failed")
+        .collect();
+    let when = |s: &Value| {
+        s["endedAt"]
+            .as_str()
+            .or(s["decidedAt"].as_str())
+            .or(s["openedAt"].as_str())
+            .map(str::to_string)
+    };
+    let ordered = steps.iter().all(|s| when(s).is_some());
+    if ordered {
+        steps.sort_by_key(|s| when(s));
+    }
+    let failed: Vec<Value> = steps
+        .iter()
         .map(|s| json!({"key": s["key"], "task": s["taskId"], "verdict": s["verdict"], "reason": s["reason"]}))
         .collect();
     let run_status = view["run"]["status"].as_str().unwrap_or_default();
     let outline_status = outline["status"].as_str().unwrap_or_default();
     let state = match (run_status, outline_status) {
-        ("failed", _) => "loop_failed",
+        ("failed", "failed") => "loop_failed",
+        ("failed", _) => "run_failed",
         (s, "failed") if RUN_LIVE.contains(&s) => "round_failed",
         (_, s) => s,
     };
@@ -830,12 +842,18 @@ fn loop_state(view: &Value) -> Option<Value> {
         .or_else(|| {
             failed
                 .last()
+                .filter(|_| ordered)
                 .and_then(|f| f["reason"].as_str())
                 .map(str::to_string)
         })
-        .filter(|_| state == "loop_failed" || state == "round_failed");
+        .filter(|_| matches!(state, "loop_failed" | "run_failed" | "round_failed"));
+    let note = match state {
+        "round_failed" => json!("the outline counts an ended round as failed; the run is still running and later rounds continue"),
+        "loop_failed" | "run_failed" => json!("the run ended failed; the owner decides between cancel and acting on the market"),
+        _ => Value::Null,
+    };
     Some(json!({
-        "state": state, "outline_status": outline["status"], "reason": reason,
+        "state": state, "outline_status": outline["status"], "reason": reason, "note": note,
         "failed_steps": failed, "next": view["nextAction"]["message"],
     }))
 }
@@ -845,9 +863,9 @@ const RUN_LIVE: [&str; 2] = ["running", "pending"];
 /// The run statuses of a run that ended.
 const RUN_ENDED: [&str; 3] = ["completed", "failed", "cancelled"];
 
-/// The state the last work task reports. A chaining loop's runner refunds an exhausted task
-/// before it opens the next, so between them the last listed task reads cancelled while the run
-/// goes on: that is still work under way, not a cancelled task.
+/// The state the last work task reports. A chaining loop's runner rejects an exhausted task's
+/// delivery before it opens the next, so between them the last listed task reads ended while the
+/// run goes on: that is still work under way, not a cancelled task.
 fn work_state(task: &Value, r: &Run, request: &Value) -> Result<&'static str, Refusal> {
     let state = state_of(task)?;
     let l = &request["review_loop"];

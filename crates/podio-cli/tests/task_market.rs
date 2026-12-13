@@ -1512,6 +1512,7 @@ mod mock {
                                 json!({"key": format!("{step_id}[round={}]", i * 3 + 1), "stepId": step_id,
                                        "kind": "task", "status": if ended { "failed" } else { "open" },
                                        "verdict": if ended { json!("rejected") } else { Value::Null },
+                                       "decidedAt": if ended { json!("2026-12-11T04:00:00.000Z") } else { Value::Null },
                                        "reason": if ended { json!(format!("task {} ended rejected", t.as_str().unwrap_or_default())) } else { Value::Null },
                                        "taskId": t,
                                        "parentTaskId": if i == 0 { Value::Null } else { works[i - 1].clone() }})
@@ -7127,8 +7128,7 @@ fn a_chained_loop_exhausted_refunds_every_task() {
     }
 }
 
-/// The market's outline after a chained loop's first work task ran out of revisions: the
-/// task's round ended `rejected`, so the loop and its sequence read `failed` while the run goes on.
+/// The outline as seen live after a chained loop's first task ran out of revisions.
 fn outline_failed_after_exhaustion(e: &Env, run: &str, exhausted: &str) {
     let mut r = run_of(e, run);
     r["failed_works"] = json!([exhausted]);
@@ -7186,7 +7186,7 @@ fn a_ranked_chain_revises_on_its_chained_task_while_the_outline_reads_failed() {
         l["reason"]
             .as_str()
             .is_some_and(|r| r.contains(&first) && r.contains("ended rejected")),
-        "the market's reason names the exhausted task: {c}"
+        "the reason is the failed step's, naming the exhausted task: {c}"
     );
     assert_ne!(c["market_state"], "loop_failed", "{c}");
     assert!(
@@ -7219,6 +7219,22 @@ fn a_ranked_chain_revises_on_its_chained_task_while_the_outline_reads_failed() {
         "round 5 on the chained task settles the loop: {c}"
     );
     assert_eq!(c["review_rounds"].as_array().unwrap().len(), 5, "{c}");
+    let st = e.ok("central", &["task", "status", "RC"]);
+    assert!(
+        !matches!(st["state"].as_str(), Some("failed" | "cancelled")),
+        "status isn't terminal either: {st}"
+    );
+    let p = e.ok("central", &["task", "collect", "RC", "--proof"]);
+    assert_eq!(
+        p["proof"]["review"]["loop"]["state"], "round_failed",
+        "the proof explains the outline: {p}"
+    );
+    assert!(
+        p["proof"]["review"]["loop"]["note"]
+            .as_str()
+            .is_some_and(|n| n.contains("still running")),
+        "{p}"
+    );
 }
 
 fn a_failed_loop_run_is_collected_as_loop_failed() {
@@ -7231,7 +7247,7 @@ fn a_failed_loop_run_is_collected_as_loop_failed() {
     worker_submits(&e.market(), &work, "example/app", 7, WORKER);
     let mut r = run_of(&e, &run);
     r["status"] = json!("failed");
-    r["reason"] = json!("step review[round=1] refused: reject_delivery_unavailable");
+    r["reason"] = json!("mock run reason");
     r["outline"] =
         json!([{"stepId": "loop", "pattern": "reviewLoop", "depth": 0, "status": "failed"}]);
     mock::workflow::write(&e.market(), "runs", &run, &r);
@@ -7240,18 +7256,28 @@ fn a_failed_loop_run_is_collected_as_loop_failed() {
     assert_eq!(c["market_state"], "loop_failed", "{c}");
     assert_eq!(
         (&c["loop"]["state"], &c["loop"]["reason"]),
-        (
-            &json!("loop_failed"),
-            &json!("step review[round=1] refused: reject_delivery_unavailable")
-        ),
-        "{c}"
+        (&json!("loop_failed"), &json!("mock run reason")),
+        "the run's own reason is carried over: {c}"
     );
     assert!(c["review"].is_null(), "{c}");
     let row = e.ok("central", &["task", "show", "LF"]);
     assert_eq!(
         (&row["market"]["state"], &row["market"]["loop"]["state"]),
-        (&json!("loop_failed"), &json!("loop_failed")),
-        "{row}"
+        (&json!("submitted"), &json!("loop_failed")),
+        "the row keeps the work task's own state: {row}"
+    );
+    let st = e.ok("central", &["task", "status", "LF"]);
+    assert_eq!(st["market_state"], "loop_failed", "{st}");
+
+    let mut t = mock::load(&e.market(), &work).unwrap();
+    t["status"] = json!("expired");
+    mock::save(&e.market(), &t);
+    let c = e.ok("central", &["task", "collect", "LF"]);
+    assert_eq!(c["market_state"], "loop_failed", "{c}");
+    let rec = e.ok("central", &["task", "records"]);
+    assert!(
+        rec.to_string().contains("\"expired\":1"),
+        "an expired work task under a failed loop still counts as expired: {rec}"
     );
 }
 
