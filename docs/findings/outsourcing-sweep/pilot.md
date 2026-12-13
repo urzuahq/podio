@@ -9,10 +9,10 @@ This is a testnet, scripted-worker pilot of the context and token side only. Not
 ## Headline
 
 At size M with one fix round, outsourcing did not save the delegator context:
-- C1's delegator peak context is **1.29× A's** (95% CI 1.22–1.39), 1.13× B's (1.02–1.20) and 1.48× A''s (1.20–1.66).
-- C1's delegator total input is 1.24× A's (1.08–1.30) and 1.06× A''s (1.02–1.42), but **0.73× B's** (0.69–0.83). Against the bounty arm, the review loop does save total input.
+- C1's delegator peak context is **1.29× A's** (95% CI 1.22–1.39), 1.48× A''s (1.20–1.66) and 0.94× B's (0.87–0.99).
+- C1's delegator total input is 1.24× A's (1.08–1.30) and 1.06× A''s (1.02–1.42), but **0.48× B's** (0.41–0.51). Against the bounty arm, the review loop saves context and total input.
 
-All three peak contrasts and the C1/A input contrast exclude 1.0 in the direction against C. Under the pre-registered rule, the claim fails at M, k = 1 for C vs A and C vs A'.
+The B contrasts compare whole runs: C1's figures include its settle and confirm, and B's include its settle segment, which ran after the market's 24h appeal window. Before that segment, C1/B was 1.13 on peak (1.02–1.20) and 0.73 on total input (0.69–0.83); see "B settle segment". The C1/A and C1/A' peak contrasts and the C1/A input contrast exclude 1.0 in the direction against C. Under the pre-registered rule, the claim fails at M, k = 1 for C vs A and C vs A'.
 
 **Why:** the C delegators read the diff themselves anyway. Per run, their `git diff`/`git show` output was about 17.8K characters, the same as A (17.2K). On top of that came podio's collect output (11K characters per C1 run, 20K per C3 run) and the settle and confirm calls. With "you are accountable for what you accept" and an override rule that allows a must-level override, the Opus delegator re-reviews the delivery before it settles. C1+spot, whose prompt points at one criterion, read about half as much diff (8.8K). This is a property of the delegator's instructions as much as of the market. A C variant where the delegator is told to trust the review, or has no diff access, is the obvious next cell (see "For central").
 
@@ -44,10 +44,10 @@ Each contrast is the median over reps of the per-rep log ratio, paired on rep (s
 | Contrast | Paired reps | Median ratio | 95% bootstrap CI | SD of log ratio | Reps for 80% power |
 |---|---|---|---|---|---|
 | C1/A delegator peak | 8 | 1.29 | 1.22–1.39 | 0.076 | 3 |
-| C1/B delegator peak | 8 | 1.13 | 1.02–1.20 | 0.098 | 3 |
+| C1/B delegator peak | 8 | 0.94 | 0.87–0.99 | 0.086 | 3 |
 | C1/A' delegator peak | 8 | 1.48 | 1.20–1.66 | 0.144 | 6 |
 | C1/A delegator total input | 8 | 1.24 | 1.08–1.30 | 0.126 | 4 |
-| C1/B delegator total input | 8 | 0.73 | 0.69–0.83 | 0.103 | 3 |
+| C1/B delegator total input | 8 | 0.48 | 0.41–0.51 | 0.109 | 3 |
 | C1/A' delegator total input | 8 | 1.06 | 1.02–1.42 | 0.185 | 9 |
 
 **Chosen rep count: 9 per cell**, set by the noisiest primary contrast, C1/A' on delegator total input. Peak context alone would need 6. The plan's ETAs assumed 5, so they are updated below.
