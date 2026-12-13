@@ -235,6 +235,8 @@ const WINDOW_MAX_HOURS: u64 = 720;
 const WINDOW_STANDARD_HOURS: u64 = 72;
 /// Room past the review's own hours for the runner's sweep and the owner's confirm.
 const WINDOW_MARGIN_HOURS: u64 = 36;
+/// The accept window the market requires of a step that hires one wallet, as a chained task does.
+pub(super) const HIRE_MIN_HOURS: u64 = 72;
 
 /// A project run's review loop: up to `rounds` reviews, each failing round a revision of the work
 /// task, each round's delivery held for `window` hours. With `new_task`, a work task whose
@@ -274,10 +276,15 @@ fn review_loop(tm: &TaskMarket, hours: u64) -> Result<Option<Loop>, Refusal> {
     }
     // Each chained work task runs its own rounds, so the 30 days bound one task, not the chain.
     let per_task = tm.max_rounds.min(ROUNDS_PER_TASK);
-    let span = hours + per_task * window;
+    let work = if tm.new_task {
+        hours.max(HIRE_MIN_HOURS)
+    } else {
+        hours
+    };
+    let span = work + per_task * window;
     if span > WINDOW_MAX_HOURS {
         return Err(Refusal::new(format!(
-            "{per_task} review rounds of {window} hours after {hours} hours of work could run \
+            "{per_task} review rounds of {window} hours after {work} hours of work could run \
              {span} hours, past Task Market's {WINDOW_MAX_HOURS}-hour maximum; lower \
              strategies.<name>.review_loop.max_rounds or the task's hours; nothing was posted"
         )));
@@ -310,7 +317,8 @@ fn document(
     let hours = post.hours.parse::<u64>().unwrap_or(1);
     let mut work = json!({
         "description": post.text, "reward": post.units.to_string(),
-        "duration": hours, "mode": if rounds.is_some() { "claim" } else { "bounty" },
+        "duration": if rounds.is_some_and(|l| l.new_task) { hours.max(HIRE_MIN_HOURS) } else { hours },
+        "mode": if rounds.is_some() { "claim" } else { "bounty" },
         "payoutGate": {"gatedBy": REVIEW},
     });
     if worker_floor.is_object() {
