@@ -273,6 +273,14 @@ fn floor_met(
             format!("the reviewer record read is {whose}'s, not {reviewer}'s"),
         ));
     }
+    if let Some(e) = ReviewerTrust::unread(trust) {
+        return Err(Refusal::new(
+            review::FLOOR_UNKNOWN,
+            format!(
+                "the floor couldn't be checked: reviewer {reviewer}'s record couldn't be read: {e}"
+            ),
+        ));
+    }
     let record = ReviewerTrust::from_value(trust).map_err(|e| {
         Refusal::new(
             REVIEWER_BELOW_FLOOR,
@@ -334,6 +342,7 @@ fn members_floor(
     members: &[&str],
     panel: &Value,
 ) -> Result<(), Refusal> {
+    let mut unknown = None;
     for &m in members {
         let record = panel["members"]
             .as_array()
@@ -348,9 +357,12 @@ fn members_floor(
                 format!("panel member {m} also entered the work it reviewed"),
             ));
         }
-        floor_met(strategy, class, m, &record["trust"])?;
+        match floor_met(strategy, class, m, &record["trust"]) {
+            Err(r) if r.reason == review::FLOOR_UNKNOWN => unknown = unknown.or(Some(r)),
+            other => other?,
+        }
     }
-    Ok(())
+    unknown.map_or(Ok(()), Err)
 }
 
 /// The market reached a quorum: a panel whose runner refused the review has an unavailable
@@ -1052,7 +1064,17 @@ fn local_checks(
     let first = first.and_then(|()| ranking_held(&run.strategy, row, &row["ranking"], p, c));
     let first = first.and_then(|()| {
         if row["finality"].is_object() {
-            review::verdict_final(row, c).map_err(Refusal::from)
+            review::named_for_row(row, Ok(&run.strategy))
+                .map_err(|e| review::Refusal {
+                    reason: review::EVALUATOR_NOT_NAMED,
+                    message: e,
+                })
+                .and_then(|n| match n.wallet {
+                    Some(w) => review::evaluator_named(&w, text(&row["review"], "reviewer"), c),
+                    None => Ok(()),
+                })
+                .and_then(|()| review::verdict_final(row, c))
+                .map_err(Refusal::from)
         } else {
             Ok(())
         }
@@ -1104,7 +1126,11 @@ fn backstop(
         )
     };
     met.map_err(|r| Refusal {
-        reason: REVIEWER_DROPPED,
+        reason: if r.reason == review::FLOOR_UNKNOWN {
+            review::FLOOR_UNKNOWN
+        } else {
+            REVIEWER_DROPPED
+        },
         message: format!("re-read just before paying: {}", r.message),
         detail: r.detail,
     })?;
@@ -1556,10 +1582,31 @@ pub(super) fn confirm_noting(
         let failed = local_checks(&st, &row, &run, &p, false)?
             .and_then(|()| backstop(&fresh, &p, &row, &run.strategy, run.checks))
             .err();
+        // An unread floor defers only a payout that matches: a wrong one is recorded now.
+        if let Some(r) = failed
+            .as_ref()
+            .filter(|r| r.reason == review::FLOOR_UNKNOWN)
+        {
+            let pay = run
+                .checks
+                .note("payout_matches", payout_matches(paid, &p))
+                .and_then(|()| {
+                    if review::is_ranked(&row) {
+                        run.checks
+                            .note("payout_matches", entries_paid(&row, &fresh["ranking"]))
+                    } else {
+                        Ok(())
+                    }
+                });
+            if let Err(m) = pay {
+                return run.verify(paid, &p, mode, &key, false, Some(m));
+            }
+            return Err(run.refused("confirm", r));
+        }
         // A check still waiting on the market isn't a mismatch: refuse and record nothing.
         if let Some(r) = failed
             .as_ref()
-            .filter(|r| [NOT_READY, review::NOT_FINAL].contains(&r.reason))
+            .filter(|r| [NOT_READY, review::NOT_FINAL, review::FLOOR_UNKNOWN].contains(&r.reason))
         {
             return Err(run.refused("confirm", r));
         }

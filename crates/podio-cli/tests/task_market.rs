@@ -51,6 +51,58 @@ fn main() {
             dispatch_status_collect_end_to_end,
         ),
         (
+            "a_stats_502_that_clears_is_retried_and_the_floor_is_met",
+            a_stats_502_that_clears_is_retried_and_the_floor_is_met,
+        ),
+        (
+            "a_panel_member_below_the_floor_outranks_one_unread",
+            a_panel_member_below_the_floor_outranks_one_unread,
+        ),
+        (
+            "a_ranked_reviewer_unread_is_floor_unknown",
+            a_ranked_reviewer_unread_is_floor_unknown,
+        ),
+        (
+            "a_paid_evaluator_task_unread_at_confirm_is_not_a_mismatch",
+            a_paid_evaluator_task_unread_at_confirm_is_not_a_mismatch,
+        ),
+        (
+            "an_unpaid_task_unread_at_confirm_sends_nothing",
+            an_unpaid_task_unread_at_confirm_sends_nothing,
+        ),
+        (
+            "a_wrong_auto_payout_is_recorded_while_the_floor_is_unread",
+            a_wrong_auto_payout_is_recorded_while_the_floor_is_unread,
+        ),
+        (
+            "a_ranked_build_not_hired_is_refused_though_the_floor_is_unread",
+            a_ranked_build_not_hired_is_refused_though_the_floor_is_unread,
+        ),
+        (
+            "an_evaluator_rotated_after_dispatch_is_checked_against_the_recorded_one",
+            an_evaluator_rotated_after_dispatch_is_checked_against_the_recorded_one,
+        ),
+        (
+            "an_evaluator_task_with_no_evaluator_named_says_unnamed",
+            an_evaluator_task_with_no_evaluator_named_says_unnamed,
+        ),
+        (
+            "an_evaluators_certificate_names_its_evaluator",
+            an_evaluators_certificate_names_its_evaluator,
+        ),
+        (
+            "a_verdict_from_another_evaluator_fails_evaluator_named",
+            a_verdict_from_another_evaluator_fails_evaluator_named,
+        ),
+        (
+            "a_persistent_stats_502_is_floor_unknown_not_below_floor",
+            a_persistent_stats_502_is_floor_unknown_not_below_floor,
+        ),
+        (
+            "a_persistent_stats_502_on_a_panel_is_floor_unknown",
+            a_persistent_stats_502_on_a_panel_is_floor_unknown,
+        ),
+        (
             "a_failed_dispatch_records_nothing_and_retries_under_the_same_key",
             a_failed_dispatch_records_nothing_and_retries_under_the_same_key,
         ),
@@ -586,6 +638,9 @@ mod mock {
             .collect::<Vec<_>>()
             .as_slice()
         {
+            if bad_gateway(dir, who) {
+                return fail("Request failed with status 502: Bad Gateway");
+            }
             return ok(agent(dir, who), None);
         }
         let wf: Vec<&str> = args
@@ -753,6 +808,27 @@ mod mock {
             }
         }
         None
+    }
+
+    /// Whether the stats endpoint answers 502 for `who` this time: `agents/<who>.502` holds how
+    /// many more reads fail, or `always`.
+    fn bad_gateway(dir: &Path, who: &str) -> bool {
+        let path = dir
+            .join("agents")
+            .join(format!("{}.502", who.to_lowercase()));
+        let Ok(left) = fs::read_to_string(&path) else {
+            return false;
+        };
+        match left.trim() {
+            "always" => true,
+            n => match n.parse::<u64>() {
+                Ok(n) if n > 0 => {
+                    fs::write(&path, (n - 1).to_string()).unwrap();
+                    true
+                }
+                _ => false,
+            },
+        }
     }
 
     /// `agents get`: the worker's stats on this chain, all zero for a wallet with no record.
@@ -1739,6 +1815,18 @@ fn reviewer_record(market: &Path, who: &str, completed: u64, rating: Option<f64>
                                 "rules": {"minJobValueUsd": 1, "maxJobsPerRequester": 5,
                                           "minRatingRequesters": 3, "allTime": true}}}),
     );
+}
+
+/// The stats endpoint answers 502 for `who`'s next `times` reads, or every read with `always`.
+fn stats_502(market: &Path, who: &str, times: &str) {
+    fs::create_dir_all(market.join("agents")).unwrap();
+    fs::write(
+        market
+            .join("agents")
+            .join(format!("{}.502", who.to_lowercase())),
+        times,
+    )
+    .unwrap();
 }
 
 fn agent_stats(market: &Path, who: &str, stats: &Value) {
@@ -3043,6 +3131,339 @@ fn a_reviewer_below_the_floor_is_refused_and_nothing_is_verified() {
             .unwrap()
             .contains("no rating, under 3"),
         "an unrated reviewer is under a rating floor: {report}"
+    );
+}
+
+fn name_evaluator(e: &Env, wallet: &str) {
+    e.ok(
+        "central",
+        &[
+            "config",
+            "set",
+            "strategies.outsourced.networks.base-sepolia.evaluator",
+            wallet,
+        ],
+    );
+}
+
+fn an_evaluators_certificate_names_its_evaluator() {
+    let e = Env::new("evaluator-named");
+    domains(&e);
+    name_evaluator(&e, &REVIEWER.to_uppercase().replacen("0X", "0x", 1));
+    reviewer_record(&e.market(), REVIEWER, 12, Some(4.25));
+    let sub = reviewed(&e, "EN-1", "standard", "APPROVE");
+
+    let row = e.ok("central", &["task", "show", "EN-1"]);
+    assert_eq!(row["review_policy"]["reviewer"], "any", "{row}");
+    assert!(
+        row["evaluator"]
+            .as_str()
+            .is_some_and(|v| v.eq_ignore_ascii_case(REVIEWER)),
+        "task show names the evaluator beside the review policy: {row}"
+    );
+
+    let c = e.ok("central", &["task", "collect", "EN-1", "--proof"]);
+    let p = &c["proof"];
+    assert_eq!(p["ok"], true, "{c}");
+    assert!(names(p).iter().any(|n| n == "evaluator_named"), "{c}");
+    let ev = &p["review"]["evaluator"];
+    assert!(
+        ev["named"].as_str().unwrap().eq_ignore_ascii_case(REVIEWER) && ev["acted"] == REVIEWER,
+        "{c}"
+    );
+    assert_eq!(ev["matches"], true, "{c}");
+    let o = settle(
+        &e,
+        &review_settlement(&e, "EN-1", &REVIEWER.to_lowercase(), &sub),
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", line(&o));
+}
+
+fn an_evaluator_rotated_after_dispatch_is_checked_against_the_recorded_one() {
+    let e = Env::new("evaluator-rotated");
+    domains(&e);
+    name_evaluator(&e, REVIEWER);
+    reviewer_record(&e.market(), REVIEWER, 12, Some(4.25));
+    let sub = reviewed(&e, "EN-3", "standard", "APPROVE");
+    let rotated = "0x00000000000000000000000000000000000000e7";
+    name_evaluator(&e, rotated);
+    let row = e.ok("central", &["task", "show", "EN-3"]);
+    assert_eq!(row["evaluator"], REVIEWER, "the recorded one: {row}");
+    let c = e.ok("central", &["task", "collect", "EN-3", "--proof"]);
+    let ev = &c["proof"]["review"]["evaluator"];
+    assert_eq!(c["proof"]["ok"], true, "{c}");
+    assert_eq!(
+        (&ev["named"], &ev["source"], &ev["check"]),
+        (&json!(REVIEWER), &json!("recorded"), &json!("passed")),
+        "{c}"
+    );
+    let o = settle(&e, &review_settlement(&e, "EN-3", REVIEWER, &sub));
+    assert_eq!(o.status.code(), Some(0), "{}", line(&o));
+}
+
+fn an_evaluator_task_with_no_evaluator_named_says_unnamed() {
+    let e = Env::new("evaluator-unnamed");
+    domains(&e);
+    reviewer_record(&e.market(), REVIEWER, 12, Some(4.25));
+    reviewed(&e, "EN-4", "standard", "APPROVE");
+    let row = e.ok("central", &["task", "show", "EN-4"]);
+    assert_eq!(row["evaluator"], Value::Null, "{row}");
+    let c = e.ok("central", &["task", "collect", "EN-4", "--proof"]);
+    let ev = &c["proof"]["review"]["evaluator"];
+    assert_eq!(
+        (&ev["named"], &ev["check"]),
+        (&Value::Null, &json!("unnamed")),
+        "{c}"
+    );
+}
+
+fn a_verdict_from_another_evaluator_fails_evaluator_named() {
+    let e = Env::new("evaluator-other");
+    domains(&e);
+    let named = "0x00000000000000000000000000000000000000e9";
+    name_evaluator(&e, named);
+    reviewer_record(&e.market(), REVIEWER, 12, Some(4.25));
+    let sub = reviewed(&e, "EN-2", "standard", "APPROVE");
+
+    let c = e.ok("central", &["task", "collect", "EN-2", "--proof"]);
+    let p = &c["proof"];
+    assert_eq!(p["ok"], false, "{c}");
+    assert_eq!(p["failed"], json!(["evaluator_named"]), "{c}");
+    assert_eq!(p["review"]["evaluator"]["named"], named, "{c}");
+    assert_eq!(p["review"]["evaluator"]["acted"], REVIEWER, "{c}");
+
+    let o = settle(&e, &review_settlement(&e, "EN-2", REVIEWER, &sub));
+    let report = line(&o);
+    assert_eq!(o.status.code(), Some(1), "{report}");
+    let reason = report["next_action_reason"].as_str().unwrap();
+    assert!(
+        reason.starts_with("evaluator_not_named:") && reason.contains(named),
+        "{reason}"
+    );
+}
+
+fn a_stats_502_that_clears_is_retried_and_the_floor_is_met() {
+    let e = Env::new("stats-502-once");
+    domains(&e);
+    reviewer_record(&e.market(), REVIEWER, 12, Some(4.25));
+    let sub = reviewed(&e, "R-50", "standard", "APPROVE");
+    stats_502(&e.market(), REVIEWER, "2");
+    let c = e.ok("central", &["task", "collect", "R-50"]);
+    assert_eq!(c["floor"]["met"], true, "{c}");
+    assert_eq!(c["reviewer_trust"]["completed_jobs"], 12, "{c}");
+    let report = line(&settle(&e, &review_settlement(&e, "R-50", REVIEWER, &sub)));
+    assert_eq!(report["status"], "verified", "{report}");
+}
+
+fn a_persistent_stats_502_is_floor_unknown_not_below_floor() {
+    let e = Env::new("stats-502-always");
+    domains(&e);
+    reviewer_record(&e.market(), REVIEWER, 12, Some(4.25));
+    let sub = reviewed(&e, "R-51", "standard", "APPROVE");
+    stats_502(&e.market(), REVIEWER, "always");
+    let c = e.ok("central", &["task", "collect", "R-51"]);
+    assert_eq!(c["floor"]["met"], false, "{c}");
+    assert_eq!(c["floor"]["reason"], "floor_unknown", "{c}");
+    assert!(
+        c["reviewer_trust"]["unread"]
+            .as_str()
+            .unwrap()
+            .contains("502"),
+        "{c}"
+    );
+
+    let file = review_settlement(&e, "R-51", REVIEWER, &sub);
+    let o = settle(&e, &file);
+    let report = line(&o);
+    assert_eq!(o.status.code(), Some(1), "{report}");
+    let reason = report["next_action_reason"].as_str().unwrap();
+    assert!(
+        reason.starts_with("floor_unknown: the floor couldn't be checked")
+            && reason.contains("502"),
+        "{reason}"
+    );
+    assert_eq!(report["recorded"], false, "{report}");
+    assert!(report.get("receipt").is_none(), "{report}");
+    let records = e.ok("central", &["log", "--kind", "settlement.record", "--json"]);
+    assert!(
+        !records.to_string().contains("R-51"),
+        "nothing is recorded: {records}"
+    );
+    let row = e.ok("central", &["task", "show", "R-51"]);
+    assert_eq!(row["state"], "collected", "the row keeps its state: {row}");
+    let again = dispatch_to(&e, "R-51", "standard");
+    assert_ne!(
+        again.status.code(),
+        Some(0),
+        "re-dispatch stays blocked: {}",
+        String::from_utf8_lossy(&again.stdout)
+    );
+
+    let _ = std::fs::remove_file(
+        e.market()
+            .join("agents")
+            .join(format!("{}.502", REVIEWER.to_lowercase())),
+    );
+    e.ok("central", &["task", "collect", "R-51"]);
+    let report = line(&settle(&e, &file));
+    assert_eq!(
+        report["status"], "verified",
+        "a later collect and settle succeed with no change to the task: {report}"
+    );
+}
+
+fn a_panel_member_below_the_floor_outranks_one_unread() {
+    for (unread, low) in [(PANEL[0], PANEL[2]), (PANEL[2], PANEL[0])] {
+        let e = Env::new("stats-502-panel-mixed");
+        use_panel(&e, "3");
+        let (run, sub) = panel_run(&e, "P-52");
+        panel_delivers(
+            &e,
+            &run,
+            &[
+                (PANEL[0], whole(&sub)),
+                (PANEL[1], whole(&sub)),
+                (PANEL[2], whole(&sub)),
+            ],
+        );
+        stats_502(&e.market(), unread, "always");
+        reviewer_record(&e.market(), low, 1, Some(4.5));
+        e.ok("central", &["task", "collect", "P-52"]);
+        let o = settle(&e, &panel_settlement(&e, "P-52", &PANEL, &sub));
+        let report = line(&o);
+        assert_eq!(o.status.code(), Some(1), "{report}");
+        let reason = report["next_action_reason"].as_str().unwrap();
+        assert!(
+            reason.starts_with("reviewer_below_floor:") && reason.contains(low),
+            "{unread} unread, {low} low: {reason}"
+        );
+    }
+}
+
+fn a_ranked_reviewer_unread_is_floor_unknown() {
+    let e = Env::new("stats-502-ranked");
+    use_ranked(&e, "3");
+    merge_enabled(&e);
+    ranked_built(&e, "RU", Some(OTHER), OTHER);
+    stats_502(&e.market(), REVIEWER, "always");
+    let c = e.ok("central", &["task", "collect", "RU", "--proof"]);
+    let failed = c["proof"]["failed"].as_array().cloned().unwrap_or_default();
+    assert!(failed.contains(&json!("rank_floor_cleared")), "{c}");
+    let o = accept(&e, "RU", &[]);
+    let x = line(&o);
+    assert_eq!(o.status.code(), Some(1), "{x}");
+    assert_eq!(x["reason"], "floor_unknown", "{x}");
+    assert!(
+        market_calls(&e, &["payout", "confirm"]).is_empty(),
+        "nothing is paid"
+    );
+}
+
+fn a_paid_evaluator_task_unread_at_confirm_is_not_a_mismatch() {
+    let e = Env::new("stats-502-paid");
+    domains(&e);
+    reviewer_record(&e.market(), REVIEWER, 12, Some(4.25));
+    let sub = reviewed(&e, "R-53", "standard", "APPROVE");
+    e.ok("central", &["task", "collect", "R-53"]);
+    let o = settle(&e, &review_settlement(&e, "R-53", REVIEWER, &sub));
+    assert_eq!(o.status.code(), Some(0), "{}", line(&o));
+    stats_502(&e.market(), REVIEWER, "always");
+    let x = e.refusal(&["task", "confirm", "R-53"]);
+    assert_eq!(x["reason"], "floor_unknown", "{x}");
+    let row = e.ok("central", &["task", "show", "R-53"]);
+    assert_ne!(row["payout"]["state"], "mismatch", "{row}");
+    assert!(row["payout"].is_null(), "nothing is recorded: {row}");
+    let _ = fs::remove_file(
+        e.market()
+            .join("agents")
+            .join(format!("{}.502", REVIEWER.to_lowercase())),
+    );
+    let c = e.ok("central", &["task", "confirm", "R-53"]);
+    assert_eq!(
+        c["payout"]["state"], "verified",
+        "a later confirm verifies: {c}"
+    );
+}
+
+fn a_wrong_auto_payout_is_recorded_while_the_floor_is_unread() {
+    let e = Env::new("stats-502-mismatch");
+    domains(&e);
+    reviewer_record(&e.market(), REVIEWER, 12, Some(4.25));
+    let sub = reviewed(&e, "R-54", "standard", "APPROVE");
+    e.ok("central", &["task", "collect", "R-54"]);
+    let o = settle(&e, &review_settlement(&e, "R-54", REVIEWER, &sub));
+    assert_eq!(o.status.code(), Some(0), "{}", line(&o));
+    let handle = e.ok("central", &["task", "show", "R-54"])["handle"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut t = mock::load(&e.market(), &handle).unwrap();
+    t["awards"][0]["workerAddress"] = json!(OTHER.to_lowercase());
+    mock::save(&e.market(), &t);
+    stats_502(&e.market(), REVIEWER, "always");
+    let o = e.run("central", &["task", "confirm", "R-54"]);
+    assert_eq!(o.status.code(), Some(1), "a mismatch exits 1");
+    let row = e.ok("central", &["task", "show", "R-54"]);
+    assert_eq!(
+        (&row["payout"]["state"], &row["payout"]["reason"]),
+        (&json!("mismatch"), &json!("payout_mismatch")),
+        "a wrong payout is recorded though the floor is unknown: {row}"
+    );
+}
+
+fn a_ranked_build_not_hired_is_refused_though_the_floor_is_unread() {
+    let e = Env::new("stats-502-ranked-hire");
+    use_ranked(&e, "3");
+    merge_enabled(&e);
+    ranked_built(&e, "RV", Some(OTHER), OTHER);
+    stats_502(&e.market(), REVIEWER, "always");
+    let o = accept(&e, "RV", &[]);
+    let x = line(&o);
+    assert_eq!(o.status.code(), Some(1), "{x}");
+    let failed = x["proof"]["failed"].as_array().cloned().unwrap_or_default();
+    assert!(
+        failed.contains(&json!("winner_hired")) && failed.contains(&json!("rank_floor_cleared")),
+        "the hire is still checked: {x}"
+    );
+}
+
+fn an_unpaid_task_unread_at_confirm_sends_nothing() {
+    let e = Env::new("stats-unread-unpaid");
+    e.use_reviewed_market();
+    let handle = e.reviewed_task("T-U", |_| {});
+    let mut m = adapter_mock::load(&e.reviewed(), &handle);
+    m["reviewer_trust"] = json!({"unread": "taskmarket agents get: Request failed (502)"});
+    adapter_mock::save(&e.reviewed(), &handle, &m);
+    let x = e.refusal(&["task", "confirm", "T-U"]);
+    assert_eq!(x["reason"], "floor_unknown", "{x}");
+    assert!(e.adapter_calls("confirm").is_empty(), "nothing is sent");
+    let row = e.ok("central", &["task", "show", "T-U"]);
+    assert!(row["payout"].is_null(), "{row}");
+}
+
+fn a_persistent_stats_502_on_a_panel_is_floor_unknown() {
+    let e = Env::new("stats-502-panel");
+    use_panel(&e, "3");
+    let (run, sub) = panel_run(&e, "P-50");
+    panel_delivers(
+        &e,
+        &run,
+        &[
+            (PANEL[0], whole(&sub)),
+            (PANEL[1], whole(&sub)),
+            (PANEL[2], whole(&sub)),
+        ],
+    );
+    stats_502(&e.market(), PANEL[1], "always");
+    let c = e.ok("central", &["task", "collect", "P-50"]);
+    let o = settle(&e, &panel_settlement(&e, "P-50", &PANEL, &sub));
+    let report = line(&o);
+    assert_eq!(o.status.code(), Some(1), "{c}\n{report}");
+    let reason = report["next_action_reason"].as_str().unwrap();
+    assert!(
+        reason.starts_with("floor_unknown: the floor couldn't be checked")
+            && reason.contains("502"),
+        "not reviewer_below_floor: {reason}"
     );
 }
 

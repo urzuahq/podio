@@ -16,7 +16,7 @@ use super::super::review::{Floor, ReviewerTrust, REVIEWER_BELOW_FLOOR};
 use super::super::strategy::{TaskMarket, ROUNDS_PER_TASK};
 use super::{
     base_units, cli, decimal, entries, lower, market, payout, posting, state_of, task_and_entries,
-    token, trust_of, Posting, DESCRIPTION_MAX,
+    token, trust_of, trust_or_unread, Posting, DESCRIPTION_MAX,
 };
 
 mod ranked;
@@ -1221,7 +1221,7 @@ fn panel_review(
             "reviewer": wallet, "review_submission": latest.map(|s| s["id"].clone()),
             "verdict": verdict, "submission": submission, "no_vote": no_vote,
             "winners": pairs.as_deref().map(winners), "entered": entered,
-            "trust": trust_of(tm, wallet, limit)?,
+            "trust": trust_or_unread(tm, wallet, limit)?,
         }));
     }
     let agreement = votes
@@ -1388,7 +1388,7 @@ fn collect_work(tm: &TaskMarket, run: &str, r: Run, request: &Value, limit: Dura
             .map(str::to_string)
     });
     let reviewer_trust = match read {
-        Some(rv) => trust_of(tm, &rv, limit)?,
+        Some(rv) => trust_or_unread(tm, &rv, limit)?,
         None => Value::Null,
     };
     let won = review["submission"]

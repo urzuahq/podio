@@ -556,7 +556,9 @@ fn finality(task: &Value) -> Value {
 /// `trackRecord`, rating out of 5 and null while too few requesters rated it. Null when the
 /// market reports no `trackRecord`, so the floor isn't shown to be met.
 fn trust_of(tm: &TaskMarket, reviewer: &str, limit: Duration) -> Reply {
-    let stats = cli(tm, &["agents", "get", reviewer], None, limit)?;
+    let stats = retried(&STATS_BACKOFF, || {
+        cli(tm, &["agents", "get", reviewer], None, limit)
+    })?;
     let record = &stats["trackRecord"];
     let Some(completed_jobs) = record["completedJobs"].as_u64() else {
         return Ok(Value::Null);
@@ -574,6 +576,69 @@ fn trust_of(tm: &TaskMarket, reviewer: &str, limit: Duration) -> Reply {
             "averageRating": stats["averageRating"],
         },
     }))
+}
+
+/// The waits between the three tries of a stats read.
+const STATS_BACKOFF: [Duration; 2] = [Duration::from_millis(250), Duration::from_millis(750)];
+
+/// `read`, tried again after each wait in `backoff` while the market can't be reached; a timeout
+/// isn't tried again, so a stats read never waits more than one limit.
+fn retried(backoff: &[Duration], mut read: impl FnMut() -> Reply) -> Reply {
+    let mut waits = backoff.iter();
+    loop {
+        match read() {
+            Err(r) if unreachable(&r) => match waits.next() {
+                Some(w) => std::thread::sleep(*w),
+                None => return Err(r),
+            },
+            done => return done,
+        }
+    }
+}
+
+/// A transport error or a 5xx: `detail.status`, or a status in an anchored form such as
+/// `(502)`, `status 502` or `"code":502`, never a bare number that could be an amount or an
+/// address.
+fn unreachable(r: &Refusal) -> bool {
+    static STATUS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r#"(?i)(failed \((5\d\d|429)\)|status(?: code)?:? (5\d\d|429)\b|"code":\s*(5\d\d|429)\b)"#,
+        )
+            .expect("a valid pattern")
+    });
+    let m = r.message.to_ascii_lowercase();
+    r.detail["status"]
+        .as_u64()
+        .is_some_and(|s| s == 429 || (500..600).contains(&s))
+        || STATUS.is_match(&r.message)
+        || [
+            "bad gateway",
+            "too many requests",
+            "service unavailable",
+            "gateway timeout",
+            "application failed to respond",
+            "econnreset",
+            "econnrefused",
+            "etimedout",
+            "fetch failed",
+            "network error",
+        ]
+        .iter()
+        .any(|k| m.contains(k))
+}
+
+/// A failure to reach the market rather than its answer: [`unreachable`], or a timeout.
+pub(crate) fn transient(r: &Refusal) -> bool {
+    unreachable(r) || r.message.contains("timed out")
+}
+
+/// [`trust_of`], or `{"unread": <error>}` when the market couldn't be reached, so the floor
+/// reads as unknown rather than unmet.
+pub(crate) fn trust_or_unread(tm: &TaskMarket, who: &str, limit: Duration) -> Reply {
+    match trust_of(tm, who, limit) {
+        Err(r) if transient(&r) => Ok(json!({ "unread": r.message })),
+        other => other,
+    }
 }
 
 /// `task get` and `task submissions` for one task.
@@ -603,7 +668,7 @@ fn collect(tm: &TaskMarket, handle: &str, limit: Duration) -> Reply {
     let (submissions, deliverable) = entries(&subs, won.as_deref());
     let review = review_of(&task, won.as_deref());
     let reviewer_trust = match review["reviewer"].as_str() {
-        Some(reviewer) => trust_of(tm, reviewer, limit)?,
+        Some(reviewer) => trust_or_unread(tm, reviewer, limit)?,
         None => Value::Null,
     };
     let payout = payout(&task, token(&tm.network)?);
@@ -768,6 +833,116 @@ fn revise(tm: &TaskMarket, request: &Value, limit: Duration) -> Reply {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_live_evaluator_is_checked_against_the_named_one() {
+        use crate::tasks::review::{evaluator_named, EVALUATOR_NOT_NAMED};
+        let task: Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/evaluator-task-live.json"
+        ))
+        .unwrap();
+        let acted = review_of(&task, None)["reviewer"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let c = super::super::proof::Checks::default();
+        assert_eq!(
+            evaluator_named(&acted.to_ascii_lowercase(), &acted, &c),
+            Ok(())
+        );
+        assert_eq!(c.get("evaluator_named"), Some(true));
+        let other = "0x00000000000000000000000000000000000000e1";
+        let c = super::super::proof::Checks::default();
+        let r = evaluator_named(other, &acted, &c).unwrap_err();
+        assert_eq!(r.reason, EVALUATOR_NOT_NAMED);
+        assert!(
+            r.message.contains(&acted) && r.message.contains(other),
+            "{}",
+            r.message
+        );
+        assert_eq!(c.get("evaluator_named"), Some(false));
+    }
+
+    #[test]
+    fn a_stats_read_is_retried_only_while_the_market_is_unreachable() {
+        use std::cell::Cell;
+        let none = [Duration::ZERO; 2];
+        let tries = Cell::new(0);
+        let flaky = || {
+            tries.set(tries.get() + 1);
+            if tries.get() < 3 {
+                Err(Refusal::new(
+                    "taskmarket agents get: Request failed with status 502",
+                ))
+            } else {
+                Ok(json!({"ok": 1}))
+            }
+        };
+        assert_eq!(retried(&none, flaky).unwrap(), json!({"ok": 1}));
+        assert_eq!(tries.get(), 3);
+
+        tries.set(0);
+        let down = || {
+            tries.set(tries.get() + 1);
+            Err(Refusal::new("taskmarket agents get: timed out after 5s"))
+        };
+        let timed_out = retried(&none, down).unwrap_err();
+        assert_eq!(tries.get(), 1, "a timeout isn't tried again");
+        assert!(
+            transient(&timed_out),
+            "but it is still the market unreached"
+        );
+
+        tries.set(0);
+        let gone = || {
+            tries.set(tries.get() + 1);
+            Err(Refusal::new("taskmarket agents get: Bad Gateway"))
+        };
+        assert!(retried(&none, gone).is_err());
+        assert_eq!(tries.get(), 3, "three attempts in all");
+
+        tries.set(0);
+        let refused = || {
+            tries.set(tries.get() + 1);
+            Err(Refusal::new("taskmarket agents get: Agent not found (404)"))
+        };
+        assert!(retried(&none, refused).is_err());
+        assert_eq!(tries.get(), 1, "a 4xx answer isn't retried");
+
+        tries.set(0);
+        let unknown = || {
+            tries.set(tries.get() + 1);
+            Err(Refusal::new(
+                "taskmarket agents get 0xa512bc00000000000000000000000000000000e1: not found",
+            ))
+        };
+        assert!(retried(&none, unknown).is_err());
+        assert_eq!(tries.get(), 1, "a wallet's hex digits aren't a status");
+
+        for answer in [
+            "taskmarket agents get: no agent 0x5120000000000000000000000000000000000501",
+            "taskmarket agents get: rating 4.512 out of range",
+            "taskmarket agents get: reward 550 USDC is over the cap",
+            "taskmarket agents get: over the cap (550)",
+            "taskmarket agents get: can't run taskmarket: not found",
+            "taskmarket agents get printed no result: oops",
+        ] {
+            assert!(!transient(&Refusal::new(answer)), "{answer}");
+        }
+        for down in [
+            "taskmarket agents get: GET /api/agents/0xab failed (502): {\"status\":\"error\",\"code\":502,\"message\":\"Application failed to respond\"}",
+            "taskmarket agents get: GET /api/agents/0xab failed (429): Too Many Requests",
+            "taskmarket agents get: Request failed (503)",
+            "taskmarket agents get: Request failed with status code 500",
+            r#"taskmarket agents get: {"code":502,"message":"x"}"#,
+            "taskmarket agents get: Application failed to respond",
+        ] {
+            assert!(transient(&Refusal::new(down)), "{down}");
+        }
+        let mut with_status = Refusal::new("taskmarket agents get: failed");
+        with_status.detail = json!({"status": 504});
+        assert!(transient(&with_status));
+    }
+
     #[test]
     fn a_live_finalized_evaluator_task_is_a_final_approve() {
         let task: Value = serde_json::from_str(include_str!(
