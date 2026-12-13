@@ -792,6 +792,8 @@ fn market_of(reply: &Value) -> Map<String, Value> {
         .unwrap_or_default();
     let state = if reply["market"]["cancel_pending"] == true {
         json!("cancel_pending")
+    } else if reply["market"]["loop"]["state"] == "loop_failed" {
+        json!("loop_failed")
     } else {
         reply["state"].clone()
     };
@@ -1107,7 +1109,9 @@ fn collect(id: &str, proof: bool, ctx: &Ctx) -> Result<(), Failure> {
     }
     out(&json!({
         "ok": true, "id": id, "attempt": row["attempt"], "strategy": strategy.name,
-        "handle": handle, "state": row["state"], "market_state": market_state,
+        "handle": handle, "state": row["state"],
+        "market_state": if row["market"]["state"] == "loop_failed" { json!("loop_failed") } else { json!(market_state) },
+        "loop": row["market"].get("loop"),
         "settlement": settlement, "settle": settle,
         "deliverable": row["deliverable"], "candidates": row["candidates"],
         "payout": reply["payout"], "review": row.get("review"), "panel": row.get("panel"),

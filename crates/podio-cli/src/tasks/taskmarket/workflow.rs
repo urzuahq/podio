@@ -789,11 +789,55 @@ fn run_of_view(view: Value, request: &Value) -> Result<Run, Refusal> {
 }
 
 fn run_market(run: &Run) -> Value {
-    json!({
+    let mut m = json!({
         "run": run.view["run"]["runId"], "run_status": run.view["run"]["status"],
         "next": run.view["nextAction"]["message"],
         "work_task": run.work, "review_task": run.review, "work_tasks": run.works,
-    })
+    });
+    if let Some(l) = loop_state(&run.view) {
+        m["loop"] = l;
+    }
+    m
+}
+
+/// The run's `loop` step as the market reports it, when the run has one. `loop_failed` is a run
+/// that ended `failed`, with the market's reason; `round_failed` a live run whose outline reads
+/// the loop as failed because one of its rounds ended unaccepted, which a chained loop does each
+/// time a work task runs out of revisions.
+fn loop_state(view: &Value) -> Option<Value> {
+    let outline = view["outline"]
+        .as_array()?
+        .iter()
+        .find(|s| s["stepId"] == "loop" && s["pattern"] == "reviewLoop")?;
+    let failed: Vec<Value> = view["steps"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|s| s["status"] == "failed")
+        .map(|s| json!({"key": s["key"], "task": s["taskId"], "verdict": s["verdict"], "reason": s["reason"]}))
+        .collect();
+    let run_status = view["run"]["status"].as_str().unwrap_or_default();
+    let outline_status = outline["status"].as_str().unwrap_or_default();
+    let state = match (run_status, outline_status) {
+        ("failed", _) => "loop_failed",
+        (s, "failed") if RUN_LIVE.contains(&s) => "round_failed",
+        (_, s) => s,
+    };
+    let reason = view["run"]["reason"]
+        .as_str()
+        .filter(|r| !r.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            failed
+                .last()
+                .and_then(|f| f["reason"].as_str())
+                .map(str::to_string)
+        })
+        .filter(|_| state == "loop_failed" || state == "round_failed");
+    Some(json!({
+        "state": state, "outline_status": outline["status"], "reason": reason,
+        "failed_steps": failed, "next": view["nextAction"]["message"],
+    }))
 }
 
 /// The run statuses of a run still going.
