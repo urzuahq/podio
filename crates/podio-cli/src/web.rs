@@ -340,7 +340,8 @@ impl App {
         ratio.is_some_and(|r| r * 100.0 < reserve as f64)
     }
 
-    fn build_once(&self) -> Result<(), String> {
+    /// Builds the page and returns `page.github_every`, read from the same store snapshot.
+    fn build_once(&self) -> Result<i64, String> {
         let store = self.ctx.open_read_only()?;
         let now = clock::now_secs();
         let (mut doc, status, headline, every, paused) = {
@@ -383,7 +384,7 @@ impl App {
         if new {
             self.changed.send_replace(version);
         }
-        Ok(())
+        Ok(every)
     }
 
     /// Rebuilds when the store changes, when GitHub is due, or when an action asks.
@@ -392,22 +393,18 @@ impl App {
         std::thread::spawn(move || {
             let mut seen = None;
             let mut last = 0;
+            let mut every = 60;
             loop {
                 let marker = app
                     .ctx
                     .open_read_only()
                     .ok()
                     .and_then(|s| Some((s.version().ok()?, s.last_event_id().ok()?)));
-                let every = app
-                    .ctx
-                    .open_read_only()
-                    .ok()
-                    .and_then(|s| s.read().ok())
-                    .map_or(60, |st| secs(&st, "page.github_every", 60));
                 let now = clock::now_secs();
                 if marker != seen || now - last >= every {
-                    if let Err(e) = app.build_once() {
-                        eprintln!("podio serve: can't build the page: {e}");
+                    match app.build_once() {
+                        Ok(e) => every = e,
+                        Err(e) => eprintln!("podio serve: can't build the page: {e}"),
                     }
                     seen = marker;
                     last = now;
