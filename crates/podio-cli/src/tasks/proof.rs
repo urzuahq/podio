@@ -231,10 +231,19 @@ pub(crate) fn view(
             json!(row["candidates"].as_array().map_or(0, Vec::len))
         };
         proof["payout"]["match"] = json!("the award's worker and submission, full reward");
+        let named = review::named_for_row(row, strategy.ok_or("no strategy was resolved"));
+        let check = match checks.get("evaluator_named") {
+            Some(true) => "passed",
+            Some(false) => "failed",
+            None if matches!(&named, Ok(n) if n.wallet.is_none()) => "unnamed",
+            None => "not_checked",
+        };
         proof["review"]["evaluator"] = json!({
-            "named": strategy.and_then(review::named_evaluator),
+            "named": named.as_ref().ok().and_then(|n| n.wallet.clone()),
+            "source": named.as_ref().ok().map(|n| n.source),
             "acted": review["reviewer"],
             "matches": checks.get("evaluator_named"),
+            "check": check,
         });
     }
     if review::is_ranked(row) {

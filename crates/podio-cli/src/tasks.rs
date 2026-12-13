@@ -632,6 +632,7 @@ fn dispatch(
         "reward": task.reward.as_ref().map(|r| json!({"amount": r.amount, "currency": r.currency})),
         "state": "dispatched", "deliverable": null, "reviewer": null, "payout_ref": null,
         "market": market, "class": task.class, "review_policy": policy,
+        "evaluator": match provider { strategy::Provider::TaskMarket(tm) => json!(tm.evaluator), strategy::Provider::Command(_) => Value::Null },
         "project": match provider { strategy::Provider::TaskMarket(tm) => json!(tm.project), strategy::Provider::Command(_) => Value::Null },
         "network": pinned.map(|(n, _)| n), "token": pinned.map(|(_, t)| t),
         "network_override": network.is_some(),
@@ -689,7 +690,7 @@ fn show(id: &str, ctx: &Ctx) -> Result<(), Failure> {
         .ok()
         .and_then(|s| review::named_evaluator(&s).map(str::to_string));
     if let (Some(o), Some(e)) = (row.as_object_mut(), named) {
-        o.insert("evaluator".into(), json!(e));
+        o.entry("evaluator").or_insert_with(|| json!(e));
     }
     out(&row);
     Ok(())
@@ -898,28 +899,29 @@ pub(crate) fn strategy_for_row(row: &Value, meta: &Map<String, Value>) -> Result
 
 /// The panel review of `row` as its provider reports it now, for `podio settle` to check each
 /// member's record against the floor.
-pub(crate) fn reread_panel(row: &Value, meta: &Map<String, Value>) -> Result<Value, String> {
-    let strategy = strategy::for_row(row, meta)?;
-    let provider = strategy
-        .provider
-        .as_ref()
-        .ok_or_else(|| format!("{} has no adapter to re-read the panel from", strategy.name))?;
+pub(crate) fn reread_panel(row: &Value, meta: &Map<String, Value>) -> Result<Value, Refusal> {
+    let strategy = strategy::for_row(row, meta).map_err(Refusal::new)?;
+    let provider = strategy.provider.as_ref().ok_or_else(|| {
+        Refusal::new(format!(
+            "{} has no adapter to re-read the panel from",
+            strategy.name
+        ))
+    })?;
     let handle = row["handle"]
         .as_str()
         .filter(|h| !h.is_empty())
-        .ok_or("the task has no handle")?;
+        .ok_or_else(|| Refusal::new("the task has no handle"))?;
     let reply = adapter::call(
         provider,
         Verb::Collect,
         &adapter::collect_request(handle, row),
         strategy.timeout,
-    )
-    .map_err(|r| r.message)?;
+    )?;
     reply
         .get("panel")
         .filter(|p| p.is_object())
         .cloned()
-        .ok_or_else(|| "the provider reported no panel review".to_string())
+        .ok_or_else(|| Refusal::new("the provider reported no panel review"))
 }
 
 /// The settlement a delegator files for an approved review: the chosen submission's worker and
@@ -999,7 +1001,7 @@ fn collect_proof(
         &|| {
             panel
                 .clone()
-                .ok_or_else(|| "the provider reported no panel review".to_string())
+                .ok_or_else(|| Refusal::new("the provider reported no panel review"))
         },
         &checks,
     );

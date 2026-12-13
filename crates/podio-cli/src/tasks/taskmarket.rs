@@ -581,12 +581,13 @@ fn trust_of(tm: &TaskMarket, reviewer: &str, limit: Duration) -> Reply {
 /// The waits between the three tries of a stats read.
 const STATS_BACKOFF: [Duration; 2] = [Duration::from_millis(250), Duration::from_millis(750)];
 
-/// `read`, tried again after each wait in `backoff` while it fails transiently.
+/// `read`, tried again after each wait in `backoff` while the market can't be reached; a timeout
+/// isn't tried again, so a stats read never waits more than one limit.
 fn retried(backoff: &[Duration], mut read: impl FnMut() -> Reply) -> Reply {
     let mut waits = backoff.iter();
     loop {
         match read() {
-            Err(r) if transient(&r) => match waits.next() {
+            Err(r) if unreachable(&r) => match waits.next() {
                 Some(w) => std::thread::sleep(*w),
                 None => return Err(r),
             },
@@ -595,27 +596,23 @@ fn retried(backoff: &[Duration], mut read: impl FnMut() -> Reply) -> Reply {
     }
 }
 
-/// A failure to reach the market rather than its answer: a transport error, a 5xx or a timeout.
-fn transient(r: &Refusal) -> bool {
-    let m = format!(" {} ", r.message.to_ascii_lowercase());
-    let status_5xx = r.detail["status"]
+/// A transport error or a 5xx: `detail.status`, or a status in an anchored form such as
+/// `(502)`, `status 502` or `"code":502`, never a bare number that could be an amount or an
+/// address.
+fn unreachable(r: &Refusal) -> bool {
+    static STATUS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?i)(\(5\d\d\)|status(?: code)?:? 5\d\d\b|"code":\s*5\d\d\b)"#)
+            .expect("a valid pattern")
+    });
+    let m = r.message.to_ascii_lowercase();
+    r.detail["status"]
         .as_u64()
         .is_some_and(|s| (500..600).contains(&s))
-        || m.as_bytes().windows(5).any(|w| {
-            !w[0].is_ascii_alphanumeric()
-                && w[1] == b'5'
-                && w[2].is_ascii_digit()
-                && w[3].is_ascii_digit()
-                && !w[4].is_ascii_alphanumeric()
-        });
-    status_5xx
+        || STATUS.is_match(&r.message)
         || [
-            "timed out",
-            "timeout",
-            "printed no result",
-            "can't run",
             "bad gateway",
             "service unavailable",
+            "gateway timeout",
             "application failed to respond",
             "econnreset",
             "econnrefused",
@@ -625,6 +622,11 @@ fn transient(r: &Refusal) -> bool {
         ]
         .iter()
         .any(|k| m.contains(k))
+}
+
+/// A failure to reach the market rather than its answer: [`unreachable`], or a timeout.
+pub(crate) fn transient(r: &Refusal) -> bool {
+    unreachable(r) || r.message.contains("timed out")
 }
 
 /// [`trust_of`], or `{"unread": <error>}` when the market couldn't be reached, so the floor
@@ -880,7 +882,19 @@ mod tests {
             tries.set(tries.get() + 1);
             Err(Refusal::new("taskmarket agents get: timed out after 5s"))
         };
-        assert!(retried(&none, down).is_err());
+        let timed_out = retried(&none, down).unwrap_err();
+        assert_eq!(tries.get(), 1, "a timeout isn't tried again");
+        assert!(
+            transient(&timed_out),
+            "but it is still the market unreached"
+        );
+
+        tries.set(0);
+        let gone = || {
+            tries.set(tries.get() + 1);
+            Err(Refusal::new("taskmarket agents get: Bad Gateway"))
+        };
+        assert!(retried(&none, gone).is_err());
         assert_eq!(tries.get(), 3, "three attempts in all");
 
         tries.set(0);
@@ -900,6 +914,27 @@ mod tests {
         };
         assert!(retried(&none, unknown).is_err());
         assert_eq!(tries.get(), 1, "a wallet's hex digits aren't a status");
+
+        for answer in [
+            "taskmarket agents get: no agent 0x5120000000000000000000000000000000000501",
+            "taskmarket agents get: rating 4.512 out of range",
+            "taskmarket agents get: reward 550 USDC is over the cap",
+            "taskmarket agents get: can't run taskmarket: not found",
+            "taskmarket agents get printed no result: oops",
+        ] {
+            assert!(!transient(&Refusal::new(answer)), "{answer}");
+        }
+        for down in [
+            "taskmarket agents get: Request failed (503)",
+            "taskmarket agents get: Request failed with status code 500",
+            r#"taskmarket agents get: {"code":502,"message":"x"}"#,
+            "taskmarket agents get: Application failed to respond",
+        ] {
+            assert!(transient(&Refusal::new(down)), "{down}");
+        }
+        let mut with_status = Refusal::new("taskmarket agents get: failed");
+        with_status.detail = json!({"status": 504});
+        assert!(transient(&with_status));
     }
 
     #[test]

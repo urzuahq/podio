@@ -650,7 +650,8 @@
             }
           ]
         },
-        "project":{"type": ["integer", "null"], "minimum": 1},
+        "evaluator": {"type": ["string", "null"], "minLength": 1},
+        "project": {"type": ["integer", "null"], "minimum": 1},
         "review_reward": {"type": ["string", "null"], "minLength": 1},
         "network": {"type": ["string", "null"], "minLength": 1},
         "token": {"type": ["string", "null"], "minLength": 1},

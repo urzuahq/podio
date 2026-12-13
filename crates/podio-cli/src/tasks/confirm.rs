@@ -342,6 +342,7 @@ fn members_floor(
     members: &[&str],
     panel: &Value,
 ) -> Result<(), Refusal> {
+    let mut unknown = None;
     for &m in members {
         let record = panel["members"]
             .as_array()
@@ -356,9 +357,12 @@ fn members_floor(
                 format!("panel member {m} also entered the work it reviewed"),
             ));
         }
-        floor_met(strategy, class, m, &record["trust"])?;
+        match floor_met(strategy, class, m, &record["trust"]) {
+            Err(r) if r.reason == review::FLOOR_UNKNOWN => unknown = unknown.or(Some(r)),
+            other => other?,
+        }
     }
-    Ok(())
+    unknown.map_or(Ok(()), Err)
 }
 
 /// The market reached a quorum: a panel whose runner refused the review has an unavailable
@@ -1060,9 +1064,14 @@ fn local_checks(
     let first = first.and_then(|()| ranking_held(&run.strategy, row, &row["ranking"], p, c));
     let first = first.and_then(|()| {
         if row["finality"].is_object() {
-            review::named_evaluator(&run.strategy)
-                .map_or(Ok(()), |n| {
-                    review::evaluator_named(n, text(&row["review"], "reviewer"), c)
+            review::named_for_row(row, Ok(&run.strategy))
+                .map_err(|e| review::Refusal {
+                    reason: review::EVALUATOR_NOT_NAMED,
+                    message: e,
+                })
+                .and_then(|n| match n.wallet {
+                    Some(w) => review::evaluator_named(&w, text(&row["review"], "reviewer"), c),
+                    None => Ok(()),
                 })
                 .and_then(|()| review::verdict_final(row, c))
                 .map_err(Refusal::from)
@@ -1117,7 +1126,11 @@ fn backstop(
         )
     };
     met.map_err(|r| Refusal {
-        reason: REVIEWER_DROPPED,
+        reason: if r.reason == review::FLOOR_UNKNOWN {
+            review::FLOOR_UNKNOWN
+        } else {
+            REVIEWER_DROPPED
+        },
         message: format!("re-read just before paying: {}", r.message),
         detail: r.detail,
     })?;
