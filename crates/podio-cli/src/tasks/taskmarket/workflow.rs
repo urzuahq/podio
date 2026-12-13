@@ -812,16 +812,12 @@ fn loop_state(view: &Value) -> Option<Value> {
         .flatten()
         .filter(|s| s["status"] == "failed")
         .collect();
-    let when = |s: &Value| {
-        s["endedAt"]
-            .as_str()
-            .or(s["decidedAt"].as_str())
-            .or(s["openedAt"].as_str())
-            .map(str::to_string)
-    };
-    let ordered = steps.iter().all(|s| when(s).is_some());
-    if ordered {
-        steps.sort_by_key(|s| when(s));
+    let field = ["endedAt", "decidedAt", "openedAt"]
+        .into_iter()
+        .find(|f| steps.iter().all(|s| s[*f].is_string()));
+    let ordered = field.is_some();
+    if let Some(f) = field {
+        steps.sort_by_key(|s| s[f].as_str().map(str::to_string));
     }
     let failed: Vec<Value> = steps
         .iter()
@@ -848,8 +844,12 @@ fn loop_state(view: &Value) -> Option<Value> {
         })
         .filter(|_| matches!(state, "loop_failed" | "run_failed" | "round_failed"));
     let note = match state {
-        "round_failed" => json!("the outline counts an ended round as failed; the run is still running and later rounds continue"),
-        "loop_failed" | "run_failed" => json!("the run ended failed; the owner decides between cancel and acting on the market"),
+        "round_failed" => {
+            json!("the outline counts an ended round as failed; the run is still running")
+        }
+        "loop_failed" | "run_failed" => {
+            json!("the run ended failed; the owner decides between cancel and acting on the market")
+        }
         _ => Value::Null,
     };
     Some(json!({
