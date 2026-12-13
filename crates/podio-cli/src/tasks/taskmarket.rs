@@ -602,11 +602,11 @@ fn transient(r: &Refusal) -> bool {
         .as_u64()
         .is_some_and(|s| (500..600).contains(&s))
         || m.as_bytes().windows(5).any(|w| {
-            !w[0].is_ascii_digit()
+            !w[0].is_ascii_alphanumeric()
                 && w[1] == b'5'
                 && w[2].is_ascii_digit()
                 && w[3].is_ascii_digit()
-                && !w[4].is_ascii_digit()
+                && !w[4].is_ascii_alphanumeric()
         });
     status_5xx
         || [
@@ -890,6 +890,16 @@ mod tests {
         };
         assert!(retried(&none, refused).is_err());
         assert_eq!(tries.get(), 1, "a 4xx answer isn't retried");
+
+        tries.set(0);
+        let unknown = || {
+            tries.set(tries.get() + 1);
+            Err(Refusal::new(
+                "taskmarket agents get 0xa512bc00000000000000000000000000000000e1: not found",
+            ))
+        };
+        assert!(retried(&none, unknown).is_err());
+        assert_eq!(tries.get(), 1, "a wallet's hex digits aren't a status");
     }
 
     #[test]
