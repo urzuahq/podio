@@ -242,7 +242,9 @@ pub(crate) fn view(
             "named": named.as_ref().ok().and_then(|n| n.wallet.clone()),
             "source": named.as_ref().ok().map(|n| n.source),
             "acted": review["reviewer"],
-            "matches": checks.get("evaluator_named"),
+            "matches": named.as_ref().ok().and_then(|n| n.wallet.as_deref()).map(|w| {
+                review["reviewer"].as_str().is_some_and(|a| a.eq_ignore_ascii_case(w))
+            }),
             "check": check,
         });
     }
