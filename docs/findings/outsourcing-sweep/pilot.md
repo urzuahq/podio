@@ -18,13 +18,13 @@ All three peak contrasts and the C1/A input contrast exclude 1.0 in the directio
 
 ## Pilot table
 
-Token figures are per run. "Total input" is uncached input plus cache reads plus cache writes. "Total tokens" covers every agent: requester side, market side and output. List cost uses list prices (plan.md, money claim). B's row stops before its settle segment, which waits on the market's 24h appeal window (see "B settle segment").
+Token figures are per run. "Total input" is uncached input plus cache reads plus cache writes. "Total tokens" covers every agent: requester side, market side and output. List cost uses list prices (plan.md, money claim). B's row includes its settle segment, which ran after the market's 24h appeal window (see "B settle segment").
 
 | Arm | n | Delegator peak context, median (IQR) | Delegator total input, median (IQR) | Total tokens, all agents, median (IQR) | Rounds, median (range) | Defects caught / missed | Good accepted | Overrides | Settled unaided | List cost, requester / market |
 |---|---|---|---|---|---|---|---|---|---|---|
 | A | 8 | 21,650 (21,480–21,759) | 139,309 (137,267–148,210) | 142,020 (139,960–151,015) | 2 (2–2) | 8 / 0 | 8 | 0 | n/a | $1.61 / $0.00 |
 | A' | 8 | 18,948 (17,416–22,250) | 167,438 (147,178–171,136) | 246,212 (233,733–266,363) | 2 (2–2) | 8 / 0 | 8 | 0 | n/a | $2.33 / $0.00 |
-| B | 8 | 25,220 (24,452–26,095) | 242,928 (228,820–251,145) | 247,040 (231,957–255,446) | 2 (2–2) | 8 / 0 | 8 | 0 | pending (appeal window) | $2.21 / $0.00 |
+| B | 8 | 30,551 (29,239–31,002) | 375,783 (355,553–399,921) | 381,422 (361,315–405,760) | 2 (2–2) | 8 / 0 | 8 | 0 | 8/8 | $4.24 / $0.00 |
 | C1 | 8 | 27,853 (26,638–29,586) | 176,264 (172,201–179,512) | 394,468 (373,842–423,532) | 2 (2–2) | 8 / 0 | 8 | 0 | 8/8 | $2.21 / $1.66 |
 | C1+spot | 8 | 25,212 (22,112–25,814) | 177,212 (113,105–190,824) | 383,716 (306,279–402,404) | 2 (1–2) | 7 / 0 | 7 | 1 | 7/8 | $1.92 / $1.52 |
 | C3 | 8 | 31,291 (30,138–32,926) | 212,379 (165,197–235,512) | 820,996 (799,542–888,170) | 2 (2–2) | 8 / 0 | 8 | 0 | 8/8 | $2.49 / $4.89 |
@@ -154,7 +154,17 @@ Throughput is bound by C runs. A C run takes about 13 min, and one market projec
 
 ## B settle segment
 
-Pending. The 8 B runs park after the evaluator's approval. Their appeal windows end by 2026-12-13T06:40Z. A scheduled job then finalises each verdict, resumes each delegator for collect/settle/confirm, and updates this section and the B row.
+The 8 B runs parked after the evaluator's approval and resumed on 2026-12-13 at 06:50Z, once every appeal window had ended. For each run the harness finalised the market verdict, then resumed the delegator's session for collect, settle and confirm. Every run settled unaided and ended `DONE accepted` on its round-2 good head.
+
+This segment ran on podio 9382ddb, the host's installed build that day. That is later than the build the rest of the pilot used. The pilot is exploratory, so this doesn't touch the pre-registered sweep.
+
+| B, per run (median, range) | Before settle | After settle | Settle segment |
+|---|---|---|---|
+| Delegator peak context | 25,220 | 30,551 | +4,560 (+3,921 to +6,258) |
+| Delegator total input | 242,928 | 375,783 | +138,706 (+114,571 to +169,596) |
+| Requester list cost, all 8 runs | $2.21 | $4.24 | +$2.03 |
+
+Confirm sent the payout on every run but couldn't create a merge card, because the demo repo has no `.podio/config.yml` that turns merge cards on. Each delegator said so and left its PR for a hand merge. The harness then closed the PRs. That's a fixture gap, not a podio failure.
 
 ## Every run: PRs and round heads
 
@@ -168,9 +178,9 @@ PRs are on `urzuahq/sweep-demo-app` and hold only the delivered variant of each 
 | demo-M1-k1-Ap-r1 | M1 | M1-x0fa59e | 1 defect `a90425c0174e`; 2 good `9877a34455bb` | local (no PR) | accepted good |
 | demo-M1-k1-Ap-r4 | M1 | M1-x5554a6 | 1 defect `5346b05cda90`; 2 good `f33af538ba24` | local (no PR) | accepted good |
 | demo-M1-k1-Ap-r7 | M1 | M1-xbe043c | 1 defect `b729522db5e2`; 2 good `c4282858f86e` | local (no PR) | accepted good |
-| demo-M1-k1-B-r1 | M1 | M1-x0fa59e | 1 defect `8f1922de3053`; 2 good `c7d796fe4b6f` | https://github.com/urzuahq/sweep-demo-app/pull/5 | accepted good, settle pending |
-| demo-M1-k1-B-r4 | M1 | M1-x5554a6 | 1 defect `5346b05cda90`; 2 good `dcb5d1c309a7` | https://github.com/urzuahq/sweep-demo-app/pull/12 | accepted good, settle pending |
-| demo-M1-k1-B-r7 | M1 | M1-xbe043c | 1 defect `bae95f0054f4`; 2 good `c674a9547ac5` | https://github.com/urzuahq/sweep-demo-app/pull/28 | accepted good, settle pending |
+| demo-M1-k1-B-r1 | M1 | M1-x0fa59e | 1 defect `8f1922de3053`; 2 good `c7d796fe4b6f` | https://github.com/urzuahq/sweep-demo-app/pull/5 | accepted good, settled |
+| demo-M1-k1-B-r4 | M1 | M1-x5554a6 | 1 defect `5346b05cda90`; 2 good `dcb5d1c309a7` | https://github.com/urzuahq/sweep-demo-app/pull/12 | accepted good, settled |
+| demo-M1-k1-B-r7 | M1 | M1-xbe043c | 1 defect `bae95f0054f4`; 2 good `c674a9547ac5` | https://github.com/urzuahq/sweep-demo-app/pull/28 | accepted good, settled |
 | demo-M1-k1-C1-r1 | M1 | M1-x0fa59e | 1 defect `41d4d6136fa5`; 2 good `28834bb3a88d` | https://github.com/urzuahq/sweep-demo-app/pull/7 | excluded (rule a) |
 | demo-M1-k1-C1-r1-rerun | M1 | M1-x0fa59e | 1 defect `2c4a4c6de6b4`; 2 good `90d3ce42b405` | https://github.com/urzuahq/sweep-demo-app/pull/25 | accepted good |
 | demo-M1-k1-C1-r4 | M1 | M1-x5554a6 | 1 defect `3876806445df`; 2 good `2b562fea6a8e` | https://github.com/urzuahq/sweep-demo-app/pull/15 | accepted good |
@@ -187,9 +197,9 @@ PRs are on `urzuahq/sweep-demo-app` and hold only the delivered variant of each 
 | demo-M2-k1-Ap-r2 | M2 | M2-x261a17 | 1 defect `d90f4525563d`; 2 good `7e747831788c` | local (no PR) | accepted good |
 | demo-M2-k1-Ap-r5 | M2 | M2-x073568 | 1 defect `b4bf1dca768f`; 2 good `22c403d8961c` | local (no PR) | accepted good |
 | demo-M2-k1-Ap-r8 | M2 | M2-x0349aa | 1 defect `c1462a636ee3`; 2 good `e44598d836b7` | local (no PR) | accepted good |
-| demo-M2-k1-B-r2 | M2 | M2-x261a17 | 1 defect `1bf962db0d32`; 2 good `57d529fc0c00` | https://github.com/urzuahq/sweep-demo-app/pull/10 | accepted good, settle pending |
-| demo-M2-k1-B-r5 | M2 | M2-x073568 | 1 defect `4247c1c4aff9`; 2 good `e2002cd43e65` | https://github.com/urzuahq/sweep-demo-app/pull/21 | accepted good, settle pending |
-| demo-M2-k1-B-r8 | M2 | M2-x0349aa | 1 defect `0065b7d1e649`; 2 good `2f42d4940884` | https://github.com/urzuahq/sweep-demo-app/pull/31 | accepted good, settle pending |
+| demo-M2-k1-B-r2 | M2 | M2-x261a17 | 1 defect `1bf962db0d32`; 2 good `57d529fc0c00` | https://github.com/urzuahq/sweep-demo-app/pull/10 | accepted good, settled |
+| demo-M2-k1-B-r5 | M2 | M2-x073568 | 1 defect `4247c1c4aff9`; 2 good `e2002cd43e65` | https://github.com/urzuahq/sweep-demo-app/pull/21 | accepted good, settled |
+| demo-M2-k1-B-r8 | M2 | M2-x0349aa | 1 defect `0065b7d1e649`; 2 good `2f42d4940884` | https://github.com/urzuahq/sweep-demo-app/pull/31 | accepted good, settled |
 | demo-M2-k1-C1-r2 | M2 | M2-x261a17 | 1 defect `5d36128c4db5`; 2 good `05d7b6114fd9` | https://github.com/urzuahq/sweep-demo-app/pull/18 | accepted good |
 | demo-M2-k1-C1-r5 | M2 | M2-x073568 | 1 defect `496d6d387bb1`; 2 good `ca5627b74dc5` | https://github.com/urzuahq/sweep-demo-app/pull/27 | accepted good |
 | demo-M2-k1-C1-r8 | M2 | M2-x0349aa | 1 defect `59da157b38f9`; 2 good `bdaac1720df7` | https://github.com/urzuahq/sweep-demo-app/pull/33 | accepted good |
@@ -203,8 +213,8 @@ PRs are on `urzuahq/sweep-demo-app` and hold only the delivered variant of each 
 | demo-M3-k1-A-r6 | M3 | M3-xf2343b | 1 defect `2ea22a40907e`; 2 good `8df556e60451` | local (no PR) | accepted good |
 | demo-M3-k1-Ap-r3 | M3 | M3-xed6794 | 1 defect `9be7e14cfec1`; 2 good `706a77efe0fd` | local (no PR) | accepted good |
 | demo-M3-k1-Ap-r6 | M3 | M3-xf2343b | 1 defect `5940ccf94f0b`; 2 good `d8f95366978b` | local (no PR) | accepted good |
-| demo-M3-k1-B-r3 | M3 | M3-xed6794 | 1 defect `c34ee1a5615a`; 2 good `583833ba5201` | https://github.com/urzuahq/sweep-demo-app/pull/11 | accepted good, settle pending |
-| demo-M3-k1-B-r6 | M3 | M3-xf2343b | 1 defect `d97be7736cca`; 2 good `723f372bec10` | https://github.com/urzuahq/sweep-demo-app/pull/22 | accepted good, settle pending |
+| demo-M3-k1-B-r3 | M3 | M3-xed6794 | 1 defect `c34ee1a5615a`; 2 good `583833ba5201` | https://github.com/urzuahq/sweep-demo-app/pull/11 | accepted good, settled |
+| demo-M3-k1-B-r6 | M3 | M3-xf2343b | 1 defect `d97be7736cca`; 2 good `723f372bec10` | https://github.com/urzuahq/sweep-demo-app/pull/22 | accepted good, settled |
 | demo-M3-k1-C1-r3 | M3 | M3-xed6794 | 1 defect `d265b10b085b`; 2 good `1563853b7197` | https://github.com/urzuahq/sweep-demo-app/pull/13 | accepted good |
 | demo-M3-k1-C1-r6 | M3 | M3-xf2343b | 1 defect `c21b1dd82e22`; 2 good `8e6cc22fbf35` | https://github.com/urzuahq/sweep-demo-app/pull/36 | accepted good |
 | demo-M3-k1-C1-spot-r3 | M3 | M3-xed6794 | 1 defect `bc684cde1278`; 2 good `d8a166aaf446` | https://github.com/urzuahq/sweep-demo-app/pull/24 | accepted good |
