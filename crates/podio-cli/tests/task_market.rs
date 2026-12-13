@@ -7259,6 +7259,7 @@ fn a_failed_loop_run_is_collected_as_loop_failed() {
         (&json!("loop_failed"), &json!("mock run reason")),
         "the run's own reason is carried over: {c}"
     );
+    assert_eq!(c["loop"]["trust"], "untrusted_data", "{c}");
     assert!(c["review"].is_null(), "{c}");
     let row = e.ok("central", &["task", "show", "LF"]);
     assert_eq!(

@@ -854,7 +854,7 @@ fn loop_state(view: &Value) -> Option<Value> {
     };
     Some(json!({
         "state": state, "outline_status": outline["status"], "reason": reason, "note": note,
-        "failed_steps": failed, "next": view["nextAction"]["message"],
+        "failed_steps": failed, "next": view["nextAction"]["message"], "trust": "untrusted_data",
     }))
 }
 
