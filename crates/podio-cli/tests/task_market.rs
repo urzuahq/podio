@@ -9515,3 +9515,31 @@ fn an_evaluator_award_among_three_entries_is_the_delivered_head() {
         "no second payment"
     );
 }
+
+fn a_resolved_reject_evaluator_task_has_a_verdict_and_finality_integration() {
+    let e = Env::new("resolved-reject-integration");
+    reviewer_record(&e.market(), REVIEWER, 2, Some(4.75));
+    let id = "RR-1";
+    
+    // 1. Dispatch and review a task normally
+    let work_id = reviewed(&e, id, "standard", "REJECT");
+    
+    // 2. Simulate the market finalization bug (evaluator is cleared)
+    let mut task = mock::load(&e.market(), &work_id).unwrap();
+    task["status"] = serde_json::json!("cancelled");
+    task["phase"] = serde_json::json!("resolved");
+    task["evaluator"] = serde_json::Value::Null;
+    task["appealDeadline"] = serde_json::Value::Null;
+    task["verdictRecord"] = serde_json::json!({
+        "evaluator": REVIEWER,
+        "appealDeadline": "2026-12-12T16:41:32.000Z"
+    });
+    mock::save(&e.market(), &task);
+
+    // 3. Collect proof and assert fallback works
+    let c = e.ok("central", &["task", "collect", id, "--proof"]);
+    let p = &c["proof"];
+    assert_eq!(p["review"]["verdict"], "reject", "{c}");
+    assert_eq!(p["review"]["reviewer"], REVIEWER, "{c}");
+    assert_eq!(p["finality"]["appeal_deadline"], "2026-12-12T16:41:32.000Z", "{c}");
+}
