@@ -15,13 +15,12 @@ use super::super::{
 };
 use super::{
     all_meet_floor, download, id_of, key_for, mismatch, panel, panel_shape, payout_pairs, proposal,
-    review_brief_of, sole_winner, Loop, Run, Unread, FULL_SHARE, RECOMMENDATION, REVIEW, WORK,
+    review_brief_of, sole_winner, Loop, Run, Unread, FULL_SHARE, HIRE_MIN_HOURS, RECOMMENDATION,
+    REVIEW, WORK,
 };
 
 const ENTRIES: &str = "entries";
 const RANK: &str = "rank";
-/// The accept window the market requires of a step that hires one wallet.
-const HIRE_MIN_HOURS: u64 = 72;
 
 /// A counted ranking: every entry best first, and rank 1.
 type Ranks = (Vec<String>, String);

@@ -352,6 +352,10 @@ fn main() {
             loops_reserve_their_worst_case_before_any_payout,
         ),
         (
+            "a_short_chained_loop_hires_for_the_market_accept_window",
+            a_short_chained_loop_hires_for_the_market_accept_window,
+        ),
+        (
             "a_chained_loop_accepts_on_its_second_work_task",
             a_chained_loop_accepts_on_its_second_work_task,
         ),
@@ -1322,6 +1326,12 @@ mod mock {
                     }
                     if rounds > 3 && l["onExhausted"] != "newTask" {
                         return Err("review_loop_revision_rounds: maxRounds past 3 needs onExhausted newTask".into());
+                    }
+                    if l["onExhausted"] == "newTask"
+                        && l["newTaskWorker"] == "same"
+                        && l["work"]["task"]["duration"].as_u64().unwrap_or(0) < 72
+                    {
+                        return Err("api_refused: duration: A hire needs a duration at least as long as its accept window".into());
                     }
                     if let Some(w) = l.get("newTaskWorker") {
                         if w != "same" && w != "open" {
@@ -6956,6 +6966,27 @@ fn chained_delivery(e: &Env, task: &str, k: u64, reply: Option<&Value>) -> Strin
     }
     mock::save(&e.market(), &t);
     id
+}
+
+fn a_short_chained_loop_hires_for_the_market_accept_window() {
+    let e = Env::new("chain-short");
+    use_chain(&e, "6");
+    e.ok(
+        "central",
+        &["config", "set", "strategies.wf.duration", "6h"],
+    );
+    reviewer_record(&e.market(), REVIEWER, 12, Some(4.25));
+    let d = line(&dispatch_wf(&e, "CS-1", &json!({})));
+    assert_eq!(d["ok"], true, "{d}");
+    let steps = &last_document(&e)["steps"];
+    assert_eq!(
+        (
+            &steps["work"]["task"]["duration"],
+            &steps["review"]["task"]["duration"]
+        ),
+        (&json!(72), &json!(6)),
+        "the chained hire gets the market's accept window, the review keeps its hours: {steps}"
+    );
 }
 
 fn a_chained_loop_accepts_on_its_second_work_task() {
