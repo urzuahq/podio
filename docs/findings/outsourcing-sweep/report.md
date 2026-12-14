@@ -395,7 +395,7 @@ One line each, from the current plan. Dates are 2026-12-12 unless shown. "Coordi
 36. 12-13, frozen runs dispatch to project 82 only: the 50-workflow limit left 17 free slots against 14 remaining frozen runs; the main driver restarted with nothing in flight at 14:51:58Z.
 37. 12-13, agent runtime exit at about 16:26Z: all seven drivers and every running session died and were relaunched under systemd; one frozen run in flight (sw-P5-M1-n5-k1-C-r5-postfix) flagged `harness_restart_delay`.
 38. 12-13, sweep cap raised to USD 800 (about 23:00Z), superseded before any driver ran under it.
-39. 12-13, sweep cap raised to USD 1,200 (23:05Z, user approved): exploratory soft stop at USD 1,180; the frozen confirmatory order had completed (130 of 130 rows) before the change.
+39. 12-13, sweep cap raised to USD 1,200 (23:05Z, user approved): from 23:08Z dispatch stops when combined spend plus USD 1.30 per run in flight reaches USD 1,200; the frozen confirmatory order had completed (130 of 130 rows) before the change.
 40. 12-13, market platform runner unfunded (from 23:22Z): seven exploratory attempts failed `runner_unfunded` and are kept and flagged; no confirmatory run was in flight.
 41. 12-13, descriptive flags on five confirmatory rows: `podio_false_refusal` on sw-Q1-M2-k1-C-council-r5-rerun and `dispatch_refused_run_limit` on four NC rows; no classification changes.
 42. 12-14, confirmatory analysis rulings: seven points the pre-registration left open (section 4.2).
