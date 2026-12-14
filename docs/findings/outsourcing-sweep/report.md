@@ -6,6 +6,8 @@
 
 Scope caveat, required by the pre-registration in the headline: the "market" here is our own Claude sessions, run on a testnet, with scripted workers. The reviewer, the council and arm D's evaluator are sessions we ran with the experiment's own rubric and prompts, and the planter and grader are Claude too. Trusting a certificate in this experiment means trusting a sibling session. The results do not carry over to an adversarial or mixed market without a further test.
 
+Read with the social cost line (section 2.3): the saving is in the requester's context, not in total inference. Counting the market reviewers' tokens, total review work is about the same as B's (pooled median ratio 0.976, 95% CI 0.877–1.087).
+
 The headline rule selected this sentence because H1a and H1b were both rejected under Holm (below). The thesis had three falsifiers (H1a or H1b not rejected, H5 falsifying, a tampered certificate settled). None fired.
 
 Sources and status:
@@ -58,19 +60,27 @@ Power is the paired normal approximation (one-sided alpha 0.05/3, 80% power targ
 
 Pairs above the 0.20 line: in the primary H1a, P5 rep 3 is the one pair above it (ratio 0.292), because four dispatch retries after refused dispatches fall in that run's `dispatch` segment (about 106K tokens; see Ambiguities in section 4.2).
 
-### 2.3 Market-side review tokens (required next to every H1 table)
+### 2.3 Market-side review tokens and the social cost line (descriptive)
 
-H1 concerns the requester's context only. Review work moves to the market, so the market-side review tokens are shown beside it. The confirmatory analysis files do not contain a market-side review token figure for the 17 H1 pairs, so this report cannot give the social cost line (C verification plus market-side review tokens, against B verification) for the confirmatory pairs. See "Gaps" in section 5.
+H1 concerns the requester's context only. Review work moves to the market, so the market-side review tokens are shown beside it, in the same token unit. In the family runs these are C's market reviewer sessions (3 to 4 per run); they match the ledger's market totals.
 
-The nearest figures are exploratory medians of market-side review tokens for C runs on the same task family at matching N (exploratory cells, not the confirmatory pairs; each cell is small):
+| | pairs | median C market review tokens per run |
+|---|---|---|
+| H1a | 17 | 540,000 |
+| H1b | 17 | 540,000 |
+| H2 | 18 | 543,010 |
 
-| exploratory cell | n | median C verification | median C requester | median market review |
-|---|---|---|---|---|
-| X2-C-n5 (N = 5) | 2 | 31K | 40K | 443K |
-| X2-C-n10 (N = 10) | 2 | 31K | 40K | 618K |
-| X2-C-sizes (N = 1) | 11 | 31K | 40K | 218K |
+Social cost line, as the pre-registration defines it: (C verification + C market-side review) / B verification, over H1a's pairs. No test.
 
-At N = 5 and N = 10 the market-side review tokens in these cells are one order of magnitude above C's requester-side tokens. The requester-side saving is real as defined; it is not a saving in total inference. In this experiment the market's reviewers are our own sessions, so the market-side cost is not on the requester's bill, and a real market's reward has to cover it.
+| | pairs | median | bootstrap 95% CI |
+|---|---|---|---|
+| pooled | 17 | 0.976 | 0.877–1.087 |
+| N = 5 | 9 | 1.057 | 0.877–1.215 |
+| N = 10 | 8 | 0.892 | 0.778–0.976 |
+
+Per-pair range 0.664–1.440; 8 of 17 pairs are above 1. Seeds `<freeze SHA>|bootstrap|social-cost` (with `|P5` and `|P10` per N).
+
+Reading: the requester's verification falls to about 6% of B's, but the review has moved, not gone. Counting the market reviewers' tokens, total review work across both sides is about the same as B's at N = 5 and about 11% lower at N = 10. In this experiment the market's reviewers are our own sessions, so their cost is not on the requester's bill; in a real market the reward has to cover it.
 
 ### 2.4 Named sensitivity analyses (descriptive)
 
@@ -422,7 +432,7 @@ Ambiguities flagged by the analysis, each settled by a ruling above: the `dispat
 - **H5 depends on the false-rejection count.** C's one false rejection (P5 C-r5) is a podio collect refusal on a transient market read, fixed afterwards; B had none.
 - **Counts are small outside the family.** The exploratory cells are small and unadjusted; each paired ratio above is a descriptive point.
 - **Sensitivity to flagged runs.** The `without_sensitivity_drop` analysis keeps 11, 13 and 14 pairs and still gives p ≤ 0.0005 for every hypothesis.
-- **Market-side review cost is not a confirmatory figure here** (section 2.3).
+- **The saving is requester-side.** Total review tokens across requester and market are about equal to B's (section 2.3); the market-side figure is descriptive, not tested.
 
 ## 5. Spend and reproducibility
 
@@ -444,12 +454,12 @@ List prices from transcripts; judge and scoring from their own logs; measured at
 |---|---|
 | pre-registration (as frozen) | `e68d793d6d5269ba09406e4a471ff70813eec4ffb9f065142990b6667200344d` |
 | `tagger.py` (frozen) | `047ca913170353cdb7873035eed08901e963513a1cb68981ee554d8d889148fc` |
-| `analysis_final.py` | `74c7ba4ddf116e102dd4f112977fbee6f2f798655f501063ce57157062a17ffd` |
+| `analysis_final.py` | `6b7c2089b95bd70c1970080133fd90b557adcbb4afec233c32458a4756aca876` |
 | `analysis-explore.py` | `8c195de26f9a4766aece56a745314ffcfc6ebf10455686135bd031809e2f0d45` |
 | `runs.jsonl` (confirmatory ledger) | `872ee487ab81043ffa1e07e6ac18422f798b94e14dd59215dda98532874b06d9` |
 | `runs-explore.jsonl` | `883bccbd6ae6ed154a788cec20859c2e937db83023ef3fd94e1b56f325b7555a` |
 | `scoring-results.json` | `ead98553fa5a481f2d9419b28b5d16847a7d605f5f9d9b052651f3bd853ddbb4` |
-| `analysis-final.json` | `b457ff79b9b9d49169de6674aa28fcb5236e3c25ed03ea48317c0fb538b90e81` |
+| `analysis-final.json` | `4bff2425f9213bd20d8b2dd55cfaca1686efe6a302077c3e84b36f9de3d45f60` |
 | submission-pool score file (N > 1 picks) | `ad03d8f30c0b88ab3a43450ec67182f74dd5aec42fe6fcb5e398de9fdb310b6b` |
 | transcript manifest (171 input files) | `efd9b4964a3899ce5d416a2f0dbf6fb9d5bda42d98183cc5665573513b87cefa` |
 
@@ -457,5 +467,4 @@ Seed and freeze commit: `f33d3cbee44232d03db7f48916827346c9ab760c`. The independ
 
 ### Gaps
 
-- No confirmatory market-side review token figure for the H1 pairs (section 2.3).
 - Exploratory spend and run counts are as of the cutoff; 25 runs were in flight.
