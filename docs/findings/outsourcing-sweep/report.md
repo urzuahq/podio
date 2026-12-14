@@ -203,6 +203,27 @@ Totals: 306 rows, 268 primary, 244 accepted (all accepted heads correct), 34 exc
 
 The 24 primary rows that did not end accepted are: 6 NC rows (2 caught tamper pushes, 4 refused dispatches); 9 P1 D rows (the certificate carried no evaluator verdict, D's known behaviour at N = 1); 1 P10 D row (sw-P10-M1-n10-k1-D-r8, the sweep's only terminal false rejection: certificate evaluator-not-named-by-strategy; its post-fix re-run was accepted and is reported beside it); 1 P1 B row (dispatch refusal, `harness_wake`); 1 P5 C row (collect refused on a market 502); 5 `review_invalid` C-family rows (P10 C, Q10 C-council, Q1 C+spot, Q1 C-council, R2 C); and 1 Q1 C-council row (`floor_cleared` check failed; podio false refusal, podio#148). Row-level reasons are in `confirm-summary.txt`.
 
+### 2.9 Cell F, the flagship (descriptive)
+
+N = 10, k = 4, task M1, 9 primary reps per arm, every run accepted. F is descriptive by the pre-registration: no test. Medians per run, total tokens, same definitions and frozen tagger as the family (the tagger cross-check passed for every run).
+
+| arm | verification | verification + local reviewer | requester total | market-side review |
+|---|---|---|---|---|
+| A' | 649,324 | 973,203 | 984,825 | |
+| B | 1,341,941 | | 1,619,395 | |
+| C | 53,421 | | 62,671 | 929,840 |
+
+Paired by rep (median, range):
+
+| ratio | median | range |
+|---|---|---|
+| C / B verification | 0.040 | 0.028–0.049 |
+| C / (A' verification + local reviewer) | 0.055 | 0.046–0.067 |
+| C / A' requester total | 0.064 | 0.053–0.077 |
+| social cost: (C verification + C market review) / B verification | 0.78 | 0.51–0.94 |
+
+With four fix rounds, total review work across requester and market is about 22% below B's, against about 1.0 pooled over P5 and P10 (section 2.3).
+
 ## 3. Exploratory results
 
 **PROVISIONAL.** Exploratory runs are still in progress. The figures in this section will change when the last runs end; the confirmatory sections (1, 2, 4.2) are final.
