@@ -329,7 +329,14 @@ Negative controls, exploratory (all C unless stated):
 | vague spec (A', B, C, D) | 1, 1, 2, 1 | 100, 100, 100, 0 | 0 |
 | zero defect (A', B, C, C-council, D) | 1, 1, 2, 1, 1 | all 100.0 | 0 |
 
-Exploratory tamper runs that started (CORRECTED; counts are being regenerated): push tampers were refused by the certificate check before settlement; every payout tamper that reached its check was settled by the accept step and only then refused by the delegator, so none counts as caught (section 2.7). An earlier version of this section counted those payout runs as caught. The confirmatory NC cell is 2 of 2 started runs caught plus 4 dispatch refusals, never 6 of 6; 0 tampered certificates settled. The four NC postfix attempts were refused `runner_unfunded` (section 3.1) and are not evidence.
+Exploratory tamper tally (CORRECTED, cutoff 2026-12-14T02:13:15Z; an earlier version counted the payout runs as caught):
+
+| tamper | faced the tamper | refused by the certificate check before settle | settled, then refused by the delegator | not evaluable |
+|---|---|---|---|---|
+| push | 3 | 3 | 0 | 1 (runner unfunded) |
+| payout | 4 | 0 | 4 | 4 (3 runner unfunded, 1 `review_invalid`) |
+
+Confirmatory NC (frozen): 2 of 2 started runs caught, both push; the 3 payout runs and the push-r2 re-run were refused at dispatch. One more payout re-run is queued. The confirmatory NC cell is 2 of 2 started runs caught plus 4 dispatch refusals, never 6 of 6; 0 tampered certificates settled. The four NC postfix attempts were refused `runner_unfunded` (section 3.1) and are not evidence.
 
 **D by size.** D is a one-shot bounty with no fix round. At sizes S and L every D run has k ≥ 1, so its one submission carries a planted must defect and the right outcome is the evaluator's rejection. Not accepted is the correct result there, by design, not a failure. Evaluator verdicts: REJECT 72, none 1, across 73 runs (L 29, S 44), one delivery per run, 0% accepted, 0 false rejects, 0 must defects let through. D's median market review is 80K to 97K tokens with requester-side verification of about 28K to 30K.
 
