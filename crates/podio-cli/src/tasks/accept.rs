@@ -30,6 +30,52 @@ pub(super) struct Opts<'a> {
     pub checkout: &'a Path,
     pub proof: bool,
     pub dry_run: bool,
+    pub expect: Option<confirm::Expect<'a>>,
+}
+
+/// `--expect-payout`'s value: a plain decimal amount, its trailing fraction zeros dropped.
+pub(super) fn parse_amount(s: &str) -> Result<String, String> {
+    let amount = match s.split_once('.') {
+        Some((whole, frac)) if !frac.is_empty() => {
+            let frac = frac.trim_end_matches('0');
+            if frac.is_empty() {
+                whole.to_string()
+            } else {
+                format!("{whole}.{frac}")
+            }
+        }
+        _ => s.to_string(),
+    };
+    if confirm::units(&amount).is_some() {
+        return Ok(amount);
+    }
+    let digits = amount.split_once('.').map_or(0, |(_, f)| f.len());
+    if crate::settings::is_amount(&amount) && digits > confirm::SCALE {
+        Err(format!(
+            "{s:?} has more than {} decimal places",
+            confirm::SCALE
+        ))
+    } else {
+        Err(format!("{s:?} isn't a plain decimal amount, such as 0.002"))
+    }
+}
+
+/// What the collected row shows already moved: `(paid, sent, already)`, `sent` None when a
+/// payout was started and the market may or may not have taken it.
+fn moved(row: &Value) -> (bool, Option<bool>, bool) {
+    let payout = &row["payout"];
+    match payout["state"].as_str() {
+        Some("sending") => (false, None, false),
+        Some("unverified") => (false, Some(true), false),
+        Some("verified") => (true, Some(false), true),
+        _ if payout["to"].is_string()
+            || row["payout_ref"].as_str().is_some_and(|r| !r.is_empty())
+            || row["ranking"]["payout"]["paid"]["to"].is_string() =>
+        {
+            (true, Some(false), true)
+        }
+        _ => (false, Some(false), false),
+    }
 }
 
 /// What a step refused, as that step said it.
@@ -41,6 +87,7 @@ struct Refused {
     paid: bool,
     /// None when the market may or may not have taken the confirm.
     sent: Option<bool>,
+    already: bool,
 }
 
 impl Refused {
@@ -52,6 +99,7 @@ impl Refused {
             detail: Value::Null,
             paid: false,
             sent: Some(false),
+            already: false,
         }
     }
 
@@ -69,6 +117,7 @@ impl Refused {
             detail: held["detail"].clone(),
             paid: held["paid"] == true,
             sent: Some(held["sent"] == true),
+            already: false,
         }
     }
 }
@@ -149,6 +198,9 @@ impl Accept<'_> {
         let mut extra = Map::new();
         extra.insert("paid".into(), json!(r.paid));
         extra.insert("sent".into(), json!(r.sent));
+        if r.already {
+            extra.insert("already".into(), json!(true));
+        }
         if !r.reason.is_null() {
             extra.insert("reason".into(), r.reason);
         }
@@ -286,6 +338,19 @@ pub(super) fn accept(id: &str, opts: &Opts<'_>, ctx: &Ctx) -> Result<(), Failure
         collected.map_err(|f| a.refused(Refused::said("collect", f, held), None, None, None))?;
     let delivered = proof::delivered_head(&row).map(str::to_string);
     let at = delivered.as_deref();
+    if let Some(e) = &opts.expect {
+        // Before settle, so a mismatch records no settlement and releases no held payout.
+        a.checks
+            .note("payout_expected", e.of_row(&row))
+            .map_err(|r| {
+                let mut refused = Refused::new("settle", r.reason, r.message);
+                refused.detail = r.detail;
+                // A payout the market or an earlier confirm made is reported, never denied.
+                (refused.paid, refused.sent, refused.already) = moved(&row);
+                a.refused(refused, Some(&row), Some(&strategy), at)
+            })?;
+    }
+    let bound = confirm::Bound::of(&row, opts.expect);
     let mut stage = "collected";
     if settled_already(&row) && !opts.dry_run {
         let (draft, _) = settlement_draft(id, &row);
@@ -310,7 +375,8 @@ pub(super) fn accept(id: &str, opts: &Opts<'_>, ctx: &Ctx) -> Result<(), Failure
         && ranking_payout["status"] == "pending"
         && !ranking_payout["paid"]["to"].is_string()
     {
-        let (released, held) = holding(|| confirm::confirm_payout_noting(id, ctx, &a.checks));
+        let (released, held) =
+            holding(|| confirm::confirm_payout_noting(id, ctx, &a.checks, Some(&bound)));
         let stored = a.stored_row();
         let record = stored
             .as_ref()
@@ -336,7 +402,8 @@ pub(super) fn accept(id: &str, opts: &Opts<'_>, ctx: &Ctx) -> Result<(), Failure
             return Err(a.refused(r, stored.as_ref(), Some(&strategy), None));
         }
     }
-    let (confirmed, held) = holding(|| confirm::confirm_noting(id, true, ctx, &a.checks));
+    let (confirmed, held) =
+        holding(|| confirm::confirm_noting(id, true, ctx, &a.checks, Some(&bound)));
     let row = a.stored_row();
     if let Err(f) = confirmed {
         let mut r = Refused::said("confirm", f, held);
