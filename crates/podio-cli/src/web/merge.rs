@@ -31,7 +31,7 @@ const DIFFS_KEPT: usize = 50;
 
 static TRANSIENT: LazyLock<Regex> = LazyLock::new(|| {
     RegexBuilder::new(
-        r"base branch policy prohibits|required status check|is not mergeable: the merge commit cannot|still computing|can't read the PR's base|can't read \\S+'s default branch",
+        r"base branch policy prohibits|required status check|is not mergeable: the merge commit cannot|still computing|can't read the PR's base|can't read \S+'s default branch",
     )
     .case_insensitive(true)
     .build()
@@ -1619,6 +1619,12 @@ mod tests {
     use super::*;
 
     const H: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    #[test]
+    fn only_an_unreadable_default_branch_is_transient() {
+        assert!(TRANSIENT.is_match("can't read o/r's default branch"));
+        assert!(!TRANSIENT.is_match("the default branch is protected"));
+    }
 
     fn stored() -> Value {
         json!({"head": H, "when_green": true, "pending": ["ci"]})
