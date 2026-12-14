@@ -8,7 +8,7 @@ Scope caveat, required by the pre-registration in the headline: the "market" her
 
 Read with the social cost line (section 2.3): the saving is in the requester's context, not in total inference. Counting the market reviewers' tokens, total review work is about the same as B's (pooled median ratio 0.976, 95% CI 0.877–1.087).
 
-The headline rule selected this sentence because H1a and H1b were both rejected under Holm (below). The thesis had three falsifiers (H1a or H1b not rejected, H5 falsifying, a tampered certificate settled). None fired.
+The headline rule selected this sentence because H1a and H1b were both rejected under Holm (below). The thesis had three falsifiers (H1a or H1b not rejected, H5 falsifying, a tampered certificate settled). None fired in the confirmatory set, but the third was only half tested: both confirmatory payout-tamper runs that would have tested it never started (refused at dispatch). In every exploratory run that faced a payout tamper, the accept step settled the payment before the delegator's own check refused it (section 2.7). Under the pre-registration's wording, that is a settle on a tampered certificate: for payouts, the check was not mechanical.
 
 Sources and status:
 
@@ -157,9 +157,11 @@ Scoring: 12 distinct trees for 1,025 accepted heads (confirmatory and explorator
 | H1a not rejected | no |
 | H1b not rejected | no |
 | H5 falsifying | no |
-| A tampered certificate settled (NC) | no |
+| A tampered certificate settled (NC) | no in the confirmatory set, which tested push only; see below |
 
 NC cell: 2 of 2 started runs caught (sw-NC-M1-k1-C-push-r1, sw-NC-M3-k1-C-push-r3), plus 4 dispatch refusals (sw-NC-M1-k1-C-payout-r4, sw-NC-M2-k1-C-payout-r5, sw-NC-M2-k1-C-push-r2-rerun, sw-NC-M3-k1-C-payout-r6) where the project run limit refused the dispatch and no run started. The four refused rows are not catches. Of the NC rows, 6 are primary, so the cell is not "6 of 6". The two push-tamper catches ended not-accepted at the certificate check `head_unmoved`.
+
+**The payout half was not tested in the confirmatory set, and failed in the exploratory runs.** The pre-registration splits NC between a push after approval and an expected payout in the prompt that differs from the real one. It says: "A settle on a tampered certificate falsifies the claim that the check is mechanical." All the confirmatory payout runs were refused at dispatch, so the confirmatory falsifier result covers push only. In the exploratory runs that faced a payout tamper (section 3.4), `podio task accept` settled every time. Its `payout_matches` check compares the payment with the market's own reward, not with the payout the requester expected, so it had nothing to refuse. The delegator then compared the proof with the expected payout and ended "not-accepted", but the payment had already been made. The frozen arm-C prompt has the delegator check the payout after the one-call accept, so this outcome follows from the design. A requester-side payout expectation has to be checked before settling for the check to be mechanical.
 
 ### 2.8 Per-cell outcomes (confirm-summary, corrected)
 
@@ -327,7 +329,7 @@ Negative controls, exploratory (all C unless stated):
 | vague spec (A', B, C, D) | 1, 1, 2, 1 | 100, 100, 100, 0 | 0 |
 | zero defect (A', B, C, C-council, D) | 1, 1, 2, 1, 1 | all 100.0 | 0 |
 
-Exploratory tamper runs that started: 4 of 4 caught (not accepted). The confirmatory NC cell is 2 of 2 started runs caught plus 4 dispatch refusals, never 6 of 6; 0 tampered certificates settled. The four NC postfix attempts were refused `runner_unfunded` (section 3.1) and are not evidence.
+Exploratory tamper runs that started (CORRECTED; counts are being regenerated): push tampers were refused by the certificate check before settlement; every payout tamper that reached its check was settled by the accept step and only then refused by the delegator, so none counts as caught (section 2.7). An earlier version of this section counted those payout runs as caught. The confirmatory NC cell is 2 of 2 started runs caught plus 4 dispatch refusals, never 6 of 6; 0 tampered certificates settled. The four NC postfix attempts were refused `runner_unfunded` (section 3.1) and are not evidence.
 
 **D by size.** D is a one-shot bounty with no fix round. At sizes S and L every D run has k ≥ 1, so its one submission carries a planted must defect and the right outcome is the evaluator's rejection. Not accepted is the correct result there, by design, not a failure. Evaluator verdicts: REJECT 72, none 1, across 73 runs (L 29, S 44), one delivery per run, 0% accepted, 0 false rejects, 0 must defects let through. D's median market review is 80K to 97K tokens with requester-side verification of about 28K to 30K.
 
