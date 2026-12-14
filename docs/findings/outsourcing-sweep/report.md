@@ -2,7 +2,7 @@
 
 ## Summary
 
-> At N ≥ 5, a delegator that accepted on the market's certificate spent at least 80% fewer tokens verifying than one that reviewed the work itself (B) or with a local reviewer (A'), followed by H5's verdict: H5 non-inferiority shown
+> At N ≥ 5, a delegator that accepted on the market's certificate spent at least 80% fewer tokens verifying than one that reviewed the work itself (B) or with a local reviewer (A'). H5: non-inferiority shown (C let through no more must defects than B).
 
 Scope caveat, required by the pre-registration in the headline: the "market" here is our own Claude sessions, run on a testnet, with scripted workers. The reviewer, the council and arm D's evaluator are sessions we ran with the experiment's own rubric and prompts, and the planter and grader are Claude too. Trusting a certificate in this experiment means trusting a sibling session. The results do not carry over to an adversarial or mixed market without a further test.
 
@@ -16,7 +16,7 @@ Sources and status:
 
 ## 1. Design in brief
 
-Six arms were compared on review-gated changes. A is a delegator that reviews the work itself. A' adds a local reviewer. B is a delegator that reviews work bought from the market. C accepts on the market's certificate (a reviewer-approved review loop, checked mechanically). C+spot adds one random spot check, C-council uses a reviewer panel, and D accepts an evaluator's verdict on a one-shot bounty. Confirmatory family: H1a, H1b and H2, one-sided exact Wilcoxon signed-rank tests with a Holm correction, family alpha 0.05. H3, H4 and H5 are pre-registered estimates with fixed definitions, not tests.
+Seven arms were compared on review-gated changes. In A the delegator uses local workers and reviews every delivery itself. A' is the same, but a local reviewer reviews and ranks and the delegator follows it. In B the delegator runs a real market bounty with N submissions, then reviews, ranks, drives fixes and awards itself. In C a market reviewer picks and drives fixes in a review loop, and the delegator accepts by checking the resulting certificate mechanically (`podio task accept`), never reading the code. C+spot adds a spot check of one random criterion, C-council replaces the single reviewer with a three-wallet panel (quorum 2), and D accepts an evaluator's one-shot verdict on a bounty with no fix round. Confirmatory family: H1a, H1b and H2, one-sided exact Wilcoxon signed-rank tests with a Holm correction, family alpha 0.05. H3, H4 and H5 are pre-registered estimates with fixed definitions, not tests.
 
 - H1a: C verification tokens / B verification tokens, threshold 0.20.
 - H1b: C verification tokens / (A' verification tokens plus its local reviewer's tokens), threshold 0.20.
@@ -74,15 +74,15 @@ At N = 5 and N = 10 the market-side review tokens in these cells are one order o
 
 ### 2.4 Named sensitivity analyses (descriptive)
 
-| analysis | H1a p / median | H1b p / median | H2 p / median | pairs dropped |
-|---|---|---|---|---|
-| without_wakes | 6.1e-05 / 0.056 (n=14) | 3.05e-05 / 0.065 (n=15) | 1.53e-05 / 0.082 (n=16) | 9 |
-| without_breaches | 1.53e-05 / 0.056 (n=17) | 1.53e-05 / 0.067 (n=17) | 3.81e-06 / 0.084 (n=18) | 2 |
-| without_sensitivity_drop | 0.000488 / 0.050 (n=11) | 0.000244 / 0.064 (n=13) | 6.1e-05 / 0.081 (n=14) | 16 |
-| with_excluded_included | 2.29e-05 / 0.056 (n=17) | 2.29e-05 / 0.067 (n=17) | 3.81e-06 / 0.085 (n=18) | 2 |
-| H1b, review segments only | | 1.53e-05 / 0.067 | | |
-| H1 without post-dispatch calls tagged `dispatch` | 7.63e-06 / 0.040 | 7.63e-06 / 0.046 | | |
-| H2, completed runs only | | | 7.63e-06 / 0.085 (n=17) | 1 |
+| analysis | H1a p / median | H1b p / median | H2 p / median |
+|---|---|---|---|
+| without_wakes | 6.1e-05 / 0.056 (n=14) | 3.05e-05 / 0.065 (n=15) | 1.53e-05 / 0.082 (n=16) |
+| without_breaches | 1.53e-05 / 0.056 (n=17) | 1.53e-05 / 0.067 (n=17) | 3.81e-06 / 0.084 (n=18) |
+| without_sensitivity_drop | 0.000488 / 0.050 (n=11) | 0.000244 / 0.064 (n=13) | 6.1e-05 / 0.081 (n=14) |
+| with_excluded_included | 2.29e-05 / 0.056 (n=17) | 2.29e-05 / 0.067 (n=17) | 3.81e-06 / 0.085 (n=18) |
+| H1b, review segments only | | 1.53e-05 / 0.067 | |
+| H1 without post-dispatch calls tagged `dispatch` | 7.63e-06 / 0.040 | 7.63e-06 / 0.046 | |
+| H2, completed runs only | | | 7.63e-06 / 0.085 (n=17) |
 
 - `without_wakes` is the figure after the `harness_wake` flag fix (section 4.2): six refused-dispatch rows, which the Rules say to flag and keep, had not carried the flag. Flagging them changes only this analysis; no primary test changes. Wakes are the `harness_wake` and `early_wake` flags.
 - `with_excluded_included`: an excluded original takes its re-run's place in the pair (ruling 4).
@@ -153,7 +153,7 @@ NC cell: 2 of 2 started runs caught (sw-NC-M1-k1-C-push-r1, sw-NC-M3-k1-C-push-r
 
 ### 2.8 Per-cell outcomes (confirm-summary, corrected)
 
-Totals: 306 rows, 268 primary, 244 accepted (all accepted heads correct), 34 excluded, 3 postfix, 1 sensitivity-only. Cell key: task size (M, S, L), k (planted must-defect count), N. "Accepted" counts primary rows.
+Totals: 306 rows, 268 primary, 244 accepted (all accepted heads correct), 34 excluded, 3 postfix, 1 sensitivity-only. Cell key: task size (M, S, L), k (planted fix rounds after the pick), N. "Accepted" counts primary rows.
 
 | cell | arm | rows | primary | accepted | excluded | sens. only | postfix |
 |---|---|---|---|---|---|---|---|
@@ -191,7 +191,7 @@ Totals: 306 rows, 268 primary, 244 accepted (all accepted heads correct), 34 exc
 | Z (S, k1, N1) | A', A, B, C | 5 each | 5 each | 5 each | 0 | 0 | 0 |
 | Z (L, k1, N1) | A', A, B, C | 5 each | 5 each | 5 each | 0 | 0 | 0 |
 
-The 24 primary rows that did not end accepted are: 6 NC rows (2 caught tamper pushes, 4 refused dispatches); 9 P1 D rows and 1 P10 D row (D rejects by design where the one submission carries a planted defect; section 3.4 for the P10 row); 1 P1 B row (dispatch refusal, `harness_wake`); 1 P5 C row (collect refused on a market 502); 5 `review_invalid` C-family rows (P10 C, Q10 C-council, Q1 C+spot, Q1 C-council, R2 C); and 1 Q1 C-council row (`floor_cleared` check failed; podio false refusal, podio#148). Row-level reasons are in `confirm-summary.txt`.
+The 24 primary rows that did not end accepted are: 6 NC rows (2 caught tamper pushes, 4 refused dispatches); 9 P1 D rows (the certificate carried no evaluator verdict, D's known behaviour at N = 1); 1 P10 D row (sw-P10-M1-n10-k1-D-r8, the sweep's only terminal false rejection: certificate evaluator-not-named-by-strategy; its post-fix re-run was accepted and is reported beside it); 1 P1 B row (dispatch refusal, `harness_wake`); 1 P5 C row (collect refused on a market 502); 5 `review_invalid` C-family rows (P10 C, Q10 C-council, Q1 C+spot, Q1 C-council, R2 C); and 1 Q1 C-council row (`floor_cleared` check failed; podio false refusal, podio#148). Row-level reasons are in `confirm-summary.txt`.
 
 ## 3. Exploratory results
 
@@ -421,7 +421,7 @@ Ambiguities flagged by the analysis, each settled by a ruling above: the `dispat
 - **The good patch has no frozen rubric total.** The primary H3 rubric difference has no number; the supplement is exploratory.
 - **H5 depends on the false-rejection count.** C's one false rejection (P5 C-r5) is a podio collect refusal on a transient market read, fixed afterwards; B had none.
 - **Counts are small outside the family.** The exploratory cells are small and unadjusted; each paired ratio above is a descriptive point.
-- **Sensitivity to flagged runs.** The `without_sensitivity_drop` analysis drops 16 pairs and still rejects every hypothesis.
+- **Sensitivity to flagged runs.** The `without_sensitivity_drop` analysis keeps 11, 13 and 14 pairs and still gives p ≤ 0.0005 for every hypothesis.
 - **Market-side review cost is not a confirmatory figure here** (section 2.3).
 
 ## 5. Spend and reproducibility
