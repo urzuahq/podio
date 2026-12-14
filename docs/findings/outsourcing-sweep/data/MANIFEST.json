@@ -1,0 +1,69 @@
+{
+ "_dropped_free_text_keys": [
+  "body",
+  "delegator_final",
+  "description",
+  "error",
+  "findings",
+  "grade",
+  "idempotencyKey",
+  "items",
+  "key",
+  "line",
+  "out",
+  "prompt",
+  "quote",
+  "raw",
+  "rubric_line",
+  "signals",
+  "summary",
+  "text",
+  "why",
+  "worktree"
+ ],
+ "_held_for_release": [
+  "c_total",
+  "d_frozen_total",
+  "d_frozen_totals",
+  "frozen_total",
+  "per_submission",
+  "rank1_must_clean",
+  "rank1_total",
+  "rank1_totals",
+  "rubric_lines",
+  "supplement_scores_end",
+  "supplement_scores_start"
+ ],
+ "analysis-explore.json": {
+  "bytes": 64336,
+  "cutoff": null,
+  "original_sha256": "85a63569de86d394695a5e97cf19377a2018f85478f10b7666e6f87dfcfae72a",
+  "rows": null,
+  "sanitized_sha256": "5850c2e3c104fd1dc5cb1db600628d89ec52f14402aee3e15ed448dbd22362eb",
+  "selection": null
+ },
+ "analysis-final.json": {
+  "bytes": 192198,
+  "cutoff": null,
+  "original_sha256": "4bff2425f9213bd20d8b2dd55cfaca1686efe6a302077c3e84b36f9de3d45f60",
+  "rows": null,
+  "sanitized_sha256": "f715bc89a7bc00ae08d62fd727c2e8fd4ccca5b5bc3b537fb3a81f0a18c059e1",
+  "selection": null
+ },
+ "runs-explore.jsonl": {
+  "bytes": 4269590,
+  "cutoff": "2026-12-14T00:26:27Z",
+  "original_sha256": "883bccbd6ae6ed154a788cec20859c2e937db83023ef3fd94e1b56f325b7555a",
+  "rows": 942,
+  "sanitized_sha256": "2f7ef1161ffd46b83187350991de1bae23ddb73d438aaa16b5af151dfc5f7159",
+  "selection": "last line per run"
+ },
+ "runs.jsonl": {
+  "bytes": 1735985,
+  "cutoff": null,
+  "original_sha256": "872ee487ab81043ffa1e07e6ac18422f798b94e14dd59215dda98532874b06d9",
+  "rows": 377,
+  "sanitized_sha256": "b52cfefc76f47959c1b4d32e5eba26d166cccc37f918e8d1e104f7c55bb2b87b",
+  "selection": "last line per run"
+ }
+}
