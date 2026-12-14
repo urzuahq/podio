@@ -350,6 +350,7 @@ pub(super) fn accept(id: &str, opts: &Opts<'_>, ctx: &Ctx) -> Result<(), Failure
                 a.refused(refused, Some(&row), Some(&strategy), at)
             })?;
     }
+    let bound = confirm::Bound::of(&row, opts.expect);
     let mut stage = "collected";
     if settled_already(&row) && !opts.dry_run {
         let (draft, _) = settlement_draft(id, &row);
@@ -374,7 +375,8 @@ pub(super) fn accept(id: &str, opts: &Opts<'_>, ctx: &Ctx) -> Result<(), Failure
         && ranking_payout["status"] == "pending"
         && !ranking_payout["paid"]["to"].is_string()
     {
-        let (released, held) = holding(|| confirm::confirm_payout_noting(id, ctx, &a.checks));
+        let (released, held) =
+            holding(|| confirm::confirm_payout_noting(id, ctx, &a.checks, Some(&bound)));
         let stored = a.stored_row();
         let record = stored
             .as_ref()
@@ -401,7 +403,7 @@ pub(super) fn accept(id: &str, opts: &Opts<'_>, ctx: &Ctx) -> Result<(), Failure
         }
     }
     let (confirmed, held) =
-        holding(|| confirm::confirm_noting(id, true, ctx, &a.checks, opts.expect));
+        holding(|| confirm::confirm_noting(id, true, ctx, &a.checks, Some(&bound)));
     let row = a.stored_row();
     if let Err(f) = confirmed {
         let mut r = Refused::said("confirm", f, held);

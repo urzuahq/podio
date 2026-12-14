@@ -26,6 +26,7 @@ pub(super) const OVER_BUDGET: &str = "over_budget";
 pub(super) const ALREADY_PAID: &str = "already_paid";
 pub(super) const ALREADY_ACCEPTED: &str = "already_accepted";
 pub(super) const NO_QUORUM: &str = "no_quorum";
+pub(super) const ATTEMPT_CHANGED: &str = "attempt_changed";
 
 /// Decimal places amounts are compared at; a task's reward has at most this many.
 pub(super) const SCALE: usize = 18;
@@ -783,6 +784,54 @@ impl Expect<'_> {
     }
 }
 
+/// The attempt a caller collected, and the payout it expects, that a payout must still match
+/// when the stored row is read again.
+#[derive(Debug, Clone)]
+pub(super) struct Bound<'a> {
+    pub handle: Value,
+    pub attempt: Value,
+    pub content_id: Value,
+    pub expect: Option<Expect<'a>>,
+}
+
+impl<'a> Bound<'a> {
+    pub(super) fn of(row: &Value, expect: Option<Expect<'a>>) -> Self {
+        Bound {
+            handle: row["handle"].clone(),
+            attempt: row["attempt"].clone(),
+            content_id: row["content_id"].clone(),
+            expect,
+        }
+    }
+
+    /// `row` is the same attempt, and its reward the payout expected.
+    fn check(&self, row: &Value, checks: &Checks) -> Result<(), Refusal> {
+        let same = row["handle"] == self.handle
+            && row["attempt"] == self.attempt
+            && row["content_id"] == self.content_id;
+        let attempt = if same {
+            Ok(())
+        } else {
+            Err(Refusal::new(
+                ATTEMPT_CHANGED,
+                format!(
+                    "the stored task is attempt {} ({}), not attempt {} ({}) that was collected; \
+                     nothing was sent",
+                    row["attempt"], row["handle"], self.attempt, self.handle
+                ),
+            ))
+        };
+        match &self.expect {
+            Some(e) => {
+                checks.note("attempt_unchanged", attempt)?;
+                checks.note("payout_expected", e.of_row(row))
+            }
+            // Without an expectation the proof stays as it was unless the attempt changed.
+            None => attempt.inspect_err(|_| checks.mark("attempt_unchanged", false)),
+        }
+    }
+}
+
 /// The pauses before each read of the payout after the market accepts a confirm.
 const READ_BACK: [Duration; 6] = [
     Duration::ZERO,
@@ -1261,11 +1310,16 @@ fn entries_paid(row: &Value, ranking: &Value) -> Result<(), Refusal> {
 /// market's proposal pays exactly rank 1's submission and worker. The build hire is not checked:
 /// the entries are paid for the ranking, whoever builds.
 pub(super) fn confirm_payout(id: &str, ctx: &Ctx) -> Result<(), Failure> {
-    confirm_payout_noting(id, ctx, &Checks::default())
+    confirm_payout_noting(id, ctx, &Checks::default(), None)
 }
 
 /// [`confirm_payout`], noting its checks in `checks`.
-pub(super) fn confirm_payout_noting(id: &str, ctx: &Ctx, checks: &Checks) -> Result<(), Failure> {
+pub(super) fn confirm_payout_noting(
+    id: &str,
+    ctx: &Ctx,
+    checks: &Checks,
+    bound: Option<&Bound<'_>>,
+) -> Result<(), Failure> {
     let (row, strategy, handle) = followed(id, ctx)?;
     if !review::is_ranked(&row) {
         return Err(format!(
@@ -1287,6 +1341,10 @@ pub(super) fn confirm_payout_noting(id: &str, ctx: &Ctx, checks: &Checks) -> Res
         checks,
         strategy,
     };
+    if let Some(b) = bound {
+        b.check(&row, checks)
+            .map_err(|r| run.refused("confirm-payout", &r))?;
+    }
     let fresh = run.reread()?;
     let ranking = &fresh["ranking"];
     let pay = &ranking["payout"];
@@ -1476,7 +1534,7 @@ pub(super) fn confirm_noting(
     proof: bool,
     ctx: &Ctx,
     checks: &Checks,
-    expect: Option<Expect<'_>>,
+    bound: Option<&Bound<'_>>,
 ) -> Result<(), Failure> {
     let (row, strategy, handle) = followed(id, ctx)?;
     if strategy.trust != "review" {
@@ -1502,6 +1560,10 @@ pub(super) fn confirm_noting(
         checks,
     };
     run.payout_read = payout_read(&run.strategy, &row);
+    if let Some(b) = bound {
+        b.check(&row, checks)
+            .map_err(|r| run.refused("confirm", &r))?;
+    }
     let mode = if row["project"].is_null() {
         mode_of(&st.meta, &name)?
     } else {
@@ -1559,12 +1621,6 @@ pub(super) fn confirm_noting(
         .checks
         .note("review_approves_head", pinned(&row))
         .map_err(|r| run.refused("confirm", &r))?;
-    if let Some(e) = expect {
-        // The stored row may hold another reward than the one accept checked after collect.
-        run.checks
-            .note("payout_expected", e.check(&p.amount, &p.currency))
-            .map_err(|r| run.refused("confirm", &r))?;
-    }
     let was = text(&row["payout"], "submission");
     if !was.is_empty() && was != p.submission {
         run.checks.mark("payout_matches", false);
@@ -1992,6 +2048,40 @@ mod tests {
                    "actual": {"amount": "0.001", "currency": "OUSD"}})
         );
         assert!(e("1", None).check("", "USDC").is_err());
+    }
+
+    #[test]
+    fn a_payout_is_bound_to_the_attempt_collected() {
+        let collected = row(
+            json!({"attempt": 1, "content_id": "c1", "reward": {"amount": "1.5", "currency": "USDC"}}),
+        );
+        let expect = Expect {
+            amount: "1.5",
+            currency: None,
+        };
+        let b = Bound::of(&collected, Some(expect));
+        let checks = Checks::default();
+        assert!(b.check(&collected, &checks).is_ok());
+        assert_eq!(checks.failed(), Vec::<String>::new());
+        let mut later = collected.clone();
+        later["attempt"] = json!(2);
+        let r = b.check(&later, &checks).unwrap_err();
+        assert_eq!(r.reason, ATTEMPT_CHANGED);
+        let mut repriced = collected.clone();
+        repriced["reward"]["amount"] = json!("3");
+        assert_eq!(
+            b.check(&repriced, &checks).unwrap_err().reason,
+            PAYOUT_MISMATCH
+        );
+        let quiet = Checks::default();
+        let unexpecting = Bound::of(&collected, None);
+        assert!(unexpecting.check(&collected, &quiet).is_ok());
+        assert!(
+            quiet.failed().is_empty() && !quiet.passed(),
+            "no check noted"
+        );
+        assert!(unexpecting.check(&later, &quiet).is_err());
+        assert_eq!(quiet.failed(), vec!["attempt_unchanged".to_string()]);
     }
 
     #[test]
