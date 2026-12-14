@@ -471,11 +471,8 @@
     }
     const needsStepUp = STEP_UP.has(path) || !!b.dataset.stepup;
     const attempt = async () => {
-      if (!needsStepUp) return post(path, body);
-      if (windowOpen()) {
-        const w = await post(path, body);
-        if (!(w.status === 401 && w.out.auth === "step_up_required")) return w;
-      }
+      const w = await post(path, body);
+      if (!needsStepUp || !(w.status === 401 && w.out.auth === "step_up_required")) return w;
       result.textContent = "Confirm with your passkey…";
       const su = await stepUp(path, body);
       if (!su.ok) return su;

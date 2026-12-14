@@ -625,7 +625,7 @@ fn auth_route(
                     super::secs(&st, "page.session_ttl", DEFAULT_SESSION_TTL)
                 })
                 .min(MAX_SESSION_TTL);
-            match a.login(&b, site, login, now, ttl) {
+            match a.login(&b, site, login, now, ttl, stepup_ttl(app)) {
                 Ok((token, expires)) => cookie_reply(
                     &json!({"session": true, "session_expires": clock::iso(expires), "csrf": auth::csrf_for(&token)}),
                     &auth::set_cookie(&token, expires - now),

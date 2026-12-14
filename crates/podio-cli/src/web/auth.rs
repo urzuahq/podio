@@ -301,7 +301,14 @@ impl Files {
             .then_some(s)
     }
 
-    fn mint_session(&self, login: &str, cred: &str, now: i64, ttl: i64) -> Result<(String, i64)> {
+    fn mint_session(
+        &self,
+        login: &str,
+        cred: &str,
+        now: i64,
+        ttl: i64,
+        window: Option<i64>,
+    ) -> Result<(String, i64)> {
         let token = b64u(&random(32)?);
         let mut doc = self.read::<Sessions>("page-sessions.json")?;
         doc.sessions.retain(|_, s| s.expires > now);
@@ -312,7 +319,11 @@ impl Files {
                 credential: cred.to_string(),
                 created: now,
                 expires: now + ttl,
-                stepped_up: None,
+                stepped_up: window.map(|w| Window {
+                    credential: short(cred),
+                    at: now,
+                    until: (now + w).min(now + ttl),
+                }),
             },
         );
         self.write("page-sessions.json", &doc)?;
@@ -900,7 +911,8 @@ impl Auth {
         Ok(id)
     }
 
-    /// Verifies a sign-in and opens a session; returns the cookie token and its expiry.
+    /// Verifies a sign-in and opens a session, with a step-up window of `window` seconds when
+    /// `page.stepup_ttl` allows one; returns the cookie token and its expiry.
     pub(crate) fn login(
         &self,
         body: &LoginBody,
@@ -908,13 +920,14 @@ impl Auth {
         login: &str,
         now: i64,
         ttl: i64,
+        window: Option<i64>,
     ) -> Result<(String, i64)> {
         let Pending::Login(state) = self.attempts.take(&body.attempt, site, login)? else {
             return err("the sign-in attempt was started for another step");
         };
         let id = self.verify(&state, &body.credential, site, login, now)?;
         let _l = self.files.lock()?;
-        self.files.mint_session(login, &id, now, ttl)
+        self.files.mint_session(login, &id, now, ttl, window)
     }
 }
 
@@ -1066,7 +1079,7 @@ mod tests {
             )
             .unwrap();
         let body = sign(&mut key, attempt, rcr);
-        assert!(auth.login(&body, &site, "me", 0, 60).is_err());
+        assert!(auth.login(&body, &site, "me", 0, 60, None).is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 
