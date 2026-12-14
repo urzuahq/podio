@@ -317,7 +317,7 @@ By reviewer wallet (n, evaluable, accepted %, false rejects, median verification
 | reviewer (floor-waived) | 37 | 37 | 94.6 | 1 | 52K | 638K |
 | fresh1 to fresh8 (floor-waived) | 1 to 2 each | all | 100.0 | 0 | 42K to 53K | 415K to 532K |
 
-By panel size, accepted %: 1: 82.1 (n=102); 2: 100.0 (6); 3: 93.5 (31); 5: 100.0 (2); 7: 100.0 (2); 10: 100.0 (2). Median market review grows from 219K (panel of 1) to 2312K (panel of 10); median verification stays at 31K to 54K. By N: N=1 n=123, 83.6% accepted; N=3 n=2; N=5 n=18, 100.0%; N=10 n=2. By reviewer model: sonnet n=137, 89.2% accepted; haiku n=4, 75.0%; opus n=4, 0.0% (n=4, one false reject). Must defects let through: 0 in every stratum.
+Strata at cutoff 2026-12-14T12:15:40Z (`data/analysis-explore.json`, `strata`), accepted / evaluable, where evaluable leaves out excluded, runner-unfunded, not-completed and round-cap-exhausted rows and counts `review_invalid` and `quorum_missed` rows as not accepted. By panel size: 1: 82/117 (70.1%; 13 `review_invalid`); 2: 6/7; 3: 30/33; 5: 2/2; 7: 2/2; 10: 2/2. Panel 1 pools reviewer-model, control and adversarial cells, so its rate reflects that mix, not panel size. Median market review grows from 222K (panel of 1) to 2312K (panel of 10); median verification stays at 31K to 54K. By N: N=1 99/137 (72.3%); N=3 2/2; N=5 20/21; N=10 3/3. By reviewer model (C runs): sonnet 120/151 (79.5%; 7 `review_invalid`); haiku 4/6 (1 `review_invalid`); opus 0/6, all 6 `review_invalid`: the market refused each review file as malformed (5 an invalid finding id, 1 a ranking item given as a string), so no verdict was recorded. Must defects let through: 0 in every stratum.
 
 Negative controls, exploratory (all C unless stated):
 
