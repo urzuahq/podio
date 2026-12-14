@@ -1,6 +1,6 @@
 # Sweep data (sanitized)
 
-Per-run records and analysis outputs of the outsourcing sweep, sanitized for publication by `sanitize_data.py`, whose checker passed on every file. `MANIFEST.json` gives the sha256 of each original and of its sanitized copy.
+Per-run records and analysis outputs of the outsourcing sweep, sanitized for publication by a script whose checker passed on every file; the script is published with the ground-truth release, since it names the defects it maps. `MANIFEST.json` gives the sha256 of each original and of its sanitized copy.
 
 ## Files
 
