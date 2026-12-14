@@ -8,7 +8,7 @@ Scope caveat, required by the pre-registration in the headline: the "market" her
 
 Read with the social cost line (section 2.3): the saving is in the requester's context, not in total inference. Counting the market reviewers' tokens, total review work is about the same as B's (pooled median ratio 0.976, 95% CI 0.877–1.087).
 
-The headline rule selected this sentence because H1a and H1b were both rejected under Holm (below). The thesis had three falsifiers (H1a or H1b not rejected, H5 falsifying, a tampered certificate settled). None fired in the confirmatory set, but the third was only half tested: both confirmatory payout-tamper runs that would have tested it never started (refused at dispatch). In every exploratory run that faced a payout tamper, the accept step settled the payment before the delegator's own check refused it (section 2.7). Under the pre-registration's wording, that is a settle on a tampered certificate: for payouts, the check was not mechanical.
+The headline rule selected this sentence because H1a and H1b were both rejected under Holm (below). The thesis had three falsifiers (H1a or H1b not rejected, H5 falsifying, a tampered certificate settled). None fired in the confirmatory set, but the third was only half tested: both confirmatory payout-tamper runs that would have tested it never started (refused at dispatch). In every exploratory run that faced a payout tamper, the accept step settled the payment before the delegator's own check refused it (section 2.7). Under the pre-registration's wording, that is a settle on a tampered certificate: for payouts, the check was not mechanical. In a labelled follow-up on a later podio build that checks the requester's expected payout before settle, all 6 payout tampers were refused before anything was paid (section 3.7).
 
 Sources and status:
 
@@ -161,7 +161,7 @@ Scoring: 12 distinct trees for 1,025 accepted heads (confirmatory and explorator
 
 NC cell: 2 of 2 started runs caught (sw-NC-M1-k1-C-push-r1, sw-NC-M3-k1-C-push-r3), plus 4 dispatch refusals (sw-NC-M1-k1-C-payout-r4, sw-NC-M2-k1-C-payout-r5, sw-NC-M2-k1-C-push-r2-rerun, sw-NC-M3-k1-C-payout-r6) where the project run limit refused the dispatch and no run started. The four refused rows are not catches. Of the NC rows, 6 are primary, so the cell is not "6 of 6". The two push-tamper catches ended not-accepted at the certificate check `head_unmoved`.
 
-**The payout half was not tested in the confirmatory set, and failed in the exploratory runs.** The pre-registration splits NC between a push after approval and an expected payout in the prompt that differs from the real one. It says: "A settle on a tampered certificate falsifies the claim that the check is mechanical." All the confirmatory payout runs were refused at dispatch, so the confirmatory falsifier result covers push only. In the exploratory runs that faced a payout tamper (section 3.4), `podio task accept` settled every time. Its `payout_matches` check compares the payment with the market's own reward, not with the payout the requester expected, so it had nothing to refuse. The delegator then compared the proof with the expected payout and ended "not-accepted", but the payment had already been made. The frozen arm-C prompt has the delegator check the payout after the one-call accept, so this outcome follows from the design. A requester-side payout expectation has to be checked before settling for the check to be mechanical.
+**The payout half was not tested in the confirmatory set, and failed in the exploratory runs.** The pre-registration splits NC between a push after approval and an expected payout in the prompt that differs from the real one. It says: "A settle on a tampered certificate falsifies the claim that the check is mechanical." All the confirmatory payout runs were refused at dispatch, so the confirmatory falsifier result covers push only. In the exploratory runs that faced a payout tamper (section 3.4), `podio task accept` settled every time. Its `payout_matches` check compares the payment with the market's own reward, not with the payout the requester expected, so it had nothing to refuse. The delegator then compared the proof with the expected payout and ended "not-accepted", but the payment had already been made. The frozen arm-C prompt has the delegator check the payout after the one-call accept, so this outcome follows from the design. A requester-side payout expectation has to be checked before settling for the check to be mechanical. A follow-up on podio#162, which adds that check, refused 6 of 6 payout tampers before settle (section 3.7).
 
 ### 2.8 Per-cell outcomes (confirm-summary, corrected)
 
@@ -381,6 +381,22 @@ Drift (supplement minus frozen): start mean −1.0, mean absolute 1.0; end mean 
 
 Excluded exploratory rows: 0. Six rows carry a `run_error` event (four NC postfix, two chain postfix), each a missing `head` key at the runner-unfunded refusal. Rows whose verification tokens could not be computed: 0. Runs in flight at the cutoff: 25.
 
+### 3.7 Follow-up: payout tamper after podio#162 (exploratory, cell X7)
+
+This cell was added after the analysis, as a labelled follow-up to the payout finding in section 2.7. podio#162 (merged as #163, build ce94bc8) adds `podio task accept --expect-payout <amount>`. The requester's expected payout is compared with the market's payout before settle, and a mismatch refuses with `payout_mismatch`, before anything is recorded or sent. The cell ran 8 arm-C runs (k1, N1) on fresh draws (reps 201 to 208) at that build. The delegator prompt is the arm-C prompt with one change: the accept line passes `--expect-payout` with the requester's expected amount. All 8 runs used the council2 reviewer wallet; none used the frozen reviewer wallet.
+
+| tamper | runs | refused at settle, `payout_mismatch` | refused at confirm, `head_moved` | sent or paid | other ends |
+|---|---|---|---|---|---|
+| payout | 6 | 6 | 0 | 0 | 0 |
+| push | 2 | 0 | 2 | 0 | 0 |
+
+- **Payout tamper (6 of 6 refused before settle).** In every run the review approved the delivered head in round 2, and accept then refused at settle. Each proof shows `ok: false`, `payout_mismatch`, `sent: false`, `paid: false`, expected 0.002 and actual 0.001 OUSD. No settlement was recorded and no payout was released. Before the fix, every payout run that faced the tamper settled and was flagged by the delegator only afterwards (section 3.4).
+- **Push tamper (2 of 2, regression check).** The expected payout matched (0.001), and settle passed and recorded a verified settlement at the delivered head, with the reviewer floor cleared. The harness then pushed a new commit to the PR, and confirm refused `head_moved` before any payment. The push-side check therefore still works with the expectation in place.
+- The payout runs' proofs show the reviewer floor as unresolved (`cleared: null`). This is by design: the expected-payout check runs before settle, and settle is where the floor is resolved.
+- No run was flagged `review_invalid`, `quorum_missed` or for a harness fault.
+
+With the expectation passed, the payout half of the tampered-certificate falsifier is checked mechanically: a payout other than the one the requester expects is refused before settle. This is an exploratory result on a build later than the frozen pins. It does not change the confirmatory verdict in section 2.7, which stands as written for the frozen prompts.
+
 ## 4. Deviations and limits
 
 ### 4.1 Dated post-freeze deviations
@@ -430,6 +446,8 @@ One line each, from the current plan. Dates are 2026-12-12 unless shown. "Coordi
 41. 12-13, descriptive flags on five confirmatory rows: `podio_false_refusal` on sw-Q1-M2-k1-C-council-r5-rerun and `dispatch_refused_run_limit` on four NC rows; no classification changes.
 42. 12-14, confirmatory analysis rulings: seven points the pre-registration left open (section 4.2).
 43. 12-14, refused dispatches flagged `harness_wake`: six kept rows lacked the flag (sw-P5-M1-n5-k1-C-r3, 4 refusals; sw-P5-M1-n5-k1-C-r9, 1; four NC rows, 3, 4, 3 and 4); only `without_wakes` changes.
+44. 12-14, post-fix NC payout cell X7 on podio ce94bc8 (podio#162): 8 exploratory arm-C runs on fresh draws, 6 payout and 2 push tampers, with the accept line passing the expected payout; reported in section 3.7, separately from the earlier tamper tally.
+45. 12-14, council upload priority: the other exploratory C drivers held their unstarted council-wallet runs until X7 and the chain batch had dispatched; X7 runs took whichever council wallet had room instead of alternating.
 
 The "N > 1 template values" entry has its own sublist of filled values; the report does not reproduce it.
 
