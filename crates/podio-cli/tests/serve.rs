@@ -4869,7 +4869,10 @@ fn a_sign_in_opens_the_window_signing_out_ends_it_and_always_ends_open_ones() {
     s.csrf = csrf;
     let r = s.post("/approve", body.clone());
     assert_eq!(r.status, 401, "{}", r.text);
-    assert_eq!(r.body["auth"], "required", "signing out ends the session and its window");
+    assert_eq!(
+        r.body["auth"], "required",
+        "signing out ends the session and its window"
+    );
 
     e.ok("central", &["config", "set", "page.stepup_ttl", "always"]);
     assert_eq!(s.sign_in(&mut a).status, 200);
