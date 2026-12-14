@@ -4769,6 +4769,7 @@ fn by_default_every_step_up_action_asks_for_a_fresh_assertion() {
     let e = Env::new();
     gate_pr(&e, HEAD, 0);
     let (s, mut a) = signed_in(&e);
+    assert!(s.get("/whoami").body["stepped_up_until"].is_null());
     let body = approve_body(&s);
     let r = s.post("/approve", s.step_up(&mut a, "/approve", &body));
     assert_eq!(r.status, 200, "{}", r.text);
@@ -4791,10 +4792,6 @@ fn a_step_up_window_covers_later_actions_on_its_session_and_survives_a_restart()
     gate_pr(&e, HEAD, 0);
     let (s, mut a) = signed_in(&e);
     let body = approve_body(&s);
-    step_up_refused(
-        &s.post("/approve", body.clone()),
-        "no window before a step-up",
-    );
     let r = s.post("/approve", s.step_up(&mut a, "/approve", &body));
     assert_eq!(r.status, 200, "{}", r.text);
     let who = s.get("/whoami").body;
@@ -4851,26 +4848,39 @@ fn a_step_up_window_lapses_and_the_prompt_comes_back() {
 }
 
 #[test]
-fn a_new_sign_in_or_sign_out_starts_without_a_window_and_always_ends_open_ones() {
+fn a_sign_in_opens_the_window_signing_out_ends_it_and_always_ends_open_ones() {
     let e = Env::new();
     e.ok("central", &["config", "set", "page.stepup_ttl", "24h"]);
     gate_pr(&e, HEAD, 0);
     let (mut s, mut a) = signed_in(&e);
+    let who = s.get("/whoami").body;
+    assert_eq!(who["stepped_up_until"], who["session_expires"], "{who}");
     let body = approve_body(&s);
-    let r = s.post("/approve", s.step_up(&mut a, "/approve", &body));
-    assert_eq!(r.status, 200, "{}", r.text);
+    let r = s.post("/approve", body.clone());
+    assert_eq!(r.status, 200, "the sign-in's window covers it: {}", r.text);
+    assert_eq!(r.body["auth"], "passkey+window");
+    let ev = approvals(&e);
+    assert!(ev[0]["stepup_passkey"].is_string(), "{}", ev[0]);
+    assert!(ev[0]["stepup_at"].is_string(), "{}", ev[0]);
+
+    let (cookie, csrf) = (s.cookie.clone(), s.csrf.clone());
+    assert_eq!(s.post("/auth/logout", json!({})).status, 200);
+    s.cookie = cookie;
+    s.csrf = csrf;
+    let r = s.post("/approve", body.clone());
+    assert_eq!(r.status, 401, "{}", r.text);
+    assert_eq!(
+        r.body["auth"], "required",
+        "signing out ends the session and its window"
+    );
+
+    e.ok("central", &["config", "set", "page.stepup_ttl", "always"]);
     assert_eq!(s.sign_in(&mut a).status, 200);
     assert!(s.get("/whoami").body["stepped_up_until"].is_null());
-    step_up_refused(&s.post("/approve", body.clone()), "a new session");
-
-    let r = s.post("/approve", s.step_up(&mut a, "/approve", &body));
-    assert_eq!(r.status, 200, "{}", r.text);
-    assert_eq!(s.post("/auth/logout", json!({})).status, 200);
+    step_up_refused(&s.post("/approve", body.clone()), "always opens no window");
+    e.ok("central", &["config", "set", "page.stepup_ttl", "24h"]);
     assert_eq!(s.sign_in(&mut a).status, 200);
-    step_up_refused(&s.post("/approve", body.clone()), "after signing out");
-
-    let r = s.post("/approve", s.step_up(&mut a, "/approve", &body));
-    assert_eq!(r.status, 200, "{}", r.text);
+    assert!(s.get("/whoami").body["stepped_up_until"].is_string());
     e.ok("central", &["config", "set", "page.stepup_ttl", "always"]);
     assert!(s.get("/whoami").body["stepped_up_until"].is_null());
     step_up_refused(&s.post("/approve", body), "always ends an open window");
@@ -4914,6 +4924,46 @@ fn a_step_up_window_never_outlives_its_session() {
     assert_eq!(r.status, 200, "{}", r.text);
     let who = s.get("/whoami").body;
     assert_eq!(who["stepped_up_until"], who["session_expires"], "{who}");
+}
+
+#[test]
+fn a_step_up_opens_the_window_on_a_session_signed_in_without_one() {
+    let e = Env::new();
+    gate_pr(&e, HEAD, 0);
+    let (s, mut a) = signed_in(&e);
+    assert!(s.get("/whoami").body["stepped_up_until"].is_null());
+    e.ok("central", &["config", "set", "page.stepup_ttl", "24h"]);
+    let body = approve_body(&s);
+    step_up_refused(&s.post("/approve", body.clone()), "no window yet");
+    let r = s.post("/approve", s.step_up(&mut a, "/approve", &body));
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert!(s.get("/whoami").body["stepped_up_until"].is_string());
+    let r = s.post("/approve", body);
+    assert_eq!(r.status, 200, "the step-up's window covers it: {}", r.text);
+    assert_eq!(r.body["auth"], "passkey+window");
+    let ev = approvals(&e);
+    assert_eq!(ev[1]["stepup_passkey"], ev[0]["stepup_passkey"]);
+}
+
+#[test]
+fn a_sign_in_window_shorter_than_the_session_ends_on_its_own_time() {
+    let e = Env::new();
+    e.ok("central", &["config", "set", "page.stepup_ttl", "1h"]);
+    let (s, _a) = signed_in(&e);
+    let who = s.get("/whoami").body;
+    let until = who["stepped_up_until"].as_str().unwrap();
+    let expires = who["session_expires"].as_str().unwrap();
+    assert!(until < expires, "{who}");
+    let secs = |t: &str| chrono::DateTime::parse_from_rfc3339(t).unwrap().timestamp();
+    let left = secs(until)
+        - i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        )
+        .unwrap();
+    assert!((3500..=3600).contains(&left), "{left}");
 }
 
 #[test]

@@ -253,7 +253,7 @@ pub(crate) static KEYS: &[Key] = &[
         Kind::Window,
         "\"always\"",
         Where::Scope,
-        "how long one passkey step-up covers the session's later approvals, accepts and merges; always asks each time, the server caps it at 24h and the session's end",
+        "how long one passkey sign-in or step-up covers the session's later approvals, accepts and merges; always asks each time, the server caps it at 24h and the session's end",
     ),
     key(
         "page.github_every",
