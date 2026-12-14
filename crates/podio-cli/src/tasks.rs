@@ -96,6 +96,14 @@ pub(crate) enum Cmd {
         /// Collect and make settle's checks, writing and paying nothing.
         #[arg(long)]
         dry_run: bool,
+        /// The reward the caller expects paid, a plain decimal in the payment token such as
+        /// `0.002`; accept refuses with `payout_mismatch` before settling or paying anything when
+        /// the task's reward differs.
+        #[arg(long, value_name = "AMOUNT", value_parser = accept::parse_amount)]
+        expect_payout: Option<String>,
+        /// The currency the expected payout is in, such as `OUSD`.
+        #[arg(long, value_name = "SYMBOL", requires = "expect_payout", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        expect_currency: Option<String>,
     },
     /// Send a delivery under review back to its worker with feedback (Task Market only).
     #[command(group(clap::ArgGroup::new("feedback").required(true).args(["note", "note_file", "feedback_file"])))]
@@ -159,6 +167,8 @@ pub(crate) fn run(cmd: Cmd, ctx: &Ctx) -> ExitCode {
             repo,
             proof,
             dry_run,
+            expect_payout,
+            expect_currency,
         } => accept::accept(
             &id,
             &accept::Opts {
@@ -166,6 +176,10 @@ pub(crate) fn run(cmd: Cmd, ctx: &Ctx) -> ExitCode {
                 checkout: &repo,
                 proof,
                 dry_run,
+                expect: expect_payout.as_deref().map(|amount| accept::Expect {
+                    amount,
+                    currency: expect_currency.as_deref(),
+                }),
             },
             ctx,
         ),

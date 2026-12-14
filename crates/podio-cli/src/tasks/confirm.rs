@@ -71,7 +71,7 @@ struct Pinned {
 }
 
 /// `amount` scaled to `SCALE` decimals, or None when it isn't a plain decimal that fits.
-fn units(amount: &str) -> Option<u128> {
+pub(super) fn units(amount: &str) -> Option<u128> {
     let (whole, frac) = amount.split_once('.').unwrap_or((amount, ""));
     if whole.is_empty()
         || frac.len() > SCALE
@@ -743,6 +743,34 @@ fn payout_matches(paid: &Value, p: &Pinned) -> Result<(), Refusal> {
         ));
     }
     Ok(())
+}
+
+/// The reward accept is about to pay is the amount, and the currency when given, the caller
+/// expects.
+pub(super) fn payout_expected(
+    row: &Value,
+    amount: &str,
+    currency: Option<&str>,
+) -> Result<(), Refusal> {
+    let reward = &row["reward"];
+    let (actual, unit) = (text(reward, "amount"), text(reward, "currency"));
+    let amount_ok = units(actual).is_some() && units(actual) == units(amount);
+    let currency_ok = currency.is_none_or(|c| !unit.is_empty() && c.eq_ignore_ascii_case(unit));
+    if amount_ok && currency_ok {
+        return Ok(());
+    }
+    let expected = match currency {
+        Some(c) => format!("{amount} {c}"),
+        None => amount.to_string(),
+    };
+    Err(Refusal::new(
+        PAYOUT_MISMATCH,
+        format!("the reward to pay is {actual} {unit}, not the expected {expected}"),
+    )
+    .with(json!({
+        "expected": {"amount": amount, "currency": currency},
+        "actual": {"amount": actual, "currency": unit},
+    })))
 }
 
 /// The pauses before each read of the payout after the market accepts a confirm.

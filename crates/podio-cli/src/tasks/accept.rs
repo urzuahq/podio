@@ -30,6 +30,20 @@ pub(super) struct Opts<'a> {
     pub checkout: &'a Path,
     pub proof: bool,
     pub dry_run: bool,
+    pub expect: Option<Expect<'a>>,
+}
+
+/// The payout the caller expects accept to make.
+pub(super) struct Expect<'a> {
+    pub amount: &'a str,
+    pub currency: Option<&'a str>,
+}
+
+/// `--expect-payout`'s value: a plain decimal amount.
+pub(super) fn parse_amount(s: &str) -> Result<String, String> {
+    confirm::units(s)
+        .map(|_| s.to_string())
+        .ok_or_else(|| format!("{s:?} isn't a plain decimal amount, such as 0.002"))
 }
 
 /// What a step refused, as that step said it.
@@ -286,6 +300,19 @@ pub(super) fn accept(id: &str, opts: &Opts<'_>, ctx: &Ctx) -> Result<(), Failure
         collected.map_err(|f| a.refused(Refused::said("collect", f, held), None, None, None))?;
     let delivered = proof::delivered_head(&row).map(str::to_string);
     let at = delivered.as_deref();
+    if let Some(e) = &opts.expect {
+        // Before settle, so a mismatch records no settlement and releases no held payout.
+        a.checks
+            .note(
+                "payout_expected",
+                confirm::payout_expected(&row, e.amount, e.currency),
+            )
+            .map_err(|r| {
+                let mut refused = Refused::new("settle", r.reason, r.message);
+                refused.detail = r.detail;
+                a.refused(refused, Some(&row), Some(&strategy), at)
+            })?;
+    }
     let mut stage = "collected";
     if settled_already(&row) && !opts.dry_run {
         let (draft, _) = settlement_draft(id, &row);
