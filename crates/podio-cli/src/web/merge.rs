@@ -27,12 +27,11 @@ use crate::records::page::{self, class_needs_person, Github};
 const BATCH_MAX: usize = 20;
 const AWAIT_LIMIT: i64 = 3 * 3600;
 const AWAIT_SETTLE: i64 = 90;
-const AWAIT_EVERY: i64 = 30;
 const DIFFS_KEPT: usize = 50;
 
 static TRANSIENT: LazyLock<Regex> = LazyLock::new(|| {
     RegexBuilder::new(
-        r"base branch policy prohibits|required status check|is not mergeable: the merge commit cannot|still computing",
+        r"base branch policy prohibits|required status check|is not mergeable: the merge commit cannot|still computing|can't read the PR's base|can't read \S+'s default branch",
     )
     .case_insensitive(true)
     .build()
@@ -329,6 +328,9 @@ fn merge_todo_now(
     let done = gh::run_merge(&mt.url, &mt.head, over, &page_cfg);
     drop(busy);
     forget_check(id);
+    if let Some(base) = &done.stacked {
+        return hold_stacked(app, id, login, &mt, base, auth.stamp);
+    }
     let unmet = done.req.unmet();
     if over && !unmet.is_empty() && done.req.blocked.is_empty() {
         let mut p = json!({"todo": mt.t["id"], "head": mt.head, "by": login, "unmet": unmet,
@@ -368,6 +370,53 @@ fn merge_todo_now(
         &sha,
         (over && !unmet.is_empty()).then_some(&unmet),
         auth,
+    )
+}
+
+fn stacked_why(base: &str) -> String {
+    format!("stacked on {base}; merges after its base PR merges and GitHub retargets it")
+}
+
+/// Holds a PR whose base isn't the default branch for the watch, which merges it once GitHub
+/// retargets it there. An approval the watch already holds at the head is kept.
+fn hold_stacked(
+    app: &App,
+    id: &str,
+    login: &str,
+    mt: &MergeTodo,
+    base: &str,
+    auth: &str,
+) -> Outcome {
+    let head = mt.head.clone();
+    let fresh = json!({"by": login, "as": gh::gh_login(), "approved_at": now(), "head": head,
+                       "reruns": [], "red": [], "via": "watch", "auth": auth});
+    let set = edit_todo(app, &Actor::User(login.to_string()), id, |t| {
+        if t["merge"]["head"] != head.as_str() {
+            return false;
+        }
+        let m = obj(&mut t["merge"]);
+        let mut aw = m
+            .get("awaiting")
+            .filter(|a| a["head"] == head.as_str() && !is_set(a.get("failed")))
+            .cloned()
+            .unwrap_or(fresh);
+        aw["stacked"] = json!(base);
+        m.insert("awaiting".into(), aw);
+        true
+    });
+    if !set {
+        return no(409, "the card changed while merging; reload the page");
+    }
+    log_event(
+        app,
+        login,
+        "merge.stacked",
+        &mt.url,
+        &json!({"todo": mt.t["id"], "head": head, "base": base}),
+    );
+    (
+        202,
+        json!({"id": mt.t["id"], "stacked": base, "via": "watch", "message": stacked_why(base)}),
     )
 }
 
@@ -552,7 +601,10 @@ fn approve_merge_now(
     }
     let aw = &mt.m["awaiting"];
     if aw["head"] == mt.head.as_str() && !is_set(aw.get("failed")) {
-        return no(409, "already approved; it merges when its checks are green");
+        return match text(aw, "stacked") {
+            Some(b) => no(409, format!("already held: {}", stacked_why(b))),
+            None => no(409, "already approved; it merges when its checks are green"),
+        };
     }
     if handed_off(&mt.m) {
         return no(
@@ -584,7 +636,8 @@ fn approve_merge_now(
     let clears = approval_checks(&page_cfg);
     let (status, body) = gh::approve_and_rerun(&mt.url, &mt.head, &me, false, &clears);
     let mut handed = None;
-    if status == 200 {
+    let stacked = gh::stacked_base(&mt.repo, text(&body, "base"));
+    if status == 200 && matches!(stacked, Ok(None)) {
         let (via, _) = gh::merge_via(&mt.repo, text(&body, "base"), &page_cfg);
         if matches!(via.as_str(), "queue" | "auto-merge") {
             let res = match gh::merge_method(&mt.repo) {
@@ -623,6 +676,11 @@ fn approve_merge_now(
     if !errors.is_empty() {
         aw["rerun_errors"] = json!(errors);
     }
+    let unread = stacked.as_ref().err().cloned();
+    let stacked = stacked.ok().flatten();
+    if let Some(b) = &stacked {
+        aw["stacked"] = json!(b);
+    }
     let user = Actor::User(login.to_string());
     let head = mt.head.clone();
     let set = edit_todo(app, &user, id, |t| {
@@ -648,6 +706,15 @@ fn approve_merge_now(
     );
     let mut out = json!({"id": tid, "approved": mt.head, "reruns": body["reruns"],
                          "message": "approved; merging when checks are green"});
+    if let Some(b) = &stacked {
+        out["stacked"] = json!(b);
+        out["message"] = json!(format!("approved; {}", stacked_why(b)));
+    }
+    if let Some(e) = &unread {
+        out["message"] = json!(format!(
+            "approved; {e}, so it isn't merged until the watch can read it"
+        ));
+    }
     if !errors.is_empty() {
         let e: Vec<String> = errors.iter().map(|x| py_str(Some(x))).collect();
         out["warning"] = json!(e.join("; "));
@@ -959,6 +1026,9 @@ fn check_of(m: &Value, req: &Req, scope: &str) -> Value {
     if let Some(via) = gh::shown_via(&repo) {
         check["via"] = via;
     }
+    if let Ok(Some(base)) = gh::stacked_on(pr) {
+        check["stacked"] = json!(base);
+    }
     check
 }
 
@@ -1050,6 +1120,12 @@ pub(super) fn ready_step(c: &Value) -> Option<&'static str> {
     {
         return None;
     }
+    if held("awaiting")
+        && is_set(m["awaiting"].get("stacked"))
+        && !is_set(m["awaiting"].get("failed"))
+    {
+        return None;
+    }
     if check["blocked"].as_array().is_some_and(|b| !b.is_empty()) {
         return None;
     }
@@ -1071,6 +1147,15 @@ pub(super) fn ready_step(c: &Value) -> Option<&'static str> {
         };
     }
     (check["ok"] == true).then_some("merge")
+}
+
+/// The watch's period in seconds: `PODIO_MERGE_WATCH_EVERY`, else 30.
+fn await_every() -> i64 {
+    std::env::var("PODIO_MERGE_WATCH_EVERY")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(30)
 }
 
 fn due(key: String, every: i64) -> bool {
@@ -1109,7 +1194,7 @@ fn watch_held(app: &App, did: &mut Vec<Value>) {
             continue;
         }
         let id = py_str(t.get("id"));
-        if !due(format!("{id} {kind}"), AWAIT_EVERY) {
+        if !due(format!("{id} {kind}"), await_every()) {
             continue;
         }
         let Ok(mt) = merge_todo(&st, &id) else {
@@ -1137,6 +1222,10 @@ fn watch_held(app: &App, did: &mut Vec<Value>) {
         }
         let same_head = ms.head.as_deref() == q["head"].as_str();
         if state == "OPEN" && same_head && (ms.queued || ms.auto) {
+            let base = gh::base_now(&mt.url).and_then(|pr| gh::stacked_on(&pr).ok().flatten());
+            if let Some(base) = base {
+                unhand_stacked(app, &id, &mt, kind, &q, &base, did);
+            }
             continue;
         }
         let why = if state != "OPEN" {
@@ -1210,6 +1299,62 @@ fn watch_held(app: &App, did: &mut Vec<Value>) {
     }
 }
 
+/// Takes a PR GitHub would merge into a branch other than the default one back from GitHub, and
+/// holds it for the watch like a stacked merge.
+fn unhand_stacked(
+    app: &App,
+    id: &str,
+    mt: &MergeTodo,
+    kind: &str,
+    q: &Value,
+    base: &str,
+    did: &mut Vec<Value>,
+) {
+    match gh::withdraw_handoff(&mt.url) {
+        gh::Withdrawn::Off => {}
+        gh::Withdrawn::Merged(_) => return,
+        gh::Withdrawn::Unknown(e) => {
+            eprintln!("podio serve: can't take {} back from GitHub: {e}", mt.url);
+            return;
+        }
+    }
+    let head = q["head"].as_str().unwrap_or(&mt.head).to_string();
+    let aw = json!({"by": q.get("by"), "as": gh::gh_login(), "approved_at": now(), "head": head,
+                    "reruns": [], "red": [], "via": "watch", "auth": q.get("auth"), "stacked": base});
+    let set = edit_todo(app, &page_actor(), id, |t| {
+        if t["merge"]["head"] != head.as_str() {
+            return false;
+        }
+        let m = obj(&mut t["merge"]);
+        m.shift_remove(kind);
+        m.insert("awaiting".into(), aw);
+        true
+    });
+    if !set {
+        eprintln!(
+            "podio serve: took {} back from GitHub but the card changed; not held",
+            mt.url
+        );
+        return;
+    }
+    log_event(
+        app,
+        "page",
+        "merge.stacked",
+        &mt.url,
+        &json!({"todo": mt.t["id"], "head": head, "base": base, "from": kind}),
+    );
+    did.push(json!({"todo": mt.t["id"], "stacked": base}));
+}
+
+/// Why a held stacked PR's hold ends: its base PR closed without merging. None while it waits.
+fn stacked_release(repo: &str, base: &str) -> Option<String> {
+    let (url, state) = gh::pr_from(repo, base)?;
+    (state == "CLOSED").then(|| {
+        format!("its base PR {url} closed without merging, so it is still stacked on {base}; not merged")
+    })
+}
+
 fn await_update(app: &App, id: &str, url: &str, aw: Option<Value>, cleared: Option<&str>) -> Value {
     let failed = aw.as_ref().and_then(|a| a.get("failed").cloned());
     edit_todo(app, &page_actor(), id, |t| {
@@ -1252,6 +1397,33 @@ fn with(aw: &Value, extra: Value) -> Value {
     a
 }
 
+/// Logs a stacked hold that ended unmerged and tells the todo's owner.
+fn release_stacked(app: &App, t: &Value, mt: &MergeTodo, by: &str, why: &str) {
+    let id = py_str(t.get("id"));
+    log_event(
+        app,
+        "page",
+        "merge.failed",
+        &mt.url,
+        &json!({"todo": t["id"], "head": mt.head, "error": why}),
+    );
+    let text = format!(
+        "FROM: status page · KIND: task · REF: task {id}\n\n{} was held to merge after its base: {why}. Retarget or rebase it, push, and run `podio ready <pr url>@<new head>` to re-card it.\n",
+        mt.url
+    );
+    actions::tell_owner(
+        app,
+        by,
+        actions::owner_of(t),
+        &Note {
+            kind: "fyi",
+            reference: format!("task {id}"),
+            summary: format!("{} not merged: {why}", mt.url),
+            text,
+        },
+    );
+}
+
 /// Merges each approved card whose checks turned green; marks it failed if they stay red.
 pub(super) fn watch_awaiting(app: &App) -> Vec<Value> {
     let mut did = Vec::new();
@@ -1276,7 +1448,7 @@ pub(super) fn watch_awaiting(app: &App) -> Vec<Value> {
             }
         }
         let id = py_str(t.get("id"));
-        if !due(id.clone(), AWAIT_EVERY) {
+        if !due(id.clone(), await_every()) {
             continue;
         }
         let url = py_str(m.get("url"));
@@ -1293,6 +1465,31 @@ pub(super) fn watch_awaiting(app: &App) -> Vec<Value> {
             did.push(await_update(app, &id, &url, None, Some(b)));
             continue;
         }
+        if req.blocked.is_empty() {
+            match gh::stacked_on(&req.pr) {
+                Err(_) => continue,
+                Ok(Some(base)) => {
+                    if let Some(f) = stacked_release(&mt.repo, &base) {
+                        release_stacked(app, t, &mt, &by, &f);
+                        let a = with(aw, json!({"failed": f, "stacked": base}));
+                        did.push(await_update(app, &id, &url, Some(a), None));
+                    } else if aw["stacked"] != base.as_str() {
+                        let a = with(aw, json!({"stacked": base}));
+                        did.push(await_update(app, &id, &url, Some(a), None));
+                    }
+                    continue;
+                }
+                Ok(None) if is_set(aw.get("stacked")) => {
+                    let mut a = with(aw, json!({"approved_at": now(), "retargeted_at": now()}));
+                    if let Some(o) = a.as_object_mut() {
+                        o.remove("stacked");
+                    }
+                    did.push(await_update(app, &id, &url, Some(a), Some("stacked")));
+                    continue;
+                }
+                Ok(None) => {}
+            }
+        }
         let since = age(&aw["approved_at"]);
         if req.ok {
             let auth = Auth {
@@ -1306,7 +1503,12 @@ pub(super) fn watch_awaiting(app: &App) -> Vec<Value> {
                 continue;
             }
             if status == 202 {
-                did.push(json!({"todo": t["id"], "handed_off": body.get("via")}));
+                let key = if body.get("stacked").is_some() {
+                    "stacked"
+                } else {
+                    "handed_off"
+                };
+                did.push(json!({"todo": t["id"], key: body.get(key).or(body.get("via"))}));
                 continue;
             }
             let mut p = json!({"todo": t["id"], "head": mt.head, "by": by, "after_approval": true});
@@ -1392,7 +1594,7 @@ pub(super) fn watch(app: &Arc<App>) {
     let app = Arc::clone(app);
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_secs(
-            u64::try_from(AWAIT_EVERY).unwrap_or(30),
+            u64::try_from(await_every()).unwrap_or(30),
         ));
         if !watch_awaiting(&app).is_empty() {
             app.rebuild(true);
@@ -1417,6 +1619,12 @@ mod tests {
     use super::*;
 
     const H: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    #[test]
+    fn only_an_unreadable_default_branch_is_transient() {
+        assert!(TRANSIENT.is_match("can't read o/r's default branch"));
+        assert!(!TRANSIENT.is_match("the default branch is protected"));
+    }
 
     fn stored() -> Value {
         json!({"head": H, "when_green": true, "pending": ["ci"]})

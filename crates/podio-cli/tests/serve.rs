@@ -44,7 +44,9 @@ case "$1 $2" in
     cat "$d/contents.json"; exit 0 ;;
   "api repos/o/r/contents/"*) echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;;
   "api repos/o/r") echo main; exit 0 ;;
-  "pr view") case "$*" in *"--jq .baseRefName"*) echo main ;; *) cat "$d/pr.json" ;; esac; exit 0 ;;
+  "pr view") case "$*" in *"--jq .baseRefName"*) echo main ;;
+    *) n="${3##*/}"; if [ -e "$d/pr-$n.json" ]; then cat "$d/pr-$n.json"; else cat "$d/pr.json"; fi ;; esac; exit 0 ;;
+  "pr list") [ -e "$d/prlist.json" ] && { cat "$d/prlist.json"; exit 0; }; echo '[]'; exit 0 ;;
   "api -X") echo '{}'; exit 0 ;;
 esac
 exit 2
@@ -171,8 +173,13 @@ impl Env {
     }
 
     fn serve_logging(&self, stderr: Stdio) -> Server {
+        self.serve_with(stderr, &[])
+    }
+
+    fn serve_with(&self, stderr: Stdio, envs: &[(&str, &str)]) -> Server {
         let mut child = self
             .cmd("central")
+            .envs(envs.iter().copied())
             .args(["serve", "--port", "0", "--origin", ORIGIN])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -477,7 +484,11 @@ fn authenticator() -> WebauthnAuthenticator<SoftPasskey> {
 
 /// A server with one enrolled passkey, signed in.
 fn signed_in(e: &Env) -> (Server, WebauthnAuthenticator<SoftPasskey>) {
-    let mut s = e.serve();
+    signed_in_with(e, &[])
+}
+
+fn signed_in_with(e: &Env, envs: &[(&str, &str)]) -> (Server, WebauthnAuthenticator<SoftPasskey>) {
+    let mut s = e.serve_with(Stdio::inherit(), envs);
     let mut a = authenticator();
     let code = e.ok("central", &["page", "passkeys", "--enroll-code"]);
     let r = s.enroll(&mut a, code["code"].as_str());
@@ -4189,6 +4200,169 @@ fn merge_all_merges_the_ready_cards_in_the_listed_order() {
     let n_of = |id: i64| if id == first { 7 } else { 8 };
     assert!(at(n_of(p0)) < at(n_of(p1)), "{calls}");
     assert_eq!(e.store().events(Some("merge.batch"), 0).unwrap().len(), 1);
+}
+
+/// GitHub's view of `o/r#n`: approved and green at `head`, its base `base`.
+fn stacked_pr(e: &Env, n: u64, head: &str, base: &str) {
+    fs::write(
+        e.dir.join(format!("gh/pr-{n}.json")),
+        json!({"url": format!("https://github.com/o/r/pull/{n}"), "state": "OPEN",
+            "headRefOid": head, "baseRefName": base, "reviewDecision": "APPROVED",
+            "author": {"login": "someone"}, "latestReviews": [], "mergeable": "MERGEABLE",
+            "statusCheckRollup": []})
+        .to_string(),
+    )
+    .unwrap();
+}
+
+const STACKED: &str = "stacked on lower; merges after its base PR merges and GitHub retargets it";
+
+/// Waits up to 15 seconds for `f`.
+fn eventually(f: impl Fn() -> bool) -> bool {
+    for _ in 0..150 {
+        if f() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    false
+}
+
+/// A signed-in server whose merge watch runs every second, and a todo for `o/r#8` held as
+/// stacked on `lower` by a merge from the page.
+fn held_upper(e: &Env) -> (Server, i64) {
+    github_pr(e, HEAD, "APPROVED", false);
+    let id = merge_todo(e, 8, HEAD, "standard", &json!({}));
+    stacked_pr(e, 8, HEAD, "lower");
+    let (s, mut a) = signed_in_with(e, &[("PODIO_MERGE_WATCH_EVERY", "1")]);
+    let body = merge_body(&s, id, HEAD, false);
+    let r = s.post("/merge", s.step_up(&mut a, "/merge", &body));
+    assert_eq!(r.status, 202, "{}", r.text);
+    assert_eq!(r.body["stacked"], "lower", "{}", r.text);
+    (s, id)
+}
+
+const PR8_MERGE: &str = "pr merge https://github.com/o/r/pull/8 ";
+
+#[test]
+fn a_merge_of_a_pr_stacked_on_another_branch_is_held_not_merged() {
+    let e = Env::new();
+    github_pr(&e, HEAD, "APPROVED", true);
+    let id = merge_todo(&e, 8, HEAD, "standard", &json!({}));
+    stacked_pr(&e, 8, HEAD, "lower");
+    let (s, mut a) = signed_in(&e);
+    let c = checked_card(&s, &format!("todo:{id}"));
+    assert_eq!(c["merge_check"]["stacked"], "lower", "{c}");
+    assert!(s.get("/").text.contains("stacked on lower"));
+
+    let body = merge_body(&s, id, HEAD, false);
+    let r = s.post("/merge", s.step_up(&mut a, "/merge", &body));
+    assert_eq!(r.status, 202, "{}", r.text);
+    assert_eq!(r.body["stacked"], "lower", "{}", r.text);
+    assert_eq!(r.body["message"], STACKED, "{}", r.text);
+    assert!(!e.gh_calls().contains(PR8_MERGE), "{}", e.gh_calls());
+    let t = todo_of(&e, id);
+    assert!(t["done_at"].is_null(), "{t}");
+    assert_eq!(t["merge"]["awaiting"]["stacked"], "lower", "{t}");
+    assert_eq!(t["merge"]["awaiting"]["head"], HEAD, "{t}");
+    assert_eq!(e.store().events(Some("merge.stacked"), 0).unwrap().len(), 1);
+    assert!(eventually(|| s
+        .get("/")
+        .text
+        .contains(&format!("Held by {ME} at "))));
+}
+
+#[test]
+fn merge_all_merges_the_lower_pr_and_holds_the_one_stacked_on_it() {
+    let e = Env::new();
+    github_pr(&e, HEAD, "APPROVED", true);
+    let lower = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+    let upper = merge_todo(&e, 8, HEAD, "standard", &json!({}));
+    stacked_pr(&e, 8, HEAD, "lower");
+    let (s, mut a) = signed_in(&e);
+    checked_card(&s, &format!("todo:{lower}"));
+    checked_card(&s, &format!("todo:{upper}"));
+    let mut bar = Value::Null;
+    for _ in 0..50 {
+        bar = s.get("/cards.json").body["page"]["merge_all"].clone();
+        if bar.is_object() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(bar["items"].as_array().map(Vec::len), Some(2), "{bar}");
+    let body = json!({"items": bar["items"], "card": bar["card"]});
+    let r = s.post("/merge-batch", s.step_up(&mut a, "/merge-batch", &body));
+    assert_eq!(r.status, 200, "{}", r.text);
+    let result = |id: i64| {
+        r.body["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["todo"].as_str().and_then(|t| t.parse().ok()) == Some(id))
+            .cloned()
+            .unwrap()
+    };
+    assert_eq!(result(lower)["merged"], MERGED_AS, "{}", r.text);
+    assert_eq!(result(upper)["status"], 202, "{}", r.text);
+    assert_eq!(result(upper)["stacked"], "lower", "{}", r.text);
+    let calls = e.gh_calls();
+    assert!(calls.contains(&format!("pr merge {PR7} ")), "{calls}");
+    assert!(!calls.contains(PR8_MERGE), "{calls}");
+    assert!(todo_of(&e, lower)["done_at"].is_string());
+    let t = todo_of(&e, upper);
+    assert!(t["done_at"].is_null(), "{t}");
+    assert_eq!(t["merge"]["awaiting"]["stacked"], "lower", "{t}");
+}
+
+#[test]
+fn the_watch_merges_a_held_stacked_pr_only_once_its_base_is_the_default_branch() {
+    let e = Env::new();
+    let (_s, id) = held_upper(&e);
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(!e.gh_calls().contains(PR8_MERGE), "{}", e.gh_calls());
+    assert_eq!(todo_of(&e, id)["merge"]["awaiting"]["stacked"], "lower");
+
+    github_pr(&e, HEAD, "APPROVED", true);
+    stacked_pr(&e, 8, HEAD, "main");
+    assert!(
+        eventually(|| todo_of(&e, id)["done_at"].is_string()),
+        "{}",
+        todo_of(&e, id)
+    );
+    assert!(e
+        .gh_calls()
+        .contains(&format!("{PR8_MERGE}--squash --match-head-commit {HEAD}")));
+}
+
+#[test]
+fn a_held_stacked_pr_whose_base_pr_closed_unmerged_is_released_with_why() {
+    let e = Env::new();
+    fs::write(
+        e.dir.join("gh/prlist.json"),
+        json!([{"url": PR7, "state": "CLOSED"}]).to_string(),
+    )
+    .unwrap();
+    let (s, id) = held_upper(&e);
+    assert!(
+        eventually(|| todo_of(&e, id)["merge"]["awaiting"]["failed"].is_string()),
+        "{}",
+        todo_of(&e, id)
+    );
+    let failed = todo_of(&e, id)["merge"]["awaiting"]["failed"].clone();
+    assert_eq!(
+        failed,
+        format!(
+            "its base PR {PR7} closed without merging, so it is still stacked on lower; not merged"
+        ),
+    );
+    assert!(e.gh_calls().contains("pr list --repo o/r --head lower"));
+    assert!(!e.gh_calls().contains(PR8_MERGE), "{}", e.gh_calls());
+    assert!(todo_of(&e, id)["done_at"].is_null());
+    assert!(eventually(|| s
+        .get("/")
+        .text
+        .contains("Not merged: its base PR")));
 }
 
 fn track(e: &Env, n: u64, state: &str) {
