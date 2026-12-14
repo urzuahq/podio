@@ -31,7 +31,7 @@ const DIFFS_KEPT: usize = 50;
 
 static TRANSIENT: LazyLock<Regex> = LazyLock::new(|| {
     RegexBuilder::new(
-        r"base branch policy prohibits|required status check|is not mergeable: the merge commit cannot|still computing|can't read the PR's base|default branch",
+        r"base branch policy prohibits|required status check|is not mergeable: the merge commit cannot|still computing|can't read the PR's base|can't read \\S+'s default branch",
     )
     .case_insensitive(true)
     .build()
@@ -676,6 +676,7 @@ fn approve_merge_now(
     if !errors.is_empty() {
         aw["rerun_errors"] = json!(errors);
     }
+    let unread = stacked.as_ref().err().cloned();
     let stacked = stacked.ok().flatten();
     if let Some(b) = &stacked {
         aw["stacked"] = json!(b);
@@ -708,6 +709,11 @@ fn approve_merge_now(
     if let Some(b) = &stacked {
         out["stacked"] = json!(b);
         out["message"] = json!(format!("approved; {}", stacked_why(b)));
+    }
+    if let Some(e) = &unread {
+        out["message"] = json!(format!(
+            "approved; {e}, so it isn't merged until the watch can read it"
+        ));
     }
     if !errors.is_empty() {
         let e: Vec<String> = errors.iter().map(|x| py_str(Some(x))).collect();
@@ -1312,10 +1318,11 @@ fn unhand_stacked(
             return;
         }
     }
-    let aw = json!({"by": q.get("by"), "as": gh::gh_login(), "approved_at": now(), "head": mt.head,
+    let head = q["head"].as_str().unwrap_or(&mt.head).to_string();
+    let aw = json!({"by": q.get("by"), "as": gh::gh_login(), "approved_at": now(), "head": head,
                     "reruns": [], "red": [], "via": "watch", "auth": q.get("auth"), "stacked": base});
-    edit_todo(app, &page_actor(), id, |t| {
-        if t["merge"]["head"] != mt.head.as_str() {
+    let set = edit_todo(app, &page_actor(), id, |t| {
+        if t["merge"]["head"] != head.as_str() {
             return false;
         }
         let m = obj(&mut t["merge"]);
@@ -1323,12 +1330,19 @@ fn unhand_stacked(
         m.insert("awaiting".into(), aw);
         true
     });
+    if !set {
+        eprintln!(
+            "podio serve: took {} back from GitHub but the card changed; not held",
+            mt.url
+        );
+        return;
+    }
     log_event(
         app,
         "page",
         "merge.stacked",
         &mt.url,
-        &json!({"todo": mt.t["id"], "head": mt.head, "base": base, "from": kind}),
+        &json!({"todo": mt.t["id"], "head": head, "base": base, "from": kind}),
     );
     did.push(json!({"todo": mt.t["id"], "stacked": base}));
 }

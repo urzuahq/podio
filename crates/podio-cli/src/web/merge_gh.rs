@@ -659,7 +659,8 @@ pub(super) fn base_now(url: &str) -> Option<Value> {
     json_of(ok, &so).filter(Value::is_object)
 }
 
-/// The newest PR in `repo` whose head is `branch`: `(url, state)`.
+/// The PR in `repo` whose head is `branch`, from this repo rather than a fork: an open one first,
+/// then a merged one, then the newest closed one. `(url, state)`.
 pub(super) fn pr_from(repo: &str, branch: &str) -> Option<(String, String)> {
     let (ok, so, _) = gh(&[
         "pr",
@@ -671,15 +672,21 @@ pub(super) fn pr_from(repo: &str, branch: &str) -> Option<(String, String)> {
         "--state",
         "all",
         "--json",
-        "url,state",
+        "url,state,isCrossRepository",
         "--limit",
-        "1",
+        "20",
     ]);
-    let first = json_of(ok, &so)?.as_array()?.first()?.clone();
-    Some((
-        text(&first, "url")?.to_string(),
-        text(&first, "state")?.to_string(),
-    ))
+    let all = json_of(ok, &so)?;
+    let own: Vec<&Value> = all
+        .as_array()?
+        .iter()
+        .filter(|p| p["isCrossRepository"] != true)
+        .collect();
+    ["OPEN", "MERGED", "CLOSED"].iter().find_map(|want| {
+        own.iter()
+            .find(|p| text(p, "state") == Some(*want))
+            .and_then(|p| Some((text(p, "url")?.to_string(), (*want).to_string())))
+    })
 }
 
 /// The strategy last used for `repo`, from the cache only.
