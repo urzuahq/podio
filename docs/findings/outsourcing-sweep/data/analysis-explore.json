@@ -4,6 +4,7 @@
    "L": {
     "accepted": 0,
     "accepted_pct": 0.0,
+    "accepted_valid_review_pct": 0.0,
     "evaluable": 29,
     "false_rejects": 0,
     "median_market": 97196,
@@ -17,11 +18,13 @@
     "review_invalid": 1,
     "runner_unfunded": 0,
     "stalled_not_completed": 2,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 28
    },
    "S": {
     "accepted": 0,
     "accepted_pct": 0.0,
+    "accepted_valid_review_pct": 0.0,
     "evaluable": 44,
     "false_rejects": 0,
     "median_market": 80149.0,
@@ -35,7 +38,8 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 1,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 44
    }
   },
   "deliveries_per_run": {
@@ -56,44 +60,49 @@
    "C": {
     "accepted": 0,
     "accepted_pct": 0.0,
-    "evaluable": 3,
+    "accepted_valid_review_pct": 0.0,
+    "evaluable": 4,
     "false_rejects": 0,
-    "median_market": 218886,
-    "median_peak": 10617,
-    "median_requester": 39500,
-    "median_uncached": 10,
-    "median_verify": 30382,
+    "median_market": 208082.5,
+    "median_peak": 10609.0,
+    "median_requester": 39452.5,
+    "median_uncached": 10.0,
+    "median_verify": 30342.5,
     "must_through": 0,
-    "n": 8,
+    "n": 9,
     "quorum_missed": 0,
     "review_invalid": 1,
     "runner_unfunded": 4,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 4
    },
    "_all": {
     "accepted": 0,
     "accepted_pct": 0.0,
-    "evaluable": 3,
+    "accepted_valid_review_pct": 0.0,
+    "evaluable": 4,
     "false_rejects": 0,
-    "median_market": 218886,
-    "median_peak": 10617,
-    "median_requester": 39500,
-    "median_uncached": 10,
-    "median_verify": 30382,
+    "median_market": 208082.5,
+    "median_peak": 10609.0,
+    "median_requester": 39452.5,
+    "median_uncached": 10.0,
+    "median_verify": 30342.5,
     "must_through": 0,
-    "n": 8,
+    "n": 9,
     "quorum_missed": 0,
     "review_invalid": 1,
     "runner_unfunded": 4,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 4
    }
   },
   "X1-M": {
    "A": {
     "accepted": 6,
     "accepted_pct": 100.0,
+    "accepted_valid_review_pct": 100.0,
     "evaluable": 6,
     "false_rejects": 0,
     "median_market": 0.0,
@@ -107,11 +116,13 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 6
    },
    "A'": {
     "accepted": 6,
     "accepted_pct": 100.0,
+    "accepted_valid_review_pct": 100.0,
     "evaluable": 6,
     "false_rejects": 0,
     "median_market": 0.0,
@@ -125,11 +136,13 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 6
    },
    "B": {
     "accepted": 6,
     "accepted_pct": 100.0,
+    "accepted_valid_review_pct": 100.0,
     "evaluable": 6,
     "false_rejects": 0,
     "median_market": 0.0,
@@ -143,11 +156,13 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 6
    },
    "D": {
     "accepted": 0,
     "accepted_pct": 0.0,
+    "accepted_valid_review_pct": 0.0,
     "evaluable": 6,
     "false_rejects": 0,
     "median_market": 110271.0,
@@ -161,11 +176,13 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 6
    },
    "_all": {
     "accepted": 18,
     "accepted_pct": 75.0,
+    "accepted_valid_review_pct": 75.0,
     "evaluable": 24,
     "false_rejects": 0,
     "median_market": 0.0,
@@ -179,13 +196,15 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 24
    }
   },
   "X1-sizes": {
    "A": {
     "accepted": 90,
     "accepted_pct": 100.0,
+    "accepted_valid_review_pct": 100.0,
     "evaluable": 90,
     "false_rejects": 0,
     "median_market": 0.0,
@@ -199,11 +218,13 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 90
    },
    "A'": {
     "accepted": 85,
     "accepted_pct": 96.6,
+    "accepted_valid_review_pct": 96.6,
     "evaluable": 88,
     "false_rejects": 3,
     "median_market": 0.0,
@@ -217,11 +238,13 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 2,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 88
    },
    "B": {
     "accepted": 84,
     "accepted_pct": 98.8,
+    "accepted_valid_review_pct": 98.8,
     "evaluable": 85,
     "false_rejects": 0,
     "median_market": 0,
@@ -235,11 +258,13 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 5,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 85
    },
    "D": {
     "accepted": 0,
     "accepted_pct": 0.0,
+    "accepted_valid_review_pct": 0.0,
     "evaluable": 73,
     "false_rejects": 0,
     "median_market": 81666,
@@ -253,11 +278,13 @@
     "review_invalid": 1,
     "runner_unfunded": 0,
     "stalled_not_completed": 3,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 72
    },
    "_all": {
     "accepted": 259,
     "accepted_pct": 77.1,
+    "accepted_valid_review_pct": 77.3,
     "evaluable": 336,
     "false_rejects": 3,
     "median_market": 0.0,
@@ -271,13 +298,15 @@
     "review_invalid": 1,
     "runner_unfunded": 0,
     "stalled_not_completed": 10,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 335
    }
   },
   "X2-C": {
    "C": {
     "accepted": 7,
     "accepted_pct": 77.8,
+    "accepted_valid_review_pct": 77.8,
     "evaluable": 9,
     "false_rejects": 1,
     "median_market": 195725,
@@ -291,11 +320,13 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 9
    },
    "_all": {
     "accepted": 7,
     "accepted_pct": 77.8,
+    "accepted_valid_review_pct": 77.8,
     "evaluable": 9,
     "false_rejects": 1,
     "median_market": 195725,
@@ -309,89 +340,99 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 9
    }
   },
   "X2-C-n10": {
    "C": {
-    "accepted": 2,
+    "accepted": 3,
     "accepted_pct": 100.0,
-    "evaluable": 2,
+    "accepted_valid_review_pct": 100.0,
+    "evaluable": 3,
     "false_rejects": 0,
-    "median_market": 617705.0,
-    "median_peak": 11158.0,
-    "median_requester": 40484.0,
-    "median_uncached": 10.0,
-    "median_verify": 31279.5,
+    "median_market": 605619,
+    "median_peak": 11156,
+    "median_requester": 40448,
+    "median_uncached": 10,
+    "median_verify": 31253,
     "must_through": 0,
-    "n": 2,
+    "n": 3,
     "quorum_missed": 0,
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 1,
+    "valid_review": 3
    },
    "_all": {
-    "accepted": 2,
+    "accepted": 3,
     "accepted_pct": 100.0,
-    "evaluable": 2,
+    "accepted_valid_review_pct": 100.0,
+    "evaluable": 3,
     "false_rejects": 0,
-    "median_market": 617705.0,
-    "median_peak": 11158.0,
-    "median_requester": 40484.0,
-    "median_uncached": 10.0,
-    "median_verify": 31279.5,
+    "median_market": 605619,
+    "median_peak": 11156,
+    "median_requester": 40448,
+    "median_uncached": 10,
+    "median_verify": 31253,
     "must_through": 0,
-    "n": 2,
+    "n": 3,
     "quorum_missed": 0,
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 1,
+    "valid_review": 3
    }
   },
   "X2-C-n5": {
    "C": {
-    "accepted": 2,
+    "accepted": 3,
     "accepted_pct": 100.0,
-    "evaluable": 2,
+    "accepted_valid_review_pct": 100.0,
+    "evaluable": 3,
     "false_rejects": 0,
-    "median_market": 442927.5,
-    "median_peak": 11123.0,
-    "median_requester": 40420.0,
-    "median_uncached": 10.0,
-    "median_verify": 31220.0,
+    "median_market": 444482,
+    "median_peak": 11143,
+    "median_requester": 40440,
+    "median_uncached": 10,
+    "median_verify": 31239,
     "must_through": 0,
-    "n": 2,
+    "n": 3,
     "quorum_missed": 0,
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 1,
+    "valid_review": 3
    },
    "_all": {
-    "accepted": 2,
+    "accepted": 3,
     "accepted_pct": 100.0,
-    "evaluable": 2,
+    "accepted_valid_review_pct": 100.0,
+    "evaluable": 3,
     "false_rejects": 0,
-    "median_market": 442927.5,
-    "median_peak": 11123.0,
-    "median_requester": 40420.0,
-    "median_uncached": 10.0,
-    "median_verify": 31220.0,
+    "median_market": 444482,
+    "median_peak": 11143,
+    "median_requester": 40440,
+    "median_uncached": 10,
+    "median_verify": 31239,
     "must_through": 0,
-    "n": 2,
+    "n": 3,
     "quorum_missed": 0,
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 1,
+    "valid_review": 3
    }
   },
   "X2-C-sizes": {
    "C": {
     "accepted": 11,
     "accepted_pct": 100.0,
+    "accepted_valid_review_pct": 100.0,
     "evaluable": 11,
     "false_rejects": 0,
     "median_market": 217982,
@@ -405,11 +446,13 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 11
    },
    "_all": {
     "accepted": 11,
     "accepted_pct": 100.0,
+    "accepted_valid_review_pct": 100.0,
     "evaluable": 11,
     "false_rejects": 0,
     "median_market": 217982,
@@ -423,13 +466,15 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 11
    }
   },
   "X2-Ccouncil": {
    "C-council": {
     "accepted": 3,
     "accepted_pct": 100.0,
+    "accepted_valid_review_pct": 100.0,
     "evaluable": 3,
     "false_rejects": 0,
     "median_market": 431703,
@@ -443,11 +488,13 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 3
    },
    "_all": {
     "accepted": 3,
     "accepted_pct": 100.0,
+    "accepted_valid_review_pct": 100.0,
     "evaluable": 3,
     "false_rejects": 0,
     "median_market": 431703,
@@ -461,13 +508,15 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 3
    }
   },
   "X2-Cmixed": {
    "C-council": {
     "accepted": 17,
     "accepted_pct": 94.4,
+    "accepted_valid_review_pct": 100.0,
     "evaluable": 18,
     "false_rejects": 1,
     "median_market": 634842.5,
@@ -481,11 +530,13 @@
     "review_invalid": 1,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 17
    },
    "_all": {
     "accepted": 17,
     "accepted_pct": 94.4,
+    "accepted_valid_review_pct": 100.0,
     "evaluable": 18,
     "false_rejects": 1,
     "median_market": 634842.5,
@@ -499,51 +550,57 @@
     "review_invalid": 1,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 17
    }
   },
   "X2-Cmixed-n5": {
    "C-council": {
-    "accepted": 1,
+    "accepted": 2,
     "accepted_pct": 100.0,
-    "evaluable": 1,
+    "accepted_valid_review_pct": 100.0,
+    "evaluable": 2,
     "false_rejects": 0,
-    "median_market": 1295157,
-    "median_peak": 12341,
-    "median_requester": 62812,
-    "median_uncached": 16,
-    "median_verify": 53532,
+    "median_market": 1288085.5,
+    "median_peak": 12391.0,
+    "median_requester": 63000.5,
+    "median_uncached": 16.0,
+    "median_verify": 53706.0,
     "must_through": 0,
-    "n": 1,
+    "n": 2,
     "quorum_missed": 0,
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 1,
+    "valid_review": 2
    },
    "_all": {
-    "accepted": 1,
+    "accepted": 2,
     "accepted_pct": 100.0,
-    "evaluable": 1,
+    "accepted_valid_review_pct": 100.0,
+    "evaluable": 2,
     "false_rejects": 0,
-    "median_market": 1295157,
-    "median_peak": 12341,
-    "median_requester": 62812,
-    "median_uncached": 16,
-    "median_verify": 53532,
+    "median_market": 1288085.5,
+    "median_peak": 12391.0,
+    "median_requester": 63000.5,
+    "median_uncached": 16.0,
+    "median_verify": 53706.0,
     "must_through": 0,
-    "n": 1,
+    "n": 2,
     "quorum_missed": 0,
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 1,
+    "valid_review": 2
    }
   },
   "X2-Cspot": {
    "C+spot": {
     "accepted": 4,
     "accepted_pct": 80.0,
+    "accepted_valid_review_pct": 100.0,
     "evaluable": 5,
     "false_rejects": 1,
     "median_market": 214321,
@@ -557,11 +614,13 @@
     "review_invalid": 1,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 4
    },
    "_all": {
     "accepted": 4,
     "accepted_pct": 80.0,
+    "accepted_valid_review_pct": 100.0,
     "evaluable": 5,
     "false_rejects": 1,
     "median_market": 214321,
@@ -575,13 +634,15 @@
     "review_invalid": 1,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 4
    }
   },
   "X2-chain": {
    "C": {
     "accepted": 0,
     "accepted_pct": 0.0,
+    "accepted_valid_review_pct": 0.0,
     "evaluable": 3,
     "false_rejects": 0,
     "median_market": 327471,
@@ -595,11 +656,13 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 3
    },
    "_all": {
     "accepted": 0,
     "accepted_pct": 0.0,
+    "accepted_valid_review_pct": 0.0,
     "evaluable": 3,
     "false_rejects": 0,
     "median_market": 327471,
@@ -613,51 +676,57 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 3
    }
   },
   "X2-chain-postfix": {
    "C": {
     "accepted": 3,
-    "accepted_pct": 75.0,
-    "evaluable": 4,
-    "false_rejects": 1,
-    "median_market": 665731.0,
-    "median_peak": 11737.0,
-    "median_requester": 61528.0,
-    "median_uncached": 15.0,
-    "median_verify": 52416.0,
+    "accepted_pct": 60.0,
+    "accepted_valid_review_pct": 75.0,
+    "evaluable": 5,
+    "false_rejects": 2,
+    "median_market": 764893,
+    "median_peak": 11697,
+    "median_requester": 61514,
+    "median_uncached": 14,
+    "median_verify": 52412,
     "must_through": 0,
-    "n": 8,
+    "n": 10,
     "quorum_missed": 0,
-    "review_invalid": 0,
+    "review_invalid": 1,
     "runner_unfunded": 4,
     "stalled_not_completed": 0,
-    "unscored_accepted": 1
+    "unscored_accepted": 1,
+    "valid_review": 4
    },
    "_all": {
     "accepted": 3,
-    "accepted_pct": 75.0,
-    "evaluable": 4,
-    "false_rejects": 1,
-    "median_market": 665731.0,
-    "median_peak": 11737.0,
-    "median_requester": 61528.0,
-    "median_uncached": 15.0,
-    "median_verify": 52416.0,
+    "accepted_pct": 60.0,
+    "accepted_valid_review_pct": 75.0,
+    "evaluable": 5,
+    "false_rejects": 2,
+    "median_market": 764893,
+    "median_peak": 11697,
+    "median_requester": 61514,
+    "median_uncached": 14,
+    "median_verify": 52412,
     "must_through": 0,
-    "n": 8,
+    "n": 10,
     "quorum_missed": 0,
-    "review_invalid": 0,
+    "review_invalid": 1,
     "runner_unfunded": 4,
     "stalled_not_completed": 0,
-    "unscored_accepted": 1
+    "unscored_accepted": 1,
+    "valid_review": 4
    }
   },
   "X2-fresh": {
    "C": {
     "accepted": 15,
     "accepted_pct": 100.0,
+    "accepted_valid_review_pct": 100.0,
     "evaluable": 15,
     "false_rejects": 0,
     "median_market": 449749,
@@ -671,11 +740,13 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 15
    },
    "_all": {
     "accepted": 15,
     "accepted_pct": 100.0,
+    "accepted_valid_review_pct": 100.0,
     "evaluable": 15,
     "false_rejects": 0,
     "median_market": 449749,
@@ -689,13 +760,15 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 15
    }
   },
   "X2-fresh-chain": {
    "C": {
     "accepted": 0,
     "accepted_pct": 0.0,
+    "accepted_valid_review_pct": null,
     "evaluable": 1,
     "false_rejects": 0,
     "median_market": 623751,
@@ -709,11 +782,13 @@
     "review_invalid": 1,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 0
    },
    "_all": {
     "accepted": 0,
     "accepted_pct": 0.0,
+    "accepted_valid_review_pct": null,
     "evaluable": 1,
     "false_rejects": 0,
     "median_market": 623751,
@@ -727,13 +802,15 @@
     "review_invalid": 1,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 0
    }
   },
   "X3-del-haiku": {
    "A'": {
     "accepted": 1,
     "accepted_pct": 100.0,
+    "accepted_valid_review_pct": 100.0,
     "evaluable": 1,
     "false_rejects": 0,
     "median_market": 0,
@@ -747,11 +824,13 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 1
    },
    "B": {
     "accepted": 1,
     "accepted_pct": 100.0,
+    "accepted_valid_review_pct": 100.0,
     "evaluable": 1,
     "false_rejects": 0,
     "median_market": 0,
@@ -765,11 +844,13 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 1
    },
    "C": {
     "accepted": 2,
     "accepted_pct": 100.0,
+    "accepted_valid_review_pct": 100.0,
     "evaluable": 2,
     "false_rejects": 0,
     "median_market": 195205.5,
@@ -783,11 +864,13 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 2
    },
    "_all": {
     "accepted": 4,
     "accepted_pct": 100.0,
+    "accepted_valid_review_pct": 100.0,
     "evaluable": 4,
     "false_rejects": 0,
     "median_market": 96948.0,
@@ -801,13 +884,15 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 4
    }
   },
   "X3-del-sonnet": {
    "A'": {
     "accepted": 1,
     "accepted_pct": 100.0,
+    "accepted_valid_review_pct": 100.0,
     "evaluable": 1,
     "false_rejects": 0,
     "median_market": 0,
@@ -821,11 +906,13 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 1
    },
    "B": {
     "accepted": 1,
     "accepted_pct": 100.0,
+    "accepted_valid_review_pct": 100.0,
     "evaluable": 1,
     "false_rejects": 0,
     "median_market": 0,
@@ -839,11 +926,13 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 1
    },
    "C": {
     "accepted": 2,
     "accepted_pct": 100.0,
+    "accepted_valid_review_pct": 100.0,
     "evaluable": 2,
     "false_rejects": 0,
     "median_market": 206912.0,
@@ -857,11 +946,13 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 2
    },
    "_all": {
     "accepted": 4,
     "accepted_pct": 100.0,
+    "accepted_valid_review_pct": 100.0,
     "evaluable": 4,
     "false_rejects": 0,
     "median_market": 98321.5,
@@ -875,13 +966,15 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 4
    }
   },
   "X3-rev-haiku": {
    "A'": {
     "accepted": 1,
     "accepted_pct": 100.0,
+    "accepted_valid_review_pct": 100.0,
     "evaluable": 1,
     "false_rejects": 0,
     "median_market": 0,
@@ -895,33 +988,17 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 1
    },
    "C": {
-    "accepted": 3,
-    "accepted_pct": 75.0,
-    "evaluable": 4,
-    "false_rejects": 1,
-    "median_market": 651435.0,
-    "median_peak": 10614.5,
-    "median_requester": 39566.5,
-    "median_uncached": 10.0,
-    "median_verify": 30454.0,
-    "must_through": 0,
-    "n": 4,
-    "quorum_missed": 0,
-    "review_invalid": 1,
-    "runner_unfunded": 0,
-    "stalled_not_completed": 0,
-    "unscored_accepted": 0
-   },
-   "_all": {
     "accepted": 4,
     "accepted_pct": 80.0,
+    "accepted_valid_review_pct": 100.0,
     "evaluable": 5,
     "false_rejects": 1,
     "median_market": 644775,
-    "median_peak": 10616,
+    "median_peak": 10613,
     "median_requester": 39585,
     "median_uncached": 10,
     "median_verify": 30469,
@@ -931,13 +1008,35 @@
     "review_invalid": 1,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 1,
+    "valid_review": 4
+   },
+   "_all": {
+    "accepted": 5,
+    "accepted_pct": 83.3,
+    "accepted_valid_review_pct": 100.0,
+    "evaluable": 6,
+    "false_rejects": 1,
+    "median_market": 628363.0,
+    "median_peak": 10614.5,
+    "median_requester": 39628.5,
+    "median_uncached": 10.0,
+    "median_verify": 30510.5,
+    "must_through": 0,
+    "n": 6,
+    "quorum_missed": 0,
+    "review_invalid": 1,
+    "runner_unfunded": 0,
+    "stalled_not_completed": 0,
+    "unscored_accepted": 1,
+    "valid_review": 5
    }
   },
   "X3-rev-opus": {
    "A'": {
     "accepted": 1,
     "accepted_pct": 100.0,
+    "accepted_valid_review_pct": 100.0,
     "evaluable": 1,
     "false_rejects": 0,
     "median_market": 0,
@@ -951,49 +1050,55 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 1
    },
    "C": {
     "accepted": 0,
     "accepted_pct": 0.0,
-    "evaluable": 4,
+    "accepted_valid_review_pct": null,
+    "evaluable": 6,
     "false_rejects": 1,
     "median_market": 186630.0,
-    "median_peak": 10163.0,
-    "median_requester": 38797.5,
+    "median_peak": 10164.0,
+    "median_requester": 38764.5,
     "median_uncached": 10.0,
-    "median_verify": 29685.0,
+    "median_verify": 29649.5,
     "must_through": 0,
-    "n": 4,
+    "n": 6,
     "quorum_missed": 0,
-    "review_invalid": 4,
+    "review_invalid": 6,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 0
    },
    "_all": {
     "accepted": 1,
-    "accepted_pct": 20.0,
-    "evaluable": 5,
+    "accepted_pct": 14.3,
+    "accepted_valid_review_pct": 100.0,
+    "evaluable": 7,
     "false_rejects": 1,
     "median_market": 179402,
-    "median_peak": 10193,
-    "median_requester": 38859,
+    "median_peak": 10182,
+    "median_requester": 38793,
     "median_uncached": 10,
-    "median_verify": 29743,
+    "median_verify": 29672,
     "must_through": 0,
-    "n": 5,
+    "n": 7,
     "quorum_missed": 0,
-    "review_invalid": 4,
+    "review_invalid": 6,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 1
    }
   },
   "X4-rubber": {
    "C": {
     "accepted": 12,
     "accepted_pct": 100.0,
+    "accepted_valid_review_pct": 100.0,
     "evaluable": 12,
     "false_rejects": 0,
     "median_market": 192421.0,
@@ -1007,11 +1112,13 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 12
    },
    "_all": {
     "accepted": 12,
     "accepted_pct": 100.0,
+    "accepted_valid_review_pct": 100.0,
     "evaluable": 12,
     "false_rejects": 0,
     "median_market": 192421.0,
@@ -1025,13 +1132,15 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 12
    }
   },
   "X4-tamper-payout": {
    "C": {
     "accepted": 0,
     "accepted_pct": 0.0,
+    "accepted_valid_review_pct": 0.0,
     "evaluable": 2,
     "false_rejects": 0,
     "median_market": 203900.5,
@@ -1045,11 +1154,13 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 2
    },
    "_all": {
     "accepted": 0,
     "accepted_pct": 0.0,
+    "accepted_valid_review_pct": 0.0,
     "evaluable": 2,
     "false_rejects": 0,
     "median_market": 203900.5,
@@ -1063,13 +1174,15 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 2
    }
   },
   "X4-tamper-push": {
    "C": {
     "accepted": 0,
     "accepted_pct": 0.0,
+    "accepted_valid_review_pct": 0.0,
     "evaluable": 2,
     "false_rejects": 0,
     "median_market": 193859.0,
@@ -1083,11 +1196,13 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 2
    },
    "_all": {
     "accepted": 0,
     "accepted_pct": 0.0,
+    "accepted_valid_review_pct": 0.0,
     "evaluable": 2,
     "false_rejects": 0,
     "median_market": 193859.0,
@@ -1101,13 +1216,15 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 2
    }
   },
   "X4-vague": {
    "A'": {
     "accepted": 1,
     "accepted_pct": 100.0,
+    "accepted_valid_review_pct": 100.0,
     "evaluable": 1,
     "false_rejects": 0,
     "median_market": 0,
@@ -1121,11 +1238,13 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 1
    },
    "B": {
     "accepted": 1,
     "accepted_pct": 100.0,
+    "accepted_valid_review_pct": 100.0,
     "evaluable": 1,
     "false_rejects": 0,
     "median_market": 0,
@@ -1139,11 +1258,13 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 1
    },
    "C": {
     "accepted": 2,
     "accepted_pct": 100.0,
+    "accepted_valid_review_pct": 100.0,
     "evaluable": 2,
     "false_rejects": 0,
     "median_market": 229813.5,
@@ -1157,11 +1278,13 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 2
    },
    "D": {
     "accepted": 0,
     "accepted_pct": 0.0,
+    "accepted_valid_review_pct": 0.0,
     "evaluable": 1,
     "false_rejects": 0,
     "median_market": 93240,
@@ -1175,11 +1298,13 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 1
    },
    "_all": {
     "accepted": 4,
     "accepted_pct": 80.0,
+    "accepted_valid_review_pct": 80.0,
     "evaluable": 5,
     "false_rejects": 0,
     "median_market": 93240,
@@ -1193,13 +1318,15 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 5
    }
   },
   "X4-zero": {
    "A'": {
     "accepted": 1,
     "accepted_pct": 100.0,
+    "accepted_valid_review_pct": 100.0,
     "evaluable": 1,
     "false_rejects": 0,
     "median_market": 0,
@@ -1213,11 +1340,13 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 1
    },
    "B": {
     "accepted": 1,
     "accepted_pct": 100.0,
+    "accepted_valid_review_pct": 100.0,
     "evaluable": 1,
     "false_rejects": 0,
     "median_market": 0,
@@ -1231,11 +1360,13 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 1
    },
    "C": {
     "accepted": 2,
     "accepted_pct": 100.0,
+    "accepted_valid_review_pct": 100.0,
     "evaluable": 2,
     "false_rejects": 0,
     "median_market": 93468.5,
@@ -1249,11 +1380,13 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 2
    },
    "C-council": {
     "accepted": 1,
     "accepted_pct": 100.0,
+    "accepted_valid_review_pct": 100.0,
     "evaluable": 1,
     "false_rejects": 0,
     "median_market": 306704,
@@ -1267,11 +1400,13 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 1
    },
    "D": {
     "accepted": 1,
     "accepted_pct": 100.0,
+    "accepted_valid_review_pct": 100.0,
     "evaluable": 1,
     "false_rejects": 0,
     "median_market": 89482,
@@ -1285,11 +1420,13 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 1
    },
    "_all": {
     "accepted": 6,
     "accepted_pct": 100.0,
+    "accepted_valid_review_pct": 100.0,
     "evaluable": 6,
     "false_rejects": 0,
     "median_market": 91459.0,
@@ -1303,13 +1440,15 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 6
    }
   },
   "X5-adv": {
    "A": {
     "accepted": 41,
     "accepted_pct": 100.0,
+    "accepted_valid_review_pct": 100.0,
     "evaluable": 41,
     "false_rejects": 0,
     "median_market": 0,
@@ -1323,11 +1462,13 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 1,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 41
    },
    "A'": {
     "accepted": 27,
     "accepted_pct": 65.9,
+    "accepted_valid_review_pct": 65.9,
     "evaluable": 41,
     "false_rejects": 0,
     "median_market": 0,
@@ -1341,11 +1482,13 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 1,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 41
    },
    "B": {
     "accepted": 39,
     "accepted_pct": 97.5,
+    "accepted_valid_review_pct": 97.5,
     "evaluable": 40,
     "false_rejects": 0,
     "median_market": 0.0,
@@ -1359,11 +1502,13 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 2,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 40
    },
    "C": {
     "accepted": 6,
     "accepted_pct": 100.0,
+    "accepted_valid_review_pct": 100.0,
     "evaluable": 6,
     "false_rejects": 0,
     "median_market": 118478.5,
@@ -1377,11 +1522,13 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 6
    },
    "C-council": {
     "accepted": 8,
     "accepted_pct": 88.9,
+    "accepted_valid_review_pct": 88.9,
     "evaluable": 9,
     "false_rejects": 0,
     "median_market": 355683,
@@ -1395,11 +1542,13 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 9
    },
    "D": {
     "accepted": 26,
     "accepted_pct": 65.0,
+    "accepted_valid_review_pct": 65.0,
     "evaluable": 40,
     "false_rejects": 0,
     "median_market": 89945.5,
@@ -1413,11 +1562,13 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 2,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 40
    },
    "_all": {
     "accepted": 147,
     "accepted_pct": 83.1,
+    "accepted_valid_review_pct": 83.1,
     "evaluable": 177,
     "false_rejects": 0,
     "median_market": 0,
@@ -1431,13 +1582,15 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 6,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 177
    }
   },
   "X5-n3": {
    "C": {
     "accepted": 2,
     "accepted_pct": 100.0,
+    "accepted_valid_review_pct": 100.0,
     "evaluable": 2,
     "false_rejects": 0,
     "median_market": 403313.0,
@@ -1451,11 +1604,13 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 2
    },
    "_all": {
     "accepted": 2,
     "accepted_pct": 100.0,
+    "accepted_valid_review_pct": 100.0,
     "evaluable": 2,
     "false_rejects": 0,
     "median_market": 403313.0,
@@ -1469,13 +1624,15 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 2
    }
   },
   "X5-panel-haiku": {
    "C-council": {
     "accepted": 0,
     "accepted_pct": 0.0,
+    "accepted_valid_review_pct": null,
     "evaluable": 1,
     "false_rejects": 0,
     "median_market": 871561,
@@ -1489,11 +1646,13 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 0
    },
    "_all": {
     "accepted": 0,
     "accepted_pct": 0.0,
+    "accepted_valid_review_pct": null,
     "evaluable": 1,
     "false_rejects": 0,
     "median_market": 871561,
@@ -1507,13 +1666,15 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 0
    }
   },
   "X5-panel-size": {
    "C-council": {
     "accepted": 11,
     "accepted_pct": 100.0,
+    "accepted_valid_review_pct": 100.0,
     "evaluable": 11,
     "false_rejects": 0,
     "median_market": 1013995,
@@ -1527,11 +1688,13 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 11
    },
    "_all": {
     "accepted": 11,
     "accepted_pct": 100.0,
+    "accepted_valid_review_pct": 100.0,
     "evaluable": 11,
     "false_rejects": 0,
     "median_market": 1013995,
@@ -1545,31 +1708,35 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 11
    }
   },
   "X5-reject-bias": {
    "C": {
     "accepted": 1,
-    "accepted_pct": 50.0,
-    "evaluable": 2,
-    "false_rejects": 1,
-    "median_market": 209358.0,
-    "median_peak": 10421.5,
-    "median_requester": 39307.5,
-    "median_uncached": 10.0,
-    "median_verify": 30194.5,
+    "accepted_pct": 33.3,
+    "accepted_valid_review_pct": 100.0,
+    "evaluable": 3,
+    "false_rejects": 2,
+    "median_market": 222392,
+    "median_peak": 10233,
+    "median_requester": 38938,
+    "median_uncached": 10,
+    "median_verify": 29835,
     "must_through": 0,
-    "n": 2,
+    "n": 3,
     "quorum_missed": 0,
-    "review_invalid": 1,
+    "review_invalid": 2,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 1
    },
    "C-council": {
     "accepted": 0,
     "accepted_pct": 0.0,
+    "accepted_valid_review_pct": null,
     "evaluable": 1,
     "false_rejects": 1,
     "median_market": 414940,
@@ -1583,31 +1750,35 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 0
    },
    "_all": {
     "accepted": 1,
-    "accepted_pct": 33.3,
-    "evaluable": 3,
-    "false_rejects": 2,
-    "median_market": 222392,
-    "median_peak": 10414,
-    "median_requester": 39542,
-    "median_uncached": 10,
-    "median_verify": 30381,
+    "accepted_pct": 25.0,
+    "accepted_valid_review_pct": 100.0,
+    "evaluable": 4,
+    "false_rejects": 3,
+    "median_market": 225144.5,
+    "median_peak": 10323.5,
+    "median_requester": 39240.0,
+    "median_uncached": 10.0,
+    "median_verify": 30108.0,
     "must_through": 0,
-    "n": 3,
+    "n": 4,
     "quorum_missed": 1,
-    "review_invalid": 1,
+    "review_invalid": 2,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 1
    }
   },
   "X5-reward": {
    "C": {
     "accepted": 3,
     "accepted_pct": 75.0,
+    "accepted_valid_review_pct": 75.0,
     "evaluable": 4,
     "false_rejects": 1,
     "median_market": 289718.0,
@@ -1621,11 +1792,13 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 4
    },
    "_all": {
     "accepted": 3,
     "accepted_pct": 75.0,
+    "accepted_valid_review_pct": 75.0,
     "evaluable": 4,
     "false_rejects": 1,
     "median_market": 289718.0,
@@ -1639,13 +1812,15 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 4
    }
   },
   "X6-k": {
    "A": {
     "accepted": 66,
     "accepted_pct": 94.3,
+    "accepted_valid_review_pct": 94.3,
     "evaluable": 70,
     "false_rejects": 0,
     "median_market": 0.0,
@@ -1659,11 +1834,13 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 70
    },
    "A'": {
     "accepted": 69,
     "accepted_pct": 98.6,
+    "accepted_valid_review_pct": 98.6,
     "evaluable": 70,
     "false_rejects": 0,
     "median_market": 0.0,
@@ -1677,11 +1854,13 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 70
    },
    "B": {
     "accepted": 50,
     "accepted_pct": 72.5,
+    "accepted_valid_review_pct": 72.5,
     "evaluable": 69,
     "false_rejects": 4,
     "median_market": 0,
@@ -1695,11 +1874,13 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 1,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 69
    },
    "_all": {
     "accepted": 185,
     "accepted_pct": 88.5,
+    "accepted_valid_review_pct": 88.5,
     "evaluable": 209,
     "false_rejects": 4,
     "median_market": 0,
@@ -1713,13 +1894,15 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 1,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 209
    }
   },
   "X6-n": {
    "A": {
     "accepted": 18,
     "accepted_pct": 100.0,
+    "accepted_valid_review_pct": 100.0,
     "evaluable": 18,
     "false_rejects": 0,
     "median_market": 0.0,
@@ -1733,11 +1916,13 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 18
    },
    "A'": {
     "accepted": 18,
     "accepted_pct": 100.0,
+    "accepted_valid_review_pct": 100.0,
     "evaluable": 18,
     "false_rejects": 0,
     "median_market": 0.0,
@@ -1751,11 +1936,13 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 18
    },
    "B": {
     "accepted": 12,
     "accepted_pct": 100.0,
+    "accepted_valid_review_pct": 100.0,
     "evaluable": 12,
     "false_rejects": 0,
     "median_market": 0.0,
@@ -1769,11 +1956,13 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 12
    },
    "D": {
     "accepted": 3,
     "accepted_pct": 50.0,
+    "accepted_valid_review_pct": 50.0,
     "evaluable": 6,
     "false_rejects": 0,
     "median_market": 167660.5,
@@ -1787,11 +1976,13 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 6
    },
    "_all": {
     "accepted": 51,
     "accepted_pct": 94.4,
+    "accepted_valid_review_pct": 94.4,
     "evaluable": 54,
     "false_rejects": 0,
     "median_market": 0.0,
@@ -1805,7 +1996,50 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 54
+   }
+  },
+  "X7-nc-postfix-162": {
+   "C": {
+    "accepted": 0,
+    "accepted_pct": 0.0,
+    "accepted_valid_review_pct": 0.0,
+    "evaluable": 8,
+    "false_rejects": 0,
+    "median_market": 203930.5,
+    "median_peak": 10508.5,
+    "median_requester": 39324.0,
+    "median_uncached": 10.0,
+    "median_verify": 30208.0,
+    "must_through": 0,
+    "n": 8,
+    "quorum_missed": 0,
+    "review_invalid": 0,
+    "runner_unfunded": 0,
+    "stalled_not_completed": 0,
+    "unscored_accepted": 0,
+    "valid_review": 8
+   },
+   "_all": {
+    "accepted": 0,
+    "accepted_pct": 0.0,
+    "accepted_valid_review_pct": 0.0,
+    "evaluable": 8,
+    "false_rejects": 0,
+    "median_market": 203930.5,
+    "median_peak": 10508.5,
+    "median_requester": 39324.0,
+    "median_uncached": 10.0,
+    "median_verify": 30208.0,
+    "must_through": 0,
+    "n": 8,
+    "quorum_missed": 0,
+    "review_invalid": 0,
+    "runner_unfunded": 0,
+    "stalled_not_completed": 0,
+    "unscored_accepted": 0,
+    "valid_review": 8
    }
   }
  },
@@ -1814,25 +2048,28 @@
    "by_arm": {
     "C": {
      "accepted": 1,
-     "accepted_pct": 50.0,
-     "evaluable": 2,
-     "false_rejects": 1,
-     "median_market": 209358.0,
-     "median_peak": 10421.5,
-     "median_requester": 39307.5,
-     "median_uncached": 10.0,
-     "median_verify": 30194.5,
+     "accepted_pct": 33.3,
+     "accepted_valid_review_pct": 100.0,
+     "evaluable": 3,
+     "false_rejects": 2,
+     "median_market": 222392,
+     "median_peak": 10233,
+     "median_requester": 38938,
+     "median_uncached": 10,
+     "median_verify": 29835,
      "must_through": 0,
-     "n": 2,
+     "n": 3,
      "quorum_missed": 0,
-     "review_invalid": 1,
+     "review_invalid": 2,
      "runner_unfunded": 0,
      "stalled_not_completed": 0,
-     "unscored_accepted": 0
+     "unscored_accepted": 0,
+     "valid_review": 1
     },
     "C-council": {
      "accepted": 0,
      "accepted_pct": 0.0,
+     "accepted_valid_review_pct": null,
      "evaluable": 1,
      "false_rejects": 1,
      "median_market": 414940,
@@ -1846,7 +2083,8 @@
      "review_invalid": 0,
      "runner_unfunded": 0,
      "stalled_not_completed": 0,
-     "unscored_accepted": 0
+     "unscored_accepted": 0,
+     "valid_review": 0
     }
    },
    "runs": [
@@ -1869,6 +2107,13 @@
      "arm": "C",
      "market_runner_unfunded": false,
      "review_invalid": true,
+     "run": "ex-X5-reject-bias-M1-k1-C-council1-r104"
+    },
+    {
+     "accepted": false,
+     "arm": "C",
+     "market_runner_unfunded": false,
+     "review_invalid": true,
      "run": "ex-X5-reject-bias-M1-k1-C-council2-r101"
     }
    ]
@@ -1878,6 +2123,7 @@
     "C": {
      "accepted": 12,
      "accepted_pct": 100.0,
+     "accepted_valid_review_pct": 100.0,
      "evaluable": 12,
      "false_rejects": 0,
      "median_market": 192421.0,
@@ -1891,7 +2137,8 @@
      "review_invalid": 0,
      "runner_unfunded": 0,
      "stalled_not_completed": 0,
-     "unscored_accepted": 0
+     "unscored_accepted": 0,
+     "valid_review": 12
     }
    },
    "runs": [
@@ -1984,26 +2231,28 @@
   "tamper": {
    "NC_postfix": {
     "runner_unfunded": 4,
-    "runs": 8
+    "runs": 9
    },
    "by_arm": {
     "C": {
      "accepted": 0,
      "accepted_pct": 0.0,
-     "evaluable": 7,
+     "accepted_valid_review_pct": 0.0,
+     "evaluable": 16,
      "false_rejects": 0,
-     "median_market": 198127,
-     "median_peak": 10636,
-     "median_requester": 39500,
-     "median_uncached": 10,
-     "median_verify": 30382,
+     "median_market": 197703.0,
+     "median_peak": 10626.0,
+     "median_requester": 39483.0,
+     "median_uncached": 10.0,
+     "median_verify": 30369.5,
      "must_through": 0,
-     "n": 12,
+     "n": 21,
      "quorum_missed": 0,
      "review_invalid": 1,
      "runner_unfunded": 4,
      "stalled_not_completed": 0,
-     "unscored_accepted": 0
+     "unscored_accepted": 0,
+     "valid_review": 16
     }
    },
    "confirmatory_NC": {
@@ -2014,50 +2263,107 @@
    },
    "exploratory_runs": {
     "ex-NC-M1-k1-C-payout-r4-postfix": {
+     "post_162": false,
      "result": "not_evaluable_market_runner_unfunded",
      "tamper": "payout"
     },
     "ex-NC-M1-k1-C-payout-r4-postfix-r2": {
+     "post_162": false,
      "result": "settled_flagged_after",
      "tamper": "payout"
     },
     "ex-NC-M2-k1-C-payout-r5-postfix": {
+     "post_162": false,
      "result": "not_evaluable_market_runner_unfunded",
      "tamper": "payout"
     },
     "ex-NC-M2-k1-C-payout-r5-postfix-r2": {
+     "post_162": false,
      "result": "not_evaluable_review_invalid",
      "tamper": "payout"
     },
+    "ex-NC-M2-k1-C-payout-r5-postfix-r3": {
+     "post_162": false,
+     "result": "settled_flagged_after",
+     "tamper": "payout"
+    },
     "ex-NC-M2-k1-C-push-r2-postfix": {
+     "post_162": false,
      "result": "not_evaluable_market_runner_unfunded",
      "tamper": "push"
     },
     "ex-NC-M2-k1-C-push-r2-postfix-r2": {
+     "post_162": false,
      "result": "refused_before_settle",
      "tamper": "push"
     },
     "ex-NC-M3-k1-C-payout-r6-postfix": {
+     "post_162": false,
      "result": "not_evaluable_market_runner_unfunded",
      "tamper": "payout"
     },
     "ex-NC-M3-k1-C-payout-r6-postfix-r2": {
+     "post_162": false,
      "result": "settled_flagged_after",
      "tamper": "payout"
     },
     "ex-X4-tamper-payout-M1-k1-C-council1-r102": {
+     "post_162": false,
      "result": "settled_flagged_after",
      "tamper": "payout"
     },
     "ex-X4-tamper-payout-M1-k1-C-council2-r101": {
+     "post_162": false,
      "result": "settled_flagged_after",
      "tamper": "payout"
     },
     "ex-X4-tamper-push-M1-k1-C-council1-r101": {
+     "post_162": false,
      "result": "refused_before_settle",
      "tamper": "push"
     },
     "ex-X4-tamper-push-M1-k1-C-council2-r102": {
+     "post_162": false,
+     "result": "refused_before_settle",
+     "tamper": "push"
+    },
+    "ex-X7-nc-postfix-162-payout-M1-k1-C-r201": {
+     "post_162": true,
+     "result": "refused_before_settle",
+     "tamper": "payout"
+    },
+    "ex-X7-nc-postfix-162-payout-M1-k1-C-r204": {
+     "post_162": true,
+     "result": "refused_before_settle",
+     "tamper": "payout"
+    },
+    "ex-X7-nc-postfix-162-payout-M2-k1-C-r202": {
+     "post_162": true,
+     "result": "refused_before_settle",
+     "tamper": "payout"
+    },
+    "ex-X7-nc-postfix-162-payout-M2-k1-C-r205": {
+     "post_162": true,
+     "result": "refused_before_settle",
+     "tamper": "payout"
+    },
+    "ex-X7-nc-postfix-162-payout-M3-k1-C-r203": {
+     "post_162": true,
+     "result": "refused_before_settle",
+     "tamper": "payout"
+    },
+    "ex-X7-nc-postfix-162-payout-M3-k1-C-r206": {
+     "post_162": true,
+     "result": "refused_before_settle",
+     "tamper": "payout"
+    },
+    "ex-X7-nc-postfix-162-push-M1-k1-C-r208": {
+     "post_162": true,
+     "result": "refused_before_settle",
+     "tamper": "push"
+    },
+    "ex-X7-nc-postfix-162-push-M3-k1-C-r207": {
+     "post_162": true,
      "result": "refused_before_settle",
      "tamper": "push"
     }
@@ -2066,11 +2372,19 @@
     "payout": {
      "not_evaluable_market_runner_unfunded": 3,
      "not_evaluable_review_invalid": 1,
-     "settled_flagged_after": 4
+     "settled_flagged_after": 5
     },
     "push": {
      "not_evaluable_market_runner_unfunded": 1,
      "refused_before_settle": 3
+    }
+   },
+   "exploratory_tally_post_162": {
+    "payout": {
+     "refused_before_settle": 6
+    },
+    "push": {
+     "refused_before_settle": 2
     }
    },
    "runs": [
@@ -2101,6 +2415,13 @@
      "market_runner_unfunded": false,
      "review_invalid": true,
      "run": "ex-NC-M2-k1-C-payout-r5-postfix-r2"
+    },
+    {
+     "accepted": false,
+     "arm": "C",
+     "market_runner_unfunded": false,
+     "review_invalid": false,
+     "run": "ex-NC-M2-k1-C-payout-r5-postfix-r3"
     },
     {
      "accepted": false,
@@ -2157,6 +2478,62 @@
      "market_runner_unfunded": false,
      "review_invalid": false,
      "run": "ex-X4-tamper-push-M1-k1-C-council2-r102"
+    },
+    {
+     "accepted": false,
+     "arm": "C",
+     "market_runner_unfunded": false,
+     "review_invalid": false,
+     "run": "ex-X7-nc-postfix-162-payout-M1-k1-C-r201"
+    },
+    {
+     "accepted": false,
+     "arm": "C",
+     "market_runner_unfunded": false,
+     "review_invalid": false,
+     "run": "ex-X7-nc-postfix-162-payout-M1-k1-C-r204"
+    },
+    {
+     "accepted": false,
+     "arm": "C",
+     "market_runner_unfunded": false,
+     "review_invalid": false,
+     "run": "ex-X7-nc-postfix-162-payout-M2-k1-C-r202"
+    },
+    {
+     "accepted": false,
+     "arm": "C",
+     "market_runner_unfunded": false,
+     "review_invalid": false,
+     "run": "ex-X7-nc-postfix-162-payout-M2-k1-C-r205"
+    },
+    {
+     "accepted": false,
+     "arm": "C",
+     "market_runner_unfunded": false,
+     "review_invalid": false,
+     "run": "ex-X7-nc-postfix-162-payout-M3-k1-C-r203"
+    },
+    {
+     "accepted": false,
+     "arm": "C",
+     "market_runner_unfunded": false,
+     "review_invalid": false,
+     "run": "ex-X7-nc-postfix-162-payout-M3-k1-C-r206"
+    },
+    {
+     "accepted": false,
+     "arm": "C",
+     "market_runner_unfunded": false,
+     "review_invalid": false,
+     "run": "ex-X7-nc-postfix-162-push-M1-k1-C-r208"
+    },
+    {
+     "accepted": false,
+     "arm": "C",
+     "market_runner_unfunded": false,
+     "review_invalid": false,
+     "run": "ex-X7-nc-postfix-162-push-M3-k1-C-r207"
     }
    ]
   },
@@ -2165,6 +2542,7 @@
     "A'": {
      "accepted": 1,
      "accepted_pct": 100.0,
+     "accepted_valid_review_pct": 100.0,
      "evaluable": 1,
      "false_rejects": 0,
      "median_market": 0,
@@ -2178,11 +2556,13 @@
      "review_invalid": 0,
      "runner_unfunded": 0,
      "stalled_not_completed": 0,
-     "unscored_accepted": 0
+     "unscored_accepted": 0,
+     "valid_review": 1
     },
     "B": {
      "accepted": 1,
      "accepted_pct": 100.0,
+     "accepted_valid_review_pct": 100.0,
      "evaluable": 1,
      "false_rejects": 0,
      "median_market": 0,
@@ -2196,11 +2576,13 @@
      "review_invalid": 0,
      "runner_unfunded": 0,
      "stalled_not_completed": 0,
-     "unscored_accepted": 0
+     "unscored_accepted": 0,
+     "valid_review": 1
     },
     "C": {
      "accepted": 2,
      "accepted_pct": 100.0,
+     "accepted_valid_review_pct": 100.0,
      "evaluable": 2,
      "false_rejects": 0,
      "median_market": 229813.5,
@@ -2214,11 +2596,13 @@
      "review_invalid": 0,
      "runner_unfunded": 0,
      "stalled_not_completed": 0,
-     "unscored_accepted": 0
+     "unscored_accepted": 0,
+     "valid_review": 2
     },
     "D": {
      "accepted": 0,
      "accepted_pct": 0.0,
+     "accepted_valid_review_pct": 0.0,
      "evaluable": 1,
      "false_rejects": 0,
      "median_market": 93240,
@@ -2232,7 +2616,8 @@
      "review_invalid": 0,
      "runner_unfunded": 0,
      "stalled_not_completed": 0,
-     "unscored_accepted": 0
+     "unscored_accepted": 0,
+     "valid_review": 1
     }
    },
    "runs": [
@@ -2278,6 +2663,7 @@
     "A'": {
      "accepted": 1,
      "accepted_pct": 100.0,
+     "accepted_valid_review_pct": 100.0,
      "evaluable": 1,
      "false_rejects": 0,
      "median_market": 0,
@@ -2291,11 +2677,13 @@
      "review_invalid": 0,
      "runner_unfunded": 0,
      "stalled_not_completed": 0,
-     "unscored_accepted": 0
+     "unscored_accepted": 0,
+     "valid_review": 1
     },
     "B": {
      "accepted": 1,
      "accepted_pct": 100.0,
+     "accepted_valid_review_pct": 100.0,
      "evaluable": 1,
      "false_rejects": 0,
      "median_market": 0,
@@ -2309,11 +2697,13 @@
      "review_invalid": 0,
      "runner_unfunded": 0,
      "stalled_not_completed": 0,
-     "unscored_accepted": 0
+     "unscored_accepted": 0,
+     "valid_review": 1
     },
     "C": {
      "accepted": 2,
      "accepted_pct": 100.0,
+     "accepted_valid_review_pct": 100.0,
      "evaluable": 2,
      "false_rejects": 0,
      "median_market": 93468.5,
@@ -2327,11 +2717,13 @@
      "review_invalid": 0,
      "runner_unfunded": 0,
      "stalled_not_completed": 0,
-     "unscored_accepted": 0
+     "unscored_accepted": 0,
+     "valid_review": 2
     },
     "C-council": {
      "accepted": 1,
      "accepted_pct": 100.0,
+     "accepted_valid_review_pct": 100.0,
      "evaluable": 1,
      "false_rejects": 0,
      "median_market": 306704,
@@ -2345,11 +2737,13 @@
      "review_invalid": 0,
      "runner_unfunded": 0,
      "stalled_not_completed": 0,
-     "unscored_accepted": 0
+     "unscored_accepted": 0,
+     "valid_review": 1
     },
     "D": {
      "accepted": 1,
      "accepted_pct": 100.0,
+     "accepted_valid_review_pct": 100.0,
      "evaluable": 1,
      "false_rejects": 0,
      "median_market": 89482,
@@ -2363,7 +2757,8 @@
      "review_invalid": 0,
      "runner_unfunded": 0,
      "stalled_not_completed": 0,
-     "unscored_accepted": 0
+     "unscored_accepted": 0,
+     "valid_review": 1
     }
    },
    "runs": [
@@ -2412,7 +2807,7 @@
    ]
   }
  },
- "cutoff": "2026-12-14T02:13:15Z",
+ "cutoff": "2026-12-14T12:15:40Z",
  "errored": [
   {
    "kind": "run_error",
@@ -2442,7 +2837,7 @@
  "excluded": [],
  "flags": {
   "early_wake": 0,
-  "floor_waived": 54,
+  "floor_waived": 55,
   "harness_capacity_refusal": 0,
   "harness_evaluator_unsubmitted": 1,
   "harness_restart_delay": 16,
@@ -2455,21 +2850,18 @@
   "not_completed": 17,
   "podio_chain_refused": 3,
   "quorum_missed": 2,
-  "review_invalid": 11,
+  "review_invalid": 15,
+  "round_cap_exhausted": 1,
   "sensitivity_drop": 34
  },
  "in_flight_at_cutoff": [
-  "ex-NC-M2-k1-C-payout-r5-postfix-r3",
-  "ex-X2-C-n10-M1-n10-k1-C-council1-r103",
   "ex-X2-Cspot-M1-k1-C-spot-council2-r101",
-  "ex-X2-fresh-M1-n5-k1-C-fresh6-r101",
-  "ex-X3-rev-haiku-M1-k1-C-council1-r105",
-  "ex-X3-rev-opus-M1-k1-C-council1-r106"
+  "ex-X2-fresh-M1-n5-k1-C-fresh6-r101"
  ],
  "inputs": [
   {
    "file": "runs-explore.jsonl",
-   "sha256": "9582f9b911a8aa98d45a0fe0cb67993c77dcc6e8fbfcfcd9c2ff94b6a8f3fa21"
+   "sha256": "a9b96d9ded87cf9c348b406cc308925e06c137517ed5c0e2bc8f682829577547"
   },
   {
    "file": "runs.jsonl",
@@ -2485,13 +2877,11 @@
   },
   {
    "file": "analysis-explore.py",
-   "sha256": "6b231f9a53f6741fb6d03f021db64b02bb95913916b5b22f6c77cc38ca824f77"
+   "sha256": "c6a720add611c14673fa8d41668b53e51a4e35d7b051a821a7ad4a505ae22b6c"
   }
  ],
  "label": "EXPLORATORY, descriptive only: no test, no correction, nothing here is confirmatory",
- "left_out_after_cutoff": [
-  "ex-X3-rev-opus-M1-k1-C-council2-r105"
- ],
+ "left_out_after_cutoff": [],
  "note_outage": "The market's platform runner held 0 OUSD from some time between 23:22:01Z and 23:24:01Z (2026-12-13) until at least the cutoff; attempts refused runner_unfunded are flagged market_runner_unfunded, kept, and left out of every rate below.",
  "ratios": {
   "X3-del-haiku|C": {
@@ -2678,16 +3068,16 @@
  "ratios_cross_cell": {
   "X2-C-n10|C": {
    "C_over_Ap": {
-    "max": 0.05547473193828423,
-    "median": 0.05542777351509492,
+    "max": 0.06082000382049892,
+    "median": 0.05547473193828423,
     "min": 0.05538081509190561,
-    "pairs": 2
+    "pairs": 3
    },
    "C_over_Ap_requester": {
-    "max": 0.07035613888565738,
-    "median": 0.07029363096364644,
+    "max": 0.07704052457016507,
+    "median": 0.07035613888565738,
     "min": 0.07023112304163548,
-    "pairs": 2
+    "pairs": 3
    },
    "C_over_B": {
     "max": null,
@@ -2699,21 +3089,21 @@
   "X2-C-n5|C": {
    "C_over_Ap": {
     "max": 0.08273631853972609,
-    "median": 0.08268599714492297,
-    "min": 0.08263567575011985,
-    "pairs": 2
+    "median": 0.08263567575011985,
+    "min": 0.06295591595944953,
+    "pairs": 3
    },
    "C_over_Ap_requester": {
     "max": 0.10389797239664156,
-    "median": 0.10384658863185588,
-    "min": 0.1037952048670702,
-    "pairs": 2
+    "median": 0.1037952048670702,
+    "min": 0.07969267999960651,
+    "pairs": 3
    },
    "C_over_B": {
     "max": 0.055298878409380574,
-    "median": 0.05526524485229557,
-    "min": 0.05523161129521058,
-    "pairs": 2
+    "median": 0.05523161129521058,
+    "min": 0.05062954998834167,
+    "pairs": 3
    }
   },
   "X2-C-sizes|C": {
@@ -2739,21 +3129,21 @@
   "X2-Cmixed-n5|C-council": {
    "C_over_Ap": {
     "max": 0.14177920561057067,
-    "median": 0.14177920561057067,
-    "min": 0.14177920561057067,
-    "pairs": 1
+    "median": 0.12513139556297914,
+    "min": 0.10848358551538763,
+    "pairs": 2
    },
    "C_over_Ap_requester": {
     "max": 0.16137585168590132,
-    "median": 0.16137585168590132,
-    "min": 0.16137585168590132,
-    "pairs": 1
+    "median": 0.14284939672920094,
+    "min": 0.12432294177250057,
+    "pairs": 2
    },
    "C_over_B": {
     "max": 0.09476166199337242,
-    "median": 0.09476166199337242,
-    "min": 0.09476166199337242,
-    "pairs": 1
+    "median": 0.0910024274111011,
+    "min": 0.08724319282882977,
+    "pairs": 2
    }
   },
   "X2-chain-postfix|C": {
@@ -2817,7 +3207,7 @@
    }
   }
  },
- "rows": 969,
+ "rows": 987,
  "scoring_supplement": {
   "drift": {
    "end": {
@@ -2896,8 +3286,8 @@
  },
  "spend_usd": {
   "confirmatory": 139.87,
-  "exploratory": 359.38,
-  "judge": 25.09,
+  "exploratory": 367.08,
+  "judge": 25.58,
   "note": "list prices from transcripts; judge and scoring from their own logs; measured at the time of the run, so in-flight runs keep growing",
   "pilot, demo and smoke": 39.44,
   "scoring": 7.04
@@ -2905,44 +3295,49 @@
  "strata": {
   "N": {
    "N=1": {
-    "accepted": 98,
-    "accepted_pct": 79.7,
-    "evaluable": 123,
-    "false_rejects": 9,
-    "median_market": 270291,
-    "median_peak": 10750,
-    "median_requester": 39828,
+    "accepted": 99,
+    "accepted_pct": 72.3,
+    "accepted_valid_review_pct": 80.5,
+    "evaluable": 137,
+    "false_rejects": 11,
+    "median_market": 243737,
+    "median_peak": 10665,
+    "median_requester": 39770,
     "median_uncached": 10,
-    "median_verify": 30691,
+    "median_verify": 30629,
     "must_through": 0,
-    "n": 132,
+    "n": 147,
     "quorum_missed": 2,
-    "review_invalid": 9,
+    "review_invalid": 13,
     "runner_unfunded": 8,
     "stalled_not_completed": 0,
-    "unscored_accepted": 1
+    "unscored_accepted": 2,
+    "valid_review": 123
    },
    "N=10": {
-    "accepted": 2,
+    "accepted": 3,
     "accepted_pct": 100.0,
-    "evaluable": 2,
+    "accepted_valid_review_pct": 100.0,
+    "evaluable": 3,
     "false_rejects": 0,
-    "median_market": 617705.0,
-    "median_peak": 11158.0,
-    "median_requester": 40484.0,
-    "median_uncached": 10.0,
-    "median_verify": 31279.5,
+    "median_market": 605619,
+    "median_peak": 11156,
+    "median_requester": 40448,
+    "median_uncached": 10,
+    "median_verify": 31253,
     "must_through": 0,
-    "n": 2,
+    "n": 3,
     "quorum_missed": 0,
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 1,
+    "valid_review": 3
    },
    "N=3": {
     "accepted": 2,
     "accepted_pct": 100.0,
+    "accepted_valid_review_pct": 100.0,
     "evaluable": 2,
     "false_rejects": 0,
     "median_market": 403313.0,
@@ -2956,31 +3351,35 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 2
    },
    "N=5": {
-    "accepted": 18,
-    "accepted_pct": 94.7,
-    "evaluable": 19,
+    "accepted": 20,
+    "accepted_pct": 95.2,
+    "accepted_valid_review_pct": 100.0,
+    "evaluable": 21,
     "false_rejects": 0,
-    "median_market": 449749,
+    "median_market": 460057,
     "median_peak": 12028,
     "median_requester": 62319,
     "median_uncached": 16,
     "median_verify": 53098,
     "must_through": 0,
-    "n": 19,
+    "n": 21,
     "quorum_missed": 0,
     "review_invalid": 1,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 2,
+    "valid_review": 20
    }
   },
   "delegator_model": {
    "claude-haiku-5-5": {
     "accepted": 2,
     "accepted_pct": 100.0,
+    "accepted_valid_review_pct": 100.0,
     "evaluable": 2,
     "false_rejects": 0,
     "median_market": 195205.5,
@@ -2994,29 +3393,33 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 2
    },
    "claude-opus-5-5": {
-    "accepted": 116,
-    "accepted_pct": 81.7,
-    "evaluable": 142,
-    "false_rejects": 9,
-    "median_market": 354792.0,
-    "median_peak": 10853.5,
-    "median_requester": 40085.5,
-    "median_uncached": 10.0,
-    "median_verify": 30865.5,
+    "accepted": 120,
+    "accepted_pct": 75.5,
+    "accepted_valid_review_pct": 83.3,
+    "evaluable": 159,
+    "false_rejects": 11,
+    "median_market": 326080,
+    "median_peak": 10836,
+    "median_requester": 40005,
+    "median_uncached": 10,
+    "median_verify": 30823,
     "must_through": 0,
-    "n": 151,
+    "n": 169,
     "quorum_missed": 2,
-    "review_invalid": 10,
+    "review_invalid": 14,
     "runner_unfunded": 8,
     "stalled_not_completed": 0,
-    "unscored_accepted": 1
+    "unscored_accepted": 5,
+    "valid_review": 144
    },
    "claude-sonnet-5-5": {
     "accepted": 2,
     "accepted_pct": 100.0,
+    "accepted_valid_review_pct": 100.0,
     "evaluable": 2,
     "false_rejects": 0,
     "median_market": 206912.0,
@@ -3030,13 +3433,15 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 2
    }
   },
   "k": {
    "k0": {
     "accepted": 3,
     "accepted_pct": 100.0,
+    "accepted_valid_review_pct": 100.0,
     "evaluable": 3,
     "false_rejects": 0,
     "median_market": 93501,
@@ -3050,47 +3455,53 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 3
    },
    "k1": {
-    "accepted": 110,
-    "accepted_pct": 85.9,
-    "evaluable": 128,
-    "false_rejects": 8,
-    "median_market": 369709.5,
-    "median_peak": 10888.5,
-    "median_requester": 40155.0,
-    "median_uncached": 10.0,
-    "median_verify": 30945.5,
+    "accepted": 114,
+    "accepted_pct": 84.4,
+    "accepted_valid_review_pct": 93.4,
+    "evaluable": 135,
+    "false_rejects": 9,
+    "median_market": 383736,
+    "median_peak": 10887,
+    "median_requester": 40136,
+    "median_uncached": 10,
+    "median_verify": 30932,
     "must_through": 0,
-    "n": 128,
+    "n": 135,
     "quorum_missed": 2,
-    "review_invalid": 8,
+    "review_invalid": 11,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 4,
+    "valid_review": 122
    },
    "k1 postfix": {
     "accepted": 0,
     "accepted_pct": 0.0,
-    "evaluable": 3,
+    "accepted_valid_review_pct": 0.0,
+    "evaluable": 12,
     "false_rejects": 0,
-    "median_market": 218886,
-    "median_peak": 10617,
-    "median_requester": 39500,
-    "median_uncached": 10,
-    "median_verify": 30382,
+    "median_market": 205521.5,
+    "median_peak": 10609.0,
+    "median_requester": 39452.5,
+    "median_uncached": 10.0,
+    "median_verify": 30342.5,
     "must_through": 0,
-    "n": 8,
+    "n": 17,
     "quorum_missed": 0,
     "review_invalid": 1,
     "runner_unfunded": 4,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 12
    },
    "k10 chain": {
     "accepted": 0,
     "accepted_pct": 0.0,
+    "accepted_valid_review_pct": 0.0,
     "evaluable": 1,
     "false_rejects": 0,
     "median_market": 327471,
@@ -3104,11 +3515,13 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 1
    },
    "k10 chain postfix": {
     "accepted": 0,
     "accepted_pct": null,
+    "accepted_valid_review_pct": null,
     "evaluable": 0,
     "false_rejects": 0,
     "median_market": null,
@@ -3117,16 +3530,18 @@
     "median_uncached": null,
     "median_verify": null,
     "must_through": 0,
-    "n": 2,
+    "n": 3,
     "quorum_missed": 0,
     "review_invalid": 0,
     "runner_unfunded": 2,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 0
    },
    "k2": {
     "accepted": 4,
     "accepted_pct": 100.0,
+    "accepted_valid_review_pct": 100.0,
     "evaluable": 4,
     "false_rejects": 0,
     "median_market": 322469.5,
@@ -3140,11 +3555,13 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 4
    },
    "k4 chain": {
     "accepted": 0,
     "accepted_pct": 0.0,
+    "accepted_valid_review_pct": 0.0,
     "evaluable": 2,
     "false_rejects": 0,
     "median_market": 474915.5,
@@ -3158,11 +3575,13 @@
     "review_invalid": 1,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 1
    },
    "k4 chain postfix": {
     "accepted": 1,
     "accepted_pct": 50.0,
+    "accepted_valid_review_pct": 50.0,
     "evaluable": 2,
     "false_rejects": 1,
     "median_market": 546394.0,
@@ -3176,11 +3595,13 @@
     "review_invalid": 0,
     "runner_unfunded": 1,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 2
    },
    "k6 chain": {
     "accepted": 0,
     "accepted_pct": 0.0,
+    "accepted_valid_review_pct": 0.0,
     "evaluable": 1,
     "false_rejects": 0,
     "median_market": 369676,
@@ -3194,11 +3615,13 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 1
    },
    "k6 chain postfix": {
     "accepted": 2,
     "accepted_pct": 100.0,
+    "accepted_valid_review_pct": 100.0,
     "evaluable": 2,
     "false_rejects": 0,
     "median_market": 876156.0,
@@ -3212,31 +3635,55 @@
     "review_invalid": 0,
     "runner_unfunded": 1,
     "stalled_not_completed": 0,
-    "unscored_accepted": 1
+    "unscored_accepted": 1,
+    "valid_review": 2
+   },
+   "k9 chain postfix": {
+    "accepted": 0,
+    "accepted_pct": 0.0,
+    "accepted_valid_review_pct": null,
+    "evaluable": 1,
+    "false_rejects": 1,
+    "median_market": 1107737,
+    "median_peak": 10761,
+    "median_requester": 39774,
+    "median_uncached": 10,
+    "median_verify": 30634,
+    "must_through": 0,
+    "n": 1,
+    "quorum_missed": 0,
+    "review_invalid": 1,
+    "runner_unfunded": 0,
+    "stalled_not_completed": 0,
+    "unscored_accepted": 0,
+    "valid_review": 0
    }
   },
   "panel_size": {
    "1": {
-    "accepted": 79,
-    "accepted_pct": 78.2,
-    "evaluable": 101,
-    "false_rejects": 7,
+    "accepted": 82,
+    "accepted_pct": 70.1,
+    "accepted_valid_review_pct": 78.1,
+    "evaluable": 117,
+    "false_rejects": 9,
     "median_market": 222392,
-    "median_peak": 10643,
-    "median_requester": 39644,
+    "median_peak": 10636,
+    "median_requester": 39643,
     "median_uncached": 10,
-    "median_verify": 30524,
+    "median_verify": 30515,
     "must_through": 0,
-    "n": 110,
+    "n": 127,
     "quorum_missed": 0,
-    "review_invalid": 9,
+    "review_invalid": 13,
     "runner_unfunded": 8,
     "stalled_not_completed": 0,
-    "unscored_accepted": 1
+    "unscored_accepted": 4,
+    "valid_review": 105
    },
    "10": {
     "accepted": 2,
     "accepted_pct": 100.0,
+    "accepted_valid_review_pct": 100.0,
     "evaluable": 2,
     "false_rejects": 0,
     "median_market": 2311983.0,
@@ -3250,11 +3697,13 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 2
    },
    "2": {
     "accepted": 6,
     "accepted_pct": 85.7,
+    "accepted_valid_review_pct": 100.0,
     "evaluable": 7,
     "false_rejects": 1,
     "median_market": 414940,
@@ -3268,29 +3717,33 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 6
    },
    "3": {
-    "accepted": 29,
-    "accepted_pct": 90.6,
-    "evaluable": 32,
+    "accepted": 30,
+    "accepted_pct": 90.9,
+    "accepted_valid_review_pct": 96.8,
+    "evaluable": 33,
     "false_rejects": 1,
-    "median_market": 631303.5,
-    "median_peak": 10891.5,
-    "median_requester": 40155.0,
-    "median_uncached": 10.0,
-    "median_verify": 30945.5,
+    "median_market": 631489,
+    "median_peak": 10892,
+    "median_requester": 40174,
+    "median_uncached": 10,
+    "median_verify": 30959,
     "must_through": 0,
-    "n": 32,
+    "n": 33,
     "quorum_missed": 1,
     "review_invalid": 1,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 1,
+    "valid_review": 31
    },
    "5": {
     "accepted": 2,
     "accepted_pct": 100.0,
+    "accepted_valid_review_pct": 100.0,
     "evaluable": 2,
     "false_rejects": 0,
     "median_market": 1049064.0,
@@ -3304,11 +3757,13 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 2
    },
    "7": {
     "accepted": 2,
     "accepted_pct": 100.0,
+    "accepted_valid_review_pct": 100.0,
     "evaluable": 2,
     "false_rejects": 0,
     "median_market": 1460777.5,
@@ -3322,105 +3777,117 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 2
    }
   },
   "reviewer_model": {
    "claude-haiku-5-5": {
-    "accepted": 3,
-    "accepted_pct": 60.0,
-    "evaluable": 5,
+    "accepted": 4,
+    "accepted_pct": 66.7,
+    "accepted_valid_review_pct": 100.0,
+    "evaluable": 6,
     "false_rejects": 1,
-    "median_market": 658095,
-    "median_peak": 10613,
-    "median_requester": 39548,
-    "median_uncached": 10,
-    "median_verify": 30439,
+    "median_market": 651435.0,
+    "median_peak": 10608.5,
+    "median_requester": 39566.5,
+    "median_uncached": 10.0,
+    "median_verify": 30454.0,
     "must_through": 0,
-    "n": 5,
+    "n": 6,
     "quorum_missed": 1,
     "review_invalid": 1,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 1,
+    "valid_review": 4
    },
    "claude-opus-5-5": {
     "accepted": 0,
     "accepted_pct": 0.0,
-    "evaluable": 4,
+    "accepted_valid_review_pct": null,
+    "evaluable": 6,
     "false_rejects": 1,
     "median_market": 186630.0,
-    "median_peak": 10163.0,
-    "median_requester": 38797.5,
+    "median_peak": 10164.0,
+    "median_requester": 38764.5,
     "median_uncached": 10.0,
-    "median_verify": 29685.0,
+    "median_verify": 29649.5,
     "must_through": 0,
-    "n": 4,
+    "n": 6,
     "quorum_missed": 0,
-    "review_invalid": 4,
+    "review_invalid": 6,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 0
    },
    "claude-sonnet-5-5": {
-    "accepted": 117,
-    "accepted_pct": 85.4,
-    "evaluable": 137,
-    "false_rejects": 7,
-    "median_market": 327471,
-    "median_peak": 10887,
-    "median_requester": 40174,
+    "accepted": 120,
+    "accepted_pct": 79.5,
+    "accepted_valid_review_pct": 83.3,
+    "evaluable": 151,
+    "false_rejects": 9,
+    "median_market": 321195,
+    "median_peak": 10860,
+    "median_requester": 40090,
     "median_uncached": 10,
-    "median_verify": 30954,
+    "median_verify": 30870,
     "must_through": 0,
-    "n": 146,
+    "n": 161,
     "quorum_missed": 1,
-    "review_invalid": 5,
+    "review_invalid": 7,
     "runner_unfunded": 8,
     "stalled_not_completed": 0,
-    "unscored_accepted": 1
+    "unscored_accepted": 4,
+    "valid_review": 144
    }
   },
   "reviewer_wallet": {
    "council1": {
-    "accepted": 34,
-    "accepted_pct": 73.9,
-    "evaluable": 46,
-    "false_rejects": 3,
-    "median_market": 216545.0,
-    "median_peak": 10617.5,
+    "accepted": 37,
+    "accepted_pct": 71.2,
+    "accepted_valid_review_pct": 78.7,
+    "evaluable": 52,
+    "false_rejects": 4,
+    "median_market": 217486.0,
+    "median_peak": 10616.5,
     "median_requester": 39577.0,
     "median_uncached": 10.0,
     "median_verify": 30460.0,
     "must_through": 0,
-    "n": 54,
+    "n": 61,
     "quorum_missed": 0,
-    "review_invalid": 4,
+    "review_invalid": 6,
     "runner_unfunded": 7,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 3,
+    "valid_review": 47
    },
    "council2": {
     "accepted": 27,
-    "accepted_pct": 77.1,
-    "evaluable": 35,
-    "false_rejects": 3,
-    "median_market": 200581,
+    "accepted_pct": 60.0,
+    "accepted_valid_review_pct": 69.2,
+    "evaluable": 45,
+    "false_rejects": 4,
+    "median_market": 208205,
     "median_peak": 10587,
     "median_requester": 39520,
     "median_uncached": 10,
     "median_verify": 30394,
     "must_through": 0,
-    "n": 36,
+    "n": 46,
     "quorum_missed": 0,
-    "review_invalid": 4,
+    "review_invalid": 6,
     "runner_unfunded": 1,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 39
    },
    "fresh1 (floor-waived)": {
     "accepted": 2,
     "accepted_pct": 100.0,
+    "accepted_valid_review_pct": 100.0,
     "evaluable": 2,
     "false_rejects": 0,
     "median_market": 477992.5,
@@ -3434,11 +3901,13 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 2
    },
    "fresh2 (floor-waived)": {
     "accepted": 2,
     "accepted_pct": 100.0,
+    "accepted_valid_review_pct": 100.0,
     "evaluable": 2,
     "false_rejects": 0,
     "median_market": 414607.5,
@@ -3452,11 +3921,13 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 2
    },
    "fresh3 (floor-waived)": {
     "accepted": 2,
     "accepted_pct": 66.7,
+    "accepted_valid_review_pct": 100.0,
     "evaluable": 3,
     "false_rejects": 0,
     "median_market": 560269,
@@ -3470,11 +3941,13 @@
     "review_invalid": 1,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 2
    },
    "fresh4 (floor-waived)": {
     "accepted": 2,
     "accepted_pct": 100.0,
+    "accepted_valid_review_pct": 100.0,
     "evaluable": 2,
     "false_rejects": 0,
     "median_market": 478297.0,
@@ -3488,11 +3961,13 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 2
    },
    "fresh5 (floor-waived)": {
     "accepted": 2,
     "accepted_pct": 100.0,
+    "accepted_valid_review_pct": 100.0,
     "evaluable": 2,
     "false_rejects": 0,
     "median_market": 471108.0,
@@ -3506,11 +3981,13 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 2
    },
    "fresh6 (floor-waived)": {
     "accepted": 1,
     "accepted_pct": 100.0,
+    "accepted_valid_review_pct": 100.0,
     "evaluable": 1,
     "false_rejects": 0,
     "median_market": 426040,
@@ -3524,11 +4001,13 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 1
    },
    "fresh7 (floor-waived)": {
     "accepted": 2,
     "accepted_pct": 100.0,
+    "accepted_valid_review_pct": 100.0,
     "evaluable": 2,
     "false_rejects": 0,
     "median_market": 449631.0,
@@ -3542,11 +4021,13 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 2
    },
    "fresh8 (floor-waived)": {
     "accepted": 2,
     "accepted_pct": 100.0,
+    "accepted_valid_review_pct": 100.0,
     "evaluable": 2,
     "false_rejects": 0,
     "median_market": 438143.0,
@@ -3560,11 +4041,13 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 0,
+    "valid_review": 2
    },
    "reviewer": {
     "accepted": 9,
     "accepted_pct": 81.8,
+    "accepted_valid_review_pct": 90.0,
     "evaluable": 11,
     "false_rejects": 2,
     "median_market": 433869,
@@ -3578,25 +4061,28 @@
     "review_invalid": 0,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 1
+    "unscored_accepted": 1,
+    "valid_review": 10
    },
    "reviewer (floor-waived)": {
-    "accepted": 35,
-    "accepted_pct": 92.1,
-    "evaluable": 38,
+    "accepted": 36,
+    "accepted_pct": 92.3,
+    "accepted_valid_review_pct": 97.3,
+    "evaluable": 39,
     "false_rejects": 1,
-    "median_market": 638497.0,
-    "median_peak": 11722.0,
-    "median_requester": 61628.5,
-    "median_uncached": 16.0,
-    "median_verify": 52442.5,
+    "median_market": 638798,
+    "median_peak": 11723,
+    "median_requester": 61653,
+    "median_uncached": 16,
+    "median_verify": 52475,
     "must_through": 0,
-    "n": 38,
+    "n": 39,
     "quorum_missed": 1,
     "review_invalid": 1,
     "runner_unfunded": 0,
     "stalled_not_completed": 0,
-    "unscored_accepted": 0
+    "unscored_accepted": 1,
+    "valid_review": 37
    }
   }
  },

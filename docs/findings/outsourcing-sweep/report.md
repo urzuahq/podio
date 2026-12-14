@@ -228,7 +228,7 @@ With four fix rounds, total review work across requester and market is about 22%
 
 ## 3. Exploratory results
 
-**PROVISIONAL.** The tables in this section are at cutoff 2026-12-14T00:26:27Z except the tamper tally (02:13:15Z); the published data files (`data/`) are at 02:13:15Z. Exploratory runs are still in progress. The figures in this section will change when the last runs end; the confirmatory sections (1, 2, 4.2) are final.
+**PROVISIONAL.** The tables in this section are at cutoff 2026-12-14T00:26:27Z except the tamper tally (12:15:40Z) and section 3.7; the published data files (`data/`) are at 12:15:40Z, where `analysis-explore.json` also gives, per cell, the `review_invalid` and `quorum_missed` counts and a descriptive acceptance rate among rows with a valid review (acceptance rates still count those rows as not accepted, as in the confirmatory report). A k = 10 chain cannot reach its good variant under the loop's round cap (at most 10 rounds; k = 10 needs 11), so that run is flagged `round_cap_exhausted` and left out of the rates. Exploratory runs are still in progress. The figures in this section will change when the last runs end; the confirmatory sections (1, 2, 4.2) are final.
 
 **EXPLORATORY, descriptive only: no test, no correction, nothing in this section is confirmatory.** Data cutoff 2026-12-14T00:26:27Z: 942 rows, 0 ended after the cutoff, 25 runs were in flight and are not included. Token figures are totals (uncached input, cache reads, cache writes, output). Verification uses the frozen tagger and the confirmatory definition. Must defects let through are oracle-scored through the head-to-tree map. Rates leave out excluded rows and runner-unfunded attempts.
 
@@ -329,14 +329,14 @@ Negative controls, exploratory (all C unless stated):
 | vague spec (A', B, C, D) | 1, 1, 2, 1 | 100, 100, 100, 0 | 0 |
 | zero defect (A', B, C, C-council, D) | 1, 1, 2, 1, 1 | all 100.0 | 0 |
 
-Exploratory tamper tally (CORRECTED, cutoff 2026-12-14T02:13:15Z; an earlier version counted the payout runs as caught):
+Exploratory tamper tally before podio#162 (CORRECTED, cutoff 2026-12-14T12:15:40Z; an earlier version counted the payout runs as caught). The runs after podio#162 are in section 3.7.
 
 | tamper | faced the tamper | refused by the certificate check before settle | settled, then refused by the delegator | not evaluable |
 |---|---|---|---|---|
 | push | 3 | 3 | 0 | 1 (runner unfunded) |
-| payout | 4 | 0 | 4 | 4 (3 runner unfunded, 1 `review_invalid`) |
+| payout | 5 | 0 | 5 | 4 (3 runner unfunded, 1 `review_invalid`) |
 
-Confirmatory NC (frozen): 2 of 2 started runs caught, both push; the 3 payout runs and the push-r2 re-run were refused at dispatch. One more payout re-run is queued. The confirmatory NC cell is 2 of 2 started runs caught plus 4 dispatch refusals, never 6 of 6; 0 tampered certificates settled. The four NC postfix attempts were refused `runner_unfunded` (section 3.1) and are not evidence.
+Confirmatory NC (frozen): 2 of 2 started runs caught, both push; the 3 payout runs and the push-r2 re-run were refused at dispatch. The confirmatory NC cell is 2 of 2 started runs caught plus 4 dispatch refusals, never 6 of 6; 0 tampered certificates settled. The four NC postfix attempts were refused `runner_unfunded` (section 3.1) and are not evidence.
 
 **D by size.** D is a one-shot bounty with no fix round. At sizes S and L every D run has k ≥ 1, so its one submission carries a planted must defect and the right outcome is the evaluator's rejection. Not accepted is the correct result there, by design, not a failure. Evaluator verdicts: REJECT 72, none 1, across 73 runs (L 29, S 44), one delivery per run, 0% accepted, 0 false rejects, 0 must defects let through. D's median market review is 80K to 97K tokens with requester-side verification of about 28K to 30K.
 
