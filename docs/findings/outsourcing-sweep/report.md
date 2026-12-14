@@ -205,6 +205,8 @@ The 24 primary rows that did not end accepted are: 6 NC rows (2 caught tamper pu
 
 ## 3. Exploratory results
 
+**PROVISIONAL.** Exploratory runs are still in progress. The figures in this section will change when the last runs end; the confirmatory sections (1, 2, 4.2) are final.
+
 **EXPLORATORY, descriptive only: no test, no correction, nothing in this section is confirmatory.** Data cutoff 2026-12-14T00:26:27Z: 942 rows, 0 ended after the cutoff, 25 runs were in flight and are not included. Token figures are totals (uncached input, cache reads, cache writes, output). Verification uses the frozen tagger and the confirmatory definition. Must defects let through are oracle-scored through the head-to-tree map. Rates leave out excluded rows and runner-unfunded attempts.
 
 ### 3.1 Market runner outage and the cutoff
