@@ -228,6 +228,14 @@ fn main() {
             accept_refuses_an_unexpected_currency,
         ),
         (
+            "accept_refuses_an_unexpected_payout_on_a_settled_row",
+            accept_refuses_an_unexpected_payout_on_a_settled_row,
+        ),
+        (
+            "accept_reports_an_earlier_payout_it_refuses",
+            accept_reports_an_earlier_payout_it_refuses,
+        ),
+        (
             "an_invalid_expected_payout_is_a_usage_error",
             an_invalid_expected_payout_is_a_usage_error,
         ),
@@ -505,6 +513,10 @@ fn main() {
             accept_releases_a_held_entries_payout_first,
         ),
         (
+            "a_ranked_accept_pays_each_payout_at_the_expected_reward",
+            a_ranked_accept_pays_each_payout_at_the_expected_reward,
+        ),
+        (
             "an_unexpected_payout_releases_no_held_entries_payout",
             an_unexpected_payout_releases_no_held_entries_payout,
         ),
@@ -543,6 +555,10 @@ fn main() {
         (
             "a_paid_entries_payout_stays_spent_after_a_cancel",
             a_paid_entries_payout_stays_spent_after_a_cancel,
+        ),
+        (
+            "an_evaluator_award_already_paid_is_reported_by_a_refusal",
+            an_evaluator_award_already_paid_is_reported_by_a_refusal,
         ),
         (
             "an_evaluator_award_that_is_final_settles_without_a_second_payment",
@@ -8684,7 +8700,7 @@ fn accept_pays_the_expected_payout() {
     let o = accept(
         &e,
         "AE",
-        &["--expect-payout", "1.50", "--expect-currency", "USDC"],
+        &["--expect-payout", "01.50", "--expect-currency", "usdc"],
     );
     assert_eq!(o.status.code(), Some(0), "{}", line(&o));
     let x = accepted("accept as expected", &o, &[]);
@@ -8725,6 +8741,11 @@ fn refused_as_unexpected(x: &Value) {
         "{x}"
     );
     assert!(x.get("entries_payout").is_none(), "{x}");
+    assert_eq!(x["proof"]["ok"], false, "{x}");
+    assert!(
+        names(&x["proof"]).contains(&"payout_expected".to_string()),
+        "{x}"
+    );
 }
 
 fn accept_refuses_an_unexpected_payout_before_settling() {
@@ -8774,19 +8795,85 @@ fn accept_refuses_an_unexpected_currency() {
     assert!(settlement_records(&e).is_empty(), "no settlement recorded");
 }
 
+fn accept_refuses_an_unexpected_payout_on_a_settled_row() {
+    let e = Env::new("accept-unexpected-settled");
+    e.use_reviewed_market();
+    approved_on_market(&e, "AS", |_| {});
+    let pr = format!("example/app@{HEAD}");
+    let dir = e.dir.to_string_lossy().into_owned();
+    let o = e.run(
+        "central",
+        &["settle", "task:AS", "--pr", &pr, "--repo", &dir],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", line(&o));
+    let o = accept(&e, "AS", &["--expect-payout", "0.002"]);
+    assert_eq!(o.status.code(), Some(1), "{}", line(&o));
+    let x = accepted("accept refused on a settled row", &o, &[]);
+    refused_as_unexpected(&x);
+    assert!(e.adapter_calls("confirm").is_empty(), "nothing was sent");
+    assert_eq!(settlement_records(&e).len(), 1, "only the earlier settle");
+    let row = e.ok("central", &["task", "show", "AS"]);
+    assert_eq!(
+        (&row["state"], &row["payout"]),
+        (&json!("verified"), &Value::Null),
+        "{row}"
+    );
+}
+
+fn accept_reports_an_earlier_payout_it_refuses() {
+    let e = Env::new("accept-unexpected-paid");
+    e.use_reviewed_market();
+    approved_on_market(&e, "AR", |_| {});
+    let first = accepted("first accept", &accept(&e, "AR", &[]), &[]);
+    assert_eq!(first["stage"], "paid", "{first}");
+    let o = accept(&e, "AR", &["--expect-payout", "9"]);
+    assert_eq!(o.status.code(), Some(1), "{}", line(&o));
+    let x = accepted("accept refused after a payout", &o, &[]);
+    assert_eq!(
+        (&x["stage"], &x["reason"]),
+        (&json!("refused_at:settle"), &json!("payout_mismatch")),
+        "{x}"
+    );
+    assert_eq!(
+        (&x["paid"], &x["sent"], &x["already"]),
+        (&json!(true), &json!(false), &json!(true)),
+        "{x}"
+    );
+    assert_eq!(e.adapter_calls("confirm").len(), 1, "paid once");
+}
+
 fn an_invalid_expected_payout_is_a_usage_error() {
     let e = Env::new("accept-invalid-expectation");
     e.use_reviewed_market();
     approved_on_market(&e, "AI", |_| {});
     let calls = e.adapter_calls("collect").len();
-    for bad in ["abc", "1e3", "-1", "0.1.2", ".5", "1."] {
+    for bad in [
+        "abc",
+        "1e3",
+        "-1",
+        "0.1.2",
+        ".5",
+        "1.",
+        "0.0000000000000000001",
+    ] {
         let o = accept(&e, "AI", &["--expect-payout", bad]);
         assert_eq!(o.status.code(), Some(2), "{bad}: {o:?}");
         assert!(o.stdout.is_empty(), "{bad}: {o:?}");
     }
+    let o = accept(&e, "AI", &["--expect-payout", "0.0000000000000000001"]);
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("more than 18 decimal places"),
+        "{o:?}"
+    );
     let o = accept(&e, "AI", &["--expect-currency", "USDC"]);
     assert_eq!(o.status.code(), Some(2), "a currency alone: {o:?}");
     assert_eq!(e.adapter_calls("collect").len(), calls, "no market call");
+    let o = accept(
+        &e,
+        "AI",
+        &["--expect-payout", "1.50000000000000000000", "--dry-run"],
+    );
+    assert_eq!(o.status.code(), Some(0), "trailing zeros: {}", line(&o));
 }
 
 const UNRANKED_ONE: &str = "947ee3c4b07cff479a2e28a5aff36ec5a51ef0c244a3d7725ec74b0ec41b02f8";
@@ -9474,6 +9561,25 @@ fn an_unexpected_payout_releases_no_held_entries_payout() {
     assert!(settlement_records(&e).is_empty(), "no settlement recorded");
 }
 
+fn a_ranked_accept_pays_each_payout_at_the_expected_reward() {
+    let e = Env::new("ranked-accept-expected");
+    use_ranked(&e, "3");
+    merge_enabled(&e);
+    ranked_built(&e, "RE", None, WORKER);
+    let o = accept(&e, "RE", &["--expect-payout", "1.5"]);
+    assert_eq!(o.status.code(), Some(0), "{}", line(&o));
+    let x = line(&o);
+    let p = &x["proof"];
+    assert_eq!(
+        (&x["stage"], &p["payout"]["entries"]["paid"]),
+        (&json!("paid"), &json!("1.5")),
+        "{x}"
+    );
+    assert!(names(p).contains(&"payout_expected".to_string()), "{x}");
+    let confirms = market_calls(&e, &["payout", "confirm"]);
+    assert_eq!(confirms.len(), 2, "entries, then the build");
+}
+
 fn a_build_not_hired_to_rank_one_is_refused() {
     let e = Env::new("ranked-not-hired");
     use_ranked(&e, "3");
@@ -9823,6 +9929,27 @@ fn an_evaluator_award_that_is_final_settles_without_a_second_payment() {
         market_calls(&e, &["task", "accept"]).is_empty(),
         "the market already paid it"
     );
+}
+
+fn an_evaluator_award_already_paid_is_reported_by_a_refusal() {
+    let e = Env::new("eval-unexpected");
+    domains(&e);
+    reviewer_record(&e.market(), REVIEWER, 12, Some(4.25));
+    reviewed(&e, "EX", "standard", "APPROVE");
+    let o = accept(&e, "EX", &["--expect-payout", "0.002"]);
+    assert_eq!(o.status.code(), Some(1), "{}", line(&o));
+    let x = line(&o);
+    assert_eq!(
+        (&x["stage"], &x["reason"]),
+        (&json!("refused_at:settle"), &json!("payout_mismatch")),
+        "{x}"
+    );
+    assert_eq!(
+        (&x["paid"], &x["already"]),
+        (&json!(true), &json!(true)),
+        "the market paid it already: {x}"
+    );
+    assert!(market_calls(&e, &["task", "accept"]).is_empty(), "{x}");
 }
 
 fn local_checkout(e: &Env) {

@@ -28,7 +28,7 @@ pub(super) const ALREADY_ACCEPTED: &str = "already_accepted";
 pub(super) const NO_QUORUM: &str = "no_quorum";
 
 /// Decimal places amounts are compared at; a task's reward has at most this many.
-const SCALE: usize = 18;
+pub(super) const SCALE: usize = 18;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Refusal {
@@ -745,32 +745,42 @@ fn payout_matches(paid: &Value, p: &Pinned) -> Result<(), Refusal> {
     Ok(())
 }
 
-/// The reward accept is about to pay is the amount, and the currency when given, the caller
-/// expects.
-pub(super) fn payout_expected(
-    row: &Value,
-    amount: &str,
-    currency: Option<&str>,
-) -> Result<(), Refusal> {
-    let reward = &row["reward"];
-    let (actual, unit) = (text(reward, "amount"), text(reward, "currency"));
-    let amount_ok = units(actual).is_some() && units(actual) == units(amount);
-    let currency_ok = currency.is_none_or(|c| !unit.is_empty() && c.eq_ignore_ascii_case(unit));
-    if amount_ok && currency_ok {
-        return Ok(());
+/// The payout a caller expects: an amount, and a currency when given.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Expect<'a> {
+    pub amount: &'a str,
+    pub currency: Option<&'a str>,
+}
+
+impl Expect<'_> {
+    /// `amount` in `currency` is the payout expected, in exact decimal units.
+    pub(super) fn check(&self, amount: &str, currency: &str) -> Result<(), Refusal> {
+        let amount_ok = units(amount).is_some() && units(amount) == units(self.amount);
+        let currency_ok = self
+            .currency
+            .is_none_or(|c| !currency.is_empty() && c.eq_ignore_ascii_case(currency));
+        if amount_ok && currency_ok {
+            return Ok(());
+        }
+        let expected = match self.currency {
+            Some(c) => format!("{} {c}", self.amount),
+            None => self.amount.to_string(),
+        };
+        Err(Refusal::new(
+            PAYOUT_MISMATCH,
+            format!("the reward to pay is {amount} {currency}, not the expected {expected}"),
+        )
+        .with(json!({
+            "expected": {"amount": self.amount, "currency": self.currency},
+            "actual": {"amount": amount, "currency": currency},
+        })))
     }
-    let expected = match currency {
-        Some(c) => format!("{amount} {c}"),
-        None => amount.to_string(),
-    };
-    Err(Refusal::new(
-        PAYOUT_MISMATCH,
-        format!("the reward to pay is {actual} {unit}, not the expected {expected}"),
-    )
-    .with(json!({
-        "expected": {"amount": amount, "currency": currency},
-        "actual": {"amount": actual, "currency": unit},
-    })))
+
+    /// The task's reward, what accept is about to pay, is the payout expected.
+    pub(super) fn of_row(&self, row: &Value) -> Result<(), Refusal> {
+        let reward = &row["reward"];
+        self.check(text(reward, "amount"), text(reward, "currency"))
+    }
 }
 
 /// The pauses before each read of the payout after the market accepts a confirm.
@@ -1457,7 +1467,7 @@ fn market_head(fresh: &Value, p: &Pinned) -> Result<(), Refusal> {
 }
 
 pub(super) fn confirm(id: &str, proof: bool, ctx: &Ctx) -> Result<(), Failure> {
-    confirm_noting(id, proof, ctx, &Checks::default())
+    confirm_noting(id, proof, ctx, &Checks::default(), None)
 }
 
 /// [`confirm`], noting its checks in `checks` beside any already made.
@@ -1466,6 +1476,7 @@ pub(super) fn confirm_noting(
     proof: bool,
     ctx: &Ctx,
     checks: &Checks,
+    expect: Option<Expect<'_>>,
 ) -> Result<(), Failure> {
     let (row, strategy, handle) = followed(id, ctx)?;
     if strategy.trust != "review" {
@@ -1548,6 +1559,12 @@ pub(super) fn confirm_noting(
         .checks
         .note("review_approves_head", pinned(&row))
         .map_err(|r| run.refused("confirm", &r))?;
+    if let Some(e) = expect {
+        // The stored row may hold another reward than the one accept checked after collect.
+        run.checks
+            .note("payout_expected", e.check(&p.amount, &p.currency))
+            .map_err(|r| run.refused("confirm", &r))?;
+    }
     let was = text(&row["payout"], "submission");
     if !was.is_empty() && was != p.submission {
         run.checks.mark("payout_matches", false);
@@ -1959,6 +1976,22 @@ mod tests {
             looped["review_loop"],
             "a single reviewer's read is the collect request"
         );
+    }
+
+    #[test]
+    fn an_expected_payout_is_compared_in_exact_units() {
+        let e = |amount, currency| Expect { amount, currency };
+        assert!(e("1.50", None).check("1.5", "USDC").is_ok());
+        assert!(e("01.5", Some("usdc")).check("1.5", "USDC").is_ok());
+        assert!(e("1.5", Some("OUSD")).check("1.5", "USDC").is_err());
+        let r = e("0.002", None).check("0.001", "OUSD").unwrap_err();
+        assert_eq!(r.reason, PAYOUT_MISMATCH);
+        assert_eq!(
+            r.detail,
+            json!({"expected": {"amount": "0.002", "currency": null},
+                   "actual": {"amount": "0.001", "currency": "OUSD"}})
+        );
+        assert!(e("1", None).check("", "USDC").is_err());
     }
 
     #[test]

@@ -96,9 +96,10 @@ pub(crate) enum Cmd {
         /// Collect and make settle's checks, writing and paying nothing.
         #[arg(long)]
         dry_run: bool,
-        /// The reward the caller expects paid, a plain decimal in the payment token such as
-        /// `0.002`; accept refuses with `payout_mismatch` before settling or paying anything when
-        /// the task's reward differs.
+        /// The reward the caller expects each payout to be, a plain decimal in the payment token
+        /// such as `0.002`; a ranked run's entries payout and build payout are each the reward,
+        /// not summed. Accept refuses with `payout_mismatch` before settling or paying anything
+        /// when the task's reward differs; a payout already made is reported, not undone.
         #[arg(long, value_name = "AMOUNT", value_parser = accept::parse_amount)]
         expect_payout: Option<String>,
         /// The currency the expected payout is in, such as `OUSD`.
@@ -176,7 +177,7 @@ pub(crate) fn run(cmd: Cmd, ctx: &Ctx) -> ExitCode {
                 checkout: &repo,
                 proof,
                 dry_run,
-                expect: expect_payout.as_deref().map(|amount| accept::Expect {
+                expect: expect_payout.as_deref().map(|amount| confirm::Expect {
                     amount,
                     currency: expect_currency.as_deref(),
                 }),
