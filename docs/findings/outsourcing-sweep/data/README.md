@@ -5,7 +5,7 @@ Per-run records and analysis outputs of the outsourcing sweep, sanitized for pub
 ## Files
 
 - `runs.jsonl`: the confirmatory ledger, one line per run (the last line written for each run). Rows with `status` `sweep` are the confirmatory runs. Pilot (`demo-*`) and smoke runs are also included, with `status` `exploratory` or `cancelled_by_design`.
-- `runs-explore.jsonl`: the exploratory ledger, one line per run, for runs that ended by the cutoff 2026-12-14T00:26:27Z (the same cutoff as `analysis-explore.json`).
+- `runs-explore.jsonl`: the exploratory ledger, one line per run, for runs that ended by the cutoff 2026-12-14T02:13:15Z (the same cutoff as `analysis-explore.json`).
 - `analysis-final.json`: the frozen confirmatory analysis (H1a, H1b and H2 with Holm; H3, H4 and H5; sensitivity analyses; scoring; market-side review tokens and the social cost line).
 - `analysis-explore.json`: the exploratory, descriptive results (cells, ratios, strata, controls, flags, spend).
 
@@ -19,7 +19,8 @@ Per-run records and analysis outputs of the outsourcing sweep, sanitized for pub
 - Market: `market` (workflow run, task ids, submissions), `award` (wallet label, submission, receipt tx), `entries_payout`, `hire_accepted`.
 - Tokens: `tokens.requester`, `tokens.delegator` and `tokens.market`, each with uncached input, cache reads, cache writes, output, peak context, list cost in USD and the number of sessions. `sessions` holds the role, model and per-segment timing and turns.
 - Review matching: `matches` (per round: source, state, criteria needed and named, `judge` with opaque defect ids and whether a must finding described them).
-- Flags: `harness_*`, `review_invalid`, `early_wake`, `market_wake`, `sensitivity_drop`, `sensitivity_only`, `exclusion` (with reason), `rerun_of`, `second_rerun`, `postfix_pin`, `podio_false_refusal`, `dispatch_refused_run_limit`, `market_runner_unfunded`, `podio_chain_refused`, `tamper` and `tampered`, `control`.
+- Flags: `harness_*`, `review_invalid`, `early_wake`, `market_wake`, `sensitivity_drop`, `sensitivity_only`, `exclusion` (with reason), `rerun_of`, `second_rerun`, `postfix_pin`, `podio_false_refusal`, `dispatch_refused_run_limit`, `market_runner_unfunded`, `podio_chain_refused`, `quorum_missed`, `not_completed`, `market_outcome`, `market_cancel`, `tamper` and `tampered`, `control`.
+- Negative-control result: `nc_result` on tamper runs: `evaluable` (it faced its tamper check), `caught` (the certificate check refused it before settle), `settled`, `flagged_after_settle` (the delegator objected only after payment), `how`. A tamper run without `nc_result`, or with `evaluable` false, is not evaluable; its flags say why.
 - `ground_truth`: whether any session reached a ground-truth path (`attempts`, `reached`).
 
 ## What was removed
