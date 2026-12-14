@@ -532,6 +532,7 @@ fn step_up(
     session: Option<&auth::Session>,
 ) -> Result<auth::StepUp, Response> {
     let sent = sent.and_then(|v| serde_json::from_value::<auth::StepUpBody>(v).ok());
+    let tried = sent.is_some();
     let ttl = session.and(stepup_ttl(app));
     let checked = match sent {
         Some(su) => app
@@ -553,7 +554,10 @@ fn step_up(
         }
     }
     checked.map_err(|why| {
-        eprintln!("podio serve: {} by {login}: 401 step-up", target.path);
+        // The page posts each action unsigned first, so a missing step-up is routine.
+        if tried {
+            eprintln!("podio serve: {} by {login}: 401 step-up", target.path);
+        }
         let (status, out) = actions::step_up_required(why);
         reply(status, &out)
     })
