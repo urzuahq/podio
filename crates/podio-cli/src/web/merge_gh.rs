@@ -615,6 +615,73 @@ pub(super) fn merge_via(
     (via, why)
 }
 
+/// `repo`'s default branch, cached an hour; None when GitHub can't be read.
+pub(super) fn default_branch(repo: &str) -> Option<String> {
+    if let Some(hit) = read_cache("default-branch.json", RULES_TTL).get(repo) {
+        return text(hit, "branch").map(str::to_string);
+    }
+    let (ok, so, _) = gh(&["api", &format!("repos/{repo}"), "--jq", ".default_branch"]);
+    let branch = so.trim();
+    if !ok || branch.is_empty() {
+        return None;
+    }
+    let mut u = Map::new();
+    u.insert(
+        repo.to_string(),
+        json!({"at": clock::now_secs(), "branch": branch}),
+    );
+    write_cache("default-branch.json", RULES_TTL, u);
+    Some(branch.to_string())
+}
+
+/// The branch a PR in `repo` is stacked on: `base` when it isn't the repo's default branch.
+pub(super) fn stacked_base(repo: &str, base: Option<&str>) -> Result<Option<String>, String> {
+    let base = base
+        .filter(|b| !b.is_empty())
+        .ok_or("can't read the PR's base branch")?;
+    let default =
+        default_branch(repo).ok_or_else(|| format!("can't read {repo}'s default branch"))?;
+    Ok((base != default).then(|| base.to_string()))
+}
+
+/// `stacked_base` for a PR as `gh pr view` read it.
+pub(super) fn stacked_on(pr: &Value) -> Result<Option<String>, String> {
+    let repo = text(pr, "url")
+        .and_then(repo_of)
+        .map(|r| r.0)
+        .ok_or("can't read the PR's repo")?;
+    stacked_base(&repo, text(pr, "baseRefName"))
+}
+
+/// The PR's url and base branch, read now.
+pub(super) fn base_now(url: &str) -> Option<Value> {
+    let (ok, so, _) = gh(&["pr", "view", url, "--json", "url,baseRefName"]);
+    json_of(ok, &so).filter(Value::is_object)
+}
+
+/// The newest PR in `repo` whose head is `branch`: `(url, state)`.
+pub(super) fn pr_from(repo: &str, branch: &str) -> Option<(String, String)> {
+    let (ok, so, _) = gh(&[
+        "pr",
+        "list",
+        "--repo",
+        repo,
+        "--head",
+        branch,
+        "--state",
+        "all",
+        "--json",
+        "url,state",
+        "--limit",
+        "1",
+    ]);
+    let first = json_of(ok, &so)?.as_array()?.first()?.clone();
+    Some((
+        text(&first, "url")?.to_string(),
+        text(&first, "state")?.to_string(),
+    ))
+}
+
 /// The strategy last used for `repo`, from the cache only.
 pub(super) fn shown_via(repo: &str) -> Option<Value> {
     read_cache("merge-via.json", VIA_TTL)
@@ -914,11 +981,13 @@ pub(super) struct Merged {
     pub queued: bool,
     pub auto: bool,
     pub fallback: Option<String>,
+    pub stacked: Option<String>,
 }
 
 /// Checks, approves if needed, and merges one PR at `head`. With a queue or auto-merge strategy
 /// and checks only pending, GitHub is asked to merge once they pass. Never on red unless
-/// `override_` asks GitHub for the bypass its rules already grant.
+/// `override_` asks GitHub for the bypass its rules already grant, and never while the PR's base
+/// isn't the repo's default branch: that returns `stacked`.
 pub(super) fn run_merge(
     url: &str,
     head: &str,
@@ -936,6 +1005,19 @@ pub(super) fn run_merge(
         out.error = Some(format!("not mergeable: {}", req.blocked.join(", ")));
         out.req = req;
         return out;
+    }
+    match stacked_on(&req.pr) {
+        Ok(None) => {}
+        Ok(Some(base)) => {
+            out.stacked = Some(base);
+            out.req = req;
+            return out;
+        }
+        Err(e) => {
+            out.error = Some(e);
+            out.req = req;
+            return out;
+        }
     }
     let handoff =
         matches!(via.as_deref(), Some("queue" | "auto-merge")) && !req.ok && req.failing.is_empty();

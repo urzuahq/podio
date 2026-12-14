@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use super::merge::{ready_step, when_green};
 use super::render::{esc, s};
-use crate::records::common::{is_set, py_str};
+use crate::records::common::{is_set, py_str, text};
 
 fn short(h: &str) -> &str {
     h.get(..7).unwrap_or(h)
@@ -131,6 +131,13 @@ fn pr_detail(card: &Value) -> String {
     if !class.is_empty() {
         facts.push(format!("Class: {class}"));
     }
+    let aw = &card["merge"]["awaiting"];
+    let stacked = text(c, "stacked")
+        .or_else(|| (aw["head"] == head).then(|| text(aw, "stacked")).flatten())
+        .unwrap_or_default();
+    if !stacked.is_empty() {
+        facts.push(format!("stacked on {stacked}"));
+    }
     if d.is_object() {
         let n = d["changed_files"].as_i64().unwrap_or(0);
         facts.push(format!(
@@ -237,6 +244,15 @@ fn gate_list(card: &Value) -> String {
     }
     h.push_str("</ul></div>");
     h
+}
+
+fn held_stacked(a: &Value) -> String {
+    format!(
+        "Held by {} at {}: stacked on {}; merges after its base PR merges and GitHub retargets it.",
+        s(a, "by"),
+        s(a, "approved_at"),
+        s(a, "stacked")
+    )
 }
 
 fn blocking(card: &Value) -> Vec<String> {
@@ -433,6 +449,7 @@ pub(super) fn card(card: &Value) -> String {
                 "merge-error",
                 &format!("Approved by {}, not merged: {}", s(a, "by"), s(a, "failed")),
             ),
+            Some(a) if is_set(a.get("stacked")) => line("merge-status ok", &held_stacked(a)),
             Some(a) => {
                 let mut t = format!(
                     "Approved by {} at {}; merges when its checks are green.",
@@ -549,6 +566,17 @@ pub(super) fn card(card: &Value) -> String {
         String::new()
     };
     h.push_str(&status);
+    if at_head("awaiting") {
+        let a = &m["awaiting"];
+        if is_set(a.get("failed")) {
+            h.push_str(&line(
+                "merge-error",
+                &format!("Not merged: {}", s(a, "failed")),
+            ));
+        } else if is_set(a.get("stacked")) {
+            h.push_str(&line("merge-status ok", &held_stacked(a)));
+        }
+    }
     h.push_str(&via_line);
     h.push_str(&waits("Merge"));
     let _ = write!(h, "<div class=\"actions\">{main}{anyway}</div>{err_line}");
