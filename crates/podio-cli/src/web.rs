@@ -347,7 +347,7 @@ impl App {
         let (mut doc, status, headline, every, paused) = {
             let mut cache = self.cache.lock().map_err(|_| "page cache poisoned")?;
             let st = store.read().map_err(|e| e.to_string())?;
-            let every = secs(&st, "page.github_every", 60);
+            let every = secs(&st.meta, "page.github_every", 60);
             let paused = self.budget_low(&st, now);
             *cache = std::mem::take(&mut *cache).every(every);
             let mode = if paused {
@@ -355,7 +355,7 @@ impl App {
             } else {
                 Github::Cached(&mut cache)
             };
-            let doc = page::build(&store, now, mode).map_err(|e| e.to_string())?;
+            let doc = page::build_from(&store, &st, now, mode).map_err(|e| e.to_string())?;
             let status = crate::records::build::page_status(&st, &self.scope, now)
                 .map_err(|e| e.to_string())?;
             let headline = st
@@ -504,8 +504,8 @@ fn version_of(doc: &Value, status: &Value, headline: Option<&str>) -> String {
 }
 
 /// A duration key's effective value in seconds, from the scope's config.
-pub(crate) fn secs(st: &State, name: &str, fallback: i64) -> i64 {
-    let v = settings::resolve(name, None, &st.meta)
+pub(crate) fn secs(meta: &serde_json::Map<String, Value>, name: &str, fallback: i64) -> i64 {
+    let v = settings::resolve(name, None, meta)
         .ok()
         .filter(|r| !r.invalid)
         .map_or_else(|| settings::default_value(name), |r| r.value);

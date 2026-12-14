@@ -249,8 +249,8 @@ fn answerers(app: &App) -> Vec<String> {
     app.ctx
         .open_read_only()
         .ok()
-        .and_then(|s| s.read().ok())
-        .and_then(|st| st.meta.get("answerers").cloned())
+        .and_then(|s| s.meta().ok())
+        .and_then(|m| m.get("answerers").cloned())
         .and_then(|a| serde_json::from_value(a).ok())
         .unwrap_or_default()
 }
@@ -277,8 +277,8 @@ async fn whoami(State(app): State<Arc<App>>, h: HeaderMap) -> Response {
             .filter(|c| login.as_deref().is_some_and(|l| c["login"] == l))
             .collect();
         let github_login = login.as_deref().and_then(|l| {
-            let st = app.ctx.open_read_only().ok()?.read().ok()?;
-            super::actions::github_login(&st, l)
+            let meta = app.ctx.open_read_only().ok()?.meta().ok()?;
+            super::actions::github_login(&meta, l)
         });
         let (first, code_pending) = app.auth.needs_code(now).unwrap_or((false, false));
         let more = security::who(&app, login.as_deref());
@@ -503,8 +503,8 @@ fn handle(app: &App, method: &Method, path: &str, h: &HeaderMap, body: &[u8]) ->
 
 /// The step-up window `page.stepup_ttl` sets, in seconds; None for `always`.
 fn stepup_ttl(app: &App) -> Option<i64> {
-    let st = app.ctx.open_read_only().ok()?.read().ok()?;
-    let r = crate::settings::resolve("page.stepup_ttl", None, &st.meta).ok()?;
+    let meta = app.ctx.open_read_only().ok()?.meta().ok()?;
+    let r = crate::settings::resolve("page.stepup_ttl", None, &meta).ok()?;
     if r.invalid {
         return None;
     }
@@ -624,9 +624,9 @@ fn auth_route(
                 .ctx
                 .open_read_only()
                 .ok()
-                .and_then(|s| s.read().ok())
-                .map_or(DEFAULT_SESSION_TTL, |st| {
-                    super::secs(&st, "page.session_ttl", DEFAULT_SESSION_TTL)
+                .and_then(|s| s.meta().ok())
+                .map_or(DEFAULT_SESSION_TTL, |m| {
+                    super::secs(&m, "page.session_ttl", DEFAULT_SESSION_TTL)
                 })
                 .min(MAX_SESSION_TTL);
             match a.login(&b, site, login, now, ttl, stepup_ttl(app)) {
