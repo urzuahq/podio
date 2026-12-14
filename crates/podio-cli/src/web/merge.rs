@@ -212,7 +212,7 @@ fn edit_todo(app: &App, actor: &Actor, id: &str, f: impl FnOnce(&mut Value) -> b
 /// `(central's gh login, None)`, unless `login` isn't mapped to central's gh login.
 fn answering_as_central(st: &State, login: &str) -> Result<String, Outcome> {
     let me = gh::gh_login();
-    let mine = actions::github_login(st, login);
+    let mine = actions::github_login(&st.meta, login);
     match (&me, &mine) {
         (Some(m), Some(g)) if g.to_lowercase() == *m => Ok(m.clone()),
         _ => Err(no(

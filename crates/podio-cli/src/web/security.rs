@@ -97,8 +97,8 @@ pub(super) fn who(app: &App, login: Option<&str>) -> Value {
         app.ctx
             .open_read_only()
             .ok()
-            .and_then(|s| s.read().ok())
-            .and_then(|st| github_login(&st, l))
+            .and_then(|s| s.meta().ok())
+            .and_then(|m| github_login(&m, l))
     });
     let page_auth = security::page_auth(scope);
     json!({

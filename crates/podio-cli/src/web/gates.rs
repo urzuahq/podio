@@ -30,7 +30,7 @@ pub(super) fn gate(app: &App, login: &str, body: &Value) -> Outcome {
     if let Err(o) = merge::same_card(app, &id, text(body, "card")) {
         return o;
     }
-    let gh_user = github_login(&st, login);
+    let gh_user = github_login(&st.meta, login);
     // Only central and kits write PR records; the clicker is named in the entry and its event.
     let actor = Actor::Kit("page".into());
     let (status, mut out) = match text(body, "action") {

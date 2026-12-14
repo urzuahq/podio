@@ -347,9 +347,8 @@ pub(super) fn settle(
 }
 
 /// The GitHub login a page login stands for: `github_logins`, else a Tailscale GitHub identity.
-pub(super) fn github_login(st: &podio_state::State, login: &str) -> Option<String> {
-    if let Some(m) = st
-        .meta
+pub(super) fn github_login(meta: &serde_json::Map<String, Value>, login: &str) -> Option<String> {
+    if let Some(m) = meta
         .get("github_logins")
         .and_then(|m| m.get(login))
         .and_then(Value::as_str)
@@ -429,7 +428,7 @@ pub(super) fn accept(app: &App, login: &str, body: &Value, su: &StepUp) -> Outco
     if !todo_open(&t) {
         return no(409, "already settled");
     }
-    let Some(decider) = github_login(&st, login) else {
+    let Some(decider) = github_login(&st.meta, login) else {
         return no(
             403,
             format!(
@@ -575,7 +574,7 @@ pub(super) fn apply(app: &App, login: &str, body: &Value, su: &StepUp) -> Outcom
         Ok(st) => st,
         Err(e) => return no(500, e),
     };
-    let Some(by) = github_login(&st, login) else {
+    let Some(by) = github_login(&st.meta, login) else {
         return no(
             403,
             format!(
@@ -718,7 +717,7 @@ pub(super) fn approve(app: &App, login: &str, body: &Value, su: &StepUp) -> Outc
     if !ok || me.is_empty() {
         return no(502, format!("can't tell central's gh login: {err}"));
     }
-    let mine = github_login(&st, login).map(|g| g.to_ascii_lowercase());
+    let mine = github_login(&st.meta, login).map(|g| g.to_ascii_lowercase());
     if mine.as_deref() != Some(me.as_str()) {
         return no(
             403,

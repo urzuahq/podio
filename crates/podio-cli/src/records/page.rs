@@ -948,14 +948,24 @@ pub(crate) enum Github<'a> {
 }
 
 /// The `page cards` document for the store as it stands at `now`.
-pub(crate) fn build(store: &podio_state::Store, now: i64, mut gh_mode: Github<'_>) -> Res<Value> {
-    let marks = store.marks(&["pr", "todo", "decision"])?;
+pub(crate) fn build(store: &podio_state::Store, now: i64, gh_mode: Github<'_>) -> Res<Value> {
     let st = store.read()?;
-    let mut cfg = config(&st);
+    build_from(store, &st, now, gh_mode)
+}
+
+/// `build` over a state the caller already read from `store`.
+pub(crate) fn build_from(
+    store: &podio_state::Store,
+    st: &podio_state::State,
+    now: i64,
+    mut gh_mode: Github<'_>,
+) -> Res<Value> {
+    let marks = store.marks(&["pr", "todo", "decision"])?;
+    let mut cfg = config(st);
     cfg.scope_dir = crate::paths::state_root()
         .ok()
         .map(|r| r.join(store.scope()));
-    let rows = pr_rows(&st);
+    let rows = pr_rows(st);
     let open: Vec<String> = rows
         .iter()
         .filter(|r| {
@@ -1007,7 +1017,7 @@ pub(crate) fn build(store: &podio_state::Store, now: i64, mut gh_mode: Github<'_
         pr_item(&mut scan, row, l, github_ok);
     }
     for c in scan.cards.iter_mut().filter(|c| c["kind"] == "merge") {
-        let waits = waits_on(&st, text(c, "url").unwrap_or_default(), now);
+        let waits = waits_on(st, text(c, "url").unwrap_or_default(), now);
         if !waits.is_empty() {
             c["waits_on"] = json!(waits);
         }
