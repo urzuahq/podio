@@ -106,3 +106,14 @@ fn charter_is_refused_with_its_replacement() {
     assert_eq!(v["refused"], "charter");
     assert_eq!(v["replaced_by"], "podio skill show <name>");
 }
+
+#[test]
+fn a_domain_reading_one_item_is_refused() {
+    let env = Env::new();
+    for verb in ["read", "show"] {
+        let out = env.run(&["--as", "domain/api", verb, "m1"]);
+        assert_eq!(out.status.code(), Some(2), "{verb}");
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["replaced_by"], "podio inbox --peek", "{verb}");
+    }
+}

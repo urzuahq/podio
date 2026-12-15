@@ -7,9 +7,9 @@ use crate::scope::Ctx;
 /// Top-level verbs older threads still type; each runs the command that replaced it.
 #[derive(clap::Subcommand)]
 pub(crate) enum Cmd {
-    /// Replaced by `podio inbox <id>`: one inbox item in full, marked read.
+    /// Replaced by `podio inbox <id>`: one inbox item in full; a domain is refused.
     Read { id: String },
-    /// Replaced by `podio inbox <id> --peek`: one inbox item in full, left unread.
+    /// Replaced by `podio inbox <id> --peek`: one inbox item in full; a domain is refused.
     Show { id: String },
     /// Replaced by `podio page cards`.
     Card {
@@ -33,7 +33,19 @@ pub(crate) enum Cmd {
 }
 
 pub(crate) fn run(cmd: Cmd, ctx: &Ctx) -> ExitCode {
+    let domain = matches!(ctx.actor(), Ok(podio_state::Actor::Domain(_)));
     match cmd {
+        Cmd::Read { .. } | Cmd::Show { .. } if domain => {
+            println!(
+                "{}",
+                json!({
+                    "refused": "read",
+                    "why": "a domain's inbox has no per-item view; it is read whole",
+                    "replaced_by": "podio inbox --peek",
+                })
+            );
+            ExitCode::from(2)
+        }
         Cmd::Read { id } => replace(ctx, &["inbox", &id]),
         Cmd::Show { id } => replace(ctx, &["inbox", &id, "--peek"]),
         Cmd::Card { args } => {
