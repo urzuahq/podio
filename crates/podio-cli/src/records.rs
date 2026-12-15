@@ -25,7 +25,7 @@ mod policy;
 mod pr;
 pub(crate) mod ready;
 mod risk;
-mod thread;
+pub(crate) mod thread;
 pub(crate) mod todo;
 pub(crate) mod tz;
 mod usage;

@@ -22,7 +22,7 @@ mod confirm;
 pub(crate) mod proof;
 pub(crate) mod review;
 mod revise;
-mod strategy;
+pub(crate) mod strategy;
 mod taskmarket;
 mod track;
 

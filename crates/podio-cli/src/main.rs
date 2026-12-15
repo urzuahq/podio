@@ -7,6 +7,7 @@ use serde_json::json;
 
 mod fallback;
 mod guard;
+mod legacy_scope;
 mod machine;
 mod messages;
 mod paths;
@@ -53,6 +54,8 @@ enum Cmd {
     Guard(guard::Cmd),
     #[command(flatten)]
     Machine(machine::Cmd),
+    #[command(flatten)]
+    LegacyScope(legacy_scope::Cmd),
     /// Serve a scope's status page on 127.0.0.1, and take the actions clicked on it.
     Serve(web::Args),
     /// Every configuration key with its default, and the effective value and where it came from.
@@ -107,6 +110,7 @@ fn main() -> ExitCode {
         Cmd::Prompt(c) => prompt::run(c),
         Cmd::Guard(c) => guard::run(c, &cli.ctx),
         Cmd::Machine(c) => machine::run(c, &cli.ctx),
+        Cmd::LegacyScope(c) => legacy_scope::run(c, &cli.ctx),
         Cmd::Config(a) => settings::run(a, &cli.ctx),
         Cmd::Serve(a) => web::run(a, &cli.ctx),
         Cmd::Verify {
