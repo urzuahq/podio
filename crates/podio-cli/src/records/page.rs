@@ -170,14 +170,23 @@ fn config(st: &State) -> Config {
     }
 }
 
-fn guarded(st: &State) -> Vec<String> {
-    st.meta
+/// Classes only the person merges: `protected` and `guarded` always, as the standing approvals
+/// reserve them whatever a repo's gate requires, plus any the store still lists under `guard`.
+pub(crate) fn guarded(st: &State) -> Vec<String> {
+    let mut g: Vec<String> = ["protected", "guarded"].map(String::from).to_vec();
+    for c in st
+        .meta
         .get("guard")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter_map(|c| c.as_str().map(str::to_string))
-        .collect()
+        .filter_map(Value::as_str)
+    {
+        if !g.iter().any(|x| x == c) {
+            g.push(c.to_string());
+        }
+    }
+    g
 }
 
 /// Whether no one but the person may merge this PR's class: guarded, given approvals by garita,

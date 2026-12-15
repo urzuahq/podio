@@ -36,11 +36,9 @@ pub(super) fn merged_by(st: &State, pr: &Value) -> &'static str {
             .unwrap_or("class")
     };
     let class = text(pr, "class");
-    let guarded = st
-        .meta
-        .get("guard")
-        .and_then(Value::as_array)
-        .is_some_and(|g| g.iter().any(|c| c.as_str() == class));
+    let guarded = super::page::guarded(st)
+        .iter()
+        .any(|c| Some(c.as_str()) == class);
     if guarded || merge == "person" {
         return "user";
     }
@@ -63,5 +61,22 @@ pub(super) fn merged_by(st: &State, pr: &Value) -> &'static str {
         "domain"
     } else {
         "user"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guarded_and_protected_are_the_persons_even_when_the_gate_asks_no_approval() {
+        let mut st = State::default();
+        st.meta.insert("merge".into(), json!("auto"));
+        st.meta
+            .insert("policy_via".into(), json!({"merge": {"via": "page"}}));
+        let pr = |class: &str| json!({"class": class, "garita": {"approvals": 0}});
+        assert_eq!(merged_by(&st, &pr("guarded")), "user");
+        assert_eq!(merged_by(&st, &pr("protected")), "user");
+        assert_eq!(merged_by(&st, &pr("engine")), "domain");
     }
 }
