@@ -64,6 +64,10 @@ fn replaced(args: &[&str], by: &str) {
     assert_eq!(v["replaced_by"], by, "{v}");
     assert_eq!(v["exit"], out.status.code().unwrap(), "{v}");
     assert!(v.get("output").is_some(), "{v}");
+    assert_ne!(
+        v["exit"], 2,
+        "{args:?}: the replacement rejected its arguments: {v}"
+    );
 }
 
 #[test]
