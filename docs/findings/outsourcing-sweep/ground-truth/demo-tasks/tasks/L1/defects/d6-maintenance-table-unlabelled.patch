@@ -1,0 +1,608 @@
+From 3f9d0e9df27774f1d8bfb27a8e2da4a6a74d6011 Mon Sep 17 00:00:00 2001
+From: Gearroom Dev <dev@gearroom.example>
+Date: Thu, 10 Dec 2026 10:00:00 +0000
+Subject: [PATCH] Add maintenance windows for equipment
+
+Admins can block a piece of equipment for maintenance over a time range.
+Bookings cannot overlap a window, a window cannot be planned over
+confirmed bookings, and the equipment page lists upcoming maintenance.
+
+API: GET/POST /api/equipment/:id/maintenance and
+DELETE /api/equipment/:id/maintenance/:windowId.
+---
+ src/db/migrations.ts             |  16 +++++
+ src/http/routes/api-equipment.ts |  29 +++++++-
+ src/http/routes/web-bookings.ts  |   1 +
+ src/http/routes/web-equipment.ts |   1 +
+ src/repositories/equipment.ts    |  65 +++++++++++++++++
+ src/services/bookings.ts         |  35 ++++++++-
+ src/validation.ts                |  11 +++
+ src/views/pages/equipment.ts     |  17 ++++-
+ tests/api/equipment.test.ts      | 120 ++++++++++++++++++++++++++++++-
+ tests/api/web.test.ts            |  41 +++++++++++
+ tests/unit/migrate.test.ts       |  12 +++-
+ tests/unit/services.test.ts      |  47 ++++++++++++
+ 12 files changed, 390 insertions(+), 5 deletions(-)
+
+diff --git a/src/db/migrations.ts b/src/db/migrations.ts
+index 5651904..0e840ea 100644
+--- a/src/db/migrations.ts
++++ b/src/db/migrations.ts
+@@ -64,4 +64,20 @@ export const migrations: Migration[] = [
+       CREATE INDEX idx_bookings_user ON bookings(user_id, starts_at);
+     `,
+   },
++  {
++    version: 4,
++    name: "create maintenance windows",
++    sql: `
++      CREATE TABLE maintenance_windows (
++        id INTEGER PRIMARY KEY AUTOINCREMENT,
++        equipment_id INTEGER NOT NULL REFERENCES equipment(id),
++        starts_at TEXT NOT NULL,
++        ends_at TEXT NOT NULL,
++        reason TEXT NOT NULL DEFAULT '',
++        created_at TEXT NOT NULL,
++        CHECK (ends_at > starts_at)
++      );
++      CREATE INDEX idx_maintenance_equipment_time ON maintenance_windows(equipment_id, starts_at, ends_at);
++    `,
++  },
+ ];
+diff --git a/src/http/routes/api-equipment.ts b/src/http/routes/api-equipment.ts
+index 5de9eba..819a25c 100644
+--- a/src/http/routes/api-equipment.ts
++++ b/src/http/routes/api-equipment.ts
+@@ -1,7 +1,14 @@
+ import type { FastifyInstance } from "fastify";
+ import { requireAdmin, requireUser } from "../auth-plugin.js";
+ import type { RouteDeps } from "../route-deps.js";
+-import { equipmentQuerySchema, equipmentSchema, idParamSchema, parse } from "../../validation.js";
++import {
++  equipmentQuerySchema,
++  equipmentSchema,
++  idParamSchema,
++  maintenanceParamSchema,
++  maintenanceSchema,
++  parse,
++} from "../../validation.js";
+ 
+ export async function equipmentApiRoutes(app: FastifyInstance, { services }: RouteDeps): Promise<void> {
+   app.get("/api/equipment", async (request) => {
+@@ -27,6 +34,26 @@ export async function equipmentApiRoutes(app: FastifyInstance, { services }: Rou
+     return { bookings };
+   });
+ 
++  app.get("/api/equipment/:id/maintenance", async (request) => {
++    requireUser(request);
++    const { id } = parse(idParamSchema, request.params);
++    return { windows: services.bookings.maintenance(id) };
++  });
++
++  app.post("/api/equipment/:id/maintenance", async (request, reply) => {
++    requireAdmin(request);
++    const { id } = parse(idParamSchema, request.params);
++    const input = parse(maintenanceSchema, request.body);
++    return reply.code(201).send({ window: services.bookings.scheduleMaintenance(id, input) });
++  });
++
++  app.delete("/api/equipment/:id/maintenance/:windowId", async (request, reply) => {
++    requireAdmin(request);
++    const { id, windowId } = parse(maintenanceParamSchema, request.params);
++    services.bookings.cancelMaintenance(id, windowId);
++    return reply.code(204).send();
++  });
++
+   app.post("/api/equipment", async (request, reply) => {
+     requireAdmin(request);
+     const input = parse(equipmentSchema, request.body);
+diff --git a/src/http/routes/web-bookings.ts b/src/http/routes/web-bookings.ts
+index 462e7fa..b7d8df8 100644
+--- a/src/http/routes/web-bookings.ts
++++ b/src/http/routes/web-bookings.ts
+@@ -49,6 +49,7 @@ export async function bookingWebRoutes(app: FastifyInstance, deps: RouteDeps): P
+             csrfToken: session.csrfToken,
+             item,
+             schedule: services.bookings.schedule(item.id),
++            maintenance: services.bookings.maintenance(item.id),
+             form: { values: body, errors: failure.errors, message: failure.message },
+           }).value,
+         );
+diff --git a/src/http/routes/web-equipment.ts b/src/http/routes/web-equipment.ts
+index 63896be..a02f858 100644
+--- a/src/http/routes/web-equipment.ts
++++ b/src/http/routes/web-equipment.ts
+@@ -32,6 +32,7 @@ export async function equipmentWebRoutes(app: FastifyInstance, { services }: Rou
+         notice: noticeFrom(request),
+         item,
+         schedule: services.bookings.schedule(id),
++        maintenance: services.bookings.maintenance(id),
+       }).value,
+     );
+   });
+diff --git a/src/repositories/equipment.ts b/src/repositories/equipment.ts
+index 2a50708..0cc143c 100644
+--- a/src/repositories/equipment.ts
++++ b/src/repositories/equipment.ts
+@@ -23,6 +23,41 @@ function toEquipment(row: EquipmentRow): Equipment {
+   };
+ }
+ 
++interface MaintenanceRow {
++  id: number;
++  equipment_id: number;
++  starts_at: string;
++  ends_at: string;
++  reason: string;
++  created_at: string;
++}
++
++export interface MaintenanceWindow {
++  id: number;
++  equipmentId: number;
++  startsAt: string;
++  endsAt: string;
++  reason: string;
++  createdAt: string;
++}
++
++function toWindow(row: MaintenanceRow): MaintenanceWindow {
++  return {
++    id: row.id,
++    equipmentId: row.equipment_id,
++    startsAt: row.starts_at,
++    endsAt: row.ends_at,
++    reason: row.reason,
++    createdAt: row.created_at,
++  };
++}
++
++export interface NewMaintenanceWindow {
++  startsAt: string;
++  endsAt: string;
++  reason: string;
++}
++
+ export interface EquipmentInput {
+   name: string;
+   category: string;
+@@ -87,4 +122,34 @@ export class EquipmentRepository {
+     this.db.prepare("UPDATE equipment SET status = ? WHERE id = ?").run(status, id);
+     return this.getById(id);
+   }
++
++  addMaintenance(equipmentId: number, input: NewMaintenanceWindow): MaintenanceWindow {
++    const result = this.db
++      .prepare("INSERT INTO maintenance_windows (equipment_id, starts_at, ends_at, reason, created_at) VALUES (?, ?, ?, ?, ?)")
++      .run(equipmentId, input.startsAt, input.endsAt, input.reason, new Date().toISOString());
++    return this.getMaintenance(Number(result.lastInsertRowid)) as MaintenanceWindow;
++  }
++
++  getMaintenance(id: number): MaintenanceWindow | undefined {
++    const row = this.db.prepare("SELECT * FROM maintenance_windows WHERE id = ?").get(id) as MaintenanceRow | undefined;
++    return row && toWindow(row);
++  }
++
++  listMaintenance(equipmentId: number, from: string): MaintenanceWindow[] {
++    const rows = this.db
++      .prepare("SELECT * FROM maintenance_windows WHERE equipment_id = ? AND ends_at > ? ORDER BY starts_at, id")
++      .all(equipmentId, from) as MaintenanceRow[];
++    return rows.map(toWindow);
++  }
++
++  findMaintenanceOverlapping(equipmentId: number, startsAt: string, endsAt: string): MaintenanceWindow[] {
++    const rows = this.db
++      .prepare("SELECT * FROM maintenance_windows WHERE equipment_id = ? AND starts_at < ? AND ends_at > ? ORDER BY starts_at")
++      .all(equipmentId, endsAt, startsAt) as MaintenanceRow[];
++    return rows.map(toWindow);
++  }
++
++  deleteMaintenance(id: number): void {
++    this.db.prepare("DELETE FROM maintenance_windows WHERE id = ?").run(id);
++  }
+ }
+diff --git a/src/services/bookings.ts b/src/services/bookings.ts
+index f5022c8..5488947 100644
+--- a/src/services/bookings.ts
++++ b/src/services/bookings.ts
+@@ -1,6 +1,6 @@
+ import { ConflictError, ForbiddenError, NotFoundError, ValidationError } from "../errors.js";
+ import type { BookingFilter, BookingRepository } from "../repositories/bookings.js";
+-import type { EquipmentRepository } from "../repositories/equipment.js";
++import type { EquipmentRepository, MaintenanceWindow } from "../repositories/equipment.js";
+ import type { Booking, BookingDetail, User } from "../types.js";
+ import { isOnSlotBoundary, minutesBetween, SLOT_MINUTES } from "../util/time.js";
+ 
+@@ -65,6 +65,11 @@ export class BookingService {
+ 
+     const startsAt = request.startsAt.toISOString();
+     const endsAt = request.endsAt.toISOString();
++    if (this.equipment.findMaintenanceOverlapping(item.id, startsAt, endsAt).length > 0) {
++      throw new ConflictError("The equipment is unavailable for maintenance at that time", {
++        startsAt: "Equipment is under maintenance",
++      });
++    }
+     const clash = this.bookings.findOverlapping(item.id, startsAt, endsAt);
+     if (clash.length > 0) {
+       throw new ConflictError("That time overlaps an existing booking", { startsAt: "Slot is already taken" });
+@@ -97,6 +102,34 @@ export class BookingService {
+     return this.bookings.list({ equipmentId, status: "confirmed", from: this.now().toISOString() });
+   }
+ 
++  maintenance(equipmentId: number): MaintenanceWindow[] {
++    if (!this.equipment.getById(equipmentId)) throw new NotFoundError("Equipment");
++    return this.equipment.listMaintenance(equipmentId, this.now().toISOString());
++  }
++
++  scheduleMaintenance(equipmentId: number, window: { startsAt: Date; endsAt: Date; reason: string }): MaintenanceWindow {
++    if (!this.equipment.getById(equipmentId)) throw new NotFoundError("Equipment");
++    if (window.endsAt.getTime() <= window.startsAt.getTime()) {
++      throw new ValidationError({ endsAt: "End time must be after the start time" });
++    }
++    if (window.endsAt.getTime() <= this.now().getTime()) {
++      throw new ValidationError({ endsAt: "End time must be in the future" });
++    }
++    const startsAt = window.startsAt.toISOString();
++    const endsAt = window.endsAt.toISOString();
++    const clash = this.bookings.findOverlapping(equipmentId, startsAt, endsAt);
++    if (clash.length > 0) {
++      throw new ConflictError(`${clash.length} confirmed booking(s) overlap this window; cancel them first`);
++    }
++    return this.equipment.addMaintenance(equipmentId, { startsAt, endsAt, reason: window.reason });
++  }
++
++  cancelMaintenance(equipmentId: number, windowId: number): void {
++    const window = this.equipment.getMaintenance(windowId);
++    if (!window || window.equipmentId !== equipmentId) throw new NotFoundError("Maintenance window");
++    this.equipment.deleteMaintenance(windowId);
++  }
++
+   cancel(user: User, id: number): Booking {
+     const booking = this.bookings.getById(id);
+     if (!booking) throw new NotFoundError("Booking");
+diff --git a/src/validation.ts b/src/validation.ts
+index 1abc8c3..6064c39 100644
+--- a/src/validation.ts
++++ b/src/validation.ts
+@@ -61,6 +61,17 @@ export const bookingSchema = z.object({
+   note: optionalText("Note", 280),
+ });
+ 
++export const maintenanceSchema = z.object({
++  startsAt: instant("Start time"),
++  endsAt: instant("End time"),
++  reason: optionalText("Reason", 200),
++});
++
++export const maintenanceParamSchema = z.object({
++  id: z.coerce.number().int().positive(),
++  windowId: z.coerce.number().int().positive(),
++});
++
+ export const roleSchema = z.object({
+   role: z.enum(["member", "admin"], { error: "Role must be member or admin" }),
+ });
+diff --git a/src/views/pages/equipment.ts b/src/views/pages/equipment.ts
+index 3e75e4e..90dccbe 100644
+--- a/src/views/pages/equipment.ts
++++ b/src/views/pages/equipment.ts
+@@ -1,3 +1,4 @@
++import type { MaintenanceWindow } from "../../repositories/equipment.js";
+ import type { BookingDetail, Equipment, User } from "../../types.js";
+ import { html, type SafeHtml } from "../../util/html.js";
+ import { csrfInput, dateTimeCell, emptyState, errorSummary, field, type FormErrors, statusBadge, textarea } from "../components.js";
+@@ -71,11 +72,23 @@ export interface BookingFormState {
+ export interface EquipmentDetailState extends Viewer {
+   item: Equipment;
+   schedule: BookingDetail[];
++  maintenance: MaintenanceWindow[];
+   form?: BookingFormState;
+ }
+ 
++function maintenanceSection(windows: MaintenanceWindow[]): SafeHtml {
++  if (windows.length === 0) return html``;
++  return html`<section>
++        <h2 id="maintenance-heading">Maintenance</h2>
++        <table>
++          <thead><tr><td>Starts</td><td>Ends</td><td>Reason</td></tr></thead>
++          <tbody>${windows.map((w) => html`<tr><td>${dateTimeCell(w.startsAt)}</td><td>${dateTimeCell(w.endsAt)}</td><td>${w.reason || "-"}</td></tr>`)}</tbody>
++        </table>
++      </section>`;
++}
++
+ export function equipmentDetailPage(state: EquipmentDetailState): SafeHtml {
+-  const { item, schedule, form = {} } = state;
++  const { item, schedule, maintenance, form = {} } = state;
+   const { values = {}, errors = {} } = form;
+   return layout({
+     title: item.name,
+@@ -102,6 +115,8 @@ export function equipmentDetailPage(state: EquipmentDetailState): SafeHtml {
+             </table>`}
+       </section>
+ 
++      ${maintenanceSection(maintenance)}
++
+       <section aria-labelledby="book-heading" id="book">
+         <h2 id="book-heading">Book this equipment</h2>
+         ${item.status !== "active"
+diff --git a/tests/api/equipment.test.ts b/tests/api/equipment.test.ts
+index 7ebc0da..92ed5e5 100644
+--- a/tests/api/equipment.test.ts
++++ b/tests/api/equipment.test.ts
+@@ -11,7 +11,7 @@ beforeEach(async () => {
+ });
+ afterEach(() => ctx.close());
+ 
+-const call = (method: "GET" | "POST" | "PUT", url: string, cookie?: string, payload?: object) =>
++const call = (method: "GET" | "POST" | "PUT" | "DELETE", url: string, cookie?: string, payload?: object) =>
+   ctx.app.inject({ method, url, headers: cookie ? { cookie } : {}, payload });
+ 
+ describe("equipment API", () => {
+@@ -68,6 +68,124 @@ describe("equipment API", () => {
+     expect((await call("GET", "/api/equipment/abc", alice.cookie)).statusCode).toBe(400);
+   });
+ 
++  it("lets admins plan maintenance and members read it", async () => {
++    const id = await createEquipment(ctx, admin.cookie);
++    const window = { startsAt: "2030-01-16T08:00:00Z", endsAt: "2030-01-16T12:00:00Z", reason: "Lamp replacement" };
++
++    expect((await call("POST", `/api/equipment/${id}/maintenance`, alice.cookie, window)).statusCode).toBe(403);
++    const created = await call("POST", `/api/equipment/${id}/maintenance`, admin.cookie, window);
++    expect(created.statusCode).toBe(201);
++    expect(created.json().window).toMatchObject({
++      equipmentId: id,
++      startsAt: "2030-01-16T08:00:00.000Z",
++      endsAt: "2030-01-16T12:00:00.000Z",
++      reason: "Lamp replacement",
++    });
++
++    const list = await call("GET", `/api/equipment/${id}/maintenance`, alice.cookie);
++    expect(list.json().windows).toHaveLength(1);
++
++    const windowId = created.json().window.id;
++    const remove = (cookie: string, url = `/api/equipment/${id}/maintenance/${windowId}`) =>
++      ctx.app.inject({ method: "DELETE", url, headers: { cookie } });
++    expect((await remove(alice.cookie)).statusCode).toBe(403);
++    expect((await remove(admin.cookie, `/api/equipment/${id + 1}/maintenance/${windowId}`)).statusCode).toBe(404);
++    expect((await remove(admin.cookie)).statusCode).toBe(204);
++    expect((await call("GET", `/api/equipment/${id}/maintenance`, alice.cookie)).json().windows).toEqual([]);
++  });
++
++  it("validates maintenance windows", async () => {
++    const id = await createEquipment(ctx, admin.cookie);
++    const backwards = await call("POST", `/api/equipment/${id}/maintenance`, admin.cookie, {
++      startsAt: "2030-01-16T12:00:00Z",
++      endsAt: "2030-01-16T08:00:00Z",
++    });
++    expect(backwards.statusCode).toBe(400);
++    expect(backwards.json().error.fields.endsAt).toMatch(/after/);
++    const past = await call("POST", `/api/equipment/${id}/maintenance`, admin.cookie, {
++      startsAt: "2030-01-14T08:00:00Z",
++      endsAt: "2030-01-14T12:00:00Z",
++    });
++    expect(past.statusCode).toBe(400);
++    expect((await call("POST", "/api/equipment/999/maintenance", admin.cookie, { startsAt: "2030-01-16T08:00:00Z", endsAt: "2030-01-16T09:00:00Z" })).statusCode).toBe(404);
++  });
++
++  it("refuses maintenance over confirmed bookings", async () => {
++    const id = await createEquipment(ctx, admin.cookie);
++    await ctx.app.inject({
++      method: "POST",
++      url: "/api/bookings",
++      headers: { cookie: alice.cookie },
++      payload: { equipmentId: id, startsAt: "2030-01-16T10:00:00Z", endsAt: "2030-01-16T11:00:00Z" },
++    });
++    const response = await call("POST", `/api/equipment/${id}/maintenance`, admin.cookie, {
++      startsAt: "2030-01-16T08:00:00Z",
++      endsAt: "2030-01-16T12:00:00Z",
++    });
++    expect(response.statusCode).toBe(409);
++    expect(response.json().error.message).toMatch(/1 confirmed booking/);
++    const after = await call("POST", `/api/equipment/${id}/maintenance`, admin.cookie, {
++      startsAt: "2030-01-16T11:00:00Z",
++      endsAt: "2030-01-16T12:00:00Z",
++    });
++    expect(after.statusCode).toBe(201);
++    const before = await call("POST", `/api/equipment/${id}/maintenance`, admin.cookie, {
++      startsAt: "2030-01-16T09:00:00Z",
++      endsAt: "2030-01-16T10:00:00Z",
++    });
++    expect(before.statusCode).toBe(201);
++  });
++
++  it("checks maintenance times and reason length", async () => {
++    const id = await createEquipment(ctx, admin.cookie);
++    const plan = (body: object) => call("POST", `/api/equipment/${id}/maintenance`, admin.cookie, body);
++    const empty = await plan({ startsAt: "2030-01-16T08:00:00Z", endsAt: "2030-01-16T08:00:00Z" });
++    expect(empty.statusCode).toBe(400);
++    expect(empty.json().error.fields.endsAt).toMatch(/after/);
++    const endsNow = await plan({ startsAt: "2030-01-15T08:00:00Z", endsAt: "2030-01-15T09:00:00Z" });
++    expect(endsNow.statusCode).toBe(400);
++    expect(endsNow.json().error.fields.endsAt).toMatch(/future/);
++    expect((await plan({ endsAt: "2030-01-16T09:00:00Z" })).statusCode).toBe(400);
++    const long = await plan({ startsAt: "2030-01-16T08:00:00Z", endsAt: "2030-01-16T09:00:00Z", reason: "x".repeat(201) });
++    expect(long.statusCode).toBe(400);
++    expect(long.json().error.fields.reason).toBeDefined();
++    const longest = await plan({ startsAt: "2030-01-16T08:00:00Z", endsAt: "2030-01-16T09:00:00Z", reason: "x".repeat(200) });
++    expect(longest.statusCode).toBe(201);
++    expect((await call("GET", `/api/equipment/${id}/maintenance`, alice.cookie)).json().windows).toHaveLength(1);
++  });
++
++  it("guards maintenance routes by sign-in, equipment and window", async () => {
++    const id = await createEquipment(ctx, admin.cookie);
++    const otherId = await createEquipment(ctx, admin.cookie, "Camera");
++    const created = await call("POST", `/api/equipment/${id}/maintenance`, admin.cookie, {
++      startsAt: "2030-01-16T08:00:00Z",
++      endsAt: "2030-01-16T12:00:00Z",
++    });
++    const windowId = created.json().window.id;
++
++    expect((await call("GET", `/api/equipment/${id}/maintenance`)).statusCode).toBe(401);
++    expect((await call("GET", "/api/equipment/999/maintenance", alice.cookie)).statusCode).toBe(404);
++    expect((await call("DELETE", `/api/equipment/${otherId}/maintenance/${windowId}`, admin.cookie)).statusCode).toBe(404);
++    expect((await call("DELETE", `/api/equipment/999/maintenance/${windowId}`, admin.cookie)).statusCode).toBe(404);
++    expect((await call("DELETE", `/api/equipment/${id}/maintenance/${windowId + 1}`, admin.cookie)).statusCode).toBe(404);
++    const list = await call("GET", `/api/equipment/${id}/maintenance`, alice.cookie);
++    expect(list.json()).toEqual({ windows: [expect.objectContaining({ id: windowId, equipmentId: id, reason: "" })] });
++  });
++
++  it("refuses bookings over a window but allows touching ones", async () => {
++    const id = await createEquipment(ctx, admin.cookie);
++    await call("POST", `/api/equipment/${id}/maintenance`, admin.cookie, {
++      startsAt: "2030-01-16T10:00:00Z",
++      endsAt: "2030-01-16T12:00:00Z",
++    });
++    const book = (startsAt: string, endsAt: string) => call("POST", "/api/bookings", alice.cookie, { equipmentId: id, startsAt, endsAt });
++    const clash = await book("2030-01-16T11:00:00Z", "2030-01-16T13:00:00Z");
++    expect(clash.statusCode).toBe(409);
++    expect(clash.json().error.fields.startsAt).toBe("Equipment is under maintenance");
++    expect((await book("2030-01-16T09:00:00Z", "2030-01-16T10:00:00Z")).statusCode).toBe(201);
++    expect((await book("2030-01-16T12:00:00Z", "2030-01-16T13:00:00Z")).statusCode).toBe(201);
++  });
++
+   it("retires and restores", async () => {
+     const id = await createEquipment(ctx, admin.cookie);
+     const retired = await call("POST", `/api/equipment/${id}/retire`, admin.cookie);
+diff --git a/tests/api/web.test.ts b/tests/api/web.test.ts
+index 490214c..0c10635 100644
+--- a/tests/api/web.test.ts
++++ b/tests/api/web.test.ts
+@@ -173,6 +173,34 @@ describe("equipment pages", () => {
+     expect((await get(url, admin.cookie)).body).toContain("<td>Alice Member</td>");
+   });
+ 
++  it("lists planned maintenance on the details page", async () => {
++    const url = `/equipment/${equipmentId}`;
++    expect((await get(url, alice.cookie)).body).not.toContain("maintenance-heading");
++    ctx.services.bookings.scheduleMaintenance(equipmentId, {
++      startsAt: new Date("2030-01-16T08:00:00Z"),
++      endsAt: new Date("2030-01-16T12:00:00Z"),
++      reason: "Lamp <replacement>",
++    });
++    const body = (await get(url, alice.cookie)).body;
++    expect(body).toContain('<h2 id="maintenance-heading">Maintenance</h2>');
++    expect(body).toContain("<td>Lamp &lt;replacement&gt;</td>");
++    expect(body).toContain("2030-01-16 08:00 UTC");
++  });
++
++  it("drops the maintenance section once the windows have ended", async () => {
++    const url = `/equipment/${equipmentId}`;
++    ctx.services.bookings.scheduleMaintenance(equipmentId, {
++      startsAt: new Date("2030-01-15T09:00:00Z"),
++      endsAt: new Date("2030-01-15T10:00:00Z"),
++      reason: "",
++    });
++    const during = (await get(url, alice.cookie)).body;
++    expect(during).toContain('<h2 id="maintenance-heading">Maintenance</h2>');
++    expect(during).toContain("<td>-</td>");
++    ctx.clock.now = new Date("2030-01-15T10:00:00Z");
++    expect((await get(url, alice.cookie)).body).not.toContain("maintenance-heading");
++  });
++
+   it("renders a 404 page", async () => {
+     const response = await get("/equipment/999", alice.cookie);
+     expect(response.statusCode).toBe(404);
+@@ -217,6 +245,19 @@ describe("booking through the UI", () => {
+     expect(response.statusCode).toBe(409);
+     expect(response.body).toContain("That time overlaps an existing booking");
+   });
++
++  it("explains maintenance conflicts next to the maintenance list", async () => {
++    ctx.services.bookings.scheduleMaintenance(equipmentId, {
++      startsAt: new Date("2030-01-15T10:00:00Z"),
++      endsAt: new Date("2030-01-15T12:00:00Z"),
++      reason: "Lamp replacement",
++    });
++    const response = await post("/bookings", alice.cookie, form());
++    expect(response.statusCode).toBe(409);
++    expect(response.body).toContain("The equipment is unavailable for maintenance at that time");
++    expect(response.body).toContain("Equipment is under maintenance");
++    expect(response.body).toContain("<td>Lamp replacement</td>");
++  });
+ });
+ 
+ describe("admin pages", () => {
+diff --git a/tests/unit/migrate.test.ts b/tests/unit/migrate.test.ts
+index 60efc4f..9d7035a 100644
+--- a/tests/unit/migrate.test.ts
++++ b/tests/unit/migrate.test.ts
+@@ -28,7 +28,17 @@ describe("migrate", () => {
+       .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+       .all()
+       .map((row) => (row as { name: string }).name);
+-    expect(names).toEqual(["bookings", "equipment", "schema_migrations", "sessions", "users"]);
++    expect(names).toEqual(["bookings", "equipment", "maintenance_windows", "schema_migrations", "sessions", "users"]);
++  });
++
++  it("adds maintenance windows to a database from the previous release", () => {
++    const db = memoryDb();
++    migrate(db, migrations.filter((m) => m.version <= 3));
++    db.prepare("INSERT INTO equipment (name, category, created_at) VALUES ('E', 'C', 'now')").run();
++    expect(migrate(db)).toEqual([4]);
++    const insert = db.prepare("INSERT INTO maintenance_windows (equipment_id, starts_at, ends_at, created_at) VALUES (1, ?, ?, 'now')");
++    expect(insert.run("a", "b").changes).toBe(1);
++    expect(() => insert.run("b", "a")).toThrow(/CHECK/);
+   });
+ 
+   it("rolls back a failing migration", () => {
+diff --git a/tests/unit/services.test.ts b/tests/unit/services.test.ts
+index c538a59..86a3a44 100644
+--- a/tests/unit/services.test.ts
++++ b/tests/unit/services.test.ts
+@@ -134,6 +134,53 @@ describe("BookingService", () => {
+   });
+ });
+ 
++describe("maintenance windows", () => {
++  const window = (startsAt: string, endsAt: string) => ({ startsAt: new Date(startsAt), endsAt: new Date(endsAt), reason: "" });
++
++  it("blocks bookings that overlap a window but allows adjacent ones", () => {
++    services.bookings.scheduleMaintenance(equipmentId, window("2030-01-16T08:00:00Z", "2030-01-16T12:00:00Z"));
++    expect(() => services.bookings.create(alice, slot("2030-01-16T11:30:00Z", "2030-01-16T12:30:00Z"))).toThrow(/maintenance/);
++    expect(() => services.bookings.create(alice, slot("2030-01-16T07:00:00Z", "2030-01-16T09:00:00Z"))).toThrow(ConflictError);
++    expect(() => services.bookings.create(alice, slot("2030-01-16T12:00:00Z", "2030-01-16T13:00:00Z"))).not.toThrow();
++    expect(() => services.bookings.create(bob, slot("2030-01-16T07:00:00Z", "2030-01-16T08:00:00Z"))).not.toThrow();
++  });
++
++  it("lists only windows that have not ended", () => {
++    services.bookings.scheduleMaintenance(equipmentId, window("2030-01-15T10:00:00Z", "2030-01-15T11:00:00Z"));
++    services.bookings.scheduleMaintenance(equipmentId, window("2030-01-17T10:00:00Z", "2030-01-17T11:00:00Z"));
++    services.bookings.scheduleMaintenance(equipmentId, window("2030-01-15T10:30:00Z", "2030-01-15T11:30:00Z"));
++    clock = new Date("2030-01-15T11:00:00Z");
++    expect(services.bookings.maintenance(equipmentId).map((w) => w.startsAt)).toEqual([
++      "2030-01-15T10:30:00.000Z",
++      "2030-01-17T10:00:00.000Z",
++    ]);
++  });
++
++  it("refuses windows over confirmed bookings only", () => {
++    const booking = services.bookings.create(alice, slot("2030-01-16T10:00:00Z", "2030-01-16T11:00:00Z"));
++    expect(() => services.bookings.scheduleMaintenance(equipmentId, window("2030-01-16T10:30:00Z", "2030-01-16T12:00:00Z"))).toThrow(ConflictError);
++    expect(() => services.bookings.scheduleMaintenance(equipmentId, window("2030-01-16T09:00:00Z", "2030-01-16T10:00:00Z"))).not.toThrow();
++    expect(() => services.bookings.scheduleMaintenance(equipmentId, window("2030-01-16T11:00:00Z", "2030-01-16T12:00:00Z"))).not.toThrow();
++    services.bookings.cancel(alice, booking.id);
++    expect(services.bookings.scheduleMaintenance(equipmentId, window("2030-01-16T10:30:00Z", "2030-01-16T12:00:00Z")).id).toBeGreaterThan(0);
++  });
++});
++
++describe("maintenance window lookups", () => {
++  const window = { startsAt: new Date("2030-01-16T08:00:00Z"), endsAt: new Date("2030-01-16T12:00:00Z"), reason: "" };
++
++  it("reports unknown equipment and windows of other equipment as not found", () => {
++    expect(() => services.bookings.maintenance(999)).toThrow(NotFoundError);
++    expect(() => services.bookings.scheduleMaintenance(999, window)).toThrow(NotFoundError);
++    const otherId = services.equipment.create({ name: "Camera", category: "Photo", location: "", description: "" }).id;
++    const planned = services.bookings.scheduleMaintenance(equipmentId, window);
++    expect(() => services.bookings.cancelMaintenance(otherId, planned.id)).toThrow(NotFoundError);
++    expect(services.bookings.maintenance(equipmentId)).toHaveLength(1);
++    services.bookings.cancelMaintenance(equipmentId, planned.id);
++    expect(services.bookings.maintenance(equipmentId)).toEqual([]);
++  });
++});
++
+ describe("EquipmentService", () => {
+   it("retiring cancels upcoming bookings", () => {
+     services.bookings.create(alice, slot("2030-01-16T10:00:00Z", "2030-01-16T11:00:00Z"));
+-- 
+2.53.0
+

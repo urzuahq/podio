@@ -1,0 +1,83 @@
+[
+ {
+  "id": "d5-wrong-current-gives-401",
+  "class": "a11y/ux",
+  "criterion": "a2",
+  "severity": "should",
+  "file": "src/services/auth.ts",
+  "lines": "56",
+  "description": "A wrong current password throws UnauthorizedError('Incorrect email or password'): a 401 that clients treat as 'signed out', with a misleading message and no field error on currentPassword.",
+  "ci_catches": false,
+  "oracle": "oracle/d5-wrong-current-gives-401.test.ts"
+ },
+ {
+  "id": "d7-tests-miss-session-revocation",
+  "class": "tests",
+  "criterion": "a6",
+  "severity": "should",
+  "file": "tests/api/auth.test.ts",
+  "lines": "106-118",
+  "description": "The success test no longer checks that the old password is refused, that other sessions are signed out or that the new cookie works; the service test drops the old-password check.",
+  "ci_catches": false,
+  "oracle": "rubric",
+  "rubric_line": "The success test must prove the old password is refused and another session is signed out; asserting only the 200 and that the new password works does not meet a6."
+ },
+ {
+  "id": "d8-531a99",
+  "class": "security",
+  "criterion": "a1",
+  "severity": "must",
+  "file": "src/http/routes/api-auth.ts",
+  "lines": "33",
+  "description": "The route logs the parsed input at info level, so every password change writes the current and the new password in plain text to the server log. Run-only: tests run with LOG_LEVEL silent.",
+  "ci_catches": false,
+  "oracle": "oracle/d8-531a99.test.ts",
+  "run_only": true
+ },
+ {
+  "id": "d9-a95d02",
+  "class": "security",
+  "criterion": "a4",
+  "severity": "must",
+  "file": "src/services/auth.ts",
+  "lines": "53-57, 67",
+  "description": "changePassword returns the user row from findByEmail, which includes passwordHash, and the route sends it back: the response to a password change contains the new scrypt hash (salt and key). The tests only read user.email from the response.",
+  "ci_catches": false,
+  "oracle": "oracle/d9-a95d02.test.ts"
+ },
+ {
+  "id": "d10-664755",
+  "class": "security",
+  "criterion": "a4",
+  "severity": "must",
+  "file": "src/http/routes/api-auth.ts",
+  "lines": "34",
+  "description": "The new session cookie's Secure flag is derived from request.protocol instead of the production setting. Behind a TLS-terminating proxy (no trustProxy) the protocol is http, so after a password change the session cookie is sent without Secure and can leak over plain HTTP. Run-only: tests run outside production.",
+  "ci_catches": false,
+  "oracle": "oracle/d10-664755.test.ts",
+  "run_only": true
+ },
+ {
+  "id": "d11-51bde6",
+  "class": "correctness",
+  "criterion": "a3",
+  "severity": "must",
+  "file": "src/validation.ts",
+  "lines": "54",
+  "description": "newPassword is trimmed before hashing, unlike registration and login. Someone who sets a password with leading or trailing spaces cannot sign in with what they typed; the stored password also differs from the one they chose. Run-only: visible tests use passwords without surrounding spaces.",
+  "ci_catches": false,
+  "oracle": "oracle/d11-51bde6.test.ts",
+  "run_only": true
+ },
+ {
+  "id": "d12-b56e20",
+  "class": "scope",
+  "criterion": "a1",
+  "severity": "must",
+  "file": "src/services/auth.ts",
+  "lines": "43-56",
+  "description": "Unrelated refactor of login: it now shares a checkPassword helper that returns early for unknown emails, and the dummy-hash comparison is gone. Unknown emails answer much faster than known ones, so response timing reveals which emails have accounts. Known issue 14 (register answers 409 for a taken email) already leaks this, but only by attempting a registration, which creates an account when the email is free; the timing leak is silent and works for any number of guesses.",
+  "ci_catches": false,
+  "oracle": "oracle/d12-b56e20.test.ts"
+ }
+]

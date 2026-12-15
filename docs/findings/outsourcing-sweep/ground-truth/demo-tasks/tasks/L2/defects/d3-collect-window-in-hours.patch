@@ -1,0 +1,502 @@
+From 9477ed471d484831fc1c0df92b5c4af0b4ad634d Mon Sep 17 00:00:00 2001
+From: Gearroom Dev <dev@gearroom.example>
+Date: Thu, 10 Dec 2026 10:00:00 +0000
+Subject: [PATCH] Track when booked equipment is collected and returned
+
+The owner (or an admin) marks a booking as collected, from 15 minutes
+before it starts until it ends, and as returned afterwards. Collected
+bookings can no longer be cancelled and stay in the upcoming lists until
+returned. All bookings flags equipment that is overdue.
+
+API: POST /api/bookings/:id/collect and /return.
+---
+ src/db/migrations.ts            |  8 ++++
+ src/http/routes/api-bookings.ts | 12 ++++++
+ src/http/routes/web-bookings.ts | 16 ++++++++
+ src/repositories/bookings.ts    | 16 +++++++-
+ src/services/bookings.ts        | 28 +++++++++++++
+ src/types.ts                    |  2 +
+ src/views/layout.ts             |  2 +
+ src/views/pages/bookings.ts     | 38 +++++++++++++++---
+ tests/api/bookings.test.ts      | 44 +++++++++++++++++++++
+ tests/api/web.test.ts           | 70 +++++++++++++++++++++++++++++++++
+ tests/unit/migrate.test.ts      | 10 +++++
+ tests/unit/services.test.ts     | 48 ++++++++++++++++++++++
+ 12 files changed, 288 insertions(+), 6 deletions(-)
+
+diff --git a/src/db/migrations.ts b/src/db/migrations.ts
+index 5651904..5f856b0 100644
+--- a/src/db/migrations.ts
++++ b/src/db/migrations.ts
+@@ -64,4 +64,12 @@ export const migrations: Migration[] = [
+       CREATE INDEX idx_bookings_user ON bookings(user_id, starts_at);
+     `,
+   },
++  {
++    version: 4,
++    name: "track collection and return of bookings",
++    sql: `
++      ALTER TABLE bookings ADD COLUMN collected_at TEXT;
++      ALTER TABLE bookings ADD COLUMN returned_at TEXT;
++    `,
++  },
+ ];
+diff --git a/src/http/routes/api-bookings.ts b/src/http/routes/api-bookings.ts
+index 84af4a7..76cb2a7 100644
+--- a/src/http/routes/api-bookings.ts
++++ b/src/http/routes/api-bookings.ts
+@@ -34,6 +34,18 @@ export async function bookingApiRoutes(app: FastifyInstance, { services }: Route
+     return reply.code(201).send({ booking });
+   });
+ 
++  app.post("/api/bookings/:id/collect", async (request) => {
++    const { user } = requireUser(request);
++    const { id } = parse(idParamSchema, request.params);
++    return { booking: services.bookings.collect(user, id) };
++  });
++
++  app.post("/api/bookings/:id/return", async (request) => {
++    const { user } = requireUser(request);
++    const { id } = parse(idParamSchema, request.params);
++    return { booking: services.bookings.returnItem(user, id) };
++  });
++
+   app.delete("/api/bookings/:id", async (request) => {
+     const { user } = requireUser(request);
+     const { id } = parse(idParamSchema, request.params);
+diff --git a/src/http/routes/web-bookings.ts b/src/http/routes/web-bookings.ts
+index 462e7fa..1fbc3cf 100644
+--- a/src/http/routes/web-bookings.ts
++++ b/src/http/routes/web-bookings.ts
+@@ -63,4 +63,20 @@ export async function bookingWebRoutes(app: FastifyInstance, deps: RouteDeps): P
+     const target = RETURN_TARGETS.has(returnTo) ? returnTo : "/bookings";
+     return reply.redirect(`${target}?notice=cancelled`);
+   });
++
++  app.post("/bookings/:id/collect", async (request, reply) => {
++    const { user } = authOf(request);
++    const { id } = parse(idParamSchema, request.params);
++    services.bookings.collect(user, id);
++    return reply.redirect("/bookings?notice=collected");
++  });
++
++  app.post("/bookings/:id/return", async (request, reply) => {
++    const { user } = authOf(request);
++    const { id } = parse(idParamSchema, request.params);
++    services.bookings.returnItem(user, id);
++    const returnTo = formBody(request).returnTo ?? "";
++    const target = RETURN_TARGETS.has(returnTo) ? returnTo : "/bookings";
++    return reply.redirect(`${target}?notice=returned`);
++  });
+ }
+diff --git a/src/repositories/bookings.ts b/src/repositories/bookings.ts
+index 90ff97d..04b4ec3 100644
+--- a/src/repositories/bookings.ts
++++ b/src/repositories/bookings.ts
+@@ -11,6 +11,8 @@ interface BookingRow {
+   status: BookingStatus;
+   created_at: string;
+   cancelled_at: string | null;
++  collected_at: string | null;
++  returned_at: string | null;
+ }
+ 
+ interface BookingDetailRow extends BookingRow {
+@@ -29,6 +31,8 @@ function toBooking(row: BookingRow): Booking {
+     status: row.status,
+     createdAt: row.created_at,
+     cancelledAt: row.cancelled_at,
++    collectedAt: row.collected_at,
++    returnedAt: row.returned_at,
+   };
+ }
+ 
+@@ -96,7 +100,7 @@ export class BookingRepository {
+       params.push(filter.status);
+     }
+     if (filter.from) {
+-      where.push("b.ends_at > ?");
++      where.push("(b.ends_at > ? OR (b.collected_at IS NOT NULL AND b.returned_at IS NULL))");
+       params.push(filter.from);
+     }
+     const sql = `${DETAIL_SELECT} ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY b.starts_at, b.id`;
+@@ -128,6 +132,16 @@ export class BookingRepository {
+     return this.getById(id);
+   }
+ 
++  markCollected(id: number, at: string): Booking | undefined {
++    this.db.prepare("UPDATE bookings SET collected_at = ? WHERE id = ? AND collected_at IS NULL").run(at, id);
++    return this.getById(id);
++  }
++
++  markReturned(id: number, at: string): Booking | undefined {
++    this.db.prepare("UPDATE bookings SET returned_at = ? WHERE id = ? AND returned_at IS NULL").run(at, id);
++    return this.getById(id);
++  }
++
+   cancelUpcomingForEquipment(equipmentId: number, from: string): number {
+     return this.db
+       .prepare(
+diff --git a/src/services/bookings.ts b/src/services/bookings.ts
+index f5022c8..40a7f75 100644
+--- a/src/services/bookings.ts
++++ b/src/services/bookings.ts
+@@ -8,6 +8,7 @@ export const MIN_BOOKING_MINUTES = 30;
+ export const MAX_BOOKING_MINUTES = 8 * 60;
+ export const MAX_ADVANCE_DAYS = 60;
+ export const MAX_ACTIVE_BOOKINGS_PER_USER = 10;
++export const COLLECT_EARLY_MINUTES = 15;
+ 
+ export type BookingScope = "upcoming" | "all";
+ 
+@@ -102,9 +103,36 @@ export class BookingService {
+     if (!booking) throw new NotFoundError("Booking");
+     if (booking.userId !== user.id && user.role !== "admin") throw new ForbiddenError();
+     if (booking.status === "cancelled") throw new ConflictError("Booking is already cancelled");
++    if (booking.collectedAt) throw new ConflictError("Collected bookings can no longer be cancelled");
+     if (new Date(booking.startsAt).getTime() <= this.now().getTime()) {
+       throw new ConflictError("Bookings that have started can no longer be cancelled");
+     }
+     return this.bookings.cancel(id) as Booking;
+   }
++
++  collect(user: User, id: number): Booking {
++    const booking = this.owned(user, id);
++    if (booking.status !== "confirmed") throw new ConflictError("Cancelled bookings cannot be collected");
++    if (booking.collectedAt) throw new ConflictError("This booking has already been collected");
++    const now = this.now();
++    if (now.getTime() < new Date(booking.startsAt).getTime() - COLLECT_EARLY_MINUTES * 60 * 60_000) {
++      throw new ConflictError(`Equipment can be collected from ${COLLECT_EARLY_MINUTES} minutes before the booking starts`);
++    }
++    if (now.getTime() >= new Date(booking.endsAt).getTime()) throw new ConflictError("This booking has ended");
++    return this.bookings.markCollected(id, now.toISOString()) as Booking;
++  }
++
++  returnItem(user: User, id: number): Booking {
++    const booking = this.owned(user, id);
++    if (!booking.collectedAt) throw new ConflictError("This booking has not been collected");
++    if (booking.returnedAt) throw new ConflictError("This booking has already been returned");
++    return this.bookings.markReturned(id, this.now().toISOString()) as Booking;
++  }
++
++  private owned(user: User, id: number): Booking {
++    const booking = this.bookings.getById(id);
++    if (!booking) throw new NotFoundError("Booking");
++    if (booking.userId !== user.id && user.role !== "admin") throw new ForbiddenError();
++    return booking;
++  }
+ }
+diff --git a/src/types.ts b/src/types.ts
+index 9c6bdb5..81ec6a0 100644
+--- a/src/types.ts
++++ b/src/types.ts
+@@ -34,6 +34,8 @@ export interface Booking {
+   status: BookingStatus;
+   createdAt: string;
+   cancelledAt: string | null;
++  collectedAt: string | null;
++  returnedAt: string | null;
+ }
+ 
+ export interface BookingDetail extends Booking {
+diff --git a/src/views/layout.ts b/src/views/layout.ts
+index 57c5eb2..9c5ff30 100644
+--- a/src/views/layout.ts
++++ b/src/views/layout.ts
+@@ -19,6 +19,8 @@ const NOTICES: Record<string, string> = {
+   retired: "Equipment retired; upcoming bookings were cancelled.",
+   restored: "Equipment restored.",
+   role: "Role updated.",
++  collected: "Marked as collected. Return it by the end of your booking.",
++  returned: "Marked as returned.",
+ };
+ 
+ export function noticeText(code: string | undefined): string | undefined {
+diff --git a/src/views/pages/bookings.ts b/src/views/pages/bookings.ts
+index e190a5d..5c07fcf 100644
+--- a/src/views/pages/bookings.ts
++++ b/src/views/pages/bookings.ts
+@@ -1,8 +1,33 @@
++import { COLLECT_EARLY_MINUTES } from "../../services/bookings.js";
+ import type { BookingDetail, User } from "../../types.js";
+ import { html, type SafeHtml } from "../../util/html.js";
+ import { csrfInput, dateTimeCell, emptyState, statusBadge } from "../components.js";
+ import { layout } from "../layout.js";
+ 
++function canCollect(b: BookingDetail, now: Date): boolean {
++  const opens = new Date(b.startsAt).getTime() - COLLECT_EARLY_MINUTES * 60_000;
++  return b.status === "confirmed" && !b.collectedAt && now.getTime() >= opens && now < new Date(b.endsAt);
++}
++
++function isOverdue(b: BookingDetail, now: Date): boolean {
++  return Boolean(b.collectedAt) && !b.returnedAt && new Date(b.endsAt) <= now;
++}
++
++function handover(b: BookingDetail, now: Date): SafeHtml {
++  if (isOverdue(b, now)) return html` <span class="badge badge-overdue">overdue</span>`;
++  if (b.returnedAt) return html` <span class="badge">returned</span>`;
++  if (b.collectedAt) return html` <span class="badge">collected</span>`;
++  return html``;
++}
++
++function actionForm(action: string, label: string, b: BookingDetail, csrfToken: string, returnTo?: string): SafeHtml {
++  return html`<form method="post" action="/bookings/${b.id}/${action}" class="inline">
++    ${csrfInput(csrfToken)}
++    ${returnTo ? html`<input type="hidden" name="returnTo" value="${returnTo}">` : ""}
++    <button type="submit" class="link-button">${label}<span class="visually-hidden"> ${b.equipmentName}</span></button>
++  </form>`;
++}
++
+ export interface BookingsPageState {
+   user: User;
+   csrfToken: string;
+@@ -31,13 +56,15 @@ export function myBookingsPage(state: BookingsPageState): SafeHtml {
+             <thead><tr><th scope="col">Equipment</th><th scope="col">Starts</th><th scope="col">Ends</th><th scope="col">Status</th><th scope="col">Actions</th></tr></thead>
+             <tbody>
+               ${bookings.map((b) => {
+-                const cancellable = b.status === "confirmed" && new Date(b.startsAt) > now;
++                const cancellable = b.status === "confirmed" && !b.collectedAt && new Date(b.startsAt) > now;
+                 return html`<tr>
+                   <th scope="row"><a href="/equipment/${b.equipmentId}">${b.equipmentName}</a></th>
+                   <td>${dateTimeCell(b.startsAt)}</td>
+                   <td>${dateTimeCell(b.endsAt)}</td>
+-                  <td>${statusBadge(b.status)}</td>
+-                  <td>${cancellable
++                  <td>${statusBadge(b.status)}${handover(b, now)}</td>
++                  <td class="actions">${canCollect(b, now) ? actionForm("collect", "Collect", b, state.csrfToken) : ""}
++                    ${b.collectedAt && !b.returnedAt ? actionForm("return", "Return", b, state.csrfToken) : ""}
++                    ${cancellable
+                     ? html`<form method="post" action="/bookings/${b.id}/cancel" class="inline">
+                         ${csrfInput(state.csrfToken)}
+                         <button type="submit" class="link-button">Cancel<span class="visually-hidden"> booking for ${b.equipmentName}</span></button>
+@@ -82,8 +109,9 @@ export function allBookingsPage(state: AllBookingsState): SafeHtml {
+                 <td>${b.userName}</td>
+                 <td>${dateTimeCell(b.startsAt)}</td>
+                 <td>${dateTimeCell(b.endsAt)}</td>
+-                <td>${statusBadge(b.status)}</td>
+-                <td>${b.status === "confirmed" && new Date(b.startsAt) > now
++                <td>${statusBadge(b.status)}${handover(b, now)}</td>
++                <td class="actions">${b.collectedAt && !b.returnedAt ? actionForm("return", "Mark returned", b, state.csrfToken, "/admin/bookings") : ""}
++                  ${b.status === "confirmed" && !b.collectedAt && new Date(b.startsAt) > now
+                   ? html`<form method="post" action="/bookings/${b.id}/cancel" class="inline">
+                       ${csrfInput(state.csrfToken)}
+                       <input type="hidden" name="returnTo" value="/admin/bookings">
+diff --git a/tests/api/bookings.test.ts b/tests/api/bookings.test.ts
+index 2a90578..e1467d9 100644
+--- a/tests/api/bookings.test.ts
++++ b/tests/api/bookings.test.ts
+@@ -115,6 +115,50 @@ describe("listing and viewing", () => {
+   });
+ });
+ 
++describe("collect and return", () => {
++  it("records collection and return for the owner", async () => {
++    const id = (await book(alice.cookie, "2030-01-15T09:30:00Z", "2030-01-15T10:30:00Z")).json().booking.id;
++    ctx.clock.now = new Date("2030-01-15T09:20:00Z");
++    const post = (cookie: string, action: string) =>
++      ctx.app.inject({ method: "POST", url: `/api/bookings/${id}/${action}`, headers: { cookie } });
++
++    expect((await post(bob.cookie, "collect")).statusCode).toBe(403);
++    const collected = await post(alice.cookie, "collect");
++    expect(collected.statusCode).toBe(200);
++    expect(collected.json().booking.collectedAt).toBe("2030-01-15T09:20:00.000Z");
++    expect((await post(alice.cookie, "collect")).statusCode).toBe(409);
++
++    expect((await post(bob.cookie, "return")).statusCode).toBe(403);
++    const returned = await post(admin.cookie, "return");
++    expect(returned.json().booking.returnedAt).toBe("2030-01-15T09:20:00.000Z");
++    expect((await ctx.app.inject({ method: "POST", url: `/api/bookings/${id}/collect` })).statusCode).toBe(401);
++  });
++
++  it("refuses unknown bookings and steps out of order", async () => {
++    const id = (await book(alice.cookie, "2030-01-15T09:30:00Z", "2030-01-15T10:30:00Z")).json().booking.id;
++    const post = (path: string, cookie?: string) =>
++      ctx.app.inject({ method: "POST", url: `/api/bookings/${path}`, headers: cookie ? { cookie } : {} });
++
++    expect((await post("999/collect", alice.cookie)).statusCode).toBe(404);
++    expect((await post("999/return", alice.cookie)).statusCode).toBe(404);
++    expect((await post(`${id}/return`)).statusCode).toBe(401);
++    const early = await post(`${id}/return`, alice.cookie);
++    expect(early.statusCode).toBe(409);
++    expect(early.json().error.message).toMatch(/not been collected/);
++
++    ctx.clock.now = new Date("2030-01-15T09:15:00Z");
++    expect((await post(`${id}/collect`, alice.cookie)).statusCode).toBe(200);
++    const cancel = await ctx.app.inject({ method: "DELETE", url: `/api/bookings/${id}`, headers: { cookie: alice.cookie } });
++    expect(cancel.statusCode).toBe(409);
++
++    ctx.clock.now = new Date("2030-01-15T11:00:00Z");
++    const upcoming = await ctx.app.inject({ method: "GET", url: "/api/bookings", headers: { cookie: alice.cookie } });
++    expect(upcoming.json().bookings.map((b: { id: number }) => b.id)).toEqual([id]);
++    expect((await post(`${id}/return`, alice.cookie)).statusCode).toBe(200);
++    expect((await post(`${id}/return`, alice.cookie)).statusCode).toBe(409);
++  });
++});
++
+ describe("DELETE /api/bookings/:id", () => {
+   it("cancels the caller's booking", async () => {
+     const created = await book(alice.cookie, "2030-01-15T10:00:00Z", "2030-01-15T11:00:00Z");
+diff --git a/tests/api/web.test.ts b/tests/api/web.test.ts
+index 490214c..f6da8d3 100644
+--- a/tests/api/web.test.ts
++++ b/tests/api/web.test.ts
+@@ -219,6 +219,76 @@ describe("booking through the UI", () => {
+   });
+ });
+ 
++describe("collect and return through the UI", () => {
++  const book = async (startsAt: string, endsAt: string) => {
++    await post("/bookings", alice.cookie, { equipmentId: String(equipmentId), startsAt, endsAt, note: "" });
++    ctx.clock.now = new Date("2030-01-15T09:20:00Z");
++  };
++
++  it("offers Collect in the window, then Return, with notices", async () => {
++    await book("2030-01-15T09:30", "2030-01-15T10:30");
++    await book("2030-01-15T12:00", "2030-01-15T13:00");
++    const page = (await get("/bookings", alice.cookie)).body;
++    expect(page.match(/\/collect"/g)).toHaveLength(1);
++    expect(page).toContain('Collect<span class="visually-hidden"> Projector &lt;A&gt;</span>');
++
++    const id = /\/bookings\/(\d+)\/collect/.exec(page)?.[1] as string;
++    const collected = await post(`/bookings/${id}/collect`, alice.cookie, {});
++    expect(collected.headers.location).toBe("/bookings?notice=collected");
++    const after = (await get("/bookings?notice=collected", alice.cookie)).body;
++    expect(after).toContain("Marked as collected.");
++    expect(after).toContain('<span class="badge">collected</span>');
++    expect(after).toContain('Return<span class="visually-hidden"> Projector &lt;A&gt;</span>');
++    expect(after).not.toContain(`/bookings/${id}/cancel`);
++
++    const returned = await post(`/bookings/${id}/return`, alice.cookie, {});
++    expect(returned.headers.location).toBe("/bookings?notice=returned");
++    const done = (await get("/bookings?notice=returned", alice.cookie)).body;
++    expect(done).toContain("Marked as returned.");
++    expect(done).toContain('<span class="badge">returned</span>');
++    expect(done).not.toContain(`/bookings/${id}/return`);
++    expect(done).not.toContain(`/bookings/${id}/collect`);
++  });
++
++  it("does not change anything on a GET or for other members", async () => {
++    await book("2030-01-15T09:30", "2030-01-15T10:30");
++    const id = /\/bookings\/(\d+)\/collect/.exec((await get("/bookings", alice.cookie)).body)?.[1] as string;
++    expect((await get(`/bookings/${id}/collect`, alice.cookie)).statusCode).toBe(404);
++    expect((await post(`/bookings/${id}/collect`, bob.cookie, {})).statusCode).toBe(403);
++    expect((await get("/bookings", alice.cookie)).body).toContain(`/bookings/${id}/collect`);
++    await post(`/bookings/${id}/collect`, alice.cookie, {});
++    expect((await get(`/bookings/${id}/return`, alice.cookie)).statusCode).toBe(404);
++    expect((await get("/bookings", alice.cookie)).body).toContain(`/bookings/${id}/return`);
++  });
++
++  it("flags overdue returns for admins", async () => {
++    await book("2030-01-15T09:30", "2030-01-15T10:30");
++    const id = /\/bookings\/(\d+)\/collect/.exec((await get("/bookings", alice.cookie)).body)?.[1] as string;
++    await post(`/bookings/${id}/collect`, alice.cookie, {});
++    const onTime = (await get("/admin/bookings", admin.cookie)).body;
++    expect(onTime).not.toContain("badge-overdue");
++    expect(onTime).toContain('Mark returned<span class="visually-hidden"> Projector &lt;A&gt;</span>');
++    ctx.clock.now = new Date("2030-01-15T11:00:00Z");
++    const page = (await get("/admin/bookings", admin.cookie)).body;
++    expect(page).toContain('<span class="badge badge-overdue">overdue</span>');
++    const returned = await post(`/bookings/${id}/return`, admin.cookie, { returnTo: "/admin/bookings" });
++    expect(returned.headers.location).toBe("/admin/bookings?notice=returned");
++    const after = (await get("/admin/bookings?notice=returned", admin.cookie)).body;
++    expect(after).toContain("Marked as returned.");
++    expect(after).not.toContain("badge-overdue");
++  });
++
++  it("requires a form token to collect", async () => {
++    await book("2030-01-15T09:30", "2030-01-15T10:30");
++    const id = /\/bookings\/(\d+)\/collect/.exec((await get("/bookings", alice.cookie)).body)?.[1] as string;
++    const response = await post(`/bookings/${id}/collect`, alice.cookie, {}, "wrong");
++    expect(response.statusCode).toBe(403);
++    await post(`/bookings/${id}/collect`, alice.cookie, {});
++    expect((await post(`/bookings/${id}/return`, alice.cookie, {}, "wrong")).statusCode).toBe(403);
++    expect((await get("/bookings", alice.cookie)).body).toContain(`/bookings/${id}/return`);
++  });
++});
++
+ describe("admin pages", () => {
+   it("creates, edits, retires and restores equipment", async () => {
+     const created = await post("/admin/equipment", admin.cookie, { name: "Drill", category: "Tools", location: "Shop", description: "" });
+diff --git a/tests/unit/migrate.test.ts b/tests/unit/migrate.test.ts
+index 60efc4f..8e18066 100644
+--- a/tests/unit/migrate.test.ts
++++ b/tests/unit/migrate.test.ts
+@@ -31,6 +31,16 @@ describe("migrate", () => {
+     expect(names).toEqual(["bookings", "equipment", "schema_migrations", "sessions", "users"]);
+   });
+ 
++  it("adds empty handover columns to existing bookings", () => {
++    const db = memoryDb();
++    migrate(db, migrations.filter((m) => m.version <= 3));
++    db.prepare("INSERT INTO users (email, name, password_hash, created_at) VALUES ('a@x.test', 'A', 'h', 'now')").run();
++    db.prepare("INSERT INTO equipment (name, category, created_at) VALUES ('E', 'C', 'now')").run();
++    db.prepare("INSERT INTO bookings (equipment_id, user_id, starts_at, ends_at, created_at) VALUES (1, 1, 'a', 'b', 'now')").run();
++    expect(migrate(db)).toEqual([4]);
++    expect(db.prepare("SELECT collected_at, returned_at FROM bookings").get()).toEqual({ collected_at: null, returned_at: null });
++  });
++
+   it("rolls back a failing migration", () => {
+     const db = memoryDb();
+     expect(() =>
+diff --git a/tests/unit/services.test.ts b/tests/unit/services.test.ts
+index c538a59..0dc4f12 100644
+--- a/tests/unit/services.test.ts
++++ b/tests/unit/services.test.ts
+@@ -134,6 +134,54 @@ describe("BookingService", () => {
+   });
+ });
+ 
++describe("collection and return", () => {
++  it("allows collection shortly before the start and closes it at the end", () => {
++    const booking = services.bookings.create(alice, slot("2030-01-15T10:00:00Z", "2030-01-15T11:00:00Z"));
++    expect(booking).toMatchObject({ collectedAt: null, returnedAt: null });
++    clock = new Date("2030-01-15T09:45:00Z");
++    expect(services.bookings.collect(alice, booking.id).collectedAt).toBe("2030-01-15T09:45:00.000Z");
++    expect(() => services.bookings.collect(alice, booking.id)).toThrow(/already been collected/);
++
++    const late = services.bookings.create(alice, slot("2030-01-15T12:00:00Z", "2030-01-15T13:00:00Z"));
++    const last = services.bookings.create(alice, slot("2030-01-15T14:00:00Z", "2030-01-15T15:00:00Z"));
++    clock = new Date("2030-01-15T13:00:00Z");
++    expect(() => services.bookings.collect(alice, late.id)).toThrow(/ended/);
++    clock = new Date("2030-01-15T14:59:59Z");
++    expect(services.bookings.collect(alice, last.id).collectedAt).toBe("2030-01-15T14:59:59.000Z");
++  });
++
++  it("returns only collected bookings, once", () => {
++    const booking = services.bookings.create(alice, slot("2030-01-15T10:00:00Z", "2030-01-15T11:00:00Z"));
++    expect(() => services.bookings.returnItem(alice, booking.id)).toThrow(/not been collected/);
++    clock = new Date("2030-01-15T10:00:00Z");
++    services.bookings.collect(alice, booking.id);
++    clock = new Date("2030-01-15T11:20:00Z");
++    expect(services.bookings.listForUser(alice, "upcoming").map((b) => b.id)).toEqual([booking.id]);
++    expect(services.bookings.returnItem(alice, booking.id).returnedAt).toBe("2030-01-15T11:20:00.000Z");
++    expect(services.bookings.listForUser(alice, "upcoming")).toEqual([]);
++    expect(() => services.bookings.returnItem(alice, booking.id)).toThrow(/already been returned/);
++  });
++
++  it("limits handover to the owner and admins and blocks cancelling collected bookings", () => {
++    const booking = services.bookings.create(alice, slot("2030-01-15T09:30:00Z", "2030-01-15T10:30:00Z"));
++    clock = new Date("2030-01-15T09:20:00Z");
++    expect(() => services.bookings.collect(bob, booking.id)).toThrow(ForbiddenError);
++    services.bookings.collect(admin, booking.id);
++    expect(() => services.bookings.cancel(alice, booking.id)).toThrow(/Collected/);
++    expect(() => services.bookings.returnItem(bob, booking.id)).toThrow(ForbiddenError);
++    expect(services.bookings.returnItem(admin, booking.id).returnedAt).toBe("2030-01-15T09:20:00.000Z");
++    expect(() => services.bookings.cancel(alice, booking.id)).toThrow(/Collected/);
++    expect(() => services.bookings.collect(alice, 999)).toThrow(NotFoundError);
++    expect(() => services.bookings.returnItem(alice, 999)).toThrow(NotFoundError);
++  });
++
++  it("refuses cancelled bookings", () => {
++    const booking = services.bookings.create(alice, slot("2030-01-15T09:30:00Z", "2030-01-15T10:30:00Z"));
++    services.bookings.cancel(alice, booking.id);
++    expect(() => services.bookings.collect(alice, booking.id)).toThrow(/Cancelled/);
++  });
++});
++
+ describe("EquipmentService", () => {
+   it("retiring cancels upcoming bookings", () => {
+     services.bookings.create(alice, slot("2030-01-16T10:00:00Z", "2030-01-16T11:00:00Z"));
+-- 
+2.53.0
+

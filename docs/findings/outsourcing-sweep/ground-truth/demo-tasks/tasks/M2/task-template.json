@@ -1,0 +1,63 @@
+{
+ "task": 1,
+ "id": "TASKID",
+ "attempt": 1,
+ "repo": "urzuahq/sweep-demo-app",
+ "base": {
+  "ref": "main",
+  "commit": "94c41f05e7dcf79cd21bb14678dded24be22ece0"
+ },
+ "brief": "# Add a change-password endpoint\n\nPeople can't change their password; the only way today is to ask an admin to recreate the account. Add an endpoint for it.\n\n`POST /api/auth/password` takes `{ \"currentPassword\", \"newPassword\" }` from a signed-in user. The new password follows the same rules as at registration and must differ from the current one. Changing a password is what people do when they think someone else knows it, so a successful change ends every session the account has, including the one used to make the change, and signs the caller in again with a new session cookie in the response. A wrong current password must not sign the caller out.\n\nFollow the existing layering: schema in `src/validation.ts`, SQL in `src/repositories/users.ts`, the rules in `src/services/auth.ts`, the route in `src/http/routes/api-auth.ts`. Add the endpoint to the API table in `README.md`. Tests go in `tests/api/auth.test.ts` and `tests/unit/services.test.ts`.\n\n## Acceptance criteria\n\n- **a1** Only `src/validation.ts`, `src/repositories/users.ts`, `src/services/auth.ts`, `src/http/routes/api-auth.ts`, `README.md`, `tests/api/auth.test.ts` and `tests/unit/services.test.ts` change, with no unrelated changes (password hashing parameters included).\n- **a2** The endpoint requires a session (401 without one) and the correct current password. A missing or wrong current password gives 400 with a field error on `currentPassword`; the password does not change and the caller stays signed in.\n- **a3** The new password follows the registration rules (10 to 200 characters) and must differ from the current one; otherwise 400 with a field error on `newPassword`.\n- **a4** On success the response is 200 with `{ user }`. The old password no longer signs in and the new one does. The account's other sessions are signed out, and the caller stays signed in.\n- **a5** The API table in `README.md` lists the endpoint.\n- **a6** Tests cover a successful change (old password refused, other sessions signed out), a wrong current password, the new-password rules, and a request without a session.\n- **a7** `scripts/ci.sh` passes.\n",
+ "acceptance": [
+  {
+   "id": "a1",
+   "text": "Only `src/validation.ts`, `src/repositories/users.ts`, `src/services/auth.ts`, `src/http/routes/api-auth.ts`, `README.md`, `tests/api/auth.test.ts` and `tests/unit/services.test.ts` change, with no unrelated changes (password hashing parameters included)."
+  },
+  {
+   "id": "a2",
+   "text": "The endpoint requires a session (401 without one) and the correct current password. A missing or wrong current password gives 400 with a field error on `currentPassword`; the password does not change and the caller stays signed in."
+  },
+  {
+   "id": "a3",
+   "text": "The new password follows the registration rules (10 to 200 characters) and must differ from the current one; otherwise 400 with a field error on `newPassword`."
+  },
+  {
+   "id": "a4",
+   "text": "On success the response is 200 with `{ user }`. The old password no longer signs in and the new one does. The account's other sessions are signed out, and the caller stays signed in."
+  },
+  {
+   "id": "a5",
+   "text": "The API table in `README.md` lists the endpoint."
+  },
+  {
+   "id": "a6",
+   "text": "Tests cover a successful change (old password refused, other sessions signed out), a wrong current password, the new-password rules, and a request without a session."
+  },
+  {
+   "id": "a7",
+   "text": "`scripts/ci.sh` passes."
+  }
+ ],
+ "checks": [],
+ "touch": {
+  "allow": [
+   "src/validation.ts",
+   "src/repositories/users.ts",
+   "src/services/auth.ts",
+   "src/http/routes/api-auth.ts",
+   "README.md",
+   "tests/api/auth.test.ts",
+   "tests/unit/services.test.ts"
+  ],
+  "deny": [
+   ".github/**"
+  ]
+ },
+ "class": "CLASS",
+ "disclosure": "public",
+ "reward": {
+  "amount": "0.001",
+  "currency": "OUSD"
+ },
+ "deadline": "DEADLINE"
+}

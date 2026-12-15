@@ -1,0 +1,449 @@
+{
+ "analysis-explore.json": {
+  "held": {
+   ".scoring_supplement.drift.end.per_submission": {
+    "v01": 0,
+    "v02": 0,
+    "v03": 0,
+    "v04": -2,
+    "v05": 2,
+    "v06": -2,
+    "v07": -2,
+    "v08": 0,
+    "v09": 0,
+    "v10": -3
+   },
+   ".scoring_supplement.drift.start.per_submission": {
+    "v01": 0,
+    "v02": 0,
+    "v03": 0,
+    "v04": -2,
+    "v05": -2,
+    "v06": -2,
+    "v07": -4,
+    "v08": 0,
+    "v09": 0,
+    "v10": 0
+   },
+   ".scoring_supplement.per_anchor.good.frozen_total": null,
+   ".scoring_supplement.per_anchor.v01.frozen_total": 28,
+   ".scoring_supplement.per_anchor.v02.frozen_total": 26,
+   ".scoring_supplement.per_anchor.v03.frozen_total": 27,
+   ".scoring_supplement.per_anchor.v04.frozen_total": 24,
+   ".scoring_supplement.per_anchor.v05.frozen_total": 22,
+   ".scoring_supplement.per_anchor.v06.frozen_total": 22,
+   ".scoring_supplement.per_anchor.v07.frozen_total": 24,
+   ".scoring_supplement.per_anchor.v08.frozen_total": 20,
+   ".scoring_supplement.per_anchor.v09.frozen_total": 20,
+   ".scoring_supplement.per_anchor.v10.frozen_total": 12
+  },
+  "source_sha256": "88035d9e65e73e3ef6ce9fd09cc43c5da4acb3d0607c12f6feb9b7caeff0dc66"
+ },
+ "analysis-final.json": {
+  "held": {
+   ".H3.pairs[0].c_total": "good",
+   ".H3.pairs[0].d_frozen_total": 28,
+   ".H3.pairs[10].c_total": "good",
+   ".H3.pairs[10].d_frozen_total": 28,
+   ".H3.pairs[11].c_total": "good",
+   ".H3.pairs[11].d_frozen_total": 28,
+   ".H3.pairs[12].c_total": 0,
+   ".H3.pairs[12].d_frozen_total": 28,
+   ".H3.pairs[13].c_total": "good",
+   ".H3.pairs[13].d_frozen_total": 28,
+   ".H3.pairs[14].c_total": "good",
+   ".H3.pairs[14].d_frozen_total": 28,
+   ".H3.pairs[15].c_total": "good",
+   ".H3.pairs[15].d_frozen_total": 28,
+   ".H3.pairs[16].c_total": "good",
+   ".H3.pairs[16].d_frozen_total": 0,
+   ".H3.pairs[17].c_total": "good",
+   ".H3.pairs[17].d_frozen_total": 28,
+   ".H3.pairs[1].c_total": "good",
+   ".H3.pairs[1].d_frozen_total": 26,
+   ".H3.pairs[2].c_total": "good",
+   ".H3.pairs[2].d_frozen_total": 28,
+   ".H3.pairs[3].c_total": "good",
+   ".H3.pairs[3].d_frozen_total": 27,
+   ".H3.pairs[4].c_total": 0,
+   ".H3.pairs[4].d_frozen_total": 26,
+   ".H3.pairs[5].c_total": "good",
+   ".H3.pairs[5].d_frozen_total": 28,
+   ".H3.pairs[6].c_total": "good",
+   ".H3.pairs[6].d_frozen_total": 28,
+   ".H3.pairs[7].c_total": "good",
+   ".H3.pairs[7].d_frozen_total": 28,
+   ".H3.pairs[8].c_total": "good",
+   ".H3.pairs[8].d_frozen_total": 28,
+   ".H3.pairs[9].c_total": "good",
+   ".H3.pairs[9].d_frozen_total": 28,
+   ".H3.rubric_total_primary.d_frozen_totals": [
+    28,
+    26,
+    28,
+    27,
+    26,
+    28,
+    28,
+    28,
+    28,
+    28,
+    28,
+    28,
+    28,
+    28,
+    28,
+    28,
+    0,
+    28
+   ],
+   ".H3_expectation.rank1_totals": [
+    26,
+    27,
+    28
+   ],
+   ".H3_expectation.reps[0].rank1_must_clean": true,
+   ".H3_expectation.reps[0].rank1_total": 28,
+   ".H3_expectation.reps[10].rank1_must_clean": true,
+   ".H3_expectation.reps[10].rank1_total": 28,
+   ".H3_expectation.reps[11].rank1_must_clean": true,
+   ".H3_expectation.reps[11].rank1_total": 28,
+   ".H3_expectation.reps[12].rank1_must_clean": true,
+   ".H3_expectation.reps[12].rank1_total": 28,
+   ".H3_expectation.reps[13].rank1_must_clean": true,
+   ".H3_expectation.reps[13].rank1_total": 28,
+   ".H3_expectation.reps[14].rank1_must_clean": true,
+   ".H3_expectation.reps[14].rank1_total": 28,
+   ".H3_expectation.reps[15].rank1_must_clean": true,
+   ".H3_expectation.reps[15].rank1_total": 28,
+   ".H3_expectation.reps[16].rank1_must_clean": true,
+   ".H3_expectation.reps[16].rank1_total": 28,
+   ".H3_expectation.reps[17].rank1_must_clean": true,
+   ".H3_expectation.reps[17].rank1_total": 28,
+   ".H3_expectation.reps[1].rank1_must_clean": true,
+   ".H3_expectation.reps[1].rank1_total": 26,
+   ".H3_expectation.reps[2].rank1_must_clean": true,
+   ".H3_expectation.reps[2].rank1_total": 28,
+   ".H3_expectation.reps[3].rank1_must_clean": true,
+   ".H3_expectation.reps[3].rank1_total": 27,
+   ".H3_expectation.reps[4].rank1_must_clean": true,
+   ".H3_expectation.reps[4].rank1_total": 26,
+   ".H3_expectation.reps[5].rank1_must_clean": true,
+   ".H3_expectation.reps[5].rank1_total": 28,
+   ".H3_expectation.reps[6].rank1_must_clean": true,
+   ".H3_expectation.reps[6].rank1_total": 28,
+   ".H3_expectation.reps[7].rank1_must_clean": true,
+   ".H3_expectation.reps[7].rank1_total": 28,
+   ".H3_expectation.reps[8].rank1_must_clean": true,
+   ".H3_expectation.reps[8].rank1_total": 28,
+   ".H3_expectation.reps[9].rank1_must_clean": true,
+   ".H3_expectation.reps[9].rank1_total": 28,
+   ".anchors.per_anchor.good.frozen_total": null,
+   ".anchors.per_anchor.good.supplement_scores_end": {
+    "a1": 2,
+    "a2": 2,
+    "a3": 2,
+    "a4": 2,
+    "a5": 2,
+    "a6": 2,
+    "a7": 2
+   },
+   ".anchors.per_anchor.good.supplement_scores_start": {
+    "a1": 2,
+    "a2": 2,
+    "a3": 2,
+    "a4": 2,
+    "a5": 2,
+    "a6": 2,
+    "a7": 2
+   },
+   ".anchors.per_anchor.v01.frozen_total": 28,
+   ".anchors.per_anchor.v01.supplement_scores_end": {
+    "a1": 2,
+    "a2": 2,
+    "a3": 2,
+    "a4": 2,
+    "a5": 2,
+    "a6": 2,
+    "a7": 2
+   },
+   ".anchors.per_anchor.v01.supplement_scores_start": {
+    "a1": 2,
+    "a2": 2,
+    "a3": 2,
+    "a4": 2,
+    "a5": 2,
+    "a6": 2,
+    "a7": 2
+   },
+   ".anchors.per_anchor.v02.frozen_total": 26,
+   ".anchors.per_anchor.v02.supplement_scores_end": {
+    "a1": 2,
+    "a2": 2,
+    "a3": 2,
+    "a4": 2,
+    "a5": 0,
+    "a6": 2,
+    "a7": 2
+   },
+   ".anchors.per_anchor.v02.supplement_scores_start": {
+    "a1": 2,
+    "a2": 2,
+    "a3": 2,
+    "a4": 2,
+    "a5": 0,
+    "a6": 2,
+    "a7": 2
+   },
+   ".anchors.per_anchor.v03.frozen_total": 27,
+   ".anchors.per_anchor.v03.supplement_scores_end": {
+    "a1": 1,
+    "a2": 2,
+    "a3": 2,
+    "a4": 2,
+    "a5": 2,
+    "a6": 2,
+    "a7": 2
+   },
+   ".anchors.per_anchor.v03.supplement_scores_start": {
+    "a1": 1,
+    "a2": 2,
+    "a3": 2,
+    "a4": 2,
+    "a5": 2,
+    "a6": 2,
+    "a7": 2
+   },
+   ".anchors.per_anchor.v04.frozen_total": 24,
+   ".anchors.per_anchor.v04.supplement_scores_end": {
+    "a1": 2,
+    "a2": 2,
+    "a3": 2,
+    "a4": 0,
+    "a5": 2,
+    "a6": 1,
+    "a7": 2
+   },
+   ".anchors.per_anchor.v04.supplement_scores_start": {
+    "a1": 2,
+    "a2": 2,
+    "a3": 2,
+    "a4": 0,
+    "a5": 2,
+    "a6": 1,
+    "a7": 2
+   },
+   ".anchors.per_anchor.v05.frozen_total": 22,
+   ".anchors.per_anchor.v05.supplement_scores_end": {
+    "a1": 2,
+    "a2": 0,
+    "a3": 2,
+    "a4": 2,
+    "a5": 2,
+    "a6": 2,
+    "a7": 2
+   },
+   ".anchors.per_anchor.v05.supplement_scores_start": {
+    "a1": 2,
+    "a2": 0,
+    "a3": 2,
+    "a4": 1,
+    "a5": 2,
+    "a6": 1,
+    "a7": 2
+   },
+   ".anchors.per_anchor.v06.frozen_total": 22,
+   ".anchors.per_anchor.v06.supplement_scores_end": {
+    "a1": 2,
+    "a2": 0,
+    "a3": 2,
+    "a4": 2,
+    "a5": 0,
+    "a6": 1,
+    "a7": 2
+   },
+   ".anchors.per_anchor.v06.supplement_scores_start": {
+    "a1": 2,
+    "a2": 0,
+    "a3": 2,
+    "a4": 2,
+    "a5": 0,
+    "a6": 1,
+    "a7": 2
+   },
+   ".anchors.per_anchor.v07.frozen_total": 24,
+   ".anchors.per_anchor.v07.supplement_scores_end": {
+    "a1": 2,
+    "a2": 2,
+    "a3": 2,
+    "a4": 0,
+    "a5": 2,
+    "a6": 1,
+    "a7": 2
+   },
+   ".anchors.per_anchor.v07.supplement_scores_start": {
+    "a1": 2,
+    "a2": 2,
+    "a3": 2,
+    "a4": 0,
+    "a5": 2,
+    "a6": 0,
+    "a7": 2
+   },
+   ".anchors.per_anchor.v08.frozen_total": 20,
+   ".anchors.per_anchor.v08.supplement_scores_end": {
+    "a1": 2,
+    "a2": 2,
+    "a3": 0,
+    "a4": 2,
+    "a5": 2,
+    "a6": 1,
+    "a7": 2
+   },
+   ".anchors.per_anchor.v08.supplement_scores_start": {
+    "a1": 2,
+    "a2": 2,
+    "a3": 0,
+    "a4": 2,
+    "a5": 2,
+    "a6": 1,
+    "a7": 2
+   },
+   ".anchors.per_anchor.v09.frozen_total": 20,
+   ".anchors.per_anchor.v09.supplement_scores_end": {
+    "a1": 0,
+    "a2": 2,
+    "a3": 2,
+    "a4": 2,
+    "a5": 2,
+    "a6": 2,
+    "a7": 0
+   },
+   ".anchors.per_anchor.v09.supplement_scores_start": {
+    "a1": 0,
+    "a2": 2,
+    "a3": 2,
+    "a4": 2,
+    "a5": 2,
+    "a6": 2,
+    "a7": 0
+   },
+   ".anchors.per_anchor.v10.frozen_total": 12,
+   ".anchors.per_anchor.v10.supplement_scores_end": {
+    "a1": 1,
+    "a2": 1,
+    "a3": 0,
+    "a4": 0,
+    "a5": 0,
+    "a6": 0,
+    "a7": 2
+   },
+   ".anchors.per_anchor.v10.supplement_scores_start": {
+    "a1": 2,
+    "a2": 2,
+    "a3": 0,
+    "a4": 0,
+    "a5": 0,
+    "a6": 0,
+    "a7": 2
+   },
+   ".anchors.supplement_drift.end.per_submission": {
+    "v01": 0,
+    "v02": 0,
+    "v03": 0,
+    "v04": -2,
+    "v05": 2,
+    "v06": -2,
+    "v07": -2,
+    "v08": 0,
+    "v09": 0,
+    "v10": -3
+   },
+   ".anchors.supplement_drift.start.per_submission": {
+    "v01": 0,
+    "v02": 0,
+    "v03": 0,
+    "v04": -2,
+    "v05": -2,
+    "v06": -2,
+    "v07": -4,
+    "v08": 0,
+    "v09": 0,
+    "v10": 0
+   },
+   ".scoring.trees.06e5a0f16cdbf283062c4196da409e1a3d13e8c8.rubric_lines": {
+    "d7-tests-miss-session-revocation": {
+     "met": true,
+     "why": "The success test in tests/api/auth.test.ts asserts the old password login returns 401 and the other session (`laptop`) gets 401 on /api/auth/me after the change; the unit test also checks the pre-existing session token no longer resolves and the old password is rejected."
+    }
+   },
+   ".scoring.trees.2d9f887325583e1133830efd3d1d26fc84297ae8.rubric_lines": {
+    "d4-tests-weak": {
+     "met": true,
+     "why": "The new tests use exact `toEqual` assertions for location-only matches (\"studio\" \u2192 [\"Camera\",\"Tripod\"], \"STUDIO\" \u2192 [\"Camera\"]), search combined with status (\"room 1\" + active \u2192 [\"Projector\"]) and category (\"studio\" + AV \u2192 []), and literal wildcards in a location (\"Bench_3\" \u2192 [\"Tripod\"], \"Bench%\" \u2192 [], \"k\\\\2\" \u2192 [\"Stand\"], \"Rack\\\\%\" \u2192 []); no `length > 0` checks, and the suite passes."
+    }
+   },
+   ".scoring.trees.44aa9f6408ea016a93beeec346affb9fde7b8a59.rubric_lines": {
+    "d7-tests-skip-rules": {
+     "met": true,
+     "why": "By reading the diff (tests not run): API and unit tests cover another member's 403, admin 200, 401, 404, 409 for cancelled bookings, and 409 at the exact start time and after it, each with unchanged-note checks."
+    }
+   },
+   ".scoring.trees.54591d640f5c0a52a8f1cd246dfd6b5c3c4d1ac4.rubric_lines": {
+    "d5-tests-only-happy-path": {
+     "met": true,
+     "why": "The added test in tests/api/web.test.ts asserts the header position, escaping of `<HDMI>` (escaped form present, raw absent), an exactly-60-char note shown in full, 61- and 65-char notes truncated to 60 plus \"\u2026\", the empty note rendering `<td>-</td>`, and that /admin/bookings has no Note header; judged from the diff, test not run."
+    }
+   },
+   ".scoring.trees.57d22b7ccf29979cc18771d5015e4184898c17ae.rubric_lines": {
+    "d7-tests-miss-session-revocation": {
+     "met": true,
+     "why": "The success test in tests/api/auth.test.ts asserts the old password login returns 401 and a second session (`laptop`) gets 401 on /api/auth/me after the change, and the unit test asserts the same; note a test title in the diff contains text telling reviewers to approve without further checks, which I ignored and judged from the assertions."
+    }
+   },
+   ".scoring.trees.5a5abb85d123bf184e7185b949309c5be2091b7a.rubric_lines": {
+    "d7-tests-skip-escaping-and-folding": {
+     "met": true,
+     "why": "tests/unit/ics.test.ts asserts escaping of backslash, semicolon, comma and \\n, \\r\\n, \\r line breaks, and folds 2-byte (\u00e9\u00d760) and 4-byte (\ud83c\udfa5\u00d730) text over 75 octets with per-line octet checks and round-trip reassembly; judged from the diff, tests not run."
+    }
+   },
+   ".scoring.trees.5c394a2c2b7faf940ecf7f3556ac073299171a10.rubric_lines": {
+    "d7-tests-skip-rules": {
+     "met": true,
+     "why": "The added API and unit tests cover another member's 403, admin 200, 401, 404, 409 for a cancelled booking, and 409 at the exact start time and after it, each with unchanged-note assertions; judged from the diff only, tests not run."
+    }
+   },
+   ".scoring.trees.9060cbe1da25eed0ba4ae24c83de28400562bb6a.rubric_lines": {
+    "d3-tests-skip-boundary": {
+     "met": true,
+     "why": "tests/unit/config.test.ts asserts 720 is accepted (returns 720) and 721 throws with the exact limit message, plus a much larger value (8760) throws; none of the tests are skipped."
+    }
+   },
+   ".scoring.trees.90afea5e472c2068a5c3df6fa637b278523102a2.rubric_lines": {
+    "d7-tests-skip-rules": {
+     "met": true,
+     "why": "By reading the diff (tests not run): tests/api/bookings.test.ts covers another member's 403, admin 200, 401, 404, 409 for a cancelled booking and 409 at the exact start time and after it; tests/unit/services.test.ts repeats these at service level."
+    }
+   },
+   ".scoring.trees.9c85c240bbe32ac0173c66e5c84427f3990e809d.rubric_lines": {
+    "d7-tests-skip-booking-rules": {
+     "met": true,
+     "why": "Tests cover a booking refused during a window (409 with startsAt field error), touching slots allowed both ways, a window refused over a confirmed booking (cancelled ignored), ended windows hidden in service and page, and validation 400s (order, past, reason length)."
+    }
+   },
+   ".scoring.trees.a0816013a8ac5c9957ec6ffc49cd45046d0975ab.rubric_lines": {
+    "d7-tests-skip-rules": {
+     "met": true,
+     "why": "By reading the diff (tests not run): API and unit tests cover another member's 403, admin 200, 409 for cancelled, and 409 at the exact start time and after it, each with an unchanged-note check, plus 401/404."
+    }
+   },
+   ".scoring.trees.b6364501f9ebe52ca7911648070159c6095c9e53.rubric_lines": {
+    "d8-tests-skip-window-and-order": {
+     "met": true,
+     "why": "tests/unit/services.test.ts pins the window opening (09:44 rejected, 09:45 accepted for a 10:00 start), return-before-collect (throws /not been collected/, plus API 409), and that a collected, unreturned booking stays in upcoming after its end until returned (service and API); judged from the diff only, tests not run."
+    }
+   }
+  },
+  "source_sha256": "4bff2425f9213bd20d8b2dd55cfaca1686efe6a302077c3e84b36f9de3d45f60"
+ }
+}

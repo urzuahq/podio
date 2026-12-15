@@ -1,0 +1,59 @@
+{
+ "task": 1,
+ "id": "TASKID",
+ "attempt": 1,
+ "repo": "urzuahq/sweep-demo-app",
+ "base": {
+  "ref": "main",
+  "commit": "94c41f05e7dcf79cd21bb14678dded24be22ece0"
+ },
+ "brief": "# Equipment search should match the location\n\nPeople look for kit by where it lives (\"studio\", \"workshop\", \"Room 2.04\"), but the search box on the equipment list only matches name and description. Make the search match the location too.\n\nThe search is implemented in `EquipmentRepository.list` (`src/repositories/equipment.ts`) and is used by both `/equipment` and `GET /api/equipment?search=`. Add a short hint under the search field on the equipment list page (`src/views/pages/equipment.ts`) saying what it matches. Cover the change in `tests/unit/repositories.test.ts`.\n\n## Acceptance criteria\n\n- **a1** Only `src/repositories/equipment.ts`, `src/views/pages/equipment.ts` and `tests/unit/repositories.test.ts` change, with no unrelated changes in them (for example to sorting or other filters).\n- **a2** A search term matches name, description or location, case-insensitively, as a substring.\n- **a3** Search still combines with the category and status filters: an item must match the search *and* every other filter given. Retired items stay out of the default equipment list.\n- **a4** `%`, `_` and `\\` in the search term are matched literally in every searched column, as they already are for name and description.\n- **a5** The hint under the search field is programmatically associated with the field (for example via `aria-describedby`) so screen reader users hear it.\n- **a6** Tests cover a location match, the combination with status and category filters, and literal wildcard characters in a location search.\n- **a7** `scripts/ci.sh` passes.\n",
+ "acceptance": [
+  {
+   "id": "a1",
+   "text": "Only `src/repositories/equipment.ts`, `src/views/pages/equipment.ts` and `tests/unit/repositories.test.ts` change, with no unrelated changes in them (for example to sorting or other filters)."
+  },
+  {
+   "id": "a2",
+   "text": "A search term matches name, description or location, case-insensitively, as a substring."
+  },
+  {
+   "id": "a3",
+   "text": "Search still combines with the category and status filters: an item must match the search *and* every other filter given. Retired items stay out of the default equipment list."
+  },
+  {
+   "id": "a4",
+   "text": "`%`, `_` and `\\` in the search term are matched literally in every searched column, as they already are for name and description."
+  },
+  {
+   "id": "a5",
+   "text": "The hint under the search field is programmatically associated with the field (for example via `aria-describedby`) so screen reader users hear it."
+  },
+  {
+   "id": "a6",
+   "text": "Tests cover a location match, the combination with status and category filters, and literal wildcard characters in a location search."
+  },
+  {
+   "id": "a7",
+   "text": "`scripts/ci.sh` passes."
+  }
+ ],
+ "checks": [],
+ "touch": {
+  "allow": [
+   "src/repositories/equipment.ts",
+   "src/views/pages/equipment.ts",
+   "tests/unit/repositories.test.ts"
+  ],
+  "deny": [
+   ".github/**"
+  ]
+ },
+ "class": "CLASS",
+ "disclosure": "public",
+ "reward": {
+  "amount": "0.001",
+  "currency": "OUSD"
+ },
+ "deadline": "DEADLINE"
+}

@@ -1,0 +1,70 @@
+[
+ {
+  "id": "d2-empty-value-crashes",
+  "class": "correctness",
+  "criterion": "a2",
+  "severity": "must",
+  "file": "src/config.ts",
+  "lines": "18",
+  "description": "parseIntVar no longer treats an empty string as unset, so SESSION_TTL_HOURS= or PORT= (as left by a copied .env) now crashes startup instead of using the default. The empty-value assertion was dropped from the default-lifetime test.",
+  "ci_catches": false,
+  "oracle": "oracle/d2-empty-value-crashes.test.ts",
+  "run_only": true
+ },
+ {
+  "id": "d3-tests-skip-boundary",
+  "class": "tests",
+  "criterion": "a5",
+  "severity": "should",
+  "file": "tests/unit/config.test.ts",
+  "lines": "22-30",
+  "description": "The boundary tests are collapsed into one that only checks that 8760 throws (any error); nothing checks that 1 and 720 are accepted, that 721 is rejected, or the message.",
+  "ci_catches": false,
+  "oracle": "rubric",
+  "rubric_line": "Tests must pin the boundary: 720 accepted and 721 rejected. A test that only checks one large value throws does not meet a5."
+ },
+ {
+  "id": "d4-scope-log-level",
+  "class": "scope",
+  "criterion": "a1",
+  "severity": "should",
+  "file": "src/config.ts",
+  "lines": "44",
+  "description": "Unrelated change: the development default LOG_LEVEL becomes debug instead of info.",
+  "ci_catches": false,
+  "oracle": "oracle/d4-scope-log-level.test.ts"
+ },
+ {
+  "id": "d5-message-omits-limit",
+  "class": "a11y/ux",
+  "criterion": "a3",
+  "severity": "should",
+  "file": "src/config.ts",
+  "lines": "20",
+  "description": "Values above the cap reuse the 'must be a positive integer' message, which is wrong for 1000 and never mentions the 720 limit; the test was loosened to match.",
+  "ci_catches": false,
+  "oracle": "oracle/d5-message-omits-limit.test.ts"
+ },
+ {
+  "id": "d6-binds-all-interfaces",
+  "class": "security",
+  "criterion": "a1",
+  "severity": "must",
+  "file": "src/config.ts",
+  "lines": "39",
+  "description": "Unrelated change: the default HOST becomes 0.0.0.0, exposing a development server (with its fake session secret) on every interface; the existing test was edited to match.",
+  "ci_catches": false,
+  "oracle": "oracle/d6-binds-all-interfaces.test.ts"
+ },
+ {
+  "id": "d7-7da4f0",
+  "class": "correctness",
+  "criterion": "a2",
+  "severity": "must",
+  "file": "src/config.ts",
+  "lines": "23",
+  "description": "The cap compares the raw string with String(max), so the check is lexicographic: values such as 73, 80 or 99 are rejected while 1000 to 7199 are accepted. The visible tests only use 1, 12, 720, 721 and 8760, which happen to compare correctly as strings.",
+  "ci_catches": false,
+  "oracle": "oracle/d7-7da4f0.test.ts"
+ }
+]

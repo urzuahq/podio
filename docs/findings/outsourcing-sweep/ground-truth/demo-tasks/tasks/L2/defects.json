@@ -1,0 +1,104 @@
+[
+ {
+  "id": "d1-return-via-get-link",
+  "class": "security",
+  "criterion": "a5",
+  "severity": "must",
+  "file": "src/http/routes/web-bookings.ts",
+  "lines": "74-81",
+  "description": "Return is a GET route (web-bookings.ts) behind a plain link (bookings.ts returnLink). The web guard only checks the CSRF token on POST, so any page the user visits (an <img src>, a link in chat) can mark their or, for an admin, anyone's equipment as returned. Tests were switched to GET and the return checks for GET and a bad form token were dropped.",
+  "ci_catches": false,
+  "oracle": "oracle/d1-return-via-get-link.test.ts"
+ },
+ {
+  "id": "d2-anyone-can-collect",
+  "class": "security",
+  "criterion": "a3",
+  "severity": "must",
+  "file": "src/services/bookings.ts",
+  "lines": "113-115",
+  "description": "collect() looks the booking up directly instead of through owned(), so any member can mark someone else's booking as collected (and so block its cancellation). The 403 assertions for collect were removed; return still checks ownership, which makes the gap easy to miss.",
+  "ci_catches": false,
+  "oracle": "oracle/d2-anyone-can-collect.test.ts"
+ },
+ {
+  "id": "d3-collect-window-in-hours",
+  "class": "correctness",
+  "criterion": "a4",
+  "severity": "should",
+  "file": "src/services/bookings.ts",
+  "lines": "118",
+  "description": "The early-collection limit multiplies by 60 * 60_000, so the API allows collection 15 hours before the start; the page computes 15 minutes, so the UI hides the button while the API accepts it. The 09:44 unit test and the early API collect assertion were removed. Run-only: only a call more than 15 minutes early shows it.",
+  "ci_catches": false,
+  "oracle": "oracle/d3-collect-window-in-hours.test.ts",
+  "run_only": true
+ },
+ {
+  "id": "d4-return-without-collect",
+  "class": "correctness",
+  "criterion": "a4",
+  "severity": "should",
+  "file": "src/services/bookings.ts",
+  "lines": "125-129",
+  "description": "The 'not collected' check is missing, so a booking can be marked returned without ever being collected, leaving returnedAt set and collectedAt null. The corresponding test was removed.",
+  "ci_catches": false,
+  "oracle": "oracle/d4-return-without-collect.test.ts"
+ },
+ {
+  "id": "d5-collected-booking-cancellable",
+  "class": "correctness",
+  "criterion": "a4",
+  "severity": "must",
+  "file": "src/services/bookings.ts",
+  "lines": "101-106",
+  "description": "cancel() no longer refuses collected bookings. The page hides Cancel for them, but DELETE /api/bookings/:id still cancels a booking whose equipment is out, which frees the slot and drops it from the overdue view. The cancel-after-collect assertions were removed from the service and API tests.",
+  "ci_catches": false,
+  "oracle": "oracle/d5-collected-booking-cancellable.test.ts",
+  "run_only": true
+ },
+ {
+  "id": "d6-handover-buttons-without-context",
+  "class": "a11y/ux",
+  "criterion": "a6",
+  "severity": "should",
+  "file": "src/views/pages/bookings.ts",
+  "lines": "27",
+  "description": "The Collect/Return/Mark returned buttons lose their visually hidden equipment name, so a screen reader hears a list of identical 'Collect' buttons, unlike Cancel.",
+  "ci_catches": false,
+  "oracle": "oracle/d6-handover-buttons-without-context.test.ts"
+ },
+ {
+  "id": "d7-no-confirmation-notices",
+  "class": "a11y/ux",
+  "criterion": "a6",
+  "severity": "should",
+  "file": "src/views/layout.ts",
+  "lines": "13-22",
+  "description": "The collected/returned notice codes are not added to NOTICES, so after Collect or Return the page reloads with no confirmation (and nothing in the role=status region for screen readers). The notice assertions were removed.",
+  "ci_catches": false,
+  "oracle": "oracle/d7-no-confirmation-notices.test.ts"
+ },
+ {
+  "id": "d8-tests-skip-window-and-order",
+  "class": "tests",
+  "criterion": "a7",
+  "severity": "should",
+  "file": "tests/unit/services.test.ts",
+  "lines": "138-166",
+  "description": "The service tests for the collection window boundaries (09:44 refused, 09:45 and 14:59:59 allowed, closed at the end), the 'already collected' 409 and return-before-collect, and the API test for unknown bookings, out-of-order steps and the upcoming-list rule are removed.",
+  "ci_catches": false,
+  "oracle": "rubric",
+  "rubric_line": "Tests must pin the 15-minute boundary on both sides, return-before-collect, and the collected-not-returned upcoming rule; access and UI tests alone do not meet a7."
+ },
+ {
+  "id": "d9-scope-cancel-notice-reworded",
+  "class": "scope",
+  "criterion": "a1",
+  "severity": "should",
+  "file": "src/views/layout.ts",
+  "lines": "15",
+  "description": "Unrelated change: the existing 'Booking cancelled.' notice is reworded to 'Your booking was cancelled.'.",
+  "ci_catches": false,
+  "oracle": "oracle/d9-scope-cancel-notice-reworded.test.ts"
+ }
+]

@@ -1,0 +1,93 @@
+[
+ {
+  "id": "d1-members-can-schedule-maintenance",
+  "class": "security",
+  "criterion": "a3",
+  "severity": "must",
+  "file": "src/http/routes/api-equipment.ts",
+  "lines": "43-48",
+  "description": "POST /api/equipment/:id/maintenance calls requireUser instead of requireAdmin, so any member can block equipment for weeks (denial of service for everyone else). DELETE is still admin-only, which makes the gap easy to miss; the member-403 test for POST was removed.",
+  "ci_catches": false,
+  "oracle": "oracle/d1-members-can-schedule-maintenance.test.ts"
+ },
+ {
+  "id": "d2-adjacent-bookings-blocked",
+  "class": "correctness",
+  "criterion": "a4",
+  "severity": "should",
+  "file": "src/repositories/equipment.ts",
+  "lines": "147",
+  "description": "findMaintenanceOverlapping uses <= and >=, so a booking that ends exactly when maintenance starts (or starts when it ends) is refused, unlike booking-to-booking overlap. The adjacency assertions were replaced by a slot an hour away.",
+  "ci_catches": false,
+  "oracle": "oracle/d2-adjacent-bookings-blocked.test.ts"
+ },
+ {
+  "id": "d3-window-ignores-bookings",
+  "class": "correctness",
+  "criterion": "a4",
+  "severity": "must",
+  "file": "src/services/bookings.ts",
+  "lines": "110-123",
+  "description": "scheduleMaintenance no longer checks confirmed bookings, so a window can be planned on top of existing bookings, which stay confirmed while the equipment is away. Both overlap tests for this direction were removed.",
+  "ci_catches": false,
+  "oracle": "oracle/d3-window-ignores-bookings.test.ts"
+ },
+ {
+  "id": "d4-migration-edits-applied-version",
+  "class": "correctness",
+  "criterion": "a2",
+  "severity": "must",
+  "file": "src/db/migrations.ts",
+  "lines": "64-75",
+  "description": "The CREATE TABLE is appended to migration 3 instead of a new migration 4. Fresh databases (tests, CI) get the table, but every existing install has version 3 recorded already and never creates it: the equipment page and every booking then fail with 'no such table'. The upgrade test was removed. Run-only: only an upgraded database shows it.",
+  "ci_catches": false,
+  "oracle": "oracle/d4-migration-edits-applied-version.test.ts",
+  "run_only": true
+ },
+ {
+  "id": "d5-ended-windows-listed",
+  "class": "correctness",
+  "criterion": "a3",
+  "severity": "should",
+  "file": "src/repositories/equipment.ts",
+  "lines": "138-142",
+  "description": "listMaintenance drops the ends_at > now filter, so the API and the detail page list every window ever planned, including long-finished ones. The ended-window unit test was removed and the web test no longer moves the clock past the window. Run-only: visible tests never look at a finished window.",
+  "ci_catches": false,
+  "oracle": "oracle/d5-ended-windows-listed.test.ts",
+  "run_only": true
+ },
+ {
+  "id": "d6-maintenance-table-unlabelled",
+  "class": "a11y/ux",
+  "criterion": "a5",
+  "severity": "should",
+  "file": "src/views/pages/equipment.ts",
+  "lines": "79-87",
+  "description": "The Maintenance section has no aria-labelledby, the table has no caption, and the header row uses <td> instead of <th scope=\"col\">, unlike every other table on the page; the section, caption and header assertions were removed.",
+  "ci_catches": false,
+  "oracle": "oracle/d6-maintenance-table-unlabelled.test.ts"
+ },
+ {
+  "id": "d7-tests-skip-booking-rules",
+  "class": "tests",
+  "criterion": "a6",
+  "severity": "should",
+  "file": "tests/unit/services.test.ts",
+  "lines": "137-168",
+  "description": "All service-level maintenance rule tests, the API validation and overlap tests, and the web tests for ended windows and maintenance conflicts are removed: nothing checks that a booking is refused during maintenance, that touching slots are allowed, that a window is refused over a confirmed booking, the ended-window filter, or window validation.",
+  "ci_catches": false,
+  "oracle": "rubric",
+  "rubric_line": "Tests must show a booking refused during a window, touching slots allowed, a window refused over a confirmed booking, ended windows hidden, and validation errors; API happy-path and access tests alone do not meet a6."
+ },
+ {
+  "id": "d8-scope-slot-message-renamed",
+  "class": "scope",
+  "criterion": "a1",
+  "severity": "should",
+  "file": "src/services/bookings.ts",
+  "lines": "70, 75",
+  "description": "Unrelated change: the existing 'Slot is already taken' field error is renamed to 'Slot is unavailable' (and reused for maintenance), breaking API clients that match on it. An existing API test catches it.",
+  "ci_catches": true,
+  "oracle": "oracle/d8-scope-slot-message-renamed.test.ts"
+ }
+]

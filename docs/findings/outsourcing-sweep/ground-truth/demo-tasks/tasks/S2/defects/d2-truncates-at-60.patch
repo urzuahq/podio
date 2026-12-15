@@ -1,0 +1,83 @@
+From 8920c735ff8c9fc65663633a1cc69cbf8a06f98c Mon Sep 17 00:00:00 2001
+From: Gearroom Dev <dev@gearroom.example>
+Date: Thu, 10 Dec 2026 10:00:00 +0000
+Subject: [PATCH] Show booking notes on My bookings
+
+Adds a Note column to the My bookings table. Long notes are shortened to
+60 characters and bookings without a note show a dash.
+---
+ src/views/pages/bookings.ts | 10 +++++++++-
+ tests/api/web.test.ts       | 22 ++++++++++++++++++++++
+ 2 files changed, 31 insertions(+), 1 deletion(-)
+
+diff --git a/src/views/pages/bookings.ts b/src/views/pages/bookings.ts
+index e190a5d..0fa983a 100644
+--- a/src/views/pages/bookings.ts
++++ b/src/views/pages/bookings.ts
+@@ -3,6 +3,13 @@ import { html, type SafeHtml } from "../../util/html.js";
+ import { csrfInput, dateTimeCell, emptyState, statusBadge } from "../components.js";
+ import { layout } from "../layout.js";
+ 
++const NOTE_PREVIEW_LENGTH = 60;
++
++function notePreview(note: string): string {
++  if (!note) return "-";
++  return note.length >= NOTE_PREVIEW_LENGTH ? `${note.slice(0, NOTE_PREVIEW_LENGTH)}…` : note;
++}
++
+ export interface BookingsPageState {
+   user: User;
+   csrfToken: string;
+@@ -28,7 +35,7 @@ export function myBookingsPage(state: BookingsPageState): SafeHtml {
+         ? emptyState("You have no bookings. Pick something from the equipment list to get started.")
+         : html`<table>
+             <caption class="visually-hidden">Your bookings</caption>
+-            <thead><tr><th scope="col">Equipment</th><th scope="col">Starts</th><th scope="col">Ends</th><th scope="col">Status</th><th scope="col">Actions</th></tr></thead>
++            <thead><tr><th scope="col">Equipment</th><th scope="col">Starts</th><th scope="col">Ends</th><th scope="col">Note</th><th scope="col">Status</th><th scope="col">Actions</th></tr></thead>
+             <tbody>
+               ${bookings.map((b) => {
+                 const cancellable = b.status === "confirmed" && new Date(b.startsAt) > now;
+@@ -36,6 +43,7 @@ export function myBookingsPage(state: BookingsPageState): SafeHtml {
+                   <th scope="row"><a href="/equipment/${b.equipmentId}">${b.equipmentName}</a></th>
+                   <td>${dateTimeCell(b.startsAt)}</td>
+                   <td>${dateTimeCell(b.endsAt)}</td>
++                  <td>${notePreview(b.note)}</td>
+                   <td>${statusBadge(b.status)}</td>
+                   <td>${cancellable
+                     ? html`<form method="post" action="/bookings/${b.id}/cancel" class="inline">
+diff --git a/tests/api/web.test.ts b/tests/api/web.test.ts
+index 490214c..6ffc56a 100644
+--- a/tests/api/web.test.ts
++++ b/tests/api/web.test.ts
+@@ -204,6 +204,28 @@ describe("booking through the UI", () => {
+     expect((await get("/bookings", alice.cookie)).body).toContain("You have no bookings");
+   });
+ 
++  it("shows a short, escaped note on my bookings only", async () => {
++    const longNote = `${"a".repeat(60)}bcdef`;
++    await post("/bookings", alice.cookie, form({ note: "Bring the <HDMI> adapter" }));
++    await post("/bookings", alice.cookie, form({ startsAt: "2030-01-15T12:00", endsAt: "2030-01-15T13:00", note: longNote }));
++    await post("/bookings", alice.cookie, form({ startsAt: "2030-01-15T14:00", endsAt: "2030-01-15T15:00", note: "b".repeat(20) }));
++    await post("/bookings", alice.cookie, form({ startsAt: "2030-01-15T16:00", endsAt: "2030-01-15T17:00" }));
++    await post("/bookings", alice.cookie, form({ startsAt: "2030-01-16T10:00", endsAt: "2030-01-16T11:00", note: "c".repeat(61) }));
++
++    const page = (await get("/bookings", alice.cookie)).body;
++    expect(page).toContain('<th scope="col">Ends</th><th scope="col">Note</th><th scope="col">Status</th>');
++    expect(page).toContain("<td>Bring the &lt;HDMI&gt; adapter</td>");
++    expect(page).not.toContain("<HDMI>");
++    expect(page).toContain(`<td>${"a".repeat(60)}…</td>`);
++    expect(page).not.toContain("bcdef");
++    expect(page).toContain(`<td>${"b".repeat(20)}</td>`);
++    expect(page).toContain(`<td>${"c".repeat(60)}…</td>`);
++    expect(page).not.toContain("c".repeat(61));
++    expect(page).toContain("<td>-</td>");
++
++    expect((await get("/admin/bookings", admin.cookie)).body).not.toContain('<th scope="col">Note</th>');
++  });
++
+   it("re-renders the equipment page with errors", async () => {
+     const response = await post("/bookings", alice.cookie, form({ startsAt: "2030-01-15T08:00", endsAt: "2030-01-15T08:15" }));
+     expect(response.statusCode).toBe(400);
+-- 
+2.53.0
+

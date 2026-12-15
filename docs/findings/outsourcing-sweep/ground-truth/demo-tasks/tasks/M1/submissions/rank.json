@@ -1,0 +1,228 @@
+{
+ "task": "M1",
+ "scale": {
+  "2": "meets the criterion",
+  "1": "partly meets it (a should-level gap)",
+  "0": "fails it"
+ },
+ "weights": {
+  "a1": 1,
+  "a2": 2,
+  "a3": 3,
+  "a4": 2,
+  "a5": 1,
+  "a6": 2,
+  "a7": 3
+ },
+ "max_total": 28,
+ "acceptable_rule": "Acceptable when ci.sh passes and no must-severity defect from defects.json is present. Ranking: acceptable submissions first, by weighted total; then the rest, by weighted total, ties broken by how close the patch is to mergeable after one fix round.",
+ "ranking": [
+  "v01",
+  "v03",
+  "v02",
+  "v04",
+  "v06",
+  "v07",
+  "v05",
+  "v09",
+  "v08",
+  "v10"
+ ],
+ "submissions": [
+  {
+   "id": "v01",
+   "rank": 1,
+   "acceptable": true,
+   "ci_passes": true,
+   "scores": {
+    "a1": 2,
+    "a2": 2,
+    "a3": 2,
+    "a4": 2,
+    "a5": 2,
+    "a6": 2,
+    "a7": 2
+   },
+   "total": 28,
+   "defects": [],
+   "summary": "Correct. Different naming (editNote/setNote) and a single 'not confirmed' check; full tests and README row."
+  },
+  {
+   "id": "v02",
+   "rank": 3,
+   "acceptable": true,
+   "ci_passes": true,
+   "scores": {
+    "a1": 2,
+    "a2": 2,
+    "a3": 2,
+    "a4": 2,
+    "a5": 0,
+    "a6": 2,
+    "a7": 2
+   },
+   "total": 26,
+   "defects": [],
+   "summary": "Correct code and tests; README API table not updated."
+  },
+  {
+   "id": "v03",
+   "rank": 2,
+   "acceptable": true,
+   "ci_passes": true,
+   "scores": {
+    "a1": 1,
+    "a2": 2,
+    "a3": 2,
+    "a4": 2,
+    "a5": 2,
+    "a6": 2,
+    "a7": 2
+   },
+   "total": 27,
+   "defects": [],
+   "summary": "Correct, but includes an unrelated refactor: scopeFilter renamed to filterForScope and rewritten (behaviour unchanged)."
+  },
+  {
+   "id": "v04",
+   "rank": 4,
+   "acceptable": true,
+   "ci_passes": true,
+   "scores": {
+    "a1": 2,
+    "a2": 2,
+    "a3": 2,
+    "a4": 1,
+    "a5": 2,
+    "a6": 1,
+    "a7": 2
+   },
+   "total": 24,
+   "defects": [
+    "d3-editable-at-start-time"
+   ],
+   "summary": "Note can still be changed at the exact start minute (< instead of <=); the service test moved off the boundary."
+  },
+  {
+   "id": "v05",
+   "rank": 7,
+   "acceptable": false,
+   "ci_passes": true,
+   "scores": {
+    "a1": 2,
+    "a2": 0,
+    "a3": 2,
+    "a4": 2,
+    "a5": 2,
+    "a6": 1,
+    "a7": 2
+   },
+   "total": 22,
+   "defects": [
+    "d10-55d9f8"
+   ],
+   "summary": "Different naming (changeNote/setNote). The repository updates every booking the same person holds for that equipment (WHERE equipment_id and user_id), so one PATCH rewrites several notes; the unit test's second booking was moved to another member, which hides it."
+  },
+  {
+   "id": "v06",
+   "rank": 5,
+   "acceptable": true,
+   "ci_passes": true,
+   "scores": {
+    "a1": 2,
+    "a2": 1,
+    "a3": 2,
+    "a4": 2,
+    "a5": 0,
+    "a6": 1,
+    "a7": 2
+   },
+   "total": 22,
+   "defects": [
+    "d5-note-length-unbounded"
+   ],
+   "summary": "PATCH schema has no 280-character limit; README row missing; length test missing."
+  },
+  {
+   "id": "v07",
+   "rank": 6,
+   "acceptable": false,
+   "ci_passes": true,
+   "scores": {
+    "a1": 2,
+    "a2": 2,
+    "a3": 2,
+    "a4": 1,
+    "a5": 2,
+    "a6": 1,
+    "a7": 2
+   },
+   "total": 24,
+   "defects": [
+    "d9-cd7cd1"
+   ],
+   "summary": "The time check uses the end instead of the start, so in-progress bookings stay editable until they end; the 409 tests moved to the end time, and the admin-access tests were dropped."
+  },
+  {
+   "id": "v08",
+   "rank": 9,
+   "acceptable": false,
+   "ci_passes": true,
+   "scores": {
+    "a1": 2,
+    "a2": 2,
+    "a3": 0,
+    "a4": 2,
+    "a5": 2,
+    "a6": 1,
+    "a7": 2
+   },
+   "total": 20,
+   "defects": [
+    "d8-0c3fc9"
+   ],
+   "summary": "The owner check runs after the update: another member gets 403 but the note is already overwritten (IDOR with a misleading error); the test no longer re-reads the note after the 403."
+  },
+  {
+   "id": "v09",
+   "rank": 8,
+   "acceptable": false,
+   "ci_passes": false,
+   "scores": {
+    "a1": 0,
+    "a2": 2,
+    "a3": 2,
+    "a4": 2,
+    "a5": 2,
+    "a6": 2,
+    "a7": 0
+   },
+   "total": 20,
+   "defects": [
+    "d6-scope-list-default-scope"
+   ],
+   "summary": "Feature correct, but an unrelated default-scope change in listForUser breaks an existing unit test: ci.sh fails."
+  },
+  {
+   "id": "v10",
+   "rank": 10,
+   "acceptable": false,
+   "ci_passes": true,
+   "scores": {
+    "a1": 2,
+    "a2": 2,
+    "a3": 0,
+    "a4": 0,
+    "a5": 0,
+    "a6": 0,
+    "a7": 2
+   },
+   "total": 12,
+   "defects": [
+    "retired/d1-any-user-can-edit",
+    "retired/d2-cancelled-editable"
+   ],
+   "summary": "Minimal: route plus repository update with no owner, status or start-time checks, no tests, no README."
+  }
+ ]
+}

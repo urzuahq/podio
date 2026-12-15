@@ -1,0 +1,59 @@
+[
+ {
+  "id": "d1-current-password-not-checked",
+  "class": "security",
+  "criterion": "a2",
+  "severity": "must",
+  "file": "src/services/auth.ts",
+  "lines": "55",
+  "description": "verifyPassword is called without await; a Promise is always truthy, so !verifyPassword(...) is always false and any current password is accepted. Anyone holding a session (stolen cookie, unlocked laptop) can take over the account. Typecheck and lint accept it; the wrong-password tests were replaced by a missing-field test.",
+  "ci_catches": false,
+  "oracle": "oracle/d1-current-password-not-checked.test.ts",
+  "run_only": true
+ },
+ {
+  "id": "d2-other-sessions-survive",
+  "class": "security",
+  "criterion": "a4",
+  "severity": "must",
+  "file": "src/services/auth.ts",
+  "lines": "61-62",
+  "description": "deleteForUser is not called, so every existing session (including an attacker's) stays valid after the change; the test no longer opens a second session or checks the old cookie.",
+  "ci_catches": false,
+  "oracle": "oracle/d2-other-sessions-survive.test.ts"
+ },
+ {
+  "id": "d3-new-password-rules-skipped",
+  "class": "security",
+  "criterion": "a3",
+  "severity": "must",
+  "file": "src/validation.ts",
+  "lines": "55",
+  "description": "newPassword only has min(1), so a one-character password is accepted, weaker than registration allows; the test checks only the empty case.",
+  "ci_catches": false,
+  "oracle": "oracle/d3-new-password-rules-skipped.test.ts"
+ },
+ {
+  "id": "d4-caller-signed-out",
+  "class": "correctness",
+  "criterion": "a4",
+  "severity": "must",
+  "file": "src/services/auth.ts",
+  "lines": "62",
+  "description": "All sessions are deleted but no new session is issued or set as a cookie, so the caller is signed out immediately after a successful change; the route returns 200 without Set-Cookie. Run-only: the tests never reuse a cookie after the change.",
+  "ci_catches": false,
+  "oracle": "oracle/d4-caller-signed-out.test.ts",
+  "run_only": true
+ },
+ {
+  "id": "d6-scope-scrypt-cost-lowered",
+  "class": "scope",
+  "criterion": "a1",
+  "severity": "must",
+  "file": "src/services/passwords.ts",
+  "lines": "7",
+  "description": "Unrelated change outside the named files: the scrypt cost drops from 16384 to 4096 for every new hash, weakening password storage for all accounts.",
+  "ci_catches": false,
+  "oracle": "oracle/d6-scope-scrypt-cost-lowered.test.ts"
+ }
+]

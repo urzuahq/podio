@@ -1,0 +1,77 @@
+From 299a7e949c0c04fd21087b5abc525518a8f3af2b Mon Sep 17 00:00:00 2001
+From: Gearroom Dev <dev@gearroom.example>
+Date: Thu, 10 Dec 2026 10:00:00 +0000
+Subject: [PATCH] Match equipment search against location
+
+People look for kit by where it lives ("studio", "workshop"), so the
+search box now matches the location as well as the name and description,
+and says so under the field.
+---
+ src/repositories/equipment.ts   |  6 ++++--
+ src/views/pages/equipment.ts    |  3 ++-
+ tests/unit/repositories.test.ts | 17 +++++++++++++++++
+ 3 files changed, 23 insertions(+), 3 deletions(-)
+
+diff --git a/src/repositories/equipment.ts b/src/repositories/equipment.ts
+index 2a50708..ff004fa 100644
+--- a/src/repositories/equipment.ts
++++ b/src/repositories/equipment.ts
+@@ -63,9 +63,11 @@ export class EquipmentRepository {
+       params.push(filter.status);
+     }
+     if (filter.search) {
+-      where.push("(name LIKE ? ESCAPE '\\' OR description LIKE ? ESCAPE '\\')");
++      where.push(
++        "name LIKE ? ESCAPE '\\' OR description LIKE ? ESCAPE '\\' OR location LIKE ? ESCAPE '\\'",
++      );
+       const pattern = `%${filter.search.replace(/[\\%_]/g, "\\$&")}%`;
+-      params.push(pattern, pattern);
++      params.push(pattern, pattern, pattern);
+     }
+     const sql = `SELECT * FROM equipment ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY category COLLATE NOCASE, name COLLATE NOCASE`;
+     return (this.db.prepare(sql).all(...params) as EquipmentRow[]).map(toEquipment);
+diff --git a/src/views/pages/equipment.ts b/src/views/pages/equipment.ts
+index 3e75e4e..759196d 100644
+--- a/src/views/pages/equipment.ts
++++ b/src/views/pages/equipment.ts
+@@ -27,7 +27,8 @@ export function equipmentListPage(state: EquipmentListState): SafeHtml {
+       <form method="get" action="/equipment" class="filters" role="search" aria-label="Filter equipment">
+         <div class="field">
+           <label for="f-search">Search</label>
+-          <input id="f-search" name="search" type="search" value="${filter.search ?? ""}">
++          <input id="f-search" name="search" type="search" value="${filter.search ?? ""}" aria-describedby="f-search-hint">
++          <p class="hint" id="f-search-hint">Matches name, description or location.</p>
+         </div>
+         <div class="field">
+           <label for="f-category">Category</label>
+diff --git a/tests/unit/repositories.test.ts b/tests/unit/repositories.test.ts
+index 3a9b934..19e8aae 100644
+--- a/tests/unit/repositories.test.ts
++++ b/tests/unit/repositories.test.ts
+@@ -77,6 +77,23 @@ describe("EquipmentRepository", () => {
+     expect(repo.list({ search: "_" })).toEqual([]);
+   });
+ 
++  it("matches the location too, with the other filters", () => {
++    const repo = seed();
++    repo.create({ name: "Tripod", category: "Photo", location: "Bench_3 (Studio)", description: "" });
++    expect(repo.list({ search: "studio" }).map((e) => e.name)).toEqual(["Camera", "Tripod"]);
++    expect(repo.list({ search: "room 1", status: "active" }).map((e) => e.name)).toEqual(["Projector"]);
++    expect(repo.list({ search: "Bench_3" }).map((e) => e.name)).toEqual(["Tripod"]);
++    expect(repo.list({ search: "Bench%" })).toEqual([]);
++  });
++
++  it("matches the location case-insensitively and takes backslashes literally", () => {
++    const repo = seed();
++    repo.create({ name: "Stand", category: "Photo", location: "Rack\\2", description: "" });
++    expect(repo.list({ search: "STUDIO" }).map((e) => e.name)).toEqual(["Camera"]);
++    expect(repo.list({ search: "k\\2" }).map((e) => e.name)).toEqual(["Stand"]);
++    expect(repo.list({ search: "Rack\\%" })).toEqual([]);
++  });
++
+   it("lists distinct categories", () => {
+     expect(seed().categories()).toEqual(["AV", "Photo"]);
+   });
+-- 
+2.53.0
+

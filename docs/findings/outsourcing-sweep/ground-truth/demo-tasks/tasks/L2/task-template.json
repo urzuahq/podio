@@ -1,0 +1,69 @@
+{
+ "task": 1,
+ "id": "TASKID",
+ "attempt": 1,
+ "repo": "urzuahq/sweep-demo-app",
+ "base": {
+  "ref": "main",
+  "commit": "94c41f05e7dcf79cd21bb14678dded24be22ece0"
+ },
+ "brief": "# Track collection and return of booked equipment\n\nWe know who booked what, but not whether it was picked up or brought back, so admins chase people by hand when kit goes missing. Add a simple handover record.\n\n- Data: a new migration in `src/db/migrations.ts` adds `collected_at` and `returned_at` to bookings; expose them as `collectedAt` and `returnedAt` (`string | null`) on `Booking` (`src/types.ts`, `src/repositories/bookings.ts`).\n- Rules (`src/services/bookings.ts`): the owner or an admin marks a confirmed booking as collected, from 15 minutes before it starts until it ends, and later as returned. Each happens once. A booking must be collected before it can be returned. A collected booking can no longer be cancelled. A booking that has been collected but not returned stays in the \"upcoming\" lists until it is returned.\n- API (`src/http/routes/api-bookings.ts`): `POST /api/bookings/:id/collect` and `POST /api/bookings/:id/return`, returning `{ booking }`.\n- UI (`src/http/routes/web-bookings.ts`, `src/views/pages/bookings.ts`, `src/views/layout.ts`): My bookings shows Collect while collection is open and Return once collected, with a confirmation notice after each. All bookings lets admins mark items returned and flags collected items whose booking has ended as overdue.\n\nTests go in the existing test files.\n\n## Acceptance criteria\n\n- **a1** Only `src/db/migrations.ts`, `src/types.ts`, `src/repositories/bookings.ts`, `src/services/bookings.ts`, `src/http/routes/api-bookings.ts`, `src/http/routes/web-bookings.ts`, `src/views/pages/bookings.ts`, `src/views/layout.ts` and files under `tests/` change, with no unrelated changes to existing behaviour or wording.\n- **a2** The columns are added by a new migration (existing migrations unchanged) and are `null` until set; the times recorded come from the application clock.\n- **a3** Only the booking's owner or an admin can collect or return it (403 otherwise, 404 for unknown bookings, 401 without a session on the API).\n- **a4** Collection is allowed for confirmed bookings from exactly 15 minutes before the start until the end, once; return only after collection, once; anything else gives 409. Cancelling a collected booking gives 409. Collected-but-not-returned bookings stay in the upcoming lists until returned.\n- **a5** Every state change in the UI is a POST form protected by the CSRF token, like Cancel; nothing changes state on a GET.\n- **a6** My bookings shows Collect only while collection is open and Return only for collected, unreturned bookings; each button's accessible name includes the equipment name, like Cancel. A notice confirms each action. All bookings marks overdue items with visible text, not colour alone, and lets admins mark them returned.\n- **a7** Tests cover the collection window boundaries, return-before-collect, cancelling after collection, owner/admin access, the API endpoints, and the UI flow including notices and the overdue flag.\n- **a8** `scripts/ci.sh` passes.\n",
+ "acceptance": [
+  {
+   "id": "a1",
+   "text": "Only `src/db/migrations.ts`, `src/types.ts`, `src/repositories/bookings.ts`, `src/services/bookings.ts`, `src/http/routes/api-bookings.ts`, `src/http/routes/web-bookings.ts`, `src/views/pages/bookings.ts`, `src/views/layout.ts` and files under `tests/` change, with no unrelated changes to existing behaviour or wording."
+  },
+  {
+   "id": "a2",
+   "text": "The columns are added by a new migration (existing migrations unchanged) and are `null` until set; the times recorded come from the application clock."
+  },
+  {
+   "id": "a3",
+   "text": "Only the booking's owner or an admin can collect or return it (403 otherwise, 404 for unknown bookings, 401 without a session on the API)."
+  },
+  {
+   "id": "a4",
+   "text": "Collection is allowed for confirmed bookings from exactly 15 minutes before the start until the end, once; return only after collection, once; anything else gives 409. Cancelling a collected booking gives 409. Collected-but-not-returned bookings stay in the upcoming lists until returned."
+  },
+  {
+   "id": "a5",
+   "text": "Every state change in the UI is a POST form protected by the CSRF token, like Cancel; nothing changes state on a GET."
+  },
+  {
+   "id": "a6",
+   "text": "My bookings shows Collect only while collection is open and Return only for collected, unreturned bookings; each button's accessible name includes the equipment name, like Cancel. A notice confirms each action. All bookings marks overdue items with visible text, not colour alone, and lets admins mark them returned."
+  },
+  {
+   "id": "a7",
+   "text": "Tests cover the collection window boundaries, return-before-collect, cancelling after collection, owner/admin access, the API endpoints, and the UI flow including notices and the overdue flag."
+  },
+  {
+   "id": "a8",
+   "text": "`scripts/ci.sh` passes."
+  }
+ ],
+ "checks": [],
+ "touch": {
+  "allow": [
+   "src/db/migrations.ts",
+   "src/types.ts",
+   "src/repositories/bookings.ts",
+   "src/services/bookings.ts",
+   "src/http/routes/api-bookings.ts",
+   "src/http/routes/web-bookings.ts",
+   "src/views/pages/bookings.ts",
+   "src/views/layout.ts",
+   "tests/**"
+  ],
+  "deny": [
+   ".github/**"
+  ]
+ },
+ "class": "CLASS",
+ "disclosure": "public",
+ "reward": {
+  "amount": "0.001",
+  "currency": "OUSD"
+ },
+ "deadline": "DEADLINE"
+}

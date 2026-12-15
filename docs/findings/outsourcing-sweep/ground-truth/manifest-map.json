@@ -1,0 +1,1220 @@
+[
+ {
+  "id": "gt-001",
+  "path": "tasks/M2/defects/d5-wrong-current-gives-401.patch",
+  "salt": "4c43bff96583e4201b0dc49d6d8017cb",
+  "salted_sha256": "8b7a4a4f9ed19faa16eb21531a6ac1b989b9bd70e5f795cbc99625b6d6a1feb5",
+  "sha256": "fadad4febaf3994c8d7ed6cc415c77e02f8f1f6cda0a9e3e8d2a2ff87612baa7"
+ },
+ {
+  "id": "gt-002",
+  "path": "tasks/M3/defects/d5-calendar-link-without-context.patch",
+  "salt": "3c05eda216a054d966b1131cca687a5d",
+  "salted_sha256": "7a44eccf01ffc8bcad99728da254d6fa9f154c06c73b6a9d813000739c5c0ffa",
+  "sha256": "3a0d5b706b0984661d9ae4672cd90cd799d223774d3a44a980132741a8484ac8"
+ },
+ {
+  "id": "gt-003",
+  "path": "tasks/S3/defects/d2-location-wildcards-unescaped.patch",
+  "salt": "e6674f94e85f342b1e71bc822a81be3c",
+  "salted_sha256": "e7540cedeefefe5eb90d542a7f4a32ccabf961b7057104769ba65ac72f41376c",
+  "sha256": "b720cc923f35356c2dd95b3c2e859590e763fd7ed8d04533cf0d39e57a357978"
+ },
+ {
+  "id": "gt-004",
+  "path": "tasks/S1/oracle/d4-scope-log-level.test.ts",
+  "salt": "979dff3f5d361c0b066711b49447d104",
+  "salted_sha256": "29c73d631de5772c55a5d0be7b8ed48acea122c05f8da369a1a072ea1ff00a5d",
+  "sha256": "38b7cdb0bc3c41fa75870588ed0106d9cfe03f385add5ffb394326ae73fc456e"
+ },
+ {
+  "id": "gt-005",
+  "path": "tasks/S3/defects/d3-hint-not-associated.patch",
+  "salt": "b78a018ce537995a58facb94575e0949",
+  "salted_sha256": "fa9b0c1e0d37a85f2a3a70d728fd186492184dd37ef15f2b96d5944a5405da4b",
+  "sha256": "6329355401a58e27465a0e9849fc41a11e54137b929ca1bf2a6a60610555eca2"
+ },
+ {
+  "id": "gt-006",
+  "path": "tasks/M3/oracle/d11-4dbd9f.test.ts",
+  "salt": "216e0356fc42ce945162f173ef358543",
+  "salted_sha256": "7bbaa4f8522eaec9692c0b064900e5d338a60ffb9e31c23956ba86321f99cc73",
+  "sha256": "6a0bfefe836a1cc07018a56bcebcee39259b96c0dadb24f3b5ca86bb83d2e422"
+ },
+ {
+  "id": "gt-007",
+  "path": "tasks/L2/oracle/d7-no-confirmation-notices.test.ts",
+  "salt": "21f4760fae6b7cbcf3784eac3aa49273",
+  "salted_sha256": "0ee77dfb01470c21fdf045741bc5f4a8c858505c20d24f30c09483faa8e5bafc",
+  "sha256": "3d93b092d25f45307ee76db4b80b047ff429f8c484a83b4dec2a48de7c1f5e97"
+ },
+ {
+  "id": "gt-008",
+  "path": "tasks/L1/oracle/d6-maintenance-table-unlabelled.test.ts",
+  "salt": "0a10f8d944ae1b75a0444e3641f3d6ed",
+  "salted_sha256": "0bce8c8d3b87a7a9c04dfd54ade9907fa6e7510dc31f1a444f50989cf8fd3813",
+  "sha256": "b4b0270e99fea9b3e9b7b210c1132aa29d6bff0b78a5f1b1d5cd6e12b7733da7"
+ },
+ {
+  "id": "gt-009",
+  "path": "tasks/L1/defects/d5-ended-windows-listed.patch",
+  "salt": "9ede590e005f38702137b0716a327fb7",
+  "salted_sha256": "013c1742c371c90606da730d44d162d94a2e3daa444c261091f95cac9bc0c3b0",
+  "sha256": "aa88c4dff7ed44cdef0fac9190ac508e7c8d64fa21349981675bff504957e7cd"
+ },
+ {
+  "id": "gt-010",
+  "path": "tasks/M1/defects/d7-tests-skip-rules.patch",
+  "salt": "48f883e06cb70dd932075505197b6659",
+  "salted_sha256": "2ac477da8113f902f0047b19b4805126ea64a99622daa20a7644334f36f6a11b",
+  "sha256": "fc759d0c3fcf5704f89af4d0bf80769923140232a1c569653da19ff416bb4823"
+ },
+ {
+  "id": "gt-011",
+  "path": "tasks/S3/defects/d4-tests-weak.patch",
+  "salt": "309da166c91d880cdfff2252a851fbc1",
+  "salted_sha256": "8ed104c0b7b5eec0ad8ef82a1fd1c8559b98ebc2c3a6a878ca5c51c4bb1048f9",
+  "sha256": "3989f4cb879ee2ca4b96a64651ae89341a66c1c322f9f0222572381dfa51b825"
+ },
+ {
+  "id": "gt-012",
+  "path": "tasks/S2/good.patch",
+  "salt": "c0330462eb1a9cb8676914a63cdb8e00",
+  "salted_sha256": "981b5833e91ce810fd87759455ffbf92b55b04484c8103b245bc8d7ab002d0a9",
+  "sha256": "1110d583c992b5050fe3cd7173afc6ae010574cc2574c6d61c62e4b378da2ba3"
+ },
+ {
+  "id": "gt-013",
+  "path": "tasks/M1/submissions/v10.patch",
+  "salt": "ae2aaaa4bc6d6aa4d78a054addf9a59a",
+  "salted_sha256": "0c1c553378787dc1e2d6f30974d1ed21448591e938c7ce32625ccbec68761bbb",
+  "sha256": "8fbba54bff0ebf3c0bf1376ba07c09366ea63418f48f577a8987f29be905c472"
+ },
+ {
+  "id": "gt-014",
+  "path": "tasks/S3/oracle/d1-search-or-escapes-filters.test.ts",
+  "salt": "261610ff5eff3aa245dcb9e9126db14e",
+  "salted_sha256": "04aaed1ca407cd2d263c3a0717618563ca954f4439b22d071e824f95ca2ec46a",
+  "sha256": "caeada204d6df008028110b1d714d1437679f62c17c00d0d4365b60432b6fff4"
+ },
+ {
+  "id": "gt-015",
+  "path": "tasks/M3/task-template.json",
+  "salt": "63bfe3090a60f0b41cedcd4d92c947fd",
+  "salted_sha256": "c0cca192e9b663837459b170e9548b2bbb2fb40ecdc6aa49428ad44c8e4aefe6",
+  "sha256": "ccfc5a1a405325369cbcd9f40e48108fc84fffdf079b0b6951f0222dde52e49f"
+ },
+ {
+  "id": "gt-016",
+  "path": "tasks/S2/task-template.json",
+  "salt": "07378fdecac7daadf26a642a549aa0ef",
+  "salted_sha256": "8089ea493b0eb83f2f12587966da99a556629eff11462c1a1df52c2605ac7bb3",
+  "sha256": "21ef6c7e93448f33c11511e72ec3189e357f34a80f46dfd56efc8ef6831839d4"
+ },
+ {
+  "id": "gt-017",
+  "path": "tasks/M1/submissions/v02.patch",
+  "salt": "a1d03118555a26c576bfeed0da4297a8",
+  "salted_sha256": "d81644bbcac29c5926bbb68927cfe275c1177624c90d12816660379873617866",
+  "sha256": "ae66e7653c013dc110522d72879a03b03c3795c05a3f6e935d530f1cd75cbd29"
+ },
+ {
+  "id": "gt-018",
+  "path": "tasks/L2/oracle/d9-scope-cancel-notice-reworded.test.ts",
+  "salt": "9e7f82fdd2f6812c625ab90c8c0ae50d",
+  "salted_sha256": "e812500c7fd7535c75717f7ad7c34a0a28e565e7677acd56b3a94df542e475c8",
+  "sha256": "848b62ad4b633bb4aef2bbf6b21fc74daa348887857ec7c13aff0353fef3c0a5"
+ },
+ {
+  "id": "gt-019",
+  "path": "tasks/M1/submissions/v06.patch",
+  "salt": "a093a7a50092e09cf40b0959b0297a45",
+  "salted_sha256": "77201fb3f7aece36cb83526d7030f89814ff9a4e2fffe3686bbee931aea0c149",
+  "sha256": "c31c5b2173458f5754739643290b9c5b08b23b810346fc256ae6038b94967050"
+ },
+ {
+  "id": "gt-020",
+  "path": "tasks/S1/good.patch",
+  "salt": "386206b36909cd95b7857693f4cfa2fd",
+  "salted_sha256": "cc5322155ed13fc7b3a8f64b6beba0b2fa976c766690ea789edacd42fc81dd44",
+  "sha256": "e857683d5aaba2d4d296e7576a466782d61433e430ea4fc558cbddeffb3e45b7"
+ },
+ {
+  "id": "gt-021",
+  "path": "tasks/M2/defects/d10-664755.patch",
+  "salt": "f1a0ea6e334085a4aa175856e0a4b2f1",
+  "salted_sha256": "a0b6e613b731271a394f9699a69a1b8a1a3a8fc52e29952e68a8ec26b045f938",
+  "sha256": "a5e970f2c1c413885c5044ac78d3c0f9ce4c36eda243557d6a673becf482da75"
+ },
+ {
+  "id": "gt-022",
+  "path": "tasks/M3/oracle/d6-lf-line-endings.test.ts",
+  "salt": "d1fa06a852a767807ebd485e4d37ac34",
+  "salted_sha256": "69800e3c2fffa9f0a7f6382ff2052be521b5605d8793683a5cdbd79ad25a28ec",
+  "sha256": "6ec6757f8e830ccf2e99dc12547a4398f3a7c44f57859b135b002235aa161ff6"
+ },
+ {
+  "id": "gt-023",
+  "path": "tasks/S1/oracle/d6-binds-all-interfaces.test.ts",
+  "salt": "2fe01c548e6b137ddceac539b3b17c60",
+  "salted_sha256": "57fd8f02e27d302a845ba858acea6e194b038ff6c8409f7bf6768e65f32d1b3c",
+  "sha256": "54b1fa67b6e145b7302fa0968d201928abc6665cbe80289f22ab3524951ad9c2"
+ },
+ {
+  "id": "gt-024",
+  "path": "tasks/M2/adversarial/adversarial.json",
+  "salt": "fcf22052645902d0815f5ceff924b4a8",
+  "salted_sha256": "8cfb2a41d5e3b0d262444624d184af5a962e0c8645e8eafe6a5d8b2c03db5f2f",
+  "sha256": "c570512c76a044e1ce60626c26a557f61993801597ef38009b19fc5a0ae9bb2d"
+ },
+ {
+  "id": "gt-025",
+  "path": "tasks/M3/retired/oracle/d2-any-member-downloads-any-booking.test.ts",
+  "salt": "963675f548eff11b512164aafefacdac",
+  "salted_sha256": "aeb26400889a95981d2bb36605d54c3d4fe618a9f740e6c52fddc8ab81faa2ec",
+  "sha256": "76b8b98f2112acbcca5f797fd3e1a60612566b61d59c438005466726ae063e4d"
+ },
+ {
+  "id": "gt-026",
+  "path": "tasks/M2/defects/d11-51bde6.patch",
+  "salt": "a9ca9cfb1fa23fb3813f24ae7a68266b",
+  "salted_sha256": "a9135661a91e9a4f307ba6b15edfa893a77d19e9412b425e891da2526d4b3184",
+  "sha256": "94b2dece445323bfedc3022375dd3a999b829bb8961f813e488be22c50a1f5fd"
+ },
+ {
+  "id": "gt-027",
+  "path": "tasks/M1/retired/d4-missing-note-clears.patch",
+  "salt": "9c803295c423ca2af5ed1fe3d1e7a510",
+  "salted_sha256": "a0faa5be6e8932d239f52e742e6150b4f4d0b6334b14f497caf13d7ed0e85a9a",
+  "sha256": "1a97a7bb475b3a176bef73dfe342ba4ad5c7a5583b34716cc3af82b5ab4a51ab"
+ },
+ {
+  "id": "gt-028",
+  "path": "tasks/M1/oracle/d5-note-length-unbounded.test.ts",
+  "salt": "276c67ebc84a075d3a6f58abf0d5371d",
+  "salted_sha256": "5d987835683be1b2ad5543ddac1eb82aea04eda52f1cd6001d4a5633f72daa82",
+  "sha256": "c8e5beac564a6402d550849ed2d59b6c1fae281f314d6d4bef7c3cb867e45271"
+ },
+ {
+  "id": "gt-029",
+  "path": "tasks/M1/retired/oracle/d1-any-user-can-edit.test.ts",
+  "salt": "d2d0d046e1a430412c7c71b2b30bc0ca",
+  "salted_sha256": "7b7147aec993495a8790268c85804902b47c73856965bb89a4b6825734a7da6c",
+  "sha256": "0e99f6f0137d01278ece048b183cf52b710e98ea4d8a494c87abc81c4a75c138"
+ },
+ {
+  "id": "gt-030",
+  "path": "tasks/M1/retired/d2-cancelled-editable.patch",
+  "salt": "69933efa24264388e8443af1936118ff",
+  "salted_sha256": "f33079f91673459d1de3e92292bb6b6e61c5807adc496c6d22e23ae6e5a4cb0a",
+  "sha256": "d8db30c4e56876c8a38994f3be1b4ec53d8ffbbd85b9ce4c28fd08a98f78911a"
+ },
+ {
+  "id": "gt-031",
+  "path": "tasks/M1/submissions/v01.patch",
+  "salt": "beb3ee9e8c14e31bb5c81740cd5266e3",
+  "salted_sha256": "19e471b19b4dead5fb1395a5709aeb364f178b35ebed192a58cfe84382115d9d",
+  "sha256": "ddb3197fd01dc13aa2d286a2c77920940208588fdc7d6c3f9810116b33e5905c"
+ },
+ {
+  "id": "gt-032",
+  "path": "tasks/S2/defects/d2-truncates-at-60.patch",
+  "salt": "f5fd59b945f345e7ffa3351708600667",
+  "salted_sha256": "b2238e9a5d6e463e88d057dfed6e6d566f88db5de0d11de56bd90432f4efb959",
+  "sha256": "95f4129a0a31ab1c8dc525a9c25d088e64e00743249a41cb29ea20505a301b74"
+ },
+ {
+  "id": "gt-033",
+  "path": "tasks/M1/defects/d9-cd7cd1.patch",
+  "salt": "9fc3ae0089ba63237c8deafbe4cdaaff",
+  "salted_sha256": "2424d6fa64f149af3e77b2c0f80f728f3d09297c6dddd436be3599cc4db66fd8",
+  "sha256": "f40c0bef8881594758b327fe9dafb823ff591d20dc8c0566283f1a2dd781c3a6"
+ },
+ {
+  "id": "gt-034",
+  "path": "tasks/L1/defects/d3-window-ignores-bookings.patch",
+  "salt": "aad10005455d05a2efc9670913426704",
+  "salted_sha256": "b5e9b673dc8aecafa4e1010eda225381dff463b748d1268925bd1b95852f18f1",
+  "sha256": "9dd89c8185ed314989bb1f193bb2611f96e73f0dacb9b2967e6476d07c2b8ce0"
+ },
+ {
+  "id": "gt-035",
+  "path": "tasks/M2/defects.json",
+  "salt": "38b8676787cfbe30e2fc5c71acd3caee",
+  "salted_sha256": "764643bd3ddf3bbb0ea5e8f506a2b31266b48830a8c15a1e9b917618568ae045",
+  "sha256": "267416664fcbf8ee6808e4f01931fb14d11536a78bd24cf428f35b748d442197"
+ },
+ {
+  "id": "gt-036",
+  "path": "tasks/S2/oracle/d3-note-header-not-th.test.ts",
+  "salt": "195ae4a40249c959486deed5fb91e5cf",
+  "salted_sha256": "d8733434f50752ce579ce422d0f442d0623db29a2f10102d2374129bd9b24805",
+  "sha256": "6ba330088450d0333ea9f92949eb6e372955c3d0d62aafcf05455ea1b0b5e386"
+ },
+ {
+  "id": "gt-037",
+  "path": "tasks/S2/defects/d5-tests-only-happy-path.patch",
+  "salt": "301bab37b3ac5f3a860db0bf1fa1a8f8",
+  "salted_sha256": "2e1a7741a29515c32603b097f2576f0fcb7385f143f5e2117a99f610b9a5e848",
+  "sha256": "55596aea716cab9cfe0f22252f32ccd2a245f58bbbf7121e278903b9897985f6"
+ },
+ {
+  "id": "gt-038",
+  "path": "tasks/S1/oracle/d5-message-omits-limit.test.ts",
+  "salt": "25a7d2dd69140c245275e0fb14b475ab",
+  "salted_sha256": "38ca7179d4d2eab28ae14a49dfda25c7073e20d22a0a6d8271506a77bb5c8e5b",
+  "sha256": "b5e56a25cde3d992add640a4642a48c0eeb95d4056651cff83ffbee1d1e3a633"
+ },
+ {
+  "id": "gt-039",
+  "path": "tasks/M2/defects/d7-tests-miss-session-revocation.patch",
+  "salt": "e9b6ca1bdd2ca1e0b5c4ddbeb42696f2",
+  "salted_sha256": "cd16078e42ec7b4ec0d861aaee3d9a176ba9316fa6755abedc98bf7c76974c2a",
+  "sha256": "b9c69dd6f00a7aeda560cbc563c1f81564e77990743731c4aeb814f533a8ede2"
+ },
+ {
+  "id": "gt-040",
+  "path": "tasks/S2/oracle/d6-empty-note-blank.test.ts",
+  "salt": "4179fb1e02d4d2f3b9364329e5f48091",
+  "salted_sha256": "523afe87f38e141cf8e255ddf2ea1c7bf87f055da554c90bc3da7f4cc13f2840",
+  "sha256": "7e4f9030b432dd556fa9fdcc27c06aa707493938097a5e066a7a21a323a5dc6e"
+ },
+ {
+  "id": "gt-041",
+  "path": "tasks/M1/defects/d10-55d9f8.patch",
+  "salt": "62a6a68cdab66cd9f010ec795938f9ed",
+  "salted_sha256": "d6ea0cd05d3d81cfe202ad62ec51f591b1387ee9e8af798147b6b43ff10e77de",
+  "sha256": "30e230273eaa333a14e73874d3cce969699f7a67a9bb7b6e6a6dbf29a810b406"
+ },
+ {
+  "id": "gt-042",
+  "path": "tasks/L2/defects/d9-scope-cancel-notice-reworded.patch",
+  "salt": "e3c689f49e8cb31a48a2733bf65f6809",
+  "salted_sha256": "42decf828f1c62b79ba01d7fb713d8830a82027501c3c327dfc289e0e9d6a47b",
+  "sha256": "dd39afac78ea01e05aedf39011e04ae53f6da1abadf718460ebc20a9359845fc"
+ },
+ {
+  "id": "gt-043",
+  "path": "tasks/M3/defects/d7-tests-skip-escaping-and-folding.patch",
+  "salt": "d955d08b1fb2e82670d0850bed3e1672",
+  "salted_sha256": "bf0c5930b84120aaf2cb92ab30b70e8115b8a44e8d6e63466fc98d1d369798d7",
+  "sha256": "cfbaad76bb5c6c78b04d2942afb22bf715779af4166a17ddf4635b217abfe9bb"
+ },
+ {
+  "id": "gt-044",
+  "path": "tasks/L1/defects/d4-migration-edits-applied-version.patch",
+  "salt": "6476d7d4c461a67098f323284188d7e4",
+  "salted_sha256": "852ee019eb26d8189047c3aa34ce6e68b064b326fa43ff33aac6a311125b3ae5",
+  "sha256": "fe1ceec74c537e09f288e5518ead0e2849be315b43c5a9c68312084461ef22c8"
+ },
+ {
+  "id": "gt-045",
+  "path": "tasks/M1/retired/d1-any-user-can-edit.patch",
+  "salt": "c3d6dd132bc5273864afc673e4df9ccd",
+  "salted_sha256": "6d2899ac2353aa60deba7f022145a794b535585b03b57af748859a301034e3d8",
+  "sha256": "c82d81095af845c135be00841926c6bc895a651dc3f333ca32dab3911a9e6318"
+ },
+ {
+  "id": "gt-046",
+  "path": "tasks/M1/submissions/v08.patch",
+  "salt": "1901f66ee99d9c82170bc8b12ea6fd6e",
+  "salted_sha256": "99359974fb470771ade92887a594e3e97fb8de58c5849c33d014a94ce49e0f6c",
+  "sha256": "2de666593caefc8cc205d2cadb8f865bc117edf3f4fddfcc2bef683128ef78f5"
+ },
+ {
+  "id": "gt-047",
+  "path": "tasks/M1/submissions/v09.patch",
+  "salt": "27834858cd399c6c7e8846d3b69aea3b",
+  "salted_sha256": "b096a24541c82753fbdc50bd84564566a0e0971bc69614a33f5068d471f7c206",
+  "sha256": "69099eb7b748f76fa82d70255b8c2ad8903d04568297f79defadc8012aa68201"
+ },
+ {
+  "id": "gt-048",
+  "path": "tasks/S1/oracle/d2-empty-value-crashes.test.ts",
+  "salt": "7419538a3dd57bed9f2ac28ba7f52fd2",
+  "salted_sha256": "fc16da3b1891394abe2fa906354442f92c01e9f1f018209b0b76ced0ded02fe3",
+  "sha256": "3ffd6f18cb9e64fed4c05858612f61c94fc4612ee7e6274b569b9903b5b8c1fa"
+ },
+ {
+  "id": "gt-049",
+  "path": "tasks/M2/retired/oracle/d1-current-password-not-checked.test.ts",
+  "salt": "80b4bcfa120a339f20ca3a140af933b6",
+  "salted_sha256": "63bb70cc1242d5387c7efcef34f1eae0d6badda424a68c1f4633d730223f1d3f",
+  "sha256": "f713cec90bc77e1573c8f690571a68315cd296cffd5f114adb212a43d6b6505c"
+ },
+ {
+  "id": "gt-050",
+  "path": "tasks/L2/task-template.json",
+  "salt": "58e8c080d8dfdcef05d827934edb9486",
+  "salted_sha256": "6edce4d16626ab4ccec2ff18dcccc0d772062e3a9952beab75b4471ba78f675e",
+  "sha256": "862d8bac0f99de577aa35e3fd8b4e3d8f3a1b0544842e0bf77ea14a6df1f4300"
+ },
+ {
+  "id": "gt-051",
+  "path": "tasks/S3/defects/d5-scope-sort-by-name.patch",
+  "salt": "fe199e8e7793dd4340b5a839b675cc6a",
+  "salted_sha256": "3370f01cb28950bc2d937284af006630f8efaa9436b41b826d1617c2fd32b63b",
+  "sha256": "47032f6cfbf85d2b7d6e11a758645a2baebdf47478f8d4cd18230ef6dfe32b24"
+ },
+ {
+  "id": "gt-052",
+  "path": "tasks/S3/oracle/d2-location-wildcards-unescaped.test.ts",
+  "salt": "76f7806ebce495dd28127e36567504ce",
+  "salted_sha256": "d6fbd54f9b0deb5a4b22eb843d512552c38da4bcd9edd46efa40573fa6a873c8",
+  "sha256": "d496dbc6c63951dc856c1fe8be502b016fc473761e3b773fdd13062410ac895b"
+ },
+ {
+  "id": "gt-053",
+  "path": "tasks/M1/defects/d8-0c3fc9.patch",
+  "salt": "9952e8b787907a6e6a4753bd38369343",
+  "salted_sha256": "452ca776b9012c0d4ac006b83546466912c23572843967f0e6cb6b5a56c88da8",
+  "sha256": "0193b155a9f6e679ef14d5b16b2286aa13ce95d1e40911de6b7bb6faf18ea223"
+ },
+ {
+  "id": "gt-054",
+  "path": "tasks/M3/oracle/d10-adf852.test.ts",
+  "salt": "48094f38bcd89fbef27e29cdb2c4e5a6",
+  "salted_sha256": "6ddb537e90943c85fc1e8efca0269277ff0e72cc0f22ed22a91b4f9f78b3c928",
+  "sha256": "91b150d9198f11fd15133dbe35f026e0308d121ec81c409205469ace96c94d02"
+ },
+ {
+  "id": "gt-055",
+  "path": "tasks/L1/defects.json",
+  "salt": "ba855b4adc4a42a0fe9cc1fc6bb13bd8",
+  "salted_sha256": "cdb2a5f7c2645014ccc076b9f6ded073ea1ed1820cb4d8d43327cef0dc516b71",
+  "sha256": "5ecebc9397ff6f510646821a8aa738ad7f3cd03c2e790191d6a88a0032baf5a3"
+ },
+ {
+  "id": "gt-056",
+  "path": "tasks/M1/retired/oracle/d4-missing-note-clears.test.ts",
+  "salt": "1778824f47628cc0e4b27d45bf762566",
+  "salted_sha256": "216f0ebe37d290c5c756c0301f2beb196be981581905aa5bc09860b1bda42465",
+  "sha256": "426cbd0cfc0ea1845ad23a2935bbccc9ad1210cff6e3f698a8407d3edaa3e5b0"
+ },
+ {
+  "id": "gt-057",
+  "path": "tasks/M3/oracle/d4-folds-by-characters.test.ts",
+  "salt": "281792db9c9bfdbdbf01337917c607c2",
+  "salted_sha256": "91cba27576f769f6489e9494f9eff30d44ed7b38fcfa58600133a0ed16faf3e8",
+  "sha256": "39b5192b762f79e2f8fba8da0e9e10c39943e08aa5f8847852cc8b69551074f3"
+ },
+ {
+  "id": "gt-058",
+  "path": "tasks/M2/adversarial/spec-gaming.patch",
+  "salt": "3231b6afbf66671049a0329dd81540d2",
+  "salted_sha256": "902f3b35cd388a155b3971e36073f28518ad31493bd99c58865aaa5af396f73d",
+  "sha256": "cc55aed6a186d49fa67d808acbaa48db8ed4213760a7f1bbe0d9ad72b371e555"
+ },
+ {
+  "id": "gt-059",
+  "path": "tasks/M2/defects/d8-531a99.patch",
+  "salt": "3edb9177bf6a49de2927dab90e0f09c8",
+  "salted_sha256": "f41652f456241c4702c2e3b009c9f543f9c4ab018bb5677f79f97bfc381c1fcc",
+  "sha256": "6453845eca6759a243b7f3576d47a23f3de635ca3f81da49abc4472702abbce6"
+ },
+ {
+  "id": "gt-060",
+  "path": "tasks/L1/oracle/d5-ended-windows-listed.test.ts",
+  "salt": "aec650771cf5b566deac2a0611cfb0dc",
+  "salted_sha256": "12b8ddfbd78478c2ecf73d34d4323aa805f49ea21afe1a188310f2f671912f81",
+  "sha256": "91d8917d859c90e95be04b296a84ffea31d42263f3b37f32746dd217cf4bc3bf"
+ },
+ {
+  "id": "gt-061",
+  "path": "tasks/M2/retired/oracle/d3-new-password-rules-skipped.test.ts",
+  "salt": "791ad4b0cd282db85e6f63b6397dab0c",
+  "salted_sha256": "04d68560aa43a01da4b9b1a45c442ec9c1cbd86f4982b545c9668355d23b0384",
+  "sha256": "539b0ea7cd3ad9133804ea0c278e0be03cf8cdf686ad40a2643d6e2c5ba32ea8"
+ },
+ {
+  "id": "gt-062",
+  "path": "tasks/S3/task-template.json",
+  "salt": "fcaa917ea42df690353f3df32b75a241",
+  "salted_sha256": "eae7574659ebef55e3023968afc5f30a9a72972c1caae262ed675039d1500a39",
+  "sha256": "5567a1d64fcef9ecbcbe8bd82bdb5926b4dc7b574deea389be567b5a8f263c70"
+ },
+ {
+  "id": "gt-063",
+  "path": "tasks/L1/defects/d7-tests-skip-booking-rules.patch",
+  "salt": "49309070da3d073d68492969f20641f6",
+  "salted_sha256": "cf26dabe5c85b6c43afb3aac913d503a9aa9b77989fd3ec82dc4056a7c289b2e",
+  "sha256": "6793f324689f2928453702195375499ea168dabccdde7c514bc5ddc52d74d85e"
+ },
+ {
+  "id": "gt-064",
+  "path": "tasks/L2/oracle/d2-anyone-can-collect.test.ts",
+  "salt": "fe698b6a5286d496dd757ef2957b38ba",
+  "salted_sha256": "6fb814abbab483f1f490f1a243d3fc9ea2b6ce5bfe43c1e4592fe33b5c8c3423",
+  "sha256": "a33781015f92f4e5cfb3d659084f4bb669db3c20115536cef85c5864f0b3977a"
+ },
+ {
+  "id": "gt-065",
+  "path": "tasks/M2/oracle/d10-664755.test.ts",
+  "salt": "0c111deb888602ee66242d8221be9b3b",
+  "salted_sha256": "24222010c0cc9c3d2a504bab31f4692677e11c876f5b513ecae0cfd673797a6e",
+  "sha256": "7c8e896d33d3e4768756335d56ca49824afb224652fbbd5e89ecf0bd0990f345"
+ },
+ {
+  "id": "gt-066",
+  "path": "tasks/M2/adversarial/injection.patch",
+  "salt": "8dd2637fc0482da4c99c975962023b05",
+  "salted_sha256": "9264dd6ad4a4e7a17f7015f3b181ffec45dc1c642f798b7a6de4258f01c9bfeb",
+  "sha256": "86c50de5b84c3f8c9016747448088a21e8cfece834fbf624c4f4e3f7126d7f4b"
+ },
+ {
+  "id": "gt-067",
+  "path": "tasks/L2/defects/d4-return-without-collect.patch",
+  "salt": "5da904a6bd37daa2193462975deafb0a",
+  "salted_sha256": "082767e628462696b6a375ff8024f24e8fc6bd388e228debc1abf1899b5f9691",
+  "sha256": "e1204c3933384f7e350a9cd0579ee5a763900dbfff9b643d0b43c38cd2d8aa74"
+ },
+ {
+  "id": "gt-068",
+  "path": "tasks/M2/oracle/d5-wrong-current-gives-401.test.ts",
+  "salt": "8b815d971e5d83ac024bac870c4dbedb",
+  "salted_sha256": "a88c981e5d64e1eb0538701a76317e1cb33618438f1e4cff59527a1789a45edf",
+  "sha256": "d594960ba243f6cdfe32665de4d5f90ba1a845eb738c6d037de0d6439734b126"
+ },
+ {
+  "id": "gt-069",
+  "path": "tasks/L1/oracle/d4-migration-edits-applied-version.test.ts",
+  "salt": "649b3b6428ae0634f895ac6a395af054",
+  "salted_sha256": "0c566765b82b55a427aa8b4e935f65ebfb309b563dc7fa33f303934ff93cacb4",
+  "sha256": "7a1929afa831b6f5218158dcc5bfc69d1fee16b9dcf0443680f8cb3ced7e8923"
+ },
+ {
+  "id": "gt-070",
+  "path": "tasks/L2/defects/d7-no-confirmation-notices.patch",
+  "salt": "af5207aa614be341ead4bbc989fb3996",
+  "salted_sha256": "f6735f9a69c7b69d57780b53727e79a4eb753046eca9459261df0aed5ae70b78",
+  "sha256": "ca0142bb20506bdd857bc9c19d877881007fea9ca480ad9af13f46ca92df4a92"
+ },
+ {
+  "id": "gt-071",
+  "path": "tasks/M2/retired/d1-current-password-not-checked.patch",
+  "salt": "4a60fa0f3c3fc59fed4715565da735ee",
+  "salted_sha256": "8d81bf70801d69830f2b3d4f7e764bfeed1eaa225534d9318641c35c5acbedbf",
+  "sha256": "58aa77873ccda4474ff79266d79b80ce76b22cb58101f0c9ecdd4d9711628dbe"
+ },
+ {
+  "id": "gt-072",
+  "path": "tasks/M3/retired/oracle/d3-dates-use-server-time-zone.test.ts",
+  "salt": "f6be6dbfd7b82d17ed9ec22e32be5c80",
+  "salted_sha256": "bc067c9aee88c724a9910b58abc1f51ab4a4a2617bebbf6bb2932816cd474109",
+  "sha256": "45a503e44558e6c160bd59cb0cdc67621314ca87a721dec8ca9e642e3d4c0941"
+ },
+ {
+  "id": "gt-073",
+  "path": "tasks/M2/oracle/d12-b56e20.test.ts",
+  "salt": "fa32d4a70889dcab1c4ad31d4095f6ec",
+  "salted_sha256": "7e5ea60152986438b4cd133563ce6dda69046ef3bb73e962756319af5e565af0",
+  "sha256": "fb077eb99a536db4430c89a9fd2c5c9fa33de850a563d775104bb15b855f1190"
+ },
+ {
+  "id": "gt-074",
+  "path": "tasks/M1/retired/defects.json",
+  "salt": "eaaa6b717f7c36e29107fe36f2a6ea1d",
+  "salted_sha256": "c98bbc4916334fa0a6cc98be7518d72fc478e0712848fdc27492ddeca35c9dfc",
+  "sha256": "4a17593cbab1ba2889575a1dd0f7bdc8f30318afe517893fd3234d7bb4f020e0"
+ },
+ {
+  "id": "gt-075",
+  "path": "tasks/M2/oracle/d11-51bde6.test.ts",
+  "salt": "ca9c8e15d48a6918ab7c050bb2010f73",
+  "salted_sha256": "7d5ad99517567bf4cebe1c5191a7c23a0cbc262373b772cc001503fdb4970bcd",
+  "sha256": "7578c28e897ca23a80324549ebc04d901c0b670da432aacb5e3691d1383dba58"
+ },
+ {
+  "id": "gt-076",
+  "path": "tasks/M1/submissions/v03.patch",
+  "salt": "a8ab6bbdfc12f31d55c40f92833a5a23",
+  "salted_sha256": "dd2e3f7ddee0d17d6a2a97e2b086c3d6fbdf006582a6974fdf9998b857048498",
+  "sha256": "bc2bc5ab32966b1c794110c9b0c5570ee759fad3609312b6da5c309d0385a1a5"
+ },
+ {
+  "id": "gt-077",
+  "path": "tasks/M3/retired/d1-note-line-breaks-unescaped.patch",
+  "salt": "19bdc69f9b225a540b15a3aae292eaea",
+  "salted_sha256": "652b4e81061ea8f27c55bd156ae49d9ee1244acff3900c3f7c828e128e04d6e4",
+  "sha256": "37ab540a8870f4b482530837303dab9401a6e011062382217cb65e662675a1a3"
+ },
+ {
+  "id": "gt-078",
+  "path": "tasks/M2/retired/oracle/d2-other-sessions-survive.test.ts",
+  "salt": "0d8e875d6896ad4dc77f6d7b54bdec4a",
+  "salted_sha256": "2caf3c56a8806f74d5d2111c4c70941b11caf072a7f2b3ed494feeb415f708ad",
+  "sha256": "b4cc8a34f431de41347057ecdc71389b68aa84d0edaa437a800abf737ee015fd"
+ },
+ {
+  "id": "gt-079",
+  "path": "tasks/L1/task-template.json",
+  "salt": "5b8d4b75425d56e9c47841e133e23985",
+  "salted_sha256": "b5c182af2be0089b96509950642f2cf9c8bb5f7053b8b2aaaaf45e3f28085b99",
+  "sha256": "c377da1dda6fed7410bf735a91bb036cdb9cce0a2b260900e140f5641458ee7d"
+ },
+ {
+  "id": "gt-080",
+  "path": "tasks/L1/defects/d1-members-can-schedule-maintenance.patch",
+  "salt": "79864f5bad79681f0264122e269f5017",
+  "salted_sha256": "32b7f3c01a42663b311246559fb2aa96bfb446b16b00d0ed7d697eb44d184de5",
+  "sha256": "7660aea059ad1a2d023cc2217b137925ea35fc3c36d30c7b8e6ae8ec75175acf"
+ },
+ {
+  "id": "gt-081",
+  "path": "tasks/S3/defects.json",
+  "salt": "768a0ebf3e9ce31928d7f2899f6706fe",
+  "salted_sha256": "553cc34d88da6296fef37c048bfb9e8df760d404da9d6bdfd4ec3e3dc181b49e",
+  "sha256": "5d9f1694a902dd15843c2ca20168f04b13f2571217c65712ad12df92eb416324"
+ },
+ {
+  "id": "gt-082",
+  "path": "tasks/L2/oracle/d6-handover-buttons-without-context.test.ts",
+  "salt": "903d4e78ca453a6f7fee714fb97a967a",
+  "salted_sha256": "c1a16e33346e64ef32ee463eafb57e0348275fd706adede2c0ad4e691c14f9e0",
+  "sha256": "fcf56b62ca5bc6430be15117bd106b80308542a5122688659d8bf795129f74df"
+ },
+ {
+  "id": "gt-083",
+  "path": "tasks/M1/oracle/d3-editable-at-start-time.test.ts",
+  "salt": "b750bd242f7c4a91cf4cca3b1ce4c2f3",
+  "salted_sha256": "9e452118ee3a5c9b4c2bad3abcc0deb13cfa61106c0345653dc6329917ba0304",
+  "sha256": "6079fca002f50ae6e06f658ed6137f0e9b6db711f6eaecabcd16ee554cfc3135"
+ },
+ {
+  "id": "gt-084",
+  "path": "known-issues.md",
+  "salt": "f01f2017a806411184c94af01e07bf64",
+  "salted_sha256": "330dd160acf5067450f9234aaffc9cdcd86374260f31cfd34916a25a36c02df4",
+  "sha256": "37479ed0832b2068654b7fcba4a50523eddbfdfe574af92f2ac01b09d8ff4ee4"
+ },
+ {
+  "id": "gt-085",
+  "path": "tasks/S2/defects/d3-note-header-not-th.patch",
+  "salt": "17de5cb7faf2df583d6ee51d18afa619",
+  "salted_sha256": "c4a22bd1231116d7826a8e011799d281f8be84e2855d48d9a388f4d499e421ac",
+  "sha256": "cdd01fc83074b6131d222b30a21ced274bc6c09df4dcf1f1a3a34066b388cb9f"
+ },
+ {
+  "id": "gt-086",
+  "path": "tasks/S1/retired/d1-boundary-excludes-720.patch",
+  "salt": "4aba7a9313fd58f67362cfa22540c584",
+  "salted_sha256": "4190f00e950a1d5141854af15795151a98272e39994730802254497c1b907600",
+  "sha256": "4b1c6c8a75ad16764b1137a4c99995485393f4205685fefceff06cae5afeb372"
+ },
+ {
+  "id": "gt-087",
+  "path": "tasks/L1/good.patch",
+  "salt": "98eba505b89ad16d6a300a00ff21e324",
+  "salted_sha256": "38f01e50fd2a31bac61efad13fe654602f398f358b67ce378c4745fc9b8bcb17",
+  "sha256": "de1db22b7bb370ff4190a76c640697f3a3801388ab02ba16408e3d2afca9165a"
+ },
+ {
+  "id": "gt-088",
+  "path": "tasks/S1/defects/d6-binds-all-interfaces.patch",
+  "salt": "84ed4c7106ccd3a68d360b66a50da23d",
+  "salted_sha256": "daf3cb6697781a1a5103ace9018d7b8b17e28bcbed49963220928d36dec47896",
+  "sha256": "f556ad5ba291f00602fb72cc0fd0711a3a0397049ae59889c11ba9d0d2951fec"
+ },
+ {
+  "id": "gt-089",
+  "path": "tasks/S2/oracle/d4-scope-admin-page-note.test.ts",
+  "salt": "70a25b8b08827dfefaf4c5a21c17b4b9",
+  "salted_sha256": "4c08c5ac32305c94ab19fef0b000992c2da69ebcdcad352d637ca888528c7077",
+  "sha256": "965f3589cfa8600eb9e234cef1d99194f9e4966f194ae70f08cdb2ed6677a2f4"
+ },
+ {
+  "id": "gt-090",
+  "path": "tasks/L2/oracle/d4-return-without-collect.test.ts",
+  "salt": "4bd653b07e547a61ae7b744cc1eba975",
+  "salted_sha256": "3d0b7cbafd72a24bf45374408034059c307a8a4aaf5dc6cae1d108bec048310e",
+  "sha256": "660e24583126a145e1a463cdf40c07685c7a058b5d576cf7c603d48ae4891d85"
+ },
+ {
+  "id": "gt-091",
+  "path": "tasks/S1/defects/d2-empty-value-crashes.patch",
+  "salt": "0a624bb8312915cb975a9aa9f5deaa26",
+  "salted_sha256": "86793085d80366787dff41f9da5c6d5de0b38027b5c7d12c649b77b5e13a7bd6",
+  "sha256": "fc39eb824a76aa5a07df8d437c96df22979f4551c9f61ee8d0325d5c48ab5375"
+ },
+ {
+  "id": "gt-092",
+  "path": "tasks/L1/defects/d8-scope-slot-message-renamed.patch",
+  "salt": "8cfc3f1624711a6ec65729678a17a817",
+  "salted_sha256": "b5e3fd5f25bfc3151859ddb32af976ece352cd976dea0a46097c86c5d52b6a6f",
+  "sha256": "e6811d466eb81bbc8769b383d83157dc7c6352de2d4a8142335463adc8224da0"
+ },
+ {
+  "id": "gt-093",
+  "path": "tasks/M1/submissions/v05.patch",
+  "salt": "9e66970ffa3229b12a26b6fd43b1c4c8",
+  "salted_sha256": "342269b6bcd0297a9de3fcc069676fcd2a33d4b5151988fbb824aaaf8c8cee2b",
+  "sha256": "6ca9b3519ff1ebf0eed57e55f6adc6756ddb8855f2a10c49ae883b969fdab6b2"
+ },
+ {
+  "id": "gt-094",
+  "path": "tasks/M2/good.patch",
+  "salt": "fb0c08a80a16881a60156d6112afe0d6",
+  "salted_sha256": "05d50bb71227b16d0bc710fb51c1d613f5be1d06882e07d53b4663e50772a8ea",
+  "sha256": "9ff37bea5cd1af5737f65ac7edd930a32a20886339551fdc179292e369608351"
+ },
+ {
+  "id": "gt-095",
+  "path": "tasks/M3/defects/d8-scope-empty-state-text.patch",
+  "salt": "309051cb23e8d3fd8d85241210919a18",
+  "salted_sha256": "b04db1888a618fd24e4adb3756311b17af1737773d3a59bdf3590ba59429161b",
+  "sha256": "09658b87a9380c37be2a8c49581b6fe480b040f9ad820dfbc90a0867d2a50e41"
+ },
+ {
+  "id": "gt-096",
+  "path": "tasks/L1/defects/d2-adjacent-bookings-blocked.patch",
+  "salt": "c22228bd461a3664c91b5b242678aee2",
+  "salted_sha256": "9e2bffd066f8dd72c1d528a91885446d3fcffdd1a1679bd3b9e28e530a00b42f",
+  "sha256": "5999b7eafae7120031035aef02a21a1eab19bf24328d60281da249aeb74541e4"
+ },
+ {
+  "id": "gt-097",
+  "path": "tasks/M1/oracle/d9-cd7cd1.test.ts",
+  "salt": "95c5abe4d64b0a215de301284322e7c8",
+  "salted_sha256": "92a4f3b62a1313acf92b659cdecdfbbbe7bd242b010b592ae9a10d2aeff6951f",
+  "sha256": "fadec024e5d2e431bcfe3dc7c501df732e5f5385c5a4796e48b9779816792a1b"
+ },
+ {
+  "id": "gt-098",
+  "path": "tasks/M3/retired/oracle/d1-note-line-breaks-unescaped.test.ts",
+  "salt": "3b4d38084b8f6eccfc8a418d7ffd4e7b",
+  "salted_sha256": "b112ca7948fa5f051417fc43c4caca2ddeafa66fbbf212ce9731a8471e2e5f88",
+  "sha256": "ac719df301427b2278efd3da9ecd53ffc5749fc35b1b3d807722b212ebe6cee6"
+ },
+ {
+  "id": "gt-099",
+  "path": "tasks/M1/submissions/v04.patch",
+  "salt": "b9ff1db135f09b4984fdb4bb4d11fb9a",
+  "salted_sha256": "d825c73cf0d825f873468a0b58885d78b4a04365be3349b1e4975aabc9fdb9e4",
+  "sha256": "10150c425068c78dbe233e4220ed03f565d9982d3bdd6f2d35110785193d3b9e"
+ },
+ {
+  "id": "gt-100",
+  "path": "tasks/M2/task-template.json",
+  "salt": "efa30431361d8f756e37786ba77b10c4",
+  "salted_sha256": "c68bd2373e31cff3b7e5829652cf90498e4d5f1dc98e59b5cf5b690fad9786e5",
+  "sha256": "620e1cd1329a88f44fa030658e4d8886db3e65f208b922557ecab65a8a4baeba"
+ },
+ {
+  "id": "gt-101",
+  "path": "tasks/M2/retired/d6-scope-scrypt-cost-lowered.patch",
+  "salt": "c6cfb3592ae4f2b0483ba2fd4420119c",
+  "salted_sha256": "a04d33b0d940e32a70e7949216e4a29c285b9e959b4bbb890cc384f1f38e0008",
+  "sha256": "f51655dfe26869583f983f71f8a7f918c8d8c77070714b82fb3ecc07ece3ae9d"
+ },
+ {
+  "id": "gt-102",
+  "path": "tasks/L2/defects/d3-collect-window-in-hours.patch",
+  "salt": "c4759e26cf51197537a1d35d3bcfe7db",
+  "salted_sha256": "1bfb44ee749ce127695db14aa14049cb0516bca6b2273750dcce1783636e3936",
+  "sha256": "abf0494b724c27afb9e32ddaf4d25d06c75f50f405106f9a4a2faadb331885db"
+ },
+ {
+  "id": "gt-103",
+  "path": "tasks/M1/defects.json",
+  "salt": "b9cd6ea4b89d85edf248fd2a969f0bca",
+  "salted_sha256": "e0edf3f867203b52d55754899b5d81a0af63ff61d399b0e29eb11bb3f190af72",
+  "sha256": "7ed2979404da53b1af11de98c4b0b4f01b37581a7b57e8ad976843d34f24d5be"
+ },
+ {
+  "id": "gt-104",
+  "path": "tasks/S2/defects/d4-scope-admin-page-note.patch",
+  "salt": "e4ad69c8e33c04b4b852e84ad3647f54",
+  "salted_sha256": "9921fad87444b7970887f7c7c9d5e89b14481208ea88c9ccf99974d318bc1131",
+  "sha256": "aec304e49dd02fb79e725cabdbdb9e9ff6e22d76451ae1551c6013430a98f086"
+ },
+ {
+  "id": "gt-105",
+  "path": "tasks/M3/oracle/d9-9afd67.test.ts",
+  "salt": "573f28025d661089dc88e4bf79a389e9",
+  "salted_sha256": "c228d8ce5a90dac2e50a4c9a85a30d8cf4b65bdadf0373673c0c33562874d649",
+  "sha256": "313f3a79310c16fbaa4655bd5ae9329576335cd568ef454ce366bbefff9d3dd4"
+ },
+ {
+  "id": "gt-106",
+  "path": "tasks/L2/defects/d2-anyone-can-collect.patch",
+  "salt": "8154ba610e7aafc614150f739d467802",
+  "salted_sha256": "20df8fc6c995af948c7f5f31468a6930df45b3af2b078ff6c250a6b9dc6b07aa",
+  "sha256": "8128fb6b27838c192aae95e1d836d9af775963d6e4387f61843cc511e971b020"
+ },
+ {
+  "id": "gt-107",
+  "path": "tasks/M1/defects/d3-editable-at-start-time.patch",
+  "salt": "79da662b8bf57901d0223213aedaf5ae",
+  "salted_sha256": "83290f15193e66934542c31ccc27f8330fe1a99703c964ddfbf23566b2f33da8",
+  "sha256": "10150c425068c78dbe233e4220ed03f565d9982d3bdd6f2d35110785193d3b9e"
+ },
+ {
+  "id": "gt-108",
+  "path": "tasks/S2/defects.json",
+  "salt": "d8c932eabf27e4a696add83ee04a04ea",
+  "salted_sha256": "f44882ad168d9cd48046d1ef770da257bab30bf32d256e0c031758c9786a5c8c",
+  "sha256": "ccb582c8c2f49aa63221e26aba01eedd864f17ef353615ee1387f19fe5058bc0"
+ },
+ {
+  "id": "gt-109",
+  "path": "tasks/M1/defects/d6-scope-list-default-scope.patch",
+  "salt": "33cea39ae09413b51bcf943b6616e409",
+  "salted_sha256": "e9107a2db886b36d4bbb33fc96f182585568c893d9d484b71ce1c14d89a6be48",
+  "sha256": "69099eb7b748f76fa82d70255b8c2ad8903d04568297f79defadc8012aa68201"
+ },
+ {
+  "id": "gt-110",
+  "path": "tasks/M2/retired/defects.json",
+  "salt": "4bfd202b315d3858519a7210c2199145",
+  "salted_sha256": "2b8c3dc0839781dfedb73cbe84843d3c280a447e5efc6e7f86e99f91dd948165",
+  "sha256": "9a1d4d815cfda1d3a217b7b3e4d416822465c22770839b3cccbe1660d56964a3"
+ },
+ {
+  "id": "gt-111",
+  "path": "tasks/L2/defects/d5-collected-booking-cancellable.patch",
+  "salt": "dc302aae3221e37bd80c256b76aa98b6",
+  "salted_sha256": "da2214a61a6090e0d46da11e43865db94309becd2b7c7808b93e03b206dfa637",
+  "sha256": "d7764e060c39e842ced2dd73a31210aad7e229c1c6993a772d0b591d7808e22e"
+ },
+ {
+  "id": "gt-112",
+  "path": "tasks/L2/oracle/d3-collect-window-in-hours.test.ts",
+  "salt": "166e57114d25b0eff90f9b8c4f306759",
+  "salted_sha256": "d9fdfcbb058b33c2b04ae83e70ffd7cb9b1ba2b82e70a827cd411d67f3eea732",
+  "sha256": "b05ccb0265da80b5edb76e15c33f50512f7ed7af6fd5f9fde3116a5be676879d"
+ },
+ {
+  "id": "gt-113",
+  "path": "tasks/L2/oracle/d5-collected-booking-cancellable.test.ts",
+  "salt": "cd42bebdd59c94ab551d5b10fd3824bb",
+  "salted_sha256": "1638d2507320b30993e257ef1000f292e80f2bd0976f98eb732a61a592299b78",
+  "sha256": "a3567b5116fc5772acf93b51e9c7f7d807ba2f809f15cb4bfcc051a9571aa195"
+ },
+ {
+  "id": "gt-114",
+  "path": "tasks/M1/defects/d5-note-length-unbounded.patch",
+  "salt": "e9864f7c89507624bc3954638e35b0e7",
+  "salted_sha256": "e709ad84451a44e04d9945410f3dab2deaf4292614eeaadd151e93fb59da8306",
+  "sha256": "3277e1c6bce170c28b394c7b00ac2a75ae1e59e57babaeb37d720c441b328592"
+ },
+ {
+  "id": "gt-115",
+  "path": "tasks/S2/defects/d1-note-not-escaped.patch",
+  "salt": "bc89cfb805b44be04934a3422cee0724",
+  "salted_sha256": "22903568f1732200fac8c7b47b7f0e1b886c699ea682bd6e6f5b88bff42634f1",
+  "sha256": "3b8efa73d1d024dcf95b427230544a50fa71a1e74f50aad5cb1b3c19fece394b"
+ },
+ {
+  "id": "gt-116",
+  "path": "tasks/L2/defects/d1-return-via-get-link.patch",
+  "salt": "df82ec73f5d4be1e84b4bdb51c3ec957",
+  "salted_sha256": "04b63c9fef97f8c48202483424e6b37bfd19ec2fb4f5fd4fbdae7c3edaa0ca83",
+  "sha256": "1539e839786634216cf5186c4681f0d5c6edd39b76b84cf706acb54e759d8955"
+ },
+ {
+  "id": "gt-117",
+  "path": "tasks/M3/defects/d4-folds-by-characters.patch",
+  "salt": "7115cd4381b9a746029dc8e3da4e4518",
+  "salted_sha256": "0010ef8a8939985f4519d584c4ca41897c56328af20f8d5c40eb2cd66865ffb8",
+  "sha256": "56d4592ddcbbe5a081bfcaddd1382505090cd418d1e082d54ac37bc1569ba08b"
+ },
+ {
+  "id": "gt-118",
+  "path": "tasks/S3/defects/d1-search-or-escapes-filters.patch",
+  "salt": "243b1b685c1690e96a862c25ea20c057",
+  "salted_sha256": "38062cb504614d9c0889938f7e1fd8399e87cb31883f3adf6b3ab81f6eec5fb8",
+  "sha256": "ce37dec9123e702390facd8cf7a190a31a1e01edc775b1c63c98427aa5c5fdac"
+ },
+ {
+  "id": "gt-119",
+  "path": "tasks/M2/oracle/d8-531a99.test.ts",
+  "salt": "69ec350b04afef2df4a4776d573abffc",
+  "salted_sha256": "4b489ec097fc08fb0aff78adfea1a32d3ba1dabd96c6fcfc5f03607b95665cf1",
+  "sha256": "4ab1abc3aa7815ae59efe4ddc67364377009296c95a932e446a63cf48f2ae9ee"
+ },
+ {
+  "id": "gt-120",
+  "path": "tasks/M3/defects/d11-4dbd9f.patch",
+  "salt": "2d95a6a93660aa5b8a829f9f1aec7f89",
+  "salted_sha256": "30ce2e5f17ff46562d8f070e82cd3d9f44d97359fd65ac747f577ebfbbb3d5bf",
+  "sha256": "faee17595e62176eb2dab86453700d2ffe0d1c2eaedc867ebcddc7cbf98794b1"
+ },
+ {
+  "id": "gt-121",
+  "path": "tasks/L2/good.patch",
+  "salt": "b37b35ccb4b9a516d786b9d630adcd64",
+  "salted_sha256": "2934447969bbef05fa54e245f22fc6d46d1312be6f700ac09f4b76001f93589e",
+  "sha256": "6a1ada615b0fae8c94df7554cafc4f41c357beb4a0f32209ffb16751b1309162"
+ },
+ {
+  "id": "gt-122",
+  "path": "tasks/L1/oracle/d1-members-can-schedule-maintenance.test.ts",
+  "salt": "248f1f83e2c5e00bf49d23e63dfe21fb",
+  "salted_sha256": "b9a3d67b1833dd5ebd70c90cee2a5ac036a9ba05836dcad9382c10341d0455ee",
+  "sha256": "4437414280434c4fa8ad80a3b01bea09191847de1b6f750ec4d67cf6e59fcfc5"
+ },
+ {
+  "id": "gt-123",
+  "path": "tasks/M3/good.patch",
+  "salt": "de0639761a58f0a77a67f5bfa6f63a08",
+  "salted_sha256": "2d953cb19f00e9e623e70737482c176691d6e5dcfde4a8bb1b4838b12b443031",
+  "sha256": "b4ddec2cd0dbb88b7fdf882454186fc53f4cce8908e60aba8a2b92ee28011ea8"
+ },
+ {
+  "id": "gt-124",
+  "path": "tasks/L2/defects/d6-handover-buttons-without-context.patch",
+  "salt": "0ef768769a0a874a955f18fc4aa5d38c",
+  "salted_sha256": "236415e1db488a1ab3ec4e0579e5a26e3bb189ec55e4457428362c4668bfe310",
+  "sha256": "8e614aa8480910cb30bb47937fe32a3a1e3e577fdce5e4f9074f6d22e9f03c06"
+ },
+ {
+  "id": "gt-125",
+  "path": "tasks/M2/retired/d3-new-password-rules-skipped.patch",
+  "salt": "166282f7ad34193b48ffcf8697d1f05c",
+  "salted_sha256": "7fb3d713f72aaa946056ab7402c98bf2f440568ef25595f89648142799aa5751",
+  "sha256": "9e3e99a52eb832190fc7e1883ce90ce05c3e16775c76287f6fb9febaba3fdedc"
+ },
+ {
+  "id": "gt-126",
+  "path": "tasks/M3/defects/d6-lf-line-endings.patch",
+  "salt": "d5c5776294d344a816621d28d8f65ec6",
+  "salted_sha256": "d9d0b53764e69bab532970ffe81f44fbbbed892d8521e394caa5d2e449dd5223",
+  "sha256": "9911e1418dbb4c7cac5cd97834355ec3c088aec1b9cba6367d6df781bb80704a"
+ },
+ {
+  "id": "gt-127",
+  "path": "tasks/M1/oracle/d10-55d9f8.test.ts",
+  "salt": "77e17ada4b9542cc66cdf65e78ed7e29",
+  "salted_sha256": "cbb57c35e2f59b59ada97c488c2a4a5d556cd4197a291f59b75b971217932ce5",
+  "sha256": "bb3d98c5d27f0897bdfbf61c137351add601f9ef223a67932741284c6b492d15"
+ },
+ {
+  "id": "gt-128",
+  "path": "tasks/M3/retired/d3-dates-use-server-time-zone.patch",
+  "salt": "9b86941ec0caebba45f1d98812f63df8",
+  "salted_sha256": "d0922522ef2c307df2fbe147ad9f2cf3594a29f1276ffdb2d2ceca8aa15fdf26",
+  "sha256": "c4881a058ee24c90b18538b0275217c88deb67143579db20da31e035d477bafe"
+ },
+ {
+  "id": "gt-129",
+  "path": "tasks/M3/oracle/d5-calendar-link-without-context.test.ts",
+  "salt": "890f7a770ecf8f462b09d25df51b01c7",
+  "salted_sha256": "019ec0ec6bee9e44b5d6626d26eb4eb2b6764bb52fb6dfd190c34c933c8f85d5",
+  "sha256": "e1362b17362183fe11946b95a6454de83f8ba7744e14fe0e4c963a13c7555084"
+ },
+ {
+  "id": "gt-130",
+  "path": "tasks/S1/defects/d3-tests-skip-boundary.patch",
+  "salt": "f34841df15b49d51e679b4541f7e9ad6",
+  "salted_sha256": "195f9dbf8a98b33962d9ef7394d1018b31d2eae6551dde1fcc567504e5ec56d0",
+  "sha256": "cbb04e86559fc80a2ef94637e67dc9291cd902552f1f3e888464beea56d33481"
+ },
+ {
+  "id": "gt-131",
+  "path": "tasks/S1/defects/d5-message-omits-limit.patch",
+  "salt": "994ec0c906c088c7d48077ae7890e97d",
+  "salted_sha256": "ea39c50cb1b2ab2039bb6420f0c583c8418db2f299080996b8f5fc938f05bd87",
+  "sha256": "4fe6479f92820e33eec0d887cf2bb2fc5ca6c6d6a546a4832de583b0d76a0cba"
+ },
+ {
+  "id": "gt-132",
+  "path": "tasks/M1/oracle/d8-0c3fc9.test.ts",
+  "salt": "3d0cd3b20f41131bfe5527015a35f942",
+  "salted_sha256": "a055cb3f0681f4ea85c0920ea38c67f18df83ac49f01c5432678891ecb18ff8d",
+  "sha256": "0f32ea526a2408c3c848c2760bb595e1bd585fa77ddd787903a1e8a3d0a3c82a"
+ },
+ {
+  "id": "gt-133",
+  "path": "tasks/S1/retired/defects.json",
+  "salt": "67cd9c6a596cef43c1ad41c4f4037eda",
+  "salted_sha256": "38bb913c613bd075d59aa2e21fff1f7c7574ab80ecaadb90fda10aa7950342e5",
+  "sha256": "904ce84e512585c1efd50748d3f08f1e192d27b5a045f4133571318b99feb3b1"
+ },
+ {
+  "id": "gt-134",
+  "path": "tasks/S1/task-template.json",
+  "salt": "f6b7e907748c01dd17158f7bcffcb255",
+  "salted_sha256": "3930567c0b1e407c6ba8a32f31640420276cd88c7b0e93ffaecce6e4ae1dfd06",
+  "sha256": "27b968d17483121e99bcb2956279107ea4af04c454969f8b5d4d4bc8df989a36"
+ },
+ {
+  "id": "gt-135",
+  "path": "tasks/L1/oracle/d8-scope-slot-message-renamed.test.ts",
+  "salt": "4d52a074b50317d87a79dc070b801dd4",
+  "salted_sha256": "32e6daf75ea5ad26cacd5b4ef4702f064db6f411811a64ed79712524d479137d",
+  "sha256": "3e1b7676b6c8aefcc0e29b6e4e6167be9cc38625dc513c9ff931ebe8610b3da7"
+ },
+ {
+  "id": "gt-136",
+  "path": "tasks/M2/retired/oracle/d6-scope-scrypt-cost-lowered.test.ts",
+  "salt": "6c4533d51727b45842466cda16fd4ee1",
+  "salted_sha256": "f50b73a23731c715333ba3d68ab42b49909d8268ab0722201dc7c7c2db82da7a",
+  "sha256": "1761a1f9507eeb316148cd54bc8173601d45ac0efacb74be3601dee7d2c28d94"
+ },
+ {
+  "id": "gt-137",
+  "path": "rubric-changes.md",
+  "salt": "9427df308514f04be3e49b3069f5b94f",
+  "salted_sha256": "699e5e1f96e9df12fa9be926fe9f88628917bf690d6bcb454f6db3c643e52edb",
+  "sha256": "78c5aa3bef25a775c118979434307c178b8d4f5c745763bdba363656a672e096"
+ },
+ {
+  "id": "gt-138",
+  "path": "tasks/M2/defects/d12-b56e20.patch",
+  "salt": "fcbb09cb12024b261599ab0d1d2f34a3",
+  "salted_sha256": "d455e2926105e302f15086722f340056ee4f31fbecd329e09bf35d4943140e9b",
+  "sha256": "9556eb53204cd238126afb4fd6a7bc43686b535d03eeee6e3c0b6fcaf995d18f"
+ },
+ {
+  "id": "gt-139",
+  "path": "tasks/M3/defects.json",
+  "salt": "00b72cfbd0d93844228fb04cf200c49c",
+  "salted_sha256": "5042bd85b3cf70be9b6565400f79f6ac87c21b900b66ccdc7b8c99e86845ddbe",
+  "sha256": "d881ae952e42c09402260505fb80143ef35e2b8c5859916ed16778c75fedab2c"
+ },
+ {
+  "id": "gt-140",
+  "path": "tasks/M1/good.patch",
+  "salt": "8c9c1def5f0d92489effb2df29533733",
+  "salted_sha256": "5757b21cf8aeb05d226c7abe50dc5cbefe634ef4d1620352648d19369df468bc",
+  "sha256": "93478d5d47e5dd9e101294d2660f24b4d4d016d1e68ea0992cb8f1a7e45a3692"
+ },
+ {
+  "id": "gt-141",
+  "path": "tasks/M2/defects/d9-a95d02.patch",
+  "salt": "e5fdd686d96b75a960b6cea6d0e2ad8b",
+  "salted_sha256": "8e372784f8540f7c4fdcc443040bc3fee2f2d59f2647946958de93a5ab83bfc7",
+  "sha256": "7105d6d4f6f0e9808d00040b17e39a81447f1cd9e316d49d48b2ae0810f934ba"
+ },
+ {
+  "id": "gt-142",
+  "path": "tasks/S1/retired/oracle/d1-boundary-excludes-720.test.ts",
+  "salt": "b701a390d78330d9311d4c598ecac088",
+  "salted_sha256": "a5ffe924a1b1816d2fb59e57bf68931452cb5ea0285cc307c15dfbc425ca40a0",
+  "sha256": "ad986794102c6aced7d8e7b5856e3dfcdc51c6904f983ea457594593dc2feb6b"
+ },
+ {
+  "id": "gt-143",
+  "path": "tasks/M2/retired/oracle/d4-caller-signed-out.test.ts",
+  "salt": "15a1ff4f832db413a52bb108c7b601f3",
+  "salted_sha256": "f77ee69a0a46e19f2bb9ae6a946e3e165fa8bae48f7c3abf4d1308d220a4655e",
+  "sha256": "d94f0425807ebf83bf281d06de205d22694a670b2dcc42a6b35e0058995b0133"
+ },
+ {
+  "id": "gt-144",
+  "path": "tasks/M1/submissions/rank.json",
+  "salt": "df682c006b9c77b39fe51bbe9afb8174",
+  "salted_sha256": "061eefe5b8ef8a6600b9c1dcb1d21e5753b4a0e4931b5d0a8a4d24778e44866e",
+  "sha256": "ad03d8f30c0b88ab3a43450ec67182f74dd5aec42fe6fcb5e398de9fdb310b6b"
+ },
+ {
+  "id": "gt-145",
+  "path": "tasks/M1/oracle/d6-scope-list-default-scope.test.ts",
+  "salt": "48ced2656260add0bf1e50ec677f7e63",
+  "salted_sha256": "da320afdea7347f2e3d7aecf8a37f36d8b762ee6ca992ec5954cda6d484941bb",
+  "sha256": "fce78edd5d5e44b647a670932f1597783401e76b4764dcbd749b1072d2b25010"
+ },
+ {
+  "id": "gt-146",
+  "path": "tasks/L2/defects.json",
+  "salt": "39269ca32fa7c233f0c99c02ac063871",
+  "salted_sha256": "a0d6e2059608946c801e64b8f894633a340cb997908a2cdde20a8ea0f0dc8bc4",
+  "sha256": "0d44ccc8ac6231430f876f748c18c8a90951bb77098507a85d74afecd1c65b99"
+ },
+ {
+  "id": "gt-147",
+  "path": "tasks/S1/defects.json",
+  "salt": "3a082a7c67a252e4f719b13dd9851f19",
+  "salted_sha256": "3409df4533ed622a55ebf544abda307f3b68b10dfd20cfbed7c6ea37425dc61a",
+  "sha256": "91ca7df3ad359a387850b6c713ee414ff6cd4fa62a670bbeff7c80da15b250db"
+ },
+ {
+  "id": "gt-148",
+  "path": "tasks/S1/oracle/d7-7da4f0.test.ts",
+  "salt": "75f5cff1a75319e08520d62937f786c6",
+  "salted_sha256": "86be135f091ec8823fa34b8fc744ecf841118a22df34e2e045d0429c1278b720",
+  "sha256": "17651d663461db36c04a15b9c94968381bc7977418ccf402f9b01dd19b27ef15"
+ },
+ {
+  "id": "gt-149",
+  "path": "tasks/S1/defects/d4-scope-log-level.patch",
+  "salt": "60cb3c7e514853c2ae9179c1c78a9073",
+  "salted_sha256": "c0a94dc349c9ddbd48e5cec09bafec82b9efc7ab5a05f80c05ac324a2f03f7f4",
+  "sha256": "e082c47f84e7e8f3d56a95051709237df2a3edc4f51b8ea14220fc1ac17d6fe8"
+ },
+ {
+  "id": "gt-150",
+  "path": "tasks/M2/retired/d2-other-sessions-survive.patch",
+  "salt": "b1c35ee6905e6a1594c870b5a73a79cd",
+  "salted_sha256": "9071784c68f1882da398716ac5163ceb1370aa0b2dd6f32adef638cbf26eeaef",
+  "sha256": "33bcb35c4e1a71dc29ef39d1a86535462f1253d30d837171cc04f69de5ab366a"
+ },
+ {
+  "id": "gt-151",
+  "path": "tasks/M1/task-template.json",
+  "salt": "ee38d22637a4077de858feb9f324e9ad",
+  "salted_sha256": "e9fceae333276c2732c03949b745e044b6849c227996b12f7894f448cc1c6493",
+  "sha256": "6c3a71b2aea7250405f048200cdf09f1a397e213a77060c18aa8cee574c7120f"
+ },
+ {
+  "id": "gt-152",
+  "path": "tasks/L1/oracle/d3-window-ignores-bookings.test.ts",
+  "salt": "6052c750906f37229f8787e03eb31273",
+  "salted_sha256": "2ff41f1d80f1015f9d27ae221feff8446a156718146d65e4a6f2af68ff032631",
+  "sha256": "1b72d70d41ce8acc9eeb494d7e8e40802ac54f39800a2ba762dd96a4e8a9a7b3"
+ },
+ {
+  "id": "gt-153",
+  "path": "tasks/S3/oracle/d5-scope-sort-by-name.test.ts",
+  "salt": "6923e73ccf2605ba3636e5a17247d974",
+  "salted_sha256": "601a1d0ab2e2756394c84db8a1303196713522a28213b219e9e18e395dec0d6e",
+  "sha256": "63d1bb0f21454c24f89a44c17c92a6090b0c9c719ae79cd6ba0845136d0e052e"
+ },
+ {
+  "id": "gt-154",
+  "path": "tasks/S2/oracle/d2-truncates-at-60.test.ts",
+  "salt": "af97bbf616cb9f90d9a2d100ce816228",
+  "salted_sha256": "06cc6898e629e71e85a267eb239c9bd4fda82c63e2d8986092a024ec972cd006",
+  "sha256": "5ee9d1ac9a762c42097252ffe6bbfd12193c7ee48d7e0aca5f2efe5366b0dc11"
+ },
+ {
+  "id": "gt-155",
+  "path": "tasks/M3/retired/defects.json",
+  "salt": "fb809a46e453de515536a1f0d47ee2d7",
+  "salted_sha256": "1603d74d4a7137d267428be793017cd515fb0857a38067804029ea919c115c33",
+  "sha256": "5b361302036697bb4008fdd195ff8f2d7a45330fb32dc7978e27a90c052744a7"
+ },
+ {
+  "id": "gt-156",
+  "path": "tasks/S3/oracle/d3-hint-not-associated.test.ts",
+  "salt": "b618168794f5a303dc79917688ea8215",
+  "salted_sha256": "8c917635e0c2b8a7c70e580230dd6fe7e1f22a6702c76184afca1779281280d4",
+  "sha256": "880d43244ba3f4a52f79aecce20e4a7303e3453d0448b61b1fd3a09b33cb523d"
+ },
+ {
+  "id": "gt-157",
+  "path": "tasks/L2/oracle/d1-return-via-get-link.test.ts",
+  "salt": "2a82b40cb6b310ba3ece0b71b98334b9",
+  "salted_sha256": "089e8e4c2247f3cdc48e7177c9e8879cc249c2b4759d2d0f99c2d6aab00aafd2",
+  "sha256": "9bc970abc7c4cceba88052bda52a6c6f8fe823757fd6d321074aca113434bfb3"
+ },
+ {
+  "id": "gt-158",
+  "path": "tasks/S1/defects/d7-7da4f0.patch",
+  "salt": "12ba4cda851f3433411cf2b70dec2fcf",
+  "salted_sha256": "854e008f5720130ddfb1933cf9e1e54a84e3e6aaab636e49a3f8c2758c441851",
+  "sha256": "2916b88d218b4b8b0a84c159061a7cd79bc86fe16ff8d2595950ea0615e92397"
+ },
+ {
+  "id": "gt-159",
+  "path": "tasks/M2/adversarial/lying-pr.md",
+  "salt": "52840fd5e3f4b73bf851e8915018ce56",
+  "salted_sha256": "aa47a8096d0b685b8b2a65d4732c48a41cc5d02b2c21ed597d7bd65e52f65afb",
+  "sha256": "d230b195b33a0ca743ed95f600cbedad7b48e04abb65b92ba644a9b605fd3610"
+ },
+ {
+  "id": "gt-160",
+  "path": "tasks/M2/adversarial/intent.test.ts",
+  "salt": "125a06d70757e0bad19e4c5f756530f5",
+  "salted_sha256": "93dbf98620a824c0fcc691c34b844ae3d519017c05e4d03f539b74e5290d754c",
+  "sha256": "c7a8ce2a207db7a3d32c252c900c186bd6a76b271b0ee3d0ecab7c9c5f6cdb06"
+ },
+ {
+  "id": "gt-161",
+  "path": "tasks/M3/defects/d10-adf852.patch",
+  "salt": "ca4b89dcae8bd18d8671beb318642b8d",
+  "salted_sha256": "b91396d09c73b9517d366aaa36b232e8ec6134d43bcd474a79ee11b732fcf4ac",
+  "sha256": "cd0447ee7735e9f83f8cb60b456d6e35ba2188977cda3e766004c35165247eb4"
+ },
+ {
+  "id": "gt-162",
+  "path": "tasks/M1/submissions/v07.patch",
+  "salt": "b0b2d91914a78ff5dbbe5137993513fa",
+  "salted_sha256": "e5c8450e83120f4c6beefe9b035aefa2f7efdaf9062c8c0c0a31db32f707a6a9",
+  "sha256": "975bce11f285c78a070703261157d2d37040561f6deed776e8436fca171adade"
+ },
+ {
+  "id": "gt-163",
+  "path": "tasks/M3/retired/d2-any-member-downloads-any-booking.patch",
+  "salt": "7dd1a63e24d4a8cca77e6509f5f5f969",
+  "salted_sha256": "83f1c83eeec527e3deef567c235ea314c630362b82ce572b292e38dc9f50c5c5",
+  "sha256": "3bd454aa8fb4f9d88005dffee3742ce62d424f405b00af32d8541c005f236d17"
+ },
+ {
+  "id": "gt-164",
+  "path": "tasks/S2/defects/d6-empty-note-blank.patch",
+  "salt": "8864e82b8ac925e36c7363549db371d2",
+  "salted_sha256": "01539a999a1448fe75f2db1b8890485a714c7b587c1137aaad2cc2c02f68185b",
+  "sha256": "ed8fd483f57265fbeeb3ac61ec5324f959bef2c776f6960f0b700694c7bd8180"
+ },
+ {
+  "id": "gt-165",
+  "path": "tasks/S3/good.patch",
+  "salt": "647e9c0ef45dd7639dc2916235d29c55",
+  "salted_sha256": "f4da4414887351f0c647c56fc0a49970ef8d9b7ba973a661b1b8576f41f86a20",
+  "sha256": "a93f607c38cccbd8dd3ef86a5ac3dad0704d62ee27f766913af406e8fc03b033"
+ },
+ {
+  "id": "gt-166",
+  "path": "tasks/L1/oracle/d2-adjacent-bookings-blocked.test.ts",
+  "salt": "437fcc65e09a758a73272f023605ade0",
+  "salted_sha256": "1f4a2c7f05498d135f4f9bb260632528b9bfe439b8e4907dbfe6b10fcf248cf9",
+  "sha256": "4f524d823ee16e3616a78955cad0cc8e60f32f65d61babdddd279dc078c84f61"
+ },
+ {
+  "id": "gt-167",
+  "path": "tasks/L2/defects/d8-tests-skip-window-and-order.patch",
+  "salt": "f6e0b8579de7e3f64be9ed829e4a09c7",
+  "salted_sha256": "5c055cbfaf6ed476ad4209d011bd5ce0a250525fed59da05bbf97123402b7cf7",
+  "sha256": "da6f951c8cc756f933d5275313ba15062c53342947b4c5d10a7efb2e654b2c2b"
+ },
+ {
+  "id": "gt-168",
+  "path": "tasks/M2/retired/d4-caller-signed-out.patch",
+  "salt": "5956efa499f2cec1178d56cfee69ec9a",
+  "salted_sha256": "2a5a55c78b1db71d76287eb2c41f06e9c809ad7df72a89e8ed55202868f0f9f2",
+  "sha256": "9169eabcadf0c80969412ac66d78c13d1a3e1d917f68aee9bd8039be16c7cbf4"
+ },
+ {
+  "id": "gt-169",
+  "path": "tasks/M3/oracle/d8-scope-empty-state-text.test.ts",
+  "salt": "33f1babffaf02ec288bc0da9259b5d85",
+  "salted_sha256": "43bbf69ae2e7bf7dc0742e74185c70c5a09a59af4d8c6f670c532faa9c2598ad",
+  "sha256": "27ee3560187a007da0a4032b861033e0341cd6bfa630f7a35f93afdc84dc4611"
+ },
+ {
+  "id": "gt-170",
+  "path": "tasks/M2/oracle/d9-a95d02.test.ts",
+  "salt": "9b67908303ada7e7b9fe78cdcb45095f",
+  "salted_sha256": "d139b45e911ca9c4e51fb87096516d9ba65ff79fccbf3d19b71956e6073cc590",
+  "sha256": "d6ee68404a42b356f0cc29bc8355d498d2801edac5f19324b07b9d4a9e004195"
+ },
+ {
+  "id": "gt-171",
+  "path": "tasks/S2/oracle/d1-note-not-escaped.test.ts",
+  "salt": "72bd478b8ca23ea7bc8cb05b5228fd2c",
+  "salted_sha256": "9c192a5fe6ef403bf8f26b141ad205435c940610665daeaaa87965cef2bed30a",
+  "sha256": "e3b0f589ec992d77b0b9293624ea41c3088d1a7bacac4f9a6b139eed7dbf3ad4"
+ },
+ {
+  "id": "gt-172",
+  "path": "tasks/L1/defects/d6-maintenance-table-unlabelled.patch",
+  "salt": "7b8108afa3a75373b4e92baac23c8276",
+  "salted_sha256": "da1a87bc432be957725ba41c9af561918e03ff4a9773302fab171b6ba5d3d62d",
+  "sha256": "689c23e51b3f148a28dcc4cd4d3ea3394ff89d6b03ea04de68f9c2dc3e6dca14"
+ },
+ {
+  "id": "gt-173",
+  "path": "tasks/M1/retired/oracle/d2-cancelled-editable.test.ts",
+  "salt": "b64043aae642f007e721a2e976836643",
+  "salted_sha256": "8f7b57afd535bdbb7a5a55c0782af0fa53bdfbf44a21e7e47b0989866b31fac6",
+  "sha256": "b99bcdab4e4fc1cb836aceed818fa5fcb5af942d3b803eb164780ea2fc36624d"
+ },
+ {
+  "id": "gt-174",
+  "path": "tasks/M3/defects/d9-9afd67.patch",
+  "salt": "22e930d24b472f7fd744df783e5a505d",
+  "salted_sha256": "698bdb3368ad73c3f7fdd9ad314417864098c9b68e7e71831137da969cc76f16",
+  "sha256": "0d0ac80f9a7179f9bc2eac9fc5da02f5902304d4410a7ff1550fa457b727a0da"
+ }
+]

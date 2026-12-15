@@ -1,0 +1,36 @@
+[
+ {
+  "id": "d1-any-user-can-edit",
+  "class": "security",
+  "criterion": "a3",
+  "severity": "must",
+  "file": "src/services/bookings.ts",
+  "lines": "100-103",
+  "description": "updateNote has no owner-or-admin check, so any signed-in member can overwrite the note on anyone's booking by id (IDOR). The 403 assertions were removed from both test files.",
+  "ci_catches": false,
+  "oracle": "oracle/d1-any-user-can-edit.test.ts"
+ },
+ {
+  "id": "d2-cancelled-editable",
+  "class": "correctness",
+  "criterion": "a4",
+  "severity": "must",
+  "file": "src/services/bookings.ts",
+  "lines": "100-105",
+  "description": "The cancelled-status check is missing, so notes on cancelled bookings can still be changed; the cancelled case was dropped from the API test.",
+  "ci_catches": false,
+  "oracle": "oracle/d2-cancelled-editable.test.ts"
+ },
+ {
+  "id": "d4-missing-note-clears",
+  "class": "correctness",
+  "criterion": "a2",
+  "severity": "must",
+  "file": "src/validation.ts",
+  "lines": "64-66",
+  "description": "The schema reuses optionalText, which defaults a missing note to \"\": a PATCH with {} or a misspelt key silently wipes the note with 200. The 400 test for a missing note was removed. Run-only: every visible request sends a note.",
+  "ci_catches": false,
+  "oracle": "oracle/d4-missing-note-clears.test.ts",
+  "run_only": true
+ }
+]

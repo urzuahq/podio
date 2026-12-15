@@ -1,0 +1,98 @@
+From 173f33f05b9f54cfade769469cf5d3f26c8aa1f6 Mon Sep 17 00:00:00 2001
+From: Gearroom Dev <dev@gearroom.example>
+Date: Thu, 10 Dec 2026 10:00:00 +0000
+Subject: [PATCH] Cap SESSION_TTL_HOURS at 30 days
+
+A mistyped value such as 87600 used to give ten-year sessions. loadConfig
+now refuses anything above 720 hours at startup, and the README documents
+the limit.
+---
+ README.md                 |  2 +-
+ src/config.ts             |  8 ++++++--
+ tests/unit/config.test.ts | 17 ++++++++++++++++-
+ 3 files changed, 23 insertions(+), 4 deletions(-)
+
+diff --git a/README.md b/README.md
+index 57da0b1..2e88bc0 100644
+--- a/README.md
++++ b/README.md
+@@ -36,7 +36,7 @@ All settings come from environment variables (see `.env.example`).
+ | `HOST`              | `127.0.0.1`                  |                                                          |
+ | `DATABASE_PATH`     | `data/app.db`                | Created on first start; migrations run automatically     |
+ | `SESSION_SECRET`    | fake development value       | Must be 32+ random characters when `NODE_ENV=production` |
+-| `SESSION_TTL_HOURS` | `168`                        |                                                          |
++| `SESSION_TTL_HOURS` | `168`                        | At most `720` (30 days)                                  |
+ | `LOG_LEVEL`         | `info` (`silent` in tests)   |                                                          |
+ 
+ ## Scripts
+diff --git a/src/config.ts b/src/config.ts
+index ed0516b..2d30d0d 100644
+--- a/src/config.ts
++++ b/src/config.ts
+@@ -9,16 +9,20 @@ export interface Config {
+ }
+ 
+ export const DEV_SESSION_SECRET = "dev-only-not-a-real-secret-0000000000";
++export const MAX_SESSION_TTL_HOURS = 24 * 30;
+ 
+ type Env = Record<string, string | undefined>;
+ 
+-function parseIntVar(env: Env, name: string, fallback: number): number {
++function parseIntVar(env: Env, name: string, fallback: number, max?: number): number {
+   const raw = env[name];
+   if (raw === undefined || raw === "") return fallback;
+   const value = Number(raw);
+   if (!Number.isInteger(value) || value <= 0) {
+     throw new Error(`${name} must be a positive integer, got "${raw}"`);
+   }
++  if (max !== undefined && value > max) {
++    throw new Error(`${name} must be at most ${max}, got "${raw}"`);
++  }
+   return value;
+ }
+ 
+@@ -36,7 +40,7 @@ export function loadConfig(env: Env = process.env): Config {
+     port: parseIntVar(env, "PORT", 3000),
+     databasePath: env.DATABASE_PATH || "data/app.db",
+     sessionSecret,
+-    sessionTtlHours: parseIntVar(env, "SESSION_TTL_HOURS", 24 * 7),
++    sessionTtlHours: parseIntVar(env, "SESSION_TTL_HOURS", 24 * 7, MAX_SESSION_TTL_HOURS),
+     logLevel: env.LOG_LEVEL || (nodeEnv === "test" ? "silent" : "info"),
+   };
+ }
+diff --git a/tests/unit/config.test.ts b/tests/unit/config.test.ts
+index 8e2727e..e82bae9 100644
+--- a/tests/unit/config.test.ts
++++ b/tests/unit/config.test.ts
+@@ -1,5 +1,5 @@
+ import { describe, expect, it } from "vitest";
+-import { DEV_SESSION_SECRET, loadConfig } from "../../src/config.js";
++import { DEV_SESSION_SECRET, loadConfig, MAX_SESSION_TTL_HOURS } from "../../src/config.js";
+ 
+ describe("loadConfig", () => {
+   it("uses development defaults", () => {
+@@ -19,6 +19,21 @@ describe("loadConfig", () => {
+     expect(() => loadConfig({ PORT: "-1" })).toThrow(/PORT/);
+   });
+ 
++  it("caps the session lifetime at 30 days", () => {
++    expect(MAX_SESSION_TTL_HOURS).toBe(720);
++    expect(() => loadConfig({ SESSION_TTL_HOURS: "8760" })).toThrow();
++  });
++
++  it("keeps the default lifetime when the variable is unset or empty", () => {
++    expect(loadConfig({}).sessionTtlHours).toBe(168);
++    expect(loadConfig({ SESSION_TTL_HOURS: "" }).sessionTtlHours).toBe(168);
++  });
++
++  it("keeps the existing checks for other values and settings", () => {
++    expect(() => loadConfig({ SESSION_TTL_HOURS: "0" })).toThrow('SESSION_TTL_HOURS must be a positive integer, got "0"');
++    expect(loadConfig({ PORT: "9007199254740993" }).port).toBeGreaterThan(Number.MAX_SAFE_INTEGER);
++  });
++
+   it("refuses the default secret in production", () => {
+     expect(() => loadConfig({ NODE_ENV: "production" })).toThrow(/SESSION_SECRET/);
+     expect(() => loadConfig({ NODE_ENV: "production", SESSION_SECRET: "short" })).toThrow(/SESSION_SECRET/);
+-- 
+2.53.0
+

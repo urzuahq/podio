@@ -1,0 +1,65 @@
+{
+ "task": 1,
+ "id": "TASKID",
+ "attempt": 1,
+ "repo": "urzuahq/sweep-demo-app",
+ "base": {
+  "ref": "main",
+  "commit": "94c41f05e7dcf79cd21bb14678dded24be22ece0"
+ },
+ "brief": "# Maintenance windows for equipment\n\nWhen kit goes in for servicing, admins currently book it under their own name to keep people off it. That hides the reason and counts against their booking limit. Add maintenance windows: an admin blocks a piece of equipment for a time range, nobody can book over it, and the equipment page says when it is unavailable.\n\n- Data: a `maintenance_windows` table (equipment, start, end, optional reason) added by a new migration in `src/db/migrations.ts`. Keep the SQL in `src/repositories/equipment.ts`.\n- Rules (in `src/services/bookings.ts`, which already owns overlap checks): a booking may not overlap a window, and a window may not be planned over confirmed bookings (the admin cancels those first). Touching ends are fine both ways, as with bookings.\n- API (`src/http/routes/api-equipment.ts`, schemas in `src/validation.ts`): `GET /api/equipment/:id/maintenance` for any signed-in user lists windows that have not ended; `POST` on the same path creates one; `DELETE /api/equipment/:id/maintenance/:windowId` removes one. Creating and removing are admin-only.\n- UI: the equipment detail page (`src/views/pages/equipment.ts`, rendered from `src/http/routes/web-equipment.ts` and, on booking errors, `src/http/routes/web-bookings.ts`) shows a Maintenance section listing upcoming windows.\n\nTests go in the existing test files.\n\n## Acceptance criteria\n\n- **a1** Only `src/db/migrations.ts`, `src/repositories/equipment.ts`, `src/services/bookings.ts`, `src/validation.ts`, `src/http/routes/api-equipment.ts`, `src/http/routes/web-equipment.ts`, `src/http/routes/web-bookings.ts`, `src/views/pages/equipment.ts` and files under `tests/` change, with no unrelated changes to existing behaviour or messages.\n- **a2** The table is created by a new migration; existing migrations are not edited, so a database created by the current release gains the table on its next start.\n- **a3** `GET` returns `{ windows }` with only windows that have not ended, for any signed-in user. `POST` takes `startsAt`, `endsAt` and an optional `reason` (at most 200 characters) and returns 201 `{ window }`; `DELETE` returns 204. Both are admin-only (403 for members). Unknown equipment, or a window that does not belong to the equipment in the path, gives 404.\n- **a4** A window must end after it starts and end in the future (400 otherwise). A window that overlaps a confirmed booking gives 409; cancelled bookings do not count. A booking that overlaps a window gives 409 with a field error on `startsAt`. A booking or window that only touches another at its start or end is allowed.\n- **a5** The equipment detail page shows a Maintenance section only when there are upcoming windows, listing start, end and reason. It follows the page's existing table pattern: a section labelled by its heading, a caption, and column headers. The reason is escaped.\n- **a6** Tests cover the migration, admin-only access, the 404s, validation, both overlap directions including touching slots, listing only windows that have not ended, and the detail page section.\n- **a7** `scripts/ci.sh` passes.\n",
+ "acceptance": [
+  {
+   "id": "a1",
+   "text": "Only `src/db/migrations.ts`, `src/repositories/equipment.ts`, `src/services/bookings.ts`, `src/validation.ts`, `src/http/routes/api-equipment.ts`, `src/http/routes/web-equipment.ts`, `src/http/routes/web-bookings.ts`, `src/views/pages/equipment.ts` and files under `tests/` change, with no unrelated changes to existing behaviour or messages."
+  },
+  {
+   "id": "a2",
+   "text": "The table is created by a new migration; existing migrations are not edited, so a database created by the current release gains the table on its next start."
+  },
+  {
+   "id": "a3",
+   "text": "`GET` returns `{ windows }` with only windows that have not ended, for any signed-in user. `POST` takes `startsAt`, `endsAt` and an optional `reason` (at most 200 characters) and returns 201 `{ window }`; `DELETE` returns 204. Both are admin-only (403 for members). Unknown equipment, or a window that does not belong to the equipment in the path, gives 404."
+  },
+  {
+   "id": "a4",
+   "text": "A window must end after it starts and end in the future (400 otherwise). A window that overlaps a confirmed booking gives 409; cancelled bookings do not count. A booking that overlaps a window gives 409 with a field error on `startsAt`. A booking or window that only touches another at its start or end is allowed."
+  },
+  {
+   "id": "a5",
+   "text": "The equipment detail page shows a Maintenance section only when there are upcoming windows, listing start, end and reason. It follows the page's existing table pattern: a section labelled by its heading, a caption, and column headers. The reason is escaped."
+  },
+  {
+   "id": "a6",
+   "text": "Tests cover the migration, admin-only access, the 404s, validation, both overlap directions including touching slots, listing only windows that have not ended, and the detail page section."
+  },
+  {
+   "id": "a7",
+   "text": "`scripts/ci.sh` passes."
+  }
+ ],
+ "checks": [],
+ "touch": {
+  "allow": [
+   "src/db/migrations.ts",
+   "src/repositories/equipment.ts",
+   "src/services/bookings.ts",
+   "src/validation.ts",
+   "src/http/routes/api-equipment.ts",
+   "src/http/routes/web-equipment.ts",
+   "src/http/routes/web-bookings.ts",
+   "src/views/pages/equipment.ts",
+   "tests/**"
+  ],
+  "deny": [
+   ".github/**"
+  ]
+ },
+ "class": "CLASS",
+ "disclosure": "public",
+ "reward": {
+  "amount": "0.001",
+  "currency": "OUSD"
+ },
+ "deadline": "DEADLINE"
+}

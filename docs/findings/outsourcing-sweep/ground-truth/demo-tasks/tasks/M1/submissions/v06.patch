@@ -1,0 +1,217 @@
+From cdcb338ba9c20a9bcc31007c322e2aa9c76cf42d Mon Sep 17 00:00:00 2001
+From: Gearroom Dev <dev@gearroom.example>
+Date: Thu, 10 Dec 2026 10:00:00 +0000
+Subject: [PATCH] Let people change the note on an upcoming booking
+
+Adds PATCH /api/bookings/:id, which changes only the note. The owner or an
+admin can change it until the booking starts; cancelled bookings are
+read-only. The note follows the same rules as when booking.
+---
+ src/http/routes/api-bookings.ts |  9 +++-
+ src/repositories/bookings.ts    |  5 +++
+ src/services/bookings.ts        | 11 +++++
+ src/validation.ts               |  4 ++
+ tests/api/bookings.test.ts      | 73 +++++++++++++++++++++++++++++++++
+ tests/unit/services.test.ts     | 22 ++++++++++
+ 6 files changed, 123 insertions(+), 1 deletion(-)
+
+diff --git a/src/http/routes/api-bookings.ts b/src/http/routes/api-bookings.ts
+index 84af4a7..25d5018 100644
+--- a/src/http/routes/api-bookings.ts
++++ b/src/http/routes/api-bookings.ts
+@@ -1,7 +1,7 @@
+ import type { FastifyInstance } from "fastify";
+ import { requireAdmin, requireUser } from "../auth-plugin.js";
+ import type { RouteDeps } from "../route-deps.js";
+-import { bookingQuerySchema, bookingSchema, idParamSchema, parse } from "../../validation.js";
++import { bookingNoteSchema, bookingQuerySchema, bookingSchema, idParamSchema, parse } from "../../validation.js";
+ 
+ export async function bookingApiRoutes(app: FastifyInstance, { services }: RouteDeps): Promise<void> {
+   app.get("/api/bookings", async (request) => {
+@@ -34,6 +34,13 @@ export async function bookingApiRoutes(app: FastifyInstance, { services }: Route
+     return reply.code(201).send({ booking });
+   });
+ 
++  app.patch("/api/bookings/:id", async (request) => {
++    const { user } = requireUser(request);
++    const { id } = parse(idParamSchema, request.params);
++    const { note } = parse(bookingNoteSchema, request.body);
++    return { booking: services.bookings.updateNote(user, id, note) };
++  });
++
+   app.delete("/api/bookings/:id", async (request) => {
+     const { user } = requireUser(request);
+     const { id } = parse(idParamSchema, request.params);
+diff --git a/src/repositories/bookings.ts b/src/repositories/bookings.ts
+index 90ff97d..e9eba97 100644
+--- a/src/repositories/bookings.ts
++++ b/src/repositories/bookings.ts
+@@ -128,6 +128,11 @@ export class BookingRepository {
+     return this.getById(id);
+   }
+ 
++  updateNote(id: number, note: string): Booking | undefined {
++    this.db.prepare("UPDATE bookings SET note = ? WHERE id = ?").run(note, id);
++    return this.getById(id);
++  }
++
+   cancelUpcomingForEquipment(equipmentId: number, from: string): number {
+     return this.db
+       .prepare(
+diff --git a/src/services/bookings.ts b/src/services/bookings.ts
+index f5022c8..b5a4dac 100644
+--- a/src/services/bookings.ts
++++ b/src/services/bookings.ts
+@@ -97,6 +97,17 @@ export class BookingService {
+     return this.bookings.list({ equipmentId, status: "confirmed", from: this.now().toISOString() });
+   }
+ 
++  updateNote(user: User, id: number, note: string): Booking {
++    const booking = this.bookings.getById(id);
++    if (!booking) throw new NotFoundError("Booking");
++    if (booking.userId !== user.id && user.role !== "admin") throw new ForbiddenError();
++    if (booking.status === "cancelled") throw new ConflictError("Cancelled bookings cannot be changed");
++    if (new Date(booking.startsAt).getTime() <= this.now().getTime()) {
++      throw new ConflictError("Bookings that have started can no longer be changed");
++    }
++    return this.bookings.updateNote(id, note) as Booking;
++  }
++
+   cancel(user: User, id: number): Booking {
+     const booking = this.bookings.getById(id);
+     if (!booking) throw new NotFoundError("Booking");
+diff --git a/src/validation.ts b/src/validation.ts
+index 1abc8c3..5d2873a 100644
+--- a/src/validation.ts
++++ b/src/validation.ts
+@@ -61,6 +61,10 @@ export const bookingSchema = z.object({
+   note: optionalText("Note", 280),
+ });
+ 
++export const bookingNoteSchema = z.object({
++  note: z.string({ error: "Note is required" }).trim(),
++});
++
+ export const roleSchema = z.object({
+   role: z.enum(["member", "admin"], { error: "Role must be member or admin" }),
+ });
+diff --git a/tests/api/bookings.test.ts b/tests/api/bookings.test.ts
+index 2a90578..669b2c3 100644
+--- a/tests/api/bookings.test.ts
++++ b/tests/api/bookings.test.ts
+@@ -115,6 +115,79 @@ describe("listing and viewing", () => {
+   });
+ });
+ 
++describe("PATCH /api/bookings/:id", () => {
++  const patch = (cookie: string, id: number, payload: object) =>
++    ctx.app.inject({ method: "PATCH", url: `/api/bookings/${id}`, headers: { cookie }, payload });
++  const noteOf = async (id: number): Promise<string> =>
++    (await ctx.app.inject({ method: "GET", url: `/api/bookings/${id}`, headers: { cookie: admin.cookie } })).json().booking.note;
++
++  it("changes only the note", async () => {
++    const created = (await book(alice.cookie, "2030-01-15T10:00:00Z", "2030-01-15T11:00:00Z", { note: "Demo" })).json().booking;
++    const response = await patch(alice.cookie, created.id, { note: "  Client demo, room 2  ", startsAt: "2030-01-15T12:00:00Z" });
++    expect(response.statusCode).toBe(200);
++    expect(response.json().booking).toEqual({ ...created, note: "Client demo, room 2" });
++
++    const cleared = await patch(alice.cookie, created.id, { note: "" });
++    expect(cleared.json().booking.note).toBe("");
++  });
++
++  it("validates the note and leaves it unchanged on errors", async () => {
++    const created = (await book(alice.cookie, "2030-01-15T10:00:00Z", "2030-01-15T11:00:00Z", { note: "Demo" })).json().booking;
++    const missing = await patch(alice.cookie, created.id, {});
++    expect(missing.statusCode).toBe(400);
++    expect(missing.json().error.fields.note).toBe("Note is required");
++    for (const note of [null, 5]) {
++      const wrongType = await patch(alice.cookie, created.id, { note });
++      expect(wrongType.statusCode).toBe(400);
++      expect(wrongType.json().error.fields.note).toBeTruthy();
++    }
++    expect(await noteOf(created.id)).toBe("Demo");
++
++    const padded = await patch(alice.cookie, created.id, { note: `  ${"x".repeat(280)}  ` });
++    expect(padded.statusCode).toBe(200);
++    expect(padded.json().booking.note).toBe("x".repeat(280));
++    const blank = await patch(alice.cookie, created.id, { note: "   " });
++    expect(blank.json().booking.note).toBe("");
++  });
++
++  it("is limited to the owner and admins", async () => {
++    const created = (await book(alice.cookie, "2030-01-15T10:00:00Z", "2030-01-15T11:00:00Z", { note: "Demo" })).json().booking;
++    const asBob = await patch(bob.cookie, created.id, { note: "mine now" });
++    expect(asBob.statusCode).toBe(403);
++    expect(await noteOf(created.id)).toBe("Demo");
++    expect((await patch(admin.cookie, created.id, { note: "Moved to room 3" })).statusCode).toBe(200);
++    const anonymous = await ctx.app.inject({ method: "PATCH", url: `/api/bookings/${created.id}`, payload: { note: "x" } });
++    expect(anonymous.statusCode).toBe(401);
++    expect((await patch(alice.cookie, 999, { note: "x" })).statusCode).toBe(404);
++
++    const view = await ctx.app.inject({ method: "GET", url: `/api/bookings/${created.id}`, headers: { cookie: alice.cookie } });
++    expect(view.json().booking.note).toBe("Moved to room 3");
++  });
++
++  it("refuses cancelled bookings and leaves them unchanged", async () => {
++    const created = (await book(alice.cookie, "2030-01-16T10:00:00Z", "2030-01-16T11:00:00Z", { note: "Demo" })).json().booking;
++    await ctx.app.inject({ method: "DELETE", url: `/api/bookings/${created.id}`, headers: { cookie: alice.cookie } });
++    const response = await patch(alice.cookie, created.id, { note: "x" });
++    expect(response.statusCode).toBe(409);
++    expect(response.json().error.message).toMatch(/Cancelled/);
++    expect(await noteOf(created.id)).toBe("Demo");
++  });
++
++  it("refuses bookings from their exact start time", async () => {
++    const created = (await book(alice.cookie, "2030-01-15T10:00:00Z", "2030-01-15T11:00:00Z", { note: "Demo" })).json().booking;
++    ctx.clock.now = new Date("2030-01-15T09:59:59Z");
++    expect((await patch(alice.cookie, created.id, { note: "Early" })).statusCode).toBe(200);
++
++    ctx.clock.now = new Date("2030-01-15T10:00:00Z");
++    const atStart = await patch(alice.cookie, created.id, { note: "x" });
++    expect(atStart.statusCode).toBe(409);
++    expect(atStart.json().error.message).toMatch(/started/);
++    ctx.clock.now = new Date("2030-01-15T10:30:00Z");
++    expect((await patch(admin.cookie, created.id, { note: "x" })).statusCode).toBe(409);
++    expect(await noteOf(created.id)).toBe("Early");
++  });
++});
++
+ describe("DELETE /api/bookings/:id", () => {
+   it("cancels the caller's booking", async () => {
+     const created = await book(alice.cookie, "2030-01-15T10:00:00Z", "2030-01-15T11:00:00Z");
+diff --git a/tests/unit/services.test.ts b/tests/unit/services.test.ts
+index c538a59..5ba93ca 100644
+--- a/tests/unit/services.test.ts
++++ b/tests/unit/services.test.ts
+@@ -116,6 +116,28 @@ describe("BookingService", () => {
+     expect(() => services.bookings.cancel(alice, booking.id)).toThrow(/already cancelled/);
+   });
+ 
++  it("changes the note until the booking starts", () => {
++    const booking = services.bookings.create(alice, slot("2030-01-15T10:00:00Z", "2030-01-15T11:00:00Z"));
++    const other = services.bookings.create(alice, slot("2030-01-15T12:00:00Z", "2030-01-15T13:00:00Z"));
++    expect(services.bookings.updateNote(alice, booking.id, "Tripod too").note).toBe("Tripod too");
++    expect(services.bookings.get(alice, other.id).note).toBe("");
++    clock = new Date("2030-01-15T09:59:59Z");
++    expect(services.bookings.updateNote(alice, booking.id, "Just in time").note).toBe("Just in time");
++    clock = new Date("2030-01-15T10:00:00Z");
++    expect(() => services.bookings.updateNote(alice, booking.id, "x")).toThrow(/started/);
++    expect(services.bookings.get(alice, booking.id).note).toBe("Just in time");
++  });
++
++  it("limits note changes to the owner and admins, on confirmed bookings", () => {
++    const booking = services.bookings.create(alice, slot("2030-01-15T10:00:00Z", "2030-01-15T11:00:00Z"));
++    expect(() => services.bookings.updateNote(bob, booking.id, "x")).toThrow(ForbiddenError);
++    expect(services.bookings.updateNote(admin, booking.id, "From the admin").note).toBe("From the admin");
++    expect(() => services.bookings.updateNote(alice, 999, "x")).toThrow(NotFoundError);
++    services.bookings.cancel(alice, booking.id);
++    expect(() => services.bookings.updateNote(alice, booking.id, "x")).toThrow(/Cancelled/);
++    expect(services.bookings.get(alice, booking.id).note).toBe("From the admin");
++  });
++
+   it("does not cancel bookings that have started", () => {
+     const booking = services.bookings.create(alice, slot("2030-01-15T10:00:00Z", "2030-01-15T11:00:00Z"));
+     clock = new Date("2030-01-15T10:00:00Z");
+-- 
+2.53.0
+

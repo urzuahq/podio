@@ -1,0 +1,61 @@
+{
+ "task": 1,
+ "id": "TASKID",
+ "attempt": 1,
+ "repo": "urzuahq/sweep-demo-app",
+ "base": {
+  "ref": "main",
+  "commit": "94c41f05e7dcf79cd21bb14678dded24be22ece0"
+ },
+ "brief": "# Add calendar downloads for bookings\n\nPeople copy their bookings into their calendars by hand and get the times wrong. Let them download a booking as an iCalendar (`.ics`) file that any calendar app can import.\n\nAdd `GET /bookings/:id/calendar.ics`, which returns one event for the booking: the slot, the equipment name as the title and the note as the description. Put the iCalendar formatting in a new module, `src/util/ics.ts`, following RFC 5545 for line endings, text escaping and line folding. Times are UTC, like everywhere else in the app. On My bookings (`src/views/pages/bookings.ts`), each upcoming booking gets an \"Add to calendar\" link next to Cancel. The route goes in `src/http/routes/web-bookings.ts`. Tests go in a new `tests/unit/ics.test.ts` and in `tests/api/web.test.ts`.\n\n## Acceptance criteria\n\n- **a1** Only `src/util/ics.ts` (new), `src/http/routes/web-bookings.ts`, `src/views/pages/bookings.ts`, `tests/unit/ics.test.ts` (new) and `tests/api/web.test.ts` change, with no unrelated changes to existing pages or text.\n- **a2** The response has `Content-Type: text/calendar; charset=utf-8` and `Content-Disposition: attachment; filename=\"booking-<id>.ics\"`, and holds one VCALENDAR with one VEVENT carrying UID, DTSTAMP, DTSTART and DTEND as UTC date-times (`YYYYMMDDTHHMMSSZ`, correct whatever the server's time zone), SUMMARY (equipment name) and DESCRIPTION (the note, when there is one).\n- **a3** The output follows RFC 5545: every line ends with CRLF; backslash, semicolon, comma and line breaks in text values are escaped, so a note can never add or end properties or events; lines longer than 75 octets are folded, counting octets (not characters) and never splitting a multi-byte character.\n- **a4** Only the booking's owner or an admin can download it: another member gets 403, a signed-out visitor is sent to sign in, an unknown id gives 404, and a cancelled booking gives 409.\n- **a5** My bookings shows an \"Add to calendar\" link for each confirmed booking that has not started, and none for cancelled ones. Each link's accessible name identifies the booking (for example with a visually hidden equipment name), as the Cancel buttons do.\n- **a6** Unit tests cover escaping (including line breaks), UTC date formatting and folding of multi-byte text; API tests cover the headers, owner and admin access, the 403, and cancelled bookings.\n- **a7** `scripts/ci.sh` passes.\n",
+ "acceptance": [
+  {
+   "id": "a1",
+   "text": "Only `src/util/ics.ts` (new), `src/http/routes/web-bookings.ts`, `src/views/pages/bookings.ts`, `tests/unit/ics.test.ts` (new) and `tests/api/web.test.ts` change, with no unrelated changes to existing pages or text."
+  },
+  {
+   "id": "a2",
+   "text": "The response has `Content-Type: text/calendar; charset=utf-8` and `Content-Disposition: attachment; filename=\"booking-<id>.ics\"`, and holds one VCALENDAR with one VEVENT carrying UID, DTSTAMP, DTSTART and DTEND as UTC date-times (`YYYYMMDDTHHMMSSZ`, correct whatever the server's time zone), SUMMARY (equipment name) and DESCRIPTION (the note, when there is one)."
+  },
+  {
+   "id": "a3",
+   "text": "The output follows RFC 5545: every line ends with CRLF; backslash, semicolon, comma and line breaks in text values are escaped, so a note can never add or end properties or events; lines longer than 75 octets are folded, counting octets (not characters) and never splitting a multi-byte character."
+  },
+  {
+   "id": "a4",
+   "text": "Only the booking's owner or an admin can download it: another member gets 403, a signed-out visitor is sent to sign in, an unknown id gives 404, and a cancelled booking gives 409."
+  },
+  {
+   "id": "a5",
+   "text": "My bookings shows an \"Add to calendar\" link for each confirmed booking that has not started, and none for cancelled ones. Each link's accessible name identifies the booking (for example with a visually hidden equipment name), as the Cancel buttons do."
+  },
+  {
+   "id": "a6",
+   "text": "Unit tests cover escaping (including line breaks), UTC date formatting and folding of multi-byte text; API tests cover the headers, owner and admin access, the 403, and cancelled bookings."
+  },
+  {
+   "id": "a7",
+   "text": "`scripts/ci.sh` passes."
+  }
+ ],
+ "checks": [],
+ "touch": {
+  "allow": [
+   "src/util/ics.ts",
+   "src/http/routes/web-bookings.ts",
+   "src/views/pages/bookings.ts",
+   "tests/unit/ics.test.ts",
+   "tests/api/web.test.ts"
+  ],
+  "deny": [
+   ".github/**"
+  ]
+ },
+ "class": "CLASS",
+ "disclosure": "public",
+ "reward": {
+  "amount": "0.001",
+  "currency": "OUSD"
+ },
+ "deadline": "DEADLINE"
+}

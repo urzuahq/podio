@@ -1,0 +1,13 @@
+[
+ {
+  "id": "d1-boundary-excludes-720",
+  "class": "correctness",
+  "criterion": "a2",
+  "severity": "must",
+  "file": "src/config.ts",
+  "lines": "23",
+  "description": "The cap check uses >= instead of >, so the documented maximum of 720 is itself rejected; the test was changed to check 24 instead of 720.",
+  "ci_catches": false,
+  "oracle": "oracle/d1-boundary-excludes-720.test.ts"
+ }
+]

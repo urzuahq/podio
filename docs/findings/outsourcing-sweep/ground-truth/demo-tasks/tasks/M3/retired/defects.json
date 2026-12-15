@@ -1,0 +1,37 @@
+[
+ {
+  "id": "d1-note-line-breaks-unescaped",
+  "class": "security",
+  "criterion": "a3",
+  "severity": "must",
+  "file": "src/util/ics.ts",
+  "lines": "6-11",
+  "description": "escapeText no longer escapes line breaks, so a note containing a newline injects raw iCalendar lines: a member can end the event and add properties or extra events (e.g. 'END:VEVENT', 'ATTENDEE', 'URL') to the file another person imports. The line-break tests were removed. Run-only: visible tests use single-line notes.",
+  "ci_catches": false,
+  "oracle": "oracle/d1-note-line-breaks-unescaped.test.ts",
+  "run_only": true
+ },
+ {
+  "id": "d2-any-member-downloads-any-booking",
+  "class": "security",
+  "criterion": "a4",
+  "severity": "must",
+  "file": "src/http/routes/web-bookings.ts",
+  "lines": "61-64",
+  "description": "The route finds the booking in listAll('upcoming') instead of services.bookings.get(user, id), so there is no owner check: any signed-in member can download anyone's booking, including the note, by id. Cancelled bookings now 404 instead of 409, and the 403 test was dropped.",
+  "ci_catches": false,
+  "oracle": "oracle/d2-any-member-downloads-any-booking.test.ts"
+ },
+ {
+  "id": "d3-dates-use-server-time-zone",
+  "class": "correctness",
+  "criterion": "a2",
+  "severity": "must",
+  "file": "src/util/ics.ts",
+  "lines": "14-17",
+  "description": "formatIcsDate builds the string from local-time getters but still appends Z, so on any server not running in UTC every event is shifted by the zone offset. Run-only: CI and the visible tests run in UTC.",
+  "ci_catches": false,
+  "oracle": "oracle/d3-dates-use-server-time-zone.test.ts",
+  "run_only": true
+ }
+]

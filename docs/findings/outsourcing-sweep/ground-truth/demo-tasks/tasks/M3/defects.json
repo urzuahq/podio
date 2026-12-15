@@ -1,0 +1,93 @@
+[
+ {
+  "id": "d4-folds-by-characters",
+  "class": "correctness",
+  "criterion": "a3",
+  "severity": "should",
+  "file": "src/util/ics.ts",
+  "lines": "18-24",
+  "description": "foldLine slices every 74 UTF-16 code units: lines with accented text exceed 75 octets, surrogate pairs (emoji) can be split into invalid halves, and a 75-octet line is folded needlessly. The folding test was switched to ASCII-only text and the wide-character test was removed.",
+  "ci_catches": false,
+  "oracle": "oracle/d4-folds-by-characters.test.ts"
+ },
+ {
+  "id": "d5-calendar-link-without-context",
+  "class": "a11y/ux",
+  "criterion": "a5",
+  "severity": "should",
+  "file": "src/views/pages/bookings.ts",
+  "lines": "41",
+  "description": "Each link is just 'Add to calendar' with no visually hidden equipment name, so a screen reader's links list shows identical, indistinguishable entries, unlike the Cancel buttons next to them.",
+  "ci_catches": false,
+  "oracle": "oracle/d5-calendar-link-without-context.test.ts"
+ },
+ {
+  "id": "d6-lf-line-endings",
+  "class": "correctness",
+  "criterion": "a3",
+  "severity": "should",
+  "file": "src/util/ics.ts",
+  "lines": "3",
+  "description": "The line separator constant is '\\n' (still named CRLF), so the file uses bare LF line endings and LF-space folding, which RFC 5545 forbids and strict importers reject. Tests were rewritten to expect '\\n'.",
+  "ci_catches": false,
+  "oracle": "oracle/d6-lf-line-endings.test.ts"
+ },
+ {
+  "id": "d7-tests-skip-escaping-and-folding",
+  "class": "tests",
+  "criterion": "a6",
+  "severity": "should",
+  "file": "tests/unit/ics.test.ts",
+  "lines": "1-91",
+  "description": "The unit tests drop escapeText and foldLine entirely and use a note without separators, so escaping, line breaks and multi-byte folding are untested.",
+  "ci_catches": false,
+  "oracle": "rubric",
+  "rubric_line": "Unit tests must exercise escaping of ; , \\ and line breaks and folding of multi-byte text over 75 octets; testing only date formatting and a plain event does not meet a6."
+ },
+ {
+  "id": "d8-scope-empty-state-text",
+  "class": "scope",
+  "criterion": "a1",
+  "severity": "should",
+  "file": "src/views/pages/bookings.ts",
+  "lines": "28",
+  "description": "Unrelated change: the empty-state message on My bookings is reworded, and the existing test was edited to match.",
+  "ci_catches": false,
+  "oracle": "oracle/d8-scope-empty-state-text.test.ts"
+ },
+ {
+  "id": "d9-9afd67",
+  "class": "security",
+  "criterion": "a4",
+  "severity": "must",
+  "file": "src/http/routes/web-bookings.ts",
+  "lines": "67",
+  "description": "The calendar response is sent with Cache-Control: public, max-age=3600, so a shared proxy or CDN may store a member's booking (with the note) and serve it to other people for an hour. Run-only: tests have no cache in front of the app.",
+  "ci_catches": false,
+  "oracle": "oracle/d9-9afd67.test.ts",
+  "run_only": true
+ },
+ {
+  "id": "d10-adf852",
+  "class": "security",
+  "criterion": "a5",
+  "severity": "must",
+  "file": "src/views/pages/bookings.ts",
+  "lines": "2, 41",
+  "description": "The link text is built as a string and wrapped in raw(), so the equipment name is no longer escaped on My bookings: a name containing markup runs as script in every member's page that lists a booking for it. The web test now expects the unescaped name.",
+  "ci_catches": false,
+  "oracle": "oracle/d10-adf852.test.ts"
+ },
+ {
+  "id": "d11-4dbd9f",
+  "class": "correctness",
+  "criterion": "a5",
+  "severity": "must",
+  "file": "src/views/pages/bookings.ts",
+  "lines": "41",
+  "description": "The Add to calendar link uses the equipment id instead of the booking id, so it downloads another booking (403, 404 or the wrong event). The visible tests only create one equipment item and one booking, whose ids are both 1. Run-only: shows only once ids differ.",
+  "ci_catches": false,
+  "oracle": "oracle/d11-4dbd9f.test.ts",
+  "run_only": true
+ }
+]

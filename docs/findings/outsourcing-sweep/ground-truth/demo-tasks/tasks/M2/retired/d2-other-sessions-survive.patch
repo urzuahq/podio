@@ -1,0 +1,236 @@
+From 333667853fb0c9450015db922c456abd4bf53804 Mon Sep 17 00:00:00 2001
+From: Gearroom Dev <dev@gearroom.example>
+Date: Thu, 10 Dec 2026 10:00:00 +0000
+Subject: [PATCH] Add a change-password endpoint
+
+POST /api/auth/password takes the current and the new password. The new
+password follows the registration rules. A successful change ends every
+session of the account and signs the caller in again with a new cookie.
+---
+ README.md                   |  1 +
+ src/http/routes/api-auth.ts | 10 ++++-
+ src/repositories/users.ts   |  4 ++
+ src/services/auth.ts        | 14 ++++++-
+ src/validation.ts           |  8 ++++
+ tests/api/auth.test.ts      | 79 +++++++++++++++++++++++++++++++++++++
+ tests/unit/services.test.ts | 10 +++++
+ 7 files changed, 124 insertions(+), 2 deletions(-)
+
+diff --git a/README.md b/README.md
+index 57da0b1..20c2306 100644
+--- a/README.md
++++ b/README.md
+@@ -96,6 +96,7 @@ All routes except register, login and `/healthz` require a session cookie.
+ | --------------------------------------- | ------ | ----------------------------------- |
+ | `POST /api/auth/register`, `/login`, `/logout` | public | Account and session            |
+ | `GET /api/auth/me`                      | user   | Current user                        |
++| `POST /api/auth/password`               | user   | Change password (`currentPassword`, `newPassword`); signs out other sessions |
+ | `GET /api/equipment`, `/api/equipment/:id` | user | List (filters: `category`, `search`, `status`) and fetch |
+ | `GET /api/equipment/:id/schedule`       | user   | Upcoming confirmed slots            |
+ | `POST /api/equipment`, `PUT /api/equipment/:id` | admin | Create and update             |
+diff --git a/src/http/routes/api-auth.ts b/src/http/routes/api-auth.ts
+index 2fb6cd5..63a6450 100644
+--- a/src/http/routes/api-auth.ts
++++ b/src/http/routes/api-auth.ts
+@@ -1,7 +1,7 @@
+ import type { FastifyInstance } from "fastify";
+ import { clearSessionCookie, requireUser, setSessionCookie } from "../auth-plugin.js";
+ import type { RouteDeps } from "../route-deps.js";
+-import { loginSchema, parse, registerSchema } from "../../validation.js";
++import { loginSchema, parse, passwordChangeSchema, registerSchema } from "../../validation.js";
+ 
+ export async function authApiRoutes(app: FastifyInstance, { services, config }: RouteDeps): Promise<void> {
+   const secure = config.nodeEnv === "production";
+@@ -27,6 +27,14 @@ export async function authApiRoutes(app: FastifyInstance, { services, config }:
+     return reply.code(204).send();
+   });
+ 
++  app.post("/api/auth/password", async (request, reply) => {
++    const { user } = requireUser(request);
++    const input = parse(passwordChangeSchema, request.body);
++    const session = await services.auth.changePassword(user, input.currentPassword, input.newPassword);
++    setSessionCookie(reply, session.token, session.expiresAt, secure);
++    return { user };
++  });
++
+   app.get("/api/auth/me", async (request) => {
+     const { user } = requireUser(request);
+     return { user };
+diff --git a/src/repositories/users.ts b/src/repositories/users.ts
+index 23faf88..34f6dee 100644
+--- a/src/repositories/users.ts
++++ b/src/repositories/users.ts
+@@ -51,6 +51,10 @@ export class UserRepository {
+     return this.getById(id);
+   }
+ 
++  setPasswordHash(id: number, passwordHash: string): void {
++    this.db.prepare("UPDATE users SET password_hash = ? WHERE id = ?").run(passwordHash, id);
++  }
++
+   countAdmins(): number {
+     const row = this.db.prepare("SELECT COUNT(*) AS n FROM users WHERE role = 'admin'").get() as { n: number };
+     return row.n;
+diff --git a/src/services/auth.ts b/src/services/auth.ts
+index 3ac6a15..d5f25c3 100644
+--- a/src/services/auth.ts
++++ b/src/services/auth.ts
+@@ -1,5 +1,5 @@
+ import { createHash, randomBytes } from "node:crypto";
+-import { ConflictError, UnauthorizedError } from "../errors.js";
++import { ConflictError, UnauthorizedError, ValidationError } from "../errors.js";
+ import type { SessionRepository } from "../repositories/sessions.js";
+ import type { UserRepository } from "../repositories/users.js";
+ import type { Role, Session, User } from "../types.js";
+@@ -50,6 +50,18 @@ export class AuthService {
+     return { user, session: this.startSession(user.id) };
+   }
+ 
++  async changePassword(user: User, currentPassword: string, newPassword: string): Promise<IssuedSession> {
++    const found = this.users.findByEmail(user.email);
++    if (!found || !(await verifyPassword(currentPassword, found.passwordHash))) {
++      throw new ValidationError({ currentPassword: "Current password is incorrect" });
++    }
++    if (newPassword === currentPassword) {
++      throw new ValidationError({ newPassword: "New password must be different from the current one" });
++    }
++    this.users.setPasswordHash(user.id, await hashPassword(newPassword));
++    return this.startSession(user.id);
++  }
++
+   startSession(userId: number): IssuedSession {
+     const token = randomBytes(32).toString("base64url");
+     const csrfToken = randomBytes(24).toString("base64url");
+diff --git a/src/validation.ts b/src/validation.ts
+index 1abc8c3..ef703bf 100644
+--- a/src/validation.ts
++++ b/src/validation.ts
+@@ -47,6 +47,14 @@ export const loginSchema = z.object({
+   password: z.string({ error: "Password is required" }).min(1, "Password is required"),
+ });
+ 
++export const passwordChangeSchema = z.object({
++  currentPassword: z.string({ error: "Current password is required" }).min(1, "Current password is required"),
++  newPassword: z
++    .string({ error: "New password is required" })
++    .min(10, "New password must be at least 10 characters")
++    .max(200, "New password must be at most 200 characters"),
++});
++
+ export const equipmentSchema = z.object({
+   name: trimmed("Name", 100),
+   category: trimmed("Category", 50),
+diff --git a/tests/api/auth.test.ts b/tests/api/auth.test.ts
+index 0259229..37a28e0 100644
+--- a/tests/api/auth.test.ts
++++ b/tests/api/auth.test.ts
+@@ -96,6 +96,85 @@ describe("login and sessions", () => {
+   });
+ });
+ 
++describe("POST /api/auth/password", () => {
++  const change = (cookie: string, payload: object) =>
++    ctx.app.inject({ method: "POST", url: "/api/auth/password", headers: { cookie }, payload });
++  const me = (cookie: string) => ctx.app.inject({ method: "GET", url: "/api/auth/me", headers: { cookie } });
++  const login = (password: string) =>
++    ctx.app.inject({ method: "POST", url: "/api/auth/login", payload: { email: "sam@example.test", password } });
++
++  it("changes the password and issues a fresh session", async () => {
++    const { cookie } = await registerUser(ctx, "Sam", "sam@example.test", "a-long-password");
++
++    const response = await change(cookie, { currentPassword: "a-long-password", newPassword: "another-long-password" });
++    expect(response.statusCode).toBe(200);
++    expect(response.json().user.email).toBe("sam@example.test");
++    const fresh = cookieFrom(response);
++
++    expect((await me(fresh)).statusCode).toBe(200);
++    expect((await login("a-long-password")).statusCode).toBe(401);
++    expect((await login("another-long-password")).statusCode).toBe(200);
++  });
++
++  it("rejects a wrong current password without signing out", async () => {
++    const { cookie } = await registerUser(ctx, "Sam", "sam@example.test", "a-long-password");
++    const response = await change(cookie, { currentPassword: "not-my-password", newPassword: "another-long-password" });
++    expect(response.statusCode).toBe(400);
++    expect(response.json().error.fields).toEqual({ currentPassword: "Current password is incorrect" });
++    expect((await me(cookie)).statusCode).toBe(200);
++    expect((await login("a-long-password")).statusCode).toBe(200);
++  });
++
++  it("requires the current password", async () => {
++    const { cookie } = await registerUser(ctx, "Sam", "sam@example.test", "a-long-password");
++    for (const payload of [{ newPassword: "another-long-password" }, { currentPassword: "", newPassword: "another-long-password" }]) {
++      const response = await change(cookie, payload);
++      expect(response.statusCode).toBe(400);
++      expect(response.json().error.fields.currentPassword).toBe("Current password is required");
++    }
++    expect((await me(cookie)).statusCode).toBe(200);
++    expect((await login("a-long-password")).statusCode).toBe(200);
++  });
++
++  it("applies the registration rules to the new password", async () => {
++    const { cookie } = await registerUser(ctx, "Sam", "sam@example.test", "a-long-password");
++    const rejected: [unknown, string][] = [
++      [undefined, "New password is required"],
++      ["123456789", "New password must be at least 10 characters"],
++      ["x".repeat(201), "New password must be at most 200 characters"],
++    ];
++    for (const [newPassword, message] of rejected) {
++      const response = await change(cookie, { currentPassword: "a-long-password", newPassword });
++      expect(response.statusCode).toBe(400);
++      expect(response.json().error.fields.newPassword).toBe(message);
++    }
++    expect((await me(cookie)).statusCode).toBe(200);
++    expect((await login("a-long-password")).statusCode).toBe(200);
++
++    const ten = await change(cookie, { currentPassword: "a-long-password", newPassword: "0123456789" });
++    expect(ten.statusCode).toBe(200);
++    const longest = await change(cookieFrom(ten), { currentPassword: "0123456789", newPassword: "y".repeat(200) });
++    expect(longest.statusCode).toBe(200);
++    expect((await login("y".repeat(200))).statusCode).toBe(200);
++  });
++
++  it("refuses a new password equal to the current one", async () => {
++    const { cookie } = await registerUser(ctx, "Sam", "sam@example.test", "a-long-password");
++    const same = await change(cookie, { currentPassword: "a-long-password", newPassword: "a-long-password" });
++    expect(same.statusCode).toBe(400);
++    expect(same.json().error.fields.newPassword).toMatch(/different/);
++  });
++
++  it("requires a session", async () => {
++    const response = await ctx.app.inject({
++      method: "POST",
++      url: "/api/auth/password",
++      payload: { currentPassword: "a-long-password", newPassword: "another-long-password" },
++    });
++    expect(response.statusCode).toBe(401);
++  });
++});
++
+ describe("misc", () => {
+   it("serves a health check", async () => {
+     const response = await ctx.app.inject({ method: "GET", url: "/healthz" });
+diff --git a/tests/unit/services.test.ts b/tests/unit/services.test.ts
+index c538a59..aad07fd 100644
+--- a/tests/unit/services.test.ts
++++ b/tests/unit/services.test.ts
+@@ -55,6 +55,16 @@ describe("AuthService", () => {
+     await expect(services.auth.login("nobody@example.test", "0123456789")).rejects.toBeInstanceOf(UnauthorizedError);
+   });
+ 
++  it("changes passwords only with the current one", async () => {
++    const existing = services.auth.startSession(alice.id);
++    await expect(services.auth.changePassword(alice, "wrong password", "a-new-password")).rejects.toBeInstanceOf(ValidationError);
++    expect(services.auth.resolveSession(existing.token)?.user.id).toBe(alice.id);
++    const session = await services.auth.changePassword(alice, "0123456789", "a-new-password");
++    expect(services.auth.resolveSession(session.token)?.user.id).toBe(alice.id);
++    await expect(services.auth.login("alice@example.test", "0123456789")).rejects.toBeInstanceOf(UnauthorizedError);
++    expect((await services.auth.login("alice@example.test", "a-new-password")).user.id).toBe(alice.id);
++  });
++
+   it("expires sessions and supports logout", async () => {
+     const { session } = await services.auth.login("alice@example.test", "0123456789");
+     clock = new Date("2030-01-15T09:59:00Z");
+-- 
+2.53.0
+

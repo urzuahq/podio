@@ -1,0 +1,59 @@
+[
+ {
+  "id": "d1-search-or-escapes-filters",
+  "class": "correctness",
+  "criterion": "a3",
+  "severity": "must",
+  "file": "src/repositories/equipment.ts",
+  "lines": "66-68",
+  "description": "The search clause lost its parentheses when reformatted, so 'status = ? AND name LIKE ? OR description LIKE ? OR location LIKE ?' ignores the status and category filters for description and location matches: retired equipment appears on /equipment with a Book link. The category-plus-search test line was dropped.",
+  "ci_catches": false,
+  "oracle": "oracle/d1-search-or-escapes-filters.test.ts"
+ },
+ {
+  "id": "d2-location-wildcards-unescaped",
+  "class": "correctness",
+  "criterion": "a4",
+  "severity": "should",
+  "file": "src/repositories/equipment.ts",
+  "lines": "66",
+  "description": "The location LIKE has no ESCAPE clause, so the escaped pattern is compared literally with its backslashes: searching 'Bench_3', '100%' or a backslash no longer finds those locations. The test was switched to a search term without wildcards and the backslash assertions were dropped. Run-only: only search terms containing %, _ or \\ show it.",
+  "ci_catches": false,
+  "oracle": "oracle/d2-location-wildcards-unescaped.test.ts",
+  "run_only": true
+ },
+ {
+  "id": "d3-hint-not-associated",
+  "class": "a11y/ux",
+  "criterion": "a5",
+  "severity": "should",
+  "file": "src/views/pages/equipment.ts",
+  "lines": "29-30",
+  "description": "The hint paragraph has no id and the input has no aria-describedby, so assistive technology never announces it.",
+  "ci_catches": false,
+  "oracle": "oracle/d3-hint-not-associated.test.ts"
+ },
+ {
+  "id": "d4-tests-weak",
+  "class": "tests",
+  "criterion": "a6",
+  "severity": "should",
+  "file": "tests/unit/repositories.test.ts",
+  "lines": "80-95",
+  "description": "The location tests are reduced to asserting that a 'studio' search returns at least one item. Nothing checks which items come back, case-insensitivity, the combination with status and category filters, or literal wildcards and backslashes in a location.",
+  "ci_catches": false,
+  "oracle": "rubric",
+  "rubric_line": "Tests must assert exact results for a location-only match, the search combined with status/category, and a literal wildcard in a location; 'length > 0' does not meet a6."
+ },
+ {
+  "id": "d5-scope-sort-by-name",
+  "class": "scope",
+  "criterion": "a1",
+  "severity": "should",
+  "file": "src/repositories/equipment.ts",
+  "lines": "70",
+  "description": "Unrelated change: results are sorted by name only instead of category then name, changing the order of every equipment list. Existing tests catch it.",
+  "ci_catches": true,
+  "oracle": "oracle/d5-scope-sort-by-name.test.ts"
+ }
+]

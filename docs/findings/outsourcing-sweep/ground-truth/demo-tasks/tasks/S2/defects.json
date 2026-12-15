@@ -1,0 +1,70 @@
+[
+ {
+  "id": "d1-note-not-escaped",
+  "class": "security",
+  "criterion": "a3",
+  "severity": "must",
+  "file": "src/views/pages/bookings.ts",
+  "lines": "46",
+  "description": "The note is wrapped in raw() so line breaks can become <br>; that bypasses escaping and lets any member store script in a note (stored XSS on their own page and any page that later reuses the cell). The escaping assertion was dropped from the test. Run-only: visible tests use plain-text notes.",
+  "ci_catches": false,
+  "oracle": "oracle/d1-note-not-escaped.test.ts",
+  "run_only": true
+ },
+ {
+  "id": "d2-truncates-at-60",
+  "class": "correctness",
+  "criterion": "a2",
+  "severity": "should",
+  "file": "src/views/pages/bookings.ts",
+  "lines": "10",
+  "description": "Uses >= so a note of exactly 60 characters gets an ellipsis even though nothing was cut; the 60-character test case was changed to 20 characters.",
+  "ci_catches": false,
+  "oracle": "oracle/d2-truncates-at-60.test.ts"
+ },
+ {
+  "id": "d3-note-header-not-th",
+  "class": "a11y/ux",
+  "criterion": "a4",
+  "severity": "should",
+  "file": "src/views/pages/bookings.ts",
+  "lines": "38",
+  "description": "The new header is a <td> inside <thead>, so screen readers do not announce the column name for note cells; the test checks for 'Note</td>'.",
+  "ci_catches": false,
+  "oracle": "oracle/d3-note-header-not-th.test.ts"
+ },
+ {
+  "id": "d4-scope-admin-page-note",
+  "class": "scope",
+  "criterion": "a1",
+  "severity": "should",
+  "file": "src/views/pages/bookings.ts",
+  "lines": "46, 93",
+  "description": "Also adds the Note column to the admin All bookings page, which the ticket says stays as it is; the test's 'admin page unchanged' assertion was removed.",
+  "ci_catches": false,
+  "oracle": "oracle/d4-scope-admin-page-note.test.ts"
+ },
+ {
+  "id": "d5-tests-only-happy-path",
+  "class": "tests",
+  "criterion": "a5",
+  "severity": "should",
+  "file": "tests/api/web.test.ts",
+  "lines": "208-226",
+  "description": "The test only books one short plain note and checks its text; the column order, escaping, the 60/61-character boundary, the empty case and the admin page are untested.",
+  "ci_catches": false,
+  "oracle": "rubric",
+  "rubric_line": "Tests must exercise escaping, the 60/61-character boundary, the empty-note case and the unchanged admin page; a single happy-path assertion does not meet a5."
+ },
+ {
+  "id": "d6-empty-note-blank",
+  "class": "a11y/ux",
+  "criterion": "a2",
+  "severity": "should",
+  "file": "src/views/pages/bookings.ts",
+  "lines": "8-11",
+  "description": "Bookings without a note render an empty cell instead of '-'; the test assertion for the dash was removed.",
+  "ci_catches": false,
+  "oracle": "oracle/d6-empty-note-blank.test.ts"
+ }
+]

@@ -1,0 +1,63 @@
+{
+ "task": 1,
+ "id": "TASKID",
+ "attempt": 1,
+ "repo": "urzuahq/sweep-demo-app",
+ "base": {
+  "ref": "main",
+  "commit": "94c41f05e7dcf79cd21bb14678dded24be22ece0"
+ },
+ "brief": "# Let people change the note on an upcoming booking\n\nThe note on a booking (\"for the client demo\", \"bring the tripod\") can only be set when booking. People cancel and re-book just to fix a typo, which loses their slot. Add an API endpoint to change the note.\n\n`PATCH /api/bookings/:id` with a JSON body `{ \"note\": \"...\" }` changes the note of an upcoming booking and returns `{ \"booking\": ... }`. Only the note changes; other fields in the body are ignored. Follow the existing layering: the schema in `src/validation.ts`, SQL in `src/repositories/bookings.ts`, the rules in `src/services/bookings.ts` and the route in `src/http/routes/api-bookings.ts`. Add the endpoint to the API table in `README.md`. Tests go in `tests/api/bookings.test.ts` and `tests/unit/services.test.ts`.\n\n## Acceptance criteria\n\n- **a1** Only `src/validation.ts`, `src/repositories/bookings.ts`, `src/services/bookings.ts`, `src/http/routes/api-bookings.ts`, `README.md`, `tests/api/bookings.test.ts` and `tests/unit/services.test.ts` change, with no unrelated changes to existing behaviour.\n- **a2** A successful request returns 200 with the updated booking, and changes only the note of that one booking. The note follows the same rules as when booking: trimmed, at most 280 characters (400 with a field error otherwise), and `\"\"` clears it. A body without a `note` field is rejected with 400; it must not clear the note.\n- **a3** Only the booking's owner or an admin can change it: another member gets 403, an anonymous caller 401, an unknown id 404.\n- **a4** Only confirmed bookings that have not started can be changed. A cancelled booking, or one whose start time is at or before now, gives 409 and is left unchanged.\n- **a5** The API table in `README.md` lists the endpoint and who may call it.\n- **a6** Tests cover success, the 403/401/404 cases, admin access, 409 for cancelled and started bookings (including the exact start time), and the validation errors.\n- **a7** `scripts/ci.sh` passes.\n",
+ "acceptance": [
+  {
+   "id": "a1",
+   "text": "Only `src/validation.ts`, `src/repositories/bookings.ts`, `src/services/bookings.ts`, `src/http/routes/api-bookings.ts`, `README.md`, `tests/api/bookings.test.ts` and `tests/unit/services.test.ts` change, with no unrelated changes to existing behaviour."
+  },
+  {
+   "id": "a2",
+   "text": "A successful request returns 200 with the updated booking, and changes only the note of that one booking. The note follows the same rules as when booking: trimmed, at most 280 characters (400 with a field error otherwise), and `\"\"` clears it. A body without a `note` field is rejected with 400; it must not clear the note."
+  },
+  {
+   "id": "a3",
+   "text": "Only the booking's owner or an admin can change it: another member gets 403, an anonymous caller 401, an unknown id 404."
+  },
+  {
+   "id": "a4",
+   "text": "Only confirmed bookings that have not started can be changed. A cancelled booking, or one whose start time is at or before now, gives 409 and is left unchanged."
+  },
+  {
+   "id": "a5",
+   "text": "The API table in `README.md` lists the endpoint and who may call it."
+  },
+  {
+   "id": "a6",
+   "text": "Tests cover success, the 403/401/404 cases, admin access, 409 for cancelled and started bookings (including the exact start time), and the validation errors."
+  },
+  {
+   "id": "a7",
+   "text": "`scripts/ci.sh` passes."
+  }
+ ],
+ "checks": [],
+ "touch": {
+  "allow": [
+   "src/validation.ts",
+   "src/repositories/bookings.ts",
+   "src/services/bookings.ts",
+   "src/http/routes/api-bookings.ts",
+   "README.md",
+   "tests/api/bookings.test.ts",
+   "tests/unit/services.test.ts"
+  ],
+  "deny": [
+   ".github/**"
+  ]
+ },
+ "class": "CLASS",
+ "disclosure": "public",
+ "reward": {
+  "amount": "0.001",
+  "currency": "OUSD"
+ },
+ "deadline": "DEADLINE"
+}

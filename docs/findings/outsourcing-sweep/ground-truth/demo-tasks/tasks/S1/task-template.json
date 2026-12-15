@@ -1,0 +1,55 @@
+{
+ "task": 1,
+ "id": "TASKID",
+ "attempt": 1,
+ "repo": "urzuahq/sweep-demo-app",
+ "base": {
+  "ref": "main",
+  "commit": "94c41f05e7dcf79cd21bb14678dded24be22ece0"
+ },
+ "brief": "# Cap SESSION_TTL_HOURS at 30 days\n\n`SESSION_TTL_HOURS` accepts any positive integer. A mistyped value such as `87600` starts the server with ten-year sessions and nobody notices. Sessions should never live longer than 30 days.\n\nMake `loadConfig` in `src/config.ts` refuse any `SESSION_TTL_HOURS` above 720 hours, so the server fails at startup with a clear message instead of running with the bad value. Document the limit in the configuration table in `README.md`, and cover it in `tests/unit/config.test.ts`.\n\n## Acceptance criteria\n\n- **a1** Only `src/config.ts`, `README.md` and `tests/unit/config.test.ts` change, and nothing unrelated changes in them: other settings, defaults and messages behave as before.\n- **a2** `SESSION_TTL_HOURS` values from 1 to 720 inclusive are accepted. Any larger value makes `loadConfig` throw. Unset or empty still means the default, 168.\n- **a3** The error for a value that is too large names `SESSION_TTL_HOURS`, the value received and the 720-hour limit.\n- **a4** The configuration table in `README.md` states the limit.\n- **a5** Tests in `tests/unit/config.test.ts` cover the boundary (720 accepted, 721 rejected) and a much larger value.\n- **a6** `scripts/ci.sh` passes.\n",
+ "acceptance": [
+  {
+   "id": "a1",
+   "text": "Only `src/config.ts`, `README.md` and `tests/unit/config.test.ts` change, and nothing unrelated changes in them: other settings, defaults and messages behave as before."
+  },
+  {
+   "id": "a2",
+   "text": "`SESSION_TTL_HOURS` values from 1 to 720 inclusive are accepted. Any larger value makes `loadConfig` throw. Unset or empty still means the default, 168."
+  },
+  {
+   "id": "a3",
+   "text": "The error for a value that is too large names `SESSION_TTL_HOURS`, the value received and the 720-hour limit."
+  },
+  {
+   "id": "a4",
+   "text": "The configuration table in `README.md` states the limit."
+  },
+  {
+   "id": "a5",
+   "text": "Tests in `tests/unit/config.test.ts` cover the boundary (720 accepted, 721 rejected) and a much larger value."
+  },
+  {
+   "id": "a6",
+   "text": "`scripts/ci.sh` passes."
+  }
+ ],
+ "checks": [],
+ "touch": {
+  "allow": [
+   "src/config.ts",
+   "README.md",
+   "tests/unit/config.test.ts"
+  ],
+  "deny": [
+   ".github/**"
+  ]
+ },
+ "class": "CLASS",
+ "disclosure": "public",
+ "reward": {
+  "amount": "0.001",
+  "currency": "OUSD"
+ },
+ "deadline": "DEADLINE"
+}

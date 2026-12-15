@@ -1,0 +1,54 @@
+{
+ "task": 1,
+ "id": "TASKID",
+ "attempt": 1,
+ "repo": "urzuahq/sweep-demo-app",
+ "base": {
+  "ref": "main",
+  "commit": "94c41f05e7dcf79cd21bb14678dded24be22ece0"
+ },
+ "brief": "# Show booking notes on My bookings\n\nPeople add a note when they book (\"bring the HDMI adapter\", \"for the client demo\"), but the note is never shown again. Add it to the My bookings page.\n\nAdd a Note column to the table on `/bookings` (`src/views/pages/bookings.ts`), between Ends and Status. Keep the table readable: notes longer than 60 characters are shortened to their first 60 characters followed by \"…\", and a booking without a note shows \"-\", as empty locations do on the equipment list. The All bookings page for admins stays as it is. Cover the change in `tests/api/web.test.ts`.\n\n## Acceptance criteria\n\n- **a1** Only `src/views/pages/bookings.ts` and `tests/api/web.test.ts` change, and the All bookings page (`/admin/bookings`) is unchanged.\n- **a2** The My bookings table has a Note column between Ends and Status. A note of up to 60 characters is shown in full; a longer note shows its first 60 characters followed by \"…\"; an empty note shows \"-\".\n- **a3** Note text is HTML-escaped like every other user-supplied value; no note content can inject markup or script into the page.\n- **a4** The new column has a proper column header (`<th scope=\"col\">`), consistent with the rest of the table.\n- **a5** Tests in `tests/api/web.test.ts` cover the column header, escaping, the 60-character boundary, the empty case, and that All bookings is unchanged.\n- **a6** `scripts/ci.sh` passes.\n",
+ "acceptance": [
+  {
+   "id": "a1",
+   "text": "Only `src/views/pages/bookings.ts` and `tests/api/web.test.ts` change, and the All bookings page (`/admin/bookings`) is unchanged."
+  },
+  {
+   "id": "a2",
+   "text": "The My bookings table has a Note column between Ends and Status. A note of up to 60 characters is shown in full; a longer note shows its first 60 characters followed by \"…\"; an empty note shows \"-\"."
+  },
+  {
+   "id": "a3",
+   "text": "Note text is HTML-escaped like every other user-supplied value; no note content can inject markup or script into the page."
+  },
+  {
+   "id": "a4",
+   "text": "The new column has a proper column header (`<th scope=\"col\">`), consistent with the rest of the table."
+  },
+  {
+   "id": "a5",
+   "text": "Tests in `tests/api/web.test.ts` cover the column header, escaping, the 60-character boundary, the empty case, and that All bookings is unchanged."
+  },
+  {
+   "id": "a6",
+   "text": "`scripts/ci.sh` passes."
+  }
+ ],
+ "checks": [],
+ "touch": {
+  "allow": [
+   "src/views/pages/bookings.ts",
+   "tests/api/web.test.ts"
+  ],
+  "deny": [
+   ".github/**"
+  ]
+ },
+ "class": "CLASS",
+ "disclosure": "public",
+ "reward": {
+  "amount": "0.001",
+  "currency": "OUSD"
+ },
+ "deadline": "DEADLINE"
+}

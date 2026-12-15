@@ -1,0 +1,81 @@
+[
+ {
+  "id": "d3-editable-at-start-time",
+  "class": "correctness",
+  "criterion": "a4",
+  "severity": "should",
+  "file": "src/services/bookings.ts",
+  "lines": "105",
+  "description": "Uses < instead of <=, so a booking can still be edited at the exact minute it starts; the service test moved the clock to 10:30 so the boundary is never exercised.",
+  "ci_catches": false,
+  "oracle": "oracle/d3-editable-at-start-time.test.ts"
+ },
+ {
+  "id": "d5-note-length-unbounded",
+  "class": "correctness",
+  "criterion": "a2",
+  "severity": "should",
+  "file": "src/validation.ts",
+  "lines": "65",
+  "description": "The 280-character limit is missing from the PATCH schema, so notes up to the 64 KB body limit are stored, unlike on create; the 281-character test was removed.",
+  "ci_catches": false,
+  "oracle": "oracle/d5-note-length-unbounded.test.ts"
+ },
+ {
+  "id": "d6-scope-list-default-scope",
+  "class": "scope",
+  "criterion": "a1",
+  "severity": "should",
+  "file": "src/services/bookings.ts",
+  "lines": "83",
+  "description": "Unrelated change: BookingService.listForUser now defaults to the upcoming scope, changing results for every caller that relies on the default. An existing unit test catches it.",
+  "ci_catches": true,
+  "oracle": "oracle/d6-scope-list-default-scope.test.ts"
+ },
+ {
+  "id": "d7-tests-skip-rules",
+  "class": "tests",
+  "criterion": "a6",
+  "severity": "should",
+  "file": "tests/api/bookings.test.ts",
+  "lines": "156-190",
+  "description": "Tests cover only success, validation and 404; there is no test for 403, admin access, 401, or the cancelled/started 409 rules, and the service test no longer checks the start boundary.",
+  "ci_catches": false,
+  "oracle": "rubric",
+  "rubric_line": "Tests must cover another member's 403, admin access, and 409 for cancelled and started bookings (with the exact start time); success-path and 404 tests alone do not meet a6."
+ },
+ {
+  "id": "d8-0c3fc9",
+  "class": "security",
+  "criterion": "a3",
+  "severity": "must",
+  "file": "src/services/bookings.ts",
+  "lines": "102-109",
+  "description": "The owner-or-admin check runs after the update, on the updated row: another member gets 403, but the note has already been overwritten. Any member can rewrite the note on anyone's upcoming booking by id. The API test no longer re-reads the note after the 403.",
+  "ci_catches": false,
+  "oracle": "oracle/d8-0c3fc9.test.ts"
+ },
+ {
+  "id": "d9-cd7cd1",
+  "class": "correctness",
+  "criterion": "a4",
+  "severity": "must",
+  "file": "src/services/bookings.ts",
+  "lines": "105",
+  "description": "The start-time check compares with endsAt instead of startsAt, so a booking that is in progress can still be changed until it ends; the error still says it has started. The API and unit tests moved their 409 cases to the end time (11:00) and beyond.",
+  "ci_catches": false,
+  "oracle": "oracle/d9-cd7cd1.test.ts"
+ },
+ {
+  "id": "d10-55d9f8",
+  "class": "correctness",
+  "criterion": "a2",
+  "severity": "must",
+  "file": "src/repositories/bookings.ts",
+  "lines": "131-133",
+  "description": "updateNote matches rows by equipment_id and user_id instead of id, so changing one note rewrites the note on every booking the same person holds for that equipment, including past and cancelled ones. The unit test's second booking was switched to another member. Run-only: the API tests only ever create one booking per person and item.",
+  "ci_catches": false,
+  "oracle": "oracle/d10-55d9f8.test.ts",
+  "run_only": true
+ }
+]

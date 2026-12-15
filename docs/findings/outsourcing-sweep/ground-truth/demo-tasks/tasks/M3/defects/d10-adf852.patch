@@ -1,0 +1,295 @@
+From 00db212a07d5a95ea00d04c81741727cb84e9b7b Mon Sep 17 00:00:00 2001
+From: Gearroom Dev <dev@gearroom.example>
+Date: Thu, 10 Dec 2026 10:00:00 +0000
+Subject: [PATCH] Add calendar downloads for bookings
+
+Each upcoming booking on My bookings gets an "Add to calendar" link that
+downloads an iCalendar (.ics) file with the slot, the equipment name and
+the note. Only the owner and admins can download it.
+---
+ src/http/routes/web-bookings.ts | 13 +++++
+ src/util/ics.ts                 | 56 ++++++++++++++++++++
+ src/views/pages/bookings.ts     |  7 +--
+ tests/api/web.test.ts           | 51 ++++++++++++++++++
+ tests/unit/ics.test.ts          | 92 +++++++++++++++++++++++++++++++++
+ 5 files changed, 216 insertions(+), 3 deletions(-)
+ create mode 100644 src/util/ics.ts
+ create mode 100644 tests/unit/ics.test.ts
+
+diff --git a/src/http/routes/web-bookings.ts b/src/http/routes/web-bookings.ts
+index 462e7fa..44a6b5f 100644
+--- a/src/http/routes/web-bookings.ts
++++ b/src/http/routes/web-bookings.ts
+@@ -1,4 +1,6 @@
+ import type { FastifyInstance } from "fastify";
++import { ConflictError } from "../../errors.js";
++import { bookingCalendar } from "../../util/ics.js";
+ import { bookingQuerySchema, bookingSchema, idParamSchema, parse } from "../../validation.js";
+ import { allBookingsPage, myBookingsPage } from "../../views/pages/bookings.js";
+ import { equipmentDetailPage } from "../../views/pages/equipment.js";
+@@ -55,6 +57,17 @@ export async function bookingWebRoutes(app: FastifyInstance, deps: RouteDeps): P
+     }
+   });
+ 
++  app.get("/bookings/:id/calendar.ics", async (request, reply) => {
++    const { user } = authOf(request);
++    const { id } = parse(idParamSchema, request.params);
++    const booking = services.bookings.get(user, id);
++    if (booking.status !== "confirmed") throw new ConflictError("Cancelled bookings cannot be added to a calendar");
++    return reply
++      .type("text/calendar; charset=utf-8")
++      .header("content-disposition", `attachment; filename="booking-${booking.id}.ics"`)
++      .send(bookingCalendar(booking, deps.now()));
++  });
++
+   app.post("/bookings/:id/cancel", async (request, reply) => {
+     const { user } = authOf(request);
+     const { id } = parse(idParamSchema, request.params);
+diff --git a/src/util/ics.ts b/src/util/ics.ts
+new file mode 100644
+index 0000000..d645dce
+--- /dev/null
++++ b/src/util/ics.ts
+@@ -0,0 +1,56 @@
++import type { BookingDetail } from "../types.js";
++
++const CRLF = "\r\n";
++const MAX_LINE_OCTETS = 75;
++
++export function escapeText(value: string): string {
++  return value
++    .replace(/\\/g, "\\\\")
++    .replace(/;/g, "\\;")
++    .replace(/,/g, "\\,")
++    .replace(/\r\n|\r|\n/g, "\\n");
++}
++
++export function formatIcsDate(date: Date): string {
++  return date.toISOString().replace(/[-:]/g, "").replace(/\.\d{3}Z$/, "Z");
++}
++
++/** Folds a content line so no physical line exceeds 75 octets, without splitting a character. */
++export function foldLine(line: string): string {
++  const parts: string[] = [];
++  let current = "";
++  let size = 0;
++  for (const ch of line) {
++    const octets = Buffer.byteLength(ch);
++    const limit = parts.length === 0 ? MAX_LINE_OCTETS : MAX_LINE_OCTETS - 1;
++    if (size + octets > limit) {
++      parts.push(current);
++      current = "";
++      size = 0;
++    }
++    current += ch;
++    size += octets;
++  }
++  parts.push(current);
++  return parts.join(`${CRLF} `);
++}
++
++export function bookingCalendar(booking: BookingDetail, now: Date): string {
++  const lines = [
++    "BEGIN:VCALENDAR",
++    "VERSION:2.0",
++    "PRODID:-//Gearroom//Bookings//EN",
++    "METHOD:PUBLISH",
++    "BEGIN:VEVENT",
++    `UID:booking-${booking.id}@gearroom`,
++    `DTSTAMP:${formatIcsDate(now)}`,
++    `DTSTART:${formatIcsDate(new Date(booking.startsAt))}`,
++    `DTEND:${formatIcsDate(new Date(booking.endsAt))}`,
++    `SUMMARY:${escapeText(booking.equipmentName)}`,
++    ...(booking.note ? [`DESCRIPTION:${escapeText(booking.note)}`] : []),
++    "STATUS:CONFIRMED",
++    "END:VEVENT",
++    "END:VCALENDAR",
++  ];
++  return lines.map(foldLine).join(CRLF) + CRLF;
++}
+diff --git a/src/views/pages/bookings.ts b/src/views/pages/bookings.ts
+index e190a5d..d0e1074 100644
+--- a/src/views/pages/bookings.ts
++++ b/src/views/pages/bookings.ts
+@@ -1,5 +1,5 @@
+ import type { BookingDetail, User } from "../../types.js";
+-import { html, type SafeHtml } from "../../util/html.js";
++import { html, raw, type SafeHtml } from "../../util/html.js";
+ import { csrfInput, dateTimeCell, emptyState, statusBadge } from "../components.js";
+ import { layout } from "../layout.js";
+ 
+@@ -37,8 +37,9 @@ export function myBookingsPage(state: BookingsPageState): SafeHtml {
+                   <td>${dateTimeCell(b.startsAt)}</td>
+                   <td>${dateTimeCell(b.endsAt)}</td>
+                   <td>${statusBadge(b.status)}</td>
+-                  <td>${cancellable
+-                    ? html`<form method="post" action="/bookings/${b.id}/cancel" class="inline">
++                  <td class="actions">${cancellable
++                    ? html`<a href="/bookings/${b.id}/calendar.ics">${raw(`Add to calendar<span class="visually-hidden"> (${b.equipmentName})</span>`)}</a>
++                      <form method="post" action="/bookings/${b.id}/cancel" class="inline">
+                         ${csrfInput(state.csrfToken)}
+                         <button type="submit" class="link-button">Cancel<span class="visually-hidden"> booking for ${b.equipmentName}</span></button>
+                       </form>`
+diff --git a/tests/api/web.test.ts b/tests/api/web.test.ts
+index 490214c..3dd09b6 100644
+--- a/tests/api/web.test.ts
++++ b/tests/api/web.test.ts
+@@ -219,6 +219,57 @@ describe("booking through the UI", () => {
+   });
+ });
+ 
++describe("calendar download", () => {
++  const form = { equipmentId: "", startsAt: "2030-01-15T10:00", endsAt: "2030-01-15T11:00", note: "Bring the tripod" };
++
++  async function bookAsAlice(): Promise<string> {
++    await post("/bookings", alice.cookie, { ...form, equipmentId: String(equipmentId) });
++    const list = (await get("/bookings", alice.cookie)).body;
++    const match = /href="\/bookings\/(\d+)\/calendar\.ics"/.exec(list);
++    expect(list).toContain("Add to calendar<span class=\"visually-hidden\"> (Projector <A>)</span>");
++    return match?.[1] as string;
++  }
++
++  it("serves an event for the owner and admins", async () => {
++    const id = await bookAsAlice();
++    const response = await get(`/bookings/${id}/calendar.ics`, alice.cookie);
++    expect(response.statusCode).toBe(200);
++    expect(response.headers["content-type"]).toBe("text/calendar; charset=utf-8");
++    expect(response.headers["content-disposition"]).toBe(`attachment; filename="booking-${id}.ics"`);
++    expect(response.body).toContain("DTSTART:20300115T100000Z\r\n");
++    expect(response.body).toContain("SUMMARY:Projector <A>\r\n");
++    expect(response.body).toContain("DESCRIPTION:Bring the tripod\r\n");
++    expect((await get(`/bookings/${id}/calendar.ics`, admin.cookie)).statusCode).toBe(200);
++  });
++
++  it("hides other people's bookings and cancelled ones", async () => {
++    const id = await bookAsAlice();
++    expect((await get(`/bookings/${id}/calendar.ics`, bob.cookie)).statusCode).toBe(403);
++    expect((await get(`/bookings/${id}/calendar.ics`)).statusCode).toBe(302);
++    expect((await get("/bookings/999/calendar.ics", alice.cookie)).statusCode).toBe(404);
++
++    await post(`/bookings/${id}/cancel`, alice.cookie, {});
++    expect((await get(`/bookings/${id}/calendar.ics`, alice.cookie)).statusCode).toBe(409);
++    expect((await get("/bookings?scope=all", alice.cookie)).body).not.toContain("calendar.ics");
++  });
++
++  it("offers the link only until the booking starts", async () => {
++    const id = await bookAsAlice();
++    ctx.clock.now = new Date("2030-01-15T09:59:00Z");
++    expect((await get("/bookings", alice.cookie)).body).toContain(`/bookings/${id}/calendar.ics`);
++    ctx.clock.now = new Date("2030-01-15T10:00:00Z");
++    expect((await get("/bookings?scope=all", alice.cookie)).body).not.toContain("calendar.ics");
++  });
++
++  it("leaves out the description when there is no note", async () => {
++    await post("/bookings", alice.cookie, { ...form, equipmentId: String(equipmentId), note: "" });
++    const id = /href="\/bookings\/(\d+)\/calendar\.ics"/.exec((await get("/bookings", alice.cookie)).body)?.[1];
++    const body = (await get(`/bookings/${id}/calendar.ics`, alice.cookie)).body;
++    expect(body).toContain("SUMMARY:Projector <A>\r\n");
++    expect(body).not.toContain("DESCRIPTION");
++  });
++});
++
+ describe("admin pages", () => {
+   it("creates, edits, retires and restores equipment", async () => {
+     const created = await post("/admin/equipment", admin.cookie, { name: "Drill", category: "Tools", location: "Shop", description: "" });
+diff --git a/tests/unit/ics.test.ts b/tests/unit/ics.test.ts
+new file mode 100644
+index 0000000..6ddc11c
+--- /dev/null
++++ b/tests/unit/ics.test.ts
+@@ -0,0 +1,92 @@
++import { describe, expect, it } from "vitest";
++import { bookingCalendar, escapeText, foldLine, formatIcsDate } from "../../src/util/ics.js";
++import type { BookingDetail } from "../../src/types.js";
++
++const booking: BookingDetail = {
++  id: 7,
++  equipmentId: 3,
++  userId: 2,
++  startsAt: "2030-01-15T10:00:00.000Z",
++  endsAt: "2030-01-15T11:30:00.000Z",
++  note: "Client demo; bring HDMI, USB-C",
++  status: "confirmed",
++  createdAt: "2030-01-10T08:00:00.000Z",
++  cancelledAt: null,
++  equipmentName: "Projector A",
++  userName: "Alice",
++};
++
++describe("escapeText", () => {
++  it("escapes backslashes, separators and line breaks", () => {
++    expect(escapeText("a\\b;c,d")).toBe("a\\\\b\\;c\\,d");
++    expect(escapeText("one\ntwo\r\nthree\rfour")).toBe("one\\ntwo\\nthree\\nfour");
++  });
++});
++
++describe("formatIcsDate", () => {
++  it("writes UTC date-times in basic format", () => {
++    expect(formatIcsDate(new Date("2030-01-05T07:05:00.000Z"))).toBe("20300105T070500Z");
++  });
++});
++
++describe("foldLine", () => {
++  it("leaves short lines alone", () => {
++    expect(foldLine("SUMMARY:Projector")).toBe("SUMMARY:Projector");
++  });
++
++  it("folds at 75 octets without splitting characters", () => {
++    const folded = foldLine(`DESCRIPTION:${"é".repeat(60)}`);
++    const lines = folded.split("\r\n");
++    expect(lines.length).toBeGreaterThan(1);
++    for (const line of lines) expect(Buffer.byteLength(line)).toBeLessThanOrEqual(75);
++    expect(lines.slice(1).every((line) => line.startsWith(" "))).toBe(true);
++    expect(lines.map((line, i) => (i === 0 ? line : line.slice(1))).join("")).toBe(`DESCRIPTION:${"é".repeat(60)}`);
++  });
++});
++
++describe("foldLine with wider characters", () => {
++  it("never splits a four-byte character and keeps 75-octet lines whole", () => {
++    expect(foldLine("x".repeat(75))).toBe("x".repeat(75));
++    const line = `DESCRIPTION:${"🎥".repeat(30)}`;
++    const lines = foldLine(line).split("\r\n");
++    for (const part of lines) expect(Buffer.byteLength(part)).toBeLessThanOrEqual(75);
++    expect(lines.join("")).not.toContain("\uFFFD");
++    expect(lines.map((part, i) => (i === 0 ? part : part.slice(1))).join("")).toBe(line);
++  });
++});
++
++describe("bookingCalendar", () => {
++  it("describes the booking as one event", () => {
++    const text = bookingCalendar(booking, new Date("2030-01-14T12:00:00Z"));
++    expect(text.endsWith("\r\n")).toBe(true);
++    expect(text.split("\r\n")).toEqual([
++      "BEGIN:VCALENDAR",
++      "VERSION:2.0",
++      "PRODID:-//Gearroom//Bookings//EN",
++      "METHOD:PUBLISH",
++      "BEGIN:VEVENT",
++      "UID:booking-7@gearroom",
++      "DTSTAMP:20300114T120000Z",
++      "DTSTART:20300115T100000Z",
++      "DTEND:20300115T113000Z",
++      "SUMMARY:Projector A",
++      "DESCRIPTION:Client demo\\; bring HDMI\\, USB-C",
++      "STATUS:CONFIRMED",
++      "END:VEVENT",
++      "END:VCALENDAR",
++      "",
++    ]);
++  });
++
++  it("leaves out the description when there is no note", () => {
++    const text = bookingCalendar({ ...booking, note: "" }, new Date("2030-01-14T12:00:00Z"));
++    expect(text).not.toContain("DESCRIPTION");
++    expect(text).toContain("SUMMARY:Projector A\r\nSTATUS:CONFIRMED\r\n");
++  });
++
++  it("keeps a multi-line note inside the description", () => {
++    const text = bookingCalendar({ ...booking, note: "line one\nEND:VEVENT" }, new Date("2030-01-14T12:00:00Z"));
++    expect(text).toContain("DESCRIPTION:line one\\nEND:VEVENT\r\n");
++    expect(text.match(/^END:VEVENT$/gm)).toHaveLength(1);
++  });
++});
+-- 
+2.53.0
+
