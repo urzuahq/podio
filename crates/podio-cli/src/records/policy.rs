@@ -36,9 +36,11 @@ pub(super) fn merged_by(st: &State, pr: &Value) -> &'static str {
             .unwrap_or("class")
     };
     let class = text(pr, "class");
-    let guarded = super::page::guarded(st)
+    let held = super::page::guarded(st);
+    let guarded = ["class", "user_class"]
         .iter()
-        .any(|c| Some(c.as_str()) == class);
+        .filter_map(|k| text(pr, k))
+        .any(|c| held.iter().any(|g| g == c));
     if guarded || merge == "person" {
         return "user";
     }
@@ -78,5 +80,8 @@ mod tests {
         assert_eq!(merged_by(&st, &pr("guarded")), "user");
         assert_eq!(merged_by(&st, &pr("protected")), "user");
         assert_eq!(merged_by(&st, &pr("engine")), "domain");
+        let marked =
+            json!({"class": "engine", "user_class": "protected", "garita": {"approvals": 0}});
+        assert_eq!(merged_by(&st, &marked), "user");
     }
 }
