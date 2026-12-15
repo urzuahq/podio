@@ -199,3 +199,48 @@ fn the_old_audit_name_is_the_same_key() {
     assert_eq!(got["value"], "by-class", "{got}");
     assert_eq!(got["aliases"], json!(["audit.strategy"]), "{got}");
 }
+
+#[test]
+fn remove_strategy_drops_only_that_strategy() {
+    let e = Env::new();
+    e.ok("central", &["config", "set", "strategies.a.timeout", "60"]);
+    e.ok("central", &["config", "set", "strategies.b.timeout", "90"]);
+    e.ok("central", &["config", "set", "strategies.c.timeout", "120"]);
+    e.ok("central", &["config", "set", "page.merged_window", "48h"]);
+    let r = e.ok("central", &["config", "remove-strategy", "a", "c"]);
+    assert_eq!(r, json!({"removed": ["a", "c"]}));
+    let gone = e.ok("central", &["config", "get", "strategies.a.timeout"]);
+    assert_eq!(
+        (&gone["value"], &gone["source"]),
+        (&json!(300), &json!("default"))
+    );
+    let kept = e.ok("central", &["config", "get", "strategies.b.timeout"]);
+    assert_eq!(kept["value"], 90, "{kept}");
+    let w = e.ok("central", &["config", "get", "page.merged_window"]);
+    assert_eq!(w["value"], "48h", "{w}");
+}
+
+#[test]
+fn remove_strategy_refuses_an_unknown_name_and_changes_nothing() {
+    let e = Env::new();
+    e.ok("central", &["config", "set", "strategies.a.timeout", "60"]);
+    let before = e.ok("central", &["config"]);
+    let err = e.refused("central", &["config", "remove-strategy", "a", "nope"]);
+    assert!(err.contains("nope"), "{err}");
+    assert_eq!(e.ok("central", &["config"]), before);
+}
+
+#[test]
+fn remove_strategy_names_each_once_and_keeps_the_routed_and_non_central_cases() {
+    let e = Env::new();
+    e.ok("central", &["config", "set", "strategies.a.timeout", "60"]);
+    e.ok("central", &["config", "set", "strategies.b.timeout", "90"]);
+    e.ok("central", &["config", "set", "routing.default", "b"]);
+    let before = e.ok("central", &["config"]);
+    let err = e.refused("central", &["config", "remove-strategy", "a", "b"]);
+    assert!(err.contains("routing.default"), "{err}");
+    e.refused("web", &["config", "remove-strategy", "a"]);
+    assert_eq!(e.ok("central", &["config"]), before);
+    let r = e.ok("central", &["config", "remove-strategy", "a", "a"]);
+    assert_eq!(r, json!({"removed": ["a"]}));
+}

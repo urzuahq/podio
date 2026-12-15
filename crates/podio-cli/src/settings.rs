@@ -1406,6 +1406,11 @@ enum Sub {
     Set { key: String, value: String },
     /// Remove a retired key an older engine left in the scope's store (central only).
     Unset { key: String },
+    /// Remove strategies and every key under them from the scope's store, in one write (central only).
+    RemoveStrategy {
+        #[arg(required = true)]
+        names: Vec<String>,
+    },
 }
 
 pub(crate) fn scope_meta(ctx: &Ctx) -> Result<Map<String, Value>, String> {
@@ -1587,6 +1592,60 @@ fn unset(name: &str, ctx: &Ctx) -> Result<(), Error> {
     Ok(())
 }
 
+fn remove_strategy(names: &[String], ctx: &Ctx) -> Result<(), Error> {
+    let bad = |m: String| Error::Invalid {
+        field: String::new(),
+        message: m,
+    };
+    match ctx.actor() {
+        Ok(Actor::Central) => {}
+        Ok(a) => return Err(bad(format!("{a} may not set config: it is central's"))),
+        Err(e) => return Err(bad(e)),
+    }
+    let mut names: Vec<String> = names.to_vec();
+    let mut seen = std::collections::HashSet::new();
+    names.retain(|n| seen.insert(n.clone()));
+    crate::records::write(ctx, |st, _| {
+        let routed = st
+            .meta
+            .get("routing")
+            .and_then(|r| r.get("default"))
+            .and_then(Value::as_str);
+        if let Some(r) = routed.filter(|r| names.iter().any(|n| n == r)) {
+            return Err(bad(format!(
+                "strategy {r} is routing.default; set routing.default to another strategy first"
+            )));
+        }
+        let stored = st.meta.get("strategies").and_then(Value::as_object);
+        let missing: Vec<&str> = names
+            .iter()
+            .filter(|n| !stored.is_some_and(|s| s.contains_key(n.as_str())))
+            .map(String::as_str)
+            .collect();
+        if !missing.is_empty() {
+            return Err(bad(format!(
+                "no strategy {} is set in this scope; nothing was removed",
+                missing.join(", ")
+            )));
+        }
+        if let Some(s) = st.meta.get_mut("strategies").and_then(Value::as_object_mut) {
+            for n in &names {
+                s.remove(n);
+            }
+            if s.is_empty() {
+                st.meta.remove("strategies");
+            }
+        }
+        crate::records::common::log_change(
+            st,
+            &format!("strategies {} removed from the store.", names.join(", ")),
+        );
+        Ok(())
+    })?;
+    out(&json!({"removed": names}));
+    Ok(())
+}
+
 /// The stale list is built from unexpired messages, so a direct message must go stale first.
 /// Checked once direct messaging is used or the window is set, so `off` keeps today's setter.
 fn stale_inside_expiry(meta: &Map<String, Value>) -> Result<(), String> {
@@ -1622,6 +1681,10 @@ pub(crate) fn run(a: Args, ctx: &Ctx) -> ExitCode {
             e => e.to_string(),
         }),
         Some(Sub::Unset { key }) => unset(key, ctx).map_err(|e| match e {
+            Error::Invalid { message, .. } if !message.is_empty() => message,
+            e => e.to_string(),
+        }),
+        Some(Sub::RemoveStrategy { names }) => remove_strategy(names, ctx).map_err(|e| match e {
             Error::Invalid { message, .. } if !message.is_empty() => message,
             e => e.to_string(),
         }),
