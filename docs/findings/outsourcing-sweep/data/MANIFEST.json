@@ -35,11 +35,11 @@
   "supplement_scores_start"
  ],
  "analysis-explore.json": {
-  "bytes": 97863,
+  "bytes": 100868,
   "cutoff": null,
-  "original_sha256": "dd39bfbef6bac6abf788427e8d9839353d044744be0d593800f6fe9073f6d049",
+  "original_sha256": "88035d9e65e73e3ef6ce9fd09cc43c5da4acb3d0607c12f6feb9b7caeff0dc66",
   "rows": null,
-  "sanitized_sha256": "f38f8731026d62be2f301109673259dbddf430b635d5f7ee15cb0db643c1270f",
+  "sanitized_sha256": "a9ac78784851939f452ae7b23d671c17396b65b227c8c6722c03445e271db02b",
   "selection": null
  },
  "analysis-final.json": {
@@ -51,11 +51,11 @@
   "selection": null
  },
  "runs-explore.jsonl": {
-  "bytes": 4514977,
-  "cutoff": "2026-12-14T12:15:40Z",
-  "original_sha256": "a9b96d9ded87cf9c348b406cc308925e06c137517ed5c0e2bc8f682829577547",
-  "rows": 987,
-  "sanitized_sha256": "940d230c8eccb7f6cd6a1b6402f6d25419e593b151ae043175901057ad98010a",
+  "bytes": 4711941,
+  "cutoff": "2026-12-15T02:18:23Z",
+  "original_sha256": "24230949455c7ef724451a735caefe07dedc10c953c056fced7390b387a5b68d",
+  "rows": 1032,
+  "sanitized_sha256": "fd2bd7569bd2f6334dce78d5a038cb0903099ad34891005e59841aa9ce1fecef",
   "selection": "last line per run"
  },
  "runs.jsonl": {
