@@ -171,7 +171,16 @@ fn strategies(ctx: &Ctx) -> Result<Value, String> {
 fn strategy(name: &str, ctx: &Ctx) -> Result<Value, String> {
     let meta = settings::scope_meta(ctx)?;
     let block = configured(&meta).get(name).cloned().unwrap_or(Value::Null);
-    match resolve(name, &meta, On::Dispatch(None)) {
+    let resolved = resolve(name, &meta, On::Dispatch(None)).or_else(|e| {
+        let net = meta
+            .get("strategies")
+            .and_then(|s| s.get(name))
+            .and_then(|b| b.get("network"))
+            .and_then(Value::as_str)
+            .unwrap_or("base-sepolia");
+        resolve(name, &meta, On::Pinned(net)).map_err(|_| e)
+    });
+    match resolved {
         Ok(s) => Ok(json!({
             "name": s.name,
             "kind": s.kind.label(),

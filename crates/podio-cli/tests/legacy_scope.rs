@@ -144,6 +144,8 @@ fn strategy_show_prints_the_resolved_block() {
         .as_array()
         .unwrap()
         .contains(&Value::from("fast")));
+    let o = e.json(&["-s", "s", "strategy", "show", "outsourced"]);
+    assert_eq!(o["kind"], "outsourced", "{o}");
     let missing = e.run(&["-s", "s", "strategy", "show", "nope"]);
     assert_eq!(missing.status.code(), Some(1));
 }
