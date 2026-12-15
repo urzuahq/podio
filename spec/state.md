@@ -22,6 +22,8 @@ The engine appends one JSON line just before the hand-off, in one `O_APPEND` wri
 
 `podio fallback report [--since <duration|date>]` prints JSON and exits 0: `total`, `first`, `last`, `by_command`, `by_sub` (`"<command> <sub>"`), `by_actor`, `by_scope`, and `days_clean`, the whole days since the last line in the log (not narrowed by `--since`; null if there is none). `--since` takes `<n>s|m|h|d` or an RFC 3339 date or time.
 
+Old top-level verbs run natively and never reach the fallback. Each prints `{replaced_by, exit, output}`, with the replacement's output: `read <id>` is `inbox <id>`, `show <id>` is `inbox <id> --peek`, `card [show] ...` is `page cards ...`, `sent` is `messages list`, `todos` is `todo list --all`, `lesson ...` is `learn ...`. `charter` prints `{refused, why, replaced_by: "podio skill show <name>"}` and exits 2.
+
 ## Tables
 
 ```sql

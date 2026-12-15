@@ -7,6 +7,7 @@ use serde_json::json;
 
 mod fallback;
 mod guard;
+mod legacy_records;
 mod legacy_scope;
 mod machine;
 mod messages;
@@ -80,6 +81,8 @@ enum Cmd {
         command: shadow::Cmd,
     },
     #[command(flatten)]
+    Legacy(legacy_records::Cmd),
+    #[command(flatten)]
     Fallback(fallback::Cmd),
     /// Kit domain skills (RFC-9): list, show, update a scope's pin, reload a domain onto it.
     Skill {
@@ -120,6 +123,7 @@ fn main() -> ExitCode {
         } => verify(&receipt, &pr, &checkout),
         Cmd::Task { command } => tasks::run(command, &cli.ctx),
         Cmd::Shadow { command } => shadow::run(command),
+        Cmd::Legacy(c) => legacy_records::run(c, &cli.ctx),
         Cmd::Fallback(c) => fallback::run(c),
         Cmd::Skill { command } => skill::run(command, &cli.ctx),
     }
