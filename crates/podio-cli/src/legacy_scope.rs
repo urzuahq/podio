@@ -11,7 +11,7 @@ use serde_json::{json, Map, Value};
 use crate::records::common::out;
 use crate::scope::Ctx;
 use crate::tasks::strategy::{resolve, On, Provider};
-use crate::{paths, records, settings, tasks};
+use crate::{paths, records, settings};
 
 #[derive(clap::Subcommand)]
 pub(crate) enum Cmd {
