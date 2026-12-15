@@ -1671,6 +1671,17 @@ fn stale_inside_expiry(meta: &Map<String, Value>) -> Result<(), String> {
     }
 }
 
+impl Args {
+    pub(crate) fn get(key: String, repo: Option<String>) -> Args {
+        Args {
+            fields: Vec::new(),
+            defaults: false,
+            repo,
+            cmd: Some(Sub::Get { key }),
+        }
+    }
+}
+
 pub(crate) fn run(a: Args, ctx: &Ctx) -> ExitCode {
     if !a.fields.is_empty() || (a.cmd.is_none() && !a.defaults && a.repo.is_none()) {
         return crate::records::config::run(&a.fields, ctx);
