@@ -4,7 +4,8 @@ Status: InProgress
 Phase: 3
 Track: rust-port
 Depends-on: MILE-1
-Target: 2026-12-23
+Target: 2026-12-19
+Priority: P0
 ---
 # 2 — State store and record CLI
 
@@ -27,3 +28,4 @@ Every thread calls these commands all day; the status page, settle and the cutov
 > |---|---|---|
 > | 2026-12-09 | Initial record. | **structural** |
 > | 2026-12-10 | Second bullet met: a thread on devbox2 ran the record commands through the Rust relay on 2026-12-10 (`docs/cutover.md` section 4; relay #30, `crates/podio-cli/tests/relay.rs`, per-scope units #60). First bullet not yet: the harness is merged (`scripts/conformance.py` #23, `scripts/replay.py` #38, shadow mode and nightly replay #59, gates fixture #51) but the preview on a copy of the real store still shows `owed` and `digest` differing. | **editorial** |
+> | 2026-12-15 | Priority P0 and Target 2026-12-19, from the roadmap review the maintainer approved (urzuahq decision 3885, 2026-12-15). | **substantive** |
