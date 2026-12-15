@@ -1602,7 +1602,20 @@ fn remove_strategy(names: &[String], ctx: &Ctx) -> Result<(), Error> {
         Ok(a) => return Err(bad(format!("{a} may not set config: it is central's"))),
         Err(e) => return Err(bad(e)),
     }
+    let mut names: Vec<String> = names.to_vec();
+    let mut seen = std::collections::HashSet::new();
+    names.retain(|n| seen.insert(n.clone()));
     crate::records::write(ctx, |st, _| {
+        let routed = st
+            .meta
+            .get("routing")
+            .and_then(|r| r.get("default"))
+            .and_then(Value::as_str);
+        if let Some(r) = routed.filter(|r| names.iter().any(|n| n == r)) {
+            return Err(bad(format!(
+                "strategy {r} is routing.default; set routing.default to another strategy first"
+            )));
+        }
         let stored = st.meta.get("strategies").and_then(Value::as_object);
         let missing: Vec<&str> = names
             .iter()
@@ -1616,7 +1629,7 @@ fn remove_strategy(names: &[String], ctx: &Ctx) -> Result<(), Error> {
             )));
         }
         if let Some(s) = st.meta.get_mut("strategies").and_then(Value::as_object_mut) {
-            for n in names {
+            for n in &names {
                 s.remove(n);
             }
             if s.is_empty() {
