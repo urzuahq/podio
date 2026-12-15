@@ -199,3 +199,32 @@ fn the_old_audit_name_is_the_same_key() {
     assert_eq!(got["value"], "by-class", "{got}");
     assert_eq!(got["aliases"], json!(["audit.strategy"]), "{got}");
 }
+
+#[test]
+fn remove_strategy_drops_only_that_strategy() {
+    let e = Env::new();
+    e.ok("central", &["config", "set", "strategies.a.timeout", "60"]);
+    e.ok("central", &["config", "set", "strategies.b.timeout", "90"]);
+    e.ok("central", &["config", "set", "page.merged_window", "48h"]);
+    let r = e.ok("central", &["config", "remove-strategy", "a"]);
+    assert_eq!(r, json!({"strategy": "a", "removed": true}));
+    let gone = e.ok("central", &["config", "get", "strategies.a.timeout"]);
+    assert_eq!(
+        (&gone["value"], &gone["source"]),
+        (&json!(300), &json!("default"))
+    );
+    let kept = e.ok("central", &["config", "get", "strategies.b.timeout"]);
+    assert_eq!(kept["value"], 90, "{kept}");
+    let w = e.ok("central", &["config", "get", "page.merged_window"]);
+    assert_eq!(w["value"], "48h", "{w}");
+}
+
+#[test]
+fn remove_strategy_refuses_an_unknown_name_and_changes_nothing() {
+    let e = Env::new();
+    e.ok("central", &["config", "set", "strategies.a.timeout", "60"]);
+    let before = e.ok("central", &["config"]);
+    let err = e.refused("central", &["config", "remove-strategy", "nope"]);
+    assert!(err.contains("nope"), "{err}");
+    assert_eq!(e.ok("central", &["config"]), before);
+}

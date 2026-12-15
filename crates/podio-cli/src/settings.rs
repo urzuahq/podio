@@ -1406,6 +1406,8 @@ enum Sub {
     Set { key: String, value: String },
     /// Remove a retired key an older engine left in the scope's store (central only).
     Unset { key: String },
+    /// Remove one strategy and every key under it from the scope's store (central only).
+    RemoveStrategy { name: String },
 }
 
 pub(crate) fn scope_meta(ctx: &Ctx) -> Result<Map<String, Value>, String> {
@@ -1587,6 +1589,31 @@ fn unset(name: &str, ctx: &Ctx) -> Result<(), Error> {
     Ok(())
 }
 
+fn remove_strategy(name: &str, ctx: &Ctx) -> Result<(), Error> {
+    let bad = |m: String| Error::Invalid {
+        field: String::new(),
+        message: m,
+    };
+    match ctx.actor() {
+        Ok(Actor::Central) => {}
+        Ok(a) => return Err(bad(format!("{a} may not set config: it is central's"))),
+        Err(e) => return Err(bad(e)),
+    }
+    crate::records::write(ctx, |st, _| {
+        let strategies = st.meta.get_mut("strategies").and_then(Value::as_object_mut);
+        if strategies.and_then(|s| s.remove(name)).is_none() {
+            return Err(bad(format!("no strategy {name} is set in this scope")));
+        }
+        if st.meta["strategies"].as_object().is_some_and(Map::is_empty) {
+            st.meta.remove("strategies");
+        }
+        crate::records::common::log_change(st, &format!("strategy {name} removed from the store."));
+        Ok(())
+    })?;
+    out(&json!({"strategy": name, "removed": true}));
+    Ok(())
+}
+
 /// The stale list is built from unexpired messages, so a direct message must go stale first.
 /// Checked once direct messaging is used or the window is set, so `off` keeps today's setter.
 fn stale_inside_expiry(meta: &Map<String, Value>) -> Result<(), String> {
@@ -1622,6 +1649,10 @@ pub(crate) fn run(a: Args, ctx: &Ctx) -> ExitCode {
             e => e.to_string(),
         }),
         Some(Sub::Unset { key }) => unset(key, ctx).map_err(|e| match e {
+            Error::Invalid { message, .. } if !message.is_empty() => message,
+            e => e.to_string(),
+        }),
+        Some(Sub::RemoveStrategy { name }) => remove_strategy(name, ctx).map_err(|e| match e {
             Error::Invalid { message, .. } if !message.is_empty() => message,
             e => e.to_string(),
         }),
