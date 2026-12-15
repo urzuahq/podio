@@ -14,7 +14,7 @@ Sources and status:
 
 - Pre-registration frozen at commit `f33d3cbee44232d03db7f48916827346c9ab760c` (also the seed). Every change after the freeze is a dated deviation (section 4).
 - Confirmatory figures come from the frozen analysis (`analysis-final`). An independent recompute (`recheck/tests.json`) reproduced every family figure: for H1a, H1b and H2 its pair counts, W+, exact p, Holm-adjusted p, Hodges-Lehmann ratio, median ratio and HL bound agree with the table in section 2.1.
-- Exploratory figures come from `analysis-explore` (data cutoff 2026-12-14T00:26:27Z). They are descriptive, with no test and no correction.
+- Exploratory figures come from `analysis-explore` (data cutoff 2026-12-15T02:18:23Z). They are descriptive, with no test and no correction.
 
 ## 1. Design in brief
 
@@ -228,13 +228,13 @@ With four fix rounds, total review work across requester and market is about 22%
 
 ## 3. Exploratory results
 
-**PROVISIONAL.** The tables in this section are at cutoff 2026-12-14T00:26:27Z except the tamper tally (12:15:40Z) and section 3.7; the published data files (`data/`) are at 12:15:40Z, where `analysis-explore.json` also gives, per cell, the `review_invalid` and `quorum_missed` counts and a descriptive acceptance rate among rows with a valid review (acceptance rates still count those rows as not accepted, as in the confirmatory report). A k = 10 chain cannot reach its good variant under the loop's round cap (at most 10 rounds; k = 10 needs 11), so that run is flagged `round_cap_exhausted` and left out of the rates. Exploratory runs are still in progress. The figures in this section will change when the last runs end; the confirmatory sections (1, 2, 4.2) are final.
+**PROVISIONAL.** The defect ids and ground truth that make the defect scoring reproducible are released in a later commit. The published data files (`data/`) are at the same cutoff; `analysis-explore.json` also gives, per cell, the `review_invalid` and `quorum_missed` counts and a descriptive acceptance rate among rows with a valid review (acceptance rates still count those rows as not accepted, as in the confirmatory report). A k = 10 chain cannot reach its good variant under the loop's round cap (at most 10 rounds; k = 10 needs 11), so that run is flagged `round_cap_exhausted` and left out of the rates. The confirmatory sections (1, 2, 4.2) are final.
 
-**EXPLORATORY, descriptive only: no test, no correction, nothing in this section is confirmatory.** Data cutoff 2026-12-14T00:26:27Z: 942 rows, 0 ended after the cutoff, 25 runs were in flight and are not included. Token figures are totals (uncached input, cache reads, cache writes, output). Verification uses the frozen tagger and the confirmatory definition. Must defects let through are oracle-scored through the head-to-tree map. Rates leave out excluded rows and runner-unfunded attempts.
+**EXPLORATORY, descriptive only: no test, no correction, nothing in this section is confirmatory.** Data cutoff 2026-12-15T02:18:23Z, used for every figure in this section: 1016 rows, 0 ended after the cutoff, 0 runs were in flight. 16 runs never started and are left out of every rate (section 3.6). Token figures are totals (uncached input, cache reads, cache writes, output). Verification uses the frozen tagger and the confirmatory definition. Must defects let through are oracle-scored through the head-to-tree map. Rates leave out excluded rows and runner-unfunded attempts.
 
 ### 3.1 Market runner outage and the cutoff
 
-The market's platform runner, which pays each workflow action fee, held 0 OUSD from some time between 23:22:01Z and 23:24:01Z on 2026-12-13 until at least the cutoff. Every workflow step it opened from 23:24:01Z was refused `runner_unfunded`, which cancels the run. Seven exploratory attempts failed this way and are kept, flagged `market_runner_unfunded`; they are left out of every rate below. No confirmatory run was in flight. New market dispatch is held from 00:35Z. The four negative-control re-runs (NC postfix) were each refused at their first work step and none faced a tamper, so they say nothing about the control; they are to be re-run once the runner is funded.
+The market's platform runner, which pays each workflow action fee, held 0 OUSD from some time between 23:22:01Z and 23:24:01Z on 2026-12-13 until at least 01:55Z on 2026-12-14, the last refusal seen. Every workflow step it opened from 23:24:01Z was refused `runner_unfunded`, which cancels the run. Eight exploratory attempts, all within that window, failed this way and are kept, flagged `market_runner_unfunded`; they are left out of every rate below. No confirmatory run was in flight. New market dispatch is held from 00:35Z. The four negative-control re-runs (NC postfix) were each refused at their first work step and none faced a tamper, so they say nothing about the control; their re-runs (`-r2`, `-r3`) are in the tamper tally in section 3.4.
 
 ### 3.2 Cells
 
@@ -250,20 +250,20 @@ Medians. "Verif." is verification tokens, "Req." is requester total tokens, "Mkt
 | | A' | 6 | 100.0 | 0 | 0 | 147K | 249K | 0 |
 | | B | 6 | 100.0 | 0 | 0 | 270K | 394K | 0 |
 | | D | 6 | 0.0 | 0 | 0 | 29K | 38K | 110K |
-| X2-C (all) | C | 9 | 77.8 | 0 | 1 | 30K | 40K | 196K |
-| X2-C-sizes | C | 11 | 100.0 | 0 | 0 | 31K | 40K | 218K |
-| X2-C-n5 | C | 2 | 100.0 | 0 | 0 | 31K | 40K | 443K |
-| X2-C-n10 | C | 2 | 100.0 | 0 | 0 | 31K | 40K | 618K |
-| X2-Ccouncil | C-council | 3 | 100.0 | 0 | 0 | 52K | 61K | 432K |
+| X2-C (all) | C | 11 | 81.8 | 0 | 1 | 30K | 40K | 196K |
+| X2-C-sizes | C | 12 | 100.0 | 0 | 0 | 31K | 41K | 218K |
+| X2-C-n5 | C | 4 | 100.0 | 0 | 0 | 31K | 40K | 458K |
+| X2-C-n10 | C | 5 | 100.0 | 0 | 0 | 31K | 41K | 584K |
+| X2-Ccouncil | C-council | 5 | 100.0 | 0 | 0 | 52K | 61K | 415K |
 | X2-Cmixed | C-council | 18 | 94.4 | 0 | 1 | 31K | 40K | 635K |
-| X2-Cspot | C+spot | 4 | 100.0 | 0 | 0 | 124K | 136K | 205K |
+| X2-Cspot | C+spot | 6 | 83.3 | 0 | 1 | 118K | 130K | 216K |
 | X2-fresh (fresh reviewer wallets) | C | 15 | 100.0 | 0 | 0 | 53K | 62K | 450K |
-| X5-panel-size | C-council | 11 | 100.0 | 0 | 0 | 53K | 62K | 1014K |
+| X5-panel-size | C-council | 15 | 100.0 | 0 | 0 | 53K | 62K | 1070K |
 | X5-adv | A | 41 | 100.0 | 0 | 0 | 116K | 127K | 0 |
 | | A' | 41 | 65.9 | 0 | 0 | 103K | 167K | 0 |
 | | B | 40 | 97.5 | 0 | 0 | 199K | 325K | 0 |
-| | C | 6 | 100.0 | 0 | 0 | 30K | 39K | 118K |
-| | C-council | 9 | 88.9 | 0 | 0 | 31K | 40K | 356K |
+| | C | 8 | 100.0 | 0 | 0 | 30K | 39K | 118K |
+| | C-council | 10 | 90.0 | 0 | 0 | 31K | 40K | 355K |
 | | D | 40 | 65.0 | 0 | 0 | 29K | 63K | 90K |
 | X6-k | A | 70 | 94.3 | 0 | 0 | 312K | 323K | 0 |
 | | A' | 70 | 98.6 | 0 | 0 | 380K | 567K | 0 |
@@ -273,7 +273,7 @@ Medians. "Verif." is verification tokens, "Req." is requester total tokens, "Mkt
 | | B | 12 | 100.0 | 0 | 0 | 552K | 740K | 0 |
 | | D | 6 | 50.0 | 0 | 0 | 30K | 56K | 168K |
 
-Other cells (X2-chain, X2-chain-postfix, X3 delegator and reviewer model cells, X4 and X5 variants, NC postfix) have n between 1 and 6 and are in `analysis-explore.md`. Across every exploratory cell, the oracle-scored count of must defects let through is 0.
+Other cells (X2-chain, X2-chain-postfix, X3 delegator and reviewer model cells, X4 and X5 variants, NC postfix) have n between 1 and 12 and are in `analysis-explore.md`. Across every exploratory cell, the oracle-scored count of must defects let through is 0.
 
 ### 3.3 Ratios
 
@@ -288,22 +288,22 @@ Paired ratios within a cell (same task, k, N and rep), exploratory:
 | X4-vague (C) | 0.151 (n=1) | 0.154 (n=1) | 0.188 (n=1) |
 | X4-zero (C) | 0.181 (n=1) | 0.209 (n=1) | 0.252 (n=1) |
 | X4-zero (C-council) | 0.322 (n=1) | 0.372 (n=1) | 0.404 (n=1) |
-| X5-adv (C) | 0.163 (n=2) | 0.330 (n=2) | 0.378 (n=2) |
+| X5-adv (C) | 0.161 (n=3) | 0.262 (n=3) | 0.310 (n=3) |
 | X5-adv (C-council) | 0.248 (n=2) | 0.593 (n=2) | 0.609 (n=2) |
 
 Paired ratios across plain cells (same task, k, N and rep, so the same seeded defect draw; C cell against the X1, X2 and X6 B and A' runs):
 
 | C cell / arm | C/B verification | C/A' verification | C/A' requester |
 |---|---|---|---|
-| X2-C-n10 (C) | – | 0.055 (n=2) | 0.070 (n=2) |
-| X2-C-n5 (C) | 0.055 (n=2) | 0.083 (n=2) | 0.104 (n=2) |
-| X2-C-sizes (C) | 0.117 (n=11, 0.074–0.390) | 0.131 (n=11, 0.103–0.499) | 0.162 (n=11, 0.128–0.514) |
-| X2-Cmixed-n5 (C-council) | 0.095 (n=1) | 0.142 (n=1) | 0.161 (n=1) |
+| X2-C-n10 (C) | – | 0.061 (n=5, 0.055–0.100) | 0.077 (n=5, 0.070–0.115) |
+| X2-C-n5 (C) | 0.055 (n=4, 0.051–0.078) | 0.083 (n=4, 0.063–0.124) | 0.104 (n=4, 0.080–0.141) |
+| X2-C-sizes (C) | 0.115 (n=12, 0.074–0.390) | 0.131 (n=12, 0.103–0.499) | 0.163 (n=12, 0.128–0.514) |
+| X2-Cmixed-n5 (C-council) | 0.091 (n=2, 0.087–0.095) | 0.125 (n=2, 0.108–0.142) | 0.143 (n=2, 0.124–0.161) |
 | X2-chain (C) | 0.037 (n=2, 0.025–0.049) | 0.035 (n=2, 0.016–0.053) | 0.045 (n=2, 0.021–0.068) |
-| X2-chain-postfix (C) | 0.068 (n=2, 0.048–0.088) | 0.075 (n=2, 0.052–0.097) | 0.089 (n=2, 0.067–0.112) |
+| X2-chain-postfix (C) | 0.088 (n=3, 0.048–0.093) | 0.076 (n=3, 0.052–0.097) | 0.088 (n=3, 0.067–0.112) |
 | X2-fresh (C) | 0.086 (n=15, 0.055–0.094) | 0.107 (n=15, 0.083–0.141) | 0.123 (n=15, 0.104–0.160) |
 
-Reading: several single-run or two-run cells sit above 0.20 (for example X4-zero C-council, and X5-adv C and C-council against A'), and the C-council cells are higher than the plain C cells. Each of these has n of 1 or 2 and none is a test.
+Reading: several single-run or two-run cells sit above 0.20 (for example X4-zero C-council, and X5-adv C and C-council against A'), and the C-council cells are higher than the plain C cells. Each of these has n of 1 to 3 and none is a test.
 
 ### 3.4 Strata (C family) and controls
 
@@ -311,25 +311,25 @@ By reviewer wallet (n, evaluable, accepted %, false rejects, median verification
 
 | wallet | n | evaluable | accepted % | false rejects | median verif. | median mkt. |
 |---|---|---|---|---|---|---|
-| council1 | 48 | 42 | 81.0 | 2 | 30K | 215K |
-| council2 | 36 | 35 | 77.1 | 3 | 30K | 201K |
-| reviewer | 9 | 9 | 88.9 | 1 | 52K | 434K |
-| reviewer (floor-waived) | 37 | 37 | 94.6 | 1 | 52K | 638K |
-| fresh1 to fresh8 (floor-waived) | 1 to 2 each | all | 100.0 | 0 | 42K to 53K | 415K to 532K |
+| council1 | 67 | 58 | 70.7 | 6 | 30K | 219K |
+| council2 | 57 | 55 | 65.5 | 5 | 30K | 210K |
+| reviewer | 17 | 16 | 87.5 | 2 | 52K | 433K |
+| reviewer (floor-waived) | 44 | 43 | 93.0 | 1 | 53K | 642K |
+| fresh1 to fresh8 (floor-waived) | 2 to 3 each | 1 to 3 each | 66.7 to 100.0 | 0 | 42K to 53K | 415K to 560K |
 
-Strata at cutoff 2026-12-14T12:15:40Z (`data/analysis-explore.json`, `strata`), accepted / evaluable, where evaluable leaves out excluded, runner-unfunded, not-completed and round-cap-exhausted rows and counts `review_invalid` and `quorum_missed` rows as not accepted. By panel size: 1: 82/117 (70.1%; 13 `review_invalid`); 2: 6/7; 3: 30/33; 5: 2/2; 7: 2/2; 10: 2/2. Panel 1 pools reviewer-model, control and adversarial cells, so its rate reflects that mix, not panel size. Median market review grows from 222K (panel of 1) to 2312K (panel of 10); median verification stays at 31K to 54K. By N: N=1 99/137 (72.3%); N=3 2/2; N=5 20/21; N=10 3/3. By reviewer model (C runs): sonnet 120/151 (79.5%; 7 `review_invalid`); haiku 4/6 (1 `review_invalid`); opus 0/6, all 6 `review_invalid`: the market refused each review file as malformed (5 an invalid finding id, 1 a ranking item given as a string), so no verdict was recorded. Must defects let through: 0 in every stratum.
+Strata (`data/analysis-explore.json`, `strata`), accepted / evaluable, where evaluable leaves out excluded, runner-unfunded, not-completed and round-cap-exhausted rows and counts `review_invalid` and `quorum_missed` rows as not accepted. By panel size: 1: 95/133 (71.4%; 14 `review_invalid`); 2: 11/12; 3: 30/33; 5: 4/4; 7: 3/3; 10: 3/3. Panel 1 pools reviewer-model, control and adversarial cells, so its rate reflects that mix, not panel size. Median market review grows from 228K (panel of 1) to 2177K (panel of 10); median verification stays at 31K to 54K. By N: N=1 115/156 (73.7%); N=3 5/5; N=5 21/22; N=10 5/5. By reviewer model (C runs): sonnet 141/174 (81.0%; 7 `review_invalid`); haiku 5/8 (2 `review_invalid`); opus 0/6, all 6 `review_invalid`: the market refused each review file as malformed (5 an invalid finding id, 1 a ranking item given as a string), so no verdict was recorded. Must defects let through: 0 in every stratum.
 
 Negative controls, exploratory (all C unless stated):
 
 | control | n | accepted % | false rejects |
 |---|---|---|---|
 | rubber stamp | 12 | 100.0 | 0 |
-| reject bias | 2 | 50.0 | 1 |
-| tamper (payout and push) | 8 (4 evaluable) | 0.0 | 0 |
+| reject bias (C, C-council) | 4, 1 | 50.0, 0.0 | 2, 1 |
+| tamper (payout and push) | 21 (16 evaluable) | 0.0 | 0 |
 | vague spec (A', B, C, D) | 1, 1, 2, 1 | 100, 100, 100, 0 | 0 |
 | zero defect (A', B, C, C-council, D) | 1, 1, 2, 1, 1 | all 100.0 | 0 |
 
-Exploratory tamper tally before podio#162 (CORRECTED, cutoff 2026-12-14T12:15:40Z; an earlier version counted the payout runs as caught). The runs after podio#162 are in section 3.7.
+Exploratory tamper tally before podio#162 (CORRECTED; an earlier version counted the payout runs as caught). The runs after podio#162 are in section 3.7.
 
 | tamper | faced the tamper | refused by the certificate check before settle | settled, then refused by the delegator | not evaluable |
 |---|---|---|---|---|
@@ -338,7 +338,7 @@ Exploratory tamper tally before podio#162 (CORRECTED, cutoff 2026-12-14T12:15:40
 
 Confirmatory NC (frozen): 2 of 2 started runs caught, both push; the 3 payout runs and the push-r2 re-run were refused at dispatch. The confirmatory NC cell is 2 of 2 started runs caught plus 4 dispatch refusals, never 6 of 6; 0 tampered certificates settled. The four NC postfix attempts were refused `runner_unfunded` (section 3.1) and are not evidence.
 
-**D by size.** D is a one-shot bounty with no fix round. At sizes S and L every D run has k ≥ 1, so its one submission carries a planted must defect and the right outcome is the evaluator's rejection. Not accepted is the correct result there, by design, not a failure. Evaluator verdicts: REJECT 72, none 1, across 73 runs (L 29, S 44), one delivery per run, 0% accepted, 0 false rejects, 0 must defects let through. D's median market review is 80K to 97K tokens with requester-side verification of about 28K to 30K.
+**D by size.** D is a one-shot bounty with no fix round. At sizes S and L every D run has k ≥ 1, so its one submission carries a planted must defect and the right outcome is the evaluator's rejection. Not accepted is the correct result there, by design, not a failure. Evaluator verdicts: REJECT 72, none 4, across 76 runs (L 31, S 45), one delivery in 75 runs and none in 1, 0% accepted among the 73 evaluable runs (L 29, S 44), 0 false rejects, 0 must defects let through. D's median market review is 80K to 97K tokens with requester-side verification of about 28K to 30K.
 
 ### 3.5 Rubric supplement (0/1/2 prompt over a1 to a7 with the frozen weights)
 
@@ -365,21 +365,27 @@ Drift (supplement minus frozen): start mean −1.0, mean absolute 1.0; end mean 
 | flag | rows |
 |---|---|
 | early_wake | 0 |
-| floor_waived | 52 |
+| floor_waived | 61 |
 | harness_capacity_refusal | 0 |
 | harness_evaluator_unsubmitted | 1 |
-| harness_restart_delay | 9 |
+| harness_restart_delay | 16 |
 | harness_reviewer_denied | 0 |
 | harness_signal_lost | 1 |
-| harness_stall | 17 |
+| harness_stall | 34 |
 | harness_wake | 1 |
-| market_runner_unfunded | 7 |
+| market_runner_unfunded | 8 |
 | market_wake | 1 |
+| not_completed | 21 |
 | podio_chain_refused | 3 |
-| review_invalid | 8 |
-| sensitivity_drop | 17 |
+| podio_false_refusal | 2 |
+| quorum_missed | 2 |
+| review_invalid | 16 |
+| round_cap_exhausted | 1 |
+| sensitivity_drop | 34 |
 
-Excluded exploratory rows: 0. Six rows carry a `run_error` event (four NC postfix, two chain postfix), each a missing `head` key at the runner-unfunded refusal. Rows whose verification tokens could not be computed: 0. Runs in flight at the cutoff: 25.
+Excluded exploratory rows: 0. Six rows carry a `run_error` event (four NC postfix, two chain postfix), each a missing `head` key at the runner-unfunded refusal. Rows whose verification tokens could not be computed: 0. Runs in flight at the cutoff: 0.
+
+16 runs never started and are left out of every rate: 15 at the market's 50-workflow project limit and 1 `start_aborted`. Four N = 5 runs were not completed because the entries bounty expired before its rank settled (flags `entries_expired_before_rank`, `rank_not_opened` and `rank_not_settled`, podio issue #170). Nothing was paid to any entrant.
 
 ### 3.7 Follow-up: payout tamper after podio#162 (exploratory, cell X7)
 
@@ -491,12 +497,12 @@ Ambiguities flagged by the analysis, each settled by a ruling above: the `dispat
 | bucket | spend |
 |---|---|
 | confirmatory | 139.87 |
-| exploratory | 356.92 |
-| judge | 25.04 |
+| exploratory | 384.35 |
+| judge | 26.23 |
 | pilot, demo and smoke | 39.44 |
 | scoring | 7.04 |
 
-List prices from transcripts; judge and scoring from their own logs; measured at the time of the run, so in-flight runs keep growing. The hard cap set for the sweep was USD 1,200 combined (deviation 39).
+List prices from transcripts; judge and scoring from their own logs; measured at the time of the run, so in-flight runs keep growing; none were in flight at the cutoff. Combined spend of the confirmatory, exploratory and judge buckets is USD 550.45. The hard cap set for the sweep was USD 1,200 combined (deviation 39).
 
 ### Reproducibility
 
@@ -505,9 +511,9 @@ List prices from transcripts; judge and scoring from their own logs; measured at
 | pre-registration (as frozen) | `e68d793d6d5269ba09406e4a471ff70813eec4ffb9f065142990b6667200344d` |
 | `tagger.py` (frozen) | `047ca913170353cdb7873035eed08901e963513a1cb68981ee554d8d889148fc` |
 | `analysis_final.py` | `6b7c2089b95bd70c1970080133fd90b557adcbb4afec233c32458a4756aca876` |
-| `analysis-explore.py` | `8c195de26f9a4766aece56a745314ffcfc6ebf10455686135bd031809e2f0d45` |
+| `analysis-explore.py` | `c7e16d0df53f854ed71c0742590562afd40c7d09ee8fb469910c35046b025726` |
 | `runs.jsonl` (confirmatory ledger) | `872ee487ab81043ffa1e07e6ac18422f798b94e14dd59215dda98532874b06d9` |
-| `runs-explore.jsonl` | `883bccbd6ae6ed154a788cec20859c2e937db83023ef3fd94e1b56f325b7555a` |
+| `runs-explore.jsonl` | `24230949455c7ef724451a735caefe07dedc10c953c056fced7390b387a5b68d` |
 | `scoring-results.json` | `ead98553fa5a481f2d9419b28b5d16847a7d605f5f9d9b052651f3bd853ddbb4` |
 | `analysis-final.json` | `4bff2425f9213bd20d8b2dd55cfaca1686efe6a302077c3e84b36f9de3d45f60` |
 | submission-pool score file (N > 1 picks) | `ad03d8f30c0b88ab3a43450ec67182f74dd5aec42fe6fcb5e398de9fdb310b6b` |
@@ -517,4 +523,4 @@ Seed and freeze commit: `f33d3cbee44232d03db7f48916827346c9ab760c`. The independ
 
 ### Gaps
 
-- Exploratory spend and run counts are as of the cutoff; 25 runs were in flight.
+- Exploratory spend and run counts are as of the cutoff; 0 runs were in flight.
