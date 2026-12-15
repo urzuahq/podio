@@ -85,7 +85,9 @@ fn replace(ctx: &Ctx, args: &[&str]) -> ExitCode {
         }
     };
     let mut cmd = Command::new(exe);
-    cmd.args(args).env_remove("PODIO_FALLBACK");
+    cmd.args(args)
+        .env_remove("PODIO_FALLBACK")
+        .stdin(std::process::Stdio::inherit());
     if let Some(s) = &ctx.scope {
         cmd.env("PODIO_SCOPE", s);
     }

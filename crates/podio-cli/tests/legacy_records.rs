@@ -62,6 +62,21 @@ fn replaced(args: &[&str], by: &str) {
     );
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["replaced_by"], by, "{v}");
+    assert_eq!(v["exit"], out.status.code().unwrap(), "{v}");
+    assert!(v.get("output").is_some(), "{v}");
+}
+
+#[test]
+fn sent_carries_the_replacement_output_and_exit() {
+    let env = Env::new();
+    let out = env.run(&["sent"]);
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let direct = env.run(&["messages", "list"]);
+    assert_eq!(v["exit"], direct.status.code().unwrap(), "{v}");
+    let text = String::from_utf8_lossy(&direct.stdout);
+    let want =
+        serde_json::from_str::<Value>(text.trim()).unwrap_or_else(|_| Value::from(text.as_ref()));
+    assert_eq!(v["output"], want, "{v}");
 }
 
 #[test]
