@@ -4,7 +4,8 @@ Status: InProgress
 Phase: 7
 Track: rust-port
 Depends-on: MILE-3, MILE-4, MILE-5
-Target: 2026-12-17
+Target: 2026-12-26
+Priority: P0
 ---
 # 6 — Cutover: urzuahq runs the Rust podio and the Python kit stops
 
@@ -29,3 +30,4 @@ The point of the port (ADR-1, ADR-2): one engine, one binary, one name.
 > | 2026-12-10 | Target moved by RFC-5. | **editorial** |
 > | 2026-12-10 | Target moved to 2026-12-17: the port finishes today and shadow running starts tonight. | **editorial** |
 > | 2026-12-10 | Cutover prepared: shadow mode, nightly write replay and a rollback rehearsal in a temp HOME (#59, `scripts/cutover_rollback_test.sh`), relay and hook rollbacks tried on devbox and devbox2 on 2026-12-10 (#60, `docs/cutover.md` sections 3 and 4). No bullet is fully met: the shadow week has not run, no thread has run a week without fallback, and this repo's config is still at `.orch/config.yml`. | **editorial** |
+> | 2026-12-15 | Priority P0 and Target 2026-12-26, set in the roadmap review the user approved. | **editorial** |

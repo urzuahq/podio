@@ -4,7 +4,8 @@ Status: InProgress
 Phase: 5
 Track: rust-port
 Depends-on: MILE-2
-Target: 2026-12-11
+Target: 2026-12-19
+Priority: P0
 ---
 # 4 — Status page
 
@@ -30,3 +31,4 @@ The page is where the person decides; it depends on every layer before it. RFC-1
 > | 2026-12-10 | Target moved by RFC-5. | **editorial** |
 > | 2026-12-10 | Target moved to 2026-12-11: the port finishes today and shadow running starts tonight. | **editorial** |
 > | 2026-12-10 | Work merged: page cards (#48, `crates/podio-cli/tests/cards.rs`, `page.rs`), `podio build` and `podio pull` (#57, `crates/podio-cli/tests/build.rs`) and `status` (#56). No Done-means bullet is met: the Rust page server, sign-in, server-pushed updates and the page actions are in open #54. | **editorial** |
+> | 2026-12-15 | Priority P0 and Target 2026-12-19, set in the roadmap review the user approved. | **editorial** |
