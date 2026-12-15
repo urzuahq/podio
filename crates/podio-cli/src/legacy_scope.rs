@@ -38,22 +38,10 @@ pub(crate) enum Cmd {
         #[command(subcommand)]
         action: Option<StrategyAction>,
     },
-    /// Hand a task to a strategy, as `task dispatch` does.
+    /// Refused: dispatching is `task dispatch`, never an old verb that might post a paid task.
     Dispatch {
-        /// A task file, or `-` for stdin.
-        file: PathBuf,
-        /// The strategy to use, overriding `routing.default`; the override is recorded.
-        #[arg(long)]
-        strategy: Option<String>,
-        /// The Task Market network to post on, overriding `strategies.<name>.network`.
-        #[arg(long)]
-        network: Option<String>,
-        /// The domain that owns the task; a domain actor owns what it dispatches.
-        #[arg(long)]
-        domain: Option<String>,
-        /// Make every local check and print the document and market commands, calling no market.
-        #[arg(long)]
-        dry_run: bool,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
     },
 }
 
@@ -91,22 +79,14 @@ pub(crate) fn run(cmd: Cmd, ctx: &Ctx) -> ExitCode {
         Cmd::Settings {
             action: SettingsAction::Get { key, repo },
         } => settings::run(settings::Args::get(key, repo), ctx),
-        Cmd::Dispatch {
-            file,
-            strategy,
-            network,
-            domain,
-            dry_run,
-        } => tasks::run(
-            tasks::Cmd::Dispatch {
-                file,
-                strategy,
-                network,
-                domain,
-                dry_run,
-            },
-            ctx,
-        ),
+        Cmd::Dispatch { .. } => {
+            out(&json!({
+                "refused": "dispatch",
+                "why": "dispatching can post a paid task, so only `task dispatch` does it",
+                "replaced_by": "podio task dispatch <file>",
+            }));
+            ExitCode::from(2)
+        }
         Cmd::Domain {
             action: None | Some(DomainAction::List),
         }

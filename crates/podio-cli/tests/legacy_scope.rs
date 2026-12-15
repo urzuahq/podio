@@ -149,12 +149,11 @@ fn strategy_show_prints_the_resolved_block() {
 }
 
 #[test]
-fn dispatch_refuses_a_bad_task_without_reaching_a_market_or_the_fallback() {
+fn dispatch_is_refused_and_names_task_dispatch() {
     let e = Env::new();
     with_threads(&e);
-    let file = e.0.join("task.json");
-    fs::write(&file, "{}").unwrap();
-    let o = e.run(&["-s", "s", "dispatch", file.to_str().unwrap(), "--dry-run"]);
-    assert!(!o.status.success());
-    assert!(!String::from_utf8_lossy(&o.stderr).is_empty());
+    let o = e.run(&["-s", "s", "dispatch", "task.json", "--strategy", "x"]);
+    assert_eq!(o.status.code(), Some(2));
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v["replaced_by"], "podio task dispatch <file>");
 }
