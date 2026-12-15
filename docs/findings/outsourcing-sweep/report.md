@@ -228,7 +228,7 @@ With four fix rounds, total review work across requester and market is about 22%
 
 ## 3. Exploratory results
 
-**PROVISIONAL.** The defect ids and ground truth that make the defect scoring reproducible are released in a later commit. The published data files (`data/`) are at the same cutoff; `analysis-explore.json` also gives, per cell, the `review_invalid` and `quorum_missed` counts and a descriptive acceptance rate among rows with a valid review (acceptance rates still count those rows as not accepted, as in the confirmatory report). A k = 10 chain cannot reach its good variant under the loop's round cap (at most 10 rounds; k = 10 needs 11), so that run is flagged `round_cap_exhausted` and left out of the rates. The confirmatory sections (1, 2, 4.2) are final.
+**Final.** Every exploratory run ended by the cutoff. The defect ids, salts and grader results that make the defect scoring reproducible are in `ground-truth/` (its README gives the steps). The published data files (`data/`) are at the same cutoff; `analysis-explore.json` also gives, per cell, the `review_invalid` and `quorum_missed` counts and a descriptive acceptance rate among rows with a valid review (acceptance rates still count those rows as not accepted, as in the confirmatory report). A k = 10 chain cannot reach its good variant under the loop's round cap (at most 10 rounds; k = 10 needs 11), so that run is flagged `round_cap_exhausted` and left out of the rates. The confirmatory sections (1, 2, 4.2) are final.
 
 **EXPLORATORY, descriptive only: no test, no correction, nothing in this section is confirmatory.** Data cutoff 2026-12-15T02:18:23Z, used for every figure in this section: 1016 rows, 0 ended after the cutoff, 0 runs were in flight. 16 runs never started and are left out of every rate (section 3.6). Token figures are totals (uncached input, cache reads, cache writes, output). Verification uses the frozen tagger and the confirmatory definition. Must defects let through are oracle-scored through the head-to-tree map. Rates leave out excluded rows and runner-unfunded attempts.
 
@@ -402,6 +402,10 @@ This cell was added after the analysis, as a labelled follow-up to the payout fi
 - No run was flagged `review_invalid`, `quorum_missed` or for a harness fault.
 
 With the expectation passed, the payout half of the tampered-certificate falsifier is checked mechanically: a payout other than the one the requester expects is refused before settle. This is an exploratory result on a build later than the frozen pins. It does not change the confirmatory verdict in section 2.7, which stands as written for the frozen prompts.
+
+### 3.8 The pick at N > 1 (exploratory, post-freeze)
+
+From `ground-truth/pick_tracking.jsonl`, which is not an input to H1 to H5: one line per run at N > 1, 129 runs. At N = 10 (83 runs, every arm), every pick was free of must defects at entry and was the best entry drawn, and every one was `v01`, the pool's rank-1 submission. That includes all 27 runs of cell F. At N = 5 (46 runs), 45 picks were must-free at entry and 42 were the best entry drawn. The one exception was a C run that took `v08`, which held a must defect, while three must-free entries were drawn. By arm at N = 5, picks that were the best drawn: A 9/9, A' 8/9, B 9/9, C 7/10, D 9/9.
 
 ## 4. Deviations and limits
 
