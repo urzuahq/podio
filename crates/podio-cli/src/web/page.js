@@ -435,7 +435,9 @@
   function mergeRequest(b) {
     const todo = b.dataset.todo, head = b.dataset.head, card = b.dataset.card;
     switch (b.dataset.action) {
-      case "merge": return ["/merge", { todo, override: !!b.dataset.override, head, card }];
+      case "merge": return b.dataset.overrideRed
+        ? ["/merge", { todo, override_red: JSON.parse(b.dataset.overrideRed), head, card }]
+        : ["/merge", { todo, override: !!b.dataset.override, head, card }];
       case "approve-merge": return ["/approve-merge", { todo, head, card }];
       case "approve-todo": return ["/approve", { todo, head, card }];
       case "gate": return ["/gate", { todo, gate: b.dataset.gate, action: b.dataset.op, head, card }];
