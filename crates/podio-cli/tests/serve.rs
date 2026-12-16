@@ -5620,6 +5620,20 @@ fn a_rerun_finishes_an_agent_merge_github_made_and_a_refused_one_leaves_no_mark(
     );
     fs::remove_file(e.dir.join("gh/merge.fail")).unwrap();
 
+    let queued = e.run("domain/api", &["pr", "agent-merge", PR7, "--head", HEAD]);
+    assert!(!queued.status.success(), "GitHub still shows it open");
+    assert!(String::from_utf8_lossy(&queued.stderr).contains("doesn't show it merged"));
+    assert_eq!(
+        e.state().list(Collection::Prs)[0]["agent_merge"]["state"],
+        "merging",
+        "the mark stays for a rerun to finish"
+    );
+    assert!(e
+        .store()
+        .last_event("pr.agent_merge", PR7)
+        .unwrap()
+        .is_none());
+
     e.edit(|st| {
         st.list_mut(Collection::Prs)[0]["agent_merge"] = json!({"head": HEAD,
             "reviewer": "domain/docs", "review_event": 1, "by": "domain/api",

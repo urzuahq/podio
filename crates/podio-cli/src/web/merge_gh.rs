@@ -1379,8 +1379,14 @@ pub(crate) fn agent_merge_now(
         };
         return Err((why, ms.state.is_none()));
     }
+    if !merged {
+        return Err((
+            "GitHub took the merge but doesn't show it merged at the head yet (a merge queue?); run agent-merge again to record it once it has".into(),
+            true,
+        ));
+    }
     Ok(AgentMerged {
-        sha: ms.sha.filter(|_| merged),
+        sha: ms.sha,
         title,
         files,
     })
