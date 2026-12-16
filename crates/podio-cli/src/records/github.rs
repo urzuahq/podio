@@ -364,7 +364,7 @@ fn gh_bounded(args: &[&str], token: Option<&str>, limit: Duration) -> (bool, Str
     if ok || free {
         return (ok, so, se);
     }
-    let Some(l) = ratelimit::classify(&format!("{so}\n{se}"), super::clock::now_secs()) else {
+    let Some(l) = ratelimit::classify(&limit_text(&so, &se), super::clock::now_secs()) else {
         return (ok, so, se);
     };
     let reset = (l.kind == ratelimit::Kind::Primary && l.retry_at == 0)
@@ -372,6 +372,29 @@ fn gh_bounded(args: &[&str], token: Option<&str>, limit: Duration) -> (bool, Str
         .and_then(|(ok, out, _)| ok.then(|| ratelimit::spent_reset(&out)).flatten());
     let l = ratelimit::record(key, l, reset);
     (ok, so, format!("{se}\n{}", l.message()).trim().to_string())
+}
+
+/// What a failed call says about a rate limit: stderr, the response headers of a `gh api -i`
+/// call, and a GraphQL `RATE_LIMITED` error, never the response body, which holds PR titles.
+fn limit_text(so: &str, se: &str) -> String {
+    let headers = if so.starts_with("HTTP/") {
+        so.split("\r\n\r\n")
+            .next()
+            .and_then(|h| h.split("\n\n").next())
+            .unwrap_or_default()
+    } else {
+        ""
+    };
+    let graphql = serde_json::from_str::<Value>(so)
+        .ok()
+        .and_then(|v| v.get("errors").and_then(Value::as_array).cloned())
+        .is_some_and(|errs| {
+            errs.iter()
+                .any(|e| e.get("type") == Some(&Value::from("RATE_LIMITED")))
+        })
+        .then_some("API rate limit exceeded")
+        .unwrap_or_default();
+    format!("{headers}\n{graphql}\n{se}")
 }
 
 /// The rate limit GitHub reads are under now, if any.
@@ -782,6 +805,27 @@ pub(super) fn parse_merge(v: &str, probe: &Probe) -> Res<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pr_title_is_never_read_as_a_rate_limit() {
+        let now = 1_000;
+        let body = r#"{"data":{"a":{"title":"Handle API rate limit exceeded, HTTP 429"}},"errors":[{"type":"NOT_FOUND"}]}"#;
+        assert!(
+            ratelimit::classify(&limit_text(body, "gh: Could not resolve"), now).is_none(),
+            "titles in the body are ignored"
+        );
+        let limited = r#"{"errors":[{"type":"RATE_LIMITED","message":"x"}]}"#;
+        assert!(
+            ratelimit::classify(&limit_text(limited, ""), now).is_some(),
+            "a GraphQL RATE_LIMITED error counts"
+        );
+        let resp =
+            "HTTP/2.0 403 Forbidden\r\nX-Ratelimit-Remaining: 0\r\n\r\n{\"message\":\"fine\"}";
+        assert!(
+            ratelimit::classify(&limit_text(resp, ""), now).is_some(),
+            "the header block counts"
+        );
+    }
 
     fn sh(script: &str, limit: Duration) -> (bool, String, String, Duration) {
         let start = Instant::now();
