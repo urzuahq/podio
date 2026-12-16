@@ -2,10 +2,11 @@
 (() => {
   let me = null;
   const $ = (s, el = document) => el.querySelector(s);
+  const BASE = document.body.dataset.base || "";
   const session = {
-    get(k) { try { return sessionStorage.getItem(k); } catch (_) { return null; } },
-    set(k, v) { try { sessionStorage.setItem(k, v); } catch (_) {} },
-    del(k) { try { sessionStorage.removeItem(k); } catch (_) {} },
+    get(k) { try { return sessionStorage.getItem(BASE + k); } catch (_) { return null; } },
+    set(k, v) { try { sessionStorage.setItem(BASE + k, v); } catch (_) {} },
+    del(k) { try { sessionStorage.removeItem(BASE + k); } catch (_) {} },
   };
   const parse = (s, d) => { try { const v = JSON.parse(s); return v == null ? d : v; } catch (_) { return d; } };
   const THEMES = ["auto", "dark", "light"];
@@ -145,7 +146,7 @@
   async function post(path, body) {
     const headers = { "Content-Type": "application/json", "X-Podio": "1" };
     if (me && me.csrf) headers["X-Podio-Csrf"] = me.csrf;
-    const r = await fetch(path, { method: "POST", headers, body: JSON.stringify(body), credentials: "same-origin" });
+    const r = await fetch(BASE + path, { method: "POST", headers, body: JSON.stringify(body), credentials: "same-origin" });
     let out = {};
     try { out = await r.json(); } catch (_) { out = { error: "no answer" }; }
     return { ok: r.ok, status: r.status, out };
@@ -370,7 +371,7 @@
   }
   async function whoami() {
     try {
-      const r = await fetch("/whoami", { credentials: "same-origin" });
+      const r = await fetch(BASE + "/whoami", { credentials: "same-origin" });
       me = await r.json();
     } catch (_) { me = null; }
     renderAuth();
@@ -550,7 +551,7 @@
     if (diffs.has(key)) return fill(diffs.get(key));
     box.replaceChildren(el("div", { class: "muted" }, "Loading…"));
     try {
-      const r = await fetch("/diff?todo=" + encodeURIComponent(d.dataset.todo), { credentials: "same-origin", cache: "no-store" });
+      const r = await fetch(BASE + "/diff?todo=" + encodeURIComponent(d.dataset.todo), { credentials: "same-origin", cache: "no-store" });
       const out = await r.json();
       if (!r.ok) return fill({ error: out.error || "HTTP " + r.status });
       if (out.head !== d.dataset.head) return fill({ error: "the card moved to another head; reload" });
@@ -608,7 +609,7 @@
     try { return parse(localStorage.getItem(CLEARED_KEY), {}); } catch (_) { return {}; }
   }
   function saveCleared(m) {
-    const keys = Object.keys(m);
+    const keys = Object.keys(m).sort((a, b) => (Number(m[a]) || 0) - (Number(m[b]) || 0));
     for (const k of keys.slice(0, Math.max(0, keys.length - 200))) delete m[k];
     try { localStorage.setItem(CLEARED_KEY, JSON.stringify(m)); } catch (_) {}
   }
@@ -620,20 +621,49 @@
       && !b.dataset.override && !b.dataset.overrideRed && !b.dataset.free
       && (want !== "answer" || b.dataset.reply === opt.dataset.reply)) || null;
   }
+  function recount(list) {
+    const rows = [...list.querySelectorAll(".uk-session")].filter((r) => !r.hidden);
+    for (const sec of list.querySelectorAll(".uk-section")) {
+      const n = sec.querySelectorAll(".uk-session:not([hidden])").length;
+      sec.hidden = !n;
+      if (!n) continue;
+      const c = $(".uk-section__count", sec);
+      if (c) c.textContent = String(n);
+      const more = $(".uk-section__more", sec);
+      if (more && more.getAttribute("aria-expanded") !== "true") more.textContent = "\u2026 " + n + " more";
+    }
+    for (const b of document.querySelectorAll("uk-count-header .uk-count[data-filter]")) {
+      const n = rows.filter((r) => r.dataset.count === b.dataset.filter).length;
+      const sep = b.nextElementSibling;
+      b.hidden = !n;
+      if (sep && sep.classList.contains("uk-counts__sep")) sep.hidden = !n;
+      b.replaceChildren(el("b", {}, String(n)), n === 1 ? b.dataset.one : b.dataset.many);
+    }
+  }
   function setupInbox() {
     const list = $("#inbox");
     if (!list) return;
     const gone = clearedMap();
+    const here = new Set([...list.querySelectorAll(".uk-session")].map((r) => r.dataset.id));
     let hid = 0;
     for (const row of list.querySelectorAll(".uk-session")) {
       if (gone[row.dataset.id]) { row.remove(); hid++; }
     }
+    if (hid) recount(list);
     const show = $("#show-cleared");
-    if (show && hid) {
-      show.hidden = false;
-      show.textContent = "Show cleared (" + hid + ")";
-      show.onclick = () => { saveCleared({}); reload(); };
-    }
+    const showCleared = () => {
+      const n = Object.keys(clearedMap()).filter((id) => here.has(id) && (rowOf(list, id) === null || rowOf(list, id).hidden)).length;
+      if (!show) return;
+      show.hidden = !n;
+      show.textContent = "Show cleared (" + n + ")";
+    };
+    if (show) show.onclick = () => {
+      const m = clearedMap();
+      for (const id of here) delete m[id];
+      saveCleared(m);
+      reload();
+    };
+    showCleared();
     for (const a of list.querySelectorAll(".uk-peek article")) {
       a.addEventListener("keydown", (e) => {
         if (e.key === "Enter" || e.key === " ") e.stopPropagation();
@@ -645,6 +675,7 @@
       m[e.detail.id] = Date.now();
       saveCleared(m);
       clearing = e.detail.id;
+      setTimeout(() => { recount(list); showCleared(); });
     });
     list.addEventListener("uk-undo", () => {
       const row = clearing && rowOf(list, clearing);
@@ -654,6 +685,8 @@
         saveCleared(m);
       }
       clearing = null;
+      recount(list);
+      showCleared();
       settle();
     });
     for (const ev of ["uk-remove", "uk-archive"]) list.addEventListener(ev, (e) => e.preventDefault());
@@ -671,6 +704,11 @@
       if (!b || b.disabled) {
         fail("Not sent: " + (e.detail.answer || "that answer") + " isn't available on this card now" + (me && me.session ? "." : "; sign in first."));
         settle();
+        return;
+      }
+      if (b.classList.contains("merge-btn")) {
+        b.click();
+        b.focus();
         return;
       }
       act(b, true);
@@ -724,9 +762,21 @@
     pending = true;
     settle();
   }
-  async function check() {
+  async function tabCounts() {
+    if (!$("#tabs")) return;
     try {
-      const r = await fetch("/cards.json", { cache: "no-store", credentials: "same-origin" });
+      const r = await fetch("/tabs.json", { cache: "no-store", credentials: "same-origin" });
+      if (!r.ok) return;
+      for (const t of (await r.json()).tabs) {
+        const el = document.querySelector(`[data-tab-count="${CSS.escape(t.scope)}"]`);
+        if (el) { el.textContent = String(t.count); el.setAttribute("aria-label", `${t.count} need you`); }
+      }
+    } catch (_) {}
+  }
+  async function check() {
+    tabCounts();
+    try {
+      const r = await fetch(BASE + "/cards.json", { cache: "no-store", credentials: "same-origin" });
       if (!r.ok) return false;
       onVersion((await r.json()).version);
       return true;
@@ -744,7 +794,7 @@
   }
   function listen() {
     if (!window.EventSource) return setDown(true);
-    es = new EventSource("/events");
+    es = new EventSource(BASE + "/events");
     es.addEventListener("open", () => {
       const again = down;
       setDown(false);
@@ -778,6 +828,7 @@
     setupAttention();
     tick();
     setInterval(tick, 30000);
+    if ($("#tabs")) setInterval(tabCounts, 30000);
     const rb = $("#reload");
     if (rb) rb.onclick = reload;
     whoami().then(() => { restoreScroll(); session.del(SCROLL_KEY); });

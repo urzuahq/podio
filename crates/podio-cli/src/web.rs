@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::process::ExitCode;
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
 use std::time::Duration;
 
 use podio_state::State;
@@ -29,6 +29,7 @@ mod merge_html;
 mod render;
 mod security;
 mod status;
+mod tabs;
 
 #[derive(clap::Args, Debug)]
 pub(crate) struct Args {
@@ -41,6 +42,10 @@ pub(crate) struct Args {
     /// hosts (and 127.0.0.1) are answered.
     #[arg(long, value_name = "URL", required = true)]
     origin: Vec<String>,
+    /// Another scope to serve as a tab beside the first; repeat for more. Each tab answers at
+    /// `/s/<scope>` and acts only in its own store.
+    #[arg(long = "tab", value_name = "SCOPE")]
+    tabs: Vec<String>,
 }
 
 /// One built page: its cards document and a version that changes with its content.
@@ -70,6 +75,8 @@ pub(crate) struct App {
     accept_checks: Mutex<HashMap<String, CardCheck>>,
     budget: Mutex<Option<(i64, Option<f64>)>>,
     tries: Mutex<HashMap<String, LastTry>>,
+    /// Every tab of a page that serves several scopes, this one included; unset for one scope.
+    tabs: OnceLock<Vec<Weak<App>>>,
 }
 
 /// A failed Accept or Apply click, shown on its card while the head and config it ran against
@@ -398,6 +405,7 @@ impl App {
         self.add_apply_checks(&mut doc, now, every, paused);
         self.add_accept_checks(&mut doc, now, every, paused);
         merge::add_checks(self, &mut doc, now, every, paused);
+        tabs::scope_cards(self, &mut doc);
         let version = version_of(&doc, &status, headline.as_deref());
         let new = {
             let mut s = self.snap.write().map_err(|_| "page snapshot poisoned")?;
@@ -584,8 +592,29 @@ fn serve(args: Args, ctx: &Ctx) -> Result<(), String> {
         ctx.scope = Some(s);
     }
     let scope = ctx.scope()?.to_string();
-    github::read_as_scope(&scope);
-    ctx.open_read_only()?;
+    let mut served = vec![scope.clone()];
+    for t in &args.tabs {
+        if !served.contains(t) {
+            served.push(t.clone());
+        }
+    }
+    let several = served.len() > 1;
+    let mut ctxs = Vec::new();
+    for s in &served {
+        if several && !tabs::valid_name(s) {
+            return Err(format!(
+                "--tab {s}: a scope name of letters, digits, '.', '_' or '-'"
+            ));
+        }
+        let mut c = ctx.clone();
+        c.scope = Some(s.clone());
+        c.open_read_only().map_err(|e| format!("{s}: {e}"))?;
+        ctxs.push(c);
+    }
+    // The read token is process-wide, so a page of several scopes reads on the machine's setting.
+    if !several {
+        github::read_as_scope(&scope);
+    }
     let origins = args
         .origin
         .iter()
@@ -601,10 +630,61 @@ fn serve(args: Args, ctx: &Ctx) -> Result<(), String> {
             .await
             .map_err(|e| format!("can't listen on 127.0.0.1:{}: {e}", args.port))?;
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+        let apps: Vec<Arc<App>> = ctxs
+            .into_iter()
+            .map(|c| {
+                let s = c.scope.clone().unwrap_or_default();
+                let files = if several {
+                    files.clone().for_tab(&s)
+                } else {
+                    files.clone()
+                };
+                Arc::new(App::new(c, s, port, origins.clone(), files))
+            })
+            .collect();
+        if several {
+            for app in &apps {
+                let _ = app.tabs.set(apps.iter().map(Arc::downgrade).collect());
+            }
+        }
+        for app in &apps {
+            let first = Arc::clone(app);
+            tokio::task::spawn_blocking(move || first.build_once())
+                .await
+                .map_err(|e| e.to_string())??;
+            app.builder();
+            merge::watch(app);
+        }
+        let mut hello = json!({"listening": format!("127.0.0.1:{port}"), "scope": scope});
+        if several {
+            hello["tabs"] = json!(served);
+        }
+        println!("{hello}");
+        use std::io::Write as _;
+        let _ = std::io::stdout().flush();
+        let router = if several {
+            tabs::router(&apps)
+        } else {
+            http::router(Arc::clone(&apps[0]))
+        };
+        axum::serve(listener, router)
+            .await
+            .map_err(|e| format!("server stopped: {e}"))
+    })
+}
+
+impl App {
+    fn new(
+        ctx: Ctx,
+        scope: String,
+        port: u16,
+        origins: Vec<auth::Site>,
+        files: auth::Files,
+    ) -> App {
         let (changed, _) = tokio::sync::watch::channel(String::new());
-        let app = Arc::new(App {
+        App {
             ctx,
-            scope: scope.clone(),
+            scope,
             port,
             origins,
             auth: auth::Auth::new(files),
@@ -622,23 +702,16 @@ fn serve(args: Args, ctx: &Ctx) -> Result<(), String> {
             accept_checks: Mutex::new(HashMap::new()),
             budget: Mutex::new(None),
             tries: Mutex::new(HashMap::new()),
-        });
-        let first = Arc::clone(&app);
-        tokio::task::spawn_blocking(move || first.build_once())
-            .await
-            .map_err(|e| e.to_string())??;
-        app.builder();
-        merge::watch(&app);
-        println!(
-            "{}",
-            json!({"listening": format!("127.0.0.1:{port}"), "scope": scope})
-        );
-        use std::io::Write as _;
-        let _ = std::io::stdout().flush();
-        axum::serve(listener, http::router(app))
-            .await
-            .map_err(|e| format!("server stopped: {e}"))
-    })
+            tabs: OnceLock::new(),
+        }
+    }
+
+    /// The live tabs of a page that serves several scopes, in their served order.
+    pub(crate) fn tabs(&self) -> Option<Vec<Arc<App>>> {
+        self.tabs
+            .get()
+            .map(|t| t.iter().filter_map(Weak::upgrade).collect())
+    }
 }
 
 /// Every scope under the state root that has a store, for machine-wide announcements.

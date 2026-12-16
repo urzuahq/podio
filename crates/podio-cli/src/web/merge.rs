@@ -57,17 +57,22 @@ type Kept = ((String, String), Value);
 static DIFFS: LazyLock<Mutex<Vec<Kept>>> = LazyLock::new(Mutex::default);
 static SEEN: LazyLock<Mutex<HashMap<String, i64>>> = LazyLock::new(Mutex::default);
 
-fn forget_check(id: &str) {
+/// A todo's key in the process-wide caches: todo ids repeat across the scopes one page serves.
+fn scoped(app: &App, id: &str) -> String {
+    format!("{}\n{id}", app.scope)
+}
+
+fn forget_check(app: &App, id: &str) {
     if let Ok(mut m) = CHECKS.lock() {
-        m.remove(id);
+        m.remove(&scoped(app, id));
     }
 }
 
-fn cached_check(id: &str) -> Option<Value> {
+fn cached_check(app: &App, id: &str) -> Option<Value> {
     CHECKS
         .lock()
         .ok()
-        .and_then(|m| m.get(id).map(|c| c.found.clone()))
+        .and_then(|m| m.get(&scoped(app, id)).map(|c| c.found.clone()))
 }
 
 fn page_actor() -> Actor {
@@ -394,7 +399,7 @@ fn merge_todo_now(
         &stored_clears(&mt.m),
     );
     drop(busy);
-    forget_check(id);
+    forget_check(app, id);
     if let Some(base) = &done.stacked {
         return hold_stacked(app, id, login, &mt, base, auth.stamp);
     }
@@ -1059,7 +1064,7 @@ fn approve_merge_now(
         }
     }
     drop(busy);
-    forget_check(id);
+    forget_check(app, id);
     let tid = mt.t["id"].clone();
     if let Some((via, res)) = handed {
         let mut p = json!({"todo": tid, "head": mt.head, "by": login, "as": me,
@@ -1193,7 +1198,7 @@ fn approve_todo_now(
     };
     let (status, body) = gh::approve_and_rerun(&mt.url, &mt.head, &me, false, &[]);
     drop(busy);
-    forget_check(&id);
+    forget_check(app, &id);
     let tid = mt.t["id"].clone();
     let mut p = json!({"todo": tid, "head": mt.head, "by": login, "as": me});
     if status == 200 {
@@ -1336,7 +1341,7 @@ pub(super) fn merge_batch(app: &App, login: &str, body: &Value, su: &StepUp) -> 
             continue;
         }
         // A failed merge drops the kept check; read a fresh one so a green card still merges.
-        let check = cached_check(id).or_else(|| {
+        let check = cached_check(app, id).or_else(|| {
             let url = text(m, "url").filter(|_| is_set(m.get("when_green")))?;
             Some(check_of(m, &gh::requirements(url, head), &app.scope))
         });
@@ -1500,9 +1505,10 @@ pub(super) fn add_checks(app: &App, doc: &mut Value, now_s: i64, every: i64, pau
         if !MERGE_URL.is_match(url) {
             continue;
         }
-        live.push(id.clone());
+        let key = scoped(app, &id);
+        live.push(key.clone());
         let fresh = CHECKS.lock().ok().and_then(|ch| {
-            ch.get(&id)
+            ch.get(&key)
                 .filter(|k| k.head == head && (paused || now_s - k.at < every))
                 .map(|k| (k.found.clone(), k.gates.clone()))
         });
@@ -1521,7 +1527,7 @@ pub(super) fn add_checks(app: &App, doc: &mut Value, now_s: i64, every: i64, pau
                 .map(|g| Value::Object(g.gates));
             if let Ok(mut ch) = CHECKS.lock() {
                 ch.insert(
-                    id.clone(),
+                    key.clone(),
                     Check {
                         head: head.to_string(),
                         at: now_s,
@@ -1543,7 +1549,8 @@ pub(super) fn add_checks(app: &App, doc: &mut Value, now_s: i64, every: i64, pau
         }
     }
     if let Ok(mut ch) = CHECKS.lock() {
-        ch.retain(|k, _| live.contains(k));
+        let mine = scoped(app, "");
+        ch.retain(|k, _| !k.starts_with(&mine) || live.contains(k));
     }
     let ready: Vec<Value> = cards
         .iter()
@@ -1650,7 +1657,7 @@ fn watch_held(app: &App, did: &mut Vec<Value>) {
             continue;
         }
         let id = py_str(t.get("id"));
-        if !due(format!("{id} {kind}"), await_every()) {
+        if !due(format!("{} {kind}", scoped(app, &id)), await_every()) {
             continue;
         }
         let Ok(mt) = merge_todo(&st, &id) else {
@@ -1906,7 +1913,7 @@ pub(super) fn watch_awaiting(app: &App) -> Vec<Value> {
             }
         }
         let id = py_str(t.get("id"));
-        if !due(id.clone(), await_every()) {
+        if !due(scoped(app, &id), await_every()) {
             continue;
         }
         let url = py_str(m.get("url"));
@@ -2088,7 +2095,7 @@ pub(super) fn refresh_gates(app: &App, id: &str, url: &str, head: &str) -> Resul
         obj(t).insert("gates".into(), gates);
         true
     });
-    forget_check(id);
+    forget_check(app, id);
     Ok(())
 }
 

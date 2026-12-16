@@ -350,6 +350,8 @@ The store's format and path don't change at cutover: both engines read and write
 
 ### Conformance run, on copies of the real stores (2026-12-10)
 
+> Not accepted as evidence: MILE-2's conformance bullet was waived on 2026-12-16 (urzuahq decision 4246) while a re-run that day still showed six output differences on taskmarket and no output on urzuahq. See MILE-2's revision log.
+
 MILE-2's last bullet: the same commands through the running engine and this one, each against a copy of
 a real store, with outputs and resulting stores compared. `scripts/cutover_conformance.py` runs it:
 

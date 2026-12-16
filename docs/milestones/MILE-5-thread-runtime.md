@@ -1,6 +1,6 @@
 ---
 Stable-Id: 01M9DFDP1YQ687DAZ71MQ1HPW1
-Status: InProgress
+Status: WontDo
 Phase: 6
 Track: rust-port
 Depends-on: MILE-2
@@ -32,3 +32,4 @@ Threads are launched and held to their profile by these; without them the cutove
 > | 2026-12-10 | First bullet met: `the_hook_reloads_the_launch_prompt_after_compaction` (`tests/prompt.rs`), `launch_starts_a_thread_with_the_filled_prompt_and_marks_it` (`tests/machine.rs`) and `an_enforced_rule_refuses_and_logs_once_per_window` (`tests/guard.rs`), from #53, #55, #56. Second bullet not met: no command installs the release binary on every machine a scope lists; `docs/cutover.md` does it by hand per machine. | **editorial** |
 > | 2026-12-15 | Priority P1 and Target 2026-12-23, from the roadmap review the maintainer approved (urzuahq decision 3885, 2026-12-15). | **substantive** |
 > | 2026-12-16 | Audit: second bullet met in tests (`podio install`, `crates/podio-cli/tests/install.rs`: fresh machine, upgrade with rollback, checksum mismatch, dry run, host selection), not yet live: the installer has never been run against the machines the urzuahq scope lists. A dry run, then a live run on both machines, closes it. | **evidence** |
+> | 2026-12-16 | WontDo as a milestone, per urzuahq decision 4246 (the user, 2026-12-16). The live run went ahead as a plain task the same day: `podio install` (dry run, then live) put c22faa0 on both machines the urzuahq scope lists, each wrapper's exports kept and `podio --version` answering c22faa0. | **substantive** |
