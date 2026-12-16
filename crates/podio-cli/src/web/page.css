@@ -134,3 +134,14 @@ uk-session-list:not(:defined) .uk-section[data-section=more] .uk-section__rows {
 uk-session-list:not(:defined) .uk-section__more { display: none; }
 .uk-peek .card { margin-bottom: 0; }
 .uk-peek__options { display: grid; gap: var(--uk-space-6); }
+#attn-badge { text-transform: none; letter-spacing: 0; }
+#attn-badge[hidden] { display: none; }
+@media (max-width: 480px) {
+  .uk-session, .uk-session__more, .uk-count, .uk-section__more, .uk-option,
+  .uk-peek .uk-btn, .uk-peek summary, uk-hold-button .uk-btn { min-height: var(--uk-size-touch); }
+  .uk-session__more, .uk-count, .uk-section__more, .uk-peek .uk-btn, uk-hold-button .uk-btn { min-width: var(--uk-size-touch); }
+  .uk-option, .uk-peek .uk-btn { font-size: var(--uk-text-17); }
+  .uk-peek .actions { flex-direction: column; align-items: stretch; }
+  .uk-peek .actions > .uk-btn, uk-hold-button { display: flex; width: 100%; }
+  .uk-peek .actions uk-hold-button .uk-btn, .uk-peek .actions > .uk-btn { justify-content: center; width: 100%; }
+}

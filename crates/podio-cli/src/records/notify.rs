@@ -106,6 +106,17 @@ fn for_you(st: &State) -> Vec<Item> {
     decisions.chain(todos).collect()
 }
 
+/// The record of an entry the pull printed: what was said and when (the event's own time), never
+/// the skill, the link or where it went.
+pub(crate) fn emitted(entry: &Value) -> Value {
+    json!({
+        "key": entry.get("key"),
+        "urgency": entry.get("urgency"),
+        "title": entry.get("title"),
+        "message": entry.get("message"),
+    })
+}
+
 /// New items since the last call as notify entries. The first call with no `pushed` list only seeds
 /// it. `pushed` is the list as last seen, whatever the level let through, so lowering the level
 /// later doesn't announce old items. Delivery is at most once: the write commits before the caller runs the skill.

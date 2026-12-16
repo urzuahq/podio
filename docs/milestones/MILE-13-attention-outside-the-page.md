@@ -29,3 +29,4 @@ The person isn't always looking at the page; what needs them should reach them w
 > | Date | Change | Class |
 > |---|---|---|
 > | 2026-12-16 | Initial record as Planned, P2, target 2027-02-19, per urzuahq decision 4105 (the UI plan in message 4075). | **structural** |
+> | 2026-12-16 | Built now rather than later, per urzuahq decision 4246: the tab title and badge use the inbox count header's number, the kit's command palette (Ctrl/⌘ + K) filters by state, agent, machine and PR, and a read-only feed lists the notifications the store records for podio's notify framework. | **substantive** |

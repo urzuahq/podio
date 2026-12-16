@@ -28,3 +28,4 @@ Most waiting items are short answers the person can give from a phone.
 > | Date | Change | Class |
 > |---|---|---|
 > | 2026-12-16 | Initial record as Planned, P3, target 2027-03-05, per urzuahq decision 4105 (the UI plan in message 4075). | **structural** |
+> | 2026-12-16 | Building now, per urzuahq decision 4246; Status unchanged. | **editorial** |

@@ -19,6 +19,7 @@ mod accept;
 mod actions;
 mod allow;
 mod approvals;
+mod attention;
 pub(crate) mod auth;
 mod gates;
 mod http;
@@ -375,8 +376,35 @@ impl App {
             let mut doc = page::build_from(&store, &st, now, mode).map_err(|e| e.to_string())?;
             approvals::add_costs(&st, &mut doc);
             doc["approvals"] = Value::Array(approvals::trail(&store));
-            let status = crate::records::build::page_status(&st, &self.scope, now)
+            let mut status = crate::records::build::page_status(&st, &self.scope, now)
                 .map_err(|e| e.to_string())?;
+            let notified = store
+                .events_tail(
+                    &podio_state::EventFilter {
+                        kind_like: Some("notify.emitted"),
+                        ..Default::default()
+                    },
+                    Some(50),
+                )
+                .unwrap_or_else(|e| {
+                    if let Some(ps) = status.get_mut("problems").and_then(Value::as_array_mut) {
+                        ps.push(Value::String(format!(
+                            "can't read the notification feed: {e}"
+                        )));
+                    }
+                    Vec::new()
+                });
+            status["notified"] = Value::Array(
+                notified
+                    .into_iter()
+                    .rev()
+                    .map(|e| {
+                        let mut v = crate::records::notify::emitted(&e.payload);
+                        v["at"] = Value::String(e.ts);
+                        v
+                    })
+                    .collect(),
+            );
             let headline = st
                 .meta
                 .get("headline")

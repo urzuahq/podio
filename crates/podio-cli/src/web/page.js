@@ -495,7 +495,12 @@
     if (out.gate) return out.gate + ": " + out.state + (out.warning ? " (" + out.warning + ")" : "");
     return out.message || "Done.";
   }
-  async function act(b, keyed) {
+  const phone = window.matchMedia("(max-width: 480px)");
+  async function act(b, keyed, held) {
+    if (b.dataset.risky && phone.matches && !held) {
+      notice("Hold the button to send this on a phone.", true);
+      return;
+    }
     if (b.classList.contains("merge-btn")) {
       if (!keyed && armMerge(b)) return;
       disarmMerge(b);
@@ -666,6 +671,28 @@
       && !b.dataset.override && !b.dataset.overrideRed && !b.dataset.free
       && (want !== "answer" || b.dataset.reply === opt.dataset.reply)) || null;
   }
+  function holdOnPhone() {
+    if (!phone.matches) return;
+    for (const b of document.querySelectorAll("button.act[data-risky]")) {
+      if (b.closest("uk-hold-button")) continue;
+      if (b.dataset.confirm) b.dataset.confirm = "Hold to send: " + b.dataset.confirm.replace(/^Tap again:? ?(to )?/, "");
+      const parent = b.parentNode, next = b.nextSibling, h = document.createElement("uk-hold-button");
+      h.append(b);
+      parent.insertBefore(h, next);
+    }
+  }
+  document.addEventListener("uk-hold", (e) => {
+    const h = e.target.closest("uk-hold-button");
+    const b = h && h.querySelector("button.act[data-risky]");
+    if (!b) return;
+    const box = field(b);
+    const emptyBox = box && (b.dataset.action === "note" || b.dataset.free) && !box.value.trim();
+    if (emptyBox) box.focus();
+    const armed = !b.dataset.confirm || b.dataset.state === "armed";
+    if (!emptyBox && armed && !b.disabled) act(b, false, true);
+    h.reset();
+  });
+  phone.addEventListener("change", holdOnPhone);
   function recount(list) {
     const rows = [...list.querySelectorAll(".uk-session")].filter((r) => !r.hidden);
     for (const sec of list.querySelectorAll(".uk-section")) {
@@ -686,6 +713,7 @@
     }
   }
   function setupInbox() {
+    holdOnPhone();
     const list = $("#inbox");
     if (!list) return;
     const gone = clearedMap();
@@ -760,6 +788,41 @@
     });
     const keys = $("#keys");
     if (keys) keys.onclick = () => document.dispatchEvent(new CustomEvent("uk-shortcuts"));
+  }
+  function setupAttention() {
+    const list = $("#inbox");
+    const badge = $("#attn-badge");
+    const palette = $("uk-command-palette");
+    const rows = () => (list ? [...list.querySelectorAll(".uk-session")] : []);
+    // A filter hides rows too, so only a cleared id takes a row out of the count.
+    const count = () => {
+      const gone = clearedMap();
+      return rows().filter((r) => r.hasAttribute("data-needs") && !gone[r.dataset.id]).length;
+    };
+    function update() {
+      const n = count();
+      document.title = (n ? "(" + n + ") " : "") + document.title.replace(/^\(\d+\) /, "");
+      if (badge) {
+        badge.hidden = !n;
+        badge.textContent = String(n);
+        badge.setAttribute("aria-label", n + " need you");
+      }
+    }
+    if (list) new MutationObserver(update).observe(list, { subtree: true, childList: true, attributes: true, attributeFilter: ["hidden"] });
+    if (list) for (const ev of ["uk-clear", "uk-undo"]) list.addEventListener(ev, () => setTimeout(update));
+    update();
+    if (!palette || !list) return;
+    for (const item of palette.querySelectorAll(".uk-palette__item")) {
+      if (!rowOf(list, item.dataset.id)) item.remove();
+    }
+    if (palette.refresh) palette.refresh();
+    palette.addEventListener("uk-command", (e) => {
+      const row = rowOf(list, e.detail.id);
+      if (!row) return;
+      row.scrollIntoView({ block: "center" });
+      list.openPeek(row);
+      row.focus();
+    });
   }
   function typing() {
     return [...document.querySelectorAll("main textarea, main input:not([type=radio]):not([type=checkbox])")].some((x) => x.value);
@@ -840,6 +903,7 @@
     restoreScroll();
     renderNotices();
     setupInbox();
+    setupAttention();
     tick();
     setInterval(tick, 30000);
     if ($("#tabs")) setInterval(tabCounts, 30000);
