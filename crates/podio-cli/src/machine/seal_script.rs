@@ -276,6 +276,10 @@ pub(crate) fn script(plan: &Plan) -> Result<String> {
         "# 1. The page's own system user, with a home only it can read.",
     );
     ln(&mut s, &format!("id -u {user} >/dev/null 2>&1 || useradd --system --user-group --home-dir {home} --create-home --shell /usr/sbin/nologin {user}"));
+    ln(
+        &mut s,
+        &format!("[ \"$(getent passwd {user} | cut -d: -f6)\" = {home} ] || {{ echo \"{user} exists with another home; its home must be {home}\" >&2; exit 1; }}"),
+    );
     ln(&mut s, &format!("install -d -o {user} -g {user} -m 700 {home} {home}/.config {home}/.config/podio {home}/.config/gh {home}/repos"));
     ln(&mut s, "");
     ln(
@@ -423,9 +427,12 @@ pub(crate) fn script(plan: &Plan) -> Result<String> {
     ln(&mut s, "GitHub login. Next, as the person:");
     ln(
         &mut s,
-        &format!("  sudo -u {user} -H gh auth login -h github.com -s repo,workflow"),
+        &format!("  sudo -u {user} env HOME={home} gh auth login -h github.com -s repo,workflow"),
     );
-    ln(&mut s, &format!("  sudo -u {user} -H gh auth setup-git"));
+    ln(
+        &mut s,
+        &format!("  sudo -u {user} env HOME={home} gh auth setup-git"),
+    );
     let units: Vec<String> = plan
         .pages
         .iter()
@@ -638,8 +645,9 @@ mod tests {
             "m::rwx /home/agent/.local/share/orchestration/other",
             "\"repos\": [\n    \"acme/web\"\n  ]",
             "WorkingDirectory=/var/lib/podio-page",
+            "[ \"$(getent passwd podio-page | cut -d: -f6)\" = /var/lib/podio-page ]",
             "ProtectHome=read-only",
-            "sudo -u podio-page -H gh auth login",
+            "sudo -u podio-page env HOME=/var/lib/podio-page gh auth login",
             "sudo systemctl start podio-page-acme.service",
             "install -o podio-page -g podio-page -m 600 /home/agent/.config/podio/passkeys.json",
             "setfacl -m u:podio-page:x /home/agent /home/agent/.local /home/agent/.local/share /home/agent/.local/share/orchestration",
