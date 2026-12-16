@@ -315,6 +315,9 @@ pub(super) fn run(sys: &dyn Sys, _ctx: &Ctx) -> Result<(), Exit> {
             ),
         );
     }
+    super::seal::checks(sys, &dirs, &file, &mut |name, ok, fix| {
+        r.check(name, ok, fix);
+    });
     let failed: Vec<Value> = r
         .checks
         .iter()

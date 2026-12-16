@@ -14,6 +14,7 @@ pub(crate) mod exec;
 pub(crate) mod hosts;
 mod install;
 pub(crate) mod launch;
+mod seal;
 pub(crate) mod security;
 pub(crate) mod status;
 
