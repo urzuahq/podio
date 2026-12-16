@@ -254,7 +254,8 @@ pub(super) fn watch(app: &App, did: &mut Vec<Value>) {
         let key = format!("{ALLOW_PREFIX}approve.{class}");
         let stamp = stamp(&key);
         let out = merge::approve_todo_now(app, &id, &by, Some(head), &Auth::policy(&stamp));
-        if ratelimit::in_value(&out.1, clock::now_secs()).is_some() {
+        // A rate limit or a server-side failure is tried again on a later pass; a refusal isn't.
+        if out.0 >= 500 || ratelimit::in_value(&out.1, clock::now_secs()).is_some() {
             continue;
         }
         if let Ok(mut t) = TRIED.lock() {
