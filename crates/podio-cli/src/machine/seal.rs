@@ -16,7 +16,15 @@ pub(crate) const INSTALL_FILE: &str = "/etc/podio-page/page.json";
 /// System tools run by absolute path, so this user's PATH can't answer for them. gh is still
 /// found on PATH: a self-run check can't fully trust its own user's tools (spec/page.md).
 const ID: &str = "/usr/bin/id";
-const SUDO: &str = "/usr/bin/sudo";
+/// Where sudo may be; with none of them present, there is no sudo to run.
+const SUDOS: [&str; 4] = [
+    "/usr/bin/sudo",
+    "/bin/sudo",
+    "/usr/local/bin/sudo",
+    "/run/wrappers/bin/sudo",
+];
+/// What `gh_login` names an App installation token, which `gh api user` refuses.
+const APP: &str = "(a GitHub App installation)";
 
 /// Groups whose members can become root without a password.
 const ROOT_GROUPS: [&str; 6] = ["docker", "lxd", "incus", "libvirt", "disk", "root"];
@@ -51,8 +59,8 @@ pub(crate) trait Probe {
     fn real(&self, p: &Path) -> PathBuf;
     /// The owner's uid, or None when the path doesn't exist or can't be read.
     fn owner(&self, p: &Path) -> Option<u32>;
-    /// The uid that owns the socket listening on `port`, if one does.
-    fn listener(&self, port: u16) -> Option<u32>;
+    /// The uids owning every socket listening on `port`.
+    fn listeners(&self, port: u16) -> Vec<u32>;
     /// This user's GitHub identity as gh (and git through it) would use it.
     fn gh_login(&self) -> Result<String, String>;
     /// Whether this user can run anything through sudo without a password.
@@ -93,10 +101,13 @@ pub(crate) fn findings(
         }
         Ok(i) => {
             // The record says where everything is, so it must itself be out of this user's hands.
-            if probe.owner(record) != Some(0) {
+            let record_real = probe.real(record);
+            if probe.owner(&record_real) != Some(0) {
                 page.push(format!("{} is not root-owned", record.display()));
             }
-            if let Some(w) = writable_on_the_way(record, probe) {
+            if let Some(w) = writable_on_the_way(record, probe)
+                .or_else(|| writable_on_the_way(&record_real, probe))
+            {
                 page.push(format!(
                     "{} can be changed through {}",
                     record.display(),
@@ -111,13 +122,15 @@ pub(crate) fn findings(
                 page.push("the install records no page ports".into());
             }
             for port in &i.ports {
-                match probe.listener(*port) {
-                    Some(u) if u == i.uid => {}
-                    Some(u) => page.push(format!(
-                        "port {port} is served by uid {u}, not the page's user {} (uid {})",
+                let uids = probe.listeners(*port);
+                if uids.is_empty() {
+                    page.push(format!("nothing listens on page port {port}"));
+                }
+                for u in uids.into_iter().filter(|u| *u != i.uid) {
+                    page.push(format!(
+                        "port {port} is also served by uid {u}, not only the page's user {} (uid {})",
                         i.user, i.uid
-                    )),
-                    None => page.push(format!("nothing listens on page port {port}")),
+                    ));
                 }
             }
             let mut paths = vec![i.home.clone(), i.config_dir.clone()];
@@ -174,7 +187,11 @@ pub(crate) fn findings(
             "no merging GitHub login is recorded, so this user's identity can't be compared".into(),
         );
     }
+    let page_merges_as_user = install.is_ok_and(|i| !i.merging_logins.is_empty());
     match probe.gh_login() {
+        Ok(l) if l == APP && !page_merges_as_user => cred.push(
+            "this user's gh is a GitHub App installation, and the install records no user login the page merges as, so it may be the page's own".into(),
+        ),
         Ok(l) if merging.iter().any(|m| m.eq_ignore_ascii_case(&l)) => cred.push(format!(
             "this user's gh is signed in as {l}, a login the page merges and approves as"
         )),
@@ -257,11 +274,12 @@ impl Probe for Live<'_> {
             .map(|m| std::os::unix::fs::MetadataExt::uid(&m))
     }
 
-    fn listener(&self, port: u16) -> Option<u32> {
+    fn listeners(&self, port: u16) -> Vec<u32> {
         ["/proc/net/tcp", "/proc/net/tcp6"]
             .iter()
             .filter_map(|f| std::fs::read_to_string(f).ok())
-            .find_map(|t| listener_in(&t, port))
+            .flat_map(|t| listeners_in(&t, port))
+            .collect()
     }
 
     fn gh_login(&self) -> Result<String, String> {
@@ -274,7 +292,7 @@ impl Probe for Live<'_> {
             Ok(login)
         } else if r.stderr.contains("Resource not accessible by integration") {
             // A GitHub App installation token: an app, never a person's login.
-            Ok("(a GitHub App installation)".to_string())
+            Ok(APP.to_string())
         } else {
             Err(format!("gh api user failed: {}", r.stderr.trim()))
         }
@@ -287,8 +305,15 @@ impl Probe for Live<'_> {
                 .ok()
                 .filter(super::exec::Ran::ok)
         };
-        ok(&[SUDO, "-n", "true"]).is_some()
-            || ok(&[SUDO, "-n", "-l"]).is_some_and(|r| r.stdout.contains("NOPASSWD"))
+        let found: Vec<&str> = SUDOS
+            .iter()
+            .copied()
+            .filter(|p| Path::new(p).exists())
+            .collect();
+        found.iter().any(|sudo| {
+            ok(&[sudo, "-n", "true"]).is_some()
+                || ok(&[sudo, "-n", "-l"]).is_some_and(|r| r.stdout.contains("NOPASSWD"))
+        })
     }
 }
 
@@ -302,14 +327,17 @@ fn access(p: &Path, mode: libc::c_int) -> bool {
     unsafe { libc::access(c.as_ptr(), mode) == 0 }
 }
 
-/// The uid owning the socket in state LISTEN on `port`, from a /proc/net/tcp table.
-fn listener_in(table: &str, port: u16) -> Option<u32> {
-    table.lines().skip(1).find_map(|ln| {
-        let f: Vec<&str> = ln.split_whitespace().collect();
-        let local = f.get(1)?;
-        let p = u16::from_str_radix(local.rsplit(':').next()?, 16).ok()?;
-        (p == port && f.get(3) == Some(&"0A")).then(|| f.get(7)?.parse().ok())?
-    })
+/// The uids owning sockets in state LISTEN on `port`, from a /proc/net/tcp table.
+fn listeners_in(table: &str, port: u16) -> Vec<u32> {
+    table
+        .lines()
+        .skip(1)
+        .filter_map(|ln| {
+            let f: Vec<&str> = ln.split_whitespace().collect();
+            let p = u16::from_str_radix(f.get(1)?.rsplit(':').next()?, 16).ok()?;
+            (p == port && f.get(3) == Some(&"0A")).then(|| f.get(7)?.parse().ok())?
+        })
+        .collect()
 }
 
 /// Adds the seal checks to doctor's report. `dirs` and `file` find the scope stores, for their
@@ -364,7 +392,7 @@ mod tests {
         readable: Vec<PathBuf>,
         links: BTreeMap<PathBuf, PathBuf>,
         owners: BTreeMap<PathBuf, u32>,
-        listeners: BTreeMap<u16, u32>,
+        listeners: BTreeMap<u16, Vec<u32>>,
         gh: Result<String, String>,
         sudo: bool,
     }
@@ -391,8 +419,8 @@ mod tests {
         fn owner(&self, p: &Path) -> Option<u32> {
             self.owners.get(p).copied()
         }
-        fn listener(&self, port: u16) -> Option<u32> {
-            self.listeners.get(&port).copied()
+        fn listeners(&self, port: u16) -> Vec<u32> {
+            self.listeners.get(&port).cloned().unwrap_or_default()
         }
         fn gh_login(&self) -> Result<String, String> {
             self.gh.clone()
@@ -430,7 +458,7 @@ mod tests {
             readable: vec![],
             links: BTreeMap::new(),
             owners,
-            listeners: [(8782, 998)].into(),
+            listeners: [(8782, vec![998])].into(),
             gh: Ok("urzuahq-bot".into()),
             sudo: false,
         };
@@ -508,7 +536,7 @@ mod tests {
                 1000,
             )]
             .into(),
-            listeners: [(8782, 1000)].into(),
+            listeners: [(8782, vec![1000])].into(),
             gh: Ok("person".into()),
             sudo: true,
         };
@@ -562,12 +590,37 @@ mod tests {
             "/home/agent/bin/urzua) can be replaced",
         );
         check(&|f| f.groups = None, "groups can't be read");
+        check(
+            &|f| {
+                f.listeners.clear();
+            },
+            "nothing listens on page port 8782",
+        );
+        check(
+            &|f| f.listeners.get_mut(&8782).unwrap().push(1000),
+            "port 8782 is also served by uid 1000",
+        );
+        let (i, mut fake) = sealed();
+        fake.gh = Ok(APP.into());
+        let f = failing(&findings(Path::new(INSTALL_FILE), Ok(&i), &[], &fake));
+        assert!(f.is_empty(), "{f:?}");
+
+        // An app token passes only while the page merges as a person's login,
+        // so it can't be the page's own credential.
+        let (mut i, mut fake) = sealed();
+        fake.gh = Ok(APP.into());
+        i.merging_logins.clear();
+        let f = failing(&findings(Path::new(INSTALL_FILE), Ok(&i), &[], &fake));
+        assert!(
+            f.iter().any(|p| p.contains("GitHub App installation")),
+            "{f:?}"
+        );
     }
 
     #[test]
     fn a_listening_socket_is_read_from_proc_net_tcp() {
-        let table = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 0100007F:224E 00000000:0000 0A 00000000:00000000 00:00000000 00000000   998        0 1 1\n   1: 0100007F:224F 00000000:0000 01 00000000:00000000 00:00000000 00000000  1000        0 2 1\n";
-        assert_eq!(listener_in(table, 8782), Some(998));
-        assert_eq!(listener_in(table, 8783), None);
+        let table = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 0100007F:224E 00000000:0000 0A 00000000:00000000 00:00000000 00000000   998        0 1 1\n   1: 0100007F:224F 00000000:0000 01 00000000:00000000 00:00000000 00000000  1000        0 2 1\n   2: 00000000:224E 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 3 1\n";
+        assert_eq!(listeners_in(table, 8782), vec![998, 1000]);
+        assert!(listeners_in(table, 8783).is_empty());
     }
 }
