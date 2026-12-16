@@ -140,7 +140,17 @@ fn read_prs(urls: &[String]) -> Vec<Result<Value, String>> {
     }
     query.push_str(" }");
     let (ok, stdout, stderr) = gh(&["api", "graphql", "-f", &format!("query={query}")]);
-    let body = serde_json::from_str::<Value>(&stdout).unwrap_or(Value::Null);
+    prs_from_response(urls, ok, &stdout, &stderr)
+}
+
+/// Each of `urls`' facts from the response to [`read_prs`]'s query, or why it has none.
+fn prs_from_response(
+    urls: &[String],
+    ok: bool,
+    stdout: &str,
+    stderr: &str,
+) -> Vec<Result<Value, String>> {
+    let body = serde_json::from_str::<Value>(stdout).unwrap_or(Value::Null);
     let why = |i: usize| {
         body["errors"]
             .as_array()
@@ -149,7 +159,7 @@ fn read_prs(urls: &[String]) -> Vec<Result<Value, String>> {
             .find(|e| e["path"][0] == format!("p{i}").as_str())
             .and_then(|e| text(e, "message"))
             .map(str::to_string)
-            .or_else(|| (!ok).then(|| machine::tail(&stderr, 120)))
+            .or_else(|| (!ok).then(|| machine::tail(stderr, 120)))
             .unwrap_or_else(|| "GitHub has no such PR".into())
     };
     urls.iter()
@@ -496,4 +506,100 @@ pub(super) fn run_pull(a: &PullArgs, ctx: &Ctx) -> Res<ExitCode> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn urls() -> Vec<String> {
+        [
+            "https://github.com/o/r/pull/1",
+            "https://github.com/o/r/pull/2",
+            "https://example.com/o/r/pull/3",
+            "https://github.com/o/r/pull/4",
+        ]
+        .map(String::from)
+        .to_vec()
+    }
+
+    fn check_run(name: &str, conclusion: &str, started: &str) -> Value {
+        json!({"__typename": "CheckRun", "name": name, "status": "COMPLETED",
+               "conclusion": conclusion, "startedAt": started,
+               "completedAt": started,
+               "checkSuite": {"workflowRun": {"workflow": {"name": "CI"}}}})
+    }
+
+    fn node(number: u64, contexts: Vec<Value>) -> Value {
+        json!({"number": number, "title": "t", "state": "OPEN", "isDraft": false,
+               "mergedAt": null, "reviewDecision": null, "mergeable": "MERGEABLE",
+               "commits": {"nodes": [{"commit": {"statusCheckRollup": {"contexts": {"nodes": contexts}}}}]}})
+    }
+
+    #[test]
+    fn a_batch_maps_each_alias_to_its_facts_or_its_error() {
+        let body = json!({
+            "data": {
+                "p0": {"pullRequest": node(1, vec![
+                    check_run("test", "FAILURE", "2026-01-01T00:00:00Z"),
+                    check_run("test", "SUCCESS", "2026-01-02T00:00:00Z"),
+                    json!({"__typename": "StatusContext", "context": "deploy", "state": "PENDING",
+                           "createdAt": "2026-01-02T00:00:00Z"}),
+                ])},
+                "p1": {"pullRequest": null},
+                "p3": {"pullRequest": node(4, vec![check_run("test", "SUCCESS", "2026-01-01T00:00:00Z")])},
+            },
+            "errors": [{"type": "NOT_FOUND", "path": ["p1", "pullRequest"],
+                        "message": "Could not resolve to a PullRequest with the number of 2."}],
+        });
+        let got = prs_from_response(&urls(), true, &body.to_string(), "");
+        assert_eq!(got[0].as_ref().unwrap()["state"], "running");
+        assert_eq!(
+            got[1].as_ref().unwrap_err(),
+            "Could not resolve to a PullRequest with the number of 2."
+        );
+        assert_eq!(got[2].as_ref().unwrap_err(), "not a GitHub PR url");
+        assert_eq!(got[3].as_ref().unwrap()["state"], "green");
+        assert_eq!(got[3].as_ref().unwrap()["number"], 4);
+    }
+
+    #[test]
+    fn a_failed_query_gives_every_pr_the_reason() {
+        let got = prs_from_response(&urls(), false, "", "HTTP 502: Bad Gateway");
+        for (i, r) in got.iter().enumerate() {
+            let want = if i == 2 {
+                "not a GitHub PR url"
+            } else {
+                "HTTP 502: Bad Gateway"
+            };
+            assert_eq!(r.as_ref().unwrap_err(), want);
+        }
+    }
+
+    #[test]
+    fn the_graphql_shape_gives_the_facts_gh_pr_view_gave() {
+        let gql = node(
+            1,
+            vec![
+                check_run("test", "FAILURE", "2026-01-01T00:00:00Z"),
+                check_run("test", "SUCCESS", "2026-01-02T00:00:00Z"),
+                json!({"__typename": "StatusContext", "context": "deploy", "state": "SUCCESS",
+                       "createdAt": "2026-01-02T00:00:00Z"}),
+            ],
+        );
+        let gh_view = json!({"number": 1, "title": "t", "state": "OPEN", "isDraft": false,
+            "mergedAt": null, "reviewDecision": "", "mergeable": "MERGEABLE",
+            "statusCheckRollup": [
+                {"__typename": "CheckRun", "name": "test", "status": "COMPLETED", "conclusion": "FAILURE",
+                 "startedAt": "2026-01-01T00:00:00Z", "completedAt": "2026-01-01T00:00:00Z", "workflowName": "CI"},
+                {"__typename": "CheckRun", "name": "test", "status": "COMPLETED", "conclusion": "SUCCESS",
+                 "startedAt": "2026-01-02T00:00:00Z", "completedAt": "2026-01-02T00:00:00Z", "workflowName": "CI"},
+                {"__typename": "StatusContext", "context": "deploy", "state": "SUCCESS",
+                 "startedAt": "2026-01-02T00:00:00Z"}]});
+        assert_eq!(
+            derived::pr_facts(&pr_view_shape(&gql)),
+            derived::pr_facts(&gh_view)
+        );
+        assert_eq!(derived::pr_facts(&gh_view)["state"], "green");
+    }
 }

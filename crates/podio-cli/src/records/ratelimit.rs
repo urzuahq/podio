@@ -163,9 +163,26 @@ pub(crate) fn backoff(attempt: u32) -> i64 {
 pub(crate) fn is_write(args: &[&str]) -> bool {
     match args {
         ["api", "graphql", rest @ ..] => rest.iter().any(|a| a.contains("mutation")),
-        ["api", rest @ ..] => rest
-            .windows(2)
-            .any(|w| matches!(w[0], "-X" | "--method") && !w[1].eq_ignore_ascii_case("GET")),
+        ["api", rest @ ..] => {
+            let method = rest.iter().enumerate().find_map(|(i, a)| {
+                a.strip_prefix("--method=")
+                    .or_else(|| a.strip_prefix("-X").filter(|m| !m.is_empty()))
+                    .or_else(|| {
+                        matches!(*a, "-X" | "--method")
+                            .then(|| rest.get(i + 1).copied())
+                            .flatten()
+                    })
+            });
+            match method {
+                Some(m) => !m.eq_ignore_ascii_case("GET"),
+                // gh api sends a POST when it is given fields or a body and no method.
+                None => rest.iter().any(|a| {
+                    ["-f", "-F", "--field", "--raw-field", "--input"]
+                        .iter()
+                        .any(|f| a == f || a.starts_with(&format!("{f}=")))
+                }),
+            }
+        }
         ["pr", verb, ..] => matches!(
             *verb,
             "merge" | "review" | "comment" | "edit" | "close" | "reopen" | "create" | "ready"
@@ -346,6 +363,39 @@ mod tests {
         assert!(!is_write(&["api", "graphql", "-f", "query=query { a }"]));
         assert!(is_write(&["api", "graphql", "-f", "query=mutation { a }"]));
         assert!(!is_write(&["api", "rate_limit"]));
+        assert!(is_write(&[
+            "api",
+            "repos/o/r/issues/1/comments",
+            "-f",
+            "body=x"
+        ]));
+        assert!(is_write(&[
+            "api",
+            "repos/o/r/pulls/1/merge",
+            "--input",
+            "-"
+        ]));
+        assert!(is_write(&["api", "-XPUT", "repos/o/r/pulls/1/merge"]));
+        assert!(is_write(&[
+            "api",
+            "--method=DELETE",
+            "repos/o/r/git/refs/x"
+        ]));
+        assert!(!is_write(&[
+            "api",
+            "-X",
+            "GET",
+            "search/issues",
+            "-f",
+            "q=x"
+        ]));
+        assert!(!is_write(&[
+            "api",
+            "--method=get",
+            "search/issues",
+            "-F",
+            "q=x"
+        ]));
     }
 
     #[test]
