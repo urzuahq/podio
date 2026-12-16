@@ -936,6 +936,37 @@ pub(crate) static KEYS: &[Key] = &[
         Where::Scope,
         "how long a PR the release skill covers sits idle before it nudges the author",
     ),
+    key(
+        "notify.skill",
+        Kind::Text,
+        "null",
+        Where::Scope,
+        "the skill folder that sends a notification; unset, podio says nothing about how",
+    ),
+    Key {
+        aliases: &["notify"],
+        ..key(
+            "notify.level",
+            Kind::Enum(WAKE),
+            "\"urgent\"",
+            Where::Scope,
+            "which new items for the person get a notification: never, urgent ones only, or all",
+        )
+    },
+    key(
+        "publish.skill",
+        Kind::Text,
+        "null",
+        Where::Scope,
+        "the skill folder that publishes anything not covered by a per-type skill",
+    ),
+    key(
+        "publish.types.<type>.skill",
+        Kind::Text,
+        "null",
+        Where::Scope,
+        "the skill folder that publishes this type; page and file are built in, setting a new type adds it",
+    ),
 ];
 
 /// Why `config set` refuses a key it never writes, or None.

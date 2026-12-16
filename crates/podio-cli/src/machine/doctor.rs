@@ -292,6 +292,18 @@ pub(super) fn run(sys: &dyn Sys, _ctx: &Ctx) -> Result<(), Exit> {
             continue;
         };
         skill_pins(&mut r, d, scope, &st.meta);
+        for (key, what) in [
+            ("notify.skill", "notifications won't say how to send"),
+            ("publish.skill", "`podio publish` has no default skill"),
+        ] {
+            let unset =
+                crate::settings::resolve(key, None, &st.meta).is_ok_and(|v| v.value.is_null());
+            if unset {
+                r.notes.push(json!(format!(
+                    "{key} isn't set in {scope}: {what}; podio config {key}=<skill>"
+                )));
+            }
+        }
         let orphans = crate::records::derive::unrecorded_merge_cards(&st);
         let urls: Vec<String> = orphans.into_iter().map(|(_, u)| u).collect();
         r.check(

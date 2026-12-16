@@ -36,7 +36,7 @@ fn with_domain(t: &Value) -> bool {
         && m.get("queue_ejected").and_then(|q| q.get("head")) == m.get("head")
 }
 
-pub(super) fn for_user(t: &Value) -> bool {
+pub(crate) fn for_user(t: &Value) -> bool {
     todo_open(t) && !with_domain(t)
 }
 
@@ -87,7 +87,7 @@ fn uncovered_lines(st: &State) -> Vec<String> {
         .collect()
 }
 
-fn open_decisions(st: &State) -> Vec<&Value> {
+pub(crate) fn open_decisions(st: &State) -> Vec<&Value> {
     let mut ds: Vec<&Value> = st
         .list(Collection::Decisions)
         .iter()

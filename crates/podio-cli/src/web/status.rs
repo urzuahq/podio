@@ -232,6 +232,7 @@ pub(super) fn policy(status: &Value) -> String {
         ("Deploy", text(p, "deploy")),
         ("Guarded", guard),
         ("Page clicks wake", wake.to_string()),
+        ("Notify", text(p, "notify")),
     ];
     let line: Vec<String> = parts
         .iter()

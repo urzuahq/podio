@@ -109,6 +109,10 @@ Every number the engine uses is a key with a default. A key is read from **repo 
 | `build.github_parallel` | `integer` | `8` | `scope` | how many PRs a build reads from GitHub at once |
 | `skills.<name>.pin` | `pin` | `unset` | `scope` | the version and files hash of the kit skill this scope runs; moved only by podio skill update |
 | `skills.release.nudge_after` | `text` | `24h` | `scope` | how long a PR the release skill covers sits idle before it nudges the author |
+| `notify.skill` | `text` | `unset` | `scope` | the skill folder that sends a notification; unset, podio says nothing about how |
+| `notify.level` | `enum` | `urgent` | `scope` | which new items for the person get a notification: never, urgent ones only, or all |
+| `publish.skill` | `text` | `unset` | `scope` | the skill folder that publishes anything not covered by a per-type skill |
+| `publish.types.<type>.skill` | `text` | `unset` | `scope` | the skill folder that publishes this type; page and file are built in, setting a new type adds it |
 
 ## Types
 
@@ -141,6 +145,18 @@ The scope settings the running engine kept at the top of the store's meta (`titl
 `strategies.<name>.project`, `evaluator`, `review_reward`, `spend.runner_cap` and `spend.budget` were set once per strategy. A Task Market strategy reads them per network, from `strategies.<name>.networks.<network>.*` ([task.md](task.md#one-strategy-many-networks)); the flat keys are read as the block of the strategy's `network`, and a block for that network wins over them. `podio config` and `podio config --defaults` list the flat keys a taskmarket strategy still sets under `deprecated` (`{key, use}`), and `podio config get` marks one with `deprecated`. A command provider's `spend.*` stay flat.
 
 `audit.level` was `audit.strategy` (RFC-6). The old name is read as an alias wherever the new one is absent, and the repo config schema accepts both; setting both to different values is an error.
+
+## Notify and publish
+
+podio decides when to notify and what to publish. It never sends or hosts anything: no process is started and no network is used. How is a skill's job, named in config, and the command's output tells the calling orchestrator which skill to run.
+
+- `notify.skill` names the skill that sends a notification; unset, entries carry `"skill": null`. `notify.level` is `never`, `urgent` (default) or `default` (every new item). A scope store written by an older engine may hold the level as a top-level `notify` value; it is read as `notify.level` when that is unset.
+- **When.** `podio pull` ends with a `notify: [...]` line, a JSON array with one entry per new item on the person's "For you" list: open decisions and the person's open todos (the same list the page and `podio waiting` show; an ejected merge card is the domain's). Entry: `{skill, urgency, title, message, link, key}`: `urgency` is `urgent` for a `--urgent` decision or todo, else `normal`; `title` is `Needs you` for a decision and `For you` for a todo, prefixed `Urgent: ` when urgent; `message` is the item's title; `link` is the scope page URL when a build has recorded it; `key` is `d:<id>` or `t:<id>`. More than three entries at once become one `{... "message": "N new items need you", "key": null}`.
+- **Once.** The keys seen are kept in the store's meta as `pushed`. The first pull with no `pushed` list seeds it from the current list and notifies nothing. Every new item is then marked pushed whether or not the level lets it through, so lowering the level later never announces old items. A pull with a notify entry is not "nothing new".
+- `podio notify --title T [--link URL] [--urgent] "<message>"` is central's alone (a domain asks central). It prints `{"notify": {...}}` in the same shape with `key: null`, or `{"sent": false, "reason": ...}` when `notify.level` filters it. The page's policy line shows the level as `Notify`.
+- `publish.skill` is the default skill for any type; `publish.types.<type>.skill` overrides it per type. `page` (an HTML file, or a folder with `index.html`) and `file` are built in; setting `publish.types.<new>.skill` adds a type.
+- `podio publish <path> [--type T]` prints `{"publish": {"skill", "type", "path"}}` with the absolute path; the type defaults to `page` or `file` from the path. A missing path, an unknown type or no skill set prints `{"published": false, "reason": ...}` and exits 3.
+- `podio doctor` lists an unset `notify.skill` or `publish.skill` under `notes`.
 
 ## Commands
 
