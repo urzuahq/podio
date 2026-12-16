@@ -382,7 +382,14 @@ impl App {
                     },
                     Some(50),
                 )
-                .unwrap_or_default();
+                .unwrap_or_else(|e| {
+                    if let Some(ps) = status.get_mut("problems").and_then(Value::as_array_mut) {
+                        ps.push(Value::String(format!(
+                            "can't read the notification feed: {e}"
+                        )));
+                    }
+                    Vec::new()
+                });
             status["notified"] = Value::Array(
                 notified
                     .into_iter()
