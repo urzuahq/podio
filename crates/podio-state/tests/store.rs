@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use podio_state::{schema, Actor, Collection, Error, Store};
+use podio_state::{schema, Actor, Collection, Error, EventFilter, Store};
 use serde_json::{json, Value};
 
 fn examples(dir: &str) -> PathBuf {
@@ -1086,4 +1086,33 @@ fn meta_reads_without_the_records_and_hides_what_readers_skip() {
     let meta = s.meta().unwrap();
     assert_eq!(meta["writes"], json!({"refuse_before": true}));
     assert!(!meta.contains_key("migrated_from"));
+}
+
+#[test]
+fn events_tail_reads_old_lessons_as_domain_lessons_and_matches_kinds_without_case() {
+    let t = Tmp::new();
+    let s = t.open();
+    s.append_event(&central(), "merge.done", None, &json!({}))
+        .unwrap();
+    raw(&t.db())
+        .execute(
+            "INSERT INTO events (ts, actor, kind, key, payload) VALUES ('2026-01-01T00:00:00+00:00', 'central', 'steward.lesson', NULL, '{}')",
+            [],
+        )
+        .unwrap();
+    let kinds = |p: &str| -> Vec<String> {
+        let f = EventFilter {
+            kind_like: Some(p),
+            ..EventFilter::default()
+        };
+        s.events_tail(&f, None)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.kind)
+            .collect()
+    };
+    assert_eq!(kinds("domain.%"), ["domain.lesson"]);
+    assert_eq!(kinds("MERGE%"), ["merge.done"]);
+    assert_eq!(kinds("m_rge.%"), ["merge.done"]);
+    assert!(kinds("steward.%").is_empty());
 }
