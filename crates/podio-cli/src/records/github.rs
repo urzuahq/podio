@@ -451,7 +451,7 @@ static ARG_PR_URL: LazyLock<Regex> = LazyLock::new(|| {
 static ARG_API_REPO: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^/?repos/([^/\s?]+/[^/\s?]+)").expect("pattern compiles"));
 
-/// The `owner/repo` a gh call reads, when its argv names one.
+/// The `owner/repo` a gh call reads, when its argv names one: a PR URL, a `repos/…` path, `-R`, `repo view`, or GraphQL `owner=`/`name=` fields.
 fn repo_in(args: &[&str]) -> Option<String> {
     let mut prev = "";
     for (i, a) in args.iter().enumerate() {
@@ -463,7 +463,13 @@ fn repo_in(args: &[&str]) -> Option<String> {
         }
         prev = a;
     }
-    None
+    let field = |k: &str| {
+        args.windows(2)
+            .filter(|w| matches!(w[0], "-f" | "-F" | "--field" | "--raw-field"))
+            .find_map(|w| w[1].strip_prefix(k))
+            .filter(|v| !v.is_empty() && !v.contains('/'))
+    };
+    Some(format!("{}/{}", field("owner=")?, field("name=")?))
 }
 
 /// Whether a refusal is about the whole repo rather than one thing in it: GraphQL couldn't
@@ -997,7 +1003,7 @@ mod tests {
 
     #[test]
     fn the_repo_a_read_names_is_found() {
-        let cases: [(&[&str], Option<&str>); 6] = [
+        let cases: [(&[&str], Option<&str>); 7] = [
             (
                 &["pr", "view", "https://github.com/o/r/pull/7", "--json", "x"],
                 Some("o/r"),
@@ -1007,6 +1013,12 @@ mod tests {
             (&["pr", "list", "--repo", "o/r"], Some("o/r")),
             (&["repo", "view", "o/r", "--json", "x"], Some("o/r")),
             (&["api", "graphql", "-f", "query=x"], None),
+            (
+                &[
+                    "api", "graphql", "-f", "query=x", "-f", "owner=o", "-F", "name=r",
+                ],
+                Some("o/r"),
+            ),
         ];
         for (args, want) in cases {
             assert_eq!(repo_in(args).as_deref(), want, "{args:?}");
