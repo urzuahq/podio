@@ -20,9 +20,9 @@ One design system across the page and the kit's other surfaces, instead of style
 
 ## Done means
 
-- The page pins one ui-kit tag in one place, and a build reports which tag it serves.
-- The page's colours, type, spacing and motion come from the kit's tokens, in dark and light, and the page's own stylesheet keeps no values the kit defines.
-- Every status on the page shows a text label as well as its colour.
+- The kit is vendored at one pinned tag with a manifest of each file's sha256, and a test checks the vendored files against the manifest; a test in `crates/podio-cli/tests/serve.rs` asserts the served page names that tag.
+- A test scans `crates/podio-cli/src/web/page.css` and finds no colour, size, radius or duration literal that the kit's tokens define, in dark and light.
+- A test in `crates/podio-cli/tests/serve.rs` asserts that every status the page renders carries a text label as well as its colour.
 - The page parity tests in `crates/podio-cli/tests/serve.rs` pass unchanged in content.
 
 > **Revision log**

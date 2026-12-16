@@ -4,7 +4,7 @@ Status: Planned
 Phase: 16
 Track: page
 Depends-on: MILE-9, MILE-8
-Blocked-on:
+Blocked-on: an RFC for serving several scopes from one page, not yet written
 Target: 2027-03-19
 Priority: P3
 ---
@@ -12,11 +12,11 @@ Priority: P3
 
 ## What
 
-One served page with a tab for each scope, each tab showing that scope's inbox and decisions, and a badge across tabs with the counts that need the person.
+One served page with a tab for each scope, each tab showing that scope's inbox and decisions, and a badge across tabs with the counts that need the person. An RFC settles the design first: the scope list lives in podio's own serve configuration, not a repo's; whether each tab's actions stay signed and authorised per scope, as MILE-8 isolates them; and whether one process reads every scope's store or each scope keeps its own backend.
 
 ## Why
 
-The person runs more than one orchestrator and today opens one page for each. Open questions for this record: the scope list is set in podio's own serve configuration, not a repo's; whether each tab's actions stay signed and authorised per scope, as MILE-8 isolates them; and whether one process reads every scope's store or each scope keeps its own backend.
+The person runs more than one orchestrator and today opens one page for each; one page puts everything that needs them in one place.
 
 ## Done means
 
