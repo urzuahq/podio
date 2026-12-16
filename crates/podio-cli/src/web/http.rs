@@ -29,6 +29,8 @@ pub(super) fn router(app: Arc<App>) -> Router {
         .route("/index.html", get(index))
         .route("/page.css", get(css))
         .route("/page.js", get(js))
+        .route("/ui-kit.css", get(kit_css))
+        .route("/ui-kit.js", get(kit_js))
         .route("/cards.json", get(cards))
         .route("/status.json", get(status))
         .route("/events", get(events))
@@ -164,6 +166,28 @@ async fn js(State(app): State<Arc<App>>, h: HeaderMap) -> Response {
     (
         [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
         render::JS,
+    )
+        .into_response()
+}
+
+async fn kit_css(State(app): State<Arc<App>>, h: HeaderMap) -> Response {
+    if !readable(&app, &h) {
+        return refuse(403, "not this page's address");
+    }
+    (
+        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+        super::kit::CSS,
+    )
+        .into_response()
+}
+
+async fn kit_js(State(app): State<Arc<App>>, h: HeaderMap) -> Response {
+    if !readable(&app, &h) {
+        return refuse(403, "not this page's address");
+    }
+    (
+        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        super::kit::JS,
     )
         .into_response()
 }

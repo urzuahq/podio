@@ -12,7 +12,7 @@ Priority: P1
 
 ## What
 
-The status page pins urzuahq/ui-kit at tag v1.4.0 and takes its tokens (dark and light, the state table, type, motion) in place of the page's own ad-hoc styles, with the kit's StatusGlyph, StateLabel, Kbd, Toast and SegmentedControl in use. The page's content does not change; the restyle is the change.
+The status page pins urzuahq/ui-kit at tag v1.10.0 and takes its tokens (dark and light, the state table, type, motion) in place of the page's own ad-hoc styles, with the kit's StatusGlyph, StateLabel, Kbd, Toast and SegmentedControl in use. The page's content does not change; the restyle is the change.
 
 ## Why
 
@@ -31,3 +31,4 @@ One design system across the page and the kit's other surfaces, instead of style
 > |---|---|---|
 > | 2026-12-16 | Initial record as Planned, P1, target 2027-01-08, against ui-kit v1.4.0, per urzuahq decision 4105 (the UI plan in message 4075). | **structural** |
 > | 2026-12-16 | Started, per urzuahq decision 4105, whose recorded answer is "create as planned; start MILE-9 now against ui-kit v1.4.0". MILE-9 keeps `Depends-on: MILE-4`; the decision overrides waiting for MILE-4 to close. The baseline is the page tests on main, including #180's (merged as dcc821d). | **substantive** |
+> | 2026-12-16 | Re-pinned to ui-kit v1.10.0, at central's request in reply to message 4174: v1.10.0 closes the kit gaps the page had worked around (tag state, Toast link and onDismiss, form controls, disclosure). | **substantive** |
