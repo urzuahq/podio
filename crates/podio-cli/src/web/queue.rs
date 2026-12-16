@@ -23,7 +23,7 @@ fn list(v: &Value) -> Vec<String> {
         .collect()
 }
 
-fn reviewable(card: &Value) -> bool {
+pub(super) fn reviewable(card: &Value) -> bool {
     matches!(s(card, "kind"), "merge" | "gate")
 }
 
@@ -380,7 +380,7 @@ fn item(card: &Value, now: i64) -> String {
         )
     };
     format!(
-        "<div class=\"uk-review\" role=\"listitem\" data-review=\"{id}\" data-domain=\"{dom}\"><div class=\"uk-review__head\">{badge}{tag}{risk}{stat}{age}</div><p class=\"uk-review__verdict\">{verdict}</p><p class=\"uk-review__summary\">{title}</p>{evidence}{panel}</div>",
+        "<div class=\"uk-review\" role=\"listitem\" id=\"review-{id}\" data-review=\"{id}\" data-domain=\"{dom}\"><div class=\"uk-review__head\">{badge}{tag}{risk}{stat}{age}</div><p class=\"uk-review__verdict\">{verdict}</p><p class=\"uk-review__summary\">{title}</p>{evidence}{panel}</div>",
         id = esc(s(card, "id")),
         dom = esc(domain),
         badge = pr_badge(card),

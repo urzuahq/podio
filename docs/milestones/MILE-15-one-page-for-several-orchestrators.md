@@ -29,3 +29,4 @@ The person runs more than one orchestrator and today opens one page for each; on
 > | Date | Change | Class |
 > |---|---|---|
 > | 2026-12-16 | Initial record as Planned, P3, target 2027-03-19, per urzuahq decision 4105 (the UI plan in message 4075). | **structural** |
+> | 2026-12-16 | Built ahead of MILE-8 behind the existing passkey and step-up, per decision 4246: ADR-4 (Proposed) settles the open questions; `podio serve --tab` serves several scopes as tabs with a count badge, each acting only in its own scope, shown by tests in `crates/podio-cli/tests/serve.rs`. | **structural** |
