@@ -526,9 +526,6 @@ pub(super) fn run_pull(a: &PullArgs, ctx: &Ctx) -> Res<ExitCode> {
     {
         println!("answered: {}", dumps(x));
     }
-    if let Some(why) = &unlogged {
-        println!("notify log: sent but not logged for the page feed: {why}");
-    }
     let inbox = strings(&r["inbox"]);
     println!("inbox: {} unread", inbox.len());
     for line in &inbox {
@@ -567,6 +564,9 @@ pub(super) fn run_pull(a: &PullArgs, ctx: &Ctx) -> Res<ExitCode> {
     println!("notify: {}", dumps(&json!(notify)));
     for p in strings(built.get("problems").unwrap_or(&Value::Null)) {
         println!("problem: {p}");
+    }
+    if let Some(why) = &unlogged {
+        println!("problem: notify sent but not logged for the page feed: {why}");
     }
     let idle = if status["idle"] == json!(true) {
         let since: String = text(&status, "idle_since")
