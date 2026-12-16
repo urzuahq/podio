@@ -11,7 +11,7 @@ use serde_json::{json, Map, Value};
 
 use crate::records::clock;
 use crate::records::common::{py_str, text};
-use crate::records::github::{approval_checks, gh, glob, merge_page};
+use crate::records::github::{approval_checks, gh, gh_read, glob, merge_page};
 use crate::records::ready::{check_name, check_state, clears_on_approval, latest_checks};
 
 const MERGE_TIMEOUT: Duration = Duration::from_secs(120);
@@ -210,7 +210,7 @@ fn owes_clearing_approval(pr: &Value, head: &str, me: &str, clears: &[String]) -
 }
 
 pub(super) fn requirements(url: &str, head: &str) -> Req {
-    let (ok, so, se) = gh(&[
+    let (ok, so, se) = gh_read(&[
         "pr",
         "view",
         url,
@@ -227,7 +227,7 @@ pub(super) fn requirements(url: &str, head: &str) -> Req {
             ..Req::default()
         };
     };
-    let (ok, so, se) = gh(&[
+    let (ok, so, se) = gh_read(&[
         "pr",
         "checks",
         url,
@@ -318,7 +318,7 @@ fn branch_rules(repo: &str, base: &str) -> Option<Value> {
     if let Some(hit) = read_cache("branch-rules.json", RULES_TTL).get(&key) {
         return hit.get("rules").cloned();
     }
-    let (ok, so, se) = gh(&[
+    let (ok, so, se) = gh_read(&[
         "api",
         "--paginate",
         &format!("repos/{repo}/rules/branches/{base}?per_page=100"),
@@ -549,7 +549,7 @@ fn approved_by(pr: &Value, head: &str, me: &str) -> bool {
     if mine.is_empty() {
         return false;
     }
-    let (ok, so, _) = gh(&[
+    let (ok, so, _) = gh_read(&[
         "api",
         "--paginate",
         &format!("repos/{repo}/pulls/{number}/reviews?per_page=100"),
@@ -565,7 +565,7 @@ fn approved_by(pr: &Value, head: &str, me: &str) -> bool {
 
 /// The first merge method the repo allows, as `gh pr merge`'s flag.
 pub(super) fn merge_method(repo: &str) -> Result<&'static str, String> {
-    let (ok, so, se) = gh(&[
+    let (ok, so, se) = gh_read(&[
         "repo",
         "view",
         repo,
@@ -714,7 +714,7 @@ pub(super) fn default_branch(repo: &str) -> Option<String> {
     if let Some(hit) = read_cache("default-branch.json", RULES_TTL).get(repo) {
         return text(hit, "branch").map(str::to_string);
     }
-    let (ok, so, _) = gh(&["api", &format!("repos/{repo}"), "--jq", ".default_branch"]);
+    let (ok, so, _) = gh_read(&["api", &format!("repos/{repo}"), "--jq", ".default_branch"]);
     let branch = so.trim();
     if !ok || branch.is_empty() {
         return None;
@@ -749,14 +749,14 @@ pub(super) fn stacked_on(pr: &Value) -> Result<Option<String>, String> {
 
 /// The PR's url and base branch, read now.
 pub(super) fn base_now(url: &str) -> Option<Value> {
-    let (ok, so, _) = gh(&["pr", "view", url, "--json", "url,baseRefName"]);
+    let (ok, so, _) = gh_read(&["pr", "view", url, "--json", "url,baseRefName"]);
     json_of(ok, &so).filter(Value::is_object)
 }
 
 /// The PR in `repo` whose head is `branch`, from this repo rather than a fork: an open one first,
 /// then a merged one, then the newest closed one. `(url, state)`.
 pub(super) fn pr_from(repo: &str, branch: &str) -> Option<(String, String)> {
-    let (ok, so, _) = gh(&[
+    let (ok, so, _) = gh_read(&[
         "pr",
         "list",
         "--repo",
@@ -938,7 +938,7 @@ pub(super) struct MergeState {
 fn graphql(query: &str, url: &str) -> Option<Value> {
     let (repo, number) = repo_of(url)?;
     let (owner, name) = repo.split_once('/')?;
-    let (ok, so, _) = gh(&[
+    let (ok, so, _) = gh_read(&[
         "api",
         "graphql",
         "-f",
@@ -1271,7 +1271,7 @@ fn rerun(repo: &str, runs: &[String]) -> Vec<String> {
 
 /// Re-runs the red Actions runs of a PR's head once: `(run ids, errors)`.
 pub(super) fn rerun_red(url: &str) -> (Vec<String>, Vec<String>) {
-    let (ok, so, _) = gh(&["pr", "view", url, "--json", "statusCheckRollup"]);
+    let (ok, so, _) = gh_read(&["pr", "view", url, "--json", "statusCheckRollup"]);
     let rollup = json_of(ok, &so).and_then(|v| v.get("statusCheckRollup").cloned());
     let runs = run_ids(&red_checks(rollup.as_ref()));
     let repo = repo_of(url).map(|r| r.0).unwrap_or_default();
@@ -1351,7 +1351,7 @@ pub(super) fn diff(url: &str, head: &str) -> (u16, Value) {
     let Some((repo, _)) = repo_of(url) else {
         return (404, json!({"error": "not a PR"}));
     };
-    let (ok, so, se) = gh(&[
+    let (ok, so, se) = gh_read(&[
         "pr",
         "view",
         url,
@@ -1372,7 +1372,7 @@ pub(super) fn diff(url: &str, head: &str) -> (u16, Value) {
         );
     }
     // Compare diffs the pinned sha itself; `gh pr diff` shows whatever the head is now.
-    let (ok, so, se) = gh(&[
+    let (ok, so, se) = gh_read(&[
         "api",
         "-H",
         "Accept: application/vnd.github.diff",
