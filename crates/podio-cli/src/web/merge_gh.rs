@@ -111,6 +111,68 @@ pub(super) struct Req {
     pub until_approval: Vec<String>,
     pub ok: bool,
     pub pr: Value,
+    pub checks: Checks,
+}
+
+/// The required checks alone, at `head`, whatever approval would clear: red ones with the names a
+/// clearing pattern may match, running or unreported ones, and what couldn't be read.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Checks {
+    pub red: Vec<RedCheck>,
+    pub running: Vec<String>,
+    pub unread: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct RedCheck {
+    pub name: String,
+    pub keys: Vec<String>,
+}
+
+impl Checks {
+    /// The red required checks no pattern in `clears` matches.
+    pub(super) fn red_names(&self, clears: &[String]) -> Vec<String> {
+        self.red
+            .iter()
+            .filter(|r| !r.keys.iter().any(|k| clears.iter().any(|p| glob(p, k))))
+            .map(|r| r.name.clone())
+            .collect()
+    }
+
+    /// Why a merge at this head must not go ahead, if it mustn't: a required check unread, red
+    /// and not cleared by `clears`, or (unless GitHub itself waits for green) still running.
+    pub(super) fn refusal(&self, clears: &[String], github_waits: bool) -> Option<String> {
+        if !self.unread.is_empty() {
+            return Some(format!(
+                "can't read required checks: {}",
+                self.unread.join(", ")
+            ));
+        }
+        let red = self.red_names(clears);
+        if !red.is_empty() {
+            return Some(format!("checks red: {}", red.join(", ")));
+        }
+        (!github_waits && !self.running.is_empty())
+            .then(|| format!("checks running: {}", self.running.join(", ")))
+    }
+}
+
+/// The red-check patterns an approval clears for this PR: the repo's `page.merge_approval_checks`
+/// and the todo's own `extra`, none when central wrote the PR (it can't approve it) or its login
+/// can't be read, or when nothing is red, so GitHub isn't asked for the repo config.
+pub(super) fn approval_clears(url: &str, req: &Req, extra: &[String]) -> Vec<String> {
+    if req.checks.red.is_empty() {
+        return Vec::new();
+    }
+    let pr = &req.pr;
+    match gh_login() {
+        Some(me) if lower_login(&pr["author"]) != me => {
+            let mut c = repo_approval_checks(url);
+            c.extend(extra.iter().cloned());
+            c
+        }
+        _ => Vec::new(),
+    }
 }
 
 impl Req {
@@ -183,9 +245,14 @@ pub(super) fn requirements(url: &str, head: &str) -> Req {
         Vec::new()
     };
     let unreadable = classic.is_empty() && !ok && !se.to_lowercase().contains("no required checks");
-    let rules = match (text(&pr, "url").and_then(repo_of), text(&pr, "baseRefName")) {
-        (Some((repo, _)), Some(base)) => branch_rules(&repo, base),
-        _ => None,
+    let (rules, rules_unread) = match (text(&pr, "url").and_then(repo_of), text(&pr, "baseRefName"))
+    {
+        (Some((repo, _)), Some(base)) => {
+            let r = branch_rules(&repo, base);
+            let unread = r.is_none();
+            (r, unread)
+        }
+        _ => (None, true),
     };
     let me = gh_login();
     let own = me
@@ -204,7 +271,14 @@ pub(super) fn requirements(url: &str, head: &str) -> Req {
         _ => Vec::new(),
     };
     let who = Approval { own, needs, clears };
-    assess(pr, head, &classic, unreadable, rules.as_ref(), &who)
+    let mut req = assess(pr, head, &classic, unreadable, rules.as_ref(), &who);
+    if rules_unread {
+        req.waiting
+            .push("required checks (couldn't read the branch rules)".into());
+        req.checks.unread.push("branch rules".into());
+        req.ok = false;
+    }
+    req
 }
 
 /// What the branch's rulesets ask of a PR: required check contexts and review rules.
@@ -327,8 +401,10 @@ fn assess(
         Some("UNKNOWN") => waiting.push("mergeable (GitHub still computing)".into()),
         _ => {}
     }
+    let mut required = Checks::default();
     if unreadable {
         waiting.push("required checks (couldn't read them)".into());
+        required.unread.push("branch protection checks".into());
     }
     let mut newest: Vec<&Value> = Vec::new();
     for c in classic {
@@ -342,10 +418,17 @@ fn assess(
     for c in &newest {
         let name = py_str(c.get("name"));
         match text(c, "bucket") {
-            Some("pending") => waiting.push(format!("{name} (pending)")),
+            Some("pending") => {
+                waiting.push(format!("{name} (pending)"));
+                required.running.push(name);
+            }
             Some(b @ ("fail" | "cancel")) => {
                 let state = text(c, "state").filter(|s| !s.is_empty()).unwrap_or(b);
                 let line = format!("{name} ({})", state.to_lowercase());
+                required.red.push(RedCheck {
+                    name: name.clone(),
+                    keys: vec![name.clone()],
+                });
                 if clears_on_approval(&who.clears, c) {
                     until_approval.push(line);
                 } else {
@@ -362,11 +445,25 @@ fn assess(
             continue;
         }
         match checks.iter().find(|c| answers(c, ctx)) {
-            None => waiting.push(format!("{ctx} (not reported yet)")),
+            None => {
+                waiting.push(format!("{ctx} (not reported yet)"));
+                required.running.push(ctx.clone());
+            }
             Some(c) => match check_bucket(c) {
-                "pending" => waiting.push(format!("{ctx} (pending)")),
+                "pending" => {
+                    waiting.push(format!("{ctx} (pending)"));
+                    required.running.push(ctx.clone());
+                }
                 "fail" => {
                     let line = format!("{ctx} ({})", check_state(c).to_lowercase());
+                    let mut keys = vec![ctx.clone(), check_name(c)];
+                    if let Some(w) = text(c, "workflowName").filter(|w| !w.is_empty()) {
+                        keys.push(format!("{w} / {}", check_name(c)));
+                    }
+                    required.red.push(RedCheck {
+                        name: ctx.clone(),
+                        keys,
+                    });
                     if clears_on_approval(&who.clears, c) || who.clears.iter().any(|p| glob(p, ctx))
                     {
                         until_approval.push(line);
@@ -423,6 +520,7 @@ fn assess(
         until_approval,
         ok,
         pr,
+        checks: required,
     }
 }
 
@@ -989,17 +1087,20 @@ pub(super) struct Merged {
     pub auto: bool,
     pub fallback: Option<String>,
     pub stacked: Option<String>,
+    pub checks_refused: bool,
 }
 
 /// Checks, approves if needed, and merges one PR at `head`. With a queue or auto-merge strategy
-/// and checks only pending, GitHub is asked to merge once they pass. Never on red unless
-/// `override_` asks GitHub for the bypass its rules already grant, and never while the PR's base
-/// isn't the repo's default branch: that returns `stacked`.
+/// and checks only pending, GitHub is asked to merge once they pass. Never while a required check
+/// is red (unless an approval clears it), running, or unreadable, even with `override_`, which asks
+/// GitHub only for the review bypass its rules already grant; and never while the PR's base isn't
+/// the repo's default branch: that returns `stacked`.
 pub(super) fn run_merge(
     url: &str,
     head: &str,
     override_: bool,
     page: &Map<String, Value>,
+    extra_clears: &[String],
 ) -> Merged {
     let req = requirements(url, head);
     let repo = repo_of(url).map(|r| r.0).unwrap_or_default();
@@ -1028,6 +1129,14 @@ pub(super) fn run_merge(
     }
     let handoff =
         matches!(via.as_deref(), Some("queue" | "auto-merge")) && !req.ok && req.failing.is_empty();
+    // GitHub's queue and auto-merge wait for required checks; a direct or --admin merge doesn't.
+    let clears = approval_clears(url, &req, extra_clears);
+    if let Some(why) = req.checks.refusal(&clears, handoff) {
+        out.error = Some(why);
+        out.checks_refused = true;
+        out.req = req;
+        return out;
+    }
     if !req.ok && !override_ && !handoff {
         let parts: Vec<String> = [
             (!req.waiting.is_empty()).then(|| format!("Waiting: {}", req.waiting.join(", "))),
@@ -1722,6 +1831,82 @@ mod tests {
                 "records (failure)"
             ]
         );
+    }
+
+    #[test]
+    fn a_red_required_check_refuses_every_merge_unless_approval_clears_it() {
+        let rollup = json!([
+            run("records", "records", "COMPLETED", "FAILURE"),
+            run("authority gate", "gate", "COMPLETED", "FAILURE"),
+        ]);
+        let classic = vec![json!({"name": "lint", "state": "FAILURE", "bucket": "fail"})];
+        let rules = ruleset(&["records", "gate / authority gate"], 0, false);
+        let req = assess(
+            pr("APPROVED", "BLOCKED", rollup),
+            HEAD,
+            &classic,
+            false,
+            Some(&rules),
+            &who(false, false),
+        );
+        let red = Some("checks red: lint, records, gate / authority gate".to_string());
+        assert_eq!(req.checks.refusal(&[], false), red);
+        assert_eq!(
+            req.checks.refusal(&[], true),
+            red,
+            "GitHub waiting doesn't excuse red"
+        );
+        let clears = vec!["records".to_string(), "gate / authority *".to_string()];
+        assert_eq!(
+            req.checks.refusal(&clears, false),
+            Some("checks red: lint".to_string())
+        );
+        let all = vec!["*".to_string()];
+        assert_eq!(req.checks.refusal(&all, false), None);
+    }
+
+    #[test]
+    fn a_running_required_check_refuses_a_direct_merge_but_not_githubs_own_wait() {
+        let rollup = json!([run("rust / result", "checks", "IN_PROGRESS", "")]);
+        let classic = vec![json!({"name": "e2e", "state": "PENDING", "bucket": "pending"})];
+        let rules = ruleset(&["checks / rust / result", "docs"], 0, false);
+        let req = assess(
+            pr("APPROVED", "BLOCKED", rollup),
+            HEAD,
+            &classic,
+            false,
+            Some(&rules),
+            &who(false, false),
+        );
+        assert_eq!(
+            req.checks.refusal(&[], false),
+            Some("checks running: e2e, checks / rust / result, docs".to_string())
+        );
+        assert_eq!(req.checks.refusal(&[], true), None);
+    }
+
+    #[test]
+    fn unreadable_required_checks_refuse_even_githubs_own_wait() {
+        let req = assess(
+            pr("APPROVED", "CLEAN", json!([])),
+            HEAD,
+            &[],
+            true,
+            Some(&json!([])),
+            &who(false, false),
+        );
+        assert!(!req.ok);
+        let why = req.checks.refusal(&["*".to_string()], true);
+        assert!(why.is_some_and(|w| w.starts_with("can't read required checks")));
+        let green = assess(
+            pr("APPROVED", "CLEAN", json!([])),
+            HEAD,
+            &[],
+            false,
+            Some(&json!([])),
+            &who(false, false),
+        );
+        assert_eq!(green.checks.refusal(&[], false), None);
     }
 
     #[test]
