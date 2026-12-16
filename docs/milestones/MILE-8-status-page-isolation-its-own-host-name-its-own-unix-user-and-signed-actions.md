@@ -31,4 +31,4 @@ The page is where the person's decisions enter podio, and while it runs as the s
 >
 > | Date | Change | Class |
 > |---|---|---|
-> | 2026-12-16 | Initial record, from the milestone audit plan central approved in reply to message 4027 (2026-12-16). | **structural** |
+> | 2026-12-16 | Initial record as Planned, P2, target 2027-01-09, per urzuahq decision 4051. | **structural** |
