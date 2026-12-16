@@ -505,13 +505,11 @@ pub(super) fn run_pull(a: &PullArgs, ctx: &Ctx) -> Res<ExitCode> {
         Ok((r, new, derived::pull_status(st), notify))
     })?;
     // The items are already marked pushed; failing to log them must not drop the notice itself.
-    if let (false, Ok(actor), Ok(store)) = (notify.is_empty(), super::actor(ctx), ctx.open()) {
-        for e in &notify {
-            let payload = super::notify::emitted(e);
-            let key = payload["key"].as_str();
-            let _ = store.append_event(&actor, "notify.emitted", key, &payload);
-        }
-    }
+    let unlogged = if notify.is_empty() {
+        None
+    } else {
+        log_emitted(ctx, &notify).err()
+    };
     let previous = r["previous_pull"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -527,6 +525,9 @@ pub(super) fn run_pull(a: &PullArgs, ctx: &Ctx) -> Res<ExitCode> {
         .flatten()
     {
         println!("answered: {}", dumps(x));
+    }
+    if let Some(why) = &unlogged {
+        println!("notify log: sent but not logged for the page feed: {why}");
     }
     let inbox = strings(&r["inbox"]);
     println!("inbox: {} unread", inbox.len());
@@ -588,6 +589,27 @@ pub(super) fn run_pull(a: &PullArgs, ctx: &Ctx) -> Res<ExitCode> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn log_emitted(ctx: &Ctx, notify: &[Value]) -> Result<(), String> {
+    let actor = super::actor(ctx).map_err(|e| e.to_string())?;
+    let store = ctx.open()?;
+    let mut failed = 0;
+    let mut last = String::new();
+    for e in notify {
+        let payload = super::notify::emitted(e);
+        if let Err(err) =
+            store.append_event(&actor, "notify.emitted", payload["key"].as_str(), &payload)
+        {
+            failed += 1;
+            last = err.to_string();
+        }
+    }
+    if failed == 0 {
+        Ok(())
+    } else {
+        Err(format!("{failed} of {}: {last}", notify.len()))
+    }
 }
 
 #[cfg(test)]

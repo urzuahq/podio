@@ -375,7 +375,7 @@ impl App {
                     },
                     Some(50),
                 )
-                .map_err(|e| e.to_string())?;
+                .unwrap_or_default();
             status["notified"] = Value::Array(
                 notified
                     .into_iter()
