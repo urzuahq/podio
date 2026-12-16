@@ -340,7 +340,11 @@ fn shell_step(wt: &Path, cmd: &str, record: &str) -> Option<String> {
         return Some(format!("`{cmd}` did not run: not a command line"));
     };
     let argv: Vec<String> = argv.iter().map(|a| a.replace("{record}", record)).collect();
-    let mut c = Command::new(&argv[0]);
+    let prog = match crate::web::isolated::program(&argv[0]) {
+        Ok(p) => p,
+        Err(why) => return Some(format!("`{cmd}` did not run: {why}")),
+    };
+    let mut c = Command::new(prog);
     c.args(&argv[1..]).current_dir(wt).stdin(Stdio::null());
     tool_env(&mut c);
     let (ok, out, err) = run_bounded(c, GIT_TIMEOUT);

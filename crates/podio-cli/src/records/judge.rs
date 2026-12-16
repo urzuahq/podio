@@ -197,6 +197,18 @@ fn verdict(reasons: Vec<String>, judge: &Judge, base: Option<&str>) -> Value {
     })
 }
 
+/// What an Apply card carries until the page has asked its judge.
+pub(crate) fn pending(judge: &Judge) -> Value {
+    json!({
+        "kind": "pending",
+        "reasons": [],
+        "command": judge.command,
+        "mode": judge.mode.as_str(),
+        "base": null,
+        "at": super::common::now(),
+    })
+}
+
 /// The verdict for a patch podio could not put to the judge.
 pub(crate) fn unjudged(judge: &Judge, base: Option<&str>, why: &str) -> Value {
     verdict(vec![clip(why)], judge, base)
@@ -268,7 +280,7 @@ pub(crate) fn run(judge: &Judge, ctx: &Context<'_>, edits: &[Edit]) -> Value {
     let mut reasons = Vec::new();
     for e in edits {
         let res = input(e, ctx).and_then(|q| {
-            let mut cmd = Command::new(&argv[0]);
+            let mut cmd = Command::new(crate::web::isolated::program(&argv[0])?);
             cmd.args(&argv[1..]).current_dir(cwd);
             tool_env(&mut cmd);
             let (ok, out, err) =

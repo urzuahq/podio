@@ -229,7 +229,7 @@ pub(crate) fn findings(
 
 /// Reads the install record from its one fixed, root-owned place. No environment variable can
 /// point it elsewhere: an agent sets its own environment.
-fn read_install() -> Result<Install, String> {
+pub(crate) fn read_install() -> Result<Install, String> {
     let text = std::fs::read_to_string(INSTALL_FILE).map_err(|e| format!("{INSTALL_FILE}: {e}"))?;
     serde_json::from_str(&text).map_err(|e| format!("{INSTALL_FILE}: {e}"))
 }

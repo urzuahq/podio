@@ -477,6 +477,7 @@ fn judge_html(j: &Value) -> String {
             "The judge would allow this (shadow: it still waits on you)".to_string()
         }
         "allow" => "The judge allowed this, but applying it failed".to_string(),
+        "pending" => "The page is asking the judge about this".to_string(),
         _ => "The judge escalated this to you".to_string(),
     };
     let mut reasons: Vec<String> = j["reasons"]
