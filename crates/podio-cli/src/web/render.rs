@@ -1072,7 +1072,7 @@ fn page_at(
     h.push_str("</ul></details></section>");
     h.push_str(&status::before_domains(status));
     if !domains.is_empty() {
-        h.push_str("<section><details class=\"uk-disclosure fold\" data-key=\"sec:domains\" open><summary>{CHEVRON}<h2>With the domains</h2></summary>");
+        let _ = write!(h, "<section><details class=\"uk-disclosure fold\" data-key=\"sec:domains\" open><summary>{CHEVRON}<h2>With the domains</h2></summary>");
         for d in &domains {
             let name = d
                 .get("domain")
@@ -1101,6 +1101,20 @@ fn page_at(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn every_fold_draws_the_kit_chevron_not_its_placeholder() {
+        let doc = json!({"at": "2026-12-10T12:00:00+00:00", "github": {"status": "ok"},
+            "cards": [], "merged": [],
+            "domain_items": [{"domain": "web", "kind": "pr", "title": "t", "subject": "pr:o/r#1"}]});
+        let h = page("s", &doc, "v1");
+        assert!(h.contains("With the domains"), "{h}");
+        assert!(!h.contains("{CHEVRON}"), "{h}");
+        assert!(h.contains(&format!(
+            "<summary>{}<h2>With the domains</h2>",
+            status::CHEVRON
+        )));
+    }
 
     #[test]
     fn values_are_escaped_and_only_web_links_kept() {
