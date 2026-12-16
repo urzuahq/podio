@@ -663,12 +663,13 @@ fn problems(status: &Value) -> String {
 /// The status document as `/status.json` serves it: only the keys the page renders, so no
 /// todo, decision or `*_by`/`*_auth` field reaches a reader that /cards.json wouldn't show.
 pub(super) fn public(status: &Value) -> Value {
-    const KEYS: [&str; 15] = [
+    const KEYS: [&str; 16] = [
         "scope",
         "headline",
         "updated",
         "timezone",
         "policy",
+        "notified",
         "undelivered",
         "risks",
         "waiting_on",

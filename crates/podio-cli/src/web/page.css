@@ -134,3 +134,5 @@ uk-session-list:not(:defined) .uk-section[data-section=more] .uk-section__rows {
 uk-session-list:not(:defined) .uk-section__more { display: none; }
 .uk-peek .card { margin-bottom: 0; }
 .uk-peek__options { display: grid; gap: var(--uk-space-6); }
+#attn-badge { text-transform: none; letter-spacing: 0; }
+#attn-badge[hidden] { display: none; }

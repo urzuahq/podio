@@ -83,6 +83,13 @@ impl Env {
             .clone()
     }
 
+    fn emitted(&self) -> Vec<podio_state::Event> {
+        Store::open(self.dir.join("state/t/state.db"), "t")
+            .unwrap()
+            .events(Some("notify.emitted"), 0)
+            .unwrap()
+    }
+
     fn meta(&self, key: &str, value: Value) {
         let mut store = Store::open(self.dir.join("state/t/state.db"), "t").unwrap();
         store
@@ -333,6 +340,47 @@ fn a_domain_may_not_notify() {
     let e = Env::new();
     let (_, err) = e.refused("domain/api", &["notify", "--title", "T", "m"], 1);
     assert!(err.contains("only central notifies"), "{err}");
+}
+
+#[test]
+fn a_pull_records_exactly_the_entries_it_printed() {
+    let e = Env::new();
+    e.ok("central", &["config", "notify.skill=ntfy-sender"]);
+    e.ok("central", &["todo", "add", "Seeded"]);
+    assert!(e.pull().is_empty());
+    assert!(e.emitted().is_empty(), "the seeding pull sent nothing");
+
+    e.ok("central", &["todo", "add", "Plain"]);
+    assert!(e.pull().is_empty(), "urgent level filters a plain todo");
+    assert!(e.emitted().is_empty(), "a filtered item is not recorded");
+
+    e.ok("central", &["todo", "add", "Sign now", "--urgent"]);
+    let printed = e.pull();
+    assert_eq!(messages(&printed), ["Sign now"]);
+    let got = e.emitted();
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(
+        got[0].payload,
+        json!({"key": "t:3", "urgency": "urgent", "title": "Urgent: For you", "message": "Sign now"})
+    );
+    assert_eq!(got[0].key.as_deref(), Some("t:3"));
+    assert!(!got[0].ts.is_empty());
+    assert!(!format!("{:?}", got[0]).contains("ntfy"), "{got:?}");
+}
+
+#[test]
+fn a_summary_entry_is_recorded_once_without_a_key() {
+    let e = Env::new();
+    e.ok("central", &["config", "notify.level=default"]);
+    e.pull();
+    for t in ["a", "b", "c", "d"] {
+        e.ok("central", &["todo", "add", t]);
+    }
+    assert_eq!(e.pull().len(), 1);
+    let got = e.emitted();
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0].payload["message"], "4 new items need you");
+    assert_eq!(got[0].key, None);
 }
 
 #[test]

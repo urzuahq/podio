@@ -89,6 +89,20 @@ fn state_of(card: &Value) -> State {
     state("needs-answer", "To do", "needs", "needs", 3)
 }
 
+/// How many cards need the person: the count header's "need you", and the tab title's and badge's.
+pub(super) fn needs_count(cards: &[&Value]) -> usize {
+    cards
+        .iter()
+        .filter(|c| state_of(c).section == "needs")
+        .count()
+}
+
+/// A card's kit state id and the word its row shows.
+pub(super) fn state_of_card(card: &Value) -> (&'static str, &'static str) {
+    let st = state_of(card);
+    (st.id, st.label)
+}
+
 /// The literal question a row shows: what the card asks, else why it is here.
 fn question(card: &Value) -> &str {
     ["what", "reason", "why"]
@@ -204,11 +218,16 @@ fn row_html(r: &Row<'_>, now: i64) -> String {
     };
     let since_ms = r.since.map(|t| (t * 1000).to_string()).unwrap_or_default();
     format!(
-        "<div class=\"uk-session\" data-id=\"{id}\" data-state=\"{st}\" data-count=\"{count}\" data-since=\"{since_ms}\"{pinned} data-kind=\"{kind}\" role=\"option\" aria-selected=\"false\" tabindex=\"-1\"><span class=\"uk-glyph uk-session__glyph\" data-state=\"{st}\" aria-hidden=\"true\"></span><span class=\"uk-session__title\">{title}</span><span class=\"uk-session__summary\"{qattr}>{q}</span><span class=\"uk-session__meta\">{meta}</span><span class=\"uk-session__state\">{label}</span><div class=\"uk-peek\" hidden><p class=\"uk-peek__question\">{title}</p><div class=\"uk-peek__meta\">{waiting}</div>{opts}{body}</div></div>",
+        "<div class=\"uk-session\" data-id=\"{id}\" data-state=\"{st}\" data-count=\"{count}\" data-since=\"{since_ms}\"{pinned}{needs} data-kind=\"{kind}\" role=\"option\" aria-selected=\"false\" tabindex=\"-1\"><span class=\"uk-glyph uk-session__glyph\" data-state=\"{st}\" aria-hidden=\"true\"></span><span class=\"uk-session__title\">{title}</span><span class=\"uk-session__summary\"{qattr}>{q}</span><span class=\"uk-session__meta\">{meta}</span><span class=\"uk-session__state\">{label}</span><div class=\"uk-peek\" hidden><p class=\"uk-peek__question\">{title}</p><div class=\"uk-peek__meta\">{waiting}</div>{opts}{body}</div></div>",
         id = esc(s(card, "id")),
         st = r.state.id,
         count = r.state.section,
         pinned = if r.pinned { " data-pinned" } else { "" },
+        needs = if r.state.section == "needs" {
+            " data-needs"
+        } else {
+            ""
+        },
         kind = esc(s(card, "kind")),
         title = esc(title),
         qattr = if s(card, "kind") == "decision" {

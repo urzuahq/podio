@@ -3785,6 +3785,39 @@ fn a_scope_without_a_central_thread_says_so_on_the_page() {
 }
 
 #[test]
+fn the_notification_feed_lists_the_emitted_events_newest_first_with_times() {
+    let e = Env::new();
+    let s = e.serve();
+    let html = s.get("/").text;
+    assert!(html.contains("Nothing has been sent."), "{html}");
+    drop(s);
+    for m in ["first", "second"] {
+        e.store()
+            .append_event(
+                &Actor::Central,
+                "notify.emitted",
+                Some("t:1"),
+                &json!({"key": "t:1", "urgency": "normal", "title": "For you", "message": m,
+                    "skill": "ntfy-sender", "link": "https://ntfy.example/topic"}),
+            )
+            .unwrap();
+    }
+    let s = e.serve();
+    let html = s.get("/").text;
+    let at = |m: &str| {
+        html.find(&format!("<p class=\"uk-note__text\">{m}</p>"))
+            .unwrap_or_else(|| panic!("{m}: {html}"))
+    };
+    assert!(at("second") < at("first"), "{html}");
+    assert!(
+        html.contains("<span class=\"uk-note__time\"><time datetime="),
+        "{html}"
+    );
+    assert!(!html.contains("ntfy"), "{html}");
+    assert!(!s.get("/status.json").text.contains("ntfy"));
+}
+
+#[test]
 fn the_title_scope_label_and_headline_follow_the_scope_config() {
     let e = Env::new();
     let s = e.serve();
