@@ -136,3 +136,26 @@ fn a_domain_reading_one_item_is_refused() {
         assert_eq!(v["replaced_by"], "podio inbox --peek", "{verb}");
     }
 }
+
+#[test]
+fn hold_list_runs_pr_list() {
+    replaced(&["hold", "list"], "podio pr list");
+}
+
+#[test]
+fn hold_runs_pr_hold() {
+    let env = Env::new();
+    let out = env.run(&["hold", "7", "--until-pr", "8"]);
+    assert_ne!(out.status.code(), Some(99));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["replaced_by"], "podio pr hold 7 --until-pr 8");
+}
+
+#[test]
+fn ask_runs_send_as_an_ask() {
+    let env = Env::new();
+    let out = env.run(&["ask", "central", "hello"]);
+    assert_ne!(out.status.code(), Some(99));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["replaced_by"], "podio send --kind ask central hello");
+}
