@@ -260,14 +260,15 @@ Every key above is in the registry (`spec/config.md`) and read through it: `page
 
 1. **Two identities.** The page merges and approves as a GitHub login that no agent holds a credential for. The agents' own identity (for example the agents' GitHub App installation, or a machine account) can push branches and open pull requests, but can't merge to a protected branch, approve as a decider, or change protection or rulesets. Branch rulesets require the decider's review and give the agents' identity no bypass. A credential an agent could read before the split is revoked, not just moved.
 2. **Its own Unix user.** The page runs as a user of its own (MILE-8), from a binary agents can't replace. The merging credential, `passkeys.json`, `page-sessions.json` and `security.json` live only in that user's home, mode 700. Agents' users can't read them, can't use sudo without a password they don't have, and aren't that user.
-3. **Nothing else merges.** No `podio` command an agent can run merges, approves or changes protection: those are page routes. The relay and the spool carry agents' commands as the agents' actor, never as the page's.
+3. **The decision tools are the page's.** podio, urzua and the Apply judge (`dak`) that the page runs are root-owned, with no directory on their path that agents can write, so an agent can't replace one to choose its own verdict. The agents' user has no passwordless sudo.
+4. **Nothing else merges.** No `podio` command an agent can run merges, approves or changes protection: those are page routes. The relay and the spool carry agents' commands as the agents' actor, never as the page's.
 
 **Checked.** `podio doctor`, run as the agents' user, checks "merging GitHub credential sealed from this user (critical)". It fails when:
 - a `podio serve` runs as this user;
 - this user's `gh` is signed in as a login in any scope's `github_logins`;
 - this user owns the page's passkeys, sessions or security settings.
 
-Until a machine passes it, the guarantee does not hold on that machine.
+It also checks "decision tools sealed from this user (critical)", which fails when podio, `urzua` or `dak`, or a directory on the way to them, is writable by this user. And it checks "no passwordless sudo for this user (critical)". Until a machine passes all three, the guarantee does not hold on that machine.
 
 ### Residual risk
 

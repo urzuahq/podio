@@ -316,6 +316,7 @@ pub(super) fn run(sys: &dyn Sys, _ctx: &Ctx) -> Result<(), Exit> {
         );
     }
     merge_credential(sys, &mut r, &dirs, &file);
+    decision_tools(sys, &mut r);
     let failed: Vec<Value> = r
         .checks
         .iter()
@@ -454,9 +455,102 @@ fn merge_credential(sys: &dyn Sys, r: &mut Report, dirs: &[std::path::PathBuf], 
     );
 }
 
+/// The first of `path` and its ancestors this user may write (so may replace `path`), if any.
+fn writable_on_the_way(
+    path: &std::path::Path,
+    can_write: &dyn Fn(&std::path::Path) -> bool,
+) -> Option<std::path::PathBuf> {
+    path.ancestors()
+        .find(|p| !p.as_os_str().is_empty() && can_write(p))
+        .map(std::path::Path::to_path_buf)
+}
+
+fn can_write(p: &std::path::Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c) = std::ffi::CString::new(p.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `c` is a valid NUL-terminated path that outlives the call.
+    unsafe { libc::access(c.as_ptr(), libc::W_OK) == 0 }
+}
+
+/// The tools whose answers decide merges and Apply cards (podio, urzua and the Apply judge,
+/// `dak`), each with the path or directory on the way that this user could replace.
+fn tools_problems(
+    tools: &[(&str, Option<std::path::PathBuf>)],
+    can_write: &dyn Fn(&std::path::Path) -> bool,
+) -> Vec<String> {
+    tools
+        .iter()
+        .filter_map(|(name, path)| {
+            let path = path.as_ref()?;
+            let real = path.canonicalize().unwrap_or_else(|_| path.clone());
+            let w = writable_on_the_way(&real, can_write)
+                .or_else(|| writable_on_the_way(path, can_write))?;
+            Some(format!(
+                "{name} ({}) can be replaced by this user through {}",
+                real.display(),
+                w.display()
+            ))
+        })
+        .collect()
+}
+
+/// Checks that an agent's user can't choose a verdict by replacing a decision tool, and can't
+/// become another user without a password (spec/page.md, Agents on an untrusted box).
+fn decision_tools(sys: &dyn Sys, r: &mut Report) {
+    let sudo = sys
+        .run(&Call::new(&["sudo", "-n", "true"]))
+        .is_ok_and(|x| x.ok());
+    r.check(
+        "no passwordless sudo for this user (critical)",
+        !sudo,
+        "this user can run sudo without a password, so it can read or become the page's user: remove NOPASSWD for it",
+    );
+    let exe = std::env::current_exe().ok();
+    let tools = [
+        ("podio", exe),
+        ("urzua", super::which("urzua", &[])),
+        ("dak", super::which("dak", &[])),
+    ];
+    let problems = tools_problems(&tools, &can_write);
+    r.check(
+        "decision tools sealed from this user (critical)",
+        problems.is_empty(),
+        &format!(
+            "{}. Install podio, urzua and the Apply judge root-owned for the page (podio page install --print); see spec/page.md, Agents on an untrusted box",
+            problems.join("; ")
+        ),
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_decision_tool_is_sealed_only_when_nothing_on_its_path_is_writable() {
+        let mine = |p: &std::path::Path| p.starts_with("/home/agent");
+        let tools = [
+            (
+                "podio",
+                Some(std::path::PathBuf::from("/usr/local/lib/podio/podio-abc")),
+            ),
+            (
+                "urzua",
+                Some(std::path::PathBuf::from("/home/agent/.local/bin/urzua")),
+            ),
+            ("dak", None),
+        ];
+        let p = tools_problems(&tools, &mine);
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert!(p[0].starts_with("urzua"), "{p:?}");
+        // A root-owned file in a directory this user can write is not sealed either.
+        let dir_mine = |p: &std::path::Path| p == std::path::Path::new("/opt/tools");
+        let p = tools_problems(&[("dak", Some("/opt/tools/dak".into()))], &dir_mine);
+        assert!(p[0].contains("/opt/tools"), "{p:?}");
+        assert!(tools_problems(&[("podio", Some("/usr/bin/podio".into()))], &|_| false).is_empty());
+    }
 
     #[test]
     fn the_merge_credential_is_sealed_only_when_no_path_reaches_it() {
