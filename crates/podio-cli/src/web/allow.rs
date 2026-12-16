@@ -15,9 +15,9 @@ use super::merge::{self, Auth};
 use super::merge_gh as gh;
 use super::App;
 use crate::machine::security::{self, Change, ALLOW_PREFIX};
+use crate::records::clock;
 use crate::records::common::{is_set, now, py_str, text};
 use crate::records::page::{self, Github};
-use crate::records::{clock, ratelimit};
 
 /// The one kind a rule may allow: approving an Approve card at its pinned head, which never merges.
 const KINDS: [&str; 1] = ["approve"];
@@ -253,9 +253,12 @@ pub(super) fn watch(app: &App, did: &mut Vec<Value>) {
         let by = py_str(rule.get("by"));
         let key = format!("{ALLOW_PREFIX}approve.{class}");
         let stamp = stamp(&key);
+        // An attempt that didn't approve is retried, but no more than once per ten minutes.
+        if !merge::due(merge::scoped(app, &format!("allow-try:{id}@{head}")), 600) {
+            continue;
+        }
         let out = merge::approve_todo_now(app, &id, &by, Some(head), &Auth::policy(&stamp));
-        // A rate limit or a server-side failure is tried again on a later pass; a refusal isn't.
-        if out.0 >= 500 || ratelimit::in_value(&out.1, clock::now_secs()).is_some() {
+        if out.0 != 200 {
             continue;
         }
         if let Ok(mut t) = TRIED.lock() {
