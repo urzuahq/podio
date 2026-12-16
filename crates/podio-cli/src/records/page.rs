@@ -682,11 +682,12 @@ fn pr_item(scan: &mut Scan<'_>, row: &Pr<'_>, live: Option<&Value>, github_ok: b
     if state == "merged" {
         let at = epoch(live.and_then(|l| l.get("mergedAt"))).or_else(|| epoch(field("merged_at")));
         if let Some(at) = at.filter(|t| *t >= scan.merged_from && *t <= scan.now) {
-            scan.merged.push((
-                at,
-                json!({"subject": subject, "kind": "pr", "title": title, "url": row.url,
-                    "domain": owner, "at": clock::iso(at)}),
-            ));
+            let mut item = json!({"subject": subject, "kind": "pr", "title": title,
+                "url": row.url, "domain": owner, "at": clock::iso(at)});
+            if let Some(o) = field("overridden") {
+                item["overridden"] = o.clone();
+            }
+            scan.merged.push((at, item));
         }
         return;
     }

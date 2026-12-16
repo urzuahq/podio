@@ -151,6 +151,36 @@ impl Checks {
         (!github_waits && !self.running.is_empty())
             .then(|| format!("checks running: {}", self.running.join(", ")))
     }
+
+    /// Why a merge past the red required checks the person `confirmed` must not go ahead: a
+    /// required check unread or running, none red, or one red now that they didn't confirm.
+    pub(super) fn override_red_refusal(
+        &self,
+        clears: &[String],
+        confirmed: &[String],
+    ) -> Option<String> {
+        if !self.unread.is_empty() {
+            return Some(format!(
+                "can't read required checks: {}",
+                self.unread.join(", ")
+            ));
+        }
+        if !self.running.is_empty() {
+            return Some(format!("checks running: {}", self.running.join(", ")));
+        }
+        let red = self.red_names(clears);
+        if red.is_empty() {
+            return Some("no red checks to override; reload the page".into());
+        }
+        let unconfirmed: Vec<&String> = red.iter().filter(|r| !confirmed.contains(r)).collect();
+        (!unconfirmed.is_empty()).then(|| {
+            format!(
+                "checks red now: {}; you confirmed only {}; reload the page",
+                red.join(", "),
+                confirmed.join(", ")
+            )
+        })
+    }
 }
 
 /// The red-check patterns an approval clears for this PR: the repo's `page.merge_approval_checks`
@@ -1084,20 +1114,25 @@ pub(super) struct Merged {
     pub fallback: Option<String>,
     pub stacked: Option<String>,
     pub checks_refused: bool,
+    pub past_red: Vec<String>,
 }
 
 /// Checks, approves if needed, and merges one PR at `head`. With a queue or auto-merge strategy
 /// and checks only pending, GitHub is asked to merge once they pass. Never while a required check
 /// is red (unless an approval clears it), running, or unreadable, even with `override_`, which asks
 /// GitHub only for the review bypass its rules already grant; and never while the PR's base isn't
-/// the repo's default branch: that returns `stacked`.
+/// the repo's default branch: that returns `stacked`. `past_red` is the one exception: the red
+/// checks the person confirmed, merged past with `--admin` only while exactly those (or fewer)
+/// are red and none is running or unreadable.
 pub(super) fn run_merge(
     url: &str,
     head: &str,
     override_: bool,
+    past_red: Option<&[String]>,
     page: &Map<String, Value>,
     extra_clears: &[String],
 ) -> Merged {
+    let override_ = override_ || past_red.is_some();
     let req = requirements(url, head);
     let repo = repo_of(url).map(|r| r.0).unwrap_or_default();
     let via = (!override_).then(|| merge_via(&repo, text(&req.pr, "baseRefName"), page).0);
@@ -1127,11 +1162,18 @@ pub(super) fn run_merge(
         matches!(via.as_deref(), Some("queue" | "auto-merge")) && !req.ok && req.failing.is_empty();
     // GitHub's queue and auto-merge wait for required checks; a direct or --admin merge doesn't.
     let clears = approval_clears(url, &req, extra_clears);
-    if let Some(why) = req.checks.refusal(&clears, handoff) {
+    let refused = match past_red {
+        Some(confirmed) => req.checks.override_red_refusal(&clears, confirmed),
+        None => req.checks.refusal(&clears, handoff),
+    };
+    if let Some(why) = refused {
         out.error = Some(why);
         out.checks_refused = true;
         out.req = req;
         return out;
+    }
+    if past_red.is_some() {
+        out.past_red = req.checks.red_names(&clears);
     }
     if !req.ok && !override_ && !handoff {
         let parts: Vec<String> = [
@@ -1186,7 +1228,7 @@ pub(super) fn run_merge(
     }
     let mut args = vec!["pr", "merge", url, flag, "--match-head-commit", head];
     // --admin asks GitHub for the bypass its rules already grant this user; GitHub refuses it otherwise.
-    if override_ && !req.ok {
+    if past_red.is_some() || (override_ && !req.ok) {
         args.push("--admin");
     }
     let (ok, _, se) = gh_long(&args);
@@ -1750,6 +1792,42 @@ mod tests {
             &who(false, false),
         );
         assert_eq!(green.checks.refusal(&[], false), None);
+    }
+
+    #[test]
+    fn an_override_goes_past_only_the_red_checks_the_person_confirmed() {
+        let red = |names: &[&str]| Checks {
+            red: names
+                .iter()
+                .map(|n| RedCheck {
+                    name: (*n).into(),
+                    keys: vec![(*n).into()],
+                })
+                .collect(),
+            ..Checks::default()
+        };
+        let both = ["ci".to_string(), "lint".to_string()];
+        assert_eq!(red(&["ci", "lint"]).override_red_refusal(&[], &both), None);
+        assert_eq!(red(&["ci"]).override_red_refusal(&[], &both), None);
+        let more = red(&["ci", "lint", "e2e"]).override_red_refusal(&[], &both);
+        assert!(more.is_some_and(|w| w.starts_with("checks red now: ci, lint, e2e")));
+        let other = red(&["docs"]).override_red_refusal(&[], &both);
+        assert!(other.is_some_and(|w| w.starts_with("checks red now: docs")));
+        assert!(red(&[]).override_red_refusal(&[], &both).is_some());
+        let cleared = red(&["ci", "records"]).override_red_refusal(&["records".into()], &both);
+        assert_eq!(cleared, None);
+
+        let mut running = red(&["ci"]);
+        running.running.push("e2e".into());
+        assert_eq!(
+            running.override_red_refusal(&[], &both),
+            Some("checks running: e2e".to_string())
+        );
+        let mut unread = red(&["ci"]);
+        unread.unread.push("branch rules".into());
+        assert!(unread
+            .override_red_refusal(&[], &both)
+            .is_some_and(|w| w.starts_with("can't read required checks")));
     }
 
     #[test]

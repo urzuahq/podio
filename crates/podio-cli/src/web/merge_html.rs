@@ -89,6 +89,16 @@ fn via_label(v: &str) -> &str {
     }
 }
 
+/// "overridden by <login> past <checks>" for a PR merged past red checks.
+pub(super) fn overridden(item: &Value) -> Option<String> {
+    let o = item.get("overridden").filter(|o| o.is_object())?;
+    Some(format!(
+        "overridden by {} past {}",
+        s(o, "by"),
+        list(&o["red"]).join(", ")
+    ))
+}
+
 /// An action button the page script sends; `blocked` keeps it disabled after sign-in.
 fn button(
     card: &Value,
@@ -97,7 +107,9 @@ fn button(
     extra: &[(&str, &str)],
     blocked: bool,
 ) -> String {
-    let class = if extra.iter().any(|(k, _)| *k == "override") {
+    let class = if extra.iter().any(|(k, _)| *k == "override-red") {
+        " merge-anyway override-red"
+    } else if extra.iter().any(|(k, _)| *k == "override") {
         " merge-anyway"
     } else if action == "gate" {
         ""
@@ -459,6 +471,33 @@ pub(super) fn card(card: &Value) -> String {
             &format!("checks red: {}", red.join(", ")),
         )
     });
+    let past_red = if checked
+        && card["override_ok"] != false
+        && !red.is_empty()
+        && !blocked
+        && gated.is_empty()
+        && list(&c["checks_running"]).is_empty()
+    {
+        let names = red.join(", ");
+        let tap = format!("Tap again to merge past {names}");
+        let b = button(
+            card,
+            "merge",
+            &format!("Override red checks: merge past {names}"),
+            &[
+                (
+                    "override-red",
+                    &serde_json::to_string(&red).unwrap_or_default(),
+                ),
+                ("arm", &tap),
+                ("confirm", &tap),
+            ],
+            false,
+        );
+        format!("<div class=\"actions\">{b}</div>")
+    } else {
+        String::new()
+    };
     let needs_approval = is_set(m.get("needs_approval")) || c["needs_approval"] == true;
     let green = when_green(m, Some(c));
     if needs_approval || green {
@@ -529,6 +568,7 @@ pub(super) fn card(card: &Value) -> String {
         h.push_str(&waits("Approval"));
         if let Some(r) = red_line.filter(|_| aw.is_none() || failed) {
             h.push_str(&r);
+            h.push_str(&past_red);
         } else if aw.is_none() || failed {
             let arm = format!(
                 "Tap again: {}{what} when green",
@@ -616,6 +656,7 @@ pub(super) fn card(card: &Value) -> String {
     h.push_str(&waits("Merge"));
     if let Some(r) = red_line {
         h.push_str(&r);
+        h.push_str(&past_red);
     } else if running {
         h.push_str(&line("merge-status checks-running", "checks running"));
     } else {
