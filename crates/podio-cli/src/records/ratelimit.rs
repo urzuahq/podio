@@ -133,22 +133,32 @@ pub(crate) fn classify(text: &str, now: i64) -> Option<Limited> {
     })
 }
 
-/// The rate limit any string in `v`, such as an action's error body, reports.
+/// The rate limit a failed action's outcome carries: the message `gh_bounded` added for a limit
+/// it recorded, and only while the shared file still holds that limit, so text from a PR title or
+/// a check name never reads as one.
 pub(crate) fn in_value(v: &Value, now: i64) -> Option<Limited> {
-    fn strings(v: &Value, out: &mut String) {
+    in_value_with(v, now, &load())
+}
+
+fn in_value_with(v: &Value, now: i64, recorded: &Map<String, Value>) -> Option<Limited> {
+    fn strings<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
         match v {
-            Value::String(s) => {
-                out.push_str(s);
-                out.push('\n');
-            }
+            Value::String(s) => out.push(s),
             Value::Array(a) => a.iter().for_each(|x| strings(x, out)),
             Value::Object(o) => o.values().for_each(|x| strings(x, out)),
             _ => {}
         }
     }
-    let mut all = String::new();
+    let mut all = Vec::new();
     strings(v, &mut all);
-    classify(&all, now)
+    all.iter()
+        .filter(|s| SKIPPED.is_match(s))
+        .filter_map(|s| classify(s, now))
+        .find(|l| {
+            recorded
+                .values()
+                .any(|e| e["retry_at"].as_i64() == Some(l.retry_at) && e["kind"] == l.kind.name())
+        })
 }
 
 /// Seconds to wait before the `attempt`th retry (from 0) when GitHub doesn't say: 60s doubling,
@@ -218,10 +228,27 @@ fn save(m: &Map<String, Value>) {
 
 static FILE_LOCK: Mutex<()> = Mutex::new(());
 
+/// An exclusive `flock` on a lockfile beside the limit file, held until dropped, so every podio
+/// process's load-modify-save of it is one at a time. None when it can't be opened.
+fn file_lock() -> Option<std::fs::File> {
+    use std::os::fd::AsRawFd;
+    let f = file()?;
+    std::fs::create_dir_all(f.parent()?).ok()?;
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(f.with_extension("lock"))
+        .ok()?;
+    // SAFETY: the descriptor is open for the call; the lock is released when `lock` closes.
+    (unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } == 0).then_some(lock)
+}
+
 /// Records that `token` (`user` or `app`) hit `l`, with a `retry_at` filled from `reset_at`
 /// (when the primary budget resets, if known) or the backoff; returns it as kept.
 pub(crate) fn record(token: &str, mut l: Limited, reset_at: Option<i64>) -> Limited {
     let _g = FILE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let _flock = file_lock();
     let now = clock::now_secs();
     let mut all = load();
     let prev = all.get(token);
@@ -303,6 +330,29 @@ mod tests {
     use super::*;
 
     const NOW: i64 = 1_800_000_000;
+
+    #[test]
+    fn an_outcome_reads_as_limited_only_for_a_limit_podio_recorded() {
+        let l = Limited {
+            kind: Kind::Primary,
+            retry_at: NOW + 600,
+            reason: "API rate limit exceeded".into(),
+        };
+        let mut recorded = Map::new();
+        recorded.insert(
+            "user".into(),
+            json!({"kind": "primary", "retry_at": NOW + 600}),
+        );
+        let ours = json!({"error": format!("gh pr merge failed\n{}", l.message())});
+        assert_eq!(
+            in_value_with(&ours, NOW, &recorded).map(|l| l.retry_at),
+            Some(NOW + 600)
+        );
+        assert!(in_value_with(&ours, NOW, &Map::new()).is_none());
+        let title = json!({"error": "422: checks failing", "red": ["API rate limit exceeded"],
+            "title": "Handle HTTP 429 and secondary rate limit"});
+        assert!(in_value_with(&title, NOW, &recorded).is_none());
+    }
 
     #[test]
     fn the_primary_limit_is_told_from_graphql_and_rest_words() {
