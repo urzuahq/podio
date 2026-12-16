@@ -111,7 +111,7 @@ fn options(card: &Value, html: &str) -> Vec<(String, &'static str, String)> {
         .filter_map(Value::as_str);
     for a in acts {
         match a {
-            "answer" if card.get("page") != Some(&Value::Bool(false)) => {
+            "answer" if card.get("page") != Some(&Value::Bool(false)) && has("answer") => {
                 for r in card
                     .get("replies")
                     .and_then(Value::as_array)
