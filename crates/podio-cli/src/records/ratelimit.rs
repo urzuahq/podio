@@ -243,14 +243,19 @@ static FILE_LOCK: Mutex<()> = Mutex::new(());
 /// An exclusive `flock` on a lockfile beside the limit file, held until dropped, so every podio
 /// process's load-modify-save of it is one at a time. None when it can't be opened.
 fn file_lock() -> Option<std::fs::File> {
+    lock_beside(&file()?)
+}
+
+/// An exclusive `flock` on `<path>.lock`, held until the returned file drops; None when it can't
+/// be opened.
+pub(crate) fn lock_beside(path: &std::path::Path) -> Option<std::fs::File> {
     use std::os::fd::AsRawFd;
-    let f = file()?;
-    std::fs::create_dir_all(f.parent()?).ok()?;
+    std::fs::create_dir_all(path.parent()?).ok()?;
     let lock = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(f.with_extension("lock"))
+        .open(path.with_extension("lock"))
         .ok()?;
     // SAFETY: the descriptor is open for the call; the lock is released when `lock` closes.
     (unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } == 0).then_some(lock)
