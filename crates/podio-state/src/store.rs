@@ -338,6 +338,9 @@ impl Store {
     ) -> Result<i64, Error> {
         writable(&self.conn)?;
         owner::check_event(actor, kind, key)?;
+        if kind == "pr.review" {
+            owner::check_review(actor, &read_state(&self.conn)?, key)?;
+        }
         self.conn.execute(
             "INSERT INTO events (ts, actor, kind, key, payload) VALUES (?, ?, ?, ?, ?)",
             params![crate::now(), actor.to_string(), kind, key, dumps(payload)],

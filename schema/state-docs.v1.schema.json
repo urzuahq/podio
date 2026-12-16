@@ -227,7 +227,24 @@
         "merged_at": {"$ref": "#/$defs/optTime"},
         "checked": {"$ref": "#/$defs/time"},
         "head": {"$ref": "#/$defs/sha"},
-        "gates": {"$ref": "#/$defs/gates"}
+        "gates": {"$ref": "#/$defs/gates"},
+        "files": {"type": "array", "items": {"type": "string", "minLength": 1}},
+        "agent_merge": {
+          "type": "object",
+          "required": ["head", "reviewer", "by", "at"],
+          "properties": {
+            "head": {"$ref": "#/$defs/sha"},
+            "reviewer": {"type": "string", "minLength": 1},
+            "review_event": {"type": "integer"},
+            "by": {"type": "string", "minLength": 1},
+            "at": {"$ref": "#/$defs/time"},
+            "state": {"enum": ["merging", "merged"]},
+            "sha": {"type": ["string", "null"]},
+            "title": {"type": ["string", "null"]},
+            "files_class": {"enum": ["workflows", "agent-rules", "workflows+agent-rules"]},
+            "files": {"type": "array", "items": {"type": "string"}}
+          }
+        }
       },
       "additionalProperties": true
     },

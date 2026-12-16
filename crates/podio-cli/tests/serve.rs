@@ -47,13 +47,17 @@ case "$1 $2" in
   "api repos/o/r/contents/.podio/config.yml")
     [ -e "$d/no-config" ] && { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
     cat "$d/contents.json"; exit 0 ;;
-  "api repos/o/r/contents/"*) echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;;
+  "api repos/o/r/contents/"*) [ -e "$d/type" ] && { cat "$d/type"; exit 0; }
+    echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;;
   "api repos/o/r") echo main; exit 0 ;;
   "pr view") case "$*" in *"--jq .baseRefName"*) echo main ;;
     *) n="${3##*/}"; if [ -e "$d/pr-$n.json" ]; then cat "$d/pr-$n.json"; else cat "$d/pr.json"; fi ;; esac; exit 0 ;;
   "pr list") [ -e "$d/prlist.json" ] && { cat "$d/prlist.json"; exit 0; }; echo '[]'; exit 0 ;;
   "api -X") echo '{}'; exit 0 ;;
-  "api --paginate") case "$*" in *rules/branches*) [ -e "$d/rules.fail" ] && { echo "gh: HTTP 502" >&2; exit 1; }; echo '[]'; exit 0 ;; esac ;;
+  "api --paginate") case "$*" in
+    *rules/branches*) [ -e "$d/rules.fail" ] && { echo "gh: HTTP 502" >&2; exit 1; }; echo '[]'; exit 0 ;;
+    *) [ -e "$d/files.tsv" ] && { cat "$d/files.tsv"; exit 0; }; exit 1 ;;
+  esac ;;
 esac
 exit 2
 "#;
@@ -5573,6 +5577,371 @@ fn a_skill_launch_is_approved_only_on_a_fresh_step_up_while_its_files_match_the_
     fs::write(&vars, r#"{"DOMAIN": "rel"}"#).unwrap();
     let r = s.post("/answer", s.step_up(&mut a, "/answer", &body));
     assert_eq!(r.status, 200, "{}", r.text);
+}
+
+/// A protected PR o/r#7 owned by domain/api, green on GitHub at `HEAD` and changing `files`
+/// (each `path` or `path\tprevious path`).
+fn carve_out_pr(e: &Env, files: &[&str]) {
+    e.edit(|st| {
+        st.list_mut(Collection::Prs)
+            .push(json!({"url": PR7, "repo": "o/r", "number": 7,
+            "added": "2026-12-10T00:00:00+00:00", "domain": "api", "class": "protected",
+            "needs_person": true, "files": [".github/workflows/ci.yml"]}));
+    });
+    github_pr(e, HEAD, "", true);
+    agent_files(e, files);
+}
+
+fn agent_files(e: &Env, files: &[&str]) {
+    let mut pr: Value =
+        serde_json::from_str(&fs::read_to_string(e.dir.join("gh/pr.json")).unwrap()).unwrap();
+    pr["changedFiles"] = json!(files.len());
+    pr["title"] = json!("Pin the CI action");
+    fs::write(e.dir.join("gh/pr.json"), pr.to_string()).unwrap();
+    let rows: String = files
+        .iter()
+        .map(|f| {
+            let (path, old) = f.split_once('\t').unwrap_or((f, ""));
+            format!("{}\n", json!([path, old]))
+        })
+        .collect();
+    fs::write(e.dir.join("gh/files.tsv"), rows).unwrap();
+}
+
+fn agent_merge_refused(e: &Env, actor: &str, why: &str) {
+    let o = e.run(actor, &["pr", "agent-merge", PR7, "--head", HEAD]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success(), "{why}: merged");
+    assert!(err.contains(why), "{why}: {err}");
+    assert!(
+        !e.gh_calls().contains("pr merge"),
+        "{why}: {}",
+        e.gh_calls()
+    );
+    let st = e.state();
+    assert!(
+        st.list(Collection::Prs)[0].get("agent_merge").is_none(),
+        "{why}: recorded a merge"
+    );
+}
+
+#[test]
+fn pr_add_gives_protected_workflow_and_agent_rules_prs_to_the_domain_only_with_their_files() {
+    let e = Env::new();
+    github_pr(&e, HEAD, "", false);
+    let add = |n: u64, files: &[&str]| {
+        agent_files(&e, files);
+        let url = format!("https://github.com/o/r/pull/{n}");
+        let mut args = vec!["pr", "add", url.as_str(), "--class", "protected"];
+        for f in files {
+            args.extend(["--file", f]);
+        }
+        e.ok("central", &args)
+    };
+    let wf = add(1, &[".github/workflows/ci.yml"]);
+    assert_eq!(wf["merged_by"], "domain", "{wf}");
+    assert_eq!(wf["agent_merge_needs"]["needs_review"], true, "{wf}");
+    assert_eq!(wf["agent_merge_needs"]["needs_checks"], true, "{wf}");
+    assert_eq!(add(2, &["AGENTS.md"])["merged_by"], "domain");
+    assert_eq!(
+        add(3, &[])["merged_by"],
+        "user",
+        "no file list stays the person's"
+    );
+    let hooks = add(4, &[".github/workflows/ci.yml", ".githooks/pre-commit"]);
+    assert_eq!(hooks["merged_by"], "user");
+    assert!(hooks.get("agent_merge_needs").is_none());
+    assert_eq!(
+        add(5, &[".github/workflows/ci.yml", "LICENSE"])["merged_by"],
+        "user"
+    );
+    let grown = add(1, &[".github/workflows/ci.yml", "src/main.rs"]);
+    assert_eq!(
+        grown["merged_by"], "user",
+        "a re-add replaces the file list"
+    );
+    let bare = add(2, &[]);
+    assert_eq!(
+        bare["merged_by"], "user",
+        "a re-add without files drops them"
+    );
+    assert!(bare.get("files").is_none(), "{bare}");
+
+    agent_files(&e, &[".githooks/pre-commit"]);
+    let claimed = e.ok(
+        "central",
+        &[
+            "pr",
+            "add",
+            "https://github.com/o/r/pull/6",
+            "--class",
+            "protected",
+            "--file",
+            "AGENTS.md",
+        ],
+    );
+    assert_eq!(
+        claimed["merged_by"], "user",
+        "GitHub's list, not the claim: {claimed}"
+    );
+    assert_eq!(
+        claimed["files"],
+        json!([".githooks/pre-commit"]),
+        "{claimed}"
+    );
+    fs::remove_file(e.dir.join("gh/files.tsv")).unwrap();
+    let unread = e.ok(
+        "central",
+        &[
+            "pr",
+            "add",
+            "https://github.com/o/r/pull/7",
+            "--class",
+            "protected",
+            "--file",
+            "AGENTS.md",
+        ],
+    );
+    assert_eq!(unread["merged_by"], "user", "{unread}");
+    assert!(unread["files_unverified"].is_string(), "{unread}");
+    assert!(unread.get("files").is_none(), "{unread}");
+}
+
+#[test]
+fn an_agent_merges_a_carve_out_pr_only_green_and_reviewed_independently_at_its_head() {
+    let e = Env::new();
+    carve_out_pr(&e, &[".github/workflows/ci.yml"]);
+    agent_merge_refused(&e, "domain/api", "needs_review");
+
+    let own = e.run(
+        "domain/api",
+        &["pr", "review", PR7, "--head", HEAD, "--clean"],
+    );
+    assert!(!own.status.success(), "the owner can't review its own PR");
+    let other = "b".repeat(40);
+    e.ok(
+        "domain/docs",
+        &["pr", "review", PR7, "--head", &other, "--clean"],
+    );
+    agent_merge_refused(&e, "domain/api", &format!("review is of {other}"));
+
+    e.ok(
+        "domain/docs",
+        &[
+            "pr",
+            "review",
+            PR7,
+            "--head",
+            HEAD,
+            "--findings",
+            "pins a mutable tag",
+        ],
+    );
+    agent_merge_refused(&e, "domain/api", "has findings");
+    e.ok(
+        "domain/docs",
+        &["pr", "review", PR7, "--head", HEAD, "--clean"],
+    );
+
+    agent_merge_refused(&e, "domain/docs", "doesn't own");
+    red_check(&e);
+    agent_merge_refused(&e, "domain/api", "needs_checks");
+    fs::remove_file(e.dir.join("gh/checks.json")).unwrap();
+
+    github_pr(&e, &other, "", true);
+    agent_files(&e, &[".github/workflows/ci.yml"]);
+    agent_merge_refused(&e, "domain/api", "head moved");
+    github_pr(&e, HEAD, "", true);
+
+    agent_files(&e, &[".github/workflows/ci.yml", ".githooks/pre-push"]);
+    agent_merge_refused(&e, "domain/api", ".githooks/pre-push");
+    agent_files(&e, &[".github/workflows/ci.yml\tLICENSE"]);
+    agent_merge_refused(&e, "domain/api", "LICENSE");
+    agent_files(&e, &[".github/workflows/ci.yml"]);
+    let mut pr: Value =
+        serde_json::from_str(&fs::read_to_string(e.dir.join("gh/pr.json")).unwrap()).unwrap();
+    pr["changedFiles"] = json!(2);
+    fs::write(e.dir.join("gh/pr.json"), pr.to_string()).unwrap();
+    agent_merge_refused(&e, "domain/api", "listed 1 files");
+    agent_files(&e, &[".github/workflows/ci.yml", "crates/x/AGENTS.md"]);
+    fs::write(e.dir.join("gh/type"), "symlink\n").unwrap();
+    agent_merge_refused(&e, "domain/api", "is a symlink at the head");
+    fs::write(e.dir.join("gh/type"), "file\n").unwrap();
+
+    let done = e.ok("domain/api", &["pr", "agent-merge", PR7, "--head", HEAD]);
+    assert!(
+        e.gh_calls().contains(&format!(
+            "pr merge {PR7} --squash --match-head-commit {HEAD}\n"
+        )),
+        "{}",
+        e.gh_calls()
+    );
+    assert!(!e.gh_calls().contains("--admin"));
+    let rec = e.state().list(Collection::Prs)[0]["agent_merge"].clone();
+    for r in [&rec, &done] {
+        assert_eq!(r["head"], HEAD, "{r}");
+        assert_eq!(r["reviewer"], "domain/docs", "{r}");
+        assert_eq!(r["by"], "domain/api", "{r}");
+        assert_eq!(r["sha"], MERGED_AS, "{r}");
+        assert_eq!(r["files_class"], "workflows+agent-rules", "{r}");
+        assert_eq!(r["title"], "Pin the CI action", "{r}");
+    }
+    let ev = e
+        .store()
+        .last_event("pr.agent_merge", PR7)
+        .unwrap()
+        .unwrap();
+    assert_eq!(ev.actor, "domain/api");
+    assert_eq!(ev.payload["url"], PR7);
+    assert_eq!(ev.payload["reviewer"], "domain/docs");
+}
+
+#[test]
+fn a_rerun_finishes_an_agent_merge_github_made_and_a_refused_one_leaves_no_mark() {
+    let e = Env::new();
+    carve_out_pr(&e, &[".github/workflows/ci.yml"]);
+    e.ok(
+        "domain/docs",
+        &["pr", "review", PR7, "--head", HEAD, "--clean"],
+    );
+
+    github_pr(&e, HEAD, "", false);
+    agent_files(&e, &[".github/workflows/ci.yml"]);
+    fs::write(e.dir.join("gh/merge.fail"), "").unwrap();
+    let o = e.run("domain/api", &["pr", "agent-merge", PR7, "--head", HEAD]);
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("merge refused by GitHub"));
+    assert!(
+        e.state().list(Collection::Prs)[0]
+            .get("agent_merge")
+            .is_none(),
+        "GitHub said it's still open, so no merging mark stays"
+    );
+    fs::remove_file(e.dir.join("gh/merge.fail")).unwrap();
+
+    let queued = e.run("domain/api", &["pr", "agent-merge", PR7, "--head", HEAD]);
+    assert!(!queued.status.success(), "GitHub still shows it open");
+    assert!(String::from_utf8_lossy(&queued.stderr).contains("doesn't show it merged"));
+    assert_eq!(
+        e.state().list(Collection::Prs)[0]["agent_merge"]["state"],
+        "merging",
+        "the mark stays for a rerun to finish"
+    );
+    assert!(e
+        .store()
+        .last_event("pr.agent_merge", PR7)
+        .unwrap()
+        .is_none());
+
+    e.edit(|st| {
+        st.list_mut(Collection::Prs)[0]["agent_merge"] = json!({"head": HEAD,
+            "reviewer": "domain/docs", "review_event": 1, "by": "domain/api",
+            "at": "2026-12-16T00:00:00+00:00", "state": "merging"});
+        st.list_mut(Collection::Prs)[0]["state"] = json!("merged");
+    });
+    github_pr(&e, HEAD, "", true);
+    agent_files(&e, &[".github/workflows/ci.yml"]);
+    let calls = e.gh_calls().matches("pr merge").count();
+    let done = e.ok("domain/api", &["pr", "agent-merge", PR7, "--head", HEAD]);
+    assert_eq!(
+        e.gh_calls().matches("pr merge").count(),
+        calls,
+        "a merge GitHub already made isn't asked again"
+    );
+    assert_eq!(done["state"], "merged", "{done}");
+    assert_eq!(done["sha"], MERGED_AS, "{done}");
+    assert_eq!(done["reviewer"], "domain/docs", "{done}");
+    let rec = e.state().list(Collection::Prs)[0]["agent_merge"].clone();
+    assert_eq!(rec["state"], "merged", "{rec}");
+    let again = e.ok("domain/api", &["pr", "agent-merge", PR7, "--head", HEAD]);
+    assert_eq!(
+        again["sha"], MERGED_AS,
+        "a finished record reruns as a no-op"
+    );
+    let n = e.store().events(Some("pr.agent_merge"), 0).unwrap().len();
+    assert_eq!(n, 1, "one event for the merge");
+}
+
+#[test]
+fn the_reviewer_never_merges_and_a_push_out_of_the_carve_out_returns_it_to_the_person() {
+    let e = Env::new();
+    carve_out_pr(&e, &[".github/workflows/ci.yml"]);
+    e.ok("central", &["pr", "review", PR7, "--head", HEAD, "--clean"]);
+    agent_merge_refused(&e, "central", "reviewer can't also merge");
+
+    e.ok(
+        "domain/docs",
+        &["pr", "review", PR7, "--head", HEAD, "--clean"],
+    );
+    agent_files(&e, &[".github/workflows/ci.yml", "src\\main.rs"]);
+    agent_merge_refused(&e, "domain/api", "src\\main.rs");
+    assert!(
+        e.state().list(Collection::Prs)[0].get("files").is_none(),
+        "the PR is the person's again"
+    );
+}
+
+#[test]
+fn a_guarded_or_unlisted_protected_pr_is_never_agent_merged() {
+    let e = Env::new();
+    carve_out_pr(&e, &[".github/workflows/ci.yml"]);
+    e.ok(
+        "domain/docs",
+        &["pr", "review", PR7, "--head", HEAD, "--clean"],
+    );
+    e.edit(|st| {
+        st.list_mut(Collection::Prs)[0]["user_class"] = json!("guarded");
+    });
+    agent_merge_refused(&e, "domain/api", "the person's to merge");
+    e.edit(|st| {
+        st.list_mut(Collection::Prs)[0]
+            .as_object_mut()
+            .unwrap()
+            .shift_remove("user_class");
+        st.meta.insert("merge".into(), json!("person"));
+    });
+    agent_merge_refused(&e, "domain/api", "the person's to merge");
+}
+
+#[test]
+fn the_page_lists_what_agents_merged_since_the_merged_window_opened() {
+    let e = Env::new();
+    let before = e.serve().get("/");
+    assert!(!before.text.contains("sec:agent-merged"), "{}", before.text);
+    e.edit(|st| {
+        st.list_mut(Collection::Prs)
+            .push(json!({"url": PR7, "repo": "o/r", "number": 7,
+            "added": "2026-12-10T00:00:00+00:00", "domain": "api", "class": "protected",
+            "agent_merge": {"head": HEAD, "reviewer": "domain/docs", "by": "domain/api",
+                "at": podio_state::now(), "sha": MERGED_AS, "title": "Pin <the> CI action",
+                "files_class": "workflows"}}));
+        st.list_mut(Collection::Prs)
+            .push(json!({"url": "https://github.com/o/r/pull/8",
+            "repo": "o/r", "number": 8, "added": "2026-12-01T00:00:00+00:00", "class": "protected",
+            "agent_merge": {"head": HEAD, "reviewer": "domain/docs", "by": "central",
+                "at": "2026-12-01T00:00:00+00:00", "title": "Old", "files_class": "workflows"}}));
+    });
+    let s = e.serve();
+    let json = s.get("/cards.json");
+    let rows = json.body["page"]["agent_merged"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(rows.len(), 1, "{}", json.text);
+    assert_eq!(rows[0]["subject"], "pr:o/r#7");
+    assert_eq!(rows[0]["reviewer"], "domain/docs");
+    assert_eq!(rows[0]["head"], &HEAD[..7]);
+    let page = s.get("/");
+    for want in [
+        "data-key=\"sec:agent-merged\"",
+        "Merged by agents <span class=\"count\">1</span>",
+        "o/r#7 Pin &lt;the&gt; CI action",
+        "reviewed by domain/docs at <code>aaaaaaa</code>",
+    ] {
+        assert!(page.text.contains(want), "{want}: {}", page.text);
+    }
+    assert!(!page.text.contains("Old</a>"));
+    assert!(!page.text.contains(" style=") && !page.text.contains("onclick="));
 }
 
 #[test]

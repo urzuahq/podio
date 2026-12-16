@@ -886,6 +886,49 @@ fn merged_html(m: &Value) -> String {
     )
 }
 
+/// The daily digest of protected PRs agents merged, absent when there were none.
+fn agent_merged_html(doc: &Value) -> String {
+    let rows: Vec<&Value> = doc
+        .get("agent_merged")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .collect();
+    if rows.is_empty() {
+        return String::new();
+    }
+    let mut h = format!(
+        "<section><details class=\"fold\" data-key=\"sec:agent-merged\" open><summary><h2>Merged by agents <span class=\"count\">{}</span></h2></summary><p class=\"muted\">since {}: protected workflow and agent-rules PRs, each green and independently reviewed at its head</p><ul class=\"list\">",
+        rows.len(),
+        when(doc, "merged_since")
+    );
+    for m in rows {
+        let name = s(m, "subject").trim_start_matches("pr:").to_string();
+        let title = s(m, "title");
+        let label = if title.is_empty() {
+            name.clone()
+        } else {
+            format!("{name} {title}")
+        };
+        let u = s(m, "url");
+        let t = if u.is_empty() {
+            esc(&label)
+        } else {
+            link(u, &label)
+        };
+        let _ = write!(
+            h,
+            "<li><span class=\"kind\">{}</span>{t} — reviewed by {} at <code>{}</code> <span class=\"muted\">{}</span></li>",
+            esc(s(m, "files_class")),
+            esc(s(m, "reviewer")),
+            esc(s(m, "head")),
+            when(m, "at")
+        );
+    }
+    h.push_str("</ul></details></section>");
+    h
+}
+
 fn item_html(i: &Value) -> String {
     let title = s(i, "title");
     let title = if title.is_empty() {
@@ -1073,6 +1116,7 @@ fn page_at(
         h.push_str(&merged_html(m));
     }
     h.push_str("</ul></details></section>");
+    h.push_str(&agent_merged_html(doc));
     h.push_str(&status::before_domains(status));
     if !domains.is_empty() {
         let _ = write!(h, "<section><details class=\"uk-disclosure fold\" data-key=\"sec:domains\" open><summary>{CHEVRON}<h2>With the domains</h2></summary>");

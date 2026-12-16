@@ -489,6 +489,28 @@ fn gate_of(pr: &Value, repo: &str, cfg: &Config) -> Value {
     })
 }
 
+/// The digest of PRs agents merged under the protected carve-out since `from`, newest first.
+fn agent_merged(st: &State, from: i64, now: i64) -> Vec<Value> {
+    let mut rows: Vec<(i64, Value)> = st
+        .list(Collection::Prs)
+        .iter()
+        .filter_map(|p| {
+            let m = p.get("agent_merge").filter(|m| m["state"] != "merging")?;
+            let at = epoch(m.get("at")).filter(|t| *t >= from && *t <= now)?;
+            let head = text(m, "head").unwrap_or_default();
+            Some((
+                at,
+                json!({"subject": pr_subject(text(p, "url").unwrap_or_default()),
+                    "url": p.get("url"), "title": m.get("title").or_else(|| p.get("title")),
+                    "reviewer": m.get("reviewer"), "head": head.get(..7).unwrap_or(head),
+                    "files_class": m.get("files_class"), "at": clock::iso(at)}),
+            ))
+        })
+        .collect();
+    rows.sort_by(|a, b| b.0.cmp(&a.0));
+    rows.into_iter().map(|(_, v)| v).collect()
+}
+
 fn epoch(v: Option<&Value>) -> Option<i64> {
     v.and_then(Value::as_str).and_then(clock::parse)
 }
@@ -1059,6 +1081,7 @@ pub(crate) fn build_from(
     }
     let mut merged = std::mem::take(&mut scan.merged);
     merged.sort_by(|a, b| b.0.cmp(&a.0));
+    let agent_merged = agent_merged(st, scan.merged_from, now);
     let mut o = Map::new();
     if let Some(why) = github.get("reason").and_then(Value::as_str) {
         o.insert("status".into(), json!("partial"));
@@ -1083,6 +1106,9 @@ pub(crate) fn build_from(
         Value::Array(merged.into_iter().map(|(_, v)| v).collect()),
     );
     o.insert("merged_since".into(), json!(clock::iso(scan.merged_from)));
+    if !agent_merged.is_empty() {
+        o.insert("agent_merged".into(), Value::Array(agent_merged));
+    }
     o.insert(
         "domain_items".into(),
         Value::Array(

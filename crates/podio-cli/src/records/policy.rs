@@ -41,8 +41,11 @@ pub(super) fn merged_by(st: &State, pr: &Value) -> &'static str {
         .iter()
         .filter_map(|k| text(pr, k))
         .any(|c| held.iter().any(|g| g == c));
-    if guarded || merge == "person" {
+    if merge == "person" {
         return "user";
+    }
+    if guarded {
+        return if carved_out(st, pr) { "domain" } else { "user" };
     }
     if merge == "auto" {
         let approvals = pr
@@ -66,6 +69,80 @@ pub(super) fn merged_by(st: &State, pr: &Value) -> &'static str {
     }
 }
 
+/// Whether a changed path is one an agent may merge under the carve-out: a GitHub Actions
+/// workflow, or an agent-rules doc (`AGENTS.md` or `CLAUDE.md` at any depth).
+pub(crate) fn agent_rules_path(path: &str) -> bool {
+    let segments: Vec<&str> = path.split('/').collect();
+    if path.is_empty()
+        || path.starts_with('/')
+        || segments
+            .iter()
+            .any(|s| s.is_empty() || *s == "." || *s == "..")
+    {
+        return false;
+    }
+    let workflow = segments.len() > 2 && segments[0] == ".github" && segments[1] == "workflows";
+    workflow || matches!(segments.last(), Some(&("AGENTS.md" | "CLAUDE.md")))
+}
+
+/// What a carve-out PR's files are: `workflows`, `agent-rules`, or both joined by `+`.
+pub(crate) fn files_class(paths: &[String]) -> String {
+    let wf = paths.iter().any(|p| p.starts_with(".github/workflows/"));
+    let rules = paths.iter().any(|p| !p.starts_with(".github/workflows/"));
+    match (wf, rules) {
+        (true, true) => "workflows+agent-rules",
+        (true, false) => "workflows",
+        _ => "agent-rules",
+    }
+    .to_string()
+}
+
+/// Whether the PR's classes allow an agent merge: `protected` among them and no other guarded
+/// class, known, not `unknown`, and the scope's merge policy isn't `person`. Any other PR merges
+/// under the normal policy, never through the carve-out.
+pub(crate) fn agent_mergeable_classes(st: &State, pr: &Value) -> bool {
+    let merge = st.meta.get("merge").and_then(Value::as_str);
+    let classes: Vec<&str> = ["class", "user_class"]
+        .iter()
+        .filter_map(|k| text(pr, k))
+        .filter(|c| !c.is_empty())
+        .collect();
+    let held = super::page::guarded(st);
+    merge != Some("person")
+        && classes.contains(&"protected")
+        && text(pr, "class").is_some_and(|c| !c.is_empty() && c != "unknown")
+        && !classes.contains(&"unknown")
+        && classes
+            .iter()
+            .all(|c| *c == "protected" || !held.iter().any(|g| g == c))
+}
+
+/// Whether a guarded PR is one agents merge: its classes allow it and every file it changes, as
+/// recorded on the PR, is a workflow or an agent-rules doc. No recorded file list is no carve-out.
+pub(crate) fn carved_out(st: &State, pr: &Value) -> bool {
+    let files: Option<Vec<&str>> = pr
+        .get("files")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+        .and_then(|a| a.iter().map(Value::as_str).collect());
+    agent_mergeable_classes(st, pr) && files.is_some_and(|f| f.iter().all(|p| agent_rules_path(p)))
+}
+
+/// Why `reviewer` can't give the independent review of `pr`, or None: only central or a domain
+/// may, and not the domain that owns the PR (central when none does) or the one that handed it
+/// over. A task is its domain's worker, so it never reviews.
+pub(crate) fn not_independent(reviewer: &str, pr: &Value) -> Option<String> {
+    if !(reviewer == "central" || reviewer.starts_with("domain/")) {
+        return Some(format!("{reviewer} isn't central or a domain"));
+    }
+    let owner = text(pr, "domain")
+        .filter(|d| !d.is_empty())
+        .map_or_else(|| "central".to_string(), |d| format!("domain/{d}"));
+    let handed = text(pr, "handed_by").map(|d| format!("domain/{d}"));
+    (reviewer == owner || handed.as_deref() == Some(reviewer))
+        .then(|| format!("{reviewer} owns or wrote this PR"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -83,5 +160,91 @@ mod tests {
         let marked =
             json!({"class": "engine", "user_class": "protected", "garita": {"approvals": 0}});
         assert_eq!(merged_by(&st, &marked), "user");
+        let hooks = json!({"class": "protected", "files": [".githooks/pre-commit"]});
+        assert_eq!(merged_by(&st, &hooks), "user");
+    }
+
+    fn with_files(class: &str, files: &[&str]) -> Value {
+        json!({"class": class, "files": files, "garita": {"approvals": 1}})
+    }
+
+    #[test]
+    fn protected_workflow_and_agent_rules_prs_are_the_agents() {
+        let st = State::default();
+        let by = |class: &str, files: &[&str]| merged_by(&st, &with_files(class, files));
+        assert_eq!(by("protected", &[".github/workflows/ci.yml"]), "domain");
+        assert_eq!(by("protected", &["AGENTS.md"]), "domain");
+        assert_eq!(
+            by("protected", &["crates/x/CLAUDE.md", "AGENTS.md"]),
+            "domain"
+        );
+        assert_eq!(
+            by(
+                "protected",
+                &[".github/workflows/ci.yml", ".githooks/pre-push"]
+            ),
+            "user"
+        );
+        assert_eq!(
+            by("protected", &[".github/workflows/ci.yml", "LICENSE"]),
+            "user"
+        );
+        assert_eq!(
+            by(
+                "protected",
+                &[".github/workflows/ci.yml", "docs/decisions/0001-x.md"]
+            ),
+            "user"
+        );
+        assert_eq!(by("protected", &[".github/CODEOWNERS"]), "user");
+        assert_eq!(
+            by("protected", &[".github/workflows/../CODEOWNERS"]),
+            "user"
+        );
+        assert_eq!(by("protected", &["AGENTS.md.bak"]), "user");
+        assert_eq!(by("protected", &[]), "user");
+        assert_eq!(merged_by(&st, &json!({"class": "protected"})), "user");
+        assert_eq!(by("guarded", &[".github/workflows/ci.yml"]), "user");
+        assert!(
+            !agent_mergeable_classes(&st, &with_files("engine", &[".github/workflows/ci.yml"])),
+            "a PR outside the guarded classes merges under the normal policy, not the carve-out"
+        );
+        let both = json!({"class": "protected", "user_class": "guarded",
+            "files": [".github/workflows/ci.yml"]});
+        assert_eq!(merged_by(&st, &both), "user");
+        let mut person = State::default();
+        person.meta.insert("merge".into(), json!("person"));
+        assert_eq!(
+            merged_by(&person, &with_files("protected", &["AGENTS.md"])),
+            "user"
+        );
+        let mut extra = State::default();
+        extra.meta.insert("guard".into(), json!(["infra"]));
+        let infra = json!({"class": "protected", "user_class": "infra", "files": ["AGENTS.md"]});
+        assert_eq!(merged_by(&extra, &infra), "user");
+    }
+
+    #[test]
+    fn the_review_must_come_from_an_agent_other_than_the_prs_owner() {
+        let pr = json!({"domain": "web", "handed_by": "api"});
+        assert!(not_independent("domain/docs", &pr).is_none());
+        assert!(not_independent("task/r1", &pr).is_some());
+        assert!(not_independent("central", &pr).is_none());
+        assert!(not_independent("domain/web", &pr).is_some());
+        assert!(not_independent("domain/api", &pr).is_some());
+        assert!(not_independent("user/me", &pr).is_some());
+        assert!(not_independent("kit/page", &pr).is_some());
+        assert!(not_independent("central", &json!({"domain": null})).is_some());
+    }
+
+    #[test]
+    fn files_class_names_what_the_carve_out_changed() {
+        let f = |p: &[&str]| files_class(&p.iter().map(|s| (*s).to_string()).collect::<Vec<_>>());
+        assert_eq!(f(&[".github/workflows/a.yml"]), "workflows");
+        assert_eq!(f(&["AGENTS.md"]), "agent-rules");
+        assert_eq!(
+            f(&["AGENTS.md", ".github/workflows/a.yml"]),
+            "workflows+agent-rules"
+        );
     }
 }
