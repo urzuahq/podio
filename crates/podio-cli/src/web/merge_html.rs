@@ -460,7 +460,8 @@ pub(super) fn card(card: &Value) -> String {
         )
     });
     let needs_approval = is_set(m.get("needs_approval")) || c["needs_approval"] == true;
-    let green = when_green(m, Some(c));
+    let running_only = red.is_empty() && !list(&c["checks_running"]).is_empty();
+    let green = when_green(m, Some(c)) || running_only;
     if needs_approval || green {
         let aw = if at_head("awaiting") {
             Some(&m["awaiting"])

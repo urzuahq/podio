@@ -1322,9 +1322,15 @@ fn check_of(m: &Value, req: &Req, scope: &str) -> Value {
     let mut check = json!({"blocked": req.blocked, "waiting": req.waiting, "failing": req.failing,
                            "ok": req.ok, "at": now()});
     let url = text(m, "url").unwrap_or_default();
+    let pr = &req.pr;
+    let at_head = pr["headRefOid"] == head;
+    let approves = !is_set(m.get("approve_only")) && at_head;
+    let owes = approves && gh::needs_user_approval(pr, head, gh::gh_login().as_deref());
+    // Owing the approval, every red check is red until approved: Approve and merge only
+    // approves, and the guarded merge after it still refuses red.
     let clears = gh::approval_clears(url, req, &stored_clears(m));
     let red = req.checks.red_names(&clears);
-    if !red.is_empty() {
+    if !red.is_empty() && !owes {
         check["checks_red"] = json!(red);
     }
     let mut running = req.checks.running.clone();
@@ -1332,10 +1338,6 @@ fn check_of(m: &Value, req: &Req, scope: &str) -> Value {
     if !running.is_empty() {
         check["checks_running"] = json!(running);
     }
-    let pr = &req.pr;
-    let at_head = pr["headRefOid"] == head;
-    let approves = !is_set(m.get("approve_only")) && at_head;
-    let owes = approves && gh::needs_user_approval(pr, head, gh::gh_login().as_deref());
     if owes || (approves && !req.until_approval.is_empty()) {
         check["needs_approval"] = json!(true);
         let mut until = req.until_approval.clone();

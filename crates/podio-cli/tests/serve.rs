@@ -4127,7 +4127,8 @@ fn a_running_head_shows_checks_running_and_a_merge_is_refused() {
     let c = checked_card(&s, &format!("todo:{id}"));
     assert_eq!(c["merge_check"]["checks_running"], json!(["e2e"]), "{c}");
     let page = s.get("/").text;
-    assert!(page.contains(">checks running<"), "{page}");
+    assert!(page.contains("Merge when green r#7"), "{page}");
+    assert!(merge_button(&page, id, "approve-merge").is_some(), "{page}");
     assert!(merge_button(&page, id, "merge").is_none(), "{page}");
     assert!(!page.contains("Merge anyway"), "{page}");
     for over in [false, true] {
@@ -4206,6 +4207,32 @@ fn approve_merge_approves_at_the_head_and_leaves_the_merge_to_the_watch() {
         s.step_up(&mut a, "/approve-merge", &again),
     );
     assert_eq!(r.status, 409, "already approved: {}", r.text);
+}
+
+#[test]
+fn an_owed_approval_on_a_red_head_offers_approve_and_merge_and_merges_only_once_green() {
+    let e = Env::new();
+    github_pr(&e, HEAD, "REVIEW_REQUIRED", false);
+    red_check(&e);
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+    let (s, mut a) = signed_in(&e);
+    let c = checked_card(&s, &format!("todo:{id}"));
+    assert_eq!(c["merge_check"]["needs_approval"], true, "{c}");
+    assert!(c["merge_check"].get("checks_red").is_none(), "{c}");
+    let page = s.get("/").text;
+    assert!(page.contains("Red until approved: ci (failure)."), "{page}");
+    assert!(merge_button(&page, id, "approve-merge").is_some(), "{page}");
+    assert!(merge_button(&page, id, "merge").is_none(), "{page}");
+
+    let card = s.card_id(&format!("todo:{id}"));
+    let body = json!({"todo": id.to_string(), "head": HEAD, "card": card});
+    let r = s.post("/approve-merge", s.step_up(&mut a, "/approve-merge", &body));
+    assert_eq!(r.status, 202, "{}", r.text);
+    assert!(!e.gh_calls().contains("pr merge"), "{}", e.gh_calls());
+    let body = merge_body(&s, id, HEAD, false);
+    let r = s.post("/merge", s.step_up(&mut a, "/merge", &body));
+    assert_eq!(r.status, 409, "{}", r.text);
+    assert!(!e.gh_calls().contains("pr merge"), "{}", e.gh_calls());
 }
 
 /// The card's merge button for `action`, as the server rendered it.
