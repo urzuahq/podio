@@ -495,7 +495,7 @@ fn agent_merged(st: &State, from: i64, now: i64) -> Vec<Value> {
         .list(Collection::Prs)
         .iter()
         .filter_map(|p| {
-            let m = p.get("agent_merge")?;
+            let m = p.get("agent_merge").filter(|m| m["state"] != "merging")?;
             let at = epoch(m.get("at")).filter(|t| *t >= from && *t <= now)?;
             let head = text(m, "head").unwrap_or_default();
             Some((

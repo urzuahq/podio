@@ -1160,15 +1160,49 @@ fn pr_paths(repo: &str, number: &str, expected: Option<u64>) -> Result<Vec<Strin
     Ok(paths)
 }
 
-/// Merges `url` at `head` for an agent, never with an override or an approval of its own: only
+/// Merges `url` at `head` for an agent, never with an override or an approval of its own. When
+/// `resuming` a run that marked the PR merging and GitHub already merged it at `head`, it checks
+/// the files and reports that merge instead. Otherwise it merges only
 /// when the PR is open at `head` on the default branch, every required check is green, GitHub
 /// asks no review it lacks, and `allowed` accepts every path it changes.
-pub(crate) fn agent_merge(
+pub(crate) fn agent_merge_ready(
     url: &str,
     head: &str,
     allowed: fn(&str) -> bool,
-) -> Result<AgentMerged, String> {
+    resuming: bool,
+) -> Result<AgentStep, String> {
     let (repo, number) = repo_of(url).ok_or("not a GitHub PR URL")?;
+    let inside = |files: Vec<String>| {
+        let outside: Vec<&str> = files
+            .iter()
+            .map(String::as_str)
+            .filter(|p| !allowed(p))
+            .collect();
+        if outside.is_empty() {
+            Ok(files)
+        } else {
+            Err(format!(
+                "changes paths outside the carve-out: {}",
+                outside.join(", ")
+            ))
+        }
+    };
+    if resuming {
+        let ms = merge_state(url);
+        if ms.state.as_deref() == Some("MERGED") {
+            if ms.head.as_deref() != Some(head) {
+                return Err("GitHub merged it at another head".into());
+            }
+            let (ok, so, se) = gh(&["pr", "view", url, "--json", "title,changedFiles"]);
+            let pr = json_of(ok, &so).ok_or(format!("can't read the merged PR: {se}"))?;
+            let files = inside(pr_paths(&repo, &number, pr["changedFiles"].as_u64())?)?;
+            return Ok(AgentStep::Done(AgentMerged {
+                sha: ms.sha,
+                title: text(&pr, "title").map(str::to_string),
+                files,
+            }));
+        }
+    }
     let req = requirements(url, head);
     if !req.blocked.is_empty() {
         return Err(format!("not mergeable: {}", req.blocked.join(", ")));
@@ -1185,31 +1219,54 @@ pub(crate) fn agent_merge(
     if let Some(base) = stacked_on(&req.pr)? {
         return Err(format!("stacked on {base}"));
     }
-    let files = pr_paths(&repo, &number, req.pr["changedFiles"].as_u64())?;
-    let outside: Vec<&str> = files
-        .iter()
-        .map(String::as_str)
-        .filter(|p| !allowed(p))
-        .collect();
-    if !outside.is_empty() {
-        return Err(format!(
-            "changes paths outside the carve-out: {}",
-            outside.join(", ")
-        ));
-    }
-    let flag = merge_method(&repo)?;
+    let files = inside(pr_paths(&repo, &number, req.pr["changedFiles"].as_u64())?)?;
+    Ok(AgentStep::Ready {
+        flag: merge_method(&repo)?,
+        title: text(&req.pr, "title").map(str::to_string),
+        files,
+    })
+}
+
+/// Whether GitHub shows `url` merged at `head`.
+pub(crate) fn merged_at(url: &str, head: &str) -> bool {
+    let ms = merge_state(url);
+    ms.state.as_deref() == Some("MERGED") && ms.head.as_deref() == Some(head)
+}
+
+/// Where an agent merge stands once checked: GitHub already merged it at the head, or every check
+/// passed and it merges with `flag`.
+pub(crate) enum AgentStep {
+    Done(AgentMerged),
+    Ready {
+        flag: &'static str,
+        title: Option<String>,
+        files: Vec<String>,
+    },
+}
+
+/// Asks GitHub to merge `url` at `head`, as [`agent_merge_ready`] found it ready. On an error,
+/// whether GitHub shows it merged anyway.
+pub(crate) fn agent_merge_now(
+    url: &str,
+    head: &str,
+    flag: &str,
+    title: Option<String>,
+    files: Vec<String>,
+) -> Result<AgentMerged, (String, bool)> {
     let (ok, _, se) = gh_long(&["pr", "merge", url, flag, "--match-head-commit", head]);
-    if !ok {
-        return Err(if se.is_empty() {
-            "gh pr merge failed".into()
+    let ms = merge_state(url);
+    let merged = ms.state.as_deref() == Some("MERGED") && ms.head.as_deref() == Some(head);
+    if !ok && !merged {
+        let why = if se.is_empty() {
+            "gh pr merge failed".to_string()
         } else {
             se
-        });
+        };
+        return Err((why, ms.state.is_none()));
     }
-    let ms = merge_state(url);
     Ok(AgentMerged {
-        sha: ms.sha.filter(|_| ms.state.as_deref() == Some("MERGED")),
-        title: text(&req.pr, "title").map(str::to_string),
+        sha: ms.sha.filter(|_| merged),
+        title,
         files,
     })
 }

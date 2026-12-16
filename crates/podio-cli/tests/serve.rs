@@ -5416,6 +5416,58 @@ fn an_agent_merges_a_carve_out_pr_only_green_and_reviewed_independently_at_its_h
 }
 
 #[test]
+fn a_rerun_finishes_an_agent_merge_github_made_and_a_refused_one_leaves_no_mark() {
+    let e = Env::new();
+    carve_out_pr(&e, &[".github/workflows/ci.yml"]);
+    e.ok(
+        "domain/docs",
+        &["pr", "review", PR7, "--head", HEAD, "--clean"],
+    );
+
+    github_pr(&e, HEAD, "", false);
+    agent_files(&e, &[".github/workflows/ci.yml"]);
+    fs::write(e.dir.join("gh/merge.fail"), "").unwrap();
+    let o = e.run("domain/api", &["pr", "agent-merge", PR7, "--head", HEAD]);
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("merge refused by GitHub"));
+    assert!(
+        e.state().list(Collection::Prs)[0]
+            .get("agent_merge")
+            .is_none(),
+        "GitHub said it's still open, so no merging mark stays"
+    );
+    fs::remove_file(e.dir.join("gh/merge.fail")).unwrap();
+
+    e.edit(|st| {
+        st.list_mut(Collection::Prs)[0]["agent_merge"] = json!({"head": HEAD,
+            "reviewer": "domain/docs", "review_event": 1, "by": "domain/api",
+            "at": "2026-12-16T00:00:00+00:00", "state": "merging"});
+        st.list_mut(Collection::Prs)[0]["state"] = json!("merged");
+    });
+    github_pr(&e, HEAD, "", true);
+    agent_files(&e, &[".github/workflows/ci.yml"]);
+    let calls = e.gh_calls().matches("pr merge").count();
+    let done = e.ok("domain/api", &["pr", "agent-merge", PR7, "--head", HEAD]);
+    assert_eq!(
+        e.gh_calls().matches("pr merge").count(),
+        calls,
+        "a merge GitHub already made isn't asked again"
+    );
+    assert_eq!(done["state"], "merged", "{done}");
+    assert_eq!(done["sha"], MERGED_AS, "{done}");
+    assert_eq!(done["reviewer"], "domain/docs", "{done}");
+    let rec = e.state().list(Collection::Prs)[0]["agent_merge"].clone();
+    assert_eq!(rec["state"], "merged", "{rec}");
+    let again = e.ok("domain/api", &["pr", "agent-merge", PR7, "--head", HEAD]);
+    assert_eq!(
+        again["sha"], MERGED_AS,
+        "a finished record reruns as a no-op"
+    );
+    let n = e.store().events(Some("pr.agent_merge"), 0).unwrap().len();
+    assert_eq!(n, 1, "one event for the merge");
+}
+
+#[test]
 fn a_guarded_or_unlisted_protected_pr_is_never_agent_merged() {
     let e = Env::new();
     carve_out_pr(&e, &[".github/workflows/ci.yml"]);

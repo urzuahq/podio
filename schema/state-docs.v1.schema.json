@@ -238,6 +238,7 @@
             "review_event": {"type": "integer"},
             "by": {"type": "string", "minLength": 1},
             "at": {"$ref": "#/$defs/time"},
+            "state": {"enum": ["merging", "merged"]},
             "sha": {"type": ["string", "null"]},
             "title": {"type": ["string", "null"]},
             "files_class": {"enum": ["workflows", "agent-rules", "workflows+agent-rules"]},

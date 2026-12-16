@@ -14,7 +14,7 @@ use super::policy::{
     agent_mergeable_classes, agent_rules_path, carved_out, files_class, merged_by, not_independent,
 };
 use crate::scope::Ctx;
-use crate::web::merge_gh::{hold_handoff, Withdrawn};
+use crate::web::merge_gh::{self as gh, hold_handoff, Withdrawn};
 
 static PR_URL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^https://github\.com/([^/]+/[^/]+)/pull/(\d+)").expect("pattern compiles")
@@ -633,11 +633,12 @@ fn review(ctx: &Ctx, url: &str, head: &str, clean: bool, findings: Option<String
 
 /// Merges a carve-out PR at `head` for its owner, then records `agent_merge` on it and logs
 /// `pr.agent_merge`. Refuses before any GitHub write unless the latest `pr.review` is clean, at
-/// `head`, by an independent agent, and nothing holds the PR.
+/// `head`, by an independent agent, and nothing holds the PR. It marks the PR `merging` before
+/// asking GitHub, so a run cut short after GitHub merged finishes the record when run again.
 fn agent_merge(ctx: &Ctx, url: &str, head: &str) -> Res {
     full_sha(head)?;
     let actor = super::actor(ctx)?;
-    let store = ctx.open().or_else(die)?;
+    let mut store = ctx.open().or_else(die)?;
     let st = store.read()?;
     let i = find(&st, Collection::Prs, "url", url, "PR")?;
     let pr = st.list(Collection::Prs)[i].clone();
@@ -652,52 +653,122 @@ fn agent_merge(ctx: &Ctx, url: &str, head: &str) -> Res {
             "{actor} doesn't own {url}; its owner or central merges it"
         ));
     }
-    if !pr_open(&pr) {
-        return die(format!("{url} isn't open"));
+    let prior = pr
+        .get("agent_merge")
+        .filter(|m| text(m, "head") == Some(head))
+        .cloned();
+    if let Some(done) = prior
+        .as_ref()
+        .filter(|m| text(m, "state") == Some("merged"))
+    {
+        drop(st);
+        return finish_record(&mut store, &actor, url, done.clone());
     }
-    if !agent_mergeable_classes(&st, &pr) {
-        return die(format!(
-            "{url} is the person's to merge: its class, or the scope's merge policy, leaves no agent merge"
-        ));
-    }
-    let review = store.last_event("pr.review", url)?;
-    let Some(review) = review else {
-        return die("needs_review: no independent review of this PR is recorded (podio pr review)");
+    // Only a merge GitHub already made at the head skips the store's checks; anything else is checked afresh.
+    let resume = prior.filter(|_| gh::merged_at(url, head));
+    let resuming = resume.is_some();
+    let (reviewer, review_id) = if let Some(m) = &resume {
+        (
+            text(m, "reviewer").unwrap_or_default().to_string(),
+            m.get("review_event").cloned().unwrap_or(Value::Null),
+        )
+    } else {
+        if !pr_open(&pr) {
+            return die(format!("{url} isn't open"));
+        }
+        if !agent_mergeable_classes(&st, &pr) {
+            return die(format!(
+                "{url} is the person's to merge: its class, or the scope's merge policy, leaves no agent merge"
+            ));
+        }
+        let review = store.last_event("pr.review", url)?;
+        let Some(review) = review else {
+            return die(
+                "needs_review: no independent review of this PR is recorded (podio pr review)",
+            );
+        };
+        if let Some(why) = not_independent(review.actor.as_str(), &pr) {
+            return die(format!(
+                "needs_review: the latest review isn't independent: {why}"
+            ));
+        }
+        if text(&review.payload, "head") != Some(head) {
+            return die(format!(
+                "needs_review: the latest review is of {}, not {head}",
+                py_str(review.payload.get("head"))
+            ));
+        }
+        if text(&review.payload, "verdict") != Some("clean") {
+            return die("needs_review: the latest review at this head has findings");
+        }
+        let waits = super::derive::waits_on(&st, url, clock::now_secs());
+        if !waits.is_empty() {
+            return die(format!("held: {}", waits.join("; ")));
+        }
+        (review.actor.to_string(), json!(review.id))
     };
-    let reviewer = review.actor.as_str();
-    if let Some(why) = not_independent(reviewer, &pr) {
-        return die(format!(
-            "needs_review: the latest review isn't independent: {why}"
-        ));
-    }
-    if text(&review.payload, "head") != Some(head) {
-        return die(format!(
-            "needs_review: the latest review is of {}, not {head}",
-            py_str(review.payload.get("head"))
-        ));
-    }
-    if text(&review.payload, "verdict") != Some("clean") {
-        return die("needs_review: the latest review at this head has findings");
-    }
-    let waits = super::derive::waits_on(&st, url, clock::now_secs());
-    if !waits.is_empty() {
-        return die(format!("held: {}", waits.join("; ")));
-    }
     drop(st);
-    let merged = crate::web::merge_gh::agent_merge(url, head, agent_rules_path)
+    let step = gh::agent_merge_ready(url, head, agent_rules_path, resuming)
         .or_else(|e| die(format!("needs_checks: {e}")))?;
-    let record = json!({"head": head, "reviewer": reviewer, "review_event": review.id,
-        "by": actor.to_string(), "at": now(), "sha": merged.sha, "title": merged.title,
-        "files_class": files_class(&merged.files), "files": merged.files});
-    let mut event = record.clone();
-    obj(&mut event).insert("url".into(), json!(url));
-    store.append_event(&actor, "pr.agent_merge", Some(url), &event)?;
-    let mut store = store;
-    store.edit(&actor, |st| {
+    let merged = match step {
+        gh::AgentStep::Done(m) => m,
+        gh::AgentStep::Ready { flag, title, files } => {
+            let mark = json!({"head": head, "reviewer": reviewer, "review_event": review_id,
+                "by": actor.to_string(), "at": now(), "state": "merging"});
+            set_agent_merge(&mut store, &actor, url, Some(mark))?;
+            match gh::agent_merge_now(url, head, flag, title, files) {
+                Ok(m) => m,
+                Err((why, unknown)) => {
+                    // Kept while GitHub's answer is unknown, so a rerun can finish a merge that landed.
+                    if !unknown {
+                        set_agent_merge(&mut store, &actor, url, None)?;
+                    }
+                    return die(format!("needs_checks: {why}"));
+                }
+            }
+        }
+    };
+    let record = json!({"head": head, "reviewer": reviewer, "review_event": review_id,
+        "by": actor.to_string(), "at": now(), "state": "merged", "sha": merged.sha,
+        "title": merged.title, "files_class": files_class(&merged.files), "files": merged.files});
+    finish_record(&mut store, &actor, url, record)
+}
+
+/// Sets or removes the PR's `agent_merge`.
+fn set_agent_merge(
+    store: &mut podio_state::Store,
+    actor: &Actor,
+    url: &str,
+    value: Option<Value>,
+) -> Res<()> {
+    store.edit(actor, |st| {
         let i = find(st, Collection::Prs, "url", url, "PR")?;
-        obj(&mut st.list_mut(Collection::Prs)[i]).insert("agent_merge".into(), record);
+        let pr = obj(&mut st.list_mut(Collection::Prs)[i]);
+        match value {
+            Some(v) => {
+                pr.insert("agent_merge".into(), v);
+            }
+            None => {
+                pr.shift_remove("agent_merge");
+            }
+        }
         Ok(())
     })?;
+    Ok(())
+}
+
+/// Writes the merged `agent_merge` record, then logs `pr.agent_merge` unless an event for this
+/// head is already logged, so a rerun completes whichever write a failure skipped.
+fn finish_record(store: &mut podio_state::Store, actor: &Actor, url: &str, record: Value) -> Res {
+    set_agent_merge(store, actor, url, Some(record.clone()))?;
+    let mut event = record;
+    obj(&mut event).insert("url".into(), json!(url));
+    let logged = store
+        .last_event("pr.agent_merge", url)?
+        .is_some_and(|e| e.payload.get("head") == event.get("head"));
+    if !logged {
+        store.append_event(actor, "pr.agent_merge", Some(url), &event)?;
+    }
     out(&event);
     Ok(())
 }
