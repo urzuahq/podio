@@ -41,6 +41,16 @@ pub struct Event {
     pub payload: Value,
 }
 
+/// Filters for [`Store::events_tail`]; `kind_like` is a SQL `LIKE` pattern.
+#[derive(Debug, Default)]
+pub struct EventFilter<'a> {
+    pub after: i64,
+    pub since_ts: Option<&'a str>,
+    pub kind_like: Option<&'a str>,
+    pub actor: Option<&'a str>,
+    pub domain: Option<&'a str>,
+}
+
 /// An open scope store.
 #[derive(Debug)]
 pub struct Store {
@@ -397,6 +407,75 @@ impl Store {
             })
         })
         .collect()
+    }
+    /// The newest `limit` events (all when `None`) passing the filters, oldest first, with the
+    /// older store's `steward.lesson` read as `domain.lesson`. Filters and limit run in SQL, so
+    /// only the returned rows are read.
+    pub fn events_tail(
+        &self,
+        f: &EventFilter<'_>,
+        limit: Option<usize>,
+    ) -> Result<Vec<Event>, Error> {
+        let mut clauses = vec!["id > ?".to_string()];
+        let mut args: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(f.after)];
+        if let Some(ts) = f.since_ts {
+            clauses.push("ts >= ?".into());
+            args.push(Box::new(ts.to_string()));
+        }
+        if let Some(p) = f.kind_like {
+            clauses.push(
+                "(CASE WHEN kind = 'steward.lesson' THEN 'domain.lesson' ELSE kind END) LIKE ?"
+                    .into(),
+            );
+            args.push(Box::new(p.to_string()));
+        }
+        if let Some(a) = f.actor {
+            clauses.push("actor = ?".into());
+            args.push(Box::new(a.to_string()));
+        }
+        if let Some(d) = f.domain {
+            clauses.push("(key = ? OR actor = ?)".into());
+            args.push(Box::new(d.to_string()));
+            args.push(Box::new(format!("domain/{d}")));
+        }
+        let limit = limit.map_or(-1, |n| i64::try_from(n).unwrap_or(i64::MAX));
+        args.push(Box::new(limit));
+        let sql = format!(
+            "SELECT id, ts, actor, kind, key, payload FROM events WHERE {} ORDER BY id DESC LIMIT ?",
+            clauses.join(" AND ")
+        );
+        let mut q = self.conn.prepare(&sql)?;
+        let rows = q.query_map(
+            rusqlite::params_from_iter(args.iter().map(AsRef::as_ref)),
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            },
+        )?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, ts, actor, kind, key, payload) = row?;
+            out.push(Event {
+                id,
+                ts,
+                actor,
+                kind: if kind == "steward.lesson" {
+                    "domain.lesson".into()
+                } else {
+                    kind
+                },
+                key,
+                payload: loads(&payload)?,
+            });
+        }
+        out.reverse();
+        Ok(out)
     }
 }
 
