@@ -204,6 +204,9 @@ pub(super) fn run(a: Args, ctx: &Ctx) -> Res {
                 json!(pending.iter().take(20).collect::<Vec<_>>()),
             );
         }
+        if !a.approval_clears.is_empty() {
+            m.insert("approval_clears".into(), json!(a.approval_clears));
+        }
         if !cleared.is_empty() {
             m.insert("needs_approval".into(), json!(true));
             m.insert(
