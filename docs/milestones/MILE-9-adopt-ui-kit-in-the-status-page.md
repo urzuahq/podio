@@ -3,7 +3,7 @@ Stable-Id: 01M9ZS4JBX44MXP5H8R8FWX4HF
 Status: InProgress
 Phase: 10
 Track: page
-Depends-on: MILE-4
+Depends-on:
 Blocked-on:
 Target: 2027-01-08
 Priority: P1
@@ -30,4 +30,4 @@ One design system across the page and the kit's other surfaces, instead of style
 > | Date | Change | Class |
 > |---|---|---|
 > | 2026-12-16 | Initial record as Planned, P1, target 2027-01-08, against ui-kit v1.4.0, per urzuahq decision 4105 (the UI plan in message 4075). | **structural** |
-> | 2026-12-16 | Started, per urzuahq decision 4105: the maintainer asked to start MILE-9 at once against ui-kit v1.4.0, before MILE-4 closes, with the page parity tests as the guard. | **substantive** |
+> | 2026-12-16 | Started, per urzuahq decision 4105, whose recorded answer is "create as planned; start MILE-9 now against ui-kit v1.4.0". `Depends-on: MILE-4` is dropped: MILE-9 needs only the page parity tests, which are on main, not MILE-4's close. | **substantive** |
