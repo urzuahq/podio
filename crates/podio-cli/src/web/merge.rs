@@ -1413,11 +1413,19 @@ fn check_of(m: &Value, req: &Req, scope: &str) -> Value {
     let at_head = pr["headRefOid"] == head;
     let approves = !is_set(m.get("approve_only")) && at_head;
     let owes = approves && gh::needs_user_approval(pr, head, gh::gh_login().as_deref());
-    // Owing the approval, every red check is red until approved: Approve and merge only
-    // approves, and the guarded merge after it still refuses red.
-    let clears = gh::approval_clears(url, req, &stored_clears(m));
+    let mut clears = gh::approval_clears(url, req, &stored_clears(m));
+    // `ready` vetted `red` as cleared by approval; only the card shows it so, not the merge guard.
+    if owes && is_set(m.get("needs_approval")) {
+        clears.extend(
+            m["red"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|x| x.as_str().map(str::to_string)),
+        );
+    }
     let red = req.checks.red_names(&clears);
-    if !red.is_empty() && !owes {
+    if !red.is_empty() {
         check["checks_red"] = json!(red);
     }
     let mut running = req.checks.running.clone();
