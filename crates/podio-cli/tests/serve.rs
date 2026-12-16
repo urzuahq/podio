@@ -29,6 +29,9 @@ d="$FAKE_GH_DIR"
 echo "$*" >> "$d/calls"
 echo "${GH_TOKEN:-none} $1 $2" >> "$d/tokens"
 [ -n "$GH_TOKEN" ] && [ -e "$d/token-403" ] && { echo "gh: Resource not accessible by integration (HTTP 403)" >&2; exit 1; }
+k="$1+$2"
+[ -e "$d/limit.$k" ] && { [ -e "$d/limit.$k.out" ] && cat "$d/limit.$k.out"; cat "$d/limit.$k" >&2; exit 1; }
+case "$1 $2" in "pr merge"|"api -X") date +%s%N >> "$d/writes" ;; esac
 case "$1 $2" in
   "api rate_limit") [ -e "$d/rate.json" ] && { cat "$d/rate.json"; exit 0; }; exit 1 ;;
   "api graphql") case "$*" in *isInMergeQueue*) cat "$d/mergestate.json" ;; *) cat "$d/graphql.json" ;; esac; exit 0 ;;
@@ -5346,4 +5349,346 @@ fn a_skill_launch_is_approved_only_on_a_fresh_step_up_while_its_files_match_the_
     fs::write(&vars, r#"{"DOMAIN": "rel"}"#).unwrap();
     let r = s.post("/answer", s.step_up(&mut a, "/answer", &body));
     assert_eq!(r.status, 200, "{}", r.text);
+}
+
+const PRIMARY_LIMIT: &str = "GraphQL: API rate limit already exceeded for user ID 1.";
+
+fn now_secs() -> i64 {
+    i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+    )
+    .unwrap()
+}
+
+/// Makes the fake gh refuse `call` (its first two words joined by `+`) for a rate limit.
+fn limit(e: &Env, call: &str, stderr: &str, stdout: &str) {
+    fs::write(e.dir.join(format!("gh/limit.{call}")), stderr).unwrap();
+    fs::write(e.dir.join(format!("gh/limit.{call}.out")), stdout).unwrap();
+}
+
+/// Lifts every rate limit: the fake gh's and the one podio recorded.
+fn lift_limits(e: &Env) {
+    for f in fs::read_dir(e.dir.join("gh")).unwrap().flatten() {
+        if f.file_name().to_string_lossy().starts_with("limit.") {
+            fs::remove_file(f.path()).unwrap();
+        }
+    }
+    let _ = fs::remove_file(e.dir.join("home/.cache/podio/gh-limit.json"));
+}
+
+/// GitHub's spent GraphQL budget, resetting in `secs`.
+fn spent(e: &Env, secs: i64) {
+    let r = json!({"resources": {"graphql": {"remaining": 0, "limit": 5000, "reset": now_secs() + secs},
+                                 "core": {"remaining": 4000, "limit": 5000, "reset": now_secs() + 3600}}});
+    fs::write(e.dir.join("gh/rate.json"), r.to_string()).unwrap();
+}
+
+fn rate_held(e: &Env, id: i64) -> Value {
+    todo_of(e, id)["merge"]["rate_limited"].clone()
+}
+
+fn iso_secs(iso: &str) -> i64 {
+    chrono::DateTime::parse_from_rfc3339(iso)
+        .unwrap()
+        .timestamp()
+}
+
+/// A Merge card checked, then queued by a tap GitHub's primary limit refused.
+fn queued_merge(e: &Env) -> (Server, WebauthnAuthenticator<SoftPasskey>, i64) {
+    github_pr(e, HEAD, "APPROVED", true);
+    let id = merge_todo(e, 7, HEAD, "standard", &json!({}));
+    e.thread("api", "domain", "here");
+    let (s, mut a) = signed_in_with(e, &[("PODIO_MERGE_WATCH_EVERY", "1")]);
+    checked_card(&s, &format!("todo:{id}"));
+    limit(e, "pr+view", PRIMARY_LIMIT, "");
+    spent(e, 2);
+    let body = merge_body(&s, id, HEAD, false);
+    let r = s.post("/merge", s.step_up(&mut a, "/merge", &body));
+    assert_eq!(r.status, 202, "{}", r.text);
+    assert_eq!(r.body["rate_limited"], true, "{}", r.text);
+    assert!(
+        r.body["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("Queued: GitHub limit, retrying at "),
+        "{}",
+        r.text
+    );
+    (s, a, id)
+}
+
+#[test]
+fn a_merge_github_rate_limits_is_queued_then_merged_once_the_limit_lifts() {
+    let e = Env::new();
+    let (s, mut a, id) = queued_merge(&e);
+    assert!(!e.gh_calls().contains("pr merge"), "{}", e.gh_calls());
+    let held = rate_held(&e, id);
+    assert_eq!(held["action"], "merge", "{held}");
+    assert_eq!(held["head"], HEAD, "{held}");
+    assert_eq!(held["by"], ME, "{held}");
+    assert_eq!(held["attempts"], 1, "{held}");
+    assert!(
+        held["reason"].as_str().unwrap().contains("rate limit"),
+        "{held}"
+    );
+    assert!(todo_of(&e, id)["done_at"].is_null());
+    assert_eq!(
+        e.store()
+            .events(Some("merge.rate_limited"), 0)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(e
+        .store()
+        .events(Some("merge.failed"), 0)
+        .unwrap()
+        .is_empty());
+    assert!(eventually(|| s
+        .get("/")
+        .text
+        .contains("Queued: GitHub limit, retrying at ")));
+    let page = s.get("/cards.json");
+    assert_eq!(
+        page.body["page"]["github"]["paused"], "rate limit",
+        "{}",
+        page.text
+    );
+
+    let again = merge_body(&s, id, HEAD, false);
+    let r = s.post("/merge", s.step_up(&mut a, "/merge", &again));
+    assert_eq!(r.status, 409, "a second tap while queued: {}", r.text);
+    assert!(r.text.contains("already queued"), "{}", r.text);
+
+    lift_limits(&e);
+    fs::remove_file(e.dir.join("gh/rate.json")).unwrap();
+    assert!(
+        eventually(|| todo_of(&e, id)["done_at"].is_string()),
+        "{}",
+        todo_of(&e, id)
+    );
+    let calls = e.gh_calls();
+    let merges = calls
+        .lines()
+        .filter(|l| *l == format!("pr merge {PR7} --squash --match-head-commit {HEAD}"))
+        .count();
+    assert_eq!(merges, 1, "{calls}");
+    let done = e.store().events(Some("merge.done"), 0).unwrap();
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0].payload["auth"], "passkey+stepup");
+}
+
+#[test]
+fn an_approval_refused_by_the_secondary_limit_retries_after_retry_after() {
+    let e = Env::new();
+    github_pr(&e, HEAD, "REVIEW_REQUIRED", false);
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+    let (s, mut a) = signed_in_with(&e, &[("PODIO_MERGE_WATCH_EVERY", "1")]);
+    checked_card(&s, &format!("todo:{id}"));
+    limit(
+        &e,
+        "api+-X",
+        "gh: You have exceeded a secondary rate limit. (HTTP 403)",
+        "HTTP/2.0 403 Forbidden\nRetry-After: 2\n\n{\"message\": \"You have exceeded a secondary rate limit.\"}",
+    );
+    let card = s.card_id(&format!("todo:{id}"));
+    let body = json!({"todo": id.to_string(), "head": HEAD, "card": card});
+    let before = now_secs();
+    let r = s.post("/approve-merge", s.step_up(&mut a, "/approve-merge", &body));
+    assert_eq!(r.status, 202, "{}", r.text);
+    assert_eq!(r.body["rate_limited"], true, "{}", r.text);
+    let held = rate_held(&e, id);
+    assert_eq!(held["action"], "approve-merge", "{held}");
+    let retry = iso_secs(held["retry_at"].as_str().unwrap());
+    assert!(
+        (before + 1..=before + 10).contains(&retry),
+        "retry-after, not the backoff: {held}"
+    );
+    assert!(todo_of(&e, id)["merge"]["awaiting"].is_null());
+
+    lift_limits(&e);
+    assert!(
+        eventually(
+            || todo_of(&e, id)["merge"]["awaiting"]["head"] == HEAD && rate_held(&e, id).is_null()
+        ),
+        "{}",
+        todo_of(&e, id)
+    );
+    let approvals = e
+        .gh_calls()
+        .lines()
+        .filter(|l| l.contains("event=APPROVE"))
+        .count();
+    assert_eq!(approvals, 2, "one refused, one posted: {}", e.gh_calls());
+}
+
+#[test]
+fn a_queued_merge_whose_head_moved_is_refused_not_merged() {
+    let e = Env::new();
+    let (_s, _a, id) = queued_merge(&e);
+    github_pr(&e, &"d".repeat(40), "APPROVED", false);
+    lift_limits(&e);
+    fs::remove_file(e.dir.join("gh/rate.json")).unwrap();
+    assert!(
+        eventually(|| rate_held(&e, id)["failed"].is_string()),
+        "{}",
+        todo_of(&e, id)
+    );
+    let held = rate_held(&e, id);
+    assert!(
+        held["failed"].as_str().unwrap().contains("head moved"),
+        "{held}"
+    );
+    assert!(!e.gh_calls().contains("pr merge"), "{}", e.gh_calls());
+    assert!(todo_of(&e, id)["done_at"].is_null());
+    assert!(eventually(|| e
+        .store()
+        .events(Some("merge.failed"), 0)
+        .unwrap()
+        .len()
+        == 1));
+    let failed = e.store().events(Some("merge.failed"), 0).unwrap();
+    assert_eq!(failed[0].payload["after_rate_limit"], true);
+}
+
+#[test]
+fn a_queued_merge_gives_up_after_its_last_try() {
+    let e = Env::new();
+    let (s, _a, id) = queued_merge(&e);
+    e.edit(|st| {
+        let t = st
+            .list_mut(Collection::Todos)
+            .iter_mut()
+            .find(|t| t["id"] == id)
+            .unwrap();
+        t["merge"]["rate_limited"]["attempts"] = json!(8);
+        t["merge"]["rate_limited"]["retry_at"] = json!("2026-01-01T00:00:00+00:00");
+    });
+    assert!(
+        eventually(|| rate_held(&e, id)["failed"].is_string()),
+        "{}",
+        todo_of(&e, id)
+    );
+    let held = rate_held(&e, id);
+    assert!(
+        held["failed"]
+            .as_str()
+            .unwrap()
+            .starts_with("GitHub limit: gave up after 9 tries"),
+        "{held}"
+    );
+    assert!(!e.gh_calls().contains("pr merge"));
+    let failed = e.store().events(Some("merge.failed"), 0).unwrap();
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0].payload["rate_limited"], true);
+    assert!(eventually(|| s
+        .get("/")
+        .text
+        .contains("Queued merge not done: GitHub limit")));
+}
+
+#[test]
+fn page_writes_to_github_wait_the_configured_gap() {
+    let e = Env::new();
+    e.ok("central", &["config", "page.github_write_gap=2s"]);
+    github_pr(&e, HEAD, "APPROVED", true);
+    let first = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+    let second = merge_todo(&e, 8, HEAD, "standard", &json!({}));
+    let (s, mut a) = signed_in(&e);
+    for id in [first, second] {
+        checked_card(&s, &format!("todo:{id}"));
+        let body = merge_body(&s, id, HEAD, false);
+        let r = s.post("/merge", s.step_up(&mut a, "/merge", &body));
+        assert_eq!(r.status, 200, "{}", r.text);
+    }
+    let stamps: Vec<u128> = fs::read_to_string(e.dir.join("gh/writes"))
+        .unwrap()
+        .lines()
+        .map(|l| l.parse().unwrap())
+        .collect();
+    assert_eq!(stamps.len(), 2, "{stamps:?}");
+    assert!(
+        stamps[1] - stamps[0] >= 1_900_000_000,
+        "{} ns apart",
+        stamps[1] - stamps[0]
+    );
+}
+
+fn open_prs(e: &Env, n: u64) {
+    e.edit(|st| {
+        for i in 1..=n {
+            st.list_mut(Collection::Prs).push(
+                json!({"url": format!("https://github.com/o/r/pull/{i}"),
+                "repo": "o/r", "number": i, "domain": "api", "class": "routine",
+                "added": "2026-12-10T00:00:00+00:00"}),
+            );
+        }
+    });
+}
+
+#[test]
+fn a_build_reads_every_open_pr_in_one_graphql_query() {
+    let e = Env::new();
+    open_prs(&e, 5);
+    let pr = json!({"number": 1, "title": "One", "state": "OPEN", "isDraft": false,
+        "mergedAt": null, "reviewDecision": null, "mergeable": "MERGEABLE",
+        "commits": {"nodes": [{"commit": {"statusCheckRollup": {"contexts": {"nodes": [
+            {"__typename": "CheckRun", "name": "ci", "status": "COMPLETED", "conclusion": "FAILURE",
+             "startedAt": "2026-12-10T00:00:00Z", "completedAt": "2026-12-10T00:01:00Z",
+             "checkSuite": {"workflowRun": {"workflow": {"name": "CI"}}}}]}}}}]}});
+    let mut merged = pr.clone();
+    merged["number"] = json!(2);
+    merged["state"] = json!("MERGED");
+    merged["mergedAt"] = json!("2026-12-11T00:00:00Z");
+    fs::write(
+        e.dir.join("gh/graphql.json"),
+        json!({"data": {"p0": {"pullRequest": pr}, "p1": {"pullRequest": merged}, "p2": null},
+               "errors": [{"path": ["p2", "pullRequest"], "message": "Could not resolve to a PullRequest"}]})
+        .to_string(),
+    )
+    .unwrap();
+    let _ = fs::remove_file(e.dir.join("gh/calls"));
+    e.ok("central", &["build", "--no-hosts", "--print"]);
+    let calls = e.gh_calls();
+    assert_eq!(
+        calls.lines().count(),
+        2,
+        "rate_limit and one query: {calls}"
+    );
+    assert!(calls.starts_with("api rate_limit\napi graphql "), "{calls}");
+    assert!(!calls.contains("pr view"), "{calls}");
+    let prs = e.state().list(Collection::Prs).to_vec();
+    let state_of = |n: u64| prs.iter().find(|p| p["number"] == n).unwrap()["state"].clone();
+    assert_eq!(state_of(1), "failing");
+    assert_eq!(state_of(2), "merged");
+    assert!(state_of(3).is_null());
+}
+
+#[test]
+fn a_build_skips_github_while_its_rate_limit_holds() {
+    let e = Env::new();
+    open_prs(&e, 3);
+    fs::create_dir_all(e.dir.join("home/.cache/podio")).unwrap();
+    fs::write(
+        e.dir.join("home/.cache/podio/gh-limit.json"),
+        json!({"user": {"kind": "primary", "retry_at": now_secs() + 600, "at": now_secs(),
+                        "reason": PRIMARY_LIMIT, "attempt": 0}})
+        .to_string(),
+    )
+    .unwrap();
+    let _ = fs::remove_file(e.dir.join("gh/calls"));
+    let out = e.ok("central", &["build", "--no-hosts", "--print"]);
+    assert_eq!(e.gh_calls(), "", "no GitHub call while limited");
+    assert!(
+        out.to_string()
+            .contains("GitHub reads skipped: GitHub rate limit (primary)"),
+        "{out}"
+    );
+
+    lift_limits(&e);
+    e.ok("central", &["build", "--no-hosts", "--print"]);
+    assert!(e.gh_calls().contains("api graphql"), "{}", e.gh_calls());
 }
