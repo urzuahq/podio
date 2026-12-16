@@ -250,6 +250,25 @@ Every key above is in the registry (`spec/config.md`) and read through it: `page
 - **Times.** A `<time>` whose text is still its ISO `datetime` shows relative (`3 h ago`, `in 2 min`) with the local date and time as its tooltip. A `<time data-rel>` the server wrote (`ago`, or `waiting` without the ` ago`) keeps the server's tooltip, in the scope's zone. Both are refreshed every 30 seconds. Other text the server formatted is left alone.
 - **Passkeys.** Enrolling asks for a name, sent as `label`. A signed-in login sees its own passkeys (`/whoami`'s `passkeys`: label, short id, created, last used) and a Remove for each after a confirmation, through `/auth/passkey/remove`; a `401` there prompts the sign-in and retries once.
 
+### Agents on an untrusted box
+
+**The guarantee.** The agents' own box doesn't have to be trusted. An agent running there, as a domain, task or central thread with its guard profile and its OS user, can't merge, approve or change branch protection or rulesets as the person, or as the login the page merges with, except through the page: a signed-in session plus a fresh passkey step-up (Step-up above). The step-up guards the page's routes only. The guarantee holds only when the GitHub credential the page merges with is also out of the agents' reach. This section is what "out of reach" means.
+
+**Threat model.** Everything an agent can run is hostile: its shell commands, its MCP tools (T3's `pull_request_*` included), any file its OS user can read or write, its environment, the localhost ports, the relay and the spool. podio's guard profiles are defense in depth, not the seal: they match command text, and an agent has other ways to run code.
+
+**How the merge credential is sealed.** All of these must hold on every machine that runs agents:
+
+1. **Two identities.** The page merges and approves as a GitHub login that no agent holds a credential for. The agents' own identity (for example the agents' GitHub App installation, or a machine account) can push branches and open pull requests, but can't merge to a protected branch, approve as a decider, or change protection or rulesets. Branch rulesets require the decider's review and give the agents' identity no bypass. A credential an agent could read before the split is revoked, not just moved.
+2. **Its own Unix user.** The page runs as a user of its own (MILE-8), from a binary agents can't replace. The merging credential, `passkeys.json`, `page-sessions.json` and `security.json` live only in that user's home, mode 700. Agents' users can't read them, can't use sudo without a password they don't have, and aren't that user.
+3. **Nothing else merges.** No `podio` command an agent can run merges, approves or changes protection: those are page routes. The relay and the spool carry agents' commands as the agents' actor, never as the page's.
+
+**Checked.** `podio doctor`, run as the agents' user, checks "merging GitHub credential sealed from this user (critical)". It fails when:
+- a `podio serve` runs as this user;
+- this user's `gh` is signed in as a login in any scope's `github_logins`;
+- this user owns the page's passkeys, sessions or security settings.
+
+Until a machine passes it, the guarantee does not hold on that machine.
+
 ### Residual risk
 
 The step-up closes two paths to Accept, Apply, approve, merges, policy answers and loosening security settings: a session minted by writing `page-sessions.json`, and a session cookie captured by another server on the same host. With `page.stepup_ttl` set to a duration, it closes them only outside the window, which a sign-in opens: a cookie captured while the window is open can take those actions (not loosen security settings) until it closes, and a process that can write `page-sessions.json` can open a window on a session it minted, naming any passkey in `stepup_passkey`. It does not make the page safe from a process that runs as the same Unix user:
@@ -257,4 +276,4 @@ The step-up closes two paths to Accept, Apply, approve, merges, policy answers a
 - Such a process can still mint a session and, with it, answer decisions that aren't policy ones and settle or note todos (forging the `Tailscale-User-Login` header on `127.0.0.1`).
 - It can also write `passkeys.json` to add a passkey of its own, then pass a step-up with it; such a passkey has no `page.passkey_added` event, and the step-up's `stepup_passkey` names it. It can likewise edit the store, the server's binary or its memory.
 
-The real fix is a separate RFC: run the page as its own Unix user and MAC the credential and session records with a key only that user holds. A host name of the page's own, which keeps the cookie from other servers, is RFC-7.
+The real fix is [Agents on an untrusted box](#agents-on-an-untrusted-box), with MILE-8: run the page as its own Unix user and MAC the credential and session records with a key only that user holds. A host name of the page's own, which keeps the cookie from other servers, is RFC-7.
