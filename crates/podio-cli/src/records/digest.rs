@@ -30,8 +30,25 @@ pub(super) fn run(a: Args, ctx: &Ctx) -> Res {
     let mut merged = vec![];
     for p in st.list(Collection::Prs) {
         if recent(p.get("merged_at"))? {
+            let past = p
+                .get("overridden")
+                .filter(|o| o.is_object())
+                .map(|o| {
+                    let red: Vec<String> = o["red"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|x| py_str(Some(x)))
+                        .collect();
+                    format!(
+                        ", overridden by {} past {}",
+                        py_str(o.get("by")),
+                        red.join(", ")
+                    )
+                })
+                .unwrap_or_default();
             merged.push(format!(
-                "#{} {} ({}, {})",
+                "#{} {} ({}, {}{past})",
                 py_str(p.get("number")),
                 text(p, "title").unwrap_or(""),
                 p.get("domain")

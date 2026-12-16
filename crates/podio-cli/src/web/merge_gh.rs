@@ -151,6 +151,36 @@ impl Checks {
         (!github_waits && !self.running.is_empty())
             .then(|| format!("checks running: {}", self.running.join(", ")))
     }
+
+    /// Why a merge past the red required checks the person `confirmed` must not go ahead: a
+    /// required check unread or running, none red, or one red now that they didn't confirm.
+    pub(super) fn override_red_refusal(
+        &self,
+        clears: &[String],
+        confirmed: &[String],
+    ) -> Option<String> {
+        if !self.unread.is_empty() {
+            return Some(format!(
+                "can't read required checks: {}",
+                self.unread.join(", ")
+            ));
+        }
+        if !self.running.is_empty() {
+            return Some(format!("checks running: {}", self.running.join(", ")));
+        }
+        let red = self.red_names(clears);
+        if red.is_empty() {
+            return Some("no red checks to override; reload the page".into());
+        }
+        let unconfirmed: Vec<&String> = red.iter().filter(|r| !confirmed.contains(r)).collect();
+        (!unconfirmed.is_empty()).then(|| {
+            format!(
+                "checks red now: {}; you confirmed only {}; reload the page",
+                red.join(", "),
+                confirmed.join(", ")
+            )
+        })
+    }
 }
 
 /// The red-check patterns an approval clears for this PR: the repo's `page.merge_approval_checks`
@@ -215,7 +245,7 @@ pub(super) fn requirements(url: &str, head: &str) -> Req {
         "view",
         url,
         "--json",
-        "url,state,headRefOid,baseRefName,reviewDecision,author,latestReviews,mergeable,mergeStateStatus,statusCheckRollup,additions,deletions,changedFiles,files",
+        "url,state,headRefOid,baseRefName,reviewDecision,author,latestReviews,mergeable,mergeStateStatus,statusCheckRollup,additions,deletions,changedFiles,files,title",
     ]);
     let Some(pr) = json_of(ok, &so).filter(Value::is_object) else {
         return Req {
@@ -1084,20 +1114,25 @@ pub(super) struct Merged {
     pub fallback: Option<String>,
     pub stacked: Option<String>,
     pub checks_refused: bool,
+    pub past_red: Vec<String>,
 }
 
 /// Checks, approves if needed, and merges one PR at `head`. With a queue or auto-merge strategy
 /// and checks only pending, GitHub is asked to merge once they pass. Never while a required check
 /// is red (unless an approval clears it), running, or unreadable, even with `override_`, which asks
 /// GitHub only for the review bypass its rules already grant; and never while the PR's base isn't
-/// the repo's default branch: that returns `stacked`.
+/// the repo's default branch: that returns `stacked`. `past_red` is the one exception: the red
+/// checks the person confirmed, merged past with `--admin` only while exactly those (or fewer)
+/// are red and none is running or unreadable.
 pub(super) fn run_merge(
     url: &str,
     head: &str,
     override_: bool,
+    past_red: Option<&[String]>,
     page: &Map<String, Value>,
     extra_clears: &[String],
 ) -> Merged {
+    let override_ = override_ || past_red.is_some();
     let req = requirements(url, head);
     let repo = repo_of(url).map(|r| r.0).unwrap_or_default();
     let via = (!override_).then(|| merge_via(&repo, text(&req.pr, "baseRefName"), page).0);
@@ -1127,11 +1162,18 @@ pub(super) fn run_merge(
         matches!(via.as_deref(), Some("queue" | "auto-merge")) && !req.ok && req.failing.is_empty();
     // GitHub's queue and auto-merge wait for required checks; a direct or --admin merge doesn't.
     let clears = approval_clears(url, &req, extra_clears);
-    if let Some(why) = req.checks.refusal(&clears, handoff) {
+    let refused = match past_red {
+        Some(confirmed) => req.checks.override_red_refusal(&clears, confirmed),
+        None => req.checks.refusal(&clears, handoff),
+    };
+    if let Some(why) = refused {
         out.error = Some(why);
         out.checks_refused = true;
         out.req = req;
         return out;
+    }
+    if past_red.is_some() {
+        out.past_red = req.checks.red_names(&clears);
     }
     if !req.ok && !override_ && !handoff {
         let parts: Vec<String> = [
@@ -1186,7 +1228,7 @@ pub(super) fn run_merge(
     }
     let mut args = vec!["pr", "merge", url, flag, "--match-head-commit", head];
     // --admin asks GitHub for the bypass its rules already grant this user; GitHub refuses it otherwise.
-    if override_ && !req.ok {
+    if past_red.is_some() || (override_ && !req.ok) {
         args.push("--admin");
     }
     let (ok, _, se) = gh_long(&args);
@@ -1220,6 +1262,207 @@ pub(super) fn run_merge(
         out.sha = Some(ms.sha.unwrap_or_else(|| "unknown".into()));
     }
     out
+}
+
+/// What an agent merge did: the merge commit when GitHub showed it, the PR's title, and every
+/// path it changed (renamed-from paths included).
+#[derive(Debug, Default)]
+pub(crate) struct AgentMerged {
+    pub sha: Option<String>,
+    pub title: Option<String>,
+    pub files: Vec<String>,
+}
+
+/// Every path the PR changes, renamed-from paths included, read from GitHub now; an error when
+/// the list can't be read or doesn't cover the `expected` count GitHub gave for the PR.
+fn pr_paths(repo: &str, number: &str, expected: Option<u64>) -> Result<Vec<String>, String> {
+    let (ok, so, se) = gh(&[
+        "api",
+        "--paginate",
+        &format!("repos/{repo}/pulls/{number}/files?per_page=100"),
+        "--jq",
+        r#".[] | [.filename, (.previous_filename // "")] | tojson"#,
+    ]);
+    if !ok {
+        return Err(format!("can't list the PR's files: {se}"));
+    }
+    // One JSON array a line: @tsv would escape a backslash or tab in a path.
+    let rows: Vec<Vec<String>> = so
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(serde_json::from_str::<Vec<String>>)
+        .collect::<Result<_, _>>()
+        .map_err(|e| format!("can't read the PR's files: {e}"))?;
+    if rows.is_empty() || expected != Some(rows.len() as u64) {
+        return Err(format!(
+            "GitHub listed {} files for a PR it says changes {}",
+            rows.len(),
+            expected.map_or("an unknown number".into(), |n| n.to_string())
+        ));
+    }
+    let mut paths: Vec<String> = Vec::new();
+    for p in rows.into_iter().flatten().filter(|p| !p.is_empty()) {
+        if !paths.contains(&p) {
+            paths.push(p);
+        }
+    }
+    Ok(paths)
+}
+
+/// Refuses `path` when it is at `head` but isn't a regular file: a symlink named like a
+/// carve-out path could point anywhere. A path gone at `head` passes.
+fn regular_at(repo: &str, head: &str, path: &str) -> Result<(), String> {
+    let (ok, so, se) = gh(&[
+        "api",
+        &format!("repos/{repo}/contents/{}?ref={head}", path_component(path)),
+        "--jq",
+        r#"if type == "array" then "dir" else .type end"#,
+    ]);
+    match so.trim() {
+        "file" if ok => Ok(()),
+        _ if !ok && se.contains("(HTTP 404)") => Ok(()),
+        t if ok => Err(format!("{path} is a {t} at the head, not a regular file")),
+        _ => Err(format!("can't read {path} at the head: {}", se.trim())),
+    }
+}
+
+fn path_component(path: &str) -> String {
+    path.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+/// Merges `url` at `head` for an agent, never with an override or an approval of its own. When
+/// `resuming` a run that marked the PR merging and GitHub already merged it at `head`, it checks
+/// the files and reports that merge instead. Otherwise it merges only
+/// when the PR is open at `head` on the default branch, every required check is green, GitHub
+/// asks no review it lacks, and `allowed` accepts every path it changes.
+pub(crate) fn agent_merge_ready(
+    url: &str,
+    head: &str,
+    allowed: fn(&str) -> bool,
+    resuming: bool,
+) -> Result<AgentStep, String> {
+    let (repo, number) = repo_of(url).ok_or("not a GitHub PR URL")?;
+    let inside = |files: Vec<String>| {
+        let outside: Vec<&str> = files
+            .iter()
+            .map(String::as_str)
+            .filter(|p| !allowed(p))
+            .collect();
+        if outside.is_empty() {
+            Ok(files)
+        } else {
+            Err(format!(
+                "changes paths outside the carve-out: {}",
+                outside.join(", ")
+            ))
+        }
+    };
+    if resuming {
+        let ms = merge_state(url);
+        if ms.state.as_deref() == Some("MERGED") {
+            if ms.head.as_deref() != Some(head) {
+                return Err("GitHub merged it at another head".into());
+            }
+            let (ok, so, se) = gh(&["pr", "view", url, "--json", "title,changedFiles"]);
+            let pr = json_of(ok, &so).ok_or(format!("can't read the merged PR: {se}"))?;
+            let files = inside(pr_paths(&repo, &number, pr["changedFiles"].as_u64())?)?;
+            return Ok(AgentStep::Done(AgentMerged {
+                sha: ms.sha,
+                title: text(&pr, "title").map(str::to_string),
+                files,
+            }));
+        }
+    }
+    let req = requirements(url, head);
+    if !req.blocked.is_empty() {
+        return Err(format!("not mergeable: {}", req.blocked.join(", ")));
+    }
+    if text(&req.pr, "headRefOid") != Some(head) {
+        return Err("GitHub didn't confirm the head".into());
+    }
+    if !req.ok {
+        return Err(format!("not green at the head: {}", req.unmet().join(", ")));
+    }
+    if let Some(d @ ("REVIEW_REQUIRED" | "CHANGES_REQUESTED")) = text(&req.pr, "reviewDecision") {
+        return Err(format!("GitHub's review decision is {d}"));
+    }
+    if let Some(base) = stacked_on(&req.pr)? {
+        return Err(format!("stacked on {base}"));
+    }
+    let files = inside(pr_paths(&repo, &number, req.pr["changedFiles"].as_u64())?)?;
+    for f in &files {
+        regular_at(&repo, head, f)?;
+    }
+    Ok(AgentStep::Ready {
+        flag: merge_method(&repo)?,
+        title: text(&req.pr, "title").map(str::to_string),
+        files,
+    })
+}
+
+/// Whether GitHub shows `url` merged at `head`.
+pub(crate) fn merged_at(url: &str, head: &str) -> bool {
+    let ms = merge_state(url);
+    ms.state.as_deref() == Some("MERGED") && ms.head.as_deref() == Some(head)
+}
+
+/// Every path the PR at `url` changes, renamed-from paths included, as GitHub lists them now.
+pub(crate) fn pr_files_now(url: &str) -> Result<Vec<String>, String> {
+    let (repo, number) = repo_of(url).ok_or("not a GitHub PR URL")?;
+    let (ok, so, se) = gh(&["pr", "view", url, "--json", "changedFiles"]);
+    let pr = json_of(ok, &so).ok_or(format!("can't read the PR: {se}"))?;
+    pr_paths(&repo, &number, pr["changedFiles"].as_u64())
+}
+
+/// Where an agent merge stands once checked: GitHub already merged it at the head, or every check
+/// passed and it merges with `flag`.
+pub(crate) enum AgentStep {
+    Done(AgentMerged),
+    Ready {
+        flag: &'static str,
+        title: Option<String>,
+        files: Vec<String>,
+    },
+}
+
+/// Asks GitHub to merge `url` at `head`, as [`agent_merge_ready`] found it ready. On an error,
+/// whether GitHub shows it merged anyway.
+pub(crate) fn agent_merge_now(
+    url: &str,
+    head: &str,
+    flag: &str,
+    title: Option<String>,
+    files: Vec<String>,
+) -> Result<AgentMerged, (String, bool)> {
+    let (ok, _, se) = gh_long(&["pr", "merge", url, flag, "--match-head-commit", head]);
+    let ms = merge_state(url);
+    let merged = ms.state.as_deref() == Some("MERGED") && ms.head.as_deref() == Some(head);
+    if !ok && !merged {
+        let why = if se.is_empty() {
+            "gh pr merge failed".to_string()
+        } else {
+            se
+        };
+        return Err((why, ms.state.is_none()));
+    }
+    if !merged {
+        return Err((
+            "GitHub took the merge but doesn't show it merged at the head yet (a merge queue?); run agent-merge again to record it once it has".into(),
+            true,
+        ));
+    }
+    Ok(AgentMerged {
+        sha: ms.sha,
+        title,
+        files,
+    })
 }
 
 /// Approves `repo#number` pinned to `head`, even if a push lands between the read and the write.
@@ -1750,6 +1993,42 @@ mod tests {
             &who(false, false),
         );
         assert_eq!(green.checks.refusal(&[], false), None);
+    }
+
+    #[test]
+    fn an_override_goes_past_only_the_red_checks_the_person_confirmed() {
+        let red = |names: &[&str]| Checks {
+            red: names
+                .iter()
+                .map(|n| RedCheck {
+                    name: (*n).into(),
+                    keys: vec![(*n).into()],
+                })
+                .collect(),
+            ..Checks::default()
+        };
+        let both = ["ci".to_string(), "lint".to_string()];
+        assert_eq!(red(&["ci", "lint"]).override_red_refusal(&[], &both), None);
+        assert_eq!(red(&["ci"]).override_red_refusal(&[], &both), None);
+        let more = red(&["ci", "lint", "e2e"]).override_red_refusal(&[], &both);
+        assert!(more.is_some_and(|w| w.starts_with("checks red now: ci, lint, e2e")));
+        let other = red(&["docs"]).override_red_refusal(&[], &both);
+        assert!(other.is_some_and(|w| w.starts_with("checks red now: docs")));
+        assert!(red(&[]).override_red_refusal(&[], &both).is_some());
+        let cleared = red(&["ci", "records"]).override_red_refusal(&["records".into()], &both);
+        assert_eq!(cleared, None);
+
+        let mut running = red(&["ci"]);
+        running.running.push("e2e".into());
+        assert_eq!(
+            running.override_red_refusal(&[], &both),
+            Some("checks running: e2e".to_string())
+        );
+        let mut unread = red(&["ci"]);
+        unread.unread.push("branch rules".into());
+        assert!(unread
+            .override_red_refusal(&[], &both)
+            .is_some_and(|w| w.starts_with("can't read required checks")));
     }
 
     #[test]

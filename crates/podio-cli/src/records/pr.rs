@@ -10,9 +10,11 @@ use podio_state::Actor;
 use super::clock;
 use super::common::{die, domain_of, find, is_set, log_change, now, obj, out, py_str, text, Res};
 use super::derive::{observe_report, pr_open, todo_open, uncovered_prs};
-use super::policy::merged_by;
+use super::policy::{
+    agent_mergeable_classes, agent_rules_path, carved_out, files_class, merged_by, not_independent,
+};
 use crate::scope::Ctx;
-use crate::web::merge_gh::{hold_handoff, Withdrawn};
+use crate::web::merge_gh::{self as gh, hold_handoff, Withdrawn};
 
 static PR_URL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^https://github\.com/([^/]+/[^/]+)/pull/(\d+)").expect("pattern compiles")
@@ -34,6 +36,30 @@ pub(crate) enum Verb {
         /// Read class and needs-person from a garita report; - for stdin.
         #[arg(long, value_name = "FILE")]
         garita: Option<String>,
+        /// Asks for the protected carve-out: the PR's paths are then read from GitHub and stored. Without
+        /// them, or when GitHub can't be read, a guarded PR stays the person's.
+        #[arg(long = "file", value_name = "PATH")]
+        files: Vec<String>,
+    },
+    /// Record an independent agent review of a PR at one head, as the acting agent.
+    Review {
+        url: String,
+        /// The head commit reviewed, 40 hex characters.
+        #[arg(long)]
+        head: String,
+        /// The review found nothing to fix.
+        #[arg(long, conflicts_with = "findings")]
+        clean: bool,
+        /// What the review found; the head isn't clean.
+        #[arg(long)]
+        findings: Option<String>,
+    },
+    /// Merge a protected workflow or agent-rules PR at its head, once a clean independent review
+    /// of that head is recorded and every required check is green there.
+    AgentMerge {
+        url: String,
+        #[arg(long)]
+        head: String,
     },
     /// Record the class the person gave a PR, while the repo is observed.
     UserClass {
@@ -334,8 +360,18 @@ pub(super) fn run(verb: Verb, ctx: &Ctx) -> Res {
             klass,
             no_person,
             garita,
+            files,
         } => {
             let report = garita.as_deref().map(garita_report).transpose()?;
+            // The caller's list only asks for the carve-out; what's stored is GitHub's, so merged_by never rests on a claim.
+            let (files, unverified) = if files.is_empty() {
+                (files, None)
+            } else {
+                match gh::pr_files_now(&url) {
+                    Ok(f) => (f, None),
+                    Err(e) => (Vec::new(), Some(e)),
+                }
+            };
             let result = super::write(ctx, |st, actor| {
                 let Some(m) = PR_URL.captures(&url) else {
                     return die(format!("not a GitHub PR URL: {url}"));
@@ -483,6 +519,11 @@ pub(super) fn run(verb: Verb, ctx: &Ctx) -> Res {
                     if let Some(h) = &handed {
                         pr.insert("handed_by".into(), json!(h));
                     }
+                    if files.is_empty() {
+                        pr.shift_remove("files");
+                    } else {
+                        pr.insert("files".into(), json!(files));
+                    }
                 }
                 if let Some(h) = &handed {
                     log_change(
@@ -495,12 +536,37 @@ pub(super) fn run(verb: Verb, ctx: &Ctx) -> Res {
                 }
                 let mut pr = st.list(Collection::Prs)[at].clone();
                 let by = merged_by(st, &pr);
+                let held = super::page::guarded(st);
+                let carved = by == "domain"
+                    && carved_out(st, &pr)
+                    && ["class", "user_class"]
+                        .iter()
+                        .filter_map(|k| text(&pr, k))
+                        .any(|c| held.iter().any(|g| g == c));
                 obj(&mut pr).insert("merged_by".into(), json!(by));
+                if carved {
+                    obj(&mut pr).insert(
+                        "agent_merge_needs".into(),
+                        json!({"needs_review": true, "needs_checks": true,
+                            "via": "podio pr agent-merge <url> --head <sha>"}),
+                    );
+                }
                 Ok(pr)
             })?;
+            let mut result = result;
+            if let Some(why) = unverified {
+                obj(&mut result).insert("files_unverified".into(), json!(why));
+            }
             out(&result);
             Ok(())
         }
+        Verb::Review {
+            url,
+            head,
+            clean,
+            findings,
+        } => review(ctx, &url, &head, clean, findings),
+        Verb::AgentMerge { url, head } => agent_merge(ctx, &url, &head),
         Verb::UserClass { url, klass } => {
             let result = super::write(ctx, |st, _| {
                 let i = find(st, Collection::Prs, "url", &url, "PR")?;
@@ -545,4 +611,193 @@ pub(super) fn run(verb: Verb, ctx: &Ctx) -> Res {
             Ok(())
         }
     }
+}
+
+fn full_sha(head: &str) -> Res<()> {
+    if head.len() == 40 && head.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        Ok(())
+    } else {
+        die(format!(
+            "--head {head}: the full 40-character lowercase commit sha"
+        ))
+    }
+}
+
+/// Logs `pr.review` keyed by the PR's URL, the acting agent its reviewer.
+fn review(ctx: &Ctx, url: &str, head: &str, clean: bool, findings: Option<String>) -> Res {
+    full_sha(head)?;
+    if clean == findings.is_some() {
+        return die("pr review needs --clean or --findings <text>");
+    }
+    let actor = super::actor(ctx)?;
+    let store = ctx.open().or_else(die)?;
+    let st = store.read()?;
+    let i = find(&st, Collection::Prs, "url", url, "PR")?;
+    let pr = &st.list(Collection::Prs)[i];
+    let reviewer = actor.to_string();
+    if let Some(why) = not_independent(&reviewer, pr) {
+        return die(format!("not an independent review: {why}"));
+    }
+    let event = json!({"url": url, "head": head, "reviewer": reviewer,
+        "verdict": if clean { "clean" } else { "findings" }, "findings": findings, "at": now()});
+    store.append_event(&actor, "pr.review", Some(url), &event)?;
+    out(&event);
+    Ok(())
+}
+
+/// Merges a carve-out PR at `head` for its owner, then records `agent_merge` on it and logs
+/// `pr.agent_merge`. Refuses before any GitHub write unless the latest `pr.review` is clean, at
+/// `head`, by an independent agent, and nothing holds the PR. It marks the PR `merging` before
+/// asking GitHub, so a run cut short after GitHub merged finishes the record when run again.
+fn agent_merge(ctx: &Ctx, url: &str, head: &str) -> Res {
+    full_sha(head)?;
+    let actor = super::actor(ctx)?;
+    let mut store = ctx.open().or_else(die)?;
+    let st = store.read()?;
+    let i = find(&st, Collection::Prs, "url", url, "PR")?;
+    let pr = st.list(Collection::Prs)[i].clone();
+    let owner = text(&pr, "domain").filter(|d| !d.is_empty());
+    let owns = match &actor {
+        Actor::Central => true,
+        Actor::Domain(d) => owner == Some(d.as_str()),
+        _ => false,
+    };
+    if !owns {
+        return die(format!(
+            "{actor} doesn't own {url}; its owner or central merges it"
+        ));
+    }
+    let prior = pr
+        .get("agent_merge")
+        .filter(|m| text(m, "head") == Some(head))
+        .cloned();
+    if let Some(done) = prior
+        .as_ref()
+        .filter(|m| text(m, "state") == Some("merged"))
+    {
+        drop(st);
+        return finish_record(&mut store, &actor, url, done.clone());
+    }
+    // Only a merge GitHub already made at the head skips the store's checks; anything else is checked afresh.
+    let resume = prior.filter(|_| gh::merged_at(url, head));
+    let resuming = resume.is_some();
+    let (reviewer, review_id) = if let Some(m) = &resume {
+        (
+            text(m, "reviewer").unwrap_or_default().to_string(),
+            m.get("review_event").cloned().unwrap_or(Value::Null),
+        )
+    } else {
+        if !pr_open(&pr) {
+            return die(format!("{url} isn't open"));
+        }
+        if !agent_mergeable_classes(&st, &pr) {
+            return die(format!(
+                "{url} is the person's to merge: its class, or the scope's merge policy, leaves no agent merge"
+            ));
+        }
+        let review = store.last_event("pr.review", url)?;
+        let Some(review) = review else {
+            return die(
+                "needs_review: no independent review of this PR is recorded (podio pr review)",
+            );
+        };
+        if let Some(why) = not_independent(review.actor.as_str(), &pr) {
+            return die(format!(
+                "needs_review: the latest review isn't independent: {why}"
+            ));
+        }
+        if text(&review.payload, "head") != Some(head) {
+            return die(format!(
+                "needs_review: the latest review is of {}, not {head}",
+                py_str(review.payload.get("head"))
+            ));
+        }
+        if text(&review.payload, "verdict") != Some("clean") {
+            return die("needs_review: the latest review at this head has findings");
+        }
+        let waits = super::derive::waits_on(&st, url, clock::now_secs());
+        if !waits.is_empty() {
+            return die(format!("held: {}", waits.join("; ")));
+        }
+        (review.actor.to_string(), json!(review.id))
+    };
+    drop(st);
+    if !resuming && reviewer == actor.to_string() {
+        return die("needs_review: the reviewer can't also merge it; another agent reviews, or the owner merges");
+    }
+    let step = match gh::agent_merge_ready(url, head, agent_rules_path, resuming) {
+        Ok(s) => s,
+        Err(e) => {
+            if e.starts_with("changes paths outside the carve-out") {
+                // A push took it out of the carve-out: the person's again, not stuck between queues.
+                store.edit(&actor, |st| {
+                    let i = find(st, Collection::Prs, "url", url, "PR")?;
+                    obj(&mut st.list_mut(Collection::Prs)[i]).shift_remove("files");
+                    Ok(())
+                })?;
+            }
+            return die(format!("needs_checks: {e}"));
+        }
+    };
+    let merged = match step {
+        gh::AgentStep::Done(m) => m,
+        gh::AgentStep::Ready { flag, title, files } => {
+            let mark = json!({"head": head, "reviewer": reviewer, "review_event": review_id,
+                "by": actor.to_string(), "at": now(), "state": "merging"});
+            set_agent_merge(&mut store, &actor, url, Some(mark))?;
+            match gh::agent_merge_now(url, head, flag, title, files) {
+                Ok(m) => m,
+                Err((why, unknown)) => {
+                    // Kept while GitHub's answer is unknown, so a rerun can finish a merge that landed.
+                    if !unknown {
+                        set_agent_merge(&mut store, &actor, url, None)?;
+                    }
+                    return die(format!("needs_checks: {why}"));
+                }
+            }
+        }
+    };
+    let record = json!({"head": head, "reviewer": reviewer, "review_event": review_id,
+        "by": actor.to_string(), "at": now(), "state": "merged", "sha": merged.sha,
+        "title": merged.title, "files_class": files_class(&merged.files), "files": merged.files});
+    finish_record(&mut store, &actor, url, record)
+}
+
+/// Sets or removes the PR's `agent_merge`.
+fn set_agent_merge(
+    store: &mut podio_state::Store,
+    actor: &Actor,
+    url: &str,
+    value: Option<Value>,
+) -> Res<()> {
+    store.edit(actor, |st| {
+        let i = find(st, Collection::Prs, "url", url, "PR")?;
+        let pr = obj(&mut st.list_mut(Collection::Prs)[i]);
+        match value {
+            Some(v) => {
+                pr.insert("agent_merge".into(), v);
+            }
+            None => {
+                pr.shift_remove("agent_merge");
+            }
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
+/// Writes the merged `agent_merge` record, then logs `pr.agent_merge` unless an event for this
+/// head is already logged, so a rerun completes whichever write a failure skipped.
+fn finish_record(store: &mut podio_state::Store, actor: &Actor, url: &str, record: Value) -> Res {
+    set_agent_merge(store, actor, url, Some(record.clone()))?;
+    let mut event = record;
+    obj(&mut event).insert("url".into(), json!(url));
+    let logged = store
+        .last_event("pr.agent_merge", url)?
+        .is_some_and(|e| e.payload.get("head") == event.get("head"));
+    if !logged {
+        store.append_event(actor, "pr.agent_merge", Some(url), &event)?;
+    }
+    out(&event);
+    Ok(())
 }
