@@ -103,6 +103,15 @@ pub(super) fn state_of_card(card: &Value) -> (&'static str, &'static str) {
     (st.id, st.label)
 }
 
+/// Whether a page button needs a hold to send on a phone, on top of its two taps and any passkey.
+pub(super) fn risky(action: &str, policy_answer: bool) -> bool {
+    match action {
+        "accept" | "apply" | "approve" | "approve-merge" | "approve-todo" | "merge" => true,
+        "answer" => policy_answer,
+        _ => false,
+    }
+}
+
 /// The literal question a row shows: what the card asks, else why it is here.
 fn question(card: &Value) -> &str {
     ["what", "reason", "why"]
@@ -378,5 +387,131 @@ mod tests {
         let mut t = d;
         t["page"] = json!(false);
         assert!(!inbox(&[&t], 0).contains("uk-option"));
+    }
+
+    fn phone_touch_selectors() -> Vec<String> {
+        let css = super::super::render::CSS;
+        let mut out = Vec::new();
+        for block in css.split("@media (max-width: 480px) {").skip(1) {
+            let inner = block.split("\n}").next().unwrap_or_default();
+            for rule in inner.split('}') {
+                let Some((sel, body)) = rule.split_once('{') else {
+                    continue;
+                };
+                if body.contains("min-height: var(--uk-size-touch)") {
+                    out.extend(sel.split(',').map(|x| x.trim().to_string()));
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn the_phone_rules_give_every_interactive_inbox_element_the_touch_size() {
+        let head = "0123456789abcdef0123456789abcdef01234567";
+        let accept = card(
+            "a",
+            "todo",
+            "2026-12-01T00:00:00+00:00",
+            &json!({"actions": ["accept", "done"], "head": head,
+                "accept": {"repo": "/w/r", "branch": "b", "record": "docs/r.md", "id": "R"},
+                "accept_check": {"ok": true, "head": head, "repo": "o/r"}}),
+        );
+        let h = inbox(&[&accept], 0);
+        let sels = phone_touch_selectors();
+        for (what, in_html, rule) in [
+            ("row", "class=\"uk-session\"", ".uk-session"),
+            ("row menu", "", ".uk-session__more"),
+            ("count filter", "class=\"uk-count\"", ".uk-count"),
+            ("more fold", "", ".uk-section__more"),
+            ("card button", "class=\"uk-btn act", ".uk-peek .uk-btn"),
+            ("peek fold", "", ".uk-peek summary"),
+            ("held button", "", "uk-hold-button .uk-btn"),
+        ] {
+            assert!(
+                sels.iter().any(|s| s == rule),
+                "{what}: {rule} not in {sels:?}"
+            );
+            assert!(h.contains(in_html), "{what}: {in_html} not in {h}");
+        }
+        let d = card(
+            "d",
+            "decision",
+            "2026-12-01T00:00:00+00:00",
+            &json!({"actions": ["answer"], "replies": ["yes"]}),
+        );
+        assert!(inbox(&[&d], 0).contains("class=\"uk-option\""));
+        assert!(sels.iter().any(|s| s == ".uk-option"), "{sels:?}");
+    }
+
+    #[test]
+    fn risky_buttons_are_marked_and_plain_ones_are_not() {
+        let head = "0123456789abcdef0123456789abcdef01234567";
+        let buttons = |c: &Value, action: &str| -> Vec<String> {
+            card_html(c, 0)
+                .split("<button")
+                .filter(|b| b.contains(&format!("data-action=\"{action}\"")))
+                .map(str::to_string)
+                .collect()
+        };
+        let marked = |c: &Value, action: &str| {
+            let b = buttons(c, action);
+            !b.is_empty() && b.iter().all(|x| x.contains("data-risky=\"1\""))
+        };
+        let plain = |c: &Value, action: &str| {
+            let b = buttons(c, action);
+            !b.is_empty() && b.iter().all(|x| !x.contains("data-risky"))
+        };
+        let gate = card(
+            "g",
+            "gate",
+            "2026-12-01T00:00:00+00:00",
+            &json!({"actions": ["approve"], "head": head}),
+        );
+        assert!(marked(&gate, "approve"));
+        let accept = card(
+            "a",
+            "todo",
+            "2026-12-01T00:00:00+00:00",
+            &json!({"actions": ["accept", "done"], "head": head,
+                "accept": {"repo": "/w/r", "branch": "b", "record": "docs/r.md", "id": "R"},
+                "accept_check": {"ok": true, "head": head, "repo": "o/r"}}),
+        );
+        assert!(marked(&accept, "accept"));
+        assert!(plain(&accept, "done"));
+        let decision = card(
+            "d",
+            "decision",
+            "2026-12-01T00:00:00+00:00",
+            &json!({"actions": ["answer"], "replies": ["yes"]}),
+        );
+        assert!(plain(&decision, "answer"), "a plain reply is not risky");
+        let mut policy = decision;
+        policy["category"] = json!("policy");
+        assert!(marked(&policy, "answer"), "a policy answer is risky");
+        assert!(risky("apply", false) && !risky("done", false) && !risky("gate", false));
+    }
+
+    #[test]
+    fn a_phone_holds_a_risky_button_after_its_two_taps_and_never_instead_of_them() {
+        let js = super::super::render::JS;
+        for needle in [
+            "b.dataset.risky && phone.matches && !held",
+            "document.querySelectorAll(\"button.act[data-risky]\")",
+            "document.createElement(\"uk-hold-button\")",
+            "document.addEventListener(\"uk-hold\"",
+            "b.dataset.state === \"armed\"",
+            "act(b, false, true)",
+        ] {
+            assert!(js.contains(needle), "{needle}");
+        }
+        assert!(
+            !js.contains("delete b.dataset.confirm"),
+            "the first tap stays"
+        );
+        let at = js.find("async function act(").unwrap();
+        let gate = js.find("b.dataset.risky && phone.matches").unwrap();
+        let post = js.find("await post(path, body)").unwrap();
+        assert!(at < gate && gate < post, "the hold gates before a post");
     }
 }

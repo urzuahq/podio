@@ -160,6 +160,9 @@ fn button(action: &str, card: &Value, label: &str, extra: &[(&str, &str)]) -> St
     for (k, v) in extra {
         let _ = write!(b, " data-{k}=\"{}\"", esc(v));
     }
+    if super::inbox::risky(action, s(card, "category") == "policy") {
+        b.push_str(" data-risky=\"1\"");
+    }
     let _ = write!(b, " disabled>{}</button>", esc(label));
     b
 }
