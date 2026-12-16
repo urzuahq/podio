@@ -3387,7 +3387,7 @@ fn the_inbox_keys_come_from_the_kit_and_e_clears_a_card_behind_an_undo() {
     assert!(!clear.contains("post("), "clearing writes nothing: {clear}");
     let css = s.get("/page.css").text;
     assert!(
-        css.contains("uk-session-list:not(:defined) .uk-peek[hidden] { display: flex; }"),
+        css.contains("uk-session-list:not(:defined) .uk-peek[hidden] { display: flex; flex-direction: column; }"),
         "without the kit every card stays shown: {css}"
     );
 }
