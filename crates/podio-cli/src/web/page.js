@@ -609,7 +609,7 @@
     try { return parse(localStorage.getItem(CLEARED_KEY), {}); } catch (_) { return {}; }
   }
   function saveCleared(m) {
-    const keys = Object.keys(m);
+    const keys = Object.keys(m).sort((a, b) => (Number(m[a]) || 0) - (Number(m[b]) || 0));
     for (const k of keys.slice(0, Math.max(0, keys.length - 200))) delete m[k];
     try { localStorage.setItem(CLEARED_KEY, JSON.stringify(m)); } catch (_) {}
   }
@@ -645,6 +645,7 @@
     const list = $("#inbox");
     if (!list) return;
     const gone = clearedMap();
+    const here = new Set([...list.querySelectorAll(".uk-session")].map((r) => r.dataset.id));
     let hid = 0;
     for (const row of list.querySelectorAll(".uk-session")) {
       if (gone[row.dataset.id]) { row.remove(); hid++; }
@@ -652,12 +653,17 @@
     if (hid) recount(list);
     const show = $("#show-cleared");
     const showCleared = () => {
-      const n = Object.keys(clearedMap()).filter((id) => rowOf(list, id) === null || rowOf(list, id).hidden).length;
+      const n = Object.keys(clearedMap()).filter((id) => here.has(id) && (rowOf(list, id) === null || rowOf(list, id).hidden)).length;
       if (!show) return;
       show.hidden = !n;
       show.textContent = "Show cleared (" + n + ")";
     };
-    if (show) show.onclick = () => { saveCleared({}); reload(); };
+    if (show) show.onclick = () => {
+      const m = clearedMap();
+      for (const id of here) delete m[id];
+      saveCleared(m);
+      reload();
+    };
     showCleared();
     for (const a of list.querySelectorAll(".uk-peek article")) {
       a.addEventListener("keydown", (e) => {
