@@ -9,6 +9,9 @@ page:
   merge: true                        # the Merge button may merge this repo's PRs
   merge_approval_checks: [records]   # optional: required checks red only until the person approves
   apply: true                        # the Apply button may commit stored patches to working branches
+  apply_judge:                       # optional: a judge decides which patches skip the Apply card
+    command: "dak judge edit"        # reads urzua.judge/1 on stdin, prints {verdict, reason}
+    mode: on                         # on: an allow applies it; shadow (the default): only show the verdict
   accept:                            # the Accept button may accept decision records here
     check: "urzua check {record}"    # optional: runs in the record's worktree before the commit
     prepare: "urzua index --apply"   # optional: runs before the check; may change files only beside the records
@@ -43,6 +46,27 @@ A list of check names or globs (fnmatch, case-sensitive: `*` any run, `?` one ch
 
 - touches nothing but `.podio/config.yml` and the risk-class config;
 - and, when the file already exists, changes it only by adding `page.apply: true`. The page parses the file before and after and refuses any other difference.
+
+## `page.apply_judge`
+
+A judge that decides, before `podio todo add|set --apply` files an Apply card, whether the person needs to see the patch at all (urzuahq decision 4282). Read only while `page.apply` is `true`, from the default branch like the rest of the file, so a branch can't change its own judge.
+
+- `command` is a command line whose first word is an installed command found on `PATH`, such as `dak judge edit`. A first word with a `/` in it is refused, so a domain's checkout can never provide the judge. podio runs it in an empty temporary directory. It must read urzua's `urzua.judge/1` schema, the one urzua's harness sends its protected-paths judge, as the decision agent kit's `judge edit` does.
+- `mode`: `on` lets an `allow` apply the patch with no card; `shadow` (the default) only shows the verdict on the Apply card, which still waits on the person; `off` is the same as leaving the key out.
+
+podio calls the judge once per path the patch touches, with `{schema: "urzua.judge/1", path, tool: "Edit", actor: "agent", repo: {root, head, remote}, gate: null, before, after, diff, released_versions, urzua_version, harness_update}`:
+
+- `head` is the full commit the patch applies to (the branch's tip on origin, else the default branch's);
+- `before` and `after` are the path's text there and after the patch, null when the file is absent (a new file, a deletion), and `diff` is the patch's section for the path;
+- `released_versions` are urzua's published releases, newest first, from GitHub (empty when GitHub doesn't answer);
+- `urzua_version` is the installed urzua's version;
+- `harness_update` is `{version: urzua_version, writes_path: false, content: null, after_matches: false}`, until `urzua harness update --dry-run` reports what it would write.
+
+A path is allowed only when the judge exits 0 and prints `{"verdict": "allow", ...}`. Anything else escalates with the judge's `reason`, or with what went wrong: another verdict, a non-zero exit, no JSON object, no answer within 30 s, or a path that isn't UTF-8 text. The patch is allowed only when every path is. Without asking, podio escalates a patch that sets a file mode (`old mode`, `new mode`, or a new file other than `100644`), which a judge can't see in the texts, and a path whose text it can't read. It never sends a read failure as an absent file.
+
+The verdict is kept on the card as `apply.judge` (`kind` `allow` or `escalate`, one `reasons` entry per escalated path, `command`, `mode`, `base`, `at`), and the page shows it first: why the judge escalated, or in shadow mode that it would have allowed the patch. With `mode: on` and an `allow`, the same `todo add` or `todo set --apply` call (no other command) re-reads the repo's config. If `page.apply_judge` still names the same command with `mode: on`, the domain's podio commits the patch at `base` exactly as Apply does (same worktree, file and config checks, with `page.accept.check`, a parent of `base` and a fast-forward push without local hooks), with an `Applied-on-judge` trailer, and settles the task done with `done_via: judge` and `done_auth: judge:allow`. `apply.done` (or `apply.failed`) is logged by `kit/apply-judge` with `via: judge` and `auth: judge:allow`, so it appears in "Who approved what". If that apply fails, for example because the branch moved after the judge read it or the config changed, the error is kept as `apply.judge.apply_error` and the card stays for the person; a stored allow is never tried again. If the push succeeds but the task changed meanwhile, the push stands, the task gets a note saying so, and `todo add` prints a `warning`. `todo add` prints `applied: {commit, branch, repo}` or `apply_error`.
+
+Neither mode ever merges: the branch's PR still goes through its class's gates and Merge card. Bootstrap patches (above) are never judged.
 
 ## `page.accept`
 

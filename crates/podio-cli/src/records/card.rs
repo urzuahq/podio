@@ -394,11 +394,18 @@ pub(super) fn parse_accept(args: &[String], sets: &[String], also: &[String]) ->
 }
 
 /// How far the repo has turned Apply on: no config yet, a config without `page.apply: true`
-/// (text and path), or on (with `page.accept.check`, the command a patch must pass).
+/// (text and path), or on (with `page.accept.check`, the command a patch must pass, and
+/// `page.apply_judge`, the judge asked before a card is filed).
 enum Bootstrap {
     NoConfig,
-    Enable { config: String, path: String },
-    Off { check: Option<String> },
+    Enable {
+        config: String,
+        path: String,
+    },
+    Off {
+        check: Option<String>,
+        judge: Option<super::judge::Judge>,
+    },
 }
 
 fn apply_setup(path: &Path) -> Result<(String, Bootstrap), String> {
@@ -430,7 +437,9 @@ fn apply_setup(path: &Path) -> Result<(String, Bootstrap), String> {
             ))
         }
     };
-    Ok((repo, Bootstrap::Off { check }))
+    let judge =
+        super::judge::parse(&page).map_err(|e| format!("{repo}'s {}: {e}", config_label()))?;
+    Ok((repo, Bootstrap::Off { check, judge }))
 }
 
 fn safe_path(p: &str) -> bool {
@@ -641,10 +650,10 @@ fn apply_base(path: &Path, branch: &str, default: &str) -> Result<(String, bool)
 }
 
 /// A directory that is removed when dropped.
-struct Scratch(PathBuf);
+pub(super) struct Scratch(pub(super) PathBuf);
 
 impl Scratch {
-    fn new(prefix: &str) -> std::io::Result<Self> {
+    pub(super) fn new(prefix: &str) -> std::io::Result<Self> {
         static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("{prefix}{}-{n}", std::process::id()));
@@ -819,13 +828,152 @@ pub(super) fn parse_apply(args: &[String]) -> Res<Value> {
     };
     let sha = Sha256::digest(&raw);
     let sha256: String = sha.iter().map(|b| format!("{b:02x}")).collect();
-    Ok(json!({
+    let mut ap = json!({
         "repo": shown(&path),
         "branch": branch,
         "patch": text,
         "sha256": sha256,
         "files": files,
-    }))
+    });
+    if let (Bootstrap::Off { judge: Some(j), .. }, Some(default)) = (&setup, &default) {
+        ap["judge"] = judge_patch(j, &path, branch, default, &text, &files);
+    }
+    Ok(ap)
+}
+
+/// Asks the repo's judge about each path of the patch at the branch's tip (else the default
+/// branch's), in `urzua.judge/1`. A path podio can't read, or a file mode change (which the
+/// judge's before and after texts can't show), escalates without asking.
+fn judge_patch(
+    j: &super::judge::Judge,
+    path: &Path,
+    branch: &str,
+    default: &str,
+    patch: &str,
+    files: &[String],
+) -> Value {
+    let base = match apply_base(path, branch, default) {
+        Ok((base, _)) => base,
+        Err(e) => return super::judge::unjudged(j, None, &format!("can't read the base: {e}")),
+    };
+    if let Some(e) = patch_applies(path, &base, patch) {
+        return super::judge::unjudged(j, Some(&base), &e);
+    }
+    if let Some(ln) = patch.lines().find(|l| {
+        l.starts_with("old mode ")
+            || l.starts_with("new mode ")
+            || (l.starts_with("new file mode ") && *l != "new file mode 100644")
+    }) {
+        return super::judge::unjudged(
+            j,
+            Some(&base),
+            &format!("the patch sets a file mode ({ln}); a judge only sees file text"),
+        );
+    }
+    let mut edits = Vec::new();
+    for f in files {
+        let read = blob_at(path, &base, f)
+            .and_then(|before| patched_bytes(path, &base, patch, f).map(|after| (before, after)));
+        match read {
+            Ok((before, after)) => edits.push(super::judge::Edit {
+                path: f.clone(),
+                before,
+                after,
+                diff: super::judge::file_diff(patch, f),
+            }),
+            Err(e) => {
+                return super::judge::unjudged(j, Some(&base), &format!("can't read {f}: {e}"))
+            }
+        }
+    }
+    let remote = origin_of(path)
+        .map(|r| format!("https://github.com/{r}"))
+        .unwrap_or_default();
+    let root = shown(path);
+    let ctx = super::judge::Context {
+        root: &root,
+        head: &base,
+        remote: &remote,
+        urzua_version: super::judge::urzua_version(),
+        released: super::judge::released_urzua(),
+    };
+    super::judge::run(j, &ctx, &edits)
+}
+
+/// Runs git in `path` (with `index` as its index when given); its stdout bytes, or why it failed.
+fn git_bytes(
+    path: &Path,
+    args: &[&str],
+    index: Option<&Path>,
+    input: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(path).args(args);
+    if let Some(i) = index {
+        cmd.env("GIT_INDEX_FILE", i);
+    }
+    tool_env(&mut cmd);
+    cmd.stdin(if input.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| format!("can't run git: {e}"))?;
+    if let (Some(mut pipe), Some(text)) = (child.stdin.take(), input) {
+        std::io::Write::write_all(&mut pipe, text.as_bytes())
+            .map_err(|e| format!("can't write to git: {e}"))?;
+    }
+    let o = child
+        .wait_with_output()
+        .map_err(|e| format!("git failed: {e}"))?;
+    if o.status.success() {
+        Ok(o.stdout)
+    } else {
+        Err(last_chars(String::from_utf8_lossy(&o.stderr).trim(), 300))
+    }
+}
+
+/// `file`'s bytes at commit `base`: None when the commit has no such file, an error when git
+/// can't say.
+fn blob_at(path: &Path, base: &str, file: &str) -> Result<Option<Vec<u8>>, String> {
+    let listed = git_bytes(path, &["ls-tree", "-z", base, "--", file], None, None)?;
+    if listed.is_empty() {
+        return Ok(None);
+    }
+    git_bytes(
+        path,
+        &["cat-file", "blob", &format!("{base}:{file}")],
+        None,
+        None,
+    )
+    .map(Some)
+}
+
+/// `file`'s bytes after the patch is applied to `base`, through a throwaway index: None when the
+/// patch leaves no file there, an error when git can't say.
+fn patched_bytes(
+    path: &Path,
+    base: &str,
+    patch: &str,
+    file: &str,
+) -> Result<Option<Vec<u8>>, String> {
+    let tmp = Scratch::new("podio-judge-read-").map_err(|e| e.to_string())?;
+    let index = tmp.0.join("index");
+    git_bytes(path, &["read-tree", base], Some(&index), None)?;
+    git_bytes(path, &["apply", "--cached", "-"], Some(&index), Some(patch))?;
+    let listed = git_bytes(path, &["ls-files", "-z", "--", file], Some(&index), None)?;
+    if listed.is_empty() {
+        return Ok(None);
+    }
+    git_bytes(
+        path,
+        &["cat-file", "blob", &format!(":{file}")],
+        Some(&index),
+        None,
+    )
+    .map(Some)
 }
 
 fn sha256_hex(b: &[u8]) -> String {
@@ -937,7 +1085,60 @@ pub(crate) fn run_apply(
     by: &str,
     head: &str,
 ) -> Result<Applied, String> {
+    apply_via(ap, title, todo_id, by, head, Via::Page)
+}
+
+/// Who applies: the person from the page, or the domain itself on the judge's `allow`.
+#[derive(Clone, Copy)]
+enum Via {
+    Page,
+    Judge,
+}
+
+/// Applies a stored patch the judge allowed, on the head the judge read: only when the card's
+/// `judge` is an `allow` in mode `on`, and only while the branch is still at that head.
+pub(crate) fn run_judged_apply(
+    ap: &Value,
+    title: &str,
+    todo_id: &str,
+    by: &str,
+) -> Result<Applied, String> {
+    let j = &ap["judge"];
+    if j["kind"] != "allow" || j["mode"] != "on" {
+        return Err("the judge didn't allow this patch".into());
+    }
+    let Some(head) = j["base"].as_str() else {
+        return Err("the judge's verdict names no head".into());
+    };
+    apply_via(ap, title, todo_id, by, head, Via::Judge)
+}
+
+fn apply_via(
+    ap: &Value,
+    title: &str,
+    todo_id: &str,
+    by: &str,
+    head: &str,
+    via: Via,
+) -> Result<Applied, String> {
     let p = plan(ap)?;
+    if let Via::Judge = via {
+        // The repo's config on its default branch, read again now, must still turn the same
+        // judge on: a stored allow never outlives a judge set to shadow, off or another command.
+        let live = match &p.setup {
+            Bootstrap::Off { judge: Some(j), .. } => Some(j),
+            _ => None,
+        };
+        let same = live.is_some_and(|j| {
+            j.mode == super::judge::Mode::On && ap["judge"]["command"] == j.command.as_str()
+        });
+        if !same {
+            return Err(format!(
+                "the repo's page.apply_judge no longer turns `{}` on; the person applies it",
+                ap["judge"]["command"].as_str().unwrap_or("")
+            ));
+        }
+    }
     let (tip, new) = apply_base(&p.path, p.branch, &p.default)?;
     if tip != head {
         let at = if new { &p.default } else { p.branch };
@@ -947,7 +1148,7 @@ pub(crate) fn run_apply(
             short(&tip)
         ));
     }
-    let commit = apply_on(&p, &tip, title, todo_id, by)?;
+    let commit = apply_on(&p, &tip, title, todo_id, by, via)?;
     Ok(Applied {
         commit,
         repo: origin_of(&p.path).unwrap_or_default(),
@@ -1119,6 +1320,7 @@ fn apply_on(
     title: &str,
     todo_id: &str,
     by: &str,
+    via: Via,
 ) -> Result<String, String> {
     let tmp = Scratch::new("podio-apply-").map_err(|e| e.to_string())?;
     let pf = tmp.0.join("change.patch");
@@ -1165,7 +1367,7 @@ fn apply_on(
         let _ = std::os::unix::fs::symlink(&modules, wt.dir.join("node_modules"));
     }
     let problem = match &p.setup {
-        Bootstrap::Off { check } => check
+        Bootstrap::Off { check, .. } => check
             .as_deref()
             .filter(|c| !c.contains("{record}"))
             .and_then(|c| run_check(&wt.dir, c)),
@@ -1190,10 +1392,11 @@ fn apply_on(
     if let Some(e) = problem {
         return Err(e);
     }
-    let trailer = format!(
-        "Applied-from-page: todo {todo_id}, sha256 {}\nApplied-by: {by}",
-        p.sha256.get(..12).unwrap_or(p.sha256)
-    );
+    let sha = p.sha256.get(..12).unwrap_or(p.sha256);
+    let trailer = match via {
+        Via::Page => format!("Applied-from-page: todo {todo_id}, sha256 {sha}\nApplied-by: {by}"),
+        Via::Judge => format!("Applied-on-judge: todo {todo_id}, sha256 {sha}\nApplied-by: {by}"),
+    };
     let (ok, _, err) = git(
         &wt.dir,
         &["commit", "--quiet", "-m", title, "-m", &trailer],
@@ -1493,10 +1696,11 @@ mod tests {
                 files: vec!["a.txt".to_string()],
                 setup: Bootstrap::Off {
                     check: check.map(str::to_string),
+                    judge: None,
                 },
                 default: "main".to_string(),
             };
-            apply_on(&plan, &self.tip, "Edit a", "7", "me")
+            apply_on(&plan, &self.tip, "Edit a", "7", "me", Via::Page)
         }
 
         fn checkout(&self) -> [String; 5] {

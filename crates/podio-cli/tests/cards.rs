@@ -366,3 +366,188 @@ fn a_repo_without_config_may_only_add_one() {
         .refused(&args, &extra)
         .contains("by the bootstrap rule Apply may only touch .podio/config.yml and .garita/config.yaml until it has one; this patch also touches src/a.txt"));
 }
+
+/// A repo whose `page.apply_judge` runs `judge edit` (found on PATH) in `mode`: that judge keeps
+/// each input it is given in `bin/judge.inputs`, runs `also`, prints `answer` and exits `code`.
+fn judged(e: &Env, mode: &str, answer: &str, code: i32) {
+    judged_doing(e, mode, answer, code, "");
+}
+
+fn judged_doing(e: &Env, mode: &str, answer: &str, code: i32, also: &str) {
+    fs::write(
+        e.dir.join("home/.gitconfig"),
+        "[user]\n\tname = Judge Test\n\temail = judge@example.com\n",
+    )
+    .unwrap();
+    let judge = e.dir.join("bin/judge");
+    fs::write(
+        &judge,
+        format!("#!/bin/sh\ncat >> \"$0.inputs\"\necho >> \"$0.inputs\"\n{also}\nprintf '%s\\n' '{answer}'\nexit {code}\n"),
+    )
+    .unwrap();
+    fs::set_permissions(&judge, fs::Permissions::from_mode(0o755)).unwrap();
+    let cfg = format!(
+        "page:\n  apply: true\n  apply_judge:\n    command: \"judge edit\"\n    mode: {mode}\n"
+    );
+    e.repo("web", Some(&cfg));
+}
+
+const ALLOW: &str = r#"{"verdict":"allow","reason":"ci-pin: only moves the urzua pin to 0.4.30"}"#;
+const ESCALATE: &str = r#"{"verdict":"escalate","reason":"needs-person: not a version update"}"#;
+
+fn add_apply(e: &Env, patch: &str) -> Value {
+    e.ok(
+        &[
+            "todo",
+            "add",
+            "Add notes",
+            "--apply",
+            "github:acme/web",
+            "notes",
+            "-",
+        ],
+        patch,
+    )
+}
+
+fn inputs(e: &Env) -> Vec<Value> {
+    fs::read_to_string(e.dir.join("bin/judge.inputs"))
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+#[test]
+fn a_judges_allow_applies_the_patch_and_files_no_card() {
+    let e = Env::new();
+    judged(&e, "on", ALLOW, 0);
+    let added = add_apply(&e, &new_file("docs/notes.md"));
+    let commit = added["applied"]["commit"].as_str().unwrap().to_string();
+    assert_eq!(added["applied"]["branch"], "notes");
+    // The judge was given urzua.judge/1 for the path: no text before, the patch's text after.
+    let q = &inputs(&e)[0];
+    assert_eq!(q["schema"], "urzua.judge/1");
+    assert_eq!(q["path"], "docs/notes.md");
+    assert_eq!(q["actor"], "agent");
+    assert_eq!(q["before"], Value::Null);
+    assert_eq!(q["after"], "x\n");
+    assert!(q["diff"]
+        .as_str()
+        .unwrap()
+        .starts_with("diff --git a/docs/notes.md"));
+    assert_eq!(q["repo"]["head"].as_str().unwrap().len(), 40);
+    assert_eq!(q["repo"]["remote"], "https://github.com/acme/web");
+    // Pushed to the branch, as the domain's podio, saying the judge let it through.
+    let origin = e.dir.join("origins/acme/web.git");
+    let log = Command::new("git")
+        .arg("-C")
+        .arg(&origin)
+        .args(["log", "-1", "--format=%H%n%B", "notes"])
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&log.stdout);
+    assert!(log.starts_with(&commit), "{log}");
+    assert!(log.contains("Applied-on-judge: todo "), "{log}");
+    // The task is settled, so no Apply card waits on the person.
+    assert_eq!(e.ok(&["todo", "list"], ""), json!([]));
+    let all = e.ok(&["todo", "list", "--all"], "");
+    assert_eq!(all[0]["done_via"], "judge");
+    assert_eq!(all[0]["apply"]["judge"]["kind"], "allow");
+}
+
+#[test]
+fn an_escalation_is_an_apply_card_with_the_judges_reason() {
+    let e = Env::new();
+    judged(&e, "on", ESCALATE, 0);
+    let patch = format!("{}{}", new_file("docs/a.md"), new_file("docs/b.md"));
+    let added = add_apply(&e, &patch);
+    assert!(added.get("applied").is_none(), "{added}");
+    // One input per path, and each path's reason on the card.
+    assert_eq!(inputs(&e).len(), 2);
+    let todos = e.ok(&["todo", "list"], "");
+    let j = &todos[0]["apply"]["judge"];
+    assert_eq!(j["kind"], "escalate");
+    assert_eq!(
+        j["reasons"],
+        json!([
+            "docs/a.md: needs-person: not a version update",
+            "docs/b.md: needs-person: not a version update"
+        ])
+    );
+    assert!(todos[0].get("done_at").is_none());
+}
+
+#[test]
+fn an_allow_that_doesnt_hold_is_escalated_and_shadow_only_shows_it() {
+    // An allow with a non-zero exit is not an allow.
+    let e = Env::new();
+    judged(&e, "on", ALLOW, 2);
+    add_apply(&e, &new_file("docs/notes.md"));
+    let todos = e.ok(&["todo", "list"], "");
+    assert_eq!(todos[0]["apply"]["judge"]["kind"], "escalate");
+    // Shadow: the allow is kept on the card, and the person still applies it.
+    let e = Env::new();
+    judged(&e, "shadow", ALLOW, 0);
+    let added = add_apply(&e, &new_file("docs/notes.md"));
+    assert!(added.get("applied").is_none(), "{added}");
+    let todos = e.ok(&["todo", "list"], "");
+    assert_eq!(todos[0]["apply"]["judge"]["kind"], "allow");
+    assert_eq!(todos[0]["apply"]["judge"]["mode"], "shadow");
+}
+
+#[test]
+fn a_branch_that_moves_while_the_judge_reads_it_is_left_to_the_person() {
+    let e = Env::new();
+    e.repo("seed", None);
+    // While judging, someone pushes to the branch the judge read.
+    let origin = e.dir.join("origins/acme/web.git");
+    let push = format!(
+        "git -C {} push -q {} main:notes 2>/dev/null",
+        e.dir.join("work/seed").display(),
+        origin.display()
+    );
+    judged_doing(&e, "on", ALLOW, 0, &push);
+    let added = add_apply(&e, &new_file("docs/notes.md"));
+    assert!(added.get("applied").is_none(), "{added}");
+    assert!(
+        added["apply_error"].as_str().unwrap().contains("moved"),
+        "{added}"
+    );
+    let todos = e.ok(&["todo", "list"], "");
+    assert!(todos[0]["apply"]["judge"]["apply_error"].is_string());
+    assert!(todos[0].get("done_at").is_none());
+    // A later note on the card doesn't try the stored allow again.
+    e.ok(&["todo", "note", &todos[0]["id"].to_string(), "seen"], "");
+    assert_eq!(inputs(&e).len(), 1);
+}
+
+#[test]
+fn a_mode_change_escalates_without_asking_and_a_path_command_is_refused() {
+    let e = Env::new();
+    judged(&e, "on", ALLOW, 0);
+    let exec = "diff --git a/run.sh b/run.sh\nnew file mode 100755\n--- /dev/null\n+++ b/run.sh\n@@ -0,0 +1 @@\n+x\n";
+    add_apply(&e, exec);
+    let todos = e.ok(&["todo", "list"], "");
+    assert_eq!(todos[0]["apply"]["judge"]["kind"], "escalate");
+    assert!(!e.dir.join("bin/judge.inputs").exists());
+    let e = Env::new();
+    e.repo(
+        "web",
+        Some("page:\n  apply: true\n  apply_judge:\n    command: \"./node_modules/.bin/dak judge edit\"\n    mode: on\n"),
+    );
+    let err = e.refused(
+        &[
+            "todo",
+            "add",
+            "x",
+            "--apply",
+            "github:acme/web",
+            "notes",
+            "-",
+        ],
+        &new_file("docs/notes.md"),
+    );
+    assert!(err.contains("installed command on PATH"), "{err}");
+}

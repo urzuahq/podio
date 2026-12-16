@@ -18,6 +18,7 @@ mod derived;
 mod digest;
 pub(crate) mod gate;
 pub(crate) mod github;
+mod judge;
 mod log;
 mod notes;
 pub(crate) mod notify;
