@@ -15,7 +15,7 @@ Every number the engine uses is a key with a default. A key is read from **repo 
 | `page.session_ttl` | `duration` | `12h` | `scope` | how long a passkey sign-in on the page lasts; the server caps it at 24h |
 | `page.stepup_ttl` | `duration` | `always` | `scope` | how long one passkey sign-in or step-up covers the session's later approvals, accepts and merges; always asks each time, the server caps it at 24h and the session's end |
 | `page.github_every` | `duration` | `60s` | `scope` | how often the page server re-reads GitHub for its cards |
-| `page.github_write_gap` | `duration` | `1s` | `scope` | the least time between two GitHub writes the page server makes; they go one at a time |
+| `page.github_write_gap` | `duration` | `1s` | `scope` | the least time between two GitHub writes the page server makes; they go one at a time (other podio commands aren't paced) |
 | `messages.expire_after` | `duration` | `24h` | `scope` | when an unanswered message expires |
 | `messages.direct.mode` | `enum` | `off` | `scope` | direct messages between domains: off is central-only but asks, shadow logs what on would do, stop refuses every domain-to-domain send |
 | `messages.direct.to_pr_owners` | `bool` | `true` | `scope` | when on, every domain may send the direct kinds to a PR-owner domain |

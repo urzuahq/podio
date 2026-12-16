@@ -3,7 +3,7 @@
 //! process on the machine reads), and writes go out one at a time with a gap between them.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -131,6 +131,12 @@ pub(crate) fn classify(text: &str, now: i64) -> Option<Limited> {
         retry_at,
         reason: last_line(text),
     })
+}
+
+/// Whether `text` carries the message podio writes for a rate limit it recorded, so a check name
+/// or PR title that merely mentions one never counts.
+pub(crate) fn names_recorded_limit(text: &str) -> bool {
+    SKIPPED.is_match(text)
 }
 
 /// The rate limit a failed action's outcome carries: the message `gh_bounded` added for a limit
@@ -304,17 +310,24 @@ pub(crate) fn spent_reset(stdout: &str) -> Option<i64> {
         .max()
 }
 
-static GAP_MS: AtomicU64 = AtomicU64::new(1000);
+static PACED: AtomicBool = AtomicBool::new(false);
+static GAP_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_WRITE: Mutex<Option<Instant>> = Mutex::new(None);
 
-/// Sets the least time between two writes this process makes.
+/// Paces this process's writes: one at a time, at least `secs` apart. Only the page server calls
+/// it; other podio commands write unpaced.
 pub(crate) fn set_write_gap(secs: u64) {
     GAP_MS.store(secs.saturating_mul(1000), Ordering::Relaxed);
+    PACED.store(true, Ordering::Relaxed);
 }
 
-/// Runs `f`, a write, after every other write of this process finished and the gap since the
-/// last one passed.
+/// Runs `f`, a write. Once paced, it runs after every other write of this process finished and
+/// the gap since the last one passed; GitHub asks for writes made serially, so a slow write holds
+/// the next one.
 pub(crate) fn one_write<T>(f: impl FnOnce() -> T) -> T {
+    if !PACED.load(Ordering::Relaxed) {
+        return f();
+    }
     let mut last = LAST_WRITE.lock().unwrap_or_else(PoisonError::into_inner);
     let gap = Duration::from_millis(GAP_MS.load(Ordering::Relaxed));
     if let Some(wait) = last.and_then(|at| gap.checked_sub(at.elapsed())) {
@@ -330,6 +343,20 @@ mod tests {
     use super::*;
 
     const NOW: i64 = 1_800_000_000;
+
+    #[test]
+    fn only_podios_own_limit_message_names_a_recorded_limit() {
+        let l = Limited {
+            kind: Kind::Secondary,
+            retry_at: NOW + 60,
+            reason: "secondary rate limit".into(),
+        };
+        assert!(names_recorded_limit(&l.message()));
+        assert!(!names_recorded_limit("Failing: Handle HTTP 429 (failure)"));
+        assert!(!names_recorded_limit(
+            "API rate limit exceeded tests (failure)"
+        ));
+    }
 
     #[test]
     fn an_outcome_reads_as_limited_only_for_a_limit_podio_recorded() {
@@ -457,8 +484,9 @@ mod tests {
     }
 
     #[test]
-    fn writes_go_one_at_a_time_with_the_gap_between() {
+    fn paced_writes_go_one_at_a_time_with_the_gap_between() {
         GAP_MS.store(150, Ordering::Relaxed);
+        PACED.store(true, Ordering::Relaxed);
         let stamps = std::sync::Arc::new(Mutex::new(Vec::new()));
         let hs: Vec<_> = (0..3)
             .map(|_| {
@@ -482,6 +510,7 @@ mod tests {
                 w[1] - w[0]
             );
         }
-        GAP_MS.store(1000, Ordering::Relaxed);
+        PACED.store(false, Ordering::Relaxed);
+        GAP_MS.store(0, Ordering::Relaxed);
     }
 }

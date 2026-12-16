@@ -1735,7 +1735,7 @@ pub(super) fn watch_awaiting(app: &App) -> Vec<Value> {
     watch_held(app, &mut did);
     watch_rate_held(app, &mut did);
     let Ok(st) = read(app) else { return did };
-    let limited = |s: &str| ratelimit::classify(s, clock::now_secs()).is_some();
+    let limited = ratelimit::names_recorded_limit;
     for t in st.list(Collection::Todos) {
         let m = &t["merge"];
         if is_set(m.get("queued")) || is_set(m.get("auto")) {
