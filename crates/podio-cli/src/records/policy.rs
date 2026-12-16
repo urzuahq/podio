@@ -97,8 +97,9 @@ pub(crate) fn files_class(paths: &[String]) -> String {
     .to_string()
 }
 
-/// Whether the PR's classes allow an agent merge: known, not `unknown`, the scope's merge policy
-/// isn't `person`, and no guarded class but `protected` among them.
+/// Whether the PR's classes allow an agent merge: `protected` among them and no other guarded
+/// class, known, not `unknown`, and the scope's merge policy isn't `person`. Any other PR merges
+/// under the normal policy, never through the carve-out.
 pub(crate) fn agent_mergeable_classes(st: &State, pr: &Value) -> bool {
     let merge = st.meta.get("merge").and_then(Value::as_str);
     let classes: Vec<&str> = ["class", "user_class"]
@@ -108,6 +109,7 @@ pub(crate) fn agent_mergeable_classes(st: &State, pr: &Value) -> bool {
         .collect();
     let held = super::page::guarded(st);
     merge != Some("person")
+        && classes.contains(&"protected")
         && text(pr, "class").is_some_and(|c| !c.is_empty() && c != "unknown")
         && !classes.contains(&"unknown")
         && classes
@@ -203,6 +205,10 @@ mod tests {
         assert_eq!(by("protected", &[]), "user");
         assert_eq!(merged_by(&st, &json!({"class": "protected"})), "user");
         assert_eq!(by("guarded", &[".github/workflows/ci.yml"]), "user");
+        assert!(
+            !agent_mergeable_classes(&st, &with_files("engine", &[".github/workflows/ci.yml"])),
+            "a PR outside the guarded classes merges under the normal policy, not the carve-out"
+        );
         let both = json!({"class": "protected", "user_class": "guarded",
             "files": [".github/workflows/ci.yml"]});
         assert_eq!(merged_by(&st, &both), "user");

@@ -125,6 +125,39 @@ pub(crate) fn check_event(actor: &Actor, kind: &str, key: Option<&str>) -> Resul
     }
 }
 
+/// Whether `actor` may log `pr.review` for the PR `key`: only central or a domain other than the
+/// PR's owner (central when it has none) and the domain that handed it over. A task is its
+/// domain's worker, so it never reviews.
+pub(crate) fn check_review(actor: &Actor, st: &State, key: Option<&str>) -> Result<(), Error> {
+    let pr = st
+        .list(Collection::Prs)
+        .iter()
+        .find(|p| key.is_some() && p.get("url").and_then(Value::as_str) == key);
+    let field = |k: &str| {
+        pr.and_then(|p| p.get(k))
+            .and_then(Value::as_str)
+            .filter(|d| !d.is_empty())
+    };
+    let independent = match actor {
+        Actor::Central => field("domain").is_some(),
+        Actor::Domain(d) => {
+            field("domain") != Some(d.as_str()) && field("handed_by") != Some(d.as_str())
+        }
+        _ => false,
+    };
+    if pr.is_some() && independent {
+        Ok(())
+    } else {
+        Err(Error::denied(
+            actor,
+            format!(
+                "review {}: not an independent reviewer of a tracked PR",
+                key.unwrap_or("-")
+            ),
+        ))
+    }
+}
+
 pub(crate) fn check(
     actor: &Actor,
     before: &State,
@@ -627,10 +660,33 @@ mod tests {
     }
 
     #[test]
+    fn only_an_independent_agent_logs_a_review_of_a_tracked_pr() {
+        let mut st = State::default();
+        st.list_mut(Collection::Prs)
+            .push(serde_json::json!({"url": URL, "domain": "web", "handed_by": "api"}));
+        let ok = |st: &State, a: Actor| check_review(&a, st, Some(URL)).is_ok();
+        assert!(ok(&st, Actor::Domain("docs".into())));
+        assert!(ok(&st, Actor::Central));
+        assert!(!ok(&st, Actor::Domain("web".into())), "the owner");
+        assert!(
+            !ok(&st, Actor::Domain("api".into())),
+            "the domain that handed it over"
+        );
+        assert!(!ok(&st, Actor::Task("r1".into())), "a domain's worker");
+        assert!(check_review(
+            &Actor::Domain("docs".into()),
+            &st,
+            Some("https://github.com/o/r/pull/9")
+        )
+        .is_err());
+        st.list_mut(Collection::Prs)[0]["domain"] = serde_json::Value::Null;
+        assert!(!ok(&st, Actor::Central), "central owns a PR with no domain");
+    }
+
+    #[test]
     fn domains_log_pr_hold_and_after_events() {
         let web = Actor::Domain("web".into());
         assert!(check_event(&web, "pr.hold", Some(URL)).is_ok());
-        assert!(check_event(&web, "pr.review", Some(URL)).is_ok());
         assert!(check_event(&web, "pr.agent_merge", Some(URL)).is_ok());
         assert!(check_event(&web, "pr.after", Some(URL)).is_ok());
     }
