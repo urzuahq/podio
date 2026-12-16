@@ -1751,6 +1751,27 @@ fn approve_reviews_the_exact_head_of_a_gate_card_and_never_merges() {
     assert_eq!(events[0].payload["auth"], "passkey+stepup");
 }
 
+#[test]
+fn approve_at_a_head_already_approved_by_this_login_posts_no_second_review() {
+    let e = Env::new();
+    gate_pr(&e, HEAD, 0);
+    fs::write(
+        e.dir.join("gh/pr.json"),
+        json!({"state": "OPEN", "headRefOid": HEAD, "latestReviews": [
+            {"state": "APPROVED", "author": {"login": "me"}, "commit": {"oid": HEAD}}]})
+        .to_string(),
+    )
+    .unwrap();
+    let (s, mut a) = signed_in(&e);
+    let card = s.card_id("pr:o/r#7");
+    let body = json!({"subject": "pr:o/r#7", "head": HEAD, "card": card});
+    let r = s.post("/approve", s.step_up(&mut a, "/approve", &body));
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert_eq!(r.body["already"], true, "{}", r.text);
+    let calls = e.gh_calls();
+    assert!(!calls.contains("event=APPROVE"), "{calls}");
+}
+
 fn accept_todo(e: &Env, title: &str) -> i64 {
     add_todo(
         e,
@@ -2094,8 +2115,9 @@ fn the_page_renders_cards_merged_and_domain_items_and_streams_changes() {
     let second = read_event(&mut reader);
     assert_ne!(first, second, "a change reaches the page");
     assert!(
-        started.elapsed() < Duration::from_secs(3),
-        "within two seconds or so"
+        started.elapsed() < Duration::from_secs(2),
+        "a change reaches the page within two seconds: {:?}",
+        started.elapsed()
     );
 }
 
