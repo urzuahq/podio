@@ -3308,6 +3308,11 @@ fn a_question_row_answers_with_a_number_key_and_enter_and_the_post_waits_out_the
         answer.contains("pickButton(row, opt)") && answer.contains("act(b, true)"),
         "the committed answer presses the card's own button: {answer}"
     );
+    assert!(
+        at(answer, "if (b.classList.contains(\"merge-btn\")) {\n        b.click();\n        b.focus();\n        return;")
+            < at(answer, "act(b, true)"),
+        "a keyed merge only arms the button, so it still takes a second press: {answer}"
+    );
     let pick = &js[at(&js, "function pickButton(")..at(&js, "function setupInbox()")];
     assert!(
         pick.contains("!b.dataset.override && !b.dataset.overrideRed && !b.dataset.free"),
@@ -6207,7 +6212,22 @@ fn an_agent_merges_a_carve_out_pr_only_green_and_reviewed_independently_at_its_h
     agent_files(&e, &[".github/workflows/ci.yml", "crates/x/AGENTS.md"]);
     fs::write(e.dir.join("gh/type"), "symlink\n").unwrap();
     agent_merge_refused(&e, "domain/api", "is a symlink at the head");
-    fs::write(e.dir.join("gh/type"), "file\n").unwrap();
+    fs::write(
+        e.dir.join("gh/type"),
+        "file\nbase64\non:\n  push:\n    tags: ['v*']\n",
+    )
+    .unwrap();
+    agent_merge_refused(&e, "domain/api", "a release workflow");
+    fs::write(e.dir.join("gh/type"), "file\nnone\n").unwrap();
+    agent_merge_refused(&e, "domain/api", "GitHub sent no text");
+    agent_files(&e, &[".github/workflows/release.yml"]);
+    agent_merge_refused(&e, "domain/api", ".github/workflows/release.yml");
+    agent_files(&e, &[".github/workflows/ci.yml", "crates/x/AGENTS.md"]);
+    fs::write(
+        e.dir.join("gh/type"),
+        "file\nbase64\non: [push, pull_request]\n",
+    )
+    .unwrap();
 
     let done = e.ok("domain/api", &["pr", "agent-merge", PR7, "--head", HEAD]);
     assert!(
