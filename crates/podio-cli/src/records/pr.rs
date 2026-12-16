@@ -722,8 +722,23 @@ fn agent_merge(ctx: &Ctx, url: &str, head: &str) -> Res {
         (review.actor.to_string(), json!(review.id))
     };
     drop(st);
-    let step = gh::agent_merge_ready(url, head, agent_rules_path, resuming)
-        .or_else(|e| die(format!("needs_checks: {e}")))?;
+    if !resuming && reviewer == actor.to_string() {
+        return die("needs_review: the reviewer can't also merge it; another agent reviews, or the owner merges");
+    }
+    let step = match gh::agent_merge_ready(url, head, agent_rules_path, resuming) {
+        Ok(s) => s,
+        Err(e) => {
+            if e.starts_with("changes paths outside the carve-out") {
+                // A push took it out of the carve-out: the person's again, not stuck between queues.
+                store.edit(&actor, |st| {
+                    let i = find(st, Collection::Prs, "url", url, "PR")?;
+                    obj(&mut st.list_mut(Collection::Prs)[i]).shift_remove("files");
+                    Ok(())
+                })?;
+            }
+            return die(format!("needs_checks: {e}"));
+        }
+    };
     let merged = match step {
         gh::AgentStep::Done(m) => m,
         gh::AgentStep::Ready { flag, title, files } => {

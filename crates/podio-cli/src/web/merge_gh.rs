@@ -1239,12 +1239,18 @@ fn pr_paths(repo: &str, number: &str, expected: Option<u64>) -> Result<Vec<Strin
         "--paginate",
         &format!("repos/{repo}/pulls/{number}/files?per_page=100"),
         "--jq",
-        r#".[] | [.filename, (.previous_filename // "")] | @tsv"#,
+        r#".[] | [.filename, (.previous_filename // "")] | tojson"#,
     ]);
     if !ok {
         return Err(format!("can't list the PR's files: {se}"));
     }
-    let rows: Vec<&str> = so.lines().filter(|l| !l.trim().is_empty()).collect();
+    // One JSON array a line: @tsv would escape a backslash or tab in a path.
+    let rows: Vec<Vec<String>> = so
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(serde_json::from_str::<Vec<String>>)
+        .collect::<Result<_, _>>()
+        .map_err(|e| format!("can't read the PR's files: {e}"))?;
     if rows.is_empty() || expected != Some(rows.len() as u64) {
         return Err(format!(
             "GitHub listed {} files for a PR it says changes {}",
@@ -1252,14 +1258,10 @@ fn pr_paths(repo: &str, number: &str, expected: Option<u64>) -> Result<Vec<Strin
             expected.map_or("an unknown number".into(), |n| n.to_string())
         ));
     }
-    let mut paths = Vec::new();
-    for p in rows
-        .iter()
-        .flat_map(|r| r.split('\t'))
-        .filter(|p| !p.is_empty())
-    {
-        if !paths.iter().any(|x| x == p) {
-            paths.push(p.to_string());
+    let mut paths: Vec<String> = Vec::new();
+    for p in rows.into_iter().flatten().filter(|p| !p.is_empty()) {
+        if !paths.contains(&p) {
+            paths.push(p);
         }
     }
     Ok(paths)

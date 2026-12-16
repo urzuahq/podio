@@ -5376,11 +5376,8 @@ fn agent_files(e: &Env, files: &[&str]) {
     let rows: String = files
         .iter()
         .map(|f| {
-            if f.contains('\t') {
-                format!("{f}\n")
-            } else {
-                format!("{f}\t\n")
-            }
+            let (path, old) = f.split_once('\t').unwrap_or((f, ""));
+            format!("{}\n", json!([path, old]))
         })
         .collect();
     fs::write(e.dir.join("gh/files.tsv"), rows).unwrap();
@@ -5621,6 +5618,25 @@ fn a_rerun_finishes_an_agent_merge_github_made_and_a_refused_one_leaves_no_mark(
     );
     let n = e.store().events(Some("pr.agent_merge"), 0).unwrap().len();
     assert_eq!(n, 1, "one event for the merge");
+}
+
+#[test]
+fn the_reviewer_never_merges_and_a_push_out_of_the_carve_out_returns_it_to_the_person() {
+    let e = Env::new();
+    carve_out_pr(&e, &[".github/workflows/ci.yml"]);
+    e.ok("central", &["pr", "review", PR7, "--head", HEAD, "--clean"]);
+    agent_merge_refused(&e, "central", "reviewer can't also merge");
+
+    e.ok(
+        "domain/docs",
+        &["pr", "review", PR7, "--head", HEAD, "--clean"],
+    );
+    agent_files(&e, &[".github/workflows/ci.yml", "src\\main.rs"]);
+    agent_merge_refused(&e, "domain/api", "src\\main.rs");
+    assert!(
+        e.state().list(Collection::Prs)[0].get("files").is_none(),
+        "the PR is the person's again"
+    );
 }
 
 #[test]
