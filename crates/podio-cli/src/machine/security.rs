@@ -587,14 +587,20 @@ pub(crate) fn turn_page_auth(to: &str) -> Result<Option<Value>> {
 pub(crate) const ALLOW_PREFIX: &str = "approvals.allow.";
 const ALLOW_FIELD: &str = "approvals.allow";
 
-/// The scope's `approvals.allow` rules, keyed `<kind>.<class>`.
+/// The scope's `approvals.allow` rules, keyed `<kind>.<class>`; an entry that isn't a record is skipped.
 pub(crate) fn allow_rules(scope: &str) -> Map<String, Value> {
     let (_, scopes) = security_doc().unwrap_or_default();
     scopes
         .get(scope)
         .and_then(|s| s.get(ALLOW_FIELD))
         .and_then(Value::as_object)
-        .cloned()
+        .map(|rules| {
+            rules
+                .iter()
+                .filter(|(_, r)| r.is_object())
+                .map(|(k, r)| (k.clone(), r.clone()))
+                .collect()
+        })
         .unwrap_or_default()
 }
 

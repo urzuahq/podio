@@ -5186,6 +5186,18 @@ fn always_allow_is_saved_only_with_a_fresh_step_up_for_its_exact_rule_and_never_
     assert_eq!(last.payload["to"]["rule"], RULE_STANDARD);
     let rules = s.get("/whoami").body["allow_rules"].clone();
     assert_eq!(rules[0]["key"], ALLOW_STANDARD, "{rules}");
+    let path = e.dir.join("home/.config/podio/security.json");
+    let mut doc = security_file(&e);
+    doc["scopes"]["t"]["approvals.allow"]["approve.routine"] = json!("x");
+    fs::write(&path, doc.to_string()).unwrap();
+    let who = s.get("/whoami");
+    assert_eq!(who.status, 200, "a corrupt entry never breaks the page");
+    assert_eq!(
+        who.body["allow_rules"].as_array().unwrap().len(),
+        1,
+        "{}",
+        who.body
+    );
     assert!(
         !e.gh_calls().contains("event=APPROVE"),
         "a red card is never approved by the rule: {}",
