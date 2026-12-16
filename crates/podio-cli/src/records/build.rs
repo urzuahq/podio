@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 
 use super::common::{die, dumps, invalid, is_set, log_change, now, out, text, Res};
 use super::derived::{self, Limits};
-use super::github::gh;
+use super::github::{self, gh};
 use crate::machine::{self, status};
 use crate::scope::Ctx;
 
@@ -76,7 +76,7 @@ fn limits(st: &State) -> Limits {
 
 /// Whether the smaller remaining share of the token's GraphQL and core limits is above the reserve.
 fn gh_budget_ok(reserve_percent: u64) -> bool {
-    let (ok, stdout, _) = gh(&["api", "rate_limit"]);
+    let (ok, stdout, _) = github::gh_read(&["api", "rate_limit"]);
     let ratio = super::github::budget_ratio(&stdout);
     match ratio {
         Some(r) if ok => r * 100.0 >= reserve_percent as f64,
@@ -126,8 +126,55 @@ fn pr_view_shape(pr: &Value) -> Value {
     d
 }
 
-/// The facts of `urls` (at most [`PRS_PER_QUERY`]) from one GraphQL query, one alias per PR.
+/// The facts of `urls` (at most [`PRS_PER_QUERY`]) on the read token, with the PRs of repos it
+/// can't see read in a second query on the user's login.
 fn read_prs(urls: &[String]) -> Vec<Result<Value, String>> {
+    let repo = |u: &String| PR_URL.captures(u).map(|m| format!("{}/{}", &m[1], &m[2]));
+    let on_token = github::reads_on_token();
+    let (mut login, first): (Vec<usize>, Vec<usize>) = (0..urls.len())
+        .partition(|&i| on_token && repo(&urls[i]).is_some_and(|r| github::token_unseen(&r)));
+    for &i in &login {
+        if let Some(r) = repo(&urls[i]) {
+            github::note_unseen(&r);
+        }
+    }
+    let mut out: Vec<Result<Value, String>> = vec![Err(String::new()); urls.len()];
+    if !first.is_empty() {
+        let batch: Vec<String> = first.iter().map(|&i| urls[i].clone()).collect();
+        let (results, used_token) = query_prs(&batch, github::gh_read_batch);
+        for (&i, (r, alias_error)) in first.iter().zip(results) {
+            match r {
+                Err(e) if used_token && github::token_cannot_see(&e) => {
+                    if let (true, Some(r)) = (alias_error, repo(&urls[i])) {
+                        github::mark_unseen(&r);
+                    }
+                    login.push(i);
+                }
+                r => out[i] = r,
+            }
+        }
+    }
+    if !login.is_empty() {
+        let batch: Vec<String> = login.iter().map(|&i| urls[i].clone()).collect();
+        let (results, _) = query_prs(&batch, |a| {
+            let (ok, so, se) = gh(a);
+            (ok, so, se, false)
+        });
+        for (&i, (r, _)) in login.iter().zip(results) {
+            out[i] = r;
+        }
+    }
+    out
+}
+
+type PrRead = (Result<Value, String>, bool);
+
+/// The facts of `urls` from one GraphQL query run by `run`, one alias per PR, each with whether
+/// its error is the alias's own; and whether the answer came from the read token.
+fn query_prs(
+    urls: &[String],
+    run: impl Fn(&[&str]) -> (bool, String, String, bool),
+) -> (Vec<PrRead>, bool) {
     let fields = PR_FIELDS.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut query = String::from("query {");
     for (i, url) in urls.iter().enumerate() {
@@ -142,11 +189,30 @@ fn read_prs(urls: &[String]) -> Vec<Result<Value, String>> {
         return prs_from_response(urls, false, "", "");
     }
     query.push_str(" }");
-    let (ok, stdout, stderr) = gh(&["api", "graphql", "-f", &format!("query={query}")]);
-    prs_from_response(urls, ok, &stdout, &stderr)
+    let (ok, stdout, stderr, used_token) =
+        run(&["api", "graphql", "-f", &format!("query={query}")]);
+    let body = serde_json::from_str::<Value>(&stdout).unwrap_or(Value::Null);
+    let own_error = |i: usize| {
+        body["errors"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|e| e["path"][0] == format!("p{i}").as_str())
+    };
+    let results = prs_from_response(urls, ok, &stdout, &stderr)
+        .into_iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let own = r.is_err() && own_error(i);
+            (r, own)
+        })
+        .collect();
+    let limited = super::ratelimit::classify(&stderr, super::clock::now_secs()).is_some();
+    // A rate-limited read token keeps its answer: the user's login is kept for writes.
+    (results, used_token && !limited)
 }
 
-/// Each of `urls`' facts from the response to [`read_prs`]'s query, or why it has none.
+/// Each of `urls`' facts from the response to [`query_prs`]'s query, or why it has none.
 fn prs_from_response(
     urls: &[String],
     ok: bool,
@@ -266,18 +332,22 @@ fn build(ctx: &Ctx, a: &BuildArgs) -> Res<Value> {
         .and_then(|r| r.value.as_u64())
         .unwrap_or(8) as usize;
     // GitHub reads take minutes; reading them inside the write transaction would lock out every writer.
-    let github = !a.local && machine::which("gh", &[]).is_some();
-    let limit = github
-        .then(|| super::ratelimit::blocked("user", false))
-        .flatten();
-    let (facts, errors) = match (&snap, limit) {
+    let online = !a.local && machine::which("gh", &[]).is_some();
+    github::read_as_scope(&scope);
+    let limit = online.then(github::reads_limited).flatten();
+    let (facts, mut errors) = match (&snap, limit) {
         (Some(_), Some(l)) => (
             Vec::new(),
             vec![format!("GitHub reads skipped: {}", l.message())],
         ),
-        (Some(s), None) if github && gh_budget_ok(reserve) => refresh_prs(s, workers),
+        (Some(s), None) if online && gh_budget_ok(reserve) => refresh_prs(s, workers),
         _ => (Vec::new(), Vec::new()),
     };
+    for repo in github::take_unseen() {
+        errors.push(format!(
+            "GitHub read token can't see {repo}: read with your gh login for the next hour"
+        ));
+    }
     let mark = !(a.no_mark || a.print);
     let scope_dir = crate::skill::scope_dir(ctx).or_else(die)?;
     let (st, news) = super::write(ctx, |st, _| {

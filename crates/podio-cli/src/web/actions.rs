@@ -14,7 +14,7 @@ use crate::messages::{send_logged, Outgoing};
 use crate::records::clock;
 use crate::records::common::{is_set, log_change, now, obj, py_str, text};
 use crate::records::derive::{settled, todo_open};
-use crate::records::github::{gh, merge_enabled};
+use crate::records::github::{gh, gh_read, merge_enabled};
 use crate::records::page::{self, Github};
 use crate::records::{card, config, ratelimit};
 
@@ -659,7 +659,7 @@ fn apply_next(done: &card::Applied) -> String {
     let (ok, so, _) = if done.repo.is_empty() {
         (false, String::new(), String::new())
     } else {
-        gh(&[
+        gh_read(&[
             "pr",
             "list",
             "-R",
@@ -743,7 +743,7 @@ fn approve_now(app: &App, login: &str, body: &Value, su: &StepUp) -> Outcome {
         return no(403, why);
     }
     let url = format!("https://github.com/{repo}/pull/{number}");
-    let (ok, so, se) = gh(&[
+    let (ok, so, se) = gh_read(&[
         "pr",
         "view",
         &url,
