@@ -286,8 +286,12 @@ pub(crate) fn script(plan: &Plan) -> Result<String> {
         &mut s,
         "#    against the sha256 podio seal read, so a file swapped since then isn't installed.",
     );
-    ln(&mut s, "for d in /usr/local /usr/local/bin; do");
-    ln(&mut s, "  [ \"$(stat -c %u \"$d\")\" = 0 ] && [ $(( 0$(stat -c %a \"$d\") & 022 )) = 0 ] || { echo \"$d must be root's and writable only by root (chown root:root, chmod 755)\" >&2; exit 1; }");
+    ln(&mut s, "install -d -o root -g root -m 755 /usr/local/sbin");
+    ln(
+        &mut s,
+        "for d in / /usr /usr/local /usr/local/bin /usr/local/sbin; do",
+    );
+    ln(&mut s, "  [ \"$(stat -c %u \"$d\")\" = 0 ] && [ $(( 0$(stat -c %a \"$d\") & 022 )) = 0 ] && [ -z \"$(getfacl -cs \"$d\" 2>/dev/null)\" ] || { echo \"$d must be root's, writable only by root and carry no ACL (chown root:root, chmod 755, setfacl -b)\" >&2; exit 1; }");
     ln(&mut s, "done");
     ln(&mut s, "t=$(mktemp -d); trap 'rm -rf \"$t\"' EXIT");
     for (name, from, sha) in &plan.tools {

@@ -703,11 +703,10 @@ fn in_scratch_index(path: &Path, steps: &[(&[&str], Option<&str>)]) -> Result<St
     let mut last = String::new();
     for &(args, input) in steps {
         let mut cmd = Command::new("git");
-        cmd.arg("-C")
-            .arg(path)
-            .args(args)
-            .env("GIT_INDEX_FILE", &index);
+        cmd.arg("-C").arg(path).args(args);
+        // After tool_env, which clears the environment in an isolated page.
         tool_env(&mut cmd);
+        cmd.env("GIT_INDEX_FILE", &index);
         let (ok, so, se) =
             run_bounded_input(cmd, GIT_TIMEOUT, input.map(|i| i.as_bytes().to_vec()));
         if !ok {
@@ -912,10 +911,11 @@ fn git_bytes(
 ) -> Result<Vec<u8>, String> {
     let mut cmd = Command::new("git");
     cmd.arg("-C").arg(path).args(args);
+    // After tool_env, which clears the environment in an isolated page.
+    tool_env(&mut cmd);
     if let Some(i) = index {
         cmd.env("GIT_INDEX_FILE", i);
     }
-    tool_env(&mut cmd);
     cmd.stdin(if input.is_some() {
         Stdio::piped()
     } else {

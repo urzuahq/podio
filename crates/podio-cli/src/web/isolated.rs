@@ -120,11 +120,17 @@ pub(crate) fn tool_env(cmd: &mut std::process::Command, i: &Install) {
 /// or podio run or read something the install didn't choose.
 fn env_refusals(vars: impl Iterator<Item = String>) -> Vec<String> {
     vars.filter(|k| {
-        ["GIT_", "GH_", "LD_", "GITHUB_"]
+        ["GIT_", "GH_", "LD_", "GITHUB_", "SSL_CERT_", "XDG_"]
             .iter()
             .any(|p| k.starts_with(p))
-            || k == "PODIO_GARITA"
-            || k == "PODIO_KIT"
+            || k.to_ascii_uppercase().ends_with("_PROXY")
+            || [
+                "PODIO_GARITA",
+                "PODIO_KIT",
+                "CURL_CA_BUNDLE",
+                "REQUESTS_CA_BUNDLE",
+            ]
+            .contains(&k.as_str())
     })
     .map(|k| format!("{k} is set"))
     .collect()
@@ -477,6 +483,7 @@ mod tests {
                 "GIT_SSH_COMMAND",
                 "GH_TOKEN",
                 "LD_PRELOAD",
+                "https_proxy",
                 "PODIO_GARITA",
                 "PODIO_STATE_ROOT",
             ]
@@ -489,6 +496,7 @@ mod tests {
                 "GIT_SSH_COMMAND is set",
                 "GH_TOKEN is set",
                 "LD_PRELOAD is set",
+                "https_proxy is set",
                 "PODIO_GARITA is set"
             ]
         );

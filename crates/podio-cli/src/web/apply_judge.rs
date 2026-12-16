@@ -42,13 +42,21 @@ pub(super) fn judge_waiting(app: &App) -> bool {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get_or_insert_with(HashSet::new)
-            .insert((format!("{}/{id}", app.scope), sha));
+            .insert((format!("{}/{id}", app.scope), sha.clone()));
         if !first {
             continue;
         }
         match crate::records::todo::judge_pending(&ctx, &id, "page") {
             Ok(r) => changed |= r.get("judged").and_then(Value::as_bool) == Some(true),
-            Err(e) => eprintln!("podio: judging todo {id}: {e}"),
+            Err(e) => {
+                // Nothing was stored, so the card is tried again on the next pass.
+                ASKED
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get_or_insert_with(HashSet::new)
+                    .remove(&(format!("{}/{id}", app.scope), sha));
+                eprintln!("podio: judging todo {id}: {e}");
+            }
         }
     }
     changed
