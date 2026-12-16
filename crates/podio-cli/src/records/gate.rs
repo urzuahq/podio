@@ -1465,7 +1465,7 @@ mod tests {
 
     #[test]
     fn the_repo_example_parses_in_order() {
-        let gates = gate(include_str!("../../../../.orch/config.yml")).expect("valid");
+        let gates = gate(include_str!("../../../../.podio/config.yml")).expect("valid");
         let names: Vec<&str> = gates.iter().map(|g| g.name.as_str()).collect();
         assert_eq!(names, ["coderabbit-strict", "coderabbit"]);
         assert_eq!(gates[0].unavailable, Unavailable::Block);

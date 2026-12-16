@@ -20,7 +20,7 @@ The point of the port (ADR-1, ADR-2): one engine, one binary, one name.
 ## Done means
 
 - Every thread in the scope runs the Rust `podio` for a week with no fallback, and every repo keeps its config only at `.podio/config.yml`.
-- Rollback is written down and tested in the shadow week: the store is unchanged, so restoring the old command and config path undoes the cutover.
+- Rollback is written down and tested in the shadow week: the store is unchanged, so restoring the old command and config path undoes the cutover. — evidence: test:scripts/cutover_rollback_test.sh
 
 > **Revision log**
 >
@@ -31,3 +31,4 @@ The point of the port (ADR-1, ADR-2): one engine, one binary, one name.
 > | 2026-12-10 | Target moved to 2026-12-17: the port finishes today and shadow running starts tonight. | **editorial** |
 > | 2026-12-10 | Cutover prepared: shadow mode, nightly write replay and a rollback rehearsal in a temp HOME (#59, `scripts/cutover_rollback_test.sh`), relay and hook rollbacks tried on devbox and devbox2 on 2026-12-10 (#60, `docs/cutover.md` sections 3 and 4). No bullet is fully met: the shadow week has not run, no thread has run a week without fallback, and this repo's config is still at `.orch/config.yml`. | **editorial** |
 > | 2026-12-15 | Priority P0 and Target 2026-12-26, from the roadmap review the maintainer approved (urzuahq decision 3885, 2026-12-15). | **substantive** |
+> | 2026-12-16 | Evidence. `PODIO_FALLBACK` is removed from the installed wrappers on both machines (urzuahq decision 4073, the user's call to stop waiting out the week), with no hand-off to the old engine since #179. `scripts/cutover_rollback_test.sh --pinned <the pre-removal wrapper> --candidate <podio a05c5e9>` passed on 2026-12-16: the wrapper restored byte for byte, the old config path back, the store unchanged by rollback, and the old engine reading and writing after it. This repo's config is only at `.podio/config.yml` from this change. Open: the other repos in the scope still to move their config. | **evidence** |
