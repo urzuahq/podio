@@ -584,7 +584,12 @@
       return;
     }
     const c = e.target.closest("button[data-copy]");
-    if (!c || navigator.clipboard) return;
+    if (!c) return;
+    // The kit swallows a rejected clipboard write, so retry it here and fall back on failure.
+    if (navigator.clipboard) navigator.clipboard.writeText(c.dataset.copy).catch(() => copyByHand(c));
+    else copyByHand(c);
+  });
+  function copyByHand(c) {
     const ta = el("textarea", { class: "offscreen" });
     ta.value = c.dataset.copy;
     document.body.append(ta);
@@ -597,7 +602,7 @@
     c.dataset.state = "copied";
     c.textContent = "Copied";
     setTimeout(() => { delete c.dataset.state; c.textContent = label; }, 1500);
-  });
+  }
   const CLEARED_KEY = "podio.cleared";
   function clearedMap() {
     try { return parse(localStorage.getItem(CLEARED_KEY), {}); } catch (_) { return {}; }
