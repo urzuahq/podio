@@ -22,7 +22,7 @@ mod log;
 mod notes;
 pub(crate) mod notify;
 pub(crate) mod page;
-mod policy;
+pub(crate) mod policy;
 mod pr;
 mod publish;
 pub(crate) mod ratelimit;
