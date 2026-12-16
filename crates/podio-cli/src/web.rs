@@ -322,6 +322,9 @@ impl App {
     /// Whether the read token's rate limit is under `build.github_reserve_percent`, read at most
     /// once a minute; an unreadable limit doesn't pause reads.
     fn budget_low(&self, st: &State, now: i64) -> bool {
+        if github::reads_limited().is_some() {
+            return true;
+        }
         let reserve = settings::resolve("build.github_reserve_percent", None, &st.meta)
             .ok()
             .and_then(|r| r.value.as_u64())
@@ -349,6 +352,9 @@ impl App {
             let mut cache = self.cache.lock().map_err(|_| "page cache poisoned")?;
             let st = store.read().map_err(|e| e.to_string())?;
             let every = secs(&st.meta, "page.github_every", 60);
+            crate::records::ratelimit::set_write_gap(
+                u64::try_from(secs(&st.meta, "page.github_write_gap", 1)).unwrap_or(1),
+            );
             let paused = self.budget_low(&st, now);
             *cache = std::mem::take(&mut *cache).every(every);
             let mode = if paused {

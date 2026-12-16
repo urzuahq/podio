@@ -25,6 +25,7 @@ pub(crate) mod page;
 mod policy;
 mod pr;
 mod publish;
+pub(crate) mod ratelimit;
 pub(crate) mod ready;
 mod risk;
 pub(crate) mod thread;

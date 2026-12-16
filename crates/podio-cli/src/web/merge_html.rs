@@ -341,9 +341,30 @@ pub(super) fn card(card: &Value) -> String {
             s(&m["auto_off"], "at"),
             s(&m["auto_off"], "why")
         )
+    } else if at_head("rate_limited") && is_set(m["rate_limited"].get("failed")) {
+        format!(
+            "Queued {} not done: {}",
+            s(&m["rate_limited"], "action"),
+            s(&m["rate_limited"], "failed")
+        )
     } else {
         String::new()
     };
+    if at_head("rate_limited") && !is_set(m["rate_limited"].get("failed")) {
+        let l = &m["rate_limited"];
+        let at = s(l, "retry_at");
+        h.push_str(&line(
+            "merge-status",
+            &format!(
+                "Queued: GitHub limit, retrying at {} ({} by {}, try {}).",
+                at.get(11..16).unwrap_or(at),
+                s(l, "action"),
+                s(l, "by"),
+                l["attempts"].as_u64().unwrap_or(1)
+            ),
+        ));
+        return h;
+    }
     let via = if at_head("queued") {
         "queue".to_string()
     } else if at_head("auto") {

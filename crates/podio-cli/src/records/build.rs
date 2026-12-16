@@ -84,7 +84,105 @@ fn gh_budget_ok(reserve_percent: u64) -> bool {
     }
 }
 
-/// Every open PR's facts from GitHub, read in parallel; the errors as `<url>: <why>`.
+const PRS_PER_QUERY: usize = 50;
+const PR_FIELDS: &str = "number title state isDraft mergedAt reviewDecision mergeable
+  commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) { nodes {
+    __typename
+    ... on CheckRun { name status conclusion startedAt completedAt
+      checkSuite { workflowRun { workflow { name } } } }
+    ... on StatusContext { context state createdAt } } } } } } }";
+
+static PR_URL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(
+        r"^https://github\.com/([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))/([A-Za-z0-9._-]{1,100})/pull/([1-9][0-9]{0,9})$",
+    )
+    .expect("pattern compiles")
+});
+
+/// A PR as `gh pr view --json` shapes it, from the GraphQL node of [`PR_FIELDS`].
+fn pr_view_shape(pr: &Value) -> Value {
+    let rollup: Vec<Value> = pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"]
+        ["nodes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|c| {
+            if c["__typename"] == "StatusContext" {
+                json!({"__typename": "StatusContext", "context": c["context"], "state": c["state"],
+                       "startedAt": c["createdAt"]})
+            } else {
+                json!({"__typename": "CheckRun", "name": c["name"], "status": c["status"],
+                       "conclusion": c["conclusion"], "startedAt": c["startedAt"],
+                       "completedAt": c["completedAt"],
+                       "workflowName": c["checkSuite"]["workflowRun"]["workflow"]["name"]})
+            }
+        })
+        .collect();
+    let mut d = pr.clone();
+    if let Some(o) = d.as_object_mut() {
+        o.remove("commits");
+        o.insert("statusCheckRollup".into(), Value::Array(rollup));
+    }
+    d
+}
+
+/// The facts of `urls` (at most [`PRS_PER_QUERY`]) from one GraphQL query, one alias per PR.
+fn read_prs(urls: &[String]) -> Vec<Result<Value, String>> {
+    let fields = PR_FIELDS.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut query = String::from("query {");
+    for (i, url) in urls.iter().enumerate() {
+        if let Some(m) = PR_URL.captures(url) {
+            query.push_str(&format!(
+                " p{i}: repository(owner: \"{}\", name: \"{}\") {{ pullRequest(number: {}) {{ {fields} }} }}",
+                &m[1], &m[2], &m[3]
+            ));
+        }
+    }
+    if !urls.iter().any(|u| PR_URL.is_match(u)) {
+        return prs_from_response(urls, false, "", "");
+    }
+    query.push_str(" }");
+    let (ok, stdout, stderr) = gh(&["api", "graphql", "-f", &format!("query={query}")]);
+    prs_from_response(urls, ok, &stdout, &stderr)
+}
+
+/// Each of `urls`' facts from the response to [`read_prs`]'s query, or why it has none.
+fn prs_from_response(
+    urls: &[String],
+    ok: bool,
+    stdout: &str,
+    stderr: &str,
+) -> Vec<Result<Value, String>> {
+    let body = serde_json::from_str::<Value>(stdout).unwrap_or(Value::Null);
+    let why = |i: usize| {
+        body["errors"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|e| e["path"][0] == format!("p{i}").as_str())
+            .and_then(|e| text(e, "message"))
+            .map(str::to_string)
+            .or_else(|| (!ok).then(|| machine::tail(stderr, 120)))
+            .unwrap_or_else(|| "GitHub has no such PR".into())
+    };
+    urls.iter()
+        .enumerate()
+        .map(|(i, url)| {
+            if !PR_URL.is_match(url) {
+                return Err("not a GitHub PR url".into());
+            }
+            let pr = &body["data"][format!("p{i}")]["pullRequest"];
+            if pr.is_object() {
+                Ok(derived::pr_facts(&pr_view_shape(pr)))
+            } else {
+                Err(why(i))
+            }
+        })
+        .collect()
+}
+
+/// Every open PR's facts from GitHub, [`PRS_PER_QUERY`] to a query, up to `workers` queries at
+/// once; the errors as `<url>: <why>`.
 fn refresh_prs(st: &State, workers: usize) -> (Vec<(String, Value)>, Vec<String>) {
     let urls: Vec<String> = st
         .list(Collection::Prs)
@@ -95,26 +193,20 @@ fn refresh_prs(st: &State, workers: usize) -> (Vec<(String, Value)>, Vec<String>
     if urls.is_empty() {
         return (Vec::new(), Vec::new());
     }
-    let read = |url: &String| {
-        let (ok, stdout, stderr) = gh(&[
-            "pr",
-            "view",
-            url,
-            "--json",
-            "number,title,state,isDraft,mergedAt,reviewDecision,statusCheckRollup,mergeable",
-        ]);
-        match serde_json::from_str::<Value>(&stdout) {
-            Ok(d) if ok => Ok(derived::pr_facts(&d)),
-            _ => Err(machine::tail(&stderr, 120)),
-        }
-    };
-    let results: Vec<Result<Value, String>> = urls
+    let batches: Vec<&[String]> = urls.chunks(PRS_PER_QUERY).collect();
+    let results: Vec<Result<Value, String>> = batches
         .chunks(workers.max(1))
-        .flat_map(|chunk| {
+        .flat_map(|group| {
             std::thread::scope(|s| {
-                let hs: Vec<_> = chunk.iter().map(|u| s.spawn(move || read(u))).collect();
+                let hs: Vec<_> = group
+                    .iter()
+                    .map(|b| (b.len(), s.spawn(move || read_prs(b))))
+                    .collect();
                 hs.into_iter()
-                    .map(|h| h.join().unwrap_or_else(|_| Err("gh read failed".into())))
+                    .flat_map(|(n, h)| {
+                        h.join()
+                            .unwrap_or_else(|_| vec![Err("gh read failed".into()); n])
+                    })
                     .collect::<Vec<_>>()
             })
         })
@@ -174,10 +266,16 @@ fn build(ctx: &Ctx, a: &BuildArgs) -> Res<Value> {
         .and_then(|r| r.value.as_u64())
         .unwrap_or(8) as usize;
     // GitHub reads take minutes; reading them inside the write transaction would lock out every writer.
-    let (facts, errors) = match &snap {
-        Some(s) if !a.local && machine::which("gh", &[]).is_some() && gh_budget_ok(reserve) => {
-            refresh_prs(s, workers)
-        }
+    let github = !a.local && machine::which("gh", &[]).is_some();
+    let limit = github
+        .then(|| super::ratelimit::blocked("user", false))
+        .flatten();
+    let (facts, errors) = match (&snap, limit) {
+        (Some(_), Some(l)) => (
+            Vec::new(),
+            vec![format!("GitHub reads skipped: {}", l.message())],
+        ),
+        (Some(s), None) if github && gh_budget_ok(reserve) => refresh_prs(s, workers),
         _ => (Vec::new(), Vec::new()),
     };
     let mark = !(a.no_mark || a.print);
@@ -411,4 +509,100 @@ pub(super) fn run_pull(a: &PullArgs, ctx: &Ctx) -> Res<ExitCode> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn urls() -> Vec<String> {
+        [
+            "https://github.com/o/r/pull/1",
+            "https://github.com/o/r/pull/2",
+            "https://example.com/o/r/pull/3",
+            "https://github.com/o/r/pull/4",
+        ]
+        .map(String::from)
+        .to_vec()
+    }
+
+    fn check_run(name: &str, conclusion: &str, started: &str) -> Value {
+        json!({"__typename": "CheckRun", "name": name, "status": "COMPLETED",
+               "conclusion": conclusion, "startedAt": started,
+               "completedAt": started,
+               "checkSuite": {"workflowRun": {"workflow": {"name": "CI"}}}})
+    }
+
+    fn node(number: u64, contexts: Vec<Value>) -> Value {
+        json!({"number": number, "title": "t", "state": "OPEN", "isDraft": false,
+               "mergedAt": null, "reviewDecision": null, "mergeable": "MERGEABLE",
+               "commits": {"nodes": [{"commit": {"statusCheckRollup": {"contexts": {"nodes": contexts}}}}]}})
+    }
+
+    #[test]
+    fn a_batch_maps_each_alias_to_its_facts_or_its_error() {
+        let body = json!({
+            "data": {
+                "p0": {"pullRequest": node(1, vec![
+                    check_run("test", "FAILURE", "2026-01-01T00:00:00Z"),
+                    check_run("test", "SUCCESS", "2026-01-02T00:00:00Z"),
+                    json!({"__typename": "StatusContext", "context": "deploy", "state": "PENDING",
+                           "createdAt": "2026-01-02T00:00:00Z"}),
+                ])},
+                "p1": {"pullRequest": null},
+                "p3": {"pullRequest": node(4, vec![check_run("test", "SUCCESS", "2026-01-01T00:00:00Z")])},
+            },
+            "errors": [{"type": "NOT_FOUND", "path": ["p1", "pullRequest"],
+                        "message": "Could not resolve to a PullRequest with the number of 2."}],
+        });
+        let got = prs_from_response(&urls(), true, &body.to_string(), "");
+        assert_eq!(got[0].as_ref().unwrap()["state"], "running");
+        assert_eq!(
+            got[1].as_ref().unwrap_err(),
+            "Could not resolve to a PullRequest with the number of 2."
+        );
+        assert_eq!(got[2].as_ref().unwrap_err(), "not a GitHub PR url");
+        assert_eq!(got[3].as_ref().unwrap()["state"], "green");
+        assert_eq!(got[3].as_ref().unwrap()["number"], 4);
+    }
+
+    #[test]
+    fn a_failed_query_gives_every_pr_the_reason() {
+        let got = prs_from_response(&urls(), false, "", "HTTP 502: Bad Gateway");
+        for (i, r) in got.iter().enumerate() {
+            let want = if i == 2 {
+                "not a GitHub PR url"
+            } else {
+                "HTTP 502: Bad Gateway"
+            };
+            assert_eq!(r.as_ref().unwrap_err(), want);
+        }
+    }
+
+    #[test]
+    fn the_graphql_shape_gives_the_facts_gh_pr_view_gave() {
+        let gql = node(
+            1,
+            vec![
+                check_run("test", "FAILURE", "2026-01-01T00:00:00Z"),
+                check_run("test", "SUCCESS", "2026-01-02T00:00:00Z"),
+                json!({"__typename": "StatusContext", "context": "deploy", "state": "SUCCESS",
+                       "createdAt": "2026-01-02T00:00:00Z"}),
+            ],
+        );
+        let gh_view = json!({"number": 1, "title": "t", "state": "OPEN", "isDraft": false,
+            "mergedAt": null, "reviewDecision": "", "mergeable": "MERGEABLE",
+            "statusCheckRollup": [
+                {"__typename": "CheckRun", "name": "test", "status": "COMPLETED", "conclusion": "FAILURE",
+                 "startedAt": "2026-01-01T00:00:00Z", "completedAt": "2026-01-01T00:00:00Z", "workflowName": "CI"},
+                {"__typename": "CheckRun", "name": "test", "status": "COMPLETED", "conclusion": "SUCCESS",
+                 "startedAt": "2026-01-02T00:00:00Z", "completedAt": "2026-01-02T00:00:00Z", "workflowName": "CI"},
+                {"__typename": "StatusContext", "context": "deploy", "state": "SUCCESS",
+                 "startedAt": "2026-01-02T00:00:00Z"}]});
+        assert_eq!(
+            derived::pr_facts(&pr_view_shape(&gql)),
+            derived::pr_facts(&gh_view)
+        );
+        assert_eq!(derived::pr_facts(&gh_view)["state"], "green");
+    }
 }

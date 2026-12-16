@@ -16,7 +16,7 @@ use crate::records::common::{is_set, log_change, now, obj, py_str, text};
 use crate::records::derive::{settled, todo_open};
 use crate::records::github::{gh, merge_enabled};
 use crate::records::page::{self, Github};
-use crate::records::{card, config};
+use crate::records::{card, config, ratelimit};
 
 pub(super) type Outcome = (u16, Value);
 
@@ -684,6 +684,18 @@ fn apply_next(done: &card::Applied) -> String {
 /// Approves a PR at the exact head of its gate card, as central's gh login, which must be the
 /// clicking answerer's GitHub login. Never merges: once the gate is green the owning domain does.
 pub(super) fn approve(app: &App, login: &str, body: &Value, su: &StepUp) -> Outcome {
+    let (status, mut out) = approve_now(app, login, body, su);
+    if !(200..300).contains(&status) {
+        if let Some(l) = ratelimit::in_value(&out, clock::now_secs()) {
+            out["rate_limited"] = json!(true);
+            out["retry_at"] = json!(clock::iso(l.retry_at));
+            return (503, out);
+        }
+    }
+    (status, out)
+}
+
+fn approve_now(app: &App, login: &str, body: &Value, su: &StepUp) -> Outcome {
     let subject = text(body, "subject").unwrap_or_default().to_string();
     let head = text(body, "head").unwrap_or_default().to_string();
     let Some(m) = SUBJECT.captures(&subject) else {
@@ -774,6 +786,7 @@ pub(super) fn approve(app: &App, login: &str, body: &Value, su: &StepUp) -> Outc
             "event=APPROVE",
             "-f",
             &format!("commit_id={head}"),
+            "-i",
         ]);
         if !ok {
             log_event(

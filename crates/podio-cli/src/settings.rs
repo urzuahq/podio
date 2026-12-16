@@ -263,6 +263,13 @@ pub(crate) static KEYS: &[Key] = &[
         "how often the page server re-reads GitHub for its cards",
     ),
     key(
+        "page.github_write_gap",
+        Kind::Duration { never: false },
+        "\"1s\"",
+        Where::Scope,
+        "the least time between two GitHub writes the page server makes; they go one at a time (other podio commands aren't paced)",
+    ),
+    key(
         "messages.expire_after",
         Kind::Duration { never: true },
         "\"24h\"",
@@ -920,7 +927,7 @@ pub(crate) static KEYS: &[Key] = &[
         Kind::Integer { min: 1, max: 64 },
         "8",
         Where::Scope,
-        "how many PRs a build reads from GitHub at once",
+        "how many GitHub queries (50 PRs each) a build runs at once",
     ),
     key(
         "skills.<name>.pin",
