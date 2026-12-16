@@ -108,16 +108,16 @@ fn button(
     blocked: bool,
 ) -> String {
     let class = if extra.iter().any(|(k, _)| *k == "override-red") {
-        " merge-anyway override-red"
+        " uk-btn--danger override-red"
     } else if extra.iter().any(|(k, _)| *k == "override") {
-        " merge-anyway"
+        " uk-btn--danger"
     } else if action == "gate" {
         ""
     } else {
-        " go"
+        " uk-btn--go"
     };
     let mut b = format!(
-        "<button type=\"button\" class=\"act merge-btn{class}\" data-action=\"{}\" data-subject=\"{}\" data-card=\"{}\" data-todo=\"{}\" data-head=\"{}\"",
+        "<button type=\"button\" class=\"uk-btn act merge-btn{class}\" data-action=\"{}\" data-subject=\"{}\" data-card=\"{}\" data-todo=\"{}\" data-head=\"{}\"",
         esc(action),
         esc(s(card, "subject")),
         esc(s(card, "id")),
@@ -173,7 +173,7 @@ fn pr_detail(card: &Value) -> String {
         for f in files {
             let _ = write!(
                 h,
-                "<li><code>{}</code> +{} −{}</li>",
+                "<li><code class=\"uk-code-inline\">{}</code> +{} −{}</li>",
                 esc(s(f, "path")),
                 f["additions"].as_i64().unwrap_or(0),
                 f["deletions"].as_i64().unwrap_or(0)
@@ -230,7 +230,7 @@ fn gate_list(card: &Value) -> String {
                     &[
                         ("gate", n),
                         ("op", "request"),
-                        ("arm", &format!("Tap again: post {n}'s trigger as you")),
+                        ("confirm", &format!("Tap again: post {n}'s trigger as you")),
                     ],
                     false
                 )
@@ -248,7 +248,7 @@ fn gate_list(card: &Value) -> String {
                         ("gate", n),
                         ("op", "skip"),
                         (
-                            "arm",
+                            "confirm",
                             &format!("Tap again to skip {n} for this head (logged)")
                         ),
                     ],
@@ -450,7 +450,7 @@ pub(super) fn card(card: &Value) -> String {
             "approve-todo",
             &label,
             &[(
-                "arm",
+                "confirm",
                 &format!("Tap again to approve {what} as you (no merge)"),
             )],
             !(checked && !blocked && gated.is_empty()),
@@ -489,7 +489,6 @@ pub(super) fn card(card: &Value) -> String {
                     "override-red",
                     &serde_json::to_string(&red).unwrap_or_default(),
                 ),
-                ("arm", &tap),
                 ("confirm", &tap),
             ],
             false,
@@ -589,7 +588,7 @@ pub(super) fn card(card: &Value) -> String {
                 card,
                 "approve-merge",
                 &label,
-                &[("arm", &arm)],
+                &[("confirm", &arm)],
                 !(checked && !blocked && gated.is_empty()),
             );
             let _ = write!(h, "<div class=\"actions\">{b}</div>");
@@ -603,7 +602,7 @@ pub(super) fn card(card: &Value) -> String {
         card,
         "merge",
         &label,
-        &[("arm", &format!("Tap again to merge {what}"))],
+        &[("confirm", &format!("Tap again to merge {what}"))],
         !ready,
     );
     let mut unmet: Vec<(String, String)> = list(&c["waiting"])
@@ -633,9 +632,9 @@ pub(super) fn card(card: &Value) -> String {
             "Merge anyway (override)",
             &[
                 ("override", "1"),
-                ("arm", &format!("Tap again: merge with {} unmet", names.join(", "))),
+                ("confirm", &format!("Tap again: merge with {} unmet", names.join(", "))),
                 (
-                    "confirm",
+                    "prompt",
                     &format!(
                         "Merge {what} although {}?\n\nGitHub allows this only if your account may bypass the branch rules. The override is logged.",
                         confirm.join(", ")
@@ -738,7 +737,7 @@ pub(super) fn merge_all(doc: &Value) -> String {
     let n = items.len();
     let _ = write!(
         h,
-        "</ul><div class=\"actions\"><button type=\"button\" class=\"act merge-btn go\" data-action=\"merge-batch\" data-card=\"{}\" data-items=\"{}\" data-arm=\"Tap again to do these {n}\" disabled>Merge all ready ({n})</button><button type=\"button\" class=\"batch-cancel\" hidden>Cancel</button></div><p class=\"result\" role=\"status\"></p></div>",
+        "</ul><div class=\"actions\"><button type=\"button\" class=\"uk-btn uk-btn--go act merge-btn\" data-action=\"merge-batch\" data-card=\"{}\" data-items=\"{}\" data-arm=\"Tap again to do these {n}\" disabled>Merge all ready ({n})</button><button type=\"button\" class=\"uk-btn batch-cancel\" hidden>Cancel</button></div><p class=\"result\" role=\"status\"></p></div>",
         esc(s(bar, "card")),
         esc(&Value::Array(items.clone()).to_string())
     );
@@ -757,7 +756,10 @@ mod tests {
     #[test]
     fn merge_button_carries_go() {
         let h = button(&card(), "merge", "Merge", &[], false);
-        assert!(h.contains("class=\"act merge-btn go\""), "{h}");
+        assert!(
+            h.contains("class=\"uk-btn act merge-btn uk-btn--go\""),
+            "{h}"
+        );
         assert!(!h.contains("merge-anyway"), "{h}");
     }
 
@@ -770,14 +772,17 @@ mod tests {
             &[("override", "1")],
             false,
         );
-        assert!(h.contains("class=\"act merge-btn merge-anyway\""), "{h}");
+        assert!(
+            h.contains("class=\"uk-btn act merge-btn uk-btn--danger\""),
+            "{h}"
+        );
         assert!(!h.contains(" go"), "{h}");
     }
 
     #[test]
     fn gate_button_carries_neither_class() {
         let h = button(&card(), "gate", "Request", &[("gate", "ci")], false);
-        assert!(h.contains("class=\"act merge-btn\""), "{h}");
+        assert!(h.contains("class=\"uk-btn act merge-btn\""), "{h}");
         assert!(!h.contains(" go"), "{h}");
         assert!(!h.contains("merge-anyway"), "{h}");
     }

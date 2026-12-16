@@ -1007,6 +1007,110 @@ var BatchApproval = class extends HTMLElement {
 };
 define("uk-batch-approval", BatchApproval);
 
+// src/core/layer.ts
+var listening = false;
+function onKeyDown(event) {
+  if (event.key !== "Escape" || event.defaultPrevented) return;
+  if (handleEscape()) event.preventDefault();
+}
+function openLayer(close) {
+  if (!listening && typeof document !== "undefined") {
+    document.addEventListener("keydown", onKeyDown);
+    listening = true;
+  }
+  return pushEscape(() => {
+    close();
+    return true;
+  });
+}
+
+// src/components/button/button.ts
+var COPIED_MS = 1500;
+var ARMED_MS = 4e3;
+var restore = /* @__PURE__ */ new WeakMap();
+function setLabel(button, text) {
+  const label = button.querySelector(".uk-btn__label");
+  const target = label ?? button;
+  const before = label ? label.textContent : button.innerHTML;
+  target.textContent = text;
+  return () => {
+    if (label) label.textContent = before;
+    else button.innerHTML = before ?? "";
+  };
+}
+function markCopied(button, label = "Copied") {
+  restore.get(button)?.();
+  const undoLabel = setLabel(button, label);
+  button.dataset.state = "copied";
+  const timer3 = setTimeout(done, COPIED_MS);
+  function done() {
+    clearTimeout(timer3);
+    undoLabel();
+    if (button.dataset.state === "copied") delete button.dataset.state;
+    restore.delete(button);
+  }
+  restore.set(button, done);
+}
+function arm(button, label) {
+  restore.get(button)?.();
+  const undoLabel = setLabel(button, label);
+  button.dataset.state = "armed";
+  const popEscape = openLayer(disarm);
+  const timer3 = setTimeout(disarm, ARMED_MS);
+  button.addEventListener("blur", disarm, { once: true });
+  function disarm() {
+    clearTimeout(timer3);
+    popEscape();
+    button.removeEventListener("blur", disarm);
+    undoLabel();
+    if (button.dataset.state === "armed") delete button.dataset.state;
+    restore.delete(button);
+  }
+  restore.set(button, disarm);
+}
+function copyText(button) {
+  const from = button.dataset.copyFrom;
+  if (from) {
+    const source = document.querySelector(from);
+    if (!source) return null;
+    return source instanceof HTMLInputElement || source instanceof HTMLTextAreaElement ? source.value : source.textContent ?? "";
+  }
+  return button.dataset.copy ?? null;
+}
+function onClick(event) {
+  const target = event.target;
+  const confirmButton = target?.closest("[data-confirm]");
+  if (confirmButton && !confirmButton.matches(":disabled")) {
+    if (confirmButton.dataset.state === "armed") {
+      restore.get(confirmButton)?.();
+      confirmButton.dispatchEvent(
+        new CustomEvent("uk-confirm", {
+          bubbles: true,
+          detail: { button: confirmButton }
+        })
+      );
+    } else {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      arm(confirmButton, confirmButton.dataset.confirm || "Press again");
+    }
+    return;
+  }
+  const copyButton = target?.closest(
+    "[data-copy], [data-copy-from]"
+  );
+  if (!copyButton) return;
+  const text = copyText(copyButton);
+  if (text === null || !navigator.clipboard) return;
+  void navigator.clipboard.writeText(text).then(
+    () => markCopied(copyButton, copyButton.dataset.copiedLabel || "Copied"),
+    () => void 0
+  );
+}
+if (typeof document !== "undefined") {
+  document.addEventListener("click", onClick, true);
+}
+
 // src/components/choice/choice.ts
 function syncIndeterminate(root = document) {
   for (const input of root.querySelectorAll(
@@ -4166,23 +4270,6 @@ var Machine = class extends HTMLElement {
 };
 define("uk-machine", Machine);
 
-// src/core/layer.ts
-var listening = false;
-function onKeyDown(event) {
-  if (event.key !== "Escape" || event.defaultPrevented) return;
-  if (handleEscape()) event.preventDefault();
-}
-function openLayer(close) {
-  if (!listening && typeof document !== "undefined") {
-    document.addEventListener("keydown", onKeyDown);
-    listening = true;
-  }
-  return pushEscape(() => {
-    close();
-    return true;
-  });
-}
-
 // src/core/position.ts
 var MARGIN = 8;
 function place(anchor, floating, placement = "bottom-start", gap = 6) {
@@ -5325,6 +5412,20 @@ var StatusGlyph = class extends HTMLElement {
 define("uk-status-glyph", StatusGlyph);
 
 // src/components/state-label/state-label.ts
+var RISK = {
+  high: { label: "High risk", tone: "error" },
+  medium: { label: "Medium risk", tone: "needs" },
+  low: { label: "Low risk", tone: "done" }
+};
+function riskBars(level) {
+  return el(
+    "span",
+    { class: "uk-risk", "data-level": level, "aria-hidden": "true" },
+    el("i"),
+    el("i"),
+    el("i")
+  );
+}
 var StateLabel = class extends HTMLElement {
   static observedAttributes = ["state", "label", "since", "overdue-after"];
   glyph = el("uk-status-glyph", { decorative: "" });
@@ -5351,7 +5452,19 @@ var StateLabel = class extends HTMLElement {
     if (this.isConnected) this.render();
   }
   render() {
-    if (this.getAttribute("state") === "tag") {
+    const state = this.getAttribute("state") ?? "";
+    this.querySelector(".uk-risk")?.remove();
+    const level = state.startsWith("risk-") ? state.slice(5) : null;
+    if (level && level in RISK) {
+      this.dataset.state = state;
+      this.dataset.tone = RISK[level].tone;
+      this.glyph.hidden = true;
+      this.glyph.after(riskBars(level));
+      this.word.textContent = this.getAttribute("label") ?? RISK[level].label;
+      this.renderTimer(Date.now());
+      return;
+    }
+    if (state === "tag") {
       this.dataset.state = "tag";
       this.dataset.tone = "tag";
       this.glyph.hidden = true;
@@ -6655,6 +6768,7 @@ function toast(options) {
   );
   if (!region) {
     region = document.createElement("uk-toast-region");
+    if (options.position) region.setAttribute("position", options.position);
     document.body.append(region);
   }
   return region.show(options);
@@ -6890,7 +7004,105 @@ var Transcript = class extends HTMLElement {
   };
 };
 define("uk-transcript", Transcript);
-
-export { AUDIT_LABEL, AUDIT_TONE, AmbientStrip, ApprovalCard, AttentionBadge, Banner, BatchApproval, CommandPalette, Composer, CountHeader, DELIVERY_LABEL, DiffView, Field, FileTree, HoldButton, HubTile, ICON_NAMES, KEYMAP, Log, MACHINE_STATUS, Machine, Menu, NotificationFeed, PR_LABEL, PR_ORDER, Popover, PrBadge, PrPanel, QuestionCard, ReviewQueue, SECTIONS, STATES, SegmentedControl, SessionList, ShortcutSheet, Sparkline, SpendMeter, StateLabel, StatusGlyph, Tabs, ToastRegion, Tooltip, Transcript, UkCombobox, UkDialog, UkSearch, UkSlider, UkTable, UkTextarea, UndoBar, UsageMeter, allWorking, ambientSummary, auditRow, comboLabel, commandPattern, countSessions, define, describeMatches, fileKind, flash, formatAge, formatSize, groupSessions, handleEscape, hasFilters, isStateId, isTyping, lastSeenText, loudestPr, loudestState, machineLevel, matches, matchesPattern, matchesQuery, money, onTick, parseCombo, parseQuery, parseSince, parseUnifiedDiff, parseValues, pushEscape, readPolicy, renderKeymap, sectionOf, setIndeterminate, splitRows, stateInfo, summariseHub, summary, syncIndeterminate, titleWithCount, toast, trendOf, usageLevel };
-//# sourceMappingURL=ui-kit.js.map
+export {
+  AUDIT_LABEL,
+  AUDIT_TONE,
+  AmbientStrip,
+  ApprovalCard,
+  AttentionBadge,
+  Banner,
+  BatchApproval,
+  CommandPalette,
+  Composer,
+  CountHeader,
+  DELIVERY_LABEL,
+  DiffView,
+  Field,
+  FileTree,
+  HoldButton,
+  HubTile,
+  ICON_NAMES,
+  KEYMAP,
+  Log,
+  MACHINE_STATUS,
+  Machine,
+  Menu,
+  NotificationFeed,
+  PR_LABEL,
+  PR_ORDER,
+  Popover,
+  PrBadge,
+  PrPanel,
+  QuestionCard,
+  RISK,
+  ReviewQueue,
+  SECTIONS,
+  STATES,
+  SegmentedControl,
+  SessionList,
+  ShortcutSheet,
+  Sparkline,
+  SpendMeter,
+  StateLabel,
+  StatusGlyph,
+  Tabs,
+  ToastRegion,
+  Tooltip,
+  Transcript,
+  UkCombobox,
+  UkDialog,
+  UkSearch,
+  UkSlider,
+  UkTable,
+  UkTextarea,
+  UndoBar,
+  UsageMeter,
+  allWorking,
+  ambientSummary,
+  arm,
+  auditRow,
+  comboLabel,
+  commandPattern,
+  countSessions,
+  define,
+  describeMatches,
+  fileKind,
+  flash,
+  formatAge,
+  formatSize,
+  groupSessions,
+  handleEscape,
+  hasFilters,
+  isStateId,
+  isTyping,
+  lastSeenText,
+  loudestPr,
+  loudestState,
+  machineLevel,
+  markCopied,
+  matches,
+  matchesPattern,
+  matchesQuery,
+  money,
+  onTick,
+  parseCombo,
+  parseQuery,
+  parseSince,
+  parseUnifiedDiff,
+  parseValues,
+  pushEscape,
+  readPolicy,
+  renderKeymap,
+  sectionOf,
+  setIndeterminate,
+  splitRows,
+  stateInfo,
+  summariseHub,
+  summary,
+  syncIndeterminate,
+  titleWithCount,
+  toast,
+  trendOf,
+  usageLevel
+};
 //# sourceMappingURL=ui-kit.js.map

@@ -240,7 +240,7 @@
       li.append(k.label + " · " + k.id + " · added ", timeEl(k.created));
       if (k.last_used) li.append(" · last used ", timeEl(k.last_used));
       else li.append(" · never used");
-      const rm = el("button", { type: "button" }, "Remove");
+      const rm = el("button", { type: "button", class: "uk-btn" }, "Remove");
       rm.onclick = () => removeKey(k);
       li.append(" ", rm);
       ul.appendChild(li);
@@ -260,28 +260,28 @@
     } else if (me.session) {
       add(el("span", {}, "Signed in as " + me.login + " until " + new Date(me.session_expires).toLocaleString()));
       if (windowOpen()) add(el("span", { class: "muted" }, " · Passkey confirmed until " + new Date(me.stepped_up_until).toLocaleString()));
-      const out = el("button", { type: "button" }, "Sign out");
+      const out = el("button", { type: "button", class: "uk-btn" }, "Sign out");
       out.onclick = signOut;
       add(out);
-      const more = el("button", { type: "button" }, "Add a passkey");
+      const more = el("button", { type: "button", class: "uk-btn" }, "Add a passkey");
       more.onclick = enroll;
       add(more);
       add(passkeyList());
     } else if (me.first_enrollment) {
       add(el("span", {}, "Set up a passkey. Run `podio page passkeys --enroll-code` on the machine, then enter the code:"));
       add(el("input", { id: "enroll-code", class: "uk-input uk-input--sm", autocomplete: "off", placeholder: "XXXX-XXXX-XXXX" }));
-      const go = el("button", { type: "button", class: "primary" }, "Set up passkey");
+      const go = el("button", { type: "button", class: "uk-btn uk-btn--primary" }, "Set up passkey");
       go.onclick = enroll;
       add(go);
     } else {
-      const go = el("button", { type: "button", class: "primary" }, "Sign in with your passkey");
+      const go = el("button", { type: "button", class: "uk-btn uk-btn--primary" }, "Sign in with your passkey");
       go.onclick = signIn;
       add(go);
     }
     if (me && me.can_answer && !me.auth_required) {
       add(el("span", { class: "stale" }, "Page actions aren't passkey-protected; anyone on this machine can act as you."));
       if (me.session) {
-        const req = el("button", { type: "button" }, "Require passkey");
+        const req = el("button", { type: "button", class: "uk-btn" }, "Require passkey");
         req.onclick = () => setSetting("page_auth", "passkey", false);
         add(req);
       }
@@ -409,7 +409,7 @@
     b.dataset.label = b.textContent;
     b.dataset.armed = "1";
     b.textContent = b.dataset.arm;
-    b.classList.add("armed");
+    b.dataset.state = "armed";
     batchOpen(b, true);
     const wait = b.dataset.action === "merge-batch" ? 60000 : 6000;
     b._disarm = setTimeout(() => disarmMerge(b), wait);
@@ -420,7 +420,7 @@
     if (!b.dataset.armed) return;
     delete b.dataset.armed;
     b.textContent = b.dataset.label;
-    b.classList.remove("armed");
+    delete b.dataset.state;
     batchOpen(b, false);
   }
   function batchOpen(b, open) {
@@ -461,7 +461,7 @@
     if (b.classList.contains("merge-btn")) {
       if (armMerge(b)) return;
       disarmMerge(b);
-      if (b.dataset.confirm && b.dataset.confirm !== b.dataset.arm && !confirm(b.dataset.confirm)) return;
+      if (b.dataset.prompt && !confirm(b.dataset.prompt)) return;
     }
     const card = holder(b);
     const result = $(".result", card);
@@ -524,25 +524,17 @@
     settle();
   }
 
-  const TWO_TAP = new Set(["answer", "accept", "apply", "approve"]);
-  const ARM_MS = 5000;
-  let armed = null;
-  function disarm() {
-    if (!armed) return;
-    clearTimeout(armed.timer);
-    armed.b.textContent = armed.label;
-    armed.b.classList.remove("armed");
-    armed = null;
-  }
   const diffs = new Map();
   function diffView(box, text) {
     const pre = el("pre", { class: "diff" });
+    const block = el("div", { class: "uk-codeblock" });
     for (const l of text.split("\n")) {
       const kind = /^(diff --git|index |--- |\+\+\+ |new file|deleted file|old mode|new mode|rename |copy |similarity )/.test(l) ? "file"
         : l.startsWith("@@") ? "hunk" : l.startsWith("+") ? "add" : l.startsWith("-") ? "del" : "";
       pre.appendChild(el("span", kind ? { class: kind } : {}, l || " "));
     }
-    box.replaceChildren(pre);
+    block.append(pre);
+    box.replaceChildren(block);
   }
   async function loadDiff(d) {
     const box = $(".diffbox", d), key = d.dataset.todo + "@" + d.dataset.head;
@@ -570,56 +562,47 @@
     const d = e.target;
     if (d.matches && d.matches("details.diff") && d.open) loadDiff(d);
   }, true);
+  window.addEventListener("click", (e) => {
+    const b = e.target.closest("button.act");
+    if (!b || b.disabled) return;
+    const box = field(b);
+    if (box && (b.dataset.action === "note" || b.dataset.free) && !box.value.trim()) {
+      box.focus();
+      e.stopImmediatePropagation();
+    }
+  }, true);
   document.addEventListener("click", (e) => {
     const b = e.target.closest("button.act");
     if (!b || b.disabled) return;
-    const action = b.dataset.action;
-    const box = field(b);
-    if (box && (action === "note" || b.dataset.free) && !box.value.trim()) { box.focus(); return; }
-    if (TWO_TAP.has(action)) {
-      if (!armed || armed.b !== b) {
-        disarm();
-        armed = { b, label: b.textContent, timer: setTimeout(disarm, ARM_MS) };
-        b.textContent = "Tap again: " + armed.label;
-        b.classList.add("armed");
-        return;
-      }
-      disarm();
-    }
     act(b);
   });
-  async function copyText(text, b) {
-    let ok = false;
-    try { await navigator.clipboard.writeText(text); ok = true; } catch (_) {
-      const ta = el("textarea", { class: "offscreen" });
-      ta.value = text;
-      document.body.append(ta);
-      ta.select();
-      try { ok = document.execCommand("copy"); } catch (_) {}
-      ta.remove();
-    }
-    if (!ok) return;
-    const label = b.dataset.label || b.textContent;
-    b.dataset.label = label;
-    b.classList.add("copied");
-    b.textContent = "Copied";
-    setTimeout(() => { b.classList.remove("copied"); b.textContent = label; }, 1500);
-  }
   document.addEventListener("click", (e) => {
-    const t = e.target.closest("button.copy, button.copy-all, button.show-all");
-    if (!t) return;
-    if (t.classList.contains("copy-all")) {
-      const all = [...t.closest(".stepbox").querySelectorAll(".cmd code")].map((c) => c.textContent);
-      // Plain newlines let a later step run after a failed one; { } groups keep cd and a trailing # comment safe.
-      copyText(all.map((c) => "{ " + c + "\n}").join(" &&\n"), t);
-    } else if (t.classList.contains("copy")) {
-      const code = t.closest(".cmd") && $("code", t.closest(".cmd"));
-      copyText(t.dataset.copy !== undefined ? t.dataset.copy : code ? code.textContent : "", t);
-    } else {
-      const all = t.previousElementSibling.classList.toggle("all");
+    const t = e.target.closest("button.show-all");
+    if (t) {
+      const all = t.previousElementSibling.firstElementChild.classList.toggle("all");
       t.textContent = all ? "Show less" : "Show all";
+      return;
     }
+    const c = e.target.closest("button[data-copy]");
+    if (!c) return;
+    // The kit swallows a rejected clipboard write, so retry it here and fall back on failure.
+    if (navigator.clipboard) navigator.clipboard.writeText(c.dataset.copy).catch(() => copyByHand(c));
+    else copyByHand(c);
   });
+  function copyByHand(c) {
+    const ta = el("textarea", { class: "offscreen" });
+    ta.value = c.dataset.copy;
+    document.body.append(ta);
+    ta.select();
+    let ok = false;
+    try { ok = document.execCommand("copy"); } catch (_) {}
+    ta.remove();
+    if (!ok) return;
+    const label = c.textContent;
+    c.dataset.state = "copied";
+    c.textContent = "Copied";
+    setTimeout(() => { delete c.dataset.state; c.textContent = label; }, 1500);
+  }
   const SORT_KEY = "for-you-sort";
   const cmp = (x, y) => (x < y ? -1 : x > y ? 1 : 0);
   const SORTS = {

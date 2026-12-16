@@ -31,6 +31,7 @@ pub(super) fn router(app: Arc<App>) -> Router {
         .route("/page.js", get(js))
         .route("/ui-kit.css", get(kit_css))
         .route("/ui-kit.js", get(kit_js))
+        .route("/ui-kit.js.map", get(kit_map))
         .route("/cards.json", get(cards))
         .route("/status.json", get(status))
         .route("/events", get(events))
@@ -188,6 +189,17 @@ async fn kit_js(State(app): State<Arc<App>>, h: HeaderMap) -> Response {
     (
         [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
         super::kit::JS,
+    )
+        .into_response()
+}
+
+async fn kit_map(State(app): State<Arc<App>>, h: HeaderMap) -> Response {
+    if !readable(&app, &h) {
+        return refuse(403, "not this page's address");
+    }
+    (
+        [(header::CONTENT_TYPE, "application/json; charset=utf-8")],
+        super::kit::MAP,
     )
         .into_response()
 }
