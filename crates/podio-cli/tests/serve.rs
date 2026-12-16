@@ -725,7 +725,15 @@ fn a_forged_host_from_loopback_is_refused_for_reads_and_actions() {
         "other.ts.net",
         "page.example.ts.net.evil.test",
     ] {
-        for path in ["/", "/page.js", "/page.css", "/cards.json", "/whoami"] {
+        for path in [
+            "/",
+            "/page.js",
+            "/page.css",
+            "/ui-kit.css",
+            "/ui-kit.js",
+            "/cards.json",
+            "/whoami",
+        ] {
             let mut r = s.req("GET", path);
             r.host = host;
             let got = s.send(&r);
@@ -3529,15 +3537,15 @@ fn each_status_section_shows_with_data_and_is_absent_without_it() {
     for want in [
         "Merge: <strong>class</strong> · Deploy: <strong>ask</strong> · Guarded: <strong>none</strong> · Page clicks wake: <strong>per central_wake</strong> · Notify: <strong>urgent</strong>",
         "Cert &lt;expires&gt;",
-        "<span class=\"pill high\">high</span>",
+        "<span class=\"uk-state\" data-tone=\"error\"><span class=\"uk-glyph\" data-state=\"failed\" aria-hidden=\"true\"></span><span class=\"uk-state__label\">high</span></span>",
         "Due <time datetime=\"2026-12-12T00:00:00+00:00\">Fri 11 Dec, 16:00</time>",
         "Ship &lt;it&gt;",
         "Reply please · todo:9",
         "3 h ago",
         "<li>start</li>",
         "<a href=\"https://t3.example/t-api\" rel=\"noopener noreferrer\" target=\"_blank\">api</a>",
-        "<span class=\"pill blocked\">blocked</span>",
-        "<span class=\"pill bad\">stalled</span>",
+        "<span class=\"uk-state\" data-tone=\"error\"><span class=\"uk-glyph\" data-state=\"failed\" aria-hidden=\"true\"></span><span class=\"uk-state__label\">blocked</span></span>",
+        "<span class=\"uk-state\" data-tone=\"error\"><span class=\"uk-glyph\" data-state=\"failed\" aria-hidden=\"true\"></span><span class=\"uk-state__label\">stalled</span></span>",
         "Next: Pick a name",
         "Outcome: Ship v1",
         "legal is slow",
@@ -3547,7 +3555,7 @@ fn each_status_section_shows_with_data_and_is_absent_without_it() {
         "Ship api",
         "<span class=\"pill queued\">queued</span>",
         "Last: Last one",
-        "<span class=\"pill verified\">verified</span>",
+        "<span class=\"uk-state\" data-tone=\"done\"><span class=\"uk-glyph\" data-state=\"ready\" aria-hidden=\"true\"></span><span class=\"uk-state__label\">verified</span></span>",
         "$0 of $50 / week",
         "<details class=\"fold\"><summary><h2>Spend and observe mode</h2>",
         "<details class=\"fold\"><summary><h2>Roster <span class=\"count\">2</span>",
@@ -5236,4 +5244,90 @@ fn a_skill_launch_is_approved_only_on_a_fresh_step_up_while_its_files_match_the_
     fs::write(&vars, r#"{"DOMAIN": "rel"}"#).unwrap();
     let r = s.post("/answer", s.step_up(&mut a, "/answer", &body));
     assert_eq!(r.status, 200, "{}", r.text);
+}
+
+#[test]
+fn the_page_names_the_ui_kit_tag_it_serves() {
+    let e = Env::new();
+    let s = e.serve();
+    let page = s.get("/").text;
+    assert!(page.contains("data-ui-kit=\"v1.4.0\""), "{page}");
+    for path in ["/ui-kit.css", "/ui-kit.js"] {
+        assert_eq!(s.get(path).status, 200, "{path}");
+    }
+}
+
+#[test]
+fn every_status_the_page_renders_carries_a_text_label() {
+    let e = Env::new();
+    seed_status(&e);
+    add_decision(&e, "Name it");
+    let s = e.serve();
+    let html = s.get("/").text;
+    let parts: Vec<&str> = html.split("<span class=\"uk-state\"").skip(1).collect();
+    assert!(parts.len() >= 4, "statuses on the page: {html}");
+    for p in parts {
+        let rest = p
+            .split_once("<span class=\"uk-state__label\">")
+            .unwrap_or_else(|| panic!("a status without a label: {p}"))
+            .1;
+        let word = rest.split('<').next().unwrap_or("");
+        assert!(!word.trim().is_empty(), "an empty status label: {p}");
+        assert!(
+            p.contains("data-tone=") && p.contains("aria-hidden=\"true\""),
+            "the glyph is the second cue, the word the first: {p}"
+        );
+    }
+}
+
+#[test]
+fn the_page_stylesheet_hard_codes_nothing_the_kit_tokens_define() {
+    let web = concat!(env!("CARGO_MANIFEST_DIR"), "/src/web");
+    let kit = fs::read_to_string(format!("{web}/ui-kit/ui-kit.css")).unwrap();
+    let css = fs::read_to_string(format!("{web}/page.css")).unwrap();
+    let mut defined = std::collections::BTreeSet::new();
+    for line in kit.lines() {
+        let Some(rest) = line.strip_prefix("  --uk-") else {
+            continue;
+        };
+        let Some((_, value)) = rest.split_once(": ") else {
+            continue;
+        };
+        let value = value.trim_end_matches(';').to_lowercase();
+        if value.starts_with('#') || value.ends_with("px") || value.ends_with("ms") {
+            defined.insert(value);
+        }
+    }
+    assert!(
+        defined.len() > 50,
+        "dark and light tokens read: {defined:?}"
+    );
+    let chars: Vec<char> = css.to_lowercase().chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let start = i;
+        let lit = if chars[i] == '#' {
+            i += 1;
+            while i < chars.len() && chars[i].is_ascii_hexdigit() {
+                i += 1;
+            }
+            Some(chars[start..i].iter().collect::<String>())
+        } else if chars[i].is_ascii_digit() && (i == 0 || !chars[i - 1].is_alphanumeric()) {
+            while i < chars.len() && chars[i].is_ascii_digit() {
+                i += 1;
+            }
+            let num: String = chars[start..i].iter().collect();
+            let unit: String = chars[i..].iter().take(2).collect();
+            (unit == "px" || unit == "ms").then(|| format!("{num}{unit}"))
+        } else {
+            i += 1;
+            None
+        };
+        if let Some(l) = lit {
+            assert!(
+                !defined.contains(&l),
+                "page.css hard-codes {l}, a kit token value"
+            );
+        }
+    }
 }

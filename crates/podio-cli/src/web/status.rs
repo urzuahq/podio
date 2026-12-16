@@ -146,12 +146,27 @@ fn slug(t: &str) -> String {
     out
 }
 
+/// The kit's `StateLabel`, server-rendered: glyph, tone and the word itself.
+pub(super) fn state_label(label: &str, tone: &str, glyph: &str) -> String {
+    format!(
+        "<span class=\"uk-state\" data-tone=\"{tone}\"><span class=\"uk-glyph\" data-state=\"{glyph}\" aria-hidden=\"true\"></span><span class=\"uk-state__label\">{}</span></span>",
+        esc(label)
+    )
+}
+
 fn pill(label: &str, kind: &str) -> String {
     if label.is_empty() {
         return String::new();
     }
-    let kind = if kind.is_empty() { label } else { kind };
-    format!("<span class=\"pill {}\">{}</span>", slug(kind), esc(label))
+    let kind = slug(if kind.is_empty() { label } else { kind });
+    let (tone, glyph) = match kind.as_str() {
+        "bad" | "blocked" | "high" | "failed" | "rolled-back" => ("error", "failed"),
+        "warn" | "medium" | "waiting" => ("needs", "unverified"),
+        "good" | "moving" | "verified" => ("done", "ready"),
+        "active" | "deploying" | "in-review" | "running" => ("working", "working"),
+        _ => return format!("<span class=\"pill {kind}\">{}</span>", esc(label)),
+    };
+    state_label(label, tone, glyph)
 }
 
 fn link(url: &str, label: &str) -> String {

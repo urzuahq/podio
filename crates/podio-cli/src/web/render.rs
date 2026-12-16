@@ -797,9 +797,9 @@ fn card_html(card: &Value, now: i64) -> String {
         mins = minutes(card),
         click = u8::from(one_click(card)),
         tag = if urgent {
-            "<span class=\"urgent-tag\">Urgent</span>"
+            status::state_label("Urgent", "error", "failed")
         } else {
-            ""
+            String::new()
         },
         cat = esc(s(card, "category")),
         meta = meta.join(" · "),
@@ -891,7 +891,14 @@ fn item_html(i: &Value) -> String {
         .get("gate")
         .and_then(|g| g.get("status"))
         .and_then(Value::as_str)
-        .map(|g| format!(" <span class=\"gate {0}\">{0}</span>", esc(g)))
+        .map(|g| {
+            let (tone, glyph) = match g {
+                "green" => ("done", "ready"),
+                "unreadable" | "missing" => ("needs", "unverified"),
+                _ => ("muted", "idle"),
+            };
+            format!(" {}", status::state_label(g, tone, glyph))
+        })
         .unwrap_or_default();
     format!("<li><span class=\"kind\">{}</span>{t}{gate} <span class=\"muted\">last progress {}</span></li>", esc(s(i, "kind")), when(i, "last_progress"))
 }
@@ -958,9 +965,10 @@ fn page_at(
     let mut h = String::new();
     let _ = write!(
         h,
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>{} · podio</title><link rel=\"stylesheet\" href=\"/page.css\"><script src=\"/page.js\" defer></script></head><body data-version=\"{}\"><div id=\"notices\" class=\"notices\" role=\"status\" aria-live=\"polite\"></div><main>",
+        "<!doctype html><html lang=\"en\" data-theme=\"auto\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>{} · podio</title><link rel=\"stylesheet\" href=\"/ui-kit.css\"><link rel=\"stylesheet\" href=\"/page.css\"><script type=\"module\" src=\"/ui-kit.js\"></script><script src=\"/page.js\" defer></script></head><body class=\"uk-app\" data-version=\"{}\" data-ui-kit=\"{}\"><uk-toast-region id=\"notices\"></uk-toast-region><main>",
         esc(scope),
-        esc(version)
+        esc(version),
+        super::kit::tag()
     );
     let headline = if let Some(h) = headline {
         h.to_string()
@@ -988,7 +996,7 @@ fn page_at(
     };
     let _ = write!(
         h,
-        "<header><div class=\"scope\">{}</div><h1 class=\"headline\">{}</h1><div class=\"meta\">{}{}<span id=\"live\" class=\"stale\" hidden>reconnecting…</span><span id=\"stale\" class=\"stale\" hidden>updated; <button type=\"button\" id=\"reload\">reload</button></span><button type=\"button\" id=\"theme\" class=\"theme\">Theme</button></div>{}<div id=\"auth\" class=\"auth\"></div></header>",
+        "<header><div class=\"scope\">{}</div><h1 class=\"headline\">{}</h1><div class=\"meta\">{}{}<span id=\"live\" class=\"stale\" hidden>reconnecting…</span><span id=\"stale\" class=\"stale\" hidden>updated; <button type=\"button\" id=\"reload\">reload</button></span><uk-segmented id=\"theme\" class=\"uk-segmented theme\" aria-label=\"Theme\"><label><input type=\"radio\" name=\"theme\" value=\"auto\" checked>Auto</label><label><input type=\"radio\" name=\"theme\" value=\"dark\">Dark</label><label><input type=\"radio\" name=\"theme\" value=\"light\">Light</label></uk-segmented></div>{}<div id=\"auth\" class=\"auth\"></div></header>",
         esc(scope),
         esc(&headline),
         status::updated(

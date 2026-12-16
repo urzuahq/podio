@@ -12,22 +12,18 @@
   function savedTheme() {
     try { const t = localStorage.getItem("theme"); return THEMES.includes(t) ? t : "auto"; } catch (_) { return "auto"; }
   }
-  function applyTheme(t) {
-    if (t === "auto") delete document.documentElement.dataset.theme;
-    else document.documentElement.dataset.theme = t;
-  }
+  function applyTheme(t) { document.documentElement.dataset.theme = t; }
   applyTheme(savedTheme());
   function setupTheme() {
-    const b = $("#theme");
-    if (!b) return;
-    const label = () => { b.textContent = "Theme: " + savedTheme(); };
-    label();
-    b.onclick = () => {
-      const next = THEMES[(THEMES.indexOf(savedTheme()) + 1) % THEMES.length];
-      try { localStorage.setItem("theme", next); } catch (_) {}
-      applyTheme(next);
-      b.textContent = "Theme: " + next;
-    };
+    const g = $("#theme");
+    if (!g) return;
+    g.value = savedTheme();
+    g.addEventListener("change", (e) => {
+      const t = e.target.value;
+      if (!THEMES.includes(t)) return;
+      try { localStorage.setItem("theme", t); } catch (_) {}
+      applyTheme(t);
+    });
   }
 
   const OPEN_KEY = "podio.open", SCROLL_KEY = "podio.scroll", NOTICE_KEY = "podio.notices";
@@ -70,17 +66,13 @@
   }
   function renderNotices() {
     const box = $("#notices");
-    if (!box) return;
+    if (!box || typeof box.show !== "function") return;
     box.replaceChildren();
     for (const n of notices) {
-      const d = el("div", { class: n.bad ? "notice bad" : "notice" });
-      d.appendChild(el("span", {}, n.text));
+      const t = box.show({ message: n.text, title: n.bad ? "Error" : "Done", tone: n.bad ? "error" : "done", duration: 0 });
       const u = webUrl(n.url);
-      if (u) d.appendChild(el("a", { href: u, target: "_blank", rel: "noopener noreferrer" }, " (view)"));
-      const x = el("button", { type: "button", class: "close", "aria-label": "Dismiss" }, "×");
-      x.onclick = () => dismiss(n);
-      d.appendChild(x);
-      box.appendChild(d);
+      if (u) t.element.querySelector(".uk-toast__message").appendChild(el("a", { class: "toast-link", href: u, target: "_blank", rel: "noopener noreferrer" }, " (view)"));
+      t.element.querySelector('button[aria-label="Dismiss"]').addEventListener("click", () => dismiss(n), { once: true });
       if (!shown.has(n)) {
         shown.add(n);
         setTimeout(() => dismiss(n), Math.max(0, n.until - Date.now()));
