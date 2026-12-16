@@ -463,7 +463,12 @@
     if (out.gate) return out.gate + ": " + out.state + (out.warning ? " (" + out.warning + ")" : "");
     return out.message || "Done.";
   }
-  async function act(b, keyed) {
+  const phone = window.matchMedia("(max-width: 480px)");
+  async function act(b, keyed, held) {
+    if (b.dataset.risky && phone.matches && !held) {
+      notice("Hold the button to send this on a phone.", true);
+      return;
+    }
     if (b.classList.contains("merge-btn")) {
       if (!keyed && armMerge(b)) return;
       disarmMerge(b);
@@ -634,6 +639,28 @@
       && !b.dataset.override && !b.dataset.overrideRed && !b.dataset.free
       && (want !== "answer" || b.dataset.reply === opt.dataset.reply)) || null;
   }
+  function holdOnPhone() {
+    if (!phone.matches) return;
+    for (const b of document.querySelectorAll("button.act[data-risky]")) {
+      if (b.closest("uk-hold-button")) continue;
+      if (b.dataset.confirm) b.dataset.confirm = "Hold to send: " + b.dataset.confirm.replace(/^Tap again:? ?(to )?/, "");
+      const parent = b.parentNode, next = b.nextSibling, h = document.createElement("uk-hold-button");
+      h.append(b);
+      parent.insertBefore(h, next);
+    }
+  }
+  document.addEventListener("uk-hold", (e) => {
+    const h = e.target.closest("uk-hold-button");
+    const b = h && h.querySelector("button.act[data-risky]");
+    if (!b) return;
+    const box = field(b);
+    const emptyBox = box && (b.dataset.action === "note" || b.dataset.free) && !box.value.trim();
+    if (emptyBox) box.focus();
+    const armed = !b.dataset.confirm || b.dataset.state === "armed";
+    if (!emptyBox && armed && !b.disabled) act(b, false, true);
+    h.reset();
+  });
+  phone.addEventListener("change", holdOnPhone);
   function recount(list) {
     const rows = [...list.querySelectorAll(".uk-session")].filter((r) => !r.hidden);
     for (const sec of list.querySelectorAll(".uk-section")) {
@@ -654,6 +681,7 @@
     }
   }
   function setupInbox() {
+    holdOnPhone();
     const list = $("#inbox");
     if (!list) return;
     const gone = clearedMap();
