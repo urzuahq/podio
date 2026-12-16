@@ -3,7 +3,6 @@
 //! and the merge itself. Every call runs `gh` as central's login.
 
 use std::path::PathBuf;
-use std::process::Command;
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
@@ -12,7 +11,7 @@ use serde_json::{json, Map, Value};
 
 use crate::records::clock;
 use crate::records::common::{py_str, text};
-use crate::records::github::{approval_checks, gh, glob, merge_page, run_bounded};
+use crate::records::github::{approval_checks, gh, glob, merge_page};
 use crate::records::ready::{check_name, check_state, clears_on_approval, latest_checks};
 
 const MERGE_TIMEOUT: Duration = Duration::from_secs(120);
@@ -63,10 +62,7 @@ pub(super) fn repo_of(url: &str) -> Option<(String, String)> {
 }
 
 fn gh_long(args: &[&str]) -> (bool, String, String) {
-    let mut cmd = Command::new("gh");
-    cmd.args(args);
-    crate::proof::tool_env(&mut cmd);
-    run_bounded(cmd, MERGE_TIMEOUT)
+    crate::records::github::gh_long(args, MERGE_TIMEOUT)
 }
 
 fn json_of(ok: bool, so: &str) -> Option<Value> {
@@ -1128,6 +1124,7 @@ fn approve_at(repo: &str, number: &str, head: &str) -> (bool, String, String) {
         "event=APPROVE",
         "-f",
         &format!("commit_id={head}"),
+        "-i",
     ])
 }
 

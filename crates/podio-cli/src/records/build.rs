@@ -84,7 +84,92 @@ fn gh_budget_ok(reserve_percent: u64) -> bool {
     }
 }
 
-/// Every open PR's facts from GitHub, read in parallel; the errors as `<url>: <why>`.
+const PRS_PER_QUERY: usize = 50;
+const PR_FIELDS: &str = "number title state isDraft mergedAt reviewDecision mergeable
+  commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) { nodes {
+    __typename
+    ... on CheckRun { name status conclusion startedAt completedAt
+      checkSuite { workflowRun { workflow { name } } } }
+    ... on StatusContext { context state createdAt } } } } } } }";
+
+static PR_URL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(
+        r"^https://github\.com/([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))/([A-Za-z0-9._-]{1,100})/pull/([1-9][0-9]{0,9})$",
+    )
+    .expect("pattern compiles")
+});
+
+/// A PR as `gh pr view --json` shapes it, from the GraphQL node of [`PR_FIELDS`].
+fn pr_view_shape(pr: &Value) -> Value {
+    let rollup: Vec<Value> = pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"]
+        ["nodes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|c| {
+            if c["__typename"] == "StatusContext" {
+                json!({"__typename": "StatusContext", "context": c["context"], "state": c["state"],
+                       "startedAt": c["createdAt"]})
+            } else {
+                json!({"__typename": "CheckRun", "name": c["name"], "status": c["status"],
+                       "conclusion": c["conclusion"], "startedAt": c["startedAt"],
+                       "completedAt": c["completedAt"],
+                       "workflowName": c["checkSuite"]["workflowRun"]["workflow"]["name"]})
+            }
+        })
+        .collect();
+    let mut d = pr.clone();
+    if let Some(o) = d.as_object_mut() {
+        o.remove("commits");
+        o.insert("statusCheckRollup".into(), Value::Array(rollup));
+    }
+    d
+}
+
+/// The facts of `urls` (at most [`PRS_PER_QUERY`]) from one GraphQL query, one alias per PR.
+fn read_prs(urls: &[String]) -> Vec<Result<Value, String>> {
+    let fields = PR_FIELDS.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut query = String::from("query {");
+    for (i, url) in urls.iter().enumerate() {
+        if let Some(m) = PR_URL.captures(url) {
+            query.push_str(&format!(
+                " p{i}: repository(owner: \"{}\", name: \"{}\") {{ pullRequest(number: {}) {{ {fields} }} }}",
+                &m[1], &m[2], &m[3]
+            ));
+        }
+    }
+    query.push_str(" }");
+    let (ok, stdout, stderr) = gh(&["api", "graphql", "-f", &format!("query={query}")]);
+    let body = serde_json::from_str::<Value>(&stdout).unwrap_or(Value::Null);
+    let why = |i: usize| {
+        body["errors"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|e| e["path"][0] == format!("p{i}").as_str())
+            .and_then(|e| text(e, "message"))
+            .map(str::to_string)
+            .or_else(|| (!ok).then(|| machine::tail(&stderr, 120)))
+            .unwrap_or_else(|| "GitHub has no such PR".into())
+    };
+    urls.iter()
+        .enumerate()
+        .map(|(i, url)| {
+            if !PR_URL.is_match(url) {
+                return Err("not a GitHub PR url".into());
+            }
+            let pr = &body["data"][format!("p{i}")]["pullRequest"];
+            if pr.is_object() {
+                Ok(derived::pr_facts(&pr_view_shape(pr)))
+            } else {
+                Err(why(i))
+            }
+        })
+        .collect()
+}
+
+/// Every open PR's facts from GitHub, [`PRS_PER_QUERY`] to a query, up to `workers` queries at
+/// once; the errors as `<url>: <why>`.
 fn refresh_prs(st: &State, workers: usize) -> (Vec<(String, Value)>, Vec<String>) {
     let urls: Vec<String> = st
         .list(Collection::Prs)
@@ -95,26 +180,20 @@ fn refresh_prs(st: &State, workers: usize) -> (Vec<(String, Value)>, Vec<String>
     if urls.is_empty() {
         return (Vec::new(), Vec::new());
     }
-    let read = |url: &String| {
-        let (ok, stdout, stderr) = gh(&[
-            "pr",
-            "view",
-            url,
-            "--json",
-            "number,title,state,isDraft,mergedAt,reviewDecision,statusCheckRollup,mergeable",
-        ]);
-        match serde_json::from_str::<Value>(&stdout) {
-            Ok(d) if ok => Ok(derived::pr_facts(&d)),
-            _ => Err(machine::tail(&stderr, 120)),
-        }
-    };
-    let results: Vec<Result<Value, String>> = urls
+    let batches: Vec<&[String]> = urls.chunks(PRS_PER_QUERY).collect();
+    let results: Vec<Result<Value, String>> = batches
         .chunks(workers.max(1))
-        .flat_map(|chunk| {
+        .flat_map(|group| {
             std::thread::scope(|s| {
-                let hs: Vec<_> = chunk.iter().map(|u| s.spawn(move || read(u))).collect();
+                let hs: Vec<_> = group
+                    .iter()
+                    .map(|b| (b.len(), s.spawn(move || read_prs(b))))
+                    .collect();
                 hs.into_iter()
-                    .map(|h| h.join().unwrap_or_else(|_| Err("gh read failed".into())))
+                    .flat_map(|(n, h)| {
+                        h.join()
+                            .unwrap_or_else(|_| vec![Err("gh read failed".into()); n])
+                    })
                     .collect::<Vec<_>>()
             })
         })
@@ -174,10 +253,16 @@ fn build(ctx: &Ctx, a: &BuildArgs) -> Res<Value> {
         .and_then(|r| r.value.as_u64())
         .unwrap_or(8) as usize;
     // GitHub reads take minutes; reading them inside the write transaction would lock out every writer.
-    let (facts, errors) = match &snap {
-        Some(s) if !a.local && machine::which("gh", &[]).is_some() && gh_budget_ok(reserve) => {
-            refresh_prs(s, workers)
-        }
+    let github = !a.local && machine::which("gh", &[]).is_some();
+    let limit = github
+        .then(|| super::ratelimit::blocked("user", false))
+        .flatten();
+    let (facts, errors) = match (&snap, limit) {
+        (Some(_), Some(l)) => (
+            Vec::new(),
+            vec![format!("GitHub reads skipped: {}", l.message())],
+        ),
+        (Some(s), None) if github && gh_budget_ok(reserve) => refresh_prs(s, workers),
         _ => (Vec::new(), Vec::new()),
     };
     let mark = !(a.no_mark || a.print);

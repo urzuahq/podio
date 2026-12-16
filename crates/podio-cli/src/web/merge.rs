@@ -23,8 +23,12 @@ use crate::records::derive::{todo_open, waits_on};
 use crate::records::gate::{self, Gates};
 use crate::records::github::{approval_checks, merge_enabled, merge_page};
 use crate::records::page::{self, class_needs_person, Github};
+use crate::records::ratelimit;
+use crate::records::tz::Zone;
 
 const BATCH_MAX: usize = 20;
+const LIMIT_TRIES: u64 = 8;
+const LIMIT_WINDOW: i64 = 2 * 3600;
 const AWAIT_LIMIT: i64 = 3 * 3600;
 const AWAIT_SETTLE: i64 = 90;
 const DIFFS_KEPT: usize = 50;
@@ -211,6 +215,11 @@ fn edit_todo(app: &App, actor: &Actor, id: &str, f: impl FnOnce(&mut Value) -> b
 /// `(central's gh login, None)`, unless `login` isn't mapped to central's gh login.
 fn answering_as_central(st: &State, login: &str) -> Result<String, Outcome> {
     let me = gh::gh_login();
+    if me.is_none() {
+        if let Some(l) = ratelimit::blocked("user", false) {
+            return Err(no(503, l.message()));
+        }
+    }
     let mine = actions::github_login(&st.meta, login);
     match (&me, &mine) {
         (Some(m), Some(g)) if g.to_lowercase() == *m => Ok(m.clone()),
@@ -266,7 +275,12 @@ pub(super) fn merge(app: &App, login: &str, body: &Value, su: &StepUp) -> Outcom
         return o;
     }
     let over = body.get("override") == Some(&Value::Bool(true));
-    merge_todo_now(app, &id, login, over, head.as_deref(), &Auth::of(su))
+    if let Err(o) = not_rate_held(app, &id) {
+        return o;
+    }
+    let auth = Auth::of(su);
+    let out = merge_todo_now(app, &id, login, over, head.as_deref(), &auth);
+    hold_if_limited(app, &id, login, "merge", over, &auth, None, out)
 }
 
 fn merge_todo_now(
@@ -371,6 +385,269 @@ fn merge_todo_now(
         (over && !unmet.is_empty()).then_some(&unmet),
         auth,
     )
+}
+
+/// A page action a GitHub rate limit held back, waiting for the watch to retry it at the head.
+fn rate_held(m: &Value) -> Option<&Value> {
+    let l = &m["rate_limited"];
+    (l.is_object() && l["head"] == m["head"] && !is_set(l.get("failed"))).then_some(l)
+}
+
+/// Refuses an action on a card whose earlier action waits out a GitHub rate limit.
+fn not_rate_held(app: &App, id: &str) -> Result<(), Outcome> {
+    let st = read(app)?;
+    let Some(i) = find(&st, Collection::Todos, id) else {
+        return Ok(());
+    };
+    match rate_held(&st.list(Collection::Todos)[i]["merge"]) {
+        Some(l) => Err(no(
+            409,
+            format!(
+                "already queued behind a GitHub limit; retrying at {}",
+                hhmm(l)
+            ),
+        )),
+        None => Ok(()),
+    }
+}
+
+/// `HH:MM` of a held action's `retry_at`, in the scope's zone it was stored in.
+fn hhmm(l: &Value) -> String {
+    text(l, "retry_at")
+        .and_then(|t| t.get(11..16))
+        .unwrap_or("?")
+        .to_string()
+}
+
+/// The id of todo `id`'s card as the page builds it now.
+fn card_now(app: &App, id: &str) -> Option<String> {
+    let store = app.ctx.open_read_only().ok()?;
+    let doc = page::build(&store, clock::now_secs(), Github::Off).ok()?;
+    let subject = format!("todo:{id}");
+    doc["cards"]
+        .as_array()?
+        .iter()
+        .find(|c| c["subject"] == subject.as_str() && c["kind"] == "merge")
+        .and_then(|c| text(c, "id"))
+        .map(str::to_string)
+}
+
+/// Turns an action GitHub's rate limit refused into one the watch retries at `retry_at`, stored on
+/// the todo with who asked, how they were checked and the card they saw; anything else passes
+/// through. `prev` is the held action being retried. Gives up, logging `merge.failed`, after
+/// `LIMIT_TRIES` tries or once retrying would run past `LIMIT_WINDOW` from the first.
+#[expect(clippy::too_many_arguments, reason = "the action as it was asked")]
+fn hold_if_limited(
+    app: &App,
+    id: &str,
+    login: &str,
+    act: &str,
+    over: bool,
+    auth: &Auth<'_>,
+    prev: Option<&Value>,
+    out: Outcome,
+) -> Outcome {
+    if (200..300).contains(&out.0) {
+        return out;
+    }
+    let now_s = clock::now_secs();
+    let Some(l) = ratelimit::in_value(&out.1, now_s) else {
+        return out;
+    };
+    let Ok(st) = read(app) else { return out };
+    let Ok(mt) = merge_todo(&st, id) else {
+        return out;
+    };
+    if prev.is_some_and(|p| p["head"] != mt.head.as_str()) {
+        return out;
+    }
+    let tries = prev.and_then(|p| p["attempts"].as_u64()).unwrap_or(0) + 1;
+    let first = prev
+        .and_then(|p| text(p, "at"))
+        .and_then(clock::parse)
+        .unwrap_or(now_s);
+    let wait = match tries {
+        1 => 0,
+        n => ratelimit::backoff(u32::try_from(n - 2).unwrap_or(u32::MAX)),
+    };
+    let retry_at = l.retry_at.max(now_s + wait);
+    let zone = Zone::of(&st);
+    let head = mt.head.as_str();
+    let tid = mt.t["id"].clone();
+    let card = prev
+        .and_then(|p| text(p, "card"))
+        .map(str::to_string)
+        .or_else(|| card_now(app, id));
+    if tries > LIMIT_TRIES || retry_at - first > LIMIT_WINDOW {
+        let why = format!(
+            "GitHub limit: gave up after {tries} {}: {}",
+            if tries == 1 { "try" } else { "tries" },
+            l.reason
+        );
+        log_event(
+            app,
+            login,
+            "merge.failed",
+            &mt.url,
+            &json!({"todo": tid, "head": head, "by": login, "step": act, "error": why,
+                    "rate_limited": true}),
+        );
+        if let Some(p) = prev {
+            let failed = with(p, json!({"failed": why, "tried_at": now()}));
+            edit_todo(app, &page_actor(), id, |t| {
+                if t["merge"]["head"] != head {
+                    return false;
+                }
+                obj(&mut t["merge"]).insert("rate_limited".into(), failed);
+                true
+            });
+        }
+        return (503, json!({"error": why, "rate_limited": true}));
+    }
+    let Some(card) = card else { return out };
+    let held = json!({"action": act, "head": head, "by": login, "auth": auth.stamp,
+                      "passkey": auth.passkey, "override": over, "card": card,
+                      "at": prev.and_then(|p| p.get("at")).cloned().unwrap_or_else(|| json!(now())),
+                      "tried_at": now(), "retry_at": zone.iso(retry_at), "reason": l.reason,
+                      "attempts": tries});
+    let set = edit_todo(app, &Actor::User(login.to_string()), id, |t| {
+        if !todo_open(t) || t["merge"]["head"] != head {
+            return false;
+        }
+        obj(&mut t["merge"]).insert("rate_limited".into(), held.clone());
+        true
+    });
+    if !set {
+        return out;
+    }
+    log_event(
+        app,
+        login,
+        "merge.rate_limited",
+        &mt.url,
+        &json!({"todo": tid, "head": head, "by": login, "action": act, "retry_at": held["retry_at"],
+                "reason": l.reason, "attempts": tries}),
+    );
+    (
+        202,
+        json!({"id": tid, "rate_limited": true, "retry_at": held["retry_at"],
+               "message": format!("Queued: GitHub limit, retrying at {}", hhmm(&held))}),
+    )
+}
+
+/// Retries each held action whose `retry_at` came, as the person asked it: the same card, still
+/// open at the same head, every check the action makes run again before it writes.
+fn watch_rate_held(app: &App, did: &mut Vec<Value>) {
+    let Ok(st) = read(app) else { return };
+    let now_s = clock::now_secs();
+    for t in st.list(Collection::Todos) {
+        let m = &t["merge"];
+        let Some(l) = rate_held(m) else {
+            if m["rate_limited"].is_object()
+                && !is_set(m["rate_limited"].get("failed"))
+                && todo_open(t)
+            {
+                let id = py_str(t.get("id"));
+                log_event(
+                    app,
+                    "page",
+                    "merge.failed",
+                    &py_str(m.get("url")),
+                    &json!({"todo": t["id"], "head": m["rate_limited"]["head"],
+                            "error": "head moved while queued", "rate_limited": true}),
+                );
+                let p = with(
+                    &m["rate_limited"],
+                    json!({"failed": "head moved while queued"}),
+                );
+                edit_todo(app, &page_actor(), &id, |t2| {
+                    obj(&mut t2["merge"]).insert("rate_limited".into(), p);
+                    true
+                });
+                did.push(json!({"todo": t["id"], "failed": "head moved while queued"}));
+            }
+            continue;
+        };
+        if !todo_open(t) {
+            continue;
+        }
+        let due_at = text(l, "retry_at").and_then(clock::parse).unwrap_or(0);
+        if now_s < due_at {
+            continue;
+        }
+        let id = py_str(t.get("id"));
+        let by = py_str(l.get("by"));
+        let head = py_str(l.get("head"));
+        let act = text(l, "action").unwrap_or_default();
+        let Some(stamp) = text(l, "auth") else {
+            log_event(
+                app,
+                "page",
+                "merge.failed",
+                &py_str(m.get("url")),
+                &json!({"todo": t["id"], "head": head, "error": "queued action has no auth stamp",
+                        "rate_limited": true}),
+            );
+            let p = with(l, json!({"failed": "queued action has no auth stamp"}));
+            edit_todo(app, &page_actor(), &id, |t2| {
+                obj(&mut t2["merge"]).insert("rate_limited".into(), p);
+                true
+            });
+            did.push(json!({"todo": t["id"], "failed": "queued action has no auth stamp"}));
+            continue;
+        };
+        let auth = Auth {
+            stamp,
+            passkey: text(l, "passkey"),
+            at: None,
+        };
+        let out = match same_card(app, &id, text(l, "card")) {
+            Err(o) => o,
+            Ok(()) => match act {
+                "merge" => merge_todo_now(app, &id, &by, l["override"] == true, Some(&head), &auth),
+                "approve-merge" => approve_merge_now(app, &id, &by, Some(&head), &auth),
+                "approve" => approve_todo_now(app, &id, &by, Some(&head), &auth),
+                _ => no(400, "unknown held action"),
+            },
+        };
+        if out.0 == 409 && py_str(out.1.get("error")).contains("already running") {
+            continue;
+        }
+        let over = l["override"] == true;
+        let out = hold_if_limited(app, &id, &by, act, over, &auth, Some(l), out);
+        if out.1["rate_limited"] == true && out.0 == 202 {
+            did.push(json!({"todo": t["id"], "rate_limited": out.1["retry_at"]}));
+            continue;
+        }
+        if out.1["rate_limited"] == true {
+            did.push(json!({"todo": t["id"], "failed": out.1["error"]}));
+            continue;
+        }
+        let ok = (200..300).contains(&out.0);
+        let err = py_str(out.1.get("error"));
+        if !ok {
+            log_event(
+                app,
+                "page",
+                "merge.failed",
+                &py_str(m.get("url")),
+                &json!({"todo": t["id"], "head": head, "by": by, "step": act, "error": err,
+                        "after_rate_limit": true}),
+            );
+        }
+        edit_todo(app, &page_actor(), &id, |t2| {
+            let mm = obj(&mut t2["merge"]);
+            if ok {
+                mm.shift_remove("rate_limited").is_some()
+            } else if let Some(cur) = mm.get_mut("rate_limited") {
+                *cur = with(cur, json!({"failed": err, "tried_at": now()}));
+                true
+            } else {
+                false
+            }
+        });
+        did.push(json!({"todo": t["id"], "retried": act, "status": out.0}));
+    }
 }
 
 fn stacked_why(base: &str) -> String {
@@ -575,7 +852,12 @@ pub(super) fn approve_merge(app: &App, login: &str, body: &Value, su: &StepUp) -
     if let Err(o) = same_card(app, &id, text(body, "card")) {
         return o;
     }
-    approve_merge_now(app, &id, login, head.as_deref(), &Auth::of(su))
+    if let Err(o) = not_rate_held(app, &id) {
+        return o;
+    }
+    let auth = Auth::of(su);
+    let out = approve_merge_now(app, &id, login, head.as_deref(), &auth);
+    hold_if_limited(app, &id, login, "approve-merge", false, &auth, None, out)
 }
 
 fn approve_merge_now(
@@ -735,7 +1017,22 @@ pub(super) fn approve_todo(app: &App, login: &str, body: &Value, su: &StepUp) ->
     if let Err(o) = same_card(app, &id, text(body, "card")) {
         return o;
     }
+    if let Err(o) = not_rate_held(app, &id) {
+        return o;
+    }
     let auth = Auth::of(su);
+    let out = approve_todo_now(app, &id, login, head.as_deref(), &auth);
+    hold_if_limited(app, &id, login, "approve", false, &auth, None, out)
+}
+
+fn approve_todo_now(
+    app: &App,
+    id: &str,
+    login: &str,
+    head: Option<&str>,
+    auth: &Auth<'_>,
+) -> Outcome {
+    let id = id.to_string();
     let st = match read(app) {
         Ok(s) => s,
         Err(o) => return o,
@@ -745,7 +1042,7 @@ pub(super) fn approve_todo(app: &App, login: &str, body: &Value, su: &StepUp) ->
         Ok(_) | Err((400, _)) => return no(400, "this task has no Approve button"),
         Err(o) => return o,
     };
-    if head.as_deref().is_some_and(|h| h != mt.head) {
+    if head.is_some_and(|h| h != mt.head) {
         return no(409, "the card is for another head; reload the page");
     }
     let me = match answering_as_central(&st, login) {
@@ -915,10 +1212,14 @@ pub(super) fn merge_batch(app: &App, login: &str, body: &Value, su: &StepUp) -> 
             Some(check_of(m, &gh::requirements(url, head), &app.scope))
         });
         let approve = wants_approval(t.as_ref(), check.as_ref());
-        let (status, out) = if approve {
-            approve_merge_now(app, id, login, Some(head), &auth)
+        let (status, out) = if let Err(o) = not_rate_held(app, id) {
+            o
+        } else if approve {
+            let o = approve_merge_now(app, id, login, Some(head), &auth);
+            hold_if_limited(app, id, login, "approve-merge", false, &auth, None, o)
         } else {
-            merge_todo_now(app, id, login, false, Some(head), &auth)
+            let o = merge_todo_now(app, id, login, false, Some(head), &auth);
+            hold_if_limited(app, id, login, "merge", false, &auth, None, o)
         };
         let mut r = json!({"todo": id, "head": head, "status": status,
                            "step": if approve { "approve" } else { "merge" }});
@@ -1116,7 +1417,11 @@ pub(super) fn ready_step(c: &Value) -> Option<&'static str> {
     let m = &c["merge"];
     let check = c.get("merge_check").filter(|x| x.is_object())?;
     let held = |k: &str| m[k].is_object() && m[k]["head"] == m["head"];
-    if held("queued") || held("auto") || is_set(m.get("approve_only")) || is_set(c.get("waits_on"))
+    if held("queued")
+        || held("auto")
+        || rate_held(m).is_some()
+        || is_set(m.get("approve_only"))
+        || is_set(c.get("waits_on"))
     {
         return None;
     }
@@ -1428,7 +1733,9 @@ fn release_stacked(app: &App, t: &Value, mt: &MergeTodo, by: &str, why: &str) {
 pub(super) fn watch_awaiting(app: &App) -> Vec<Value> {
     let mut did = Vec::new();
     watch_held(app, &mut did);
+    watch_rate_held(app, &mut did);
     let Ok(st) = read(app) else { return did };
+    let limited = |s: &str| ratelimit::classify(s, clock::now_secs()).is_some();
     for t in st.list(Collection::Todos) {
         let m = &t["merge"];
         if is_set(m.get("queued")) || is_set(m.get("auto")) {
@@ -1443,7 +1750,7 @@ pub(super) fn watch_awaiting(app: &App) -> Vec<Value> {
             .and_then(Value::as_str)
             .filter(|f| !f.is_empty())
         {
-            if !TRANSIENT.is_match(f) {
+            if !TRANSIENT.is_match(f) && !limited(f) {
                 continue;
             }
         }
@@ -1463,6 +1770,25 @@ pub(super) fn watch_awaiting(app: &App) -> Vec<Value> {
         let req = gh::requirements(&mt.url, &mt.head);
         if let Some(b) = req.blocked.iter().find(|b| b.starts_with("head moved")) {
             did.push(await_update(app, &id, &url, None, Some(b)));
+            continue;
+        }
+        if let Some(b) = req.blocked.iter().find(|b| limited(b)) {
+            if aw.get("last_error").and_then(Value::as_str) != Some(b.as_str()) {
+                let a = with(aw, json!({"last_error": b, "last_try": now()}));
+                did.push(await_update(app, &id, &url, Some(a), None));
+            }
+            continue;
+        }
+        if aw
+            .get("failed")
+            .and_then(Value::as_str)
+            .is_some_and(limited)
+        {
+            let mut a = aw.clone();
+            if let Some(o) = a.as_object_mut() {
+                o.remove("failed");
+            }
+            did.push(await_update(app, &id, &url, Some(a), None));
             continue;
         }
         if req.blocked.is_empty() {
@@ -1528,7 +1854,8 @@ pub(super) fn watch_awaiting(app: &App) -> Vec<Value> {
                 &mt.url,
                 &p,
             );
-            if status != 200 && TRANSIENT.is_match(&err) && since <= AWAIT_LIMIT {
+            if status != 200 && (TRANSIENT.is_match(&err) || limited(&err)) && since <= AWAIT_LIMIT
+            {
                 let mut a = with(aw, json!({"last_error": err, "last_try": now()}));
                 if let Some(o) = a.as_object_mut() {
                     o.remove("failed");

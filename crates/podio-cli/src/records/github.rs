@@ -8,6 +8,7 @@ use regex::{Regex, RegexBuilder};
 use serde_json::Value;
 
 use super::common::{die, repr, Res};
+use super::ratelimit;
 
 const CONFIG: &str = ".podio/config.yml";
 const GH_TIMEOUT: Duration = Duration::from_secs(60);
@@ -323,16 +324,64 @@ fn read_token() -> Option<String> {
 }
 
 fn gh_with(args: &[&str], token: Option<&str>) -> (bool, String, String) {
-    super::usage::count(args);
-    let mut cmd = Command::new("gh");
-    cmd.args(args);
-    crate::proof::tool_env(&mut cmd);
-    if let Some(t) = token {
-        cmd.env_remove("GITHUB_TOKEN")
-            .env_remove("GH_ENTERPRISE_TOKEN")
-            .env("GH_TOKEN", t);
+    gh_bounded(args, token, GH_TIMEOUT)
+}
+
+/// `gh` as the user's login, for at most `limit`.
+pub(crate) fn gh_long(args: &[&str], limit: Duration) -> (bool, String, String) {
+    gh_bounded(args, None, limit)
+}
+
+/// Runs `gh` unless its token is under a rate limit that bars this call, which then fails with
+/// the limit's message; a write waits its turn behind this process's other writes. A refusal for
+/// a rate limit is recorded, so no podio process asks on that token again until it lifts.
+fn gh_bounded(args: &[&str], token: Option<&str>, limit: Duration) -> (bool, String, String) {
+    let key = if token.is_some() { "app" } else { "user" };
+    let write = ratelimit::is_write(args);
+    let free = args == ["api", "rate_limit"];
+    if !free {
+        if let Some(l) = ratelimit::blocked(key, write) {
+            return (false, String::new(), l.message());
+        }
     }
-    run_bounded(cmd, GH_TIMEOUT)
+    let run = || {
+        super::usage::count(args);
+        let mut cmd = Command::new("gh");
+        cmd.args(args);
+        crate::proof::tool_env(&mut cmd);
+        if let Some(t) = token {
+            cmd.env_remove("GITHUB_TOKEN")
+                .env_remove("GH_ENTERPRISE_TOKEN")
+                .env("GH_TOKEN", t);
+        }
+        run_bounded(cmd, limit)
+    };
+    let (ok, so, se) = if write {
+        ratelimit::one_write(run)
+    } else {
+        run()
+    };
+    if ok || free {
+        return (ok, so, se);
+    }
+    let Some(l) = ratelimit::classify(&format!("{so}\n{se}"), super::clock::now_secs()) else {
+        return (ok, so, se);
+    };
+    let reset = (l.kind == ratelimit::Kind::Primary && l.retry_at == 0)
+        .then(|| gh_bounded(&["api", "rate_limit"], token, GH_TIMEOUT))
+        .and_then(|(ok, out, _)| ok.then(|| ratelimit::spent_reset(&out)).flatten());
+    let l = ratelimit::record(key, l, reset);
+    (ok, so, format!("{se}\n{}", l.message()).trim().to_string())
+}
+
+/// The rate limit GitHub reads are under now, if any.
+pub(crate) fn reads_limited() -> Option<ratelimit::Limited> {
+    let key = if read_setting("github_reads") == "app" {
+        "app"
+    } else {
+        "user"
+    };
+    ratelimit::blocked(key, false)
 }
 
 /// `gh` for a read-only call: with `github_reads=app` it runs on the read token, and on the
@@ -354,6 +403,10 @@ fn gh_read_as(args: &[&str], unseen_falls_back: bool) -> (bool, String, String) 
     };
     let (ok, so, se) = gh_with(args, Some(&token));
     if ok {
+        return (ok, so, se);
+    }
+    // A rate-limited read token doesn't fall back: the user's login is kept for writes.
+    if ratelimit::classify(&se, super::clock::now_secs()).is_some() {
         return (ok, so, se);
     }
     if READ_TOKEN_DEAD.is_match(&se) {
