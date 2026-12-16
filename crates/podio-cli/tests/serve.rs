@@ -29,6 +29,8 @@ d="$FAKE_GH_DIR"
 echo "$*" >> "$d/calls"
 echo "${GH_TOKEN:-none} $1 $2" >> "$d/tokens"
 [ -n "$GH_TOKEN" ] && [ -e "$d/token-403" ] && { echo "gh: Resource not accessible by integration (HTTP 403)" >&2; exit 1; }
+[ -n "$GH_TOKEN" ] && [ -e "$d/token-unseen" ] && case "$*" in *o/r*) echo "gh: Could not resolve to a Repository with the name 'o/r'. (HTTP 404)" >&2; exit 1 ;; esac
+[ -n "$GH_TOKEN" ] && [ "$1 $2" = "api graphql" ] && [ -e "$d/graphql-token.json" ] && { cat "$d/graphql-token.json"; echo "gh: Could not resolve to a Repository with the name 'o/hidden'." >&2; exit 1; }
 k="$1+$2"
 [ -e "$d/limit.$k" ] && { [ -e "$d/limit.$k.out" ] && cat "$d/limit.$k.out"; cat "$d/limit.$k" >&2; exit 1; }
 case "$1 $2" in "pr merge"|"api -X") date +%s%N >> "$d/writes" ;; esac
@@ -6162,4 +6164,122 @@ fn a_build_skips_github_while_its_rate_limit_holds() {
     lift_limits(&e);
     e.ok("central", &["build", "--no-hosts", "--print"]);
     assert!(e.gh_calls().contains("api graphql"), "{}", e.gh_calls());
+}
+
+fn merge_checked_with_token(e: &Env) -> Server {
+    token_cmd(e, "ghs_readonly", "");
+    github_pr(e, HEAD, "APPROVED", false);
+    let id = merge_todo(e, 7, HEAD, "standard", &json!({}));
+    let s = e.serve();
+    checked_card(&s, &format!("todo:{id}"));
+    s
+}
+
+#[test]
+fn the_merge_card_checks_read_on_the_read_token() {
+    let e = Env::new();
+    let _s = merge_checked_with_token(&e);
+    let t = tokens(&e);
+    for read in ["ghs_readonly pr view", "ghs_readonly pr checks"] {
+        assert!(t.iter().any(|l| l == read), "{read}: {t:?}");
+    }
+    for user in ["none pr view", "none pr checks"] {
+        assert!(!t.iter().any(|l| l == user), "{user}: {t:?}");
+    }
+}
+
+#[test]
+fn a_repo_the_read_token_cannot_see_is_read_on_the_login_and_remembered() {
+    let e = Env::new();
+    fs::write(e.dir.join("gh/token-unseen"), "").unwrap();
+    let _s = merge_checked_with_token(&e);
+    let t = tokens(&e);
+    assert!(t.iter().any(|l| l == "ghs_readonly pr view"), "{t:?}");
+    assert!(t.iter().any(|l| l == "none pr view"), "{t:?}");
+    let tried = t
+        .iter()
+        .filter(|l| l.starts_with("ghs_readonly pr "))
+        .count();
+    assert_eq!(tried, 1, "once unseen, the repo skips the token: {t:?}");
+    let memo = fs::read_to_string(e.dir.join("home/.cache/podio/gh-unseen.json")).unwrap();
+    assert!(memo.contains("\"o/r\""), "{memo}");
+    assert!(!memo.contains("ghs_readonly"), "{memo}");
+}
+
+#[test]
+fn a_rate_limited_read_token_does_not_fall_back_to_the_login() {
+    let e = Env::new();
+    limit(&e, "pr+view", PRIMARY_LIMIT, "");
+    let _s = merge_checked_with_token(&e);
+    let t = tokens(&e);
+    assert!(t.iter().any(|l| l == "ghs_readonly pr view"), "{t:?}");
+    assert!(!t.iter().any(|l| l == "none pr view"), "{t:?}");
+}
+
+#[test]
+fn without_a_read_token_the_merge_card_checks_read_on_the_login() {
+    let e = Env::new();
+    github_pr(&e, HEAD, "APPROVED", false);
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+    let s = e.serve();
+    checked_card(&s, &format!("todo:{id}"));
+    let t = tokens(&e);
+    assert!(t.iter().any(|l| l == "none pr view"), "{t:?}");
+    assert!(t.iter().all(|l| l.starts_with("none ")), "{t:?}");
+}
+
+#[test]
+fn a_build_reads_on_the_token_and_splits_out_a_repo_it_cannot_see() {
+    let e = Env::new();
+    token_cmd(&e, "ghs_readonly", "");
+    open_prs(&e, 1);
+    e.edit(|st| {
+        st.list_mut(Collection::Prs).push(
+            json!({"url": "https://github.com/o/hidden/pull/9", "repo": "o/hidden", "number": 9,
+                   "domain": "api", "class": "routine", "added": "2026-12-10T00:00:00+00:00"}),
+        );
+    });
+    let pr = |n: u64| {
+        json!({"number": n, "title": "T", "state": "OPEN", "isDraft": false, "mergedAt": null,
+               "reviewDecision": null, "mergeable": "MERGEABLE", "commits": {"nodes": []}})
+    };
+    fs::write(
+        e.dir.join("gh/graphql-token.json"),
+        json!({"data": {"p0": {"pullRequest": pr(1)}, "p1": null},
+               "errors": [{"type": "NOT_FOUND", "path": ["p1"],
+                           "message": "Could not resolve to a Repository with the name 'o/hidden'."}]})
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        e.dir.join("gh/graphql.json"),
+        json!({"data": {"p0": {"pullRequest": pr(9)}}}).to_string(),
+    )
+    .unwrap();
+    let out = e
+        .ok("central", &["build", "--no-hosts", "--print"])
+        .to_string();
+    let t = tokens(&e);
+    assert!(t.iter().any(|l| l == "ghs_readonly api graphql"), "{t:?}");
+    assert!(t.iter().any(|l| l == "none api graphql"), "{t:?}");
+    assert!(
+        t.iter().any(|l| l == "ghs_readonly api rate_limit"),
+        "{t:?}"
+    );
+    assert_eq!(
+        out.matches("read token can't see o/hidden").count(),
+        1,
+        "{out}"
+    );
+    assert!(!out.contains("pull/9:"), "the PR itself read fine: {out}");
+    assert!(!out.contains("ghs_readonly"), "{out}");
+
+    let _ = fs::remove_file(e.dir.join("gh/tokens"));
+    e.ok("central", &["build", "--no-hosts", "--print"]);
+    let t = tokens(&e);
+    assert_eq!(
+        t.iter().filter(|l| *l == "none api graphql").count(),
+        1,
+        "the unseen repo goes straight to the login: {t:?}"
+    );
 }

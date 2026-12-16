@@ -14,7 +14,8 @@ use sha2::{Digest, Sha256};
 
 use super::common::{die, repr, Res};
 use super::github::{
-    config_label, config_paths, gh, page_section, repo_config_found, run_bounded_input, yaml11_bool,
+    config_label, config_paths, gh_read, page_section, repo_config_found, run_bounded_input,
+    yaml11_bool,
 };
 use crate::proof::{git, origin_repo, repo_arg, tool_env};
 
@@ -64,7 +65,7 @@ fn valid_branch(branch: &str) -> bool {
 }
 
 fn default_branch(path: &Path, repo: &str) -> Option<String> {
-    let (ok, so, _) = gh(&["api", &format!("repos/{repo}"), "--jq", ".default_branch"]);
+    let (ok, so, _) = gh_read(&["api", &format!("repos/{repo}"), "--jq", ".default_branch"]);
     if ok && !so.trim().is_empty() {
         return Some(so.trim().to_string());
     }
