@@ -480,16 +480,11 @@ fn handle(app: &App, method: &Method, path: &str, h: &HeaderMap, body: &[u8]) ->
     let sent = body.as_object_mut().and_then(|o| o.remove("stepup"));
     let stepped = if auth::needs_step_up(path) || (path == "/answer" && sent.is_some()) {
         let target = auth::Target { path, body: &body };
-        match step_up(
-            app,
-            sent,
-            &site,
-            &login,
-            &token,
-            target,
-            now,
-            session.as_ref(),
-        ) {
+        // A merge past red checks never rides the window, nor opens one.
+        let window = session
+            .as_ref()
+            .filter(|_| !(path == "/merge" && body.get("override_red").is_some()));
+        match step_up(app, sent, &site, &login, &token, target, now, window) {
             Ok(s) => Some(s),
             Err(r) => return r,
         }

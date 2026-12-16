@@ -262,7 +262,26 @@ impl<'a> Auth<'a> {
     }
 }
 
-/// `POST /merge {todo, override?, head?, card}`.
+/// The red check names an `override_red` body confirms: None when absent, an error when it isn't a
+/// non-empty list of names.
+pub(super) fn override_red(body: &Value) -> Result<Option<Vec<String>>, Outcome> {
+    let Some(v) = body.get("override_red") else {
+        return Ok(None);
+    };
+    let names: Option<Vec<String>> = v.as_array().and_then(|a| {
+        a.iter()
+            .map(|x| x.as_str().filter(|n| !n.is_empty()).map(str::to_string))
+            .collect()
+    });
+    match names.filter(|n| !n.is_empty()) {
+        Some(n) => Ok(Some(n)),
+        None => Err(no(400, "override_red names the red checks to merge past")),
+    }
+}
+
+/// `POST /merge {todo, override?, override_red?, head?, card}`. `override_red` (the red checks the
+/// card named) needs `head` and a step-up made for this request, never the window, and is never
+/// queued behind a GitHub limit.
 pub(super) fn merge(app: &App, login: &str, body: &Value, su: &StepUp) -> Outcome {
     let Some(id) = id_of(body, "todo") else {
         return no(404, "no such task");
@@ -275,11 +294,36 @@ pub(super) fn merge(app: &App, login: &str, body: &Value, su: &StepUp) -> Outcom
         return o;
     }
     let over = body.get("override") == Some(&Value::Bool(true));
+    let past_red = match override_red(body) {
+        Ok(p) => p,
+        Err(o) => return o,
+    };
+    if past_red.is_some() {
+        if head.is_none() {
+            return no(400, "an override past red checks names the head");
+        }
+        if su.window_at.is_some() {
+            return actions::step_up_required(
+                "merging past red checks needs your passkey for this tap",
+            );
+        }
+    }
     if let Err(o) = not_rate_held(app, &id) {
         return o;
     }
     let auth = Auth::of(su);
-    let out = merge_todo_now(app, &id, login, over, head.as_deref(), &auth);
+    let out = merge_todo_now(
+        app,
+        &id,
+        login,
+        over,
+        past_red.as_deref(),
+        head.as_deref(),
+        &auth,
+    );
+    if past_red.is_some() {
+        return out;
+    }
     hold_if_limited(app, &id, login, "merge", over, &auth, None, out)
 }
 
@@ -288,6 +332,7 @@ fn merge_todo_now(
     id: &str,
     login: &str,
     over: bool,
+    past_red: Option<&[String]>,
     head: Option<&str>,
     auth: &Auth<'_>,
 ) -> Outcome {
@@ -315,6 +360,7 @@ fn merge_todo_now(
         return o;
     }
     let scope = app.scope.as_str();
+    let over = over || past_red.is_some();
     if over && security::setting("override_person_classes", Some(scope)) == json!("refuse") {
         let rec = st
             .list(Collection::Prs)
@@ -339,7 +385,14 @@ fn merge_todo_now(
     let Some(busy) = app.claim(&format!("merge:{id}")) else {
         return no(409, "a merge for this task is already running");
     };
-    let done = gh::run_merge(&mt.url, &mt.head, over, &page_cfg, &stored_clears(&mt.m));
+    let done = gh::run_merge(
+        &mt.url,
+        &mt.head,
+        over,
+        past_red,
+        &page_cfg,
+        &stored_clears(&mt.m),
+    );
     drop(busy);
     forget_check(id);
     if let Some(base) = &done.stacked {
@@ -353,7 +406,7 @@ fn merge_todo_now(
             "merge.failed",
             &mt.url,
             &json!({"todo": mt.t["id"], "head": mt.head, "by": login, "override": over,
-                    "step": "checks", "error": err}),
+                    "override_red": past_red, "step": "checks", "error": err}),
         );
         return (
             409,
@@ -362,9 +415,12 @@ fn merge_todo_now(
         );
     }
     let unmet = done.req.unmet();
-    if over && !unmet.is_empty() && done.req.blocked.is_empty() {
+    if past_red.is_some() || (over && !unmet.is_empty() && done.req.blocked.is_empty()) {
         let mut p = json!({"todo": mt.t["id"], "head": mt.head, "by": login, "unmet": unmet,
                            "merged": done.sha.is_some(), "error": done.error});
+        if past_red.is_some() {
+            p["red"] = json!(done.past_red);
+        }
         auth.put(&mut p);
         log_event(app, login, "merge.override", &mt.url, &p);
     }
@@ -392,15 +448,18 @@ fn merge_todo_now(
         json!({"todo": mt.t["id"], "head": mt.head, "by": login, "merged": sha, "override": over});
     auth.put(&mut p);
     log_event(app, login, "merge.done", &mt.url, &p);
-    settle_merged(
-        app,
-        id,
-        login,
-        &mt,
-        &sha,
-        (over && !unmet.is_empty()).then_some(&unmet),
-        auth,
-    )
+    if past_red.is_some() {
+        record_overridden(app, login, &mt, &done.past_red);
+    }
+    let overriding = if past_red.is_some() {
+        Some(format!(
+            "overridden by {login} past {}",
+            done.past_red.join(", ")
+        ))
+    } else {
+        (over && !unmet.is_empty()).then(|| format!("overriding: {}", unmet.join(", ")))
+    };
+    settle_merged(app, id, login, &mt, &sha, overriding.as_deref(), auth)
 }
 
 /// A page action a GitHub rate limit held back, waiting for the watch to retry it at the head.
@@ -620,7 +679,15 @@ fn watch_rate_held(app: &App, did: &mut Vec<Value>) {
         let out = match same_card(app, &id, text(l, "card")) {
             Err(o) => o,
             Ok(()) => match act {
-                "merge" => merge_todo_now(app, &id, &by, l["override"] == true, Some(&head), &auth),
+                "merge" => merge_todo_now(
+                    app,
+                    &id,
+                    &by,
+                    l["override"] == true,
+                    None,
+                    Some(&head),
+                    &auth,
+                ),
                 "approve-merge" => approve_merge_now(app, &id, &by, Some(&head), &auth),
                 "approve" => approve_todo_now(app, &id, &by, Some(&head), &auth),
                 _ => no(400, "unknown held action"),
@@ -828,21 +895,41 @@ fn record_handoff(
     }
 }
 
+/// Stamps the PR's row with who merged it past which red checks, for the merged list and digest.
+fn record_overridden(app: &App, login: &str, mt: &MergeTodo, red: &[String]) {
+    let stamp = json!({"by": login, "red": red, "head": mt.head, "at": now()});
+    let res = app.ctx.open().and_then(|mut s| {
+        s.edit(&page_actor(), |st| {
+            let rows = st.list_mut(Collection::Prs);
+            let Some(p) = rows
+                .iter_mut()
+                .find(|p| text(p, "url") == Some(mt.url.as_str()))
+            else {
+                return Ok(false);
+            };
+            p["overridden"] = stamp;
+            Ok(true)
+        })
+        .map_err(|e| e.to_string())
+    });
+    if let Err(e) = res {
+        eprintln!("podio serve: can't record the override on {}: {e}", mt.url);
+    }
+}
+
 fn settle_merged(
     app: &App,
     id: &str,
     login: &str,
     mt: &MergeTodo,
     sha: &str,
-    unmet: Option<&Vec<String>>,
+    overriding: Option<&str>,
     auth: &Auth<'_>,
 ) -> Outcome {
     let short: String = sha.chars().take(7).collect();
     let text = format!(
         "merged as {short}{}",
-        unmet
-            .map(|u| format!(", overriding: {}", u.join(", ")))
-            .unwrap_or_default()
+        overriding.map(|o| format!(", {o}")).unwrap_or_default()
     );
     match settle(app, login, id, "done", Some(&text), auth.stamp) {
         Ok((t, line)) => {
@@ -1260,7 +1347,7 @@ pub(super) fn merge_batch(app: &App, login: &str, body: &Value, su: &StepUp) -> 
             let o = approve_merge_now(app, id, login, Some(head), &auth);
             hold_if_limited(app, id, login, "approve-merge", false, &auth, None, o)
         } else {
-            let o = merge_todo_now(app, id, login, false, Some(head), &auth);
+            let o = merge_todo_now(app, id, login, false, None, Some(head), &auth);
             hold_if_limited(app, id, login, "merge", false, &auth, None, o)
         };
         let mut r = json!({"todo": id, "head": head, "status": status,
@@ -1877,7 +1964,7 @@ pub(super) fn watch_awaiting(app: &App) -> Vec<Value> {
                 passkey: None,
                 at: None,
             };
-            let (status, body) = merge_todo_now(app, &id, &by, false, Some(&mt.head), &auth);
+            let (status, body) = merge_todo_now(app, &id, &by, false, None, Some(&mt.head), &auth);
             let err = py_str(body.get("error"));
             if status == 409 && err.contains("already running") {
                 continue;

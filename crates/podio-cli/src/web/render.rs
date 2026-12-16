@@ -871,11 +871,14 @@ fn merged_html(m: &Value) -> String {
         link(u, title)
     };
     let answer = s(m, "answer");
-    let answer = if answer.is_empty() {
+    let mut answer = if answer.is_empty() {
         String::new()
     } else {
         format!(" — {}", esc(answer))
     };
+    if let Some(o) = super::merge_html::overridden(m) {
+        let _ = write!(answer, " — {}", esc(&o));
+    }
     format!(
         "<li><span class=\"kind\">{}</span>{t}{answer} <span class=\"muted\">{}</span></li>",
         esc(s(m, "kind")),
