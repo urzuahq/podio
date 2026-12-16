@@ -187,10 +187,15 @@ impl Env {
     }
 
     fn serve_with(&self, stderr: Stdio, envs: &[(&str, &str)]) -> Server {
+        self.serve_args(stderr, envs, &[])
+    }
+
+    fn serve_args(&self, stderr: Stdio, envs: &[(&str, &str)], more: &[&str]) -> Server {
         let mut child = self
             .cmd("central")
             .envs(envs.iter().copied())
             .args(["serve", "--port", "0", "--origin", ORIGIN])
+            .args(more)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(stderr)
@@ -208,6 +213,7 @@ impl Env {
             addr,
             cookie: None,
             csrf: None,
+            base: String::new(),
         }
     }
 
@@ -289,6 +295,8 @@ struct Server {
     addr: String,
     cookie: Option<String>,
     csrf: Option<String>,
+    /// The tab `post` and `get` speak to on a page of several scopes; empty for one scope.
+    base: String,
 }
 
 impl Drop for Server {
@@ -393,14 +401,25 @@ impl Server {
         }
     }
 
-    fn post(&self, path: &'static str, body: Value) -> Resp {
-        let mut r = self.req("POST", path);
+    fn post(&self, path: &str, body: Value) -> Resp {
+        self.post_at(&format!("{}{path}", self.base), body)
+    }
+
+    fn get(&self, path: &str) -> Resp {
+        self.get_at(&format!("{}{path}", self.base))
+    }
+
+    fn post_at(&self, path: &str, body: Value) -> Resp {
+        let mut r: Req<'_> = self.req("POST", "/");
+        r.path = path;
         r.body = body;
         self.send(&r)
     }
 
-    fn get(&self, path: &'static str) -> Resp {
-        self.send(&self.req("GET", path))
+    fn get_at(&self, path: &str) -> Resp {
+        let mut r: Req<'_> = self.req("GET", "/");
+        r.path = path;
+        self.send(&r)
     }
 
     fn enroll(&self, auth: &mut WebauthnAuthenticator<SoftPasskey>, code: Option<&str>) -> Resp {
@@ -6736,5 +6755,256 @@ fn a_build_reads_on_the_token_and_splits_out_a_repo_it_cannot_see() {
         t.iter().filter(|l| *l == "none api graphql").count(),
         1,
         "the unseen repo goes straight to the login: {t:?}"
+    );
+}
+
+impl Env {
+    /// A second scope `u` beside `t`, with the same answerer.
+    fn second_scope(&self) {
+        self.ok_in("u", &["note", "start"]);
+        self.edit_in("u", |st| {
+            st.meta.insert("answerers".into(), json!([ME]));
+        });
+    }
+
+    fn ok_in(&self, scope: &str, args: &[&str]) {
+        let o = self
+            .cmd("central")
+            .env("PODIO_SCOPE", scope)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            o.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    }
+
+    fn store_in(&self, scope: &str) -> Store {
+        Store::open(self.dir.join(format!("state/{scope}/state.db")), scope).unwrap()
+    }
+
+    fn edit_in(&self, scope: &str, f: impl FnOnce(&mut State)) {
+        self.store_in(scope)
+            .edit(&Actor::Central, |st| {
+                f(st);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    fn todo_in(&self, scope: &str, title: &str) -> i64 {
+        let mut id = 0;
+        self.edit_in(scope, |st| {
+            id = st.next_id();
+            st.list_mut(Collection::Todos)
+                .push(json!({"id": id, "title": title,
+                "since": "2026-12-10T00:00:00+00:00", "category": "rulesets"}));
+        });
+        id
+    }
+
+    fn todo_of(&self, scope: &str, id: i64) -> Value {
+        self.store_in(scope)
+            .read()
+            .unwrap()
+            .list(Collection::Todos)
+            .iter()
+            .find(|t| t["id"] == id)
+            .unwrap()
+            .clone()
+    }
+
+    /// A page serving `t` with `u` as a second tab, signed in from the `t` tab.
+    fn tabs_signed_in(&self) -> (Server, WebauthnAuthenticator<SoftPasskey>) {
+        let mut s = self.serve_args(Stdio::inherit(), &[], &["--tab", "u"]);
+        s.base = "/s/t".into();
+        let mut a = authenticator();
+        let code = self.ok("central", &["page", "passkeys", "--enroll-code"]);
+        let r = s.enroll(&mut a, code["code"].as_str());
+        assert_eq!(r.status, 200, "{}", r.text);
+        let r = s.sign_in(&mut a);
+        assert_eq!(r.status, 200, "{}", r.text);
+        (s, a)
+    }
+}
+
+fn tab_counts(s: &Server) -> Value {
+    s.get_at("/tabs.json").body
+}
+
+#[test]
+fn one_page_serves_each_scope_as_a_tab_with_a_count_badge_across_tabs() {
+    let e = Env::new();
+    e.second_scope();
+    e.todo_in("t", "Turn on branch protection in t");
+    e.todo_in("u", "Rotate the deploy key in u");
+    e.todo_in("u", "Add the publish token in u");
+    let (s, _a) = e.tabs_signed_in();
+
+    let root = s.get_at("/");
+    assert_eq!(root.status, 303, "{}", root.text);
+    assert_eq!(root.header("location"), Some("/s/t"));
+
+    let t = s.get_at("/s/t");
+    assert_eq!(t.status, 200, "{}", t.text);
+    assert!(t.text.contains("data-base=\"/s/t\""), "{}", t.text);
+    assert!(t.text.contains("<uk-tabs id=\"tabs\" class=\"uk-tabset"));
+    assert!(t.text.contains("href=\"/s/t\" aria-selected=\"true\""));
+    assert!(t.text.contains("href=\"/s/u\" aria-selected=\"false\""));
+    assert!(t
+        .text
+        .contains("data-tab-count=\"t\" aria-label=\"1 need you\">1<"));
+    assert!(t
+        .text
+        .contains("data-tab-count=\"u\" aria-label=\"2 need you\">2<"));
+    assert!(t.text.contains("Turn on branch protection in t"));
+    assert!(
+        !t.text.contains(" in u"),
+        "a tab shows its own scope's cards only"
+    );
+
+    assert_eq!(s.get_at("/s/t/").status, 404);
+    let u = s.get_at("/s/u");
+    assert!(u.text.contains("href=\"/s/u\" aria-selected=\"true\""));
+    assert!(u.text.contains("Rotate the deploy key in u"));
+    assert!(!u.text.contains(" in t"), "{}", u.text);
+    let cards = s.get_at("/s/u/cards.json").body;
+    assert_eq!(cards["page"]["cards"].as_array().unwrap().len(), 2);
+
+    let c = tab_counts(&s);
+    assert_eq!(c["count"], 3, "{c}");
+    assert_eq!(c["tabs"][0]["scope"], "t");
+    assert_eq!(c["tabs"][0]["count"], 1);
+    assert_eq!(c["tabs"][1]["href"], "/s/u");
+    assert_eq!(c["tabs"][1]["count"], 2);
+
+    e.todo_in("u", "One more in u");
+    let mut seen = Value::Null;
+    for _ in 0..50 {
+        seen = tab_counts(&s);
+        if seen["tabs"][1]["count"] == 3 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(
+        seen["tabs"][1]["count"], 3,
+        "the badge follows the store: {seen}"
+    );
+    assert_eq!(seen["count"], 4);
+
+    for path in ["/todo", "/approve", "/answer", "/auth/login/options"] {
+        let r = s.post_at(path, json!({}));
+        assert_eq!(r.status, 404, "the root acts in no scope: {path}");
+    }
+    for path in ["/s/u", "/tabs.json"] {
+        let mut forged = s.req("GET", "/");
+        forged.path = path;
+        forged.host = "evil.example";
+        assert_eq!(s.send(&forged).status, 403, "{path}");
+    }
+}
+
+#[test]
+fn one_scope_is_served_at_the_root_with_no_tabs() {
+    let e = Env::new();
+    add_todo(
+        &e,
+        "Turn on branch protection",
+        &json!({"category": "rulesets"}),
+    );
+    let s = e.serve();
+    let page = s.get("/");
+    assert_eq!(page.status, 200);
+    assert!(!page.text.contains("uk-tabs"), "{}", page.text);
+    assert!(!page.text.contains("data-base"));
+    assert_eq!(s.get("/s/t/cards.json").status, 404);
+    assert_eq!(s.get("/tabs.json").status, 404);
+}
+
+#[test]
+fn an_action_in_one_tab_is_authorised_and_recorded_only_in_that_tabs_scope() {
+    let e = Env::new();
+    e.second_scope();
+    let id = e.todo_in("t", "Turn on branch protection in t");
+    let same = e.todo_in("u", "Rotate the deploy key in u");
+    assert_eq!(id, same, "the two stores number their todos alike");
+    let only_t = e.todo_in("t", "Only in t");
+    let (mut s, mut a) = e.tabs_signed_in();
+    let card = s.card_id(&format!("todo:{id}"));
+
+    let r = s.post_at(
+        "/s/u/todo",
+        json!({"id": id, "action": "done", "card": card}),
+    );
+    assert_eq!(r.status, 409, "t's card is refused in u: {}", r.text);
+    let r = s.post_at("/s/u/todo", json!({"id": only_t, "action": "done"}));
+    assert!(
+        (400..500).contains(&r.status),
+        "a todo only t has is not u's: {}",
+        r.text
+    );
+    for (scope, n) in [("t", id), ("u", id), ("t", only_t)] {
+        assert!(
+            e.todo_of(scope, n).get("done_at").is_none(),
+            "nothing settled in {scope}"
+        );
+    }
+
+    let approve = json!({"subject": "pr:o/r#7", "head": HEAD, "card": "u~pr:o/r#7@x"});
+    let from_t = s.step_up(&mut a, "/approve", &approve);
+    let r = s.post_at("/s/u/approve", from_t);
+    step_up_refused(&r, "a step-up made in t, sent to u");
+    s.base = "/s/u".into();
+    let from_u = s.step_up(&mut a, "/approve", &approve);
+    let r = s.post_at("/s/u/approve", from_u);
+    assert_ne!(
+        r.status, 401,
+        "the same step-up made in u checks out: {}",
+        r.text
+    );
+    s.base = "/s/t".into();
+
+    let r = s.post_at(
+        "/s/t/todo",
+        json!({"id": id, "action": "done", "card": card}),
+    );
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert_eq!(e.todo_of("t", id)["done_via"], "page");
+    assert!(
+        e.todo_of("u", id).get("done_at").is_none(),
+        "the action is recorded only in its own scope"
+    );
+    let u_card = s.get_at("/s/u/cards.json").body["page"]["cards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["subject"] == format!("todo:{id}"))
+        .and_then(|c| c["id"].as_str())
+        .unwrap()
+        .to_string();
+    let r = s.post_at(
+        "/s/t/todo",
+        json!({"id": only_t, "action": "done", "card": u_card}),
+    );
+    assert_eq!(r.status, 409, "u's card is refused in t: {}", r.text);
+}
+
+#[test]
+fn a_step_up_window_opened_in_one_tab_is_not_honoured_in_another() {
+    let e = Env::new();
+    e.second_scope();
+    e.ok("central", &["config", "set", "page.stepup_ttl", "24h"]);
+    e.ok_in("u", &["config", "set", "page.stepup_ttl", "24h"]);
+    let (s, _a) = e.tabs_signed_in();
+    assert!(s.get_at("/s/t/whoami").body["stepped_up_until"].is_string());
+    let u = s.get_at("/s/u/whoami").body;
+    assert_eq!(u["session"], true, "one sign-in serves every tab");
+    assert!(
+        u["stepped_up_until"].is_null(),
+        "t's window doesn't cover u: {u}"
     );
 }
