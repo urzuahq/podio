@@ -466,6 +466,22 @@ fn repo_in(args: &[&str]) -> Option<String> {
     None
 }
 
+/// Whether a refusal is about the whole repo rather than one thing in it: GraphQL couldn't
+/// resolve the repository, or the read was of `repos/{repo}` itself. Only then is the repo
+/// remembered; a missing PR or review on a repo the token sees falls back for that call alone.
+fn repo_level(args: &[&str], repo: &str, se: &str) -> bool {
+    REPO_UNRESOLVED.is_match(se)
+        || args.iter().any(|a| {
+            a.trim_start_matches('/')
+                .split(['?', '#'])
+                .next()
+                .is_some_and(|p| p.eq_ignore_ascii_case(&format!("repos/{repo}")))
+        })
+}
+
+static REPO_UNRESOLVED: LazyLock<Regex> =
+    LazyLock::new(|| ci(r"Could not resolve to a Repository"));
+
 /// Whether gh's or GraphQL's words say the read token can't see a repo.
 pub(crate) fn token_cannot_see(text: &str) -> bool {
     READ_TOKEN_UNSEEN.is_match(text) || READ_TOKEN_FORBIDDEN.is_match(text)
@@ -570,7 +586,7 @@ fn gh_read_as(args: &[&str], fallback: Fallback) -> (bool, String, String, bool)
         && (READ_TOKEN_FORBIDDEN.is_match(&se)
             || (fallback == Fallback::Refused && READ_TOKEN_UNSEEN.is_match(&se)))
     {
-        if let Some(r) = &repo {
+        if let Some(r) = repo.as_deref().filter(|r| repo_level(args, r, &se)) {
             mark_unseen(r);
         }
     } else {
@@ -952,6 +968,30 @@ mod tests {
             assert!(!ok && so.is_empty(), "{w:?}");
             assert_eq!(se, "a write never runs on the read token");
         }
+    }
+
+    #[test]
+    fn only_a_repo_level_refusal_remembers_the_repo() {
+        assert!(repo_level(
+            &["api", "repos/o/r"],
+            "o/r",
+            "HTTP 404: Not Found"
+        ));
+        assert!(repo_level(
+            &["api", "graphql", "-f", "query=x"],
+            "o/r",
+            "Could not resolve to a Repository with the name 'o/r'."
+        ));
+        assert!(!repo_level(
+            &["api", "repos/o/r/pulls/999/reviews"],
+            "o/r",
+            "HTTP 404: Not Found"
+        ));
+        assert!(!repo_level(
+            &["pr", "view", "https://github.com/o/r/pull/9"],
+            "o/r",
+            "HTTP 403: Resource not accessible by integration"
+        ));
     }
 
     #[test]

@@ -743,7 +743,8 @@ fn approve_now(app: &App, login: &str, body: &Value, su: &StepUp) -> Outcome {
         return no(403, why);
     }
     let url = format!("https://github.com/{repo}/pull/{number}");
-    let (ok, so, se) = gh_read(&[
+    // The approval's own re-read stays on the login that writes it.
+    let (ok, so, se) = gh(&[
         "pr",
         "view",
         &url,

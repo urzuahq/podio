@@ -1289,7 +1289,7 @@ pub(super) fn approve_and_rerun(
     rerun_red_runs: bool,
     clears: &[String],
 ) -> (u16, Value) {
-    let (ok, so, se) = gh_read(&[
+    let (ok, so, se) = gh(&[
         "pr",
         "view",
         url,
