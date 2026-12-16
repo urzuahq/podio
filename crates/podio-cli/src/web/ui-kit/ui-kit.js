@@ -12,13 +12,13 @@ function nextId(prefix) {
   return `${prefix}-${uid}`;
 }
 function el(tag, attrs = {}, ...children) {
-  const node = document.createElement(tag);
+  const node2 = document.createElement(tag);
   for (const [key, value] of Object.entries(attrs)) {
-    if (key === "class") node.className = value;
-    else node.setAttribute(key, value);
+    if (key === "class") node2.className = value;
+    else node2.setAttribute(key, value);
   }
-  node.append(...children);
-  return node;
+  node2.append(...children);
+  return node2;
 }
 function isTyping(event) {
   const target = event.target;
@@ -292,7 +292,7 @@ var AmbientStrip = class extends HTMLElement {
     const sessions = [...this.sessions].sort(
       (a, b) => stateInfo(a.state).precedence - stateInfo(b.state).precedence
     );
-    const summary = ambientSummary(sessions);
+    const summary2 = ambientSummary(sessions);
     const needs = sessions.filter(
       (s) => stateInfo(s.state).section === "needs"
     ).length;
@@ -330,7 +330,7 @@ var AmbientStrip = class extends HTMLElement {
         {
           class: this.hasAttribute("compact") ? "uk-sr-only" : "uk-ambient__summary"
         },
-        summary
+        summary2
       )
     );
     this.peek.replaceChildren(
@@ -623,14 +623,24 @@ var ApprovalCard = class extends HTMLElement {
     if (!this.getAttribute("role")) this.setAttribute("role", "group");
     if (!this.contains(this.submitted)) this.append(this.submitted);
     if (!this.hasAttribute("data-decided")) {
-      this.dataset.locked = "";
-      this.lockTimer = setTimeout(() => delete this.dataset.locked, LOCK_MS);
+      this.setLocked(true);
+      this.lockTimer = setTimeout(() => this.setLocked(false), LOCK_MS);
     }
     this.preparePolicy();
     this.addEventListener("click", this.onClick);
     this.addEventListener("keydown", this.onKeyDown);
     this.addEventListener("uk-hold", this.onHold);
     this.addEventListener("input", this.onPolicyInput);
+  }
+  setLocked(on) {
+    if (on) this.dataset.locked = "";
+    else delete this.dataset.locked;
+    for (const button of this.querySelectorAll(
+      ".uk-approval__actions button"
+    )) {
+      if (on) button.setAttribute("aria-disabled", "true");
+      else button.removeAttribute("aria-disabled");
+    }
   }
   disconnectedCallback() {
     if (this.lockTimer) clearTimeout(this.lockTimer);
@@ -815,18 +825,16 @@ var AttentionBadge = class extends HTMLElement {
     this.button.dataset.count = String(n);
     if (n === 0) {
       this.button.replaceChildren("All clear");
-      this.button.setAttribute("aria-label", "Nothing needs you");
+      this.button.setAttribute("aria-label", "All clear. Nothing needs you");
     } else {
       this.button.replaceChildren(
         el("span", { "aria-hidden": "true" }, "\u2190"),
         el("span", { class: "uk-attn__count" }, String(n)),
         ` ${label}`,
-        el("kbd", { class: "uk-kbd" }, comboLabel(combo))
+        el("span", { class: "uk-sr-only" }, ". Jump to the latest"),
+        el("kbd", { class: "uk-kbd", "aria-hidden": "true" }, comboLabel(combo))
       );
-      this.button.setAttribute(
-        "aria-label",
-        `${n} ${label}. Jump to the latest`
-      );
+      this.button.removeAttribute("aria-label");
     }
     if (this.hasAttribute("tab-title"))
       document.title = titleWithCount(document.title, n);
@@ -944,8 +952,8 @@ var BatchApproval = class extends HTMLElement {
   }
   sync = () => {
     const n = this.checked.length;
-    for (const node of this.querySelectorAll("[data-count]"))
-      node.textContent = String(n);
+    for (const node2 of this.querySelectorAll("[data-count]"))
+      node2.textContent = String(n);
     const hold = this.querySelector("uk-hold-button");
     const button = hold?.querySelector("button");
     if (button) button.disabled = n === 0;
@@ -998,6 +1006,369 @@ var BatchApproval = class extends HTMLElement {
   };
 };
 define("uk-batch-approval", BatchApproval);
+
+// src/components/choice/choice.ts
+function syncIndeterminate(root = document) {
+  for (const input of root.querySelectorAll(
+    ".uk-checkbox__input[data-indeterminate]"
+  )) {
+    input.indeterminate = true;
+  }
+}
+function setIndeterminate(input, mixed) {
+  input.indeterminate = mixed;
+  input.toggleAttribute("data-indeterminate", mixed);
+}
+
+// src/components/combobox/combobox.ts
+var UkCombobox = class extends HTMLElement {
+  chosen = [];
+  active = null;
+  typed = false;
+  popEscape = null;
+  chips = el("span", { class: "uk-combobox__chips" });
+  status = el("span", {
+    class: "uk-sr-only",
+    role: "status",
+    "aria-live": "polite"
+  });
+  connectedCallback() {
+    const { input, list } = this;
+    if (!input || !list) return;
+    if (!list.id) list.id = nextId("uk-combobox-list");
+    list.setAttribute("role", "listbox");
+    if (this.multiple) list.setAttribute("aria-multiselectable", "true");
+    input.setAttribute("role", "combobox");
+    input.setAttribute("aria-autocomplete", "list");
+    input.setAttribute("aria-haspopup", "listbox");
+    input.setAttribute("aria-controls", list.id);
+    input.setAttribute("aria-expanded", "false");
+    input.setAttribute("autocomplete", "off");
+    input.disabled = this.hasAttribute("disabled") || input.disabled;
+    for (const option of this.options) {
+      option.setAttribute("role", "option");
+      if (!option.id) option.id = nextId("uk-option");
+    }
+    if (!this.empty) {
+      list.append(
+        el(
+          "li",
+          { class: "uk-combobox__empty", role: "presentation", hidden: "" },
+          "No matches"
+        )
+      );
+    }
+    (this.control ?? this).prepend(this.chips);
+    this.append(this.status);
+    const initial = this.options.filter((o) => o.getAttribute("aria-selected") === "true").map((o) => o.dataset.value ?? "");
+    this.chosen = this.multiple ? initial : initial.slice(0, 1);
+    this.paint();
+    input.addEventListener("input", this.onInput);
+    input.addEventListener("keydown", this.onKeyDown);
+    this.addEventListener("focusout", this.onFocusOut);
+    this.control?.addEventListener("click", this.onControlClick);
+    this.chips.addEventListener("click", this.onChipClick);
+    list.addEventListener("mousedown", this.onListMouseDown);
+    list.addEventListener("click", this.onListClick);
+    list.addEventListener("pointermove", this.onPointerMove);
+    document.addEventListener("pointerdown", this.onOutside);
+    if (this.hasAttribute("data-open")) this.open();
+  }
+  disconnectedCallback() {
+    this.input?.removeEventListener("input", this.onInput);
+    this.input?.removeEventListener("keydown", this.onKeyDown);
+    this.removeEventListener("focusout", this.onFocusOut);
+    this.control?.removeEventListener("click", this.onControlClick);
+    this.chips.removeEventListener("click", this.onChipClick);
+    this.list?.removeEventListener("mousedown", this.onListMouseDown);
+    this.list?.removeEventListener("click", this.onListClick);
+    this.list?.removeEventListener("pointermove", this.onPointerMove);
+    document.removeEventListener("pointerdown", this.onOutside);
+    this.popEscape?.();
+    this.popEscape = null;
+  }
+  get input() {
+    return this.querySelector(".uk-combobox__input");
+  }
+  get list() {
+    return this.querySelector(".uk-combobox__list");
+  }
+  get control() {
+    return this.querySelector(".uk-combobox__control");
+  }
+  get empty() {
+    return this.querySelector(".uk-combobox__empty");
+  }
+  get options() {
+    return [
+      ...this.querySelectorAll('[role="option"], li[data-value]')
+    ];
+  }
+  get multiple() {
+    return this.hasAttribute("multiple");
+  }
+  get isOpen() {
+    return this.hasAttribute("data-open");
+  }
+  get values() {
+    return [...this.chosen];
+  }
+  set values(values) {
+    this.chosen = this.multiple ? [...values] : values.slice(0, 1);
+    this.paint();
+  }
+  open() {
+    const input = this.input;
+    if (this.isOpen && this.popEscape) return;
+    if (!input || input.disabled) return;
+    this.setAttribute("data-open", "");
+    input.setAttribute("aria-expanded", "true");
+    this.popEscape ??= pushEscape(() => {
+      if (!this.isOpen) return false;
+      this.close();
+    });
+    this.filter();
+    this.setActive(
+      this.visible.find((o) => this.chosen.includes(o.dataset.value ?? "")) ?? this.visible[0] ?? null
+    );
+  }
+  close() {
+    this.removeAttribute("data-open");
+    this.input?.setAttribute("aria-expanded", "false");
+    this.input?.removeAttribute("aria-activedescendant");
+    this.popEscape?.();
+    this.popEscape = null;
+    this.setActive(null);
+    this.typed = false;
+    this.paintInput();
+    this.filter();
+  }
+  get visible() {
+    return this.options.filter((o) => !o.hidden && !this.isDisabled(o));
+  }
+  isDisabled(option) {
+    return option.getAttribute("aria-disabled") === "true";
+  }
+  labelOf(option) {
+    return option.dataset.label ?? option.textContent?.trim() ?? "";
+  }
+  optionFor(value) {
+    return this.options.find((o) => o.dataset.value === value);
+  }
+  filter() {
+    const query = this.typed ? this.input?.value.trim().toLowerCase() ?? "" : "";
+    for (const option of this.options) {
+      const text = `${this.labelOf(option)} ${option.dataset.keywords ?? ""}`;
+      option.hidden = query !== "" && !text.toLowerCase().includes(query);
+    }
+    const shown = this.options.filter((o) => !o.hidden).length;
+    const empty = this.empty;
+    if (empty) empty.hidden = shown > 0 || !this.isOpen;
+    this.status.textContent = !this.isOpen ? "" : shown === 0 ? empty?.textContent ?? "No matches" : `${shown} ${shown === 1 ? "option" : "options"}`;
+    if (this.active && (this.active.hidden || !this.isOpen)) {
+      this.setActive(this.isOpen ? this.visible[0] ?? null : null);
+    } else if (!this.active && this.isOpen) {
+      this.setActive(this.visible[0] ?? null);
+    }
+  }
+  setActive(option) {
+    for (const o of this.options)
+      o.toggleAttribute("data-active", o === option);
+    this.active = option;
+    const input = this.input;
+    if (option) {
+      input?.setAttribute("aria-activedescendant", option.id);
+      this.reveal(option);
+    } else {
+      input?.removeAttribute("aria-activedescendant");
+    }
+  }
+  reveal(option) {
+    const list = this.list;
+    if (!list) return;
+    const top = option.offsetTop;
+    const bottom = top + option.offsetHeight;
+    if (top < list.scrollTop) list.scrollTop = top;
+    else if (bottom > list.scrollTop + list.clientHeight)
+      list.scrollTop = bottom - list.clientHeight;
+  }
+  move(delta) {
+    const visible = this.visible;
+    if (!visible.length) return;
+    const at = this.active ? visible.indexOf(this.active) : -1;
+    const next = at < 0 ? delta > 0 ? 0 : visible.length - 1 : at + delta;
+    this.setActive(visible[(next + visible.length) % visible.length] ?? null);
+  }
+  pick(option) {
+    const value = option?.dataset.value;
+    if (!option || value === void 0 || this.isDisabled(option)) return;
+    const before = this.chosen.join("\n");
+    if (this.multiple) {
+      this.chosen = this.chosen.includes(value) ? this.chosen.filter((v) => v !== value) : [...this.chosen, value];
+      this.typed = false;
+      if (this.input) this.input.value = "";
+      this.paint();
+      this.filter();
+      this.setActive(option.hidden ? null : option);
+    } else {
+      this.chosen = [value];
+      this.close();
+      this.paint();
+    }
+    if (before !== this.chosen.join("\n")) this.emit();
+  }
+  removeValue(value) {
+    this.chosen = this.chosen.filter((v) => v !== value);
+    this.paint();
+    this.emit();
+    this.input?.focus();
+  }
+  emit() {
+    this.dispatchEvent(
+      new CustomEvent("uk-change", {
+        bubbles: true,
+        detail: { values: this.values }
+      })
+    );
+  }
+  paintInput() {
+    const input = this.input;
+    if (!input) return;
+    const first = this.chosen[0];
+    const option = first === void 0 ? void 0 : this.optionFor(first);
+    input.value = this.multiple || !option ? "" : this.labelOf(option);
+  }
+  paint() {
+    for (const option of this.options) {
+      option.setAttribute(
+        "aria-selected",
+        String(this.chosen.includes(option.dataset.value ?? ""))
+      );
+    }
+    this.paintInput();
+    this.chips.replaceChildren(
+      ...(this.multiple ? this.chosen : []).map((value) => {
+        const option = this.optionFor(value);
+        const label = option ? this.labelOf(option) : value;
+        return el(
+          "span",
+          { class: "uk-chip uk-combobox__chip", "data-value": value },
+          label,
+          el(
+            "button",
+            {
+              type: "button",
+              class: "uk-combobox__chip-remove",
+              "aria-label": `Remove ${label}`,
+              "data-value": value,
+              ...this.input?.disabled ? { disabled: "" } : {}
+            },
+            el("span", {
+              class: "uk-icon uk-icon--sm",
+              "data-icon": "x",
+              "aria-hidden": "true"
+            })
+          )
+        );
+      })
+    );
+    for (const stale of this.querySelectorAll(".uk-combobox__value")) {
+      stale.remove();
+    }
+    const name = this.getAttribute("name");
+    if (!name) return;
+    const disabled = this.input?.disabled ?? false;
+    for (const value of this.chosen.length ? this.chosen : this.multiple ? [] : [""]) {
+      const hidden = el("input", {
+        type: "hidden",
+        class: "uk-combobox__value",
+        name,
+        value
+      });
+      hidden.disabled = disabled;
+      this.append(hidden);
+    }
+  }
+  onInput = () => {
+    this.typed = true;
+    if (!this.isOpen) this.open();
+    this.filter();
+    this.setActive(this.visible[0] ?? null);
+  };
+  onKeyDown = (event) => {
+    if (event.isComposing) return;
+    if (matches(event, "arrowdown") || matches(event, "alt+arrowdown")) {
+      event.preventDefault();
+      if (this.isOpen) this.move(1);
+      else this.open();
+    } else if (matches(event, "arrowup") || matches(event, "alt+arrowup")) {
+      event.preventDefault();
+      if (this.isOpen) this.move(-1);
+      else {
+        this.open();
+        this.setActive(this.visible[this.visible.length - 1] ?? null);
+      }
+    } else if (this.isOpen && matches(event, "home")) {
+      event.preventDefault();
+      this.setActive(this.visible[0] ?? null);
+    } else if (this.isOpen && matches(event, "end")) {
+      event.preventDefault();
+      this.setActive(this.visible[this.visible.length - 1] ?? null);
+    } else if (this.isOpen && matches(event, "enter")) {
+      event.preventDefault();
+      this.pick(this.active);
+    } else if (this.isOpen && matches(event, "escape")) {
+      event.preventDefault();
+      event.stopPropagation();
+      this.close();
+    } else if (matches(event, "backspace") && this.multiple && this.input?.value === "") {
+      const last = this.chosen[this.chosen.length - 1];
+      if (last !== void 0) this.removeValue(last);
+    }
+  };
+  onFocusOut = (event) => {
+    if (!this.contains(event.relatedTarget)) this.close();
+  };
+  onOutside = (event) => {
+    if (this.isOpen && !this.contains(event.target)) this.close();
+  };
+  onControlClick = (event) => {
+    const target = event.target;
+    if (target.closest(".uk-combobox__chip-remove")) return;
+    if (this.isOpen && target.closest(".uk-icon")) {
+      this.close();
+      this.input?.focus();
+      return;
+    }
+    this.input?.focus();
+    this.open();
+  };
+  onChipClick = (event) => {
+    const button = event.target.closest(
+      ".uk-combobox__chip-remove"
+    );
+    if (button?.dataset.value !== void 0)
+      this.removeValue(button.dataset.value);
+  };
+  onListMouseDown = (event) => {
+    event.preventDefault();
+  };
+  onListClick = (event) => {
+    const option = event.target.closest(
+      '[role="option"]'
+    );
+    this.pick(option);
+  };
+  onPointerMove = (event) => {
+    const option = event.target.closest(
+      '[role="option"]'
+    );
+    if (option && option !== this.active && !this.isDisabled(option)) {
+      this.setActive(option);
+    }
+  };
+};
+define("uk-combobox", UkCombobox);
 
 // src/components/command-palette/query.ts
 var FILTER_LABEL = {
@@ -1133,6 +1504,7 @@ var CommandPalette = class extends HTMLElement {
     for (const heading of this.querySelectorAll(
       ".uk-palette__heading[data-group]"
     )) {
+      heading.setAttribute("role", "presentation");
       heading.hidden = !this.items.some(
         (i) => !i.hidden && i.dataset.group === heading.dataset.group
       );
@@ -1241,6 +1613,521 @@ var CommandPalette = class extends HTMLElement {
 };
 define("uk-command-palette", CommandPalette);
 
+// src/components/hold-button/hold-button.ts
+var DEFAULT_MS = 600;
+var HoldButton = class extends HTMLElement {
+  ring = el("span", { class: "uk-hold__ring", "aria-hidden": "true" });
+  timer = null;
+  frame = 0;
+  startedAt = 0;
+  connectedCallback() {
+    const button = this.button;
+    if (!button) return;
+    button.classList.add("uk-hold");
+    if (!button.contains(this.ring)) button.prepend(this.ring);
+    if (!button.hasAttribute("aria-describedby")) {
+      const hint = el(
+        "span",
+        { class: "uk-sr-only", id: nextId("uk-hold") },
+        `Press and hold for ${(this.duration / 1e3).toFixed(1)} seconds`
+      );
+      this.append(hint);
+      button.setAttribute("aria-describedby", hint.id);
+    }
+    button.addEventListener("pointerdown", this.onPointerDown);
+    button.addEventListener("keydown", this.onKeyDown);
+    button.addEventListener("keyup", this.cancel);
+    button.addEventListener("pointerup", this.cancel);
+    button.addEventListener("pointerleave", this.cancel);
+    button.addEventListener("pointercancel", this.cancel);
+    button.addEventListener("blur", this.cancel);
+    button.addEventListener("click", this.swallowClick);
+  }
+  disconnectedCallback() {
+    this.cancel();
+    const button = this.button;
+    if (!button) return;
+    button.removeEventListener("pointerdown", this.onPointerDown);
+    button.removeEventListener("keydown", this.onKeyDown);
+    button.removeEventListener("keyup", this.cancel);
+    button.removeEventListener("pointerup", this.cancel);
+    button.removeEventListener("pointerleave", this.cancel);
+    button.removeEventListener("pointercancel", this.cancel);
+    button.removeEventListener("blur", this.cancel);
+    button.removeEventListener("click", this.swallowClick);
+  }
+  get button() {
+    return this.querySelector("button");
+  }
+  get duration() {
+    const v = Number(this.getAttribute("duration"));
+    return v > 0 ? v : DEFAULT_MS;
+  }
+  get holding() {
+    return this.timer !== null;
+  }
+  /** Resets so the button can be held again. */
+  reset() {
+    this.cancel();
+    delete this.button?.dataset.done;
+    this.setProgress(0);
+  }
+  setProgress(p) {
+    this.button?.style.setProperty(
+      "--uk-hold-progress",
+      String(Math.max(0, Math.min(1, p)))
+    );
+  }
+  start() {
+    const button = this.button;
+    if (!button || button.disabled || this.timer || button.hasAttribute("data-done"))
+      return;
+    this.startedAt = performance.now();
+    button.dataset.holding = "";
+    const tick = () => {
+      this.setProgress((performance.now() - this.startedAt) / this.duration);
+      this.frame = requestAnimationFrame(tick);
+    };
+    this.frame = requestAnimationFrame(tick);
+    this.timer = setTimeout(this.complete, this.duration);
+  }
+  complete = () => {
+    this.stopTimers();
+    const button = this.button;
+    if (!button) return;
+    delete button.dataset.holding;
+    button.dataset.done = "";
+    this.setProgress(1);
+    this.dispatchEvent(new CustomEvent("uk-hold", { bubbles: true }));
+  };
+  stopTimers() {
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = null;
+    cancelAnimationFrame(this.frame);
+  }
+  cancel = () => {
+    if (!this.timer) return;
+    this.stopTimers();
+    delete this.button?.dataset.holding;
+    this.setProgress(0);
+  };
+  onPointerDown = (event) => {
+    if (event.button !== 0) return;
+    this.start();
+  };
+  onKeyDown = (event) => {
+    if (event.key !== " " && event.key !== "Enter") return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (!event.repeat) this.start();
+  };
+  /** A plain click is not a hold. */
+  swallowClick = (event) => {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  };
+};
+define("uk-hold-button", HoldButton);
+
+// src/components/composer/composer.ts
+function formatSize(bytes) {
+  if (bytes < 1024) return `${Math.max(0, Math.round(bytes))} B`;
+  const kb = bytes / 1024;
+  if (kb < 1024) return `${kb < 10 ? kb.toFixed(1) : Math.round(kb)} KB`;
+  const mb = kb / 1024;
+  return `${mb < 10 ? mb.toFixed(1) : Math.round(mb)} MB`;
+}
+function parseCommands(raw) {
+  return (raw ?? "").split(",").map((part) => part.trim()).filter(Boolean).map((part) => {
+    const [name = "", ...rest] = part.split("=");
+    return {
+      name: name.trim().startsWith("/") ? name.trim() : `/${name.trim()}`,
+      hint: rest.join("=").trim()
+    };
+  });
+}
+var Composer = class extends HTMLElement {
+  static observedAttributes = ["hold", "sending", "maxlength"];
+  files = [];
+  input;
+  list;
+  sendBtn;
+  label;
+  hint;
+  count;
+  menu = el("ul", {
+    class: "uk-composer__commands",
+    role: "listbox",
+    "aria-label": "Commands",
+    hidden: "",
+    id: nextId("uk-composer-cmds")
+  });
+  live = el("div", {
+    class: "uk-sr-only",
+    role: "status",
+    "aria-live": "polite"
+  });
+  matchesNow = [];
+  active = 0;
+  popEscape = null;
+  ready = false;
+  connectedCallback() {
+    this.classList.add("uk-composer");
+    this.build();
+    this.input.addEventListener("input", this.onInput);
+    this.input.addEventListener("keydown", this.onKeyDown);
+    this.input.addEventListener("blur", this.closeMenu);
+    this.list.addEventListener("click", this.onListClick);
+    this.menu.addEventListener("mousedown", this.onMenuDown);
+    this.addEventListener("uk-hold", this.onHold);
+    this.sendBtn.addEventListener("click", this.onSendClick);
+    this.ready = true;
+    this.sync();
+    if (this.input.value.startsWith("/")) this.updateMenu();
+  }
+  disconnectedCallback() {
+    this.input.removeEventListener("input", this.onInput);
+    this.input.removeEventListener("keydown", this.onKeyDown);
+    this.input.removeEventListener("blur", this.closeMenu);
+    this.list.removeEventListener("click", this.onListClick);
+    this.menu.removeEventListener("mousedown", this.onMenuDown);
+    this.removeEventListener("uk-hold", this.onHold);
+    this.sendBtn.removeEventListener("click", this.onSendClick);
+    this.closeMenu();
+    this.ready = false;
+  }
+  attributeChangedCallback() {
+    if (this.ready) this.sync();
+  }
+  get value() {
+    return this.input.value;
+  }
+  set value(text) {
+    this.input.value = text;
+    this.sync();
+  }
+  get attachments() {
+    return [...this.files];
+  }
+  get sending() {
+    return this.hasAttribute("sending");
+  }
+  set sending(on) {
+    this.toggleAttribute("sending", on);
+  }
+  focus(options) {
+    this.input.focus(options);
+  }
+  addAttachment(file) {
+    this.files.push({ name: file.name, size: file.size });
+    this.renderAttachments();
+    this.say(`Attached ${file.name}`);
+    this.sync();
+  }
+  send() {
+    if (!this.canSend) return;
+    const detail = {
+      text: this.input.value.trim(),
+      attachments: this.attachments
+    };
+    const sent = this.dispatchEvent(
+      new CustomEvent("uk-send", {
+        bubbles: true,
+        cancelable: true,
+        detail
+      })
+    );
+    this.holdButton?.reset();
+    if (!sent) return;
+    this.input.value = "";
+    this.files = [];
+    this.renderAttachments();
+    this.closeMenu();
+    this.sync();
+  }
+  get hold() {
+    return this.hasAttribute("hold");
+  }
+  get holdButton() {
+    return this.sendBtn.closest("uk-hold-button");
+  }
+  get canSend() {
+    return !this.sending && (this.input.value.trim() !== "" || this.files.length > 0);
+  }
+  build() {
+    let input = this.querySelector(".uk-composer__input");
+    if (!input) {
+      input = el("textarea", {
+        class: "uk-composer__input",
+        rows: "1",
+        placeholder: "Reply to the agent",
+        "aria-label": "Reply"
+      });
+      this.append(input);
+    }
+    this.input = input;
+    if (!input.hasAttribute("aria-label") && !input.id) {
+      input.setAttribute("aria-label", "Reply");
+    }
+    input.setAttribute("aria-controls", this.menu.id);
+    input.setAttribute("aria-autocomplete", "list");
+    let list = this.querySelector(".uk-composer__attachments");
+    if (!list) {
+      list = el("ul", {
+        class: "uk-composer__attachments",
+        "aria-label": "Attachments"
+      });
+      this.insertBefore(list, input);
+    }
+    this.list = list;
+    for (const chip of this.files.length === 0 ? list.querySelectorAll(".uk-composer__file") : []) {
+      this.files.push({
+        name: chip.querySelector(".uk-composer__name")?.textContent ?? "",
+        size: Number(chip.dataset.size) || 0
+      });
+    }
+    let bar = this.querySelector(".uk-composer__bar");
+    if (!bar) {
+      bar = el(
+        "div",
+        { class: "uk-composer__bar" },
+        el("span", { class: "uk-composer__hint" }),
+        el("span", { class: "uk-composer__count" }),
+        el(
+          "button",
+          { class: "uk-btn uk-btn--primary uk-composer__send", type: "button" },
+          el("span", { class: "uk-composer__send-label" })
+        )
+      );
+      this.append(bar);
+    }
+    this.hint = bar.querySelector(".uk-composer__hint") ?? bar.appendChild(el("span", { class: "uk-composer__hint" }));
+    this.count = bar.querySelector(".uk-composer__count") ?? bar.appendChild(el("span", { class: "uk-composer__count" }));
+    this.sendBtn = bar.querySelector(
+      ".uk-composer__send"
+    );
+    let label = this.sendBtn.querySelector(
+      ".uk-composer__send-label"
+    );
+    if (!label) {
+      for (const node2 of [...this.sendBtn.childNodes]) {
+        if (node2.nodeType === Node.TEXT_NODE) node2.remove();
+      }
+      label = this.sendBtn.appendChild(
+        el("span", { class: "uk-composer__send-label" })
+      );
+    }
+    this.label = label;
+    this.append(this.menu, this.live);
+    this.renderAttachments();
+  }
+  sync() {
+    const hold = this.hold;
+    const wrapper = this.holdButton;
+    if (hold && !wrapper) {
+      const holder = document.createElement("uk-hold-button");
+      const parent = this.sendBtn.parentNode;
+      const next = this.sendBtn.nextSibling;
+      holder.append(this.sendBtn);
+      parent.insertBefore(holder, next);
+    } else if (!hold && wrapper) {
+      const btn = this.sendBtn;
+      wrapper.replaceWith(btn);
+      btn.classList.remove("uk-hold");
+      btn.removeAttribute("aria-describedby");
+      btn.removeAttribute("data-done");
+      btn.querySelector(".uk-hold__ring")?.remove();
+    }
+    const sending = this.sending;
+    this.label.textContent = sending ? "Sending\u2026" : hold ? "Hold to send" : "Send";
+    this.sendBtn.disabled = !this.canSend;
+    this.dataset.sending = String(sending);
+    this.input.readOnly = sending;
+    this.input.toggleAttribute("aria-busy", sending);
+    this.hint.textContent = hold ? "Hold the button to send" : `${comboLabel("mod+enter")} to send \xB7 Enter for a new line`;
+    const max = Number(this.getAttribute("maxlength"));
+    if (max > 0) {
+      this.input.maxLength = max;
+      const used = this.input.value.length;
+      const near = used >= max * 0.9;
+      this.count.hidden = false;
+      this.count.dataset.level = near ? "high" : "ok";
+      this.count.textContent = `${used} / ${max}${near ? " \xB7 near limit" : ""}`;
+    } else {
+      this.input.removeAttribute("maxlength");
+      this.count.hidden = true;
+      this.count.textContent = "";
+    }
+    this.autosize();
+  }
+  autosize() {
+    const input = this.input;
+    input.style.height = "auto";
+    if (input.scrollHeight > 0) input.style.height = `${input.scrollHeight}px`;
+  }
+  say(text) {
+    this.live.textContent = text;
+  }
+  renderAttachments() {
+    this.list.hidden = this.files.length === 0;
+    this.list.replaceChildren(
+      ...this.files.map(
+        (file, i) => el(
+          "li",
+          { class: "uk-composer__file", "data-index": String(i) },
+          el("span", {
+            class: "uk-icon uk-icon--sm",
+            "data-icon": "attach",
+            "aria-hidden": "true"
+          }),
+          el("span", { class: "uk-composer__name" }, file.name),
+          el("span", { class: "uk-composer__size" }, formatSize(file.size)),
+          el(
+            "button",
+            {
+              class: "uk-composer__remove",
+              type: "button",
+              "aria-label": `Remove ${file.name}`
+            },
+            el("span", {
+              class: "uk-icon uk-icon--sm",
+              "data-icon": "x",
+              "aria-hidden": "true"
+            })
+          )
+        )
+      )
+    );
+  }
+  onListClick = (event) => {
+    const button = event.target.closest(
+      ".uk-composer__remove"
+    );
+    const item = button?.closest(".uk-composer__file");
+    if (!item) return;
+    const [removed] = this.files.splice(Number(item.dataset.index), 1);
+    this.renderAttachments();
+    if (removed) this.say(`Removed ${removed.name}`);
+    this.sync();
+    this.input.focus();
+  };
+  onSendClick = () => {
+    if (!this.hold) this.send();
+  };
+  onHold = () => {
+    this.send();
+  };
+  onInput = () => {
+    this.sync();
+    this.updateMenu();
+  };
+  onKeyDown = (event) => {
+    if (event.isComposing) return;
+    if (!this.menu.hidden) {
+      const n = this.matchesNow.length;
+      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        event.preventDefault();
+        const step = event.key === "ArrowDown" ? 1 : -1;
+        this.setActive((this.active + step + n) % n);
+        return;
+      }
+      if ((event.key === "Enter" || event.key === "Tab") && !event.metaKey && !event.ctrlKey && !event.shiftKey) {
+        event.preventDefault();
+        this.choose(this.active);
+        return;
+      }
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        this.closeMenu();
+        return;
+      }
+    }
+    if (matches(event, "mod+enter")) {
+      event.preventDefault();
+      if (!this.hold) this.send();
+    }
+  };
+  updateMenu() {
+    const value = this.input.value;
+    const commands = parseCommands(this.getAttribute("data-commands"));
+    if (!value.startsWith("/") || /\s/.test(value) || commands.length === 0) {
+      this.closeMenu();
+      return;
+    }
+    const typed = value.toLowerCase();
+    this.matchesNow = commands.filter(
+      (c) => c.name.toLowerCase().startsWith(typed)
+    );
+    if (this.matchesNow.length === 0) {
+      this.closeMenu();
+      return;
+    }
+    const wasOpen = !this.menu.hidden;
+    this.menu.replaceChildren(
+      ...this.matchesNow.map(
+        (c, i) => el(
+          "li",
+          {
+            class: "uk-composer__command",
+            role: "option",
+            id: `${this.menu.id}-${i}`,
+            "data-index": String(i)
+          },
+          el("span", { class: "uk-composer__cmd-name" }, c.name),
+          el("span", { class: "uk-composer__cmd-hint" }, c.hint)
+        )
+      )
+    );
+    this.menu.hidden = false;
+    this.setActive(0);
+    if (!wasOpen) {
+      this.popEscape = pushEscape(() => {
+        if (this.menu.hidden) return false;
+        this.closeMenu();
+        return true;
+      });
+      this.say(
+        `${this.matchesNow.length} commands. Up and down to choose, Enter to insert.`
+      );
+    }
+  }
+  setActive(index) {
+    this.active = index;
+    this.menu.querySelectorAll('[role="option"]').forEach((node2, i) => {
+      node2.setAttribute("aria-selected", String(i === index));
+    });
+    this.input.setAttribute(
+      "aria-activedescendant",
+      `${this.menu.id}-${index}`
+    );
+  }
+  choose(index) {
+    const command = this.matchesNow[index];
+    if (!command) return;
+    this.input.value = `${command.name} `;
+    this.closeMenu();
+    this.sync();
+    this.input.focus();
+  }
+  onMenuDown = (event) => {
+    event.preventDefault();
+    const item = event.target.closest(
+      "[data-index]"
+    );
+    if (item) this.choose(Number(item.dataset.index));
+  };
+  closeMenu = () => {
+    this.menu.hidden = true;
+    this.menu.replaceChildren();
+    this.matchesNow = [];
+    this.input?.removeAttribute("aria-activedescendant");
+    this.popEscape?.();
+    this.popEscape = null;
+  };
+};
+define("uk-composer", Composer);
+
 // src/components/count-header/count-header.ts
 var LABELS = [
   {
@@ -1292,7 +2179,7 @@ var CountHeader = class extends HTMLElement {
   };
   render() {
     if (!this.counts) return;
-    const active = this.list()?.getAttribute("filter");
+    const active2 = this.list()?.getAttribute("filter");
     const parts = [];
     for (const { key, text, tone } of LABELS) {
       const n = this.counts[key];
@@ -1303,7 +2190,7 @@ var CountHeader = class extends HTMLElement {
           class: "uk-count",
           type: "button",
           "data-filter": key,
-          "aria-pressed": String(active === key)
+          "aria-pressed": String(active2 === key)
         },
         el("b", {}, String(n)),
         text(n)
@@ -1320,8 +2207,135 @@ var CountHeader = class extends HTMLElement {
 };
 define("uk-count-header", CountHeader);
 
+// src/components/dialog/dialog.ts
+var SIZES = ["sm", "md", "lg"];
+var UkDialog = class extends HTMLElement {
+  opener = null;
+  input = null;
+  confirmButton = null;
+  get dialog() {
+    return this.querySelector("dialog");
+  }
+  connectedCallback() {
+    whenParsed(() => {
+      const { dialog } = this;
+      if (!dialog) return;
+      const size = this.getAttribute("size");
+      if (size && SIZES.includes(size))
+        dialog.classList.add(`uk-dialog--${size}`);
+      dialog.addEventListener("close", this.onClose);
+      dialog.addEventListener("click", this.onClick);
+      this.setupConfirm();
+    });
+  }
+  disconnectedCallback() {
+    this.dialog?.removeEventListener("close", this.onClose);
+    this.dialog?.removeEventListener("click", this.onClick);
+    this.input?.removeEventListener("input", this.syncConfirm);
+  }
+  get isOpen() {
+    return !!this.dialog?.hasAttribute("open");
+  }
+  open(opener = null) {
+    const { dialog } = this;
+    if (!dialog || this.isOpen) return;
+    this.opener = opener ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+    dialog.returnValue = "";
+    if (this.input) this.input.value = "";
+    this.syncConfirm();
+    if (typeof dialog.showModal === "function") dialog.showModal();
+    else dialog.setAttribute("open", "");
+    (this.input ?? dialog.querySelector("[autofocus]"))?.focus();
+  }
+  close(returnValue = "") {
+    const { dialog } = this;
+    if (!dialog || !this.isOpen) return;
+    if (typeof dialog.close === "function") {
+      dialog.close(returnValue);
+    } else {
+      dialog.returnValue = returnValue;
+      dialog.removeAttribute("open");
+      dialog.dispatchEvent(new Event("close"));
+    }
+  }
+  setupConfirm() {
+    const text = this.getAttribute("confirm-text");
+    const { dialog } = this;
+    if (!text || !dialog) return;
+    this.confirmButton = dialog.querySelector("[data-dialog-confirm]");
+    this.input = dialog.querySelector("[data-confirm-input]");
+    if (!this.input) {
+      const id = nextId("uk-confirm");
+      this.input = el("input", {
+        class: "uk-dialog__confirm-input",
+        id,
+        type: "text",
+        autocomplete: "off",
+        spellcheck: "false",
+        "data-confirm-input": ""
+      });
+      const label = el(
+        "label",
+        { class: "uk-dialog__confirm-label", for: id },
+        "Type ",
+        el("code", {}, text),
+        " to confirm"
+      );
+      (dialog.querySelector(".uk-dialog__body") ?? dialog).append(
+        label,
+        this.input
+      );
+    }
+    this.input.addEventListener("input", this.syncConfirm);
+    this.syncConfirm();
+  }
+  syncConfirm = () => {
+    const text = this.getAttribute("confirm-text");
+    if (!text || !this.confirmButton || !this.input) return;
+    const ok = this.input.value === text;
+    this.confirmButton.disabled = !ok;
+  };
+  onClick = (event) => {
+    const target = event.target;
+    if (target === this.dialog) return this.close("dismiss");
+    const button = target.closest("[data-dialog-close]");
+    if (button && !button.disabled) this.close(button.value);
+  };
+  onClose = () => {
+    const opener = this.opener;
+    this.opener = null;
+    if (opener?.isConnected) opener.focus();
+    this.dispatchEvent(
+      new CustomEvent("uk-close", {
+        detail: { returnValue: this.dialog?.returnValue ?? "" },
+        bubbles: true
+      })
+    );
+  };
+};
+function onTriggerClick(event) {
+  const trigger = event.target.closest(
+    "[data-dialog-open]"
+  );
+  if (!trigger) return;
+  const host = document.getElementById(trigger.dataset.dialogOpen ?? "");
+  if (host?.localName === "uk-dialog") {
+    event.preventDefault();
+    host.open(trigger);
+  }
+}
+if (typeof document !== "undefined") {
+  const root = document.documentElement;
+  if (!root.hasAttribute("data-uk-dialogs")) {
+    root.setAttribute("data-uk-dialogs", "");
+    document.addEventListener("click", onTriggerClick);
+  }
+}
+define("uk-dialog", UkDialog);
+
 // src/components/segmented-control/segmented-control.ts
 var SegmentedControl = class extends HTMLElement {
+  static observedAttributes = ["value"];
   thumb = el("span", {
     class: "uk-segmented__thumb",
     "aria-hidden": "true"
@@ -1337,7 +2351,13 @@ var SegmentedControl = class extends HTMLElement {
       this.resize = new ResizeObserver(this.place);
       this.resize.observe(this);
     }
+    const initial = this.getAttribute("value");
+    if (initial !== null) this.value = initial;
     this.place();
+  }
+  attributeChangedCallback() {
+    const next = this.getAttribute("value");
+    if (next !== null && this.isConnected) this.value = next;
   }
   disconnectedCallback() {
     this.removeEventListener("change", this.place);
@@ -1921,121 +2941,368 @@ var DiffView = class extends HTMLElement {
 };
 define("uk-diff-view", DiffView);
 
-// src/components/hold-button/hold-button.ts
-var DEFAULT_MS = 600;
-var HoldButton = class extends HTMLElement {
-  ring = el("span", { class: "uk-hold__ring", "aria-hidden": "true" });
-  timer = null;
-  frame = 0;
-  startedAt = 0;
+// src/components/feedback/feedback.ts
+var Banner = class extends HTMLElement {
   connectedCallback() {
-    const button = this.button;
-    if (!button) return;
-    button.classList.add("uk-hold");
-    if (!button.contains(this.ring)) button.prepend(this.ring);
-    if (!button.hasAttribute("aria-describedby")) {
-      const hint = el(
-        "span",
-        { class: "uk-sr-only", id: nextId("uk-hold") },
-        `Press and hold for ${(this.duration / 1e3).toFixed(1)} seconds`
-      );
-      this.append(hint);
-      button.setAttribute("aria-describedby", hint.id);
-    }
-    button.addEventListener("pointerdown", this.onPointerDown);
-    button.addEventListener("keydown", this.onKeyDown);
-    button.addEventListener("keyup", this.cancel);
-    button.addEventListener("pointerup", this.cancel);
-    button.addEventListener("pointerleave", this.cancel);
-    button.addEventListener("pointercancel", this.cancel);
-    button.addEventListener("blur", this.cancel);
-    button.addEventListener("click", this.swallowClick);
+    whenParsed(() => {
+      if (!this.hasAttribute("dismissible")) return;
+      if (!this.querySelector("[data-dismiss]")) {
+        this.append(
+          el(
+            "button",
+            {
+              class: "uk-btn uk-btn--quiet uk-banner__dismiss",
+              type: "button",
+              "data-dismiss": "",
+              "aria-label": "Dismiss"
+            },
+            el("span", {
+              class: "uk-icon",
+              "data-icon": "x",
+              "aria-hidden": "true"
+            })
+          )
+        );
+      }
+      this.addEventListener("click", this.onClick);
+    });
   }
   disconnectedCallback() {
-    this.cancel();
-    const button = this.button;
-    if (!button) return;
-    button.removeEventListener("pointerdown", this.onPointerDown);
-    button.removeEventListener("keydown", this.onKeyDown);
-    button.removeEventListener("keyup", this.cancel);
-    button.removeEventListener("pointerup", this.cancel);
-    button.removeEventListener("pointerleave", this.cancel);
-    button.removeEventListener("pointercancel", this.cancel);
-    button.removeEventListener("blur", this.cancel);
-    button.removeEventListener("click", this.swallowClick);
+    this.removeEventListener("click", this.onClick);
   }
-  get button() {
-    return this.querySelector("button");
+  dismiss() {
+    if (this.hidden) return;
+    this.hidden = true;
+    this.dispatchEvent(new CustomEvent("uk-dismiss", { bubbles: true }));
   }
-  get duration() {
-    const v = Number(this.getAttribute("duration"));
-    return v > 0 ? v : DEFAULT_MS;
-  }
-  get holding() {
-    return this.timer !== null;
-  }
-  /** Resets so the button can be held again. */
-  reset() {
-    this.cancel();
-    delete this.button?.dataset.done;
-    this.setProgress(0);
-  }
-  setProgress(p) {
-    this.button?.style.setProperty(
-      "--uk-hold-progress",
-      String(Math.max(0, Math.min(1, p)))
-    );
-  }
-  start() {
-    const button = this.button;
-    if (!button || button.disabled || this.timer || button.hasAttribute("data-done"))
-      return;
-    this.startedAt = performance.now();
-    button.dataset.holding = "";
-    const tick = () => {
-      this.setProgress((performance.now() - this.startedAt) / this.duration);
-      this.frame = requestAnimationFrame(tick);
-    };
-    this.frame = requestAnimationFrame(tick);
-    this.timer = setTimeout(this.complete, this.duration);
-  }
-  complete = () => {
-    this.stopTimers();
-    const button = this.button;
-    if (!button) return;
-    delete button.dataset.holding;
-    button.dataset.done = "";
-    this.setProgress(1);
-    this.dispatchEvent(new CustomEvent("uk-hold", { bubbles: true }));
-  };
-  stopTimers() {
-    if (this.timer) clearTimeout(this.timer);
-    this.timer = null;
-    cancelAnimationFrame(this.frame);
-  }
-  cancel = () => {
-    if (!this.timer) return;
-    this.stopTimers();
-    delete this.button?.dataset.holding;
-    this.setProgress(0);
-  };
-  onPointerDown = (event) => {
-    if (event.button !== 0) return;
-    this.start();
-  };
-  onKeyDown = (event) => {
-    if (event.key !== " " && event.key !== "Enter") return;
-    event.preventDefault();
-    event.stopPropagation();
-    if (!event.repeat) this.start();
-  };
-  /** A plain click is not a hold. */
-  swallowClick = (event) => {
-    event.preventDefault();
-    event.stopImmediatePropagation();
+  onClick = (event) => {
+    if (event.target.closest("[data-dismiss]")) this.dismiss();
   };
 };
-define("uk-hold-button", HoldButton);
+define("uk-banner", Banner);
+
+// src/components/field/field.ts
+var VALIDITY_KEYS = [
+  ["valueMissing", "value-missing"],
+  ["typeMismatch", "type-mismatch"],
+  ["patternMismatch", "pattern-mismatch"],
+  ["tooShort", "too-short"],
+  ["tooLong", "too-long"],
+  ["rangeUnderflow", "range-underflow"],
+  ["rangeOverflow", "range-overflow"],
+  ["stepMismatch", "step-mismatch"],
+  ["badInput", "bad-input"],
+  ["customError", "custom-error"]
+];
+function camel(name) {
+  return name.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+}
+var Field = class extends HTMLElement {
+  message = "";
+  own = /* @__PURE__ */ new Set();
+  connectedCallback() {
+    this.classList.add("uk-field");
+    const control = this.control;
+    if (!control) return;
+    if (!control.id) control.id = nextId("uk-control");
+    const label = this.querySelector("label");
+    if (label && !label.htmlFor && !label.contains(control)) {
+      label.htmlFor = control.id;
+    }
+    const hint = this.querySelector(".uk-field__hint");
+    if (hint) {
+      if (!hint.id) hint.id = nextId("uk-hint");
+      this.own.add(hint.id);
+    }
+    const error = this.errorEl;
+    if (error) {
+      if (!error.id) error.id = nextId("uk-error");
+      this.own.add(error.id);
+    }
+    if (this.hasAttribute("data-invalid") || control.getAttribute("aria-invalid") === "true") {
+      this.message = error?.querySelector(".uk-field__message")?.textContent ?? error?.textContent?.trim() ?? "";
+      this.render(true);
+    } else {
+      this.render(false);
+    }
+    control.addEventListener("blur", this.onBlur);
+    control.addEventListener("input", this.onInput);
+    control.addEventListener("change", this.onInput);
+    control.addEventListener("invalid", this.onInvalid);
+  }
+  disconnectedCallback() {
+    const control = this.control;
+    control?.removeEventListener("blur", this.onBlur);
+    control?.removeEventListener("input", this.onInput);
+    control?.removeEventListener("change", this.onInput);
+    control?.removeEventListener("invalid", this.onInvalid);
+  }
+  get control() {
+    return this.querySelector(
+      'input:not([type="hidden"]), select, textarea'
+    );
+  }
+  get errorEl() {
+    return this.querySelector(".uk-field__error");
+  }
+  get invalid() {
+    return this.hasAttribute("data-invalid");
+  }
+  /** Validates now; returns true when the control is valid. */
+  validate() {
+    const control = this.control;
+    if (!control || typeof control.validity === "undefined") return true;
+    if (control.validity.valid) {
+      this.clearError();
+      return true;
+    }
+    this.setError(this.messageFor(control));
+    return false;
+  }
+  /** Shows `text` as the error, for example one returned by the server. */
+  setError(text) {
+    this.message = text;
+    this.render(true);
+  }
+  clearError() {
+    this.message = "";
+    this.render(false);
+  }
+  messageFor(control) {
+    for (const [key, name] of VALIDITY_KEYS) {
+      if (!control.validity[key]) continue;
+      const custom = this.dataset[camel(`error-${name}`)] ?? control.dataset[camel(`error-${name}`)];
+      if (custom) return custom;
+    }
+    return this.dataset.error ?? control.dataset.error ?? control.validationMessage;
+  }
+  render(invalid) {
+    const control = this.control;
+    if (!control) return;
+    this.toggleAttribute("data-invalid", invalid);
+    if (invalid) control.setAttribute("aria-invalid", "true");
+    else control.removeAttribute("aria-invalid");
+    let error = this.errorEl;
+    if (invalid && !error) {
+      error = el("p", { class: "uk-field__error" });
+      error.id = nextId("uk-error");
+      this.own.add(error.id);
+      this.append(error);
+    }
+    if (error) {
+      if (invalid) {
+        const text = this.message || "Check this value.";
+        let msg = error.querySelector(".uk-field__message");
+        if (!msg) {
+          error.replaceChildren(
+            el("span", {
+              class: "uk-icon",
+              "data-icon": "warning",
+              "aria-hidden": "true"
+            }),
+            el("span", { class: "uk-field__message" })
+          );
+          msg = error.querySelector(".uk-field__message");
+        }
+        if (msg && msg.textContent !== text) msg.textContent = text;
+      }
+      error.hidden = !invalid;
+    }
+    this.describe(control, invalid);
+  }
+  describe(control, invalid) {
+    const outside = (control.getAttribute("aria-describedby") ?? "").split(/\s+/).filter((id) => id && !this.own.has(id));
+    const hint = this.querySelector(".uk-field__hint");
+    const ids = [...outside];
+    if (hint?.id) ids.push(hint.id);
+    if (invalid && this.errorEl?.id) ids.push(this.errorEl.id);
+    if (ids.length) control.setAttribute("aria-describedby", ids.join(" "));
+    else control.removeAttribute("aria-describedby");
+  }
+  onBlur = () => {
+    this.validate();
+  };
+  onInput = () => {
+    if (this.invalid) this.validate();
+  };
+  onInvalid = (event) => {
+    event.preventDefault();
+    const control = this.control;
+    if (!control) return;
+    this.setError(this.messageFor(control));
+    const first = [...control.form?.elements ?? []].find(
+      (e) => "validity" in e && !e.validity.valid
+    );
+    if (first === control) control.focus();
+  };
+};
+define("uk-field", Field);
+
+// src/components/file-tree/file-tree.ts
+var TYPEAHEAD_MS = 600;
+var FileTree = class extends HTMLElement {
+  typed = "";
+  typedTimer = null;
+  connectedCallback() {
+    for (const item of this.items) {
+      item.tabIndex = -1;
+      if (this.isFolder(item)) {
+        const group = this.group(item);
+        if (group) group.hidden = item.getAttribute("aria-expanded") !== "true";
+        this.ensureCount(item);
+      }
+    }
+    const first = this.querySelector(
+      '[role="treeitem"][aria-selected="true"]'
+    ) ?? this.visible[0];
+    if (first) first.tabIndex = 0;
+    this.addEventListener("keydown", this.onKeyDown);
+    this.addEventListener("click", this.onClick);
+  }
+  disconnectedCallback() {
+    this.removeEventListener("keydown", this.onKeyDown);
+    this.removeEventListener("click", this.onClick);
+    if (this.typedTimer) clearTimeout(this.typedTimer);
+    this.typedTimer = null;
+  }
+  get items() {
+    return [...this.querySelectorAll('[role="treeitem"]')];
+  }
+  /** Items whose ancestors are all expanded, in reading order. */
+  get visible() {
+    return this.items.filter(
+      (item) => !item.parentElement?.closest('[role="group"][hidden]')
+    );
+  }
+  get selected() {
+    const item = this.querySelector(
+      '[role="treeitem"][aria-selected="true"]'
+    );
+    return item?.dataset.path ?? null;
+  }
+  select(path) {
+    const item = this.items.find((i) => i.dataset.path === path);
+    if (item && !this.isFolder(item)) this.choose(item);
+  }
+  expand(path, open = true) {
+    const item = this.items.find((i) => i.dataset.path === path);
+    if (item && this.isFolder(item)) this.setOpen(item, open);
+  }
+  isFolder(item) {
+    return item.hasAttribute("aria-expanded");
+  }
+  group(item) {
+    return item.querySelector(':scope > [role="group"]');
+  }
+  nameOf(item) {
+    return (item.querySelector(":scope > .uk-tree__row .uk-tree__name")?.textContent ?? item.dataset.path ?? "").trim();
+  }
+  ensureCount(folder) {
+    const row = folder.querySelector(":scope > .uk-tree__row");
+    if (!row || row.querySelector(".uk-tree__count")) return;
+    const n = folder.querySelectorAll('[role="treeitem"][data-status]').length;
+    if (n === 0) return;
+    row.append(el("span", { class: "uk-tree__count" }, `${n} changed`));
+  }
+  setOpen(item, open) {
+    item.setAttribute("aria-expanded", String(open));
+    const group = this.group(item);
+    if (group) group.hidden = !open;
+  }
+  focusItem(item) {
+    if (!item) return;
+    for (const other of this.items) other.tabIndex = other === item ? 0 : -1;
+    item.focus();
+    item.scrollIntoView?.({ block: "nearest" });
+  }
+  choose(item) {
+    for (const other of this.items) other.removeAttribute("aria-selected");
+    item.setAttribute("aria-selected", "true");
+    this.focusItem(item);
+    this.dispatchEvent(
+      new CustomEvent("uk-select", {
+        bubbles: true,
+        detail: { path: item.dataset.path ?? this.nameOf(item) }
+      })
+    );
+  }
+  activate(item) {
+    if (this.isFolder(item)) {
+      this.setOpen(item, item.getAttribute("aria-expanded") !== "true");
+      this.focusItem(item);
+    } else {
+      this.choose(item);
+    }
+  }
+  onClick = (event) => {
+    const item = event.target.closest(
+      '[role="treeitem"]'
+    );
+    if (item && this.contains(item)) this.activate(item);
+  };
+  onKeyDown = (event) => {
+    if (event.metaKey || event.ctrlKey || event.altKey) return;
+    const item = event.target.closest(
+      '[role="treeitem"]'
+    );
+    if (!item) return;
+    const visible = this.visible;
+    const at = visible.indexOf(item);
+    const folder = this.isFolder(item);
+    const open = item.getAttribute("aria-expanded") === "true";
+    let handled = true;
+    switch (event.key) {
+      case "ArrowDown":
+        this.focusItem(visible[Math.min(at + 1, visible.length - 1)]);
+        break;
+      case "ArrowUp":
+        this.focusItem(visible[Math.max(at - 1, 0)]);
+        break;
+      case "Home":
+        this.focusItem(visible[0]);
+        break;
+      case "End":
+        this.focusItem(visible[visible.length - 1]);
+        break;
+      case "ArrowRight":
+        if (folder && !open) this.setOpen(item, true);
+        else if (folder) this.focusItem(visible[at + 1]);
+        break;
+      case "ArrowLeft":
+        if (folder && open) this.setOpen(item, false);
+        else
+          this.focusItem(
+            item.parentElement?.closest('[role="treeitem"]') ?? void 0
+          );
+        break;
+      case "Enter":
+      case " ":
+        this.activate(item);
+        break;
+      default:
+        handled = this.typeahead(event, visible, at);
+    }
+    if (handled) event.preventDefault();
+  };
+  typeahead(event, visible, at) {
+    if (event.key.length !== 1 || isTyping(event)) return false;
+    this.typed += event.key.toLowerCase();
+    if (this.typedTimer) clearTimeout(this.typedTimer);
+    this.typedTimer = setTimeout(() => {
+      this.typed = "";
+    }, TYPEAHEAD_MS);
+    const start = this.typed.length === 1 ? at + 1 : at;
+    for (let i = 0; i < visible.length; i += 1) {
+      const candidate = visible[(start + i) % visible.length];
+      if (this.nameOf(candidate).toLowerCase().startsWith(this.typed)) {
+        this.focusItem(candidate);
+        break;
+      }
+    }
+    return true;
+  }
+};
+define("uk-file-tree", FileTree);
 
 // src/core/time.ts
 function formatAge(ms) {
@@ -2168,11 +3435,6 @@ var HubTile = class extends HTMLElement {
       ),
       el("span", { class: "uk-hub__pips" }, ...pips)
     );
-    const lead = s.lead ? ` Oldest: ${s.lead.title}, ${stateInfo(s.lead.state).label}.` : "";
-    this.button.setAttribute(
-      "aria-label",
-      s.waiting ? `${s.waiting} ${s.label.toLowerCase()}.${lead} Open it.` : `${s.label}. ${count} sessions.${lead}`
-    );
   }
   onClick = () => {
     const lead = this.summary.lead;
@@ -2183,6 +3445,951 @@ var HubTile = class extends HTMLElement {
   };
 };
 define("uk-hub-tile", HubTile);
+
+// src/components/icon/names.ts
+var ICON_NAMES = [
+  "check",
+  "x",
+  "plus",
+  "minus",
+  "chevron-down",
+  "chevron-up",
+  "chevron-left",
+  "chevron-right",
+  "arrow-right",
+  "arrow-left",
+  "arrow-up-right",
+  "search",
+  "filter",
+  "more",
+  "settings",
+  "terminal",
+  "file",
+  "folder",
+  "branch",
+  "pull-request",
+  "commit",
+  "clock",
+  "bell",
+  "user",
+  "server",
+  "copy",
+  "external",
+  "trash",
+  "edit",
+  "play",
+  "pause",
+  "stop",
+  "refresh",
+  "lock",
+  "eye",
+  "link",
+  "info",
+  "warning",
+  "sparkle",
+  "send",
+  "attach",
+  "download",
+  "upload",
+  "sun",
+  "moon",
+  "dollar",
+  "cpu",
+  "message",
+  "tool"
+];
+
+// src/components/input/input.ts
+var NEAR_RATIO = 0.1;
+var ANNOUNCE_DELAY = 600;
+var UkTextarea = class extends HTMLElement {
+  counter = null;
+  live = null;
+  timer;
+  connectedCallback() {
+    const area = this.area;
+    if (!area) return;
+    area.addEventListener("input", this.update);
+    this.setup();
+    this.update();
+  }
+  disconnectedCallback() {
+    this.area?.removeEventListener("input", this.update);
+    clearTimeout(this.timer);
+  }
+  get area() {
+    return this.querySelector("textarea");
+  }
+  get maxRows() {
+    const rows = Number(this.getAttribute("max-rows"));
+    return Number.isFinite(rows) && rows > 0 ? rows : Infinity;
+  }
+  get limit() {
+    const max = Number(this.area?.getAttribute("maxlength"));
+    return Number.isFinite(max) && max > 0 ? max : 0;
+  }
+  /** Re-measures after a programmatic value change. */
+  refresh() {
+    this.update();
+  }
+  setup() {
+    const area = this.area;
+    if (!area || !this.limit) return;
+    this.counter = this.querySelector(".uk-field__count");
+    if (!this.counter) {
+      this.counter = el("span", { class: "uk-field__count" });
+      this.append(this.counter);
+    }
+    this.counter.setAttribute("aria-hidden", "true");
+    this.live = el("span", {
+      class: "uk-sr-only",
+      role: "status",
+      "aria-live": "polite"
+    });
+    this.append(this.live);
+  }
+  update = () => {
+    this.grow();
+    this.count();
+  };
+  grow() {
+    const area = this.area;
+    if (!area) return;
+    const style = getComputedStyle(area);
+    const line = parseFloat(style.lineHeight) || 20;
+    const box = (...sides) => sides.reduce(
+      (sum, s) => sum + (parseFloat(style.getPropertyValue(s)) || 0),
+      0
+    );
+    const chrome = box("padding-top", "padding-bottom") + box("border-top-width", "border-bottom-width");
+    const max = this.maxRows * line + chrome;
+    area.style.height = "auto";
+    if (!area.scrollHeight) {
+      area.style.height = "";
+      return;
+    }
+    const wanted = area.scrollHeight + box("border-top-width", "border-bottom-width");
+    area.style.height = `${Math.min(wanted, max)}px`;
+    area.style.overflowY = wanted > max ? "auto" : "hidden";
+  }
+  count() {
+    const area = this.area;
+    const counter = this.counter;
+    if (!area || !counter) return;
+    const max = this.limit;
+    const used = area.value.length;
+    const left = max - used;
+    counter.textContent = `${used} / ${max}`;
+    const near = left <= Math.max(1, Math.ceil(max * NEAR_RATIO));
+    counter.toggleAttribute("data-near", near);
+    counter.toggleAttribute("data-limit", left <= 0);
+    clearTimeout(this.timer);
+    if (!near) {
+      if (this.live) this.live.textContent = "";
+      return;
+    }
+    this.timer = setTimeout(() => {
+      if (!this.live) return;
+      this.live.textContent = left <= 0 ? "Character limit reached" : `${left} ${left === 1 ? "character" : "characters"} left`;
+    }, ANNOUNCE_DELAY);
+  }
+};
+define("uk-textarea", UkTextarea);
+
+// src/components/log/log.ts
+var SEVERITY = {
+  debug: 0,
+  info: 1,
+  warn: 2,
+  error: 3
+};
+var TAG = {
+  debug: "DEBUG",
+  info: "INFO",
+  warn: "WARN",
+  error: "ERROR"
+};
+var DEFAULT_MAX = 2e3;
+var BOTTOM_SLACK = 8;
+function isLevel(value) {
+  return value !== void 0 && value in SEVERITY;
+}
+function lineNode(entry) {
+  const { n, line } = entry;
+  const node2 = el("div", { class: "uk-log__line", "data-n": String(n) });
+  if (line.level) node2.dataset.level = line.level;
+  node2.append(
+    el("span", { class: "uk-log__no", "aria-hidden": "true" }, String(n)),
+    el("time", { class: "uk-log__time" }, line.time ?? ""),
+    el("span", { class: "uk-log__level" }, line.level ? TAG[line.level] : ""),
+    el("span", { class: "uk-log__text" }, line.text)
+  );
+  return node2;
+}
+var Log = class extends HTMLElement {
+  static observedAttributes = ["max-lines"];
+  entries = [];
+  queue = [];
+  frame = 0;
+  nextN = 1;
+  following = true;
+  filter = "";
+  minLevel = -1;
+  copyTimer = null;
+  followBtn = el(
+    "button",
+    {
+      class: "uk-btn uk-btn--quiet uk-log__follow",
+      type: "button",
+      "aria-pressed": "true"
+    },
+    "Follow"
+  );
+  wrapBtn = el(
+    "button",
+    {
+      class: "uk-btn uk-btn--quiet uk-log__wrap",
+      type: "button",
+      "aria-pressed": "false"
+    },
+    "Wrap"
+  );
+  copyBtn = el(
+    "button",
+    { class: "uk-btn uk-btn--quiet uk-log__copy", type: "button" },
+    "Copy all"
+  );
+  filterInput = el("input", {
+    class: "uk-log__filter",
+    type: "search",
+    placeholder: "Filter lines",
+    "aria-label": "Filter lines",
+    autocomplete: "off"
+  });
+  levelSelect = el(
+    "select",
+    { class: "uk-log__levels", "aria-label": "Level" },
+    el("option", { value: "all" }, "All levels"),
+    el("option", { value: "info" }, "Info and above"),
+    el("option", { value: "warn" }, "Warnings and above"),
+    el("option", { value: "error" }, "Errors only")
+  );
+  status = el(
+    "span",
+    { class: "uk-log__status", role: "status" },
+    "Following"
+  );
+  count = el("span", { class: "uk-log__count" });
+  connectedCallback() {
+    this.classList.add("uk-log");
+    const scroller = this.scroller;
+    scroller.setAttribute("role", "log");
+    scroller.setAttribute("aria-live", "off");
+    if (!scroller.hasAttribute("tabindex")) scroller.tabIndex = 0;
+    if (!scroller.hasAttribute("aria-label")) {
+      scroller.setAttribute("aria-label", "Log");
+    }
+    this.adopt();
+    this.querySelector(".uk-log__toolbar")?.remove();
+    this.buildToolbar();
+    this.followBtn.addEventListener("click", this.onFollow);
+    this.wrapBtn.addEventListener("click", this.onWrap);
+    this.copyBtn.addEventListener("click", this.onCopy);
+    this.filterInput.addEventListener("input", this.onFilter);
+    this.levelSelect.addEventListener("change", this.onLevel);
+    scroller.addEventListener("scroll", this.onScroll);
+    this.renderStatus();
+    this.toTail();
+  }
+  disconnectedCallback() {
+    this.followBtn.removeEventListener("click", this.onFollow);
+    this.wrapBtn.removeEventListener("click", this.onWrap);
+    this.copyBtn.removeEventListener("click", this.onCopy);
+    this.filterInput.removeEventListener("input", this.onFilter);
+    this.levelSelect.removeEventListener("change", this.onLevel);
+    this.scroller.removeEventListener("scroll", this.onScroll);
+    cancelAnimationFrame(this.frame);
+    this.frame = 0;
+    if (this.copyTimer) clearTimeout(this.copyTimer);
+    this.copyTimer = null;
+  }
+  attributeChangedCallback() {
+    if (this.isConnected) this.trim();
+  }
+  get scroller() {
+    let lines = this.querySelector(".uk-log__lines");
+    if (!lines) {
+      lines = el("div", { class: "uk-log__lines" });
+      this.append(lines);
+    }
+    return lines;
+  }
+  get maxLines() {
+    const v = Number(this.getAttribute("max-lines"));
+    return v > 0 ? Math.floor(v) : DEFAULT_MAX;
+  }
+  get size() {
+    return this.entries.length;
+  }
+  get follow() {
+    return this.following;
+  }
+  set follow(value) {
+    this.following = value;
+    this.renderStatus();
+    if (value) this.toTail();
+  }
+  /** Queues lines; they paint together on the next frame. */
+  write(...inputs) {
+    for (const input of inputs.flat()) {
+      if (typeof input === "string") {
+        for (const text of input.split("\n")) this.queue.push({ text });
+      } else {
+        this.queue.push(input);
+      }
+    }
+    if (this.queue.length > 0 && !this.frame) {
+      this.frame = requestAnimationFrame(() => this.flush());
+    }
+  }
+  /** Paints anything queued now. */
+  flush() {
+    cancelAnimationFrame(this.frame);
+    this.frame = 0;
+    if (this.queue.length === 0) return;
+    const batch = this.queue;
+    this.queue = [];
+    const fragment = document.createDocumentFragment();
+    for (const line of batch) {
+      const entry = this.makeEntry(line);
+      this.entries.push(entry);
+      this.paint(entry);
+      fragment.append(entry.node);
+    }
+    this.scroller.append(fragment);
+    this.trim();
+    this.renderCount();
+    if (this.following) this.toTail();
+  }
+  clear() {
+    this.queue = [];
+    this.entries = [];
+    this.scroller.replaceChildren();
+    this.renderCount();
+  }
+  /** Plain text of the lines currently shown. */
+  text() {
+    return this.entries.filter((e) => e.shown).map(
+      (e) => [e.line.time, e.line.level && TAG[e.line.level], e.line.text].filter(Boolean).join(" ")
+    ).join("\n");
+  }
+  adopt() {
+    for (const node2 of this.scroller.querySelectorAll(
+      ".uk-log__line"
+    )) {
+      const level = node2.dataset.level;
+      const line = {
+        text: node2.querySelector(".uk-log__text")?.textContent ?? "",
+        level: isLevel(level) ? level : void 0,
+        time: node2.querySelector(".uk-log__time")?.textContent || void 0
+      };
+      const entry = { n: this.nextN, line, node: node2, shown: true };
+      this.nextN += 1;
+      node2.dataset.n = String(entry.n);
+      node2.querySelector(".uk-log__no")?.replaceChildren(String(entry.n));
+      this.entries.push(entry);
+    }
+    this.trim();
+  }
+  buildToolbar() {
+    const bar = el(
+      "div",
+      { class: "uk-log__toolbar" },
+      this.filterInput,
+      this.levelSelect,
+      this.count,
+      this.status,
+      this.followBtn,
+      this.wrapBtn,
+      this.copyBtn
+    );
+    this.insertBefore(bar, this.firstChild);
+  }
+  makeEntry(line) {
+    const n = this.nextN;
+    this.nextN += 1;
+    return { n, line, node: lineNode({ n, line }), shown: true };
+  }
+  severity(line) {
+    return SEVERITY[line.level ?? "info"];
+  }
+  passes(line) {
+    if (this.minLevel >= 0 && this.severity(line) < this.minLevel) return false;
+    if (!this.filter) return true;
+    return line.text.toLowerCase().includes(this.filter);
+  }
+  /** Applies the filters and the match highlight to one line. */
+  paint(entry) {
+    const shown = this.passes(entry.line);
+    entry.shown = shown;
+    entry.node.hidden = !shown;
+    if (!shown) return;
+    const target = entry.node.querySelector(".uk-log__text");
+    if (!target) return;
+    const { text } = entry.line;
+    if (!this.filter) {
+      if (target.childElementCount > 0 || target.textContent !== text) {
+        target.textContent = text;
+      }
+      return;
+    }
+    const lower = text.toLowerCase();
+    const parts = [];
+    let from = 0;
+    for (; ; ) {
+      const at = lower.indexOf(this.filter, from);
+      if (at < 0) break;
+      parts.push(text.slice(from, at));
+      parts.push(el("mark", {}, text.slice(at, at + this.filter.length)));
+      from = at + this.filter.length;
+    }
+    parts.push(text.slice(from));
+    target.replaceChildren(...parts);
+  }
+  repaint() {
+    for (const entry of this.entries) this.paint(entry);
+    this.renderCount();
+  }
+  trim() {
+    const extra = this.entries.length - this.maxLines;
+    if (extra <= 0) return;
+    for (const entry of this.entries.splice(0, extra)) entry.node.remove();
+    this.renderCount();
+  }
+  renderCount() {
+    const shown = this.entries.filter((e) => e.shown).length;
+    const total = this.entries.length;
+    this.count.textContent = shown === total ? `${total} lines` : `${shown} of ${total} lines`;
+  }
+  renderStatus() {
+    this.dataset.following = String(this.following);
+    this.status.textContent = this.following ? "Following" : "Paused";
+    this.followBtn.setAttribute("aria-pressed", String(this.following));
+  }
+  toTail() {
+    const s = this.scroller;
+    s.scrollTop = s.scrollHeight;
+  }
+  onScroll = () => {
+    const s = this.scroller;
+    const atTail = s.scrollHeight - s.scrollTop - s.clientHeight <= BOTTOM_SLACK;
+    if (atTail !== this.following) {
+      this.following = atTail;
+      this.renderStatus();
+    }
+  };
+  onFollow = () => {
+    this.follow = !this.following;
+  };
+  onWrap = () => {
+    const on = !this.hasAttribute("data-wrap");
+    this.toggleAttribute("data-wrap", on);
+    this.wrapBtn.setAttribute("aria-pressed", String(on));
+  };
+  onFilter = () => {
+    this.filter = this.filterInput.value.trim().toLowerCase();
+    this.repaint();
+  };
+  onLevel = () => {
+    const v = this.levelSelect.value;
+    this.minLevel = isLevel(v) ? SEVERITY[v] : -1;
+    this.repaint();
+  };
+  onCopy = () => {
+    void navigator.clipboard?.writeText(this.text());
+    this.copyBtn.textContent = "Copied";
+    if (this.copyTimer) clearTimeout(this.copyTimer);
+    this.copyTimer = setTimeout(() => {
+      this.copyBtn.textContent = "Copy all";
+    }, 1500);
+  };
+};
+define("uk-log", Log);
+
+// src/components/usage-meter/usage-meter.ts
+function usageLevel(used) {
+  if (used >= 0.9) return "high";
+  if (used >= 0.7) return "warn";
+  return "ok";
+}
+var LEVEL_TEXT = {
+  ok: "",
+  warn: "getting close",
+  high: "near limit"
+};
+function resetsAt(value, now) {
+  if (value == null) return null;
+  if (typeof value === "number") return value;
+  const v = value.trim();
+  if (/^\+\d+(\.\d+)?$/.test(v)) return now + Number(v.slice(1)) * 1e3;
+  return parseSince(v, now);
+}
+function windowNode(win, now) {
+  const pct = Math.round(Math.max(0, Math.min(1, win.used)) * 100);
+  const level = usageLevel(win.used);
+  const node2 = el(
+    "span",
+    { class: "uk-usage__window", "data-level": level },
+    el("span", { class: "uk-usage__name" }, win.name),
+    el("span", {
+      class: "uk-usage__bar",
+      "aria-hidden": "true",
+      style: `--uk-usage: ${pct}%`
+    }),
+    el("span", { class: "uk-usage__pct" }, `${pct}%`)
+  );
+  if (level !== "ok") {
+    node2.append(el("span", { class: "uk-usage__level" }, LEVEL_TEXT[level]));
+  }
+  const at = resetsAt(win.resets, now);
+  if (at != null) {
+    const reset = el(
+      "span",
+      { class: "uk-usage__reset", "data-at": String(at) },
+      formatAge(at - now)
+    );
+    reset.title = `Resets at ${new Date(at).toLocaleString()}`;
+    node2.append(reset);
+  }
+  return node2;
+}
+var UsageMeter = class extends HTMLElement {
+  static observedAttributes = ["windows"];
+  stop = null;
+  connectedCallback() {
+    this.classList.add("uk-usage");
+    if (!this.getAttribute("role")) this.setAttribute("role", "group");
+    if (!this.hasAttribute("aria-label"))
+      this.setAttribute("aria-label", "Usage");
+    if (this.hasAttribute("windows")) this.renderWindows();
+    this.stop = onTick(this.tick);
+  }
+  disconnectedCallback() {
+    this.stop?.();
+    this.stop = null;
+  }
+  attributeChangedCallback() {
+    if (this.isConnected) this.renderWindows();
+  }
+  get windows() {
+    try {
+      const parsed = JSON.parse(this.getAttribute("windows") ?? "[]");
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }
+  set windows(value) {
+    this.setAttribute("windows", JSON.stringify(value));
+  }
+  renderWindows() {
+    const now = Date.now();
+    const wins = this.windows;
+    const row = el(
+      "span",
+      { class: "uk-usage__row" },
+      ...wins.map((w) => windowNode(w, now))
+    );
+    if (wins.length > 1) {
+      const hidden = wins.slice(1).map((w) => `${w.name} ${Math.round(w.used * 100)}%`).join(", ");
+      row.append(
+        el(
+          "span",
+          { class: "uk-chip uk-usage__more", title: hidden },
+          `+${wins.length - 1}`
+        )
+      );
+    }
+    this.replaceChildren(row);
+  }
+  tick = (now) => {
+    for (const reset of this.querySelectorAll(
+      ".uk-usage__reset[data-at]"
+    )) {
+      reset.textContent = formatAge(Number(reset.dataset.at) - now);
+    }
+  };
+};
+define("uk-usage-meter", UsageMeter);
+
+// src/components/machine/machine.ts
+var MACHINE_STATUS = {
+  online: { label: "Online", glyph: "ready" },
+  degraded: { label: "Degraded", glyph: "unverified" },
+  offline: { label: "Offline", glyph: "offline" }
+};
+var LEVEL_TEXT2 = {
+  ok: "",
+  warn: "getting close",
+  high: "near limit"
+};
+function machineLevel(percent) {
+  return usageLevel(percent / 100);
+}
+function lastSeenText(ms) {
+  return ms < 5e3 ? "just now" : `${formatAge(ms)} ago`;
+}
+var METERS = [
+  ["cpu", "CPU"],
+  ["memory", "Memory"],
+  ["disk", "Disk"]
+];
+function status(value) {
+  return value === "degraded" || value === "offline" ? value : "online";
+}
+function meter(label, percent) {
+  const pct = Math.round(Math.max(0, Math.min(100, percent)));
+  const level = machineLevel(pct);
+  const row = el(
+    "div",
+    { class: "uk-machine-card__meter", "data-level": level },
+    el("dt", { class: "uk-machine-card__label" }, label),
+    el(
+      "dd",
+      { class: "uk-machine-card__reading" },
+      el("span", {
+        class: "uk-machine-card__bar",
+        "aria-hidden": "true",
+        style: `--uk-usage: ${pct}%`
+      }),
+      el("span", { class: "uk-machine-card__pct" }, `${pct}%`)
+    )
+  );
+  if (level !== "ok") {
+    row.querySelector("dd")?.append(
+      el("span", { class: "uk-machine-card__level" }, LEVEL_TEXT2[level])
+    );
+  }
+  return row;
+}
+var Machine = class extends HTMLElement {
+  static observedAttributes = [
+    "name",
+    "status",
+    "since",
+    "cpu",
+    "memory",
+    "disk",
+    "sessions"
+  ];
+  stop = null;
+  /** Resolved once, so a relative `since` ("-240") keeps ageing. */
+  at = null;
+  connectedCallback() {
+    this.at = parseSince(this.getAttribute("since"));
+    this.classList.add("uk-machine-card");
+    if (this.hasAttribute("name")) this.render();
+    this.stop = onTick(this.tick);
+    this.tick(Date.now());
+  }
+  disconnectedCallback() {
+    this.stop?.();
+    this.stop = null;
+  }
+  attributeChangedCallback(name) {
+    if (name === "since") this.at = parseSince(this.getAttribute("since"));
+    if (!this.isConnected) return;
+    if (this.hasAttribute("name")) this.render();
+    this.tick(Date.now());
+  }
+  render() {
+    const st = status(this.getAttribute("status"));
+    const info = MACHINE_STATUS[st];
+    this.dataset.status = st;
+    const meters = METERS.flatMap(([attr, label]) => {
+      const raw = this.getAttribute(attr);
+      return raw === null || raw === "" ? [] : [meter(label, Number(raw))];
+    });
+    const parts = [
+      el(
+        "header",
+        { class: "uk-machine-card__head" },
+        el(
+          "h3",
+          { class: "uk-machine-card__name" },
+          this.getAttribute("name") ?? ""
+        ),
+        el(
+          "span",
+          { class: "uk-machine-card__status" },
+          el("span", {
+            class: "uk-glyph",
+            "data-state": info.glyph,
+            "aria-hidden": "true"
+          }),
+          info.label
+        )
+      ),
+      el(
+        "p",
+        { class: "uk-machine-card__seen" },
+        "Last seen ",
+        el("span", { class: "uk-machine-card__ago" })
+      )
+    ];
+    if (meters.length > 0) {
+      parts.push(el("dl", { class: "uk-machine-card__meters" }, ...meters));
+    }
+    const sessions = this.getAttribute("sessions");
+    if (sessions !== null && sessions !== "") {
+      const n = Number(sessions);
+      parts.push(
+        el(
+          "p",
+          { class: "uk-machine-card__sessions" },
+          el("strong", {}, String(n)),
+          n === 1 ? " running session" : " running sessions"
+        )
+      );
+    }
+    this.replaceChildren(...parts);
+  }
+  tick = (now) => {
+    for (const ago of this.querySelectorAll(
+      ".uk-machine-card__ago"
+    )) {
+      const at = this.at ?? Number(ago.dataset.at);
+      if (Number.isFinite(at) && at > 0)
+        ago.textContent = lastSeenText(now - at);
+    }
+  };
+};
+define("uk-machine", Machine);
+
+// src/core/layer.ts
+var listening = false;
+function onKeyDown(event) {
+  if (event.key !== "Escape" || event.defaultPrevented) return;
+  if (handleEscape()) event.preventDefault();
+}
+function openLayer(close) {
+  if (!listening && typeof document !== "undefined") {
+    document.addEventListener("keydown", onKeyDown);
+    listening = true;
+  }
+  return pushEscape(() => {
+    close();
+    return true;
+  });
+}
+
+// src/core/position.ts
+var MARGIN = 8;
+function place(anchor, floating, placement = "bottom-start", gap = 6) {
+  const a = anchor.getBoundingClientRect();
+  const f = floating.getBoundingClientRect();
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const start = placement.endsWith("-start");
+  const above = a.top - gap;
+  const below = vh - a.bottom - gap;
+  let side = placement.startsWith("top") ? "top" : "bottom";
+  if (side === "top" && f.height > above && below > above) side = "bottom";
+  else if (side === "bottom" && f.height > below && above > below) side = "top";
+  const wanted = start ? a.left : a.left + a.width / 2 - f.width / 2;
+  const left = Math.max(MARGIN, Math.min(wanted, vw - f.width - MARGIN));
+  const top = side === "top" ? a.top - gap - f.height : a.bottom + gap;
+  const s = floating.style;
+  s.position = "fixed";
+  s.inset = "auto";
+  s.margin = "0";
+  s.left = `${left}px`;
+  s.top = `${Math.max(MARGIN, top)}px`;
+  floating.dataset.side = side;
+  return side;
+}
+
+// src/components/menu/menu.ts
+var ITEMS = '[role="menuitem"],[role="menuitemcheckbox"],[role="menuitemradio"]';
+var TYPEAHEAD_MS2 = 600;
+var Menu = class extends HTMLElement {
+  trigger = null;
+  list = null;
+  release = null;
+  search = "";
+  searchTimer = null;
+  connectedCallback() {
+    whenParsed(() => {
+      this.trigger = this.querySelector('[aria-haspopup="menu"]');
+      this.list = this.querySelector('[role="menu"]');
+      const { trigger, list } = this;
+      if (!trigger || !list) return;
+      if (!list.id) list.id = nextId("uk-menu");
+      trigger.setAttribute("aria-controls", list.id);
+      trigger.setAttribute("aria-expanded", "false");
+      list.hidden = true;
+      for (const item of this.items) item.tabIndex = -1;
+      trigger.addEventListener("click", this.onTriggerClick);
+      trigger.addEventListener("keydown", this.onTriggerKey);
+      list.addEventListener("keydown", this.onListKey);
+      list.addEventListener("click", this.onItemClick);
+      list.addEventListener("pointermove", this.onPointerMove);
+    });
+  }
+  disconnectedCallback() {
+    this.trigger?.removeEventListener("click", this.onTriggerClick);
+    this.trigger?.removeEventListener("keydown", this.onTriggerKey);
+    this.stopWatching();
+  }
+  get isOpen() {
+    return !!this.list && !this.list.hidden;
+  }
+  get items() {
+    return [...this.list?.querySelectorAll(ITEMS) ?? []];
+  }
+  open(focus = "first") {
+    const { trigger, list } = this;
+    if (!trigger || !list || this.isOpen) return;
+    list.hidden = false;
+    trigger.setAttribute("aria-expanded", "true");
+    this.reposition();
+    const items = this.items;
+    this.focusItem(focus === "last" ? items.at(-1) : items[0]);
+    this.release = openLayer(() => this.close(true));
+    window.addEventListener("resize", this.reposition);
+    window.addEventListener("scroll", this.reposition, true);
+    document.addEventListener("pointerdown", this.onOutside);
+  }
+  close(restoreFocus = false) {
+    const { trigger, list } = this;
+    if (!trigger || !list || !this.isOpen) return;
+    list.hidden = true;
+    trigger.setAttribute("aria-expanded", "false");
+    this.stopWatching();
+    if (restoreFocus) trigger.focus();
+  }
+  stopWatching() {
+    this.release?.();
+    this.release = null;
+    window.removeEventListener("resize", this.reposition);
+    window.removeEventListener("scroll", this.reposition, true);
+    document.removeEventListener("pointerdown", this.onOutside);
+  }
+  reposition = () => {
+    if (this.trigger && this.list) place(this.trigger, this.list);
+  };
+  onOutside = (event) => {
+    if (!this.contains(event.target)) this.close();
+  };
+  focusItem(item) {
+    if (!item) return;
+    for (const other of this.items) other.tabIndex = other === item ? 0 : -1;
+    item.focus();
+  }
+  move(delta) {
+    const items = this.items;
+    if (!items.length) return;
+    const at = items.indexOf(document.activeElement);
+    let next;
+    if (delta === "first") next = 0;
+    else if (delta === "last") next = items.length - 1;
+    else next = (at + delta + items.length) % items.length;
+    this.focusItem(items[next]);
+  }
+  onTriggerClick = () => {
+    if (this.isOpen) this.close(true);
+    else this.open("first");
+  };
+  onTriggerKey = (event) => {
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      this.open("first");
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      this.open("last");
+    }
+  };
+  onListKey = (event) => {
+    switch (event.key) {
+      case "ArrowDown":
+        event.preventDefault();
+        return this.move(1);
+      case "ArrowUp":
+        event.preventDefault();
+        return this.move(-1);
+      case "Home":
+        event.preventDefault();
+        return this.move("first");
+      case "End":
+        event.preventDefault();
+        return this.move("last");
+      case "Tab":
+        return this.close();
+      case "Enter":
+      case " ": {
+        event.preventDefault();
+        const item = event.target.closest(ITEMS);
+        if (item) this.activate(item);
+        return;
+      }
+    }
+    if (event.key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey) {
+      if (!isTyping(event)) this.typeahead(event.key);
+    }
+  };
+  onItemClick = (event) => {
+    const item = event.target.closest(ITEMS);
+    if (item) this.activate(item);
+  };
+  onPointerMove = (event) => {
+    const item = event.target.closest(ITEMS);
+    if (item && item !== document.activeElement) this.focusItem(item);
+  };
+  typeahead(key) {
+    if (this.searchTimer) clearTimeout(this.searchTimer);
+    this.search += key.toLowerCase();
+    this.searchTimer = setTimeout(() => {
+      this.search = "";
+    }, TYPEAHEAD_MS2);
+    const items = this.items;
+    const at = items.indexOf(document.activeElement);
+    const repeated = [...this.search].every((c) => c === this.search[0]);
+    const needle = repeated ? this.search[0] ?? "" : this.search;
+    const from = repeated || this.search.length === 1 ? at + 1 : at;
+    for (let i = 0; i < items.length; i += 1) {
+      const item = items[(from + i + items.length) % items.length];
+      if (item && textOf(item).toLowerCase().startsWith(needle)) {
+        this.focusItem(item);
+        return;
+      }
+    }
+  }
+  activate(item) {
+    if (item.getAttribute("aria-disabled") === "true") return;
+    const role = item.getAttribute("role");
+    const value = item.dataset.value ?? textOf(item);
+    const detail = { value };
+    if (role === "menuitemcheckbox") {
+      detail.checked = item.getAttribute("aria-checked") !== "true";
+      item.setAttribute("aria-checked", String(detail.checked));
+    } else if (role === "menuitemradio") {
+      const group = item.parentElement;
+      for (const other of group?.querySelectorAll('[role="menuitemradio"]') ?? []) {
+        other.setAttribute("aria-checked", String(other === item));
+      }
+      detail.checked = true;
+    }
+    this.close(true);
+    this.dispatchEvent(
+      new CustomEvent("uk-select", { detail, bubbles: true })
+    );
+  }
+};
+function textOf(item) {
+  const text = item.querySelector(".uk-menu__text") ?? item;
+  return (text.textContent ?? "").trim();
+}
+define("uk-menu", Menu);
 
 // src/components/notification-feed/notification-feed.ts
 var DELIVERY_LABEL = {
@@ -2317,6 +4524,110 @@ var NotificationFeed = class extends HTMLElement {
   };
 };
 define("uk-notification-feed", NotificationFeed);
+
+// src/components/popover/popover.ts
+var Popover = class extends HTMLElement {
+  release = null;
+  trigger = null;
+  panel = null;
+  fallbackOpen = false;
+  connectedCallback() {
+    whenParsed(() => {
+      this.trigger = this.querySelector("[popovertarget]");
+      this.panel = this.querySelector("[popover]");
+      const { trigger, panel } = this;
+      if (!trigger || !panel) return;
+      if (!panel.id) panel.id = nextId("uk-popover");
+      trigger.setAttribute("popovertarget", panel.id);
+      trigger.setAttribute("aria-expanded", "false");
+      trigger.setAttribute("aria-controls", panel.id);
+      if (this.native) {
+        panel.addEventListener("toggle", this.onToggle);
+      } else {
+        panel.hidden = true;
+        trigger.addEventListener("click", this.onTriggerClick);
+      }
+    });
+  }
+  disconnectedCallback() {
+    this.panel?.removeEventListener("toggle", this.onToggle);
+    this.trigger?.removeEventListener("click", this.onTriggerClick);
+    this.stopWatching();
+  }
+  get native() {
+    return typeof this.panel?.showPopover === "function";
+  }
+  get isOpen() {
+    if (!this.panel) return false;
+    if (!this.native) return this.fallbackOpen;
+    try {
+      return this.panel.matches(":popover-open");
+    } catch {
+      return false;
+    }
+  }
+  open() {
+    if (!this.panel || this.isOpen) return;
+    if (this.native) {
+      this.panel.showPopover();
+      return;
+    }
+    this.panel.hidden = false;
+    this.fallbackOpen = true;
+    this.opened();
+  }
+  close() {
+    if (!this.panel || !this.isOpen) return;
+    const hadFocus = this.panel.contains(document.activeElement);
+    if (this.native) {
+      this.panel.hidePopover();
+    } else {
+      this.panel.hidden = true;
+      this.fallbackOpen = false;
+      this.closed();
+    }
+    if (hadFocus) this.trigger?.focus();
+  }
+  onTriggerClick = () => {
+    if (this.isOpen) this.close();
+    else this.open();
+  };
+  onToggle = (event) => {
+    if (event.newState === "open") this.opened();
+    else this.closed();
+  };
+  opened() {
+    const { trigger, panel } = this;
+    if (!trigger || !panel) return;
+    trigger.setAttribute("aria-expanded", "true");
+    this.reposition();
+    this.stopWatching();
+    this.release = openLayer(() => this.close());
+    window.addEventListener("resize", this.reposition);
+    window.addEventListener("scroll", this.reposition, true);
+    if (!this.native) document.addEventListener("pointerdown", this.onOutside);
+  }
+  closed() {
+    this.stopWatching();
+    this.trigger?.setAttribute("aria-expanded", "false");
+  }
+  stopWatching() {
+    this.release?.();
+    this.release = null;
+    window.removeEventListener("resize", this.reposition);
+    window.removeEventListener("scroll", this.reposition, true);
+    document.removeEventListener("pointerdown", this.onOutside);
+  }
+  reposition = () => {
+    if (this.trigger && this.panel) {
+      place(this.trigger, this.panel, "bottom-start");
+    }
+  };
+  onOutside = (event) => {
+    if (!this.contains(event.target)) this.close();
+  };
+};
+define("uk-popover", Popover);
 
 // src/components/pr-badge/pr-badge.ts
 var PR_ORDER = [
@@ -2541,7 +4852,7 @@ var UndoBar = class extends HTMLElement {
     };
     const finish = () => {
       settled = true;
-      clearTimeout(timer2);
+      clearTimeout(timer3);
       popEscape();
       if (this.pending === handle) {
         this.pending = null;
@@ -2562,7 +4873,7 @@ var UndoBar = class extends HTMLElement {
         options.onCommit?.();
       }
     };
-    const timer2 = setTimeout(handle.commit, duration);
+    const timer3 = setTimeout(handle.commit, duration);
     popEscape = pushEscape(() => handle.undo());
     const button = el(
       "button",
@@ -2611,9 +4922,9 @@ function prepareOptions(root) {
     if (!option.hasAttribute("aria-pressed")) {
       option.setAttribute("aria-pressed", "false");
     }
-    const num = option.querySelector(".uk-option__num");
-    if (num && !num.textContent?.trim() && i < 9)
-      num.textContent = String(i + 1);
+    const num2 = option.querySelector(".uk-option__num");
+    if (num2 && !num2.textContent?.trim() && i < 9)
+      num2.textContent = String(i + 1);
   });
 }
 function pickOption(root, index, multi = false) {
@@ -2646,11 +4957,7 @@ var QuestionCard = class extends HTMLElement {
     this.classList.add("uk-qcard");
     if (!this.hasAttribute("tabindex")) this.tabIndex = 0;
     if (!this.getAttribute("role")) this.setAttribute("role", "group");
-    whenParsed(() => {
-      prepareOptions(this);
-      const list = this.querySelector(".uk-options");
-      list?.setAttribute("aria-multiselectable", String(this.multiple));
-    });
+    whenParsed(() => prepareOptions(this));
     if (!this.contains(this.sent)) this.append(this.sent);
     this.undo = this.querySelector("uk-undo-bar");
     if (!this.undo) {
@@ -2855,6 +5162,123 @@ var ReviewQueue = class extends HTMLElement {
 };
 define("uk-review-queue", ReviewQueue);
 
+// src/components/search/search.ts
+var DEBOUNCE = 150;
+var UkSearch = class extends HTMLElement {
+  timer;
+  last = "";
+  clearButton = null;
+  connectedCallback() {
+    const input = this.input;
+    if (!input) return;
+    this.last = input.value;
+    this.clearButton = this.querySelector(".uk-search__clear");
+    if (!this.clearButton) {
+      this.clearButton = el(
+        "button",
+        {
+          class: "uk-search__clear",
+          type: "button",
+          "aria-label": "Clear search"
+        },
+        el("span", {
+          class: "uk-icon",
+          "data-icon": "x",
+          "aria-hidden": "true"
+        })
+      );
+      input.after(this.clearButton);
+    }
+    const key = this.shortcut;
+    if (key) {
+      input.setAttribute("aria-keyshortcuts", key);
+      if (!this.querySelector(".uk-search__kbd")) {
+        const kbd = el("kbd", { class: "uk-kbd uk-search__kbd" }, key);
+        kbd.setAttribute("aria-hidden", "true");
+        (this.querySelector(".uk-search") ?? this).append(kbd);
+      }
+      document.addEventListener("keydown", this.onShortcut);
+    }
+    input.addEventListener("input", this.onInput);
+    input.addEventListener("keydown", this.onKeyDown);
+    this.clearButton.addEventListener("click", this.onClear);
+    this.reflect();
+  }
+  disconnectedCallback() {
+    clearTimeout(this.timer);
+    document.removeEventListener("keydown", this.onShortcut);
+    this.input?.removeEventListener("input", this.onInput);
+    this.input?.removeEventListener("keydown", this.onKeyDown);
+    this.clearButton?.removeEventListener("click", this.onClear);
+  }
+  get input() {
+    return this.querySelector("input");
+  }
+  get shortcut() {
+    if (!this.hasAttribute("shortcut")) return null;
+    return this.getAttribute("shortcut") || "/";
+  }
+  get query() {
+    return this.input?.value ?? "";
+  }
+  clear() {
+    const input = this.input;
+    if (!input) return;
+    input.value = "";
+    this.reflect();
+    this.emit();
+    input.focus();
+  }
+  reflect() {
+    const filled = this.query !== "";
+    if (this.clearButton) this.clearButton.hidden = !filled;
+    (this.querySelector(".uk-search") ?? this).toggleAttribute(
+      "data-filled",
+      filled
+    );
+  }
+  emit = () => {
+    clearTimeout(this.timer);
+    const query = this.query;
+    if (query === this.last) return;
+    this.last = query;
+    this.dispatchEvent(
+      new CustomEvent("uk-search", {
+        bubbles: true,
+        detail: { query }
+      })
+    );
+  };
+  onInput = () => {
+    this.reflect();
+    clearTimeout(this.timer);
+    this.timer = setTimeout(this.emit, DEBOUNCE);
+  };
+  onClear = () => {
+    this.clear();
+  };
+  onKeyDown = (event) => {
+    if (event.key === "Enter") {
+      this.emit();
+    } else if (event.key === "Escape" && this.query !== "") {
+      event.preventDefault();
+      event.stopPropagation();
+      this.clear();
+    }
+  };
+  onShortcut = (event) => {
+    const key = this.shortcut;
+    if (!key || event.defaultPrevented || isTyping(event)) return;
+    if (!matches(event, key)) return;
+    const input = this.input;
+    if (!input || input.disabled) return;
+    event.preventDefault();
+    input.focus();
+    input.select();
+  };
+};
+define("uk-search", UkSearch);
+
 // src/components/status-glyph/status-glyph.ts
 var SPIN_MS = 900;
 var StatusGlyph = class extends HTMLElement {
@@ -2927,6 +5351,15 @@ var StateLabel = class extends HTMLElement {
     if (this.isConnected) this.render();
   }
   render() {
+    if (this.getAttribute("state") === "tag") {
+      this.dataset.state = "tag";
+      this.dataset.tone = "tag";
+      this.glyph.hidden = true;
+      this.word.textContent = this.getAttribute("label") ?? "";
+      this.renderTimer(Date.now());
+      return;
+    }
+    this.glyph.hidden = false;
     const info = stateInfo(this.getAttribute("state"));
     this.dataset.state = info.id;
     this.dataset.tone = info.tone;
@@ -3144,23 +5577,23 @@ var SessionList = class extends HTMLElement {
     return section;
   }
   syncRow(row, _index) {
-    const { el: node, state } = row;
-    node.setAttribute("role", "option");
-    if (!node.hasAttribute("aria-selected"))
-      node.setAttribute("aria-selected", "false");
-    for (const target of node.querySelectorAll(
+    const { el: node2, state } = row;
+    node2.setAttribute("role", "option");
+    if (!node2.hasAttribute("aria-selected"))
+      node2.setAttribute("aria-selected", "false");
+    for (const target of node2.querySelectorAll(
       ".uk-session__glyph, .uk-session__state"
     )) {
       if (target.getAttribute("state") !== state)
         target.setAttribute("state", state);
       if (target.classList.contains("uk-glyph")) target.dataset.state = state;
-      if (target.classList.contains("uk-session__state") && node.dataset.since) {
-        if (target.getAttribute("since") !== node.dataset.since) {
-          target.setAttribute("since", node.dataset.since);
+      if (target.classList.contains("uk-session__state") && node2.dataset.since) {
+        if (target.getAttribute("since") !== node2.dataset.since) {
+          target.setAttribute("since", node2.dataset.since);
         }
       }
     }
-    let more = node.querySelector(".uk-session__more");
+    let more = node2.querySelector(".uk-session__more");
     if (!more) {
       more = el(
         "button",
@@ -3173,8 +5606,8 @@ var SessionList = class extends HTMLElement {
         },
         "\u22EF"
       );
-      const peek = node.querySelector(".uk-peek");
-      node.insertBefore(more, peek);
+      const peek = node2.querySelector(".uk-peek");
+      node2.insertBefore(more, peek);
     }
   }
   numberRows() {
@@ -3247,11 +5680,11 @@ var SessionList = class extends HTMLElement {
   peekFor(row) {
     let peek = row.querySelector(".uk-peek");
     if (!peek) {
-      const summary = row.querySelector(".uk-session__summary")?.textContent?.trim() ?? "";
+      const summary2 = row.querySelector(".uk-session__summary")?.textContent?.trim() ?? "";
       peek = el(
         "div",
         { class: "uk-peek", hidden: "" },
-        el("p", { class: "uk-peek__question" }, summary),
+        el("p", { class: "uk-peek__question" }, summary2),
         el("textarea", { class: "uk-reply", rows: "2", placeholder: "Reply\u2026" }),
         el(
           "div",
@@ -3571,6 +6004,533 @@ var ShortcutSheet = class extends HTMLElement {
 };
 define("uk-shortcut-sheet", ShortcutSheet);
 
+// src/components/slider/slider.ts
+var UkSlider = class extends HTMLElement {
+  connectedCallback() {
+    const input = this.input;
+    if (!input) return;
+    input.addEventListener("input", this.sync);
+    input.addEventListener("change", this.sync);
+    this.sync();
+  }
+  disconnectedCallback() {
+    this.input?.removeEventListener("input", this.sync);
+    this.input?.removeEventListener("change", this.sync);
+  }
+  get input() {
+    return this.querySelector('input[type="range"]');
+  }
+  get output() {
+    return this.querySelector("output");
+  }
+  get formatted() {
+    const value = this.input?.value ?? "";
+    return `${this.getAttribute("prefix") ?? ""}${value}${this.getAttribute("suffix") ?? ""}`;
+  }
+  /** Re-reads the input after its value was set from script. */
+  refresh() {
+    this.sync();
+  }
+  sync = () => {
+    const input = this.input;
+    if (!input) return;
+    const min = Number(input.min || 0);
+    const max = Number(input.max || 100);
+    const span = max - min;
+    const pct = span > 0 ? (Number(input.value) - min) / span * 100 : 0;
+    input.style.setProperty("--_value", String(Math.round(pct * 100) / 100));
+    let out = this.output;
+    if (!out) {
+      out = el("output", { class: "uk-slider__value" });
+      this.prepend(out);
+    }
+    if (!input.id) input.id = nextId("uk-slider");
+    const label = this.querySelector("label");
+    if (label && !label.htmlFor) label.htmlFor = input.id;
+    out.setAttribute("for", input.id);
+    out.setAttribute("aria-live", "off");
+    out.textContent = this.formatted;
+    input.setAttribute("aria-valuetext", this.formatted);
+  };
+};
+define("uk-slider", UkSlider);
+
+// src/components/sparkline/sparkline.ts
+var SVG_NS = "http://www.w3.org/2000/svg";
+var W = 100;
+var H = 24;
+var PAD = 3;
+function parseValues(raw) {
+  return (raw ?? "").split(",").map((v) => v.trim()).filter((v) => v !== "").map(Number).filter(Number.isFinite);
+}
+function trendOf(values) {
+  if (values.length < 2) return "flat";
+  const min = Math.min(...values);
+  const range = Math.max(...values) - min;
+  const delta = values[values.length - 1] - values[0];
+  if (range === 0 || Math.abs(delta) < range * 0.1) return "flat";
+  return delta > 0 ? "rising" : "falling";
+}
+function summary(values, label) {
+  if (values.length === 0) return `${label}: no data`;
+  const last = values[values.length - 1];
+  return `${label}: last ${last}, min ${Math.min(...values)}, max ${Math.max(...values)}, ${trendOf(values)}`;
+}
+function point(values, i, min, range) {
+  const x = values.length === 1 ? W / 2 : i / (values.length - 1) * W;
+  const y = range === 0 ? H / 2 : PAD + (1 - (values[i] - min) / range) * (H - PAD * 2);
+  return [Math.round(x * 100) / 100, Math.round(y * 100) / 100];
+}
+function node(tag, attrs) {
+  const n = document.createElementNS(SVG_NS, tag);
+  for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v);
+  return n;
+}
+var Sparkline = class extends HTMLElement {
+  static observedAttributes = [
+    "values",
+    "label",
+    "tone",
+    "area",
+    "dot",
+    "extremes"
+  ];
+  connectedCallback() {
+    this.render();
+  }
+  attributeChangedCallback() {
+    if (this.isConnected) this.render();
+  }
+  get values() {
+    return parseValues(this.getAttribute("values"));
+  }
+  set values(value) {
+    this.setAttribute("values", value.join(","));
+  }
+  render() {
+    const values = this.values;
+    const label = this.getAttribute("label") ?? "Trend";
+    this.classList.add("uk-sparkline");
+    const tone = this.getAttribute("tone");
+    if (tone) this.dataset.tone = tone;
+    else delete this.dataset.tone;
+    this.toggleAttribute("data-empty", values.length === 0);
+    if (values.length === 0) {
+      this.replaceChildren();
+      return;
+    }
+    const min = Math.min(...values);
+    const max = Math.max(...values);
+    const range = max - min;
+    const pts = values.map((_, i) => point(values, i, min, range));
+    const list = pts.map(([x, y]) => `${x},${y}`).join(" ");
+    const svg = node("svg", {
+      class: "uk-sparkline__svg",
+      viewBox: `0 0 ${W} ${H}`,
+      preserveAspectRatio: "none",
+      role: "img",
+      "aria-label": summary(values, label)
+    });
+    if (this.hasAttribute("area") && values.length > 1) {
+      svg.append(
+        node("polygon", {
+          class: "uk-sparkline__area",
+          points: `${list} ${W},${H} 0,${H}`
+        })
+      );
+    }
+    svg.append(
+      values.length > 1 ? node("polyline", { class: "uk-sparkline__line", points: list }) : node("path", {
+        class: "uk-sparkline__line",
+        d: `M0,${pts[0]?.[1]} H${W}`
+      })
+    );
+    const dot = (kind, i) => {
+      const [x, y] = pts[i];
+      return node("path", {
+        class: "uk-sparkline__dot",
+        "data-kind": kind,
+        d: `M${x},${y} h0`
+      });
+    };
+    if (this.hasAttribute("extremes") && range > 0) {
+      svg.append(
+        dot("min", values.indexOf(min)),
+        dot("max", values.indexOf(max))
+      );
+    }
+    if (this.hasAttribute("dot")) svg.append(dot("last", values.length - 1));
+    this.replaceChildren(svg);
+  }
+};
+define("uk-sparkline", Sparkline);
+
+// src/components/spend/spend.ts
+var LEVEL_TEXT3 = { ok: "", warn: "getting close", high: "near limit" };
+function money(amount, currency, locale, whole = false) {
+  const digits = whole && Number.isInteger(amount) ? 0 : 2;
+  try {
+    return new Intl.NumberFormat(locale, {
+      style: "currency",
+      currency,
+      minimumFractionDigits: digits,
+      maximumFractionDigits: digits
+    }).format(amount);
+  } catch {
+    return `${amount.toFixed(digits)} ${currency}`;
+  }
+}
+function num(value) {
+  if (value === null || value.trim() === "") return null;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+var SpendMeter = class extends HTMLElement {
+  static observedAttributes = [
+    "budget",
+    "spent",
+    "currency",
+    "locale",
+    "label",
+    "breakdown"
+  ];
+  connectedCallback() {
+    this.render();
+  }
+  attributeChangedCallback() {
+    if (this.isConnected) this.render();
+  }
+  get breakdown() {
+    try {
+      const parsed = JSON.parse(
+        this.getAttribute("breakdown") ?? "[]"
+      );
+      return Array.isArray(parsed) ? parsed.filter(
+        (s) => s && typeof s.name === "string" && s.amount > 0
+      ) : [];
+    } catch {
+      return [];
+    }
+  }
+  set breakdown(value) {
+    this.setAttribute("breakdown", JSON.stringify(value));
+  }
+  render() {
+    const currency = this.getAttribute("currency") ?? "USD";
+    const locale = this.getAttribute("locale") ?? void 0;
+    const shares = this.breakdown;
+    const sum = shares.reduce((t, s) => t + s.amount, 0);
+    const spent = num(this.getAttribute("spent")) ?? sum;
+    const budget = num(this.getAttribute("budget"));
+    const hasBudget = budget !== null && budget > 0;
+    const used = hasBudget ? spent / budget : 0;
+    const over = hasBudget && spent > budget;
+    const level = over ? "over" : usageLevel(used);
+    this.classList.add("uk-spend");
+    this.dataset.level = hasBudget ? level : "ok";
+    const trend = this.querySelector(".uk-spend__trend");
+    const figures = el(
+      "p",
+      { class: "uk-spend__figures" },
+      el(
+        "span",
+        { class: "uk-spend__label" },
+        this.getAttribute("label") ?? "Today"
+      ),
+      el("span", { class: "uk-spend__amount" }, money(spent, currency, locale))
+    );
+    if (hasBudget) {
+      figures.append(
+        " of ",
+        el(
+          "span",
+          { class: "uk-spend__budget" },
+          money(budget, currency, locale, true)
+        ),
+        " \xB7 ",
+        el("span", { class: "uk-spend__pct" }, `${Math.round(used * 100)}%`)
+      );
+    }
+    const parts = [figures];
+    if (hasBudget) {
+      const word = over ? `Over budget by ${money(spent - budget, currency, locale)}` : LEVEL_TEXT3[usageLevel(used)];
+      if (word) parts.push(el("p", { class: "uk-spend__status" }, word));
+      const bar = el(
+        "div",
+        {
+          class: "uk-spend__bar",
+          role: "meter",
+          "aria-label": "Spend against budget",
+          "aria-valuemin": "0",
+          "aria-valuemax": String(budget),
+          "aria-valuenow": String(Math.min(spent, budget)),
+          "aria-valuetext": `${money(spent, currency, locale)} of ${money(budget, currency, locale, true)}`,
+          style: `--uk-spend: ${Math.min(100, Math.round(used * 100))}%`
+        },
+        el("span", { class: "uk-spend__fill" })
+      );
+      parts.push(bar);
+    }
+    if (shares.length > 0) {
+      const total = sum;
+      parts.push(
+        el(
+          "div",
+          {
+            class: "uk-spend__stack",
+            role: "img",
+            "aria-label": `Spend by agent: ${shares.map((s) => `${s.name} ${money(s.amount, currency, locale)}`).join(", ")}`
+          },
+          ...shares.map(
+            (s, i) => el("span", {
+              class: "uk-spend__seg",
+              "data-series": String(i % 8 + 1),
+              style: `--uk-share: ${s.amount}`,
+              title: s.name
+            })
+          )
+        ),
+        el(
+          "ul",
+          { class: "uk-spend__legend" },
+          ...shares.map(
+            (s, i) => el(
+              "li",
+              { class: "uk-spend__item" },
+              el("span", {
+                class: "uk-spend__swatch",
+                "data-series": String(i % 8 + 1),
+                "aria-hidden": "true"
+              }),
+              el("span", { class: "uk-spend__name" }, s.name),
+              el(
+                "span",
+                { class: "uk-spend__share" },
+                `${money(s.amount, currency, locale)} \xB7 ${Math.round(s.amount / total * 100)}%`
+              )
+            )
+          )
+        )
+      );
+    }
+    parts.push(trend ?? el("div", { class: "uk-spend__trend" }));
+    this.replaceChildren(...parts);
+  }
+};
+define("uk-spend-meter", SpendMeter);
+
+// src/components/table/table.ts
+function cellValue(cell) {
+  if (!cell) return "";
+  return cell.dataset.value ?? (cell.textContent ?? "").trim();
+}
+function compare(a, b, type) {
+  if (type === "number") {
+    return (parseFloat(a) || 0) - (parseFloat(b) || 0);
+  }
+  if (type === "date") return (Date.parse(a) || 0) - (Date.parse(b) || 0);
+  return a.localeCompare(b, void 0, { numeric: true, sensitivity: "base" });
+}
+var UkTable = class extends HTMLElement {
+  status = el("div", {
+    class: "uk-sr-only",
+    role: "status",
+    "aria-live": "polite"
+  });
+  connectedCallback() {
+    whenParsed(() => {
+      this.append(this.status);
+      for (const th of this.querySelectorAll("th[data-sort]")) {
+        if (!th.hasAttribute("aria-sort")) th.setAttribute("aria-sort", "none");
+      }
+      this.syncSelection(false);
+      this.addEventListener("click", this.onClick);
+      this.addEventListener("change", this.onChange);
+    });
+  }
+  disconnectedCallback() {
+    this.removeEventListener("click", this.onClick);
+    this.removeEventListener("change", this.onChange);
+  }
+  get body() {
+    return this.querySelector("tbody");
+  }
+  get rows() {
+    return [...this.body?.querySelectorAll("tr") ?? []];
+  }
+  get selectedIds() {
+    return this.rows.filter((r) => r.hasAttribute("data-selected")).map((r) => r.dataset.id ?? "");
+  }
+  sortBy(th, direction) {
+    const next = direction ?? (th.getAttribute("aria-sort") === "ascending" ? "descending" : "ascending");
+    for (const other of this.querySelectorAll("th[data-sort]")) {
+      other.setAttribute("aria-sort", other === th ? next : "none");
+    }
+    const type = th.dataset.sortType ?? "string";
+    const sign = next === "ascending" ? 1 : -1;
+    const index = [...th.parentElement?.children ?? []].indexOf(th);
+    const sorted = this.rows.map((row, i) => ({ row, i, v: cellValue(row.children[index]) })).sort((a, b) => sign * compare(a.v, b.v, type) || a.i - b.i);
+    this.body?.append(...sorted.map((s) => s.row));
+    const name = (th.textContent ?? "").trim();
+    this.status.textContent = `Sorted by ${name}, ${next}`;
+    this.dispatchEvent(
+      new CustomEvent("uk-sort", {
+        detail: { column: th.dataset.sort ?? "", direction: next },
+        bubbles: true
+      })
+    );
+  }
+  onClick = (event) => {
+    const button = event.target.closest(
+      "th[data-sort] button"
+    );
+    const th = button?.closest("th");
+    if (th) this.sortBy(th);
+  };
+  onChange = (event) => {
+    const input = event.target;
+    if (input.matches("[data-select-all]")) {
+      for (const row of this.rows) this.setRow(row, input.checked);
+    } else if (input.matches("[data-select]")) {
+      const row = input.closest("tr");
+      if (row) this.setRow(row, input.checked);
+    } else {
+      return;
+    }
+    this.syncSelection(true);
+  };
+  setRow(row, on) {
+    row.toggleAttribute("data-selected", on);
+    const box = row.querySelector("[data-select]");
+    if (box) box.checked = on;
+  }
+  syncSelection(announce) {
+    const rows = this.rows;
+    for (const row of rows) {
+      const box = row.querySelector("[data-select]");
+      if (box)
+        this.setRow(row, box.checked || row.hasAttribute("data-selected"));
+    }
+    const all = this.querySelector("[data-select-all]");
+    const count = rows.filter((r) => r.hasAttribute("data-selected")).length;
+    if (all) {
+      all.checked = rows.length > 0 && count === rows.length;
+      all.indeterminate = count > 0 && count < rows.length;
+    }
+    if (!announce) return;
+    this.dispatchEvent(
+      new CustomEvent("uk-selection", {
+        detail: { ids: this.selectedIds },
+        bubbles: true
+      })
+    );
+  }
+};
+define("uk-table", UkTable);
+
+// src/components/tabs/tabs.ts
+var Tabs = class extends HTMLElement {
+  list = null;
+  connectedCallback() {
+    whenParsed(() => {
+      this.list = this.querySelector('[role="tablist"]');
+      if (!this.list) return;
+      const tabs = this.tabs;
+      for (const tab of tabs) {
+        if (!tab.id) tab.id = nextId("uk-tab");
+      }
+      const current = tabs.find((t) => t.getAttribute("aria-selected") === "true") ?? tabs.find((t) => !t.hasAttribute("disabled"));
+      if (current) this.select(current, false);
+      this.list.addEventListener("click", this.onClick);
+      this.list.addEventListener("keydown", this.onKeyDown);
+    });
+  }
+  disconnectedCallback() {
+    this.list?.removeEventListener("click", this.onClick);
+    this.list?.removeEventListener("keydown", this.onKeyDown);
+  }
+  get manual() {
+    return this.hasAttribute("manual");
+  }
+  get tabs() {
+    return [
+      ...this.list?.querySelectorAll('[role="tab"]') ?? []
+    ];
+  }
+  panelOf(tab) {
+    const id = tab.getAttribute("aria-controls");
+    return id ? document.getElementById(id) : null;
+  }
+  select(tab, announce = true) {
+    for (const t of this.tabs) {
+      const on = t === tab;
+      t.setAttribute("aria-selected", String(on));
+      t.tabIndex = on ? 0 : -1;
+      const panel = this.panelOf(t);
+      if (panel) {
+        panel.hidden = !on;
+        if (!panel.getAttribute("aria-labelledby")) {
+          panel.setAttribute("aria-labelledby", t.id);
+        }
+      }
+    }
+    if (announce) {
+      this.dispatchEvent(
+        new CustomEvent("uk-tab", {
+          detail: { id: tab.getAttribute("aria-controls") ?? tab.id, tab },
+          bubbles: true
+        })
+      );
+    }
+  }
+  onClick = (event) => {
+    const tab = event.target.closest(
+      '[role="tab"]'
+    );
+    if (tab && !tab.hasAttribute("disabled")) this.select(tab);
+  };
+  onKeyDown = (event) => {
+    const tabs = this.tabs.filter((t) => !t.hasAttribute("disabled"));
+    const at = tabs.indexOf(
+      event.target.closest(
+        '[role="tab"]'
+      )
+    );
+    if (at < 0) return;
+    let next;
+    switch (event.key) {
+      case "ArrowRight":
+        next = (at + 1) % tabs.length;
+        break;
+      case "ArrowLeft":
+        next = (at - 1 + tabs.length) % tabs.length;
+        break;
+      case "Home":
+        next = 0;
+        break;
+      case "End":
+        next = tabs.length - 1;
+        break;
+      case "Enter":
+      case " ":
+        event.preventDefault();
+        if (this.manual) this.select(tabs[at]);
+        return;
+      default:
+        return;
+    }
+    event.preventDefault();
+    const tab = tabs[next];
+    if (this.manual) {
+      for (const t of this.tabs) t.tabIndex = t === tab ? 0 : -1;
+    } else {
+      this.select(tab);
+    }
+    tab.focus();
+  };
+};
+define("uk-tabs", Tabs);
+
 // src/components/toast/toast.ts
 var LEAVE_MS = 120;
 var ToastRegion = class extends HTMLElement {
@@ -3583,7 +6543,15 @@ var ToastRegion = class extends HTMLElement {
     );
   }
   show(options) {
-    const { message, title, tone = "info", action, duration = 4e3 } = options;
+    const {
+      message,
+      title,
+      tone = "info",
+      action,
+      link,
+      onDismiss,
+      duration = 4e3
+    } = options;
     const toast2 = el("div", {
       class: "uk-toast",
       "data-tone": tone,
@@ -3595,15 +6563,22 @@ var ToastRegion = class extends HTMLElement {
     }
     text.append(message);
     toast2.append(text);
-    let timer2 = null;
+    let timer3 = null;
     let remaining = duration;
     let startedAt = 0;
     let gone = false;
-    const dismiss = () => {
+    const dismiss = (reason = "api") => {
       if (gone) return;
       gone = true;
-      if (timer2) clearTimeout(timer2);
+      if (timer3) clearTimeout(timer3);
       toast2.dataset.leaving = "";
+      onDismiss?.(reason);
+      toast2.dispatchEvent(
+        new CustomEvent("uk-toast-dismiss", {
+          bubbles: true,
+          detail: { reason }
+        })
+      );
       setTimeout(() => toast2.remove(), LEAVE_MS);
     };
     const actions = el("div", { class: "uk-toast__actions" });
@@ -3618,9 +6593,22 @@ var ToastRegion = class extends HTMLElement {
       }
       button.addEventListener("click", () => {
         action.onSelect();
-        dismiss();
+        dismiss("action");
       });
       actions.append(button);
+    }
+    if (link) {
+      const anchor = el(
+        "a",
+        { class: "uk-btn uk-btn--quiet uk-toast__link", href: link.href },
+        link.label
+      );
+      if (link.target) {
+        anchor.target = link.target;
+        if (link.target === "_blank") anchor.rel = "noopener";
+      }
+      anchor.addEventListener("click", () => dismiss("link"));
+      actions.append(anchor);
     }
     const close = el(
       "button",
@@ -3631,7 +6619,7 @@ var ToastRegion = class extends HTMLElement {
       },
       "\u2715"
     );
-    close.addEventListener("click", dismiss);
+    close.addEventListener("click", () => dismiss("close"));
     actions.append(close);
     toast2.append(actions);
     if (duration > 0) {
@@ -3640,13 +6628,13 @@ var ToastRegion = class extends HTMLElement {
       toast2.append(progress);
       const start = () => {
         startedAt = Date.now();
-        timer2 = setTimeout(dismiss, remaining);
+        timer3 = setTimeout(() => dismiss("timeout"), remaining);
         progress.style.animationPlayState = "running";
       };
       const pause = () => {
-        if (!timer2) return;
-        clearTimeout(timer2);
-        timer2 = null;
+        if (!timer3) return;
+        clearTimeout(timer3);
+        timer3 = null;
         remaining -= Date.now() - startedAt;
         progress.style.animationPlayState = "paused";
       };
@@ -3672,112 +6660,237 @@ function toast(options) {
   return region.show(options);
 }
 
-// src/components/usage-meter/usage-meter.ts
-function usageLevel(used) {
-  if (used >= 0.9) return "high";
-  if (used >= 0.7) return "warn";
-  return "ok";
-}
-var LEVEL_TEXT = {
-  ok: "",
-  warn: "getting close",
-  high: "near limit"
-};
-function resetsAt(value, now) {
-  if (value == null) return null;
-  if (typeof value === "number") return value;
-  const v = value.trim();
-  if (/^\+\d+(\.\d+)?$/.test(v)) return now + Number(v.slice(1)) * 1e3;
-  return parseSince(v, now);
-}
-function windowNode(win, now) {
-  const pct = Math.round(Math.max(0, Math.min(1, win.used)) * 100);
-  const level = usageLevel(win.used);
-  const node = el(
-    "span",
-    { class: "uk-usage__window", "data-level": level },
-    el("span", { class: "uk-usage__name" }, win.name),
-    el("span", {
-      class: "uk-usage__bar",
-      "aria-hidden": "true",
-      style: `--uk-usage: ${pct}%`
-    }),
-    el("span", { class: "uk-usage__pct" }, `${pct}%`)
-  );
-  if (level !== "ok") {
-    node.append(el("span", { class: "uk-usage__level" }, LEVEL_TEXT[level]));
+// src/components/tooltip/tooltip.ts
+var DELAY = 500;
+var sharedTip = null;
+var timer2 = null;
+var active = null;
+function shared() {
+  if (!sharedTip?.isConnected) {
+    sharedTip = document.createElement("div");
+    sharedTip.className = "uk-tooltip";
+    sharedTip.id = nextId("uk-tooltip");
+    sharedTip.setAttribute("role", "tooltip");
+    sharedTip.hidden = true;
+    document.body.append(sharedTip);
   }
-  const at = resetsAt(win.resets, now);
-  if (at != null) {
-    const reset = el(
-      "span",
-      { class: "uk-usage__reset", "data-at": String(at) },
-      formatAge(at - now)
-    );
-    reset.title = `Resets at ${new Date(at).toLocaleString()}`;
-    node.append(reset);
-  }
-  return node;
+  return sharedTip;
 }
-var UsageMeter = class extends HTMLElement {
-  static observedAttributes = ["windows"];
-  stop = null;
+function describe(target, id, on) {
+  const ids = (target.getAttribute("aria-describedby") ?? "").split(/\s+/).filter(Boolean);
+  const next = on ? [.../* @__PURE__ */ new Set([...ids, id])] : ids.filter((x) => x !== id);
+  if (next.length) target.setAttribute("aria-describedby", next.join(" "));
+  else target.removeAttribute("aria-describedby");
+}
+function resolve(node2) {
+  for (let n = node2; n; n = n.parentElement) {
+    const text = n.getAttribute("data-tooltip");
+    if (text) return { target: n, tip: shared(), text };
+    if (n.id) {
+      const tip = [
+        ...document.querySelectorAll("uk-tooltip")
+      ].find((t) => t.getAttribute("for") === n.id);
+      if (tip) return { target: n, tip, text: null };
+    }
+  }
+  return null;
+}
+function hide() {
+  if (timer2) clearTimeout(timer2);
+  timer2 = null;
+  if (!active) return;
+  const { tip, target, text, release } = active;
+  active = null;
+  tip.hidden = true;
+  if (text !== null) describe(target, tip.id, false);
+  release();
+}
+function show(hit) {
+  hide();
+  const { tip, target, text } = hit;
+  if (text !== null) {
+    tip.textContent = text;
+    describe(target, tip.id, true);
+  }
+  tip.hidden = false;
+  place(target, tip, "top");
+  active = { ...hit, release: openLayer(hide) };
+}
+function schedule(hit) {
+  if (active?.target === hit.target) return;
+  if (timer2) clearTimeout(timer2);
+  timer2 = setTimeout(() => show(hit), DELAY);
+}
+function onOver(event) {
+  if (event.pointerType === "touch") return;
+  const hit = resolve(event.target);
+  if (hit) schedule(hit);
+}
+function onOut(event) {
+  const hit = resolve(event.target);
+  if (!hit) return;
+  const to = event.relatedTarget;
+  if (to && hit.target.contains(to)) return;
+  if (!active || active.target === hit.target) hide();
+}
+function onFocusIn(event) {
+  const hit = resolve(event.target);
+  if (hit) show(hit);
+}
+function onFocusOut(event) {
+  if (resolve(event.target)) hide();
+}
+if (typeof document !== "undefined") {
+  const root = document.documentElement;
+  if (!root.hasAttribute("data-uk-tooltips")) {
+    root.setAttribute("data-uk-tooltips", "");
+    document.addEventListener("pointerover", onOver);
+    document.addEventListener("pointerout", onOut);
+    document.addEventListener("pointerdown", hide);
+    document.addEventListener("focusin", onFocusIn);
+    document.addEventListener("focusout", onFocusOut);
+  }
+}
+var Tooltip = class extends HTMLElement {
   connectedCallback() {
-    this.classList.add("uk-usage");
-    if (!this.getAttribute("role")) this.setAttribute("role", "group");
-    if (!this.hasAttribute("aria-label"))
-      this.setAttribute("aria-label", "Usage");
-    if (this.hasAttribute("windows")) this.renderWindows();
-    this.stop = onTick(this.tick);
+    this.classList.add("uk-tooltip");
+    this.setAttribute("role", "tooltip");
+    if (!this.id) this.id = nextId("uk-tooltip");
+    if (active?.tip !== this) this.hidden = true;
+    whenParsed(() => {
+      const target = document.getElementById(this.getAttribute("for") ?? "");
+      if (target) describe(target, this.id, true);
+    });
   }
   disconnectedCallback() {
-    this.stop?.();
-    this.stop = null;
+    if (active?.tip === this) hide();
   }
-  attributeChangedCallback() {
-    if (this.isConnected) this.renderWindows();
-  }
-  get windows() {
-    try {
-      const parsed = JSON.parse(this.getAttribute("windows") ?? "[]");
-      return Array.isArray(parsed) ? parsed : [];
-    } catch {
-      return [];
+};
+define("uk-tooltip", Tooltip);
+
+// src/components/transcript/transcript.ts
+var BOTTOM_SLACK2 = 24;
+var ANNOUNCE_MS = 1200;
+var Transcript = class extends HTMLElement {
+  jump = el("button", {
+    class: "uk-btn uk-transcript__jump",
+    type: "button",
+    hidden: ""
+  });
+  live = el("div", {
+    class: "uk-sr-only",
+    role: "status",
+    "aria-live": "polite"
+  });
+  unseen = 0;
+  pending = 0;
+  announceTimer = null;
+  connectedCallback() {
+    const scroller = this.scroller;
+    if (!scroller.hasAttribute("tabindex")) scroller.tabIndex = 0;
+    if (!scroller.hasAttribute("role")) scroller.setAttribute("role", "region");
+    if (!scroller.hasAttribute("aria-label") && !scroller.hasAttribute("aria-labelledby")) {
+      scroller.setAttribute("aria-label", "Transcript");
     }
+    for (const turn of this.turns) turn.tabIndex = -1;
+    if (!this.contains(this.jump)) this.append(this.jump, this.live);
+    this.addEventListener("keydown", this.onKeyDown);
+    scroller.addEventListener("scroll", this.onScroll);
+    this.jump.addEventListener("click", this.toTail);
+    this.toTail();
   }
-  set windows(value) {
-    this.setAttribute("windows", JSON.stringify(value));
+  disconnectedCallback() {
+    this.removeEventListener("keydown", this.onKeyDown);
+    this.scroller.removeEventListener("scroll", this.onScroll);
+    this.jump.removeEventListener("click", this.toTail);
+    if (this.announceTimer) clearTimeout(this.announceTimer);
+    this.announceTimer = null;
   }
-  renderWindows() {
-    const now = Date.now();
-    const wins = this.windows;
-    const row = el(
-      "span",
-      { class: "uk-usage__row" },
-      ...wins.map((w) => windowNode(w, now))
-    );
-    if (wins.length > 1) {
-      const hidden = wins.slice(1).map((w) => `${w.name} ${Math.round(w.used * 100)}%`).join(", ");
-      row.append(
-        el(
-          "span",
-          { class: "uk-chip uk-usage__more", title: hidden },
-          `+${wins.length - 1}`
-        )
+  get scroller() {
+    return this.querySelector(".uk-transcript") ?? this;
+  }
+  get turns() {
+    return [...this.scroller.querySelectorAll(".uk-turn")];
+  }
+  /** Turns added while the reader was scrolled away from the tail. */
+  get newCount() {
+    return this.unseen;
+  }
+  get atTail() {
+    const s = this.scroller;
+    return s.scrollHeight - s.scrollTop - s.clientHeight <= BOTTOM_SLACK2;
+  }
+  addTurns(...nodes) {
+    const follow = this.atTail;
+    this.scroller.append(...nodes);
+    for (const node2 of nodes) {
+      if (node2 instanceof HTMLElement && node2.classList.contains("uk-turn")) {
+        node2.tabIndex = -1;
+      }
+    }
+    this.pending += nodes.length;
+    if (follow) {
+      this.toTail();
+    } else {
+      this.unseen += nodes.length;
+      this.renderJump();
+    }
+    this.scheduleAnnounce();
+  }
+  toTail = () => {
+    const s = this.scroller;
+    s.scrollTop = s.scrollHeight;
+    this.unseen = 0;
+    this.renderJump();
+  };
+  renderJump() {
+    this.jump.hidden = this.unseen === 0;
+    this.jump.textContent = this.unseen > 0 ? `Jump to latest \xB7 ${this.unseen} new` : "";
+  }
+  scheduleAnnounce() {
+    if (this.announceTimer) return;
+    this.announceTimer = setTimeout(() => {
+      this.announceTimer = null;
+      const n = this.pending;
+      this.pending = 0;
+      this.live.textContent = n === 1 ? "1 new message" : `${n} new messages`;
+    }, ANNOUNCE_MS);
+  }
+  onScroll = () => {
+    if (this.unseen > 0 && this.atTail) {
+      this.unseen = 0;
+      this.renderJump();
+    }
+  };
+  currentTurn() {
+    const active2 = document.activeElement;
+    return active2 instanceof HTMLElement && this.contains(active2) ? active2.closest(".uk-turn") : null;
+  }
+  onKeyDown = (event) => {
+    if (event.metaKey || event.ctrlKey || event.altKey) return;
+    if (isTyping(event)) return;
+    if (event.key === "j" || event.key === "k") {
+      const turns = this.turns;
+      if (turns.length === 0) return;
+      const at = this.currentTurn();
+      const i = at ? turns.indexOf(at) : -1;
+      const next = event.key === "j" ? turns[Math.min(i + 1, turns.length - 1)] : turns[i < 0 ? turns.length - 1 : Math.max(i - 1, 0)];
+      event.preventDefault();
+      next?.focus();
+      next?.scrollIntoView?.({ block: "nearest" });
+    } else if (event.key === "e") {
+      const active2 = document.activeElement;
+      const tool = active2?.closest("details.uk-tool") ?? this.currentTurn()?.querySelector(
+        "details.uk-tool"
       );
-    }
-    this.replaceChildren(row);
-  }
-  tick = (now) => {
-    for (const reset of this.querySelectorAll(
-      ".uk-usage__reset[data-at]"
-    )) {
-      reset.textContent = formatAge(Number(reset.dataset.at) - now);
+      if (!tool) return;
+      event.preventDefault();
+      tool.open = !tool.open;
     }
   };
 };
-define("uk-usage-meter", UsageMeter);
+define("uk-transcript", Transcript);
 
-export { AUDIT_LABEL, AUDIT_TONE, AmbientStrip, ApprovalCard, AttentionBadge, BatchApproval, CommandPalette, CountHeader, DELIVERY_LABEL, DiffView, HoldButton, HubTile, KEYMAP, NotificationFeed, PR_LABEL, PR_ORDER, PrBadge, PrPanel, QuestionCard, ReviewQueue, SECTIONS, STATES, SegmentedControl, SessionList, ShortcutSheet, StateLabel, StatusGlyph, ToastRegion, UndoBar, UsageMeter, allWorking, ambientSummary, auditRow, comboLabel, commandPattern, countSessions, define, describeMatches, fileKind, flash, formatAge, groupSessions, handleEscape, hasFilters, isStateId, isTyping, loudestPr, loudestState, matches, matchesPattern, matchesQuery, onTick, parseCombo, parseQuery, parseSince, parseUnifiedDiff, pushEscape, readPolicy, renderKeymap, sectionOf, splitRows, stateInfo, summariseHub, titleWithCount, toast, usageLevel };
+export { AUDIT_LABEL, AUDIT_TONE, AmbientStrip, ApprovalCard, AttentionBadge, Banner, BatchApproval, CommandPalette, Composer, CountHeader, DELIVERY_LABEL, DiffView, Field, FileTree, HoldButton, HubTile, ICON_NAMES, KEYMAP, Log, MACHINE_STATUS, Machine, Menu, NotificationFeed, PR_LABEL, PR_ORDER, Popover, PrBadge, PrPanel, QuestionCard, ReviewQueue, SECTIONS, STATES, SegmentedControl, SessionList, ShortcutSheet, Sparkline, SpendMeter, StateLabel, StatusGlyph, Tabs, ToastRegion, Tooltip, Transcript, UkCombobox, UkDialog, UkSearch, UkSlider, UkTable, UkTextarea, UndoBar, UsageMeter, allWorking, ambientSummary, auditRow, comboLabel, commandPattern, countSessions, define, describeMatches, fileKind, flash, formatAge, formatSize, groupSessions, handleEscape, hasFilters, isStateId, isTyping, lastSeenText, loudestPr, loudestState, machineLevel, matches, matchesPattern, matchesQuery, money, onTick, parseCombo, parseQuery, parseSince, parseUnifiedDiff, parseValues, pushEscape, readPolicy, renderKeymap, sectionOf, setIndeterminate, splitRows, stateInfo, summariseHub, summary, syncIndeterminate, titleWithCount, toast, trendOf, usageLevel };
 //# sourceMappingURL=ui-kit.js.map
 //# sourceMappingURL=ui-kit.js.map

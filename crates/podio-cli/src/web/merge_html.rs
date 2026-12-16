@@ -7,6 +7,7 @@ use serde_json::Value;
 
 use super::merge::{ready_step, when_green};
 use super::render::{esc, s};
+use super::status::CHEVRON;
 use crate::records::common::{is_set, py_str, text};
 
 fn short(h: &str) -> &str {
@@ -153,7 +154,10 @@ fn pr_detail(card: &Value) -> String {
     }
     let files = d["files"].as_array().filter(|f| !f.is_empty());
     if let Some(files) = files {
-        h.push_str("<details class=\"files\"><summary>Files</summary><ul>");
+        let _ = write!(
+            h,
+            "<details class=\"uk-disclosure files\"><summary>{CHEVRON}Files</summary><ul>"
+        );
         for f in files {
             let _ = write!(
                 h,
@@ -173,7 +177,7 @@ fn pr_detail(card: &Value) -> String {
     }
     let _ = write!(
         h,
-        "<details class=\"diff\" data-todo=\"{}\" data-head=\"{}\"><summary>Diff at {}</summary><div class=\"diffbox\"></div></details></div>",
+        "<details class=\"uk-disclosure diff\" data-todo=\"{}\" data-head=\"{}\"><summary>{CHEVRON}Diff at {}</summary><div class=\"diffbox\"></div></details></div>",
         esc(&py_str(card.get("todo"))),
         esc(head),
         esc(short(head))

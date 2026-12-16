@@ -7,7 +7,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde_json::Value;
 
-use super::status;
+use super::status::{self, CHEVRON};
 use crate::records::clock;
 use crate::records::common::py_str;
 use crate::records::tz::Zone;
@@ -200,7 +200,7 @@ fn by_hand_html(card: &Value) -> String {
     if !is_one_click_record(card) || steps.is_empty() {
         return String::new();
     }
-    format!("<details class=\"by-hand\"><summary>Or do it by hand</summary>{steps}</details>")
+    format!("<details class=\"uk-disclosure by-hand\"><summary>{CHEVRON}Or do it by hand</summary>{steps}</details>")
 }
 
 /// A skill decision's facts, from its recorded policy and the files, never its editable text.
@@ -614,6 +614,10 @@ fn apply_button(card: &Value) -> String {
     )
 }
 
+fn textarea(field: &str, rows: u8, wrap: &str, extra: &str) -> String {
+    format!("<uk-textarea{wrap}><textarea class=\"uk-textarea\" data-field=\"{field}\" maxlength=\"1000\" rows=\"{rows}\"{extra}></textarea></uk-textarea>")
+}
+
 fn actions_of(card: &Value) -> String {
     let acts: Vec<&str> = card
         .get("actions")
@@ -673,7 +677,7 @@ fn actions_of(card: &Value) -> String {
                     }
                     h.push_str(&button("answer", card, &r, &extra));
                 }
-                let _ = write!(h, "<details class=\"free\" data-key=\"free:{}\"><summary>Answer in your own words</summary><textarea data-field=\"free\" maxlength=\"1000\" rows=\"3\"></textarea>", esc(s(card, "id")));
+                let _ = write!(h, "<details class=\"uk-disclosure free\" data-key=\"free:{}\"><summary>{CHEVRON}Answer in your own words</summary>{}", esc(s(card, "id")), textarea("free", 3, "", ""));
                 h.push_str(&button(
                     "answer",
                     card,
@@ -686,13 +690,18 @@ fn actions_of(card: &Value) -> String {
             "done" | "skip" => {
                 if !reason {
                     reason = true;
-                    h.push_str("<textarea class=\"reason\" data-field=\"reason\" maxlength=\"1000\" rows=\"1\" placeholder=\"Reason (optional)\" aria-label=\"Reason\"></textarea>");
+                    h.push_str(&textarea(
+                        "reason",
+                        1,
+                        " class=\"reason\"",
+                        " placeholder=\"Reason (optional)\" aria-label=\"Reason\"",
+                    ));
                 }
                 let label = if *a == "done" { "Done" } else { "Not doing" };
                 h.push_str(&button(a, card, label, &[("field", "reason")]));
             }
             "note" => {
-                let _ = write!(h, "<details class=\"free\" data-key=\"note:{}\"><summary>Add a note</summary><textarea data-field=\"note\" maxlength=\"1000\" rows=\"2\"></textarea>", esc(s(card, "id")));
+                let _ = write!(h, "<details class=\"uk-disclosure free\" data-key=\"note:{}\"><summary>{CHEVRON}Add a note</summary>{}", esc(s(card, "id")), textarea("note", 2, "", ""));
                 h.push_str(&button("note", card, "Save note", &[("field", "note")]));
                 h.push_str("</details>");
             }
@@ -703,7 +712,7 @@ fn actions_of(card: &Value) -> String {
     if h.is_empty() {
         String::new()
     } else if s(card, "kind") == "merge" {
-        format!("<details class=\"more\"><summary>Other actions</summary><div class=\"actions\">{h}</div></details><p class=\"result\" role=\"status\"></p>")
+        format!("<details class=\"uk-disclosure more\"><summary>{CHEVRON}Other actions</summary><div class=\"actions\">{h}</div></details><p class=\"result\" role=\"status\"></p>")
     } else {
         format!("<div class=\"actions\">{h}</div><p class=\"result\" role=\"status\"></p>")
     }
@@ -760,7 +769,7 @@ fn card_html(card: &Value, now: i64) -> String {
         if size.is_empty() {
             String::new()
         } else {
-            format!("<span class=\"pill\">{}</span>", esc(size))
+            status::tag(size)
         },
         record_id(card)
             .map(|id| format!("<span class=\"muted id\">#{}</span>", esc(id)))
@@ -1031,7 +1040,7 @@ fn page_at(
     if !cards.is_empty() {
         let _ = write!(
             h,
-            "<div class=\"for-you-bar\"><span class=\"muted\">{}</span><select id=\"sort\" aria-label=\"Sort\">",
+            "<div class=\"for-you-bar\"><span class=\"muted\">{}</span><select id=\"sort\" class=\"uk-select uk-select--sm\" aria-label=\"Sort\">",
             esc(&summary(&cards))
         );
         for (v, l) in [
@@ -1053,7 +1062,7 @@ fn page_at(
     h.push_str("</div></section>");
     let _ = write!(
         h,
-        "<section><details class=\"fold\" data-key=\"sec:merged\" open><summary><h2>Merged and decided <span class=\"count\">{}</span></h2></summary><p class=\"muted\">since {}</p><ul class=\"list\">",
+        "<section><details class=\"uk-disclosure fold\" data-key=\"sec:merged\" open><summary>{CHEVRON}<h2>Merged and decided <span class=\"count\">{}</span></h2></summary><p class=\"muted\">since {}</p><ul class=\"list\">",
         merged.len(),
         when(doc, "merged_since")
     );
@@ -1063,7 +1072,7 @@ fn page_at(
     h.push_str("</ul></details></section>");
     h.push_str(&status::before_domains(status));
     if !domains.is_empty() {
-        h.push_str("<section><details class=\"fold\" data-key=\"sec:domains\" open><summary><h2>With the domains</h2></summary>");
+        h.push_str("<section><details class=\"uk-disclosure fold\" data-key=\"sec:domains\" open><summary>{CHEVRON}<h2>With the domains</h2></summary>");
         for d in &domains {
             let name = d
                 .get("domain")
@@ -1075,7 +1084,7 @@ fn page_at(
                 .into_iter()
                 .flatten()
                 .collect();
-            let _ = write!(h, "<details class=\"domain\" data-key=\"domain:{0}\"><summary>{0} <span class=\"count\">{1}</span></summary><ul class=\"list\">", esc(name), items.len());
+            let _ = write!(h, "<details class=\"uk-disclosure domain\" data-key=\"domain:{0}\"><summary>{CHEVRON}{0} <span class=\"count\">{1}</span></summary><ul class=\"list\">", esc(name), items.len());
             for i in items {
                 h.push_str(&item_html(i));
             }
@@ -1167,7 +1176,7 @@ mod tests {
             "data-needs-gh=\"1\"",
             "<p class=\"as-you muted\" data-as=\"accept\"></p>",
             "<p class=\"error try\">Last try failed: <span class=\"pre\">push &lt;rejected&gt;</span></p>",
-            "<details class=\"by-hand\"><summary>Or do it by hand</summary><div class=\"stepbox\"><button type=\"button\" class=\"copy-all\">Copy all commands</button>",
+            &format!("<details class=\"uk-disclosure by-hand\"><summary>{CHEVRON}Or do it by hand</summary><div class=\"stepbox\"><button type=\"button\" class=\"copy-all\">Copy all commands</button>"),
         ] {
             assert!(h.contains(shown), "{shown}: {h}");
         }

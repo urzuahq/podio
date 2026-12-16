@@ -69,10 +69,15 @@
     if (!box || typeof box.show !== "function") return;
     box.replaceChildren();
     for (const n of notices) {
-      const t = box.show({ message: n.text, title: n.bad ? "Error" : "Done", tone: n.bad ? "error" : "done", duration: 0 });
       const u = webUrl(n.url);
-      if (u) t.element.querySelector(".uk-toast__message").appendChild(el("a", { class: "toast-link", href: u, target: "_blank", rel: "noopener noreferrer" }, " (view)"));
-      t.element.querySelector('button[aria-label="Dismiss"]').addEventListener("click", () => dismiss(n), { once: true });
+      box.show({
+        message: n.text,
+        title: n.bad ? "Error" : "Done",
+        tone: n.bad ? "error" : "done",
+        duration: 0,
+        link: u ? { label: "View", href: u, target: "_blank" } : undefined,
+        onDismiss: (reason) => { if (reason === "close" || reason === "link") dismiss(n); },
+      });
       if (!shown.has(n)) {
         shown.add(n);
         setTimeout(() => dismiss(n), Math.max(0, n.until - Date.now()));
@@ -209,10 +214,15 @@
     else fail("Couldn't remove " + k.label + ": " + (r.out.error || "failed"));
     await whoami();
   }
+  function summary(text) {
+    const s = el("summary");
+    s.append(el("span", { class: "uk-icon uk-disclosure__chevron", "data-icon": "chevron-right", "aria-hidden": "true" }), text);
+    return s;
+  }
   function passkeyList() {
     const keys = (me && me.passkeys) || [];
-    const d = el("details", { class: "passkeys", "data-key": "passkeys" });
-    d.appendChild(el("summary", {}, keys.length + " passkey" + (keys.length === 1 ? "" : "s")));
+    const d = el("details", { class: "uk-disclosure passkeys", "data-key": "passkeys" });
+    d.appendChild(summary(keys.length + " passkey" + (keys.length === 1 ? "" : "s")));
     const ul = el("ul", { class: "list" });
     for (const k of keys) {
       const li = el("li");
@@ -248,7 +258,7 @@
       add(passkeyList());
     } else if (me.first_enrollment) {
       add(el("span", {}, "Set up a passkey. Run `podio page passkeys --enroll-code` on the machine, then enter the code:"));
-      add(el("input", { id: "enroll-code", autocomplete: "off", placeholder: "XXXX-XXXX-XXXX" }));
+      add(el("input", { id: "enroll-code", class: "uk-input uk-input--sm", autocomplete: "off", placeholder: "XXXX-XXXX-XXXX" }));
       const go = el("button", { type: "button", class: "primary" }, "Set up passkey");
       go.onclick = enroll;
       add(go);
@@ -316,12 +326,12 @@
   }
   function settingsPanel() {
     const sec = (me && me.security) || {};
-    const d = el("details", { class: "settings", "data-key": "settings" });
-    d.appendChild(el("summary", {}, "Security settings"));
-    const only = el("input", { type: "checkbox" });
+    const d = el("details", { class: "uk-disclosure settings", "data-key": "settings" });
+    d.appendChild(summary("Security settings"));
+    const only = el("input", { type: "checkbox", class: "uk-checkbox__input" });
     const ul = el("ul", { class: "files" });
     for (const [k, opts] of Object.entries(SETTING_CHOICES)) {
-      const sel = el("select", { "aria-label": k });
+      const sel = el("select", { class: "uk-select uk-select--sm", "aria-label": k });
       for (const o of opts) sel.appendChild(el("option", { value: o }, o));
       sel.value = sec[k];
       sel.addEventListener("change", () => setSetting(k, sel.value, only.checked));
@@ -330,7 +340,7 @@
       ul.appendChild(li);
     }
     for (const k of ["page_auth_actions", "gates_off", "github_read_token_cmd"]) {
-      const inp = el("input", { type: "text", "aria-label": k });
+      const inp = el("input", { type: "text", class: "uk-input uk-input--sm", "aria-label": k });
       inp.value = Array.isArray(sec[k]) ? sec[k].join(",") : (sec[k] || "");
       inp.addEventListener("change", () => setSetting(k, inp.value, only.checked));
       const li = el("li", {}, k + " ");
@@ -338,9 +348,11 @@
       ul.appendChild(li);
     }
     d.appendChild(ul);
-    const lab = el("label", { class: "muted" });
+    const lab = el("label", { class: "uk-checkbox" });
     lab.appendChild(only);
-    lab.appendChild(document.createTextNode(" this scope only (else every page on this machine)"));
+    const text = el("span", { class: "uk-checkbox__text" });
+    text.appendChild(el("span", { class: "uk-checkbox__label" }, "this scope only (else every page on this machine)"));
+    lab.appendChild(text);
     d.appendChild(lab);
     d.appendChild(el("div", { class: "muted" }, "Loosening a setting, or changing github_read_token_cmd, asks for your passkey."));
     return d;

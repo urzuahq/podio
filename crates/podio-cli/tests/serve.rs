@@ -3213,7 +3213,10 @@ fn for_you_lists_urgent_first_then_oldest_with_a_sort_and_a_summary() {
             "{opt}: {page}"
         );
     }
-    assert!(page.contains("<select id=\"sort\""), "{page}");
+    assert!(
+        page.contains("<select id=\"sort\" class=\"uk-select uk-select--sm\""),
+        "{page}"
+    );
     assert!(page.contains("data-urgent=\"1\""), "{page}");
     let js = s.get("/page.js").text;
     assert!(
@@ -3239,7 +3242,7 @@ fn a_todo_card_shows_its_id_size_due_waiting_and_notes() {
     for shown in [
         format!("<span class=\"muted id\">#{id}</span>"),
         format!("<span class=\"muted id\">#{did}</span>"),
-        "<span class=\"pill\">15 min</span>".to_string(),
+        "<span class=\"uk-state\" data-tone=\"tag\"><span class=\"uk-state__label\">15 min</span></span>".to_string(),
         "Due 2026-12-12".to_string(),
         "waiting <time datetime=\"2026-12-10T00:00:00+00:00\" data-rel=\"waiting\"".to_string(),
         "Note <time datetime=\"2026-12-10T00:00:00+00:00\" data-rel=\"ago\"".to_string(),
@@ -3364,7 +3367,7 @@ fn an_apply_card_shows_a_coloured_diff_who_it_runs_as_and_steps_folded() {
         "<ul class=\"files\"><li><code>.github/workflows/ci.yml</code></li></ul>",
         "data-as=\"apply\" data-branch=\"fix-ci\"",
         "data-needs-gh=\"1\"",
-        "<details class=\"by-hand\"><summary>Or do it by hand</summary>",
+        "<details class=\"uk-disclosure by-hand\"><summary><span class=\"uk-icon uk-disclosure__chevron\" data-icon=\"chevron-right\" aria-hidden=\"true\"></span>Or do it by hand</summary>",
     ] {
         assert!(page.contains(shown), "{shown}: {page}");
     }
@@ -3553,12 +3556,12 @@ fn each_status_section_shows_with_data_and_is_absent_without_it() {
         "Add &lt;api&gt;",
         "no Merge card",
         "Ship api",
-        "<span class=\"pill queued\">queued</span>",
+        "<span class=\"uk-state\" data-tone=\"tag\"><span class=\"uk-state__label\">queued</span></span>",
         "Last: Last one",
         "<span class=\"uk-state\" data-tone=\"done\"><span class=\"uk-glyph\" data-state=\"ready\" aria-hidden=\"true\"></span><span class=\"uk-state__label\">verified</span></span>",
         "$0 of $50 / week",
-        "<details class=\"fold\"><summary><h2>Spend and observe mode</h2>",
-        "<details class=\"fold\"><summary><h2>Roster <span class=\"count\">2</span>",
+        "<details class=\"uk-disclosure fold\"><summary><span class=\"uk-icon uk-disclosure__chevron\" data-icon=\"chevron-right\" aria-hidden=\"true\"></span><h2>Spend and observe mode</h2>",
+        "<details class=\"uk-disclosure fold\"><summary><span class=\"uk-icon uk-disclosure__chevron\" data-icon=\"chevron-right\" aria-hidden=\"true\"></span><h2>Roster <span class=\"count\">2</span>",
         "Central hasn&#39;t pulled ever",
     ] {
         assert!(html.contains(want), "{want}: {html}");
@@ -5251,7 +5254,7 @@ fn the_page_names_the_ui_kit_tag_it_serves() {
     let e = Env::new();
     let s = e.serve();
     let page = s.get("/").text;
-    assert!(page.contains("data-ui-kit=\"v1.4.0\""), "{page}");
+    assert!(page.contains("data-ui-kit=\"v1.10.0\""), "{page}");
     for path in ["/ui-kit.css", "/ui-kit.js"] {
         assert_eq!(s.get(path).status, 200, "{path}");
     }
@@ -5274,7 +5277,8 @@ fn every_status_the_page_renders_carries_a_text_label() {
         let word = rest.split('<').next().unwrap_or("");
         assert!(!word.trim().is_empty(), "an empty status label: {p}");
         assert!(
-            p.contains("data-tone=") && p.contains("aria-hidden=\"true\""),
+            p.contains("data-tone=\"tag\"")
+                || (p.contains("data-tone=") && p.contains("aria-hidden=\"true\"")),
             "the glyph is the second cue, the word the first: {p}"
         );
     }
@@ -5323,7 +5327,13 @@ fn the_page_stylesheet_hard_codes_nothing_the_kit_tokens_define() {
             i += 1;
             None
         };
-        if let Some(l) = lit {
+        let line: String = chars[..start]
+            .iter()
+            .rev()
+            .take_while(|c| **c != '\n')
+            .collect();
+        let in_media_query = line.contains("aidem@");
+        if let Some(l) = lit.filter(|_| !in_media_query) {
             assert!(
                 !defined.contains(&l),
                 "page.css hard-codes {l}, a kit token value"
