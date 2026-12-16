@@ -146,12 +146,38 @@ fn slug(t: &str) -> String {
     out
 }
 
+/// The kit's disclosure chevron, the first child of a `details.uk-disclosure` summary.
+pub(super) const CHEVRON: &str = "<span class=\"uk-icon uk-disclosure__chevron\" data-icon=\"chevron-right\" aria-hidden=\"true\"></span>";
+
+/// The kit's neutral `StateLabel` for freeform words: no glyph, no tone.
+pub(super) fn tag(label: &str) -> String {
+    format!(
+        "<span class=\"uk-state\" data-tone=\"tag\"><span class=\"uk-state__label\">{}</span></span>",
+        esc(label)
+    )
+}
+
+/// The kit's `StateLabel`, server-rendered: glyph, tone and the word itself.
+pub(super) fn state_label(label: &str, tone: &str, glyph: &str) -> String {
+    format!(
+        "<span class=\"uk-state\" data-tone=\"{tone}\"><span class=\"uk-glyph\" data-state=\"{glyph}\" aria-hidden=\"true\"></span><span class=\"uk-state__label\">{}</span></span>",
+        esc(label)
+    )
+}
+
 fn pill(label: &str, kind: &str) -> String {
     if label.is_empty() {
         return String::new();
     }
-    let kind = if kind.is_empty() { label } else { kind };
-    format!("<span class=\"pill {}\">{}</span>", slug(kind), esc(label))
+    let kind = slug(if kind.is_empty() { label } else { kind });
+    let (tone, glyph) = match kind.as_str() {
+        "bad" | "blocked" | "high" | "failed" | "rolled-back" => ("error", "failed"),
+        "warn" | "medium" | "waiting" => ("needs", "unverified"),
+        "good" | "moving" | "verified" => ("done", "ready"),
+        "active" | "deploying" | "in-review" | "running" => ("working", "working"),
+        _ => return tag(label),
+    };
+    state_label(label, tone, glyph)
 }
 
 fn link(url: &str, label: &str) -> String {
@@ -185,7 +211,7 @@ fn folded(id: &str, title: &str, count: Option<usize>, body: &str) -> String {
         format!(" <span class=\"count\">{n}</span>")
     });
     format!(
-        "<section class=\"ctx\" id=\"{id}\"><details class=\"fold\"><summary><h2>{title}{n}</h2></summary>{body}</details></section>"
+        "<section class=\"ctx\" id=\"{id}\"><details class=\"uk-disclosure fold\"><summary>{CHEVRON}<h2>{title}{n}</h2></summary>{body}</details></section>"
     )
 }
 

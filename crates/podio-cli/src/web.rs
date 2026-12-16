@@ -20,6 +20,7 @@ mod actions;
 pub(crate) mod auth;
 mod gates;
 mod http;
+mod kit;
 mod merge;
 pub(crate) mod merge_gh;
 mod merge_html;
