@@ -135,7 +135,7 @@ fn one_click(card: &Value) -> bool {
         || super::merge::ready_step(card).is_some()
 }
 
-fn informational(card: &Value) -> bool {
+pub(super) fn informational(card: &Value) -> bool {
     s(card, "kind") == "stale"
 }
 

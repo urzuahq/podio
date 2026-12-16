@@ -2,10 +2,11 @@
 (() => {
   let me = null;
   const $ = (s, el = document) => el.querySelector(s);
+  const BASE = document.body.dataset.base || "";
   const session = {
-    get(k) { try { return sessionStorage.getItem(k); } catch (_) { return null; } },
-    set(k, v) { try { sessionStorage.setItem(k, v); } catch (_) {} },
-    del(k) { try { sessionStorage.removeItem(k); } catch (_) {} },
+    get(k) { try { return sessionStorage.getItem(BASE + k); } catch (_) { return null; } },
+    set(k, v) { try { sessionStorage.setItem(BASE + k, v); } catch (_) {} },
+    del(k) { try { sessionStorage.removeItem(BASE + k); } catch (_) {} },
   };
   const parse = (s, d) => { try { const v = JSON.parse(s); return v == null ? d : v; } catch (_) { return d; } };
   const THEMES = ["auto", "dark", "light"];
@@ -145,7 +146,7 @@
   async function post(path, body) {
     const headers = { "Content-Type": "application/json", "X-Podio": "1" };
     if (me && me.csrf) headers["X-Podio-Csrf"] = me.csrf;
-    const r = await fetch(path, { method: "POST", headers, body: JSON.stringify(body), credentials: "same-origin" });
+    const r = await fetch(BASE + path, { method: "POST", headers, body: JSON.stringify(body), credentials: "same-origin" });
     let out = {};
     try { out = await r.json(); } catch (_) { out = { error: "no answer" }; }
     return { ok: r.ok, status: r.status, out };
@@ -370,7 +371,7 @@
   }
   async function whoami() {
     try {
-      const r = await fetch("/whoami", { credentials: "same-origin" });
+      const r = await fetch(BASE + "/whoami", { credentials: "same-origin" });
       me = await r.json();
     } catch (_) { me = null; }
     renderAuth();
@@ -550,7 +551,7 @@
     if (diffs.has(key)) return fill(diffs.get(key));
     box.replaceChildren(el("div", { class: "muted" }, "Loading…"));
     try {
-      const r = await fetch("/diff?todo=" + encodeURIComponent(d.dataset.todo), { credentials: "same-origin", cache: "no-store" });
+      const r = await fetch(BASE + "/diff?todo=" + encodeURIComponent(d.dataset.todo), { credentials: "same-origin", cache: "no-store" });
       const out = await r.json();
       if (!r.ok) return fill({ error: out.error || "HTTP " + r.status });
       if (out.head !== d.dataset.head) return fill({ error: "the card moved to another head; reload" });
@@ -640,9 +641,21 @@
     pending = true;
     settle();
   }
-  async function check() {
+  async function tabCounts() {
+    if (!$("#tabs")) return;
     try {
-      const r = await fetch("/cards.json", { cache: "no-store", credentials: "same-origin" });
+      const r = await fetch("/tabs.json", { cache: "no-store", credentials: "same-origin" });
+      if (!r.ok) return;
+      for (const t of (await r.json()).tabs) {
+        const el = document.querySelector(`[data-tab-count="${CSS.escape(t.scope)}"]`);
+        if (el) { el.textContent = String(t.count); el.setAttribute("aria-label", `${t.count} need you`); }
+      }
+    } catch (_) {}
+  }
+  async function check() {
+    tabCounts();
+    try {
+      const r = await fetch(BASE + "/cards.json", { cache: "no-store", credentials: "same-origin" });
       if (!r.ok) return false;
       onVersion((await r.json()).version);
       return true;
@@ -660,7 +673,7 @@
   }
   function listen() {
     if (!window.EventSource) return setDown(true);
-    es = new EventSource("/events");
+    es = new EventSource(BASE + "/events");
     es.addEventListener("open", () => {
       const again = down;
       setDown(false);
@@ -693,6 +706,7 @@
     setupSort();
     tick();
     setInterval(tick, 30000);
+    if ($("#tabs")) setInterval(tabCounts, 30000);
     const rb = $("#reload");
     if (rb) rb.onclick = reload;
     whoami().then(() => { restoreScroll(); session.del(SCROLL_KEY); });
