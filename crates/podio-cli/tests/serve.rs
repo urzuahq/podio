@@ -4855,6 +4855,211 @@ fn approve_on_an_approve_card_approves_and_settles_without_merging() {
     );
 }
 
+/// The Approve-all bar once the page lists it.
+fn approve_bar(s: &Server) -> Value {
+    for _ in 0..50 {
+        let bar = s.get("/cards.json").body["page"]["approve_all"][0].clone();
+        if bar.is_object() {
+            return bar;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("no Approve-all bar: {}", s.get("/cards.json").text)
+}
+
+/// Two Approve cards of class `standard` on `o/r#7` and `o/r#8`, and a task behind `#7` with
+/// its usage and measured spend.
+fn two_approve_cards(e: &Env) -> (i64, i64) {
+    github_pr(e, HEAD, "REVIEW_REQUIRED", false);
+    let first = merge_todo(e, 7, HEAD, "standard", &json!({"approve_only": true}));
+    let second = merge_todo(e, 8, HEAD, "standard", &json!({"approve_only": true}));
+    e.edit(|st| {
+        st.list_mut(Collection::Tasks)
+            .push(json!({"id": "T-1", "attempt": 1, "domain": "api",
+            "executor": "local", "rule": "receipts", "handle": "task/api", "state": "verified",
+            "deliverable": {"repo": "o/r", "pr": PR7, "head": HEAD}, "reviewer": null,
+            "payout_ref": null, "dispatched_at": "2026-12-10T00:00:00+00:00",
+            "updated": "2026-12-10T00:00:00+00:00"}));
+        st.list_mut(Collection::Usage)
+            .push(json!({"thread": "task/api", "domain": "api",
+            "task": "T-1", "session": "s-1", "msg_id": "m-1", "ts": "2026-12-10T00:00:00+00:00",
+            "model": "model-a", "input": 1200, "output": 300, "cache_read": 0,
+            "cache_write_5m": 0, "cache_write_1h": 0}));
+        st.list_mut(Collection::Spend)
+            .push(json!({"domain": "api", "amount": 0.75,
+            "what": "the task's session", "when": "2026-12-10T00:00:00+00:00", "measured": true,
+            "price_version": "p1", "session": "s-1"}));
+    });
+    (first, second)
+}
+
+#[test]
+fn approve_all_approves_each_card_under_one_policy_on_a_fresh_step_up_for_that_list() {
+    let e = Env::new();
+    e.ok("central", &["config", "set", "page.stepup_ttl", "24h"]);
+    let (first, second) = two_approve_cards(&e);
+    let (s, mut a) = signed_in(&e);
+    assert!(s.get("/whoami").body["stepped_up_until"].is_string());
+    checked_card(&s, &format!("todo:{first}"));
+    checked_card(&s, &format!("todo:{second}"));
+    let bar = approve_bar(&s);
+    let policy = bar["policy"].as_str().unwrap().to_string();
+    assert!(policy.starts_with("class standard: "), "{policy}");
+    assert_eq!(bar["items"].as_array().unwrap().len(), 2, "{bar}");
+
+    let page = s.get("/").text;
+    assert!(
+        page.contains("<uk-batch-approval class=\"uk-batch approve-batch\""),
+        "{page}"
+    );
+    assert!(
+        page.contains("<uk-hold-button duration=\"1500\">"),
+        "{page}"
+    );
+    let shown = policy.replace('\'', "&#39;");
+    assert!(
+        page.contains(&format!("Policy: <code>{shown}</code>")),
+        "{page}"
+    );
+    assert!(page.contains("Hold to approve all 2"), "{page}");
+    assert!(
+        page.contains("Cost and usage: $0.75 measured · tokens 1.2k in, 300 out (task T-1)"),
+        "the card shows the cost of the task behind its PR: {page}"
+    );
+
+    let body = json!({"items": bar["items"], "policy": policy, "card": bar["card"]});
+    step_up_refused(
+        &s.post("/approve-batch", body.clone()),
+        "the step-up window never covers a batch approval",
+    );
+    let items = bar["items"].as_array().unwrap();
+    let reordered = json!({"items": [items[1], items[0]], "policy": policy, "card": bar["card"]});
+    let r = s.post(
+        "/approve-batch",
+        s.step_up(&mut a, "/approve-batch", &reordered),
+    );
+    assert_eq!(r.status, 409, "a list the bar didn't show: {}", r.text);
+    let looser =
+        json!({"items": bar["items"], "policy": "class standard: anything", "card": bar["card"]});
+    let r = s.post(
+        "/approve-batch",
+        s.step_up(&mut a, "/approve-batch", &looser),
+    );
+    assert_eq!(r.status, 409, "a policy the bar didn't show: {}", r.text);
+    let mut stale = items.clone();
+    stale[0][2] = json!("todo:999@x");
+    let restamped = json!({"items": stale, "policy": policy, "card": bar["card"]});
+    let r = s.post(
+        "/approve-batch",
+        s.step_up(&mut a, "/approve-batch", &restamped),
+    );
+    assert_eq!(
+        r.status, 409,
+        "an item's card is part of the bar's id: {}",
+        r.text
+    );
+    assert!(!e.gh_calls().contains("event=APPROVE"), "{}", e.gh_calls());
+
+    let r = s.post("/approve-batch", s.step_up(&mut a, "/approve-batch", &body));
+    assert_eq!(r.status, 200, "{}", r.text);
+    let results = r.body["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2, "{}", r.text);
+    for x in results {
+        assert_eq!(x["status"], 200, "{x}");
+        assert_eq!(x["approved"], HEAD, "{x}");
+    }
+    assert_eq!(
+        results[0]["todo"],
+        items[0][0].to_string(),
+        "in the listed order"
+    );
+    let calls = e.gh_calls();
+    assert_eq!(calls.matches("event=APPROVE").count(), 2, "{calls}");
+    assert!(!calls.contains("pr merge"), "{calls}");
+    assert!(todo_of(&e, first)["done_at"].is_string());
+    assert!(todo_of(&e, second)["done_at"].is_string());
+    let batch = e.store().events(Some("approve.batch"), 0).unwrap();
+    assert_eq!(batch.len(), 1);
+    assert_eq!(batch[0].payload["policy"], policy.as_str());
+    assert_eq!(batch[0].payload["auth"], "passkey+stepup");
+    let done = e.store().events(Some("approve.done"), 0).unwrap();
+    assert_eq!(done.len(), 2);
+    assert!(done.iter().all(|d| d.payload["auth"] == "passkey+stepup"));
+
+    let mut trail = Value::Null;
+    for _ in 0..50 {
+        trail = s.get("/cards.json").body["page"]["approvals"].clone();
+        if trail.as_array().is_some_and(|t| t.len() == 2) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let trail = trail.as_array().expect("the approval trail");
+    assert_eq!(trail.len(), 2, "{trail:?}");
+    assert!(trail
+        .iter()
+        .all(|t| t["by"] == ME && t["kind"] == "approve.done"));
+    let page = s.get("/").text;
+    assert!(
+        page.contains("Who approved what <span class=\"count\">2</span>"),
+        "{page}"
+    );
+    assert!(
+        page.contains(&format!("<span class=\"uk-audit__who\">{ME}</span>")),
+        "{page}"
+    );
+}
+
+#[test]
+fn approve_all_refuses_an_item_whose_checks_went_red_and_approves_the_rest() {
+    let e = Env::new();
+    let (first, second) = two_approve_cards(&e);
+    let (s, mut a) = signed_in(&e);
+    checked_card(&s, &format!("todo:{first}"));
+    checked_card(&s, &format!("todo:{second}"));
+    let bar = approve_bar(&s);
+    red_check(&e);
+    let body = json!({"items": bar["items"], "policy": bar["policy"], "card": bar["card"]});
+    let r = s.post("/approve-batch", s.step_up(&mut a, "/approve-batch", &body));
+    assert_eq!(r.status, 200, "{}", r.text);
+    for x in r.body["results"].as_array().unwrap() {
+        assert_eq!(x["status"], 409, "{x}");
+        assert_eq!(x["error"], "checks red: ci", "{x}");
+    }
+    assert!(!e.gh_calls().contains("event=APPROVE"), "{}", e.gh_calls());
+    assert!(todo_of(&e, first)["done_at"].is_null());
+    assert!(e
+        .store()
+        .events(Some("approve.done"), 0)
+        .unwrap()
+        .is_empty());
+
+    fs::remove_file(e.dir.join("gh/checks.json")).unwrap();
+    e.edit(|st| {
+        let t = st
+            .list_mut(Collection::Todos)
+            .iter_mut()
+            .find(|t| t["id"] == second)
+            .unwrap();
+        t["title"] = json!("Merge o/r#8, retitled");
+        t["edited"] = json!("2026-12-16T00:00:00+00:00");
+    });
+    let r = s.post("/approve-batch", s.step_up(&mut a, "/approve-batch", &body));
+    assert_eq!(r.status, 200, "{}", r.text);
+    let results = r.body["results"].as_array().unwrap();
+    let of = |id: i64| {
+        results
+            .iter()
+            .find(|x| x["todo"].as_str() == Some(id.to_string().as_str()))
+            .unwrap()
+    };
+    assert_eq!(of(first)["status"], 200, "{}", r.text);
+    assert_eq!(of(second)["status"], 409, "{}", r.text);
+    assert_eq!(of(second)["error"], "the card changed; reload the page");
+    assert_eq!(e.gh_calls().matches("event=APPROVE").count(), 1);
+    assert!(todo_of(&e, second)["done_at"].is_null());
+}
+
 #[test]
 fn merge_all_merges_the_ready_cards_in_the_listed_order() {
     let e = Env::new();
