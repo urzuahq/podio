@@ -4076,6 +4076,105 @@ fn merge_merges_at_the_pinned_head_as_central_and_settles_the_todo() {
     );
 }
 
+/// The review queue's part of the page: it ends where Merged and decided starts.
+fn queue_of(page: &str) -> &str {
+    let at = page
+        .find("<section class=\"review-queue\">")
+        .expect("a review queue");
+    let end = at + page[at..].find("data-key=\"sec:merged\"").unwrap();
+    &page[at..end]
+}
+
+fn attr(button: &str, name: &str) -> String {
+    let needle = format!("{name}=\"");
+    let at = button.find(&needle).unwrap() + needle.len();
+    button[at..at + button[at..].find('"').unwrap()].to_string()
+}
+
+#[test]
+fn the_review_queue_holds_every_domains_merge_cards_and_merges_only_at_the_pinned_head() {
+    let e = Env::new();
+    github_pr(&e, HEAD, "APPROVED", true);
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+    let other = merge_todo(&e, 8, HEAD, "standard", &json!({}));
+    e.edit(|st| {
+        for t in st.list_mut(Collection::Todos) {
+            if t["id"] == other {
+                t["domain"] = json!("web");
+            }
+        }
+        for p in st.list_mut(Collection::Prs) {
+            if p["number"] == 8 {
+                p["domain"] = json!("web");
+            }
+        }
+    });
+    e.thread("api", "domain", "here");
+    e.thread("web", "domain", "here");
+    e.store()
+        .append_event(
+            &Actor::Central,
+            "pr.review",
+            Some(PR7),
+            &json!({"url": PR7, "head": HEAD, "reviewer": "central", "verdict": "clean",
+                "findings": null, "at": "2026-12-10T00:00:00+00:00"}),
+        )
+        .unwrap();
+    let (s, mut a) = signed_in(&e);
+    checked_card(&s, &format!("todo:{id}"));
+    checked_card(&s, &format!("todo:{other}"));
+    let c = card_of(&s, &format!("todo:{id}"));
+    assert_eq!(c["review"]["verdict"], "clean", "{c}");
+    let page = s.get("/").text;
+    let q = queue_of(&page);
+    assert_eq!(q.matches("<div class=\"uk-review\" ").count(), 2, "{q}");
+    for dom in ["api", "web"] {
+        assert!(q.contains(&format!("data-domain=\"{dom}\"")), "{dom}: {q}");
+    }
+    assert!(
+        q.contains("<strong>2 to review</strong><span>2 ready to merge · 2 domains</span>"),
+        "{q}"
+    );
+    assert!(q.contains("uk-review__verdict\">Ready to merge<"), "{q}");
+    assert!(q.contains("data-risk=\"low\""), "{q}");
+    assert!(q.contains("Reviewed clean by central at aaaaaaa"), "{q}");
+    assert!(q.contains("class=\"uk-pr\" data-pr=\"ready\""), "{q}");
+    assert!(
+        q.contains("<section class=\"uk-prpanel uk-prpanel--wide\" data-pr=\"ready\">"),
+        "{q}"
+    );
+    assert!(
+        q.find("uk-evidence").unwrap() < q.find("Diff at aaaaaaa").unwrap(),
+        "{q}"
+    );
+
+    let b = merge_button(q, id, "merge").expect("the card's own Merge in the queue");
+    assert_eq!(attr(&b, "data-head"), HEAD, "{b}");
+    let card = attr(&b, "data-card");
+    assert_eq!(card, s.card_id(&format!("todo:{id}")), "{b}");
+    let todo = attr(&b, "data-todo");
+    let moved = json!({"todo": todo, "override": false, "head": "b".repeat(40), "card": card});
+    let r = s.post("/merge", s.step_up(&mut a, "/merge", &moved));
+    assert_eq!(r.status, 409, "another head: {}", r.text);
+    assert!(!e.gh_calls().contains("pr merge"), "{}", e.gh_calls());
+
+    let body =
+        json!({"todo": todo, "override": false, "head": attr(&b, "data-head"), "card": card});
+    step_up_refused(
+        &s.post("/merge", body.clone()),
+        "merge from the queue, no step-up",
+    );
+    let r = s.post("/merge", s.step_up(&mut a, "/merge", &body));
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert!(
+        e.gh_calls().contains(&format!(
+            "pr merge {PR7} --squash --match-head-commit {HEAD}\n"
+        )),
+        "{}",
+        e.gh_calls()
+    );
+}
+
 #[test]
 fn merge_refuses_another_head_red_checks_and_a_closed_repo() {
     let e = Env::new();

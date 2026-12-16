@@ -1140,6 +1140,7 @@ fn page_at(
         h.push_str(&super::inbox::inbox(&cards, now));
     }
     h.push_str("</section>");
+    h.push_str(&super::queue::queue(&cards, now));
     let _ = write!(
         h,
         "<section><details class=\"uk-disclosure fold\" data-key=\"sec:merged\" open><summary>{CHEVRON}<h2>Merged and decided <span class=\"count\">{}</span></h2></summary><p class=\"muted\">since {}</p><ul class=\"list\">",
