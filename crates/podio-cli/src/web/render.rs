@@ -477,8 +477,7 @@ fn judge_html(j: &Value) -> String {
             "The judge would allow this (shadow: it still waits on you)".to_string()
         }
         "allow" => "The judge allowed this, but applying it failed".to_string(),
-        "ask" => "The judge escalated this to you".to_string(),
-        _ => "The judge refused to allow this, so it waits on you".to_string(),
+        _ => "The judge escalated this to you".to_string(),
     };
     let mut reasons: Vec<String> = j["reasons"]
         .as_array()
@@ -1308,15 +1307,12 @@ mod tests {
         };
         let h = card_html(
             &card(
-                json!({"kind": "refuse", "mode": "on", "command": "urzua judge",
+                json!({"kind": "escalate", "mode": "on", "command": "dak judge edit",
             "reasons": [".github/workflows/ci.yml: not a <version-only> update"]}),
             ),
             0,
         );
-        assert!(
-            h.contains("The judge refused to allow this, so it waits on you"),
-            "{h}"
-        );
+        assert!(h.contains("The judge escalated this to you"), "{h}");
         assert!(h.contains("not a &lt;version-only&gt; update"), "{h}");
         assert!(h.contains("data-action=\"apply\""), "{h}");
         let h = card_html(

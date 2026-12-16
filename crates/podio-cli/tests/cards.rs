@@ -367,9 +367,9 @@ fn a_repo_without_config_may_only_add_one() {
         .contains("by the bootstrap rule Apply may only touch .podio/config.yml and .garita/config.yaml until it has one; this patch also touches src/a.txt"));
 }
 
-/// A repo whose `page.apply_judge` runs `bin/judge` in `mode`, and that judge: it prints `report`
-/// (with `@SHA@` replaced by the sha256 of the first path's content) and exits `code`.
-fn judged(e: &Env, mode: &str, report: &str, code: i32) {
+/// A repo whose `page.apply_judge` runs `bin/judge` in `mode`: that judge keeps each input it
+/// is given in `bin/judge.inputs`, prints `answer` and exits `code`.
+fn judged(e: &Env, mode: &str, answer: &str, code: i32) {
     fs::write(
         e.dir.join("home/.gitconfig"),
         "[user]\n\tname = Judge Test\n\temail = judge@example.com\n",
@@ -378,23 +378,21 @@ fn judged(e: &Env, mode: &str, report: &str, code: i32) {
     let judge = e.dir.join("bin/judge");
     fs::write(
         &judge,
-        format!(
-            "#!/bin/sh\nq=$(cat)\nprintf '%s' \"$q\" > \"$0.query\"\nc=$(printf '%s' \"$q\" | sed 's/.*\"content\":\"\\([^\"]*\\)\".*/\\1/' | base64 -d | sha256sum | cut -d' ' -f1)\nprintf '%s' '{report}' | sed \"s/@SHA@/$c/\"\nexit {code}\n"
-        ),
+        format!("#!/bin/sh\ncat >> \"$0.inputs\"\necho >> \"$0.inputs\"\nprintf '%s\\n' '{answer}'\nexit {code}\n"),
     )
     .unwrap();
     fs::set_permissions(&judge, fs::Permissions::from_mode(0o755)).unwrap();
     let cfg = format!(
-        "page:\n  apply: true\n  apply_judge:\n    command: \"{}\"\n    mode: {mode}\n",
+        "page:\n  apply: true\n  apply_judge:\n    command: \"{} edit\"\n    mode: {mode}\n",
         judge.display()
     );
     e.repo("web", Some(&cfg));
 }
 
-const ALLOW: &str = r#"{"status":"ok","blocking":false,"findings":[],"verdict":{"schema":1,"kind":"allow","bound":[{"path":"docs/notes.md","sha256":"@SHA@"}],"base":null,"person":null,"whom":[],"why":[],"reasons":[]}}"#;
-const REFUSE: &str = r#"{"status":"fail","blocking":true,"findings":[],"verdict":{"schema":1,"kind":"refuse","bound":[],"base":null,"person":null,"whom":[],"why":[],"reasons":[{"rule":"harness.protected-paths","path":"docs/notes.md","message":"not a version-only update"}]}}"#;
+const ALLOW: &str = r#"{"verdict":"allow","reason":"ci-pin: only moves the urzua pin to 0.4.30"}"#;
+const ESCALATE: &str = r#"{"verdict":"escalate","reason":"needs-person: not a version update"}"#;
 
-fn add_apply(e: &Env) -> Value {
+fn add_apply(e: &Env, patch: &str) -> Value {
     e.ok(
         &[
             "todo",
@@ -405,26 +403,39 @@ fn add_apply(e: &Env) -> Value {
             "notes",
             "-",
         ],
-        &new_file("docs/notes.md"),
+        patch,
     )
+}
+
+fn inputs(e: &Env) -> Vec<Value> {
+    fs::read_to_string(e.dir.join("bin/judge.inputs"))
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
 }
 
 #[test]
 fn a_judges_allow_applies_the_patch_and_files_no_card() {
     let e = Env::new();
     judged(&e, "on", ALLOW, 0);
-    let added = add_apply(&e);
+    let added = add_apply(&e, &new_file("docs/notes.md"));
     let commit = added["applied"]["commit"].as_str().unwrap().to_string();
     assert_eq!(added["applied"]["branch"], "notes");
-    // The judge was asked RFC-7's judge query about the bytes the patch leaves, at the base.
-    let q: Value =
-        serde_json::from_str(&fs::read_to_string(e.dir.join("bin/judge.query")).unwrap()).unwrap();
-    assert_eq!(q["query"], "judge");
-    assert_eq!(
-        q["paths"],
-        json!([{"path": "docs/notes.md", "content": "eAo="}])
-    );
-    assert_eq!(q["base"].as_str().unwrap().len(), 40);
+    // The judge was given urzua.judge/1 for the path: no text before, the patch's text after.
+    let q = &inputs(&e)[0];
+    assert_eq!(q["schema"], "urzua.judge/1");
+    assert_eq!(q["path"], "docs/notes.md");
+    assert_eq!(q["actor"], "agent");
+    assert_eq!(q["before"], Value::Null);
+    assert_eq!(q["after"], "x\n");
+    assert!(q["diff"]
+        .as_str()
+        .unwrap()
+        .starts_with("diff --git a/docs/notes.md"));
+    assert_eq!(q["repo"]["head"].as_str().unwrap().len(), 40);
+    assert_eq!(q["repo"]["remote"], "https://github.com/acme/web");
     // Pushed to the branch, as the domain's podio, saying the judge let it through.
     let origin = e.dir.join("origins/acme/web.git");
     let log = Command::new("git")
@@ -437,8 +448,7 @@ fn a_judges_allow_applies_the_patch_and_files_no_card() {
     assert!(log.starts_with(&commit), "{log}");
     assert!(log.contains("Applied-on-judge: todo "), "{log}");
     // The task is settled, so no Apply card waits on the person.
-    let todos = e.ok(&["todo", "list"], "");
-    assert_eq!(todos, json!([]));
+    assert_eq!(e.ok(&["todo", "list"], ""), json!([]));
     let all = e.ok(&["todo", "list", "--all"], "");
     assert_eq!(all[0]["done_via"], "judge");
     assert_eq!(all[0]["apply"]["judge"]["kind"], "allow");
@@ -447,31 +457,37 @@ fn a_judges_allow_applies_the_patch_and_files_no_card() {
 #[test]
 fn an_escalation_is_an_apply_card_with_the_judges_reason() {
     let e = Env::new();
-    judged(&e, "on", REFUSE, 1);
-    let added = add_apply(&e);
+    judged(&e, "on", ESCALATE, 0);
+    let patch = format!("{}{}", new_file("docs/a.md"), new_file("docs/b.md"));
+    let added = add_apply(&e, &patch);
     assert!(added.get("applied").is_none(), "{added}");
+    // One input per path, and each path's reason on the card.
+    assert_eq!(inputs(&e).len(), 2);
     let todos = e.ok(&["todo", "list"], "");
     let j = &todos[0]["apply"]["judge"];
-    assert_eq!(j["kind"], "refuse");
+    assert_eq!(j["kind"], "escalate");
     assert_eq!(
         j["reasons"],
-        json!(["docs/notes.md: harness.protected-paths: not a version-only update"])
+        json!([
+            "docs/a.md: needs-person: not a version update",
+            "docs/b.md: needs-person: not a version update"
+        ])
     );
     assert!(todos[0].get("done_at").is_none());
 }
 
 #[test]
 fn an_allow_that_doesnt_hold_is_escalated_and_shadow_only_shows_it() {
-    // An exit that disagrees with `allow` is read as `refuse` (RFC-7's reader rules).
+    // An allow with a non-zero exit is not an allow.
     let e = Env::new();
-    judged(&e, "on", ALLOW, 1);
-    add_apply(&e);
+    judged(&e, "on", ALLOW, 2);
+    add_apply(&e, &new_file("docs/notes.md"));
     let todos = e.ok(&["todo", "list"], "");
-    assert_eq!(todos[0]["apply"]["judge"]["kind"], "refuse");
+    assert_eq!(todos[0]["apply"]["judge"]["kind"], "escalate");
     // Shadow: the allow is kept on the card, and the person still applies it.
     let e = Env::new();
     judged(&e, "shadow", ALLOW, 0);
-    let added = add_apply(&e);
+    let added = add_apply(&e, &new_file("docs/notes.md"));
     assert!(added.get("applied").is_none(), "{added}");
     let todos = e.ok(&["todo", "list"], "");
     assert_eq!(todos[0]["apply"]["judge"]["kind"], "allow");

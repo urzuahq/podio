@@ -1,36 +1,31 @@
-//! The Apply judge (`page.apply_judge`): before a domain's patch becomes an Apply card, a judge
-//! that speaks the agent CLI contract's RFC-7 (`urzua judge`, the decision agent kit's
-//! `judge edit`) is asked about the bytes the patch leaves. `allow` lets the domain's own podio
-//! apply it; anything else is an Apply card that shows why.
+//! The Apply judge (`page.apply_judge`), urzuahq decision 4282 and central's answers in reply to
+//! 4311. Before a domain's patch becomes an Apply card, a judge that reads urzua's
+//! `urzua.judge/1` schema (the decision agent kit's `dak judge edit`) is asked about each path the
+//! patch touches, once per path. Only when every path is `allow` may the domain's own podio apply
+//! it; anything else is an Apply card that shows why.
 
 use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
-use base64::Engine;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 
-use super::github::run_bounded_input;
+use super::github::{gh_read, run_bounded_input};
 use crate::proof::tool_env;
 
-/// The judge's ceiling: a model-backed judge takes up to 30 s per call (the kit's own timeout),
-/// and a reader treats no answer in time as `refuse`.
-const JUDGE_TIMEOUT: Duration = Duration::from_secs(120);
+/// One path's ceiling. urzua's harness gives the judge 10 s; podio allows more, since a slow
+/// answer here only delays a card.
+const JUDGE_TIMEOUT: Duration = Duration::from_secs(30);
 /// The most of a reason kept on the card.
 const REASON_MAX: usize = 600;
+/// The schema `dak judge edit` reads.
+pub(crate) const SCHEMA: &str = "urzua.judge/1";
 
 /// Whether an `allow` applies the patch (`on`) or only shows on the card (`shadow`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Mode {
     Shadow,
     On,
-}
-
-impl Judge {
-    pub(crate) fn mode_str(&self) -> &'static str {
-        self.mode.as_str()
-    }
 }
 
 impl Mode {
@@ -79,14 +74,22 @@ pub(crate) fn parse(page: &serde_json::Map<String, Value>) -> Result<Option<Judg
     }
 }
 
-/// What the patch leaves at each path: its bytes, or None when the patch deletes it.
-pub(crate) type Leaves = Vec<(String, Option<Vec<u8>>)>;
+/// One path of the patch: its bytes at the base and after the patch (None when absent), and the
+/// patch's section for it.
+pub(crate) struct Edit {
+    pub path: String,
+    pub before: Option<Vec<u8>>,
+    pub after: Option<Vec<u8>>,
+    pub diff: String,
+}
 
-fn sha256_hex(b: &[u8]) -> String {
-    Sha256::digest(b)
-        .iter()
-        .map(|x| format!("{x:02x}"))
-        .collect()
+/// What the judge is told about the repo and urzua, the same for every path of one patch.
+pub(crate) struct Context<'a> {
+    pub root: &'a str,
+    pub head: &'a str,
+    pub remote: &'a str,
+    pub urzua_version: Option<String>,
+    pub released: Vec<String>,
 }
 
 fn clip(s: &str) -> String {
@@ -99,20 +102,85 @@ fn clip(s: &str) -> String {
     out
 }
 
-/// The RFC-7 judge query for the bytes the patch leaves, judged at commit `base`.
-pub(crate) fn query(base: &str, leaves: &[(String, Vec<u8>)]) -> Value {
-    let b64 = base64::engine::general_purpose::STANDARD;
-    let paths: Vec<Value> = leaves
-        .iter()
-        .map(|(p, bytes)| json!({"path": p, "content": b64.encode(bytes)}))
-        .collect();
-    json!({"schema": 1, "query": "judge", "base": base, "person": null, "paths": paths})
+/// The patch's section for `file`: from its `diff --git` line to the next one.
+pub(crate) fn file_diff(patch: &str, file: &str) -> String {
+    let (a, b) = (format!(" a/{file} "), format!(" b/{file}"));
+    let mut out = String::new();
+    let mut on = false;
+    for ln in patch.split_inclusive('\n') {
+        if ln.starts_with("diff --git ") {
+            let head = ln.trim_end();
+            on = head.contains(&a) || head.ends_with(&b);
+        }
+        if on {
+            out.push_str(ln);
+        }
+    }
+    out
 }
 
-/// The verdict as the card keeps it.
-fn verdict(kind: &str, reasons: Vec<String>, judge: &Judge, base: &str) -> Value {
+fn text_of(b: Option<&Vec<u8>>) -> Option<Value> {
+    match b {
+        None => Some(Value::Null),
+        Some(b) => String::from_utf8(b.clone()).ok().map(Value::String),
+    }
+}
+
+/// The `urzua.judge/1` input for one path. `harness_update` says the installed urzua writes no
+/// such file until `urzua harness update --dry-run` reports what it would write (MILE-392).
+pub(crate) fn input(edit: &Edit, ctx: &Context<'_>) -> Result<Value, String> {
+    let (Some(before), Some(after)) = (text_of(edit.before.as_ref()), text_of(edit.after.as_ref()))
+    else {
+        return Err(format!("{} is not UTF-8 text", edit.path));
+    };
+    let mut v = json!({
+        "schema": SCHEMA,
+        "path": edit.path,
+        "tool": "Edit",
+        "actor": "agent",
+        "repo": {"root": ctx.root, "head": ctx.head, "remote": ctx.remote},
+        "gate": null,
+        "before": before,
+        "after": after,
+        "diff": edit.diff,
+        "released_versions": ctx.released,
+    });
+    if let Some(ver) = &ctx.urzua_version {
+        v["urzua_version"] = json!(ver);
+        v["harness_update"] =
+            json!({"version": ver, "writes_path": false, "content": null, "after_matches": false});
+    }
+    Ok(v)
+}
+
+/// Reads one answer: `allow` only for exit 0 and `{"verdict": "allow"}`; anything else escalates
+/// with the judge's reason, or with what went wrong.
+pub(crate) fn read_answer(ok: bool, stdout: &str, stderr: &str) -> Result<(), String> {
+    let answer: Option<Value> = serde_json::from_str(stdout.trim())
+        .ok()
+        .filter(Value::is_object);
+    let Some(a) = answer else {
+        let tail = stderr.trim();
+        return Err(if tail.is_empty() {
+            "the judge gave no answer".into()
+        } else {
+            format!("the judge gave no answer: {tail}")
+        });
+    };
+    let verdict = a.get("verdict").and_then(Value::as_str).unwrap_or("");
+    let reason = a.get("reason").and_then(Value::as_str).unwrap_or("").trim();
+    match (ok, verdict) {
+        (true, "allow") => Ok(()),
+        (false, "allow") => Err("the judge said allow but exited non-zero".into()),
+        (_, v) if reason.is_empty() => Err(format!("the judge's verdict is {v:?}, with no reason")),
+        (_, _) => Err(reason.to_string()),
+    }
+}
+
+/// The verdict as the card keeps it: `allow`, or `escalate` with one reason per path.
+fn verdict(reasons: Vec<String>, judge: &Judge, base: Option<&str>) -> Value {
     json!({
-        "kind": kind,
+        "kind": if reasons.is_empty() { "allow" } else { "escalate" },
         "reasons": reasons,
         "command": judge.command,
         "mode": judge.mode.as_str(),
@@ -121,212 +189,95 @@ fn verdict(kind: &str, reasons: Vec<String>, judge: &Judge, base: &str) -> Value
     })
 }
 
-fn causes(v: &Value) -> Vec<String> {
-    v.as_array()
-        .into_iter()
-        .flatten()
-        .map(|c| {
-            let msg = c
-                .get("message")
-                .and_then(Value::as_str)
-                .or_else(|| c.as_str())
-                .unwrap_or("");
-            let rule = c.get("rule").and_then(Value::as_str);
-            let path = c.get("path").and_then(Value::as_str);
-            let mut s = String::new();
-            if let Some(p) = path {
-                s.push_str(p);
-                s.push_str(": ");
-            }
-            if let Some(r) = rule.filter(|r| !msg.contains(r)) {
-                s.push_str(r);
-                s.push_str(": ");
-            }
-            s.push_str(if msg.is_empty() { "(no message)" } else { msg });
-            clip(&s)
-        })
+/// The verdict for a patch podio could not put to the judge.
+pub(crate) fn unjudged(judge: &Judge, base: Option<&str>, why: &str) -> Value {
+    verdict(vec![clip(why)], judge, base)
+}
+
+/// The released urzua versions, newest first, from GitHub; empty when GitHub won't say, which
+/// leaves the judge nothing to match a version update against, so it escalates.
+pub(crate) fn released_urzua() -> Vec<String> {
+    let (ok, so, _) = gh_read(&[
+        "api",
+        "repos/urzuahq/urzua/releases?per_page=50",
+        "--jq",
+        ".[] | select(.draft | not) | select(.prerelease | not) | .tag_name",
+    ]);
+    if !ok {
+        return Vec::new();
+    }
+    so.lines()
+        .map(|t| t.trim().trim_start_matches('v').to_string())
+        .filter(|v| is_version(v))
         .collect()
 }
 
-/// Reads a judge report by RFC-7 §2's reader rules: anything the rules don't accept as a
-/// well-formed `allow` for exactly these bytes is `refuse`, with why. Returns the kind
-/// (`allow`, `ask`, `refuse`) and its reasons.
-pub(crate) fn read_report(
-    exit: Option<i32>,
-    stdout: &str,
-    stderr: &str,
-    asked: &[(String, Vec<u8>)],
-) -> (&'static str, Vec<String>) {
-    let refuse = |why: String| ("refuse", vec![clip(&why)]);
-    let Ok(report @ Value::Object(_)) = serde_json::from_str::<Value>(stdout.trim()) else {
-        let tail = stderr.trim();
-        return refuse(match (exit, tail.is_empty()) {
-            (None, true) => "the judge didn't answer".to_string(),
-            (None, false) => format!("the judge didn't answer: {tail}"),
-            (Some(c), true) => format!("the judge's answer is not one JSON object (exit {c})"),
-            (Some(c), false) => {
-                format!("the judge's answer is not one JSON object (exit {c}): {tail}")
-            }
-        });
-    };
-    if report.get("status").and_then(Value::as_str) == Some("not-run") {
-        let kinds = report
-            .get("error_kinds")
-            .map(Value::to_string)
-            .unwrap_or_default();
-        let mut why = vec![format!("the judge did not run {kinds}").trim().to_string()];
-        why.extend(causes(&report["findings"]));
-        return ("refuse", why.into_iter().map(|w| clip(&w)).collect());
-    }
-    let v = &report["verdict"];
-    if v.get("schema").and_then(Value::as_u64) != Some(1) {
-        return refuse("the judge's verdict is missing or not schema 1".into());
-    }
-    let kind = match v.get("kind").and_then(Value::as_str) {
-        Some("allow") => "allow",
-        Some("ask") => "ask",
-        Some("refuse") => "refuse",
-        other => return refuse(format!("the judge's verdict kind {other:?} is unknown")),
-    };
-    let blocking = report.get("blocking").and_then(Value::as_bool);
-    let agrees = match kind {
-        "allow" => exit == Some(0) && blocking == Some(false),
-        _ => exit == Some(1) && blocking == Some(true),
-    };
-    if !agrees {
-        return refuse(format!(
-            "the judge's exit {exit:?} and blocking {blocking:?} disagree with its verdict {kind}"
-        ));
-    }
-    let empty = |k: &str| v.get(k).and_then(Value::as_array).is_none_or(Vec::is_empty);
-    match kind {
-        "allow" => {
-            if !(empty("whom") && empty("why") && empty("reasons")) {
-                return refuse("the judge's allow carries whom, why or reasons".into());
-            }
-            let mut bound: Vec<(String, String)> = v["bound"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|b| {
-                    (
-                        b.get("path")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string(),
-                        b.get("sha256")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string(),
-                    )
-                })
-                .collect();
-            bound.sort();
-            let mut want: Vec<(String, String)> = asked
-                .iter()
-                .map(|(p, b)| (p.clone(), sha256_hex(b)))
-                .collect();
-            want.sort();
-            if bound != want {
-                return refuse(
-                    "the judge's allow is not bound to exactly the paths and bytes asked".into(),
-                );
-            }
-            ("allow", vec![])
-        }
-        "ask" => {
-            let mut why = causes(&v["why"]);
-            let whom: Vec<String> = v["whom"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|w| w.get("group").and_then(Value::as_str))
-                .map(str::to_string)
-                .collect();
-            if !whom.is_empty() {
-                why.push(format!("needs a person in {}", whom.join(", ")));
-            }
-            if why.is_empty() {
-                why.push("the judge asks for a person".into());
-            }
-            ("ask", why)
-        }
-        _ => {
-            let why = causes(&v["reasons"]);
-            if why.is_empty() {
-                ("refuse", vec!["the judge refused without a reason".into()])
-            } else {
-                ("refuse", why)
-            }
-        }
-    }
-}
-
-/// Asks the judge about what the patch leaves at `base`, in the checkout `cwd`. A deletion
-/// can't be put to an RFC-7 judge (it judges bytes a write leaves), so it is never allowed.
-pub(crate) fn run(judge: &Judge, cwd: &Path, base: &str, leaves: Leaves) -> Value {
-    let deleted: Vec<&str> = leaves
-        .iter()
-        .filter(|(_, b)| b.is_none())
-        .map(|(p, _)| p.as_str())
-        .collect();
-    if !deleted.is_empty() {
-        return verdict(
-            "refuse",
-            vec![format!(
-                "the patch deletes {}; a judge is only asked about files a patch leaves",
-                deleted.join(", ")
-            )],
-            judge,
-            base,
-        );
-    }
-    let asked: Vec<(String, Vec<u8>)> = leaves
-        .into_iter()
-        .filter_map(|(p, b)| b.map(|b| (p, b)))
-        .collect();
-    let Some(argv) = shlex::split(&judge.command).filter(|a| !a.is_empty()) else {
-        return verdict(
-            "refuse",
-            vec!["page.apply_judge.command is not a command line".into()],
-            judge,
-            base,
-        );
-    };
-    let mut cmd = Command::new(&argv[0]);
-    cmd.args(&argv[1..]).current_dir(cwd);
+/// The installed urzua's version, from `urzua --version`.
+pub(crate) fn urzua_version() -> Option<String> {
+    let mut cmd = Command::new("urzua");
+    cmd.arg("--version");
     tool_env(&mut cmd);
-    let input = query(base, &asked).to_string().into_bytes();
-    let (exit, out, err) = run_judge(cmd, input);
-    let (kind, reasons) = read_report(exit, &out, &err, &asked);
-    verdict(kind, reasons, judge, base)
+    let (ok, so, _) = run_bounded_input(cmd, Duration::from_secs(10), None);
+    let v = so
+        .split_whitespace()
+        .nth(1)?
+        .trim_start_matches('v')
+        .to_string();
+    (ok && is_version(&v)).then_some(v)
 }
 
-/// Runs the judge; its exit code (None when it timed out or didn't start), stdout and stderr.
-fn run_judge(cmd: Command, input: Vec<u8>) -> (Option<i32>, String, String) {
-    let (ok, out, err) = run_bounded_input(cmd, JUDGE_TIMEOUT, Some(input));
-    if ok {
-        return (Some(0), out, err);
+fn is_version(v: &str) -> bool {
+    let core = v.split(['-', '+']).next().unwrap_or("");
+    let parts: Vec<&str> = core.split('.').collect();
+    parts.len() == 3
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Asks the judge about each path, in the checkout `cwd`; one path not allowed escalates the patch.
+pub(crate) fn run(judge: &Judge, cwd: &Path, ctx: &Context<'_>, edits: &[Edit]) -> Value {
+    let Some(argv) = shlex::split(&judge.command).filter(|a| !a.is_empty()) else {
+        return unjudged(
+            judge,
+            Some(ctx.head),
+            "page.apply_judge.command is not a command line",
+        );
+    };
+    let mut reasons = Vec::new();
+    for e in edits {
+        let res = input(e, ctx).and_then(|q| {
+            let mut cmd = Command::new(&argv[0]);
+            cmd.args(&argv[1..]).current_dir(cwd);
+            tool_env(&mut cmd);
+            let (ok, out, err) =
+                run_bounded_input(cmd, JUDGE_TIMEOUT, Some(q.to_string().into_bytes()));
+            read_answer(ok, &out, &err)
+        });
+        if let Err(why) = res {
+            let why = if why.starts_with(&e.path) {
+                why
+            } else {
+                format!("{}: {why}", e.path)
+            };
+            reasons.push(clip(&why));
+        }
     }
-    // run_bounded_input reports a timeout or a failed start in stderr with no stdout; a judge
-    // that answered `ask` or `refuse` exits 1 with its report on stdout.
-    let exit = if out.trim().is_empty() { None } else { Some(1) };
-    (exit, out, err)
+    verdict(reasons, judge, Some(ctx.head))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn asked() -> Vec<(String, Vec<u8>)> {
-        vec![(".github/workflows/ci.yml".into(), b"on: push\n".to_vec())]
-    }
-
-    fn allow_report(sha: &str) -> String {
-        json!({"status": "ok", "blocking": false, "findings": [],
-            "verdict": {"schema": 1, "kind": "allow", "bound": [{"path": ".github/workflows/ci.yml", "sha256": sha}],
-                "base": null, "person": null, "whom": [], "why": [], "reasons": []}})
-        .to_string()
+    fn ctx() -> Context<'static> {
+        Context {
+            root: "/w/r",
+            head: "0123456789012345678901234567890123456789",
+            remote: "https://github.com/o/r",
+            urzua_version: Some("0.4.30".into()),
+            released: vec!["0.4.30".into(), "0.4.29".into()],
+        }
     }
 
     #[test]
@@ -334,9 +285,9 @@ mod tests {
         let page = |v: Value| v.as_object().cloned().unwrap_or_default();
         assert_eq!(parse(&page(json!({}))), Ok(None));
         assert_eq!(
-            parse(&page(json!({"apply_judge": {"command": "urzua judge"}}))),
+            parse(&page(json!({"apply_judge": {"command": "dak judge edit"}}))),
             Ok(Some(Judge {
-                command: "urzua judge".into(),
+                command: "dak judge edit".into(),
                 mode: Mode::Shadow
             }))
         );
@@ -354,7 +305,7 @@ mod tests {
             Ok(None)
         );
         for bad in [
-            json!({"apply_judge": "urzua judge"}),
+            json!({"apply_judge": "dak judge edit"}),
             json!({"apply_judge": {"command": ""}}),
             json!({"apply_judge": {"command": "j", "mode": "yes"}}),
             json!({"apply_judge": {"command": "j", "allow": true}}),
@@ -364,66 +315,75 @@ mod tests {
     }
 
     #[test]
-    fn the_query_is_rfc7_with_the_bytes_the_patch_leaves() {
-        let q = query("a".repeat(40).as_str(), &asked());
-        assert_eq!(q["schema"], 1);
-        assert_eq!(q["query"], "judge");
-        assert_eq!(q["person"], Value::Null);
-        assert_eq!(q["paths"][0]["path"], ".github/workflows/ci.yml");
-        assert_eq!(q["paths"][0]["content"], "b246IHB1c2gK");
-        assert_eq!(q.as_object().map(serde_json::Map::len), Some(5));
+    fn each_path_is_one_urzua_judge_input() {
+        let e = Edit {
+            path: ".github/workflows/ci.yml".into(),
+            before: Some(b"uses: urzuahq/urzua-action@v0.4.29\n".to_vec()),
+            after: Some(b"uses: urzuahq/urzua-action@v0.4.30\n".to_vec()),
+            diff: "diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\n".into(),
+        };
+        let q = input(&e, &ctx()).unwrap_or_default();
+        assert_eq!(q["schema"], "urzua.judge/1");
+        assert_eq!(q["path"], ".github/workflows/ci.yml");
+        assert_eq!(q["actor"], "agent");
+        assert_eq!(q["before"], "uses: urzuahq/urzua-action@v0.4.29\n");
+        assert_eq!(q["repo"]["head"], ctx().head);
+        assert_eq!(q["released_versions"], json!(["0.4.30", "0.4.29"]));
+        assert_eq!(q["urzua_version"], "0.4.30");
+        assert_eq!(q["harness_update"]["writes_path"], false);
+        let new = Edit {
+            before: None,
+            after: Some(b"x\n".to_vec()),
+            ..e
+        };
+        assert_eq!(
+            input(&new, &ctx()).unwrap_or_default()["before"],
+            Value::Null
+        );
+        let binary = Edit {
+            path: "a.bin".into(),
+            before: None,
+            after: Some(vec![0xff, 0xfe]),
+            diff: String::new(),
+        };
+        assert!(input(&binary, &ctx()).is_err());
     }
 
     #[test]
-    fn only_a_well_formed_allow_for_exactly_these_bytes_is_allow() {
-        let sha = sha256_hex(b"on: push\n");
+    fn a_file_diff_is_its_own_section_of_the_patch() {
+        let patch = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\ndiff --git a/y b/y\n--- a/y\n+++ b/y\n@@ -1 +1 @@\n-c\n+d\n";
         assert_eq!(
-            read_report(Some(0), &allow_report(&sha), "", &asked()).0,
-            "allow"
+            file_diff(patch, "y"),
+            "diff --git a/y b/y\n--- a/y\n+++ b/y\n@@ -1 +1 @@\n-c\n+d\n"
         );
-        // Bound to other bytes, a wrong exit, or not blocking-consistent: refuse.
-        assert_eq!(
-            read_report(Some(0), &allow_report(&"0".repeat(64)), "", &asked()).0,
-            "refuse"
-        );
-        assert_eq!(
-            read_report(Some(1), &allow_report(&sha), "", &asked()).0,
-            "refuse"
-        );
-        assert_eq!(read_report(None, "", "timed out", &asked()).0, "refuse");
-        assert_eq!(read_report(Some(0), "ok", "", &asked()).0, "refuse");
-        let not_run =
-            json!({"status": "not-run", "error_kinds": ["usage"], "findings": []}).to_string();
-        assert_eq!(read_report(Some(2), &not_run, "", &asked()).0, "refuse");
+        assert!(file_diff(patch, "x").ends_with("+b\n"));
     }
 
     #[test]
-    fn an_escalation_keeps_the_judges_reasons() {
-        let ask = json!({"status": "fail", "blocking": true,
-            "verdict": {"schema": 1, "kind": "ask", "bound": [], "whom": [{"group": "maintainers", "source": "urzua"}],
-                "why": [{"rule": "status.decider-group-needed", "path": "docs/adr/ADR-1.md", "message": "needs a decider"}], "reasons": []}})
-        .to_string();
-        let (kind, why) = read_report(Some(1), &ask, "", &asked());
-        assert_eq!(kind, "ask");
+    fn only_an_allow_with_exit_zero_is_allow() {
         assert_eq!(
-            why,
-            vec![
-                "docs/adr/ADR-1.md: status.decider-group-needed: needs a decider".to_string(),
-                "needs a person in maintainers".to_string(),
-            ]
+            read_answer(true, r#"{"verdict":"allow","reason":"ci-pin: ok"}"#, ""),
+            Ok(())
         );
-        let refuse = json!({"status": "fail", "blocking": true,
-            "verdict": {"schema": 1, "kind": "refuse", "bound": [], "whom": [], "why": [],
-                "reasons": [{"rule": "harness.protected-paths", "path": ".github/workflows/ci.yml", "message": "not a version-only update"}]}})
-        .to_string();
-        let (kind, why) = read_report(Some(1), &refuse, "", &asked());
-        assert_eq!(kind, "refuse");
         assert_eq!(
-            why,
-            vec![
-                ".github/workflows/ci.yml: harness.protected-paths: not a version-only update"
-                    .to_string()
-            ]
+            read_answer(
+                true,
+                r#"{"verdict":"escalate","reason":"needs-person: a changed command"}"#,
+                ""
+            ),
+            Err("needs-person: a changed command".into())
         );
+        assert!(read_answer(false, r#"{"verdict":"allow","reason":"x"}"#, "").is_err());
+        assert!(read_answer(true, "allow", "").is_err());
+        assert!(read_answer(false, "", "usage").is_err_and(|e| e.contains("usage")));
+        assert!(read_answer(true, r#"{"verdict":"refuse"}"#, "").is_err());
+    }
+
+    #[test]
+    fn released_versions_are_plain_semver() {
+        assert!(is_version("0.4.30"));
+        assert!(is_version("1.2.3-rc.1"));
+        assert!(!is_version("0.4"));
+        assert!(!is_version("latest"));
     }
 }

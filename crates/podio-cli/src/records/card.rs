@@ -841,7 +841,8 @@ pub(super) fn parse_apply(args: &[String]) -> Res<Value> {
     Ok(ap)
 }
 
-/// Asks the repo's judge about the patch at the branch's tip (else the default branch's).
+/// Asks the repo's judge about each path of the patch at the branch's tip (else the default
+/// branch's), in `urzua.judge/1`.
 fn judge_patch(
     j: &super::judge::Judge,
     path: &Path,
@@ -852,20 +853,48 @@ fn judge_patch(
 ) -> Value {
     let base = match apply_base(path, branch, default) {
         Ok((base, _)) => base,
-        Err(e) => {
-            return json!({"kind": "refuse", "reasons": [format!("can't read the base: {e}")],
-                "command": j.command, "mode": j.mode_str(), "base": null, "at": super::common::now()})
-        }
+        Err(e) => return super::judge::unjudged(j, None, &format!("can't read the base: {e}")),
     };
     if let Some(e) = patch_applies(path, &base, patch) {
-        return json!({"kind": "refuse", "reasons": [e], "command": j.command,
-            "mode": j.mode_str(), "base": base, "at": super::common::now()});
+        return super::judge::unjudged(j, Some(&base), &e);
     }
-    let leaves = files
+    let remote = origin_of(path)
+        .map(|r| format!("https://github.com/{r}"))
+        .unwrap_or_default();
+    let root = shown(path);
+    let ctx = super::judge::Context {
+        root: &root,
+        head: &base,
+        remote: &remote,
+        urzua_version: super::judge::urzua_version(),
+        released: super::judge::released_urzua(),
+    };
+    let edits: Vec<super::judge::Edit> = files
         .iter()
-        .map(|f| (f.clone(), patched_bytes(path, &base, patch, f)))
+        .map(|f| super::judge::Edit {
+            path: f.clone(),
+            before: blob(path, &format!("{base}:{f}"), None),
+            after: patched_bytes(path, &base, patch, f),
+            diff: super::judge::file_diff(patch, f),
+        })
         .collect();
-    super::judge::run(j, path, &base, leaves)
+    super::judge::run(j, path, &ctx, &edits)
+}
+
+/// A blob's bytes (`<commit>:<path>`, or `:<path>` in `index`), or None when there is none.
+fn blob(path: &Path, spec: &str, index: Option<&Path>) -> Option<Vec<u8>> {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
+        .arg(path)
+        .args(["cat-file", "blob", spec])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    if let Some(i) = index {
+        cmd.env("GIT_INDEX_FILE", i);
+    }
+    tool_env(&mut cmd);
+    let o = cmd.output().ok()?;
+    o.status.success().then_some(o.stdout)
 }
 
 /// `file`'s bytes after the patch is applied to `base`, or None when the patch leaves no file there.
@@ -889,17 +918,7 @@ fn patched_bytes(path: &Path, base: &str, patch: &str, file: &str) -> Option<Vec
             return None;
         }
     }
-    let mut cmd = Command::new("git");
-    cmd.arg("-C")
-        .arg(path)
-        .args(["cat-file", "blob"])
-        .arg(&show)
-        .env("GIT_INDEX_FILE", &index)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    tool_env(&mut cmd);
-    let o = cmd.output().ok()?;
-    o.status.success().then_some(o.stdout)
+    blob(path, &show, Some(&index))
 }
 
 fn sha256_hex(b: &[u8]) -> String {
