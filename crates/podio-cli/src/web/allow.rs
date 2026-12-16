@@ -253,8 +253,11 @@ pub(super) fn watch(app: &App, did: &mut Vec<Value>) {
         let by = py_str(rule.get("by"));
         let key = format!("{ALLOW_PREFIX}approve.{class}");
         let stamp = stamp(&key);
-        // An attempt that didn't approve is retried, but no more than once per ten minutes.
-        if !merge::due(merge::scoped(app, &format!("allow-try:{id}@{head}")), 600) {
+        // An attempt that didn't approve is retried every 4 watch periods (two minutes live).
+        if !merge::due(
+            merge::scoped(app, &format!("allow-try:{id}@{head}")),
+            merge::await_every() * 4,
+        ) {
             continue;
         }
         let out = merge::approve_todo_now(app, &id, &by, Some(head), &Auth::policy(&stamp));
