@@ -456,11 +456,50 @@ fn apply_html(card: &Value, ap: &Value) -> String {
         })
         .collect();
     format!(
-        "<p class=\"muted\">Applies to <code class=\"uk-code-inline\">{}</code>{at}{new}:</p><ul class=\"files\">{}</ul>{}{}",
+        "{}<p class=\"muted\">Applies to <code class=\"uk-code-inline\">{}</code>{at}{new}:</p><ul class=\"files\">{}</ul>{}{}",
+        judge_html(&ap["judge"]),
         esc(s(ap, "branch")),
         files.join(""),
         diff_html(s(ap, "patch")),
         last_try(check)
+    )
+}
+
+/// What the repo's Apply judge said, first on the card: why it escalated to the person, or (in
+/// shadow mode) that it would have applied the patch itself.
+fn judge_html(j: &Value) -> String {
+    let Some(kind) = j.get("kind").and_then(Value::as_str) else {
+        return String::new();
+    };
+    let shadow = s(j, "mode") == "shadow";
+    let head = match kind {
+        "allow" if shadow => {
+            "The judge would allow this (shadow: it still waits on you)".to_string()
+        }
+        "allow" => "The judge allowed this, but applying it failed".to_string(),
+        "ask" => "The judge escalated this to you".to_string(),
+        _ => "The judge refused to allow this, so it waits on you".to_string(),
+    };
+    let mut reasons: Vec<String> = j["reasons"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|r| format!("<li>{}</li>", esc(r)))
+        .collect();
+    if let Some(e) = j.get("apply_error").and_then(Value::as_str) {
+        reasons.push(format!("<li>{}</li>", esc(e)));
+    }
+    let list = if reasons.is_empty() {
+        String::new()
+    } else {
+        format!("<ul class=\"judge-reasons\">{}</ul>", reasons.join(""))
+    };
+    format!(
+        "<div class=\"judge\" data-judge=\"{}\"><p><strong>{}</strong> <span class=\"muted\">(<code class=\"uk-code-inline\">{}</code>)</span></p>{list}</div>",
+        esc(kind),
+        esc(&head),
+        esc(s(j, "command"))
     )
 }
 
@@ -1257,6 +1296,46 @@ mod tests {
             "{blocked}"
         );
         assert!(!card_html(&card(Value::Null), 0).contains("data-action=\"accept\""));
+    }
+
+    #[test]
+    fn an_apply_card_shows_why_the_judge_escalated_it() {
+        let card = |judge: Value| {
+            json!({"id": "todo:2@d", "subject": "todo:2", "kind": "todo", "title": "Apply",
+                "actions": ["apply"], "apply": {"repo": "/w/r", "branch": "b", "sha256": "ab",
+                "files": [".github/workflows/ci.yml"], "patch": "", "judge": judge},
+                "apply_check": {"ok": true, "head": "0123456789abcdef0123456789abcdef01234567"}})
+        };
+        let h = card_html(
+            &card(
+                json!({"kind": "refuse", "mode": "on", "command": "urzua judge",
+            "reasons": [".github/workflows/ci.yml: not a <version-only> update"]}),
+            ),
+            0,
+        );
+        assert!(
+            h.contains("The judge refused to allow this, so it waits on you"),
+            "{h}"
+        );
+        assert!(h.contains("not a &lt;version-only&gt; update"), "{h}");
+        assert!(h.contains("data-action=\"apply\""), "{h}");
+        let h = card_html(
+            &card(json!({"kind": "allow", "mode": "shadow", "command": "j", "reasons": []})),
+            0,
+        );
+        assert!(h.contains("would allow this (shadow"), "{h}");
+        let h = card_html(
+            &card(
+                json!({"kind": "allow", "mode": "on", "command": "j", "reasons": [],
+            "apply_error": "push failed"}),
+            ),
+            0,
+        );
+        assert!(
+            h.contains("applying it failed") && h.contains("push failed"),
+            "{h}"
+        );
+        assert!(!card_html(&card(Value::Null), 0).contains("class=\"judge\""));
     }
 
     #[test]

@@ -14,6 +14,20 @@
         "apply": {
           "type": "boolean"
         },
+        "apply_judge": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["command"],
+          "properties": {
+            "command": {
+              "type": "string",
+              "minLength": 1
+            },
+            "mode": {
+              "enum": ["shadow", "on", "off"]
+            }
+          }
+        },
         "merge_approval_checks": {
           "type": "array",
           "items": {

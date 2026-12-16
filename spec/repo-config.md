@@ -9,6 +9,9 @@ page:
   merge: true                        # the Merge button may merge this repo's PRs
   merge_approval_checks: [records]   # optional: required checks red only until the person approves
   apply: true                        # the Apply button may commit stored patches to working branches
+  apply_judge:                       # optional: a judge decides which patches skip the Apply card
+    command: "urzua judge"           # an RFC-7 judge: one judge query on stdin, one judge report on stdout
+    mode: shadow                     # shadow (the default): show the verdict on the card; on: an allow applies it
   accept:                            # the Accept button may accept decision records here
     check: "urzua check {record}"    # optional: runs in the record's worktree before the commit
     prepare: "urzua index --apply"   # optional: runs before the check; may change files only beside the records
@@ -43,6 +46,19 @@ A list of check names or globs (fnmatch, case-sensitive: `*` any run, `?` one ch
 
 - touches nothing but `.podio/config.yml` and the risk-class config;
 - and, when the file already exists, changes it only by adding `page.apply: true`. The page parses the file before and after and refuses any other difference.
+
+## `page.apply_judge`
+
+A judge that decides, before `podio todo add|set --apply` files an Apply card, whether the person needs to see the patch at all (urzuahq decision 4282). Read only while `page.apply` is `true`, from the default branch like the rest of the file, so a branch can't change its own judge.
+
+- `command` is a command line run in the repo's checkout. It must speak the agent CLI contract's RFC-7 judge query: podio writes `{schema: 1, query: "judge", base, person: null, paths}` on stdin, `base` being the full commit the patch applies to (the branch's tip on origin, else the default branch's) and `paths` each file the patch leaves with `content`, the standard base64 of its full bytes. `urzua judge` and the decision agent kit's `judge edit` both answer it.
+- `mode`: `shadow` (the default) runs the judge and shows its verdict on the Apply card, which still waits on the person; `on` also lets an `allow` apply the patch with no card; `off` is the same as leaving the key out.
+
+podio reads the report by RFC-7's reader rules, so the verdict is `allow` only when the judge exits 0 with `blocking: false`, a `verdict` of schema 1 and kind `allow` with empty `whom`, `why` and `reasons`, and `bound` naming exactly the paths asked, each with the sha256 of the bytes podio sent. Anything else escalates: `ask` and `refuse` with the judge's `why` or `reasons`, and a `not-run`, a timeout (120 s), output that isn't one JSON object, or a disagreeing exit code as `refuse`, with what went wrong. A patch that deletes or renames a file is never put to the judge and always escalates, since a judge rules on the bytes a write leaves.
+
+The verdict is kept on the card as `apply.judge` (`kind`, `reasons`, `command`, `mode`, `base`, `at`), and the page shows it first: why the judge escalated, or in shadow mode that it would have allowed the patch. With `mode: on` and an `allow`, the domain's podio commits the patch at `base` exactly as Apply does (same worktree, file and config checks, with `page.accept.check`, a parent of `base` and a fast-forward push without local hooks), with an `Applied-on-judge` trailer, and settles the task done with `done_via: judge` and `done_auth: judge:allow`. `apply.done` (or `apply.failed`) is logged by `kit/apply-judge` with `via: judge` and `auth: judge:allow`, so it appears in "Who approved what". If that apply fails, for example because the branch moved after the judge read it, the error is kept as `apply.judge.apply_error` and the card stays for the person. `todo add` prints `applied: {commit, branch, repo}` or `apply_error`.
+
+Neither mode ever merges: the branch's PR still goes through its class's gates and Merge card. Bootstrap patches (above) are never judged.
 
 ## `page.accept`
 

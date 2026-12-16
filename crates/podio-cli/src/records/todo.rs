@@ -1,4 +1,4 @@
-use podio_state::Collection;
+use podio_state::{Actor, Collection};
 use serde_json::{json, Map, Value};
 
 use super::common::{
@@ -321,8 +321,102 @@ pub(super) fn run(verb: Verb, ctx: &Ctx) -> Res {
         }
         Verb::List { .. } => unreachable!(),
     })?;
+    let result = judged_apply(ctx, result)?;
     out(&result);
     Ok(())
+}
+
+/// When the judge allowed a stored patch (`page.apply_judge` with `mode: on`), the domain's own
+/// podio applies it at the head the judge read and settles the task, so no Apply card waits on
+/// the person. Anything else leaves the Apply card, which shows the judge's reasons; a failed
+/// apply is kept on the card as `judge.apply_error` and the card stays for the person.
+fn judged_apply(ctx: &Ctx, result: Value) -> Res<Value> {
+    let Some(id) = result.get("id").cloned() else {
+        return Ok(result);
+    };
+    let t = super::read(ctx)?
+        .list(Collection::Todos)?
+        .into_iter()
+        .find(|t| t.get("id") == Some(&id));
+    let Some(t) = t else {
+        return Ok(result);
+    };
+    let ap = &t["apply"];
+    if !todo_open(&t)
+        || ap["judge"]["kind"] != "allow"
+        || ap["judge"]["mode"] != "on"
+        || ap["judge"].get("apply_error").is_some()
+    {
+        return Ok(result);
+    }
+    let by = super::actor(ctx)?.to_string();
+    let tid = py_str(t.get("id"));
+    let title = py_str(t.get("title"));
+    let applied = card::run_judged_apply(ap, &title, &tid, &by);
+    let (commit, error) = match &applied {
+        Ok(a) => (Some(a.commit.clone()), None),
+        Err(e) => (None, Some(e.clone())),
+    };
+    let key = format!("{}:{}", py_str(ap.get("repo")), py_str(ap.get("branch")));
+    let payload = json!({"todo": tid, "by": by, "via": "judge", "auth": "judge:allow",
+        "judge": ap["judge"]["command"], "sha256": ap["sha256"], "head": ap["judge"]["base"],
+        "files": ap["files"], "commit": commit, "error": error});
+    let kind = if error.is_some() {
+        "apply.failed"
+    } else {
+        "apply.done"
+    };
+    if let Err(e) = ctx.open().and_then(|s| {
+        s.append_event(
+            &Actor::Kit("apply-judge".into()),
+            kind,
+            Some(&key),
+            &payload,
+        )
+        .map_err(|e| e.to_string())
+    }) {
+        eprintln!("podio: can't log {kind}: {e}");
+    }
+    let mut res = result;
+    let sha = ap["sha256"].clone();
+    match applied {
+        Ok(done) => {
+            let short: String = done.commit.chars().take(7).collect();
+            let line = format!(
+                "the judge allowed it; applied {} file(s) in {short}, pushed to {} without local push hooks (CI runs the checks)",
+                done.files, done.branch
+            );
+            super::write(ctx, |st, _| {
+                let i = find(st, Collection::Todos, "id", &tid, "todo")?;
+                let t = &mut st.list_mut(Collection::Todos)[i];
+                if t["apply"]["sha256"] != sha || !todo_open(t) {
+                    return Ok(());
+                }
+                let when = now();
+                let o = obj(t);
+                o.insert("done_at".into(), json!(when));
+                o.insert("done_via".into(), json!("judge"));
+                o.insert("done_auth".into(), json!("judge:allow"));
+                push_note(t, &json!({"when": when, "via": "judge", "text": line}));
+                log_change(st, &format!("Applied on the judge's allow: {title}."));
+                Ok(())
+            })?;
+            res["applied"] =
+                json!({"commit": done.commit, "branch": done.branch, "repo": done.repo});
+        }
+        Err(e) => {
+            super::write(ctx, |st, _| {
+                let i = find(st, Collection::Todos, "id", &tid, "todo")?;
+                let t = &mut st.list_mut(Collection::Todos)[i];
+                if t["apply"]["sha256"] == sha {
+                    t["apply"]["judge"]["apply_error"] = json!(e);
+                }
+                Ok(())
+            })?;
+            res["apply_error"] = json!(e);
+        }
+    }
+    Ok(res)
 }
 
 /// Files the Merge card for a confirmed outsourced task, as `todo add --merge <url>@<head>` does,
