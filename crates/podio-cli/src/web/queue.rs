@@ -61,14 +61,18 @@ fn pr_state(card: &Value) -> (&'static str, &'static str) {
     }
     let m = &card["merge"];
     let c = &card["merge_check"];
-    let at_head = |k: &str| m[k].is_object() && m[k]["head"] == m["head"];
+    let at_head =
+        |k: &str| m[k].is_object() && !s(m, "head").is_empty() && s(&m[k], "head") == s(m, "head");
     if (at_head("rate_limited") && is_set(m["rate_limited"].get("failed")))
         || (at_head("awaiting") && is_set(m["awaiting"].get("failed")))
     {
         return ("failing", "failed");
     }
-    if at_head("queued") || at_head("auto") || at_head("awaiting") {
+    if at_head("queued") || at_head("auto") {
         return ("pending", "landing");
+    }
+    if at_head("awaiting") {
+        return ("pending", "approved");
     }
     if at_head("rate_limited") {
         return ("pending", "queued");
@@ -150,7 +154,8 @@ fn verdict(card: &Value) -> String {
     }
     let m = &card["merge"];
     let c = &card["merge_check"];
-    let at_head = |k: &str| m[k].is_object() && m[k]["head"] == m["head"];
+    let at_head =
+        |k: &str| m[k].is_object() && !s(m, "head").is_empty() && s(&m[k], "head") == s(m, "head");
     if at_head("rate_limited") {
         return match s(&m["rate_limited"], "failed") {
             "" => "Queued behind a GitHub limit".into(),
@@ -523,6 +528,11 @@ mod tests {
         let mut landing = merge("11", "api", "", &green());
         landing["merge"]["queued"] = json!({"head": "a".repeat(40), "at": "t", "by": "me"});
         let unread = merge("12", "api", "", &Value::Null);
+        let mut approved = merge("13", "api", "", &green());
+        approved["merge"]["awaiting"] = json!({"head": "a".repeat(40), "at": "t", "by": "me"});
+        let mut unbound = merge("14", "api", "", &green());
+        unbound["merge"]["head"] = Value::Null;
+        unbound["merge"]["queued"] = json!({"at": "t", "by": "me"});
         for (c, st, word) in [
             (&ready, "ready", "ready"),
             (&red, "failing", "failing"),
@@ -530,6 +540,8 @@ mod tests {
             (&blocked, "closed", "blocked"),
             (&landing, "pending", "landing"),
             (&unread, "pending", "not read"),
+            (&approved, "pending", "approved"),
+            (&unbound, "ready", "ready"),
         ] {
             let h = item(c, 0);
             let badge = format!("class=\"uk-pr\" data-pr=\"{st}\"");
