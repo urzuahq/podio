@@ -667,7 +667,8 @@
   const optionLabel = (o) => ($(".uk-option__label", o) || o).textContent.trim();
   function pickButton(row, opt) {
     const want = opt.dataset.pick;
-    return [...row.querySelectorAll("article button.act")].find((b) => b.dataset.action === want
+    const home = $("article", row) ? row : document.getElementById("review-" + row.dataset.id) || row;
+    return [...home.querySelectorAll("article button.act")].find((b) => b.dataset.action === want
       && !b.dataset.override && !b.dataset.overrideRed && !b.dataset.free
       && (want !== "answer" || b.dataset.reply === opt.dataset.reply)) || null;
   }

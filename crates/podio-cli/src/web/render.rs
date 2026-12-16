@@ -1148,6 +1148,7 @@ fn page_at(
         h.push_str(&super::attention::palette(&cards));
     }
     h.push_str("</section>");
+    h.push_str(&super::queue::queue(&cards, now));
     h.push_str(&super::attention::feed(status));
     let _ = write!(
         h,

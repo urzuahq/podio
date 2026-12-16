@@ -28,3 +28,4 @@ Review lives per agent today; one queue with the evidence first lets the person 
 > | Date | Change | Class |
 > |---|---|---|
 > | 2026-12-16 | Initial record as Planned, P2, target 2027-02-05, per urzuahq decision 4105 (the UI plan in message 4075). | **structural** |
+> | 2026-12-16 | Implemented on ui-kit v1.11.0, per decision 4246 (build it now): every Merge and gate card is also a kit review card in one review queue, with verdict, risk and evidence (the latest `pr.review`, required checks, gates) before the diff, a PR badge and a PR panel holding the card itself, so merging keeps its buttons, routes, pinned head, step-up and server guards. Spec: [page.md](../../spec/page.md) (Review queue). Tests in `crates/podio-cli/tests/serve.rs` and `src/web/queue.rs`. Status unchanged. | **substantive** |
