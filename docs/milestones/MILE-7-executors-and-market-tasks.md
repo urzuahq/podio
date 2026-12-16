@@ -3,7 +3,7 @@ Stable-Id: 01M9E9QMS8ZZ0EV91P3HSMWKCH
 Status: Done
 Phase: 8
 Track: rust-port
-Depends-on: MILE-3, MILE-5
+Depends-on: MILE-3
 Implements: RFC-4
 Target: 2026-12-23
 Priority: P1
@@ -38,3 +38,4 @@ A task agent is an outsourced subagent (RFC-4): domains hand tasks to whichever 
 > | 2026-12-16 | Audit, tests only. Bullet 1: `crates/podio-cli/tests/task_market.rs` `a_project_runs_the_task_as_a_review_gated_workflow` asserts the review settles, the payout is confirmed once and one Merge card is filed pinned to the reviewed head; `a_review_above_the_floor_verifies` and `accept_pays_a_review_loop_in_one_call` cover the floor and the one-call accept; `crates/podio-cli/tests/serve.rs` `approve_merge_approves_at_the_head_and_leaves_the_merge_to_the_watch` merges from such a card at exactly its head. Bullet 2: `a_reviewer_below_the_floor_is_never_accepted`, `a_payout_proposal_that_is_not_the_review_is_refused`, `accept_refuses_an_unexpected_payout_before_settling` and `a_moved_head_blocks_the_merge_card_and_the_payout`. Bullet 3: no dedicated test; the pending MILE-2 conformance run is its evidence. The outsourcing sweep's findings are not published, so they are not cited. Whether tests meet the bullets without a live run, which the 2026-12-11 entry asked for, is left to a decider. | **evidence** |
 > | 2026-12-16 | Done, per urzuahq decision 4052: the first two bullets count as met on the tests in the 2026-12-16 audit entry, with no live run; the outsourcing sweep's findings stay uncited. The third bullet is deferred to MILE-2, whose conformance run is its evidence, until 2026-12-20. | **substantive** |
 > | 2026-12-16 | The third bullet's waiver moves from deferred-to MILE-2 to scope changed by urzuahq decision 4246, which closed MILE-2 without the conformance run. | **substantive** |
+> | 2026-12-16 | MILE-5 leaves Depends-on: urzuahq decision 4246 made it WontDo. | **substantive** |
