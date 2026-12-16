@@ -4419,28 +4419,41 @@ fn approve_merge_approves_at_the_head_and_leaves_the_merge_to_the_watch() {
 }
 
 #[test]
-fn an_owed_approval_on_a_red_head_offers_approve_and_merge_and_merges_only_once_green() {
+fn an_owed_approval_on_an_undeclared_red_head_offers_no_button() {
     let e = Env::new();
     github_pr(&e, HEAD, "REVIEW_REQUIRED", false);
     red_check(&e);
-    {
-        let e = Env::new();
-        github_pr(&e, HEAD, "REVIEW_REQUIRED", false);
-        red_check(&e);
-        let plain = merge_todo(&e, 7, HEAD, "standard", &json!({}));
-        let (s, _) = signed_in(&e);
-        let c = checked_card(&s, &format!("todo:{plain}"));
-        assert_eq!(
-            c["merge_check"]["checks_red"],
-            json!(["ci"]),
-            "undeclared red: {c}"
-        );
-        let page = s.get("/").text;
-        assert!(
-            merge_button(&page, plain, "approve-merge").is_none(),
-            "{page}"
-        );
-    }
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+    let (s, _) = signed_in(&e);
+    let c = checked_card(&s, &format!("todo:{id}"));
+    assert_eq!(c["merge_check"]["checks_red"], json!(["ci"]), "{c}");
+    let page = s.get("/").text;
+    assert!(merge_button(&page, id, "approve-merge").is_none(), "{page}");
+}
+
+#[test]
+fn an_approve_only_card_with_running_checks_never_offers_merge_when_green() {
+    let e = Env::new();
+    github_pr(&e, HEAD, "REVIEW_REQUIRED", false);
+    fs::write(
+        e.dir.join("gh/checks.json"),
+        json!([{"name": "e2e", "state": "IN_PROGRESS", "bucket": "pending", "startedAt": "2026-12-10T00:00:00Z"}])
+            .to_string(),
+    )
+    .unwrap();
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({"approve_only": true}));
+    let (s, _) = signed_in(&e);
+    checked_card(&s, &format!("todo:{id}"));
+    let page = s.get("/").text;
+    assert!(merge_button(&page, id, "approve-merge").is_none(), "{page}");
+    assert!(!page.contains("Merge when green r#7"), "{page}");
+}
+
+#[test]
+fn a_declared_red_on_an_owed_approval_offers_approve_and_merge_which_never_merges_on_red() {
+    let e = Env::new();
+    github_pr(&e, HEAD, "REVIEW_REQUIRED", false);
+    red_check(&e);
     let (s, mut a) = signed_in(&e);
     let id = merge_todo(
         &e,
