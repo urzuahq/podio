@@ -650,11 +650,14 @@
     }
     if (hid) recount(list);
     const show = $("#show-cleared");
-    if (show && hid) {
-      show.hidden = false;
-      show.textContent = "Show cleared (" + hid + ")";
-      show.onclick = () => { saveCleared({}); reload(); };
-    }
+    const showCleared = () => {
+      const n = Object.keys(clearedMap()).filter((id) => rowOf(list, id) === null || rowOf(list, id).hidden).length;
+      if (!show) return;
+      show.hidden = !n;
+      show.textContent = "Show cleared (" + n + ")";
+    };
+    if (show) show.onclick = () => { saveCleared({}); reload(); };
+    showCleared();
     for (const a of list.querySelectorAll(".uk-peek article")) {
       a.addEventListener("keydown", (e) => {
         if (e.key === "Enter" || e.key === " ") e.stopPropagation();
@@ -666,7 +669,7 @@
       m[e.detail.id] = Date.now();
       saveCleared(m);
       clearing = e.detail.id;
-      setTimeout(() => recount(list));
+      setTimeout(() => { recount(list); showCleared(); });
     });
     list.addEventListener("uk-undo", () => {
       const row = clearing && rowOf(list, clearing);
@@ -677,6 +680,7 @@
       }
       clearing = null;
       recount(list);
+      showCleared();
       settle();
     });
     for (const ev of ["uk-remove", "uk-archive"]) list.addEventListener(ev, (e) => e.preventDefault());
