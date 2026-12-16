@@ -18,6 +18,16 @@ pub(crate) struct Args {
     /// page or file, or a type added with `publish.types.<type>.skill`; default from the path.
     #[arg(long = "type", value_name = "TYPE")]
     kind: Option<String>,
+    /// How long it stays up: a whole number and m, h or d (30m, 24h, 7d).
+    #[arg(long, value_name = "DURATION")]
+    expires: Option<String>,
+    /// private (tailnet only) or public (internet).
+    #[arg(long, value_parser = ["private", "public"])]
+    visibility: Option<String>,
+}
+
+fn setting(meta: &Map<String, Value>, key: &str) -> Value {
+    settings::resolve(key, None, meta).map_or_else(|_| settings::default_value(key), |r| r.value)
 }
 
 fn skill_of(meta: &Map<String, Value>, key: &str) -> Option<String> {
@@ -43,6 +53,10 @@ fn refuse(reason: String) -> ExitCode {
     ExitCode::from(3)
 }
 
+fn is_span(d: &str) -> bool {
+    d.ends_with(['m', 'h', 'd']) && settings::number(&Value::from(d)).is_some()
+}
+
 fn is_name(t: &str) -> bool {
     t.starts_with(|c: char| c.is_ascii_alphanumeric())
         && t.chars()
@@ -50,6 +64,11 @@ fn is_name(t: &str) -> bool {
 }
 
 pub(super) fn run(a: &Args, ctx: &Ctx) -> Res<ExitCode> {
+    if let Some(d) = a.expires.as_deref().filter(|d| !is_span(d)) {
+        return Ok(refuse(format!(
+            "{d:?} isn't a duration: use a whole number and m, h or d, like 30m, 24h or 7d"
+        )));
+    }
     let Ok(full) = std::fs::canonicalize(&a.path) else {
         return Ok(refuse(format!("{} doesn't exist", a.path)));
     };
@@ -71,6 +90,23 @@ pub(super) fn run(a: &Args, ctx: &Ctx) -> Res<ExitCode> {
             "no publish skill is set: podio config publish.skill=<skill> (or publish.types.{kind}.skill=<skill>)"
         )));
     };
-    out(&json!({"publish": {"skill": skill, "type": kind, "path": full.display().to_string()}}));
+    let visibility = a.visibility.clone().unwrap_or_else(|| {
+        setting(&meta, "publish.visibility")
+            .as_str()
+            .unwrap_or("private")
+            .to_string()
+    });
+    let expires = match &a.expires {
+        Some(d) => Value::from(d.as_str()),
+        None if visibility == "public" => setting(&meta, "publish.public_expires"),
+        None => setting(&meta, "publish.expires"),
+    };
+    out(&json!({"publish": {
+        "skill": skill,
+        "type": kind,
+        "path": full.display().to_string(),
+        "expires": expires,
+        "visibility": visibility,
+    }}));
     Ok(ExitCode::SUCCESS)
 }
