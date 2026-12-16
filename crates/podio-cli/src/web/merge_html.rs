@@ -448,6 +448,13 @@ pub(super) fn card(card: &Value) -> String {
         let _ = write!(h, "<div class=\"actions\">{b}</div>{err_line}");
         return h;
     }
+    let red = list(&c["checks_red"]);
+    let red_line = (!red.is_empty()).then(|| {
+        line(
+            "merge-error checks-red",
+            &format!("checks red: {}", red.join(", ")),
+        )
+    });
     let needs_approval = is_set(m.get("needs_approval")) || c["needs_approval"] == true;
     let green = when_green(m, Some(c));
     if needs_approval || green {
@@ -516,7 +523,9 @@ pub(super) fn card(card: &Value) -> String {
             h.push_str(&status);
         }
         h.push_str(&waits("Approval"));
-        if aw.is_none() || failed {
+        if let Some(r) = red_line.filter(|_| aw.is_none() || failed) {
+            h.push_str(&r);
+        } else if aw.is_none() || failed {
             let arm = format!(
                 "Tap again: {}{what} when green",
                 if needs_approval {
@@ -538,6 +547,7 @@ pub(super) fn card(card: &Value) -> String {
         return h;
     }
     let label = format!("Merge {what}");
+    let running = !list(&c["checks_running"]).is_empty();
     let main = button(
         card,
         "merge",
@@ -600,7 +610,14 @@ pub(super) fn card(card: &Value) -> String {
     }
     h.push_str(&via_line);
     h.push_str(&waits("Merge"));
-    let _ = write!(h, "<div class=\"actions\">{main}{anyway}</div>{err_line}");
+    if let Some(r) = red_line {
+        h.push_str(&r);
+    } else if running {
+        h.push_str(&line("merge-status checks-running", "checks running"));
+    } else {
+        let _ = write!(h, "<div class=\"actions\">{main}{anyway}</div>");
+    }
+    h.push_str(&err_line);
     h
 }
 

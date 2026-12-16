@@ -51,6 +51,7 @@ case "$1 $2" in
     *) n="${3##*/}"; if [ -e "$d/pr-$n.json" ]; then cat "$d/pr-$n.json"; else cat "$d/pr.json"; fi ;; esac; exit 0 ;;
   "pr list") [ -e "$d/prlist.json" ] && { cat "$d/prlist.json"; exit 0; }; echo '[]'; exit 0 ;;
   "api -X") echo '{}'; exit 0 ;;
+  "api --paginate") case "$*" in *rules/branches*) [ -e "$d/rules.fail" ] && { echo "gh: HTTP 502" >&2; exit 1; }; echo '[]'; exit 0 ;; esac ;;
 esac
 exit 2
 "#;
@@ -3976,6 +3977,10 @@ fn override_merges_with_admin_only_for_a_class_no_person_needs() {
     let r = s.post("/merge", s.step_up(&mut a, "/merge", &body));
     assert_eq!(r.status, 403, "a class needing a person: {}", r.text);
     assert!(
+        !s.get("/").text.contains("Merge anyway"),
+        "no override over a red check either"
+    );
+    assert!(
         r.body["error"]
             .as_str()
             .unwrap()
@@ -3989,6 +3994,13 @@ fn override_merges_with_admin_only_for_a_class_no_person_needs() {
     let r = s.post("/security/set", s.step_up(&mut a, "/security/set", &allow));
     assert_eq!(r.status, 200, "{}", r.text);
     let r = s.post("/merge", s.step_up(&mut a, "/merge", &body));
+    assert_eq!(r.status, 409, "never over a red check: {}", r.text);
+    assert_eq!(r.body["error"], "checks red: ci", "{}", r.text);
+    assert!(!e.gh_calls().contains("pr merge"));
+
+    fs::remove_file(e.dir.join("gh/checks.json")).unwrap();
+    github_pr(&e, HEAD, "CHANGES_REQUESTED", true);
+    let r = s.post("/merge", s.step_up(&mut a, "/merge", &body));
     assert_eq!(r.status, 200, "override_person_classes allow: {}", r.text);
     let calls = e.gh_calls();
     assert!(
@@ -3999,18 +4011,25 @@ fn override_merges_with_admin_only_for_a_class_no_person_needs() {
     );
     let ev = e.store().events(Some("merge.override"), 0).unwrap();
     assert_eq!(ev.len(), 1);
-    assert_eq!(ev[0].payload["unmet"], json!(["ci (failure)"]));
+    assert_eq!(
+        ev[0].payload["unmet"],
+        json!(["review (changes requested)"])
+    );
     assert!(todo_of(&e, guarded)["notes"][0]["text"]
         .as_str()
         .unwrap()
-        .contains("overriding: ci (failure)"));
+        .contains("overriding: review (changes requested)"));
 }
 
 #[test]
 fn override_is_offered_and_works_for_a_class_no_person_needs() {
     let e = Env::new();
-    github_pr(&e, HEAD, "APPROVED", true);
-    red_check(&e);
+    github_pr(&e, HEAD, "CHANGES_REQUESTED", true);
+    let pr = e.dir.join("gh/pr.json");
+    let own = fs::read_to_string(&pr)
+        .unwrap()
+        .replace("\"someone\"", "\"me\"");
+    fs::write(&pr, own).unwrap();
     let id = merge_todo(&e, 7, HEAD, "standard", &json!({}));
     let (s, mut a) = signed_in(&e);
     let c = checked_card(&s, &format!("todo:{id}"));
@@ -4020,6 +4039,97 @@ fn override_is_offered_and_works_for_a_class_no_person_needs() {
     let r = s.post("/merge", s.step_up(&mut a, "/merge", &body));
     assert_eq!(r.status, 200, "{}", r.text);
     assert!(e.gh_calls().contains("--admin"));
+}
+
+#[test]
+fn a_red_head_shows_checks_red_and_every_merge_path_refuses_without_calling_github() {
+    let e = Env::new();
+    github_pr(&e, HEAD, "APPROVED", true);
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+    let other = merge_todo(&e, 8, HEAD, "standard", &json!({}));
+    let (s, mut a) = signed_in(&e);
+    checked_card(&s, &format!("todo:{id}"));
+    checked_card(&s, &format!("todo:{other}"));
+    let bar = s.get("/cards.json").body["page"]["merge_all"].clone();
+    assert!(bar.is_object(), "both green: {bar}");
+
+    red_check(&e);
+    let body = json!({"items": bar["items"], "card": bar["card"]});
+    let r = s.post("/merge-batch", s.step_up(&mut a, "/merge-batch", &body));
+    assert_eq!(r.status, 200, "{}", r.text);
+    for x in r.body["results"].as_array().unwrap() {
+        assert_eq!(x["status"], 409, "{x}");
+        assert_eq!(x["error"], "checks red: ci", "{x}");
+    }
+    for over in [false, true] {
+        let body = merge_body(&s, id, HEAD, over);
+        let r = s.post("/merge", s.step_up(&mut a, "/merge", &body));
+        assert_eq!(r.status, 409, "override {over}: {}", r.text);
+        assert_eq!(r.body["error"], "checks red: ci", "{}", r.text);
+    }
+    let calls = e.gh_calls();
+    assert!(!calls.contains("pr merge"), "{calls}");
+    let failed = e.store().events(Some("merge.failed"), 0).unwrap();
+    assert_eq!(failed.len(), 4, "{failed:?}");
+    assert_eq!(failed[0].payload["error"], "checks red: ci");
+    assert!(todo_of(&e, id)["done_at"].is_null());
+
+    let c = checked_card(&s, &format!("todo:{id}"));
+    assert_eq!(c["merge_check"]["checks_red"], json!(["ci"]), "{c}");
+    let page = s.get("/").text;
+    assert!(page.contains("checks red: ci"), "{page}");
+    assert!(merge_button(&page, id, "merge").is_none(), "{page}");
+    assert!(!page.contains("Merge anyway"), "{page}");
+    assert!(s.get("/cards.json").body["page"]["merge_all"].is_null());
+}
+
+#[test]
+fn a_running_head_shows_checks_running_and_a_merge_is_refused() {
+    let e = Env::new();
+    github_pr(&e, HEAD, "APPROVED", true);
+    fs::write(
+        e.dir.join("gh/checks.json"),
+        json!([{"name": "e2e", "state": "IN_PROGRESS", "bucket": "pending", "startedAt": "2026-12-10T00:00:00Z"}])
+            .to_string(),
+    )
+    .unwrap();
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+    let (s, mut a) = signed_in(&e);
+    let c = checked_card(&s, &format!("todo:{id}"));
+    assert_eq!(c["merge_check"]["checks_running"], json!(["e2e"]), "{c}");
+    let page = s.get("/").text;
+    assert!(page.contains(">checks running<"), "{page}");
+    assert!(merge_button(&page, id, "merge").is_none(), "{page}");
+    assert!(!page.contains("Merge anyway"), "{page}");
+    for over in [false, true] {
+        let body = merge_body(&s, id, HEAD, over);
+        let r = s.post("/merge", s.step_up(&mut a, "/merge", &body));
+        assert_eq!(r.status, 409, "override {over}: {}", r.text);
+        assert_eq!(r.body["error"], "checks running: e2e", "{}", r.text);
+    }
+    assert!(!e.gh_calls().contains("pr merge"), "{}", e.gh_calls());
+    assert_eq!(e.store().events(Some("merge.failed"), 0).unwrap().len(), 2);
+}
+
+#[test]
+fn unreadable_branch_rules_refuse_a_merge() {
+    let e = Env::new();
+    github_pr(&e, HEAD, "APPROVED", true);
+    fs::write(e.dir.join("gh/rules.fail"), "").unwrap();
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+    let (s, mut a) = signed_in(&e);
+    let body = merge_body(&s, id, HEAD, true);
+    let r = s.post("/merge", s.step_up(&mut a, "/merge", &body));
+    assert_eq!(r.status, 409, "{}", r.text);
+    assert!(
+        r.body["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("can't read required checks"),
+        "{}",
+        r.text
+    );
+    assert!(!e.gh_calls().contains("pr merge"), "{}", e.gh_calls());
 }
 
 #[test]

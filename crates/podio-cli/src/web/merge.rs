@@ -35,7 +35,7 @@ const DIFFS_KEPT: usize = 50;
 
 static TRANSIENT: LazyLock<Regex> = LazyLock::new(|| {
     RegexBuilder::new(
-        r"base branch policy prohibits|required status check|is not mergeable: the merge commit cannot|still computing|can't read the PR's base|can't read \S+'s default branch",
+        r"base branch policy prohibits|required status check|is not mergeable: the merge commit cannot|still computing|checks running|can't read required checks|can't read the PR's base|can't read \S+'s default branch",
     )
     .case_insensitive(true)
     .build()
@@ -339,11 +339,27 @@ fn merge_todo_now(
     let Some(busy) = app.claim(&format!("merge:{id}")) else {
         return no(409, "a merge for this task is already running");
     };
-    let done = gh::run_merge(&mt.url, &mt.head, over, &page_cfg);
+    let done = gh::run_merge(&mt.url, &mt.head, over, &page_cfg, &stored_clears(&mt.m));
     drop(busy);
     forget_check(id);
     if let Some(base) = &done.stacked {
         return hold_stacked(app, id, login, &mt, base, auth.stamp);
+    }
+    if done.checks_refused {
+        let err = done.error.unwrap_or_default();
+        log_event(
+            app,
+            login,
+            "merge.failed",
+            &mt.url,
+            &json!({"todo": mt.t["id"], "head": mt.head, "by": login, "override": over,
+                    "step": "checks", "error": err}),
+        );
+        return (
+            409,
+            json!({"error": err, "waiting": done.req.waiting, "failing": done.req.failing,
+                   "blocked": done.req.blocked, "checks_refused": true}),
+        );
     }
     let unmet = done.req.unmet();
     if over && !unmet.is_empty() && done.req.blocked.is_empty() {
@@ -650,6 +666,16 @@ fn watch_rate_held(app: &App, did: &mut Vec<Value>) {
     }
 }
 
+/// The red-check patterns `podio ready --approval-clears` stored on the todo.
+fn stored_clears(m: &Value) -> Vec<String> {
+    m["approval_clears"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|x| x.as_str().map(str::to_string))
+        .collect()
+}
+
 fn stacked_why(base: &str) -> String {
     format!("stacked on {base}; merges after its base PR merges and GitHub retargets it")
 }
@@ -922,9 +948,25 @@ fn approve_merge_now(
     if status == 200 && matches!(stacked, Ok(None)) {
         let (via, _) = gh::merge_via(&mt.repo, text(&body, "base"), &page_cfg);
         if matches!(via.as_str(), "queue" | "auto-merge") {
-            let res = match gh::merge_method(&mt.repo) {
-                Ok(flag) => gh::hand_off(&mt.url, &mt.head, &via, flag),
-                Err(e) => Handoff::Refused(e),
+            let req = gh::requirements(&mt.url, &mt.head);
+            let clears = gh::approval_clears(&mt.url, &req, &stored_clears(&mt.m));
+            let res = match (
+                req.checks.refusal(&clears, true),
+                gh::merge_method(&mt.repo),
+            ) {
+                (Some(why), _) => {
+                    log_event(
+                        app,
+                        login,
+                        "merge.failed",
+                        &mt.url,
+                        &json!({"todo": mt.t["id"], "head": mt.head, "by": login,
+                                "step": "checks", "error": why, "then": "watch"}),
+                    );
+                    Handoff::Refused(why)
+                }
+                (None, Ok(flag)) => gh::hand_off(&mt.url, &mt.head, &via, flag),
+                (None, Err(e)) => Handoff::Refused(e),
             };
             handed = Some((via, res));
         }
@@ -1279,6 +1321,17 @@ fn check_of(m: &Value, req: &Req, scope: &str) -> Value {
     let head = text(m, "head").unwrap_or_default();
     let mut check = json!({"blocked": req.blocked, "waiting": req.waiting, "failing": req.failing,
                            "ok": req.ok, "at": now()});
+    let url = text(m, "url").unwrap_or_default();
+    let clears = gh::approval_clears(url, req, &stored_clears(m));
+    let red = req.checks.red_names(&clears);
+    if !red.is_empty() {
+        check["checks_red"] = json!(red);
+    }
+    let mut running = req.checks.running.clone();
+    running.extend(req.checks.unread.iter().map(|u| format!("{u} (unread)")));
+    if !running.is_empty() {
+        check["checks_running"] = json!(running);
+    }
     let pr = &req.pr;
     let at_head = pr["headRefOid"] == head;
     let approves = !is_set(m.get("approve_only")) && at_head;
@@ -1431,7 +1484,8 @@ pub(super) fn ready_step(c: &Value) -> Option<&'static str> {
     {
         return None;
     }
-    if check["blocked"].as_array().is_some_and(|b| !b.is_empty()) {
+    if check["blocked"].as_array().is_some_and(|b| !b.is_empty()) || is_set(check.get("checks_red"))
+    {
         return None;
     }
     let gated = c["gates"]
