@@ -721,7 +721,11 @@
     const badge = $("#attn-badge");
     const palette = $("uk-command-palette");
     const rows = () => (list ? [...list.querySelectorAll(".uk-session")] : []);
-    const count = () => rows().filter((r) => r.hasAttribute("data-needs") && !r.hidden).length;
+    // A filter hides rows too, so only a cleared id takes a row out of the count.
+    const count = () => {
+      const gone = clearedMap();
+      return rows().filter((r) => r.hasAttribute("data-needs") && !gone[r.dataset.id]).length;
+    };
     function update() {
       const n = count();
       document.title = (n ? "(" + n + ") " : "") + document.title.replace(/^\(\d+\) /, "");
@@ -732,6 +736,7 @@
       }
     }
     if (list) new MutationObserver(update).observe(list, { subtree: true, childList: true, attributes: true, attributeFilter: ["hidden"] });
+    if (list) for (const ev of ["uk-clear", "uk-undo"]) list.addEventListener(ev, () => setTimeout(update));
     update();
     if (!palette || !list) return;
     for (const item of palette.querySelectorAll(".uk-palette__item")) {
