@@ -509,7 +509,9 @@ pub(super) fn run(verb: Verb, ctx: &Ctx) -> Res {
                     if let Some(h) = &handed {
                         pr.insert("handed_by".into(), json!(h));
                     }
-                    if !files.is_empty() {
+                    if files.is_empty() {
+                        pr.shift_remove("files");
+                    } else {
                         pr.insert("files".into(), json!(files));
                     }
                 }

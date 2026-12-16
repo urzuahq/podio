@@ -5316,6 +5316,17 @@ fn pr_add_gives_protected_workflow_and_agent_rules_prs_to_the_domain_only_with_t
         add(5, &[".github/workflows/ci.yml", "LICENSE"])["merged_by"],
         "user"
     );
+    let grown = add(1, &[".github/workflows/ci.yml", "src/main.rs"]);
+    assert_eq!(
+        grown["merged_by"], "user",
+        "a re-add replaces the file list"
+    );
+    let bare = add(2, &[]);
+    assert_eq!(
+        bare["merged_by"], "user",
+        "a re-add without files drops them"
+    );
+    assert!(bare.get("files").is_none(), "{bare}");
 }
 
 #[test]
