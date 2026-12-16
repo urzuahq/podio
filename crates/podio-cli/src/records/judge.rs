@@ -63,13 +63,21 @@ pub(crate) fn parse(page: &serde_json::Map<String, Value>) -> Result<Option<Judg
         Some(Some("off")) => return Ok(None),
         _ => return Err("page.apply_judge.mode must be shadow, on or off".into()),
     };
+    let argv = o
+        .get("command")
+        .and_then(Value::as_str)
+        .and_then(shlex::split)
+        .filter(|a| !a.is_empty());
+    if argv.as_ref().is_some_and(|a| a[0].contains('/')) {
+        return Err(
+            "page.apply_judge.command must name an installed command on PATH, not a path".into(),
+        );
+    }
     match o.get("command").and_then(Value::as_str).map(str::trim) {
-        Some(c) if !c.is_empty() && shlex::split(c).is_some_and(|a| !a.is_empty()) => {
-            Ok(Some(Judge {
-                command: c.to_string(),
-                mode,
-            }))
-        }
+        Some(c) if argv.is_some() => Ok(Some(Judge {
+            command: c.to_string(),
+            mode,
+        })),
         _ => Err("page.apply_judge.command must be a command line".into()),
     }
 }
@@ -104,13 +112,13 @@ fn clip(s: &str) -> String {
 
 /// The patch's section for `file`: from its `diff --git` line to the next one.
 pub(crate) fn file_diff(patch: &str, file: &str) -> String {
-    let (a, b) = (format!(" a/{file} "), format!(" b/{file}"));
+    let (a, b) = (format!("a/{file}"), format!("b/{file}"));
     let mut out = String::new();
     let mut on = false;
     for ln in patch.split_inclusive('\n') {
-        if ln.starts_with("diff --git ") {
-            let head = ln.trim_end();
-            on = head.contains(&a) || head.ends_with(&b);
+        if let Some(paths) = ln.strip_prefix("diff --git ") {
+            let mut it = paths.split_whitespace();
+            on = matches!((it.next(), it.next(), it.next()), (Some(x), Some(y), None) if x == a || y == b);
         }
         if on {
             out.push_str(ln);
@@ -235,15 +243,28 @@ fn is_version(v: &str) -> bool {
             .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// Asks the judge about each path, in the checkout `cwd`; one path not allowed escalates the patch.
-pub(crate) fn run(judge: &Judge, cwd: &Path, ctx: &Context<'_>, edits: &[Edit]) -> Value {
-    let Some(argv) = shlex::split(&judge.command).filter(|a| !a.is_empty()) else {
+/// Asks the judge about each path; one path not allowed escalates the patch. The judge runs in an
+/// empty directory, found on PATH, so nothing in the domain's checkout can stand in for it.
+pub(crate) fn run(judge: &Judge, ctx: &Context<'_>, edits: &[Edit]) -> Value {
+    let Some(argv) = shlex::split(&judge.command).filter(|a| !a.is_empty() && !a[0].contains('/'))
+    else {
         return unjudged(
             judge,
             Some(ctx.head),
             "page.apply_judge.command is not a command line",
         );
     };
+    let dir = match super::card::Scratch::new("podio-judge-") {
+        Ok(d) => d,
+        Err(e) => {
+            return unjudged(
+                judge,
+                Some(ctx.head),
+                &format!("can't make the judge's directory: {e}"),
+            )
+        }
+    };
+    let cwd: &Path = &dir.0;
     let mut reasons = Vec::new();
     for e in edits {
         let res = input(e, ctx).and_then(|q| {
@@ -309,6 +330,8 @@ mod tests {
             json!({"apply_judge": {"command": ""}}),
             json!({"apply_judge": {"command": "j", "mode": "yes"}}),
             json!({"apply_judge": {"command": "j", "allow": true}}),
+            json!({"apply_judge": {"command": "./node_modules/.bin/dak judge edit"}}),
+            json!({"apply_judge": {"command": "/opt/dak judge edit"}}),
         ] {
             assert!(parse(&page(bad.clone())).is_err(), "{bad}");
         }
@@ -357,6 +380,11 @@ mod tests {
             "diff --git a/y b/y\n--- a/y\n+++ b/y\n@@ -1 +1 @@\n-c\n+d\n"
         );
         assert!(file_diff(patch, "x").ends_with("+b\n"));
+        assert_eq!(
+            file_diff("diff --git a/x b/y\n+1\n", "y"),
+            "diff --git a/x b/y\n+1\n"
+        );
+        assert_eq!(file_diff("diff --git a/xy b/xy\n+1\n", "y"), "");
     }
 
     #[test]

@@ -650,10 +650,10 @@ fn apply_base(path: &Path, branch: &str, default: &str) -> Result<(String, bool)
 }
 
 /// A directory that is removed when dropped.
-struct Scratch(PathBuf);
+pub(super) struct Scratch(pub(super) PathBuf);
 
 impl Scratch {
-    fn new(prefix: &str) -> std::io::Result<Self> {
+    pub(super) fn new(prefix: &str) -> std::io::Result<Self> {
         static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("{prefix}{}-{n}", std::process::id()));
@@ -842,7 +842,8 @@ pub(super) fn parse_apply(args: &[String]) -> Res<Value> {
 }
 
 /// Asks the repo's judge about each path of the patch at the branch's tip (else the default
-/// branch's), in `urzua.judge/1`.
+/// branch's), in `urzua.judge/1`. A path podio can't read, or a file mode change (which the
+/// judge's before and after texts can't show), escalates without asking.
 fn judge_patch(
     j: &super::judge::Judge,
     path: &Path,
@@ -858,6 +859,33 @@ fn judge_patch(
     if let Some(e) = patch_applies(path, &base, patch) {
         return super::judge::unjudged(j, Some(&base), &e);
     }
+    if let Some(ln) = patch.lines().find(|l| {
+        l.starts_with("old mode ")
+            || l.starts_with("new mode ")
+            || (l.starts_with("new file mode ") && *l != "new file mode 100644")
+    }) {
+        return super::judge::unjudged(
+            j,
+            Some(&base),
+            &format!("the patch sets a file mode ({ln}); a judge only sees file text"),
+        );
+    }
+    let mut edits = Vec::new();
+    for f in files {
+        let read = blob_at(path, &base, f)
+            .and_then(|before| patched_bytes(path, &base, patch, f).map(|after| (before, after)));
+        match read {
+            Ok((before, after)) => edits.push(super::judge::Edit {
+                path: f.clone(),
+                before,
+                after,
+                diff: super::judge::file_diff(patch, f),
+            }),
+            Err(e) => {
+                return super::judge::unjudged(j, Some(&base), &format!("can't read {f}: {e}"))
+            }
+        }
+    }
     let remote = origin_of(path)
         .map(|r| format!("https://github.com/{r}"))
         .unwrap_or_default();
@@ -869,56 +897,83 @@ fn judge_patch(
         urzua_version: super::judge::urzua_version(),
         released: super::judge::released_urzua(),
     };
-    let edits: Vec<super::judge::Edit> = files
-        .iter()
-        .map(|f| super::judge::Edit {
-            path: f.clone(),
-            before: blob(path, &format!("{base}:{f}"), None),
-            after: patched_bytes(path, &base, patch, f),
-            diff: super::judge::file_diff(patch, f),
-        })
-        .collect();
-    super::judge::run(j, path, &ctx, &edits)
+    super::judge::run(j, &ctx, &edits)
 }
 
-/// A blob's bytes (`<commit>:<path>`, or `:<path>` in `index`), or None when there is none.
-fn blob(path: &Path, spec: &str, index: Option<&Path>) -> Option<Vec<u8>> {
+/// Runs git in `path` (with `index` as its index when given); its stdout bytes, or why it failed.
+fn git_bytes(
+    path: &Path,
+    args: &[&str],
+    index: Option<&Path>,
+    input: Option<&str>,
+) -> Result<Vec<u8>, String> {
     let mut cmd = Command::new("git");
-    cmd.arg("-C")
-        .arg(path)
-        .args(["cat-file", "blob", spec])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+    cmd.arg("-C").arg(path).args(args);
     if let Some(i) = index {
         cmd.env("GIT_INDEX_FILE", i);
     }
     tool_env(&mut cmd);
-    let o = cmd.output().ok()?;
-    o.status.success().then_some(o.stdout)
+    cmd.stdin(if input.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| format!("can't run git: {e}"))?;
+    if let (Some(mut pipe), Some(text)) = (child.stdin.take(), input) {
+        std::io::Write::write_all(&mut pipe, text.as_bytes())
+            .map_err(|e| format!("can't write to git: {e}"))?;
+    }
+    let o = child
+        .wait_with_output()
+        .map_err(|e| format!("git failed: {e}"))?;
+    if o.status.success() {
+        Ok(o.stdout)
+    } else {
+        Err(last_chars(String::from_utf8_lossy(&o.stderr).trim(), 300))
+    }
 }
 
-/// `file`'s bytes after the patch is applied to `base`, or None when the patch leaves no file there.
-fn patched_bytes(path: &Path, base: &str, patch: &str, file: &str) -> Option<Vec<u8>> {
-    let tmp = Scratch::new("podio-judge-read-").ok()?;
-    let index = tmp.0.join("index");
-    let show = format!(":{file}");
-    let steps: [(&[&str], Option<&str>); 2] = [
-        (&["read-tree", base], None),
-        (&["apply", "--cached", "-"], Some(patch)),
-    ];
-    for (args, input) in steps {
-        let mut cmd = Command::new("git");
-        cmd.arg("-C")
-            .arg(path)
-            .args(args)
-            .env("GIT_INDEX_FILE", &index);
-        tool_env(&mut cmd);
-        let (ok, _, _) = run_bounded_input(cmd, GIT_TIMEOUT, input.map(|i| i.as_bytes().to_vec()));
-        if !ok {
-            return None;
-        }
+/// `file`'s bytes at commit `base`: None when the commit has no such file, an error when git
+/// can't say.
+fn blob_at(path: &Path, base: &str, file: &str) -> Result<Option<Vec<u8>>, String> {
+    let listed = git_bytes(path, &["ls-tree", "-z", base, "--", file], None, None)?;
+    if listed.is_empty() {
+        return Ok(None);
     }
-    blob(path, &show, Some(&index))
+    git_bytes(
+        path,
+        &["cat-file", "blob", &format!("{base}:{file}")],
+        None,
+        None,
+    )
+    .map(Some)
+}
+
+/// `file`'s bytes after the patch is applied to `base`, through a throwaway index: None when the
+/// patch leaves no file there, an error when git can't say.
+fn patched_bytes(
+    path: &Path,
+    base: &str,
+    patch: &str,
+    file: &str,
+) -> Result<Option<Vec<u8>>, String> {
+    let tmp = Scratch::new("podio-judge-read-").map_err(|e| e.to_string())?;
+    let index = tmp.0.join("index");
+    git_bytes(path, &["read-tree", base], Some(&index), None)?;
+    git_bytes(path, &["apply", "--cached", "-"], Some(&index), Some(patch))?;
+    let listed = git_bytes(path, &["ls-files", "-z", "--", file], Some(&index), None)?;
+    if listed.is_empty() {
+        return Ok(None);
+    }
+    git_bytes(
+        path,
+        &["cat-file", "blob", &format!(":{file}")],
+        Some(&index),
+        None,
+    )
+    .map(Some)
 }
 
 fn sha256_hex(b: &[u8]) -> String {
@@ -1067,6 +1122,23 @@ fn apply_via(
     via: Via,
 ) -> Result<Applied, String> {
     let p = plan(ap)?;
+    if let Via::Judge = via {
+        // The repo's config on its default branch, read again now, must still turn the same
+        // judge on: a stored allow never outlives a judge set to shadow, off or another command.
+        let live = match &p.setup {
+            Bootstrap::Off { judge: Some(j), .. } => Some(j),
+            _ => None,
+        };
+        let same = live.is_some_and(|j| {
+            j.mode == super::judge::Mode::On && ap["judge"]["command"] == j.command.as_str()
+        });
+        if !same {
+            return Err(format!(
+                "the repo's page.apply_judge no longer turns `{}` on; the person applies it",
+                ap["judge"]["command"].as_str().unwrap_or("")
+            ));
+        }
+    }
     let (tip, new) = apply_base(&p.path, p.branch, &p.default)?;
     if tip != head {
         let at = if new { &p.default } else { p.branch };

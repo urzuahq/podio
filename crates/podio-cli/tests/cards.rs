@@ -367,9 +367,13 @@ fn a_repo_without_config_may_only_add_one() {
         .contains("by the bootstrap rule Apply may only touch .podio/config.yml and .garita/config.yaml until it has one; this patch also touches src/a.txt"));
 }
 
-/// A repo whose `page.apply_judge` runs `bin/judge` in `mode`: that judge keeps each input it
-/// is given in `bin/judge.inputs`, prints `answer` and exits `code`.
+/// A repo whose `page.apply_judge` runs `judge edit` (found on PATH) in `mode`: that judge keeps
+/// each input it is given in `bin/judge.inputs`, runs `also`, prints `answer` and exits `code`.
 fn judged(e: &Env, mode: &str, answer: &str, code: i32) {
+    judged_doing(e, mode, answer, code, "");
+}
+
+fn judged_doing(e: &Env, mode: &str, answer: &str, code: i32, also: &str) {
     fs::write(
         e.dir.join("home/.gitconfig"),
         "[user]\n\tname = Judge Test\n\temail = judge@example.com\n",
@@ -378,13 +382,12 @@ fn judged(e: &Env, mode: &str, answer: &str, code: i32) {
     let judge = e.dir.join("bin/judge");
     fs::write(
         &judge,
-        format!("#!/bin/sh\ncat >> \"$0.inputs\"\necho >> \"$0.inputs\"\nprintf '%s\\n' '{answer}'\nexit {code}\n"),
+        format!("#!/bin/sh\ncat >> \"$0.inputs\"\necho >> \"$0.inputs\"\n{also}\nprintf '%s\\n' '{answer}'\nexit {code}\n"),
     )
     .unwrap();
     fs::set_permissions(&judge, fs::Permissions::from_mode(0o755)).unwrap();
     let cfg = format!(
-        "page:\n  apply: true\n  apply_judge:\n    command: \"{} edit\"\n    mode: {mode}\n",
-        judge.display()
+        "page:\n  apply: true\n  apply_judge:\n    command: \"judge edit\"\n    mode: {mode}\n"
     );
     e.repo("web", Some(&cfg));
 }
@@ -492,4 +495,59 @@ fn an_allow_that_doesnt_hold_is_escalated_and_shadow_only_shows_it() {
     let todos = e.ok(&["todo", "list"], "");
     assert_eq!(todos[0]["apply"]["judge"]["kind"], "allow");
     assert_eq!(todos[0]["apply"]["judge"]["mode"], "shadow");
+}
+
+#[test]
+fn a_branch_that_moves_while_the_judge_reads_it_is_left_to_the_person() {
+    let e = Env::new();
+    e.repo("seed", None);
+    // While judging, someone pushes to the branch the judge read.
+    let origin = e.dir.join("origins/acme/web.git");
+    let push = format!(
+        "git -C {} push -q {} main:notes 2>/dev/null",
+        e.dir.join("work/seed").display(),
+        origin.display()
+    );
+    judged_doing(&e, "on", ALLOW, 0, &push);
+    let added = add_apply(&e, &new_file("docs/notes.md"));
+    assert!(added.get("applied").is_none(), "{added}");
+    assert!(
+        added["apply_error"].as_str().unwrap().contains("moved"),
+        "{added}"
+    );
+    let todos = e.ok(&["todo", "list"], "");
+    assert!(todos[0]["apply"]["judge"]["apply_error"].is_string());
+    assert!(todos[0].get("done_at").is_none());
+    // A later note on the card doesn't try the stored allow again.
+    e.ok(&["todo", "note", &todos[0]["id"].to_string(), "seen"], "");
+    assert_eq!(inputs(&e).len(), 1);
+}
+
+#[test]
+fn a_mode_change_escalates_without_asking_and_a_path_command_is_refused() {
+    let e = Env::new();
+    judged(&e, "on", ALLOW, 0);
+    let exec = "diff --git a/run.sh b/run.sh\nnew file mode 100755\n--- /dev/null\n+++ b/run.sh\n@@ -0,0 +1 @@\n+x\n";
+    add_apply(&e, exec);
+    let todos = e.ok(&["todo", "list"], "");
+    assert_eq!(todos[0]["apply"]["judge"]["kind"], "escalate");
+    assert!(!e.dir.join("bin/judge.inputs").exists());
+    let e = Env::new();
+    e.repo(
+        "web",
+        Some("page:\n  apply: true\n  apply_judge:\n    command: \"./node_modules/.bin/dak judge edit\"\n    mode: on\n"),
+    );
+    let err = e.refused(
+        &[
+            "todo",
+            "add",
+            "x",
+            "--apply",
+            "github:acme/web",
+            "notes",
+            "-",
+        ],
+        &new_file("docs/notes.md"),
+    );
+    assert!(err.contains("installed command on PATH"), "{err}");
 }

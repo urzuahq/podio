@@ -254,6 +254,11 @@ pub(super) fn run(verb: Verb, ctx: &Ctx) -> Res {
         return Ok(());
     }
     let probe = probe(&verb);
+    // Only a patch stored by this very call may be applied on the judge's allow.
+    let judged = match &verb {
+        Verb::Add { f, .. } | Verb::Set { f, .. } => f.apply.is_some(),
+        _ => false,
+    };
     let cards = match &verb {
         Verb::Add { title: Some(t), f } if !t.is_empty() => Cards::of(f),
         Verb::Set { f, .. } => Cards::of(f),
@@ -321,7 +326,11 @@ pub(super) fn run(verb: Verb, ctx: &Ctx) -> Res {
         }
         Verb::List { .. } => unreachable!(),
     })?;
-    let result = judged_apply(ctx, result)?;
+    let result = if judged {
+        judged_apply(ctx, result)?
+    } else {
+        result
+    };
     out(&result);
     Ok(())
 }
@@ -353,11 +362,68 @@ fn judged_apply(ctx: &Ctx, result: Value) -> Res<Value> {
     let tid = py_str(t.get("id"));
     let title = py_str(t.get("title"));
     let applied = card::run_judged_apply(ap, &title, &tid, &by);
+    let mut res = result;
+    let sha = ap["sha256"].clone();
+    let key = format!("{}:{}", py_str(ap.get("repo")), py_str(ap.get("branch")));
     let (commit, error) = match &applied {
         Ok(a) => (Some(a.commit.clone()), None),
         Err(e) => (None, Some(e.clone())),
     };
-    let key = format!("{}:{}", py_str(ap.get("repo")), py_str(ap.get("branch")));
+    match &applied {
+        Ok(done) => {
+            let short: String = done.commit.chars().take(7).collect();
+            let line = format!(
+                "the judge allowed it; applied {} file(s) in {short}, pushed to {} without local push hooks (CI runs the checks)",
+                done.files, done.branch
+            );
+            let settled = super::write(ctx, |st, _| {
+                let i = find(st, Collection::Todos, "id", &tid, "todo")?;
+                let t = &mut st.list_mut(Collection::Todos)[i];
+                if t["apply"]["sha256"] != sha || !todo_open(t) {
+                    // The push stands; say so on the task rather than settle a changed one.
+                    let when = now();
+                    push_note(
+                        t,
+                        &json!({"when": when, "via": "judge",
+                        "text": format!("pushed {short} to {} on the judge's allow, but the task changed meanwhile and was not settled", done.branch)}),
+                    );
+                    return Ok(false);
+                }
+                let when = now();
+                let o = obj(t);
+                o.insert("done_at".into(), json!(when));
+                o.insert("done_via".into(), json!("judge"));
+                o.insert("done_auth".into(), json!("judge:allow"));
+                push_note(t, &json!({"when": when, "via": "judge", "text": line}));
+                log_change(st, &format!("Applied on the judge's allow: {title}."));
+                Ok(true)
+            });
+            res["applied"] =
+                json!({"commit": done.commit, "branch": done.branch, "repo": done.repo});
+            match settled {
+                Ok(true) => {}
+                Ok(false) => {
+                    res["warning"] =
+                        json!("pushed, but the task changed meanwhile and was not settled");
+                }
+                Err(e) => {
+                    res["warning"] = json!(format!("pushed, but the task was not settled: {e:?}"));
+                }
+            }
+        }
+        Err(e) => {
+            super::write(ctx, |st, _| {
+                let i = find(st, Collection::Todos, "id", &tid, "todo")?;
+                let t = &mut st.list_mut(Collection::Todos)[i];
+                if t["apply"]["sha256"] == sha {
+                    t["apply"]["judge"]["apply_error"] = json!(e);
+                }
+                Ok(())
+            })?;
+            res["apply_error"] = json!(e);
+        }
+    }
+    // Logged once the store says what became of the task; the push itself is the event.
     let payload = json!({"todo": tid, "by": by, "via": "judge", "auth": "judge:allow",
         "judge": ap["judge"]["command"], "sha256": ap["sha256"], "head": ap["judge"]["base"],
         "files": ap["files"], "commit": commit, "error": error});
@@ -376,45 +442,10 @@ fn judged_apply(ctx: &Ctx, result: Value) -> Res<Value> {
         .map_err(|e| e.to_string())
     }) {
         eprintln!("podio: can't log {kind}: {e}");
-    }
-    let mut res = result;
-    let sha = ap["sha256"].clone();
-    match applied {
-        Ok(done) => {
-            let short: String = done.commit.chars().take(7).collect();
-            let line = format!(
-                "the judge allowed it; applied {} file(s) in {short}, pushed to {} without local push hooks (CI runs the checks)",
-                done.files, done.branch
-            );
-            super::write(ctx, |st, _| {
-                let i = find(st, Collection::Todos, "id", &tid, "todo")?;
-                let t = &mut st.list_mut(Collection::Todos)[i];
-                if t["apply"]["sha256"] != sha || !todo_open(t) {
-                    return Ok(());
-                }
-                let when = now();
-                let o = obj(t);
-                o.insert("done_at".into(), json!(when));
-                o.insert("done_via".into(), json!("judge"));
-                o.insert("done_auth".into(), json!("judge:allow"));
-                push_note(t, &json!({"when": when, "via": "judge", "text": line}));
-                log_change(st, &format!("Applied on the judge's allow: {title}."));
-                Ok(())
-            })?;
-            res["applied"] =
-                json!({"commit": done.commit, "branch": done.branch, "repo": done.repo});
-        }
-        Err(e) => {
-            super::write(ctx, |st, _| {
-                let i = find(st, Collection::Todos, "id", &tid, "todo")?;
-                let t = &mut st.list_mut(Collection::Todos)[i];
-                if t["apply"]["sha256"] == sha {
-                    t["apply"]["judge"]["apply_error"] = json!(e);
-                }
-                Ok(())
-            })?;
-            res["apply_error"] = json!(e);
-        }
+        res["warning"] = json!(format!(
+            "{} (and {kind} was not logged: {e})",
+            res.get("warning").and_then(Value::as_str).unwrap_or("done")
+        ));
     }
     Ok(res)
 }
