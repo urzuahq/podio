@@ -17,6 +17,7 @@ use crate::settings::{self, Span};
 
 mod accept;
 mod actions;
+mod approvals;
 pub(crate) mod auth;
 mod gates;
 mod http;
@@ -370,7 +371,9 @@ impl App {
             } else {
                 Github::Cached(&mut cache)
             };
-            let doc = page::build_from(&store, &st, now, mode).map_err(|e| e.to_string())?;
+            let mut doc = page::build_from(&store, &st, now, mode).map_err(|e| e.to_string())?;
+            approvals::add_costs(&st, &mut doc);
+            doc["approvals"] = Value::Array(approvals::trail(&store));
             let status = crate::records::build::page_status(&st, &self.scope, now)
                 .map_err(|e| e.to_string())?;
             let headline = st

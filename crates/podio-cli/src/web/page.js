@@ -379,7 +379,7 @@
   function windowOpen() {
     return !!(me && me.stepped_up_until && Date.parse(me.stepped_up_until) > Date.now());
   }
-  const STEP_UP = new Set(["/accept", "/approve", "/apply", "/merge", "/approve-merge", "/merge-batch"]);
+  const STEP_UP = new Set(["/accept", "/approve", "/apply", "/merge", "/approve-merge", "/merge-batch", "/approve-batch"]);
   async function stepUp(path, body) {
     const o = await post("/auth/stepup/options", { path, body });
     if (!o.ok) return o;
@@ -397,10 +397,10 @@
   }
   const NAMES = {
     answer: "Answer", accept: "Accept", apply: "Apply", approve: "Approve", done: "Done", skip: "Not doing", note: "Note",
-    merge: "Merge", "approve-merge": "Approve and merge", "approve-todo": "Approve", gate: "Gate", "merge-batch": "Merge all",
+    merge: "Merge", "approve-merge": "Approve and merge", "approve-todo": "Approve", gate: "Gate", "merge-batch": "Merge all", "approve-batch": "Approve all",
   };
   let busy = 0;
-  const holder = (b) => b.closest("article") || b.closest(".batch");
+  const holder = (b) => b.closest("article") || b.closest(".batch") || b.closest(".approve-batch");
   const field = (b) => {
     const t = [...holder(b).querySelectorAll("textarea[data-field]")].find((x) => x.dataset.field === b.dataset.field);
     return t || null;
@@ -443,10 +443,15 @@
       case "approve-todo": return ["/approve", { todo, head, card }];
       case "gate": return ["/gate", { todo, gate: b.dataset.gate, action: b.dataset.op, head, card }];
       case "merge-batch": return ["/merge-batch", { items: JSON.parse(b.dataset.items), card }];
+      case "approve-batch": return ["/approve-batch", { items: JSON.parse(b.dataset.items), policy: b.dataset.policy, card }];
       default: return null;
     }
   }
   function done(out) {
+    if (out.results && out.policy) {
+      return out.results.map((r) => "#" + r.todo + ": " + (r.status === 200 ? (r.already ? "already approved" : "approved at " + String(r.approved).slice(0, 7))
+        : r.status === 202 ? (r.message || "queued") : "not approved: " + (r.error || "HTTP " + r.status))).join("\n");
+    }
     if (out.results) {
       return out.results.map((r) => "#" + r.todo + ": " + (r.merged ? "merged as " + String(r.merged).slice(0, 7)
         : r.status === 202 ? (r.message || "approved; merges when green") : "not merged: " + (r.error || "HTTP " + r.status))).join("\n");
@@ -576,6 +581,13 @@
     const b = e.target.closest("button.act");
     if (!b || b.disabled) return;
     act(b);
+  });
+  document.addEventListener("uk-batch", (e) => {
+    const bar = e.target.closest && e.target.closest(".approve-batch");
+    if (!bar) return;
+    e.preventDefault();
+    const b = $("button.act", bar);
+    if (b && !b.disabled) act(b, true);
   });
   document.addEventListener("click", (e) => {
     const t = e.target.closest("button.show-all");

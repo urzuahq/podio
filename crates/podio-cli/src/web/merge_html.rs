@@ -744,6 +744,57 @@ pub(super) fn merge_all(doc: &Value) -> String {
     h
 }
 
+/// Each Approve-all bar: the Approve cards that share one policy, the policy itself, and the
+/// kit's hold-to-confirm button, which posts the exact list the bar shows.
+pub(super) fn approve_all(doc: &Value) -> String {
+    let mut h = String::new();
+    for bar in doc["approve_all"].as_array().into_iter().flatten() {
+        let Some(items) = bar["items"].as_array().filter(|i| i.len() >= 2) else {
+            continue;
+        };
+        let policy = s(bar, "policy");
+        let n = items.len();
+        let _ = write!(
+            h,
+            "<uk-batch-approval class=\"uk-batch approve-batch\" pattern=\"{p}\"><p class=\"uk-batch__summary\">Approve these <span data-count>{n}</span> under one policy</p><p class=\"uk-batch__pattern\">Policy: <code>{p}</code></p><ul class=\"uk-batch__items\">",
+            p = esc(policy)
+        );
+        for it in items {
+            let todo = py_str(it.get(0));
+            let head = it[1].as_str().unwrap_or_default();
+            let c = doc["cards"]
+                .as_array()
+                .and_then(|cs| cs.iter().find(|c| py_str(c.get("todo")) == todo));
+            let (name, title, cost) = c.map_or_else(
+                || (String::new(), String::new(), String::new()),
+                |c| {
+                    (
+                        pr_name(s(&c["merge"], "url")),
+                        s(c, "title").to_string(),
+                        super::approvals::cost_line(c),
+                    )
+                },
+            );
+            let _ = write!(
+                h,
+                "<li class=\"uk-batch__item\" data-id=\"{}\"><label><input type=\"checkbox\" checked disabled> {} {} at {}</label>{cost}</li>",
+                esc(&todo),
+                esc(&name),
+                esc(&title),
+                esc(short(head))
+            );
+        }
+        let _ = write!(
+            h,
+            "</ul><div class=\"uk-batch__actions\"><uk-hold-button duration=\"1500\"><button type=\"button\" class=\"uk-btn uk-btn--go act merge-btn\" data-action=\"approve-batch\" data-card=\"{}\" data-policy=\"{}\" data-items=\"{}\" data-arm=\"Tap again to approve these {n}\" disabled>Hold to approve all {n}</button></uk-hold-button></div><p class=\"result\" role=\"status\"></p></uk-batch-approval>",
+            esc(s(bar, "card")),
+            esc(policy),
+            esc(&Value::Array(items.clone()).to_string())
+        );
+    }
+    h
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
