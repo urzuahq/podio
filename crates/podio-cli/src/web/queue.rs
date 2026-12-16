@@ -222,7 +222,7 @@ fn review_line(card: &Value) -> String {
     }
     let by = s(r, "reviewer");
     let at = s(r, "head");
-    if at != head_of(card) {
+    if at.is_empty() || at != head_of(card) {
         return ev(
             "unverified",
             &format!("Reviewed by {by} at {}, not this head", short(at)),
@@ -571,6 +571,13 @@ mod tests {
         let mut c = merge("7", "api", "", &green());
         c["review"] = json!({"reviewer": "web", "verdict": "clean", "head": "c".repeat(40)});
         assert!(item(&c, 0).contains("Reviewed by web at ccccccc, not this head"));
+        let mut headless = merge("9", "api", "", &green());
+        headless["merge"]["head"] = Value::Null;
+        headless["review"] = json!({"reviewer": "web", "verdict": "clean"});
+        assert!(
+            !item(&headless, 0).contains("Reviewed clean"),
+            "an unbound review is never clean"
+        );
         c["review"] = json!({"reviewer": "web", "verdict": "findings", "findings": "no tests", "head": "a".repeat(40)});
         assert!(item(&c, 0).contains("data-state=\"failed\"><span class=\"uk-glyph\" data-state=\"failed\" aria-hidden=\"true\"></span><span>Review by web found: no tests</span>"));
         c["review"] = json!({"reviewer": "web", "verdict": "findings", "findings": null, "head": "a".repeat(40)});
