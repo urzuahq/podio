@@ -94,8 +94,8 @@ fn pr_state(card: &Value) -> (&'static str, &'static str) {
 fn pr_badge(card: &Value) -> String {
     let url = s(card, "url");
     let parts: Vec<&str> = url.split('/').collect();
-    let num = match (parts.get(4), parts.get(6)) {
-        (Some(r), Some(n)) => format!("{r}#{n}"),
+    let num = match (parts.get(3), parts.get(4), parts.get(6)) {
+        (Some(o), Some(r), Some(n)) => format!("{o}/{r}#{n}"),
         _ => url.to_string(),
     };
     let (st, word) = pr_state(card);
@@ -492,6 +492,10 @@ mod tests {
     #[test]
     fn badges_and_panel_say_how_each_pr_stands() {
         let ready = merge("7", "api", "", &green());
+        assert!(
+            pr_badge(&ready).contains("<span class=\"uk-pr__num\">o/r#7</span>"),
+            "the owner too, since the queue spans repos"
+        );
         let red = merge(
             "8",
             "api",
