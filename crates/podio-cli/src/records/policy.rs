@@ -105,9 +105,16 @@ pub(crate) fn release_triggered(text: &str) -> bool {
     };
     // A YAML 1.1 reader turns the bare key `on` into `true`.
     let on = doc.get("on").or_else(|| doc.get("true"));
+    // A push with no branch filter also fires on tags; it releases when its jobs test for one.
+    let tag_gated = ["refs/tags", "ref_type"].iter().any(|k| text.contains(k));
     let releasing = |name: &str, body: Option<&Value>| match name {
         "release" | "create" => true,
-        "push" => body.is_some_and(|b| b.get("tags").is_some() || b.get("tags-ignore").is_some()),
+        "push" => {
+            let has = |k: &str| body.is_some_and(|b| b.get(k).is_some());
+            has("tags")
+                || has("tags-ignore")
+                || (tag_gated && !has("branches") && !has("branches-ignore"))
+        }
         _ => false,
     };
     match on {
@@ -215,12 +222,15 @@ mod tests {
             "on:\n  push:\n    tags: ['v*']",
             "on:\n  create: {}",
             "on: [",
+            "on: [push, pull_request]\njobs:\n  x:\n    if: startsWith(github.ref, 'refs/tags/')",
+            "on: push\njobs:\n  x:\n    if: github.ref_type == 'tag'",
         ] {
             assert!(release_triggered(t), "{t}");
         }
         for t in [
             "on: [push, pull_request]",
             "on:\n  push:\n    branches: [main]",
+            "on:\n  push:\n    branches: [main]\njobs:\n  x:\n    if: github.ref_type == 'tag'",
             "name: ci",
         ] {
             assert!(!release_triggered(t), "{t}");
