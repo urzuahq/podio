@@ -1,0 +1,32 @@
+---
+Stable-Id: 01M9ZS4JBX44MXP5H8R8FWX4HF
+Status: Planned
+Phase: 10
+Track: page
+Depends-on: MILE-4
+Blocked-on:
+Target: 2027-01-08
+Priority: P1
+---
+# 9 — Adopt ui-kit in the status page
+
+## What
+
+The status page pins urzuahq/ui-kit at tag v1.4.0 and takes its tokens (dark and light, the state table, type, motion) in place of the page's own ad-hoc styles, with the kit's StatusGlyph, StateLabel, Kbd, Toast and SegmentedControl in use. The page's content does not change; the restyle is the change.
+
+## Why
+
+One design system across the page and the kit's other surfaces, instead of styles kept by hand in podio. The kit lives in its own repo, so podio only pins a tag; a gap in the kit is fixed there, not patched here.
+
+## Done means
+
+- The kit is vendored at one pinned tag with a manifest of each file's sha256, and a test checks the vendored files against the manifest; a test in `crates/podio-cli/tests/serve.rs` asserts the served page names that tag.
+- A test scans `crates/podio-cli/src/web/page.css` and finds no colour, size, radius or duration literal that the kit's tokens define, in dark and light.
+- A test in `crates/podio-cli/tests/serve.rs` asserts that every status the page renders carries a text label as well as its colour.
+- The page parity tests in `crates/podio-cli/tests/serve.rs` pass unchanged in content.
+
+> **Revision log**
+>
+> | Date | Change | Class |
+> |---|---|---|
+> | 2026-12-16 | Initial record as Planned, P1, target 2027-01-08, against ui-kit v1.4.0, per urzuahq decision 4105 (the UI plan in message 4075). | **structural** |
