@@ -367,7 +367,29 @@
     lab.appendChild(text);
     d.appendChild(lab);
     d.appendChild(el("div", { class: "muted" }, "Loosening a setting, or changing github_read_token_cmd, asks for your passkey."));
+    d.appendChild(allowRules());
     return d;
+  }
+  function allowRules() {
+    const box = el("div", { class: "allow-rules" });
+    box.appendChild(el("h3", {}, "Always allow rules"));
+    const rules = (me && me.allow_rules) || [];
+    if (!rules.length) {
+      box.appendChild(el("p", { class: "muted" }, "None. An Approve card's Always allow saves one, with your passkey."));
+      return box;
+    }
+    const ul = el("ul", { class: "files" });
+    for (const r of rules) {
+      const li = el("li", { class: "allow-item" });
+      li.appendChild(el("code", {}, r.rule || r.key));
+      li.appendChild(el("div", { class: "muted" }, "set by " + r.by + " " + r.at + " (" + r.auth + ")"));
+      const b = el("button", { type: "button", class: "uk-btn uk-btn--quiet uk-btn--sm act merge-btn", "data-action": "revoke-allow", "data-key": r.key, "data-arm": "Tap again to revoke" }, "Revoke");
+      li.appendChild(b);
+      li.appendChild(el("p", { class: "result", role: "status" }));
+      ul.appendChild(li);
+    }
+    box.appendChild(ul);
+    return box;
   }
   async function whoami() {
     try {
@@ -379,7 +401,7 @@
   function windowOpen() {
     return !!(me && me.stepped_up_until && Date.parse(me.stepped_up_until) > Date.now());
   }
-  const STEP_UP = new Set(["/accept", "/approve", "/apply", "/merge", "/approve-merge", "/merge-batch", "/approve-batch"]);
+  const STEP_UP = new Set(["/accept", "/approve", "/apply", "/merge", "/approve-merge", "/merge-batch", "/approve-batch", "/security/set"]);
   async function stepUp(path, body) {
     const o = await post("/auth/stepup/options", { path, body });
     if (!o.ok) return o;
@@ -398,9 +420,10 @@
   const NAMES = {
     answer: "Answer", accept: "Accept", apply: "Apply", approve: "Approve", done: "Done", skip: "Not doing", note: "Note",
     merge: "Merge", "approve-merge": "Approve and merge", "approve-todo": "Approve", gate: "Gate", "merge-batch": "Merge all", "approve-batch": "Approve all",
+    allow: "Always allow", "revoke-allow": "Revoke",
   };
   let busy = 0;
-  const holder = (b) => b.closest("article") || b.closest(".batch") || b.closest(".approve-batch");
+  const holder = (b) => b.closest("article") || b.closest(".batch") || b.closest(".approve-batch") || b.closest(".allow-item");
   const field = (b) => {
     const t = [...holder(b).querySelectorAll("textarea[data-field]")].find((x) => x.dataset.field === b.dataset.field);
     return t || null;
@@ -412,6 +435,7 @@
     b.textContent = b.dataset.arm;
     b.dataset.state = "armed";
     batchOpen(b, true);
+    ruleShown(b, true);
     const wait = b.dataset.action === "merge-batch" ? 60000 : 6000;
     b._disarm = setTimeout(() => disarmMerge(b), wait);
     return true;
@@ -423,6 +447,11 @@
     b.textContent = b.dataset.label;
     delete b.dataset.state;
     batchOpen(b, false);
+    ruleShown(b, false);
+  }
+  function ruleShown(b, open) {
+    const rule = b.dataset.action === "allow" && b.parentElement.querySelector(".allow-rule");
+    if (rule) rule.hidden = !open;
   }
   function batchOpen(b, open) {
     const bar = b.dataset.action === "merge-batch" && b.closest(".batch");
@@ -444,10 +473,13 @@
       case "gate": return ["/gate", { todo, gate: b.dataset.gate, action: b.dataset.op, head, card }];
       case "merge-batch": return ["/merge-batch", { items: JSON.parse(b.dataset.items), card }];
       case "approve-batch": return ["/approve-batch", { items: JSON.parse(b.dataset.items), policy: b.dataset.policy, card }];
+      case "allow": return ["/security/set", { key: b.dataset.key, value: "on", rule: b.dataset.rule }];
+      case "revoke-allow": return ["/security/set", { key: b.dataset.key, value: "off" }];
       default: return null;
     }
   }
   function done(out) {
+    if (out.key) return out.to ? "Saved: " + out.to.rule : "Revoked " + out.key;
     if (out.results && out.policy) {
       return out.results.map((r) => "#" + r.todo + ": " + (r.status === 200 ? (r.already ? "already approved" : "approved at " + String(r.approved).slice(0, 7))
         : r.status === 202 ? (r.message || "queued") : "not approved: " + (r.error || "HTTP " + r.status))).join("\n");
@@ -527,6 +559,7 @@
     if (r.ok) notice(name + ": " + msg.split("\n")[0], false, r.out.url);
     else notice(name + " failed: " + msg.split("\n")[0], true);
     if (!r.ok) for (const x of card.querySelectorAll("button.act")) enable(x);
+    if (r.ok && path === "/security/set") whoami();
     settle();
   }
 

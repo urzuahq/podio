@@ -253,7 +253,7 @@ Other kinds record things that happened outside the records, each written on its
 | `brief` | the briefing actor | `{upto, items}`: the highest event id the brief had read, and how many items it covered |
 | `gate.triggered`, `gate.state`, `gate.skipped` | PR url | `{gate, head, by}`, `{gate, head, from, to, why}` |
 | `merge.approved`, `merge.awaiting`, `merge.rate_limited`, `merge.queued`, `merge.auto_on`, `merge.auto_off`, `merge.ejected`, `merge.done`, `merge.failed`, `merge.override`, `merge.strategy_fallback`, `merge.batch` | PR url | `{todo, head, by, ...}` |
-| `approve.done`, `approve.failed` | PR url | `{todo, head, by, ...}` |
+| `approve.done`, `approve.failed` | PR url | `{todo, head, by, ...}`; `auth` is `policy:approvals.allow.approve.<class>` when an Always allow rule approved it ([page.md](page.md)) |
 | `apply.done`, `apply.failed`, `accept.run` | local checkout path | `{todo, by, commit, error, ...}` |
 | `task.refused` | task id | `{reason, ...}`: a confirm or settle step refused the task; `reason` is a strategy's reason code ([task.md](task.md#track-records)) |
 | `domain.lesson` | domain | `{topic, text, pr?}`; `topic` is `ci`, `flaky`, `review`, `fix`, `repo` or `other` |
@@ -264,7 +264,7 @@ Other kinds record things that happened outside the records, each written on its
 | `message.released`, `message.muted`, `message.unmuted` | chain, or domain | `{key, value}` |
 | `message.forwarded` | the receiver | `{to, forward_of}` |
 | `hook.error` | the hook (`guard-hook`, `prompt-hook`) | `{error}`: the hook failed and let the call through; actor `kit/<hook>` |
-| `security.changed` | setting | `{key, from, to, scope, via}` |
+| `security.changed` | setting | `{key, from, to, scope, via}`; for an `approvals.allow.<kind>.<class>` rule, `to` (saved) or `from` (revoked) is the rule's record `{kind, class, rule, by, as, at, auth, stepup_passkey}` |
 | `pr.hold`, `pr.after` | PR url | `{url, hold \| after, by, message, handoff}` |
 | `pr.review` | PR url | `{url, head, reviewer, verdict, findings, at}`: an agent's review of the PR at `head`; `verdict` is `clean` or `findings` |
 | `pr.agent_merge` | PR url | `{url, head, reviewer, review_event, by, at, sha, title, files_class, files}` |

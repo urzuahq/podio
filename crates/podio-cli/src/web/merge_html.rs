@@ -461,7 +461,8 @@ pub(super) fn card(card: &Value) -> String {
             line("merge-status", "Approve only: this card never merges.")
         });
         h.push_str(&waits("Approval"));
-        let _ = write!(h, "<div class=\"actions\">{b}</div>{err_line}");
+        let allow = always_allow(card);
+        let _ = write!(h, "<div class=\"actions\">{b}{allow}</div>{err_line}");
         return h;
     }
     let red = list(&c["checks_red"]);
@@ -742,6 +743,22 @@ pub(super) fn merge_all(doc: &Value) -> String {
         esc(&Value::Array(items.clone()).to_string())
     );
     h
+}
+
+/// "Always allow" for an Approve card whose class may have a rule: the first tap shows the exact
+/// rule it saves, the second saves it with a fresh passkey step-up.
+fn always_allow(card: &Value) -> String {
+    let a = &card["allow"];
+    let (Some(key), Some(rule)) = (text(a, "key"), text(a, "rule")) else {
+        return String::new();
+    };
+    format!(
+        "<button type=\"button\" class=\"uk-btn uk-btn--quiet act merge-btn allow-btn\" data-action=\"allow\" data-subject=\"{}\" data-key=\"{}\" data-rule=\"{}\" data-arm=\"Tap again to save this rule\" disabled>Always allow</button><p class=\"merge-status allow-rule\" hidden>Saves the rule: <code>{}</code></p>",
+        esc(s(card, "subject")),
+        esc(key),
+        esc(rule),
+        esc(rule)
+    )
 }
 
 /// Each Approve-all bar: the Approve cards that share one policy, the policy itself, and the
