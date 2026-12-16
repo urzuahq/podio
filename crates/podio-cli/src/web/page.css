@@ -129,3 +129,8 @@ details.settings ul { list-style: none; padding: 0; margin: var(--uk-space-6) 0;
 @media (pointer: coarse) {
   .uk-btn, summary { min-height: var(--uk-size-touch); min-width: var(--uk-size-touch); }
 }
+uk-session-list:not(:defined) .uk-peek[hidden] { display: flex; flex-direction: column; }
+uk-session-list:not(:defined) .uk-section[data-section=more] .uk-section__rows { display: flex; flex-direction: column; }
+uk-session-list:not(:defined) .uk-section__more { display: none; }
+.uk-peek .card { margin-bottom: 0; }
+.uk-peek__options { display: grid; gap: var(--uk-space-6); }

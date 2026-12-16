@@ -29,3 +29,4 @@ Answering is most of what the person does on the page; the inbox puts the waitin
 > | Date | Change | Class |
 > |---|---|---|
 > | 2026-12-16 | Initial record as Planned, P1, target 2027-01-22, per urzuahq decision 4105 (the UI plan in message 4075). | **structural** |
+> | 2026-12-16 | Implemented on ui-kit v1.11.0, per decision 4246 (build it now): For you is the kit's `uk-count-header` and `uk-session-list` in its fixed sections, each card in its row's peek with numbered options for the card's own guarded buttons, posted only when the kit's undo window closes; E clears a card from the view only. Spec: [page.md](../../spec/page.md) (Inbox, Answer options, Inbox keys). Tests in `crates/podio-cli/tests/serve.rs` and `src/web/inbox.rs`. Status unchanged. | **substantive** |
