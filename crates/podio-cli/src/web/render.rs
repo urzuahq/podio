@@ -458,7 +458,10 @@ fn apply_html(card: &Value, ap: &Value) -> String {
     format!(
         "{}<p class=\"muted\">Applies to <code class=\"uk-code-inline\">{}</code>{at}{new}:</p><ul class=\"files\">{}</ul>{}{}",
         judge_html(&ap["judge"]),
-        esc(s(ap, "branch")),
+        esc(&match s(ap, "github") {
+            "" => s(ap, "branch").to_string(),
+            repo => format!("{repo}:{}", s(ap, "branch")),
+        }),
         files.join(""),
         diff_html(s(ap, "patch")),
         last_try(check)
@@ -477,6 +480,7 @@ fn judge_html(j: &Value) -> String {
             "The judge would allow this (shadow: it still waits on you)".to_string()
         }
         "allow" => "The judge allowed this, but applying it failed".to_string(),
+        "pending" => "The page is asking the judge about this".to_string(),
         _ => "The judge escalated this to you".to_string(),
     };
     let mut reasons: Vec<String> = j["reasons"]

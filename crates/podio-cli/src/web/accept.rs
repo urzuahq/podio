@@ -340,7 +340,11 @@ fn shell_step(wt: &Path, cmd: &str, record: &str) -> Option<String> {
         return Some(format!("`{cmd}` did not run: not a command line"));
     };
     let argv: Vec<String> = argv.iter().map(|a| a.replace("{record}", record)).collect();
-    let mut c = Command::new(&argv[0]);
+    let prog = match crate::web::isolated::program(&argv[0]) {
+        Ok(p) => p,
+        Err(why) => return Some(format!("`{cmd}` did not run: {why}")),
+    };
+    let mut c = Command::new(prog);
     c.args(&argv[1..]).current_dir(wt).stdin(Stdio::null());
     tool_env(&mut c);
     let (ok, out, err) = run_bounded(c, GIT_TIMEOUT);
@@ -402,7 +406,7 @@ fn short(sha: &str) -> &str {
 /// A stored Accept card, once every check `todo --accept` made still holds: the checkout and its
 /// GitHub repo, the repo's config, and the branch, which must be a working branch.
 struct Plan<'a> {
-    repo: &'a Path,
+    repo: PathBuf,
     gh_repo: String,
     branch: &'a str,
     setup: Setup,
@@ -426,12 +430,22 @@ fn plan(acc: &Value) -> Result<Plan<'_>, String> {
     if let Some(why) = accept_problem(acc, &[]) {
         return Err(why);
     }
-    let repo = Path::new(repo_path);
-    if !repo.is_absolute() || !repo.join(".git").exists() {
-        return Err(format!("{repo_path} is not a git checkout on this machine"));
-    }
-    let gh_repo =
-        origin_repo(repo).ok_or_else(|| format!("{repo_path}'s origin is not a GitHub repo"))?;
+    let (repo, gh_repo) = if crate::web::isolated::install().is_some() {
+        // The isolated page works only in its own clone, named by the card's GitHub repo.
+        let Some(name) = acc.get("github").and_then(Value::as_str) else {
+            return Err("this card names no GitHub repo; file it again".into());
+        };
+        let path = crate::proof::repo_arg(name, "--accept").map_err(|e| e.0)?;
+        (path, name.to_string())
+    } else {
+        let repo = Path::new(repo_path);
+        if !repo.is_absolute() || !repo.join(".git").exists() {
+            return Err(format!("{repo_path} is not a git checkout on this machine"));
+        }
+        let gh_repo = origin_repo(repo)
+            .ok_or_else(|| format!("{repo_path}'s origin is not a GitHub repo"))?;
+        (repo.to_path_buf(), gh_repo)
+    };
     let setup = setup(&gh_repo)?;
     let reserved = [
         field_for(&setup.decider, record, "Deciders"),
@@ -440,7 +454,7 @@ fn plan(acc: &Value) -> Result<Plan<'_>, String> {
     if let Some(why) = accept_problem(acc, &reserved) {
         return Err(why);
     }
-    let default = default_branch(repo, &gh_repo)
+    let default = default_branch(&repo, &gh_repo)
         .ok_or_else(|| format!("can't tell {gh_repo}'s default branch"))?;
     if ["main", "master", default.as_str()].contains(&branch) {
         return Err(format!(
@@ -463,9 +477,9 @@ fn plan(acc: &Value) -> Result<Plan<'_>, String> {
 pub(crate) fn accept_check(acc: &Value) -> Value {
     let record = py_str(acc.get("record"));
     let checked = plan(acc).and_then(|p| {
-        let head = fetch(p.repo, p.branch)?;
-        blobs_at(p.repo, &head, &named(acc))?;
-        let text = git(p.repo, &["show", &format!("{head}:{record}")], GIT_TIMEOUT)
+        let head = fetch(&p.repo, p.branch)?;
+        blobs_at(&p.repo, &head, &named(acc))?;
+        let text = git(&p.repo, &["show", &format!("{head}:{record}")], GIT_TIMEOUT)
             .map_err(|e| format!("can't read {record}: {e}"))?;
         Ok((head, p.gh_repo, config_of(&p.setup), p.setup.from, text))
     });
@@ -617,7 +631,7 @@ pub(super) fn run(
         return Err("the card showed no commit; reload the page".into());
     }
     let p = plan(acc)?;
-    let sha = fetch(p.repo, p.branch)?;
+    let sha = fetch(&p.repo, p.branch)?;
     if sha != head {
         return Err(format!(
             "{} moved from {} to {} since the page checked it; nothing was pushed. Reload and look again",
@@ -626,10 +640,10 @@ pub(super) fn run(
             short(&sha)
         ));
     }
-    let (base, behind) = catch_up(p.repo, p.branch, sha, &p.default);
+    let (base, behind) = catch_up(&p.repo, p.branch, sha, &p.default);
     let named = named(acc);
-    let seen = blobs_at(p.repo, head, &named)?;
-    if base != head && blobs_at(p.repo, &base, &named)? != seen {
+    let seen = blobs_at(&p.repo, head, &named)?;
+    if base != head && blobs_at(&p.repo, &base, &named)? != seen {
         let e = format!(
             "a record changed on {} since the page checked {}; nothing was pushed. Reload and look again",
             p.default, p.branch
@@ -637,7 +651,7 @@ pub(super) fn run(
         return Err(behind.map_or(e.clone(), |b| format!("{e}\n{b}")));
     }
     let done =
-        accept_on(p.repo, &base, acc, &p.setup, decider, day, todo_id).map_err(
+        accept_on(&p.repo, &base, acc, &p.setup, decider, day, todo_id).map_err(
             |e| match &behind {
                 Some(b) => format!("{e}\n{b}"),
                 None => e,

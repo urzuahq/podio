@@ -18,12 +18,14 @@ use crate::settings::{self, Span};
 mod accept;
 mod actions;
 mod allow;
+mod apply_judge;
 mod approvals;
 mod attention;
 pub(crate) mod auth;
 mod gates;
 mod http;
 mod inbox;
+pub(crate) mod isolated;
 mod kit;
 mod merge;
 pub(crate) mod merge_gh;
@@ -49,6 +51,11 @@ pub(crate) struct Args {
     /// `/s/<scope>` and acts only in its own store.
     #[arg(long = "tab", value_name = "SCOPE")]
     tabs: Vec<String>,
+    /// Serve as the isolated page `/etc/podio-page/page.json` records: refuse to start unless
+    /// nothing it trusts can be changed by anyone but root or its own user, then run tools only
+    /// from root-owned directories and work only in its own clones (spec/page.md).
+    #[arg(long)]
+    isolated: bool,
 }
 
 /// One built page: its cards document and a version that changes with its content.
@@ -601,6 +608,9 @@ pub(crate) fn run(args: Args, ctx: &Ctx) -> ExitCode {
 }
 
 fn serve(args: Args, ctx: &Ctx) -> Result<(), String> {
+    if args.isolated {
+        isolated::enter()?;
+    }
     let mut ctx = ctx.clone();
     if let Some(s) = args.scope {
         ctx.scope = Some(s);
@@ -668,6 +678,7 @@ fn serve(args: Args, ctx: &Ctx) -> Result<(), String> {
                 .map_err(|e| e.to_string())??;
             app.builder();
             merge::watch(app);
+            apply_judge::watch(app);
         }
         let mut hello = json!({"listening": format!("127.0.0.1:{port}"), "scope": scope});
         if several {

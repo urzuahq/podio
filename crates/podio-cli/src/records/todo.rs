@@ -254,11 +254,6 @@ pub(super) fn run(verb: Verb, ctx: &Ctx) -> Res {
         return Ok(());
     }
     let probe = probe(&verb);
-    // Only a patch stored by this very call may be applied on the judge's allow.
-    let judged = match &verb {
-        Verb::Add { f, .. } | Verb::Set { f, .. } => f.apply.is_some(),
-        _ => false,
-    };
     let cards = match &verb {
         Verb::Add { title: Some(t), f } if !t.is_empty() => Cards::of(f),
         Verb::Set { f, .. } => Cards::of(f),
@@ -326,44 +321,58 @@ pub(super) fn run(verb: Verb, ctx: &Ctx) -> Res {
         }
         Verb::List { .. } => unreachable!(),
     })?;
-    let result = if judged {
-        judged_apply(ctx, result)?
-    } else {
-        result
-    };
     out(&result);
     Ok(())
 }
 
-/// When the judge allowed a stored patch (`page.apply_judge` with `mode: on`), the domain's own
-/// podio applies it at the head the judge read and settles the task, so no Apply card waits on
-/// the person. Anything else leaves the Apply card, which shows the judge's reasons; a failed
-/// apply is kept on the card as `judge.apply_error` and the card stays for the person.
-fn judged_apply(ctx: &Ctx, result: Value) -> Res<Value> {
-    let Some(id) = result.get("id").cloned() else {
-        return Ok(result);
-    };
+/// The page's run of the repo's judge on an Apply card filed while `page.apply_judge` was set
+/// (`apply.judge.kind` "pending"). The page asks the judge itself, from its own clone and its own
+/// tools, and applies only on the allow it just got, at the head the judge read: a verdict in the
+/// store, which an agent could have written, is never acted on. With `mode: on` an allow is
+/// applied and the task settled; anything else leaves the Apply card, with the judge's reasons.
+/// A failed apply is kept as `judge.apply_error` and the card stays for the person.
+pub(crate) fn judge_pending(ctx: &Ctx, tid: &str, by: &str) -> Res<Value> {
     let t = super::read(ctx)?
         .list(Collection::Todos)?
         .into_iter()
-        .find(|t| t.get("id") == Some(&id));
+        .find(|t| py_str(t.get("id")) == tid);
     let Some(t) = t else {
-        return Ok(result);
+        return Ok(json!({"id": tid, "judged": false, "why": "no such task"}));
     };
-    let ap = &t["apply"];
-    if !todo_open(&t)
-        || ap["judge"]["kind"] != "allow"
-        || ap["judge"]["mode"] != "on"
-        || ap["judge"].get("apply_error").is_some()
-    {
-        return Ok(result);
+    if !todo_open(&t) || t["apply"]["judge"]["kind"] != "pending" {
+        return Ok(json!({"id": tid, "judged": false, "why": "nothing waits on the judge"}));
     }
-    let by = super::actor(ctx)?.to_string();
-    let tid = py_str(t.get("id"));
+    let ap = &t["apply"];
     let title = py_str(t.get("title"));
-    let applied = card::run_judged_apply(ap, &title, &tid, &by);
-    let mut res = result;
     let sha = ap["sha256"].clone();
+    let (verdict, applied) = match card::judge_and_apply(ap, &title, tid, by) {
+        Ok(v) => v,
+        Err(e) => (
+            json!({"kind": "escalate", "reasons": [format!("the page couldn't put it to the judge: {e}")],
+                "command": ap["judge"]["command"], "mode": ap["judge"]["mode"], "base": null,
+                "at": super::common::now()}),
+            None,
+        ),
+    };
+    let mut stored = verdict.clone();
+    if let Some(Err(e)) = &applied {
+        stored["apply_error"] = json!(e);
+    }
+    super::write(ctx, |st, _| {
+        let i = find(st, Collection::Todos, "id", tid, "todo")?;
+        let t = &mut st.list_mut(Collection::Todos)[i];
+        if t["apply"]["sha256"] == sha && applied.is_none() {
+            t["apply"]["judge"] = stored.clone();
+        }
+        Ok(())
+    })?;
+    let mut res = json!({"id": tid, "judged": true, "verdict": verdict});
+    let Some(applied) = applied else {
+        return Ok(res);
+    };
+    let tid = tid.to_string();
+    let ap = &json!({"sha256": sha, "repo": ap["repo"], "branch": ap["branch"],
+        "files": ap["files"], "judge": verdict});
     let key = format!("{}:{}", py_str(ap.get("repo")), py_str(ap.get("branch")));
     let (commit, error) = match &applied {
         Ok(a) => (Some(a.commit.clone()), None),
@@ -389,6 +398,7 @@ fn judged_apply(ctx: &Ctx, result: Value) -> Res<Value> {
                     );
                     return Ok(false);
                 }
+                t["apply"]["judge"] = ap["judge"].clone();
                 let when = now();
                 let o = obj(t);
                 o.insert("done_at".into(), json!(when));
@@ -416,6 +426,7 @@ fn judged_apply(ctx: &Ctx, result: Value) -> Res<Value> {
                 let i = find(st, Collection::Todos, "id", &tid, "todo")?;
                 let t = &mut st.list_mut(Collection::Todos)[i];
                 if t["apply"]["sha256"] == sha {
+                    t["apply"]["judge"] = ap["judge"].clone();
                     t["apply"]["judge"]["apply_error"] = json!(e);
                 }
                 Ok(())

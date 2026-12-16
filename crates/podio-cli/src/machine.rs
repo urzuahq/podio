@@ -14,7 +14,8 @@ pub(crate) mod exec;
 pub(crate) mod hosts;
 mod install;
 pub(crate) mod launch;
-mod seal;
+pub(crate) mod seal;
+mod seal_script;
 pub(crate) mod security;
 pub(crate) mod status;
 
@@ -63,6 +64,9 @@ pub(crate) enum Cmd {
     Launch(launch::Args),
     /// Put one release binary on every machine hosts.json lists, behind each machine's ~/.local/bin/podio wrapper.
     Install(install::Args),
+    /// Print the root script that moves the status page to its own system user, out of the
+    /// agents' reach (spec/page.md, Agents on an untrusted box). Runs nothing itself.
+    Seal(seal_script::Args),
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -82,6 +86,7 @@ pub(crate) fn run(cmd: Cmd, ctx: &Ctx) -> ExitCode {
         Cmd::Status(a) => status::run(&sys, ctx, &a),
         Cmd::Launch(a) => launch::run(&sys, ctx, &a),
         Cmd::Install(a) => install::run(&sys, ctx, &a),
+        Cmd::Seal(a) => seal_script::run(&a),
     };
     match done {
         Ok(()) => ExitCode::SUCCESS,

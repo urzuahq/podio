@@ -22,7 +22,7 @@ The page is where the person's decisions enter podio, and while it runs as the s
 ## Done means
 
 - The page answers on its own host name with the `__Host-podio_session` cookie, and `--origin` refuses any other `*.ts.net` host, shown by tests in `crates/podio-cli/tests/serve.rs`.
-- `podio page install --print` writes the root setup script, and `podio serve` started as the page user never opens a store: cards, watch and act go through the broker socket, which refuses a peer whose uid is not the page user, shown by tests.
+- `podio seal` prints the root setup script, and `podio serve` started as the page user never opens a store: cards, watch and act go through the broker socket, which refuses a peer whose uid is not the page user, shown by tests.
 - The broker writes an action only when its page signature, and for approve, accept and answer the person's WebAuthn assertion over that exact action, verify against keys in the page's public directory; a tampered or unsigned action is refused, shown by tests.
 - `podio doctor` reports a `via: page` record without a valid envelope, and `podio page verify` prints the check for each, shown by tests.
 - The merging GitHub credential, `passkeys.json`, `page-sessions.json` and `security.json` belong to the page's user alone, mode 700. The agents' users hold only a bot identity that can't merge to a protected branch, approve as a decider or change protection, and have no passwordless sudo. `podio doctor`, run as an agents' user, passes "merging GitHub credential sealed" and "no passwordless sudo" (spec/page.md, Agents on an untrusted box), shown by tests.

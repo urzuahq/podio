@@ -46,6 +46,9 @@ pub(crate) struct Install {
     /// Files holding the page's credentials beyond its config folder, such as its gh hosts.yml.
     #[serde(default)]
     pub credentials: Vec<PathBuf>,
+    /// The GitHub repos (`owner/repo`) the isolated page may clone and act in; no other.
+    #[serde(default)]
+    pub repos: Vec<String>,
 }
 
 /// What a check needs to know about this machine, as this user sees it.
@@ -229,7 +232,7 @@ pub(crate) fn findings(
 
 /// Reads the install record from its one fixed, root-owned place. No environment variable can
 /// point it elsewhere: an agent sets its own environment.
-fn read_install() -> Result<Install, String> {
+pub(crate) fn read_install() -> Result<Install, String> {
     let text = std::fs::read_to_string(INSTALL_FILE).map_err(|e| format!("{INSTALL_FILE}: {e}"))?;
     serde_json::from_str(&text).map_err(|e| format!("{INSTALL_FILE}: {e}"))
 }
@@ -448,6 +451,7 @@ mod tests {
             .into(),
             merging_logins: vec!["Person".into()],
             credentials: vec!["/var/lib/podio-page/.config/gh/hosts.yml".into()],
+            repos: vec![],
         };
         let mut owners: BTreeMap<PathBuf, u32> =
             install.tools.values().map(|p| (p.clone(), 0)).collect();
@@ -525,6 +529,7 @@ mod tests {
             .into(),
             merging_logins: vec![],
             credentials: vec![],
+            repos: vec![],
         };
         let fake = Fake {
             uid: 1000,

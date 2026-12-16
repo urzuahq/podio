@@ -357,6 +357,7 @@ pub(super) fn parse_accept(args: &[String], sets: &[String], also: &[String]) ->
         .unwrap_or_default();
     let mut acc = Map::new();
     acc.insert("repo".into(), json!(shown(&path)));
+    acc.insert("github".into(), json!(gh_repo));
     acc.insert("branch".into(), json!(branch));
     acc.insert("record".into(), json!(record));
     acc.insert("id".into(), json!(id));
@@ -702,11 +703,10 @@ fn in_scratch_index(path: &Path, steps: &[(&[&str], Option<&str>)]) -> Result<St
     let mut last = String::new();
     for &(args, input) in steps {
         let mut cmd = Command::new("git");
-        cmd.arg("-C")
-            .arg(path)
-            .args(args)
-            .env("GIT_INDEX_FILE", &index);
+        cmd.arg("-C").arg(path).args(args);
+        // After tool_env, which clears the environment in an isolated page.
         tool_env(&mut cmd);
+        cmd.env("GIT_INDEX_FILE", &index);
         let (ok, so, se) =
             run_bounded_input(cmd, GIT_TIMEOUT, input.map(|i| i.as_bytes().to_vec()));
         if !ok {
@@ -830,13 +830,15 @@ pub(super) fn parse_apply(args: &[String]) -> Res<Value> {
     let sha256: String = sha.iter().map(|b| format!("{b:02x}")).collect();
     let mut ap = json!({
         "repo": shown(&path),
+        "github": gh_repo,
         "branch": branch,
         "patch": text,
         "sha256": sha256,
         "files": files,
     });
-    if let (Bootstrap::Off { judge: Some(j), .. }, Some(default)) = (&setup, &default) {
-        ap["judge"] = judge_patch(j, &path, branch, default, &text, &files);
+    if let Bootstrap::Off { judge: Some(j), .. } = &setup {
+        // The page asks the judge, as its own user with its own tools: an agent never does.
+        ap["judge"] = super::judge::pending(j);
     }
     Ok(ap)
 }
@@ -909,10 +911,11 @@ fn git_bytes(
 ) -> Result<Vec<u8>, String> {
     let mut cmd = Command::new("git");
     cmd.arg("-C").arg(path).args(args);
+    // After tool_env, which clears the environment in an isolated page.
+    tool_env(&mut cmd);
     if let Some(i) = index {
         cmd.env("GIT_INDEX_FILE", i);
     }
-    tool_env(&mut cmd);
     cmd.stdin(if input.is_some() {
         Stdio::piped()
     } else {
@@ -1009,10 +1012,19 @@ fn plan(ap: &Value) -> Result<Plan<'_>, String> {
     ) else {
         return Err("this task has no patch to apply".into());
     };
-    let path = PathBuf::from(repo);
-    if !path.is_absolute() {
-        return Err(format!("{repo} is not a git checkout on this machine"));
-    }
+    let path = if crate::web::isolated::install().is_some() {
+        // The isolated page works only in its own clone, named by the card's GitHub repo.
+        let Some(name) = field("github") else {
+            return Err("this card names no GitHub repo; file it again".into());
+        };
+        repo_arg(name, "--apply").map_err(|e| e.0)?
+    } else {
+        let path = PathBuf::from(repo);
+        if !path.is_absolute() {
+            return Err(format!("{repo} is not a git checkout on this machine"));
+        }
+        path
+    };
     if sha256_hex(patch.as_bytes()) != sha256 {
         return Err("the stored patch doesn't match its sha256".into());
     }
@@ -1095,22 +1107,34 @@ enum Via {
     Judge,
 }
 
-/// Applies a stored patch the judge allowed, on the head the judge read: only when the card's
-/// `judge` is an `allow` in mode `on`, and only while the branch is still at that head.
-pub(crate) fn run_judged_apply(
+/// The page's own judging of a stored Apply card: the repo's judge, as the repo's config on its
+/// default branch names it now, asked about each path of the patch at the branch's tip. On an
+/// `allow` with `mode: on`, the patch is applied at the head the judge read. The verdict, and
+/// the apply when there was one; Err when the card can't be planned at all.
+pub(crate) fn judge_and_apply(
     ap: &Value,
     title: &str,
     todo_id: &str,
     by: &str,
-) -> Result<Applied, String> {
-    let j = &ap["judge"];
-    if j["kind"] != "allow" || j["mode"] != "on" {
-        return Err("the judge didn't allow this patch".into());
-    }
-    let Some(head) = j["base"].as_str() else {
-        return Err("the judge's verdict names no head".into());
+) -> Result<(Value, Option<Result<Applied, String>>), String> {
+    let p = plan(ap)?;
+    let Bootstrap::Off { judge: Some(j), .. } = &p.setup else {
+        return Err(format!(
+            "the repo's {} no longer sets page.apply_judge",
+            config_label()
+        ));
     };
-    apply_via(ap, title, todo_id, by, head, Via::Judge)
+    let verdict = judge_patch(j, &p.path, p.branch, &p.default, p.patch, &p.files);
+    if verdict["kind"] != "allow" || j.mode != super::judge::Mode::On {
+        return Ok((verdict, None));
+    }
+    let Some(head) = verdict["base"].as_str() else {
+        return Ok((verdict, None));
+    };
+    let mut ap = ap.clone();
+    ap["judge"] = verdict.clone();
+    let applied = apply_via(&ap, title, todo_id, by, head, Via::Judge);
+    Ok((verdict, Some(applied)))
 }
 
 fn apply_via(
@@ -1242,10 +1266,18 @@ fn staged_problem(wt: &Path, files: &[String]) -> Option<String> {
 /// garita has no validate command; its doctor reads the config and reports a bad one as a config
 /// error.
 fn garita_validate(wt: &Path) -> Option<String> {
-    let exe = std::env::var("PODIO_GARITA")
-        .ok()
-        .filter(|g| !g.is_empty())
-        .unwrap_or_else(|| "garita".into());
+    let exe = if crate::web::isolated::install().is_some() {
+        // The isolated page reads no program from its environment.
+        match crate::web::isolated::program("garita") {
+            Ok(p) => p.to_string_lossy().into_owned(),
+            Err(why) => return Some(format!("garita didn't run: {why}")),
+        }
+    } else {
+        std::env::var("PODIO_GARITA")
+            .ok()
+            .filter(|g| !g.is_empty())
+            .unwrap_or_else(|| "garita".into())
+    };
     let mut cmd = Command::new(exe);
     cmd.arg("doctor").current_dir(wt);
     tool_env(&mut cmd);
@@ -1307,7 +1339,11 @@ fn run_check(wt: &Path, check: &str) -> Option<String> {
     let Some(argv) = shlex::split(check).filter(|a| !a.is_empty()) else {
         return Some(format!("`{check}` did not run: not a command line"));
     };
-    let mut cmd = Command::new(&argv[0]);
+    let prog = match crate::web::isolated::program(&argv[0]) {
+        Ok(p) => p,
+        Err(why) => return Some(format!("`{check}` did not run: {why}")),
+    };
+    let mut cmd = Command::new(prog);
     cmd.args(&argv[1..]).current_dir(wt);
     tool_env(&mut cmd);
     let (ok, out, err) = run_bounded_input(cmd, GIT_TIMEOUT, None);

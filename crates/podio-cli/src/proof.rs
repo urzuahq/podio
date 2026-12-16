@@ -467,6 +467,9 @@ pub(crate) fn origin_repo(dir: &Path) -> Option<String> {
 /// A local checkout of `repo`: a path to (or inside) one, else `<owner>/<repo>` under ~/code or a
 /// cached clone.
 pub(crate) fn repo_arg(repo: &str, flag: &str) -> R<PathBuf> {
+    if let Some(root) = crate::web::isolated::clones() {
+        return isolated_clone(&root, repo, flag);
+    }
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_default();
@@ -527,6 +530,46 @@ pub(crate) fn repo_arg(repo: &str, flag: &str) -> R<PathBuf> {
                 ran.err_tail(1000)
             ));
         }
+    }
+    Ok(dest)
+}
+
+/// The isolated page's own clone of `repo` (`owner/repo`, one its install record lists), cloned
+/// or fetched now: it never works in an agent's checkout, whose git config or hooks would run an
+/// agent's commands as the page's user.
+fn isolated_clone(root: &Path, repo: &str, flag: &str) -> R<PathBuf> {
+    // One git at a time in the page's clones: the render and the judge would collide.
+    static CLONES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = CLONES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let name = repo.strip_prefix("github:").unwrap_or(repo).to_string();
+    if !REPO_NAME.is_match(&name) {
+        return die(format!("{flag}: {repo} is not <owner>/<repo>"));
+    }
+    if let Err(why) = crate::web::isolated::repo_allowed(&name) {
+        return die(format!("{flag}: {why}"));
+    }
+    let dest = root.join(&name);
+    let mut cmd = std::process::Command::new("gh");
+    if dest.join(".git").exists() {
+        cmd = std::process::Command::new("git");
+        cmd.arg("-C")
+            .arg(&dest)
+            .args(["fetch", "--quiet", "--prune", "origin"]);
+    } else {
+        if let Some(parent) = dest.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        cmd.arg("repo").arg("clone").arg(&name).arg(&dest);
+    }
+    tool_env(&mut cmd);
+    let ran = run::bounded(cmd, FETCH_TIMEOUT);
+    if !ran.ok() {
+        return die(format!(
+            "{flag}: can't clone or fetch {name}: {}",
+            ran.err_tail(1000)
+        ));
     }
     Ok(dest)
 }
