@@ -226,10 +226,16 @@ fn review_line(card: &Value) -> String {
     if s(r, "verdict") == "clean" {
         ev("ready", &format!("Reviewed clean by {by} at {}", short(at)))
     } else {
-        ev(
-            "failed",
-            &format!("Review by {by} found: {}", py_str(r.get("findings"))),
-        )
+        let found = match r.get("findings") {
+            Some(Value::String(f)) if !f.trim().is_empty() => f.clone(),
+            Some(Value::Array(fs)) if !fs.is_empty() => fs
+                .iter()
+                .map(|f| py_str(Some(f)))
+                .collect::<Vec<_>>()
+                .join("; "),
+            _ => format!("not clean ({})", py_str(r.get("verdict"))),
+        };
+        ev("failed", &format!("Review by {by} found: {found}"))
     }
 }
 
@@ -555,6 +561,10 @@ mod tests {
         assert!(item(&c, 0).contains("Reviewed by web at ccccccc, not this head"));
         c["review"] = json!({"reviewer": "web", "verdict": "findings", "findings": "no tests", "head": "a".repeat(40)});
         assert!(item(&c, 0).contains("data-state=\"failed\"><span class=\"uk-glyph\" data-state=\"failed\" aria-hidden=\"true\"></span><span>Review by web found: no tests</span>"));
+        c["review"] = json!({"reviewer": "web", "verdict": "findings", "findings": null, "head": "a".repeat(40)});
+        assert!(item(&c, 0).contains("Review by web found: not clean (findings)<"));
+        c["review"]["findings"] = json!(["no tests", "racy"]);
+        assert!(item(&c, 0).contains("Review by web found: no tests; racy<"));
         c["override_ok"] = json!(false);
         c["class"] = json!("guarded");
         assert!(item(&c, 0).contains("data-risk=\"high\""));
