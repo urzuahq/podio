@@ -126,12 +126,12 @@ pub(crate) fn carved_out(st: &State, pr: &Value) -> bool {
     agent_mergeable_classes(st, pr) && files.is_some_and(|f| f.iter().all(|p| agent_rules_path(p)))
 }
 
-/// Why `reviewer` can't give the independent review of `pr`, or None: only an agent may, and
-/// not the domain that owns the PR (central when none does) or the one that handed it over.
+/// Why `reviewer` can't give the independent review of `pr`, or None: only central or a domain
+/// may, and not the domain that owns the PR (central when none does) or the one that handed it
+/// over. A task is its domain's worker, so it never reviews.
 pub(crate) fn not_independent(reviewer: &str, pr: &Value) -> Option<String> {
-    if !(reviewer == "central" || reviewer.starts_with("domain/") || reviewer.starts_with("task/"))
-    {
-        return Some(format!("{reviewer} isn't an agent"));
+    if !(reviewer == "central" || reviewer.starts_with("domain/")) {
+        return Some(format!("{reviewer} isn't central or a domain"));
     }
     let owner = text(pr, "domain")
         .filter(|d| !d.is_empty())
@@ -222,7 +222,7 @@ mod tests {
     fn the_review_must_come_from_an_agent_other_than_the_prs_owner() {
         let pr = json!({"domain": "web", "handed_by": "api"});
         assert!(not_independent("domain/docs", &pr).is_none());
-        assert!(not_independent("task/r1", &pr).is_none());
+        assert!(not_independent("task/r1", &pr).is_some());
         assert!(not_independent("central", &pr).is_none());
         assert!(not_independent("domain/web", &pr).is_some());
         assert!(not_independent("domain/api", &pr).is_some());
