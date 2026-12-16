@@ -299,7 +299,7 @@ pub(super) fn run_pull(a: &PullArgs, ctx: &Ctx) -> Res<ExitCode> {
         .flatten()
         .collect()
     };
-    let (r, new, status) = super::write(ctx, |st, _| {
+    let (r, new, status, notify) = super::write(ctx, |st, _| {
         let mut lim = limits(st);
         if let Some(h) = a.stale_hours {
             lim.stale = h;
@@ -308,6 +308,7 @@ pub(super) fn run_pull(a: &PullArgs, ctx: &Ctx) -> Res<ExitCode> {
             lim.stall = h;
         }
         let r = derived::pull_report(st, lim, super::clock::now_secs(), &events)?;
+        let notify = super::notify::pending(st, built.get("url").and_then(Value::as_str));
         let mut stalled: Vec<String> = strings(&r["stalled"])
             .iter()
             .map(|x| x.split_once(':').map_or(x.as_str(), |(n, _)| n).to_string())
@@ -316,6 +317,7 @@ pub(super) fn run_pull(a: &PullArgs, ctx: &Ctx) -> Res<ExitCode> {
         let before = st.meta.get("pull_stalled").cloned().unwrap_or(Value::Null);
         let new = is_set(r.get("inbox"))
             || is_set(built.get("since_last_build"))
+            || !notify.is_empty()
             || (!stalled.is_empty() && json!(stalled) != before);
         st.meta.insert("pull_stalled".into(), json!(stalled));
         let was_idle = if new || a.resume {
@@ -331,7 +333,7 @@ pub(super) fn run_pull(a: &PullArgs, ctx: &Ctx) -> Res<ExitCode> {
                 "Central's hourly pull found nothing new and paused until you prompt it.",
             );
         }
-        Ok((r, new, derived::pull_status(st)))
+        Ok((r, new, derived::pull_status(st), notify))
     })?;
     let previous = r["previous_pull"]
         .as_str()
@@ -384,6 +386,7 @@ pub(super) fn run_pull(a: &PullArgs, ctx: &Ctx) -> Res<ExitCode> {
         "uncovered",
     );
     println!("direct: {}", dumps(&r["direct"]));
+    println!("notify: {}", dumps(&json!(notify)));
     for p in strings(built.get("problems").unwrap_or(&Value::Null)) {
         println!("problem: {p}");
     }

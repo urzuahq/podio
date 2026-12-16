@@ -27,6 +27,8 @@ pub(crate) struct Fields {
     /// e.g. '5 min', 'needs the Mac'.
     #[arg(long)]
     size: Option<String>,
+    #[arg(long)]
+    urgent: bool,
     /// The PR the page's Merge button merges, at this exact head sha.
     #[arg(long, value_name = "URL@SHA")]
     merge: Option<String>,
@@ -112,6 +114,9 @@ fn todo_fields(t: &mut Value, f: &Fields, probe: &Probe, cards: Cards) -> Res {
         if clock::parse(due).is_none() {
             return die(format!("invalid isoformat string: {}", repr(due)));
         }
+    }
+    if f.urgent {
+        o.insert("urgent".into(), json!(true));
     }
     if !f.step.is_empty() {
         o.insert("steps".into(), json!(f.step));

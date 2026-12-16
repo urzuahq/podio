@@ -18,7 +18,7 @@ mod send;
 pub(crate) use send::{send_logged, Outgoing};
 mod spend;
 pub(crate) mod time;
-mod waiting;
+pub(crate) mod waiting;
 
 pub(crate) type Result<T> = std::result::Result<T, String>;
 
