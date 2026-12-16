@@ -243,7 +243,8 @@ fn counts_html(rows: &[Row<'_>]) -> String {
 }
 
 /// The count header, the session list in the kit's fixed sections (needs you first, the oldest
-/// wait first), the undo bar the list owns and the kit's keyboard map.
+/// wait first, the kit's precedence only breaking ties), the undo bar the list owns and the kit's
+/// keyboard map. Age alone orders a section so a fresh failure never jumps a request kept waiting.
 pub(super) fn inbox(cards: &[&Value], now: i64) -> String {
     let mut rows: Vec<Row<'_>> = cards
         .iter()

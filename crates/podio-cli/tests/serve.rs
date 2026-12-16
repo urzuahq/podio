@@ -3308,6 +3308,11 @@ fn a_question_row_answers_with_a_number_key_and_enter_and_the_post_waits_out_the
         answer.contains("pickButton(row, opt)") && answer.contains("act(b, true)"),
         "the committed answer presses the card's own button: {answer}"
     );
+    assert!(
+        at(answer, "if (b.classList.contains(\"merge-btn\")) {\n        b.click();\n        b.focus();\n        return;")
+            < at(answer, "act(b, true)"),
+        "a keyed merge only arms the button, so it still takes a second press: {answer}"
+    );
     let pick = &js[at(&js, "function pickButton(")..at(&js, "function setupInbox()")];
     assert!(
         pick.contains("!b.dataset.override && !b.dataset.overrideRed && !b.dataset.free"),

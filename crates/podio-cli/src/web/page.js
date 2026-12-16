@@ -700,6 +700,11 @@
         settle();
         return;
       }
+      if (b.classList.contains("merge-btn")) {
+        b.click();
+        b.focus();
+        return;
+      }
       act(b, true);
     });
     const keys = $("#keys");
