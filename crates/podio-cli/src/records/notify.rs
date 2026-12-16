@@ -108,7 +108,7 @@ fn for_you(st: &State) -> Vec<Item> {
 
 /// New items since the last call as notify entries. The first call with no `pushed` list only seeds
 /// it. `pushed` is the list as last seen, whatever the level let through, so lowering the level
-/// later doesn't announce old items.
+/// later doesn't announce old items. Delivery is at most once: the write commits before the caller runs the skill.
 pub(crate) fn pending(st: &mut State, link: Option<&str>) -> Vec<Value> {
     let items = for_you(st);
     let seeded = st.meta.get("pushed").and_then(Value::as_array).cloned();
