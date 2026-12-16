@@ -457,9 +457,9 @@
     if (out.gate) return out.gate + ": " + out.state + (out.warning ? " (" + out.warning + ")" : "");
     return out.message || "Done.";
   }
-  async function act(b) {
+  async function act(b, keyed) {
     if (b.classList.contains("merge-btn")) {
-      if (armMerge(b)) return;
+      if (!keyed && armMerge(b)) return;
       disarmMerge(b);
       if (b.dataset.prompt && !confirm(b.dataset.prompt)) return;
     }
@@ -598,41 +598,90 @@
     c.textContent = "Copied";
     setTimeout(() => { delete c.dataset.state; c.textContent = label; }, 1500);
   });
-  const SORT_KEY = "for-you-sort";
-  const cmp = (x, y) => (x < y ? -1 : x > y ? 1 : 0);
-  const SORTS = {
-    quick: (a, b) => cmp(+b.dataset.click, +a.dataset.click) || cmp(+b.dataset.urgent, +a.dataset.urgent) || SORTS.oldest(a, b),
-    oldest: (a, b) => cmp(+(a.dataset.since || Infinity), +(b.dataset.since || Infinity)),
-    newest: (a, b) => cmp(+(b.dataset.since || -Infinity), +(a.dataset.since || -Infinity)),
-    domain: (a, b) => (a.dataset.domain || "~").localeCompare(b.dataset.domain || "~") || SORTS.newest(a, b),
-    size: (a, b) => cmp(+a.dataset.mins, +b.dataset.mins) || SORTS.newest(a, b),
-  };
-  function sortCards(how) {
-    const box = $(".cards");
-    if (!box || !SORTS[how]) return;
-    const by = SORTS[how];
-    const cards = [...box.children].sort((a, b) => (how === "quick" ? 0 : cmp(+b.dataset.urgent, +a.dataset.urgent)) || by(a, b));
-    box.append(...cards);
+  const CLEARED_KEY = "podio.cleared";
+  function clearedMap() {
+    try { return parse(localStorage.getItem(CLEARED_KEY), {}); } catch (_) { return {}; }
   }
-  function setupSort() {
-    const sel = $("#sort");
-    if (!sel) return;
-    let saved = null;
-    try { saved = localStorage.getItem(SORT_KEY); } catch (_) {}
-    if (saved && SORTS[saved]) { sel.value = saved; sortCards(saved); }
-    sel.addEventListener("change", () => {
-      try { localStorage.setItem(SORT_KEY, sel.value); } catch (_) {}
-      sortCards(sel.value);
+  function saveCleared(m) {
+    const keys = Object.keys(m);
+    for (const k of keys.slice(0, Math.max(0, keys.length - 200))) delete m[k];
+    try { localStorage.setItem(CLEARED_KEY, JSON.stringify(m)); } catch (_) {}
+  }
+  const rowOf = (list, id) => [...list.querySelectorAll(".uk-session")].find((r) => r.dataset.id === id) || null;
+  const optionLabel = (o) => ($(".uk-option__label", o) || o).textContent.trim();
+  function pickButton(row, opt) {
+    const want = opt.dataset.pick;
+    return [...row.querySelectorAll("article button.act")].find((b) => b.dataset.action === want
+      && !b.dataset.override && !b.dataset.overrideRed && !b.dataset.free
+      && (want !== "answer" || b.dataset.reply === opt.dataset.reply)) || null;
+  }
+  function setupInbox() {
+    const list = $("#inbox");
+    if (!list) return;
+    const gone = clearedMap();
+    let hid = 0;
+    for (const row of list.querySelectorAll(".uk-session")) {
+      if (gone[row.dataset.id]) { row.remove(); hid++; }
+    }
+    const show = $("#show-cleared");
+    if (show && hid) {
+      show.hidden = false;
+      show.textContent = "Show cleared (" + hid + ")";
+      show.onclick = () => { saveCleared({}); reload(); };
+    }
+    for (const a of list.querySelectorAll(".uk-peek article")) {
+      a.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") e.stopPropagation();
+      });
+    }
+    let clearing = null;
+    list.addEventListener("uk-clear", (e) => {
+      const m = clearedMap();
+      m[e.detail.id] = Date.now();
+      saveCleared(m);
+      clearing = e.detail.id;
     });
+    list.addEventListener("uk-undo", () => {
+      const row = clearing && rowOf(list, clearing);
+      if (row && !row.hidden) {
+        const m = clearedMap();
+        delete m[clearing];
+        saveCleared(m);
+      }
+      clearing = null;
+      settle();
+    });
+    for (const ev of ["uk-remove", "uk-archive"]) list.addEventListener(ev, (e) => e.preventDefault());
+    list.addEventListener("uk-open", (e) => list.openPeek(e.detail.row));
+    list.addEventListener("click", (e) => {
+      const row = e.target.closest(".uk-session");
+      if (!row || e.target.closest(".uk-peek, button, a")) return;
+      if (row.hasAttribute("data-peek")) list.closePeek();
+      else list.openPeek(row);
+    });
+    list.addEventListener("uk-answer", (e) => {
+      const row = e.detail.row;
+      const opt = [...row.querySelectorAll(".uk-peek__options .uk-option")].find((o) => optionLabel(o) === e.detail.answer);
+      const b = opt && pickButton(row, opt);
+      if (!b || b.disabled) {
+        fail("Not sent: " + (e.detail.answer || "that answer") + " isn't available on this card now" + (me && me.session ? "." : "; sign in first."));
+        settle();
+        return;
+      }
+      act(b, true);
+    });
+    const keys = $("#keys");
+    if (keys) keys.onclick = () => document.dispatchEvent(new CustomEvent("uk-shortcuts"));
   }
   function typing() {
     return [...document.querySelectorAll("main textarea, main input:not([type=radio]):not([type=checkbox])")].some((x) => x.value);
   }
+  const undoing = () => [...document.querySelectorAll("uk-undo-bar")].some((u) => u.active);
   let pending = false;
   function settle() {
     if (!pending) return;
     const note = $("#stale");
-    if (busy || typing()) { if (note) note.hidden = false; return; }
+    if (busy || typing() || undoing()) { if (note) note.hidden = false; return; }
     reload();
   }
   function onVersion(v) {
@@ -690,7 +739,7 @@
     restoreOpen();
     restoreScroll();
     renderNotices();
-    setupSort();
+    setupInbox();
     tick();
     setInterval(tick, 30000);
     const rb = $("#reload");

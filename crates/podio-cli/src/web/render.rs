@@ -135,7 +135,7 @@ fn one_click(card: &Value) -> bool {
         || super::merge::ready_step(card).is_some()
 }
 
-fn informational(card: &Value) -> bool {
+pub(super) fn informational(card: &Value) -> bool {
     s(card, "kind") == "stale"
 }
 
@@ -800,7 +800,7 @@ fn notes_html(card: &Value, now: i64) -> String {
     h
 }
 
-fn card_html(card: &Value, now: i64) -> String {
+pub(super) fn card_html(card: &Value, now: i64) -> String {
     let kind = s(card, "kind");
     let title = s(card, "title");
     let title = if title.is_empty() {
@@ -1043,20 +1043,12 @@ fn page_at(
         .and_then(Value::as_str)
         .filter(|t| !t.is_empty())
         .unwrap_or(scope);
-    let mut cards: Vec<&Value> = doc
+    let cards: Vec<&Value> = doc
         .get("cards")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
         .collect();
-    cards.sort_by_key(|c| {
-        let urgent = c.get("urgent") == Some(&Value::Bool(true));
-        (
-            !one_click(c),
-            !urgent,
-            clock::parse(s(c, "since")).unwrap_or(i64::MAX),
-        )
-    });
     let now = clock::parse(s(doc, "at")).unwrap_or(0);
     let merged: Vec<&Value> = doc
         .get("merged")
@@ -1139,26 +1131,15 @@ fn page_at(
     if !cards.is_empty() {
         let _ = write!(
             h,
-            "<div class=\"for-you-bar\"><span class=\"muted\">{}</span><select id=\"sort\" class=\"uk-select uk-select--sm\" aria-label=\"Sort\">",
+            "<div class=\"for-you-bar\"><span class=\"muted\">{}</span><button type=\"button\" class=\"uk-btn uk-btn--quiet\" id=\"show-cleared\" hidden>Show cleared</button><button type=\"button\" class=\"uk-btn uk-btn--quiet\" id=\"keys\">Keyboard shortcuts</button></div>",
             esc(&summary(&cards))
         );
-        for (v, l) in [
-            ("quick", "Quickest first"),
-            ("oldest", "Urgent first, oldest first"),
-            ("newest", "Newest first"),
-            ("domain", "By domain"),
-            ("size", "Shortest task first"),
-        ] {
-            let _ = write!(h, "<option value=\"{v}\">{l}</option>");
-        }
-        h.push_str("</select></div>");
     }
     h.push_str(&super::merge_html::merge_all(doc));
-    h.push_str("<div class=\"cards\">");
-    for c in &cards {
-        h.push_str(&card_html(c, now));
+    if !cards.is_empty() {
+        h.push_str(&super::inbox::inbox(&cards, now));
     }
-    h.push_str("</div></section>");
+    h.push_str("</section>");
     let _ = write!(
         h,
         "<section><details class=\"uk-disclosure fold\" data-key=\"sec:merged\" open><summary>{CHEVRON}<h2>Merged and decided <span class=\"count\">{}</span></h2></summary><p class=\"muted\">since {}</p><ul class=\"list\">",

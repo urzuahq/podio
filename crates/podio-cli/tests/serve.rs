@@ -3177,7 +3177,7 @@ fn whoami_names_the_github_login_the_actions_use() {
 }
 
 #[test]
-fn for_you_lists_urgent_first_then_oldest_with_a_sort_and_a_summary() {
+fn the_inbox_has_a_count_header_and_fixed_sections_needs_you_first_oldest_first() {
     let e = Env::new();
     let old = add_todo(
         &e,
@@ -3218,23 +3218,158 @@ fn for_you_lists_urgent_first_then_oldest_with_a_sort_and_a_summary() {
         page.contains("1 decision · 3 tasks · urgent first"),
         "the summary bar: {page}"
     );
-    for opt in ["oldest", "newest", "domain", "size"] {
-        assert!(
-            page.contains(&format!("<option value=\"{opt}\"")),
-            "{opt}: {page}"
-        );
-    }
+    let sections: Vec<usize> = ["pinned", "needs"]
+        .iter()
+        .map(|id| {
+            at(
+                &page,
+                &format!("<section class=\"uk-section\" data-section=\"{id}\""),
+            )
+        })
+        .collect();
     assert!(
-        page.contains("<select id=\"sort\" class=\"uk-select uk-select--sm\""),
+        at(&page, "<uk-count-header class=\"uk-counts\" for=\"inbox\"")
+            < at(&page, "<uk-session-list id=\"inbox\"")
+            && sections[0] < sections[1]
+            && sections[1] < order[1],
+        "a count header, then the fixed sections, urgent pinned above needs you: {page}"
+    );
+    assert!(
+        page.contains("data-filter=\"needs\" aria-pressed=\"false\" data-tone=\"needs\"><b>4</b>need you</button>"),
         "{page}"
     );
-    assert!(page.contains("data-urgent=\"1\""), "{page}");
-    let js = s.get("/page.js").text;
     assert!(
-        js.contains("for-you-sort")
-            && js.contains("try { saved = localStorage.getItem")
-            && js.contains("try { localStorage.setItem"),
-        "the choice is saved in localStorage, guarded: {js}"
+        page.contains("<span class=\"uk-section__count\">3</span>"),
+        "needs you holds the three that aren't urgent: {page}"
+    );
+    assert!(
+        !page.contains("id=\"sort\""),
+        "the kit's sections fix the order: {page}"
+    );
+    assert!(page.contains("data-urgent=\"1\""), "{page}");
+}
+
+#[test]
+fn a_question_row_answers_with_a_number_key_and_enter_and_the_post_waits_out_the_undo() {
+    let e = Env::new();
+    let dec = add_decision(&e, "Ship it?");
+    let s = e.serve();
+    let page = s.get("/").text;
+    let row = &page[at(
+        &page,
+        &format!("<div class=\"uk-session\" data-id=\"decision:{dec}@"),
+    )..];
+    let row = &row[..at(row, "<article")];
+    for shown in [
+        "data-state=\"needs-answer\"",
+        "<span class=\"uk-session__title\">Ship it?</span>",
+        "<span class=\"uk-session__summary\" data-question>w</span>",
+        "<div class=\"uk-peek\" hidden><p class=\"uk-peek__question\">Ship it?</p>",
+        "data-pick=\"answer\" data-reply=\"yes\"><span class=\"uk-option__num\">1</span>",
+        "data-pick=\"answer\" data-reply=\"no\"><span class=\"uk-option__num\">2</span>",
+    ] {
+        assert!(row.contains(shown), "{shown}: {row}");
+    }
+    assert!(
+        page.contains("data-confirm=\"Tap again: yes\" data-action=\"answer\""),
+        "a tap still arms before it answers: {page}"
+    );
+    let kit = s.get("/ui-kit.js").text;
+    let send = &kit[at(&kit, "  send(row) {")..at(&kit, "  pickInPeek(index) {")];
+    assert!(
+        at(send, "this.undo.start(") < at(send, "onCommit: () => {")
+            && at(send, "onCommit: () => {")
+                < at(send, "this.emit(\"uk-answer\", row, { answer })"),
+        "the kit's peek sends only when its undo window commits: {send}"
+    );
+    let js = s.get("/page.js").text;
+    let glue = &js[at(&js, "function setupInbox()")..];
+    let answer = &glue[at(glue, "list.addEventListener(\"uk-answer\"")..];
+    assert!(
+        answer.contains("pickButton(row, opt)") && answer.contains("act(b, true)"),
+        "the committed answer presses the card's own button: {answer}"
+    );
+    let pick = &js[at(&js, "function pickButton(")..at(&js, "function setupInbox()")];
+    assert!(
+        pick.contains("!b.dataset.override && !b.dataset.overrideRed && !b.dataset.free"),
+        "a key never overrides: {pick}"
+    );
+    assert!(
+        js.contains("if (busy || typing() || undoing())"),
+        "a live reload waits out an undo window: {js}"
+    );
+}
+
+#[test]
+fn approval_rows_offer_only_the_cards_guarded_buttons_as_numbered_options() {
+    let e = Env::new();
+    github_pr(&e, HEAD, "REVIEW_REQUIRED", false);
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({"approve_only": true}));
+    let (s, _a) = signed_in(&e);
+    checked_card(&s, &format!("todo:{id}"));
+    let page = s.get("/").text;
+    let row = &page[at(&page, &format!("data-id=\"todo:{id}@"))..];
+    assert!(row.starts_with(&format!("data-id=\"todo:{id}@")), "{row}");
+    let head = &row[..at(row, "<article")];
+    assert!(
+        head.contains("data-state=\"needs-approval\"")
+            && head.contains("data-pick=\"approve-todo\" data-reply=\"\"><span class=\"uk-option__num\">1</span><span class=\"uk-option__body\"><span class=\"uk-option__label\">Approve (no merge)</span>"),
+        "{head}"
+    );
+    let b = merge_button(&page, id, "approve-todo").expect("the card's own button");
+    assert!(b.contains("data-confirm="), "{b}");
+    assert!(!head.contains("data-pick=\"merge\""), "{head}");
+}
+
+#[test]
+fn the_inbox_keys_come_from_the_kit_and_e_clears_a_card_behind_an_undo() {
+    let e = Env::new();
+    add_todo(&e, "A task", &json!({}));
+    let s = e.serve();
+    let page = s.get("/").text;
+    assert!(
+        page.contains("</uk-session-list><uk-shortcut-sheet></uk-shortcut-sheet>")
+            && page.contains("id=\"keys\">Keyboard shortcuts</button>"),
+        "the kit's keyboard map: {page}"
+    );
+    let kit = s.get("/ui-kit.js").text;
+    for binding in [
+        "{ id: \"next\", combos: [\"j\", \"arrowdown\"]",
+        "combos: [\"k\", \"arrowup\"]",
+        "{ id: \"peek\", combos: [\"space\"]",
+        "label: \"Undo, then close peek, then clear selection\"",
+        "{ id: \"clear\", combos: [\"e\"], label: \"Clear the card\"",
+        "if (row && this.emit(\"uk-clear\", row)) this.dismiss(row, \"Cleared\");",
+    ] {
+        assert!(kit.contains(binding), "{binding}");
+    }
+    let list = &kit[at(&kit, "var SessionList = class")..at(&kit, "define(\"uk-session-list\"")];
+    let esc = &list[at(list, "if (event.key === \"Escape\") {")..];
+    assert!(
+        at(esc, "if (handleEscape()) return handled();") < at(esc, "this.select(null, false);"),
+        "Esc undoes or closes the peek (its layers, newest first) before it clears the selection"
+    );
+    let js = s.get("/page.js").text;
+    let glue = &js[at(&js, "function setupInbox()")..];
+    for shown in [
+        "list.addEventListener(\"uk-clear\"",
+        "list.addEventListener(\"uk-undo\"",
+        "for (const ev of [\"uk-remove\", \"uk-archive\"]) list.addEventListener(ev, (e) => e.preventDefault());",
+        "list.addEventListener(\"uk-open\", (e) => list.openPeek(e.detail.row));",
+        "if (gone[row.dataset.id]) { row.remove(); hid++; }",
+    ] {
+        assert!(glue.contains(shown), "{shown}: {glue}");
+    }
+    assert!(
+        js.contains("try { localStorage.setItem(CLEARED_KEY"),
+        "{js}"
+    );
+    let clear = &glue[at(glue, "\"uk-clear\"")..at(glue, "\"uk-undo\"")];
+    assert!(!clear.contains("post("), "clearing writes nothing: {clear}");
+    let css = s.get("/page.css").text;
+    assert!(
+        css.contains("uk-session-list:not(:defined) .uk-peek[hidden] { display: flex; }"),
+        "without the kit every card stays shown: {css}"
     );
 }
 
