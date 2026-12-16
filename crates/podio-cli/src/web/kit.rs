@@ -3,6 +3,7 @@
 pub(super) const MANIFEST: &str = include_str!("ui-kit/MANIFEST");
 pub(super) const CSS: &str = include_str!("ui-kit/ui-kit.css");
 pub(super) const JS: &str = include_str!("ui-kit/ui-kit.js");
+pub(super) const MAP: &str = include_str!("ui-kit/ui-kit.js.map");
 
 /// The pinned release tag, from the manifest's `tag` line.
 pub(super) fn tag() -> &'static str {
@@ -26,7 +27,11 @@ mod tests {
 
     #[test]
     fn manifest_hashes_match_the_vendored_files() {
-        for (name, body) in [("ui-kit.css", CSS), ("ui-kit.js", JS)] {
+        for (name, body) in [
+            ("ui-kit.css", CSS),
+            ("ui-kit.js", JS),
+            ("ui-kit.js.map", MAP),
+        ] {
             let line = MANIFEST
                 .lines()
                 .find_map(|l| l.strip_prefix(name)?.strip_prefix(' '))

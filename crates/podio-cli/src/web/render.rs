@@ -140,13 +140,19 @@ fn informational(card: &Value) -> bool {
 }
 
 fn button(action: &str, card: &Value, label: &str, extra: &[(&str, &str)]) -> String {
+    let two_tap = matches!(action, "answer" | "accept" | "apply" | "approve");
     let go = if matches!(action, "accept" | "apply" | "approve") {
-        " go"
+        " uk-btn--go"
     } else {
         ""
     };
+    let confirm = if two_tap {
+        format!(" data-confirm=\"{}\"", esc(&format!("Tap again: {label}")))
+    } else {
+        String::new()
+    };
     let mut b = format!(
-        "<button type=\"button\" class=\"act{go}\" data-action=\"{}\" data-subject=\"{}\" data-card=\"{}\"",
+        "<button type=\"button\" class=\"uk-btn act{go}\"{confirm} data-action=\"{}\" data-subject=\"{}\" data-card=\"{}\"",
         esc(action),
         esc(s(card, "subject")),
         esc(s(card, "id"))
@@ -170,15 +176,29 @@ fn steps_html(card: &Value) -> String {
         return String::new();
     }
     let mut h = String::from("<div class=\"stepbox\">");
-    if steps.iter().filter(|t| is_command(t)).count() > 1 {
-        h.push_str("<button type=\"button\" class=\"copy-all\">Copy all commands</button>");
+    let cmds: Vec<&str> = steps
+        .iter()
+        .filter(|t| is_command(t))
+        .map(|t| command_of(t))
+        .collect();
+    if cmds.len() > 1 {
+        let all = cmds
+            .iter()
+            .map(|c| format!("{{ {c}\n}}"))
+            .collect::<Vec<_>>()
+            .join(" &&\n");
+        let _ = write!(
+            h,
+            "<button type=\"button\" class=\"uk-btn copy-all\" data-copy=\"{}\">Copy all commands</button>",
+            esc(&all)
+        );
     }
     h.push_str("<ol class=\"steps\">");
     for st in &steps {
         if is_command(st) {
             let _ = write!(
                 h,
-                "<li><div class=\"cmd\"><pre><code>{}</code></pre><button type=\"button\" class=\"copy\" title=\"Copy command\">Copy</button></div></li>",
+                "<li><div class=\"cmd\"><div class=\"uk-codeblock\"><pre><code>{0}</code></pre></div><button type=\"button\" class=\"uk-btn copy\" data-copy=\"{0}\" title=\"Copy command\">Copy</button></div></li>",
                 esc(command_of(st))
             );
         } else {
@@ -207,13 +227,17 @@ fn by_hand_html(card: &Value) -> String {
 fn skill_html(f: &Value) -> String {
     let mut h = String::from("<div class=\"skill\">");
     let pre = |h: &mut String, label: &str, t: &str| {
-        let _ = write!(h, "<p><b>{label}:</b></p><pre>{}</pre>", esc(t));
+        let _ = write!(
+            h,
+            "<p><b>{label}:</b></p><pre class=\"uk-code\">{}</pre>",
+            esc(t)
+        );
     };
     let v = |k: &str| py_str(f.get(k));
     if s(f, "kind") == "launch" {
         let _ = write!(
             h,
-            "<p><b>Launch:</b> a domain with the {} skill v{} (files {}, launch {})</p><p><b>Project:</b> <code>{}</code> · <b>Roster:</b> {} · <b>Vars:</b> <code>{}</code></p>",
+            "<p><b>Launch:</b> a domain with the {} skill v{} (files {}, launch {})</p><p><b>Project:</b> <code class=\"uk-code-inline\">{}</code> · <b>Roster:</b> {} · <b>Vars:</b> <code class=\"uk-code-inline\">{}</code></p>",
             esc(&v("skill")),
             esc(&v("version")),
             esc(v("hash").get(..12).unwrap_or("")),
@@ -225,7 +249,7 @@ fn skill_html(f: &Value) -> String {
         if let Some(start) = f.get("start").filter(|x| x.is_object()) {
             let _ = write!(
                 h,
-                "<p><b>Start:</b> <code>{}</code></p>",
+                "<p><b>Start:</b> <code class=\"uk-code-inline\">{}</code></p>",
                 esc(&start.to_string())
             );
         }
@@ -271,6 +295,7 @@ fn body_of(card: &Value) -> String {
     if let Some(f) = card.get("skill").filter(|f| f.is_object()) {
         h.push_str(&skill_html(f));
     }
+    let mut prose = String::new();
     for (k, label) in [
         ("what", "What"),
         ("why", "Why"),
@@ -280,11 +305,14 @@ fn body_of(card: &Value) -> String {
         let t = s(card, k);
         if !t.is_empty() {
             if label.is_empty() {
-                let _ = write!(h, "<p>{}</p>", esc(t));
+                let _ = write!(prose, "<p>{}</p>", esc(t));
             } else {
-                let _ = write!(h, "<p><b>{label}:</b> {}</p>", esc(t));
+                let _ = write!(prose, "<p><b>{label}:</b> {}</p>", esc(t));
             }
         }
+    }
+    if !prose.is_empty() {
+        let _ = write!(h, "<div class=\"uk-prose\">{prose}</div>");
     }
     if let Some(req) = card
         .get("requires")
@@ -295,7 +323,7 @@ fn body_of(card: &Value) -> String {
         for r in req {
             let _ = write!(
                 h,
-                "<li><code>{}</code> <span class=\"muted\">{}</span></li>",
+                "<li><code class=\"uk-code-inline\">{}</code> <span class=\"muted\">{}</span></li>",
                 esc(s(r, "path")),
                 esc(s(r, "pattern"))
             );
@@ -363,7 +391,10 @@ fn diff_html(patch: &str) -> String {
         .split('\n')
         .collect();
     let long = lines.len() > DIFF_SHOWN;
-    let mut h = format!("<pre class=\"diff{}\">", if long { " long" } else { "" });
+    let mut h = format!(
+        "<div class=\"uk-codeblock\"><pre class=\"diff{}\">",
+        if long { " long" } else { "" }
+    );
     for l in &lines {
         let _ = write!(
             h,
@@ -372,9 +403,9 @@ fn diff_html(patch: &str) -> String {
             if l.is_empty() { " ".into() } else { esc(l) }
         );
     }
-    h.push_str("</pre>");
+    h.push_str("</pre></div>");
     if long {
-        h.push_str("<button type=\"button\" class=\"show-all\">Show all</button>");
+        h.push_str("<button type=\"button\" class=\"uk-btn show-all\">Show all</button>");
     }
     h
 }
@@ -399,7 +430,11 @@ fn apply_html(card: &Value, ap: &Value) -> String {
         String::new()
     } else {
         let short: String = head.chars().take(7).collect();
-        format!(" at <code title=\"{}\">{}</code>", esc(head), esc(&short))
+        format!(
+            " at <code class=\"uk-code-inline\" title=\"{}\">{}</code>",
+            esc(head),
+            esc(&short)
+        )
     };
     let new = if check["new_branch"] == Value::Bool(true) {
         " <span class=\"new-branch\">(a new branch from the default branch)</span>"
@@ -410,10 +445,15 @@ fn apply_html(card: &Value, ap: &Value) -> String {
         .as_array()
         .into_iter()
         .flatten()
-        .map(|f| format!("<li><code>{}</code></li>", esc(&py_str(Some(f)))))
+        .map(|f| {
+            format!(
+                "<li><code class=\"uk-code-inline\">{}</code></li>",
+                esc(&py_str(Some(f)))
+            )
+        })
         .collect();
     format!(
-        "<p class=\"muted\">Applies to <code>{}</code>{at}{new}:</p><ul class=\"files\">{}</ul>{}{}",
+        "<p class=\"muted\">Applies to <code class=\"uk-code-inline\">{}</code>{at}{new}:</p><ul class=\"files\">{}</ul>{}{}",
         esc(s(ap, "branch")),
         files.join(""),
         diff_html(s(ap, "patch")),
@@ -429,14 +469,17 @@ fn accept_html(card: &Value, acc: &Value) -> String {
         let _ = write!(h, "<dt>{label}</dt><dd>{value}</dd>");
     };
     let gh_repo = s(check, "repo");
-    let path = format!("<code>{}</code>", esc(s(acc, "repo")));
+    let path = format!(
+        "<code class=\"uk-code-inline\">{}</code>",
+        esc(s(acc, "repo"))
+    );
     row(
         "Repo",
         if gh_repo.is_empty() {
             path
         } else {
             format!(
-                "<code>{}</code> <span class=\"muted\">{path}</span>",
+                "<code class=\"uk-code-inline\">{}</code> <span class=\"muted\">{path}</span>",
                 esc(gh_repo)
             )
         },
@@ -446,11 +489,18 @@ fn accept_html(card: &Value, acc: &Value) -> String {
         String::new()
     } else {
         let short: String = head.chars().take(7).collect();
-        format!(" at <code title=\"{}\">{}</code>", esc(head), esc(&short))
+        format!(
+            " at <code class=\"uk-code-inline\" title=\"{}\">{}</code>",
+            esc(head),
+            esc(&short)
+        )
     };
     row(
         "Branch",
-        format!("<code>{}</code>{at}", esc(s(acc, "branch"))),
+        format!(
+            "<code class=\"uk-code-inline\">{}</code>{at}",
+            esc(s(acc, "branch"))
+        ),
     );
     let id = s(acc, "id");
     let id = if id.is_empty() {
@@ -460,7 +510,10 @@ fn accept_html(card: &Value, acc: &Value) -> String {
     };
     row(
         "Record",
-        format!("<code>{}</code>{id}", esc(s(acc, "record"))),
+        format!(
+            "<code class=\"uk-code-inline\">{}</code>{id}",
+            esc(s(acc, "record"))
+        ),
     );
     let title = s(check, "title");
     if !title.is_empty() {
@@ -485,7 +538,7 @@ fn accept_html(card: &Value, acc: &Value) -> String {
     };
     let set: Vec<String> = rows("set")
         .iter()
-        .map(|r| format!("<code>{}</code>", r.join(": ")))
+        .map(|r| format!("<code class=\"uk-code-inline\">{}</code>", r.join(": ")))
         .collect();
     if !set.is_empty() {
         row("Also sets", set.join("<br>"));
@@ -493,7 +546,7 @@ fn accept_html(card: &Value, acc: &Value) -> String {
     let also: Vec<String> = rows("also")
         .iter()
         .map(|r| match r.split_first() {
-            Some((path, line)) => format!("<code>{path}</code>: <code>{}</code>", line.join(": ")),
+            Some((path, line)) => format!("<code class=\"uk-code-inline\">{path}</code>: <code class=\"uk-code-inline\">{}</code>", line.join(": ")),
             None => String::new(),
         })
         .collect();
@@ -505,7 +558,7 @@ fn accept_html(card: &Value, acc: &Value) -> String {
     let url = s(check, "url");
     if !summary.is_empty() || !url.is_empty() {
         h.push_str("<div class=\"record\"><p class=\"record-label\">What you're accepting</p>");
-        h.push_str(&record_text(summary));
+        let _ = write!(h, "<div class=\"uk-prose\">{}</div>", record_text(summary));
         if !url.is_empty() {
             let _ = write!(h, "<p>{}</p>", link(url, "Read the full record on GitHub"));
         }
@@ -657,7 +710,7 @@ fn actions_of(card: &Value) -> String {
                     let r = py_str(Some(r));
                     let _ = write!(
                         h,
-                        "<button type=\"button\" class=\"copy\" data-copy=\"{0}\">{0}</button>",
+                        "<button type=\"button\" class=\"uk-btn copy\" data-copy=\"{0}\">{0}</button>",
                         esc(&r)
                     );
                 }
@@ -974,7 +1027,7 @@ fn page_at(
     let mut h = String::new();
     let _ = write!(
         h,
-        "<!doctype html><html lang=\"en\" data-theme=\"auto\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>{} · podio</title><link rel=\"stylesheet\" href=\"/ui-kit.css\"><link rel=\"stylesheet\" href=\"/page.css\"><script type=\"module\" src=\"/ui-kit.js\"></script><script src=\"/page.js\" defer></script></head><body class=\"uk-app\" data-version=\"{}\" data-ui-kit=\"{}\"><uk-toast-region id=\"notices\"></uk-toast-region><main>",
+        "<!doctype html><html lang=\"en\" data-theme=\"auto\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>{} · podio</title><link rel=\"stylesheet\" href=\"/ui-kit.css\"><link rel=\"stylesheet\" href=\"/page.css\"><script type=\"module\" src=\"/ui-kit.js\"></script><script src=\"/page.js\" defer></script></head><body class=\"uk-app\" data-version=\"{}\" data-ui-kit=\"{}\"><uk-toast-region id=\"notices\" position=\"top-end\"></uk-toast-region><main>",
         esc(scope),
         esc(version),
         super::kit::tag()
@@ -1005,7 +1058,7 @@ fn page_at(
     };
     let _ = write!(
         h,
-        "<header><div class=\"scope\">{}</div><h1 class=\"headline\">{}</h1><div class=\"meta\">{}{}<span id=\"live\" class=\"stale\" hidden>reconnecting…</span><span id=\"stale\" class=\"stale\" hidden>updated; <button type=\"button\" id=\"reload\">reload</button></span><uk-segmented id=\"theme\" class=\"uk-segmented theme\" aria-label=\"Theme\"><label><input type=\"radio\" name=\"theme\" value=\"auto\" checked>Auto</label><label><input type=\"radio\" name=\"theme\" value=\"dark\">Dark</label><label><input type=\"radio\" name=\"theme\" value=\"light\">Light</label></uk-segmented></div>{}<div id=\"auth\" class=\"auth\"></div></header>",
+        "<header><div class=\"scope\">{}</div><h1 class=\"headline\">{}</h1><div class=\"meta\">{}{}<span id=\"live\" class=\"stale\" hidden>reconnecting…</span><span id=\"stale\" class=\"stale\" hidden>updated; <button type=\"button\" class=\"uk-btn\" id=\"reload\">reload</button></span><uk-segmented id=\"theme\" class=\"uk-segmented theme\" aria-label=\"Theme\"><label><input type=\"radio\" name=\"theme\" value=\"auto\" checked>Auto</label><label><input type=\"radio\" name=\"theme\" value=\"dark\">Dark</label><label><input type=\"radio\" name=\"theme\" value=\"light\">Light</label></uk-segmented></div>{}<div id=\"auth\" class=\"auth\"></div></header>",
         esc(scope),
         esc(&headline),
         status::updated(
@@ -1145,11 +1198,11 @@ mod tests {
         };
         let ok = card_html(&card(json!({"ok": true, "head": head, "repo": "o/r"})), 0);
         for shown in [
-            "<code>o/r</code> <span class=\"muted\"><code>/w/r</code></span>",
-            "<code>rfc-5</code> at <code title=\"0123456789abcdef0123456789abcdef01234567\">0123456</code>",
-            "<code>docs/rfc/RFC-5-x.md</code> (RFC-5)",
-            "<code>Review: &lt;b&gt;2027&lt;/b&gt;</code>",
-            "<code>docs/rfc/RFC-4-y.md</code>: <code>Superseded-by: RFC-5</code>",
+            "<code class=\"uk-code-inline\">o/r</code> <span class=\"muted\"><code class=\"uk-code-inline\">/w/r</code></span>",
+            "<code class=\"uk-code-inline\">rfc-5</code> at <code class=\"uk-code-inline\" title=\"0123456789abcdef0123456789abcdef01234567\">0123456</code>",
+            "<code class=\"uk-code-inline\">docs/rfc/RFC-5-x.md</code> (RFC-5)",
+            "<code class=\"uk-code-inline\">Review: &lt;b&gt;2027&lt;/b&gt;</code>",
+            "<code class=\"uk-code-inline\">docs/rfc/RFC-4-y.md</code>: <code class=\"uk-code-inline\">Superseded-by: RFC-5</code>",
             "data-action=\"accept\"",
             "data-head=\"0123456789abcdef0123456789abcdef01234567\"",
         ] {
@@ -1190,7 +1243,7 @@ mod tests {
             "data-needs-gh=\"1\"",
             "<p class=\"as-you muted\" data-as=\"accept\"></p>",
             "<p class=\"error try\">Last try failed: <span class=\"pre\">push &lt;rejected&gt;</span></p>",
-            &format!("<details class=\"uk-disclosure by-hand\"><summary>{CHEVRON}Or do it by hand</summary><div class=\"stepbox\"><button type=\"button\" class=\"copy-all\">Copy all commands</button>"),
+            &format!("<details class=\"uk-disclosure by-hand\"><summary>{CHEVRON}Or do it by hand</summary><div class=\"stepbox\"><button type=\"button\" class=\"uk-btn copy-all\" data-copy="),
         ] {
             assert!(h.contains(shown), "{shown}: {h}");
         }
@@ -1286,12 +1339,16 @@ mod tests {
         let card = json!({"id": "c1", "subject": "s1"});
         for action in ["accept", "apply", "approve"] {
             let h = button(action, &card, "Label", &[]);
-            assert!(h.contains("class=\"act go\""), "{action}: {h}");
+            assert!(
+                h.contains("class=\"uk-btn act uk-btn--go\""),
+                "{action}: {h}"
+            );
         }
         for action in ["done", "skip", "gate"] {
             let h = button(action, &card, "Label", &[]);
-            assert!(h.contains("class=\"act\""), "{action}: {h}");
-            assert!(!h.contains(" go"), "{action}: {h}");
+            assert!(h.contains("class=\"uk-btn act\""), "{action}: {h}");
+            assert!(!h.contains("data-confirm"), "{action}: {h}");
+            assert!(!h.contains("uk-btn--go"), "{action}: {h}");
         }
     }
 }

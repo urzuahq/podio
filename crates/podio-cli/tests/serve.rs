@@ -735,6 +735,7 @@ fn a_forged_host_from_loopback_is_refused_for_reads_and_actions() {
             "/page.css",
             "/ui-kit.css",
             "/ui-kit.js",
+            "/ui-kit.js.map",
             "/cards.json",
             "/whoami",
         ] {
@@ -1375,15 +1376,15 @@ fn accept_commits_the_status_change_to_the_branch_and_settles_the_todo() {
     );
     let html = s.get("/").text;
     for shown in [
-        "<code>o/r</code>".to_string(),
-        format!("<code>{}</code>", o.co.display()),
+        "<code class=\"uk-code-inline\">o/r</code>".to_string(),
+        format!("<code class=\"uk-code-inline\">{}</code>", o.co.display()),
         format!(
-            "<code>rfc-5</code> at <code title=\"{tip}\">{}</code>",
+            "<code class=\"uk-code-inline\">rfc-5</code> at <code class=\"uk-code-inline\" title=\"{tip}\">{}</code>",
             &tip[..7]
         ),
-        format!("<code>{RECORD}</code> (RFC-5)"),
-        "<code>Review: 2027-06</code>".to_string(),
-        format!("<code>{OTHER}</code>: <code>Superseded-by: RFC-5</code>"),
+        format!("<code class=\"uk-code-inline\">{RECORD}</code> (RFC-5)"),
+        "<code class=\"uk-code-inline\">Review: 2027-06</code>".to_string(),
+        format!("<code class=\"uk-code-inline\">{OTHER}</code>: <code class=\"uk-code-inline\">Superseded-by: RFC-5</code>"),
         format!("data-head=\"{tip}\""),
         format!("Accept at {}", &tip[..7]),
         "<dt>Title</dt><dd>5 — X</dd>".to_string(),
@@ -3293,7 +3294,7 @@ fn a_decision_kept_to_its_thread_gets_copy_buttons_and_a_hint() {
         (y.to_string(), x.to_string())
     };
     assert!(
-        a.contains("class=\"copy\" data-copy=\"ship it\">ship it</button>"),
+        a.contains("class=\"uk-btn copy\" data-copy=\"ship it\">ship it</button>"),
         "{a}"
     );
     assert!(a.contains("Answer in its thread"), "{a}");
@@ -3344,7 +3345,7 @@ fn steps_get_copy_buttons_and_commands_are_copied_all_at_once() {
     add_todo(&e, "One command", &json!({"steps": ["cargo test", "Look"]}));
     let page = e.serve().get("/").text;
     assert!(
-        page.contains("<div class=\"cmd\"><pre><code>git pull --ff-only</code></pre><button type=\"button\" class=\"copy\""),
+        page.contains("<div class=\"cmd\"><div class=\"uk-codeblock\"><pre><code>git pull --ff-only</code></pre></div><button type=\"button\" class=\"uk-btn copy\" data-copy=\"git pull --ff-only\""),
         "a command with its copy button, the $ stripped: {page}"
     );
     assert!(
@@ -3384,7 +3385,7 @@ fn an_apply_card_shows_a_coloured_diff_who_it_runs_as_and_steps_folded() {
         "<span class=\"add\">+    timeout-minutes: 10</span>",
         "<span class=\"hunk\">@@",
         "<span class=\"file\">+++ b/.github/workflows/ci.yml</span>",
-        "<ul class=\"files\"><li><code>.github/workflows/ci.yml</code></li></ul>",
+        "<ul class=\"files\"><li><code class=\"uk-code-inline\">.github/workflows/ci.yml</code></li></ul>",
         "data-as=\"apply\" data-branch=\"fix-ci\"",
         "data-needs-gh=\"1\"",
         "<details class=\"uk-disclosure by-hand\"><summary><span class=\"uk-icon uk-disclosure__chevron\" data-icon=\"chevron-right\" aria-hidden=\"true\"></span>Or do it by hand</summary>",
@@ -3436,7 +3437,7 @@ fn a_long_patch_offers_show_all_and_a_failed_apply_shows_its_last_try() {
     let page = s.get("/").text;
     assert!(page.contains("<pre class=\"diff long\">"), "{page}");
     assert!(
-        page.contains("class=\"show-all\">Show all</button>"),
+        page.contains("class=\"uk-btn show-all\">Show all</button>"),
         "{page}"
     );
     assert!(!page.contains("Last try failed"), "{page}");
@@ -3560,7 +3561,7 @@ fn each_status_section_shows_with_data_and_is_absent_without_it() {
     for want in [
         "Merge: <strong>class</strong> · Deploy: <strong>ask</strong> · Guarded: <strong>none</strong> · Page clicks wake: <strong>per central_wake</strong> · Notify: <strong>urgent</strong>",
         "Cert &lt;expires&gt;",
-        "<span class=\"uk-state\" data-tone=\"error\"><span class=\"uk-glyph\" data-state=\"failed\" aria-hidden=\"true\"></span><span class=\"uk-state__label\">high</span></span>",
+        "<span class=\"uk-state\" data-state=\"risk-high\" data-tone=\"error\"><span class=\"uk-risk\" data-level=\"high\" aria-hidden=\"true\"><i></i><i></i><i></i></span><span class=\"uk-state__label\">high</span></span>",
         "Due <time datetime=\"2026-12-12T00:00:00+00:00\">Fri 11 Dec, 16:00</time>",
         "Ship &lt;it&gt;",
         "Reply please · todo:9",
@@ -4312,7 +4313,7 @@ fn merge_all_merges_the_ready_cards_in_the_listed_order() {
         std::thread::sleep(Duration::from_millis(100));
     }
     let page = s.get("/").text;
-    assert!(page.contains("class=\"act merge-btn go\" data-action=\"merge-batch\""));
+    assert!(page.contains("class=\"uk-btn uk-btn--go act merge-btn\" data-action=\"merge-batch\""));
     assert!(page.contains("Merge all ready (2)") && !page.contains("What it does"));
     let items = json!([[second, HEAD], [first, HEAD]]);
     let wrong = json!({"items": items, "card": bar["card"]});
@@ -5381,12 +5382,37 @@ fn a_skill_launch_is_approved_only_on_a_fresh_step_up_while_its_files_match_the_
 #[test]
 fn the_page_names_the_ui_kit_tag_it_serves() {
     let e = Env::new();
+    add_decision(&e, "Name it");
     let s = e.serve();
     let page = s.get("/").text;
-    assert!(page.contains("data-ui-kit=\"v1.10.0\""), "{page}");
-    for path in ["/ui-kit.css", "/ui-kit.js"] {
+    assert!(page.contains("data-ui-kit=\"v1.11.0\""), "{page}");
+    for path in ["/ui-kit.css", "/ui-kit.js", "/ui-kit.js.map"] {
         assert_eq!(s.get(path).status, 200, "{path}");
     }
+    let map = s.get("/ui-kit.js.map");
+    assert!(
+        map.header("content-type")
+            .is_some_and(|c| c.contains("json")),
+        "{:?}",
+        map.headers
+    );
+    assert!(
+        map.text.contains("\"mappings\""),
+        "the source map is served whole"
+    );
+    assert!(
+        page.contains("<uk-toast-region id=\"notices\" position=\"top-end\">"),
+        "notices sit top right: {page}"
+    );
+    assert!(
+        page.contains("class=\"uk-btn act\" data-confirm=\"Tap again: "),
+        "the two-step buttons use the kit's data-confirm: {page}"
+    );
+    let js = s.get("/page.js").text;
+    assert!(
+        js.contains("dataset.state = \"armed\"") && !js.contains("classList.add(\"armed\")"),
+        "armed is a data-state, not a class: {js}"
+    );
 }
 
 #[test]

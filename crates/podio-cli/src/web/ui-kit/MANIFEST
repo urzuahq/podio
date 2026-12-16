@@ -1,4 +1,5 @@
-tag v1.10.0
-source https://github.com/urzuahq/ui-kit/releases/tag/v1.10.0
-ui-kit.css 7943b4fd6fac2ad0df43621cb5273c030ae23c50dfa53403d27c4ba2a37dc2fd
-ui-kit.js 77ad9301924dbe562e45594ce6b7442fa19bff7a731d99f723947b88b6414886
+tag v1.11.0
+source https://github.com/urzuahq/ui-kit/releases/tag/v1.11.0
+ui-kit.css c1d18b356bb966e34797cc4da1343763326cdb2f10c1564dc4075437e3e75dd2
+ui-kit.js b5b2cc4cc40a12623b6ed3bde8e7a7555bcb119bbac88154e594096a722577a6
+ui-kit.js.map 76851d0e0d34a0d0b5256fc178910e01af80ffd7467b74a4c931cff83b3fbe36

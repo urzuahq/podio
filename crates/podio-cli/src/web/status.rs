@@ -165,6 +165,19 @@ pub(super) fn state_label(label: &str, tone: &str, glyph: &str) -> String {
     )
 }
 
+/// The kit's risk `StateLabel`, server-rendered: the bars and the word, no glyph.
+fn risk_label(level: &str, label: &str) -> String {
+    let tone = match level {
+        "high" => "error",
+        "medium" => "needs",
+        _ => "done",
+    };
+    format!(
+        "<span class=\"uk-state\" data-state=\"risk-{level}\" data-tone=\"{tone}\"><span class=\"uk-risk\" data-level=\"{level}\" aria-hidden=\"true\"><i></i><i></i><i></i></span><span class=\"uk-state__label\">{}</span></span>",
+        esc(label)
+    )
+}
+
 fn pill(label: &str, kind: &str) -> String {
     if label.is_empty() {
         return String::new();
@@ -267,6 +280,13 @@ pub(super) fn policy(status: &Value) -> String {
     format!("<div class=\"sub policy\">{}</div>", line.join(" · "))
 }
 
+fn risk_pill(level: &str) -> String {
+    match slug(level).as_str() {
+        l @ ("high" | "medium" | "low") => risk_label(l, level),
+        _ => pill(level, ""),
+    }
+}
+
 fn risks(status: &Value) -> String {
     let rs = items(status, "risks");
     if rs.is_empty() {
@@ -283,7 +303,7 @@ fn risks(status: &Value) -> String {
             };
             format!(
                 "<div class=\"item\">{}{}{}</div>",
-                head(&esc(&text(r, "title")), &pill(&text(r, "level"), "")),
+                head(&esc(&text(r, "title")), &risk_pill(&text(r, "level"))),
                 sub(&esc(&text(r, "detail"))),
                 sub(&due)
             )
