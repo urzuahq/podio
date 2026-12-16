@@ -1409,7 +1409,21 @@ fn check_of(m: &Value, req: &Req, scope: &str) -> Value {
     let mut check = json!({"blocked": req.blocked, "waiting": req.waiting, "failing": req.failing,
                            "ok": req.ok, "at": now()});
     let url = text(m, "url").unwrap_or_default();
-    let clears = gh::approval_clears(url, req, &stored_clears(m));
+    let pr = &req.pr;
+    let at_head = pr["headRefOid"] == head;
+    let approves = !is_set(m.get("approve_only")) && at_head;
+    let owes = approves && gh::needs_user_approval(pr, head, gh::gh_login().as_deref());
+    let mut clears = gh::approval_clears(url, req, &stored_clears(m));
+    // `ready` vetted `red` as cleared by approval; only the card shows it so, not the merge guard.
+    if owes && is_set(m.get("needs_approval")) {
+        clears.extend(
+            m["red"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|x| x.as_str().map(str::to_string)),
+        );
+    }
     let red = req.checks.red_names(&clears);
     if !red.is_empty() {
         check["checks_red"] = json!(red);
@@ -1419,10 +1433,6 @@ fn check_of(m: &Value, req: &Req, scope: &str) -> Value {
     if !running.is_empty() {
         check["checks_running"] = json!(running);
     }
-    let pr = &req.pr;
-    let at_head = pr["headRefOid"] == head;
-    let approves = !is_set(m.get("approve_only")) && at_head;
-    let owes = approves && gh::needs_user_approval(pr, head, gh::gh_login().as_deref());
     if owes || (approves && !req.until_approval.is_empty()) {
         check["needs_approval"] = json!(true);
         let mut until = req.until_approval.clone();

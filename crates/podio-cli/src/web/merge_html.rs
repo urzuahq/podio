@@ -499,7 +499,14 @@ pub(super) fn card(card: &Value) -> String {
         String::new()
     };
     let needs_approval = is_set(m.get("needs_approval")) || c["needs_approval"] == true;
-    let green = when_green(m, Some(c));
+    let pending_checks = list(&c["checks_running"]);
+    let running_only = checked
+        && !blocked
+        && gated.is_empty()
+        && red.is_empty()
+        && !pending_checks.is_empty()
+        && pending_checks.iter().all(|r| !r.ends_with(" (unread)"));
+    let green = when_green(m, Some(c)) || running_only;
     if needs_approval || green {
         let aw = if at_head("awaiting") {
             Some(&m["awaiting"])

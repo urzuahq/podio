@@ -4137,7 +4137,8 @@ fn a_running_head_shows_checks_running_and_a_merge_is_refused() {
     let c = checked_card(&s, &format!("todo:{id}"));
     assert_eq!(c["merge_check"]["checks_running"], json!(["e2e"]), "{c}");
     let page = s.get("/").text;
-    assert!(page.contains(">checks running<"), "{page}");
+    assert!(page.contains("Merge when green r#7"), "{page}");
+    assert!(merge_button(&page, id, "approve-merge").is_some(), "{page}");
     assert!(merge_button(&page, id, "merge").is_none(), "{page}");
     assert!(!page.contains("Merge anyway"), "{page}");
     for over in [false, true] {
@@ -4157,6 +4158,16 @@ fn unreadable_branch_rules_refuse_a_merge() {
     fs::write(e.dir.join("gh/rules.fail"), "").unwrap();
     let id = merge_todo(&e, 7, HEAD, "standard", &json!({}));
     let (s, mut a) = signed_in(&e);
+    let c = checked_card(&s, &format!("todo:{id}"));
+    assert!(
+        list_has(&c["merge_check"]["checks_running"], "(unread)"),
+        "{c}"
+    );
+    let page = s.get("/").text;
+    assert!(
+        merge_button(&page, id, "approve-merge").is_none(),
+        "unread is no Merge when green: {page}"
+    );
     let body = merge_body(&s, id, HEAD, true);
     let r = s.post("/merge", s.step_up(&mut a, "/merge", &body));
     assert_eq!(r.status, 409, "{}", r.text);
@@ -4405,6 +4416,76 @@ fn approve_merge_approves_at_the_head_and_leaves_the_merge_to_the_watch() {
         s.step_up(&mut a, "/approve-merge", &again),
     );
     assert_eq!(r.status, 409, "already approved: {}", r.text);
+}
+
+#[test]
+fn an_owed_approval_on_an_undeclared_red_head_offers_no_button() {
+    let e = Env::new();
+    github_pr(&e, HEAD, "REVIEW_REQUIRED", false);
+    red_check(&e);
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+    let (s, _) = signed_in(&e);
+    let c = checked_card(&s, &format!("todo:{id}"));
+    assert_eq!(c["merge_check"]["checks_red"], json!(["ci"]), "{c}");
+    let page = s.get("/").text;
+    assert!(merge_button(&page, id, "approve-merge").is_none(), "{page}");
+}
+
+#[test]
+fn an_approve_only_card_with_running_checks_never_offers_merge_when_green() {
+    let e = Env::new();
+    github_pr(&e, HEAD, "REVIEW_REQUIRED", false);
+    fs::write(
+        e.dir.join("gh/checks.json"),
+        json!([{"name": "e2e", "state": "IN_PROGRESS", "bucket": "pending", "startedAt": "2026-12-10T00:00:00Z"}])
+            .to_string(),
+    )
+    .unwrap();
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({"approve_only": true}));
+    let (s, _) = signed_in(&e);
+    checked_card(&s, &format!("todo:{id}"));
+    let page = s.get("/").text;
+    assert!(merge_button(&page, id, "approve-merge").is_none(), "{page}");
+    assert!(!page.contains("Merge when green r#7"), "{page}");
+}
+
+#[test]
+fn a_declared_red_on_an_owed_approval_offers_approve_and_merge_which_never_merges_on_red() {
+    let e = Env::new();
+    github_pr(&e, HEAD, "REVIEW_REQUIRED", false);
+    red_check(&e);
+    let (s, mut a) = signed_in(&e);
+    let id = merge_todo(
+        &e,
+        7,
+        HEAD,
+        "standard",
+        &json!({"needs_approval": true, "red": ["ci"]}),
+    );
+    let c = checked_card(&s, &format!("todo:{id}"));
+    assert_eq!(c["merge_check"]["needs_approval"], true, "{c}");
+    assert!(c["merge_check"].get("checks_red").is_none(), "{c}");
+    let page = s.get("/").text;
+    assert!(page.contains("Red until approved: ci (failure)."), "{page}");
+    assert!(merge_button(&page, id, "approve-merge").is_some(), "{page}");
+    assert!(merge_button(&page, id, "merge").is_none(), "{page}");
+
+    let card = s.card_id(&format!("todo:{id}"));
+    let body = json!({"todo": id.to_string(), "head": HEAD, "card": card});
+    let r = s.post("/approve-merge", s.step_up(&mut a, "/approve-merge", &body));
+    assert_eq!(r.status, 202, "{}", r.text);
+    assert!(!e.gh_calls().contains("pr merge"), "{}", e.gh_calls());
+    let body = merge_body(&s, id, HEAD, false);
+    let r = s.post("/merge", s.step_up(&mut a, "/merge", &body));
+    assert_eq!(r.status, 409, "{}", r.text);
+    assert!(!e.gh_calls().contains("pr merge"), "{}", e.gh_calls());
+}
+
+fn list_has(v: &Value, part: &str) -> bool {
+    v.as_array().is_some_and(|a| {
+        a.iter()
+            .any(|x| x.as_str().is_some_and(|t| t.contains(part)))
+    })
 }
 
 /// The card's merge button for `action`, as the server rendered it.
