@@ -534,24 +534,22 @@ pub(crate) fn repo_arg(repo: &str, flag: &str) -> R<PathBuf> {
     Ok(dest)
 }
 
-/// The isolated page's own clone of `repo`, cloned or fetched now: it never works in an agent's
-/// checkout, whose git config or hooks would run an agent's commands as the page's user.
+/// The isolated page's own clone of `repo` (`owner/repo`, one its install record lists), cloned
+/// or fetched now: it never works in an agent's checkout, whose git config or hooks would run an
+/// agent's commands as the page's user.
 fn isolated_clone(root: &Path, repo: &str, flag: &str) -> R<PathBuf> {
-    let name = repo.strip_prefix("github:").unwrap_or(repo);
-    let name = if REPO_NAME.is_match(name) {
-        name.to_string()
-    } else {
-        // A path names the checkout an agent filed it from: only its GitHub repo is taken, from
-        // its origin URL (read with hooks and fsmonitor off).
-        match origin_repo(Path::new(name)) {
-            Some(n) if REPO_NAME.is_match(&n) => n,
-            _ => {
-                return die(format!(
-                    "{flag}: {repo} is not <owner>/<repo>, nor a checkout with a GitHub origin"
-                ))
-            }
-        }
-    };
+    // One git at a time in the page's clones: the render and the judge would collide.
+    static CLONES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = CLONES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let name = repo.strip_prefix("github:").unwrap_or(repo).to_string();
+    if !REPO_NAME.is_match(&name) {
+        return die(format!("{flag}: {repo} is not <owner>/<repo>"));
+    }
+    if let Err(why) = crate::web::isolated::repo_allowed(&name) {
+        return die(format!("{flag}: {why}"));
+    }
     let dest = root.join(&name);
     let mut cmd = std::process::Command::new("gh");
     if dest.join(".git").exists() {

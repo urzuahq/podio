@@ -357,6 +357,7 @@ pub(super) fn parse_accept(args: &[String], sets: &[String], also: &[String]) ->
         .unwrap_or_default();
     let mut acc = Map::new();
     acc.insert("repo".into(), json!(shown(&path)));
+    acc.insert("github".into(), json!(gh_repo));
     acc.insert("branch".into(), json!(branch));
     acc.insert("record".into(), json!(record));
     acc.insert("id".into(), json!(id));
@@ -1265,10 +1266,18 @@ fn staged_problem(wt: &Path, files: &[String]) -> Option<String> {
 /// garita has no validate command; its doctor reads the config and reports a bad one as a config
 /// error.
 fn garita_validate(wt: &Path) -> Option<String> {
-    let exe = std::env::var("PODIO_GARITA")
-        .ok()
-        .filter(|g| !g.is_empty())
-        .unwrap_or_else(|| "garita".into());
+    let exe = if crate::web::isolated::install().is_some() {
+        // The isolated page reads no program from its environment.
+        match crate::web::isolated::program("garita") {
+            Ok(p) => p.to_string_lossy().into_owned(),
+            Err(why) => return Some(format!("garita didn't run: {why}")),
+        }
+    } else {
+        std::env::var("PODIO_GARITA")
+            .ok()
+            .filter(|g| !g.is_empty())
+            .unwrap_or_else(|| "garita".into())
+    };
     let mut cmd = Command::new(exe);
     cmd.arg("doctor").current_dir(wt);
     tool_env(&mut cmd);

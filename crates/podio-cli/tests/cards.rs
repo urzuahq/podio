@@ -236,7 +236,7 @@ fn an_accept_card_stores_the_record_and_its_fields() {
     let todos = e.ok(&["todo", "list"], "");
     assert_eq!(
         todos[0]["accept"],
-        json!({"repo": e.checkout("web"), "branch": "rfc-9", "record": RECORD, "id": "RFC-9",
+        json!({"repo": e.checkout("web"), "github": "acme/web", "branch": "rfc-9", "record": RECORD, "id": "RFC-9",
                "set": [["Supersedes", "RFC-3"]],
                "also": [["docs/rfc/RFC-3-old.md", "Superseded-by", "RFC-9"]]})
     );

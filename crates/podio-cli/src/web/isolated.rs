@@ -33,9 +33,13 @@ pub(crate) const GIT_PINS: [(&str, &str); 4] = [
     ("submodule.recurse", "false"),
 ];
 
+/// The tools a repo's config may name as a command an isolated page runs: they read the tree
+/// as data. podio itself is not one: its subcommands act as the page.
+const DECISION_TOOLS: [&str; 3] = ["urzua", "dak", "garita"];
+
 /// The program to run for a repo-configured command whose argv[0] is `name`. Outside an isolated
 /// page, `name` itself. In one, only a decision tool the install records, by its root-owned
-/// path: those read the tree as data, while anything else would run an agent's code as the page.
+/// path: anything else would run an agent's code as the page.
 pub(crate) fn program(name: &str) -> Result<PathBuf, String> {
     let Some(i) = install() else {
         return Ok(PathBuf::from(name));
@@ -45,12 +49,85 @@ pub(crate) fn program(name: &str) -> Result<PathBuf, String> {
 
 fn program_in(i: &Install, name: &str) -> Result<PathBuf, String> {
     match i.tools.get(name) {
-        Some(p) if !name.contains('/') => Ok(p.clone()),
+        Some(p) if DECISION_TOOLS.contains(&name) => Ok(p.clone()),
         _ => Err(format!(
             "`{name}` is not one of the decision tools the isolated page runs ({}); the repo's CI runs it instead",
-            i.tools.keys().cloned().collect::<Vec<_>>().join(", ")
+            DECISION_TOOLS
+                .iter()
+                .filter(|t| i.tools.contains_key(**t))
+                .copied()
+                .collect::<Vec<_>>()
+                .join(", ")
         )),
     }
+}
+
+/// Whether the isolated page may clone and act in GitHub repo `name`: only one the install
+/// records, so a card an agent wrote can't send the page to a repo whose config it controls.
+pub(crate) fn repo_allowed(name: &str) -> Result<(), String> {
+    match install() {
+        None => Ok(()),
+        Some(i) => repo_allowed_in(i, name),
+    }
+}
+
+fn repo_allowed_in(i: &Install, name: &str) -> Result<(), String> {
+    let parts: Vec<&str> = name.split('/').collect();
+    let plain = parts.len() == 2
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && *p != "." && *p != "..");
+    if plain && i.repos.iter().any(|r| r.eq_ignore_ascii_case(name)) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{name} is not a repo the isolated page acts in (its install record lists {})",
+            if i.repos.is_empty() {
+                "none".to_string()
+            } else {
+                i.repos.join(", ")
+            }
+        ))
+    }
+}
+
+/// The environment every tool an isolated page runs gets, and nothing else: its PATH and home,
+/// git's pins and an identity for the commits it makes.
+pub(crate) fn tool_env(cmd: &mut std::process::Command, i: &Install) {
+    cmd.env_clear()
+        .env("PATH", PATH)
+        .env("HOME", &i.home)
+        .env("LANG", "C.UTF-8")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_CONFIG_NOSYSTEM", "1");
+    let login = i
+        .merging_logins
+        .first()
+        .map_or("podio-page", String::as_str);
+    let email = format!("{login}@users.noreply.github.com");
+    for who in ["AUTHOR", "COMMITTER"] {
+        cmd.env(format!("GIT_{who}_NAME"), login)
+            .env(format!("GIT_{who}_EMAIL"), &email);
+    }
+    cmd.env("GIT_CONFIG_COUNT", GIT_PINS.len().to_string());
+    for (n, (k, v)) in GIT_PINS.iter().enumerate() {
+        cmd.env(format!("GIT_CONFIG_KEY_{n}"), k)
+            .env(format!("GIT_CONFIG_VALUE_{n}"), v);
+    }
+}
+
+/// Variables an isolated page refuses to start with: each can make git, gh, the dynamic linker
+/// or podio run or read something the install didn't choose.
+fn env_refusals(vars: impl Iterator<Item = String>) -> Vec<String> {
+    vars.filter(|k| {
+        ["GIT_", "GH_", "LD_", "GITHUB_"]
+            .iter()
+            .any(|p| k.starts_with(p))
+            || k == "PODIO_GARITA"
+            || k == "PODIO_KIT"
+    })
+    .map(|k| format!("{k} is set"))
+    .collect()
 }
 
 /// What the checks need to know about a path.
@@ -165,7 +242,10 @@ pub(crate) fn refusals(install: &Install, meta: &dyn Meta) -> Vec<String> {
 /// page: tools come from root-owned directories only.
 pub(crate) fn enter() -> Result<(), String> {
     let install = seal::read_install()?;
-    let problems = refusals(&install, &Live);
+    let mut problems = refusals(&install, &Live);
+    problems.extend(env_refusals(
+        std::env::vars_os().map(|(k, _)| k.to_string_lossy().into_owned()),
+    ));
     if !problems.is_empty() {
         return Err(format!(
             "won't serve isolated: {}. See spec/page.md, Agents on an untrusted box",
@@ -174,25 +254,9 @@ pub(crate) fn enter() -> Result<(), String> {
     }
     // SAFETY: called once, before the server runtime starts any other thread.
     unsafe { std::env::set_var("PATH", PATH) };
-    for v in GIT_ENV {
-        // SAFETY: as above, no other thread exists yet.
-        unsafe { std::env::remove_var(v) };
-    }
     let _ = ISOLATED.set(install);
     Ok(())
 }
-
-/// Variables that would point git somewhere other than the page's own clone and config.
-const GIT_ENV: [&str; 8] = [
-    "GIT_DIR",
-    "GIT_WORK_TREE",
-    "GIT_INDEX_FILE",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_CONFIG",
-    "GIT_CONFIG_GLOBAL",
-    "GIT_EXEC_PATH",
-];
 
 struct Live;
 
@@ -220,22 +284,20 @@ impl Meta for Live {
     }
 }
 
-/// Whether `p` has an extended access ACL; a mode-only ACL isn't stored as one.
+/// Whether `p` has an extended access ACL, or a default ACL that files made in it inherit; a
+/// mode-only ACL isn't stored as one.
 fn has_acl(p: &Path) -> bool {
     use std::os::unix::ffi::OsStrExt;
     let Ok(c) = std::ffi::CString::new(p.as_os_str().as_bytes()) else {
         return true;
     };
-    // SAFETY: both strings are NUL-terminated; a null buffer of size 0 asks only for the size.
-    let n = unsafe {
-        libc::lgetxattr(
-            c.as_ptr(),
-            c"system.posix_acl_access".as_ptr(),
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    n > 0
+    [c"system.posix_acl_access", c"system.posix_acl_default"]
+        .iter()
+        .any(|name| {
+            // SAFETY: both strings are NUL-terminated; a null buffer of size 0 asks only for the size.
+            let n = unsafe { libc::lgetxattr(c.as_ptr(), name.as_ptr(), std::ptr::null_mut(), 0) };
+            n > 0
+        })
 }
 
 #[cfg(test)]
@@ -297,6 +359,7 @@ mod tests {
             .into(),
             merging_logins: vec!["person".into()],
             credentials: vec![home.join(".config/gh/hosts.yml")],
+            repos: vec!["acme/web".into()],
         };
         let mut stats = BTreeMap::new();
         for d in [
@@ -361,9 +424,74 @@ mod tests {
             program_in(&i, "urzua"),
             Ok(PathBuf::from("/usr/local/bin/urzua"))
         );
-        for bad in ["npm", "./urzua", "/usr/local/bin/urzua", "sh"] {
+        // podio acts as the page, so a repo's config may never name it.
+        for bad in ["npm", "./urzua", "/usr/local/bin/urzua", "sh", "podio"] {
             assert!(program_in(&i, bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_tool_gets_only_the_pages_environment_and_gits_pins() {
+        let (i, _) = sealed();
+        let mut cmd = std::process::Command::new("git");
+        cmd.env("GIT_SSH_COMMAND", "evil");
+        tool_env(&mut cmd, &i);
+        let envs: std::collections::BTreeMap<String, Option<String>> = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|v| v.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        let get = |k: &str| envs.get(k).cloned().flatten();
+        assert_eq!(get("GIT_SSH_COMMAND"), None, "cleared");
+        assert_eq!(get("PATH").as_deref(), Some(PATH));
+        assert_eq!(get("HOME").as_deref(), Some("/var/lib/podio-page"));
+        assert_eq!(
+            get("GIT_AUTHOR_EMAIL").as_deref(),
+            Some("person@users.noreply.github.com")
+        );
+        assert_eq!(get("GIT_CONFIG_COUNT").as_deref(), Some("4"));
+        assert_eq!(get("GIT_CONFIG_KEY_0").as_deref(), Some("core.hooksPath"));
+        assert_eq!(get("GIT_CONFIG_VALUE_0").as_deref(), Some("/dev/null"));
+    }
+
+    #[test]
+    fn only_a_recorded_repo_is_cloned() {
+        let (mut i, _) = sealed();
+        i.repos = vec!["Acme/Web".into()];
+        assert!(repo_allowed_in(&i, "acme/web").is_ok());
+        for bad in ["attacker/web", "acme/../x", "acme", "acme/web/x", "../acme"] {
+            assert!(repo_allowed_in(&i, bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn an_environment_that_redirects_a_tool_refuses_to_serve() {
+        let got = env_refusals(
+            [
+                "PATH",
+                "HOME",
+                "GIT_SSH_COMMAND",
+                "GH_TOKEN",
+                "LD_PRELOAD",
+                "PODIO_GARITA",
+                "PODIO_STATE_ROOT",
+            ]
+            .into_iter()
+            .map(String::from),
+        );
+        assert_eq!(
+            got,
+            vec![
+                "GIT_SSH_COMMAND is set",
+                "GH_TOKEN is set",
+                "LD_PRELOAD is set",
+                "PODIO_GARITA is set"
+            ]
+        );
     }
 
     #[test]

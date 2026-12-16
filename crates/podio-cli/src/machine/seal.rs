@@ -46,6 +46,9 @@ pub(crate) struct Install {
     /// Files holding the page's credentials beyond its config folder, such as its gh hosts.yml.
     #[serde(default)]
     pub credentials: Vec<PathBuf>,
+    /// The GitHub repos (`owner/repo`) the isolated page may clone and act in; no other.
+    #[serde(default)]
+    pub repos: Vec<String>,
 }
 
 /// What a check needs to know about this machine, as this user sees it.
@@ -448,6 +451,7 @@ mod tests {
             .into(),
             merging_logins: vec!["Person".into()],
             credentials: vec!["/var/lib/podio-page/.config/gh/hosts.yml".into()],
+            repos: vec![],
         };
         let mut owners: BTreeMap<PathBuf, u32> =
             install.tools.values().map(|p| (p.clone(), 0)).collect();
@@ -525,6 +529,7 @@ mod tests {
             .into(),
             merging_logins: vec![],
             credentials: vec![],
+            repos: vec![],
         };
         let fake = Fake {
             uid: 1000,

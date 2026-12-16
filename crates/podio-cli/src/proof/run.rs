@@ -414,17 +414,10 @@ fn newest_nvm_bin(home: &Path) -> Option<PathBuf> {
 
 /// Sets the environment git, its hooks, `gh`, `garita` and repo commands need under a user service.
 pub(crate) fn tool_env(cmd: &mut Command) -> &mut Command {
-    if crate::web::isolated::install().is_some() {
-        // The isolated page: root-owned tools only, and git with no hook, fsmonitor or local
-        // file transport, whatever a repo's config says (spec/page.md, Agents on an untrusted box).
-        cmd.env("PATH", crate::web::isolated::PATH)
-            .env("GIT_TERMINAL_PROMPT", "0");
-        let pins = crate::web::isolated::GIT_PINS;
-        cmd.env("GIT_CONFIG_COUNT", pins.len().to_string());
-        for (i, (k, v)) in pins.iter().enumerate() {
-            cmd.env(format!("GIT_CONFIG_KEY_{i}"), k)
-                .env(format!("GIT_CONFIG_VALUE_{i}"), v);
-        }
+    if let Some(i) = crate::web::isolated::install() {
+        // The isolated page: a cleared environment, root-owned tools only, and git with no hook,
+        // fsmonitor or local file transport, whatever a repo's config says (spec/page.md).
+        crate::web::isolated::tool_env(cmd, i);
         return cmd;
     }
     let home = std::env::var_os("HOME").map(PathBuf::from);

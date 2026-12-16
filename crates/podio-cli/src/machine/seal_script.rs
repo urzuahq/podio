@@ -18,6 +18,10 @@ pub(crate) struct Args {
     /// the page's credential from an agent's.
     #[arg(long = "merging-login", value_name = "LOGIN", required = true)]
     merging_logins: Vec<String>,
+    /// A GitHub repo (`owner/repo`) the page may clone and act in; repeat for each. The isolated
+    /// page refuses any other, so a card an agent wrote can't send it elsewhere.
+    #[arg(long = "repo", value_name = "OWNER/REPO", required = true)]
+    repos: Vec<String>,
     /// The page's system user.
     #[arg(long, default_value = "podio-page")]
     page_user: String,
@@ -47,10 +51,11 @@ pub(crate) struct Plan {
     pub page_home: PathBuf,
     pub state_root: PathBuf,
     pub state_env: Vec<(String, String)>,
-    /// Each decision tool and the file the script copies it from.
-    pub tools: Vec<(String, PathBuf)>,
+    /// Each decision tool, the file the script copies it from, and that file's sha256 as read now.
+    pub tools: Vec<(String, PathBuf, String)>,
     pub pages: Vec<Page>,
     pub merging_logins: Vec<String>,
+    pub repos: Vec<String>,
 }
 
 /// Whether a word can go into a unit's `ExecStart` or a script as it is.
@@ -154,7 +159,7 @@ fn record(plan: &Plan) -> String {
     let tools: serde_json::Map<String, serde_json::Value> = plan
         .tools
         .iter()
-        .map(|(n, _)| (n.clone(), json!(format!("/usr/local/bin/{n}"))))
+        .map(|(n, _, _)| (n.clone(), json!(format!("/usr/local/bin/{n}"))))
         .collect();
     let doc = json!({
         "user": plan.page_user,
@@ -165,6 +170,7 @@ fn record(plan: &Plan) -> String {
         "tools": tools,
         "merging_logins": plan.merging_logins,
         "credentials": [home.join(".config/gh/hosts.yml")],
+        "repos": plan.repos,
     });
     serde_json::to_string_pretty(&doc)
         .unwrap_or_default()
@@ -186,7 +192,8 @@ fn unit(plan: &Plan, page: &Page) -> String {
         "[Unit]\nDescription=podio status page ({scope}), isolated\nAfter=network-online.target\n\n\
 [Service]\nUser={user}\nGroup={user}\nEnvironment=HOME={home}\nEnvironment=PATH=/usr/local/bin:/usr/bin:/bin\n{env}\
 ExecStart=/usr/local/bin/podio serve {args} --isolated\nRestart=on-failure\nRestartSec=5\n\
-NoNewPrivileges=yes\nPrivateTmp=yes\nProtectSystem=strict\nReadWritePaths={home} {stores}\n\n\
+WorkingDirectory={home}\nNoNewPrivileges=yes\nPrivateTmp=yes\nProtectSystem=strict\nProtectHome=read-only\n\
+ReadWritePaths={home} {stores}\n\n\
 [Install]\nWantedBy=multi-user.target\n",
         scope = page.scopes[0],
         user = plan.page_user,
@@ -198,17 +205,21 @@ NoNewPrivileges=yes\nPrivateTmp=yes\nProtectSystem=strict\nReadWritePaths={home}
 
 const UPDATE: &str = r#"#!/bin/bash
 # podio-page-update TOOL FILE: puts a release binary of podio, urzua or dak where the isolated page
-# runs it, root-owned, and restarts the page. Only root runs it; check FILE's sha256 first.
+# runs it, root-owned, and restarts the page. Only root runs it. It copies FILE first and shows
+# the copy's sha256: what you confirm is what is installed.
 set -euo pipefail
 [ "$(id -u)" = 0 ] || { echo "podio-page-update: run it with sudo" >&2; exit 1; }
 [ $# = 2 ] || { echo "usage: podio-page-update podio|urzua|dak FILE" >&2; exit 2; }
 case "$1" in podio|urzua|dak) ;; *) echo "podio-page-update: podio, urzua or dak" >&2; exit 2 ;; esac
-sum=$(sha256sum "$2" | cut -d' ' -f1)
+t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
+install -o root -g root -m 755 "$2" "$t/$1"
+[ "$(head -c 4 "$t/$1" | od -An -c | tr -d ' ')" = '177ELF' ] || { echo "$2 is not a release binary" >&2; exit 1; }
+sum=$(sha256sum "$t/$1" | cut -d' ' -f1)
 read -r -p "install $2 (sha256 $sum) as /usr/local/bin/$1? [y/N] " yes
 [ "$yes" = y ] || { echo "nothing changed"; exit 1; }
-install -o root -g root -m 755 "$2" "/usr/local/bin/$1.new"
+install -o root -g root -m 755 "$t/$1" "/usr/local/bin/$1.new"
 mv -f "/usr/local/bin/$1.new" "/usr/local/bin/$1"
-systemctl restart 'podio-page-*.service'
+for u in /etc/systemd/system/podio-page-*.service; do systemctl restart "$(basename "$u")"; done
 echo "installed $1 ($sum) and restarted the page"
 "#;
 
@@ -225,8 +236,17 @@ pub(crate) fn script(plan: &Plan) -> Result<String> {
     if plan.pages.is_empty() {
         return Err("no user unit serves a page (podio serve) to move".into());
     }
-    if !plan.tools.iter().any(|(n, _)| n == "podio")
-        || !plan.tools.iter().any(|(n, _)| n == "urzua")
+    if plan.repos.is_empty() {
+        return Err("name each repo the page acts in with --repo".into());
+    }
+    for r in &plan.repos {
+        let parts: Vec<&str> = r.split('/').collect();
+        if parts.len() != 2 || parts.iter().any(|p| !plain(p) || *p == "." || *p == "..") {
+            return Err(format!("--repo {r:?}: owner/repo"));
+        }
+    }
+    if !plan.tools.iter().any(|(n, _, _)| n == "podio")
+        || !plan.tools.iter().any(|(n, _, _)| n == "urzua")
     {
         return Err("podio and urzua must both be found to seal the page".into());
     }
@@ -260,13 +280,29 @@ pub(crate) fn script(plan: &Plan) -> Result<String> {
     ln(&mut s, "");
     ln(
         &mut s,
-        "# 2. The decision tools, copied (not linked) into root-owned /usr/local/bin.",
+        "# 2. The decision tools, copied (not linked) into root-owned /usr/local/bin, each checked",
     );
-    for (name, from) in &plan.tools {
+    ln(
+        &mut s,
+        "#    against the sha256 podio seal read, so a file swapped since then isn't installed.",
+    );
+    ln(&mut s, "for d in /usr/local /usr/local/bin; do");
+    ln(&mut s, "  [ \"$(stat -c %u \"$d\")\" = 0 ] && [ $(( 0$(stat -c %a \"$d\") & 022 )) = 0 ] || { echo \"$d must be root's and writable only by root (chown root:root, chmod 755)\" >&2; exit 1; }");
+    ln(&mut s, "done");
+    ln(&mut s, "t=$(mktemp -d); trap 'rm -rf \"$t\"' EXIT");
+    for (name, from, sha) in &plan.tools {
         let from = plain_path(from)?;
+        if !plain(name) || !plain(sha) {
+            return Err(format!("tool {name:?} isn't plain"));
+        }
         ln(
             &mut s,
-            &format!("install -o root -g root -m 755 {from} /usr/local/bin/{name}"),
+            &format!("install -o root -g root -m 755 {from} \"$t/{name}\""),
+        );
+        ln(&mut s, &format!("echo \"{sha}  $t/{name}\" | sha256sum -c --quiet || {{ echo \"{from} changed since podio seal read it\" >&2; exit 1; }}"));
+        ln(
+            &mut s,
+            &format!("install -o root -g root -m 755 \"$t/{name}\" /usr/local/bin/{name}"),
         );
     }
     ln(&mut s, "install -d -o root -g root -m 755 /usr/local/sbin");
@@ -281,7 +317,9 @@ pub(crate) fn script(plan: &Plan) -> Result<String> {
     );
     for f in ["passkeys.json", "security.json"] {
         let from = format!("{agent_home}/.config/podio/{f}");
-        ln(&mut s, &format!("if [ -f {from} ]; then install -o {user} -g {user} -m 600 {from} {home}/.config/podio/{f} && rm -f {from}; fi"));
+        let to = format!("{home}/.config/podio/{f}");
+        // A second run never replaces the page's file with one an agent planted since.
+        ln(&mut s, &format!("if [ -e {to} ]; then rm -f {from}; elif [ -f {from} ]; then install -o {user} -g {user} -m 600 {from} {to} && rm -f {from}; fi"));
     }
     ln(
         &mut s,
@@ -324,7 +362,7 @@ pub(crate) fn script(plan: &Plan) -> Result<String> {
         );
         ln(
             &mut s,
-            &format!("setfacl -R -m u:{user}:rwX {dir} && setfacl -R -d -m u:{user}:rwX,u:{agent}:rwX {dir}"),
+            &format!("setfacl -R -m u:{user}:rwX,m::rwX {dir} && setfacl -R -d -m u:{user}:rwX,u:{agent}:rwX,m::rwx {dir}"),
         );
     }
     ln(&mut s, "");
@@ -369,17 +407,30 @@ pub(crate) fn script(plan: &Plan) -> Result<String> {
     for p in &plan.pages {
         ln(
             &mut s,
-            &format!("systemctl enable --now podio-page-{}.service", p.scopes[0]),
+            &format!("systemctl enable podio-page-{}.service", p.scopes[0]),
         );
     }
     ln(&mut s, "");
     ln(&mut s, "cat <<'NEXT'");
-    ln(&mut s, "Done. Next, as the person:");
     ln(
         &mut s,
-        &format!("  sudo -iu {user} gh auth login -h github.com -s repo,workflow"),
+        "Done. The pages are enabled but not started: they refuse to serve until the page has its",
     );
-    ln(&mut s, &format!("  sudo -iu {user} gh auth setup-git"));
+    ln(&mut s, "GitHub login. Next, as the person:");
+    ln(
+        &mut s,
+        &format!("  sudo -u {user} -H gh auth login -h github.com -s repo,workflow"),
+    );
+    ln(&mut s, &format!("  sudo -u {user} -H gh auth setup-git"));
+    let units: Vec<String> = plan
+        .pages
+        .iter()
+        .map(|p| format!("podio-page-{}.service", p.scopes[0]))
+        .collect();
+    ln(
+        &mut s,
+        &format!("  sudo systemctl start {}", units.join(" ")),
+    );
     ln(
         &mut s,
         "  sign in on the page again with your passkey (sessions started over)",
@@ -421,10 +472,11 @@ fn gather(a: &Args) -> Result<Plan> {
     let me = std::env::current_exe()
         .and_then(std::fs::canonicalize)
         .map_err(|e| format!("can't find this podio: {e}"))?;
-    tools.push(("podio".to_string(), me));
-    for t in ["urzua", "dak"] {
+    tools.push(("podio".to_string(), me.clone(), release_sum(&me)?));
+    for t in ["urzua", "dak", "garita"] {
         if let Some(p) = on_path(t) {
-            tools.push((t.to_string(), p));
+            let sum = release_sum(&p)?;
+            tools.push((t.to_string(), p, sum));
         }
     }
     let units = agent_home.join(".config/systemd/user");
@@ -475,7 +527,25 @@ fn gather(a: &Args) -> Result<Plan> {
         tools,
         pages,
         merging_logins: a.merging_logins.clone(),
+        repos: a.repos.clone(),
     })
+}
+
+/// The sha256 of a release binary (an ELF file); a script, such as an npm shim, is refused,
+/// since root would install code that runs from the agents' home.
+fn release_sum(p: &Path) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let bytes = std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?;
+    if !bytes.starts_with(b"\x7fELF") {
+        return Err(format!(
+            "{} is not a release binary (an ELF file); install the tool's release build first",
+            p.display()
+        ));
+    }
+    Ok(Sha256::digest(&bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
 }
 
 pub(super) fn run(a: &Args) -> std::result::Result<(), Exit> {
@@ -503,9 +573,18 @@ mod tests {
                 ("PODIO_STATE_FILE".into(), "orch.db".into()),
             ],
             tools: vec![
-                ("podio".into(), "/home/agent/.local/lib/podio/podio-abc".into()),
-                ("urzua".into(), "/home/agent/.local/bin/urzua".into()),
+                (
+                    "podio".into(),
+                    "/home/agent/.local/lib/podio/podio-abc".into(),
+                    "aa11".into(),
+                ),
+                (
+                    "urzua".into(),
+                    "/home/agent/.local/bin/urzua".into(),
+                    "bb22".into(),
+                ),
             ],
+            repos: vec!["acme/web".into()],
             pages: vec![
                 page_of(
                     "orchestration-status-acme",
@@ -548,17 +627,26 @@ mod tests {
         let s = script(&plan()).unwrap();
         for want in [
             "useradd --system --user-group --home-dir /var/lib/podio-page",
-            "install -o root -g root -m 755 /home/agent/.local/bin/urzua /usr/local/bin/urzua",
+            "install -o root -g root -m 755 /home/agent/.local/bin/urzua \"$t/urzua\"",
+            "echo \"bb22  $t/urzua\" | sha256sum -c --quiet",
+            "install -o root -g root -m 755 \"$t/urzua\" /usr/local/bin/urzua",
+            "if [ -e /var/lib/podio-page/.config/podio/passkeys.json ]; then rm -f /home/agent/.config/podio/passkeys.json; elif",
+            "m::rwx /home/agent/.local/share/orchestration/other",
+            "\"repos\": [\n    \"acme/web\"\n  ]",
+            "WorkingDirectory=/var/lib/podio-page",
+            "ProtectHome=read-only",
+            "sudo -u podio-page -H gh auth login",
+            "sudo systemctl start podio-page-acme.service",
             "install -o podio-page -g podio-page -m 600 /home/agent/.config/podio/passkeys.json",
             "setfacl -m u:podio-page:x /home/agent /home/agent/.local /home/agent/.local/share /home/agent/.local/share/orchestration",
-            "setfacl -R -d -m u:podio-page:rwX,u:agent:rwX /home/agent/.local/share/orchestration/other",
+            "setfacl -R -d -m u:podio-page:rwX,u:agent:rwX,m::rwx /home/agent/.local/share/orchestration/other",
             "\"uid\": __PAGE_UID__",
             "\"merging_logins\": [\n    \"person\"\n  ]",
             "User=podio-page",
             "ExecStart=/usr/local/bin/podio serve acme --port 8782 --origin https://box:18782 --tab other --isolated",
             "ReadWritePaths=/var/lib/podio-page /home/agent/.local/share/orchestration/acme /home/agent/.local/share/orchestration/other",
             "systemctl --user --machine=agent@ disable --now orchestration-status-acme.service",
-            "systemctl enable --now podio-page-acme.service",
+            "systemctl enable podio-page-acme.service",
         ] {
             assert!(s.contains(want), "{want}\n---\n{s}");
         }
@@ -579,10 +667,21 @@ mod tests {
         p.merging_logins = vec!["a b".into()];
         assert!(script(&p).is_err());
         let mut p = plan();
-        p.tools.retain(|(n, _)| n != "urzua");
+        p.tools.retain(|(n, _, _)| n != "urzua");
         assert!(script(&p).is_err());
         let mut p = plan();
         p.pages.clear();
         assert!(script(&p).is_err());
+        for bad in ["acme", "acme/../x", "a b/c"] {
+            let mut p = plan();
+            p.repos = vec![bad.into()];
+            assert!(script(&p).is_err(), "{bad}");
+        }
+        let dir = std::env::temp_dir().join(format!("podio-seal-shim-{}", std::process::id()));
+        std::fs::write(&dir, "#!/usr/bin/env node\n").unwrap();
+        assert!(release_sum(&dir)
+            .unwrap_err()
+            .contains("not a release binary"));
+        let _ = std::fs::remove_file(&dir);
     }
 }
