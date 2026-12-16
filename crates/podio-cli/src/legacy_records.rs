@@ -66,7 +66,7 @@ pub(crate) fn run(cmd: Cmd, ctx: &Ctx) -> ExitCode {
         Cmd::Todos => replace(ctx, &["todo", "list", "--all"]),
         Cmd::Lesson { args } => replace(ctx, &prefixed(&["learn"], &args)),
         Cmd::Hold { args } if args.first().map(String::as_str) == Some("list") => {
-            replace(ctx, &["pr", "list"])
+            replace(ctx, &prefixed(&["pr", "list"], &args[1..]))
         }
         Cmd::Hold { args } => replace(ctx, &prefixed(&["pr", "hold"], &args)),
         Cmd::Ask { args } => replace(ctx, &prefixed(&["send", "--kind", "ask"], &args)),

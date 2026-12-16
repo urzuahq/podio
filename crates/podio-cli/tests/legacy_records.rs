@@ -140,6 +140,10 @@ fn a_domain_reading_one_item_is_refused() {
 #[test]
 fn hold_list_runs_pr_list() {
     replaced(&["hold", "list"], "podio pr list");
+    replaced(
+        &["hold", "list", "--uncovered"],
+        "podio pr list --uncovered",
+    );
 }
 
 #[test]
