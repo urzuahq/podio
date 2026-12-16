@@ -583,6 +583,53 @@ pub(crate) fn turn_page_auth(to: &str) -> Result<Option<Value>> {
     Ok(Some(old))
 }
 
+/// The page-set standing approvals: `approvals.allow.<kind>.<class>`, kept per scope.
+pub(crate) const ALLOW_PREFIX: &str = "approvals.allow.";
+const ALLOW_FIELD: &str = "approvals.allow";
+
+/// The scope's `approvals.allow` rules, keyed `<kind>.<class>`; an entry that isn't a record is skipped.
+pub(crate) fn allow_rules(scope: &str) -> Map<String, Value> {
+    let (_, scopes) = security_doc().unwrap_or_default();
+    scopes
+        .get(scope)
+        .and_then(|s| s.get(ALLOW_FIELD))
+        .and_then(Value::as_object)
+        .map(|rules| {
+            rules
+                .iter()
+                .filter(|(_, r)| r.is_object())
+                .map(|(k, r)| (k.clone(), r.clone()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Stores (`Some`) or removes (`None`) one allow rule of a scope; the rule it replaced.
+pub(crate) fn put_allow(scope: &str, rule: &str, record: Option<Value>) -> Result<Value> {
+    let _lock = Lock::take()?;
+    let (machine, mut scopes) = security_doc()?;
+    let entry = scopes.entry(scope).or_insert_with(|| json!({}));
+    if !entry.is_object() {
+        *entry = json!({});
+    }
+    let s = entry.as_object_mut().expect("just made an object");
+    let rules = s.entry(ALLOW_FIELD).or_insert_with(|| json!({}));
+    if !rules.is_object() {
+        *rules = json!({});
+    }
+    let rules = rules.as_object_mut().expect("just made an object");
+    let old = match record {
+        Some(r) => rules.insert(rule.to_string(), r),
+        None => rules.shift_remove(rule),
+    }
+    .unwrap_or(Value::Null);
+    write_private(
+        &security_file()?,
+        &json!({"machine": machine, "scopes": scopes}),
+    )?;
+    Ok(old)
+}
+
 /// `--scope` given on the command line. `PODIO_SCOPE` alone never moves a machine-wide setting
 /// into one scope: the running engine read this flag only.
 fn explicit_scope(ctx: &Ctx) -> Option<&str> {
@@ -617,6 +664,12 @@ pub(super) fn run(ctx: &Ctx, a: &Args) -> std::result::Result<(), Exit> {
     let (Some(key), Some(value)) = (a.key.as_deref(), a.value.as_deref()) else {
         return Err("podio security set <key> <value> [--scope S]".into());
     };
+    if key.starts_with(ALLOW_PREFIX) {
+        return Err(format!(
+            "{key} is set only from the page, with your passkey; revoke it there too"
+        )
+        .into());
+    }
     let (old, new) = set_setting(key, value, scope, false)?;
     if old != new {
         log_change(ctx, key, &old, &new, scope);

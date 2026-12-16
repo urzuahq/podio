@@ -5093,6 +5093,196 @@ fn approve_all_refuses_an_item_whose_checks_went_red_and_approves_the_rest() {
     assert!(todo_of(&e, second)["done_at"].is_null());
 }
 
+const ALLOW_STANDARD: &str = "approvals.allow.approve.standard";
+const RULE_STANDARD: &str = "Always approve class standard PRs at their pinned head as me; never merges; revoke under Security settings";
+
+/// An Approve card's "Always allow" once the page offers it.
+fn allow_of(s: &Server, id: i64) -> Value {
+    for _ in 0..50 {
+        let a = card_of(s, &format!("todo:{id}"))["allow"].clone();
+        if a.is_object() {
+            return a;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!(
+        "no Always allow on todo {id}: {}",
+        s.get("/cards.json").text
+    )
+}
+
+fn allow_body() -> Value {
+    json!({"key": ALLOW_STANDARD, "value": "on", "rule": RULE_STANDARD})
+}
+
+#[test]
+fn always_allow_is_saved_only_with_a_fresh_step_up_for_its_exact_rule_and_never_by_an_agent() {
+    let e = Env::new();
+    e.ok("central", &["config", "set", "page.stepup_ttl", "24h"]);
+    github_pr(&e, HEAD, "REVIEW_REQUIRED", false);
+    red_check(&e);
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({"approve_only": true}));
+    let (s, mut a) = signed_in(&e);
+    assert!(s.get("/whoami").body["stepped_up_until"].is_string());
+    let allow = allow_of(&s, id);
+    assert_eq!(allow["key"], ALLOW_STANDARD, "{allow}");
+    assert_eq!(allow["rule"], RULE_STANDARD, "{allow}");
+    let page = s.get("/").text;
+    assert!(page.contains("data-action=\"allow\""), "{page}");
+    assert!(
+        page.contains(&format!("Saves the rule: <code>{RULE_STANDARD}</code>")),
+        "the rule is shown before it is saved: {page}"
+    );
+
+    let body = allow_body();
+    step_up_refused(
+        &s.post("/security/set", body.clone()),
+        "the step-up window never saves a rule",
+    );
+    let mut other = body.clone();
+    other["rule"] = json!("Always approve class standard PRs; merges too");
+    let r = s.post("/security/set", s.step_up(&mut a, "/security/set", &other));
+    assert_eq!(r.status, 409, "a rule the page didn't show: {}", r.text);
+    for key in [
+        "approvals.allow.approve.guarded",
+        "approvals.allow.approve.protected",
+        "approvals.allow.approve.unknown",
+        "approvals.allow.approve.unclassified",
+        "approvals.allow.merge.standard",
+    ] {
+        let b = json!({"key": key, "value": "on", "rule": RULE_STANDARD});
+        let r = s.post("/security/set", s.step_up(&mut a, "/security/set", &b));
+        assert_eq!(r.status, 403, "{key}: {}", r.text);
+    }
+    for actor in ["central", "api"] {
+        let o = e.run(actor, &["security", "set", ALLOW_STANDARD, "on"]);
+        assert!(!o.status.success(), "{actor} can't set it");
+    }
+    let o = e.run("central", &["security", "set", ALLOW_STANDARD, "on"]);
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("only from the page"),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(security_file(&e)["scopes"]["t"]["approvals.allow"].is_null());
+
+    let r = s.post("/security/set", s.step_up(&mut a, "/security/set", &body));
+    assert_eq!(r.status, 200, "{}", r.text);
+    let saved = &security_file(&e)["scopes"]["t"]["approvals.allow"]["approve.standard"];
+    assert_eq!(saved["rule"], RULE_STANDARD, "{saved}");
+    assert_eq!(saved["by"], ME, "{saved}");
+    assert_eq!(saved["as"], "me", "{saved}");
+    assert_eq!(saved["auth"], "passkey+stepup", "{saved}");
+    assert!(saved["at"].is_string(), "{saved}");
+    let ev = e.store().events(Some("security.changed"), 0).unwrap();
+    let last = ev.last().unwrap();
+    assert_eq!(last.payload["key"], ALLOW_STANDARD);
+    assert_eq!(last.payload["auth"], "passkey+stepup");
+    assert!(
+        last.payload["stepup_passkey"].is_string(),
+        "{:?}",
+        last.payload
+    );
+    assert_eq!(last.payload["to"]["rule"], RULE_STANDARD);
+    let rules = s.get("/whoami").body["allow_rules"].clone();
+    assert_eq!(rules[0]["key"], ALLOW_STANDARD, "{rules}");
+    let path = e.dir.join("home/.config/podio/security.json");
+    let mut doc = security_file(&e);
+    doc["scopes"]["t"]["approvals.allow"]["approve.routine"] = json!("x");
+    fs::write(&path, doc.to_string()).unwrap();
+    let who = s.get("/whoami");
+    assert_eq!(who.status, 200, "a corrupt entry never breaks the page");
+    assert_eq!(
+        who.body["allow_rules"].as_array().unwrap().len(),
+        1,
+        "{}",
+        who.body
+    );
+    assert!(
+        !e.gh_calls().contains("event=APPROVE"),
+        "a red card is never approved by the rule: {}",
+        e.gh_calls()
+    );
+}
+
+#[test]
+fn the_watch_approves_an_allowed_class_at_its_pinned_head_until_the_rule_is_revoked() {
+    let e = Env::new();
+    github_pr(&e, HEAD, "REVIEW_REQUIRED", false);
+    red_check(&e);
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({"approve_only": true}));
+    let other = merge_todo(&e, 8, HEAD, "routine", &json!({"approve_only": true}));
+    let (mut s, mut a) = signed_in_with(&e, &[("PODIO_MERGE_WATCH_EVERY", "1")]);
+    allow_of(&s, id);
+    let r = s.post(
+        "/security/set",
+        s.step_up(&mut a, "/security/set", &allow_body()),
+    );
+    assert_eq!(r.status, 200, "{}", r.text);
+
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(
+        !e.gh_calls().contains("event=APPROVE"),
+        "red: {}",
+        e.gh_calls()
+    );
+    fs::remove_file(e.dir.join("gh/checks.json")).unwrap();
+    let moved = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    github_pr(&e, moved, "REVIEW_REQUIRED", false);
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(
+        !e.gh_calls().contains("event=APPROVE"),
+        "head moved: {}",
+        e.gh_calls()
+    );
+    assert!(todo_of(&e, id)["done_at"].is_null());
+
+    github_pr(&e, HEAD, "REVIEW_REQUIRED", false);
+    assert!(
+        eventually(|| todo_of(&e, id)["done_at"].is_string()),
+        "{}",
+        todo_of(&e, id)
+    );
+    let calls = e.gh_calls();
+    assert_eq!(calls.matches("event=APPROVE").count(), 1, "{calls}");
+    assert!(!calls.contains("pr merge"), "{calls}");
+    assert!(todo_of(&e, other)["done_at"].is_null(), "another class");
+    let done = e.store().events(Some("approve.done"), 0).unwrap();
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0].payload["auth"], format!("policy:{ALLOW_STANDARD}"));
+    assert_eq!(done[0].payload["head"], HEAD);
+    assert_eq!(done[0].payload["by"], ME);
+    assert!(eventually(|| {
+        s.get("/cards.json").body["page"]["approvals"]
+            .as_array()
+            .is_some_and(|t| {
+                t.iter()
+                    .any(|x| x["auth"] == format!("policy:{ALLOW_STANDARD}"))
+            })
+    }));
+
+    let revoke = json!({"key": ALLOW_STANDARD, "value": "off"});
+    let (cookie, csrf) = (s.cookie.take(), s.csrf.take());
+    let r = s.post("/security/set", revoke.clone());
+    assert_eq!(r.status, 401, "revoking needs a session: {}", r.text);
+    s.cookie = cookie;
+    s.csrf = csrf;
+    let r = s.post("/security/set", revoke);
+    assert_eq!(r.status, 200, "a session revokes it: {}", r.text);
+    assert!(security_file(&e)["scopes"]["t"]["approvals.allow"]["approve.standard"].is_null());
+    let ev = e.store().events(Some("security.changed"), 0).unwrap();
+    let last = ev.last().unwrap();
+    assert_eq!(last.payload["key"], ALLOW_STANDARD);
+    assert_eq!(last.payload["auth"], "passkey");
+    assert!(last.payload["to"].is_null());
+
+    let later = merge_todo(&e, 9, HEAD, "standard", &json!({"approve_only": true}));
+    checked_card(&s, &format!("todo:{later}"));
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(todo_of(&e, later)["done_at"].is_null(), "revoked");
+    assert_eq!(e.gh_calls().matches("event=APPROVE").count(), 1);
+}
+
 #[test]
 fn merge_all_merges_the_ready_cards_in_the_listed_order() {
     let e = Env::new();

@@ -118,6 +118,8 @@ Every number the engine uses is a key with a default. A key is read from **repo 
 | `publish.visibility` | `enum` | `private` | `scope` | who can see a published path: private is the tailnet only, public is the internet |
 | `publish.public_expires` | `duration` | `24h` | `scope` | how long a public published path stays up unless --expires says otherwise; shorter than publish.expires |
 
+`approvals.allow.<kind>.<class>` is not a key here: it is a page-set record that `podio config` and `podio security` refuse, saved and revoked only from the page ([page.md](page.md), Always allow) and kept in `~/.config/podio/security.json` per scope. The only kind is `approve`; guarded, `unknown` and `unclassified` classes are refused.
+
 ## Types
 
 - `duration`: whole seconds, or a number with `s`, `m`, `h` or `d` (`90`, `15m`, `24h`), no leading zero. At least 1. `messages.expire_after` also takes `never`. `messages.direct.mode` is also set by its short name, `podio config set messages.direct on`; `messages.direct.stale_after` must be shorter than `messages.expire_after`, and setting either so it isn't is refused.

@@ -58,7 +58,7 @@ static DIFFS: LazyLock<Mutex<Vec<Kept>>> = LazyLock::new(Mutex::default);
 static SEEN: LazyLock<Mutex<HashMap<String, i64>>> = LazyLock::new(Mutex::default);
 
 /// A todo's key in the process-wide caches: todo ids repeat across the scopes one page serves.
-fn scoped(app: &App, id: &str) -> String {
+pub(super) fn scoped(app: &App, id: &str) -> String {
     format!("{}\n{id}", app.scope)
 }
 
@@ -218,7 +218,7 @@ fn edit_todo(app: &App, actor: &Actor, id: &str, f: impl FnOnce(&mut Value) -> b
 }
 
 /// `(central's gh login, None)`, unless `login` isn't mapped to central's gh login.
-fn answering_as_central(st: &State, login: &str) -> Result<String, Outcome> {
+pub(super) fn answering_as_central(st: &State, login: &str) -> Result<String, Outcome> {
     let me = gh::gh_login();
     if me.is_none() {
         if let Some(l) = ratelimit::blocked("user", false) {
@@ -241,13 +241,22 @@ fn answering_as_central(st: &State, login: &str) -> Result<String, Outcome> {
 }
 
 /// How the person was checked for an action, as the store records it.
-struct Auth<'a> {
+pub(super) struct Auth<'a> {
     stamp: &'a str,
     passkey: Option<&'a str>,
     at: Option<String>,
 }
 
 impl<'a> Auth<'a> {
+    /// An action a page-set rule took on its own, stamped with the rule's key.
+    pub(super) fn policy(stamp: &'a str) -> Self {
+        Auth {
+            stamp,
+            passkey: None,
+            at: None,
+        }
+    }
+
     fn of(su: &'a StepUp) -> Self {
         Auth {
             stamp: su.auth(),
@@ -468,7 +477,7 @@ fn merge_todo_now(
 }
 
 /// A page action a GitHub rate limit held back, waiting for the watch to retry it at the head.
-fn rate_held(m: &Value) -> Option<&Value> {
+pub(super) fn rate_held(m: &Value) -> Option<&Value> {
     let l = &m["rate_limited"];
     (l.is_object() && l["head"] == m["head"] && !is_set(l.get("failed"))).then_some(l)
 }
@@ -1159,7 +1168,7 @@ pub(super) fn approve_todo(app: &App, login: &str, body: &Value, su: &StepUp) ->
     hold_if_limited(app, &id, login, "approve", false, &auth, None, out)
 }
 
-fn approve_todo_now(
+pub(super) fn approve_todo_now(
     app: &App,
     id: &str,
     login: &str,
@@ -1235,7 +1244,13 @@ fn approve_todo_now(
                 app,
                 login,
                 &t,
-                &format!("The user approved {} from the page: {line}", mt.url),
+                &match auth.stamp.strip_prefix("policy:") {
+                    Some(rule) => format!(
+                        "The user's standing rule {rule} approved {}: {line}",
+                        mt.url
+                    ),
+                    None => format!("The user approved {} from the page: {line}", mt.url),
+                },
             )
             .put(&mut out);
             out["delivered_to_central"] = json!(out["delivered_to"] == "central");
@@ -1402,7 +1417,7 @@ pub(super) fn approve_ready(c: &Value) -> bool {
     !gated && !red_or_blocked(check)
 }
 
-fn red_or_blocked(check: &Value) -> bool {
+pub(super) fn red_or_blocked(check: &Value) -> bool {
     check["blocked"].as_array().is_some_and(|b| !b.is_empty()) || is_set(check.get("checks_red"))
 }
 
@@ -1584,7 +1599,7 @@ pub(super) fn diff(app: &App, id: &str) -> Outcome {
 
 /// What the page shows about a merge todo: GitHub's requirements, and the PR's size and files at
 /// the pinned head, who can bypass the repo's rules, and the merge strategy last used.
-fn check_of(m: &Value, req: &Req, scope: &str) -> Value {
+pub(super) fn check_of(m: &Value, req: &Req, scope: &str) -> Value {
     let head = text(m, "head").unwrap_or_default();
     let mut check = json!({"blocked": req.blocked, "waiting": req.waiting, "failing": req.failing,
                            "ok": req.ok, "at": now()});
@@ -1792,7 +1807,7 @@ pub(super) fn ready_step(c: &Value) -> Option<&'static str> {
 }
 
 /// The watch's period in seconds: `PODIO_MERGE_WATCH_EVERY`, else 30.
-fn await_every() -> i64 {
+pub(super) fn await_every() -> i64 {
     std::env::var("PODIO_MERGE_WATCH_EVERY")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -1800,7 +1815,7 @@ fn await_every() -> i64 {
         .unwrap_or(30)
 }
 
-fn due(key: String, every: i64) -> bool {
+pub(super) fn due(key: String, every: i64) -> bool {
     let now_s = clock::now_secs();
     let Ok(mut seen) = SEEN.lock() else {
         return false;
@@ -2071,6 +2086,7 @@ pub(super) fn watch_awaiting(app: &App) -> Vec<Value> {
     let mut did = Vec::new();
     watch_held(app, &mut did);
     watch_rate_held(app, &mut did);
+    super::allow::watch(app, &mut did);
     let Ok(st) = read(app) else { return did };
     let limited = ratelimit::names_recorded_limit;
     for t in st.list(Collection::Todos) {

@@ -17,6 +17,7 @@ use crate::settings::{self, Span};
 
 mod accept;
 mod actions;
+mod allow;
 mod approvals;
 mod attention;
 pub(crate) mod auth;
@@ -416,6 +417,7 @@ impl App {
         self.add_apply_checks(&mut doc, now, every, paused);
         self.add_accept_checks(&mut doc, now, every, paused);
         merge::add_checks(self, &mut doc, now, every, paused);
+        allow::add(self, &mut doc);
         queue::add_reviews(&store, &mut doc);
         tabs::scope_cards(self, &mut doc);
         let version = version_of(&doc, &status, headline.as_deref());
