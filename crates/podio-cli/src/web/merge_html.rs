@@ -130,6 +130,9 @@ fn button(
     if blocked {
         b.push_str(" data-blocked=\"1\"");
     }
+    if super::inbox::risky(action, false) {
+        b.push_str(" data-risky=\"1\"");
+    }
     let _ = write!(b, " disabled>{}</button>", esc(label));
     b
 }
@@ -777,6 +780,22 @@ mod tests {
             "{h}"
         );
         assert!(!h.contains(" go"), "{h}");
+    }
+
+    #[test]
+    fn merge_buttons_are_risky_and_gate_buttons_are_not() {
+        for (action, extra) in [
+            ("merge", vec![]),
+            ("merge", vec![("override-red", "[]")]),
+            ("merge", vec![("override", "1")]),
+            ("approve-merge", vec![]),
+            ("approve-todo", vec![]),
+        ] {
+            let h = button(&card(), action, "x", &extra, false);
+            assert!(h.contains("data-risky=\"1\""), "{action}: {h}");
+        }
+        let g = button(&card(), "gate", "Request", &[("gate", "ci")], false);
+        assert!(!g.contains("data-risky"), "{g}");
     }
 
     #[test]
