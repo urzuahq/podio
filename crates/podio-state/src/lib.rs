@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use serde_json::{Map, Value};
 
 pub use actor::Actor;
-pub use store::{Event, Store};
+pub use store::{Event, EventFilter, Store};
 pub use time::now;
 
 /// The store format this crate reads and writes.

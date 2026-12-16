@@ -642,3 +642,47 @@ fn the_handing_domain_holds_and_orders_a_pr_the_pr_domain_clears() {
     );
     assert_eq!(store.events(Some("pr.after"), 0).unwrap().len(), 2);
 }
+
+#[test]
+fn log_limit_and_filters_apply_in_the_query_to_the_newest_rows() {
+    let e = Env::new();
+    for i in 0..8 {
+        e.ok("central", &["todo", "add", &format!("Item {i}")]);
+    }
+    e.ok("central", &["todo", "skip", "1", "later"]);
+    let ids = |v: &Value| -> Vec<i64> {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|ev| ev["id"].as_i64().unwrap())
+            .collect()
+    };
+    let all = ids(&e.ok("central", &["log", "--json", "--limit", "-1"]));
+    assert!(all.len() > 9);
+    assert!(all.windows(2).all(|w| w[0] < w[1]));
+
+    let tail = ids(&e.ok("central", &["log", "--json", "--limit", "3"]));
+    assert_eq!(tail, all[all.len() - 3..]);
+    assert!(ids(&e.ok("central", &["log", "--json", "--limit", "0"])).is_empty());
+
+    let adds = e.ok(
+        "central",
+        &["log", "--json", "--kind", "todo.add", "--limit", "3"],
+    );
+    let adds = adds.as_array().unwrap();
+    assert_eq!(adds.len(), 3);
+    assert!(adds.iter().all(|ev| ev["kind"] == "todo.add"));
+
+    let by = e.ok(
+        "central",
+        &["log", "--json", "--actor", "central", "--limit", "2"],
+    );
+    assert_eq!(ids(&by), all[all.len() - 2..]);
+
+    let since = all[all.len() - 4].to_string();
+    let after = ids(&e.ok(
+        "central",
+        &["log", "--json", "--since", &since, "--limit", "2"],
+    ));
+    assert_eq!(after, all[all.len() - 2..]);
+}
