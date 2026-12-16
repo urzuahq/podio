@@ -138,6 +138,9 @@ fn read_prs(urls: &[String]) -> Vec<Result<Value, String>> {
             ));
         }
     }
+    if !urls.iter().any(|u| PR_URL.is_match(u)) {
+        return prs_from_response(urls, false, "", "");
+    }
     query.push_str(" }");
     let (ok, stdout, stderr) = gh(&["api", "graphql", "-f", &format!("query={query}")]);
     prs_from_response(urls, ok, &stdout, &stderr)

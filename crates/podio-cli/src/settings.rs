@@ -267,7 +267,7 @@ pub(crate) static KEYS: &[Key] = &[
         Kind::Duration { never: false },
         "\"1s\"",
         Where::Scope,
-        "the least time between two GitHub writes the page server makes; they go one at a time",
+        "the least time between two GitHub writes the page server makes; they go one at a time (other podio commands aren't paced)",
     ),
     key(
         "messages.expire_after",

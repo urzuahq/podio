@@ -124,7 +124,13 @@ pub(crate) fn classify(text: &str, now: i64) -> Option<Limited> {
     let header = |re: &Regex| re.captures(text).and_then(|c| c[1].parse::<i64>().ok());
     let retry_at = header(&RETRY_AFTER)
         .map(|s| now + s.max(1))
-        .or_else(|| header(&RESET).filter(|t| *t > now))
+        // The reset header is the primary budget's; a secondary limit without retry-after backs off.
+        .or_else(|| {
+            (kind == Kind::Primary)
+                .then(|| header(&RESET))
+                .flatten()
+                .filter(|t| *t > now)
+        })
         .unwrap_or(0);
     Some(Limited {
         kind,
@@ -343,6 +349,22 @@ mod tests {
     use super::*;
 
     const NOW: i64 = 1_800_000_000;
+
+    #[test]
+    fn a_secondary_limit_never_waits_for_the_primary_reset() {
+        let text = format!(
+            "HTTP/2.0 403 Forbidden\nx-ratelimit-reset: {}\n\nYou have exceeded a secondary rate limit",
+            NOW + 3000
+        );
+        let l = classify(&text, NOW).unwrap();
+        assert_eq!(l.kind, Kind::Secondary);
+        assert_eq!(l.retry_at, 0, "left to the backoff");
+        let primary = format!(
+            "HTTP/2.0 403 Forbidden\nx-ratelimit-remaining: 0\nx-ratelimit-reset: {}\n\nAPI rate limit exceeded",
+            NOW + 3000
+        );
+        assert_eq!(classify(&primary, NOW).unwrap().retry_at, NOW + 3000);
+    }
 
     #[test]
     fn only_podios_own_limit_message_names_a_recorded_limit() {
