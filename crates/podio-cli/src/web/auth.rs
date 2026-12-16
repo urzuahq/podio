@@ -29,6 +29,7 @@ pub(crate) const STEP_UP_PATHS: &[&str] = &[
     "/merge",
     "/approve-merge",
     "/merge-batch",
+    "/approve-batch",
 ];
 /// Actions where only some requests need a step-up (a policy decision's answer, a security
 /// setting that loosens protection); the action decides.

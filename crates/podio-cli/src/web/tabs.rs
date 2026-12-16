@@ -152,6 +152,13 @@ pub(super) fn scope_cards(app: &App, doc: &mut Value) {
     if let Some(card) = doc.get_mut("merge_all").and_then(|m| m.get_mut("card")) {
         tag(card);
     }
+    if let Some(bars) = doc.get_mut("approve_all").and_then(Value::as_array_mut) {
+        for b in bars {
+            if let Some(card) = b.get_mut("card") {
+                tag(card);
+            }
+        }
+    }
 }
 
 /// On a page of several scopes, an action must name a card of this tab: the card id as the
