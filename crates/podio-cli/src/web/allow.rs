@@ -260,6 +260,10 @@ pub(super) fn watch(app: &App, did: &mut Vec<Value>) {
         ) {
             continue;
         }
+        // The GitHub reads above take seconds; a revoke or change made meanwhile wins.
+        if security::allow_rules(&app.scope).get(&format!("approve.{class}")) != Some(rule) {
+            continue;
+        }
         let out = merge::approve_todo_now(app, &id, &by, Some(head), &Auth::policy(&stamp));
         if out.0 != 200 {
             continue;
