@@ -25,6 +25,16 @@ pub(crate) enum Cmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// Replaced by `podio pr hold <pr> ...`; `hold list` is `podio pr list`.
+    Hold {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Replaced by `podio send --kind ask <to> <message>`.
+    Ask {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Retired: a charter is a kit skill, read with `podio skill show <name>`.
     Charter {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -55,6 +65,11 @@ pub(crate) fn run(cmd: Cmd, ctx: &Ctx) -> ExitCode {
         Cmd::Sent => replace(ctx, &["messages", "list"]),
         Cmd::Todos => replace(ctx, &["todo", "list", "--all"]),
         Cmd::Lesson { args } => replace(ctx, &prefixed(&["learn"], &args)),
+        Cmd::Hold { args } if args.first().map(String::as_str) == Some("list") => {
+            replace(ctx, &prefixed(&["pr", "list"], &args[1..]))
+        }
+        Cmd::Hold { args } => replace(ctx, &prefixed(&["pr", "hold"], &args)),
+        Cmd::Ask { args } => replace(ctx, &prefixed(&["send", "--kind", "ask"], &args)),
         Cmd::Charter { .. } => {
             println!(
                 "{}",
