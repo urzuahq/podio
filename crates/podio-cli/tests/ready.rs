@@ -249,6 +249,11 @@ fn the_approval_clears_flag_works_without_config() {
             "authority gate (base branch build)"
         ])
     );
+    assert_eq!(
+        out["merge"]["approval_clears"],
+        json!(["rust / build *", "authority gate*"]),
+        "the page's merge guard reads them back: {out}"
+    );
 }
 
 #[test]
