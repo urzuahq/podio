@@ -388,6 +388,65 @@ fn publish_infers_the_type_and_picks_the_skill() {
 }
 
 #[test]
+fn publish_carries_expiry_and_visibility() {
+    let e = Env::new();
+    let page = e.file("a.html", "<p>x</p>");
+    e.ok("central", &["config", "publish.skill=host"]);
+    let got = e.ok("central", &["publish", &page]);
+    assert_eq!(got["publish"]["expires"], "7d");
+    assert_eq!(got["publish"]["visibility"], "private");
+
+    let got = e.ok("central", &["publish", &page, "--expires", "30m"]);
+    assert_eq!(got["publish"]["expires"], "30m");
+    let got = e.ok("central", &["publish", &page, "--visibility", "public"]);
+    assert_eq!(got["publish"]["visibility"], "public");
+    assert_eq!(got["publish"]["expires"], "24h");
+    let got = e.ok(
+        "central",
+        &[
+            "publish",
+            &page,
+            "--visibility",
+            "public",
+            "--expires",
+            "7d",
+        ],
+    );
+    assert_eq!(got["publish"]["expires"], "7d");
+
+    e.ok("central", &["config", "publish.expires=2d"]);
+    e.ok("central", &["config", "publish.public_expires=1h"]);
+    let got = e.ok("central", &["publish", &page]);
+    assert_eq!(got["publish"]["expires"], "2d");
+    let got = e.ok("central", &["publish", &page, "--visibility", "public"]);
+    assert_eq!(got["publish"]["expires"], "1h");
+    e.ok("central", &["config", "publish.visibility=public"]);
+    let got = e.ok("central", &["publish", &page]);
+    assert_eq!(got["publish"]["visibility"], "public");
+    assert_eq!(got["publish"]["expires"], "1h");
+    let got = e.ok("central", &["publish", &page, "--visibility", "private"]);
+    assert_eq!(got["publish"]["expires"], "2d");
+}
+
+#[test]
+fn publish_refuses_bad_durations_and_visibility() {
+    let e = Env::new();
+    let page = e.file("a.html", "<p>x</p>");
+    e.ok("central", &["config", "publish.skill=host"]);
+    for bad in ["soon", "0d", "-1h", "10", "10s", "1w", "1.5h", "d", ""] {
+        let (r, _) = e.refused(
+            "central",
+            &["publish", &page, &format!("--expires={bad}")],
+            3,
+        );
+        assert_eq!(r["published"], false, "{bad}");
+        assert!(r["reason"].as_str().unwrap().contains("duration"), "{bad}");
+    }
+    let (_, err) = e.refused("central", &["publish", &page, "--visibility", "world"], 2);
+    assert!(err.contains("world"), "{err}");
+}
+
+#[test]
 fn publish_refuses_unknown_types_and_missing_paths() {
     let e = Env::new();
     let data = e.file("data.csv", "a");

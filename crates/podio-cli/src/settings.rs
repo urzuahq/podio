@@ -967,6 +967,27 @@ pub(crate) static KEYS: &[Key] = &[
         Where::Scope,
         "the skill folder that publishes this type; page and file are built in, setting a new type adds it",
     ),
+    key(
+        "publish.expires",
+        Kind::Duration { never: false },
+        "\"7d\"",
+        Where::Scope,
+        "how long a published path stays up unless --expires says otherwise",
+    ),
+    key(
+        "publish.visibility",
+        Kind::Enum(&["private", "public"]),
+        "\"private\"",
+        Where::Scope,
+        "who can see a published path: private is the tailnet only, public is the internet",
+    ),
+    key(
+        "publish.public_expires",
+        Kind::Duration { never: false },
+        "\"24h\"",
+        Where::Scope,
+        "how long a public published path stays up unless --expires says otherwise; shorter than publish.expires",
+    ),
 ];
 
 /// Why `config set` refuses a key it never writes, or None.
