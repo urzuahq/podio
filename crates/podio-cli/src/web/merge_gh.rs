@@ -1344,7 +1344,7 @@ fn file_at(repo: &str, rf: &str, path: &str) -> Result<Option<(String, String)>,
         "api",
         &format!("repos/{repo}/contents/{}?ref={rf}", path_component(path)),
         "--jq",
-        r#"if type == "array" then "dir" else .type + "\n" + ((.content // "") | gsub("\n"; "") | @base64d) end"#,
+        r#"if type == "array" then "dir" else .type + "\n" + (.encoding // "") + "\n" + ((.content // "") | gsub("\n"; "") | @base64d) end"#,
     ]);
     if !ok {
         return if se.contains("(HTTP 404)") {
@@ -1353,8 +1353,16 @@ fn file_at(repo: &str, rf: &str, path: &str) -> Result<Option<(String, String)>,
             Err(se.trim().to_string())
         };
     }
-    let (kind, text) = so.split_once('\n').unwrap_or((so.trim(), ""));
-    Ok(Some((kind.trim().to_string(), text.to_string())))
+    let mut parts = so.splitn(3, '\n');
+    let kind = parts.next().unwrap_or_default().trim().to_string();
+    let encoding = parts.next().unwrap_or_default().trim();
+    // Over 1 MB GitHub sends no content (`encoding: none`), which must not read as an empty file.
+    if kind == "file" && encoding != "base64" {
+        return Err(format!(
+            "GitHub sent no text for it (encoding {encoding:?})"
+        ));
+    }
+    Ok(Some((kind, parts.next().unwrap_or_default().to_string())))
 }
 
 fn path_component(path: &str) -> String {
