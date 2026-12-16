@@ -134,7 +134,7 @@ fn options(card: &Value, html: &str) -> Vec<(String, &'static str, String)> {
         .filter_map(Value::as_str);
     for a in acts {
         match a {
-            "answer" if card.get("page") != Some(&Value::Bool(false)) => {
+            "answer" if card.get("page") != Some(&Value::Bool(false)) && has("answer") => {
                 for r in card
                     .get("replies")
                     .and_then(Value::as_array)
@@ -219,9 +219,10 @@ fn row_html(r: &Row<'_>, now: i64) -> String {
     };
     let since_ms = r.since.map(|t| (t * 1000).to_string()).unwrap_or_default();
     format!(
-        "<div class=\"uk-session\" data-id=\"{id}\" data-state=\"{st}\" data-since=\"{since_ms}\"{pinned}{needs} data-kind=\"{kind}\" role=\"option\" aria-selected=\"false\" tabindex=\"-1\"><span class=\"uk-glyph uk-session__glyph\" data-state=\"{st}\" aria-hidden=\"true\"></span><span class=\"uk-session__title\">{title}</span><span class=\"uk-session__summary\"{qattr}>{q}</span><span class=\"uk-session__meta\">{meta}</span><span class=\"uk-session__state\">{label}</span><div class=\"uk-peek\" hidden><p class=\"uk-peek__question\">{title}</p><div class=\"uk-peek__meta\">{waiting}</div>{opts}{body}</div></div>",
+        "<div class=\"uk-session\" data-id=\"{id}\" data-state=\"{st}\" data-count=\"{count}\" data-since=\"{since_ms}\"{pinned}{needs} data-kind=\"{kind}\" role=\"option\" aria-selected=\"false\" tabindex=\"-1\"><span class=\"uk-glyph uk-session__glyph\" data-state=\"{st}\" aria-hidden=\"true\"></span><span class=\"uk-session__title\">{title}</span><span class=\"uk-session__summary\"{qattr}>{q}</span><span class=\"uk-session__meta\">{meta}</span><span class=\"uk-session__state\">{label}</span><div class=\"uk-peek\" hidden><p class=\"uk-peek__question\">{title}</p><div class=\"uk-peek__meta\">{waiting}</div>{opts}{body}</div></div>",
         id = esc(s(card, "id")),
         st = r.state.id,
+        count = r.state.section,
         pinned = if r.pinned { " data-pinned" } else { "" },
         needs = if r.state.section == "needs" {
             " data-needs"
@@ -256,7 +257,7 @@ fn counts_html(rows: &[Row<'_>]) -> String {
             continue;
         }
         parts.push(format!(
-            "<button class=\"uk-count\" type=\"button\" data-filter=\"{key}\" aria-pressed=\"false\"{tone}><b>{c}</b>{}</button><span class=\"uk-counts__sep\" aria-hidden=\"true\">·</span>",
+            "<button class=\"uk-count\" type=\"button\" data-filter=\"{key}\" data-one=\"{one}\" data-many=\"{many}\" aria-pressed=\"false\"{tone}><b>{c}</b>{}</button><span class=\"uk-counts__sep\" aria-hidden=\"true\">·</span>",
             if c == 1 { one } else { many }
         ));
     }
@@ -270,7 +271,8 @@ fn counts_html(rows: &[Row<'_>]) -> String {
 }
 
 /// The count header, the session list in the kit's fixed sections (needs you first, the oldest
-/// wait first), the undo bar the list owns and the kit's keyboard map.
+/// wait first, the kit's precedence only breaking ties), the undo bar the list owns and the kit's
+/// keyboard map. Age alone orders a section so a fresh failure never jumps a request kept waiting.
 pub(super) fn inbox(cards: &[&Value], now: i64) -> String {
     let mut rows: Vec<Row<'_>> = cards
         .iter()
@@ -366,7 +368,7 @@ mod tests {
         );
         assert!(at("data-id=\"n\"") < at("data-id=\"s\""), "{h}");
         assert!(
-            h.contains("data-filter=\"needs\" aria-pressed=\"false\" data-tone=\"needs\"><b>3</b>need you</button>"),
+            h.contains("data-filter=\"needs\" data-one=\"needs you\" data-many=\"need you\" aria-pressed=\"false\" data-tone=\"needs\"><b>3</b>need you</button>"),
             "the stale card isn't counted: {h}"
         );
     }

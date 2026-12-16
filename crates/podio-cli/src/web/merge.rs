@@ -57,17 +57,22 @@ type Kept = ((String, String), Value);
 static DIFFS: LazyLock<Mutex<Vec<Kept>>> = LazyLock::new(Mutex::default);
 static SEEN: LazyLock<Mutex<HashMap<String, i64>>> = LazyLock::new(Mutex::default);
 
-fn forget_check(id: &str) {
+/// A todo's key in the process-wide caches: todo ids repeat across the scopes one page serves.
+fn scoped(app: &App, id: &str) -> String {
+    format!("{}\n{id}", app.scope)
+}
+
+fn forget_check(app: &App, id: &str) {
     if let Ok(mut m) = CHECKS.lock() {
-        m.remove(id);
+        m.remove(&scoped(app, id));
     }
 }
 
-fn cached_check(id: &str) -> Option<Value> {
+fn cached_check(app: &App, id: &str) -> Option<Value> {
     CHECKS
         .lock()
         .ok()
-        .and_then(|m| m.get(id).map(|c| c.found.clone()))
+        .and_then(|m| m.get(&scoped(app, id)).map(|c| c.found.clone()))
 }
 
 fn page_actor() -> Actor {
@@ -394,7 +399,7 @@ fn merge_todo_now(
         &stored_clears(&mt.m),
     );
     drop(busy);
-    forget_check(id);
+    forget_check(app, id);
     if let Some(base) = &done.stacked {
         return hold_stacked(app, id, login, &mt, base, auth.stamp);
     }
@@ -1059,7 +1064,7 @@ fn approve_merge_now(
         }
     }
     drop(busy);
-    forget_check(id);
+    forget_check(app, id);
     let tid = mt.t["id"].clone();
     if let Some((via, res)) = handed {
         let mut p = json!({"todo": tid, "head": mt.head, "by": login, "as": me,
@@ -1193,7 +1198,7 @@ fn approve_todo_now(
     };
     let (status, body) = gh::approve_and_rerun(&mt.url, &mt.head, &me, false, &[]);
     drop(busy);
-    forget_check(&id);
+    forget_check(app, &id);
     let tid = mt.t["id"].clone();
     let mut p = json!({"todo": tid, "head": mt.head, "by": login, "as": me});
     if status == 200 {
@@ -1336,7 +1341,7 @@ pub(super) fn merge_batch(app: &App, login: &str, body: &Value, su: &StepUp) -> 
             continue;
         }
         // A failed merge drops the kept check; read a fresh one so a green card still merges.
-        let check = cached_check(id).or_else(|| {
+        let check = cached_check(app, id).or_else(|| {
             let url = text(m, "url").filter(|_| is_set(m.get("when_green")))?;
             Some(check_of(m, &gh::requirements(url, head), &app.scope))
         });
@@ -1370,6 +1375,181 @@ pub(super) fn merge_batch(app: &App, login: &str, body: &Value, su: &StepUp) -> 
     auth.put(&mut p);
     log_event(app, login, "merge.batch", "page", &p);
     (200, json!({"results": results}))
+}
+
+/// The policy an Approve card is approved under: its PR's class, which the repo's gate config
+/// maps to who must approve. Cards under one policy share an Approve-all bar.
+pub(super) fn approve_policy(c: &Value) -> String {
+    let class = text(c, "class")
+        .filter(|x| !x.is_empty())
+        .unwrap_or("unclassified");
+    format!("class {class}: approve at the pinned head as central's gh login; never merges")
+}
+
+/// Whether the Approve-all bar takes this card: an Approve card GitHub was read for, with no
+/// red or blocked check, no blocking gate and no action queued behind a rate limit.
+pub(super) fn approve_ready(c: &Value) -> bool {
+    let m = &c["merge"];
+    if c["kind"] != "merge" || !is_set(m.get("approve_only")) || rate_held(m).is_some() {
+        return false;
+    }
+    let Some(check) = c.get("merge_check").filter(|x| x.is_object()) else {
+        return false;
+    };
+    let gated = c["gates"]
+        .as_object()
+        .is_some_and(|g| g.values().any(|x| x["blocks"] == true));
+    !gated && !red_or_blocked(check)
+}
+
+fn red_or_blocked(check: &Value) -> bool {
+    check["blocked"].as_array().is_some_and(|b| !b.is_empty()) || is_set(check.get("checks_red"))
+}
+
+/// The Approve-all bar's id: a digest of its policy and items, so a step-up binds to exactly
+/// these cards under that policy.
+pub(super) fn approve_batch_card(policy: &str, items: &Value) -> String {
+    use sha2::{Digest as _, Sha256};
+    let d = Sha256::digest(
+        json!({"policy": policy, "items": items})
+            .to_string()
+            .as_bytes(),
+    );
+    let hex: String = d.iter().take(16).map(|b| format!("{b:02x}")).collect();
+    format!("approve-batch@{hex}")
+}
+
+/// One Approve-all bar per policy that two or more ready Approve cards share.
+fn approve_groups(cards: &[Value]) -> Vec<Value> {
+    let mut groups: Vec<(String, Vec<Value>)> = Vec::new();
+    for c in cards.iter().filter(|c| approve_ready(c)) {
+        let policy = approve_policy(c);
+        let item = json!([c["todo"], c["merge"]["head"], c["id"]]);
+        match groups.iter_mut().find(|(p, _)| *p == policy) {
+            Some((_, items)) => items.push(item),
+            None => groups.push((policy, vec![item])),
+        }
+    }
+    groups
+        .into_iter()
+        .filter(|(_, items)| items.len() >= 2)
+        .map(|(policy, items)| {
+            let items = Value::Array(items);
+            json!({"card": approve_batch_card(&policy, &items), "policy": policy, "items": items})
+        })
+        .collect()
+}
+
+fn approve_batch_items(items: Option<&Value>) -> Option<Vec<(String, String, String)>> {
+    let list = items?.as_array()?;
+    if list.is_empty() || list.len() > BATCH_MAX {
+        return None;
+    }
+    list.iter()
+        .map(|x| {
+            let t = x.as_array().filter(|p| p.len() == 3)?;
+            let id = match &t[0] {
+                Value::String(s) if !s.is_empty() && s.len() <= 40 => s.clone(),
+                Value::Number(n) if n.is_i64() || n.is_u64() => n.to_string(),
+                _ => return None,
+            };
+            let head = t[1].as_str().filter(|h| SHA40.is_match(h))?;
+            let card = t[2].as_str().filter(|c| !c.is_empty() && c.len() <= 200)?;
+            Some((id, head.to_string(), card.to_string()))
+        })
+        .collect()
+}
+
+/// Refuses an item of the Approve-all bar whose card is no longer an Approve card under the
+/// policy the bar showed, or whose checks are red or blocked at its head.
+fn approve_item_ok(app: &App, id: &str, head: &str, policy: &str) -> Result<(), Outcome> {
+    let store = app.ctx.open_read_only().map_err(|e| no(500, e))?;
+    let doc =
+        page::build(&store, clock::now_secs(), Github::Off).map_err(|e| no(500, e.to_string()))?;
+    let subject = format!("todo:{id}");
+    let c = doc["cards"]
+        .as_array()
+        .and_then(|cs| cs.iter().find(|c| c["subject"] == subject.as_str()))
+        .ok_or_else(|| no(409, "this is no longer a card for you; reload the page"))?;
+    if !is_set(c["merge"].get("approve_only")) {
+        return Err(no(400, "this task has no Approve button"));
+    }
+    if approve_policy(c) != policy {
+        return Err(no(409, "its policy changed; reload the page"));
+    }
+    let m = &c["merge"];
+    let url = text(m, "url").unwrap_or_default();
+    let check = check_of(m, &gh::requirements(url, head), &app.scope);
+    if red_or_blocked(&check) {
+        let mut why: Vec<String> = Vec::new();
+        if let Some(red) = check["checks_red"].as_array().filter(|r| !r.is_empty()) {
+            let names: Vec<String> = red.iter().map(|r| py_str(Some(r))).collect();
+            why.push(format!("checks red: {}", names.join(", ")));
+        }
+        for b in check["blocked"].as_array().into_iter().flatten() {
+            why.push(py_str(Some(b)));
+        }
+        return Err(no(409, why.join("; ")));
+    }
+    Ok(())
+}
+
+/// `POST /approve-batch {items: [[todo, head, card], ...], policy, card}`: approves each Approve
+/// card in order through the same guarded path as its own Approve button, under one fresh
+/// step-up for this exact list and policy.
+pub(super) fn approve_batch(app: &App, login: &str, body: &Value, su: &StepUp) -> Outcome {
+    let Some(items) = approve_batch_items(body.get("items")) else {
+        return no(
+            400,
+            format!("expected a list of up to {BATCH_MAX} [task id, head sha, card] items"),
+        );
+    };
+    let mut ids: Vec<&String> = items.iter().map(|(i, _, _)| i).collect();
+    ids.sort();
+    ids.dedup();
+    if ids.len() != items.len() {
+        return no(400, "a task is listed twice");
+    }
+    let Some(policy) = text(body, "policy").filter(|p| !p.is_empty()) else {
+        return no(400, "name the policy the bar showed");
+    };
+    let Some(card) = text(body, "card").filter(|c| !c.is_empty()) else {
+        return no(400, "name the card this acts on");
+    };
+    if card != approve_batch_card(policy, &body["items"]) {
+        return no(409, "the list changed; reload the page");
+    }
+    let auth = Auth::of(su);
+    let mut results = Vec::new();
+    for (id, head, item_card) in &items {
+        let checked = same_card(app, id, Some(item_card))
+            .and_then(|()| approve_item_ok(app, id, head, policy))
+            .and_then(|()| not_rate_held(app, id));
+        let (status, out) = if let Err(o) = checked {
+            o
+        } else {
+            let o = approve_todo_now(app, id, login, Some(head), &auth);
+            hold_if_limited(app, id, login, "approve", false, &auth, None, o)
+        };
+        let mut r = json!({"todo": id, "head": head, "status": status, "step": "approve"});
+        if let Some(o) = out.as_object() {
+            for (k, v) in o {
+                r[k] = v.clone();
+            }
+        }
+        results.push(r);
+    }
+    let logged: Vec<Value> = results
+        .iter()
+        .map(|r| {
+            json!({"todo": r["todo"], "head": r["head"], "status": r["status"],
+                   "approved": r.get("approved"), "error": r.get("error")})
+        })
+        .collect();
+    let mut p = json!({"by": login, "policy": policy, "results": logged});
+    auth.put(&mut p);
+    log_event(app, login, "approve.batch", "page", &p);
+    (200, json!({"policy": policy, "results": results}))
 }
 
 /// `GET /diff?todo=`: the unified diff of an open Merge card's PR at its pinned head, capped,
@@ -1500,9 +1680,10 @@ pub(super) fn add_checks(app: &App, doc: &mut Value, now_s: i64, every: i64, pau
         if !MERGE_URL.is_match(url) {
             continue;
         }
-        live.push(id.clone());
+        let key = scoped(app, &id);
+        live.push(key.clone());
         let fresh = CHECKS.lock().ok().and_then(|ch| {
-            ch.get(&id)
+            ch.get(&key)
                 .filter(|k| k.head == head && (paused || now_s - k.at < every))
                 .map(|k| (k.found.clone(), k.gates.clone()))
         });
@@ -1521,7 +1702,7 @@ pub(super) fn add_checks(app: &App, doc: &mut Value, now_s: i64, every: i64, pau
                 .map(|g| Value::Object(g.gates));
             if let Ok(mut ch) = CHECKS.lock() {
                 ch.insert(
-                    id.clone(),
+                    key.clone(),
                     Check {
                         head: head.to_string(),
                         at: now_s,
@@ -1543,19 +1724,24 @@ pub(super) fn add_checks(app: &App, doc: &mut Value, now_s: i64, every: i64, pau
         }
     }
     if let Ok(mut ch) = CHECKS.lock() {
-        ch.retain(|k, _| live.contains(k));
+        let mine = scoped(app, "");
+        ch.retain(|k, _| !k.starts_with(&mine) || live.contains(k));
     }
     let ready: Vec<Value> = cards
         .iter()
         .filter(|c| ready_step(c).is_some())
         .map(|c| json!([c["todo"], c["merge"]["head"]]))
         .collect();
+    let approve = approve_groups(cards);
     if !bypass.is_empty() {
         doc["bypass"] = json!(bypass);
     }
     if ready.len() >= 2 {
         let items = Value::Array(ready);
         doc["merge_all"] = json!({"card": batch_card(&items), "items": items});
+    }
+    if !approve.is_empty() {
+        doc["approve_all"] = Value::Array(approve);
     }
 }
 
@@ -1650,7 +1836,7 @@ fn watch_held(app: &App, did: &mut Vec<Value>) {
             continue;
         }
         let id = py_str(t.get("id"));
-        if !due(format!("{id} {kind}"), await_every()) {
+        if !due(format!("{} {kind}", scoped(app, &id)), await_every()) {
             continue;
         }
         let Ok(mt) = merge_todo(&st, &id) else {
@@ -1906,7 +2092,7 @@ pub(super) fn watch_awaiting(app: &App) -> Vec<Value> {
             }
         }
         let id = py_str(t.get("id"));
-        if !due(id.clone(), await_every()) {
+        if !due(scoped(app, &id), await_every()) {
             continue;
         }
         let url = py_str(m.get("url"));
@@ -2088,7 +2274,7 @@ pub(super) fn refresh_gates(app: &App, id: &str, url: &str, head: &str) -> Resul
         obj(t).insert("gates".into(), gates);
         true
     });
-    forget_check(id);
+    forget_check(app, id);
     Ok(())
 }
 

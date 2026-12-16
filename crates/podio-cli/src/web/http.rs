@@ -23,15 +23,20 @@ const MAX_SESSION_TTL: i64 = 24 * 3600;
 const LOGIN_HEADER: &str = "tailscale-user-login";
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
-pub(super) fn router(app: Arc<App>) -> Router {
+/// The page's static files, which every tab shares.
+pub(super) fn assets() -> Router<Arc<App>> {
     Router::new()
-        .route("/", get(index))
-        .route("/index.html", get(index))
         .route("/page.css", get(css))
         .route("/page.js", get(js))
         .route("/ui-kit.css", get(kit_css))
         .route("/ui-kit.js", get(kit_js))
         .route("/ui-kit.js.map", get(kit_map))
+}
+
+pub(super) fn router(app: Arc<App>) -> Router {
+    assets()
+        .route("/", get(index))
+        .route("/index.html", get(index))
         .route("/cards.json", get(cards))
         .route("/status.json", get(status))
         .route("/events", get(events))
@@ -51,6 +56,7 @@ pub(super) fn router(app: Arc<App>) -> Router {
         .route("/merge", post(post_route))
         .route("/approve-merge", post(post_route))
         .route("/merge-batch", post(post_route))
+        .route("/approve-batch", post(post_route))
         .route("/gate", post(post_route))
         .route("/security/set", post(post_route))
         .route("/diff", get(diff))
@@ -60,7 +66,7 @@ pub(super) fn router(app: Arc<App>) -> Router {
         .with_state(app)
 }
 
-async fn harden(mut r: Response) -> Response {
+pub(super) async fn harden(mut r: Response) -> Response {
     let h = r.headers_mut();
     for (k, v) in [
         ("content-security-policy", CSP),
@@ -77,7 +83,7 @@ async fn harden(mut r: Response) -> Response {
     r
 }
 
-fn reply(status: u16, body: &Value) -> Response {
+pub(super) fn reply(status: u16, body: &Value) -> Response {
     let code = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     (
         code,
@@ -87,7 +93,7 @@ fn reply(status: u16, body: &Value) -> Response {
         .into_response()
 }
 
-fn refuse(status: u16, message: &str) -> Response {
+pub(super) fn refuse(status: u16, message: &str) -> Response {
     reply(status, &json!({"error": message}))
 }
 
@@ -121,7 +127,7 @@ fn authority(u: &webauthn_rs::prelude::Url) -> String {
 }
 
 /// Reads are open to this machine and the page's own hosts; anything else is refused.
-fn readable(app: &App, h: &HeaderMap) -> bool {
+pub(super) fn readable(app: &App, h: &HeaderMap) -> bool {
     let host = hdr(h, "host").unwrap_or_default().to_ascii_lowercase();
     site_of(app, Some(&host)).is_some()
         || host == format!("127.0.0.1:{}", app.port)
@@ -136,12 +142,15 @@ async fn index(State(app): State<Arc<App>>, h: HeaderMap) -> Response {
     match snap {
         Ok(s) => (
             [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-            render::page_in(
-                &app.scope,
-                &s.doc,
-                &s.status,
-                s.headline.as_deref(),
-                &s.version,
+            super::tabs::wrap(
+                &app,
+                render::page_in(
+                    &app.scope,
+                    &s.doc,
+                    &s.status,
+                    s.headline.as_deref(),
+                    &s.version,
+                ),
             ),
         )
             .into_response(),
@@ -395,6 +404,14 @@ fn handle(app: &App, method: &Method, path: &str, h: &HeaderMap, body: &[u8]) ->
     if !body.is_object() {
         return refuse(400, "bad request");
     }
+    let card = if ACTIONS.contains(&path) {
+        match super::tabs::own_card(app, &body) {
+            Ok(c) => c,
+            Err(why) => return refuse(409, why),
+        }
+    } else {
+        None
+    };
     let now = clock::now_secs();
     let token = auth::cookie_token(hdr(h, "cookie"));
     if path == "/auth/logout" {
@@ -453,6 +470,7 @@ fn handle(app: &App, method: &Method, path: &str, h: &HeaderMap, body: &[u8]) ->
         && security::sessionless(app, path)
         && !body.as_object().is_some_and(|o| o.contains_key("stepup"))
     {
+        let body = with_card(body, card);
         let (status, out) = match path {
             "/answer" => actions::answer(app, &login, &body, None, "none"),
             _ => actions::todo(app, &login, &body, "none"),
@@ -492,10 +510,10 @@ fn handle(app: &App, method: &Method, path: &str, h: &HeaderMap, body: &[u8]) ->
     let sent = body.as_object_mut().and_then(|o| o.remove("stepup"));
     let stepped = if auth::needs_step_up(path) || (path == "/answer" && sent.is_some()) {
         let target = auth::Target { path, body: &body };
-        // A merge past red checks never rides the window, nor opens one.
-        let window = session
-            .as_ref()
-            .filter(|_| !(path == "/merge" && body.get("override_red").is_some()));
+        // A merge past red checks and a batch approval never ride the window, nor open one.
+        let window = session.as_ref().filter(|_| {
+            !(path == "/approve-batch" || path == "/merge" && body.get("override_red").is_some())
+        });
         match step_up(app, sent, &site, &login, &token, target, now, window) {
             Ok(s) => Some(s),
             Err(r) => return r,
@@ -507,6 +525,7 @@ fn handle(app: &App, method: &Method, path: &str, h: &HeaderMap, body: &[u8]) ->
     } else {
         None
     };
+    let body = with_card(body, card);
     let (status, out) = match (path, &stepped) {
         ("/answer", su) => actions::answer(app, &login, &body, su.as_ref(), "passkey"),
         ("/todo", _) => actions::todo(app, &login, &body, "passkey"),
@@ -519,6 +538,7 @@ fn handle(app: &App, method: &Method, path: &str, h: &HeaderMap, body: &[u8]) ->
         ("/merge", Some(su)) => merge::merge(app, &login, &body, su),
         ("/approve-merge", Some(su)) => merge::approve_merge(app, &login, &body, su),
         ("/merge-batch", Some(su)) => merge::merge_batch(app, &login, &body, su),
+        ("/approve-batch", Some(su)) => merge::approve_batch(app, &login, &body, su),
         ("/gate", _) => gates::gate(app, &login, &body),
         _ => (404, json!({"error": "not found"})),
     };
@@ -526,10 +546,32 @@ fn handle(app: &App, method: &Method, path: &str, h: &HeaderMap, body: &[u8]) ->
     if matches!(status, 200 | 202 | 409) {
         app.rebuild(matches!(
             path,
-            "/approve" | "/merge" | "/approve-merge" | "/merge-batch" | "/gate"
+            "/approve" | "/merge" | "/approve-merge" | "/merge-batch" | "/approve-batch" | "/gate"
         ));
     }
     reply(status, &out)
+}
+
+/// The paths that act on a card; on a page of several scopes each must name a card of its tab.
+const ACTIONS: [&str; 10] = [
+    "/answer",
+    "/todo",
+    "/accept",
+    "/apply",
+    "/approve",
+    "/merge",
+    "/approve-merge",
+    "/merge-batch",
+    "/approve-batch",
+    "/gate",
+];
+
+/// The action as its scope's handlers take it: the tab's card id without its scope mark.
+fn with_card(mut body: Value, card: Option<String>) -> Value {
+    if let (Some(c), Some(o)) = (card, body.as_object_mut()) {
+        o.insert("card".into(), Value::String(c));
+    }
+    body
 }
 
 /// The step-up window `page.stepup_ttl` sets, in seconds; None for `always`.

@@ -29,6 +29,7 @@ pub(crate) const STEP_UP_PATHS: &[&str] = &[
     "/merge",
     "/approve-merge",
     "/merge-batch",
+    "/approve-batch",
 ];
 /// Actions where only some requests need a step-up (a policy decision's answer, a security
 /// setting that loosens protection); the action decides.
@@ -117,6 +118,9 @@ pub(crate) struct Window {
     pub credential: String,
     pub at: i64,
     pub until: i64,
+    /// The served scope whose tab opened it, on a page that serves several; honoured only there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
 }
 
 impl Session {
@@ -157,6 +161,7 @@ struct Enroll {
 #[derive(Debug, Clone)]
 pub(crate) struct Files {
     dir: PathBuf,
+    scope: Option<String>,
 }
 
 impl Files {
@@ -166,7 +171,15 @@ impl Files {
             .ok_or_else(|| AuthError("no HOME".into()))?;
         Ok(Files {
             dir: PathBuf::from(home).join(".config/podio"),
+            scope: None,
         })
+    }
+
+    /// The same files for one tab of a page that serves several scopes: a step-up window opens
+    /// for that scope alone.
+    pub(crate) fn for_tab(mut self, scope: &str) -> Files {
+        self.scope = Some(scope.to_string());
+        self
     }
 
     fn path(&self, name: &str) -> PathBuf {
@@ -286,11 +299,14 @@ impl Files {
         if token.is_empty() || token.len() > 200 || login.is_empty() {
             return None;
         }
-        let s = self
+        let mut s = self
             .read::<Sessions>("page-sessions.json")
             .ok()?
             .sessions
             .remove(&hash_hex(token))?;
+        if s.stepped_up.as_ref().is_some_and(|w| w.scope != self.scope) {
+            s.stepped_up = None;
+        }
         if s.expires <= now || !same(s.login.as_bytes(), login.as_bytes()) {
             return None;
         }
@@ -323,6 +339,7 @@ impl Files {
                     credential: short(cred),
                     at: now,
                     until: (now + w).min(now + ttl),
+                    scope: self.scope.clone(),
                 }),
             },
         );
@@ -353,6 +370,7 @@ impl Files {
             credential: credential.to_string(),
             at: now,
             until,
+            scope: self.scope.clone(),
         });
         self.write("page-sessions.json", &doc)?;
         Ok(Some(until))
@@ -945,7 +963,10 @@ mod tests {
             std::process::id(),
             b64u(&random(6).unwrap())
         ));
-        let auth = Auth::new(Files { dir: dir.clone() });
+        let auth = Auth::new(Files {
+            dir: dir.clone(),
+            scope: None,
+        });
         let site = Site {
             rp_id: "page.example.ts.net".into(),
             origin: Url::parse(ORIGIN).unwrap(),
