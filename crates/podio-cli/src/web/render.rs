@@ -7,7 +7,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde_json::Value;
 
-use super::status;
+use super::status::{self, CHEVRON};
 use crate::records::clock;
 use crate::records::common::py_str;
 use crate::records::tz::Zone;
@@ -200,7 +200,7 @@ fn by_hand_html(card: &Value) -> String {
     if !is_one_click_record(card) || steps.is_empty() {
         return String::new();
     }
-    format!("<details class=\"by-hand\"><summary>Or do it by hand</summary>{steps}</details>")
+    format!("<details class=\"uk-disclosure by-hand\"><summary>{CHEVRON}Or do it by hand</summary>{steps}</details>")
 }
 
 /// A skill decision's facts, from its recorded policy and the files, never its editable text.
@@ -614,6 +614,10 @@ fn apply_button(card: &Value) -> String {
     )
 }
 
+fn textarea(field: &str, rows: u8, wrap: &str, extra: &str) -> String {
+    format!("<uk-textarea{wrap}><textarea class=\"uk-textarea\" data-field=\"{field}\" maxlength=\"1000\" rows=\"{rows}\"{extra}></textarea></uk-textarea>")
+}
+
 fn actions_of(card: &Value) -> String {
     let acts: Vec<&str> = card
         .get("actions")
@@ -673,7 +677,7 @@ fn actions_of(card: &Value) -> String {
                     }
                     h.push_str(&button("answer", card, &r, &extra));
                 }
-                let _ = write!(h, "<details class=\"free\" data-key=\"free:{}\"><summary>Answer in your own words</summary><textarea data-field=\"free\" maxlength=\"1000\" rows=\"3\"></textarea>", esc(s(card, "id")));
+                let _ = write!(h, "<details class=\"uk-disclosure free\" data-key=\"free:{}\"><summary>{CHEVRON}Answer in your own words</summary>{}", esc(s(card, "id")), textarea("free", 3, "", ""));
                 h.push_str(&button(
                     "answer",
                     card,
@@ -686,13 +690,18 @@ fn actions_of(card: &Value) -> String {
             "done" | "skip" => {
                 if !reason {
                     reason = true;
-                    h.push_str("<textarea class=\"reason\" data-field=\"reason\" maxlength=\"1000\" rows=\"1\" placeholder=\"Reason (optional)\" aria-label=\"Reason\"></textarea>");
+                    h.push_str(&textarea(
+                        "reason",
+                        1,
+                        " class=\"reason\"",
+                        " placeholder=\"Reason (optional)\" aria-label=\"Reason\"",
+                    ));
                 }
                 let label = if *a == "done" { "Done" } else { "Not doing" };
                 h.push_str(&button(a, card, label, &[("field", "reason")]));
             }
             "note" => {
-                let _ = write!(h, "<details class=\"free\" data-key=\"note:{}\"><summary>Add a note</summary><textarea data-field=\"note\" maxlength=\"1000\" rows=\"2\"></textarea>", esc(s(card, "id")));
+                let _ = write!(h, "<details class=\"uk-disclosure free\" data-key=\"note:{}\"><summary>{CHEVRON}Add a note</summary>{}", esc(s(card, "id")), textarea("note", 2, "", ""));
                 h.push_str(&button("note", card, "Save note", &[("field", "note")]));
                 h.push_str("</details>");
             }
@@ -703,7 +712,7 @@ fn actions_of(card: &Value) -> String {
     if h.is_empty() {
         String::new()
     } else if s(card, "kind") == "merge" {
-        format!("<details class=\"more\"><summary>Other actions</summary><div class=\"actions\">{h}</div></details><p class=\"result\" role=\"status\"></p>")
+        format!("<details class=\"uk-disclosure more\"><summary>{CHEVRON}Other actions</summary><div class=\"actions\">{h}</div></details><p class=\"result\" role=\"status\"></p>")
     } else {
         format!("<div class=\"actions\">{h}</div><p class=\"result\" role=\"status\"></p>")
     }
@@ -760,7 +769,7 @@ fn card_html(card: &Value, now: i64) -> String {
         if size.is_empty() {
             String::new()
         } else {
-            format!("<span class=\"pill\">{}</span>", esc(size))
+            status::tag(size)
         },
         record_id(card)
             .map(|id| format!("<span class=\"muted id\">#{}</span>", esc(id)))
@@ -797,9 +806,9 @@ fn card_html(card: &Value, now: i64) -> String {
         mins = minutes(card),
         click = u8::from(one_click(card)),
         tag = if urgent {
-            "<span class=\"urgent-tag\">Urgent</span>"
+            status::state_label("Urgent", "error", "failed")
         } else {
-            ""
+            String::new()
         },
         cat = esc(s(card, "category")),
         meta = meta.join(" · "),
@@ -934,7 +943,14 @@ fn item_html(i: &Value) -> String {
         .get("gate")
         .and_then(|g| g.get("status"))
         .and_then(Value::as_str)
-        .map(|g| format!(" <span class=\"gate {0}\">{0}</span>", esc(g)))
+        .map(|g| {
+            let (tone, glyph) = match g {
+                "green" => ("done", "ready"),
+                "unreadable" | "missing" => ("needs", "unverified"),
+                _ => ("muted", "idle"),
+            };
+            format!(" {}", status::state_label(g, tone, glyph))
+        })
         .unwrap_or_default();
     format!("<li><span class=\"kind\">{}</span>{t}{gate} <span class=\"muted\">last progress {}</span></li>", esc(s(i, "kind")), when(i, "last_progress"))
 }
@@ -1001,9 +1017,10 @@ fn page_at(
     let mut h = String::new();
     let _ = write!(
         h,
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>{} · podio</title><link rel=\"stylesheet\" href=\"/page.css\"><script src=\"/page.js\" defer></script></head><body data-version=\"{}\"><div id=\"notices\" class=\"notices\" role=\"status\" aria-live=\"polite\"></div><main>",
+        "<!doctype html><html lang=\"en\" data-theme=\"auto\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>{} · podio</title><link rel=\"stylesheet\" href=\"/ui-kit.css\"><link rel=\"stylesheet\" href=\"/page.css\"><script type=\"module\" src=\"/ui-kit.js\"></script><script src=\"/page.js\" defer></script></head><body class=\"uk-app\" data-version=\"{}\" data-ui-kit=\"{}\"><uk-toast-region id=\"notices\"></uk-toast-region><main>",
         esc(scope),
-        esc(version)
+        esc(version),
+        super::kit::tag()
     );
     let headline = if let Some(h) = headline {
         h.to_string()
@@ -1031,7 +1048,7 @@ fn page_at(
     };
     let _ = write!(
         h,
-        "<header><div class=\"scope\">{}</div><h1 class=\"headline\">{}</h1><div class=\"meta\">{}{}<span id=\"live\" class=\"stale\" hidden>reconnecting…</span><span id=\"stale\" class=\"stale\" hidden>updated; <button type=\"button\" id=\"reload\">reload</button></span><button type=\"button\" id=\"theme\" class=\"theme\">Theme</button></div>{}<div id=\"auth\" class=\"auth\"></div></header>",
+        "<header><div class=\"scope\">{}</div><h1 class=\"headline\">{}</h1><div class=\"meta\">{}{}<span id=\"live\" class=\"stale\" hidden>reconnecting…</span><span id=\"stale\" class=\"stale\" hidden>updated; <button type=\"button\" id=\"reload\">reload</button></span><uk-segmented id=\"theme\" class=\"uk-segmented theme\" aria-label=\"Theme\"><label><input type=\"radio\" name=\"theme\" value=\"auto\" checked>Auto</label><label><input type=\"radio\" name=\"theme\" value=\"dark\">Dark</label><label><input type=\"radio\" name=\"theme\" value=\"light\">Light</label></uk-segmented></div>{}<div id=\"auth\" class=\"auth\"></div></header>",
         esc(scope),
         esc(&headline),
         status::updated(
@@ -1066,7 +1083,7 @@ fn page_at(
     if !cards.is_empty() {
         let _ = write!(
             h,
-            "<div class=\"for-you-bar\"><span class=\"muted\">{}</span><select id=\"sort\" aria-label=\"Sort\">",
+            "<div class=\"for-you-bar\"><span class=\"muted\">{}</span><select id=\"sort\" class=\"uk-select uk-select--sm\" aria-label=\"Sort\">",
             esc(&summary(&cards))
         );
         for (v, l) in [
@@ -1088,7 +1105,7 @@ fn page_at(
     h.push_str("</div></section>");
     let _ = write!(
         h,
-        "<section><details class=\"fold\" data-key=\"sec:merged\" open><summary><h2>Merged and decided <span class=\"count\">{}</span></h2></summary><p class=\"muted\">since {}</p><ul class=\"list\">",
+        "<section><details class=\"uk-disclosure fold\" data-key=\"sec:merged\" open><summary>{CHEVRON}<h2>Merged and decided <span class=\"count\">{}</span></h2></summary><p class=\"muted\">since {}</p><ul class=\"list\">",
         merged.len(),
         when(doc, "merged_since")
     );
@@ -1099,7 +1116,7 @@ fn page_at(
     h.push_str(&agent_merged_html(doc));
     h.push_str(&status::before_domains(status));
     if !domains.is_empty() {
-        h.push_str("<section><details class=\"fold\" data-key=\"sec:domains\" open><summary><h2>With the domains</h2></summary>");
+        let _ = write!(h, "<section><details class=\"uk-disclosure fold\" data-key=\"sec:domains\" open><summary>{CHEVRON}<h2>With the domains</h2></summary>");
         for d in &domains {
             let name = d
                 .get("domain")
@@ -1111,7 +1128,7 @@ fn page_at(
                 .into_iter()
                 .flatten()
                 .collect();
-            let _ = write!(h, "<details class=\"domain\" data-key=\"domain:{0}\"><summary>{0} <span class=\"count\">{1}</span></summary><ul class=\"list\">", esc(name), items.len());
+            let _ = write!(h, "<details class=\"uk-disclosure domain\" data-key=\"domain:{0}\"><summary>{CHEVRON}{0} <span class=\"count\">{1}</span></summary><ul class=\"list\">", esc(name), items.len());
             for i in items {
                 h.push_str(&item_html(i));
             }
@@ -1128,6 +1145,20 @@ fn page_at(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn every_fold_draws_the_kit_chevron_not_its_placeholder() {
+        let doc = json!({"at": "2026-12-10T12:00:00+00:00", "github": {"status": "ok"},
+            "cards": [], "merged": [],
+            "domain_items": [{"domain": "web", "kind": "pr", "title": "t", "subject": "pr:o/r#1"}]});
+        let h = page("s", &doc, "v1");
+        assert!(h.contains("With the domains"), "{h}");
+        assert!(!h.contains("{CHEVRON}"), "{h}");
+        assert!(h.contains(&format!(
+            "<summary>{}<h2>With the domains</h2>",
+            status::CHEVRON
+        )));
+    }
 
     #[test]
     fn values_are_escaped_and_only_web_links_kept() {
@@ -1203,7 +1234,7 @@ mod tests {
             "data-needs-gh=\"1\"",
             "<p class=\"as-you muted\" data-as=\"accept\"></p>",
             "<p class=\"error try\">Last try failed: <span class=\"pre\">push &lt;rejected&gt;</span></p>",
-            "<details class=\"by-hand\"><summary>Or do it by hand</summary><div class=\"stepbox\"><button type=\"button\" class=\"copy-all\">Copy all commands</button>",
+            &format!("<details class=\"uk-disclosure by-hand\"><summary>{CHEVRON}Or do it by hand</summary><div class=\"stepbox\"><button type=\"button\" class=\"copy-all\">Copy all commands</button>"),
         ] {
             assert!(h.contains(shown), "{shown}: {h}");
         }
