@@ -212,6 +212,14 @@ fn row_html(r: &Row<'_>, now: i64) -> String {
     if !opts.is_empty() {
         opts = format!("<div class=\"uk-peek__options\">{opts}</div>");
     }
+    let body = if super::queue::reviewable(card) {
+        format!(
+            "<p class=\"uk-peek__more\"><a href=\"#review-{}\">Open it in the review queue</a></p>",
+            esc(s(card, "id"))
+        )
+    } else {
+        body
+    };
     let waiting = if s(card, "since").is_empty() {
         String::new()
     } else {

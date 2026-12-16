@@ -27,6 +27,7 @@ mod kit;
 mod merge;
 pub(crate) mod merge_gh;
 mod merge_html;
+mod queue;
 mod render;
 mod security;
 mod status;
@@ -415,6 +416,7 @@ impl App {
         self.add_apply_checks(&mut doc, now, every, paused);
         self.add_accept_checks(&mut doc, now, every, paused);
         merge::add_checks(self, &mut doc, now, every, paused);
+        queue::add_reviews(&store, &mut doc);
         tabs::scope_cards(self, &mut doc);
         let version = version_of(&doc, &status, headline.as_deref());
         let new = {
