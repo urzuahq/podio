@@ -66,11 +66,19 @@
   }
   function renderNotices() {
     const box = $("#notices");
-    if (!box || typeof box.show !== "function") return;
+    if (!box) return;
     box.replaceChildren();
+    const kit = typeof box.show === "function";
     for (const n of notices) {
       const u = webUrl(n.url);
-      box.show({
+      if (!kit) {
+        const row = el("div", { class: "notice" + (n.bad ? " bad" : ""), role: n.bad ? "alert" : "status" }, (n.bad ? "Error: " : "Done: ") + n.text);
+        if (u) row.append(" ", el("a", { href: u, target: "_blank", rel: "noopener noreferrer" }, "View"));
+        const x = el("button", { type: "button", "aria-label": "Dismiss" }, "\u2715");
+        x.addEventListener("click", () => dismiss(n), { once: true });
+        row.append(" ", x);
+        box.appendChild(row);
+      } else box.show({
         message: n.text,
         title: n.bad ? "Error" : "Done",
         tone: n.bad ? "error" : "done",
@@ -83,6 +91,9 @@
         setTimeout(() => dismiss(n), Math.max(0, n.until - Date.now()));
       }
     }
+  }
+  if (window.customElements && !customElements.get("uk-toast-region")) {
+    customElements.whenDefined("uk-toast-region").then(() => renderNotices());
   }
   function notice(text, bad, url) {
     notices.unshift({ text: String(text), bad: !!bad, url: webUrl(url), until: Date.now() + NOTICE_MS });
@@ -635,7 +646,7 @@
     });
   }
   function typing() {
-    return [...document.querySelectorAll("main textarea, main input")].some((x) => x.value);
+    return [...document.querySelectorAll("main textarea, main input:not([type=radio]):not([type=checkbox])")].some((x) => x.value);
   }
   let pending = false;
   function settle() {

@@ -3228,6 +3228,22 @@ fn for_you_lists_urgent_first_then_oldest_with_a_sort_and_a_summary() {
 }
 
 #[test]
+fn the_theme_radios_never_count_as_typing_and_notices_show_without_the_kit() {
+    let e = Env::new();
+    let s = e.serve();
+    let js = s.get("/page.js").text;
+    assert!(
+        js.contains("main input:not([type=radio]):not([type=checkbox])"),
+        "a radio's value is never typing, so the page still reloads itself: {js}"
+    );
+    assert!(
+        js.contains("const kit = typeof box.show === \"function\"")
+            && js.contains("whenDefined(\"uk-toast-region\")"),
+        "notices fall back to plain markup until the kit loads: {js}"
+    );
+}
+
+#[test]
 fn a_todo_card_shows_its_id_size_due_waiting_and_notes() {
     let e = Env::new();
     let id = add_todo(
