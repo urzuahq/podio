@@ -1342,6 +1342,14 @@ pub(crate) fn merged_at(url: &str, head: &str) -> bool {
     ms.state.as_deref() == Some("MERGED") && ms.head.as_deref() == Some(head)
 }
 
+/// Every path the PR at `url` changes, renamed-from paths included, as GitHub lists them now.
+pub(crate) fn pr_files_now(url: &str) -> Result<Vec<String>, String> {
+    let (repo, number) = repo_of(url).ok_or("not a GitHub PR URL")?;
+    let (ok, so, se) = gh(&["pr", "view", url, "--json", "changedFiles"]);
+    let pr = json_of(ok, &so).ok_or(format!("can't read the PR: {se}"))?;
+    pr_paths(&repo, &number, pr["changedFiles"].as_u64())
+}
+
 /// Where an agent merge stands once checked: GitHub already merged it at the head, or every check
 /// passed and it merges with `flag`.
 pub(crate) enum AgentStep {

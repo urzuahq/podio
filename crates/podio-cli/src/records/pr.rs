@@ -36,7 +36,8 @@ pub(crate) enum Verb {
         /// Read class and needs-person from a garita report; - for stdin.
         #[arg(long, value_name = "FILE")]
         garita: Option<String>,
-        /// A path the PR changes; repeat for each. Without them a guarded PR stays the person's.
+        /// Asks for the protected carve-out: the PR's paths are then read from GitHub and stored. Without
+        /// them, or when GitHub can't be read, a guarded PR stays the person's.
         #[arg(long = "file", value_name = "PATH")]
         files: Vec<String>,
     },
@@ -362,6 +363,15 @@ pub(super) fn run(verb: Verb, ctx: &Ctx) -> Res {
             files,
         } => {
             let report = garita.as_deref().map(garita_report).transpose()?;
+            // The caller's list only asks for the carve-out; what's stored is GitHub's, so merged_by never rests on a claim.
+            let (files, unverified) = if files.is_empty() {
+                (files, None)
+            } else {
+                match gh::pr_files_now(&url) {
+                    Ok(f) => (f, None),
+                    Err(e) => (Vec::new(), Some(e)),
+                }
+            };
             let result = super::write(ctx, |st, actor| {
                 let Some(m) = PR_URL.captures(&url) else {
                     return die(format!("not a GitHub PR URL: {url}"));
@@ -543,6 +553,10 @@ pub(super) fn run(verb: Verb, ctx: &Ctx) -> Res {
                 }
                 Ok(pr)
             })?;
+            let mut result = result;
+            if let Some(why) = unverified {
+                obj(&mut result).insert("files_unverified".into(), json!(why));
+            }
             out(&result);
             Ok(())
         }

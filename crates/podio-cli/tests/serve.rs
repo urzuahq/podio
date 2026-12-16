@@ -5403,7 +5403,9 @@ fn agent_merge_refused(e: &Env, actor: &str, why: &str) {
 #[test]
 fn pr_add_gives_protected_workflow_and_agent_rules_prs_to_the_domain_only_with_their_files() {
     let e = Env::new();
+    github_pr(&e, HEAD, "", false);
     let add = |n: u64, files: &[&str]| {
+        agent_files(&e, files);
         let url = format!("https://github.com/o/r/pull/{n}");
         let mut args = vec!["pr", "add", url.as_str(), "--class", "protected"];
         for f in files {
@@ -5439,6 +5441,45 @@ fn pr_add_gives_protected_workflow_and_agent_rules_prs_to_the_domain_only_with_t
         "a re-add without files drops them"
     );
     assert!(bare.get("files").is_none(), "{bare}");
+
+    agent_files(&e, &[".githooks/pre-commit"]);
+    let claimed = e.ok(
+        "central",
+        &[
+            "pr",
+            "add",
+            "https://github.com/o/r/pull/6",
+            "--class",
+            "protected",
+            "--file",
+            "AGENTS.md",
+        ],
+    );
+    assert_eq!(
+        claimed["merged_by"], "user",
+        "GitHub's list, not the claim: {claimed}"
+    );
+    assert_eq!(
+        claimed["files"],
+        json!([".githooks/pre-commit"]),
+        "{claimed}"
+    );
+    fs::remove_file(e.dir.join("gh/files.tsv")).unwrap();
+    let unread = e.ok(
+        "central",
+        &[
+            "pr",
+            "add",
+            "https://github.com/o/r/pull/7",
+            "--class",
+            "protected",
+            "--file",
+            "AGENTS.md",
+        ],
+    );
+    assert_eq!(unread["merged_by"], "user", "{unread}");
+    assert!(unread["files_unverified"].is_string(), "{unread}");
+    assert!(unread.get("files").is_none(), "{unread}");
 }
 
 #[test]
