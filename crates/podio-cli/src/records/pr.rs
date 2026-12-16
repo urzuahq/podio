@@ -10,7 +10,9 @@ use podio_state::Actor;
 use super::clock;
 use super::common::{die, domain_of, find, is_set, log_change, now, obj, out, py_str, text, Res};
 use super::derive::{observe_report, pr_open, todo_open, uncovered_prs};
-use super::policy::merged_by;
+use super::policy::{
+    agent_mergeable_classes, agent_rules_path, carved_out, files_class, merged_by, not_independent,
+};
 use crate::scope::Ctx;
 use crate::web::merge_gh::{hold_handoff, Withdrawn};
 
@@ -34,6 +36,29 @@ pub(crate) enum Verb {
         /// Read class and needs-person from a garita report; - for stdin.
         #[arg(long, value_name = "FILE")]
         garita: Option<String>,
+        /// A path the PR changes; repeat for each. Without them a guarded PR stays the person's.
+        #[arg(long = "file", value_name = "PATH")]
+        files: Vec<String>,
+    },
+    /// Record an independent agent review of a PR at one head, as the acting agent.
+    Review {
+        url: String,
+        /// The head commit reviewed, 40 hex characters.
+        #[arg(long)]
+        head: String,
+        /// The review found nothing to fix.
+        #[arg(long, conflicts_with = "findings")]
+        clean: bool,
+        /// What the review found; the head isn't clean.
+        #[arg(long)]
+        findings: Option<String>,
+    },
+    /// Merge a protected workflow or agent-rules PR at its head, once a clean independent review
+    /// of that head is recorded and every required check is green there.
+    AgentMerge {
+        url: String,
+        #[arg(long)]
+        head: String,
     },
     /// Record the class the person gave a PR, while the repo is observed.
     UserClass {
@@ -334,6 +359,7 @@ pub(super) fn run(verb: Verb, ctx: &Ctx) -> Res {
             klass,
             no_person,
             garita,
+            files,
         } => {
             let report = garita.as_deref().map(garita_report).transpose()?;
             let result = super::write(ctx, |st, actor| {
@@ -483,6 +509,9 @@ pub(super) fn run(verb: Verb, ctx: &Ctx) -> Res {
                     if let Some(h) = &handed {
                         pr.insert("handed_by".into(), json!(h));
                     }
+                    if !files.is_empty() {
+                        pr.insert("files".into(), json!(files));
+                    }
                 }
                 if let Some(h) = &handed {
                     log_change(
@@ -495,12 +524,33 @@ pub(super) fn run(verb: Verb, ctx: &Ctx) -> Res {
                 }
                 let mut pr = st.list(Collection::Prs)[at].clone();
                 let by = merged_by(st, &pr);
+                let held = super::page::guarded(st);
+                let carved = by == "domain"
+                    && carved_out(st, &pr)
+                    && ["class", "user_class"]
+                        .iter()
+                        .filter_map(|k| text(&pr, k))
+                        .any(|c| held.iter().any(|g| g == c));
                 obj(&mut pr).insert("merged_by".into(), json!(by));
+                if carved {
+                    obj(&mut pr).insert(
+                        "agent_merge_needs".into(),
+                        json!({"needs_review": true, "needs_checks": true,
+                            "via": "podio pr agent-merge <url> --head <sha>"}),
+                    );
+                }
                 Ok(pr)
             })?;
             out(&result);
             Ok(())
         }
+        Verb::Review {
+            url,
+            head,
+            clean,
+            findings,
+        } => review(ctx, &url, &head, clean, findings),
+        Verb::AgentMerge { url, head } => agent_merge(ctx, &url, &head),
         Verb::UserClass { url, klass } => {
             let result = super::write(ctx, |st, _| {
                 let i = find(st, Collection::Prs, "url", &url, "PR")?;
@@ -545,4 +595,107 @@ pub(super) fn run(verb: Verb, ctx: &Ctx) -> Res {
             Ok(())
         }
     }
+}
+
+fn full_sha(head: &str) -> Res<()> {
+    if head.len() == 40 && head.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        Ok(())
+    } else {
+        die(format!(
+            "--head {head}: the full 40-character lowercase commit sha"
+        ))
+    }
+}
+
+/// Logs `pr.review` keyed by the PR's URL, the acting agent its reviewer.
+fn review(ctx: &Ctx, url: &str, head: &str, clean: bool, findings: Option<String>) -> Res {
+    full_sha(head)?;
+    if clean == findings.is_some() {
+        return die("pr review needs --clean or --findings <text>");
+    }
+    let actor = super::actor(ctx)?;
+    let store = ctx.open().or_else(die)?;
+    let st = store.read()?;
+    let i = find(&st, Collection::Prs, "url", url, "PR")?;
+    let pr = &st.list(Collection::Prs)[i];
+    let reviewer = actor.to_string();
+    if let Some(why) = not_independent(&reviewer, pr) {
+        return die(format!("not an independent review: {why}"));
+    }
+    let event = json!({"url": url, "head": head, "reviewer": reviewer,
+        "verdict": if clean { "clean" } else { "findings" }, "findings": findings, "at": now()});
+    store.append_event(&actor, "pr.review", Some(url), &event)?;
+    out(&event);
+    Ok(())
+}
+
+/// Merges a carve-out PR at `head` for its owner, then records `agent_merge` on it and logs
+/// `pr.agent_merge`. Refuses before any GitHub write unless the latest `pr.review` is clean, at
+/// `head`, by an independent agent, and nothing holds the PR.
+fn agent_merge(ctx: &Ctx, url: &str, head: &str) -> Res {
+    full_sha(head)?;
+    let actor = super::actor(ctx)?;
+    let store = ctx.open().or_else(die)?;
+    let st = store.read()?;
+    let i = find(&st, Collection::Prs, "url", url, "PR")?;
+    let pr = st.list(Collection::Prs)[i].clone();
+    let owner = text(&pr, "domain").filter(|d| !d.is_empty());
+    let owns = match &actor {
+        Actor::Central => true,
+        Actor::Domain(d) => owner == Some(d.as_str()),
+        _ => false,
+    };
+    if !owns {
+        return die(format!(
+            "{actor} doesn't own {url}; its owner or central merges it"
+        ));
+    }
+    if !pr_open(&pr) {
+        return die(format!("{url} isn't open"));
+    }
+    if !agent_mergeable_classes(&st, &pr) {
+        return die(format!(
+            "{url} is the person's to merge: its class, or the scope's merge policy, leaves no agent merge"
+        ));
+    }
+    let review = store.last_event("pr.review", url)?;
+    let Some(review) = review else {
+        return die("needs_review: no independent review of this PR is recorded (podio pr review)");
+    };
+    let reviewer = review.actor.as_str();
+    if let Some(why) = not_independent(reviewer, &pr) {
+        return die(format!(
+            "needs_review: the latest review isn't independent: {why}"
+        ));
+    }
+    if text(&review.payload, "head") != Some(head) {
+        return die(format!(
+            "needs_review: the latest review is of {}, not {head}",
+            py_str(review.payload.get("head"))
+        ));
+    }
+    if text(&review.payload, "verdict") != Some("clean") {
+        return die("needs_review: the latest review at this head has findings");
+    }
+    let waits = super::derive::waits_on(&st, url, clock::now_secs());
+    if !waits.is_empty() {
+        return die(format!("held: {}", waits.join("; ")));
+    }
+    drop(st);
+    let merged = crate::web::merge_gh::agent_merge(url, head, agent_rules_path)
+        .or_else(|e| die(format!("needs_checks: {e}")))?;
+    let record = json!({"head": head, "reviewer": reviewer, "review_event": review.id,
+        "by": actor.to_string(), "at": now(), "sha": merged.sha, "title": merged.title,
+        "files_class": files_class(&merged.files), "files": merged.files});
+    let mut event = record.clone();
+    obj(&mut event).insert("url".into(), json!(url));
+    store.append_event(&actor, "pr.agent_merge", Some(url), &event)?;
+    let mut store = store;
+    store.edit(&actor, |st| {
+        let i = find(st, Collection::Prs, "url", url, "PR")?;
+        obj(&mut st.list_mut(Collection::Prs)[i]).insert("agent_merge".into(), record);
+        Ok(())
+    })?;
+    out(&event);
+    Ok(())
 }

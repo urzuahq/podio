@@ -157,7 +157,7 @@ pub(super) fn requirements(url: &str, head: &str) -> Req {
         "view",
         url,
         "--json",
-        "url,state,headRefOid,baseRefName,reviewDecision,author,latestReviews,mergeable,mergeStateStatus,statusCheckRollup,additions,deletions,changedFiles,files",
+        "url,state,headRefOid,baseRefName,reviewDecision,author,latestReviews,mergeable,mergeStateStatus,statusCheckRollup,additions,deletions,changedFiles,files,title",
     ]);
     let Some(pr) = json_of(ok, &so).filter(Value::is_object) else {
         return Req {
@@ -1115,6 +1115,103 @@ pub(super) fn run_merge(
         out.sha = Some(ms.sha.unwrap_or_else(|| "unknown".into()));
     }
     out
+}
+
+/// What an agent merge did: the merge commit when GitHub showed it, the PR's title, and every
+/// path it changed (renamed-from paths included).
+#[derive(Debug, Default)]
+pub(crate) struct AgentMerged {
+    pub sha: Option<String>,
+    pub title: Option<String>,
+    pub files: Vec<String>,
+}
+
+/// Every path the PR changes, renamed-from paths included, read from GitHub now; an error when
+/// the list can't be read or doesn't cover the `expected` count GitHub gave for the PR.
+fn pr_paths(repo: &str, number: &str, expected: Option<u64>) -> Result<Vec<String>, String> {
+    let (ok, so, se) = gh(&[
+        "api",
+        "--paginate",
+        &format!("repos/{repo}/pulls/{number}/files?per_page=100"),
+        "--jq",
+        r#".[] | [.filename, (.previous_filename // "")] | @tsv"#,
+    ]);
+    if !ok {
+        return Err(format!("can't list the PR's files: {se}"));
+    }
+    let rows: Vec<&str> = so.lines().filter(|l| !l.trim().is_empty()).collect();
+    if rows.is_empty() || expected != Some(rows.len() as u64) {
+        return Err(format!(
+            "GitHub listed {} files for a PR it says changes {}",
+            rows.len(),
+            expected.map_or("an unknown number".into(), |n| n.to_string())
+        ));
+    }
+    let mut paths = Vec::new();
+    for p in rows
+        .iter()
+        .flat_map(|r| r.split('\t'))
+        .filter(|p| !p.is_empty())
+    {
+        if !paths.iter().any(|x| x == p) {
+            paths.push(p.to_string());
+        }
+    }
+    Ok(paths)
+}
+
+/// Merges `url` at `head` for an agent, never with an override or an approval of its own: only
+/// when the PR is open at `head` on the default branch, every required check is green, GitHub
+/// asks no review it lacks, and `allowed` accepts every path it changes.
+pub(crate) fn agent_merge(
+    url: &str,
+    head: &str,
+    allowed: fn(&str) -> bool,
+) -> Result<AgentMerged, String> {
+    let (repo, number) = repo_of(url).ok_or("not a GitHub PR URL")?;
+    let req = requirements(url, head);
+    if !req.blocked.is_empty() {
+        return Err(format!("not mergeable: {}", req.blocked.join(", ")));
+    }
+    if text(&req.pr, "headRefOid") != Some(head) {
+        return Err("GitHub didn't confirm the head".into());
+    }
+    if !req.ok {
+        return Err(format!("not green at the head: {}", req.unmet().join(", ")));
+    }
+    if let Some(d @ ("REVIEW_REQUIRED" | "CHANGES_REQUESTED")) = text(&req.pr, "reviewDecision") {
+        return Err(format!("GitHub's review decision is {d}"));
+    }
+    if let Some(base) = stacked_on(&req.pr)? {
+        return Err(format!("stacked on {base}"));
+    }
+    let files = pr_paths(&repo, &number, req.pr["changedFiles"].as_u64())?;
+    let outside: Vec<&str> = files
+        .iter()
+        .map(String::as_str)
+        .filter(|p| !allowed(p))
+        .collect();
+    if !outside.is_empty() {
+        return Err(format!(
+            "changes paths outside the carve-out: {}",
+            outside.join(", ")
+        ));
+    }
+    let flag = merge_method(&repo)?;
+    let (ok, _, se) = gh_long(&["pr", "merge", url, flag, "--match-head-commit", head]);
+    if !ok {
+        return Err(if se.is_empty() {
+            "gh pr merge failed".into()
+        } else {
+            se
+        });
+    }
+    let ms = merge_state(url);
+    Ok(AgentMerged {
+        sha: ms.sha.filter(|_| ms.state.as_deref() == Some("MERGED")),
+        title: text(&req.pr, "title").map(str::to_string),
+        files,
+    })
 }
 
 /// Approves `repo#number` pinned to `head`, even if a push lands between the read and the write.

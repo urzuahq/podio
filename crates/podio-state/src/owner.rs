@@ -72,7 +72,7 @@ pub(crate) fn stamp(actor: &Actor, before: &State, after: &mut State) -> Result<
 /// Event kinds the commands a domain or task runs write: gates, the guard, receipts, settlements,
 /// audits, lessons, briefs and what a direct send was refused or would be (spec/state.md, Actors
 /// and ownership).
-const AGENT_EVENTS: [&str; 24] = [
+const AGENT_EVENTS: [&str; 26] = [
     "gate.state",
     "gate.triggered",
     "guard.denied",
@@ -92,6 +92,8 @@ const AGENT_EVENTS: [&str; 24] = [
     "brief",
     "pr.hold",
     "pr.after",
+    "pr.review",
+    "pr.agent_merge",
     "message.refused",
     "message.escalated",
     "message.would_allow",
@@ -628,6 +630,8 @@ mod tests {
     fn domains_log_pr_hold_and_after_events() {
         let web = Actor::Domain("web".into());
         assert!(check_event(&web, "pr.hold", Some(URL)).is_ok());
+        assert!(check_event(&web, "pr.review", Some(URL)).is_ok());
+        assert!(check_event(&web, "pr.agent_merge", Some(URL)).is_ok());
         assert!(check_event(&web, "pr.after", Some(URL)).is_ok());
     }
 
