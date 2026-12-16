@@ -56,6 +56,7 @@ pub(super) fn router(app: Arc<App>) -> Router {
         .route("/merge", post(post_route))
         .route("/approve-merge", post(post_route))
         .route("/merge-batch", post(post_route))
+        .route("/approve-batch", post(post_route))
         .route("/gate", post(post_route))
         .route("/security/set", post(post_route))
         .route("/diff", get(diff))
@@ -509,10 +510,10 @@ fn handle(app: &App, method: &Method, path: &str, h: &HeaderMap, body: &[u8]) ->
     let sent = body.as_object_mut().and_then(|o| o.remove("stepup"));
     let stepped = if auth::needs_step_up(path) || (path == "/answer" && sent.is_some()) {
         let target = auth::Target { path, body: &body };
-        // A merge past red checks never rides the window, nor opens one.
-        let window = session
-            .as_ref()
-            .filter(|_| !(path == "/merge" && body.get("override_red").is_some()));
+        // A merge past red checks and a batch approval never ride the window, nor open one.
+        let window = session.as_ref().filter(|_| {
+            !(path == "/approve-batch" || path == "/merge" && body.get("override_red").is_some())
+        });
         match step_up(app, sent, &site, &login, &token, target, now, window) {
             Ok(s) => Some(s),
             Err(r) => return r,
@@ -537,6 +538,7 @@ fn handle(app: &App, method: &Method, path: &str, h: &HeaderMap, body: &[u8]) ->
         ("/merge", Some(su)) => merge::merge(app, &login, &body, su),
         ("/approve-merge", Some(su)) => merge::approve_merge(app, &login, &body, su),
         ("/merge-batch", Some(su)) => merge::merge_batch(app, &login, &body, su),
+        ("/approve-batch", Some(su)) => merge::approve_batch(app, &login, &body, su),
         ("/gate", _) => gates::gate(app, &login, &body),
         _ => (404, json!({"error": "not found"})),
     };
@@ -544,14 +546,14 @@ fn handle(app: &App, method: &Method, path: &str, h: &HeaderMap, body: &[u8]) ->
     if matches!(status, 200 | 202 | 409) {
         app.rebuild(matches!(
             path,
-            "/approve" | "/merge" | "/approve-merge" | "/merge-batch" | "/gate"
+            "/approve" | "/merge" | "/approve-merge" | "/merge-batch" | "/approve-batch" | "/gate"
         ));
     }
     reply(status, &out)
 }
 
 /// The paths that act on a card; on a page of several scopes each must name a card of its tab.
-const ACTIONS: [&str; 9] = [
+const ACTIONS: [&str; 10] = [
     "/answer",
     "/todo",
     "/accept",
@@ -560,6 +562,7 @@ const ACTIONS: [&str; 9] = [
     "/merge",
     "/approve-merge",
     "/merge-batch",
+    "/approve-batch",
     "/gate",
 ];
 

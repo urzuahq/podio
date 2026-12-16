@@ -849,7 +849,7 @@ pub(super) fn card_html(card: &Value, now: i64) -> String {
         }
     }
     format!(
-        "<article class=\"card {kind}{urgent_class}\" data-id=\"{id}\" data-urgent=\"{urgent}\" data-since=\"{since}\" data-domain=\"{domain}\" data-mins=\"{mins}\" data-click=\"{click}\"><div class=\"title\">{tag}<span class=\"kind\">{cat}</span>{head}<span class=\"side\">{side}</span></div><div class=\"meta\">{meta}</div>{notes}{body}{acts}{fold}</article>",
+        "<article class=\"card {kind}{urgent_class}\" data-id=\"{id}\" data-urgent=\"{urgent}\" data-since=\"{since}\" data-domain=\"{domain}\" data-mins=\"{mins}\" data-click=\"{click}\"><div class=\"title\">{tag}<span class=\"kind\">{cat}</span>{head}<span class=\"side\">{side}</span></div><div class=\"meta\">{meta}</div>{cost}{notes}{body}{acts}{fold}</article>",
         kind = esc(kind),
         urgent_class = if urgent { " urgent" } else { "" },
         urgent = u8::from(urgent),
@@ -865,6 +865,7 @@ pub(super) fn card_html(card: &Value, now: i64) -> String {
         },
         cat = esc(s(card, "category")),
         meta = meta.join(" · "),
+        cost = super::approvals::cost_line(card),
         notes = notes_html(card, now),
         body = if kind == "merge" {
             let mut b = body_of(card);
@@ -1138,6 +1139,7 @@ fn page_at(
         );
     }
     h.push_str(&super::merge_html::merge_all(doc));
+    h.push_str(&super::merge_html::approve_all(doc));
     if !cards.is_empty() {
         h.push_str(&super::inbox::inbox(&cards, now));
         h.push_str(&super::attention::palette(&cards));
@@ -1154,6 +1156,7 @@ fn page_at(
         h.push_str(&merged_html(m));
     }
     h.push_str("</ul></details></section>");
+    h.push_str(&super::approvals::trail_html(doc));
     h.push_str(&agent_merged_html(doc));
     h.push_str(&status::before_domains(status));
     if !domains.is_empty() {

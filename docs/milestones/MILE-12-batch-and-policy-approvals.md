@@ -29,3 +29,4 @@ The landscape research found no tool that batches approvals with a visible polic
 > | Date | Change | Class |
 > |---|---|---|
 > | 2026-12-16 | Initial record as Planned, P2, target 2027-02-19, per urzuahq decision 4105 (the UI plan in message 4075). | **structural** |
+> | 2026-12-16 | Built now per decision 4246, ahead of MILE-8: Approve all (one bar per shared policy, the kit's hold-to-confirm, a fresh step-up bound to the exact list, each item through Approve's guarded path), cost and usage on approval cards, and the "Who approved what" trail ([spec/page.md](../../spec/page.md)). MILE-8's signed actions are deferred: the passkey session and step-up stand in as the page's signed-action path. 'Always allow' is not built: no policy type covers a standing approval, so it waits on one. | **structural** |

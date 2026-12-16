@@ -32,6 +32,7 @@ const ALL_ACTIONS: &[&str] = &[
     "approve",
     "approve-merge",
     "merge-batch",
+    "approve-batch",
     "accept",
     "apply",
     "gate",
