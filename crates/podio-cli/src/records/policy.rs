@@ -97,8 +97,8 @@ fn release_named(path: &str) -> bool {
     name.contains("release") || name.contains("publish")
 }
 
-/// Whether a workflow's text runs on a release, a tag push or a ref creation, the triggers that
-/// cut or publish releases. Text that doesn't parse counts as one.
+/// Whether a workflow's text runs on a release, a tag push, a ref creation, or as a reusable or
+/// chained workflow, the triggers that cut or publish releases. Text that doesn't parse counts as one.
 pub(crate) fn release_triggered(text: &str) -> bool {
     let Ok(doc) = yaml_serde::from_str::<Value>(text) else {
         return true;
@@ -108,7 +108,8 @@ pub(crate) fn release_triggered(text: &str) -> bool {
     // A push with no branch filter also fires on tags; it releases when its jobs test for one.
     let tag_gated = ["refs/tags", "ref_type"].iter().any(|k| text.contains(k));
     let releasing = |name: &str, body: Option<&Value>| match name {
-        "release" | "create" => true,
+        // A reusable or chained workflow may be the publishing half of a release one.
+        "release" | "create" | "workflow_call" | "workflow_run" => true,
         "push" => {
             let has = |k: &str| body.is_some_and(|b| b.get(k).is_some());
             has("tags")
@@ -222,6 +223,8 @@ mod tests {
             "on:\n  push:\n    tags: ['v*']",
             "on:\n  create: {}",
             "on: [",
+            "on: workflow_call",
+            "on:\n  workflow_run:\n    workflows: [ci]",
             "on: [push, pull_request]\njobs:\n  x:\n    if: startsWith(github.ref, 'refs/tags/')",
             "on: push\njobs:\n  x:\n    if: github.ref_type == 'tag'",
         ] {
