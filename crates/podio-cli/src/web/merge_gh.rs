@@ -1267,6 +1267,34 @@ fn pr_paths(repo: &str, number: &str, expected: Option<u64>) -> Result<Vec<Strin
     Ok(paths)
 }
 
+/// Refuses `path` when it is at `head` but isn't a regular file: a symlink named like a
+/// carve-out path could point anywhere. A path gone at `head` passes.
+fn regular_at(repo: &str, head: &str, path: &str) -> Result<(), String> {
+    let (ok, so, se) = gh(&[
+        "api",
+        &format!("repos/{repo}/contents/{}?ref={head}", path_component(path)),
+        "--jq",
+        r#"if type == "array" then "dir" else .type end"#,
+    ]);
+    match so.trim() {
+        "file" if ok => Ok(()),
+        _ if !ok && se.contains("(HTTP 404)") => Ok(()),
+        t if ok => Err(format!("{path} is a {t} at the head, not a regular file")),
+        _ => Err(format!("can't read {path} at the head: {}", se.trim())),
+    }
+}
+
+fn path_component(path: &str) -> String {
+    path.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
 /// Merges `url` at `head` for an agent, never with an override or an approval of its own. When
 /// `resuming` a run that marked the PR merging and GitHub already merged it at `head`, it checks
 /// the files and reports that merge instead. Otherwise it merges only
@@ -1327,6 +1355,9 @@ pub(crate) fn agent_merge_ready(
         return Err(format!("stacked on {base}"));
     }
     let files = inside(pr_paths(&repo, &number, req.pr["changedFiles"].as_u64())?)?;
+    for f in &files {
+        regular_at(&repo, head, f)?;
+    }
     Ok(AgentStep::Ready {
         flag: merge_method(&repo)?,
         title: text(&req.pr, "title").map(str::to_string),

@@ -47,7 +47,8 @@ case "$1 $2" in
   "api repos/o/r/contents/.podio/config.yml")
     [ -e "$d/no-config" ] && { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
     cat "$d/contents.json"; exit 0 ;;
-  "api repos/o/r/contents/"*) echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;;
+  "api repos/o/r/contents/"*) [ -e "$d/type" ] && { cat "$d/type"; exit 0; }
+    echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;;
   "api repos/o/r") echo main; exit 0 ;;
   "pr view") case "$*" in *"--jq .baseRefName"*) echo main ;;
     *) n="${3##*/}"; if [ -e "$d/pr-$n.json" ]; then cat "$d/pr-$n.json"; else cat "$d/pr.json"; fi ;; esac; exit 0 ;;
@@ -5568,6 +5569,9 @@ fn an_agent_merges_a_carve_out_pr_only_green_and_reviewed_independently_at_its_h
     fs::write(e.dir.join("gh/pr.json"), pr.to_string()).unwrap();
     agent_merge_refused(&e, "domain/api", "listed 1 files");
     agent_files(&e, &[".github/workflows/ci.yml", "crates/x/AGENTS.md"]);
+    fs::write(e.dir.join("gh/type"), "symlink\n").unwrap();
+    agent_merge_refused(&e, "domain/api", "is a symlink at the head");
+    fs::write(e.dir.join("gh/type"), "file\n").unwrap();
 
     let done = e.ok("domain/api", &["pr", "agent-merge", PR7, "--head", HEAD]);
     assert!(
