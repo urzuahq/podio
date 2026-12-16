@@ -620,6 +620,25 @@
       && !b.dataset.override && !b.dataset.overrideRed && !b.dataset.free
       && (want !== "answer" || b.dataset.reply === opt.dataset.reply)) || null;
   }
+  function recount(list) {
+    const rows = [...list.querySelectorAll(".uk-session")].filter((r) => !r.hidden);
+    for (const sec of list.querySelectorAll(".uk-section")) {
+      const n = sec.querySelectorAll(".uk-session:not([hidden])").length;
+      sec.hidden = !n;
+      if (!n) continue;
+      const c = $(".uk-section__count", sec);
+      if (c) c.textContent = String(n);
+      const more = $(".uk-section__more", sec);
+      if (more && more.getAttribute("aria-expanded") !== "true") more.textContent = "\u2026 " + n + " more";
+    }
+    for (const b of document.querySelectorAll("uk-count-header .uk-count[data-filter]")) {
+      const n = rows.filter((r) => r.dataset.count === b.dataset.filter).length;
+      const sep = b.nextElementSibling;
+      b.hidden = !n;
+      if (sep && sep.classList.contains("uk-counts__sep")) sep.hidden = !n;
+      b.replaceChildren(el("b", {}, String(n)), n === 1 ? b.dataset.one : b.dataset.many);
+    }
+  }
   function setupInbox() {
     const list = $("#inbox");
     if (!list) return;
@@ -628,6 +647,7 @@
     for (const row of list.querySelectorAll(".uk-session")) {
       if (gone[row.dataset.id]) { row.remove(); hid++; }
     }
+    if (hid) recount(list);
     const show = $("#show-cleared");
     if (show && hid) {
       show.hidden = false;
@@ -645,6 +665,7 @@
       m[e.detail.id] = Date.now();
       saveCleared(m);
       clearing = e.detail.id;
+      setTimeout(() => recount(list));
     });
     list.addEventListener("uk-undo", () => {
       const row = clearing && rowOf(list, clearing);
@@ -654,6 +675,7 @@
         saveCleared(m);
       }
       clearing = null;
+      recount(list);
       settle();
     });
     for (const ev of ["uk-remove", "uk-archive"]) list.addEventListener(ev, (e) => e.preventDefault());

@@ -3235,7 +3235,7 @@ fn the_inbox_has_a_count_header_and_fixed_sections_needs_you_first_oldest_first(
         "a count header, then the fixed sections, urgent pinned above needs you: {page}"
     );
     assert!(
-        page.contains("data-filter=\"needs\" aria-pressed=\"false\" data-tone=\"needs\"><b>4</b>need you</button>"),
+        page.contains("data-filter=\"needs\" data-one=\"needs you\" data-many=\"need you\" aria-pressed=\"false\" data-tone=\"needs\"><b>4</b>need you</button>"),
         "{page}"
     );
     assert!(
