@@ -1,6 +1,6 @@
 ---
 Stable-Id: 01M9ZS4JBX44MXP5H8R8FWX4HF
-Status: Planned
+Status: InProgress
 Phase: 10
 Track: page
 Depends-on: MILE-4
@@ -30,3 +30,4 @@ One design system across the page and the kit's other surfaces, instead of style
 > | Date | Change | Class |
 > |---|---|---|
 > | 2026-12-16 | Initial record as Planned, P1, target 2027-01-08, against ui-kit v1.4.0, per urzuahq decision 4105 (the UI plan in message 4075). | **structural** |
+> | 2026-12-16 | Started, per urzuahq decision 4105, whose recorded answer is "create as planned; start MILE-9 now against ui-kit v1.4.0". MILE-9 keeps `Depends-on: MILE-4`; the decision overrides waiting for MILE-4 to close. The baseline is the page tests on main, including #180's (merged as dcc821d). | **substantive** |
