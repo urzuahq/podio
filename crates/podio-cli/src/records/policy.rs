@@ -82,7 +82,43 @@ pub(crate) fn agent_rules_path(path: &str) -> bool {
         return false;
     }
     let workflow = segments.len() > 2 && segments[0] == ".github" && segments[1] == "workflows";
-    workflow || matches!(segments.last(), Some(&("AGENTS.md" | "CLAUDE.md")))
+    (workflow && !release_named(path))
+        || matches!(segments.last(), Some(&("AGENTS.md" | "CLAUDE.md")))
+}
+
+/// Whether a path is a GitHub Actions workflow.
+pub(crate) fn workflow_path(path: &str) -> bool {
+    path.starts_with(".github/workflows/")
+}
+
+/// A workflow whose file name says it cuts or publishes a release stays the person's.
+fn release_named(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path).to_lowercase();
+    name.contains("release") || name.contains("publish")
+}
+
+/// Whether a workflow's text runs on a release, a tag push or a ref creation, the triggers that
+/// cut or publish releases. Text that doesn't parse counts as one.
+pub(crate) fn release_triggered(text: &str) -> bool {
+    let Ok(doc) = yaml_serde::from_str::<Value>(text) else {
+        return true;
+    };
+    // A YAML 1.1 reader turns the bare key `on` into `true`.
+    let on = doc.get("on").or_else(|| doc.get("true"));
+    let releasing = |name: &str, body: Option<&Value>| match name {
+        "release" | "create" => true,
+        "push" => body.is_some_and(|b| b.get("tags").is_some() || b.get("tags-ignore").is_some()),
+        _ => false,
+    };
+    match on {
+        Some(Value::String(n)) => releasing(n, None),
+        Some(Value::Array(a)) => a
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|n| releasing(n, None)),
+        Some(Value::Object(m)) => m.iter().any(|(n, b)| releasing(n, Some(b))),
+        _ => false,
+    }
 }
 
 /// What a carve-out PR's files are: `workflows`, `agent-rules`, or both joined by `+`.
@@ -166,6 +202,29 @@ mod tests {
 
     fn with_files(class: &str, files: &[&str]) -> Value {
         json!({"class": class, "files": files, "garita": {"approvals": 1}})
+    }
+
+    #[test]
+    fn release_workflows_stay_the_persons() {
+        assert!(!agent_rules_path(".github/workflows/release.yml"));
+        assert!(!agent_rules_path(".github/workflows/Publish-crate.yaml"));
+        assert!(agent_rules_path(".github/workflows/ci.yml"));
+        for t in [
+            "on: release",
+            "on: [push, release]",
+            "on:\n  push:\n    tags: ['v*']",
+            "on:\n  create: {}",
+            "on: [",
+        ] {
+            assert!(release_triggered(t), "{t}");
+        }
+        for t in [
+            "on: [push, pull_request]",
+            "on:\n  push:\n    branches: [main]",
+            "name: ci",
+        ] {
+            assert!(!release_triggered(t), "{t}");
+        }
     }
 
     #[test]

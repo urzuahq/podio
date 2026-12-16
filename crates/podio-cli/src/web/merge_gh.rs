@@ -1310,20 +1310,51 @@ fn pr_paths(repo: &str, number: &str, expected: Option<u64>) -> Result<Vec<Strin
 }
 
 /// Refuses `path` when it is at `head` but isn't a regular file: a symlink named like a
-/// carve-out path could point anywhere. A path gone at `head` passes.
-fn regular_at(repo: &str, head: &str, path: &str) -> Result<(), String> {
+/// carve-out path could point anywhere. A path gone at `head` passes. A workflow is also refused
+/// when it runs on a release trigger at `head` or at `base`: releases stay the person's.
+fn carve_out_file_ok(repo: &str, head: &str, base: &str, path: &str) -> Result<(), String> {
+    let at_head =
+        file_at(repo, head, path).map_err(|e| format!("can't read {path} at the head: {e}"))?;
+    if let Some((kind, _)) = at_head.as_ref().filter(|(k, _)| k != "file") {
+        return Err(format!(
+            "{path} is a {kind} at the head, not a regular file"
+        ));
+    }
+    if !crate::records::policy::workflow_path(path) {
+        return Ok(());
+    }
+    let at_base =
+        file_at(repo, base, path).map_err(|e| format!("can't read {path} at the base: {e}"))?;
+    let release = [at_head, at_base]
+        .iter()
+        .flatten()
+        .any(|(_, text)| crate::records::policy::release_triggered(text));
+    if release {
+        return Err(format!(
+            "changes paths outside the carve-out: {path} (a release workflow)"
+        ));
+    }
+    Ok(())
+}
+
+/// `path` at `rf`: its kind (`file`, `symlink`, `dir`, `submodule`) and, for a file, its text;
+/// None when it isn't there.
+fn file_at(repo: &str, rf: &str, path: &str) -> Result<Option<(String, String)>, String> {
     let (ok, so, se) = gh(&[
         "api",
-        &format!("repos/{repo}/contents/{}?ref={head}", path_component(path)),
+        &format!("repos/{repo}/contents/{}?ref={rf}", path_component(path)),
         "--jq",
-        r#"if type == "array" then "dir" else .type end"#,
+        r#"if type == "array" then "dir" else .type + "\n" + ((.content // "") | gsub("\n"; "") | @base64d) end"#,
     ]);
-    match so.trim() {
-        "file" if ok => Ok(()),
-        _ if !ok && se.contains("(HTTP 404)") => Ok(()),
-        t if ok => Err(format!("{path} is a {t} at the head, not a regular file")),
-        _ => Err(format!("can't read {path} at the head: {}", se.trim())),
+    if !ok {
+        return if se.contains("(HTTP 404)") {
+            Ok(None)
+        } else {
+            Err(se.trim().to_string())
+        };
     }
+    let (kind, text) = so.split_once('\n').unwrap_or((so.trim(), ""));
+    Ok(Some((kind.trim().to_string(), text.to_string())))
 }
 
 fn path_component(path: &str) -> String {
@@ -1397,8 +1428,9 @@ pub(crate) fn agent_merge_ready(
         return Err(format!("stacked on {base}"));
     }
     let files = inside(pr_paths(&repo, &number, req.pr["changedFiles"].as_u64())?)?;
+    let base = text(&req.pr, "baseRefName").ok_or("GitHub didn't name the base branch")?;
     for f in &files {
-        regular_at(&repo, head, f)?;
+        carve_out_file_ok(&repo, head, base, f)?;
     }
     Ok(AgentStep::Ready {
         flag: merge_method(&repo)?,

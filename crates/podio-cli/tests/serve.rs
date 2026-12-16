@@ -5847,7 +5847,16 @@ fn an_agent_merges_a_carve_out_pr_only_green_and_reviewed_independently_at_its_h
     agent_files(&e, &[".github/workflows/ci.yml", "crates/x/AGENTS.md"]);
     fs::write(e.dir.join("gh/type"), "symlink\n").unwrap();
     agent_merge_refused(&e, "domain/api", "is a symlink at the head");
-    fs::write(e.dir.join("gh/type"), "file\n").unwrap();
+    fs::write(
+        e.dir.join("gh/type"),
+        "file\non:\n  push:\n    tags: ['v*']\n",
+    )
+    .unwrap();
+    agent_merge_refused(&e, "domain/api", "a release workflow");
+    agent_files(&e, &[".github/workflows/release.yml"]);
+    agent_merge_refused(&e, "domain/api", ".github/workflows/release.yml");
+    agent_files(&e, &[".github/workflows/ci.yml", "crates/x/AGENTS.md"]);
+    fs::write(e.dir.join("gh/type"), "file\non: [push, pull_request]\n").unwrap();
 
     let done = e.ok("domain/api", &["pr", "agent-merge", PR7, "--head", HEAD]);
     assert!(
