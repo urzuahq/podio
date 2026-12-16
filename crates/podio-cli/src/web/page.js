@@ -678,6 +678,36 @@
     const keys = $("#keys");
     if (keys) keys.onclick = () => document.dispatchEvent(new CustomEvent("uk-shortcuts"));
   }
+  function setupAttention() {
+    const list = $("#inbox");
+    const badge = $("#attn-badge");
+    const palette = $("uk-command-palette");
+    const rows = () => (list ? [...list.querySelectorAll(".uk-session")] : []);
+    const count = () => rows().filter((r) => r.hasAttribute("data-needs") && !r.hidden).length;
+    function update() {
+      const n = count();
+      document.title = (n ? "(" + n + ") " : "") + document.title.replace(/^\(\d+\) /, "");
+      if (badge) {
+        badge.hidden = !n;
+        badge.textContent = String(n);
+        badge.setAttribute("aria-label", n + " need you");
+      }
+    }
+    if (list) new MutationObserver(update).observe(list, { subtree: true, childList: true, attributes: true, attributeFilter: ["hidden"] });
+    update();
+    if (!palette || !list) return;
+    for (const item of palette.querySelectorAll(".uk-palette__item")) {
+      if (!rowOf(list, item.dataset.id)) item.remove();
+    }
+    if (palette.refresh) palette.refresh();
+    palette.addEventListener("uk-command", (e) => {
+      const row = rowOf(list, e.detail.id);
+      if (!row) return;
+      row.scrollIntoView({ block: "center" });
+      list.openPeek(row);
+      row.focus();
+    });
+  }
   function typing() {
     return [...document.querySelectorAll("main textarea, main input:not([type=radio]):not([type=checkbox])")].some((x) => x.value);
   }
@@ -745,6 +775,7 @@
     restoreScroll();
     renderNotices();
     setupInbox();
+    setupAttention();
     tick();
     setInterval(tick, 30000);
     const rb = $("#reload");

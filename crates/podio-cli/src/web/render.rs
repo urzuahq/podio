@@ -1062,11 +1062,12 @@ fn page_at(
         .into_iter()
         .flatten()
         .collect();
+    let needs = super::inbox::needs_count(&cards);
     let mut h = String::new();
     let _ = write!(
         h,
-        "<!doctype html><html lang=\"en\" data-theme=\"auto\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>{} · podio</title><link rel=\"stylesheet\" href=\"/ui-kit.css\"><link rel=\"stylesheet\" href=\"/page.css\"><script type=\"module\" src=\"/ui-kit.js\"></script><script src=\"/page.js\" defer></script></head><body class=\"uk-app\" data-version=\"{}\" data-ui-kit=\"{}\"><uk-toast-region id=\"notices\" position=\"top-end\"></uk-toast-region><main>",
-        esc(scope),
+        "<!doctype html><html lang=\"en\" data-theme=\"auto\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>{}</title><link rel=\"stylesheet\" href=\"/ui-kit.css\"><link rel=\"stylesheet\" href=\"/page.css\"><script type=\"module\" src=\"/ui-kit.js\"></script><script src=\"/page.js\" defer></script></head><body class=\"uk-app\" data-version=\"{}\" data-ui-kit=\"{}\"><uk-toast-region id=\"notices\" position=\"top-end\"></uk-toast-region><main>",
+        super::attention::title(scope, needs),
         esc(version),
         super::kit::tag()
     );
@@ -1096,9 +1097,10 @@ fn page_at(
     };
     let _ = write!(
         h,
-        "<header><div class=\"scope\">{}</div><h1 class=\"headline\">{}</h1><div class=\"meta\">{}{}<span id=\"live\" class=\"stale\" hidden>reconnecting…</span><span id=\"stale\" class=\"stale\" hidden>updated; <button type=\"button\" class=\"uk-btn\" id=\"reload\">reload</button></span><uk-segmented id=\"theme\" class=\"uk-segmented theme\" aria-label=\"Theme\"><label><input type=\"radio\" name=\"theme\" value=\"auto\" checked>Auto</label><label><input type=\"radio\" name=\"theme\" value=\"dark\">Dark</label><label><input type=\"radio\" name=\"theme\" value=\"light\">Light</label></uk-segmented></div>{}<div id=\"auth\" class=\"auth\"></div></header>",
+        "<header><div class=\"scope\">{}</div><h1 class=\"headline\">{}</h1><div class=\"meta\">{}{}{}<span id=\"live\" class=\"stale\" hidden>reconnecting…</span><span id=\"stale\" class=\"stale\" hidden>updated; <button type=\"button\" class=\"uk-btn\" id=\"reload\">reload</button></span><uk-segmented id=\"theme\" class=\"uk-segmented theme\" aria-label=\"Theme\"><label><input type=\"radio\" name=\"theme\" value=\"auto\" checked>Auto</label><label><input type=\"radio\" name=\"theme\" value=\"dark\">Dark</label><label><input type=\"radio\" name=\"theme\" value=\"light\">Light</label></uk-segmented></div>{}<div id=\"auth\" class=\"auth\"></div></header>",
         esc(scope),
         esc(&headline),
+        super::attention::badge(needs),
         status::updated(
             status
                 .get("updated")
@@ -1138,8 +1140,10 @@ fn page_at(
     h.push_str(&super::merge_html::merge_all(doc));
     if !cards.is_empty() {
         h.push_str(&super::inbox::inbox(&cards, now));
+        h.push_str(&super::attention::palette(&cards));
     }
     h.push_str("</section>");
+    h.push_str(&super::attention::feed(status));
     let _ = write!(
         h,
         "<section><details class=\"uk-disclosure fold\" data-key=\"sec:merged\" open><summary>{CHEVRON}<h2>Merged and decided <span class=\"count\">{}</span></h2></summary><p class=\"muted\">since {}</p><ul class=\"list\">",
@@ -1211,7 +1215,7 @@ mod tests {
         assert!(!h.contains("javascript:"), "non-web links are dropped");
         assert!(h.contains("href=\"https://example.com/?a=&quot;b\""));
         assert!(h.contains("data-action=\"done\""));
-        assert!(h.contains("<title>s&lt; · podio</title>"));
+        assert!(h.contains("<title>(1) s&lt; · podio</title>"));
     }
 
     #[test]

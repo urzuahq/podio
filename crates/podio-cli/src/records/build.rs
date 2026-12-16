@@ -504,6 +504,16 @@ pub(super) fn run_pull(a: &PullArgs, ctx: &Ctx) -> Res<ExitCode> {
         }
         Ok((r, new, derived::pull_status(st), notify))
     })?;
+    if !notify.is_empty() {
+        let actor = super::actor(ctx)?;
+        let store = ctx.open().or_else(die)?;
+        for e in &notify {
+            let payload = super::notify::emitted(e);
+            let key = payload["key"].as_str();
+            // The items are already marked pushed; failing here would drop the notice itself.
+            let _ = store.append_event(&actor, "notify.emitted", key, &payload);
+        }
+    }
     let previous = r["previous_pull"]
         .as_str()
         .filter(|s| !s.is_empty())

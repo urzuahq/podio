@@ -17,6 +17,7 @@ use crate::settings::{self, Span};
 
 mod accept;
 mod actions;
+mod attention;
 pub(crate) mod auth;
 mod gates;
 mod http;
@@ -364,8 +365,28 @@ impl App {
                 Github::Cached(&mut cache)
             };
             let doc = page::build_from(&store, &st, now, mode).map_err(|e| e.to_string())?;
-            let status = crate::records::build::page_status(&st, &self.scope, now)
+            let mut status = crate::records::build::page_status(&st, &self.scope, now)
                 .map_err(|e| e.to_string())?;
+            let notified = store
+                .events_tail(
+                    &podio_state::EventFilter {
+                        kind_like: Some("notify.emitted"),
+                        ..Default::default()
+                    },
+                    Some(50),
+                )
+                .map_err(|e| e.to_string())?;
+            status["notified"] = Value::Array(
+                notified
+                    .into_iter()
+                    .rev()
+                    .map(|e| {
+                        let mut v = crate::records::notify::emitted(&e.payload);
+                        v["at"] = Value::String(e.ts);
+                        v
+                    })
+                    .collect(),
+            );
             let headline = st
                 .meta
                 .get("headline")
