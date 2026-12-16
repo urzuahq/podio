@@ -85,6 +85,14 @@ pub(super) fn cost_of(st: &State, c: &Value) -> Option<Value> {
             *e = json!(e.as_u64().unwrap_or(0) + n);
         }
     }
+    // A session's spend can't be split by task, so only a session that worked on these tasks alone counts.
+    let shared: BTreeSet<&str> = st
+        .list(Collection::Usage)
+        .iter()
+        .filter(|u| !text(u, "task").is_some_and(|t| ids.contains(t)))
+        .filter_map(|u| text(u, "session"))
+        .collect();
+    sessions.retain(|x| !shared.contains(x.as_str()));
     let spent: Vec<f64> = st
         .list(Collection::Spend)
         .iter()
@@ -296,6 +304,19 @@ mod tests {
             "{line}"
         );
         assert!(line.contains("(task t1)"), "{line}");
+    }
+
+    #[test]
+    fn a_session_shared_with_another_task_adds_no_spend() {
+        let st = store_with(
+            json!([{"id": "t1", "deliverable": {"pr": URL}}, {"id": "t2"}]),
+            json!([{"task": "t1", "session": "s1", "input": 10, "output": 1},
+                   {"task": "t2", "session": "s1", "input": 10, "output": 1}]),
+            json!([{"amount": 4.0, "measured": true, "session": "s1"}]),
+        );
+        let cost = cost_of(&st, &json!({"kind": "merge", "merge": {"url": URL}})).unwrap();
+        assert!(cost["spend"].is_null(), "{cost}");
+        assert_eq!(cost["tokens"]["input"], 10);
     }
 
     #[test]
