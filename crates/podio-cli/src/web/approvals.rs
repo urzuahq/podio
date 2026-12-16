@@ -225,19 +225,20 @@ pub(super) fn trail_html(doc: &Value) -> String {
     for r in rows {
         let mut what = s(r, "what").to_string();
         if let Some(head) = text(r, "head").filter(|x| x.len() >= 7) {
-            let _ = write!(what, " at {}", &head[..7]);
+            let short: String = head.chars().take(7).collect();
+            let _ = write!(what, " at {short}");
         }
         let via = text(r, "auth")
             .map(|a| format!("via {a}"))
             .unwrap_or_default();
         let _ = write!(
             h,
-            "<li class=\"uk-audit__row\" data-decision=\"allow-once\">{}<span class=\"uk-audit__who\">{}</span><span class=\"uk-chip\" data-tone=\"done\">{}</span><span class=\"uk-audit__what\" title=\"{2}\">{3}</span><span class=\"uk-audit__via\">{4}</span></li>",
-            status::rel(s(r, "at"), false),
-            esc(s(r, "by")),
-            esc(s(r, "label")),
-            esc(&what),
-            esc(&via)
+            "<li class=\"uk-audit__row\" data-decision=\"allow-once\">{at}<span class=\"uk-audit__who\">{by}</span><span class=\"uk-chip\" data-tone=\"done\">{label}</span><span class=\"uk-audit__what\" title=\"{what}\">{what}</span><span class=\"uk-audit__via\">{via}</span></li>",
+            at = status::rel(s(r, "at"), false),
+            by = esc(s(r, "by")),
+            label = esc(s(r, "label")),
+            what = esc(&what),
+            via = esc(&via)
         );
     }
     h.push_str("</ol></details></section>");
@@ -335,7 +336,12 @@ mod tests {
         let ana = h.find("ana").unwrap();
         let bo = h.find(">bo<").unwrap();
         assert!(ana < bo, "{h}");
-        assert!(h.contains(&format!("{URL} at abcdef1")), "{h}");
+        assert!(
+            h.contains(&format!("title=\"{URL} at abcdef1\">{URL} at abcdef1<")),
+            "{h}"
+        );
+        let odd = json!({"approvals": [{"label": "Approved", "by": "x", "what": "w", "head": "ééééééé"}]});
+        assert!(trail_html(&odd).contains("w at ééééééé"));
         assert!(h.contains("via passkey+stepup"), "{h}");
         assert_eq!(trail_html(&json!({"approvals": []})), "");
     }
