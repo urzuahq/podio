@@ -728,6 +728,41 @@
     const keys = $("#keys");
     if (keys) keys.onclick = () => document.dispatchEvent(new CustomEvent("uk-shortcuts"));
   }
+  function setupAttention() {
+    const list = $("#inbox");
+    const badge = $("#attn-badge");
+    const palette = $("uk-command-palette");
+    const rows = () => (list ? [...list.querySelectorAll(".uk-session")] : []);
+    // A filter hides rows too, so only a cleared id takes a row out of the count.
+    const count = () => {
+      const gone = clearedMap();
+      return rows().filter((r) => r.hasAttribute("data-needs") && !gone[r.dataset.id]).length;
+    };
+    function update() {
+      const n = count();
+      document.title = (n ? "(" + n + ") " : "") + document.title.replace(/^\(\d+\) /, "");
+      if (badge) {
+        badge.hidden = !n;
+        badge.textContent = String(n);
+        badge.setAttribute("aria-label", n + " need you");
+      }
+    }
+    if (list) new MutationObserver(update).observe(list, { subtree: true, childList: true, attributes: true, attributeFilter: ["hidden"] });
+    if (list) for (const ev of ["uk-clear", "uk-undo"]) list.addEventListener(ev, () => setTimeout(update));
+    update();
+    if (!palette || !list) return;
+    for (const item of palette.querySelectorAll(".uk-palette__item")) {
+      if (!rowOf(list, item.dataset.id)) item.remove();
+    }
+    if (palette.refresh) palette.refresh();
+    palette.addEventListener("uk-command", (e) => {
+      const row = rowOf(list, e.detail.id);
+      if (!row) return;
+      row.scrollIntoView({ block: "center" });
+      list.openPeek(row);
+      row.focus();
+    });
+  }
   function typing() {
     return [...document.querySelectorAll("main textarea, main input:not([type=radio]):not([type=checkbox])")].some((x) => x.value);
   }
@@ -807,6 +842,7 @@
     restoreScroll();
     renderNotices();
     setupInbox();
+    setupAttention();
     tick();
     setInterval(tick, 30000);
     if ($("#tabs")) setInterval(tabCounts, 30000);
