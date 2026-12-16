@@ -609,7 +609,7 @@
     try { return parse(localStorage.getItem(CLEARED_KEY), {}); } catch (_) { return {}; }
   }
   function saveCleared(m) {
-    const keys = Object.keys(m);
+    const keys = Object.keys(m).sort((a, b) => (Number(m[a]) || 0) - (Number(m[b]) || 0));
     for (const k of keys.slice(0, Math.max(0, keys.length - 200))) delete m[k];
     try { localStorage.setItem(CLEARED_KEY, JSON.stringify(m)); } catch (_) {}
   }
