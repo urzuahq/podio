@@ -13,6 +13,11 @@ use super::exec::{Call, Sys};
 /// The root-owned record of the isolated page install, written by `podio page install`'s script.
 pub(crate) const INSTALL_FILE: &str = "/etc/podio-page/page.json";
 
+/// System tools run by absolute path, so this user's PATH can't answer for them. gh is still
+/// found on PATH: a self-run check can't fully trust its own user's tools (spec/page.md).
+const ID: &str = "/usr/bin/id";
+const SUDO: &str = "/usr/bin/sudo";
+
 /// Groups whose members can become root without a password.
 const ROOT_GROUPS: [&str; 6] = ["docker", "lxd", "incus", "libvirt", "disk", "root"];
 
@@ -30,13 +35,20 @@ pub(crate) struct Install {
     pub tools: BTreeMap<String, PathBuf>,
     #[serde(default)]
     pub merging_logins: Vec<String>,
+    /// Files holding the page's credentials beyond its config folder, such as its gh hosts.yml.
+    #[serde(default)]
+    pub credentials: Vec<PathBuf>,
 }
 
 /// What a check needs to know about this machine, as this user sees it.
 pub(crate) trait Probe {
     fn uid(&self) -> u32;
-    fn groups(&self) -> Vec<String>;
+    fn groups(&self) -> Result<Vec<String>, String>;
     fn can_write(&self, p: &Path) -> bool;
+    /// Whether this user can read `p`, or for a directory list or enter it.
+    fn can_read(&self, p: &Path) -> bool;
+    /// `p` with every symlink resolved, or `p` when it can't be.
+    fn real(&self, p: &Path) -> PathBuf;
     /// The owner's uid, or None when the path doesn't exist or can't be read.
     fn owner(&self, p: &Path) -> Option<u32>;
     /// The uid that owns the socket listening on `port`, if one does.
@@ -60,8 +72,10 @@ fn writable_on_the_way(path: &Path, probe: &dyn Probe) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-/// The findings, as (check, problems): an empty list passes the check.
+/// The findings, as (check, problems): an empty list passes the check. `record` is where the
+/// install record was read from.
 pub(crate) fn findings(
+    record: &Path,
     install: Result<&Install, &str>,
     github_logins: &[String],
     probe: &dyn Probe,
@@ -78,6 +92,17 @@ pub(crate) fn findings(
             tools.push("with no install record, the page's tools can't be located".into());
         }
         Ok(i) => {
+            // The record says where everything is, so it must itself be out of this user's hands.
+            if probe.owner(record) != Some(0) {
+                page.push(format!("{} is not root-owned", record.display()));
+            }
+            if let Some(w) = writable_on_the_way(record, probe) {
+                page.push(format!(
+                    "{} can be changed through {}",
+                    record.display(),
+                    w.display()
+                ));
+            }
             merging.extend(i.merging_logins.iter().cloned());
             if probe.uid() == i.uid {
                 page.push(format!("this user is the page's user, {}", i.user));
@@ -97,6 +122,7 @@ pub(crate) fn findings(
             }
             let mut paths = vec![i.home.clone(), i.config_dir.clone()];
             paths.extend(PAGE_FILES.iter().map(|f| i.config_dir.join(f)));
+            paths.extend(i.credentials.iter().cloned());
             for p in paths {
                 if let Some(w) = writable_on_the_way(&p, probe) {
                     cred.push(format!(
@@ -105,29 +131,40 @@ pub(crate) fn findings(
                         w.display()
                     ));
                 }
+                if probe.can_read(&p) {
+                    cred.push(format!("{} can be read by this user", p.display()));
+                }
             }
             for name in REQUIRED_TOOLS {
                 if !i.tools.contains_key(name) {
                     tools.push(format!("the install records no {name}"));
                 }
             }
-            for (name, p) in &i.tools {
-                match probe.owner(p) {
+            for (name, link) in &i.tools {
+                let real = probe.real(link);
+                let mut on_path = vec![link.clone()];
+                if real != *link {
+                    on_path.push(real.clone());
+                }
+                for p in &on_path {
+                    if let Some(w) = writable_on_the_way(p, probe) {
+                        tools.push(format!(
+                            "{name} ({}) can be replaced through {}",
+                            p.display(),
+                            w.display()
+                        ));
+                    }
+                }
+                match probe.owner(&real) {
                     Some(0) => {}
                     Some(u) => tools.push(format!(
                         "{name} ({}) is owned by uid {u}, not root",
-                        p.display()
+                        real.display()
                     )),
-                    None => {
-                        tools.push(format!("{name} ({}) is missing or unreadable", p.display()));
-                    }
-                }
-                if let Some(w) = writable_on_the_way(p, probe) {
-                    tools.push(format!(
-                        "{name} ({}) can be replaced through {}",
-                        p.display(),
-                        w.display()
-                    ));
+                    None => tools.push(format!(
+                        "{name} ({}) is missing or unreadable",
+                        real.display()
+                    )),
                 }
             }
         }
@@ -149,10 +186,15 @@ pub(crate) fn findings(
     if probe.sudo_nopasswd() {
         root.push("this user has passwordless sudo".into());
     }
-    for g in probe.groups() {
-        if ROOT_GROUPS.contains(&g.as_str()) {
-            root.push(format!("this user is in group {g}, which can become root"));
+    match probe.groups() {
+        Ok(gs) => {
+            for g in gs {
+                if ROOT_GROUPS.contains(&g.as_str()) {
+                    root.push(format!("this user is in group {g}, which can become root"));
+                }
+            }
         }
+        Err(e) => root.push(format!("this user's groups can't be read: {e}")),
     }
     vec![
         ("page runs isolated as its own user (critical)", page),
@@ -168,12 +210,11 @@ pub(crate) fn findings(
     ]
 }
 
-/// Reads the install record.
+/// Reads the install record from its one fixed, root-owned place. No environment variable can
+/// point it elsewhere: an agent sets its own environment.
 fn read_install() -> Result<Install, String> {
-    let path = std::env::var_os("PODIO_PAGE_INSTALL")
-        .map_or_else(|| PathBuf::from(INSTALL_FILE), PathBuf::from);
-    let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
+    let text = std::fs::read_to_string(INSTALL_FILE).map_err(|e| format!("{INSTALL_FILE}: {e}"))?;
+    serde_json::from_str(&text).map_err(|e| format!("{INSTALL_FILE}: {e}"))
 }
 
 /// This machine as this user sees it.
@@ -187,22 +228,27 @@ impl Probe for Live<'_> {
         unsafe { libc::getuid() }
     }
 
-    fn groups(&self) -> Vec<String> {
-        self.sys
-            .run(&Call::new(&["id", "-Gn"]))
-            .ok()
-            .filter(super::exec::Ran::ok)
-            .map(|r| r.stdout.split_whitespace().map(str::to_string).collect())
-            .unwrap_or_default()
+    fn groups(&self) -> Result<Vec<String>, String> {
+        let r = self
+            .sys
+            .run(&Call::new(&[ID, "-Gn"]))
+            .map_err(|e| format!("{ID} didn't run: {e:?}"))?;
+        if !r.ok() {
+            return Err(format!("{ID} -Gn failed: {}", r.stderr.trim()));
+        }
+        Ok(r.stdout.split_whitespace().map(str::to_string).collect())
+    }
+
+    fn can_read(&self, p: &Path) -> bool {
+        access(p, libc::R_OK) || (p.is_dir() && access(p, libc::X_OK))
+    }
+
+    fn real(&self, p: &Path) -> PathBuf {
+        p.canonicalize().unwrap_or_else(|_| p.to_path_buf())
     }
 
     fn can_write(&self, p: &Path) -> bool {
-        use std::os::unix::ffi::OsStrExt;
-        let Ok(c) = std::ffi::CString::new(p.as_os_str().as_bytes()) else {
-            return false;
-        };
-        // SAFETY: `c` is a valid NUL-terminated path that outlives the call.
-        unsafe { libc::access(c.as_ptr(), libc::W_OK) == 0 }
+        access(p, libc::W_OK)
     }
 
     fn owner(&self, p: &Path) -> Option<u32> {
@@ -226,6 +272,9 @@ impl Probe for Live<'_> {
         let login = r.stdout.trim().to_string();
         if r.ok() && !login.is_empty() {
             Ok(login)
+        } else if r.stderr.contains("Resource not accessible by integration") {
+            // A GitHub App installation token: an app, never a person's login.
+            Ok("(a GitHub App installation)".to_string())
         } else {
             Err(format!("gh api user failed: {}", r.stderr.trim()))
         }
@@ -238,9 +287,19 @@ impl Probe for Live<'_> {
                 .ok()
                 .filter(super::exec::Ran::ok)
         };
-        ok(&["sudo", "-n", "true"]).is_some()
-            || ok(&["sudo", "-n", "-l"]).is_some_and(|r| r.stdout.contains("NOPASSWD"))
+        ok(&[SUDO, "-n", "true"]).is_some()
+            || ok(&[SUDO, "-n", "-l"]).is_some_and(|r| r.stdout.contains("NOPASSWD"))
     }
+}
+
+/// Whether `access(2)` grants `mode` on `p` to this user.
+fn access(p: &Path, mode: libc::c_int) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c) = std::ffi::CString::new(p.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `c` is a valid NUL-terminated path that outlives the call.
+    unsafe { libc::access(c.as_ptr(), mode) == 0 }
 }
 
 /// The uid owning the socket in state LISTEN on `port`, from a /proc/net/tcp table.
@@ -277,6 +336,7 @@ pub(super) fn checks(
     let install = read_install();
     let probe = Live { sys };
     for (name, problems) in findings(
+        Path::new(INSTALL_FILE),
         install.as_ref().map_err(String::as_str),
         &github_logins,
         &probe,
@@ -300,7 +360,9 @@ mod tests {
     /// A machine where the agents' user is uid 1000 and writes only under /home/agent.
     struct Fake {
         uid: u32,
-        groups: Vec<String>,
+        groups: Option<Vec<String>>,
+        readable: Vec<PathBuf>,
+        links: BTreeMap<PathBuf, PathBuf>,
         owners: BTreeMap<PathBuf, u32>,
         listeners: BTreeMap<u16, u32>,
         gh: Result<String, String>,
@@ -311,8 +373,17 @@ mod tests {
         fn uid(&self) -> u32 {
             self.uid
         }
-        fn groups(&self) -> Vec<String> {
-            self.groups.clone()
+        fn groups(&self) -> Result<Vec<String>, String> {
+            self.groups.clone().ok_or_else(|| "id failed".to_string())
+        }
+        fn can_read(&self, p: &Path) -> bool {
+            p.starts_with("/home/agent") || self.readable.iter().any(|r| p.starts_with(r))
+        }
+        fn real(&self, p: &Path) -> PathBuf {
+            self.links
+                .get(p)
+                .cloned()
+                .unwrap_or_else(|| p.to_path_buf())
         }
         fn can_write(&self, p: &Path) -> bool {
             p.starts_with("/home/agent")
@@ -348,11 +419,17 @@ mod tests {
             ]
             .into(),
             merging_logins: vec!["Person".into()],
+            credentials: vec!["/var/lib/podio-page/.config/gh/hosts.yml".into()],
         };
+        let mut owners: BTreeMap<PathBuf, u32> =
+            install.tools.values().map(|p| (p.clone(), 0)).collect();
+        owners.insert(PathBuf::from(INSTALL_FILE), 0);
         let fake = Fake {
             uid: 1000,
-            groups: vec!["agent".into()],
-            owners: install.tools.values().map(|p| (p.clone(), 0)).collect(),
+            groups: Some(vec!["agent".into()]),
+            readable: vec![],
+            links: BTreeMap::new(),
+            owners,
             listeners: [(8782, 998)].into(),
             gh: Ok("urzuahq-bot".into()),
             sudo: false,
@@ -367,26 +444,35 @@ mod tests {
     #[test]
     fn a_sealed_box_passes_every_check() {
         let (i, fake) = sealed();
-        assert_eq!(failing(&findings(Ok(&i), &[], &fake)), Vec::<String>::new());
+        assert_eq!(
+            failing(&findings(Path::new(INSTALL_FILE), Ok(&i), &[], &fake)),
+            Vec::<String>::new()
+        );
     }
 
     #[test]
     fn anything_unverified_fails() {
         let (i, mut fake) = sealed();
         // No install record at all.
-        assert!(
-            failing(&findings(Err("missing"), &[], &fake))[0].contains("no isolated page install")
-        );
+        assert!(failing(&findings(
+            Path::new(INSTALL_FILE),
+            Err("missing"),
+            &[],
+            &fake
+        ))[0]
+            .contains("no isolated page install"));
         // gh that can't say who it is.
         fake.gh = Err("offline".into());
-        assert!(failing(&findings(Ok(&i), &[], &fake))
-            .iter()
-            .any(|p| p.contains("can't be verified")));
+        assert!(
+            failing(&findings(Path::new(INSTALL_FILE), Ok(&i), &[], &fake))
+                .iter()
+                .any(|p| p.contains("can't be verified"))
+        );
         // A missing tool, or a port nobody serves.
         let (i, mut fake) = sealed();
         fake.owners.clear();
         fake.listeners.clear();
-        let f = failing(&findings(Ok(&i), &[], &fake));
+        let f = failing(&findings(Path::new(INSTALL_FILE), Ok(&i), &[], &fake));
         assert!(
             f.iter().any(|p| p.contains("missing or unreadable")),
             "{f:?}"
@@ -410,10 +496,13 @@ mod tests {
             )]
             .into(),
             merging_logins: vec![],
+            credentials: vec![],
         };
         let fake = Fake {
             uid: 1000,
-            groups: vec!["sudo".into(), "lxd".into()],
+            groups: Some(vec!["sudo".into(), "lxd".into()]),
+            readable: vec![],
+            links: BTreeMap::new(),
             owners: [(
                 PathBuf::from("/home/agent/.local/lib/podio/podio-abc"),
                 1000,
@@ -423,7 +512,7 @@ mod tests {
             gh: Ok("person".into()),
             sudo: true,
         };
-        let f = findings(Ok(&i), &["Person".into()], &fake);
+        let f = findings(Path::new(INSTALL_FILE), Ok(&i), &["Person".into()], &fake);
         for (name, problems) in &f {
             assert!(!problems.is_empty(), "{name} passed");
         }
@@ -439,6 +528,40 @@ mod tests {
         ] {
             assert!(all.iter().any(|p| p.contains(needle)), "{needle}: {all:?}");
         }
+    }
+
+    #[test]
+    fn a_readable_credential_a_loose_record_a_linked_tool_or_unknown_groups_fail() {
+        let check = |tweak: &dyn Fn(&mut Fake), needle: &str| {
+            let (i, mut fake) = sealed();
+            tweak(&mut fake);
+            let f = failing(&findings(Path::new(INSTALL_FILE), Ok(&i), &[], &fake));
+            assert!(f.iter().any(|p| p.contains(needle)), "{needle}: {f:?}");
+        };
+        check(
+            &|f| f.readable.push("/var/lib/podio-page".into()),
+            "/var/lib/podio-page can be read",
+        );
+        check(
+            &|f| f.readable.push("/var/lib/podio-page/.config/gh".into()),
+            "hosts.yml can be read",
+        );
+        check(
+            &|f| {
+                f.owners.remove(Path::new(INSTALL_FILE));
+            },
+            "is not root-owned",
+        );
+        check(
+            &|f| {
+                f.links.insert(
+                    "/usr/local/bin/urzua".into(),
+                    "/home/agent/bin/urzua".into(),
+                );
+            },
+            "/home/agent/bin/urzua) can be replaced",
+        );
+        check(&|f| f.groups = None, "groups can't be read");
     }
 
     #[test]

@@ -263,16 +263,16 @@ Every key above is in the registry (`spec/config.md`) and read through it: `page
 3. **The decision tools are the page's.** podio, urzua and the Apply judge (`dak`) that the page runs are root-owned, with no directory on their path that agents can write, so an agent can't replace one to choose its own verdict. The agents' user has no passwordless sudo.
 4. **Nothing else merges.** No `podio` command an agent can run merges, approves or changes protection: those are page routes. The relay and the spool carry agents' commands as the agents' actor, never as the page's.
 
-**Checked.** The install script (MILE-8, `podio page install --print`) records the isolated page in a root-owned `/etc/podio-page/page.json`: `{user, uid, home, config_dir, ports, tools: {podio, urzua, dak}, merging_logins}`. `podio doctor`, run as an agents' user, has four critical checks. Each passes only on positive evidence, so anything it can't verify fails the check.
+**Checked.** The install script (MILE-8, `podio page install --print`) records the isolated page in a root-owned `/etc/podio-page/page.json`: `{user, uid, home, config_dir, ports, tools: {podio, urzua, dak}, merging_logins, credentials}`, where `credentials` lists the page's credential files outside its config folder, such as its gh `hosts.yml`. Nothing can point podio at another record, and the record must itself be root-owned, with nothing on its path that this user can write. `podio doctor`, run as an agents' user, has four critical checks. Each passes only on positive evidence, so anything it can't verify fails the check.
 
 - **"page runs isolated as its own user".** There is an install record. This user isn't the page's user. Every recorded port is listened on by the page's uid (read from `/proc/net/tcp`).
 - **"merging GitHub credential sealed from this user".**
-  - This user can't write the page's home, its config folder, or `passkeys.json`, `page-sessions.json` or `security.json`, nor any directory on the way to them.
-  - `gh api user` positively names this user's identity, and it isn't a recorded merging login or any scope's `github_logins`.
-- **"decision tools sealed from this user".** podio and urzua (and `dak` when recorded) are recorded, root-owned, and not replaceable through any directory on their path that this user can write.
-- **"no way to root or the page's user from this user".** There's no passwordless sudo (`sudo -n true`, or `NOPASSWD` in `sudo -n -l`) and no membership in `docker`, `lxd`, `incus`, `libvirt`, `disk` or `root`.
+  - This user can neither read nor write the page's home, its config folder, `passkeys.json`, `page-sessions.json`, `security.json` or any recorded credential file, nor write any directory on the way to them.
+  - `gh api user` positively names this user's identity, and it isn't a recorded merging login or any scope's `github_logins`. A GitHub App installation token, which `gh api user` refuses as an integration, counts as an app, not a person.
+- **"decision tools sealed from this user".** podio and urzua (and `dak` when recorded) are recorded and root-owned, both as linked and as resolved through any symlink, and neither path has a directory this user can write.
+- **"no way to root or the page's user from this user".** There's no passwordless sudo (`sudo -n true`, or `NOPASSWD` in `sudo -n -l`) and no membership in `docker`, `lxd`, `incus`, `libvirt`, `disk` or `root`. A failure to read the groups fails the check.
 
-Until a machine passes all four, the guarantee does not hold on that machine. The checks see the box as one agents' user sees it: they don't prove another user, a container or another machine is sealed, and a machine running agents as several users needs the checks run as each.
+Until a machine passes all four, the guarantee does not hold on that machine. The checks see the box as one agents' user sees it: they don't prove another user, a container or another machine is sealed, and a machine running agents as several users needs the checks run as each. They also run as the user they judge: `id` and `sudo` are called by absolute path, but `gh` comes from this user's `PATH`, and a shadowed tool could lie. `doas`, `su` and polkit rules aren't checked. The checks are evidence for the person to confirm, not a proof.
 
 ### Residual risk
 
