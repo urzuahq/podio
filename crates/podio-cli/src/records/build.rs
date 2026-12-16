@@ -186,7 +186,8 @@ fn query_prs(
         }
     }
     if !urls.iter().any(|u| PR_URL.is_match(u)) {
-        return prs_from_response(urls, false, "", "");
+        let none = prs_from_response(urls, false, "", "");
+        return (none.into_iter().map(|r| (r, false)).collect(), false);
     }
     query.push_str(" }");
     let (ok, stdout, stderr, used_token) =

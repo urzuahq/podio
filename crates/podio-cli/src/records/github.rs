@@ -528,6 +528,7 @@ pub(crate) fn mark_unseen(repo: &str) {
     let _g = UNSEEN_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _flock = ratelimit::lock_beside(&f);
     let now = super::clock::now_secs();
     let mut all = unseen_load();
     all.retain(|_, v| v.as_i64().is_some_and(|t| t > now));
