@@ -559,7 +559,10 @@ fn hex(b: &[u8]) -> String {
 fn version_of(doc: &Value, status: &Value, headline: Option<&str>) -> String {
     let mut d = doc.clone();
     if let Some(o) = d.as_object_mut() {
+        // Times that move with the clock alone: the build's own, and the merged list's start when
+        // it trails now by a window. Neither is a change the page should reload for.
         o.remove("at");
+        o.remove("merged_since");
     }
     let mut stat = status.clone();
     if let Some(o) = stat.as_object_mut() {
@@ -1014,6 +1017,21 @@ pub(crate) fn passkeys(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_version_moves_with_what_the_page_shows_not_with_the_clock() {
+        let status = json!({"updated": "x"});
+        let at = |t: &str| json!({"at": t, "merged_since": t, "cards": [{"id": "a"}]});
+        assert_eq!(
+            version_of(&at("2026-12-17T13:00:02+00:00"), &status, None),
+            version_of(&at("2026-12-17T13:00:03+00:00"), &status, None)
+        );
+        let other = json!({"at": "x", "merged_since": "x", "cards": [{"id": "b"}]});
+        assert_ne!(
+            version_of(&at("x"), &status, None),
+            version_of(&other, &status, None)
+        );
+    }
 
     #[test]
     fn a_last_try_shows_only_at_its_head_and_config() {
