@@ -797,11 +797,11 @@ pub(crate) fn publish_keys(
     envelope::publish(dir, key, &passkeys)
 }
 
-/// `podio page verify`: each `page.action` event checked against the public folder's keys.
-/// How long after its core's `at` an action may be recorded: a fresh step-up's `at` is when its
-/// challenge was issued, which may be two minutes before the click lands.
-const RECORD_SLACK: i64 = 300;
+/// How long after its core's `at` an action may be recorded: as long as the broker lets an action
+/// go on writing, since the page records it once the action is done.
+const RECORD_SLACK: i64 = broker::MAX_ACTION;
 
+/// `podio page verify`: each `page.action` event checked against the public folder's keys.
 pub(crate) fn verify(ctx: &Ctx, since: Option<&str>, public: Option<&Path>) -> Result<(), String> {
     let since = since
         .map(|t| clock::parse(t).ok_or_else(|| format!("--since {t}: not an RFC 3339 time")))

@@ -1236,6 +1236,7 @@ dependencies = [
  "podio-receipts",
  "podio-state",
  "regex",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2",

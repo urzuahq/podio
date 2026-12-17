@@ -18,10 +18,29 @@ use super::envelope::{self, PageKey};
 use crate::records::clock;
 use crate::scope::Ctx;
 
-/// How far an envelope's `at` may be from the broker's clock: long enough for a slow action (a
-/// batch paced by GitHub's write gap) to make its last write. Only the page user reaches the
-/// broker, so a longer window lets no one else in.
+/// How far an envelope's `at` may be from the broker's clock when the write comes in.
 const FRESH: i64 = 1800;
+/// How long an action the broker took in may go on writing: its later writes ride the page's own
+/// envelope over the person's, signed as each is made. A batch of 20 slow items, or an Accept
+/// checking many records, can run past `FRESH` but not past this.
+pub(crate) const MAX_ACTION: i64 = 6 * 3600;
+
+/// `FRESH`, or a shorter window a debug build's tests set with `PODIO_ENVELOPE_FRESH`.
+fn fresh() -> i64 {
+    if cfg!(debug_assertions) {
+        if let Some(s) = std::env::var("PODIO_ENVELOPE_FRESH")
+            .ok()
+            .and_then(|v| v.parse().ok())
+        {
+            return s;
+        }
+    }
+    FRESH
+}
+
+/// One write at a time through this broker, so a check and the write it allows can't interleave
+/// with another's (a page action's nonce, a policy answer's decisions).
+static WRITING: Mutex<()> = Mutex::new(());
 /// The actions whose writes need the person's own passkey assertion.
 const ASSERTED: [&str; 7] = [
     "accept",
@@ -235,15 +254,24 @@ impl Client {
         let current = CURRENT.with(|c| c.borrow().clone());
         let on = ON.with(|c| c.borrow().clone());
         let actor = req["actor"].as_str().unwrap_or_default();
-        if !page_own(actor) {
-            if let Some(env) = current {
-                return Ok(env);
-            }
-            if on.is_none() {
-                return Err(broker_err(format!(
-                    "a write as {actor} outside an action the page signed"
-                )));
-            }
+        // An action still going past half the broker's window writes on as its continuation:
+        // the page's envelope, signed now, over the person's.
+        let late = current.as_ref().is_some_and(|e| {
+            e["at"]
+                .as_str()
+                .and_then(clock::parse)
+                .is_none_or(|a| clock::now_secs() - a > fresh() / 2)
+        });
+        let for_nonce = current.as_ref().map(|e| e["nonce"].clone());
+        let on = match current {
+            Some(env) if !page_own(actor) && !late => return Ok(env),
+            Some(env) if !page_own(actor) => Some(env),
+            _ => on,
+        };
+        if !page_own(actor) && on.is_none() {
+            return Err(broker_err(format!(
+                "a write as {actor} outside an action the page signed"
+            )));
         }
         let at = clock::iso(clock::now_secs());
         let nonce = envelope::nonce().map_err(broker_err)?;
@@ -254,8 +282,7 @@ impl Client {
             origin: "",
             at: &at,
             nonce: &nonce,
-            action: &json!({"op": req["op"], "for": current.as_ref().map(|e| &e["nonce"]),
-                "on": on}),
+            action: &json!({"op": req["op"], "for": for_nonce, "on": on}),
         }
         .value();
         let page = self.key.sign(&core).map_err(broker_err)?;
@@ -459,7 +486,11 @@ fn session(ctx: &Ctx, stream: UnixStream, public: &Path) -> Result<(), String> {
 
 fn answer(store: &mut Store, req: &Value, public: &Path) -> Result<Value, String> {
     if matches!(req["op"].as_str(), Some("patch" | "event")) {
+        let _one = WRITING
+            .lock()
+            .map_err(|_| "the broker's write lock is poisoned")?;
         allowed(store, req, &envelope::read_public(public))?;
+        return podio_state::remote::serve(store, req).map_err(|e| e.to_string());
     }
     podio_state::remote::serve(store, req).map_err(|e| e.to_string())
 }
@@ -474,7 +505,7 @@ fn allowed(store: &Store, req: &Value, public: &envelope::Public) -> Result<(), 
         return Err("refused: the envelope is for another scope".into());
     }
     let at = env["at"].as_str().and_then(clock::parse);
-    if at.is_none_or(|a| (clock::now_secs() - a).abs() > FRESH) {
+    if at.is_none_or(|a| (clock::now_secs() - a).abs() > fresh()) {
         return Err("refused: the envelope is stale".into());
     }
     let actor = req["actor"].as_str().unwrap_or_default();
@@ -490,13 +521,23 @@ fn allowed(store: &Store, req: &Value, public: &envelope::Public) -> Result<(), 
     }
     if let Some(user) = actor.strip_prefix("user/") {
         if kind == "kit" {
-            // A later step of the person's own action: the page's envelope carries theirs.
+            // The person's own action, written on by the page: as its continuation (the page's
+            // envelope names it as the action it writes for, within MAX_ACTION of its start, and
+            // with the passkey the action's kind needs), or as a later step on the watch (with
+            // a passkey still enrolled).
             let on = &env["action"]["on"];
+            let on_kind = on["kind"].as_str().unwrap_or_default();
+            let continues = env["action"]["for"] == on["nonce"]
+                && on["at"]
+                    .as_str()
+                    .and_then(clock::parse)
+                    .is_some_and(|a| (clock::now_secs() - a).abs() <= MAX_ACTION)
+                && (!ASSERTED.contains(&on_kind) || envelope::check_assertion(on, public) == "ok");
             if login != actor
                 || envelope::check_page(on, public) != "ok"
                 || on["scope"].as_str() != Some(store.scope())
                 || on["login"].as_str() != Some(user)
-                || !envelope::assertion_live(on, public)
+                || !(continues || envelope::assertion_live(on, public))
             {
                 return Err(format!(
                     "refused: a write as {actor} needs that person's signed request"
@@ -542,15 +583,20 @@ fn check_tail(
     if req["op"] == "patch" && answers_policy(store, &req["patch"])? && !asserted() {
         return Err("refused: a policy answer needs the person's passkey over it".into());
     }
-    if req["op"] == "event" && req["kind"] == envelope::EVENT && req["payload"] != *env {
-        return Err("refused: a page action is recorded with its own envelope".into());
-    }
     if req["op"] == "event" && req["kind"] == envelope::EVENT {
+        // Its own envelope, or (written late) the page's continuation over it.
+        let own = req["payload"] == *env
+            || (kind == "kit"
+                && req["payload"] == env["action"]["on"]
+                && env["action"]["for"] == req["payload"]["nonce"]);
+        if !own {
+            return Err("refused: a page action is recorded with its own envelope".into());
+        }
         let seen = store
             .events(Some(envelope::EVENT), 0)
             .map_err(|e| e.to_string())?
             .iter()
-            .any(|e| e.payload["nonce"] == env["nonce"]);
+            .any(|e| e.payload["nonce"] == req["payload"]["nonce"]);
         if seen {
             return Err("refused: this page action is already recorded".into());
         }

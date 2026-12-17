@@ -34,6 +34,7 @@ echo "${GH_TOKEN:-none} $1 $2" >> "$d/tokens"
 k="$1+$2"
 [ -e "$d/limit.$k" ] && { [ -e "$d/limit.$k.out" ] && cat "$d/limit.$k.out"; cat "$d/limit.$k" >&2; exit 1; }
 case "$1 $2" in "pr merge"|"api -X") date +%s%N >> "$d/writes" ;; esac
+[ "$1 $2" = "pr merge" ] && [ -e "$d/slow-merge" ] && sleep "$(cat "$d/slow-merge")"
 case "$1 $2" in
   "api rate_limit") [ -e "$d/rate.json" ] && { cat "$d/rate.json"; exit 0; }; exit 1 ;;
   "api graphql") case "$*" in *isInMergeQueue*) cat "$d/mergestate.json" ;; *) cat "$d/graphql.json" ;; esac; exit 0 ;;
@@ -84,6 +85,8 @@ struct Env {
     brokers: std::cell::RefCell<Vec<std::process::Child>>,
     /// Serve through brokers whatever `PODIO_TEST_BROKER` says.
     brokered: std::cell::Cell<bool>,
+    /// More environment for every command this test runs.
+    vars: std::cell::RefCell<Vec<(String, String)>>,
 }
 
 impl Env {
@@ -121,6 +124,7 @@ impl Env {
             dir,
             brokers: std::cell::RefCell::new(Vec::new()),
             brokered: std::cell::Cell::new(false),
+            vars: std::cell::RefCell::new(Vec::new()),
         };
         e.ok("central", &["note", "start"]);
         e.edit(|st| {
@@ -148,6 +152,7 @@ impl Env {
             .env("TMPDIR", self.dir.join("tmp"))
             .env("GIT_CONFIG_GLOBAL", self.dir.join("home/.gitconfig"))
             .env("GIT_CONFIG_NOSYSTEM", "1");
+        c.envs(self.vars.borrow().iter().cloned());
         c
     }
 
@@ -7966,4 +7971,89 @@ fn a_brokered_page_never_applies_an_always_allow_rule_to_a_class_its_person_did_
     assert!(!calls.contains("event=APPROVE"), "{calls}");
     assert!(todo_of(&e, other)["done_at"].is_null());
     assert!(todo_of(&e, id)["done_at"].is_null());
+}
+
+#[test]
+fn a_brokered_action_that_runs_past_the_window_still_makes_its_last_writes() {
+    let e = Env::new();
+    e.brokered.set(true);
+    // A two-second window, and a merge GitHub takes three seconds over.
+    e.vars
+        .borrow_mut()
+        .push(("PODIO_ENVELOPE_FRESH".into(), "2".into()));
+    fs::write(e.dir.join("gh/slow-merge"), "3").unwrap();
+    github_pr(&e, HEAD, "APPROVED", true);
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+    e.thread("api", "domain", "here");
+    let (s, mut a) = signed_in(&e);
+    checked_card(&s, &format!("todo:{id}"));
+    let body = merge_body(&s, id, HEAD, false);
+    let r = s.post("/merge", s.step_up(&mut a, "/merge", &body));
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert!(
+        todo_of(&e, id)["done_at"].is_string(),
+        "{}",
+        todo_of(&e, id)
+    );
+    // The action is recorded once, as the person signed it, though written late.
+    let actions = e.store().events(Some("page.action"), 0).unwrap();
+    let merges: Vec<_> = actions
+        .iter()
+        .filter(|x| x.payload["kind"] == "merge")
+        .collect();
+    assert_eq!(merges.len(), 1, "{actions:?}");
+    assert!(merges[0].payload["assertion"].is_object());
+}
+
+#[test]
+fn a_page_action_sent_twice_at_once_is_recorded_once() {
+    let e = Env::new();
+    e.brokered.set(true);
+    github_pr(&e, HEAD, "APPROVED", true);
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+    e.thread("api", "domain", "here");
+    let (s, mut a) = signed_in(&e);
+    checked_card(&s, &format!("todo:{id}"));
+    let body = merge_body(&s, id, HEAD, false);
+    assert_eq!(
+        s.post("/merge", s.step_up(&mut a, "/merge", &body)).status,
+        200
+    );
+    // Take the merge's record back out, then send it from many connections at once.
+    let db = rusqlite::Connection::open(e.dir.join("state/t/state.db")).unwrap();
+    let (row, payload): (i64, String) = db
+        .query_row(
+            "SELECT id, payload FROM events WHERE kind = 'page.action' ORDER BY id DESC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    db.execute("DELETE FROM events WHERE id = ?1", [row])
+        .unwrap();
+    let env: Value = serde_json::from_str(&payload).unwrap();
+    let sock = e.dir.join("run/t/page.sock");
+    let req = json!({"op": "event", "actor": format!("user/{ME}"), "kind": "page.action",
+        "payload": env, "envelope": env});
+    let answers: Vec<Value> = (0..8)
+        .map(|_| {
+            let (sock, req) = (sock.clone(), req.clone());
+            std::thread::spawn(move || ask_broker(&sock, &req).unwrap())
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .map(|h| h.join().unwrap())
+        .collect();
+    assert_eq!(
+        answers.iter().filter(|r| r.get("ok").is_some()).count(),
+        1,
+        "{answers:?}"
+    );
+    let again: Vec<_> = e
+        .store()
+        .events(Some("page.action"), 0)
+        .unwrap()
+        .into_iter()
+        .filter(|x| x.payload["nonce"] == env["nonce"])
+        .collect();
+    assert_eq!(again.len(), 1);
 }
