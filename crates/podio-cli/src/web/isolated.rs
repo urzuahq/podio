@@ -451,6 +451,7 @@ mod tests {
             credentials: vec![home.join(".config/gh/hosts.yml")],
             repos: vec!["acme/web".into()],
             proxy_uid: Some(0),
+            public_dir: None,
         };
         let mut stats = BTreeMap::new();
         for d in [

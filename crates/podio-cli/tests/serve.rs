@@ -7575,3 +7575,98 @@ fn a_step_up_window_opened_in_one_tab_is_not_honoured_in_another() {
         "t's window doesn't cover u: {u}"
     );
 }
+
+#[test]
+fn every_accepted_action_is_signed_recorded_and_checks_offline() {
+    let e = Env::new();
+    gate_pr(&e, HEAD, 0);
+    e.thread("api", "domain", "here");
+    let plain = add_decision(&e, "Protect tags?");
+    let (s, mut a) = signed_in(&e);
+    let card = s.card_id("pr:o/r#7");
+
+    let refused = json!({"subject": "pr:o/r#7", "head": "b".repeat(40), "card": card});
+    let r = s.post("/approve", s.step_up(&mut a, "/approve", &refused));
+    assert_eq!(r.status, 409, "{}", r.text);
+    let body = json!({"subject": "pr:o/r#7", "head": HEAD, "card": card});
+    let r = s.post("/approve", s.step_up(&mut a, "/approve", &body));
+    assert_eq!(r.status, 200, "{}", r.text);
+    // A body the page can't sign in canonical form is refused before anything runs.
+    let r = s.post("/answer", json!({"id": plain, "reply": "yes", "x": 1.5}));
+    assert_eq!(r.status, 400, "{}", r.text);
+    let r = s.post("/answer", json!({"id": plain, "reply": "yes"}));
+    assert_eq!(r.status, 200, "{}", r.text);
+
+    let public = e.dir.join("home/.config/podio/public");
+    let page: Value =
+        serde_json::from_str(&fs::read_to_string(public.join("page.json")).unwrap()).unwrap();
+    assert!(page["key"].as_str().unwrap().starts_with("ed25519:"));
+    let key = fs::metadata(e.dir.join("home/.config/podio/page-key")).unwrap();
+    assert_eq!(key.permissions().mode() & 0o777, 0o600);
+
+    // Only what the page accepted is recorded, by the person, and each checks.
+    let events = e.store().events(Some("page.action"), 0).unwrap();
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert!(events.iter().all(|ev| ev.actor == format!("user/{ME}")));
+    let o = e.run("central", &["page", "verify"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let lines: Vec<Value> = String::from_utf8_lossy(&o.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(
+        lines
+            .iter()
+            .map(|l| (
+                l["kind"].as_str(),
+                l["page"].as_str(),
+                l["assertion"].as_str()
+            ))
+            .collect::<Vec<_>>(),
+        [
+            (Some("approve"), Some("ok"), Some("ok")),
+            (Some("answer"), Some("ok"), Some("none")),
+        ]
+    );
+
+    // A recorded action changed after the fact, or one the page never signed, fails.
+    let mut changed = events[0].payload.clone();
+    changed["action"]["head"] = json!("c".repeat(40));
+    let mut unsigned = events[1].payload.clone();
+    unsigned["page"]["sig"] = json!("AAAA");
+    let store = e.store();
+    let actor = podio_state::Actor::User(ME.into());
+    store
+        .append_event(&actor, "page.action", None, &changed)
+        .unwrap();
+    store
+        .append_event(&actor, "page.action", None, &unsigned)
+        .unwrap();
+    // A genuine action recorded again is a repeat, however good its signatures.
+    store
+        .append_event(&actor, "page.action", None, &events[1].payload)
+        .unwrap();
+    drop(store);
+    let o = e.run("central", &["page", "verify"]);
+    assert!(!o.status.success());
+    let out = String::from_utf8_lossy(&o.stdout);
+    let tail: Vec<Value> = out
+        .lines()
+        .skip(2)
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(tail[0]["page"], "bad", "{out}");
+    assert_eq!(tail[0]["assertion"], "bad", "{out}");
+    assert_eq!(tail[1]["page"], "bad", "{out}");
+    assert_eq!(tail[2]["page"], "ok", "{out}");
+    assert_eq!(
+        tail[2]["problems"],
+        json!(["a repeat of an earlier action"]),
+        "{out}"
+    );
+    // The first two still verify on their own.
+    assert!(
+        out.lines().take(2).all(|l| !l.contains("problems")),
+        "{out}"
+    );
+}

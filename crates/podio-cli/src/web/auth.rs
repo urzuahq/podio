@@ -130,6 +130,7 @@ impl Session {
         self.live_window(now, ttl).map(|w| StepUp {
             credential: w.credential.clone(),
             window_at: Some(w.at),
+            signed: None,
         })
     }
 
@@ -184,6 +185,31 @@ impl Files {
 
     fn path(&self, name: &str) -> PathBuf {
         self.dir.join(name)
+    }
+
+    /// The folder these files live in: the page's config folder.
+    pub(crate) fn dir(&self) -> &std::path::Path {
+        &self.dir
+    }
+
+    /// Every enrolled passkey's public key, for the page's public folder.
+    pub(crate) fn public_passkeys(&self) -> Result<Vec<super::envelope::PublicPasskey>> {
+        self.credentials()?
+            .into_iter()
+            .map(|c| {
+                let v = serde_json::to_value(&c.passkey).map_err(|e| AuthError(e.to_string()))?;
+                let key = v["cred"]["cred"].clone();
+                if key.is_null() {
+                    return err("a passkey has no public key");
+                }
+                Ok(super::envelope::PublicPasskey {
+                    id: c.id,
+                    login: c.login,
+                    rp_id: c.rp_id,
+                    key,
+                })
+            })
+            .collect()
     }
 
     fn lock(&self) -> Result<Lock> {
@@ -511,6 +537,8 @@ struct Bound {
     session: String,
     path: String,
     body: Value,
+    /// The signed core the challenge is the hash of (spec/page.md, Signed page actions).
+    core: Value,
 }
 
 struct Attempt {
@@ -589,6 +617,42 @@ impl Attempts {
     }
 }
 
+/// Replaces the random challenge `webauthn-rs` made with `challenge`, in what the browser gets and
+/// in the state the answer is checked against. The library exposes the state only through serde.
+fn with_challenge(
+    rcr: RequestChallengeResponse,
+    state: PasskeyAuthentication,
+    challenge: &[u8],
+) -> Result<(RequestChallengeResponse, PasskeyAuthentication)> {
+    let text = Value::String(b64u(challenge));
+    let swap = |mut v: Value, at: &[&str]| -> Result<Value> {
+        let mut slot = &mut v;
+        for k in at {
+            slot = slot
+                .get_mut(*k)
+                .ok_or_else(|| AuthError(format!("no {k} in the challenge state")))?;
+        }
+        if !slot.is_string() {
+            return err("the challenge state changed shape");
+        }
+        *slot = text.clone();
+        Ok(v)
+    };
+    let ser = |e: serde_json::Error| AuthError(format!("can't set the challenge: {e}"));
+    let rcr = swap(
+        serde_json::to_value(rcr).map_err(ser)?,
+        &["publicKey", "challenge"],
+    )?;
+    let state = swap(
+        serde_json::to_value(state).map_err(ser)?,
+        &["ast", "challenge"],
+    )?;
+    Ok((
+        serde_json::from_value(rcr).map_err(ser)?,
+        serde_json::from_value(state).map_err(ser)?,
+    ))
+}
+
 fn user_id(login: &str) -> Uuid {
     let d = Sha256::digest(format!("podio:{login}").as_bytes());
     let mut b = [0u8; 16];
@@ -644,6 +708,8 @@ pub(crate) type StepUpBody = LoginBody;
 pub(crate) struct StepUp {
     pub credential: String,
     pub window_at: Option<i64>,
+    /// For a fresh step-up: the core its challenge signed, and the assertion as sent.
+    pub signed: Option<(Value, Value)>,
 }
 
 impl StepUp {
@@ -823,12 +889,15 @@ impl Auth {
     }
 
     /// A challenge for one action: single use, two minutes, only for this session, path and body.
+    /// The challenge is the hash of the action's signed core, so the passkey signs the action.
     pub(crate) fn step_up_options(
         &self,
         site: &Site,
         login: &str,
         token: &str,
         target: Target<'_>,
+        scope: &str,
+        now: i64,
     ) -> Result<(String, RequestChallengeResponse)> {
         let Target { path, body: action } = target;
         if !takes_step_up(path) {
@@ -851,10 +920,26 @@ impl Auth {
             return err("a step-up names the card it acts on");
         }
         let (rcr, state) = self.assertion_options(site, login)?;
+        let nonce = super::envelope::nonce().map_err(AuthError)?;
+        let at = crate::records::clock::iso(now);
+        let origin = site.origin_text();
+        let core = super::envelope::Core {
+            scope,
+            kind: path.trim_start_matches('/'),
+            login,
+            origin: &origin,
+            at: &at,
+            nonce: &nonce,
+            action,
+        }
+        .value();
+        let challenge = super::envelope::challenge(&core).map_err(AuthError)?;
+        let (rcr, state) = with_challenge(rcr, state, &challenge)?;
         let bound = Bound {
             session: hash_hex(token),
             path: path.to_string(),
             body: action.clone(),
+            core,
         };
         let id = self.attempts.put(
             Pending::StepUp(Box::new(state), Box::new(bound)),
@@ -889,6 +974,7 @@ impl Auth {
         Ok(StepUp {
             credential: short(&id),
             window_at: None,
+            signed: Some((bound.core, super::envelope::assertion_of(&body.credential))),
         })
     }
 
@@ -1015,6 +1101,8 @@ mod tests {
                     path: "/approve",
                     body: &action,
                 },
+                "s",
+                0,
             )
             .unwrap();
         auth.attempts
@@ -1049,6 +1137,8 @@ mod tests {
                     path: "/approve",
                     body: &action,
                 },
+                "s",
+                0,
             )
             .unwrap();
         let body = sign(&mut key, attempt, rcr);
@@ -1097,10 +1187,68 @@ mod tests {
                     path: "/accept",
                     body: &action,
                 },
+                "s",
+                0,
             )
             .unwrap();
         let body = sign(&mut key, attempt, rcr);
         assert!(auth.login(&body, &site, "me", 0, 60, None).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_step_up_signs_the_action_and_anyone_can_check_it() {
+        use super::super::envelope;
+        let (auth, site, mut key, dir) = enrolled();
+        let action = json!({"subject": "pr:o/r#7", "head": "a", "card": "pr:o/r#7@a"});
+        let target = Target {
+            path: "/approve",
+            body: &action,
+        };
+        let (attempt, rcr) = auth
+            .step_up_options(&site, "me", "tok", target, "s", 0)
+            .unwrap();
+        let body = sign(&mut key, attempt, rcr);
+        let su = auth.step_up(&body, &site, "me", "tok", target, 0).unwrap();
+        let (core, assertion) = su.signed.expect("a fresh step-up is signed");
+        assert_eq!(core["kind"], "approve");
+        assert_eq!(core["action"], action);
+        assert_eq!(core["origin"], ORIGIN);
+
+        let page = envelope::PageKey::load_or_create(&dir).unwrap();
+        let public_dir = dir.join("public");
+        let passkeys = auth.files.public_passkeys().unwrap();
+        envelope::publish(&public_dir, Some(&page), &passkeys).unwrap();
+        let public = envelope::read_public(&public_dir);
+        let env = envelope::envelope(&core, page.sign(&core).unwrap(), Some(assertion.clone()));
+        assert_eq!(envelope::check_page(&env, &public), "ok");
+        assert_eq!(envelope::check_assertion(&env, &public), "ok");
+
+        // Changing the action breaks both signatures, even when the page re-signs the change.
+        let mut changed = core.clone();
+        changed["action"]["head"] = json!("b");
+        let env = envelope::envelope(
+            &changed,
+            page.sign(&changed).unwrap(),
+            Some(assertion.clone()),
+        );
+        assert_eq!(envelope::check_page(&env, &public), "ok");
+        assert_eq!(envelope::check_assertion(&env, &public), "bad");
+        // The same assertion claimed for another login is bad.
+        let mut other = core;
+        other["login"] = json!("you");
+        let env = envelope::envelope(&other, page.sign(&other).unwrap(), Some(assertion));
+        assert_eq!(envelope::check_assertion(&env, &public), "bad");
+
+        // A removed passkey stays published, so what it signed still checks.
+        auth.files.remove(&passkeys[0].id, true).unwrap();
+        envelope::publish(
+            &public_dir,
+            Some(&page),
+            &auth.files.public_passkeys().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(envelope::read_public(&public_dir).passkeys.len(), 1);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1115,7 +1263,9 @@ mod tests {
                 Target {
                     path: "/todo",
                     body: &json!({"card": "c"})
-                }
+                },
+                "s",
+                0,
             )
             .is_err());
         assert!(auth
@@ -1126,7 +1276,9 @@ mod tests {
                 Target {
                     path: "/accept",
                     body: &json!({"id": 5})
-                }
+                },
+                "s",
+                0,
             )
             .is_err());
         assert!(auth
@@ -1137,7 +1289,9 @@ mod tests {
                 Target {
                     path: "/accept",
                     body: &json!({"card": "c"})
-                }
+                },
+                "s",
+                0,
             )
             .is_err());
         let _ = std::fs::remove_dir_all(dir);
@@ -1155,6 +1309,8 @@ mod tests {
                     path: SECURITY_SET,
                     body: &body,
                 },
+                "s",
+                0,
             )
         };
         assert!(ask(json!({"key": "page_auth", "value": "off"})).is_ok());
