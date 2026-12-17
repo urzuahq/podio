@@ -289,6 +289,10 @@ pub(crate) fn script(plan: &Plan) -> Result<String> {
     ln(&mut s, "exe=$(readlink -f /proc/$pid/exe)");
     ln(&mut s, "[ \"$(stat -c %u \"$exe\")\" = 0 ] && [ $(( 0$(stat -c %a \"$exe\") & 022 )) = 0 ] || { echo \"tailscaled's binary $exe isn't root's alone\" >&2; exit 1; }");
     ln(&mut s, "proxy=$(awk '/^Uid:/{print $2}' /proc/$pid/status)");
+    ln(
+        &mut s,
+        &format!("[ \"$proxy\" != \"$(id -u {agent})\" ] || {{ echo \"tailscaled runs as {agent}, the agents' user: the page can't take its connections\" >&2; exit 1; }}"),
+    );
     ln(&mut s, "");
     ln(
         &mut s,
@@ -675,6 +679,7 @@ mod tests {
             "\"proxy_uid\": __PROXY_UID__",
             "pid=$(systemctl show -p MainPID --value tailscaled.service",
             "proxy=$(awk '/^Uid:/{print $2}' /proc/$pid/status)",
+            "[ \"$proxy\" != \"$(id -u agent)\" ]",
             "\"merging_logins\": [\n    \"person\"\n  ]",
             "User=podio-page",
             "ExecStart=/usr/local/bin/podio serve acme --port 8782 --origin https://box:18782 --tab other --isolated",
