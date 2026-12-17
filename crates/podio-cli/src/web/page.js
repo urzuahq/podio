@@ -676,7 +676,8 @@
   // across visits. The kit orders a section oldest first on every regroup, so this runs after it.
   const SORT_KEY = "inbox-sort";
   const cmp = (x, y) => (x < y ? -1 : x > y ? 1 : 0);
-  const cardOf = (r) => $("article", r) || r;
+  // A merge or gate row links to its card in the review queue instead of holding it.
+  const cardOf = (r) => $("article", r) || $("article", document.getElementById("review-" + r.dataset.id) || r) || r;
   const sinceOf = (r) => +(r.dataset.since || 0);
   const SORTS = {
     newest: (a, b) => cmp(sinceOf(b), sinceOf(a)),
@@ -704,8 +705,9 @@
         const sorted = [...rows].sort(SORTS[how]);
         if (sorted.some((r, i) => r !== rows[i])) body.append(...sorted);
       }
-      if (list.observer) list.observer.takeRecords();
       if (list.numberRows) list.numberRows();
+      // Drain the moves and the renumbering together, or the kit's observer regroups again.
+      if (list.observer) list.observer.takeRecords();
     };
     if (list.regroup) {
       const regroup = list.regroup.bind(list);
@@ -717,6 +719,9 @@
       apply();
     });
     apply();
+    // The kit picked its first row before this order applied: start from the top of this one.
+    const first = list.visibleRows && list.visibleRows()[0];
+    if (first && list.select) list.select(first.dataset.id, false);
   }
   function armOption(opt) {
     for (const o of document.querySelectorAll(".uk-option[data-state=armed]")) disarmOption(o);

@@ -159,7 +159,7 @@ pub(super) fn run(verb: Verb, ctx: &Ctx) -> Res {
         Verb::Add { f } => {
             let id = st.next_id();
             let mut d = json!({"id": id, "title": opt(f.title), "what": opt(f.what), "why": opt(f.why),
-                "recommendation": opt(f.recommend), "replies": f.reply, "domain": opt(f.domain),
+                "recommendation": opt(f.recommend), "replies": super::common::split_replies(f.reply.iter().map(String::as_str)), "domain": opt(f.domain),
                 "urgent": f.urgent, "since": now(), "page": !f.thread_only, "links": links(&f.link)?});
             claim(actor, &mut d, "decision")?;
             preapproval(&scope, &d, &probe)?;
@@ -193,6 +193,9 @@ pub(super) fn run(verb: Verb, ctx: &Ctx) -> Res {
             }
             let mut d = d.clone();
             overlay(&mut d, f, domain_of(actor).is_some())?;
+            if reply_empty(&d) && d.get("page") == Some(&json!(true)) {
+                return die("decision needs at least one non-empty --reply; or --thread-only");
+            }
             preapproval(&scope, &d, &probe)?;
             obj(&mut d).insert("edited".into(), json!(now()));
             st.list_mut(Collection::Decisions)[i] = d.clone();
