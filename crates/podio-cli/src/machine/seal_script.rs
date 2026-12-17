@@ -17,11 +17,19 @@ use super::{Exit, Result};
 pub(crate) struct Args {
     /// A GitHub login the page merges as (the person's); repeat for more. doctor uses it to tell
     /// the page's credential from an agent's.
-    #[arg(long = "merging-login", value_name = "LOGIN", required = true)]
+    #[arg(
+        long = "merging-login",
+        value_name = "LOGIN",
+        required_unless_present = "drained"
+    )]
     merging_logins: Vec<String>,
     /// A GitHub repo (`owner/repo`) the page may clone and act in; repeat for each. The isolated
     /// page refuses any other, so a card an agent wrote can't send it elsewhere.
-    #[arg(long = "repo", value_name = "OWNER/REPO", required = true)]
+    #[arg(
+        long = "repo",
+        value_name = "OWNER/REPO",
+        required_unless_present = "drained"
+    )]
     repos: Vec<String>,
     /// The page's system user.
     #[arg(long, default_value = "podio-page")]
@@ -29,6 +37,10 @@ pub(crate) struct Args {
     /// The page's home: its config, gh login and clones.
     #[arg(long, default_value = "/var/lib/podio-page")]
     page_home: PathBuf,
+    /// Only check that nothing is queued for these scopes' pages, and exit 1 naming what is: the
+    /// sealing script runs this as the agents' user once the old pages are stopped.
+    #[arg(long, value_name = "SCOPE", num_args = 1.., hide = true)]
+    drained: Vec<String>,
 }
 
 /// One status page the agents' user serves today, from a user unit.
@@ -256,8 +268,11 @@ read -r -p "install $2 (sha256 $sum) as /usr/local/bin/$1? [y/N] " yes
 [ "$yes" = y ] || { echo "nothing changed"; exit 1; }
 install -o root -g root -m 755 "$t/$1" "/usr/local/bin/$1.new"
 mv -f "/usr/local/bin/$1.new" "/usr/local/bin/$1"
-for u in /etc/systemd/system/podio-page-*.service; do systemctl restart "$(basename "$u")"; done
-echo "installed $1 ($sum) and restarted the page"
+# The brokers run podio too: they restart first, so the page comes back to the new ones.
+for u in /etc/systemd/system/podio-broker-*.service /etc/systemd/system/podio-page-*.service; do
+  [ -e "$u" ] && systemctl restart "$(basename "$u")"
+done
+echo "installed $1 ($sum) and restarted the brokers and the page"
 "#;
 
 /// The root script, from what was gathered.
@@ -326,6 +341,41 @@ pub(crate) fn script(plan: &Plan) -> Result<String> {
     ln(
         &mut s,
         &format!("[ \"$proxy\" != \"$(id -u {agent})\" ] || {{ echo \"tailscaled runs as {agent}, the agents' user: the page can't take its connections\" >&2; exit 1; }}"),
+    );
+    ln(&mut s, "");
+    ln(
+        &mut s,
+        "# 0. The pages as they run now stop, and nothing may be queued or saved since podio seal",
+    );
+    ln(
+        &mut s,
+        "#    looked: the sealed page signs with a key of its own, so none of it would carry over.",
+    );
+    let old_units: Vec<String> = plan
+        .pages
+        .iter()
+        .map(|p| format!("{}.service", p.unit))
+        .collect();
+    let scopes_now: Vec<String> = all_scopes(plan).into_iter().cloned().collect();
+    let mut agent_env = format!("HOME={agent_home} USER={agent} PATH=/usr/local/bin:/usr/bin:/bin");
+    for (k, v) in &plan.state_env {
+        let _ = write!(agent_env, " {k}={v}");
+    }
+    ln(
+        &mut s,
+        &format!(
+            "systemctl --user --machine={agent}@ stop {} || true",
+            old_units.join(" ")
+        ),
+    );
+    ln(
+        &mut s,
+        &format!(
+            "if ! runuser -u {agent} -- env -i {agent_env} {} seal --drained {}; then systemctl --user --machine={agent}@ start {} || true; echo \"nothing changed; the pages run as before\" >&2; exit 1; fi",
+            plain_path(&plan.tools.iter().find(|(n, _, _)| n == "podio").map(|(_, p, _)| p.clone()).unwrap_or_default())?,
+            scopes_now.join(" "),
+            old_units.join(" ")
+        ),
     );
     ln(&mut s, "");
     ln(
@@ -603,7 +653,12 @@ fn gather(a: &Args) -> Result<Plan> {
             }
         }
     }
-    unsigned_before_cutover(&pages)?;
+    {
+        let mut scopes: Vec<&String> = pages.iter().flat_map(|p| &p.scopes).collect();
+        scopes.sort();
+        scopes.dedup();
+        drained(&scopes)?;
+    }
     let mut state_env = vec![(
         "PODIO_STATE_ROOT".to_string(),
         crate::paths::state_root()?.to_string_lossy().into_owned(),
@@ -633,15 +688,13 @@ fn gather(a: &Args) -> Result<Plan> {
     })
 }
 
-/// Refuses to seal while queued page work carries no person's signed request: once sealed, the
-/// page reaches its stores through brokers and never carries such work out (spec/page.md, The
-/// cutover). Each is finished on the page as it runs now, or asked for again there, first.
-fn unsigned_before_cutover(pages: &[Page]) -> Result<()> {
+/// Refuses to seal while any page work is queued for a later step, or any always-allow rule is
+/// saved. The isolated page signs with a key of its own, so nothing the page as it runs now
+/// queued or saved carries over, signed or not (spec/page.md, The cutover). Each is finished on
+/// the page first, or revoked and saved again once sealed.
+fn drained(scopes: &[&String]) -> Result<()> {
     let root = crate::paths::state_root()?;
     let file = crate::paths::state_file()?;
-    let mut scopes: Vec<&String> = pages.iter().flat_map(|p| &p.scopes).collect();
-    scopes.sort();
-    scopes.dedup();
     let mut waiting = Vec::new();
     for sc in scopes {
         let path = root.join(sc).join(&file);
@@ -649,20 +702,17 @@ fn unsigned_before_cutover(pages: &[Page]) -> Result<()> {
             let st = podio_state::Store::open_read_only(&path, sc)
                 .and_then(|s| s.read())
                 .map_err(|e| format!("{}: {e}", path.display()))?;
-            waiting.extend(super::seal::unsigned_work(sc, &st));
+            waiting.extend(super::seal::queued_work(sc, &st, false));
         }
-        waiting.extend(super::seal::unsigned_rules(
-            sc,
-            &super::security::allow_rules(sc),
-        ));
+        waiting.extend(super::seal::rules_of(sc, &super::security::allow_rules(sc)));
     }
     if waiting.is_empty() {
         return Ok(());
     }
     Err(format!(
-        "not sealing while page work waits without the person's signed request: {}. Finish each \
-         on the page first, or ask for it again there (a held merge tapped again, a rule saved \
-         again); see spec/page.md, The cutover",
+        "not sealing while the page has work queued or rules saved: {}. The sealed page signs \
+         with a key of its own, so none of it carries over: finish each queued merge on the page \
+         first, and revoke each rule (save it again once sealed); see spec/page.md, The cutover",
         waiting.join(", ")
     ))
 }
@@ -685,6 +735,10 @@ fn release_sum(p: &Path) -> Result<String> {
 }
 
 pub(super) fn run(a: &Args) -> std::result::Result<(), Exit> {
+    if !a.drained.is_empty() {
+        let scopes: Vec<&String> = a.drained.iter().collect();
+        return Ok(drained(&scopes)?);
+    }
     let plan = gather(a)?;
     print!("{}", script(&plan)?);
     Ok(())
@@ -778,6 +832,10 @@ mod tests {
             "setfacl -R -x u:podio-page /home/agent/.local/share/orchestration/other 2>/dev/null || true",
             "d /run/podio 0755 root root -\nd /run/podio/acme 2750 agent podio-page -\nd /run/podio/other 2750 agent podio-page -\n",
             "systemd-tmpfiles --create /etc/tmpfiles.d/podio-page.conf",
+            "systemctl --user --machine=agent@ stop orchestration-status-acme.service || true",
+            " seal --drained acme other; then systemctl --user --machine=agent@ start orchestration-status-acme.service || true;",
+            "runuser -u agent -- env -i HOME=/home/agent USER=agent PATH=/usr/local/bin:/usr/bin:/bin",
+            "for u in /etc/systemd/system/podio-broker-*.service /etc/systemd/system/podio-page-*.service; do",
             "cat > /etc/systemd/system/podio-broker-other.service <<'UNIT'",
             "User=agent\nGroup=agent\nEnvironment=HOME=/home/agent",
             "Environment=PODIO_SCOPE=other",
@@ -802,6 +860,10 @@ mod tests {
         ] {
             assert!(s.contains(want), "{want}\n---\n{s}");
         }
+        // The old pages stop, and the drain is checked again, before anything changes.
+        let stop = s.find("stop orchestration-status-acme.service").unwrap();
+        let check = s.find("seal --drained").unwrap();
+        assert!(stop < check && check < s.find("useradd").unwrap(), "{s}");
         // The page's user is given nothing of the agents' any more, and its unit names no store.
         assert!(!s.contains("setfacl -m u:podio-page"), "{s}");
         assert!(!s.contains("-m u:podio-page:rwX"), "{s}");

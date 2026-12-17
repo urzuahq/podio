@@ -8130,10 +8130,41 @@ fn a_brokered_action_finishes_though_its_passkey_is_removed_while_it_runs() {
 }
 
 #[test]
-fn a_page_not_yet_brokered_keeps_the_signed_request_with_what_it_queues() {
+fn sealing_waits_until_nothing_is_queued_or_saved_signed_or_not() {
     let e = Env::new();
-    let (_s, _a, id) = queued_merge(&e);
-    let held = rate_held(&e, id);
-    assert_eq!(held["envelope"]["kind"], "merge", "{held}");
-    assert!(held["envelope"]["assertion"].is_object(), "{held}");
+    let (s, mut a, id) = queued_merge(&e);
+    let refused = e.run("central", &["seal", "--drained", "t"]);
+    assert!(!refused.status.success());
+    let why = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        why.contains(&format!("t task {id} (rate_limited)")),
+        "{why}"
+    );
+    // An always-allow rule is saved, and the merge finishes.
+    let other = merge_todo(&e, 8, HEAD, "standard", &json!({"approve_only": true}));
+    allow_of(&s, other);
+    let r = s.post(
+        "/security/set",
+        s.step_up(&mut a, "/security/set", &allow_body()),
+    );
+    assert_eq!(r.status, 200, "{}", r.text);
+    lift_limits(&e);
+    fs::remove_file(e.dir.join("gh/rate.json")).unwrap();
+    assert!(eventually(|| todo_of(&e, id)["done_at"].is_string()));
+    let refused = e.run("central", &["seal", "--drained", "t"]);
+    let why = String::from_utf8_lossy(&refused.stderr);
+    assert!(why.contains("always-allow rule approve.standard"), "{why}");
+    assert!(!why.contains("rate_limited"), "{why}");
+    // Revoked, nothing is left.
+    let r = s.post(
+        "/security/set",
+        json!({"key": ALLOW_STANDARD, "value": "off"}),
+    );
+    assert_eq!(r.status, 200, "{}", r.text);
+    let ok = e.run("central", &["seal", "--drained", "t"]);
+    assert!(
+        ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
 }

@@ -116,7 +116,9 @@ pub(crate) fn enable(dir: PathBuf, key: Arc<PageKey>, public: PathBuf) {
 /// Keeps the running action's envelope with something the page will act on later (a queued
 /// merge, an allow rule), so that later step can show the person asked for it.
 pub(crate) fn hold(entry: &mut Value) {
-    // Kept on any page, brokered or not, so work queued before a cutover already carries it.
+    if !enabled() {
+        return;
+    }
     let env = CURRENT
         .with(|c| c.borrow().clone())
         .or_else(|| ON.with(|c| c.borrow().clone()));

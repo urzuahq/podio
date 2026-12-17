@@ -86,6 +86,8 @@ pub(crate) trait Probe {
     fn sudo_nopasswd(&self) -> bool;
     /// The users `p`'s ACL names, in its access or default entries.
     fn acl_users(&self, p: &Path) -> Result<Vec<String>, String>;
+    /// Whether `p` is a Unix socket something accepts connections on.
+    fn listening(&self, p: &Path) -> bool;
 }
 
 /// The users a `getfacl` listing names, in access or default entries.
@@ -103,17 +105,22 @@ fn acl_users_in(listing: &str) -> Vec<String> {
     out
 }
 
-/// The queued page work in a store that carries no person's signed request: a page served through
-/// its broker never carries it out (spec/page.md, The cutover).
-pub(crate) fn unsigned_work(scope: &str, st: &podio_state::State) -> Vec<String> {
+/// The page work queued in a store for a later step (a merge held behind a limit, an awaiting
+/// approve-and-merge, a merge GitHub holds), on tasks neither done nor set aside: with
+/// `unsigned_only`, only what carries no person's signed request (spec/page.md, The cutover).
+pub(crate) fn queued_work(
+    scope: &str,
+    st: &podio_state::State,
+    unsigned_only: bool,
+) -> Vec<String> {
     let mut out = Vec::new();
     for t in st.list(podio_state::Collection::Todos) {
-        if !t["done_at"].is_null() {
+        if !t["done_at"].is_null() || !t["skipped_at"].is_null() {
             continue;
         }
         for k in ["rate_limited", "awaiting", "queued", "auto"] {
             let e = &t["merge"][k];
-            if e.is_object() && e.get("envelope").is_none_or(Value::is_null) {
+            if e.is_object() && (!unsigned_only || e.get("envelope").is_none_or(Value::is_null)) {
                 out.push(format!("{scope} task {} ({k})", t["id"]));
             }
         }
@@ -121,21 +128,22 @@ pub(crate) fn unsigned_work(scope: &str, st: &podio_state::State) -> Vec<String>
     out
 }
 
-/// The page's always-allow rules of a scope that carry no person's signed request.
-pub(crate) fn unsigned_rules(scope: &str, rules: &serde_json::Map<String, Value>) -> Vec<String> {
+/// The page's always-allow rules of a scope.
+pub(crate) fn rules_of(scope: &str, rules: &serde_json::Map<String, Value>) -> Vec<String> {
     rules
-        .iter()
-        .filter(|(_, r)| r.get("envelope").is_none_or(Value::is_null))
-        .map(|(k, _)| format!("{scope} always-allow rule {k}"))
+        .keys()
+        .map(|k| format!("{scope} always-allow rule {k}"))
         .collect()
 }
 
 /// Whether the page reaches the scope stores only through its brokers: each recorded scope has a
-/// broker socket this user made, the page's user holds no ACL on its store, and no queued work
-/// waits without a signed request. `stores` maps each scope to its store folder.
+/// live broker socket this user made, the page's user holds no ACL on its store, every store
+/// reads, and no queued work waits without a signed request. `stores` maps each scope to its
+/// store folder; `unreadable` names each store that didn't read, and why.
 pub(crate) fn broker_findings(
     install: Result<&Install, &str>,
     stores: &BTreeMap<String, PathBuf>,
+    unreadable: &[String],
     unsigned: &[String],
     probe: &dyn Probe,
 ) -> Vec<String> {
@@ -151,7 +159,7 @@ pub(crate) fn broker_findings(
     }
     for sc in &i.scopes {
         let sock = dir.join(sc).join("page.sock");
-        if probe.owner(&sock) != Some(probe.uid()) {
+        if probe.owner(&sock) != Some(probe.uid()) || !probe.listening(&sock) {
             out.push(format!(
                 "no broker of this user's listens for {sc} at {}",
                 sock.display()
@@ -170,6 +178,7 @@ pub(crate) fn broker_findings(
             },
         }
     }
+    out.extend(unreadable.iter().cloned());
     for u in unsigned {
         out.push(format!(
             "{u} carries no signed request: finish it on the page, or ask for it again"
@@ -409,6 +418,12 @@ impl Probe for Live<'_> {
         }
     }
 
+    fn listening(&self, p: &Path) -> bool {
+        use std::os::unix::fs::FileTypeExt;
+        std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_socket())
+            && std::os::unix::net::UnixStream::connect(p).is_ok()
+    }
+
     fn acl_users(&self, p: &Path) -> Result<Vec<String>, String> {
         let path = p.to_string_lossy();
         let r = self
@@ -474,16 +489,21 @@ pub(super) fn checks(
     let mut github_logins = Vec::new();
     let mut stores = BTreeMap::new();
     let mut unsigned = Vec::new();
+    let mut unreadable = Vec::new();
     for d in dirs {
         let Some(scope) = d.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
         stores.insert(scope.to_string(), d.clone());
-        let Ok(st) = podio_state::Store::open_read_only(d.join(file), scope).and_then(|s| s.read())
-        else {
-            continue;
-        };
-        unsigned.extend(unsigned_work(scope, &st));
+        let st =
+            match podio_state::Store::open_read_only(d.join(file), scope).and_then(|s| s.read()) {
+                Ok(st) => st,
+                Err(e) => {
+                    unreadable.push(format!("the {scope} store can't be read: {e}"));
+                    continue;
+                }
+            };
+        unsigned.extend(queued_work(scope, &st, true));
         if let Some(m) = st.meta.get("github_logins").and_then(Value::as_object) {
             github_logins.extend(m.values().filter_map(Value::as_str).map(str::to_string));
         }
@@ -510,6 +530,7 @@ pub(super) fn checks(
         let problems = broker_findings(
             install.as_ref().map_err(String::as_str),
             &stores,
+            &unreadable,
             &unsigned,
             &probe,
         );
@@ -537,6 +558,7 @@ mod tests {
         gh: Result<String, String>,
         sudo: bool,
         acls: BTreeMap<PathBuf, Vec<String>>,
+        sockets: Vec<PathBuf>,
     }
 
     impl Probe for Fake {
@@ -572,6 +594,9 @@ mod tests {
         }
         fn acl_users(&self, p: &Path) -> Result<Vec<String>, String> {
             Ok(self.acls.get(p).cloned().unwrap_or_default())
+        }
+        fn listening(&self, p: &Path) -> bool {
+            self.sockets.iter().any(|s| s == p)
         }
     }
 
@@ -612,6 +637,7 @@ mod tests {
             gh: Ok("urzuahq-bot".into()),
             sudo: false,
             acls: BTreeMap::new(),
+            sockets: vec![],
         };
         (install, fake)
     }
@@ -696,6 +722,7 @@ mod tests {
             gh: Ok("person".into()),
             sudo: true,
             acls: BTreeMap::new(),
+            sockets: vec![],
         };
         let f = findings(Path::new(INSTALL_FILE), Ok(&i), &["Person".into()], &fake);
         for (name, problems) in &f {
@@ -785,6 +812,8 @@ mod tests {
         let (i, mut fake) = sealed();
         fake.owners
             .insert(PathBuf::from("/run/podio/acme/page.sock"), fake.uid);
+        fake.sockets
+            .push(PathBuf::from("/run/podio/acme/page.sock"));
         let stores: BTreeMap<String, PathBuf> =
             [("acme".to_string(), PathBuf::from("/home/agent/state/acme"))].into();
         fake.acls.insert(
@@ -798,7 +827,7 @@ mod tests {
     fn a_page_behind_its_brokers_passes() {
         let (i, fake, stores) = brokered();
         assert_eq!(
-            broker_findings(Ok(&i), &stores, &[], &fake),
+            broker_findings(Ok(&i), &stores, &[], &[], &fake),
             Vec::<String>::new()
         );
     }
@@ -811,7 +840,14 @@ mod tests {
             PathBuf::from("/home/agent/state/acme"),
             vec!["agent".into(), "podio-page".into()],
         );
-        let f = broker_findings(Ok(&i), &stores, &["acme task 7 (queued)".into()], &fake);
+        let f = broker_findings(
+            Ok(&i),
+            &stores,
+            &["the acme store can't be read: locked".into()],
+            &["acme task 7 (queued)".into()],
+            &fake,
+        );
+        assert!(f.iter().any(|p| p.contains("can't be read")), "{f:?}");
         assert!(f.iter().any(|p| p.contains("no broker")), "{f:?}");
         assert!(
             f.iter().any(|p| p.contains("still lets the page's user")),
@@ -826,11 +862,16 @@ mod tests {
         let (i, mut fake, stores) = brokered();
         fake.owners
             .insert(PathBuf::from("/run/podio/acme/page.sock"), 998);
-        assert!(!broker_findings(Ok(&i), &stores, &[], &fake).is_empty());
+        assert!(!broker_findings(Ok(&i), &stores, &[], &[], &fake).is_empty());
+        // A socket left behind by a broker that stopped is no broker either.
+        let (i, mut fake, stores) = brokered();
+        fake.sockets.clear();
+        let f = broker_findings(Ok(&i), &stores, &[], &[], &fake);
+        assert!(f.iter().any(|p| p.contains("no broker")), "{f:?}");
         // An install from before the broker records none.
         let (mut i, fake, stores) = brokered();
         i.broker_dir = None;
-        let f = broker_findings(Ok(&i), &stores, &[], &fake);
+        let f = broker_findings(Ok(&i), &stores, &[], &[], &fake);
         assert!(f[0].contains("run podio seal again"), "{f:?}");
     }
 
@@ -842,7 +883,7 @@ mod tests {
     }
 
     #[test]
-    fn open_queued_work_and_rules_without_a_signed_request_are_listed() {
+    fn open_queued_work_and_saved_rules_are_listed() {
         let mut st = podio_state::State::default();
         let env = serde_json::json!({"nonce": "n"});
         st.list_mut(podio_state::Collection::Todos).extend([
@@ -850,9 +891,21 @@ mod tests {
             serde_json::json!({"id": 2, "merge": {"rate_limited": {"by": "me", "envelope": env}}}),
             serde_json::json!({"id": 3, "done_at": "x", "merge": {"awaiting": {"by": "me"}}}),
             serde_json::json!({"id": 4, "merge": {"awaiting": {"by": "me"}, "auto": {"by": "me"}}}),
+            serde_json::json!({"id": 5, "skipped_at": "x", "merge": {"awaiting": {"by": "me"}}}),
         ]);
+        // To seal, everything queued must be gone, signed or not.
         assert_eq!(
-            unsigned_work("acme", &st),
+            queued_work("acme", &st, false),
+            vec![
+                "acme task 1 (queued)",
+                "acme task 2 (rate_limited)",
+                "acme task 4 (awaiting)",
+                "acme task 4 (auto)"
+            ]
+        );
+        // Once sealed, only what carries no signed request is a problem.
+        assert_eq!(
+            queued_work("acme", &st, true),
             vec![
                 "acme task 1 (queued)",
                 "acme task 4 (awaiting)",
@@ -861,11 +914,10 @@ mod tests {
         );
         let rules: serde_json::Map<String, Value> = serde_json::from_value(serde_json::json!({
             "approve.standard": {"by": "me"},
-            "approve.routine": {"by": "me", "envelope": {"nonce": "n"}},
         }))
         .unwrap();
         assert_eq!(
-            unsigned_rules("acme", &rules),
+            rules_of("acme", &rules),
             vec!["acme always-allow rule approve.standard"]
         );
     }
