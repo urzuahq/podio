@@ -30,8 +30,11 @@ const ASSERTED: [&str; 7] = [
     "merge-batch",
     "approve-batch",
 ];
-/// The longest request line the broker reads: a patch of the largest collection, with room.
+/// The longest line either side reads: the whole state, or a patch of its largest collection,
+/// with room.
 const MAX_LINE: u64 = 256 * 1024 * 1024;
+/// How long the page waits on the broker for one request.
+const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 // ---------------------------------------------------------------------------------------------
 // The page's side.
@@ -72,20 +75,70 @@ pub(crate) fn hold(entry: &mut Value) {
     }
 }
 
+/// The actions whose envelope may carry out a merge later.
+pub(crate) const MERGES: &[&str] = &["merge", "approve-merge", "merge-batch"];
+/// The actions whose envelope may carry out an approval later.
+pub(crate) const APPROVALS: &[&str] = &[
+    "approve",
+    "approve-batch",
+    "merge",
+    "approve-merge",
+    "merge-batch",
+];
+/// The action that saves an "always allow" rule.
+pub(crate) const RULES: &[&str] = &["security/set"];
+/// How long a kept envelope may drive a later step.
+const KEPT_FOR: i64 = 30 * 86400;
+
+/// What the page is about to do for a person, which the envelope they signed must name.
+pub(crate) struct Expect<'a> {
+    pub scope: &'a str,
+    pub kinds: &'a [&'a str],
+    /// The task and head it acts on; None for a rule, which names none.
+    pub task: Option<(&'a str, &'a str)>,
+}
+
+/// Whether an action's body names task `id` at `head`: on its own, or in a batch's items.
+fn names_task(action: &Value, id: &str, head: &str) -> bool {
+    let text = |v: &Value| match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    };
+    if text(&action["todo"]).as_deref() == Some(id) && action["head"].as_str() == Some(head) {
+        return true;
+    }
+    action["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|it| text(&it[0]).as_deref() == Some(id) && it[1].as_str() == Some(head))
+}
+
 /// While the returned guard lives, this thread's writes as `by` ride the envelope `entry` kept,
-/// once the page has checked it: its own signature, `by`'s login and the person's passkey. A
+/// once the page has checked it names this very step: its own signature, this scope, `by`, one
+/// of `expect.kinds`, the task and head, at most 30 days old, and a passkey still enrolled. A
 /// page not served through the broker checks nothing here.
-pub(crate) fn on_behalf(entry: &Value, by: &str) -> Result<OnBehalf, String> {
+pub(crate) fn on_behalf(entry: &Value, by: &str, expect: &Expect<'_>) -> Result<OnBehalf, String> {
     let Some(b) = BROKERED.get() else {
         return Ok(OnBehalf);
     };
     let env = &entry["envelope"];
     let public = envelope::read_public(&b.public);
-    if envelope::check_page(env, &public) != "ok"
-        || env["login"].as_str() != Some(by)
-        || envelope::check_assertion(env, &public) != "ok"
-    {
-        return Err(format!("no signed request from {by} for this"));
+    let at = env["at"].as_str().and_then(clock::parse);
+    let fits = envelope::check_page(env, &public) == "ok"
+        && env["scope"].as_str() == Some(expect.scope)
+        && env["login"].as_str() == Some(by)
+        && env["kind"]
+            .as_str()
+            .is_some_and(|k| expect.kinds.contains(&k))
+        && at.is_some_and(|a| clock::now_secs() - a <= KEPT_FOR)
+        && expect
+            .task
+            .is_none_or(|(id, head)| names_task(&env["action"], id, head))
+        && envelope::assertion_live(env, &public);
+    if !fits {
+        return Err(format!("no request signed by {by} for this"));
     }
     ON.with(|c| *c.borrow_mut() = Some(env.clone()));
     Ok(OnBehalf)
@@ -198,37 +251,54 @@ impl Client {
         Ok(envelope::envelope(&core, page, None))
     }
 
-    fn exchange(&self, line: &str) -> Result<Value, Error> {
+    /// Sends one request and reads its reply. A read is retried once on a fresh connection (the
+    /// broker may have restarted); a write goes on a fresh connection of its own and is never
+    /// sent twice, so a lost reply can't apply it twice.
+    fn exchange(&self, line: &str, write: bool) -> Result<Value, Error> {
+        let connect = || -> Result<BufReader<UnixStream>, Error> {
+            let s = UnixStream::connect(&self.socket)
+                .map_err(|e| broker_err(format!("{}: {e}", self.socket.display())))?;
+            s.set_read_timeout(Some(TIMEOUT))
+                .and_then(|()| s.set_write_timeout(Some(TIMEOUT)))
+                .map_err(|e| broker_err(e.to_string()))?;
+            Ok(BufReader::new(s))
+        };
+        if write {
+            let mut c = connect()?;
+            return round(&mut c, line);
+        }
         let mut conn = self
             .conn
             .lock()
             .map_err(|_| broker_err("the broker connection is poisoned"))?;
-        // One retry on a fresh connection: the broker may have restarted since the last call.
         for attempt in 0..2 {
-            if conn.is_none() {
-                let s = UnixStream::connect(&self.socket)
-                    .map_err(|e| broker_err(format!("{}: {e}", self.socket.display())))?;
-                *conn = Some(BufReader::new(s));
-            }
-            let Some(c) = conn.as_mut() else { continue };
-            let sent = c
-                .get_mut()
-                .write_all(line.as_bytes())
-                .and_then(|()| c.get_mut().write_all(b"\n"));
-            let mut reply = String::new();
-            let got = sent.and_then(|()| c.read_line(&mut reply));
-            match got {
-                Ok(n) if n > 0 => {
-                    return serde_json::from_str(&reply)
-                        .map_err(|e| broker_err(format!("bad reply: {e}")))
-                }
-                _ if attempt == 0 => *conn = None,
-                Ok(_) => return Err(broker_err("the broker closed the connection")),
-                Err(e) => return Err(broker_err(e.to_string())),
+            let c = match conn.as_mut() {
+                Some(c) => c,
+                None => conn.insert(connect()?),
+            };
+            match round(c, line) {
+                Ok(v) => return Ok(v),
+                Err(e) if attempt == 1 => return Err(e),
+                Err(_) => *conn = None,
             }
         }
         Err(broker_err("the broker didn't answer"))
     }
+}
+
+/// One request and its reply line, read up to `MAX_LINE`.
+fn round(c: &mut BufReader<UnixStream>, line: &str) -> Result<Value, Error> {
+    c.get_mut()
+        .write_all(format!("{line}\n").as_bytes())
+        .map_err(|e| broker_err(e.to_string()))?;
+    let mut reply = String::new();
+    let n = std::io::Read::take(&mut *c, MAX_LINE)
+        .read_line(&mut reply)
+        .map_err(|e| broker_err(e.to_string()))?;
+    if n == 0 || !reply.ends_with('\n') {
+        return Err(broker_err("the broker closed the connection"));
+    }
+    serde_json::from_str(&reply).map_err(|e| broker_err(format!("bad reply: {e}")))
 }
 
 impl Remote for Client {
@@ -236,7 +306,8 @@ impl Remote for Client {
         if matches!(req["op"].as_str(), Some("patch" | "event")) {
             req["envelope"] = self.envelope_for(&req)?;
         }
-        let reply = self.exchange(&req.to_string())?;
+        let write = matches!(req["op"].as_str(), Some("patch" | "event"));
+        let reply = self.exchange(&req.to_string(), write)?;
         if let Some(e) = reply.get("error") {
             return Err(broker_err(e.as_str().unwrap_or("the broker refused")));
         }
@@ -319,6 +390,9 @@ pub(crate) fn run(ctx: &Ctx, args: &Args) -> Result<(), String> {
 fn listen(path: &Path) -> Result<UnixListener, String> {
     match std::fs::symlink_metadata(path) {
         Ok(m) if m.file_type().is_socket() => {
+            if UnixStream::connect(path).is_ok() {
+                return Err(format!("another broker listens on {}", path.display()));
+            }
             std::fs::remove_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
         }
         Ok(_) => return Err(format!("{} exists and isn't a socket", path.display())),
@@ -333,11 +407,17 @@ fn listen(path: &Path) -> Result<UnixListener, String> {
 fn session(ctx: &Ctx, stream: UnixStream, public: &Path) -> Result<(), String> {
     let mut store = ctx.open()?;
     let mut out = stream.try_clone().map_err(|e| e.to_string())?;
-    let mut lines = BufReader::new(std::io::Read::take(stream, MAX_LINE));
+    let mut lines = BufReader::new(stream);
     loop {
         let mut line = String::new();
-        if lines.read_line(&mut line).map_err(|e| e.to_string())? == 0 {
+        let n = std::io::Read::take(&mut lines, MAX_LINE)
+            .read_line(&mut line)
+            .map_err(|e| e.to_string())?;
+        if n == 0 {
             return Ok(());
+        }
+        if !line.ends_with('\n') {
+            return Err("a request longer than the broker reads".into());
         }
         let reply = match serde_json::from_str::<Value>(&line) {
             Ok(req) => match answer(&mut store, &req, public) {
@@ -390,7 +470,7 @@ fn allowed(store: &Store, req: &Value, public: &envelope::Public) -> Result<(), 
                 || envelope::check_page(on, public) != "ok"
                 || on["scope"].as_str() != Some(store.scope())
                 || on["login"].as_str() != Some(user)
-                || envelope::check_assertion(on, public) != "ok"
+                || !envelope::assertion_live(on, public)
             {
                 return Err(format!(
                     "refused: a write as {actor} needs that person's signed request"

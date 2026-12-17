@@ -82,6 +82,8 @@ struct Env {
     dir: PathBuf,
     /// Brokers started for pages served through them (`PODIO_TEST_BROKER`), killed on drop.
     brokers: std::cell::RefCell<Vec<std::process::Child>>,
+    /// Serve through brokers whatever `PODIO_TEST_BROKER` says.
+    brokered: std::cell::Cell<bool>,
 }
 
 impl Env {
@@ -118,6 +120,7 @@ impl Env {
         let e = Env {
             dir,
             brokers: std::cell::RefCell::new(Vec::new()),
+            brokered: std::cell::Cell::new(false),
         };
         e.ok("central", &["note", "start"]);
         e.edit(|st| {
@@ -198,7 +201,7 @@ impl Env {
     fn serve_args(&self, stderr: Stdio, envs: &[(&str, &str)], more: &[&str]) -> Server {
         // With PODIO_TEST_BROKER set, every page is served through brokers (spec/page.md, The
         // broker), with no state root of its own.
-        let brokered = std::env::var_os("PODIO_TEST_BROKER").is_some()
+        let brokered = (self.brokered.get() || std::env::var_os("PODIO_TEST_BROKER").is_some())
             && !more.contains(&"--broker")
             && !envs.iter().any(|(k, _)| *k == "PODIO_STATE_ROOT");
         let run = self.dir.join("run");
@@ -7851,4 +7854,45 @@ fn a_brokered_page_never_opens_a_store_and_the_broker_writes_only_what_the_page_
     assert_eq!(ask_broker(&sock, &json!({"op": "scope"})), None);
     let _ = other.kill();
     let _ = other.wait();
+}
+
+#[test]
+fn a_brokered_page_never_carries_out_a_queued_merge_its_person_did_not_sign() {
+    let e = Env::new();
+    e.brokered.set(true);
+    let (_s, _a, id) = queued_merge(&e);
+    let genuine = rate_held(&e, id);
+    assert!(genuine["envelope"]["assertion"].is_object(), "{genuine}");
+    // An agent plants a held merge of another PR, carrying the person's genuine envelope.
+    let other_head = "d".repeat(40);
+    let planted = merge_todo(&e, 8, &other_head, "standard", &json!({}));
+    let mut fake = genuine;
+    fake["head"] = json!(other_head);
+    fake["card"] = json!(format!("todo:{planted}"));
+    fake["retry_at"] = json!("2026-01-01T00:00:00+00:00");
+    e.edit(|st| {
+        let t = st
+            .list_mut(Collection::Todos)
+            .iter_mut()
+            .find(|t| t["id"] == planted)
+            .unwrap();
+        t["merge"]["rate_limited"] = fake.clone();
+    });
+    lift_limits(&e);
+    fs::remove_file(e.dir.join("gh/rate.json")).unwrap();
+    // The person's own queued merge goes through once the limit lifts; the planted one never.
+    assert!(
+        eventually(|| todo_of(&e, id)["done_at"].is_string()),
+        "{}",
+        todo_of(&e, id)
+    );
+    std::thread::sleep(Duration::from_secs(3));
+    let calls = e.gh_calls();
+    assert!(
+        !calls
+            .lines()
+            .any(|l| l.starts_with("pr merge") && l.contains("pull/8")),
+        "{calls}"
+    );
+    assert!(todo_of(&e, planted)["done_at"].is_null());
 }

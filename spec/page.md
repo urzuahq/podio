@@ -299,16 +299,29 @@ MILE-8 D3, RFC-7 §3. A page served through the broker never opens a store or an
 
 - **The socket.** `podio page broker --socket <path>` serves the scope `PODIO_SCOPE` names on a Unix socket, one JSON request and one JSON reply per line. For a sealed box, the socket is `/run/podio/<scope>/page.sock`, in the page user's group, mode 0660. It takes a connection only when the peer's `SO_PEERCRED` uid is the page user's: the install record's `uid`, or `--peer-uid` when there is no record. Any other peer is closed before a request is read.
 - **What it serves.** The broker serves the store as the page uses it. Reads are the store's own: the state, the version, the meta, events by kind or by filter, and the last event. Writes are `patch` and `event`. `podio serve --broker <dir>` makes every store the page opens a broker store on `<dir>/<scope>/page.sock`, so the page's handlers are unchanged. RFC-7 named three verbs (`cards`, `watch`, `act`). The page instead builds its cards from broker reads, and polls the version for `watch`, so the cards stay exactly what `podio page cards` makes.
-- **Writes.** A page edit runs on the state the broker last sent. The page sends the collections and meta keys it changed, each with the SHA-256 of what it read. The broker applies them in one store edit, as the page's actor, only while each is unchanged since that read. Otherwise it refuses with `conflict`, and the action fails as a busy store would.
+- **Writes.** A page edit runs on the state the broker last sent. The page sends what it changed, and the broker applies it in one store edit, as the page's actor:
+  - in a collection whose docs have keys, each changed doc with the SHA-256 of the doc as read, so a write to another doc meanwhile is no conflict;
+  - in a keyless collection that only grew, what it appended;
+  - otherwise the whole collection with the SHA-256 of the list as read;
+  - each changed meta key with the SHA-256 of its value as read, removed or set.
+
+  Anything changed since the read refuses the write with `conflict`, and the action fails as a busy store would. A read is retried once on a fresh connection. A write goes on its own connection and is never sent twice.
 - **Every write is signed.** A write carries the envelope of the action it belongs to (Signed page actions). The page now signs it before running the action, and records the same envelope as the `page.action` event once the action is accepted. A write the page makes on its own, such as the merge watch, the Apply judge or a gate refresh, carries an envelope of kind `kit` and actor `kit/page` or `kit/apply-judge`. The broker writes only when:
   - the page's signature verifies against the public folder;
   - the envelope's `at` is within 5 minutes;
   - a `user/<login>` write's envelope names that login, and a `kit/...` write's is of kind `kit`;
   - a write for `accept`, `apply`, `approve`, `merge`, `approve-merge`, `merge-batch` or `approve-batch`, or one that answers a policy decision, carries a passkey assertion that verifies. A page served through the broker therefore asks for a fresh step-up each time, whatever `page.stepup_ttl` says.
-- **Later steps of a person's action.** Some actions finish later, on the page's watch: a merge queued behind a GitHub limit, an approve-and-merge waiting for green checks, a merge GitHub holds in its queue, and an approval under an "always allow" rule. The page keeps the person's envelope with each of these: in the store with the queued merge, and in the page's own `security.json` with the rule. Before acting on one, the page checks that envelope against the public folder: its own signature, the person's login, and the person's passkey assertion. It skips one that fails, so a queued merge an agent plants in the store is never carried out. The writes that follow are made as that person, and carry a fresh `kit` envelope whose `action.on` is the person's envelope. The broker takes a `user/<login>` write with a `kit` envelope only when `on` verifies with that login and a passkey assertion.
+- **Later steps of a person's action.** Some actions finish later, on the page's watch: a merge queued behind a GitHub limit, an approve-and-merge waiting for green checks, a merge GitHub holds in its queue, and an approval under an "always allow" rule. The page keeps the person's envelope with each of these: in the store with the queued merge, and in the page's own `security.json` with the rule. Before acting on one, the page checks that envelope against the public folder. It must name this very step:
+  - the page's own signature, this scope and the person's login;
+  - for a merge, a `merge`, `approve-merge` or `merge-batch` action, and for an approval any of those or `approve` or `approve-batch`;
+  - the task and head acted on, on its own or among a batch's items, and for a rule its `security/set`;
+  - at most 30 days old, with a passkey assertion from a passkey still enrolled.
+
+  The page skips any that fails, so a queued merge an agent plants in the store is never carried out, even with a genuine envelope copied from another action. The writes that follow are made as that person, and carry a fresh `kit` envelope whose `action.on` is the person's envelope. The broker takes a `user/<login>` write with a `kit` envelope only when `on` verifies with that login and a passkey assertion.
 - **Tested both ways.** `PODIO_TEST_BROKER=1 cargo test -p podio-cli --test serve` runs every page test through brokers, with the page given no state root. Only the tests of step-up windows are skipped.
 - **Plumbing, not a trust anchor.** An agent can stop or replace the broker. It can then drop writes, or make records the person never made, but those carry no envelope that verifies (`podio page verify`, and `podio doctor` from D4).
-- **Not yet.** The isolated page doesn't yet require the broker, and `podio seal` doesn't yet set it up: both come with the cutover (D4).
+- **Policy answers.** A brokered page's answer applies only the policy decision it answers, never another the store holds as answered.
+- **Not yet.** Approving a skill launch reads its snapshot files under the state root, which a brokered page can't reach, so it fails there until the broker serves them. The isolated page doesn't yet require the broker, and `podio seal` doesn't yet set it up: both come with the cutover (D4).
 
 ### Residual risk
 

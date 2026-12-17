@@ -252,7 +252,12 @@ pub(super) fn watch(app: &App, did: &mut Vec<Value>) {
             continue;
         }
         let by = py_str(rule.get("by"));
-        let _on = match super::broker::on_behalf(rule, &by) {
+        let expect = super::broker::Expect {
+            scope: &app.scope,
+            kinds: super::broker::RULES,
+            task: None,
+        };
+        let _on = match super::broker::on_behalf(rule, &by, &expect) {
             Ok(g) => g,
             Err(why) => {
                 eprintln!("podio serve: not approving task {id} by rule: {why}");

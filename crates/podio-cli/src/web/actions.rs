@@ -195,7 +195,9 @@ pub(super) fn answer(
         }
         log_change(st, &format!("You decided: {title} — {reply}."));
         let applied = if policy {
-            config::apply_page_policies(st, &scope_dir)?
+            let only =
+                super::broker::enabled().then(|| st.list(Collection::Decisions)[i]["id"].clone());
+            config::apply_page_policies_of(st, &scope_dir, only.as_ref())?
         } else {
             Vec::new()
         };

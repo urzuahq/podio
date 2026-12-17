@@ -669,7 +669,17 @@ fn watch_rate_held(app: &App, did: &mut Vec<Value>) {
         let by = py_str(l.get("by"));
         let head = py_str(l.get("head"));
         let act = text(l, "action").unwrap_or_default();
-        let _on = match super::broker::on_behalf(l, &by) {
+        let kinds = match act {
+            "merge" => super::broker::MERGES,
+            "approve-merge" => &["approve-merge"][..],
+            _ => super::broker::APPROVALS,
+        };
+        let expect = super::broker::Expect {
+            scope: &app.scope,
+            kinds,
+            task: Some((&id, &head)),
+        };
+        let _on = match super::broker::on_behalf(l, &by, &expect) {
             Ok(g) => g,
             Err(why) => {
                 eprintln!("podio serve: not retrying task {id}: {why}");
@@ -1871,7 +1881,13 @@ fn watch_held(app: &App, did: &mut Vec<Value>) {
         };
         let q = m[kind].clone();
         let by = py_str(q.get("by"));
-        let _on = match super::broker::on_behalf(&q, &by) {
+        let qhead = py_str(q.get("head"));
+        let expect = super::broker::Expect {
+            scope: &app.scope,
+            kinds: super::broker::MERGES,
+            task: Some((&id, &qhead)),
+        };
+        let _on = match super::broker::on_behalf(&q, &by, &expect) {
             Ok(g) => g,
             Err(why) => {
                 eprintln!("podio serve: not settling task {id}: {why}");
@@ -1995,8 +2011,12 @@ fn unhand_stacked(
         }
     }
     let head = q["head"].as_str().unwrap_or(&mt.head).to_string();
-    let aw = json!({"by": q.get("by"), "as": gh::gh_login(), "approved_at": now(), "head": head,
+    let mut aw = json!({"by": q.get("by"), "as": gh::gh_login(), "approved_at": now(), "head": head,
                     "reruns": [], "red": [], "via": "watch", "auth": q.get("auth"), "stacked": base});
+    // The person's request travels with the merge it was for.
+    if let Some(env) = q.get("envelope") {
+        aw["envelope"] = env.clone();
+    }
     let set = edit_todo(app, &page_actor(), id, |t| {
         if t["merge"]["head"] != head.as_str() {
             return false;
@@ -2139,7 +2159,13 @@ pub(super) fn watch_awaiting(app: &App) -> Vec<Value> {
             continue;
         };
         let by = py_str(aw.get("by"));
-        let _on = match super::broker::on_behalf(aw, &by) {
+        let awhead = py_str(aw.get("head"));
+        let expect = super::broker::Expect {
+            scope: &app.scope,
+            kinds: super::broker::MERGES,
+            task: Some((&id, &awhead)),
+        };
+        let _on = match super::broker::on_behalf(aw, &by, &expect) {
             Ok(g) => g,
             Err(why) => {
                 eprintln!("podio serve: not merging task {id}: {why}");

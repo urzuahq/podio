@@ -104,16 +104,63 @@ fn events_from_wire(v: &Value) -> Result<Vec<Event>, Error> {
         .collect()
 }
 
+/// The keys of a keyed collection's docs, when every doc has its own and none repeats.
+fn keys(c: Collection, docs: &[Value]) -> Option<Vec<String>> {
+    let field = c.key_field()?;
+    let mut seen = std::collections::BTreeSet::new();
+    docs.iter()
+        .map(|d| {
+            let k = match d.get(field)? {
+                Value::String(s) => s.clone(),
+                Value::Null => return None,
+                v => v.to_string(),
+            };
+            seen.insert(k.clone()).then_some(k)
+        })
+        .collect()
+}
+
+/// One collection's change. A keyed collection whose order holds sends each changed doc with
+/// the digest of what was read, so a write elsewhere in it is no conflict; a keyless one that
+/// only grew sends what it appended; anything else sends the whole list.
+fn coll_patch(c: Collection, b: &[Value], a: &[Value]) -> Value {
+    if let (Some(bk), Some(ak)) = (keys(c, b), keys(c, a)) {
+        let kept_b: Vec<&String> = bk.iter().filter(|k| ak.contains(k)).collect();
+        let kept_a: Vec<&String> = ak.iter().filter(|k| bk.contains(k)).collect();
+        if kept_b == kept_a {
+            let mut docs = Map::new();
+            for (k, d) in bk.iter().zip(b) {
+                match ak.iter().position(|x| x == k) {
+                    Some(i) if a[i] == *d => {}
+                    Some(i) => {
+                        docs.insert(k.clone(), json!({"before": digest(d), "after": a[i]}));
+                    }
+                    None => {
+                        docs.insert(k.clone(), json!({"before": digest(d), "gone": true}));
+                    }
+                }
+            }
+            for (k, d) in ak.iter().zip(a) {
+                if !bk.contains(k) {
+                    docs.insert(k.clone(), json!({"before": null, "after": d}));
+                }
+            }
+            return json!({"docs": docs});
+        }
+    }
+    if c.key_field().is_none() && a.len() >= b.len() && a[..b.len()] == *b {
+        return json!({"append": &a[b.len()..]});
+    }
+    json!({"before": digest(&json!(b)), "after": a})
+}
+
 /// What an edit changed, from `before` to `after`.
 pub(crate) fn patch(before: &State, after: &State) -> Value {
     let mut colls = Map::new();
     for c in Collection::ALL {
         let (b, a) = (before.list(c), after.list(c));
         if b != a {
-            colls.insert(
-                c.name().to_string(),
-                json!({"before": digest(&json!(b)), "after": a}),
-            );
+            colls.insert(c.name().to_string(), coll_patch(c, b, a));
         }
     }
     let mut meta = Map::new();
@@ -122,7 +169,12 @@ pub(crate) fn patch(before: &State, after: &State) -> Value {
     for k in keys {
         let (b, a) = (before.meta.get(k), after.meta.get(k));
         if b != a {
-            meta.insert(k.clone(), json!({"before": digest(&json!(b)), "after": a}));
+            let mut p = json!({"before": digest(&json!(b))});
+            match a {
+                Some(v) => p["after"] = v.clone(),
+                None => p["gone"] = json!(true),
+            }
+            meta.insert(k.clone(), p);
         }
     }
     json!({"colls": colls, "meta": meta})
@@ -133,25 +185,57 @@ fn apply(st: &mut State, patch: &Value) -> Result<(), Error> {
     let conflict = |what: &str| bad(format!("conflict: {what} changed since it was read"));
     for (name, p) in patch["colls"].as_object().into_iter().flatten() {
         let c = Collection::from_name(name).ok_or_else(|| bad(format!("collection {name}")))?;
-        if digest(&json!(st.list(c))) != p["before"].as_str().unwrap_or_default() {
-            return Err(conflict(name));
+        if let Some(docs) = p["docs"].as_object() {
+            let field = c
+                .key_field()
+                .ok_or_else(|| bad(format!("{name} has no keys")))?;
+            for (k, d) in docs {
+                // The key as the writer made it: a doc's own text, or its other value as JSON.
+                let key = serde_json::from_str::<Value>(k).unwrap_or(Value::Null);
+                let at = st.list(c).iter().position(|x| match x.get(field) {
+                    Some(Value::String(s)) => s == k,
+                    Some(Value::Null) | None => false,
+                    Some(v) => *v == key,
+                });
+                let now = at.map_or(Value::Null, |i| json!(digest(&st.list(c)[i])));
+                let was = if d["before"].is_null() {
+                    Value::Null
+                } else {
+                    d["before"].clone()
+                };
+                if now != was {
+                    return Err(conflict(&format!("{name} {k}")));
+                }
+                let list = st.list_mut(c);
+                match (at, d["gone"] == true) {
+                    (Some(i), true) => {
+                        list.remove(i);
+                    }
+                    (Some(i), false) => list[i] = d["after"].clone(),
+                    (None, false) => list.push(d["after"].clone()),
+                    (None, true) => {}
+                }
+            }
+        } else if let Some(more) = p["append"].as_array() {
+            st.list_mut(c).extend(more.iter().cloned());
+        } else {
+            if digest(&json!(st.list(c))) != p["before"].as_str().unwrap_or_default() {
+                return Err(conflict(name));
+            }
+            *st.list_mut(c) = p["after"]
+                .as_array()
+                .cloned()
+                .ok_or_else(|| bad(format!("{name}: no docs")))?;
         }
-        *st.list_mut(c) = p["after"]
-            .as_array()
-            .cloned()
-            .ok_or_else(|| bad(format!("{name}: no docs")))?;
     }
     for (k, p) in patch["meta"].as_object().into_iter().flatten() {
         if digest(&json!(st.meta.get(k))) != p["before"].as_str().unwrap_or_default() {
             return Err(conflict(&format!("meta {k}")));
         }
-        match &p["after"] {
-            Value::Null => {
-                st.meta.remove(k);
-            }
-            v => {
-                st.meta.insert(k.clone(), v.clone());
-            }
+        if p["gone"] == true {
+            st.meta.remove(k);
+        } else {
+            st.meta.insert(k.clone(), p["after"].clone());
         }
     }
     Ok(())
@@ -374,17 +458,24 @@ impl RemoteStore {
     }
 }
 
-/// The collections and meta keys a patch writes, for a broker deciding whether to allow it.
+/// The docs a patch writes, by collection, for a broker deciding whether to allow it.
 pub fn patch_touches(patch: &Value) -> BTreeMap<String, Vec<Value>> {
     patch["colls"]
         .as_object()
         .into_iter()
         .flatten()
         .map(|(k, p)| {
-            (
-                k.clone(),
-                p["after"].as_array().cloned().unwrap_or_default(),
-            )
+            let docs = if let Some(d) = p["docs"].as_object() {
+                d.values()
+                    .filter(|x| x["gone"] != true)
+                    .map(|x| x["after"].clone())
+                    .collect()
+            } else if let Some(a) = p["append"].as_array() {
+                a.clone()
+            } else {
+                p["after"].as_array().cloned().unwrap_or_default()
+            };
+            (k.clone(), docs)
         })
         .collect()
 }

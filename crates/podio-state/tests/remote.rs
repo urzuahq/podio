@@ -182,3 +182,74 @@ fn edit_then_checks_first_and_writes_once() {
     assert_eq!(remote.version().unwrap(), before + 1);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn writes_to_other_docs_or_appends_meanwhile_are_no_conflict_but_the_same_doc_is() {
+    let (local, dir) = setup("docs");
+    let mut remote = Store::remote(Arc::<Local>::clone(&local), "s", false).unwrap();
+    let thread = |name: &str, state: &str| json!({"name": name, "tier": "domain", "env": "here", "state": state, "added": "2026-12-17T00:00:00+00:00"});
+    remote
+        .edit(&Actor::Central, |st| {
+            st.list_mut(Collection::Threads).push(thread("a", "idle"));
+            st.list_mut(Collection::Threads).push(thread("b", "idle"));
+            Ok(())
+        })
+        .unwrap();
+    // Another writer changes b while the page changes a: both land.
+    *local.before_patch.lock().unwrap() = Some(Box::new(move |s: &mut Store| {
+        s.edit(&Actor::Central, |st| {
+            st.list_mut(Collection::Threads)[1]["state"] = json!("moving");
+            Ok(())
+        })
+        .unwrap();
+    }));
+    remote
+        .edit(&Actor::Central, |st| {
+            st.list_mut(Collection::Threads)[0]["state"] = json!("waiting");
+            Ok(())
+        })
+        .unwrap();
+    let st = remote.read().unwrap();
+    let states: Vec<&Value> = st
+        .list(Collection::Threads)
+        .iter()
+        .map(|t| &t["state"])
+        .collect();
+    assert_eq!(states, [&json!("waiting"), &json!("moving")]);
+    // The same doc changed meanwhile is a conflict.
+    *local.before_patch.lock().unwrap() = Some(Box::new(move |s: &mut Store| {
+        s.edit(&Actor::Central, |st| {
+            st.list_mut(Collection::Threads)[0]["state"] = json!("idle");
+            Ok(())
+        })
+        .unwrap();
+    }));
+    let e = remote
+        .edit(&Actor::Central, |st| {
+            st.list_mut(Collection::Threads)[0]["state"] = json!("blocked");
+            Ok(())
+        })
+        .unwrap_err();
+    assert!(e.to_string().contains("conflict"), "{e}");
+    // Appends to a keyless list from both sides both land; a meta key set to null stays.
+    *local.before_patch.lock().unwrap() = Some(Box::new(move |s: &mut Store| {
+        s.edit(&Actor::Central, |st| {
+            st.list_mut(Collection::Changes)
+                .push(json!({"when": "2026-12-17T00:00:00+00:00", "text": "theirs"}));
+            Ok(())
+        })
+        .unwrap();
+    }));
+    remote
+        .edit(&Actor::Central, |st| {
+            st.list_mut(Collection::Changes)
+                .push(json!({"when": "2026-12-17T00:00:01+00:00", "text": "mine"}));
+            st.meta.insert("nothing".into(), Value::Null);
+            Ok(())
+        })
+        .unwrap();
+    let st = remote.read().unwrap();
+    assert_eq!(st.list(Collection::Changes).len(), 2);
+    assert!(st.meta.contains_key("nothing"));
+    let _ = std::fs::remove_dir_all(dir);
+}
