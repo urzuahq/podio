@@ -672,6 +672,21 @@
       && !b.dataset.override && !b.dataset.overrideRed && !b.dataset.free
       && (want !== "answer" || b.dataset.reply === opt.dataset.reply)) || null;
   }
+  function armOption(opt) {
+    for (const o of document.querySelectorAll(".uk-option[data-state=armed]")) disarmOption(o);
+    const label = $(".uk-option__label", opt) || opt;
+    opt.dataset.label = label.textContent;
+    label.textContent = "Tap again: " + opt.dataset.label;
+    opt.dataset.state = "armed";
+    opt._disarm = setTimeout(() => disarmOption(opt), 4000);
+  }
+  function disarmOption(opt) {
+    clearTimeout(opt._disarm);
+    if (opt.dataset.state !== "armed") return;
+    ($(".uk-option__label", opt) || opt).textContent = opt.dataset.label;
+    delete opt.dataset.state;
+    delete opt.dataset.label;
+  }
   function holdOnPhone() {
     if (!phone.matches) return;
     for (const b of document.querySelectorAll("button.act[data-risky]")) {
@@ -765,6 +780,46 @@
     });
     for (const ev of ["uk-remove", "uk-archive"]) list.addEventListener(ev, (e) => e.preventDefault());
     list.addEventListener("uk-open", (e) => list.openPeek(e.detail.row));
+    // A tapped option sends through the card's own button, as tapping that button would. The
+    // kit's pick only marks the option and waits for Enter, which a phone has no key for.
+    list.addEventListener("click", (e) => {
+      const opt = e.target.closest(".uk-peek__options .uk-option");
+      const row = opt && opt.closest(".uk-session");
+      if (!row) return;
+      e.stopPropagation();
+      const b = pickButton(row, opt);
+      if (!b || b.disabled) {
+        fail("Not sent: " + optionLabel(opt) + (me && me.session ? " isn't available on this card now." : ". Sign in first."));
+        return;
+      }
+      const h = b.closest("uk-hold-button");
+      if (h && phone.matches) {
+        h.scrollIntoView({ block: "center" });
+        notice("Hold the " + optionLabel(opt) + " button to send it.", true);
+        return;
+      }
+      if (b.dataset.confirm && opt.dataset.state !== "armed") {
+        armOption(opt);
+        return;
+      }
+      disarmOption(opt);
+      act(b, true);
+    }, true);
+    // The kit regroups the list on any change inside it, a field's character counter included,
+    // and a regroup re-inserts every row: the field being typed in loses focus and a phone drops
+    // its keyboard. Hold a regroup while a field in the list has focus; run it when focus leaves.
+    if (list.scheduleRegroup) {
+      const regroup = list.scheduleRegroup.bind(list);
+      let later = false;
+      const editing = () => {
+        const a = document.activeElement;
+        return !!a && list.contains(a) && a.matches("textarea, select, input:not([type=checkbox]):not([type=radio])");
+      };
+      list.scheduleRegroup = () => { if (editing()) later = true; else regroup(); };
+      list.addEventListener("focusout", () => setTimeout(() => {
+        if (later && !editing()) { later = false; regroup(); }
+      }, 0));
+    }
     list.addEventListener("click", (e) => {
       const row = e.target.closest(".uk-session");
       if (!row || e.target.closest(".uk-peek, button, a")) return;
