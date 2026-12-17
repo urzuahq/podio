@@ -196,7 +196,7 @@
   }
   let signing = null;
   function signIn() {
-    if (!signing) signing = signInOnce().finally(() => { signing = null; });
+    if (!signing) signing = signInOnce().finally(() => { signing = null; setTimeout(settle, 0); });
     return signing;
   }
   async function signInOnce() {
@@ -833,9 +833,12 @@
   function settle() {
     if (!pending) return;
     const note = $("#stale");
-    if (busy || typing() || undoing()) { if (note) note.hidden = false; return; }
+    if (busy || signing || typing() || undoing() || peeking()) { if (note) note.hidden = false; return; }
     reload();
   }
+  // An item open to read or answer, or a passkey prompt, holds a reload until it closes.
+  const peeking = () => !!document.querySelector("main [data-peek]");
+  setInterval(settle, 3000);
   function onVersion(v) {
     if (!v || v === document.body.dataset.version) return;
     pending = true;

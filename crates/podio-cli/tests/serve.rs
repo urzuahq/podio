@@ -3367,8 +3367,8 @@ fn a_question_row_answers_with_a_number_key_and_enter_and_the_post_waits_out_the
         "a key never overrides: {pick}"
     );
     assert!(
-        js.contains("if (busy || typing() || undoing())"),
-        "a live reload waits out an undo window: {js}"
+        js.contains("if (busy || signing || typing() || undoing() || peeking())"),
+        "a live reload waits out an undo window, a sign-in and an open item: {js}"
     );
 }
 
