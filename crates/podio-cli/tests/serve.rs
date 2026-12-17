@@ -6,7 +6,7 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -34,6 +34,7 @@ echo "${GH_TOKEN:-none} $1 $2" >> "$d/tokens"
 k="$1+$2"
 [ -e "$d/limit.$k" ] && { [ -e "$d/limit.$k.out" ] && cat "$d/limit.$k.out"; cat "$d/limit.$k" >&2; exit 1; }
 case "$1 $2" in "pr merge"|"api -X") date +%s%N >> "$d/writes" ;; esac
+[ "$1 $2" = "pr merge" ] && [ -e "$d/slow-merge" ] && sleep "$(cat "$d/slow-merge")"
 case "$1 $2" in
   "api rate_limit") [ -e "$d/rate.json" ] && { cat "$d/rate.json"; exit 0; }; exit 1 ;;
   "api graphql") case "$*" in *isInMergeQueue*) cat "$d/mergestate.json" ;; *) cat "$d/graphql.json" ;; esac; exit 0 ;;
@@ -80,6 +81,12 @@ exit 0
 
 struct Env {
     dir: PathBuf,
+    /// Brokers started for pages served through them (`PODIO_TEST_BROKER`), killed on drop.
+    brokers: std::cell::RefCell<Vec<std::process::Child>>,
+    /// Serve through brokers whatever `PODIO_TEST_BROKER` says.
+    brokered: std::cell::Cell<bool>,
+    /// More environment for every command this test runs.
+    vars: std::cell::RefCell<Vec<(String, String)>>,
 }
 
 impl Env {
@@ -113,7 +120,12 @@ impl Env {
             json!({"content": cfg}).to_string(),
         )
         .unwrap();
-        let e = Env { dir };
+        let e = Env {
+            dir,
+            brokers: std::cell::RefCell::new(Vec::new()),
+            brokered: std::cell::Cell::new(false),
+            vars: std::cell::RefCell::new(Vec::new()),
+        };
         e.ok("central", &["note", "start"]);
         e.edit(|st| {
             st.meta.insert("answerers".into(), json!([ME]));
@@ -140,6 +152,7 @@ impl Env {
             .env("TMPDIR", self.dir.join("tmp"))
             .env("GIT_CONFIG_GLOBAL", self.dir.join("home/.gitconfig"))
             .env("GIT_CONFIG_NOSYSTEM", "1");
+        c.envs(self.vars.borrow().iter().cloned());
         c
     }
 
@@ -191,11 +204,41 @@ impl Env {
     }
 
     fn serve_args(&self, stderr: Stdio, envs: &[(&str, &str)], more: &[&str]) -> Server {
+        // With PODIO_TEST_BROKER set, every page is served through brokers (spec/page.md, The
+        // broker), with no state root of its own.
+        let brokered = (self.brokered.get() || std::env::var_os("PODIO_TEST_BROKER").is_some())
+            && !more.contains(&"--broker")
+            && !envs.iter().any(|(k, _)| *k == "PODIO_STATE_ROOT");
+        let run = self.dir.join("run");
+        let nowhere = self.dir.join("no-state");
+        let mut extra: Vec<String> = Vec::new();
+        let mut env_extra: Vec<(String, String)> = Vec::new();
+        if brokered {
+            let mut scopes = vec!["t".to_string()];
+            scopes.extend(
+                more.windows(2)
+                    .filter(|w| w[0] == "--tab")
+                    .map(|w| w[1].to_string()),
+            );
+            for sc in scopes {
+                if !run.join(&sc).join("page.sock").exists() {
+                    let (child, _) = broker_for(self, &sc, my_uid());
+                    self.brokers.borrow_mut().push(child);
+                }
+            }
+            extra = vec!["--broker".into(), run.to_string_lossy().into_owned()];
+            env_extra.push((
+                "PODIO_STATE_ROOT".into(),
+                nowhere.to_string_lossy().into_owned(),
+            ));
+        }
         let mut child = self
             .cmd("central")
             .envs(envs.iter().copied())
+            .envs(env_extra)
             .args(["serve", "--port", "0", "--origin", ORIGIN])
             .args(more)
+            .args(extra)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(stderr)
@@ -265,6 +308,10 @@ impl Env {
 
 impl Drop for Env {
     fn drop(&mut self) {
+        for b in self.brokers.borrow_mut().iter_mut() {
+            let _ = b.kill();
+            let _ = b.wait();
+        }
         let _ = fs::remove_dir_all(&self.dir);
     }
 }
@@ -790,11 +837,12 @@ fn a_forged_host_from_loopback_is_refused_for_reads_and_actions() {
 #[test]
 fn a_session_ends_at_its_ttl_on_the_server() {
     let e = Env::new();
-    e.ok("central", &["config", "set", "page.session_ttl", "1s"]);
+    // Long enough that a slow runner still reads the live session first.
+    e.ok("central", &["config", "set", "page.session_ttl", "4s"]);
     let (s, _a) = signed_in(&e);
     let who = s.get("/whoami");
     assert!(who.body["session_expires"].is_string(), "{}", who.text);
-    std::thread::sleep(Duration::from_millis(2100));
+    std::thread::sleep(Duration::from_millis(5100));
     let who = s.get("/whoami");
     assert_eq!(who.body["session"], false, "expired: {}", who.text);
     assert!(who.body["csrf"].is_null());
@@ -6106,6 +6154,9 @@ fn by_default_every_step_up_action_asks_for_a_fresh_assertion() {
 
 #[test]
 fn a_step_up_window_covers_later_actions_on_its_session_and_survives_a_restart() {
+    if windowless() {
+        return;
+    }
     let e = Env::new();
     e.ok("central", &["config", "set", "page.stepup_ttl", "24h"]);
     let ev = e.store().events(None, 0).unwrap();
@@ -6174,6 +6225,9 @@ fn a_step_up_window_lapses_and_the_prompt_comes_back() {
 
 #[test]
 fn a_sign_in_opens_the_window_signing_out_ends_it_and_always_ends_open_ones() {
+    if windowless() {
+        return;
+    }
     let e = Env::new();
     e.ok("central", &["config", "set", "page.stepup_ttl", "24h"]);
     gate_pr(&e, HEAD, 0);
@@ -6253,6 +6307,9 @@ fn a_step_up_window_never_outlives_its_session() {
 
 #[test]
 fn a_step_up_opens_the_window_on_a_session_signed_in_without_one() {
+    if windowless() {
+        return;
+    }
     let e = Env::new();
     gate_pr(&e, HEAD, 0);
     let (s, mut a) = signed_in(&e);
@@ -7669,4 +7726,405 @@ fn every_accepted_action_is_signed_recorded_and_checks_offline() {
         out.lines().take(2).all(|l| !l.contains("problems")),
         "{out}"
     );
+}
+
+/// `podio page broker` for scope t on `<dir>/run/t/page.sock`, admitting `uid`; waits until it
+/// listens.
+fn broker(e: &Env, uid: u32) -> (std::process::Child, PathBuf) {
+    broker_for(e, "t", uid)
+}
+
+fn broker_for(e: &Env, scope: &str, uid: u32) -> (std::process::Child, PathBuf) {
+    let run = e.dir.join("run");
+    fs::create_dir_all(run.join(scope)).unwrap();
+    let sock = run.join(scope).join("page.sock");
+    let mut child = e
+        .cmd("central")
+        .env("PODIO_SCOPE", scope)
+        .args(["page", "broker", "--socket"])
+        .arg(&sock)
+        .args(["--peer-uid", &uid.to_string(), "--public"])
+        .arg(e.dir.join("home/.config/podio/public"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert!(line.contains("listening"), "broker didn't start: {line}");
+    (child, run)
+}
+
+/// A page served through the broker honours no step-up window (spec/page.md, The broker).
+fn windowless() -> bool {
+    std::env::var_os("PODIO_TEST_BROKER").is_some()
+}
+
+fn my_uid() -> u32 {
+    fs::metadata("/proc/self").unwrap().uid()
+}
+
+/// One request to a broker socket as this process; None when it closes without a reply.
+fn ask_broker(sock: &Path, req: &Value) -> Option<Value> {
+    use std::io::Write as _;
+    let mut s = std::os::unix::net::UnixStream::connect(sock).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let _ = writeln!(s, "{req}");
+    let mut line = String::new();
+    BufReader::new(s).read_line(&mut line).ok()?;
+    serde_json::from_str(&line).ok()
+}
+
+#[test]
+fn a_brokered_page_never_opens_a_store_and_the_broker_writes_only_what_the_page_signed() {
+    let e = Env::new();
+    gate_pr(&e, HEAD, 0);
+    e.thread("api", "domain", "here");
+    let plain = add_decision(&e, "Protect tags?");
+    let run = e.dir.join("run");
+    let nowhere = e.dir.join("no-state");
+    let nowhere = nowhere.to_str().unwrap();
+    // The broker listens before the page opens its scope. It reads the public folder, which
+    // the page fills as it starts, on every write.
+    let (mut b, _) = broker(&e, my_uid());
+    let mut s = e.serve_args(
+        Stdio::inherit(),
+        &[("PODIO_STATE_ROOT", nowhere)],
+        &["--broker", run.to_str().unwrap()],
+    );
+    let mut a = authenticator();
+    let code = e.ok("central", &["page", "passkeys", "--enroll-code"]);
+    let r = s.enroll(&mut a, code["code"].as_str());
+    assert_eq!(r.status, 200, "{}", r.text);
+    let r = s.sign_in(&mut a);
+    assert_eq!(r.status, 200, "{}", r.text);
+
+    let card = s.card_id("pr:o/r#7");
+    let body = json!({"subject": "pr:o/r#7", "head": HEAD, "card": card});
+    let r = s.post("/approve", s.step_up(&mut a, "/approve", &body));
+    assert_eq!(r.status, 200, "{}", r.text);
+    let r = s.post("/answer", json!({"id": plain, "reply": "yes"}));
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert!(
+        !Path::new(nowhere).exists(),
+        "the page made a state root of its own"
+    );
+    let st = e.state();
+    let d = st
+        .list(Collection::Decisions)
+        .iter()
+        .find(|d| d["id"] == plain)
+        .cloned()
+        .unwrap();
+    assert_eq!(
+        (d["answer"].as_str(), d["by"].as_str()),
+        (Some("yes"), Some(ME))
+    );
+    let o = e.run("central", &["page", "verify"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stdout));
+    assert_eq!(String::from_utf8_lossy(&o.stdout).lines().count(), 2);
+
+    // Anyone else's write is refused: no envelope, an envelope the page didn't sign, or the
+    // page's own envelope stretched to a person's write.
+    let sock = run.join("t/page.sock");
+    let patch = json!({"op": "patch", "actor": format!("user/{ME}"),
+        "patch": {"colls": {}, "meta": {"note": {"before": "x", "after": 1}}}});
+    let r = ask_broker(&sock, &patch).unwrap();
+    assert!(r["error"].as_str().unwrap().contains("refused"), "{r}");
+    let events = e.store().events(Some("page.action"), 0).unwrap();
+    let mut forged = patch.clone();
+    forged["envelope"] = events[1].payload.clone();
+    forged["envelope"]["login"] = json!("someone");
+    let r = ask_broker(&sock, &forged).unwrap();
+    assert!(r["error"].as_str().unwrap().contains("refused"), "{r}");
+    // A real approve's envelope doesn't let a write as kit/page through.
+    let mut stretched = patch;
+    stretched["actor"] = json!("kit/page");
+    stretched["envelope"] = events[0].payload.clone();
+    let r = ask_broker(&sock, &stretched).unwrap();
+    assert!(r["error"].as_str().unwrap().contains("refused"), "{r}");
+    // A page action recorded with another's envelope is refused.
+    let mixed = json!({"op": "event", "actor": format!("user/{ME}"), "kind": "page.action",
+        "payload": events[1].payload, "envelope": events[0].payload});
+    let r = ask_broker(&sock, &mixed).unwrap();
+    assert!(r["error"].as_str().unwrap().contains("refused"), "{r}");
+    // A page action recorded twice is refused, and no second copy lands.
+    let replay = json!({"op": "event", "actor": format!("user/{ME}"), "kind": "page.action",
+        "payload": events[1].payload, "envelope": events[1].payload});
+    let r = ask_broker(&sock, &replay).unwrap();
+    assert!(
+        r["error"].as_str().unwrap().contains("already recorded"),
+        "{r}"
+    );
+    assert_eq!(
+        e.store().events(Some("page.action"), 0).unwrap().len(),
+        events.len()
+    );
+    let _ = b.kill();
+    let _ = b.wait();
+
+    // A broker for another uid closes the connection before reading anything.
+    let _ = fs::remove_file(&sock);
+    let (mut other, _) = broker(&e, my_uid() + 1);
+    assert_eq!(ask_broker(&sock, &json!({"op": "scope"})), None);
+    let _ = other.kill();
+    let _ = other.wait();
+}
+
+#[test]
+fn a_brokered_page_never_carries_out_a_queued_merge_its_person_did_not_sign() {
+    let e = Env::new();
+    e.brokered.set(true);
+    let (_s, _a, id) = queued_merge(&e);
+    let genuine = rate_held(&e, id);
+    assert!(genuine["envelope"]["assertion"].is_object(), "{genuine}");
+    // An agent plants a held merge of another PR, carrying the person's genuine envelope.
+    let other_head = "d".repeat(40);
+    let planted = merge_todo(&e, 8, &other_head, "standard", &json!({}));
+    let mut fake = genuine;
+    fake["head"] = json!(other_head);
+    fake["card"] = json!(format!("todo:{planted}"));
+    fake["retry_at"] = json!("2026-01-01T00:00:00+00:00");
+    e.edit(|st| {
+        let t = st
+            .list_mut(Collection::Todos)
+            .iter_mut()
+            .find(|t| t["id"] == planted)
+            .unwrap();
+        t["merge"]["rate_limited"] = fake.clone();
+    });
+    lift_limits(&e);
+    fs::remove_file(e.dir.join("gh/rate.json")).unwrap();
+    // The person's own queued merge goes through once the limit lifts; the planted one never.
+    assert!(
+        eventually(|| todo_of(&e, id)["done_at"].is_string()),
+        "{}",
+        todo_of(&e, id)
+    );
+    std::thread::sleep(Duration::from_secs(3));
+    let calls = e.gh_calls();
+    assert!(
+        !calls
+            .lines()
+            .any(|l| l.starts_with("pr merge") && l.contains("pull/8")),
+        "{calls}"
+    );
+    assert!(todo_of(&e, planted)["done_at"].is_null());
+}
+
+#[test]
+fn a_brokered_page_never_retries_a_merge_with_an_override_its_person_did_not_sign() {
+    let e = Env::new();
+    e.brokered.set(true);
+    let (_s, _a, id) = queued_merge(&e);
+    let genuine = rate_held(&e, id);
+    assert_ne!(genuine["override"], true, "{genuine}");
+    // An agent turns the person's held merge into a merge over red checks.
+    e.edit(|st| {
+        let t = st
+            .list_mut(Collection::Todos)
+            .iter_mut()
+            .find(|t| t["id"] == id)
+            .unwrap();
+        t["merge"]["rate_limited"]["override"] = json!(true);
+    });
+    lift_limits(&e);
+    fs::remove_file(e.dir.join("gh/rate.json")).unwrap();
+    std::thread::sleep(Duration::from_secs(4));
+    let calls = e.gh_calls();
+    assert!(!calls.contains("pr merge"), "{calls}");
+    assert!(todo_of(&e, id)["done_at"].is_null());
+}
+
+#[test]
+fn a_brokered_page_never_applies_an_always_allow_rule_to_a_class_its_person_did_not_sign() {
+    let e = Env::new();
+    e.brokered.set(true);
+    github_pr(&e, HEAD, "REVIEW_REQUIRED", false);
+    red_check(&e);
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({"approve_only": true}));
+    let other = merge_todo(&e, 8, HEAD, "routine", &json!({"approve_only": true}));
+    let (s, mut a) = signed_in_with(&e, &[("PODIO_MERGE_WATCH_EVERY", "1")]);
+    allow_of(&s, id);
+    let r = s.post(
+        "/security/set",
+        s.step_up(&mut a, "/security/set", &allow_body()),
+    );
+    assert_eq!(r.status, 200, "{}", r.text);
+    // The rule's record, with the person's envelope, moved to another class.
+    let path = e.dir.join("home/.config/podio/security.json");
+    let mut doc = security_file(&e);
+    let allow = &mut doc["scopes"]["t"]["approvals.allow"];
+    let mut moved = allow["approve.standard"].take();
+    assert!(moved["envelope"].is_object(), "{moved}");
+    moved["class"] = json!("routine");
+    moved["rule"] = json!(RULE_STANDARD.replace("standard", "routine"));
+    allow["approve.routine"] = moved;
+    allow.as_object_mut().unwrap().remove("approve.standard");
+    fs::write(&path, doc.to_string()).unwrap();
+    fs::remove_file(e.dir.join("gh/checks.json")).unwrap();
+    std::thread::sleep(Duration::from_secs(4));
+    let calls = e.gh_calls();
+    assert!(!calls.contains("event=APPROVE"), "{calls}");
+    assert!(todo_of(&e, other)["done_at"].is_null());
+    assert!(todo_of(&e, id)["done_at"].is_null());
+}
+
+#[test]
+fn a_brokered_action_that_runs_past_the_window_still_makes_its_last_writes() {
+    let e = Env::new();
+    e.brokered.set(true);
+    // A two-second window, and a merge GitHub takes three seconds over.
+    e.vars
+        .borrow_mut()
+        .push(("PODIO_ENVELOPE_FRESH".into(), "2".into()));
+    fs::write(e.dir.join("gh/slow-merge"), "3").unwrap();
+    github_pr(&e, HEAD, "APPROVED", true);
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+    e.thread("api", "domain", "here");
+    let (s, mut a) = signed_in(&e);
+    checked_card(&s, &format!("todo:{id}"));
+    let body = merge_body(&s, id, HEAD, false);
+    let r = s.post("/merge", s.step_up(&mut a, "/merge", &body));
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert!(
+        todo_of(&e, id)["done_at"].is_string(),
+        "{}",
+        todo_of(&e, id)
+    );
+    // The action is recorded once, as the person signed it, though written late.
+    let actions = e.store().events(Some("page.action"), 0).unwrap();
+    let merges: Vec<_> = actions
+        .iter()
+        .filter(|x| x.payload["kind"] == "merge")
+        .collect();
+    assert_eq!(merges.len(), 1, "{actions:?}");
+    assert!(merges[0].payload["assertion"].is_object());
+}
+
+#[test]
+fn a_page_action_sent_twice_at_once_is_recorded_once() {
+    let e = Env::new();
+    e.brokered.set(true);
+    github_pr(&e, HEAD, "APPROVED", true);
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+    e.thread("api", "domain", "here");
+    let (s, mut a) = signed_in(&e);
+    checked_card(&s, &format!("todo:{id}"));
+    let body = merge_body(&s, id, HEAD, false);
+    assert_eq!(
+        s.post("/merge", s.step_up(&mut a, "/merge", &body)).status,
+        200
+    );
+    // Take the merge's record back out, then send it from many connections at once.
+    let db = rusqlite::Connection::open(e.dir.join("state/t/state.db")).unwrap();
+    let (row, payload): (i64, String) = db
+        .query_row(
+            "SELECT id, payload FROM events WHERE kind = 'page.action' ORDER BY id DESC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    db.execute("DELETE FROM events WHERE id = ?1", [row])
+        .unwrap();
+    let env: Value = serde_json::from_str(&payload).unwrap();
+    let sock = e.dir.join("run/t/page.sock");
+    let req = json!({"op": "event", "actor": format!("user/{ME}"), "kind": "page.action",
+        "payload": env, "envelope": env});
+    let answers: Vec<Value> = (0..8)
+        .map(|_| {
+            let (sock, req) = (sock.clone(), req.clone());
+            std::thread::spawn(move || ask_broker(&sock, &req).unwrap())
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .map(|h| h.join().unwrap())
+        .collect();
+    assert_eq!(
+        answers.iter().filter(|r| r.get("ok").is_some()).count(),
+        1,
+        "{answers:?}"
+    );
+    let again: Vec<_> = e
+        .store()
+        .events(Some("page.action"), 0)
+        .unwrap()
+        .into_iter()
+        .filter(|x| x.payload["nonce"] == env["nonce"])
+        .collect();
+    assert_eq!(again.len(), 1);
+}
+
+/// A merge whose GitHub call takes `secs`, under the given windows, through brokers.
+fn slow_brokered_merge(
+    e: &Env,
+    fresh: &str,
+    max_action: &str,
+    secs: &str,
+) -> (Server, WebauthnAuthenticator<SoftPasskey>, i64) {
+    e.brokered.set(true);
+    e.vars.borrow_mut().extend([
+        ("PODIO_ENVELOPE_FRESH".to_string(), fresh.to_string()),
+        (
+            "PODIO_ENVELOPE_MAX_ACTION".to_string(),
+            max_action.to_string(),
+        ),
+    ]);
+    fs::write(e.dir.join("gh/slow-merge"), secs).unwrap();
+    github_pr(e, HEAD, "APPROVED", true);
+    let id = merge_todo(e, 7, HEAD, "standard", &json!({}));
+    e.thread("api", "domain", "here");
+    let (s, a) = signed_in(e);
+    checked_card(&s, &format!("todo:{id}"));
+    (s, a, id)
+}
+
+fn merge_actions(e: &Env) -> usize {
+    e.store()
+        .events(Some("page.action"), 0)
+        .unwrap()
+        .iter()
+        .filter(|x| x.payload["kind"] == "merge")
+        .count()
+}
+
+#[test]
+fn a_brokered_action_writes_nothing_past_its_longest_run_even_with_its_passkey_enrolled() {
+    let e = Env::new();
+    // Continuations go on for at most 3 seconds; GitHub takes 5.
+    let (s, mut a, id) = slow_brokered_merge(&e, "2", "3", "5");
+    let body = merge_body(&s, id, HEAD, false);
+    let _ = s.post("/merge", s.step_up(&mut a, "/merge", &body));
+    assert!(e.gh_calls().contains("pr merge"));
+    assert!(todo_of(&e, id)["done_at"].is_null(), "{}", todo_of(&e, id));
+    assert_eq!(merge_actions(&e), 0);
+}
+
+#[test]
+fn a_brokered_action_finishes_though_its_passkey_is_removed_while_it_runs() {
+    let e = Env::new();
+    let (s, mut a, id) = slow_brokered_merge(&e, "2", "60", "3");
+    let body = merge_body(&s, id, HEAD, false);
+    // Once the action is under way, the passkey that signed it is published as removed.
+    let public = e.dir.join("home/.config/podio/public/passkeys.json");
+    let remover = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(1500));
+        let mut list: Value = serde_json::from_str(&fs::read_to_string(&public).unwrap()).unwrap();
+        for p in list.as_array_mut().unwrap() {
+            p["removed"] = json!(true);
+        }
+        fs::write(&public, list.to_string()).unwrap();
+    });
+    let r = s.post("/merge", s.step_up(&mut a, "/merge", &body));
+    remover.join().unwrap();
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert!(
+        todo_of(&e, id)["done_at"].is_string(),
+        "{}",
+        todo_of(&e, id)
+    );
+    assert_eq!(merge_actions(&e), 1);
 }

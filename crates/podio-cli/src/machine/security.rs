@@ -404,6 +404,9 @@ fn py(v: &Value) -> String {
 }
 
 fn scopes_with_state() -> Vec<String> {
+    if let Some(reach) = crate::web::broker::scopes() {
+        return reach;
+    }
     let Ok(root) = crate::paths::state_root() else {
         return Vec::new();
     };

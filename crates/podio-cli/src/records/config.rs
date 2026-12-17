@@ -134,6 +134,16 @@ fn policy_of(meta: &Map<String, Value>) -> Map<String, Value> {
 /// The page server runs it in the transaction that records an answer; `podio policy` and
 /// `podio build` run it too, so an answer another server recorded still takes effect.
 pub(crate) fn apply_page_policies(st: &mut State, scope_dir: &std::path::Path) -> Res<Vec<Value>> {
+    apply_page_policies_of(st, scope_dir, None)
+}
+
+/// As `apply_page_policies`, for the decision `only` alone when given: a page served through
+/// the broker applies just the answer the person signed, never one it finds in the store.
+pub(crate) fn apply_page_policies_of(
+    st: &mut State,
+    scope_dir: &std::path::Path,
+    only: Option<&Value>,
+) -> Res<Vec<Value>> {
     let allowed = st.meta.get("answerers").cloned().unwrap_or(json!([]));
     let allowed = allowed.as_array().cloned().unwrap_or_default();
     let mut due: Vec<(String, Value)> = st
@@ -145,6 +155,7 @@ pub(crate) fn apply_page_policies(st: &mut State, scope_dir: &std::path::Path) -
                 && !is_set(x.get("free"))
                 && !is_set(x.get("applied_at"))
                 && allowed.contains(x.get("by").unwrap_or(&Value::Null))
+                && only.is_none_or(|o| x.get("id") == Some(o))
         })
         .map(|x| {
             (

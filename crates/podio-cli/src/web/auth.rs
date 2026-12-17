@@ -207,6 +207,7 @@ impl Files {
                     login: c.login,
                     rp_id: c.rp_id,
                     key,
+                    removed: false,
                 })
             })
             .collect()

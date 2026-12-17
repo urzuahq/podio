@@ -117,9 +117,10 @@ pub(super) fn set(
                     json!({"error": "the rule changed; reload the page", "rule": want}),
                 );
             }
-            let record = json!({"kind": "approve", "class": class, "rule": want, "by": login,
+            let mut record = json!({"kind": "approve", "class": class, "rule": want, "by": login,
                                 "as": me, "at": now(), "auth": su.auth(),
                                 "stepup_passkey": su.credential});
+            super::broker::hold(&mut record);
             match security::put_allow(scope, rule, Some(record.clone())) {
                 Ok(old) => (old, record, su.auth()),
                 Err(e) => return no(500, e),
@@ -252,6 +253,21 @@ pub(super) fn watch(app: &App, did: &mut Vec<Value>) {
         }
         let by = py_str(rule.get("by"));
         let key = format!("{ALLOW_PREFIX}approve.{class}");
+        // The person signed this very rule: its class's key, turned on.
+        let signed = |a: &Value| a["key"] == key.as_str() && a["value"] == "on";
+        let expect = super::broker::Expect {
+            scope: &app.scope,
+            kinds: super::broker::RULES,
+            task: None,
+            action: &signed,
+        };
+        let _on = match super::broker::on_behalf(rule, &by, &expect) {
+            Ok(g) => g,
+            Err(why) => {
+                eprintln!("podio serve: not approving task {id} by rule: {why}");
+                continue;
+            }
+        };
         let stamp = stamp(&key);
         // An attempt that didn't approve is retried every 4 watch periods (two minutes live).
         if !merge::due(

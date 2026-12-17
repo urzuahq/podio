@@ -42,11 +42,17 @@ impl Ctx {
         if std::env::var_os("PODIO_READ_ONLY").is_some_and(|v| !v.is_empty()) {
             return self.open_read_only();
         }
+        if let Some(s) = crate::web::broker::open(self.scope()?, false) {
+            return s;
+        }
         Store::open(self.store_path()?, self.scope()?).map_err(|e| e.to_string())
     }
 
     /// Opens without creating, so a read never makes an empty store.
     pub(crate) fn open_read_only(&self) -> Result<Store, String> {
+        if let Some(s) = crate::web::broker::open(self.scope()?, true) {
+            return s;
+        }
         let path = self.store_path()?;
         if !path.exists() {
             return Err(format!("no store at {}", path.display()));

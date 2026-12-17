@@ -14,7 +14,7 @@ use axum::Router;
 use serde_json::{json, Value};
 
 use super::auth::{self, Site};
-use super::{actions, envelope, gates, merge, render, security, App};
+use super::{actions, broker, envelope, gates, merge, render, security, App};
 use crate::records::clock;
 
 const BODY_LIMIT: usize = 16 * 1024;
@@ -463,20 +463,30 @@ fn handle(app: &App, method: &Method, path: &str, h: &HeaderMap, body: &[u8]) ->
         } else {
             None
         };
+        let signed = stepped.as_ref().and_then(|s| s.signed.as_ref());
+        let env = match envelope::prepare(app, &site.origin_text(), &login, path, &body, signed) {
+            Ok(e) => e,
+            Err(e) => return refuse(500, &e),
+        };
+        let acting = broker::acting(env.clone());
         let (status, out) = security::set(app, &login, &body, live.is_some(), stepped.as_ref());
         eprintln!("podio serve: {path} by {login}: {status}");
         if status == 200 {
-            let signed = stepped.as_ref().and_then(|s| s.signed.as_ref());
-            envelope::record(app, &site.origin_text(), &login, path, &body, signed);
+            envelope::record(app, &login, &env);
             app.rebuild(false);
         }
+        drop(acting);
         return reply(status, &out);
     }
     if session.is_none()
         && security::sessionless(app, path)
         && !body.as_object().is_some_and(|o| o.contains_key("stepup"))
     {
-        let action = body.clone();
+        let env = match envelope::prepare(app, &site.origin_text(), &login, path, &body, None) {
+            Ok(e) => e,
+            Err(e) => return refuse(500, &e),
+        };
+        let acting = broker::acting(env.clone());
         let body = with_card(body, card);
         let (status, out) = match path {
             "/answer" => actions::answer(app, &login, &body, None, "none"),
@@ -484,8 +494,9 @@ fn handle(app: &App, method: &Method, path: &str, h: &HeaderMap, body: &[u8]) ->
         };
         eprintln!("podio serve: {path} by {login} (no session): {status}");
         if matches!(status, 200 | 202) {
-            envelope::record(app, &site.origin_text(), &login, path, &action, None);
+            envelope::record(app, &login, &env);
         }
+        drop(acting);
         if matches!(status, 200 | 202 | 409) {
             app.rebuild(false);
         }
@@ -522,22 +533,31 @@ fn handle(app: &App, method: &Method, path: &str, h: &HeaderMap, body: &[u8]) ->
     let sent = body.as_object_mut().and_then(|o| o.remove("stepup"));
     let stepped = if auth::needs_step_up(path) || (path == "/answer" && sent.is_some()) {
         let target = auth::Target { path, body: &body };
-        // A merge past red checks and a batch approval never ride the window, nor open one.
+        // A merge past red checks and a batch approval never ride the window, nor open one; nor
+        // does any action of a page served through the broker, which writes only what the
+        // person's passkey signed (spec/page.md, The broker).
         let window = session.as_ref().filter(|_| {
-            !(path == "/approve-batch" || path == "/merge" && body.get("override_red").is_some())
+            !(broker::enabled()
+                || path == "/approve-batch"
+                || path == "/merge" && body.get("override_red").is_some())
         });
         match step_up(app, sent, &site, &login, &token, target, now, window) {
             Ok(s) => Some(s),
             Err(r) => return r,
         }
-    } else if path == "/answer" {
+    } else if path == "/answer" && !broker::enabled() {
         session
             .as_ref()
             .and_then(|s| s.window(now, stepup_ttl(app)))
     } else {
         None
     };
-    let action = body.clone();
+    let signed = stepped.as_ref().and_then(|s| s.signed.as_ref());
+    let env = match envelope::prepare(app, &site.origin_text(), &login, path, &body, signed) {
+        Ok(e) => e,
+        Err(e) => return refuse(500, &e),
+    };
+    let acting = broker::acting(env.clone());
     let body = with_card(body, card);
     let (status, out) = match (path, &stepped) {
         ("/answer", su) => actions::answer(app, &login, &body, su.as_ref(), "passkey"),
@@ -557,9 +577,9 @@ fn handle(app: &App, method: &Method, path: &str, h: &HeaderMap, body: &[u8]) ->
     };
     eprintln!("podio serve: {path} by {login}: {status}");
     if matches!(status, 200 | 202) {
-        let signed = stepped.as_ref().and_then(|s| s.signed.as_ref());
-        envelope::record(app, &site.origin_text(), &login, path, &action, signed);
+        envelope::record(app, &login, &env);
     }
+    drop(acting);
     if matches!(status, 200 | 202 | 409) {
         app.rebuild(matches!(
             path,

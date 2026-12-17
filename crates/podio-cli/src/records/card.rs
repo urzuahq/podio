@@ -1443,6 +1443,7 @@ fn apply_on(
         return Err(format!("commit failed:\n{err}"));
     }
     let refspec = format!("HEAD:refs/heads/{}", p.branch);
+    crate::web::broker::room_for_push()?;
     let (ok, _, err) = git(
         &wt.dir,
         &["push", "--quiet", "--no-verify", "origin", &refspec],

@@ -42,6 +42,7 @@ ed25519-dalek.workspace = true
 yaml_serde.workspace = true
 
 [dev-dependencies]
+rusqlite.workspace = true
 sha2.workspace = true
 webauthn-authenticator-rs.workspace = true
 

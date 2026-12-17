@@ -138,6 +138,8 @@ pub(crate) struct PublicPasskey {
     pub rp_id: String,
     /// The passkey's COSE public key, as webauthn-rs serialises it.
     pub key: Value,
+    /// Removed since: what it signed still verifies, but nothing new acts on it.
+    pub removed: bool,
 }
 
 /// Where verifiers read the page's keys: the install record's `public_dir`, else
@@ -242,6 +244,7 @@ pub(crate) fn read_public(dir: &Path) -> Public {
                 login: p["login"].as_str()?.to_string(),
                 rp_id: p["rp_id"].as_str()?.to_string(),
                 key: p.get("key")?.clone(),
+                removed: p["removed"] == true,
             })
         })
         .collect();
@@ -261,43 +264,46 @@ pub(crate) fn assertion_of(c: &webauthn_rs::prelude::PublicKeyCredential) -> Val
     })
 }
 
-/// Signs one accepted action and appends it to the scope's store as a `page.action` event. With
-/// `signed`, the core and assertion of a fresh step-up; else a core made now.
-pub(crate) fn record(
+/// The envelope for one action, signed before it runs: with `signed`, the core and assertion of
+/// a fresh step-up; else a core made now.
+pub(crate) fn prepare(
     app: &super::App,
     origin: &str,
     login: &str,
     path: &str,
     action: &Value,
     signed: Option<&(Value, Value)>,
-) {
-    let res = (|| {
-        let (core, assertion) = if let Some((core, assertion)) = signed {
-            (core.clone(), Some(assertion.clone()))
-        } else {
-            let at = crate::records::clock::iso(crate::records::clock::now_secs());
-            let nonce = nonce()?;
-            let core = Core {
-                scope: &app.scope,
-                kind: path.trim_start_matches('/'),
-                login,
-                origin,
-                at: &at,
-                nonce: &nonce,
-                action,
-            }
-            .value();
-            (core, None)
-        };
-        let env = envelope(&core, app.page_key.sign(&core)?, assertion);
+) -> Result<Value, String> {
+    let (core, assertion) = if let Some((core, assertion)) = signed {
+        (core.clone(), Some(assertion.clone()))
+    } else {
+        let at = crate::records::clock::iso(crate::records::clock::now_secs());
+        let nonce = nonce()?;
+        let core = Core {
+            scope: &app.scope,
+            kind: path.trim_start_matches('/'),
+            login,
+            origin,
+            at: &at,
+            nonce: &nonce,
+            action,
+        }
+        .value();
+        (core, None)
+    };
+    Ok(envelope(&core, app.page_key.sign(&core)?, assertion))
+}
+
+/// Appends an accepted action's envelope to the scope's store as a `page.action` event.
+pub(crate) fn record(app: &super::App, login: &str, env: &Value) {
+    let res = app.ctx.open().and_then(|store| {
         let actor = podio_state::Actor::User(login.to_string());
-        let store = app.ctx.open()?;
         store
-            .append_event(&actor, EVENT, core["nonce"].as_str(), &env)
+            .append_event(&actor, EVENT, env["nonce"].as_str(), env)
             .map_err(|e| e.to_string())
-    })();
+    });
     if let Err(e) = res {
-        eprintln!("podio serve: can't record {path} by {login}: {e}");
+        eprintln!("podio serve: can't record {} by {login}: {e}", env["kind"]);
     }
 }
 
@@ -354,14 +360,22 @@ pub(crate) fn check_assertion(env: &Value, public: &Public) -> &'static str {
     let Some(a) = env.get("assertion").filter(|a| a.is_object()) else {
         return "none";
     };
-    if assertion_holds(env, a, public).is_some() {
+    if assertion_holds(env, a, public, false).is_some() {
         "ok"
     } else {
         "bad"
     }
 }
 
-fn assertion_holds(env: &Value, a: &Value, public: &Public) -> Option<()> {
+/// Whether the person's assertion verifies with a passkey that is still enrolled: the check
+/// before the page acts on an envelope later (spec/page.md, The broker).
+pub(crate) fn assertion_live(env: &Value, public: &Public) -> bool {
+    env.get("assertion")
+        .filter(|a| a.is_object())
+        .is_some_and(|a| assertion_holds(env, a, public, true).is_some())
+}
+
+fn assertion_holds(env: &Value, a: &Value, public: &Public, live: bool) -> Option<()> {
     let core = core_of(env);
     let bytes = |k: &str| B64.decode(a[k].as_str()?).ok();
     let (cred, ad, cdj, sig) = (
@@ -379,10 +393,9 @@ fn assertion_holds(env: &Value, a: &Value, public: &Public) -> Option<()> {
     {
         return None;
     }
-    let pk = public
-        .passkeys
-        .iter()
-        .find(|p| p.id == cred && Some(p.login.as_str()) == core["login"].as_str())?;
+    let pk = public.passkeys.iter().find(|p| {
+        p.id == cred && Some(p.login.as_str()) == core["login"].as_str() && !(live && p.removed)
+    })?;
     // rpId hash, then flags: user present (0x01) and user verified (0x04).
     if ad.len() < 37 || ad[..32] != Sha256::digest(pk.rp_id.as_bytes())[..] {
         return None;
