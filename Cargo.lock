@@ -1243,6 +1243,7 @@ dependencies = [
  "tokio",
  "webauthn-authenticator-rs",
  "webauthn-rs",
+ "webauthn-rs-core",
  "yaml_serde",
 ]
 

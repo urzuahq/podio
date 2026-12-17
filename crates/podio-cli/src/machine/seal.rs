@@ -53,6 +53,10 @@ pub(crate) struct Install {
     /// connection only from a socket this uid owns.
     #[serde(default)]
     pub proxy_uid: Option<u32>,
+    /// Where the isolated page publishes its public keys for verifiers (spec/page.md, Signed page
+    /// actions): its own, readable by all.
+    #[serde(default)]
+    pub public_dir: Option<PathBuf>,
 }
 
 /// What a check needs to know about this machine, as this user sees it.
@@ -457,6 +461,7 @@ mod tests {
             credentials: vec!["/var/lib/podio-page/.config/gh/hosts.yml".into()],
             repos: vec![],
             proxy_uid: Some(0),
+            public_dir: None,
         };
         let mut owners: BTreeMap<PathBuf, u32> =
             install.tools.values().map(|p| (p.clone(), 0)).collect();
@@ -536,6 +541,7 @@ mod tests {
             credentials: vec![],
             repos: vec![],
             proxy_uid: Some(0),
+            public_dir: None,
         };
         let fake = Fake {
             uid: 1000,

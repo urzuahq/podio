@@ -74,6 +74,13 @@ pub(crate) enum Verb {
         #[arg(long, conflicts_with = "remove")]
         enroll_code: bool,
     },
+    /// Check every action the page recorded against the keys in its public folder, one JSON line
+    /// each; exits 1 if any doesn't verify.
+    Verify {
+        /// Only actions recorded at or after this RFC 3339 time.
+        #[arg(long, value_name = "RFC3339")]
+        since: Option<String>,
+    },
 }
 
 pub(super) fn run(verb: Verb, ctx: &Ctx) -> Res {
@@ -84,6 +91,7 @@ pub(super) fn run(verb: Verb, ctx: &Ctx) -> Res {
             json,
             enroll_code,
         } => crate::web::passkeys(ctx, remove.as_deref(), json, enroll_code).or_else(die),
+        Verb::Verify { since } => crate::web::verify(ctx, since.as_deref()).or_else(die),
     }
 }
 

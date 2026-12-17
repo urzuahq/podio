@@ -153,6 +153,9 @@ pub(crate) fn page_of(unit: &str, exec_start: &str) -> Result<Option<Page>> {
     }))
 }
 
+/// Where the isolated page publishes its public keys (spec/page.md, Signed page actions).
+const PUBLIC_DIR: &str = "/var/lib/podio-page-public";
+
 /// The install record the script writes, with `__PAGE_UID__` for the uid useradd gives and
 /// `__PROXY_UID__` for the running tailscaled's.
 fn record(plan: &Plan) -> String {
@@ -173,6 +176,7 @@ fn record(plan: &Plan) -> String {
         "merging_logins": plan.merging_logins,
         "credentials": [home.join(".config/gh/hosts.yml")],
         "repos": plan.repos,
+        "public_dir": PUBLIC_DIR,
     });
     serde_json::to_string_pretty(&doc)
         .unwrap_or_default()
@@ -196,13 +200,14 @@ fn unit(plan: &Plan, page: &Page) -> String {
 [Service]\nUser={user}\nGroup={user}\nEnvironment=HOME={home}\nEnvironment=PATH=/usr/local/bin:/usr/bin:/bin\n{env}\
 ExecStart=/usr/local/bin/podio serve {args} --isolated\nRestart=on-failure\nRestartSec=5\n\
 WorkingDirectory={home}\nNoNewPrivileges=yes\nPrivateTmp=yes\nProtectSystem=strict\nProtectHome=read-only\n\
-ReadWritePaths={home} {stores}\n\n\
+ReadWritePaths={home} {public} {stores}\n\n\
 [Install]\nWantedBy=multi-user.target\n",
         scope = page.scopes[0],
         user = plan.page_user,
         home = plan.page_home.display(),
         args = page.args.join(" "),
         stores = stores.join(" "),
+        public = PUBLIC_DIR,
     )
 }
 
@@ -304,6 +309,10 @@ pub(crate) fn script(plan: &Plan) -> Result<String> {
         &format!("[ \"$(getent passwd {user} | cut -d: -f6)\" = {home} ] || {{ echo \"{user} exists with another home; its home must be {home}\" >&2; exit 1; }}"),
     );
     ln(&mut s, &format!("install -d -o {user} -g {user} -m 700 {home} {home}/.config {home}/.config/podio {home}/.config/gh {home}/repos"));
+    ln(
+        &mut s,
+        &format!("install -d -o {user} -g {user} -m 755 {PUBLIC_DIR}"),
+    );
     ln(&mut s, "");
     ln(
         &mut s,
@@ -683,7 +692,9 @@ mod tests {
             "\"merging_logins\": [\n    \"person\"\n  ]",
             "User=podio-page",
             "ExecStart=/usr/local/bin/podio serve acme --port 8782 --origin https://box:18782 --tab other --isolated",
-            "ReadWritePaths=/var/lib/podio-page /home/agent/.local/share/orchestration/acme /home/agent/.local/share/orchestration/other",
+            "install -d -o podio-page -g podio-page -m 755 /var/lib/podio-page-public",
+            "\"public_dir\": \"/var/lib/podio-page-public\"",
+            "ReadWritePaths=/var/lib/podio-page /var/lib/podio-page-public /home/agent/.local/share/orchestration/acme /home/agent/.local/share/orchestration/other",
             "systemctl --user --machine=agent@ disable --now orchestration-status-acme.service",
             "systemctl enable podio-page-acme.service",
         ] {

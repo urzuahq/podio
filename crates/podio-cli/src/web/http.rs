@@ -14,7 +14,7 @@ use axum::Router;
 use serde_json::{json, Value};
 
 use super::auth::{self, Site};
-use super::{actions, gates, merge, render, security, App};
+use super::{actions, envelope, gates, merge, render, security, App};
 use crate::records::clock;
 
 const BODY_LIMIT: usize = 16 * 1024;
@@ -462,6 +462,8 @@ fn handle(app: &App, method: &Method, path: &str, h: &HeaderMap, body: &[u8]) ->
         let (status, out) = security::set(app, &login, &body, live.is_some(), stepped.as_ref());
         eprintln!("podio serve: {path} by {login}: {status}");
         if status == 200 {
+            let signed = stepped.as_ref().and_then(|s| s.signed.as_ref());
+            envelope::record(app, &site.origin_text(), &login, path, &body, signed);
             app.rebuild(false);
         }
         return reply(status, &out);
@@ -470,12 +472,16 @@ fn handle(app: &App, method: &Method, path: &str, h: &HeaderMap, body: &[u8]) ->
         && security::sessionless(app, path)
         && !body.as_object().is_some_and(|o| o.contains_key("stepup"))
     {
+        let action = body.clone();
         let body = with_card(body, card);
         let (status, out) = match path {
             "/answer" => actions::answer(app, &login, &body, None, "none"),
             _ => actions::todo(app, &login, &body, "none"),
         };
         eprintln!("podio serve: {path} by {login} (no session): {status}");
+        if matches!(status, 200 | 202) {
+            envelope::record(app, &site.origin_text(), &login, path, &action, None);
+        }
         if matches!(status, 200 | 202 | 409) {
             app.rebuild(false);
         }
@@ -501,6 +507,8 @@ fn handle(app: &App, method: &Method, path: &str, h: &HeaderMap, body: &[u8]) ->
                 path: target,
                 body: &action,
             },
+            &app.scope,
+            now,
         ) {
             Ok((attempt, opts)) => reply(200, &json!({"attempt": attempt, "options": opts})),
             Err(e) => auth_failed(&e),
@@ -525,6 +533,7 @@ fn handle(app: &App, method: &Method, path: &str, h: &HeaderMap, body: &[u8]) ->
     } else {
         None
     };
+    let action = body.clone();
     let body = with_card(body, card);
     let (status, out) = match (path, &stepped) {
         ("/answer", su) => actions::answer(app, &login, &body, su.as_ref(), "passkey"),
@@ -543,6 +552,10 @@ fn handle(app: &App, method: &Method, path: &str, h: &HeaderMap, body: &[u8]) ->
         _ => (404, json!({"error": "not found"})),
     };
     eprintln!("podio serve: {path} by {login}: {status}");
+    if matches!(status, 200 | 202) {
+        let signed = stepped.as_ref().and_then(|s| s.signed.as_ref());
+        envelope::record(app, &site.origin_text(), &login, path, &action, signed);
+    }
     if matches!(status, 200 | 202 | 409) {
         app.rebuild(matches!(
             path,
@@ -676,6 +689,11 @@ fn auth_route(
             match a.register(&b, site, login, has_session, ua, now) {
                 Ok(reg) => {
                     super::announce_passkey(&app.ctx, &reg.cred, Some(login), "page.passkey_added");
+                    if let Err(e) =
+                        super::publish_keys(&a.files, Some(&app.page_key), &app.public_dir)
+                    {
+                        eprintln!("podio serve: can't publish the passkeys: {e}");
+                    }
                     security::passkey_added(app, login, reg.first);
                     reply(
                         200,
@@ -735,6 +753,11 @@ fn auth_route(
             match a.files.remove(id, true) {
                 Ok(gone) => {
                     super::announce_passkey(&app.ctx, &gone, Some(login), "page.passkey_removed");
+                    if let Err(e) =
+                        super::publish_keys(&a.files, Some(&app.page_key), &app.public_dir)
+                    {
+                        eprintln!("podio serve: can't publish the passkeys: {e}");
+                    }
                     security::passkey_removed(app, login);
                     reply(200, &json!({"removed": auth::short(&gone.id)}))
                 }
