@@ -826,6 +826,7 @@ fn accept_on(
         COMMIT_TIMEOUT,
     )
     .map_err(|e| format!("commit failed:\n{e}"))?;
+    super::broker::room_for_push()?;
     git(
         &wt.dir,
         &[

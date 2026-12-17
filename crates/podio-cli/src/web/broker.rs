@@ -43,6 +43,32 @@ fn max_action() -> i64 {
     window("PODIO_ENVELOPE_MAX_ACTION", MAX_ACTION)
 }
 
+/// Whether an action signed at `at` still has room, at `now`, for an outside effect (a push)
+/// and the writes that record it: a twelfth of the longest run (30 minutes of 6 hours).
+fn room_for_effect(at: i64, now: i64, max: i64) -> bool {
+    now - at + max / 12 <= max
+}
+
+/// Refuses an outside effect the action running on this thread could no longer record: a push
+/// so late in a long action that its record and `page.action` would be refused. A page not
+/// served through the broker, or a thread running no action, is never refused.
+pub(crate) fn room_for_push() -> Result<(), String> {
+    if BROKERED.get().is_none() {
+        return Ok(());
+    }
+    let at = CURRENT.with(|c| {
+        c.borrow()
+            .as_ref()
+            .and_then(|e| e["at"].as_str().and_then(clock::parse))
+    });
+    match at {
+        Some(at) if !room_for_effect(at, clock::now_secs(), max_action()) => Err(
+            "this action has run too long to record a push; nothing was pushed. Tap again".into(),
+        ),
+        _ => Ok(()),
+    }
+}
+
 /// One write at a time through this broker, so a check and the write it allows can't interleave
 /// with another's (a page action's nonce, a policy answer's decisions).
 static WRITING: Mutex<()> = Mutex::new(());
@@ -685,6 +711,15 @@ mod tests {
                 }
             }
         });
+    }
+
+    #[test]
+    fn a_push_needs_room_left_in_the_action_to_record_it() {
+        let max = 6 * 3600;
+        assert!(room_for_effect(0, 0, max));
+        assert!(room_for_effect(0, max - max / 12, max));
+        assert!(!room_for_effect(0, max - max / 12 + 1, max));
+        assert!(!room_for_effect(0, max + 1, max));
     }
 
     #[test]
