@@ -287,8 +287,8 @@ pub(crate) fn script(plan: &Plan) -> Result<String> {
     );
     ln(&mut s, "[ -n \"$pid\" ] && [ \"$pid\" != 0 ] || { echo \"tailscaled.service isn't running: the page takes connections only from it\" >&2; exit 1; }");
     ln(&mut s, "exe=$(readlink -f /proc/$pid/exe)");
-    ln(&mut s, "[ \"$(stat -c %u \"$exe\")\" = 0 ] || { echo \"tailscaled's binary $exe isn't root's\" >&2; exit 1; }");
-    ln(&mut s, "proxy=$(stat -c %u /proc/$pid)");
+    ln(&mut s, "[ \"$(stat -c %u \"$exe\")\" = 0 ] && [ $(( 0$(stat -c %a \"$exe\") & 022 )) = 0 ] || { echo \"tailscaled's binary $exe isn't root's alone\" >&2; exit 1; }");
+    ln(&mut s, "proxy=$(awk '/^Uid:/{print $2}' /proc/$pid/status)");
     ln(&mut s, "");
     ln(
         &mut s,
@@ -674,7 +674,7 @@ mod tests {
             "\"uid\": __PAGE_UID__",
             "\"proxy_uid\": __PROXY_UID__",
             "pid=$(systemctl show -p MainPID --value tailscaled.service",
-            "proxy=$(stat -c %u /proc/$pid)",
+            "proxy=$(awk '/^Uid:/{print $2}' /proc/$pid/status)",
             "\"merging_logins\": [\n    \"person\"\n  ]",
             "User=podio-page",
             "ExecStart=/usr/local/bin/podio serve acme --port 8782 --origin https://box:18782 --tab other --isolated",
