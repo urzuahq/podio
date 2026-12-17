@@ -213,6 +213,7 @@ pub(crate) fn open(scope: &str, read_only: bool) -> Option<Result<Store, String>
         scope: scope.to_string(),
         key: Arc::clone(&b.key),
         conn: Mutex::new(None),
+        timeout: TIMEOUT,
     };
     Some(Store::remote(Arc::new(client), scope, read_only).map_err(|e| e.to_string()))
 }
@@ -237,6 +238,8 @@ struct Client {
     scope: String,
     key: Arc<PageKey>,
     conn: Mutex<Option<BufReader<UnixStream>>>,
+    /// How long one request waits on the broker: `TIMEOUT`, shorter in tests.
+    timeout: std::time::Duration,
 }
 
 fn broker_err(message: impl Into<String>) -> Error {
@@ -296,8 +299,8 @@ impl Client {
         let connect = || -> Result<BufReader<UnixStream>, Error> {
             let s = UnixStream::connect(&self.socket)
                 .map_err(|e| broker_err(format!("{}: {e}", self.socket.display())))?;
-            s.set_read_timeout(Some(TIMEOUT))
-                .and_then(|()| s.set_write_timeout(Some(TIMEOUT)))
+            s.set_read_timeout(Some(self.timeout))
+                .and_then(|()| s.set_write_timeout(Some(self.timeout)))
                 .map_err(|e| broker_err(e.to_string()))?;
             Ok(BufReader::new(s))
         };
@@ -634,4 +637,63 @@ fn answers_policy(store: &Store, patch: &Value) -> Result<bool, String> {
         .flatten()
         .filter(|d| !now.contains(d))
         .any(policy))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read as _;
+    use std::time::Duration;
+
+    /// A broker that drops the first connection unanswered, answers the second too late, and
+    /// answers every later one at once with the connection's number.
+    fn flaky_broker(sock: &Path) {
+        let l = UnixListener::bind(sock).unwrap();
+        std::thread::spawn(move || {
+            for (n, stream) in l.incoming().enumerate() {
+                let mut s = stream.unwrap();
+                let mut line = String::new();
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                if r.read_line(&mut line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                match n {
+                    0 => drop(s),
+                    1 => {
+                        std::thread::sleep(Duration::from_millis(400));
+                        let _ = writeln!(s, "{}", json!({"ok": "late"}));
+                        // Hold the connection, answering nothing more.
+                        let _ = r.read_to_end(&mut Vec::new());
+                    }
+                    _ => {
+                        let _ = writeln!(s, "{}", json!({"ok": n}));
+                        let _ = r.read_to_end(&mut Vec::new());
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn a_read_that_failed_twice_leaves_no_connection_for_a_late_reply_to_answer() {
+        let dir = std::env::temp_dir().join(format!("podio-broker-client-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("page.sock");
+        flaky_broker(&sock);
+        let client = Client {
+            socket: sock,
+            scope: "s".into(),
+            key: Arc::new(PageKey::load_or_create(&dir).unwrap()),
+            conn: Mutex::new(None),
+            timeout: Duration::from_millis(150),
+        };
+        let line = json!({"op": "meta"}).to_string();
+        assert!(client.exchange(&line, false).is_err());
+        // Let the late reply arrive on the connection the failed read used.
+        std::thread::sleep(Duration::from_millis(400));
+        let next = client.exchange(&line, false).unwrap();
+        assert_eq!(next, json!({"ok": 2}), "a fresh connection answers");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
