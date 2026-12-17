@@ -293,6 +293,21 @@ MILE-8, RFC-7 §4. Everything the page accepts is recorded in a form anyone can 
   - that passkey belongs to the envelope's `login`, and its key verifies the signature over the authenticator data followed by the SHA-256 of `client_data_json`.
 - **Not yet.** Until MILE-8's broker, a `page.action` event sits in a store the agents can write. An agent can delete one, or add one that fails verification, but it can't forge one that verifies while the page's key and the passkeys stay out of its reach. An action whose event can't be written (the store locked or full) still happens, and the page logs the failure. Tying each `via: page` record to its event, and having doctor fail on a record with none, comes with the broker (D3, D4).
 
+### The broker
+
+MILE-8 D3, RFC-7 §3. A page served through the broker never opens a store or anything else under the state root. It reaches its scopes only through `podio page broker`, which runs as the agents' user that owns the stores.
+
+- **The socket.** `podio page broker --socket <path>` serves the scope `PODIO_SCOPE` names on a Unix socket, one JSON request and one JSON reply per line. For a sealed box, the socket is `/run/podio/<scope>/page.sock`, in the page user's group, mode 0660. It takes a connection only when the peer's `SO_PEERCRED` uid is the page user's: the install record's `uid`, or `--peer-uid` when there is no record. Any other peer is closed before a request is read.
+- **What it serves.** The broker serves the store as the page uses it. Reads are the store's own: the state, the version, the meta, events by kind or by filter, and the last event. Writes are `patch` and `event`. `podio serve --broker <dir>` makes every store the page opens a broker store on `<dir>/<scope>/page.sock`, so the page's handlers are unchanged. RFC-7 named three verbs (`cards`, `watch`, `act`). The page instead builds its cards from broker reads, and polls the version for `watch`, so the cards stay exactly what `podio page cards` makes.
+- **Writes.** A page edit runs on the state the broker last sent. The page sends the collections and meta keys it changed, each with the SHA-256 of what it read. The broker applies them in one store edit, as the page's actor, only while each is unchanged since that read. Otherwise it refuses with `conflict`, and the action fails as a busy store would.
+- **Every write is signed.** A write carries the envelope of the action it belongs to (Signed page actions). The page now signs it before running the action, and records the same envelope as the `page.action` event once the action is accepted. A write the page makes on its own, such as the merge watch, the Apply judge or a gate refresh, carries an envelope of kind `kit` and actor `kit/page` or `kit/apply-judge`. The broker writes only when:
+  - the page's signature verifies against the public folder;
+  - the envelope's `at` is within 5 minutes;
+  - a `user/<login>` write's envelope names that login, and a `kit/...` write's is of kind `kit`;
+  - a write for `accept`, `apply`, `approve`, `merge`, `approve-merge`, `merge-batch` or `approve-batch`, or one that answers a policy decision, carries a passkey assertion that verifies. A page served through the broker therefore asks for a fresh step-up each time, whatever `page.stepup_ttl` says.
+- **Plumbing, not a trust anchor.** An agent can stop or replace the broker. It can then drop writes, or make records the person never made, but those carry no envelope that verifies (`podio page verify`, and `podio doctor` from D4).
+- **Not yet.** The isolated page doesn't yet require the broker, and `podio seal` doesn't yet set it up: both come with the cutover (D4).
+
 ### Residual risk
 
 The step-up closes two paths to Accept, Apply, approve, merges, policy answers and loosening security settings: a session minted by writing `page-sessions.json`, and a session cookie captured by another server on the same host. With `page.stepup_ttl` set to a duration, it closes them only outside the window, which a sign-in opens: a cookie captured while the window is open can take those actions (not loosen security settings) until it closes, and a process that can write `page-sessions.json` can open a window on a session it minted, naming any passkey in `stepup_passkey`. It does not make the page safe from a process that runs as the same Unix user:
