@@ -153,7 +153,8 @@ pub(crate) fn page_of(unit: &str, exec_start: &str) -> Result<Option<Page>> {
     }))
 }
 
-/// The install record the script writes, with `__PAGE_UID__` for the uid useradd gives.
+/// The install record the script writes, with `__PAGE_UID__` for the uid useradd gives and
+/// `__PROXY_UID__` for the running tailscaled's.
 fn record(plan: &Plan) -> String {
     let home = &plan.page_home;
     let tools: serde_json::Map<String, serde_json::Value> = plan
@@ -164,6 +165,7 @@ fn record(plan: &Plan) -> String {
     let doc = json!({
         "user": plan.page_user,
         "uid": "__PAGE_UID__",
+        "proxy_uid": "__PROXY_UID__",
         "home": home,
         "config_dir": home.join(".config/podio"),
         "ports": plan.pages.iter().map(|p| p.port).collect::<Vec<_>>(),
@@ -175,6 +177,7 @@ fn record(plan: &Plan) -> String {
     serde_json::to_string_pretty(&doc)
         .unwrap_or_default()
         .replace("\"__PAGE_UID__\"", "__PAGE_UID__")
+        .replace("\"__PROXY_UID__\"", "__PROXY_UID__")
 }
 
 /// A system unit for one page, as the page's user, sandboxed to its home and the scope stores.
@@ -381,7 +384,15 @@ pub(crate) fn script(plan: &Plan) -> Result<String> {
     ln(&mut s, "install -d -o root -g root -m 755 /etc/podio-page");
     ln(
         &mut s,
-        &format!("sed \"s/__PAGE_UID__/$(id -u {user})/\" > /etc/podio-page/page.json <<'RECORD'"),
+        "proxy=$(ps -o uid= -C tailscaled | head -1 | tr -d ' ')",
+    );
+    ln(
+        &mut s,
+        "[ -n \"$proxy\" ] || { echo \"tailscaled isn't running: the page takes connections only from it\" >&2; exit 1; }",
+    );
+    ln(
+        &mut s,
+        &format!("sed -e \"s/__PAGE_UID__/$(id -u {user})/\" -e \"s/__PROXY_UID__/$proxy/\" > /etc/podio-page/page.json <<'RECORD'"),
     );
     ln(&mut s, &record(plan));
     ln(&mut s, "RECORD");
@@ -653,6 +664,8 @@ mod tests {
             "setfacl -m u:podio-page:x /home/agent /home/agent/.local /home/agent/.local/share /home/agent/.local/share/orchestration",
             "setfacl -R -d -m u:podio-page:rwX,u:agent:rwX,m::rwx /home/agent/.local/share/orchestration/other",
             "\"uid\": __PAGE_UID__",
+            "\"proxy_uid\": __PROXY_UID__",
+            "proxy=$(ps -o uid= -C tailscaled",
             "\"merging_logins\": [\n    \"person\"\n  ]",
             "User=podio-page",
             "ExecStart=/usr/local/bin/podio serve acme --port 8782 --origin https://box:18782 --tab other --isolated",

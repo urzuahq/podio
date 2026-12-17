@@ -692,9 +692,21 @@ fn serve(args: Args, ctx: &Ctx) -> Result<(), String> {
         } else {
             http::router(Arc::clone(&apps[0]))
         };
-        axum::serve(listener, router)
+        match isolated::install().and_then(|i| i.proxy_uid) {
+            // Isolated: only the tailnet proxy's connections reach a handler.
+            Some(uid) => axum::serve(
+                isolated::ProxyOnly {
+                    inner: listener,
+                    uid,
+                },
+                router,
+            )
             .await
-            .map_err(|e| format!("server stopped: {e}"))
+            .map_err(|e| format!("server stopped: {e}")),
+            None => axum::serve(listener, router)
+                .await
+                .map_err(|e| format!("server stopped: {e}")),
+        }
     })
 }
 
