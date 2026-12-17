@@ -832,11 +832,12 @@ fn a_forged_host_from_loopback_is_refused_for_reads_and_actions() {
 #[test]
 fn a_session_ends_at_its_ttl_on_the_server() {
     let e = Env::new();
-    e.ok("central", &["config", "set", "page.session_ttl", "1s"]);
+    // Long enough that a slow runner still reads the live session first.
+    e.ok("central", &["config", "set", "page.session_ttl", "4s"]);
     let (s, _a) = signed_in(&e);
     let who = s.get("/whoami");
     assert!(who.body["session_expires"].is_string(), "{}", who.text);
-    std::thread::sleep(Duration::from_millis(2100));
+    std::thread::sleep(Duration::from_millis(5100));
     let who = s.get("/whoami");
     assert_eq!(who.body["session"], false, "expired: {}", who.text);
     assert!(who.body["csrf"].is_null());
