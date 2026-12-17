@@ -322,6 +322,7 @@ MILE-8 D3, RFC-7 §3. A page served through the broker never opens a store or an
 - **Plumbing, not a trust anchor.** An agent can stop or replace the broker. It can then drop writes, or make records the person never made, but those carry no envelope that verifies (`podio page verify`, and `podio doctor` from D4).
 - **Policy answers.** A brokered page's answer applies only the policy decision it answers, never another the store holds as answered.
 - **Not yet.** Approving a skill launch reads its snapshot files under the state root, which a brokered page can't reach, so it fails there until the broker serves them. The isolated page doesn't yet require the broker, and `podio seal` doesn't yet set it up: both come with the cutover (D4).
+- **Not bound yet.** The broker checks who signed a write and when, not what it changes: a write made while a signed action is in force isn't compared with the effect that action names. A write checks only the docs it changes, so a handler that decides on one doc and writes another would need to send what it read; none does today. A message or merge `finish` sends after its trial passed can still meet a conflict at commit, and is then done outside the store without its record.
 
 ### Residual risk
 
