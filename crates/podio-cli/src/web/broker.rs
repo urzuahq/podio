@@ -25,17 +25,22 @@ const FRESH: i64 = 1800;
 /// checking many records, can run past `FRESH` but not past this.
 pub(crate) const MAX_ACTION: i64 = 6 * 3600;
 
-/// `FRESH`, or a shorter window a debug build's tests set with `PODIO_ENVELOPE_FRESH`.
-fn fresh() -> i64 {
+/// A window, or a shorter one a debug build's tests set in `var`.
+fn window(var: &str, normal: i64) -> i64 {
     if cfg!(debug_assertions) {
-        if let Some(s) = std::env::var("PODIO_ENVELOPE_FRESH")
-            .ok()
-            .and_then(|v| v.parse().ok())
-        {
+        if let Some(s) = std::env::var(var).ok().and_then(|v| v.parse().ok()) {
             return s;
         }
     }
-    FRESH
+    normal
+}
+
+fn fresh() -> i64 {
+    window("PODIO_ENVELOPE_FRESH", FRESH)
+}
+
+fn max_action() -> i64 {
+    window("PODIO_ENVELOPE_MAX_ACTION", MAX_ACTION)
 }
 
 /// One write at a time through this broker, so a check and the write it allows can't interleave
@@ -524,23 +529,31 @@ fn allowed(store: &Store, req: &Value, public: &envelope::Public) -> Result<(), 
     }
     if let Some(user) = actor.strip_prefix("user/") {
         if kind == "kit" {
-            // The person's own action, written on by the page: as its continuation (the page's
-            // envelope names it as the action it writes for, within MAX_ACTION of its start, and
-            // with the passkey the action's kind needs), or as a later step on the watch (with
-            // a passkey still enrolled).
+            // The person's own action, written on by the page, as one of two things, each judged
+            // only by its own rule. Its continuation names the action as the one it writes for:
+            // within MAX_ACTION of the action's start, with the passkey its kind needs (one
+            // removed since still counts: the action was taken in while it was enrolled). A
+            // later step on the watch names none: at most KEPT_FOR old, with a passkey still
+            // enrolled.
             let on = &env["action"]["on"];
             let on_kind = on["kind"].as_str().unwrap_or_default();
-            let continues = env["action"]["for"] == on["nonce"]
-                && on["at"]
-                    .as_str()
-                    .and_then(clock::parse)
-                    .is_some_and(|a| (clock::now_secs() - a).abs() <= MAX_ACTION)
-                && (!ASSERTED.contains(&on_kind) || envelope::check_assertion(on, public) == "ok");
+            let age = on["at"]
+                .as_str()
+                .and_then(clock::parse)
+                .map(|a| (clock::now_secs() - a).abs());
+            let authorized = if env["action"]["for"].is_null() {
+                age.is_some_and(|a| a <= KEPT_FOR) && envelope::assertion_live(on, public)
+            } else {
+                env["action"]["for"] == on["nonce"]
+                    && age.is_some_and(|a| a <= max_action())
+                    && (!ASSERTED.contains(&on_kind)
+                        || envelope::check_assertion(on, public) == "ok")
+            };
             if login != actor
                 || envelope::check_page(on, public) != "ok"
                 || on["scope"].as_str() != Some(store.scope())
                 || on["login"].as_str() != Some(user)
-                || !(continues || envelope::assertion_live(on, public))
+                || !authorized
             {
                 return Err(format!(
                     "refused: a write as {actor} needs that person's signed request"

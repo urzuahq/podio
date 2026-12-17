@@ -8057,3 +8057,74 @@ fn a_page_action_sent_twice_at_once_is_recorded_once() {
         .collect();
     assert_eq!(again.len(), 1);
 }
+
+/// A merge whose GitHub call takes `secs`, under the given windows, through brokers.
+fn slow_brokered_merge(
+    e: &Env,
+    fresh: &str,
+    max_action: &str,
+    secs: &str,
+) -> (Server, WebauthnAuthenticator<SoftPasskey>, i64) {
+    e.brokered.set(true);
+    e.vars.borrow_mut().extend([
+        ("PODIO_ENVELOPE_FRESH".to_string(), fresh.to_string()),
+        (
+            "PODIO_ENVELOPE_MAX_ACTION".to_string(),
+            max_action.to_string(),
+        ),
+    ]);
+    fs::write(e.dir.join("gh/slow-merge"), secs).unwrap();
+    github_pr(e, HEAD, "APPROVED", true);
+    let id = merge_todo(e, 7, HEAD, "standard", &json!({}));
+    e.thread("api", "domain", "here");
+    let (s, a) = signed_in(e);
+    checked_card(&s, &format!("todo:{id}"));
+    (s, a, id)
+}
+
+fn merge_actions(e: &Env) -> usize {
+    e.store()
+        .events(Some("page.action"), 0)
+        .unwrap()
+        .iter()
+        .filter(|x| x.payload["kind"] == "merge")
+        .count()
+}
+
+#[test]
+fn a_brokered_action_writes_nothing_past_its_longest_run_even_with_its_passkey_enrolled() {
+    let e = Env::new();
+    // Continuations go on for at most 3 seconds; GitHub takes 5.
+    let (s, mut a, id) = slow_brokered_merge(&e, "2", "3", "5");
+    let body = merge_body(&s, id, HEAD, false);
+    let _ = s.post("/merge", s.step_up(&mut a, "/merge", &body));
+    assert!(e.gh_calls().contains("pr merge"));
+    assert!(todo_of(&e, id)["done_at"].is_null(), "{}", todo_of(&e, id));
+    assert_eq!(merge_actions(&e), 0);
+}
+
+#[test]
+fn a_brokered_action_finishes_though_its_passkey_is_removed_while_it_runs() {
+    let e = Env::new();
+    let (s, mut a, id) = slow_brokered_merge(&e, "2", "60", "3");
+    let body = merge_body(&s, id, HEAD, false);
+    // Once the action is under way, the passkey that signed it is published as removed.
+    let public = e.dir.join("home/.config/podio/public/passkeys.json");
+    let remover = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(1500));
+        let mut list: Value = serde_json::from_str(&fs::read_to_string(&public).unwrap()).unwrap();
+        for p in list.as_array_mut().unwrap() {
+            p["removed"] = json!(true);
+        }
+        fs::write(&public, list.to_string()).unwrap();
+    });
+    let r = s.post("/merge", s.step_up(&mut a, "/merge", &body));
+    remover.join().unwrap();
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert!(
+        todo_of(&e, id)["done_at"].is_string(),
+        "{}",
+        todo_of(&e, id)
+    );
+    assert_eq!(merge_actions(&e), 1);
+}
