@@ -18,8 +18,10 @@ use super::envelope::{self, PageKey};
 use crate::records::clock;
 use crate::scope::Ctx;
 
-/// How far an envelope's `at` may be from the broker's clock.
-const FRESH: i64 = 300;
+/// How far an envelope's `at` may be from the broker's clock: long enough for a slow action (a
+/// batch paced by GitHub's write gap) to make its last write. Only the page user reaches the
+/// broker, so a longer window lets no one else in.
+const FRESH: i64 = 1800;
 /// The actions whose writes need the person's own passkey assertion.
 const ASSERTED: [&str; 7] = [
     "accept",
