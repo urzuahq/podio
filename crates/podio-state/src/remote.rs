@@ -42,6 +42,11 @@ fn digest(v: &Value) -> String {
         .collect()
 }
 
+/// The digest a whole-list patch names as its `before`.
+pub fn list_digest(list: &[Value]) -> String {
+    digest(&json!(list))
+}
+
 impl State {
     /// The state on the wire: meta, every collection, and the keys its docs were stored under.
     pub fn to_wire(&self) -> Value {
@@ -409,7 +414,10 @@ impl RemoteStore {
         dry_run: bool,
     ) -> Result<(), Error> {
         let p = patch(before, after);
-        if p["colls"].as_object().is_some_and(Map::is_empty)
+        // A trial goes to the broker even when empty: the broker still checks the store takes
+        // the write at all.
+        if !dry_run
+            && p["colls"].as_object().is_some_and(Map::is_empty)
             && p["meta"].as_object().is_some_and(Map::is_empty)
         {
             return Ok(());

@@ -328,6 +328,7 @@ pub(crate) struct Args {
 }
 
 /// The uid of the peer on a Unix socket, from `SO_PEERCRED`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn peer_uid(s: &UnixStream) -> Option<u32> {
     let mut cred = libc::ucred {
         pid: 0,
@@ -347,6 +348,16 @@ fn peer_uid(s: &UnixStream) -> Option<u32> {
         )
     };
     (rc == 0).then_some(cred.uid)
+}
+
+/// The uid of the peer on a Unix socket, from `getpeereid`.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn peer_uid(s: &UnixStream) -> Option<u32> {
+    let mut uid: libc::uid_t = 0;
+    let mut gid: libc::gid_t = 0;
+    // SAFETY: `uid` and `gid` are valid for writes, and the fd is open for the call's duration.
+    let rc = unsafe { libc::getpeereid(s.as_raw_fd(), &raw mut uid, &raw mut gid) };
+    (rc == 0).then_some(uid)
 }
 
 pub(crate) fn run(ctx: &Ctx, args: &Args) -> Result<(), String> {
@@ -521,20 +532,47 @@ fn check_tail(
     if req["op"] == "event" && req["kind"] == envelope::EVENT && req["payload"] != *env {
         return Err("refused: a page action is recorded with its own envelope".into());
     }
+    if req["op"] == "event" && req["kind"] == envelope::EVENT {
+        let seen = store
+            .events(Some(envelope::EVENT), 0)
+            .map_err(|e| e.to_string())?
+            .iter()
+            .any(|e| e.payload["nonce"] == env["nonce"]);
+        if seen {
+            return Err("refused: this page action is already recorded".into());
+        }
+    }
     Ok(())
 }
 
-/// Whether a patch changes a policy decision.
+/// Whether a patch changes a policy decision. Per-doc and appended changes are changes
+/// whatever the store holds; a whole-list write is judged against the list it was written
+/// over, which must be the list the store holds now, as its commit will check.
 fn answers_policy(store: &Store, patch: &Value) -> Result<bool, String> {
-    let touched = podio_state::remote::patch_touches(patch);
-    let Some(after) = touched.get(Collection::Decisions.name()) else {
+    let p = &patch["colls"][Collection::Decisions.name()];
+    let policy = |d: &Value| d.get("policy").is_some_and(|p| !p.is_null());
+    if p.is_null() {
         return Ok(false);
-    };
+    }
+    if let Some(docs) = p["docs"].as_object() {
+        return Ok(docs
+            .values()
+            .filter(|x| x["gone"] != true)
+            .any(|x| policy(&x["after"])));
+    }
+    if let Some(a) = p["append"].as_array() {
+        return Ok(a.iter().any(policy));
+    }
     let now = store
         .list(Collection::Decisions)
         .map_err(|e| e.to_string())?;
-    Ok(after
-        .iter()
+    if p["before"].as_str() != Some(podio_state::remote::list_digest(&now).as_str()) {
+        return Err("conflict: decisions changed since it was read".into());
+    }
+    Ok(p["after"]
+        .as_array()
+        .into_iter()
+        .flatten()
         .filter(|d| !now.contains(d))
-        .any(|d| d.get("policy").is_some_and(|p| !p.is_null())))
+        .any(policy))
 }

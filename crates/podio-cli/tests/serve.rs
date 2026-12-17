@@ -7841,11 +7841,17 @@ fn a_brokered_page_never_opens_a_store_and_the_broker_writes_only_what_the_page_
     stretched["envelope"] = events[0].payload.clone();
     let r = ask_broker(&sock, &stretched).unwrap();
     assert!(r["error"].as_str().unwrap().contains("refused"), "{r}");
-    // A page action recorded twice is refused, being stale or not its own.
-    let replay = json!({"op": "event", "actor": format!("user/{ME}"), "kind": "page.action",
+    // A page action recorded with another's envelope is refused.
+    let mixed = json!({"op": "event", "actor": format!("user/{ME}"), "kind": "page.action",
         "payload": events[1].payload, "envelope": events[0].payload});
-    let r = ask_broker(&sock, &replay).unwrap();
+    let r = ask_broker(&sock, &mixed).unwrap();
     assert!(r["error"].as_str().unwrap().contains("refused"), "{r}");
+    // A page action recorded twice is refused, and no second copy lands.
+    let replay = json!({"op": "event", "actor": format!("user/{ME}"), "kind": "page.action",
+        "payload": events[1].payload, "envelope": events[1].payload});
+    let r = ask_broker(&sock, &replay).unwrap();
+    assert!(r["error"].as_str().unwrap().contains("already recorded"), "{r}");
+    assert_eq!(e.store().events(Some("page.action"), 0).unwrap().len(), events.len());
     let _ = b.kill();
     let _ = b.wait();
 
