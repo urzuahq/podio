@@ -166,9 +166,9 @@ pub(super) fn answer(
                     format!("write an answer of 1 to {FREE_MAX} characters"),
                 )));
             }
-        } else if !d["replies"]
-            .as_array()
-            .is_some_and(|r| r.iter().any(|x| x == reply.as_str()))
+        } else if !crate::records::common::offered_replies(d)
+            .iter()
+            .any(|x| x == &reply)
         {
             return Ok(Err(no(400, "reply must be one of the offered replies")));
         }

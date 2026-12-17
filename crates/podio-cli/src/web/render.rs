@@ -746,13 +746,7 @@ fn actions_of(card: &Value) -> String {
                 ));
             }
             "answer" if card.get("page") == Some(&Value::Bool(false)) => {
-                for r in card
-                    .get("replies")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                {
-                    let r = py_str(Some(r));
+                for r in crate::records::common::offered_replies(card) {
                     let _ = write!(
                         h,
                         "<button type=\"button\" class=\"uk-btn copy\" data-copy=\"{0}\">{0}</button>",
@@ -762,13 +756,7 @@ fn actions_of(card: &Value) -> String {
                 h.push_str("<span class=\"muted\">Answer in its thread</span>");
             }
             "answer" => {
-                for r in card
-                    .get("replies")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                {
-                    let r = py_str(Some(r));
+                for r in crate::records::common::offered_replies(card) {
                     let mut extra = vec![("reply", r.as_str())];
                     if s(card, "category") == "policy" {
                         extra.push(("stepup", "1"));

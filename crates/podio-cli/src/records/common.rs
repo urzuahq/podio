@@ -97,6 +97,30 @@ pub(crate) fn py_str(v: Option<&Value>) -> String {
     }
 }
 
+/// The replies a decision offers, one per option. An asker that packed several options into one
+/// reply ("a: x | b: y") gets them split on " | ", so each is its own button.
+pub(crate) fn split_replies<'a>(replies: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    replies
+        .into_iter()
+        .flat_map(|r| r.split(" | "))
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .map(String::from)
+        .collect()
+}
+
+/// [`split_replies`] over a card's or decision's `replies` array.
+pub(crate) fn offered_replies(d: &Value) -> Vec<String> {
+    let all: Vec<String> = d
+        .get("replies")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|r| py_str(Some(r)))
+        .collect();
+    split_replies(all.iter().map(String::as_str))
+}
+
 /// `key=value` arguments, later ones replacing earlier ones, in order of first appearance.
 pub(crate) fn now() -> String {
     podio_state::now()
@@ -204,6 +228,23 @@ pub(crate) fn text<'a>(doc: &'a Value, key: &str) -> Option<&'a str> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn options_packed_into_one_reply_become_one_each() {
+        let one = ["a: home only | b: also on the Directory | c: also in the header picker"];
+        assert_eq!(
+            super::split_replies(one),
+            [
+                "a: home only",
+                "b: also on the Directory",
+                "c: also in the header picker"
+            ]
+        );
+        assert_eq!(super::split_replies(["yes", "no"]), ["yes", "no"]);
+        assert_eq!(super::split_replies(["a|b", " | "]), ["a|b"]);
+        let d = serde_json::json!({"replies": ["ship | hold"]});
+        assert_eq!(super::offered_replies(&d), ["ship", "hold"]);
+    }
+
     use super::*;
 
     #[test]
