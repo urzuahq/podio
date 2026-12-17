@@ -145,4 +145,4 @@ uk-session-list:not(:defined) .uk-section__more { display: none; }
   .uk-peek .actions > .uk-btn, uk-hold-button { display: flex; width: 100%; }
   .uk-peek .actions uk-hold-button .uk-btn, .uk-peek .actions > .uk-btn { justify-content: center; width: 100%; }
 }
-.inbox-sort { display: flex; justify-content: flex-end; margin: 0 0 var(--uk-space-2, 8px); }
+.inbox-sort { display: flex; justify-content: flex-end; margin: 0 0 var(--uk-space-8); }
