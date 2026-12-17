@@ -84,7 +84,7 @@ pub(crate) trait Probe {
     fn gh_login(&self) -> Result<String, String>;
     /// Whether this user can run anything through sudo without a password.
     fn sudo_nopasswd(&self) -> bool;
-    /// The users `p`'s ACL names, in its access or default entries.
+    /// The users the ACLs of `p` and everything under it name, in access or default entries.
     fn acl_users(&self, p: &Path) -> Result<Vec<String>, String>;
     /// Whether `p` is a Unix socket something accepts connections on.
     fn listening(&self, p: &Path) -> bool;
@@ -141,16 +141,13 @@ pub(crate) fn rules_of(scope: &str, rules: &serde_json::Map<String, Value>) -> V
 /// reads, and no queued work waits without a signed request. `stores` maps each scope to its
 /// store folder; `unreadable` names each store that didn't read, and why.
 pub(crate) fn broker_findings(
-    install: Result<&Install, &str>,
+    i: &Install,
     stores: &BTreeMap<String, PathBuf>,
     unreadable: &[String],
     unsigned: &[String],
     probe: &dyn Probe,
 ) -> Vec<String> {
     let mut out = Vec::new();
-    let Ok(i) = install else {
-        return vec!["with no install record, the brokers can't be located".into()];
-    };
     let Some(dir) = &i.broker_dir else {
         return vec!["the install records no broker_dir: run podio seal again".into()];
     };
@@ -428,7 +425,7 @@ impl Probe for Live<'_> {
         let path = p.to_string_lossy();
         let r = self
             .sys
-            .run(&Call::new(&[GETFACL, "-cp", &path]))
+            .run(&Call::new(&[GETFACL, "-Rcp", &path]))
             .map_err(|e| format!("{GETFACL} didn't run: {e:?}"))?;
         if !r.ok() {
             return Err(format!("getfacl failed: {}", r.stderr.trim()));
@@ -494,6 +491,10 @@ pub(super) fn checks(
         let Some(scope) = d.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
+        // A folder with no store in it (scratch, a scope not yet written) is no scope.
+        if !d.join(file).is_file() {
+            continue;
+        }
         stores.insert(scope.to_string(), d.clone());
         let st =
             match podio_state::Store::open_read_only(d.join(file), scope).and_then(|s| s.read()) {
@@ -526,14 +527,8 @@ pub(super) fn checks(
         };
         add(name, problems.is_empty(), &fix);
     }
-    if install.is_ok() {
-        let problems = broker_findings(
-            install.as_ref().map_err(String::as_str),
-            &stores,
-            &unreadable,
-            &unsigned,
-            &probe,
-        );
+    if let Ok(i) = &install {
+        let problems = broker_findings(i, &stores, &unreadable, &unsigned, &probe);
         let fix = format!("{}. See spec/page.md, The broker", problems.join("; "));
         add(
             "page reaches the stores only through its brokers (critical)",
@@ -827,7 +822,7 @@ mod tests {
     fn a_page_behind_its_brokers_passes() {
         let (i, fake, stores) = brokered();
         assert_eq!(
-            broker_findings(Ok(&i), &stores, &[], &[], &fake),
+            broker_findings(&i, &stores, &[], &[], &fake),
             Vec::<String>::new()
         );
     }
@@ -841,7 +836,7 @@ mod tests {
             vec!["agent".into(), "podio-page".into()],
         );
         let f = broker_findings(
-            Ok(&i),
+            &i,
             &stores,
             &["the acme store can't be read: locked".into()],
             &["acme task 7 (queued)".into()],
@@ -862,16 +857,16 @@ mod tests {
         let (i, mut fake, stores) = brokered();
         fake.owners
             .insert(PathBuf::from("/run/podio/acme/page.sock"), 998);
-        assert!(!broker_findings(Ok(&i), &stores, &[], &[], &fake).is_empty());
+        assert!(!broker_findings(&i, &stores, &[], &[], &fake).is_empty());
         // A socket left behind by a broker that stopped is no broker either.
         let (i, mut fake, stores) = brokered();
         fake.sockets.clear();
-        let f = broker_findings(Ok(&i), &stores, &[], &[], &fake);
+        let f = broker_findings(&i, &stores, &[], &[], &fake);
         assert!(f.iter().any(|p| p.contains("no broker")), "{f:?}");
         // An install from before the broker records none.
         let (mut i, fake, stores) = brokered();
         i.broker_dir = None;
-        let f = broker_findings(Ok(&i), &stores, &[], &[], &fake);
+        let f = broker_findings(&i, &stores, &[], &[], &fake);
         assert!(f[0].contains("run podio seal again"), "{f:?}");
     }
 

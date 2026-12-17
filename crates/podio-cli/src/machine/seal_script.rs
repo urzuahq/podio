@@ -377,6 +377,13 @@ pub(crate) fn script(plan: &Plan) -> Result<String> {
             old_units.join(" ")
         ),
     );
+    ln(
+        &mut s,
+        &format!(
+            "trap 'echo \"sealing stopped part way; starting the pages as they ran\" >&2; systemctl --user --machine={agent}@ start {} || true' ERR INT",
+            old_units.join(" ")
+        ),
+    );
     ln(&mut s, "");
     ln(
         &mut s,
@@ -489,6 +496,9 @@ pub(crate) fn script(plan: &Plan) -> Result<String> {
             &mut s,
             &format!("setfacl -R -x u:{user} {dir} 2>/dev/null || true; setfacl -R -d -x u:{user} {dir} 2>/dev/null || true"),
         );
+        // Anything the page made there under an earlier seal becomes the agents' again, so the
+        // broker can write it.
+        ln(&mut s, &format!("chown -R {agent}: {dir}"));
         // The agents' user makes the socket; the setgid folder gives it the page's group.
         let _ = writeln!(tmpfiles, "d {BROKER_DIR}/{sc} 2750 {agent} {user} -");
     }
@@ -558,6 +568,7 @@ pub(crate) fn script(plan: &Plan) -> Result<String> {
             &format!("systemctl enable podio-page-{}.service", p.scopes[0]),
         );
     }
+    ln(&mut s, "trap - ERR INT");
     ln(&mut s, "");
     ln(&mut s, "cat <<'NEXT'");
     ln(
@@ -704,7 +715,8 @@ fn drained(scopes: &[&String]) -> Result<()> {
                 .map_err(|e| format!("{}: {e}", path.display()))?;
             waiting.extend(super::seal::queued_work(sc, &st, false));
         }
-        waiting.extend(super::seal::rules_of(sc, &super::security::allow_rules(sc)));
+        let rules = super::security::allow_rules_strict(sc)?;
+        waiting.extend(super::seal::rules_of(sc, &rules));
     }
     if waiting.is_empty() {
         return Ok(());
@@ -833,6 +845,9 @@ mod tests {
             "d /run/podio 0755 root root -\nd /run/podio/acme 2750 agent podio-page -\nd /run/podio/other 2750 agent podio-page -\n",
             "systemd-tmpfiles --create /etc/tmpfiles.d/podio-page.conf",
             "systemctl --user --machine=agent@ stop orchestration-status-acme.service || true",
+            "trap 'echo \"sealing stopped part way; starting the pages as they ran\" >&2; systemctl --user --machine=agent@ start orchestration-status-acme.service || true' ERR INT",
+            "trap - ERR INT\n",
+            "chown -R agent: /home/agent/.local/share/orchestration/other",
             " seal --drained acme other; then systemctl --user --machine=agent@ start orchestration-status-acme.service || true;",
             "runuser -u agent -- env -i HOME=/home/agent USER=agent PATH=/usr/local/bin:/usr/bin:/bin",
             "for u in /etc/systemd/system/podio-broker-*.service /etc/systemd/system/podio-page-*.service; do",
