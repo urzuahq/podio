@@ -136,6 +136,85 @@ fn env_refusals(vars: impl Iterator<Item = String>) -> Vec<String> {
     .collect()
 }
 
+/// The uid owning the client socket of a loopback connection, from `/proc/net/tcp`: the
+/// ESTABLISHED row whose local address is the peer's and whose remote address is ours. Only
+/// ESTABLISHED counts: the kernel lists a closed socket (`TIME_WAIT`, an orphaned `FIN_WAIT2`) as uid
+/// 0 whoever owned it, so a client that writes and closes would otherwise pass as root.
+fn peer_owner_in(
+    table: &str,
+    peer: std::net::SocketAddrV4,
+    ours: std::net::SocketAddrV4,
+) -> Option<u32> {
+    let hex = |a: std::net::SocketAddrV4| {
+        format!(
+            "{:08X}:{:04X}",
+            u32::from_ne_bytes(a.ip().octets()),
+            a.port()
+        )
+    };
+    let (want_local, want_remote) = (hex(peer), hex(ours));
+    table.lines().skip(1).find_map(|ln| {
+        let f: Vec<&str> = ln.split_whitespace().collect();
+        (f.get(1)?.eq_ignore_ascii_case(&want_local)
+            && f.get(2)?.eq_ignore_ascii_case(&want_remote)
+            && f.get(3) == Some(&"01"))
+        .then(|| f.get(7)?.parse().ok())?
+    })
+}
+
+/// The owner of a loopback IPv4 connection's client socket on this machine.
+pub(crate) fn peer_owner(peer: std::net::SocketAddr, ours: std::net::SocketAddr) -> Option<u32> {
+    let (std::net::SocketAddr::V4(p), std::net::SocketAddr::V4(o)) = (peer, ours) else {
+        return None;
+    };
+    let table = std::fs::read_to_string("/proc/net/tcp").ok()?;
+    peer_owner_in(&table, p, o)
+}
+
+/// A listener that hands the server only connections from the tailnet proxy's uid. Anything
+/// else (an agent's curl with a forged `Tailscale-User-Login`, say) is closed unread.
+pub(crate) struct ProxyOnly {
+    pub inner: tokio::net::TcpListener,
+    pub uid: u32,
+    /// Connections refused so far; logged at each power of two.
+    pub refused: u64,
+}
+
+impl axum::serve::Listener for ProxyOnly {
+    type Io = tokio::net::TcpStream;
+    type Addr = std::net::SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            let (io, addr) = axum::serve::Listener::accept(&mut self.inner).await;
+            let ours = io.local_addr().ok();
+            // /proc/net/tcp is read off the runtime's threads.
+            let owner = match ours {
+                Some(o) => tokio::task::spawn_blocking(move || peer_owner(addr, o))
+                    .await
+                    .ok()
+                    .flatten(),
+                None => None,
+            };
+            if owner == Some(self.uid) {
+                return (io, addr);
+            }
+            self.refused += 1;
+            if self.refused.is_power_of_two() {
+                eprintln!(
+                    "podio serve: refused a connection from {addr} (uid {owner:?}, not the proxy's {}); {} so far",
+                    self.uid, self.refused
+                );
+            }
+            drop(io);
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.inner.local_addr()
+    }
+}
+
 /// What the checks need to know about a path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Stat {
@@ -194,6 +273,11 @@ pub(crate) fn refusals(install: &Install, meta: &dyn Meta) -> Vec<String> {
     }
     if me == 0 {
         out.push("runs as root".into());
+    }
+    match install.proxy_uid {
+        None => out.push("the install records no proxy_uid (the tailnet proxy's uid)".into()),
+        Some(u) if u == install.uid => out.push("proxy_uid is the page's own uid".into()),
+        Some(_) => {}
     }
     let mut add = |why: Option<String>| out.extend(why);
     add(held_by(meta, Path::new(seal::INSTALL_FILE), &[0]));
@@ -366,6 +450,7 @@ mod tests {
             merging_logins: vec!["person".into()],
             credentials: vec![home.join(".config/gh/hosts.yml")],
             repos: vec!["acme/web".into()],
+            proxy_uid: Some(0),
         };
         let mut stats = BTreeMap::new();
         for d in [
@@ -462,6 +547,105 @@ mod tests {
         assert_eq!(get("GIT_CONFIG_COUNT").as_deref(), Some("4"));
         assert_eq!(get("GIT_CONFIG_KEY_0").as_deref(), Some("core.hooksPath"));
         assert_eq!(get("GIT_CONFIG_VALUE_0").as_deref(), Some("/dev/null"));
+    }
+
+    #[test]
+    fn a_connections_owner_is_read_from_proc_net_tcp() {
+        // 127.0.0.1:8782 is the page; 127.0.0.1:40000 (9C40) and :40001 (9C41) are clients.
+        let table = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+   0: 0100007F:224E 00000000:0000 0A 00000000:00000000 00:00000000 00000000   998        0 1 1\n\
+   1: 0100007F:9C40 0100007F:224E 01 00000000:00000000 00:00000000 00000000     0        0 2 1\n\
+   2: 0100007F:9C41 0100007F:224E 01 00000000:00000000 00:00000000 00000000  1000        0 3 1\n\
+   3: 0100007F:224E 0100007F:9C41 01 00000000:00000000 00:00000000 00000000   998        0 4 1\n\
+   4: 0100007F:9C42 0100007F:224E 06 00000000:00000000 00:00000000 00000000     0        0 0 3\n\
+   5: 0100007F:9C43 0100007F:224E 05 00000000:00000000 00:00000000 00000000     0        0 0 3\n";
+        let page: std::net::SocketAddrV4 = "127.0.0.1:8782".parse().unwrap();
+        let at = |p: u16| std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, p);
+        assert_eq!(peer_owner_in(table, at(40000), page), Some(0));
+        assert_eq!(peer_owner_in(table, at(40001), page), Some(1000));
+        assert_eq!(peer_owner_in(table, at(40002), page), None);
+        // A closed client (TIME_WAIT, FIN_WAIT2) shows uid 0 whoever owned it: never the proxy.
+        assert_eq!(peer_owner_in(table, at(40003), page), None);
+        assert_eq!(peer_owner_in(table, at(40004), page), None);
+    }
+
+    #[test]
+    fn a_connection_from_another_uid_is_closed_and_the_proxys_is_served() {
+        use axum::serve::Listener as _;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        // SAFETY: getuid has no preconditions.
+        let me = unsafe { libc::getuid() };
+        rt.block_on(async {
+            for (uid, served) in [(me, true), (me.wrapping_add(1), false)] {
+                let inner = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = inner.local_addr().unwrap();
+                let mut l = ProxyOnly {
+                    inner,
+                    uid,
+                    refused: 0,
+                };
+                let client = tokio::net::TcpStream::connect(addr).await.unwrap();
+                let got =
+                    tokio::time::timeout(std::time::Duration::from_millis(500), l.accept()).await;
+                assert_eq!(got.is_ok(), served, "uid {uid}");
+                if !served {
+                    // The refused connection was closed unread.
+                    let mut b = [0u8; 1];
+                    let closed =
+                        tokio::time::timeout(std::time::Duration::from_millis(500), async {
+                            loop {
+                                client.readable().await.unwrap();
+                                match client.try_read(&mut b) {
+                                    Ok(n) => return n,
+                                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                                    Err(_) => return 0,
+                                }
+                            }
+                        })
+                        .await;
+                    assert_eq!(closed.ok(), Some(0), "closed");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn a_client_that_writes_and_closes_doesnt_pass_as_root() {
+        use axum::serve::Listener as _;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let inner = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = inner.local_addr().unwrap();
+            // Root's uid: a closed client socket is listed as uid 0 whoever owned it.
+            let mut l = ProxyOnly {
+                inner,
+                uid: 0,
+                refused: 0,
+            };
+            let client = std::net::TcpStream::connect(addr).unwrap();
+            std::io::Write::write_all(&mut &client, b"GET /whoami HTTP/1.0\r\n\r\n").unwrap();
+            drop(client);
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let got = tokio::time::timeout(std::time::Duration::from_millis(500), l.accept()).await;
+            assert!(got.is_err(), "a closed client was served as uid 0");
+        });
+    }
+
+    #[test]
+    fn an_install_without_its_proxy_refuses_to_serve() {
+        let (mut i, f) = sealed();
+        i.proxy_uid = None;
+        assert!(refusals(&i, &f).iter().any(|r| r.contains("no proxy_uid")));
+        i.proxy_uid = Some(998);
+        assert!(refusals(&i, &f)
+            .iter()
+            .any(|r| r.contains("page's own uid")));
     }
 
     #[test]
