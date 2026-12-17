@@ -136,8 +136,10 @@ fn env_refusals(vars: impl Iterator<Item = String>) -> Vec<String> {
     .collect()
 }
 
-/// The uid owning the client socket of a loopback connection, from `/proc/net/tcp`: the row
-/// whose local address is the peer's and whose remote address is ours.
+/// The uid owning the client socket of a loopback connection, from `/proc/net/tcp`: the
+/// ESTABLISHED row whose local address is the peer's and whose remote address is ours. Only
+/// ESTABLISHED counts: the kernel lists a closed socket (`TIME_WAIT`, an orphaned `FIN_WAIT2`) as uid
+/// 0 whoever owned it, so a client that writes and closes would otherwise pass as root.
 fn peer_owner_in(
     table: &str,
     peer: std::net::SocketAddrV4,
@@ -146,7 +148,7 @@ fn peer_owner_in(
     let hex = |a: std::net::SocketAddrV4| {
         format!(
             "{:08X}:{:04X}",
-            u32::from_le_bytes(a.ip().octets()),
+            u32::from_ne_bytes(a.ip().octets()),
             a.port()
         )
     };
@@ -154,7 +156,8 @@ fn peer_owner_in(
     table.lines().skip(1).find_map(|ln| {
         let f: Vec<&str> = ln.split_whitespace().collect();
         (f.get(1)?.eq_ignore_ascii_case(&want_local)
-            && f.get(2)?.eq_ignore_ascii_case(&want_remote))
+            && f.get(2)?.eq_ignore_ascii_case(&want_remote)
+            && f.get(3) == Some(&"01"))
         .then(|| f.get(7)?.parse().ok())?
     })
 }
@@ -173,6 +176,8 @@ pub(crate) fn peer_owner(peer: std::net::SocketAddr, ours: std::net::SocketAddr)
 pub(crate) struct ProxyOnly {
     pub inner: tokio::net::TcpListener,
     pub uid: u32,
+    /// Connections refused so far; logged at each power of two.
+    pub refused: u64,
 }
 
 impl axum::serve::Listener for ProxyOnly {
@@ -183,8 +188,23 @@ impl axum::serve::Listener for ProxyOnly {
         loop {
             let (io, addr) = axum::serve::Listener::accept(&mut self.inner).await;
             let ours = io.local_addr().ok();
-            if ours.and_then(|o| peer_owner(addr, o)) == Some(self.uid) {
+            // /proc/net/tcp is read off the runtime's threads.
+            let owner = match ours {
+                Some(o) => tokio::task::spawn_blocking(move || peer_owner(addr, o))
+                    .await
+                    .ok()
+                    .flatten(),
+                None => None,
+            };
+            if owner == Some(self.uid) {
                 return (io, addr);
+            }
+            self.refused += 1;
+            if self.refused.is_power_of_two() {
+                eprintln!(
+                    "podio serve: refused a connection from {addr} (uid {owner:?}, not the proxy's {}); {} so far",
+                    self.uid, self.refused
+                );
             }
             drop(io);
         }
@@ -536,12 +556,17 @@ mod tests {
    0: 0100007F:224E 00000000:0000 0A 00000000:00000000 00:00000000 00000000   998        0 1 1\n\
    1: 0100007F:9C40 0100007F:224E 01 00000000:00000000 00:00000000 00000000     0        0 2 1\n\
    2: 0100007F:9C41 0100007F:224E 01 00000000:00000000 00:00000000 00000000  1000        0 3 1\n\
-   3: 0100007F:224E 0100007F:9C41 01 00000000:00000000 00:00000000 00000000   998        0 4 1\n";
+   3: 0100007F:224E 0100007F:9C41 01 00000000:00000000 00:00000000 00000000   998        0 4 1\n\
+   4: 0100007F:9C42 0100007F:224E 06 00000000:00000000 00:00000000 00000000     0        0 0 3\n\
+   5: 0100007F:9C43 0100007F:224E 05 00000000:00000000 00:00000000 00000000     0        0 0 3\n";
         let page: std::net::SocketAddrV4 = "127.0.0.1:8782".parse().unwrap();
         let at = |p: u16| std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, p);
         assert_eq!(peer_owner_in(table, at(40000), page), Some(0));
         assert_eq!(peer_owner_in(table, at(40001), page), Some(1000));
         assert_eq!(peer_owner_in(table, at(40002), page), None);
+        // A closed client (TIME_WAIT, FIN_WAIT2) shows uid 0 whoever owned it: never the proxy.
+        assert_eq!(peer_owner_in(table, at(40003), page), None);
+        assert_eq!(peer_owner_in(table, at(40004), page), None);
     }
 
     #[test]
@@ -557,7 +582,11 @@ mod tests {
             for (uid, served) in [(me, true), (me.wrapping_add(1), false)] {
                 let inner = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let addr = inner.local_addr().unwrap();
-                let mut l = ProxyOnly { inner, uid };
+                let mut l = ProxyOnly {
+                    inner,
+                    uid,
+                    refused: 0,
+                };
                 let client = tokio::net::TcpStream::connect(addr).await.unwrap();
                 let got =
                     tokio::time::timeout(std::time::Duration::from_millis(500), l.accept()).await;
@@ -580,6 +609,31 @@ mod tests {
                     assert_eq!(closed.ok(), Some(0), "closed");
                 }
             }
+        });
+    }
+
+    #[test]
+    fn a_client_that_writes_and_closes_doesnt_pass_as_root() {
+        use axum::serve::Listener as _;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let inner = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = inner.local_addr().unwrap();
+            // Root's uid: a closed client socket is listed as uid 0 whoever owned it.
+            let mut l = ProxyOnly {
+                inner,
+                uid: 0,
+                refused: 0,
+            };
+            let client = std::net::TcpStream::connect(addr).unwrap();
+            std::io::Write::write_all(&mut &client, b"GET /whoami HTTP/1.0\r\n\r\n").unwrap();
+            drop(client);
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let got = tokio::time::timeout(std::time::Duration::from_millis(500), l.accept()).await;
+            assert!(got.is_err(), "a closed client was served as uid 0");
         });
     }
 

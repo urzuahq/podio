@@ -273,6 +273,22 @@ pub(crate) fn script(plan: &Plan) -> Result<String> {
         "[ \"$(id -u)\" = 0 ] || { echo \"run this with sudo\" >&2; exit 1; }",
     );
     ln(&mut s, "command -v setfacl >/dev/null || { echo \"setfacl is missing: install the acl package\" >&2; exit 1; }");
+    ln(
+        &mut s,
+        "# The page takes connections only from tailscaled: its uid, from the system unit's main",
+    );
+    ln(
+        &mut s,
+        "# process and its root-owned binary, not from any process that calls itself tailscaled.",
+    );
+    ln(
+        &mut s,
+        "pid=$(systemctl show -p MainPID --value tailscaled.service 2>/dev/null || true)",
+    );
+    ln(&mut s, "[ -n \"$pid\" ] && [ \"$pid\" != 0 ] || { echo \"tailscaled.service isn't running: the page takes connections only from it\" >&2; exit 1; }");
+    ln(&mut s, "exe=$(readlink -f /proc/$pid/exe)");
+    ln(&mut s, "[ \"$(stat -c %u \"$exe\")\" = 0 ] || { echo \"tailscaled's binary $exe isn't root's\" >&2; exit 1; }");
+    ln(&mut s, "proxy=$(stat -c %u /proc/$pid)");
     ln(&mut s, "");
     ln(
         &mut s,
@@ -382,14 +398,6 @@ pub(crate) fn script(plan: &Plan) -> Result<String> {
         "# 5. The install record podio doctor and serve --isolated check against.",
     );
     ln(&mut s, "install -d -o root -g root -m 755 /etc/podio-page");
-    ln(
-        &mut s,
-        "proxy=$(ps -o uid= -C tailscaled | head -1 | tr -d ' ')",
-    );
-    ln(
-        &mut s,
-        "[ -n \"$proxy\" ] || { echo \"tailscaled isn't running: the page takes connections only from it\" >&2; exit 1; }",
-    );
     ln(
         &mut s,
         &format!("sed -e \"s/__PAGE_UID__/$(id -u {user})/\" -e \"s/__PROXY_UID__/$proxy/\" > /etc/podio-page/page.json <<'RECORD'"),
@@ -665,7 +673,8 @@ mod tests {
             "setfacl -R -d -m u:podio-page:rwX,u:agent:rwX,m::rwx /home/agent/.local/share/orchestration/other",
             "\"uid\": __PAGE_UID__",
             "\"proxy_uid\": __PROXY_UID__",
-            "proxy=$(ps -o uid= -C tailscaled",
+            "pid=$(systemctl show -p MainPID --value tailscaled.service",
+            "proxy=$(stat -c %u /proc/$pid)",
             "\"merging_logins\": [\n    \"person\"\n  ]",
             "User=podio-page",
             "ExecStart=/usr/local/bin/podio serve acme --port 8782 --origin https://box:18782 --tab other --isolated",

@@ -698,11 +698,13 @@ fn serve(args: Args, ctx: &Ctx) -> Result<(), String> {
                 isolated::ProxyOnly {
                     inner: listener,
                     uid,
+                    refused: 0,
                 },
                 router,
             )
             .await
             .map_err(|e| format!("server stopped: {e}")),
+            // Not isolated: an isolated page always has a proxy_uid, since `refusals` requires one.
             None => axum::serve(listener, router)
                 .await
                 .map_err(|e| format!("server stopped: {e}")),
