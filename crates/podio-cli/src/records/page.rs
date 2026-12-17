@@ -80,6 +80,9 @@ pub(crate) enum Verb {
         /// Only actions recorded at or after this RFC 3339 time.
         #[arg(long, value_name = "RFC3339")]
         since: Option<String>,
+        /// The page's public folder; by default the install record's, else `~/.config/podio/public`.
+        #[arg(long, value_name = "DIR")]
+        public: Option<std::path::PathBuf>,
     },
 }
 
@@ -91,7 +94,9 @@ pub(super) fn run(verb: Verb, ctx: &Ctx) -> Res {
             json,
             enroll_code,
         } => crate::web::passkeys(ctx, remove.as_deref(), json, enroll_code).or_else(die),
-        Verb::Verify { since } => crate::web::verify(ctx, since.as_deref()).or_else(die),
+        Verb::Verify { since, public } => {
+            crate::web::verify(ctx, since.as_deref(), public.as_deref()).or_else(die)
+        }
     }
 }
 

@@ -7591,6 +7591,9 @@ fn every_accepted_action_is_signed_recorded_and_checks_offline() {
     let body = json!({"subject": "pr:o/r#7", "head": HEAD, "card": card});
     let r = s.post("/approve", s.step_up(&mut a, "/approve", &body));
     assert_eq!(r.status, 200, "{}", r.text);
+    // A body the page can't sign in canonical form is refused before anything runs.
+    let r = s.post("/answer", json!({"id": plain, "reply": "yes", "x": 1.5}));
+    assert_eq!(r.status, 400, "{}", r.text);
     let r = s.post("/answer", json!({"id": plain, "reply": "yes"}));
     assert_eq!(r.status, 200, "{}", r.text);
 
@@ -7639,6 +7642,10 @@ fn every_accepted_action_is_signed_recorded_and_checks_offline() {
     store
         .append_event(&actor, "page.action", None, &unsigned)
         .unwrap();
+    // A genuine action recorded again is a repeat, however good its signatures.
+    store
+        .append_event(&actor, "page.action", None, &events[1].payload)
+        .unwrap();
     drop(store);
     let o = e.run("central", &["page", "verify"]);
     assert!(!o.status.success());
@@ -7651,4 +7658,15 @@ fn every_accepted_action_is_signed_recorded_and_checks_offline() {
     assert_eq!(tail[0]["page"], "bad", "{out}");
     assert_eq!(tail[0]["assertion"], "bad", "{out}");
     assert_eq!(tail[1]["page"], "bad", "{out}");
+    assert_eq!(tail[2]["page"], "ok", "{out}");
+    assert_eq!(
+        tail[2]["problems"],
+        json!(["a repeat of an earlier action"]),
+        "{out}"
+    );
+    // The first two still verify on their own.
+    assert!(
+        out.lines().take(2).all(|l| !l.contains("problems")),
+        "{out}"
+    );
 }

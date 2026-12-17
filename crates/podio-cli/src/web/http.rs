@@ -404,6 +404,10 @@ fn handle(app: &App, method: &Method, path: &str, h: &HeaderMap, body: &[u8]) ->
     if !body.is_object() {
         return refuse(400, "bad request");
     }
+    // The page signs what it accepts in canonical form, which takes whole numbers only.
+    if podio_contracts::jcs::integers_only(&body).is_err() {
+        return refuse(400, "bad request: numbers must be whole");
+    }
     let card = if ACTIONS.contains(&path) {
         match super::tabs::own_card(app, &body) {
             Ok(c) => c,

@@ -790,38 +790,67 @@ pub(crate) fn publish_keys(
 }
 
 /// `podio page verify`: each `page.action` event checked against the public folder's keys.
-pub(crate) fn verify(ctx: &Ctx, since: Option<&str>) -> Result<(), String> {
+/// How long after its core's `at` an action may be recorded: a fresh step-up's `at` is when its
+/// challenge was issued, which may be two minutes before the click lands.
+const RECORD_SLACK: i64 = 300;
+
+pub(crate) fn verify(ctx: &Ctx, since: Option<&str>, public: Option<&Path>) -> Result<(), String> {
     let since = since
         .map(|t| clock::parse(t).ok_or_else(|| format!("--since {t}: not an RFC 3339 time")))
         .transpose()?;
-    let files = auth::Files::from_env().map_err(|e| e.0)?;
-    let public = envelope::read_public(&envelope::public_dir(files.dir()));
+    let dir = match public {
+        Some(d) => d.to_path_buf(),
+        None => envelope::public_dir(auth::Files::from_env().map_err(|e| e.0)?.dir()),
+    };
+    let public = envelope::read_public(&dir);
+    let scope = ctx.scope()?.to_string();
     let store = ctx.open_read_only()?;
     let events = store
         .events(Some(envelope::EVENT), 0)
         .map_err(|e| e.to_string())?;
-    let mut failed = 0;
+    let mut seen = HashSet::new();
+    let (mut checked, mut failed) = (0, 0);
     for e in events {
+        let p = &e.payload;
+        // Every nonce counts towards repeats, even before --since.
+        let fresh = p["nonce"]
+            .as_str()
+            .is_some_and(|n| seen.insert(n.to_string()));
         if since.is_some_and(|s| clock::parse(&e.ts).is_some_and(|t| t < s)) {
             continue;
         }
-        let page = envelope::check_page(&e.payload, &public);
-        let assertion = envelope::check_assertion(&e.payload, &public);
-        let by = e.actor.strip_prefix("user/");
+        checked += 1;
+        let page = envelope::check_page(p, &public);
+        let assertion = envelope::check_assertion(p, &public);
+        let mut problems = Vec::new();
         // The event's actor must be the login the page signed for.
-        let actor_ok = by == e.payload["login"].as_str();
-        if page != "ok" || assertion == "bad" || !actor_ok {
+        let by = e.actor.strip_prefix("user/");
+        if by.is_none() || by != p["login"].as_str() {
+            problems.push(format!("recorded by {}", e.actor));
+        }
+        if p["scope"].as_str() != Some(scope.as_str()) {
+            problems.push("signed for another scope".to_string());
+        }
+        if !fresh {
+            problems.push("a repeat of an earlier action".to_string());
+        }
+        let at = p["at"].as_str().and_then(clock::parse);
+        let ts = clock::parse(&e.ts);
+        if !matches!((at, ts), (Some(a), Some(t)) if t >= a - 5 && t <= a + RECORD_SLACK) {
+            problems.push("recorded at another time than signed".to_string());
+        }
+        if page != "ok" || assertion == "bad" || !problems.is_empty() {
             failed += 1;
         }
-        let mut line = json!({"id": e.id, "at": e.payload["at"], "kind": e.payload["kind"],
-            "login": e.payload["login"], "page": page, "assertion": assertion});
-        if !actor_ok {
-            line["actor"] = json!(e.actor);
+        let mut line = json!({"id": e.id, "at": p["at"], "kind": p["kind"],
+            "login": p["login"], "page": page, "assertion": assertion});
+        if !problems.is_empty() {
+            line["problems"] = json!(problems);
         }
         println!("{line}");
     }
     if failed > 0 {
-        return Err(format!("{failed} page action(s) don't verify"));
+        return Err(format!("{failed} of {checked} page action(s) don't verify"));
     }
     Ok(())
 }

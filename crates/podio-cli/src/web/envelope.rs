@@ -3,7 +3,7 @@
 //! the same bytes as its `WebAuthn` challenge. Anyone with the page's public folder can check both
 //! without asking the page.
 
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
@@ -67,15 +67,19 @@ impl std::fmt::Debug for PageKey {
 }
 
 impl PageKey {
-    /// The key in `dir/page-key`, made (mode 600) on first use. A key file anyone else can read
-    /// or write is refused.
+    /// The key in `dir/page-key`, made (mode 600) on first use: written whole to a temp file and
+    /// linked into place, so a crash or a second server never leaves a partial key. A key file
+    /// that isn't ours alone is refused.
     pub(crate) fn load_or_create(dir: &Path) -> Result<PageKey, String> {
         let path = dir.join(KEY_FILE);
         match std::fs::symlink_metadata(&path) {
             Ok(m) => {
-                if !m.file_type().is_file() || m.permissions().mode() & 0o077 != 0 {
+                // SAFETY: geteuid has no preconditions and can't fail.
+                let me = unsafe { libc::geteuid() };
+                if !m.file_type().is_file() || m.permissions().mode() & 0o077 != 0 || m.uid() != me
+                {
                     return Err(format!(
-                        "{} must be a regular file only its owner can read (mode 600)",
+                        "{} must be a regular file of ours only we can read (mode 600)",
                         path.display()
                     ));
                 }
@@ -91,15 +95,26 @@ impl PageKey {
                 std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
                 let mut seed = [0u8; 32];
                 openssl::rand::rand_bytes(&mut seed).map_err(|e| format!("no randomness: {e}"))?;
-                let mut f = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .open(&path)
-                    .map_err(|e| format!("{}: {e}", path.display()))?;
-                std::io::Write::write_all(&mut f, B64.encode(seed).as_bytes())
-                    .map_err(|e| format!("{}: {e}", path.display()))?;
-                Ok(PageKey(SigningKey::from_bytes(&seed)))
+                let tmp = dir.join(format!(".{KEY_FILE}.{}.{}", std::process::id(), nonce()?));
+                let made = (|| {
+                    let mut f = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .mode(0o600)
+                        .open(&tmp)?;
+                    std::io::Write::write_all(&mut f, B64.encode(seed).as_bytes())?;
+                    f.sync_all()?;
+                    std::fs::hard_link(&tmp, &path)
+                })();
+                let _ = std::fs::remove_file(&tmp);
+                match made {
+                    Ok(()) => Ok(PageKey(SigningKey::from_bytes(&seed))),
+                    // Another server made it first: use theirs.
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        PageKey::load_or_create(dir)
+                    }
+                    Err(e) => Err(format!("{}: {e}", path.display())),
+                }
             }
             Err(e) => Err(format!("{}: {e}", path.display())),
         }
@@ -135,9 +150,7 @@ pub(crate) fn public_dir(config: &Path) -> PathBuf {
 
 /// Writes a file in the public folder by a temp file and a rename, readable by all.
 fn put(dir: &Path, name: &str, doc: &Value) -> Result<(), String> {
-    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let tmp = dir.join(format!(".{name}.tmp"));
-    let _ = std::fs::remove_file(&tmp);
+    let tmp = dir.join(format!(".{name}.{}.{}", std::process::id(), nonce()?));
     let mut f = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -147,8 +160,14 @@ fn put(dir: &Path, name: &str, doc: &Value) -> Result<(), String> {
     let text = serde_json::to_string_pretty(doc).map_err(|e| e.to_string())?;
     std::io::Write::write_all(&mut f, text.as_bytes())
         .map_err(|e| format!("{}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, dir.join(name)).map_err(|e| format!("{}: {e}", dir.display()))
+    std::fs::rename(&tmp, dir.join(name)).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("{}: {e}", dir.display())
+    })
 }
+
+/// One publisher at a time in this process; the scopes of one page share the folder.
+static PUBLISHING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Publishes the page's key (when given) and every enrolled passkey's public key. A passkey
 /// published before and since removed stays listed, marked `removed`, so the actions it signed
@@ -158,14 +177,34 @@ pub(crate) fn publish(
     key: Option<&PageKey>,
     passkeys: &[PublicPasskey],
 ) -> Result<(), String> {
+    let _one = PUBLISHING
+        .lock()
+        .map_err(|_| "publishing is poisoned".to_string())?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let m = std::fs::symlink_metadata(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    // SAFETY: geteuid has no preconditions and can't fail.
+    let me = unsafe { libc::geteuid() };
+    if !m.is_dir() || m.uid() != me {
+        return Err(format!("{} must be a folder of ours", dir.display()));
+    }
+    // Only we write it, whatever the umask made it.
+    if m.permissions().mode() & 0o022 != 0 {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    let old = read_public(dir);
     if let Some(key) = key {
-        put(dir, "page.json", &json!({"key": key.public()}))?;
+        // A key the page signed with before stays listed, so what it signed still verifies.
+        let now = key.public();
+        let mut retired: Vec<String> = old.page_keys.into_iter().filter(|k| *k != now).collect();
+        retired.dedup();
+        put(dir, "page.json", &json!({"key": now, "retired": retired}))?;
     }
     let mut list: Vec<Value> = passkeys
         .iter()
         .map(|p| json!({"id": p.id, "login": p.login, "rp_id": p.rp_id, "key": p.key}))
         .collect();
-    for old in read_public(dir).passkeys {
+    for old in old.passkeys {
         if !passkeys.iter().any(|p| p.id == old.id) {
             list.push(json!({"id": old.id, "login": old.login, "rp_id": old.rp_id,
                 "key": old.key, "removed": true}));
@@ -177,7 +216,8 @@ pub(crate) fn publish(
 /// The keys a verifier trusts, read from the public folder.
 #[derive(Default)]
 pub(crate) struct Public {
-    pub page_key: Option<String>,
+    /// The page's key, then any it signed with before.
+    pub page_keys: Vec<String>,
     pub passkeys: Vec<PublicPasskey>,
 }
 
@@ -187,7 +227,11 @@ pub(crate) fn read_public(dir: &Path) -> Public {
             .ok()
             .and_then(|t| serde_json::from_str::<Value>(&t).ok())
     };
-    let page_key = read("page.json").and_then(|d| d["key"].as_str().map(str::to_string));
+    let page = read("page.json").unwrap_or_default();
+    let page_keys = std::iter::once(&page["key"])
+        .chain(page["retired"].as_array().into_iter().flatten())
+        .filter_map(|k| k.as_str().map(str::to_string))
+        .collect();
     let passkeys = read("passkeys.json")
         .and_then(|d| d.as_array().cloned())
         .unwrap_or_default()
@@ -201,7 +245,10 @@ pub(crate) fn read_public(dir: &Path) -> Public {
             })
         })
         .collect();
-    Public { page_key, passkeys }
+    Public {
+        page_keys,
+        passkeys,
+    }
 }
 
 /// The parts of a passkey assertion a verifier needs, base64url as the browser sent them.
@@ -277,7 +324,7 @@ fn core_of(env: &Value) -> Value {
 /// `ok`, `bad` or `unknown key` for the page's signature.
 pub(crate) fn check_page(env: &Value, public: &Public) -> &'static str {
     let key = env["page"]["key"].as_str().unwrap_or_default();
-    if public.page_key.as_deref() != Some(key) {
+    if !public.page_keys.iter().any(|k| k == key) {
         return "unknown key";
     }
     let ok = (|| {
@@ -390,6 +437,12 @@ mod tests {
         let other = PageKey::load_or_create(&dir("other")).unwrap();
         let forged = envelope(&core(), other.sign(&core()).unwrap(), None);
         assert_eq!(check_page(&forged, &public), "unknown key");
+        // Once the page moves to another key, what the old one signed still verifies.
+        publish(&d.join("public"), Some(&other), &[]).unwrap();
+        let public = read_public(&d.join("public"));
+        assert_eq!(check_page(&forged, &public), "ok");
+        let env = envelope(&core(), key.sign(&core()).unwrap(), None);
+        assert_eq!(check_page(&env, &public), "ok");
         let _ = std::fs::remove_dir_all(&d);
     }
 
