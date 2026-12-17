@@ -78,7 +78,8 @@ fn overlay(d: &mut Value, f: Fields, by_domain: bool) -> Res {
         }
     }
     if !f.reply.is_empty() {
-        obj(d).insert("replies".into(), json!(f.reply));
+        let replies = super::common::split_replies(f.reply.iter().map(String::as_str));
+        obj(d).insert("replies".into(), json!(replies));
     }
     if !f.link.is_empty() {
         obj(d).insert("links".into(), links(&f.link)?);

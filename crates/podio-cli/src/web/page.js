@@ -672,6 +672,52 @@
       && !b.dataset.override && !b.dataset.overrideRed && !b.dataset.free
       && (want !== "answer" || b.dataset.reply === opt.dataset.reply)) || null;
   }
+  // The inbox's order inside each section: newest first unless the reader picks another, kept
+  // across visits. The kit orders a section oldest first on every regroup, so this runs after it.
+  const SORT_KEY = "inbox-sort";
+  const cmp = (x, y) => (x < y ? -1 : x > y ? 1 : 0);
+  const cardOf = (r) => $("article", r) || r;
+  const sinceOf = (r) => +(r.dataset.since || 0);
+  const SORTS = {
+    newest: (a, b) => cmp(sinceOf(b), sinceOf(a)),
+    oldest: (a, b) => cmp(sinceOf(a), sinceOf(b)),
+    quick: (a, b) => cmp(+cardOf(b).dataset.click || 0, +cardOf(a).dataset.click || 0) || SORTS.newest(a, b),
+    domain: (a, b) => (cardOf(a).dataset.domain || "~").localeCompare(cardOf(b).dataset.domain || "~") || SORTS.newest(a, b),
+    size: (a, b) => cmp(+cardOf(a).dataset.mins || 0, +cardOf(b).dataset.mins || 0) || SORTS.newest(a, b),
+  };
+  const SORT_NAMES = [["newest", "Newest first"], ["oldest", "Oldest first"], ["quick", "Quickest first"], ["domain", "By domain"], ["size", "Shortest task first"]];
+  function setupSort(list) {
+    let how = "newest";
+    try { const saved = localStorage.getItem(SORT_KEY); if (SORTS[saved]) how = saved; } catch (_) {}
+    const sel = el("select", { id: "sort", class: "uk-select uk-select--sm", "aria-label": "Sort" });
+    for (const [v, l] of SORT_NAMES) {
+      const o = el("option", { value: v }, l);
+      if (v === how) o.selected = true;
+      sel.append(o);
+    }
+    const bar = el("div", { class: "inbox-sort" });
+    bar.append(sel);
+    list.before(bar);
+    const apply = () => {
+      for (const body of list.querySelectorAll(".uk-section__rows")) {
+        const rows = [...body.children].filter((r) => r.classList.contains("uk-session"));
+        const sorted = [...rows].sort(SORTS[how]);
+        if (sorted.some((r, i) => r !== rows[i])) body.append(...sorted);
+      }
+      if (list.observer) list.observer.takeRecords();
+      if (list.numberRows) list.numberRows();
+    };
+    if (list.regroup) {
+      const regroup = list.regroup.bind(list);
+      list.regroup = () => { regroup(); apply(); };
+    }
+    sel.addEventListener("change", () => {
+      how = SORTS[sel.value] ? sel.value : "newest";
+      try { localStorage.setItem(SORT_KEY, how); } catch (_) {}
+      apply();
+    });
+    apply();
+  }
   function armOption(opt) {
     for (const o of document.querySelectorAll(".uk-option[data-state=armed]")) disarmOption(o);
     const label = $(".uk-option__label", opt) || opt;
@@ -805,6 +851,7 @@
       disarmOption(opt);
       act(b, true);
     }, true);
+    setupSort(list);
     // The kit regroups the list on any change inside it, a field's character counter included,
     // and a regroup re-inserts every row: the field being typed in loses focus and a phone drops
     // its keyboard. Hold a regroup while a field in the list has focus; run it when focus leaves.

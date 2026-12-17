@@ -9,7 +9,7 @@ use super::merge::ready_step;
 use super::render::{card_html, esc, informational, s};
 use super::status;
 use crate::records::clock;
-use crate::records::common::{is_set, py_str};
+use crate::records::common::is_set;
 
 /// The kit's sections, in its order.
 const SECTIONS: [(&str, &str); 6] = [
@@ -135,13 +135,7 @@ fn options(card: &Value, html: &str) -> Vec<(String, &'static str, String)> {
     for a in acts {
         match a {
             "answer" if card.get("page") != Some(&Value::Bool(false)) && has("answer") => {
-                for r in card
-                    .get("replies")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                {
-                    let r = py_str(Some(r));
+                for r in crate::records::common::offered_replies(card) {
                     o.push((r.clone(), "answer", r));
                 }
             }
