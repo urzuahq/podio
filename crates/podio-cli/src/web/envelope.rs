@@ -261,43 +261,46 @@ pub(crate) fn assertion_of(c: &webauthn_rs::prelude::PublicKeyCredential) -> Val
     })
 }
 
-/// Signs one accepted action and appends it to the scope's store as a `page.action` event. With
-/// `signed`, the core and assertion of a fresh step-up; else a core made now.
-pub(crate) fn record(
+/// The envelope for one action, signed before it runs: with `signed`, the core and assertion of
+/// a fresh step-up; else a core made now.
+pub(crate) fn prepare(
     app: &super::App,
     origin: &str,
     login: &str,
     path: &str,
     action: &Value,
     signed: Option<&(Value, Value)>,
-) {
-    let res = (|| {
-        let (core, assertion) = if let Some((core, assertion)) = signed {
-            (core.clone(), Some(assertion.clone()))
-        } else {
-            let at = crate::records::clock::iso(crate::records::clock::now_secs());
-            let nonce = nonce()?;
-            let core = Core {
-                scope: &app.scope,
-                kind: path.trim_start_matches('/'),
-                login,
-                origin,
-                at: &at,
-                nonce: &nonce,
-                action,
-            }
-            .value();
-            (core, None)
-        };
-        let env = envelope(&core, app.page_key.sign(&core)?, assertion);
+) -> Result<Value, String> {
+    let (core, assertion) = if let Some((core, assertion)) = signed {
+        (core.clone(), Some(assertion.clone()))
+    } else {
+        let at = crate::records::clock::iso(crate::records::clock::now_secs());
+        let nonce = nonce()?;
+        let core = Core {
+            scope: &app.scope,
+            kind: path.trim_start_matches('/'),
+            login,
+            origin,
+            at: &at,
+            nonce: &nonce,
+            action,
+        }
+        .value();
+        (core, None)
+    };
+    Ok(envelope(&core, app.page_key.sign(&core)?, assertion))
+}
+
+/// Appends an accepted action's envelope to the scope's store as a `page.action` event.
+pub(crate) fn record(app: &super::App, login: &str, env: &Value) {
+    let res = app.ctx.open().and_then(|store| {
         let actor = podio_state::Actor::User(login.to_string());
-        let store = app.ctx.open()?;
         store
-            .append_event(&actor, EVENT, core["nonce"].as_str(), &env)
+            .append_event(&actor, EVENT, env["nonce"].as_str(), env)
             .map_err(|e| e.to_string())
-    })();
+    });
     if let Err(e) = res {
-        eprintln!("podio serve: can't record {path} by {login}: {e}");
+        eprintln!("podio serve: can't record {} by {login}: {e}", env["kind"]);
     }
 }
 

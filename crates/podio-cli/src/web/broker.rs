@@ -1,0 +1,458 @@
+//! The page broker (spec/page.md, The broker; MILE-8 D3): the agents' side of a page that never
+//! opens a store. `podio page broker` serves one scope's store on a Unix socket to the page user
+//! alone, and writes only what a page-signed envelope covers. `podio serve --broker <dir>` makes
+//! every store the page opens a broker store.
+
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::io::AsRawFd;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use podio_state::remote::Remote;
+use podio_state::{Collection, Error, Store};
+use serde_json::{json, Value};
+
+use super::envelope::{self, PageKey};
+use crate::records::clock;
+use crate::scope::Ctx;
+
+/// How far an envelope's `at` may be from the broker's clock.
+const FRESH: i64 = 300;
+/// The actions whose writes need the person's own passkey assertion.
+const ASSERTED: [&str; 7] = [
+    "accept",
+    "apply",
+    "approve",
+    "merge",
+    "approve-merge",
+    "merge-batch",
+    "approve-batch",
+];
+/// The longest request line the broker reads: a patch of the largest collection, with room.
+const MAX_LINE: u64 = 256 * 1024 * 1024;
+
+// ---------------------------------------------------------------------------------------------
+// The page's side.
+
+/// Where the page's brokers listen, and the key it signs its writes with. Set once, by
+/// `podio serve --broker`.
+struct Brokered {
+    dir: PathBuf,
+    key: Arc<PageKey>,
+    public: PathBuf,
+}
+
+static BROKERED: OnceLock<Brokered> = OnceLock::new();
+
+thread_local! {
+    /// The envelope of the action this thread is running, if any.
+    static CURRENT: std::cell::RefCell<Option<Value>> = const { std::cell::RefCell::new(None) };
+    /// The person's envelope a later step of their action rides (a queued merge, a rule).
+    static ON: std::cell::RefCell<Option<Value>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Makes every store this process opens a broker store: `<dir>/<scope>/page.sock`.
+pub(crate) fn enable(dir: PathBuf, key: Arc<PageKey>, public: PathBuf) {
+    let _ = BROKERED.set(Brokered { dir, key, public });
+}
+
+/// Keeps the running action's envelope with something the page will act on later (a queued
+/// merge, an allow rule), so that later step can show the person asked for it.
+pub(crate) fn hold(entry: &mut Value) {
+    if !enabled() {
+        return;
+    }
+    let env = CURRENT
+        .with(|c| c.borrow().clone())
+        .or_else(|| ON.with(|c| c.borrow().clone()));
+    if let Some(env) = env {
+        entry["envelope"] = env;
+    }
+}
+
+/// While the returned guard lives, this thread's writes as `by` ride the envelope `entry` kept,
+/// once the page has checked it: its own signature, `by`'s login and the person's passkey. A
+/// page not served through the broker checks nothing here.
+pub(crate) fn on_behalf(entry: &Value, by: &str) -> Result<OnBehalf, String> {
+    let Some(b) = BROKERED.get() else {
+        return Ok(OnBehalf);
+    };
+    let env = &entry["envelope"];
+    let public = envelope::read_public(&b.public);
+    if envelope::check_page(env, &public) != "ok"
+        || env["login"].as_str() != Some(by)
+        || envelope::check_assertion(env, &public) != "ok"
+    {
+        return Err(format!("no signed request from {by} for this"));
+    }
+    ON.with(|c| *c.borrow_mut() = Some(env.clone()));
+    Ok(OnBehalf)
+}
+
+pub(crate) struct OnBehalf;
+
+impl Drop for OnBehalf {
+    fn drop(&mut self) {
+        ON.with(|c| *c.borrow_mut() = None);
+    }
+}
+
+/// Whether `actor` is the page's own, not a person's: `kit/...`, or the page's `user/page`.
+fn page_own(actor: &str) -> bool {
+    actor.starts_with("kit/") || actor == "user/page"
+}
+
+pub(crate) fn enabled() -> bool {
+    BROKERED.get().is_some()
+}
+
+/// The scopes a brokered page can reach: each with a socket under the broker folder.
+pub(crate) fn scopes() -> Option<Vec<String>> {
+    let b = BROKERED.get()?;
+    let mut out: Vec<String> = std::fs::read_dir(&b.dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().join("page.sock").exists())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    out.sort();
+    Some(out)
+}
+
+/// The broker store for `scope`, when the page is brokered.
+pub(crate) fn open(scope: &str, read_only: bool) -> Option<Result<Store, String>> {
+    let b = BROKERED.get()?;
+    let client = Client {
+        socket: b.dir.join(scope).join("page.sock"),
+        scope: scope.to_string(),
+        key: Arc::clone(&b.key),
+        conn: Mutex::new(None),
+    };
+    Some(Store::remote(Arc::new(client), scope, read_only).map_err(|e| e.to_string()))
+}
+
+/// While the returned guard lives, this thread's writes carry `env`.
+pub(crate) fn acting(env: Value) -> Acting {
+    CURRENT.with(|c| *c.borrow_mut() = Some(env));
+    Acting
+}
+
+pub(crate) struct Acting;
+
+impl Drop for Acting {
+    fn drop(&mut self) {
+        CURRENT.with(|c| *c.borrow_mut() = None);
+    }
+}
+
+#[derive(Debug)]
+struct Client {
+    socket: PathBuf,
+    scope: String,
+    key: Arc<PageKey>,
+    conn: Mutex<Option<BufReader<UnixStream>>>,
+}
+
+fn broker_err(message: impl Into<String>) -> Error {
+    Error::Invalid {
+        field: "broker".into(),
+        message: message.into(),
+    }
+}
+
+impl Client {
+    /// The envelope a write carries: a person's write carries the action this thread runs; the
+    /// page's own (as `kit/...`) one of kind `kit` signed now, naming that action's nonce when
+    /// there is one.
+    fn envelope_for(&self, req: &Value) -> Result<Value, Error> {
+        let current = CURRENT.with(|c| c.borrow().clone());
+        let on = ON.with(|c| c.borrow().clone());
+        let actor = req["actor"].as_str().unwrap_or_default();
+        if !page_own(actor) {
+            if let Some(env) = current {
+                return Ok(env);
+            }
+            if on.is_none() {
+                return Err(broker_err(format!(
+                    "a write as {actor} outside an action the page signed"
+                )));
+            }
+        }
+        let at = clock::iso(clock::now_secs());
+        let nonce = envelope::nonce().map_err(broker_err)?;
+        let core = envelope::Core {
+            scope: &self.scope,
+            kind: "kit",
+            login: actor,
+            origin: "",
+            at: &at,
+            nonce: &nonce,
+            action: &json!({"op": req["op"], "for": current.as_ref().map(|e| &e["nonce"]),
+                "on": on}),
+        }
+        .value();
+        let page = self.key.sign(&core).map_err(broker_err)?;
+        Ok(envelope::envelope(&core, page, None))
+    }
+
+    fn exchange(&self, line: &str) -> Result<Value, Error> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| broker_err("the broker connection is poisoned"))?;
+        // One retry on a fresh connection: the broker may have restarted since the last call.
+        for attempt in 0..2 {
+            if conn.is_none() {
+                let s = UnixStream::connect(&self.socket)
+                    .map_err(|e| broker_err(format!("{}: {e}", self.socket.display())))?;
+                *conn = Some(BufReader::new(s));
+            }
+            let Some(c) = conn.as_mut() else { continue };
+            let sent = c
+                .get_mut()
+                .write_all(line.as_bytes())
+                .and_then(|()| c.get_mut().write_all(b"\n"));
+            let mut reply = String::new();
+            let got = sent.and_then(|()| c.read_line(&mut reply));
+            match got {
+                Ok(n) if n > 0 => {
+                    return serde_json::from_str(&reply)
+                        .map_err(|e| broker_err(format!("bad reply: {e}")))
+                }
+                _ if attempt == 0 => *conn = None,
+                Ok(_) => return Err(broker_err("the broker closed the connection")),
+                Err(e) => return Err(broker_err(e.to_string())),
+            }
+        }
+        Err(broker_err("the broker didn't answer"))
+    }
+}
+
+impl Remote for Client {
+    fn call(&self, mut req: Value) -> Result<Value, Error> {
+        if matches!(req["op"].as_str(), Some("patch" | "event")) {
+            req["envelope"] = self.envelope_for(&req)?;
+        }
+        let reply = self.exchange(&req.to_string())?;
+        if let Some(e) = reply.get("error") {
+            return Err(broker_err(e.as_str().unwrap_or("the broker refused")));
+        }
+        Ok(reply.get("ok").cloned().unwrap_or(Value::Null))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The broker's side.
+
+/// `podio page broker`.
+pub(crate) struct Args {
+    pub socket: PathBuf,
+    pub peer_uid: Option<u32>,
+    pub public: Option<PathBuf>,
+}
+
+/// The uid of the peer on a Unix socket, from `SO_PEERCRED`.
+fn peer_uid(s: &UnixStream) -> Option<u32> {
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut len = libc::socklen_t::try_from(std::mem::size_of::<libc::ucred>()).ok()?;
+    // SAFETY: `cred` and `len` are valid for writes of the size passed, and the fd is open for
+    // the call's duration.
+    let rc = unsafe {
+        libc::getsockopt(
+            s.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            std::ptr::addr_of_mut!(cred).cast(),
+            &raw mut len,
+        )
+    };
+    (rc == 0).then_some(cred.uid)
+}
+
+pub(crate) fn run(ctx: &Ctx, args: &Args) -> Result<(), String> {
+    let install = crate::machine::seal::read_install().ok();
+    let peer = args
+        .peer_uid
+        .or(install.as_ref().map(|i| i.uid))
+        .ok_or("no page user: pass --peer-uid, or seal the box (podio seal)")?;
+    let public = args
+        .public
+        .clone()
+        .or_else(|| install.as_ref().and_then(|i| i.public_dir.clone()))
+        .ok_or("no public folder: pass --public, or seal the box (podio seal)")?;
+    let scope = ctx.scope()?.to_string();
+    ctx.open()?;
+    let listener = listen(&args.socket)?;
+    println!(
+        "{}",
+        json!({"listening": args.socket, "scope": scope, "peer_uid": peer})
+    );
+    let _ = std::io::stdout().flush();
+    for stream in listener.incoming() {
+        let Ok(stream) = stream else { continue };
+        if peer_uid(&stream) != Some(peer) {
+            eprintln!(
+                "{}",
+                json!({"refused": "peer", "uid": peer_uid(&stream), "scope": scope})
+            );
+            continue;
+        }
+        let ctx = ctx.clone();
+        let public = public.clone();
+        std::thread::spawn(move || {
+            if let Err(e) = session(&ctx, stream, &public) {
+                eprintln!("{}", json!({"error": e, "scope": ctx.scope}));
+            }
+        });
+    }
+    Ok(())
+}
+
+/// Binds `path`, replacing a socket left by an earlier broker but never any other file.
+fn listen(path: &Path) -> Result<UnixListener, String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_socket() => {
+            std::fs::remove_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        Ok(_) => return Err(format!("{} exists and isn't a socket", path.display())),
+        Err(_) => {}
+    }
+    let l = UnixListener::bind(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(l)
+}
+
+fn session(ctx: &Ctx, stream: UnixStream, public: &Path) -> Result<(), String> {
+    let mut store = ctx.open()?;
+    let mut out = stream.try_clone().map_err(|e| e.to_string())?;
+    let mut lines = BufReader::new(std::io::Read::take(stream, MAX_LINE));
+    loop {
+        let mut line = String::new();
+        if lines.read_line(&mut line).map_err(|e| e.to_string())? == 0 {
+            return Ok(());
+        }
+        let reply = match serde_json::from_str::<Value>(&line) {
+            Ok(req) => match answer(&mut store, &req, public) {
+                Ok(v) => json!({"ok": v}),
+                Err(e) => json!({"error": e}),
+            },
+            Err(e) => json!({"error": format!("not a request: {e}")}),
+        };
+        out.write_all(format!("{reply}\n").as_bytes())
+            .map_err(|e| e.to_string())?;
+    }
+}
+
+fn answer(store: &mut Store, req: &Value, public: &Path) -> Result<Value, String> {
+    if matches!(req["op"].as_str(), Some("patch" | "event")) {
+        allowed(store, req, &envelope::read_public(public))?;
+    }
+    podio_state::remote::serve(store, req).map_err(|e| e.to_string())
+}
+
+/// Whether a write may go in: its envelope verifies, is fresh, and covers its actor and kind.
+fn allowed(store: &Store, req: &Value, public: &envelope::Public) -> Result<(), String> {
+    let env = &req["envelope"];
+    if envelope::check_page(env, public) != "ok" {
+        return Err("refused: the write carries no envelope the page signed".into());
+    }
+    if env["scope"].as_str() != Some(store.scope()) {
+        return Err("refused: the envelope is for another scope".into());
+    }
+    let at = env["at"].as_str().and_then(clock::parse);
+    if at.is_none_or(|a| (clock::now_secs() - a).abs() > FRESH) {
+        return Err("refused: the envelope is stale".into());
+    }
+    let actor = req["actor"].as_str().unwrap_or_default();
+    let kind = env["kind"].as_str().unwrap_or_default();
+    let login = env["login"].as_str().unwrap_or_default();
+    if page_own(actor) {
+        if kind != "kit" || login != actor {
+            return Err(format!(
+                "refused: a write as {actor} needs the page's own envelope"
+            ));
+        }
+        return check_tail(store, req, env, public, kind);
+    }
+    if let Some(user) = actor.strip_prefix("user/") {
+        if kind == "kit" {
+            // A later step of the person's own action: the page's envelope carries theirs.
+            let on = &env["action"]["on"];
+            if login != actor
+                || envelope::check_page(on, public) != "ok"
+                || on["scope"].as_str() != Some(store.scope())
+                || on["login"].as_str() != Some(user)
+                || envelope::check_assertion(on, public) != "ok"
+            {
+                return Err(format!(
+                    "refused: a write as {actor} needs that person's signed request"
+                ));
+            }
+            return check_tail(store, req, env, public, kind);
+        }
+        if user != login {
+            return Err(format!(
+                "refused: a write as {actor} needs that person's action"
+            ));
+        }
+    } else if actor.starts_with("kit/") {
+        if kind != "kit" || login != actor {
+            return Err(format!(
+                "refused: a write as {actor} needs the page's own envelope"
+            ));
+        }
+    } else {
+        return Err(format!("refused: the page doesn't write as {actor}"));
+    }
+    check_tail(store, req, env, public, kind)
+}
+
+/// The checks every write passes after its actor's: the person's passkey where the action needs
+/// it, and a page action recorded with its own envelope.
+fn check_tail(
+    store: &Store,
+    req: &Value,
+    env: &Value,
+    public: &envelope::Public,
+    kind: &str,
+) -> Result<(), String> {
+    let asserted = || {
+        envelope::check_assertion(env, public) == "ok"
+            || (kind == "kit" && envelope::check_assertion(&env["action"]["on"], public) == "ok")
+    };
+    if ASSERTED.contains(&kind) && !asserted() {
+        return Err(format!(
+            "refused: {kind} needs the person's passkey over this action"
+        ));
+    }
+    if req["op"] == "patch" && answers_policy(store, &req["patch"])? && !asserted() {
+        return Err("refused: a policy answer needs the person's passkey over it".into());
+    }
+    if req["op"] == "event" && req["kind"] == envelope::EVENT && req["payload"] != *env {
+        return Err("refused: a page action is recorded with its own envelope".into());
+    }
+    Ok(())
+}
+
+/// Whether a patch changes a policy decision.
+fn answers_policy(store: &Store, patch: &Value) -> Result<bool, String> {
+    let touched = podio_state::remote::patch_touches(patch);
+    let Some(after) = touched.get(Collection::Decisions.name()) else {
+        return Ok(false);
+    };
+    let now = store
+        .list(Collection::Decisions)
+        .map_err(|e| e.to_string())?;
+    Ok(after
+        .iter()
+        .filter(|d| !now.contains(d))
+        .any(|d| d.get("policy").is_some_and(|p| !p.is_null())))
+}

@@ -594,11 +594,12 @@ fn hold_if_limited(
         return (503, json!({"error": why, "rate_limited": true}));
     }
     let Some(card) = card else { return out };
-    let held = json!({"action": act, "head": head, "by": login, "auth": auth.stamp,
+    let mut held = json!({"action": act, "head": head, "by": login, "auth": auth.stamp,
                       "passkey": auth.passkey, "override": over, "card": card,
                       "at": prev.and_then(|p| p.get("at")).cloned().unwrap_or_else(|| json!(now())),
                       "tried_at": now(), "retry_at": zone.iso(retry_at), "reason": l.reason,
                       "attempts": tries});
+    super::broker::hold(&mut held);
     let set = edit_todo(app, &Actor::User(login.to_string()), id, |t| {
         if !todo_open(t) || t["merge"]["head"] != head {
             return false;
@@ -668,6 +669,13 @@ fn watch_rate_held(app: &App, did: &mut Vec<Value>) {
         let by = py_str(l.get("by"));
         let head = py_str(l.get("head"));
         let act = text(l, "action").unwrap_or_default();
+        let _on = match super::broker::on_behalf(l, &by) {
+            Ok(g) => g,
+            Err(why) => {
+                eprintln!("podio serve: not retrying task {id}: {why}");
+                continue;
+            }
+        };
         let Some(stamp) = text(l, "auth") else {
             log_event(
                 app,
@@ -772,8 +780,9 @@ fn hold_stacked(
     auth: &str,
 ) -> Outcome {
     let head = mt.head.clone();
-    let fresh = json!({"by": login, "as": gh::gh_login(), "approved_at": now(), "head": head,
+    let mut fresh = json!({"by": login, "as": gh::gh_login(), "approved_at": now(), "head": head,
                        "reruns": [], "red": [], "via": "watch", "auth": auth});
+    super::broker::hold(&mut fresh);
     let set = edit_todo(app, &Actor::User(login.to_string()), id, |t| {
         if t["merge"]["head"] != head.as_str() {
             return false;
@@ -841,6 +850,7 @@ fn record_handoff(
             if let Some(w) = &why {
                 aw["fallback"] = json!(format!("{} refused: {w}", via.unwrap_or_default()));
             }
+            super::broker::hold(&mut aw);
             let set = edit_todo(app, &user, id, |t| {
                 if t["merge"]["head"] != head.as_str() {
                     return false;
@@ -870,7 +880,8 @@ fn record_handoff(
         Handoff::Queued | Handoff::Auto | Handoff::Merged(_) => {
             let queued = matches!(res, Handoff::Queued);
             let kind = if queued { "queued" } else { "auto" };
-            let stamp = json!({"by": login, "at": now(), "head": head, "via": via});
+            let mut stamp = json!({"by": login, "at": now(), "head": head, "via": via});
+            super::broker::hold(&mut stamp);
             edit_todo(app, &user, id, |t| {
                 if t["merge"]["head"] != head.as_str() {
                     return false;
@@ -1101,6 +1112,7 @@ fn approve_merge_now(
     if !errors.is_empty() {
         aw["rerun_errors"] = json!(errors);
     }
+    super::broker::hold(&mut aw);
     let unread = stacked.as_ref().err().cloned();
     let stacked = stacked.ok().flatten();
     if let Some(b) = &stacked {
@@ -1859,6 +1871,13 @@ fn watch_held(app: &App, did: &mut Vec<Value>) {
         };
         let q = m[kind].clone();
         let by = py_str(q.get("by"));
+        let _on = match super::broker::on_behalf(&q, &by) {
+            Ok(g) => g,
+            Err(why) => {
+                eprintln!("podio serve: not settling task {id}: {why}");
+                continue;
+            }
+        };
         let ms = gh::merge_state(&mt.url);
         let Some(state) = ms.state.as_deref() else {
             continue;
@@ -2120,6 +2139,13 @@ pub(super) fn watch_awaiting(app: &App) -> Vec<Value> {
             continue;
         };
         let by = py_str(aw.get("by"));
+        let _on = match super::broker::on_behalf(aw, &by) {
+            Ok(g) => g,
+            Err(why) => {
+                eprintln!("podio serve: not merging task {id}: {why}");
+                continue;
+            }
+        };
         let req = gh::requirements(&mt.url, &mt.head);
         if let Some(b) = req.blocked.iter().find(|b| b.starts_with("head moved")) {
             did.push(await_update(app, &id, &url, None, Some(b)));

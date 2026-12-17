@@ -62,7 +62,7 @@ fn setup(tag: &str) -> (Arc<Local>, std::path::PathBuf) {
 #[test]
 fn a_remote_store_reads_and_writes_the_store_it_reaches() {
     let (local, dir) = setup("rw");
-    let mut remote = Store::remote(local.clone(), "s", false).unwrap();
+    let mut remote = Store::remote(Arc::<Local>::clone(&local), "s", false).unwrap();
     let actor = Actor::Central;
     remote
         .edit(&actor, |st| {
@@ -107,7 +107,7 @@ fn a_remote_store_reads_and_writes_the_store_it_reaches() {
 #[test]
 fn a_write_over_a_change_made_since_the_read_is_refused() {
     let (local, dir) = setup("conflict");
-    let mut remote = Store::remote(local.clone(), "s", false).unwrap();
+    let mut remote = Store::remote(Arc::<Local>::clone(&local), "s", false).unwrap();
     let actor = Actor::Central;
     *local.before_patch.lock().unwrap() = Some(Box::new(|s: &mut Store| {
         s.edit(&Actor::Central, |st| {
@@ -145,7 +145,7 @@ fn a_write_over_a_change_made_since_the_read_is_refused() {
 #[test]
 fn a_read_only_remote_store_sends_no_write_and_the_scope_must_match() {
     let (local, dir) = setup("ro");
-    let mut remote = Store::remote(local.clone(), "s", true).unwrap();
+    let mut remote = Store::remote(Arc::<Local>::clone(&local), "s", true).unwrap();
     assert!(remote
         .edit(&Actor::Central, |st| {
             st.meta.insert("x".into(), json!(1));
@@ -156,5 +156,29 @@ fn a_read_only_remote_store_sends_no_write_and_the_scope_must_match() {
         .append_event(&Actor::Central, "k", None, &json!({}))
         .is_err());
     assert!(Store::remote(local, "other", false).is_err());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn edit_then_checks_first_and_writes_once() {
+    let (local, dir) = setup("then");
+    let mut remote = Store::remote(Arc::<Local>::clone(&local), "s", false).unwrap();
+    let before = remote.version().unwrap();
+    remote
+        .edit_then(
+            &Actor::Central,
+            |st| {
+                st.meta.insert("note".into(), json!(1));
+                Ok(())
+            },
+            |(), st| {
+                st.meta.insert("note".into(), json!(2));
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(remote.meta().unwrap()["note"], 2);
+    // The check wrote nothing: one write, one version step.
+    assert_eq!(remote.version().unwrap(), before + 1);
     let _ = std::fs::remove_dir_all(dir);
 }

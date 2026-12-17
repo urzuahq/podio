@@ -219,7 +219,7 @@ pub fn serve(store: &mut Store, req: &Value) -> Result<Value, Error> {
             let actor = Actor::parse(s("actor")?)?;
             let p = req["patch"].clone();
             if req["dry_run"] == true {
-                store.edit_then(&actor, |st| apply(st, &p), |(), _| Ok(()))?;
+                store.check_edit(&actor, |st| apply(st, &p))?;
             } else {
                 store.edit(&actor, |st| apply(st, &p))?;
             }

@@ -387,6 +387,32 @@ impl Store {
         Ok(out)
     }
 
+    /// Checks the change `f` makes as `edit` would (the actor may make it, and it writes), then
+    /// rolls it back: nothing is written.
+    pub fn check_edit(
+        &mut self,
+        actor: &Actor,
+        f: impl FnOnce(&mut State) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        if self.remote.is_some() {
+            return Err(Error::Invalid {
+                field: "broker".into(),
+                message: "a broker store checks its own edits".into(),
+            });
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        writable(&tx)?;
+        let before = read_state(&tx)?;
+        let mut after = before.clone();
+        f(&mut after)?;
+        owner::stamp(actor, &before, &mut after)?;
+        write(&tx, actor, &before, &after)?;
+        tx.rollback()?;
+        Ok(())
+    }
+
     /// Log an event that happened outside the records, as a single insert. Returns its id.
     pub fn append_event(
         &self,

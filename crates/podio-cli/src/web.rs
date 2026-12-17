@@ -23,6 +23,7 @@ mod apply_judge;
 mod approvals;
 mod attention;
 pub(crate) mod auth;
+pub(crate) mod broker;
 pub(crate) mod envelope;
 mod gates;
 mod http;
@@ -58,6 +59,10 @@ pub(crate) struct Args {
     /// from root-owned directories and work only in its own clones (spec/page.md).
     #[arg(long)]
     isolated: bool,
+    /// Reach every scope through its page broker, `<DIR>/<scope>/page.sock`, never opening a
+    /// store (spec/page.md, The broker).
+    #[arg(long, value_name = "DIR")]
+    broker: Option<PathBuf>,
 }
 
 /// One built page: its cards document and a version that changes with its content.
@@ -629,6 +634,18 @@ fn serve(args: Args, ctx: &Ctx) -> Result<(), String> {
         }
     }
     let several = served.len() > 1;
+    let files = auth::Files::from_env().map_err(|e| e.0)?;
+    let page_key = Arc::new(envelope::PageKey::load_or_create(files.dir())?);
+    // Only the isolated page writes the install's public folder; any other publishes its own.
+    let public_dir = if args.isolated {
+        envelope::public_dir(files.dir())
+    } else {
+        files.dir().join("public")
+    };
+    publish_keys(&files, Some(&page_key), &public_dir)?;
+    if let Some(dir) = &args.broker {
+        broker::enable(dir.clone(), Arc::clone(&page_key), public_dir.clone());
+    }
     let mut ctxs = Vec::new();
     for s in &served {
         if several && !tabs::valid_name(s) {
@@ -650,15 +667,6 @@ fn serve(args: Args, ctx: &Ctx) -> Result<(), String> {
         .iter()
         .map(|o| parse_origin(o))
         .collect::<Result<Vec<_>, _>>()?;
-    let files = auth::Files::from_env().map_err(|e| e.0)?;
-    let page_key = Arc::new(envelope::PageKey::load_or_create(files.dir())?);
-    // Only the isolated page writes the install's public folder; any other publishes its own.
-    let public_dir = if args.isolated {
-        envelope::public_dir(files.dir())
-    } else {
-        files.dir().join("public")
-    };
-    publish_keys(&files, Some(&page_key), &public_dir)?;
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -855,9 +863,13 @@ pub(crate) fn verify(ctx: &Ctx, since: Option<&str>, public: Option<&Path>) -> R
     Ok(())
 }
 
-/// Every scope under the state root that has a store, for machine-wide announcements.
+/// Every scope under the state root that has a store, for machine-wide announcements; for a page
+/// served through the broker, every scope it has a broker for.
 fn scopes(ctx: &Ctx) -> Vec<String> {
     let own = ctx.scope.clone().into_iter().collect::<Vec<_>>();
+    if let Some(reach) = broker::scopes() {
+        return reach;
+    }
     let Ok(path) = ctx.store_path() else {
         return own;
     };

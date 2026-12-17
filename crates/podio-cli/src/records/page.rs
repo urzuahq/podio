@@ -74,6 +74,19 @@ pub(crate) enum Verb {
         #[arg(long, conflicts_with = "remove")]
         enroll_code: bool,
     },
+    /// Serve this scope's store to the isolated page on a Unix socket, writing only what a
+    /// page-signed envelope covers (spec/page.md, The broker). Runs as the agents' user.
+    Broker {
+        /// The socket to listen on, as `/run/podio/<scope>/page.sock`.
+        #[arg(long, value_name = "PATH")]
+        socket: std::path::PathBuf,
+        /// The page user's uid; by default the install record's.
+        #[arg(long, value_name = "UID")]
+        peer_uid: Option<u32>,
+        /// The page's public folder; by default the install record's.
+        #[arg(long, value_name = "DIR")]
+        public: Option<std::path::PathBuf>,
+    },
     /// Check every action the page recorded against the keys in its public folder, one JSON line
     /// each; exits 1 if any doesn't verify.
     Verify {
@@ -94,6 +107,19 @@ pub(super) fn run(verb: Verb, ctx: &Ctx) -> Res {
             json,
             enroll_code,
         } => crate::web::passkeys(ctx, remove.as_deref(), json, enroll_code).or_else(die),
+        Verb::Broker {
+            socket,
+            peer_uid,
+            public,
+        } => crate::web::broker::run(
+            ctx,
+            &crate::web::broker::Args {
+                socket,
+                peer_uid,
+                public,
+            },
+        )
+        .or_else(die),
         Verb::Verify { since, public } => {
             crate::web::verify(ctx, since.as_deref(), public.as_deref()).or_else(die)
         }

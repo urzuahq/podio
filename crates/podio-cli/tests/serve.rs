@@ -6,7 +6,7 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -80,6 +80,8 @@ exit 0
 
 struct Env {
     dir: PathBuf,
+    /// Brokers started for pages served through them (`PODIO_TEST_BROKER`), killed on drop.
+    brokers: std::cell::RefCell<Vec<std::process::Child>>,
 }
 
 impl Env {
@@ -113,7 +115,10 @@ impl Env {
             json!({"content": cfg}).to_string(),
         )
         .unwrap();
-        let e = Env { dir };
+        let e = Env {
+            dir,
+            brokers: std::cell::RefCell::new(Vec::new()),
+        };
         e.ok("central", &["note", "start"]);
         e.edit(|st| {
             st.meta.insert("answerers".into(), json!([ME]));
@@ -191,11 +196,41 @@ impl Env {
     }
 
     fn serve_args(&self, stderr: Stdio, envs: &[(&str, &str)], more: &[&str]) -> Server {
+        // With PODIO_TEST_BROKER set, every page is served through brokers (spec/page.md, The
+        // broker), with no state root of its own.
+        let brokered = std::env::var_os("PODIO_TEST_BROKER").is_some()
+            && !more.contains(&"--broker")
+            && !envs.iter().any(|(k, _)| *k == "PODIO_STATE_ROOT");
+        let run = self.dir.join("run");
+        let nowhere = self.dir.join("no-state");
+        let mut extra: Vec<String> = Vec::new();
+        let mut env_extra: Vec<(String, String)> = Vec::new();
+        if brokered {
+            let mut scopes = vec!["t".to_string()];
+            scopes.extend(
+                more.windows(2)
+                    .filter(|w| w[0] == "--tab")
+                    .map(|w| w[1].to_string()),
+            );
+            for sc in scopes {
+                if !run.join(&sc).join("page.sock").exists() {
+                    let (child, _) = broker_for(self, &sc, my_uid());
+                    self.brokers.borrow_mut().push(child);
+                }
+            }
+            extra = vec!["--broker".into(), run.to_string_lossy().into_owned()];
+            env_extra.push((
+                "PODIO_STATE_ROOT".into(),
+                nowhere.to_string_lossy().into_owned(),
+            ));
+        }
         let mut child = self
             .cmd("central")
             .envs(envs.iter().copied())
+            .envs(env_extra)
             .args(["serve", "--port", "0", "--origin", ORIGIN])
             .args(more)
+            .args(extra)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(stderr)
@@ -265,6 +300,10 @@ impl Env {
 
 impl Drop for Env {
     fn drop(&mut self) {
+        for b in self.brokers.borrow_mut().iter_mut() {
+            let _ = b.kill();
+            let _ = b.wait();
+        }
         let _ = fs::remove_dir_all(&self.dir);
     }
 }
@@ -6106,6 +6145,9 @@ fn by_default_every_step_up_action_asks_for_a_fresh_assertion() {
 
 #[test]
 fn a_step_up_window_covers_later_actions_on_its_session_and_survives_a_restart() {
+    if windowless() {
+        return;
+    }
     let e = Env::new();
     e.ok("central", &["config", "set", "page.stepup_ttl", "24h"]);
     let ev = e.store().events(None, 0).unwrap();
@@ -6174,6 +6216,9 @@ fn a_step_up_window_lapses_and_the_prompt_comes_back() {
 
 #[test]
 fn a_sign_in_opens_the_window_signing_out_ends_it_and_always_ends_open_ones() {
+    if windowless() {
+        return;
+    }
     let e = Env::new();
     e.ok("central", &["config", "set", "page.stepup_ttl", "24h"]);
     gate_pr(&e, HEAD, 0);
@@ -6253,6 +6298,9 @@ fn a_step_up_window_never_outlives_its_session() {
 
 #[test]
 fn a_step_up_opens_the_window_on_a_session_signed_in_without_one() {
+    if windowless() {
+        return;
+    }
     let e = Env::new();
     gate_pr(&e, HEAD, 0);
     let (s, mut a) = signed_in(&e);
@@ -7669,4 +7717,138 @@ fn every_accepted_action_is_signed_recorded_and_checks_offline() {
         out.lines().take(2).all(|l| !l.contains("problems")),
         "{out}"
     );
+}
+
+/// `podio page broker` for scope t on `<dir>/run/t/page.sock`, admitting `uid`; waits until it
+/// listens.
+fn broker(e: &Env, uid: u32) -> (std::process::Child, PathBuf) {
+    broker_for(e, "t", uid)
+}
+
+fn broker_for(e: &Env, scope: &str, uid: u32) -> (std::process::Child, PathBuf) {
+    let run = e.dir.join("run");
+    fs::create_dir_all(run.join(scope)).unwrap();
+    let sock = run.join(scope).join("page.sock");
+    let mut child = e
+        .cmd("central")
+        .env("PODIO_SCOPE", scope)
+        .args(["page", "broker", "--socket"])
+        .arg(&sock)
+        .args(["--peer-uid", &uid.to_string(), "--public"])
+        .arg(e.dir.join("home/.config/podio/public"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert!(line.contains("listening"), "broker didn't start: {line}");
+    (child, run)
+}
+
+/// A page served through the broker honours no step-up window (spec/page.md, The broker).
+fn windowless() -> bool {
+    std::env::var_os("PODIO_TEST_BROKER").is_some()
+}
+
+fn my_uid() -> u32 {
+    fs::metadata("/proc/self").unwrap().uid()
+}
+
+/// One request to a broker socket as this process; None when it closes without a reply.
+fn ask_broker(sock: &Path, req: &Value) -> Option<Value> {
+    use std::io::Write as _;
+    let mut s = std::os::unix::net::UnixStream::connect(sock).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let _ = writeln!(s, "{req}");
+    let mut line = String::new();
+    BufReader::new(s).read_line(&mut line).ok()?;
+    serde_json::from_str(&line).ok()
+}
+
+#[test]
+fn a_brokered_page_never_opens_a_store_and_the_broker_writes_only_what_the_page_signed() {
+    let e = Env::new();
+    gate_pr(&e, HEAD, 0);
+    e.thread("api", "domain", "here");
+    let plain = add_decision(&e, "Protect tags?");
+    let run = e.dir.join("run");
+    let nowhere = e.dir.join("no-state");
+    let nowhere = nowhere.to_str().unwrap();
+    // The broker listens before the page opens its scope. It reads the public folder, which
+    // the page fills as it starts, on every write.
+    let (mut b, _) = broker(&e, my_uid());
+    let mut s = e.serve_args(
+        Stdio::inherit(),
+        &[("PODIO_STATE_ROOT", nowhere)],
+        &["--broker", run.to_str().unwrap()],
+    );
+    let mut a = authenticator();
+    let code = e.ok("central", &["page", "passkeys", "--enroll-code"]);
+    let r = s.enroll(&mut a, code["code"].as_str());
+    assert_eq!(r.status, 200, "{}", r.text);
+    let r = s.sign_in(&mut a);
+    assert_eq!(r.status, 200, "{}", r.text);
+
+    let card = s.card_id("pr:o/r#7");
+    let body = json!({"subject": "pr:o/r#7", "head": HEAD, "card": card});
+    let r = s.post("/approve", s.step_up(&mut a, "/approve", &body));
+    assert_eq!(r.status, 200, "{}", r.text);
+    let r = s.post("/answer", json!({"id": plain, "reply": "yes"}));
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert!(
+        !Path::new(nowhere).exists(),
+        "the page made a state root of its own"
+    );
+    let st = e.state();
+    let d = st
+        .list(Collection::Decisions)
+        .iter()
+        .find(|d| d["id"] == plain)
+        .cloned()
+        .unwrap();
+    assert_eq!(
+        (d["answer"].as_str(), d["by"].as_str()),
+        (Some("yes"), Some(ME))
+    );
+    let o = e.run("central", &["page", "verify"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stdout));
+    assert_eq!(String::from_utf8_lossy(&o.stdout).lines().count(), 2);
+
+    // Anyone else's write is refused: no envelope, an envelope the page didn't sign, or the
+    // page's own envelope stretched to a person's write.
+    let sock = run.join("t/page.sock");
+    let patch = json!({"op": "patch", "actor": format!("user/{ME}"),
+        "patch": {"colls": {}, "meta": {"note": {"before": "x", "after": 1}}}});
+    let r = ask_broker(&sock, &patch).unwrap();
+    assert!(r["error"].as_str().unwrap().contains("refused"), "{r}");
+    let events = e.store().events(Some("page.action"), 0).unwrap();
+    let mut forged = patch.clone();
+    forged["envelope"] = events[1].payload.clone();
+    forged["envelope"]["login"] = json!("someone");
+    let r = ask_broker(&sock, &forged).unwrap();
+    assert!(r["error"].as_str().unwrap().contains("refused"), "{r}");
+    // A real approve's envelope doesn't let a write as kit/page through.
+    let mut stretched = patch;
+    stretched["actor"] = json!("kit/page");
+    stretched["envelope"] = events[0].payload.clone();
+    let r = ask_broker(&sock, &stretched).unwrap();
+    assert!(r["error"].as_str().unwrap().contains("refused"), "{r}");
+    // A page action recorded twice is refused, being stale or not its own.
+    let replay = json!({"op": "event", "actor": format!("user/{ME}"), "kind": "page.action",
+        "payload": events[1].payload, "envelope": events[0].payload});
+    let r = ask_broker(&sock, &replay).unwrap();
+    assert!(r["error"].as_str().unwrap().contains("refused"), "{r}");
+    let _ = b.kill();
+    let _ = b.wait();
+
+    // A broker for another uid closes the connection before reading anything.
+    let _ = fs::remove_file(&sock);
+    let (mut other, _) = broker(&e, my_uid() + 1);
+    assert_eq!(ask_broker(&sock, &json!({"op": "scope"})), None);
+    let _ = other.kill();
+    let _ = other.wait();
 }
