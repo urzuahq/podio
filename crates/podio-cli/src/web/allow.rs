@@ -252,10 +252,14 @@ pub(super) fn watch(app: &App, did: &mut Vec<Value>) {
             continue;
         }
         let by = py_str(rule.get("by"));
+        let key = format!("{ALLOW_PREFIX}approve.{class}");
+        // The person signed this very rule: its class's key, turned on.
+        let signed = |a: &Value| a["key"] == key.as_str() && a["value"] == "on";
         let expect = super::broker::Expect {
             scope: &app.scope,
             kinds: super::broker::RULES,
             task: None,
+            action: &signed,
         };
         let _on = match super::broker::on_behalf(rule, &by, &expect) {
             Ok(g) => g,
@@ -264,7 +268,6 @@ pub(super) fn watch(app: &App, did: &mut Vec<Value>) {
                 continue;
             }
         };
-        let key = format!("{ALLOW_PREFIX}approve.{class}");
         let stamp = stamp(&key);
         // An attempt that didn't approve is retried every 4 watch periods (two minutes live).
         if !merge::due(

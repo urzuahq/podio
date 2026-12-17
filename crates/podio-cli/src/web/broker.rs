@@ -98,6 +98,14 @@ pub(crate) struct Expect<'a> {
     pub kinds: &'a [&'a str],
     /// The task and head it acts on; None for a rule, which names none.
     pub task: Option<(&'a str, &'a str)>,
+    /// Anything else the signed action must say for this step: a rule's key, a merge's
+    /// override.
+    pub action: &'a dyn Fn(&Value) -> bool,
+}
+
+/// An `Expect::action` that asks nothing more.
+pub(crate) fn any_action(_: &Value) -> bool {
+    true
 }
 
 /// Whether an action's body names task `id` at `head`: on its own, or in a batch's items.
@@ -138,6 +146,7 @@ pub(crate) fn on_behalf(entry: &Value, by: &str, expect: &Expect<'_>) -> Result<
         && expect
             .task
             .is_none_or(|(id, head)| names_task(&env["action"], id, head))
+        && (expect.action)(&env["action"])
         && envelope::assertion_live(env, &public);
     if !fits {
         return Err(format!("no request signed by {by} for this"));
@@ -280,7 +289,11 @@ impl Client {
             };
             match round(c, line) {
                 Ok(v) => return Ok(v),
-                Err(e) if attempt == 1 => return Err(e),
+                Err(e) if attempt == 1 => {
+                    // A reply that comes late must not answer the next request.
+                    *conn = None;
+                    return Err(e);
+                }
                 Err(_) => *conn = None,
             }
         }

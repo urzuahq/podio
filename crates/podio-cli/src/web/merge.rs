@@ -674,10 +674,14 @@ fn watch_rate_held(app: &App, did: &mut Vec<Value>) {
             "approve-merge" => &["approve-merge"][..],
             _ => super::broker::APPROVALS,
         };
+        // A merge over red checks is retried only when the person signed that override.
+        let overridden = l["override"] == true;
+        let signed = |a: &Value| !overridden || a["override"] == true;
         let expect = super::broker::Expect {
             scope: &app.scope,
             kinds,
             task: Some((&id, &head)),
+            action: &signed,
         };
         let _on = match super::broker::on_behalf(l, &by, &expect) {
             Ok(g) => g,
@@ -1886,6 +1890,7 @@ fn watch_held(app: &App, did: &mut Vec<Value>) {
             scope: &app.scope,
             kinds: super::broker::MERGES,
             task: Some((&id, &qhead)),
+            action: &super::broker::any_action,
         };
         let _on = match super::broker::on_behalf(&q, &by, &expect) {
             Ok(g) => g,
@@ -2164,6 +2169,7 @@ pub(super) fn watch_awaiting(app: &App) -> Vec<Value> {
             scope: &app.scope,
             kinds: super::broker::MERGES,
             task: Some((&id, &awhead)),
+            action: &super::broker::any_action,
         };
         let _on = match super::broker::on_behalf(aw, &by, &expect) {
             Ok(g) => g,

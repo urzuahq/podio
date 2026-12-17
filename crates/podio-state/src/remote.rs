@@ -42,6 +42,11 @@ fn digest(v: &Value) -> String {
         .collect()
 }
 
+/// The digest of a meta key as it stands: absent and `null` differ.
+fn meta_digest(v: Option<&Value>) -> String {
+    digest(&json!({"present": v.is_some(), "value": v}))
+}
+
 /// The digest a whole-list patch names as its `before`.
 pub fn list_digest(list: &[Value]) -> String {
     digest(&json!(list))
@@ -174,7 +179,7 @@ pub(crate) fn patch(before: &State, after: &State) -> Value {
     for k in keys {
         let (b, a) = (before.meta.get(k), after.meta.get(k));
         if b != a {
-            let mut p = json!({"before": digest(&json!(b))});
+            let mut p = json!({"before": meta_digest(b)});
             match a {
                 Some(v) => p["after"] = v.clone(),
                 None => p["gone"] = json!(true),
@@ -234,7 +239,7 @@ fn apply(st: &mut State, patch: &Value) -> Result<(), Error> {
         }
     }
     for (k, p) in patch["meta"].as_object().into_iter().flatten() {
-        if digest(&json!(st.meta.get(k))) != p["before"].as_str().unwrap_or_default() {
+        if meta_digest(st.meta.get(k)) != p["before"].as_str().unwrap_or_default() {
             return Err(conflict(&format!("meta {k}")));
         }
         if p["gone"] == true {
@@ -414,14 +419,11 @@ impl RemoteStore {
         dry_run: bool,
     ) -> Result<(), Error> {
         let p = patch(before, after);
-        // A trial goes to the broker even when empty: the broker still checks the store takes
-        // the write at all.
-        if !dry_run
-            && p["colls"].as_object().is_some_and(Map::is_empty)
-            && p["meta"].as_object().is_some_and(Map::is_empty)
-        {
-            return Ok(());
-        }
+        // An empty write still goes to the broker, as a trial: the broker checks the store would
+        // take a write at all, as a local edit does, and changes nothing.
+        let empty = p["colls"].as_object().is_some_and(Map::is_empty)
+            && p["meta"].as_object().is_some_and(Map::is_empty);
+        let dry_run = dry_run || empty;
         self.call(
             json!({"op": "patch", "actor": actor.to_string(), "patch": p, "dry_run": dry_run}),
         )

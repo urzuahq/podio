@@ -7909,3 +7909,61 @@ fn a_brokered_page_never_carries_out_a_queued_merge_its_person_did_not_sign() {
     );
     assert!(todo_of(&e, planted)["done_at"].is_null());
 }
+
+#[test]
+fn a_brokered_page_never_retries_a_merge_with_an_override_its_person_did_not_sign() {
+    let e = Env::new();
+    e.brokered.set(true);
+    let (_s, _a, id) = queued_merge(&e);
+    let genuine = rate_held(&e, id);
+    assert_ne!(genuine["override"], true, "{genuine}");
+    // An agent turns the person's held merge into a merge over red checks.
+    e.edit(|st| {
+        let t = st
+            .list_mut(Collection::Todos)
+            .iter_mut()
+            .find(|t| t["id"] == id)
+            .unwrap();
+        t["merge"]["rate_limited"]["override"] = json!(true);
+    });
+    lift_limits(&e);
+    fs::remove_file(e.dir.join("gh/rate.json")).unwrap();
+    std::thread::sleep(Duration::from_secs(4));
+    let calls = e.gh_calls();
+    assert!(!calls.contains("pr merge"), "{calls}");
+    assert!(todo_of(&e, id)["done_at"].is_null());
+}
+
+#[test]
+fn a_brokered_page_never_applies_an_always_allow_rule_to_a_class_its_person_did_not_sign() {
+    let e = Env::new();
+    e.brokered.set(true);
+    github_pr(&e, HEAD, "REVIEW_REQUIRED", false);
+    red_check(&e);
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({"approve_only": true}));
+    let other = merge_todo(&e, 8, HEAD, "routine", &json!({"approve_only": true}));
+    let (s, mut a) = signed_in_with(&e, &[("PODIO_MERGE_WATCH_EVERY", "1")]);
+    allow_of(&s, id);
+    let r = s.post(
+        "/security/set",
+        s.step_up(&mut a, "/security/set", &allow_body()),
+    );
+    assert_eq!(r.status, 200, "{}", r.text);
+    // The rule's record, with the person's envelope, moved to another class.
+    let path = e.dir.join("home/.config/podio/security.json");
+    let mut doc = security_file(&e);
+    let allow = &mut doc["scopes"]["t"]["approvals.allow"];
+    let mut moved = allow["approve.standard"].take();
+    assert!(moved["envelope"].is_object(), "{moved}");
+    moved["class"] = json!("routine");
+    moved["rule"] = json!(RULE_STANDARD.replace("standard", "routine"));
+    allow["approve.routine"] = moved;
+    allow.as_object_mut().unwrap().remove("approve.standard");
+    fs::write(&path, doc.to_string()).unwrap();
+    fs::remove_file(e.dir.join("gh/checks.json")).unwrap();
+    std::thread::sleep(Duration::from_secs(4));
+    let calls = e.gh_calls();
+    assert!(!calls.contains("event=APPROVE"), "{calls}");
+    assert!(todo_of(&e, other)["done_at"].is_null());
+    assert!(todo_of(&e, id)["done_at"].is_null());
+}

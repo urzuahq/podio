@@ -139,6 +139,21 @@ fn a_write_over_a_change_made_since_the_read_is_refused() {
         })
         .unwrap();
     assert_eq!(remote.meta().unwrap()["note"], "mine");
+    // A key set to null since the read is a change: absent and null differ.
+    *local.before_patch.lock().unwrap() = Some(Box::new(|s: &mut Store| {
+        s.edit(&Actor::Central, |st| {
+            st.meta.insert("fresh".into(), Value::Null);
+            Ok(())
+        })
+        .unwrap();
+    }));
+    let e = remote
+        .edit(&actor, |st| {
+            st.meta.insert("fresh".into(), json!("mine"));
+            Ok(())
+        })
+        .unwrap_err();
+    assert!(e.to_string().contains("conflict"), "{e}");
     let _ = std::fs::remove_dir_all(dir);
 }
 
