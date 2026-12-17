@@ -620,7 +620,23 @@ pub(crate) fn run(args: Args, ctx: &Ctx) -> ExitCode {
 
 fn serve(args: Args, ctx: &Ctx) -> Result<(), String> {
     if args.isolated {
-        isolated::enter()?;
+        let install = isolated::enter()?;
+        // The isolated page opens no store: it reaches each through the broker the seal set up.
+        match (&args.broker, &install.broker_dir) {
+            (Some(b), Some(d)) if b == d => {}
+            (_, None) => {
+                return Err(
+                    "won't serve isolated: the install records no broker_dir; run podio seal again"
+                        .into(),
+                )
+            }
+            (_, Some(d)) => {
+                return Err(format!(
+                    "won't serve isolated without its brokers: pass --broker {}",
+                    d.display()
+                ))
+            }
+        }
     }
     let mut ctx = ctx.clone();
     if let Some(s) = args.scope {

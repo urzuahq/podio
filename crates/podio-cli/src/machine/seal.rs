@@ -16,6 +16,7 @@ pub(crate) const INSTALL_FILE: &str = "/etc/podio-page/page.json";
 /// System tools run by absolute path, so this user's PATH can't answer for them. gh is still
 /// found on PATH: a self-run check can't fully trust its own user's tools (spec/page.md).
 const ID: &str = "/usr/bin/id";
+const GETFACL: &str = "/usr/bin/getfacl";
 /// Where sudo may be; with none of them present, there is no sudo to run.
 const SUDOS: [&str; 4] = [
     "/usr/bin/sudo",
@@ -57,6 +58,13 @@ pub(crate) struct Install {
     /// actions): its own, readable by all.
     #[serde(default)]
     pub public_dir: Option<PathBuf>,
+    /// Where each scope's broker listens, as `<dir>/<scope>/page.sock`; the isolated page reaches
+    /// its stores only there (spec/page.md, The broker).
+    #[serde(default)]
+    pub broker_dir: Option<PathBuf>,
+    /// The scopes the isolated page serves, each through its broker.
+    #[serde(default)]
+    pub scopes: Vec<String>,
 }
 
 /// What a check needs to know about this machine, as this user sees it.
@@ -76,6 +84,104 @@ pub(crate) trait Probe {
     fn gh_login(&self) -> Result<String, String>;
     /// Whether this user can run anything through sudo without a password.
     fn sudo_nopasswd(&self) -> bool;
+    /// The users the ACLs of `p` and everything under it name, in access or default entries.
+    fn acl_users(&self, p: &Path) -> Result<Vec<String>, String>;
+    /// Whether `p` is a Unix socket something accepts connections on.
+    fn listening(&self, p: &Path) -> bool;
+}
+
+/// The users a `getfacl` listing names, in access or default entries.
+fn acl_users_in(listing: &str) -> Vec<String> {
+    let mut out: Vec<String> = listing
+        .lines()
+        .filter_map(|l| {
+            let l = l.strip_prefix("default:").unwrap_or(l);
+            let name = l.strip_prefix("user:")?.split(':').next()?;
+            (!name.is_empty()).then(|| name.to_string())
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// The page work queued in a store for a later step (a merge held behind a limit, an awaiting
+/// approve-and-merge, a merge GitHub holds), on tasks neither done nor set aside: with
+/// `unsigned_only`, only what carries no person's signed request (spec/page.md, The cutover).
+pub(crate) fn queued_work(
+    scope: &str,
+    st: &podio_state::State,
+    unsigned_only: bool,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for t in st.list(podio_state::Collection::Todos) {
+        if !t["done_at"].is_null() || !t["skipped_at"].is_null() {
+            continue;
+        }
+        for k in ["rate_limited", "awaiting", "queued", "auto"] {
+            let e = &t["merge"][k];
+            if e.is_object() && (!unsigned_only || e.get("envelope").is_none_or(Value::is_null)) {
+                out.push(format!("{scope} task {} ({k})", t["id"]));
+            }
+        }
+    }
+    out
+}
+
+/// The page's always-allow rules of a scope.
+pub(crate) fn rules_of(scope: &str, rules: &serde_json::Map<String, Value>) -> Vec<String> {
+    rules
+        .keys()
+        .map(|k| format!("{scope} always-allow rule {k}"))
+        .collect()
+}
+
+/// Whether the page reaches the scope stores only through its brokers: each recorded scope has a
+/// live broker socket this user made, the page's user holds no ACL on its store, every store
+/// reads, and no queued work waits without a signed request. `stores` maps each scope to its
+/// store folder; `unreadable` names each store that didn't read, and why.
+pub(crate) fn broker_findings(
+    i: &Install,
+    stores: &BTreeMap<String, PathBuf>,
+    unreadable: &[String],
+    unsigned: &[String],
+    probe: &dyn Probe,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(dir) = &i.broker_dir else {
+        return vec!["the install records no broker_dir: run podio seal again".into()];
+    };
+    if i.scopes.is_empty() {
+        out.push("the install records no scopes".into());
+    }
+    for sc in &i.scopes {
+        let sock = dir.join(sc).join("page.sock");
+        if probe.owner(&sock) != Some(probe.uid()) || !probe.listening(&sock) {
+            out.push(format!(
+                "no broker of this user's listens for {sc} at {}",
+                sock.display()
+            ));
+        }
+        match stores.get(sc) {
+            None => out.push(format!("no store for {sc}")),
+            Some(d) => match probe.acl_users(d) {
+                Ok(users) if users.contains(&i.user) => out.push(format!(
+                    "{} still lets the page's user {} in: run podio seal again",
+                    d.display(),
+                    i.user
+                )),
+                Ok(_) => {}
+                Err(e) => out.push(format!("{}'s ACL can't be read: {e}", d.display())),
+            },
+        }
+    }
+    out.extend(unreadable.iter().cloned());
+    for u in unsigned {
+        out.push(format!(
+            "{u} carries no signed request: finish it on the page, or ask for it again"
+        ));
+    }
+    out
 }
 
 /// The page's files whose owner can sign in, open a step-up window or loosen a setting.
@@ -309,6 +415,24 @@ impl Probe for Live<'_> {
         }
     }
 
+    fn listening(&self, p: &Path) -> bool {
+        use std::os::unix::fs::FileTypeExt;
+        std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_socket())
+            && std::os::unix::net::UnixStream::connect(p).is_ok()
+    }
+
+    fn acl_users(&self, p: &Path) -> Result<Vec<String>, String> {
+        let path = p.to_string_lossy();
+        let r = self
+            .sys
+            .run(&Call::new(&[GETFACL, "-Rcp", &path]))
+            .map_err(|e| format!("{GETFACL} didn't run: {e:?}"))?;
+        if !r.ok() {
+            return Err(format!("getfacl failed: {}", r.stderr.trim()));
+        }
+        Ok(acl_users_in(&r.stdout))
+    }
+
     fn sudo_nopasswd(&self) -> bool {
         let ok = |args: &[&str]| {
             self.sys
@@ -360,14 +484,27 @@ pub(super) fn checks(
     add: &mut dyn FnMut(&str, bool, &str),
 ) {
     let mut github_logins = Vec::new();
+    let mut stores = BTreeMap::new();
+    let mut unsigned = Vec::new();
+    let mut unreadable = Vec::new();
     for d in dirs {
         let Some(scope) = d.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        let Ok(st) = podio_state::Store::open_read_only(d.join(file), scope).and_then(|s| s.read())
-        else {
+        // A folder with no store in it (scratch, a scope not yet written) is no scope.
+        if !d.join(file).is_file() {
             continue;
-        };
+        }
+        stores.insert(scope.to_string(), d.clone());
+        let st =
+            match podio_state::Store::open_read_only(d.join(file), scope).and_then(|s| s.read()) {
+                Ok(st) => st,
+                Err(e) => {
+                    unreadable.push(format!("the {scope} store can't be read: {e}"));
+                    continue;
+                }
+            };
+        unsigned.extend(queued_work(scope, &st, true));
         if let Some(m) = st.meta.get("github_logins").and_then(Value::as_object) {
             github_logins.extend(m.values().filter_map(Value::as_str).map(str::to_string));
         }
@@ -390,6 +527,15 @@ pub(super) fn checks(
         };
         add(name, problems.is_empty(), &fix);
     }
+    if let Ok(i) = &install {
+        let problems = broker_findings(i, &stores, &unreadable, &unsigned, &probe);
+        let fix = format!("{}. See spec/page.md, The broker", problems.join("; "));
+        add(
+            "page reaches the stores only through its brokers (critical)",
+            problems.is_empty(),
+            if problems.is_empty() { "" } else { &fix },
+        );
+    }
 }
 
 #[cfg(test)]
@@ -406,6 +552,8 @@ mod tests {
         listeners: BTreeMap<u16, Vec<u32>>,
         gh: Result<String, String>,
         sudo: bool,
+        acls: BTreeMap<PathBuf, Vec<String>>,
+        sockets: Vec<PathBuf>,
     }
 
     impl Probe for Fake {
@@ -439,6 +587,12 @@ mod tests {
         fn sudo_nopasswd(&self) -> bool {
             self.sudo
         }
+        fn acl_users(&self, p: &Path) -> Result<Vec<String>, String> {
+            Ok(self.acls.get(p).cloned().unwrap_or_default())
+        }
+        fn listening(&self, p: &Path) -> bool {
+            self.sockets.iter().any(|s| s == p)
+        }
     }
 
     fn sealed() -> (Install, Fake) {
@@ -462,6 +616,8 @@ mod tests {
             repos: vec![],
             proxy_uid: Some(0),
             public_dir: None,
+            broker_dir: Some("/run/podio".into()),
+            scopes: vec!["acme".into()],
         };
         let mut owners: BTreeMap<PathBuf, u32> =
             install.tools.values().map(|p| (p.clone(), 0)).collect();
@@ -475,6 +631,8 @@ mod tests {
             listeners: [(8782, vec![998])].into(),
             gh: Ok("urzuahq-bot".into()),
             sudo: false,
+            acls: BTreeMap::new(),
+            sockets: vec![],
         };
         (install, fake)
     }
@@ -542,6 +700,8 @@ mod tests {
             repos: vec![],
             proxy_uid: Some(0),
             public_dir: None,
+            broker_dir: Some("/run/podio".into()),
+            scopes: vec!["acme".into()],
         };
         let fake = Fake {
             uid: 1000,
@@ -556,6 +716,8 @@ mod tests {
             listeners: [(8782, vec![1000])].into(),
             gh: Ok("person".into()),
             sudo: true,
+            acls: BTreeMap::new(),
+            sockets: vec![],
         };
         let f = findings(Path::new(INSTALL_FILE), Ok(&i), &["Person".into()], &fake);
         for (name, problems) in &f {
@@ -639,5 +801,119 @@ mod tests {
         let table = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 0100007F:224E 00000000:0000 0A 00000000:00000000 00:00000000 00000000   998        0 1 1\n   1: 0100007F:224F 00000000:0000 01 00000000:00000000 00:00000000 00000000  1000        0 2 1\n   2: 00000000:224E 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 3 1\n";
         assert_eq!(listeners_in(table, 8782), vec![998, 1000]);
         assert!(listeners_in(table, 8783).is_empty());
+    }
+
+    fn brokered() -> (Install, Fake, BTreeMap<String, PathBuf>) {
+        let (i, mut fake) = sealed();
+        fake.owners
+            .insert(PathBuf::from("/run/podio/acme/page.sock"), fake.uid);
+        fake.sockets
+            .push(PathBuf::from("/run/podio/acme/page.sock"));
+        let stores: BTreeMap<String, PathBuf> =
+            [("acme".to_string(), PathBuf::from("/home/agent/state/acme"))].into();
+        fake.acls.insert(
+            PathBuf::from("/home/agent/state/acme"),
+            vec!["agent".to_string()],
+        );
+        (i, fake, stores)
+    }
+
+    #[test]
+    fn a_page_behind_its_brokers_passes() {
+        let (i, fake, stores) = brokered();
+        assert_eq!(
+            broker_findings(&i, &stores, &[], &[], &fake),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn a_missing_broker_a_store_open_to_the_page_or_unsigned_work_fails() {
+        let (i, mut fake, stores) = brokered();
+        fake.owners.remove(Path::new("/run/podio/acme/page.sock"));
+        fake.acls.insert(
+            PathBuf::from("/home/agent/state/acme"),
+            vec!["agent".into(), "podio-page".into()],
+        );
+        let f = broker_findings(
+            &i,
+            &stores,
+            &["the acme store can't be read: locked".into()],
+            &["acme task 7 (queued)".into()],
+            &fake,
+        );
+        assert!(f.iter().any(|p| p.contains("can't be read")), "{f:?}");
+        assert!(f.iter().any(|p| p.contains("no broker")), "{f:?}");
+        assert!(
+            f.iter().any(|p| p.contains("still lets the page's user")),
+            "{f:?}"
+        );
+        assert!(
+            f.iter()
+                .any(|p| p.contains("task 7 (queued) carries no signed request")),
+            "{f:?}"
+        );
+        // A socket another user made is no broker of this user's.
+        let (i, mut fake, stores) = brokered();
+        fake.owners
+            .insert(PathBuf::from("/run/podio/acme/page.sock"), 998);
+        assert!(!broker_findings(&i, &stores, &[], &[], &fake).is_empty());
+        // A socket left behind by a broker that stopped is no broker either.
+        let (i, mut fake, stores) = brokered();
+        fake.sockets.clear();
+        let f = broker_findings(&i, &stores, &[], &[], &fake);
+        assert!(f.iter().any(|p| p.contains("no broker")), "{f:?}");
+        // An install from before the broker records none.
+        let (mut i, fake, stores) = brokered();
+        i.broker_dir = None;
+        let f = broker_findings(&i, &stores, &[], &[], &fake);
+        assert!(f[0].contains("run podio seal again"), "{f:?}");
+    }
+
+    #[test]
+    fn an_acl_listing_names_its_users_in_access_and_default_entries() {
+        let listing = "user::rwx\nuser:podio-page:rwx\ngroup::r-x\nmask::rwx\nother::---\ndefault:user::rwx\ndefault:user:agent:rwx\n";
+        assert_eq!(acl_users_in(listing), vec!["agent", "podio-page"]);
+        assert!(acl_users_in("user::rwx\ngroup::r-x\n").is_empty());
+    }
+
+    #[test]
+    fn open_queued_work_and_saved_rules_are_listed() {
+        let mut st = podio_state::State::default();
+        let env = serde_json::json!({"nonce": "n"});
+        st.list_mut(podio_state::Collection::Todos).extend([
+            serde_json::json!({"id": 1, "merge": {"queued": {"by": "me"}}}),
+            serde_json::json!({"id": 2, "merge": {"rate_limited": {"by": "me", "envelope": env}}}),
+            serde_json::json!({"id": 3, "done_at": "x", "merge": {"awaiting": {"by": "me"}}}),
+            serde_json::json!({"id": 4, "merge": {"awaiting": {"by": "me"}, "auto": {"by": "me"}}}),
+            serde_json::json!({"id": 5, "skipped_at": "x", "merge": {"awaiting": {"by": "me"}}}),
+        ]);
+        // To seal, everything queued must be gone, signed or not.
+        assert_eq!(
+            queued_work("acme", &st, false),
+            vec![
+                "acme task 1 (queued)",
+                "acme task 2 (rate_limited)",
+                "acme task 4 (awaiting)",
+                "acme task 4 (auto)"
+            ]
+        );
+        // Once sealed, only what carries no signed request is a problem.
+        assert_eq!(
+            queued_work("acme", &st, true),
+            vec![
+                "acme task 1 (queued)",
+                "acme task 4 (awaiting)",
+                "acme task 4 (auto)"
+            ]
+        );
+        let rules: serde_json::Map<String, Value> = serde_json::from_value(serde_json::json!({
+            "approve.standard": {"by": "me"},
+        }))
+        .unwrap();
+        assert_eq!(
+            rules_of("acme", &rules),
+            vec!["acme always-allow rule approve.standard"]
+        );
     }
 }

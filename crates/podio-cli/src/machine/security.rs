@@ -590,6 +590,18 @@ pub(crate) fn turn_page_auth(to: &str) -> Result<Option<Value>> {
 pub(crate) const ALLOW_PREFIX: &str = "approvals.allow.";
 const ALLOW_FIELD: &str = "approvals.allow";
 
+/// The scope's `approvals.allow` rules, as `allow_rules`, but a settings file that doesn't read is
+/// an error rather than no rules: for a check that must not pass on a file it couldn't read.
+pub(crate) fn allow_rules_strict(scope: &str) -> Result<Map<String, Value>> {
+    let (_, scopes) = security_doc()?;
+    Ok(scopes
+        .get(scope)
+        .and_then(|s| s.get(ALLOW_FIELD))
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default())
+}
+
 /// The scope's `approvals.allow` rules, keyed `<kind>.<class>`; an entry that isn't a record is skipped.
 pub(crate) fn allow_rules(scope: &str) -> Map<String, Value> {
     let (_, scopes) = security_doc().unwrap_or_default();
