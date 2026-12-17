@@ -330,7 +330,7 @@ pub(crate) fn refusals(install: &Install, meta: &dyn Meta) -> Vec<String> {
 
 /// Checks this process against the install record and, when it passes, makes it the isolated
 /// page: tools come from root-owned directories only.
-pub(crate) fn enter() -> Result<(), String> {
+pub(crate) fn enter() -> Result<Install, String> {
     let install = seal::read_install()?;
     let mut problems = refusals(&install, &Live);
     problems.extend(env_refusals(
@@ -344,8 +344,8 @@ pub(crate) fn enter() -> Result<(), String> {
     }
     // SAFETY: called once, before the server runtime starts any other thread.
     unsafe { std::env::set_var("PATH", PATH) };
-    let _ = ISOLATED.set(install);
-    Ok(())
+    let _ = ISOLATED.set(install.clone());
+    Ok(install)
 }
 
 struct Live;
@@ -452,6 +452,8 @@ mod tests {
             repos: vec!["acme/web".into()],
             proxy_uid: Some(0),
             public_dir: None,
+            broker_dir: Some("/run/podio".into()),
+            scopes: vec!["acme".into()],
         };
         let mut stats = BTreeMap::new();
         for d in [

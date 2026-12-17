@@ -2,8 +2,9 @@
 //! (spec/page.md, Agents on an untrusted box). podio runs nothing itself: the person reads the
 //! script and runs it with sudo. It makes the page's own system user, copies podio, urzua and dak
 //! into root-owned /usr/local/bin, moves the passkey and security files to the page, gives the
-//! page's user the scope stores and nothing else of the agents', writes the install record, and
-//! swaps the agents' user units serving the page for system units running `serve --isolated`.
+//! page's user nothing of the agents' (it reaches the scope stores only through a broker per
+//! scope, running as the agents' user), writes the install record, and swaps the agents' user
+//! units serving the page for system units running `serve --isolated --broker`.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -155,6 +156,16 @@ pub(crate) fn page_of(unit: &str, exec_start: &str) -> Result<Option<Page>> {
 
 /// Where the isolated page publishes its public keys (spec/page.md, Signed page actions).
 const PUBLIC_DIR: &str = "/var/lib/podio-page-public";
+/// Where each scope's broker listens, as `<dir>/<scope>/page.sock` (spec/page.md, The broker).
+const BROKER_DIR: &str = "/run/podio";
+
+/// Every scope a page serves, once each, sorted.
+fn all_scopes(plan: &Plan) -> Vec<&String> {
+    let mut scopes: Vec<&String> = plan.pages.iter().flat_map(|p| &p.scopes).collect();
+    scopes.sort();
+    scopes.dedup();
+    scopes
+}
 
 /// The install record the script writes, with `__PAGE_UID__` for the uid useradd gives and
 /// `__PROXY_UID__` for the running tailscaled's.
@@ -177,6 +188,8 @@ fn record(plan: &Plan) -> String {
         "credentials": [home.join(".config/gh/hosts.yml")],
         "repos": plan.repos,
         "public_dir": PUBLIC_DIR,
+        "broker_dir": BROKER_DIR,
+        "scopes": all_scopes(plan),
     });
     serde_json::to_string_pretty(&doc)
         .unwrap_or_default()
@@ -184,30 +197,46 @@ fn record(plan: &Plan) -> String {
         .replace("\"__PROXY_UID__\"", "__PROXY_UID__")
 }
 
-/// A system unit for one page, as the page's user, sandboxed to its home and the scope stores.
+/// A system unit for one page, as the page's user, sandboxed to its home and public folder. It
+/// reaches its scopes' stores only through their brokers.
 fn unit(plan: &Plan, page: &Page) -> String {
-    let mut env = String::new();
-    for (k, v) in &plan.state_env {
-        let _ = writeln!(env, "Environment={k}={v}");
-    }
-    let stores: Vec<String> = page
+    let brokers: Vec<String> = page
         .scopes
         .iter()
-        .map(|s| plan.state_root.join(s).to_string_lossy().into_owned())
+        .map(|s| format!("podio-broker-{s}.service"))
         .collect();
     format!(
-        "[Unit]\nDescription=podio status page ({scope}), isolated\nAfter=network-online.target\n\n\
-[Service]\nUser={user}\nGroup={user}\nEnvironment=HOME={home}\nEnvironment=PATH=/usr/local/bin:/usr/bin:/bin\n{env}\
-ExecStart=/usr/local/bin/podio serve {args} --isolated\nRestart=on-failure\nRestartSec=5\n\
+        "[Unit]\nDescription=podio status page ({scope}), isolated\nAfter=network-online.target {brokers}\nWants={brokers}\n\n\
+[Service]\nUser={user}\nGroup={user}\nEnvironment=HOME={home}\nEnvironment=PATH=/usr/local/bin:/usr/bin:/bin\n\
+ExecStart=/usr/local/bin/podio serve {args} --isolated --broker {BROKER_DIR}\nRestart=on-failure\nRestartSec=5\n\
 WorkingDirectory={home}\nNoNewPrivileges=yes\nPrivateTmp=yes\nProtectSystem=strict\nProtectHome=read-only\n\
-ReadWritePaths={home} {public} {stores}\n\n\
+ReadWritePaths={home} {public}\n\n\
 [Install]\nWantedBy=multi-user.target\n",
         scope = page.scopes[0],
         user = plan.page_user,
         home = plan.page_home.display(),
         args = page.args.join(" "),
-        stores = stores.join(" "),
+        brokers = brokers.join(" "),
         public = PUBLIC_DIR,
+    )
+}
+
+/// A system unit for one scope's broker, as the agents' user: it opens the store as the agents
+/// do, and answers only the page's user on its socket.
+fn broker_unit(plan: &Plan, scope: &str) -> String {
+    let mut env = String::new();
+    for (k, v) in &plan.state_env {
+        let _ = writeln!(env, "Environment={k}={v}");
+    }
+    format!(
+        "[Unit]\nDescription=podio page broker ({scope})\n\n\
+[Service]\nUser={agent}\nGroup={agent}\nEnvironment=HOME={agent_home}\nEnvironment=PATH=/usr/local/bin:/usr/bin:/bin\n\
+Environment=PODIO_SCOPE={scope}\n{env}\
+ExecStart=/usr/local/bin/podio page broker --socket {BROKER_DIR}/{scope}/page.sock\nRestart=on-failure\nRestartSec=5\n\
+NoNewPrivileges=yes\n\n\
+[Install]\nWantedBy=multi-user.target\n",
+        agent = plan.agent_user,
+        agent_home = plan.agent_home.display(),
     )
 }
 
@@ -368,11 +397,15 @@ pub(crate) fn script(plan: &Plan) -> Result<String> {
     ln(&mut s, "");
     ln(
         &mut s,
-        "# 4. The page's user may reach the scope stores, and nothing else of the agents'. New files",
+        "# 4. The page's user reaches nothing of the agents': each scope's store only through its",
     );
     ln(
         &mut s,
-        "#    in a store folder (SQLite's -wal and -shm) stay writable by both users.",
+        "#    broker, running as the agents' user, on a socket only the page's user may connect to.",
+    );
+    ln(
+        &mut s,
+        "#    Any store access an earlier seal gave the page's user is taken back.",
     );
     let mut on_the_way: Vec<String> = Vec::new();
     for a in plan.state_root.ancestors() {
@@ -385,13 +418,15 @@ pub(crate) fn script(plan: &Plan) -> Result<String> {
     if !on_the_way.is_empty() {
         ln(
             &mut s,
-            &format!("setfacl -m u:{user}:x {}", on_the_way.join(" ")),
+            &format!(
+                "setfacl -x u:{user} {} 2>/dev/null || true",
+                on_the_way.join(" ")
+            ),
         );
     }
-    let mut scopes: Vec<&String> = plan.pages.iter().flat_map(|p| &p.scopes).collect();
-    scopes.sort();
-    scopes.dedup();
-    for sc in scopes {
+    let scopes = all_scopes(plan);
+    let mut tmpfiles = format!("d {BROKER_DIR} 0755 root root -\n");
+    for sc in &scopes {
         if !plain(sc) || sc.contains('/') {
             return Err(format!("{sc:?} isn't a plain scope name"));
         }
@@ -402,8 +437,25 @@ pub(crate) fn script(plan: &Plan) -> Result<String> {
         );
         ln(
             &mut s,
-            &format!("setfacl -R -m u:{user}:rwX,m::rwX {dir} && setfacl -R -d -m u:{user}:rwX,u:{agent}:rwX,m::rwx {dir}"),
+            &format!("setfacl -R -x u:{user} {dir} 2>/dev/null || true; setfacl -R -d -x u:{user} {dir} 2>/dev/null || true"),
         );
+        // The agents' user makes the socket; the setgid folder gives it the page's group.
+        let _ = writeln!(tmpfiles, "d {BROKER_DIR}/{sc} 2750 {agent} {user} -");
+    }
+    ln(&mut s, "cat > /etc/tmpfiles.d/podio-page.conf <<'TMPFILES'");
+    s.push_str(&tmpfiles);
+    ln(&mut s, "TMPFILES");
+    ln(
+        &mut s,
+        "systemd-tmpfiles --create /etc/tmpfiles.d/podio-page.conf",
+    );
+    for sc in &scopes {
+        ln(
+            &mut s,
+            &format!("cat > /etc/systemd/system/podio-broker-{sc}.service <<'UNIT'"),
+        );
+        ln(&mut s, broker_unit(plan, sc).trim_end());
+        ln(&mut s, "UNIT");
     }
     ln(&mut s, "");
     ln(
@@ -444,6 +496,12 @@ pub(crate) fn script(plan: &Plan) -> Result<String> {
         );
     }
     ln(&mut s, "systemctl daemon-reload");
+    for sc in all_scopes(plan) {
+        ln(
+            &mut s,
+            &format!("systemctl enable --now podio-broker-{sc}.service"),
+        );
+    }
     for p in &plan.pages {
         ln(
             &mut s,
@@ -545,6 +603,7 @@ fn gather(a: &Args) -> Result<Plan> {
             }
         }
     }
+    unsigned_before_cutover(&pages)?;
     let mut state_env = vec![(
         "PODIO_STATE_ROOT".to_string(),
         crate::paths::state_root()?.to_string_lossy().into_owned(),
@@ -572,6 +631,40 @@ fn gather(a: &Args) -> Result<Plan> {
         merging_logins: a.merging_logins.clone(),
         repos: a.repos.clone(),
     })
+}
+
+/// Refuses to seal while queued page work carries no person's signed request: once sealed, the
+/// page reaches its stores through brokers and never carries such work out (spec/page.md, The
+/// cutover). Each is finished on the page as it runs now, or asked for again there, first.
+fn unsigned_before_cutover(pages: &[Page]) -> Result<()> {
+    let root = crate::paths::state_root()?;
+    let file = crate::paths::state_file()?;
+    let mut scopes: Vec<&String> = pages.iter().flat_map(|p| &p.scopes).collect();
+    scopes.sort();
+    scopes.dedup();
+    let mut waiting = Vec::new();
+    for sc in scopes {
+        let path = root.join(sc).join(&file);
+        if path.exists() {
+            let st = podio_state::Store::open_read_only(&path, sc)
+                .and_then(|s| s.read())
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            waiting.extend(super::seal::unsigned_work(sc, &st));
+        }
+        waiting.extend(super::seal::unsigned_rules(
+            sc,
+            &super::security::allow_rules(sc),
+        ));
+    }
+    if waiting.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "not sealing while page work waits without the person's signed request: {}. Finish each \
+         on the page first, or ask for it again there (a held merge tapped again, a rule saved \
+         again); see spec/page.md, The cutover",
+        waiting.join(", ")
+    ))
 }
 
 /// The sha256 of a release binary (an ELF file); a script, such as an npm shim, is refused,
@@ -674,7 +767,6 @@ mod tests {
             "echo \"bb22  $t/urzua\" | sha256sum -c --quiet",
             "install -o root -g root -m 755 \"$t/urzua\" /usr/local/bin/urzua",
             "if [ -e /var/lib/podio-page/.config/podio/passkeys.json ]; then rm -f /home/agent/.config/podio/passkeys.json; elif",
-            "m::rwx /home/agent/.local/share/orchestration/other",
             "\"repos\": [\n    \"acme/web\"\n  ]",
             "WorkingDirectory=/var/lib/podio-page",
             "[ \"$(getent passwd podio-page | cut -d: -f6)\" = /var/lib/podio-page ]",
@@ -682,8 +774,18 @@ mod tests {
             "sudo -u podio-page env HOME=/var/lib/podio-page gh auth login",
             "sudo systemctl start podio-page-acme.service",
             "install -o podio-page -g podio-page -m 600 /home/agent/.config/podio/passkeys.json",
-            "setfacl -m u:podio-page:x /home/agent /home/agent/.local /home/agent/.local/share /home/agent/.local/share/orchestration",
-            "setfacl -R -d -m u:podio-page:rwX,u:agent:rwX,m::rwx /home/agent/.local/share/orchestration/other",
+            "setfacl -x u:podio-page /home/agent /home/agent/.local /home/agent/.local/share /home/agent/.local/share/orchestration 2>/dev/null || true",
+            "setfacl -R -x u:podio-page /home/agent/.local/share/orchestration/other 2>/dev/null || true",
+            "d /run/podio 0755 root root -\nd /run/podio/acme 2750 agent podio-page -\nd /run/podio/other 2750 agent podio-page -\n",
+            "systemd-tmpfiles --create /etc/tmpfiles.d/podio-page.conf",
+            "cat > /etc/systemd/system/podio-broker-other.service <<'UNIT'",
+            "User=agent\nGroup=agent\nEnvironment=HOME=/home/agent",
+            "Environment=PODIO_SCOPE=other",
+            "ExecStart=/usr/local/bin/podio page broker --socket /run/podio/other/page.sock",
+            "systemctl enable --now podio-broker-acme.service",
+            "After=network-online.target podio-broker-acme.service podio-broker-other.service",
+            "\"broker_dir\": \"/run/podio\"",
+            "\"scopes\": [\n    \"acme\",\n    \"other\"\n  ]",
             "\"uid\": __PAGE_UID__",
             "\"proxy_uid\": __PROXY_UID__",
             "pid=$(systemctl show -p MainPID --value tailscaled.service",
@@ -691,15 +793,24 @@ mod tests {
             "[ \"$proxy\" != \"$(id -u agent)\" ]",
             "\"merging_logins\": [\n    \"person\"\n  ]",
             "User=podio-page",
-            "ExecStart=/usr/local/bin/podio serve acme --port 8782 --origin https://box:18782 --tab other --isolated",
+            "ExecStart=/usr/local/bin/podio serve acme --port 8782 --origin https://box:18782 --tab other --isolated --broker /run/podio",
             "install -d -o podio-page -g podio-page -m 755 /var/lib/podio-page-public",
             "\"public_dir\": \"/var/lib/podio-page-public\"",
-            "ReadWritePaths=/var/lib/podio-page /var/lib/podio-page-public /home/agent/.local/share/orchestration/acme /home/agent/.local/share/orchestration/other",
+            "ReadWritePaths=/var/lib/podio-page /var/lib/podio-page-public\n",
             "systemctl --user --machine=agent@ disable --now orchestration-status-acme.service",
             "systemctl enable podio-page-acme.service",
         ] {
             assert!(s.contains(want), "{want}\n---\n{s}");
         }
+        // The page's user is given nothing of the agents' any more, and its unit names no store.
+        assert!(!s.contains("setfacl -m u:podio-page"), "{s}");
+        assert!(!s.contains("-m u:podio-page:rwX"), "{s}");
+        let page_unit = s
+            .split("podio-page-acme.service <<'UNIT'")
+            .nth(1)
+            .and_then(|r| r.split("UNIT").next())
+            .unwrap();
+        assert!(!page_unit.contains("orchestration"), "{page_unit}");
         let check = std::process::Command::new("bash")
             .args(["-n", "-c", &s])
             .output()

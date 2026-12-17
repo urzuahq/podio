@@ -8128,3 +8128,12 @@ fn a_brokered_action_finishes_though_its_passkey_is_removed_while_it_runs() {
     );
     assert_eq!(merge_actions(&e), 1);
 }
+
+#[test]
+fn a_page_not_yet_brokered_keeps_the_signed_request_with_what_it_queues() {
+    let e = Env::new();
+    let (_s, _a, id) = queued_merge(&e);
+    let held = rate_held(&e, id);
+    assert_eq!(held["envelope"]["kind"], "merge", "{held}");
+    assert!(held["envelope"]["assertion"].is_object(), "{held}");
+}
