@@ -133,7 +133,8 @@ uk-session-list:not(:defined) .uk-peek[hidden] { display: flex; flex-direction: 
 uk-session-list:not(:defined) .uk-section[data-section=more] .uk-section__rows { display: flex; flex-direction: column; }
 uk-session-list:not(:defined) .uk-section__more { display: none; }
 .uk-peek .card { margin-bottom: 0; }
-.uk-peek__options { display: grid; gap: var(--uk-space-6); }
+/* The card's own buttons answer; the kit's option list stays only for the number keys. */
+.uk-peek__options { display: none; }
 #attn-badge { text-transform: none; letter-spacing: 0; }
 #attn-badge[hidden] { display: none; }
 @media (max-width: 480px) {

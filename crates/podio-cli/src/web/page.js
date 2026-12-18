@@ -865,7 +865,9 @@
       let later = false;
       const editing = () => {
         const a = document.activeElement;
-        return !!a && list.contains(a) && a.matches("textarea, select, input:not([type=checkbox]):not([type=radio])");
+        // A field being typed in, or anything inside an open card: a regroup blurs a focused
+        // button, and a "Tap again" button disarms on blur, so its second tap would do nothing.
+        return !!a && list.contains(a) && (a.matches("textarea, select, input:not([type=checkbox]):not([type=radio])") || !!a.closest(".uk-peek"));
       };
       list.scheduleRegroup = () => { if (editing()) later = true; else regroup(); };
       list.addEventListener("focusout", () => setTimeout(() => {
