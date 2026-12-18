@@ -859,21 +859,44 @@
     setupSort(list);
     // The kit regroups the list on any change inside it, a field's character counter included,
     // and a regroup re-inserts every row: the field being typed in loses focus and a phone drops
-    // its keyboard. Hold a regroup while a field in the list has focus; run it when focus leaves.
-    if (list.scheduleRegroup) {
-      const regroup = list.scheduleRegroup.bind(list);
+    // its keyboard. Hold a regroup, checked when it runs, while focus is in a field or anywhere
+    // in an open card (a regroup blurs a focused "Tap again" button, which disarms it); run it
+    // when focus leaves.
+    if (list.regroup) {
+      const regroup = list.regroup.bind(list);
       let later = false;
       const editing = () => {
         const a = document.activeElement;
-        // A field being typed in, or anything inside an open card: a regroup blurs a focused
-        // button, and a "Tap again" button disarms on blur, so its second tap would do nothing.
         return !!a && list.contains(a) && (a.matches("textarea, select, input:not([type=checkbox]):not([type=radio])") || !!a.closest(".uk-peek"));
       };
-      list.scheduleRegroup = () => { if (editing()) later = true; else regroup(); };
+      list.regroup = () => {
+        if (editing()) { later = true; return; }
+        later = false;
+        regroup();
+      };
       list.addEventListener("focusout", () => setTimeout(() => {
-        if (later && !editing()) { later = false; regroup(); }
+        if (later && !editing()) list.regroup();
       }, 0));
     }
+    // A number key presses the open card's matching button, as a tap would: the first press arms
+    // "Tap again" where it shows, the second sends. The kit's own pick marks a hidden option.
+    list.addEventListener("keydown", (e) => {
+      if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || !/^[1-9]$/.test(e.key)) return;
+      const a = document.activeElement;
+      if (a && a.matches("textarea, select, input:not([type=checkbox]):not([type=radio])")) return;
+      const row = list.peekRow;
+      const opt = row && row.querySelectorAll(".uk-peek__options .uk-option")[+e.key - 1];
+      if (!opt) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const b = pickButton(row, opt);
+      if (!b || b.disabled) {
+        fail("Not sent: " + optionLabel(opt) + (me && me.session ? " isn't available on this card now." : ". Sign in first."));
+        return;
+      }
+      b.focus();
+      b.click();
+    }, true);
     list.addEventListener("click", (e) => {
       const row = e.target.closest(".uk-session");
       if (!row || e.target.closest(".uk-peek, button, a")) return;
