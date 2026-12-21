@@ -41,6 +41,10 @@ pub(crate) struct Args {
     /// The decision in which the person approved this skill launch on the page.
     #[arg(long, value_name = "DECISION", requires = "skill")]
     approved: Option<String>,
+    /// Record the launch mark for a thread already running, one started before `podio launch`,
+    /// so the prompt hook re-loads its instructions. Starts no thread and sends nothing.
+    #[arg(long, value_name = "THREAD", conflicts_with_all = ["skill", "worktree", "roster", "title", "provider", "model"])]
+    adopt: Option<String>,
 }
 
 fn self_exe() -> Result<String> {
@@ -178,6 +182,45 @@ pub(crate) fn markable(id: &str) -> bool {
             .all(|c| c.is_alphanumeric() || matches!(c, '_' | ':' | '.' | '-'))
 }
 
+/// `podio launch --adopt`: writes the marks file `podio launch` would have written for a thread
+/// started before it, after checking the vars render. The vars must sit in the launch folder, as
+/// the hook reads only those; a skill thread needs a real launch, since its approval binds there.
+fn adopt(sys: &dyn Sys, a: &Args, thread: &str) -> std::result::Result<(), Exit> {
+    if !markable(thread) {
+        return Err(format!("{thread}: not a thread id").into());
+    }
+    if a.vars == "-" {
+        return Err("--adopt needs --vars FILE: the hook re-reads it on every reload".into());
+    }
+    let vars = absolute(&a.vars);
+    if !crate::skill::vars_in_launch_folder(&vars, None) {
+        return Err(format!(
+            "{}: --adopt takes vars under <config root>/launch/, the only ones the prompt hook reads",
+            vars.display()
+        )
+        .into());
+    }
+    render(sys, &a.tier, &vars.display().to_string(), None, None)?;
+    let mark = json!({
+        "tier": a.tier,
+        "vars": vars.display().to_string(),
+        "cwd": absolute(&expand(&a.project).display().to_string()).display().to_string(),
+        "thread": thread,
+        "at": crate::records::clock::iso_local(crate::records::clock::now_secs()),
+        "adopted": true,
+    });
+    let dir = marks_dir()?;
+    let file = dir.join(format!("{}.json", thread.replace(':', "_")));
+    if a.dry_run {
+        out(&json!({"thread": thread, "marks_file": file.display().to_string(), "mark": mark}));
+        return Ok(());
+    }
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    super::status::atomic_write(&file, &mark)?;
+    out(&json!({"thread": thread, "marks_file": file.display().to_string(), "adopted": true}));
+    Ok(())
+}
+
 /// Where launched threads' marks live, read by the prompt and guard hooks: `<state root>/marks`.
 pub(crate) fn marks_dir() -> Result<PathBuf> {
     Ok(crate::paths::state_root()?.join("marks"))
@@ -310,6 +353,9 @@ fn skill_gate(ctx: &Ctx, a: &Args, name: &str) -> std::result::Result<Option<Ski
 pub(super) fn run(sys: &dyn Sys, ctx: &Ctx, a: &Args) -> std::result::Result<(), Exit> {
     if a.tier == "handoff" {
         return Err("handoff is a message, not a thread: podio prompt handoff --vars FILE | podio send <thread> --kind request -".into());
+    }
+    if let Some(thread) = &a.adopt {
+        return adopt(sys, a, thread);
     }
     let skilled = match &a.skill {
         None => None,
