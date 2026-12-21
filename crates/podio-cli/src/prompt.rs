@@ -118,8 +118,17 @@ pub(crate) fn run(cmd: Cmd) -> ExitCode {
 /// The hook's stdout for one `SessionStart` input, or `None` when there is nothing to re-load.
 pub(crate) fn hook(input: &str) -> Result<Option<String>, String> {
     let data: Value = serde_json::from_str(input).map_err(|e| format!("hook input: {e}"))?;
+    let thread = std::env::var("T3CODE_THREAD_ID").unwrap_or_default();
     if data.get("source").and_then(Value::as_str) == Some("startup") {
-        return Ok(None);
+        // A new session in a thread that already ran, such as a switch of provider instance,
+        // reloads from the thread's marks file. Message text can't write that file, so the reason
+        // startup is skipped (a first message anyone may have sent) doesn't hold for it. A
+        // startup with no marks file, or the first session of a thread podio launch just
+        // started (its first message carries the prompt), stays silent.
+        if thread.is_empty() || just_launched(&thread) {
+            return Ok(None);
+        }
+        return marks_file_mark(&thread).map_or(Ok(None), |mark| reload(mark).map(Some));
     }
     let transcript = data
         .get("transcript_path")
@@ -134,7 +143,6 @@ pub(crate) fn hook(input: &str) -> Result<Option<String>, String> {
             break;
         }
     }
-    let thread = std::env::var("T3CODE_THREAD_ID").unwrap_or_default();
     // In a T3 thread any message may be agent-sent, so only its marks file names it.
     let mark = if thread.is_empty() {
         found
@@ -144,6 +152,31 @@ pub(crate) fn hook(input: &str) -> Result<Option<String>, String> {
     let Some(mark) = mark else {
         return Ok((!thread.is_empty()).then(|| context(NO_MARK)));
     };
+    reload(mark).map(Some)
+}
+
+/// How long after `podio launch` writes a thread's mark its first session may still be starting.
+const LAUNCH_SETTLES_S: i64 = 300;
+
+/// Whether `podio launch` started this thread moments ago, as opposed to adopting it or a
+/// session starting again later in its life.
+fn just_launched(thread: &str) -> bool {
+    let Some(m) = crate::skill::thread_marks(thread) else {
+        return false;
+    };
+    if m.get("adopted") == Some(&Value::Bool(true)) {
+        return false;
+    }
+    m.get("at")
+        .and_then(Value::as_str)
+        .and_then(crate::records::clock::parse)
+        // An `at` in the future (a clock stepped back, a hand-written mark) counts as not just
+        // launched, so it can never hold reloads off for good.
+        .is_some_and(|at| (0..LAUNCH_SETTLES_S).contains(&(crate::records::clock::now_secs() - at)))
+}
+
+/// The hook's output for a mark: the tier's prompt rendered again, or why it was refused.
+fn reload(mark: Mark) -> Result<String, String> {
     let skilled = mark.skill.is_some();
     let rendered = match mark.skill {
         None => render_with(&mark.tier, Some(&mark.vars), false, None),
@@ -162,7 +195,7 @@ pub(crate) fn hook(input: &str) -> Result<Option<String>, String> {
             return Err(e);
         }
     };
-    Ok(Some(context(&prompt)))
+    Ok(context(&prompt))
 }
 
 const NO_MARK: &str = "podio found no launch mark for this thread, in its first message or its marks file, so no standing instructions were re-loaded.\n";

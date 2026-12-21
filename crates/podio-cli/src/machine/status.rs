@@ -212,7 +212,8 @@ pub(crate) fn validate(doc: &Value) -> Vec<String> {
 
 /// Replaces `path` with `doc` (indent 2, newline) through a temporary file.
 pub(crate) fn atomic_write(path: &Path, doc: &Value) -> Result<()> {
-    let tmp = path.with_extension("json.tmp");
+    // Each writer its own temporary file, so two concurrent writers never publish each other's.
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
     let text = format!("{}\n", crate::messages::indented(doc, 2));
     std::fs::write(&tmp, text)
         .and_then(|()| std::fs::rename(&tmp, path))
