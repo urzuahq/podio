@@ -213,7 +213,18 @@ fn adopt(sys: &dyn Sys, a: &Args, thread: &str) -> std::result::Result<(), Exit>
     let file = dir.join(format!("{}.json", thread.replace(':', "_")));
     // Only an earlier adoption may be replaced: a launch's mark can carry a skill and its approval,
     // which a plain tier mark would silently drop.
-    if let Ok(text) = std::fs::read_to_string(&file) {
+    let existing = match std::fs::read_to_string(&file) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err(format!(
+                "{}: {e}; not replacing a mark it can't read",
+                file.display()
+            )
+            .into())
+        }
+    };
+    if let Some(text) = existing {
         let old: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
         if old.get("adopted") != Some(&Value::Bool(true)) {
             return Err(format!(
