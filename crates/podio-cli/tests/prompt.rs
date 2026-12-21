@@ -356,3 +356,58 @@ fn a_new_session_in_a_thread_with_a_marks_file_reloads_and_adopt_writes_one() {
         "another thread's mark is not this one's"
     );
 }
+
+#[test]
+fn adopt_replaces_only_an_earlier_adoption_and_dry_run_writes_nothing() {
+    let k = Kit::new();
+    fs::create_dir_all(k.dir.join("home/.config/podio/launch/s")).unwrap();
+    let vars = k.dir.join("home/.config/podio/launch/s/api.json");
+    fs::copy(k.dir.join("launch/s/api.json"), &vars).unwrap();
+    let vars = vars.display().to_string();
+    let home = k.path("home");
+    let marks = k.dir.join("home/.local/share/podio/marks");
+    let adopt = |thread: &str, extra: &[&str]| {
+        let mut args = vec![
+            "launch",
+            "domain",
+            "--vars",
+            &vars,
+            "--project",
+            &home,
+            "--adopt",
+            thread,
+        ];
+        args.extend_from_slice(extra);
+        k.run(&args, "")
+    };
+
+    let o = adopt("mcp:dry-1", &["--dry-run"]);
+    assert!(o.status.success(), "{}", err(&o));
+    let v: Value = serde_json::from_str(&text(&o)).unwrap();
+    assert_eq!(v["mark"]["adopted"], true, "{v}");
+    assert!(
+        !marks.join("mcp_dry-1.json").exists(),
+        "a dry run writes no marks file"
+    );
+
+    assert!(adopt("mcp:re-1", &[]).status.success());
+    let o = adopt("mcp:re-1", &[]);
+    assert!(o.status.success(), "an adoption may be redone: {}", err(&o));
+
+    let skilled = json!({"tier": "domain", "vars": vars, "thread": "mcp:sk-1", "skill": "release",
+        "skill_version": 1, "skill_hash": "ab", "scope": "s", "decision": "9"});
+    fs::write(marks.join("mcp_sk-1.json"), skilled.to_string()).unwrap();
+    let o = adopt("mcp:sk-1", &[]);
+    assert!(
+        !o.status.success(),
+        "a launch's skill mark is never replaced"
+    );
+    assert!(
+        err(&o).contains("already has a mark from podio launch"),
+        "{}",
+        err(&o)
+    );
+    let kept: Value =
+        serde_json::from_str(&fs::read_to_string(marks.join("mcp_sk-1.json")).unwrap()).unwrap();
+    assert_eq!(kept, skilled, "the skill mark is untouched");
+}

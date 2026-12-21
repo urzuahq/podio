@@ -211,6 +211,18 @@ fn adopt(sys: &dyn Sys, a: &Args, thread: &str) -> std::result::Result<(), Exit>
     });
     let dir = marks_dir()?;
     let file = dir.join(format!("{}.json", thread.replace(':', "_")));
+    // Only an earlier adoption may be replaced: a launch's mark can carry a skill and its approval,
+    // which a plain tier mark would silently drop.
+    if let Ok(text) = std::fs::read_to_string(&file) {
+        let old: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        if old.get("adopted") != Some(&Value::Bool(true)) {
+            return Err(format!(
+                "{thread} already has a mark from podio launch ({}); --adopt replaces only an earlier --adopt",
+                file.display()
+            )
+            .into());
+        }
+    }
     if a.dry_run {
         out(&json!({"thread": thread, "marks_file": file.display().to_string(), "mark": mark}));
         return Ok(());
