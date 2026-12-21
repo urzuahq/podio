@@ -19,7 +19,7 @@ Two pages on one store with different environments spent an approval on a false 
 ## Done means
 
 - Only one `podio serve` per store runs the merge, deploy and queue watchers (a store lease, or `--no-watchers` for secondary pages), and a config-not-found refusal names the paths it tried (was #161).
-- `podio guard report` and `podio brief --since` read event marks without payloads, as the page has since #159, and `config set strategies.<x>.<y>` records the changed key, not the whole strategies map (was #158; the page's own read was fixed by #159).
+- `podio guard report` and `podio brief` (with or without `--since`) load only the events they report and only the payload fields they print, never every event's payload as the page did before #159; and `config set strategies.<x>.<y>` records the changed key, not the whole strategies map (was #158).
 
 > **Revision log**
 >
