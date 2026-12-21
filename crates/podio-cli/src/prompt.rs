@@ -170,7 +170,9 @@ fn just_launched(thread: &str) -> bool {
     m.get("at")
         .and_then(Value::as_str)
         .and_then(crate::records::clock::parse)
-        .is_some_and(|at| crate::records::clock::now_secs() - at < LAUNCH_SETTLES_S)
+        // An `at` in the future (a clock stepped back, a hand-written mark) counts as not just
+        // launched, so it can never hold reloads off for good.
+        .is_some_and(|at| (0..LAUNCH_SETTLES_S).contains(&(crate::records::clock::now_secs() - at)))
 }
 
 /// The hook's output for a mark: the tier's prompt rendered again, or why it was refused.

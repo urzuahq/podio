@@ -346,6 +346,18 @@ fn a_new_session_in_a_thread_with_a_marks_file_reloads_and_adopt_writes_one() {
         o.status.success() && o.stdout.is_empty(),
         "the first session of a thread podio launch just started already has its prompt"
     );
+    launched["at"] = json!("2099-01-01T00:00:00+00:00");
+    fs::write(
+        k.dir.join("home/.local/share/podio/marks/mcp_old-1.json"),
+        launched.to_string(),
+    )
+    .unwrap();
+    let o = k.run_in(&["prompt-hook"], &startup, &thread);
+    assert!(
+        text(&o).contains("re-loaded"),
+        "a launch time in the future never holds the reload off: {}",
+        err(&o)
+    );
     let o = k.run_in(
         &["prompt-hook"],
         &startup,
