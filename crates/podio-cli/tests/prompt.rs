@@ -422,4 +422,12 @@ fn adopt_replaces_only_an_earlier_adoption_and_dry_run_writes_nothing() {
     let kept: Value =
         serde_json::from_str(&fs::read_to_string(marks.join("mcp_sk-1.json")).unwrap()).unwrap();
     assert_eq!(kept, skilled, "the skill mark is untouched");
+
+    fs::write(marks.join("mcp_cut-1.json"), "{\"tier\": \"dom").unwrap();
+    let o = adopt("mcp:cut-1", &[]);
+    assert!(
+        !o.status.success() && err(&o).contains("not a valid mark"),
+        "a broken mark is named as such and kept: {}",
+        err(&o)
+    );
 }

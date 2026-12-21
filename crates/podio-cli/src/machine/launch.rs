@@ -225,7 +225,14 @@ fn adopt(sys: &dyn Sys, a: &Args, thread: &str) -> std::result::Result<(), Exit>
         }
     };
     if let Some(text) = existing {
-        let old: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        // A file that doesn't parse may be a cut-off launch mark with a skill: say so and keep it.
+        let Ok(old) = serde_json::from_str::<Value>(&text) else {
+            return Err(format!(
+                "{}: not a valid mark; check it was no podio launch's, remove it, then adopt",
+                file.display()
+            )
+            .into());
+        };
         if old.get("adopted") != Some(&Value::Bool(true)) {
             return Err(format!(
                 "{thread} already has a mark from podio launch ({}); --adopt replaces only an earlier --adopt",
