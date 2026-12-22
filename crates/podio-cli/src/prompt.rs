@@ -477,7 +477,12 @@ fn placeholders(tier: &str, skill: Option<&str>) -> Result<String, String> {
         .transpose()?
         .map(|s| s.charter());
     keys(
-        &tier_text(&kit()?, tier, &["code".to_string()], charter.as_deref())?,
+        &tier_text(
+            crate::paths::kit().as_deref(),
+            tier,
+            &["code".to_string()],
+            charter.as_deref(),
+        )?,
         &mut out,
     )?;
     if out.is_empty() {
@@ -510,11 +515,45 @@ fn read(path: &Path) -> Result<String, String> {
     std::fs::read_to_string(path).map_err(|e| format!("can't read {}: {e}", path.display()))
 }
 
-fn kit() -> Result<PathBuf, String> {
-    crate::paths::kit().ok_or_else(|| "no kit: set PODIO_KIT or HOME".to_string())
+/// The core prompts podio ships, by their path in a kit: what a thread gets where the operator's
+/// kit has no file of that name.
+const BUILT_IN: [(&str, &str); 7] = [
+    ("central.md", include_str!("../../../kit/central.md")),
+    ("domain.md", include_str!("../../../kit/domain.md")),
+    ("deploy.md", include_str!("../../../kit/deploy.md")),
+    ("host.md", include_str!("../../../kit/host.md")),
+    ("handoff.md", include_str!("../../../kit/handoff.md")),
+    ("common.md", include_str!("../../../kit/common.md")),
+    (
+        "prompt-profiles/code.md",
+        include_str!("../../../kit/prompt-profiles/code.md"),
+    ),
+];
+
+/// A core prompt: the kit's `<name>.md` when it has one, else the built-in one, then the kit's
+/// `<name>.local.md`, which adds the operator's own rules without copying the whole file. A kit
+/// file that is there but can't be read is an error, never a silent fall back to the default.
+fn core(kit: Option<&Path>, rel: &str) -> Result<String, String> {
+    let there = |p: &PathBuf| p.symlink_metadata().is_ok();
+    let own = kit.map(|k| k.join(rel)).filter(there);
+    let mut text = match (&own, BUILT_IN.iter().find(|(n, _)| *n == rel)) {
+        (Some(p), _) => read(p)?,
+        (None, Some((_, t))) => (*t).to_string(),
+        (None, None) => return Err(format!("no prompt {rel}: not in the kit, and not built in")),
+    };
+    let local = rel.strip_suffix(".md").unwrap_or(rel);
+    if let Some(p) = kit
+        .map(|k| k.join(format!("{local}.local.md")))
+        .filter(there)
+    {
+        text.truncate(text.trim_end().len());
+        text.push_str("\n\n");
+        text.push_str(&read(&p)?);
+    }
+    Ok(text)
 }
 
-fn profiles_of(kit: &Path, vars: &Map<String, Value>) -> Result<Vec<String>, String> {
+fn profiles_of(kit: Option<&Path>, vars: &Map<String, Value>) -> Result<Vec<String>, String> {
     let raw = match vars.get(PROFILES_KEY) {
         None => "code".to_string(),
         Some(Value::Null | Value::Bool(false)) => String::new(),
@@ -526,22 +565,32 @@ fn profiles_of(kit: &Path, vars: &Map<String, Value>) -> Result<Vec<String>, Str
         .filter(|n| !n.is_empty() && *n != "none")
         .map(str::to_string)
         .collect();
-    let dir = kit.join("prompt-profiles");
+    let dir = kit.map(|k| k.join("prompt-profiles"));
+    let built_in = |n: &str| {
+        let rel = format!("prompt-profiles/{n}.md");
+        BUILT_IN.iter().any(|(b, _)| *b == rel)
+    };
     for n in &names {
-        if !dir.join(format!("{n}.md")).is_file() {
-            let mut known: Vec<String> = std::fs::read_dir(&dir)
+        let own = dir.as_ref().map(|d| d.join(format!("{n}.md")));
+        if !built_in(n) && !own.is_some_and(|p| p.is_file()) {
+            let mut known: Vec<String> = dir
+                .as_ref()
+                .and_then(|d| std::fs::read_dir(d).ok())
                 .map(|rd| {
                     rd.filter_map(Result::ok)
                         .filter_map(|e| {
                             e.file_name()
                                 .to_str()
                                 .and_then(|f| f.strip_suffix(".md"))
+                                .filter(|f| !f.ends_with(".local"))
                                 .map(str::to_string)
                         })
                         .collect()
                 })
                 .unwrap_or_default();
+            known.push("code".into());
             known.sort();
+            known.dedup();
             return Err(format!(
                 "unknown prompt profile {}; one of {}",
                 repr(n),
@@ -553,13 +602,13 @@ fn profiles_of(kit: &Path, vars: &Map<String, Value>) -> Result<Vec<String>, Str
 }
 
 fn tier_text(
-    kit: &Path,
+    kit: Option<&Path>,
     tier: &str,
     profiles: &[String],
     charter: Option<&str>,
 ) -> Result<String, String> {
     if tier == "handoff" {
-        return read(&kit.join("handoff.md"));
+        return core(kit, "handoff.md");
     }
     if tier == "steward" {
         return Err(
@@ -574,13 +623,11 @@ fn tier_text(
             TIERS.join(", ")
         ));
     }
-    let mut text = read(&kit.join(format!("{tier}.md")))?
-        .trim_end()
-        .to_string();
+    let mut text = core(kit, &format!("{tier}.md"))?.trim_end().to_string();
     text.push_str("\n\n");
     if tier == "central" {
         for n in profiles {
-            text.push_str(read(&kit.join("prompt-profiles").join(format!("{n}.md")))?.trim_end());
+            text.push_str(core(kit, &format!("prompt-profiles/{n}.md"))?.trim_end());
             text.push_str("\n\n");
         }
     }
@@ -588,7 +635,7 @@ fn tier_text(
         text.push_str(c.trim_end());
         text.push_str("\n\n");
     }
-    text.push_str(&read(&kit.join("common.md"))?);
+    text.push_str(&core(kit, "common.md")?);
     Ok(text)
 }
 
@@ -663,7 +710,7 @@ pub(crate) fn render_with(
     allow_unfilled: bool,
     want: Option<&Want>,
 ) -> Result<String, String> {
-    let kit = kit()?;
+    let kit = crate::paths::kit();
     let vars_text = match vars_path {
         None | Some("") => None,
         Some("-") => {
@@ -705,7 +752,12 @@ pub(crate) fn render_with(
         None => None,
     };
     let charter = skill.as_ref().map(crate::skill::Skill::charter);
-    let mut text = tier_text(&kit, tier, &profiles_of(&kit, &vars)?, charter.as_deref())?;
+    let mut text = tier_text(
+        kit.as_deref(),
+        tier,
+        &profiles_of(kit.as_deref(), &vars)?,
+        charter.as_deref(),
+    )?;
     if let Some(rules) = &rules {
         text.push_str("\n\n# This scope's rules\n\nThese add to the rules above and win where they conflict.\n\n");
         text.push_str(rules);
