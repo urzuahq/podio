@@ -1,6 +1,6 @@
 ---
 Stable-Id: 01MAFADJKQTZZ2QTNYZN8ZRZGX
-Status: InProgress
+Status: Done
 Phase: 17
 Track: page
 Priority: P2
@@ -26,3 +26,4 @@ Isolating the page is optional, and the maintainer chose not to use it (urzuahq 
 > |---|---|---|
 > | 2026-12-22 | Initial record, written as Done after podio#233 merged without one. | **structural** |
 > | 2026-12-22 | Back to InProgress: the work is merged and installed, but Done is the maintainer's to set. | **substantive** |
+> | 2026-12-22 | Done, on the maintainer's merge of the pull request that sets it. | **substantive** |
