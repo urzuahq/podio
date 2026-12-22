@@ -207,40 +207,20 @@ pub(super) fn run(sys: &dyn Sys, _ctx: &Ctx) -> Result<(), Exit> {
         r.check(
             "hosts.json",
             hosts.exists(),
-            &format!("copy hosts.example.json to {}", hosts.display()),
+            &format!("list your machines in {} (docs/setup.md)", hosts.display()),
         );
     }
-    let mut configs = vec![home.join(".claude")];
-    let mut others: Vec<_> = std::fs::read_dir(&home)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with(".claude-"))
-        })
-        .collect();
-    others.sort();
-    configs.extend(others);
-    for cfg in configs {
-        let name = cfg
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or_default()
-            .to_string();
-        let is_link = cfg
-            .symlink_metadata()
-            .is_ok_and(|m| m.file_type().is_symlink());
-        if cfg.is_dir() && !is_link && !["bak", "backup", ".lock"].iter().any(|x| name.contains(x))
-        {
-            r.check(
-                &format!("exec tool registered in {name}"),
-                registers_cell(&cfg.join(".claude.json")),
-                "podio cell --register",
-            );
-        }
+    // The same files `podio cell --register` writes: the main account's is ~/.claude.json.
+    for file in super::cell::accounts()? {
+        let account = match file.parent().and_then(|d| d.file_name()) {
+            Some(d) if d.to_string_lossy().starts_with(".claude-") => d.to_string_lossy(),
+            _ => ".claude".into(),
+        };
+        r.check(
+            &format!("exec tool registered in {account}"),
+            registers_cell(&file),
+            "podio cell --register",
+        );
     }
     for tier in TIERS {
         r.check(&format!("prompt {tier}.md parses"), tier_parses(tier), "");

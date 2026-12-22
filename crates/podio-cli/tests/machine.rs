@@ -695,6 +695,8 @@ fn the_exec_tool_registers_in_each_account_and_keeps_the_rest() {
         fs::read_to_string(h.0.join(".claude-old.bak/.claude.json")).unwrap(),
         "{}"
     );
+    let failed = json_of(&h.podio(&["doctor"]))["failed"].to_string();
+    assert!(!failed.contains("exec tool registered"), "{failed}");
     let again = json_of(&h.podio(&["cell", "--register"]));
     assert_eq!(again["accounts"][0]["changed"], false, "{again}");
 }
