@@ -272,9 +272,10 @@ pub(super) fn run(sys: &dyn Sys, _ctx: &Ctx) -> Result<(), Exit> {
             ),
         );
     }
-    super::seal::checks(sys, &dirs, &file, &mut |name, ok, fix| {
+    let unsealed = super::seal::checks(sys, &dirs, &file, &mut |name, ok, fix| {
         r.check(name, ok, fix);
     });
+    r.notes.extend(unsealed.map(|n| json!(n)));
     let failed: Vec<Value> = r
         .checks
         .iter()
