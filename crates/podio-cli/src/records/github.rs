@@ -331,6 +331,10 @@ fn gh_with(args: &[&str], token: Option<&str>) -> (bool, String, String) {
 struct Person {
     token: String,
     login: String,
+    /// Whether this machine's own `gh` login is the same account.
+    same: bool,
+    /// A write was refused, and no other login may finish it.
+    refused: bool,
     note: Option<String>,
 }
 
@@ -342,11 +346,13 @@ thread_local! {
 #[derive(Debug)]
 pub(crate) struct AsPerson(());
 
-pub(crate) fn act_as(token: String, login: String) -> AsPerson {
+pub(crate) fn act_as(token: String, login: String, same: bool) -> AsPerson {
     PERSON.with_borrow_mut(|p| {
         *p = Some(Person {
             token,
             login,
+            same,
+            refused: false,
             note: None,
         });
     });
@@ -372,6 +378,24 @@ pub(crate) fn acting_as() -> Option<String> {
             .filter(|p| p.note.is_none())
             .map(|p| p.login.clone())
     })
+}
+
+/// The account this machine's own `gh` is signed in as now, lowercased.
+pub(crate) fn machine_login() -> Option<String> {
+    let (ok, me, _) = gh_run(&["api", "user", "--jq", ".login"], None, "user", GH_TIMEOUT);
+    let me = me.trim().to_lowercase();
+    (ok && !me.is_empty()).then_some(me)
+}
+
+/// Whether this thread acts as a person the machine's own login isn't, so nothing may be left for
+/// that login to do in their name.
+pub(crate) fn person_apart() -> bool {
+    PERSON.with_borrow(|p| p.as_ref().is_some_and(|p| !p.same))
+}
+
+/// Whether a write was refused on the person's token with no login left that may finish it.
+pub(crate) fn person_refused() -> bool {
+    PERSON.with_borrow(|p| p.as_ref().is_some_and(|p| p.refused))
 }
 
 /// Why GitHub didn't take a write on the person's token though their own login may: nothing was
@@ -404,17 +428,21 @@ fn gh_bounded(args: &[&str], token: Option<&str>, limit: Duration) -> (bool, Str
         let person = PERSON.with_borrow(|p| {
             p.as_ref()
                 .filter(|p| p.note.is_none())
-                .map(|p| (p.token.clone(), p.login.clone()))
+                .map(|p| (p.token.clone(), p.login.clone(), p.same))
         });
-        if let Some((t, login)) = person {
+        if let Some((t, login, same)) = person {
             let key = format!("person:{login}");
             let r = gh_run(args, Some(&t), &key, limit);
             let Some(why) = (!r.0).then(|| token_refused(&r.2)).flatten() else {
                 return r;
             };
             // The action was checked for this person, so only their own login may finish it.
-            let (_, me, _) = gh_run(&["api", "user", "--jq", ".login"], None, "user", GH_TIMEOUT);
-            if !me.trim().eq_ignore_ascii_case(&login) {
+            if !same {
+                PERSON.with_borrow_mut(|p| {
+                    if let Some(p) = p {
+                        p.refused = true;
+                    }
+                });
                 let said = format!("{why}, and this machine's gh login isn't {login}: {}", r.2);
                 return (false, r.1, said);
             }

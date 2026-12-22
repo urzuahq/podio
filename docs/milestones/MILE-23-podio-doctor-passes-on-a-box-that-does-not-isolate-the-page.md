@@ -9,7 +9,7 @@ Priority: P2
 
 ## What
 
-On a box nobody sealed, `podio doctor` prints one note that says what isn't isolated, in place of failing the four isolated-page checks. A sealed box that lost its record, or whose record can't be read, still fails them.
+On a box nobody sealed, `podio doctor` prints one note that says what isn't isolated, in place of failing the four isolated-page checks. A sealed box that lost its record, or whose record can't be read, still runs all four and fails the three that need the record.
 
 ## Why
 

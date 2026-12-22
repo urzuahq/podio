@@ -1996,6 +1996,86 @@ fn an_approval_without_the_github_secret_runs_on_the_machines_login_and_says_so(
     assert!(used.trim_end().ends_with("none api -X"), "{used}");
 }
 
+/// A page signed in to GitHub as `me`, on a machine whose own `gh` is someone else.
+fn apart(e: &Env, s: &Server, a: &mut WebauthnAuthenticator<SoftPasskey>) {
+    github_sign_in(s, a);
+    fs::write(e.dir.join("gh/user"), "someone-else\n").unwrap();
+}
+
+#[test]
+fn a_merge_refused_to_the_person_is_not_left_for_the_machines_login() {
+    if windowless() {
+        return;
+    }
+    for limited in [false, true] {
+        let e = Env::new();
+        github_pr(&e, HEAD, "APPROVED", false);
+        let id = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+        let (s, mut a) = signed_in_with(&e, &[("PODIO_MERGE_WATCH_EVERY", "1")]);
+        checked_card(&s, &format!("todo:{id}"));
+        apart(&e, &s, &mut a);
+        if limited {
+            limit(
+                &e,
+                "pr+merge",
+                "gh: You have exceeded a secondary rate limit. (HTTP 403)",
+                "HTTP/2.0 403 Forbidden\nRetry-After: 1\n\n{}",
+            );
+        } else {
+            fs::write(e.dir.join("gh/token-403"), "").unwrap();
+        }
+        let card = s.card_id(&format!("todo:{id}"));
+        let body = json!({"todo": id.to_string(), "head": HEAD, "card": card});
+        let r = s.post("/merge", step_up_prf(&s, &mut a, "/merge", &body));
+        assert!(r.status >= 400, "{limited}: {}", r.text);
+        lift_limits(&e);
+        std::thread::sleep(Duration::from_millis(2500));
+        let m = todo_of(&e, id)["merge"].clone();
+        assert!(m["awaiting"].is_null(), "{limited}: {m}");
+        assert!(m["rate_limited"].is_null(), "{limited}: {m}");
+        let used = tokens_used(&e);
+        assert!(used.contains("ghu_first pr merge"), "{limited}: {used}");
+        assert!(!used.contains("none pr merge"), "{limited}: {used}");
+    }
+}
+
+#[test]
+fn a_sign_in_is_used_only_while_the_scope_maps_the_person_to_that_account() {
+    if windowless() {
+        return;
+    }
+    let e = Env::new();
+    github_pr(&e, HEAD, "APPROVED", false);
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+    let (s, mut a) = signed_in(&e);
+    checked_card(&s, &format!("todo:{id}"));
+    github_sign_in(&s, &mut a);
+    e.edit(|st| {
+        st.meta
+            .insert("github_logins".into(), json!({ME: "renamed"}));
+    });
+    let card = s.card_id(&format!("todo:{id}"));
+    let body = json!({"todo": id.to_string(), "head": HEAD, "card": card});
+    let r = s.post("/merge", step_up_prf(&s, &mut a, "/merge", &body));
+    assert!(r.text.contains("knows you as renamed"), "{}", r.text);
+    assert!(!tokens_used(&e).contains("ghu_"), "{}", tokens_used(&e));
+}
+
+#[test]
+fn an_approval_checks_who_the_machines_gh_is_now() {
+    let e = Env::new();
+    gate_pr(&e, HEAD, 0);
+    let (s, mut a) = signed_in(&e);
+    let card = s.card_id("pr:o/r#7");
+    let body = json!({"subject": "pr:o/r#7", "head": HEAD, "card": card});
+    let other = json!({"subject": "pr:o/r#7", "head": "b".repeat(40), "card": card});
+    let _ = s.post("/approve", s.step_up(&mut a, "/approve", &other));
+    fs::write(e.dir.join("gh/user"), "someone-else\n").unwrap();
+    let r = s.post("/approve", s.step_up(&mut a, "/approve", &body));
+    assert_eq!(r.status, 403, "{}", r.text);
+    assert!(!e.gh_calls().contains("event=APPROVE"));
+}
+
 #[test]
 fn a_refused_write_never_moves_to_someone_elses_login() {
     if windowless() {
@@ -2005,8 +2085,7 @@ fn a_refused_write_never_moves_to_someone_elses_login() {
     gate_pr(&e, HEAD, 0);
     let (s, mut a) = signed_in(&e);
     let card = s.card_id("pr:o/r#7");
-    github_sign_in(&s, &mut a);
-    fs::write(e.dir.join("gh/user"), "someone-else\n").unwrap();
+    apart(&e, &s, &mut a);
     fs::write(e.dir.join("gh/token-403"), "").unwrap();
     let body = json!({"subject": "pr:o/r#7", "head": HEAD, "card": card});
     let r = s.post("/approve", step_up_prf(&s, &mut a, "/approve", &body));
@@ -2025,7 +2104,7 @@ fn the_github_app_lists_only_pages_the_person_may_act_on() {
     e.second_scope();
     e.ok_in("v", &["note", "start"]);
     for (scope, port) in [("u", 1), ("v", 2)] {
-        let at = json!({"origins": [format!("{ORIGIN}:{port}")]});
+        let at = json!({"origins": [format!("{ORIGIN}:{port}"), "https://other.example.ts.net"]});
         fs::write(
             e.dir.join(format!("state/{scope}/.orch.json")),
             at.to_string(),

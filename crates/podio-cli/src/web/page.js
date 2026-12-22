@@ -370,8 +370,13 @@
       const su = await stepUp(path, body);
       return su.ok ? post(path, { ...body, stepup: su.stepup }) : su;
     };
-    let r = await run();
-    if (r.status === 401 && r.out.auth === "required" && (await signIn())) r = await run();
+    // Holds off the reload a live update asks for, which would drop the passkey prompt.
+    busy++;
+    let r;
+    try {
+      r = await run();
+      if (r.status === 401 && r.out.auth === "required" && (await signIn())) r = await run();
+    } finally { busy--; }
     if (!r.ok) fail("GitHub sign-in: " + (r.out.error || "failed"));
     return r.ok ? r.out : null;
   }

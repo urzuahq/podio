@@ -365,8 +365,8 @@ fn may_act(scope: &str, login: &str) -> bool {
         .is_some_and(|a| a.iter().any(|x| x == login))
 }
 
-/// The address of every page on this machine `login` may act on, this one first: one App serves
-/// them all.
+/// The address of every page on this machine and host name `login` may act on, this one first: one
+/// App serves them all. A passkey belongs to one host name, so a page on another can't open it.
 fn callbacks(app: &App, site: &Site, login: &str) -> Vec<String> {
     let mut all = vec![site.origin_text()];
     all.extend(app.origins.iter().map(Site::origin_text));
@@ -378,7 +378,9 @@ fn callbacks(app: &App, site: &Site, login: &str) -> Vec<String> {
     let mut seen = Vec::new();
     for o in all {
         let u = format!("{}{CALLBACK}", o.trim_end_matches('/'));
-        if u.starts_with("https://") && !seen.contains(&u) {
+        let here = webauthn_rs::prelude::Url::parse(&u)
+            .is_ok_and(|u| u.scheme() == "https" && u.host_str() == Some(site.rp_id.as_str()));
+        if here && !seen.contains(&u) {
             seen.push(u);
         }
     }
@@ -556,6 +558,12 @@ fn token_for(
     }))
 }
 
+/// The GitHub account this scope maps the page login to, lowercased.
+fn known_as(app: &App, login: &str) -> Option<String> {
+    let meta = app.ctx.open_read_only().ok()?.meta().ok()?;
+    super::actions::github_login(&meta, login).map(|g| g.to_lowercase())
+}
+
 /// Runs `act` as the person on GitHub when they are signed in there and have just used their
 /// passkey. Otherwise it runs on this machine's own `gh` login, and the answer says why.
 pub(super) fn acting(
@@ -572,13 +580,30 @@ pub(super) fn acting(
         return act();
     };
     let used = |why: String| format!("Used this machine's GitHub login: {why}");
-    let (person, mut note) = match token_for(&app.auth.files, login, &su.credential, prf, now) {
+    let found = token_for(&app.auth.files, login, &su.credential, prf, now).and_then(|p| {
+        let Some(p) = p else { return Ok(None) };
+        let known = known_as(app, login);
+        if known.as_deref() != Some(p.login.as_str()) {
+            return fail(format!(
+                "the GitHub sign-in is for {}, but this page knows you as {}",
+                p.login,
+                known.as_deref().unwrap_or("nobody on GitHub")
+            ));
+        }
+        let same = crate::records::github::machine_login().as_deref() == Some(p.login.as_str());
+        // The person confirms a policy that names the machine's login, so no other may act on it.
+        if path == "/approve-batch" && !same {
+            return fail("Approve all approves as the login its policy names");
+        }
+        Ok(Some((p, same)))
+    });
+    let (person, mut note) = match found {
         Ok(p) => (p, None),
         Err(e) => (None, Some(used(e.0))),
     };
     let (status, mut out) = match person {
-        Some(p) => {
-            let person = crate::records::github::act_as(p.token, p.login);
+        Some((p, same)) => {
+            let person = crate::records::github::act_as(p.token, p.login, same);
             let r = act();
             note = crate::records::github::fell_back().map(used).or(p.warning);
             drop(person);
@@ -753,21 +778,19 @@ fn signed(
         })),
     )?;
     let (t, until) = tokens_in(&got, c.now)?;
-    let me = field(
-        &call("https://api.github.com/user", Some(&t.access), None)?,
-        "login",
-    )?
-    .to_lowercase();
-    let expected = app
-        .ctx
-        .open_read_only()
-        .ok()
-        .and_then(|s| s.meta().ok())
-        .and_then(|m| super::actions::github_login(&m, c.login));
-    if let Some(x) = expected.filter(|x| !x.eq_ignore_ascii_case(&me)) {
-        return fail(format!(
+    // The code is spent by now, so this isn't a trip that can be finished again.
+    let user = call("https://api.github.com/user", Some(&t.access), None)
+        .map_err(|e| AuthError(format!("sign in to GitHub again: {}", e.0)))?;
+    let me = field(&user, "login")?.to_lowercase();
+    match known_as(app, c.login) {
+        Some(x) if x == me => {}
+        Some(x) => return fail(format!(
             "GitHub signed you in as {me}, but this page knows you as {x}; switch accounts on GitHub and sign in again"
-        ));
+        )),
+        None => return fail(format!(
+            "this page doesn't know your GitHub login: run podio config github_logins={}={me}, then sign in again",
+            c.login
+        )),
     }
     e.keep(c.login, &key, &t, until)?;
     let old = json!(e.github_login);
