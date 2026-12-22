@@ -548,12 +548,12 @@ pub(crate) fn recorded_origins() -> std::collections::BTreeMap<String, Vec<Strin
         .filter_map(|e| {
             let text = std::fs::read_to_string(e.path().join(".orch.json")).ok()?;
             let v: Value = serde_json::from_str(&text).ok()?;
-            let origins = v.get("origins")?.as_array()?;
-            let origins = origins.iter().filter_map(Value::as_str);
-            Some((
-                e.file_name().into_string().ok()?,
-                origins.map(str::to_string).collect(),
-            ))
+            // A page set up before origins were recorded has only its URL.
+            let origins: Vec<String> = match v.get("origins").and_then(Value::as_array) {
+                Some(o) => o.iter().filter_map(Value::as_str).map(Into::into).collect(),
+                None => vec![v.get("url")?.as_str()?.trim_end_matches('/').to_string()],
+            };
+            Some((e.file_name().into_string().ok()?, origins))
         })
         .collect()
 }

@@ -775,7 +775,7 @@
       && (want !== "answer" || b.dataset.reply === opt.dataset.reply)) || null;
   }
   // The inbox's order inside each section: newest first unless the reader picks another, kept
-  // across visits. The kit orders a section oldest first on every regroup, so this runs after it.
+  // across visits.
   const SORT_KEY = "inbox-sort";
   const cmp = (x, y) => (x < y ? -1 : x > y ? 1 : 0);
   // A merge or gate row links to its card in the review queue instead of holding it.
@@ -801,20 +801,8 @@
     const bar = el("div", { class: "inbox-sort" });
     bar.append(sel);
     list.before(bar);
-    const apply = () => {
-      for (const body of list.querySelectorAll(".uk-section__rows")) {
-        const rows = [...body.children].filter((r) => r.classList.contains("uk-session"));
-        const sorted = [...rows].sort(SORTS[how]);
-        if (sorted.some((r, i) => r !== rows[i])) body.append(...sorted);
-      }
-      if (list.numberRows) list.numberRows();
-      // Drain the moves and the renumbering together, or the kit's observer regroups again.
-      if (list.observer) list.observer.takeRecords();
-    };
-    if (list.regroup) {
-      const regroup = list.regroup.bind(list);
-      list.regroup = () => { regroup(); apply(); };
-    }
+    // Set before the kit defines the element, the property would only hide the kit's own.
+    const apply = () => { if (list.regroup) list.compare = (a, b) => SORTS[how](a.el, b.el); };
     sel.addEventListener("change", () => {
       how = SORTS[sel.value] ? sel.value : "newest";
       try { localStorage.setItem(SORT_KEY, how); } catch (_) {}
@@ -1048,27 +1036,6 @@
       act(b, true);
     }, true);
     setupSort(list);
-    // The kit regroups the list on any change inside it, a field's character counter included,
-    // and a regroup re-inserts every row: the field being typed in loses focus and a phone drops
-    // its keyboard. Hold a regroup, checked when it runs, while focus is in a field or anywhere
-    // in an open card (a regroup blurs a focused "Tap again" button, which disarms it); run it
-    // when focus leaves.
-    if (list.regroup) {
-      const regroup = list.regroup.bind(list);
-      let later = false;
-      const editing = () => {
-        const a = document.activeElement;
-        return !!a && list.contains(a) && (a.matches("textarea, select, input:not([type=checkbox]):not([type=radio])") || !!a.closest(".uk-peek"));
-      };
-      list.regroup = () => {
-        if (editing()) { later = true; return; }
-        later = false;
-        regroup();
-      };
-      list.addEventListener("focusout", () => setTimeout(() => {
-        if (later && !editing()) list.regroup();
-      }, 0));
-    }
     // A number key presses the open card's matching button, as a tap would: the first press arms
     // "Tap again" where it shows, the second sends. The kit's own pick marks a hidden option.
     list.addEventListener("keydown", (e) => {
@@ -1080,6 +1047,8 @@
       if (!opt) return;
       e.preventDefault();
       e.stopPropagation();
+      // A held key is one press: its repeats would send what the first only armed.
+      if (e.repeat) return;
       const b = pickButton(row, opt);
       if (!b || b.disabled) {
         fail("Not sent: " + optionLabel(opt) + (me && me.session ? " isn't available on this card now." : ". Sign in first."));

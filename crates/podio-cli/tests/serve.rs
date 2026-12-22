@@ -2111,6 +2111,12 @@ fn the_github_app_lists_only_pages_the_person_may_act_on() {
         )
         .unwrap();
     }
+    e.ok_in("w", &["note", "start"]);
+    e.edit_in("w", |st| {
+        st.meta.insert("answerers".into(), json!([ME]));
+    });
+    let old = json!({"url": format!("{ORIGIN}:3/")});
+    fs::write(e.dir.join("state/w/.orch.json"), old.to_string()).unwrap();
     let (s, mut a) = signed_in(&e);
     let r = s.post(
         "/github/register",
@@ -2121,7 +2127,8 @@ fn the_github_app_lists_only_pages_the_person_may_act_on() {
         m["callback_urls"],
         json!([
             format!("{ORIGIN}/github/callback"),
-            format!("{ORIGIN}:1/github/callback")
+            format!("{ORIGIN}:1/github/callback"),
+            format!("{ORIGIN}:3/github/callback")
         ]),
         "{m}"
     );
@@ -3746,7 +3753,7 @@ fn a_question_row_answers_with_a_number_key_and_enter_and_the_post_waits_out_the
         "data-state=\"needs-answer\"",
         "<span class=\"uk-session__title\">Ship it?</span>",
         "<span class=\"uk-session__summary\" data-question>w</span>",
-        "<div class=\"uk-peek\" hidden><p class=\"uk-peek__question\">Ship it?</p>",
+        "<div class=\"uk-peek\" data-send-on-pick hidden><p class=\"uk-peek__question\">Ship it?</p>",
         "data-pick=\"answer\" data-reply=\"yes\"><span class=\"uk-option__num\">1</span>",
         "data-pick=\"answer\" data-reply=\"no\"><span class=\"uk-option__num\">2</span>",
     ] {
@@ -3757,7 +3764,7 @@ fn a_question_row_answers_with_a_number_key_and_enter_and_the_post_waits_out_the
         "a tap still arms before it answers: {page}"
     );
     let kit = s.get("/ui-kit.js").text;
-    let send = &kit[at(&kit, "  send(row) {")..at(&kit, "  pickInPeek(index) {")];
+    let send = &kit[at(&kit, "  send(row, held = false) {")..at(&kit, "  pickInPeek(")];
     assert!(
         at(send, "this.undo.start(") < at(send, "onCommit: () => {")
             && at(send, "onCommit: () => {")
@@ -7257,7 +7264,7 @@ fn the_page_names_the_ui_kit_tag_it_serves() {
     add_decision(&e, "Name it");
     let s = e.serve();
     let page = s.get("/").text;
-    assert!(page.contains("data-ui-kit=\"v1.11.0\""), "{page}");
+    assert!(page.contains("data-ui-kit=\"v1.14.0\""), "{page}");
     for path in ["/ui-kit.css", "/ui-kit.js", "/ui-kit.js.map"] {
         assert_eq!(s.get(path).status, 200, "{path}");
     }

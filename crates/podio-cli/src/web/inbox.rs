@@ -273,7 +273,7 @@ fn row_html(r: &Row<'_>, now: i64) -> String {
     };
     let since_ms = r.since.map(|t| (t * 1000).to_string()).unwrap_or_default();
     format!(
-        "<div class=\"uk-session\" data-id=\"{id}\" data-state=\"{st}\" data-count=\"{count}\" data-since=\"{since_ms}\"{pinned}{needs} data-kind=\"{kind}\" data-queue=\"{queue}\" role=\"option\" aria-selected=\"false\" tabindex=\"-1\"><span class=\"uk-glyph uk-session__glyph\" data-state=\"{st}\" aria-hidden=\"true\"></span><span class=\"uk-session__title\">{title}</span><span class=\"uk-session__summary\"{qattr}>{q}</span><span class=\"uk-session__meta\">{meta}</span><span class=\"uk-session__state\">{label}</span><div class=\"uk-peek\" hidden><p class=\"uk-peek__question\">{title}</p><div class=\"uk-peek__meta\">{waiting}</div>{opts}{body}</div></div>",
+        "<div class=\"uk-session\" data-id=\"{id}\" data-state=\"{st}\" data-count=\"{count}\" data-since=\"{since_ms}\"{pinned}{needs} data-kind=\"{kind}\" data-queue=\"{queue}\" role=\"option\" aria-selected=\"false\" tabindex=\"-1\"><span class=\"uk-glyph uk-session__glyph\" data-state=\"{st}\" aria-hidden=\"true\"></span><span class=\"uk-session__title\">{title}</span><span class=\"uk-session__summary\"{qattr}>{q}</span><span class=\"uk-session__meta\">{meta}</span><span class=\"uk-session__state\">{label}</span><div class=\"uk-peek\" data-send-on-pick hidden><p class=\"uk-peek__question\">{title}</p><div class=\"uk-peek__meta\">{waiting}</div>{opts}{body}</div></div>",
         id = esc(s(card, "id")),
         st = r.state.id,
         queue = queue_of(card),
@@ -604,5 +604,15 @@ mod tests {
         let gate = js.find("b.dataset.risky && phone.matches").unwrap();
         let post = at + js[at..].find("await post(path, body)").unwrap();
         assert!(at < gate && gate < post, "the hold gates before a post");
+    }
+
+    #[test]
+    fn the_page_orders_the_list_through_the_kit_and_takes_a_held_key_as_one_press() {
+        let js = super::super::render::JS;
+        assert!(js.contains("list.compare = "));
+        assert!(!js.contains("list.regroup = "), "the kit isn't patched");
+        let held = js.find("if (e.repeat) return;").unwrap();
+        let press = held + js[held..].find("b.click();").unwrap();
+        assert!(press - held < 700, "checked in the number-key handler");
     }
 }

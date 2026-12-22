@@ -198,18 +198,20 @@ var OLDEST_FIRST = /* @__PURE__ */ new Set(["needs", "review"]);
 function sectionOf(session) {
   return session.pinned ? "pinned" : stateInfo(session.state).section;
 }
-function groupSessions(sessions) {
+function groupSessions(sessions, compare2 = null) {
   const buckets = /* @__PURE__ */ new Map();
   for (const s of sessions) {
     const id = sectionOf(s);
-    buckets.set(id, [...buckets.get(id) ?? [], s]);
+    const bucket = buckets.get(id);
+    if (bucket) bucket.push(s);
+    else buckets.set(id, [s]);
   }
   return SECTIONS.flatMap((section) => {
     const items = buckets.get(section.id);
     if (!items?.length) return [];
-    const sorted = OLDEST_FIRST.has(section.id) ? [...items].sort(
-      (a, b) => (a.since ?? Infinity) - (b.since ?? Infinity) || stateInfo(a.state).precedence - stateInfo(b.state).precedence
-    ) : items;
+    const oldestFirst = (a, b) => (a.since ?? Infinity) - (b.since ?? Infinity) || stateInfo(a.state).precedence - stateInfo(b.state).precedence;
+    const order = compare2 ?? (OLDEST_FIRST.has(section.id) ? oldestFirst : null);
+    const sorted = order ? [...items].sort(order) : items;
     return [{ id: section.id, label: section.label, items: sorted }];
   });
 }
@@ -427,7 +429,11 @@ function eventKey(event) {
   if (event.code === "Slash") return "/";
   return event.key.toLowerCase();
 }
+function isComposing(event) {
+  return event.isComposing || event.keyCode === 229;
+}
 function matches(event, combo, apple = isApple()) {
+  if (isComposing(event)) return false;
   const c = typeof combo === "string" ? parseCombo(combo) : combo;
   const wantMeta = apple ? c.mod : false;
   const wantCtrl = apple ? c.ctrl : c.mod || c.ctrl;
@@ -529,6 +535,7 @@ function bindingFor(event, apple = isApple()) {
   return null;
 }
 function digitOf(event, withMod = false, apple = isApple()) {
+  if (isComposing(event)) return null;
   const m = /^Digit([1-9])$/.exec(event.code) ?? /^([1-9])$/.exec(event.key);
   if (!m?.[1]) return null;
   const mod = apple ? event.metaKey : event.ctrlKey;
@@ -560,6 +567,26 @@ function commandPattern(command) {
   const head = tokens.slice(0, keep).join(" ");
   return tokens.length > keep ? `${head} *` : head;
 }
+var KIND_LABEL = {
+  command: "Command",
+  merge: "PR merge",
+  deploy: "Deploy",
+  status: "Status change"
+};
+function kindLabel(kind) {
+  const key = kind.trim().toLowerCase();
+  return KIND_LABEL[key] ?? (kind.trim().replace(/[-_]+/g, " ") || "Command");
+}
+function subjectPattern(subject) {
+  const text = subject.trim();
+  const hash = text.lastIndexOf("#");
+  if (hash > 0 && hash < text.length - 1) return `${text.slice(0, hash + 1)}*`;
+  if (/\s/.test(text)) return commandPattern(text);
+  const slash = text.lastIndexOf("/");
+  if (slash > 0 && slash < text.length - 1)
+    return `${text.slice(0, slash + 1)}*`;
+  return text;
+}
 function escape(text) {
   return text.replace(/[.+?^${}()|[\]\\]/g, "\\$&");
 }
@@ -579,14 +606,15 @@ function readPolicy(root) {
   }
   return rule;
 }
-function describeMatches(pattern, samples) {
+function describeMatches(pattern, samples, noun = "command") {
   if (!pattern.trim()) return "Enter a pattern. An empty rule allows nothing.";
-  if (pattern.trim() === "*") return "Matches every command this agent runs.";
+  if (pattern.trim() === "*")
+    return `Matches every ${noun} this agent ${noun === "command" ? "runs" : "makes"}.`;
   const hits = samples.filter((s) => matchesPattern(pattern, s));
   if (samples.length === 0) return "";
   if (hits.length === 0)
-    return `Matches none of the ${samples.length} recent commands.`;
-  return `Also matches ${hits.length} of ${samples.length} recent commands: ${hits.slice(0, 3).join(", ")}${hits.length > 3 ? ", \u2026" : ""}`;
+    return `Matches none of the ${samples.length} recent ${noun}s.`;
+  return `Also matches ${hits.length} of ${samples.length} recent ${noun}s: ${hits.slice(0, 3).join(", ")}${hits.length > 3 ? ", \u2026" : ""}`;
 }
 
 // src/components/approval-card/approval-card.ts
@@ -612,6 +640,7 @@ function clock(at) {
 var ApprovalCard = class extends HTMLElement {
   lockTimer = null;
   popEscape = null;
+  shown = false;
   submitted = el("p", {
     class: "uk-approval__submitted",
     hidden: "",
@@ -622,7 +651,17 @@ var ApprovalCard = class extends HTMLElement {
     if (!this.hasAttribute("tabindex")) this.tabIndex = 0;
     if (!this.getAttribute("role")) this.setAttribute("role", "group");
     if (!this.contains(this.submitted)) this.append(this.submitted);
-    if (!this.hasAttribute("data-decided")) {
+    for (const code of this.querySelectorAll(".uk-code")) {
+      if (!code.hasAttribute("tabindex")) code.tabIndex = 0;
+      if (!code.hasAttribute("aria-label"))
+        code.setAttribute("aria-label", kindLabel(this.subjectKind));
+    }
+    for (const label of this.querySelectorAll("[data-subject-kind-label]")) {
+      if (!label.textContent?.trim())
+        label.textContent = kindLabel(this.subjectKind);
+    }
+    if (!this.shown && !this.hasAttribute("data-decided")) {
+      this.shown = true;
       this.setLocked(true);
       this.lockTimer = setTimeout(() => this.setLocked(false), LOCK_MS);
     }
@@ -643,12 +682,24 @@ var ApprovalCard = class extends HTMLElement {
     }
   }
   disconnectedCallback() {
-    if (this.lockTimer) clearTimeout(this.lockTimer);
-    this.closePolicy();
+    queueMicrotask(() => {
+      if (this.isConnected) return;
+      this.shown = false;
+      if (this.lockTimer) clearTimeout(this.lockTimer);
+      this.lockTimer = null;
+      this.setLocked(false);
+      this.closePolicy();
+    });
     this.removeEventListener("click", this.onClick);
     this.removeEventListener("keydown", this.onKeyDown);
     this.removeEventListener("uk-hold", this.onHold);
     this.removeEventListener("input", this.onPolicyInput);
+  }
+  get subjectKind() {
+    return this.dataset.subjectKind?.trim().toLowerCase() || "command";
+  }
+  get subject() {
+    return (this.dataset.subject ?? this.querySelector(".uk-code")?.textContent ?? "").trim();
   }
   get policy() {
     return this.querySelector(".uk-policy");
@@ -662,8 +713,8 @@ var ApprovalCard = class extends HTMLElement {
     const pattern = policy.querySelector(
       'input[name="pattern"]'
     );
-    const command = this.querySelector(".uk-code")?.textContent ?? "";
-    if (pattern && !pattern.value) pattern.value = commandPattern(command);
+    if (pattern && !pattern.value)
+      pattern.value = this.subjectKind === "command" ? commandPattern(this.subject) : subjectPattern(this.subject);
     this.updateMatches();
   }
   updateMatches() {
@@ -677,7 +728,11 @@ var ApprovalCard = class extends HTMLElement {
     } catch {
       samples = [];
     }
-    out.textContent = describeMatches(readPolicy(policy).pattern, samples);
+    out.textContent = describeMatches(
+      readPolicy(policy).pattern,
+      samples,
+      this.subjectKind === "command" ? "command" : "request"
+    );
   }
   openPolicy() {
     const policy = this.policy;
@@ -719,10 +774,13 @@ var ApprovalCard = class extends HTMLElement {
       decision,
       by: this.getAttribute("by") ?? "you",
       at: /* @__PURE__ */ new Date(),
+      kind: this.subjectKind,
+      subject: this.subject,
       via
     };
     if (decision === "always-allow" && policy) {
       detail.policy = readPolicy(policy);
+      if (this.dataset.subjectKind) detail.policy.kind ||= detail.kind;
       if (!detail.policy.pattern.trim()) return false;
     }
     const go = this.dispatchEvent(
@@ -737,7 +795,8 @@ var ApprovalCard = class extends HTMLElement {
     this.dataset.decided = decision;
     this.submitted.hidden = false;
     const rule = detail.policy ? ` \xB7 rule ${detail.policy.pattern}` : "";
-    this.submitted.textContent = `Submitted \xB7 ${PAST[decision]} by ${detail.by}, ${clock(detail.at)}${rule}`;
+    const kind = this.dataset.subjectKind ? `${kindLabel(detail.kind)} \xB7 ` : "";
+    this.submitted.textContent = `Submitted \xB7 ${kind}${PAST[decision]} by ${detail.by}, ${clock(detail.at)}${rule}`;
     return true;
   }
   onClick = (event) => {
@@ -777,8 +836,8 @@ define("uk-approval-card", ApprovalCard);
 // src/components/attention/attention.ts
 var TITLE_COUNT = /^\(\d+\)\s/;
 function titleWithCount(title, count) {
-  const bare = title.replace(TITLE_COUNT, "");
-  return count > 0 ? `(${count}) ${bare}` : bare;
+  const bare2 = title.replace(TITLE_COUNT, "");
+  return count > 0 ? `(${count}) ${bare2}` : bare2;
 }
 var flashTimers = /* @__PURE__ */ new WeakMap();
 function flash(target, attribute = "data-attention-flash", ms = 600) {
@@ -881,9 +940,16 @@ function auditRow(entry) {
     via.append(`via ${entry.via}`);
   }
   if (entry.agent) via.append(`${entry.via ? " \xB7 " : ""}${entry.agent}`);
-  return el(
+  const what = entry.subject ?? entry.what ?? "";
+  const kind = entry.kind ? el("span", { class: "uk-audit__kind" }, kindLabel(entry.kind)) : null;
+  const attrs = {
+    class: "uk-audit__row",
+    "data-decision": entry.decision
+  };
+  if (entry.kind) attrs["data-kind"] = entry.kind.trim().toLowerCase();
+  const row = el(
     "li",
-    { class: "uk-audit__row", "data-decision": entry.decision },
+    attrs,
     el(
       "time",
       { class: "uk-audit__time", datetime: entry.at.toISOString() },
@@ -895,9 +961,11 @@ function auditRow(entry) {
       { class: "uk-chip", "data-tone": AUDIT_TONE[entry.decision] },
       label
     ),
-    el("span", { class: "uk-audit__what", title: entry.what }, entry.what),
+    ...kind ? [kind] : [],
+    el("span", { class: "uk-audit__what", title: what }, what),
     via
   );
+  return row;
 }
 
 // src/components/batch-approval/batch-approval.ts
@@ -910,6 +978,7 @@ function clock3(at) {
 }
 var BatchApproval = class extends HTMLElement {
   popEscape = null;
+  attempt = null;
   submitted = el("p", {
     class: "uk-batch__submitted",
     hidden: "",
@@ -938,6 +1007,12 @@ var BatchApproval = class extends HTMLElement {
   get pattern() {
     return this.getAttribute("pattern") ?? "";
   }
+  get fixed() {
+    return this.hasAttribute("fixed");
+  }
+  get pending() {
+    return this.dataset.state === "pending";
+  }
   get checked() {
     return [
       ...this.querySelectorAll(
@@ -945,28 +1020,44 @@ var BatchApproval = class extends HTMLElement {
       )
     ].filter((i) => i.checked);
   }
+  get items() {
+    return [...this.querySelectorAll(".uk-batch__item")];
+  }
   get ids() {
+    if (this.fixed)
+      return this.items.map((i) => i.dataset.id ?? i.textContent?.trim() ?? "");
     return this.checked.map(
       (i) => i.closest(".uk-batch__item")?.dataset.id ?? i.value
     );
   }
   sync = () => {
-    const n = this.checked.length;
+    const n = this.ids.length;
+    const busy = this.pending;
     for (const node2 of this.querySelectorAll("[data-count]"))
       node2.textContent = String(n);
     const hold = this.querySelector("uk-hold-button");
     const button = hold?.querySelector("button");
-    if (button) button.disabled = n === 0;
+    if (button) button.disabled = n === 0 || busy;
+    for (const box of this.querySelectorAll(
+      '.uk-batch__item input[type="checkbox"]'
+    ))
+      box.disabled = busy;
+    for (const dismiss of this.querySelectorAll(
+      "button[data-dismiss]"
+    ))
+      dismiss.disabled = busy;
   };
   onHold = (event) => {
     event.stopPropagation();
     const ids = this.ids;
-    if (ids.length === 0) return;
+    if (ids.length === 0 || this.pending) return;
     const detail = {
       pattern: this.pattern,
       ids,
       by: this.getAttribute("by") ?? "you",
-      at: /* @__PURE__ */ new Date()
+      at: /* @__PURE__ */ new Date(),
+      confirm: () => this.confirm(detail),
+      fail: (message) => this.fail(message, detail)
     };
     const go = this.dispatchEvent(
       new CustomEvent("uk-batch", {
@@ -981,10 +1072,43 @@ var BatchApproval = class extends HTMLElement {
     }
     this.popEscape?.();
     this.popEscape = null;
+    this.attempt = detail;
+    if (this.hasAttribute("optimistic")) {
+      this.confirm(detail);
+      return;
+    }
+    this.dataset.state = "pending";
+    this.setAttribute("aria-busy", "true");
+    this.submitted.hidden = false;
+    this.submitted.setAttribute("role", "status");
+    this.submitted.textContent = `Submitting\u2026 Allowing ${ids.length} matching ${detail.pattern}`;
+    this.sync();
+  };
+  /** Ends the pending state: the server accepted the batch. */
+  confirm(attempt = this.attempt) {
+    if (!attempt || attempt !== this.attempt || this.hasAttribute("data-decided"))
+      return;
+    this.attempt = null;
+    this.removeAttribute("aria-busy");
+    delete this.dataset.state;
     this.dataset.decided = "";
     this.submitted.hidden = false;
-    this.submitted.textContent = `Submitted \xB7 Allowed ${ids.length} matching ${detail.pattern} by ${detail.by}, ${clock3(detail.at)}`;
-  };
+    this.submitted.setAttribute("role", "status");
+    this.submitted.textContent = `Submitted \xB7 Allowed ${attempt.ids.length} matching ${attempt.pattern} by ${attempt.by}, ${clock3(attempt.at)}`;
+    this.sync();
+  }
+  /** Ends the pending state: the server refused. The hold can be tried again. */
+  fail(message, attempt = this.attempt) {
+    if (!attempt || attempt !== this.attempt || !this.pending) return;
+    this.attempt = null;
+    this.removeAttribute("aria-busy");
+    this.dataset.state = "failed";
+    this.submitted.hidden = false;
+    this.submitted.setAttribute("role", "alert");
+    this.submitted.textContent = `Failed \xB7 ${message?.trim() || "Nothing was allowed"}. Hold to try again.`;
+    this.querySelector("uk-hold-button")?.reset();
+    this.sync();
+  }
   dismiss() {
     this.dispatchEvent(new CustomEvent("uk-batch-dismiss", { bubbles: true }));
   }
@@ -1026,17 +1150,17 @@ function openLayer(close) {
 
 // src/components/button/button.ts
 var COPIED_MS = 1500;
+var FAILED_MS = 3e3;
 var ARMED_MS = 4e3;
 var restore = /* @__PURE__ */ new WeakMap();
 function setLabel(button, text) {
-  const label = button.querySelector(".uk-btn__label");
+  const label = button.querySelector(
+    ".uk-btn__label, .uk-option__label"
+  );
   const target = label ?? button;
-  const before = label ? label.textContent : button.innerHTML;
+  const before = [...target.childNodes];
   target.textContent = text;
-  return () => {
-    if (label) label.textContent = before;
-    else button.innerHTML = before ?? "";
-  };
+  return () => target.replaceChildren(...before);
 }
 function markCopied(button, label = "Copied") {
   restore.get(button)?.();
@@ -1051,24 +1175,69 @@ function markCopied(button, label = "Copied") {
   }
   restore.set(button, done);
 }
+function markCopyFailed(button, label = "Copy failed") {
+  restore.get(button)?.();
+  const undoLabel = setLabel(button, label);
+  button.dataset.state = "failed";
+  const timer3 = setTimeout(done, FAILED_MS);
+  function done() {
+    clearTimeout(timer3);
+    undoLabel();
+    if (button.dataset.state === "failed") delete button.dataset.state;
+    restore.delete(button);
+  }
+  restore.set(button, done);
+}
+function copyWithSelection(text) {
+  const active2 = document.activeElement;
+  const area = document.createElement("textarea");
+  area.value = text;
+  area.setAttribute("readonly", "");
+  area.setAttribute("aria-hidden", "true");
+  area.style.cssText = "position:fixed;inset:0 auto auto 0;width:1px;height:1px;opacity:0;pointer-events:none";
+  document.body.append(area);
+  area.focus({ preventScroll: true });
+  area.select();
+  let ok = false;
+  try {
+    ok = document.execCommand("copy");
+  } catch {
+    ok = false;
+  }
+  area.remove();
+  active2?.focus({ preventScroll: true });
+  return ok;
+}
+async function copyText(text) {
+  try {
+    if (!navigator.clipboard) throw new Error("no clipboard");
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    return copyWithSelection(text);
+  }
+}
 function arm(button, label) {
   restore.get(button)?.();
   const undoLabel = setLabel(button, label);
   button.dataset.state = "armed";
-  const popEscape = openLayer(disarm);
-  const timer3 = setTimeout(disarm, ARMED_MS);
-  button.addEventListener("blur", disarm, { once: true });
-  function disarm() {
+  const popEscape = openLayer(disarm2);
+  const timer3 = setTimeout(disarm2, ARMED_MS);
+  button.addEventListener("blur", disarm2, { once: true });
+  function disarm2() {
     clearTimeout(timer3);
     popEscape();
-    button.removeEventListener("blur", disarm);
+    button.removeEventListener("blur", disarm2);
     undoLabel();
     if (button.dataset.state === "armed") delete button.dataset.state;
     restore.delete(button);
   }
-  restore.set(button, disarm);
+  restore.set(button, disarm2);
 }
-function copyText(button) {
+function disarm(button) {
+  if (button.dataset.state === "armed") restore.get(button)?.();
+}
+function textToCopy(button) {
   const from = button.dataset.copyFrom;
   if (from) {
     const source = document.querySelector(from);
@@ -1080,7 +1249,7 @@ function copyText(button) {
 function onClick(event) {
   const target = event.target;
   const confirmButton = target?.closest("[data-confirm]");
-  if (confirmButton && !confirmButton.matches(":disabled")) {
+  if (confirmButton && !confirmButton.closest("uk-hold-button") && !confirmButton.matches(":disabled")) {
     if (confirmButton.dataset.state === "armed") {
       restore.get(confirmButton)?.();
       confirmButton.dispatchEvent(
@@ -1100,12 +1269,16 @@ function onClick(event) {
     "[data-copy], [data-copy-from]"
   );
   if (!copyButton) return;
-  const text = copyText(copyButton);
-  if (text === null || !navigator.clipboard) return;
-  void navigator.clipboard.writeText(text).then(
-    () => markCopied(copyButton, copyButton.dataset.copiedLabel || "Copied"),
-    () => void 0
-  );
+  const text = textToCopy(copyButton);
+  const failed = () => markCopyFailed(copyButton, copyButton.dataset.failedLabel || "Copy failed");
+  if (text === null) {
+    failed();
+    return;
+  }
+  void copyText(text).then((ok) => {
+    if (ok) markCopied(copyButton, copyButton.dataset.copiedLabel || "Copied");
+    else failed();
+  });
 }
 if (typeof document !== "undefined") {
   document.addEventListener("click", onClick, true);
@@ -1525,6 +1698,8 @@ var CommandPalette = class extends HTMLElement {
     class: "uk-palette__filters",
     "aria-live": "polite"
   });
+  observer = null;
+  refreshQueued = false;
   connectedCallback() {
     const { dialog, input, list } = this;
     if (!dialog || !input || !list) return;
@@ -1535,6 +1710,24 @@ var CommandPalette = class extends HTMLElement {
     input.setAttribute("aria-expanded", "true");
     input.setAttribute("autocomplete", "off");
     if (!this.contains(this.filters)) input.after(this.filters);
+    if (!this.querySelector(".uk-palette__empty")) {
+      list.after(
+        el(
+          "p",
+          { class: "uk-palette__empty", role: "status", hidden: "" },
+          "No matches"
+        )
+      );
+    }
+    this.observer ??= new MutationObserver(() => {
+      if (this.refreshQueued) return;
+      this.refreshQueued = true;
+      queueMicrotask(() => {
+        this.refreshQueued = false;
+        this.filter();
+      });
+    });
+    this.observer.observe(list, { childList: true, subtree: true });
     input.addEventListener("input", this.filter);
     dialog.addEventListener("keydown", this.onKeyDown);
     list.addEventListener("click", this.onClick);
@@ -1546,6 +1739,7 @@ var CommandPalette = class extends HTMLElement {
     this.filter();
   }
   disconnectedCallback() {
+    this.observer?.disconnect();
     this.input?.removeEventListener("input", this.filter);
     this.dialog?.removeEventListener("keydown", this.onKeyDown);
     this.list?.removeEventListener("click", this.onClick);
@@ -1728,6 +1922,13 @@ var HoldButton = class extends HTMLElement {
     const button = this.button;
     if (!button) return;
     button.classList.add("uk-hold");
+    if (button.hasAttribute("data-confirm") && !button.querySelector(".uk-btn__label")) {
+      const label = el("span", { class: "uk-btn__label" });
+      label.append(
+        ...[...button.childNodes].filter((node2) => node2 !== this.ring)
+      );
+      button.append(label);
+    }
     if (!button.contains(this.ring)) button.prepend(this.ring);
     if (!button.hasAttribute("aria-describedby")) {
       const hint = el(
@@ -1773,6 +1974,7 @@ var HoldButton = class extends HTMLElement {
   /** Resets so the button can be held again. */
   reset() {
     this.cancel();
+    if (this.button) disarm(this.button);
     delete this.button?.dataset.done;
     this.setProgress(0);
   }
@@ -1781,6 +1983,22 @@ var HoldButton = class extends HTMLElement {
       "--uk-hold-progress",
       String(Math.max(0, Math.min(1, p)))
     );
+  }
+  get confirming() {
+    return !!this.button?.hasAttribute("data-confirm");
+  }
+  get armed() {
+    return this.button?.dataset.state === "armed";
+  }
+  press() {
+    const button = this.button;
+    if (!button || button.disabled || this.timer) return;
+    if (this.confirming && !this.armed) {
+      if (!button.hasAttribute("data-done"))
+        arm(button, button.dataset.confirm || "Press again");
+      return;
+    }
+    this.start();
   }
   start() {
     const button = this.button;
@@ -1800,9 +2018,18 @@ var HoldButton = class extends HTMLElement {
     const button = this.button;
     if (!button) return;
     delete button.dataset.holding;
+    if (this.confirming && !this.armed) {
+      this.setProgress(0);
+      return;
+    }
     button.dataset.done = "";
     this.setProgress(1);
+    if (this.confirming) disarm(button);
     this.dispatchEvent(new CustomEvent("uk-hold", { bubbles: true }));
+    if (this.confirming)
+      button.dispatchEvent(
+        new CustomEvent("uk-confirm", { bubbles: true, detail: { button } })
+      );
   };
   stopTimers() {
     if (this.timer) clearTimeout(this.timer);
@@ -1817,13 +2044,13 @@ var HoldButton = class extends HTMLElement {
   };
   onPointerDown = (event) => {
     if (event.button !== 0) return;
-    this.start();
+    this.press();
   };
   onKeyDown = (event) => {
     if (event.key !== " " && event.key !== "Enter") return;
     event.preventDefault();
     event.stopPropagation();
-    if (!event.repeat) this.start();
+    if (!event.repeat) this.press();
   };
   /** A plain click is not a hold. */
   swallowClick = (event) => {
@@ -2310,6 +2537,40 @@ var CountHeader = class extends HTMLElement {
   }
 };
 define("uk-count-header", CountHeader);
+
+// src/components/counter-badge/counter-badge.ts
+function formatCount(count, max, showZero = false) {
+  if (!(count > 0)) return showZero ? "0" : "";
+  return max > 0 && count > max ? `${max}+` : String(count);
+}
+var CounterBadge = class extends HTMLElement {
+  static observedAttributes = ["count", "max", "label", "show-zero", "tone"];
+  connectedCallback() {
+    this.render();
+  }
+  attributeChangedCallback() {
+    if (this.isConnected) this.render();
+  }
+  render() {
+    const raw = Number(this.getAttribute("count"));
+    const count = Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 0;
+    const maxAttr = this.getAttribute("max");
+    const max = maxAttr == null ? 99 : Number(maxAttr);
+    const text = formatCount(count, max, this.hasAttribute("show-zero"));
+    this.hidden = text === "";
+    this.textContent = text;
+    const tone = this.getAttribute("tone");
+    if (tone) this.dataset.tone = tone;
+    else delete this.dataset.tone;
+    const label = this.getAttribute("label");
+    this.setAttribute("role", "img");
+    this.setAttribute(
+      "aria-label",
+      label ? `${count} ${label}` : String(count)
+    );
+  }
+};
+define("uk-counter-badge", CounterBadge);
 
 // src/components/dialog/dialog.ts
 var SIZES = ["sm", "md", "lg"];
@@ -3700,6 +3961,337 @@ var UkTextarea = class extends HTMLElement {
 };
 define("uk-textarea", UkTextarea);
 
+// src/components/usage-meter/usage-meter.ts
+function usageLevel(used) {
+  if (used >= 0.9) return "high";
+  if (used >= 0.7) return "warn";
+  return "ok";
+}
+var LEVEL_TEXT = {
+  ok: "",
+  warn: "getting close",
+  high: "near limit"
+};
+function resetsAt(value, now) {
+  if (value == null) return null;
+  if (typeof value === "number") return value;
+  const v = value.trim();
+  if (/^\+\d+(\.\d+)?$/.test(v)) return now + Number(v.slice(1)) * 1e3;
+  return parseSince(v, now);
+}
+function windowNode(win, now) {
+  const pct = Math.round(Math.max(0, Math.min(1, win.used)) * 100);
+  const level = usageLevel(win.used);
+  const node2 = el(
+    "span",
+    { class: "uk-usage__window", "data-level": level },
+    el("span", { class: "uk-usage__name" }, win.name),
+    el("span", {
+      class: "uk-usage__bar",
+      "aria-hidden": "true",
+      style: `--uk-usage: ${pct}%`
+    }),
+    el("span", { class: "uk-usage__pct" }, `${pct}%`)
+  );
+  if (level !== "ok") {
+    node2.append(el("span", { class: "uk-usage__level" }, LEVEL_TEXT[level]));
+  }
+  const at = resetsAt(win.resets, now);
+  if (at != null) {
+    const reset = el(
+      "span",
+      { class: "uk-usage__reset", "data-at": String(at) },
+      formatAge(at - now)
+    );
+    reset.title = `Resets at ${new Date(at).toLocaleString()}`;
+    node2.append(reset);
+  }
+  return node2;
+}
+var UsageMeter = class extends HTMLElement {
+  static observedAttributes = ["windows"];
+  stop = null;
+  connectedCallback() {
+    this.classList.add("uk-usage");
+    if (!this.getAttribute("role")) this.setAttribute("role", "group");
+    if (!this.hasAttribute("aria-label"))
+      this.setAttribute("aria-label", "Usage");
+    if (this.hasAttribute("windows")) this.renderWindows();
+    this.stop = onTick(this.tick);
+  }
+  disconnectedCallback() {
+    this.stop?.();
+    this.stop = null;
+  }
+  attributeChangedCallback() {
+    if (this.isConnected) this.renderWindows();
+  }
+  get windows() {
+    try {
+      const parsed = JSON.parse(this.getAttribute("windows") ?? "[]");
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }
+  set windows(value) {
+    this.setAttribute("windows", JSON.stringify(value));
+  }
+  renderWindows() {
+    const now = Date.now();
+    const wins = this.windows;
+    const row = el(
+      "span",
+      { class: "uk-usage__row" },
+      ...wins.map((w) => windowNode(w, now))
+    );
+    if (wins.length > 1) {
+      const hidden = wins.slice(1).map((w) => `${w.name} ${Math.round(w.used * 100)}%`).join(", ");
+      row.append(
+        el(
+          "span",
+          { class: "uk-chip uk-usage__more", title: hidden },
+          `+${wins.length - 1}`
+        )
+      );
+    }
+    this.replaceChildren(row);
+  }
+  tick = (now) => {
+    for (const reset of this.querySelectorAll(
+      ".uk-usage__reset[data-at]"
+    )) {
+      reset.textContent = formatAge(Number(reset.dataset.at) - now);
+    }
+  };
+};
+define("uk-usage-meter", UsageMeter);
+
+// src/components/spend/spend.ts
+var LEVEL_TEXT2 = { ok: "", warn: "getting close", high: "near limit" };
+function money(amount, currency, locale, whole = false) {
+  const digits = whole && Number.isInteger(amount) ? 0 : 2;
+  try {
+    return new Intl.NumberFormat(locale, {
+      style: "currency",
+      currency,
+      minimumFractionDigits: digits,
+      maximumFractionDigits: digits
+    }).format(amount);
+  } catch {
+    return `${amount.toFixed(digits)} ${currency}`;
+  }
+}
+function num(value) {
+  if (value === null || value.trim() === "") return null;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+var SpendMeter = class extends HTMLElement {
+  static observedAttributes = [
+    "budget",
+    "spent",
+    "currency",
+    "locale",
+    "label",
+    "breakdown"
+  ];
+  connectedCallback() {
+    this.render();
+  }
+  attributeChangedCallback() {
+    if (this.isConnected) this.render();
+  }
+  get breakdown() {
+    try {
+      const parsed = JSON.parse(
+        this.getAttribute("breakdown") ?? "[]"
+      );
+      return Array.isArray(parsed) ? parsed.filter(
+        (s) => s && typeof s.name === "string" && s.amount > 0
+      ) : [];
+    } catch {
+      return [];
+    }
+  }
+  set breakdown(value) {
+    this.setAttribute("breakdown", JSON.stringify(value));
+  }
+  render() {
+    const currency = this.getAttribute("currency") ?? "USD";
+    const locale = this.getAttribute("locale") ?? void 0;
+    const shares = this.breakdown;
+    const sum = shares.reduce((t, s) => t + s.amount, 0);
+    const spent = num(this.getAttribute("spent")) ?? sum;
+    const budget = num(this.getAttribute("budget"));
+    const hasBudget = budget !== null && budget > 0;
+    const used = hasBudget ? spent / budget : 0;
+    const over = hasBudget && spent > budget;
+    const level = over ? "over" : usageLevel(used);
+    this.classList.add("uk-spend");
+    this.dataset.level = hasBudget ? level : "ok";
+    const trend = this.querySelector(".uk-spend__trend");
+    const figures = el(
+      "p",
+      { class: "uk-spend__figures" },
+      el(
+        "span",
+        { class: "uk-spend__label" },
+        this.getAttribute("label") ?? "Today"
+      ),
+      el("span", { class: "uk-spend__amount" }, money(spent, currency, locale))
+    );
+    if (hasBudget) {
+      figures.append(
+        " of ",
+        el(
+          "span",
+          { class: "uk-spend__budget" },
+          money(budget, currency, locale, true)
+        ),
+        " \xB7 ",
+        el("span", { class: "uk-spend__pct" }, `${Math.round(used * 100)}%`)
+      );
+    }
+    const parts = [figures];
+    if (hasBudget) {
+      const word = over ? `Over budget by ${money(spent - budget, currency, locale)}` : LEVEL_TEXT2[usageLevel(used)];
+      if (word) parts.push(el("p", { class: "uk-spend__status" }, word));
+      const bar = el(
+        "div",
+        {
+          class: "uk-spend__bar",
+          role: "meter",
+          "aria-label": "Spend against budget",
+          "aria-valuemin": "0",
+          "aria-valuemax": String(budget),
+          "aria-valuenow": String(Math.min(spent, budget)),
+          "aria-valuetext": `${money(spent, currency, locale)} of ${money(budget, currency, locale, true)}`,
+          style: `--uk-spend: ${Math.min(100, Math.round(used * 100))}%`
+        },
+        el("span", { class: "uk-spend__fill" })
+      );
+      parts.push(bar);
+    }
+    if (shares.length > 0) {
+      const total = sum;
+      parts.push(
+        el(
+          "div",
+          {
+            class: "uk-spend__stack",
+            role: "img",
+            "aria-label": `Spend by agent: ${shares.map((s) => `${s.name} ${money(s.amount, currency, locale)}`).join(", ")}`
+          },
+          ...shares.map(
+            (s, i) => el("span", {
+              class: "uk-spend__seg",
+              "data-series": String(i % 8 + 1),
+              style: `--uk-share: ${s.amount}`,
+              title: s.name
+            })
+          )
+        ),
+        el(
+          "ul",
+          { class: "uk-spend__legend" },
+          ...shares.map(
+            (s, i) => el(
+              "li",
+              { class: "uk-spend__item" },
+              el("span", {
+                class: "uk-spend__swatch",
+                "data-series": String(i % 8 + 1),
+                "aria-hidden": "true"
+              }),
+              el("span", { class: "uk-spend__name" }, s.name),
+              el(
+                "span",
+                { class: "uk-spend__share" },
+                `${money(s.amount, currency, locale)} \xB7 ${Math.round(s.amount / total * 100)}%`
+              )
+            )
+          )
+        )
+      );
+    }
+    parts.push(trend ?? el("div", { class: "uk-spend__trend" }));
+    this.replaceChildren(...parts);
+  }
+};
+define("uk-spend-meter", SpendMeter);
+
+// src/components/item-cost/item-cost.ts
+function num2(value) {
+  if (value === null || value.trim() === "") return null;
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 0 ? n : null;
+}
+function formatCost(amount, currency, unit, locale) {
+  if (unit) {
+    const short = new Intl.NumberFormat(locale, {
+      notation: "compact",
+      maximumFractionDigits: 1
+    }).format(amount);
+    const full = new Intl.NumberFormat(locale).format(amount);
+    return { short: `${short} ${unit}`, full: `${full} ${unit}` };
+  }
+  if (amount > 0 && amount < 0.01) {
+    const text2 = `<${money(0.01, currency, locale)}`;
+    return { short: text2, full: `less than ${money(0.01, currency, locale)}` };
+  }
+  const text = money(amount, currency, locale);
+  return { short: text, full: text };
+}
+var ItemCost = class extends HTMLElement {
+  static observedAttributes = [
+    "amount",
+    "currency",
+    "unit",
+    "estimate",
+    "label",
+    "locale"
+  ];
+  connectedCallback() {
+    this.render();
+  }
+  attributeChangedCallback() {
+    if (this.isConnected) this.render();
+  }
+  render() {
+    this.classList.add("uk-cost");
+    const amount = num2(this.getAttribute("amount"));
+    const estimate = this.hasAttribute("estimate");
+    const word = this.getAttribute("label") ?? (estimate ? "Estimated cost" : "Cost");
+    if (amount === null) {
+      this.dataset.unknown = "";
+      this.replaceChildren(
+        el("span", { "aria-hidden": "true" }, "No estimate"),
+        el("span", { class: "uk-sr-only" }, `${word} unknown`)
+      );
+      return;
+    }
+    delete this.dataset.unknown;
+    const { short, full } = formatCost(
+      amount,
+      this.getAttribute("currency") ?? "USD",
+      this.getAttribute("unit"),
+      this.getAttribute("locale") ?? void 0
+    );
+    const visible = el("span", {
+      class: "uk-cost__value",
+      "aria-hidden": "true"
+    });
+    if (estimate) visible.append(el("span", { class: "uk-cost__marker" }, "\u2248"));
+    visible.append(short);
+    this.replaceChildren(
+      visible,
+      el("span", { class: "uk-sr-only" }, `${word} ${full}`)
+    );
+  }
+};
+define("uk-item-cost", ItemCost);
+
 // src/components/log/log.ts
 var SEVERITY = {
   debug: 0,
@@ -4020,119 +4612,13 @@ var Log = class extends HTMLElement {
 };
 define("uk-log", Log);
 
-// src/components/usage-meter/usage-meter.ts
-function usageLevel(used) {
-  if (used >= 0.9) return "high";
-  if (used >= 0.7) return "warn";
-  return "ok";
-}
-var LEVEL_TEXT = {
-  ok: "",
-  warn: "getting close",
-  high: "near limit"
-};
-function resetsAt(value, now) {
-  if (value == null) return null;
-  if (typeof value === "number") return value;
-  const v = value.trim();
-  if (/^\+\d+(\.\d+)?$/.test(v)) return now + Number(v.slice(1)) * 1e3;
-  return parseSince(v, now);
-}
-function windowNode(win, now) {
-  const pct = Math.round(Math.max(0, Math.min(1, win.used)) * 100);
-  const level = usageLevel(win.used);
-  const node2 = el(
-    "span",
-    { class: "uk-usage__window", "data-level": level },
-    el("span", { class: "uk-usage__name" }, win.name),
-    el("span", {
-      class: "uk-usage__bar",
-      "aria-hidden": "true",
-      style: `--uk-usage: ${pct}%`
-    }),
-    el("span", { class: "uk-usage__pct" }, `${pct}%`)
-  );
-  if (level !== "ok") {
-    node2.append(el("span", { class: "uk-usage__level" }, LEVEL_TEXT[level]));
-  }
-  const at = resetsAt(win.resets, now);
-  if (at != null) {
-    const reset = el(
-      "span",
-      { class: "uk-usage__reset", "data-at": String(at) },
-      formatAge(at - now)
-    );
-    reset.title = `Resets at ${new Date(at).toLocaleString()}`;
-    node2.append(reset);
-  }
-  return node2;
-}
-var UsageMeter = class extends HTMLElement {
-  static observedAttributes = ["windows"];
-  stop = null;
-  connectedCallback() {
-    this.classList.add("uk-usage");
-    if (!this.getAttribute("role")) this.setAttribute("role", "group");
-    if (!this.hasAttribute("aria-label"))
-      this.setAttribute("aria-label", "Usage");
-    if (this.hasAttribute("windows")) this.renderWindows();
-    this.stop = onTick(this.tick);
-  }
-  disconnectedCallback() {
-    this.stop?.();
-    this.stop = null;
-  }
-  attributeChangedCallback() {
-    if (this.isConnected) this.renderWindows();
-  }
-  get windows() {
-    try {
-      const parsed = JSON.parse(this.getAttribute("windows") ?? "[]");
-      return Array.isArray(parsed) ? parsed : [];
-    } catch {
-      return [];
-    }
-  }
-  set windows(value) {
-    this.setAttribute("windows", JSON.stringify(value));
-  }
-  renderWindows() {
-    const now = Date.now();
-    const wins = this.windows;
-    const row = el(
-      "span",
-      { class: "uk-usage__row" },
-      ...wins.map((w) => windowNode(w, now))
-    );
-    if (wins.length > 1) {
-      const hidden = wins.slice(1).map((w) => `${w.name} ${Math.round(w.used * 100)}%`).join(", ");
-      row.append(
-        el(
-          "span",
-          { class: "uk-chip uk-usage__more", title: hidden },
-          `+${wins.length - 1}`
-        )
-      );
-    }
-    this.replaceChildren(row);
-  }
-  tick = (now) => {
-    for (const reset of this.querySelectorAll(
-      ".uk-usage__reset[data-at]"
-    )) {
-      reset.textContent = formatAge(Number(reset.dataset.at) - now);
-    }
-  };
-};
-define("uk-usage-meter", UsageMeter);
-
 // src/components/machine/machine.ts
 var MACHINE_STATUS = {
   online: { label: "Online", glyph: "ready" },
   degraded: { label: "Degraded", glyph: "unverified" },
   offline: { label: "Offline", glyph: "offline" }
 };
-var LEVEL_TEXT2 = {
+var LEVEL_TEXT3 = {
   ok: "",
   warn: "getting close",
   high: "near limit"
@@ -4171,7 +4657,7 @@ function meter(label, percent) {
   );
   if (level !== "ok") {
     row.querySelector("dd")?.append(
-      el("span", { class: "uk-machine-card__level" }, LEVEL_TEXT2[level])
+      el("span", { class: "uk-machine-card__level" }, LEVEL_TEXT3[level])
     );
   }
   return row;
@@ -4720,6 +5206,7 @@ define("uk-popover", Popover);
 var PR_ORDER = [
   "failing",
   "changes",
+  "approval",
   "pending",
   "ready",
   "draft",
@@ -4729,6 +5216,7 @@ var PR_ORDER = [
 var PR_LABEL = {
   failing: "checks failing",
   changes: "changes requested",
+  approval: "needs your approval",
   pending: "checks running",
   ready: "ready to merge",
   draft: "draft",
@@ -4738,6 +5226,7 @@ var PR_LABEL = {
 var SHORT = {
   failing: "failing",
   changes: "changes",
+  approval: "needs approval",
   pending: "pending",
   ready: "ready",
   draft: "draft",
@@ -4798,11 +5287,23 @@ var PrBadge = class extends HTMLElement {
     this.setAttribute("aria-label", this.title.replaceAll("\n", ", "));
   }
 };
+var Pr = class extends PrBadge {
+};
 define("uk-pr-badge", PrBadge);
+define("uk-pr", Pr);
 
 // src/components/pr-panel/pr-panel.ts
 var CLEAR = /* @__PURE__ */ new Set(["done", "ready", "merged"]);
+var REVIEW_NOTE = {
+  approval: "Needs your approval",
+  changes: "Changes requested"
+};
 var PrPanel = class extends HTMLElement {
+  reviewNote = el("p", {
+    class: "uk-prpanel__review",
+    role: "status"
+  });
+  currentCheck = null;
   blockedNote = el("p", {
     class: "uk-prpanel__blocked",
     role: "status"
@@ -4814,16 +5315,17 @@ var PrPanel = class extends HTMLElement {
     if (!this.hasAttribute("tabindex")) this.tabIndex = 0;
     const actions = this.querySelector(".uk-prpanel__actions");
     if (actions && !this.contains(this.blockedNote))
-      actions.after(this.blockedNote);
+      actions.after(this.reviewNote, this.blockedNote);
     this.wireTabs();
     this.update();
+    this.syncChecks();
     this.addEventListener("click", this.onClick);
     this.addEventListener("keydown", this.onKeyDown);
     this.observer = new MutationObserver(() => this.update());
     this.observer.observe(this, {
       subtree: true,
       attributes: true,
-      attributeFilter: ["data-state", "data-blocking"]
+      attributeFilter: ["data-state", "data-blocking", "data-pr"]
     });
   }
   disconnectedCallback() {
@@ -4846,27 +5348,106 @@ var PrPanel = class extends HTMLElement {
     const n = this.blockers.length;
     const merged = this.dataset.pr === "merged";
     if (merge) merge.disabled = n > 0 || merged;
+    const note = REVIEW_NOTE[this.dataset.pr];
+    this.reviewNote.hidden = !note;
+    this.reviewNote.textContent = note ?? "";
     this.blockedNote.hidden = n === 0 || merged;
     this.blockedNote.textContent = `Merge blocked by ${n} ${n === 1 ? "check" : "checks"}`;
   }
+  get tabs() {
+    return [...this.querySelectorAll('[role="tab"]')];
+  }
   wireTabs() {
-    const tabs = [...this.querySelectorAll('[role="tab"]')];
-    for (const tab of tabs) {
+    const tabs = this.tabs;
+    const panels = [...this.querySelectorAll('[role="tabpanel"]')];
+    for (const list of this.querySelectorAll(".uk-tabs"))
+      if (!list.getAttribute("role")) list.setAttribute("role", "tablist");
+    tabs.forEach((tab, i) => {
       tab.classList.add("uk-tab");
-      tab.tabIndex = tab.getAttribute("aria-selected") === "true" ? 0 : -1;
+      if (!tab.id) tab.id = nextId("uk-tab");
+      const panel = this.panelOf(tab) ?? panels[i];
+      if (!panel) return;
+      if (!panel.id) panel.id = nextId("uk-tabpanel");
+      tab.setAttribute("aria-controls", panel.id);
+      if (!panel.getAttribute("aria-labelledby"))
+        panel.setAttribute("aria-labelledby", tab.id);
+    });
+    const current = tabs.find((t) => t.getAttribute("aria-selected") === "true") ?? tabs[0];
+    for (const tab of tabs) {
+      const on = tab === current;
+      tab.setAttribute("aria-selected", String(on));
+      tab.tabIndex = on ? 0 : -1;
+      const panel = this.panelOf(tab);
+      if (panel) panel.hidden = !on;
     }
   }
-  selectTab(tab) {
-    for (const t of this.querySelectorAll('[role="tab"]')) {
+  panelOf(tab) {
+    const id = tab.getAttribute("aria-controls");
+    return id ? this.querySelector(`[id="${id}"]`) : null;
+  }
+  selectTab(tab, focus = true) {
+    for (const t of this.tabs) {
       const on = t === tab;
       t.setAttribute("aria-selected", String(on));
       t.tabIndex = on ? 0 : -1;
-      const panel = this.querySelector(
-        `#${t.getAttribute("aria-controls")}`
-      );
+      const panel = this.panelOf(t);
       if (panel) panel.hidden = !on;
     }
-    tab.focus();
+    if (focus) tab.focus();
+    this.syncChecks();
+    this.dispatchEvent(
+      new CustomEvent("uk-tab", {
+        bubbles: true,
+        detail: { id: tab.getAttribute("aria-controls") ?? tab.id, tab }
+      })
+    );
+  }
+  /** Check rows in panels that are showing. */
+  get checks() {
+    return [...this.querySelectorAll(".uk-check")].filter(
+      (c) => !c.closest("[hidden]")
+    );
+  }
+  syncChecks() {
+    const checks = this.checks;
+    for (const c of this.querySelectorAll(".uk-check")) {
+      if (!checks.includes(c)) {
+        c.removeAttribute("aria-current");
+        c.tabIndex = -1;
+      }
+    }
+    if (!this.currentCheck || !checks.includes(this.currentCheck))
+      this.currentCheck = checks[0] ?? null;
+    this.setCheck(this.currentCheck, false);
+  }
+  setCheck(check, focus) {
+    this.currentCheck = check;
+    for (const c of this.checks) {
+      const on = c === check;
+      c.setAttribute("aria-current", String(on));
+      c.tabIndex = on ? 0 : -1;
+    }
+    if (check && focus) check.focus();
+  }
+  moveCheck(delta) {
+    const checks = this.checks;
+    if (!checks.length) return;
+    const i = this.currentCheck ? checks.indexOf(this.currentCheck) : -1;
+    const next = Math.min(checks.length - 1, Math.max(0, i + delta));
+    this.setCheck(checks[next] ?? null, true);
+  }
+  openCheck(check) {
+    this.dispatchEvent(
+      new CustomEvent("uk-check", {
+        bubbles: true,
+        cancelable: true,
+        detail: {
+          id: check.dataset.id ?? "",
+          state: check.dataset.state ?? "",
+          check
+        }
+      })
+    );
   }
   act(action) {
     const button = this.button(action);
@@ -4881,7 +5462,7 @@ var PrPanel = class extends HTMLElement {
     if (!go) return;
     if (action === "merge") {
       this.dataset.pr = "merged";
-      this.querySelector("uk-pr-badge")?.setAttribute("state", "merged");
+      this.querySelector("uk-pr-badge, uk-pr")?.setAttribute("state", "merged");
       this.update();
       const delay = Number(this.getAttribute("auto-archive"));
       if (delay > 0)
@@ -4896,21 +5477,53 @@ var PrPanel = class extends HTMLElement {
       this.selectTab(tab);
       return;
     }
+    const check = target.closest(".uk-check");
+    if (check && !target.closest("a, button, input, select, textarea")) {
+      this.setCheck(check, false);
+      this.openCheck(check);
+      return;
+    }
     const action = target.closest("[data-action]")?.dataset.action;
     if (action) this.act(action);
   };
   onKeyDown = (event) => {
     if (event.defaultPrevented) return;
-    const tab = event.target.closest('[role="tab"]');
-    if (tab && (event.key === "ArrowRight" || event.key === "ArrowLeft")) {
-      const tabs = [...this.querySelectorAll('[role="tab"]')];
-      const i = tabs.indexOf(tab) + (event.key === "ArrowRight" ? 1 : -1);
-      const next = tabs[(i + tabs.length) % tabs.length];
-      if (next) this.selectTab(next);
-      event.preventDefault();
-      return;
+    const target = event.target;
+    const tab = target.closest('[role="tab"]');
+    if (tab) {
+      const tabs = this.tabs;
+      const at = tabs.indexOf(tab);
+      let next = -1;
+      if (event.key === "ArrowRight") next = (at + 1) % tabs.length;
+      else if (event.key === "ArrowLeft")
+        next = (at - 1 + tabs.length) % tabs.length;
+      else if (event.key === "Home") next = 0;
+      else if (event.key === "End") next = tabs.length - 1;
+      if (next >= 0) {
+        this.selectTab(tabs[next]);
+        event.preventDefault();
+        return;
+      }
     }
     if (isTyping(event)) return;
+    const row = target.closest(".uk-check");
+    if (target === this || row) {
+      if (matches(event, "j") || matches(event, "arrowdown")) {
+        this.moveCheck(1);
+        event.preventDefault();
+        return;
+      }
+      if (matches(event, "k") || matches(event, "arrowup")) {
+        this.moveCheck(-1);
+        event.preventDefault();
+        return;
+      }
+      if (row && target === row && matches(event, "enter") && !event.repeat) {
+        this.openCheck(row);
+        event.preventDefault();
+        return;
+      }
+    }
     if (matches(event, "mod+shift+m")) this.act("merge");
     else if (matches(event, "mod+shift+a")) this.act("archive");
     else if (matches(event, "f")) this.act("fix");
@@ -5009,9 +5622,9 @@ function prepareOptions(root) {
     if (!option.hasAttribute("aria-pressed")) {
       option.setAttribute("aria-pressed", "false");
     }
-    const num2 = option.querySelector(".uk-option__num");
-    if (num2 && !num2.textContent?.trim() && i < 9)
-      num2.textContent = String(i + 1);
+    const num3 = option.querySelector(".uk-option__num");
+    if (num3 && !num3.textContent?.trim() && i < 9)
+      num3.textContent = String(i + 1);
   });
 }
 function pickOption(root, index, multi = false) {
@@ -5040,11 +5653,14 @@ function resetOptions(root) {
 var QuestionCard = class extends HTMLElement {
   undo = null;
   sent = el("p", { class: "uk-qcard__sent", hidden: "" });
+  observer = null;
   connectedCallback() {
     this.classList.add("uk-qcard");
     if (!this.hasAttribute("tabindex")) this.tabIndex = 0;
     if (!this.getAttribute("role")) this.setAttribute("role", "group");
     whenParsed(() => prepareOptions(this));
+    this.observer ??= new MutationObserver(() => prepareOptions(this));
+    this.observer.observe(this, { childList: true, subtree: true });
     if (!this.contains(this.sent)) this.append(this.sent);
     this.undo = this.querySelector("uk-undo-bar");
     if (!this.undo) {
@@ -5056,6 +5672,7 @@ var QuestionCard = class extends HTMLElement {
     this.addEventListener("uk-hold", this.onHold);
   }
   disconnectedCallback() {
+    this.observer?.disconnect();
     this.removeEventListener("click", this.onClick);
     this.removeEventListener("keydown", this.onKeyDown);
     this.removeEventListener("uk-hold", this.onHold);
@@ -5145,6 +5762,7 @@ var QuestionCard = class extends HTMLElement {
 define("uk-question-card", QuestionCard);
 
 // src/components/review-card/review-card.ts
+var CARD = ".uk-review, uk-review";
 var KEYS2 = [
   ["w", "walk"],
   ["f", "fix"],
@@ -5176,7 +5794,7 @@ var ReviewQueue = class extends HTMLElement {
     this.removeEventListener("focusin", this.onFocusIn);
   }
   cards() {
-    return [...this.querySelectorAll(".uk-review")];
+    return [...this.querySelectorAll(CARD)];
   }
   updateCount() {
     const open = this.cards().filter((c) => !c.hasAttribute("data-done"));
@@ -5214,14 +5832,14 @@ var ReviewQueue = class extends HTMLElement {
     }
   }
   onFocusIn = (event) => {
-    const card = event.target.closest(".uk-review");
+    const card = event.target.closest(CARD);
     if (card && card !== this.current) this.setCurrent(card, false);
   };
   onClick = (event) => {
     const button = event.target.closest(
       "[data-action]"
     );
-    const card = button?.closest(".uk-review");
+    const card = button?.closest(CARD);
     if (button && card) this.act(card, button.dataset.action);
   };
   onKeyDown = (event) => {
@@ -5247,7 +5865,15 @@ var ReviewQueue = class extends HTMLElement {
     }
   };
 };
+var Review = class extends HTMLElement {
+  connectedCallback() {
+    this.classList.add("uk-review");
+    if (!this.hasAttribute("role")) this.setAttribute("role", "article");
+    if (!this.hasAttribute("tabindex")) this.tabIndex = -1;
+  }
+};
 define("uk-review-queue", ReviewQueue);
+define("uk-review", Review);
 
 // src/components/search/search.ts
 var DEBOUNCE = 150;
@@ -5417,6 +6043,43 @@ var RISK = {
   medium: { label: "Medium risk", tone: "needs" },
   low: { label: "Low risk", tone: "done" }
 };
+var HIGH_WORDS = [
+  "high",
+  "risky",
+  "danger",
+  "dangerous",
+  "critical",
+  "unsafe",
+  "true",
+  "yes"
+];
+var MEDIUM_WORDS = [
+  "medium",
+  "med",
+  "moderate",
+  "mid",
+  "caution",
+  "warn",
+  "warning"
+];
+var LOW_WORDS = ["low", "safe", "ok", "none", "false", "no"];
+function riskLevel(value, opts = {}) {
+  if (typeof value === "boolean") return value ? "high" : "low";
+  let score = null;
+  if (typeof value === "number") score = value;
+  else if (typeof value === "string") {
+    const word = value.trim().toLowerCase();
+    if (HIGH_WORDS.includes(word)) return "high";
+    if (MEDIUM_WORDS.includes(word)) return opts.levels === 2 ? null : "medium";
+    if (LOW_WORDS.includes(word)) return "low";
+    if (word !== "") score = Number(word);
+  }
+  if (score == null || Number.isNaN(score)) return null;
+  const n = Math.min(1, Math.max(0, score));
+  if (opts.levels === 2) return n >= 0.5 ? "high" : "low";
+  if (n >= 0.67) return "high";
+  return n >= 0.34 ? "medium" : "low";
+}
 function riskBars(level) {
   return el(
     "span",
@@ -5427,7 +6090,13 @@ function riskBars(level) {
   );
 }
 var StateLabel = class extends HTMLElement {
-  static observedAttributes = ["state", "label", "since", "overdue-after"];
+  static observedAttributes = [
+    "state",
+    "label",
+    "since",
+    "overdue-after",
+    "risk"
+  ];
   glyph = el("uk-status-glyph", { decorative: "" });
   word = el("span", { class: "uk-state__label" });
   timer = el("span", { class: "uk-state__timer" });
@@ -5452,7 +6121,8 @@ var StateLabel = class extends HTMLElement {
     if (this.isConnected) this.render();
   }
   render() {
-    const state = this.getAttribute("state") ?? "";
+    const mapped = riskLevel(this.getAttribute("risk"));
+    const state = this.getAttribute("state") ?? (mapped ? `risk-${mapped}` : "");
     this.querySelector(".uk-risk")?.remove();
     const level = state.startsWith("risk-") ? state.slice(5) : null;
     if (level && level in RISK) {
@@ -5501,9 +6171,33 @@ define("uk-state-label", StateLabel);
 // src/components/session-list/session-list.ts
 var FREEZE_MS = 1500;
 var DOUBLE_PRESS_MS = 600;
+function placeInOrder(parent, nodes, ref) {
+  let next = ref;
+  for (let i = nodes.length - 1; i >= 0; i -= 1) {
+    const node2 = nodes[i];
+    if (node2.parentNode !== parent || node2.nextSibling !== next)
+      parent.insertBefore(node2, next);
+    next = node2;
+  }
+}
+function touchesRows(change) {
+  if (change.type === "attributes")
+    return change.target.classList.contains("uk-session");
+  return [...change.addedNodes, ...change.removedNodes].some(
+    (node2) => node2 instanceof Element && (node2.classList.contains("uk-session") || node2.querySelector(".uk-session") !== null)
+  );
+}
+function isField(node2) {
+  return !!node2?.matches(
+    'input, textarea, select, [contenteditable=""], [contenteditable="true"]'
+  );
+}
 var SessionList = class extends HTMLElement {
   static observedAttributes = ["filter", "density"];
   counts = countSessions([]);
+  order = null;
+  /** The rows as they stood before the page's first order, for going back to it. */
+  unordered = null;
   selectedId = null;
   peekRow = null;
   closePeekLayer = null;
@@ -5512,19 +6206,27 @@ var SessionList = class extends HTMLElement {
   frozenUntil = 0;
   regroupTimer = null;
   lastBackspace = 0;
+  regroupWhenIdle = false;
   sectionIds = /* @__PURE__ */ new Map();
+  empty = null;
   connectedCallback() {
     this.classList.add("uk-session-list");
     this.setAttribute("role", "listbox");
     if (!this.getAttribute("aria-label"))
       this.setAttribute("aria-label", "Sessions");
     this.undo.classList.add("uk-session-list__undo");
-    this.append(this.undo);
+    this.empty = this.querySelector(":scope > .uk-session-list__empty") ?? el("p", { class: "uk-session-list__empty", hidden: "" });
+    this.empty.dataset.text ??= this.empty.textContent?.trim() ?? "";
+    this.empty.setAttribute("role", "status");
+    this.append(this.empty, this.undo);
     this.addEventListener("keydown", this.onKeyDown);
     this.addEventListener("keyup", this.onKeyUp);
     this.addEventListener("click", this.onClick);
+    this.addEventListener("uk-hold", this.onHold);
     this.addEventListener("focusout", this.onFocusOut);
-    this.observer = new MutationObserver(() => this.scheduleRegroup());
+    this.observer = new MutationObserver((changes) => {
+      if (changes.some(touchesRows)) this.scheduleRegroup();
+    });
     whenParsed(() => this.regroup());
   }
   disconnectedCallback() {
@@ -5532,6 +6234,7 @@ var SessionList = class extends HTMLElement {
     this.removeEventListener("keydown", this.onKeyDown);
     this.removeEventListener("keyup", this.onKeyUp);
     this.removeEventListener("click", this.onClick);
+    this.removeEventListener("uk-hold", this.onHold);
     this.removeEventListener("focusout", this.onFocusOut);
     this.closePeekLayer?.();
   }
@@ -5543,6 +6246,21 @@ var SessionList = class extends HTMLElement {
       else delete this.dataset.density;
     }
     this.applyFilter();
+    if (name !== "filter") return;
+    if (!this.selectedId)
+      this.select(this.visibleRows()[0]?.dataset.id ?? null, false);
+    this.numberRows();
+  }
+  /** Orders rows inside each section; null for the built-in order. */
+  get compare() {
+    return this.order;
+  }
+  set compare(order) {
+    if (order && !this.order) this.unordered ??= this.rowEls();
+    this.order = order;
+    if (!this.isConnected || !this.observer) return;
+    if (this.busyAt(document.activeElement)) this.regroupWhenIdle = true;
+    else this.regroup();
   }
   /** The selected row's id. */
   get selected() {
@@ -5577,25 +6295,55 @@ var SessionList = class extends HTMLElement {
   }
   regroup() {
     this.observer?.disconnect();
-    const rows = this.readRows();
-    for (const old of this.querySelectorAll(":scope > .uk-section")) {
-      if (!old.querySelector(".uk-session")) old.remove();
+    try {
+      this.arrange();
+    } finally {
+      this.observer?.observe(this, {
+        subtree: true,
+        childList: true,
+        attributes: true,
+        attributeFilter: ["data-state", "data-since", "data-pinned", "hidden"]
+      });
     }
-    const groups = groupSessions(rows);
-    const fragment = document.createDocumentFragment();
-    groups.forEach((group) => {
+  }
+  arrange() {
+    const active2 = this.contains(document.activeElement) ? document.activeElement : null;
+    const caret = active2 instanceof HTMLTextAreaElement || active2 instanceof HTMLInputElement ? [active2.selectionStart, active2.selectionEnd] : null;
+    const rows = this.readRows();
+    if (!this.order && this.unordered) {
+      const at = new Map(this.unordered.map((row, i) => [row, i]));
+      const place2 = (row) => at.get(row.el) ?? at.size;
+      rows.sort((a, b) => place2(a) - place2(b));
+      this.unordered = null;
+    }
+    const groups = groupSessions(rows, this.order);
+    const sections = groups.map((group) => {
       const section = this.sectionFor(
         group.id,
         group.label,
         group.items.length
       );
       const body = section.querySelector(".uk-section__rows");
-      body.append(...group.items.map((r) => r.el));
-      fragment.append(section);
+      placeInOrder(
+        body,
+        group.items.map((r) => r.el),
+        null
+      );
+      return section;
     });
-    for (const stale of this.querySelectorAll(":scope > .uk-section"))
-      stale.remove();
-    this.insertBefore(fragment, this.undo);
+    placeInOrder(this, sections, this.empty);
+    for (const stale of this.querySelectorAll(
+      ":scope > .uk-section"
+    )) {
+      if (sections.includes(stale)) continue;
+      if (stale.querySelector(".uk-session")) stale.hidden = true;
+      else stale.remove();
+    }
+    if (active2?.isConnected && document.activeElement !== active2) {
+      active2.focus({ preventScroll: true });
+      if (caret && (active2 instanceof HTMLTextAreaElement || active2 instanceof HTMLInputElement))
+        active2.setSelectionRange(caret[0] ?? null, caret[1] ?? null);
+    }
     rows.forEach((row, i) => this.syncRow(row, i));
     this.numberRows();
     if (!this.selectedId || !this.rowById(this.selectedId)) {
@@ -5607,12 +6355,6 @@ var SessionList = class extends HTMLElement {
     this.dispatchEvent(
       new CustomEvent("uk-counts", { bubbles: true, detail: this.counts })
     );
-    this.observer?.observe(this, {
-      subtree: true,
-      childList: true,
-      attributes: true,
-      attributeFilter: ["data-state", "data-since", "data-pinned", "hidden"]
-    });
   }
   scheduleRegroup() {
     if (this.regroupTimer) return;
@@ -5623,8 +6365,17 @@ var SessionList = class extends HTMLElement {
         this.scheduleRegroup();
         return;
       }
+      if (this.busyAt(document.activeElement)) {
+        this.regroupWhenIdle = true;
+        return;
+      }
       this.regroup();
     }, wait);
+  }
+  /** Whether focus at `node` is in one of the list's fields or in the open peek. */
+  busyAt(node2) {
+    if (!node2 || !this.contains(node2)) return false;
+    return isField(node2) || !!node2.closest(".uk-peek");
   }
   freeze() {
     this.frozenUntil = Date.now() + FREEZE_MS;
@@ -5657,6 +6408,7 @@ var SessionList = class extends HTMLElement {
       `:scope > .uk-section[data-section="${id}"]`
     );
     const section = existing ?? el("section", { class: "uk-section", "data-section": id });
+    section.hidden = false;
     let headerId = this.sectionIds.get(id);
     if (!headerId) {
       headerId = nextId("uk-section");
@@ -5664,29 +6416,44 @@ var SessionList = class extends HTMLElement {
     }
     section.setAttribute("role", "group");
     section.setAttribute("aria-labelledby", headerId);
-    const header = el(
-      "h3",
-      { class: "uk-section__header", id: headerId },
-      el("span", {}, label),
-      el("span", { class: "uk-section__count" }, String(count))
+    let header = section.querySelector(
+      ":scope > .uk-section__header"
     );
-    const rows = section.querySelector(".uk-section__rows") ?? el("div", { class: "uk-section__rows" });
-    const children = [header, rows];
+    if (!header) {
+      header = el(
+        "h3",
+        { class: "uk-section__header" },
+        el("span", {}),
+        el("span", { class: "uk-section__count" })
+      );
+      section.prepend(header);
+    }
+    header.id = headerId;
+    const [name, tally] = header.children;
+    if (name && name.textContent !== label) name.textContent = label;
+    if (tally && tally.textContent !== String(count))
+      tally.textContent = String(count);
+    let rows = section.querySelector(":scope > .uk-section__rows");
+    if (!rows) {
+      rows = el("div", { class: "uk-section__rows" });
+      header.after(rows);
+    }
     if (id === "more") {
       const expanded = section.hasAttribute("data-expanded");
-      const toggle = el(
-        "button",
-        {
+      let toggle = section.querySelector(
+        ":scope > .uk-section__more"
+      );
+      if (!toggle) {
+        toggle = el("button", {
           class: "uk-btn uk-btn--quiet uk-section__more",
           type: "button",
-          "aria-expanded": String(expanded),
           "data-action": "toggle-more"
-        },
-        expanded ? "Show less" : `\u2026 ${count} more`
-      );
-      children.push(toggle);
+        });
+        section.append(toggle);
+      }
+      toggle.setAttribute("aria-expanded", String(expanded));
+      toggle.textContent = expanded ? "Show less" : `\u2026 ${count} more`;
     }
-    section.replaceChildren(...children);
     return section;
   }
   syncRow(row, _index) {
@@ -5748,10 +6515,22 @@ var SessionList = class extends HTMLElement {
         section.dataset.match = "";
       else delete section.dataset.match;
     }
+    this.updateEmpty(filter);
     const selected = this.selectedId ? this.rowById(this.selectedId) : null;
     if (filter && selected && !this.visibleRows().includes(selected)) {
       this.select(this.visibleRows()[0]?.dataset.id ?? null, false);
     }
+  }
+  updateEmpty(filter) {
+    const empty = this.empty;
+    if (!empty) return;
+    const shown = [
+      ...this.querySelectorAll(":scope > .uk-section")
+    ].some((s) => !s.hidden && (!filter || s.hasAttribute("data-match")));
+    empty.hidden = shown;
+    if (shown || empty.dataset.text) return;
+    const label = SECTIONS.find((s) => s.id === filter)?.label;
+    empty.textContent = label ? `Nothing in ${label}` : "No sessions";
   }
   move(delta) {
     const rows = this.visibleRows();
@@ -5816,12 +6595,34 @@ var SessionList = class extends HTMLElement {
       );
       row.append(peek);
     }
+    this.ensureSend(peek);
     prepareOptions(peek);
     const meta = peek.querySelector(".uk-peek__waiting");
     const since = parseSince(row.dataset.since);
     if (meta && since)
       meta.textContent = `waiting ${formatAge(Date.now() - since)}`;
     return peek;
+  }
+  ensureSend(peek) {
+    if (peek.querySelector('[data-action="send"]')) return;
+    if (peek.hasAttribute("data-send-on-pick") && !this.replyOf(peek)) return;
+    let actions = peek.querySelector(".uk-peek__actions");
+    if (!actions) {
+      actions = el("div", { class: "uk-peek__actions" });
+      peek.append(actions);
+    }
+    actions.append(
+      el(
+        "button",
+        {
+          class: "uk-btn uk-btn--primary",
+          type: "button",
+          "data-action": "send"
+        },
+        "Send ",
+        el("kbd", { class: "uk-kbd" }, "\u21B5")
+      )
+    );
   }
   openPeek(row) {
     if (this.peekRow && this.peekRow !== row) {
@@ -5841,6 +6642,7 @@ var SessionList = class extends HTMLElement {
     }
   }
   closePeek() {
+    this.disarmOptions();
     if (this.peekRow) {
       this.peekFor(this.peekRow).hidden = true;
       delete this.peekRow.dataset.peek;
@@ -5857,8 +6659,12 @@ var SessionList = class extends HTMLElement {
   replyOf(peek) {
     return peek.querySelector("textarea.uk-reply");
   }
-  send(row) {
+  send(row, held = false) {
     const peek = this.peekFor(row);
+    if (peek.hasAttribute("data-answered")) return;
+    if (!held && peek.querySelector('[data-action="send"]')?.closest("uk-hold-button"))
+      return;
+    this.disarmOptions();
     const reply = this.replyOf(peek);
     const answer = reply?.value.trim() || pickedOptions(peek).map((o) => optionLabel(o)).join(", ");
     if (!answer) {
@@ -5889,13 +6695,38 @@ var SessionList = class extends HTMLElement {
       }
     });
   }
-  pickInPeek(index) {
+  disarmOptions() {
+    if (!this.peekRow) return;
+    for (const option of optionsIn(this.peekRow)) disarm(option);
+  }
+  /**
+   * Arms a `data-confirm` option on its first key press, as a first click does.
+   * Returns false when the press should pick; a held key is still one press.
+   */
+  armOption(index, repeat) {
     if (!this.peekRow) return false;
-    const peek = this.peekFor(this.peekRow);
-    if (!optionsIn(peek)[index]) return false;
+    const option = optionsIn(this.peekFor(this.peekRow))[index];
+    if (!option?.hasAttribute("data-confirm")) return false;
+    if (option.closest("uk-hold-button")) return false;
+    if (repeat) return true;
+    if (option.dataset.state === "armed") {
+      disarm(option);
+      return false;
+    }
+    arm(option, option.dataset.confirm || "Press again");
+    return true;
+  }
+  pickInPeek(index, held = false) {
+    const row = this.peekRow;
+    if (!row) return false;
+    const peek = this.peekFor(row);
+    const option = optionsIn(peek)[index];
+    if (!option) return false;
+    if (!held && option.closest("uk-hold-button")) return false;
     const picked = pickOption(peek, index);
     const reply = this.replyOf(peek);
     if (picked && reply) reply.value = optionLabel(picked);
+    if (picked && peek.hasAttribute("data-send-on-pick")) this.send(row, true);
     return true;
   }
   // Input
@@ -5923,8 +6754,28 @@ var SessionList = class extends HTMLElement {
     if (action?.dataset.action === "send") this.send(row);
     else if (action?.dataset.action === "more") this.emit("uk-more", row);
   };
+  onHold = (event) => {
+    const hold = event.target;
+    const row = hold.closest(".uk-session");
+    if (!row || this.peekRow !== row || !hold.closest(".uk-peek")) return;
+    const option = hold.querySelector(".uk-option");
+    if (option) {
+      this.pickInPeek(optionsIn(this.peekFor(row)).indexOf(option), true);
+      if (!this.peekFor(row).hasAttribute("data-send-on-pick"))
+        hold.reset?.();
+    } else if (hold.querySelector('[data-action="send"]')) {
+      this.send(row, true);
+      hold.reset?.();
+    }
+  };
   onFocusOut = (event) => {
     if (!this.contains(event.relatedTarget)) delete this.dataset.hints;
+    if (!this.peekRow?.contains(event.relatedTarget))
+      this.disarmOptions();
+    if (this.regroupWhenIdle && !this.busyAt(event.relatedTarget)) {
+      this.regroupWhenIdle = false;
+      this.scheduleRegroup();
+    }
   };
   onKeyUp = (event) => {
     if (event.key === "Meta" || event.key === "Control")
@@ -5952,7 +6803,7 @@ var SessionList = class extends HTMLElement {
       return;
     }
     if (typing) {
-      if (event.key === "Enter" && !event.shiftKey && row && this.peekRow === row) {
+      if (event.key === "Enter" && !event.shiftKey && !isComposing(event) && row && this.peekRow === row) {
         this.send(row);
         handled();
       }
@@ -5966,7 +6817,8 @@ var SessionList = class extends HTMLElement {
     }
     const digit = digitOf(event, false, apple);
     if (digit) {
-      if (this.pickInPeek(digit - 1)) handled();
+      if (this.armOption(digit - 1, event.repeat) || this.pickInPeek(digit - 1))
+        handled();
       return;
     }
     const binding = bindingFor(event, apple);
@@ -6278,159 +7130,63 @@ var Sparkline = class extends HTMLElement {
 };
 define("uk-sparkline", Sparkline);
 
-// src/components/spend/spend.ts
-var LEVEL_TEXT3 = { ok: "", warn: "getting close", high: "near limit" };
-function money(amount, currency, locale, whole = false) {
-  const digits = whole && Number.isInteger(amount) ? 0 : 2;
-  try {
-    return new Intl.NumberFormat(locale, {
-      style: "currency",
-      currency,
-      minimumFractionDigits: digits,
-      maximumFractionDigits: digits
-    }).format(amount);
-  } catch {
-    return `${amount.toFixed(digits)} ${currency}`;
-  }
+// src/components/tab-title/tab-title.ts
+var bare = (title) => title.replace(/^\(\d+\+?\)\s+/, "");
+var defaultFormat = (count, base) => `(${count}) ${base}`;
+function createTabTitle(options = {}) {
+  const format = options.format ?? defaultFormat;
+  let base = options.base ?? bare(document.title);
+  let applied = null;
+  const sync = () => {
+    if (options.base == null && applied !== null && document.title !== applied) {
+      base = bare(document.title);
+      applied = null;
+    }
+  };
+  return {
+    set(count) {
+      sync();
+      const n = Number.isFinite(count) ? Math.floor(count) : 0;
+      if (n > 0) {
+        applied = format(n, base);
+        document.title = applied;
+      } else {
+        applied = null;
+        document.title = base;
+      }
+    },
+    restore() {
+      sync();
+      applied = null;
+      document.title = base;
+    }
+  };
 }
-function num(value) {
-  if (value === null || value.trim() === "") return null;
-  const n = Number(value);
-  return Number.isFinite(n) ? n : null;
-}
-var SpendMeter = class extends HTMLElement {
-  static observedAttributes = [
-    "budget",
-    "spent",
-    "currency",
-    "locale",
-    "label",
-    "breakdown"
-  ];
+var TabTitleElement = class extends HTMLElement {
+  static observedAttributes = ["count", "base"];
+  controller = null;
   connectedCallback() {
-    this.render();
+    this.hidden = true;
+    this.make();
   }
-  attributeChangedCallback() {
-    if (this.isConnected) this.render();
+  disconnectedCallback() {
+    this.controller?.restore();
+    this.controller = null;
   }
-  get breakdown() {
-    try {
-      const parsed = JSON.parse(
-        this.getAttribute("breakdown") ?? "[]"
-      );
-      return Array.isArray(parsed) ? parsed.filter(
-        (s) => s && typeof s.name === "string" && s.amount > 0
-      ) : [];
-    } catch {
-      return [];
-    }
+  attributeChangedCallback(name) {
+    if (!this.isConnected) return;
+    if (name === "base") {
+      this.controller?.restore();
+      this.make();
+    } else this.controller?.set(Number(this.getAttribute("count")));
   }
-  set breakdown(value) {
-    this.setAttribute("breakdown", JSON.stringify(value));
-  }
-  render() {
-    const currency = this.getAttribute("currency") ?? "USD";
-    const locale = this.getAttribute("locale") ?? void 0;
-    const shares = this.breakdown;
-    const sum = shares.reduce((t, s) => t + s.amount, 0);
-    const spent = num(this.getAttribute("spent")) ?? sum;
-    const budget = num(this.getAttribute("budget"));
-    const hasBudget = budget !== null && budget > 0;
-    const used = hasBudget ? spent / budget : 0;
-    const over = hasBudget && spent > budget;
-    const level = over ? "over" : usageLevel(used);
-    this.classList.add("uk-spend");
-    this.dataset.level = hasBudget ? level : "ok";
-    const trend = this.querySelector(".uk-spend__trend");
-    const figures = el(
-      "p",
-      { class: "uk-spend__figures" },
-      el(
-        "span",
-        { class: "uk-spend__label" },
-        this.getAttribute("label") ?? "Today"
-      ),
-      el("span", { class: "uk-spend__amount" }, money(spent, currency, locale))
-    );
-    if (hasBudget) {
-      figures.append(
-        " of ",
-        el(
-          "span",
-          { class: "uk-spend__budget" },
-          money(budget, currency, locale, true)
-        ),
-        " \xB7 ",
-        el("span", { class: "uk-spend__pct" }, `${Math.round(used * 100)}%`)
-      );
-    }
-    const parts = [figures];
-    if (hasBudget) {
-      const word = over ? `Over budget by ${money(spent - budget, currency, locale)}` : LEVEL_TEXT3[usageLevel(used)];
-      if (word) parts.push(el("p", { class: "uk-spend__status" }, word));
-      const bar = el(
-        "div",
-        {
-          class: "uk-spend__bar",
-          role: "meter",
-          "aria-label": "Spend against budget",
-          "aria-valuemin": "0",
-          "aria-valuemax": String(budget),
-          "aria-valuenow": String(Math.min(spent, budget)),
-          "aria-valuetext": `${money(spent, currency, locale)} of ${money(budget, currency, locale, true)}`,
-          style: `--uk-spend: ${Math.min(100, Math.round(used * 100))}%`
-        },
-        el("span", { class: "uk-spend__fill" })
-      );
-      parts.push(bar);
-    }
-    if (shares.length > 0) {
-      const total = sum;
-      parts.push(
-        el(
-          "div",
-          {
-            class: "uk-spend__stack",
-            role: "img",
-            "aria-label": `Spend by agent: ${shares.map((s) => `${s.name} ${money(s.amount, currency, locale)}`).join(", ")}`
-          },
-          ...shares.map(
-            (s, i) => el("span", {
-              class: "uk-spend__seg",
-              "data-series": String(i % 8 + 1),
-              style: `--uk-share: ${s.amount}`,
-              title: s.name
-            })
-          )
-        ),
-        el(
-          "ul",
-          { class: "uk-spend__legend" },
-          ...shares.map(
-            (s, i) => el(
-              "li",
-              { class: "uk-spend__item" },
-              el("span", {
-                class: "uk-spend__swatch",
-                "data-series": String(i % 8 + 1),
-                "aria-hidden": "true"
-              }),
-              el("span", { class: "uk-spend__name" }, s.name),
-              el(
-                "span",
-                { class: "uk-spend__share" },
-                `${money(s.amount, currency, locale)} \xB7 ${Math.round(s.amount / total * 100)}%`
-              )
-            )
-          )
-        )
-      );
-    }
-    parts.push(trend ?? el("div", { class: "uk-spend__trend" }));
-    this.replaceChildren(...parts);
+  make() {
+    const base = this.getAttribute("base");
+    this.controller = createTabTitle(base == null ? {} : { base });
+    this.controller.set(Number(this.getAttribute("count")));
   }
 };
-define("uk-spend-meter", SpendMeter);
+define("uk-tab-title", TabTitleElement);
 
 // src/components/table/table.ts
 function cellValue(cell) {
@@ -7015,6 +7771,7 @@ export {
   CommandPalette,
   Composer,
   CountHeader,
+  CounterBadge,
   DELIVERY_LABEL,
   DiffView,
   Field,
@@ -7022,6 +7779,7 @@ export {
   HoldButton,
   HubTile,
   ICON_NAMES,
+  ItemCost,
   KEYMAP,
   Log,
   MACHINE_STATUS,
@@ -7031,10 +7789,12 @@ export {
   PR_LABEL,
   PR_ORDER,
   Popover,
+  Pr,
   PrBadge,
   PrPanel,
   QuestionCard,
   RISK,
+  Review,
   ReviewQueue,
   SECTIONS,
   STATES,
@@ -7045,6 +7805,7 @@ export {
   SpendMeter,
   StateLabel,
   StatusGlyph,
+  TabTitleElement,
   Tabs,
   ToastRegion,
   Tooltip,
@@ -7063,23 +7824,30 @@ export {
   auditRow,
   comboLabel,
   commandPattern,
+  copyText,
   countSessions,
+  createTabTitle,
   define,
   describeMatches,
+  disarm,
   fileKind,
   flash,
   formatAge,
+  formatCost,
+  formatCount,
   formatSize,
   groupSessions,
   handleEscape,
   hasFilters,
   isStateId,
   isTyping,
+  kindLabel,
   lastSeenText,
   loudestPr,
   loudestState,
   machineLevel,
   markCopied,
+  markCopyFailed,
   matches,
   matchesPattern,
   matchesQuery,
@@ -7093,10 +7861,12 @@ export {
   pushEscape,
   readPolicy,
   renderKeymap,
+  riskLevel,
   sectionOf,
   setIndeterminate,
   splitRows,
   stateInfo,
+  subjectPattern,
   summariseHub,
   summary,
   syncIndeterminate,
