@@ -509,12 +509,14 @@ fn assess(
         "CHANGES_REQUESTED" => failing.push("review (changes requested)".into()),
         "APPROVED" => {}
         _ if !(decision == "REVIEW_REQUIRED" || review_rule) || needs => {}
+        // GitHub holds nothing back, so no review is owed: a code-owner rule asks for none on paths
+        // no one owns. True of the merging login's own PR too, whose review could never come.
+        "" if matches!(merge_state, "CLEAN" | "UNSTABLE" | "HAS_HOOKS") => {}
         _ if own => waiting.push(if br.code_owner {
             "review (needs a code owner other than its author)".into()
         } else {
             "review (needs someone other than its author)".into()
         }),
-        "" if matches!(merge_state, "CLEAN" | "UNSTABLE" | "HAS_HOOKS") => {}
         _ => waiting.push(if br.code_owner {
             "review (needs a code owner's approval)".into()
         } else {
@@ -1791,6 +1793,32 @@ mod tests {
         );
         assert!(req.failing.is_empty());
         assert!(!req.ok);
+    }
+
+    #[test]
+    fn an_own_pr_github_calls_clean_owes_no_code_owner_review() {
+        let rollup = || json!([run("records", "records", "COMPLETED", "SUCCESS")]);
+        let rules = ruleset(&["records"], 0, true);
+        for state in ["CLEAN", "UNSTABLE", "HAS_HOOKS"] {
+            let req = assess(
+                pr("", state, rollup()),
+                HEAD,
+                &[],
+                false,
+                Some(&rules),
+                &who(true, false),
+            );
+            assert!(req.ok, "{state}: {:?}", req.waiting);
+        }
+        let req = assess(
+            pr("REVIEW_REQUIRED", "BLOCKED", rollup()),
+            HEAD,
+            &[],
+            false,
+            Some(&rules),
+            &who(true, false),
+        );
+        assert!(!req.ok, "a review GitHub asks for is still waited on");
     }
 
     #[test]
