@@ -3706,10 +3706,9 @@ fn utc_ago(hours: u32) -> String {
         .unwrap()
         .as_secs();
     let then = i64::try_from(now).unwrap() - i64::from(hours) * 3600;
-    chrono::DateTime::from_timestamp(then, 0)
-        .unwrap()
-        .format("%Y-%m-%dT%H:%M:%S+00:00")
-        .to_string()
+    let t = chrono::DateTime::from_timestamp(then, 0).unwrap();
+    let (day, time) = (t.date_naive(), t.time());
+    format!("{day:?}T{time:?}+00:00")
 }
 
 fn seed_status(e: &Env) {
