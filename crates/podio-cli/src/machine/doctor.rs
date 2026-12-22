@@ -57,13 +57,6 @@ fn tier_parses(tier: &str) -> bool {
     crate::prompt::tier_source(tier).is_ok_and(|t| balanced(&t))
 }
 
-fn registers_cell(file: &Path) -> bool {
-    std::fs::read_to_string(file)
-        .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        .is_some_and(|d| d.get("mcpServers").and_then(|m| m.get("cell")).is_some())
-}
-
 fn serving(port: u64) -> bool {
     let Ok(port) = u16::try_from(port) else {
         return false;
@@ -218,7 +211,7 @@ pub(super) fn run(sys: &dyn Sys, _ctx: &Ctx) -> Result<(), Exit> {
         };
         r.check(
             &format!("exec tool registered in {account}"),
-            registers_cell(&file),
+            super::cell::registered(&file),
             "podio cell --register",
         );
     }

@@ -682,6 +682,11 @@ fn the_exec_tool_registers_in_each_account_and_keeps_the_rest() {
         before
     );
 
+    let failed = json_of(&h.podio(&["doctor"]))["failed"].to_string();
+    assert!(
+        failed.contains("exec tool registered in .claude\""),
+        "an old copy isn't this tool: {failed}"
+    );
     assert!(h.podio(&["cell", "--register"]).status.success());
     let text = fs::read_to_string(h.0.join(".claude.json")).unwrap();
     let v: Value = serde_json::from_str(&text).unwrap();
@@ -699,4 +704,47 @@ fn the_exec_tool_registers_in_each_account_and_keeps_the_rest() {
     assert!(!failed.contains("exec tool registered"), "{failed}");
     let again = json_of(&h.podio(&["cell", "--register"]));
     assert_eq!(again["accounts"][0]["changed"], false, "{again}");
+}
+
+#[test]
+fn a_terminated_cell_starts_nothing_more() {
+    if Command::new("node").arg("--version").output().is_err() {
+        eprintln!("skipped: no node");
+        return;
+    }
+    let h = Home::new();
+    let after = h.0.join("after");
+    let code = format!(
+        "// @exec: {{\"yield_time_ms\": 300}}\ntry {{ await tools.sh('sleep 20'); }} catch (e) {{}}\ntry {{ await tools.sh('touch {}'); }} catch (e) {{ text(e.outcome); }}",
+        after.display()
+    );
+    let call = |id: u32, name: &str, args: Value| json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": args}});
+    let mut child = Command::new("node")
+        .args(["--input-type=module", "-e"])
+        .arg(
+            fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../kit/cell.mjs"))
+                .unwrap(),
+        )
+        .env("HOME", &h.0)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut to = child.stdin.take().unwrap();
+    let mut from = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut ask = |v: Value| -> String {
+        use std::io::{BufRead, Write};
+        writeln!(to, "{v}").unwrap();
+        let mut line = String::new();
+        from.read_line(&mut line).unwrap();
+        line
+    };
+    let started = ask(call(1, "exec", json!({"code": code})));
+    assert!(started.contains("c1"), "{started}");
+    let stopped = ask(call(2, "wait", json!({"cell_id": "c1", "terminate": true})));
+    assert!(stopped.contains("terminated"), "{stopped}");
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    assert!(!after.exists(), "the next command never ran");
+    let _ = child.kill();
+    let _ = child.wait();
 }

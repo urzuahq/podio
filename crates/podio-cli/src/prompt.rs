@@ -780,6 +780,17 @@ pub(crate) fn render_with(
         None => None,
     };
     let charter = skill.as_ref().map(crate::skill::Skill::charter);
+    // A domain's SCOPE is its store's name, which its launch folder already says. Vars files
+    // written before the prompt had that slot don't set it, and their threads must still reload.
+    if tier == "domain" && !vars.contains_key("SCOPE") {
+        let scope = vars_path
+            .map(Path::new)
+            .filter(|p| crate::skill::vars_in_launch_folder(p, None))
+            .and_then(|p| p.parent()?.file_name()?.to_str());
+        if let Some(scope) = scope {
+            vars.insert("SCOPE".into(), json!(scope));
+        }
+    }
     let profiles = profiles_of(kit.as_deref(), &vars)?;
     for (k, v) in conditions(&profiles) {
         vars.insert(k.into(), v);

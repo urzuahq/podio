@@ -104,6 +104,8 @@ function fail(message, outcome, extra = {}) {
 
 function run(cell, argv, { stdin, timeout_ms = CALL_TIMEOUT_MS, remote = false } = {}) {
   return new Promise((resolve, reject) => {
+    // A terminated cell's code may still be running; nothing it asks for starts.
+    if (cell.terminated) return reject(fail("cell terminated", "not_run"));
     const started = Date.now();
     const child = spawn(argv[0], argv.slice(1), { stdio: ["pipe", "pipe", "pipe"] });
     cell.children.add(child);

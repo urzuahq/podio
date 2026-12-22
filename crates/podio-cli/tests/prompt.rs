@@ -549,3 +549,22 @@ fn garita_is_a_profile_on_by_default_and_a_scope_without_it_is_not_told_to_run_i
         text(&o)
     );
 }
+
+#[test]
+fn a_domains_scope_comes_from_its_launch_folder_when_its_vars_name_none() {
+    let k = Kit::new();
+    k.file("kit/domain.md", "# {{DOMAIN}} in {{SCOPE}}\n");
+    fs::create_dir_all(k.dir.join("home/.config/podio/launch/shop")).unwrap();
+    let old = "home/.config/podio/launch/shop/api.json";
+    k.file(old, &json!({"DOMAIN": "api"}).to_string());
+    let o = k.run(&["prompt", "domain", "--vars", &k.path(old)], "");
+    assert!(text(&o).starts_with("# api in shop\n"), "{}", err(&o));
+    k.file(old, &json!({"DOMAIN": "api", "SCOPE": "own"}).to_string());
+    let o = k.run(&["prompt", "domain", "--vars", &k.path(old)], "");
+    assert!(text(&o).starts_with("# api in own\n"), "{}", err(&o));
+    let o = k.run(
+        &["prompt", "domain", "--vars", &k.path("launch/s/api.json")],
+        "",
+    );
+    assert!(err(&o).contains("SCOPE"), "a file elsewhere names no scope");
+}

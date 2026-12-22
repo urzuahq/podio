@@ -61,8 +61,10 @@ pub(super) fn accounts() -> Result<Vec<PathBuf>> {
             files.push(e.path().join(".claude.json"));
         }
     }
-    files.retain(|f| f.exists());
+    // A linked config is written where it lives, not replaced by a file.
+    let mut files: Vec<PathBuf> = files.iter().filter_map(|f| f.canonicalize().ok()).collect();
     files.sort();
+    files.dedup();
     Ok(files)
 }
 
@@ -78,13 +80,24 @@ fn entry() -> Result<Value> {
     Ok(json!({"type": "stdio", "command": podio.display().to_string(), "args": ["cell"]}))
 }
 
-fn register(dry_run: bool) -> Result<()> {
-    let entry = entry()?;
-    node()?;
-    let mut done = Vec::new();
-    for file in accounts()? {
-        let at = |e: String| format!("{}: {e}", file.display());
-        let text = std::fs::read_to_string(&file).map_err(|e| at(e.to_string()))?;
+/// Whether an account runs this tool, and not an older copy of it.
+pub(super) fn registered(file: &Path) -> bool {
+    let Ok(own) = entry() else {
+        return false;
+    };
+    std::fs::read_to_string(file)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .is_some_and(|d| d["mcpServers"]["cell"] == own)
+}
+
+/// Puts `entry` in one account's config; whether that changed it. A running session may write the
+/// file at any moment, so a write that lost the race is tried again on what is there now.
+fn register_in(file: &Path, entry: &Value, dry_run: bool) -> Result<bool> {
+    let at = |e: String| format!("{}: {e}", file.display());
+    let mut changed = false;
+    for _ in 0..10 {
+        let text = std::fs::read_to_string(file).map_err(|e| at(e.to_string()))?;
         let mut doc: Map<String, Value> =
             serde_json::from_str(&text).map_err(|e| at(e.to_string()))?;
         let servers = doc
@@ -92,27 +105,50 @@ fn register(dry_run: bool) -> Result<()> {
             .or_insert_with(|| json!({}))
             .as_object_mut()
             .ok_or_else(|| at("mcpServers is not an object".into()))?;
-        let changed = servers.get("cell") != Some(&entry);
-        if changed && !dry_run {
-            servers.insert("cell".into(), entry.clone());
-            write_private(&file, &doc).map_err(|e| at(e.to_string()))?;
+        if servers.get("cell") == Some(entry) {
+            return Ok(changed);
         }
+        changed = true;
+        if dry_run {
+            return Ok(true);
+        }
+        servers.insert("cell".into(), entry.clone());
+        if write_private(file, &text, &doc).map_err(|e| at(e.to_string()))? {
+            return Ok(true);
+        }
+    }
+    Err(at("a Claude session keeps writing it; try again".into()))
+}
+
+fn register(dry_run: bool) -> Result<()> {
+    let entry = entry()?;
+    node()?;
+    let mut done = Vec::new();
+    for file in accounts()? {
+        let changed = register_in(&file, &entry, dry_run)?;
         done.push(json!({"file": file.display().to_string(), "changed": changed}));
     }
     out(&json!({"cell": entry, "accounts": done, "dry_run": dry_run}));
     Ok(())
 }
 
-/// Replaces an account's config whole, keeping its mode: it holds credentials.
-fn write_private(file: &Path, doc: &Map<String, Value>) -> std::io::Result<()> {
+/// Replaces an account's config whole, keeping its mode: it holds credentials. False, with nothing
+/// written, when the file no longer reads as `was`, checked last, right before the rename.
+fn write_private(file: &Path, was: &str, doc: &Map<String, Value>) -> std::io::Result<bool> {
     let tmp = file.with_extension(format!("json.podio.{}", std::process::id()));
     let mode = std::fs::metadata(file)?.permissions();
     let text = serde_json::to_string_pretty(doc)?;
     let made = std::fs::File::create(&tmp)
         .and_then(|f| f.set_permissions(mode))
         .and_then(|()| std::fs::write(&tmp, text))
-        .and_then(|()| std::fs::rename(&tmp, file));
-    if made.is_err() {
+        .and_then(|()| {
+            let same = std::fs::read_to_string(file)? == was;
+            if same {
+                std::fs::rename(&tmp, file)?;
+            }
+            Ok(same)
+        });
+    if !matches!(made, Ok(true)) {
         let _ = std::fs::remove_file(&tmp);
     }
     made
