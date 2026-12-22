@@ -12,8 +12,8 @@ const SCRIPT: &str = include_str!("../../../../kit/cell.mjs");
 
 #[derive(clap::Args)]
 pub(crate) struct Args {
-    /// Register the tool in every Claude account of this user (`~/.claude.json` and
-    /// `~/.claude-*/.claude.json`), in place of an earlier registration. A running session keeps
+    /// Register the tool in every Claude account of this user (`~/.claude.json`,
+    /// `~/.claude/.claude.json` and `~/.claude-*/.claude.json`), in place of an earlier registration. A running session keeps
     /// the server it started.
     #[arg(long)]
     register: bool,
@@ -51,10 +51,15 @@ fn node() -> Result<PathBuf> {
 }
 
 /// Where each account keeps its config, there or not: `~/.claude.json`, and `.claude.json` in each
-/// `~/.claude-*` folder.
+/// `~/.claude-*` folder. The main account has a second one, `~/.claude/.claude.json`, once something
+/// has started Claude with `CLAUDE_CONFIG_DIR=~/.claude`; each start reads only one of the two.
 fn configs() -> Result<Vec<PathBuf>> {
     let home = home()?;
     let mut files = vec![home.join(".claude.json")];
+    let named = home.join(".claude/.claude.json");
+    if named.exists() {
+        files.push(named);
+    }
     for e in std::fs::read_dir(&home).into_iter().flatten().flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
         let backup = name.contains(".bak") || name.contains("backup");
