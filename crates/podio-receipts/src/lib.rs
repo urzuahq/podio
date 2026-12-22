@@ -7,7 +7,7 @@ pub mod verify;
 
 mod time;
 
-pub use prove::{prove, sign, Proved};
+pub use prove::{hostname_command, prove, sign, Proved};
 pub use settle::{settle, settle_by, Check, Rule, Settled, Status};
 pub use verify::{verify, PullHead};
 

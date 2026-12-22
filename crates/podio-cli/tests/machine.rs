@@ -187,9 +187,42 @@ fn doctor_reports_what_is_missing_and_exits_1() {
         .iter()
         .map(|c| c["check"].as_str().unwrap())
         .collect();
-    assert!(names.contains(&"kit found"), "{names:?}");
     assert!(names.contains(&"hosts.json"), "{names:?}");
-    assert!(names.contains(&"prompt central.md parses"), "{names:?}");
+    assert!(
+        !names
+            .iter()
+            .any(|n| *n == "kit found" || n.starts_with("prompt")),
+        "podio's own prompts need no kit: {names:?}"
+    );
+}
+
+#[test]
+fn doctor_names_a_kit_that_is_not_there_and_a_kit_prompt_that_does_not_parse() {
+    let h = Home::new();
+    let failed = |kit: &str| -> Vec<String> {
+        let o = Command::new(env!("CARGO_BIN_EXE_podio"))
+            .arg("doctor")
+            .env("HOME", &h.0)
+            .env("PODIO_KIT", h.0.join(kit))
+            .output()
+            .unwrap();
+        json_of(&o)["failed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["check"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let f = failed("nowhere");
+    assert!(f.contains(&"kit found".to_string()), "{f:?}");
+    h.write("kit/domain.local.md", "{{UNCLOSED\n");
+    let f = failed("kit");
+    assert!(f.contains(&"prompt domain.md parses".to_string()), "{f:?}");
+    assert!(!f.contains(&"kit found".to_string()), "{f:?}");
+    assert!(
+        !f.contains(&"prompt central.md parses".to_string()),
+        "{f:?}"
+    );
 }
 
 #[test]

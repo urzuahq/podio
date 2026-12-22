@@ -448,6 +448,7 @@ pub(crate) fn hostname() -> String {
         .iter()
         .find_map(|p| std::fs::read_to_string(p).ok().and_then(short))
         .or_else(|| std::env::var("HOSTNAME").ok().and_then(short))
+        .or_else(|| podio_receipts::hostname_command().and_then(short))
         .unwrap_or_default()
 }
 

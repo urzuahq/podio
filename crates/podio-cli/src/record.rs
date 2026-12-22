@@ -300,11 +300,8 @@ mod signals {
     const FORWARDED: [libc::c_int; 3] = [libc::SIGTERM, libc::SIGINT, libc::SIGHUP];
 
     extern "C" fn forward(sig: libc::c_int, info: *mut libc::siginfo_t, _: *mut libc::c_void) {
-        // SAFETY: the kernel passes a valid siginfo to an SA_SIGINFO handler.
-        let sent =
-            info.is_null() || matches!(unsafe { (*info).si_code }, libc::SI_USER | libc::SI_QUEUE);
         // A terminal's Ctrl-C already reached the child, which shares this process group.
-        if sig == libc::SIGINT && !sent {
+        if sig == libc::SIGINT && typed(info) {
             return;
         }
         let pid = CHILD.load(Ordering::Relaxed);
@@ -314,7 +311,35 @@ mod signals {
         }
     }
 
+    /// Whether a SIGINT came from the terminal rather than from a process.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn typed(info: *const libc::siginfo_t) -> bool {
+        // SAFETY: the kernel passes a valid siginfo to an SA_SIGINFO handler.
+        !info.is_null() && !matches!(unsafe { (*info).si_code }, libc::SI_USER | libc::SI_QUEUE)
+    }
+
+    /// The controlling terminal, opened before the handler is set; -1 for none.
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    static TTY: AtomicI32 = AtomicI32::new(-1);
+
+    /// Whether a SIGINT came from the terminal rather than from a process. macOS reports the same
+    /// siginfo for both (`si_code` 0 and a sender's pid), so this goes by whether the terminal's
+    /// foreground group is ours. A `kill -INT` of a foreground podio is then taken for a Ctrl-C
+    /// and not passed on; SIGTERM always is.
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    fn typed(_: *const libc::siginfo_t) -> bool {
+        let tty = TTY.load(Ordering::Relaxed);
+        // SAFETY: tcgetpgrp and getpgrp are async-signal-safe and take no pointers.
+        tty >= 0 && unsafe { libc::tcgetpgrp(tty) } == unsafe { libc::getpgrp() }
+    }
+
     pub(super) fn forward_to(pid: u32) {
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            // SAFETY: the path is NUL-terminated; the descriptor is kept for the process's life.
+            let fd = unsafe { libc::open(c"/dev/tty".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+            TTY.store(fd, Ordering::Relaxed);
+        }
         CHILD.store(i32::try_from(pid).unwrap_or(0), Ordering::Relaxed);
         for sig in FORWARDED {
             // SAFETY: an all-zero sigaction is a valid value of the C struct.
