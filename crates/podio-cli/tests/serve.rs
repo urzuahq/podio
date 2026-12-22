@@ -2055,6 +2055,11 @@ fn a_github_sign_in_needs_the_passkey_and_a_fresh_check_for_each_merge() {
         "/github/register",
         step_up_prf(&s, &mut a, "/github/register", &json!({})),
     );
+    let other = s.post(
+        "/github/register",
+        step_up_prf(&s, &mut a, "/github/register", &json!({})),
+    );
+    let other = json!({"state": state_in(other.body["action"].as_str().unwrap()), "code": "reg2"});
     let body = json!({"state": state_in(r.body["action"].as_str().unwrap()), "code": "reg1"});
     fs::write(e.dir.join("gh/curl.fail"), "").unwrap();
     let finish = |a: &mut _| {
@@ -2070,6 +2075,15 @@ fn a_github_sign_in_needs_the_passkey_and_a_fresh_check_for_each_merge() {
     assert_eq!(
         r.status, 200,
         "an unreachable GitHub can be retried: {}",
+        r.text
+    );
+    let r = s.post(
+        "/github/finish",
+        step_up_prf(&s, &mut a, "/github/finish", &other),
+    );
+    assert_eq!(
+        r.status, 409,
+        "a second App never replaces the first: {}",
         r.text
     );
     let r = s.post("/github/forget", json!({}));
@@ -2095,6 +2109,13 @@ fn githubs_way_back_keeps_no_session_and_runs_only_the_pages_own_script() {
     assert_eq!(r.status, 200, "{}", r.text);
     assert!(!r.text.contains("code=c"), "{}", r.text);
     assert!(r.header("set-cookie").is_none());
+    let csp = |p: &str| {
+        let r = s.get(p);
+        r.header("content-security-policy").unwrap().to_string()
+    };
+    assert!(csp("/").contains("form-action 'none'"), "{}", csp("/"));
+    let new = csp("/github/new");
+    assert!(new.contains("form-action https://github.com;"), "{new}");
     let js = s.get("/github/callback.js");
     assert!(js.text.contains("location.replace"), "{}", js.text);
 }

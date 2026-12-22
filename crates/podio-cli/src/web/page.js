@@ -387,10 +387,8 @@
   async function githubRegister() {
     const out = await githubPost("/github/register", {}, true);
     if (!out) return;
-    const f = el("form", { method: "post", action: out.action, hidden: "" });
-    f.appendChild(el("input", { type: "hidden", name: "manifest", value: out.manifest }));
-    document.body.appendChild(f);
-    leave(() => f.submit());
+    try { sessionStorage.setItem("podio.github.new", JSON.stringify(out)); } catch (e) { return fail("GitHub sign-in: " + String(e)); }
+    leave(() => location.assign("/github/new"));
   }
   async function githubStart() {
     const out = await githubPost("/github/start", {});

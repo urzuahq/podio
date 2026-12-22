@@ -467,15 +467,24 @@ pub(super) fn passkey_removed(files: &Files, passkey: &str) {
     }
 }
 
+/// A person's token for one action, and what to tell them about it.
+#[derive(Debug, PartialEq, Eq)]
+struct Person {
+    token: String,
+    login: String,
+    warning: Option<String>,
+}
+
 /// The person's GitHub token for one confirmed action, refreshed when it is about to end; None
-/// when they have no GitHub sign-in.
+/// when they have no GitHub sign-in. The lock is held through a refresh: GitHub takes a refresh
+/// token once, so a second action refreshing at the same time would end the sign-in.
 fn token_for(
     files: &Files,
     login: &str,
     passkey: &str,
     prf: Option<&Key>,
     now: i64,
-) -> Result<Option<(String, String)>> {
+) -> Result<Option<Person>> {
     let _l = files.lock_named(".github.lock")?;
     let Some(mut e) = load(files, login)?.filter(|e| e.token.is_some()) else {
         return Ok(None);
@@ -487,7 +496,11 @@ fn token_for(
     let who = e.github_login.clone().unwrap_or_default();
     let t = e.tokens(login, &key)?;
     if t.expires - SPARE_SECS > now {
-        return Ok(Some((t.access, who)));
+        return Ok(Some(Person {
+            token: t.access,
+            login: who,
+            warning: None,
+        }));
     }
     let got = call(
         TOKEN_URL,
@@ -509,9 +522,17 @@ fn token_for(
         r => r?,
     };
     let (t, until) = tokens_in(&got, now)?;
-    e.keep(login, &key, &t, until)?;
-    store(files, login, Some(e))?;
-    Ok(Some((t.access, who)))
+    // GitHub has already ended the old tokens, so a failed save loses the sign-in, not this action.
+    let saved = e
+        .keep(login, &key, &t, until)
+        .and_then(|()| store(files, login, Some(e)));
+    Ok(Some(Person {
+        token: t.access,
+        login: who,
+        warning: saved.err().map(|x| {
+            format!("the renewed GitHub sign-in couldn't be saved, so sign in to GitHub again next time: {x}")
+        }),
+    }))
 }
 
 /// Runs `act` as the person on GitHub when they are signed in there and have just used their
@@ -529,26 +550,24 @@ pub(super) fn acting(
     let Some(su) = fresh.filter(|_| !super::broker::enabled()) else {
         return act();
     };
+    let used = |why: String| format!("Used this machine's GitHub login: {why}");
     let (person, mut note) = match token_for(&app.auth.files, login, &su.credential, prf, now) {
         Ok(p) => (p, None),
-        Err(e) => (None, Some(e.0)),
+        Err(e) => (None, Some(used(e.0))),
     };
     let (status, mut out) = match person {
-        Some((token, who)) => {
-            let person = crate::records::github::act_as(token, who);
+        Some(p) => {
+            let person = crate::records::github::act_as(p.token, p.login);
             let r = act();
-            note = crate::records::github::fell_back();
+            note = crate::records::github::fell_back().map(used).or(p.warning);
             drop(person);
             r
         }
         None => act(),
     };
     if let (Some(n), Some(o)) = (note, out.as_object_mut()) {
-        eprintln!("podio serve: {path} by {login}: used this machine's gh login: {n}");
-        o.insert(
-            "github_note".into(),
-            json!(format!("Used this machine's GitHub login: {n}")),
-        );
+        eprintln!("podio serve: {path} by {login}: {n}");
+        o.insert("github_note".into(), json!(n));
     }
     (status, out)
 }
@@ -634,6 +653,10 @@ fn finish(app: &App, body: &Value, c: &Caller<'_>) -> Result<Value> {
 }
 
 fn registered(app: &App, c: &Caller<'_>, code: &str, passkey: &str, prf: &Key) -> Result<Value> {
+    let taken = || fail("a GitHub App is already set up; delete the extra one on GitHub");
+    if load(&app.auth.files, c.login)?.is_some() {
+        return taken();
+    }
     let v = call(
         &format!("https://api.github.com/app-manifests/{code}/conversions"),
         None,
@@ -643,6 +666,9 @@ fn registered(app: &App, c: &Caller<'_>, code: &str, passkey: &str, prf: &Key) -
     let slug = e.slug.clone();
     {
         let _l = app.auth.files.lock_named(".github.lock")?;
+        if load(&app.auth.files, c.login)?.is_some() {
+            return taken();
+        }
         store(&app.auth.files, c.login, Some(e))?;
     }
     log(app, c, "app", &Value::Null, &json!(slug));
@@ -815,7 +841,11 @@ mod tests {
         assert!(token_for(&f, LOGIN, "key-a", None, 0).is_err());
         assert_eq!(
             token_for(&f, LOGIN, "key-a", Some(&PRF), 0).unwrap(),
-            Some(("ghu_access".into(), "you".into()))
+            Some(Person {
+                token: "ghu_access".into(),
+                login: "you".into(),
+                warning: None
+            })
         );
         passkey_removed(&f, "key-a");
         assert!(load(&f, LOGIN).unwrap().is_none());

@@ -364,8 +364,14 @@ impl Drop for AsPerson {
     }
 }
 
+/// The person this thread writes as; None once a write fell back to the machine's own login, so
+/// what follows is checked and recorded as that login.
 pub(crate) fn acting_as() -> Option<String> {
-    PERSON.with_borrow(|p| p.as_ref().map(|p| p.login.clone()))
+    PERSON.with_borrow(|p| {
+        p.as_ref()
+            .filter(|p| p.note.is_none())
+            .map(|p| p.login.clone())
+    })
 }
 
 /// Why GitHub didn't take a write on the person's token though their own login may: nothing was
@@ -395,8 +401,13 @@ pub(crate) fn gh_long(args: &[&str], limit: Duration) -> (bool, String, String) 
 /// a rate limit is recorded, so no podio process asks on that token again until it lifts.
 fn gh_bounded(args: &[&str], token: Option<&str>, limit: Duration) -> (bool, String, String) {
     if token.is_none() && ratelimit::is_write(args) {
-        if let Some(t) = PERSON.with_borrow(|p| p.as_ref().map(|p| p.token.clone())) {
-            let r = gh_run(args, Some(&t), "person", limit);
+        let person = PERSON.with_borrow(|p| {
+            p.as_ref()
+                .filter(|p| p.note.is_none())
+                .map(|p| (p.token.clone(), format!("person:{}", p.login)))
+        });
+        if let Some((t, key)) = person {
+            let r = gh_run(args, Some(&t), &key, limit);
             let Some(why) = (!r.0).then(|| token_refused(&r.2)).flatten() else {
                 return r;
             };

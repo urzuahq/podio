@@ -21,7 +21,10 @@ const BODY_LIMIT: usize = 16 * 1024;
 const DEFAULT_SESSION_TTL: i64 = 12 * 3600;
 const MAX_SESSION_TTL: i64 = 24 * 3600;
 const LOGIN_HEADER: &str = "tailscale-user-login";
-const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action https://github.com; frame-ancestors 'none'";
+const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
+/// The policy of the one page that posts a form: the App's manifest, to GitHub.
+const REGISTER_CSP: &str = "default-src 'none'; script-src 'self'; base-uri 'none'; form-action https://github.com; frame-ancestors 'none'";
 
 /// The page's static files, which every tab shares.
 pub(super) fn assets() -> Router<Arc<App>> {
@@ -33,6 +36,8 @@ pub(super) fn assets() -> Router<Arc<App>> {
         .route("/ui-kit.js.map", get(kit_map))
         .route(super::github_app::CALLBACK, get(github_callback))
         .route("/github/callback.js", get(github_callback_js))
+        .route("/github/new", get(github_new))
+        .route("/github/new.js", get(github_new_js))
 }
 
 pub(super) fn router(app: Arc<App>) -> Router {
@@ -74,8 +79,9 @@ pub(super) fn router(app: Arc<App>) -> Router {
 
 pub(super) async fn harden(mut r: Response) -> Response {
     let h = r.headers_mut();
+    h.entry(header::CONTENT_SECURITY_POLICY)
+        .or_insert(HeaderValue::from_static(CSP));
     for (k, v) in [
-        ("content-security-policy", CSP),
         ("x-content-type-options", "nosniff"),
         ("referrer-policy", "no-referrer"),
         ("x-frame-options", "DENY"),
@@ -192,6 +198,30 @@ async fn github_callback(State(app): State<Arc<App>>, h: HeaderMap) -> Response 
         return refuse(403, "not this page's address");
     }
     axum::response::Html("<!doctype html><meta charset=\"utf-8\"><title>podio</title><script src=\"/github/callback.js\"></script><p><a href=\"/\">Back to the page</a></p>").into_response()
+}
+
+/// Posts the App's manifest to GitHub, so only this page's policy allows a form to leave.
+async fn github_new(State(app): State<Arc<App>>, h: HeaderMap) -> Response {
+    if !readable(&app, &h) {
+        return refuse(403, "not this page's address");
+    }
+    let page = "<!doctype html><meta charset=\"utf-8\"><title>podio</title><script src=\"/github/new.js\" defer></script><p><a href=\"/\">Back to the page</a></p>";
+    (
+        [(header::CONTENT_SECURITY_POLICY, REGISTER_CSP)],
+        axum::response::Html(page),
+    )
+        .into_response()
+}
+
+async fn github_new_js(State(app): State<Arc<App>>, h: HeaderMap) -> Response {
+    if !readable(&app, &h) {
+        return refuse(403, "not this page's address");
+    }
+    (
+        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        include_str!("register.js"),
+    )
+        .into_response()
 }
 
 async fn github_callback_js(State(app): State<Arc<App>>, h: HeaderMap) -> Response {
