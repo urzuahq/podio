@@ -675,6 +675,22 @@ fn doctor_notes_a_box_nobody_sealed_and_fails_no_check_for_it() {
 }
 
 #[test]
+fn registering_the_exec_tool_keeps_every_other_number_exact() {
+    let h = Home::new();
+    h.script("node", "exit 0");
+    h.write(".local/bin/podio", "#!/bin/sh\n");
+    h.write(
+        ".claude.json",
+        r#"{"oauthAccount": {}, "lastCost": 0.21862175000000006}"#,
+    );
+    let f = h.0.join(".claude.json");
+    let o = h.podio(&["cell", "--register"]);
+    let text = fs::read_to_string(&f).unwrap();
+    assert!(text.contains("podio"), "{o:?} {text}");
+    assert!(text.contains("0.21862175000000006"), "{text}");
+}
+
+#[test]
 fn the_exec_tool_registers_in_each_account_and_keeps_the_rest() {
     let h = Home::new();
     h.script("node", "exit 0");

@@ -26,6 +26,7 @@ pub(crate) mod auth;
 pub(crate) mod broker;
 pub(crate) mod envelope;
 mod gates;
+mod github_app;
 mod http;
 mod inbox;
 pub(crate) mod isolated;
@@ -988,6 +989,7 @@ pub(crate) fn passkeys(
             ));
         }
         let gone = files.remove(id, false).map_err(|e| e.0)?;
+        github_app::passkey_removed(&files, &auth::short(&gone.id));
         announce_passkey(ctx, &gone, Some(&actor.to_string()), "page.passkey_removed");
         println!(
             "{}",

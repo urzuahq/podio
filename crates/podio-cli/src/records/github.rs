@@ -327,6 +327,94 @@ fn gh_with(args: &[&str], token: Option<&str>) -> (bool, String, String) {
     gh_bounded(args, token, GH_TIMEOUT)
 }
 
+/// Who this thread's GitHub writes run as while an [`AsPerson`] lives.
+struct Person {
+    token: String,
+    login: String,
+    /// Whether this machine's own `gh` login is the same account.
+    same: bool,
+    /// A write was refused, and no other login may finish it.
+    refused: bool,
+    note: Option<String>,
+}
+
+thread_local! {
+    static PERSON: std::cell::RefCell<Option<Person>> = const { std::cell::RefCell::new(None) };
+}
+
+/// This thread's `gh` writes run on a person's own token until this is dropped.
+#[derive(Debug)]
+pub(crate) struct AsPerson(());
+
+pub(crate) fn act_as(token: String, login: String, same: bool) -> AsPerson {
+    PERSON.with_borrow_mut(|p| {
+        *p = Some(Person {
+            token,
+            login,
+            same,
+            refused: false,
+            note: None,
+        });
+    });
+    AsPerson(())
+}
+
+/// Why a write of the live [`AsPerson`] fell back to the machine's own login, when one did.
+pub(crate) fn fell_back() -> Option<String> {
+    PERSON.with_borrow(|p| p.as_ref().and_then(|p| p.note.clone()))
+}
+
+impl Drop for AsPerson {
+    fn drop(&mut self) {
+        PERSON.with_borrow_mut(|p| *p = None);
+    }
+}
+
+/// The person this thread writes as; None once a write fell back to the machine's own login, so
+/// what follows is checked and recorded as that login.
+pub(crate) fn acting_as() -> Option<String> {
+    PERSON.with_borrow(|p| {
+        p.as_ref()
+            .filter(|p| p.note.is_none())
+            .map(|p| p.login.clone())
+    })
+}
+
+/// The account this machine's own `gh` is signed in as now, lowercased.
+pub(crate) fn machine_login() -> Option<String> {
+    let (ok, me, _) = gh_run(&["api", "user", "--jq", ".login"], None, "user", GH_TIMEOUT);
+    let me = me.trim().to_lowercase();
+    (ok && !me.is_empty()).then_some(me)
+}
+
+/// Whether this thread acts as a person the machine's own login isn't, so nothing may be left for
+/// that login to do in their name.
+pub(crate) fn person_apart() -> bool {
+    PERSON.with_borrow(|p| p.as_ref().is_some_and(|p| !p.same))
+}
+
+/// Whether a write was refused on the person's token with no login left that may finish it.
+pub(crate) fn person_refused() -> bool {
+    PERSON.with_borrow(|p| p.as_ref().is_some_and(|p| p.refused))
+}
+
+/// Why GitHub didn't take a write on the person's token though their own login may: nothing was
+/// written, so the same write can run on the machine's login.
+fn token_refused(se: &str) -> Option<&'static str> {
+    if se.contains("Bad credentials") || se.contains("HTTP 401") {
+        return Some("GitHub no longer takes the sign-in; sign in to GitHub again");
+    }
+    [
+        "Resource not accessible by integration",
+        "Could not resolve to a Repository",
+        "Could not resolve to a PullRequest",
+        "HTTP 404",
+    ]
+    .iter()
+    .any(|s| se.contains(s))
+    .then_some("the page's GitHub App isn't installed on this repository")
+}
+
 /// `gh` as the user's login, for at most `limit`.
 pub(crate) fn gh_long(args: &[&str], limit: Duration) -> (bool, String, String) {
     gh_bounded(args, None, limit)
@@ -336,9 +424,56 @@ pub(crate) fn gh_long(args: &[&str], limit: Duration) -> (bool, String, String) 
 /// the limit's message; a write waits its turn behind this process's other writes. A refusal for
 /// a rate limit is recorded, so no podio process asks on that token again until it lifts.
 fn gh_bounded(args: &[&str], token: Option<&str>, limit: Duration) -> (bool, String, String) {
-    let key = if token.is_some() { "app" } else { "user" };
+    if token.is_none() && ratelimit::is_write(args) {
+        let person = PERSON.with_borrow(|p| {
+            p.as_ref()
+                .filter(|p| p.note.is_none())
+                .map(|p| (p.token.clone(), p.login.clone(), p.same))
+        });
+        if let Some((t, login, same)) = person {
+            let key = format!("person:{login}");
+            let r = gh_run(args, Some(&t), &key, limit);
+            let Some(why) = (!r.0).then(|| token_refused(&r.2)).flatten() else {
+                return r;
+            };
+            // The action was checked for this person, so only their own login may finish it.
+            if !same {
+                PERSON.with_borrow_mut(|p| {
+                    if let Some(p) = p {
+                        p.refused = true;
+                    }
+                });
+                let said = format!("{why}, and this machine's gh login isn't {login}: {}", r.2);
+                return (false, r.1, said);
+            }
+            let machine = gh_run(args, None, "user", limit);
+            // Refused the same way on both logins, the thing itself is missing: nothing fell back.
+            if machine.0 || token_refused(&machine.2).is_none() {
+                PERSON.with_borrow_mut(|p| {
+                    if let Some(p) = p {
+                        p.note = Some(why.into());
+                    }
+                });
+            }
+            return machine;
+        }
+    }
+    gh_run(
+        args,
+        token,
+        if token.is_some() { "app" } else { "user" },
+        limit,
+    )
+}
+
+fn gh_run(
+    args: &[&str],
+    token: Option<&str>,
+    key: &str,
+    limit: Duration,
+) -> (bool, String, String) {
     let write = ratelimit::is_write(args);
-    if write && token.is_some() {
+    if write && key == "app" {
         return (
             false,
             String::new(),
@@ -375,7 +510,7 @@ fn gh_bounded(args: &[&str], token: Option<&str>, limit: Duration) -> (bool, Str
         return (ok, so, se);
     };
     let reset = (l.kind == ratelimit::Kind::Primary && l.retry_at == 0)
-        .then(|| gh_bounded(&["api", "rate_limit"], token, GH_TIMEOUT))
+        .then(|| gh_run(&["api", "rate_limit"], token, key, GH_TIMEOUT))
         .and_then(|(ok, out, _)| ok.then(|| ratelimit::spent_reset(&out)).flatten());
     let l = ratelimit::record(key, l, reset);
     (ok, so, format!("{se}\n{}", l.message()).trim().to_string())
