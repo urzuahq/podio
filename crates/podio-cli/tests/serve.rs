@@ -494,14 +494,13 @@ impl Server {
         if o.status != 200 {
             return o;
         }
-        let ccr: CreationChallengeResponse =
-            serde_json::from_value(o.body["options"].clone()).unwrap();
+        let ccr = soft(&o.body["options"]);
         let cred = auth
             .do_registration(Url::parse(ORIGIN).unwrap(), ccr)
             .unwrap();
         self.post(
             "/auth/register",
-            json!({"attempt": o.body["attempt"], "credential": cred, "code": code, "label": "test key"}),
+            json!({"attempt": o.body["attempt"], "credential": cred, "code": code, "label": "test key", "prf": true}),
         )
     }
 
@@ -572,6 +571,14 @@ impl Server {
         }
         panic!("no card {subject}: {}", self.get("/cards.json").text)
     }
+}
+
+/// The options as the software passkey takes them: it makes no discoverable one, which the server
+/// asks for but doesn't check.
+fn soft(options: &Value) -> CreationChallengeResponse {
+    let mut o = options.clone();
+    o["publicKey"]["authenticatorSelection"]["requireResidentKey"] = json!(false);
+    serde_json::from_value(o).unwrap()
 }
 
 fn authenticator() -> WebauthnAuthenticator<SoftPasskey> {
@@ -723,7 +730,7 @@ fn a_passkey_that_skips_user_verification_is_refused() {
         "required"
     );
     opts["publicKey"]["authenticatorSelection"]["userVerification"] = json!("preferred");
-    let ccr: CreationChallengeResponse = serde_json::from_value(opts).unwrap();
+    let ccr = soft(&opts);
     let cred = WebauthnAuthenticator::new(SoftPasskey::new(false))
         .do_registration(Url::parse(ORIGIN).unwrap(), ccr)
         .unwrap();
@@ -2209,7 +2216,11 @@ fn a_github_sign_in_needs_the_passkey_and_a_fresh_check_for_each_merge() {
         s.step_up(&mut a, "/github/register", &json!({})),
     );
     assert_eq!(r.status, 409, "no PRF, no sign-in: {}", r.text);
-    assert!(r.text.contains("PRF"), "{}", r.text);
+    assert!(
+        r.text.contains("older kind. Add a new one under Settings"),
+        "{}",
+        r.text
+    );
 
     let r = s.post(
         "/github/register",
@@ -2259,6 +2270,98 @@ fn a_github_sign_in_needs_the_passkey_and_a_fresh_check_for_each_merge() {
     assert_eq!(r.status, 200, "{}", r.text);
     let r = s.post("/approve", body);
     assert_eq!(r.status, 200, "without it the window counts: {}", r.text);
+}
+
+/// The passkeys file with `prf` set on its `n`th passkey, or taken off.
+fn set_prf(e: &Env, n: usize, prf: Option<bool>) {
+    let p = e.dir.join("home/.config/podio/passkeys.json");
+    let mut v: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+    let c = v["credentials"][n].as_object_mut().unwrap();
+    c.remove("prf");
+    if let Some(b) = prf {
+        c.insert("prf".into(), json!(b));
+    }
+    fs::write(p, v.to_string()).unwrap();
+}
+
+#[test]
+fn an_older_passkey_is_named_as_such_and_a_new_one_does_the_github_steps() {
+    if windowless() {
+        return;
+    }
+    let e = Env::new();
+    let (mut s, mut old) = signed_in(&e);
+    set_prf(&e, 0, None);
+    let ask = json!({"path": "/github/register", "body": {}});
+
+    let r = s.post(
+        "/github/register",
+        s.step_up(&mut old, "/github/register", &json!({})),
+    );
+    assert_eq!(r.status, 409, "{}", r.text);
+    assert!(
+        r.text.contains("Add a new one under Settings"),
+        "{}",
+        r.text
+    );
+    let keys = s.get("/whoami").body["passkeys"].clone();
+    assert_eq!(keys[0]["prf"], false, "{keys}");
+    let r = s.post("/auth/stepup/options", ask);
+    assert_eq!(r.status, 403, "refused before the prompt now: {}", r.text);
+    assert!(r.text.contains("older kind"), "{}", r.text);
+
+    // The same device may add another: only a passkey that can lock the sign-in is excluded.
+    let o = s.post("/auth/register/options", json!({}));
+    let pk = &o.body["options"]["publicKey"];
+    let none = |v: &Value| v.as_array().is_none_or(Vec::is_empty);
+    assert!(none(&pk["excludeCredentials"]), "{pk}");
+    let sel = &pk["authenticatorSelection"];
+    assert_eq!(sel["residentKey"], "required", "{pk}");
+    assert_eq!(sel["requireResidentKey"], true, "{pk}");
+    let first_user = pk["user"]["id"].clone();
+    let mut new = authenticator();
+    let r = s.enroll(&mut new, None);
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert_eq!(r.body["prf"], true, "{}", r.text);
+
+    let o = s.post("/auth/register/options", json!({}));
+    let pk = &o.body["options"]["publicKey"];
+    assert_eq!(
+        pk["excludeCredentials"].as_array().unwrap().len(),
+        1,
+        "{pk}"
+    );
+    assert_ne!(
+        pk["user"]["id"], first_user,
+        "a handle of its own, so no passkey replaces another"
+    );
+
+    let allowed = |path: &str, body: Value| {
+        let o = s.post("/auth/stepup/options", json!({"path": path, "body": body}));
+        assert_eq!(o.status, 200, "{path}: {}", o.text);
+        o.body["options"]["publicKey"]["allowCredentials"]
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    assert_eq!(
+        allowed("/github/register", json!({})),
+        1,
+        "the new one only"
+    );
+    assert_eq!(
+        allowed("/approve", json!({"card": "x"})),
+        2,
+        "both still work"
+    );
+    github_sign_in(&s, &mut new);
+    assert_eq!(
+        allowed("/approve", json!({"card": "x"})),
+        1,
+        "the one that opens the GitHub sign-in"
+    );
+    let r = s.sign_in(&mut old);
+    assert_eq!(r.status, 200, "the old one still signs in: {}", r.text);
 }
 
 #[test]
