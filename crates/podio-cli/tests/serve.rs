@@ -2221,6 +2221,7 @@ fn a_github_sign_in_needs_the_passkey_and_a_fresh_check_for_each_merge() {
         "{}",
         r.text
     );
+    set_prf(&e, 0, Some(true));
 
     let r = s.post(
         "/github/register",
@@ -2309,6 +2310,15 @@ fn an_older_passkey_is_named_as_such_and_a_new_one_does_the_github_steps() {
     let r = s.post("/auth/stepup/options", ask);
     assert_eq!(r.status, 403, "refused before the prompt now: {}", r.text);
     assert!(r.text.contains("older kind"), "{}", r.text);
+
+    // One that only claimed to when it was made is found out the same way.
+    set_prf(&e, 0, Some(true));
+    let r = s.post(
+        "/github/register",
+        s.step_up(&mut old, "/github/register", &json!({})),
+    );
+    assert_eq!(r.status, 409, "{}", r.text);
+    assert_eq!(s.get("/whoami").body["passkeys"][0]["prf"], false);
 
     // The same device may add another: only a passkey that can lock the sign-in is excluded.
     let o = s.post("/auth/register/options", json!({}));

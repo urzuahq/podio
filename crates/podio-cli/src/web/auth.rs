@@ -457,15 +457,16 @@ impl Files {
         Ok(gone)
     }
 
-    /// Records whether a passkey gave PRF output when asked, by its short id.
+    /// Records whether a passkey gave PRF output when asked, by its short id. What it just did
+    /// outranks what the browser said when it was made, or a passkey that only claims to would be
+    /// offered again and again.
     pub(super) fn set_prf(&self, passkey: &str, gives: bool) -> Result<()> {
         let _l = self.lock()?;
         let mut doc = self.read::<Creds>("passkeys.json")?;
         let Some(c) = doc.credentials.iter_mut().find(|c| short(&c.id) == passkey) else {
             return Ok(());
         };
-        // One miss doesn't undo what it gave before: a browser may skip the extension once.
-        if c.prf == Some(gives) || c.prf.is_some() && !gives {
+        if c.prf == Some(gives) {
             return Ok(());
         }
         c.prf = Some(gives);
