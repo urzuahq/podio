@@ -1997,6 +1997,28 @@ fn an_approval_without_the_github_secret_runs_on_the_machines_login_and_says_so(
 }
 
 #[test]
+fn a_write_refused_on_both_logins_does_not_blame_the_github_app() {
+    if windowless() {
+        return;
+    }
+    let e = Env::new();
+    gate_pr(&e, HEAD, 0);
+    let (s, mut a) = signed_in(&e);
+    let card = s.card_id("pr:o/r#7");
+    github_sign_in(&s, &mut a);
+    fs::write(e.dir.join("gh/limit.api+-X"), "gh: Not Found (HTTP 404)").unwrap();
+    let body = json!({"subject": "pr:o/r#7", "head": HEAD, "card": card});
+    let r = s.post("/approve", step_up_prf(&s, &mut a, "/approve", &body));
+    assert_ne!(r.status, 200, "{}", r.text);
+    assert!(r.body["github_note"].is_null(), "{}", r.text);
+    let used = tokens_used(&e);
+    assert!(
+        used.contains("ghu_first api -X") && used.contains("none api -X"),
+        "{used}"
+    );
+}
+
+#[test]
 fn a_github_token_near_its_end_is_refreshed_and_a_dead_one_asks_for_a_new_sign_in() {
     if windowless() {
         return;

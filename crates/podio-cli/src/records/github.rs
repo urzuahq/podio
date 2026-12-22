@@ -411,11 +411,16 @@ fn gh_bounded(args: &[&str], token: Option<&str>, limit: Duration) -> (bool, Str
             let Some(why) = (!r.0).then(|| token_refused(&r.2)).flatten() else {
                 return r;
             };
-            PERSON.with_borrow_mut(|p| {
-                if let Some(p) = p {
-                    p.note = Some(why.into());
-                }
-            });
+            let machine = gh_run(args, None, "user", limit);
+            // Refused the same way on both logins, the thing itself is missing: nothing fell back.
+            if machine.0 || token_refused(&machine.2).is_none() {
+                PERSON.with_borrow_mut(|p| {
+                    if let Some(p) = p {
+                        p.note = Some(why.into());
+                    }
+                });
+            }
+            return machine;
         }
     }
     gh_run(
