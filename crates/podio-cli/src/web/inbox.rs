@@ -89,6 +89,53 @@ fn state_of(card: &Value) -> State {
     state("needs-answer", "To do", "needs", "needs", 3)
 }
 
+/// Which of the page's queues a card is in, besides Needs you, which has them all: `pr` (a merge or
+/// a gate), `decision` (a question, or something to approve, accept or apply), `todo`, or `fyi`.
+pub(super) fn queue_of(card: &Value) -> &'static str {
+    if super::queue::reviewable(card) {
+        return "pr";
+    }
+    if informational(card) {
+        return "fyi";
+    }
+    let approval = card["actions"].as_array().is_some_and(|a| {
+        a.iter()
+            .filter_map(Value::as_str)
+            .any(|a| matches!(a, "approve" | "accept" | "apply" | "review"))
+    });
+    if approval || s(card, "kind") == "decision" {
+        "decision"
+    } else {
+        "todo"
+    }
+}
+
+/// The page's tabs with how many cards need the person in each; page.js shows one at a time.
+pub(super) fn views(cards: &[&Value]) -> String {
+    let needs = |q: &str| {
+        cards
+            .iter()
+            .filter(|c| state_of(c).section == "needs" && queue_of(c) == q)
+            .count()
+    };
+    let mut h = String::from("<nav id=\"views\" class=\"views\" aria-label=\"Page\">");
+    for (id, label, n) in [
+        ("needs", "Needs you", Some(needs_count(cards))),
+        ("decisions", "Decisions", Some(needs("decision"))),
+        ("prs", "PRs", Some(needs("pr"))),
+        ("todo", "To-do", Some(needs("todo"))),
+        ("more", "More", None),
+    ] {
+        let n = n.map_or("⋯".to_string(), |n| n.to_string());
+        let _ = write!(
+            h,
+            "<a href=\"#{id}\" data-view-link=\"{id}\"><b data-view-count=\"{id}\">{n}</b><span>{label}</span></a>"
+        );
+    }
+    h.push_str("</nav>");
+    h
+}
+
 /// How many cards need the person: the count header's "need you", and the tab title's and badge's.
 pub(super) fn needs_count(cards: &[&Value]) -> usize {
     cards
@@ -208,7 +255,7 @@ fn row_html(r: &Row<'_>, now: i64) -> String {
     }
     let body = if super::queue::reviewable(card) {
         format!(
-            "<p class=\"uk-peek__more\"><a href=\"#review-{}\">Open it in the review queue</a></p>",
+            "<p class=\"uk-peek__more\"><a href=\"#review-{}\">Open it in PRs</a></p>",
             esc(s(card, "id"))
         )
     } else {
@@ -221,9 +268,10 @@ fn row_html(r: &Row<'_>, now: i64) -> String {
     };
     let since_ms = r.since.map(|t| (t * 1000).to_string()).unwrap_or_default();
     format!(
-        "<div class=\"uk-session\" data-id=\"{id}\" data-state=\"{st}\" data-count=\"{count}\" data-since=\"{since_ms}\"{pinned}{needs} data-kind=\"{kind}\" role=\"option\" aria-selected=\"false\" tabindex=\"-1\"><span class=\"uk-glyph uk-session__glyph\" data-state=\"{st}\" aria-hidden=\"true\"></span><span class=\"uk-session__title\">{title}</span><span class=\"uk-session__summary\"{qattr}>{q}</span><span class=\"uk-session__meta\">{meta}</span><span class=\"uk-session__state\">{label}</span><div class=\"uk-peek\" hidden><p class=\"uk-peek__question\">{title}</p><div class=\"uk-peek__meta\">{waiting}</div>{opts}{body}</div></div>",
+        "<div class=\"uk-session\" data-id=\"{id}\" data-state=\"{st}\" data-count=\"{count}\" data-since=\"{since_ms}\"{pinned}{needs} data-kind=\"{kind}\" data-queue=\"{queue}\" role=\"option\" aria-selected=\"false\" tabindex=\"-1\"><span class=\"uk-glyph uk-session__glyph\" data-state=\"{st}\" aria-hidden=\"true\"></span><span class=\"uk-session__title\">{title}</span><span class=\"uk-session__summary\"{qattr}>{q}</span><span class=\"uk-session__meta\">{meta}</span><span class=\"uk-session__state\">{label}</span><div class=\"uk-peek\" hidden><p class=\"uk-peek__question\">{title}</p><div class=\"uk-peek__meta\">{waiting}</div>{opts}{body}</div></div>",
         id = esc(s(card, "id")),
         st = r.state.id,
+        queue = queue_of(card),
         count = r.state.section,
         pinned = if r.pinned { " data-pinned" } else { "" },
         needs = if r.state.section == "needs" {
@@ -336,6 +384,42 @@ mod tests {
             c[k] = v.clone();
         }
         c
+    }
+
+    #[test]
+    fn each_card_is_in_one_queue_and_the_queues_add_up_to_needs_you() {
+        let on = "2026-12-01T00:00:00+00:00";
+        let cards = [
+            card(
+                "m",
+                "merge",
+                on,
+                &json!({"merge": {"head": "h"}, "actions": []}),
+            ),
+            card("g", "gate", on, &json!({"actions": ["review", "approve"]})),
+            card(
+                "q",
+                "decision",
+                on,
+                &json!({"actions": ["answer"], "replies": ["yes"]}),
+            ),
+            card("a", "todo", on, &json!({"actions": ["accept", "done"]})),
+            card("t", "todo", on, &json!({})),
+            card("s", "stale", on, &json!({})),
+        ];
+        let queues: Vec<&str> = cards.iter().map(queue_of).collect();
+        assert_eq!(queues, ["pr", "pr", "decision", "decision", "todo", "fyi"]);
+        let refs: Vec<&Value> = cards.iter().collect();
+        let h = views(&refs);
+        for (id, n) in [("needs", 5), ("prs", 2), ("decisions", 2), ("todo", 1)] {
+            assert!(
+                h.contains(&format!(
+                    "href=\"#{id}\" data-view-link=\"{id}\"><b data-view-count=\"{id}\">{n}</b>"
+                )),
+                "{id}: {h}"
+            );
+        }
+        assert!(inbox(&refs, 0).contains("data-queue=\"decision\""));
     }
 
     #[test]
