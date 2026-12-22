@@ -2276,6 +2276,12 @@ fn githubs_way_back_keeps_no_session_and_runs_only_the_pages_own_script() {
     assert!(csp("/").contains("form-action 'none'"), "{}", csp("/"));
     let new = csp("/github/new");
     assert!(new.contains("form-action https://github.com;"), "{new}");
+    let page = s.get("/page.js").text;
+    assert!(
+        page.contains("button(\"Set up GitHub sign-in (once)\", githubRegister")
+            && page.contains("button(\"Sign in with GitHub\", githubStart"),
+        "the first button says it sets up, not that it signs in: {page}"
+    );
     let js = s.get("/github/callback.js");
     assert!(js.text.contains("location.replace"), "{}", js.text);
 }

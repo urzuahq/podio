@@ -359,9 +359,9 @@
     } else if (gh.registered) {
       p.append(button("Sign in with GitHub", githubStart, "primary"), " ", button("Remove GitHub App", githubForget, "quiet"));
     } else {
-      p.append(button("Sign in with GitHub", githubRegister, "primary"),
-        el("div", { class: "muted" }, "Once: GitHub asks you to create your own App for this page. Then you sign in and choose its repositories. "
-          + "From then on every merge and approval asks for your passkey, even while it's confirmed for longer."));
+      p.append(button("Set up GitHub sign-in (once)", githubRegister, "primary"),
+        el("div", { class: "muted" }, "Registers this page with GitHub, then signs you in. One app covers all your pages."),
+        el("div", { class: "muted" }, "Once signed in, every merge and approval asks for your passkey."));
     }
     account.appendChild(p);
   }
