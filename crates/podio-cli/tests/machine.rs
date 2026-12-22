@@ -658,6 +658,23 @@ fn launch_stops_when_the_prompt_does_not_fill() {
 }
 
 #[test]
+fn doctor_notes_a_box_nobody_sealed_and_fails_no_check_for_it() {
+    // The record's place is fixed on purpose, so a sealed box can't show this.
+    if std::path::Path::new("/etc/podio-page").exists() {
+        return;
+    }
+    let h = Home::new();
+    let v = json_of(&h.podio(&["doctor"]));
+    let notes = v["notes"].as_array().unwrap();
+    let n = notes
+        .iter()
+        .filter(|n| n.as_str().is_some_and(|n| n.contains("isn't isolated")))
+        .count();
+    assert_eq!(n, 1, "{v}");
+    assert!(!v["failed"].to_string().contains("untrusted box"), "{v}");
+}
+
+#[test]
 fn the_exec_tool_registers_in_each_account_and_keeps_the_rest() {
     let h = Home::new();
     h.script("node", "exit 0");
