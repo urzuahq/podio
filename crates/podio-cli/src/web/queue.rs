@@ -170,8 +170,9 @@ fn verdict(card: &Value) -> String {
             "" => {
                 // Checks turn green by themselves; anything else it waits on is named, since the
                 // person may have to act.
-                let waits: Vec<String> = list(&c["waiting"])
+                let waits: Vec<String> = list(&card["waits_on"])
                     .into_iter()
+                    .chain(list(&c["waiting"]))
                     .filter(|w| !w.ends_with("(pending)") && !w.ends_with("(not reported yet)"))
                     .collect();
                 if waits.is_empty() {
