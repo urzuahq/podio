@@ -216,7 +216,7 @@ fn section(id: &str, title: &str, count: Option<usize>, body: &str) -> String {
     let n = count.map_or(String::new(), |n| {
         format!(" <span class=\"count\">{n}</span>")
     });
-    format!("<section class=\"ctx\" id=\"{id}\"><h2>{title}{n}</h2>{body}</section>")
+    format!("<section class=\"ctx\" id=\"{id}\"><details class=\"uk-disclosure fold\" data-key=\"sec:{id}\"><summary>{CHEVRON}<h2>{title}{n}</h2></summary>{body}</details></section>")
 }
 
 fn folded(id: &str, title: &str, count: Option<usize>, body: &str) -> String {

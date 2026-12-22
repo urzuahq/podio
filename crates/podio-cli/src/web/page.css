@@ -147,3 +147,42 @@ uk-session-list:not(:defined) .uk-section__more { display: none; }
   .uk-peek .actions uk-hold-button .uk-btn, .uk-peek .actions > .uk-btn { justify-content: center; width: 100%; }
 }
 .inbox-sort { display: flex; justify-content: flex-end; margin: 0 0 var(--uk-space-8); }
+/* The tabs: a bar at the bottom of a phone, near the thumb, and at the top of a wider screen. */
+.view[hidden] { display: none; }
+.view > section:first-child { margin-top: 0; }
+.views { position: sticky; top: 0; z-index: var(--uk-z-raised); display: flex; gap: var(--uk-space-4); margin-bottom: var(--uk-space-16); background: var(--uk-bg-canvas); border-bottom: var(--uk-line-hairline) solid var(--uk-border-default); }
+.views a { display: flex; align-items: center; justify-content: center; gap: var(--uk-space-6); min-height: var(--uk-size-touch); padding: 0 var(--uk-space-12); color: var(--uk-text-muted); font-size: var(--uk-text-14); }
+.views a:hover { text-decoration: none; color: var(--uk-text-primary); }
+.views a[aria-current] { color: var(--uk-text-primary); font-weight: var(--uk-weight-semibold); box-shadow: inset 0 calc(var(--uk-space-2) * -1) 0 var(--uk-accent-base); }
+.views b { font-weight: var(--uk-weight-semibold); }
+.views b[data-some] { color: var(--uk-status-needs-text); }
+/* The tab names the queue and counts it, so the list doesn't say either again. */
+main[data-view] #view-needs h2, main[data-view] .review-queue > h2, main[data-view] uk-count-header, main[data-view] #attn-badge { display: none; }
+main[data-view=decisions] .uk-session:not([data-queue=decision]), main[data-view=todo] .uk-session:not([data-queue=todo]) { display: none; }
+main[data-view=decisions] .uk-section:not(:has(.uk-session[data-queue=decision])), main[data-view=todo] .uk-section:not(:has(.uk-session[data-queue=todo])) { display: none; }
+main:is([data-view=decisions], [data-view=todo]) .uk-section__count { display: none; }
+.review-more > summary { min-height: var(--uk-size-touch); }
+.auth:empty { display: none; }
+.uk-review { scroll-margin-top: calc(var(--uk-size-touch) + var(--uk-space-8)); }
+.settings-bar { display: grid; gap: var(--uk-space-10); justify-items: start; }
+.settings-bar .theme, .settings-bar .bypass-head { margin: 0; }
+.uk-session__title { max-width: 60ch; }
+.inbox-sort select { width: auto; }
+@media (pointer: coarse) { #keys { display: none; } }
+@media (max-width: 480px) {
+  main[data-view] { padding-bottom: calc(var(--uk-size-touch) + var(--uk-space-32)); }
+  .views { position: fixed; inset: auto 0 0; gap: 0; margin: 0; padding-bottom: env(safe-area-inset-bottom); border-bottom: 0; border-top: var(--uk-line-hairline) solid var(--uk-border-default); }
+  .views a { flex: 1; flex-direction: column; gap: 0; padding: var(--uk-space-6) 0; font-size: var(--uk-text-12); }
+  .views a[aria-current] { box-shadow: inset 0 var(--uk-space-2) 0 var(--uk-accent-base); }
+  .views b { font-size: var(--uk-text-15); line-height: 1.2; }
+  body { --uk-toast-offset: calc(var(--uk-size-touch) + var(--uk-space-12)); }
+  .uk-session { grid-template-columns: auto minmax(0, 1fr) auto; padding-block: var(--uk-space-8); }
+  .uk-session__title { grid-area: 1 / 2; max-width: none; white-space: normal; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; font-size: var(--uk-text-15); }
+  .uk-session__summary { display: none; }
+  .uk-session__meta { grid-area: 2 / 2; color: var(--uk-text-muted); }
+  .uk-session__state { grid-area: 2 / 2 / 3 / -1; }
+  .uk-session__more { grid-area: 1 / 3; margin-block: calc(var(--uk-space-10) * -1); }
+  #keys, .for-you-bar > .muted { display: none; }
+  .for-you-bar { margin: 0; }
+  main[data-view] .inbox-sort { margin-bottom: 0; }
+}

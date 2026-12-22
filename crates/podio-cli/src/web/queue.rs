@@ -391,7 +391,7 @@ fn item(card: &Value, now: i64) -> String {
         )
     };
     format!(
-        "<div class=\"uk-review\" role=\"listitem\" id=\"review-{id}\" data-review=\"{id}\" data-domain=\"{dom}\"><div class=\"uk-review__head\">{badge}{tag}{risk}{stat}{age}</div><p class=\"uk-review__verdict\">{verdict}</p><p class=\"uk-review__summary\">{title}</p>{evidence}{panel}</div>",
+        "<div class=\"uk-review\" role=\"listitem\" id=\"review-{id}\" data-review=\"{id}\" data-domain=\"{dom}\"><div class=\"uk-review__head\">{badge}{tag}{risk}{stat}{age}</div><p class=\"uk-review__verdict\">{verdict}</p><p class=\"uk-review__summary\">{title}</p><details class=\"uk-disclosure review-more\" data-key=\"review:{id}\"><summary>{chevron}Evidence and actions</summary>{evidence}{panel}</details></div>",
         id = esc(s(card, "id")),
         dom = esc(domain),
         badge = pr_badge(card),
@@ -400,18 +400,19 @@ fn item(card: &Value, now: i64) -> String {
         stat = diffstat(card),
         verdict = esc(&verdict(card)),
         title = esc(title),
+        chevron = status::CHEVRON,
         evidence = evidence(card),
         panel = panel(card, now),
     )
 }
 
-/// Every Merge and gate card, whatever its domain, oldest wait first; nothing when none waits.
+/// Every Merge and gate card, whatever its domain, newest first as in the inbox; nothing when none waits.
 pub(super) fn queue(cards: &[&Value], now: i64) -> String {
     let mut q: Vec<&Value> = cards.iter().copied().filter(|c| reviewable(c)).collect();
     if q.is_empty() {
         return String::new();
     }
-    q.sort_by_key(|c| clock::parse(s(c, "since")).unwrap_or(i64::MAX));
+    q.sort_by_key(|c| std::cmp::Reverse(clock::parse(s(c, "since")).unwrap_or(i64::MIN)));
     let ready = q
         .iter()
         .filter(|c| super::merge::ready_step(c).is_some())
@@ -470,10 +471,10 @@ mod tests {
         );
         let at = |n: &str| h.find(n).unwrap_or_else(|| panic!("{n}: {h}"));
         assert!(
-            at("data-domain=\"web\"") < at("data-domain=\"api\""),
-            "oldest first"
+            at("data-domain=\"ops\"") < at("data-domain=\"api\"")
+                && at("data-domain=\"api\"") < at("data-domain=\"web\""),
+            "newest first"
         );
-        assert!(at("data-domain=\"api\"") < at("data-domain=\"ops\""));
         for (dom, verdict, risk) in [
             ("web", "Ready to merge", "low"),
             ("api", "Ready to merge", "low"),

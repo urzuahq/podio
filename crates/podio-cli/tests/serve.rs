@@ -4247,9 +4247,7 @@ fn the_review_queue_holds_every_domains_merge_cards_and_merges_only_at_the_pinne
             "{card}'s buttons live only in the queue: {page}"
         );
         assert!(
-            page.contains(&format!(
-                "<a href=\"#review-{card}\">Open it in the review queue</a>"
-            )),
+            page.contains(&format!("<a href=\"#review-{card}\">Open it in PRs</a>")),
             "{card}'s inbox row points at the queue: {page}"
         );
     }
@@ -6826,8 +6824,8 @@ fn the_page_names_the_ui_kit_tag_it_serves() {
         "the source map is served whole"
     );
     assert!(
-        page.contains("<uk-toast-region id=\"notices\" position=\"top-end\">"),
-        "notices sit top right: {page}"
+        page.contains("<uk-toast-region id=\"notices\" position=\"bottom-end\">"),
+        "notices sit by the thumb, over the tab bar: {page}"
     );
     assert!(
         page.contains("class=\"uk-btn act\" data-confirm=\"Tap again: "),

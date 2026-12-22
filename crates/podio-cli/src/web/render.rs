@@ -985,7 +985,7 @@ fn agent_merged_html(doc: &Value) -> String {
         return String::new();
     }
     let mut h = format!(
-        "<section><details class=\"fold\" data-key=\"sec:agent-merged\" open><summary><h2>Merged by agents <span class=\"count\">{}</span></h2></summary><p class=\"muted\">since {}: protected workflow and agent-rules PRs, each green and independently reviewed at its head</p><ul class=\"list\">",
+        "<section><details class=\"fold\" data-key=\"sec:agent-merged\"><summary><h2>Merged by agents <span class=\"count\">{}</span></h2></summary><p class=\"muted\">since {}: protected workflow and agent-rules PRs, each green and independently reviewed at its head</p><ul class=\"list\">",
         rows.len(),
         when(doc, "merged_since")
     );
@@ -1100,7 +1100,7 @@ fn page_at(
     let mut h = String::new();
     let _ = write!(
         h,
-        "<!doctype html><html lang=\"en\" data-theme=\"auto\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>{}</title><link rel=\"stylesheet\" href=\"/ui-kit.css\"><link rel=\"stylesheet\" href=\"/page.css\"><script type=\"module\" src=\"/ui-kit.js\"></script><script src=\"/page.js\" defer></script></head><body class=\"uk-app\" data-version=\"{}\" data-ui-kit=\"{}\"><uk-toast-region id=\"notices\" position=\"top-end\"></uk-toast-region><main>",
+        "<!doctype html><html lang=\"en\" data-theme=\"auto\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>{}</title><link rel=\"stylesheet\" href=\"/ui-kit.css\"><link rel=\"stylesheet\" href=\"/page.css\"><script type=\"module\" src=\"/ui-kit.js\"></script><script src=\"/page.js\" defer></script></head><body class=\"uk-app\" data-version=\"{}\" data-ui-kit=\"{}\"><uk-toast-region id=\"notices\" position=\"bottom-end\"></uk-toast-region><main>",
         super::attention::title(scope, needs),
         esc(version),
         super::kit::tag()
@@ -1108,7 +1108,7 @@ fn page_at(
     let headline = if let Some(h) = headline {
         h.to_string()
     } else {
-        match cards.iter().filter(|c| !informational(c)).count() {
+        match needs {
             0 => "Nothing needs you.".to_string(),
             1 => "1 needs you.".to_string(),
             n => format!("{n} need you."),
@@ -1131,7 +1131,7 @@ fn page_at(
     };
     let _ = write!(
         h,
-        "<header><div class=\"scope\">{}</div><h1 class=\"headline\">{}</h1><div class=\"meta\">{}{}{}<span id=\"live\" class=\"stale\" hidden>reconnecting…</span><span id=\"stale\" class=\"stale\" hidden>updated; <button type=\"button\" class=\"uk-btn\" id=\"reload\">reload</button></span><uk-segmented id=\"theme\" class=\"uk-segmented theme\" aria-label=\"Theme\"><label><input type=\"radio\" name=\"theme\" value=\"auto\" checked>Auto</label><label><input type=\"radio\" name=\"theme\" value=\"dark\">Dark</label><label><input type=\"radio\" name=\"theme\" value=\"light\">Light</label></uk-segmented></div>{}<div id=\"auth\" class=\"auth\"></div></header>",
+        "<header><div class=\"scope\">{}</div><h1 class=\"headline\">{}</h1><div class=\"meta\">{}{}{}<span id=\"live\" class=\"stale\" hidden>reconnecting…</span><span id=\"stale\" class=\"stale\" hidden>updated; <button type=\"button\" class=\"uk-btn\" id=\"reload\">reload</button></span></div><div id=\"auth\" class=\"auth\"></div></header>{}",
         esc(scope),
         esc(&headline),
         super::attention::badge(needs),
@@ -1142,9 +1142,8 @@ fn page_at(
                 .unwrap_or_else(|| s(doc, "at"))
         ),
         gh_note,
-        status::policy(status)
+        super::inbox::views(&cards)
     );
-    h.push_str(&super::merge_html::bypass_head(doc));
     if let Some(errs) = doc
         .get("config_errors")
         .and_then(Value::as_array)
@@ -1158,7 +1157,7 @@ fn page_at(
     }
     let _ = write!(
         h,
-        "<section><h2>For you <span class=\"count\">{}</span></h2>",
+        "<div class=\"view\" id=\"view-needs\" data-in=\"needs decisions todo\"><section><h2>For you <span class=\"count\">{}</span></h2>",
         cards.len()
     );
     if cards.is_empty() {
@@ -1171,18 +1170,30 @@ fn page_at(
             esc(&summary(&cards))
         );
     }
-    h.push_str(&super::merge_html::merge_all(doc));
-    h.push_str(&super::merge_html::approve_all(doc));
     if !cards.is_empty() {
         h.push_str(&super::inbox::inbox(&cards, now));
         h.push_str(&super::attention::palette(&cards));
     }
-    h.push_str("</section>");
-    h.push_str(&super::queue::queue(&cards, now));
+    h.push_str("<p class=\"empty\" id=\"view-empty\" hidden></p></section></div>");
+    h.push_str("<div class=\"view\" id=\"view-prs\" data-in=\"prs\">");
+    h.push_str(&super::merge_html::merge_all(doc));
+    h.push_str(&super::merge_html::approve_all(doc));
+    let queue = super::queue::queue(&cards, now);
+    if queue.is_empty() {
+        h.push_str("<p class=\"empty\">No PRs are waiting on you.</p>");
+    }
+    h.push_str(&queue);
+    h.push_str("</div><div class=\"view\" id=\"view-more\" data-in=\"more\">");
+    let _ = write!(
+        h,
+        "<section class=\"settings-bar\"><h2>Settings</h2><div id=\"account\" class=\"auth\"></div>{}<uk-segmented id=\"theme\" class=\"uk-segmented theme\" aria-label=\"Theme\"><label><input type=\"radio\" name=\"theme\" value=\"auto\" checked>Auto</label><label><input type=\"radio\" name=\"theme\" value=\"dark\">Dark</label><label><input type=\"radio\" name=\"theme\" value=\"light\">Light</label></uk-segmented>{}</section>",
+        status::policy(status),
+        super::merge_html::bypass_head(doc)
+    );
     h.push_str(&super::attention::feed(status));
     let _ = write!(
         h,
-        "<section><details class=\"uk-disclosure fold\" data-key=\"sec:merged\" open><summary>{CHEVRON}<h2>Merged and decided <span class=\"count\">{}</span></h2></summary><p class=\"muted\">since {}</p><ul class=\"list\">",
+        "<section><details class=\"uk-disclosure fold\" data-key=\"sec:merged\"><summary>{CHEVRON}<h2>Merged and decided <span class=\"count\">{}</span></h2></summary><p class=\"muted\">since {}</p><ul class=\"list\">",
         merged.len(),
         when(doc, "merged_since")
     );
@@ -1194,7 +1205,7 @@ fn page_at(
     h.push_str(&agent_merged_html(doc));
     h.push_str(&status::before_domains(status));
     if !domains.is_empty() {
-        let _ = write!(h, "<section><details class=\"uk-disclosure fold\" data-key=\"sec:domains\" open><summary>{CHEVRON}<h2>With the domains</h2></summary>");
+        let _ = write!(h, "<section><details class=\"uk-disclosure fold\" data-key=\"sec:domains\"><summary>{CHEVRON}<h2>With the domains</h2></summary>");
         for d in &domains {
             let name = d
                 .get("domain")
@@ -1215,7 +1226,7 @@ fn page_at(
         h.push_str("</details></section>");
     }
     h.push_str(&status::after_domains(status));
-    h.push_str("</main></body></html>");
+    h.push_str("</div></main></body></html>");
     h
 }
 

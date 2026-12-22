@@ -250,9 +250,11 @@
     return d;
   }
   function renderAuth() {
-    const box = $("#auth");
-    if (!box) return;
-    box.replaceChildren();
+    // What to do to act stays at the top of every tab; the signed-in account is a setting.
+    const top = $("#auth"), account = $("#account");
+    if (!top) return;
+    for (const b of [top, account]) if (b) b.replaceChildren();
+    const box = (me && me.session && me.can_answer && account) || top;
     const add = (e) => box.appendChild(e);
     if (!me || !me.login) {
       add(el("span", {}, "Open this page through its tailnet address to act on it."));
@@ -779,6 +781,78 @@
       b.replaceChildren(el("b", {}, String(n)), n === 1 ? b.dataset.one : b.dataset.many);
     }
   }
+  // One tab at a time: Needs you has every card, Decisions and To-do are the same list filtered,
+  // PRs is the review queue, and More is the rest. The tab is the URL's hash, so Back and a link
+  // to a card work. Without this script every tab's content shows, one under the other.
+  const VIEWS = ["needs", "decisions", "prs", "todo", "more"];
+  const QUEUE = { decisions: "decision", todo: "todo" };
+  const NONE = { needs: "Nothing needs you.", decisions: "No decisions are waiting on you.", todo: "No tasks are waiting on you." };
+  let view = "needs";
+  const inView = (r) => !QUEUE[view] || r.dataset.queue === QUEUE[view];
+  function countViews() {
+    const list = $("#inbox");
+    const gone = clearedMap();
+    const rows = list ? [...list.querySelectorAll(".uk-session")].filter((r) => !r.hidden && !gone[r.dataset.id]) : [];
+    const needs = rows.filter((r) => r.hasAttribute("data-needs"));
+    const n = { needs: needs.length };
+    for (const [v, q] of [...Object.entries(QUEUE), ["prs", "pr"]]) n[v] = needs.filter((r) => r.dataset.queue === q).length;
+    for (const b of document.querySelectorAll("[data-view-count]")) {
+      const c = n[b.dataset.viewCount];
+      if (c === undefined) continue;
+      if (b.textContent !== String(c)) b.textContent = String(c);
+      b.toggleAttribute("data-some", c > 0);
+    }
+    const none = $("#view-empty");
+    if (none && list) {
+      none.hidden = !NONE[view] || rows.some(inView);
+      none.textContent = NONE[view] || "";
+    }
+  }
+  function showView(name) {
+    const list = $("#inbox");
+    if (name !== view && list && list.closePeek) list.closePeek();
+    view = name;
+    $("main").dataset.view = name;
+    for (const v of document.querySelectorAll(".view")) v.hidden = !v.dataset.in.split(" ").includes(name);
+    for (const a of document.querySelectorAll("[data-view-link]")) {
+      if (a.dataset.viewLink === name) a.setAttribute("aria-current", "page");
+      else a.removeAttribute("aria-current");
+    }
+    if (list && list.numberRows) {
+      const first = list.visibleRows()[0];
+      if (first && list.select) list.select(first.dataset.id, false);
+      list.numberRows();
+    }
+    countViews();
+  }
+  /** Shows the tab the hash names, or the one holding the element it names, opened. */
+  function followHash(first) {
+    let id = location.hash.slice(1);
+    try { id = decodeURIComponent(id); } catch (_) {}
+    const at = VIEWS.includes(id) ? null : id && document.getElementById(id);
+    const home = at && at.closest(".view");
+    showView(home ? home.dataset.in.split(" ")[0] : VIEWS.includes(id) ? id : "needs");
+    if (at) {
+      const d = at.matches("details") ? at : at.querySelector("details");
+      if (d) d.open = true;
+      at.scrollIntoView({ block: "start" });
+    } else if (!first) window.scrollTo(0, 0);
+  }
+  function setupViews() {
+    if (!$("#views")) return;
+    const list = $("#inbox");
+    if (list && list.visibleRows) {
+      const all = list.visibleRows.bind(list);
+      list.visibleRows = () => all().filter(inView);
+    }
+    window.addEventListener("hashchange", () => followHash(false));
+    // Tapping the open tab again goes to its top, as phone apps do.
+    $("#views").addEventListener("click", (e) => {
+      const a = e.target.closest("[data-view-link]");
+      if (a && a.hash === location.hash) window.scrollTo(0, 0);
+    });
+    followHash(true);
+  }
   function setupInbox() {
     holdOnPhone();
     const list = $("#inbox");
@@ -900,7 +974,10 @@
     list.addEventListener("click", (e) => {
       const row = e.target.closest(".uk-session");
       if (!row || e.target.closest(".uk-peek, button, a")) return;
-      if (row.hasAttribute("data-peek")) list.closePeek();
+      // A PR's card is in its own tab, so its row goes straight there.
+      const pr = $(".uk-peek__more a", row);
+      if (pr) location.hash = pr.hash;
+      else if (row.hasAttribute("data-peek")) list.closePeek();
       else list.openPeek(row);
     });
     list.addEventListener("uk-answer", (e) => {
@@ -940,6 +1017,7 @@
         badge.textContent = String(n);
         badge.setAttribute("aria-label", n + " need you");
       }
+      countViews();
     }
     if (list) new MutationObserver(update).observe(list, { subtree: true, childList: true, attributes: true, attributeFilter: ["hidden"] });
     if (list) for (const ev of ["uk-clear", "uk-undo"]) list.addEventListener(ev, () => setTimeout(update));
@@ -952,6 +1030,10 @@
     palette.addEventListener("uk-command", (e) => {
       const row = rowOf(list, e.detail.id);
       if (!row) return;
+      const pr = $(".uk-peek__more a", row);
+      if (pr) { location.hash = pr.hash; return; }
+      if (!inView(row) || view === "prs" || view === "more") location.hash = "needs";
+      showView(view === "prs" || view === "more" || !inView(row) ? "needs" : view);
       row.scrollIntoView({ block: "center" });
       list.openPeek(row);
       row.focus();
@@ -1036,10 +1118,11 @@
   document.addEventListener("DOMContentLoaded", () => {
     setupTheme();
     restoreOpen();
-    restoreScroll();
     renderNotices();
     setupInbox();
     setupAttention();
+    setupViews();
+    restoreScroll();
     tick();
     setInterval(tick, 30000);
     if ($("#tabs")) setInterval(tabCounts, 30000);
