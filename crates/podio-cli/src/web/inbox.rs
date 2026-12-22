@@ -605,4 +605,14 @@ mod tests {
         let post = at + js[at..].find("await post(path, body)").unwrap();
         assert!(at < gate && gate < post, "the hold gates before a post");
     }
+
+    #[test]
+    fn the_page_orders_the_list_through_the_kit_and_takes_a_held_key_as_one_press() {
+        let js = super::super::render::JS;
+        assert!(js.contains("list.compare = "));
+        assert!(!js.contains("list.regroup = "), "the kit isn't patched");
+        let held = js.find("if (e.repeat) return;").unwrap();
+        let press = held + js[held..].find("b.click();").unwrap();
+        assert!(press - held < 700, "checked in the number-key handler");
+    }
 }
