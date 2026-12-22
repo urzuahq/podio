@@ -2111,6 +2111,12 @@ fn the_github_app_lists_only_pages_the_person_may_act_on() {
         )
         .unwrap();
     }
+    e.ok_in("w", &["note", "start"]);
+    e.edit_in("w", |st| {
+        st.meta.insert("answerers".into(), json!([ME]));
+    });
+    let old = json!({"url": format!("{ORIGIN}:3/")});
+    fs::write(e.dir.join("state/w/.orch.json"), old.to_string()).unwrap();
     let (s, mut a) = signed_in(&e);
     let r = s.post(
         "/github/register",
@@ -2121,7 +2127,8 @@ fn the_github_app_lists_only_pages_the_person_may_act_on() {
         m["callback_urls"],
         json!([
             format!("{ORIGIN}/github/callback"),
-            format!("{ORIGIN}:1/github/callback")
+            format!("{ORIGIN}:1/github/callback"),
+            format!("{ORIGIN}:3/github/callback")
         ]),
         "{m}"
     );
