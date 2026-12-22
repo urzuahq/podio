@@ -63,6 +63,21 @@ esac
 exit 2
 "#;
 
+/// Answers as GitHub's sign-in endpoints do, and keeps what it was sent: its arguments and stdin.
+const FAKE_CURL: &str = r#"#!/bin/sh
+d="$FAKE_GH_DIR"
+echo "$*" >> "$d/curl.args"
+in=$(cat)
+printf '%s\n' "$in" >> "$d/curl.stdin"
+[ -e "$d/curl.fail" ] && { echo "curl: (6) no network" >&2; exit 6; }
+case "$in" in
+  *app-manifests*) echo '{"client_id":"Iv1.app","slug":"podio-page-1","client_secret":"app-secret","pem":"PRIVATE-KEY","webhook_secret":null}' ;;
+  *api.github.com/user*) echo '{"login":"Me"}' ;;
+  *refresh_token*) [ -e "$d/refresh.fail" ] && echo '{"error":"bad_refresh_token","error_description":"The refresh token is invalid."}' || echo '{"access_token":"ghu_second","expires_in":28800,"refresh_token":"ghr_second","refresh_token_expires_in":15897600}' ;;
+  *) echo "{\"access_token\":\"ghu_first\",\"expires_in\":$(cat "$d/ttl" 2>/dev/null || echo 28800),\"refresh_token\":\"ghr_first\",\"refresh_token_expires_in\":15897600}" ;;
+esac
+"#;
+
 const FAKE_T3: &str = r#"#!/bin/sh
 d="$FAKE_GH_DIR"
 body=$(cat)
@@ -101,7 +116,12 @@ impl Env {
         for sub in ["bin", "gh", "home", "state", "tmp"] {
             fs::create_dir_all(dir.join(sub)).unwrap();
         }
-        for (name, body) in [("gh", FAKE_GH), ("t3", FAKE_T3), ("ssh", FAKE_SSH)] {
+        for (name, body) in [
+            ("gh", FAKE_GH),
+            ("t3", FAKE_T3),
+            ("ssh", FAKE_SSH),
+            ("curl", FAKE_CURL),
+        ] {
             let bin = dir.join("bin").join(name);
             fs::write(&bin, body).unwrap();
             fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
@@ -1856,6 +1876,223 @@ fn approve_at_a_head_already_approved_by_this_login_posts_no_second_review() {
     assert_eq!(r.body["already"], true, "{}", r.text);
     let calls = e.gh_calls();
     assert!(!calls.contains("event=APPROVE"), "{calls}");
+}
+
+/// `base64url` of 32 bytes, as a passkey's PRF extension answers.
+const PRF: &str = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc";
+
+/// `body` with a fresh step-up that also carries what the passkey's PRF extension gave.
+fn step_up_prf(
+    s: &Server,
+    a: &mut WebauthnAuthenticator<SoftPasskey>,
+    path: &str,
+    body: &Value,
+) -> Value {
+    let mut b = s.step_up(a, path, body);
+    b["stepup"]["prf"] = json!(PRF);
+    b
+}
+
+fn state_in(url: &str) -> String {
+    let q = url.split("state=").nth(1).unwrap();
+    q.split('&').next().unwrap().to_string()
+}
+
+/// Registers the App and signs in to GitHub, as the page's buttons do.
+fn github_sign_in(s: &Server, a: &mut WebauthnAuthenticator<SoftPasskey>) {
+    let r = s.post(
+        "/github/register",
+        step_up_prf(s, a, "/github/register", &json!({})),
+    );
+    assert_eq!(r.status, 200, "{}", r.text);
+    let m: Value = serde_json::from_str(r.body["manifest"].as_str().unwrap()).unwrap();
+    assert_eq!(m["redirect_url"], format!("{ORIGIN}/github/callback"));
+    let body = json!({"state": state_in(r.body["action"].as_str().unwrap()), "code": "reg1"});
+    let r = s.post("/github/finish", step_up_prf(s, a, "/github/finish", &body));
+    assert_eq!(r.status, 200, "{}", r.text);
+    let next = r.body["next"].as_str().unwrap();
+    assert!(
+        next.starts_with("https://github.com/login/oauth/authorize?client_id=Iv1.app&"),
+        "{next}"
+    );
+    let body = json!({"state": state_in(next), "code": "in1"});
+    let r = s.post("/github/finish", step_up_prf(s, a, "/github/finish", &body));
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert_eq!(r.body["signed_in"], "me", "{}", r.text);
+    let r = s.post("/github/finish", step_up_prf(s, a, "/github/finish", &body));
+    assert_eq!(r.status, 409, "a trip is single use: {}", r.text);
+}
+
+fn tokens_used(e: &Env) -> String {
+    fs::read_to_string(e.dir.join("gh/tokens")).unwrap_or_default()
+}
+
+#[test]
+fn an_approval_runs_as_the_person_signed_in_to_github() {
+    if windowless() {
+        return;
+    }
+    let e = Env::new();
+    gate_pr(&e, HEAD, 0);
+    let (s, mut a) = signed_in(&e);
+    let card = s.card_id("pr:o/r#7");
+    assert_eq!(s.get("/whoami").body["github"]["registered"], false);
+    github_sign_in(&s, &mut a);
+    let gh = s.get("/whoami").body["github"].clone();
+    assert_eq!(
+        (&gh["signed_in"], &gh["login"]),
+        (&json!(true), &json!("me"))
+    );
+
+    let file = fs::read_to_string(e.dir.join("home/.config/podio/github.json")).unwrap();
+    let args = fs::read_to_string(e.dir.join("gh/curl.args")).unwrap();
+    let store = format!("{:?}", e.store().events(None, 0).unwrap());
+    for secret in ["app-secret", "PRIVATE-KEY", "ghu_", "ghr_", PRF] {
+        for (place, text) in [("file", &file), ("command line", &args), ("store", &store)] {
+            assert!(!text.contains(secret), "{secret} in the {place}: {text}");
+        }
+    }
+
+    let body = json!({"subject": "pr:o/r#7", "head": HEAD, "card": card});
+    let r = s.post("/approve", step_up_prf(&s, &mut a, "/approve", &body));
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert!(r.body["github_note"].is_null(), "{}", r.text);
+    let used = tokens_used(&e);
+    assert!(used.contains("ghu_first api -X"), "{used}");
+    assert!(!used.contains("none api -X"), "{used}");
+    assert!(
+        !used.contains("ghu_first pr view"),
+        "only writes use the person's token: {used}"
+    );
+}
+
+#[test]
+fn an_approval_without_the_github_secret_runs_on_the_machines_login_and_says_so() {
+    if windowless() {
+        return;
+    }
+    let e = Env::new();
+    gate_pr(&e, HEAD, 0);
+    let (s, mut a) = signed_in(&e);
+    let card = s.card_id("pr:o/r#7");
+    github_sign_in(&s, &mut a);
+    let body = json!({"subject": "pr:o/r#7", "head": HEAD, "card": card});
+
+    let r = s.post("/approve", s.step_up(&mut a, "/approve", &body));
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert!(r.text.contains("didn't unlock"), "{}", r.text);
+    assert!(!tokens_used(&e).contains("ghu_"), "{}", tokens_used(&e));
+
+    fs::write(e.dir.join("gh/token-403"), "").unwrap();
+    let r = s.post("/approve", step_up_prf(&s, &mut a, "/approve", &body));
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert!(r.text.contains("isn't installed"), "{}", r.text);
+    let used = tokens_used(&e);
+    assert!(used.contains("ghu_first api -X"), "{used}");
+    assert!(used.trim_end().ends_with("none api -X"), "{used}");
+}
+
+#[test]
+fn a_github_token_near_its_end_is_refreshed_and_a_dead_one_asks_for_a_new_sign_in() {
+    if windowless() {
+        return;
+    }
+    let e = Env::new();
+    gate_pr(&e, HEAD, 0);
+    fs::write(e.dir.join("gh/ttl"), "60").unwrap();
+    let (s, mut a) = signed_in(&e);
+    let card = s.card_id("pr:o/r#7");
+    github_sign_in(&s, &mut a);
+    let body = json!({"subject": "pr:o/r#7", "head": HEAD, "card": card});
+
+    fs::write(e.dir.join("gh/curl.fail"), "").unwrap();
+    let r = s.post("/approve", step_up_prf(&s, &mut a, "/approve", &body));
+    assert!(r.text.contains("can't reach GitHub"), "{}", r.text);
+    assert_eq!(s.get("/whoami").body["github"]["signed_in"], true);
+    fs::remove_file(e.dir.join("gh/curl.fail")).unwrap();
+
+    let file = e.dir.join("home/.config/podio/github.json");
+    let before = fs::read_to_string(&file).unwrap();
+    fs::write(e.dir.join("gh/refresh.fail"), "").unwrap();
+    let r = s.post("/approve", step_up_prf(&s, &mut a, "/approve", &body));
+    assert!(r.text.contains("sign in to GitHub again"), "{}", r.text);
+    assert_eq!(s.get("/whoami").body["github"]["signed_in"], false);
+
+    fs::write(&file, before).unwrap();
+    fs::remove_file(e.dir.join("gh/refresh.fail")).unwrap();
+    let r = s.post("/approve", step_up_prf(&s, &mut a, "/approve", &body));
+    assert!(r.body["github_note"].is_null(), "{}", r.text);
+    assert!(tokens_used(&e).contains("ghu_second api -X"));
+}
+
+#[test]
+fn a_github_sign_in_needs_the_passkey_and_a_fresh_check_for_each_merge() {
+    if windowless() {
+        return;
+    }
+    let e = Env::new();
+    gate_pr(&e, HEAD, 0);
+    e.edit(|st| {
+        st.meta.insert("page".into(), json!({"stepup_ttl": "1h"}));
+    });
+    let (s, mut a) = signed_in(&e);
+    let card = s.card_id("pr:o/r#7");
+    for path in ["/github/register", "/github/finish"] {
+        step_up_refused(&s.post(path, json!({})), path);
+    }
+    let r = s.post(
+        "/github/register",
+        s.step_up(&mut a, "/github/register", &json!({})),
+    );
+    assert_eq!(r.status, 409, "no PRF, no sign-in: {}", r.text);
+    assert!(r.text.contains("PRF"), "{}", r.text);
+
+    let r = s.post(
+        "/github/register",
+        step_up_prf(&s, &mut a, "/github/register", &json!({})),
+    );
+    let body = json!({"state": state_in(r.body["action"].as_str().unwrap()), "code": "reg1"});
+    fs::write(e.dir.join("gh/curl.fail"), "").unwrap();
+    let finish = |a: &mut _| {
+        s.post(
+            "/github/finish",
+            step_up_prf(&s, a, "/github/finish", &body),
+        )
+    };
+    let r = finish(&mut a);
+    assert_eq!(r.status, 409, "{}", r.text);
+    fs::remove_file(e.dir.join("gh/curl.fail")).unwrap();
+    let r = finish(&mut a);
+    assert_eq!(
+        r.status, 200,
+        "an unreachable GitHub can be retried: {}",
+        r.text
+    );
+    let r = s.post("/github/forget", json!({}));
+    assert_eq!(r.body["forgotten"], "podio-page-1", "{}", r.text);
+
+    github_sign_in(&s, &mut a);
+    let body = json!({"subject": "pr:o/r#7", "head": HEAD, "card": card});
+    step_up_refused(
+        &s.post("/approve", body.clone()),
+        "the window doesn't open the GitHub sign-in",
+    );
+    let r = s.post("/github/forget", json!({}));
+    assert_eq!(r.status, 200, "{}", r.text);
+    let r = s.post("/approve", body);
+    assert_eq!(r.status, 200, "without it the window counts: {}", r.text);
+}
+
+#[test]
+fn githubs_way_back_keeps_no_session_and_runs_only_the_pages_own_script() {
+    let e = Env::new();
+    let s = e.serve();
+    let r = s.get("/github/callback?code=c&state=s");
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert!(!r.text.contains("code=c"), "{}", r.text);
+    assert!(r.header("set-cookie").is_none());
+    let js = s.get("/github/callback.js");
+    assert!(js.text.contains("location.replace"), "{}", js.text);
 }
 
 fn accept_todo(e: &Env, title: &str) -> i64 {
@@ -7790,7 +8027,8 @@ fn broker_for(e: &Env, scope: &str, uid: u32) -> (std::process::Child, PathBuf) 
     (child, run)
 }
 
-/// A page served through the broker honours no step-up window (spec/page.md, The broker).
+/// A page served through the broker honours no step-up window and takes no GitHub sign-in
+/// (spec/page.md, The broker).
 fn windowless() -> bool {
     std::env::var_os("PODIO_TEST_BROKER").is_some()
 }

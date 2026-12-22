@@ -1,0 +1,872 @@
+//! Sign in with GitHub (spec/page.md): the person's own GitHub App, registered through its
+//! manifest, and a short-lived user token the page can open only with a fresh passkey check.
+//!
+//! The App's client secret and the tokens rest in `github.json` under a data key, and the data key
+//! rests wrapped by what the passkey's PRF extension returns, so the file alone opens nothing.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+use base64::Engine as _;
+use openssl::symm::{decrypt_aead, encrypt_aead, Cipher};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest as _, Sha256};
+
+use super::actions::Outcome;
+use super::auth::{b64u, random, AuthError, Files, Result, Site, StepUp};
+use super::App;
+use crate::records::clock;
+
+const FILE: &str = "github.json";
+const HOMEPAGE: &str = "https://github.com/urzuahq/podio";
+pub(super) const CALLBACK: &str = "/github/callback";
+/// GitHub gives an hour between registering an App and trading its code.
+const FLOW_TTL: Duration = Duration::from_secs(3600);
+const MAX_FLOWS: usize = 32;
+const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+/// A token this close to its end is refreshed first, so it outlives the action.
+const SPARE_SECS: i64 = 300;
+const TAG: usize = 16;
+const UNREACHED: &str = "can't reach GitHub";
+/// GitHub's limit on an App's callback URLs.
+const MAX_CALLBACKS: usize = 10;
+
+/// The actions that write to GitHub as the signed-in person.
+const AS_PERSON: [&str; 5] = [
+    "/approve",
+    "/merge",
+    "/approve-merge",
+    "/merge-batch",
+    "/approve-batch",
+];
+
+fn fail<T>(m: impl Into<String>) -> Result<T> {
+    Err(AuthError(m.into()))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Sealed {
+    n: String,
+    c: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Entry {
+    client_id: String,
+    slug: String,
+    created: String,
+    salt: String,
+    /// The data key, wrapped once for each passkey that opens it, by the passkey's short id.
+    keys: BTreeMap<String, Sealed>,
+    secret: Sealed,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    token: Option<Sealed>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    github_login: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refresh_expires: Option<i64>,
+}
+
+/// One App and sign-in for each login of the page.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Doc {
+    #[serde(default)]
+    logins: BTreeMap<String, Entry>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Tokens {
+    access: String,
+    expires: i64,
+    refresh: String,
+}
+
+/// The data key and what a passkey's PRF wraps it with never leave memory.
+type Key = [u8; 32];
+
+fn seal(key: &Key, about: &str, plain: &[u8]) -> Result<Sealed> {
+    let nonce = random(12)?;
+    let mut tag = [0u8; TAG];
+    let mut c = encrypt_aead(
+        Cipher::aes_256_gcm(),
+        key,
+        Some(&nonce),
+        about.as_bytes(),
+        plain,
+        &mut tag,
+    )
+    .map_err(|e| AuthError(format!("can't seal {about}: {e}")))?;
+    c.extend_from_slice(&tag);
+    Ok(Sealed {
+        n: b64u(&nonce),
+        c: b64u(&c),
+    })
+}
+
+fn open(key: &Key, about: &str, s: &Sealed) -> Result<Vec<u8>> {
+    let bad = || AuthError("this passkey doesn't open the saved GitHub sign-in".into());
+    let nonce = B64.decode(&s.n).map_err(|_| bad())?;
+    let c = B64.decode(&s.c).map_err(|_| bad())?;
+    if nonce.len() != 12 || c.len() < TAG {
+        return Err(bad());
+    }
+    let (c, tag) = c.split_at(c.len() - TAG);
+    decrypt_aead(
+        Cipher::aes_256_gcm(),
+        key,
+        Some(&nonce),
+        about.as_bytes(),
+        c,
+        tag,
+    )
+    .map_err(|_| bad())
+}
+
+fn about(login: &str, client_id: &str, what: &str) -> String {
+    format!("podio github v1|{login}|{client_id}|{what}")
+}
+
+fn wrap_key(prf: &Key, salt: &str) -> Key {
+    let mut h = Sha256::new();
+    h.update(b"podio github wrap v1\0");
+    h.update(salt.as_bytes());
+    h.update([0]);
+    h.update(prf);
+    h.finalize().into()
+}
+
+/// What the page asks the passkey's PRF extension to evaluate. Public: the output is what's secret,
+/// and each passkey gives its own.
+pub(super) fn prf_input() -> String {
+    b64u(&Sha256::digest(b"podio github prf v1"))
+}
+
+/// The PRF output sent with a step-up, taken out of it so nothing downstream can log it.
+pub(super) fn take_prf(stepup: Option<&mut Value>) -> Option<Key> {
+    let v = stepup?.as_object_mut()?.remove("prf")?;
+    B64.decode(v.as_str()?).ok()?.try_into().ok()
+}
+
+impl Entry {
+    fn data_key(&self, login: &str, passkey: &str, prf: &Key) -> Result<Key> {
+        let Some(wrapped) = self.keys.get(passkey) else {
+            return fail("another passkey holds the GitHub sign-in: use that one, or sign out of GitHub and set it up again");
+        };
+        let what = about(login, &self.client_id, "key");
+        open(&wrap_key(prf, &self.salt), &what, wrapped)?
+            .try_into()
+            .map_err(|_| AuthError("the saved GitHub key has the wrong length".into()))
+    }
+
+    fn secret(&self, login: &str, key: &Key) -> Result<String> {
+        let plain = open(key, &about(login, &self.client_id, "secret"), &self.secret)?;
+        String::from_utf8(plain).map_err(|_| AuthError("the saved GitHub secret isn't text".into()))
+    }
+
+    fn tokens(&self, login: &str, key: &Key) -> Result<Tokens> {
+        let Some(t) = &self.token else {
+            return fail("not signed in to GitHub");
+        };
+        let plain = open(key, &about(login, &self.client_id, "token"), t)?;
+        serde_json::from_slice(&plain)
+            .map_err(|_| AuthError("the saved GitHub token is not valid".into()))
+    }
+
+    fn keep(&mut self, login: &str, key: &Key, t: &Tokens, refresh_expires: i64) -> Result<()> {
+        let plain = serde_json::to_vec(t).map_err(|e| AuthError(e.to_string()))?;
+        self.token = Some(seal(key, &about(login, &self.client_id, "token"), &plain)?);
+        self.refresh_expires = Some(refresh_expires);
+        Ok(())
+    }
+}
+
+/// A trip to GitHub in progress, by its `state`: single use, for the session that started it.
+struct Flow {
+    register: bool,
+    session: String,
+    login: String,
+    redirect: String,
+    verifier: String,
+    expires: Instant,
+}
+
+#[derive(Default)]
+pub(crate) struct Flows(Mutex<HashMap<String, Flow>>);
+
+impl std::fmt::Debug for Flows {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Flows")
+    }
+}
+
+impl Flows {
+    fn start(
+        &self,
+        register: bool,
+        session: &str,
+        login: &str,
+        site: &Site,
+    ) -> Result<(String, String)> {
+        let state = b64u(&random(24)?);
+        let verifier = b64u(&random(32)?);
+        let mut m = self
+            .0
+            .lock()
+            .map_err(|_| AuthError("GitHub sign-in state is poisoned".into()))?;
+        let now = Instant::now();
+        m.retain(|_, f| f.expires > now);
+        if m.len() >= MAX_FLOWS {
+            if let Some(k) = m
+                .iter()
+                .min_by_key(|(_, f)| f.expires)
+                .map(|(k, _)| k.clone())
+            {
+                m.remove(&k);
+            }
+        }
+        m.insert(
+            state.clone(),
+            Flow {
+                register,
+                session: super::auth::csrf_for(session),
+                login: login.to_string(),
+                redirect: format!("{}{CALLBACK}", site.origin_text()),
+                verifier: verifier.clone(),
+                expires: now + FLOW_TTL,
+            },
+        );
+        Ok((state, verifier))
+    }
+
+    fn put_back(&self, state: &str, flow: Flow) {
+        if let Ok(mut m) = self.0.lock() {
+            m.insert(state.to_string(), flow);
+        }
+    }
+
+    fn take(&self, state: &str, session: &str, login: &str) -> Result<Flow> {
+        let f = self
+            .0
+            .lock()
+            .map_err(|_| AuthError("GitHub sign-in state is poisoned".into()))?
+            .remove(state);
+        let Some(f) = f.filter(|f| f.expires > Instant::now()) else {
+            return fail("this GitHub sign-in has expired or was already used; start it again");
+        };
+        if f.login != login || f.session != super::auth::csrf_for(session) {
+            return fail("this GitHub sign-in was started from another session; start it again");
+        }
+        Ok(f)
+    }
+}
+
+/// One POST or GET through `curl`, which reads the URL, headers and body from stdin, so no secret
+/// is in a command line other processes can list.
+fn call(url: &str, bearer: Option<&str>, body: Option<&Value>) -> Result<Value> {
+    use std::fmt::Write as _;
+    let q = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
+    if [Some(url), bearer]
+        .into_iter()
+        .flatten()
+        .any(|s| s.chars().any(char::is_control))
+    {
+        return fail("GitHub sent a value that isn't plain text");
+    }
+    let mut cfg = format!(
+        "url = {}\nheader = \"Accept: application/json\"\nheader = \"User-Agent: podio\"\n",
+        q(url)
+    );
+    if let Some(t) = bearer {
+        let _ = writeln!(cfg, "header = {}", q(&format!("Authorization: Bearer {t}")));
+    }
+    if let Some(b) = body {
+        let _ = writeln!(
+            cfg,
+            "header = \"Content-Type: application/json\"\ndata-raw = {}",
+            q(&b.to_string())
+        );
+    }
+    let mut cmd = std::process::Command::new("curl");
+    // -q comes first: a ~/.curlrc could otherwise log or redirect the request.
+    cmd.args(["-q", "-sS", "--proto", "=https", "-m", "25", "-K", "-"]);
+    let (ok, so, se) =
+        crate::records::github::run_bounded_input(cmd, HTTP_TIMEOUT, Some(cfg.into_bytes()));
+    if !ok {
+        return fail(format!("{UNREACHED}: {se}"));
+    }
+    let v: Value = serde_json::from_str(&so)
+        .map_err(|_| AuthError("GitHub's answer isn't JSON; try again".into()))?;
+    if let Some(e) = v.get("error").and_then(Value::as_str) {
+        let why = v
+            .get("error_description")
+            .and_then(Value::as_str)
+            .unwrap_or(e);
+        return fail(format!("GitHub refused: {why} ({e})"));
+    }
+    Ok(v)
+}
+
+fn field(v: &Value, k: &str) -> Result<String> {
+    match v.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        Some(s) => Ok(s.to_string()),
+        None => {
+            let why = v.get("message").and_then(Value::as_str).unwrap_or_default();
+            fail(format!("GitHub's answer has no {k}. {why}").trim())
+        }
+    }
+}
+
+/// The tokens in GitHub's answer, and when the refresh token ends. One that never expires is
+/// refused: a short life is what this sign-in is for.
+fn tokens_in(v: &Value, now: i64) -> Result<(Tokens, i64)> {
+    let access = field(v, "access_token")?;
+    let (Some(ttl), Some(refresh), Some(rttl)) = (
+        v.get("expires_in").and_then(Value::as_i64),
+        v.get("refresh_token").and_then(Value::as_str),
+        v.get("refresh_token_expires_in").and_then(Value::as_i64),
+    ) else {
+        return fail("GitHub gave a token that never expires, so podio didn't keep it: turn on expiring user tokens in the App's settings, then sign in again");
+    };
+    Ok((
+        Tokens {
+            access,
+            expires: now + ttl,
+            refresh: refresh.to_string(),
+        },
+        now + rttl,
+    ))
+}
+
+const TOKEN_URL: &str = "https://github.com/login/oauth/access_token";
+
+fn plain_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 200
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// Every page address on this machine, this one first: one App serves them all.
+fn callbacks(app: &App, site: &Site) -> Vec<String> {
+    let mut all = vec![site.origin_text()];
+    all.extend(app.origins.iter().map(Site::origin_text));
+    all.extend(crate::machine::status::recorded_origins());
+    let mut seen = Vec::new();
+    for o in all {
+        let u = format!("{}{CALLBACK}", o.trim_end_matches('/'));
+        if u.starts_with("https://") && !seen.contains(&u) {
+            seen.push(u);
+        }
+    }
+    seen.truncate(MAX_CALLBACKS);
+    seen
+}
+
+fn manifest(app: &App, site: &Site) -> Result<Value> {
+    let tail: String = random(4)?.iter().map(|b| format!("{b:02x}")).collect();
+    Ok(json!({
+        "name": format!("podio page {tail}"),
+        "url": HOMEPAGE,
+        "description": "Merges and approves pull requests as you, from your own podio page.",
+        "redirect_url": format!("{}{CALLBACK}", site.origin_text()),
+        "callback_urls": callbacks(app, site),
+        // A private App can only be installed on the account that owns it, not on its other orgs.
+        "public": true,
+        "default_events": [],
+        "default_permissions": {
+            "metadata": "read",
+            "contents": "write",
+            "pull_requests": "write",
+            "workflows": "write",
+            "actions": "write",
+            "checks": "read",
+            "statuses": "read"
+        }
+    }))
+}
+
+fn sign_in_url(client_id: &str, redirect: &str, state: &str, verifier: &str) -> Result<String> {
+    let mut u = webauthn_rs::prelude::Url::parse("https://github.com/login/oauth/authorize")
+        .map_err(|e| AuthError(e.to_string()))?;
+    u.query_pairs_mut()
+        .append_pair("client_id", client_id)
+        .append_pair("redirect_uri", redirect)
+        .append_pair("state", state)
+        .append_pair("scope", "offline_access")
+        .append_pair("code_challenge", &b64u(&Sha256::digest(verifier)))
+        .append_pair("code_challenge_method", "S256");
+    Ok(u.to_string())
+}
+
+fn load(files: &Files, login: &str) -> Result<Option<Entry>> {
+    Ok(files.read::<Doc>(FILE)?.logins.remove(login))
+}
+
+fn store(files: &Files, login: &str, entry: Option<Entry>) -> Result<()> {
+    let mut doc = files.read::<Doc>(FILE)?;
+    match entry {
+        Some(e) => doc.logins.insert(login.to_string(), e),
+        None => doc.logins.remove(login),
+    };
+    files.write(FILE, &doc)
+}
+
+/// Whether `login` has a GitHub sign-in to open, so its merges and approvals ask for the passkey.
+pub(super) fn signed_in(app: &App, login: &str) -> bool {
+    load(&app.auth.files, login).is_ok_and(|e| e.is_some_and(|e| e.token.is_some()))
+}
+
+/// Whether the step-up for `path` should also ask the passkey for its PRF output.
+pub(super) fn wants_prf(app: &App, login: &str, path: &str) -> bool {
+    super::auth::GITHUB_STEP_UP.contains(&path)
+        || AS_PERSON.contains(&path) && signed_in(app, login)
+}
+
+pub(super) fn acts_as_person(app: &App, login: &str, path: &str) -> bool {
+    AS_PERSON.contains(&path) && signed_in(app, login)
+}
+
+/// What `/whoami` says about the GitHub sign-in.
+pub(super) fn who(app: &App, login: Option<&str>, now: i64) -> Value {
+    if super::broker::enabled() {
+        return Value::Null;
+    }
+    let entry = login.and_then(|l| load(&app.auth.files, l).ok().flatten());
+    let live = |e: &Entry| e.token.is_some() && e.refresh_expires.is_some_and(|t| t > now);
+    match entry {
+        None => json!({"registered": false, "signed_in": false}),
+        Some(e) => json!({
+            "registered": true,
+            "signed_in": live(&e),
+            "login": e.github_login,
+            "until": e.refresh_expires.map(clock::iso),
+            "install": format!("https://github.com/apps/{}/installations/new", e.slug),
+        }),
+    }
+}
+
+/// A removed passkey opens the sign-in no more; one that nothing opens is dropped.
+pub(super) fn passkey_removed(files: &Files, passkey: &str) {
+    let gone = (|| {
+        let _l = files.lock_named(".github.lock")?;
+        let mut doc = files.read::<Doc>(FILE)?;
+        if !doc.logins.values().any(|e| e.keys.contains_key(passkey)) {
+            return Ok(());
+        }
+        for e in doc.logins.values_mut() {
+            e.keys.remove(passkey);
+        }
+        doc.logins.retain(|_, e| !e.keys.is_empty());
+        files.write(FILE, &doc)
+    })();
+    if let Err(e) = gone {
+        eprintln!("podio serve: can't drop the passkey from the GitHub sign-in: {e}");
+    }
+}
+
+/// The person's GitHub token for one confirmed action, refreshed when it is about to end; None
+/// when they have no GitHub sign-in.
+fn token_for(
+    files: &Files,
+    login: &str,
+    passkey: &str,
+    prf: Option<&Key>,
+    now: i64,
+) -> Result<Option<(String, String)>> {
+    let _l = files.lock_named(".github.lock")?;
+    let Some(mut e) = load(files, login)?.filter(|e| e.token.is_some()) else {
+        return Ok(None);
+    };
+    let Some(prf) = prf else {
+        return fail("this browser didn't unlock the GitHub sign-in");
+    };
+    let key = e.data_key(login, passkey, prf)?;
+    let who = e.github_login.clone().unwrap_or_default();
+    let t = e.tokens(login, &key)?;
+    if t.expires - SPARE_SECS > now {
+        return Ok(Some((t.access, who)));
+    }
+    let got = call(
+        TOKEN_URL,
+        None,
+        Some(&json!({
+            "client_id": e.client_id,
+            "client_secret": e.secret(login, &key)?,
+            "grant_type": "refresh_token",
+            "refresh_token": t.refresh,
+        })),
+    );
+    let got = match got {
+        Err(x) if x.0.contains("(bad_refresh_token)") => {
+            e.token = None;
+            e.refresh_expires = None;
+            store(files, login, Some(e))?;
+            return fail("the GitHub sign-in ended; sign in to GitHub again");
+        }
+        r => r?,
+    };
+    let (t, until) = tokens_in(&got, now)?;
+    e.keep(login, &key, &t, until)?;
+    store(files, login, Some(e))?;
+    Ok(Some((t.access, who)))
+}
+
+/// Runs `act` as the person on GitHub when they are signed in there and have just used their
+/// passkey. Otherwise it runs on this machine's own `gh` login, and the answer says why.
+pub(super) fn acting(
+    app: &App,
+    login: &str,
+    path: &str,
+    su: Option<&StepUp>,
+    prf: Option<&Key>,
+    now: i64,
+    act: impl FnOnce() -> Outcome,
+) -> Outcome {
+    let fresh = su.filter(|s| s.window_at.is_none() && AS_PERSON.contains(&path));
+    let Some(su) = fresh.filter(|_| !super::broker::enabled()) else {
+        return act();
+    };
+    let (person, mut note) = match token_for(&app.auth.files, login, &su.credential, prf, now) {
+        Ok(p) => (p, None),
+        Err(e) => (None, Some(e.0)),
+    };
+    let (status, mut out) = match person {
+        Some((token, who)) => {
+            let person = crate::records::github::act_as(token, who);
+            let r = act();
+            note = person.note();
+            r
+        }
+        None => act(),
+    };
+    if let (Some(n), Some(o)) = (note, out.as_object_mut()) {
+        eprintln!("podio serve: {path} by {login}: used this machine's gh login: {n}");
+        o.insert(
+            "github_note".into(),
+            json!(format!("Used this machine's GitHub login: {n}")),
+        );
+    }
+    (status, out)
+}
+
+/// The caller's request, checked: a live session, and a fresh step-up where the path needs one.
+pub(super) struct Caller<'a> {
+    pub site: &'a Site,
+    pub login: &'a str,
+    pub session: &'a str,
+    pub step_up: Option<&'a StepUp>,
+    pub prf: Option<&'a Key>,
+    pub now: i64,
+}
+
+/// The `/github/*` POSTs.
+pub(super) fn route(app: &App, path: &str, body: &Value, c: &Caller<'_>) -> Outcome {
+    if super::broker::enabled() {
+        return (
+            409,
+            json!({"error": "a page served through the broker takes no GitHub sign-in"}),
+        );
+    }
+    let r = match path {
+        "/github/register" => register(app, c),
+        "/github/start" => start(app, c),
+        "/github/finish" => finish(app, body, c),
+        "/github/forget" => forget(app, c),
+        _ => return (404, json!({"error": "not found"})),
+    };
+    match r {
+        Ok(v) => (200, v),
+        Err(e) => (409, json!({"error": e.0})),
+    }
+}
+
+fn unlocked<'a>(c: &Caller<'a>) -> Result<(&'a str, &'a Key)> {
+    match (c.step_up, c.prf) {
+        (Some(su), Some(prf)) => Ok((su.credential.as_str(), prf)),
+        _ => fail("this passkey can't lock a secret here (no PRF support), so podio won't keep a GitHub sign-in with it: update the browser, or add a passkey that can"),
+    }
+}
+
+fn register(app: &App, c: &Caller<'_>) -> Result<Value> {
+    // An App registered with a passkey that can't lock its secret would be left on GitHub unused.
+    unlocked(c)?;
+    if load(&app.auth.files, c.login)?.is_some() {
+        return fail("a GitHub App is already set up; remove it here first");
+    }
+    let (state, _) = app.auth.github.start(true, c.session, c.login, c.site)?;
+    Ok(json!({
+        "action": format!("https://github.com/settings/apps/new?state={state}"),
+        "manifest": manifest(app, c.site)?.to_string(),
+    }))
+}
+
+fn start(app: &App, c: &Caller<'_>) -> Result<Value> {
+    let Some(e) = load(&app.auth.files, c.login)? else {
+        return fail("no GitHub App is set up yet");
+    };
+    let (state, verifier) = app.auth.github.start(false, c.session, c.login, c.site)?;
+    let redirect = format!("{}{CALLBACK}", c.site.origin_text());
+    Ok(json!({"next": sign_in_url(&e.client_id, &redirect, &state, &verifier)?}))
+}
+
+fn finish(app: &App, body: &Value, c: &Caller<'_>) -> Result<Value> {
+    let (passkey, prf) = unlocked(c)?;
+    let of = |k: &str| body.get(k).and_then(Value::as_str).unwrap_or_default();
+    let (state, code) = (of("state"), of("code"));
+    if !plain_id(state) || !plain_id(code) {
+        return fail("GitHub's return address is incomplete; start again");
+    }
+    let flow = app.auth.github.take(state, c.session, c.login)?;
+    let r = if flow.register {
+        registered(app, c, code, passkey, prf)
+    } else {
+        signed(app, c, &flow, code, passkey, prf)
+    };
+    // GitHub never saw the code, which it gives out once, so the same trip can be finished again.
+    if r.as_ref().is_err_and(|e| e.0.starts_with(UNREACHED)) {
+        app.auth.github.put_back(state, flow);
+    }
+    r
+}
+
+fn registered(app: &App, c: &Caller<'_>, code: &str, passkey: &str, prf: &Key) -> Result<Value> {
+    let v = call(
+        &format!("https://api.github.com/app-manifests/{code}/conversions"),
+        None,
+        Some(&json!({})),
+    )?;
+    let e = new_entry(&v, c.login, passkey, prf, c.now)?;
+    let slug = e.slug.clone();
+    {
+        let _l = app.auth.files.lock_named(".github.lock")?;
+        store(&app.auth.files, c.login, Some(e))?;
+    }
+    log(app, c, "app", &Value::Null, &json!(slug));
+    start(app, c)
+}
+
+/// The entry for a new App. Its private key and webhook secret are dropped: podio acts as the
+/// person, never as the App.
+fn new_entry(v: &Value, login: &str, passkey: &str, prf: &Key, now: i64) -> Result<Entry> {
+    let client_id = field(v, "client_id")?;
+    let slug = field(v, "slug")?;
+    let secret = field(v, "client_secret")?;
+    if !plain_id(&client_id) || !plain_id(&slug) {
+        return fail("GitHub's answer names the App in a form podio doesn't know");
+    }
+    let key: Key = random(32)?
+        .try_into()
+        .map_err(|_| AuthError("no random key".into()))?;
+    let salt = b64u(&random(16)?);
+    let wrapped = seal(
+        &wrap_key(prf, &salt),
+        &about(login, &client_id, "key"),
+        &key,
+    )?;
+    Ok(Entry {
+        secret: seal(&key, &about(login, &client_id, "secret"), secret.as_bytes())?,
+        keys: BTreeMap::from([(passkey.to_string(), wrapped)]),
+        created: clock::iso(now),
+        client_id,
+        slug,
+        salt,
+        token: None,
+        github_login: None,
+        refresh_expires: None,
+    })
+}
+
+fn signed(
+    app: &App,
+    c: &Caller<'_>,
+    flow: &Flow,
+    code: &str,
+    passkey: &str,
+    prf: &Key,
+) -> Result<Value> {
+    let files = &app.auth.files;
+    let _l = files.lock_named(".github.lock")?;
+    let Some(mut e) = load(files, c.login)? else {
+        return fail("no GitHub App is set up yet");
+    };
+    let key = e.data_key(c.login, passkey, prf)?;
+    let got = call(
+        TOKEN_URL,
+        None,
+        Some(&json!({
+            "client_id": e.client_id,
+            "client_secret": e.secret(c.login, &key)?,
+            "code": code,
+            "redirect_uri": flow.redirect,
+            "code_verifier": flow.verifier,
+        })),
+    )?;
+    let (t, until) = tokens_in(&got, c.now)?;
+    let me = field(
+        &call("https://api.github.com/user", Some(&t.access), None)?,
+        "login",
+    )?
+    .to_lowercase();
+    let expected = app
+        .ctx
+        .open_read_only()
+        .ok()
+        .and_then(|s| s.meta().ok())
+        .and_then(|m| super::actions::github_login(&m, c.login));
+    if let Some(x) = expected.filter(|x| !x.eq_ignore_ascii_case(&me)) {
+        return fail(format!(
+            "GitHub signed you in as {me}, but this page knows you as {x}; switch accounts on GitHub and sign in again"
+        ));
+    }
+    e.keep(c.login, &key, &t, until)?;
+    let old = json!(e.github_login);
+    e.github_login = Some(me.clone());
+    let slug = e.slug.clone();
+    store(files, c.login, Some(e))?;
+    log(app, c, "sign_in", &old, &json!(me));
+    Ok(json!({
+        "signed_in": me,
+        "install": format!("https://github.com/apps/{slug}/installations/new"),
+    }))
+}
+
+fn forget(app: &App, c: &Caller<'_>) -> Result<Value> {
+    let files = &app.auth.files;
+    let _l = files.lock_named(".github.lock")?;
+    let Some(e) = load(files, c.login)? else {
+        return Ok(json!({"forgotten": Value::Null}));
+    };
+    store(files, c.login, None)?;
+    log(app, c, "app", &json!(e.slug), &Value::Null);
+    Ok(json!({"forgotten": e.slug}))
+}
+
+fn log(app: &App, c: &Caller<'_>, what: &str, old: &Value, new: &Value) {
+    let change = crate::machine::security::Change {
+        key: &format!("github.{what}"),
+        old,
+        new,
+        scope: None,
+        via: "page",
+        auth: c.step_up.map_or("passkey", StepUp::auth),
+        passkey: c.step_up.map(|s| s.credential.as_str()),
+    };
+    let who = podio_state::Actor::User(c.login.to_string());
+    crate::machine::security::log_as(&app.ctx, &who, &change);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PRF: Key = [7; 32];
+    const LOGIN: &str = "you@example.com";
+
+    fn entry() -> Entry {
+        let v = json!({"client_id": "Iv1.abc", "slug": "podio-page-1", "client_secret": "s3cret", "pem": "PRIVATE"});
+        new_entry(&v, LOGIN, "key-a", &PRF, 0).unwrap()
+    }
+
+    fn files(tag: &str) -> Files {
+        let n = b64u(&random(6).unwrap());
+        Files::at(std::env::temp_dir().join(format!("podio-{tag}-{}-{n}", std::process::id())))
+    }
+
+    #[test]
+    fn the_file_holds_no_secret_and_only_the_passkey_opens_it() {
+        let mut e = entry();
+        let key = e.data_key(LOGIN, "key-a", &PRF).unwrap();
+        let t = Tokens {
+            access: "ghu_access".into(),
+            expires: 10_000,
+            refresh: "ghr_refresh".into(),
+        };
+        e.keep(LOGIN, &key, &t, 99).unwrap();
+        let text = serde_json::to_string(&e).unwrap();
+        for s in ["s3cret", "PRIVATE", "ghu_", "ghr_"] {
+            assert!(!text.contains(s), "{s} in {text}");
+        }
+        assert_eq!(e.secret(LOGIN, &key).unwrap(), "s3cret");
+        assert_eq!(e.tokens(LOGIN, &key).unwrap().access, "ghu_access");
+        assert!(e.data_key(LOGIN, "key-a", &[8; 32]).is_err());
+        assert!(e.data_key(LOGIN, "key-b", &PRF).is_err());
+        assert!(e.data_key("other@example.com", "key-a", &PRF).is_err());
+        assert!(e.secret("other@example.com", &key).is_err());
+    }
+
+    #[test]
+    fn a_live_token_opens_only_with_the_prf() {
+        let f = files("gh-open");
+        assert!(token_for(&f, LOGIN, "key-a", None, 0).unwrap().is_none());
+        let mut e = entry();
+        let key = e.data_key(LOGIN, "key-a", &PRF).unwrap();
+        let t = Tokens {
+            access: "ghu_access".into(),
+            expires: 10_000,
+            refresh: "ghr_refresh".into(),
+        };
+        e.keep(LOGIN, &key, &t, 99).unwrap();
+        e.github_login = Some("you".into());
+        store(&f, LOGIN, Some(e)).unwrap();
+        assert!(token_for(&f, LOGIN, "key-a", None, 0).is_err());
+        assert_eq!(
+            token_for(&f, LOGIN, "key-a", Some(&PRF), 0).unwrap(),
+            Some(("ghu_access".into(), "you".into()))
+        );
+        passkey_removed(&f, "key-a");
+        assert!(load(&f, LOGIN).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_token_that_never_expires_is_refused() {
+        assert!(tokens_in(&json!({"access_token": "ghu_x"}), 0).is_err());
+        let v = json!({"access_token": "ghu_x", "expires_in": 28800, "refresh_token": "ghr_x", "refresh_token_expires_in": 15_897_600});
+        let (t, until) = tokens_in(&v, 100).unwrap();
+        assert_eq!((t.expires, until), (28_900, 15_897_700));
+    }
+
+    #[test]
+    fn a_trip_to_github_is_single_use_and_for_its_own_session() {
+        let site = Site {
+            rp_id: "page.example.ts.net".into(),
+            origin: "https://page.example.ts.net:8443".parse().unwrap(),
+        };
+        let flows = Flows::default();
+        let (state, verifier) = flows.start(false, "tok", LOGIN, &site).unwrap();
+        let f = flows.take(&state, "tok", LOGIN).unwrap();
+        assert_eq!(f.verifier, verifier);
+        assert_eq!(
+            f.redirect,
+            "https://page.example.ts.net:8443/github/callback"
+        );
+        assert!(flows.take(&state, "tok", LOGIN).is_err());
+        let (state, _) = flows.start(false, "tok", LOGIN, &site).unwrap();
+        assert!(flows.take(&state, "other", LOGIN).is_err());
+        let (state, _) = flows.start(false, "tok", LOGIN, &site).unwrap();
+        assert!(flows.take(&state, "tok", "other@example.com").is_err());
+    }
+
+    #[test]
+    fn the_sign_in_address_carries_state_and_a_hashed_verifier() {
+        let u = sign_in_url(
+            "Iv1.abc",
+            "https://p.example:1/github/callback",
+            "st",
+            "ver",
+        )
+        .unwrap();
+        assert!(u.contains("state=st") && u.contains("code_challenge_method=S256"));
+        assert!(u.contains(&b64u(&Sha256::digest("ver"))) && !u.contains("ver&"));
+    }
+
+    #[test]
+    fn the_prf_output_leaves_the_step_up() {
+        let mut su = json!({"attempt": "a", "prf": b64u(&PRF)});
+        assert_eq!(take_prf(Some(&mut su)), Some(PRF));
+        assert_eq!(su, json!({"attempt": "a"}));
+        assert_eq!(take_prf(Some(&mut json!({"prf": "short"}))), None);
+    }
+}

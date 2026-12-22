@@ -327,6 +327,66 @@ fn gh_with(args: &[&str], token: Option<&str>) -> (bool, String, String) {
     gh_bounded(args, token, GH_TIMEOUT)
 }
 
+/// Who this thread's GitHub writes run as while an [`AsPerson`] lives.
+struct Person {
+    token: String,
+    login: String,
+    note: Option<String>,
+}
+
+thread_local! {
+    static PERSON: std::cell::RefCell<Option<Person>> = const { std::cell::RefCell::new(None) };
+}
+
+/// This thread's `gh` writes run on a person's own token until this is dropped.
+#[derive(Debug)]
+pub(crate) struct AsPerson(());
+
+pub(crate) fn act_as(token: String, login: String) -> AsPerson {
+    PERSON.with_borrow_mut(|p| {
+        *p = Some(Person {
+            token,
+            login,
+            note: None,
+        });
+    });
+    AsPerson(())
+}
+
+impl AsPerson {
+    /// Why a write fell back to the machine's own login, when one did.
+    pub(crate) fn note(&self) -> Option<String> {
+        PERSON.with_borrow(|p| p.as_ref().and_then(|p| p.note.clone()))
+    }
+}
+
+impl Drop for AsPerson {
+    fn drop(&mut self) {
+        PERSON.with_borrow_mut(|p| *p = None);
+    }
+}
+
+pub(crate) fn acting_as() -> Option<String> {
+    PERSON.with_borrow(|p| p.as_ref().map(|p| p.login.clone()))
+}
+
+/// Why GitHub didn't take a write on the person's token though their own login may: nothing was
+/// written, so the same write can run on the machine's login.
+fn token_refused(se: &str) -> Option<&'static str> {
+    if se.contains("Bad credentials") || se.contains("HTTP 401") {
+        return Some("GitHub no longer takes the sign-in; sign in to GitHub again");
+    }
+    [
+        "Resource not accessible by integration",
+        "Could not resolve to a Repository",
+        "Could not resolve to a PullRequest",
+        "HTTP 404",
+    ]
+    .iter()
+    .any(|s| se.contains(s))
+    .then_some("the page's GitHub App isn't installed on this repository")
+}
+
 /// `gh` as the user's login, for at most `limit`.
 pub(crate) fn gh_long(args: &[&str], limit: Duration) -> (bool, String, String) {
     gh_bounded(args, None, limit)
@@ -336,9 +396,35 @@ pub(crate) fn gh_long(args: &[&str], limit: Duration) -> (bool, String, String) 
 /// the limit's message; a write waits its turn behind this process's other writes. A refusal for
 /// a rate limit is recorded, so no podio process asks on that token again until it lifts.
 fn gh_bounded(args: &[&str], token: Option<&str>, limit: Duration) -> (bool, String, String) {
-    let key = if token.is_some() { "app" } else { "user" };
+    if token.is_none() && ratelimit::is_write(args) {
+        if let Some(t) = PERSON.with_borrow(|p| p.as_ref().map(|p| p.token.clone())) {
+            let r = gh_run(args, Some(&t), "person", limit);
+            let Some(why) = (!r.0).then(|| token_refused(&r.2)).flatten() else {
+                return r;
+            };
+            PERSON.with_borrow_mut(|p| {
+                if let Some(p) = p {
+                    p.note = Some(why.into());
+                }
+            });
+        }
+    }
+    gh_run(
+        args,
+        token,
+        if token.is_some() { "app" } else { "user" },
+        limit,
+    )
+}
+
+fn gh_run(
+    args: &[&str],
+    token: Option<&str>,
+    key: &str,
+    limit: Duration,
+) -> (bool, String, String) {
     let write = ratelimit::is_write(args);
-    if write && token.is_some() {
+    if write && key == "app" {
         return (
             false,
             String::new(),
@@ -375,7 +461,7 @@ fn gh_bounded(args: &[&str], token: Option<&str>, limit: Duration) -> (bool, Str
         return (ok, so, se);
     };
     let reset = (l.kind == ratelimit::Kind::Primary && l.retry_at == 0)
-        .then(|| gh_bounded(&["api", "rate_limit"], token, GH_TIMEOUT))
+        .then(|| gh_run(&["api", "rate_limit"], token, key, GH_TIMEOUT))
         .and_then(|(ok, out, _)| ok.then(|| ratelimit::spent_reset(&out)).flatten());
     let l = ratelimit::record(key, l, reset);
     (ok, so, format!("{se}\n{}", l.message()).trim().to_string())

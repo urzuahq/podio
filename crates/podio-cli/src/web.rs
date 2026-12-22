@@ -26,6 +26,7 @@ pub(crate) mod auth;
 pub(crate) mod broker;
 pub(crate) mod envelope;
 mod gates;
+mod github_app;
 mod http;
 mod inbox;
 pub(crate) mod isolated;

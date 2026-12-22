@@ -21,7 +21,7 @@ const BODY_LIMIT: usize = 16 * 1024;
 const DEFAULT_SESSION_TTL: i64 = 12 * 3600;
 const MAX_SESSION_TTL: i64 = 24 * 3600;
 const LOGIN_HEADER: &str = "tailscale-user-login";
-const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action https://github.com; frame-ancestors 'none'";
 
 /// The page's static files, which every tab shares.
 pub(super) fn assets() -> Router<Arc<App>> {
@@ -31,6 +31,8 @@ pub(super) fn assets() -> Router<Arc<App>> {
         .route("/ui-kit.css", get(kit_css))
         .route("/ui-kit.js", get(kit_js))
         .route("/ui-kit.js.map", get(kit_map))
+        .route(super::github_app::CALLBACK, get(github_callback))
+        .route("/github/callback.js", get(github_callback_js))
 }
 
 pub(super) fn router(app: Arc<App>) -> Router {
@@ -59,6 +61,10 @@ pub(super) fn router(app: Arc<App>) -> Router {
         .route("/approve-batch", post(post_route))
         .route("/gate", post(post_route))
         .route("/security/set", post(post_route))
+        .route("/github/register", post(post_route))
+        .route("/github/start", post(post_route))
+        .route("/github/finish", post(post_route))
+        .route("/github/forget", post(post_route))
         .route("/diff", get(diff))
         .fallback(not_found)
         .layer(axum::middleware::map_response(harden))
@@ -176,6 +182,25 @@ async fn js(State(app): State<Arc<App>>, h: HeaderMap) -> Response {
     (
         [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
         render::JS,
+    )
+        .into_response()
+}
+
+/// Where GitHub sends the browser back: it keeps GitHub's answer for the page and goes on to it.
+async fn github_callback(State(app): State<Arc<App>>, h: HeaderMap) -> Response {
+    if !readable(&app, &h) {
+        return refuse(403, "not this page's address");
+    }
+    axum::response::Html("<!doctype html><meta charset=\"utf-8\"><title>podio</title><script src=\"/github/callback.js\"></script><p><a href=\"/\">Back to the page</a></p>").into_response()
+}
+
+async fn github_callback_js(State(app): State<Arc<App>>, h: HeaderMap) -> Response {
+    if !readable(&app, &h) {
+        return refuse(403, "not this page's address");
+    }
+    (
+        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        include_str!("callback.js"),
     )
         .into_response()
 }
@@ -338,6 +363,7 @@ async fn whoami(State(app): State<Arc<App>>, h: HeaderMap) -> Response {
             "passkeys": mine,
             "first_enrollment": first,
             "enroll_code_pending": code_pending,
+            "github": super::github_app::who(&app, login.as_deref(), now),
         });
         if let (Some(o), Some(m)) = (out.as_object_mut(), more.as_object()) {
             o.extend(m.clone());
@@ -525,19 +551,50 @@ fn handle(app: &App, method: &Method, path: &str, h: &HeaderMap, body: &[u8]) ->
             &app.scope,
             now,
         ) {
-            Ok((attempt, opts)) => reply(200, &json!({"attempt": attempt, "options": opts})),
+            Ok((attempt, opts)) => {
+                let mut out = json!({"attempt": attempt, "options": opts});
+                if super::github_app::wants_prf(app, &login, target) {
+                    out["prf"] = json!(super::github_app::prf_input());
+                }
+                reply(200, &out)
+            }
             Err(e) => auth_failed(&e),
         };
     }
     let mut body = body;
-    let sent = body.as_object_mut().and_then(|o| o.remove("stepup"));
+    let mut sent = body.as_object_mut().and_then(|o| o.remove("stepup"));
+    let prf = super::github_app::take_prf(sent.as_mut());
+    if path.starts_with("/github/") {
+        let stepped = if auth::GITHUB_STEP_UP.contains(&path) {
+            let target = auth::Target { path, body: &body };
+            match step_up(app, sent, &site, &login, &token, target, now, None) {
+                Ok(s) => Some(s),
+                Err(r) => return r,
+            }
+        } else {
+            None
+        };
+        let caller = super::github_app::Caller {
+            site: &site,
+            login: &login,
+            session: &token,
+            step_up: stepped.as_ref(),
+            prf: prf.as_ref(),
+            now,
+        };
+        let (status, out) = super::github_app::route(app, path, &body, &caller);
+        eprintln!("podio serve: {path} by {login}: {status}");
+        return reply(status, &out);
+    }
     let stepped = if auth::needs_step_up(path) || (path == "/answer" && sent.is_some()) {
         let target = auth::Target { path, body: &body };
         // A merge past red checks and a batch approval never ride the window, nor open one; nor
         // does any action of a page served through the broker, which writes only what the
-        // person's passkey signed (spec/page.md, The broker).
+        // person's passkey signed (spec/page.md, The broker), nor one that opens the person's GitHub
+        // sign-in, which only a fresh check unlocks.
         let window = session.as_ref().filter(|_| {
             !(broker::enabled()
+                || super::github_app::acts_as_person(app, &login, path)
                 || path == "/approve-batch"
                 || path == "/merge" && body.get("override_red").is_some())
         });
@@ -559,7 +616,7 @@ fn handle(app: &App, method: &Method, path: &str, h: &HeaderMap, body: &[u8]) ->
     };
     let acting = broker::acting(env.clone());
     let body = with_card(body, card);
-    let (status, out) = match (path, &stepped) {
+    let act = || match (path, &stepped) {
         ("/answer", su) => actions::answer(app, &login, &body, su.as_ref(), "passkey"),
         ("/todo", _) => actions::todo(app, &login, &body, "passkey"),
         ("/accept", Some(su)) => actions::accept(app, &login, &body, su),
@@ -575,6 +632,8 @@ fn handle(app: &App, method: &Method, path: &str, h: &HeaderMap, body: &[u8]) ->
         ("/gate", _) => gates::gate(app, &login, &body),
         _ => (404, json!({"error": "not found"})),
     };
+    let (status, out) =
+        super::github_app::acting(app, &login, path, stepped.as_ref(), prf.as_ref(), now, act);
     eprintln!("podio serve: {path} by {login}: {status}");
     if matches!(status, 200 | 202) {
         envelope::record(app, &login, &env);
@@ -783,6 +842,7 @@ fn auth_route(
                         eprintln!("podio serve: can't publish the passkeys: {e}");
                     }
                     security::passkey_removed(app, login);
+                    super::github_app::passkey_removed(&a.files, &auth::short(&gone.id));
                     reply(200, &json!({"removed": auth::short(&gone.id)}))
                 }
                 Err(e) => auth_failed(&e),
