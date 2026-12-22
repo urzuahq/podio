@@ -238,7 +238,7 @@ pub(super) fn run(sys: &dyn Sys, _ctx: &Ctx) -> Result<(), Exit> {
             r.check(
                 &format!("exec tool registered in {name}"),
                 registers_cell(&cfg.join(".claude.json")),
-                "run install.sh",
+                "podio cell --register",
             );
         }
     }

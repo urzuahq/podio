@@ -436,10 +436,10 @@ fn status_init_installs_the_service_and_exposes_the_port() {
         v,
         json!({"scope": "demo", "port": 8791, "url": "https://box.ts.net:8791", "origins": ["https://box.ts.net:8791"], "dir": dir.display().to_string()})
     );
-    assert!(fs::symlink_metadata(dir.join("index.html"))
-        .unwrap()
-        .file_type()
-        .is_symlink());
+    assert!(
+        fs::symlink_metadata(dir.join("index.html")).is_err(),
+        "podio serve draws the page; no template is linked"
+    );
     let unit =
         fs::read_to_string(h.0.join(".config/systemd/user/orchestration-status-demo.service"))
             .unwrap();
@@ -655,4 +655,46 @@ fn launch_stops_when_the_prompt_does_not_fill() {
     assert_eq!(o.status.code(), Some(1));
     assert!(stderr(&o).contains("unfilled"), "{}", stderr(&o));
     assert!(!h.0.join("t3.ran").exists());
+}
+
+#[test]
+fn the_exec_tool_registers_in_each_account_and_keeps_the_rest() {
+    let h = Home::new();
+    h.script("node", "exit 0");
+    h.write(".local/bin/podio", "#!/bin/sh\n");
+    h.write(
+        ".claude.json",
+        r#"{"zeta": 1, "mcpServers": {"cell": {"command": "node", "args": ["old/cell.mjs"]}, "x": {"command": "y"}}, "alpha": 2}"#,
+    );
+    h.write(".claude-work/.claude.json", "{}");
+    h.write(".claude-old.bak/.claude.json", "{}");
+    fs::set_permissions(
+        h.0.join(".claude.json"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )
+    .unwrap();
+    let before = fs::read_to_string(h.0.join(".claude.json")).unwrap();
+    let o = h.podio(&["cell", "--register", "--dry-run"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(json_of(&o)["accounts"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        fs::read_to_string(h.0.join(".claude.json")).unwrap(),
+        before
+    );
+
+    assert!(h.podio(&["cell", "--register"]).status.success());
+    let text = fs::read_to_string(h.0.join(".claude.json")).unwrap();
+    let v: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(v["mcpServers"]["cell"]["args"], serde_json::json!(["cell"]));
+    assert_eq!(v["mcpServers"]["x"]["command"], "y");
+    assert!(text.find("zeta") < text.find("alpha"), "order kept: {text}");
+    let mode =
+        std::os::unix::fs::MetadataExt::mode(&fs::metadata(h.0.join(".claude.json")).unwrap());
+    assert_eq!(mode & 0o777, 0o600);
+    assert_eq!(
+        fs::read_to_string(h.0.join(".claude-old.bak/.claude.json")).unwrap(),
+        "{}"
+    );
+    let again = json_of(&h.podio(&["cell", "--register"]));
+    assert_eq!(again["accounts"][0]["changed"], false, "{again}");
 }

@@ -140,7 +140,7 @@ fn central_takes_its_prompt_profiles() {
     assert_eq!(o.status.code(), Some(1));
     assert_eq!(
         err(&o),
-        "podio: unknown prompt profile 'nope'; one of code, ops\n"
+        "podio: unknown prompt profile 'nope'; one of code, garita, ops\n"
     );
 }
 
@@ -510,4 +510,42 @@ fn the_built_in_prompts_name_no_operators_own_setup() {
             assert!(!t.contains(own), "{f} names {own}");
         }
     }
+}
+
+#[test]
+fn garita_is_a_profile_on_by_default_and_a_scope_without_it_is_not_told_to_run_it() {
+    let k = Kit::new();
+    fs::remove_dir_all(k.dir.join("kit")).unwrap();
+    for (profiles, on, code) in [
+        (None, true, true),
+        (Some("code,garita"), true, true),
+        (Some("code"), false, true),
+        (Some("none"), false, false),
+    ] {
+        let mut vars = json!({"DOMAIN": "api"});
+        if let Some(p) = profiles {
+            vars["PROMPT_PROFILES"] = json!(p);
+        }
+        k.file("launch/s/p.json", &vars.to_string());
+        for tier in ["central", "domain"] {
+            let v = k.path("launch/s/p.json");
+            let o = k.run(&["prompt", tier, "--vars", &v, "--allow-unfilled"], "");
+            assert!(o.status.success(), "{}", err(&o));
+            let t = text(&o);
+            let named = t
+                .lines()
+                .any(|l| l.contains("garita") && !l.contains(".garita/**"));
+            assert_eq!(named, on, "{tier} {profiles:?}");
+            assert_eq!(t.contains("### Risk class and who merges"), on, "{tier}");
+            assert_eq!(t.contains("### Review and who merges"), !on, "{tier}");
+            assert_eq!(t.contains("# Code profile"), code && tier == "central");
+            assert!(!t.contains("{{IF"), "{tier}: every block is decided");
+        }
+    }
+    let o = k.run(&["placeholders", "domain"], "");
+    assert!(
+        !text(&o).contains("GARITA"),
+        "no vars file sets it: {}",
+        text(&o)
+    );
 }

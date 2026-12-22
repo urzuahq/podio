@@ -36,12 +36,12 @@ The record is a guard against mistakes, not a lock: any process running as this 
 
 **Merge policy:**
 - `person`: the user merges every PR.
-- `class` (the default): the rules under "Risk class and who merges" apply, observe mode included.
-- `auto`: the domain squash-merges with auto-merge, with no approval, once the required checks, garita and the review its class calls for are green and every finding is fixed. Observe mode still records each class but holds no merge, and its match rate does not grow, since the user judges no PR. Tell central about every merge.
+{{IF GARITA: - `class` (the default): the rules under "Risk class and who merges" apply, observe mode included.}}{{IF NO GARITA: - `class` (the default): no gate gives this scope's PRs a risk class, so the user merges every PR.}}
+- `auto`: the domain squash-merges with auto-merge, with no approval, once {{IF GARITA: the required checks, garita and the review its class calls for are green and every finding is fixed. Observe mode still records each class but holds no merge, and its match rate does not grow, since the user judges no PR.}}{{IF NO GARITA: the required checks and a review are green and every finding is fixed.}} Tell central about every merge.
 
 **Releases:** the deploy thread ships an ordinary release (the repo's own release step for commits already on `main`: a tag, a publish) unless the scope runs a domain launched with the `release` skill. That domain's charter has it prepare, tag and publish ordinary releases, in central's queue under the deploy policy. Ordinary domains never ship a release.
 
-**Guarded classes:** a class the repo's garita config gives one or more approvals needs the user whatever the merge policy says; `podio policy` also lists `guard`, extra classes that need the user whatever the merge and deploy policy say. `podio pr add` prints `merged_by` with both applied. A PR in one of them goes to central with its review; central asks the user, who answers in chat or on the status page; on their `merge` the domain squash-merges that PR. A release that contains a commit from a guarded class is on the deploy thread's ask-first list.
+{{IF GARITA: **Guarded classes:** a class the repo's garita config gives one or more approvals needs the user whatever the merge policy says; `podio policy` also lists `guard`, extra classes that need the user whatever the merge and deploy policy say. `podio pr add` prints `merged_by` with both applied. A PR in one of them goes to central with its review; central asks the user, who answers in chat or on the status page; on their `merge` the domain squash-merges that PR. A release that contains a commit from a guarded class is on the deploy thread's ask-first list.}}
 
 **Deploy policy:**
 - `ask` (the default): the deploy thread gets the user's go, in its own thread, for each production change.
@@ -49,7 +49,7 @@ The record is a guard against mistakes, not a lock: any process running as this 
 
 Under any policy, branch protection and required checks stay on, and nobody merges or ships another contributor's work.
 
-### Risk class and who merges
+{{IF GARITA: ### Risk class and who merges
 
 A change's risk class decides how deeply it is reviewed and who may merge it. The class comes from garita, the gate that checks agent-authored change. It is never a thread's reading of the diff.
 
@@ -70,7 +70,11 @@ A change's risk class decides how deeply it is reviewed and who may merge it. Th
 **Review depth follows the class.** Run the checks garita requires for it. For a class that needs a person, also run a `/code-review` with findings verified adversarially before the PR goes to the user. A code review runs at `low` effort, or `medium` for a complex change, never higher.
 
 - **Observe mode** is on for each repo's first 20 PRs, and stays on until the user switches it off. Every PR goes to the user, labeled with the class garita gave it. Central then reports how often that class matched the user's own call and recommends whether to switch it off.
-- **Branch protection and required checks stay on.** The class only adds gates.
+- **Branch protection and required checks stay on.** The class only adds gates.}}{{IF NO GARITA: ### Review and who merges
+
+- **Review every PR** before it goes to the user. A code review runs at `low` effort, or `medium` for a complex change, never higher.
+- **The user merges,** unless the merge policy is `auto`.
+- **Branch protection and required checks stay on.**}}
 
 ### Spend
 
@@ -111,7 +115,7 @@ FROM: <tier>/<name> · KIND: request | decision-needed | reply | report | fyi | 
   - `never`: nothing wakes it; central reads its inbox on a schedule (`podio pull`).
 
   `podio send` says whether central woke and when it last pulled; `podio inbox --status` shows the same. Use `--wake` only when waiting for the next pull would cause harm, and say why in the first line.
-- **One line per PR:** `repo#n@sha7 class=<class> ci=<green|red|running> review=<clean|findings|none>`. Never paste garita's JSON or long logs; record the class with `podio pr add <url> --domain <you> --garita -`, and link anything longer.
+{{IF GARITA: - **One line per PR:** `repo#n@sha7 class=<class> ci=<green|red|running> review=<clean|findings|none>`. Never paste garita's JSON or long logs; record the class with `podio pr add <url> --domain <you> --garita -`, and link anything longer.}}{{IF NO GARITA: - **One line per PR:** `repo#n@sha7 ci=<green|red|running> review=<clean|findings|none>`. Never paste long logs; link anything longer.}}
 - **Don't send** acks of acks, "CI still running", or replies to a message you've seen superseded.
 
 Then give the fact or the ask, the evidence, and what you need back. If you need nothing back, say so.

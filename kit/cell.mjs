@@ -1,0 +1,314 @@
+#!/usr/bin/env node
+// cell: an MCP server with one job, running a JavaScript cell that calls tools.
+// The cell's text(...) output is the only thing that returns to the model.
+// Trust model: a cell is as trusted as the agent's own shell (tools.sh runs anything),
+// so node:vm is used for a clean scope, not as a security boundary.
+import vm from "node:vm";
+import os from "node:os";
+import fs from "node:fs";
+import path from "node:path";
+import { spawn } from "node:child_process";
+import readline from "node:readline";
+
+const HOME = os.homedir();
+const HOSTS_FILE = process.env.PODIO_HOSTS_FILE || path.join(HOME, ".config/podio/hosts.json");
+const STATE = process.env.PODIO_STATE_ROOT || path.join(HOME, ".local/share/podio");
+const JOURNAL = path.join(STATE, "exec/journal.jsonl");
+const DEFAULTS = { yield_time_ms: 10000, max_output_chars: 40000 };
+const CALL_TIMEOUT_MS = 120000;
+const AGENT_TIMEOUT_MS = 900000;
+const MAX_AGENTS = 4;
+const MAX_BUFFER = 20 * 1024 * 1024;
+
+const DESCRIPTION = `Run a JavaScript cell that composes tool calls. Use it when a step needs several calls, a loop, a fan-out across files, PRs, threads or machines, or filtering of large output. Only what the cell passes to text(...) comes back to you, so compute in the cell and return the answer, not the data. For one small call, use the ordinary tool instead.
+
+Input is raw JavaScript (no markdown fences, no TypeScript). Top-level await works. Each cell runs in a fresh scope: variables do not survive; use store/load. \`require\`, \`import\`, \`process\` and \`fetch\` are unavailable; reach files, processes and the network through tools.
+
+declare function text(value: unknown): void;            // the only output; non-strings are JSON.stringify'd
+declare function store(key: string, value: unknown): void; // keep a JSON value for later cells
+declare function load(key: string): unknown;            // undefined if missing
+declare const tools: {
+  // Shell. \`hand\` names a machine from tools.hands(); omitted means this machine.
+  // Never throws on a non-zero exit: check \`code\`. Throws if the hand is unknown or unreachable.
+  sh(input: string | { command: string; hand?: string; cwd?: string; stdin?: string; timeout_ms?: number }):
+    Promise<{ stdout: string; stderr: string; code: number; hand: string; ms: number }>;
+  hands(): Promise<{ name: string; local: boolean; production: boolean }[]>;
+  // CLIs. Pass argv. Returns parsed JSON when stdout is JSON, else the trimmed string. Throws on non-zero exit.
+  gh(input: string[] | { args: string[]; hand?: string; cwd?: string }): Promise<unknown>;   // add --json fields to get JSON
+  t3(input: string[] | { args: string[]; hand?: string; cwd?: string }): Promise<unknown>;   // thread list|show|start|send, add --json
+  podio(input: string[] | { args: string[]; hand?: string; cwd?: string }): Promise<unknown>; // orchestration state, status page, hosts
+  read(input: string | { path: string; hand?: string }): Promise<string>;
+  // A headless subagent. Returns its final message; with \`json: true\` the reply is parsed as JSON.
+  agent(input: { prompt: string; cwd?: string; hand?: string; model?: string; json?: boolean; permission_mode?: string; timeout_ms?: number }):
+    Promise<{ result: unknown; cost_usd: number | null; is_error: boolean }>;
+};
+
+Rules:
+- Fan out with Promise.allSettled; one rejected call does not stop the others.
+- A call that fails with \`outcome: "unknown"\` (timeout, dropped connection) may or may not have run. Check the state before repeating anything that is not safe to repeat. Nothing is retried or moved to another machine for you.
+- Never put secrets in a cell: its source and tool arguments are recorded.
+- Output is capped (default ${DEFAULTS.max_output_chars} chars) and truncated past that. A cell still running after ${DEFAULTS.yield_time_ms} ms returns its id; call \`wait\` for the rest. Override per cell with a first line like: // @exec: {"yield_time_ms": 60000, "max_output_chars": 8000}
+
+Example:
+const { stdout } = await tools.sh("git ls-files '*.log'");
+const counts = await Promise.all(stdout.trim().split("\\n").map(async (f) => {
+  const r = await tools.sh({ command: \`grep -c ERROR \${f} || true\` });
+  return { f, n: Number(r.stdout) };
+}));
+text(counts.sort((a, b) => b.n - a.n).slice(0, 3));`;
+
+const TOOLS = [
+  { name: "exec", description: DESCRIPTION,
+    inputSchema: { type: "object", required: ["code"], properties: {
+      code: { type: "string", description: "Raw JavaScript source for the cell." },
+      title: { type: "string", description: "A few words on what the cell does." } } } },
+  { name: "wait", description: "Collect more output from a cell that `exec` reported as still running, or stop it.",
+    inputSchema: { type: "object", required: ["cell_id"], properties: {
+      cell_id: { type: "string" },
+      yield_time_ms: { type: "number", description: "How long to wait before returning again. Default 10000." },
+      terminate: { type: "boolean", description: "Stop the cell and kill the processes it started." } } } },
+];
+
+const cells = new Map();
+const kv = new Map();
+let cellSeq = 0;
+let agentsRunning = 0;
+const agentQueue = [];
+
+function journal(entry) {
+  try {
+    fs.mkdirSync(path.dirname(JOURNAL), { recursive: true });
+    fs.appendFileSync(JOURNAL, JSON.stringify({ t: new Date().toISOString(), ...entry }) + "\n");
+  } catch {}
+}
+const clip = (s, n) => (s.length > n ? s.slice(0, n) + "…" : s);
+const q = (s) => "'" + String(s).replace(/'/g, "'\\''") + "'";
+
+function hosts() {
+  try {
+    return JSON.parse(fs.readFileSync(HOSTS_FILE, "utf8"));
+  } catch {
+    return [{ name: os.hostname().split(".")[0], local: true }];
+  }
+}
+function resolveHand(name) {
+  if (!name) return { name: "local", local: true };
+  const h = hosts().find((x) => x.name === name);
+  if (!h) throw fail(`unknown hand ${JSON.stringify(name)}; known: ${hosts().map((x) => x.name).join(", ")}`, "not_run");
+  if (h.production && !h.local) throw fail(`hand ${JSON.stringify(name)} holds production authority and is worked only by the deploy orchestrator on it; send a deploy request through central`, "not_run");
+  return h;
+}
+function fail(message, outcome, extra = {}) {
+  return Object.assign(new Error(message), { outcome, ...extra });
+}
+
+function run(cell, argv, { stdin, timeout_ms = CALL_TIMEOUT_MS, remote = false } = {}) {
+  return new Promise((resolve, reject) => {
+    const started = Date.now();
+    const child = spawn(argv[0], argv.slice(1), { stdio: ["pipe", "pipe", "pipe"] });
+    cell.children.add(child);
+    let stdout = "", stderr = "", over = false;
+    const add = (which) => (d) => {
+      if (stdout.length + stderr.length > MAX_BUFFER) { over = true; child.kill("SIGKILL"); return; }
+      if (which) stdout += d; else stderr += d;
+    };
+    child.stdout.on("data", add(true));
+    child.stderr.on("data", add(false));
+    const timer = setTimeout(() => { child.kill("SIGKILL"); }, timeout_ms);
+    child.on("error", (e) => { clearTimeout(timer); cell.children.delete(child); reject(fail(e.message, "not_run")); });
+    child.on("close", (code, signal) => {
+      clearTimeout(timer);
+      cell.children.delete(child);
+      const ms = Date.now() - started;
+      if (over) return reject(fail("output exceeded 20 MB; filter it in the command", "unknown"));
+      if (signal) return reject(fail(cell.terminated ? "cell terminated" : `timed out after ${timeout_ms} ms`, "unknown"));
+      if (remote && code === 255) {
+        const neverConnected = /Could not resolve|Connection refused|timed out|No route to host|Permission denied|Host key/i.test(stderr);
+        return reject(fail(`ssh failed: ${clip(stderr.trim(), 300)}`, neverConnected ? "not_run" : "unknown"));
+      }
+      resolve({ stdout, stderr, code, ms });
+    });
+    if (stdin != null) child.stdin.write(stdin);
+    child.stdin.end();
+  });
+}
+
+function shellArgv(hand, command, cwd) {
+  const full = 'export PATH="$HOME/.local/bin:$HOME/.t3/bin:$PATH"; ' + (cwd ? `cd ${q(cwd)} && ` : "") + command;
+  if (hand.local) return ["bash", "-c", full];
+  return ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", hand.ssh, `bash -c ${q(full)}`];
+}
+
+function makeTools(cell) {
+  let seq = 0;
+  const wrap = (name, fn) => async (input) => {
+    const n = ++seq;
+    journal({ cell: cell.id, seq: n, tool: name, phase: "start", input: clip(JSON.stringify(input ?? null), 600) });
+    const started = Date.now();
+    try {
+      const out = await fn(input);
+      journal({ cell: cell.id, seq: n, tool: name, phase: "end", ok: true, ms: Date.now() - started });
+      return out;
+    } catch (e) {
+      journal({ cell: cell.id, seq: n, tool: name, phase: "end", ok: false, outcome: e.outcome || "failed", error: clip(String(e.message), 300), ms: Date.now() - started });
+      throw e;
+    }
+  };
+  const sh = async (input) => {
+    const o = typeof input === "string" ? { command: input } : input || {};
+    if (!o.command) throw fail("sh needs a command", "not_run");
+    const hand = resolveHand(o.hand);
+    const r = await run(cell, shellArgv(hand, o.command, o.cwd), { stdin: o.stdin, timeout_ms: o.timeout_ms, remote: !hand.local });
+    return { ...r, hand: hand.name };
+  };
+  const cli = (bin) => async (input) => {
+    const o = Array.isArray(input) ? { args: input } : input || {};
+    if (!Array.isArray(o.args)) throw fail(`${bin} needs an args array`, "not_run");
+    const r = await sh({ command: [bin, ...o.args].map(q).join(" "), hand: o.hand, cwd: o.cwd, timeout_ms: o.timeout_ms });
+    if (r.code !== 0) throw fail(`${bin} exited ${r.code}: ${clip((r.stderr || r.stdout).trim(), 400)}`, "failed", { code: r.code });
+    const s = r.stdout.trim();
+    try { return JSON.parse(s); } catch { return s; }
+  };
+  const agent = async (o = {}) => {
+    if (!o.prompt) throw fail("agent needs a prompt", "not_run");
+    if (agentsRunning >= MAX_AGENTS) await new Promise((res) => agentQueue.push(res));
+    agentsRunning++;
+    try {
+      const prompt = o.json ? o.prompt + "\n\nReply with one JSON value and nothing else." : o.prompt;
+      const args = ["claude", "-p", "--output-format", "json"];
+      if (o.model) args.push("--model", o.model);
+      if (o.permission_mode) args.push("--permission-mode", o.permission_mode);
+      const hand = resolveHand(o.hand);
+      const r = await run(cell, shellArgv(hand, args.map(q).join(" "), o.cwd), { stdin: prompt, timeout_ms: o.timeout_ms || AGENT_TIMEOUT_MS, remote: !hand.local });
+      let parsed;
+      try { parsed = JSON.parse(r.stdout); } catch { throw fail(`agent returned no JSON envelope: ${clip((r.stderr || r.stdout).trim(), 300)}`, "unknown"); }
+      let result = parsed.result;
+      if (o.json && typeof result === "string") {
+        const body = result.replace(/^```(?:json)?\s*|\s*```$/g, "").trim();
+        try { result = JSON.parse(body); } catch { throw fail(`agent reply was not JSON: ${clip(body, 200)}`, "failed"); }
+      }
+      return { result, cost_usd: parsed.total_cost_usd ?? null, is_error: Boolean(parsed.is_error) };
+    } finally {
+      agentsRunning--;
+      agentQueue.shift()?.();
+    }
+  };
+  return {
+    sh: wrap("sh", sh),
+    hands: wrap("hands", async () => hosts().map((h) => ({ name: h.name, local: Boolean(h.local), production: Boolean(h.production) }))),
+    gh: wrap("gh", cli("gh")),
+    t3: wrap("t3", cli("t3")),
+    podio: wrap("podio", cli("podio")),
+    orch: wrap("podio", cli("podio")), // the old name, for cells that still use it
+    read: wrap("read", async (input) => {
+      const o = typeof input === "string" ? { path: input } : input || {};
+      const r = await sh({ command: `cat ${q(o.path)}`, hand: o.hand });
+      if (r.code !== 0) throw fail(clip(r.stderr.trim(), 300), "failed");
+      return r.stdout;
+    }),
+    agent: wrap("agent", agent),
+  };
+}
+
+function normalize(code) {
+  let src = code.trim();
+  const fence = src.match(/^```[a-zA-Z]*\n([\s\S]*?)\n```$/);
+  if (fence) src = fence[1];
+  const opts = { ...DEFAULTS };
+  const pragma = src.match(/^\/\/\s*@exec:\s*(\{.*\})\s*$/m);
+  if (pragma) { try { Object.assign(opts, JSON.parse(pragma[1])); } catch {} }
+  return { src, opts };
+}
+
+function startCell(code) {
+  const { src, opts } = normalize(code);
+  const cell = { id: `c${++cellSeq}`, out: [], logs: 0, sent: 0, done: false, error: null, children: new Set(), terminated: false, opts };
+  cells.set(cell.id, cell);
+  const text = (v) => { cell.out.push(typeof v === "string" ? v : JSON.stringify(v, null, 1) ?? String(v)); };
+  const context = vm.createContext({
+    tools: makeTools(cell), text,
+    store: (k, v) => { kv.set(String(k), JSON.stringify(v)); },
+    load: (k) => (kv.has(String(k)) ? JSON.parse(kv.get(String(k))) : undefined),
+    console: { log: () => { cell.logs++; }, error: () => { cell.logs++; }, warn: () => { cell.logs++; } },
+    setTimeout, clearTimeout,
+  });
+  journal({ cell: cell.id, phase: "cell", chars: src.length });
+  try {
+    const script = new vm.Script(`(async () => {\n${src}\n})()`, { filename: "cell.js", lineOffset: -1 });
+    cell.promise = Promise.resolve(script.runInContext(context, { timeout: 30000 }))
+      .catch((e) => { cell.error = e; })
+      .finally(() => { cell.done = true; });
+  } catch (e) {
+    cell.error = e; cell.done = true; cell.promise = Promise.resolve();
+  }
+  return cell;
+}
+
+function describeError(e) {
+  if (!(e instanceof Error) && !(e && e.message)) return String(e);
+  const line = String(e.stack || "").match(/cell\.js:(\d+)/);
+  return `${e.name || "Error"}: ${e.message}` + (e.outcome ? ` [outcome: ${e.outcome}]` : "") + (line ? ` (cell line ${line[1]})` : "");
+}
+
+async function collect(cell, yieldMs) {
+  await Promise.race([cell.promise, new Promise((r) => setTimeout(r, yieldMs))]);
+  let body = cell.out.slice(cell.sent).join("\n");
+  cell.sent = cell.out.length;
+  const max = cell.opts.max_output_chars;
+  if (body.length > max) body = body.slice(0, max) + `\n[truncated: ${max} of ${body.length} chars shown. Print less, or store() the rest and read it in a later cell.]`;
+  const parts = body ? [body] : [];
+  let isError = false;
+  if (!cell.done) {
+    parts.push(`[cell ${cell.id} still running; call wait with cell_id "${cell.id}"]`);
+  } else {
+    if (cell.error) { isError = true; parts.push(describeError(cell.error)); }
+    else if (!body && cell.sent === 0) parts.push(cell.logs ? "[no output: console.log is not returned; call text(...)]" : "[cell finished with no output]");
+    cells.delete(cell.id);
+  }
+  return { content: [{ type: "text", text: parts.join("\n") }], isError };
+}
+
+async function callTool(name, args) {
+  if (name === "exec") {
+    if (typeof args.code !== "string" || !args.code.trim()) throw new Error("exec needs code");
+    const cell = startCell(args.code);
+    return collect(cell, cell.opts.yield_time_ms);
+  }
+  if (name === "wait") {
+    const cell = cells.get(args.cell_id);
+    if (!cell) return { content: [{ type: "text", text: `no running cell ${args.cell_id}; it finished, or this server restarted. A restart does not mean its calls had no effect.` }], isError: true };
+    if (args.terminate) {
+      cell.terminated = true;
+      for (const c of cell.children) c.kill("SIGKILL");
+      cells.delete(cell.id);
+      journal({ cell: cell.id, phase: "terminated" });
+      return { content: [{ type: "text", text: `cell ${cell.id} terminated. Calls already started may have taken effect.` }] };
+    }
+    return collect(cell, args.yield_time_ms || DEFAULTS.yield_time_ms);
+  }
+  throw new Error(`unknown tool ${name}`);
+}
+
+const send = (msg) => process.stdout.write(JSON.stringify(msg) + "\n");
+readline.createInterface({ input: process.stdin }).on("line", async (line) => {
+  let msg;
+  try { msg = JSON.parse(line); } catch { return; }
+  const { id, method, params } = msg;
+  if (id === undefined) return;
+  try {
+    if (method === "initialize") {
+      send({ jsonrpc: "2.0", id, result: { protocolVersion: params?.protocolVersion || "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "cell", version: "0.1.0" } } });
+    } else if (method === "ping") {
+      send({ jsonrpc: "2.0", id, result: {} });
+    } else if (method === "tools/list") {
+      send({ jsonrpc: "2.0", id, result: { tools: TOOLS } });
+    } else if (method === "tools/call") {
+      send({ jsonrpc: "2.0", id, result: await callTool(params.name, params.arguments || {}) });
+    } else {
+      send({ jsonrpc: "2.0", id, error: { code: -32601, message: `method not found: ${method}` } });
+    }
+  } catch (e) {
+    send({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: describeError(e) }], isError: true } });
+  }
+});
+process.on("exit", () => { for (const c of cells.values()) for (const k of c.children) k.kill("SIGKILL"); });

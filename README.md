@@ -32,6 +32,7 @@ Each is a written spec and a JSON Schema, versioned from the start. All are draf
 | Repo config | `.podio/config.yml`: what the status page may do in a repo | [spec/repo-config.md](spec/repo-config.md) | [repo-config.v1](schema/repo-config.v1.schema.json) |
 | Task | The work a domain hands to a task agent: brief, acceptance, checks, what it may touch | [spec/task.md](spec/task.md) | [task.v1](schema/task.v1.schema.json) |
 | State | A scope's store: settings, records and the event log, shared by every engine that runs the scope | [spec/state.md](spec/state.md) | [state-docs.v1](schema/state-docs.v1.schema.json) |
+| Prompts, guard and exec tool | What a thread is told, what it may do, and its scripting tool | [spec/prompts.md](spec/prompts.md), [spec/guard.md](spec/guard.md), [spec/exec-tool.md](spec/exec-tool.md) | |
 
 `scripts/receipts.py` is the reference for receipt ids and signatures. `python3 scripts/validate.py` checks every example in `examples/` (valid ones must pass, invalid ones must fail). The Rust crate `crates/podio-contracts` implements the first four contracts natively and its tests pass the same examples (`cargo test`). CI runs both on each pull request.
 

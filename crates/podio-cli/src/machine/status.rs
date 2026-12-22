@@ -607,12 +607,11 @@ fn init(
     };
     let (origins, url, note) = resolve_origins(sys, st, port, origin)?;
     std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+    // An older engine linked its page template here; podio serve draws the page itself.
     let link = d.join("index.html");
-    if link.symlink_metadata().is_ok() {
+    if link.is_symlink() {
         std::fs::remove_file(&link).map_err(|e| format!("{}: {e}", link.display()))?;
     }
-    let page = super::kit_dir()?.join("status-page/index.html");
-    symlink(&page, &link).map_err(|e| format!("{}: {e}", link.display()))?;
     let status = d.join("status.json");
     if !status.exists() {
         atomic_write(
@@ -630,16 +629,6 @@ fn init(
     }
     out(&shown);
     Ok(())
-}
-
-#[cfg(unix)]
-fn symlink(target: &Path, link: &Path) -> std::io::Result<()> {
-    std::os::unix::fs::symlink(target, link)
-}
-
-#[cfg(not(unix))]
-fn symlink(target: &Path, link: &Path) -> std::io::Result<()> {
-    std::fs::copy(target, link).map(|_| ())
 }
 
 #[cfg(test)]
