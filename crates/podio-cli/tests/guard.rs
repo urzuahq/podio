@@ -273,7 +273,7 @@ fn a_write_outside_the_roots_is_recorded_not_refused_by_default() {
     let out = e.hook(
         "s1",
         "Write",
-        json!({"file_path": "/etc/podio-test", "content": "x"}),
+        json!({"file_path": "/usr/podio-test", "content": "x"}),
         &[],
     );
     assert_eq!(out, None, "writes are refused only where the scope opts in");
@@ -283,7 +283,7 @@ fn a_write_outside_the_roots_is_recorded_not_refused_by_default() {
         (ev[0].0.as_str(), ev[0].1.as_str()),
         ("guard.would_deny", "write_roots")
     );
-    assert_eq!(ev[0].2["input"], "/etc/podio-test");
+    assert_eq!(ev[0].2["input"], "/usr/podio-test");
     assert_eq!(
         e.garita_calls(),
         "",
@@ -298,7 +298,7 @@ fn refuse_before_refuses_a_write_outside_the_roots() {
     let out = e.hook(
         "s1",
         "Write",
-        json!({"file_path": "/etc/podio-test", "content": "x"}),
+        json!({"file_path": "/usr/podio-test", "content": "x"}),
         &[],
     );
     assert_eq!(decision(out.as_ref()), Some("deny"));
@@ -392,7 +392,7 @@ fn a_gate_that_cannot_answer_refuses_only_where_the_scope_opted_in() {
 fn a_write_outside_any_repository_needs_no_gate() {
     let e = Env::new();
     e.config(true);
-    let tmp = std::env::temp_dir().join("podio-guard-test-free.txt");
+    let tmp = "/tmp/podio-guard-test-free.txt";
     let out = e.hook(
         "s1",
         "Write",
@@ -511,7 +511,7 @@ fn the_report_counts_by_thread_and_rule() {
         json!({"command": "git push --force origin main"}),
         &[],
     );
-    e.hook("s1", "Write", json!({"file_path": "/etc/podio-test"}), &[]);
+    e.hook("s1", "Write", json!({"file_path": "/usr/podio-test"}), &[]);
     let o = e.run(&["guard", "report"], "", &[("PODIO_SCOPE", SCOPE)]);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let text = String::from_utf8(o.stdout).unwrap();
@@ -523,7 +523,7 @@ fn the_report_counts_by_thread_and_rule() {
     assert_eq!(v["denied"][0]["count"], 2);
     assert_eq!(v["denied"][0]["rule"], "deny_bash.force-push-main");
     assert_eq!(v["would_deny"][0]["rule"], "write_roots");
-    assert_eq!(v["would_deny"][0]["example"], "Write: /etc/podio-test");
+    assert_eq!(v["would_deny"][0]["example"], "Write: /usr/podio-test");
 }
 
 #[test]

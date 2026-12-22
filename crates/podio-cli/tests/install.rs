@@ -248,6 +248,7 @@ fn a_symlink_to_another_engine_is_refused_unless_init() {
     let link = h.file("far", ".local/bin/podio");
     fs::create_dir_all(link.parent().unwrap()).unwrap();
     symlink(&other, &link).unwrap();
+    let target = fs::canonicalize(&other).unwrap();
 
     let (o, lines) = h.install(&[]);
     assert_eq!(o.status.code(), Some(1));
@@ -259,7 +260,7 @@ fn a_symlink_to_another_engine_is_refused_unless_init() {
 
     let (o, lines) = h.install(&["--init"]);
     assert!(o.status.success(), "{}", stderr(&o));
-    let cmd = format!("ln -sfn {} ~/.local/bin/podio", other.display());
+    let cmd = format!("ln -sfn {} ~/.local/bin/podio", target.display());
     assert_eq!(host(&lines, "far")["rollback"], cmd.as_str());
     assert!(!link.is_symlink());
     assert!(h.wrapper("far").contains(&format!("podio-{SHA}")));

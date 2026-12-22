@@ -36,7 +36,7 @@ impl Pair {
         script(
             &dir.join("engine"),
             &format!(
-                "pwd > '{cwd}'; stat -c %a . >> '{cwd}'; ls -A >> '{cwd}'\n\
+                "pwd > '{cwd}'; ls -ld . | cut -c1-10 >> '{cwd}'; ls -A >> '{cwd}'\n\
                  if [ \"$1\" = settle ]; then cat > '{stdin}'; fi\n\
                  printf 'actor=%s scope=%s via=%s relayed=%s argv=%s\\n' \"$PODIO_ACTOR\" \"$PODIO_SCOPE\" \"$PODIO_VIA\" \"$PODIO_RELAYED\" \"$*\"\n\
                  if [ \"$3\" = wedge ]; then sleep 300 & echo $! > '{}'; fi\n\
@@ -139,7 +139,7 @@ fn runs_a_far_command_as_the_configured_actor() {
     let mut ran = ran.lines();
     let cwd = ran.next().unwrap();
     assert!(cwd.contains("podio-relay-run-"), "{cwd}");
-    assert_eq!(ran.next(), Some("700"), "a private directory");
+    assert_eq!(ran.next(), Some("drwx------"), "a private directory");
     assert_eq!(ran.next(), None, "an empty one");
     assert!(!Path::new(cwd).exists(), "removed after the command");
     let mode = fs::metadata(p.dir.join("spool/req"))
