@@ -184,6 +184,7 @@ pub(crate) fn broker_findings(
     out
 }
 
+const NOT_SEALED: &str = "the page isn't isolated from the agents on this machine (optional): they share its user, its GitHub login and its tools; spec/page.md, Agents on an untrusted box, says how to isolate it";
 /// The page's files whose owner can sign in, open a step-up window or loosen a setting.
 const PAGE_FILES: [&str; 3] = ["passkeys.json", "page-sessions.json", "security.json"];
 /// Tools every isolated page must have.
@@ -475,14 +476,26 @@ fn listeners_in(table: &str, port: u16) -> Vec<u32> {
         .collect()
 }
 
-/// Adds the seal checks to doctor's report. `dirs` and `file` find the scope stores, for their
+/// Whether nobody has sealed this box: the record's root-owned folder was never made. A folder
+/// without its record is a sealed box that lost it, which the checks still fail.
+fn never_sealed(record: &Path) -> bool {
+    record
+        .parent()
+        .is_some_and(|d| matches!(d.try_exists(), Ok(false)))
+}
+
+/// Adds the seal checks to doctor's report, or one note on a box nobody sealed, since the
+/// isolated page is optional. `dirs` and `file` find the scope stores, for their
 /// `github_logins`.
 pub(super) fn checks(
     sys: &dyn Sys,
     dirs: &[PathBuf],
     file: &str,
     add: &mut dyn FnMut(&str, bool, &str),
-) {
+) -> Option<&'static str> {
+    if never_sealed(Path::new(INSTALL_FILE)) {
+        return Some(NOT_SEALED);
+    }
     let mut github_logins = Vec::new();
     let mut stores = BTreeMap::new();
     let mut unsigned = Vec::new();
@@ -536,6 +549,7 @@ pub(super) fn checks(
             if problems.is_empty() { "" } else { &fix },
         );
     }
+    None
 }
 
 #[cfg(test)]
@@ -648,6 +662,16 @@ mod tests {
             failing(&findings(Path::new(INSTALL_FILE), Ok(&i), &[], &fake)),
             Vec::<String>::new()
         );
+    }
+
+    #[test]
+    fn only_a_box_nobody_sealed_skips_the_checks() {
+        let dir = std::env::temp_dir().join(format!("podio-never-sealed-{}", std::process::id()));
+        let record = dir.join("page.json");
+        assert!(never_sealed(&record));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!never_sealed(&record), "a lost record still fails");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
