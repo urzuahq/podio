@@ -307,6 +307,34 @@ pub(super) fn requirements(url: &str, head: &str) -> Req {
     req
 }
 
+/// Which of `checks` (a PR's latest) the branch into `base` requires, by name. `None` when GitHub
+/// didn't say, or requires none: then nothing tells an optional check from one that matters.
+pub(crate) fn required_of(url: &str, base: &str, checks: &[&Value]) -> Option<Vec<String>> {
+    let (repo, _) = repo_of(url)?;
+    let rules = branch_rules(&repo, Some(base).filter(|b| !b.is_empty())?)?;
+    let (ok, so, se) = gh_read(&["pr", "checks", url, "--required", "--json", "name"]);
+    let classic: Vec<Value> = serde_json::from_str(&so).unwrap_or_default();
+    if classic.is_empty() && !ok && !se.to_lowercase().contains("no required checks") {
+        return None;
+    }
+    let contexts = rules_of(Some(&rules)).contexts;
+    if classic.is_empty() && contexts.is_empty() {
+        return None;
+    }
+    Some(
+        checks
+            .iter()
+            .filter(|c| {
+                classic
+                    .iter()
+                    .any(|r| text(r, "name") == Some(&check_name(c)))
+                    || contexts.iter().any(|x| answers(c, x))
+            })
+            .map(|c| check_name(c))
+            .collect(),
+    )
+}
+
 /// What the branch's rulesets ask of a PR: required check contexts and review rules.
 #[derive(Debug, Default, PartialEq)]
 struct BranchRules {

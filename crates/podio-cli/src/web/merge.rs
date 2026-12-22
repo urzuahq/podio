@@ -2064,15 +2064,16 @@ fn await_update(app: &App, id: &str, url: &str, aw: Option<Value>, cleared: Opti
         if t["merge"]["url"] != url {
             return false;
         }
-        let m = obj(&mut t["merge"]);
-        match aw {
-            Some(a) => {
-                m.insert("awaiting".into(), a);
-            }
-            None => {
-                m.shift_remove("awaiting");
+        if let Some(a) = aw {
+            obj(&mut t["merge"]).insert("awaiting".into(), a);
+            return true;
+        }
+        if cleared.is_some_and(|c| c.starts_with("head moved")) {
+            if let Some(r) = crate::records::ready::reset_of(&t["merge"]) {
+                obj(&mut t["merge"]).insert("reset".into(), r);
             }
         }
+        obj(&mut t["merge"]).shift_remove("awaiting");
         true
     });
     if let Some(c) = cleared {

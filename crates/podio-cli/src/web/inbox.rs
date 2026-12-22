@@ -68,7 +68,12 @@ fn state_of(card: &Value) -> State {
         if at_head("awaiting") {
             return state("landing", "Approved", "merged", "working", 9);
         }
-        return state("needs-approval", "Needs approval", "needs", "needs", 2);
+        let label = if super::merge_html::reset(card).is_some() {
+            "Tap again"
+        } else {
+            "Needs approval"
+        };
+        return state("needs-approval", label, "needs", "needs", 2);
     }
     let acts: Vec<&str> = card
         .get("actions")

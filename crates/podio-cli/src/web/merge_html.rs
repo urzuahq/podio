@@ -14,6 +14,16 @@ fn short(h: &str) -> &str {
     h.get(..7).unwrap_or(h)
 }
 
+/// What a card says when a new version undid the person's approval, until they act on it again.
+pub(super) fn reset(card: &Value) -> Option<String> {
+    let m = &card["merge"];
+    let acted = ["awaiting", "queued", "auto", "rate_limited"]
+        .iter()
+        .any(|k| m[*k].is_object() && m[*k]["head"] == m["head"]);
+    (m["reset"].is_object() && m["reset"]["head"] != m["head"] && !acted)
+        .then(|| "Your approval was reset by a new version. Tap again.".to_string())
+}
+
 fn list(v: &Value) -> Vec<String> {
     v.as_array()
         .into_iter()
@@ -661,6 +671,16 @@ pub(super) fn card(card: &Value) -> String {
         } else if is_set(a.get("stacked")) {
             h.push_str(&line("merge-status ok", &held_stacked(a)));
         }
+    }
+    if let Some(r) = reset(card) {
+        h.push_str(&line("merge-error", &r));
+    }
+    let optional = list(&m["red_optional"]);
+    if !optional.is_empty() {
+        h.push_str(&line(
+            "muted",
+            &format!("Red, but not required: {}", optional.join(", ")),
+        ));
     }
     h.push_str(&via_line);
     h.push_str(&waits("Merge"));
