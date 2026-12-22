@@ -317,7 +317,9 @@ fn row_action(
             "approve-merge" => "Approve and merge",
             "approve" | "approve-todo" => "Approve",
             "accept" => "Accept",
-            _ => "Apply",
+            "apply" => "Apply",
+            // A reply is only ever a decision's recommended one, above.
+            _ => return None,
         };
         return Some((label.into(), action, reply.clone()));
     }
@@ -325,11 +327,11 @@ fn row_action(
         .then(|| ("Done".into(), "done", String::new()))
 }
 
-fn row_html(r: &Row<'_>) -> String {
+/// A row, from its card and the detail drawn for it, whose buttons say what the row may offer.
+fn row_html(r: &Row<'_>, body: &str) -> String {
     let card = r.card;
     let (title, names) = plain_title(card);
-    let body = card_html(card, 0);
-    let opts = options(card, &body);
+    let opts = options(card, body);
     let mut meta: Vec<String> = names.iter().map(|n| esc(n)).collect();
     let domain = s(card, "domain");
     if !domain.is_empty() && !names.iter().any(|n| n.starts_with(&format!("{domain}#"))) {
@@ -341,7 +343,7 @@ fn row_html(r: &Row<'_>) -> String {
     {
         meta.push(format!("#{}", esc(id)));
     }
-    let act = row_action(card, &body, &opts).map_or(String::new(), |(label, action, reply)| {
+    let act = row_action(card, body, &opts).map_or(String::new(), |(label, action, reply)| {
         format!(
             "<button type=\"button\" class=\"uk-btn uk-btn--sm row-act\" data-pick=\"{action}\" data-reply=\"{}\"{}><span class=\"uk-btn__label\">{}</span></button>",
             esc(&reply),
@@ -458,7 +460,7 @@ pub(super) fn inbox(cards: &[&Value], now: i64) -> String {
     let mut h = counts_html(&rows);
     h.push_str("<div class=\"inbox\"><div class=\"inbox__list\">");
     h.push_str("<uk-session-list id=\"inbox\" class=\"uk-session-list\" role=\"listbox\" aria-label=\"For you\">");
-    let mut shown: Vec<&Row<'_>> = Vec::new();
+    let mut details = String::new();
     for (id, label) in SECTIONS {
         let here: Vec<&Row<'_>> = rows
             .iter()
@@ -479,9 +481,10 @@ pub(super) fn inbox(cards: &[&Value], now: i64) -> String {
             here.len()
         );
         for r in &here {
-            h.push_str(&row_html(r));
+            let detail = detail_html(r.card, now);
+            h.push_str(&row_html(r, &detail));
+            details.push_str(&detail);
         }
-        shown.extend(&here);
         h.push_str("</div>");
         if id == "more" {
             let _ = write!(
@@ -493,9 +496,7 @@ pub(super) fn inbox(cards: &[&Value], now: i64) -> String {
         h.push_str("</section>");
     }
     h.push_str("</uk-session-list></div><section id=\"detail\" class=\"detail\" aria-label=\"Details\"><div class=\"detail__bar\"><button type=\"button\" class=\"uk-btn detail__back\">Back</button><span class=\"detail__pos muted\" role=\"status\"></span><button type=\"button\" class=\"uk-btn detail__prev\">Previous</button><button type=\"button\" class=\"uk-btn detail__next\">Next</button></div>");
-    for r in &shown {
-        h.push_str(&detail_html(r.card, now));
-    }
+    h.push_str(&details);
     h.push_str("</section></div><uk-shortcut-sheet></uk-shortcut-sheet>");
     h
 }
@@ -832,6 +833,17 @@ mod tests {
         }
         let todo = inbox(&[&card("t", "todo", on, &json!({}))], 0);
         assert!(button(&todo).unwrap().contains("data-pick=\"done\""));
+        let asks = card(
+            "t",
+            "todo",
+            on,
+            &json!({"actions": ["answer"], "replies": ["Yes", "No"]}),
+        );
+        assert_eq!(
+            button(&inbox(&[&asks], 0)),
+            None,
+            "no reply is picked for them"
+        );
         let unready = card(
             "m",
             "merge",
