@@ -726,17 +726,17 @@ fn approve_now(app: &App, login: &str, body: &Value, su: &StepUp) -> Outcome {
         Ok(st) => st,
         Err(e) => return no(500, e),
     };
-    let (ok, me, err) = gh(&["api", "user", "--jq", ".login"]);
-    let me = me.trim().to_ascii_lowercase();
-    if !ok || me.is_empty() {
-        return no(502, format!("can't tell central's gh login: {err}"));
-    }
+    let Some(me) =
+        crate::records::github::acting_as().or_else(crate::records::github::machine_login)
+    else {
+        return no(502, "can't tell which GitHub login this runs as");
+    };
     let mine = github_login(&st.meta, login).map(|g| g.to_ascii_lowercase());
     if mine.as_deref() != Some(me.as_str()) {
         return no(
             403,
             format!(
-                "approving uses central's gh login ({me}), so only {me} may click it; you are {}",
+                "this approval would run as the GitHub login {me}, so only {me} may click it; you are {}",
                 mine.as_deref().unwrap_or("not mapped to a GitHub login")
             ),
         );

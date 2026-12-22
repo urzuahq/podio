@@ -34,6 +34,8 @@ pub(crate) const STEP_UP_PATHS: &[&str] = &[
 /// Actions where only some requests need a step-up (a policy decision's answer, a security
 /// setting that loosens protection); the action decides.
 const STEP_UP_SOME: &[&str] = &["/answer", SECURITY_SET];
+/// The GitHub sign-in's paths that open or lock its secrets.
+pub(crate) const GITHUB_STEP_UP: &[&str] = &["/github/register", "/github/finish"];
 /// The one step-up path that acts on a setting rather than a card.
 pub(crate) const SECURITY_SET: &str = "/security/set";
 /// The `auth` stamp of an action taken with a step-up.
@@ -183,6 +185,11 @@ impl Files {
         self
     }
 
+    #[cfg(test)]
+    pub(super) fn at(dir: PathBuf) -> Files {
+        Files { dir, scope: None }
+    }
+
     fn path(&self, name: &str) -> PathBuf {
         self.dir.join(name)
     }
@@ -214,6 +221,10 @@ impl Files {
     }
 
     fn lock(&self) -> Result<Lock> {
+        self.lock_named(".passkeys.lock")
+    }
+
+    pub(super) fn lock_named(&self, name: &str) -> Result<Lock> {
         std::fs::create_dir_all(&self.dir)
             .map_err(|e| AuthError(format!("can't create {}: {e}", self.dir.display())))?;
         let f = OpenOptions::new()
@@ -222,13 +233,13 @@ impl Files {
             .create(true)
             .truncate(false)
             .mode(0o600)
-            .open(self.path(".passkeys.lock"))
-            .map_err(|e| AuthError(format!("can't open the passkey lock: {e}")))?;
+            .open(self.path(name))
+            .map_err(|e| AuthError(format!("can't open {name}: {e}")))?;
         flock(&f, libc::LOCK_EX)?;
         Ok(Lock(f))
     }
 
-    fn read<T: Default + for<'de> Deserialize<'de>>(&self, name: &str) -> Result<T> {
+    pub(super) fn read<T: Default + for<'de> Deserialize<'de>>(&self, name: &str) -> Result<T> {
         let p = self.path(name);
         match std::fs::read_to_string(&p) {
             Ok(t) => serde_json::from_str(&t)
@@ -238,7 +249,7 @@ impl Files {
         }
     }
 
-    fn write<T: Serialize>(&self, name: &str, doc: &T) -> Result<()> {
+    pub(super) fn write<T: Serialize>(&self, name: &str, doc: &T) -> Result<()> {
         let p = self.path(name);
         let tmp = self.path(&format!(".{name}.{}.tmp", std::process::id()));
         let text = serde_json::to_vec_pretty(doc).map_err(|e| AuthError(e.to_string()))?;
@@ -455,7 +466,7 @@ pub(crate) fn short(id: &str) -> String {
     id.chars().take(12).collect()
 }
 
-struct Lock(File);
+pub(super) struct Lock(File);
 
 impl Drop for Lock {
     fn drop(&mut self) {
@@ -681,6 +692,7 @@ fn cred_key(p: &Passkey) -> Result<String> {
 #[derive(Debug)]
 pub(crate) struct Auth {
     pub files: Files,
+    pub github: super::github_app::Flows,
     attempts: Attempts,
 }
 
@@ -750,7 +762,7 @@ pub(crate) fn needs_step_up(path: &str) -> bool {
 }
 
 fn takes_step_up(path: &str) -> bool {
-    needs_step_up(path) || STEP_UP_SOME.contains(&path)
+    needs_step_up(path) || STEP_UP_SOME.contains(&path) || GITHUB_STEP_UP.contains(&path)
 }
 
 pub(crate) struct Registered {
@@ -762,6 +774,7 @@ impl Auth {
     pub(crate) fn new(files: Files) -> Auth {
         Auth {
             files,
+            github: super::github_app::Flows::default(),
             attempts: Attempts::default(),
         }
     }
@@ -917,7 +930,7 @@ impl Auth {
             if !names("key") {
                 return err("a step-up names the setting it changes");
             }
-        } else if !names("card") {
+        } else if !GITHUB_STEP_UP.contains(&path) && !names("card") {
             return err("a step-up names the card it acts on");
         }
         let (rcr, state) = self.assertion_options(site, login)?;

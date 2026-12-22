@@ -168,10 +168,13 @@
     pk.challenge = b64uToBuf(pk.challenge);
     pk.user.id = b64uToBuf(pk.user.id);
     for (const c of pk.excludeCredentials || []) c.id = b64uToBuf(c.id);
+    // Some authenticators give PRF output later only for a passkey made with it asked for.
+    pk.extensions = { ...pk.extensions, prf: {} };
     let cred;
     try { cred = await navigator.credentials.create({ publicKey: pk }); } catch (e) { return fail(String(e)); }
+    const { prf: _, ...extensions } = cred.getClientExtensionResults();
     const credential = {
-      id: cred.id, rawId: bufToB64u(cred.rawId), type: cred.type, extensions: cred.getClientExtensionResults(),
+      id: cred.id, rawId: bufToB64u(cred.rawId), type: cred.type, extensions,
       response: { clientDataJSON: bufToB64u(cred.response.clientDataJSON), attestationObject: bufToB64u(cred.response.attestationObject) },
     };
     const r = await post("/auth/register", { attempt: o.out.attempt, credential, label: label.trim() || undefined, code });
@@ -180,14 +183,18 @@
     if (!me.session) return signIn();
     return whoami();
   }
-  async function assertion(options) {
+  async function assertion(options, prf) {
     const pk = options.publicKey;
+    if (prf) pk.extensions = { ...pk.extensions, prf: { eval: { first: b64uToBuf(prf) } } };
     pk.challenge = b64uToBuf(pk.challenge);
     for (const c of pk.allowCredentials || []) c.id = b64uToBuf(c.id);
     const cred = await navigator.credentials.get({ publicKey: pk });
     const r0 = cred.response;
+    const { prf: made, ...extensions } = cred.getClientExtensionResults();
+    const first = made && made.results && made.results.first;
     return {
-      id: cred.id, rawId: bufToB64u(cred.rawId), type: cred.type, extensions: cred.getClientExtensionResults(),
+      prf: first ? bufToB64u(first) : undefined,
+      id: cred.id, rawId: bufToB64u(cred.rawId), type: cred.type, extensions,
       response: {
         clientDataJSON: bufToB64u(r0.clientDataJSON), authenticatorData: bufToB64u(r0.authenticatorData),
         signature: bufToB64u(r0.signature), userHandle: r0.userHandle ? bufToB64u(r0.userHandle) : null,
@@ -290,6 +297,7 @@
       }
     }
     if (me && me.session && me.can_answer) add(settingsPanel());
+    if (me && me.can_answer && me.github) githubBox(top, account || top);
     restoreOpen(box);
     tick(box);
     for (const b of document.querySelectorAll("button.act")) {
@@ -321,6 +329,96 @@
     } else {
       p.textContent = "Your GitHub login isn't known: podio config github_logins=" + me.login + "=<github login>";
     }
+  }
+  const GH_RETURN = "podio.github", GH_BASE = "podio.github.base";
+  const ghReturn = () => { try { return sessionStorage.getItem(GH_RETURN); } catch (_) { return null; } };
+  const ghDone = () => { try { sessionStorage.removeItem(GH_RETURN); } catch (_) {} };
+  function button(text, run, kind) {
+    const b = el("button", { type: "button", class: "uk-btn" + (kind ? " uk-btn--" + kind : "") }, text);
+    b.onclick = async () => {
+      b.disabled = true;
+      try { await run(); } finally { b.disabled = false; }
+    };
+    return b;
+  }
+  function githubBox(top, account) {
+    const gh = me.github, back = ghReturn();
+    if (back) {
+      const p = el("div", { class: "github-box" });
+      p.append(el("span", {}, "Back from GitHub. "), button("Finish with your passkey", githubFinish, "primary"), " ", button("Cancel", () => { ghDone(); renderAuth(); }, "quiet"));
+      top.appendChild(p);
+    }
+    if (!me.session) return;
+    const p = el("div", { class: "github-box" });
+    if (gh.signed_in) {
+      p.append(el("span", {}, "GitHub: signed in as " + gh.login + ". Merges and approvals ask for your passkey each time and run as you."), " ");
+      const a = el("a", { href: webUrl(gh.install) || "#", target: "_blank", rel: "noopener noreferrer" }, "Choose repositories");
+      p.append(a, " ", button("Remove GitHub sign-in", githubForget, "quiet"));
+    } else if (gh.registered) {
+      p.append(button("Sign in with GitHub", githubStart, "primary"), " ", button("Remove GitHub App", githubForget, "quiet"));
+    } else {
+      p.append(button("Sign in with GitHub", githubRegister, "primary"),
+        el("div", { class: "muted" }, "Once: GitHub asks you to create your own App for this page. Then you sign in and choose its repositories. "
+          + "From then on every merge and approval asks for your passkey, even while it's confirmed for longer."));
+    }
+    account.appendChild(p);
+  }
+  async function githubPost(path, body, confirmed) {
+    const run = async () => {
+      const r = await post(path, body);
+      if (!confirmed || r.status !== 401 || r.out.auth !== "step_up_required") return r;
+      const su = await stepUp(path, body);
+      return su.ok ? post(path, { ...body, stepup: su.stepup }) : su;
+    };
+    // Holds off the reload a live update asks for, which would drop the passkey prompt.
+    busy++;
+    let r;
+    try {
+      r = await run();
+      if (r.status === 401 && r.out.auth === "required" && (await signIn())) r = await run();
+    } finally { busy--; }
+    if (!r.ok) fail("GitHub sign-in: " + (r.out.error || "failed"));
+    return r.ok ? r.out : null;
+  }
+  function leave(go) {
+    ghDone();
+    try { sessionStorage.setItem(GH_BASE, location.pathname); } catch (_) {}
+    go();
+  }
+  const toGitHub = (url) => {
+    if (String(url).startsWith("https://github.com/")) leave(() => location.assign(url));
+    else fail("GitHub sign-in: unexpected address");
+  };
+  async function githubRegister() {
+    const out = await githubPost("/github/register", {}, true);
+    if (!out) return;
+    try { sessionStorage.setItem("podio.github.new", JSON.stringify(out)); } catch (e) { return fail("GitHub sign-in: " + String(e)); }
+    leave(() => location.assign("/github/new"));
+  }
+  async function githubStart() {
+    const out = await githubPost("/github/start", {});
+    if (out) toGitHub(out.next);
+  }
+  async function githubFinish() {
+    const q = new URLSearchParams(ghReturn() || "");
+    if (!q.get("code")) {
+      ghDone();
+      fail("GitHub sign-in: " + (q.get("error_description") || q.get("error") || "GitHub sent no code"));
+      return renderAuth();
+    }
+    const out = await githubPost("/github/finish", { state: q.get("state") || "", code: q.get("code") }, true);
+    if (!out) return whoami();
+    ghDone();
+    if (out.next) return toGitHub(out.next);
+    notice("Signed in to GitHub as " + out.signed_in + ". Choose the App's repositories next, under More.");
+    return whoami();
+  }
+  async function githubForget() {
+    let ok = false;
+    try { ok = confirm("Remove the GitHub sign-in from this page? The App stays on GitHub until you delete it there."); } catch (_) {}
+    if (!ok) return;
+    if (await githubPost("/github/forget", {})) notice("GitHub sign-in removed.");
+    return whoami();
   }
   const SETTING_CHOICES = {
     page_auth: ["passkey", "off"], override_person_classes: ["refuse", "allow"], bypass_warning: ["info", "warn", "off"],
@@ -408,8 +506,8 @@
     const o = await post("/auth/stepup/options", { path, body });
     if (!o.ok) return o;
     try {
-      const credential = await assertion(o.out.options);
-      return { ok: true, stepup: { attempt: o.out.attempt, credential } };
+      const { prf, ...credential } = await assertion(o.out.options, o.out.prf);
+      return { ok: true, stepup: { attempt: o.out.attempt, credential, prf } };
     } catch (e) {
       return { ok: false, status: 0, out: { error: String(e) } };
     }
@@ -560,7 +658,8 @@
       delete card.dataset.busy;
     }
     const name = NAMES[action] || "Action";
-    const msg = r.ok ? done(r.out) + (r.out.warning && !r.out.gate ? " (" + r.out.warning + ")" : "") : (r.out.error || "Failed.");
+    const extra = [r.out.gate ? "" : r.out.warning, r.out.github_note].filter(Boolean).join("; ");
+    const msg = r.ok ? done(r.out) + (extra ? " (" + extra + ")" : "") : (r.out.error || "Failed.");
     result.className = "result " + (r.ok ? "ok" : "bad");
     if (r.ok) setTimeout(() => { if (!typing()) closeActed(b); settle(); }, 1500);
     result.textContent = msg;

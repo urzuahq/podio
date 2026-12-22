@@ -602,7 +602,7 @@ mod tests {
         );
         let at = js.find("async function act(").unwrap();
         let gate = js.find("b.dataset.risky && phone.matches").unwrap();
-        let post = js.find("await post(path, body)").unwrap();
+        let post = at + js[at..].find("await post(path, body)").unwrap();
         assert!(at < gate && gate < post, "the hold gates before a post");
     }
 }

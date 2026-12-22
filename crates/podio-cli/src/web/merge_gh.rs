@@ -71,8 +71,12 @@ fn json_of(ok: bool, so: &str) -> Option<Value> {
         .filter(|v| !v.is_null())
 }
 
-/// Central's gh login, lowercased; read once it is known.
+/// The login this thread writes to GitHub as, lowercased: the signed-in person's inside their own
+/// action, else central's gh login, read once it is known.
 pub(super) fn gh_login() -> Option<String> {
+    if let Some(me) = crate::records::github::acting_as() {
+        return Some(me);
+    }
     static ME: Mutex<Option<String>> = Mutex::new(None);
     if let Some(me) = ME.lock().ok().and_then(|m| m.clone()) {
         return Some(me);

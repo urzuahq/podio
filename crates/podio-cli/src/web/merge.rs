@@ -538,7 +538,8 @@ fn hold_if_limited(
     prev: Option<&Value>,
     out: Outcome,
 ) -> Outcome {
-    if (200..300).contains(&out.0) {
+    // A retry runs on the machine's login, so an action of someone else is theirs to tap again.
+    if (200..300).contains(&out.0) || crate::records::github::person_apart() {
         return out;
     }
     let now_s = clock::now_secs();
@@ -843,6 +844,8 @@ fn record_handoff(
     let head = mt.head.clone();
     let tid = mt.t["id"].clone();
     match res {
+        // The watch merges on the machine's login, which was just told it may not finish this.
+        Handoff::Refused(f) if crate::records::github::person_refused() => no(502, f),
         Handoff::Refused(f) => {
             let why = (!gh::CLEAN_STATUS.is_match(&f)).then(|| {
                 f.lines()

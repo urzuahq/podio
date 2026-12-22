@@ -538,6 +538,26 @@ pub(super) fn run(sys: &dyn Sys, ctx: &Ctx, a: &Args) -> std::result::Result<(),
     }
 }
 
+/// The page addresses `status init` recorded on this machine, by scope.
+pub(crate) fn recorded_origins() -> std::collections::BTreeMap<String, Vec<String>> {
+    let dirs =
+        crate::paths::state_root().and_then(|r| std::fs::read_dir(r).map_err(|e| e.to_string()));
+    dirs.into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let text = std::fs::read_to_string(e.path().join(".orch.json")).ok()?;
+            let v: Value = serde_json::from_str(&text).ok()?;
+            let origins = v.get("origins")?.as_array()?;
+            let origins = origins.iter().filter_map(Value::as_str);
+            Some((
+                e.file_name().into_string().ok()?,
+                origins.map(str::to_string).collect(),
+            ))
+        })
+        .collect()
+}
+
 /// The origins the unit serves, the page's URL and a note: explicit `--origin`s, else the ones
 /// recorded, else the https URL devbox-serve prints. Never empty, since the server won't start
 /// without one.
