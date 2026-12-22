@@ -436,10 +436,10 @@ fn status_init_installs_the_service_and_exposes_the_port() {
         v,
         json!({"scope": "demo", "port": 8791, "url": "https://box.ts.net:8791", "origins": ["https://box.ts.net:8791"], "dir": dir.display().to_string()})
     );
-    assert!(fs::symlink_metadata(dir.join("index.html"))
-        .unwrap()
-        .file_type()
-        .is_symlink());
+    assert!(
+        fs::symlink_metadata(dir.join("index.html")).is_err(),
+        "podio serve draws the page; no template is linked"
+    );
     let unit =
         fs::read_to_string(h.0.join(".config/systemd/user/orchestration-status-demo.service"))
             .unwrap();
@@ -655,4 +655,104 @@ fn launch_stops_when_the_prompt_does_not_fill() {
     assert_eq!(o.status.code(), Some(1));
     assert!(stderr(&o).contains("unfilled"), "{}", stderr(&o));
     assert!(!h.0.join("t3.ran").exists());
+}
+
+#[test]
+fn the_exec_tool_registers_in_each_account_and_keeps_the_rest() {
+    let h = Home::new();
+    h.script("node", "exit 0");
+    h.write(".local/bin/podio", "#!/bin/sh\n");
+    h.write(
+        ".claude.json",
+        r#"{"zeta": 1, "mcpServers": {"cell": {"command": "node", "args": ["old/cell.mjs"]}, "x": {"command": "y"}}, "alpha": 2}"#,
+    );
+    let none = Home::new();
+    none.script("node", "exit 0");
+    none.write(".local/bin/podio", "#!/bin/sh\n");
+    let o = none.podio(&["cell", "--register"]);
+    assert!(!o.status.success() && stderr(&o).contains("start Claude once"));
+    fs::create_dir_all(h.0.join(".claude-new")).unwrap();
+    h.write(".claude-work/.claude.json", "{}");
+    h.write(".claude-old.bak/.claude.json", "{}");
+    fs::set_permissions(
+        h.0.join(".claude.json"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )
+    .unwrap();
+    let before = fs::read_to_string(h.0.join(".claude.json")).unwrap();
+    let o = h.podio(&["cell", "--register", "--dry-run"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(json_of(&o)["accounts"].as_array().unwrap().len(), 2);
+    let missing = json_of(&o)["not_there_yet"].to_string();
+    assert!(missing.contains(".claude-new/.claude.json"), "{missing}");
+    assert_eq!(
+        fs::read_to_string(h.0.join(".claude.json")).unwrap(),
+        before
+    );
+
+    let failed = json_of(&h.podio(&["doctor"]))["failed"].to_string();
+    assert!(
+        failed.contains("exec tool registered in .claude\""),
+        "an old copy isn't this tool: {failed}"
+    );
+    assert!(h.podio(&["cell", "--register"]).status.success());
+    let text = fs::read_to_string(h.0.join(".claude.json")).unwrap();
+    let v: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(v["mcpServers"]["cell"]["args"], serde_json::json!(["cell"]));
+    assert_eq!(v["mcpServers"]["x"]["command"], "y");
+    assert!(text.find("zeta") < text.find("alpha"), "order kept: {text}");
+    let mode =
+        std::os::unix::fs::MetadataExt::mode(&fs::metadata(h.0.join(".claude.json")).unwrap());
+    assert_eq!(mode & 0o777, 0o600);
+    assert_eq!(
+        fs::read_to_string(h.0.join(".claude-old.bak/.claude.json")).unwrap(),
+        "{}"
+    );
+    let failed = json_of(&h.podio(&["doctor"]))["failed"].to_string();
+    assert!(!failed.contains("exec tool registered"), "{failed}");
+    let again = json_of(&h.podio(&["cell", "--register"]));
+    assert_eq!(again["accounts"][0]["changed"], false, "{again}");
+}
+
+#[test]
+fn a_terminated_cell_starts_nothing_more() {
+    if Command::new("node").arg("--version").output().is_err() {
+        eprintln!("skipped: no node");
+        return;
+    }
+    let h = Home::new();
+    let after = h.0.join("after");
+    let code = format!(
+        "// @exec: {{\"yield_time_ms\": 300}}\ntry {{ await tools.sh('sleep 20'); }} catch (e) {{}}\ntry {{ await tools.sh('touch {}'); }} catch (e) {{ text(e.outcome); }}",
+        after.display()
+    );
+    let call = |id: u32, name: &str, args: Value| json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": args}});
+    let mut child = Command::new("node")
+        .args(["--input-type=module", "-e"])
+        .arg(
+            fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../kit/cell.mjs"))
+                .unwrap(),
+        )
+        .env("HOME", &h.0)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut to = child.stdin.take().unwrap();
+    let mut from = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut ask = |v: Value| -> String {
+        use std::io::{BufRead, Write};
+        writeln!(to, "{v}").unwrap();
+        let mut line = String::new();
+        from.read_line(&mut line).unwrap();
+        line
+    };
+    let started = ask(call(1, "exec", json!({"code": code})));
+    assert!(started.contains("c1"), "{started}");
+    let stopped = ask(call(2, "wait", json!({"cell_id": "c1", "terminate": true})));
+    assert!(stopped.contains("terminated"), "{stopped}");
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    assert!(!after.exists(), "the next command never ran");
+    let _ = child.kill();
+    let _ = child.wait();
 }

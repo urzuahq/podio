@@ -1,0 +1,56 @@
+{
+  "*": {
+    "mode": "audit",
+    "write_roots": [
+      "{tmp}",
+      "/tmp",
+      "/var/tmp",
+      "{home}/.claude*/projects/*/memory/*",
+      "{home}/.claude*/plans/*"
+    ],
+    "deny_bash": {
+      "ssh-production": "(?:^|[\\s;&|(`'\\\"])(?:ssh|scp|sftp|rsync|mosh)(?=\\s)[^;&|\\n]*?[\\s@](?:{production_hosts})(?![\\w.-])",
+      "orch-db-write": "\\bsqlite3(?![^;&|\\n]*\\s-readonly\\b)\\s[^;&|\\n]*orch\\.db\\b",
+      "force-push-main": "\\bgit\\s(?:[^;&|\\n]*\\s)?push\\b(?=[^;&|\\n]*(?:\\s--force\\b|\\s--force-with-lease\\b|\\s-[a-z]*f[a-z]*\\b|\\s\\+))(?=[^;&|\\n]*(?:[\\s:+]|refs/heads/)(?:main|master)(?![\\w/.-]))",
+      "gh-admin-merge": "\\bgh\\s+pr\\s+merge\\b[^;&|\\n]*\\s--admin\\b",
+      "orch-config": "(?:^|[;&|(`]|\\$\\()\\s*(?:\\w+=\\S*\\s+)*(?:python3?\\s+)?(?:\\S*/)?(?:orch|podio)\\s+config\\b"
+    },
+    "deny_tools": []
+  },
+  "central": {
+    "write_roots": [
+      "...",
+      "{launch}",
+      "{data}"
+    ],
+    "deny_bash": {
+      "orch-config": null
+    }
+  },
+  "domain": {
+    "write_roots": [
+      "...",
+      "{project}",
+      "{worktrees}",
+      "{home}/.t3/worktrees/{project_name}",
+      "{launch}/patches",
+      "{data}"
+    ]
+  },
+  "deploy": {
+    "write_roots": [
+      "...",
+      "{launch}",
+      "{data}"
+    ],
+    "deny_bash": {
+      "ssh-production": null
+    }
+  },
+  "host": {
+    "write_roots": [
+      "...",
+      "{home}"
+    ]
+  }
+}

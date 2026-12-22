@@ -1,0 +1,194 @@
+//! `podio cell`: the `exec` tool, an MCP server that runs a JavaScript cell (`kit/cell.mjs`), and
+//! its registration in each Claude account.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde_json::{json, Map, Value};
+
+use super::{home, out, Exit, Result};
+
+const SCRIPT: &str = include_str!("../../../../kit/cell.mjs");
+
+#[derive(clap::Args)]
+pub(crate) struct Args {
+    /// Register the tool in every Claude account of this user (`~/.claude.json` and
+    /// `~/.claude-*/.claude.json`), in place of an earlier registration. A running session keeps
+    /// the server it started.
+    #[arg(long)]
+    register: bool,
+    /// With --register, print what would change and write nothing.
+    #[arg(long, requires = "register")]
+    dry_run: bool,
+}
+
+/// `node` on PATH, else the newest one nvm installed: an MCP server's PATH often lacks nvm's.
+fn node() -> Result<PathBuf> {
+    if let Some(n) = super::which("node", &[".local/bin/node"]) {
+        return Ok(n);
+    }
+    let version = |p: &Path| -> Vec<u32> {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .trim_start_matches('v')
+            .split('.')
+            .filter_map(|n| n.parse().ok())
+            .collect()
+    };
+    let mut found: Vec<PathBuf> = std::fs::read_dir(home()?.join(".nvm/versions/node"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.join("bin/node").exists())
+        .collect();
+    found.sort_by_key(|p| version(p));
+    found
+        .pop()
+        .map(|p| p.join("bin/node"))
+        .ok_or_else(|| "node isn't installed: the exec tool needs it".into())
+}
+
+/// Where each account keeps its config, there or not: `~/.claude.json`, and `.claude.json` in each
+/// `~/.claude-*` folder.
+fn configs() -> Result<Vec<PathBuf>> {
+    let home = home()?;
+    let mut files = vec![home.join(".claude.json")];
+    for e in std::fs::read_dir(&home).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let backup = name.contains(".bak") || name.contains("backup");
+        if name.starts_with(".claude-") && !backup && e.path().is_dir() && !e.path().is_symlink() {
+            files.push(e.path().join(".claude.json"));
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+/// The accounts' config files that exist.
+pub(super) fn accounts() -> Result<Vec<PathBuf>> {
+    // A linked config is written where it lives, not replaced by a file.
+    let mut files: Vec<PathBuf> = configs()?
+        .iter()
+        .filter_map(|f| f.canonicalize().ok())
+        .collect();
+    files.sort();
+    files.dedup();
+    Ok(files)
+}
+
+/// What an account runs for the tool: this user's podio wrapper, so an install moves it too.
+fn entry() -> Result<Value> {
+    let podio = home()?.join(".local/bin/podio");
+    if !podio.exists() {
+        return Err(format!(
+            "{} is missing: podio install --init",
+            podio.display()
+        ));
+    }
+    Ok(json!({"type": "stdio", "command": podio.display().to_string(), "args": ["cell"]}))
+}
+
+/// Whether an account runs this tool, and not an older copy of it.
+pub(super) fn registered(file: &Path) -> bool {
+    let Ok(own) = entry() else {
+        return false;
+    };
+    std::fs::read_to_string(file)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .is_some_and(|d| d["mcpServers"]["cell"] == own)
+}
+
+/// Puts `entry` in one account's config; whether that changed it. A running session may write the
+/// file at any moment, so a write that lost the race is tried again on what is there now.
+fn register_in(file: &Path, entry: &Value, dry_run: bool) -> Result<bool> {
+    let at = |e: String| format!("{}: {e}", file.display());
+    let mut changed = false;
+    for _ in 0..10 {
+        let text = std::fs::read_to_string(file).map_err(|e| at(e.to_string()))?;
+        let mut doc: Map<String, Value> =
+            serde_json::from_str(&text).map_err(|e| at(e.to_string()))?;
+        let servers = doc
+            .entry("mcpServers")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+            .ok_or_else(|| at("mcpServers is not an object".into()))?;
+        if servers.get("cell") == Some(entry) {
+            return Ok(changed);
+        }
+        changed = true;
+        if dry_run {
+            return Ok(true);
+        }
+        servers.insert("cell".into(), entry.clone());
+        if write_private(file, &text, &doc).map_err(|e| at(e.to_string()))? {
+            return Ok(true);
+        }
+    }
+    Err(at("a Claude session keeps writing it; try again".into()))
+}
+
+fn register(dry_run: bool) -> Result<()> {
+    let entry = entry()?;
+    node()?;
+    let mut done = Vec::new();
+    for file in accounts()? {
+        let changed = register_in(&file, &entry, dry_run)?;
+        done.push(json!({"file": file.display().to_string(), "changed": changed}));
+    }
+    let missing: Vec<String> = configs()?
+        .iter()
+        .filter(|f| !f.exists())
+        .map(|f| f.display().to_string())
+        .collect();
+    if done.is_empty() {
+        return Err(format!(
+            "no Claude account to register in: {} isn't there yet; start Claude once, then run this again",
+            missing.join(", ")
+        ));
+    }
+    out(&json!({"cell": entry, "accounts": done, "not_there_yet": missing, "dry_run": dry_run}));
+    Ok(())
+}
+
+/// Replaces an account's config whole, keeping its mode: it holds credentials. False, with nothing
+/// written, when the file no longer reads as `was`, checked last, right before the rename.
+fn write_private(file: &Path, was: &str, doc: &Map<String, Value>) -> std::io::Result<bool> {
+    let tmp = file.with_extension(format!("json.podio.{}", std::process::id()));
+    let mode = std::fs::metadata(file)?.permissions();
+    let text = serde_json::to_string_pretty(doc)?;
+    let made = std::fs::File::create(&tmp)
+        .and_then(|f| f.set_permissions(mode))
+        .and_then(|()| std::fs::write(&tmp, text))
+        .and_then(|()| {
+            let same = std::fs::read_to_string(file)? == was;
+            if same {
+                std::fs::rename(&tmp, file)?;
+            }
+            Ok(same)
+        });
+    if !matches!(made, Ok(true)) {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    made
+}
+
+pub(super) fn run(a: &Args) -> std::result::Result<(), Exit> {
+    if a.register {
+        return Ok(register(a.dry_run)?);
+    }
+    let mut cmd = Command::new(node()?);
+    cmd.args(["--input-type=module", "-e", SCRIPT]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        Err(format!("node: {}", cmd.exec()).into())
+    }
+    #[cfg(not(unix))]
+    {
+        let s = cmd.status().map_err(|e| format!("node: {e}"))?;
+        std::process::exit(s.code().unwrap_or(1));
+    }
+}

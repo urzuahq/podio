@@ -9,6 +9,7 @@ use serde_json::Value;
 
 use crate::scope::Ctx;
 
+mod cell;
 mod doctor;
 pub(crate) mod exec;
 pub(crate) mod hosts;
@@ -67,6 +68,8 @@ pub(crate) enum Cmd {
     /// Print the root script that moves the status page to its own system user, out of the
     /// agents' reach (spec/page.md, Agents on an untrusted box). Runs nothing itself.
     Seal(seal_script::Args),
+    /// The exec tool: an MCP server that runs JavaScript cells. --register adds it to Claude.
+    Cell(cell::Args),
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -87,6 +90,7 @@ pub(crate) fn run(cmd: Cmd, ctx: &Ctx) -> ExitCode {
         Cmd::Launch(a) => launch::run(&sys, ctx, &a),
         Cmd::Install(a) => install::run(&sys, ctx, &a),
         Cmd::Seal(a) => seal_script::run(&a),
+        Cmd::Cell(a) => cell::run(&a),
     };
     match done {
         Ok(()) => ExitCode::SUCCESS,

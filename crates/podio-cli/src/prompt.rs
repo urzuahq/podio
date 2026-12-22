@@ -13,6 +13,7 @@ use crate::records::common::{dumps, repr};
 
 const TIERS: [&str; 4] = ["central", "domain", "deploy", "host"];
 const PROFILES_KEY: &str = "PROMPT_PROFILES";
+const DEFAULT_PROFILES: [&str; 2] = ["code", GARITA];
 pub(crate) const MARK_NEEDLE: &str = "orch-prompt";
 
 /// `s` with an HTML comment opener and the launch mark's word broken, for any text a message
@@ -21,7 +22,7 @@ pub(crate) fn defang(s: &str) -> String {
     s.replace("<!--", "<!- -")
         .replace(MARK_NEEDLE, "orch prompt")
 }
-const PROFILES_DESC: &str = "comma list of prompt profiles appended to the core, from orchestration/prompt-profiles/ (absent means \"code\"; \"\" or \"none\" means core only)";
+const PROFILES_DESC: &str = "comma list of prompt profiles: code (appended to central's prompt), garita (the repos run garita for risk classes), or a file in the kit's prompt-profiles/ (absent means \"code,garita\"; \"\" or \"none\" means core only)";
 const RELOADED: &str = "Your standing instructions, re-loaded from the orchestration kit. They override anything older in this conversation.\n\n";
 
 #[derive(clap::Subcommand)]
@@ -480,11 +481,12 @@ fn placeholders(tier: &str, skill: Option<&str>) -> Result<String, String> {
         &tier_text(
             crate::paths::kit().as_deref(),
             tier,
-            &["code".to_string()],
+            &DEFAULT_PROFILES.map(str::to_string),
             charter.as_deref(),
         )?,
         &mut out,
     )?;
+    out.retain(|(k, _)| conditions(&[]).iter().all(|(c, _)| c != k));
     if out.is_empty() {
         return Ok("{}".into());
     }
@@ -553,9 +555,22 @@ fn core(kit: Option<&Path>, rel: &str) -> Result<String, String> {
     Ok(text)
 }
 
+/// The profile that says repos run garita for risk classes. It has no file: it keeps the
+/// `IF GARITA` text of every tier and drops the `IF NO GARITA` text.
+const GARITA: &str = "garita";
+
+/// The block conditions the profiles decide, which no vars file needs to set.
+fn conditions(profiles: &[String]) -> [(&'static str, Value); 2] {
+    let on = profiles.iter().any(|p| p == GARITA);
+    [
+        ("IF GARITA", Value::Bool(on)),
+        ("IF NO GARITA", Value::Bool(!on)),
+    ]
+}
+
 fn profiles_of(kit: Option<&Path>, vars: &Map<String, Value>) -> Result<Vec<String>, String> {
     let raw = match vars.get(PROFILES_KEY) {
-        None => "code".to_string(),
+        None => DEFAULT_PROFILES.join(","),
         Some(Value::Null | Value::Bool(false)) => String::new(),
         Some(v) => py_str(v),
     };
@@ -571,6 +586,9 @@ fn profiles_of(kit: Option<&Path>, vars: &Map<String, Value>) -> Result<Vec<Stri
         BUILT_IN.iter().any(|(b, _)| *b == rel)
     };
     for n in &names {
+        if n == GARITA {
+            continue;
+        }
         let own = dir.as_ref().map(|d| d.join(format!("{n}.md")));
         if !built_in(n) && !own.is_some_and(|p| p.is_file()) {
             let mut known: Vec<String> = dir
@@ -588,7 +606,7 @@ fn profiles_of(kit: Option<&Path>, vars: &Map<String, Value>) -> Result<Vec<Stri
                         .collect()
                 })
                 .unwrap_or_default();
-            known.push("code".into());
+            known.extend(DEFAULT_PROFILES.map(str::to_string));
             known.sort();
             known.dedup();
             return Err(format!(
@@ -606,7 +624,7 @@ pub(crate) fn tier_source(tier: &str) -> Result<String, String> {
     tier_text(
         crate::paths::kit().as_deref(),
         tier,
-        &["code".to_string()],
+        &DEFAULT_PROFILES.map(str::to_string),
         None,
     )
 }
@@ -636,7 +654,7 @@ fn tier_text(
     let mut text = core(kit, &format!("{tier}.md"))?.trim_end().to_string();
     text.push_str("\n\n");
     if tier == "central" {
-        for n in profiles {
+        for n in profiles.iter().filter(|n| *n != GARITA) {
             text.push_str(core(kit, &format!("prompt-profiles/{n}.md"))?.trim_end());
             text.push_str("\n\n");
         }
@@ -732,7 +750,7 @@ pub(crate) fn render_with(
         }
         Some(p) => Some(read(Path::new(p))?),
     };
-    let vars: Map<String, Value> = match (&vars_text, vars_path) {
+    let mut vars: Map<String, Value> = match (&vars_text, vars_path) {
         (Some(text), Some(p)) => {
             match serde_json::from_str(text).map_err(|e| format!("{p}: {e}"))? {
                 Value::Object(m) => m,
@@ -762,12 +780,22 @@ pub(crate) fn render_with(
         None => None,
     };
     let charter = skill.as_ref().map(crate::skill::Skill::charter);
-    let mut text = tier_text(
-        kit.as_deref(),
-        tier,
-        &profiles_of(kit.as_deref(), &vars)?,
-        charter.as_deref(),
-    )?;
+    // A domain's SCOPE is its store's name, which its launch folder already says. Vars files
+    // written before the prompt had that slot don't set it, and their threads must still reload.
+    if tier == "domain" && !vars.contains_key("SCOPE") {
+        let scope = vars_path
+            .map(Path::new)
+            .filter(|p| crate::skill::vars_in_launch_folder(p, None))
+            .and_then(|p| p.parent()?.file_name()?.to_str());
+        if let Some(scope) = scope {
+            vars.insert("SCOPE".into(), json!(scope));
+        }
+    }
+    let profiles = profiles_of(kit.as_deref(), &vars)?;
+    for (k, v) in conditions(&profiles) {
+        vars.insert(k.into(), v);
+    }
+    let mut text = tier_text(kit.as_deref(), tier, &profiles, charter.as_deref())?;
     if let Some(rules) = &rules {
         text.push_str("\n\n# This scope's rules\n\nThese add to the rules above and win where they conflict.\n\n");
         text.push_str(rules);

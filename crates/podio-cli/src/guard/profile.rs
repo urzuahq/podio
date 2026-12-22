@@ -106,6 +106,19 @@ fn py_truthy(v: Option<&Value>) -> bool {
     }
 }
 
+/// The default tool profiles: the kit's `profiles.json` when it has one, else podio's own, which
+/// only record (`mode: audit`).
+fn kit_profiles(kit: Option<&Path>) -> Result<Map<String, Value>, String> {
+    match kit
+        .map(|k| k.join("profiles.json"))
+        .filter(|p| p.symlink_metadata().is_ok())
+    {
+        Some(p) => read_object(&p),
+        None => serde_json::from_str(include_str!("../../../../kit/profiles.json"))
+            .map_err(|e| format!("built-in profiles.json: {e}")),
+    }
+}
+
 /// The thread's profile, most general layer first: kit `*`, kit tier, scope `*`, scope tier,
 /// scope thread, then `PROFILE` in the vars file.
 pub(super) fn resolve(mark: &MarkDoc) -> Result<Profile, String> {
@@ -132,10 +145,7 @@ pub(super) fn resolve(mark: &MarkDoc) -> Result<Profile, String> {
             .map(str::to_string)
     };
     let kit = paths::kit();
-    let kit_profiles = match &kit {
-        Some(k) => read_object(&k.join("profiles.json"))?,
-        None => Map::new(),
-    };
+    let kit_profiles = kit_profiles(kit.as_deref())?;
     let local = read_object(&Path::new(&launch).join("profiles.json"))?;
     let tier = mark.tier.as_str();
     let mut doc = Map::new();

@@ -21,11 +21,14 @@ podio is for anyone, and an install without its first operator's private kit got
 - With no kit, every tier renders from the built-in text; a kit file replaces it, a `.local.md` file adds to it, and a kit file that can't be read is an error. — evidence: test:crates/podio-cli/tests/prompt.rs
 - The built-in text names no operator's own paths, hosts or helpers. — evidence: test:crates/podio-cli/tests/prompt.rs
 - The operator's copies are gone from the kit on every machine, and each running thread's prompt differs from before only as listed.
-- Where the guard's default profiles and the old status page template live is decided and done.
-- A scope whose repos don't run garita gets prompts that don't assume it.
+- The guard's default profiles and the exec tool are built in, and podio registers the tool. — evidence: test:crates/podio-cli/tests/machine.rs
+- The status page links no template from the kit, and the old one is deleted.
+- A scope whose repos don't run garita gets prompts that don't assume it. — evidence: test:crates/podio-cli/tests/prompt.rs
+- The old Python engine, its aliases and its docs are deleted, once nothing on any machine uses them.
 
 > **Revision log**
 >
 > | Date | Change | Class |
 > |---|---|---|
 > | 2026-12-22 | Initial record, per urzuahq decision 4503. | **structural** |
+> | 2026-12-22 | Widened by urzuahq decision 4529: the guard defaults and the exec tool move in, garita becomes an optional profile, and the old template and the Python engine go. | **structural** |

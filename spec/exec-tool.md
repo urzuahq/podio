@@ -1,0 +1,12 @@
+# The exec tool v1
+
+Status: draft. Source: MILE-19. Code: `crates/podio-cli/src/machine/cell.rs`; the server itself is `kit/cell.mjs`, built into the binary.
+
+`podio cell` is an MCP server, named `cell`, with two tools: `exec` runs a JavaScript cell, and `wait` collects from one still running or stops it. Inside a cell, `tools.sh`, `tools.gh`, `tools.t3`, `tools.podio`, `tools.read` and `tools.agent` are functions, and `hand: "<machine>"` runs a call on another machine from the hosts file over SSH. Only what the cell passes to `text(...)` returns to the model. It needs Node.js: the one on `PATH`, else the newest nvm installed.
+
+- Every call is journaled before and after, in `<state root>/exec/journal.jsonl`.
+- A call that times out or loses its connection reports an unknown outcome and is never retried.
+- A machine marked `production` in the hosts file is refused from any other machine.
+- A cell is as trusted as the thread's own shell. Its clean scope isn't a security boundary.
+
+`podio cell --register` adds the server to each of the user's Claude accounts (`~/.claude.json`, and `.claude.json` in each `~/.claude-*` folder that isn't a backup), as `~/.local/bin/podio cell`, so `podio install` updates it with everything else. It replaces an earlier registration of `cell`, keeps every other key and the file's mode, and prints what it changed; `--dry-run` writes nothing. A session that is running keeps the server it started. `podio doctor` checks the registration.

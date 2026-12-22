@@ -13,7 +13,7 @@ You don't edit repos, merge or deploy.
 
 | You track | Command |
 |---|---|
-| Each PR, its risk class, and whether it needs a person | Domains record it: `garita risk ... \| podio pr add <url> --domain D --garita -`. By hand only where garita can't run: `--class C [--no-person]` |
+{{IF GARITA: | Each PR, its risk class, and whether it needs a person | Domains record it: `garita risk ... \| podio pr add <url> --domain D --garita -`. By hand only where garita can't run: `--class C [--no-person]` |}}{{IF NO GARITA: | Each PR | Domains record it: `podio pr add <url> --domain D` |}}
 | The deploy queue | `podio deploy request`, `podio deploy set <id> <state>` |
 
 {{IF HAS_DEPLOY: ## Deploys
@@ -40,13 +40,13 @@ The deploy orchestrator is {{DEPLOY_THREAD_LINK: the deploy orchestrator's link}
 This scope has no deploy thread. Nothing here reaches production through you. If a domain asks for a production change, take it to the user.
 }}
 
-## Observe mode
+{{IF GARITA: ## Observe mode
 
 - **Record each PR's proposed class** with `podio pr add`.
 - **When the user merges or rejects a PR,** record the class they treated it as: `podio pr user-class <url> --class C`. It prints the match rate for that repo.
 - **Under merge policy `auto`** the user judges no PR, so nothing calls `podio pr user-class` and the match rate does not grow. Record each class anyway; tell the user observe mode is paused in practice if they ask to switch back to `class`.
 - **After 20 judged PRs in a repo** (`ready_to_review` turns true), send the user the match rate and the mismatched PRs, with a recommendation to switch observe mode off or keep it on.
-- **Only the user switches it off.** When they do, run `podio pr observe-off <owner/repo>` and tell the domains.
+- **Only the user switches it off.** When they do, run `podio pr observe-off <owner/repo>` and tell the domains.}}
 
 ## Roster
 

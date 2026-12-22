@@ -270,7 +270,7 @@ fn a_symlink_to_another_engine_is_refused_unless_init() {
         .status()
         .unwrap();
     assert!(done.success());
-    assert_eq!(fs::read_link(&link).unwrap(), other);
+    assert_eq!(fs::read_link(&link).unwrap(), target);
 }
 
 #[test]

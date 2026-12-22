@@ -562,7 +562,7 @@
     const name = NAMES[action] || "Action";
     const msg = r.ok ? done(r.out) + (r.out.warning && !r.out.gate ? " (" + r.out.warning + ")" : "") : (r.out.error || "Failed.");
     result.className = "result " + (r.ok ? "ok" : "bad");
-    if (r.ok) setTimeout(() => { closeActed(b); settle(); }, 1500);
+    if (r.ok) setTimeout(() => { if (!typing()) closeActed(b); settle(); }, 1500);
     result.textContent = msg;
     if (r.ok) notice(name + ": " + msg.split("\n")[0], false, r.out.url);
     else notice(name + " failed: " + msg.split("\n")[0], true);
