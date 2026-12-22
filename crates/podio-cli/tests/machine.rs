@@ -697,7 +697,21 @@ fn the_exec_tool_registers_in_both_of_the_main_accounts_configs() {
     assert!(h.podio(&["cell", "--register"]).status.success());
     let text = fs::read_to_string(h.0.join(".claude/.claude.json")).unwrap();
     let v: Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(v["mcpServers"]["cell"]["args"], serde_json::json!(["cell"]));
+    let podio = h.0.join(".local/bin/podio").display().to_string();
+    let own = serde_json::json!({"type": "stdio", "command": podio, "args": ["cell"]});
+    assert_eq!(
+        v["mcpServers"]["cell"], own,
+        "nothing of the old copy stays"
+    );
+
+    fs::rename(h.0.join(".claude"), h.0.join("dotclaude")).unwrap();
+    std::os::unix::fs::symlink(h.0.join("dotclaude"), h.0.join(".claude")).unwrap();
+    h.write("dotclaude/.claude.json", "{}");
+    let failed = json_of(&h.podio(&["doctor"]))["failed"].to_string();
+    assert!(
+        failed.contains("dotclaude/.claude.json"),
+        "a linked folder's file is named: {failed}"
+    );
 }
 
 #[test]
