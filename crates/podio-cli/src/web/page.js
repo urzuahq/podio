@@ -562,6 +562,7 @@
     const name = NAMES[action] || "Action";
     const msg = r.ok ? done(r.out) + (r.out.warning && !r.out.gate ? " (" + r.out.warning + ")" : "") : (r.out.error || "Failed.");
     result.className = "result " + (r.ok ? "ok" : "bad");
+    if (r.ok) setTimeout(() => { closeActed(b); settle(); }, 1500);
     result.textContent = msg;
     if (r.ok) notice(name + ": " + msg.split("\n")[0], false, r.out.url);
     else notice(name + " failed: " + msg.split("\n")[0], true);
@@ -838,9 +839,26 @@
       at.scrollIntoView({ block: "start" });
     } else if (!first) window.scrollTo(0, 0);
   }
+  /** Goes to a tab or a card by its hash; one already there is opened again. */
+  function goTo(hash) {
+    if (location.hash === hash) followHash(false);
+    else location.hash = hash;
+  }
   function setupViews() {
     if (!$("#views")) return;
     const list = $("#inbox");
+    if (list && list.openPeek) {
+      // A PR's card is in its own tab, so opening its row, by tap, Enter, Space or the palette,
+      // goes there: its buttons are never pressed out of sight.
+      const open = list.openPeek.bind(list);
+      list.openPeek = (row) => {
+        const pr = $(".uk-peek__more a", row);
+        if (!pr) return open(row);
+        // Moving through rows with one open must not leave the tab.
+        if (list.peekRow) return list.closePeek();
+        goTo(pr.hash);
+      };
+    }
     if (list && list.visibleRows) {
       const all = list.visibleRows.bind(list);
       list.visibleRows = () => all().filter(inView);
@@ -974,10 +992,7 @@
     list.addEventListener("click", (e) => {
       const row = e.target.closest(".uk-session");
       if (!row || e.target.closest(".uk-peek, button, a")) return;
-      // A PR's card is in its own tab, so its row goes straight there.
-      const pr = $(".uk-peek__more a", row);
-      if (pr) location.hash = pr.hash;
-      else if (row.hasAttribute("data-peek")) list.closePeek();
+      if (row.hasAttribute("data-peek")) list.closePeek();
       else list.openPeek(row);
     });
     list.addEventListener("uk-answer", (e) => {
@@ -1030,13 +1045,15 @@
     palette.addEventListener("uk-command", (e) => {
       const row = rowOf(list, e.detail.id);
       if (!row) return;
-      const pr = $(".uk-peek__more a", row);
-      if (pr) { location.hash = pr.hash; return; }
-      if (!inView(row) || view === "prs" || view === "more") location.hash = "needs";
-      showView(view === "prs" || view === "more" || !inView(row) ? "needs" : view);
+      if (!$(".uk-peek__more a", row) && (view === "prs" || view === "more" || !inView(row))) {
+        // pushState sends no hashchange, which would select the tab's first row over this one.
+        history.pushState(null, "", "#needs");
+        showView("needs");
+      }
       row.scrollIntoView({ block: "center" });
+      if (list.peekRow !== row) list.closePeek();
       list.openPeek(row);
-      row.focus();
+      if (inView(row) && row.offsetParent) row.focus();
     });
   }
   function typing() {
@@ -1051,7 +1068,14 @@
     reload();
   }
   // An item open to read or answer, or a passkey prompt, holds a reload until it closes.
-  const peeking = () => !!document.querySelector("main [data-peek]");
+  const peeking = () => !!document.querySelector("main [data-peek]")
+    || (view === "prs" && !!document.querySelector(".review-more[open]"));
+  /** Closes the card an action went through on, so the page can show what it changed. */
+  function closeActed(b) {
+    const more = b.closest(".review-more"), list = $("#inbox");
+    if (more) more.open = false;
+    else if (list && list.peekRow && list.peekRow.contains(b)) list.closePeek();
+  }
   setInterval(settle, 3000);
   function onVersion(v) {
     if (!v || v === document.body.dataset.version) return;

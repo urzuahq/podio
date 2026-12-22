@@ -179,7 +179,7 @@ main:is([data-view=decisions], [data-view=todo]) .uk-section__count { display: n
   .uk-session { grid-template-columns: auto minmax(0, 1fr) auto; padding-block: var(--uk-space-8); }
   .uk-session__title { grid-area: 1 / 2; max-width: none; white-space: normal; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; font-size: var(--uk-text-15); }
   .uk-session__summary { display: none; }
-  .uk-session__meta { grid-area: 2 / 2; color: var(--uk-text-muted); }
+  .uk-session__meta { grid-area: 2 / 2; min-width: 0; padding-right: 9ch; color: var(--uk-text-muted); }
   .uk-session__state { grid-area: 2 / 2 / 3 / -1; }
   .uk-session__more { grid-area: 1 / 3; margin-block: calc(var(--uk-space-10) * -1); }
   #keys, .for-you-bar > .muted { display: none; }
