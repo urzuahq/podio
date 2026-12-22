@@ -21,8 +21,9 @@ echo "$*" >> "$d/calls"
 case "$1 $2" in
   "api user") echo octo; exit 0;;
   "api repos/acme/web/contents/.podio/config.yml") cat "$d/config.json"; exit 0;;
-  "api --paginate") cat "$d/reviews" 2>/dev/null; exit 0;;
+  "api --paginate") case "$3" in */rules/branches/*) [ -f "$d/required.json" ] && { echo '[]'; exit 0; };; esac; cat "$d/reviews" 2>/dev/null; exit 0;;
   "pr view") n=${3##*/}; cat "$d/pr$n.json"; exit 0;;
+  "pr checks") [ -f "$d/required.json" ] && { cat "$d/required.json"; exit 0; };;
 esac
 echo "gh: Not Found (HTTP 404)" >&2
 exit 1
@@ -167,6 +168,66 @@ fn red_checks_refuse_with_no_approval_path() {
         .fails("central", &["ready", &url(3)])
         .contains("podio: checks are red"));
     assert!(!e.calls().contains("api user"), "{}", e.calls());
+}
+
+#[test]
+fn a_red_check_the_branch_does_not_require_is_named_on_the_card_and_blocks_nothing() {
+    let e = Env::new();
+    let base = r#", "baseRefName": "main""#;
+    let checks = |ci: &str| {
+        format!(
+            r#"[{{"name": "claude / review", "conclusion": "FAILURE"}}, {{"name": "ci", "conclusion": "{ci}"}}]"#
+        )
+    };
+    e.pr(6, &pr_doc(6, &checks("SUCCESS"), base));
+    assert!(
+        e.fails("central", &["ready", &url(6)])
+            .contains("checks are red: claude / review"),
+        "unreadable requirements still refuse"
+    );
+    fs::write(e.dir.join("gh/required.json"), r#"[{"name": "ci"}]"#).unwrap();
+    let out = e.ok("central", &["ready", &url(6)]);
+    assert_eq!(
+        out["merge"]["red_optional"],
+        serde_json::json!(["claude / review"]),
+        "{out}"
+    );
+    assert!(out["note"]
+        .as_str()
+        .unwrap()
+        .contains("red but not required"));
+    e.pr(6, &pr_doc(6, &checks("FAILURE"), base));
+    let said = e.fails("central", &["ready", &url(6)]);
+    assert!(
+        said.contains("checks are red: ci") && !said.contains("claude"),
+        "{said}"
+    );
+}
+
+#[test]
+fn a_new_head_says_whose_approval_it_undid() {
+    let e = Env::new();
+    e.pr(8, &pr_doc(8, "[]", ""));
+    let old = "a".repeat(40);
+    let at = format!("https://github.com/acme/web/pull/8@{old}");
+    e.ok("central", &["todo", "add", "Old", "--merge", &at]);
+    Store::open(e.dir.join("state/t/state.db"), "t")
+        .unwrap()
+        .edit(&Actor::Central, |st| {
+            st.list_mut(podio_state::Collection::Todos)[0]["merge"]["awaiting"] =
+                serde_json::json!({"by": "me@github", "head": old, "approved_at": "2026-12-01T00:00:00+00:00"});
+            Ok(())
+        })
+        .unwrap();
+    let m = e.ok("central", &["ready", &url(8)])["merge"].clone();
+    assert!(m["awaiting"].is_null(), "{m}");
+    assert_eq!(m["reset"]["by"], "me@github", "{m}");
+    assert_eq!(m["reset"]["head"], old, "{m}");
+    let again = e.ok("central", &["ready", &url(8)])["merge"].clone();
+    assert_eq!(
+        again["reset"]["head"], old,
+        "kept when carded again: {again}"
+    );
 }
 
 #[test]

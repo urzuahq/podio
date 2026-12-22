@@ -108,6 +108,17 @@ fn short(x: &str) -> String {
     x.chars().take(7).collect()
 }
 
+/// The approval a new head undid, from a card's `merge` at the old one: whose, for which head, when.
+pub(crate) fn reset_of(old: &Value) -> Option<Value> {
+    let head = old.get("head")?;
+    ["awaiting", "queued", "auto"]
+        .iter()
+        .map(|k| &old[*k])
+        .find(|a| a.is_object() && a.get("head") == Some(head))
+        .map(|a| json!({"by": a["by"], "head": head, "approved_at": a["approved_at"], "at": now()}))
+        .or_else(|| old.get("reset").filter(|r| r.is_object()).cloned())
+}
+
 pub(super) fn run(a: Args, ctx: &Ctx) -> Res {
     let actor = super::actor(ctx)?;
     let (url, sha) = a.target.rsplit_once('@').unwrap_or(("", &a.target));
@@ -134,7 +145,7 @@ pub(super) fn run(a: Args, ctx: &Ctx) -> Res {
         "view",
         url,
         "--json",
-        "url,state,headRefOid,title,isDraft,mergeable,statusCheckRollup,number",
+        "url,state,headRefOid,baseRefName,title,isDraft,mergeable,statusCheckRollup,number",
     ]);
     let pr = if ok {
         serde_json::from_str::<Value>(&so)
@@ -177,8 +188,16 @@ pub(super) fn run(a: Args, ctx: &Ctx) -> Res {
         .copied()
         .filter(|c| RED.contains(&check_state(c).as_str()))
         .partition(|c| clears_on_approval(&clears, c));
-    if !blocking.is_empty() {
-        let names: Vec<String> = blocking.iter().map(|c| check_name(c)).collect();
+    // A red check the branch doesn't require holds no merge: the card names it instead.
+    let mut optional: Vec<String> = Vec::new();
+    let mut names: Vec<String> = blocking.iter().map(|c| check_name(c)).collect();
+    if !names.is_empty() {
+        let base = s(&pr, "baseRefName");
+        if let Some(required) = crate::web::merge_gh::required_of(url, base, &checks) {
+            (names, optional) = names.into_iter().partition(|n| required.contains(n));
+        }
+    }
+    if !names.is_empty() {
         return die(format!("checks are red: {}", names.join(", ")));
     }
     let cleared: Vec<String> = cleared.iter().map(|c| check_name(c)).collect();
@@ -214,6 +233,12 @@ pub(super) fn run(a: Args, ctx: &Ctx) -> Res {
                 json!(cleared.iter().take(20).collect::<Vec<_>>()),
             );
         }
+        if !optional.is_empty() {
+            m.insert(
+                "red_optional".into(),
+                json!(optional.iter().take(20).collect::<Vec<_>>()),
+            );
+        }
         let found = st.list(Collection::Todos).iter().position(|x| {
             todo_open(x)
                 && x.get("merge")
@@ -237,6 +262,15 @@ pub(super) fn run(a: Args, ctx: &Ctx) -> Res {
                 }
             }
             let o = obj(t);
+            // The person's tap was for the old version; the card says why it's back.
+            let reset = if old.get("head").and_then(Value::as_str) == Some(head.as_str()) {
+                old.get("reset").filter(|r| r.is_object()).cloned()
+            } else {
+                reset_of(&old)
+            };
+            if let Some(reset) = reset {
+                obj(&mut merge).insert("reset".into(), reset);
+            }
             if old.get("head").and_then(Value::as_str) != Some(head.as_str()) {
                 changes.push(format!(
                     "re-pinned from {} to {}",
@@ -307,6 +341,13 @@ pub(super) fn run(a: Args, ctx: &Ctx) -> Res {
         notes.push(format!(
             "red until the user approves: {}; the user's Approve and merge approves it, then it merges when green",
             cleared.join(", ")
+        ));
+    }
+    if !optional.is_empty() {
+        res.insert("red_optional".into(), json!(optional));
+        notes.push(format!(
+            "red but not required, shown on the card: {}",
+            optional.join(", ")
         ));
     }
     if !pending.is_empty() {

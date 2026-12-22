@@ -202,6 +202,9 @@ fn verdict(card: &Value) -> String {
     if !waits.is_empty() {
         return format!("Waits on: {}", waits.join(", "));
     }
+    if let Some(r) = super::merge_html::reset(card) {
+        return r;
+    }
     if is_set(m.get("approve_only")) {
         return "Approve only: never merges".into();
     }
@@ -581,6 +584,14 @@ mod tests {
             item(&blocked, 0).contains("<p class=\"uk-prpanel__blocked\">Can't merge: closed</p>")
         );
         assert!(item(&running, 0).contains("uk-review__verdict\">Checks running<"));
+
+        let mut reset = merge("9", "api", "2026-12-02T00:00:00+00:00", &green());
+        reset["merge"]["reset"] = json!({"by": "me", "head": "b".repeat(40)});
+        let h = queue(&[&reset], 0);
+        let said = "Your approval was reset by a new version. Tap again.";
+        assert!(h.matches(said).count() >= 2, "verdict and card: {h}");
+        reset["merge"]["awaiting"] = json!({"head": "a".repeat(40), "by": "me"});
+        assert!(!queue(&[&reset], 0).contains(said), "tapped again");
     }
 
     #[test]
