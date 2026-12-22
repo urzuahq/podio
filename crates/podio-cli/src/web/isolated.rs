@@ -580,6 +580,7 @@ mod tests {
         assert_eq!(peer_owner_in(table, at(40004), page), None);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_connection_from_another_uid_is_closed_and_the_proxys_is_served() {
         use axum::serve::Listener as _;

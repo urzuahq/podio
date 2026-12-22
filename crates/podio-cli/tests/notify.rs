@@ -410,7 +410,10 @@ fn publish_infers_the_type_and_picks_the_skill() {
     let got = e.ok("central", &["publish", &page]);
     assert_eq!(got["publish"]["type"], "page");
     assert_eq!(got["publish"]["skill"], "host");
-    assert_eq!(got["publish"]["path"], page);
+    assert_eq!(
+        got["publish"]["path"],
+        fs::canonicalize(&page).unwrap().display().to_string()
+    );
     assert_eq!(
         e.ok("central", &["publish", &site_dir])["publish"]["type"],
         "page"
