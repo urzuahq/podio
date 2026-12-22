@@ -20,7 +20,7 @@ podio is for anyone, and an install without its first operator's private kit got
 
 - With no kit, every tier renders from the built-in text; a kit file replaces it, a `.local.md` file adds to it, and a kit file that can't be read is an error. — evidence: test:crates/podio-cli/tests/prompt.rs
 - The built-in text names no operator's own paths, hosts or helpers. — evidence: test:crates/podio-cli/tests/prompt.rs
-- The operator's copies are gone from the kit on every machine, and each running thread's prompt differs from before only as listed. — waived: process-outcome -- seen on each machine on 2026-12-22, in the revision log
+- The operator's copies are gone from the kit on every machine, and each running thread's prompt differs from before only as listed. — waived: process-outcome -- compared on 2026-12-22 after the operator's copies were deleted: all 23 launch files on one machine and both on the second render with nothing unfilled, and the deploy thread's on the third; the one change is the dropped sentence about the old engine's alias
 - The guard's default profiles and the exec tool are built in, and podio registers the tool. — evidence: test:crates/podio-cli/tests/machine.rs
 - The status page links no template from the kit, and the old one is deleted. — waived: process-outcome -- podio#229 dropped the link; the template was deleted from the operator's kit
 - A scope whose repos don't run garita gets prompts that don't assume it. — evidence: test:crates/podio-cli/tests/prompt.rs
