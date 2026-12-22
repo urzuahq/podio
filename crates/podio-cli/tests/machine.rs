@@ -675,6 +675,46 @@ fn doctor_notes_a_box_nobody_sealed_and_fails_no_check_for_it() {
 }
 
 #[test]
+fn the_exec_tool_registers_in_both_of_the_main_accounts_configs() {
+    let h = Home::new();
+    h.script("node", "exit 0");
+    h.write(".local/bin/podio", "#!/bin/sh\n");
+    h.write(".claude.json", "{}");
+    let o = json_of(&h.podio(&["cell", "--register"]));
+    assert_eq!(o["accounts"].as_array().unwrap().len(), 1, "{o}");
+    assert!(!o["not_there_yet"].to_string().contains(".claude/"), "{o}");
+
+    // As left by a start with CLAUDE_CONFIG_DIR=~/.claude, holding an old copy of the tool.
+    h.write(
+        ".claude/.claude.json",
+        r#"{"mcpServers": {"cell": {"command": "node", "args": ["old/cell.mjs"]}}}"#,
+    );
+    let failed = json_of(&h.podio(&["doctor"]))["failed"].to_string();
+    assert!(
+        failed.contains("registered in .claude/.claude.json"),
+        "{failed}"
+    );
+    assert!(h.podio(&["cell", "--register"]).status.success());
+    let text = fs::read_to_string(h.0.join(".claude/.claude.json")).unwrap();
+    let v: Value = serde_json::from_str(&text).unwrap();
+    let podio = h.0.join(".local/bin/podio").display().to_string();
+    let own = serde_json::json!({"type": "stdio", "command": podio, "args": ["cell"]});
+    assert_eq!(
+        v["mcpServers"]["cell"], own,
+        "nothing of the old copy stays"
+    );
+
+    fs::rename(h.0.join(".claude"), h.0.join("dotclaude")).unwrap();
+    std::os::unix::fs::symlink(h.0.join("dotclaude"), h.0.join(".claude")).unwrap();
+    h.write("dotclaude/.claude.json", "{}");
+    let failed = json_of(&h.podio(&["doctor"]))["failed"].to_string();
+    assert!(
+        failed.contains("dotclaude/.claude.json"),
+        "a linked folder's file is named: {failed}"
+    );
+}
+
+#[test]
 fn registering_the_exec_tool_keeps_every_other_number_exact() {
     let h = Home::new();
     h.script("node", "exit 0");
