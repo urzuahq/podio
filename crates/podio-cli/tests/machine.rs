@@ -666,6 +666,12 @@ fn the_exec_tool_registers_in_each_account_and_keeps_the_rest() {
         ".claude.json",
         r#"{"zeta": 1, "mcpServers": {"cell": {"command": "node", "args": ["old/cell.mjs"]}, "x": {"command": "y"}}, "alpha": 2}"#,
     );
+    let none = Home::new();
+    none.script("node", "exit 0");
+    none.write(".local/bin/podio", "#!/bin/sh\n");
+    let o = none.podio(&["cell", "--register"]);
+    assert!(!o.status.success() && stderr(&o).contains("start Claude once"));
+    fs::create_dir_all(h.0.join(".claude-new")).unwrap();
     h.write(".claude-work/.claude.json", "{}");
     h.write(".claude-old.bak/.claude.json", "{}");
     fs::set_permissions(
@@ -677,6 +683,8 @@ fn the_exec_tool_registers_in_each_account_and_keeps_the_rest() {
     let o = h.podio(&["cell", "--register", "--dry-run"]);
     assert!(o.status.success(), "{}", stderr(&o));
     assert_eq!(json_of(&o)["accounts"].as_array().unwrap().len(), 2);
+    let missing = json_of(&o)["not_there_yet"].to_string();
+    assert!(missing.contains(".claude-new/.claude.json"), "{missing}");
     assert_eq!(
         fs::read_to_string(h.0.join(".claude.json")).unwrap(),
         before

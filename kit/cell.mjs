@@ -96,6 +96,7 @@ function resolveHand(name) {
   const h = hosts().find((x) => x.name === name);
   if (!h) throw fail(`unknown hand ${JSON.stringify(name)}; known: ${hosts().map((x) => x.name).join(", ")}`, "not_run");
   if (h.production && !h.local) throw fail(`hand ${JSON.stringify(name)} holds production authority and is worked only by the deploy orchestrator on it; send a deploy request through central`, "not_run");
+  if (!h.local && !h.ssh) throw fail(`hand ${JSON.stringify(name)} has no "ssh" in ${HOSTS_FILE}`, "not_run");
   return h;
 }
 function fail(message, outcome, extra = {}) {

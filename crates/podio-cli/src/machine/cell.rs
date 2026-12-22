@@ -50,8 +50,9 @@ fn node() -> Result<PathBuf> {
         .ok_or_else(|| "node isn't installed: the exec tool needs it".into())
 }
 
-/// The accounts' config files: `~/.claude.json`, and `.claude.json` in each `~/.claude-*` folder.
-pub(super) fn accounts() -> Result<Vec<PathBuf>> {
+/// Where each account keeps its config, there or not: `~/.claude.json`, and `.claude.json` in each
+/// `~/.claude-*` folder.
+fn configs() -> Result<Vec<PathBuf>> {
     let home = home()?;
     let mut files = vec![home.join(".claude.json")];
     for e in std::fs::read_dir(&home).into_iter().flatten().flatten() {
@@ -61,8 +62,17 @@ pub(super) fn accounts() -> Result<Vec<PathBuf>> {
             files.push(e.path().join(".claude.json"));
         }
     }
+    files.sort();
+    Ok(files)
+}
+
+/// The accounts' config files that exist.
+pub(super) fn accounts() -> Result<Vec<PathBuf>> {
     // A linked config is written where it lives, not replaced by a file.
-    let mut files: Vec<PathBuf> = files.iter().filter_map(|f| f.canonicalize().ok()).collect();
+    let mut files: Vec<PathBuf> = configs()?
+        .iter()
+        .filter_map(|f| f.canonicalize().ok())
+        .collect();
     files.sort();
     files.dedup();
     Ok(files)
@@ -128,7 +138,18 @@ fn register(dry_run: bool) -> Result<()> {
         let changed = register_in(&file, &entry, dry_run)?;
         done.push(json!({"file": file.display().to_string(), "changed": changed}));
     }
-    out(&json!({"cell": entry, "accounts": done, "dry_run": dry_run}));
+    let missing: Vec<String> = configs()?
+        .iter()
+        .filter(|f| !f.exists())
+        .map(|f| f.display().to_string())
+        .collect();
+    if done.is_empty() {
+        return Err(format!(
+            "no Claude account to register in: {} isn't there yet; start Claude once, then run this again",
+            missing.join(", ")
+        ));
+    }
+    out(&json!({"cell": entry, "accounts": done, "not_there_yet": missing, "dry_run": dry_run}));
     Ok(())
 }
 
