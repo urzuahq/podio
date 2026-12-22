@@ -517,6 +517,9 @@ fn assess(
         } else {
             "review (needs someone other than its author)".into()
         }),
+        // The merging login has approved, and a red check alone explains why GitHub blocks it. A
+        // review assumed owed here would keep the watch from re-running that check.
+        "" if !failing.is_empty() => {}
         _ => waiting.push(if br.code_owner {
             "review (needs a code owner's approval)".into()
         } else {
@@ -1838,6 +1841,36 @@ mod tests {
             vec!["review (needs a code owner other than its author)"]
         );
         assert!(!req.ok);
+    }
+
+    #[test]
+    fn a_red_check_explains_the_block_after_the_approval_so_the_watch_can_re_run_it() {
+        let rules = ruleset(&["ci"], 0, true);
+        let at = |conclusion: &str| {
+            assess(
+                pr(
+                    "",
+                    "BLOCKED",
+                    json!([run("ci", "ci", "COMPLETED", conclusion)]),
+                ),
+                HEAD,
+                &[],
+                false,
+                Some(&rules),
+                &who(false, false),
+            )
+        };
+        let red = at("FAILURE");
+        assert_eq!(red.waiting, Vec::<String>::new());
+        assert_eq!(red.failing, vec!["ci (failure)"]);
+        assert!(!red.ok, "red never merges");
+        let green = at("SUCCESS");
+        assert_eq!(
+            green.waiting,
+            vec!["review (needs a code owner's approval)"],
+            "still blocked once green: a review may be owed"
+        );
+        assert!(!green.ok);
     }
 
     #[test]

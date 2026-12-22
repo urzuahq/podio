@@ -5717,7 +5717,8 @@ fn an_approval_waits_out_a_hold_and_merges_when_it_is_met() {
     github_pr(&e, HEAD, "REVIEW_REQUIRED", false);
     let id = merge_todo(&e, 7, HEAD, "standard", &json!({}));
     e.thread("api", "domain", "here");
-    let (s, mut a) = signed_in_with(&e, &[("PODIO_MERGE_WATCH_EVERY", "1")]);
+    // The watch sleeps until the hold is in place, or it could merge first.
+    let (s, mut a) = signed_in_with(&e, &[("PODIO_MERGE_WATCH_EVERY", "3600")]);
     checked_card(&s, &format!("todo:{id}"));
     let body =
         json!({"todo": id.to_string(), "head": HEAD, "card": s.card_id(&format!("todo:{id}"))});
@@ -5738,6 +5739,8 @@ fn an_approval_waits_out_a_hold_and_merges_when_it_is_met() {
         }
     });
     github_pr(&e, HEAD, "APPROVED", true);
+    drop(s);
+    let _s = e.serve_with(Stdio::inherit(), &[("PODIO_MERGE_WATCH_EVERY", "1")]);
     let aw = || todo_of(&e, id)["merge"]["awaiting"].clone();
     assert!(eventually(|| aw()["held"].is_array()), "{}", aw());
     std::thread::sleep(Duration::from_secs(3));
