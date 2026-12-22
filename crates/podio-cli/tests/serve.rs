@@ -1906,7 +1906,11 @@ fn github_sign_in(s: &Server, a: &mut WebauthnAuthenticator<SoftPasskey>) {
     );
     assert_eq!(r.status, 200, "{}", r.text);
     let m: Value = serde_json::from_str(r.body["manifest"].as_str().unwrap()).unwrap();
-    assert_eq!(m["redirect_url"], format!("{ORIGIN}/github/callback"));
+    assert_eq!(
+        m["redirect_url"],
+        format!("{ORIGIN}/github/callback"),
+        "{m}"
+    );
     let body = json!({"state": state_in(r.body["action"].as_str().unwrap()), "code": "reg1"});
     let r = s.post("/github/finish", step_up_prf(s, a, "/github/finish", &body));
     assert_eq!(r.status, 200, "{}", r.text);
@@ -7332,7 +7336,7 @@ fn an_approval_refused_by_the_secondary_limit_retries_after_retry_after() {
         &e,
         "api+-X",
         "gh: You have exceeded a secondary rate limit. (HTTP 403)",
-        "HTTP/2.0 403 Forbidden\nRetry-After: 2\n\n{\"message\": \"You have exceeded a secondary rate limit.\"}",
+        "HTTP/2.0 403 Forbidden\nRetry-After: 5\n\n{\"message\": \"You have exceeded a secondary rate limit.\"}",
     );
     let card = s.card_id(&format!("todo:{id}"));
     let body = json!({"todo": id.to_string(), "head": HEAD, "card": card});

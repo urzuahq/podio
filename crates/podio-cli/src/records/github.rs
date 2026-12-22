@@ -353,11 +353,9 @@ pub(crate) fn act_as(token: String, login: String) -> AsPerson {
     AsPerson(())
 }
 
-impl AsPerson {
-    /// Why a write fell back to the machine's own login, when one did.
-    pub(crate) fn note(&self) -> Option<String> {
-        PERSON.with_borrow(|p| p.as_ref().and_then(|p| p.note.clone()))
-    }
+/// Why a write of the live [`AsPerson`] fell back to the machine's own login, when one did.
+pub(crate) fn fell_back() -> Option<String> {
+    PERSON.with_borrow(|p| p.as_ref().and_then(|p| p.note.clone()))
 }
 
 impl Drop for AsPerson {

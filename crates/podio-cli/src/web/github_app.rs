@@ -256,7 +256,9 @@ impl Flows {
         let Some(f) = f.filter(|f| f.expires > Instant::now()) else {
             return fail("this GitHub sign-in has expired or was already used; start it again");
         };
-        if f.login != login || f.session != super::auth::csrf_for(session) {
+        // A registration only needs the same person: an App whose trip can't be finished after a new
+        // passkey sign-in would be left on GitHub with nothing holding its secret.
+        if f.login != login || !f.register && f.session != super::auth::csrf_for(session) {
             return fail("this GitHub sign-in was started from another session; start it again");
         }
         Ok(f)
@@ -310,13 +312,11 @@ fn call(url: &str, bearer: Option<&str>, body: Option<&Value>) -> Result<Value> 
 }
 
 fn field(v: &Value, k: &str) -> Result<String> {
-    match v.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()) {
-        Some(s) => Ok(s.to_string()),
-        None => {
-            let why = v.get("message").and_then(Value::as_str).unwrap_or_default();
-            fail(format!("GitHub's answer has no {k}. {why}").trim())
-        }
+    if let Some(s) = v.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        return Ok(s.to_string());
     }
+    let why = v.get("message").and_then(Value::as_str).unwrap_or_default();
+    fail(format!("GitHub's answer has no {k}. {why}").trim())
 }
 
 /// The tokens in GitHub's answer, and when the refresh token ends. One that never expires is
@@ -537,7 +537,8 @@ pub(super) fn acting(
         Some((token, who)) => {
             let person = crate::records::github::act_as(token, who);
             let r = act();
-            note = person.note();
+            note = crate::records::github::fell_back();
+            drop(person);
             r
         }
         None => act(),
@@ -847,6 +848,8 @@ mod tests {
         assert!(flows.take(&state, "other", LOGIN).is_err());
         let (state, _) = flows.start(false, "tok", LOGIN, &site).unwrap();
         assert!(flows.take(&state, "tok", "other@example.com").is_err());
+        let (state, _) = flows.start(true, "tok", LOGIN, &site).unwrap();
+        assert!(flows.take(&state, "new session", LOGIN).is_ok());
     }
 
     #[test]

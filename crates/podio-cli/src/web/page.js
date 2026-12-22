@@ -168,10 +168,13 @@
     pk.challenge = b64uToBuf(pk.challenge);
     pk.user.id = b64uToBuf(pk.user.id);
     for (const c of pk.excludeCredentials || []) c.id = b64uToBuf(c.id);
+    // Some authenticators give PRF output later only for a passkey made with it asked for.
+    pk.extensions = { ...pk.extensions, prf: {} };
     let cred;
     try { cred = await navigator.credentials.create({ publicKey: pk }); } catch (e) { return fail(String(e)); }
+    const { prf: _, ...extensions } = cred.getClientExtensionResults();
     const credential = {
-      id: cred.id, rawId: bufToB64u(cred.rawId), type: cred.type, extensions: cred.getClientExtensionResults(),
+      id: cred.id, rawId: bufToB64u(cred.rawId), type: cred.type, extensions,
       response: { clientDataJSON: bufToB64u(cred.response.clientDataJSON), attestationObject: bufToB64u(cred.response.attestationObject) },
     };
     const r = await post("/auth/register", { attempt: o.out.attempt, credential, label: label.trim() || undefined, code });
@@ -360,11 +363,14 @@
     account.appendChild(p);
   }
   async function githubPost(path, body, confirmed) {
-    let r = await authed(() => post(path, body));
-    if (confirmed && r.status === 401 && r.out.auth === "step_up_required") {
+    const run = async () => {
+      const r = await post(path, body);
+      if (!confirmed || r.status !== 401 || r.out.auth !== "step_up_required") return r;
       const su = await stepUp(path, body);
-      r = su.ok ? await post(path, { ...body, stepup: su.stepup }) : su;
-    }
+      return su.ok ? post(path, { ...body, stepup: su.stepup }) : su;
+    };
+    let r = await run();
+    if (r.status === 401 && r.out.auth === "required" && (await signIn())) r = await run();
     if (!r.ok) fail("GitHub sign-in: " + (r.out.error || "failed"));
     return r.ok ? r.out : null;
   }
