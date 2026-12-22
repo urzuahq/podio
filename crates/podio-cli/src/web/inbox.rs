@@ -1,8 +1,10 @@
 //! The inbox: For you's cards as the kit's session list, server-rendered in the sections, order and
-//! markup the kit's `uk-session-list` would give them, each row's full card in its peek panel.
+//! markup the kit's `uk-session-list` would give them, and each card in full in the detail beside it.
 
 use std::fmt::Write as _;
+use std::sync::LazyLock;
 
+use regex::Regex;
 use serde_json::Value;
 
 use super::merge::ready_step;
@@ -173,7 +175,7 @@ fn question(card: &Value) -> &str {
         .unwrap_or_default()
 }
 
-/// The answers a number key picks in the peek, each naming the card button it presses:
+/// The answers a number key picks in the detail, each naming the card button it presses:
 /// `(label, action, reply)`. Only a button the card renders is offered, never an override.
 fn options(card: &Value, html: &str) -> Vec<(String, &'static str, String)> {
     let has = |action: &str| html.contains(&format!("data-action=\"{action}\""));
@@ -222,17 +224,115 @@ struct Row<'a> {
     pinned: bool,
 }
 
-fn row_html(r: &Row<'_>, now: i64) -> String {
-    let card = r.card;
-    let title = match s(card, "title") {
+/// A card's title without what the row shows elsewhere, and the names taken out of it: the PR a
+/// merge names, its own domain, the record it leads with and the decision it ends on.
+pub(super) fn plain_title(card: &Value) -> (String, Vec<String>) {
+    static PR: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(?:Approve and merge|Approve|Merge)\s+(?:[\w.-]+/)?([\w.-]+#\d+)(?:\s+on GitHub)?\s*[:,-]?\s+(.+)$")
+            .expect("pattern compiles")
+    });
+    static RECORD: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^([A-Z]{2,6}-\d+)(?:\s*\([A-Z][a-z]+\))?(?:\s+accepted)?:\s+(.+)$")
+            .expect("pattern compiles")
+    });
+    static DECISION: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(.+?)\s*\((decision \d+)(?:,[^)]*)?\)$").expect("pattern compiles")
+    });
+    let full = match s(card, "title") {
         "" => s(card, "subject"),
         t => t,
     };
-    let q = question(card);
-    let body = card_html(card, now);
-    let mut meta: Vec<String> = Vec::new();
+    let mut t = full.trim().to_string();
+    let mut names = Vec::new();
+    if let Some(m) = PR.captures(&t) {
+        names.push(m[1].to_string());
+        t = m[2].to_string();
+    }
     let domain = s(card, "domain");
     if !domain.is_empty() {
+        if let Some(rest) = t.strip_prefix(domain).filter(|r| r.starts_with([':', ' '])) {
+            t = rest.trim_start_matches([':', ' ']).to_string();
+        }
+    }
+    if let Some(m) = RECORD.captures(&t) {
+        // "MILE-6: Done, ..." says what is done, so the record stays in it.
+        if !m[2].starts_with("Done") {
+            names.push(m[1].to_string());
+            t = m[2].to_string();
+        }
+    }
+    if let Some(m) = DECISION.captures(&t) {
+        names.push(m[2].to_string());
+        t = m[1].to_string();
+    }
+    let t = t.strip_prefix("chore: ").unwrap_or(&t);
+    let mut c = t.chars();
+    let t = c
+        .next()
+        .map(|f| f.to_uppercase().chain(c).collect())
+        .unwrap_or_default();
+    (t, names)
+}
+
+/// The first sentence of `t`.
+fn first_sentence(t: &str) -> &str {
+    let t = t.trim();
+    let end = t
+        .char_indices()
+        .find(|(i, c)| {
+            matches!(c, '.' | '!' | '?') && t[i + 1..].starts_with(char::is_whitespace)
+                || *c == '\n'
+        })
+        .map_or(t.len(), |(i, c)| i + c.len_utf8());
+    t[..end].trim_end()
+}
+
+/// The longest reply a row's button shows; a longer one is read in the detail first.
+const ROW_REPLY: usize = 24;
+
+/// The one thing a row's own button does, as `(label, action, reply)`: the card's next step, or the
+/// reply its author recommends. None when the person has to read or choose first.
+fn row_action(
+    card: &Value,
+    html: &str,
+    opts: &[(String, &'static str, String)],
+) -> Option<(String, &'static str, String)> {
+    if s(card, "kind") == "decision" {
+        let answers: Vec<&(String, &'static str, String)> =
+            opts.iter().filter(|o| o.1 == "answer").collect();
+        let norm = |t: &str| t.trim().trim_end_matches('.').to_lowercase();
+        let rec = norm(s(card, "recommendation"));
+        let mut named = answers.iter().filter(|o| {
+            let r = norm(&o.2);
+            !rec.is_empty() && (rec == r || rec.starts_with(&format!("{r}:")))
+        });
+        let one = named.next().filter(|_| named.next().is_none());
+        return one
+            .filter(|o| o.2.chars().count() <= ROW_REPLY)
+            .map(|o| (*o).clone());
+    }
+    if let Some((_, action, reply)) = opts.first() {
+        let label = match *action {
+            "merge" => "Merge",
+            "approve-merge" => "Approve and merge",
+            "approve" | "approve-todo" => "Approve",
+            "accept" => "Accept",
+            _ => "Apply",
+        };
+        return Some((label.into(), action, reply.clone()));
+    }
+    (s(card, "kind") == "todo" && html.contains("data-action=\"done\""))
+        .then(|| ("Done".into(), "done", String::new()))
+}
+
+fn row_html(r: &Row<'_>) -> String {
+    let card = r.card;
+    let (title, names) = plain_title(card);
+    let body = card_html(card, 0);
+    let opts = options(card, &body);
+    let mut meta: Vec<String> = names.iter().map(|n| esc(n)).collect();
+    let domain = s(card, "domain");
+    if !domain.is_empty() && !names.iter().any(|n| n.starts_with(&format!("{domain}#"))) {
         meta.push(esc(domain));
     }
     if let Some((_, id)) = s(card, "subject")
@@ -241,6 +341,57 @@ fn row_html(r: &Row<'_>, now: i64) -> String {
     {
         meta.push(format!("#{}", esc(id)));
     }
+    let act = row_action(card, &body, &opts).map_or(String::new(), |(label, action, reply)| {
+        format!(
+            "<button type=\"button\" class=\"uk-btn uk-btn--sm row-act\" data-pick=\"{action}\" data-reply=\"{}\"{}><span class=\"uk-btn__label\">{}</span></button>",
+            esc(&reply),
+            if risky(action, s(card, "category") == "policy") {
+                " data-risky=\"1\""
+            } else {
+                ""
+            },
+            esc(&label)
+        )
+    });
+    let since_ms = r.since.map(|t| (t * 1000).to_string()).unwrap_or_default();
+    format!(
+        "<div class=\"uk-session\" data-id=\"{id}\" data-state=\"{st}\" data-count=\"{count}\" data-since=\"{since_ms}\"{pinned}{needs} data-kind=\"{kind}\" data-queue=\"{queue}\" data-domain=\"{dom}\" data-mins=\"{mins}\" data-click=\"{click}\" role=\"option\" aria-selected=\"false\" tabindex=\"-1\"><span class=\"uk-glyph uk-session__glyph\" data-state=\"{st}\" aria-hidden=\"true\"></span><span class=\"uk-session__title\">{title}</span><span class=\"uk-session__summary\"{qattr}>{q}</span><span class=\"uk-session__meta\"><span class=\"uk-session__state\">{label}</span>{meta}</span>{act}</div>",
+        id = esc(s(card, "id")),
+        st = r.state.id,
+        queue = queue_of(card),
+        count = r.state.section,
+        pinned = if r.pinned { " data-pinned" } else { "" },
+        needs = if r.state.section == "needs" {
+            " data-needs"
+        } else {
+            ""
+        },
+        kind = esc(s(card, "kind")),
+        dom = esc(domain),
+        mins = super::render::minutes(card),
+        click = u8::from(super::render::one_click(card)),
+        title = esc(&title),
+        qattr = if s(card, "kind") == "decision" {
+            " data-question"
+        } else {
+            ""
+        },
+        q = esc(first_sentence(question(card))),
+        meta = meta
+            .iter()
+            .map(|m| format!("<span>{m}</span>"))
+            .collect::<String>(),
+        label = status::state_label(r.state.label, r.state.tone, r.state.id),
+    )
+}
+
+/// One card in full, for the detail beside the list; the script shows the selected row's.
+fn detail_html(card: &Value, now: i64) -> String {
+    let body = if super::queue::reviewable(card) {
+        super::queue::item(card, now)
+    } else {
+        card_html(card, now)
+    };
     let mut opts = String::new();
     for (i, (label, action, reply)) in options(card, &body).iter().enumerate() {
         let num = if i < 9 {
@@ -256,45 +407,10 @@ fn row_html(r: &Row<'_>, now: i64) -> String {
         );
     }
     if !opts.is_empty() {
-        opts = format!("<div class=\"uk-peek__options\">{opts}</div>");
+        opts = format!("<div class=\"detail-options\">{opts}</div>");
     }
-    let body = if super::queue::reviewable(card) {
-        format!(
-            "<p class=\"uk-peek__more\"><a href=\"#review-{}\">Open it in PRs</a></p>",
-            esc(s(card, "id"))
-        )
-    } else {
-        body
-    };
-    let waiting = if s(card, "since").is_empty() {
-        String::new()
-    } else {
-        format!("waiting {}", status::rel(s(card, "since"), true))
-    };
-    let since_ms = r.since.map(|t| (t * 1000).to_string()).unwrap_or_default();
-    format!(
-        "<div class=\"uk-session\" data-id=\"{id}\" data-state=\"{st}\" data-count=\"{count}\" data-since=\"{since_ms}\"{pinned}{needs} data-kind=\"{kind}\" data-queue=\"{queue}\" role=\"option\" aria-selected=\"false\" tabindex=\"-1\"><span class=\"uk-glyph uk-session__glyph\" data-state=\"{st}\" aria-hidden=\"true\"></span><span class=\"uk-session__title\">{title}</span><span class=\"uk-session__summary\"{qattr}>{q}</span><span class=\"uk-session__meta\">{meta}</span><span class=\"uk-session__state\">{label}</span><div class=\"uk-peek\" data-send-on-pick hidden><p class=\"uk-peek__question\">{title}</p><div class=\"uk-peek__meta\">{waiting}</div>{opts}{body}</div></div>",
-        id = esc(s(card, "id")),
-        st = r.state.id,
-        queue = queue_of(card),
-        count = r.state.section,
-        pinned = if r.pinned { " data-pinned" } else { "" },
-        needs = if r.state.section == "needs" {
-            " data-needs"
-        } else {
-            ""
-        },
-        kind = esc(s(card, "kind")),
-        title = esc(title),
-        qattr = if s(card, "kind") == "decision" {
-            " data-question"
-        } else {
-            ""
-        },
-        q = esc(q),
-        meta = meta.join(" · "),
-        label = status::state_label(r.state.label, r.state.tone, r.state.id),
-    )
+    let id = esc(s(card, "id"));
+    format!("<div class=\"detail-item\" id=\"item-{id}\" data-for=\"{id}\">{opts}{body}</div>")
 }
 
 /// The kit's count header, as `uk-count-header` draws it from the list's counts.
@@ -340,7 +456,9 @@ pub(super) fn inbox(cards: &[&Value], now: i64) -> String {
         .collect();
     rows.sort_by_key(|r| (r.since.unwrap_or(i64::MAX), r.state.precedence));
     let mut h = counts_html(&rows);
+    h.push_str("<div class=\"inbox\"><div class=\"inbox__list\">");
     h.push_str("<uk-session-list id=\"inbox\" class=\"uk-session-list\" role=\"listbox\" aria-label=\"For you\">");
+    let mut shown: Vec<&Row<'_>> = Vec::new();
     for (id, label) in SECTIONS {
         let here: Vec<&Row<'_>> = rows
             .iter()
@@ -361,8 +479,9 @@ pub(super) fn inbox(cards: &[&Value], now: i64) -> String {
             here.len()
         );
         for r in &here {
-            h.push_str(&row_html(r, now));
+            h.push_str(&row_html(r));
         }
+        shown.extend(&here);
         h.push_str("</div>");
         if id == "more" {
             let _ = write!(
@@ -373,7 +492,11 @@ pub(super) fn inbox(cards: &[&Value], now: i64) -> String {
         }
         h.push_str("</section>");
     }
-    h.push_str("</uk-session-list><uk-shortcut-sheet></uk-shortcut-sheet>");
+    h.push_str("</uk-session-list></div><section id=\"detail\" class=\"detail\" aria-label=\"Details\"><div class=\"detail__bar\"><button type=\"button\" class=\"uk-btn detail__back\">Back</button><span class=\"detail__pos muted\" role=\"status\"></span><button type=\"button\" class=\"uk-btn detail__prev\">Previous</button><button type=\"button\" class=\"uk-btn detail__next\">Next</button></div>");
+    for r in &shown {
+        h.push_str(&detail_html(r.card, now));
+    }
+    h.push_str("</section></div><uk-shortcut-sheet></uk-shortcut-sheet>");
     h
 }
 
@@ -515,8 +638,8 @@ mod tests {
             ("row menu", "", ".uk-session__more"),
             ("count filter", "class=\"uk-count\"", ".uk-count"),
             ("more fold", "", ".uk-section__more"),
-            ("card button", "class=\"uk-btn act", ".uk-peek .uk-btn"),
-            ("peek fold", "", ".uk-peek summary"),
+            ("card button", "class=\"uk-btn act", ".detail .uk-btn"),
+            ("detail fold", "", ".detail summary"),
             ("held button", "", "uk-hold-button .uk-btn"),
         ] {
             assert!(
@@ -614,5 +737,123 @@ mod tests {
         let held = js.find("if (e.repeat) return;").unwrap();
         let press = held + js[held..].find("b.click();").unwrap();
         assert!(press - held < 700, "checked in the number-key handler");
+    }
+
+    #[test]
+    fn a_rows_title_drops_what_the_row_says_elsewhere() {
+        let t = |title: &str, domain: &str| {
+            plain_title(&json!({"title": title, "subject": "todo:1", "domain": domain}))
+        };
+        for (title, domain, plain, names) in [
+            (
+                "Merge platform#65: Un-gate non-release workflows (decision 4602)",
+                "platform",
+                "Un-gate non-release workflows",
+                vec!["platform#65", "decision 4602"],
+            ),
+            (
+                "Merge urzua#903: ADR-116 (Proposed): repositories track work as records",
+                "urzua",
+                "Repositories track work as records",
+                vec!["urzua#903", "ADR-116"],
+            ),
+            (
+                "Merge kit#78: MILE-6: Done, with evidence",
+                "kit",
+                "MILE-6: Done, with evidence",
+                vec!["kit#78"],
+            ),
+            (
+                "Merge garita#208: chore: prepare release 0.6.4",
+                "pr-steward",
+                "Prepare release 0.6.4",
+                vec!["garita#208"],
+            ),
+            (
+                "kit MILE-13: have someone set it up",
+                "kit",
+                "Have someone set it up",
+                vec!["MILE-13"],
+            ),
+            (
+                "Confirm: ship on green",
+                "kit",
+                "Confirm: ship on green",
+                vec![],
+            ),
+            ("kitchen: tidy", "kit", "Kitchen: tidy", vec![]),
+        ] {
+            assert_eq!(
+                t(title, domain),
+                (
+                    plain.to_string(),
+                    names.iter().map(ToString::to_string).collect()
+                ),
+                "{title}"
+            );
+        }
+        assert_eq!(
+            first_sentence("Ships v1.2 today. Then rests."),
+            "Ships v1.2 today."
+        );
+        assert_eq!(first_sentence("Fin\u{e9}. Encore"), "Fin\u{e9}.");
+    }
+
+    #[test]
+    fn a_rows_button_is_the_recommended_reply_or_the_next_step_and_never_a_guess() {
+        let on = "2026-12-01T00:00:00+00:00";
+        let ask = |rec: &str, replies: &[&str]| {
+            inbox(
+                &[&card(
+                    "d",
+                    "decision",
+                    on,
+                    &json!({"actions": ["answer"], "replies": replies, "recommendation": rec}),
+                )],
+                0,
+            )
+        };
+        let button = |h: &str| {
+            let i = h.find("row-act\"")?;
+            let b = &h[i..];
+            Some(b[..b.find("</button>")?].to_string())
+        };
+        let b = button(&ask("Yes", &["Yes", "No"])).unwrap();
+        assert!(b.contains("data-pick=\"answer\" data-reply=\"Yes\""), "{b}");
+        for (rec, replies) in [
+            ("", vec!["Yes", "No"]),
+            ("Either works", vec!["Yes", "No"]),
+            (
+                "a reply that is far too long to fit on a row",
+                vec!["a reply that is far too long to fit on a row", "No"],
+            ),
+        ] {
+            assert_eq!(button(&ask(rec, &replies)), None, "{rec}");
+        }
+        let todo = inbox(&[&card("t", "todo", on, &json!({}))], 0);
+        assert!(button(&todo).unwrap().contains("data-pick=\"done\""));
+        let unready = card(
+            "m",
+            "merge",
+            on,
+            &json!({"merge": {"head": "h"}, "actions": []}),
+        );
+        assert_eq!(button(&inbox(&[&unready], 0)), None, "nothing to press yet");
+    }
+
+    #[test]
+    fn every_row_opens_its_own_detail_on_the_page() {
+        let js = super::super::render::JS;
+        for old in ["openPeek", "closePeek", "peekRow", "Open it in PRs"] {
+            assert!(!js.contains(old), "{old}");
+        }
+        // Kept over a refresh: the selection, the tab, the detail's scroll and typed text.
+        for key in ["podio.selected", "podio.view", "podio.pane", "podio.drafts"] {
+            assert!(js.contains(key), "{key}");
+        }
+        assert!(
+            js.contains("x.value !== x.defaultValue"),
+            "a setting shown with its stored value never holds a refresh"
+        );
     }
 }

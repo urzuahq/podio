@@ -3739,7 +3739,7 @@ fn the_inbox_has_a_count_header_and_fixed_sections_needs_you_first_oldest_first(
 }
 
 #[test]
-fn a_question_row_answers_with_a_number_key_and_enter_and_the_post_waits_out_the_undo() {
+fn a_question_row_leads_with_its_question_and_answers_through_the_cards_own_button() {
     let e = Env::new();
     let dec = add_decision(&e, "Ship it?");
     let s = e.serve();
@@ -3748,40 +3748,33 @@ fn a_question_row_answers_with_a_number_key_and_enter_and_the_post_waits_out_the
         &page,
         &format!("<div class=\"uk-session\" data-id=\"decision:{dec}@"),
     )..];
-    let row = &row[..at(row, "<article")];
+    let row = &row[..at(row, "</uk-session-list>")];
     for shown in [
         "data-state=\"needs-answer\"",
         "<span class=\"uk-session__title\">Ship it?</span>",
         "<span class=\"uk-session__summary\" data-question>w</span>",
-        "<div class=\"uk-peek\" data-send-on-pick hidden><p class=\"uk-peek__question\">Ship it?</p>",
-        "data-pick=\"answer\" data-reply=\"yes\"><span class=\"uk-option__num\">1</span>",
-        "data-pick=\"answer\" data-reply=\"no\"><span class=\"uk-option__num\">2</span>",
+        "row-act\" data-pick=\"answer\" data-reply=\"yes\"",
     ] {
         assert!(row.contains(shown), "{shown}: {row}");
     }
     assert!(
-        page.contains("data-confirm=\"Tap again: yes\" data-action=\"answer\""),
-        "a tap still arms before it answers: {page}"
+        !row.contains("<article"),
+        "the card is in the detail: {row}"
     );
-    let kit = s.get("/ui-kit.js").text;
-    let send = &kit[at(&kit, "  send(row, held = false) {")..at(&kit, "  pickInPeek(")];
-    assert!(
-        at(send, "this.undo.start(") < at(send, "onCommit: () => {")
-            && at(send, "onCommit: () => {")
-                < at(send, "this.emit(\"uk-answer\", row, { answer })"),
-        "the kit's peek sends only when its undo window commits: {send}"
-    );
+    let detail = &page[at(&page, "<section id=\"detail\"")..];
+    for shown in [
+        "data-pick=\"answer\" data-reply=\"yes\"><span class=\"uk-option__num\">1</span>",
+        "data-pick=\"answer\" data-reply=\"no\"><span class=\"uk-option__num\">2</span>",
+        "data-confirm=\"Tap again: yes\" data-action=\"answer\"",
+    ] {
+        assert!(detail.contains(shown), "{shown}: {detail}");
+    }
     let js = s.get("/page.js").text;
-    let glue = &js[at(&js, "function setupInbox()")..];
-    let answer = &glue[at(glue, "list.addEventListener(\"uk-answer\"")..];
+    let press = &js[at(&js, "const press = (id, opt) => {")..];
     assert!(
-        answer.contains("pickButton(row, opt)") && answer.contains("act(b, true)"),
-        "the committed answer presses the card's own button: {answer}"
-    );
-    assert!(
-        at(answer, "if (b.classList.contains(\"merge-btn\")) {\n        b.click();\n        b.focus();\n        return;")
-            < at(answer, "act(b, true)"),
-        "a keyed merge only arms the button, so it still takes a second press: {answer}"
+        at(press, "pickButton(id, opt)") < at(press, "return armOption(opt)")
+            && at(press, "return armOption(opt)") < at(press, "act(b, true)"),
+        "a row's button arms first, then presses the card's own: {press}"
     );
     let pick = &js[at(&js, "function pickButton(")..at(&js, "function setupInbox()")];
     assert!(
@@ -3789,8 +3782,8 @@ fn a_question_row_answers_with_a_number_key_and_enter_and_the_post_waits_out_the
         "a key never overrides: {pick}"
     );
     assert!(
-        js.contains("if (busy || signing || typing() || undoing() || peeking())"),
-        "a live reload waits out an undo window, a sign-in and an open item: {js}"
+        js.contains("if (busy || signing || typing() || undoing() || engaged())"),
+        "a live reload waits out an undo window, a sign-in and a hand on the page: {js}"
     );
 }
 
@@ -3803,11 +3796,14 @@ fn approval_rows_offer_only_the_cards_guarded_buttons_as_numbered_options() {
     checked_card(&s, &format!("todo:{id}"));
     let page = s.get("/").text;
     let row = &page[at(&page, &format!("data-id=\"todo:{id}@"))..];
-    assert!(row.starts_with(&format!("data-id=\"todo:{id}@")), "{row}");
-    let head = &row[..at(row, "<article")];
     assert!(
-        head.contains("data-state=\"needs-approval\"")
-            && head.contains("data-pick=\"approve-todo\" data-reply=\"\"><span class=\"uk-option__num\">1</span><span class=\"uk-option__body\"><span class=\"uk-option__label\">Approve (no merge)</span>"),
+        row[..at(row, "</uk-session-list>")].contains("data-state=\"needs-approval\""),
+        "{row}"
+    );
+    let item = &page[at(&page, &format!("data-for=\"todo:{id}@"))..];
+    let head = &item[..at(item, "<article")];
+    assert!(
+        head.contains("data-pick=\"approve-todo\" data-reply=\"\"><span class=\"uk-option__num\">1</span><span class=\"uk-option__body\"><span class=\"uk-option__label\">Approve (no merge)</span>"),
         "{head}"
     );
     let b = merge_button(&page, id, "approve-todo").expect("the card's own button");
@@ -3822,7 +3818,7 @@ fn the_inbox_keys_come_from_the_kit_and_e_clears_a_card_behind_an_undo() {
     let s = e.serve();
     let page = s.get("/").text;
     assert!(
-        page.contains("</uk-session-list><uk-shortcut-sheet></uk-shortcut-sheet>")
+        page.contains("<uk-shortcut-sheet></uk-shortcut-sheet>")
             && page.contains("id=\"keys\">Keyboard shortcuts</button>"),
         "the kit's keyboard map: {page}"
     );
@@ -3849,7 +3845,7 @@ fn the_inbox_keys_come_from_the_kit_and_e_clears_a_card_behind_an_undo() {
         "list.addEventListener(\"uk-clear\"",
         "list.addEventListener(\"uk-undo\"",
         "for (const ev of [\"uk-remove\", \"uk-archive\"]) list.addEventListener(ev, (e) => e.preventDefault());",
-        "list.addEventListener(\"uk-open\", (e) => list.openPeek(e.detail.row));",
+        "list.addEventListener(\"uk-open\", (e) => openItem(e.detail.id));",
         "if (gone[row.dataset.id]) { row.remove(); hid++; }",
     ] {
         assert!(glue.contains(shown), "{shown}: {glue}");
@@ -3862,8 +3858,8 @@ fn the_inbox_keys_come_from_the_kit_and_e_clears_a_card_behind_an_undo() {
     assert!(!clear.contains("post("), "clearing writes nothing: {clear}");
     let css = s.get("/page.css").text;
     assert!(
-        css.contains("uk-session-list:not(:defined) .uk-peek[hidden] { display: flex; flex-direction: column; }"),
-        "without the kit every card stays shown: {css}"
+        css.contains("main[data-view] .detail { display: none; }"),
+        "without the script every card stays shown: {css}"
     );
 }
 
@@ -4601,12 +4597,10 @@ fn merge_merges_at_the_pinned_head_as_central_and_settles_the_todo() {
     );
 }
 
-/// The review queue's part of the page: it ends where Merged and decided starts.
-fn queue_of(page: &str) -> &str {
-    let at = page
-        .find("<section class=\"review-queue\">")
-        .expect("a review queue");
-    let end = at + page[at..].find("data-key=\"sec:merged\"").unwrap();
+/// The detail's part of the page: every card in full, once.
+fn detail_of(page: &str) -> &str {
+    let at = page.find("<section id=\"detail\"").expect("a detail");
+    let end = at + page[at..].find("id=\"view-more\"").unwrap();
     &page[at..end]
 }
 
@@ -4617,7 +4611,7 @@ fn attr(button: &str, name: &str) -> String {
 }
 
 #[test]
-fn the_review_queue_holds_every_domains_merge_cards_and_merges_only_at_the_pinned_head() {
+fn every_domains_merge_card_is_in_the_detail_once_and_merges_only_at_the_pinned_head() {
     let e = Env::new();
     github_pr(&e, HEAD, "APPROVED", true);
     let id = merge_todo(&e, 7, HEAD, "standard", &json!({}));
@@ -4651,7 +4645,7 @@ fn the_review_queue_holds_every_domains_merge_cards_and_merges_only_at_the_pinne
     let c = card_of(&s, &format!("todo:{id}"));
     assert_eq!(c["review"]["verdict"], "clean", "{c}");
     let page = s.get("/").text;
-    let q = queue_of(&page);
+    let q = detail_of(&page);
     assert_eq!(q.matches("<div class=\"uk-review\" ").count(), 2, "{q}");
     for subject in [format!("todo:{id}"), format!("todo:{other}")] {
         let card = card_of(&s, &subject)["id"].as_str().unwrap().to_string();
@@ -4667,25 +4661,17 @@ fn the_review_queue_holds_every_domains_merge_cards_and_merges_only_at_the_pinne
             "{card}'s buttons live only in the queue: {page}"
         );
         assert!(
-            page.contains(&format!("<a href=\"#review-{card}\">Open it in PRs</a>")),
-            "{card}'s inbox row points at the queue: {page}"
+            page.contains(&format!("id=\"item-{card}\" data-for=\"{card}\"")),
+            "{card}'s row opens its own item: {page}"
         );
     }
     for dom in ["api", "web"] {
         assert!(q.contains(&format!("data-domain=\"{dom}\"")), "{dom}: {q}");
     }
-    assert!(
-        q.contains("<strong>2 to review</strong><span>2 ready to merge · 2 domains</span>"),
-        "{q}"
-    );
     assert!(q.contains("uk-review__verdict\">Ready to merge<"), "{q}");
     assert!(q.contains("data-risk=\"low\""), "{q}");
     assert!(q.contains("Reviewed clean by central at aaaaaaa"), "{q}");
     assert!(q.contains("class=\"uk-pr\" data-pr=\"ready\""), "{q}");
-    assert!(
-        q.contains("<section class=\"uk-prpanel uk-prpanel--wide\" data-pr=\"ready\">"),
-        "{q}"
-    );
     assert!(
         q.find("uk-evidence").unwrap() < q.find("Diff at aaaaaaa").unwrap(),
         "{q}"

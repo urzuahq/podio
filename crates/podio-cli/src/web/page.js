@@ -51,6 +51,8 @@
   }
   function reload() {
     session.set(SCROLL_KEY, String(Math.round(window.scrollY)));
+    const pane = $("#detail");
+    if (pane) session.set(PANE_KEY, String(Math.round(pane.scrollTop)));
     location.reload();
   }
 
@@ -453,7 +455,7 @@
     }
     for (const k of ["page_auth_actions", "gates_off", "github_read_token_cmd"]) {
       const inp = el("input", { type: "text", class: "uk-input uk-input--sm", "aria-label": k });
-      inp.value = Array.isArray(sec[k]) ? sec[k].join(",") : (sec[k] || "");
+      inp.defaultValue = Array.isArray(sec[k]) ? sec[k].join(",") : (sec[k] || "");
       inp.addEventListener("change", () => setSetting(k, inp.value, only.checked));
       const li = el("li", {}, k + " ");
       li.appendChild(inp);
@@ -661,7 +663,7 @@
     const extra = [r.out.gate ? "" : r.out.warning, r.out.github_note].filter(Boolean).join("; ");
     const msg = r.ok ? done(r.out) + (extra ? " (" + extra + ")" : "") : (r.out.error || "Failed.");
     result.className = "result " + (r.ok ? "ok" : "bad");
-    if (r.ok) setTimeout(() => { if (!typing()) closeActed(b); settle(); }, 1500);
+    if (r.ok) setTimeout(() => { advance(b); touched = 0; settle(); }, 900);
     result.textContent = msg;
     if (r.ok) notice(name + ": " + msg.split("\n")[0], false, r.out.url);
     else notice(name + " failed: " + msg.split("\n")[0], true);
@@ -766,10 +768,11 @@
     try { localStorage.setItem(CLEARED_KEY, JSON.stringify(m)); } catch (_) {}
   }
   const rowOf = (list, id) => [...list.querySelectorAll(".uk-session")].find((r) => r.dataset.id === id) || null;
-  const optionLabel = (o) => ($(".uk-option__label", o) || o).textContent.trim();
-  function pickButton(row, opt) {
-    const want = opt.dataset.pick;
-    const home = $("article", row) ? row : document.getElementById("review-" + row.dataset.id) || row;
+  const optionLabel = (o) => o.dataset.label || ($(".uk-option__label, .uk-btn__label", o) || o).textContent.trim();
+  const itemOf = (id) => [...document.querySelectorAll(".detail-item")].find((d) => d.dataset.for === id) || null;
+  function pickButton(id, opt) {
+    const want = opt.dataset.pick, home = itemOf(id);
+    if (!home) return null;
     return [...home.querySelectorAll("article button.act")].find((b) => b.dataset.action === want
       && !b.dataset.override && !b.dataset.overrideRed && !b.dataset.free
       && (want !== "answer" || b.dataset.reply === opt.dataset.reply)) || null;
@@ -778,15 +781,13 @@
   // across visits.
   const SORT_KEY = "inbox-sort";
   const cmp = (x, y) => (x < y ? -1 : x > y ? 1 : 0);
-  // A merge or gate row links to its card in the review queue instead of holding it.
-  const cardOf = (r) => $("article", r) || $("article", document.getElementById("review-" + r.dataset.id) || r) || r;
   const sinceOf = (r) => +(r.dataset.since || 0);
   const SORTS = {
     newest: (a, b) => cmp(sinceOf(b), sinceOf(a)),
     oldest: (a, b) => cmp(sinceOf(a), sinceOf(b)),
-    quick: (a, b) => cmp(+cardOf(b).dataset.click || 0, +cardOf(a).dataset.click || 0) || SORTS.newest(a, b),
-    domain: (a, b) => (cardOf(a).dataset.domain || "~").localeCompare(cardOf(b).dataset.domain || "~") || SORTS.newest(a, b),
-    size: (a, b) => cmp(+cardOf(a).dataset.mins || 0, +cardOf(b).dataset.mins || 0) || SORTS.newest(a, b),
+    quick: (a, b) => cmp(+b.dataset.click || 0, +a.dataset.click || 0) || SORTS.newest(a, b),
+    domain: (a, b) => (a.dataset.domain || "~").localeCompare(b.dataset.domain || "~") || SORTS.newest(a, b),
+    size: (a, b) => cmp(+a.dataset.mins || 0, +b.dataset.mins || 0) || SORTS.newest(a, b),
   };
   const SORT_NAMES = [["newest", "Newest first"], ["oldest", "Oldest first"], ["quick", "Quickest first"], ["domain", "By domain"], ["size", "Shortest task first"]];
   function setupSort(list) {
@@ -809,13 +810,10 @@
       apply();
     });
     apply();
-    // The kit picked its first row before this order applied: start from the top of this one.
-    const first = list.visibleRows && list.visibleRows()[0];
-    if (first && list.select) list.select(first.dataset.id, false);
   }
   function armOption(opt) {
-    for (const o of document.querySelectorAll(".uk-option[data-state=armed]")) disarmOption(o);
-    const label = $(".uk-option__label", opt) || opt;
+    for (const o of document.querySelectorAll(".row-act[data-state=armed]")) disarmOption(o);
+    const label = $(".uk-option__label, .uk-btn__label", opt) || opt;
     opt.dataset.label = label.textContent;
     label.textContent = "Tap again: " + opt.dataset.label;
     opt.dataset.state = "armed";
@@ -824,7 +822,7 @@
   function disarmOption(opt) {
     clearTimeout(opt._disarm);
     if (opt.dataset.state !== "armed") return;
-    ($(".uk-option__label", opt) || opt).textContent = opt.dataset.label;
+    ($(".uk-option__label, .uk-btn__label", opt) || opt).textContent = opt.dataset.label;
     delete opt.dataset.state;
     delete opt.dataset.label;
   }
@@ -869,12 +867,12 @@
       b.replaceChildren(el("b", {}, String(n)), n === 1 ? b.dataset.one : b.dataset.many);
     }
   }
-  // One tab at a time: Needs you has every card, Decisions and To-do are the same list filtered,
-  // PRs is the review queue, and More is the rest. The tab is the URL's hash, so Back and a link
+  // One tab at a time: Needs you has every card, Decisions, PRs and To-do are the same list
+  // filtered, and More is the rest. The tab is the URL's hash, so Back and a link
   // to a card work. Without this script every tab's content shows, one under the other.
   const VIEWS = ["needs", "decisions", "prs", "todo", "more"];
-  const QUEUE = { decisions: "decision", todo: "todo" };
-  const NONE = { needs: "Nothing needs you.", decisions: "No decisions are waiting on you.", todo: "No tasks are waiting on you." };
+  const QUEUE = { decisions: "decision", prs: "pr", todo: "todo" };
+  const NONE = { needs: "Nothing needs you.", decisions: "No decisions are waiting on you.", prs: "No PRs are waiting on you.", todo: "No tasks are waiting on you." };
   let view = "needs";
   const inView = (r) => !QUEUE[view] || r.dataset.queue === QUEUE[view];
   function countViews() {
@@ -883,7 +881,7 @@
     const rows = list ? [...list.querySelectorAll(".uk-session")].filter((r) => !r.hidden && !gone[r.dataset.id]) : [];
     const needs = rows.filter((r) => r.hasAttribute("data-needs"));
     const n = { needs: needs.length };
-    for (const [v, q] of [...Object.entries(QUEUE), ["prs", "pr"]]) n[v] = needs.filter((r) => r.dataset.queue === q).length;
+    for (const [v, q] of Object.entries(QUEUE)) n[v] = needs.filter((r) => r.dataset.queue === q).length;
     for (const b of document.querySelectorAll("[data-view-count]")) {
       const c = n[b.dataset.viewCount];
       if (c === undefined) continue;
@@ -896,27 +894,100 @@
       none.textContent = NONE[view] || "";
     }
   }
+  const VIEW_KEY = "podio.view";
   function showView(name) {
-    const list = $("#inbox");
-    if (name !== view && list && list.closePeek) list.closePeek();
+    const list = $("#inbox"), moved = name !== view;
     view = name;
+    session.set(VIEW_KEY, name);
     $("main").dataset.view = name;
     for (const v of document.querySelectorAll(".view")) v.hidden = !v.dataset.in.split(" ").includes(name);
     for (const a of document.querySelectorAll("[data-view-link]")) {
       if (a.dataset.viewLink === name) a.setAttribute("aria-current", "page");
       else a.removeAttribute("aria-current");
     }
-    if (list && list.numberRows) {
-      const first = list.visibleRows()[0];
-      if (first && list.select) list.select(first.dataset.id, false);
-      list.numberRows();
-    }
     countViews();
+    if (!list || !list.visibleRows) return;
+    list.numberRows();
+    const rows = list.visibleRows();
+    if (rows.length && (moved || !rows.some((r) => r.dataset.id === list.selected))) select((rows.find((r) => r.dataset.id === shownId) || rows[0]).dataset.id);
+    else showItem(rows.length ? list.selected : null);
   }
-  /** Shows the tab the hash names, or the one holding the element it names, opened. */
+
+  // List and detail: the selected row's card shows beside the list, or on a phone over the whole
+  // screen once its row is tapped. Every kind of row does the same, and none leaves the page.
+  const SEL_KEY = "podio.selected", DRAFT_KEY = "podio.drafts", PANE_KEY = "podio.pane";
+  const narrow = window.matchMedia("(max-width: 899px)");
+  let shownId = null;
+  // A card's id carries its head or date, which a new version changes; its subject stays.
+  const subjectOf = (id) => String(id || "").split("@")[0];
+  const same = (ids, id) => ids.find((x) => x === id) || ids.find((x) => subjectOf(x) === subjectOf(id)) || null;
+  const rowIds = () => { const l = $("#inbox"); return l && l.visibleRows ? l.visibleRows().map((r) => r.dataset.id) : []; };
+  const full = () => $("main").hasAttribute("data-full");
+  function select(id, focus = false) {
+    const list = $("#inbox");
+    if (list && list.select) list.select(id, focus);
+    showItem(id);
+  }
+  function showItem(id) {
+    const pane = $("#detail");
+    if (!pane) return;
+    if (id !== shownId) pane.scrollTop = 0;
+    shownId = id;
+    session.set(SEL_KEY, id || "");
+    for (const d of pane.querySelectorAll(".detail-item")) d.hidden = d.dataset.for !== id;
+    const ids = rowIds(), at = ids.indexOf(id);
+    pane.hidden = !id;
+    $(".detail__pos", pane).textContent = at < 0 ? "" : at + 1 + " of " + ids.length;
+    $(".detail__prev", pane).disabled = at <= 0;
+    $(".detail__next", pane).disabled = at < 0 || at >= ids.length - 1;
+  }
+  const itemHash = (id) => "#item-" + encodeURIComponent(id);
+  /** Opens an item from its row: over the page on a phone, and beside the list otherwise. */
+  function openItem(id) {
+    if (narrow.matches) {
+      if (location.hash === itemHash(id)) followHash(false);
+      else { opened = true; location.hash = itemHash(id); }
+      return;
+    }
+    select(id);
+    const pane = $("#detail");
+    const b = pane && pane.querySelector(".detail-item:not([hidden]) button.act:not([disabled])");
+    if (b && document.activeElement && document.activeElement.closest(".uk-session")) b.focus({ preventScroll: true });
+  }
+  // Whether the item was opened from this page, so the phone's own Back leads to the list.
+  let opened = false;
+  function closeItem() {
+    if (!full()) return;
+    if (opened) { opened = false; history.back(); }
+    else location.replace("#" + view);
+  }
+  function step(by) {
+    const ids = rowIds(), id = ids[ids.indexOf(shownId) + by];
+    if (!id) return;
+    if (full()) location.replace(itemHash(id));
+    else select(id);
+  }
+  function setFull(on) {
+    $("main").toggleAttribute("data-full", on);
+    for (const x of document.querySelectorAll("header, #views, .inbox__list, #view-prs, .for-you-bar, .inbox-sort")) x.inert = on && narrow.matches;
+  }
+  /** Shows the tab the hash names, or the item it names in the tab it was opened from. */
   function followHash(first) {
     let id = location.hash.slice(1);
     try { id = decodeURIComponent(id); } catch (_) {}
+    const named = /^(item|review)-/.test(id) ? id.replace(/^(item|review)-/, "") : null;
+    const item = named && same([...document.querySelectorAll(".detail-item")].map((d) => d.dataset.for), named);
+    if (item) {
+      const row = rowOf($("#inbox"), item), was = first ? session.get(VIEW_KEY) : view;
+      showView(VIEWS.includes(was) && was !== "more" && row && (!QUEUE[was] || row.dataset.queue === QUEUE[was]) ? was : "needs");
+      select(item);
+      setFull(true);
+      if (narrow.matches) $(".detail__back").focus({ preventScroll: true });
+      return;
+    }
+    if (named) { opened = false; return location.replace("#" + (VIEWS.includes(session.get(VIEW_KEY)) ? session.get(VIEW_KEY) : "needs")); }
+    const wasFull = full(), before = view;
+    setFull(false);
     const at = VIEWS.includes(id) ? null : id && document.getElementById(id);
     const home = at && at.closest(".view");
     showView(home ? home.dataset.in.split(" ")[0] : VIEWS.includes(id) ? id : "needs");
@@ -924,28 +995,14 @@
       const d = at.matches("details") ? at : at.querySelector("details");
       if (d) d.open = true;
       at.scrollIntoView({ block: "start" });
+    } else if (wasFull && before === view) {
+      const row = rowOf($("#inbox"), shownId);
+      if (row) row.focus({ preventScroll: true });
     } else if (!first) window.scrollTo(0, 0);
-  }
-  /** Goes to a tab or a card by its hash; one already there is opened again. */
-  function goTo(hash) {
-    if (location.hash === hash) followHash(false);
-    else location.hash = hash;
   }
   function setupViews() {
     if (!$("#views")) return;
     const list = $("#inbox");
-    if (list && list.openPeek) {
-      // A PR's card is in its own tab, so opening its row, by tap, Enter, Space or the palette,
-      // goes there: its buttons are never pressed out of sight.
-      const open = list.openPeek.bind(list);
-      list.openPeek = (row) => {
-        const pr = $(".uk-peek__more a", row);
-        if (!pr) return open(row);
-        // Moving through rows with one open must not leave the tab.
-        if (list.peekRow) return list.closePeek();
-        goTo(pr.hash);
-      };
-    }
     if (list && list.visibleRows) {
       const all = list.visibleRows.bind(list);
       list.visibleRows = () => all().filter(inView);
@@ -956,8 +1013,38 @@
       const a = e.target.closest("[data-view-link]");
       if (a && a.hash === location.hash) window.scrollTo(0, 0);
     });
+    const was = session.get(SEL_KEY), pane = Number(session.get(PANE_KEY));
     followHash(true);
+    const kept = !full() && was && same(rowIds(), was);
+    if (kept) select(kept);
+    if (pane > 0 && subjectOf(was) === subjectOf(shownId)) $("#detail").scrollTop = pane;
   }
+  /** What the person typed in each card, kept over a reload under the card's subject. */
+  function setupDrafts() {
+    const drafts = parse(session.get(DRAFT_KEY), {});
+    const save = () => session.set(DRAFT_KEY, JSON.stringify(drafts));
+    const boxes = () => document.querySelectorAll(".detail-item textarea[data-field]");
+    const keyOf = (t) => subjectOf(t.closest(".detail-item").dataset.for) + " " + t.dataset.field;
+    for (const t of boxes()) {
+      const text = drafts[keyOf(t)];
+      if (!text) continue;
+      t.value = text;
+      const d = t.closest("details");
+      if (d) d.open = true;
+    }
+    document.addEventListener("input", (e) => {
+      const t = e.target;
+      if (!t.matches || !t.matches(".detail-item textarea[data-field]")) return;
+      if (t.value) drafts[keyOf(t)] = t.value;
+      else delete drafts[keyOf(t)];
+      save();
+    });
+    dropDrafts = (item) => {
+      for (const t of item.querySelectorAll("textarea[data-field]")) { delete drafts[keyOf(t)]; t.value = ""; }
+      save();
+    };
+  }
+  let dropDrafts = () => {};
   function setupInbox() {
     holdOnPhone();
     const list = $("#inbox");
@@ -969,6 +1056,7 @@
       if (gone[row.dataset.id]) { row.remove(); hid++; }
     }
     if (hid) recount(list);
+    const pane = $("#detail");
     const show = $("#show-cleared");
     const showCleared = () => {
       const n = Object.keys(clearedMap()).filter((id) => here.has(id) && (rowOf(list, id) === null || rowOf(list, id).hidden)).length;
@@ -983,11 +1071,6 @@
       reload();
     };
     showCleared();
-    for (const a of list.querySelectorAll(".uk-peek article")) {
-      a.addEventListener("keydown", (e) => {
-        if (e.key === "Enter" || e.key === " ") e.stopPropagation();
-      });
-    }
     let clearing = null;
     list.addEventListener("uk-clear", (e) => {
       const m = clearedMap();
@@ -1009,47 +1092,66 @@
       settle();
     });
     for (const ev of ["uk-remove", "uk-archive"]) list.addEventListener(ev, (e) => e.preventDefault());
-    list.addEventListener("uk-open", (e) => list.openPeek(e.detail.row));
-    // A tapped option sends through the card's own button, as tapping that button would. The
-    // kit's pick only marks the option and waits for Enter, which a phone has no key for.
-    list.addEventListener("click", (e) => {
-      const opt = e.target.closest(".uk-peek__options .uk-option");
-      const row = opt && opt.closest(".uk-session");
-      if (!row) return;
-      e.stopPropagation();
-      const b = pickButton(row, opt);
+    list.addEventListener("uk-open", (e) => openItem(e.detail.id));
+    /** Presses the card's own button for a row's button or a number key, with its second tap. */
+    const press = (id, opt) => {
+      const b = pickButton(id, opt);
       if (!b || b.disabled) {
         fail("Not sent: " + optionLabel(opt) + (me && me.session ? " isn't available on this card now." : ". Sign in first."));
         return;
       }
-      const h = b.closest("uk-hold-button");
-      if (h && phone.matches) {
-        h.scrollIntoView({ block: "center" });
-        notice("Hold the " + optionLabel(opt) + " button to send it.", true);
-        return;
-      }
-      if (b.dataset.confirm && opt.dataset.state !== "armed") {
-        armOption(opt);
-        return;
-      }
+      // A phone holds a risky button, which needs the card open to read.
+      if (b.closest("uk-hold-button") && phone.matches) return openItem(id);
+      if (opt.dataset.state !== "armed") return armOption(opt);
       disarmOption(opt);
       act(b, true);
+    };
+    list.addEventListener("click", (e) => {
+      const opt = e.target.closest(".row-act");
+      if (!opt) return;
+      e.stopPropagation();
+      const id = opt.closest(".uk-session").dataset.id;
+      if (!narrow.matches) select(id);
+      press(id, opt);
     }, true);
     setupSort(list);
-    // A number key presses the open card's matching button, as a tap would: the first press arms
-    // "Tap again" where it shows, the second sends. The kit's own pick marks a hidden option.
+    // The kit selects a row on a click or an arrow key; the detail follows the selection.
+    new MutationObserver(() => {
+      if (list.selected && list.selected !== shownId && rowIds().includes(list.selected)) showItem(list.selected);
+    }).observe(list, { subtree: true, attributes: true, attributeFilter: ["aria-selected"] });
+    list.addEventListener("click", (e) => {
+      const row = e.target.closest(".uk-session");
+      if (row && narrow.matches && !e.target.closest("button, a")) openItem(row.dataset.id);
+    });
+    // Space opens like Enter: the kit's own would draw a second, empty reply box in the row.
     list.addEventListener("keydown", (e) => {
+      if (e.key !== " " && e.key !== "Enter") return;
+      if (e.target.closest(".row-act")) return e.stopPropagation();
+      if (e.key !== " " || !list.selected) return;
+      e.preventDefault();
+      e.stopPropagation();
+      openItem(list.selected);
+    }, true);
+    // A number key presses the shown card's matching button, as a tap would: the first press arms
+    // "Tap again" where it shows, the second sends.
+    list.closest(".inbox").addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && pane.contains(e.target) && !e.target.matches("[data-state=armed]")) {
+        if (full()) return closeItem();
+        const row = rowOf(list, shownId);
+        if (row) row.focus();
+        return;
+      }
       if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || !/^[1-9]$/.test(e.key)) return;
       const a = document.activeElement;
       if (a && a.matches("textarea, select, input:not([type=checkbox]):not([type=radio])")) return;
-      const row = list.peekRow;
-      const opt = row && row.querySelectorAll(".uk-peek__options .uk-option")[+e.key - 1];
+      const item = itemOf(shownId);
+      const opt = item && item.querySelectorAll(".detail-options .uk-option")[+e.key - 1];
       if (!opt) return;
       e.preventDefault();
       e.stopPropagation();
       // A held key is one press: its repeats would send what the first only armed.
       if (e.repeat) return;
-      const b = pickButton(row, opt);
+      const b = pickButton(shownId, opt);
       if (!b || b.disabled) {
         fail("Not sent: " + optionLabel(opt) + (me && me.session ? " isn't available on this card now." : ". Sign in first."));
         return;
@@ -1057,28 +1159,10 @@
       b.focus();
       b.click();
     }, true);
-    list.addEventListener("click", (e) => {
-      const row = e.target.closest(".uk-session");
-      if (!row || e.target.closest(".uk-peek, button, a")) return;
-      if (row.hasAttribute("data-peek")) list.closePeek();
-      else list.openPeek(row);
-    });
-    list.addEventListener("uk-answer", (e) => {
-      const row = e.detail.row;
-      const opt = [...row.querySelectorAll(".uk-peek__options .uk-option")].find((o) => optionLabel(o) === e.detail.answer);
-      const b = opt && pickButton(row, opt);
-      if (!b || b.disabled) {
-        fail("Not sent: " + (e.detail.answer || "that answer") + " isn't available on this card now" + (me && me.session ? "." : "; sign in first."));
-        settle();
-        return;
-      }
-      if (b.classList.contains("merge-btn")) {
-        b.click();
-        b.focus();
-        return;
-      }
-      act(b, true);
-    });
+    $(".detail__back").onclick = closeItem;
+    $(".detail__prev").onclick = () => step(-1);
+    $(".detail__next").onclick = () => step(1);
+    narrow.addEventListener("change", () => setFull(full()));
     const keys = $("#keys");
     if (keys) keys.onclick = () => document.dispatchEvent(new CustomEvent("uk-shortcuts"));
   }
@@ -1113,36 +1197,50 @@
     palette.addEventListener("uk-command", (e) => {
       const row = rowOf(list, e.detail.id);
       if (!row) return;
-      if (!$(".uk-peek__more a", row) && (view === "prs" || view === "more" || !inView(row))) {
+      if (view === "more" || !inView(row)) {
         // pushState sends no hashchange, which would select the tab's first row over this one.
         history.pushState(null, "", "#needs");
         showView("needs");
       }
-      row.scrollIntoView({ block: "center" });
-      if (list.peekRow !== row) list.closePeek();
-      list.openPeek(row);
-      if (inView(row) && row.offsetParent) row.focus();
+      row.scrollIntoView({ block: "nearest" });
+      if (!narrow.matches) row.focus();
+      openItem(row.dataset.id);
     });
   }
   function typing() {
-    return [...document.querySelectorAll("main textarea, main input:not([type=radio]):not([type=checkbox])")].some((x) => x.value);
+    // A card's own text is kept over a reload; anything else typed isn't. A setting shown with its
+    // stored value isn't typed.
+    return [...document.querySelectorAll("main textarea, main input:not([type=radio]):not([type=checkbox])")].some((x) => x.value !== x.defaultValue && !x.closest(".detail-item"));
   }
   const undoing = () => [...document.querySelectorAll("uk-undo-bar")].some((u) => u.active);
   let pending = false;
   function settle() {
     if (!pending) return;
     const note = $("#stale");
-    if (busy || signing || typing() || undoing() || peeking()) { if (note) note.hidden = false; return; }
+    if (busy || signing || typing() || undoing() || engaged()) { if (note) note.hidden = false; return; }
     reload();
   }
-  // An item open to read or answer, or a passkey prompt, holds a reload until it closes.
-  const peeking = () => !!document.querySelector("main [data-peek]")
-    || (view === "prs" && !!document.querySelector(".review-more[open]"));
-  /** Closes the card an action went through on, so the page can show what it changed. */
-  function closeActed(b) {
-    const more = b.closest(".review-more"), list = $("#inbox");
-    if (more) more.open = false;
-    else if (list && list.peekRow && list.peekRow.contains(b)) list.closePeek();
+  // A reload never lands under a hand: not while a field has focus or a button waits for its second
+  // tap, nor within a moment of the last press.
+  let touched = 0;
+  for (const ev of ["pointerdown", "keydown"]) document.addEventListener(ev, () => { touched = Date.now(); }, true);
+  const engaged = () => Date.now() - touched < 2500
+    || !!document.querySelector("main [data-state=armed], main [data-holding]")
+    || !!(document.activeElement && document.activeElement.matches("main textarea, main select"));
+  const SETTLES = new Set(["answer", "accept", "apply", "approve", "done", "skip", "merge", "approve-merge", "approve-todo"]);
+  /** After an action went through on a card, moves on to the next one. */
+  function advance(b) {
+    const item = b.closest(".detail-item");
+    if (!item || !SETTLES.has(b.dataset.action)) return;
+    dropDrafts(item);
+    const id = item.dataset.for, ids = rowIds(), at = ids.indexOf(id);
+    const next = ids[at + 1] || ids[at - 1];
+    const row = rowOf($("#inbox"), id);
+    if (row) row.dataset.acted = "";
+    if (shownId !== id) return;
+    if (!next) return closeItem();
+    if (full()) location.replace(itemHash(next));
+    else select(next);
   }
   setInterval(settle, 3000);
   function onVersion(v) {
@@ -1214,6 +1312,7 @@
     setupInbox();
     setupAttention();
     setupViews();
+    setupDrafts();
     restoreScroll();
     tick();
     setInterval(tick, 30000);
