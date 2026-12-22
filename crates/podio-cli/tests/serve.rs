@@ -6,7 +6,7 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -3701,16 +3701,14 @@ fn shown(html: &str, id: &str) -> bool {
 }
 
 fn utc_ago(hours: u32) -> String {
-    let o = Command::new("date")
-        .args([
-            "-u",
-            "-d",
-            &format!("{hours} hours ago"),
-            "+%Y-%m-%dT%H:%M:%S+00:00",
-        ])
-        .output()
-        .unwrap();
-    String::from_utf8(o.stdout).unwrap().trim().to_string()
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let then = i64::try_from(now).unwrap() - i64::from(hours) * 3600;
+    let t = chrono::DateTime::from_timestamp(then, 0).unwrap();
+    let (day, time) = (t.date_naive(), t.time());
+    format!("{day:?}T{time:?}+00:00")
 }
 
 fn seed_status(e: &Env) {
@@ -4641,15 +4639,7 @@ fn an_override_merges_past_only_the_red_checks_confirmed_with_a_fresh_passkey() 
             if p["url"] == PR7 {
                 assert_eq!(p["overridden"]["red"], json!(["ci"]), "{p}");
                 p["state"] = json!("merged");
-                p["merged_at"] = json!(String::from_utf8(
-                    Command::new("date")
-                        .args(["-u", "-Iseconds"])
-                        .output()
-                        .unwrap()
-                        .stdout
-                )
-                .unwrap()
-                .trim());
+                p["merged_at"] = json!(utc_ago(0));
             }
         }
     });
@@ -7764,7 +7754,8 @@ fn windowless() -> bool {
 }
 
 fn my_uid() -> u32 {
-    fs::metadata("/proc/self").unwrap().uid()
+    // SAFETY: getuid has no preconditions.
+    unsafe { libc::getuid() }
 }
 
 /// One request to a broker socket as this process; None when it closes without a reply.

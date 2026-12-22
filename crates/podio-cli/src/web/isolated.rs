@@ -376,6 +376,7 @@ impl Meta for Live {
 
 /// Whether `p` has an extended access ACL, or a default ACL that files made in it inherit; a
 /// mode-only ACL isn't stored as one.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn has_acl(p: &Path) -> bool {
     use std::os::unix::ffi::OsStrExt;
     let Ok(c) = std::ffi::CString::new(p.as_os_str().as_bytes()) else {
@@ -388,6 +389,13 @@ fn has_acl(p: &Path) -> bool {
             let n = unsafe { libc::lgetxattr(c.as_ptr(), name.as_ptr(), std::ptr::null_mut(), 0) };
             n > 0
         })
+}
+
+/// An isolated page runs on Linux only (`podio seal` writes systemd units). Elsewhere an ACL
+/// can't be ruled out, so every path counts as having one and the page refuses to start.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn has_acl(_: &Path) -> bool {
+    true
 }
 
 #[cfg(test)]
@@ -572,6 +580,7 @@ mod tests {
         assert_eq!(peer_owner_in(table, at(40004), page), None);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_connection_from_another_uid_is_closed_and_the_proxys_is_served() {
         use axum::serve::Listener as _;

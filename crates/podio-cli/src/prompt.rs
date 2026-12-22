@@ -601,6 +601,16 @@ fn profiles_of(kit: Option<&Path>, vars: &Map<String, Value>) -> Result<Vec<Stri
     Ok(names)
 }
 
+/// A tier's unfilled text with the default profile, as a launch without a skill assembles it.
+pub(crate) fn tier_source(tier: &str) -> Result<String, String> {
+    tier_text(
+        crate::paths::kit().as_deref(),
+        tier,
+        &["code".to_string()],
+        None,
+    )
+}
+
 fn tier_text(
     kit: Option<&Path>,
     tier: &str,

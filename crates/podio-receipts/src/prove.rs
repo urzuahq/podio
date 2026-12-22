@@ -164,11 +164,19 @@ fn relative(top: &Path, cwd: &Path) -> Result<Option<String>, Error> {
     Ok((!rel.is_empty()).then_some(rel))
 }
 
+/// What `hostname` prints, for a system with neither file, such as macOS.
+pub fn hostname_command() -> Option<String> {
+    let out = Command::new("hostname").output().ok()?;
+    let name = String::from_utf8(out.stdout).ok()?.trim().to_string();
+    (out.status.success() && !name.is_empty()).then_some(name)
+}
+
 fn hostname() -> Option<String> {
     ["/proc/sys/kernel/hostname", "/etc/hostname"]
         .iter()
         .find_map(|p| std::fs::read_to_string(p).ok())
         .or_else(|| std::env::var("HOSTNAME").ok())
+        .or_else(hostname_command)
         .and_then(|h| h.trim().split('.').next().map(str::to_string))
         .filter(|h| !h.is_empty() && h.len() <= 200)
 }

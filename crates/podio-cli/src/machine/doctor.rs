@@ -51,22 +51,10 @@ pub(crate) fn balanced(text: &str) -> bool {
     depth == 0
 }
 
-/// A tier's prompt as launch assembles it parses: the tier, central's default profile, and the
-/// common rules.
-fn tier_parses(kit: &Path, tier: &str) -> bool {
-    let mut parts = vec![kit.join(format!("{tier}.md"))];
-    if tier == "central" {
-        parts.push(kit.join("prompt-profiles/code.md"));
-    }
-    parts.push(kit.join("common.md"));
-    let mut text = String::new();
-    for p in parts {
-        match std::fs::read_to_string(p) {
-            Ok(t) => text.push_str(&t),
-            Err(_) => return false,
-        }
-    }
-    balanced(&text)
+/// A tier's prompt as launch assembles it, from the kit or built in, parses: the tier, central's
+/// default profile, and the common rules.
+fn tier_parses(tier: &str) -> bool {
+    crate::prompt::tier_source(tier).is_ok_and(|t| balanced(&t))
 }
 
 fn registers_cell(file: &Path) -> bool {
@@ -189,9 +177,9 @@ pub(super) fn run(sys: &dyn Sys, _ctx: &Ctx) -> Result<(), Exit> {
     let kit = super::kit_dir()?;
     r.check(
         "kit found",
-        kit.join("common.md").exists(),
+        kit.is_dir() || std::env::var_os("PODIO_KIT").is_none_or(|k| k.is_empty()),
         &format!(
-            "set PODIO_KIT to the kit folder, or link it at {}",
+            "PODIO_KIT names {}, which isn't there: fix it, or unset it to use podio's own prompts",
             kit.display()
         ),
     );
@@ -255,11 +243,7 @@ pub(super) fn run(sys: &dyn Sys, _ctx: &Ctx) -> Result<(), Exit> {
         }
     }
     for tier in TIERS {
-        r.check(
-            &format!("prompt {tier}.md parses"),
-            tier_parses(&kit, tier),
-            "",
-        );
+        r.check(&format!("prompt {tier}.md parses"), tier_parses(tier), "");
     }
     skills(&mut r);
     let mut dirs: Vec<_> = std::fs::read_dir(&root)
