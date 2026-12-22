@@ -173,8 +173,9 @@ function makeTools(cell) {
   };
   const agent = async (o = {}) => {
     if (!o.prompt) throw fail("agent needs a prompt", "not_run");
+    // A finishing agent hands its slot to the first in line, so a new call can't take it too.
     if (agentsRunning >= MAX_AGENTS) await new Promise((res) => agentQueue.push(res));
-    agentsRunning++;
+    else agentsRunning++;
     try {
       const prompt = o.json ? o.prompt + "\n\nReply with one JSON value and nothing else." : o.prompt;
       const args = ["claude", "-p", "--output-format", "json"];
@@ -191,8 +192,9 @@ function makeTools(cell) {
       }
       return { result, cost_usd: parsed.total_cost_usd ?? null, is_error: Boolean(parsed.is_error) };
     } finally {
-      agentsRunning--;
-      agentQueue.shift()?.();
+      const next = agentQueue.shift();
+      if (next) next();
+      else agentsRunning--;
     }
   };
   return {
