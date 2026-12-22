@@ -442,6 +442,18 @@ pub(super) fn signed_in(app: &App, login: &str) -> bool {
     load(&app.auth.files, login).is_ok_and(|e| e.is_some_and(|e| e.token.is_some()))
 }
 
+/// The short ids of the passkeys that open what `path` needs of `login`'s GitHub sign-in.
+pub(super) fn opened_by(app: &App, login: &str, path: &str) -> Vec<String> {
+    if !wants_prf(app, login, path) {
+        return Vec::new();
+    }
+    load(&app.auth.files, login)
+        .ok()
+        .flatten()
+        .map(|e| e.keys.into_keys().collect())
+        .unwrap_or_default()
+}
+
 /// Whether the step-up for `path` should also ask the passkey for its PRF output.
 pub(super) fn wants_prf(app: &App, login: &str, path: &str) -> bool {
     super::auth::GITHUB_STEP_UP.contains(&path)
@@ -652,7 +664,7 @@ pub(super) fn route(app: &App, path: &str, body: &Value, c: &Caller<'_>) -> Outc
 fn unlocked<'a>(c: &Caller<'a>) -> Result<(&'a str, &'a Key)> {
     match (c.step_up, c.prf) {
         (Some(su), Some(prf)) => Ok((su.credential.as_str(), prf)),
-        _ => fail("this passkey can't lock a secret here (no PRF support), so podio won't keep a GitHub sign-in with it: update the browser, or add a passkey that can"),
+        _ => fail(super::auth::OLDER_PASSKEY),
     }
 }
 

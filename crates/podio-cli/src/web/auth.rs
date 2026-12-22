@@ -15,10 +15,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
 use webauthn_rs::prelude::{
-    CreationChallengeResponse, Passkey, PasskeyAuthentication, PasskeyRegistration,
-    PublicKeyCredential, RegisterPublicKeyCredential, RequestChallengeResponse, Url, Uuid,
-    Webauthn, WebauthnBuilder,
+    AuthenticatorAttachment, CreationChallengeResponse, Passkey, PasskeyAuthentication,
+    PasskeyRegistration, PublicKeyCredential, RegisterPublicKeyCredential,
+    RequestChallengeResponse, Url, Uuid, Webauthn, WebauthnBuilder,
 };
+use webauthn_rs_core::proto::ResidentKeyRequirement;
 
 pub(crate) const COOKIE: &str = "__Host-podio_session";
 /// Actions that need a fresh passkey assertion bound to the request, on top of the session.
@@ -42,6 +43,9 @@ pub(crate) const SECURITY_SET: &str = "/security/set";
 pub(crate) const STEP_UP_AUTH: &str = "passkey+stepup";
 /// The `auth` stamp of an action taken inside the window an earlier step-up opened.
 pub(crate) const WINDOW_AUTH: &str = "passkey+window";
+/// What to do when no passkey here can lock the GitHub sign-in.
+pub(super) const OLDER_PASSKEY: &str =
+    "Your passkey is an older kind. Add a new one under Settings, then try again";
 const CHALLENGE_TTL: Duration = Duration::from_secs(120);
 const MAX_PENDING: usize = 256;
 const MAX_PENDING_PER_LOGIN: usize = 16;
@@ -95,6 +99,9 @@ pub(crate) struct Cred {
     pub created: String,
     #[serde(default)]
     pub last_used: Option<String>,
+    /// Whether it gives PRF output, which locks the GitHub sign-in; None while never asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prf: Option<bool>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -450,13 +457,28 @@ impl Files {
         Ok(gone)
     }
 
+    /// Records whether a passkey gave PRF output when asked, by its short id.
+    pub(super) fn set_prf(&self, passkey: &str, gives: bool) -> Result<()> {
+        let _l = self.lock()?;
+        let mut doc = self.read::<Creds>("passkeys.json")?;
+        let Some(c) = doc.credentials.iter_mut().find(|c| short(&c.id) == passkey) else {
+            return Ok(());
+        };
+        // One miss doesn't undo what it gave before: a browser may skip the extension once.
+        if c.prf == Some(gives) || c.prf.is_some() && !gives {
+            return Ok(());
+        }
+        c.prf = Some(gives);
+        self.write("passkeys.json", &doc)
+    }
+
     pub(crate) fn public_list(&self) -> Result<Vec<Value>> {
         Ok(self
             .credentials()?
             .iter()
             .map(|c| {
                 json!({"id": short(&c.id), "label": c.label, "login": c.login, "rp_id": c.rp_id,
-                    "created": c.created, "last_used": c.last_used})
+                    "created": c.created, "last_used": c.last_used, "prf": c.prf})
             })
             .collect())
     }
@@ -629,6 +651,24 @@ impl Attempts {
     }
 }
 
+/// Asks for a discoverable passkey, which `webauthn-rs` discourages: Android makes a key bound to the
+/// device otherwise, and those have no PRF. Android also offers its password manager only when the
+/// page names a platform passkey, and doesn't know credential protection. `webauthn-rs` never checks
+/// any of this in the answer.
+fn discoverable(ccr: &mut CreationChallengeResponse, android: bool) {
+    let pk = &mut ccr.public_key;
+    if let Some(sel) = pk.authenticator_selection.as_mut() {
+        sel.resident_key = Some(ResidentKeyRequirement::Required);
+        sel.require_resident_key = true;
+        if android {
+            sel.authenticator_attachment = Some(AuthenticatorAttachment::Platform);
+        }
+    }
+    if let Some(ext) = pk.extensions.as_mut().filter(|_| android) {
+        ext.cred_protect = None;
+    }
+}
+
 /// Replaces the random challenge `webauthn-rs` made with `challenge`, in what the browser gets and
 /// in the state the answer is checked against. The library exposes the state only through serde.
 fn with_challenge(
@@ -704,6 +744,9 @@ pub(crate) struct RegisterBody {
     pub label: Option<String>,
     #[serde(default)]
     pub code: Option<String>,
+    /// Whether the browser says the new passkey gives PRF output.
+    #[serde(default)]
+    pub prf: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -789,6 +832,7 @@ impl Auth {
         site: &Site,
         login: &str,
         has_session: bool,
+        android: bool,
         now: i64,
     ) -> Result<(String, CreationChallengeResponse)> {
         let creds = self.files.credentials()?;
@@ -799,11 +843,27 @@ impl Auth {
         } else if !has_session {
             return err("a passkey exists: sign in with it before adding another");
         }
-        let exclude = creds.iter().map(|c| c.passkey.cred_id().clone()).collect();
-        let (ccr, state) = site
+        // A device that holds an excluded passkey refuses to make another, so one that can't lock
+        // the GitHub sign-in must not stand in the way of one that can.
+        let exclude = creds
+            .iter()
+            .filter(|c| c.prf == Some(true))
+            .map(|c| c.passkey.cred_id().clone())
+            .collect();
+        // A device keeps one discoverable passkey per user handle: a later one gets a handle of its
+        // own, or it would replace the first.
+        let handle = if creds.is_empty() {
+            user_id(login)
+        } else {
+            let mut b = [0u8; 16];
+            b.copy_from_slice(&random(16)?);
+            Uuid::from_bytes(b)
+        };
+        let (mut ccr, state) = site
             .webauthn()?
-            .start_passkey_registration(user_id(login), login, login, Some(exclude))
+            .start_passkey_registration(handle, login, login, Some(exclude))
             .map_err(|e| AuthError(format!("can't start enrollment: {e}")))?;
+        discoverable(&mut ccr, android);
         let id = self
             .attempts
             .put(Pending::Register(Box::new(state)), site, login)?;
@@ -864,20 +924,62 @@ impl Auth {
             user_agent: user_agent.chars().take(300).collect(),
             created: crate::records::clock::iso(now),
             last_used: None,
+            prf: Some(body.prf),
         };
         doc.credentials.push(cred.clone());
         self.files.write("passkeys.json", &doc)?;
         Ok(Registered { cred, first })
     }
 
+    /// The passkeys a step-up for `path` may use: for the GitHub steps the ones that give PRF
+    /// output, or those not asked yet while none is known to, and for what runs as the person
+    /// `opens`, the ones that open their GitHub sign-in. The browser would otherwise be free to
+    /// pick an older passkey of the same device.
+    fn step_up_keys(
+        &self,
+        site: &Site,
+        login: &str,
+        path: &str,
+        opens: &[String],
+    ) -> Result<Vec<Cred>> {
+        let mine: Vec<Cred> = self
+            .files
+            .credentials()?
+            .into_iter()
+            .filter(|c| c.login == login && c.rp_id == site.rp_id)
+            .collect();
+        let only = |f: &dyn Fn(&Cred) -> bool| -> Vec<Cred> {
+            mine.iter().filter(|c| f(c)).cloned().collect()
+        };
+        let opening = only(&|c| opens.iter().any(|k| *k == short(&c.id)));
+        if !opening.is_empty() {
+            return Ok(opening);
+        }
+        if !GITHUB_STEP_UP.contains(&path) {
+            return Ok(mine);
+        }
+        let locks = only(&|c| c.prf == Some(true));
+        if !locks.is_empty() {
+            return Ok(locks);
+        }
+        let untried = only(&|c| c.prf.is_none());
+        if untried.is_empty() && !mine.is_empty() {
+            return err(OLDER_PASSKEY);
+        }
+        Ok(untried)
+    }
+
     fn assertion_options(
         &self,
         site: &Site,
         login: &str,
+        keys: Option<Vec<Cred>>,
     ) -> Result<(RequestChallengeResponse, PasskeyAuthentication)> {
-        let mine: Vec<Passkey> = self
-            .files
-            .credentials()?
+        let keys = match keys {
+            Some(k) => k,
+            None => self.files.credentials()?,
+        };
+        let mine: Vec<Passkey> = keys
             .into_iter()
             .filter(|c| c.login == login && c.rp_id == site.rp_id)
             .map(|c| c.passkey)
@@ -895,7 +997,7 @@ impl Auth {
         site: &Site,
         login: &str,
     ) -> Result<(String, RequestChallengeResponse)> {
-        let (rcr, state) = self.assertion_options(site, login)?;
+        let (rcr, state) = self.assertion_options(site, login, None)?;
         let id = self
             .attempts
             .put(Pending::Login(Box::new(state)), site, login)?;
@@ -904,6 +1006,10 @@ impl Auth {
 
     /// A challenge for one action: single use, two minutes, only for this session, path and body.
     /// The challenge is the hash of the action's signed core, so the passkey signs the action.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "what the challenge is bound to, each part from the caller"
+    )]
     pub(crate) fn step_up_options(
         &self,
         site: &Site,
@@ -911,6 +1017,7 @@ impl Auth {
         token: &str,
         target: Target<'_>,
         scope: &str,
+        opens: &[String],
         now: i64,
     ) -> Result<(String, RequestChallengeResponse)> {
         let Target { path, body: action } = target;
@@ -933,7 +1040,8 @@ impl Auth {
         } else if !GITHUB_STEP_UP.contains(&path) && !names("card") {
             return err("a step-up names the card it acts on");
         }
-        let (rcr, state) = self.assertion_options(site, login)?;
+        let keys = self.step_up_keys(site, login, path, opens)?;
+        let (rcr, state) = self.assertion_options(site, login, Some(keys))?;
         let nonce = super::envelope::nonce().map_err(AuthError)?;
         let at = crate::records::clock::iso(now);
         let origin = site.origin_text();
@@ -1072,8 +1180,11 @@ mod tests {
             origin: Url::parse(ORIGIN).unwrap(),
         };
         let code = auth.files.new_enroll_code(0).unwrap();
-        let (attempt, ccr) = auth.register_options(&site, "me", false, 0).unwrap();
+        let (attempt, mut ccr) = auth.register_options(&site, "me", false, false, 0).unwrap();
         let mut key = WebauthnAuthenticator::new(SoftPasskey::new(true));
+        // The software key makes no discoverable passkey; the server doesn't check that it is one.
+        let sel = ccr.public_key.authenticator_selection.as_mut().unwrap();
+        sel.require_resident_key = false;
         let credential = key
             .do_registration(Url::parse(ORIGIN).unwrap(), ccr)
             .unwrap();
@@ -1082,6 +1193,7 @@ mod tests {
             credential,
             label: None,
             code: Some(code),
+            prf: false,
         };
         auth.register(&body, &site, "me", false, "test", 0).unwrap();
         (auth, site, key, dir)
@@ -1116,6 +1228,7 @@ mod tests {
                     body: &action,
                 },
                 "s",
+                &[],
                 0,
             )
             .unwrap();
@@ -1152,6 +1265,7 @@ mod tests {
                     body: &action,
                 },
                 "s",
+                &[],
                 0,
             )
             .unwrap();
@@ -1202,6 +1316,7 @@ mod tests {
                     body: &action,
                 },
                 "s",
+                &[],
                 0,
             )
             .unwrap();
@@ -1220,7 +1335,7 @@ mod tests {
             body: &action,
         };
         let (attempt, rcr) = auth
-            .step_up_options(&site, "me", "tok", target, "s", 0)
+            .step_up_options(&site, "me", "tok", target, "s", &[], 0)
             .unwrap();
         let body = sign(&mut key, attempt, rcr);
         let su = auth.step_up(&body, &site, "me", "tok", target, 0).unwrap();
@@ -1279,6 +1394,7 @@ mod tests {
                     body: &json!({"card": "c"})
                 },
                 "s",
+                &[],
                 0,
             )
             .is_err());
@@ -1292,6 +1408,7 @@ mod tests {
                     body: &json!({"id": 5})
                 },
                 "s",
+                &[],
                 0,
             )
             .is_err());
@@ -1305,6 +1422,7 @@ mod tests {
                     body: &json!({"card": "c"})
                 },
                 "s",
+                &[],
                 0,
             )
             .is_err());
@@ -1324,11 +1442,40 @@ mod tests {
                     body: &body,
                 },
                 "s",
+                &[],
                 0,
             )
         };
         assert!(ask(json!({"key": "page_auth", "value": "off"})).is_ok());
         assert!(ask(json!({"value": "off", "card": "c"})).is_err());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_new_passkey_is_discoverable_and_android_is_told_where_to_keep_it() {
+        let (auth, site, _, dir) = enrolled();
+        let ask = |android| {
+            let (_, ccr) = auth
+                .register_options(&site, "me", true, android, 0)
+                .unwrap();
+            serde_json::to_value(ccr).unwrap()["publicKey"].clone()
+        };
+        for android in [false, true] {
+            let pk = ask(android);
+            let sel = &pk["authenticatorSelection"];
+            assert_eq!(sel["residentKey"], "required", "{pk}");
+            assert_eq!(sel["requireResidentKey"], true, "{pk}");
+            assert_eq!(
+                sel["authenticatorAttachment"] == "platform",
+                android,
+                "{pk}"
+            );
+            assert_eq!(
+                pk["extensions"]["credentialProtectionPolicy"].is_null(),
+                android,
+                "{pk}"
+            );
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

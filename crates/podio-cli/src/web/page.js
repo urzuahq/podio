@@ -174,14 +174,15 @@
     pk.extensions = { ...pk.extensions, prf: {} };
     let cred;
     try { cred = await navigator.credentials.create({ publicKey: pk }); } catch (e) { return fail(String(e)); }
-    const { prf: _, ...extensions } = cred.getClientExtensionResults();
+    const { prf, ...extensions } = cred.getClientExtensionResults();
     const credential = {
       id: cred.id, rawId: bufToB64u(cred.rawId), type: cred.type, extensions,
       response: { clientDataJSON: bufToB64u(cred.response.clientDataJSON), attestationObject: bufToB64u(cred.response.attestationObject) },
     };
-    const r = await post("/auth/register", { attempt: o.out.attempt, credential, label: label.trim() || undefined, code });
+    const r = await post("/auth/register", { attempt: o.out.attempt, credential, label: label.trim() || undefined, code, prf: !!(prf && prf.enabled) });
     if (!r.ok) return fail(r.out.error);
-    notice("Passkey added: " + r.out.label);
+    if (r.out.prf) notice("Passkey added: " + r.out.label + ". It can lock the GitHub sign-in.");
+    else notice("Passkey added: " + r.out.label + ". It signs you in here, but it can't lock the GitHub sign-in: this browser or device made an older kind.", true);
     if (!me.session) return signIn();
     return whoami();
   }
@@ -250,6 +251,8 @@
       li.append(k.label + " · " + k.id + " · added ", timeEl(k.created));
       if (k.last_used) li.append(" · last used ", timeEl(k.last_used));
       else li.append(" · never used");
+      if (k.prf === true) li.append(" · can lock the GitHub sign-in");
+      if (k.prf === false) li.append(" · older kind: can't lock the GitHub sign-in");
       const rm = el("button", { type: "button", class: "uk-btn" }, "Remove");
       rm.onclick = () => removeKey(k);
       li.append(" ", rm);
@@ -343,6 +346,8 @@
     };
     return b;
   }
+  // Every passkey here was asked and none can lock a secret.
+  const OLDER_ONLY = () => !!(me.passkeys || []).length && me.passkeys.every((k) => k.prf === false);
   function githubBox(top, account) {
     const gh = me.github, back = ghReturn();
     if (back) {
@@ -358,6 +363,9 @@
       p.append(a, " ", button("Remove GitHub sign-in", githubForget, "quiet"));
     } else if (gh.registered) {
       p.append(button("Sign in with GitHub", githubStart, "primary"), " ", button("Remove GitHub App", githubForget, "quiet"));
+    } else if (OLDER_ONLY()) {
+      p.append(el("span", {}, "GitHub sign-in: your passkey is an older kind. Add a new one, then set it up. The old one keeps working."), " ",
+        button("Add a new passkey", enroll, "primary"));
     } else {
       p.append(button("Set up GitHub sign-in (once)", githubRegister, "primary"),
         el("div", { class: "muted" }, "Registers this page with GitHub, then signs you in. One app covers all your pages."),
@@ -379,7 +387,10 @@
       r = await run();
       if (r.status === 401 && r.out.auth === "required" && (await signIn())) r = await run();
     } finally { busy--; }
-    if (!r.ok) fail("GitHub sign-in: " + (r.out.error || "failed"));
+    if (!r.ok) {
+      fail("GitHub sign-in: " + (r.out.error || "failed"));
+      whoami();
+    }
     return r.ok ? r.out : null;
   }
   function leave(go) {

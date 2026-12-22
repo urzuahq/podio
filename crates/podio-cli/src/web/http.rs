@@ -579,6 +579,7 @@ fn handle(app: &App, method: &Method, path: &str, h: &HeaderMap, body: &[u8]) ->
                 body: &action,
             },
             &app.scope,
+            &super::github_app::opened_by(app, &login, target),
             now,
         ) {
             Ok((attempt, opts)) => {
@@ -604,6 +605,11 @@ fn handle(app: &App, method: &Method, path: &str, h: &HeaderMap, body: &[u8]) ->
         } else {
             None
         };
+        if let Some(su) = &stepped {
+            if let Err(e) = app.auth.files.set_prf(&su.credential, prf.is_some()) {
+                eprintln!("podio serve: can't record whether the passkey gives PRF output: {e}");
+            }
+        }
         let caller = super::github_app::Caller {
             site: &site,
             login: &login,
@@ -790,7 +796,13 @@ fn auth_route(
 ) -> Option<Response> {
     let a = &app.auth;
     Some(match path {
-        "/auth/register/options" => match a.register_options(site, login, has_session, now) {
+        "/auth/register/options" => match a.register_options(
+            site,
+            login,
+            has_session,
+            hdr(h, "user-agent").is_some_and(|u| u.contains("Android")),
+            now,
+        ) {
             Ok((attempt, opts)) => reply(200, &json!({"attempt": attempt, "options": opts})),
             Err(e) => auth_failed(&e),
         },
@@ -810,7 +822,7 @@ fn auth_route(
                     security::passkey_added(app, login, reg.first);
                     reply(
                         200,
-                        &json!({"registered": auth::short(&reg.cred.id), "label": reg.cred.label, "first": reg.first}),
+                        &json!({"registered": auth::short(&reg.cred.id), "label": reg.cred.label, "first": reg.first, "prf": reg.cred.prf}),
                     )
                 }
                 Err(e) => auth_failed(&e),
