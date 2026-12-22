@@ -509,12 +509,17 @@ fn assess(
         "CHANGES_REQUESTED" => failing.push("review (changes requested)".into()),
         "APPROVED" => {}
         _ if !(decision == "REVIEW_REQUIRED" || review_rule) || needs => {}
+        // GitHub holds nothing back, so no review is owed: a code-owner rule asks for none on paths
+        // no one owns. True of the merging login's own PR too, whose review could never come.
+        "" if matches!(merge_state, "CLEAN" | "UNSTABLE" | "HAS_HOOKS") => {}
         _ if own => waiting.push(if br.code_owner {
             "review (needs a code owner other than its author)".into()
         } else {
             "review (needs someone other than its author)".into()
         }),
-        "" if matches!(merge_state, "CLEAN" | "UNSTABLE" | "HAS_HOOKS") => {}
+        // The merging login has approved, and a red check alone explains why GitHub blocks it. A
+        // review assumed owed here would keep the watch from re-running that check.
+        "" if !failing.is_empty() => {}
         _ => waiting.push(if br.code_owner {
             "review (needs a code owner's approval)".into()
         } else {
@@ -1794,6 +1799,32 @@ mod tests {
     }
 
     #[test]
+    fn an_own_pr_github_calls_clean_owes_no_code_owner_review() {
+        let rollup = || json!([run("records", "records", "COMPLETED", "SUCCESS")]);
+        let rules = ruleset(&["records"], 0, true);
+        for state in ["CLEAN", "UNSTABLE", "HAS_HOOKS"] {
+            let req = assess(
+                pr("", state, rollup()),
+                HEAD,
+                &[],
+                false,
+                Some(&rules),
+                &who(true, false),
+            );
+            assert!(req.ok, "{state}: {:?}", req.waiting);
+        }
+        let req = assess(
+            pr("REVIEW_REQUIRED", "BLOCKED", rollup()),
+            HEAD,
+            &[],
+            false,
+            Some(&rules),
+            &who(true, false),
+        );
+        assert!(!req.ok, "a review GitHub asks for is still waited on");
+    }
+
+    #[test]
     fn a_code_owner_review_of_its_own_pr_waits_on_someone_else() {
         let rollup = json!([run("records", "records", "COMPLETED", "SUCCESS")]);
         let rules = ruleset(&["records"], 0, true);
@@ -1810,6 +1841,36 @@ mod tests {
             vec!["review (needs a code owner other than its author)"]
         );
         assert!(!req.ok);
+    }
+
+    #[test]
+    fn a_red_check_explains_the_block_after_the_approval_so_the_watch_can_re_run_it() {
+        let rules = ruleset(&["ci"], 0, true);
+        let at = |conclusion: &str| {
+            assess(
+                pr(
+                    "",
+                    "BLOCKED",
+                    json!([run("ci", "ci", "COMPLETED", conclusion)]),
+                ),
+                HEAD,
+                &[],
+                false,
+                Some(&rules),
+                &who(false, false),
+            )
+        };
+        let red = at("FAILURE");
+        assert_eq!(red.waiting, Vec::<String>::new());
+        assert_eq!(red.failing, vec!["ci (failure)"]);
+        assert!(!red.ok, "red never merges");
+        let green = at("SUCCESS");
+        assert_eq!(
+            green.waiting,
+            vec!["review (needs a code owner's approval)"],
+            "still blocked once green: a review may be owed"
+        );
+        assert!(!green.ok);
     }
 
     #[test]

@@ -167,7 +167,23 @@ fn verdict(card: &Value) -> String {
     }
     if at_head("awaiting") {
         return match s(&m["awaiting"], "failed") {
-            "" => "Approved; merges when its checks are green".into(),
+            "" => {
+                // Checks turn green by themselves; anything else it waits on is named, since the
+                // person may have to act.
+                let waits: Vec<String> = list(&card["waits_on"])
+                    .into_iter()
+                    .chain(list(&c["waiting"]))
+                    .filter(|w| !w.ends_with("(pending)") && !w.ends_with("(not reported yet)"))
+                    .collect();
+                if waits.is_empty() {
+                    "Approved; merges when its checks are green".into()
+                } else {
+                    format!(
+                        "Approved, but not merging yet: waits on {}",
+                        waits.join(", ")
+                    )
+                }
+            }
             why => format!("Not merged: {why}"),
         };
     }

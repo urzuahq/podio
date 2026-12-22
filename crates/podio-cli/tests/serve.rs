@@ -5712,6 +5712,50 @@ fn pr7(e: &Env) -> Value {
 }
 
 #[test]
+fn an_approval_waits_out_a_hold_and_merges_when_it_is_met() {
+    let e = Env::new();
+    github_pr(&e, HEAD, "REVIEW_REQUIRED", false);
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+    e.thread("api", "domain", "here");
+    // The watch sleeps until the hold is in place, or it could merge first.
+    let (s, mut a) = signed_in_with(&e, &[("PODIO_MERGE_WATCH_EVERY", "3600")]);
+    checked_card(&s, &format!("todo:{id}"));
+    let body =
+        json!({"todo": id.to_string(), "head": HEAD, "card": s.card_id(&format!("todo:{id}"))});
+    let r = s.post("/approve-merge", s.step_up(&mut a, "/approve-merge", &body));
+    assert_eq!(r.status, 202, "{}", r.text);
+    e.ok(
+        "central",
+        &["pr", "hold", PR7, "--until", "2999-01-01T00:00:00Z"],
+    );
+    // As an older podio left it: refused for good, four hours ago.
+    e.edit(|st| {
+        for t in st.list_mut(Collection::Todos) {
+            if t["id"] == json!(id) {
+                t["merge"]["awaiting"]["approved_at"] = json!(utc_ago(4));
+                t["merge"]["awaiting"]["failed"] =
+                    json!("merge refused after approval: held: a hold");
+            }
+        }
+    });
+    github_pr(&e, HEAD, "APPROVED", true);
+    drop(s);
+    let _s = e.serve_with(Stdio::inherit(), &[("PODIO_MERGE_WATCH_EVERY", "1")]);
+    let aw = || todo_of(&e, id)["merge"]["awaiting"].clone();
+    assert!(eventually(|| aw()["held"].is_array()), "{}", aw());
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(aw()["failed"].is_null(), "held is not refused: {}", aw());
+    assert!(!e.gh_calls().contains("pr merge"), "{}", e.gh_calls());
+
+    e.ok("central", &["pr", "hold", PR7, "--clear"]);
+    assert!(
+        eventually(|| todo_of(&e, id)["done_at"].is_string()),
+        "merges with no second tap: {}",
+        todo_of(&e, id)
+    );
+}
+
+#[test]
 fn a_hold_turns_off_githubs_auto_merge_before_it_is_recorded() {
     let e = Env::new();
     github_pr(&e, HEAD, "APPROVED", false);
