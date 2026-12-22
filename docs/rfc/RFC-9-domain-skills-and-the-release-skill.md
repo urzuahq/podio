@@ -43,7 +43,7 @@ A release domain is a different thing. It is a true domain agent. Its domain is 
 
 podio ships no role skills (urzuahq decision 4343): not in its repo, and not in its binary. A skill is the operator's own, kept in the operator kit at `<kit>/skills/<name>/`, and podio only names, pins and renders it. The release charter is one such skill, owned outside podio.
 
-The operator kit (`PODIO_KIT`, else `<config root>/kit`, `paths.rs`) also holds the tier prompts and `prompt-profiles/<n>.md`. A skill missing from the kit is refused; there is no other place podio looks. The prompt builder appends the skill's charter to the domain tier the way it appends profiles. `skill list` and `skill show` report `source: kit`, and a launch records the kit folder its files came from. Every host that renders a skill needs it in its kit. The pin hash covers the files, so a host whose copy differs from the pin is caught by the pin flow below.
+podio does ship the core prompts, as generic defaults built into the binary (urzuahq decision 4503): the tiers, the handoff message, `common.md` and the `code` profile. They say how podio works, which is podio's to say; a role skill says how one operator wants a job done. The operator kit (`PODIO_KIT`, else `<config root>/kit`, `paths.rs`) replaces any of them with a file of the same name, or adds to one with `<name>.local.md`. A skill missing from the kit is refused; there is no other place podio looks for one. The prompt builder appends the skill's charter to the domain tier the way it appends profiles. `skill list` and `skill show` report `source: kit`, and a launch records the kit folder its files came from. Every host that renders a skill needs it in its kit. The pin hash covers the files, so a host whose copy differs from the pin is caught by the pin flow below.
 
 | File | Contents |
 |---|---|
@@ -155,3 +155,4 @@ None.
 > | 2026-12-12 | Framework skills ship from the podio repo, built into the binary; the kit holds only overrides (the person's request). | **structural** |
 > | 2026-12-12 | A render whose skill files moved falls back to the scope's verified snapshot of the launched version, so a podio upgrade does not stop running threads. | **structural** |
 > | 2026-12-22 | podio ships no role skills (urzuahq decision 4343, reversing the 2026-12-12 change): `kit/skills/` leaves the repo and the binary, skills resolve from the operator kit only, and the release charter is owned outside podio. Pins, snapshots, approvals and reload are unchanged. | **structural** |
+> | 2026-12-22 | The core prompts are built into podio as generic defaults, with the kit's file first and a `.local.md` file to add to either (urzuahq decision 4503). Until now they lived only in the operator's kit. | **structural** |

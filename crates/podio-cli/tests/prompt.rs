@@ -431,3 +431,83 @@ fn adopt_replaces_only_an_earlier_adoption_and_dry_run_writes_nothing() {
         err(&o)
     );
 }
+
+#[test]
+fn a_kit_with_no_core_prompts_gets_the_built_in_ones() {
+    let k = Kit::new();
+    fs::remove_dir_all(k.dir.join("kit")).unwrap();
+    for tier in ["central", "domain", "deploy", "host", "handoff"] {
+        let o = k.run(&["prompt", tier, "--allow-unfilled"], "");
+        assert!(o.status.success(), "{tier}: {}", err(&o));
+        let t = text(&o);
+        assert_eq!(
+            t.contains("## Rules every thread follows"),
+            tier != "handoff",
+            "{tier}"
+        );
+        assert_eq!(t.contains("# Code profile"), tier == "central", "{tier}");
+    }
+    let o = k.run(&["placeholders", "domain"], "");
+    assert!(text(&o).contains("\"DOMAIN\""), "{}", err(&o));
+}
+
+#[test]
+fn a_kit_file_wins_over_the_built_in_one_and_a_local_file_adds_to_either() {
+    let k = Kit::new();
+    fs::remove_file(k.dir.join("kit/common.md")).unwrap();
+    k.file("kit/common.local.md", "House rule for {{DOMAIN}}.\n");
+    k.file("kit/domain.local.md", "Domain extra.\n");
+    let vars = k.path("launch/s/api.json");
+    let o = k.run(&["prompt", "domain", "--vars", &vars], "");
+    assert!(o.status.success(), "{}", err(&o));
+    let t = text(&o);
+    let at = |s: &str| t.find(s).unwrap_or_else(|| panic!("no {s:?} in {t}"));
+    assert!(
+        t.starts_with("# api\n"),
+        "the kit's own domain.md, not the built-in: {t}"
+    );
+    assert!(
+        at("Domain extra.") < at("## Rules every thread follows")
+            && at("## Rules every thread follows") < at("House rule for api."),
+        "each local file follows the text it adds to: {t}"
+    );
+}
+
+#[test]
+fn a_kit_file_that_cannot_be_read_is_an_error_not_the_default() {
+    let k = Kit::new();
+    fs::remove_file(k.dir.join("kit/common.md")).unwrap();
+    std::os::unix::fs::symlink("/nonexistent", k.dir.join("kit/common.md")).unwrap();
+    let vars = k.path("launch/s/api.json");
+    let o = k.run(&["prompt", "domain", "--vars", &vars], "");
+    assert!(!o.status.success(), "{}", text(&o));
+    assert!(err(&o).contains("can't read"), "{}", err(&o));
+}
+
+/// The built-in prompts are public and for anyone: no one operator's paths, hosts or helpers.
+#[test]
+fn the_built_in_prompts_name_no_operators_own_setup() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../kit");
+    for f in [
+        "central.md",
+        "domain.md",
+        "deploy.md",
+        "host.md",
+        "handoff.md",
+        "common.md",
+        "prompt-profiles/code.md",
+    ] {
+        let t = fs::read_to_string(root.join(f)).unwrap();
+        for own in [
+            "dotfiles",
+            "devbox",
+            "/home/",
+            "~/.config/",
+            "~/.local/",
+            "ORCH_",
+            ".orch",
+        ] {
+            assert!(!t.contains(own), "{f} names {own}");
+        }
+    }
+}

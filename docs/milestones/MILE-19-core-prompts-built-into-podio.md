@@ -1,0 +1,31 @@
+---
+Stable-Id: 01MAEZ9XBRSX4FHRKX29KCPS81
+Status: InProgress
+Phase: 17
+Track: rust-port
+Implements: RFC-9
+Priority: P0
+---
+# 19 — Core prompts built into podio
+
+## What
+
+The core prompts (the central, domain, deploy and host tiers, the handoff message, the common rules and the `code` profile) ship in podio as generic defaults. An operator's kit still replaces any of them, or adds to one with a `.local.md` file, and a scope's own files work as before. RFC-9 section 1 says how they resolve.
+
+## Why
+
+podio is for anyone, and an install without its first operator's private kit got no core prompts. The maintainer asked for the move ahead of other new work (urzuahq decision 4503, 2026-12-22).
+
+## Done means
+
+- With no kit, every tier renders from the built-in text; a kit file replaces it, a `.local.md` file adds to it, and a kit file that can't be read is an error. — evidence: test:crates/podio-cli/tests/prompt.rs
+- The built-in text names no operator's own paths, hosts or helpers. — evidence: test:crates/podio-cli/tests/prompt.rs
+- The operator's copies are gone from the kit on every machine, and each running thread's prompt differs from before only as listed.
+- Where the guard's default profiles and the old status page template live is decided and done.
+- A scope whose repos don't run garita gets prompts that don't assume it.
+
+> **Revision log**
+>
+> | Date | Change | Class |
+> |---|---|---|
+> | 2026-12-22 | Initial record, per urzuahq decision 4503. | **structural** |
