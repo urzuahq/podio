@@ -30,6 +30,8 @@ const BATCH_MAX: usize = 20;
 const LIMIT_TRIES: u64 = 8;
 const LIMIT_WINDOW: i64 = 2 * 3600;
 const AWAIT_LIMIT: i64 = 3 * 3600;
+/// How an approval refused by a hold reads in a store an older podio wrote; the watch takes it back.
+const REFUSED_HELD: &str = "merge refused after approval: held: ";
 const AWAIT_SETTLE: i64 = 90;
 const DIFFS_KEPT: usize = 50;
 
@@ -2147,7 +2149,7 @@ pub(super) fn watch_awaiting(app: &App) -> Vec<Value> {
             .and_then(Value::as_str)
             .filter(|f| !f.is_empty())
         {
-            if !TRANSIENT.is_match(f) && !limited(f) {
+            if !TRANSIENT.is_match(f) && !limited(f) && !f.starts_with(REFUSED_HELD) {
                 continue;
             }
         }
@@ -2158,6 +2160,27 @@ pub(super) fn watch_awaiting(app: &App) -> Vec<Value> {
         let url = py_str(m.get("url"));
         if aw["head"] != m["head"] {
             did.push(await_update(app, &id, &url, None, Some("head moved")));
+            continue;
+        }
+        // A hold or an order is temporary, so the approval waits it out: it is neither refused nor
+        // timed out meanwhile, and its clock starts again when the hold is met.
+        let waits = waits_on(&st, &url, clock::now_secs());
+        let refused = text(aw, "failed").is_some_and(|f| f.starts_with(REFUSED_HELD));
+        if !waits.is_empty() || refused || is_set(aw.get("held")) {
+            if refused || aw["held"] != json!(waits) {
+                let mut a = if waits.is_empty() {
+                    with(aw, json!({"approved_at": now(), "released_at": now()}))
+                } else {
+                    with(aw, json!({"held": waits}))
+                };
+                if let Some(o) = a.as_object_mut() {
+                    o.remove("failed");
+                    if waits.is_empty() {
+                        o.remove("held");
+                    }
+                }
+                did.push(await_update(app, &id, &url, Some(a), None));
+            }
             continue;
         }
         let Ok(mt) = merge_todo(&st, &id) else {
