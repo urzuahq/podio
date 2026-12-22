@@ -349,11 +349,32 @@ fn plain_id(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
-/// Every page address on this machine, this one first: one App serves them all.
-fn callbacks(app: &App, site: &Site) -> Vec<String> {
+fn may_act(scope: &str, login: &str) -> bool {
+    let ctx = crate::scope::Ctx {
+        scope: Some(scope.to_string()),
+        actor: None,
+    };
+    let answerers = ctx
+        .open_read_only()
+        .ok()
+        .and_then(|s| s.meta().ok())
+        .and_then(|m| m.get("answerers").cloned());
+    answerers
+        .as_ref()
+        .and_then(Value::as_array)
+        .is_some_and(|a| a.iter().any(|x| x == login))
+}
+
+/// The address of every page on this machine `login` may act on, this one first: one App serves
+/// them all.
+fn callbacks(app: &App, site: &Site, login: &str) -> Vec<String> {
     let mut all = vec![site.origin_text()];
     all.extend(app.origins.iter().map(Site::origin_text));
-    all.extend(crate::machine::status::recorded_origins());
+    for (scope, origins) in crate::machine::status::recorded_origins() {
+        if may_act(&scope, login) {
+            all.extend(origins);
+        }
+    }
     let mut seen = Vec::new();
     for o in all {
         let u = format!("{}{CALLBACK}", o.trim_end_matches('/'));
@@ -365,14 +386,14 @@ fn callbacks(app: &App, site: &Site) -> Vec<String> {
     seen
 }
 
-fn manifest(app: &App, site: &Site) -> Result<Value> {
+fn manifest(app: &App, site: &Site, login: &str) -> Result<Value> {
     let tail: String = random(4)?.iter().map(|b| format!("{b:02x}")).collect();
     Ok(json!({
         "name": format!("podio page {tail}"),
         "url": HOMEPAGE,
         "description": "Merges and approves pull requests as you, from your own podio page.",
         "redirect_url": format!("{}{CALLBACK}", site.origin_text()),
-        "callback_urls": callbacks(app, site),
+        "callback_urls": callbacks(app, site, login),
         // A private App can only be installed on the account that owns it, not on its other orgs.
         "public": true,
         "default_events": [],
@@ -619,7 +640,7 @@ fn register(app: &App, c: &Caller<'_>) -> Result<Value> {
     let (state, _) = app.auth.github.start(true, c.session, c.login, c.site)?;
     Ok(json!({
         "action": format!("https://github.com/settings/apps/new?state={state}"),
-        "manifest": manifest(app, c.site)?.to_string(),
+        "manifest": manifest(app, c.site, c.login)?.to_string(),
     }))
 }
 

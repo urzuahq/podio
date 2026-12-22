@@ -38,7 +38,7 @@ case "$1 $2" in "pr merge"|"api -X") date +%s%N >> "$d/writes" ;; esac
 case "$1 $2" in
   "api rate_limit") [ -e "$d/rate.json" ] && { cat "$d/rate.json"; exit 0; }; exit 1 ;;
   "api graphql") case "$*" in *isInMergeQueue*) cat "$d/mergestate.json" ;; *) cat "$d/graphql.json" ;; esac; exit 0 ;;
-  "api user") echo me; exit 0 ;;
+  "api user") cat "$d/user" 2>/dev/null || echo me; exit 0 ;;
   "pr checks") [ -e "$d/checks.json" ] && { cat "$d/checks.json"; exit 0; }; echo "no required checks reported on the 'x' branch" >&2; exit 1 ;;
   "pr merge") [ -e "$d/merge.fail" ] && { echo "merge refused by GitHub" >&2; exit 1; }
     case "$*" in *--disable-auto*) [ -e "$d/mergestate.disabled.json" ] && mv "$d/mergestate.disabled.json" "$d/mergestate.json" ;; esac; exit 0 ;;
@@ -1994,6 +1994,58 @@ fn an_approval_without_the_github_secret_runs_on_the_machines_login_and_says_so(
     let used = tokens_used(&e);
     assert!(used.contains("ghu_first api -X"), "{used}");
     assert!(used.trim_end().ends_with("none api -X"), "{used}");
+}
+
+#[test]
+fn a_refused_write_never_moves_to_someone_elses_login() {
+    if windowless() {
+        return;
+    }
+    let e = Env::new();
+    gate_pr(&e, HEAD, 0);
+    let (s, mut a) = signed_in(&e);
+    let card = s.card_id("pr:o/r#7");
+    github_sign_in(&s, &mut a);
+    fs::write(e.dir.join("gh/user"), "someone-else\n").unwrap();
+    fs::write(e.dir.join("gh/token-403"), "").unwrap();
+    let body = json!({"subject": "pr:o/r#7", "head": HEAD, "card": card});
+    let r = s.post("/approve", step_up_prf(&s, &mut a, "/approve", &body));
+    assert_ne!(r.status, 200, "{}", r.text);
+    assert!(r.text.contains("gh login isn't me"), "{}", r.text);
+    let used = tokens_used(&e);
+    assert!(!used.contains("none api -X"), "{used}");
+}
+
+#[test]
+fn the_github_app_lists_only_pages_the_person_may_act_on() {
+    if windowless() {
+        return;
+    }
+    let e = Env::new();
+    e.second_scope();
+    e.ok_in("v", &["note", "start"]);
+    for (scope, port) in [("u", 1), ("v", 2)] {
+        let at = json!({"origins": [format!("{ORIGIN}:{port}")]});
+        fs::write(
+            e.dir.join(format!("state/{scope}/.orch.json")),
+            at.to_string(),
+        )
+        .unwrap();
+    }
+    let (s, mut a) = signed_in(&e);
+    let r = s.post(
+        "/github/register",
+        step_up_prf(&s, &mut a, "/github/register", &json!({})),
+    );
+    let m: Value = serde_json::from_str(r.body["manifest"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        m["callback_urls"],
+        json!([
+            format!("{ORIGIN}/github/callback"),
+            format!("{ORIGIN}:1/github/callback")
+        ]),
+        "{m}"
+    );
 }
 
 #[test]

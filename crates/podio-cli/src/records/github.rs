@@ -404,13 +404,20 @@ fn gh_bounded(args: &[&str], token: Option<&str>, limit: Duration) -> (bool, Str
         let person = PERSON.with_borrow(|p| {
             p.as_ref()
                 .filter(|p| p.note.is_none())
-                .map(|p| (p.token.clone(), format!("person:{}", p.login)))
+                .map(|p| (p.token.clone(), p.login.clone()))
         });
-        if let Some((t, key)) = person {
+        if let Some((t, login)) = person {
+            let key = format!("person:{login}");
             let r = gh_run(args, Some(&t), &key, limit);
             let Some(why) = (!r.0).then(|| token_refused(&r.2)).flatten() else {
                 return r;
             };
+            // The action was checked for this person, so only their own login may finish it.
+            let (_, me, _) = gh_run(&["api", "user", "--jq", ".login"], None, "user", GH_TIMEOUT);
+            if !me.trim().eq_ignore_ascii_case(&login) {
+                let said = format!("{why}, and this machine's gh login isn't {login}: {}", r.2);
+                return (false, r.1, said);
+            }
             let machine = gh_run(args, None, "user", limit);
             // Refused the same way on both logins, the thing itself is missing: nothing fell back.
             if machine.0 || token_refused(&machine.2).is_none() {
