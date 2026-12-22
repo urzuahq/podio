@@ -203,10 +203,11 @@ pub(super) fn run(sys: &dyn Sys, _ctx: &Ctx) -> Result<(), Exit> {
             &format!("list your machines in {} (docs/setup.md)", hosts.display()),
         );
     }
-    // The same files `podio cell --register` writes: the main account's is ~/.claude.json.
+    // The same files `podio cell --register` writes: the main account's is ~/.claude.json, and ~/.claude/.claude.json too when it exists.
     for file in super::cell::accounts()? {
         let account = match file.parent().and_then(|d| d.file_name()) {
             Some(d) if d.to_string_lossy().starts_with(".claude-") => d.to_string_lossy(),
+            Some(d) if d == ".claude" => ".claude/.claude.json".into(),
             _ => ".claude".into(),
         };
         r.check(
