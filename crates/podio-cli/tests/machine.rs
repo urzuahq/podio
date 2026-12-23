@@ -704,6 +704,13 @@ fn the_exec_tool_registers_in_both_of_the_main_accounts_configs() {
         "nothing of the old copy stays"
     );
 
+    // Claude's own `mcp add` writes the same entry with an empty env.
+    let mut by_claude = v;
+    by_claude["mcpServers"]["cell"]["env"] = serde_json::json!({});
+    h.write(".claude/.claude.json", &by_claude.to_string());
+    let failed = json_of(&h.podio(&["doctor"]))["failed"].to_string();
+    assert!(!failed.contains("exec tool registered"), "{failed}");
+
     fs::rename(h.0.join(".claude"), h.0.join("dotclaude")).unwrap();
     std::os::unix::fs::symlink(h.0.join("dotclaude"), h.0.join(".claude")).unwrap();
     h.write("dotclaude/.claude.json", "{}");

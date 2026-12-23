@@ -46,14 +46,15 @@ pub(super) fn settings_files() -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-/// Whether a hook runs podio's `verb`, from whatever path.
+/// Whether a hook runs podio's `verb`, from whatever path; a quoted one may hold spaces.
 fn runs(hook: &Value, verb: &str) -> bool {
-    let command = hook["command"].as_str().unwrap_or_default();
-    let mut words = command
-        .split_whitespace()
-        .map(|w| w.trim_matches(['\'', '"']));
-    let program = words.next().unwrap_or_default();
-    program.rsplit('/').next() == Some("podio") && words.eq([verb])
+    let command = hook["command"].as_str().unwrap_or_default().trim();
+    let Some(program) = command.strip_suffix(verb) else {
+        return false;
+    };
+    let quotes = ['\'', '"'];
+    program.ends_with(char::is_whitespace)
+        && program.trim().trim_matches(quotes).rsplit('/').next() == Some("podio")
 }
 
 /// Makes `doc` hold podio's hooks once each, and its permissions, leaving everything else alone.
@@ -109,14 +110,19 @@ fn apply(doc: &mut Map<String, Value>, podio: &str) -> Result<()> {
 }
 
 fn podio() -> Result<String> {
-    let path = home()?.join(".local/bin/podio").display().to_string();
+    Ok(quoted(
+        home()?.join(".local/bin/podio").display().to_string(),
+    ))
+}
+
+fn quoted(path: String) -> String {
     // Claude runs a hook's command through a shell.
     let plain = |c: char| c.is_ascii_alphanumeric() || "/._-".contains(c);
-    Ok(if path.chars().all(plain) {
+    if path.chars().all(plain) {
         path
     } else {
         format!("'{}'", path.replace('\'', r"'\''"))
-    })
+    }
 }
 
 /// What keeps an account from podio's setup, for doctor; `None` when it matches.
@@ -233,6 +239,18 @@ mod tests {
             d["permissions"]["allow"],
             json!(["mcp__cell__wait", "Bash(ls)", "mcp__cell__exec"])
         );
+    }
+
+    #[test]
+    fn a_path_that_needs_quotes_is_still_recognised() {
+        for home in ["/home/a b", "/home/it's"] {
+            let podio = quoted(format!("{home}/.local/bin/podio"));
+            let mut doc = Map::new();
+            apply(&mut doc, &podio).unwrap();
+            let once = doc.clone();
+            apply(&mut doc, &podio).unwrap();
+            assert_eq!(doc, once);
+        }
     }
 
     #[test]

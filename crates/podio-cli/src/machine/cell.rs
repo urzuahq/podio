@@ -95,6 +95,17 @@ fn entry() -> Result<Value> {
     Ok(json!({"type": "stdio", "command": podio.display().to_string(), "args": ["cell"]}))
 }
 
+/// Whether `entry` is this tool's. Claude adds an empty `env` to one it writes itself.
+fn is_own(entry: &Value, own: &Value) -> bool {
+    let mut e = entry.clone();
+    if let Some(o) = e.as_object_mut() {
+        if o.get("env") == Some(&json!({})) {
+            o.shift_remove("env");
+        }
+    }
+    e == *own
+}
+
 /// Whether an account runs this tool, and not an older copy of it.
 pub(super) fn registered(file: &Path) -> bool {
     let Ok(own) = entry() else {
@@ -103,7 +114,7 @@ pub(super) fn registered(file: &Path) -> bool {
     std::fs::read_to_string(file)
         .ok()
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        .is_some_and(|d| d["mcpServers"]["cell"] == own)
+        .is_some_and(|d| is_own(&d["mcpServers"]["cell"], &own))
 }
 
 /// Puts `entry` in one account's config; whether that changed it.
@@ -114,14 +125,16 @@ fn register_in(file: &Path, entry: &Value, dry_run: bool) -> Result<bool> {
             .or_insert_with(|| json!({}))
             .as_object_mut()
             .ok_or("mcpServers is not an object")?;
-        servers.insert("cell".into(), entry.clone());
+        if !servers.get("cell").is_some_and(|e| is_own(e, entry)) {
+            servers.insert("cell".into(), entry.clone());
+        }
         Ok(())
     })
 }
 
 /// Changes one account's JSON file with `change`, keeping the file as it was before podio's first
-/// change beside it, as `<name>.before-podio`; whether that changed it. A running session may write the file at any
-/// moment, so a write that lost the race is tried again on what is there now.
+/// change beside it, as `<name>.before-podio`; whether that changed it. A running session may write
+/// the file at any moment, so a write that lost the race is tried again on what is there now.
 pub(super) fn edit(
     file: &Path,
     dry_run: bool,

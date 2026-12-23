@@ -6,9 +6,8 @@ use std::fmt::Write as _;
 
 use serde_json::{json, Value};
 
-use super::render::{card_html, esc, s};
+use super::render::{esc, s};
 use super::status;
-use crate::records::clock;
 use crate::records::common::{is_set, py_str};
 
 fn short(h: &str) -> &str {
@@ -95,6 +94,7 @@ fn pr_state(card: &Value) -> (&'static str, &'static str) {
     ("pending", "waiting")
 }
 
+/// Names the PR and its state. Not a link: only one that says so leaves the page.
 fn pr_badge(card: &Value) -> String {
     let url = s(card, "url");
     let parts: Vec<&str> = url.split('/').collect();
@@ -107,14 +107,7 @@ fn pr_badge(card: &Value) -> String {
         "<span class=\"uk-pr__num\">{}</span><span class=\"uk-pr__state\">{word}</span>",
         esc(&num)
     );
-    if url.starts_with("https://") {
-        format!(
-            "<a class=\"uk-pr\" data-pr=\"{st}\" href=\"{}\" rel=\"noopener noreferrer\" target=\"_blank\">{inner}</a>",
-            esc(url)
-        )
-    } else {
-        format!("<span class=\"uk-pr\" data-pr=\"{st}\">{inner}</span>")
-    }
+    format!("<span class=\"uk-pr\" data-pr=\"{st}\">{inner}</span>")
 }
 
 /// The risk level and its words: a class no one but the person may merge (guarded, given
@@ -368,35 +361,29 @@ fn checks(card: &Value) -> String {
     h
 }
 
-/// The kit's PR panel: the PR's state, head and checks, then the card with its own buttons.
-fn panel(card: &Value, now: i64) -> String {
-    let (st, _) = pr_state(card);
-    let url = s(card, "url");
-    let repo = url.split('/').skip(3).take(2).collect::<Vec<_>>().join("/");
-    let blocked = list(&card["merge_check"]["blocked"]);
-    let blocked = if blocked.is_empty() {
-        "<p class=\"uk-prpanel__blocked\" hidden></p>".to_string()
-    } else {
-        format!(
+/// What keeps the PR from merging and its checks, when there is anything but green to say.
+fn standing(card: &Value) -> String {
+    let c = &card["merge_check"];
+    let blocked = list(&c["blocked"]);
+    let mut h = String::new();
+    if !blocked.is_empty() {
+        let _ = write!(
+            h,
             "<p class=\"uk-prpanel__blocked\">Can't merge: {}</p>",
             esc(&blocked.join(", "))
-        )
-    };
-    format!(
-        "<section class=\"uk-prpanel uk-prpanel--wide\" data-pr=\"{st}\"><div class=\"uk-prpanel__head\"><h4 class=\"uk-prpanel__title\">{badge}</h4><p class=\"uk-prpanel__branch\">{repo} @ {head}</p>{blocked}</div><div role=\"tabpanel\">{checks}{card}</div></section>",
-        badge = pr_badge(card),
-        repo = esc(&repo),
-        head = esc(short(head_of(card))),
-        checks = checks(card),
-        card = card_html(card, now),
-    )
+        );
+    }
+    if ["checks_red", "checks_running", "until_approval"]
+        .iter()
+        .any(|k| !list(&c[*k]).is_empty())
+    {
+        h.push_str(&checks(card));
+    }
+    h
 }
 
-fn item(card: &Value, now: i64) -> String {
-    let title = match s(card, "title") {
-        "" => s(card, "subject"),
-        t => t,
-    };
+/// A Merge or gate card in the detail: how it stands and the evidence, then the card itself.
+pub(super) fn item(card: &Value, now: i64) -> String {
     let domain = match s(card, "domain") {
         "" => "no domain",
         d => d,
@@ -409,8 +396,8 @@ fn item(card: &Value, now: i64) -> String {
             status::rel(s(card, "since"), true)
         )
     };
-    format!(
-        "<div class=\"uk-review\" role=\"listitem\" id=\"review-{id}\" data-review=\"{id}\" data-domain=\"{dom}\"><div class=\"uk-review__head\">{badge}{tag}{risk}{stat}{age}</div><p class=\"uk-review__verdict\">{verdict}</p><p class=\"uk-review__summary\">{title}</p><details class=\"uk-disclosure review-more\" data-key=\"review:{id}\"><summary>{chevron}Evidence and actions</summary>{evidence}{panel}</details></div>",
+    let how = format!(
+        "<div class=\"uk-review\" data-review=\"{id}\" data-domain=\"{dom}\"><div class=\"uk-review__head\">{badge}{tag}{risk}{stat}{age}</div><p class=\"uk-review__verdict\">{verdict}</p>{evidence}{standing}</div>",
         id = esc(s(card, "id")),
         dom = esc(domain),
         badge = pr_badge(card),
@@ -418,40 +405,10 @@ fn item(card: &Value, now: i64) -> String {
         risk = risk_label(card),
         stat = diffstat(card),
         verdict = esc(&verdict(card)),
-        title = esc(title),
-        chevron = status::CHEVRON,
         evidence = evidence(card),
-        panel = panel(card, now),
-    )
-}
-
-/// Every Merge and gate card, whatever its domain, newest first as in the inbox; nothing when none waits.
-pub(super) fn queue(cards: &[&Value], now: i64) -> String {
-    let mut q: Vec<&Value> = cards.iter().copied().filter(|c| reviewable(c)).collect();
-    if q.is_empty() {
-        return String::new();
-    }
-    q.sort_by_key(|c| std::cmp::Reverse(clock::parse(s(c, "since")).unwrap_or(i64::MIN)));
-    let ready = q
-        .iter()
-        .filter(|c| super::merge::ready_step(c).is_some())
-        .count();
-    let domains = {
-        let mut d: Vec<&str> = q.iter().map(|c| s(c, "domain")).collect();
-        d.sort_unstable();
-        d.dedup();
-        d.len()
-    };
-    let mut h = format!(
-        "<section class=\"review-queue\"><h2>Review queue <span class=\"count\">{n}</span></h2><div class=\"uk-review-queue\" role=\"list\" aria-label=\"Review queue\"><div class=\"uk-review-queue__head\"><strong>{n} to review</strong><span>{ready} ready to merge · {domains} domain{s}</span></div>",
-        n = q.len(),
-        s = if domains == 1 { "" } else { "s" },
+        standing = standing(card),
     );
-    for c in q {
-        h.push_str(&item(c, now));
-    }
-    h.push_str("</div></section>");
-    h
+    super::render::card_with(card, now, &how)
 }
 
 #[cfg(test)]
@@ -472,7 +429,7 @@ mod tests {
     }
 
     #[test]
-    fn every_domains_pr_cards_are_one_queue_with_verdict_risk_and_evidence_before_the_diff() {
+    fn a_pr_card_says_how_it_stands_and_the_evidence_before_its_diff_and_buttons() {
         let a = merge("7", "api", "2026-12-02T00:00:00+00:00", &green());
         let mut b = merge("8", "web", "2026-12-01T00:00:00+00:00", &green());
         b["review"] = json!({"reviewer": "central", "verdict": "clean", "head": "a".repeat(40)});
@@ -480,48 +437,38 @@ mod tests {
             "domain": "ops", "since": "2026-12-03T00:00:00+00:00", "url": "https://github.com/o/r/pull/9",
             "head": "b".repeat(40), "reason": "touches deploy", "gate": {"class": "infra"},
             "requires": [{"path": "deploy/x"}], "actions": ["review", "approve"]});
-        let todo = json!({"id": "t", "subject": "todo:t", "kind": "todo", "title": "Not a PR"});
-        let h = queue(&[&a, &b, &gate, &todo], 0);
-        assert_eq!(h.matches("<div class=\"uk-review\" ").count(), 3, "{h}");
-        assert!(!h.contains("Not a PR"), "{h}");
-        assert!(
-            h.contains("<strong>3 to review</strong><span>2 ready to merge · 3 domains</span>"),
-            "{h}"
-        );
-        let at = |n: &str| h.find(n).unwrap_or_else(|| panic!("{n}: {h}"));
-        assert!(
-            at("data-domain=\"ops\"") < at("data-domain=\"api\"")
-                && at("data-domain=\"api\"") < at("data-domain=\"web\""),
-            "newest first"
-        );
-        for (dom, verdict, risk) in [
-            ("web", "Ready to merge", "low"),
-            ("api", "Ready to merge", "low"),
-            ("ops", "Needs your approval at bbbbbbb", "high"),
+        for (c, verdict, risk) in [
+            (&b, "Ready to merge", "low"),
+            (&a, "Ready to merge", "low"),
+            (&gate, "Needs your approval at bbbbbbb", "high"),
         ] {
-            let start = at(&format!("data-domain=\"{dom}\""));
-            let one = &h[start..];
-            let v = one
-                .find(&format!("uk-review__verdict\">{verdict}<"))
-                .unwrap();
-            let r = one.find(&format!("data-risk=\"{risk}\"")).unwrap();
-            let e = one.find("<ul class=\"uk-evidence\">").unwrap();
-            let panel = one.find("uk-prpanel").unwrap();
-            assert!(r < v && v < e && e < panel, "{dom}: {one}");
-            if dom != "ops" {
-                assert!(
-                    e < one.find("Diff at aaaaaaa").unwrap(),
-                    "evidence before the diff"
-                );
+            let one = item(c, 0);
+            let at = |n: &str| one.find(n).unwrap_or_else(|| panic!("{n}: {one}"));
+            let v = at(&format!("uk-review__verdict\">{verdict}<"));
+            let e = at("<ul class=\"uk-evidence\">");
+            assert!(
+                at("<div class=\"title\">") < at(&format!("data-risk=\"{risk}\""))
+                    && at(&format!("data-risk=\"{risk}\"")) < v
+                    && v < e
+                    && e < at("<button"),
+                "{one}"
+            );
+            if s(c, "kind") == "merge" {
+                assert!(e < at("Diff at aaaaaaa"), "evidence before the diff");
             }
+            assert_eq!(
+                one.matches("<a ").count(),
+                one.matches(">Open PR on GitHub</a>").count(),
+                "only a link that says so leaves the page: {one}"
+            );
         }
-        assert!(h.contains("Reviewed clean by central at aaaaaaa"), "{h}");
-        assert!(h.contains("No agent review recorded"), "{h}");
-        assert!(h.contains("Matched deploy/x"), "{h}");
+        assert!(item(&b, 0).contains("Reviewed clean by central at aaaaaaa"));
+        assert!(item(&a, 0).contains("No agent review recorded"));
+        assert!(item(&gate, 0).contains("Matched deploy/x"));
     }
 
     #[test]
-    fn badges_and_panel_say_how_each_pr_stands() {
+    fn the_badge_and_verdict_say_how_each_pr_stands() {
         let ready = merge("7", "api", "", &green());
         assert!(
             pr_badge(&ready).contains("<span class=\"uk-pr__num\">o/r#7</span>"),
@@ -570,12 +517,6 @@ mod tests {
                 h.contains(&format!("<span class=\"uk-pr__state\">{word}</span>")),
                 "{h}"
             );
-            assert!(
-                h.contains(&format!(
-                    "<section class=\"uk-prpanel uk-prpanel--wide\" data-pr=\"{st}\">"
-                )),
-                "{h}"
-            );
         }
         let h = item(&red, 0);
         assert!(h.contains("<li class=\"uk-check\" data-state=\"failed\" data-blocking><span class=\"uk-glyph\" data-state=\"failed\" aria-hidden=\"true\"></span><span class=\"uk-check__name\">ci</span>"), "{h}");
@@ -587,11 +528,11 @@ mod tests {
 
         let mut reset = merge("9", "api", "2026-12-02T00:00:00+00:00", &green());
         reset["merge"]["reset"] = json!({"by": "me", "head": "b".repeat(40)});
-        let h = queue(&[&reset], 0);
+        let h = item(&reset, 0);
         let said = "Your approval was reset by a new version. Tap again.";
         assert!(h.matches(said).count() >= 2, "verdict and card: {h}");
         reset["merge"]["awaiting"] = json!({"head": "a".repeat(40), "by": "me"});
-        assert!(!queue(&[&reset], 0).contains(said), "tapped again");
+        assert!(!item(&reset, 0).contains(said), "tapped again");
     }
 
     #[test]
@@ -628,14 +569,13 @@ mod tests {
         );
         for c in [&c, &red] {
             let h = item(c, 0);
-            let own = card_html(c, 0);
-            assert!(h.contains(&own), "the card itself, unchanged: {h}");
-            let outside = h.replace(&own, "");
+            let how = &h[h.find("<div class=\"uk-review\"").unwrap()..];
+            let how = &how[..how.find("pr-detail").unwrap_or_else(|| panic!("{h}"))];
             assert!(
-                !outside.contains("<button"),
-                "no button of the queue's own: {outside}"
+                !how.contains("<button"),
+                "how it stands adds no button: {how}"
             );
-            for b in own.split("<button").skip(1) {
+            for b in h.split("<button").skip(1) {
                 if b.contains("merge-btn") {
                     assert!(
                         b.contains(&format!("data-head=\"{}\"", "a".repeat(40))),
