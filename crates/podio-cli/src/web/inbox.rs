@@ -327,6 +327,18 @@ fn row_action(
         .then(|| ("Done".into(), "done", String::new()))
 }
 
+/// The colour of a button, by what it does: green approves, merges, accepts or applies; blue answers
+/// or marks done. A button that overrides something or turns it down keeps its own.
+pub(super) fn tone(action: &str) -> &'static str {
+    match action {
+        "merge" | "approve-merge" | "approve" | "approve-todo" | "accept" | "apply" => {
+            " uk-btn--go"
+        }
+        "answer" | "done" => " uk-btn--primary",
+        _ => "",
+    }
+}
+
 /// A row, from its card and the detail drawn for it, whose buttons say what the row may offer.
 fn row_html(r: &Row<'_>, body: &str) -> String {
     let card = r.card;
@@ -345,7 +357,8 @@ fn row_html(r: &Row<'_>, body: &str) -> String {
     }
     let act = row_action(card, body, &opts).map_or(String::new(), |(label, action, reply)| {
         format!(
-            "<button type=\"button\" class=\"uk-btn uk-btn--sm row-act\" data-pick=\"{action}\" data-reply=\"{}\"{}><span class=\"uk-btn__label\">{}</span></button>",
+            "<button type=\"button\" class=\"uk-btn{} uk-btn--sm row-act\" data-pick=\"{action}\" data-reply=\"{}\"{}><span class=\"uk-btn__label\">{}</span></button>",
+            tone(action),
             esc(&reply),
             if risky(action, s(card, "category") == "policy") {
                 " data-risky=\"1\""
