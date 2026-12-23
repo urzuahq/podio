@@ -415,7 +415,8 @@ function retryCell(id, unknownToo) {
   if (cells.has(String(id).replace(`${SERVER}-`, ""))) throw new Error(`${id} is still running`);
   const was = readRun(id);
   // The guard checked the source for the thread that ran it, and holds each thread to its own limits.
-  if (was.thread !== THREAD) throw new Error(`cell ${was.run} was run by another thread; only that one may retry it`);
+  // With no thread to go by, only this server's own cells are known to be the caller's.
+  if (THREAD ? was.thread !== THREAD : !was.run.startsWith(SERVER)) throw new Error(`cell ${was.run} was run by another thread; only that one may retry it`);
   const prior = new Map();
   for (const c of was.calls) { const key = c.tool + " " + JSON.stringify(c.input); prior.set(key, [...(prior.get(key) || []), c]); }
   return startCell(was.source, { title: was.title, prior, unknownToo, retryOf: was.run });

@@ -208,7 +208,7 @@ fn inner_calls(lines: impl Iterator<Item = String>) -> BTreeMap<String, (u64, u6
 /// A cell's record: its header, with its calls and how it ended put together from the lines after.
 fn run_of(lines: impl Iterator<Item = String>) -> Option<Value> {
     let mut lines = lines.filter_map(|l| serde_json::from_str::<Value>(&l).ok());
-    let mut run = lines.next()?;
+    let mut run = lines.next().filter(Value::is_object)?;
     let mut calls: BTreeMap<u64, Map<String, Value>> = BTreeMap::new();
     for l in lines {
         let Value::Object(l) = l else { continue };
@@ -354,6 +354,20 @@ mod tests {
         let all: Vec<&Step> = got.values().collect();
         assert_eq!(by_kind(&all)["code_mode_pct_of_scripted"], 50.0);
         assert!(steps(lines.iter().cloned(), i64::MAX, None).is_empty());
+    }
+
+    #[test]
+    fn a_file_that_is_no_record_is_passed_over() {
+        let of = |l: &[&str]| run_of(l.iter().map(|s| (*s).to_string()));
+        assert!(of(&["[1]", "{}"]).is_none() && of(&["7"]).is_none() && of(&[]).is_none());
+        let run = of(&[
+            r#"{"run": "a-c1"}"#,
+            r#"{"n": 1, "tool": "sh"}"#,
+            "3",
+            "cut of",
+        ])
+        .unwrap();
+        assert_eq!(run["calls"][0]["outcome"], "unknown", "{run}");
     }
 
     #[test]

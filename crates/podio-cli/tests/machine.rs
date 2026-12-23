@@ -903,6 +903,7 @@ fn cell_answers_as(home: &Home, thread: &str, asks: &[Value]) -> Vec<Value> {
         .env("HOME", &home.0)
         .env("PODIO_STATE_ROOT", home.0.join("state"))
         .env("T3CODE_THREAD_ID", thread)
+        .env_remove("CLAUDE_CODE_SESSION_ID")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .spawn()
@@ -1017,6 +1018,33 @@ if (r.some((x) => x.value.code)) throw new Error("one failed");"#
         other[0]
     );
     let again = cell_answers(&h, &retry);
+    let nameless = [
+        call(
+            1,
+            "exec",
+            json!({"code": "await tools.sh('exit 1')", "title": "nameless"}),
+        ),
+        call(2, "retry", json!({"cell_id": "c1"})),
+    ];
+    let own = cell_answers_as(&h, "", &nameless);
+    assert_eq!(own[1]["result"]["isError"], false, "{}", own[1]);
+    let runs = json_of(&h.podio(&["cell", "--runs"]));
+    let theirs = runs
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["title"] == "nameless")
+        .unwrap();
+    let other = cell_answers_as(
+        &h,
+        "",
+        &[call(1, "retry", json!({"cell_id": theirs["run"]}))],
+    );
+    assert!(
+        other[0].to_string().contains("another thread"),
+        "{}",
+        other[0]
+    );
     assert!(again[0].to_string().contains("0000000000"), "{}", again[0]);
     let after = fs::read_to_string(h.0.join("made")).unwrap();
     assert_eq!(
