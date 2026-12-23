@@ -35,6 +35,8 @@ const UNREACHED: &str = "can't reach GitHub";
 /// Lets another of the login's passkeys open the sign-in, with the ticket `UNLOCK` gave.
 const SHARE: &str = "/github/share";
 const UNLOCK: &str = "/github/unlock";
+/// How long a passkey's confirmation waits for the passkey it lets in.
+const TICKET_TTL: Duration = Duration::from_secs(120);
 /// GitHub's limit on an App's callback URLs.
 const MAX_CALLBACKS: usize = 10;
 
@@ -258,6 +260,7 @@ fn window_end(app: &App, session: &str, login: &str, now: i64) -> Option<i64> {
 
 /// Drops every key that no longer counts.
 pub(super) fn relock(app: &App, now: i64) {
+    app.auth.github.prune();
     let doc = app.auth.files.read::<Doc>(FILE).unwrap_or_default();
     app.auth.unlocked.drop_where(|session, o| {
         let opens = doc
@@ -377,6 +380,22 @@ impl Flows {
             },
         );
         Ok((state, verifier))
+    }
+
+    fn end_within(&self, state: &str, ttl: Duration) {
+        if let Ok(mut m) = self.0.lock() {
+            if let Some(f) = m.get_mut(state) {
+                f.expires = f.expires.min(Instant::now() + ttl);
+            }
+        }
+    }
+
+    /// Drops what has expired, and the keys it holds.
+    fn prune(&self) {
+        if let Ok(mut m) = self.0.lock() {
+            let now = Instant::now();
+            m.retain(|_, f| f.expires > now);
+        }
     }
 
     /// Whether the passkey check made before this trip covers its end, on the same session.
@@ -947,6 +966,7 @@ fn unlock(app: &App, c: &Caller<'_>) -> Result<Value> {
         .auth
         .github
         .start(false, held, c.session, c.login, c.site)?;
+    app.auth.github.end_within(&ticket, TICKET_TTL);
     Ok(json!({"ticket": ticket}))
 }
 
@@ -1305,6 +1325,24 @@ mod tests {
         assert!(f.held.is_none(), "another session confirms it again");
         let (state, _) = flows.start(true, held(), "tok", LOGIN, &site).unwrap();
         assert!(flows.take(&state, "tok", LOGIN).unwrap().held.is_some());
+    }
+
+    #[test]
+    fn a_ticket_ends_soon_and_takes_its_key_with_it() {
+        let site = Site {
+            rp_id: "page.example.ts.net".into(),
+            origin: "https://page.example.ts.net".parse().unwrap(),
+        };
+        let flows = Flows::default();
+        let held = Some(Held::Data(PRF.clone()));
+        let (ticket, _) = flows.start(false, held, "tok", LOGIN, &site).unwrap();
+        flows.end_within(&ticket, TICKET_TTL);
+        flows.prune();
+        assert!(flows.covers(&ticket, "tok", LOGIN));
+        flows.end_within(&ticket, Duration::ZERO);
+        flows.prune();
+        assert!(flows.0.lock().unwrap().is_empty());
+        assert!(flows.take(&ticket, "tok", LOGIN).is_err());
     }
 
     #[test]
