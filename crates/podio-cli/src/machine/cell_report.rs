@@ -205,6 +205,58 @@ fn inner_calls(lines: impl Iterator<Item = String>) -> BTreeMap<String, (u64, u6
     days
 }
 
+/// A cell's record: its header, with its calls and how it ended put together from the lines after.
+fn run_of(lines: impl Iterator<Item = String>) -> Option<Value> {
+    let mut lines = lines.filter_map(|l| serde_json::from_str::<Value>(&l).ok());
+    let mut run = lines.next()?;
+    let mut calls: BTreeMap<u64, Map<String, Value>> = BTreeMap::new();
+    for l in lines {
+        let Value::Object(l) = l else { continue };
+        if let Some(n) = l.get("n").and_then(Value::as_u64) {
+            calls.entry(n).or_default().extend(l);
+        } else {
+            run.as_object_mut()?.extend(l);
+        }
+    }
+    let calls = calls.into_values().map(|mut c| {
+        // It began and nothing says how it ended.
+        c.entry("outcome").or_insert_with(|| json!("unknown"));
+        Value::Object(c)
+    });
+    run["calls"] = calls.collect();
+    Some(run)
+}
+
+/// The last cells run, or the one with this id.
+pub(super) fn runs(id: &str) -> Result<Value> {
+    let root = crate::paths::state_root()?.join("exec/runs");
+    let mut files = Vec::new();
+    transcripts(&root, SystemTime::UNIX_EPOCH, 1, &mut files);
+    files.retain(|f| !f.to_string_lossy().ends_with(".results.jsonl"));
+    if !id.is_empty() {
+        let name = format!("{id}.jsonl");
+        let file = files
+            .iter()
+            .find(|f| f.file_name().is_some_and(|n| n == name.as_str()));
+        return file
+            .and_then(|f| run_of(lines(f)))
+            .ok_or_else(|| format!("no record of cell {id}: podio cell --runs lists them"));
+    }
+    let mut all: Vec<Value> = files.iter().filter_map(|f| run_of(lines(f))).collect();
+    all.sort_by(|a, b| b["started"].as_str().cmp(&a["started"].as_str()));
+    all.truncate(20);
+    for r in &mut all {
+        let calls = r["calls"].as_array().map_or(0, Vec::len);
+        let good = |c: &&Value| c["outcome"] == "ok" || c["outcome"] == "replayed";
+        let fine = r["calls"]
+            .as_array()
+            .map_or(0, |c| c.iter().filter(good).count());
+        *r = json!({"run": r["run"], "started": r["started"], "thread": r["thread"], "title": r["title"],
+            "calls": calls, "failed": calls - fine, "error": r["error"], "retry_of": r["retry_of"]});
+    }
+    Ok(Value::Array(all))
+}
+
 pub(super) fn report(days: u32) -> Result<Value> {
     let back = Duration::from_secs(u64::from(days) * 86_400);
     let from = SystemTime::now().checked_sub(back).ok_or("too many days")?;

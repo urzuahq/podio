@@ -12,17 +12,17 @@ An agent that calls tools one at a time takes a turn for each, and every result 
 |---|---|
 | `kit/cell.mjs` | Code mode itself: an MCP server that runs JavaScript programs, called cells. It is built into the podio binary |
 | `podio cell` | Starts that server. Claude runs it; you don't |
-| `mcp__cell__exec`, `mcp__cell__wait` | The two tools an agent sees: run a cell, and collect from one still running or stop it |
+| `mcp__cell__exec`, `mcp__cell__wait`, `mcp__cell__retry` | The tools an agent sees: run a cell, collect from one still running or stop it, and repeat only what failed |
 | "Code mode" in `kit/common.md` | The instructions that tell every launched thread when and how to use it |
 | `podio wire` | Turns it on in every Claude account on the machine |
 
 ## How it reaches a machine
 
 1. `podio install` puts the binary on each machine, with `cell.mjs` inside. There is no separate download, and code mode is updated with podio.
-2. `podio wire`, run on each machine, registers the `cell` server in every Claude account there and allows its two tools, so an agent isn't asked each time. It adds podio's hooks in the same run ([setup.md](setup.md)).
+2. `podio wire`, run on each machine, registers the `cell` server in every Claude account there and allows its tools, so an agent isn't asked each time. It adds podio's hooks in the same run ([setup.md](setup.md)).
 3. `podio doctor` runs a cell the way Claude does, and fails when it doesn't answer or agents would see only its name. It also fails when Node.js is missing, or when an account lacks the server, its permission or a hook.
 
-Claude Code normally shows an agent only an MCP tool's name until the agent searches for it, and agents then keep to the shell. Both tools ask to be loaded from the start (`anthropic/alwaysLoad`), and the server's instructions say when to use them.
+Claude Code normally shows an agent only an MCP tool's name until the agent searches for it, and agents then keep to the shell. The tools ask to be loaded from the start (`anthropic/alwaysLoad`), and the server's instructions say when to use them.
 
 Node.js is the only thing you install yourself. A session that is already running keeps the server it started, so restart it to pick up a change.
 
@@ -56,6 +56,17 @@ Use a cell when a step needs several calls, a loop, a fan-out or a filter over l
 
 **Ask for things at the same time.** A loop that awaits one command after another is the slow way. Map the calls and await them together; podio runs 16 at a time.
 
+## When a call fails
+
+One failed call doesn't stop the others, and the work that succeeded isn't done twice. The agent asks for `retry` with the cell's id: podio runs the same program again, answers every call that worked from the record of the first run, and makes only the ones that failed.
+
+- An agent can retry only its own cells.
+- A shell command that exited with an error counts as failed.
+- A call that timed out may have taken effect. It isn't made again unless the agent has checked and says so.
+- It works after the session or the machine restarts, for a day. What calls returned is deleted after that.
+
+Every cell leaves a record for 30 days: its program, the thread that ran it, and each call with its input, outcome and time. `podio cell --runs` lists the latest, and `podio cell --runs <id>` shows one in full.
+
 ## Measuring it
 
 `podio cell --report` shows how the agents on a machine work, from Claude's transcripts and the cells' journal. `--days 30` looks further back. It prints counts, never the text of a step.
@@ -75,7 +86,7 @@ The averages compare different jobs, so they show how agents work, not which way
 - A cell can do whatever the agent's own shell can. It is not a sandbox.
 - The [tool guard](../spec/guard.md) checks a cell's source against the same patterns as a shell command.
 - A cell refuses to run anything on a machine marked `production` from another machine.
-- Every call is written to a journal, so a cell must never hold a secret.
-- A call that times out may have run. It is reported as unknown and never retried.
+- Every program and call is written to disk, readable only by your user, so a cell must never hold a secret. What calls return is kept for a day, so don't print or read one either.
+- A call that times out may have run. It is reported as unknown, and never repeated unless the agent asks for it.
 
 The exact contract is in [spec/exec-tool.md](../spec/exec-tool.md).

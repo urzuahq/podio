@@ -25,6 +25,10 @@ pub(crate) struct Args {
     /// With --report, how many days back.
     #[arg(long, default_value_t = 7, requires = "report")]
     days: u32,
+    /// The last cells run on this machine, newest first: when, by which thread, and how many of
+    /// their calls failed. With an id, that cell in full: its program and every call.
+    #[arg(long, value_name = "ID", num_args = 0..=1, default_missing_value = "", conflicts_with_all = ["register", "report"])]
+    runs: Option<String>,
     /// With --register, print what would change and write nothing.
     #[arg(long, requires = "register")]
     dry_run: bool,
@@ -264,6 +268,10 @@ fn write_private(file: &Path, was: &str, doc: &Map<String, Value>) -> std::io::R
 pub(super) fn run(a: &Args) -> std::result::Result<(), Exit> {
     if a.register {
         out(&register(a.dry_run)?);
+        return Ok(());
+    }
+    if let Some(id) = &a.runs {
+        out(&super::cell_report::runs(id)?);
         return Ok(());
     }
     if a.report {

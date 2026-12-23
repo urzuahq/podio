@@ -889,6 +889,10 @@ fn a_terminated_cell_starts_nothing_more() {
 
 /// What a cell server answers to each of `asks`, in order.
 fn cell_answers(home: &Home, asks: &[Value]) -> Vec<Value> {
+    cell_answers_as(home, "t-one", asks)
+}
+
+fn cell_answers_as(home: &Home, thread: &str, asks: &[Value]) -> Vec<Value> {
     use std::io::{BufRead, Write};
     let mut child = Command::new("node")
         .args(["--input-type=module", "-e"])
@@ -897,6 +901,8 @@ fn cell_answers(home: &Home, asks: &[Value]) -> Vec<Value> {
                 .unwrap(),
         )
         .env("HOME", &home.0)
+        .env("PODIO_STATE_ROOT", home.0.join("state"))
+        .env("T3CODE_THREAD_ID", thread)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .spawn()
@@ -937,6 +943,93 @@ fn claude_loads_the_cell_from_the_start_and_sees_all_of_what_it_says() {
         assert_eq!(t["_meta"]["anthropic/alwaysLoad"], true, "{t}");
         assert!(fits(&t["description"]), "{t}");
     }
+}
+
+#[test]
+fn a_retry_makes_only_the_calls_that_failed() {
+    if Command::new("node").arg("--version").output().is_err() {
+        eprintln!("skipped: no node");
+        return;
+    }
+    let h = Home::new();
+    let dir = h.0.display().to_string();
+    // Ten calls that leave a mark each; the seventh fails until `ready` is there. One times out.
+    let code = format!(
+        r#"const r = await Promise.allSettled([...Array(10).keys()].map((i) => tools.sh({{ cwd: "{dir}", command: `echo ${{i}} >> made; [ ${{i}} != 7 ] || [ -e ready ]` }})));
+text(r.map((x) => x.value.code).join(""));
+try {{ await tools.sh({{ cwd: "{dir}", command: "echo slow >> made; sleep 5", timeout_ms: 200 }}); }} catch (e) {{ text(e.outcome); }}
+if (r.some((x) => x.value.code)) throw new Error("one failed");"#
+    );
+    let call = |id: u32, name: &str, args: Value| json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": args}});
+    let ready = json!({"code": format!("await tools.sh('touch {dir}/ready')")});
+    let a = cell_answers(
+        &h,
+        &[
+            call(1, "exec", json!({"code": code, "title": "ten marks"})),
+            call(2, "exec", ready),
+            call(3, "retry", json!({"cell_id": "c1"})),
+            call(4, "retry", json!({"cell_id": "c3", "unknown_too": true})),
+            call(5, "retry", json!({"cell_id": "c99"})),
+        ],
+    );
+    let said = |i: usize| {
+        a[i]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert!(
+        said(0).starts_with("0000000100\nunknown") && said(0).contains("retry with cell_id"),
+        "{}",
+        said(0)
+    );
+    assert_eq!(a[0]["result"]["isError"], true);
+    assert!(said(2).starts_with("0000000000\nunknown"), "{}", said(2));
+    assert_eq!(a[4]["result"]["isError"], true, "{}", a[4]);
+    let made = fs::read_to_string(h.0.join("made")).unwrap();
+    let times = |w: &str| made.lines().filter(|l| *l == w).count();
+    assert_eq!(
+        (times("7"), times("3")),
+        (2, 1),
+        "only the failed one ran again: {made}"
+    );
+    assert_eq!(times("slow"), 2, "the unknown one only when asked: {made}");
+
+    // Another server, as after a restart, finds the first run by its full id.
+    let runs = json_of(&h.podio(&["cell", "--runs"]));
+    let first = runs
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["title"] == "ten marks" && r["retry_of"].is_null())
+        .unwrap();
+    assert_eq!(
+        (&first["calls"], &first["failed"]),
+        (&json!(11), &json!(2)),
+        "{first}"
+    );
+    let id = first["run"].as_str().unwrap();
+    let retry = [call(1, "retry", json!({"cell_id": id}))];
+    let other = cell_answers_as(&h, "t-two", &retry);
+    assert!(
+        other[0].to_string().contains("another thread"),
+        "{}",
+        other[0]
+    );
+    let again = cell_answers(&h, &retry);
+    assert!(again[0].to_string().contains("0000000000"), "{}", again[0]);
+    let after = fs::read_to_string(h.0.join("made")).unwrap();
+    assert_eq!(
+        after,
+        format!("{made}7\n"),
+        "what worked is answered from the record"
+    );
+
+    let full = json_of(&h.podio(&["cell", "--runs", id]));
+    assert_eq!(full["source"], code);
+    assert_eq!(full["calls"][7]["outcome"], "exit 1", "{full}");
+    assert_eq!(full["calls"][10]["outcome"], "unknown", "{full}");
+    assert!(!h.podio(&["cell", "--runs", "../../x"]).status.success());
 }
 
 #[test]
