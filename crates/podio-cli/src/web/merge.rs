@@ -1072,7 +1072,8 @@ fn approve_merge_now(
     let Some(busy) = app.claim(&format!("merge:{id}")) else {
         return no(409, "an approval or merge for this task is already running");
     };
-    let clears = approval_checks(&page_cfg);
+    let mut clears = approval_checks(&page_cfg);
+    clears.extend(stored_clears(&mt.m));
     let (status, body) = gh::approve_and_rerun(&mt.url, &mt.head, &me, false, &clears);
     let mut handed = None;
     let stacked = gh::stacked_base(&mt.repo, text(&body, "base"));
@@ -1113,7 +1114,16 @@ fn approve_merge_now(
         if let Handoff::Merged(sha) = res {
             return settle_merged(app, id, login, &mt, &sha, None, auth);
         }
-        return record_handoff(app, id, login, &mt, Some(&via), res);
+        let (status, mut out) = record_handoff(app, id, login, &mt, Some(&via), res);
+        for kind in ["queued", "auto"] {
+            if out[kind] == true {
+                if let Some(names) = rerun_cleared(app, id, &mt, kind) {
+                    let said = py_str(out.get("message"));
+                    out["message"] = json!(format!("{said}; re-running {}", names.join(", ")));
+                }
+            }
+        }
+        return (status, out);
     }
     if status != 200 {
         log_event(
@@ -1865,6 +1875,105 @@ fn age(stamp: &Value) -> i64 {
         .map_or(i64::MAX, |t| clock::now_secs() - t)
 }
 
+/// Re-runs the red checks the approval clears on a PR GitHub holds, once, and notes it on the card;
+/// their names, or None when there was nothing to re-run. They read the approval when they run, so
+/// GitHub would otherwise wait on their old answer for ever.
+fn rerun_cleared(app: &App, id: &str, mt: &MergeTodo, kind: &str) -> Option<Vec<String>> {
+    let clears = stored_or_repo_clears(mt);
+    if clears.is_empty() {
+        return None;
+    }
+    let (names, runs) = gh::cleared_red(&mt.url, &clears)?;
+    if names.is_empty() {
+        return None;
+    }
+    // A red check that is no Actions run can't be re-run, but is noted, so the watch goes on to say so.
+    let errors = gh::rerun_runs(&mt.url, &runs);
+    let mut note = json!({"reran": now(), "reruns": &runs, "rerun_checks": &names});
+    if !errors.is_empty() {
+        note["rerun_errors"] = json!(errors);
+    }
+    held_note(app, id, kind, &note);
+    log_event(
+        app,
+        "page",
+        "merge.rerun",
+        &mt.url,
+        &json!({"todo": mt.t["id"], "head": mt.head, "checks": &names, "reruns": &runs, "errors": errors}),
+    );
+    (!runs.is_empty()).then_some(names)
+}
+
+fn held_note(app: &App, id: &str, kind: &str, note: &Value) {
+    edit_todo(app, &page_actor(), id, |t| {
+        let held = &mut t["merge"][kind];
+        if !held.is_object() {
+            return false;
+        }
+        *held = with(held, note.clone());
+        true
+    });
+}
+
+/// Keeps a PR GitHub holds from waiting on a check nobody re-runs: re-runs what the approval clears
+/// once, and tells the owner when it is red again after that.
+fn nudge_held(
+    app: &App,
+    t: &Value,
+    id: &str,
+    mt: &MergeTodo,
+    kind: &str,
+    q: &Value,
+) -> Option<Value> {
+    if is_set(q.get("stuck")) || age(q.get("reran").unwrap_or(&q["at"])) <= AWAIT_SETTLE {
+        return None;
+    }
+    if !is_set(q.get("reran")) {
+        let person = super::github_app::later(app, &py_str(q.get("by")));
+        let names = rerun_cleared(app, id, mt, kind);
+        drop(person);
+        return names.map(|n| json!({"todo": t["id"], "reran": n}));
+    }
+    let (names, _) = gh::cleared_red(&mt.url, &stored_or_repo_clears(mt))?;
+    if names.is_empty() {
+        return None;
+    }
+    let why = format!(
+        "{} still red after approval{}",
+        names.join(", "),
+        if q["reruns"].as_array().is_some_and(|r| !r.is_empty()) {
+            " and one re-run"
+        } else {
+            ", with no Actions run to re-run"
+        }
+    );
+    held_note(app, id, kind, &json!({"stuck": why}));
+    log_event(
+        app,
+        "page",
+        "merge.stuck",
+        &mt.url,
+        &json!({"todo": t["id"], "head": mt.head, "error": why}),
+    );
+    let note = Note {
+        kind: "fyi",
+        reference: format!("task {id}"),
+        summary: format!("{} is approved but can't merge: {why}", mt.url),
+        text: format!(
+            "FROM: status page · KIND: task · REF: task {id}\n\nThe user approved {} and GitHub is set to merge it, but {why}. It is yours to fix: the user has nothing left to tap.\n",
+            mt.url
+        ),
+    };
+    actions::tell_owner(app, &py_str(q.get("by")), actions::owner_of(t), &note);
+    Some(json!({"todo": t["id"], "stuck": why}))
+}
+
+fn stored_or_repo_clears(mt: &MergeTodo) -> Vec<String> {
+    let mut c = gh::repo_approval_checks(&mt.url);
+    c.extend(stored_clears(&mt.m));
+    c
+}
+
 /// Settles cards GitHub holds (queued, or auto-merge on) once merged; returns them to the person
 /// when GitHub let go.
 fn watch_held(app: &App, did: &mut Vec<Value>) {
@@ -1927,6 +2036,8 @@ fn watch_held(app: &App, did: &mut Vec<Value>) {
             let base = gh::base_now(&mt.url).and_then(|pr| gh::stacked_on(&pr).ok().flatten());
             if let Some(base) = base {
                 unhand_stacked(app, &id, &mt, kind, &q, &base, did);
+            } else {
+                did.extend(nudge_held(app, t, &id, &mt, kind, &q));
             }
             continue;
         }

@@ -6,6 +6,8 @@ use serde_json::{json, Value};
 use super::out::{display, out, truthy};
 use super::{read_only, Result};
 use crate::records::clock;
+pub(crate) use crate::records::derive::for_user;
+use crate::records::derive::with_domain;
 use crate::records::page::{self, Github};
 use crate::scope::Ctx;
 
@@ -27,19 +29,6 @@ pub(super) fn todo_open(t: &Value) -> bool {
     !(truthy(t.get("done_at")) || truthy(t.get("skipped_at")))
 }
 
-/// A Merge card the merge queue ejected at its pinned head is the owning domain's, not the user's.
-fn with_domain(t: &Value) -> bool {
-    let Some(m) = t.get("merge").filter(|m| m.is_object()) else {
-        return false;
-    };
-    truthy(m.get("queue_ejected"))
-        && m.get("queue_ejected").and_then(|q| q.get("head")) == m.get("head")
-}
-
-pub(crate) fn for_user(t: &Value) -> bool {
-    todo_open(t) && !with_domain(t)
-}
-
 fn pr_open(p: &Value) -> bool {
     !matches!(
         p.get("state").and_then(Value::as_str),
@@ -49,7 +38,8 @@ fn pr_open(p: &Value) -> bool {
 
 fn has_card(st: &State, url: Option<&Value>) -> bool {
     st.list(Collection::Todos).iter().any(|t| {
-        for_user(t)
+        todo_open(t)
+            && !with_domain(t)
             && t.get("merge")
                 .and_then(|m| m.get("url"))
                 .is_some_and(|u| Some(u) == url)
