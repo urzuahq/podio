@@ -159,10 +159,16 @@
     if (text) e.textContent = text;
     return e;
   }
+  function newName() {
+    const base = (me && me.device) || "", taken = ((me && me.passkeys) || []).map((k) => k.name);
+    let name = base;
+    for (let n = 2; name && taken.includes(name); n++) name = base + " " + n;
+    return name;
+  }
   async function enroll() {
     const code = $("#enroll-code") ? $("#enroll-code").value : undefined;
     let label = null;
-    try { label = prompt("Name this passkey (device):", navigator.platform || ""); } catch (_) {}
+    try { label = prompt("Name this passkey, so you can tell it apart later:", newName()); } catch (_) {}
     if (label === null) return;
     const o = await post("/auth/register/options", {});
     if (!o.ok) return fail(o.out.error);
@@ -181,8 +187,9 @@
     };
     const r = await post("/auth/register", { attempt: o.out.attempt, credential, label: label.trim() || undefined, code, prf: !!(prf && prf.enabled) });
     if (!r.ok) return fail(r.out.error);
-    if (r.out.prf) notice("Passkey added: " + r.out.label + ". It can lock the GitHub sign-in.");
-    else notice("Passkey added: " + r.out.label + ". It signs you in here, but it can't lock the GitHub sign-in: this browser or device made an older kind.", true);
+    if (r.out.prf) notice("Passkey added: " + r.out.label + ".");
+    else notice("Passkey added: " + r.out.label + ". It signs you in here, but it won't work for GitHub sign-in: this browser or device made an older kind.");
+    offerOld = !!r.out.prf;
     if (!me.session) return signIn();
     return whoami();
   }
@@ -213,8 +220,9 @@
     const o = await post("/auth/login/options", {});
     if (!o.ok) return fail(o.out.error);
     let credential;
-    try { credential = await assertion(o.out.options); } catch (e) { return fail("Passkey sign-in failed: " + String(e)); }
-    const r = await post("/auth/login", { attempt: o.out.attempt, credential });
+    let prf;
+    try { ({ prf, ...credential } = await assertion(o.out.options, o.out.prf)); } catch (e) { return fail("Passkey sign-in failed: " + String(e)); }
+    const r = await post("/auth/login", { attempt: o.out.attempt, credential, prf });
     if (!r.ok) return fail(r.out.error);
     await whoami();
     return true;
@@ -227,13 +235,20 @@
     notice(msg || "Failed.", true);
     return false;
   }
+  // Set when a passkey that works for GitHub sign-in has just been added next to one that doesn't.
+  let offerOld = false;
+  const here = () => ((me && me.passkeys) || []).filter((k) => k.rp_id === location.hostname);
+  const locksGitHub = (k) => ((me.github && me.github.passkeys) || []).includes(k.id);
+  const isLast = (k) => me.passkeys.length === 1 || (k.rp_id === location.hostname && here().length === 1);
   async function removeKey(k) {
+    const github = locksGitHub(k);
+    const why = github ? "\n\nIt unlocks your GitHub sign-in. That goes too, and you'd set it up again." : "";
     let ok = false;
-    try { ok = confirm("Remove passkey " + k.label + "?"); } catch (_) {}
+    try { ok = confirm("Remove the passkey " + k.name + "?" + why + "\n\nYou'll confirm with a passkey."); } catch (_) {}
     if (!ok) return;
-    const r = await authed(() => post("/auth/passkey/remove", { id: k.id }));
-    if (r.ok) notice("Passkey removed: " + k.label);
-    else fail("Couldn't remove " + k.label + ": " + (r.out.error || "failed"));
+    const r = await confirmed("/auth/passkey/remove", github ? { id: k.id, github } : { id: k.id });
+    if (r.ok) notice("Passkey removed: " + k.name + ". You can delete it from that device's password manager too.");
+    else fail("Couldn't remove " + k.name + ": " + (r.out.error || "failed"));
     await whoami();
   }
   function summary(text) {
@@ -241,6 +256,7 @@
     s.append(el("span", { class: "uk-icon uk-disclosure__chevron", "data-icon": "chevron-right", "aria-hidden": "true" }), text);
     return s;
   }
+  const FOR_GITHUB = (k) => k.prf === true ? "yes" : k.prf === false ? "no (older kind)" : "not tried yet";
   function passkeyList() {
     const keys = (me && me.passkeys) || [];
     const d = el("details", { class: "uk-disclosure passkeys", "data-key": "passkeys" });
@@ -248,18 +264,27 @@
     const ul = el("ul", { class: "list" });
     for (const k of keys) {
       const li = el("li");
-      li.append(k.label + " · " + k.id + " · added ", timeEl(k.created));
-      if (k.last_used) li.append(" · last used ", timeEl(k.last_used));
-      else li.append(" · never used");
-      if (k.prf === true) li.append(" · can lock the GitHub sign-in");
-      if (k.prf === false) li.append(" · older kind: can't lock the GitHub sign-in");
-      const rm = el("button", { type: "button", class: "uk-btn" }, "Remove");
-      rm.onclick = () => removeKey(k);
-      li.append(" ", rm);
+      const facts = el("div", { class: "muted" });
+      facts.append("Added ", timeEl(k.created), " · ", ...(k.last_used ? ["last used ", timeEl(k.last_used)] : ["never used"]));
+      li.append(el("strong", {}, k.name), facts, el("div", {}, "Works for GitHub sign-in: " + FOR_GITHUB(k)));
+      if (locksGitHub(k)) li.append(el("div", {}, "Unlocks your GitHub sign-in now"));
+      if (k.rp_id !== location.hostname) li.append(el("div", { class: "muted" }, "For another address: " + k.rp_id));
+      if (isLast(k)) li.append(el("div", { class: "muted" }, "Your only passkey here. Add another before you remove it."));
+      else li.append(button("Remove", () => removeKey(k)));
       ul.appendChild(li);
     }
     d.appendChild(ul);
     return d;
+  }
+  function olderOffer() {
+    const old = here().filter((k) => k.prf === false);
+    if (!offerOld || !old.length || !here().some((k) => k.prf === true)) return null;
+    const box = el("div", { class: "github-box older-offer" });
+    box.append(el("strong", {}, "Remove the older passkey?"),
+      el("p", {}, "Your new passkey does everything the older one did. With both, your device may offer the wrong one."));
+    for (const k of old) box.append(button("Remove " + k.name, () => removeKey(k), "primary"), " ");
+    box.append(button("Keep it", () => { offerOld = false; renderAuth(); }, "quiet"));
+    return box;
   }
   function renderAuth() {
     // What to do to act stays at the top of every tab; the signed-in account is a setting.
@@ -302,6 +327,8 @@
       }
     }
     if (me && me.session && me.can_answer) add(settingsPanel());
+    const older = me && me.session && me.can_answer && olderOffer();
+    if (older) top.appendChild(older);
     if (me && me.can_answer && me.github) githubBox(top, account || top);
     restoreOpen(box);
     tick(box);
@@ -346,50 +373,147 @@
     };
     return b;
   }
+  const GH_SETUP = "podio.github.setup";
+  const setup = {
+    get on() { try { return !!sessionStorage.getItem(GH_SETUP); } catch (_) { return false; } },
+    set on(v) { try { if (v) sessionStorage.setItem(GH_SETUP, "1"); else sessionStorage.removeItem(GH_SETUP); } catch (_) {} },
+    // Why the last step stopped, shown on the step itself.
+    error: "",
+    // GitHub couldn't be reached on the way back: its answer still counts, so it is kept.
+    stuck: false,
+    get test() { try { return JSON.parse(sessionStorage.getItem(GH_SETUP + ".test")); } catch (_) { return null; } },
+    set test(v) { try { sessionStorage.setItem(GH_SETUP + ".test", JSON.stringify(v)); } catch (_) {} },
+  };
+  const passkeyRule = () => me.each_time
+    ? "Each merge and approval asks for your passkey."
+    : "Your passkey is asked for once, then not again until your session here ends, at most a day.";
   // Every passkey here was asked and none can lock a secret.
-  const OLDER_ONLY = () => !!(me.passkeys || []).length && me.passkeys.every((k) => k.prf === false);
+  const olderOnly = () => !!here().length && here().every((k) => k.prf === false);
+  function githubSteps() {
+    const gh = me.github, older = olderOnly(), reached = setup.test && setup.test.repositories > 0;
+    return [
+      {
+        title: "Passkey", done: !older,
+        text: older
+          ? ["Your passkey is an older kind that can't keep the GitHub sign-in locked. Add a new one; the old one keeps working.",
+            "Your device asks where to save it. Choose this device or your password manager."]
+          : [],
+        did: "The one you have works.",
+        run: ["Add a passkey", async () => { await enroll(); }],
+      },
+      {
+        title: "Create your GitHub App", done: gh.registered,
+        text: ["GitHub needs to know which page is asking. The App is that page's name badge: it belongs to you, and you can delete it on GitHub at any time.",
+          "First you confirm with your passkey. Then GitHub shows Create GitHub App with a name filled in. Press the green button; there's nothing to type."],
+        run: ["Create it on GitHub", githubRegister],
+      },
+      {
+        title: "Sign in", done: gh.signed_in,
+        text: ["GitHub shows Authorize, with your account and the App's name. Press the green button and you come back here."],
+        run: ["Sign in with GitHub", githubStart],
+      },
+      {
+        title: "Choose repositories", done: reached,
+        text: [setup.test ? "The App can't reach any repository yet." : "The App can only touch repositories you pick.",
+          "GitHub shows Install, and asks which account. Pick the one that owns your repositories, then All repositories or the ones you want. You can change this later."],
+        run: ["Choose on GitHub", async () => { const u = webUrl(gh.install); if (u) toGitHub(u); }],
+        also: ["I've already chosen", githubTest],
+      },
+      { title: "Test", note: "runs by itself", done: reached },
+    ];
+  }
+  function githubSetup(back) {
+    const steps = githubSteps(), at = steps.findIndex((s) => !s.done), t = setup.test;
+    const ok = t && t.repositories > 0;
+    const box = el("section", { class: "github-setup", "aria-label": "Set up GitHub sign-in" });
+    const head = el("div", { class: "github-setup-head" });
+    head.append(el("h2", {}, ok ? "GitHub sign-in works" : "Set up GitHub sign-in"),
+      button(ok ? "Done" : "Close", () => { setup.on = setup.stuck = false; setup.error = ""; ghDone(); renderAuth(); }, ok ? "primary" : "quiet"));
+    box.append(head);
+    if (ok) {
+      box.append(el("p", {}, "This page merges and approves as " + t.login + " in " + t.repositories + (t.whole ? "" : " or more") + (t.repositories === 1 ? " repository. " : " repositories. ") + passkeyRule()));
+      if (t.missing.length) {
+        const p = el("p", { class: "warn" }, "Not covered: " + t.missing.join(", ") + ". Merges there use this machine's own GitHub login. ");
+        p.append(button("Add them on GitHub", async () => { const u = webUrl(me.github.install); if (u) toGitHub(u); }));
+        box.append(p);
+      }
+      return box;
+    }
+    box.append(el("p", {}, "This page signs in to GitHub itself so that your merges and approvals are made by you, and only after your passkey. Without it they use the GitHub login on this machine, which the agents here share."));
+    if (setup.stuck) {
+      box.append(el("p", { class: "stale", role: "alert" }, setup.error), button("Try again", async () => { setup.stuck = false; renderAuth(); }, "primary"));
+    } else if (back) box.append(el("p", { role: "status" }, "Back from GitHub. Finishing…"));
+    const ol = el("ol", { class: "github-steps" });
+    steps.forEach((s, i) => {
+      const state = s.done ? "done" : i === at ? "now" : "next";
+      const li = el("li", { "data-state": state });
+      if (state === "now") li.setAttribute("aria-current", "step");
+      li.append(el("strong", {}, s.title), el("span", { class: "muted" }, state === "done" ? " · Done" : state === "now" ? " · Step " + (i + 1) + " of " + steps.length : s.note ? " · " + s.note : ""));
+      if (state === "done" && s.did) li.append(el("p", { class: "muted" }, s.did));
+      if (state === "now") {
+        for (const line of s.text) li.append(el("p", {}, line));
+        if (setup.error && !setup.stuck) li.append(el("p", { class: "stale", role: "alert" }, setup.error));
+        if (!back) {
+          li.append(button(s.run[0], s.run[1], "primary"));
+          if (s.also) li.append(" ", button(s.also[0], s.also[1], "quiet"));
+        }
+      }
+      ol.append(li);
+    });
+    box.append(ol);
+    return box;
+  }
+  let finishing = false;
   function githubBox(top, account) {
     const gh = me.github, back = ghReturn();
-    if (back) {
-      const p = el("div", { class: "github-box" });
-      p.append(el("span", {}, "Back from GitHub. "), button("Finish with your passkey", githubFinish, "primary"), " ", button("Cancel", () => { ghDone(); renderAuth(); }, "quiet"));
-      top.appendChild(p);
+    if (back && me.session && !finishing && !setup.stuck) {
+      finishing = true;
+      setup.on = true;
+      setTimeout(() => githubReturn().finally(() => { finishing = false; whoami(); }), 0);
+    } else if (back && !me.session) {
+      top.appendChild(el("div", { class: "github-box" }, "Back from GitHub. Sign in with your passkey to finish."));
     }
     if (!me.session) return;
+    if (setup.on) {
+      top.appendChild(githubSetup(!!back));
+      return;
+    }
     const p = el("div", { class: "github-box" });
+    const start = async () => { setup.on = true; setup.error = ""; setup.test = null; renderAuth(); top.scrollIntoView({ block: "start" }); };
     if (gh.signed_in) {
-      p.append(el("span", {}, "GitHub: signed in as " + gh.login + ". Merges and approvals ask for your passkey each time and run as you."), " ");
+      const now = gh.unlocked_until ? "Unlocked until " + new Date(gh.unlocked_until).toLocaleString() + "." : passkeyRule();
+      p.append(el("div", {}, "GitHub: signed in as " + gh.login + ". Merges and approvals run as you. " + now));
       const a = el("a", { href: webUrl(gh.install) || "#", target: "_blank", rel: "noopener noreferrer" }, "Choose repositories");
-      p.append(a, " ", button("Remove GitHub sign-in", githubForget, "quiet"));
+      p.append(button("Test it", async () => { setup.on = true; await githubTest(); }), " ", a, " ", button("Remove GitHub sign-in", githubForget, "quiet"));
     } else if (gh.registered) {
-      p.append(button("Sign in with GitHub", githubStart, "primary"), " ", button("Remove GitHub App", githubForget, "quiet"));
-    } else if (OLDER_ONLY()) {
-      p.append(el("span", {}, "GitHub sign-in: your passkey is an older kind. Add a new one, then set it up. The old one keeps working."), " ",
-        button("Add a new passkey", enroll, "primary"));
+      p.append(el("div", {}, "GitHub: signed out."), button("Sign in with GitHub", start, "primary"), " ", button("Remove GitHub App", githubForget, "quiet"));
     } else {
-      p.append(button("Set up GitHub sign-in (once)", githubRegister, "primary"),
-        el("div", { class: "muted" }, "Registers this page with GitHub, then signs you in. One app covers all your pages."),
-        el("div", { class: "muted" }, "Once signed in, every merge and approval asks for your passkey."));
+      p.append(button("Set up GitHub sign-in", start, "primary"),
+        el("div", { class: "muted" }, "A few short steps, once. Then your merges and approvals on GitHub are made by you. " + passkeyRule()));
     }
     account.appendChild(p);
   }
-  async function githubPost(path, body, confirmed) {
+  // Posts an action a passkey may have to confirm. It holds off the reload a live update asks for,
+  // which would drop the passkey prompt.
+  async function confirmed(path, body) {
     const run = async () => {
       const r = await post(path, body);
-      if (!confirmed || r.status !== 401 || r.out.auth !== "step_up_required") return r;
+      if (r.status !== 401 || r.out.auth !== "step_up_required") return r;
       const su = await stepUp(path, body);
       return su.ok ? post(path, { ...body, stepup: su.stepup }) : su;
     };
-    // Holds off the reload a live update asks for, which would drop the passkey prompt.
     busy++;
-    let r;
     try {
-      r = await run();
-      if (r.status === 401 && r.out.auth === "required" && (await signIn())) r = await run();
+      const r = await run();
+      return r.status === 401 && r.out.auth === "required" && (await signIn()) ? await run() : r;
     } finally { busy--; }
+  }
+  async function githubPost(path, body) {
+    const r = await confirmed(path, body);
+    setup.error = r.ok ? "" : r.out.error || "That didn't work. Try again.";
     if (!r.ok) {
-      fail("GitHub sign-in: " + (r.out.error || "failed"));
-      whoami();
+      if (!setup.on) fail("GitHub sign-in: " + setup.error);
+      await whoami();
     }
     return r.ok ? r.out : null;
   }
@@ -403,7 +527,7 @@
     else fail("GitHub sign-in: unexpected address");
   };
   async function githubRegister() {
-    const out = await githubPost("/github/register", {}, true);
+    const out = await githubPost("/github/register", {});
     if (!out) return;
     try { sessionStorage.setItem("podio.github.new", JSON.stringify(out)); } catch (e) { return fail("GitHub sign-in: " + String(e)); }
     leave(() => location.assign("/github/new"));
@@ -412,21 +536,34 @@
     const out = await githubPost("/github/start", {});
     if (out) toGitHub(out.next);
   }
-  async function githubFinish() {
+  // GitHub sent the browser back: from creating the App, from signing in, or from choosing its
+  // repositories, which carries no code.
+  async function githubReturn() {
     const q = new URLSearchParams(ghReturn() || "");
+    if (q.get("setup_action") && !q.get("state")) {
+      ghDone();
+      return githubTest();
+    }
     if (!q.get("code")) {
       ghDone();
-      fail("GitHub sign-in: " + (q.get("error_description") || q.get("error") || "GitHub sent no code"));
-      return renderAuth();
+      setup.error = q.get("error") === "access_denied" ? "You cancelled on GitHub. Try again when you're ready."
+        : q.get("error_description") || q.get("error") || "GitHub sent no code. Try again.";
+      return;
     }
-    const out = await githubPost("/github/finish", { state: q.get("state") || "", code: q.get("code") }, true);
-    if (!out) return whoami();
+    const out = await githubPost("/github/finish", { state: q.get("state") || "", code: q.get("code") });
+    setup.stuck = !out && setup.error.startsWith("can't reach GitHub");
+    if (setup.stuck) return;
     ghDone();
-    if (out.next) return toGitHub(out.next);
-    notice("Signed in to GitHub as " + out.signed_in + ". Choose the App's repositories next, under More.");
-    return whoami();
+    if (out && out.next) toGitHub(out.next);
+  }
+  async function githubTest() {
+    const out = await githubPost("/github/test", {});
+    setup.test = out;
+    if (out && !out.repositories) setup.error = "GitHub says the App isn't installed on any repository.";
+    await whoami();
   }
   async function githubForget() {
+    setup.test = null;
     let ok = false;
     try { ok = confirm("Remove the GitHub sign-in from this page? The App stays on GitHub until you delete it there."); } catch (_) {}
     if (!ok) return;
