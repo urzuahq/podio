@@ -12,13 +12,15 @@ Most general first; a later layer replaces a field:
 2. the scope's `profiles.json`, beside its vars files: `"*"`, the tier, then the vars file's name (`api` for `api.json`);
 3. a `PROFILE` object in the thread's vars file.
 
-`deny_bash` merges by rule name, and `null` removes a rule. A list holding `"..."` splices in the list it inherits.
+`deny_bash` and `deny_shell` merge by rule name, and `null` removes a rule. A list holding `"..."` splices in the list it inherits.
 
 | Field | Meaning | Built-in default |
 |---|---|---|
 | `mode` | `audit` allows the call and logs what it would refuse; `enforce` refuses it | `audit` |
 | `write_roots` | where Edit, Write and NotebookEdit may write. A plain path covers all below it; a glob's `*` crosses `/` | the temp folders and Claude's memory and plans; a domain adds its checkout and worktrees, central and deploy their scope's folders, the host agent the home folder |
 | `deny_bash` | named patterns; a Bash command or `exec` cell that matches one is refused | `ssh-production` (off for deploy), `orch-db-write`, `force-push-main`, `gh-admin-merge`, `orch-config` (off for central) |
+| `deny_shell` | named patterns, as `deny_bash`, for Bash commands only: work that belongs in [code mode](../docs/code-mode.md) | `one-off-script`: Python or Node code given inline, on stdin or from a temp folder |
+| `enforce` | rules refused even in `audit`, by the name the report gives them, such as `deny_shell.one-off-script` | none |
 | `deny_tools` | tool names, globs allowed | none |
 
 Placeholders: `{project}` (the folder recorded with the mark), `{project_name}`, `{worktrees}`, `{launch}` (the vars file's folder), `{data}` (the scope's state folder), `{home}`, `{tmp}`, `{scope}`, `{kit}`, and `{production_hosts}` in a pattern.

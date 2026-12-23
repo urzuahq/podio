@@ -15,6 +15,9 @@
       "gh-admin-merge": "\\bgh\\s+pr\\s+merge\\b[^;&|\\n]*\\s--admin\\b",
       "orch-config": "(?:^|[;&|(`]|\\$\\()\\s*(?:\\w+=\\S*\\s+)*(?:python3?\\s+)?(?:\\S*/)?(?:orch|podio)\\s+config\\b"
     },
+    "deny_shell": {
+      "one-off-script": "(?:^|[\\s;&|(\\x60'\"])(?:\\S*/)?(?:python[\\d.]*(?:\\s+-[A-Za-z]+)*?\\s+(?:-(?=\\s|$)|-[A-Za-z]*c(?=[\\s'\"$])|<<|/(?:var/)?tmp/)|node(?:\\s+--?[\\w=-]+)*?\\s+(?:-(?=\\s|$)|-[ep]+(?=[\\s'\"$])|--(?:eval|print)\\b|<<|/(?:var/)?tmp/))"
+    },
     "deny_tools": []
   },
   "central": {
