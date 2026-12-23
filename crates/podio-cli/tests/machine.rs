@@ -889,6 +889,10 @@ fn a_terminated_cell_starts_nothing_more() {
 
 /// What a cell server answers to each of `asks`, in order.
 fn cell_answers(home: &Home, asks: &[Value]) -> Vec<Value> {
+    cell_answers_as(home, "t-one", asks)
+}
+
+fn cell_answers_as(home: &Home, thread: &str, asks: &[Value]) -> Vec<Value> {
     use std::io::{BufRead, Write};
     let mut child = Command::new("node")
         .args(["--input-type=module", "-e"])
@@ -898,6 +902,7 @@ fn cell_answers(home: &Home, asks: &[Value]) -> Vec<Value> {
         )
         .env("HOME", &home.0)
         .env("PODIO_STATE_ROOT", home.0.join("state"))
+        .env("T3CODE_THREAD_ID", thread)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .spawn()
@@ -1004,7 +1009,14 @@ if (r.some((x) => x.value.code)) throw new Error("one failed");"#
         "{first}"
     );
     let id = first["run"].as_str().unwrap();
-    let again = cell_answers(&h, &[call(1, "retry", json!({"cell_id": id}))]);
+    let retry = [call(1, "retry", json!({"cell_id": id}))];
+    let other = cell_answers_as(&h, "t-two", &retry);
+    assert!(
+        other[0].to_string().contains("another thread"),
+        "{}",
+        other[0]
+    );
+    let again = cell_answers(&h, &retry);
     assert!(again[0].to_string().contains("0000000000"), "{}", again[0]);
     let after = fs::read_to_string(h.0.join("made")).unwrap();
     assert_eq!(

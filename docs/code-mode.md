@@ -60,6 +60,7 @@ Use a cell when a step needs several calls, a loop, a fan-out or a filter over l
 
 One failed call doesn't stop the others, and the work that succeeded isn't done twice. The agent asks for `retry` with the cell's id: podio runs the same program again, answers every call that worked from the record of the first run, and makes only the ones that failed.
 
+- An agent can retry only its own cells.
 - A shell command that exited with an error counts as failed.
 - A call that timed out may have taken effect. It isn't made again unless the agent has checked and says so.
 - It works after the session or the machine restarts, for a day. What calls returned is deleted after that.

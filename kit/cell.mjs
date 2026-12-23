@@ -283,7 +283,6 @@ function makeTools(cell) {
       journal({ cell: cell.id, seq: n, tool: name, phase: "end", ok: true, ms: Date.now() - started });
       return out;
     } catch (e) {
-      call.threw = true;
       end(e.outcome || "failed", { error: clip(String(e.message), 300), ms: Date.now() - started });
       journal({ cell: cell.id, seq: n, tool: name, phase: "end", ok: false, outcome: e.outcome || "failed", error: clip(String(e.message), 300), ms: Date.now() - started });
       throw e;
@@ -415,6 +414,8 @@ function finish(cell) {
 function retryCell(id, unknownToo) {
   if (cells.has(String(id).replace(`${SERVER}-`, ""))) throw new Error(`${id} is still running`);
   const was = readRun(id);
+  // The guard checked the source for the thread that ran it, and holds each thread to its own limits.
+  if (was.thread !== THREAD) throw new Error(`cell ${was.run} was run by another thread; only that one may retry it`);
   const prior = new Map();
   for (const c of was.calls) { const key = c.tool + " " + JSON.stringify(c.input); prior.set(key, [...(prior.get(key) || []), c]); }
   return startCell(was.source, { title: was.title, prior, unknownToo, retryOf: was.run });
@@ -441,8 +442,8 @@ async function collect(cell, yieldMs) {
   } else {
     if (cell.error) { isError = true; parts.push(describeError(cell.error)); }
     else if (!body && cell.sent === 0) parts.push(cell.logs ? "[no output: console.log is not returned; call text(...)]" : "[cell finished with no output]");
-    const threw = cell.calls.filter((c) => c.threw || c.outcome === "unknown").length;
-    if (threw) parts.push(`[${threw} of ${cell.calls.length} calls failed. retry with cell_id "${cell.run}" makes only the failed ones again.]`);
+    const threw = cell.calls.filter((c) => c.outcome !== "ok" && c.outcome !== "replayed").length;
+    if (threw) parts.push(`[${threw} of ${cell.calls.length} calls failed or exited non-zero. If that wasn't expected, retry with cell_id "${cell.run}" makes only the failed ones again.]`);
     cells.delete(cell.id);
   }
   return { content: [{ type: "text", text: parts.join("\n") }], isError };
