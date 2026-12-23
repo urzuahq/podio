@@ -489,7 +489,12 @@ pub(super) fn run_pull(a: &PullArgs, ctx: &Ctx) -> Res<ExitCode> {
         let notify = if by_page {
             vec![]
         } else {
-            super::notify::pending(st, built.get("url").and_then(Value::as_str))
+            let mut es = super::notify::take_queued(st);
+            es.extend(super::notify::pending(
+                st,
+                built.get("url").and_then(Value::as_str),
+            ));
+            es
         };
         let mut stalled: Vec<String> = strings(&r["stalled"])
             .iter()

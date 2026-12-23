@@ -111,6 +111,9 @@ pub(crate) fn sender_trouble(meta: &Map<String, Value>, scope: &str) -> Option<S
     if let Some(Err(why)) = turned_on(scope).map(|n| n.program().map(|_| ())) {
         return Some(format!("notifications are held: {why}"));
     }
+    if let Some(why) = stuck(meta, super::clock::now_secs()) {
+        return Some(why);
+    }
     match offered(meta, scope)? {
         Ok(_) => Some(
             "notify.tool waits for you: turn it on under More, Security settings, and the page sends your notifications with it"
@@ -129,13 +132,54 @@ pub(crate) fn gather(meta: &Map<String, Value>) -> i64 {
 }
 
 const QUEUE: &str = "notify_queue";
+/// More than this waiting means nothing is sending them.
+const QUEUE_MAX: usize = 50;
+/// A page that is up empties the queue within seconds.
+const QUEUE_LATE_S: i64 = 5 * 60;
 
-/// Takes what `podio notify` left for the page to send.
+/// Takes what `podio notify` left for the page to send: the page does, or the next pull once the
+/// tool is off.
 pub(crate) fn take_queued(st: &mut State) -> Vec<Value> {
-    st.meta
+    let mut es = st
+        .meta
         .shift_remove(QUEUE)
         .and_then(|q| q.as_array().cloned())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    for e in es.iter_mut().filter_map(Value::as_object_mut) {
+        e.shift_remove("at");
+    }
+    es
+}
+
+/// Adds an entry for the page to send.
+fn queue(st: &mut State, mut e: Value) -> Result<(), String> {
+    e["at"] = json!(super::common::now());
+    let q = st.meta.entry(QUEUE).or_insert_with(|| json!([]));
+    if !q.is_array() {
+        *q = json!([]);
+    }
+    let q = q.as_array_mut().expect("just made a list");
+    if q.len() >= QUEUE_MAX {
+        return Err(format!(
+            "{QUEUE_MAX} notifications already wait for the page: check that its server runs"
+        ));
+    }
+    q.push(e);
+    Ok(())
+}
+
+/// What `podio notify` queued that the page should have sent by now.
+fn stuck(meta: &Map<String, Value>, now_s: i64) -> Option<String> {
+    let late = meta
+        .get(QUEUE)?
+        .as_array()?
+        .iter()
+        .filter_map(|e| super::clock::parse(text(e, "at")?))
+        .filter(|at| now_s - at > QUEUE_LATE_S)
+        .count();
+    (late > 0).then(|| {
+        format!("the page hasn't sent {late} notification(s) queued over 5 minutes ago: check that its server runs")
+    })
 }
 
 pub(crate) fn has_queued(st: &State) -> bool {
@@ -433,16 +477,13 @@ pub(super) fn run(a: Args, ctx: &Ctx) -> Res {
     }
     let link = a.link.or_else(|| page_url(ctx));
     let e = entry(&meta, a.urgent, &a.title, &a.message, link.as_deref(), None);
-    if turned_on(ctx.scope().or_else(die)?).is_some() {
-        super::write(ctx, |st, _| {
-            let queue = st.meta.entry(QUEUE).or_insert_with(|| json!([]));
-            if !queue.is_array() {
-                *queue = json!([]);
-            }
-            queue.as_array_mut().expect("just made a list").push(e);
-            Ok(())
-        })?;
-        out(&json!({"queued": true, "sender": "page"}));
+    if let Some(tool) = turned_on(ctx.scope().or_else(die)?) {
+        super::write(ctx, |st, _| queue(st, e).or_else(die))?;
+        let mut said = json!({"queued": true, "sender": "page"});
+        if let Err(why) = tool.program() {
+            said["held"] = json!(why);
+        }
+        out(&said);
         return Ok(());
     }
     out(&json!({"notify": e}));
@@ -452,6 +493,23 @@ pub(super) fn run(a: Args, ctx: &Ctx) -> Res {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_queue_nobody_empties_is_said_and_bounded() {
+        let mut st = State::default();
+        queue(&mut st, json!({"title": "T"})).unwrap();
+        let now = super::super::clock::now_secs();
+        assert!(stuck(&st.meta, now).is_none(), "just queued");
+        assert!(stuck(&st.meta, now + 600).unwrap().contains("server"));
+        for _ in 1..QUEUE_MAX {
+            queue(&mut st, json!({"title": "T"})).unwrap();
+        }
+        assert!(queue(&mut st, json!({})).is_err());
+        let es = take_queued(&mut st);
+        assert_eq!(es.len(), QUEUE_MAX);
+        assert_eq!(es[0], json!({"title": "T"}));
+        assert!(stuck(&st.meta, now + 600).is_none());
+    }
 
     #[test]
     fn silence_is_said_once_enough_arrived_and_names_its_cause() {

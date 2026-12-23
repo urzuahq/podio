@@ -7228,6 +7228,17 @@ fn the_page_sends_notifications_with_the_tool_the_person_turned_on() {
             .is_empty(),
         "a changed tool never runs"
     );
+    let queued = e.ok("central", &["notify", "--title", "Also", "Held too"]);
+    assert!(queued["held"].is_string(), "{queued}");
+    let off = json!({"key": "notify_tool", "value": "", "scope_only": true});
+    let r = s.post("/security/set", s.step_up(&mut a, "/security/set", &off));
+    assert_eq!(r.status, 200, "{}", r.text);
+    let pulled = e.run("central", &["pull"]);
+    let pulled = String::from_utf8_lossy(&pulled.stdout).into_owned();
+    for held in ["\"Held\"", "\"Held too\""] {
+        assert!(pulled.contains(held), "the skill takes over: {pulled}");
+    }
+    e.ok("central", &["todo", "add", "Fails"]);
 
     let on = json!({"key": "notify_tool", "scope_only": true,
         "value": s.get("/whoami").body["notify_tool_offered"]});
@@ -7245,7 +7256,7 @@ fn the_page_sends_notifications_with_the_tool_the_person_turned_on() {
     }
     let failed = e.store().events(Some("notify.failed"), 0).unwrap();
     assert_eq!(failed.len(), 1, "{failed:?}");
-    assert_eq!(failed[0].payload["message"], "Held");
+    assert_eq!(failed[0].payload["message"], "Fails");
     assert!(failed[0].payload["error"]
         .as_str()
         .unwrap()
