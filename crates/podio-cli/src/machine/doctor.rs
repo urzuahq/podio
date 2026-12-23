@@ -268,6 +268,13 @@ pub(super) fn run(sys: &dyn Sys, _ctx: &Ctx) -> Result<(), Exit> {
             continue;
         };
         skill_pins(&mut r, d, scope, &st.meta);
+        if let Some(why) = crate::guard::gate_trouble(scope) {
+            r.check(
+                &format!("the gate answers for {scope}, which refuses writes it doesn't clear"),
+                false,
+                &format!("{why}: install garita 0.6.4 or later, or podio config set writes.refuse_before false"),
+            );
+        }
         for (key, what) in [
             ("notify.skill", "notifications won't say how to send"),
             ("publish.skill", "`podio publish` has no default skill"),
