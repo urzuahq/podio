@@ -186,13 +186,21 @@ fn waited(item: &Value, came: i64, now_s: i64) -> bool {
 /// Why the person hears of nothing although items keep arriving for them; None while a notification
 /// went out lately, too little arrived to tell, or `notify.level` is `never`, which asks for silence.
 pub(crate) fn silence(store: &podio_state::Store, st: &State, now_s: i64) -> Option<String> {
+    if level(&st.meta) == "never" {
+        return None;
+    }
+    let since = super::clock::iso(now_s - SILENT_DAYS * 86_400);
     let lately = |kind: &str| -> Vec<(Option<String>, i64)> {
+        let recent = podio_state::EventFilter {
+            since_ts: Some(&since),
+            kind_like: Some(kind),
+            ..Default::default()
+        };
         store
-            .events(Some(kind), 0)
+            .events_tail(&recent, None)
             .unwrap_or_default()
             .into_iter()
             .filter_map(|e| Some((e.key, super::clock::parse(&e.ts)?)))
-            .filter(|(_, t)| *t >= now_s - SILENT_DAYS * 86_400)
             .collect()
     };
     if !lately("notify.emitted").is_empty() {
