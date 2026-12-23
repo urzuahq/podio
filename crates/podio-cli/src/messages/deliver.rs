@@ -14,7 +14,27 @@ const TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) struct Outcome {
     pub delivered: bool,
     pub route: &'static str,
+    /// One line, never a stack trace.
     pub error: Option<String>,
+}
+
+/// What a look at a thread says about a message sent to it.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Look {
+    Landed,
+    Missing,
+    /// The thread has queued work, whose text `t3 thread show` leaves out until it starts; the
+    /// message may be there. Holds the newest queued run.
+    Queued(String),
+    Unknown(String),
+}
+
+/// How many of a thread's latest messages a look reads.
+const LOOK_BACK: &str = "400";
+
+/// The last line of a delivered message: names it, so a look at the thread can find it.
+pub(crate) fn mark(scope: &str, id: &Value) -> String {
+    format!("[podio: message {} · {scope}]", display(Some(id)))
 }
 
 fn home() -> Option<PathBuf> {
@@ -84,9 +104,66 @@ fn route_for(
     Ok(("mcp", display(env)))
 }
 
-fn tail(s: &str, n: usize) -> String {
-    let chars: Vec<char> = s.trim().chars().collect();
-    chars[chars.len().saturating_sub(n)..].iter().collect()
+fn without_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\u{1b}' {
+            out.push(c);
+        } else if chars.next_if_eq(&'[').is_some() {
+            while chars.next().is_some_and(|c| !c.is_ascii_alphabetic()) {}
+        }
+    }
+    out
+}
+
+/// The cause in a command's error output, on one line: stack frames, source excerpts and node's
+/// own lines are dropped.
+pub(crate) fn brief(raw: &str) -> String {
+    let text = without_ansi(raw);
+    let noise = |l: &str| {
+        let source = l
+            .rsplit_once(':')
+            .is_some_and(|(p, n)| p.contains('/') && !p.contains(' ') && n.parse::<u32>().is_ok());
+        source
+            || ["at ", "throw ", "node:", "Node.js v"]
+                .iter()
+                .any(|p| l.starts_with(p))
+            || l.chars().all(|c| "^~{}[](),; ".contains(c))
+    };
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !noise(l)).collect();
+    let cause = lines.iter().find_map(|l| l.split_once("[cause]:"));
+    let main = lines
+        .iter()
+        .find(|l| l.contains("Error:") || l.contains("error:"))
+        .or(lines.last());
+    let Some(main) = main else {
+        return String::new();
+    };
+    let clean = |s: &str| s.trim().trim_end_matches('{').trim_end().to_string();
+    let mut said = clean(main);
+    if let Some((_, c)) = cause.filter(|_| !main.contains("[cause]:")) {
+        said = format!("{said} ({})", clean(c));
+    }
+    said.chars().take(300).collect()
+}
+
+/// Whether an error says the message was turned down, so trying again can't help and it did not
+/// arrive.
+pub(crate) fn refused(error: &str) -> bool {
+    let e = error.to_ascii_lowercase();
+    [
+        "no such thread",
+        "not found",
+        "is archived",
+        "not a thread id",
+        "refused the arguments",
+        "message is empty",
+        "permission denied",
+        "host key verification failed",
+    ]
+    .iter()
+    .any(|p| e.contains(p))
 }
 
 /// How a message will reach a thread, settled before anything is sent.
@@ -173,17 +250,23 @@ pub(crate) fn deliver(plan: &Plan, text: &str) -> Result<Outcome> {
 }
 
 fn deliver_within(plan: &Plan, text: &str, limit: Duration) -> Result<Outcome> {
-    let (how, host, id) = (plan.how, &plan.host, &plan.id);
-    if how == "mcp" {
+    if plan.how == "mcp" {
         return Ok(Outcome {
             delivered: false,
             route: "mcp",
-            error: Some(format!("no ssh route to environment {host}")),
+            error: Some(format!("no ssh route to environment {}", plan.host)),
         });
     }
-    let cmd = if how == "local" {
+    run(t3(plan, &["send"], &["-"])?, plan.route, text, limit)
+}
+
+/// `t3 thread <verb> <thread> <rest>`, here or over ssh. The words are the engine's own; the
+/// thread id was checked by `plan`.
+fn t3(plan: &Plan, verb: &[&str], rest: &[&str]) -> Result<Command> {
+    let (host, id) = (&plan.host, &plan.id);
+    Ok(if plan.how == "local" {
         let mut c = Command::new(t3_bin()?);
-        c.args(["thread", "send", id, "-"]);
+        c.arg("thread").args(verb).arg(id).args(rest);
         c
     } else {
         let mut c = Command::new("ssh");
@@ -194,14 +277,93 @@ fn deliver_within(plan: &Plan, text: &str, limit: Duration) -> Result<Outcome> {
             "ConnectTimeout=6",
             "--",
             host,
-            &format!("t3=$(command -v t3 || echo ~/.local/bin/t3); \"$t3\" thread send {id} -"),
+            &format!(
+                "t3=$(command -v t3 || echo ~/.local/bin/t3); \"$t3\" thread {} {id} {}",
+                verb.join(" "),
+                rest.join(" ")
+            ),
         ]);
         c
-    };
-    run(cmd, plan.route, text, limit)
+    })
 }
 
-fn run(mut cmd: Command, route: &'static str, text: &str, limit: Duration) -> Result<Outcome> {
+/// Whether the message marked `mark` is in the thread. `after` is the queued run an earlier look
+/// stopped at: once that run has started, everything queued before it can be read.
+pub(crate) fn look(plan: &Plan, mark: &str, after: Option<&str>) -> Look {
+    if plan.how == "mcp" {
+        return Look::Unknown(format!("no ssh route to environment {}", plan.host));
+    }
+    let shown = t3(plan, &["show", "--json", "--messages", LOOK_BACK], &[])
+        .and_then(|c| finish(c, "", TIMEOUT));
+    match shown {
+        Ok(Ended::Exit(true, out, _)) => read_thread(&out, mark, after),
+        Ok(Ended::Exit(false, out, err)) => Look::Unknown(why(&out, &err)),
+        Ok(Ended::TimedOut) => Look::Unknown("timed out".into()),
+        Err(e) => Look::Unknown(brief(&e)),
+    }
+}
+
+fn read_thread(json: &str, mark: &str, after: Option<&str>) -> Look {
+    let Ok(v) = serde_json::from_str::<Value>(json.trim()) else {
+        return Look::Unknown("t3 thread show printed something podio can't read".into());
+    };
+    let Some(messages) = v["messages"].as_array() else {
+        return Look::Unknown("t3 thread show gave no messages".into());
+    };
+    let landed = messages.iter().any(|m| {
+        m["role"] != "assistant"
+            && m["text"]
+                .as_str()
+                .is_some_and(|t| t.trim_end().ends_with(mark))
+    });
+    if landed {
+        return Look::Landed;
+    }
+    let run = |k: &str| v["thread"][k].as_str();
+    let started = |r: &str| {
+        run("activeRunId") == Some(r) || messages.iter().any(|m| m["runId"].as_str() == Some(r))
+    };
+    if after.is_some_and(started) {
+        return Look::Missing;
+    }
+    let latest = run("latestRunId");
+    let queued = match run("activeRunId") {
+        Some(active) => latest.filter(|l| *l != active),
+        None => latest.filter(|_| v["thread"]["status"] == "queued"),
+    };
+    // The earlier run stays the one to wait for, or a thread that is always busy would never pass.
+    queued.map_or(Look::Missing, |q| Look::Queued(after.unwrap_or(q).into()))
+}
+
+/// Why a command failed, on one line.
+fn why(out: &str, err: &str) -> String {
+    [err, out]
+        .iter()
+        .map(|s| brief(s))
+        .find(|s| !s.is_empty())
+        .unwrap_or_else(|| "t3 failed and gave no reason".into())
+}
+
+fn run(cmd: Command, route: &'static str, text: &str, limit: Duration) -> Result<Outcome> {
+    let error = match finish(cmd, text, limit)? {
+        Ended::Exit(true, ..) => None,
+        Ended::Exit(false, out, err) => Some(why(&out, &err)),
+        Ended::TimedOut => Some("timed out".into()),
+    };
+    Ok(Outcome {
+        delivered: error.is_none(),
+        route,
+        error,
+    })
+}
+
+enum Ended {
+    /// Whether it succeeded, its output and its error output.
+    Exit(bool, String, String),
+    TimedOut,
+}
+
+fn finish(mut cmd: Command, text: &str, limit: Duration) -> Result<Ended> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -225,11 +387,7 @@ fn run(mut cmd: Command, route: &'static str, text: &str, limit: Duration) -> Re
         kill_group(child.id());
         let _ = child.kill();
         let _ = child.wait();
-        Ok(Outcome {
-            delivered: false,
-            route,
-            error: Some("timed out".into()),
-        })
+        Ok(Ended::TimedOut)
     };
     let status = loop {
         match child.try_wait() {
@@ -247,17 +405,19 @@ fn run(mut cmd: Command, route: &'static str, text: &str, limit: Duration) -> Re
     ) else {
         return timed_out(&mut child);
     };
-    Ok(Outcome {
-        delivered: status.success(),
-        route,
-        error: (!status.success()).then(|| tail(if err.is_empty() { &out } else { &err }, 300)),
-    })
+    Ok(Ended::Exit(status.success(), out, err))
 }
 
-pub(super) fn hint(thread: &Value, id: &Value) -> String {
+/// How to send a message by hand. `maybe`: a try may have arrived all the same.
+pub(super) fn hint(thread: &Value, id: &Value, maybe: bool) -> String {
     let id = display(Some(id));
+    let look = if maybe {
+        " It may have arrived all the same, so look in the thread first."
+    } else {
+        ""
+    };
     format!(
-        "Not delivered. Send it with t3_thread_send (environmentId {}, threadId {}), then run `podio delivered {id}`; or `podio resend {id}` once the machine is reachable.",
+        "Not delivered.{look} Send it with t3_thread_send (environmentId {}, threadId {}), then run `podio delivered {id}`; or `podio resend {id}` once the machine is reachable.",
         display(thread.get("env")),
         display(thread.get("thread_id")),
     )
@@ -295,6 +455,76 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(10));
         assert!(!o.delivered);
         assert_eq!(o.error.as_deref(), Some("timed out"));
+    }
+
+    #[test]
+    fn a_stack_trace_becomes_its_cause_on_one_line() {
+        let node = "node:internal/process/promises:394\n      triggerUncaughtException(err, true);\n      ^\n\nTypeError: fetch failed\n    at node:internal/deps/undici/undici:13510:13\n    at async main (/opt/t3/cli.js:10:3) {\n  [cause]: Error: connect ECONNREFUSED 127.0.0.1:3773\n      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1611:16) {\n    errno: -111\n  }\n}\n\nNode.js v22.21.0\n";
+        assert_eq!(
+            brief(node),
+            "TypeError: fetch failed (Error: connect ECONNREFUSED 127.0.0.1:3773)"
+        );
+        let thrown = "/opt/t3/cli.js:12\n    throw new Error('x');\n    ^\n\n\u{1b}[31mError: Cannot reach the server\u{1b}[0m\n    at Object.<anonymous> (/opt/t3/cli.js:12:11)\n";
+        assert_eq!(brief(thrown), "Error: Cannot reach the server");
+        assert_eq!(
+            brief("Warning: added a key.\nssh: connect to host m port 22: Connection timed out\n"),
+            "ssh: connect to host m port 22: Connection timed out"
+        );
+        assert_eq!(brief("    at foo (/a.js:1:2)\n"), "");
+        assert!(!why("", "    at foo (/a.js:1:2)\n").contains("a.js"));
+    }
+
+    #[test]
+    fn a_look_finds_the_mark_and_never_guesses_past_a_queue() {
+        let m = mark("demo", &serde_json::json!(7));
+        let thread = |latest: &str, active: Value, status: &str, msgs: Value| {
+            serde_json::json!({"thread": {"latestRunId": latest, "activeRunId": active, "status": status}, "messages": msgs, "error": null})
+                .to_string()
+        };
+        let said = |role: &str, run: &str, text: &str| serde_json::json!({"role": role, "runId": run, "text": text});
+        let landed = thread(
+            "r2",
+            "r2".into(),
+            "running",
+            vec![said("user", "r2", &format!("hi\n\n{m}\n"))].into(),
+        );
+        assert_eq!(read_thread(&landed, &m, None), Look::Landed);
+        let quoted = thread(
+            "r2",
+            Value::Null,
+            "completed",
+            vec![
+                said("assistant", "r2", &m),
+                said("user", "r2", &format!("about {m}: ok")),
+            ]
+            .into(),
+        );
+        assert_eq!(
+            read_thread(&quoted, &m, None),
+            Look::Missing,
+            "a quote isn't the message"
+        );
+        let queued = thread(
+            "r3",
+            "r2".into(),
+            "running",
+            vec![said("user", "r2", "x")].into(),
+        );
+        assert_eq!(read_thread(&queued, &m, None), Look::Queued("r3".into()));
+        let held = thread("r3", Value::Null, "queued", Vec::<Value>::new().into());
+        assert_eq!(read_thread(&held, &m, None), Look::Queued("r3".into()));
+        let past = thread(
+            "r9",
+            "r3".into(),
+            "running",
+            vec![said("user", "r3", "y")].into(),
+        );
+        assert_eq!(read_thread(&past, &m, Some("r3")), Look::Missing);
+        assert_eq!(
+            read_thread(&past, &m, Some("r4")),
+            Look::Queued("r4".into())
+        );
+        assert!(matches!(read_thread("oops", &m, None), Look::Unknown(_)));
     }
 
     #[test]

@@ -699,19 +699,13 @@ mod delivery {
             let mut c = Command::new(env!("CARGO_BIN_EXE_podio"));
             c.args(args)
                 .env("PODIO_STATE_ROOT", &self.root.0)
+                .env_remove("PODIO_STATE_FILE")
                 .env_remove("PODIO_FALLBACK")
                 .env_remove("PODIO_RELAYED")
                 .env("PODIO_SCOPE", "demo")
                 .env("PODIO_ACTOR", actor)
                 .env("HOME", &self.root.0)
-                .env(
-                    "PATH",
-                    format!(
-                        "{}/bin:{}",
-                        self.root.0.display(),
-                        std::env::var("PATH").unwrap()
-                    ),
-                );
+                .env("PATH", self.path());
             for (k, v) in extra {
                 c.env(k, v);
             }
@@ -786,6 +780,309 @@ mod delivery {
         let o = e.run("central", &[], &["resend", "1"]);
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         assert_eq!(e.deliveries(), 1);
+    }
+
+    /// A page's server that looks for due messages every second, with the first retry after one.
+    struct Page(std::process::Child);
+
+    impl Drop for Page {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// A `t3` whose thread is the file `thread`: `send` puts the text there unless `lost` exists,
+    /// then fails with a node stack trace while `down` exists; `show` prints the thread, with a run
+    /// queued behind it while `queue` exists.
+    const THREAD_T3: &str = r#"#!/bin/sh
+d="$(dirname "$0")/.."
+if [ "$2" = show ]; then
+  latest=r1; [ -e "$d/queue" ] && latest=r2
+  python3 -I - "$d/thread" "$latest" <<'E'
+import json, os, sys
+p = sys.argv[1]
+texts = open(p).read().split("\0")[:-1] if os.path.exists(p) else []
+print(json.dumps({"thread": {"latestRunId": sys.argv[2], "activeRunId": "r1", "status": "running"},
+                  "messages": [{"role": "user", "runId": "r1", "text": t} for t in texts], "error": None}))
+E
+  exit
+fi
+[ -e "$d/lost" ] || { cat; printf '\0'; } >> "$d/thread"
+[ -e "$d/down" ] || exit 0
+printf 'node:internal/x:1\n  throw e;\n  ^\nTypeError: fetch failed\n    at main (/opt/t3/cli.js:1:2) {\n  [cause]: Error: connect ECONNREFUSED 127.0.0.1:1\n}\nNode.js v22\n' >&2
+exit 1
+"#;
+
+    impl Env {
+        fn with_thread() -> Self {
+            let e = Env::new();
+            std::fs::write(e.root.0.join("bin/t3"), THREAD_T3).unwrap();
+            e
+        }
+
+        fn flag(&self, name: &str, on: bool) {
+            let f = self.root.0.join(name);
+            if on {
+                std::fs::write(f, "").unwrap();
+            } else {
+                std::fs::remove_file(f).unwrap();
+            }
+        }
+
+        fn page(&self) -> Page {
+            let mut child = Command::new(env!("CARGO_BIN_EXE_podio"))
+                .args(["serve", "--port", "0", "--origin", "https://page.example"])
+                .env("PODIO_STATE_ROOT", &self.root.0)
+                .env_remove("PODIO_STATE_FILE")
+                .env_remove("PODIO_FALLBACK")
+                .env("PODIO_SCOPE", "demo")
+                .env("PODIO_ACTOR", "central")
+                .env("PODIO_RETRY_EVERY", "1")
+                .env("PODIO_RETRY_FIRST", "1")
+                .env("HOME", &self.root.0)
+                .env("PATH", self.path())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let mut line = String::new();
+            std::io::BufRead::read_line(
+                &mut std::io::BufReader::new(child.stdout.take().unwrap()),
+                &mut line,
+            )
+            .unwrap();
+            assert!(line.contains("listening"), "{line}");
+            Page(child)
+        }
+
+        fn path(&self) -> String {
+            format!(
+                "{}/bin:{}",
+                self.root.0.display(),
+                std::env::var("PATH").unwrap()
+            )
+        }
+
+        fn arrived(&self) -> usize {
+            std::fs::read_to_string(self.root.0.join("thread"))
+                .map(|t| t.matches('\0').count())
+                .unwrap_or(0)
+        }
+
+        fn message(&self) -> Value {
+            self.root.store().list(Collection::Messages).unwrap()[0].clone()
+        }
+
+        fn wait(&self, what: &str, ok: impl Fn(&Value) -> bool) -> Value {
+            for _ in 0..600 {
+                let m = self.message();
+                if ok(&m) {
+                    return m;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            panic!("{what}: {}", self.message());
+        }
+
+        fn send(&self) -> Output {
+            self.run(
+                "central",
+                &[("PODIO_RETRY_FIRST", "1")],
+                &["send", "api", "hi", "--kind", "request"],
+            )
+        }
+    }
+
+    #[test]
+    fn a_failed_send_is_stored_and_the_page_delivers_it_later() {
+        let e = Env::with_thread();
+        e.flag("lost", true);
+        e.flag("down", true);
+        let _page = e.page();
+        let o = e.send();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let v = json_of(&o);
+        assert_eq!(v["pending"], true, "{v}");
+        assert_eq!(v["status"], "stored, delivery pending");
+        assert_eq!(
+            v["error"],
+            "TypeError: fetch failed (Error: connect ECONNREFUSED 127.0.0.1:1)"
+        );
+        assert!(!v["next"].as_str().unwrap().contains("t3_thread_send"));
+        let listed = json_of(&e.run("central", &[], &["undelivered"]));
+        assert_eq!(listed[0]["state"], "pending", "{listed}");
+        e.flag("lost", false);
+        e.flag("down", false);
+        let m = e.wait("not delivered", |m| m["delivered"] == true);
+        assert!(m.get("retry").is_none() && m.get("error").is_none(), "{m}");
+        assert_eq!(e.arrived(), 1);
+        let text = std::fs::read_to_string(e.root.0.join("thread")).unwrap();
+        assert!(text.contains("[podio: message 1 · demo]"), "{text}");
+    }
+
+    #[test]
+    fn a_try_that_failed_after_landing_is_not_sent_again() {
+        let e = Env::with_thread();
+        e.flag("down", true);
+        let _page = e.page();
+        assert_eq!(json_of(&e.send())["pending"], true);
+        assert_eq!(e.arrived(), 1);
+        e.wait("not settled", |m| m["delivered"] == true);
+        assert_eq!(e.arrived(), 1);
+    }
+
+    #[test]
+    fn nothing_is_sent_while_the_thread_has_work_podio_cannot_read() {
+        let e = Env::with_thread();
+        e.flag("lost", true);
+        e.flag("down", true);
+        e.flag("queue", true);
+        let _page = e.page();
+        assert_eq!(json_of(&e.send())["pending"], true);
+        e.flag("lost", false);
+        e.flag("down", false);
+        e.wait("no look", |m| m["retry"]["after"] == "r2");
+        assert_eq!(e.arrived(), 0);
+        e.flag("queue", false);
+        e.wait("not delivered", |m| m["delivered"] == true);
+        assert_eq!(e.arrived(), 1);
+    }
+
+    #[test]
+    fn delivered_and_resend_settle_a_pending_message() {
+        for by_hand in [true, false] {
+            let e = Env::with_thread();
+            e.flag("lost", true);
+            e.flag("down", true);
+            let _page = e.page();
+            assert_eq!(json_of(&e.send())["pending"], true);
+            e.flag("lost", false);
+            e.flag("down", false);
+            if by_hand {
+                let o = e.run("central", &[], &["delivered", "1"]);
+                assert!(o.status.success());
+            } else {
+                // The page may be on it already; either way it arrives once.
+                e.run("central", &[], &["resend", "1"]);
+                e.wait("not delivered", |m| m["delivered"] == true);
+            }
+            std::thread::sleep(std::time::Duration::from_secs(4));
+            assert!(e.message().get("retry").is_none());
+            assert!(e.arrived() <= 1);
+            assert!(by_hand || e.arrived() == 1);
+        }
+    }
+
+    #[test]
+    fn with_nothing_to_retry_the_sender_is_told_at_once() {
+        let e = Env::with_thread();
+        e.flag("lost", true);
+        e.flag("down", true);
+        let o = e.send();
+        assert_eq!(o.status.code(), Some(2));
+        let v = json_of(&o);
+        assert!(v.get("pending").is_none(), "{v}");
+        let next = v["next"].as_str().unwrap();
+        assert!(
+            next.contains("look in the thread first") && next.contains("podio resend 1"),
+            "{next}"
+        );
+        let listed = json_of(&e.run("central", &[], &["undelivered"]));
+        assert_eq!(listed[0]["state"], "given_up", "{listed}");
+    }
+
+    #[test]
+    fn a_retry_that_runs_out_of_time_gives_up() {
+        let e = Env::with_thread();
+        e.flag("lost", true);
+        e.flag("down", true);
+        let _page = e.page();
+        let o = e.run(
+            "central",
+            &[("PODIO_RETRY_FIRST", "1"), ("PODIO_RETRY_FOR", "2")],
+            &["send", "api", "hi", "--kind", "request"],
+        );
+        assert_eq!(json_of(&o)["pending"], true);
+        let m = e.wait("still trying", |m| m.get("retry").is_none());
+        assert_eq!(m["delivered"], false);
+        let listed = json_of(&e.run("central", &[], &["undelivered"]));
+        assert_eq!(listed[0]["state"], "given_up", "{listed}");
+        assert_eq!(e.arrived(), 0);
+    }
+
+    #[test]
+    fn a_send_does_not_hold_the_store_while_it_delivers() {
+        let e = Env::new();
+        std::fs::write(
+            e.root.0.join("bin/t3"),
+            "#!/bin/sh\ncat >/dev/null\nsleep 5\n",
+        )
+        .unwrap();
+        std::thread::scope(|s| {
+            let sent = s.spawn(|| e.send());
+            for _ in 0..200 {
+                if !e
+                    .root
+                    .store()
+                    .list(Collection::Messages)
+                    .unwrap()
+                    .is_empty()
+                {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            assert_eq!(e.message()["delivered"], false, "stored before it is sent");
+            e.root
+                .store()
+                .edit(&Actor::Central, |st| {
+                    st.meta.insert("headline".into(), json!("busy"));
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(
+                e.message()["delivered"],
+                false,
+                "written while it was sending"
+            );
+            assert!(sent.join().unwrap().status.success());
+        });
+    }
+
+    #[test]
+    fn repeating_a_request_sends_nothing_twice() {
+        let e = Env::with_thread();
+        let relayed = [("PODIO_RELAYED", "host"), ("PODIO_REQUEST_ID", "17-ab")];
+        let send = |env: &[(&str, &str)], more: &[&str], to: &str, kind: &str, text: &str| {
+            let mut args = vec!["send", to, text, "--kind", kind];
+            args.extend(more);
+            e.run("domain/api", env, &args)
+        };
+        let o = send(&relayed, &[], "boss", "request", "hi");
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let again = [("PODIO_RELAYED", "host"), ("PODIO_REQUEST_ID", "18-cd")];
+        let key = ["--request", "17-ab"];
+        let v = json_of(&send(&again, &key, "boss", "request", "hi"));
+        assert_eq!(
+            (&v["repeat"], &v["delivered"]),
+            (&json!(true), &json!(true)),
+            "{v}"
+        );
+        assert_eq!(e.arrived(), 1);
+        let o = send(&again, &key, "boss", "request", "something else");
+        assert!(!o.status.success());
+        let quiet = ["--request", "q1"];
+        send(&[], &quiet, "boss", "fyi", "note");
+        let v = json_of(&send(&[], &quiet, "boss", "fyi", "note"));
+        assert_eq!(
+            (&v["repeat"], &v["inbox"]),
+            (&json!(true), &json!(true)),
+            "{v}"
+        );
+        let store = e.root.store();
+        assert_eq!(store.list(Collection::Inbox).unwrap().len(), 2);
+        assert_eq!(store.list(Collection::Messages).unwrap().len(), 1);
     }
 
     #[test]

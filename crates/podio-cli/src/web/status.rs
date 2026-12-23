@@ -663,7 +663,7 @@ fn problems(status: &Value) -> String {
 /// The status document as `/status.json` serves it: only the keys the page renders, so no
 /// todo, decision or `*_by`/`*_auth` field reaches a reader that /cards.json wouldn't show.
 pub(super) fn public(status: &Value) -> Value {
-    const KEYS: [&str; 16] = [
+    const KEYS: [&str; 17] = [
         "scope",
         "headline",
         "updated",
@@ -671,6 +671,7 @@ pub(super) fn public(status: &Value) -> Value {
         "policy",
         "notified",
         "undelivered",
+        "delivery_pending",
         "risks",
         "waiting_on",
         "changes",
@@ -702,6 +703,13 @@ pub(super) fn before_domains(status: &Value) -> String {
     [
         risks(status),
         owed(status, "undelivered", "undelivered", "Not delivered", false),
+        owed(
+            status,
+            "delivery_pending",
+            "delivery-pending",
+            "Delivery pending",
+            false,
+        ),
         owed(
             status,
             "waiting_on",

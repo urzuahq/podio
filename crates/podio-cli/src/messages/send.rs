@@ -4,9 +4,10 @@ use std::process::ExitCode;
 use podio_state::{direct, Actor, Collection, State};
 use serde_json::{json, Map, Value};
 
-use super::deliver::{deliver, hint, plan, Outcome, Plan};
+use super::deliver::{hint, plan, refused as turned_down, Plan};
 use super::out::{display, out, truthy};
-use super::{find_mut, tx, tx_then, Result};
+use super::retry::{self, Job, Tried};
+use super::{find_mut, tx, Result};
 use crate::scope::Ctx;
 
 const KINDS: [&str; 7] = [
@@ -55,6 +56,10 @@ pub(crate) struct Args {
     /// Central only: the message this forwards, kept for audit; it grants nothing.
     #[arg(long = "forward-of")]
     forward_of: Option<String>,
+    /// A key of yours for this send. Repeating the command with the same key sends nothing if the
+    /// message was stored, and prints what became of it.
+    #[arg(long)]
+    request: Option<String>,
 }
 
 #[derive(clap::Args)]
@@ -118,24 +123,6 @@ fn set(m: &mut Value, k: &str, v: Value) {
     }
 }
 
-/// What a delivery attempt did to the message it was for.
-fn record(m: &mut Value, d: &Outcome) {
-    set(m, "delivered", d.delivered.into());
-    set(m, "route", d.route.into());
-    if d.delivered {
-        set(m, "delivered_at", podio_state::now().into());
-        if let Some(o) = m.as_object_mut() {
-            o.shift_remove("error");
-        }
-    } else {
-        set(
-            m,
-            "error",
-            d.error.clone().map_or(Value::Null, Value::String),
-        );
-    }
-}
-
 /// A message to a roster thread, by name; `text` carries its `FROM · KIND · REF` header.
 #[derive(Clone)]
 pub(crate) struct Outgoing {
@@ -153,6 +140,8 @@ pub(crate) struct Sent {
     pub id: Value,
     pub to: String,
     pub delivered: bool,
+    /// Not delivered yet, and podio is still trying.
+    pub pending: bool,
     pub error: Option<String>,
 }
 
@@ -177,24 +166,85 @@ fn undelivered(st: &mut State, id: &Value, error: String) -> Result<()> {
     Ok(())
 }
 
-/// Delivers a logged message and records the outcome on it; a delivery that can't even start
-/// (no t3, no ssh) is recorded as not delivered, so the message stays for `podio resend`.
-fn complete(st: &mut State, id: &Value, plan: &Plan, text: &str) -> Result<Outcome> {
-    let d = deliver(plan, text).unwrap_or_else(|e| Outcome {
-        delivered: false,
-        route: plan.route,
-        error: Some(e),
-    });
-    let slot = find_mut(st, Collection::Messages, &display(Some(id)), "message")?;
-    record(slot, &d);
-    Ok(d)
+/// Tries a message `take` took, with the store unlocked, and records what came of it. Returns the
+/// message as it then stands.
+fn deliver(ctx: &Ctx, who: &Actor, job: &Job) -> Result<Value> {
+    let tried = retry::attempt(ctx, job);
+    let goes_on = match &tried {
+        Tried::Failed(route, e) => {
+            *route != "mcp" && !turned_down(e) && retry::someone_retries(ctx)
+        }
+        Tried::Unsure(..) => retry::someone_retries(ctx),
+        _ => false,
+    };
+    let landed = matches!(tried, Tried::Landed(_));
+    tx(ctx, who, |st| {
+        let m = find_mut(st, Collection::Messages, &display(Some(&job.id)), "message")?;
+        retry::settle(m, job.tries, tried, goes_on);
+        Ok(m.clone())
+    })
+    .map_err(|e| {
+        let id = display(Some(&job.id));
+        let how = if landed {
+            "was delivered"
+        } else {
+            "is stored but not delivered yet"
+        };
+        format!("message {id} {how}, and the store couldn't record that: {e}. Don't send it again; `podio undelivered` lists it if it still needs you")
+    })
 }
 
-/// Logs a message to a roster thread, delivers it once the write is known to be allowed, and
-/// records the outcome on it. One that isn't delivered stays in `podio undelivered`. It is logged
-/// to the thread's roster name, so `central` is recorded as the central-tier thread it found.
+/// Takes a logged message for its first try, or a resend.
+fn take(st: &mut State, id: &Value, plan: Plan, again: bool) -> Result<Job> {
+    let m = find_mut(st, Collection::Messages, &display(Some(id)), "message")?;
+    let text = display(m.get("text"));
+    Ok(retry::take(m, plan, text, again))
+}
+
+fn relayed() -> bool {
+    std::env::var_os("PODIO_RELAYED").is_some_and(|v| !v.is_empty())
+}
+
+/// An undelivered message as its sender sees it: still being tried (a success), or theirs to send.
+fn not_yet(m: &Value, to: Option<&Value>, name: &str) -> (Value, ExitCode) {
+    let id = &m["id"];
+    let error = m.get("error").cloned().unwrap_or(Value::Null);
+    let mut shown = json!({"id": id, "to": name, "delivered": false});
+    if !retry::pending(m) {
+        shown["route"] = m.get("route").cloned().unwrap_or(Value::Null);
+        shown["error"] = error;
+        let tried = matches!(m["route"].as_str(), Some("local" | "ssh"));
+        let maybe = tried && !turned_down(m["error"].as_str().unwrap_or_default());
+        shown["next"] = hint(to.unwrap_or(&Value::Null), id, maybe).into();
+        return (shown, ExitCode::from(2));
+    }
+    shown["pending"] = true.into();
+    shown["status"] = "stored, delivery pending".into();
+    if let Some(r) = m.get("route") {
+        shown["route"] = r.clone();
+    }
+    shown["error"] = error;
+    shown["tries"] = m["retry"]["tries"].clone();
+    shown["next_try"] = m["retry"]["at"].clone();
+    shown["until"] = m["retry"]["until"].clone();
+    let check = match m["request"].as_str().filter(|_| relayed()) {
+        Some(r) => {
+            format!("the same command with `--request {r}` shows where it stands and sends nothing")
+        }
+        None => "`podio undelivered` shows where it stands".to_string(),
+    };
+    shown["next"] = format!(
+        "Nothing to do: podio keeps trying to deliver it, so don't send it again; {check}."
+    )
+    .into();
+    (shown, ExitCode::SUCCESS)
+}
+
+/// Logs a message to a roster thread, then delivers it and records the outcome on it. One that
+/// isn't delivered is tried again later, or stays in `podio undelivered`. It is logged to the
+/// thread's roster name, so `central` is recorded as the central-tier thread it found.
 pub(crate) fn send_logged(ctx: &Ctx, writer: &Actor, m: &Outgoing) -> Result<Sent> {
-    let decide = |st: &mut State| -> Result<(Value, String, Result<Plan>)> {
+    let (id, to, job) = tx(ctx, writer, |st| {
         let to = roster_thread(st, &m.to)?;
         let name = display(to.get("name"));
         let route = if truthy(to.get("thread_id")) {
@@ -206,37 +256,43 @@ pub(crate) fn send_logged(ctx: &Ctx, writer: &Actor, m: &Outgoing) -> Result<Sen
             to: name.clone(),
             ..m.clone()
         };
-        Ok((log(st, &logged, &Map::new()), name, route))
-    };
-    tx_then(ctx, writer, decide, |(id, name, route), st| {
-        let d = match route {
-            Ok(route) => complete(st, &id, &route, &m.text)?,
+        let id = log(st, &logged, &Map::new());
+        let job = match route {
+            Ok(route) => Ok(take(st, &id, route, false)?),
             Err(e) => {
                 undelivered(st, &id, e.clone())?;
-                return Ok(Sent {
-                    id,
-                    to: name,
-                    delivered: false,
-                    error: Some(e),
-                });
+                Err(e)
             }
         };
-        Ok(Sent {
-            id,
-            to: name,
-            delivered: d.delivered,
-            error: d.error,
-        })
+        Ok((id, name, job))
+    })?;
+    let job = match job {
+        Ok(job) => job,
+        Err(e) => {
+            return Ok(Sent {
+                id,
+                to,
+                delivered: false,
+                pending: false,
+                error: Some(e),
+            })
+        }
+    };
+    let m = deliver(ctx, writer, &job)?;
+    Ok(Sent {
+        id,
+        to,
+        delivered: m["delivered"] == true,
+        pending: retry::pending(&m),
+        error: m["error"].as_str().map(str::to_string),
     })
 }
 
-/// A message to deliver once the write that logs it is known to be allowed.
+/// A stored message to deliver.
 struct Pending {
-    id: Value,
     to_name: String,
     to: Value,
-    plan: Plan,
-    text: String,
+    job: Job,
     needs_reply: bool,
     receipt: Option<Value>,
 }
@@ -332,6 +388,66 @@ fn answered(st: &mut State, reply_to: Option<i64>, id: &Value) -> Result<()> {
     Ok(())
 }
 
+/// The `--request` key: the flag, or the relay's id for a command it carried.
+fn request_key(flag: Option<&String>) -> Result<Option<String>> {
+    let key = match flag {
+        Some(k) => Some(k.clone()),
+        None if relayed() => std::env::var("PODIO_REQUEST_ID")
+            .ok()
+            .filter(|k| !k.is_empty()),
+        None => None,
+    };
+    if let Some(k) = &key {
+        let ok = k.len() <= 64
+            && k.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+        if k.is_empty() || !ok {
+            return Err("--request: up to 64 letters, digits, - and _".into());
+        }
+    }
+    Ok(key)
+}
+
+/// What became of the message `sender` already stored under `key`, if there is one.
+fn already(st: &State, sender: &str, key: &str, sent: (&str, &str, &str)) -> Result<Option<Shown>> {
+    let (sent_to, kind, summary) = sent;
+    let same = |m: &&Value| m["request"] == key && m["from"] == sender;
+    let check = |m: &Value| {
+        if m["kind"] == kind && display(m.get("summary")).starts_with(summary) {
+            return Ok(());
+        }
+        Err(format!(
+            "--request {key} was used for message {}, which says something else; use another key",
+            display(m.get("id"))
+        ))
+    };
+    if let Some(m) = st.list(Collection::Messages).iter().find(same) {
+        check(m)?;
+        let name = display(m.get("to"));
+        let to = st
+            .list(Collection::Threads)
+            .iter()
+            .find(|t| display(t.get("name")) == name);
+        let (mut shown, code) = if m["delivered"] == false {
+            not_yet(m, to, sent_to)
+        } else {
+            (
+                json!({"id": m["id"], "to": sent_to, "delivered": true, "route": m["route"]}),
+                ExitCode::SUCCESS,
+            )
+        };
+        shown["repeat"] = true.into();
+        return Ok(Some((Some(shown), code, None)));
+    }
+    let Some(i) = st.list(Collection::Inbox).iter().find(same) else {
+        return Ok(None);
+    };
+    check(i)?;
+    let shown =
+        json!({"id": i["id"], "to": sent_to, "inbox": true, "woke": i["woke"], "repeat": true});
+    Ok(Some((Some(shown), ExitCode::SUCCESS, None)))
+}
+
 fn parse_id(flag: &str, v: Option<&String>) -> Result<Option<i64>> {
     v.map(|s| {
         s.parse::<i64>()
@@ -347,6 +463,7 @@ pub(super) fn run(ctx: &Ctx, who: &Actor, a: Args) -> Result<ExitCode> {
                 .into(),
         );
     }
+    let request = request_key(a.request.as_ref())?;
     let body = if a.message == "-" {
         let mut s = String::new();
         std::io::stdin()
@@ -357,7 +474,7 @@ pub(super) fn run(ctx: &Ctx, who: &Actor, a: Args) -> Result<ExitCode> {
         a.message
     };
     let body = escape(&body);
-    if std::env::var_os("PODIO_RELAYED").is_some_and(|v| !v.is_empty())
+    if relayed()
         && a.sender
             .as_deref()
             .is_some_and(|s| !s.is_empty() && s != who.to_string())
@@ -388,6 +505,13 @@ pub(super) fn run(ctx: &Ctx, who: &Actor, a: Args) -> Result<ExitCode> {
     };
     let reference = a.reference.clone().map_or(Value::Null, Value::String);
     let decided = |st: &mut State| -> Result<Decided> {
+        if let Some(k) = &request {
+            if let Some(shown) =
+                already(st, &sender, k, (&a.to, &a.kind, &first_line(&body, 120)?))?
+            {
+                return Ok(Decided::Done(shown, Vec::new()));
+            }
+        }
         let to = roster_thread(st, &a.to)?;
         let to_name = display(to.get("name"));
         let to_central = to.get("tier").and_then(Value::as_str) == Some("central");
@@ -418,6 +542,9 @@ pub(super) fn run(ctx: &Ctx, who: &Actor, a: Args) -> Result<ExitCode> {
             || a.kind == "ask"
             || (a.kind == "request" && !a.no_reply && mode == direct::Mode::On && owner_pair);
         let mut extra = Map::new();
+        if let Some(k) = &request {
+            extra.insert("request".into(), k.clone().into());
+        }
         if let Some(p) = &parent {
             let (chain, depth) = direct::link(p);
             extra.insert("reply_to".into(), reply_to.into());
@@ -517,6 +644,9 @@ pub(super) fn run(ctx: &Ctx, who: &Actor, a: Args) -> Result<ExitCode> {
             }
             if let Some(p) = reply_to {
                 item.insert("reply_to".into(), p.into());
+            }
+            if let Some(k) = &request {
+                item.insert("request".into(), k.clone().into());
             }
             let id = item["id"].clone();
             st.list_mut(Collection::Inbox).push(Value::Object(item));
@@ -625,44 +755,39 @@ pub(super) fn run(ctx: &Ctx, who: &Actor, a: Args) -> Result<ExitCode> {
         answered(st, reply_to, &id)?;
         Ok(Decided::Deliver(
             Box::new(Pending {
-                id,
                 to_name: a.to.clone(),
                 to,
-                plan: route,
-                text,
+                job: take(st, &id, route, false)?,
                 needs_reply,
                 receipt,
             }),
             events,
         ))
     };
-    let (shown, code, note, events) = tx_then(ctx, who, decided, |d, st| match d {
-        Decided::Done((s, c, n), e) | Decided::Refused((s, c, n), e) => Ok((s, c, n, e)),
-        Decided::Deliver(p, e) => {
-            let d = complete(st, &p.id, &p.plan, &p.text)?;
-            Ok(if d.delivered {
-                let mut shown = json!({"id": p.id, "to": p.to_name, "route": d.route, "needs_reply": p.needs_reply});
-                if let Some(r) = &p.receipt {
-                    for (k, v) in r.as_object().into_iter().flatten() {
-                        shown[k] = v.clone();
-                    }
-                }
-                (Some(shown), ExitCode::SUCCESS, None, e)
-            } else {
-                let err = d.error.map_or(Value::Null, Value::String);
-                (
-                    Some(
-                        json!({"id": p.id, "to": p.to_name, "delivered": false, "route": d.route,
-                                "error": err, "next": hint(&p.to, &p.id)}),
-                    ),
-                    ExitCode::from(2),
-                    None,
-                    e,
-                )
-            })
+    let (shown, code, note) = match tx(ctx, who, decided)? {
+        Decided::Done(shown, events) | Decided::Refused(shown, events) => {
+            log_events(ctx, who, &events);
+            shown
         }
-    })?;
-    log_events(ctx, who, &events);
+        Decided::Deliver(p, events) => {
+            log_events(ctx, who, &events);
+            let m = deliver(ctx, who, &p.job)?;
+            let (mut shown, code) = if m["delivered"] == true {
+                (
+                    json!({"id": m["id"], "to": p.to_name, "route": m["route"], "needs_reply": p.needs_reply}),
+                    ExitCode::SUCCESS,
+                )
+            } else {
+                not_yet(&m, Some(&p.to), &p.to_name)
+            };
+            if m["delivered"] == true || retry::pending(&m) {
+                for (k, v) in p.receipt.iter().filter_map(Value::as_object).flatten() {
+                    shown[k] = v.clone();
+                }
+            }
+            (Some(shown), code, None)
+        }
+    };
     if let Some(v) = shown {
         out(&v);
     }
@@ -686,11 +811,7 @@ pub(super) fn replied(ctx: &Ctx, who: &Actor, a: Id) -> Result<()> {
 pub(super) fn delivered(ctx: &Ctx, who: &Actor, a: Id) -> Result<()> {
     let v = tx(ctx, who, |st| {
         let m = find_mut(st, Collection::Messages, &a.id, "message")?;
-        set(m, "delivered", true.into());
-        set(m, "delivered_at", podio_state::now().into());
-        if let Some(o) = m.as_object_mut() {
-            o.shift_remove("error");
-        }
+        retry::arrived(m, None);
         Ok(json!({"id": m["id"], "delivered": true}))
     })?;
     out(&v);
@@ -698,8 +819,8 @@ pub(super) fn delivered(ctx: &Ctx, who: &Actor, a: Id) -> Result<()> {
 }
 
 pub(super) fn resend(ctx: &Ctx, who: &Actor, a: Id) -> Result<ExitCode> {
-    let decide = |st: &mut State| -> Result<(Value, Value, Plan)> {
-        let m = find_mut(st, Collection::Messages, &a.id, "message")?.clone();
+    let (m, to, job) = tx(ctx, who, |st| {
+        let m = super::find(st.list(Collection::Messages), "id", &a.id, "message")?.clone();
         let flag = m.get("delivered").cloned().unwrap_or(Value::Bool(true));
         if truthy(Some(&flag)) {
             return Err(format!("message {} was already delivered", a.id));
@@ -712,36 +833,26 @@ pub(super) fn resend(ctx: &Ctx, who: &Actor, a: Id) -> Result<ExitCode> {
         }
         let to_name = display(m.get("to"));
         let to = super::find(st.list(Collection::Threads), "name", &to_name, "thread")?.clone();
-        let route = plan(&to)?;
-        let slot = find_mut(st, Collection::Messages, &a.id, "message")?;
-        record(
-            slot,
-            &Outcome {
-                delivered: true,
-                route: route.route,
-                error: None,
-            },
-        );
-        Ok((m, to, route))
-    };
-    let (v, code) = tx_then(ctx, who, decide, |(m, to, route), st| {
-        let slot = find_mut(st, Collection::Messages, &a.id, "message")?;
-        *slot = m.clone();
-        let d = complete(st, &m["id"], &route, &display(m.get("text")))?;
-        Ok(if d.delivered {
-            (
-                json!({"id": m["id"], "delivered": true, "route": d.route}),
-                ExitCode::SUCCESS,
-            )
+        // Another process is sending it this moment; a second send would arrive twice.
+        let job = if retry::trying(&m) {
+            None
         } else {
-            let err = d.error.map_or(Value::Null, Value::String);
-            (
-                json!({"id": m["id"], "delivered": false, "route": d.route, "error": err,
-                       "next": hint(&to, &m["id"])}),
-                ExitCode::from(2),
-            )
-        })
+            Some(take(st, &m["id"], plan(&to)?, true)?)
+        };
+        Ok((m, to, job))
     })?;
+    let m = match job {
+        Some(job) => deliver(ctx, who, &job)?,
+        None => m,
+    };
+    let (v, code) = if m["delivered"] == true {
+        (
+            json!({"id": m["id"], "delivered": true, "route": m["route"]}),
+            ExitCode::SUCCESS,
+        )
+    } else {
+        not_yet(&m, Some(&to), &display(to.get("name")))
+    };
     out(&v);
     Ok(code)
 }

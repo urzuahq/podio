@@ -39,11 +39,14 @@ impl Pair {
                 "pwd > '{cwd}'; ls -ld . | cut -c1-10 >> '{cwd}'; ls -A >> '{cwd}'\n\
                  if [ \"$1\" = settle ]; then cat > '{stdin}'; fi\n\
                  printf 'actor=%s scope=%s via=%s relayed=%s argv=%s\\n' \"$PODIO_ACTOR\" \"$PODIO_SCOPE\" \"$PODIO_VIA\" \"$PODIO_RELAYED\" \"$*\"\n\
+                 if [ \"$1\" = send ]; then echo $$ > '{pid}'; printf '%s' \"$PODIO_REQUEST_ID\" > '{request}'; exec sleep 300; fi\n\
                  if [ \"$3\" = wedge ]; then sleep 300 & echo $! > '{}'; fi\n\
                  exit 7\n",
                 dir.join("bg").display(),
                 cwd = dir.join("cwd").display(),
-                stdin = dir.join("stdin").display()
+                stdin = dir.join("stdin").display(),
+                request = dir.join("request").display(),
+                pid = dir.join("engine-pid").display()
             ),
         );
         let mut pair = Pair {
@@ -284,6 +287,37 @@ fn a_far_host_without_an_actor_gets_the_single_configured_one() {
     );
     let out = p.send("central", "work", &["send", "hi"], "");
     assert_eq!(out.status.code(), Some(2));
+}
+
+#[test]
+fn a_send_with_no_result_says_how_to_check_it_and_not_to_send_again() {
+    let p = Pair::start("lost-send", &["domain/web"]);
+    std::thread::scope(|s| {
+        let out = s.spawn(|| p.send("domain/web", "work", &["send", "central", "hi"], ""));
+        let id = loop {
+            match fs::read_to_string(p.dir.join("request")) {
+                Ok(id) if !id.is_empty() => break id,
+                _ => std::thread::sleep(Duration::from_millis(50)),
+            }
+        };
+        // SAFETY: killpg takes plain integers and has no memory preconditions.
+        unsafe { libc::killpg(p.relays[0].id() as libc::pid_t, libc::SIGKILL) };
+        let again = Command::new(PODIO)
+            .args(["--scope", "work", "spool-serve"])
+            .env("PODIO_SPOOL", p.dir.join("spool"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(again.success());
+        let out = out.join().unwrap();
+        assert_eq!(out.status.code(), Some(75));
+        let said = text(&out.stderr);
+        assert!(said.contains(&format!("--request {id}")), "{said}");
+        assert!(said.contains("don't just send it again"), "{said}");
+    });
+    let engine = fs::read_to_string(p.dir.join("engine-pid")).unwrap();
+    let _ = Command::new("kill").arg(engine.trim()).status();
 }
 
 #[test]
