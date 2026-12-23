@@ -220,6 +220,14 @@ pub(super) fn run(sys: &dyn Sys, _ctx: &Ctx) -> Result<(), Exit> {
             "podio cell --register",
         );
     }
+    for file in super::wire::settings_files()? {
+        let drift = super::wire::drift(&file);
+        r.check(
+            &format!("hooks and permissions in {} are podio's", file.display()),
+            drift.is_none(),
+            drift.as_deref().unwrap_or_default(),
+        );
+    }
     for tier in TIERS {
         r.check(&format!("prompt {tier}.md parses"), tier_parses(tier), "");
     }

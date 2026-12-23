@@ -19,7 +19,6 @@ Isolating the page is optional, and the maintainer chose not to use it (urzuahq 
 
 - Doctor notes an unsealed box and fails no check for it. — evidence: test:crates/podio-cli/tests/machine.rs
 - A folder without its record is not taken for an unsealed box. — evidence: test:crates/podio-cli/src/machine/seal.rs
-- The maintainer has said it is done.
 
 > **Revision log**
 >
