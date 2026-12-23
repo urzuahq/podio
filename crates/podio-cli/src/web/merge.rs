@@ -1875,8 +1875,6 @@ fn age(stamp: &Value) -> i64 {
         .map_or(i64::MAX, |t| clock::now_secs() - t)
 }
 
-/// Settles cards GitHub holds (queued, or auto-merge on) once merged; returns them to the person
-/// when GitHub let go.
 /// Re-runs the red checks the approval clears on a PR GitHub holds, once, and notes it on the card;
 /// their names, or None when there was nothing to re-run. They read the approval when they run, so
 /// GitHub would otherwise wait on their old answer for ever.
@@ -1886,11 +1884,12 @@ fn rerun_cleared(app: &App, id: &str, mt: &MergeTodo, kind: &str) -> Option<Vec<
         return None;
     }
     let (names, runs) = gh::cleared_red(&mt.url, &clears)?;
-    if runs.is_empty() {
+    if names.is_empty() {
         return None;
     }
+    // A red check that is no Actions run can't be re-run, but is noted, so the watch goes on to say so.
     let errors = gh::rerun_runs(&mt.url, &runs);
-    let mut note = json!({"reran": now(), "reruns": runs, "rerun_checks": names});
+    let mut note = json!({"reran": now(), "reruns": &runs, "rerun_checks": &names});
     if !errors.is_empty() {
         note["rerun_errors"] = json!(errors);
     }
@@ -1900,9 +1899,9 @@ fn rerun_cleared(app: &App, id: &str, mt: &MergeTodo, kind: &str) -> Option<Vec<
         "page",
         "merge.rerun",
         &mt.url,
-        &json!({"todo": mt.t["id"], "head": mt.head, "checks": names, "reruns": runs, "errors": errors}),
+        &json!({"todo": mt.t["id"], "head": mt.head, "checks": &names, "reruns": &runs, "errors": errors}),
     );
-    Some(names)
+    (!runs.is_empty()).then_some(names)
 }
 
 fn held_note(app: &App, id: &str, kind: &str, note: &Value) {
@@ -1940,8 +1939,13 @@ fn nudge_held(
         return None;
     }
     let why = format!(
-        "{} still red after approval and one re-run",
-        names.join(", ")
+        "{} still red after approval{}",
+        names.join(", "),
+        if q["reruns"].as_array().is_some_and(|r| !r.is_empty()) {
+            " and one re-run"
+        } else {
+            ", with no Actions run to re-run"
+        }
     );
     held_note(app, id, kind, &json!({"stuck": why}));
     log_event(
@@ -1970,6 +1974,8 @@ fn stored_or_repo_clears(mt: &MergeTodo) -> Vec<String> {
     c
 }
 
+/// Settles cards GitHub holds (queued, or auto-merge on) once merged; returns them to the person
+/// when GitHub let go.
 fn watch_held(app: &App, did: &mut Vec<Value>) {
     let Ok(st) = read(app) else { return };
     for t in st.list(Collection::Todos) {

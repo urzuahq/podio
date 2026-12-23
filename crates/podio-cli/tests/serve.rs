@@ -6534,7 +6534,38 @@ fn an_approval_handed_to_github_re_runs_the_checks_it_clears_and_leaves_needs_yo
     assert_eq!(held["reruns"], json!(["123"]), "{held}");
     assert_eq!(waiting(), 0, "the person has nothing left to tap");
 
-    // Still red long after the re-run: said once, to the owner, and not re-run for ever.
+    // A check that is no Actions run has nothing to re-run, and its owner still hears of it.
+    let note = |k: &str, v: Value| {
+        e.edit(|st| {
+            let t = st
+                .list_mut(Collection::Todos)
+                .iter_mut()
+                .find(|t| t["id"] == id)
+                .unwrap();
+            t["merge"]["auto"][k] = v;
+        });
+    };
+    let p = e.dir.join("gh/pr.json");
+    let with_runs = fs::read_to_string(&p).unwrap();
+    fs::write(
+        &p,
+        with_runs.replace("/actions/runs/123/job/4", "/elsewhere"),
+    )
+    .unwrap();
+    note("reran", Value::Null);
+    note("at", json!("2026-12-10T00:00:00+00:00"));
+    assert!(eventually(
+        || todo_of(&e, id)["merge"]["auto"]["reruns"] == json!([])
+    ));
+    note("reran", json!("2026-12-10T00:00:00+00:00"));
+    assert!(eventually(|| todo_of(&e, id)["merge"]["auto"]["stuck"]
+        .as_str()
+        .is_some_and(|w| w.contains("no Actions run"))));
+    fs::write(&p, with_runs).unwrap();
+    note("reruns", json!(["123"]));
+    note("stuck", Value::Null);
+
+    // Still red long after the re-run: said once more, to the owner, and not re-run for ever.
     let aged = |k: &str| {
         e.edit(|st| {
             let t = st
@@ -6551,7 +6582,7 @@ fn an_approval_handed_to_github_re_runs_the_checks_it_clears_and_leaves_needs_yo
     ));
     std::thread::sleep(Duration::from_millis(2500));
     assert_eq!(reruns(), 1, "{}", e.gh_calls());
-    assert_eq!(e.store().events(Some("merge.stuck"), 0).unwrap().len(), 1);
+    assert_eq!(e.store().events(Some("merge.stuck"), 0).unwrap().len(), 2);
     let told = e
         .state()
         .list(Collection::Messages)
@@ -6562,7 +6593,7 @@ fn an_approval_handed_to_github_re_runs_the_checks_it_clears_and_leaves_needs_yo
                 .is_some_and(|t| t.contains("can't merge") || t.contains("yours to fix"))
         })
         .count();
-    assert_eq!(told, 1);
+    assert_eq!(told, 2);
     assert_eq!(waiting(), 0);
     assert!(eventually(|| s
         .get("/")
