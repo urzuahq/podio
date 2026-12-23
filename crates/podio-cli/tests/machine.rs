@@ -715,6 +715,47 @@ fn the_exec_tool_registers_in_both_of_the_main_accounts_configs() {
 }
 
 #[test]
+fn wire_gives_every_account_the_same_setup() {
+    let h = Home::new();
+    h.script("node", "exit 0");
+    h.write(".local/bin/podio", "#!/bin/sh\n");
+    h.write(".claude.json", "{}");
+    h.write(".claude-work/.claude.json", "{}");
+    let was = r#"{"model": "m", "hooks": {"SessionStart": [{"matcher": "resume", "hooks": [{"type": "command", "command": "podio prompt-hook"}]}]}}"#;
+    h.write(".claude-work/settings.json", was);
+    let read = |p: &str| fs::read_to_string(h.0.join(p)).unwrap();
+    let failing = || {
+        json_of(&h.podio(&["doctor"]))["failed"]
+            .to_string()
+            .matches("hooks and permissions in")
+            .count()
+    };
+    assert_eq!(failing(), 2);
+
+    let dry = h.podio(&["wire", "--dry-run"]);
+    assert!(dry.status.success(), "{}", stderr(&dry));
+    assert_eq!(json_of(&dry)["settings"].as_array().unwrap().len(), 2);
+    assert!(!h.0.join(".claude/settings.json").exists());
+    assert_eq!(read(".claude-work/settings.json"), was);
+
+    let o = h.podio(&["wire"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(read(".claude-work/settings.json.before-podio"), was);
+    let main: Value = serde_json::from_str(&read(".claude/settings.json")).unwrap();
+    let work: Value = serde_json::from_str(&read(".claude-work/settings.json")).unwrap();
+    assert_eq!(main["hooks"], work["hooks"]);
+    assert_eq!(main["permissions"], work["permissions"]);
+    assert_eq!(work["model"], "m");
+    assert!(read(".claude-work/.claude.json").contains("cell"));
+    assert_eq!(failing(), 0);
+    let again = json_of(&h.podio(&["wire"]));
+    assert!(!again.to_string().contains("\"changed\":true"), "{again}");
+
+    h.write(".claude/settings.json", r#"{"disableAllHooks": true}"#);
+    assert_eq!(failing(), 1);
+}
+
+#[test]
 fn registering_the_exec_tool_keeps_every_other_number_exact() {
     let h = Home::new();
     h.script("node", "exit 0");

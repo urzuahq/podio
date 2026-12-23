@@ -17,6 +17,8 @@ podio is an opinionated orchestrator for agents on any harness, under human gove
 - **domain agents** each own an outcome and its pull requests, and hand concrete work out as tasks;
 - **short-lived task agents** do one task each, an outsourced subagent, and their work is verified before it counts.
 
+The agents work in **code mode**: they write small programs that call many tools and machines at once, and only the answer comes back. podio ships it in its binary and sets it up in every Claude account ([docs/code-mode.md](docs/code-mode.md)).
+
 How a task is done is its strategy, chosen by configuration: a subagent you control, or an outsourced agent from a market (Task Market ships with podio). Each strategy says how its work is trusted (receipts checked against the pull request head, or a review by a reviewer above a trust floor the scope sets), and nothing counts until that check passes. A status page puts in front of you only the decisions that are yours to make. podio is part of the [urzua](https://github.com/urzuahq/urzua) ecosystem and uses [garita](https://github.com/urzuahq/garita) for risk classes.
 
 Work in progress. The contracts are in Rust (`crates/podio-contracts`); the engine is being ported to Rust layer by layer.
@@ -32,7 +34,7 @@ Each is a written spec and a JSON Schema, versioned from the start. All are draf
 | Repo config | `.podio/config.yml`: what the status page may do in a repo | [spec/repo-config.md](spec/repo-config.md) | [repo-config.v1](schema/repo-config.v1.schema.json) |
 | Task | The work a domain hands to a task agent: brief, acceptance, checks, what it may touch | [spec/task.md](spec/task.md) | [task.v1](schema/task.v1.schema.json) |
 | State | A scope's store: settings, records and the event log, shared by every engine that runs the scope | [spec/state.md](spec/state.md) | [state-docs.v1](schema/state-docs.v1.schema.json) |
-| Prompts, guard and exec tool | What a thread is told, what it may do, and its scripting tool | [spec/prompts.md](spec/prompts.md), [spec/guard.md](spec/guard.md), [spec/exec-tool.md](spec/exec-tool.md) | |
+| Prompts, guard and code mode | What a thread is told, what it may do, and the tool that runs its programs | [spec/prompts.md](spec/prompts.md), [spec/guard.md](spec/guard.md), [spec/exec-tool.md](spec/exec-tool.md) | |
 
 `scripts/receipts.py` is the reference for receipt ids and signatures. `python3 scripts/validate.py` checks every example in `examples/` (valid ones must pass, invalid ones must fail). The Rust crate `crates/podio-contracts` implements the first four contracts natively and its tests pass the same examples (`cargo test`). CI runs both on each pull request.
 

@@ -19,6 +19,7 @@ pub(crate) mod seal;
 mod seal_script;
 pub(crate) mod security;
 pub(crate) mod status;
+mod wire;
 
 pub(crate) type Result<T> = std::result::Result<T, String>;
 
@@ -70,6 +71,8 @@ pub(crate) enum Cmd {
     Seal(seal_script::Args),
     /// The exec tool: an MCP server that runs JavaScript cells. --register adds it to Claude.
     Cell(cell::Args),
+    /// Put podio's hooks, the exec tool and its permissions in every Claude account of this user.
+    Wire(wire::Args),
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -91,6 +94,7 @@ pub(crate) fn run(cmd: Cmd, ctx: &Ctx) -> ExitCode {
         Cmd::Install(a) => install::run(&sys, ctx, &a),
         Cmd::Seal(a) => seal_script::run(&a),
         Cmd::Cell(a) => cell::run(&a),
+        Cmd::Wire(a) => wire::run(&a),
     };
     match done {
         Ok(()) => ExitCode::SUCCESS,
