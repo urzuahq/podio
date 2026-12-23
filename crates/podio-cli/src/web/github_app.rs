@@ -32,6 +32,9 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 const SPARE_SECS: i64 = 300;
 const TAG: usize = 16;
 const UNREACHED: &str = "can't reach GitHub";
+/// Lets another of the login's passkeys open the sign-in, with the ticket `UNLOCK` gave.
+const SHARE: &str = "/github/share";
+const UNLOCK: &str = "/github/unlock";
 /// GitHub's limit on an App's callback URLs.
 const MAX_CALLBACKS: usize = 10;
 
@@ -596,7 +599,12 @@ pub(super) fn signed_in(app: &App, login: &str) -> bool {
 }
 
 /// The short ids of the passkeys that open what `path` needs of `login`'s GitHub sign-in.
-pub(super) fn opened_by(app: &App, login: &str, path: &str) -> Vec<String> {
+pub(super) fn opened_by(app: &App, login: &str, path: &str, body: &Value) -> Vec<String> {
+    // Sharing the sign-in is confirmed with the passkey it is shared with, which doesn't open it yet.
+    if path == SHARE {
+        let id = body.get("id").and_then(Value::as_str).unwrap_or_default();
+        return vec![id.to_string()];
+    }
     if !wants_prf(app, login, path) {
         return Vec::new();
     }
@@ -641,11 +649,13 @@ pub(super) fn who(app: &App, login: Option<&str>, session: Option<&str>, now: i6
     }
 }
 
-/// Whether this passkey, by its short id, opens a saved GitHub sign-in.
-pub(super) fn opens_sign_in(files: &Files, passkey: &str) -> bool {
-    files
-        .read::<Doc>(FILE)
-        .is_ok_and(|d| d.logins.values().any(|e| e.keys.contains_key(passkey)))
+/// Whether this passkey, by its short id, is the only one that opens a saved GitHub sign-in.
+pub(super) fn alone_opens(files: &Files, passkey: &str) -> bool {
+    files.read::<Doc>(FILE).is_ok_and(|d| {
+        d.logins
+            .values()
+            .any(|e| e.keys.len() == 1 && e.keys.contains_key(passkey))
+    })
 }
 
 /// A removed passkey opens the sign-in no more; one that nothing opens is dropped.
@@ -856,6 +866,8 @@ pub(super) fn route(app: &App, path: &str, body: &Value, c: &Caller<'_>) -> Outc
         "/github/start" => start(app, c),
         "/github/finish" => finish(app, body, c),
         "/github/test" => test(app, c),
+        UNLOCK => unlock(app, c),
+        SHARE => share(app, body, c),
         "/github/forget" => forget(app, c),
         _ => return (404, json!({"error": "not found"})),
     };
@@ -875,7 +887,7 @@ pub(super) fn confirmed(app: &App, path: &str, body: &Value, c: &Caller<'_>) -> 
                 .unwrap_or_default();
             app.auth.github.covers(state, c.session, c.login)
         }
-        "/github/start" | "/github/test" => is_unlocked(app, c.session, c.login, c.now),
+        "/github/start" | "/github/test" | UNLOCK => is_unlocked(app, c.session, c.login, c.now),
         _ => false,
     }
 }
@@ -921,6 +933,49 @@ fn start(app: &App, c: &Caller<'_>) -> Result<Value> {
     };
     let key = open_now(app, c, &e)?;
     sign_in_trip(app, c, &e, key)
+}
+
+/// A ticket that holds the opened key in memory until another passkey takes it, since `always`
+/// keeps no key between two requests.
+fn unlock(app: &App, c: &Caller<'_>) -> Result<Value> {
+    let Some(e) = load(&app.auth.files, c.login)? else {
+        return fail("no GitHub App is set up yet");
+    };
+    let key = open_now(app, c, &e)?;
+    let held = Some(Held::Data(key));
+    let (ticket, _) = app
+        .auth
+        .github
+        .start(false, held, c.session, c.login, c.site)?;
+    Ok(json!({"ticket": ticket}))
+}
+
+/// Wraps the key for the passkey that has just confirmed this, so it opens the sign-in as well.
+fn share(app: &App, body: &Value, c: &Caller<'_>) -> Result<Value> {
+    let (passkey, prf) = unlocked(c)?;
+    let ticket = body
+        .get("ticket")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let flow = app.auth.github.take(ticket, c.session, c.login)?;
+    let Some(Held::Data(key)) = &flow.held else {
+        return fail("open the GitHub sign-in with a passkey that already does, then try again");
+    };
+    let files = &app.auth.files;
+    let _l = files.lock_named(".github.lock")?;
+    let Some(mut e) = load(files, c.login)? else {
+        return fail("no GitHub App is set up yet");
+    };
+    // The key is this entry's only if it opens it: the App may have been set up again meanwhile.
+    e.secret(c.login, key)?;
+    let what = about(c.login, &e.client_id, "key");
+    let wrapped = seal(&wrap_key(prf, &e.salt), &what, key.as_slice())?;
+    e.keys.insert(passkey.to_string(), wrapped);
+    let all: Vec<String> = e.keys.keys().cloned().collect();
+    store(files, c.login, Some(e))?;
+    remember(app, c.session, c.login, passkey, key, c.now);
+    log(app, c, "passkey", &Value::Null, &json!(passkey));
+    Ok(json!({"passkeys": all}))
 }
 
 fn sign_in_trip(app: &App, c: &Caller<'_>, e: &Entry, key: Key) -> Result<Value> {

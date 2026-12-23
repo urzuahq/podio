@@ -70,6 +70,8 @@ pub(super) fn router(app: Arc<App>) -> Router {
         .route("/github/start", post(post_route))
         .route("/github/finish", post(post_route))
         .route("/github/test", post(post_route))
+        .route("/github/unlock", post(post_route))
+        .route("/github/share", post(post_route))
         .route("/github/forget", post(post_route))
         .route("/diff", get(diff))
         .fallback(not_found)
@@ -585,7 +587,7 @@ fn handle(app: &App, method: &Method, path: &str, h: &HeaderMap, body: &[u8]) ->
                 body: &action,
             },
             &app.scope,
-            &super::github_app::opened_by(app, &login, target),
+            &super::github_app::opened_by(app, &login, target, &action),
             now,
         ) {
             Ok((attempt, opts)) => {
@@ -927,7 +929,7 @@ fn remove_passkey(
     else {
         return refuse(403, "that passkey isn't yours");
     };
-    if super::github_app::opens_sign_in(&a.files, &auth::short(&cred.id))
+    if super::github_app::alone_opens(&a.files, &auth::short(&cred.id))
         && body.get("github") != Some(&Value::Bool(true))
     {
         return refuse(
