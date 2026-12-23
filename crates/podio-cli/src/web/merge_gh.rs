@@ -2,6 +2,7 @@
 //! the repo's merge method and strategy, whether the merging login can bypass the repo's rules,
 //! and the merge itself. Every call runs `gh` as central's login.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
@@ -40,6 +41,8 @@ pub(super) static SHA40: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[0-9a-f]{40}$").expect("pattern compiles"));
 static RUN_ID: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"/actions/runs/([0-9]+)").expect("pattern compiles"));
+static JOB_ID: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"/actions/runs/([0-9]+)/job/([0-9]+)").expect("pattern compiles"));
 /// GitHub won't turn auto-merge on for a PR that can merge now; the watch merges it instead.
 pub(super) static CLEAN_STATUS: LazyLock<Regex> = LazyLock::new(|| {
     RegexBuilder::new(r"clean status|is in clean")
@@ -1609,6 +1612,50 @@ pub(super) fn cleared_red(url: &str, clears: &[String]) -> Option<(Vec<String>, 
         .filter(|c| crate::records::ready::clears_on_approval(clears, c))
         .collect();
     Some((red.iter().map(|c| check_name(c)).collect(), run_ids(&red)))
+}
+
+/// The red checks of a PR's head that a re-run asked for at `since` never started again: GitHub now and
+/// then leaves a failed job out of `--failed`, and the jobs that sum it up fail on its old result. Each
+/// is re-run by its own job, or with its run when several were left out. Their names and what GitHub
+/// refused; None when there are none, or GitHub can't be read.
+pub(super) fn rerun_left_out(
+    url: &str,
+    since: &str,
+    counts: &dyn Fn(&Value) -> bool,
+) -> Option<(Vec<String>, Vec<String>)> {
+    let since = clock::parse(since)?;
+    let (ok, so, _) = gh_read(&["pr", "view", url, "--json", "statusCheckRollup"]);
+    let v = json_of(ok, &so)?;
+    let mut names = Vec::new();
+    let mut left: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for c in red_checks(v.get("statusCheckRollup")) {
+        let started = text(c, "startedAt").and_then(clock::parse);
+        if !counts(c) || started.is_none_or(|t| t >= since) {
+            continue;
+        }
+        let Some(m) = JOB_ID.captures(text(c, "detailsUrl").unwrap_or_default()) else {
+            continue;
+        };
+        names.push(check_name(c));
+        left.entry(m[1].to_string())
+            .or_default()
+            .push(m[2].to_string());
+    }
+    if names.is_empty() {
+        return None;
+    }
+    let repo = repo_of(url).map(|r| r.0).unwrap_or_default();
+    let errors = left
+        .iter()
+        .filter_map(|(run, jobs)| {
+            let (ok, _, se) = match &jobs[..] {
+                [job] => gh(&["run", "rerun", "--job", job, "-R", &repo]),
+                _ => gh(&["run", "rerun", run, "--failed", "-R", &repo]),
+            };
+            (!ok).then(|| format!("run {run}: {se}"))
+        })
+        .collect();
+    Some((names, errors))
 }
 
 /// Re-runs these Actions runs of the PR's repo; what GitHub refused.

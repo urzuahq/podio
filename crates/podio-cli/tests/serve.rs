@@ -6616,6 +6616,60 @@ fn an_approval_handed_to_github_re_runs_the_checks_it_clears_and_leaves_needs_yo
     assert_eq!(held["reruns"], json!(["123"]), "{held}");
     assert_eq!(waiting(), 0, "the person has nothing left to tap");
 
+    // GitHub re-ran ci but left records out, so ci failed again on its old result.
+    let started = |records: &str, ci: &str| {
+        let p = e.dir.join("gh/pr.json");
+        let mut pr: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+        for (i, (at, job)) in [(records, 41), (ci, 42)].iter().enumerate() {
+            let c = &mut pr["statusCheckRollup"][i];
+            c["startedAt"] = json!(at);
+            c["detailsUrl"] = json!(format!("https://github.com/o/r/actions/runs/123/job/{job}"));
+        }
+        fs::write(p, pr.to_string()).unwrap();
+    };
+    let set = |k: &str, v: Value| {
+        e.edit(|st| {
+            let t = st
+                .list_mut(Collection::Todos)
+                .iter_mut()
+                .find(|t| t["id"] == id)
+                .unwrap();
+            t["merge"]["auto"][k] = v;
+        });
+    };
+    started("2026-12-10T00:00:00Z", "2026-12-11T00:01:00Z");
+    set("reran", json!("2026-12-11T00:00:00+00:00"));
+    assert!(
+        eventually(|| e.gh_calls().contains("run rerun --job 41 -R o/r")),
+        "{}",
+        e.gh_calls()
+    );
+    assert!(
+        !e.gh_calls().contains("--job 42"),
+        "ci did run again: {}",
+        e.gh_calls()
+    );
+    assert!(eventually(
+        || todo_of(&e, id)["merge"]["auto"]["left_out"] == 1
+    ));
+    // Left out for ever, it is asked for twice and then said.
+    set("reran", json!("2026-12-11T00:00:00+00:00"));
+    assert!(eventually(
+        || todo_of(&e, id)["merge"]["auto"]["left_out"] == 2
+    ));
+    set("reran", json!("2026-12-11T00:00:00+00:00"));
+    assert!(eventually(
+        || todo_of(&e, id)["merge"]["auto"]["stuck"].is_string()
+    ));
+    assert_eq!(
+        e.gh_calls().matches("--job 41").count(),
+        2,
+        "{}",
+        e.gh_calls()
+    );
+    started("2026-12-10T00:00:00Z", "2026-12-10T00:00:00Z");
+    set("stuck", Value::Null);
+
     // A check that is no Actions run has nothing to re-run, and its owner still hears of it.
     let note = |k: &str, v: Value| {
         e.edit(|st| {
@@ -6664,7 +6718,7 @@ fn an_approval_handed_to_github_re_runs_the_checks_it_clears_and_leaves_needs_yo
     ));
     std::thread::sleep(Duration::from_millis(2500));
     assert_eq!(reruns(), 1, "{}", e.gh_calls());
-    assert_eq!(e.store().events(Some("merge.stuck"), 0).unwrap().len(), 2);
+    assert_eq!(e.store().events(Some("merge.stuck"), 0).unwrap().len(), 3);
     let told = e
         .state()
         .list(Collection::Messages)
@@ -6675,7 +6729,7 @@ fn an_approval_handed_to_github_re_runs_the_checks_it_clears_and_leaves_needs_yo
                 .is_some_and(|t| t.contains("can't merge") || t.contains("yours to fix"))
         })
         .count();
-    assert_eq!(told, 2);
+    assert_eq!(told, 3);
     assert_eq!(waiting(), 0);
     assert!(eventually(|| s
         .get("/")
