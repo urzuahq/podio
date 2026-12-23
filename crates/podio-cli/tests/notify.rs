@@ -544,6 +544,73 @@ fn the_new_keys_are_listed_and_validated() {
 }
 
 #[test]
+fn silence_is_reported_until_a_notification_goes_out() {
+    let e = Env::new();
+    e.ok("central", &["config", "notify.level=urgent"]);
+    e.ok("central", &["config", "notify.skill=pusher"]);
+    e.pull();
+    for t in ["a", "b", "c", "d", "e"] {
+        e.ok("central", &["todo", "add", t]);
+    }
+    e.pull();
+    let said = || {
+        let doctor = e.run("central", &["doctor"]);
+        let build = e.ok("central", &["build", "--print", "--no-hosts"]);
+        let want = "5 items for you in 3 days and no notification: notify.level is urgent";
+        let doctor = String::from_utf8_lossy(&doctor.stdout).contains(want);
+        assert_eq!(build.to_string().contains(want), doctor, "{build}");
+        doctor
+    };
+    let backdate = |days: &str| {
+        rusqlite::Connection::open(e.dir.join("state/t/state.db"))
+            .unwrap()
+            .execute(
+                "UPDATE events SET ts = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?1) WHERE kind = 'todo.add'",
+                [days],
+            )
+            .unwrap();
+    };
+    assert!(!said(), "they only just arrived");
+    backdate("-4 days");
+    assert!(!said(), "too long ago");
+    backdate("-2 days");
+    assert!(said());
+
+    let done = |at: Option<String>| {
+        let mut store = Store::open(e.dir.join("state/t/state.db"), "t").unwrap();
+        store
+            .edit(&Actor::Central, |st| {
+                let todo = st.list_mut(podio_state::Collection::Todos)[0]
+                    .as_object_mut()
+                    .unwrap();
+                match at {
+                    Some(at) => todo.insert("done_at".into(), json!(at)),
+                    None => todo.remove("done_at"),
+                };
+                Ok(())
+            })
+            .unwrap();
+    };
+    done(Some(arrived(&e)));
+    assert!(!said(), "one was done as it arrived");
+    done(None);
+    assert!(said());
+
+    e.ok("central", &["todo", "add", "Sign now", "--urgent"]);
+    assert_eq!(e.pull().len(), 1);
+    assert!(!said(), "one went out");
+}
+
+fn arrived(e: &Env) -> String {
+    Store::open(e.dir.join("state/t/state.db"), "t")
+        .unwrap()
+        .events(Some("todo.add"), 0)
+        .unwrap()[0]
+        .ts
+        .clone()
+}
+
+#[test]
 fn doctor_notes_unset_skills() {
     let e = Env::new();
     let o = e.run("central", &["doctor"]);

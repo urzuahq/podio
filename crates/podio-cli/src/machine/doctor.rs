@@ -270,8 +270,7 @@ pub(super) fn run(sys: &dyn Sys, _ctx: &Ctx) -> Result<(), Exit> {
         let Ok(st) = store.read() else {
             continue;
         };
-        let quiet =
-            crate::records::notify::silence(&store, &st.meta, crate::records::clock::now_secs());
+        let quiet = crate::records::notify::silence(&store, &st, crate::records::clock::now_secs());
         r.check(
             &format!("notifications reach the person in {scope}"),
             quiet.is_none(),

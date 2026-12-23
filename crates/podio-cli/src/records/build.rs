@@ -352,8 +352,8 @@ fn build(ctx: &Ctx, a: &BuildArgs) -> Res<Value> {
     let quiet = ctx
         .open_read_only()
         .ok()
-        .and_then(|s| Some((s.meta().ok()?, s)))
-        .and_then(|(meta, s)| super::notify::silence(&s, &meta, super::clock::now_secs()));
+        .and_then(|s| Some((s.read().ok()?, s)))
+        .and_then(|(st, s)| super::notify::silence(&s, &st, super::clock::now_secs()));
     errors.extend(quiet);
     let mark = !(a.no_mark || a.print);
     let scope_dir = crate::skill::scope_dir(ctx).or_else(die)?;

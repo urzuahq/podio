@@ -7,6 +7,7 @@ use podio_state::{Actor, Collection, State};
 use serde_json::{json, Map, Value};
 
 use super::common::{die, invalid, out, text, Res};
+use super::derive::todo_open;
 use crate::machine::status;
 use crate::messages::waiting::{for_user, open_decisions};
 use crate::scope::Ctx;
@@ -168,31 +169,58 @@ pub(crate) fn pending(st: &mut State, link: Option<&str>) -> Vec<Value> {
 /// many it takes: one or two can be old news by the time anyone looks.
 const SILENT_DAYS: i64 = 3;
 const SILENT_ITEMS: usize = 5;
+/// An item settled sooner than this may have come and gone between two pulls.
+const PULL_GAP_S: i64 = 2 * 3600;
+
+/// Whether an item that arrived at `came` waited on the person long enough for a pull to announce it.
+fn waited(item: &Value, came: i64, now_s: i64) -> bool {
+    let ended = ["answered_at", "closed_at", "done_at", "skipped_at"]
+        .iter()
+        .find_map(|k| text(item, k).filter(|t| !t.is_empty()));
+    match ended {
+        Some(t) => super::clock::parse(t).is_some_and(|t| t - came >= PULL_GAP_S),
+        None => now_s - came >= PULL_GAP_S,
+    }
+}
 
 /// Why the person hears of nothing although items keep arriving for them; None while a notification
 /// went out lately, too little arrived to tell, or `notify.level` is `never`, which asks for silence.
-pub(crate) fn silence(
-    store: &podio_state::Store,
-    meta: &Map<String, Value>,
-    now_s: i64,
-) -> Option<String> {
-    let lately = |kind: &str| -> Vec<i64> {
+pub(crate) fn silence(store: &podio_state::Store, st: &State, now_s: i64) -> Option<String> {
+    let lately = |kind: &str| -> Vec<(Option<String>, i64)> {
         store
             .events(Some(kind), 0)
             .unwrap_or_default()
-            .iter()
-            .filter_map(|e| super::clock::parse(&e.ts))
-            .filter(|t| *t >= now_s - SILENT_DAYS * 86_400)
+            .into_iter()
+            .filter_map(|e| Some((e.key, super::clock::parse(&e.ts)?)))
+            .filter(|(_, t)| *t >= now_s - SILENT_DAYS * 86_400)
             .collect()
     };
     if !lately("notify.emitted").is_empty() {
         return None;
     }
-    let mut came = lately("todo.add");
-    came.extend(lately("decision.add"));
+    let theirs = |kind: &str, coll: Collection| -> Vec<i64> {
+        let items = st.list(coll);
+        lately(kind)
+            .into_iter()
+            .filter(|(key, came)| {
+                items
+                    .iter()
+                    .find(|i| {
+                        i.get("id")
+                            .map(|id| id.to_string().trim_matches('"').to_string())
+                            == *key
+                    })
+                    // An open todo off the person's list is its domain's, or already approved.
+                    .is_some_and(|i| (!todo_open(i) || for_user(i)) && waited(i, *came, now_s))
+            })
+            .map(|(_, came)| came)
+            .collect()
+    };
+    let mut came = theirs("todo.add", Collection::Todos);
+    came.extend(theirs("decision.add", Collection::Decisions));
     silent(
-        &level(meta),
-        setting(meta, "notify.skill").is_null(),
+        &level(&st.meta),
+        setting(&st.meta, "notify.skill").is_null(),
         &came,
         now_s,
     )

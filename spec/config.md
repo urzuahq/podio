@@ -165,7 +165,7 @@ podio decides when to notify and what to publish. It never sends or hosts anythi
 - `visibility` is the flag, else `publish.visibility` (`private`: the tailnet only; `public`: the internet). `expires` is the flag, else `publish.public_expires` when the visibility is public, else `publish.expires`: a public path gets the short default so it doesn't stay on the internet by accident, and an explicit `--expires` always wins. The flag takes a whole number and `m`, `h` or `d` (`30m`, `24h`, `7d`).
 - A missing path, an unknown type, no skill set or a bad `--expires` prints `{"published": false, "reason": ...}` and exits 3. A `--visibility` other than `private` or `public` is a usage error.
 - `podio doctor` lists an unset `notify.skill` or `publish.skill` under `notes`.
-- **Silence is said.** When at least 5 items arrived for the person in 3 days, the first of them over a day ago, and no `notify.emitted` in that time, `podio doctor` fails and the page lists a problem, naming the likely cause: no skill, a level of `urgent`, or a pull that isn't printing its line. `never` asks for silence and isn't reported. podio can't see whether the skill's message arrived, only that it handed one over.
+- **Silence is said.** When at least 5 items arrived for the person in 3 days and waited 2 hours or more, the first of them over a day ago, and no `notify.emitted` in that time, `podio doctor` fails and the page lists a problem, naming the likely cause: no skill, a level of `urgent`, or a pull that isn't printing its line. `never` asks for silence and isn't reported. podio can't see whether the skill's message arrived, only that it handed one over.
 
 ## Commands
 
