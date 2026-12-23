@@ -2472,6 +2472,11 @@ fn a_second_passkey_opens_the_github_sign_in_once_the_first_lets_it() {
             u
         };
         assert_eq!(u.status, 200, "{ttl}: {}", u.text);
+        let sly = json!({"state": u.body["ticket"], "code": "in1"});
+        step_up_refused(
+            &s.post("/github/finish", sly),
+            "a ticket is no trip to GitHub",
+        );
         let body = json!({"id": id, "ticket": u.body["ticket"]});
         step_up_refused(
             &s.post("/github/share", body.clone()),
