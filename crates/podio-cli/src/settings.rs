@@ -1604,6 +1604,7 @@ fn set(name: &str, text: &str, ctx: &Ctx) -> Result<(), Error> {
     }
     let path = concrete(key, name);
     let value = parse_input(key, text).map_err(bad)?;
+    crate::guard::unsettable(&path, &value).map_err(bad)?;
     let (now, proposed) = crate::records::write(ctx, |st, _| {
         let mut proposed = Vec::new();
         crate::records::config::assign(st, &path, value, &mut proposed)?;

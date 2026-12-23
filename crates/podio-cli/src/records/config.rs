@@ -358,7 +358,9 @@ fn config(fields: &[String], ctx: &Ctx) -> Res {
             return die(why);
         }
         let path = settings::concrete(key, &k);
-        parsed.push((path, settings::parse_input(key, &v).or_else(die)?));
+        let v = settings::parse_input(key, &v).or_else(die)?;
+        crate::guard::unsettable(&path, &v).or_else(die)?;
+        parsed.push((path, v));
     }
     let (mut res, proposed) = super::write(ctx, |st, _| {
         let mut proposed = vec![];

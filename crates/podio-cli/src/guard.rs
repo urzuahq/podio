@@ -111,6 +111,23 @@ impl Who {
     }
 }
 
+/// Why `path` may not be set to `value` on this machine: refusing writes the gate doesn't clear needs
+/// a gate that answers.
+pub(crate) fn unsettable(path: &str, value: &Value) -> Result<(), String> {
+    if path != REFUSE_BEFORE || *value != Value::Bool(true) {
+        return Ok(());
+    }
+    gate::answers().map_err(|e| {
+        format!("{REFUSE_BEFORE} stays off: the gate on this machine can't answer, so every write would be refused ({e}). It needs garita 0.6.4 or later")
+    })
+}
+
+/// Why writes are refused here with no gate to ask, for doctor; None when the scope doesn't opt in.
+pub(crate) fn gate_trouble(scope: &str) -> Option<String> {
+    let on = refuses_before(Some(scope)).unwrap_or(false);
+    on.then(gate::answers).and_then(Result::err)
+}
+
 /// The guard's own pattern for a one-off script in the shell, so a report counts what it would.
 pub(crate) fn one_off_script() -> Option<fancy_regex::Regex> {
     let own = profile::kit_profiles(None).ok()?;

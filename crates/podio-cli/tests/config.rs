@@ -108,7 +108,7 @@ fn set_then_get_round_trips_and_shows_the_scope_as_source() {
 
     e.ok(
         "central",
-        &["config", "set", "writes.refuse_before", "true"],
+        &["config", "set", "writes.refuse_before", "false"],
     );
     e.ok("central", &["config", "set", "domains.api.prs", "web"]);
     assert_eq!(
@@ -117,7 +117,7 @@ fn set_then_get_round_trips_and_shows_the_scope_as_source() {
     );
     assert_eq!(
         e.ok("central", &["config", "get", "writes.refuse_before"])["value"],
-        true
+        false
     );
     let all = e.ok("central", &["config", "--defaults"]);
     let sources: Vec<&Value> = all["keys"]
