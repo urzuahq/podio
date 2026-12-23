@@ -29,7 +29,7 @@ By default it asks every time. `page.stepup_ttl` sets a window, such as `12h`, i
 
 - **It doesn't limit agents that already hold your login.** An agent on a machine where `gh` is signed in as you can act as you without podio. Give agents a GitHub login of their own, such as a GitHub App, and protect your branches so that login can't approve.
 - **It protects the token at rest.** While an action runs, or for as long as a window is open, another process of the same user on that machine could read it.
-- **It can fall back.** If your token can't be used, the action runs on the machine's login and the page says so.
+- **It can fall back.** If your token can't be used when you tap, the action runs on the machine's login and the page says so. A merge podio's server finishes later doesn't say so on the page.
 - **A merge that waits for checks happens later.** When the repository has a merge queue or auto-merge, your tap hands it to GitHub and GitHub finishes it. Otherwise podio's server makes the merge once checks pass: as you while your sign-in is still unlocked, else on the machine's login.
 
 The full rules are in [spec/page.md](../spec/page.md), under Sign in with GitHub.
