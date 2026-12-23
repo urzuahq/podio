@@ -349,6 +349,12 @@ fn build(ctx: &Ctx, a: &BuildArgs) -> Res<Value> {
             "GitHub read token can't see {repo}: read with your gh login for the next hour"
         ));
     }
+    let quiet = ctx
+        .open_read_only()
+        .ok()
+        .and_then(|s| Some((s.read().ok()?, s)))
+        .and_then(|(st, s)| super::notify::silence(&s, &st, super::clock::now_secs()));
+    errors.extend(quiet);
     let mark = !(a.no_mark || a.print);
     let scope_dir = crate::skill::scope_dir(ctx).or_else(die)?;
     let (st, news) = super::write(ctx, |st, _| {

@@ -4582,7 +4582,7 @@ fn each_status_section_shows_with_data_and_is_absent_without_it() {
         "the CSP forbids inline style: {html}"
     );
     for want in [
-        "Merge: <strong>class</strong> · Deploy: <strong>ask</strong> · Guarded: <strong>none</strong> · Page clicks wake: <strong>per central_wake</strong> · Notify: <strong>urgent</strong>",
+        "Merge: <strong>class</strong> · Deploy: <strong>ask</strong> · Guarded: <strong>none</strong> · Page clicks wake: <strong>per central_wake</strong> · Notify: <strong>default</strong>",
         "Cert &lt;expires&gt;",
         "<span class=\"uk-state\" data-state=\"risk-high\" data-tone=\"error\"><span class=\"uk-risk\" data-level=\"high\" aria-hidden=\"true\"><i></i><i></i><i></i></span><span class=\"uk-state__label\">high</span></span>",
         "Due <time datetime=\"2026-12-12T00:00:00+00:00\">Fri 11 Dec, 16:00</time>",

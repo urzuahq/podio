@@ -10324,8 +10324,10 @@ fn a_resolved_reject_still_names_its_evaluator_and_verdict() {
     // A rejection, however final, settles and pays nothing.
     let c = e.ok("central", &["task", "collect", id]);
     assert!(c["settle"].is_null() && c["settlement"].is_null(), "{c}");
+    assert!(c["payout"].is_null(), "{c}");
     let x = e.refusal(&["task", "confirm", id]);
     assert!(x["reason"].is_string(), "{x}");
     let row = e.ok("central", &["task", "show", id]);
     assert!(row["payout"].is_null(), "{row}");
+    assert!(row["payout_ref"].is_null(), "{row}");
 }

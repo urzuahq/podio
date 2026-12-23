@@ -7,6 +7,7 @@ use podio_state::{Actor, Collection, State};
 use serde_json::{json, Map, Value};
 
 use super::common::{die, invalid, out, text, Res};
+use super::derive::todo_open;
 use crate::machine::status;
 use crate::messages::waiting::{for_user, open_decisions};
 use crate::scope::Ctx;
@@ -34,7 +35,7 @@ fn setting(meta: &Map<String, Value>, key: &str) -> Value {
 pub(crate) fn level(meta: &Map<String, Value>) -> String {
     setting(meta, "notify.level")
         .as_str()
-        .map_or_else(|| "urgent".into(), str::to_string)
+        .map_or_else(|| "default".into(), str::to_string)
 }
 
 fn passes(level: &str, urgent: bool) -> bool {
@@ -164,6 +165,95 @@ pub(crate) fn pending(st: &mut State, link: Option<&str>) -> Vec<Value> {
     entries
 }
 
+/// How long items may keep arriving for the person with no notification before podio says so, and how
+/// many it takes: one or two can be old news by the time anyone looks.
+const SILENT_DAYS: i64 = 3;
+const SILENT_ITEMS: usize = 5;
+/// An item settled sooner than this may have come and gone between two pulls.
+const PULL_GAP_S: i64 = 2 * 3600;
+
+/// Whether an item that arrived at `came` waited on the person long enough for a pull to announce it.
+fn waited(item: &Value, came: i64, now_s: i64) -> bool {
+    let ended = ["answered_at", "closed_at", "done_at", "skipped_at"]
+        .iter()
+        .find_map(|k| text(item, k).filter(|t| !t.is_empty()));
+    match ended {
+        Some(t) => super::clock::parse(t).is_some_and(|t| t - came >= PULL_GAP_S),
+        None => now_s - came >= PULL_GAP_S,
+    }
+}
+
+/// Why the person hears of nothing although items keep arriving for them; None while a notification
+/// went out lately, too little arrived to tell, or `notify.level` is `never`, which asks for silence.
+pub(crate) fn silence(store: &podio_state::Store, st: &State, now_s: i64) -> Option<String> {
+    if level(&st.meta) == "never" {
+        return None;
+    }
+    let since = super::clock::iso(now_s - SILENT_DAYS * 86_400);
+    let lately = |kind: &str| -> Vec<(Option<String>, i64)> {
+        let recent = podio_state::EventFilter {
+            since_ts: Some(&since),
+            kind_like: Some(kind),
+            ..Default::default()
+        };
+        store
+            .events_tail(&recent, None)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|e| Some((e.key, super::clock::parse(&e.ts)?)))
+            .collect()
+    };
+    if !lately("notify.emitted").is_empty() {
+        return None;
+    }
+    let theirs = |kind: &str, coll: Collection| -> Vec<i64> {
+        let items = st.list(coll);
+        lately(kind)
+            .into_iter()
+            .filter(|(key, came)| {
+                items
+                    .iter()
+                    .find(|i| {
+                        i.get("id")
+                            .map(|id| id.to_string().trim_matches('"').to_string())
+                            == *key
+                    })
+                    // An open todo off the person's list is its domain's, or already approved.
+                    .is_some_and(|i| (!todo_open(i) || for_user(i)) && waited(i, *came, now_s))
+            })
+            .map(|(_, came)| came)
+            .collect()
+    };
+    let mut came = theirs("todo.add", Collection::Todos);
+    came.extend(theirs("decision.add", Collection::Decisions));
+    silent(
+        &level(&st.meta),
+        setting(&st.meta, "notify.skill").is_null(),
+        &came,
+        now_s,
+    )
+}
+
+/// The same from what arrived in the last `SILENT_DAYS`, when nothing was sent.
+fn silent(level: &str, no_skill: bool, came: &[i64], now_s: i64) -> Option<String> {
+    // Items from the last day alone may only be waiting for the next pull.
+    let old = came.iter().min().is_some_and(|t| now_s - t >= 86_400);
+    if level == "never" || came.len() < SILENT_ITEMS || !old {
+        return None;
+    }
+    let why = if no_skill {
+        "notify.skill isn't set, so nothing says how to send one: podio config notify.skill=<skill>"
+    } else if level == "urgent" {
+        "notify.level is urgent and none of them was: podio config notify.level=default sends every new one"
+    } else {
+        "central's `podio pull` hasn't printed one: check that it runs, and that its notify: line isn't filtered out"
+    };
+    Some(format!(
+        "{} items for you in {SILENT_DAYS} days and no notification: {why}",
+        came.len()
+    ))
+}
+
 /// The scope page's address, when a build has recorded it.
 fn page_url(ctx: &Ctx) -> Option<String> {
     let dir = status::scope_dir(ctx.scope().ok()?).ok()?;
@@ -196,4 +286,28 @@ pub(super) fn run(a: Args, ctx: &Ctx) -> Res {
     let e = entry(&meta, a.urgent, &a.title, &a.message, link.as_deref(), None);
     out(&json!({"notify": e}));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn silence_is_said_once_enough_arrived_and_names_its_cause() {
+        let now = 1_000_000;
+        let days: Vec<i64> = (0..5).map(|d| now - d * 40_000).collect();
+        let why = |level: &str, no_skill: bool| silent(level, no_skill, &days, now).unwrap();
+        assert!(why("urgent", false).contains("notify.level=default"));
+        assert!(why("default", true).contains("notify.skill"));
+        assert!(why("default", false).contains("podio pull"));
+        assert!(silent("never", false, &days, now).is_none(), "asked for");
+        assert!(
+            silent("urgent", false, &days[..4], now).is_none(),
+            "too few"
+        );
+        assert!(
+            silent("urgent", false, &[now - 60; 9], now).is_none(),
+            "too new"
+        );
+    }
 }

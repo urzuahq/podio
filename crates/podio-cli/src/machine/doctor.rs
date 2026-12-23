@@ -264,9 +264,18 @@ pub(super) fn run(sys: &dyn Sys, _ctx: &Ctx) -> Result<(), Exit> {
         if !path.exists() {
             continue;
         }
-        let Ok(st) = podio_state::Store::open_read_only(path, scope).and_then(|s| s.read()) else {
+        let Ok(store) = podio_state::Store::open_read_only(path, scope) else {
             continue;
         };
+        let Ok(st) = store.read() else {
+            continue;
+        };
+        let quiet = crate::records::notify::silence(&store, &st, crate::records::clock::now_secs());
+        r.check(
+            &format!("notifications reach the person in {scope}"),
+            quiet.is_none(),
+            quiet.as_deref().unwrap_or_default(),
+        );
         skill_pins(&mut r, d, scope, &st.meta);
         if let Some(why) = crate::guard::gate_trouble(scope) {
             r.check(

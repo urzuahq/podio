@@ -955,7 +955,7 @@ pub(crate) static KEYS: &[Key] = &[
         ..key(
             "notify.level",
             Kind::Enum(WAKE),
-            "\"urgent\"",
+            "\"default\"",
             Where::Scope,
             "which new items for the person get a notification: never, urgent ones only, or all",
         )
