@@ -37,7 +37,7 @@ fn message(scope: &str, e: &Value) -> Value {
     })
 }
 
-fn run(program: &Path, scope: &str, e: &Value) -> Result<(), String> {
+fn run(program: &Path, named: &Path, scope: &str, e: &Value) -> Result<(), String> {
     let mut cmd = Command::new(program);
     crate::proof::tool_env(&mut cmd);
     let input = message(scope, e).to_string().into_bytes();
@@ -46,7 +46,7 @@ fn run(program: &Path, scope: &str, e: &Value) -> Result<(), String> {
         return Ok(());
     }
     let why = token_cmd_error(&out, &err);
-    let name = program.display();
+    let name = named.display();
     Err(if why.is_empty() {
         format!("{name} failed and said nothing")
     } else {
@@ -100,7 +100,7 @@ impl Outbox {
             return Ok(false);
         };
         // Nothing is claimed while it can't run, so what gathers goes out once it can.
-        let Ok(program) = tool.program() else {
+        let Ok(program) = tool.copy() else {
             return Ok(false);
         };
         let st = app
@@ -132,7 +132,7 @@ impl Outbox {
         let any = !out.is_empty();
         for (e, tried) in out {
             let mut payload = notify::emitted(&e);
-            match run(program, &app.scope, &e) {
+            match run(&program, tool.path(), &app.scope, &e) {
                 Ok(()) => log(app, "notify.emitted", &payload),
                 Err(_) if tried + 1 < TRIES => self.again.push((e, tried + 1)),
                 Err(why) => {

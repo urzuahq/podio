@@ -7199,6 +7199,13 @@ fn the_page_sends_notifications_with_the_tool_the_person_turned_on() {
     assert_eq!(got[0]["title"], "Urgent: For you");
     assert_eq!(got[0]["urgency"], "urgent");
     assert_eq!(got[0]["scope"], "t");
+    let copies: Vec<PathBuf> = fs::read_dir(e.dir.join("home/.config/podio/tools"))
+        .unwrap()
+        .map(|f| f.unwrap().path())
+        .collect();
+    assert_eq!(copies.len(), 1, "{copies:?}");
+    assert_eq!(fs::read(&copies[0]).unwrap(), fs::read(&tool).unwrap());
+    fs::write(&copies[0], "#!/bin/sh\nexit 0\n").unwrap();
     let pulled = e.run("central", &["pull"]);
     assert!(
         String::from_utf8_lossy(&pulled.stdout).contains("notify: []"),

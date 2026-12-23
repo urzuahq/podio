@@ -50,13 +50,18 @@ pub(crate) struct Tool {
 }
 
 impl Tool {
-    /// The tool at `path` as it is now.
-    fn at(path: &Path) -> Result<Tool, String> {
+    /// The tool at `path` as it is now, and its bytes.
+    fn at(path: &Path) -> Result<(Tool, Vec<u8>), String> {
         let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        Ok(Tool {
+        let tool = Tool {
             hash: format!("{:x}", Sha256::digest(&bytes)),
             path: path.to_path_buf(),
-        })
+        };
+        Ok((tool, bytes))
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
     }
 
     /// As `notify_tool` stores it.
@@ -64,16 +69,50 @@ impl Tool {
         format!("{} {}", self.hash, self.path.display())
     }
 
-    /// The program to run, while it is still the one the person turned on.
-    pub(crate) fn program(&self) -> Result<&Path, String> {
-        if Tool::at(&self.path)?.hash == self.hash {
-            Ok(&self.path)
+    /// The bytes the person turned on, while the file still holds them.
+    fn approved(&self) -> Result<Vec<u8>, String> {
+        let (now, bytes) = Tool::at(&self.path)?;
+        if now.hash == self.hash {
+            Ok(bytes)
         } else {
             Err(format!(
                 "{} changed since you turned it on: turn it on again on the page, under More, Security settings",
                 self.path.display()
             ))
         }
+    }
+
+    /// The page's own copy of the approved bytes, which is what it runs: the file itself could be
+    /// swapped between the check and the run.
+    pub(crate) fn copy(&self) -> Result<PathBuf, String> {
+        use std::io::Write as _;
+        use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+        let bytes = self.approved()?;
+        let dir = crate::machine::config_dir()?.join("tools");
+        let copy = dir.join(&self.hash);
+        if Tool::at(&copy).is_ok_and(|(t, _)| t.hash == self.hash) {
+            return Ok(copy);
+        }
+        let tmp = dir.join(format!("{}.{}", self.hash, std::process::id()));
+        let made = std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
+            .and_then(|()| match std::fs::remove_file(&tmp) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            })
+            .and_then(|()| {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o700)
+                    .open(&tmp)
+            })
+            .and_then(|mut f| f.write_all(&bytes))
+            .and_then(|()| std::fs::rename(&tmp, &copy));
+        made.map_err(|e| format!("{}: {e}", copy.display()))?;
+        Ok(copy)
     }
 }
 
@@ -102,13 +141,13 @@ pub(crate) fn offered(meta: &Map<String, Value>, scope: &str) -> Option<Result<S
     }
     match Tool::at(&path) {
         Err(e) => Some(Err(format!("notify.tool can't be read: {e}"))),
-        Ok(n) => (turned_on(scope).as_ref() != Some(&n)).then(|| Ok(n.setting())),
+        Ok((t, _)) => (turned_on(scope).as_ref() != Some(&t)).then(|| Ok(t.setting())),
     }
 }
 
 /// What keeps the page from sending: a tool that waits on the person, or can't be read.
 pub(crate) fn sender_trouble(meta: &Map<String, Value>, scope: &str) -> Option<String> {
-    if let Some(Err(why)) = turned_on(scope).map(|n| n.program().map(|_| ())) {
+    if let Some(Err(why)) = turned_on(scope).map(|t| t.approved()) {
         return Some(format!("notifications are held: {why}"));
     }
     if let Some(why) = stuck(meta, super::clock::now_secs()) {
@@ -480,7 +519,7 @@ pub(super) fn run(a: Args, ctx: &Ctx) -> Res {
     if let Some(tool) = turned_on(ctx.scope().or_else(die)?) {
         super::write(ctx, |st, _| queue(st, e).or_else(die))?;
         let mut said = json!({"queued": true, "sender": "page"});
-        if let Err(why) = tool.program() {
+        if let Err(why) = tool.approved() {
             said["held"] = json!(why);
         }
         out(&said);

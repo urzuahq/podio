@@ -26,7 +26,7 @@ Each scope has one sender. With a tool turned on, the page sends and the orchest
 2. Make it executable and name it: `podio config notify.tool=/home/you/bin/tell-me`
 3. On the status page, open **More**, **Security settings**, then **Notifications**, and press **Turn on**. It asks for your passkey.
 
-You turn on that exact file. If it changes, the page stops running it, keeps what is new, and asks you to turn it on again. Programs it calls aren't checked, so keep what matters in the one file.
+You turn on that exact file. If it changes, the page stops running it, keeps what is new, and asks you to turn it on again. The page runs its own copy, so give full paths to other files. Programs it calls aren't checked, so keep what matters in the one file.
 
 ## Use a skill
 
