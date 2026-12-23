@@ -848,6 +848,17 @@ pub(super) fn later(app: &App, login: &str) -> Option<crate::records::github::As
     Some(crate::records::github::act_as(p.token, p.login, same))
 }
 
+/// Whether nothing here may finish an action in `login`'s name: they act on GitHub as themselves,
+/// their sign-in is locked, and this machine's own login is someone else or nobody.
+pub(super) fn needs_them_again(app: &App, login: &str) -> bool {
+    use crate::records::{github, ratelimit};
+    // While GitHub limits the machine's login, nobody can say whose it is: the merge is retried.
+    !super::broker::enabled()
+        && signed_in(app, login)
+        && ratelimit::blocked("user", false).is_none()
+        && github::machine_login() != known_as(app, login)
+}
+
 /// Runs `act` as the person on GitHub when they are signed in there and their passkey has unlocked
 /// it. Otherwise it runs on this machine's own `gh` login, and the answer says why.
 pub(super) fn acting(

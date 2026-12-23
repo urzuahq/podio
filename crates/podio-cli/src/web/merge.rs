@@ -2506,6 +2506,19 @@ pub(super) fn watch_awaiting(app: &App) -> Vec<Value> {
                 at: None,
             };
             let person = super::github_app::later(app, &by);
+            if person.is_none() && super::github_app::needs_them_again(app, &by) {
+                let f = "your GitHub sign-in locked again before the checks passed, and this machine isn't signed in as you: confirm once more with your passkey";
+                log_event(
+                    app,
+                    "page",
+                    "merge.failed",
+                    &mt.url,
+                    &json!({"todo": t["id"], "head": mt.head, "by": by, "after_approval": true, "error": f}),
+                );
+                let a = with(aw, json!({"failed": f}));
+                did.push(await_update(app, &id, &url, Some(a), None));
+                continue;
+            }
             let (status, body) = merge_todo_now(app, &id, &by, false, None, Some(&mt.head), &auth);
             if let Some(why) = crate::records::github::fell_back() {
                 eprintln!(

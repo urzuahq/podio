@@ -2415,6 +2415,59 @@ fn a_merge_that_waits_for_checks_runs_as_the_person_while_unlocked() {
 }
 
 #[test]
+fn a_later_merge_asks_the_person_again_when_the_machine_is_not_signed_in_as_them() {
+    if windowless() {
+        return;
+    }
+    for machine in ["someone-else\n", ""] {
+        let e = Env::new();
+        github_pr(&e, HEAD, "APPROVED", true);
+        let checks = e.dir.join("gh/checks.json");
+        fs::write(
+            &checks,
+            json!([{"name": "e2e", "state": "IN_PROGRESS", "bucket": "pending", "startedAt": "2026-12-10T00:00:00Z"}])
+                .to_string(),
+        )
+        .unwrap();
+        let id = merge_todo(&e, 7, HEAD, "standard", &json!({"when_green": true}));
+        let (s, mut a) = signed_in_with(&e, &[("PODIO_MERGE_WATCH_EVERY", "1")]);
+        checked_card(&s, &format!("todo:{id}"));
+        github_sign_in(&s, &mut a);
+        fs::write(e.dir.join("gh/user"), machine).unwrap();
+        let card = s.card_id(&format!("todo:{id}"));
+        let body = json!({"todo": id.to_string(), "head": HEAD, "card": card});
+        let r = s.post(
+            "/approve-merge",
+            step_up_prf(&s, &mut a, "/approve-merge", &body),
+        );
+        assert_eq!(r.status, 202, "{}", r.text);
+        fs::remove_file(&checks).unwrap();
+        assert!(eventually(|| {
+            todo_of(&e, id)["merge"]["awaiting"]["failed"].is_string()
+        }));
+        let t = todo_of(&e, id);
+        assert!(
+            t["merge"]["awaiting"]["failed"]
+                .as_str()
+                .unwrap()
+                .contains("passkey"),
+            "{t}"
+        );
+        assert!(!tokens_used(&e).contains("pr merge"), "{}", tokens_used(&e));
+
+        let card = checked_card(&s, &format!("todo:{id}"));
+        let body = json!({"todo": id.to_string(), "head": HEAD, "card": card["id"]});
+        let r = s.post("/merge", step_up_prf(&s, &mut a, "/merge", &body));
+        assert_eq!(r.status, 200, "{}", r.text);
+        assert!(
+            tokens_used(&e).contains("ghu_first pr merge"),
+            "{}",
+            tokens_used(&e)
+        );
+    }
+}
+
+#[test]
 fn a_restart_locks_the_github_sign_in_again_though_the_window_stays() {
     if windowless() {
         return;
