@@ -1956,9 +1956,10 @@ fn unblock(app: &App, mt: &MergeTodo, held: &Value, pr: &Value, since: i64) -> O
     if since <= AWAIT_SETTLE || is_set(held.get("unblocked")) {
         return None;
     }
-    let (names, runs) = gh::superseded(pr)?;
+    let (names, jobs) = gh::superseded(pr)?;
     let person = super::github_app::later(app, &py_str(held.get("by")));
-    let errors = gh::rerun_runs(&mt.url, &runs);
+    let errors = gh::rerun_jobs(&mt.url, &jobs);
+    let runs: Vec<&String> = jobs.keys().collect();
     drop(person);
     log_event(
         app,
@@ -2004,9 +2005,9 @@ fn tell_late(
     let note = Note {
         kind: "fyi",
         reference: format!("task {id}"),
-        summary: format!("{} was approved {mins} minutes ago and isn't merged: {why}", mt.url),
+        summary: format!("{} is approved and has waited {mins} minutes to merge: {why}", mt.url),
         text: format!(
-            "FROM: status page · KIND: task · REF: task {id}\n\nThe user approved {} {mins} minutes ago and it still isn't merged: {why}. Find out why and fix it; the user has nothing left to tap. podio keeps trying, and says this once.\n",
+            "FROM: status page · KIND: task · REF: task {id}\n\nThe user approved {}, and it has waited {mins} minutes and still isn't merged: {why}. Find out why and fix it; the user has nothing left to tap. podio keeps trying, and says this once.\n",
             mt.url
         ),
     };

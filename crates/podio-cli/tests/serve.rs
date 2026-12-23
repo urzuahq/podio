@@ -6747,12 +6747,20 @@ fn a_cancelled_run_behind_a_green_one_is_re_run_and_a_long_wait_tells_the_owner(
         let mut pr: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
         let check = |state: &str, at: &str, run: i64| {
             json!({"__typename": "CheckRun", "name": "decider gate", "workflowName": "gate", "status": "COMPLETED",
-                "conclusion": state, "startedAt": at, "detailsUrl": format!("https://github.com/o/r/actions/runs/{run}/job/1")})
+                "conclusion": state, "startedAt": at, "detailsUrl": format!("https://github.com/o/r/actions/runs/{run}/job/{}", run / 10)})
         };
         pr["mergeStateStatus"] = json!("BLOCKED");
         pr["statusCheckRollup"] = json!([
             check("SUCCESS", "2026-12-10T00:01:00Z", 222),
-            check("CANCELLED", "2026-12-10T00:00:00Z", 111)
+            check(
+                if held == "auto" {
+                    "FAILURE"
+                } else {
+                    "CANCELLED"
+                },
+                "2026-12-10T00:00:00Z",
+                111
+            )
         ]);
         fs::write(&p, pr.to_string()).unwrap();
         fs::write(
@@ -6785,8 +6793,11 @@ fn a_cancelled_run_behind_a_green_one_is_re_run_and_a_long_wait_tells_the_owner(
             todo_of(&e, id)
         );
         let calls = e.gh_calls();
-        assert!(calls.contains("run rerun 111 --failed"), "{held}: {calls}");
-        assert!(!calls.contains("run rerun 222"), "{held}: {calls}");
+        assert!(
+            calls.contains("run rerun --job 11 -R o/r"),
+            "{held}: {calls}"
+        );
+        assert!(!calls.contains("--job 22"), "{held}: {calls}");
         assert!(now("late").is_null(), "{held}: not yet");
 
         let mut old = todo_of(&e, id)["merge"][held].clone();
