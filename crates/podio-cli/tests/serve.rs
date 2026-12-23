@@ -43,6 +43,7 @@ case "$1 $2" in
   "pr merge") [ -e "$d/merge.fail" ] && { echo "merge refused by GitHub" >&2; exit 1; }
     case "$*" in *--disable-auto*) [ -e "$d/mergestate.disabled.json" ] && mv "$d/mergestate.disabled.json" "$d/mergestate.json" ;; esac; exit 0 ;;
   "pr comment") exit 0 ;;
+  "run rerun") exit 0 ;;
   "repo view") echo '{"squashMergeAllowed": true}'; exit 0 ;;
   "api -H") cat "$d/diff.txt"; exit 0 ;;
   "api repos/o/r/contents/.podio/config.yml")
@@ -6472,6 +6473,101 @@ fn an_approval_waits_out_a_hold_and_merges_when_it_is_met() {
         "merges with no second tap: {}",
         todo_of(&e, id)
     );
+}
+
+#[test]
+fn an_approval_handed_to_github_re_runs_the_checks_it_clears_and_leaves_needs_you() {
+    let e = Env::new();
+    e.thread("api", "domain", "here");
+    fs::write(
+        e.dir.join("gh/contents.json"),
+        json!({"content": base64_std("page:\n  merge: true\n  merge_via: auto-merge\n")})
+            .to_string(),
+    )
+    .unwrap();
+    github_pr(&e, HEAD, "REVIEW_REQUIRED", false);
+    let red = |names: &[&str]| {
+        let p = e.dir.join("gh/pr.json");
+        let mut pr: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+        let checks: Vec<Value> = names
+            .iter()
+            .map(|n| json!({"__typename": "CheckRun", "name": n, "status": "COMPLETED", "conclusion": "FAILURE",
+                "detailsUrl": "https://github.com/o/r/actions/runs/123/job/4", "startedAt": "2026-12-10T00:00:00Z"}))
+            .collect();
+        pr["statusCheckRollup"] = json!(checks);
+        fs::write(p, pr.to_string()).unwrap();
+    };
+    red(&["records", "ci"]);
+    fs::write(
+        e.dir.join("gh/checks.json"),
+        json!([{"name": "records", "state": "FAILURE", "bucket": "fail", "startedAt": "2026-12-10T00:00:00Z"},
+            {"name": "ci", "state": "FAILURE", "bucket": "fail", "startedAt": "2026-12-10T00:00:00Z"}])
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        e.dir.join("gh/mergestate.json"),
+        json!({"data": {"repository": {"pullRequest": {"state": "OPEN", "headRefOid": HEAD,
+            "isInMergeQueue": false, "mergeCommit": null, "autoMergeRequest": {"enabledAt": "2026-12-10T00:00:00Z"}}}}})
+        .to_string(),
+    )
+    .unwrap();
+    let id = merge_todo(
+        &e,
+        7,
+        HEAD,
+        "standard",
+        &json!({"needs_approval": true, "approval_clears": ["records", "ci"]}),
+    );
+    let waiting = || e.ok("central", &["waiting", "--line", "--json"])["count"].clone();
+    assert_eq!(waiting(), 1);
+    let (s, mut a) = signed_in_with(&e, &[("PODIO_MERGE_WATCH_EVERY", "1")]);
+    checked_card(&s, &format!("todo:{id}"));
+    let card = s.card_id(&format!("todo:{id}"));
+    let body = json!({"todo": id.to_string(), "head": HEAD, "card": card});
+    let r = s.post("/approve-merge", s.step_up(&mut a, "/approve-merge", &body));
+    assert_eq!(r.status, 202, "{}", r.text);
+    assert!(r.text.contains("re-running records, ci"), "{}", r.text);
+    let reruns = || e.gh_calls().matches("run rerun 123 --failed").count();
+    assert_eq!(reruns(), 1, "{}", e.gh_calls());
+    let held = todo_of(&e, id)["merge"]["auto"].clone();
+    assert_eq!(held["reruns"], json!(["123"]), "{held}");
+    assert_eq!(waiting(), 0, "the person has nothing left to tap");
+
+    // Still red long after the re-run: said once, to the owner, and not re-run for ever.
+    let aged = |k: &str| {
+        e.edit(|st| {
+            let t = st
+                .list_mut(Collection::Todos)
+                .iter_mut()
+                .find(|t| t["id"] == id)
+                .unwrap();
+            t["merge"]["auto"][k] = json!("2026-12-10T00:00:00+00:00");
+        });
+    };
+    aged("reran");
+    assert!(eventually(
+        || todo_of(&e, id)["merge"]["auto"]["stuck"].is_string()
+    ));
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(reruns(), 1, "{}", e.gh_calls());
+    assert_eq!(e.store().events(Some("merge.stuck"), 0).unwrap().len(), 1);
+    let told = e
+        .state()
+        .list(Collection::Messages)
+        .iter()
+        .filter(|m| {
+            m["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("can't merge") || t.contains("yours to fix"))
+        })
+        .count();
+    assert_eq!(told, 1);
+    assert_eq!(waiting(), 0);
+    assert!(eventually(|| s
+        .get("/")
+        .text
+        .contains("still red after approval and one re-run")));
 }
 
 #[test]

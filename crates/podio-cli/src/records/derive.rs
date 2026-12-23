@@ -15,7 +15,7 @@ pub(crate) fn todo_open(t: &Value) -> bool {
 }
 
 /// A Merge card the merge queue ejected at its pinned head: the owning domain re-cards it.
-fn with_domain(t: &Value) -> bool {
+pub(crate) fn with_domain(t: &Value) -> bool {
     let Some(m) = t.get("merge") else {
         return false;
     };
@@ -25,8 +25,25 @@ fn with_domain(t: &Value) -> bool {
     }
 }
 
-pub(super) fn for_user(t: &Value) -> bool {
-    todo_open(t) && !with_domain(t)
+/// A Merge card the person has acted on at its pinned head, which podio or GitHub now finishes. One
+/// that failed since is the person's again.
+fn landing(t: &Value) -> bool {
+    let Some(m) = t.get("merge").filter(|m| m.is_object()) else {
+        return false;
+    };
+    ["queued", "auto", "awaiting", "rate_limited"]
+        .iter()
+        .any(|k| {
+            m.get(*k).is_some_and(|x| {
+                x.is_object() && x.get("head") == m.get("head") && !is_set(x.get("failed"))
+            })
+        })
+}
+
+/// An open todo that waits on the person: not one its domain must re-card, nor one already
+/// approved.
+pub(crate) fn for_user(t: &Value) -> bool {
+    todo_open(t) && !with_domain(t) && !landing(t)
 }
 
 pub(super) fn pr_open(p: &Value) -> bool {
@@ -88,9 +105,9 @@ pub(crate) fn waits_on(st: &State, url: &str, now: i64) -> Vec<String> {
 }
 
 pub(super) fn has_card(st: &State, url: &Value) -> bool {
-    st.list(Collection::Todos)
-        .iter()
-        .any(|t| for_user(t) && t.get("merge").and_then(|m| m.get("url")) == Some(url))
+    st.list(Collection::Todos).iter().any(|t| {
+        todo_open(t) && !with_domain(t) && t.get("merge").and_then(|m| m.get("url")) == Some(url)
+    })
 }
 
 pub(super) fn uncovered_prs(st: &State) -> Vec<&Value> {

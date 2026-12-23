@@ -1599,6 +1599,23 @@ pub(super) fn rerun_red(url: &str) -> (Vec<String>, Vec<String>) {
     (runs, errors)
 }
 
+/// The red checks of a PR's head that an approval clears, by the patterns in `clears`, and their
+/// Actions runs; None when GitHub can't be read.
+pub(super) fn cleared_red(url: &str, clears: &[String]) -> Option<(Vec<String>, Vec<String>)> {
+    let (ok, so, _) = gh_read(&["pr", "view", url, "--json", "statusCheckRollup"]);
+    let v = json_of(ok, &so)?;
+    let red: Vec<&Value> = red_checks(v.get("statusCheckRollup"))
+        .into_iter()
+        .filter(|c| crate::records::ready::clears_on_approval(clears, c))
+        .collect();
+    Some((red.iter().map(|c| check_name(c)).collect(), run_ids(&red)))
+}
+
+/// Re-runs these Actions runs of the PR's repo; what GitHub refused.
+pub(super) fn rerun_runs(url: &str, runs: &[String]) -> Vec<String> {
+    rerun(&repo_of(url).map(|r| r.0).unwrap_or_default(), runs)
+}
+
 /// Approves `url` as `me` pinned to `head` unless already done (an approval by someone else
 /// doesn't count while a red check `clears` names waits on `me`'s), then re-runs its red Actions runs
 /// when `rerun_red_runs`. Returns the page's status and body.

@@ -156,7 +156,22 @@ fn verdict(card: &Value) -> String {
         };
     }
     if at_head("queued") || at_head("auto") {
-        return "Landing: GitHub merges it".into();
+        let held = if at_head("queued") {
+            &m["queued"]
+        } else {
+            &m["auto"]
+        };
+        if is_set(held.get("stuck")) {
+            return format!("Approved, but {}; its owner is told", s(held, "stuck"));
+        }
+        let mut waits = list(&c["checks_red"]);
+        waits.extend(list(&c["checks_running"]));
+        waits.dedup();
+        return if waits.is_empty() {
+            "Approved: GitHub merges it".into()
+        } else {
+            format!("Approved: GitHub merges it once {} pass", waits.join(", "))
+        };
     }
     if at_head("awaiting") {
         return match s(&m["awaiting"], "failed") {
