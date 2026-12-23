@@ -17,10 +17,11 @@ const SCOPE: &str = "t";
 
 const FAKE_GARITA: &str = r#"#!/bin/sh
 echo "$@" >> "$FAKE_GARITA_DIR/calls"
+case "$*" in *--git-dir*|*--root-id*) echo "{\"schema_version\":1,\"status\":\"not-run\",\"error\":\"unexpected argument '--git-dir' found\",\"error_kinds\":[\"usage\"]}"; exit 2 ;; esac
 case "$FAKE_GARITA_KIND" in
   allow) k='"kind":"allow","reason":"no-person-needed","class":"routine","source":"matched"' ;;
   ask) k='"kind":"ask","reason":"ask","class":"guarded","source":"matched"' ;;
-  env) echo '{"schema_version":1,"status":"not-run","error":{"kind":"environment","message":"git failed"}}'; exit 2 ;;
+  env) echo '{"schema_version":1,"status":"not-run","error":"git failed","error_kinds":["environment"]}'; exit 2 ;;
   junk) echo 'garita exploded' >&2; exit 2 ;;
   *) k='"kind":"refuse","reason":"needs-person","class":"protected","source":"matched"' ;;
 esac
@@ -140,6 +141,8 @@ impl Env {
             &[("PODIO_SCOPE", SCOPE)],
         );
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        // Turning it on tries the gate once.
+        let _ = fs::remove_file(self.dir.join("garita/calls"));
     }
 
     /// The hook's decision for one tool call, or None when it lets the call through.
@@ -267,13 +270,37 @@ fn an_enforced_rule_refuses_and_logs_once_per_window() {
 }
 
 #[test]
+fn a_shell_rule_records_first_and_refuses_once_its_name_is_enforced() {
+    let e = Env::new();
+    e.config(false);
+    let rule = json!({"one-off-script": "python3 -c"});
+    let script = json!({"command": "python3 -c 'x'"});
+    e.profile(&json!({"api": {"deny_shell": rule}}));
+    assert_eq!(e.hook("s1", "Bash", script.clone(), &[]), None);
+    assert_eq!(e.events("guard.")[0].0, "guard.would_deny");
+
+    e.profile(&json!({"api": {"deny_shell": rule, "enforce": ["deny_shell.one-off-script"]}}));
+    let out = e.hook("s2", "Bash", script, &[]);
+    assert_eq!(decision(out.as_ref()), Some("deny"));
+    assert!(reason(out.as_ref()).contains("mcp__cell__exec"), "{out:?}");
+    let push = json!({"command": "git push --force origin main"});
+    assert_eq!(
+        e.hook("s2", "Bash", push, &[]),
+        None,
+        "other rules still record"
+    );
+    let cell = json!({"code": "await tools.sh(\"python3 -c 'x'\")"});
+    assert_eq!(e.hook("s2", "mcp__cell__exec", cell, &[]), None);
+}
+
+#[test]
 fn a_write_outside_the_roots_is_recorded_not_refused_by_default() {
     let e = Env::new();
     e.config(false);
     let out = e.hook(
         "s1",
         "Write",
-        json!({"file_path": "/etc/podio-test", "content": "x"}),
+        json!({"file_path": "/usr/podio-test", "content": "x"}),
         &[],
     );
     assert_eq!(out, None, "writes are refused only where the scope opts in");
@@ -283,7 +310,7 @@ fn a_write_outside_the_roots_is_recorded_not_refused_by_default() {
         (ev[0].0.as_str(), ev[0].1.as_str()),
         ("guard.would_deny", "write_roots")
     );
-    assert_eq!(ev[0].2["input"], "/etc/podio-test");
+    assert_eq!(ev[0].2["input"], "/usr/podio-test");
     assert_eq!(
         e.garita_calls(),
         "",
@@ -298,7 +325,7 @@ fn refuse_before_refuses_a_write_outside_the_roots() {
     let out = e.hook(
         "s1",
         "Write",
-        json!({"file_path": "/etc/podio-test", "content": "x"}),
+        json!({"file_path": "/usr/podio-test", "content": "x"}),
         &[],
     );
     assert_eq!(decision(out.as_ref()), Some("deny"));
@@ -320,7 +347,7 @@ fn refuse_before_asks_the_gate_per_path() {
         "{out:?}"
     );
     let calls = e.garita_calls();
-    assert!(calls.starts_with("policy --git-dir "), "{calls}");
+    assert!(calls.starts_with("policy --work-tree "), "{calls}");
     assert!(calls.contains("--path LICENSE"), "{calls}");
     assert!(calls.contains("--base "), "{calls}");
     let ev = e.events("guard.");
@@ -389,10 +416,90 @@ fn a_gate_that_cannot_answer_refuses_only_where_the_scope_opted_in() {
 }
 
 #[test]
+fn refuse_before_is_not_turned_on_over_a_gate_that_cannot_answer() {
+    let e = Env::new();
+    let set = |v: &str, extra: &[(&str, &str)]| {
+        let mut env = vec![("PODIO_SCOPE", SCOPE)];
+        env.extend(extra);
+        let o = e.run(&["config", "set", "writes.refuse_before", v], "", &env);
+        (
+            o.status.success(),
+            String::from_utf8_lossy(&o.stderr).into_owned(),
+        )
+    };
+    for broken in [
+        ("FAKE_GARITA_KIND", "junk"),
+        ("PODIO_GARITA", "/nonexistent/garita"),
+    ] {
+        let (ok, why) = set("true", &[broken]);
+        assert!(
+            !ok && why.contains("stays off") && why.contains("0.6.4"),
+            "{broken:?}: {why}"
+        );
+        let o = e.run(
+            &["config", "writes.refuse_before=true"],
+            "",
+            &[("PODIO_SCOPE", SCOPE), broken],
+        );
+        assert!(!o.status.success(), "{broken:?}: the other way to set it");
+        assert!(set("false", &[broken]).0, "it can always be turned off");
+    }
+    assert!(set("true", &[]).0);
+}
+
+/// Runs only where garita 0.6.4 or later is installed, or named by `PODIO_REAL_GARITA`.
+#[test]
+fn the_real_garita_takes_the_question_and_podio_reads_its_answer() {
+    // By its full path: the test's own PATH has a stand-in of the same name.
+    let bin = std::env::var("PODIO_REAL_GARITA").unwrap_or_else(|_| {
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .map(|d| d.join("garita"))
+            .find(|p| p.is_file())
+            .map_or_else(String::new, |p| p.display().to_string())
+    });
+    let v = Command::new(&bin).arg("--version").output();
+    let v = v
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    let v: Vec<u32> = v
+        .trim()
+        .trim_start_matches("garita ")
+        .split('.')
+        .filter_map(|n| n.parse().ok())
+        .collect();
+    if v < vec![0, 6, 4] {
+        eprintln!("skipped: garita {v:?}, not 0.6.4 or later");
+        return;
+    }
+    let real = [("PODIO_GARITA", bin.as_str()), ("PODIO_SCOPE", SCOPE)];
+    let e = Env::new();
+    let o = e.run(
+        &["config", "set", "writes.refuse_before", "true"],
+        "",
+        &real,
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    e.repo();
+    // With no policy at the base, garita still keeps its own config for a person.
+    e.fetched();
+    let write =
+        |s: &str, p: &str| e.hook(s, "Write", json!({"file_path": p, "content": "x"}), &real);
+    let no = write("s1", ".garita/config.yaml");
+    assert_eq!(decision(no.as_ref()), Some("deny"), "{no:?}");
+    assert!(reason(no.as_ref()).contains("needs a person"), "{no:?}");
+    assert_eq!(
+        write("s2", "README.md"),
+        None,
+        "{:?}",
+        e.events("hook.error")
+    );
+}
+
+#[test]
 fn a_write_outside_any_repository_needs_no_gate() {
     let e = Env::new();
     e.config(true);
-    let tmp = std::env::temp_dir().join("podio-guard-test-free.txt");
+    let tmp = "/tmp/podio-guard-test-free.txt";
     let out = e.hook(
         "s1",
         "Write",
@@ -511,7 +618,7 @@ fn the_report_counts_by_thread_and_rule() {
         json!({"command": "git push --force origin main"}),
         &[],
     );
-    e.hook("s1", "Write", json!({"file_path": "/etc/podio-test"}), &[]);
+    e.hook("s1", "Write", json!({"file_path": "/usr/podio-test"}), &[]);
     let o = e.run(&["guard", "report"], "", &[("PODIO_SCOPE", SCOPE)]);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let text = String::from_utf8(o.stdout).unwrap();
@@ -523,7 +630,7 @@ fn the_report_counts_by_thread_and_rule() {
     assert_eq!(v["denied"][0]["count"], 2);
     assert_eq!(v["denied"][0]["rule"], "deny_bash.force-push-main");
     assert_eq!(v["would_deny"][0]["rule"], "write_roots");
-    assert_eq!(v["would_deny"][0]["example"], "Write: /etc/podio-test");
+    assert_eq!(v["would_deny"][0]["example"], "Write: /usr/podio-test");
 }
 
 #[test]

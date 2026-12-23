@@ -111,6 +111,30 @@ impl Who {
     }
 }
 
+/// Why `path` may not be set to `value` on this machine: refusing writes the gate doesn't clear needs
+/// a gate that answers.
+pub(crate) fn unsettable(path: &str, value: &Value) -> Result<(), String> {
+    if path != REFUSE_BEFORE || *value != Value::Bool(true) {
+        return Ok(());
+    }
+    gate::answers().map_err(|e| {
+        format!("{REFUSE_BEFORE} stays off: the gate on this machine can't answer, so every write would be refused ({e}). It needs garita 0.6.4 or later")
+    })
+}
+
+/// Why writes are refused here with no gate to ask, for doctor; None when the scope doesn't opt in.
+pub(crate) fn gate_trouble(scope: &str) -> Option<String> {
+    let on = refuses_before(Some(scope)).unwrap_or(false);
+    on.then(gate::answers).and_then(Result::err)
+}
+
+/// The guard's own pattern for a one-off script in the shell, so a report counts what it would.
+pub(crate) fn one_off_script() -> Option<fancy_regex::Regex> {
+    let own = profile::kit_profiles(None).ok()?;
+    let rx = own.get("*")?["deny_shell"]["one-off-script"].as_str()?;
+    fancy_regex::Regex::new(rx).ok()
+}
+
 fn valid_scope(s: &str) -> bool {
     regex::Regex::new(r"^[a-z0-9][a-z0-9-]{0,40}$")
         .expect("a valid pattern")
@@ -130,6 +154,13 @@ fn decision(kind: &str, reason: &str) -> String {
 }
 
 fn profile_reason(hit: &profile::Hit, who: &Who) -> String {
+    if hit.is_shell() {
+        return format!(
+            "podio guard: rule {} keeps one-off scripts out of the shell ({}). Do this step in code mode instead: the `exec` tool (mcp__cell__exec) runs JavaScript, with tools.sh, tools.read and tools.edit. A project's own scripts and commands still run in the shell. If code mode can't do it, say so to whoever you report to.",
+            hit.rule,
+            chars(&hit.what, 160)
+        );
+    }
     format!(
         "podio guard: the {} profile's rule {} refuses this ({}). This is a limit on this thread, not an error to work around. {}; the user changes the profile (the scope's profiles.json, or PROFILE in this thread's vars file).",
         who.tier,
@@ -217,7 +248,7 @@ fn decide(input: &str) -> Option<String> {
     if let Some(p) = &prof {
         if let Some(hit) = profile::check(&data, p) {
             // Writes are refused only where the scope opts in (RFC-5 section 7); elsewhere they are recorded.
-            let enforce = p.enforces() && (!hit.is_write() || refuse);
+            let enforce = p.enforces(&hit.rule) && (!hit.is_write() || refuse);
             let out = enforce.then(|| decision("deny", &profile_reason(&hit, &who)));
             let mode = if enforce { "enforce" } else { "audit" };
             if let Some(s) = sess.as_mut() {

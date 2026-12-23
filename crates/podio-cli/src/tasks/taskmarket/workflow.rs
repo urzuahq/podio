@@ -15,8 +15,8 @@ use super::super::adapter::{Refusal, Reply, PAYOUT_MISMATCH};
 use super::super::review::{Floor, ReviewerTrust, REVIEWER_BELOW_FLOOR};
 use super::super::strategy::{TaskMarket, ROUNDS_PER_TASK};
 use super::{
-    base_units, cli, decimal, entries, lower, market, payout, posting, state_of, task_and_entries,
-    token, trust_of, Posting, DESCRIPTION_MAX,
+    base_units, cli, decimal, entries, lower, market, payout, posting, read, state_of,
+    task_and_entries, token, transient, trust_of, trust_or_unread, Posting, DESCRIPTION_MAX,
 };
 
 mod ranked;
@@ -235,6 +235,8 @@ const WINDOW_MAX_HOURS: u64 = 720;
 const WINDOW_STANDARD_HOURS: u64 = 72;
 /// Room past the review's own hours for the runner's sweep and the owner's confirm.
 const WINDOW_MARGIN_HOURS: u64 = 36;
+/// The accept window the market requires of a step that hires one wallet, as a chained task does.
+pub(super) const HIRE_MIN_HOURS: u64 = 72;
 
 /// A project run's review loop: up to `rounds` reviews, each failing round a revision of the work
 /// task, each round's delivery held for `window` hours. With `new_task`, a work task whose
@@ -274,10 +276,15 @@ fn review_loop(tm: &TaskMarket, hours: u64) -> Result<Option<Loop>, Refusal> {
     }
     // Each chained work task runs its own rounds, so the 30 days bound one task, not the chain.
     let per_task = tm.max_rounds.min(ROUNDS_PER_TASK);
-    let span = hours + per_task * window;
+    let work = if tm.new_task {
+        hours.max(HIRE_MIN_HOURS)
+    } else {
+        hours
+    };
+    let span = work + per_task * window;
     if span > WINDOW_MAX_HOURS {
         return Err(Refusal::new(format!(
-            "{per_task} review rounds of {window} hours after {hours} hours of work could run \
+            "{per_task} review rounds of {window} hours after {work} hours of work could run \
              {span} hours, past Task Market's {WINDOW_MAX_HOURS}-hour maximum; lower \
              strategies.<name>.review_loop.max_rounds or the task's hours; nothing was posted"
         )));
@@ -310,7 +317,8 @@ fn document(
     let hours = post.hours.parse::<u64>().unwrap_or(1);
     let mut work = json!({
         "description": post.text, "reward": post.units.to_string(),
-        "duration": hours, "mode": if rounds.is_some() { "claim" } else { "bounty" },
+        "duration": if rounds.is_some_and(|l| l.new_task) { hours.max(HIRE_MIN_HOURS) } else { hours },
+        "mode": if rounds.is_some() { "claim" } else { "bounty" },
         "payoutGate": {"gatedBy": REVIEW},
     });
     if worker_floor.is_object() {
@@ -757,7 +765,10 @@ fn listed_works(view: &Value, step_id: &str) -> Vec<String> {
 }
 
 fn read_run(tm: &TaskMarket, run: &str, request: &Value, limit: Duration) -> Result<Run, Refusal> {
-    let view = cli(tm, &["workflow", "status", run], None, limit)?;
+    run_of_view(read(tm, &["workflow", "status", run], limit)?, request)
+}
+
+fn run_of_view(view: Value, request: &Value) -> Result<Run, Refusal> {
     let step = ranked::work_step(request);
     let works = if chaining(request) {
         work_chain(&view, step)?
@@ -786,11 +797,76 @@ fn read_run(tm: &TaskMarket, run: &str, request: &Value, limit: Duration) -> Res
 }
 
 fn run_market(run: &Run) -> Value {
-    json!({
+    let mut m = json!({
         "run": run.view["run"]["runId"], "run_status": run.view["run"]["status"],
         "next": run.view["nextAction"]["message"],
         "work_task": run.work, "review_task": run.review, "work_tasks": run.works,
-    })
+    });
+    if let Some(l) = loop_state(&run.view) {
+        m["loop"] = l;
+    }
+    m
+}
+
+/// The outline marks a parent failed when any child round failed, so a live chained loop reads failed.
+fn loop_state(view: &Value) -> Option<Value> {
+    let outline = view["outline"]
+        .as_array()?
+        .iter()
+        .find(|s| s["stepId"] == "loop" && s["pattern"] == "reviewLoop")?;
+    let mut steps: Vec<&Value> = view["steps"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|s| s["status"] == "failed")
+        .collect();
+    let field = ["endedAt", "decidedAt", "openedAt"]
+        .into_iter()
+        .find(|f| steps.iter().all(|s| s[*f].is_string()));
+    let ordered = field.is_some();
+    if let Some(f) = field {
+        steps.sort_by_key(|s| s[f].as_str().map(str::to_string));
+    }
+    let failed: Vec<Value> = steps
+        .iter()
+        .map(|s| json!({"key": s["key"], "task": s["taskId"], "verdict": s["verdict"], "reason": s["reason"]}))
+        .collect();
+    let run_status = view["run"]["status"].as_str().unwrap_or_default();
+    let outline_status = outline["status"].as_str().unwrap_or_default();
+    let state = match (run_status, outline_status) {
+        ("failed", "failed") => "loop_failed",
+        ("failed", _) => "run_failed",
+        (_, "failed") => "round_failed",
+        (_, s) => s,
+    };
+    let reason = view["run"]["reason"]
+        .as_str()
+        .filter(|r| !r.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            failed
+                .last()
+                .filter(|_| ordered)
+                .and_then(|f| f["reason"].as_str())
+                .map(str::to_string)
+        })
+        .filter(|_| matches!(state, "loop_failed" | "run_failed" | "round_failed"));
+    let note = match state {
+        "round_failed" if RUN_LIVE.contains(&run_status) => {
+            json!("the outline counts an ended round as failed; the run is still running")
+        }
+        "round_failed" => json!(format!(
+            "the outline counts an ended round as failed; the run itself ended {run_status}"
+        )),
+        "loop_failed" | "run_failed" => {
+            json!("the run ended failed; the owner decides between cancel and acting on the market")
+        }
+        _ => Value::Null,
+    };
+    Some(json!({
+        "state": state, "outline_status": outline["status"], "reason": reason, "note": note,
+        "failed_steps": failed, "next": view["nextAction"]["message"], "trust": "untrusted_data",
+    }))
 }
 
 /// The run statuses of a run still going.
@@ -798,9 +874,9 @@ const RUN_LIVE: [&str; 2] = ["running", "pending"];
 /// The run statuses of a run that ended.
 const RUN_ENDED: [&str; 3] = ["completed", "failed", "cancelled"];
 
-/// The state the last work task reports. A chaining loop's runner refunds an exhausted task
-/// before it opens the next, so between them the last listed task reads cancelled while the run
-/// goes on: that is still work under way, not a cancelled task.
+/// The state the last work task reports. A chaining loop's runner rejects an exhausted task's
+/// delivery before it opens the next, so between them the last listed task reads ended while the
+/// run goes on: that is still work under way, not a cancelled task.
 fn work_state(task: &Value, r: &Run, request: &Value) -> Result<&'static str, Refusal> {
     let state = state_of(task)?;
     let l = &request["review_loop"];
@@ -828,7 +904,7 @@ fn held_rewards(
 ) -> Result<Vec<Value>, Refusal> {
     let mut held = Vec::new();
     for work in &r.works {
-        let task = cli(tm, &["task", "get", work], None, limit)?;
+        let task = read(tm, &["task", "get", work], limit)?;
         if TASK_ENDED.contains(&task["status"].as_str().unwrap_or_default()) {
             continue;
         }
@@ -862,7 +938,7 @@ pub(super) fn status(tm: &TaskMarket, run: &str, request: &Value, limit: Duratio
         (_, Some("cancelled")) => "cancelled",
         (None, _) => "open",
         (Some(work), _) => {
-            let task = cli(tm, &["task", "get", work], None, limit)?;
+            let task = read(tm, &["task", "get", work], limit)?;
             m["work"] = market(&task);
             work_state(&task, &r, request)?
         }
@@ -874,7 +950,7 @@ pub(super) fn status(tm: &TaskMarket, run: &str, request: &Value, limit: Duratio
 
 /// The run's payout proposal for the work task, newest last.
 fn proposal(tm: &TaskMarket, run: &str, work: &str, limit: Duration) -> Result<Value, Refusal> {
-    let list = cli(tm, &["workflow", "payout", "list", run], None, limit)?;
+    let list = read(tm, &["workflow", "payout", "list", run], limit)?;
     let all = list
         .as_array()
         .or_else(|| list["payouts"].as_array())
@@ -978,6 +1054,29 @@ fn payout_pairs(content: &str) -> Result<Pairs, String> {
     Ok(pairs)
 }
 
+/// Why a downloaded recommendation can't be read: the market couldn't be reached, which
+/// collect refuses on, or the market's own answer, which says why no vote is cast.
+pub(super) enum Unread {
+    Down(Refusal),
+    Said(String),
+}
+
+impl From<String> for Unread {
+    fn from(why: String) -> Self {
+        Unread::Said(why)
+    }
+}
+
+impl Unread {
+    /// The reason text, or the transient refusal to pass up.
+    pub(super) fn said(self) -> Result<String, Refusal> {
+        match self {
+            Unread::Said(why) => Ok(why),
+            Unread::Down(r) => Err(r),
+        }
+    }
+}
+
 /// A member's `payout-recommendation.json`, downloaded from its review submission (a read), as
 /// its payout pairs; Err says why it casts no vote.
 fn recommendation(
@@ -985,8 +1084,8 @@ fn recommendation(
     review_task: &str,
     sub: &Value,
     limit: Duration,
-) -> Result<Pairs, String> {
-    payout_pairs(&download(tm, review_task, sub, limit)?)
+) -> Result<Pairs, Unread> {
+    Ok(payout_pairs(&download(tm, review_task, sub, limit)?)?)
 }
 
 /// The text of a review submission's `payout-recommendation.json` (a read).
@@ -995,20 +1094,20 @@ fn download(
     review_task: &str,
     sub: &Value,
     limit: Duration,
-) -> Result<String, String> {
+) -> Result<String, Unread> {
     let artifact = sub["artifacts"]
         .as_array()
         .into_iter()
         .flatten()
         .find(|a| a["fileName"] == RECOMMENDATION && a["kind"] == "file")
-        .ok_or(format!("its submission carries no {RECOMMENDATION}"))?;
+        .ok_or_else(|| Unread::Said(format!("its submission carries no {RECOMMENDATION}")))?;
     fn safe(v: &Value) -> Option<&str> {
         v.as_str().filter(|s| !s.is_empty() && !s.starts_with('-'))
     }
     let (Some(sub_id), Some(artifact_id)) = (safe(&sub["id"]), safe(&artifact["id"])) else {
-        return Err(format!("its {RECOMMENDATION} has no usable ids"));
+        return Err(format!("its {RECOMMENDATION} has no usable ids").into());
     };
-    let got = cli(
+    let got = read(
         tm,
         &[
             "task",
@@ -1019,25 +1118,39 @@ fn download(
             "--artifact",
             artifact_id,
         ],
-        None,
         limit,
     )
-    .map_err(|r| format!("downloading {RECOMMENDATION} failed: {}", r.message))?;
+    .map_err(|r| {
+        if transient(&r) {
+            Unread::Down(r)
+        } else {
+            Unread::Said(format!(
+                "downloading {RECOMMENDATION} failed: {}",
+                r.message
+            ))
+        }
+    })?;
     got["content"]
         .as_str()
         .map(str::to_string)
-        .ok_or(format!("the download of {RECOMMENDATION} has no content"))
+        .ok_or_else(|| Unread::Said(format!("the download of {RECOMMENDATION} has no content")))
 }
 
 /// One round's recommendation as the loop reads it: its verdict (stated, or a full payout's
 /// accept and an empty one's reject), findings, resolved ids and rationale. The reviewer wrote
 /// every field.
-fn round_entry(tm: &TaskMarket, review_task: &str, sub: &Value, limit: Duration) -> Value {
+fn round_entry(
+    tm: &TaskMarket,
+    review_task: &str,
+    sub: &Value,
+    limit: Duration,
+) -> Result<Value, Refusal> {
     let mut entry = json!({"reviewer": sub["workerAddress"], "review_submission": sub["id"]});
-    let read = download(tm, review_task, sub, limit).and_then(|text| {
-        serde_json::from_str::<Value>(&text)
-            .map_err(|e| format!("{RECOMMENDATION} isn't JSON: {e}"))
-    });
+    let read = match download(tm, review_task, sub, limit) {
+        Ok(text) => serde_json::from_str::<Value>(&text)
+            .map_err(|e| format!("{RECOMMENDATION} isn't JSON: {e}")),
+        Err(u) => Err(u.said()?),
+    };
     match read {
         Ok(doc) => {
             let paid = doc["payout"].as_array().is_some_and(|p| !p.is_empty());
@@ -1051,7 +1164,7 @@ fn round_entry(tm: &TaskMarket, review_task: &str, sub: &Value, limit: Duration)
         }
         Err(why) => entry["unread"] = json!(why),
     }
-    entry
+    Ok(entry)
 }
 
 /// A delivery's `revision_response` artifact, the worker's reply item by item to the findings it
@@ -1095,7 +1208,7 @@ fn loop_rounds(
         if let Some(t) = task {
             let (_, subs) = task_and_entries(tm, t, limit)?;
             for sub in subs.iter().filter(|s| s["rejectedAt"].is_null()) {
-                reviews.push(round_entry(tm, t, sub, limit));
+                reviews.push(round_entry(tm, t, sub, limit)?);
             }
         }
         let reviewed = deliveries.get(i);
@@ -1196,8 +1309,9 @@ fn panel_review(
         // Any entry, rejected or not, disqualifies, as for a single reviewer.
         let entered = work_subs.iter().any(|s| mine(&w, s));
         let read = match (latest, r.review.as_deref()) {
-            (Some(s), Some(task)) => recommendation(tm, task, s, limit).and_then(|p| {
-                match p
+            (Some(s), Some(task)) => match recommendation(tm, task, s, limit) {
+                Err(u) => Err(u.said()?),
+                Ok(p) => match p
                     .iter()
                     .find(|(id, _)| !work_subs.iter().any(|s| s["id"] == id.as_str()))
                 {
@@ -1205,8 +1319,8 @@ fn panel_review(
                         Err(format!("it names {id}, which isn't an entry on the work"))
                     }
                     None => Ok(p),
-                }
-            }),
+                },
+            },
             _ => Err("it delivered no review".to_string()),
         };
         let (pairs, no_vote) = match read {
@@ -1221,7 +1335,7 @@ fn panel_review(
             "reviewer": wallet, "review_submission": latest.map(|s| s["id"].clone()),
             "verdict": verdict, "submission": submission, "no_vote": no_vote,
             "winners": pairs.as_deref().map(winners), "entered": entered,
-            "trust": trust_of(tm, wallet, limit)?,
+            "trust": trust_or_unread(tm, wallet, limit)?,
         }));
     }
     let agreement = votes
@@ -1316,7 +1430,7 @@ fn collect_payout(tm: &TaskMarket, r: &Run, limit: Duration) -> Reply {
     let Some(work) = &r.work else {
         return Err(Refusal::new("the workflow run has no work task"));
     };
-    let task = cli(tm, &["task", "get", work], None, limit)?;
+    let task = read(tm, &["task", "get", work], limit)?;
     Ok(json!({
         "state": state_of(&task)?, "deliverable": null, "submissions": [], "review": null,
         "payout": payout(&task, token(&tm.network)?), "reviewer_trust": null,
@@ -1388,7 +1502,7 @@ fn collect_work(tm: &TaskMarket, run: &str, r: Run, request: &Value, limit: Dura
             .map(str::to_string)
     });
     let reviewer_trust = match read {
-        Some(rv) => trust_of(tm, &rv, limit)?,
+        Some(rv) => trust_or_unread(tm, &rv, limit)?,
         None => Value::Null,
     };
     let won = review["submission"]
@@ -1485,7 +1599,7 @@ pub(super) fn confirm(tm: &TaskMarket, run: &str, request: &Value, limit: Durati
             })
         }
     }
-    let task = cli(tm, &["task", "get", &work], None, limit)?;
+    let task = read(tm, &["task", "get", &work], limit)?;
     let paid = payout(&task, token(&tm.network)?);
     Ok(json!({
         "state": state_of(&task)?,
@@ -1765,7 +1879,7 @@ pub(super) fn cancel(tm: &TaskMarket, run: &str, request: &Value, limit: Duratio
             )?;
         }
     }
-    let after = read_run(tm, run, request, limit)?;
+    let after = run_of_view(cli(tm, &["workflow", "status", run], None, limit)?, request)?;
     let fresh: Vec<&String> = after
         .works
         .iter()

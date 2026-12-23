@@ -212,7 +212,8 @@ pub(crate) fn validate(doc: &Value) -> Vec<String> {
 
 /// Replaces `path` with `doc` (indent 2, newline) through a temporary file.
 pub(crate) fn atomic_write(path: &Path, doc: &Value) -> Result<()> {
-    let tmp = path.with_extension("json.tmp");
+    // Each writer its own temporary file, so two concurrent writers never publish each other's.
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
     let text = format!("{}\n", crate::messages::indented(doc, 2));
     std::fs::write(&tmp, text)
         .and_then(|()| std::fs::rename(&tmp, path))
@@ -537,6 +538,26 @@ pub(super) fn run(sys: &dyn Sys, ctx: &Ctx, a: &Args) -> std::result::Result<(),
     }
 }
 
+/// The page addresses `status init` recorded on this machine, by scope.
+pub(crate) fn recorded_origins() -> std::collections::BTreeMap<String, Vec<String>> {
+    let dirs =
+        crate::paths::state_root().and_then(|r| std::fs::read_dir(r).map_err(|e| e.to_string()));
+    dirs.into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let text = std::fs::read_to_string(e.path().join(".orch.json")).ok()?;
+            let v: Value = serde_json::from_str(&text).ok()?;
+            // A page set up before origins were recorded has only its URL.
+            let origins: Vec<String> = match v.get("origins").and_then(Value::as_array) {
+                Some(o) => o.iter().filter_map(Value::as_str).map(Into::into).collect(),
+                None => vec![v.get("url")?.as_str()?.trim_end_matches('/').to_string()],
+            };
+            Some((e.file_name().into_string().ok()?, origins))
+        })
+        .collect()
+}
+
 /// The origins the unit serves, the page's URL and a note: explicit `--origin`s, else the ones
 /// recorded, else the https URL devbox-serve prints. Never empty, since the server won't start
 /// without one.
@@ -606,12 +627,11 @@ fn init(
     };
     let (origins, url, note) = resolve_origins(sys, st, port, origin)?;
     std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+    // An older engine linked its page template here; podio serve draws the page itself.
     let link = d.join("index.html");
-    if link.symlink_metadata().is_ok() {
+    if link.is_symlink() {
         std::fs::remove_file(&link).map_err(|e| format!("{}: {e}", link.display()))?;
     }
-    let page = super::kit_dir()?.join("status-page/index.html");
-    symlink(&page, &link).map_err(|e| format!("{}: {e}", link.display()))?;
     let status = d.join("status.json");
     if !status.exists() {
         atomic_write(
@@ -629,16 +649,6 @@ fn init(
     }
     out(&shown);
     Ok(())
-}
-
-#[cfg(unix)]
-fn symlink(target: &Path, link: &Path) -> std::io::Result<()> {
-    std::os::unix::fs::symlink(target, link)
-}
-
-#[cfg(not(unix))]
-fn symlink(target: &Path, link: &Path) -> std::io::Result<()> {
-    std::fs::copy(target, link).map(|_| ())
 }
 
 #[cfg(test)]

@@ -25,7 +25,9 @@ pub(crate) fn call(tm: &TaskMarket, verb: Verb, request: &Value, limit: Duration
         (Verb::Dispatch, _) if tm.project.is_some() => workflow::dispatch(tm, request, limit),
         (Verb::Dispatch, _) => dispatch(tm, request, limit),
         (Verb::Status, Some(run)) => workflow::status(tm, run, request, limit),
-        (Verb::Collect, Some(run)) => workflow::collect(tm, run, request, limit),
+        (Verb::Collect, Some(run)) => {
+            workflow::collect(tm, run, request, limit).map_err(unreachable_at_collect)
+        }
         (Verb::Confirm, Some(run)) => workflow::confirm(tm, run, request, limit),
         (Verb::Cancel, Some(run)) => workflow::cancel(tm, run, request, limit),
         (Verb::Revise, Some(_)) => Err(Refusal::new(
@@ -33,7 +35,9 @@ pub(crate) fn call(tm: &TaskMarket, verb: Verb, request: &Value, limit: Duration
         )),
         (Verb::AcceptReview, Some(run)) => workflow::accept_review(tm, run, request, limit),
         (Verb::Status, None) => status(tm, handle(request)?, limit),
-        (Verb::Collect, None) => collect(tm, handle(request)?, limit),
+        (Verb::Collect, None) => {
+            collect(tm, handle(request)?, limit).map_err(unreachable_at_collect)
+        }
         (Verb::Confirm, None) => confirm(tm, request, limit),
         (Verb::Cancel, None) => cancel(tm, request, limit),
         (Verb::Revise, None) => revise(tm, request, limit),
@@ -41,6 +45,27 @@ pub(crate) fn call(tm: &TaskMarket, verb: Verb, request: &Value, limit: Duration
             "only a project workflow's review step is accepted by podio; a plain task has none",
         )),
     }
+}
+
+/// A collect that couldn't reach the market after its retries, as a retryable refusal.
+fn unreachable_at_collect(r: Refusal) -> Refusal {
+    if !transient(&r) {
+        return r;
+    }
+    Refusal {
+        message: format!("the market couldn't be reached: {}", r.message),
+        detail: with_reason(r.detail),
+    }
+}
+
+fn with_reason(detail: Value) -> Value {
+    let mut o = match detail {
+        Value::Object(o) => o,
+        Value::Null => Map::new(),
+        body => Map::from_iter([("body".to_string(), body)]),
+    };
+    o.insert("reason".into(), json!(super::review::MARKET_UNREACHABLE));
+    Value::Object(o)
 }
 
 fn run_of(request: &Value) -> Option<&str> {
@@ -444,7 +469,7 @@ fn market(task: &Value) -> Value {
 }
 
 fn status(tm: &TaskMarket, handle: &str, limit: Duration) -> Reply {
-    let task = cli(tm, &["task", "get", handle], None, limit)?;
+    let task = read(tm, &["task", "get", handle], limit)?;
     let state = state_of(&task)?;
     Ok(json!({"state": state, "next": next(state), "market": market(&task)}))
 }
@@ -489,23 +514,20 @@ fn winner(task: &Value, subs: &[Value]) -> Option<String> {
 
 /// The task's evaluator wallet, when one is assigned (the zero address is none).
 fn evaluator(task: &Value) -> Option<&str> {
-    task["evaluator"]
-        .as_str()
+    named_evaluator(&task["evaluator"])
+}
+
+fn named_evaluator(v: &Value) -> Option<&str> {
+    v.as_str()
         .filter(|e| !e.is_empty() && !e.trim_start_matches("0x").bytes().all(|b| b == b'0'))
 }
 
+/// Who gave the verdict: the market clears a task's evaluator once a rejection is final, and keeps it
+/// in the verdict record.
 fn effective_evaluator(task: &Value) -> Option<&str> {
     evaluator(task)
-        .or_else(|| {
-            task["verdictRecord"]["evaluator"]
-                .as_str()
-                .filter(|e| !e.is_empty() && !e.trim_start_matches("0x").bytes().all(|b| b == b'0'))
-        })
-        .or_else(|| {
-            task["strategy"]["evaluator"]
-                .as_str()
-                .filter(|e| !e.is_empty() && !e.trim_start_matches("0x").bytes().all(|b| b == b'0'))
-        })
+        .or_else(|| named_evaluator(&task["verdictRecord"]["evaluator"]))
+        .or_else(|| named_evaluator(&task["strategy"]["evaluator"]))
 }
 
 /// Task Market's review step is the task's evaluator: its verdict, and the submission the award
@@ -532,8 +554,14 @@ fn finality(task: &Value) -> Value {
         return Value::Null;
     }
     let clock = |s: &str| crate::records::clock::parse(s);
-    let deadline = task["appealDeadline"].as_str().filter(|s| !s.is_empty())
-        .or_else(|| task["verdictRecord"]["appealDeadline"].as_str().filter(|s| !s.is_empty()));
+    let deadline = task["appealDeadline"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            task["verdictRecord"]["appealDeadline"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+        });
     let window = task["appealWindow"].as_i64();
     let verdict_at = deadline
         .and_then(clock)
@@ -551,7 +579,9 @@ fn finality(task: &Value) -> Value {
     });
     let finalized =
         (task["status"] == "completed" && task["phase"] == "resolved" && settled.is_some())
-        || (task["status"] == "cancelled" && task["phase"] == "resolved" && task["verdictType"] == "REJECT");
+            || (task["status"] == "cancelled"
+                && task["phase"] == "resolved"
+                && task["verdictType"] == "REJECT");
     let passed = deadline
         .and_then(clock)
         .is_some_and(|d| crate::records::clock::now_secs() >= d);
@@ -572,7 +602,7 @@ fn finality(task: &Value) -> Value {
 /// `trackRecord`, rating out of 5 and null while too few requesters rated it. Null when the
 /// market reports no `trackRecord`, so the floor isn't shown to be met.
 fn trust_of(tm: &TaskMarket, reviewer: &str, limit: Duration) -> Reply {
-    let stats = cli(tm, &["agents", "get", reviewer], None, limit)?;
+    let stats = read(tm, &["agents", "get", reviewer], limit)?;
     let record = &stats["trackRecord"];
     let Some(completed_jobs) = record["completedJobs"].as_u64() else {
         return Ok(Value::Null);
@@ -592,14 +622,99 @@ fn trust_of(tm: &TaskMarket, reviewer: &str, limit: Duration) -> Reply {
     }))
 }
 
+/// The waits between the three tries of a market read.
+const MARKET_READ_BACKOFF: [Duration; 2] = [Duration::from_millis(250), Duration::from_millis(750)];
+
+/// The commands that only read the market; anything else is never tried again.
+const READS: [&[&str]; 6] = [
+    &["agents", "get"],
+    &["task", "get"],
+    &["task", "submissions"],
+    &["workflow", "status"],
+    &["workflow", "payout", "list"],
+    &["task", "download"],
+];
+
+fn is_read(args: &[&str]) -> bool {
+    READS.iter().any(|r| args.starts_with(r))
+}
+
+/// One market read, tried again while the market can't be reached; a write runs once.
+fn read(tm: &TaskMarket, args: &[&str], limit: Duration) -> Reply {
+    if !is_read(args) {
+        return cli(tm, args, None, limit);
+    }
+    retried(&MARKET_READ_BACKOFF, || cli(tm, args, None, limit))
+}
+
+/// `read`, tried again after each wait in `backoff` while the market can't be reached; a timeout
+/// isn't tried again, so a stats read never waits more than one limit.
+fn retried(backoff: &[Duration], mut read: impl FnMut() -> Reply) -> Reply {
+    let mut waits = backoff.iter();
+    loop {
+        match read() {
+            Err(r) if unreachable(&r) => match waits.next() {
+                Some(w) => std::thread::sleep(*w),
+                None => return Err(r),
+            },
+            done => return done,
+        }
+    }
+}
+
+/// A transport error or a 5xx: `detail.status`, or a status in an anchored form such as
+/// `(502)`, `status 502` or `"code":502`, never a bare number that could be an amount or an
+/// address.
+fn unreachable(r: &Refusal) -> bool {
+    static STATUS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r#"(?i)(failed \((5\d\d|429)\)|status(?: code)?:? (5\d\d|429)\b|"code":\s*(5\d\d|429)\b)"#,
+        )
+            .expect("a valid pattern")
+    });
+    let m = r.message.to_ascii_lowercase();
+    r.detail["status"]
+        .as_u64()
+        .is_some_and(|s| s == 429 || (500..600).contains(&s))
+        || STATUS.is_match(&r.message)
+        || [
+            "bad gateway",
+            "too many requests",
+            "service unavailable",
+            "gateway timeout",
+            "application failed to respond",
+            "econnreset",
+            "econnrefused",
+            "etimedout",
+            "fetch failed",
+            "network error",
+        ]
+        .iter()
+        .any(|k| m.contains(k))
+}
+
+/// A failure to reach the market rather than its answer: [`unreachable`], or a timeout.
+pub(crate) fn transient(r: &Refusal) -> bool {
+    unreachable(r) || r.message.contains("timed out")
+}
+
+/// [`trust_of`], or `{"unread": <error>}` when the market couldn't be reached, so the floor
+/// reads as unknown rather than unmet.
+pub(crate) fn trust_or_unread(tm: &TaskMarket, who: &str, limit: Duration) -> Reply {
+    match trust_of(tm, who, limit) {
+        Err(r) if transient(&r) => Ok(json!({ "unread": r.message })),
+        other => other,
+    }
+}
+
 /// `task get` and `task submissions` for one task.
 fn task_and_entries(
     tm: &TaskMarket,
     id: &str,
     limit: Duration,
 ) -> Result<(Value, Vec<Value>), Refusal> {
-    let task = cli(tm, &["task", "get", id], None, limit)?;
-    let page = cli(tm, &["task", "submissions", id], None, limit)?;
+    let task = read(tm, &["task", "get", id], limit)?;
+    let page = read(tm, &["task", "submissions", id], limit)?;
     let subs = match page {
         Value::Array(a) => a,
         Value::Object(ref o) => o
@@ -619,7 +734,7 @@ fn collect(tm: &TaskMarket, handle: &str, limit: Duration) -> Reply {
     let (submissions, deliverable) = entries(&subs, won.as_deref());
     let review = review_of(&task, won.as_deref());
     let reviewer_trust = match review["reviewer"].as_str() {
-        Some(reviewer) => trust_of(tm, reviewer, limit)?,
+        Some(reviewer) => trust_or_unread(tm, reviewer, limit)?,
         None => Value::Null,
     };
     let payout = payout(&task, token(&tm.network)?);
@@ -714,7 +829,7 @@ fn confirm(tm: &TaskMarket, request: &Value, limit: Duration) -> Reply {
     let key = request["idempotency_key"].as_str();
     // An evaluator's verdict pays the task once its appeal window closes (finalize-verdict is
     // permissionless), so podio never also accepts one.
-    let before = cli(tm, &["task", "get", handle], None, limit)?;
+    let before = read(tm, &["task", "get", handle], limit)?;
     if let Some(e) = evaluator(&before) {
         return Err(Refusal::new(format!(
             "task {handle} has evaluator {e}, whose verdict pays it; podio doesn't accept it"
@@ -734,7 +849,7 @@ fn confirm(tm: &TaskMarket, request: &Value, limit: Duration) -> Reply {
         key,
         limit,
     )?;
-    let task = cli(tm, &["task", "get", handle], None, limit)?;
+    let task = read(tm, &["task", "get", handle], limit)?;
     let payout = payout(&task, token(&tm.network)?);
     Ok(json!({
         "state": state_of(&task)?,
@@ -784,6 +899,150 @@ fn revise(tm: &TaskMarket, request: &Value, limit: Duration) -> Reply {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_live_evaluator_is_checked_against_the_named_one() {
+        use crate::tasks::review::{evaluator_named, EVALUATOR_NOT_NAMED};
+        let task: Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/evaluator-task-live.json"
+        ))
+        .unwrap();
+        let acted = review_of(&task, None)["reviewer"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let c = super::super::proof::Checks::default();
+        assert_eq!(
+            evaluator_named(&acted.to_ascii_lowercase(), &acted, &c),
+            Ok(())
+        );
+        assert_eq!(c.get("evaluator_named"), Some(true));
+        let other = "0x00000000000000000000000000000000000000e1";
+        let c = super::super::proof::Checks::default();
+        let r = evaluator_named(other, &acted, &c).unwrap_err();
+        assert_eq!(r.reason, EVALUATOR_NOT_NAMED);
+        assert!(
+            r.message.contains(&acted) && r.message.contains(other),
+            "{}",
+            r.message
+        );
+        assert_eq!(c.get("evaluator_named"), Some(false));
+    }
+
+    #[test]
+    fn a_stats_read_is_retried_only_while_the_market_is_unreachable() {
+        use std::cell::Cell;
+        let none = [Duration::ZERO; 2];
+        let tries = Cell::new(0);
+        let flaky = || {
+            tries.set(tries.get() + 1);
+            if tries.get() < 3 {
+                Err(Refusal::new(
+                    "taskmarket agents get: Request failed with status 502",
+                ))
+            } else {
+                Ok(json!({"ok": 1}))
+            }
+        };
+        assert_eq!(retried(&none, flaky).unwrap(), json!({"ok": 1}));
+        assert_eq!(tries.get(), 3);
+
+        tries.set(0);
+        let down = || {
+            tries.set(tries.get() + 1);
+            Err(Refusal::new("taskmarket agents get: timed out after 5s"))
+        };
+        let timed_out = retried(&none, down).unwrap_err();
+        assert_eq!(tries.get(), 1, "a timeout isn't tried again");
+        assert!(
+            transient(&timed_out),
+            "but it is still the market unreached"
+        );
+
+        tries.set(0);
+        let gone = || {
+            tries.set(tries.get() + 1);
+            Err(Refusal::new("taskmarket agents get: Bad Gateway"))
+        };
+        assert!(retried(&none, gone).is_err());
+        assert_eq!(tries.get(), 3, "three attempts in all");
+
+        tries.set(0);
+        let refused = || {
+            tries.set(tries.get() + 1);
+            Err(Refusal::new("taskmarket agents get: Agent not found (404)"))
+        };
+        assert!(retried(&none, refused).is_err());
+        assert_eq!(tries.get(), 1, "a 4xx answer isn't retried");
+
+        tries.set(0);
+        let unknown = || {
+            tries.set(tries.get() + 1);
+            Err(Refusal::new(
+                "taskmarket agents get 0xa512bc00000000000000000000000000000000e1: not found",
+            ))
+        };
+        assert!(retried(&none, unknown).is_err());
+        assert_eq!(tries.get(), 1, "a wallet's hex digits aren't a status");
+
+        for answer in [
+            "taskmarket agents get: no agent 0x5120000000000000000000000000000000000501",
+            "taskmarket agents get: rating 4.512 out of range",
+            "taskmarket agents get: reward 550 USDC is over the cap",
+            "taskmarket agents get: over the cap (550)",
+            "taskmarket agents get: can't run taskmarket: not found",
+            "taskmarket agents get printed no result: oops",
+        ] {
+            assert!(!transient(&Refusal::new(answer)), "{answer}");
+        }
+        for down in [
+            "taskmarket agents get: GET /api/agents/0xab failed (502): {\"status\":\"error\",\"code\":502,\"message\":\"Application failed to respond\"}",
+            "taskmarket agents get: GET /api/agents/0xab failed (429): Too Many Requests",
+            "taskmarket agents get: Request failed (503)",
+            "taskmarket agents get: Request failed with status code 500",
+            r#"taskmarket agents get: {"code":502,"message":"x"}"#,
+            "taskmarket agents get: Application failed to respond",
+        ] {
+            assert!(transient(&Refusal::new(down)), "{down}");
+        }
+        let mut with_status = Refusal::new("taskmarket agents get: failed");
+        with_status.detail = json!({"status": 504});
+        assert!(transient(&with_status));
+    }
+
+    #[test]
+    fn only_reads_are_retried() {
+        for read in [
+            vec!["agents", "get", "0xab"],
+            vec!["task", "get", "0xab"],
+            vec!["task", "submissions", "0xab"],
+            vec!["workflow", "status", "r"],
+            vec!["workflow", "payout", "list", "r"],
+        ] {
+            assert!(is_read(&read), "{read:?}");
+        }
+        for write in [
+            vec!["task", "submit", "0xab"],
+            vec!["task", "settle", "0xab"],
+            vec!["task", "accept", "0xab"],
+            vec!["task", "claim", "0xab"],
+            vec!["task", "request-revision", "0xab"],
+            vec!["workflow", "payout", "confirm", "p"],
+            vec!["workflow", "cancel", "r"],
+        ] {
+            assert!(!is_read(&write), "{write:?}");
+        }
+    }
+
+    #[test]
+    fn a_collect_that_cannot_reach_the_market_is_retryable() {
+        let down = unreachable_at_collect(Refusal::new("task get failed (502): x"));
+        assert_eq!(down.reason(), Some("market_unreachable"));
+        assert!(down.message.starts_with("the market couldn't be reached"));
+        let other = unreachable_at_collect(Refusal::new("no such task"));
+        assert_eq!(other.reason(), None);
+        assert_eq!(other.message, "no such task");
+    }
+
     #[test]
     fn a_live_finalized_evaluator_task_is_a_final_approve() {
         let task: Value = serde_json::from_str(include_str!(
@@ -1179,7 +1438,7 @@ esac
             "../../tests/fixtures/evaluator-task-resolved-reject.json"
         ))
         .unwrap();
-        
+
         let f = finality(&task);
         assert_eq!(
             (&f["final"], &f["finalized"]),
@@ -1187,7 +1446,7 @@ esac
             "{f}"
         );
         assert_eq!(f["appeal_deadline"], "2026-12-12T16:41:32.000Z", "{f}");
-        
+
         let review = review_of(&task, None);
         assert_eq!(
             (&review["verdict"], &review["reviewer"]),
@@ -1199,4 +1458,3 @@ esac
         );
     }
 }
-

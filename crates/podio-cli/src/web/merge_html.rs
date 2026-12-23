@@ -7,10 +7,21 @@ use serde_json::Value;
 
 use super::merge::{ready_step, when_green};
 use super::render::{esc, s};
-use crate::records::common::{is_set, py_str};
+use super::status::CHEVRON;
+use crate::records::common::{is_set, py_str, text};
 
 fn short(h: &str) -> &str {
     h.get(..7).unwrap_or(h)
+}
+
+/// What a card says when a new version undid the person's approval, until they act on it again.
+pub(super) fn reset(card: &Value) -> Option<String> {
+    let m = &card["merge"];
+    let acted = ["awaiting", "queued", "auto", "rate_limited"]
+        .iter()
+        .any(|k| m[*k].is_object() && m[*k]["head"] == m["head"]);
+    (m["reset"].is_object() && m["reset"]["head"] != m["head"] && !acted)
+        .then(|| "Your approval was reset by a new version. Tap again.".to_string())
 }
 
 fn list(v: &Value) -> Vec<String> {
@@ -88,6 +99,16 @@ fn via_label(v: &str) -> &str {
     }
 }
 
+/// "overridden by <login> past <checks>" for a PR merged past red checks.
+pub(super) fn overridden(item: &Value) -> Option<String> {
+    let o = item.get("overridden").filter(|o| o.is_object())?;
+    Some(format!(
+        "overridden by {} past {}",
+        s(o, "by"),
+        list(&o["red"]).join(", ")
+    ))
+}
+
 /// An action button the page script sends; `blocked` keeps it disabled after sign-in.
 fn button(
     card: &Value,
@@ -96,15 +117,17 @@ fn button(
     extra: &[(&str, &str)],
     blocked: bool,
 ) -> String {
-    let class = if extra.iter().any(|(k, _)| *k == "override") {
-        " merge-anyway"
+    let class = if extra.iter().any(|(k, _)| *k == "override-red") {
+        " uk-btn--danger override-red"
+    } else if extra.iter().any(|(k, _)| *k == "override") {
+        " uk-btn--danger"
     } else if action == "gate" {
         ""
     } else {
-        " go"
+        " uk-btn--go"
     };
     let mut b = format!(
-        "<button type=\"button\" class=\"act merge-btn{class}\" data-action=\"{}\" data-subject=\"{}\" data-card=\"{}\" data-todo=\"{}\" data-head=\"{}\"",
+        "<button type=\"button\" class=\"uk-btn act merge-btn{class}\" data-action=\"{}\" data-subject=\"{}\" data-card=\"{}\" data-todo=\"{}\" data-head=\"{}\"",
         esc(action),
         esc(s(card, "subject")),
         esc(s(card, "id")),
@@ -116,6 +139,9 @@ fn button(
     }
     if blocked {
         b.push_str(" data-blocked=\"1\"");
+    }
+    if super::inbox::risky(action, false) {
+        b.push_str(" data-risky=\"1\"");
     }
     let _ = write!(b, " disabled>{}</button>", esc(label));
     b
@@ -130,6 +156,13 @@ fn pr_detail(card: &Value) -> String {
     let class = s(card, "class");
     if !class.is_empty() {
         facts.push(format!("Class: {class}"));
+    }
+    let aw = &card["merge"]["awaiting"];
+    let stacked = text(c, "stacked")
+        .or_else(|| (aw["head"] == head).then(|| text(aw, "stacked")).flatten())
+        .unwrap_or_default();
+    if !stacked.is_empty() {
+        facts.push(format!("stacked on {stacked}"));
     }
     if d.is_object() {
         let n = d["changed_files"].as_i64().unwrap_or(0);
@@ -146,11 +179,14 @@ fn pr_detail(card: &Value) -> String {
     }
     let files = d["files"].as_array().filter(|f| !f.is_empty());
     if let Some(files) = files {
-        h.push_str("<details class=\"files\"><summary>Files</summary><ul>");
+        let _ = write!(
+            h,
+            "<details class=\"uk-disclosure files\"><summary>{CHEVRON}Files</summary><ul>"
+        );
         for f in files {
             let _ = write!(
                 h,
-                "<li><code>{}</code> +{} −{}</li>",
+                "<li><code class=\"uk-code-inline\">{}</code> +{} −{}</li>",
                 esc(s(f, "path")),
                 f["additions"].as_i64().unwrap_or(0),
                 f["deletions"].as_i64().unwrap_or(0)
@@ -166,7 +202,7 @@ fn pr_detail(card: &Value) -> String {
     }
     let _ = write!(
         h,
-        "<details class=\"diff\" data-todo=\"{}\" data-head=\"{}\"><summary>Diff at {}</summary><div class=\"diffbox\"></div></details></div>",
+        "<details class=\"uk-disclosure diff\" data-todo=\"{}\" data-head=\"{}\"><summary>{CHEVRON}Diff at {}</summary><div class=\"diffbox\"></div></details></div>",
         esc(&py_str(card.get("todo"))),
         esc(head),
         esc(short(head))
@@ -207,7 +243,7 @@ fn gate_list(card: &Value) -> String {
                     &[
                         ("gate", n),
                         ("op", "request"),
-                        ("arm", &format!("Tap again: post {n}'s trigger as you")),
+                        ("confirm", &format!("Tap again: post {n}'s trigger as you")),
                     ],
                     false
                 )
@@ -225,7 +261,7 @@ fn gate_list(card: &Value) -> String {
                         ("gate", n),
                         ("op", "skip"),
                         (
-                            "arm",
+                            "confirm",
                             &format!("Tap again to skip {n} for this head (logged)")
                         ),
                     ],
@@ -237,6 +273,15 @@ fn gate_list(card: &Value) -> String {
     }
     h.push_str("</ul></div>");
     h
+}
+
+fn held_stacked(a: &Value) -> String {
+    format!(
+        "Held by {} at {}: stacked on {}; merges after its base PR merges and GitHub retargets it.",
+        s(a, "by"),
+        s(a, "approved_at"),
+        s(a, "stacked")
+    )
 }
 
 fn blocking(card: &Value) -> Vec<String> {
@@ -321,9 +366,30 @@ pub(super) fn card(card: &Value) -> String {
             s(&m["auto_off"], "at"),
             s(&m["auto_off"], "why")
         )
+    } else if at_head("rate_limited") && is_set(m["rate_limited"].get("failed")) {
+        format!(
+            "Queued {} not done: {}",
+            s(&m["rate_limited"], "action"),
+            s(&m["rate_limited"], "failed")
+        )
     } else {
         String::new()
     };
+    if at_head("rate_limited") && !is_set(m["rate_limited"].get("failed")) {
+        let l = &m["rate_limited"];
+        let at = s(l, "retry_at");
+        h.push_str(&line(
+            "merge-status",
+            &format!(
+                "Queued: GitHub limit, retrying at {} ({} by {}, try {}).",
+                at.get(11..16).unwrap_or(at),
+                s(l, "action"),
+                s(l, "by"),
+                l["attempts"].as_u64().unwrap_or(1)
+            ),
+        ));
+        return h;
+    }
     let via = if at_head("queued") {
         "queue".to_string()
     } else if at_head("auto") {
@@ -397,7 +463,7 @@ pub(super) fn card(card: &Value) -> String {
             "approve-todo",
             &label,
             &[(
-                "arm",
+                "confirm",
                 &format!("Tap again to approve {what} as you (no merge)"),
             )],
             !(checked && !blocked && gated.is_empty()),
@@ -408,11 +474,52 @@ pub(super) fn card(card: &Value) -> String {
             line("merge-status", "Approve only: this card never merges.")
         });
         h.push_str(&waits("Approval"));
-        let _ = write!(h, "<div class=\"actions\">{b}</div>{err_line}");
+        let allow = always_allow(card);
+        let _ = write!(h, "<div class=\"actions\">{b}{allow}</div>{err_line}");
         return h;
     }
+    let red = list(&c["checks_red"]);
+    let red_line = (!red.is_empty()).then(|| {
+        line(
+            "merge-error checks-red",
+            &format!("checks red: {}", red.join(", ")),
+        )
+    });
+    let past_red = if checked
+        && card["override_ok"] != false
+        && !red.is_empty()
+        && !blocked
+        && gated.is_empty()
+        && list(&c["checks_running"]).is_empty()
+    {
+        let names = red.join(", ");
+        let tap = format!("Tap again to merge past {names}");
+        let b = button(
+            card,
+            "merge",
+            &format!("Override red checks: merge past {names}"),
+            &[
+                (
+                    "override-red",
+                    &serde_json::to_string(&red).unwrap_or_default(),
+                ),
+                ("confirm", &tap),
+            ],
+            false,
+        );
+        format!("<div class=\"actions\">{b}</div>")
+    } else {
+        String::new()
+    };
     let needs_approval = is_set(m.get("needs_approval")) || c["needs_approval"] == true;
-    let green = when_green(m, Some(c));
+    let pending_checks = list(&c["checks_running"]);
+    let running_only = checked
+        && !blocked
+        && gated.is_empty()
+        && red.is_empty()
+        && !pending_checks.is_empty()
+        && pending_checks.iter().all(|r| !r.ends_with(" (unread)"));
+    let green = when_green(m, Some(c)) || running_only;
     if needs_approval || green {
         let aw = if at_head("awaiting") {
             Some(&m["awaiting"])
@@ -433,6 +540,7 @@ pub(super) fn card(card: &Value) -> String {
                 "merge-error",
                 &format!("Approved by {}, not merged: {}", s(a, "by"), s(a, "failed")),
             ),
+            Some(a) if is_set(a.get("stacked")) => line("merge-status ok", &held_stacked(a)),
             Some(a) => {
                 let mut t = format!(
                     "Approved by {} at {}; merges when its checks are green.",
@@ -478,7 +586,10 @@ pub(super) fn card(card: &Value) -> String {
             h.push_str(&status);
         }
         h.push_str(&waits("Approval"));
-        if aw.is_none() || failed {
+        if let Some(r) = red_line.filter(|_| aw.is_none() || failed) {
+            h.push_str(&r);
+            h.push_str(&past_red);
+        } else if aw.is_none() || failed {
             let arm = format!(
                 "Tap again: {}{what} when green",
                 if needs_approval {
@@ -491,7 +602,7 @@ pub(super) fn card(card: &Value) -> String {
                 card,
                 "approve-merge",
                 &label,
-                &[("arm", &arm)],
+                &[("confirm", &arm)],
                 !(checked && !blocked && gated.is_empty()),
             );
             let _ = write!(h, "<div class=\"actions\">{b}</div>");
@@ -500,11 +611,12 @@ pub(super) fn card(card: &Value) -> String {
         return h;
     }
     let label = format!("Merge {what}");
+    let running = !list(&c["checks_running"]).is_empty();
     let main = button(
         card,
         "merge",
         &label,
-        &[("arm", &format!("Tap again to merge {what}"))],
+        &[("confirm", &format!("Tap again to merge {what}"))],
         !ready,
     );
     let mut unmet: Vec<(String, String)> = list(&c["waiting"])
@@ -534,9 +646,9 @@ pub(super) fn card(card: &Value) -> String {
             "Merge anyway (override)",
             &[
                 ("override", "1"),
-                ("arm", &format!("Tap again: merge with {} unmet", names.join(", "))),
+                ("confirm", &format!("Tap again: merge with {} unmet", names.join(", "))),
                 (
-                    "confirm",
+                    "prompt",
                     &format!(
                         "Merge {what} although {}?\n\nGitHub allows this only if your account may bypass the branch rules. The override is logged.",
                         confirm.join(", ")
@@ -549,9 +661,38 @@ pub(super) fn card(card: &Value) -> String {
         String::new()
     };
     h.push_str(&status);
+    if at_head("awaiting") {
+        let a = &m["awaiting"];
+        if is_set(a.get("failed")) {
+            h.push_str(&line(
+                "merge-error",
+                &format!("Not merged: {}", s(a, "failed")),
+            ));
+        } else if is_set(a.get("stacked")) {
+            h.push_str(&line("merge-status ok", &held_stacked(a)));
+        }
+    }
+    if let Some(r) = reset(card) {
+        h.push_str(&line("merge-error", &r));
+    }
+    let optional = list(&m["red_optional"]);
+    if !optional.is_empty() {
+        h.push_str(&line(
+            "muted",
+            &format!("Red, but not required: {}", optional.join(", ")),
+        ));
+    }
     h.push_str(&via_line);
     h.push_str(&waits("Merge"));
-    let _ = write!(h, "<div class=\"actions\">{main}{anyway}</div>{err_line}");
+    if let Some(r) = red_line {
+        h.push_str(&r);
+        h.push_str(&past_red);
+    } else if running {
+        h.push_str(&line("merge-status checks-running", "checks running"));
+    } else {
+        let _ = write!(h, "<div class=\"actions\">{main}{anyway}</div>");
+    }
+    h.push_str(&err_line);
     h
 }
 
@@ -620,10 +761,77 @@ pub(super) fn merge_all(doc: &Value) -> String {
     let n = items.len();
     let _ = write!(
         h,
-        "</ul><div class=\"actions\"><button type=\"button\" class=\"act merge-btn go\" data-action=\"merge-batch\" data-card=\"{}\" data-items=\"{}\" data-arm=\"Tap again to do these {n}\" disabled>Merge all ready ({n})</button><button type=\"button\" class=\"batch-cancel\" hidden>Cancel</button></div><p class=\"result\" role=\"status\"></p></div>",
+        "</ul><div class=\"actions\"><button type=\"button\" class=\"uk-btn uk-btn--go act merge-btn\" data-action=\"merge-batch\" data-card=\"{}\" data-items=\"{}\" data-arm=\"Tap again to do these {n}\" disabled>Merge all ready ({n})</button><button type=\"button\" class=\"uk-btn batch-cancel\" hidden>Cancel</button></div><p class=\"result\" role=\"status\"></p></div>",
         esc(s(bar, "card")),
         esc(&Value::Array(items.clone()).to_string())
     );
+    h
+}
+
+/// "Always allow" for an Approve card whose class may have a rule: the first tap shows the exact
+/// rule it saves, the second saves it with a fresh passkey step-up.
+fn always_allow(card: &Value) -> String {
+    let a = &card["allow"];
+    let (Some(key), Some(rule)) = (text(a, "key"), text(a, "rule")) else {
+        return String::new();
+    };
+    format!(
+        "<button type=\"button\" class=\"uk-btn uk-btn--quiet act merge-btn allow-btn\" data-action=\"allow\" data-subject=\"{}\" data-key=\"{}\" data-rule=\"{}\" data-arm=\"Tap again to save this rule\" disabled>Always allow</button><p class=\"merge-status allow-rule\" hidden>Saves the rule: <code>{}</code></p>",
+        esc(s(card, "subject")),
+        esc(key),
+        esc(rule),
+        esc(rule)
+    )
+}
+
+/// Each Approve-all bar: the Approve cards that share one policy, the policy itself, and the
+/// kit's hold-to-confirm button, which posts the exact list the bar shows.
+pub(super) fn approve_all(doc: &Value) -> String {
+    let mut h = String::new();
+    for bar in doc["approve_all"].as_array().into_iter().flatten() {
+        let Some(items) = bar["items"].as_array().filter(|i| i.len() >= 2) else {
+            continue;
+        };
+        let policy = s(bar, "policy");
+        let n = items.len();
+        let _ = write!(
+            h,
+            "<uk-batch-approval class=\"uk-batch approve-batch\" pattern=\"{p}\"><p class=\"uk-batch__summary\">Approve these <span data-count>{n}</span> under one policy</p><p class=\"uk-batch__pattern\">Policy: <code>{p}</code></p><ul class=\"uk-batch__items\">",
+            p = esc(policy)
+        );
+        for it in items {
+            let todo = py_str(it.get(0));
+            let head = it[1].as_str().unwrap_or_default();
+            let c = doc["cards"]
+                .as_array()
+                .and_then(|cs| cs.iter().find(|c| py_str(c.get("todo")) == todo));
+            let (name, title, cost) = c.map_or_else(
+                || (String::new(), String::new(), String::new()),
+                |c| {
+                    (
+                        pr_name(s(&c["merge"], "url")),
+                        s(c, "title").to_string(),
+                        super::approvals::cost_line(c),
+                    )
+                },
+            );
+            let _ = write!(
+                h,
+                "<li class=\"uk-batch__item\" data-id=\"{}\"><label><input type=\"checkbox\" checked disabled> {} {} at {}</label>{cost}</li>",
+                esc(&todo),
+                esc(&name),
+                esc(&title),
+                esc(short(head))
+            );
+        }
+        let _ = write!(
+            h,
+            "</ul><div class=\"uk-batch__actions\"><uk-hold-button duration=\"1500\"><button type=\"button\" class=\"uk-btn uk-btn--go act merge-btn\" data-action=\"approve-batch\" data-card=\"{}\" data-policy=\"{}\" data-items=\"{}\" data-arm=\"Tap again to approve these {n}\" disabled>Hold to approve all {n}</button></uk-hold-button></div><p class=\"result\" role=\"status\"></p></uk-batch-approval>",
+            esc(s(bar, "card")),
+            esc(policy),
+            esc(&Value::Array(items.clone()).to_string())
+        );
+    }
     h
 }
 
@@ -639,7 +847,10 @@ mod tests {
     #[test]
     fn merge_button_carries_go() {
         let h = button(&card(), "merge", "Merge", &[], false);
-        assert!(h.contains("class=\"act merge-btn go\""), "{h}");
+        assert!(
+            h.contains("class=\"uk-btn act merge-btn uk-btn--go\""),
+            "{h}"
+        );
         assert!(!h.contains("merge-anyway"), "{h}");
     }
 
@@ -652,14 +863,33 @@ mod tests {
             &[("override", "1")],
             false,
         );
-        assert!(h.contains("class=\"act merge-btn merge-anyway\""), "{h}");
+        assert!(
+            h.contains("class=\"uk-btn act merge-btn uk-btn--danger\""),
+            "{h}"
+        );
         assert!(!h.contains(" go"), "{h}");
+    }
+
+    #[test]
+    fn merge_buttons_are_risky_and_gate_buttons_are_not() {
+        for (action, extra) in [
+            ("merge", vec![]),
+            ("merge", vec![("override-red", "[]")]),
+            ("merge", vec![("override", "1")]),
+            ("approve-merge", vec![]),
+            ("approve-todo", vec![]),
+        ] {
+            let h = button(&card(), action, "x", &extra, false);
+            assert!(h.contains("data-risky=\"1\""), "{action}: {h}");
+        }
+        let g = button(&card(), "gate", "Request", &[("gate", "ci")], false);
+        assert!(!g.contains("data-risky"), "{g}");
     }
 
     #[test]
     fn gate_button_carries_neither_class() {
         let h = button(&card(), "gate", "Request", &[("gate", "ci")], false);
-        assert!(h.contains("class=\"act merge-btn\""), "{h}");
+        assert!(h.contains("class=\"uk-btn act merge-btn\""), "{h}");
         assert!(!h.contains(" go"), "{h}");
         assert!(!h.contains("merge-anyway"), "{h}");
     }

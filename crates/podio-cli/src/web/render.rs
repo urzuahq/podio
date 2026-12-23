@@ -7,7 +7,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde_json::Value;
 
-use super::status;
+use super::status::{self, CHEVRON};
 use crate::records::clock;
 use crate::records::common::py_str;
 use crate::records::tz::Zone;
@@ -99,7 +99,7 @@ fn link_label(url: &str, label: &str) -> String {
 
 /// Minutes a card should take, for "Quickest first": a decision 1, one click 0, a size read as a
 /// duration, anything else last.
-fn minutes(card: &Value) -> i64 {
+pub(super) fn minutes(card: &Value) -> i64 {
     if s(card, "kind") == "decision" {
         return 1;
     }
@@ -130,29 +130,39 @@ fn actions_list(card: &Value) -> impl Iterator<Item = &str> {
         .filter_map(Value::as_str)
 }
 
-fn one_click(card: &Value) -> bool {
+pub(super) fn one_click(card: &Value) -> bool {
     actions_list(card).any(|a| matches!(a, "accept" | "apply" | "approve"))
         || super::merge::ready_step(card).is_some()
 }
 
-fn informational(card: &Value) -> bool {
+pub(super) fn informational(card: &Value) -> bool {
     s(card, "kind") == "stale"
 }
 
 fn button(action: &str, card: &Value, label: &str, extra: &[(&str, &str)]) -> String {
-    let go = if matches!(action, "accept" | "apply" | "approve") {
-        " go"
-    } else {
+    let two_tap = matches!(action, "answer" | "accept" | "apply" | "approve");
+    // A card's replies are equals; the row's button is the recommended one.
+    let tone = if action == "answer" {
         ""
+    } else {
+        super::inbox::tone(action)
+    };
+    let confirm = if two_tap {
+        format!(" data-confirm=\"{}\"", esc(&format!("Tap again: {label}")))
+    } else {
+        String::new()
     };
     let mut b = format!(
-        "<button type=\"button\" class=\"act{go}\" data-action=\"{}\" data-subject=\"{}\" data-card=\"{}\"",
+        "<button type=\"button\" class=\"uk-btn act{tone}\"{confirm} data-action=\"{}\" data-subject=\"{}\" data-card=\"{}\"",
         esc(action),
         esc(s(card, "subject")),
         esc(s(card, "id"))
     );
     for (k, v) in extra {
         let _ = write!(b, " data-{k}=\"{}\"", esc(v));
+    }
+    if super::inbox::risky(action, s(card, "category") == "policy") {
+        b.push_str(" data-risky=\"1\"");
     }
     let _ = write!(b, " disabled>{}</button>", esc(label));
     b
@@ -170,15 +180,29 @@ fn steps_html(card: &Value) -> String {
         return String::new();
     }
     let mut h = String::from("<div class=\"stepbox\">");
-    if steps.iter().filter(|t| is_command(t)).count() > 1 {
-        h.push_str("<button type=\"button\" class=\"copy-all\">Copy all commands</button>");
+    let cmds: Vec<&str> = steps
+        .iter()
+        .filter(|t| is_command(t))
+        .map(|t| command_of(t))
+        .collect();
+    if cmds.len() > 1 {
+        let all = cmds
+            .iter()
+            .map(|c| format!("{{ {c}\n}}"))
+            .collect::<Vec<_>>()
+            .join(" &&\n");
+        let _ = write!(
+            h,
+            "<button type=\"button\" class=\"uk-btn copy-all\" data-copy=\"{}\">Copy all commands</button>",
+            esc(&all)
+        );
     }
     h.push_str("<ol class=\"steps\">");
     for st in &steps {
         if is_command(st) {
             let _ = write!(
                 h,
-                "<li><div class=\"cmd\"><pre><code>{}</code></pre><button type=\"button\" class=\"copy\" title=\"Copy command\">Copy</button></div></li>",
+                "<li><div class=\"cmd\"><div class=\"uk-codeblock\"><pre><code>{0}</code></pre></div><button type=\"button\" class=\"uk-btn copy\" data-copy=\"{0}\" title=\"Copy command\">Copy</button></div></li>",
                 esc(command_of(st))
             );
         } else {
@@ -200,20 +224,24 @@ fn by_hand_html(card: &Value) -> String {
     if !is_one_click_record(card) || steps.is_empty() {
         return String::new();
     }
-    format!("<details class=\"by-hand\"><summary>Or do it by hand</summary>{steps}</details>")
+    format!("<details class=\"uk-disclosure by-hand\"><summary>{CHEVRON}Or do it by hand</summary>{steps}</details>")
 }
 
 /// A skill decision's facts, from its recorded policy and the files, never its editable text.
 fn skill_html(f: &Value) -> String {
     let mut h = String::from("<div class=\"skill\">");
     let pre = |h: &mut String, label: &str, t: &str| {
-        let _ = write!(h, "<p><b>{label}:</b></p><pre>{}</pre>", esc(t));
+        let _ = write!(
+            h,
+            "<p><b>{label}:</b></p><pre class=\"uk-code\">{}</pre>",
+            esc(t)
+        );
     };
     let v = |k: &str| py_str(f.get(k));
     if s(f, "kind") == "launch" {
         let _ = write!(
             h,
-            "<p><b>Launch:</b> a domain with the {} skill v{} (files {}, launch {})</p><p><b>Project:</b> <code>{}</code> · <b>Roster:</b> {} · <b>Vars:</b> <code>{}</code></p>",
+            "<p><b>Launch:</b> a domain with the {} skill v{} (files {}, launch {})</p><p><b>Project:</b> <code class=\"uk-code-inline\">{}</code> · <b>Roster:</b> {} · <b>Vars:</b> <code class=\"uk-code-inline\">{}</code></p>",
             esc(&v("skill")),
             esc(&v("version")),
             esc(v("hash").get(..12).unwrap_or("")),
@@ -225,7 +253,7 @@ fn skill_html(f: &Value) -> String {
         if let Some(start) = f.get("start").filter(|x| x.is_object()) {
             let _ = write!(
                 h,
-                "<p><b>Start:</b> <code>{}</code></p>",
+                "<p><b>Start:</b> <code class=\"uk-code-inline\">{}</code></p>",
                 esc(&start.to_string())
             );
         }
@@ -271,6 +299,7 @@ fn body_of(card: &Value) -> String {
     if let Some(f) = card.get("skill").filter(|f| f.is_object()) {
         h.push_str(&skill_html(f));
     }
+    let mut prose = String::new();
     for (k, label) in [
         ("what", "What"),
         ("why", "Why"),
@@ -280,11 +309,14 @@ fn body_of(card: &Value) -> String {
         let t = s(card, k);
         if !t.is_empty() {
             if label.is_empty() {
-                let _ = write!(h, "<p>{}</p>", esc(t));
+                let _ = write!(prose, "<p>{}</p>", esc(t));
             } else {
-                let _ = write!(h, "<p><b>{label}:</b> {}</p>", esc(t));
+                let _ = write!(prose, "<p><b>{label}:</b> {}</p>", esc(t));
             }
         }
+    }
+    if !prose.is_empty() {
+        let _ = write!(h, "<div class=\"uk-prose\">{prose}</div>");
     }
     if let Some(req) = card
         .get("requires")
@@ -295,7 +327,7 @@ fn body_of(card: &Value) -> String {
         for r in req {
             let _ = write!(
                 h,
-                "<li><code>{}</code> <span class=\"muted\">{}</span></li>",
+                "<li><code class=\"uk-code-inline\">{}</code> <span class=\"muted\">{}</span></li>",
                 esc(s(r, "path")),
                 esc(s(r, "pattern"))
             );
@@ -363,7 +395,10 @@ fn diff_html(patch: &str) -> String {
         .split('\n')
         .collect();
     let long = lines.len() > DIFF_SHOWN;
-    let mut h = format!("<pre class=\"diff{}\">", if long { " long" } else { "" });
+    let mut h = format!(
+        "<div class=\"uk-codeblock\"><pre class=\"diff{}\">",
+        if long { " long" } else { "" }
+    );
     for l in &lines {
         let _ = write!(
             h,
@@ -372,9 +407,9 @@ fn diff_html(patch: &str) -> String {
             if l.is_empty() { " ".into() } else { esc(l) }
         );
     }
-    h.push_str("</pre>");
+    h.push_str("</pre></div>");
     if long {
-        h.push_str("<button type=\"button\" class=\"show-all\">Show all</button>");
+        h.push_str("<button type=\"button\" class=\"uk-btn show-all\">Show all</button>");
     }
     h
 }
@@ -399,7 +434,11 @@ fn apply_html(card: &Value, ap: &Value) -> String {
         String::new()
     } else {
         let short: String = head.chars().take(7).collect();
-        format!(" at <code title=\"{}\">{}</code>", esc(head), esc(&short))
+        format!(
+            " at <code class=\"uk-code-inline\" title=\"{}\">{}</code>",
+            esc(head),
+            esc(&short)
+        )
     };
     let new = if check["new_branch"] == Value::Bool(true) {
         " <span class=\"new-branch\">(a new branch from the default branch)</span>"
@@ -410,14 +449,61 @@ fn apply_html(card: &Value, ap: &Value) -> String {
         .as_array()
         .into_iter()
         .flatten()
-        .map(|f| format!("<li><code>{}</code></li>", esc(&py_str(Some(f)))))
+        .map(|f| {
+            format!(
+                "<li><code class=\"uk-code-inline\">{}</code></li>",
+                esc(&py_str(Some(f)))
+            )
+        })
         .collect();
     format!(
-        "<p class=\"muted\">Applies to <code>{}</code>{at}{new}:</p><ul class=\"files\">{}</ul>{}{}",
-        esc(s(ap, "branch")),
+        "{}<p class=\"muted\">Applies to <code class=\"uk-code-inline\">{}</code>{at}{new}:</p><ul class=\"files\">{}</ul>{}{}",
+        judge_html(&ap["judge"]),
+        esc(&match s(ap, "github") {
+            "" => s(ap, "branch").to_string(),
+            repo => format!("{repo}:{}", s(ap, "branch")),
+        }),
         files.join(""),
         diff_html(s(ap, "patch")),
         last_try(check)
+    )
+}
+
+/// What the repo's Apply judge said, first on the card: why it escalated to the person, or (in
+/// shadow mode) that it would have applied the patch itself.
+fn judge_html(j: &Value) -> String {
+    let Some(kind) = j.get("kind").and_then(Value::as_str) else {
+        return String::new();
+    };
+    let shadow = s(j, "mode") == "shadow";
+    let head = match kind {
+        "allow" if shadow => {
+            "The judge would allow this (shadow: it still waits on you)".to_string()
+        }
+        "allow" => "The judge allowed this, but applying it failed".to_string(),
+        "pending" => "The page is asking the judge about this".to_string(),
+        _ => "The judge escalated this to you".to_string(),
+    };
+    let mut reasons: Vec<String> = j["reasons"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|r| format!("<li>{}</li>", esc(r)))
+        .collect();
+    if let Some(e) = j.get("apply_error").and_then(Value::as_str) {
+        reasons.push(format!("<li>{}</li>", esc(e)));
+    }
+    let list = if reasons.is_empty() {
+        String::new()
+    } else {
+        format!("<ul class=\"judge-reasons\">{}</ul>", reasons.join(""))
+    };
+    format!(
+        "<div class=\"judge\" data-judge=\"{}\"><p><strong>{}</strong> <span class=\"muted\">(<code class=\"uk-code-inline\">{}</code>)</span></p>{list}</div>",
+        esc(kind),
+        esc(&head),
+        esc(s(j, "command"))
     )
 }
 
@@ -429,14 +515,17 @@ fn accept_html(card: &Value, acc: &Value) -> String {
         let _ = write!(h, "<dt>{label}</dt><dd>{value}</dd>");
     };
     let gh_repo = s(check, "repo");
-    let path = format!("<code>{}</code>", esc(s(acc, "repo")));
+    let path = format!(
+        "<code class=\"uk-code-inline\">{}</code>",
+        esc(s(acc, "repo"))
+    );
     row(
         "Repo",
         if gh_repo.is_empty() {
             path
         } else {
             format!(
-                "<code>{}</code> <span class=\"muted\">{path}</span>",
+                "<code class=\"uk-code-inline\">{}</code> <span class=\"muted\">{path}</span>",
                 esc(gh_repo)
             )
         },
@@ -446,11 +535,18 @@ fn accept_html(card: &Value, acc: &Value) -> String {
         String::new()
     } else {
         let short: String = head.chars().take(7).collect();
-        format!(" at <code title=\"{}\">{}</code>", esc(head), esc(&short))
+        format!(
+            " at <code class=\"uk-code-inline\" title=\"{}\">{}</code>",
+            esc(head),
+            esc(&short)
+        )
     };
     row(
         "Branch",
-        format!("<code>{}</code>{at}", esc(s(acc, "branch"))),
+        format!(
+            "<code class=\"uk-code-inline\">{}</code>{at}",
+            esc(s(acc, "branch"))
+        ),
     );
     let id = s(acc, "id");
     let id = if id.is_empty() {
@@ -460,7 +556,10 @@ fn accept_html(card: &Value, acc: &Value) -> String {
     };
     row(
         "Record",
-        format!("<code>{}</code>{id}", esc(s(acc, "record"))),
+        format!(
+            "<code class=\"uk-code-inline\">{}</code>{id}",
+            esc(s(acc, "record"))
+        ),
     );
     let title = s(check, "title");
     if !title.is_empty() {
@@ -485,7 +584,7 @@ fn accept_html(card: &Value, acc: &Value) -> String {
     };
     let set: Vec<String> = rows("set")
         .iter()
-        .map(|r| format!("<code>{}</code>", r.join(": ")))
+        .map(|r| format!("<code class=\"uk-code-inline\">{}</code>", r.join(": ")))
         .collect();
     if !set.is_empty() {
         row("Also sets", set.join("<br>"));
@@ -493,7 +592,7 @@ fn accept_html(card: &Value, acc: &Value) -> String {
     let also: Vec<String> = rows("also")
         .iter()
         .map(|r| match r.split_first() {
-            Some((path, line)) => format!("<code>{path}</code>: <code>{}</code>", line.join(": ")),
+            Some((path, line)) => format!("<code class=\"uk-code-inline\">{path}</code>: <code class=\"uk-code-inline\">{}</code>", line.join(": ")),
             None => String::new(),
         })
         .collect();
@@ -505,7 +604,7 @@ fn accept_html(card: &Value, acc: &Value) -> String {
     let url = s(check, "url");
     if !summary.is_empty() || !url.is_empty() {
         h.push_str("<div class=\"record\"><p class=\"record-label\">What you're accepting</p>");
-        h.push_str(&record_text(summary));
+        let _ = write!(h, "<div class=\"uk-prose\">{}</div>", record_text(summary));
         if !url.is_empty() {
             let _ = write!(h, "<p>{}</p>", link(url, "Read the full record on GitHub"));
         }
@@ -614,6 +713,10 @@ fn apply_button(card: &Value) -> String {
     )
 }
 
+fn textarea(field: &str, rows: u8, wrap: &str, extra: &str) -> String {
+    format!("<uk-textarea{wrap}><textarea class=\"uk-textarea\" data-field=\"{field}\" maxlength=\"1000\" rows=\"{rows}\"{extra}></textarea></uk-textarea>")
+}
+
 fn actions_of(card: &Value) -> String {
     let acts: Vec<&str> = card
         .get("actions")
@@ -626,12 +729,6 @@ fn actions_of(card: &Value) -> String {
     let mut reason = false;
     for a in &acts {
         match *a {
-            "review" => {
-                let u = s(card, "url");
-                if !u.is_empty() {
-                    let _ = write!(h, "{} ", link(u, "Review on GitHub"));
-                }
-            }
             "approve" if s(card, "kind") == "merge" => {}
             "approve" => {
                 let head = s(card, "head");
@@ -644,36 +741,24 @@ fn actions_of(card: &Value) -> String {
                 ));
             }
             "answer" if card.get("page") == Some(&Value::Bool(false)) => {
-                for r in card
-                    .get("replies")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                {
-                    let r = py_str(Some(r));
+                for r in crate::records::common::offered_replies(card) {
                     let _ = write!(
                         h,
-                        "<button type=\"button\" class=\"copy\" data-copy=\"{0}\">{0}</button>",
+                        "<button type=\"button\" class=\"uk-btn copy\" data-copy=\"{0}\">{0}</button>",
                         esc(&r)
                     );
                 }
                 h.push_str("<span class=\"muted\">Answer in its thread</span>");
             }
             "answer" => {
-                for r in card
-                    .get("replies")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                {
-                    let r = py_str(Some(r));
+                for r in crate::records::common::offered_replies(card) {
                     let mut extra = vec![("reply", r.as_str())];
                     if s(card, "category") == "policy" {
                         extra.push(("stepup", "1"));
                     }
                     h.push_str(&button("answer", card, &r, &extra));
                 }
-                let _ = write!(h, "<details class=\"free\" data-key=\"free:{}\"><summary>Answer in your own words</summary><textarea data-field=\"free\" maxlength=\"1000\" rows=\"3\"></textarea>", esc(s(card, "id")));
+                let _ = write!(h, "<details class=\"uk-disclosure free\" data-key=\"free:{}\"><summary>{CHEVRON}Answer in your own words</summary>{}", esc(s(card, "id")), textarea("free", 3, "", ""));
                 h.push_str(&button(
                     "answer",
                     card,
@@ -686,13 +771,18 @@ fn actions_of(card: &Value) -> String {
             "done" | "skip" => {
                 if !reason {
                     reason = true;
-                    h.push_str("<textarea class=\"reason\" data-field=\"reason\" maxlength=\"1000\" rows=\"1\" placeholder=\"Reason (optional)\" aria-label=\"Reason\"></textarea>");
+                    h.push_str(&textarea(
+                        "reason",
+                        1,
+                        " class=\"reason\"",
+                        " placeholder=\"Reason (optional)\" aria-label=\"Reason\"",
+                    ));
                 }
                 let label = if *a == "done" { "Done" } else { "Not doing" };
                 h.push_str(&button(a, card, label, &[("field", "reason")]));
             }
             "note" => {
-                let _ = write!(h, "<details class=\"free\" data-key=\"note:{}\"><summary>Add a note</summary><textarea data-field=\"note\" maxlength=\"1000\" rows=\"2\"></textarea>", esc(s(card, "id")));
+                let _ = write!(h, "<details class=\"uk-disclosure free\" data-key=\"note:{}\"><summary>{CHEVRON}Add a note</summary>{}", esc(s(card, "id")), textarea("note", 2, "", ""));
                 h.push_str(&button("note", card, "Save note", &[("field", "note")]));
                 h.push_str("</details>");
             }
@@ -703,7 +793,7 @@ fn actions_of(card: &Value) -> String {
     if h.is_empty() {
         String::new()
     } else if s(card, "kind") == "merge" {
-        format!("<details class=\"more\"><summary>Other actions</summary><div class=\"actions\">{h}</div></details><p class=\"result\" role=\"status\"></p>")
+        format!("<details class=\"uk-disclosure more\"><summary>{CHEVRON}Other actions</summary><div class=\"actions\">{h}</div></details><p class=\"result\" role=\"status\"></p>")
     } else {
         format!("<div class=\"actions\">{h}</div><p class=\"result\" role=\"status\"></p>")
     }
@@ -738,19 +828,27 @@ fn notes_html(card: &Value, now: i64) -> String {
     h
 }
 
-fn card_html(card: &Value, now: i64) -> String {
+pub(super) fn card_html(card: &Value, now: i64) -> String {
+    card_with(card, now, "")
+}
+
+/// The card, with `standing` (how its PR stands) between its title and what it says.
+pub(super) fn card_with(card: &Value, now: i64, standing: &str) -> String {
     let kind = s(card, "kind");
-    let title = s(card, "title");
-    let title = if title.is_empty() {
-        s(card, "subject")
-    } else {
-        title
-    };
+    let (title, names) = super::inbox::plain_title(card);
     let url = s(card, "url");
-    let head = if url.is_empty() {
-        esc(title)
+    // A click on a title never leaves the page; the link that does says where it goes.
+    let out = if url.is_empty() {
+        String::new()
     } else {
-        link(url, title)
+        let label = if url.contains("/pull/") {
+            "Open PR on GitHub"
+        } else if url.starts_with("https://github.com/") {
+            "Open on GitHub"
+        } else {
+            "Open the link"
+        };
+        format!("<p class=\"links\">{}</p>", link(url, label))
     };
     let urgent = card.get("urgent") == Some(&Value::Bool(true));
     let record = record_id(card).is_some();
@@ -760,7 +858,7 @@ fn card_html(card: &Value, now: i64) -> String {
         if size.is_empty() {
             String::new()
         } else {
-            format!("<span class=\"pill\">{}</span>", esc(size))
+            status::tag(size)
         },
         record_id(card)
             .map(|id| format!("<span class=\"muted id\">#{}</span>", esc(id)))
@@ -769,8 +867,11 @@ fn card_html(card: &Value, now: i64) -> String {
     let since = clock::parse(s(card, "since"));
     let mut meta: Vec<String> = Vec::new();
     let domain = s(card, "domain");
+    meta.extend(names.iter().map(|n| esc(n)));
     if record {
-        if !domain.is_empty() {
+        // A PR's name already carries its repo, usually the domain's own name.
+        let named = names.iter().any(|n| n.starts_with(&format!("{domain}#")));
+        if !domain.is_empty() && !named {
             meta.push(esc(domain));
         }
         let due = s(card, "due");
@@ -787,7 +888,7 @@ fn card_html(card: &Value, now: i64) -> String {
         }
     }
     format!(
-        "<article class=\"card {kind}{urgent_class}\" data-id=\"{id}\" data-urgent=\"{urgent}\" data-since=\"{since}\" data-domain=\"{domain}\" data-mins=\"{mins}\" data-click=\"{click}\"><div class=\"title\">{tag}<span class=\"kind\">{cat}</span>{head}<span class=\"side\">{side}</span></div><div class=\"meta\">{meta}</div>{notes}{body}{acts}{fold}</article>",
+        "<article class=\"card {kind}{urgent_class}\" data-id=\"{id}\" data-urgent=\"{urgent}\" data-since=\"{since}\" data-domain=\"{domain}\" data-mins=\"{mins}\" data-click=\"{click}\"><div class=\"title\">{tag}<span class=\"kind\">{cat}</span>{head}<span class=\"side\">{side}</span></div><div class=\"meta\">{meta}</div>{out}{standing}{cost}{notes}{body}{acts}{fold}</article>",
         kind = esc(kind),
         urgent_class = if urgent { " urgent" } else { "" },
         urgent = u8::from(urgent),
@@ -797,12 +898,14 @@ fn card_html(card: &Value, now: i64) -> String {
         mins = minutes(card),
         click = u8::from(one_click(card)),
         tag = if urgent {
-            "<span class=\"urgent-tag\">Urgent</span>"
+            status::state_label("Urgent", "error", "failed")
         } else {
-            ""
+            String::new()
         },
         cat = esc(s(card, "category")),
+        head = esc(&title),
         meta = meta.join(" · "),
+        cost = super::approvals::cost_line(card),
         notes = notes_html(card, now),
         body = if kind == "merge" {
             let mut b = body_of(card);
@@ -862,16 +965,62 @@ fn merged_html(m: &Value) -> String {
         link(u, title)
     };
     let answer = s(m, "answer");
-    let answer = if answer.is_empty() {
+    let mut answer = if answer.is_empty() {
         String::new()
     } else {
         format!(" — {}", esc(answer))
     };
+    if let Some(o) = super::merge_html::overridden(m) {
+        let _ = write!(answer, " — {}", esc(&o));
+    }
     format!(
         "<li><span class=\"kind\">{}</span>{t}{answer} <span class=\"muted\">{}</span></li>",
         esc(s(m, "kind")),
         when(m, "at")
     )
+}
+
+/// The daily digest of protected PRs agents merged, absent when there were none.
+fn agent_merged_html(doc: &Value) -> String {
+    let rows: Vec<&Value> = doc
+        .get("agent_merged")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .collect();
+    if rows.is_empty() {
+        return String::new();
+    }
+    let mut h = format!(
+        "<section><details class=\"fold\" data-key=\"sec:agent-merged\"><summary><h2>Merged by agents <span class=\"count\">{}</span></h2></summary><p class=\"muted\">since {}: protected workflow and agent-rules PRs, each green and independently reviewed at its head</p><ul class=\"list\">",
+        rows.len(),
+        when(doc, "merged_since")
+    );
+    for m in rows {
+        let name = s(m, "subject").trim_start_matches("pr:").to_string();
+        let title = s(m, "title");
+        let label = if title.is_empty() {
+            name.clone()
+        } else {
+            format!("{name} {title}")
+        };
+        let u = s(m, "url");
+        let t = if u.is_empty() {
+            esc(&label)
+        } else {
+            link(u, &label)
+        };
+        let _ = write!(
+            h,
+            "<li><span class=\"kind\">{}</span>{t} — reviewed by {} at <code>{}</code> <span class=\"muted\">{}</span></li>",
+            esc(s(m, "files_class")),
+            esc(s(m, "reviewer")),
+            esc(s(m, "head")),
+            when(m, "at")
+        );
+    }
+    h.push_str("</ul></details></section>");
+    h
 }
 
 fn item_html(i: &Value) -> String {
@@ -891,7 +1040,14 @@ fn item_html(i: &Value) -> String {
         .get("gate")
         .and_then(|g| g.get("status"))
         .and_then(Value::as_str)
-        .map(|g| format!(" <span class=\"gate {0}\">{0}</span>", esc(g)))
+        .map(|g| {
+            let (tone, glyph) = match g {
+                "green" => ("done", "ready"),
+                "unreadable" | "missing" => ("needs", "unverified"),
+                _ => ("muted", "idle"),
+            };
+            format!(" {}", status::state_label(g, tone, glyph))
+        })
         .unwrap_or_default();
     format!("<li><span class=\"kind\">{}</span>{t}{gate} <span class=\"muted\">last progress {}</span></li>", esc(s(i, "kind")), when(i, "last_progress"))
 }
@@ -928,20 +1084,12 @@ fn page_at(
         .and_then(Value::as_str)
         .filter(|t| !t.is_empty())
         .unwrap_or(scope);
-    let mut cards: Vec<&Value> = doc
+    let cards: Vec<&Value> = doc
         .get("cards")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
         .collect();
-    cards.sort_by_key(|c| {
-        let urgent = c.get("urgent") == Some(&Value::Bool(true));
-        (
-            !one_click(c),
-            !urgent,
-            clock::parse(s(c, "since")).unwrap_or(i64::MAX),
-        )
-    });
     let now = clock::parse(s(doc, "at")).unwrap_or(0);
     let merged: Vec<&Value> = doc
         .get("merged")
@@ -955,17 +1103,19 @@ fn page_at(
         .into_iter()
         .flatten()
         .collect();
+    let needs = super::inbox::needs_count(&cards);
     let mut h = String::new();
     let _ = write!(
         h,
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>{} · podio</title><link rel=\"stylesheet\" href=\"/page.css\"><script src=\"/page.js\" defer></script></head><body data-version=\"{}\"><div id=\"notices\" class=\"notices\" role=\"status\" aria-live=\"polite\"></div><main>",
-        esc(scope),
-        esc(version)
+        "<!doctype html><html lang=\"en\" data-theme=\"auto\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>{}</title><link rel=\"stylesheet\" href=\"/ui-kit.css\"><link rel=\"stylesheet\" href=\"/page.css\"><script type=\"module\" src=\"/ui-kit.js\"></script><script src=\"/page.js\" defer></script></head><body class=\"uk-app\" data-version=\"{}\" data-ui-kit=\"{}\"><uk-toast-region id=\"notices\" position=\"bottom-end\"></uk-toast-region><main>",
+        super::attention::title(scope, needs),
+        esc(version),
+        super::kit::tag()
     );
     let headline = if let Some(h) = headline {
         h.to_string()
     } else {
-        match cards.iter().filter(|c| !informational(c)).count() {
+        match needs {
             0 => "Nothing needs you.".to_string(),
             1 => "1 needs you.".to_string(),
             n => format!("{n} need you."),
@@ -988,9 +1138,10 @@ fn page_at(
     };
     let _ = write!(
         h,
-        "<header><div class=\"scope\">{}</div><h1 class=\"headline\">{}</h1><div class=\"meta\">{}{}<span id=\"live\" class=\"stale\" hidden>reconnecting…</span><span id=\"stale\" class=\"stale\" hidden>updated; <button type=\"button\" id=\"reload\">reload</button></span><button type=\"button\" id=\"theme\" class=\"theme\">Theme</button></div>{}<div id=\"auth\" class=\"auth\"></div></header>",
+        "<header><div class=\"scope\">{}</div><h1 class=\"headline\">{}</h1><div class=\"meta\">{}{}{}<span id=\"live\" class=\"stale\" hidden>reconnecting…</span><span id=\"stale\" class=\"stale\" hidden>updated; <button type=\"button\" class=\"uk-btn\" id=\"reload\">reload</button></span></div><div id=\"auth\" class=\"auth\"></div></header>{}",
         esc(scope),
         esc(&headline),
+        super::attention::badge(needs),
         status::updated(
             status
                 .get("updated")
@@ -998,9 +1149,8 @@ fn page_at(
                 .unwrap_or_else(|| s(doc, "at"))
         ),
         gh_note,
-        status::policy(status)
+        super::inbox::views(&cards)
     );
-    h.push_str(&super::merge_html::bypass_head(doc));
     if let Some(errs) = doc
         .get("config_errors")
         .and_then(Value::as_array)
@@ -1012,9 +1162,14 @@ fn page_at(
         }
         h.push_str("</ul></section>");
     }
+    // Above the list in the PRs tab: the bars that merge or approve several at once.
+    h.push_str("<div class=\"view\" id=\"view-prs\" data-in=\"prs\">");
+    h.push_str(&super::merge_html::merge_all(doc));
+    h.push_str(&super::merge_html::approve_all(doc));
+    h.push_str("</div>");
     let _ = write!(
         h,
-        "<section><h2>For you <span class=\"count\">{}</span></h2>",
+        "<div class=\"view\" id=\"view-needs\" data-in=\"needs decisions prs todo\"><section><h2>For you <span class=\"count\">{}</span></h2>",
         cards.len()
     );
     if cards.is_empty() {
@@ -1023,29 +1178,26 @@ fn page_at(
     if !cards.is_empty() {
         let _ = write!(
             h,
-            "<div class=\"for-you-bar\"><span class=\"muted\">{}</span><select id=\"sort\" aria-label=\"Sort\">",
+            "<div class=\"for-you-bar\"><span class=\"muted\">{}</span><button type=\"button\" class=\"uk-btn uk-btn--quiet\" id=\"show-cleared\" hidden>Show cleared</button><button type=\"button\" class=\"uk-btn uk-btn--quiet\" id=\"keys\">Keyboard shortcuts</button></div>",
             esc(&summary(&cards))
         );
-        for (v, l) in [
-            ("quick", "Quickest first"),
-            ("oldest", "Urgent first, oldest first"),
-            ("newest", "Newest first"),
-            ("domain", "By domain"),
-            ("size", "Shortest task first"),
-        ] {
-            let _ = write!(h, "<option value=\"{v}\">{l}</option>");
-        }
-        h.push_str("</select></div>");
     }
-    h.push_str(&super::merge_html::merge_all(doc));
-    h.push_str("<div class=\"cards\">");
-    for c in &cards {
-        h.push_str(&card_html(c, now));
+    if !cards.is_empty() {
+        h.push_str(&super::inbox::inbox(&cards, now));
+        h.push_str(&super::attention::palette(&cards));
     }
-    h.push_str("</div></section>");
+    h.push_str("<p class=\"empty\" id=\"view-empty\" hidden></p></section></div>");
+    h.push_str("<div class=\"view\" id=\"view-more\" data-in=\"more\">");
     let _ = write!(
         h,
-        "<section><details class=\"fold\" data-key=\"sec:merged\" open><summary><h2>Merged and decided <span class=\"count\">{}</span></h2></summary><p class=\"muted\">since {}</p><ul class=\"list\">",
+        "<section class=\"settings-bar\"><h2>Settings</h2><div id=\"account\" class=\"auth\"></div>{}<uk-segmented id=\"theme\" class=\"uk-segmented theme\" aria-label=\"Theme\"><label><input type=\"radio\" name=\"theme\" value=\"auto\" checked>Auto</label><label><input type=\"radio\" name=\"theme\" value=\"dark\">Dark</label><label><input type=\"radio\" name=\"theme\" value=\"light\">Light</label></uk-segmented>{}</section>",
+        status::policy(status),
+        super::merge_html::bypass_head(doc)
+    );
+    h.push_str(&super::attention::feed(status));
+    let _ = write!(
+        h,
+        "<section><details class=\"uk-disclosure fold\" data-key=\"sec:merged\"><summary>{CHEVRON}<h2>Merged and decided <span class=\"count\">{}</span></h2></summary><p class=\"muted\">since {}</p><ul class=\"list\">",
         merged.len(),
         when(doc, "merged_since")
     );
@@ -1053,9 +1205,11 @@ fn page_at(
         h.push_str(&merged_html(m));
     }
     h.push_str("</ul></details></section>");
+    h.push_str(&super::approvals::trail_html(doc));
+    h.push_str(&agent_merged_html(doc));
     h.push_str(&status::before_domains(status));
     if !domains.is_empty() {
-        h.push_str("<section><details class=\"fold\" data-key=\"sec:domains\" open><summary><h2>With the domains</h2></summary>");
+        let _ = write!(h, "<section><details class=\"uk-disclosure fold\" data-key=\"sec:domains\"><summary>{CHEVRON}<h2>With the domains</h2></summary>");
         for d in &domains {
             let name = d
                 .get("domain")
@@ -1067,7 +1221,7 @@ fn page_at(
                 .into_iter()
                 .flatten()
                 .collect();
-            let _ = write!(h, "<details class=\"domain\" data-key=\"domain:{0}\"><summary>{0} <span class=\"count\">{1}</span></summary><ul class=\"list\">", esc(name), items.len());
+            let _ = write!(h, "<details class=\"uk-disclosure domain\" data-key=\"domain:{0}\"><summary>{CHEVRON}{0} <span class=\"count\">{1}</span></summary><ul class=\"list\">", esc(name), items.len());
             for i in items {
                 h.push_str(&item_html(i));
             }
@@ -1076,7 +1230,7 @@ fn page_at(
         h.push_str("</details></section>");
     }
     h.push_str(&status::after_domains(status));
-    h.push_str("</main></body></html>");
+    h.push_str("</div></main></body></html>");
     h
 }
 
@@ -1084,6 +1238,20 @@ fn page_at(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn every_fold_draws_the_kit_chevron_not_its_placeholder() {
+        let doc = json!({"at": "2026-12-10T12:00:00+00:00", "github": {"status": "ok"},
+            "cards": [], "merged": [],
+            "domain_items": [{"domain": "web", "kind": "pr", "title": "t", "subject": "pr:o/r#1"}]});
+        let h = page("s", &doc, "v1");
+        assert!(h.contains("With the domains"), "{h}");
+        assert!(!h.contains("{CHEVRON}"), "{h}");
+        assert!(h.contains(&format!(
+            "<summary>{}<h2>With the domains</h2>",
+            status::CHEVRON
+        )));
+    }
 
     #[test]
     fn values_are_escaped_and_only_web_links_kept() {
@@ -1099,7 +1267,7 @@ mod tests {
         assert!(!h.contains("javascript:"), "non-web links are dropped");
         assert!(h.contains("href=\"https://example.com/?a=&quot;b\""));
         assert!(h.contains("data-action=\"done\""));
-        assert!(h.contains("<title>s&lt; · podio</title>"));
+        assert!(h.contains("<title>(1) s&lt; · podio</title>"));
     }
 
     #[test]
@@ -1114,11 +1282,11 @@ mod tests {
         };
         let ok = card_html(&card(json!({"ok": true, "head": head, "repo": "o/r"})), 0);
         for shown in [
-            "<code>o/r</code> <span class=\"muted\"><code>/w/r</code></span>",
-            "<code>rfc-5</code> at <code title=\"0123456789abcdef0123456789abcdef01234567\">0123456</code>",
-            "<code>docs/rfc/RFC-5-x.md</code> (RFC-5)",
-            "<code>Review: &lt;b&gt;2027&lt;/b&gt;</code>",
-            "<code>docs/rfc/RFC-4-y.md</code>: <code>Superseded-by: RFC-5</code>",
+            "<code class=\"uk-code-inline\">o/r</code> <span class=\"muted\"><code class=\"uk-code-inline\">/w/r</code></span>",
+            "<code class=\"uk-code-inline\">rfc-5</code> at <code class=\"uk-code-inline\" title=\"0123456789abcdef0123456789abcdef01234567\">0123456</code>",
+            "<code class=\"uk-code-inline\">docs/rfc/RFC-5-x.md</code> (RFC-5)",
+            "<code class=\"uk-code-inline\">Review: &lt;b&gt;2027&lt;/b&gt;</code>",
+            "<code class=\"uk-code-inline\">docs/rfc/RFC-4-y.md</code>: <code class=\"uk-code-inline\">Superseded-by: RFC-5</code>",
             "data-action=\"accept\"",
             "data-head=\"0123456789abcdef0123456789abcdef01234567\"",
         ] {
@@ -1134,6 +1302,43 @@ mod tests {
             "{blocked}"
         );
         assert!(!card_html(&card(Value::Null), 0).contains("data-action=\"accept\""));
+    }
+
+    #[test]
+    fn an_apply_card_shows_why_the_judge_escalated_it() {
+        let card = |judge: Value| {
+            json!({"id": "todo:2@d", "subject": "todo:2", "kind": "todo", "title": "Apply",
+                "actions": ["apply"], "apply": {"repo": "/w/r", "branch": "b", "sha256": "ab",
+                "files": [".github/workflows/ci.yml"], "patch": "", "judge": judge},
+                "apply_check": {"ok": true, "head": "0123456789abcdef0123456789abcdef01234567"}})
+        };
+        let h = card_html(
+            &card(
+                json!({"kind": "escalate", "mode": "on", "command": "dak judge edit",
+            "reasons": [".github/workflows/ci.yml: not a <version-only> update"]}),
+            ),
+            0,
+        );
+        assert!(h.contains("The judge escalated this to you"), "{h}");
+        assert!(h.contains("not a &lt;version-only&gt; update"), "{h}");
+        assert!(h.contains("data-action=\"apply\""), "{h}");
+        let h = card_html(
+            &card(json!({"kind": "allow", "mode": "shadow", "command": "j", "reasons": []})),
+            0,
+        );
+        assert!(h.contains("would allow this (shadow"), "{h}");
+        let h = card_html(
+            &card(
+                json!({"kind": "allow", "mode": "on", "command": "j", "reasons": [],
+            "apply_error": "push failed"}),
+            ),
+            0,
+        );
+        assert!(
+            h.contains("applying it failed") && h.contains("push failed"),
+            "{h}"
+        );
+        assert!(!card_html(&card(Value::Null), 0).contains("class=\"judge\""));
     }
 
     #[test]
@@ -1159,7 +1364,7 @@ mod tests {
             "data-needs-gh=\"1\"",
             "<p class=\"as-you muted\" data-as=\"accept\"></p>",
             "<p class=\"error try\">Last try failed: <span class=\"pre\">push &lt;rejected&gt;</span></p>",
-            "<details class=\"by-hand\"><summary>Or do it by hand</summary><div class=\"stepbox\"><button type=\"button\" class=\"copy-all\">Copy all commands</button>",
+            &format!("<details class=\"uk-disclosure by-hand\"><summary>{CHEVRON}Or do it by hand</summary><div class=\"stepbox\"><button type=\"button\" class=\"uk-btn copy-all\" data-copy="),
         ] {
             assert!(h.contains(shown), "{shown}: {h}");
         }
@@ -1255,12 +1460,21 @@ mod tests {
         let card = json!({"id": "c1", "subject": "s1"});
         for action in ["accept", "apply", "approve"] {
             let h = button(action, &card, "Label", &[]);
-            assert!(h.contains("class=\"act go\""), "{action}: {h}");
+            assert!(
+                h.contains("class=\"uk-btn act uk-btn--go\""),
+                "{action}: {h}"
+            );
         }
-        for action in ["done", "skip", "gate"] {
+        let done = button("done", &card, "Done", &[]);
+        assert!(
+            done.contains("class=\"uk-btn act uk-btn--primary\""),
+            "{done}"
+        );
+        for action in ["skip", "gate"] {
             let h = button(action, &card, "Label", &[]);
-            assert!(h.contains("class=\"act\""), "{action}: {h}");
-            assert!(!h.contains(" go"), "{action}: {h}");
+            assert!(h.contains("class=\"uk-btn act\""), "{action}: {h}");
+            assert!(!h.contains("data-confirm"), "{action}: {h}");
+            assert!(!h.contains("uk-btn--go"), "{action}: {h}");
         }
     }
 }

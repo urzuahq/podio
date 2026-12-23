@@ -14,9 +14,9 @@ use crate::messages::{send_logged, Outgoing};
 use crate::records::clock;
 use crate::records::common::{is_set, log_change, now, obj, py_str, text};
 use crate::records::derive::{settled, todo_open};
-use crate::records::github::{gh, merge_enabled};
+use crate::records::github::{gh, gh_read, merge_enabled};
 use crate::records::page::{self, Github};
-use crate::records::{card, config};
+use crate::records::{card, config, ratelimit};
 
 pub(super) type Outcome = (u16, Value);
 
@@ -166,9 +166,9 @@ pub(super) fn answer(
                     format!("write an answer of 1 to {FREE_MAX} characters"),
                 )));
             }
-        } else if !d["replies"]
-            .as_array()
-            .is_some_and(|r| r.iter().any(|x| x == reply.as_str()))
+        } else if !crate::records::common::offered_replies(d)
+            .iter()
+            .any(|x| x == &reply)
         {
             return Ok(Err(no(400, "reply must be one of the offered replies")));
         }
@@ -195,7 +195,9 @@ pub(super) fn answer(
         }
         log_change(st, &format!("You decided: {title} — {reply}."));
         let applied = if policy {
-            config::apply_page_policies(st, &scope_dir)?
+            let only =
+                super::broker::enabled().then(|| st.list(Collection::Decisions)[i]["id"].clone());
+            config::apply_page_policies_of(st, &scope_dir, only.as_ref())?
         } else {
             Vec::new()
         };
@@ -347,9 +349,8 @@ pub(super) fn settle(
 }
 
 /// The GitHub login a page login stands for: `github_logins`, else a Tailscale GitHub identity.
-pub(super) fn github_login(st: &podio_state::State, login: &str) -> Option<String> {
-    if let Some(m) = st
-        .meta
+pub(super) fn github_login(meta: &serde_json::Map<String, Value>, login: &str) -> Option<String> {
+    if let Some(m) = meta
         .get("github_logins")
         .and_then(|m| m.get(login))
         .and_then(Value::as_str)
@@ -429,7 +430,7 @@ pub(super) fn accept(app: &App, login: &str, body: &Value, su: &StepUp) -> Outco
     if !todo_open(&t) {
         return no(409, "already settled");
     }
-    let Some(decider) = github_login(&st, login) else {
+    let Some(decider) = github_login(&st.meta, login) else {
         return no(
             403,
             format!(
@@ -575,7 +576,7 @@ pub(super) fn apply(app: &App, login: &str, body: &Value, su: &StepUp) -> Outcom
         Ok(st) => st,
         Err(e) => return no(500, e),
     };
-    let Some(by) = github_login(&st, login) else {
+    let Some(by) = github_login(&st.meta, login) else {
         return no(
             403,
             format!(
@@ -660,7 +661,7 @@ fn apply_next(done: &card::Applied) -> String {
     let (ok, so, _) = if done.repo.is_empty() {
         (false, String::new(), String::new())
     } else {
-        gh(&[
+        gh_read(&[
             "pr",
             "list",
             "-R",
@@ -685,6 +686,18 @@ fn apply_next(done: &card::Applied) -> String {
 /// Approves a PR at the exact head of its gate card, as central's gh login, which must be the
 /// clicking answerer's GitHub login. Never merges: once the gate is green the owning domain does.
 pub(super) fn approve(app: &App, login: &str, body: &Value, su: &StepUp) -> Outcome {
+    let (status, mut out) = approve_now(app, login, body, su);
+    if !(200..300).contains(&status) {
+        if let Some(l) = ratelimit::in_value(&out, clock::now_secs()) {
+            out["rate_limited"] = json!(true);
+            out["retry_at"] = json!(clock::iso(l.retry_at));
+            return (503, out);
+        }
+    }
+    (status, out)
+}
+
+fn approve_now(app: &App, login: &str, body: &Value, su: &StepUp) -> Outcome {
     let subject = text(body, "subject").unwrap_or_default().to_string();
     let head = text(body, "head").unwrap_or_default().to_string();
     let Some(m) = SUBJECT.captures(&subject) else {
@@ -713,17 +726,17 @@ pub(super) fn approve(app: &App, login: &str, body: &Value, su: &StepUp) -> Outc
         Ok(st) => st,
         Err(e) => return no(500, e),
     };
-    let (ok, me, err) = gh(&["api", "user", "--jq", ".login"]);
-    let me = me.trim().to_ascii_lowercase();
-    if !ok || me.is_empty() {
-        return no(502, format!("can't tell central's gh login: {err}"));
-    }
-    let mine = github_login(&st, login).map(|g| g.to_ascii_lowercase());
+    let Some(me) =
+        crate::records::github::acting_as().or_else(crate::records::github::machine_login)
+    else {
+        return no(502, "can't tell which GitHub login this runs as");
+    };
+    let mine = github_login(&st.meta, login).map(|g| g.to_ascii_lowercase());
     if mine.as_deref() != Some(me.as_str()) {
         return no(
             403,
             format!(
-                "approving uses central's gh login ({me}), so only {me} may click it; you are {}",
+                "this approval would run as the GitHub login {me}, so only {me} may click it; you are {}",
                 mine.as_deref().unwrap_or("not mapped to a GitHub login")
             ),
         );
@@ -732,6 +745,7 @@ pub(super) fn approve(app: &App, login: &str, body: &Value, su: &StepUp) -> Outc
         return no(403, why);
     }
     let url = format!("https://github.com/{repo}/pull/{number}");
+    // The approval's own re-read stays on the login that writes it.
     let (ok, so, se) = gh(&[
         "pr",
         "view",
@@ -775,6 +789,7 @@ pub(super) fn approve(app: &App, login: &str, body: &Value, su: &StepUp) -> Outc
             "event=APPROVE",
             "-f",
             &format!("commit_id={head}"),
+            "-i",
         ]);
         if !ok {
             log_event(

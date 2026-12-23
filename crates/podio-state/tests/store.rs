@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use podio_state::{schema, Actor, Collection, Error, Store};
+use podio_state::{schema, Actor, Collection, Error, EventFilter, Store};
 use serde_json::{json, Value};
 
 fn examples(dir: &str) -> PathBuf {
@@ -347,6 +347,41 @@ fn writes_log_events_as_the_spec_lists_them() {
     assert_eq!(ev[3].payload, json!({"before": "hi"}));
     assert_eq!(ev[4].payload, removed);
     assert!(ev.iter().all(|e| e.actor == "central"));
+    let marks = s.marks(&["pr"]).unwrap();
+    assert_eq!(
+        marks
+            .iter()
+            .map(|(k, key, ts)| (k.as_str(), key.as_deref(), ts.as_str()))
+            .collect::<Vec<_>>(),
+        ev.iter()
+            .filter(|e| e.kind.starts_with("pr."))
+            .map(|e| (e.kind.as_str(), e.key.as_deref(), e.ts.as_str()))
+            .collect::<Vec<_>>(),
+        "marks are the pr events, in order, without their payloads"
+    );
+    assert!(s.marks(&[]).unwrap().is_empty());
+    for (kind, key) in [
+        ("prx.add", "a"),
+        ("pr", "b"),
+        ("PR.add", "c"),
+        ("todo.add", "d"),
+        ("p_.add", "e"),
+    ] {
+        s.append_event(&central(), kind, Some(key), &json!({}))
+            .unwrap();
+    }
+    let keys: Vec<Option<String>> = s
+        .marks(&["pr", "todo", "p_"])
+        .unwrap()
+        .into_iter()
+        .filter(|(k, _, _)| !k.starts_with("pr."))
+        .map(|(_, key, _)| key)
+        .collect();
+    assert_eq!(
+        keys,
+        [Some("d".to_string()), Some("e".to_string())],
+        "an exact, case-sensitive prefix: no prx, bare pr or PR, and _ is literal"
+    );
     let text: String = raw(&t.db())
         .query_row(
             "SELECT payload FROM events WHERE kind = 'meta.set'",
@@ -1051,4 +1086,33 @@ fn meta_reads_without_the_records_and_hides_what_readers_skip() {
     let meta = s.meta().unwrap();
     assert_eq!(meta["writes"], json!({"refuse_before": true}));
     assert!(!meta.contains_key("migrated_from"));
+}
+
+#[test]
+fn events_tail_reads_old_lessons_as_domain_lessons_and_matches_kinds_without_case() {
+    let t = Tmp::new();
+    let s = t.open();
+    s.append_event(&central(), "merge.done", None, &json!({}))
+        .unwrap();
+    raw(&t.db())
+        .execute(
+            "INSERT INTO events (ts, actor, kind, key, payload) VALUES ('2026-01-01T00:00:00+00:00', 'central', 'steward.lesson', NULL, '{}')",
+            [],
+        )
+        .unwrap();
+    let kinds = |p: &str| -> Vec<String> {
+        let f = EventFilter {
+            kind_like: Some(p),
+            ..EventFilter::default()
+        };
+        s.events_tail(&f, None)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.kind)
+            .collect()
+    };
+    assert_eq!(kinds("domain.%"), ["domain.lesson"]);
+    assert_eq!(kinds("MERGE%"), ["merge.done"]);
+    assert_eq!(kinds("m_rge.%"), ["merge.done"]);
+    assert!(kinds("steward.%").is_empty());
 }

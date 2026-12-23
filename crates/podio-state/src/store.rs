@@ -41,11 +41,23 @@ pub struct Event {
     pub payload: Value,
 }
 
+/// Filters for [`Store::events_tail`]; `kind_like` is a SQL `LIKE` pattern.
+#[derive(Debug, Default)]
+pub struct EventFilter<'a> {
+    pub after: i64,
+    pub since_ts: Option<&'a str>,
+    pub kind_like: Option<&'a str>,
+    pub actor: Option<&'a str>,
+    pub domain: Option<&'a str>,
+}
+
 /// An open scope store.
 #[derive(Debug)]
 pub struct Store {
     conn: Connection,
     scope: String,
+    /// Set for a store reached through a broker: every method goes there, and `conn` is unused.
+    remote: Option<crate::remote::RemoteStore>,
 }
 
 pub(crate) struct RecordChange<'a> {
@@ -130,6 +142,33 @@ impl Store {
         Ok(Store {
             conn,
             scope: scope.to_string(),
+            remote: None,
+        })
+    }
+
+    /// A store reached through `remote` (spec/page.md, The broker). With `read_only`, every write
+    /// fails here, before it is sent.
+    pub fn remote(
+        remote: std::sync::Arc<dyn crate::remote::Remote>,
+        scope: &str,
+        read_only: bool,
+    ) -> Result<Store, Error> {
+        check_scope_name(scope)?;
+        let r = crate::remote::RemoteStore {
+            r: remote,
+            read_only,
+        };
+        let served = r.r.call(json!({"op": "scope"}))?;
+        if served.as_str() != Some(scope) {
+            return Err(Error::Scope {
+                stored: served.as_str().unwrap_or_default().to_string(),
+                opened: scope.to_string(),
+            });
+        }
+        Ok(Store {
+            conn: Connection::open_in_memory()?,
+            scope: scope.to_string(),
+            remote: Some(r),
         })
     }
 
@@ -139,16 +178,25 @@ impl Store {
 
     /// `meta.format`, or 1 for a store without it.
     pub fn format(&self) -> Result<Value, Error> {
+        if let Some(r) = &self.remote {
+            return r.format();
+        }
         Ok(meta_value(&self.conn, "format")?.unwrap_or(json!(FORMAT)))
     }
 
     /// The larger of `meta.version` and the highest event id.
     pub fn version(&self) -> Result<i64, Error> {
+        if let Some(r) = &self.remote {
+            return r.int("version");
+        }
         version(&self.conn)
     }
 
     /// The highest id among events that are not briefs, 0 for none.
     pub fn last_event_id(&self) -> Result<i64, Error> {
+        if let Some(r) = &self.remote {
+            return r.int("last_event_id");
+        }
         Ok(self.conn.query_row(
             "SELECT COALESCE(MAX(id), 0) FROM events WHERE kind != 'brief'",
             [],
@@ -158,6 +206,9 @@ impl Store {
 
     /// The newest event of `kind` about `key`.
     pub fn last_event(&self, kind: &str, key: &str) -> Result<Option<Event>, Error> {
+        if let Some(r) = &self.remote {
+            return r.last_event(kind, key);
+        }
         let row = self
             .conn
             .query_row(
@@ -190,6 +241,9 @@ impl Store {
 
     /// Meta alone, without the records.
     pub fn meta(&self) -> Result<Map<String, Value>, Error> {
+        if let Some(r) = &self.remote {
+            return r.meta();
+        }
         let mut meta = Map::new();
         let mut q = self.conn.prepare("SELECT key, value FROM meta")?;
         for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
@@ -203,6 +257,9 @@ impl Store {
 
     /// Meta and every known collection, from one read transaction.
     pub fn read(&self) -> Result<State, Error> {
+        if let Some(r) = &self.remote {
+            return r.read();
+        }
         let tx = self.conn.unchecked_transaction()?;
         let st = read_state(&tx)?;
         tx.finish()?;
@@ -210,6 +267,9 @@ impl Store {
     }
 
     pub fn list(&self, coll: Collection) -> Result<Vec<Value>, Error> {
+        if let Some(r) = &self.remote {
+            return r.list(coll);
+        }
         let mut q = self
             .conn
             .prepare_cached("SELECT doc FROM records WHERE coll = ? ORDER BY pos")?;
@@ -218,6 +278,9 @@ impl Store {
     }
 
     pub fn get(&self, coll: Collection, key: &str) -> Result<Option<Value>, Error> {
+        if let Some(r) = &self.remote {
+            return r.get(coll, key);
+        }
         let doc: Option<String> = self
             .conn
             .query_row(
@@ -272,6 +335,9 @@ impl Store {
         actor: &Actor,
         f: impl FnOnce(&mut State) -> Result<T, Error>,
     ) -> Result<T, Error> {
+        if let Some(r) = &self.remote {
+            return r.edit(actor, f);
+        }
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -295,6 +361,9 @@ impl Store {
         decide: impl FnOnce(&mut State) -> Result<T, Error>,
         finish: impl FnOnce(T, &mut State) -> Result<U, Error>,
     ) -> Result<U, Error> {
+        if let Some(r) = &self.remote {
+            return r.edit_then(actor, decide, finish);
+        }
         let mut tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -318,6 +387,32 @@ impl Store {
         Ok(out)
     }
 
+    /// Checks the change `f` makes as `edit` would (the actor may make it, and it writes), then
+    /// rolls it back: nothing is written.
+    pub fn check_edit(
+        &mut self,
+        actor: &Actor,
+        f: impl FnOnce(&mut State) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        if self.remote.is_some() {
+            return Err(Error::Invalid {
+                field: "broker".into(),
+                message: "a broker store checks its own edits".into(),
+            });
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        writable(&tx)?;
+        let before = read_state(&tx)?;
+        let mut after = before.clone();
+        f(&mut after)?;
+        owner::stamp(actor, &before, &mut after)?;
+        write(&tx, actor, &before, &after)?;
+        tx.rollback()?;
+        Ok(())
+    }
+
     /// Log an event that happened outside the records, as a single insert. Returns its id.
     pub fn append_event(
         &self,
@@ -326,8 +421,14 @@ impl Store {
         key: Option<&str>,
         payload: &Value,
     ) -> Result<i64, Error> {
+        if let Some(r) = &self.remote {
+            return r.append_event(actor, kind, key, payload);
+        }
         writable(&self.conn)?;
         owner::check_event(actor, kind, key)?;
+        if kind == "pr.review" {
+            owner::check_review(actor, &read_state(&self.conn)?, key)?;
+        }
         self.conn.execute(
             "INSERT INTO events (ts, actor, kind, key, payload) VALUES (?, ?, ?, ?, ?)",
             params![crate::now(), actor.to_string(), kind, key, dumps(payload)],
@@ -335,9 +436,33 @@ impl Store {
         Ok(self.conn.last_insert_rowid())
     }
 
+    /// Each event whose kind is `<item>.*` for one of `items`, oldest first, as `(kind, key, ts)`
+    /// without its payload, which can be large.
+    pub fn marks(&self, items: &[&str]) -> Result<Vec<(String, Option<String>, String)>, Error> {
+        if let Some(r) = &self.remote {
+            return r.marks(items);
+        }
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        // A range on `kind` is an exact prefix match that can use the kind index; LIKE is neither.
+        let clauses = vec!["(kind >= ? || '.' AND kind < ? || '/')"; items.len()].join(" OR ");
+        let sql = format!("SELECT kind, key, ts FROM events WHERE {clauses} ORDER BY id");
+        let args: Vec<&dyn rusqlite::ToSql> = items
+            .iter()
+            .flat_map(|k| [k as &dyn rusqlite::ToSql, k as &dyn rusqlite::ToSql])
+            .collect();
+        let mut q = self.conn.prepare(&sql)?;
+        let rows = q.query_map(args.as_slice(), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        rows.collect::<Result<_, _>>().map_err(Into::into)
+    }
+
     /// Events with id above `after`, oldest first, optionally of one kind.
     /// An older store's `steward.lesson` reads as `domain.lesson`.
     pub fn events(&self, kind: Option<&str>, after: i64) -> Result<Vec<Event>, Error> {
+        if let Some(r) = &self.remote {
+            return r.events(kind, after);
+        }
         let kinds: Vec<&str> = match kind {
             Some("domain.lesson") => vec!["domain.lesson", "steward.lesson"],
             Some(k) => vec![k],
@@ -379,6 +504,78 @@ impl Store {
             })
         })
         .collect()
+    }
+    /// The newest `limit` events (all when `None`) passing the filters, oldest first, with the
+    /// older store's `steward.lesson` read as `domain.lesson`. Filters and limit run in SQL, so
+    /// only the returned rows are read.
+    pub fn events_tail(
+        &self,
+        f: &EventFilter<'_>,
+        limit: Option<usize>,
+    ) -> Result<Vec<Event>, Error> {
+        if let Some(r) = &self.remote {
+            return r.events_tail(f, limit);
+        }
+        let mut clauses = vec!["id > ?".to_string()];
+        let mut args: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(f.after)];
+        if let Some(ts) = f.since_ts {
+            clauses.push("ts >= ?".into());
+            args.push(Box::new(ts.to_string()));
+        }
+        if let Some(p) = f.kind_like {
+            clauses.push(
+                "(CASE WHEN kind = 'steward.lesson' THEN 'domain.lesson' ELSE kind END) LIKE ?"
+                    .into(),
+            );
+            args.push(Box::new(p.to_string()));
+        }
+        if let Some(a) = f.actor {
+            clauses.push("actor = ?".into());
+            args.push(Box::new(a.to_string()));
+        }
+        if let Some(d) = f.domain {
+            clauses.push("(key = ? OR actor = ?)".into());
+            args.push(Box::new(d.to_string()));
+            args.push(Box::new(format!("domain/{d}")));
+        }
+        let limit = limit.map_or(-1, |n| i64::try_from(n).unwrap_or(i64::MAX));
+        args.push(Box::new(limit));
+        let sql = format!(
+            "SELECT id, ts, actor, kind, key, payload FROM events WHERE {} ORDER BY id DESC LIMIT ?",
+            clauses.join(" AND ")
+        );
+        let mut q = self.conn.prepare(&sql)?;
+        let rows = q.query_map(
+            rusqlite::params_from_iter(args.iter().map(AsRef::as_ref)),
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            },
+        )?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, ts, actor, kind, key, payload) = row?;
+            out.push(Event {
+                id,
+                ts,
+                actor,
+                kind: if kind == "steward.lesson" {
+                    "domain.lesson".into()
+                } else {
+                    kind
+                },
+                key,
+                payload: loads(&payload)?,
+            });
+        }
+        out.reverse();
+        Ok(out)
     }
 }
 

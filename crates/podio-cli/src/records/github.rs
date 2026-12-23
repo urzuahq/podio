@@ -8,6 +8,7 @@ use regex::{Regex, RegexBuilder};
 use serde_json::Value;
 
 use super::common::{die, repr, Res};
+use super::ratelimit;
 
 const CONFIG: &str = ".podio/config.yml";
 const GH_TIMEOUT: Duration = Duration::from_secs(60);
@@ -323,38 +324,399 @@ fn read_token() -> Option<String> {
 }
 
 fn gh_with(args: &[&str], token: Option<&str>) -> (bool, String, String) {
-    super::usage::count(args);
-    let mut cmd = Command::new("gh");
-    cmd.args(args);
-    crate::proof::tool_env(&mut cmd);
-    if let Some(t) = token {
-        cmd.env_remove("GITHUB_TOKEN")
-            .env_remove("GH_ENTERPRISE_TOKEN")
-            .env("GH_TOKEN", t);
+    gh_bounded(args, token, GH_TIMEOUT)
+}
+
+/// Who this thread's GitHub writes run as while an [`AsPerson`] lives.
+struct Person {
+    token: String,
+    login: String,
+    /// Whether this machine's own `gh` login is the same account.
+    same: bool,
+    /// A write was refused, and no other login may finish it.
+    refused: bool,
+    note: Option<String>,
+}
+
+thread_local! {
+    static PERSON: std::cell::RefCell<Option<Person>> = const { std::cell::RefCell::new(None) };
+}
+
+/// This thread's `gh` writes run on a person's own token until this is dropped.
+#[derive(Debug)]
+pub(crate) struct AsPerson(());
+
+pub(crate) fn act_as(token: String, login: String, same: bool) -> AsPerson {
+    PERSON.with_borrow_mut(|p| {
+        *p = Some(Person {
+            token,
+            login,
+            same,
+            refused: false,
+            note: None,
+        });
+    });
+    AsPerson(())
+}
+
+/// Why a write of the live [`AsPerson`] fell back to the machine's own login, when one did.
+pub(crate) fn fell_back() -> Option<String> {
+    PERSON.with_borrow(|p| p.as_ref().and_then(|p| p.note.clone()))
+}
+
+impl Drop for AsPerson {
+    fn drop(&mut self) {
+        PERSON.with_borrow_mut(|p| *p = None);
     }
-    run_bounded(cmd, GH_TIMEOUT)
+}
+
+/// The person this thread writes as; None once a write fell back to the machine's own login, so
+/// what follows is checked and recorded as that login.
+pub(crate) fn acting_as() -> Option<String> {
+    PERSON.with_borrow(|p| {
+        p.as_ref()
+            .filter(|p| p.note.is_none())
+            .map(|p| p.login.clone())
+    })
+}
+
+/// The account this machine's own `gh` is signed in as now, lowercased.
+pub(crate) fn machine_login() -> Option<String> {
+    let (ok, me, _) = gh_run(&["api", "user", "--jq", ".login"], None, "user", GH_TIMEOUT);
+    let me = me.trim().to_lowercase();
+    (ok && !me.is_empty()).then_some(me)
+}
+
+/// Whether this thread acts as a person the machine's own login isn't, so nothing may be left for
+/// that login to do in their name.
+pub(crate) fn person_apart() -> bool {
+    PERSON.with_borrow(|p| p.as_ref().is_some_and(|p| !p.same))
+}
+
+/// Whether a write was refused on the person's token with no login left that may finish it.
+pub(crate) fn person_refused() -> bool {
+    PERSON.with_borrow(|p| p.as_ref().is_some_and(|p| p.refused))
+}
+
+/// Why GitHub didn't take a write on the person's token though their own login may: nothing was
+/// written, so the same write can run on the machine's login.
+fn token_refused(se: &str) -> Option<&'static str> {
+    if se.contains("Bad credentials") || se.contains("HTTP 401") {
+        return Some("GitHub no longer takes the sign-in; sign in to GitHub again");
+    }
+    [
+        "Resource not accessible by integration",
+        "Could not resolve to a Repository",
+        "Could not resolve to a PullRequest",
+        "HTTP 404",
+    ]
+    .iter()
+    .any(|s| se.contains(s))
+    .then_some("the page's GitHub App isn't installed on this repository")
+}
+
+/// `gh` as the user's login, for at most `limit`.
+pub(crate) fn gh_long(args: &[&str], limit: Duration) -> (bool, String, String) {
+    gh_bounded(args, None, limit)
+}
+
+/// Runs `gh` unless its token is under a rate limit that bars this call, which then fails with
+/// the limit's message; a write waits its turn behind this process's other writes. A refusal for
+/// a rate limit is recorded, so no podio process asks on that token again until it lifts.
+fn gh_bounded(args: &[&str], token: Option<&str>, limit: Duration) -> (bool, String, String) {
+    if token.is_none() && ratelimit::is_write(args) {
+        let person = PERSON.with_borrow(|p| {
+            p.as_ref()
+                .filter(|p| p.note.is_none())
+                .map(|p| (p.token.clone(), p.login.clone(), p.same))
+        });
+        if let Some((t, login, same)) = person {
+            let key = format!("person:{login}");
+            let r = gh_run(args, Some(&t), &key, limit);
+            let Some(why) = (!r.0).then(|| token_refused(&r.2)).flatten() else {
+                return r;
+            };
+            // The action was checked for this person, so only their own login may finish it.
+            if !same {
+                PERSON.with_borrow_mut(|p| {
+                    if let Some(p) = p {
+                        p.refused = true;
+                    }
+                });
+                let said = format!("{why}, and this machine's gh login isn't {login}: {}", r.2);
+                return (false, r.1, said);
+            }
+            let machine = gh_run(args, None, "user", limit);
+            // Refused the same way on both logins, the thing itself is missing: nothing fell back.
+            if machine.0 || token_refused(&machine.2).is_none() {
+                PERSON.with_borrow_mut(|p| {
+                    if let Some(p) = p {
+                        p.note = Some(why.into());
+                    }
+                });
+            }
+            return machine;
+        }
+    }
+    gh_run(
+        args,
+        token,
+        if token.is_some() { "app" } else { "user" },
+        limit,
+    )
+}
+
+fn gh_run(
+    args: &[&str],
+    token: Option<&str>,
+    key: &str,
+    limit: Duration,
+) -> (bool, String, String) {
+    let write = ratelimit::is_write(args);
+    if write && key == "app" {
+        return (
+            false,
+            String::new(),
+            "a write never runs on the read token".into(),
+        );
+    }
+    let free = args == ["api", "rate_limit"];
+    if !free {
+        if let Some(l) = ratelimit::blocked(key, write) {
+            return (false, String::new(), l.message());
+        }
+    }
+    let run = || {
+        super::usage::count(args);
+        let mut cmd = Command::new("gh");
+        cmd.args(args);
+        crate::proof::tool_env(&mut cmd);
+        if let Some(t) = token {
+            cmd.env_remove("GITHUB_TOKEN")
+                .env_remove("GH_ENTERPRISE_TOKEN")
+                .env("GH_TOKEN", t);
+        }
+        run_bounded(cmd, limit)
+    };
+    let (ok, so, se) = if write {
+        ratelimit::one_write(run)
+    } else {
+        run()
+    };
+    if ok || free {
+        return (ok, so, se);
+    }
+    let Some(l) = ratelimit::classify(&limit_text(&so, &se), super::clock::now_secs()) else {
+        return (ok, so, se);
+    };
+    let reset = (l.kind == ratelimit::Kind::Primary && l.retry_at == 0)
+        .then(|| gh_run(&["api", "rate_limit"], token, key, GH_TIMEOUT))
+        .and_then(|(ok, out, _)| ok.then(|| ratelimit::spent_reset(&out)).flatten());
+    let l = ratelimit::record(key, l, reset);
+    (ok, so, format!("{se}\n{}", l.message()).trim().to_string())
+}
+
+/// What a failed call says about a rate limit: stderr, the response headers of a `gh api -i`
+/// call, and a GraphQL `RATE_LIMITED` error, never the response body, which holds PR titles.
+fn limit_text(so: &str, se: &str) -> String {
+    let headers = if so.starts_with("HTTP/") {
+        so.split("\r\n\r\n")
+            .next()
+            .and_then(|h| h.split("\n\n").next())
+            .unwrap_or_default()
+    } else {
+        ""
+    };
+    let graphql = serde_json::from_str::<Value>(so)
+        .ok()
+        .and_then(|v| v.get("errors").and_then(Value::as_array).cloned())
+        .is_some_and(|errs| {
+            errs.iter()
+                .any(|e| e.get("type") == Some(&Value::from("RATE_LIMITED")))
+        })
+        .then_some("API rate limit exceeded")
+        .unwrap_or_default();
+    format!("{headers}\n{graphql}\n{se}")
+}
+
+/// The rate limit GitHub reads are under now, if any.
+pub(crate) fn reads_limited() -> Option<ratelimit::Limited> {
+    let key = if read_setting("github_reads") == "app" {
+        "app"
+    } else {
+        "user"
+    };
+    ratelimit::blocked(key, false)
 }
 
 /// `gh` for a read-only call: with `github_reads=app` it runs on the read token, and on the
-/// user's login when the token can't be had, is refused as invalid, or can't see the repo.
-/// Writes and reads whose answer depends on who asks use `gh`.
+/// user's login when the token can't be had, is refused as invalid, or can't see the repo (whose
+/// reads then go to the login for [`UNSEEN_FOR`] seconds). Writes and reads whose answer
+/// depends on who asks use `gh`.
 pub(crate) fn gh_read(args: &[&str]) -> (bool, String, String) {
-    gh_read_as(args, true)
+    let (ok, so, se, _) = gh_read_as(args, Fallback::Refused);
+    (ok, so, se)
 }
 
 /// `gh_read` for a call whose 404 is an answer (a file that isn't there), not a refused token:
 /// only a 401 or 403 goes to the user's login.
 fn gh_read_probe(args: &[&str]) -> (bool, String, String) {
-    gh_read_as(args, false)
+    let (ok, so, se, _) = gh_read_as(args, Fallback::Forbidden);
+    (ok, so, se)
 }
 
-fn gh_read_as(args: &[&str], unseen_falls_back: bool) -> (bool, String, String) {
-    let Some(token) = read_token() else {
-        return gh(args);
+/// `gh_read` for a GraphQL query over many repos: only a dead token goes to the user's login, so
+/// one repo the token can't see doesn't move the whole query; the caller splits such repos out.
+/// The last value is whether the answer came from the read token.
+pub(crate) fn gh_read_batch(args: &[&str]) -> (bool, String, String, bool) {
+    gh_read_as(args, Fallback::Dead)
+}
+
+/// Which refusals of the read token send a read to the user's login.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fallback {
+    Dead,
+    Forbidden,
+    Refused,
+}
+
+static ARG_PR_URL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^https://github\.com/([^/\s]+/[^/\s]+)/pull/").expect("pattern compiles")
+});
+static ARG_API_REPO: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^/?repos/([^/\s?]+/[^/\s?]+)").expect("pattern compiles"));
+
+/// The `owner/repo` a gh call reads, when its argv names one: a PR URL, a `repos/…` path, `-R`, `repo view`, or GraphQL `owner=`/`name=` fields.
+fn repo_in(args: &[&str]) -> Option<String> {
+    let mut prev = "";
+    for (i, a) in args.iter().enumerate() {
+        if let Some(m) = ARG_PR_URL.captures(a).or_else(|| ARG_API_REPO.captures(a)) {
+            return Some(m[1].to_string());
+        }
+        if matches!(prev, "-R" | "--repo") || (i == 2 && args[..2] == ["repo", "view"]) {
+            return Some((*a).to_string());
+        }
+        prev = a;
+    }
+    let field = |k: &str| {
+        args.windows(2)
+            .filter(|w| matches!(w[0], "-f" | "-F" | "--field" | "--raw-field"))
+            .find_map(|w| w[1].strip_prefix(k))
+            .filter(|v| !v.is_empty() && !v.contains('/'))
     };
+    Some(format!("{}/{}", field("owner=")?, field("name=")?))
+}
+
+/// Whether a refusal is about the whole repo rather than one thing in it: GraphQL couldn't
+/// resolve the repository, or the read was of `repos/{repo}` itself. Only then is the repo
+/// remembered; a missing PR or review on a repo the token sees falls back for that call alone.
+fn repo_level(args: &[&str], repo: &str, se: &str) -> bool {
+    REPO_UNRESOLVED.is_match(se)
+        || args.iter().any(|a| {
+            a.trim_start_matches('/')
+                .split(['?', '#'])
+                .next()
+                .is_some_and(|p| p.eq_ignore_ascii_case(&format!("repos/{repo}")))
+        })
+}
+
+static REPO_UNRESOLVED: LazyLock<Regex> =
+    LazyLock::new(|| ci(r"Could not resolve to a Repository"));
+
+/// Whether gh's or GraphQL's words say the read token can't see a repo.
+pub(crate) fn token_cannot_see(text: &str) -> bool {
+    READ_TOKEN_UNSEEN.is_match(text) || READ_TOKEN_FORBIDDEN.is_match(text)
+}
+
+/// Whether reads ask for the read token at all (`github_reads=app`).
+pub(crate) fn reads_on_token() -> bool {
+    read_setting("github_reads") == "app"
+}
+
+const UNSEEN_FOR: i64 = 3600;
+static UNSEEN_LOCK: Mutex<()> = Mutex::new(());
+static UNSEEN_NOTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn unseen_file() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(|h| std::path::PathBuf::from(h).join(".cache/podio/gh-unseen.json"))
+}
+
+fn unseen_load() -> serde_json::Map<String, Value> {
+    unseen_file()
+        .and_then(|f| std::fs::read_to_string(f).ok())
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default()
+}
+
+/// Whether the read token was found unable to see `repo` within the last [`UNSEEN_FOR`] seconds.
+pub(crate) fn token_unseen(repo: &str) -> bool {
+    let now = super::clock::now_secs();
+    unseen_load()
+        .get(&repo.to_lowercase())
+        .and_then(Value::as_i64)
+        .is_some_and(|until| until > now)
+}
+
+/// Remembers, in a file every podio process on the machine reads, that the read token can't
+/// see `repo`, and notes it for [`take_unseen`].
+pub(crate) fn mark_unseen(repo: &str) {
+    note_unseen(repo);
+    let Some(f) = unseen_file() else { return };
+    let Some(dir) = f.parent() else { return };
+    let _g = UNSEEN_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _flock = ratelimit::lock_beside(&f);
+    let now = super::clock::now_secs();
+    let mut all = unseen_load();
+    all.retain(|_, v| v.as_i64().is_some_and(|t| t > now));
+    all.insert(repo.to_lowercase(), Value::from(now + UNSEEN_FOR));
+    let tmp = dir.join(format!(".gh-unseen.{}.tmp", std::process::id()));
+    let _ = std::fs::create_dir_all(dir)
+        .and_then(|()| std::fs::write(&tmp, Value::Object(all).to_string()))
+        .and_then(|()| std::fs::rename(&tmp, &f));
+}
+
+/// Notes that `repo` was read on the user's login because the read token can't see it.
+pub(crate) fn note_unseen(repo: &str) {
+    let repo = repo.to_lowercase();
+    if let Ok(mut n) = UNSEEN_NOTED.lock() {
+        if !n.contains(&repo) {
+            n.push(repo);
+        }
+    }
+}
+
+/// The repos read on the user's login since the last call because the read token can't see them.
+pub(crate) fn take_unseen() -> Vec<String> {
+    UNSEEN_NOTED
+        .lock()
+        .map(|mut n| std::mem::take(&mut *n))
+        .unwrap_or_default()
+}
+
+fn gh_read_as(args: &[&str], fallback: Fallback) -> (bool, String, String, bool) {
+    let Some(token) = read_token() else {
+        let (ok, so, se) = gh(args);
+        return (ok, so, se, false);
+    };
+    let repo = repo_in(args);
+    if let Some(r) = repo.as_deref().filter(|r| token_unseen(r)) {
+        note_unseen(r);
+        let (ok, so, se) = gh(args);
+        return (ok, so, se, false);
+    }
     let (ok, so, se) = gh_with(args, Some(&token));
+    let se = se.replace(token.as_str(), "[redacted]");
     if ok {
-        return (ok, so, se);
+        return (ok, so, se, true);
+    }
+    // A rate-limited read token doesn't fall back: the user's login is kept for writes.
+    if ratelimit::classify(&limit_text(&so, &se), super::clock::now_secs()).is_some() {
+        return (ok, so, se, true);
     }
     if READ_TOKEN_DEAD.is_match(&se) {
         if let Ok(mut t) = READ_TOKEN.lock() {
@@ -362,16 +724,23 @@ fn gh_read_as(args: &[&str], unseen_falls_back: bool) -> (bool, String, String) 
                 t.token = None;
             }
         }
-    } else if !(READ_TOKEN_FORBIDDEN.is_match(&se)
-        || (unseen_falls_back && READ_TOKEN_UNSEEN.is_match(&se)))
+    } else if fallback != Fallback::Dead
+        && (READ_TOKEN_FORBIDDEN.is_match(&se)
+            || (fallback == Fallback::Refused && READ_TOKEN_UNSEEN.is_match(&se)))
     {
-        return (ok, so, se);
+        if let Some(r) = repo.as_deref().filter(|r| repo_level(args, r, &se)) {
+            mark_unseen(r);
+        }
+    } else {
+        return (ok, so, se, true);
     }
     if let Ok(mut t) = READ_TOKEN.lock() {
-        let last = se.lines().last().unwrap_or("no answer").to_string();
+        let last = se.lines().last().unwrap_or("no answer");
+        let last = TOKEN_LIKE.replace_all(last, "[redacted]");
         read_fallback(&mut t, &format!("read token refused: {last}"));
     }
-    gh(args)
+    let (ok, so, se) = gh(args);
+    (ok, so, se, false)
 }
 
 /// The smaller remaining share of the read token's GraphQL and core limits, from
@@ -729,6 +1098,88 @@ pub(super) fn parse_merge(v: &str, probe: &Probe) -> Res<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_write_never_runs_on_the_read_token() {
+        for w in [
+            &["api", "-X", "POST", "repos/o/r/pulls/1/reviews"][..],
+            &["pr", "merge", "https://github.com/o/r/pull/1"],
+            &["api", "graphql", "-f", "query=mutation { x }"],
+        ] {
+            let (ok, so, se) = gh_bounded(w, Some("ghs_x"), GH_TIMEOUT);
+            assert!(!ok && so.is_empty(), "{w:?}");
+            assert_eq!(se, "a write never runs on the read token");
+        }
+    }
+
+    #[test]
+    fn only_a_repo_level_refusal_remembers_the_repo() {
+        assert!(repo_level(
+            &["api", "repos/o/r"],
+            "o/r",
+            "HTTP 404: Not Found"
+        ));
+        assert!(repo_level(
+            &["api", "graphql", "-f", "query=x"],
+            "o/r",
+            "Could not resolve to a Repository with the name 'o/r'."
+        ));
+        assert!(!repo_level(
+            &["api", "repos/o/r/pulls/999/reviews"],
+            "o/r",
+            "HTTP 404: Not Found"
+        ));
+        assert!(!repo_level(
+            &["pr", "view", "https://github.com/o/r/pull/9"],
+            "o/r",
+            "HTTP 403: Resource not accessible by integration"
+        ));
+    }
+
+    #[test]
+    fn the_repo_a_read_names_is_found() {
+        let cases: [(&[&str], Option<&str>); 7] = [
+            (
+                &["pr", "view", "https://github.com/o/r/pull/7", "--json", "x"],
+                Some("o/r"),
+            ),
+            (&["api", "repos/o/r/rules/branches/main"], Some("o/r")),
+            (&["api", "--paginate", "repos/o/r?x=1"], Some("o/r")),
+            (&["pr", "list", "--repo", "o/r"], Some("o/r")),
+            (&["repo", "view", "o/r", "--json", "x"], Some("o/r")),
+            (&["api", "graphql", "-f", "query=x"], None),
+            (
+                &[
+                    "api", "graphql", "-f", "query=x", "-f", "owner=o", "-F", "name=r",
+                ],
+                Some("o/r"),
+            ),
+        ];
+        for (args, want) in cases {
+            assert_eq!(repo_in(args).as_deref(), want, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn a_pr_title_is_never_read_as_a_rate_limit() {
+        let now = 1_000;
+        let body = r#"{"data":{"a":{"title":"Handle API rate limit exceeded, HTTP 429"}},"errors":[{"type":"NOT_FOUND"}]}"#;
+        assert!(
+            ratelimit::classify(&limit_text(body, "gh: Could not resolve"), now).is_none(),
+            "titles in the body are ignored"
+        );
+        let limited = r#"{"errors":[{"type":"RATE_LIMITED","message":"x"}]}"#;
+        assert!(
+            ratelimit::classify(&limit_text(limited, ""), now).is_some(),
+            "a GraphQL RATE_LIMITED error counts"
+        );
+        let resp =
+            "HTTP/2.0 403 Forbidden\r\nX-Ratelimit-Remaining: 0\r\n\r\n{\"message\":\"fine\"}";
+        assert!(
+            ratelimit::classify(&limit_text(resp, ""), now).is_some(),
+            "the header block counts"
+        );
+    }
 
     fn sh(script: &str, limit: Duration) -> (bool, String, String, Duration) {
         let start = Instant::now();

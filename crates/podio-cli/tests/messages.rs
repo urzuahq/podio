@@ -847,3 +847,38 @@ fn plain_inbox_leaves_expired_items_unread() {
     assert!(items[0].get("read_at").is_none(), "expired item untouched");
     assert!(items[1]["read_at"].is_string());
 }
+
+#[test]
+fn a_domains_status_counts_what_it_sent_and_lists_what_reached_its_thread() {
+    let root = Root::new();
+    seed_stale(&root);
+    root.store()
+        .edit(&Actor::Central, |st| {
+            st.list_mut(Collection::Messages).extend((10..22).map(|i| {
+                json!({"id": i, "to": "a", "from": "central", "kind": "request", "sent": podio_state::now(),
+                    "needs_reply": false, "summary": format!("m{i}"), "delivered": true, "text": "secret body"})
+            }));
+            Ok(())
+        })
+        .unwrap();
+    let v = json_of(&root.podio(&["inbox", "--status", "--as", "domain/a"]));
+    assert_eq!(
+        v["your_unread"], 1,
+        "the one fresh message domain/a sent central: {v}"
+    );
+    assert_eq!(
+        ids(&v["to_you"]),
+        (12..22).collect::<Vec<i64>>(),
+        "the last ten to it: {v}"
+    );
+    assert_eq!(v["to_you"][0]["delivered"], true);
+    assert!(
+        v["to_you"][0].get("text").is_none(),
+        "the body stays in the thread: {v}"
+    );
+    let c = json_of(&root.podio(&["inbox", "--status"]));
+    assert!(
+        c.get("to_you").is_none(),
+        "central has an inbox instead: {c}"
+    );
+}

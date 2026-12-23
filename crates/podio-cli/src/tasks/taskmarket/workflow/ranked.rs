@@ -10,17 +10,17 @@ use serde_json::{json, Value};
 use super::super::super::adapter::{Refusal, Reply};
 use super::super::super::strategy::TaskMarket;
 use super::super::{
-    cli, is_address, lower, payout, pull_request, task_and_entries, token, trust_of, Posting,
+    cli, is_address, lower, payout, pull_request, read, task_and_entries, token, trust_or_unread,
+    Posting,
 };
 use super::{
     all_meet_floor, download, id_of, key_for, mismatch, panel, panel_shape, payout_pairs, proposal,
-    review_brief_of, sole_winner, Loop, Run, FULL_SHARE, RECOMMENDATION, REVIEW, WORK,
+    review_brief_of, sole_winner, Loop, Run, Unread, FULL_SHARE, HIRE_MIN_HOURS, RECOMMENDATION,
+    REVIEW, WORK,
 };
 
 const ENTRIES: &str = "entries";
 const RANK: &str = "rank";
-/// The accept window the market requires of a step that hires one wallet.
-const HIRE_MIN_HOURS: u64 = 72;
 
 /// A counted ranking: every entry best first, and rank 1.
 type Ranks = (Vec<String>, String);
@@ -253,11 +253,15 @@ fn read_rank(
     sub: &Value,
     live: &[&Value],
     limit: Duration,
-) -> Result<(Vec<String>, String, Value), String> {
+) -> Result<(Vec<String>, String, Value), Unread> {
     let text = download(tm, rank_task, sub, limit)?;
+    Ok(rank_of(&text, live)?)
+}
+
+fn rank_of(text: &str, live: &[&Value]) -> Result<(Vec<String>, String, Value), String> {
     let doc: Value =
-        serde_json::from_str(&text).map_err(|e| format!("{RECOMMENDATION} isn't JSON: {e}"))?;
-    let first = match payout_pairs(&text)?.as_slice() {
+        serde_json::from_str(text).map_err(|e| format!("{RECOMMENDATION} isn't JSON: {e}"))?;
+    let first = match payout_pairs(text)?.as_slice() {
         [(s, FULL_SHARE)] => s.clone(),
         _ => return Err("its payout doesn't give one entry the full share".into()),
     };
@@ -369,12 +373,15 @@ pub(super) fn view(
     };
     let review_of = |sub: Option<&Value>, who: &str| -> Result<(Value, Option<Ranks>), Refusal> {
         let read = match (sub, rank_task.as_deref()) {
-            (Some(s), Some(t)) => read_rank(tm, t, s, &live, limit),
+            (Some(s), Some(t)) => match read_rank(tm, t, s, &live, limit) {
+                Err(u) => Err(u.said()?),
+                Ok(v) => Ok(v),
+            },
             _ => Err("it delivered no ranking".to_string()),
         };
         let mut rec = json!({
             "reviewer": who, "review_submission": sub.map(|s| s["id"].clone()),
-            "entered": entered(who), "trust": trust_of(tm, who, limit)?,
+            "entered": entered(who), "trust": trust_or_unread(tm, who, limit)?,
         });
         let counted = match read {
             Ok((ranking, first, doc)) => {
@@ -453,7 +460,7 @@ pub(super) fn view(
     }
     out["hire"] = match r.works.first() {
         Some(b) => {
-            let task = cli(tm, &["task", "get", b], None, limit)?;
+            let task = read(tm, &["task", "get", b], limit)?;
             let hire = if task["hire"].is_object() {
                 task["hire"].clone()
             } else {
@@ -535,7 +542,7 @@ pub(super) fn confirm_payout(
             })
         }
     }
-    let task = cli(tm, &["task", "get", &et], None, limit)?;
+    let task = read(tm, &["task", "get", &et], limit)?;
     let paid = payout(&task, token(&tm.network)?);
     if paid["ref"].is_null() && confirmed["txHash"].is_null() {
         return Err(Refusal {

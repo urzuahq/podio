@@ -924,6 +924,7 @@ pub(crate) fn build_status(
         "deploy": meta(st, "deploy").cloned().unwrap_or_else(|| json!("ask")),
         "guard": meta(st, "guard").cloned().unwrap_or_else(|| json!([])),
         "page_wake": meta(st, "page_wake").cloned().unwrap_or_else(|| json!("follow")),
+        "notify": super::notify::level(&st.meta),
     });
     let last_deploy = last.map_or(Value::Null, |l| {
         json!({"title": l.get("title"), "tag": l.get("tag"), "when": l.get("finished"),

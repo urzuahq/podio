@@ -29,25 +29,56 @@ d="$FAKE_GH_DIR"
 echo "$*" >> "$d/calls"
 echo "${GH_TOKEN:-none} $1 $2" >> "$d/tokens"
 [ -n "$GH_TOKEN" ] && [ -e "$d/token-403" ] && { echo "gh: Resource not accessible by integration (HTTP 403)" >&2; exit 1; }
+[ -n "$GH_TOKEN" ] && [ -e "$d/token-unseen" ] && case "$*" in *o/r*) echo "gh: Could not resolve to a Repository with the name 'o/r'. (HTTP 404)" >&2; exit 1 ;; esac
+[ -n "$GH_TOKEN" ] && [ "$1 $2" = "api graphql" ] && [ -e "$d/graphql-token.json" ] && { cat "$d/graphql-token.json"; echo "gh: Could not resolve to a Repository with the name 'o/hidden'." >&2; exit 1; }
+k="$1+$2"
+[ -e "$d/limit.$k" ] && { [ -e "$d/limit.$k.out" ] && cat "$d/limit.$k.out"; cat "$d/limit.$k" >&2; exit 1; }
+case "$1 $2" in "pr merge"|"api -X") date +%s%N >> "$d/writes" ;; esac
+[ "$1 $2" = "pr merge" ] && [ -e "$d/slow-merge" ] && sleep "$(cat "$d/slow-merge")"
 case "$1 $2" in
   "api rate_limit") [ -e "$d/rate.json" ] && { cat "$d/rate.json"; exit 0; }; exit 1 ;;
   "api graphql") case "$*" in *isInMergeQueue*) cat "$d/mergestate.json" ;; *) cat "$d/graphql.json" ;; esac; exit 0 ;;
-  "api user") echo me; exit 0 ;;
+  "api user") cat "$d/user" 2>/dev/null || echo me; exit 0 ;;
   "pr checks") [ -e "$d/checks.json" ] && { cat "$d/checks.json"; exit 0; }; echo "no required checks reported on the 'x' branch" >&2; exit 1 ;;
   "pr merge") [ -e "$d/merge.fail" ] && { echo "merge refused by GitHub" >&2; exit 1; }
     case "$*" in *--disable-auto*) [ -e "$d/mergestate.disabled.json" ] && mv "$d/mergestate.disabled.json" "$d/mergestate.json" ;; esac; exit 0 ;;
   "pr comment") exit 0 ;;
+  "run rerun") exit 0 ;;
   "repo view") echo '{"squashMergeAllowed": true}'; exit 0 ;;
   "api -H") cat "$d/diff.txt"; exit 0 ;;
   "api repos/o/r/contents/.podio/config.yml")
     [ -e "$d/no-config" ] && { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
     cat "$d/contents.json"; exit 0 ;;
-  "api repos/o/r/contents/"*) echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;;
+  "api repos/o/r/contents/"*) [ -e "$d/type" ] && { cat "$d/type"; exit 0; }
+    echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;;
   "api repos/o/r") echo main; exit 0 ;;
-  "pr view") case "$*" in *"--jq .baseRefName"*) echo main ;; *) cat "$d/pr.json" ;; esac; exit 0 ;;
+  "pr view") case "$*" in *"--jq .baseRefName"*) echo main ;;
+    *) n="${3##*/}"; if [ -e "$d/pr-$n.json" ]; then cat "$d/pr-$n.json"; else cat "$d/pr.json"; fi ;; esac; exit 0 ;;
+  "pr list") [ -e "$d/prlist.json" ] && { cat "$d/prlist.json"; exit 0; }; echo '[]'; exit 0 ;;
   "api -X") echo '{}'; exit 0 ;;
+  "api --paginate") case "$*" in
+    *rules/branches*) [ -e "$d/rules.fail" ] && { echo "gh: HTTP 502" >&2; exit 1; }; echo '[]'; exit 0 ;;
+    *) [ -e "$d/files.tsv" ] && { cat "$d/files.tsv"; exit 0; }; exit 1 ;;
+  esac ;;
 esac
 exit 2
+"#;
+
+/// Answers as GitHub's sign-in endpoints do, and keeps what it was sent: its arguments and stdin.
+const FAKE_CURL: &str = r#"#!/bin/sh
+d="$FAKE_GH_DIR"
+echo "$*" >> "$d/curl.args"
+in=$(cat)
+printf '%s\n' "$in" >> "$d/curl.stdin"
+[ -e "$d/curl.fail" ] && { echo "curl: (6) no network" >&2; exit 6; }
+case "$in" in
+  *app-manifests*) echo '{"client_id":"Iv1.app","slug":"podio-page-1","client_secret":"app-secret","pem":"PRIVATE-KEY","webhook_secret":null}' ;;
+  *installations/7/repositories*) echo '{"total_count":2,"repositories":[{"full_name":"O/R"},{"full_name":"o/other"}]}' ;;
+  *user/installations*) [ -e "$d/installs.none" ] && echo '{"total_count":0,"installations":[]}' || echo '{"total_count":1,"installations":[{"id":7}]}' ;;
+  *api.github.com/user*) echo '{"login":"Me"}' ;;
+  *refresh_token*) [ -e "$d/refresh.fail" ] && echo '{"error":"bad_refresh_token","error_description":"The refresh token is invalid."}' || echo '{"access_token":"ghu_second","expires_in":28800,"refresh_token":"ghr_second","refresh_token_expires_in":15897600}' ;;
+  *) echo "{\"access_token\":\"ghu_first\",\"expires_in\":$(cat "$d/ttl" 2>/dev/null || echo 28800),\"refresh_token\":\"ghr_first\",\"refresh_token_expires_in\":15897600}" ;;
+esac
 "#;
 
 const FAKE_T3: &str = r#"#!/bin/sh
@@ -68,6 +99,12 @@ exit 0
 
 struct Env {
     dir: PathBuf,
+    /// Brokers started for pages served through them (`PODIO_TEST_BROKER`), killed on drop.
+    brokers: std::cell::RefCell<Vec<std::process::Child>>,
+    /// Serve through brokers whatever `PODIO_TEST_BROKER` says.
+    brokered: std::cell::Cell<bool>,
+    /// More environment for every command this test runs.
+    vars: std::cell::RefCell<Vec<(String, String)>>,
 }
 
 impl Env {
@@ -82,7 +119,12 @@ impl Env {
         for sub in ["bin", "gh", "home", "state", "tmp"] {
             fs::create_dir_all(dir.join(sub)).unwrap();
         }
-        for (name, body) in [("gh", FAKE_GH), ("t3", FAKE_T3), ("ssh", FAKE_SSH)] {
+        for (name, body) in [
+            ("gh", FAKE_GH),
+            ("t3", FAKE_T3),
+            ("ssh", FAKE_SSH),
+            ("curl", FAKE_CURL),
+        ] {
             let bin = dir.join("bin").join(name);
             fs::write(&bin, body).unwrap();
             fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
@@ -101,7 +143,12 @@ impl Env {
             json!({"content": cfg}).to_string(),
         )
         .unwrap();
-        let e = Env { dir };
+        let e = Env {
+            dir,
+            brokers: std::cell::RefCell::new(Vec::new()),
+            brokered: std::cell::Cell::new(false),
+            vars: std::cell::RefCell::new(Vec::new()),
+        };
         e.ok("central", &["note", "start"]);
         e.edit(|st| {
             st.meta.insert("answerers".into(), json!([ME]));
@@ -128,6 +175,7 @@ impl Env {
             .env("TMPDIR", self.dir.join("tmp"))
             .env("GIT_CONFIG_GLOBAL", self.dir.join("home/.gitconfig"))
             .env("GIT_CONFIG_NOSYSTEM", "1");
+        c.envs(self.vars.borrow().iter().cloned());
         c
     }
 
@@ -171,9 +219,49 @@ impl Env {
     }
 
     fn serve_logging(&self, stderr: Stdio) -> Server {
+        self.serve_with(stderr, &[])
+    }
+
+    fn serve_with(&self, stderr: Stdio, envs: &[(&str, &str)]) -> Server {
+        self.serve_args(stderr, envs, &[])
+    }
+
+    fn serve_args(&self, stderr: Stdio, envs: &[(&str, &str)], more: &[&str]) -> Server {
+        // With PODIO_TEST_BROKER set, every page is served through brokers (spec/page.md, The
+        // broker), with no state root of its own.
+        let brokered = (self.brokered.get() || std::env::var_os("PODIO_TEST_BROKER").is_some())
+            && !more.contains(&"--broker")
+            && !envs.iter().any(|(k, _)| *k == "PODIO_STATE_ROOT");
+        let run = self.dir.join("run");
+        let nowhere = self.dir.join("no-state");
+        let mut extra: Vec<String> = Vec::new();
+        let mut env_extra: Vec<(String, String)> = Vec::new();
+        if brokered {
+            let mut scopes = vec!["t".to_string()];
+            scopes.extend(
+                more.windows(2)
+                    .filter(|w| w[0] == "--tab")
+                    .map(|w| w[1].to_string()),
+            );
+            for sc in scopes {
+                if !run.join(&sc).join("page.sock").exists() {
+                    let (child, _) = broker_for(self, &sc, my_uid());
+                    self.brokers.borrow_mut().push(child);
+                }
+            }
+            extra = vec!["--broker".into(), run.to_string_lossy().into_owned()];
+            env_extra.push((
+                "PODIO_STATE_ROOT".into(),
+                nowhere.to_string_lossy().into_owned(),
+            ));
+        }
         let mut child = self
             .cmd("central")
+            .envs(envs.iter().copied())
+            .envs(env_extra)
             .args(["serve", "--port", "0", "--origin", ORIGIN])
+            .args(more)
+            .args(extra)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(stderr)
@@ -191,6 +279,7 @@ impl Env {
             addr,
             cookie: None,
             csrf: None,
+            base: String::new(),
         }
     }
 
@@ -242,6 +331,10 @@ impl Env {
 
 impl Drop for Env {
     fn drop(&mut self) {
+        for b in self.brokers.borrow_mut().iter_mut() {
+            let _ = b.kill();
+            let _ = b.wait();
+        }
         let _ = fs::remove_dir_all(&self.dir);
     }
 }
@@ -272,6 +365,8 @@ struct Server {
     addr: String,
     cookie: Option<String>,
     csrf: Option<String>,
+    /// The tab `post` and `get` speak to on a page of several scopes; empty for one scope.
+    base: String,
 }
 
 impl Drop for Server {
@@ -376,14 +471,25 @@ impl Server {
         }
     }
 
-    fn post(&self, path: &'static str, body: Value) -> Resp {
-        let mut r = self.req("POST", path);
+    fn post(&self, path: &str, body: Value) -> Resp {
+        self.post_at(&format!("{}{path}", self.base), body)
+    }
+
+    fn get(&self, path: &str) -> Resp {
+        self.get_at(&format!("{}{path}", self.base))
+    }
+
+    fn post_at(&self, path: &str, body: Value) -> Resp {
+        let mut r: Req<'_> = self.req("POST", "/");
+        r.path = path;
         r.body = body;
         self.send(&r)
     }
 
-    fn get(&self, path: &'static str) -> Resp {
-        self.send(&self.req("GET", path))
+    fn get_at(&self, path: &str) -> Resp {
+        let mut r: Req<'_> = self.req("GET", "/");
+        r.path = path;
+        self.send(&r)
     }
 
     fn enroll(&self, auth: &mut WebauthnAuthenticator<SoftPasskey>, code: Option<&str>) -> Resp {
@@ -391,14 +497,13 @@ impl Server {
         if o.status != 200 {
             return o;
         }
-        let ccr: CreationChallengeResponse =
-            serde_json::from_value(o.body["options"].clone()).unwrap();
+        let ccr = soft(&o.body["options"]);
         let cred = auth
             .do_registration(Url::parse(ORIGIN).unwrap(), ccr)
             .unwrap();
         self.post(
             "/auth/register",
-            json!({"attempt": o.body["attempt"], "credential": cred, "code": code, "label": "test key"}),
+            json!({"attempt": o.body["attempt"], "credential": cred, "code": code, "label": "test key", "prf": true}),
         )
     }
 
@@ -471,13 +576,25 @@ impl Server {
     }
 }
 
+/// The options as the software passkey takes them: it makes no discoverable one, which the server
+/// asks for but doesn't check.
+fn soft(options: &Value) -> CreationChallengeResponse {
+    let mut o = options.clone();
+    o["publicKey"]["authenticatorSelection"]["requireResidentKey"] = json!(false);
+    serde_json::from_value(o).unwrap()
+}
+
 fn authenticator() -> WebauthnAuthenticator<SoftPasskey> {
     WebauthnAuthenticator::new(SoftPasskey::new(true))
 }
 
 /// A server with one enrolled passkey, signed in.
 fn signed_in(e: &Env) -> (Server, WebauthnAuthenticator<SoftPasskey>) {
-    let mut s = e.serve();
+    signed_in_with(e, &[])
+}
+
+fn signed_in_with(e: &Env, envs: &[(&str, &str)]) -> (Server, WebauthnAuthenticator<SoftPasskey>) {
+    let mut s = e.serve_with(Stdio::inherit(), envs);
     let mut a = authenticator();
     let code = e.ok("central", &["page", "passkeys", "--enroll-code"]);
     let r = s.enroll(&mut a, code["code"].as_str());
@@ -616,7 +733,7 @@ fn a_passkey_that_skips_user_verification_is_refused() {
         "required"
     );
     opts["publicKey"]["authenticatorSelection"]["userVerification"] = json!("preferred");
-    let ccr: CreationChallengeResponse = serde_json::from_value(opts).unwrap();
+    let ccr = soft(&opts);
     let cred = WebauthnAuthenticator::new(SoftPasskey::new(false))
         .do_registration(Url::parse(ORIGIN).unwrap(), ccr)
         .unwrap();
@@ -674,22 +791,57 @@ fn the_enrollment_code_burns_after_five_wrong_tries_and_only_central_mints_it() 
 }
 
 #[test]
-fn the_last_passkey_is_removed_only_with_a_session() {
+fn removing_a_passkey_asks_for_one_and_never_takes_the_last() {
+    if windowless() {
+        return;
+    }
     let e = Env::new();
-    let (s, _a) = signed_in(&e);
+    e.edit(|st| {
+        st.meta.insert("page".into(), json!({"stepup_ttl": "1h"}));
+    });
+    let (s, mut a) = signed_in(&e);
     let listed = e.ok("central", &["page", "passkeys", "--json"]);
-    let id = listed[0]["id"].as_str().unwrap().to_string();
-    let o = e.run("central", &["page", "passkeys", "--remove", &id]);
+    let first = json!({"id": listed[0]["id"]});
+    let path = "/auth/passkey/remove";
+    let o = e.run(
+        "central",
+        &[
+            "page",
+            "passkeys",
+            "--remove",
+            first["id"].as_str().unwrap(),
+        ],
+    );
     assert!(!o.status.success(), "the CLI can't drop the last passkey");
-    let r = s.post("/auth/passkey/remove", json!({"id": id}));
+    step_up_refused(&s.post(path, first.clone()), "inside the window too");
+    let r = s.post(path, s.step_up(&mut a, path, &first));
+    assert_eq!(r.status, 403, "{}", r.text);
+    assert!(r.text.contains("your last passkey"), "{}", r.text);
+
+    let mut b = authenticator();
+    let new = s.enroll(&mut b, None).body["registered"].clone();
+    github_sign_in(&s, &mut a);
+    assert_eq!(
+        s.get("/whoami").body["github"]["passkeys"],
+        json!([first["id"]])
+    );
+    let r = s.post(path, s.step_up(&mut a, path, &first));
+    assert_eq!(r.status, 409, "it unlocks the GitHub sign-in: {}", r.text);
+    let r = s.post(path, s.step_up(&mut a, path, &json!({"id": new})));
     assert_eq!(r.status, 200, "{}", r.text);
-    assert!(e
-        .ok("central", &["page", "passkeys", "--json"])
-        .as_array()
-        .unwrap()
-        .is_empty());
-    let who = s.get("/whoami");
-    assert_eq!(who.body["session"], false, "its sessions went with it");
+    assert_eq!(s.get("/whoami").body["github"]["signed_in"], true);
+
+    let mut c = authenticator();
+    assert_eq!(s.enroll(&mut c, None).status, 200);
+    let both = json!({"id": first["id"], "github": true});
+    let r = s.post(path, s.step_up(&mut c, path, &both));
+    assert_eq!(r.status, 200, "{}", r.text);
+    let who = s.get("/whoami").body;
+    assert_eq!(
+        who["session"], true,
+        "the one that confirmed it keeps the session"
+    );
+    assert_eq!(who["github"]["registered"], false, "{who}");
 }
 
 #[test]
@@ -714,7 +866,16 @@ fn a_forged_host_from_loopback_is_refused_for_reads_and_actions() {
         "other.ts.net",
         "page.example.ts.net.evil.test",
     ] {
-        for path in ["/", "/page.js", "/page.css", "/cards.json", "/whoami"] {
+        for path in [
+            "/",
+            "/page.js",
+            "/page.css",
+            "/ui-kit.css",
+            "/ui-kit.js",
+            "/ui-kit.js.map",
+            "/cards.json",
+            "/whoami",
+        ] {
             let mut r = s.req("GET", path);
             r.host = host;
             let got = s.send(&r);
@@ -741,11 +902,12 @@ fn a_forged_host_from_loopback_is_refused_for_reads_and_actions() {
 #[test]
 fn a_session_ends_at_its_ttl_on_the_server() {
     let e = Env::new();
-    e.ok("central", &["config", "set", "page.session_ttl", "1s"]);
+    // Long enough that a slow runner still reads the live session first.
+    e.ok("central", &["config", "set", "page.session_ttl", "4s"]);
     let (s, _a) = signed_in(&e);
     let who = s.get("/whoami");
     assert!(who.body["session_expires"].is_string(), "{}", who.text);
-    std::thread::sleep(Duration::from_millis(2100));
+    std::thread::sleep(Duration::from_millis(5100));
     let who = s.get("/whoami");
     assert_eq!(who.body["session"], false, "expired: {}", who.text);
     assert!(who.body["csrf"].is_null());
@@ -1352,15 +1514,15 @@ fn accept_commits_the_status_change_to_the_branch_and_settles_the_todo() {
     );
     let html = s.get("/").text;
     for shown in [
-        "<code>o/r</code>".to_string(),
-        format!("<code>{}</code>", o.co.display()),
+        "<code class=\"uk-code-inline\">o/r</code>".to_string(),
+        format!("<code class=\"uk-code-inline\">{}</code>", o.co.display()),
         format!(
-            "<code>rfc-5</code> at <code title=\"{tip}\">{}</code>",
+            "<code class=\"uk-code-inline\">rfc-5</code> at <code class=\"uk-code-inline\" title=\"{tip}\">{}</code>",
             &tip[..7]
         ),
-        format!("<code>{RECORD}</code> (RFC-5)"),
-        "<code>Review: 2027-06</code>".to_string(),
-        format!("<code>{OTHER}</code>: <code>Superseded-by: RFC-5</code>"),
+        format!("<code class=\"uk-code-inline\">{RECORD}</code> (RFC-5)"),
+        "<code class=\"uk-code-inline\">Review: 2027-06</code>".to_string(),
+        format!("<code class=\"uk-code-inline\">{OTHER}</code>: <code class=\"uk-code-inline\">Superseded-by: RFC-5</code>"),
         format!("data-head=\"{tip}\""),
         format!("Accept at {}", &tip[..7]),
         "<dt>Title</dt><dd>5 — X</dd>".to_string(),
@@ -1740,6 +1902,778 @@ fn approve_reviews_the_exact_head_of_a_gate_card_and_never_merges() {
     assert_eq!(events[0].payload["auth"], "passkey+stepup");
 }
 
+#[test]
+fn approve_at_a_head_already_approved_by_this_login_posts_no_second_review() {
+    let e = Env::new();
+    gate_pr(&e, HEAD, 0);
+    fs::write(
+        e.dir.join("gh/pr.json"),
+        json!({"state": "OPEN", "headRefOid": HEAD, "latestReviews": [
+            {"state": "APPROVED", "author": {"login": "me"}, "commit": {"oid": HEAD}}]})
+        .to_string(),
+    )
+    .unwrap();
+    let (s, mut a) = signed_in(&e);
+    let card = s.card_id("pr:o/r#7");
+    let body = json!({"subject": "pr:o/r#7", "head": HEAD, "card": card});
+    let r = s.post("/approve", s.step_up(&mut a, "/approve", &body));
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert_eq!(r.body["already"], true, "{}", r.text);
+    let calls = e.gh_calls();
+    assert!(!calls.contains("event=APPROVE"), "{calls}");
+}
+
+/// `base64url` of 32 bytes, as a passkey's PRF extension answers.
+const PRF: &str = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc";
+
+/// `body` with a fresh step-up that also carries what the passkey's PRF extension gave.
+fn step_up_prf(
+    s: &Server,
+    a: &mut WebauthnAuthenticator<SoftPasskey>,
+    path: &str,
+    body: &Value,
+) -> Value {
+    let mut b = s.step_up(a, path, body);
+    b["stepup"]["prf"] = json!(PRF);
+    b
+}
+
+fn state_in(url: &str) -> String {
+    let q = url.split("state=").nth(1).unwrap();
+    q.split('&').next().unwrap().to_string()
+}
+
+/// Registers the App and signs in to GitHub, as the page's buttons do.
+fn github_sign_in(s: &Server, a: &mut WebauthnAuthenticator<SoftPasskey>) {
+    let r = s.post(
+        "/github/register",
+        step_up_prf(s, a, "/github/register", &json!({})),
+    );
+    assert_eq!(r.status, 200, "{}", r.text);
+    let m: Value = serde_json::from_str(r.body["manifest"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        m["redirect_url"],
+        format!("{ORIGIN}/github/callback"),
+        "{m}"
+    );
+    let body = json!({"state": state_in(r.body["action"].as_str().unwrap()), "code": "reg1"});
+    let r = s.post("/github/finish", step_up_prf(s, a, "/github/finish", &body));
+    assert_eq!(r.status, 200, "{}", r.text);
+    let next = r.body["next"].as_str().unwrap();
+    assert!(
+        next.starts_with("https://github.com/login/oauth/authorize?client_id=Iv1.app&"),
+        "{next}"
+    );
+    let body = json!({"state": state_in(next), "code": "in1"});
+    let r = s.post("/github/finish", step_up_prf(s, a, "/github/finish", &body));
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert_eq!(r.body["signed_in"], "me", "{}", r.text);
+    let r = s.post("/github/finish", step_up_prf(s, a, "/github/finish", &body));
+    assert_eq!(r.status, 409, "a trip is single use: {}", r.text);
+}
+
+fn tokens_used(e: &Env) -> String {
+    fs::read_to_string(e.dir.join("gh/tokens")).unwrap_or_default()
+}
+
+#[test]
+fn an_approval_runs_as_the_person_signed_in_to_github() {
+    if windowless() {
+        return;
+    }
+    let e = Env::new();
+    gate_pr(&e, HEAD, 0);
+    let (s, mut a) = signed_in(&e);
+    let card = s.card_id("pr:o/r#7");
+    assert_eq!(s.get("/whoami").body["github"]["registered"], false);
+    github_sign_in(&s, &mut a);
+    let gh = s.get("/whoami").body["github"].clone();
+    assert_eq!(
+        (&gh["signed_in"], &gh["login"]),
+        (&json!(true), &json!("me"))
+    );
+
+    let file = fs::read_to_string(e.dir.join("home/.config/podio/github.json")).unwrap();
+    let args = fs::read_to_string(e.dir.join("gh/curl.args")).unwrap();
+    let store = format!("{:?}", e.store().events(None, 0).unwrap());
+    for secret in ["app-secret", "PRIVATE-KEY", "ghu_", "ghr_", PRF] {
+        for (place, text) in [("file", &file), ("command line", &args), ("store", &store)] {
+            assert!(!text.contains(secret), "{secret} in the {place}: {text}");
+        }
+    }
+
+    let body = json!({"subject": "pr:o/r#7", "head": HEAD, "card": card});
+    let r = s.post("/approve", step_up_prf(&s, &mut a, "/approve", &body));
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert!(r.body["github_note"].is_null(), "{}", r.text);
+    let used = tokens_used(&e);
+    assert!(used.contains("ghu_first api -X"), "{used}");
+    assert!(!used.contains("none api -X"), "{used}");
+    assert!(
+        !used.contains("ghu_first pr view"),
+        "only writes use the person's token: {used}"
+    );
+}
+
+#[test]
+fn an_approval_without_the_github_secret_runs_on_the_machines_login_and_says_so() {
+    if windowless() {
+        return;
+    }
+    let e = Env::new();
+    gate_pr(&e, HEAD, 0);
+    let (s, mut a) = signed_in(&e);
+    let card = s.card_id("pr:o/r#7");
+    github_sign_in(&s, &mut a);
+    let body = json!({"subject": "pr:o/r#7", "head": HEAD, "card": card});
+
+    let r = s.post("/approve", s.step_up(&mut a, "/approve", &body));
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert!(r.text.contains("didn't unlock"), "{}", r.text);
+    assert!(!tokens_used(&e).contains("ghu_"), "{}", tokens_used(&e));
+
+    fs::write(e.dir.join("gh/token-403"), "").unwrap();
+    let r = s.post("/approve", step_up_prf(&s, &mut a, "/approve", &body));
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert!(r.text.contains("isn't installed"), "{}", r.text);
+    let used = tokens_used(&e);
+    assert!(used.contains("ghu_first api -X"), "{used}");
+    assert!(used.trim_end().ends_with("none api -X"), "{used}");
+}
+
+/// A page signed in to GitHub as `me`, on a machine whose own `gh` is someone else.
+fn apart(e: &Env, s: &Server, a: &mut WebauthnAuthenticator<SoftPasskey>) {
+    github_sign_in(s, a);
+    fs::write(e.dir.join("gh/user"), "someone-else\n").unwrap();
+}
+
+#[test]
+fn a_merge_refused_to_the_person_is_not_left_for_the_machines_login() {
+    if windowless() {
+        return;
+    }
+    for limited in [false, true] {
+        let e = Env::new();
+        github_pr(&e, HEAD, "APPROVED", false);
+        let id = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+        let (s, mut a) = signed_in_with(&e, &[("PODIO_MERGE_WATCH_EVERY", "1")]);
+        checked_card(&s, &format!("todo:{id}"));
+        apart(&e, &s, &mut a);
+        if limited {
+            limit(
+                &e,
+                "pr+merge",
+                "gh: You have exceeded a secondary rate limit. (HTTP 403)",
+                "HTTP/2.0 403 Forbidden\nRetry-After: 1\n\n{}",
+            );
+        } else {
+            fs::write(e.dir.join("gh/token-403"), "").unwrap();
+        }
+        let card = s.card_id(&format!("todo:{id}"));
+        let body = json!({"todo": id.to_string(), "head": HEAD, "card": card});
+        let r = s.post("/merge", step_up_prf(&s, &mut a, "/merge", &body));
+        assert!(r.status >= 400, "{limited}: {}", r.text);
+        lift_limits(&e);
+        std::thread::sleep(Duration::from_millis(2500));
+        let m = todo_of(&e, id)["merge"].clone();
+        assert!(m["awaiting"].is_null(), "{limited}: {m}");
+        assert!(m["rate_limited"].is_null(), "{limited}: {m}");
+        let used = tokens_used(&e);
+        assert!(used.contains("ghu_first pr merge"), "{limited}: {used}");
+        assert!(!used.contains("none pr merge"), "{limited}: {used}");
+    }
+}
+
+#[test]
+fn a_sign_in_is_used_only_while_the_scope_maps_the_person_to_that_account() {
+    if windowless() {
+        return;
+    }
+    let e = Env::new();
+    github_pr(&e, HEAD, "APPROVED", false);
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+    let (s, mut a) = signed_in(&e);
+    checked_card(&s, &format!("todo:{id}"));
+    github_sign_in(&s, &mut a);
+    e.edit(|st| {
+        st.meta
+            .insert("github_logins".into(), json!({ME: "renamed"}));
+    });
+    let card = s.card_id(&format!("todo:{id}"));
+    let body = json!({"todo": id.to_string(), "head": HEAD, "card": card});
+    let r = s.post("/merge", step_up_prf(&s, &mut a, "/merge", &body));
+    assert!(r.text.contains("knows you as renamed"), "{}", r.text);
+    assert!(!tokens_used(&e).contains("ghu_"), "{}", tokens_used(&e));
+}
+
+#[test]
+fn an_approval_checks_who_the_machines_gh_is_now() {
+    let e = Env::new();
+    gate_pr(&e, HEAD, 0);
+    let (s, mut a) = signed_in(&e);
+    let card = s.card_id("pr:o/r#7");
+    let body = json!({"subject": "pr:o/r#7", "head": HEAD, "card": card});
+    let other = json!({"subject": "pr:o/r#7", "head": "b".repeat(40), "card": card});
+    let _ = s.post("/approve", s.step_up(&mut a, "/approve", &other));
+    fs::write(e.dir.join("gh/user"), "someone-else\n").unwrap();
+    let r = s.post("/approve", s.step_up(&mut a, "/approve", &body));
+    assert_eq!(r.status, 403, "{}", r.text);
+    assert!(!e.gh_calls().contains("event=APPROVE"));
+}
+
+#[test]
+fn a_refused_write_never_moves_to_someone_elses_login() {
+    if windowless() {
+        return;
+    }
+    let e = Env::new();
+    gate_pr(&e, HEAD, 0);
+    let (s, mut a) = signed_in(&e);
+    let card = s.card_id("pr:o/r#7");
+    apart(&e, &s, &mut a);
+    fs::write(e.dir.join("gh/token-403"), "").unwrap();
+    let body = json!({"subject": "pr:o/r#7", "head": HEAD, "card": card});
+    let r = s.post("/approve", step_up_prf(&s, &mut a, "/approve", &body));
+    assert_ne!(r.status, 200, "{}", r.text);
+    assert!(r.text.contains("gh login isn't me"), "{}", r.text);
+    let used = tokens_used(&e);
+    assert!(!used.contains("none api -X"), "{used}");
+}
+
+#[test]
+fn the_github_app_lists_only_pages_the_person_may_act_on() {
+    if windowless() {
+        return;
+    }
+    let e = Env::new();
+    e.second_scope();
+    e.ok_in("v", &["note", "start"]);
+    for (scope, port) in [("u", 1), ("v", 2)] {
+        let at = json!({"origins": [format!("{ORIGIN}:{port}"), "https://other.example.ts.net"]});
+        fs::write(
+            e.dir.join(format!("state/{scope}/.orch.json")),
+            at.to_string(),
+        )
+        .unwrap();
+    }
+    e.ok_in("w", &["note", "start"]);
+    e.edit_in("w", |st| {
+        st.meta.insert("answerers".into(), json!([ME]));
+    });
+    let old = json!({"url": format!("{ORIGIN}:3/")});
+    fs::write(e.dir.join("state/w/.orch.json"), old.to_string()).unwrap();
+    let (s, mut a) = signed_in(&e);
+    let r = s.post(
+        "/github/register",
+        step_up_prf(&s, &mut a, "/github/register", &json!({})),
+    );
+    let m: Value = serde_json::from_str(r.body["manifest"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        m["callback_urls"],
+        json!([
+            format!("{ORIGIN}/github/callback"),
+            format!("{ORIGIN}:1/github/callback"),
+            format!("{ORIGIN}:3/github/callback")
+        ]),
+        "{m}"
+    );
+}
+
+#[test]
+fn a_write_refused_on_both_logins_does_not_blame_the_github_app() {
+    if windowless() {
+        return;
+    }
+    let e = Env::new();
+    gate_pr(&e, HEAD, 0);
+    let (s, mut a) = signed_in(&e);
+    let card = s.card_id("pr:o/r#7");
+    github_sign_in(&s, &mut a);
+    fs::write(e.dir.join("gh/limit.api+-X"), "gh: Not Found (HTTP 404)").unwrap();
+    let body = json!({"subject": "pr:o/r#7", "head": HEAD, "card": card});
+    let r = s.post("/approve", step_up_prf(&s, &mut a, "/approve", &body));
+    assert_ne!(r.status, 200, "{}", r.text);
+    assert!(r.body["github_note"].is_null(), "{}", r.text);
+    let used = tokens_used(&e);
+    assert!(
+        used.contains("ghu_first api -X") && used.contains("none api -X"),
+        "{used}"
+    );
+}
+
+#[test]
+fn a_github_token_near_its_end_is_refreshed_and_a_dead_one_asks_for_a_new_sign_in() {
+    if windowless() {
+        return;
+    }
+    let e = Env::new();
+    gate_pr(&e, HEAD, 0);
+    fs::write(e.dir.join("gh/ttl"), "60").unwrap();
+    let (s, mut a) = signed_in(&e);
+    let card = s.card_id("pr:o/r#7");
+    github_sign_in(&s, &mut a);
+    let body = json!({"subject": "pr:o/r#7", "head": HEAD, "card": card});
+
+    fs::write(e.dir.join("gh/curl.fail"), "").unwrap();
+    let r = s.post("/approve", step_up_prf(&s, &mut a, "/approve", &body));
+    assert!(r.text.contains("can't reach GitHub"), "{}", r.text);
+    assert_eq!(s.get("/whoami").body["github"]["signed_in"], true);
+    fs::remove_file(e.dir.join("gh/curl.fail")).unwrap();
+
+    let file = e.dir.join("home/.config/podio/github.json");
+    let before = fs::read_to_string(&file).unwrap();
+    fs::write(e.dir.join("gh/refresh.fail"), "").unwrap();
+    let r = s.post("/approve", step_up_prf(&s, &mut a, "/approve", &body));
+    assert!(r.text.contains("sign in to GitHub again"), "{}", r.text);
+    assert_eq!(s.get("/whoami").body["github"]["signed_in"], false);
+
+    fs::write(&file, before).unwrap();
+    fs::remove_file(e.dir.join("gh/refresh.fail")).unwrap();
+    let r = s.post("/approve", step_up_prf(&s, &mut a, "/approve", &body));
+    assert!(r.body["github_note"].is_null(), "{}", r.text);
+    assert!(tokens_used(&e).contains("ghu_second api -X"));
+}
+
+#[test]
+fn a_github_sign_in_needs_a_passkey_that_can_lock_it() {
+    if windowless() {
+        return;
+    }
+    let e = Env::new();
+    gate_pr(&e, HEAD, 0);
+    e.edit(|st| {
+        st.meta.insert("page".into(), json!({"stepup_ttl": "1h"}));
+    });
+    let (s, mut a) = signed_in(&e);
+    let card = s.card_id("pr:o/r#7");
+    for path in ["/github/register", "/github/finish"] {
+        step_up_refused(&s.post(path, json!({})), path);
+    }
+    let r = s.post(
+        "/github/register",
+        s.step_up(&mut a, "/github/register", &json!({})),
+    );
+    assert_eq!(r.status, 409, "no PRF, no sign-in: {}", r.text);
+    assert!(
+        r.text.contains("older kind. Add a new one under Settings"),
+        "{}",
+        r.text
+    );
+    set_prf(&e, 0, Some(true));
+
+    let r = s.post(
+        "/github/register",
+        step_up_prf(&s, &mut a, "/github/register", &json!({})),
+    );
+    let other = s.post(
+        "/github/register",
+        step_up_prf(&s, &mut a, "/github/register", &json!({})),
+    );
+    let other = json!({"state": state_in(other.body["action"].as_str().unwrap()), "code": "reg2"});
+    let body = json!({"state": state_in(r.body["action"].as_str().unwrap()), "code": "reg1"});
+    fs::write(e.dir.join("gh/curl.fail"), "").unwrap();
+    let finish = |a: &mut _| {
+        s.post(
+            "/github/finish",
+            step_up_prf(&s, a, "/github/finish", &body),
+        )
+    };
+    let r = finish(&mut a);
+    assert_eq!(r.status, 409, "{}", r.text);
+    fs::remove_file(e.dir.join("gh/curl.fail")).unwrap();
+    let r = finish(&mut a);
+    assert_eq!(
+        r.status, 200,
+        "an unreachable GitHub can be retried: {}",
+        r.text
+    );
+    let r = s.post(
+        "/github/finish",
+        step_up_prf(&s, &mut a, "/github/finish", &other),
+    );
+    assert_eq!(
+        r.status, 409,
+        "a second App never replaces the first: {}",
+        r.text
+    );
+    let r = s.post("/github/forget", json!({}));
+    assert_eq!(r.body["forgotten"], "podio-page-1", "{}", r.text);
+
+    github_sign_in(&s, &mut a);
+    let r = s.post("/github/forget", json!({}));
+    assert_eq!(r.status, 200, "{}", r.text);
+    let body = json!({"subject": "pr:o/r#7", "head": HEAD, "card": card});
+    let r = s.post("/approve", body);
+    assert_eq!(r.status, 200, "without it the window counts: {}", r.text);
+}
+
+fn page_ttl(e: &Env, ttl: &str) {
+    e.edit(|st| {
+        st.meta.insert("page".into(), json!({"stepup_ttl": ttl}));
+    });
+}
+
+#[test]
+fn one_passkey_check_unlocks_the_github_sign_in_for_the_window() {
+    if windowless() {
+        return;
+    }
+    let e = Env::new();
+    gate_pr(&e, HEAD, 0);
+    page_ttl(&e, "1h");
+    let (mut s, mut a) = signed_in(&e);
+    let card = s.card_id("pr:o/r#7");
+    let body = json!({"subject": "pr:o/r#7", "head": HEAD, "card": card});
+    let until = |s: &Server| s.get("/whoami").body["github"]["unlocked_until"].clone();
+    github_sign_in(&s, &mut a);
+    assert!(until(&s).is_string(), "setting it up unlocks it");
+    let r = s.post("/approve", body.clone());
+    assert_eq!(r.status, 200, "no second check: {}", r.text);
+    assert!(r.body["github_note"].is_null(), "{}", r.text);
+    let used = tokens_used(&e);
+    assert!(
+        used.contains("ghu_first api -X") && !used.contains("none api -X"),
+        "{used}"
+    );
+
+    page_ttl(&e, "always");
+    step_up_refused(&s.post("/approve", body.clone()), "under always");
+    page_ttl(&e, "1h");
+    step_up_refused(&s.post("/approve", body.clone()), "always dropped the key");
+    let r = s.post("/approve", step_up_prf(&s, &mut a, "/approve", &body));
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert_eq!(s.post("/approve", body.clone()).status, 200);
+
+    // Another session of the same person holds nothing, and its window alone opens nothing.
+    let first = (s.cookie.clone(), s.csrf.clone());
+    assert_eq!(s.sign_in(&mut a).status, 200);
+    assert!(until(&s).is_null());
+    step_up_refused(&s.post("/approve", body.clone()), "another session");
+    (s.cookie, s.csrf) = first;
+    assert!(until(&s).is_string());
+    let old = (s.cookie.clone(), s.csrf.clone());
+    s.post("/auth/logout", json!({}));
+    (s.cookie, s.csrf) = old;
+    assert_eq!(s.post("/approve", body.clone()).status, 401, "signed out");
+
+    let o = s.post("/auth/login/options", json!({}));
+    assert!(
+        o.body["prf"].is_string(),
+        "the sign-in unlocks it: {}",
+        o.text
+    );
+    let files = ["github.json", "page-sessions.json"];
+    for f in files {
+        let t = fs::read_to_string(e.dir.join("home/.config/podio").join(f)).unwrap();
+        assert!(!t.contains("ghu_") && !t.contains(PRF), "{f}: {t}");
+    }
+}
+
+#[test]
+fn a_merge_that_waits_for_checks_runs_as_the_person_while_unlocked() {
+    if windowless() {
+        return;
+    }
+    for signed_out in [false, true] {
+        let e = Env::new();
+        page_ttl(&e, "1h");
+        github_pr(&e, HEAD, "APPROVED", true);
+        let checks = e.dir.join("gh/checks.json");
+        fs::write(
+            &checks,
+            json!([{"name": "e2e", "state": "IN_PROGRESS", "bucket": "pending", "startedAt": "2026-12-10T00:00:00Z"}])
+                .to_string(),
+        )
+        .unwrap();
+        let id = merge_todo(&e, 7, HEAD, "standard", &json!({"when_green": true}));
+        let (s, mut a) = signed_in_with(&e, &[("PODIO_MERGE_WATCH_EVERY", "1")]);
+        checked_card(&s, &format!("todo:{id}"));
+        github_sign_in(&s, &mut a);
+        let card = s.card_id(&format!("todo:{id}"));
+        let body = json!({"todo": id.to_string(), "head": HEAD, "card": card});
+        assert_eq!(s.post("/approve-merge", body).status, 202);
+        if signed_out {
+            s.post("/auth/logout", json!({}));
+        }
+        fs::remove_file(&checks).unwrap();
+        assert!(eventually(|| todo_of(&e, id)["done_at"].is_string()));
+        let who = if signed_out { "none" } else { "ghu_first" };
+        let used = tokens_used(&e);
+        let merges: Vec<&str> = used.lines().filter(|l| l.contains("pr merge")).collect();
+        assert!(
+            !merges.is_empty() && merges.iter().all(|l| l.starts_with(who)),
+            "{signed_out}: {used}"
+        );
+    }
+}
+
+#[test]
+fn a_restart_locks_the_github_sign_in_again_though_the_window_stays() {
+    if windowless() {
+        return;
+    }
+    let e = Env::new();
+    gate_pr(&e, HEAD, 0);
+    page_ttl(&e, "1h");
+    let (s, mut a) = signed_in(&e);
+    github_sign_in(&s, &mut a);
+    let (cookie, csrf) = (s.cookie.clone(), s.csrf.clone());
+    drop(s);
+    let mut s = e.serve();
+    (s.cookie, s.csrf) = (cookie, csrf);
+    let who = s.get("/whoami").body;
+    assert!(who["stepped_up_until"].is_string(), "{who}");
+    assert!(who["github"]["unlocked_until"].is_null(), "{who}");
+    let card = s.card_id("pr:o/r#7");
+    let body = json!({"subject": "pr:o/r#7", "head": HEAD, "card": card});
+    step_up_refused(&s.post("/approve", body), "the key went with the process");
+}
+
+#[test]
+fn a_second_passkey_opens_the_github_sign_in_once_the_first_lets_it() {
+    if windowless() {
+        return;
+    }
+    for ttl in ["1h", "always"] {
+        let e = Env::new();
+        gate_pr(&e, HEAD, 0);
+        page_ttl(&e, ttl);
+        let (s, mut phone) = signed_in(&e);
+        let card = s.card_id("pr:o/r#7");
+        github_sign_in(&s, &mut phone);
+        let mut desk = authenticator();
+        let id = s.enroll(&mut desk, None).body["registered"].clone();
+        // Each passkey gives its own PRF output.
+        let other = |mut b: Value| {
+            b["stepup"]["prf"] = json!(PRF.replace("Bw", "CQ"));
+            b
+        };
+        let opens = || s.get("/whoami").body["github"]["passkeys"].clone();
+        assert_eq!(opens().as_array().unwrap().len(), 1);
+
+        let bare = json!({"id": id, "ticket": "made-up"});
+        let r = s.post(
+            "/github/share",
+            other(s.step_up(&mut desk, "/github/share", &bare)),
+        );
+        assert_eq!(
+            r.status, 409,
+            "{ttl}: not without the first passkey: {}",
+            r.text
+        );
+        let u = s.post("/github/unlock", json!({}));
+        let u = if ttl == "always" {
+            step_up_refused(&u, "locked");
+            s.post(
+                "/github/unlock",
+                step_up_prf(&s, &mut phone, "/github/unlock", &json!({})),
+            )
+        } else {
+            u
+        };
+        assert_eq!(u.status, 200, "{ttl}: {}", u.text);
+        let sly = json!({"state": u.body["ticket"], "code": "in1"});
+        step_up_refused(
+            &s.post("/github/finish", sly),
+            "a ticket is no trip to GitHub",
+        );
+        let body = json!({"id": id, "ticket": u.body["ticket"]});
+        step_up_refused(
+            &s.post("/github/share", body.clone()),
+            "the new passkey confirms it",
+        );
+        let r = s.post(
+            "/github/share",
+            other(s.step_up(&mut desk, "/github/share", &body)),
+        );
+        assert_eq!(r.status, 200, "{ttl}: {}", r.text);
+        assert_eq!(opens().as_array().unwrap().len(), 2, "{}", opens());
+        let r = s.post(
+            "/github/share",
+            other(s.step_up(&mut desk, "/github/share", &body)),
+        );
+        assert_eq!(r.status, 409, "a ticket is single use: {}", r.text);
+
+        page_ttl(&e, "always");
+        let body = json!({"subject": "pr:o/r#7", "head": HEAD, "card": card});
+        let r = s.post("/approve", other(s.step_up(&mut desk, "/approve", &body)));
+        assert_eq!(r.status, 200, "{ttl}: {}", r.text);
+        assert!(r.body["github_note"].is_null(), "{ttl}: {}", r.text);
+        assert!(tokens_used(&e).contains("ghu_first api -X"));
+
+        // Either may go now, with no warning; the sign-in stays with the other.
+        let first = e.ok("central", &["page", "passkeys", "--json"])[0]["id"].clone();
+        let gone = json!({"id": first});
+        let path = "/auth/passkey/remove";
+        let r = s.post(path, s.step_up(&mut desk, path, &gone));
+        assert_eq!(r.status, 200, "{ttl}: {}", r.text);
+        assert_eq!(opens(), json!([id]));
+    }
+}
+
+#[test]
+fn github_setup_takes_one_check_and_the_test_names_what_the_app_misses() {
+    if windowless() {
+        return;
+    }
+    let e = Env::new();
+    gate_pr(&e, HEAD, 0);
+    page_ttl(&e, "1h");
+    let (mut s, mut a) = signed_in(&e);
+    let r = s.post(
+        "/github/register",
+        step_up_prf(&s, &mut a, "/github/register", &json!({})),
+    );
+    let m: Value = serde_json::from_str(r.body["manifest"].as_str().unwrap()).unwrap();
+    assert_eq!(m["setup_url"], format!("{ORIGIN}/github/callback"), "{m}");
+    let body = json!({"state": state_in(r.body["action"].as_str().unwrap()), "code": "reg1"});
+
+    let first = (s.cookie.clone(), s.csrf.clone());
+    assert_eq!(s.sign_in(&mut a).status, 200);
+    step_up_refused(&s.post("/github/finish", body.clone()), "another session");
+    (s.cookie, s.csrf) = first;
+
+    let r = s.post("/github/finish", body);
+    assert_eq!(r.status, 200, "{}", r.text);
+    let body = json!({"state": state_in(r.body["next"].as_str().unwrap()), "code": "in1"});
+    let r = s.post("/github/finish", body);
+    assert_eq!(r.body["signed_in"], "me", "{}", r.text);
+
+    let r = s.post("/github/test", json!({}));
+    assert_eq!(r.body["repositories"], 2, "{}", r.text);
+    assert_eq!(r.body["missing"], json!([]), "{}", r.text);
+    fs::write(e.dir.join("gh/installs.none"), "").unwrap();
+    let r = s.post("/github/test", json!({}));
+    assert_eq!(r.body["repositories"], 0, "{}", r.text);
+    assert_eq!(r.body["missing"], json!(["o/r"]), "{}", r.text);
+}
+
+/// The passkeys file with `prf` set on its `n`th passkey, or taken off.
+fn set_prf(e: &Env, n: usize, prf: Option<bool>) {
+    let p = e.dir.join("home/.config/podio/passkeys.json");
+    let mut v: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+    let c = v["credentials"][n].as_object_mut().unwrap();
+    c.remove("prf");
+    if let Some(b) = prf {
+        c.insert("prf".into(), json!(b));
+    }
+    fs::write(p, v.to_string()).unwrap();
+}
+
+#[test]
+fn an_older_passkey_is_named_as_such_and_a_new_one_does_the_github_steps() {
+    if windowless() {
+        return;
+    }
+    let e = Env::new();
+    let (mut s, mut old) = signed_in(&e);
+    set_prf(&e, 0, None);
+    let ask = json!({"path": "/github/register", "body": {}});
+
+    let r = s.post(
+        "/github/register",
+        s.step_up(&mut old, "/github/register", &json!({})),
+    );
+    assert_eq!(r.status, 409, "{}", r.text);
+    assert!(
+        r.text.contains("Add a new one under Settings"),
+        "{}",
+        r.text
+    );
+    let keys = s.get("/whoami").body["passkeys"].clone();
+    assert_eq!(keys[0]["prf"], false, "{keys}");
+    let r = s.post("/auth/stepup/options", ask);
+    assert_eq!(r.status, 403, "refused before the prompt now: {}", r.text);
+    assert!(r.text.contains("older kind"), "{}", r.text);
+
+    // One that only claimed to when it was made is found out the same way.
+    set_prf(&e, 0, Some(true));
+    let r = s.post(
+        "/github/register",
+        s.step_up(&mut old, "/github/register", &json!({})),
+    );
+    assert_eq!(r.status, 409, "{}", r.text);
+    assert_eq!(s.get("/whoami").body["passkeys"][0]["prf"], false);
+
+    // The same device may add another: only a passkey that can lock the sign-in is excluded.
+    let o = s.post("/auth/register/options", json!({}));
+    let pk = &o.body["options"]["publicKey"];
+    let none = |v: &Value| v.as_array().is_none_or(Vec::is_empty);
+    assert!(none(&pk["excludeCredentials"]), "{pk}");
+    let sel = &pk["authenticatorSelection"];
+    assert_eq!(sel["residentKey"], "required", "{pk}");
+    assert_eq!(sel["requireResidentKey"], true, "{pk}");
+    let first_user = pk["user"]["id"].clone();
+    let mut new = authenticator();
+    let r = s.enroll(&mut new, None);
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert_eq!(r.body["prf"], true, "{}", r.text);
+
+    let o = s.post("/auth/register/options", json!({}));
+    let pk = &o.body["options"]["publicKey"];
+    assert_eq!(
+        pk["excludeCredentials"].as_array().unwrap().len(),
+        1,
+        "{pk}"
+    );
+    assert_ne!(
+        pk["user"]["id"], first_user,
+        "a handle of its own, so no passkey replaces another"
+    );
+
+    let allowed = |path: &str, body: Value| {
+        let o = s.post("/auth/stepup/options", json!({"path": path, "body": body}));
+        assert_eq!(o.status, 200, "{path}: {}", o.text);
+        o.body["options"]["publicKey"]["allowCredentials"]
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    assert_eq!(
+        allowed("/github/register", json!({})),
+        1,
+        "the new one only"
+    );
+    assert_eq!(
+        allowed("/approve", json!({"card": "x"})),
+        2,
+        "both still work"
+    );
+    github_sign_in(&s, &mut new);
+    assert_eq!(
+        allowed("/approve", json!({"card": "x"})),
+        1,
+        "the one that opens the GitHub sign-in"
+    );
+    let r = s.sign_in(&mut old);
+    assert_eq!(r.status, 200, "the old one still signs in: {}", r.text);
+}
+
+#[test]
+fn githubs_way_back_keeps_no_session_and_runs_only_the_pages_own_script() {
+    let e = Env::new();
+    let s = e.serve();
+    let r = s.get("/github/callback?code=c&state=s");
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert!(!r.text.contains("code=c"), "{}", r.text);
+    assert!(r.header("set-cookie").is_none());
+    let csp = |p: &str| {
+        let r = s.get(p);
+        r.header("content-security-policy").unwrap().to_string()
+    };
+    assert!(csp("/").contains("form-action 'none'"), "{}", csp("/"));
+    let new = csp("/github/new");
+    assert!(new.contains("form-action https://github.com;"), "{new}");
+    let page = s.get("/page.js").text;
+    assert!(
+        page.contains("button(\"Set up GitHub sign-in\", start")
+            && page.contains("run: [\"Create it on GitHub\", githubRegister]"),
+        "the first button opens the steps, which say what GitHub shows: {page}"
+    );
+    let js = s.get("/github/callback.js");
+    assert!(js.text.contains("location.replace"), "{}", js.text);
+}
+
 fn accept_todo(e: &Env, title: &str) -> i64 {
     add_todo(
         e,
@@ -2083,8 +3017,9 @@ fn the_page_renders_cards_merged_and_domain_items_and_streams_changes() {
     let second = read_event(&mut reader);
     assert_ne!(first, second, "a change reaches the page");
     assert!(
-        started.elapsed() < Duration::from_secs(3),
-        "within two seconds or so"
+        started.elapsed() < Duration::from_secs(2),
+        "a change reaches the page within two seconds: {:?}",
+        started.elapsed()
     );
 }
 
@@ -3125,7 +4060,7 @@ fn whoami_names_the_github_login_the_actions_use() {
 }
 
 #[test]
-fn for_you_lists_urgent_first_then_oldest_with_a_sort_and_a_summary() {
+fn the_inbox_has_a_count_header_and_fixed_sections_needs_you_first_oldest_first() {
     let e = Env::new();
     let old = add_todo(
         &e,
@@ -3166,20 +4101,175 @@ fn for_you_lists_urgent_first_then_oldest_with_a_sort_and_a_summary() {
         page.contains("1 decision · 3 tasks · urgent first"),
         "the summary bar: {page}"
     );
-    for opt in ["oldest", "newest", "domain", "size"] {
-        assert!(
-            page.contains(&format!("<option value=\"{opt}\"")),
-            "{opt}: {page}"
-        );
-    }
-    assert!(page.contains("<select id=\"sort\""), "{page}");
+    let sections: Vec<usize> = ["pinned", "needs"]
+        .iter()
+        .map(|id| {
+            at(
+                &page,
+                &format!("<section class=\"uk-section\" data-section=\"{id}\""),
+            )
+        })
+        .collect();
+    assert!(
+        at(&page, "<uk-count-header class=\"uk-counts\" for=\"inbox\"")
+            < at(&page, "<uk-session-list id=\"inbox\"")
+            && sections[0] < sections[1]
+            && sections[1] < order[1],
+        "a count header, then the fixed sections, urgent pinned above needs you: {page}"
+    );
+    assert!(
+        page.contains("data-filter=\"needs\" data-one=\"needs you\" data-many=\"need you\" aria-pressed=\"false\" data-tone=\"needs\"><b>4</b>need you</button>"),
+        "{page}"
+    );
+    assert!(
+        page.contains("<span class=\"uk-section__count\">3</span>"),
+        "needs you holds the three that aren't urgent: {page}"
+    );
+    assert!(
+        !page.contains("id=\"sort\""),
+        "the kit's sections fix the order: {page}"
+    );
     assert!(page.contains("data-urgent=\"1\""), "{page}");
+}
+
+#[test]
+fn a_question_row_leads_with_its_question_and_answers_through_the_cards_own_button() {
+    let e = Env::new();
+    let dec = add_decision(&e, "Ship it?");
+    let s = e.serve();
+    let page = s.get("/").text;
+    let row = &page[at(
+        &page,
+        &format!("<div class=\"uk-session\" data-id=\"decision:{dec}@"),
+    )..];
+    let row = &row[..at(row, "</uk-session-list>")];
+    for shown in [
+        "data-state=\"needs-answer\"",
+        "<span class=\"uk-session__title\">Ship it?</span>",
+        "<span class=\"uk-session__summary\" data-question>w</span>",
+        "row-act\" data-pick=\"answer\" data-reply=\"yes\"",
+    ] {
+        assert!(row.contains(shown), "{shown}: {row}");
+    }
+    assert!(
+        !row.contains("<article"),
+        "the card is in the detail: {row}"
+    );
+    let detail = &page[at(&page, "<section id=\"detail\"")..];
+    for shown in [
+        "data-pick=\"answer\" data-reply=\"yes\"><span class=\"uk-option__num\">1</span>",
+        "data-pick=\"answer\" data-reply=\"no\"><span class=\"uk-option__num\">2</span>",
+        "data-confirm=\"Tap again: yes\" data-action=\"answer\"",
+    ] {
+        assert!(detail.contains(shown), "{shown}: {detail}");
+    }
+    let js = s.get("/page.js").text;
+    let press = &js[at(&js, "const press = (id, opt) => {")..];
+    assert!(
+        at(press, "pickButton(id, opt)") < at(press, "return armOption(opt)")
+            && at(press, "return armOption(opt)") < at(press, "act(b, true)"),
+        "a row's button arms first, then presses the card's own: {press}"
+    );
+    let pick = &js[at(&js, "function pickButton(")..at(&js, "function setupInbox()")];
+    assert!(
+        pick.contains("!b.dataset.override && !b.dataset.overrideRed && !b.dataset.free"),
+        "a key never overrides: {pick}"
+    );
+    assert!(
+        js.contains("if (busy || signing || typing() || undoing() || engaged())"),
+        "a live reload waits out an undo window, a sign-in and a hand on the page: {js}"
+    );
+}
+
+#[test]
+fn approval_rows_offer_only_the_cards_guarded_buttons_as_numbered_options() {
+    let e = Env::new();
+    github_pr(&e, HEAD, "REVIEW_REQUIRED", false);
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({"approve_only": true}));
+    let (s, _a) = signed_in(&e);
+    checked_card(&s, &format!("todo:{id}"));
+    let page = s.get("/").text;
+    let row = &page[at(&page, &format!("data-id=\"todo:{id}@"))..];
+    assert!(
+        row[..at(row, "</uk-session-list>")].contains("data-state=\"needs-approval\""),
+        "{row}"
+    );
+    let item = &page[at(&page, &format!("data-for=\"todo:{id}@"))..];
+    let head = &item[..at(item, "<article")];
+    assert!(
+        head.contains("data-pick=\"approve-todo\" data-reply=\"\"><span class=\"uk-option__num\">1</span><span class=\"uk-option__body\"><span class=\"uk-option__label\">Approve (no merge)</span>"),
+        "{head}"
+    );
+    let b = merge_button(&page, id, "approve-todo").expect("the card's own button");
+    assert!(b.contains("data-confirm="), "{b}");
+    assert!(!head.contains("data-pick=\"merge\""), "{head}");
+}
+
+#[test]
+fn the_inbox_keys_come_from_the_kit_and_e_clears_a_card_behind_an_undo() {
+    let e = Env::new();
+    add_todo(&e, "A task", &json!({}));
+    let s = e.serve();
+    let page = s.get("/").text;
+    assert!(
+        page.contains("<uk-shortcut-sheet></uk-shortcut-sheet>")
+            && page.contains("id=\"keys\">Keyboard shortcuts</button>"),
+        "the kit's keyboard map: {page}"
+    );
+    let kit = s.get("/ui-kit.js").text;
+    for binding in [
+        "{ id: \"next\", combos: [\"j\", \"arrowdown\"]",
+        "combos: [\"k\", \"arrowup\"]",
+        "{ id: \"peek\", combos: [\"space\"]",
+        "label: \"Undo, then close peek, then clear selection\"",
+        "{ id: \"clear\", combos: [\"e\"], label: \"Clear the card\"",
+        "if (row && this.emit(\"uk-clear\", row)) this.dismiss(row, \"Cleared\");",
+    ] {
+        assert!(kit.contains(binding), "{binding}");
+    }
+    let list = &kit[at(&kit, "var SessionList = class")..at(&kit, "define(\"uk-session-list\"")];
+    let esc = &list[at(list, "if (event.key === \"Escape\") {")..];
+    assert!(
+        at(esc, "if (handleEscape()) return handled();") < at(esc, "this.select(null, false);"),
+        "Esc undoes or closes the peek (its layers, newest first) before it clears the selection"
+    );
+    let js = s.get("/page.js").text;
+    let glue = &js[at(&js, "function setupInbox()")..];
+    for shown in [
+        "list.addEventListener(\"uk-clear\"",
+        "list.addEventListener(\"uk-undo\"",
+        "for (const ev of [\"uk-remove\", \"uk-archive\"]) list.addEventListener(ev, (e) => e.preventDefault());",
+        "list.addEventListener(\"uk-open\", (e) => openItem(e.detail.id));",
+        "if (gone[row.dataset.id]) { row.remove(); hid++; }",
+    ] {
+        assert!(glue.contains(shown), "{shown}: {glue}");
+    }
+    assert!(
+        js.contains("try { localStorage.setItem(CLEARED_KEY"),
+        "{js}"
+    );
+    let clear = &glue[at(glue, "\"uk-clear\"")..at(glue, "\"uk-undo\"")];
+    assert!(!clear.contains("post("), "clearing writes nothing: {clear}");
+    let css = s.get("/page.css").text;
+    assert!(
+        css.contains("main[data-view] .detail { display: none; }"),
+        "without the script every card stays shown: {css}"
+    );
+}
+
+#[test]
+fn the_theme_radios_never_count_as_typing_and_notices_show_without_the_kit() {
+    let e = Env::new();
+    let s = e.serve();
     let js = s.get("/page.js").text;
     assert!(
-        js.contains("for-you-sort")
-            && js.contains("try { saved = localStorage.getItem")
-            && js.contains("try { localStorage.setItem"),
-        "the choice is saved in localStorage, guarded: {js}"
+        js.contains("main input:not([type=radio]):not([type=checkbox])"),
+        "a radio's value is never typing, so the page still reloads itself: {js}"
+    );
+    assert!(
+        js.contains("const kit = typeof box.show === \"function\"")
+            && js.contains("whenDefined(\"uk-toast-region\")"),
+        "notices fall back to plain markup until the kit loads: {js}"
     );
 }
 
@@ -3198,7 +4288,7 @@ fn a_todo_card_shows_its_id_size_due_waiting_and_notes() {
     for shown in [
         format!("<span class=\"muted id\">#{id}</span>"),
         format!("<span class=\"muted id\">#{did}</span>"),
-        "<span class=\"pill\">15 min</span>".to_string(),
+        "<span class=\"uk-state\" data-tone=\"tag\"><span class=\"uk-state__label\">15 min</span></span>".to_string(),
         "Due 2026-12-12".to_string(),
         "waiting <time datetime=\"2026-12-10T00:00:00+00:00\" data-rel=\"waiting\"".to_string(),
         "Note <time datetime=\"2026-12-10T00:00:00+00:00\" data-rel=\"ago\"".to_string(),
@@ -3229,7 +4319,7 @@ fn a_decision_kept_to_its_thread_gets_copy_buttons_and_a_hint() {
         (y.to_string(), x.to_string())
     };
     assert!(
-        a.contains("class=\"copy\" data-copy=\"ship it\">ship it</button>"),
+        a.contains("class=\"uk-btn copy\" data-copy=\"ship it\">ship it</button>"),
         "{a}"
     );
     assert!(a.contains("Answer in its thread"), "{a}");
@@ -3280,7 +4370,7 @@ fn steps_get_copy_buttons_and_commands_are_copied_all_at_once() {
     add_todo(&e, "One command", &json!({"steps": ["cargo test", "Look"]}));
     let page = e.serve().get("/").text;
     assert!(
-        page.contains("<div class=\"cmd\"><pre><code>git pull --ff-only</code></pre><button type=\"button\" class=\"copy\""),
+        page.contains("<div class=\"cmd\"><div class=\"uk-codeblock\"><pre><code>git pull --ff-only</code></pre></div><button type=\"button\" class=\"uk-btn copy\" data-copy=\"git pull --ff-only\""),
         "a command with its copy button, the $ stripped: {page}"
     );
     assert!(
@@ -3320,10 +4410,10 @@ fn an_apply_card_shows_a_coloured_diff_who_it_runs_as_and_steps_folded() {
         "<span class=\"add\">+    timeout-minutes: 10</span>",
         "<span class=\"hunk\">@@",
         "<span class=\"file\">+++ b/.github/workflows/ci.yml</span>",
-        "<ul class=\"files\"><li><code>.github/workflows/ci.yml</code></li></ul>",
+        "<ul class=\"files\"><li><code class=\"uk-code-inline\">.github/workflows/ci.yml</code></li></ul>",
         "data-as=\"apply\" data-branch=\"fix-ci\"",
         "data-needs-gh=\"1\"",
-        "<details class=\"by-hand\"><summary>Or do it by hand</summary>",
+        "<details class=\"uk-disclosure by-hand\"><summary><span class=\"uk-icon uk-disclosure__chevron\" data-icon=\"chevron-right\" aria-hidden=\"true\"></span>Or do it by hand</summary>",
     ] {
         assert!(page.contains(shown), "{shown}: {page}");
     }
@@ -3372,7 +4462,7 @@ fn a_long_patch_offers_show_all_and_a_failed_apply_shows_its_last_try() {
     let page = s.get("/").text;
     assert!(page.contains("<pre class=\"diff long\">"), "{page}");
     assert!(
-        page.contains("class=\"show-all\">Show all</button>"),
+        page.contains("class=\"uk-btn show-all\">Show all</button>"),
         "{page}"
     );
     assert!(!page.contains("Last try failed"), "{page}");
@@ -3423,16 +4513,14 @@ fn shown(html: &str, id: &str) -> bool {
 }
 
 fn utc_ago(hours: u32) -> String {
-    let o = Command::new("date")
-        .args([
-            "-u",
-            "-d",
-            &format!("{hours} hours ago"),
-            "+%Y-%m-%dT%H:%M:%S+00:00",
-        ])
-        .output()
-        .unwrap();
-    String::from_utf8(o.stdout).unwrap().trim().to_string()
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let then = i64::try_from(now).unwrap() - i64::from(hours) * 3600;
+    let t = chrono::DateTime::from_timestamp(then, 0).unwrap();
+    let (day, time) = (t.date_naive(), t.time());
+    format!("{day:?}T{time:?}+00:00")
 }
 
 fn seed_status(e: &Env) {
@@ -3494,17 +4582,17 @@ fn each_status_section_shows_with_data_and_is_absent_without_it() {
         "the CSP forbids inline style: {html}"
     );
     for want in [
-        "Merge: <strong>class</strong> · Deploy: <strong>ask</strong> · Guarded: <strong>none</strong> · Page clicks wake: <strong>per central_wake</strong>",
+        "Merge: <strong>class</strong> · Deploy: <strong>ask</strong> · Guarded: <strong>none</strong> · Page clicks wake: <strong>per central_wake</strong> · Notify: <strong>urgent</strong>",
         "Cert &lt;expires&gt;",
-        "<span class=\"pill high\">high</span>",
+        "<span class=\"uk-state\" data-state=\"risk-high\" data-tone=\"error\"><span class=\"uk-risk\" data-level=\"high\" aria-hidden=\"true\"><i></i><i></i><i></i></span><span class=\"uk-state__label\">high</span></span>",
         "Due <time datetime=\"2026-12-12T00:00:00+00:00\">Fri 11 Dec, 16:00</time>",
         "Ship &lt;it&gt;",
         "Reply please · todo:9",
         "3 h ago",
         "<li>start</li>",
         "<a href=\"https://t3.example/t-api\" rel=\"noopener noreferrer\" target=\"_blank\">api</a>",
-        "<span class=\"pill blocked\">blocked</span>",
-        "<span class=\"pill bad\">stalled</span>",
+        "<span class=\"uk-state\" data-tone=\"error\"><span class=\"uk-glyph\" data-state=\"failed\" aria-hidden=\"true\"></span><span class=\"uk-state__label\">blocked</span></span>",
+        "<span class=\"uk-state\" data-tone=\"error\"><span class=\"uk-glyph\" data-state=\"failed\" aria-hidden=\"true\"></span><span class=\"uk-state__label\">stalled</span></span>",
         "Next: Pick a name",
         "Outcome: Ship v1",
         "legal is slow",
@@ -3512,12 +4600,12 @@ fn each_status_section_shows_with_data_and_is_absent_without_it() {
         "Add &lt;api&gt;",
         "no Merge card",
         "Ship api",
-        "<span class=\"pill queued\">queued</span>",
+        "<span class=\"uk-state\" data-tone=\"tag\"><span class=\"uk-state__label\">queued</span></span>",
         "Last: Last one",
-        "<span class=\"pill verified\">verified</span>",
+        "<span class=\"uk-state\" data-tone=\"done\"><span class=\"uk-glyph\" data-state=\"ready\" aria-hidden=\"true\"></span><span class=\"uk-state__label\">verified</span></span>",
         "$0 of $50 / week",
-        "<details class=\"fold\"><summary><h2>Spend and observe mode</h2>",
-        "<details class=\"fold\"><summary><h2>Roster <span class=\"count\">2</span>",
+        "<details class=\"uk-disclosure fold\"><summary><span class=\"uk-icon uk-disclosure__chevron\" data-icon=\"chevron-right\" aria-hidden=\"true\"></span><h2>Spend and observe mode</h2>",
+        "<details class=\"uk-disclosure fold\"><summary><span class=\"uk-icon uk-disclosure__chevron\" data-icon=\"chevron-right\" aria-hidden=\"true\"></span><h2>Roster <span class=\"count\">2</span>",
         "Central hasn&#39;t pulled ever",
     ] {
         assert!(html.contains(want), "{want}: {html}");
@@ -3552,6 +4640,39 @@ fn a_scope_without_a_central_thread_says_so_on_the_page() {
     let html = s.get("/").text;
     assert!(shown(&html, "problems"), "{html}");
     assert!(html.contains("No central thread on the roster"), "{html}");
+}
+
+#[test]
+fn the_notification_feed_lists_the_emitted_events_newest_first_with_times() {
+    let e = Env::new();
+    let s = e.serve();
+    let html = s.get("/").text;
+    assert!(html.contains("Nothing has been sent."), "{html}");
+    drop(s);
+    for m in ["first", "second"] {
+        e.store()
+            .append_event(
+                &Actor::Central,
+                "notify.emitted",
+                Some("t:1"),
+                &json!({"key": "t:1", "urgency": "normal", "title": "For you", "message": m,
+                    "skill": "ntfy-sender", "link": "https://ntfy.example/topic"}),
+            )
+            .unwrap();
+    }
+    let s = e.serve();
+    let html = s.get("/").text;
+    let at = |m: &str| {
+        html.find(&format!("<p class=\"uk-note__text\">{m}</p>"))
+            .unwrap_or_else(|| panic!("{m}: {html}"))
+    };
+    assert!(at("second") < at("first"), "{html}");
+    assert!(
+        html.contains("<span class=\"uk-note__time\"><time datetime="),
+        "{html}"
+    );
+    assert!(!html.contains("ntfy"), "{html}");
+    assert!(!s.get("/status.json").text.contains("ntfy"));
 }
 
 #[test]
@@ -3870,6 +4991,113 @@ fn merge_merges_at_the_pinned_head_as_central_and_settles_the_todo() {
     );
 }
 
+/// The detail's part of the page: every card in full, once.
+fn detail_of(page: &str) -> &str {
+    let at = page.find("<section id=\"detail\"").expect("a detail");
+    let end = at + page[at..].find("id=\"view-more\"").unwrap();
+    &page[at..end]
+}
+
+fn attr(button: &str, name: &str) -> String {
+    let needle = format!("{name}=\"");
+    let at = button.find(&needle).unwrap() + needle.len();
+    button[at..at + button[at..].find('"').unwrap()].to_string()
+}
+
+#[test]
+fn every_domains_merge_card_is_in_the_detail_once_and_merges_only_at_the_pinned_head() {
+    let e = Env::new();
+    github_pr(&e, HEAD, "APPROVED", true);
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+    let other = merge_todo(&e, 8, HEAD, "standard", &json!({}));
+    e.edit(|st| {
+        for t in st.list_mut(Collection::Todos) {
+            if t["id"] == other {
+                t["domain"] = json!("web");
+            }
+        }
+        for p in st.list_mut(Collection::Prs) {
+            if p["number"] == 8 {
+                p["domain"] = json!("web");
+            }
+        }
+    });
+    e.thread("api", "domain", "here");
+    e.thread("web", "domain", "here");
+    e.store()
+        .append_event(
+            &Actor::Central,
+            "pr.review",
+            Some(PR7),
+            &json!({"url": PR7, "head": HEAD, "reviewer": "central", "verdict": "clean",
+                "findings": null, "at": "2026-12-10T00:00:00+00:00"}),
+        )
+        .unwrap();
+    let (s, mut a) = signed_in(&e);
+    checked_card(&s, &format!("todo:{id}"));
+    checked_card(&s, &format!("todo:{other}"));
+    let c = card_of(&s, &format!("todo:{id}"));
+    assert_eq!(c["review"]["verdict"], "clean", "{c}");
+    let page = s.get("/").text;
+    let q = detail_of(&page);
+    assert_eq!(q.matches("<div class=\"uk-review\" ").count(), 2, "{q}");
+    for subject in [format!("todo:{id}"), format!("todo:{other}")] {
+        let card = card_of(&s, &subject)["id"].as_str().unwrap().to_string();
+        let own = format!("data-card=\"{card}\"");
+        assert_eq!(
+            page.matches(&format!("\" data-id=\"{card}\" data-urgent="))
+                .count(),
+            1,
+            "{card} is rendered once: {page}"
+        );
+        assert!(
+            page.matches(&own).count() == q.matches(&own).count(),
+            "{card}'s buttons live only in the queue: {page}"
+        );
+        assert!(
+            page.contains(&format!("id=\"item-{card}\" data-for=\"{card}\"")),
+            "{card}'s row opens its own item: {page}"
+        );
+    }
+    for dom in ["api", "web"] {
+        assert!(q.contains(&format!("data-domain=\"{dom}\"")), "{dom}: {q}");
+    }
+    assert!(q.contains("uk-review__verdict\">Ready to merge<"), "{q}");
+    assert!(q.contains("data-risk=\"low\""), "{q}");
+    assert!(q.contains("Reviewed clean by central at aaaaaaa"), "{q}");
+    assert!(q.contains("class=\"uk-pr\" data-pr=\"ready\""), "{q}");
+    assert!(
+        q.find("uk-evidence").unwrap() < q.find("Diff at aaaaaaa").unwrap(),
+        "{q}"
+    );
+
+    let b = merge_button(q, id, "merge").expect("the card's own Merge in the queue");
+    assert_eq!(attr(&b, "data-head"), HEAD, "{b}");
+    let card = attr(&b, "data-card");
+    assert_eq!(card, s.card_id(&format!("todo:{id}")), "{b}");
+    let todo = attr(&b, "data-todo");
+    let moved = json!({"todo": todo, "override": false, "head": "b".repeat(40), "card": card});
+    let r = s.post("/merge", s.step_up(&mut a, "/merge", &moved));
+    assert_eq!(r.status, 409, "another head: {}", r.text);
+    assert!(!e.gh_calls().contains("pr merge"), "{}", e.gh_calls());
+
+    let body =
+        json!({"todo": todo, "override": false, "head": attr(&b, "data-head"), "card": card});
+    step_up_refused(
+        &s.post("/merge", body.clone()),
+        "merge from the queue, no step-up",
+    );
+    let r = s.post("/merge", s.step_up(&mut a, "/merge", &body));
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert!(
+        e.gh_calls().contains(&format!(
+            "pr merge {PR7} --squash --match-head-commit {HEAD}\n"
+        )),
+        "{}",
+        e.gh_calls()
+    );
+}
+
 #[test]
 fn merge_refuses_another_head_red_checks_and_a_closed_repo() {
     let e = Env::new();
@@ -3940,6 +5168,10 @@ fn override_merges_with_admin_only_for_a_class_no_person_needs() {
     let r = s.post("/merge", s.step_up(&mut a, "/merge", &body));
     assert_eq!(r.status, 403, "a class needing a person: {}", r.text);
     assert!(
+        !s.get("/").text.contains("Merge anyway"),
+        "no override over a red check either"
+    );
+    assert!(
         r.body["error"]
             .as_str()
             .unwrap()
@@ -3953,6 +5185,13 @@ fn override_merges_with_admin_only_for_a_class_no_person_needs() {
     let r = s.post("/security/set", s.step_up(&mut a, "/security/set", &allow));
     assert_eq!(r.status, 200, "{}", r.text);
     let r = s.post("/merge", s.step_up(&mut a, "/merge", &body));
+    assert_eq!(r.status, 409, "never over a red check: {}", r.text);
+    assert_eq!(r.body["error"], "checks red: ci", "{}", r.text);
+    assert!(!e.gh_calls().contains("pr merge"));
+
+    fs::remove_file(e.dir.join("gh/checks.json")).unwrap();
+    github_pr(&e, HEAD, "CHANGES_REQUESTED", true);
+    let r = s.post("/merge", s.step_up(&mut a, "/merge", &body));
     assert_eq!(r.status, 200, "override_person_classes allow: {}", r.text);
     let calls = e.gh_calls();
     assert!(
@@ -3963,18 +5202,25 @@ fn override_merges_with_admin_only_for_a_class_no_person_needs() {
     );
     let ev = e.store().events(Some("merge.override"), 0).unwrap();
     assert_eq!(ev.len(), 1);
-    assert_eq!(ev[0].payload["unmet"], json!(["ci (failure)"]));
+    assert_eq!(
+        ev[0].payload["unmet"],
+        json!(["review (changes requested)"])
+    );
     assert!(todo_of(&e, guarded)["notes"][0]["text"]
         .as_str()
         .unwrap()
-        .contains("overriding: ci (failure)"));
+        .contains("overriding: review (changes requested)"));
 }
 
 #[test]
 fn override_is_offered_and_works_for_a_class_no_person_needs() {
     let e = Env::new();
-    github_pr(&e, HEAD, "APPROVED", true);
-    red_check(&e);
+    github_pr(&e, HEAD, "CHANGES_REQUESTED", true);
+    let pr = e.dir.join("gh/pr.json");
+    let own = fs::read_to_string(&pr)
+        .unwrap()
+        .replace("\"someone\"", "\"me\"");
+    fs::write(&pr, own).unwrap();
     let id = merge_todo(&e, 7, HEAD, "standard", &json!({}));
     let (s, mut a) = signed_in(&e);
     let c = checked_card(&s, &format!("todo:{id}"));
@@ -3984,6 +5230,295 @@ fn override_is_offered_and_works_for_a_class_no_person_needs() {
     let r = s.post("/merge", s.step_up(&mut a, "/merge", &body));
     assert_eq!(r.status, 200, "{}", r.text);
     assert!(e.gh_calls().contains("--admin"));
+}
+
+#[test]
+fn a_red_head_shows_checks_red_and_every_merge_path_refuses_without_calling_github() {
+    let e = Env::new();
+    github_pr(&e, HEAD, "APPROVED", true);
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+    let other = merge_todo(&e, 8, HEAD, "standard", &json!({}));
+    let (s, mut a) = signed_in(&e);
+    checked_card(&s, &format!("todo:{id}"));
+    checked_card(&s, &format!("todo:{other}"));
+    let bar = s.get("/cards.json").body["page"]["merge_all"].clone();
+    assert!(bar.is_object(), "both green: {bar}");
+
+    red_check(&e);
+    let body = json!({"items": bar["items"], "card": bar["card"]});
+    let r = s.post("/merge-batch", s.step_up(&mut a, "/merge-batch", &body));
+    assert_eq!(r.status, 200, "{}", r.text);
+    for x in r.body["results"].as_array().unwrap() {
+        assert_eq!(x["status"], 409, "{x}");
+        assert_eq!(x["error"], "checks red: ci", "{x}");
+    }
+    for over in [false, true] {
+        let body = merge_body(&s, id, HEAD, over);
+        let r = s.post("/merge", s.step_up(&mut a, "/merge", &body));
+        assert_eq!(r.status, 409, "override {over}: {}", r.text);
+        assert_eq!(r.body["error"], "checks red: ci", "{}", r.text);
+    }
+    let calls = e.gh_calls();
+    assert!(!calls.contains("pr merge"), "{calls}");
+    let failed = e.store().events(Some("merge.failed"), 0).unwrap();
+    assert_eq!(failed.len(), 4, "{failed:?}");
+    assert_eq!(failed[0].payload["error"], "checks red: ci");
+    assert!(todo_of(&e, id)["done_at"].is_null());
+
+    let c = checked_card(&s, &format!("todo:{id}"));
+    assert_eq!(c["merge_check"]["checks_red"], json!(["ci"]), "{c}");
+    let page = s.get("/").text;
+    assert!(page.contains("checks red: ci"), "{page}");
+    let only = merge_button(&page, id, "merge").expect("the override, not Merge");
+    assert!(only.contains("data-override-red="), "{only}");
+    assert!(!page.contains("Merge r#7 at"), "{page}");
+    assert!(!page.contains("Merge anyway"), "{page}");
+    assert!(s.get("/cards.json").body["page"]["merge_all"].is_null());
+    assert!(
+        !calls.contains("--admin"),
+        "Merge all never overrides: {calls}"
+    );
+}
+
+#[test]
+fn a_running_head_shows_checks_running_and_a_merge_is_refused() {
+    let e = Env::new();
+    github_pr(&e, HEAD, "APPROVED", true);
+    fs::write(
+        e.dir.join("gh/checks.json"),
+        json!([{"name": "e2e", "state": "IN_PROGRESS", "bucket": "pending", "startedAt": "2026-12-10T00:00:00Z"}])
+            .to_string(),
+    )
+    .unwrap();
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+    let (s, mut a) = signed_in(&e);
+    let c = checked_card(&s, &format!("todo:{id}"));
+    assert_eq!(c["merge_check"]["checks_running"], json!(["e2e"]), "{c}");
+    let page = s.get("/").text;
+    assert!(page.contains("Merge when green r#7"), "{page}");
+    assert!(merge_button(&page, id, "approve-merge").is_some(), "{page}");
+    assert!(merge_button(&page, id, "merge").is_none(), "{page}");
+    assert!(!page.contains("Merge anyway"), "{page}");
+    for over in [false, true] {
+        let body = merge_body(&s, id, HEAD, over);
+        let r = s.post("/merge", s.step_up(&mut a, "/merge", &body));
+        assert_eq!(r.status, 409, "override {over}: {}", r.text);
+        assert_eq!(r.body["error"], "checks running: e2e", "{}", r.text);
+    }
+    assert!(!e.gh_calls().contains("pr merge"), "{}", e.gh_calls());
+    assert_eq!(e.store().events(Some("merge.failed"), 0).unwrap().len(), 2);
+}
+
+#[test]
+fn unreadable_branch_rules_refuse_a_merge() {
+    let e = Env::new();
+    github_pr(&e, HEAD, "APPROVED", true);
+    fs::write(e.dir.join("gh/rules.fail"), "").unwrap();
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+    let (s, mut a) = signed_in(&e);
+    let c = checked_card(&s, &format!("todo:{id}"));
+    assert!(
+        list_has(&c["merge_check"]["checks_running"], "(unread)"),
+        "{c}"
+    );
+    let page = s.get("/").text;
+    assert!(
+        merge_button(&page, id, "approve-merge").is_none(),
+        "unread is no Merge when green: {page}"
+    );
+    let body = merge_body(&s, id, HEAD, true);
+    let r = s.post("/merge", s.step_up(&mut a, "/merge", &body));
+    assert_eq!(r.status, 409, "{}", r.text);
+    assert!(
+        r.body["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("can't read required checks"),
+        "{}",
+        r.text
+    );
+    assert!(!e.gh_calls().contains("pr merge"), "{}", e.gh_calls());
+}
+
+fn override_red_body(s: &Server, id: i64, red: &[&str]) -> Value {
+    let card = s.card_id(&format!("todo:{id}"));
+    json!({"todo": id.to_string(), "override_red": red, "head": HEAD, "card": card})
+}
+
+fn checks_red(e: &Env, names: &[&str]) {
+    let checks: Vec<Value> = names
+        .iter()
+        .map(|n| json!({"name": n, "state": "FAILURE", "bucket": "fail", "startedAt": "2026-12-10T00:00:00Z"}))
+        .collect();
+    fs::write(e.dir.join("gh/checks.json"), json!(checks).to_string()).unwrap();
+}
+
+#[test]
+fn an_override_merges_past_only_the_red_checks_confirmed_with_a_fresh_passkey() {
+    let e = Env::new();
+    e.ok("central", &["config", "set", "page.stepup_ttl", "24h"]);
+    github_pr(&e, HEAD, "APPROVED", true);
+    red_check(&e);
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+    let (s, mut a) = signed_in(&e);
+    assert!(s.get("/whoami").body["stepped_up_until"].is_string());
+    let c = checked_card(&s, &format!("todo:{id}"));
+    assert_eq!(c["override_ok"], true, "{c}");
+    let page = s.get("/").text;
+    assert!(page.contains("checks red: ci"), "{page}");
+    let b = merge_button(&page, id, "merge").expect("the override");
+    assert!(b.contains("uk-btn--danger override-red"), "{b}");
+    assert!(b.contains("Override red checks: merge past ci"), "{b}");
+    assert!(b.contains("data-override-red=\"[&quot;ci&quot;]\""), "{b}");
+    assert!(!b.contains("data-arm="), "the kit arms it: {b}");
+    assert!(
+        b.contains("data-confirm=\"Tap again to merge past ci\""),
+        "{b}"
+    );
+    assert!(!page.contains("Merge r#7 at"), "{page}");
+
+    let body = override_red_body(&s, id, &["ci"]);
+    step_up_refused(
+        &s.post("/merge", body.clone()),
+        "the window doesn't cover it",
+    );
+    let empty = override_red_body(&s, id, &[]);
+    let r = s.post("/merge", s.step_up(&mut a, "/merge", &empty));
+    assert_eq!(r.status, 400, "{}", r.text);
+
+    let wrong = override_red_body(&s, id, &["lint"]);
+    let r = s.post("/merge", s.step_up(&mut a, "/merge", &wrong));
+    assert_eq!(r.status, 409, "{}", r.text);
+    assert_eq!(r.body["checks_refused"], true, "{}", r.text);
+    checks_red(&e, &["ci", "lint"]);
+    let r = s.post("/merge", s.step_up(&mut a, "/merge", &body));
+    assert_eq!(r.status, 409, "more red than confirmed: {}", r.text);
+    assert!(
+        r.body["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("checks red now: ci, lint"),
+        "{}",
+        r.text
+    );
+    assert!(!e.gh_calls().contains("pr merge"), "{}", e.gh_calls());
+    assert!(e
+        .store()
+        .events(Some("merge.override"), 0)
+        .unwrap()
+        .is_empty());
+
+    red_check(&e);
+    let mut sent = s.step_up(&mut a, "/merge", &body);
+    sent["override_red"] = json!(["ci", "lint"]);
+    step_up_refused(&s.post("/merge", sent), "a step-up for other names");
+    let r = s.post("/merge", s.step_up(&mut a, "/merge", &body));
+    assert_eq!(r.status, 200, "{}", r.text);
+    let calls = e.gh_calls();
+    assert!(
+        calls.contains(&format!("--squash --match-head-commit {HEAD} --admin")),
+        "{calls}"
+    );
+    let ev = e.store().events(Some("merge.override"), 0).unwrap();
+    assert_eq!(ev.len(), 1, "{ev:?}");
+    assert_eq!(ev[0].payload["red"], json!(["ci"]));
+    assert_eq!(ev[0].payload["by"], ME);
+    assert_eq!(ev[0].payload["head"], HEAD);
+    assert_eq!(ev[0].payload["auth"], "passkey+stepup");
+    let t = todo_of(&e, id);
+    assert!(
+        t["notes"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("overridden by {ME} past ci")),
+        "{t}"
+    );
+
+    e.edit(|st| {
+        for p in st.list_mut(Collection::Prs) {
+            if p["url"] == PR7 {
+                assert_eq!(p["overridden"]["red"], json!(["ci"]), "{p}");
+                p["state"] = json!("merged");
+                p["merged_at"] = json!(utc_ago(0));
+            }
+        }
+    });
+    let want = format!("overridden by {ME} past ci");
+    assert!(eventually(|| s.get("/").text.contains(&want)));
+    let digest = e.ok("central", &["digest"]);
+    assert!(
+        digest["merged"][0].as_str().unwrap().contains(&want),
+        "{digest}"
+    );
+}
+
+#[test]
+fn an_override_is_never_offered_or_taken_on_running_checks_and_merge_when_green_waits() {
+    let e = Env::new();
+    github_pr(&e, HEAD, "APPROVED", true);
+    fs::write(
+        e.dir.join("gh/checks.json"),
+        json!([{"name": "e2e", "state": "IN_PROGRESS", "bucket": "pending", "startedAt": "2026-12-10T00:00:00Z"}])
+            .to_string(),
+    )
+    .unwrap();
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({"when_green": true}));
+    let (s, mut a) = signed_in_with(&e, &[("PODIO_MERGE_WATCH_EVERY", "1")]);
+    checked_card(&s, &format!("todo:{id}"));
+    let page = s.get("/").text;
+    assert!(!page.contains("override-red"), "{page}");
+    assert!(merge_button(&page, id, "merge").is_none(), "{page}");
+    merge_button(&page, id, "approve-merge").expect("Merge when green");
+
+    let r = s.post(
+        "/merge",
+        s.step_up(&mut a, "/merge", &override_red_body(&s, id, &["e2e"])),
+    );
+    assert_eq!(r.status, 409, "{}", r.text);
+    assert_eq!(r.body["error"], "checks running: e2e", "{}", r.text);
+
+    let card = s.card_id(&format!("todo:{id}"));
+    let body = json!({"todo": id.to_string(), "head": HEAD, "card": card});
+    let r = s.post("/approve-merge", s.step_up(&mut a, "/approve-merge", &body));
+    assert_eq!(r.status, 202, "{}", r.text);
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(!e.gh_calls().contains("pr merge"), "{}", e.gh_calls());
+
+    fs::remove_file(e.dir.join("gh/checks.json")).unwrap();
+    assert!(
+        eventually(|| todo_of(&e, id)["done_at"].is_string()),
+        "{}",
+        todo_of(&e, id)
+    );
+    let calls = e.gh_calls();
+    assert!(
+        calls.contains(&format!("--match-head-commit {HEAD}")),
+        "{calls}"
+    );
+    assert!(!calls.contains("--admin"), "{calls}");
+}
+
+#[test]
+fn an_override_github_rate_limits_fails_instead_of_queueing() {
+    let e = Env::new();
+    github_pr(&e, HEAD, "APPROVED", true);
+    red_check(&e);
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+    let (s, mut a) = signed_in(&e);
+    checked_card(&s, &format!("todo:{id}"));
+    let body = override_red_body(&s, id, &["ci"]);
+    limit(&e, "pr+view", PRIMARY_LIMIT, "");
+    spent(&e, 2);
+    let r = s.post("/merge", s.step_up(&mut a, "/merge", &body));
+    assert_ne!(r.status, 202, "{}", r.text);
+    assert!(!(200..300).contains(&r.status), "{}", r.text);
+    assert!(rate_held(&e, id).is_null(), "{}", todo_of(&e, id));
+    assert!(e
+        .store()
+        .events(Some("merge.rate_limited"), 0)
+        .unwrap()
+        .is_empty());
+    assert!(!e.gh_calls().contains("pr merge"), "{}", e.gh_calls());
 }
 
 #[test]
@@ -4031,6 +5566,76 @@ fn approve_merge_approves_at_the_head_and_leaves_the_merge_to_the_watch() {
         s.step_up(&mut a, "/approve-merge", &again),
     );
     assert_eq!(r.status, 409, "already approved: {}", r.text);
+}
+
+#[test]
+fn an_owed_approval_on_an_undeclared_red_head_offers_no_button() {
+    let e = Env::new();
+    github_pr(&e, HEAD, "REVIEW_REQUIRED", false);
+    red_check(&e);
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+    let (s, _) = signed_in(&e);
+    let c = checked_card(&s, &format!("todo:{id}"));
+    assert_eq!(c["merge_check"]["checks_red"], json!(["ci"]), "{c}");
+    let page = s.get("/").text;
+    assert!(merge_button(&page, id, "approve-merge").is_none(), "{page}");
+}
+
+#[test]
+fn an_approve_only_card_with_running_checks_never_offers_merge_when_green() {
+    let e = Env::new();
+    github_pr(&e, HEAD, "REVIEW_REQUIRED", false);
+    fs::write(
+        e.dir.join("gh/checks.json"),
+        json!([{"name": "e2e", "state": "IN_PROGRESS", "bucket": "pending", "startedAt": "2026-12-10T00:00:00Z"}])
+            .to_string(),
+    )
+    .unwrap();
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({"approve_only": true}));
+    let (s, _) = signed_in(&e);
+    checked_card(&s, &format!("todo:{id}"));
+    let page = s.get("/").text;
+    assert!(merge_button(&page, id, "approve-merge").is_none(), "{page}");
+    assert!(!page.contains("Merge when green r#7"), "{page}");
+}
+
+#[test]
+fn a_declared_red_on_an_owed_approval_offers_approve_and_merge_which_never_merges_on_red() {
+    let e = Env::new();
+    github_pr(&e, HEAD, "REVIEW_REQUIRED", false);
+    red_check(&e);
+    let (s, mut a) = signed_in(&e);
+    let id = merge_todo(
+        &e,
+        7,
+        HEAD,
+        "standard",
+        &json!({"needs_approval": true, "red": ["ci"]}),
+    );
+    let c = checked_card(&s, &format!("todo:{id}"));
+    assert_eq!(c["merge_check"]["needs_approval"], true, "{c}");
+    assert!(c["merge_check"].get("checks_red").is_none(), "{c}");
+    let page = s.get("/").text;
+    assert!(page.contains("Red until approved: ci (failure)."), "{page}");
+    assert!(merge_button(&page, id, "approve-merge").is_some(), "{page}");
+    assert!(merge_button(&page, id, "merge").is_none(), "{page}");
+
+    let card = s.card_id(&format!("todo:{id}"));
+    let body = json!({"todo": id.to_string(), "head": HEAD, "card": card});
+    let r = s.post("/approve-merge", s.step_up(&mut a, "/approve-merge", &body));
+    assert_eq!(r.status, 202, "{}", r.text);
+    assert!(!e.gh_calls().contains("pr merge"), "{}", e.gh_calls());
+    let body = merge_body(&s, id, HEAD, false);
+    let r = s.post("/merge", s.step_up(&mut a, "/merge", &body));
+    assert_eq!(r.status, 409, "{}", r.text);
+    assert!(!e.gh_calls().contains("pr merge"), "{}", e.gh_calls());
+}
+
+fn list_has(v: &Value, part: &str) -> bool {
+    v.as_array().is_some_and(|a| {
+        a.iter()
+            .any(|x| x.as_str().is_some_and(|t| t.contains(part)))
+    })
 }
 
 /// The card's merge button for `action`, as the server rendered it.
@@ -4121,6 +5726,401 @@ fn approve_on_an_approve_card_approves_and_settles_without_merging() {
     );
 }
 
+/// The Approve-all bar once the page lists it.
+fn approve_bar(s: &Server) -> Value {
+    for _ in 0..50 {
+        let bar = s.get("/cards.json").body["page"]["approve_all"][0].clone();
+        if bar.is_object() {
+            return bar;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("no Approve-all bar: {}", s.get("/cards.json").text)
+}
+
+/// Two Approve cards of class `standard` on `o/r#7` and `o/r#8`, and a task behind `#7` with
+/// its usage and measured spend.
+fn two_approve_cards(e: &Env) -> (i64, i64) {
+    github_pr(e, HEAD, "REVIEW_REQUIRED", false);
+    let first = merge_todo(e, 7, HEAD, "standard", &json!({"approve_only": true}));
+    let second = merge_todo(e, 8, HEAD, "standard", &json!({"approve_only": true}));
+    e.edit(|st| {
+        st.list_mut(Collection::Tasks)
+            .push(json!({"id": "T-1", "attempt": 1, "domain": "api",
+            "executor": "local", "rule": "receipts", "handle": "task/api", "state": "verified",
+            "deliverable": {"repo": "o/r", "pr": PR7, "head": HEAD}, "reviewer": null,
+            "payout_ref": null, "dispatched_at": "2026-12-10T00:00:00+00:00",
+            "updated": "2026-12-10T00:00:00+00:00"}));
+        st.list_mut(Collection::Usage)
+            .push(json!({"thread": "task/api", "domain": "api",
+            "task": "T-1", "session": "s-1", "msg_id": "m-1", "ts": "2026-12-10T00:00:00+00:00",
+            "model": "model-a", "input": 1200, "output": 300, "cache_read": 0,
+            "cache_write_5m": 0, "cache_write_1h": 0}));
+        st.list_mut(Collection::Spend)
+            .push(json!({"domain": "api", "amount": 0.75,
+            "what": "the task's session", "when": "2026-12-10T00:00:00+00:00", "measured": true,
+            "price_version": "p1", "session": "s-1"}));
+    });
+    (first, second)
+}
+
+#[test]
+fn approve_all_approves_each_card_under_one_policy_on_a_fresh_step_up_for_that_list() {
+    let e = Env::new();
+    e.ok("central", &["config", "set", "page.stepup_ttl", "24h"]);
+    let (first, second) = two_approve_cards(&e);
+    let (s, mut a) = signed_in(&e);
+    assert!(s.get("/whoami").body["stepped_up_until"].is_string());
+    checked_card(&s, &format!("todo:{first}"));
+    checked_card(&s, &format!("todo:{second}"));
+    let bar = approve_bar(&s);
+    let policy = bar["policy"].as_str().unwrap().to_string();
+    assert!(policy.starts_with("class standard: "), "{policy}");
+    assert_eq!(bar["items"].as_array().unwrap().len(), 2, "{bar}");
+
+    let page = s.get("/").text;
+    assert!(
+        page.contains("<uk-batch-approval class=\"uk-batch approve-batch\""),
+        "{page}"
+    );
+    assert!(
+        page.contains("<uk-hold-button duration=\"1500\">"),
+        "{page}"
+    );
+    let shown = policy.replace('\'', "&#39;");
+    assert!(
+        page.contains(&format!("Policy: <code>{shown}</code>")),
+        "{page}"
+    );
+    assert!(page.contains("Hold to approve all 2"), "{page}");
+    assert!(
+        page.contains("Cost and usage: $0.75 measured · tokens 1.2k in, 300 out (task T-1)"),
+        "the card shows the cost of the task behind its PR: {page}"
+    );
+
+    let body = json!({"items": bar["items"], "policy": policy, "card": bar["card"]});
+    step_up_refused(
+        &s.post("/approve-batch", body.clone()),
+        "the step-up window never covers a batch approval",
+    );
+    let items = bar["items"].as_array().unwrap();
+    let reordered = json!({"items": [items[1], items[0]], "policy": policy, "card": bar["card"]});
+    let r = s.post(
+        "/approve-batch",
+        s.step_up(&mut a, "/approve-batch", &reordered),
+    );
+    assert_eq!(r.status, 409, "a list the bar didn't show: {}", r.text);
+    let looser =
+        json!({"items": bar["items"], "policy": "class standard: anything", "card": bar["card"]});
+    let r = s.post(
+        "/approve-batch",
+        s.step_up(&mut a, "/approve-batch", &looser),
+    );
+    assert_eq!(r.status, 409, "a policy the bar didn't show: {}", r.text);
+    let mut stale = items.clone();
+    stale[0][2] = json!("todo:999@x");
+    let restamped = json!({"items": stale, "policy": policy, "card": bar["card"]});
+    let r = s.post(
+        "/approve-batch",
+        s.step_up(&mut a, "/approve-batch", &restamped),
+    );
+    assert_eq!(
+        r.status, 409,
+        "an item's card is part of the bar's id: {}",
+        r.text
+    );
+    assert!(!e.gh_calls().contains("event=APPROVE"), "{}", e.gh_calls());
+
+    let r = s.post("/approve-batch", s.step_up(&mut a, "/approve-batch", &body));
+    assert_eq!(r.status, 200, "{}", r.text);
+    let results = r.body["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2, "{}", r.text);
+    for x in results {
+        assert_eq!(x["status"], 200, "{x}");
+        assert_eq!(x["approved"], HEAD, "{x}");
+    }
+    assert_eq!(
+        results[0]["todo"],
+        items[0][0].to_string(),
+        "in the listed order"
+    );
+    let calls = e.gh_calls();
+    assert_eq!(calls.matches("event=APPROVE").count(), 2, "{calls}");
+    assert!(!calls.contains("pr merge"), "{calls}");
+    assert!(todo_of(&e, first)["done_at"].is_string());
+    assert!(todo_of(&e, second)["done_at"].is_string());
+    let batch = e.store().events(Some("approve.batch"), 0).unwrap();
+    assert_eq!(batch.len(), 1);
+    assert_eq!(batch[0].payload["policy"], policy.as_str());
+    assert_eq!(batch[0].payload["auth"], "passkey+stepup");
+    let done = e.store().events(Some("approve.done"), 0).unwrap();
+    assert_eq!(done.len(), 2);
+    assert!(done.iter().all(|d| d.payload["auth"] == "passkey+stepup"));
+
+    let mut trail = Value::Null;
+    for _ in 0..50 {
+        trail = s.get("/cards.json").body["page"]["approvals"].clone();
+        if trail.as_array().is_some_and(|t| t.len() == 2) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let trail = trail.as_array().expect("the approval trail");
+    assert_eq!(trail.len(), 2, "{trail:?}");
+    assert!(trail
+        .iter()
+        .all(|t| t["by"] == ME && t["kind"] == "approve.done"));
+    let page = s.get("/").text;
+    assert!(
+        page.contains("Who approved what <span class=\"count\">2</span>"),
+        "{page}"
+    );
+    assert!(
+        page.contains(&format!("<span class=\"uk-audit__who\">{ME}</span>")),
+        "{page}"
+    );
+}
+
+#[test]
+fn approve_all_refuses_an_item_whose_checks_went_red_and_approves_the_rest() {
+    let e = Env::new();
+    let (first, second) = two_approve_cards(&e);
+    let (s, mut a) = signed_in(&e);
+    checked_card(&s, &format!("todo:{first}"));
+    checked_card(&s, &format!("todo:{second}"));
+    let bar = approve_bar(&s);
+    red_check(&e);
+    let body = json!({"items": bar["items"], "policy": bar["policy"], "card": bar["card"]});
+    let r = s.post("/approve-batch", s.step_up(&mut a, "/approve-batch", &body));
+    assert_eq!(r.status, 200, "{}", r.text);
+    for x in r.body["results"].as_array().unwrap() {
+        assert_eq!(x["status"], 409, "{x}");
+        assert_eq!(x["error"], "checks red: ci", "{x}");
+    }
+    assert!(!e.gh_calls().contains("event=APPROVE"), "{}", e.gh_calls());
+    assert!(todo_of(&e, first)["done_at"].is_null());
+    assert!(e
+        .store()
+        .events(Some("approve.done"), 0)
+        .unwrap()
+        .is_empty());
+
+    fs::remove_file(e.dir.join("gh/checks.json")).unwrap();
+    e.edit(|st| {
+        let t = st
+            .list_mut(Collection::Todos)
+            .iter_mut()
+            .find(|t| t["id"] == second)
+            .unwrap();
+        t["title"] = json!("Merge o/r#8, retitled");
+        t["edited"] = json!("2026-12-16T00:00:00+00:00");
+    });
+    let r = s.post("/approve-batch", s.step_up(&mut a, "/approve-batch", &body));
+    assert_eq!(r.status, 200, "{}", r.text);
+    let results = r.body["results"].as_array().unwrap();
+    let of = |id: i64| {
+        results
+            .iter()
+            .find(|x| x["todo"].as_str() == Some(id.to_string().as_str()))
+            .unwrap()
+    };
+    assert_eq!(of(first)["status"], 200, "{}", r.text);
+    assert_eq!(of(second)["status"], 409, "{}", r.text);
+    assert_eq!(of(second)["error"], "the card changed; reload the page");
+    assert_eq!(e.gh_calls().matches("event=APPROVE").count(), 1);
+    assert!(todo_of(&e, second)["done_at"].is_null());
+}
+
+const ALLOW_STANDARD: &str = "approvals.allow.approve.standard";
+const RULE_STANDARD: &str = "Always approve class standard PRs at their pinned head as me; never merges; revoke under Security settings";
+
+/// An Approve card's "Always allow" once the page offers it.
+fn allow_of(s: &Server, id: i64) -> Value {
+    for _ in 0..50 {
+        let a = card_of(s, &format!("todo:{id}"))["allow"].clone();
+        if a.is_object() {
+            return a;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!(
+        "no Always allow on todo {id}: {}",
+        s.get("/cards.json").text
+    )
+}
+
+fn allow_body() -> Value {
+    json!({"key": ALLOW_STANDARD, "value": "on", "rule": RULE_STANDARD})
+}
+
+#[test]
+fn always_allow_is_saved_only_with_a_fresh_step_up_for_its_exact_rule_and_never_by_an_agent() {
+    let e = Env::new();
+    e.ok("central", &["config", "set", "page.stepup_ttl", "24h"]);
+    github_pr(&e, HEAD, "REVIEW_REQUIRED", false);
+    red_check(&e);
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({"approve_only": true}));
+    let (s, mut a) = signed_in(&e);
+    assert!(s.get("/whoami").body["stepped_up_until"].is_string());
+    let allow = allow_of(&s, id);
+    assert_eq!(allow["key"], ALLOW_STANDARD, "{allow}");
+    assert_eq!(allow["rule"], RULE_STANDARD, "{allow}");
+    let page = s.get("/").text;
+    assert!(page.contains("data-action=\"allow\""), "{page}");
+    assert!(
+        page.contains(&format!("Saves the rule: <code>{RULE_STANDARD}</code>")),
+        "the rule is shown before it is saved: {page}"
+    );
+
+    let body = allow_body();
+    step_up_refused(
+        &s.post("/security/set", body.clone()),
+        "the step-up window never saves a rule",
+    );
+    let mut other = body.clone();
+    other["rule"] = json!("Always approve class standard PRs; merges too");
+    let r = s.post("/security/set", s.step_up(&mut a, "/security/set", &other));
+    assert_eq!(r.status, 409, "a rule the page didn't show: {}", r.text);
+    for key in [
+        "approvals.allow.approve.guarded",
+        "approvals.allow.approve.protected",
+        "approvals.allow.approve.unknown",
+        "approvals.allow.approve.unclassified",
+        "approvals.allow.merge.standard",
+    ] {
+        let b = json!({"key": key, "value": "on", "rule": RULE_STANDARD});
+        let r = s.post("/security/set", s.step_up(&mut a, "/security/set", &b));
+        assert_eq!(r.status, 403, "{key}: {}", r.text);
+    }
+    for actor in ["central", "api"] {
+        let o = e.run(actor, &["security", "set", ALLOW_STANDARD, "on"]);
+        assert!(!o.status.success(), "{actor} can't set it");
+    }
+    let o = e.run("central", &["security", "set", ALLOW_STANDARD, "on"]);
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("only from the page"),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(security_file(&e)["scopes"]["t"]["approvals.allow"].is_null());
+
+    let r = s.post("/security/set", s.step_up(&mut a, "/security/set", &body));
+    assert_eq!(r.status, 200, "{}", r.text);
+    let saved = &security_file(&e)["scopes"]["t"]["approvals.allow"]["approve.standard"];
+    assert_eq!(saved["rule"], RULE_STANDARD, "{saved}");
+    assert_eq!(saved["by"], ME, "{saved}");
+    assert_eq!(saved["as"], "me", "{saved}");
+    assert_eq!(saved["auth"], "passkey+stepup", "{saved}");
+    assert!(saved["at"].is_string(), "{saved}");
+    let ev = e.store().events(Some("security.changed"), 0).unwrap();
+    let last = ev.last().unwrap();
+    assert_eq!(last.payload["key"], ALLOW_STANDARD);
+    assert_eq!(last.payload["auth"], "passkey+stepup");
+    assert!(
+        last.payload["stepup_passkey"].is_string(),
+        "{:?}",
+        last.payload
+    );
+    assert_eq!(last.payload["to"]["rule"], RULE_STANDARD);
+    let rules = s.get("/whoami").body["allow_rules"].clone();
+    assert_eq!(rules[0]["key"], ALLOW_STANDARD, "{rules}");
+    let path = e.dir.join("home/.config/podio/security.json");
+    let mut doc = security_file(&e);
+    doc["scopes"]["t"]["approvals.allow"]["approve.routine"] = json!("x");
+    fs::write(&path, doc.to_string()).unwrap();
+    let who = s.get("/whoami");
+    assert_eq!(who.status, 200, "a corrupt entry never breaks the page");
+    assert_eq!(
+        who.body["allow_rules"].as_array().unwrap().len(),
+        1,
+        "{}",
+        who.body
+    );
+    assert!(
+        !e.gh_calls().contains("event=APPROVE"),
+        "a red card is never approved by the rule: {}",
+        e.gh_calls()
+    );
+}
+
+#[test]
+fn the_watch_approves_an_allowed_class_at_its_pinned_head_until_the_rule_is_revoked() {
+    let e = Env::new();
+    github_pr(&e, HEAD, "REVIEW_REQUIRED", false);
+    red_check(&e);
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({"approve_only": true}));
+    let other = merge_todo(&e, 8, HEAD, "routine", &json!({"approve_only": true}));
+    let (mut s, mut a) = signed_in_with(&e, &[("PODIO_MERGE_WATCH_EVERY", "1")]);
+    allow_of(&s, id);
+    let r = s.post(
+        "/security/set",
+        s.step_up(&mut a, "/security/set", &allow_body()),
+    );
+    assert_eq!(r.status, 200, "{}", r.text);
+
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(
+        !e.gh_calls().contains("event=APPROVE"),
+        "red: {}",
+        e.gh_calls()
+    );
+    fs::remove_file(e.dir.join("gh/checks.json")).unwrap();
+    let moved = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    github_pr(&e, moved, "REVIEW_REQUIRED", false);
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(
+        !e.gh_calls().contains("event=APPROVE"),
+        "head moved: {}",
+        e.gh_calls()
+    );
+    assert!(todo_of(&e, id)["done_at"].is_null());
+
+    github_pr(&e, HEAD, "REVIEW_REQUIRED", false);
+    assert!(
+        eventually(|| todo_of(&e, id)["done_at"].is_string()),
+        "{}",
+        todo_of(&e, id)
+    );
+    let calls = e.gh_calls();
+    assert_eq!(calls.matches("event=APPROVE").count(), 1, "{calls}");
+    assert!(!calls.contains("pr merge"), "{calls}");
+    assert!(todo_of(&e, other)["done_at"].is_null(), "another class");
+    let done = e.store().events(Some("approve.done"), 0).unwrap();
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0].payload["auth"], format!("policy:{ALLOW_STANDARD}"));
+    assert_eq!(done[0].payload["head"], HEAD);
+    assert_eq!(done[0].payload["by"], ME);
+    assert!(eventually(|| {
+        s.get("/cards.json").body["page"]["approvals"]
+            .as_array()
+            .is_some_and(|t| {
+                t.iter()
+                    .any(|x| x["auth"] == format!("policy:{ALLOW_STANDARD}"))
+            })
+    }));
+
+    let revoke = json!({"key": ALLOW_STANDARD, "value": "off"});
+    let (cookie, csrf) = (s.cookie.take(), s.csrf.take());
+    let r = s.post("/security/set", revoke.clone());
+    assert_eq!(r.status, 401, "revoking needs a session: {}", r.text);
+    s.cookie = cookie;
+    s.csrf = csrf;
+    let r = s.post("/security/set", revoke);
+    assert_eq!(r.status, 200, "a session revokes it: {}", r.text);
+    assert!(security_file(&e)["scopes"]["t"]["approvals.allow"]["approve.standard"].is_null());
+    let ev = e.store().events(Some("security.changed"), 0).unwrap();
+    let last = ev.last().unwrap();
+    assert_eq!(last.payload["key"], ALLOW_STANDARD);
+    assert_eq!(last.payload["auth"], "passkey");
+    assert!(last.payload["to"].is_null());
+
+    let later = merge_todo(&e, 9, HEAD, "standard", &json!({"approve_only": true}));
+    checked_card(&s, &format!("todo:{later}"));
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(todo_of(&e, later)["done_at"].is_null(), "revoked");
+    assert_eq!(e.gh_calls().matches("event=APPROVE").count(), 1);
+}
+
 #[test]
 fn merge_all_merges_the_ready_cards_in_the_listed_order() {
     let e = Env::new();
@@ -4139,7 +6139,7 @@ fn merge_all_merges_the_ready_cards_in_the_listed_order() {
         std::thread::sleep(Duration::from_millis(100));
     }
     let page = s.get("/").text;
-    assert!(page.contains("class=\"act merge-btn go\" data-action=\"merge-batch\""));
+    assert!(page.contains("class=\"uk-btn uk-btn--go act merge-btn\" data-action=\"merge-batch\""));
     assert!(page.contains("Merge all ready (2)") && !page.contains("What it does"));
     let items = json!([[second, HEAD], [first, HEAD]]);
     let wrong = json!({"items": items, "card": bar["card"]});
@@ -4189,6 +6189,169 @@ fn merge_all_merges_the_ready_cards_in_the_listed_order() {
     let n_of = |id: i64| if id == first { 7 } else { 8 };
     assert!(at(n_of(p0)) < at(n_of(p1)), "{calls}");
     assert_eq!(e.store().events(Some("merge.batch"), 0).unwrap().len(), 1);
+}
+
+/// GitHub's view of `o/r#n`: approved and green at `head`, its base `base`.
+fn stacked_pr(e: &Env, n: u64, head: &str, base: &str) {
+    fs::write(
+        e.dir.join(format!("gh/pr-{n}.json")),
+        json!({"url": format!("https://github.com/o/r/pull/{n}"), "state": "OPEN",
+            "headRefOid": head, "baseRefName": base, "reviewDecision": "APPROVED",
+            "author": {"login": "someone"}, "latestReviews": [], "mergeable": "MERGEABLE",
+            "statusCheckRollup": []})
+        .to_string(),
+    )
+    .unwrap();
+}
+
+const STACKED: &str = "stacked on lower; merges after its base PR merges and GitHub retargets it";
+
+/// Waits up to 15 seconds for `f`.
+fn eventually(f: impl Fn() -> bool) -> bool {
+    for _ in 0..150 {
+        if f() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    false
+}
+
+/// A signed-in server whose merge watch runs every second, and a todo for `o/r#8` held as
+/// stacked on `lower` by a merge from the page.
+fn held_upper(e: &Env) -> (Server, i64) {
+    github_pr(e, HEAD, "APPROVED", false);
+    let id = merge_todo(e, 8, HEAD, "standard", &json!({}));
+    stacked_pr(e, 8, HEAD, "lower");
+    let (s, mut a) = signed_in_with(e, &[("PODIO_MERGE_WATCH_EVERY", "1")]);
+    let body = merge_body(&s, id, HEAD, false);
+    let r = s.post("/merge", s.step_up(&mut a, "/merge", &body));
+    assert_eq!(r.status, 202, "{}", r.text);
+    assert_eq!(r.body["stacked"], "lower", "{}", r.text);
+    (s, id)
+}
+
+const PR8_MERGE: &str = "pr merge https://github.com/o/r/pull/8 ";
+
+#[test]
+fn a_merge_of_a_pr_stacked_on_another_branch_is_held_not_merged() {
+    let e = Env::new();
+    github_pr(&e, HEAD, "APPROVED", true);
+    let id = merge_todo(&e, 8, HEAD, "standard", &json!({}));
+    stacked_pr(&e, 8, HEAD, "lower");
+    let (s, mut a) = signed_in(&e);
+    let c = checked_card(&s, &format!("todo:{id}"));
+    assert_eq!(c["merge_check"]["stacked"], "lower", "{c}");
+    assert!(s.get("/").text.contains("stacked on lower"));
+
+    let body = merge_body(&s, id, HEAD, false);
+    let r = s.post("/merge", s.step_up(&mut a, "/merge", &body));
+    assert_eq!(r.status, 202, "{}", r.text);
+    assert_eq!(r.body["stacked"], "lower", "{}", r.text);
+    assert_eq!(r.body["message"], STACKED, "{}", r.text);
+    assert!(!e.gh_calls().contains(PR8_MERGE), "{}", e.gh_calls());
+    let t = todo_of(&e, id);
+    assert!(t["done_at"].is_null(), "{t}");
+    assert_eq!(t["merge"]["awaiting"]["stacked"], "lower", "{t}");
+    assert_eq!(t["merge"]["awaiting"]["head"], HEAD, "{t}");
+    assert_eq!(e.store().events(Some("merge.stacked"), 0).unwrap().len(), 1);
+    assert!(eventually(|| s
+        .get("/")
+        .text
+        .contains(&format!("Held by {ME} at "))));
+}
+
+#[test]
+fn merge_all_merges_the_lower_pr_and_holds_the_one_stacked_on_it() {
+    let e = Env::new();
+    github_pr(&e, HEAD, "APPROVED", true);
+    let lower = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+    let upper = merge_todo(&e, 8, HEAD, "standard", &json!({}));
+    stacked_pr(&e, 8, HEAD, "lower");
+    let (s, mut a) = signed_in(&e);
+    checked_card(&s, &format!("todo:{lower}"));
+    checked_card(&s, &format!("todo:{upper}"));
+    let mut bar = Value::Null;
+    for _ in 0..50 {
+        bar = s.get("/cards.json").body["page"]["merge_all"].clone();
+        if bar.is_object() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(bar["items"].as_array().map(Vec::len), Some(2), "{bar}");
+    let body = json!({"items": bar["items"], "card": bar["card"]});
+    let r = s.post("/merge-batch", s.step_up(&mut a, "/merge-batch", &body));
+    assert_eq!(r.status, 200, "{}", r.text);
+    let result = |id: i64| {
+        r.body["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["todo"].as_str().and_then(|t| t.parse().ok()) == Some(id))
+            .cloned()
+            .unwrap()
+    };
+    assert_eq!(result(lower)["merged"], MERGED_AS, "{}", r.text);
+    assert_eq!(result(upper)["status"], 202, "{}", r.text);
+    assert_eq!(result(upper)["stacked"], "lower", "{}", r.text);
+    let calls = e.gh_calls();
+    assert!(calls.contains(&format!("pr merge {PR7} ")), "{calls}");
+    assert!(!calls.contains(PR8_MERGE), "{calls}");
+    assert!(todo_of(&e, lower)["done_at"].is_string());
+    let t = todo_of(&e, upper);
+    assert!(t["done_at"].is_null(), "{t}");
+    assert_eq!(t["merge"]["awaiting"]["stacked"], "lower", "{t}");
+}
+
+#[test]
+fn the_watch_merges_a_held_stacked_pr_only_once_its_base_is_the_default_branch() {
+    let e = Env::new();
+    let (_s, id) = held_upper(&e);
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(!e.gh_calls().contains(PR8_MERGE), "{}", e.gh_calls());
+    assert_eq!(todo_of(&e, id)["merge"]["awaiting"]["stacked"], "lower");
+
+    github_pr(&e, HEAD, "APPROVED", true);
+    stacked_pr(&e, 8, HEAD, "main");
+    assert!(
+        eventually(|| todo_of(&e, id)["done_at"].is_string()),
+        "{}",
+        todo_of(&e, id)
+    );
+    assert!(e
+        .gh_calls()
+        .contains(&format!("{PR8_MERGE}--squash --match-head-commit {HEAD}")));
+}
+
+#[test]
+fn a_held_stacked_pr_whose_base_pr_closed_unmerged_is_released_with_why() {
+    let e = Env::new();
+    fs::write(
+        e.dir.join("gh/prlist.json"),
+        json!([{"url": PR7, "state": "CLOSED"}]).to_string(),
+    )
+    .unwrap();
+    let (s, id) = held_upper(&e);
+    assert!(
+        eventually(|| todo_of(&e, id)["merge"]["awaiting"]["failed"].is_string()),
+        "{}",
+        todo_of(&e, id)
+    );
+    let failed = todo_of(&e, id)["merge"]["awaiting"]["failed"].clone();
+    assert_eq!(
+        failed,
+        format!(
+            "its base PR {PR7} closed without merging, so it is still stacked on lower; not merged"
+        ),
+    );
+    assert!(e.gh_calls().contains("pr list --repo o/r --head lower"));
+    assert!(!e.gh_calls().contains(PR8_MERGE), "{}", e.gh_calls());
+    assert!(todo_of(&e, id)["done_at"].is_null());
+    assert!(eventually(|| s
+        .get("/")
+        .text
+        .contains("Not merged: its base PR")));
 }
 
 fn track(e: &Env, n: u64, state: &str) {
@@ -4348,6 +6511,230 @@ fn pr7(e: &Env) -> Value {
         .into_iter()
         .find(|p| p["url"] == PR7)
         .unwrap()
+}
+
+#[test]
+fn an_approval_waits_out_a_hold_and_merges_when_it_is_met() {
+    let e = Env::new();
+    github_pr(&e, HEAD, "REVIEW_REQUIRED", false);
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+    e.thread("api", "domain", "here");
+    // The watch sleeps until the hold is in place, or it could merge first.
+    let (s, mut a) = signed_in_with(&e, &[("PODIO_MERGE_WATCH_EVERY", "3600")]);
+    checked_card(&s, &format!("todo:{id}"));
+    let body =
+        json!({"todo": id.to_string(), "head": HEAD, "card": s.card_id(&format!("todo:{id}"))});
+    let r = s.post("/approve-merge", s.step_up(&mut a, "/approve-merge", &body));
+    assert_eq!(r.status, 202, "{}", r.text);
+    e.ok(
+        "central",
+        &["pr", "hold", PR7, "--until", "2999-01-01T00:00:00Z"],
+    );
+    // As an older podio left it: refused for good, four hours ago.
+    e.edit(|st| {
+        for t in st.list_mut(Collection::Todos) {
+            if t["id"] == json!(id) {
+                t["merge"]["awaiting"]["approved_at"] = json!(utc_ago(4));
+                t["merge"]["awaiting"]["failed"] =
+                    json!("merge refused after approval: held: a hold");
+            }
+        }
+    });
+    github_pr(&e, HEAD, "APPROVED", true);
+    drop(s);
+    let _s = e.serve_with(Stdio::inherit(), &[("PODIO_MERGE_WATCH_EVERY", "1")]);
+    let aw = || todo_of(&e, id)["merge"]["awaiting"].clone();
+    assert!(eventually(|| aw()["held"].is_array()), "{}", aw());
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(aw()["failed"].is_null(), "held is not refused: {}", aw());
+    assert!(!e.gh_calls().contains("pr merge"), "{}", e.gh_calls());
+
+    e.ok("central", &["pr", "hold", PR7, "--clear"]);
+    assert!(
+        eventually(|| todo_of(&e, id)["done_at"].is_string()),
+        "merges with no second tap: {}",
+        todo_of(&e, id)
+    );
+}
+
+#[test]
+fn an_approval_handed_to_github_re_runs_the_checks_it_clears_and_leaves_needs_you() {
+    let e = Env::new();
+    e.thread("api", "domain", "here");
+    fs::write(
+        e.dir.join("gh/contents.json"),
+        json!({"content": base64_std("page:\n  merge: true\n  merge_via: auto-merge\n")})
+            .to_string(),
+    )
+    .unwrap();
+    github_pr(&e, HEAD, "REVIEW_REQUIRED", false);
+    let red = |names: &[&str]| {
+        let p = e.dir.join("gh/pr.json");
+        let mut pr: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+        let checks: Vec<Value> = names
+            .iter()
+            .map(|n| json!({"__typename": "CheckRun", "name": n, "status": "COMPLETED", "conclusion": "FAILURE",
+                "detailsUrl": "https://github.com/o/r/actions/runs/123/job/4", "startedAt": "2026-12-10T00:00:00Z"}))
+            .collect();
+        pr["statusCheckRollup"] = json!(checks);
+        fs::write(p, pr.to_string()).unwrap();
+    };
+    red(&["records", "ci"]);
+    fs::write(
+        e.dir.join("gh/checks.json"),
+        json!([{"name": "records", "state": "FAILURE", "bucket": "fail", "startedAt": "2026-12-10T00:00:00Z"},
+            {"name": "ci", "state": "FAILURE", "bucket": "fail", "startedAt": "2026-12-10T00:00:00Z"}])
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        e.dir.join("gh/mergestate.json"),
+        json!({"data": {"repository": {"pullRequest": {"state": "OPEN", "headRefOid": HEAD,
+            "isInMergeQueue": false, "mergeCommit": null, "autoMergeRequest": {"enabledAt": "2026-12-10T00:00:00Z"}}}}})
+        .to_string(),
+    )
+    .unwrap();
+    let id = merge_todo(
+        &e,
+        7,
+        HEAD,
+        "standard",
+        &json!({"needs_approval": true, "approval_clears": ["records", "ci"]}),
+    );
+    let waiting = || e.ok("central", &["waiting", "--line", "--json"])["count"].clone();
+    assert_eq!(waiting(), 1);
+    let (s, mut a) = signed_in_with(&e, &[("PODIO_MERGE_WATCH_EVERY", "1")]);
+    checked_card(&s, &format!("todo:{id}"));
+    let card = s.card_id(&format!("todo:{id}"));
+    let body = json!({"todo": id.to_string(), "head": HEAD, "card": card});
+    let r = s.post("/approve-merge", s.step_up(&mut a, "/approve-merge", &body));
+    assert_eq!(r.status, 202, "{}", r.text);
+    assert!(r.text.contains("re-running records, ci"), "{}", r.text);
+    let reruns = || e.gh_calls().matches("run rerun 123 --failed").count();
+    assert_eq!(reruns(), 1, "{}", e.gh_calls());
+    let held = todo_of(&e, id)["merge"]["auto"].clone();
+    assert_eq!(held["reruns"], json!(["123"]), "{held}");
+    assert_eq!(waiting(), 0, "the person has nothing left to tap");
+
+    // GitHub re-ran ci but left records out, so ci failed again on its old result.
+    let started = |records: &str, ci: &str| {
+        let p = e.dir.join("gh/pr.json");
+        let mut pr: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+        for (i, (at, job)) in [(records, 41), (ci, 42)].iter().enumerate() {
+            let c = &mut pr["statusCheckRollup"][i];
+            c["startedAt"] = json!(at);
+            c["detailsUrl"] = json!(format!("https://github.com/o/r/actions/runs/123/job/{job}"));
+        }
+        fs::write(p, pr.to_string()).unwrap();
+    };
+    let set = |k: &str, v: Value| {
+        e.edit(|st| {
+            let t = st
+                .list_mut(Collection::Todos)
+                .iter_mut()
+                .find(|t| t["id"] == id)
+                .unwrap();
+            t["merge"]["auto"][k] = v;
+        });
+    };
+    started("2026-12-10T00:00:00Z", "2026-12-11T00:01:00Z");
+    set("reran", json!("2026-12-11T00:00:00+00:00"));
+    assert!(
+        eventually(|| e.gh_calls().contains("run rerun --job 41 -R o/r")),
+        "{}",
+        e.gh_calls()
+    );
+    assert!(
+        !e.gh_calls().contains("--job 42"),
+        "ci did run again: {}",
+        e.gh_calls()
+    );
+    assert!(eventually(
+        || todo_of(&e, id)["merge"]["auto"]["left_out"] == 1
+    ));
+    // Left out for ever, it is asked for twice and then said.
+    set("reran", json!("2026-12-11T00:00:00+00:00"));
+    assert!(eventually(
+        || todo_of(&e, id)["merge"]["auto"]["left_out"] == 2
+    ));
+    set("reran", json!("2026-12-11T00:00:00+00:00"));
+    assert!(eventually(
+        || todo_of(&e, id)["merge"]["auto"]["stuck"].is_string()
+    ));
+    assert_eq!(
+        e.gh_calls().matches("--job 41").count(),
+        2,
+        "{}",
+        e.gh_calls()
+    );
+    started("2026-12-10T00:00:00Z", "2026-12-10T00:00:00Z");
+    set("stuck", Value::Null);
+
+    // A check that is no Actions run has nothing to re-run, and its owner still hears of it.
+    let note = |k: &str, v: Value| {
+        e.edit(|st| {
+            let t = st
+                .list_mut(Collection::Todos)
+                .iter_mut()
+                .find(|t| t["id"] == id)
+                .unwrap();
+            t["merge"]["auto"][k] = v;
+        });
+    };
+    let p = e.dir.join("gh/pr.json");
+    let with_runs = fs::read_to_string(&p).unwrap();
+    fs::write(
+        &p,
+        with_runs.replace("/actions/runs/123/job/4", "/elsewhere"),
+    )
+    .unwrap();
+    note("reran", Value::Null);
+    note("at", json!("2026-12-10T00:00:00+00:00"));
+    assert!(eventually(
+        || todo_of(&e, id)["merge"]["auto"]["reruns"] == json!([])
+    ));
+    note("reran", json!("2026-12-10T00:00:00+00:00"));
+    assert!(eventually(|| todo_of(&e, id)["merge"]["auto"]["stuck"]
+        .as_str()
+        .is_some_and(|w| w.contains("no Actions run"))));
+    fs::write(&p, with_runs).unwrap();
+    note("reruns", json!(["123"]));
+    note("stuck", Value::Null);
+
+    // Still red long after the re-run: said once more, to the owner, and not re-run for ever.
+    let aged = |k: &str| {
+        e.edit(|st| {
+            let t = st
+                .list_mut(Collection::Todos)
+                .iter_mut()
+                .find(|t| t["id"] == id)
+                .unwrap();
+            t["merge"]["auto"][k] = json!("2026-12-10T00:00:00+00:00");
+        });
+    };
+    aged("reran");
+    assert!(eventually(
+        || todo_of(&e, id)["merge"]["auto"]["stuck"].is_string()
+    ));
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(reruns(), 1, "{}", e.gh_calls());
+    assert_eq!(e.store().events(Some("merge.stuck"), 0).unwrap().len(), 3);
+    let told = e
+        .state()
+        .list(Collection::Messages)
+        .iter()
+        .filter(|m| {
+            m["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("can't merge") || t.contains("yours to fix"))
+        })
+        .count();
+    assert_eq!(told, 3);
+    assert_eq!(waiting(), 0);
+    assert!(eventually(|| s
+        .get("/")
+        .text
+        .contains("still red after approval and one re-run")));
 }
 
 #[test]
@@ -4769,6 +7156,7 @@ fn by_default_every_step_up_action_asks_for_a_fresh_assertion() {
     let e = Env::new();
     gate_pr(&e, HEAD, 0);
     let (s, mut a) = signed_in(&e);
+    assert!(s.get("/whoami").body["stepped_up_until"].is_null());
     let body = approve_body(&s);
     let r = s.post("/approve", s.step_up(&mut a, "/approve", &body));
     assert_eq!(r.status, 200, "{}", r.text);
@@ -4780,6 +7168,9 @@ fn by_default_every_step_up_action_asks_for_a_fresh_assertion() {
 
 #[test]
 fn a_step_up_window_covers_later_actions_on_its_session_and_survives_a_restart() {
+    if windowless() {
+        return;
+    }
     let e = Env::new();
     e.ok("central", &["config", "set", "page.stepup_ttl", "24h"]);
     let ev = e.store().events(None, 0).unwrap();
@@ -4791,10 +7182,6 @@ fn a_step_up_window_covers_later_actions_on_its_session_and_survives_a_restart()
     gate_pr(&e, HEAD, 0);
     let (s, mut a) = signed_in(&e);
     let body = approve_body(&s);
-    step_up_refused(
-        &s.post("/approve", body.clone()),
-        "no window before a step-up",
-    );
     let r = s.post("/approve", s.step_up(&mut a, "/approve", &body));
     assert_eq!(r.status, 200, "{}", r.text);
     let who = s.get("/whoami").body;
@@ -4851,26 +7238,42 @@ fn a_step_up_window_lapses_and_the_prompt_comes_back() {
 }
 
 #[test]
-fn a_new_sign_in_or_sign_out_starts_without_a_window_and_always_ends_open_ones() {
+fn a_sign_in_opens_the_window_signing_out_ends_it_and_always_ends_open_ones() {
+    if windowless() {
+        return;
+    }
     let e = Env::new();
     e.ok("central", &["config", "set", "page.stepup_ttl", "24h"]);
     gate_pr(&e, HEAD, 0);
     let (mut s, mut a) = signed_in(&e);
+    let who = s.get("/whoami").body;
+    assert_eq!(who["stepped_up_until"], who["session_expires"], "{who}");
     let body = approve_body(&s);
-    let r = s.post("/approve", s.step_up(&mut a, "/approve", &body));
-    assert_eq!(r.status, 200, "{}", r.text);
+    let r = s.post("/approve", body.clone());
+    assert_eq!(r.status, 200, "the sign-in's window covers it: {}", r.text);
+    assert_eq!(r.body["auth"], "passkey+window");
+    let ev = approvals(&e);
+    assert!(ev[0]["stepup_passkey"].is_string(), "{}", ev[0]);
+    assert!(ev[0]["stepup_at"].is_string(), "{}", ev[0]);
+
+    let (cookie, csrf) = (s.cookie.clone(), s.csrf.clone());
+    assert_eq!(s.post("/auth/logout", json!({})).status, 200);
+    s.cookie = cookie;
+    s.csrf = csrf;
+    let r = s.post("/approve", body.clone());
+    assert_eq!(r.status, 401, "{}", r.text);
+    assert_eq!(
+        r.body["auth"], "required",
+        "signing out ends the session and its window"
+    );
+
+    e.ok("central", &["config", "set", "page.stepup_ttl", "always"]);
     assert_eq!(s.sign_in(&mut a).status, 200);
     assert!(s.get("/whoami").body["stepped_up_until"].is_null());
-    step_up_refused(&s.post("/approve", body.clone()), "a new session");
-
-    let r = s.post("/approve", s.step_up(&mut a, "/approve", &body));
-    assert_eq!(r.status, 200, "{}", r.text);
-    assert_eq!(s.post("/auth/logout", json!({})).status, 200);
+    step_up_refused(&s.post("/approve", body.clone()), "always opens no window");
+    e.ok("central", &["config", "set", "page.stepup_ttl", "24h"]);
     assert_eq!(s.sign_in(&mut a).status, 200);
-    step_up_refused(&s.post("/approve", body.clone()), "after signing out");
-
-    let r = s.post("/approve", s.step_up(&mut a, "/approve", &body));
-    assert_eq!(r.status, 200, "{}", r.text);
+    assert!(s.get("/whoami").body["stepped_up_until"].is_string());
     e.ok("central", &["config", "set", "page.stepup_ttl", "always"]);
     assert!(s.get("/whoami").body["stepped_up_until"].is_null());
     step_up_refused(&s.post("/approve", body), "always ends an open window");
@@ -4914,6 +7317,49 @@ fn a_step_up_window_never_outlives_its_session() {
     assert_eq!(r.status, 200, "{}", r.text);
     let who = s.get("/whoami").body;
     assert_eq!(who["stepped_up_until"], who["session_expires"], "{who}");
+}
+
+#[test]
+fn a_step_up_opens_the_window_on_a_session_signed_in_without_one() {
+    if windowless() {
+        return;
+    }
+    let e = Env::new();
+    gate_pr(&e, HEAD, 0);
+    let (s, mut a) = signed_in(&e);
+    assert!(s.get("/whoami").body["stepped_up_until"].is_null());
+    e.ok("central", &["config", "set", "page.stepup_ttl", "24h"]);
+    let body = approve_body(&s);
+    step_up_refused(&s.post("/approve", body.clone()), "no window yet");
+    let r = s.post("/approve", s.step_up(&mut a, "/approve", &body));
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert!(s.get("/whoami").body["stepped_up_until"].is_string());
+    let r = s.post("/approve", body);
+    assert_eq!(r.status, 200, "the step-up's window covers it: {}", r.text);
+    assert_eq!(r.body["auth"], "passkey+window");
+    let ev = approvals(&e);
+    assert_eq!(ev[1]["stepup_passkey"], ev[0]["stepup_passkey"]);
+}
+
+#[test]
+fn a_sign_in_window_shorter_than_the_session_ends_on_its_own_time() {
+    let e = Env::new();
+    e.ok("central", &["config", "set", "page.stepup_ttl", "1h"]);
+    let (s, _a) = signed_in(&e);
+    let who = s.get("/whoami").body;
+    let until = who["stepped_up_until"].as_str().unwrap();
+    let expires = who["session_expires"].as_str().unwrap();
+    assert!(until < expires, "{who}");
+    let secs = |t: &str| chrono::DateTime::parse_from_rfc3339(t).unwrap().timestamp();
+    let left = secs(until)
+        - i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        )
+        .unwrap();
+    assert!((3500..=3600).contains(&left), "{left}");
 }
 
 #[test]
@@ -4990,4 +7436,1751 @@ fn a_skill_launch_is_approved_only_on_a_fresh_step_up_while_its_files_match_the_
     fs::write(&vars, r#"{"DOMAIN": "rel"}"#).unwrap();
     let r = s.post("/answer", s.step_up(&mut a, "/answer", &body));
     assert_eq!(r.status, 200, "{}", r.text);
+}
+
+/// A protected PR o/r#7 owned by domain/api, green on GitHub at `HEAD` and changing `files`
+/// (each `path` or `path\tprevious path`).
+fn carve_out_pr(e: &Env, files: &[&str]) {
+    e.edit(|st| {
+        st.list_mut(Collection::Prs)
+            .push(json!({"url": PR7, "repo": "o/r", "number": 7,
+            "added": "2026-12-10T00:00:00+00:00", "domain": "api", "class": "protected",
+            "needs_person": true, "files": [".github/workflows/ci.yml"]}));
+    });
+    github_pr(e, HEAD, "", true);
+    agent_files(e, files);
+}
+
+fn agent_files(e: &Env, files: &[&str]) {
+    let mut pr: Value =
+        serde_json::from_str(&fs::read_to_string(e.dir.join("gh/pr.json")).unwrap()).unwrap();
+    pr["changedFiles"] = json!(files.len());
+    pr["title"] = json!("Pin the CI action");
+    fs::write(e.dir.join("gh/pr.json"), pr.to_string()).unwrap();
+    let rows: String = files
+        .iter()
+        .map(|f| {
+            let (path, old) = f.split_once('\t').unwrap_or((f, ""));
+            format!("{}\n", json!([path, old]))
+        })
+        .collect();
+    fs::write(e.dir.join("gh/files.tsv"), rows).unwrap();
+}
+
+fn agent_merge_refused(e: &Env, actor: &str, why: &str) {
+    let o = e.run(actor, &["pr", "agent-merge", PR7, "--head", HEAD]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success(), "{why}: merged");
+    assert!(err.contains(why), "{why}: {err}");
+    assert!(
+        !e.gh_calls().contains("pr merge"),
+        "{why}: {}",
+        e.gh_calls()
+    );
+    let st = e.state();
+    assert!(
+        st.list(Collection::Prs)[0].get("agent_merge").is_none(),
+        "{why}: recorded a merge"
+    );
+}
+
+#[test]
+fn pr_add_gives_protected_workflow_and_agent_rules_prs_to_the_domain_only_with_their_files() {
+    let e = Env::new();
+    github_pr(&e, HEAD, "", false);
+    let add = |n: u64, files: &[&str]| {
+        agent_files(&e, files);
+        let url = format!("https://github.com/o/r/pull/{n}");
+        let mut args = vec!["pr", "add", url.as_str(), "--class", "protected"];
+        for f in files {
+            args.extend(["--file", f]);
+        }
+        e.ok("central", &args)
+    };
+    let wf = add(1, &[".github/workflows/ci.yml"]);
+    assert_eq!(wf["merged_by"], "domain", "{wf}");
+    assert_eq!(wf["agent_merge_needs"]["needs_review"], true, "{wf}");
+    assert_eq!(wf["agent_merge_needs"]["needs_checks"], true, "{wf}");
+    assert_eq!(add(2, &["AGENTS.md"])["merged_by"], "domain");
+    assert_eq!(
+        add(3, &[])["merged_by"],
+        "user",
+        "no file list stays the person's"
+    );
+    let hooks = add(4, &[".github/workflows/ci.yml", ".githooks/pre-commit"]);
+    assert_eq!(hooks["merged_by"], "user");
+    assert!(hooks.get("agent_merge_needs").is_none());
+    assert_eq!(
+        add(5, &[".github/workflows/ci.yml", "LICENSE"])["merged_by"],
+        "user"
+    );
+    let grown = add(1, &[".github/workflows/ci.yml", "src/main.rs"]);
+    assert_eq!(
+        grown["merged_by"], "user",
+        "a re-add replaces the file list"
+    );
+    let bare = add(2, &[]);
+    assert_eq!(
+        bare["merged_by"], "user",
+        "a re-add without files drops them"
+    );
+    assert!(bare.get("files").is_none(), "{bare}");
+
+    agent_files(&e, &[".githooks/pre-commit"]);
+    let claimed = e.ok(
+        "central",
+        &[
+            "pr",
+            "add",
+            "https://github.com/o/r/pull/6",
+            "--class",
+            "protected",
+            "--file",
+            "AGENTS.md",
+        ],
+    );
+    assert_eq!(
+        claimed["merged_by"], "user",
+        "GitHub's list, not the claim: {claimed}"
+    );
+    assert_eq!(
+        claimed["files"],
+        json!([".githooks/pre-commit"]),
+        "{claimed}"
+    );
+    fs::remove_file(e.dir.join("gh/files.tsv")).unwrap();
+    let unread = e.ok(
+        "central",
+        &[
+            "pr",
+            "add",
+            "https://github.com/o/r/pull/7",
+            "--class",
+            "protected",
+            "--file",
+            "AGENTS.md",
+        ],
+    );
+    assert_eq!(unread["merged_by"], "user", "{unread}");
+    assert!(unread["files_unverified"].is_string(), "{unread}");
+    assert!(unread.get("files").is_none(), "{unread}");
+}
+
+#[test]
+fn an_agent_merges_a_carve_out_pr_only_green_and_reviewed_independently_at_its_head() {
+    let e = Env::new();
+    carve_out_pr(&e, &[".github/workflows/ci.yml"]);
+    agent_merge_refused(&e, "domain/api", "needs_review");
+
+    let own = e.run(
+        "domain/api",
+        &["pr", "review", PR7, "--head", HEAD, "--clean"],
+    );
+    assert!(!own.status.success(), "the owner can't review its own PR");
+    let other = "b".repeat(40);
+    e.ok(
+        "domain/docs",
+        &["pr", "review", PR7, "--head", &other, "--clean"],
+    );
+    agent_merge_refused(&e, "domain/api", &format!("review is of {other}"));
+
+    e.ok(
+        "domain/docs",
+        &[
+            "pr",
+            "review",
+            PR7,
+            "--head",
+            HEAD,
+            "--findings",
+            "pins a mutable tag",
+        ],
+    );
+    agent_merge_refused(&e, "domain/api", "has findings");
+    e.ok(
+        "domain/docs",
+        &["pr", "review", PR7, "--head", HEAD, "--clean"],
+    );
+
+    agent_merge_refused(&e, "domain/docs", "doesn't own");
+    red_check(&e);
+    agent_merge_refused(&e, "domain/api", "needs_checks");
+    fs::remove_file(e.dir.join("gh/checks.json")).unwrap();
+
+    github_pr(&e, &other, "", true);
+    agent_files(&e, &[".github/workflows/ci.yml"]);
+    agent_merge_refused(&e, "domain/api", "head moved");
+    github_pr(&e, HEAD, "", true);
+
+    agent_files(&e, &[".github/workflows/ci.yml", ".githooks/pre-push"]);
+    agent_merge_refused(&e, "domain/api", ".githooks/pre-push");
+    agent_files(&e, &[".github/workflows/ci.yml\tLICENSE"]);
+    agent_merge_refused(&e, "domain/api", "LICENSE");
+    agent_files(&e, &[".github/workflows/ci.yml"]);
+    let mut pr: Value =
+        serde_json::from_str(&fs::read_to_string(e.dir.join("gh/pr.json")).unwrap()).unwrap();
+    pr["changedFiles"] = json!(2);
+    fs::write(e.dir.join("gh/pr.json"), pr.to_string()).unwrap();
+    agent_merge_refused(&e, "domain/api", "listed 1 files");
+    agent_files(&e, &[".github/workflows/ci.yml", "crates/x/AGENTS.md"]);
+    fs::write(e.dir.join("gh/type"), "symlink\n").unwrap();
+    agent_merge_refused(&e, "domain/api", "is a symlink at the head");
+    fs::write(
+        e.dir.join("gh/type"),
+        "file\nbase64\non:\n  push:\n    tags: ['v*']\n",
+    )
+    .unwrap();
+    agent_merge_refused(&e, "domain/api", "a release workflow");
+    fs::write(e.dir.join("gh/type"), "file\nnone\n").unwrap();
+    agent_merge_refused(&e, "domain/api", "GitHub sent no text");
+    agent_files(&e, &[".github/workflows/release.yml"]);
+    agent_merge_refused(&e, "domain/api", ".github/workflows/release.yml");
+    agent_files(&e, &[".github/workflows/ci.yml", "crates/x/AGENTS.md"]);
+    fs::write(
+        e.dir.join("gh/type"),
+        "file\nbase64\non: [push, pull_request]\n",
+    )
+    .unwrap();
+
+    let done = e.ok("domain/api", &["pr", "agent-merge", PR7, "--head", HEAD]);
+    assert!(
+        e.gh_calls().contains(&format!(
+            "pr merge {PR7} --squash --match-head-commit {HEAD}\n"
+        )),
+        "{}",
+        e.gh_calls()
+    );
+    assert!(!e.gh_calls().contains("--admin"));
+    let rec = e.state().list(Collection::Prs)[0]["agent_merge"].clone();
+    for r in [&rec, &done] {
+        assert_eq!(r["head"], HEAD, "{r}");
+        assert_eq!(r["reviewer"], "domain/docs", "{r}");
+        assert_eq!(r["by"], "domain/api", "{r}");
+        assert_eq!(r["sha"], MERGED_AS, "{r}");
+        assert_eq!(r["files_class"], "workflows+agent-rules", "{r}");
+        assert_eq!(r["title"], "Pin the CI action", "{r}");
+    }
+    let ev = e
+        .store()
+        .last_event("pr.agent_merge", PR7)
+        .unwrap()
+        .unwrap();
+    assert_eq!(ev.actor, "domain/api");
+    assert_eq!(ev.payload["url"], PR7);
+    assert_eq!(ev.payload["reviewer"], "domain/docs");
+}
+
+#[test]
+fn a_rerun_finishes_an_agent_merge_github_made_and_a_refused_one_leaves_no_mark() {
+    let e = Env::new();
+    carve_out_pr(&e, &[".github/workflows/ci.yml"]);
+    e.ok(
+        "domain/docs",
+        &["pr", "review", PR7, "--head", HEAD, "--clean"],
+    );
+
+    github_pr(&e, HEAD, "", false);
+    agent_files(&e, &[".github/workflows/ci.yml"]);
+    fs::write(e.dir.join("gh/merge.fail"), "").unwrap();
+    let o = e.run("domain/api", &["pr", "agent-merge", PR7, "--head", HEAD]);
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("merge refused by GitHub"));
+    assert!(
+        e.state().list(Collection::Prs)[0]
+            .get("agent_merge")
+            .is_none(),
+        "GitHub said it's still open, so no merging mark stays"
+    );
+    fs::remove_file(e.dir.join("gh/merge.fail")).unwrap();
+
+    let queued = e.run("domain/api", &["pr", "agent-merge", PR7, "--head", HEAD]);
+    assert!(!queued.status.success(), "GitHub still shows it open");
+    assert!(String::from_utf8_lossy(&queued.stderr).contains("doesn't show it merged"));
+    assert_eq!(
+        e.state().list(Collection::Prs)[0]["agent_merge"]["state"],
+        "merging",
+        "the mark stays for a rerun to finish"
+    );
+    assert!(e
+        .store()
+        .last_event("pr.agent_merge", PR7)
+        .unwrap()
+        .is_none());
+
+    e.edit(|st| {
+        st.list_mut(Collection::Prs)[0]["agent_merge"] = json!({"head": HEAD,
+            "reviewer": "domain/docs", "review_event": 1, "by": "domain/api",
+            "at": "2026-12-16T00:00:00+00:00", "state": "merging"});
+        st.list_mut(Collection::Prs)[0]["state"] = json!("merged");
+    });
+    github_pr(&e, HEAD, "", true);
+    agent_files(&e, &[".github/workflows/ci.yml"]);
+    let calls = e.gh_calls().matches("pr merge").count();
+    let done = e.ok("domain/api", &["pr", "agent-merge", PR7, "--head", HEAD]);
+    assert_eq!(
+        e.gh_calls().matches("pr merge").count(),
+        calls,
+        "a merge GitHub already made isn't asked again"
+    );
+    assert_eq!(done["state"], "merged", "{done}");
+    assert_eq!(done["sha"], MERGED_AS, "{done}");
+    assert_eq!(done["reviewer"], "domain/docs", "{done}");
+    let rec = e.state().list(Collection::Prs)[0]["agent_merge"].clone();
+    assert_eq!(rec["state"], "merged", "{rec}");
+    let again = e.ok("domain/api", &["pr", "agent-merge", PR7, "--head", HEAD]);
+    assert_eq!(
+        again["sha"], MERGED_AS,
+        "a finished record reruns as a no-op"
+    );
+    let n = e.store().events(Some("pr.agent_merge"), 0).unwrap().len();
+    assert_eq!(n, 1, "one event for the merge");
+}
+
+#[test]
+fn the_reviewer_never_merges_and_a_push_out_of_the_carve_out_returns_it_to_the_person() {
+    let e = Env::new();
+    carve_out_pr(&e, &[".github/workflows/ci.yml"]);
+    e.ok("central", &["pr", "review", PR7, "--head", HEAD, "--clean"]);
+    agent_merge_refused(&e, "central", "reviewer can't also merge");
+
+    e.ok(
+        "domain/docs",
+        &["pr", "review", PR7, "--head", HEAD, "--clean"],
+    );
+    agent_files(&e, &[".github/workflows/ci.yml", "src\\main.rs"]);
+    agent_merge_refused(&e, "domain/api", "src\\main.rs");
+    assert!(
+        e.state().list(Collection::Prs)[0].get("files").is_none(),
+        "the PR is the person's again"
+    );
+}
+
+#[test]
+fn a_guarded_or_unlisted_protected_pr_is_never_agent_merged() {
+    let e = Env::new();
+    carve_out_pr(&e, &[".github/workflows/ci.yml"]);
+    e.ok(
+        "domain/docs",
+        &["pr", "review", PR7, "--head", HEAD, "--clean"],
+    );
+    e.edit(|st| {
+        st.list_mut(Collection::Prs)[0]["user_class"] = json!("guarded");
+    });
+    agent_merge_refused(&e, "domain/api", "the person's to merge");
+    e.edit(|st| {
+        st.list_mut(Collection::Prs)[0]
+            .as_object_mut()
+            .unwrap()
+            .shift_remove("user_class");
+        st.meta.insert("merge".into(), json!("person"));
+    });
+    agent_merge_refused(&e, "domain/api", "the person's to merge");
+}
+
+#[test]
+fn the_page_lists_what_agents_merged_since_the_merged_window_opened() {
+    let e = Env::new();
+    let before = e.serve().get("/");
+    assert!(!before.text.contains("sec:agent-merged"), "{}", before.text);
+    e.edit(|st| {
+        st.list_mut(Collection::Prs)
+            .push(json!({"url": PR7, "repo": "o/r", "number": 7,
+            "added": "2026-12-10T00:00:00+00:00", "domain": "api", "class": "protected",
+            "agent_merge": {"head": HEAD, "reviewer": "domain/docs", "by": "domain/api",
+                "at": podio_state::now(), "sha": MERGED_AS, "title": "Pin <the> CI action",
+                "files_class": "workflows"}}));
+        st.list_mut(Collection::Prs)
+            .push(json!({"url": "https://github.com/o/r/pull/8",
+            "repo": "o/r", "number": 8, "added": "2026-12-01T00:00:00+00:00", "class": "protected",
+            "agent_merge": {"head": HEAD, "reviewer": "domain/docs", "by": "central",
+                "at": "2026-12-01T00:00:00+00:00", "title": "Old", "files_class": "workflows"}}));
+    });
+    let s = e.serve();
+    let json = s.get("/cards.json");
+    let rows = json.body["page"]["agent_merged"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(rows.len(), 1, "{}", json.text);
+    assert_eq!(rows[0]["subject"], "pr:o/r#7");
+    assert_eq!(rows[0]["reviewer"], "domain/docs");
+    assert_eq!(rows[0]["head"], &HEAD[..7]);
+    let page = s.get("/");
+    for want in [
+        "data-key=\"sec:agent-merged\"",
+        "Merged by agents <span class=\"count\">1</span>",
+        "o/r#7 Pin &lt;the&gt; CI action",
+        "reviewed by domain/docs at <code>aaaaaaa</code>",
+    ] {
+        assert!(page.text.contains(want), "{want}: {}", page.text);
+    }
+    assert!(!page.text.contains("Old</a>"));
+    assert!(!page.text.contains(" style=") && !page.text.contains("onclick="));
+}
+
+#[test]
+fn the_page_names_the_ui_kit_tag_it_serves() {
+    let e = Env::new();
+    add_decision(&e, "Name it");
+    let s = e.serve();
+    let page = s.get("/").text;
+    assert!(page.contains("data-ui-kit=\"v1.14.0\""), "{page}");
+    for path in ["/ui-kit.css", "/ui-kit.js", "/ui-kit.js.map"] {
+        assert_eq!(s.get(path).status, 200, "{path}");
+    }
+    let map = s.get("/ui-kit.js.map");
+    assert!(
+        map.header("content-type")
+            .is_some_and(|c| c.contains("json")),
+        "{:?}",
+        map.headers
+    );
+    assert!(
+        map.text.contains("\"mappings\""),
+        "the source map is served whole"
+    );
+    assert!(
+        page.contains("<uk-toast-region id=\"notices\" position=\"bottom-end\">"),
+        "notices sit by the thumb, over the tab bar: {page}"
+    );
+    assert!(
+        page.contains("class=\"uk-btn act\" data-confirm=\"Tap again: "),
+        "the two-step buttons use the kit's data-confirm: {page}"
+    );
+    let js = s.get("/page.js").text;
+    assert!(
+        js.contains("dataset.state = \"armed\"") && !js.contains("classList.add(\"armed\")"),
+        "armed is a data-state, not a class: {js}"
+    );
+}
+
+#[test]
+fn every_status_the_page_renders_carries_a_text_label() {
+    let e = Env::new();
+    seed_status(&e);
+    add_decision(&e, "Name it");
+    let s = e.serve();
+    let html = s.get("/").text;
+    let parts: Vec<&str> = html.split("<span class=\"uk-state\"").skip(1).collect();
+    assert!(parts.len() >= 4, "statuses on the page: {html}");
+    for p in parts {
+        let rest = p
+            .split_once("<span class=\"uk-state__label\">")
+            .unwrap_or_else(|| panic!("a status without a label: {p}"))
+            .1;
+        let word = rest.split('<').next().unwrap_or("");
+        assert!(!word.trim().is_empty(), "an empty status label: {p}");
+        assert!(
+            p.contains("data-tone=\"tag\"")
+                || (p.contains("data-tone=") && p.contains("aria-hidden=\"true\"")),
+            "the glyph is the second cue, the word the first: {p}"
+        );
+    }
+}
+
+#[test]
+fn the_page_stylesheet_hard_codes_nothing_the_kit_tokens_define() {
+    let web = concat!(env!("CARGO_MANIFEST_DIR"), "/src/web");
+    let kit = fs::read_to_string(format!("{web}/ui-kit/ui-kit.css")).unwrap();
+    let css = fs::read_to_string(format!("{web}/page.css")).unwrap();
+    let mut defined = std::collections::BTreeSet::new();
+    for line in kit.lines() {
+        let Some(rest) = line.strip_prefix("  --uk-") else {
+            continue;
+        };
+        let Some((_, value)) = rest.split_once(": ") else {
+            continue;
+        };
+        let value = value.trim_end_matches(';').to_lowercase();
+        if value.starts_with('#') || value.ends_with("px") || value.ends_with("ms") {
+            defined.insert(value);
+        }
+    }
+    assert!(
+        defined.len() > 50,
+        "dark and light tokens read: {defined:?}"
+    );
+    let chars: Vec<char> = css.to_lowercase().chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let start = i;
+        let lit = if chars[i] == '#' {
+            i += 1;
+            while i < chars.len() && chars[i].is_ascii_hexdigit() {
+                i += 1;
+            }
+            Some(chars[start..i].iter().collect::<String>())
+        } else if chars[i].is_ascii_digit() && (i == 0 || !chars[i - 1].is_alphanumeric()) {
+            while i < chars.len() && chars[i].is_ascii_digit() {
+                i += 1;
+            }
+            let num: String = chars[start..i].iter().collect();
+            let unit: String = chars[i..].iter().take(2).collect();
+            (unit == "px" || unit == "ms").then(|| format!("{num}{unit}"))
+        } else {
+            i += 1;
+            None
+        };
+        let line: String = chars[..start]
+            .iter()
+            .rev()
+            .take_while(|c| **c != '\n')
+            .collect();
+        let in_media_query = line.contains("aidem@");
+        if let Some(l) = lit.filter(|_| !in_media_query) {
+            assert!(
+                !defined.contains(&l),
+                "page.css hard-codes {l}, a kit token value"
+            );
+        }
+    }
+}
+
+const PRIMARY_LIMIT: &str = "GraphQL: API rate limit already exceeded for user ID 1.";
+
+fn now_secs() -> i64 {
+    i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+    )
+    .unwrap()
+}
+
+/// Makes the fake gh refuse `call` (its first two words joined by `+`) for a rate limit.
+fn limit(e: &Env, call: &str, stderr: &str, stdout: &str) {
+    fs::write(e.dir.join(format!("gh/limit.{call}")), stderr).unwrap();
+    fs::write(e.dir.join(format!("gh/limit.{call}.out")), stdout).unwrap();
+}
+
+/// Lifts every rate limit: the fake gh's and the one podio recorded.
+fn lift_limits(e: &Env) {
+    for f in fs::read_dir(e.dir.join("gh")).unwrap().flatten() {
+        if f.file_name().to_string_lossy().starts_with("limit.") {
+            fs::remove_file(f.path()).unwrap();
+        }
+    }
+    let _ = fs::remove_file(e.dir.join("home/.cache/podio/gh-limit.json"));
+}
+
+/// GitHub's spent GraphQL budget, resetting in `secs`.
+fn spent(e: &Env, secs: i64) {
+    let r = json!({"resources": {"graphql": {"remaining": 0, "limit": 5000, "reset": now_secs() + secs},
+                                 "core": {"remaining": 4000, "limit": 5000, "reset": now_secs() + 3600}}});
+    fs::write(e.dir.join("gh/rate.json"), r.to_string()).unwrap();
+}
+
+fn rate_held(e: &Env, id: i64) -> Value {
+    todo_of(e, id)["merge"]["rate_limited"].clone()
+}
+
+fn iso_secs(iso: &str) -> i64 {
+    chrono::DateTime::parse_from_rfc3339(iso)
+        .unwrap()
+        .timestamp()
+}
+
+/// A Merge card checked, then queued by a tap GitHub's primary limit refused.
+fn queued_merge(e: &Env) -> (Server, WebauthnAuthenticator<SoftPasskey>, i64) {
+    github_pr(e, HEAD, "APPROVED", true);
+    let id = merge_todo(e, 7, HEAD, "standard", &json!({}));
+    e.thread("api", "domain", "here");
+    let (s, mut a) = signed_in_with(e, &[("PODIO_MERGE_WATCH_EVERY", "1")]);
+    checked_card(&s, &format!("todo:{id}"));
+    limit(e, "pr+view", PRIMARY_LIMIT, "");
+    spent(e, 2);
+    let body = merge_body(&s, id, HEAD, false);
+    let r = s.post("/merge", s.step_up(&mut a, "/merge", &body));
+    assert_eq!(r.status, 202, "{}", r.text);
+    assert_eq!(r.body["rate_limited"], true, "{}", r.text);
+    assert!(
+        r.body["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("Queued: GitHub limit, retrying at "),
+        "{}",
+        r.text
+    );
+    (s, a, id)
+}
+
+#[test]
+fn a_merge_github_rate_limits_is_queued_then_merged_once_the_limit_lifts() {
+    let e = Env::new();
+    let (s, mut a, id) = queued_merge(&e);
+    assert!(!e.gh_calls().contains("pr merge"), "{}", e.gh_calls());
+    let held = rate_held(&e, id);
+    assert_eq!(held["action"], "merge", "{held}");
+    assert_eq!(held["head"], HEAD, "{held}");
+    assert_eq!(held["by"], ME, "{held}");
+    assert_eq!(held["attempts"], 1, "{held}");
+    assert!(
+        held["reason"].as_str().unwrap().contains("rate limit"),
+        "{held}"
+    );
+    assert!(todo_of(&e, id)["done_at"].is_null());
+    assert_eq!(
+        e.store()
+            .events(Some("merge.rate_limited"), 0)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(e
+        .store()
+        .events(Some("merge.failed"), 0)
+        .unwrap()
+        .is_empty());
+    assert!(eventually(|| s
+        .get("/")
+        .text
+        .contains("Queued: GitHub limit, retrying at ")));
+    let page = s.get("/cards.json");
+    assert_eq!(
+        page.body["page"]["github"]["paused"], "rate limit",
+        "{}",
+        page.text
+    );
+
+    let again = merge_body(&s, id, HEAD, false);
+    let r = s.post("/merge", s.step_up(&mut a, "/merge", &again));
+    assert_eq!(r.status, 409, "a second tap while queued: {}", r.text);
+    assert!(r.text.contains("already queued"), "{}", r.text);
+
+    lift_limits(&e);
+    fs::remove_file(e.dir.join("gh/rate.json")).unwrap();
+    assert!(
+        eventually(|| todo_of(&e, id)["done_at"].is_string()),
+        "{}",
+        todo_of(&e, id)
+    );
+    let calls = e.gh_calls();
+    let merges = calls
+        .lines()
+        .filter(|l| *l == format!("pr merge {PR7} --squash --match-head-commit {HEAD}"))
+        .count();
+    assert_eq!(merges, 1, "{calls}");
+    let done = e.store().events(Some("merge.done"), 0).unwrap();
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0].payload["auth"], "passkey+stepup");
+}
+
+#[test]
+fn an_approval_refused_by_the_secondary_limit_retries_after_retry_after() {
+    let e = Env::new();
+    github_pr(&e, HEAD, "REVIEW_REQUIRED", false);
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+    let (s, mut a) = signed_in_with(&e, &[("PODIO_MERGE_WATCH_EVERY", "1")]);
+    checked_card(&s, &format!("todo:{id}"));
+    limit(
+        &e,
+        "api+-X",
+        "gh: You have exceeded a secondary rate limit. (HTTP 403)",
+        "HTTP/2.0 403 Forbidden\nRetry-After: 5\n\n{\"message\": \"You have exceeded a secondary rate limit.\"}",
+    );
+    let card = s.card_id(&format!("todo:{id}"));
+    let body = json!({"todo": id.to_string(), "head": HEAD, "card": card});
+    let before = now_secs();
+    let r = s.post("/approve-merge", s.step_up(&mut a, "/approve-merge", &body));
+    assert_eq!(r.status, 202, "{}", r.text);
+    assert_eq!(r.body["rate_limited"], true, "{}", r.text);
+    let held = rate_held(&e, id);
+    assert_eq!(held["action"], "approve-merge", "{held}");
+    let retry = iso_secs(held["retry_at"].as_str().unwrap());
+    assert!(
+        (before + 1..=before + 10).contains(&retry),
+        "retry-after, not the backoff: {held}"
+    );
+    assert!(todo_of(&e, id)["merge"]["awaiting"].is_null());
+
+    lift_limits(&e);
+    assert!(
+        eventually(
+            || todo_of(&e, id)["merge"]["awaiting"]["head"] == HEAD && rate_held(&e, id).is_null()
+        ),
+        "{}",
+        todo_of(&e, id)
+    );
+    let approvals = e
+        .gh_calls()
+        .lines()
+        .filter(|l| l.contains("event=APPROVE"))
+        .count();
+    assert_eq!(approvals, 2, "one refused, one posted: {}", e.gh_calls());
+}
+
+#[test]
+fn a_queued_merge_whose_head_moved_is_refused_not_merged() {
+    let e = Env::new();
+    let (_s, _a, id) = queued_merge(&e);
+    github_pr(&e, &"d".repeat(40), "APPROVED", false);
+    lift_limits(&e);
+    fs::remove_file(e.dir.join("gh/rate.json")).unwrap();
+    assert!(
+        eventually(|| rate_held(&e, id)["failed"].is_string()),
+        "{}",
+        todo_of(&e, id)
+    );
+    let held = rate_held(&e, id);
+    assert!(
+        held["failed"].as_str().unwrap().contains("head moved"),
+        "{held}"
+    );
+    assert!(!e.gh_calls().contains("pr merge"), "{}", e.gh_calls());
+    assert!(todo_of(&e, id)["done_at"].is_null());
+    assert!(eventually(|| e
+        .store()
+        .events(Some("merge.failed"), 0)
+        .unwrap()
+        .len()
+        == 1));
+    let failed = e.store().events(Some("merge.failed"), 0).unwrap();
+    assert_eq!(failed[0].payload["after_rate_limit"], true);
+}
+
+#[test]
+fn a_queued_merge_gives_up_after_its_last_try() {
+    let e = Env::new();
+    let (s, _a, id) = queued_merge(&e);
+    e.edit(|st| {
+        let t = st
+            .list_mut(Collection::Todos)
+            .iter_mut()
+            .find(|t| t["id"] == id)
+            .unwrap();
+        t["merge"]["rate_limited"]["attempts"] = json!(8);
+        t["merge"]["rate_limited"]["retry_at"] = json!("2026-01-01T00:00:00+00:00");
+    });
+    assert!(
+        eventually(|| rate_held(&e, id)["failed"].is_string()),
+        "{}",
+        todo_of(&e, id)
+    );
+    let held = rate_held(&e, id);
+    assert!(
+        held["failed"]
+            .as_str()
+            .unwrap()
+            .starts_with("GitHub limit: gave up after 9 tries"),
+        "{held}"
+    );
+    assert!(!e.gh_calls().contains("pr merge"));
+    let failed = e.store().events(Some("merge.failed"), 0).unwrap();
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0].payload["rate_limited"], true);
+    assert!(eventually(|| s
+        .get("/")
+        .text
+        .contains("Queued merge not done: GitHub limit")));
+}
+
+#[test]
+fn page_writes_to_github_wait_the_configured_gap() {
+    let e = Env::new();
+    e.ok("central", &["config", "page.github_write_gap=2s"]);
+    github_pr(&e, HEAD, "APPROVED", true);
+    let first = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+    let second = merge_todo(&e, 8, HEAD, "standard", &json!({}));
+    let (s, mut a) = signed_in(&e);
+    for id in [first, second] {
+        checked_card(&s, &format!("todo:{id}"));
+        let body = merge_body(&s, id, HEAD, false);
+        let r = s.post("/merge", s.step_up(&mut a, "/merge", &body));
+        assert_eq!(r.status, 200, "{}", r.text);
+    }
+    let stamps: Vec<u128> = fs::read_to_string(e.dir.join("gh/writes"))
+        .unwrap()
+        .lines()
+        .map(|l| l.parse().unwrap())
+        .collect();
+    assert_eq!(stamps.len(), 2, "{stamps:?}");
+    assert!(
+        stamps[1] - stamps[0] >= 1_900_000_000,
+        "{} ns apart",
+        stamps[1] - stamps[0]
+    );
+}
+
+fn open_prs(e: &Env, n: u64) {
+    e.edit(|st| {
+        for i in 1..=n {
+            st.list_mut(Collection::Prs).push(
+                json!({"url": format!("https://github.com/o/r/pull/{i}"),
+                "repo": "o/r", "number": i, "domain": "api", "class": "routine",
+                "added": "2026-12-10T00:00:00+00:00"}),
+            );
+        }
+    });
+}
+
+#[test]
+fn a_build_reads_every_open_pr_in_one_graphql_query() {
+    let e = Env::new();
+    open_prs(&e, 5);
+    let pr = json!({"number": 1, "title": "One", "state": "OPEN", "isDraft": false,
+        "mergedAt": null, "reviewDecision": null, "mergeable": "MERGEABLE",
+        "commits": {"nodes": [{"commit": {"statusCheckRollup": {"contexts": {"nodes": [
+            {"__typename": "CheckRun", "name": "ci", "status": "COMPLETED", "conclusion": "FAILURE",
+             "startedAt": "2026-12-10T00:00:00Z", "completedAt": "2026-12-10T00:01:00Z",
+             "checkSuite": {"workflowRun": {"workflow": {"name": "CI"}}}}]}}}}]}});
+    let mut merged = pr.clone();
+    merged["number"] = json!(2);
+    merged["state"] = json!("MERGED");
+    merged["mergedAt"] = json!("2026-12-11T00:00:00Z");
+    fs::write(
+        e.dir.join("gh/graphql.json"),
+        json!({"data": {"p0": {"pullRequest": pr}, "p1": {"pullRequest": merged}, "p2": null},
+               "errors": [{"path": ["p2", "pullRequest"], "message": "Could not resolve to a PullRequest"}]})
+        .to_string(),
+    )
+    .unwrap();
+    let _ = fs::remove_file(e.dir.join("gh/calls"));
+    e.ok("central", &["build", "--no-hosts", "--print"]);
+    let calls = e.gh_calls();
+    assert_eq!(
+        calls.lines().count(),
+        2,
+        "rate_limit and one query: {calls}"
+    );
+    assert!(calls.starts_with("api rate_limit\napi graphql "), "{calls}");
+    assert!(!calls.contains("pr view"), "{calls}");
+    let prs = e.state().list(Collection::Prs).to_vec();
+    let state_of = |n: u64| prs.iter().find(|p| p["number"] == n).unwrap()["state"].clone();
+    assert_eq!(state_of(1), "failing");
+    assert_eq!(state_of(2), "merged");
+    assert!(state_of(3).is_null());
+}
+
+#[test]
+fn a_build_skips_github_while_its_rate_limit_holds() {
+    let e = Env::new();
+    open_prs(&e, 3);
+    fs::create_dir_all(e.dir.join("home/.cache/podio")).unwrap();
+    fs::write(
+        e.dir.join("home/.cache/podio/gh-limit.json"),
+        json!({"user": {"kind": "primary", "retry_at": now_secs() + 600, "at": now_secs(),
+                        "reason": PRIMARY_LIMIT, "attempt": 0}})
+        .to_string(),
+    )
+    .unwrap();
+    let _ = fs::remove_file(e.dir.join("gh/calls"));
+    let out = e.ok("central", &["build", "--no-hosts", "--print"]);
+    assert_eq!(e.gh_calls(), "", "no GitHub call while limited");
+    assert!(
+        out.to_string()
+            .contains("GitHub reads skipped: GitHub rate limit (primary)"),
+        "{out}"
+    );
+
+    lift_limits(&e);
+    e.ok("central", &["build", "--no-hosts", "--print"]);
+    assert!(e.gh_calls().contains("api graphql"), "{}", e.gh_calls());
+}
+
+fn merge_checked_with_token(e: &Env) -> Server {
+    token_cmd(e, "ghs_readonly", "");
+    github_pr(e, HEAD, "APPROVED", false);
+    let id = merge_todo(e, 7, HEAD, "standard", &json!({}));
+    let s = e.serve();
+    checked_card(&s, &format!("todo:{id}"));
+    s
+}
+
+#[test]
+fn the_merge_card_checks_read_on_the_read_token() {
+    let e = Env::new();
+    let _s = merge_checked_with_token(&e);
+    let t = tokens(&e);
+    for read in ["ghs_readonly pr view", "ghs_readonly pr checks"] {
+        assert!(t.iter().any(|l| l == read), "{read}: {t:?}");
+    }
+    for user in ["none pr view", "none pr checks"] {
+        assert!(!t.iter().any(|l| l == user), "{user}: {t:?}");
+    }
+}
+
+#[test]
+fn a_repo_the_read_token_cannot_see_is_read_on_the_login_and_remembered() {
+    let e = Env::new();
+    fs::write(e.dir.join("gh/token-unseen"), "").unwrap();
+    let _s = merge_checked_with_token(&e);
+    let t = tokens(&e);
+    assert!(t.iter().any(|l| l == "ghs_readonly pr view"), "{t:?}");
+    assert!(t.iter().any(|l| l == "none pr view"), "{t:?}");
+    let tried = t
+        .iter()
+        .filter(|l| l.starts_with("ghs_readonly pr "))
+        .count();
+    assert_eq!(tried, 1, "once unseen, the repo skips the token: {t:?}");
+    let memo = fs::read_to_string(e.dir.join("home/.cache/podio/gh-unseen.json")).unwrap();
+    assert!(memo.contains("\"o/r\""), "{memo}");
+    assert!(!memo.contains("ghs_readonly"), "{memo}");
+}
+
+#[test]
+fn a_rate_limited_read_token_does_not_fall_back_to_the_login() {
+    let e = Env::new();
+    limit(&e, "pr+view", PRIMARY_LIMIT, "");
+    let _s = merge_checked_with_token(&e);
+    let t = tokens(&e);
+    assert!(t.iter().any(|l| l == "ghs_readonly pr view"), "{t:?}");
+    assert!(!t.iter().any(|l| l == "none pr view"), "{t:?}");
+}
+
+#[test]
+fn without_a_read_token_the_merge_card_checks_read_on_the_login() {
+    let e = Env::new();
+    github_pr(&e, HEAD, "APPROVED", false);
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+    let s = e.serve();
+    checked_card(&s, &format!("todo:{id}"));
+    let t = tokens(&e);
+    assert!(t.iter().any(|l| l == "none pr view"), "{t:?}");
+    assert!(t.iter().all(|l| l.starts_with("none ")), "{t:?}");
+}
+
+#[test]
+fn a_build_reads_on_the_token_and_splits_out_a_repo_it_cannot_see() {
+    let e = Env::new();
+    token_cmd(&e, "ghs_readonly", "");
+    open_prs(&e, 1);
+    e.edit(|st| {
+        st.list_mut(Collection::Prs).push(
+            json!({"url": "https://github.com/o/hidden/pull/9", "repo": "o/hidden", "number": 9,
+                   "domain": "api", "class": "routine", "added": "2026-12-10T00:00:00+00:00"}),
+        );
+    });
+    let pr = |n: u64| {
+        json!({"number": n, "title": "T", "state": "OPEN", "isDraft": false, "mergedAt": null,
+               "reviewDecision": null, "mergeable": "MERGEABLE", "commits": {"nodes": []}})
+    };
+    fs::write(
+        e.dir.join("gh/graphql-token.json"),
+        json!({"data": {"p0": {"pullRequest": pr(1)}, "p1": null},
+               "errors": [{"type": "NOT_FOUND", "path": ["p1"],
+                           "message": "Could not resolve to a Repository with the name 'o/hidden'."}]})
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        e.dir.join("gh/graphql.json"),
+        json!({"data": {"p0": {"pullRequest": pr(9)}}}).to_string(),
+    )
+    .unwrap();
+    let out = e
+        .ok("central", &["build", "--no-hosts", "--print"])
+        .to_string();
+    let t = tokens(&e);
+    assert!(t.iter().any(|l| l == "ghs_readonly api graphql"), "{t:?}");
+    assert!(t.iter().any(|l| l == "none api graphql"), "{t:?}");
+    assert!(
+        t.iter().any(|l| l == "ghs_readonly api rate_limit"),
+        "{t:?}"
+    );
+    assert_eq!(
+        out.matches("read token can't see o/hidden").count(),
+        1,
+        "{out}"
+    );
+    assert!(!out.contains("pull/9:"), "the PR itself read fine: {out}");
+    assert!(!out.contains("ghs_readonly"), "{out}");
+
+    let _ = fs::remove_file(e.dir.join("gh/tokens"));
+    e.ok("central", &["build", "--no-hosts", "--print"]);
+    let t = tokens(&e);
+    assert_eq!(
+        t.iter().filter(|l| *l == "none api graphql").count(),
+        1,
+        "the unseen repo goes straight to the login: {t:?}"
+    );
+}
+
+impl Env {
+    /// A second scope `u` beside `t`, with the same answerer.
+    fn second_scope(&self) {
+        self.ok_in("u", &["note", "start"]);
+        self.edit_in("u", |st| {
+            st.meta.insert("answerers".into(), json!([ME]));
+        });
+    }
+
+    fn ok_in(&self, scope: &str, args: &[&str]) {
+        let o = self
+            .cmd("central")
+            .env("PODIO_SCOPE", scope)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            o.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    }
+
+    fn store_in(&self, scope: &str) -> Store {
+        Store::open(self.dir.join(format!("state/{scope}/state.db")), scope).unwrap()
+    }
+
+    fn edit_in(&self, scope: &str, f: impl FnOnce(&mut State)) {
+        self.store_in(scope)
+            .edit(&Actor::Central, |st| {
+                f(st);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    fn todo_in(&self, scope: &str, title: &str) -> i64 {
+        let mut id = 0;
+        self.edit_in(scope, |st| {
+            id = st.next_id();
+            st.list_mut(Collection::Todos)
+                .push(json!({"id": id, "title": title,
+                "since": "2026-12-10T00:00:00+00:00", "category": "rulesets"}));
+        });
+        id
+    }
+
+    fn todo_of(&self, scope: &str, id: i64) -> Value {
+        self.store_in(scope)
+            .read()
+            .unwrap()
+            .list(Collection::Todos)
+            .iter()
+            .find(|t| t["id"] == id)
+            .unwrap()
+            .clone()
+    }
+
+    /// A page serving `t` with `u` as a second tab, signed in from the `t` tab.
+    fn tabs_signed_in(&self) -> (Server, WebauthnAuthenticator<SoftPasskey>) {
+        let mut s = self.serve_args(Stdio::inherit(), &[], &["--tab", "u"]);
+        s.base = "/s/t".into();
+        let mut a = authenticator();
+        let code = self.ok("central", &["page", "passkeys", "--enroll-code"]);
+        let r = s.enroll(&mut a, code["code"].as_str());
+        assert_eq!(r.status, 200, "{}", r.text);
+        let r = s.sign_in(&mut a);
+        assert_eq!(r.status, 200, "{}", r.text);
+        (s, a)
+    }
+}
+
+fn tab_counts(s: &Server) -> Value {
+    s.get_at("/tabs.json").body
+}
+
+#[test]
+fn one_page_serves_each_scope_as_a_tab_with_a_count_badge_across_tabs() {
+    let e = Env::new();
+    e.second_scope();
+    e.todo_in("t", "Turn on branch protection in t");
+    e.todo_in("u", "Rotate the deploy key in u");
+    e.todo_in("u", "Add the publish token in u");
+    let (s, _a) = e.tabs_signed_in();
+
+    let root = s.get_at("/");
+    assert_eq!(root.status, 303, "{}", root.text);
+    assert_eq!(root.header("location"), Some("/s/t"));
+
+    let t = s.get_at("/s/t");
+    assert_eq!(t.status, 200, "{}", t.text);
+    assert!(t.text.contains("data-base=\"/s/t\""), "{}", t.text);
+    assert!(t.text.contains("<uk-tabs id=\"tabs\" class=\"uk-tabset"));
+    assert!(t.text.contains("href=\"/s/t\" aria-selected=\"true\""));
+    assert!(t.text.contains("href=\"/s/u\" aria-selected=\"false\""));
+    assert!(t
+        .text
+        .contains("data-tab-count=\"t\" aria-label=\"1 need you\">1<"));
+    assert!(t
+        .text
+        .contains("data-tab-count=\"u\" aria-label=\"2 need you\">2<"));
+    assert!(t.text.contains("Turn on branch protection in t"));
+    assert!(
+        !t.text.contains(" in u"),
+        "a tab shows its own scope's cards only"
+    );
+
+    assert_eq!(s.get_at("/s/t/").status, 404);
+    let u = s.get_at("/s/u");
+    assert!(u.text.contains("href=\"/s/u\" aria-selected=\"true\""));
+    assert!(u.text.contains("Rotate the deploy key in u"));
+    assert!(!u.text.contains(" in t"), "{}", u.text);
+    let cards = s.get_at("/s/u/cards.json").body;
+    assert_eq!(cards["page"]["cards"].as_array().unwrap().len(), 2);
+
+    let c = tab_counts(&s);
+    assert_eq!(c["count"], 3, "{c}");
+    assert_eq!(c["tabs"][0]["scope"], "t");
+    assert_eq!(c["tabs"][0]["count"], 1);
+    assert_eq!(c["tabs"][1]["href"], "/s/u");
+    assert_eq!(c["tabs"][1]["count"], 2);
+
+    e.todo_in("u", "One more in u");
+    let mut seen = Value::Null;
+    for _ in 0..50 {
+        seen = tab_counts(&s);
+        if seen["tabs"][1]["count"] == 3 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(
+        seen["tabs"][1]["count"], 3,
+        "the badge follows the store: {seen}"
+    );
+    assert_eq!(seen["count"], 4);
+
+    for path in ["/todo", "/approve", "/answer", "/auth/login/options"] {
+        let r = s.post_at(path, json!({}));
+        assert_eq!(r.status, 404, "the root acts in no scope: {path}");
+    }
+    for path in ["/s/u", "/tabs.json"] {
+        let mut forged = s.req("GET", "/");
+        forged.path = path;
+        forged.host = "evil.example";
+        assert_eq!(s.send(&forged).status, 403, "{path}");
+    }
+}
+
+#[test]
+fn one_scope_is_served_at_the_root_with_no_tabs() {
+    let e = Env::new();
+    add_todo(
+        &e,
+        "Turn on branch protection",
+        &json!({"category": "rulesets"}),
+    );
+    let s = e.serve();
+    let page = s.get("/");
+    assert_eq!(page.status, 200);
+    assert!(!page.text.contains("uk-tabs"), "{}", page.text);
+    assert!(!page.text.contains("data-base"));
+    assert_eq!(s.get("/s/t/cards.json").status, 404);
+    assert_eq!(s.get("/tabs.json").status, 404);
+}
+
+#[test]
+fn an_action_in_one_tab_is_authorised_and_recorded_only_in_that_tabs_scope() {
+    let e = Env::new();
+    e.second_scope();
+    let id = e.todo_in("t", "Turn on branch protection in t");
+    let same = e.todo_in("u", "Rotate the deploy key in u");
+    assert_eq!(id, same, "the two stores number their todos alike");
+    let only_t = e.todo_in("t", "Only in t");
+    let (mut s, mut a) = e.tabs_signed_in();
+    let card = s.card_id(&format!("todo:{id}"));
+
+    let r = s.post_at(
+        "/s/u/todo",
+        json!({"id": id, "action": "done", "card": card}),
+    );
+    assert_eq!(r.status, 409, "t's card is refused in u: {}", r.text);
+    let r = s.post_at("/s/u/todo", json!({"id": only_t, "action": "done"}));
+    assert!(
+        (400..500).contains(&r.status),
+        "a todo only t has is not u's: {}",
+        r.text
+    );
+    for (scope, n) in [("t", id), ("u", id), ("t", only_t)] {
+        assert!(
+            e.todo_of(scope, n).get("done_at").is_none(),
+            "nothing settled in {scope}"
+        );
+    }
+
+    let approve = json!({"subject": "pr:o/r#7", "head": HEAD, "card": "u~pr:o/r#7@x"});
+    let from_t = s.step_up(&mut a, "/approve", &approve);
+    let r = s.post_at("/s/u/approve", from_t);
+    step_up_refused(&r, "a step-up made in t, sent to u");
+    s.base = "/s/u".into();
+    let from_u = s.step_up(&mut a, "/approve", &approve);
+    let r = s.post_at("/s/u/approve", from_u);
+    assert_ne!(
+        r.status, 401,
+        "the same step-up made in u checks out: {}",
+        r.text
+    );
+    s.base = "/s/t".into();
+
+    let r = s.post_at(
+        "/s/t/todo",
+        json!({"id": id, "action": "done", "card": card}),
+    );
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert_eq!(e.todo_of("t", id)["done_via"], "page");
+    assert!(
+        e.todo_of("u", id).get("done_at").is_none(),
+        "the action is recorded only in its own scope"
+    );
+    let u_card = s.get_at("/s/u/cards.json").body["page"]["cards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["subject"] == format!("todo:{id}"))
+        .and_then(|c| c["id"].as_str())
+        .unwrap()
+        .to_string();
+    let r = s.post_at(
+        "/s/t/todo",
+        json!({"id": only_t, "action": "done", "card": u_card}),
+    );
+    assert_eq!(r.status, 409, "u's card is refused in t: {}", r.text);
+}
+
+#[test]
+fn a_step_up_window_opened_in_one_tab_is_not_honoured_in_another() {
+    let e = Env::new();
+    e.second_scope();
+    e.ok("central", &["config", "set", "page.stepup_ttl", "24h"]);
+    e.ok_in("u", &["config", "set", "page.stepup_ttl", "24h"]);
+    let (s, _a) = e.tabs_signed_in();
+    assert!(s.get_at("/s/t/whoami").body["stepped_up_until"].is_string());
+    let u = s.get_at("/s/u/whoami").body;
+    assert_eq!(u["session"], true, "one sign-in serves every tab");
+    assert!(
+        u["stepped_up_until"].is_null(),
+        "t's window doesn't cover u: {u}"
+    );
+}
+
+#[test]
+fn every_accepted_action_is_signed_recorded_and_checks_offline() {
+    let e = Env::new();
+    gate_pr(&e, HEAD, 0);
+    e.thread("api", "domain", "here");
+    let plain = add_decision(&e, "Protect tags?");
+    let (s, mut a) = signed_in(&e);
+    let card = s.card_id("pr:o/r#7");
+
+    let refused = json!({"subject": "pr:o/r#7", "head": "b".repeat(40), "card": card});
+    let r = s.post("/approve", s.step_up(&mut a, "/approve", &refused));
+    assert_eq!(r.status, 409, "{}", r.text);
+    let body = json!({"subject": "pr:o/r#7", "head": HEAD, "card": card});
+    let r = s.post("/approve", s.step_up(&mut a, "/approve", &body));
+    assert_eq!(r.status, 200, "{}", r.text);
+    // A body the page can't sign in canonical form is refused before anything runs.
+    let r = s.post("/answer", json!({"id": plain, "reply": "yes", "x": 1.5}));
+    assert_eq!(r.status, 400, "{}", r.text);
+    let r = s.post("/answer", json!({"id": plain, "reply": "yes"}));
+    assert_eq!(r.status, 200, "{}", r.text);
+
+    let public = e.dir.join("home/.config/podio/public");
+    let page: Value =
+        serde_json::from_str(&fs::read_to_string(public.join("page.json")).unwrap()).unwrap();
+    assert!(page["key"].as_str().unwrap().starts_with("ed25519:"));
+    let key = fs::metadata(e.dir.join("home/.config/podio/page-key")).unwrap();
+    assert_eq!(key.permissions().mode() & 0o777, 0o600);
+
+    // Only what the page accepted is recorded, by the person, and each checks.
+    let events = e.store().events(Some("page.action"), 0).unwrap();
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert!(events.iter().all(|ev| ev.actor == format!("user/{ME}")));
+    let o = e.run("central", &["page", "verify"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let lines: Vec<Value> = String::from_utf8_lossy(&o.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(
+        lines
+            .iter()
+            .map(|l| (
+                l["kind"].as_str(),
+                l["page"].as_str(),
+                l["assertion"].as_str()
+            ))
+            .collect::<Vec<_>>(),
+        [
+            (Some("approve"), Some("ok"), Some("ok")),
+            (Some("answer"), Some("ok"), Some("none")),
+        ]
+    );
+
+    // A recorded action changed after the fact, or one the page never signed, fails.
+    let mut changed = events[0].payload.clone();
+    changed["action"]["head"] = json!("c".repeat(40));
+    let mut unsigned = events[1].payload.clone();
+    unsigned["page"]["sig"] = json!("AAAA");
+    let store = e.store();
+    let actor = podio_state::Actor::User(ME.into());
+    store
+        .append_event(&actor, "page.action", None, &changed)
+        .unwrap();
+    store
+        .append_event(&actor, "page.action", None, &unsigned)
+        .unwrap();
+    // A genuine action recorded again is a repeat, however good its signatures.
+    store
+        .append_event(&actor, "page.action", None, &events[1].payload)
+        .unwrap();
+    drop(store);
+    let o = e.run("central", &["page", "verify"]);
+    assert!(!o.status.success());
+    let out = String::from_utf8_lossy(&o.stdout);
+    let tail: Vec<Value> = out
+        .lines()
+        .skip(2)
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(tail[0]["page"], "bad", "{out}");
+    assert_eq!(tail[0]["assertion"], "bad", "{out}");
+    assert_eq!(tail[1]["page"], "bad", "{out}");
+    assert_eq!(tail[2]["page"], "ok", "{out}");
+    assert_eq!(
+        tail[2]["problems"],
+        json!(["a repeat of an earlier action"]),
+        "{out}"
+    );
+    // The first two still verify on their own.
+    assert!(
+        out.lines().take(2).all(|l| !l.contains("problems")),
+        "{out}"
+    );
+}
+
+/// `podio page broker` for scope t on `<dir>/run/t/page.sock`, admitting `uid`; waits until it
+/// listens.
+fn broker(e: &Env, uid: u32) -> (std::process::Child, PathBuf) {
+    broker_for(e, "t", uid)
+}
+
+fn broker_for(e: &Env, scope: &str, uid: u32) -> (std::process::Child, PathBuf) {
+    let run = e.dir.join("run");
+    fs::create_dir_all(run.join(scope)).unwrap();
+    let sock = run.join(scope).join("page.sock");
+    let mut child = e
+        .cmd("central")
+        .env("PODIO_SCOPE", scope)
+        .args(["page", "broker", "--socket"])
+        .arg(&sock)
+        .args(["--peer-uid", &uid.to_string(), "--public"])
+        .arg(e.dir.join("home/.config/podio/public"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert!(line.contains("listening"), "broker didn't start: {line}");
+    (child, run)
+}
+
+/// A page served through the broker honours no step-up window and takes no GitHub sign-in
+/// (spec/page.md, The broker).
+fn windowless() -> bool {
+    std::env::var_os("PODIO_TEST_BROKER").is_some()
+}
+
+fn my_uid() -> u32 {
+    // SAFETY: getuid has no preconditions.
+    unsafe { libc::getuid() }
+}
+
+/// One request to a broker socket as this process; None when it closes without a reply.
+fn ask_broker(sock: &Path, req: &Value) -> Option<Value> {
+    use std::io::Write as _;
+    let mut s = std::os::unix::net::UnixStream::connect(sock).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let _ = writeln!(s, "{req}");
+    let mut line = String::new();
+    BufReader::new(s).read_line(&mut line).ok()?;
+    serde_json::from_str(&line).ok()
+}
+
+#[test]
+fn a_brokered_page_never_opens_a_store_and_the_broker_writes_only_what_the_page_signed() {
+    let e = Env::new();
+    gate_pr(&e, HEAD, 0);
+    e.thread("api", "domain", "here");
+    let plain = add_decision(&e, "Protect tags?");
+    let run = e.dir.join("run");
+    let nowhere = e.dir.join("no-state");
+    let nowhere = nowhere.to_str().unwrap();
+    // The broker listens before the page opens its scope. It reads the public folder, which
+    // the page fills as it starts, on every write.
+    let (mut b, _) = broker(&e, my_uid());
+    let mut s = e.serve_args(
+        Stdio::inherit(),
+        &[("PODIO_STATE_ROOT", nowhere)],
+        &["--broker", run.to_str().unwrap()],
+    );
+    let mut a = authenticator();
+    let code = e.ok("central", &["page", "passkeys", "--enroll-code"]);
+    let r = s.enroll(&mut a, code["code"].as_str());
+    assert_eq!(r.status, 200, "{}", r.text);
+    let r = s.sign_in(&mut a);
+    assert_eq!(r.status, 200, "{}", r.text);
+
+    let card = s.card_id("pr:o/r#7");
+    let body = json!({"subject": "pr:o/r#7", "head": HEAD, "card": card});
+    let r = s.post("/approve", s.step_up(&mut a, "/approve", &body));
+    assert_eq!(r.status, 200, "{}", r.text);
+    let r = s.post("/answer", json!({"id": plain, "reply": "yes"}));
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert!(
+        !Path::new(nowhere).exists(),
+        "the page made a state root of its own"
+    );
+    let st = e.state();
+    let d = st
+        .list(Collection::Decisions)
+        .iter()
+        .find(|d| d["id"] == plain)
+        .cloned()
+        .unwrap();
+    assert_eq!(
+        (d["answer"].as_str(), d["by"].as_str()),
+        (Some("yes"), Some(ME))
+    );
+    let o = e.run("central", &["page", "verify"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stdout));
+    assert_eq!(String::from_utf8_lossy(&o.stdout).lines().count(), 2);
+
+    // Anyone else's write is refused: no envelope, an envelope the page didn't sign, or the
+    // page's own envelope stretched to a person's write.
+    let sock = run.join("t/page.sock");
+    let patch = json!({"op": "patch", "actor": format!("user/{ME}"),
+        "patch": {"colls": {}, "meta": {"note": {"before": "x", "after": 1}}}});
+    let r = ask_broker(&sock, &patch).unwrap();
+    assert!(r["error"].as_str().unwrap().contains("refused"), "{r}");
+    let events = e.store().events(Some("page.action"), 0).unwrap();
+    let mut forged = patch.clone();
+    forged["envelope"] = events[1].payload.clone();
+    forged["envelope"]["login"] = json!("someone");
+    let r = ask_broker(&sock, &forged).unwrap();
+    assert!(r["error"].as_str().unwrap().contains("refused"), "{r}");
+    // A real approve's envelope doesn't let a write as kit/page through.
+    let mut stretched = patch;
+    stretched["actor"] = json!("kit/page");
+    stretched["envelope"] = events[0].payload.clone();
+    let r = ask_broker(&sock, &stretched).unwrap();
+    assert!(r["error"].as_str().unwrap().contains("refused"), "{r}");
+    // A page action recorded with another's envelope is refused.
+    let mixed = json!({"op": "event", "actor": format!("user/{ME}"), "kind": "page.action",
+        "payload": events[1].payload, "envelope": events[0].payload});
+    let r = ask_broker(&sock, &mixed).unwrap();
+    assert!(r["error"].as_str().unwrap().contains("refused"), "{r}");
+    // A page action recorded twice is refused, and no second copy lands.
+    let replay = json!({"op": "event", "actor": format!("user/{ME}"), "kind": "page.action",
+        "payload": events[1].payload, "envelope": events[1].payload});
+    let r = ask_broker(&sock, &replay).unwrap();
+    assert!(
+        r["error"].as_str().unwrap().contains("already recorded"),
+        "{r}"
+    );
+    assert_eq!(
+        e.store().events(Some("page.action"), 0).unwrap().len(),
+        events.len()
+    );
+    let _ = b.kill();
+    let _ = b.wait();
+
+    // A broker for another uid closes the connection before reading anything.
+    let _ = fs::remove_file(&sock);
+    let (mut other, _) = broker(&e, my_uid() + 1);
+    assert_eq!(ask_broker(&sock, &json!({"op": "scope"})), None);
+    let _ = other.kill();
+    let _ = other.wait();
+}
+
+#[test]
+fn a_brokered_page_never_carries_out_a_queued_merge_its_person_did_not_sign() {
+    let e = Env::new();
+    e.brokered.set(true);
+    let (_s, _a, id) = queued_merge(&e);
+    let genuine = rate_held(&e, id);
+    assert!(genuine["envelope"]["assertion"].is_object(), "{genuine}");
+    // An agent plants a held merge of another PR, carrying the person's genuine envelope.
+    let other_head = "d".repeat(40);
+    let planted = merge_todo(&e, 8, &other_head, "standard", &json!({}));
+    let mut fake = genuine;
+    fake["head"] = json!(other_head);
+    fake["card"] = json!(format!("todo:{planted}"));
+    fake["retry_at"] = json!("2026-01-01T00:00:00+00:00");
+    e.edit(|st| {
+        let t = st
+            .list_mut(Collection::Todos)
+            .iter_mut()
+            .find(|t| t["id"] == planted)
+            .unwrap();
+        t["merge"]["rate_limited"] = fake.clone();
+    });
+    lift_limits(&e);
+    fs::remove_file(e.dir.join("gh/rate.json")).unwrap();
+    // The person's own queued merge goes through once the limit lifts; the planted one never.
+    assert!(
+        eventually(|| todo_of(&e, id)["done_at"].is_string()),
+        "{}",
+        todo_of(&e, id)
+    );
+    std::thread::sleep(Duration::from_secs(3));
+    let calls = e.gh_calls();
+    assert!(
+        !calls
+            .lines()
+            .any(|l| l.starts_with("pr merge") && l.contains("pull/8")),
+        "{calls}"
+    );
+    assert!(todo_of(&e, planted)["done_at"].is_null());
+}
+
+#[test]
+fn a_brokered_page_never_retries_a_merge_with_an_override_its_person_did_not_sign() {
+    let e = Env::new();
+    e.brokered.set(true);
+    let (_s, _a, id) = queued_merge(&e);
+    let genuine = rate_held(&e, id);
+    assert_ne!(genuine["override"], true, "{genuine}");
+    // An agent turns the person's held merge into a merge over red checks.
+    e.edit(|st| {
+        let t = st
+            .list_mut(Collection::Todos)
+            .iter_mut()
+            .find(|t| t["id"] == id)
+            .unwrap();
+        t["merge"]["rate_limited"]["override"] = json!(true);
+    });
+    lift_limits(&e);
+    fs::remove_file(e.dir.join("gh/rate.json")).unwrap();
+    std::thread::sleep(Duration::from_secs(4));
+    let calls = e.gh_calls();
+    assert!(!calls.contains("pr merge"), "{calls}");
+    assert!(todo_of(&e, id)["done_at"].is_null());
+}
+
+#[test]
+fn a_brokered_page_never_applies_an_always_allow_rule_to_a_class_its_person_did_not_sign() {
+    let e = Env::new();
+    e.brokered.set(true);
+    github_pr(&e, HEAD, "REVIEW_REQUIRED", false);
+    red_check(&e);
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({"approve_only": true}));
+    let other = merge_todo(&e, 8, HEAD, "routine", &json!({"approve_only": true}));
+    let (s, mut a) = signed_in_with(&e, &[("PODIO_MERGE_WATCH_EVERY", "1")]);
+    allow_of(&s, id);
+    let r = s.post(
+        "/security/set",
+        s.step_up(&mut a, "/security/set", &allow_body()),
+    );
+    assert_eq!(r.status, 200, "{}", r.text);
+    // The rule's record, with the person's envelope, moved to another class.
+    let path = e.dir.join("home/.config/podio/security.json");
+    let mut doc = security_file(&e);
+    let allow = &mut doc["scopes"]["t"]["approvals.allow"];
+    let mut moved = allow["approve.standard"].take();
+    assert!(moved["envelope"].is_object(), "{moved}");
+    moved["class"] = json!("routine");
+    moved["rule"] = json!(RULE_STANDARD.replace("standard", "routine"));
+    allow["approve.routine"] = moved;
+    allow.as_object_mut().unwrap().remove("approve.standard");
+    fs::write(&path, doc.to_string()).unwrap();
+    fs::remove_file(e.dir.join("gh/checks.json")).unwrap();
+    std::thread::sleep(Duration::from_secs(4));
+    let calls = e.gh_calls();
+    assert!(!calls.contains("event=APPROVE"), "{calls}");
+    assert!(todo_of(&e, other)["done_at"].is_null());
+    assert!(todo_of(&e, id)["done_at"].is_null());
+}
+
+#[test]
+fn a_brokered_action_that_runs_past_the_window_still_makes_its_last_writes() {
+    let e = Env::new();
+    e.brokered.set(true);
+    // A two-second window, and a merge GitHub takes three seconds over.
+    e.vars
+        .borrow_mut()
+        .push(("PODIO_ENVELOPE_FRESH".into(), "2".into()));
+    fs::write(e.dir.join("gh/slow-merge"), "3").unwrap();
+    github_pr(&e, HEAD, "APPROVED", true);
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+    e.thread("api", "domain", "here");
+    let (s, mut a) = signed_in(&e);
+    checked_card(&s, &format!("todo:{id}"));
+    let body = merge_body(&s, id, HEAD, false);
+    let r = s.post("/merge", s.step_up(&mut a, "/merge", &body));
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert!(
+        todo_of(&e, id)["done_at"].is_string(),
+        "{}",
+        todo_of(&e, id)
+    );
+    // The action is recorded once, as the person signed it, though written late.
+    let actions = e.store().events(Some("page.action"), 0).unwrap();
+    let merges: Vec<_> = actions
+        .iter()
+        .filter(|x| x.payload["kind"] == "merge")
+        .collect();
+    assert_eq!(merges.len(), 1, "{actions:?}");
+    assert!(merges[0].payload["assertion"].is_object());
+}
+
+#[test]
+fn a_page_action_sent_twice_at_once_is_recorded_once() {
+    let e = Env::new();
+    e.brokered.set(true);
+    github_pr(&e, HEAD, "APPROVED", true);
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+    e.thread("api", "domain", "here");
+    let (s, mut a) = signed_in(&e);
+    checked_card(&s, &format!("todo:{id}"));
+    let body = merge_body(&s, id, HEAD, false);
+    assert_eq!(
+        s.post("/merge", s.step_up(&mut a, "/merge", &body)).status,
+        200
+    );
+    // Take the merge's record back out, then send it from many connections at once.
+    let db = rusqlite::Connection::open(e.dir.join("state/t/state.db")).unwrap();
+    let (row, payload): (i64, String) = db
+        .query_row(
+            "SELECT id, payload FROM events WHERE kind = 'page.action' ORDER BY id DESC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    db.execute("DELETE FROM events WHERE id = ?1", [row])
+        .unwrap();
+    let env: Value = serde_json::from_str(&payload).unwrap();
+    let sock = e.dir.join("run/t/page.sock");
+    let req = json!({"op": "event", "actor": format!("user/{ME}"), "kind": "page.action",
+        "payload": env, "envelope": env});
+    let answers: Vec<Value> = (0..8)
+        .map(|_| {
+            let (sock, req) = (sock.clone(), req.clone());
+            std::thread::spawn(move || ask_broker(&sock, &req).unwrap())
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .map(|h| h.join().unwrap())
+        .collect();
+    assert_eq!(
+        answers.iter().filter(|r| r.get("ok").is_some()).count(),
+        1,
+        "{answers:?}"
+    );
+    let again: Vec<_> = e
+        .store()
+        .events(Some("page.action"), 0)
+        .unwrap()
+        .into_iter()
+        .filter(|x| x.payload["nonce"] == env["nonce"])
+        .collect();
+    assert_eq!(again.len(), 1);
+}
+
+/// A merge whose GitHub call takes `secs`, under the given windows, through brokers.
+fn slow_brokered_merge(
+    e: &Env,
+    fresh: &str,
+    max_action: &str,
+    secs: &str,
+) -> (Server, WebauthnAuthenticator<SoftPasskey>, i64) {
+    e.brokered.set(true);
+    e.vars.borrow_mut().extend([
+        ("PODIO_ENVELOPE_FRESH".to_string(), fresh.to_string()),
+        (
+            "PODIO_ENVELOPE_MAX_ACTION".to_string(),
+            max_action.to_string(),
+        ),
+    ]);
+    fs::write(e.dir.join("gh/slow-merge"), secs).unwrap();
+    github_pr(e, HEAD, "APPROVED", true);
+    let id = merge_todo(e, 7, HEAD, "standard", &json!({}));
+    e.thread("api", "domain", "here");
+    let (s, a) = signed_in(e);
+    checked_card(&s, &format!("todo:{id}"));
+    (s, a, id)
+}
+
+fn merge_actions(e: &Env) -> usize {
+    e.store()
+        .events(Some("page.action"), 0)
+        .unwrap()
+        .iter()
+        .filter(|x| x.payload["kind"] == "merge")
+        .count()
+}
+
+#[test]
+fn a_brokered_action_writes_nothing_past_its_longest_run_even_with_its_passkey_enrolled() {
+    let e = Env::new();
+    // Continuations go on for at most 3 seconds; GitHub takes 5.
+    let (s, mut a, id) = slow_brokered_merge(&e, "2", "3", "5");
+    let body = merge_body(&s, id, HEAD, false);
+    let _ = s.post("/merge", s.step_up(&mut a, "/merge", &body));
+    assert!(e.gh_calls().contains("pr merge"));
+    assert!(todo_of(&e, id)["done_at"].is_null(), "{}", todo_of(&e, id));
+    assert_eq!(merge_actions(&e), 0);
+}
+
+#[test]
+fn a_brokered_action_finishes_though_its_passkey_is_removed_while_it_runs() {
+    let e = Env::new();
+    let (s, mut a, id) = slow_brokered_merge(&e, "2", "60", "3");
+    let body = merge_body(&s, id, HEAD, false);
+    // Once the action is under way, the passkey that signed it is published as removed.
+    let public = e.dir.join("home/.config/podio/public/passkeys.json");
+    let remover = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(1500));
+        let mut list: Value = serde_json::from_str(&fs::read_to_string(&public).unwrap()).unwrap();
+        for p in list.as_array_mut().unwrap() {
+            p["removed"] = json!(true);
+        }
+        fs::write(&public, list.to_string()).unwrap();
+    });
+    let r = s.post("/merge", s.step_up(&mut a, "/merge", &body));
+    remover.join().unwrap();
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert!(
+        todo_of(&e, id)["done_at"].is_string(),
+        "{}",
+        todo_of(&e, id)
+    );
+    assert_eq!(merge_actions(&e), 1);
+}
+
+#[test]
+fn sealing_waits_until_nothing_is_queued_or_saved_signed_or_not() {
+    let e = Env::new();
+    let (s, mut a, id) = queued_merge(&e);
+    let refused = e.run("central", &["seal", "--drained", "t"]);
+    assert!(!refused.status.success());
+    let why = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        why.contains(&format!("t task {id} (rate_limited)")),
+        "{why}"
+    );
+    // An always-allow rule is saved, and the merge finishes.
+    let other = merge_todo(&e, 8, HEAD, "standard", &json!({"approve_only": true}));
+    allow_of(&s, other);
+    let r = s.post(
+        "/security/set",
+        s.step_up(&mut a, "/security/set", &allow_body()),
+    );
+    assert_eq!(r.status, 200, "{}", r.text);
+    lift_limits(&e);
+    fs::remove_file(e.dir.join("gh/rate.json")).unwrap();
+    assert!(eventually(|| todo_of(&e, id)["done_at"].is_string()));
+    let refused = e.run("central", &["seal", "--drained", "t"]);
+    let why = String::from_utf8_lossy(&refused.stderr);
+    assert!(why.contains("always-allow rule approve.standard"), "{why}");
+    assert!(!why.contains("rate_limited"), "{why}");
+    // Revoked, nothing is left.
+    let r = s.post(
+        "/security/set",
+        json!({"key": ALLOW_STANDARD, "value": "off"}),
+    );
+    assert_eq!(r.status, 200, "{}", r.text);
+    let ok = e.run("central", &["seal", "--drained", "t"]);
+    assert!(
+        ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
 }

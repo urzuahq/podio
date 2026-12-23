@@ -18,7 +18,7 @@ die) kill -TERM $$ ;;
 wait) exec sleep 30 ;;
 esac
 echo "engine $PODIO_SCOPE $PODIO_ACTOR $*"
-echo "stdin bytes: $(wc -c)"
+echo "stdin bytes: $(($(wc -c)))"
 head -c 100000 /dev/zero | tr '\0' x
 echo oops >&2
 exit 7

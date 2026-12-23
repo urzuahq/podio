@@ -51,29 +51,10 @@ pub(crate) fn balanced(text: &str) -> bool {
     depth == 0
 }
 
-/// A tier's prompt as launch assembles it parses: the tier, central's default profile, and the
-/// common rules.
-fn tier_parses(kit: &Path, tier: &str) -> bool {
-    let mut parts = vec![kit.join(format!("{tier}.md"))];
-    if tier == "central" {
-        parts.push(kit.join("prompt-profiles/code.md"));
-    }
-    parts.push(kit.join("common.md"));
-    let mut text = String::new();
-    for p in parts {
-        match std::fs::read_to_string(p) {
-            Ok(t) => text.push_str(&t),
-            Err(_) => return false,
-        }
-    }
-    balanced(&text)
-}
-
-fn registers_cell(file: &Path) -> bool {
-    std::fs::read_to_string(file)
-        .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        .is_some_and(|d| d.get("mcpServers").and_then(|m| m.get("cell")).is_some())
+/// A tier's prompt as launch assembles it, from the kit or built in, parses: the tier, central's
+/// default profile, and the common rules.
+fn tier_parses(tier: &str) -> bool {
+    crate::prompt::tier_source(tier).is_ok_and(|t| balanced(&t))
 }
 
 fn serving(port: u64) -> bool {
@@ -95,7 +76,7 @@ fn page_port(dir: &Path) -> Option<u64> {
         .filter(|p| *p > 0)
 }
 
-/// Each skill, framework or kit override, loads, and every command its `commands` names exists in this binary.
+/// Each kit skill loads, and every command its `commands` names exists in this binary.
 fn skills(r: &mut Report) {
     use clap::CommandFactory;
     let root = crate::Cli::command();
@@ -189,9 +170,9 @@ pub(super) fn run(sys: &dyn Sys, _ctx: &Ctx) -> Result<(), Exit> {
     let kit = super::kit_dir()?;
     r.check(
         "kit found",
-        kit.join("common.md").exists(),
+        kit.is_dir() || std::env::var_os("PODIO_KIT").is_none_or(|k| k.is_empty()),
         &format!(
-            "set PODIO_KIT to the kit folder, or link it at {}",
+            "PODIO_KIT names {}, which isn't there: fix it, or unset it to use podio's own prompts",
             kit.display()
         ),
     );
@@ -219,47 +200,42 @@ pub(super) fn run(sys: &dyn Sys, _ctx: &Ctx) -> Result<(), Exit> {
         r.check(
             "hosts.json",
             hosts.exists(),
-            &format!("copy hosts.example.json to {}", hosts.display()),
+            &format!("list your machines in {} (docs/setup.md)", hosts.display()),
         );
     }
-    let mut configs = vec![home.join(".claude")];
-    let mut others: Vec<_> = std::fs::read_dir(&home)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with(".claude-"))
-        })
-        .collect();
-    others.sort();
-    configs.extend(others);
-    for cfg in configs {
-        let name = cfg
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or_default()
-            .to_string();
-        let is_link = cfg
-            .symlink_metadata()
-            .is_ok_and(|m| m.file_type().is_symlink());
-        if cfg.is_dir() && !is_link && !["bak", "backup", ".lock"].iter().any(|x| name.contains(x))
-        {
-            r.check(
-                &format!("exec tool registered in {name}"),
-                registers_cell(&cfg.join(".claude.json")),
-                "run install.sh",
-            );
-        }
+    // The same files `podio cell --register` writes: the main account's is ~/.claude.json, and ~/.claude/.claude.json too when it exists.
+    for file in super::cell::accounts()? {
+        let account = match file.parent().and_then(|d| d.file_name()) {
+            Some(d) if d.to_string_lossy().starts_with(".claude-") => d.to_string_lossy(),
+            Some(d) if d == ".claude" => ".claude/.claude.json".into(),
+            // A linked ~/.claude resolves to a folder of another name, so its file is named in full.
+            _ if home.join(".claude.json").canonicalize().ok().as_ref() != Some(&file) => {
+                file.display().to_string().into()
+            }
+            _ => ".claude".into(),
+        };
+        r.check(
+            &format!("exec tool registered in {account}"),
+            super::cell::registered(&file),
+            "podio cell --register",
+        );
+    }
+    let trouble = super::cell::trouble(sys);
+    r.check(
+        "code mode runs a cell",
+        trouble.is_none(),
+        trouble.as_deref().unwrap_or_default(),
+    );
+    for file in super::wire::settings_files()? {
+        let drift = super::wire::drift(&file);
+        r.check(
+            &format!("hooks and permissions in {} are podio's", file.display()),
+            drift.is_none(),
+            drift.as_deref().unwrap_or_default(),
+        );
     }
     for tier in TIERS {
-        r.check(
-            &format!("prompt {tier}.md parses"),
-            tier_parses(&kit, tier),
-            "",
-        );
+        r.check(&format!("prompt {tier}.md parses"), tier_parses(tier), "");
     }
     skills(&mut r);
     let mut dirs: Vec<_> = std::fs::read_dir(&root)
@@ -292,6 +268,25 @@ pub(super) fn run(sys: &dyn Sys, _ctx: &Ctx) -> Result<(), Exit> {
             continue;
         };
         skill_pins(&mut r, d, scope, &st.meta);
+        if let Some(why) = crate::guard::gate_trouble(scope) {
+            r.check(
+                &format!("the gate answers for {scope}, which refuses writes it doesn't clear"),
+                false,
+                &format!("{why}: install garita 0.6.4 or later, or podio config set writes.refuse_before false"),
+            );
+        }
+        for (key, what) in [
+            ("notify.skill", "notifications won't say how to send"),
+            ("publish.skill", "`podio publish` has no default skill"),
+        ] {
+            let unset =
+                crate::settings::resolve(key, None, &st.meta).is_ok_and(|v| v.value.is_null());
+            if unset {
+                r.notes.push(json!(format!(
+                    "{key} isn't set in {scope}: {what}; podio config {key}=<skill>"
+                )));
+            }
+        }
         let orphans = crate::records::derive::unrecorded_merge_cards(&st);
         let urls: Vec<String> = orphans.into_iter().map(|(_, u)| u).collect();
         r.check(
@@ -303,6 +298,10 @@ pub(super) fn run(sys: &dyn Sys, _ctx: &Ctx) -> Result<(), Exit> {
             ),
         );
     }
+    let unsealed = super::seal::checks(sys, &dirs, &file, &mut |name, ok, fix| {
+        r.check(name, ok, fix);
+    });
+    r.notes.extend(unsealed.map(|n| json!(n)));
     let failed: Vec<Value> = r
         .checks
         .iter()

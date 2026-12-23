@@ -45,22 +45,15 @@ pub(super) fn run(a: Args, ctx: &Ctx) -> Res {
         }
     }
     let pattern = kind.map(|k| format!("{}%", k.trim_end_matches('*')));
-    let mut rows: Vec<_> = store
-        .events(None, after)?
-        .into_iter()
-        .filter(|e| since_ts.is_none_or(|s| e.ts.as_str() >= s))
-        .filter(|e| pattern.as_ref().is_none_or(|p| like(p, &e.kind)))
-        .filter(|e| actor.as_ref().is_none_or(|x| &e.actor == x))
-        .filter(|e| {
-            domain.as_ref().is_none_or(|d| {
-                e.key.as_deref() == Some(d.as_str()) || e.actor == format!("domain/{d}")
-            })
-        })
-        .collect();
-    if let Ok(limit) = usize::try_from(a.limit) {
-        let skip = rows.len().saturating_sub(limit);
-        rows.drain(..skip);
-    }
+    let filter = podio_state::EventFilter {
+        after,
+        since_ts,
+        kind_like: pattern.as_deref(),
+        actor: actor.as_deref(),
+        domain: domain.as_deref(),
+    };
+    let limit = usize::try_from(a.limit).ok();
+    let rows = store.events_tail(&filter, limit)?;
     if a.json {
         let rows: Vec<Value> = rows
             .into_iter()
@@ -92,33 +85,4 @@ pub(super) fn run(a: Args, ctx: &Ctx) -> Res {
         );
     }
     Ok(())
-}
-
-/// `SQLite` `LIKE`: `%` any run, `_` any one character, ASCII letters without case.
-fn like(pattern: &str, text: &str) -> bool {
-    fn go(p: &[char], t: &[char]) -> bool {
-        match p.split_first() {
-            None => t.is_empty(),
-            Some(('%', rest)) => (0..=t.len()).any(|i| go(rest, &t[i..])),
-            Some((c, rest)) => t.split_first().is_some_and(|(x, tail)| {
-                (*c == '_' || c.eq_ignore_ascii_case(x)) && go(rest, tail)
-            }),
-        }
-    }
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
-    go(&p, &t)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::like;
-
-    #[test]
-    fn like_matches_prefixes() {
-        assert!(like("merge.%", "merge.done"));
-        assert!(like("MERGE%", "merge.done"));
-        assert!(!like("merge.%", "approve.done"));
-        assert!(like("a_c%", "abcd"));
-    }
 }

@@ -146,12 +146,51 @@ fn slug(t: &str) -> String {
     out
 }
 
+/// The kit's disclosure chevron, the first child of a `details.uk-disclosure` summary.
+pub(super) const CHEVRON: &str = "<span class=\"uk-icon uk-disclosure__chevron\" data-icon=\"chevron-right\" aria-hidden=\"true\"></span>";
+
+/// The kit's neutral `StateLabel` for freeform words: no glyph, no tone.
+pub(super) fn tag(label: &str) -> String {
+    format!(
+        "<span class=\"uk-state\" data-tone=\"tag\"><span class=\"uk-state__label\">{}</span></span>",
+        esc(label)
+    )
+}
+
+/// The kit's `StateLabel`, server-rendered: glyph, tone and the word itself.
+pub(super) fn state_label(label: &str, tone: &str, glyph: &str) -> String {
+    format!(
+        "<span class=\"uk-state\" data-tone=\"{tone}\"><span class=\"uk-glyph\" data-state=\"{glyph}\" aria-hidden=\"true\"></span><span class=\"uk-state__label\">{}</span></span>",
+        esc(label)
+    )
+}
+
+/// The kit's risk `StateLabel`, server-rendered: the bars and the word, no glyph.
+fn risk_label(level: &str, label: &str) -> String {
+    let tone = match level {
+        "high" => "error",
+        "medium" => "needs",
+        _ => "done",
+    };
+    format!(
+        "<span class=\"uk-state\" data-state=\"risk-{level}\" data-tone=\"{tone}\"><span class=\"uk-risk\" data-level=\"{level}\" aria-hidden=\"true\"><i></i><i></i><i></i></span><span class=\"uk-state__label\">{}</span></span>",
+        esc(label)
+    )
+}
+
 fn pill(label: &str, kind: &str) -> String {
     if label.is_empty() {
         return String::new();
     }
-    let kind = if kind.is_empty() { label } else { kind };
-    format!("<span class=\"pill {}\">{}</span>", slug(kind), esc(label))
+    let kind = slug(if kind.is_empty() { label } else { kind });
+    let (tone, glyph) = match kind.as_str() {
+        "bad" | "blocked" | "high" | "failed" | "rolled-back" => ("error", "failed"),
+        "warn" | "medium" | "waiting" => ("needs", "unverified"),
+        "good" | "moving" | "verified" => ("done", "ready"),
+        "active" | "deploying" | "in-review" | "running" => ("working", "working"),
+        _ => return tag(label),
+    };
+    state_label(label, tone, glyph)
 }
 
 fn link(url: &str, label: &str) -> String {
@@ -177,7 +216,7 @@ fn section(id: &str, title: &str, count: Option<usize>, body: &str) -> String {
     let n = count.map_or(String::new(), |n| {
         format!(" <span class=\"count\">{n}</span>")
     });
-    format!("<section class=\"ctx\" id=\"{id}\"><h2>{title}{n}</h2>{body}</section>")
+    format!("<section class=\"ctx\" id=\"{id}\"><details class=\"uk-disclosure fold\" data-key=\"sec:{id}\"><summary>{CHEVRON}<h2>{title}{n}</h2></summary>{body}</details></section>")
 }
 
 fn folded(id: &str, title: &str, count: Option<usize>, body: &str) -> String {
@@ -185,7 +224,7 @@ fn folded(id: &str, title: &str, count: Option<usize>, body: &str) -> String {
         format!(" <span class=\"count\">{n}</span>")
     });
     format!(
-        "<section class=\"ctx\" id=\"{id}\"><details class=\"fold\"><summary><h2>{title}{n}</h2></summary>{body}</details></section>"
+        "<section class=\"ctx\" id=\"{id}\"><details class=\"uk-disclosure fold\"><summary>{CHEVRON}<h2>{title}{n}</h2></summary>{body}</details></section>"
     )
 }
 
@@ -232,12 +271,20 @@ pub(super) fn policy(status: &Value) -> String {
         ("Deploy", text(p, "deploy")),
         ("Guarded", guard),
         ("Page clicks wake", wake.to_string()),
+        ("Notify", text(p, "notify")),
     ];
     let line: Vec<String> = parts
         .iter()
         .map(|(k, v)| format!("{k}: <strong>{}</strong>", esc(v)))
         .collect();
     format!("<div class=\"sub policy\">{}</div>", line.join(" · "))
+}
+
+fn risk_pill(level: &str) -> String {
+    match slug(level).as_str() {
+        l @ ("high" | "medium" | "low") => risk_label(l, level),
+        _ => pill(level, ""),
+    }
 }
 
 fn risks(status: &Value) -> String {
@@ -256,7 +303,7 @@ fn risks(status: &Value) -> String {
             };
             format!(
                 "<div class=\"item\">{}{}{}</div>",
-                head(&esc(&text(r, "title")), &pill(&text(r, "level"), "")),
+                head(&esc(&text(r, "title")), &risk_pill(&text(r, "level"))),
                 sub(&esc(&text(r, "detail"))),
                 sub(&due)
             )
@@ -616,12 +663,13 @@ fn problems(status: &Value) -> String {
 /// The status document as `/status.json` serves it: only the keys the page renders, so no
 /// todo, decision or `*_by`/`*_auth` field reaches a reader that /cards.json wouldn't show.
 pub(super) fn public(status: &Value) -> Value {
-    const KEYS: [&str; 15] = [
+    const KEYS: [&str; 16] = [
         "scope",
         "headline",
         "updated",
         "timezone",
         "policy",
+        "notified",
         "undelivered",
         "risks",
         "waiting_on",

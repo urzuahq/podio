@@ -18,14 +18,18 @@ mod derived;
 mod digest;
 pub(crate) mod gate;
 pub(crate) mod github;
+mod judge;
 mod log;
 mod notes;
+pub(crate) mod notify;
 pub(crate) mod page;
-mod policy;
+pub(crate) mod policy;
 mod pr;
+mod publish;
+pub(crate) mod ratelimit;
 pub(crate) mod ready;
 mod risk;
-mod thread;
+pub(crate) mod thread;
 pub(crate) mod todo;
 pub(crate) mod tz;
 mod usage;
@@ -89,6 +93,10 @@ pub(crate) enum Cmd {
     GhUsage(usage::Args),
     /// Rebuild the status page from state, GitHub and the machines.
     Build(build::BuildArgs),
+    /// Central only: the notification entry for a message, or why none is due; the notify skill sends it.
+    Notify(notify::Args),
+    /// The skill that publishes a page or file, as {publish: {skill, type, path}}; podio hosts nothing.
+    Publish(publish::Args),
     /// Central's scheduled check: build, inbox (marked read), owed, undelivered, stale; exit 3 when nothing is new.
     Pull(build::PullArgs),
 }
@@ -96,6 +104,7 @@ pub(crate) enum Cmd {
 pub(crate) fn run(cmd: Cmd, ctx: &Ctx) -> ExitCode {
     match cmd {
         Cmd::Pull(a) => finish_code(ctx, |ctx| build::run_pull(&a, ctx)),
+        Cmd::Publish(a) => finish_code(ctx, |ctx| publish::run(&a, ctx)),
         cmd => finish(ctx, |ctx| execute(cmd, ctx)),
     }
 }
@@ -152,7 +161,8 @@ fn execute(cmd: Cmd, ctx: &Ctx) -> Res {
             Ok(())
         }
         Cmd::Build(a) => build::run_build(&a, ctx),
-        Cmd::Pull(_) => unreachable!("pull is run above"),
+        Cmd::Notify(a) => notify::run(a, ctx),
+        Cmd::Pull(_) | Cmd::Publish(_) => unreachable!("run above"),
     }
 }
 

@@ -1236,6 +1236,7 @@ dependencies = [
  "podio-receipts",
  "podio-state",
  "regex",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2",
@@ -1243,7 +1244,9 @@ dependencies = [
  "tokio",
  "webauthn-authenticator-rs",
  "webauthn-rs",
+ "webauthn-rs-core",
  "yaml_serde",
+ "zeroize",
 ]
 
 [[package]]
@@ -1280,6 +1283,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror 2.0.21",
 ]
 

@@ -55,6 +55,38 @@ fn main() {
             a_stats_502_that_clears_is_retried_and_the_floor_is_met,
         ),
         (
+            "a_collect_read_502_that_clears_is_retried",
+            a_collect_read_502_that_clears_is_retried,
+        ),
+        (
+            "a_persistent_collect_read_502_is_market_unreachable_and_records_nothing",
+            a_persistent_collect_read_502_is_market_unreachable_and_records_nothing,
+        ),
+        (
+            "an_accept_whose_workflow_read_stays_502_is_refused_at_collect_then_succeeds",
+            an_accept_whose_workflow_read_stays_502_is_refused_at_collect_then_succeeds,
+        ),
+        (
+            "a_download_502_on_a_ranked_run_is_market_unreachable_not_no_vote",
+            a_download_502_on_a_ranked_run_is_market_unreachable_not_no_vote,
+        ),
+        (
+            "a_download_502_on_a_panel_is_market_unreachable_not_no_vote",
+            a_download_502_on_a_panel_is_market_unreachable_not_no_vote,
+        ),
+        (
+            "a_502_on_the_payout_listing_is_market_unreachable",
+            a_502_on_the_payout_listing_is_market_unreachable,
+        ),
+        (
+            "a_write_that_gets_a_502_runs_exactly_once",
+            a_write_that_gets_a_502_runs_exactly_once,
+        ),
+        (
+            "a_timed_out_read_is_market_unreachable_and_not_retried",
+            a_timed_out_read_is_market_unreachable_and_not_retried,
+        ),
+        (
             "a_panel_member_below_the_floor_outranks_one_unread",
             a_panel_member_below_the_floor_outranks_one_unread,
         ),
@@ -101,6 +133,10 @@ fn main() {
         (
             "a_persistent_stats_502_on_a_panel_is_floor_unknown",
             a_persistent_stats_502_on_a_panel_is_floor_unknown,
+        ),
+        (
+            "a_resolved_reject_still_names_its_evaluator_and_verdict",
+            a_resolved_reject_still_names_its_evaluator_and_verdict,
         ),
         (
             "a_failed_dispatch_records_nothing_and_retries_under_the_same_key",
@@ -183,6 +219,30 @@ fn main() {
             accept_dry_run_writes_nothing,
         ),
         ("accept_twice_pays_once", accept_twice_pays_once),
+        (
+            "accept_pays_the_expected_payout",
+            accept_pays_the_expected_payout,
+        ),
+        (
+            "accept_refuses_an_unexpected_payout_before_settling",
+            accept_refuses_an_unexpected_payout_before_settling,
+        ),
+        (
+            "accept_refuses_an_unexpected_currency",
+            accept_refuses_an_unexpected_currency,
+        ),
+        (
+            "accept_refuses_an_unexpected_payout_on_a_settled_row",
+            accept_refuses_an_unexpected_payout_on_a_settled_row,
+        ),
+        (
+            "accept_reports_an_earlier_payout_it_refuses",
+            accept_reports_an_earlier_payout_it_refuses,
+        ),
+        (
+            "an_invalid_expected_payout_is_a_usage_error",
+            an_invalid_expected_payout_is_a_usage_error,
+        ),
         (
             "a_review_above_the_floor_verifies",
             a_review_above_the_floor_verifies,
@@ -320,6 +380,10 @@ fn main() {
             loops_reserve_their_worst_case_before_any_payout,
         ),
         (
+            "a_short_chained_loop_hires_for_the_market_accept_window",
+            a_short_chained_loop_hires_for_the_market_accept_window,
+        ),
+        (
             "a_chained_loop_accepts_on_its_second_work_task",
             a_chained_loop_accepts_on_its_second_work_task,
         ),
@@ -330,6 +394,14 @@ fn main() {
         (
             "a_chained_loop_reserves_every_work_task",
             a_chained_loop_reserves_every_work_task,
+        ),
+        (
+            "a_ranked_chain_revises_on_its_chained_task_while_the_outline_reads_failed",
+            a_ranked_chain_revises_on_its_chained_task_while_the_outline_reads_failed,
+        ),
+        (
+            "a_failed_loop_run_is_collected_as_loop_failed",
+            a_failed_loop_run_is_collected_as_loop_failed,
         ),
         (
             "a_chain_between_work_tasks_is_not_cancelled",
@@ -445,6 +517,14 @@ fn main() {
             accept_releases_a_held_entries_payout_first,
         ),
         (
+            "a_ranked_accept_pays_each_payout_at_the_expected_reward",
+            a_ranked_accept_pays_each_payout_at_the_expected_reward,
+        ),
+        (
+            "an_unexpected_payout_releases_no_held_entries_payout",
+            an_unexpected_payout_releases_no_held_entries_payout,
+        ),
+        (
             "a_build_not_hired_to_rank_one_is_refused",
             a_build_not_hired_to_rank_one_is_refused,
         ),
@@ -479,6 +559,10 @@ fn main() {
         (
             "a_paid_entries_payout_stays_spent_after_a_cancel",
             a_paid_entries_payout_stays_spent_after_a_cancel,
+        ),
+        (
+            "an_evaluator_award_already_paid_is_reported_by_a_refusal",
+            an_evaluator_award_already_paid_is_reported_by_a_refusal,
         ),
         (
             "an_evaluator_award_that_is_final_settles_without_a_second_payment",
@@ -625,6 +709,11 @@ mod mock {
         };
         if !NETWORKS.contains(&network) {
             return fail(&format!("Unknown network: {network}"));
+        }
+        if let Some(verb) = args.iter().position(|a| a == "task" || a == "workflow") {
+            if let Some(message) = read_502(dir, &args[verb..].join("_")) {
+                return fail(message);
+            }
         }
         let rest: Vec<&str> = args
             .iter()
@@ -805,6 +894,32 @@ mod mock {
             }
             if !BARE_FLAGS.contains(&a.as_str()) {
                 rest.next();
+            }
+        }
+        None
+    }
+
+    /// The failure the read whose arguments joined with `_` are `name` answers this time, if
+    /// any: `reads-502/<prefix>` holds how many more reads fail with a 502, `always`, or
+    /// `timeout` for a read that times out; the file applies to every read it prefixes.
+    fn read_502(dir: &Path, name: &str) -> Option<&'static str> {
+        let entries = fs::read_dir(dir.join("reads-502")).ok()?;
+        for entry in entries.flatten() {
+            if !name.starts_with(entry.file_name().to_str()?) {
+                continue;
+            }
+            let path = entry.path();
+            let left = fs::read_to_string(&path).ok()?;
+            let bad = "Request failed with status 502: Bad Gateway";
+            match left.trim() {
+                "always" => return Some(bad),
+                "timeout" => return Some("Request timed out"),
+                n => {
+                    if let Ok(n @ 1..) = n.parse::<u64>() {
+                        fs::write(&path, (n - 1).to_string()).unwrap();
+                        return Some(bad);
+                    }
+                }
             }
         }
         None
@@ -1252,6 +1367,12 @@ mod mock {
                     if rounds > 3 && l["onExhausted"] != "newTask" {
                         return Err("review_loop_revision_rounds: maxRounds past 3 needs onExhausted newTask".into());
                     }
+                    if l["onExhausted"] == "newTask"
+                        && l["newTaskWorker"] == "same"
+                        && l["work"]["task"]["duration"].as_u64().unwrap_or(0) < 72
+                    {
+                        return Err("api_refused: duration: A hire needs a duration at least as long as its accept window".into());
+                    }
                     if let Some(w) = l.get("newTaskWorker") {
                         if w != "same" && w != "open" {
                             return Err(
@@ -1437,8 +1558,13 @@ mod mock {
                             .iter()
                             .enumerate()
                             .map(|(i, t)| {
+                                let ended = r["failed_works"].as_array().is_some_and(|f| f.contains(t));
                                 json!({"key": format!("{step_id}[round={}]", i * 3 + 1), "stepId": step_id,
-                                       "kind": "task", "status": "open", "taskId": t,
+                                       "kind": "task", "status": if ended { "failed" } else { "open" },
+                                       "verdict": if ended { json!("rejected") } else { Value::Null },
+                                       "decidedAt": if ended { json!("2026-12-11T04:00:00.000Z") } else { Value::Null },
+                                       "reason": if ended { json!(format!("task {} ended rejected", t.as_str().unwrap_or_default())) } else { Value::Null },
+                                       "taskId": t,
                                        "parentTaskId": if i == 0 { Value::Null } else { works[i - 1].clone() }})
                             }));
                         if let Some(rounds) = r["rounds"].as_array() {
@@ -1465,7 +1591,8 @@ mod mock {
                             steps.reverse();
                         }
                         ok(
-                            json!({"run": {"runId": id, "status": r["status"], "projectId": 7}, "outline": [],
+                            json!({"run": {"runId": id, "status": r["status"], "projectId": 7, "reason": r["reason"]},
+                                  "outline": r.get("outline").cloned().unwrap_or_else(|| json!([])),
                                   "steps": steps, "nextAction": {"kind": "review_task", "message": "mock run"}}),
                             None,
                         )
@@ -1815,6 +1942,13 @@ fn reviewer_record(market: &Path, who: &str, completed: u64, rating: Option<f64>
                                 "rules": {"minJobValueUsd": 1, "maxJobsPerRequester": 5,
                                           "minRatingRequesters": 3, "allTime": true}}}),
     );
+}
+
+/// The market read `name` (its arguments after the CLI's flags, joined with `_`, such as
+/// `task_get_<id>`) answers 502 for its next `times` calls, or every call with `always`.
+fn read_502(market: &Path, name: &str, times: &str) {
+    fs::create_dir_all(market.join("reads-502")).unwrap();
+    fs::write(market.join("reads-502").join(name), times).unwrap();
 }
 
 /// The stats endpoint answers 502 for `who`'s next `times` reads, or every read with `always`.
@@ -3253,6 +3387,213 @@ fn a_stats_502_that_clears_is_retried_and_the_floor_is_met() {
     assert_eq!(c["reviewer_trust"]["completed_jobs"], 12, "{c}");
     let report = line(&settle(&e, &review_settlement(&e, "R-50", REVIEWER, &sub)));
     assert_eq!(report["status"], "verified", "{report}");
+}
+
+fn a_collect_read_502_that_clears_is_retried() {
+    for read in ["task_get", "task_submissions"] {
+        let e = Env::new("collect-502-once");
+        domains(&e);
+        reviewer_record(&e.market(), REVIEWER, 12, Some(4.25));
+        let sub = reviewed(&e, "R-60", "standard", "APPROVE");
+        let handle = e.ok("central", &["task", "show", "R-60"])["handle"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        read_502(&e.market(), &format!("{read}_{handle}"), "1");
+        let c = e.ok("central", &["task", "collect", "R-60"]);
+        assert_eq!(c["state"], "collected", "{read}: {c}");
+        let report = line(&settle(&e, &review_settlement(&e, "R-60", REVIEWER, &sub)));
+        assert_eq!(report["status"], "verified", "{read}: {report}");
+    }
+}
+
+fn a_persistent_collect_read_502_is_market_unreachable_and_records_nothing() {
+    for read in ["task_get", "task_submissions"] {
+        let e = Env::new("collect-502-always");
+        domains(&e);
+        reviewer_record(&e.market(), REVIEWER, 12, Some(4.25));
+        let sub = reviewed(&e, "R-61", "standard", "APPROVE");
+        let before = e.ok("central", &["task", "show", "R-61"]);
+        let handle = before["handle"].as_str().unwrap().to_string();
+        let name = format!("{read}_{handle}");
+        read_502(&e.market(), &name, "always");
+        let x = e.refusal(&["task", "collect", "R-61"]);
+        assert_eq!(x["reason"], "market_unreachable", "{read}: {x}");
+        assert!(
+            x["error"].as_str().unwrap().contains("couldn't be reached")
+                && x["error"].as_str().unwrap().contains("502"),
+            "{read}: {x}"
+        );
+        assert_eq!(e.ok("central", &["task", "show", "R-61"]), before, "{read}");
+        fs::remove_file(e.market().join("reads-502").join(&name)).unwrap();
+        let c = e.ok("central", &["task", "collect", "R-61"]);
+        assert_eq!(c["state"], "collected", "{read}: {c}");
+        let report = line(&settle(&e, &review_settlement(&e, "R-61", REVIEWER, &sub)));
+        assert_eq!(report["status"], "verified", "{read}: {report}");
+    }
+}
+
+fn loop_ready(e: &Env, id: &str) -> String {
+    use_loop(e, "2");
+    merge_enabled(e);
+    reviewer_record(&e.market(), REVIEWER, 12, Some(4.25));
+    let d = line(&dispatch_wf(e, id, &json!({})));
+    let run = d["handle"].as_str().unwrap().to_string();
+    let work = run_of(e, &run)["work"].as_str().unwrap().to_string();
+    worker_submits(&e.market(), &work, "example/app", 7, WORKER);
+    let findings = json!([{"id": "f1", "level": "must", "text": "extract() follows symlinks"}]);
+    loop_round(e, &run, 1, &revise(&findings), false);
+    let sub = worker_submits(&e.market(), &work, "example/app", 7, WORKER);
+    loop_round(
+        e,
+        &run,
+        2,
+        &json!({"payout": [{"submissionId": sub, "share": 10000}], "ranking": [],
+                "verdict": "accept", "resolved": ["f1"], "rationale": "Refused now."}),
+        true,
+    );
+    run
+}
+
+/// Collect refuses with `market_unreachable` while `read` answers 502, records nothing, and
+/// reads normally once it clears.
+fn collects_only_after(e: &Env, id: &str, read: &str) {
+    let before = e.ok("central", &["task", "show", id]);
+    read_502(&e.market(), read, "always");
+    let x = e.refusal(&["task", "collect", id]);
+    assert_eq!(x["reason"], "market_unreachable", "{read}: {x}");
+    assert_eq!(e.ok("central", &["task", "show", id]), before, "{read}");
+    fs::remove_file(e.market().join("reads-502").join(read)).unwrap();
+    e.ok("central", &["task", "collect", id]);
+}
+
+fn a_download_502_on_a_ranked_run_is_market_unreachable_not_no_vote() {
+    let e = Env::new("ranked-download-502");
+    use_ranked_panel(&e, "2");
+    let d = line(&dispatch_wf(&e, "RD", &json!({"class": "guarded"})));
+    let run = d["handle"].as_str().unwrap().to_string();
+    let s = enter(&e, &run);
+    rank(
+        &e,
+        &run,
+        &[
+            (PANEL[0], vec![s[0].clone(), s[1].clone(), s[2].clone()]),
+            (PANEL[1], vec![s[0].clone(), s[2].clone(), s[1].clone()]),
+            (PANEL[2], vec![s[1].clone(), s[0].clone(), s[2].clone()]),
+        ],
+        2,
+        None,
+    )
+    .unwrap();
+    collects_only_after(&e, "RD", "task_download");
+}
+
+fn a_download_502_on_a_panel_is_market_unreachable_not_no_vote() {
+    let e = Env::new("panel-download-502");
+    use_panel(&e, "2");
+    let (run, sub) = panel_run(&e, "PD");
+    panel_delivers(
+        &e,
+        &run,
+        &[
+            (PANEL[0], whole(&sub)),
+            (PANEL[1], whole(&sub)),
+            (PANEL[2], json!([])),
+        ],
+    );
+    collects_only_after(&e, "PD", "task_download");
+}
+
+fn a_502_on_the_payout_listing_is_market_unreachable() {
+    let e = Env::new("payout-list-502");
+    let run = loop_ready(&e, "PL");
+    collects_only_after(&e, "PL", &format!("workflow_payout_list_{run}"));
+}
+
+fn a_write_that_gets_a_502_runs_exactly_once() {
+    let e = Env::new("write-502");
+    loop_ready(&e, "W5");
+    read_502(&e.market(), "workflow_payout_confirm", "always");
+    let o = accept(&e, "W5", &[]);
+    let x = line(&o);
+    assert_eq!(o.status.code(), Some(1), "{x}");
+    assert_ne!(x["reason"], "market_unreachable", "{x}");
+    assert_eq!(
+        market_calls(&e, &["payout", "confirm"]).len(),
+        1,
+        "the confirm write was not retried: {x}"
+    );
+}
+
+fn a_timed_out_read_is_market_unreachable_and_not_retried() {
+    let e = Env::new("read-timeout");
+    domains(&e);
+    reviewer_record(&e.market(), REVIEWER, 12, Some(4.25));
+    reviewed(&e, "TO", "standard", "APPROVE");
+    let handle = e.ok("central", &["task", "show", "TO"])["handle"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let seen = market_calls(&e, &["task", "get", &handle]).len();
+    read_502(&e.market(), &format!("task_get_{handle}"), "timeout");
+    let x = e.refusal(&["task", "collect", "TO"]);
+    assert_eq!(x["reason"], "market_unreachable", "{x}");
+    assert_eq!(
+        market_calls(&e, &["task", "get", &handle]).len(),
+        seen + 1,
+        "a timeout is read once"
+    );
+}
+
+fn an_accept_whose_workflow_read_stays_502_is_refused_at_collect_then_succeeds() {
+    let e = Env::new("accept-502");
+    use_loop(&e, "2");
+    merge_enabled(&e);
+    reviewer_record(&e.market(), REVIEWER, 12, Some(4.25));
+    let d = line(&dispatch_wf(&e, "A5", &json!({})));
+    let run = d["handle"].as_str().unwrap().to_string();
+    let work = run_of(&e, &run)["work"].as_str().unwrap().to_string();
+    worker_submits(&e.market(), &work, "example/app", 7, WORKER);
+    let findings = json!([{"id": "f1", "level": "must", "text": "extract() follows symlinks"}]);
+    loop_round(&e, &run, 1, &revise(&findings), false);
+    let sub = worker_submits(&e.market(), &work, "example/app", 7, WORKER);
+    loop_round(
+        &e,
+        &run,
+        2,
+        &json!({"payout": [{"submissionId": sub, "share": 10000}], "ranking": [],
+                "verdict": "accept", "resolved": ["f1"], "rationale": "Refused now."}),
+        true,
+    );
+    let before = e.ok("central", &["task", "show", "A5"]);
+    let name = format!("workflow_status_{run}");
+    read_502(&e.market(), &name, "always");
+    let o = accept(&e, "A5", &[]);
+    let x = line(&o);
+    assert_eq!(o.status.code(), Some(1), "{x}");
+    assert_eq!(
+        (&x["stage"], &x["reason"], &x["paid"], &x["sent"]),
+        (
+            &json!("refused_at:collect"),
+            &json!("market_unreachable"),
+            &json!(false),
+            &json!(false)
+        ),
+        "{x}"
+    );
+    assert_eq!(
+        e.ok("central", &["task", "show", "A5"]),
+        before,
+        "the row is unchanged"
+    );
+    assert!(
+        market_calls(&e, &["payout", "confirm"]).is_empty(),
+        "nothing is paid"
+    );
+    fs::remove_file(e.market().join("reads-502").join(&name)).unwrap();
+    let o = accept(&e, "A5", &[]);
+    assert_eq!(o.status.code(), Some(0), "{}", line(&o));
+    assert_eq!(line(&o)["stage"], "paid", "the later accept pays");
 }
 
 fn a_persistent_stats_502_is_floor_unknown_not_below_floor() {
@@ -6667,6 +7008,27 @@ fn chained_delivery(e: &Env, task: &str, k: u64, reply: Option<&Value>) -> Strin
     id
 }
 
+fn a_short_chained_loop_hires_for_the_market_accept_window() {
+    let e = Env::new("chain-short");
+    use_chain(&e, "6");
+    e.ok(
+        "central",
+        &["config", "set", "strategies.wf.duration", "6h"],
+    );
+    reviewer_record(&e.market(), REVIEWER, 12, Some(4.25));
+    let d = line(&dispatch_wf(&e, "CS-1", &json!({})));
+    assert_eq!(d["ok"], true, "{d}");
+    let steps = &last_document(&e)["steps"];
+    assert_eq!(
+        (
+            &steps["work"]["task"]["duration"],
+            &steps["review"]["task"]["duration"]
+        ),
+        (&json!(72), &json!(6)),
+        "the chained hire gets the market's accept window, the review keeps its hours: {steps}"
+    );
+}
+
 fn a_chained_loop_accepts_on_its_second_work_task() {
     let e = Env::new("chain-accept");
     use_chain(&e, "6");
@@ -6835,6 +7197,174 @@ fn a_chained_loop_exhausted_refunds_every_task() {
             "{t} refunded"
         );
     }
+}
+
+/// The outline as seen live after a chained loop's first task ran out of revisions.
+fn outline_failed_after_exhaustion(e: &Env, run: &str, exhausted: &str) {
+    let mut r = run_of(e, run);
+    r["failed_works"] = json!([exhausted]);
+    r["outline"] = json!([
+        {"stepId": "sequence-1", "pattern": "sequence", "depth": 0, "status": "failed"},
+        {"stepId": "loop", "pattern": "reviewLoop", "depth": 1, "status": "failed"},
+    ]);
+    mock::workflow::write(&e.market(), "runs", run, &r);
+}
+
+fn a_ranked_chain_revises_on_its_chained_task_while_the_outline_reads_failed() {
+    let e = Env::new("ranked-chain-exhaust");
+    use_ranked(&e, "3");
+    e.ok(
+        "central",
+        &["config", "set", "strategies.wf.review_loop.max_rounds", "7"],
+    );
+    let d = line(&dispatch_wf(&e, "RC", &json!({})));
+    assert_eq!(d["ok"], true, "{d}");
+    let lp = &last_document(&e)["steps"]["steps"][2];
+    assert_eq!(
+        (&lp["onReject"], &lp["onExhausted"], &lp["newTaskWorker"]),
+        (&json!("failStep"), &json!("newTask"), &json!("same")),
+        "a reject stops the run; running out of revisions chains: {lp}"
+    );
+    let run = d["handle"].as_str().unwrap().to_string();
+    let s = enter(&e, &run);
+    let first = rank(
+        &e,
+        &run,
+        &[(REVIEWER, vec![s[0].clone(), s[2].clone(), s[1].clone()])],
+        1,
+        None,
+    )
+    .unwrap();
+    hire_accept(&e, &first, WORKER).unwrap();
+    let f = json!([{"id": "f8", "level": "must", "text": "a body without note clears it"}]);
+    for n in 1..=3 {
+        worker_submits(&e.market(), &first, "example/app", 7, WORKER);
+        loop_round(&e, &run, n, &revise(&f), false);
+    }
+    let second = chain(&e, &run, true);
+    outline_failed_after_exhaustion(&e, &run, &first);
+    chained_delivery(&e, &second, 1, None);
+    loop_round(&e, &run, 4, &revise(&f), false);
+
+    let c = e.ok("central", &["task", "collect", "RC"]);
+    let l = &c["loop"];
+    assert_eq!(
+        (&l["state"], &l["outline_status"]),
+        (&json!("round_failed"), &json!("failed")),
+        "a live run whose outline reads failed: {c}"
+    );
+    assert!(
+        l["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains(&first) && r.contains("ended rejected")),
+        "the reason is the failed step's, naming the exhausted task: {c}"
+    );
+    assert_ne!(c["market_state"], "loop_failed", "{c}");
+    assert!(
+        !matches!(c["state"].as_str(), Some("failed" | "cancelled")),
+        "the row keeps running: {c}"
+    );
+    let row = e.ok("central", &["task", "show", "RC"]);
+    assert_eq!(
+        (
+            &row["market"]["work_task"],
+            &row["revision_feedback"]["revisionNumber"]
+        ),
+        (&json!(second), &json!(4)),
+        "round 4's findings are on the chained task: {row}"
+    );
+
+    let sub = chained_delivery(&e, &second, 2, None);
+    loop_round(
+        &e,
+        &run,
+        5,
+        &json!({"payout": [{"submissionId": sub, "share": 10000}], "ranking": [],
+                "verdict": "accept", "resolved": ["f8"]}),
+        true,
+    );
+    let c = e.ok("central", &["task", "collect", "RC"]);
+    assert_eq!(
+        (&c["review"]["verdict"], &c["review"]["submission"]),
+        (&json!("approve"), &json!(sub)),
+        "round 5 on the chained task settles the loop: {c}"
+    );
+    assert_eq!(c["review_rounds"].as_array().unwrap().len(), 5, "{c}");
+    let st = e.ok("central", &["task", "status", "RC"]);
+    assert!(
+        !matches!(st["state"].as_str(), Some("failed" | "cancelled")),
+        "status isn't terminal either: {st}"
+    );
+    let p = e.ok("central", &["task", "collect", "RC", "--proof"]);
+    assert_eq!(
+        p["proof"]["review"]["loop"]["state"], "round_failed",
+        "the proof explains the outline: {p}"
+    );
+    assert!(
+        p["proof"]["review"]["loop"]["note"]
+            .as_str()
+            .is_some_and(|n| n.contains("still running")),
+        "{p}"
+    );
+
+    let mut r = run_of(&e, &run);
+    r["status"] = json!("completed");
+    mock::workflow::write(&e.market(), "runs", &run, &r);
+    let st = e.ok("central", &["task", "status", "RC"]);
+    assert_eq!(
+        (&st["loop"]["state"], &st["loop"]["note"]),
+        (
+            &json!("round_failed"),
+            &json!("the outline counts an ended round as failed; the run itself ended completed")
+        ),
+        "a completed run whose outline still reads failed: {st}"
+    );
+    assert!(st["untrusted"].is_string(), "{st}");
+}
+
+fn a_failed_loop_run_is_collected_as_loop_failed() {
+    let e = Env::new("chain-loop-failed");
+    use_chain(&e, "6");
+    reviewer_record(&e.market(), REVIEWER, 12, Some(4.25));
+    let d = line(&dispatch_wf(&e, "LF", &json!({})));
+    let run = d["handle"].as_str().unwrap().to_string();
+    let work = run_of(&e, &run)["work"].as_str().unwrap().to_string();
+    worker_submits(&e.market(), &work, "example/app", 7, WORKER);
+    let mut r = run_of(&e, &run);
+    r["status"] = json!("failed");
+    r["reason"] = json!("mock run reason");
+    r["outline"] =
+        json!([{"stepId": "loop", "pattern": "reviewLoop", "depth": 0, "status": "failed"}]);
+    mock::workflow::write(&e.market(), "runs", &run, &r);
+
+    let c = e.ok("central", &["task", "collect", "LF"]);
+    assert_eq!(c["market_state"], "loop_failed", "{c}");
+    assert_eq!(
+        (&c["loop"]["state"], &c["loop"]["reason"]),
+        (&json!("loop_failed"), &json!("mock run reason")),
+        "the run's own reason is carried over: {c}"
+    );
+    assert_eq!(c["loop"]["trust"], "untrusted_data", "{c}");
+    assert!(c["review"].is_null(), "{c}");
+    let row = e.ok("central", &["task", "show", "LF"]);
+    assert_eq!(
+        (&row["market"]["state"], &row["market"]["loop"]["state"]),
+        (&json!("submitted"), &json!("loop_failed")),
+        "the row keeps the work task's own state: {row}"
+    );
+    let st = e.ok("central", &["task", "status", "LF"]);
+    assert_eq!(st["market_state"], "loop_failed", "{st}");
+
+    let mut t = mock::load(&e.market(), &work).unwrap();
+    t["status"] = json!("expired");
+    mock::save(&e.market(), &t);
+    let c = e.ok("central", &["task", "collect", "LF"]);
+    assert_eq!(c["market_state"], "loop_failed", "{c}");
+    let rec = e.ok("central", &["task", "records"]);
+    assert!(
+        rec.to_string().contains("\"expired\":1"),
+        "an expired work task under a failed loop still counts as expired: {rec}"
+    );
 }
 
 fn a_chained_loop_reserves_every_work_task() {
@@ -8167,6 +8697,189 @@ fn accept_twice_pays_once() {
     assert_eq!(settlement_records(&e).len(), 1, "settled once");
 }
 
+fn accept_pays_the_expected_payout() {
+    let e = Env::new("accept-expected");
+    e.use_reviewed_market();
+    approved_on_market(&e, "AE", |_| {});
+    let o = accept(
+        &e,
+        "AE",
+        &["--expect-payout", "01.50", "--expect-currency", "usdc"],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", line(&o));
+    let x = accepted("accept as expected", &o, &[]);
+    assert_eq!(
+        (&x["stage"], &x["paid"], &x["sent"]),
+        (&json!("paid"), &json!(true), &json!(true)),
+        "{x}"
+    );
+    assert_eq!(x["proof"]["ok"], true, "{x}");
+    assert!(
+        names(&x["proof"]).contains(&"payout_expected".to_string()),
+        "{x}"
+    );
+    assert_eq!(e.adapter_calls("confirm").len(), 1, "paid once");
+}
+
+/// Asserts `x` is accept's refusal for an expectation the reward doesn't meet, before settle.
+fn refused_as_unexpected(x: &Value) {
+    assert_eq!(
+        (&x["ok"], &x["stage"], &x["reason"]),
+        (
+            &json!(false),
+            &json!("refused_at:settle"),
+            &json!("payout_mismatch")
+        ),
+        "{x}"
+    );
+    assert_eq!(
+        (&x["paid"], &x["sent"]),
+        (&json!(false), &json!(false)),
+        "{x}"
+    );
+    assert!(
+        x["proof"]["failed"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("payout_expected")),
+        "{x}"
+    );
+    assert!(x.get("entries_payout").is_none(), "{x}");
+    assert_eq!(x["proof"]["ok"], false, "{x}");
+    assert!(
+        names(&x["proof"]).contains(&"payout_expected".to_string()),
+        "{x}"
+    );
+}
+
+fn accept_refuses_an_unexpected_payout_before_settling() {
+    let e = Env::new("accept-unexpected");
+    e.use_reviewed_market();
+    approved_on_market(&e, "AU", |_| {});
+    for dry in [true, false] {
+        let mut extra = vec!["--expect-payout", "0.002"];
+        if dry {
+            extra.push("--dry-run");
+        }
+        let o = accept(&e, "AU", &extra);
+        assert_eq!(o.status.code(), Some(1), "{}", line(&o));
+        let x = accepted("accept refused on its expectation", &o, &[]);
+        refused_as_unexpected(&x);
+        assert_eq!(
+            x["detail"],
+            json!({"expected": {"amount": "0.002", "currency": null},
+                   "actual": {"amount": "1.5", "currency": "USDC"}}),
+            "{x}"
+        );
+        assert_eq!(x.get("dry_run").is_some(), dry, "{x}");
+    }
+    assert!(e.adapter_calls("confirm").is_empty(), "nothing was sent");
+    assert!(settlement_records(&e).is_empty(), "no settlement recorded");
+    let row = e.ok("central", &["task", "show", "AU"]);
+    assert_eq!(
+        (&row["state"], &row["settlement"], &row["payout"]),
+        (&json!("collected"), &Value::Null, &Value::Null),
+        "{row}"
+    );
+}
+
+fn accept_refuses_an_unexpected_currency() {
+    let e = Env::new("accept-currency");
+    e.use_reviewed_market();
+    approved_on_market(&e, "AC", |_| {});
+    let o = accept(
+        &e,
+        "AC",
+        &["--expect-payout", "1.5", "--expect-currency", "OUSD"],
+    );
+    assert_eq!(o.status.code(), Some(1), "{}", line(&o));
+    let x = accepted("accept refused on its currency", &o, &[]);
+    refused_as_unexpected(&x);
+    assert!(e.adapter_calls("confirm").is_empty(), "nothing was sent");
+    assert!(settlement_records(&e).is_empty(), "no settlement recorded");
+}
+
+fn accept_refuses_an_unexpected_payout_on_a_settled_row() {
+    let e = Env::new("accept-unexpected-settled");
+    e.use_reviewed_market();
+    approved_on_market(&e, "AS", |_| {});
+    let pr = format!("example/app@{HEAD}");
+    let dir = e.dir.to_string_lossy().into_owned();
+    let o = e.run(
+        "central",
+        &["settle", "task:AS", "--pr", &pr, "--repo", &dir],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", line(&o));
+    let o = accept(&e, "AS", &["--expect-payout", "0.002"]);
+    assert_eq!(o.status.code(), Some(1), "{}", line(&o));
+    let x = accepted("accept refused on a settled row", &o, &[]);
+    refused_as_unexpected(&x);
+    assert!(e.adapter_calls("confirm").is_empty(), "nothing was sent");
+    assert_eq!(settlement_records(&e).len(), 1, "only the earlier settle");
+    let row = e.ok("central", &["task", "show", "AS"]);
+    assert_eq!(
+        (&row["state"], &row["payout"]),
+        (&json!("verified"), &Value::Null),
+        "{row}"
+    );
+}
+
+fn accept_reports_an_earlier_payout_it_refuses() {
+    let e = Env::new("accept-unexpected-paid");
+    e.use_reviewed_market();
+    approved_on_market(&e, "AR", |_| {});
+    let first = accepted("first accept", &accept(&e, "AR", &[]), &[]);
+    assert_eq!(first["stage"], "paid", "{first}");
+    let o = accept(&e, "AR", &["--expect-payout", "9"]);
+    assert_eq!(o.status.code(), Some(1), "{}", line(&o));
+    let x = accepted("accept refused after a payout", &o, &[]);
+    assert_eq!(
+        (&x["stage"], &x["reason"]),
+        (&json!("refused_at:settle"), &json!("payout_mismatch")),
+        "{x}"
+    );
+    assert_eq!(
+        (&x["paid"], &x["sent"], &x["already"]),
+        (&json!(true), &json!(false), &json!(true)),
+        "{x}"
+    );
+    assert_eq!(e.adapter_calls("confirm").len(), 1, "paid once");
+}
+
+fn an_invalid_expected_payout_is_a_usage_error() {
+    let e = Env::new("accept-invalid-expectation");
+    e.use_reviewed_market();
+    approved_on_market(&e, "AI", |_| {});
+    let calls = e.adapter_calls("collect").len();
+    for bad in [
+        "abc",
+        "1e3",
+        "-1",
+        "0.1.2",
+        ".5",
+        "1.",
+        "0.0000000000000000001",
+    ] {
+        let o = accept(&e, "AI", &["--expect-payout", bad]);
+        assert_eq!(o.status.code(), Some(2), "{bad}: {o:?}");
+        assert!(o.stdout.is_empty(), "{bad}: {o:?}");
+    }
+    let o = accept(&e, "AI", &["--expect-payout", "0.0000000000000000001"]);
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("more than 18 decimal places"),
+        "{o:?}"
+    );
+    let o = accept(&e, "AI", &["--expect-currency", "USDC"]);
+    assert_eq!(o.status.code(), Some(2), "a currency alone: {o:?}");
+    assert_eq!(e.adapter_calls("collect").len(), calls, "no market call");
+    let o = accept(
+        &e,
+        "AI",
+        &["--expect-payout", "1.50000000000000000000", "--dry-run"],
+    );
+    assert_eq!(o.status.code(), Some(0), "trailing zeros: {}", line(&o));
+}
+
 const UNRANKED_ONE: &str = "947ee3c4b07cff479a2e28a5aff36ec5a51ef0c244a3d7725ec74b0ec41b02f8";
 const UNRANKED_LOOP: &str = "02df69eae50f648c12e7dee3ab14ed1d040712a71f137179e9fd812fd895d40b";
 const UNRANKED_PANEL: &str = "793ef4a282d81e12c3611c227e0271c314e561ab04ef3f7e379d5bfa192fa62c";
@@ -8836,6 +9549,41 @@ fn accept_releases_a_held_entries_payout_first() {
     assert_eq!(confirms.len(), 2, "entries, then the build");
 }
 
+fn an_unexpected_payout_releases_no_held_entries_payout() {
+    let e = Env::new("ranked-accept-unexpected");
+    use_ranked(&e, "3");
+    merge_enabled(&e);
+    ranked_built(&e, "RU", None, WORKER);
+    let o = accept(&e, "RU", &["--expect-payout", "0.002"]);
+    let x = line(&o);
+    assert_eq!(o.status.code(), Some(1), "{x}");
+    refused_as_unexpected(&x);
+    assert!(
+        market_calls(&e, &["payout", "confirm"]).is_empty(),
+        "the held entries payout stays held"
+    );
+    assert!(settlement_records(&e).is_empty(), "no settlement recorded");
+}
+
+fn a_ranked_accept_pays_each_payout_at_the_expected_reward() {
+    let e = Env::new("ranked-accept-expected");
+    use_ranked(&e, "3");
+    merge_enabled(&e);
+    ranked_built(&e, "RE", None, WORKER);
+    let o = accept(&e, "RE", &["--expect-payout", "1.5"]);
+    assert_eq!(o.status.code(), Some(0), "{}", line(&o));
+    let x = line(&o);
+    let p = &x["proof"];
+    assert_eq!(
+        (&x["stage"], &p["payout"]["entries"]["paid"]),
+        (&json!("paid"), &json!("1.5")),
+        "{x}"
+    );
+    assert!(names(p).contains(&"payout_expected".to_string()), "{x}");
+    let confirms = market_calls(&e, &["payout", "confirm"]);
+    assert_eq!(confirms.len(), 2, "entries, then the build");
+}
+
 fn a_build_not_hired_to_rank_one_is_refused() {
     let e = Env::new("ranked-not-hired");
     use_ranked(&e, "3");
@@ -9187,6 +9935,27 @@ fn an_evaluator_award_that_is_final_settles_without_a_second_payment() {
     );
 }
 
+fn an_evaluator_award_already_paid_is_reported_by_a_refusal() {
+    let e = Env::new("eval-unexpected");
+    domains(&e);
+    reviewer_record(&e.market(), REVIEWER, 12, Some(4.25));
+    reviewed(&e, "EX", "standard", "APPROVE");
+    let o = accept(&e, "EX", &["--expect-payout", "0.002"]);
+    assert_eq!(o.status.code(), Some(1), "{}", line(&o));
+    let x = line(&o);
+    assert_eq!(
+        (&x["stage"], &x["reason"]),
+        (&json!("refused_at:settle"), &json!("payout_mismatch")),
+        "{x}"
+    );
+    assert_eq!(
+        (&x["paid"], &x["already"]),
+        (&json!(true), &json!(true)),
+        "the market paid it already: {x}"
+    );
+    assert!(market_calls(&e, &["task", "accept"]).is_empty(), "{x}");
+}
+
 fn local_checkout(e: &Env) {
     let dir = e.dir.join("home/code/app");
     fs::create_dir_all(&dir).unwrap();
@@ -9516,19 +10285,25 @@ fn an_evaluator_award_among_three_entries_is_the_delivered_head() {
     );
 }
 
-fn a_resolved_reject_evaluator_task_has_a_verdict_and_finality_integration() {
+fn a_resolved_reject_still_names_its_evaluator_and_verdict() {
     let e = Env::new("resolved-reject-integration");
+    domains(&e);
     reviewer_record(&e.market(), REVIEWER, 2, Some(4.75));
     let id = "RR-1";
-    
+
     // 1. Dispatch and review a task normally
-    let work_id = reviewed(&e, id, "standard", "REJECT");
-    
+    reviewed(&e, id, "standard", "REJECT");
+    let handle = e.ok("central", &["task", "show", id])["handle"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
     // 2. Simulate the market finalization bug (evaluator is cleared)
-    let mut task = mock::load(&e.market(), &work_id).unwrap();
+    let mut task = mock::load(&e.market(), &handle).unwrap();
     task["status"] = serde_json::json!("cancelled");
     task["phase"] = serde_json::json!("resolved");
     task["evaluator"] = serde_json::Value::Null;
+    task["awards"] = serde_json::json!([]);
     task["appealDeadline"] = serde_json::Value::Null;
     task["verdictRecord"] = serde_json::json!({
         "evaluator": REVIEWER,
@@ -9541,5 +10316,16 @@ fn a_resolved_reject_evaluator_task_has_a_verdict_and_finality_integration() {
     let p = &c["proof"];
     assert_eq!(p["review"]["verdict"], "reject", "{c}");
     assert_eq!(p["review"]["reviewer"], REVIEWER, "{c}");
-    assert_eq!(p["finality"]["appeal_deadline"], "2026-12-12T16:41:32.000Z", "{c}");
+    assert_eq!(
+        p["finality"]["appeal_deadline"], "2026-12-12T16:41:32.000Z",
+        "{c}"
+    );
+
+    // A rejection, however final, settles and pays nothing.
+    let c = e.ok("central", &["task", "collect", id]);
+    assert!(c["settle"].is_null() && c["settlement"].is_null(), "{c}");
+    let x = e.refusal(&["task", "confirm", id]);
+    assert!(x["reason"].is_string(), "{x}");
+    let row = e.ok("central", &["task", "show", id]);
+    assert!(row["payout"].is_null(), "{row}");
 }

@@ -14,7 +14,8 @@ use sha2::{Digest, Sha256};
 
 use super::common::{die, repr, Res};
 use super::github::{
-    config_label, config_paths, gh, page_section, repo_config_found, run_bounded_input, yaml11_bool,
+    config_label, config_paths, gh_read, page_section, repo_config_found, run_bounded_input,
+    yaml11_bool,
 };
 use crate::proof::{git, origin_repo, repo_arg, tool_env};
 
@@ -64,7 +65,7 @@ fn valid_branch(branch: &str) -> bool {
 }
 
 fn default_branch(path: &Path, repo: &str) -> Option<String> {
-    let (ok, so, _) = gh(&["api", &format!("repos/{repo}"), "--jq", ".default_branch"]);
+    let (ok, so, _) = gh_read(&["api", &format!("repos/{repo}"), "--jq", ".default_branch"]);
     if ok && !so.trim().is_empty() {
         return Some(so.trim().to_string());
     }
@@ -356,6 +357,7 @@ pub(super) fn parse_accept(args: &[String], sets: &[String], also: &[String]) ->
         .unwrap_or_default();
     let mut acc = Map::new();
     acc.insert("repo".into(), json!(shown(&path)));
+    acc.insert("github".into(), json!(gh_repo));
     acc.insert("branch".into(), json!(branch));
     acc.insert("record".into(), json!(record));
     acc.insert("id".into(), json!(id));
@@ -393,11 +395,18 @@ pub(super) fn parse_accept(args: &[String], sets: &[String], also: &[String]) ->
 }
 
 /// How far the repo has turned Apply on: no config yet, a config without `page.apply: true`
-/// (text and path), or on (with `page.accept.check`, the command a patch must pass).
+/// (text and path), or on (with `page.accept.check`, the command a patch must pass, and
+/// `page.apply_judge`, the judge asked before a card is filed).
 enum Bootstrap {
     NoConfig,
-    Enable { config: String, path: String },
-    Off { check: Option<String> },
+    Enable {
+        config: String,
+        path: String,
+    },
+    Off {
+        check: Option<String>,
+        judge: Option<super::judge::Judge>,
+    },
 }
 
 fn apply_setup(path: &Path) -> Result<(String, Bootstrap), String> {
@@ -429,7 +438,9 @@ fn apply_setup(path: &Path) -> Result<(String, Bootstrap), String> {
             ))
         }
     };
-    Ok((repo, Bootstrap::Off { check }))
+    let judge =
+        super::judge::parse(&page).map_err(|e| format!("{repo}'s {}: {e}", config_label()))?;
+    Ok((repo, Bootstrap::Off { check, judge }))
 }
 
 fn safe_path(p: &str) -> bool {
@@ -640,10 +651,10 @@ fn apply_base(path: &Path, branch: &str, default: &str) -> Result<(String, bool)
 }
 
 /// A directory that is removed when dropped.
-struct Scratch(PathBuf);
+pub(super) struct Scratch(pub(super) PathBuf);
 
 impl Scratch {
-    fn new(prefix: &str) -> std::io::Result<Self> {
+    pub(super) fn new(prefix: &str) -> std::io::Result<Self> {
         static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("{prefix}{}-{n}", std::process::id()));
@@ -692,11 +703,10 @@ fn in_scratch_index(path: &Path, steps: &[(&[&str], Option<&str>)]) -> Result<St
     let mut last = String::new();
     for &(args, input) in steps {
         let mut cmd = Command::new("git");
-        cmd.arg("-C")
-            .arg(path)
-            .args(args)
-            .env("GIT_INDEX_FILE", &index);
+        cmd.arg("-C").arg(path).args(args);
+        // After tool_env, which clears the environment in an isolated page.
         tool_env(&mut cmd);
+        cmd.env("GIT_INDEX_FILE", &index);
         let (ok, so, se) =
             run_bounded_input(cmd, GIT_TIMEOUT, input.map(|i| i.as_bytes().to_vec()));
         if !ok {
@@ -818,13 +828,155 @@ pub(super) fn parse_apply(args: &[String]) -> Res<Value> {
     };
     let sha = Sha256::digest(&raw);
     let sha256: String = sha.iter().map(|b| format!("{b:02x}")).collect();
-    Ok(json!({
+    let mut ap = json!({
         "repo": shown(&path),
+        "github": gh_repo,
         "branch": branch,
         "patch": text,
         "sha256": sha256,
         "files": files,
-    }))
+    });
+    if let Bootstrap::Off { judge: Some(j), .. } = &setup {
+        // The page asks the judge, as its own user with its own tools: an agent never does.
+        ap["judge"] = super::judge::pending(j);
+    }
+    Ok(ap)
+}
+
+/// Asks the repo's judge about each path of the patch at the branch's tip (else the default
+/// branch's), in `urzua.judge/1`. A path podio can't read, or a file mode change (which the
+/// judge's before and after texts can't show), escalates without asking.
+fn judge_patch(
+    j: &super::judge::Judge,
+    path: &Path,
+    branch: &str,
+    default: &str,
+    patch: &str,
+    files: &[String],
+) -> Value {
+    let base = match apply_base(path, branch, default) {
+        Ok((base, _)) => base,
+        Err(e) => return super::judge::unjudged(j, None, &format!("can't read the base: {e}")),
+    };
+    if let Some(e) = patch_applies(path, &base, patch) {
+        return super::judge::unjudged(j, Some(&base), &e);
+    }
+    if let Some(ln) = patch.lines().find(|l| {
+        l.starts_with("old mode ")
+            || l.starts_with("new mode ")
+            || (l.starts_with("new file mode ") && *l != "new file mode 100644")
+    }) {
+        return super::judge::unjudged(
+            j,
+            Some(&base),
+            &format!("the patch sets a file mode ({ln}); a judge only sees file text"),
+        );
+    }
+    let mut edits = Vec::new();
+    for f in files {
+        let read = blob_at(path, &base, f)
+            .and_then(|before| patched_bytes(path, &base, patch, f).map(|after| (before, after)));
+        match read {
+            Ok((before, after)) => edits.push(super::judge::Edit {
+                path: f.clone(),
+                before,
+                after,
+                diff: super::judge::file_diff(patch, f),
+            }),
+            Err(e) => {
+                return super::judge::unjudged(j, Some(&base), &format!("can't read {f}: {e}"))
+            }
+        }
+    }
+    let remote = origin_of(path)
+        .map(|r| format!("https://github.com/{r}"))
+        .unwrap_or_default();
+    let root = shown(path);
+    let ctx = super::judge::Context {
+        root: &root,
+        head: &base,
+        remote: &remote,
+        urzua_version: super::judge::urzua_version(),
+        released: super::judge::released_urzua(),
+    };
+    super::judge::run(j, &ctx, &edits)
+}
+
+/// Runs git in `path` (with `index` as its index when given); its stdout bytes, or why it failed.
+fn git_bytes(
+    path: &Path,
+    args: &[&str],
+    index: Option<&Path>,
+    input: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(path).args(args);
+    // After tool_env, which clears the environment in an isolated page.
+    tool_env(&mut cmd);
+    if let Some(i) = index {
+        cmd.env("GIT_INDEX_FILE", i);
+    }
+    cmd.stdin(if input.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| format!("can't run git: {e}"))?;
+    if let (Some(mut pipe), Some(text)) = (child.stdin.take(), input) {
+        std::io::Write::write_all(&mut pipe, text.as_bytes())
+            .map_err(|e| format!("can't write to git: {e}"))?;
+    }
+    let o = child
+        .wait_with_output()
+        .map_err(|e| format!("git failed: {e}"))?;
+    if o.status.success() {
+        Ok(o.stdout)
+    } else {
+        Err(last_chars(String::from_utf8_lossy(&o.stderr).trim(), 300))
+    }
+}
+
+/// `file`'s bytes at commit `base`: None when the commit has no such file, an error when git
+/// can't say.
+fn blob_at(path: &Path, base: &str, file: &str) -> Result<Option<Vec<u8>>, String> {
+    let listed = git_bytes(path, &["ls-tree", "-z", base, "--", file], None, None)?;
+    if listed.is_empty() {
+        return Ok(None);
+    }
+    git_bytes(
+        path,
+        &["cat-file", "blob", &format!("{base}:{file}")],
+        None,
+        None,
+    )
+    .map(Some)
+}
+
+/// `file`'s bytes after the patch is applied to `base`, through a throwaway index: None when the
+/// patch leaves no file there, an error when git can't say.
+fn patched_bytes(
+    path: &Path,
+    base: &str,
+    patch: &str,
+    file: &str,
+) -> Result<Option<Vec<u8>>, String> {
+    let tmp = Scratch::new("podio-judge-read-").map_err(|e| e.to_string())?;
+    let index = tmp.0.join("index");
+    git_bytes(path, &["read-tree", base], Some(&index), None)?;
+    git_bytes(path, &["apply", "--cached", "-"], Some(&index), Some(patch))?;
+    let listed = git_bytes(path, &["ls-files", "-z", "--", file], Some(&index), None)?;
+    if listed.is_empty() {
+        return Ok(None);
+    }
+    git_bytes(
+        path,
+        &["cat-file", "blob", &format!(":{file}")],
+        Some(&index),
+        None,
+    )
+    .map(Some)
 }
 
 fn sha256_hex(b: &[u8]) -> String {
@@ -860,10 +1012,19 @@ fn plan(ap: &Value) -> Result<Plan<'_>, String> {
     ) else {
         return Err("this task has no patch to apply".into());
     };
-    let path = PathBuf::from(repo);
-    if !path.is_absolute() {
-        return Err(format!("{repo} is not a git checkout on this machine"));
-    }
+    let path = if crate::web::isolated::install().is_some() {
+        // The isolated page works only in its own clone, named by the card's GitHub repo.
+        let Some(name) = field("github") else {
+            return Err("this card names no GitHub repo; file it again".into());
+        };
+        repo_arg(name, "--apply").map_err(|e| e.0)?
+    } else {
+        let path = PathBuf::from(repo);
+        if !path.is_absolute() {
+            return Err(format!("{repo} is not a git checkout on this machine"));
+        }
+        path
+    };
     if sha256_hex(patch.as_bytes()) != sha256 {
         return Err("the stored patch doesn't match its sha256".into());
     }
@@ -936,7 +1097,72 @@ pub(crate) fn run_apply(
     by: &str,
     head: &str,
 ) -> Result<Applied, String> {
+    apply_via(ap, title, todo_id, by, head, Via::Page)
+}
+
+/// Who applies: the person from the page, or the domain itself on the judge's `allow`.
+#[derive(Clone, Copy)]
+enum Via {
+    Page,
+    Judge,
+}
+
+/// The page's own judging of a stored Apply card: the repo's judge, as the repo's config on its
+/// default branch names it now, asked about each path of the patch at the branch's tip. On an
+/// `allow` with `mode: on`, the patch is applied at the head the judge read. The verdict, and
+/// the apply when there was one; Err when the card can't be planned at all.
+pub(crate) fn judge_and_apply(
+    ap: &Value,
+    title: &str,
+    todo_id: &str,
+    by: &str,
+) -> Result<(Value, Option<Result<Applied, String>>), String> {
     let p = plan(ap)?;
+    let Bootstrap::Off { judge: Some(j), .. } = &p.setup else {
+        return Err(format!(
+            "the repo's {} no longer sets page.apply_judge",
+            config_label()
+        ));
+    };
+    let verdict = judge_patch(j, &p.path, p.branch, &p.default, p.patch, &p.files);
+    if verdict["kind"] != "allow" || j.mode != super::judge::Mode::On {
+        return Ok((verdict, None));
+    }
+    let Some(head) = verdict["base"].as_str() else {
+        return Ok((verdict, None));
+    };
+    let mut ap = ap.clone();
+    ap["judge"] = verdict.clone();
+    let applied = apply_via(&ap, title, todo_id, by, head, Via::Judge);
+    Ok((verdict, Some(applied)))
+}
+
+fn apply_via(
+    ap: &Value,
+    title: &str,
+    todo_id: &str,
+    by: &str,
+    head: &str,
+    via: Via,
+) -> Result<Applied, String> {
+    let p = plan(ap)?;
+    if let Via::Judge = via {
+        // The repo's config on its default branch, read again now, must still turn the same
+        // judge on: a stored allow never outlives a judge set to shadow, off or another command.
+        let live = match &p.setup {
+            Bootstrap::Off { judge: Some(j), .. } => Some(j),
+            _ => None,
+        };
+        let same = live.is_some_and(|j| {
+            j.mode == super::judge::Mode::On && ap["judge"]["command"] == j.command.as_str()
+        });
+        if !same {
+            return Err(format!(
+                "the repo's page.apply_judge no longer turns `{}` on; the person applies it",
+                ap["judge"]["command"].as_str().unwrap_or("")
+            ));
+        }
+    }
     let (tip, new) = apply_base(&p.path, p.branch, &p.default)?;
     if tip != head {
         let at = if new { &p.default } else { p.branch };
@@ -946,7 +1172,7 @@ pub(crate) fn run_apply(
             short(&tip)
         ));
     }
-    let commit = apply_on(&p, &tip, title, todo_id, by)?;
+    let commit = apply_on(&p, &tip, title, todo_id, by, via)?;
     Ok(Applied {
         commit,
         repo: origin_of(&p.path).unwrap_or_default(),
@@ -1040,10 +1266,18 @@ fn staged_problem(wt: &Path, files: &[String]) -> Option<String> {
 /// garita has no validate command; its doctor reads the config and reports a bad one as a config
 /// error.
 fn garita_validate(wt: &Path) -> Option<String> {
-    let exe = std::env::var("PODIO_GARITA")
-        .ok()
-        .filter(|g| !g.is_empty())
-        .unwrap_or_else(|| "garita".into());
+    let exe = if crate::web::isolated::install().is_some() {
+        // The isolated page reads no program from its environment.
+        match crate::web::isolated::program("garita") {
+            Ok(p) => p.to_string_lossy().into_owned(),
+            Err(why) => return Some(format!("garita didn't run: {why}")),
+        }
+    } else {
+        std::env::var("PODIO_GARITA")
+            .ok()
+            .filter(|g| !g.is_empty())
+            .unwrap_or_else(|| "garita".into())
+    };
     let mut cmd = Command::new(exe);
     cmd.arg("doctor").current_dir(wt);
     tool_env(&mut cmd);
@@ -1105,7 +1339,11 @@ fn run_check(wt: &Path, check: &str) -> Option<String> {
     let Some(argv) = shlex::split(check).filter(|a| !a.is_empty()) else {
         return Some(format!("`{check}` did not run: not a command line"));
     };
-    let mut cmd = Command::new(&argv[0]);
+    let prog = match crate::web::isolated::program(&argv[0]) {
+        Ok(p) => p,
+        Err(why) => return Some(format!("`{check}` did not run: {why}")),
+    };
+    let mut cmd = Command::new(prog);
     cmd.args(&argv[1..]).current_dir(wt);
     tool_env(&mut cmd);
     let (ok, out, err) = run_bounded_input(cmd, GIT_TIMEOUT, None);
@@ -1118,6 +1356,7 @@ fn apply_on(
     title: &str,
     todo_id: &str,
     by: &str,
+    via: Via,
 ) -> Result<String, String> {
     let tmp = Scratch::new("podio-apply-").map_err(|e| e.to_string())?;
     let pf = tmp.0.join("change.patch");
@@ -1164,7 +1403,7 @@ fn apply_on(
         let _ = std::os::unix::fs::symlink(&modules, wt.dir.join("node_modules"));
     }
     let problem = match &p.setup {
-        Bootstrap::Off { check } => check
+        Bootstrap::Off { check, .. } => check
             .as_deref()
             .filter(|c| !c.contains("{record}"))
             .and_then(|c| run_check(&wt.dir, c)),
@@ -1189,10 +1428,11 @@ fn apply_on(
     if let Some(e) = problem {
         return Err(e);
     }
-    let trailer = format!(
-        "Applied-from-page: todo {todo_id}, sha256 {}\nApplied-by: {by}",
-        p.sha256.get(..12).unwrap_or(p.sha256)
-    );
+    let sha = p.sha256.get(..12).unwrap_or(p.sha256);
+    let trailer = match via {
+        Via::Page => format!("Applied-from-page: todo {todo_id}, sha256 {sha}\nApplied-by: {by}"),
+        Via::Judge => format!("Applied-on-judge: todo {todo_id}, sha256 {sha}\nApplied-by: {by}"),
+    };
     let (ok, _, err) = git(
         &wt.dir,
         &["commit", "--quiet", "-m", title, "-m", &trailer],
@@ -1203,6 +1443,7 @@ fn apply_on(
         return Err(format!("commit failed:\n{err}"));
     }
     let refspec = format!("HEAD:refs/heads/{}", p.branch);
+    crate::web::broker::room_for_push()?;
     let (ok, _, err) = git(
         &wt.dir,
         &["push", "--quiet", "--no-verify", "origin", &refspec],
@@ -1492,10 +1733,11 @@ mod tests {
                 files: vec!["a.txt".to_string()],
                 setup: Bootstrap::Off {
                     check: check.map(str::to_string),
+                    judge: None,
                 },
                 default: "main".to_string(),
             };
-            apply_on(&plan, &self.tip, "Edit a", "7", "me")
+            apply_on(&plan, &self.tip, "Edit a", "7", "me", Via::Page)
         }
 
         fn checkout(&self) -> [String; 5] {

@@ -187,9 +187,42 @@ fn doctor_reports_what_is_missing_and_exits_1() {
         .iter()
         .map(|c| c["check"].as_str().unwrap())
         .collect();
-    assert!(names.contains(&"kit found"), "{names:?}");
     assert!(names.contains(&"hosts.json"), "{names:?}");
-    assert!(names.contains(&"prompt central.md parses"), "{names:?}");
+    assert!(
+        !names
+            .iter()
+            .any(|n| *n == "kit found" || n.starts_with("prompt")),
+        "podio's own prompts need no kit: {names:?}"
+    );
+}
+
+#[test]
+fn doctor_names_a_kit_that_is_not_there_and_a_kit_prompt_that_does_not_parse() {
+    let h = Home::new();
+    let failed = |kit: &str| -> Vec<String> {
+        let o = Command::new(env!("CARGO_BIN_EXE_podio"))
+            .arg("doctor")
+            .env("HOME", &h.0)
+            .env("PODIO_KIT", h.0.join(kit))
+            .output()
+            .unwrap();
+        json_of(&o)["failed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["check"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let f = failed("nowhere");
+    assert!(f.contains(&"kit found".to_string()), "{f:?}");
+    h.write("kit/domain.local.md", "{{UNCLOSED\n");
+    let f = failed("kit");
+    assert!(f.contains(&"prompt domain.md parses".to_string()), "{f:?}");
+    assert!(!f.contains(&"kit found".to_string()), "{f:?}");
+    assert!(
+        !f.contains(&"prompt central.md parses".to_string()),
+        "{f:?}"
+    );
 }
 
 #[test]
@@ -403,10 +436,10 @@ fn status_init_installs_the_service_and_exposes_the_port() {
         v,
         json!({"scope": "demo", "port": 8791, "url": "https://box.ts.net:8791", "origins": ["https://box.ts.net:8791"], "dir": dir.display().to_string()})
     );
-    assert!(fs::symlink_metadata(dir.join("index.html"))
-        .unwrap()
-        .file_type()
-        .is_symlink());
+    assert!(
+        fs::symlink_metadata(dir.join("index.html")).is_err(),
+        "podio serve draws the page; no template is linked"
+    );
     let unit =
         fs::read_to_string(h.0.join(".config/systemd/user/orchestration-status-demo.service"))
             .unwrap();
@@ -622,4 +655,495 @@ fn launch_stops_when_the_prompt_does_not_fill() {
     assert_eq!(o.status.code(), Some(1));
     assert!(stderr(&o).contains("unfilled"), "{}", stderr(&o));
     assert!(!h.0.join("t3.ran").exists());
+}
+
+#[test]
+fn doctor_notes_a_box_nobody_sealed_and_fails_no_check_for_it() {
+    // The record's place is fixed on purpose, so a sealed box can't show this.
+    if std::path::Path::new("/etc/podio-page").exists() {
+        return;
+    }
+    let h = Home::new();
+    let v = json_of(&h.podio(&["doctor"]));
+    let notes = v["notes"].as_array().unwrap();
+    let n = notes
+        .iter()
+        .filter(|n| n.as_str().is_some_and(|n| n.contains("isn't isolated")))
+        .count();
+    assert_eq!(n, 1, "{v}");
+    assert!(!v["failed"].to_string().contains("untrusted box"), "{v}");
+}
+
+#[test]
+fn the_exec_tool_registers_in_both_of_the_main_accounts_configs() {
+    let h = Home::new();
+    h.script("node", "exit 0");
+    h.write(".local/bin/podio", "#!/bin/sh\n");
+    h.write(".claude.json", "{}");
+    let o = json_of(&h.podio(&["cell", "--register"]));
+    assert_eq!(o["accounts"].as_array().unwrap().len(), 1, "{o}");
+    assert!(!o["not_there_yet"].to_string().contains(".claude/"), "{o}");
+
+    // As left by a start with CLAUDE_CONFIG_DIR=~/.claude, holding an old copy of the tool.
+    h.write(
+        ".claude/.claude.json",
+        r#"{"mcpServers": {"cell": {"command": "node", "args": ["old/cell.mjs"]}}}"#,
+    );
+    let failed = json_of(&h.podio(&["doctor"]))["failed"].to_string();
+    assert!(
+        failed.contains("registered in .claude/.claude.json"),
+        "{failed}"
+    );
+    assert!(h.podio(&["cell", "--register"]).status.success());
+    let text = fs::read_to_string(h.0.join(".claude/.claude.json")).unwrap();
+    let v: Value = serde_json::from_str(&text).unwrap();
+    let podio = h.0.join(".local/bin/podio").display().to_string();
+    let own = serde_json::json!({"type": "stdio", "command": podio, "args": ["cell"]});
+    assert_eq!(
+        v["mcpServers"]["cell"], own,
+        "nothing of the old copy stays"
+    );
+
+    // Claude's own `mcp add` writes the same entry with an empty env.
+    let mut by_claude = v;
+    by_claude["mcpServers"]["cell"]["env"] = serde_json::json!({});
+    h.write(".claude/.claude.json", &by_claude.to_string());
+    let failed = json_of(&h.podio(&["doctor"]))["failed"].to_string();
+    assert!(!failed.contains("exec tool registered"), "{failed}");
+
+    fs::rename(h.0.join(".claude"), h.0.join("dotclaude")).unwrap();
+    std::os::unix::fs::symlink(h.0.join("dotclaude"), h.0.join(".claude")).unwrap();
+    h.write("dotclaude/.claude.json", "{}");
+    let failed = json_of(&h.podio(&["doctor"]))["failed"].to_string();
+    assert!(
+        failed.contains("dotclaude/.claude.json"),
+        "a linked folder's file is named: {failed}"
+    );
+}
+
+#[test]
+fn wire_gives_every_account_the_same_setup() {
+    let h = Home::new();
+    h.script("node", "exit 0");
+    h.write(".local/bin/podio", "#!/bin/sh\n");
+    h.write(".claude.json", "{}");
+    h.write(".claude-work/.claude.json", "{}");
+    let was = r#"{"model": "m", "hooks": {"SessionStart": [{"matcher": "resume", "hooks": [{"type": "command", "command": "podio prompt-hook"}]}]}}"#;
+    h.write(".claude-work/settings.json", was);
+    let read = |p: &str| fs::read_to_string(h.0.join(p)).unwrap();
+    let failing = || {
+        json_of(&h.podio(&["doctor"]))["failed"]
+            .to_string()
+            .matches("hooks and permissions in")
+            .count()
+    };
+    assert_eq!(failing(), 2);
+
+    let dry = h.podio(&["wire", "--dry-run"]);
+    assert!(dry.status.success(), "{}", stderr(&dry));
+    assert_eq!(json_of(&dry)["settings"].as_array().unwrap().len(), 2);
+    assert!(!h.0.join(".claude/settings.json").exists());
+    assert_eq!(read(".claude-work/settings.json"), was);
+
+    let o = h.podio(&["wire"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(read(".claude-work/settings.json.before-podio"), was);
+    let main: Value = serde_json::from_str(&read(".claude/settings.json")).unwrap();
+    let work: Value = serde_json::from_str(&read(".claude-work/settings.json")).unwrap();
+    assert_eq!(main["hooks"], work["hooks"]);
+    assert_eq!(main["permissions"], work["permissions"]);
+    assert_eq!(work["model"], "m");
+    assert!(read(".claude-work/.claude.json").contains("cell"));
+    assert_eq!(failing(), 0);
+    let again = json_of(&h.podio(&["wire"]));
+    assert!(!again.to_string().contains("\"changed\":true"), "{again}");
+
+    h.write(".claude-work/settings.json", r#"{"later": 1}"#);
+    assert!(h.podio(&["wire"]).status.success());
+    assert!(read(".claude-work/settings.json").contains("guard-hook"));
+    assert_eq!(
+        read(".claude-work/settings.json.before-podio"),
+        was,
+        "the copy from before podio stays"
+    );
+
+    h.write(".claude/settings.json", r#"{"disableAllHooks": true}"#);
+    assert_eq!(failing(), 1);
+}
+
+#[test]
+fn registering_the_exec_tool_keeps_every_other_number_exact() {
+    let h = Home::new();
+    h.script("node", "exit 0");
+    h.write(".local/bin/podio", "#!/bin/sh\n");
+    h.write(
+        ".claude.json",
+        r#"{"oauthAccount": {}, "lastCost": 0.21862175000000006}"#,
+    );
+    let f = h.0.join(".claude.json");
+    let o = h.podio(&["cell", "--register"]);
+    let text = fs::read_to_string(&f).unwrap();
+    assert!(text.contains("podio"), "{o:?} {text}");
+    assert!(text.contains("0.21862175000000006"), "{text}");
+}
+
+#[test]
+fn the_exec_tool_registers_in_each_account_and_keeps_the_rest() {
+    let h = Home::new();
+    h.script("node", "exit 0");
+    h.write(".local/bin/podio", "#!/bin/sh\n");
+    h.write(
+        ".claude.json",
+        r#"{"zeta": 1, "mcpServers": {"cell": {"command": "node", "args": ["old/cell.mjs"]}, "x": {"command": "y"}}, "alpha": 2}"#,
+    );
+    let none = Home::new();
+    none.script("node", "exit 0");
+    none.write(".local/bin/podio", "#!/bin/sh\n");
+    let o = none.podio(&["cell", "--register"]);
+    assert!(!o.status.success() && stderr(&o).contains("start Claude once"));
+    fs::create_dir_all(h.0.join(".claude-new")).unwrap();
+    h.write(".claude-work/.claude.json", "{}");
+    h.write(".claude-old.bak/.claude.json", "{}");
+    fs::set_permissions(
+        h.0.join(".claude.json"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )
+    .unwrap();
+    let before = fs::read_to_string(h.0.join(".claude.json")).unwrap();
+    let o = h.podio(&["cell", "--register", "--dry-run"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(json_of(&o)["accounts"].as_array().unwrap().len(), 2);
+    let missing = json_of(&o)["not_there_yet"].to_string();
+    assert!(missing.contains(".claude-new/.claude.json"), "{missing}");
+    assert_eq!(
+        fs::read_to_string(h.0.join(".claude.json")).unwrap(),
+        before
+    );
+
+    let failed = json_of(&h.podio(&["doctor"]))["failed"].to_string();
+    assert!(
+        failed.contains("exec tool registered in .claude\""),
+        "an old copy isn't this tool: {failed}"
+    );
+    assert!(h.podio(&["cell", "--register"]).status.success());
+    let text = fs::read_to_string(h.0.join(".claude.json")).unwrap();
+    let v: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(v["mcpServers"]["cell"]["args"], serde_json::json!(["cell"]));
+    assert_eq!(v["mcpServers"]["x"]["command"], "y");
+    assert!(text.find("zeta") < text.find("alpha"), "order kept: {text}");
+    let mode =
+        std::os::unix::fs::MetadataExt::mode(&fs::metadata(h.0.join(".claude.json")).unwrap());
+    assert_eq!(mode & 0o777, 0o600);
+    assert_eq!(
+        fs::read_to_string(h.0.join(".claude-old.bak/.claude.json")).unwrap(),
+        "{}"
+    );
+    let failed = json_of(&h.podio(&["doctor"]))["failed"].to_string();
+    assert!(!failed.contains("exec tool registered"), "{failed}");
+    let again = json_of(&h.podio(&["cell", "--register"]));
+    assert_eq!(again["accounts"][0]["changed"], false, "{again}");
+}
+
+#[test]
+fn a_terminated_cell_starts_nothing_more() {
+    if Command::new("node").arg("--version").output().is_err() {
+        eprintln!("skipped: no node");
+        return;
+    }
+    let h = Home::new();
+    let after = h.0.join("after");
+    let code = format!(
+        "// @exec: {{\"yield_time_ms\": 300}}\ntry {{ await tools.sh('sleep 20'); }} catch (e) {{}}\ntry {{ await tools.sh('touch {}'); }} catch (e) {{ text(e.outcome); }}",
+        after.display()
+    );
+    let call = |id: u32, name: &str, args: Value| json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": args}});
+    let mut child = Command::new("node")
+        .args(["--input-type=module", "-e"])
+        .arg(
+            fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../kit/cell.mjs"))
+                .unwrap(),
+        )
+        .env("HOME", &h.0)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut to = child.stdin.take().unwrap();
+    let mut from = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut ask = |v: Value| -> String {
+        use std::io::{BufRead, Write};
+        writeln!(to, "{v}").unwrap();
+        let mut line = String::new();
+        from.read_line(&mut line).unwrap();
+        line
+    };
+    let started = ask(call(1, "exec", json!({"code": code})));
+    assert!(started.contains("c1"), "{started}");
+    let stopped = ask(call(2, "wait", json!({"cell_id": "c1", "terminate": true})));
+    assert!(stopped.contains("terminated"), "{stopped}");
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    assert!(!after.exists(), "the next command never ran");
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// What a cell server answers to each of `asks`, in order.
+fn cell_answers(home: &Home, asks: &[Value]) -> Vec<Value> {
+    cell_answers_as(home, "t-one", asks)
+}
+
+fn cell_answers_as(home: &Home, thread: &str, asks: &[Value]) -> Vec<Value> {
+    use std::io::{BufRead, Write};
+    let mut child = Command::new("node")
+        .args(["--input-type=module", "-e"])
+        .arg(
+            fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../kit/cell.mjs"))
+                .unwrap(),
+        )
+        .env("HOME", &home.0)
+        .env("PODIO_STATE_ROOT", home.0.join("state"))
+        .env("T3CODE_THREAD_ID", thread)
+        .env_remove("CLAUDE_CODE_SESSION_ID")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut to = child.stdin.take().unwrap();
+    let mut from = std::io::BufReader::new(child.stdout.take().unwrap());
+    let out = asks
+        .iter()
+        .map(|v| {
+            writeln!(to, "{v}").unwrap();
+            let mut line = String::new();
+            from.read_line(&mut line).unwrap();
+            serde_json::from_str(&line).unwrap()
+        })
+        .collect();
+    let _ = child.kill();
+    let _ = child.wait();
+    out
+}
+
+#[test]
+fn claude_loads_the_cell_from_the_start_and_sees_all_of_what_it_says() {
+    if Command::new("node").arg("--version").output().is_err() {
+        eprintln!("skipped: no node");
+        return;
+    }
+    let a = cell_answers(
+        &Home::new(),
+        &[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+        ],
+    );
+    // Claude Code cuts what loads at the start of a session at this many characters.
+    let fits = |v: &Value| (1..=4096).contains(&v.as_str().unwrap().chars().count());
+    assert!(fits(&a[0]["result"]["instructions"]), "{}", a[0]);
+    for t in a[1]["result"]["tools"].as_array().unwrap() {
+        assert_eq!(t["_meta"]["anthropic/alwaysLoad"], true, "{t}");
+        assert!(fits(&t["description"]), "{t}");
+    }
+}
+
+#[test]
+fn a_retry_makes_only_the_calls_that_failed() {
+    if Command::new("node").arg("--version").output().is_err() {
+        eprintln!("skipped: no node");
+        return;
+    }
+    let h = Home::new();
+    let dir = h.0.display().to_string();
+    // Ten calls that leave a mark each; the seventh fails until `ready` is there. One times out.
+    let code = format!(
+        r#"const r = await Promise.allSettled([...Array(10).keys()].map((i) => tools.sh({{ cwd: "{dir}", command: `echo ${{i}} >> made; [ ${{i}} != 7 ] || [ -e ready ]` }})));
+text(r.map((x) => x.value.code).join(""));
+try {{ await tools.sh({{ cwd: "{dir}", command: "echo slow >> made; sleep 5", timeout_ms: 200 }}); }} catch (e) {{ text(e.outcome); }}
+if (r.some((x) => x.value.code)) throw new Error("one failed");"#
+    );
+    let call = |id: u32, name: &str, args: Value| json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": args}});
+    let ready = json!({"code": format!("await tools.sh('touch {dir}/ready')")});
+    let a = cell_answers(
+        &h,
+        &[
+            call(1, "exec", json!({"code": code, "title": "ten marks"})),
+            call(2, "exec", ready),
+            call(3, "retry", json!({"cell_id": "c1"})),
+            call(4, "retry", json!({"cell_id": "c3", "unknown_too": true})),
+            call(5, "retry", json!({"cell_id": "c99"})),
+        ],
+    );
+    let said = |i: usize| {
+        a[i]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert!(
+        said(0).starts_with("0000000100\nunknown") && said(0).contains("retry with cell_id"),
+        "{}",
+        said(0)
+    );
+    assert_eq!(a[0]["result"]["isError"], true);
+    assert!(said(2).starts_with("0000000000\nunknown"), "{}", said(2));
+    assert_eq!(a[4]["result"]["isError"], true, "{}", a[4]);
+    let made = fs::read_to_string(h.0.join("made")).unwrap();
+    let times = |w: &str| made.lines().filter(|l| *l == w).count();
+    assert_eq!(
+        (times("7"), times("3")),
+        (2, 1),
+        "only the failed one ran again: {made}"
+    );
+    assert_eq!(times("slow"), 2, "the unknown one only when asked: {made}");
+
+    // Another server, as after a restart, finds the first run by its full id.
+    let runs = json_of(&h.podio(&["cell", "--runs"]));
+    let first = runs
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["title"] == "ten marks" && r["retry_of"].is_null())
+        .unwrap();
+    assert_eq!(
+        (&first["calls"], &first["failed"]),
+        (&json!(11), &json!(2)),
+        "{first}"
+    );
+    let id = first["run"].as_str().unwrap();
+    let retry = [call(1, "retry", json!({"cell_id": id}))];
+    let other = cell_answers_as(&h, "t-two", &retry);
+    assert!(
+        other[0].to_string().contains("another thread"),
+        "{}",
+        other[0]
+    );
+    let again = cell_answers(&h, &retry);
+    let nameless = [
+        call(
+            1,
+            "exec",
+            json!({"code": "await tools.sh('exit 1')", "title": "nameless"}),
+        ),
+        call(2, "retry", json!({"cell_id": "c1"})),
+    ];
+    let own = cell_answers_as(&h, "", &nameless);
+    assert_eq!(own[1]["result"]["isError"], false, "{}", own[1]);
+    let runs = json_of(&h.podio(&["cell", "--runs"]));
+    let theirs = runs
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["title"] == "nameless")
+        .unwrap();
+    let other = cell_answers_as(
+        &h,
+        "",
+        &[call(1, "retry", json!({"cell_id": theirs["run"]}))],
+    );
+    assert!(
+        other[0].to_string().contains("another thread"),
+        "{}",
+        other[0]
+    );
+    assert!(again[0].to_string().contains("0000000000"), "{}", again[0]);
+    let after = fs::read_to_string(h.0.join("made")).unwrap();
+    assert_eq!(
+        after,
+        format!("{made}7\n"),
+        "what worked is answered from the record"
+    );
+
+    let full = json_of(&h.podio(&["cell", "--runs", id]));
+    assert_eq!(full["source"], code);
+    assert_eq!(full["calls"][7]["outcome"], "exit 1", "{full}");
+    assert_eq!(full["calls"][10]["outcome"], "unknown", "{full}");
+    assert!(!h.podio(&["cell", "--runs", "../../x"]).status.success());
+}
+
+#[test]
+fn a_cells_commands_run_the_shells_startup_file_once() {
+    if Command::new("node").arg("--version").output().is_err() {
+        eprintln!("skipped: no node");
+        return;
+    }
+    let h = Home::new();
+    h.write(
+        ".bashrc",
+        "echo ran >> \"$HOME/startups\"\nexport PATH=\"$HOME/mine:$PATH\"\n",
+    );
+    let code = "const r = await Promise.all([...Array(40)].map(() => tools.sh('echo $PATH'))); text(r.every((x) => x.stdout.includes('/mine:')))";
+    let a = cell_answers(
+        &h,
+        &[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "exec", "arguments": {"code": code}}}),
+        ],
+    );
+    assert_eq!(a[0]["result"]["content"][0]["text"], "true", "{}", a[0]);
+    let ran = fs::read_to_string(h.0.join("startups")).unwrap();
+    assert_eq!(ran.lines().count(), 1, "{ran}");
+}
+
+#[test]
+fn a_cell_edits_a_file_only_when_each_text_is_there_once() {
+    if Command::new("node").arg("--version").output().is_err() {
+        eprintln!("skipped: no node");
+        return;
+    }
+    let h = Home::new();
+    let filler = "é".repeat(100_000);
+    h.write("a.txt", &format!("one two two {filler}\n"));
+    let path = h.0.join("a.txt").display().to_string();
+    let edit = |id: u32, edits: Value| {
+        let code = format!(
+            "text(await tools.edit({}));",
+            json!({"path": path, "edits": edits})
+        );
+        json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "exec", "arguments": {"code": code}}})
+    };
+    let a = cell_answers(
+        &h,
+        &[
+            edit(
+                1,
+                json!([{"old": "one", "new": "1"}, {"old": "two", "new": "2"}]),
+            ),
+            edit(
+                2,
+                json!([{"old": "one", "new": "$& 1"}, {"old": "two two", "new": "2"}]),
+            ),
+        ],
+    );
+    assert_eq!(a[0]["result"]["isError"], true, "{}", a[0]);
+    assert!(a[0].to_string().contains("found 2 times"), "{}", a[0]);
+    assert_eq!(a[1]["result"]["isError"], false, "{}", a[1]);
+    let now = fs::read_to_string(h.0.join("a.txt")).unwrap();
+    let head: String = now.chars().take(20).collect();
+    assert!(now == format!("$& 1 2 {filler}\n"), "{head}");
+    let left = fs::read_dir(&h.0).unwrap().flatten();
+    let left: Vec<_> = left
+        .map(|e| e.file_name())
+        .filter(|n| n.to_string_lossy().contains(".podio-"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+#[test]
+fn doctor_runs_a_cell_rather_than_trusting_the_config() {
+    if Command::new("node").arg("--version").output().is_err() {
+        eprintln!("skipped: no node");
+        return;
+    }
+    let h = Home::new();
+    let failed = || json_of(&h.podio(&["doctor"]))["failed"].to_string();
+    h.write(".claude.json", "{}");
+    h.write(".local/bin/podio", "#!/bin/sh\n");
+    fs::set_permissions(
+        h.0.join(".local/bin/podio"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    assert!(failed().contains("ran no cell"), "{}", failed());
+    let real = format!("#!/bin/sh\nexec '{}' \"$@\"\n", env!("CARGO_BIN_EXE_podio"));
+    h.write(".local/bin/podio", &real);
+    assert!(!failed().contains("code mode runs a cell"), "{}", failed());
 }

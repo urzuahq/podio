@@ -13,7 +13,9 @@ pub(crate) struct Args {
     /// List without marking anything read.
     #[arg(long)]
     pub peek: bool,
-    /// When central last pulled, and your own unread messages.
+    /// When central last pulled; how many messages you sent central hasn't read yet
+    /// (`your_unread`); and, for a domain or task, the last messages sent to you (`to_you`). A
+    /// domain has no inbox: messages to it are delivered into its thread.
     #[arg(long)]
     status: bool,
     /// List recent items, read or not.
@@ -27,8 +29,11 @@ fn meta_or(st: &State, key: &str, default: Value) -> Value {
     st.meta.get(key).cloned().unwrap_or(default)
 }
 
-fn status(st: &State, me: &Actor) -> Result<Value> {
-    let me = me.to_string();
+/// How many of the latest messages addressed to a domain or task `--status` lists.
+const TO_YOU: usize = 10;
+
+fn status(st: &State, me_actor: &Actor) -> Result<Value> {
+    let me = me_actor.to_string();
     let w = expiry::window(st)?;
     let now = super::time::now();
     let mine: Vec<&Value> = st
@@ -50,6 +55,34 @@ fn status(st: &State, me: &Actor) -> Result<Value> {
     o.insert("idle".into(), truthy(st.meta.get("idle_since")).into());
     o.insert("idle_since".into(), meta_or(st, "idle_since", Value::Null));
     o.insert("your_unread".into(), mine.len().into());
+    if let Actor::Domain(name) | Actor::Task(name) = me_actor {
+        let mut to_you: Vec<Value> = st
+            .list(Collection::Messages)
+            .iter()
+            .filter(|m| m.get("to").and_then(Value::as_str) == Some(name.as_str()))
+            .map(|m| {
+                let mut x = Map::new();
+                for k in [
+                    "id",
+                    "from",
+                    "kind",
+                    "ref",
+                    "sent",
+                    "delivered",
+                    "delivered_at",
+                    "summary",
+                ] {
+                    if let Some(v) = m.get(k) {
+                        x.insert(k.into(), v.clone());
+                    }
+                }
+                Value::Object(x)
+            })
+            .collect();
+        let keep = to_you.len().saturating_sub(TO_YOU);
+        to_you.drain(..keep);
+        o.insert("to_you".into(), Value::Array(to_you));
+    }
     o.insert(
         "your_oldest_unread".into(),
         mine.first()

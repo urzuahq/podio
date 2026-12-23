@@ -13,6 +13,7 @@ use crate::records::common::{dumps, repr};
 
 const TIERS: [&str; 4] = ["central", "domain", "deploy", "host"];
 const PROFILES_KEY: &str = "PROMPT_PROFILES";
+const DEFAULT_PROFILES: [&str; 2] = ["code", GARITA];
 pub(crate) const MARK_NEEDLE: &str = "orch-prompt";
 
 /// `s` with an HTML comment opener and the launch mark's word broken, for any text a message
@@ -21,7 +22,7 @@ pub(crate) fn defang(s: &str) -> String {
     s.replace("<!--", "<!- -")
         .replace(MARK_NEEDLE, "orch prompt")
 }
-const PROFILES_DESC: &str = "comma list of prompt profiles appended to the core, from orchestration/prompt-profiles/ (absent means \"code\"; \"\" or \"none\" means core only)";
+const PROFILES_DESC: &str = "comma list of prompt profiles: code (appended to central's prompt), garita (the repos run garita for risk classes), or a file in the kit's prompt-profiles/ (absent means \"code,garita\"; \"\" or \"none\" means core only)";
 const RELOADED: &str = "Your standing instructions, re-loaded from the orchestration kit. They override anything older in this conversation.\n\n";
 
 #[derive(clap::Subcommand)]
@@ -118,8 +119,17 @@ pub(crate) fn run(cmd: Cmd) -> ExitCode {
 /// The hook's stdout for one `SessionStart` input, or `None` when there is nothing to re-load.
 pub(crate) fn hook(input: &str) -> Result<Option<String>, String> {
     let data: Value = serde_json::from_str(input).map_err(|e| format!("hook input: {e}"))?;
+    let thread = std::env::var("T3CODE_THREAD_ID").unwrap_or_default();
     if data.get("source").and_then(Value::as_str) == Some("startup") {
-        return Ok(None);
+        // A new session in a thread that already ran, such as a switch of provider instance,
+        // reloads from the thread's marks file. Message text can't write that file, so the reason
+        // startup is skipped (a first message anyone may have sent) doesn't hold for it. A
+        // startup with no marks file, or the first session of a thread podio launch just
+        // started (its first message carries the prompt), stays silent.
+        if thread.is_empty() || just_launched(&thread) {
+            return Ok(None);
+        }
+        return marks_file_mark(&thread).map_or(Ok(None), |mark| reload(mark).map(Some));
     }
     let transcript = data
         .get("transcript_path")
@@ -134,7 +144,6 @@ pub(crate) fn hook(input: &str) -> Result<Option<String>, String> {
             break;
         }
     }
-    let thread = std::env::var("T3CODE_THREAD_ID").unwrap_or_default();
     // In a T3 thread any message may be agent-sent, so only its marks file names it.
     let mark = if thread.is_empty() {
         found
@@ -144,6 +153,31 @@ pub(crate) fn hook(input: &str) -> Result<Option<String>, String> {
     let Some(mark) = mark else {
         return Ok((!thread.is_empty()).then(|| context(NO_MARK)));
     };
+    reload(mark).map(Some)
+}
+
+/// How long after `podio launch` writes a thread's mark its first session may still be starting.
+const LAUNCH_SETTLES_S: i64 = 300;
+
+/// Whether `podio launch` started this thread moments ago, as opposed to adopting it or a
+/// session starting again later in its life.
+fn just_launched(thread: &str) -> bool {
+    let Some(m) = crate::skill::thread_marks(thread) else {
+        return false;
+    };
+    if m.get("adopted") == Some(&Value::Bool(true)) {
+        return false;
+    }
+    m.get("at")
+        .and_then(Value::as_str)
+        .and_then(crate::records::clock::parse)
+        // An `at` in the future (a clock stepped back, a hand-written mark) counts as not just
+        // launched, so it can never hold reloads off for good.
+        .is_some_and(|at| (0..LAUNCH_SETTLES_S).contains(&(crate::records::clock::now_secs() - at)))
+}
+
+/// The hook's output for a mark: the tier's prompt rendered again, or why it was refused.
+fn reload(mark: Mark) -> Result<String, String> {
     let skilled = mark.skill.is_some();
     let rendered = match mark.skill {
         None => render_with(&mark.tier, Some(&mark.vars), false, None),
@@ -162,7 +196,7 @@ pub(crate) fn hook(input: &str) -> Result<Option<String>, String> {
             return Err(e);
         }
     };
-    Ok(Some(context(&prompt)))
+    Ok(context(&prompt))
 }
 
 const NO_MARK: &str = "podio found no launch mark for this thread, in its first message or its marks file, so no standing instructions were re-loaded.\n";
@@ -444,9 +478,15 @@ fn placeholders(tier: &str, skill: Option<&str>) -> Result<String, String> {
         .transpose()?
         .map(|s| s.charter());
     keys(
-        &tier_text(&kit()?, tier, &["code".to_string()], charter.as_deref())?,
+        &tier_text(
+            crate::paths::kit().as_deref(),
+            tier,
+            &DEFAULT_PROFILES.map(str::to_string),
+            charter.as_deref(),
+        )?,
         &mut out,
     )?;
+    out.retain(|(k, _)| conditions(&[]).iter().all(|(c, _)| c != k));
     if out.is_empty() {
         return Ok("{}".into());
     }
@@ -477,13 +517,60 @@ fn read(path: &Path) -> Result<String, String> {
     std::fs::read_to_string(path).map_err(|e| format!("can't read {}: {e}", path.display()))
 }
 
-fn kit() -> Result<PathBuf, String> {
-    crate::paths::kit().ok_or_else(|| "no kit: set PODIO_KIT or HOME".to_string())
+/// The core prompts podio ships, by their path in a kit: what a thread gets where the operator's
+/// kit has no file of that name.
+const BUILT_IN: [(&str, &str); 7] = [
+    ("central.md", include_str!("../../../kit/central.md")),
+    ("domain.md", include_str!("../../../kit/domain.md")),
+    ("deploy.md", include_str!("../../../kit/deploy.md")),
+    ("host.md", include_str!("../../../kit/host.md")),
+    ("handoff.md", include_str!("../../../kit/handoff.md")),
+    ("common.md", include_str!("../../../kit/common.md")),
+    (
+        "prompt-profiles/code.md",
+        include_str!("../../../kit/prompt-profiles/code.md"),
+    ),
+];
+
+/// A core prompt: the kit's `<name>.md` when it has one, else the built-in one, then the kit's
+/// `<name>.local.md`, which adds the operator's own rules without copying the whole file. A kit
+/// file that is there but can't be read is an error, never a silent fall back to the default.
+fn core(kit: Option<&Path>, rel: &str) -> Result<String, String> {
+    let there = |p: &PathBuf| p.symlink_metadata().is_ok();
+    let own = kit.map(|k| k.join(rel)).filter(there);
+    let mut text = match (&own, BUILT_IN.iter().find(|(n, _)| *n == rel)) {
+        (Some(p), _) => read(p)?,
+        (None, Some((_, t))) => (*t).to_string(),
+        (None, None) => return Err(format!("no prompt {rel}: not in the kit, and not built in")),
+    };
+    let local = rel.strip_suffix(".md").unwrap_or(rel);
+    if let Some(p) = kit
+        .map(|k| k.join(format!("{local}.local.md")))
+        .filter(there)
+    {
+        text.truncate(text.trim_end().len());
+        text.push_str("\n\n");
+        text.push_str(&read(&p)?);
+    }
+    Ok(text)
 }
 
-fn profiles_of(kit: &Path, vars: &Map<String, Value>) -> Result<Vec<String>, String> {
+/// The profile that says repos run garita for risk classes. It has no file: it keeps the
+/// `IF GARITA` text of every tier and drops the `IF NO GARITA` text.
+const GARITA: &str = "garita";
+
+/// The block conditions the profiles decide, which no vars file needs to set.
+fn conditions(profiles: &[String]) -> [(&'static str, Value); 2] {
+    let on = profiles.iter().any(|p| p == GARITA);
+    [
+        ("IF GARITA", Value::Bool(on)),
+        ("IF NO GARITA", Value::Bool(!on)),
+    ]
+}
+
+fn profiles_of(kit: Option<&Path>, vars: &Map<String, Value>) -> Result<Vec<String>, String> {
     let raw = match vars.get(PROFILES_KEY) {
-        None => "code".to_string(),
+        None => DEFAULT_PROFILES.join(","),
         Some(Value::Null | Value::Bool(false)) => String::new(),
         Some(v) => py_str(v),
     };
@@ -493,22 +580,35 @@ fn profiles_of(kit: &Path, vars: &Map<String, Value>) -> Result<Vec<String>, Str
         .filter(|n| !n.is_empty() && *n != "none")
         .map(str::to_string)
         .collect();
-    let dir = kit.join("prompt-profiles");
+    let dir = kit.map(|k| k.join("prompt-profiles"));
+    let built_in = |n: &str| {
+        let rel = format!("prompt-profiles/{n}.md");
+        BUILT_IN.iter().any(|(b, _)| *b == rel)
+    };
     for n in &names {
-        if !dir.join(format!("{n}.md")).is_file() {
-            let mut known: Vec<String> = std::fs::read_dir(&dir)
+        if n == GARITA {
+            continue;
+        }
+        let own = dir.as_ref().map(|d| d.join(format!("{n}.md")));
+        if !built_in(n) && !own.is_some_and(|p| p.is_file()) {
+            let mut known: Vec<String> = dir
+                .as_ref()
+                .and_then(|d| std::fs::read_dir(d).ok())
                 .map(|rd| {
                     rd.filter_map(Result::ok)
                         .filter_map(|e| {
                             e.file_name()
                                 .to_str()
                                 .and_then(|f| f.strip_suffix(".md"))
+                                .filter(|f| !f.ends_with(".local"))
                                 .map(str::to_string)
                         })
                         .collect()
                 })
                 .unwrap_or_default();
+            known.extend(DEFAULT_PROFILES.map(str::to_string));
             known.sort();
+            known.dedup();
             return Err(format!(
                 "unknown prompt profile {}; one of {}",
                 repr(n),
@@ -519,14 +619,24 @@ fn profiles_of(kit: &Path, vars: &Map<String, Value>) -> Result<Vec<String>, Str
     Ok(names)
 }
 
+/// A tier's unfilled text with the default profile, as a launch without a skill assembles it.
+pub(crate) fn tier_source(tier: &str) -> Result<String, String> {
+    tier_text(
+        crate::paths::kit().as_deref(),
+        tier,
+        &DEFAULT_PROFILES.map(str::to_string),
+        None,
+    )
+}
+
 fn tier_text(
-    kit: &Path,
+    kit: Option<&Path>,
     tier: &str,
     profiles: &[String],
     charter: Option<&str>,
 ) -> Result<String, String> {
     if tier == "handoff" {
-        return read(&kit.join("handoff.md"));
+        return core(kit, "handoff.md");
     }
     if tier == "steward" {
         return Err(
@@ -541,13 +651,11 @@ fn tier_text(
             TIERS.join(", ")
         ));
     }
-    let mut text = read(&kit.join(format!("{tier}.md")))?
-        .trim_end()
-        .to_string();
+    let mut text = core(kit, &format!("{tier}.md"))?.trim_end().to_string();
     text.push_str("\n\n");
     if tier == "central" {
-        for n in profiles {
-            text.push_str(read(&kit.join("prompt-profiles").join(format!("{n}.md")))?.trim_end());
+        for n in profiles.iter().filter(|n| *n != GARITA) {
+            text.push_str(core(kit, &format!("prompt-profiles/{n}.md"))?.trim_end());
             text.push_str("\n\n");
         }
     }
@@ -555,7 +663,7 @@ fn tier_text(
         text.push_str(c.trim_end());
         text.push_str("\n\n");
     }
-    text.push_str(&read(&kit.join("common.md"))?);
+    text.push_str(&core(kit, "common.md")?);
     Ok(text)
 }
 
@@ -630,7 +738,7 @@ pub(crate) fn render_with(
     allow_unfilled: bool,
     want: Option<&Want>,
 ) -> Result<String, String> {
-    let kit = kit()?;
+    let kit = crate::paths::kit();
     let vars_text = match vars_path {
         None | Some("") => None,
         Some("-") => {
@@ -642,7 +750,7 @@ pub(crate) fn render_with(
         }
         Some(p) => Some(read(Path::new(p))?),
     };
-    let vars: Map<String, Value> = match (&vars_text, vars_path) {
+    let mut vars: Map<String, Value> = match (&vars_text, vars_path) {
         (Some(text), Some(p)) => {
             match serde_json::from_str(text).map_err(|e| format!("{p}: {e}"))? {
                 Value::Object(m) => m,
@@ -672,7 +780,22 @@ pub(crate) fn render_with(
         None => None,
     };
     let charter = skill.as_ref().map(crate::skill::Skill::charter);
-    let mut text = tier_text(&kit, tier, &profiles_of(&kit, &vars)?, charter.as_deref())?;
+    // A domain's SCOPE is its store's name, which its launch folder already says. Vars files
+    // written before the prompt had that slot don't set it, and their threads must still reload.
+    if tier == "domain" && !vars.contains_key("SCOPE") {
+        let scope = vars_path
+            .map(Path::new)
+            .filter(|p| crate::skill::vars_in_launch_folder(p, None))
+            .and_then(|p| p.parent()?.file_name()?.to_str());
+        if let Some(scope) = scope {
+            vars.insert("SCOPE".into(), json!(scope));
+        }
+    }
+    let profiles = profiles_of(kit.as_deref(), &vars)?;
+    for (k, v) in conditions(&profiles) {
+        vars.insert(k.into(), v);
+    }
+    let mut text = tier_text(kit.as_deref(), tier, &profiles, charter.as_deref())?;
     if let Some(rules) = &rules {
         text.push_str("\n\n# This scope's rules\n\nThese add to the rules above and win where they conflict.\n\n");
         text.push_str(rules);

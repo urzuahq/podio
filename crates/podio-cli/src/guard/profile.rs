@@ -30,8 +30,15 @@ pub(super) struct Profile {
 }
 
 impl Profile {
-    pub(super) fn enforces(&self) -> bool {
+    /// Whether a call that breaks `rule` is refused: the whole profile enforces, or its `enforce`
+    /// list names the rule.
+    pub(super) fn enforces(&self, rule: &str) -> bool {
         self.doc.get("mode").and_then(Value::as_str) == Some("enforce")
+            || self
+                .doc
+                .get("enforce")
+                .and_then(Value::as_array)
+                .is_some_and(|a| a.iter().any(|r| r == rule))
     }
 }
 
@@ -106,6 +113,19 @@ fn py_truthy(v: Option<&Value>) -> bool {
     }
 }
 
+/// The default tool profiles: the kit's `profiles.json` when it has one, else podio's own, which
+/// only record (`mode: audit`).
+pub(super) fn kit_profiles(kit: Option<&Path>) -> Result<Map<String, Value>, String> {
+    match kit
+        .map(|k| k.join("profiles.json"))
+        .filter(|p| p.symlink_metadata().is_ok())
+    {
+        Some(p) => read_object(&p),
+        None => serde_json::from_str(include_str!("../../../../kit/profiles.json"))
+            .map_err(|e| format!("built-in profiles.json: {e}")),
+    }
+}
+
 /// The thread's profile, most general layer first: kit `*`, kit tier, scope `*`, scope tier,
 /// scope thread, then `PROFILE` in the vars file.
 pub(super) fn resolve(mark: &MarkDoc) -> Result<Profile, String> {
@@ -132,10 +152,7 @@ pub(super) fn resolve(mark: &MarkDoc) -> Result<Profile, String> {
             .map(str::to_string)
     };
     let kit = paths::kit();
-    let kit_profiles = match &kit {
-        Some(k) => read_object(&k.join("profiles.json"))?,
-        None => Map::new(),
-    };
+    let kit_profiles = kit_profiles(kit.as_deref())?;
     let local = read_object(&Path::new(&launch).join("profiles.json"))?;
     let tier = mark.tier.as_str();
     let mut doc = Map::new();
@@ -414,6 +431,11 @@ impl Hit {
     pub(super) fn is_write(&self) -> bool {
         self.rule == "write_roots"
     }
+
+    /// Something code mode is for.
+    pub(super) fn is_shell(&self) -> bool {
+        self.rule.starts_with("deny_shell.")
+    }
 }
 
 /// The first rule of `prof` this call breaks.
@@ -451,7 +473,12 @@ pub(super) fn check(data: &Value, prof: &Profile) -> Option<Hit> {
         .and_then(Value::as_str)
         .filter(|c| !c.is_empty())?;
     let mut hosts: Option<String> = None;
-    for (rule, rx) in doc.get("deny_bash").and_then(Value::as_object)? {
+    let rules = |k: &'static str| {
+        let of = doc.get(k).and_then(Value::as_object).into_iter().flatten();
+        of.map(move |(rule, rx)| (k, rule, rx))
+    };
+    let shell = (tool == "Bash").then(|| rules("deny_shell"));
+    for (list, rule, rx) in rules("deny_bash").chain(shell.into_iter().flatten()) {
         let Some(rx) = rx.as_str() else { continue };
         let rx = if rx.contains("{production_hosts}") {
             rx.replace(
@@ -466,7 +493,7 @@ pub(super) fn check(data: &Value, prof: &Profile) -> Option<Hit> {
         };
         if re.is_match(cmd).unwrap_or(false) {
             return Some(Hit {
-                rule: format!("deny_bash.{rule}"),
+                rule: format!("{list}.{rule}"),
                 what: cmd.into(),
             });
         }
@@ -510,6 +537,38 @@ mod tests {
         assert!(!fnmatch("a", "[!a]"));
         assert!(fnmatch("[x", "[x"));
         assert!(!fnmatch("Edit", "edit"));
+    }
+
+    #[test]
+    fn a_one_off_script_is_told_from_a_projects_own() {
+        let doc = kit_profiles(None).unwrap();
+        let rx = doc["*"]["deny_shell"]["one-off-script"].as_str().unwrap();
+        let re = fancy_regex::Regex::new(rx).unwrap();
+        for hit in [
+            "python3 - <<'E'\nprint(1)\nE",
+            "cd x && python3 <<E",
+            "curl -s u | python3 -c 'import json'",
+            "python3 -I - a b < f",
+            "ssh box \"python3 -c 'x'\"",
+            "/usr/bin/python3.12 -Ic \"x\"",
+            "node -e 'x'",
+            "node --input-type=module -e \"x\"",
+            "cat > /tmp/a.py; python3 /tmp/a.py",
+        ] {
+            assert!(re.is_match(hit).unwrap(), "{hit}");
+        }
+        for ok in [
+            "python3 scripts/validate.py",
+            "python3 -m pytest tests",
+            "python3 -m json.tool /tmp/a.json",
+            "node --check page.js",
+            "node -c page.js",
+            "node server.mjs -p 80",
+            "pip install python-dateutil",
+            "cargo test -p podio-cli",
+        ] {
+            assert!(!re.is_match(ok).unwrap(), "{ok}");
+        }
     }
 
     #[test]

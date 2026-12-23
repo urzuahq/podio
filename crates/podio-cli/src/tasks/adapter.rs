@@ -86,6 +86,8 @@ impl Refusal {
         self.track_record().or_else(|| {
             [
                 review::REVIEWER_BELOW_FLOOR,
+                review::FLOOR_UNKNOWN,
+                review::MARKET_UNREACHABLE,
                 PAYOUT_MISMATCH,
                 "over_cap",
                 "over_budget",
@@ -209,6 +211,7 @@ fn check(verb: Verb, v: &Value) -> Result<(), String> {
             }
             match obj.get("reviewer_trust") {
                 None | Some(Value::Null) => Ok(()),
+                Some(t) if review::ReviewerTrust::unread(t).is_some() => Ok(()),
                 Some(t) => review::ReviewerTrust::from_value(t).map(|_| ()),
             }
         }

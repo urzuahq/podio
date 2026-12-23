@@ -34,13 +34,16 @@ regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+zeroize.workspace = true
 shlex.workspace = true
 tokio.workspace = true
 webauthn-rs.workspace = true
+webauthn-rs-core.workspace = true
+ed25519-dalek.workspace = true
 yaml_serde.workspace = true
 
 [dev-dependencies]
-ed25519-dalek.workspace = true
+rusqlite.workspace = true
 sha2.workspace = true
 webauthn-authenticator-rs.workspace = true
 

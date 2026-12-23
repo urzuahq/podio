@@ -2,8 +2,9 @@
 //! a passkey, and takes the page's actions.
 
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
 use std::time::Duration;
 
 use podio_state::State;
@@ -17,15 +18,27 @@ use crate::settings::{self, Span};
 
 mod accept;
 mod actions;
+mod allow;
+mod apply_judge;
+mod approvals;
+mod attention;
 pub(crate) mod auth;
+pub(crate) mod broker;
+pub(crate) mod envelope;
 mod gates;
+mod github_app;
 mod http;
+mod inbox;
+pub(crate) mod isolated;
+mod kit;
 mod merge;
 pub(crate) mod merge_gh;
 mod merge_html;
+mod queue;
 mod render;
 mod security;
 mod status;
+mod tabs;
 
 #[derive(clap::Args, Debug)]
 pub(crate) struct Args {
@@ -38,6 +51,19 @@ pub(crate) struct Args {
     /// hosts (and 127.0.0.1) are answered.
     #[arg(long, value_name = "URL", required = true)]
     origin: Vec<String>,
+    /// Another scope to serve as a tab beside the first; repeat for more. Each tab answers at
+    /// `/s/<scope>` and acts only in its own store.
+    #[arg(long = "tab", value_name = "SCOPE")]
+    tabs: Vec<String>,
+    /// Serve as the isolated page `/etc/podio-page/page.json` records: refuse to start unless
+    /// nothing it trusts can be changed by anyone but root or its own user, then run tools only
+    /// from root-owned directories and work only in its own clones (spec/page.md).
+    #[arg(long)]
+    isolated: bool,
+    /// Reach every scope through its page broker, `<DIR>/<scope>/page.sock`, never opening a
+    /// store (spec/page.md, The broker).
+    #[arg(long, value_name = "DIR")]
+    broker: Option<PathBuf>,
 }
 
 /// One built page: its cards document and a version that changes with its content.
@@ -58,6 +84,10 @@ pub(crate) struct App {
     pub port: u16,
     pub origins: Vec<auth::Site>,
     pub auth: auth::Auth,
+    /// The key the page signs each accepted action with (spec/page.md, Signed page actions).
+    pub page_key: Arc<envelope::PageKey>,
+    /// Where this page publishes its public keys.
+    pub public_dir: PathBuf,
     pub snap: RwLock<Snap>,
     pub changed: tokio::sync::watch::Sender<String>,
     cache: Mutex<LiveCache>,
@@ -67,6 +97,8 @@ pub(crate) struct App {
     accept_checks: Mutex<HashMap<String, CardCheck>>,
     budget: Mutex<Option<(i64, Option<f64>)>>,
     tries: Mutex<HashMap<String, LastTry>>,
+    /// Every tab of a page that serves several scopes, this one included; unset for one scope.
+    tabs: OnceLock<Vec<Weak<App>>>,
 }
 
 /// A failed Accept or Apply click, shown on its card while the head and config it ran against
@@ -321,6 +353,9 @@ impl App {
     /// Whether the read token's rate limit is under `build.github_reserve_percent`, read at most
     /// once a minute; an unreadable limit doesn't pause reads.
     fn budget_low(&self, st: &State, now: i64) -> bool {
+        if github::reads_limited().is_some() {
+            return true;
+        }
         let reserve = settings::resolve("build.github_reserve_percent", None, &st.meta)
             .ok()
             .and_then(|r| r.value.as_u64())
@@ -340,13 +375,17 @@ impl App {
         ratio.is_some_and(|r| r * 100.0 < reserve as f64)
     }
 
-    fn build_once(&self) -> Result<(), String> {
+    /// Builds the page and returns `page.github_every`, read from the same store snapshot.
+    fn build_once(&self) -> Result<i64, String> {
         let store = self.ctx.open_read_only()?;
         let now = clock::now_secs();
         let (mut doc, status, headline, every, paused) = {
             let mut cache = self.cache.lock().map_err(|_| "page cache poisoned")?;
             let st = store.read().map_err(|e| e.to_string())?;
-            let every = secs(&st, "page.github_every", 60);
+            let every = secs(&st.meta, "page.github_every", 60);
+            crate::records::ratelimit::set_write_gap(
+                u64::try_from(secs(&st.meta, "page.github_write_gap", 1)).unwrap_or(1),
+            );
             let paused = self.budget_low(&st, now);
             *cache = std::mem::take(&mut *cache).every(every);
             let mode = if paused {
@@ -354,9 +393,38 @@ impl App {
             } else {
                 Github::Cached(&mut cache)
             };
-            let doc = page::build(&store, now, mode).map_err(|e| e.to_string())?;
-            let status = crate::records::build::page_status(&st, &self.scope, now)
+            let mut doc = page::build_from(&store, &st, now, mode).map_err(|e| e.to_string())?;
+            approvals::add_costs(&st, &mut doc);
+            doc["approvals"] = Value::Array(approvals::trail(&store));
+            let mut status = crate::records::build::page_status(&st, &self.scope, now)
                 .map_err(|e| e.to_string())?;
+            let notified = store
+                .events_tail(
+                    &podio_state::EventFilter {
+                        kind_like: Some("notify.emitted"),
+                        ..Default::default()
+                    },
+                    Some(50),
+                )
+                .unwrap_or_else(|e| {
+                    if let Some(ps) = status.get_mut("problems").and_then(Value::as_array_mut) {
+                        ps.push(Value::String(format!(
+                            "can't read the notification feed: {e}"
+                        )));
+                    }
+                    Vec::new()
+                });
+            status["notified"] = Value::Array(
+                notified
+                    .into_iter()
+                    .rev()
+                    .map(|e| {
+                        let mut v = crate::records::notify::emitted(&e.payload);
+                        v["at"] = Value::String(e.ts);
+                        v
+                    })
+                    .collect(),
+            );
             let headline = st
                 .meta
                 .get("headline")
@@ -368,6 +436,9 @@ impl App {
         self.add_apply_checks(&mut doc, now, every, paused);
         self.add_accept_checks(&mut doc, now, every, paused);
         merge::add_checks(self, &mut doc, now, every, paused);
+        allow::add(self, &mut doc);
+        queue::add_reviews(&store, &mut doc);
+        tabs::scope_cards(self, &mut doc);
         let version = version_of(&doc, &status, headline.as_deref());
         let new = {
             let mut s = self.snap.write().map_err(|_| "page snapshot poisoned")?;
@@ -383,7 +454,7 @@ impl App {
         if new {
             self.changed.send_replace(version);
         }
-        Ok(())
+        Ok(every)
     }
 
     /// Rebuilds when the store changes, when GitHub is due, or when an action asks.
@@ -392,22 +463,18 @@ impl App {
         std::thread::spawn(move || {
             let mut seen = None;
             let mut last = 0;
+            let mut every = 60;
             loop {
                 let marker = app
                     .ctx
                     .open_read_only()
                     .ok()
                     .and_then(|s| Some((s.version().ok()?, s.last_event_id().ok()?)));
-                let every = app
-                    .ctx
-                    .open_read_only()
-                    .ok()
-                    .and_then(|s| s.read().ok())
-                    .map_or(60, |st| secs(&st, "page.github_every", 60));
                 let now = clock::now_secs();
                 if marker != seen || now - last >= every {
-                    if let Err(e) = app.build_once() {
-                        eprintln!("podio serve: can't build the page: {e}");
+                    match app.build_once() {
+                        Ok(e) => every = e,
+                        Err(e) => eprintln!("podio serve: can't build the page: {e}"),
                     }
                     seen = marker;
                     last = now;
@@ -493,7 +560,10 @@ fn hex(b: &[u8]) -> String {
 fn version_of(doc: &Value, status: &Value, headline: Option<&str>) -> String {
     let mut d = doc.clone();
     if let Some(o) = d.as_object_mut() {
+        // Times that move with the clock alone: the build's own, and the merged list's start when
+        // it trails now by a window. Neither is a change the page should reload for.
         o.remove("at");
+        o.remove("merged_since");
     }
     let mut stat = status.clone();
     if let Some(o) = stat.as_object_mut() {
@@ -507,8 +577,8 @@ fn version_of(doc: &Value, status: &Value, headline: Option<&str>) -> String {
 }
 
 /// A duration key's effective value in seconds, from the scope's config.
-pub(crate) fn secs(st: &State, name: &str, fallback: i64) -> i64 {
-    let v = settings::resolve(name, None, &st.meta)
+pub(crate) fn secs(meta: &serde_json::Map<String, Value>, name: &str, fallback: i64) -> i64 {
+    let v = settings::resolve(name, None, meta)
         .ok()
         .filter(|r| !r.invalid)
         .map_or_else(|| settings::default_value(name), |r| r.value);
@@ -553,19 +623,70 @@ pub(crate) fn run(args: Args, ctx: &Ctx) -> ExitCode {
 }
 
 fn serve(args: Args, ctx: &Ctx) -> Result<(), String> {
+    if args.isolated {
+        let install = isolated::enter()?;
+        // The isolated page opens no store: it reaches each through the broker the seal set up.
+        match (&args.broker, &install.broker_dir) {
+            (Some(b), Some(d)) if b == d => {}
+            (_, None) => {
+                return Err(
+                    "won't serve isolated: the install records no broker_dir; run podio seal again"
+                        .into(),
+                )
+            }
+            (_, Some(d)) => {
+                return Err(format!(
+                    "won't serve isolated without its brokers: pass --broker {}",
+                    d.display()
+                ))
+            }
+        }
+    }
     let mut ctx = ctx.clone();
     if let Some(s) = args.scope {
         ctx.scope = Some(s);
     }
     let scope = ctx.scope()?.to_string();
-    github::read_as_scope(&scope);
-    ctx.open_read_only()?;
+    let mut served = vec![scope.clone()];
+    for t in &args.tabs {
+        if !served.contains(t) {
+            served.push(t.clone());
+        }
+    }
+    let several = served.len() > 1;
+    let files = auth::Files::from_env().map_err(|e| e.0)?;
+    let page_key = Arc::new(envelope::PageKey::load_or_create(files.dir())?);
+    // Only the isolated page writes the install's public folder; any other publishes its own.
+    let public_dir = if args.isolated {
+        envelope::public_dir(files.dir())
+    } else {
+        files.dir().join("public")
+    };
+    publish_keys(&files, Some(&page_key), &public_dir)?;
+    if let Some(dir) = &args.broker {
+        broker::enable(dir.clone(), Arc::clone(&page_key), public_dir.clone());
+    }
+    let mut ctxs = Vec::new();
+    for s in &served {
+        if several && !tabs::valid_name(s) {
+            return Err(format!(
+                "--tab {s}: a scope name of letters, digits, '.', '_' or '-'"
+            ));
+        }
+        let mut c = ctx.clone();
+        c.scope = Some(s.clone());
+        c.open_read_only().map_err(|e| format!("{s}: {e}"))?;
+        ctxs.push(c);
+    }
+    // The read token is process-wide, so a page of several scopes reads on the machine's setting.
+    if !several {
+        github::read_as_scope(&scope);
+    }
     let origins = args
         .origin
         .iter()
         .map(|o| parse_origin(o))
         .collect::<Result<Vec<_>, _>>()?;
-    let files = auth::Files::from_env().map_err(|e| e.0)?;
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -575,13 +696,91 @@ fn serve(args: Args, ctx: &Ctx) -> Result<(), String> {
             .await
             .map_err(|e| format!("can't listen on 127.0.0.1:{}: {e}", args.port))?;
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+        let apps: Vec<Arc<App>> = ctxs
+            .into_iter()
+            .map(|c| {
+                let s = c.scope.clone().unwrap_or_default();
+                let files = if several {
+                    files.clone().for_tab(&s)
+                } else {
+                    files.clone()
+                };
+                Arc::new(App::new(
+                    c,
+                    s,
+                    port,
+                    origins.clone(),
+                    files,
+                    Arc::clone(&page_key),
+                    public_dir.clone(),
+                ))
+            })
+            .collect();
+        if several {
+            for app in &apps {
+                let _ = app.tabs.set(apps.iter().map(Arc::downgrade).collect());
+            }
+        }
+        for app in &apps {
+            let first = Arc::clone(app);
+            tokio::task::spawn_blocking(move || first.build_once())
+                .await
+                .map_err(|e| e.to_string())??;
+            app.builder();
+            merge::watch(app);
+            apply_judge::watch(app);
+        }
+        let mut hello = json!({"listening": format!("127.0.0.1:{port}"), "scope": scope});
+        if several {
+            hello["tabs"] = json!(served);
+        }
+        println!("{hello}");
+        use std::io::Write as _;
+        let _ = std::io::stdout().flush();
+        let router = if several {
+            tabs::router(&apps)
+        } else {
+            http::router(Arc::clone(&apps[0]))
+        };
+        match isolated::install().and_then(|i| i.proxy_uid) {
+            // Isolated: only the tailnet proxy's connections reach a handler.
+            Some(uid) => axum::serve(
+                isolated::ProxyOnly {
+                    inner: listener,
+                    uid,
+                    refused: 0,
+                },
+                router,
+            )
+            .await
+            .map_err(|e| format!("server stopped: {e}")),
+            // Not isolated: an isolated page always has a proxy_uid, since `refusals` requires one.
+            None => axum::serve(listener, router)
+                .await
+                .map_err(|e| format!("server stopped: {e}")),
+        }
+    })
+}
+
+impl App {
+    fn new(
+        ctx: Ctx,
+        scope: String,
+        port: u16,
+        origins: Vec<auth::Site>,
+        files: auth::Files,
+        page_key: Arc<envelope::PageKey>,
+        public_dir: PathBuf,
+    ) -> App {
         let (changed, _) = tokio::sync::watch::channel(String::new());
-        let app = Arc::new(App {
+        App {
             ctx,
-            scope: scope.clone(),
+            scope,
             port,
             origins,
             auth: auth::Auth::new(files),
+            page_key,
+            public_dir,
             snap: RwLock::new(Snap {
                 version: String::new(),
                 doc: json!({"cards": [], "merged": [], "domain_items": [], "status": "starting"}),
@@ -596,28 +795,101 @@ fn serve(args: Args, ctx: &Ctx) -> Result<(), String> {
             accept_checks: Mutex::new(HashMap::new()),
             budget: Mutex::new(None),
             tries: Mutex::new(HashMap::new()),
-        });
-        let first = Arc::clone(&app);
-        tokio::task::spawn_blocking(move || first.build_once())
-            .await
-            .map_err(|e| e.to_string())??;
-        app.builder();
-        merge::watch(&app);
-        println!(
-            "{}",
-            json!({"listening": format!("127.0.0.1:{port}"), "scope": scope})
-        );
-        use std::io::Write as _;
-        let _ = std::io::stdout().flush();
-        axum::serve(listener, http::router(app))
-            .await
-            .map_err(|e| format!("server stopped: {e}"))
-    })
+            tabs: OnceLock::new(),
+        }
+    }
+
+    /// The live tabs of a page that serves several scopes, in their served order.
+    pub(crate) fn tabs(&self) -> Option<Vec<Arc<App>>> {
+        self.tabs
+            .get()
+            .map(|t| t.iter().filter_map(Weak::upgrade).collect())
+    }
 }
 
-/// Every scope under the state root that has a store, for machine-wide announcements.
+/// Writes the page's public key (with `key`) and every enrolled passkey's to the public folder.
+pub(crate) fn publish_keys(
+    files: &auth::Files,
+    key: Option<&envelope::PageKey>,
+    dir: &Path,
+) -> Result<(), String> {
+    let passkeys = files.public_passkeys().map_err(|e| e.0)?;
+    envelope::publish(dir, key, &passkeys)
+}
+
+/// How long after its core's `at` an action may be recorded: as long as the broker lets an action
+/// go on writing, since the page records it once the action is done.
+const RECORD_SLACK: i64 = broker::MAX_ACTION;
+
+/// `podio page verify`: each `page.action` event checked against the public folder's keys.
+pub(crate) fn verify(ctx: &Ctx, since: Option<&str>, public: Option<&Path>) -> Result<(), String> {
+    let since = since
+        .map(|t| clock::parse(t).ok_or_else(|| format!("--since {t}: not an RFC 3339 time")))
+        .transpose()?;
+    let dir = match public {
+        Some(d) => d.to_path_buf(),
+        None => envelope::public_dir(auth::Files::from_env().map_err(|e| e.0)?.dir()),
+    };
+    let public = envelope::read_public(&dir);
+    let scope = ctx.scope()?.to_string();
+    let store = ctx.open_read_only()?;
+    let events = store
+        .events(Some(envelope::EVENT), 0)
+        .map_err(|e| e.to_string())?;
+    let mut seen = HashSet::new();
+    let (mut checked, mut failed) = (0, 0);
+    for e in events {
+        let p = &e.payload;
+        // Every nonce counts towards repeats, even before --since.
+        let fresh = p["nonce"]
+            .as_str()
+            .is_some_and(|n| seen.insert(n.to_string()));
+        if since.is_some_and(|s| clock::parse(&e.ts).is_some_and(|t| t < s)) {
+            continue;
+        }
+        checked += 1;
+        let page = envelope::check_page(p, &public);
+        let assertion = envelope::check_assertion(p, &public);
+        let mut problems = Vec::new();
+        // The event's actor must be the login the page signed for.
+        let by = e.actor.strip_prefix("user/");
+        if by.is_none() || by != p["login"].as_str() {
+            problems.push(format!("recorded by {}", e.actor));
+        }
+        if p["scope"].as_str() != Some(scope.as_str()) {
+            problems.push("signed for another scope".to_string());
+        }
+        if !fresh {
+            problems.push("a repeat of an earlier action".to_string());
+        }
+        let at = p["at"].as_str().and_then(clock::parse);
+        let ts = clock::parse(&e.ts);
+        if !matches!((at, ts), (Some(a), Some(t)) if t >= a - 5 && t <= a + RECORD_SLACK) {
+            problems.push("recorded at another time than signed".to_string());
+        }
+        if page != "ok" || assertion == "bad" || !problems.is_empty() {
+            failed += 1;
+        }
+        let mut line = json!({"id": e.id, "at": p["at"], "kind": p["kind"],
+            "login": p["login"], "page": page, "assertion": assertion});
+        if !problems.is_empty() {
+            line["problems"] = json!(problems);
+        }
+        println!("{line}");
+    }
+    if failed > 0 {
+        return Err(format!("{failed} of {checked} page action(s) don't verify"));
+    }
+    Ok(())
+}
+
+/// Every scope under the state root that has a store, for machine-wide announcements; for a page
+/// served through the broker, every scope it has a broker for.
 fn scopes(ctx: &Ctx) -> Vec<String> {
     let own = ctx.scope.clone().into_iter().collect::<Vec<_>>();
+    if let Some(reach) = broker::scopes() {
+        return reach;
+    }
     let Ok(path) = ctx.store_path() else {
         return own;
     };
@@ -716,7 +988,8 @@ pub(crate) fn passkeys(
                 "{actor} may not remove a passkey; the person or central does"
             ));
         }
-        let gone = files.remove(id, false).map_err(|e| e.0)?;
+        let gone = files.remove(id, None).map_err(|e| e.0)?;
+        github_app::passkey_removed(&files, &auth::short(&gone.id));
         announce_passkey(ctx, &gone, Some(&actor.to_string()), "page.passkey_removed");
         println!(
             "{}",
@@ -746,6 +1019,21 @@ pub(crate) fn passkeys(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_version_moves_with_what_the_page_shows_not_with_the_clock() {
+        let status = json!({"updated": "x"});
+        let at = |t: &str| json!({"at": t, "merged_since": t, "cards": [{"id": "a"}]});
+        assert_eq!(
+            version_of(&at("2026-12-17T13:00:02+00:00"), &status, None),
+            version_of(&at("2026-12-17T13:00:03+00:00"), &status, None)
+        );
+        let other = json!({"at": "x", "merged_since": "x", "cards": [{"id": "b"}]});
+        assert_ne!(
+            version_of(&at("x"), &status, None),
+            version_of(&other, &status, None)
+        );
+    }
 
     #[test]
     fn a_last_try_shows_only_at_its_head_and_config() {

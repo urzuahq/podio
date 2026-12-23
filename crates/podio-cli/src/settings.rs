@@ -253,7 +253,7 @@ pub(crate) static KEYS: &[Key] = &[
         Kind::Window,
         "\"always\"",
         Where::Scope,
-        "how long one passkey step-up covers the session's later approvals, accepts and merges; always asks each time, the server caps it at 24h and the session's end",
+        "how long one passkey sign-in or step-up covers the session's later approvals, accepts and merges; always asks each time, the server caps it at 24h and the session's end",
     ),
     key(
         "page.github_every",
@@ -261,6 +261,13 @@ pub(crate) static KEYS: &[Key] = &[
         "\"60s\"",
         Where::Scope,
         "how often the page server re-reads GitHub for its cards",
+    ),
+    key(
+        "page.github_write_gap",
+        Kind::Duration { never: false },
+        "\"1s\"",
+        Where::Scope,
+        "the least time between two GitHub writes the page server makes; they go one at a time (other podio commands aren't paced)",
     ),
     key(
         "messages.expire_after",
@@ -920,7 +927,7 @@ pub(crate) static KEYS: &[Key] = &[
         Kind::Integer { min: 1, max: 64 },
         "8",
         Where::Scope,
-        "how many PRs a build reads from GitHub at once",
+        "how many GitHub queries (50 PRs each) a build runs at once",
     ),
     key(
         "skills.<name>.pin",
@@ -935,6 +942,58 @@ pub(crate) static KEYS: &[Key] = &[
         "\"24h\"",
         Where::Scope,
         "how long a PR the release skill covers sits idle before it nudges the author",
+    ),
+    key(
+        "notify.skill",
+        Kind::Text,
+        "null",
+        Where::Scope,
+        "the skill folder that sends a notification; unset, podio says nothing about how",
+    ),
+    Key {
+        aliases: &["notify"],
+        ..key(
+            "notify.level",
+            Kind::Enum(WAKE),
+            "\"urgent\"",
+            Where::Scope,
+            "which new items for the person get a notification: never, urgent ones only, or all",
+        )
+    },
+    key(
+        "publish.skill",
+        Kind::Text,
+        "null",
+        Where::Scope,
+        "the skill folder that publishes anything not covered by a per-type skill",
+    ),
+    key(
+        "publish.types.<type>.skill",
+        Kind::Text,
+        "null",
+        Where::Scope,
+        "the skill folder that publishes this type; page and file are built in, setting a new type adds it",
+    ),
+    key(
+        "publish.expires",
+        Kind::Duration { never: false },
+        "\"7d\"",
+        Where::Scope,
+        "how long a published path stays up unless --expires says otherwise",
+    ),
+    key(
+        "publish.visibility",
+        Kind::Enum(&["private", "public"]),
+        "\"private\"",
+        Where::Scope,
+        "who can see a published path: private is the tailnet only, public is the internet",
+    ),
+    key(
+        "publish.public_expires",
+        Kind::Duration { never: false },
+        "\"24h\"",
+        Where::Scope,
+        "how long a public published path stays up unless --expires says otherwise; shorter than publish.expires",
     ),
 ];
 
@@ -1406,6 +1465,11 @@ enum Sub {
     Set { key: String, value: String },
     /// Remove a retired key an older engine left in the scope's store (central only).
     Unset { key: String },
+    /// Remove strategies and every key under them from the scope's store, in one write (central only).
+    RemoveStrategy {
+        #[arg(required = true)]
+        names: Vec<String>,
+    },
 }
 
 pub(crate) fn scope_meta(ctx: &Ctx) -> Result<Map<String, Value>, String> {
@@ -1540,6 +1604,7 @@ fn set(name: &str, text: &str, ctx: &Ctx) -> Result<(), Error> {
     }
     let path = concrete(key, name);
     let value = parse_input(key, text).map_err(bad)?;
+    crate::guard::unsettable(&path, &value).map_err(bad)?;
     let (now, proposed) = crate::records::write(ctx, |st, _| {
         let mut proposed = Vec::new();
         crate::records::config::assign(st, &path, value, &mut proposed)?;
@@ -1587,6 +1652,60 @@ fn unset(name: &str, ctx: &Ctx) -> Result<(), Error> {
     Ok(())
 }
 
+fn remove_strategy(names: &[String], ctx: &Ctx) -> Result<(), Error> {
+    let bad = |m: String| Error::Invalid {
+        field: String::new(),
+        message: m,
+    };
+    match ctx.actor() {
+        Ok(Actor::Central) => {}
+        Ok(a) => return Err(bad(format!("{a} may not set config: it is central's"))),
+        Err(e) => return Err(bad(e)),
+    }
+    let mut names: Vec<String> = names.to_vec();
+    let mut seen = std::collections::HashSet::new();
+    names.retain(|n| seen.insert(n.clone()));
+    crate::records::write(ctx, |st, _| {
+        let routed = st
+            .meta
+            .get("routing")
+            .and_then(|r| r.get("default"))
+            .and_then(Value::as_str);
+        if let Some(r) = routed.filter(|r| names.iter().any(|n| n == r)) {
+            return Err(bad(format!(
+                "strategy {r} is routing.default; set routing.default to another strategy first"
+            )));
+        }
+        let stored = st.meta.get("strategies").and_then(Value::as_object);
+        let missing: Vec<&str> = names
+            .iter()
+            .filter(|n| !stored.is_some_and(|s| s.contains_key(n.as_str())))
+            .map(String::as_str)
+            .collect();
+        if !missing.is_empty() {
+            return Err(bad(format!(
+                "no strategy {} is set in this scope; nothing was removed",
+                missing.join(", ")
+            )));
+        }
+        if let Some(s) = st.meta.get_mut("strategies").and_then(Value::as_object_mut) {
+            for n in &names {
+                s.remove(n);
+            }
+            if s.is_empty() {
+                st.meta.remove("strategies");
+            }
+        }
+        crate::records::common::log_change(
+            st,
+            &format!("strategies {} removed from the store.", names.join(", ")),
+        );
+        Ok(())
+    })?;
+    out(&json!({"removed": names}));
+    Ok(())
+}
+
 /// The stale list is built from unexpired messages, so a direct message must go stale first.
 /// Checked once direct messaging is used or the window is set, so `off` keeps today's setter.
 fn stale_inside_expiry(meta: &Map<String, Value>) -> Result<(), String> {
@@ -1612,6 +1731,17 @@ fn stale_inside_expiry(meta: &Map<String, Value>) -> Result<(), String> {
     }
 }
 
+impl Args {
+    pub(crate) fn get(key: String, repo: Option<String>) -> Args {
+        Args {
+            fields: Vec::new(),
+            defaults: false,
+            repo,
+            cmd: Some(Sub::Get { key }),
+        }
+    }
+}
+
 pub(crate) fn run(a: Args, ctx: &Ctx) -> ExitCode {
     if !a.fields.is_empty() || (a.cmd.is_none() && !a.defaults && a.repo.is_none()) {
         return crate::records::config::run(&a.fields, ctx);
@@ -1622,6 +1752,10 @@ pub(crate) fn run(a: Args, ctx: &Ctx) -> ExitCode {
             e => e.to_string(),
         }),
         Some(Sub::Unset { key }) => unset(key, ctx).map_err(|e| match e {
+            Error::Invalid { message, .. } if !message.is_empty() => message,
+            e => e.to_string(),
+        }),
+        Some(Sub::RemoveStrategy { names }) => remove_strategy(names, ctx).map_err(|e| match e {
             Error::Invalid { message, .. } if !message.is_empty() => message,
             e => e.to_string(),
         }),

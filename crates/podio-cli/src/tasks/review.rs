@@ -7,12 +7,19 @@ use podio_contracts::settlement::Review as Cited;
 use podio_receipts::settle::Check;
 use serde_json::{json, Map, Value};
 
+use super::adapter::Refusal as Reread;
 use super::proof::Checks;
 use super::strategy::{self, Strategy};
 use crate::settings::{self, RATING_MAX};
 
 /// The reason code for a reviewer the class doesn't allow or whose record is under its floor.
 pub(crate) const REVIEWER_BELOW_FLOOR: &str = "reviewer_below_floor";
+/// The reason code for a reviewer record the market couldn't be asked for; retryable.
+pub(crate) const FLOOR_UNKNOWN: &str = "floor_unknown";
+/// The reason code for a collect whose market reads kept failing to reach the market; retryable.
+pub(crate) const MARKET_UNREACHABLE: &str = "market_unreachable";
+/// The reason code for an evaluator verdict given by a wallet the strategy doesn't name.
+pub(crate) const EVALUATOR_NOT_NAMED: &str = "evaluator_not_named";
 /// The reason code for a settled head that isn't the one the review chose.
 pub(crate) const HEAD_MOVED: &str = "head_moved";
 /// The reason code for a ranked run whose `build` isn't the rank-1 entrant's.
@@ -250,6 +257,11 @@ impl Floor {
 }
 
 impl ReviewerTrust {
+    /// The error of a record the market couldn't be reached for: `{"unread": <error>}`.
+    pub(crate) fn unread(v: &Value) -> Option<&str> {
+        v.get("unread").and_then(Value::as_str)
+    }
+
     /// A record in the adapter protocol's shape: `{completed_jobs, rating, source}`.
     pub(crate) fn from_value(v: &Value) -> Result<Self, String> {
         let o = v
@@ -674,7 +686,7 @@ pub(crate) fn settle_checks(
     repo: &str,
     head: &str,
     meta: &Map<String, Value>,
-    reread: &dyn Fn() -> Result<Value, String>,
+    reread: &dyn Fn() -> Result<Value, Reread>,
     checks: &Checks,
 ) -> Vec<Check> {
     let mut all = review_steps(row, cited, repo, head, meta, reread, checks);
@@ -682,6 +694,7 @@ pub(crate) fn settle_checks(
         all.push(ranking_check(row, meta, checks));
     }
     if row["finality"].is_object() {
+        all.extend(evaluator_check(row, meta, checks));
         all.push(finality_check(row, checks));
     }
     for c in &all {
@@ -696,7 +709,7 @@ fn review_steps(
     repo: &str,
     head: &str,
     meta: &Map<String, Value>,
-    reread: &dyn Fn() -> Result<Value, String>,
+    reread: &dyn Fn() -> Result<Value, Reread>,
     checks: &Checks,
 ) -> Vec<Check> {
     let id = text(row, "id");
@@ -759,7 +772,7 @@ fn panel_checks(
     recorded: Option<&Value>,
     at: (&str, &str),
     meta: &Map<String, Value>,
-    reread: &dyn Fn() -> Result<Value, String>,
+    reread: &dyn Fn() -> Result<Value, Reread>,
     checks: &Checks,
 ) -> Vec<Check> {
     let id = text(row, "id");
@@ -889,7 +902,7 @@ fn panel_floor_check(
     row: &Value,
     members: &[&str],
     meta: &Map<String, Value>,
-    reread: &dyn Fn() -> Result<Value, String>,
+    reread: &dyn Fn() -> Result<Value, Reread>,
     checks: &Checks,
 ) -> Check {
     let class = text(row, "class");
@@ -919,35 +932,57 @@ fn panel_floor_check(
             .map_err(refused)?;
         let fresh = reread().map_err(|e| {
             checks.mark("floor_cleared", false);
-            (
-                format!(
-                    "the panel's records couldn't be re-read, so they aren't shown to meet the \
-                     floor: {e}"
-                ),
-                Some(REVIEWER_BELOW_FLOOR),
-            )
+            if super::taskmarket::transient(&e) {
+                (
+                    format!(
+                        "the floor couldn't be checked: the panel's records couldn't be re-read: {}",
+                        e.message
+                    ),
+                    Some(FLOOR_UNKNOWN),
+                )
+            } else {
+                (
+                    format!(
+                        "the panel's records couldn't be re-read, so they aren't shown to meet \
+                         the floor: {}",
+                        e.message
+                    ),
+                    Some(REVIEWER_BELOW_FLOOR),
+                )
+            }
         })?;
         checks.note(
             "panel_agrees",
             still_agrees(&row["review"], &fresh["agreement"]),
         )?;
         let mut seen = Vec::new();
-        let mut first = None;
+        let mut below = None;
+        let mut unknown = None;
         for m in members {
             let was = member_of(&row["panel"], m).cloned().unwrap_or(Value::Null);
             let now = member_of(&fresh, m).cloned().unwrap_or(Value::Null);
             seen.push(json!({"reviewer": m, "recorded": was, "reread": now["trust"]}));
-            if first.is_some() {
+            if below.is_some() {
                 continue;
             }
             if was["entered"] == true || now["entered"] == true {
-                first = Some((
+                below = Some((
                     format!("panel member {m} also entered the work it reviewed"),
                     Some(REVIEWER_BELOW_FLOOR),
                 ));
                 continue;
             }
-            first = match ReviewerTrust::from_value(&now["trust"]) {
+            if let Some(e) = ReviewerTrust::unread(&now["trust"]) {
+                unknown = unknown.or(Some((
+                    format!(
+                        "the floor couldn't be checked: panel member {m}'s record couldn't be \
+                         read: {e}"
+                    ),
+                    Some(FLOOR_UNKNOWN),
+                )));
+                continue;
+            }
+            below = match ReviewerTrust::from_value(&now["trust"]) {
                 Err(e) => Some((
                     format!("no usable record of panel member {m} was re-read: {e}"),
                     Some(REVIEWER_BELOW_FLOOR),
@@ -965,7 +1000,7 @@ fn panel_floor_check(
             };
         }
         evidence["members"] = json!(seen);
-        checks.note("floor_cleared", first.map_or(Ok(()), Err))
+        checks.note("floor_cleared", below.or(unknown).map_or(Ok(()), Err))
     })();
     check_of(
         "reviewer_floor",
@@ -1018,6 +1053,15 @@ fn floor_check(
                         text(&trust_seen, "reviewer")
                     ),
                     Some(REVIEWER_BELOW_FLOOR),
+                ));
+            }
+            if let Some(e) = ReviewerTrust::unread(&trust_seen) {
+                return Err((
+                    format!(
+                        "the floor couldn't be checked: reviewer {reviewer}'s record couldn't be \
+                         read: {e}"
+                    ),
+                    Some(FLOOR_UNKNOWN),
                 ));
             }
             let trust = ReviewerTrust::from_value(&trust_seen).map_err(|e| (e, None))?;
@@ -1074,6 +1118,85 @@ pub(crate) fn verdict_final(row: &Value, checks: &Checks) -> Result<(), Refusal>
         })
     };
     checks.note("verdict_final", held)
+}
+
+/// The evaluator wallet a strategy names on its network, as dispatch sends it.
+pub(crate) fn named_evaluator(strategy: &Strategy) -> Option<&str> {
+    match &strategy.provider {
+        Some(strategy::Provider::TaskMarket(tm)) => tm.evaluator.as_deref(),
+        _ => None,
+    }
+}
+
+/// The evaluator who gave the verdict, `acted`, is the one the strategy names
+/// (`evaluator_named`), compared case-insensitively.
+pub(crate) fn evaluator_named(named: &str, acted: &str, checks: &Checks) -> Result<(), Refusal> {
+    let held = if !acted.is_empty() && named.eq_ignore_ascii_case(acted) {
+        Ok(())
+    } else {
+        Err(Refusal {
+            reason: EVALUATOR_NOT_NAMED,
+            message: format!(
+                "the verdict is evaluator {}'s, and the strategy names evaluator {named}",
+                if acted.is_empty() { "nobody" } else { acted }
+            ),
+        })
+    };
+    checks.note("evaluator_named", held)
+}
+
+/// The evaluator a task's strategy named, and where it was read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NamedEvaluator {
+    pub wallet: Option<String>,
+    /// `recorded` at dispatch, or `config` for a row dispatched before dispatch recorded it.
+    pub source: &'static str,
+}
+
+/// The evaluator `row` was dispatched to: the row's `evaluator`, or for an older row without
+/// one, the strategy's as configured now.
+pub(crate) fn named_for_row(
+    row: &Value,
+    strategy: Result<&Strategy, &str>,
+) -> Result<NamedEvaluator, String> {
+    if let Some(v) = row.get("evaluator") {
+        return Ok(NamedEvaluator {
+            wallet: v.as_str().filter(|w| !w.is_empty()).map(str::to_string),
+            source: "recorded",
+        });
+    }
+    let strategy =
+        strategy.map_err(|e| format!("the strategy's named evaluator couldn't be read: {e}"))?;
+    Ok(NamedEvaluator {
+        wallet: named_evaluator(strategy).map(str::to_string),
+        source: "config",
+    })
+}
+
+/// `evaluator_named` when the task names an evaluator; None when it explicitly names none.
+fn evaluator_check(row: &Value, meta: &Map<String, Value>, checks: &Checks) -> Option<Check> {
+    let strategy = strategy::for_row(row, meta);
+    let acted = text(&row["review"], "reviewer");
+    let (problem, named) = match named_for_row(row, strategy.as_ref().map_err(String::as_str)) {
+        Err(e) => {
+            checks.mark("evaluator_named", false);
+            (Some((e, Some(EVALUATOR_NOT_NAMED))), None)
+        }
+        Ok(NamedEvaluator { wallet: None, .. }) => return None,
+        Ok(n) => {
+            let wallet = n.wallet.expect("matched above");
+            let problem = evaluator_named(&wallet, acted, checks)
+                .err()
+                .map(|r| (r.message, Some(r.reason)));
+            (problem, Some((wallet, n.source)))
+        }
+    };
+    Some(check_of(
+        "evaluator_named",
+        problem.into_iter().collect(),
+        json!({"named": named.as_ref().map(|n| &n.0), "source": named.map(|n| n.1),
+               "acted": acted}),
+    ))
 }
 
 fn finality_check(row: &Value, checks: &Checks) -> Check {
@@ -1182,7 +1305,19 @@ pub(crate) fn ranking_holds(
         checks.note("rank_quorum_met", met)?;
     }
     let floor = || -> Result<(), Refusal> {
+        let mut unknown = None;
         for r in &records {
+            if let Some(e) = ReviewerTrust::unread(&r["trust"]) {
+                unknown = unknown.or(Some(Refusal {
+                    reason: FLOOR_UNKNOWN,
+                    message: format!(
+                        "the floor couldn't be checked: ranking reviewer {}'s record couldn't be \
+                         read: {e}",
+                        text(r, "reviewer")
+                    ),
+                }));
+                continue;
+            }
             let t = ReviewerTrust::from_value(&r["trust"]).map_err(|e| {
                 Refusal::below(format!(
                     "no usable record of ranking reviewer {}: {e}",
@@ -1191,9 +1326,16 @@ pub(crate) fn ranking_holds(
             })?;
             policy.floor.admits(&t)?;
         }
-        Ok(())
+        unknown.map_or(Ok(()), Err)
     };
-    checks.note("rank_floor_cleared", floor())?;
+    let unknown = match checks.note("rank_floor_cleared", floor()) {
+        Err(r) if r.reason == FLOOR_UNKNOWN => Some(r),
+        other => {
+            other?;
+            None
+        }
+    };
+    let unknown = || unknown.clone().map_or(Ok(()), Err);
     let winner = text(&ranking["winner"], "worker");
     if winner.is_empty() {
         checks.mark("winner_hired", false);
@@ -1205,7 +1347,7 @@ pub(crate) fn ranking_holds(
         });
     }
     if !hired {
-        return Ok(());
+        return unknown();
     }
     let hire = &ranking["hire"];
     let refused = |message: String| Refusal {
@@ -1239,7 +1381,8 @@ pub(crate) fn ranking_holds(
             Some(_) => Ok(()),
         }
     };
-    checks.note("winner_hired", held)
+    checks.note("winner_hired", held)?;
+    unknown()
 }
 
 /// The ranking check settle and collect make on a ranked row.

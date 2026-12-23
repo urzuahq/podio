@@ -33,6 +33,9 @@ pub(super) fn sessionless(app: &App, path: &str) -> bool {
 /// command the server runs, and any other change that loosens protection while a passkey exists.
 pub(super) fn needs_step_up(app: &App, body: &Value) -> bool {
     let key = text(body, "key").unwrap_or_default();
+    if key.starts_with(security::ALLOW_PREFIX) {
+        return super::allow::saves(body);
+    }
     key == "github_read_token_cmd" || {
         let value = body.get("value").cloned().unwrap_or(Value::Null);
         security::page_loosens(key, &value, scope_of(app, body))
@@ -53,6 +56,9 @@ pub(super) fn set(
     stepped: Option<&StepUp>,
 ) -> Outcome {
     let key = text(body, "key").unwrap_or_default();
+    if key.starts_with(security::ALLOW_PREFIX) {
+        return super::allow::set(app, login, body, has_session, stepped);
+    }
     if key == "github_read_token_cmd" && stepped.is_none() {
         return step_up_required(
             "github_read_token_cmd names a command the server runs; confirm the change with your passkey",
@@ -97,8 +103,8 @@ pub(super) fn who(app: &App, login: Option<&str>) -> Value {
         app.ctx
             .open_read_only()
             .ok()
-            .and_then(|s| s.read().ok())
-            .and_then(|st| github_login(&st, l))
+            .and_then(|s| s.meta().ok())
+            .and_then(|m| github_login(&m, l))
     });
     let page_auth = security::page_auth(scope);
     json!({
@@ -106,6 +112,7 @@ pub(super) fn who(app: &App, login: Option<&str>) -> Value {
         "page_auth": page_auth,
         "auth_required": page_auth == "passkey",
         "security": security::effective(scope),
+        "allow_rules": super::allow::listed(app),
     })
 }
 

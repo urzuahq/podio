@@ -1,4 +1,4 @@
-use podio_state::Collection;
+use podio_state::{Actor, Collection};
 use serde_json::{json, Map, Value};
 
 use super::common::{
@@ -27,6 +27,8 @@ pub(crate) struct Fields {
     /// e.g. '5 min', 'needs the Mac'.
     #[arg(long)]
     size: Option<String>,
+    #[arg(long)]
+    urgent: bool,
     /// The PR the page's Merge button merges, at this exact head sha.
     #[arg(long, value_name = "URL@SHA")]
     merge: Option<String>,
@@ -112,6 +114,9 @@ fn todo_fields(t: &mut Value, f: &Fields, probe: &Probe, cards: Cards) -> Res {
         if clock::parse(due).is_none() {
             return die(format!("invalid isoformat string: {}", repr(due)));
         }
+    }
+    if f.urgent {
+        o.insert("urgent".into(), json!(true));
     }
     if !f.step.is_empty() {
         o.insert("steps".into(), json!(f.step));
@@ -318,6 +323,142 @@ pub(super) fn run(verb: Verb, ctx: &Ctx) -> Res {
     })?;
     out(&result);
     Ok(())
+}
+
+/// The page's run of the repo's judge on an Apply card filed while `page.apply_judge` was set
+/// (`apply.judge.kind` "pending"). The page asks the judge itself, from its own clone and its own
+/// tools, and applies only on the allow it just got, at the head the judge read: a verdict in the
+/// store, which an agent could have written, is never acted on. With `mode: on` an allow is
+/// applied and the task settled; anything else leaves the Apply card, with the judge's reasons.
+/// A failed apply is kept as `judge.apply_error` and the card stays for the person.
+pub(crate) fn judge_pending(ctx: &Ctx, tid: &str, by: &str) -> Res<Value> {
+    let t = super::read(ctx)?
+        .list(Collection::Todos)?
+        .into_iter()
+        .find(|t| py_str(t.get("id")) == tid);
+    let Some(t) = t else {
+        return Ok(json!({"id": tid, "judged": false, "why": "no such task"}));
+    };
+    if !todo_open(&t) || t["apply"]["judge"]["kind"] != "pending" {
+        return Ok(json!({"id": tid, "judged": false, "why": "nothing waits on the judge"}));
+    }
+    let ap = &t["apply"];
+    let title = py_str(t.get("title"));
+    let sha = ap["sha256"].clone();
+    let (verdict, applied) = match card::judge_and_apply(ap, &title, tid, by) {
+        Ok(v) => v,
+        Err(e) => (
+            json!({"kind": "escalate", "reasons": [format!("the page couldn't put it to the judge: {e}")],
+                "command": ap["judge"]["command"], "mode": ap["judge"]["mode"], "base": null,
+                "at": super::common::now()}),
+            None,
+        ),
+    };
+    let mut stored = verdict.clone();
+    if let Some(Err(e)) = &applied {
+        stored["apply_error"] = json!(e);
+    }
+    super::write(ctx, |st, _| {
+        let i = find(st, Collection::Todos, "id", tid, "todo")?;
+        let t = &mut st.list_mut(Collection::Todos)[i];
+        if t["apply"]["sha256"] == sha && applied.is_none() {
+            t["apply"]["judge"] = stored.clone();
+        }
+        Ok(())
+    })?;
+    let mut res = json!({"id": tid, "judged": true, "verdict": verdict});
+    let Some(applied) = applied else {
+        return Ok(res);
+    };
+    let tid = tid.to_string();
+    let ap = &json!({"sha256": sha, "repo": ap["repo"], "branch": ap["branch"],
+        "files": ap["files"], "judge": verdict});
+    let key = format!("{}:{}", py_str(ap.get("repo")), py_str(ap.get("branch")));
+    let (commit, error) = match &applied {
+        Ok(a) => (Some(a.commit.clone()), None),
+        Err(e) => (None, Some(e.clone())),
+    };
+    match &applied {
+        Ok(done) => {
+            let short: String = done.commit.chars().take(7).collect();
+            let line = format!(
+                "the judge allowed it; applied {} file(s) in {short}, pushed to {} without local push hooks (CI runs the checks)",
+                done.files, done.branch
+            );
+            let settled = super::write(ctx, |st, _| {
+                let i = find(st, Collection::Todos, "id", &tid, "todo")?;
+                let t = &mut st.list_mut(Collection::Todos)[i];
+                if t["apply"]["sha256"] != sha || !todo_open(t) {
+                    // The push stands; say so on the task rather than settle a changed one.
+                    let when = now();
+                    push_note(
+                        t,
+                        &json!({"when": when, "via": "judge",
+                        "text": format!("pushed {short} to {} on the judge's allow, but the task changed meanwhile and was not settled", done.branch)}),
+                    );
+                    return Ok(false);
+                }
+                t["apply"]["judge"] = ap["judge"].clone();
+                let when = now();
+                let o = obj(t);
+                o.insert("done_at".into(), json!(when));
+                o.insert("done_via".into(), json!("judge"));
+                o.insert("done_auth".into(), json!("judge:allow"));
+                push_note(t, &json!({"when": when, "via": "judge", "text": line}));
+                log_change(st, &format!("Applied on the judge's allow: {title}."));
+                Ok(true)
+            });
+            res["applied"] =
+                json!({"commit": done.commit, "branch": done.branch, "repo": done.repo});
+            match settled {
+                Ok(true) => {}
+                Ok(false) => {
+                    res["warning"] =
+                        json!("pushed, but the task changed meanwhile and was not settled");
+                }
+                Err(e) => {
+                    res["warning"] = json!(format!("pushed, but the task was not settled: {e:?}"));
+                }
+            }
+        }
+        Err(e) => {
+            super::write(ctx, |st, _| {
+                let i = find(st, Collection::Todos, "id", &tid, "todo")?;
+                let t = &mut st.list_mut(Collection::Todos)[i];
+                if t["apply"]["sha256"] == sha {
+                    t["apply"]["judge"] = ap["judge"].clone();
+                    t["apply"]["judge"]["apply_error"] = json!(e);
+                }
+                Ok(())
+            })?;
+            res["apply_error"] = json!(e);
+        }
+    }
+    // Logged once the store says what became of the task; the push itself is the event.
+    let payload = json!({"todo": tid, "by": by, "via": "judge", "auth": "judge:allow",
+        "judge": ap["judge"]["command"], "sha256": ap["sha256"], "head": ap["judge"]["base"],
+        "files": ap["files"], "commit": commit, "error": error});
+    let kind = if error.is_some() {
+        "apply.failed"
+    } else {
+        "apply.done"
+    };
+    if let Err(e) = ctx.open().and_then(|s| {
+        s.append_event(
+            &Actor::Kit("apply-judge".into()),
+            kind,
+            Some(&key),
+            &payload,
+        )
+        .map_err(|e| e.to_string())
+    }) {
+        eprintln!("podio: can't log {kind}: {e}");
+        res["warning"] = json!(format!(
+            "{} (and {kind} was not logged: {e})",
+            res.get("warning").and_then(Value::as_str).unwrap_or("done")
+        ));
+    }
+    Ok(res)
 }
 
 /// Files the Merge card for a confirmed outsourced task, as `todo add --merge <url>@<head>` does,

@@ -301,6 +301,24 @@ pub(super) fn run_at_head(
     }
     let checks = Checks::default();
     let settling = check_at_head(ctx, &s, pr, checkout, &given, None, &checks)?;
+    if floor_unknown_only(&settling.settled) {
+        let mut report = if print.full && !print.proof {
+            settling.settled.record.clone()
+        } else {
+            settling.settled.report()
+        };
+        if let Some(o) = report.as_object_mut() {
+            o.remove("receipt");
+            o.insert("recorded".into(), json!(false));
+        }
+        if print.proof {
+            report["proof"] = settling.row.as_ref().map_or(Value::Null, |r| {
+                proof::view(r, settling.strategy.as_ref(), Some(&pr.head), &checks)
+            });
+        }
+        out(&report);
+        return Ok(1);
+    }
     record(ctx, &s, &settling)?;
     let Settling {
         settled,
@@ -328,6 +346,18 @@ pub(super) fn run_at_head(
         settled.report()
     });
     Ok(code)
+}
+
+/// The settlement failed only because a reviewer record couldn't be read: retryable, so nothing
+/// is recorded and the row keeps its state.
+pub(crate) fn floor_unknown_only(settled: &podio_receipts::Settled) -> bool {
+    let failing = settled.record["steps"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|s| s["ok"] == false)
+        .count();
+    settled.record["reason_code"] == crate::tasks::review::FLOOR_UNKNOWN && failing == 1
 }
 
 /// What settle found for a settlement at a head, before it records anything.

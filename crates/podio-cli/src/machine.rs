@@ -9,13 +9,18 @@ use serde_json::Value;
 
 use crate::scope::Ctx;
 
+mod cell;
+mod cell_report;
 mod doctor;
 pub(crate) mod exec;
 pub(crate) mod hosts;
 mod install;
 pub(crate) mod launch;
+pub(crate) mod seal;
+mod seal_script;
 pub(crate) mod security;
 pub(crate) mod status;
+mod wire;
 
 pub(crate) type Result<T> = std::result::Result<T, String>;
 
@@ -62,6 +67,13 @@ pub(crate) enum Cmd {
     Launch(launch::Args),
     /// Put one release binary on every machine hosts.json lists, behind each machine's ~/.local/bin/podio wrapper.
     Install(install::Args),
+    /// Print the root script that moves the status page to its own system user, out of the
+    /// agents' reach (spec/page.md, Agents on an untrusted box). Runs nothing itself.
+    Seal(seal_script::Args),
+    /// The exec tool: an MCP server that runs JavaScript cells. --register adds it to Claude; --report measures its use.
+    Cell(cell::Args),
+    /// Put podio's hooks, the exec tool and its permissions in every Claude account of this user.
+    Wire(wire::Args),
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -81,6 +93,9 @@ pub(crate) fn run(cmd: Cmd, ctx: &Ctx) -> ExitCode {
         Cmd::Status(a) => status::run(&sys, ctx, &a),
         Cmd::Launch(a) => launch::run(&sys, ctx, &a),
         Cmd::Install(a) => install::run(&sys, ctx, &a),
+        Cmd::Seal(a) => seal_script::run(&a),
+        Cmd::Cell(a) => cell::run(&a),
+        Cmd::Wire(a) => wire::run(&a),
     };
     match done {
         Ok(()) => ExitCode::SUCCESS,

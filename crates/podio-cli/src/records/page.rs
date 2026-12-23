@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::LazyLock;
 
-use podio_state::{Collection, Event, State};
+use podio_state::{Collection, State};
 use regex::{Regex, RegexBuilder};
 use serde_json::{json, Map, Value};
 
@@ -74,6 +74,29 @@ pub(crate) enum Verb {
         #[arg(long, conflicts_with = "remove")]
         enroll_code: bool,
     },
+    /// Serve this scope's store to the isolated page on a Unix socket, writing only what a
+    /// page-signed envelope covers (spec/page.md, The broker). Runs as the agents' user.
+    Broker {
+        /// The socket to listen on, as `/run/podio/<scope>/page.sock`.
+        #[arg(long, value_name = "PATH")]
+        socket: std::path::PathBuf,
+        /// The page user's uid; by default the install record's.
+        #[arg(long, value_name = "UID")]
+        peer_uid: Option<u32>,
+        /// The page's public folder; by default the install record's.
+        #[arg(long, value_name = "DIR")]
+        public: Option<std::path::PathBuf>,
+    },
+    /// Check every action the page recorded against the keys in its public folder, one JSON line
+    /// each; exits 1 if any doesn't verify.
+    Verify {
+        /// Only actions recorded at or after this RFC 3339 time.
+        #[arg(long, value_name = "RFC3339")]
+        since: Option<String>,
+        /// The page's public folder; by default the install record's, else `~/.config/podio/public`.
+        #[arg(long, value_name = "DIR")]
+        public: Option<std::path::PathBuf>,
+    },
 }
 
 pub(super) fn run(verb: Verb, ctx: &Ctx) -> Res {
@@ -84,6 +107,22 @@ pub(super) fn run(verb: Verb, ctx: &Ctx) -> Res {
             json,
             enroll_code,
         } => crate::web::passkeys(ctx, remove.as_deref(), json, enroll_code).or_else(die),
+        Verb::Broker {
+            socket,
+            peer_uid,
+            public,
+        } => crate::web::broker::run(
+            ctx,
+            &crate::web::broker::Args {
+                socket,
+                peer_uid,
+                public,
+            },
+        )
+        .or_else(die),
+        Verb::Verify { since, public } => {
+            crate::web::verify(ctx, since.as_deref(), public.as_deref()).or_else(die)
+        }
     }
 }
 
@@ -170,14 +209,23 @@ fn config(st: &State) -> Config {
     }
 }
 
-fn guarded(st: &State) -> Vec<String> {
-    st.meta
+/// Classes only the person merges: `protected` and `guarded` always, as the standing approvals
+/// reserve them whatever a repo's gate requires, plus any the store still lists under `guard`.
+pub(crate) fn guarded(st: &State) -> Vec<String> {
+    let mut g: Vec<String> = ["protected", "guarded"].map(String::from).to_vec();
+    for c in st
+        .meta
         .get("guard")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter_map(|c| c.as_str().map(str::to_string))
-        .collect()
+        .filter_map(Value::as_str)
+    {
+        if !g.iter().any(|x| x == c) {
+            g.push(c.to_string());
+        }
+    }
+    g
 }
 
 /// Whether no one but the person may merge this PR's class: guarded, given approvals by garita,
@@ -480,21 +528,43 @@ fn gate_of(pr: &Value, repo: &str, cfg: &Config) -> Value {
     })
 }
 
+/// The digest of PRs agents merged under the protected carve-out since `from`, newest first.
+fn agent_merged(st: &State, from: i64, now: i64) -> Vec<Value> {
+    let mut rows: Vec<(i64, Value)> = st
+        .list(Collection::Prs)
+        .iter()
+        .filter_map(|p| {
+            let m = p.get("agent_merge").filter(|m| m["state"] != "merging")?;
+            let at = epoch(m.get("at")).filter(|t| *t >= from && *t <= now)?;
+            let head = text(m, "head").unwrap_or_default();
+            Some((
+                at,
+                json!({"subject": pr_subject(text(p, "url").unwrap_or_default()),
+                    "url": p.get("url"), "title": m.get("title").or_else(|| p.get("title")),
+                    "reviewer": m.get("reviewer"), "head": head.get(..7).unwrap_or(head),
+                    "files_class": m.get("files_class"), "at": clock::iso(at)}),
+            ))
+        })
+        .collect();
+    rows.sort_by(|a, b| b.0.cmp(&a.0));
+    rows.into_iter().map(|(_, v)| v).collect()
+}
+
 fn epoch(v: Option<&Value>) -> Option<i64> {
     v.and_then(Value::as_str).and_then(clock::parse)
 }
 
 /// When each item last changed by `now`, from the event log: `pr:<url>`, `todo:<id>`, `decision:<id>`.
-fn progress(events: &[Event], now: i64) -> HashMap<String, i64> {
+fn progress(marks: &[(String, Option<String>, String)], now: i64) -> HashMap<String, i64> {
     let mut m: HashMap<String, i64> = HashMap::new();
-    for e in events {
-        let Some((item, _)) = e.kind.split_once('.') else {
+    for (kind, key, ts) in marks {
+        let Some((item, _)) = kind.split_once('.') else {
             continue;
         };
         if !matches!(item, "pr" | "todo" | "decision") {
             continue;
         }
-        let (Some(key), Some(t)) = (e.key.as_deref(), clock::parse(&e.ts)) else {
+        let (Some(key), Some(t)) = (key.as_deref(), clock::parse(ts)) else {
             continue;
         };
         if t > now {
@@ -673,11 +743,12 @@ fn pr_item(scan: &mut Scan<'_>, row: &Pr<'_>, live: Option<&Value>, github_ok: b
     if state == "merged" {
         let at = epoch(live.and_then(|l| l.get("mergedAt"))).or_else(|| epoch(field("merged_at")));
         if let Some(at) = at.filter(|t| *t >= scan.merged_from && *t <= scan.now) {
-            scan.merged.push((
-                at,
-                json!({"subject": subject, "kind": "pr", "title": title, "url": row.url,
-                    "domain": owner, "at": clock::iso(at)}),
-            ));
+            let mut item = json!({"subject": subject, "kind": "pr", "title": title,
+                "url": row.url, "domain": owner, "at": clock::iso(at)});
+            if let Some(o) = field("overridden") {
+                item["overridden"] = o.clone();
+            }
+            scan.merged.push((at, item));
         }
         return;
     }
@@ -948,14 +1019,24 @@ pub(crate) enum Github<'a> {
 }
 
 /// The `page cards` document for the store as it stands at `now`.
-pub(crate) fn build(store: &podio_state::Store, now: i64, mut gh_mode: Github<'_>) -> Res<Value> {
-    let events = store.events(None, 0)?;
+pub(crate) fn build(store: &podio_state::Store, now: i64, gh_mode: Github<'_>) -> Res<Value> {
     let st = store.read()?;
-    let mut cfg = config(&st);
+    build_from(store, &st, now, gh_mode)
+}
+
+/// `build` over a state the caller already read from `store`.
+pub(crate) fn build_from(
+    store: &podio_state::Store,
+    st: &podio_state::State,
+    now: i64,
+    mut gh_mode: Github<'_>,
+) -> Res<Value> {
+    let marks = store.marks(&["pr", "todo", "decision"])?;
+    let mut cfg = config(st);
     cfg.scope_dir = crate::paths::state_root()
         .ok()
         .map(|r| r.join(store.scope()));
-    let rows = pr_rows(&st);
+    let rows = pr_rows(st);
     let open: Vec<String> = rows
         .iter()
         .filter(|r| {
@@ -992,7 +1073,7 @@ pub(crate) fn build(store: &podio_state::Store, now: i64, mut gh_mode: Github<'_
     let mut scan = Scan {
         cfg: &cfg,
         now,
-        progress: progress(&events, now),
+        progress: progress(&marks, now),
         cards: Vec::new(),
         merged: Vec::new(),
         domains: Vec::new(),
@@ -1007,7 +1088,7 @@ pub(crate) fn build(store: &podio_state::Store, now: i64, mut gh_mode: Github<'_
         pr_item(&mut scan, row, l, github_ok);
     }
     for c in scan.cards.iter_mut().filter(|c| c["kind"] == "merge") {
-        let waits = waits_on(&st, text(c, "url").unwrap_or_default(), now);
+        let waits = waits_on(st, text(c, "url").unwrap_or_default(), now);
         if !waits.is_empty() {
             c["waits_on"] = json!(waits);
         }
@@ -1039,6 +1120,7 @@ pub(crate) fn build(store: &podio_state::Store, now: i64, mut gh_mode: Github<'_
     }
     let mut merged = std::mem::take(&mut scan.merged);
     merged.sort_by(|a, b| b.0.cmp(&a.0));
+    let agent_merged = agent_merged(st, scan.merged_from, now);
     let mut o = Map::new();
     if let Some(why) = github.get("reason").and_then(Value::as_str) {
         o.insert("status".into(), json!("partial"));
@@ -1063,6 +1145,9 @@ pub(crate) fn build(store: &podio_state::Store, now: i64, mut gh_mode: Github<'_
         Value::Array(merged.into_iter().map(|(_, v)| v).collect()),
     );
     o.insert("merged_since".into(), json!(clock::iso(scan.merged_from)));
+    if !agent_merged.is_empty() {
+        o.insert("agent_merged".into(), Value::Array(agent_merged));
+    }
     o.insert(
         "domain_items".into(),
         Value::Array(

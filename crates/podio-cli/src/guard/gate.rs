@@ -1,5 +1,5 @@
-//! Asking the repo's gate whether a write needs a person: `garita policy` per path, against the
-//! default branch as last fetched (no fetch: the hook runs before every write).
+//! Asking the repo's gate whether a write needs a person: `garita policy` (0.6.4 or later) per path,
+//! against the default branch as last fetched (no fetch: the hook runs before every write).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -47,18 +47,6 @@ fn nearest_dir(path: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-#[cfg(unix)]
-fn root_id(dir: &Path) -> Result<String, String> {
-    use std::os::unix::fs::MetadataExt;
-    let m = std::fs::metadata(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    Ok(format!("{}:{}", m.dev(), m.ino()))
-}
-
-#[cfg(not(unix))]
-fn root_id(_: &Path) -> Result<String, String> {
-    Err("the gate's root id needs a unix filesystem".into())
-}
-
 fn garita() -> String {
     std::env::var("PODIO_GARITA")
         .ok()
@@ -86,9 +74,6 @@ pub(super) fn ask(path: &Path) -> Answer {
             top.display()
         ));
     };
-    let Some(git_dir) = git(&top, &["rev-parse", "--absolute-git-dir"]) else {
-        return Answer::Unanswered(format!("no git dir for {}", top.display()));
-    };
     let base = BASES.iter().find_map(|b| {
         git(
             &top,
@@ -107,21 +92,34 @@ pub(super) fn ask(path: &Path) -> Answer {
             BASES.join(", ")
         ));
     };
-    let id = match root_id(&top) {
-        Ok(id) => id,
-        Err(e) => return Answer::Unanswered(e),
-    };
+    policy(&top, &base, rel)
+}
+
+fn policy(top: &Path, base: &str, rel: &Path) -> Answer {
     let mut cmd = Command::new(garita());
     cmd.arg("policy")
-        .arg("--git-dir")
-        .arg(&git_dir)
         .arg("--work-tree")
-        .arg(&top)
-        .args(["--root-id", &id, "--base", &base, "--path"])
+        .arg(top)
+        .args(["--base", base, "--path"])
         .arg(rel);
     crate::proof::tool_env(&mut cmd);
     let (_, out, err) = run_bounded(cmd, GARITA_LIMIT);
     read(&out, &err)
+}
+
+/// Whether the installed gate takes the question and answers in a form podio reads, asked about an
+/// empty repository. With `writes.refuse_before` on, one that doesn't would refuse every write.
+pub(super) fn answers() -> Result<(), String> {
+    let dir = std::env::temp_dir().join(format!("podio-gate-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let made = git(&dir, &["init"]).is_some();
+    let got = policy(&dir, &"0".repeat(40), Path::new("README.md"));
+    let _ = std::fs::remove_dir_all(&dir);
+    match got {
+        _ if !made => Err("git can't make a repository to try the gate in".into()),
+        Answer::Unanswered(e) => Err(e),
+        _ => Ok(()),
+    }
 }
 
 /// One `garita policy` report, for a single path.
@@ -138,9 +136,9 @@ fn read(out: &str, err: &str) -> Answer {
         ));
     };
     if v.get("status").and_then(Value::as_str) == Some("not-run") {
-        let e = v.get("error").cloned().unwrap_or(Value::Null);
-        let why = format!("garita policy did not run: {}", text(&e, "message"));
-        return if text(&e, "kind") == "environment" {
+        let why = format!("garita policy did not run: {}", text(&v, "error"));
+        let kinds = v.get("error_kinds").and_then(Value::as_array);
+        return if kinds.is_some_and(|k| k.iter().any(|k| k == "environment")) {
             Answer::Warn(why)
         } else {
             Answer::Unanswered(why)
@@ -208,10 +206,17 @@ mod tests {
         );
         assert!(matches!(
             read(
-                r#"{"status":"not-run","error":{"kind":"environment","message":"git failed"}}"#,
+                r#"{"status":"not-run","error":"git failed","error_kinds":["environment"]}"#,
                 ""
             ),
             Answer::Warn(_)
+        ));
+        assert!(matches!(
+            read(
+                r#"{"status":"not-run","error":"unexpected argument '--git-dir' found","error_kinds":["usage"]}"#,
+                ""
+            ),
+            Answer::Unanswered(e) if e.contains("--git-dir")
         ));
         assert!(matches!(read("", "boom"), Answer::Unanswered(e) if e.contains("boom")));
     }
