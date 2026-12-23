@@ -229,9 +229,9 @@ fn read_fallback(t: &mut ReadToken, why: &str) {
     eprintln!("podio: github.read_fallback: {why}; reading as the user's gh login");
 }
 
-/// What a failed token command printed on stderr, with every word it printed on stdout and
+/// What a failed command printed on stderr, with every word it printed on stdout and
 /// anything shaped like a token redacted.
-fn token_cmd_error(out: &str, err: &str) -> String {
+pub(crate) fn token_cmd_error(out: &str, err: &str) -> String {
     let mut err = err.trim().to_string();
     for word in out.split_whitespace() {
         err = err.replace(word, "[redacted]");

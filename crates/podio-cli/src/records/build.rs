@@ -349,12 +349,14 @@ fn build(ctx: &Ctx, a: &BuildArgs) -> Res<Value> {
             "GitHub read token can't see {repo}: read with your gh login for the next hour"
         ));
     }
-    let quiet = ctx
+    if let Some((st, s)) = ctx
         .open_read_only()
         .ok()
         .and_then(|s| Some((s.read().ok()?, s)))
-        .and_then(|(st, s)| super::notify::silence(&s, &st, super::clock::now_secs()));
-    errors.extend(quiet);
+    {
+        errors.extend(super::notify::sender_trouble(&st.meta, s.scope()));
+        errors.extend(super::notify::silence(&s, &st, super::clock::now_secs()));
+    }
     let mark = !(a.no_mark || a.print);
     let scope_dir = crate::skill::scope_dir(ctx).or_else(die)?;
     let (st, news) = super::write(ctx, |st, _| {
@@ -474,6 +476,7 @@ pub(super) fn run_pull(a: &PullArgs, ctx: &Ctx) -> Res<ExitCode> {
         .flatten()
         .collect()
     };
+    let by_page = super::notify::turned_on(ctx.scope().or_else(die)?).is_some();
     let (r, new, status, notify) = super::write(ctx, |st, _| {
         let mut lim = limits(st);
         if let Some(h) = a.stale_hours {
@@ -483,7 +486,16 @@ pub(super) fn run_pull(a: &PullArgs, ctx: &Ctx) -> Res<ExitCode> {
             lim.stall = h;
         }
         let r = derived::pull_report(st, lim, super::clock::now_secs(), &events)?;
-        let notify = super::notify::pending(st, built.get("url").and_then(Value::as_str));
+        let notify = if by_page {
+            vec![]
+        } else {
+            let mut es = super::notify::take_queued(st);
+            es.extend(super::notify::pending(
+                st,
+                built.get("url").and_then(Value::as_str),
+            ));
+            es
+        };
         let mut stalled: Vec<String> = strings(&r["stalled"])
             .iter()
             .map(|x| x.split_once(':').map_or(x.as_str(), |(n, _)| n).to_string())

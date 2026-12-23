@@ -29,14 +29,14 @@ pub(super) fn sessionless(app: &App, path: &str) -> bool {
         .is_some_and(|a| a.iter().any(|x| x == route))
 }
 
-/// Whether this `/security/set` body needs a passkey step-up: `github_read_token_cmd` names a
-/// command the server runs, and any other change that loosens protection while a passkey exists.
+/// Whether this `/security/set` body needs a passkey step-up: a setting that names a command the
+/// server runs, and any other change that loosens protection while a passkey exists.
 pub(super) fn needs_step_up(app: &App, body: &Value) -> bool {
     let key = text(body, "key").unwrap_or_default();
     if key.starts_with(security::ALLOW_PREFIX) {
         return super::allow::saves(body);
     }
-    key == "github_read_token_cmd" || {
+    security::COMMANDS.contains(&key) || {
         let value = body.get("value").cloned().unwrap_or(Value::Null);
         security::page_loosens(key, &value, scope_of(app, body))
     }
@@ -59,10 +59,10 @@ pub(super) fn set(
     if key.starts_with(security::ALLOW_PREFIX) {
         return super::allow::set(app, login, body, has_session, stepped);
     }
-    if key == "github_read_token_cmd" && stepped.is_none() {
-        return step_up_required(
-            "github_read_token_cmd names a command the server runs; confirm the change with your passkey",
-        );
+    if security::COMMANDS.contains(&key) && stepped.is_none() {
+        return step_up_required(format!(
+            "{key} names a command the server runs; confirm the change with your passkey"
+        ));
     }
     let scope = scope_of(app, body);
     let value = body.get("value").cloned().unwrap_or(Value::Null);
@@ -99,13 +99,13 @@ pub(super) fn set(
 /// What `/whoami` adds for the settings panel and the auth banner.
 pub(super) fn who(app: &App, login: Option<&str>) -> Value {
     let scope = Some(app.scope.as_str());
-    let gh = login.and_then(|l| {
-        app.ctx
-            .open_read_only()
-            .ok()
-            .and_then(|s| s.meta().ok())
-            .and_then(|m| github_login(&m, l))
-    });
+    let meta = app
+        .ctx
+        .open_read_only()
+        .ok()
+        .and_then(|s| s.meta().ok())
+        .unwrap_or_default();
+    let gh = login.and_then(|l| github_login(&meta, l));
     let page_auth = security::page_auth(scope);
     json!({
         "github_login": gh,
@@ -113,6 +113,7 @@ pub(super) fn who(app: &App, login: Option<&str>) -> Value {
         "auth_required": page_auth == "passkey",
         "security": security::effective(scope),
         "allow_rules": super::allow::listed(app),
+        "notify_tool_offered": crate::records::notify::offered(&meta, &app.scope).and_then(Result::ok),
     })
 }
 

@@ -687,7 +687,8 @@
       const su = await stepUp("/security/set", body);
       r = su.ok ? await post("/security/set", { ...body, stepup: su.stepup }) : su;
     }
-    if (r.ok) notice("Security: " + key + " " + JSON.stringify(r.out.from) + " → " + JSON.stringify(r.out.to) + " (" + r.out.scope + ")");
+    if (r.ok && key === "notify_tool") notice(value ? "This page now sends your notifications." : "Your orchestrator sends your notifications again.");
+    else if (r.ok) notice("Security: " + key + " " + JSON.stringify(r.out.from) + " → " + JSON.stringify(r.out.to) + " (" + r.out.scope + ")");
     else fail("Couldn't change " + key + ": " + (r.out.error || "failed"));
     return whoami();
   }
@@ -715,15 +716,34 @@
       ul.appendChild(li);
     }
     d.appendChild(ul);
+    d.appendChild(notifyTool(sec.notify_tool));
     const lab = el("label", { class: "uk-checkbox" });
     lab.appendChild(only);
     const text = el("span", { class: "uk-checkbox__text" });
     text.appendChild(el("span", { class: "uk-checkbox__label" }, "this scope only (else every page on this machine)"));
     lab.appendChild(text);
     d.appendChild(lab);
-    d.appendChild(el("div", { class: "muted" }, "Loosening a setting, or changing github_read_token_cmd, asks for your passkey."));
+    d.appendChild(el("div", { class: "muted" }, "Loosening a setting, or changing a command this page runs, asks for your passkey."));
     d.appendChild(allowRules());
     return d;
+  }
+  function notifyTool(on) {
+    const box = el("div", { class: "allow-rules" });
+    box.appendChild(el("h3", {}, "Notifications"));
+    const named = (v) => v.slice(65) + " (fingerprint " + v.slice(0, 12) + ")";
+    const button = (label, value) => {
+      const b = el("button", { type: "button", class: "uk-btn uk-btn--sm" }, label);
+      b.addEventListener("click", () => setSetting("notify_tool", value, true));
+      return b;
+    };
+    box.appendChild(el("p", {}, on ? "This page sends them with your tool: " + named(on) : "Your orchestrator sends them with its skill, when it next checks."));
+    if (on) box.appendChild(button("Turn off", ""));
+    const offered = me && me.notify_tool_offered;
+    if (offered) {
+      box.appendChild(el("p", {}, (on ? "A changed tool is ready: " : "This page can send them itself, with no agent, using: ") + named(offered)));
+      box.appendChild(button("Turn on", offered));
+    }
+    return box;
   }
   function allowRules() {
     const box = el("div", { class: "allow-rules" });
