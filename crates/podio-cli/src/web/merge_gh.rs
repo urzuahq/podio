@@ -1614,6 +1614,37 @@ pub(super) fn cleared_red(url: &str, clears: &[String]) -> Option<(Vec<String>, 
     Some((red.iter().map(|c| check_name(c)).collect(), run_ids(&red)))
 }
 
+/// Red or cancelled checks a newer green run of the same name hides, with their Actions runs, when
+/// GitHub blocks the PR and nothing runs. GitHub asks every run of a required check to pass, so a
+/// cancelled one holds the PR for ever while the newest looks green.
+pub(super) fn superseded(pr: &Value) -> Option<(Vec<String>, Vec<String>)> {
+    if text(pr, "mergeStateStatus") != Some("BLOCKED") {
+        return None;
+    }
+    let rollup = pr.get("statusCheckRollup");
+    let latest = latest_checks(rollup);
+    let all: Vec<&Value> = rollup?.as_array()?.iter().collect();
+    let runs_now = |c: &&&Value| {
+        text(c, "status").is_some_and(|s| !s.is_empty() && !s.eq_ignore_ascii_case("COMPLETED"))
+    };
+    if all.iter().any(|c| runs_now(&c)) {
+        return None;
+    }
+    let hidden: Vec<&Value> = all
+        .into_iter()
+        .filter(|c| RED.contains(&check_state(c).as_str()))
+        .filter(|c| !latest.iter().any(|l| std::ptr::eq(*l, *c)))
+        .collect();
+    let runs = run_ids(&hidden);
+    if runs.is_empty() {
+        return None;
+    }
+    let mut names: Vec<String> = hidden.iter().map(|c| check_name(c)).collect();
+    names.sort();
+    names.dedup();
+    Some((names, runs))
+}
+
 /// The red checks of a PR's head that a re-run asked for at `since` never started again: GitHub now and
 /// then leaves a failed job out of `--failed`, and the jobs that sum it up fail on its old result. Each
 /// is re-run by its own job, or with its run when several were left out. Their names and what GitHub
