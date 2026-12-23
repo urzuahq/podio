@@ -1,0 +1,63 @@
+# Code mode
+
+Code mode is how podio's agents work: an agent writes a small program that makes many tool calls, and only the program's answer comes back to it. podio's orchestration depends on it. Central and the domains use it to read many repos, pull requests, threads and machines in one step.
+
+## Why
+
+An agent that calls tools one at a time takes a turn for each, and every result stays in its context: whole logs, diffs and API replies. With code mode, one step can ask forty pull requests for their state, compare them, and return the three that need attention.
+
+## The parts
+
+| Part | What it is |
+|---|---|
+| `kit/cell.mjs` | Code mode itself: an MCP server that runs JavaScript programs, called cells. It is built into the podio binary |
+| `podio cell` | Starts that server. Claude runs it; you don't |
+| `mcp__cell__exec`, `mcp__cell__wait` | The two tools an agent sees: run a cell, and collect from one still running or stop it |
+| "Code mode" in `kit/common.md` | The instructions that tell every launched thread when and how to use it |
+| `podio wire` | Turns it on in every Claude account on the machine |
+
+## How it reaches a machine
+
+1. `podio install` puts the binary on each machine, with `cell.mjs` inside. There is no separate download, and code mode is updated with podio.
+2. `podio wire`, run on each machine, registers the `cell` server in every Claude account there and allows its two tools, so an agent isn't asked each time. It adds podio's hooks in the same run ([setup.md](setup.md)).
+3. `podio doctor` fails when Node.js is missing, or when an account lacks the server, its permission or a hook.
+
+Node.js is the only thing you install yourself. A session that is already running keeps the server it started, so restart it to pick up a change.
+
+`podio wire` covers Claude accounts. It doesn't set up Codex.
+
+## Using it
+
+A cell is plain JavaScript with top-level `await`. This one finds the repos with uncommitted work:
+
+```js
+const { stdout } = await tools.sh("ls -d ~/code/*/.git");
+const repos = stdout.trim().split("\n").map((p) => p.replace(/\/\.git$/, ""));
+const seen = await Promise.allSettled(repos.map(async (cwd) => {
+  const r = await tools.sh({ command: "git status --porcelain", cwd });
+  return { repo: cwd.split("/").pop(), files: r.stdout.split("\n").filter(Boolean).length };
+}));
+text(seen.filter((s) => s.status === "fulfilled" && s.value.files).map((s) => s.value));
+```
+
+| In a cell | What it does |
+|---|---|
+| `tools.sh` | Runs a shell command, here or on another machine with `hand: "<machine>"` |
+| `tools.gh`, `tools.t3`, `tools.podio` | Run that CLI and return its JSON |
+| `tools.read` | Reads a file |
+| `tools.agent` | Starts a headless subagent; four run at once |
+| `tools.hands` | Lists the machines |
+| `store`, `load` | Keep a value for a later cell |
+| `text` | Returns something to the agent. Nothing else comes back |
+
+Use a cell when a step needs several calls, a loop, a fan-out or a filter over large output. For one small call, use the ordinary tool. File edits stay with the ordinary tools too.
+
+## Limits
+
+- A cell can do whatever the agent's own shell can. It is not a sandbox.
+- The [tool guard](../spec/guard.md) checks a cell's source against the same patterns as a shell command.
+- A cell refuses to run anything on a machine marked `production` from another machine.
+- Every call is written to a journal, so a cell must never hold a secret.
+- A call that times out may have run. It is reported as unknown and never retried.
+
+The exact contract is in [spec/exec-tool.md](../spec/exec-tool.md).

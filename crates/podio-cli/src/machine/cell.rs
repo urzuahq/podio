@@ -117,36 +117,47 @@ pub(super) fn registered(file: &Path) -> bool {
         .is_some_and(|d| is_own(&d["mcpServers"]["cell"], &own))
 }
 
-/// Puts `entry` in one account's config; whether that changed it. A running session may write the
-/// file at any moment, so a write that lost the race is tried again on what is there now.
+/// Puts `entry` in one account's config; whether that changed it.
 fn register_in(file: &Path, entry: &Value, dry_run: bool) -> Result<bool> {
-    let at = |e: String| format!("{}: {e}", file.display());
-    let mut changed = false;
-    for _ in 0..10 {
-        let text = std::fs::read_to_string(file).map_err(|e| at(e.to_string()))?;
-        let mut doc: Map<String, Value> =
-            serde_json::from_str(&text).map_err(|e| at(e.to_string()))?;
+    edit(file, dry_run, |doc| {
         let servers = doc
             .entry("mcpServers")
             .or_insert_with(|| json!({}))
             .as_object_mut()
-            .ok_or_else(|| at("mcpServers is not an object".into()))?;
-        if servers.get("cell").is_some_and(|e| is_own(e, entry)) {
-            return Ok(changed);
+            .ok_or("mcpServers is not an object")?;
+        if !servers.get("cell").is_some_and(|e| is_own(e, entry)) {
+            servers.insert("cell".into(), entry.clone());
         }
-        changed = true;
-        if dry_run {
-            return Ok(true);
+        Ok(())
+    })
+}
+
+/// Changes one account's JSON file with `change`, keeping the file as it was before podio's first
+/// change beside it, as `<name>.before-podio`; whether that changed it. A running session may write
+/// the file at any moment, so a write that lost the race is tried again on what is there now.
+pub(super) fn edit(
+    file: &Path,
+    dry_run: bool,
+    change: impl Fn(&mut Map<String, Value>) -> Result<()>,
+) -> Result<bool> {
+    let at = |e: String| format!("{}: {e}", file.display());
+    for _ in 0..10 {
+        let text = std::fs::read_to_string(file).map_err(|e| at(e.to_string()))?;
+        let was: Map<String, Value> = serde_json::from_str(&text).map_err(|e| at(e.to_string()))?;
+        let mut doc = was.clone();
+        change(&mut doc).map_err(at)?;
+        if doc == was {
+            return Ok(false);
         }
-        servers.insert("cell".into(), entry.clone());
-        if write_private(file, &text, &doc).map_err(|e| at(e.to_string()))? {
+        if dry_run || write_private(file, &text, &doc).map_err(|e| at(e.to_string()))? {
             return Ok(true);
         }
     }
     Err(at("a Claude session keeps writing it; try again".into()))
 }
 
-fn register(dry_run: bool) -> Result<()> {
+/// Registers the tool in every account; what it did, for the caller to print.
+pub(super) fn register(dry_run: bool) -> Result<Value> {
     let entry = entry()?;
     node()?;
     let mut done = Vec::new();
@@ -165,8 +176,7 @@ fn register(dry_run: bool) -> Result<()> {
             missing.join(", ")
         ));
     }
-    out(&json!({"cell": entry, "accounts": done, "not_there_yet": missing, "dry_run": dry_run}));
-    Ok(())
+    Ok(json!({"cell": entry, "accounts": done, "not_there_yet": missing, "dry_run": dry_run}))
 }
 
 /// Replaces an account's config whole, keeping its mode: it holds credentials. False, with nothing
@@ -175,9 +185,22 @@ fn write_private(file: &Path, was: &str, doc: &Map<String, Value>) -> std::io::R
     let tmp = file.with_extension(format!("json.podio.{}", std::process::id()));
     let mode = std::fs::metadata(file)?.permissions();
     let text = serde_json::to_string_pretty(doc)?;
-    let made = std::fs::File::create(&tmp)
-        .and_then(|f| f.set_permissions(mode))
-        .and_then(|()| std::fs::write(&tmp, text))
+    let private = |path: &Path, text: &str| {
+        std::fs::File::create(path)
+            .and_then(|f| f.set_permissions(mode.clone()))
+            .and_then(|()| std::fs::write(path, text))
+    };
+    let mut backup = file.as_os_str().to_owned();
+    backup.push(".before-podio");
+    let made = private(&tmp, &text)
+        .and_then(|()| {
+            let backup = Path::new(&backup);
+            // The first one holds the file as it was before podio touched it.
+            if backup.exists() {
+                return Ok(());
+            }
+            private(backup, was)
+        })
         .and_then(|()| {
             let same = std::fs::read_to_string(file)? == was;
             if same {
@@ -193,7 +216,8 @@ fn write_private(file: &Path, was: &str, doc: &Map<String, Value>) -> std::io::R
 
 pub(super) fn run(a: &Args) -> std::result::Result<(), Exit> {
     if a.register {
-        return Ok(register(a.dry_run)?);
+        out(&register(a.dry_run)?);
+        return Ok(());
     }
     let mut cmd = Command::new(node()?);
     cmd.args(["--input-type=module", "-e", SCRIPT]);
