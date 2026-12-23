@@ -14,10 +14,11 @@ const HOME = os.homedir();
 const HOSTS_FILE = process.env.PODIO_HOSTS_FILE || path.join(HOME, ".config/podio/hosts.json");
 const STATE = process.env.PODIO_STATE_ROOT || path.join(HOME, ".local/share/podio");
 const JOURNAL = path.join(STATE, "exec/journal.jsonl");
-const DEFAULTS = { yield_time_ms: 10000, max_output_chars: 40000 };
+const DEFAULTS = { yield_time_ms: 60000, max_output_chars: 40000 };
 const CALL_TIMEOUT_MS = 120000;
 const AGENT_TIMEOUT_MS = 900000;
 const MAX_AGENTS = 4;
+const MAX_PROCESSES = 16;
 const MAX_BUFFER = 20 * 1024 * 1024;
 
 const INSTRUCTIONS = `Code mode: how agents here work. Use \`exec\` for any step that takes more than one command: reading or editing several files, looping, comparing, checking many PRs, threads or machines, or filtering long output. Use it instead of a one-off Python, Node or shell script. If \`exec\` isn't loaded, load it before the first such step.`;
@@ -48,7 +49,7 @@ declare const tools: {
 };
 
 Rules:
-- Fan out with Promise.allSettled; one rejected call does not stop the others.
+- Never await calls one by one in a loop when they don't depend on each other: map them and await Promise.allSettled. One rejected call does not stop the others, and 16 commands run at a time.
 - A call that fails with \`outcome: "unknown"\` (timeout, dropped connection) may or may not have run. Check the state before repeating anything that is not safe to repeat. Nothing is retried or moved to another machine for you.
 - Never put secrets in a cell: its source and tool arguments are recorded.
 - Output is capped (default ${DEFAULTS.max_output_chars} chars) and truncated past that. A cell still running after ${DEFAULTS.yield_time_ms} ms returns its id; call \`wait\` for the rest. Override per cell with a first line like: // @exec: {"yield_time_ms": 60000, "max_output_chars": 8000}
@@ -71,7 +72,7 @@ const TOOLS = [
   { name: "wait", description: "Collect more output from a cell that `exec` reported as still running, or stop it.", _meta: UPFRONT,
     inputSchema: { type: "object", required: ["cell_id"], properties: {
       cell_id: { type: "string" },
-      yield_time_ms: { type: "number", description: "How long to wait before returning again. Default 10000." },
+      yield_time_ms: { type: "number", description: `How long to wait before returning again. Default ${DEFAULTS.yield_time_ms}.` },
       terminate: { type: "boolean", description: "Stop the cell and kill the processes it started." } } } },
 ];
 
@@ -109,12 +110,44 @@ function fail(message, outcome, extra = {}) {
   return Object.assign(new Error(message), { outcome, ...extra });
 }
 
-function run(cell, argv, { stdin, timeout_ms = CALL_TIMEOUT_MS, remote = false } = {}) {
+let running = 0;
+const waiting = [];
+// A cell can ask for hundreds of commands at once; they take turns.
+async function run(cell, argv, opts) {
+  if (running >= MAX_PROCESSES) await new Promise((res) => waiting.push(res));
+  else running++;
+  try {
+    return await start(cell, argv, opts);
+  } finally {
+    const next = waiting.shift();
+    if (next) next();
+    else running--;
+  }
+}
+
+// Bash takes a socket on stdin, which is what a child gets here, for a remote login and runs the
+// whole ~/.bashrc before each command, unless SHLVL says it is already inside a shell. The first
+// command still runs it, for the PATH it sets.
+let shellEnv;
+function localEnv() {
+  shellEnv ??= new Promise((resolve) => {
+    let out = "";
+    const c = spawn("bash", ["-c", 'printf %s "$PATH"'], { stdio: ["pipe", "pipe", "ignore"], env: { ...process.env, SHLVL: "0" } });
+    c.stdout.on("data", (d) => { out += d; });
+    c.on("error", () => resolve(process.env));
+    c.on("close", () => resolve({ ...process.env, PATH: out || process.env.PATH, SHLVL: "1" }));
+    c.stdin.end();
+  });
+  return shellEnv;
+}
+
+async function start(cell, argv, { stdin, timeout_ms = CALL_TIMEOUT_MS, remote = false } = {}) {
+  const env = await localEnv();
   return new Promise((resolve, reject) => {
     // A terminated cell's code may still be running; nothing it asks for starts.
     if (cell.terminated) return reject(fail("cell terminated", "not_run"));
     const started = Date.now();
-    const child = spawn(argv[0], argv.slice(1), { stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawn(argv[0], argv.slice(1), { stdio: ["pipe", "pipe", "pipe"], env });
     cell.children.add(child);
     let stdout = "", stderr = "", over = false;
     const add = (which) => (d) => {
@@ -215,6 +248,9 @@ function makeTools(cell) {
     orch: wrap("podio", cli("podio")), // the old name, for cells that still use it
     read: wrap("read", async (input) => {
       const o = typeof input === "string" ? { path: input } : input || {};
+      if (resolveHand(o.hand).local && !cell.terminated) {
+        try { return await fs.promises.readFile(o.path, "utf8"); } catch (e) { throw fail(e.message, "failed"); }
+      }
       const r = await sh({ command: `cat ${q(o.path)}`, hand: o.hand });
       if (r.code !== 0) throw fail(clip(r.stderr.trim(), 300), "failed");
       return r.stdout;

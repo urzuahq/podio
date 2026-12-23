@@ -940,6 +940,29 @@ fn claude_loads_the_cell_from_the_start_and_sees_all_of_what_it_says() {
 }
 
 #[test]
+fn a_cells_commands_run_the_shells_startup_file_once() {
+    if Command::new("node").arg("--version").output().is_err() {
+        eprintln!("skipped: no node");
+        return;
+    }
+    let h = Home::new();
+    h.write(
+        ".bashrc",
+        "echo ran >> \"$HOME/startups\"\nexport PATH=\"$HOME/mine:$PATH\"\n",
+    );
+    let code = "const r = await Promise.all([...Array(40)].map(() => tools.sh('echo $PATH'))); text(r.every((x) => x.stdout.includes('/mine:')))";
+    let a = cell_answers(
+        &h,
+        &[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "exec", "arguments": {"code": code}}}),
+        ],
+    );
+    assert_eq!(a[0]["result"]["content"][0]["text"], "true", "{}", a[0]);
+    let ran = fs::read_to_string(h.0.join("startups")).unwrap();
+    assert_eq!(ran.lines().count(), 1, "{ran}");
+}
+
+#[test]
 fn a_cell_edits_a_file_only_when_each_text_is_there_once() {
     if Command::new("node").arg("--version").output().is_err() {
         eprintln!("skipped: no node");

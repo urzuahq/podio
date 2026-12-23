@@ -111,6 +111,13 @@ impl Who {
     }
 }
 
+/// The guard's own pattern for a one-off script in the shell, so a report counts what it would.
+pub(crate) fn one_off_script() -> Option<fancy_regex::Regex> {
+    let own = profile::kit_profiles(None).ok()?;
+    let rx = own.get("*")?["deny_shell"]["one-off-script"].as_str()?;
+    fancy_regex::Regex::new(rx).ok()
+}
+
 fn valid_scope(s: &str) -> bool {
     regex::Regex::new(r"^[a-z0-9][a-z0-9-]{0,40}$")
         .expect("a valid pattern")

@@ -8,6 +8,9 @@ Status: draft. Source: MILE-19, MILE-27. Code: `crates/podio-cli/src/machine/cel
 
 - Both tools carry `_meta: {"anthropic/alwaysLoad": true}`, so Claude Code loads them at session start rather than by name only. It cuts an upfront description and a server's instructions at 4,096 characters, and a test holds both under that.
 - `tools.edit` writes nothing unless each `old` text occurs exactly once and the file is still what it read. The new file replaces the old one whole, so a dropped connection leaves the old one.
+- At most 16 commands run at once; more wait their turn. A cell returns after 60 seconds if it is still running, and `wait` collects the rest.
+- Bash runs the whole `~/.bashrc` before a command when its input is a socket, as it is here. The server lets it once, keeps the `PATH` it sets, and skips it after that. A file on this machine is read without a shell.
+- `podio cell --report [--days N]` counts steps by day from the transcripts of every Claude account on the machine: code mode, one-off scripts and other shell commands.
 - Every call is journaled before and after, in `<state root>/exec/journal.jsonl`.
 - A call that times out or loses its connection reports an unknown outcome and is never retried.
 - A machine marked `production` in the hosts file is refused from any other machine.
