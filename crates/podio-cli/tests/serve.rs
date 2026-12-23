@@ -6738,6 +6738,104 @@ fn an_approval_handed_to_github_re_runs_the_checks_it_clears_and_leaves_needs_yo
 }
 
 #[test]
+fn a_cancelled_run_behind_a_green_one_is_re_run_and_a_long_wait_tells_the_owner() {
+    for held in ["awaiting", "auto"] {
+        let e = Env::new();
+        e.thread("api", "domain", "here");
+        github_pr(&e, HEAD, "APPROVED", false);
+        let p = e.dir.join("gh/pr.json");
+        let mut pr: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+        let check = |state: &str, at: &str, run: i64| {
+            json!({"__typename": "CheckRun", "name": "decider gate", "workflowName": "gate", "status": "COMPLETED",
+                "conclusion": state, "startedAt": at, "detailsUrl": format!("https://github.com/o/r/actions/runs/{run}/job/{}", run / 10)})
+        };
+        pr["mergeStateStatus"] = json!("BLOCKED");
+        pr["statusCheckRollup"] = json!([
+            check("SUCCESS", "2026-12-10T00:01:00Z", 222),
+            check(
+                if held == "auto" {
+                    "FAILURE"
+                } else {
+                    "CANCELLED"
+                },
+                "2026-12-10T00:00:00Z",
+                111
+            )
+        ]);
+        fs::write(&p, pr.to_string()).unwrap();
+        fs::write(
+            e.dir.join("gh/mergestate.json"),
+            json!({"data": {"repository": {"pullRequest": {"state": "OPEN", "headRefOid": HEAD,
+                "isInMergeQueue": false, "mergeCommit": null, "autoMergeRequest": {"enabledAt": "2026-12-10T00:00:00Z"}}}}})
+            .to_string(),
+        )
+        .unwrap();
+        let ago = |mins: i64| {
+            let o = Command::new("date")
+                .args([
+                    "-u",
+                    "-d",
+                    &format!("-{mins} minutes"),
+                    "+%Y-%m-%dT%H:%M:%S+00:00",
+                ])
+                .output()
+                .unwrap();
+            json!(String::from_utf8_lossy(&o.stdout).trim())
+        };
+        let stamp = |mins: i64| json!({"by": ME, "head": HEAD, "via": "watch", "at": ago(mins), "approved_at": ago(mins)});
+        let id = merge_todo(&e, 7, HEAD, "standard", &json!({held: stamp(5)}));
+        let (s, _a) = signed_in_with(&e, &[("PODIO_MERGE_WATCH_EVERY", "1")]);
+        let now = |k: &str| todo_of(&e, id)["merge"][held][k].clone();
+        let long = |f: &dyn Fn() -> bool| (0..4).any(|_| eventually(f));
+        assert!(
+            long(&|| now("unblocked").is_string()),
+            "{held}: {}",
+            todo_of(&e, id)
+        );
+        let calls = e.gh_calls();
+        assert!(
+            calls.contains("run rerun --job 11 -R o/r"),
+            "{held}: {calls}"
+        );
+        assert!(!calls.contains("--job 22"), "{held}: {calls}");
+        assert!(now("late").is_null(), "{held}: not yet");
+
+        let mut old = todo_of(&e, id)["merge"][held].clone();
+        for k in ["at", "approved_at"] {
+            old[k] = ago(21);
+        }
+        e.edit(|st| {
+            let t = st
+                .list_mut(Collection::Todos)
+                .iter_mut()
+                .find(|t| t["id"] == id)
+                .unwrap();
+            t["merge"][held] = old;
+        });
+        assert!(
+            long(&|| now("late").is_string()),
+            "{held}: {}",
+            todo_of(&e, id)
+        );
+        std::thread::sleep(Duration::from_millis(2500));
+        assert_eq!(e.gh_calls().matches("run rerun").count(), 1, "{held}: once");
+        assert_eq!(
+            e.store().events(Some("merge.late"), 0).unwrap().len(),
+            1,
+            "{held}: once"
+        );
+        let st = e.state();
+        let told = st.list(Collection::Messages).iter().any(|m| {
+            m["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("still isn't merged"))
+        });
+        assert!(told, "{held}");
+        drop(s);
+    }
+}
+
+#[test]
 fn a_hold_turns_off_githubs_auto_merge_before_it_is_recorded() {
     let e = Env::new();
     github_pr(&e, HEAD, "APPROVED", false);

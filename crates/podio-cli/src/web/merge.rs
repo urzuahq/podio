@@ -33,6 +33,8 @@ const AWAIT_LIMIT: i64 = 3 * 3600;
 /// How an approval refused by a hold reads in a store an older podio wrote; the watch takes it back.
 const REFUSED_HELD: &str = "merge refused after approval: held: ";
 const AWAIT_SETTLE: i64 = 90;
+/// How long an approved PR may sit unmerged before its owner hears of it, whatever the cause.
+const AWAIT_LATE: i64 = 20 * 60;
 const DIFFS_KEPT: usize = 50;
 
 static TRANSIENT: LazyLock<Regex> = LazyLock::new(|| {
@@ -1948,6 +1950,95 @@ fn rerun_left_out(
     Some(note)
 }
 
+/// Re-runs, once, the cancelled or red runs a newer green one hides from podio but not from GitHub;
+/// what to note on the card.
+fn unblock(app: &App, mt: &MergeTodo, held: &Value, pr: &Value, since: i64) -> Option<Value> {
+    if since <= AWAIT_SETTLE || is_set(held.get("unblocked")) {
+        return None;
+    }
+    let (names, jobs) = gh::superseded(pr)?;
+    let person = super::github_app::later(app, &py_str(held.get("by")));
+    let errors = gh::rerun_jobs(&mt.url, &jobs);
+    let runs: Vec<&String> = jobs.keys().collect();
+    drop(person);
+    log_event(
+        app,
+        "page",
+        "merge.rerun",
+        &mt.url,
+        &json!({"todo": mt.t["id"], "head": mt.head, "checks": &names, "reruns": &runs, "superseded": true, "errors": &errors}),
+    );
+    let mut note = json!({"unblocked": now(), "rerun_checks": names});
+    if !errors.is_empty() {
+        note["rerun_errors"] = json!(errors);
+    }
+    Some(note)
+}
+
+/// Tells the owner, once, that a PR the person approved is still not merged after `AWAIT_LATE`, and
+/// what it waits on; what to note on the card.
+fn tell_late(
+    app: &App,
+    t: &Value,
+    mt: &MergeTodo,
+    held: &Value,
+    since: i64,
+    waits: &[String],
+) -> Option<Value> {
+    if since <= AWAIT_LATE || is_set(held.get("late")) || is_set(held.get("stuck")) {
+        return None;
+    }
+    let id = py_str(t.get("id"));
+    let why = if waits.is_empty() {
+        "GitHub gives no reason".to_string()
+    } else {
+        format!("it waits on {}", waits.join(", "))
+    };
+    log_event(
+        app,
+        "page",
+        "merge.late",
+        &mt.url,
+        &json!({"todo": t["id"], "head": mt.head, "why": why}),
+    );
+    let mins = since / 60;
+    let note = Note {
+        kind: "fyi",
+        reference: format!("task {id}"),
+        summary: format!("{} is approved and has waited {mins} minutes to merge: {why}", mt.url),
+        text: format!(
+            "FROM: status page · KIND: task · REF: task {id}\n\nThe user approved {}, and it has waited {mins} minutes and still isn't merged: {why}. Find out why and fix it; the user has nothing left to tap. podio keeps trying, and says this once.\n",
+            mt.url
+        ),
+    };
+    actions::tell_owner(app, &py_str(held.get("by")), actions::owner_of(t), &note);
+    Some(json!({"late": now()}))
+}
+
+/// The two above, for a PR GitHub holds, looked at every tenth pass.
+fn nudge_blocked(
+    app: &App,
+    t: &Value,
+    id: &str,
+    mt: &MergeTodo,
+    kind: &str,
+    q: &Value,
+) -> Option<Value> {
+    let since = age(&q["at"]);
+    if since <= AWAIT_SETTLE || !due(format!("{} blocked", scoped(app, id)), await_every() * 10) {
+        return None;
+    }
+    let req = gh::requirements(&mt.url, &mt.head);
+    let note = unblock(app, mt, q, &req.pr, since)
+        .or_else(|| tell_late(app, t, mt, q, since, &waits_of(&req)))?;
+    held_note(app, id, kind, &note);
+    Some(json!({"todo": t["id"], "noted": note}))
+}
+
+fn waits_of(req: &gh::Req) -> Vec<String> {
+    req.blocked.iter().cloned().chain(req.unmet()).collect()
+}
+
 /// Keeps a PR GitHub holds from waiting on a check nobody re-runs: re-runs what the approval clears
 /// once, and tells the owner when it is red again after that.
 fn nudge_held(
@@ -2076,7 +2167,10 @@ fn watch_held(app: &App, did: &mut Vec<Value>) {
             if let Some(base) = base {
                 unhand_stacked(app, &id, &mt, kind, &q, &base, did);
             } else {
-                did.extend(nudge_held(app, t, &id, &mt, kind, &q));
+                did.extend(
+                    nudge_held(app, t, &id, &mt, kind, &q)
+                        .or_else(|| nudge_blocked(app, t, &id, &mt, kind, &q)),
+                );
             }
             continue;
         }
@@ -2456,6 +2550,9 @@ pub(super) fn watch_awaiting(app: &App) -> Vec<Value> {
                 if let Some(o) = a.as_object_mut() {
                     o.remove("failed");
                 }
+                if let Some(note) = tell_late(app, t, &mt, aw, since, &[err]) {
+                    a = with(&a, note);
+                }
                 did.push(await_update(app, &id, &url, Some(a), None));
             } else if status != 200 {
                 let a = with(
@@ -2466,6 +2563,12 @@ pub(super) fn watch_awaiting(app: &App) -> Vec<Value> {
             } else {
                 did.push(json!({"todo": t["id"], "merged": body["merged"]}));
             }
+            continue;
+        }
+        let noted = unblock(app, &mt, aw, &req.pr, since)
+            .or_else(|| tell_late(app, t, &mt, aw, since, &waits_of(&req)));
+        if let Some(note) = noted {
+            did.push(await_update(app, &id, &url, Some(with(aw, note)), None));
             continue;
         }
         let red_only = !req.failing.is_empty() && req.waiting.is_empty();
