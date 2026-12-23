@@ -211,7 +211,7 @@
     for (let n = 2; name && taken.includes(name); n++) name = base + " " + n;
     return name;
   }
-  async function enroll() {
+  async function enroll(thisDevice) {
     const code = $("#enroll-code") ? $("#enroll-code").value : undefined;
     let label = null;
     try { label = prompt("Name this passkey, so you can tell it apart later:", newName()); } catch (_) {}
@@ -222,10 +222,13 @@
     pk.challenge = b64uToBuf(pk.challenge);
     pk.user.id = b64uToBuf(pk.user.id);
     for (const c of pk.excludeCredentials || []) c.id = b64uToBuf(c.id);
+    if (thisDevice === true) pk.authenticatorSelection = { ...pk.authenticatorSelection, authenticatorAttachment: "platform" };
     // Some authenticators give PRF output later only for a passkey made with it asked for.
     pk.extensions = { ...pk.extensions, prf: {} };
     let cred;
-    try { cred = await navigator.credentials.create({ publicKey: pk }); } catch (e) { return fail(String(e)); }
+    try { cred = await navigator.credentials.create({ publicKey: pk }); } catch (e) {
+      return fail(e && e.name === "InvalidStateError" ? "This device already has one of your passkeys. Pick it when you're asked to confirm." : String(e));
+    }
     const { prf, ...extensions } = cred.getClientExtensionResults();
     const credential = {
       id: cred.id, rawId: bufToB64u(cred.rawId), type: cred.type, extensions,
@@ -235,7 +238,8 @@
     if (!r.ok) return fail(r.out.error);
     if (r.out.prf) notice("Passkey added: " + r.out.label + ".");
     else notice("Passkey added: " + r.out.label + ". It signs you in here, but it won't work for GitHub sign-in: this browser or device made an older kind.");
-    offerOld = !!r.out.prf;
+    offerHere.set("");
+    if (r.out.prf) offerShare.set(r.out.registered);
     if (!me.session) return signIn();
     return whoami();
   }
@@ -248,6 +252,7 @@
     const r0 = cred.response;
     const { prf: made, ...extensions } = cred.getClientExtensionResults();
     const first = made && made.results && made.results.first;
+    usedElsewhere = cred.authenticatorAttachment === "cross-platform";
     return {
       prf: first ? bufToB64u(first) : undefined,
       id: cred.id, rawId: bufToB64u(cred.rawId), type: cred.type, extensions,
@@ -271,6 +276,7 @@
     const r = await post("/auth/login", { attempt: o.out.attempt, credential, prf });
     if (!r.ok) return fail(r.out.error);
     clearErrors();
+    offerHere.set(usedElsewhere && !notHere() && (await thisDeviceCan()) ? 1 : "");
     await whoami();
     return true;
   }
@@ -282,16 +288,65 @@
     notice(msg || "Failed.", true);
     return false;
   }
-  // Set when a passkey that works for GitHub sign-in has just been added next to one that doesn't.
-  let offerOld = false;
+  // Whether the last passkey used is on another device, such as a phone confirming for a computer.
+  let usedElsewhere = false;
+  // Kept for the tab, since the page reloads itself between one step and the next.
+  const offer = (k) => ({ get: () => session.get("podio.offer." + k) || "", set: (v) => (v ? session.set("podio.offer." + k, String(v)) : session.del("podio.offer." + k)) });
+  const offerHere = offer("here"), offerShare = offer("share");
+  const NOT_HERE = "podio.passkey.not-here";
+  const notHere = () => { try { return !!localStorage.getItem(NOT_HERE); } catch (_) { return false; } };
+  const thisDeviceCan = async () => { try { return await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable(); } catch (_) { return false; } };
+  function hereOffer() {
+    if (!offerHere.get()) return null;
+    const box = el("div", { class: "github-box offer" });
+    box.append(el("strong", {}, "Add a passkey for this computer?"),
+      el("p", {}, "You signed in with another device. With a passkey here, you confirm on this computer and don't need the other one."),
+      button("Add this computer", () => enroll(true), "primary"), " ",
+      button("Not now", () => { offerHere.set(""); try { localStorage.setItem(NOT_HERE, "1"); } catch (_) {} renderAuth(); }, "quiet"));
+    return box;
+  }
+  const canShare = (k) => k.prf !== false && k.rp_id === location.hostname && !!(me.github && me.github.registered) && !locksGitHub(k);
+  function shareOffer() {
+    const k = here().find((x) => x.id === offerShare.get());
+    if (!k || !canShare(k)) return null;
+    const box = el("div", { class: "github-box offer" });
+    box.append(el("strong", {}, "Use this passkey for GitHub too?"),
+      el("p", {}, me.github.unlocked_until
+        ? "Confirm once with " + k.name + ". After that, either passkey works."
+        : "First confirm with a passkey that already opens your GitHub sign-in, then with " + k.name + ". After that, either one works."),
+      button("Use it for GitHub", () => shareKey(k), "primary"), " ",
+      button("Not now", () => { offerShare.set(""); renderAuth(); }, "quiet"));
+    return box;
+  }
+  async function shareKey(k) {
+    let r;
+    // Two confirmations in a row: a reload between them would lose the first.
+    busy++;
+    try {
+      const u = await confirmed("/github/unlock", {});
+      r = u.ok ? await confirmed("/github/share", { id: k.id, ticket: u.out.ticket }) : u;
+    } finally { busy--; }
+    if (r.ok) { offerShare.set(""); notice(k.name + " now opens your GitHub sign-in."); }
+    else fail("Couldn't use " + k.name + " for GitHub: " + (r.out.error || "failed"));
+    await whoami();
+  }
+  // The older passkeys the person chose to keep beside one that works for the GitHub sign-in.
+  const KEPT = "podio.passkeys.kept";
+  const kept = () => { try { return parse(localStorage.getItem(KEPT), []); } catch (_) { return []; } };
+  function keep(ids) { try { localStorage.setItem(KEPT, JSON.stringify([...new Set([...kept(), ...ids])])); } catch (_) {} }
+  function madeOn(k) {
+    const d = new Date(k.created), now = new Date();
+    return d.toLocaleDateString("en-GB", { day: "numeric", month: "long", ...(d.getFullYear() === now.getFullYear() ? {} : { year: "numeric" }) });
+  }
+  const dated = (k) => "the one from " + madeOn(k) + " (" + k.name + ")";
   const here = () => ((me && me.passkeys) || []).filter((k) => k.rp_id === location.hostname);
   const locksGitHub = (k) => ((me.github && me.github.passkeys) || []).includes(k.id);
   const isLast = (k) => me.passkeys.length === 1 || (k.rp_id === location.hostname && here().length === 1);
   async function removeKey(k) {
-    const github = locksGitHub(k);
-    const why = github ? "\n\nIt unlocks your GitHub sign-in. That goes too, and you'd set it up again." : "";
+    const github = locksGitHub(k) && me.github.passkeys.length === 1;
+    const why = github ? "\n\nNo other passkey opens your GitHub sign-in. That goes too, and you'd set it up again." : "";
     let ok = false;
-    try { ok = confirm("Remove the passkey " + k.name + "?" + why + "\n\nYou'll confirm with a passkey."); } catch (_) {}
+    try { ok = confirm("Remove the passkey from " + madeOn(k) + " (" + k.name + ")?" + why + "\n\nYou'll confirm with a passkey."); } catch (_) {}
     if (!ok) return;
     const r = await confirmed("/auth/passkey/remove", github ? { id: k.id, github } : { id: k.id });
     if (r.ok) notice("Passkey removed: " + k.name + ". You can delete it from that device's password manager too.");
@@ -314,7 +369,8 @@
       const facts = el("div", { class: "muted" });
       facts.append("Added ", timeEl(k.created), " · ", ...(k.last_used ? ["last used ", timeEl(k.last_used)] : ["never used"]));
       li.append(el("strong", {}, k.name), facts, el("div", {}, "Works for GitHub sign-in: " + FOR_GITHUB(k)));
-      if (locksGitHub(k)) li.append(el("div", {}, "Unlocks your GitHub sign-in now"));
+      if (locksGitHub(k)) li.append(el("div", {}, "Opens your GitHub sign-in"));
+      else if (canShare(k)) li.append(button("Use it for GitHub", () => shareKey(k)), " ");
       if (k.rp_id !== location.hostname) li.append(el("div", { class: "muted" }, "For another address: " + k.rp_id));
       if (isLast(k)) li.append(el("div", { class: "muted" }, "Your only passkey here. Add another before you remove it."));
       else li.append(button("Remove", () => removeKey(k)));
@@ -324,13 +380,13 @@
     return d;
   }
   function olderOffer() {
-    const old = here().filter((k) => k.prf === false);
-    if (!offerOld || !old.length || !here().some((k) => k.prf === true)) return null;
+    const old = here().filter((k) => k.prf === false && !kept().includes(k.id)), best = here().find((k) => k.prf === true);
+    if (!old.length || !best) return null;
     const box = el("div", { class: "github-box older-offer" });
     box.append(el("strong", {}, "Remove the older passkey?"),
-      el("p", {}, "Your new passkey does everything the older one did. With both, your device may offer the wrong one."));
-    for (const k of old) box.append(button("Remove " + k.name, () => removeKey(k), "primary"), " ");
-    box.append(button("Keep it", () => { offerOld = false; renderAuth(); }, "quiet"));
+      el("p", {}, "It can't be used for the GitHub sign-in. If it's on the same device as " + dated(best) + ", that one does everything it did, and your device may offer the wrong one. Keep it if it's your only passkey on another device."));
+    for (const k of old) box.append(button("Remove " + dated(k), () => removeKey(k), "primary"), " ");
+    box.append(button("Keep it", () => { keep(old.map((k) => k.id)); renderAuth(); }, "quiet"));
     return box;
   }
   function renderAuth() {
@@ -351,7 +407,7 @@
       out.onclick = signOut;
       add(out);
       const more = el("button", { type: "button", class: "uk-btn" }, "Add a passkey");
-      more.onclick = enroll;
+      more.onclick = () => enroll();
       add(more);
       add(passkeyList());
     } else if (me.first_enrollment) {
@@ -375,7 +431,8 @@
     }
     if (me && me.session && me.can_answer) add(settingsPanel());
     const older = me && me.session && me.can_answer && olderOffer();
-    if (older) top.appendChild(older);
+    const signed = me && me.session && me.can_answer;
+    for (const o of signed ? [shareOffer(), older, hereOffer()] : []) if (o) top.appendChild(o);
     if (me && me.can_answer && me.github) githubBox(top, account || top);
     restoreOpen(box);
     tick(box);

@@ -32,6 +32,11 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 const SPARE_SECS: i64 = 300;
 const TAG: usize = 16;
 const UNREACHED: &str = "can't reach GitHub";
+/// Lets another of the login's passkeys open the sign-in, with the ticket `UNLOCK` gave.
+const SHARE: &str = "/github/share";
+const UNLOCK: &str = "/github/unlock";
+/// How long a passkey's confirmation waits for the passkey it lets in.
+const TICKET_TTL: Duration = Duration::from_secs(120);
 /// GitHub's limit on an App's callback URLs.
 const MAX_CALLBACKS: usize = 10;
 
@@ -255,6 +260,7 @@ fn window_end(app: &App, session: &str, login: &str, now: i64) -> Option<i64> {
 
 /// Drops every key that no longer counts.
 pub(super) fn relock(app: &App, now: i64) {
+    app.auth.github.prune();
     let doc = app.auth.files.read::<Doc>(FILE).unwrap_or_default();
     app.auth.unlocked.drop_where(|session, o| {
         let opens = doc
@@ -315,9 +321,19 @@ pub(super) fn sign_in_unlocks(app: &App, login: &str) -> bool {
     !super::broker::enabled() && super::http::stepup_ttl(app).is_some() && signed_in(app, login)
 }
 
+/// What a flow is for. One made for another purpose is refused, and stays for its own.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum For {
+    /// Creating the App on GitHub.
+    Register,
+    SignIn,
+    /// Letting another passkey open the sign-in; it never goes to GitHub.
+    Share,
+}
+
 /// A trip to GitHub in progress, by its `state`: single use, for the session that started it.
 struct Flow {
-    register: bool,
+    what: For,
     held: Option<Held>,
     session: String,
     login: String,
@@ -338,7 +354,7 @@ impl std::fmt::Debug for Flows {
 impl Flows {
     fn start(
         &self,
-        register: bool,
+        what: For,
         held: Option<Held>,
         session: &str,
         login: &str,
@@ -351,7 +367,11 @@ impl Flows {
             .lock()
             .map_err(|_| AuthError("GitHub sign-in state is poisoned".into()))?;
         let now = Instant::now();
-        m.retain(|_, f| f.expires > now);
+        let mark = super::auth::csrf_for(session);
+        // A session has one ticket at a time, so asking again can't push out someone's trip.
+        m.retain(|_, f| {
+            f.expires > now && !(what == For::Share && f.what == For::Share && f.session == mark)
+        });
         if m.len() >= MAX_FLOWS {
             if let Some(k) = m
                 .iter()
@@ -364,7 +384,7 @@ impl Flows {
         m.insert(
             state.clone(),
             Flow {
-                register,
+                what,
                 held,
                 session: super::auth::csrf_for(session),
                 login: login.to_string(),
@@ -376,11 +396,28 @@ impl Flows {
         Ok((state, verifier))
     }
 
+    fn end_within(&self, state: &str, ttl: Duration) {
+        if let Ok(mut m) = self.0.lock() {
+            if let Some(f) = m.get_mut(state) {
+                f.expires = f.expires.min(Instant::now() + ttl);
+            }
+        }
+    }
+
+    /// Drops what has expired, and the keys it holds.
+    fn prune(&self) {
+        if let Ok(mut m) = self.0.lock() {
+            let now = Instant::now();
+            m.retain(|_, f| f.expires > now);
+        }
+    }
+
     /// Whether the passkey check made before this trip covers its end, on the same session.
     fn covers(&self, state: &str, session: &str, login: &str) -> bool {
         self.0.lock().is_ok_and(|m| {
             m.get(state).is_some_and(|f| {
-                f.held.is_some()
+                f.what != For::Share
+                    && f.held.is_some()
                     && f.expires > Instant::now()
                     && f.login == login
                     && f.session == super::auth::csrf_for(session)
@@ -394,12 +431,16 @@ impl Flows {
         }
     }
 
-    fn take(&self, state: &str, session: &str, login: &str) -> Result<Flow> {
-        let f = self
+    fn take(&self, state: &str, session: &str, login: &str, share: bool) -> Result<Flow> {
+        let mut m = self
             .0
             .lock()
-            .map_err(|_| AuthError("GitHub sign-in state is poisoned".into()))?
-            .remove(state);
+            .map_err(|_| AuthError("GitHub sign-in state is poisoned".into()))?;
+        let fits = m
+            .get(state)
+            .is_some_and(|f| (f.what == For::Share) == share);
+        let f = if fits { m.remove(state) } else { None };
+        drop(m);
         let Some(mut f) = f.filter(|f| f.expires > Instant::now()) else {
             return fail("this GitHub sign-in has expired or was already used; start it again");
         };
@@ -408,7 +449,9 @@ impl Flows {
         }
         // A registration only needs the same person: an App whose trip can't be finished after a new
         // passkey sign-in would be left on GitHub with nothing holding its secret.
-        if f.login != login || !f.register && f.session != super::auth::csrf_for(session) {
+        if f.login != login
+            || f.what != For::Register && f.session != super::auth::csrf_for(session)
+        {
             return fail("this GitHub sign-in was started from another session; start it again");
         }
         Ok(f)
@@ -596,7 +639,12 @@ pub(super) fn signed_in(app: &App, login: &str) -> bool {
 }
 
 /// The short ids of the passkeys that open what `path` needs of `login`'s GitHub sign-in.
-pub(super) fn opened_by(app: &App, login: &str, path: &str) -> Vec<String> {
+pub(super) fn opened_by(app: &App, login: &str, path: &str, body: &Value) -> Vec<String> {
+    // Sharing the sign-in is confirmed with the passkey it is shared with, which doesn't open it yet.
+    if path == SHARE {
+        let id = body.get("id").and_then(Value::as_str).unwrap_or_default();
+        return vec![id.to_string()];
+    }
     if !wants_prf(app, login, path) {
         return Vec::new();
     }
@@ -641,11 +689,13 @@ pub(super) fn who(app: &App, login: Option<&str>, session: Option<&str>, now: i6
     }
 }
 
-/// Whether this passkey, by its short id, opens a saved GitHub sign-in.
-pub(super) fn opens_sign_in(files: &Files, passkey: &str) -> bool {
-    files
-        .read::<Doc>(FILE)
-        .is_ok_and(|d| d.logins.values().any(|e| e.keys.contains_key(passkey)))
+/// Whether this passkey, by its short id, is the only one that opens a saved GitHub sign-in.
+pub(super) fn alone_opens(files: &Files, passkey: &str) -> bool {
+    files.read::<Doc>(FILE).is_ok_and(|d| {
+        d.logins
+            .values()
+            .any(|e| e.keys.len() == 1 && e.keys.contains_key(passkey))
+    })
 }
 
 /// A removed passkey opens the sign-in no more; one that nothing opens is dropped.
@@ -856,6 +906,8 @@ pub(super) fn route(app: &App, path: &str, body: &Value, c: &Caller<'_>) -> Outc
         "/github/start" => start(app, c),
         "/github/finish" => finish(app, body, c),
         "/github/test" => test(app, c),
+        UNLOCK => unlock(app, c),
+        SHARE => share(app, body, c),
         "/github/forget" => forget(app, c),
         _ => return (404, json!({"error": "not found"})),
     };
@@ -875,7 +927,7 @@ pub(super) fn confirmed(app: &App, path: &str, body: &Value, c: &Caller<'_>) -> 
                 .unwrap_or_default();
             app.auth.github.covers(state, c.session, c.login)
         }
-        "/github/start" | "/github/test" => is_unlocked(app, c.session, c.login, c.now),
+        "/github/start" | "/github/test" | UNLOCK => is_unlocked(app, c.session, c.login, c.now),
         _ => false,
     }
 }
@@ -905,10 +957,10 @@ fn register(app: &App, c: &Caller<'_>) -> Result<Value> {
         return fail("a GitHub App is already set up; remove it here first");
     }
     let held = Held::Prf(passkey.to_string(), prf.clone());
-    let (state, _) = app
-        .auth
-        .github
-        .start(true, Some(held), c.session, c.login, c.site)?;
+    let (state, _) =
+        app.auth
+            .github
+            .start(For::Register, Some(held), c.session, c.login, c.site)?;
     Ok(json!({
         "action": format!("https://github.com/settings/apps/new?state={state}"),
         "manifest": manifest(app, c.site, c.login)?.to_string(),
@@ -923,11 +975,58 @@ fn start(app: &App, c: &Caller<'_>) -> Result<Value> {
     sign_in_trip(app, c, &e, key)
 }
 
+/// A ticket that holds the opened key in memory until another passkey takes it, since `always`
+/// keeps no key between two requests.
+fn unlock(app: &App, c: &Caller<'_>) -> Result<Value> {
+    let Some(e) = load(&app.auth.files, c.login)? else {
+        return fail("no GitHub App is set up yet");
+    };
+    let key = open_now(app, c, &e)?;
+    let held = Some(Held::Data(key));
+    let (ticket, _) = app
+        .auth
+        .github
+        .start(For::Share, held, c.session, c.login, c.site)?;
+    app.auth.github.end_within(&ticket, TICKET_TTL);
+    Ok(json!({"ticket": ticket}))
+}
+
+/// Wraps the key for the passkey that has just confirmed this, so it opens the sign-in as well.
+fn share(app: &App, body: &Value, c: &Caller<'_>) -> Result<Value> {
+    let (passkey, prf) = unlocked(c)?;
+    let ticket = body
+        .get("ticket")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let flow = app.auth.github.take(ticket, c.session, c.login, true)?;
+    let Some(Held::Data(key)) = &flow.held else {
+        return fail("open the GitHub sign-in with a passkey that already does, then try again");
+    };
+    let files = &app.auth.files;
+    let _l = files.lock_named(".github.lock")?;
+    let Some(mut e) = load(files, c.login)? else {
+        return fail("no GitHub App is set up yet");
+    };
+    // The key is this entry's only if it opens it: the App may have been set up again meanwhile.
+    e.secret(c.login, key)?;
+    let what = about(c.login, &e.client_id, "key");
+    let wrapped = seal(&wrap_key(prf, &e.salt), &what, key.as_slice())?;
+    e.keys.insert(passkey.to_string(), wrapped);
+    let all: Vec<String> = e.keys.keys().cloned().collect();
+    store(files, c.login, Some(e))?;
+    remember(app, c.session, c.login, passkey, key, c.now);
+    log(app, c, "passkey", &Value::Null, &json!(passkey));
+    Ok(json!({"passkeys": all}))
+}
+
 fn sign_in_trip(app: &App, c: &Caller<'_>, e: &Entry, key: Key) -> Result<Value> {
-    let (state, verifier) =
-        app.auth
-            .github
-            .start(false, Some(Held::Data(key)), c.session, c.login, c.site)?;
+    let (state, verifier) = app.auth.github.start(
+        For::SignIn,
+        Some(Held::Data(key)),
+        c.session,
+        c.login,
+        c.site,
+    )?;
     let redirect = format!("{}{CALLBACK}", c.site.origin_text());
     Ok(json!({"next": sign_in_url(&e.client_id, &redirect, &state, &verifier)?}))
 }
@@ -938,8 +1037,8 @@ fn finish(app: &App, body: &Value, c: &Caller<'_>) -> Result<Value> {
     if !plain_id(state) || !plain_id(code) {
         return fail("GitHub's return address is incomplete; start again");
     }
-    let flow = app.auth.github.take(state, c.session, c.login)?;
-    let r = if flow.register {
+    let flow = app.auth.github.take(state, c.session, c.login, false)?;
+    let r = if flow.what == For::Register {
         match (&flow.held, c.step_up.is_some()) {
             (Some(Held::Prf(passkey, prf)), _) => registered(app, c, code, passkey, prf),
             (_, true) => unlocked(c).and_then(|(k, prf)| registered(app, c, code, k, prf)),
@@ -1230,26 +1329,68 @@ mod tests {
             origin: "https://page.example.ts.net:8443".parse().unwrap(),
         };
         let flows = Flows::default();
-        let (state, verifier) = flows.start(false, None, "tok", LOGIN, &site).unwrap();
-        let f = flows.take(&state, "tok", LOGIN).unwrap();
+        let (state, verifier) = flows.start(For::SignIn, None, "tok", LOGIN, &site).unwrap();
+        let f = flows.take(&state, "tok", LOGIN, false).unwrap();
         assert_eq!(f.verifier, verifier);
         assert_eq!(
             f.redirect,
             "https://page.example.ts.net:8443/github/callback"
         );
-        assert!(flows.take(&state, "tok", LOGIN).is_err());
-        let (state, _) = flows.start(false, None, "tok", LOGIN, &site).unwrap();
-        assert!(flows.take(&state, "other", LOGIN).is_err());
-        let (state, _) = flows.start(false, None, "tok", LOGIN, &site).unwrap();
-        assert!(flows.take(&state, "tok", "other@example.com").is_err());
+        assert!(flows.take(&state, "tok", LOGIN, false).is_err());
+        let (state, _) = flows.start(For::SignIn, None, "tok", LOGIN, &site).unwrap();
+        assert!(flows.take(&state, "other", LOGIN, false).is_err());
+        let (state, _) = flows.start(For::SignIn, None, "tok", LOGIN, &site).unwrap();
+        assert!(flows
+            .take(&state, "tok", "other@example.com", false)
+            .is_err());
         let held = || Some(Held::Prf("key-a".into(), PRF.clone()));
-        let (state, _) = flows.start(true, held(), "tok", LOGIN, &site).unwrap();
+        let (state, _) = flows
+            .start(For::Register, held(), "tok", LOGIN, &site)
+            .unwrap();
         assert!(flows.covers(&state, "tok", LOGIN));
         assert!(!flows.covers(&state, "new session", LOGIN));
-        let f = flows.take(&state, "new session", LOGIN).unwrap();
+        let f = flows.take(&state, "new session", LOGIN, false).unwrap();
         assert!(f.held.is_none(), "another session confirms it again");
-        let (state, _) = flows.start(true, held(), "tok", LOGIN, &site).unwrap();
-        assert!(flows.take(&state, "tok", LOGIN).unwrap().held.is_some());
+        let (state, _) = flows
+            .start(For::Register, held(), "tok", LOGIN, &site)
+            .unwrap();
+        assert!(flows
+            .take(&state, "tok", LOGIN, false)
+            .unwrap()
+            .held
+            .is_some());
+    }
+
+    #[test]
+    fn a_ticket_ends_soon_and_takes_its_key_with_it() {
+        let site = Site {
+            rp_id: "page.example.ts.net".into(),
+            origin: "https://page.example.ts.net".parse().unwrap(),
+        };
+        let flows = Flows::default();
+        let held = Some(Held::Data(PRF.clone()));
+        let (ticket, _) = flows.start(For::Share, held, "tok", LOGIN, &site).unwrap();
+        flows.end_within(&ticket, TICKET_TTL);
+        flows.prune();
+        assert!(!flows.covers(&ticket, "tok", LOGIN), "it confirms no trip");
+        assert!(flows.take(&ticket, "tok", LOGIN, false).is_err());
+        let (trip, _) = flows.start(For::SignIn, None, "tok", LOGIN, &site).unwrap();
+        assert!(flows.take(&trip, "tok", LOGIN, true).is_err());
+        assert!(
+            flows.take(&trip, "tok", LOGIN, false).is_ok(),
+            "a refusal spends nothing"
+        );
+        for _ in 0..MAX_FLOWS * 2 {
+            let held = Some(Held::Data(PRF.clone()));
+            flows.start(For::Share, held, "tok", LOGIN, &site).unwrap();
+        }
+        assert_eq!(flows.0.lock().unwrap().len(), 1, "one ticket a session");
+        let held = Some(Held::Data(PRF.clone()));
+        let (ticket, _) = flows.start(For::Share, held, "tok", LOGIN, &site).unwrap();
+        flows.end_within(&ticket, Duration::ZERO);
+        flows.prune();
+        assert!(flows.0.lock().unwrap().is_empty());
+        assert!(flows.take(&ticket, "tok", LOGIN, true).is_err());
     }
 
     #[test]

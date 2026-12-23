@@ -41,6 +41,8 @@ pub(crate) const GITHUB_STEP_UP: &[&str] = &[
     "/github/start",
     "/github/finish",
     "/github/test",
+    "/github/unlock",
+    "/github/share",
 ];
 /// Removing a passkey asks for one each time, whatever window is open.
 pub(crate) const REMOVE: &str = "/auth/passkey/remove";
@@ -565,9 +567,16 @@ pub(super) fn device_name(user_agent: &str) -> String {
 
 /// The label the person gave, or a readable name where the browser's own text was kept as one.
 fn plain_name(label: &str, user_agent: &str) -> String {
-    let machine = ["Mozilla/", "Linux ", "Win32", "MacIntel"]
-        .iter()
-        .any(|p| label.starts_with(p));
+    let machine = [
+        "Mozilla/",
+        "Linux x86",
+        "Linux arm",
+        "Linux aarch",
+        "Win32",
+        "MacIntel",
+    ]
+    .iter()
+    .any(|p| label.starts_with(p));
     if label.is_empty() || machine {
         device_name(user_agent)
     } else {
@@ -1317,6 +1326,18 @@ mod tests {
         StepUpBody {
             attempt,
             credential,
+        }
+    }
+
+    #[test]
+    fn a_name_the_person_gave_is_kept_and_a_browsers_is_made_readable() {
+        let ua =
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/140.0.0.0 Safari/537.36";
+        for given in ["Linux computer, Chrome 2", "Linux box", "My phone"] {
+            assert_eq!(plain_name(given, ua), given);
+        }
+        for made in ["Linux x86_64", "", ua] {
+            assert_eq!(plain_name(made, ua), "Linux computer, Chrome");
         }
     }
 

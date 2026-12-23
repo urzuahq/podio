@@ -2430,6 +2430,88 @@ fn a_restart_locks_the_github_sign_in_again_though_the_window_stays() {
 }
 
 #[test]
+fn a_second_passkey_opens_the_github_sign_in_once_the_first_lets_it() {
+    if windowless() {
+        return;
+    }
+    for ttl in ["1h", "always"] {
+        let e = Env::new();
+        gate_pr(&e, HEAD, 0);
+        page_ttl(&e, ttl);
+        let (s, mut phone) = signed_in(&e);
+        let card = s.card_id("pr:o/r#7");
+        github_sign_in(&s, &mut phone);
+        let mut desk = authenticator();
+        let id = s.enroll(&mut desk, None).body["registered"].clone();
+        // Each passkey gives its own PRF output.
+        let other = |mut b: Value| {
+            b["stepup"]["prf"] = json!(PRF.replace("Bw", "CQ"));
+            b
+        };
+        let opens = || s.get("/whoami").body["github"]["passkeys"].clone();
+        assert_eq!(opens().as_array().unwrap().len(), 1);
+
+        let bare = json!({"id": id, "ticket": "made-up"});
+        let r = s.post(
+            "/github/share",
+            other(s.step_up(&mut desk, "/github/share", &bare)),
+        );
+        assert_eq!(
+            r.status, 409,
+            "{ttl}: not without the first passkey: {}",
+            r.text
+        );
+        let u = s.post("/github/unlock", json!({}));
+        let u = if ttl == "always" {
+            step_up_refused(&u, "locked");
+            s.post(
+                "/github/unlock",
+                step_up_prf(&s, &mut phone, "/github/unlock", &json!({})),
+            )
+        } else {
+            u
+        };
+        assert_eq!(u.status, 200, "{ttl}: {}", u.text);
+        let sly = json!({"state": u.body["ticket"], "code": "in1"});
+        step_up_refused(
+            &s.post("/github/finish", sly),
+            "a ticket is no trip to GitHub",
+        );
+        let body = json!({"id": id, "ticket": u.body["ticket"]});
+        step_up_refused(
+            &s.post("/github/share", body.clone()),
+            "the new passkey confirms it",
+        );
+        let r = s.post(
+            "/github/share",
+            other(s.step_up(&mut desk, "/github/share", &body)),
+        );
+        assert_eq!(r.status, 200, "{ttl}: {}", r.text);
+        assert_eq!(opens().as_array().unwrap().len(), 2, "{}", opens());
+        let r = s.post(
+            "/github/share",
+            other(s.step_up(&mut desk, "/github/share", &body)),
+        );
+        assert_eq!(r.status, 409, "a ticket is single use: {}", r.text);
+
+        page_ttl(&e, "always");
+        let body = json!({"subject": "pr:o/r#7", "head": HEAD, "card": card});
+        let r = s.post("/approve", other(s.step_up(&mut desk, "/approve", &body)));
+        assert_eq!(r.status, 200, "{ttl}: {}", r.text);
+        assert!(r.body["github_note"].is_null(), "{ttl}: {}", r.text);
+        assert!(tokens_used(&e).contains("ghu_first api -X"));
+
+        // Either may go now, with no warning; the sign-in stays with the other.
+        let first = e.ok("central", &["page", "passkeys", "--json"])[0]["id"].clone();
+        let gone = json!({"id": first});
+        let path = "/auth/passkey/remove";
+        let r = s.post(path, s.step_up(&mut desk, path, &gone));
+        assert_eq!(r.status, 200, "{ttl}: {}", r.text);
+        assert_eq!(opens(), json!([id]));
+    }
+}
+
+#[test]
 fn github_setup_takes_one_check_and_the_test_names_what_the_app_misses() {
     if windowless() {
         return;

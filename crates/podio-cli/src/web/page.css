@@ -68,8 +68,8 @@ details.domain { background: var(--uk-bg-surface); border: var(--uk-line-hairlin
 uk-textarea.reason { flex: 1 1 100%; }
 .auth details.passkeys { width: 100%; }
 .auth details.passkeys ul.list li { color: var(--uk-text-primary); }
-.github-setup, .older-offer { flex: 1 1 100%; color: var(--uk-text-primary); font-size: var(--uk-text-14); background: var(--uk-bg-surface); border: var(--uk-line-hairline) solid var(--uk-border-default); border-radius: var(--uk-radius-md); box-shadow: var(--uk-shadow-1); padding: var(--uk-space-16); }
-.github-setup p, .older-offer p { margin: var(--uk-space-6) 0 var(--uk-space-10); }
+.github-setup, .older-offer, .offer { flex: 1 1 100%; color: var(--uk-text-primary); font-size: var(--uk-text-14); background: var(--uk-bg-surface); border: var(--uk-line-hairline) solid var(--uk-border-default); border-radius: var(--uk-radius-md); box-shadow: var(--uk-shadow-1); padding: var(--uk-space-16); }
+.github-setup p, .older-offer p, .offer p { margin: var(--uk-space-6) 0 var(--uk-space-10); }
 .github-setup-head { display: flex; justify-content: space-between; align-items: center; gap: var(--uk-space-10); }
 .github-setup-head h2 { margin: 0; }
 .github-steps { list-style: none; counter-reset: step; margin: var(--uk-space-12) 0 0; padding: 0; }
