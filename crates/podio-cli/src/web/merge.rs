@@ -1915,6 +1915,39 @@ fn held_note(app: &App, id: &str, kind: &str, note: &Value) {
     });
 }
 
+/// How often a job GitHub left out of a re-run is asked for again.
+const LEFT_OUT_TRIES: u64 = 2;
+
+/// Re-runs the red checks that the last re-run left out, and what to note on the card; None when it
+/// left none, or has been asked often enough. `held` is the card's `auto`, `queued` or `awaiting`.
+fn rerun_left_out(
+    app: &App,
+    mt: &MergeTodo,
+    held: &Value,
+    counts: &dyn Fn(&Value) -> bool,
+) -> Option<Value> {
+    let tries = held["left_out"].as_u64().unwrap_or(0);
+    if tries >= LEFT_OUT_TRIES {
+        return None;
+    }
+    let person = super::github_app::later(app, &py_str(held.get("by")));
+    let found = gh::rerun_left_out(&mt.url, text(held, "reran")?, counts);
+    drop(person);
+    let (names, errors) = found?;
+    log_event(
+        app,
+        "page",
+        "merge.rerun",
+        &mt.url,
+        &json!({"todo": mt.t["id"], "head": mt.head, "checks": &names, "left_out": true, "errors": &errors}),
+    );
+    let mut note = json!({"reran": now(), "left_out": tries + 1, "rerun_checks": names});
+    if !errors.is_empty() {
+        note["rerun_errors"] = json!(errors);
+    }
+    Some(note)
+}
+
 /// Keeps a PR GitHub holds from waiting on a check nobody re-runs: re-runs what the approval clears
 /// once, and tells the owner when it is red again after that.
 fn nudge_held(
@@ -1934,7 +1967,13 @@ fn nudge_held(
         drop(person);
         return names.map(|n| json!({"todo": t["id"], "reran": n}));
     }
-    let (names, _) = gh::cleared_red(&mt.url, &stored_or_repo_clears(mt))?;
+    let clears = stored_or_repo_clears(mt);
+    let counts = |c: &Value| crate::records::ready::clears_on_approval(&clears, c);
+    if let Some(note) = rerun_left_out(app, mt, q, &counts) {
+        held_note(app, id, kind, &note);
+        return Some(json!({"todo": t["id"], "reran": note["rerun_checks"]}));
+    }
+    let (names, _) = gh::cleared_red(&mt.url, &clears)?;
     if names.is_empty() {
         return None;
     }
@@ -2443,6 +2482,10 @@ pub(super) fn watch_awaiting(app: &App) -> Vec<Value> {
             did.push(await_update(app, &id, &url, Some(with(aw, extra)), None));
             continue;
         } else if red_only && is_set(aw.get("reran")) && age(&aw["reran"]) > AWAIT_SETTLE {
+            if let Some(note) = rerun_left_out(app, &mt, aw, &|_| true) {
+                did.push(await_update(app, &id, &url, Some(with(aw, note)), None));
+                continue;
+            }
             Some(format!(
                 "{} still red after approval and one re-run",
                 req.failing.join(", ")
