@@ -725,14 +725,23 @@ struct Person {
     warning: Option<String>,
 }
 
+const ENDED: &str = "the GitHub sign-in ended; sign in to GitHub again";
+
 /// The person's GitHub token for one confirmed action, refreshed when it is about to end; None
-/// when they have no GitHub sign-in. The lock is held through a refresh: GitHub takes a refresh
+/// when they never signed in to GitHub, and an error once a sign-in has ended. The lock is held through a refresh: GitHub takes a refresh
 /// token once, so a second action refreshing at the same time would end the sign-in.
 fn token_for(files: &Files, login: &str, key: Option<&Key>, now: i64) -> Result<Option<Person>> {
     let _l = files.lock_named(".github.lock")?;
-    let Some(mut e) = load(files, login)?.filter(|e| e.token.is_some()) else {
+    let Some(mut e) = load(files, login)? else {
         return Ok(None);
     };
+    if e.token.is_none() {
+        return if e.github_login.is_some() {
+            fail(ENDED)
+        } else {
+            Ok(None)
+        };
+    }
     let Some(key) = key else {
         return fail("this browser didn't unlock the GitHub sign-in");
     };
@@ -760,7 +769,7 @@ fn token_for(files: &Files, login: &str, key: Option<&Key>, now: i64) -> Result<
             e.token = None;
             e.refresh_expires = None;
             store(files, login, Some(e))?;
-            return fail("the GitHub sign-in ended; sign in to GitHub again");
+            return fail(ENDED);
         }
         r => r?,
     };
