@@ -112,6 +112,8 @@ Every number the engine uses is a key with a default. A key is read from **repo 
 | `skills.release.nudge_after` | `text` | `24h` | `scope` | how long a PR the release skill covers sits idle before it nudges the author |
 | `notify.skill` | `text` | `unset` | `scope` | the skill folder that sends a notification; unset, podio says nothing about how |
 | `notify.level` | `enum` | `default` | `scope` | which new items for the person get a notification: never, urgent ones only, or all |
+| `notify.tool` | `text` | `unset` | `scope` | the program that sends a notification, run by the page with no agent; it runs only once the person turns it on there |
+| `notify.gather` | `duration` | `2m` | `scope` | how long the page lets new items gather before it sends them as one notification |
 | `publish.skill` | `text` | `unset` | `scope` | the skill folder that publishes anything not covered by a per-type skill |
 | `publish.types.<type>.skill` | `text` | `unset` | `scope` | the skill folder that publishes this type; page and file are built in, setting a new type adds it |
 | `publish.expires` | `duration` | `7d` | `scope` | how long a published path stays up unless --expires says otherwise |
@@ -154,7 +156,15 @@ The scope settings the running engine kept at the top of the store's meta (`titl
 
 ## Notify and publish
 
-podio decides when to notify and what to publish. It never sends or hosts anything: no process is started and no network is used. How is a skill's job, named in config, and the command's output tells the calling orchestrator which skill to run.
+podio decides when to notify and what to say, and what to publish. How it is delivered is yours, named in config; podio knows no transport. There are two ways:
+
+- **A skill** is instructions an agent follows: the orchestrator runs it, when it next pulls. The command's output names it.
+- **A tool** is a program the page runs, with no agent and no context, at a time you can predict. Only notifications take one.
+
+A scope has one sender. With a tool turned on it is the page; without one it is the orchestrator, with the skill. Both mark what they announce in the same list, so changing over repeats nothing.
+
+- **The tool.** `notify.tool` names the program by its absolute path. It reads one JSON object on stdin, `{scope, title, message, link, urgency}` (`link` may be null, `urgency` is `urgent` or `normal`), and exits 0 once it is sent; it has 30 seconds. Naming a tool runs nothing. The person turns it on under Security settings with their passkey, which stores `notify_tool` (`<sha256> <path>`) in `security.json`. If the file changes, the page stops running it, holds what is new and lists the problem until the person turns it on again. The fingerprint covers that file alone, not the programs it calls.
+- **When the page sends.** It looks every 15 seconds. New items gather until the oldest is `notify.gather` old (`2m`), then go out together under the rules below; one settled before that is never announced. `podio pull` then prints `notify: []`, and `podio notify` queues its message for the page and prints `{"queued": true, "sender": "page"}`. A tool that fails is run again on the next two looks, then `notify.failed` is logged and the page lists the problem until a later one is sent. A tool that times out or fails after it delivered may therefore repeat a message.
 
 - `notify.skill` names the skill that sends a notification; unset, entries carry `"skill": null`. `notify.level` is `never`, `urgent` or `default` (every new item, and the default: few items are ever marked urgent, so at `urgent` a scope is silent until someone notices). A scope store written by an older engine may hold the level as a top-level `notify` value; it is read as `notify.level` when that is unset.
 - **When.** `podio pull` ends with a `notify: [...]` line, a JSON array with one entry per new item on the person's "For you" list: open decisions and the person's open todos (the same list the page and `podio waiting` show; an ejected merge card is the domain's). Entry: `{skill, urgency, title, message, link, key}`: `urgency` is `urgent` for a `--urgent` decision or todo, else `normal`; `title` is `Needs you` for a decision and `For you` for a todo, prefixed `Urgent: ` when urgent; `message` is the item's title; `link` is the scope page URL when a build has recorded it; `key` is `d:<id>` or `t:<id>`. More than three entries at once become one `{... "message": "N new items need you", "key": null}`.

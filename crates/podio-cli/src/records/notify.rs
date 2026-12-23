@@ -1,10 +1,13 @@
-//! When to notify: the new items on the person's "For you" list, and `podio notify`. podio never
-//! sends anything; each entry names the skill (`notify.skill`) the caller runs to do it.
+//! When to notify: the new items on the person's "For you" list, and `podio notify`. A scope has one
+//! sender. With `notify_tool` set it is the page (web/notify.rs); else each entry names the skill
+//! (`notify.skill`) the caller of `podio pull` runs.
 
 use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 
 use podio_state::{Actor, Collection, State};
 use serde_json::{json, Map, Value};
+use sha2::{Digest as _, Sha256};
 
 use super::common::{die, invalid, out, text, Res};
 use super::derive::todo_open;
@@ -36,6 +39,119 @@ pub(crate) fn level(meta: &Map<String, Value>) -> String {
     setting(meta, "notify.level")
         .as_str()
         .map_or_else(|| "default".into(), str::to_string)
+}
+
+/// The person's own tool: a program that reads one notification as JSON on stdin and exits 0
+/// once it is sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Tool {
+    path: PathBuf,
+    hash: String,
+}
+
+impl Tool {
+    /// The tool at `path` as it is now.
+    fn at(path: &Path) -> Result<Tool, String> {
+        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(Tool {
+            hash: format!("{:x}", Sha256::digest(&bytes)),
+            path: path.to_path_buf(),
+        })
+    }
+
+    /// As `notify_tool` stores it.
+    fn setting(&self) -> String {
+        format!("{} {}", self.hash, self.path.display())
+    }
+
+    /// The program to run, while it is still the one the person turned on.
+    pub(crate) fn program(&self) -> Result<&Path, String> {
+        if Tool::at(&self.path)?.hash == self.hash {
+            Ok(&self.path)
+        } else {
+            Err(format!(
+                "{} changed since you turned it on: turn it on again on the page, under More, Security settings",
+                self.path.display()
+            ))
+        }
+    }
+}
+
+/// The tool the person turned on for the page to run; None while the caller of `podio pull`
+/// sends notifications.
+pub(crate) fn turned_on(scope: &str) -> Option<Tool> {
+    let v = crate::machine::security::setting("notify_tool", Some(scope));
+    let (hash, path) = crate::machine::security::approved(v.as_str()?)?;
+    Some(Tool {
+        path: path.to_path_buf(),
+        hash: hash.to_string(),
+    })
+}
+
+/// The `notify_tool` value that would turn on what `notify.tool` names, while it isn't the one in
+/// use; the reason when there is no such program.
+pub(crate) fn offered(meta: &Map<String, Value>, scope: &str) -> Option<Result<String, String>> {
+    let named = setting(meta, "notify.tool");
+    let named = named.as_str()?;
+    let path = match named.strip_prefix("~/") {
+        Some(rest) => std::env::var_os("HOME").map(PathBuf::from)?.join(rest),
+        None => PathBuf::from(named),
+    };
+    if !path.is_absolute() {
+        return Some(Err(format!("notify.tool isn't an absolute path: {named}")));
+    }
+    match Tool::at(&path) {
+        Err(e) => Some(Err(format!("notify.tool can't be read: {e}"))),
+        Ok(n) => (turned_on(scope).as_ref() != Some(&n)).then(|| Ok(n.setting())),
+    }
+}
+
+/// What keeps the page from sending: a tool that waits on the person, or can't be read.
+pub(crate) fn sender_trouble(meta: &Map<String, Value>, scope: &str) -> Option<String> {
+    if let Some(Err(why)) = turned_on(scope).map(|n| n.program().map(|_| ())) {
+        return Some(format!("notifications are held: {why}"));
+    }
+    match offered(meta, scope)? {
+        Ok(_) => Some(
+            "notify.tool waits for you: turn it on under More, Security settings, and the page sends your notifications with it"
+                .into(),
+        ),
+        Err(why) => Some(why),
+    }
+}
+
+/// How long new items gather before the page sends them.
+pub(crate) fn gather(meta: &Map<String, Value>) -> i64 {
+    match settings::duration(&setting(meta, "notify.gather"), false) {
+        Some(settings::Span::Secs(s)) => i64::try_from(s).unwrap_or(120),
+        _ => 120,
+    }
+}
+
+const QUEUE: &str = "notify_queue";
+
+/// Takes what `podio notify` left for the page to send.
+pub(crate) fn take_queued(st: &mut State) -> Vec<Value> {
+    st.meta
+        .shift_remove(QUEUE)
+        .and_then(|q| q.as_array().cloned())
+        .unwrap_or_default()
+}
+
+pub(crate) fn has_queued(st: &State) -> bool {
+    st.meta.contains_key(QUEUE)
+}
+
+/// The keys on the "For you" list not yet announced; None before the list was first seen.
+pub(crate) fn unannounced(st: &State) -> Option<Vec<String>> {
+    let pushed = st.meta.get("pushed")?.as_array()?;
+    Some(
+        for_you(st)
+            .into_iter()
+            .map(|i| i.key)
+            .filter(|k| !pushed.iter().any(|p| p == k))
+            .collect(),
+    )
 }
 
 fn passes(level: &str, urgent: bool) -> bool {
@@ -120,7 +236,8 @@ pub(crate) fn emitted(entry: &Value) -> Value {
 
 /// New items since the last call as notify entries. The first call with no `pushed` list only seeds
 /// it. `pushed` is the list as last seen, whatever the level let through, so lowering the level
-/// later doesn't announce old items. Delivery is at most once: the write commits before the caller runs the skill.
+/// later doesn't announce old items. The write commits before anything is sent, so two senders never
+/// announce the same item.
 pub(crate) fn pending(st: &mut State, link: Option<&str>) -> Vec<Value> {
     let items = for_you(st);
     let seeded = st.meta.get("pushed").and_then(Value::as_array).cloned();
@@ -203,7 +320,13 @@ pub(crate) fn silence(store: &podio_state::Store, st: &State, now_s: i64) -> Opt
             .filter_map(|e| Some((e.key, super::clock::parse(&e.ts)?)))
             .collect()
     };
-    if !lately("notify.emitted").is_empty() {
+    let sent = lately("notify.emitted");
+    if let Some((why, at)) = failure(store, &since) {
+        if sent.iter().all(|(_, t)| *t <= at) {
+            return Some(format!("the last notification wasn't sent: {why}"));
+        }
+    }
+    if !sent.is_empty() {
         return None;
     }
     let theirs = |kind: &str, coll: Collection| -> Vec<i64> {
@@ -228,25 +351,51 @@ pub(crate) fn silence(store: &podio_state::Store, st: &State, now_s: i64) -> Opt
     came.extend(theirs("decision.add", Collection::Decisions));
     silent(
         &level(&st.meta),
-        setting(&st.meta, "notify.skill").is_null(),
+        if turned_on(store.scope()).is_some() {
+            Sender::Page
+        } else if setting(&st.meta, "notify.skill").is_null() {
+            Sender::Nobody
+        } else {
+            Sender::Pull
+        },
         &came,
         now_s,
     )
 }
 
+/// Why the page's last failed notification failed, and when.
+fn failure(store: &podio_state::Store, since: &str) -> Option<(String, i64)> {
+    let failed = podio_state::EventFilter {
+        since_ts: Some(since),
+        kind_like: Some("notify.failed"),
+        ..Default::default()
+    };
+    let e = store.events_tail(&failed, Some(1)).ok()?.pop()?;
+    Some((
+        text(&e.payload, "error").unwrap_or("no reason").to_string(),
+        super::clock::parse(&e.ts)?,
+    ))
+}
+
+#[derive(Clone, Copy)]
+enum Sender {
+    Page,
+    Pull,
+    Nobody,
+}
+
 /// The same from what arrived in the last `SILENT_DAYS`, when nothing was sent.
-fn silent(level: &str, no_skill: bool, came: &[i64], now_s: i64) -> Option<String> {
+fn silent(level: &str, sender: Sender, came: &[i64], now_s: i64) -> Option<String> {
     // Items from the last day alone may only be waiting for the next pull.
     let old = came.iter().min().is_some_and(|t| now_s - t >= 86_400);
     if level == "never" || came.len() < SILENT_ITEMS || !old {
         return None;
     }
-    let why = if no_skill {
-        "notify.skill isn't set, so nothing says how to send one: podio config notify.skill=<skill>"
-    } else if level == "urgent" {
-        "notify.level is urgent and none of them was: podio config notify.level=default sends every new one"
-    } else {
-        "central's `podio pull` hasn't printed one: check that it runs, and that its notify: line isn't filtered out"
+    let why = match sender {
+        Sender::Nobody => "notify.skill isn't set, so nothing says how to send one: podio config notify.skill=<skill>",
+        _ if level == "urgent" => "notify.level is urgent and none of them was: podio config notify.level=default sends every new one",
+        Sender::Page => "the page sends them and hasn't: check that its server runs",
+        Sender::Pull => "central's `podio pull` hasn't printed one: check that it runs, and that its notify: line isn't filtered out",
     };
     Some(format!(
         "{} items for you in {SILENT_DAYS} days and no notification: {why}",
@@ -255,7 +404,7 @@ fn silent(level: &str, no_skill: bool, came: &[i64], now_s: i64) -> Option<Strin
 }
 
 /// The scope page's address, when a build has recorded it.
-fn page_url(ctx: &Ctx) -> Option<String> {
+pub(crate) fn page_url(ctx: &Ctx) -> Option<String> {
     let dir = status::scope_dir(ctx.scope().ok()?).ok()?;
     status::page_state(&dir)
         .get("url")
@@ -284,6 +433,18 @@ pub(super) fn run(a: Args, ctx: &Ctx) -> Res {
     }
     let link = a.link.or_else(|| page_url(ctx));
     let e = entry(&meta, a.urgent, &a.title, &a.message, link.as_deref(), None);
+    if turned_on(ctx.scope().or_else(die)?).is_some() {
+        super::write(ctx, |st, _| {
+            let queue = st.meta.entry(QUEUE).or_insert_with(|| json!([]));
+            if !queue.is_array() {
+                *queue = json!([]);
+            }
+            queue.as_array_mut().expect("just made a list").push(e);
+            Ok(())
+        })?;
+        out(&json!({"queued": true, "sender": "page"}));
+        return Ok(());
+    }
     out(&json!({"notify": e}));
     Ok(())
 }
@@ -296,17 +457,21 @@ mod tests {
     fn silence_is_said_once_enough_arrived_and_names_its_cause() {
         let now = 1_000_000;
         let days: Vec<i64> = (0..5).map(|d| now - d * 40_000).collect();
-        let why = |level: &str, no_skill: bool| silent(level, no_skill, &days, now).unwrap();
-        assert!(why("urgent", false).contains("notify.level=default"));
-        assert!(why("default", true).contains("notify.skill"));
-        assert!(why("default", false).contains("podio pull"));
-        assert!(silent("never", false, &days, now).is_none(), "asked for");
+        let why = |level: &str, by: Sender| silent(level, by, &days, now).unwrap();
+        assert!(why("urgent", Sender::Pull).contains("notify.level=default"));
+        assert!(why("default", Sender::Nobody).contains("notify.skill"));
+        assert!(why("default", Sender::Pull).contains("podio pull"));
+        assert!(why("default", Sender::Page).contains("server"));
         assert!(
-            silent("urgent", false, &days[..4], now).is_none(),
+            silent("never", Sender::Pull, &days, now).is_none(),
+            "asked for"
+        );
+        assert!(
+            silent("urgent", Sender::Pull, &days[..4], now).is_none(),
             "too few"
         );
         assert!(
-            silent("urgent", false, &[now - 60; 9], now).is_none(),
+            silent("urgent", Sender::Pull, &[now - 60; 9], now).is_none(),
             "too new"
         );
     }

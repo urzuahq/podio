@@ -34,6 +34,7 @@ mod kit;
 mod merge;
 pub(crate) mod merge_gh;
 mod merge_html;
+mod notify;
 mod queue;
 mod render;
 mod security;
@@ -729,6 +730,7 @@ fn serve(args: Args, ctx: &Ctx) -> Result<(), String> {
             app.builder();
             merge::watch(app);
             apply_judge::watch(app);
+            notify::watch(app);
         }
         let mut hello = json!({"listening": format!("127.0.0.1:{port}"), "scope": scope});
         if several {

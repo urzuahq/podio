@@ -56,10 +56,15 @@ const SETTINGS: &[(&str, &str, Option<&[&str]>)] = &[
     ("gates_off", "[]", None),
     ("github_reads", "\"user\"", Some(&["user", "app"])),
     ("github_read_token_cmd", "\"\"", None),
+    ("notify_tool", "\"\"", None),
 ];
 
-/// Where reads come from, not what is protected: changing them never needs a passkey.
-const NOT_SECURITY: &[&str] = &["github_reads", "github_read_token_cmd"];
+/// Settings that name a command the page's server runs: every change on the page takes a fresh
+/// passkey step-up, clearing one included.
+pub(crate) const COMMANDS: &[&str] = &["github_read_token_cmd", "notify_tool"];
+
+/// Where reads come from, not what is protected: changing it never needs a passkey.
+const NOT_SECURITY: &[&str] = &["github_reads"];
 
 fn strictness(key: &str) -> &'static [&'static str] {
     match key {
@@ -219,7 +224,7 @@ fn parse_value(key: &str, value: &str) -> Result<Value> {
             got.dedup();
             Ok(json!(got))
         }
-        "github_read_token_cmd" => {
+        k if COMMANDS.contains(&k) => {
             let v = if matches!(value, "-" | "none") {
                 ""
             } else {
@@ -227,9 +232,13 @@ fn parse_value(key: &str, value: &str) -> Result<Value> {
             };
             if v.chars().count() > 1000 || (!v.is_empty() && v.split_whitespace().next().is_none())
             {
+                return Err(format!(
+                    "{key}: a command line of at most 1000 characters, or none"
+                ));
+            }
+            if key == "notify_tool" && !v.is_empty() && approved(v).is_none() {
                 return Err(
-                    "github_read_token_cmd: a command line of at most 1000 characters, or none"
-                        .into(),
+                    "notify_tool: <sha256> </absolute/path/to/the/program>, or none".into(),
                 );
             }
             Ok(json!(v))
@@ -245,6 +254,13 @@ fn parse_value(key: &str, value: &str) -> Result<Value> {
     }
 }
 
+/// The hash and program an approved `notify_tool` names.
+pub(crate) fn approved(v: &str) -> Option<(&str, &Path)> {
+    let (hash, path) = v.split_once(' ')?;
+    let hex = hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit());
+    (hex && path.starts_with('/')).then_some((hash, Path::new(path)))
+}
+
 fn strings(v: &Value) -> Vec<&str> {
     v.as_array()
         .map(|a| a.iter().filter_map(Value::as_str).collect())
@@ -254,7 +270,7 @@ fn strings(v: &Value) -> Vec<&str> {
 /// Whether going from `old` to `new` keeps or raises protection.
 fn tightens(key: &str, old: &Value, new: &Value) -> bool {
     match key {
-        "github_read_token_cmd" => new.as_str().is_none_or(str::is_empty) || new == old,
+        k if COMMANDS.contains(&k) => new.as_str().is_none_or(str::is_empty) || new == old,
         k if NOT_SECURITY.contains(&k) => true,
         "page_auth_actions" => {
             let n = strings(new);
@@ -494,7 +510,7 @@ fn page_text(key: &str, v: &Value) -> Result<String> {
     let listed = matches!(key, "page_auth_actions" | "gates_off");
     match v {
         Value::String(s) => Ok(s.clone()),
-        Value::Null if key == "github_read_token_cmd" => Ok(String::new()),
+        Value::Null if COMMANDS.contains(&key) => Ok(String::new()),
         Value::Array(a) if listed => a
             .iter()
             .map(|x| x.as_str().map(str::to_string))
@@ -719,6 +735,12 @@ mod tests {
             parse_value("github_read_token_cmd", "-").unwrap(),
             json!("")
         );
+        let send = format!("{} /opt/notify/send", "a".repeat(64));
+        assert_eq!(parse_value("notify_tool", &send).unwrap(), json!(send));
+        assert_eq!(parse_value("notify_tool", "none").unwrap(), json!(""));
+        assert!(parse_value("notify_tool", "/opt/send").is_err(), "no hash");
+        assert!(parse_value("notify_tool", "abc /opt/send").is_err());
+        assert!(parse_value("notify_tool", &format!("{} send", "a".repeat(64))).is_err());
         assert!(parse_value("page_auth", "on").is_err());
         assert!(parse_value("nope", "x")
             .unwrap_err()
@@ -747,6 +769,8 @@ mod tests {
             &json!(""),
             &json!("pass gh")
         ));
+        assert!(!tightens("notify_tool", &json!(""), &json!("x /send")));
+        assert!(tightens("notify_tool", &json!("x /send"), &json!("")));
     }
 
     #[test]

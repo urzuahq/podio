@@ -262,6 +262,7 @@ Other kinds record things that happened outside the records, each written on its
 | `message.would_allow`, `message.would_route_around` | the receiver | `{from, to, kind}` or `{from, to, summary}`: in `shadow`, what `on` would allow, and a refused message sent on another way |
 | `message.escalated` | the receiver | `{from, to, chain, line}`: a chain held after `max_rounds` |
 | `notify.emitted` | the item (`d:<id>`, `t:<id>`), or null for a summary | `{key, urgency, title, message}`: an entry `podio pull` printed for the skill to send, logged right after the write that marks its items pushed. Never the skill, link or where it went; seeded and level-filtered items log none. The page's Notifications feed reads the newest 50 |
+| `notify.failed` | as `notify.emitted` | `{key, urgency, title, message, error}`: an entry the scope's tool didn't send in three tries (config.md, Notify and publish) |
 | `message.released`, `message.muted`, `message.unmuted` | chain, or domain | `{key, value}` |
 | `message.forwarded` | the receiver | `{to, forward_of}` |
 | `hook.error` | the hook (`guard-hook`, `prompt-hook`) | `{error}`: the hook failed and let the call through; actor `kit/<hook>` |

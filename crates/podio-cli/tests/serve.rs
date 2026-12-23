@@ -7140,6 +7140,126 @@ fn security_set_validates_and_loosening_needs_a_passkey_step_up() {
 }
 
 #[test]
+fn the_page_sends_notifications_with_the_tool_the_person_turned_on() {
+    let e = Env::new();
+    let tool = e.dir.join("bin/tell-me");
+    let sent = e.dir.join("sent");
+    let write = |body: &str| {
+        fs::write(&tool, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    write(&format!("cat >> {0}; echo >> {0}", sent.display()));
+    let lines = || -> Vec<Value> {
+        fs::read_to_string(&sent)
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    };
+    let wait = |n: usize| {
+        let end = std::time::Instant::now() + Duration::from_secs(20);
+        while lines().len() < n && std::time::Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(lines().len(), n, "{:?}", lines());
+        lines()
+    };
+    e.ok("central", &["config", "notify.gather=1"]);
+    e.ok(
+        "central",
+        &["config", &format!("notify.tool={}", tool.display())],
+    );
+    e.ok("central", &["todo", "add", "Already here"]);
+    e.run("central", &["pull"]);
+    let (s, mut a) = signed_in_with(&e, &[("PODIO_NOTIFY_EVERY", "1")]);
+
+    e.ok("central", &["todo", "add", "By the skill"]);
+    wait(0);
+    let pulled = e.run("central", &["pull"]);
+    assert!(String::from_utf8_lossy(&pulled.stdout).contains("\"By the skill\""));
+
+    let offered = s.get("/whoami").body["notify_tool_offered"].clone();
+    assert!(
+        offered.as_str().unwrap().ends_with("bin/tell-me"),
+        "{offered}"
+    );
+    let on = json!({"key": "notify_tool", "value": offered, "scope_only": true});
+    step_up_refused(
+        &s.post("/security/set", on.clone()),
+        "a tool with only a session",
+    );
+    let r = s.post("/security/set", s.step_up(&mut a, "/security/set", &on));
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert!(s.get("/whoami").body["notify_tool_offered"].is_null());
+
+    e.ok("central", &["todo", "add", "By $(the) tool", "--urgent"]);
+    let got = wait(1);
+    assert_eq!(got[0]["message"], "By $(the) tool", "{got:?}");
+    assert_eq!(got[0]["title"], "Urgent: For you");
+    assert_eq!(got[0]["urgency"], "urgent");
+    assert_eq!(got[0]["scope"], "t");
+    let pulled = e.run("central", &["pull"]);
+    assert!(
+        String::from_utf8_lossy(&pulled.stdout).contains("notify: []"),
+        "one sender: {}",
+        String::from_utf8_lossy(&pulled.stdout)
+    );
+    let queued = e.ok("central", &["notify", "--title", "Done", "All clear"]);
+    assert_eq!(queued["sender"], "page", "{queued}");
+    assert_eq!(wait(2)[1]["message"], "All clear");
+    assert_eq!(
+        e.store().events(Some("notify.emitted"), 0).unwrap().len(),
+        3
+    );
+
+    write("echo no route >&2; exit 1");
+    e.ok("central", &["todo", "add", "Held"]);
+    wait(2);
+    let built = e.ok("central", &["build", "--print", "--no-hosts"]);
+    assert!(
+        built.to_string().contains("changed since you turned it on"),
+        "{built}"
+    );
+    assert!(
+        e.store()
+            .events(Some("notify.failed"), 0)
+            .unwrap()
+            .is_empty(),
+        "a changed tool never runs"
+    );
+
+    let on = json!({"key": "notify_tool", "scope_only": true,
+        "value": s.get("/whoami").body["notify_tool_offered"]});
+    let r = s.post("/security/set", s.step_up(&mut a, "/security/set", &on));
+    assert_eq!(r.status, 200, "{}", r.text);
+    let end = std::time::Instant::now() + Duration::from_secs(20);
+    while e
+        .store()
+        .events(Some("notify.failed"), 0)
+        .unwrap()
+        .is_empty()
+        && std::time::Instant::now() < end
+    {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let failed = e.store().events(Some("notify.failed"), 0).unwrap();
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert_eq!(failed[0].payload["message"], "Held");
+    assert!(failed[0].payload["error"]
+        .as_str()
+        .unwrap()
+        .contains("no route"));
+    let built = e.ok("central", &["build", "--print", "--no-hosts"]);
+    assert!(
+        built
+            .to_string()
+            .contains("the last notification wasn't sent"),
+        "{built}"
+    );
+}
+
+#[test]
 fn with_page_auth_off_answer_and_todo_run_without_a_session_and_nothing_else_does() {
     let e = Env::new();
     github_pr(&e, HEAD, "APPROVED", true);

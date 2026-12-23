@@ -961,6 +961,20 @@ pub(crate) static KEYS: &[Key] = &[
         )
     },
     key(
+        "notify.tool",
+        Kind::Text,
+        "null",
+        Where::Scope,
+        "the program that sends a notification, run by the page with no agent; it runs only once the person turns it on there",
+    ),
+    key(
+        "notify.gather",
+        Kind::Duration { never: false },
+        "\"2m\"",
+        Where::Scope,
+        "how long the page lets new items gather before it sends them as one notification",
+    ),
+    key(
         "publish.skill",
         Kind::Text,
         "null",
