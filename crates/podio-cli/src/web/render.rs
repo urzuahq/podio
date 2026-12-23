@@ -99,7 +99,7 @@ fn link_label(url: &str, label: &str) -> String {
 
 /// Minutes a card should take, for "Quickest first": a decision 1, one click 0, a size read as a
 /// duration, anything else last.
-fn minutes(card: &Value) -> i64 {
+pub(super) fn minutes(card: &Value) -> i64 {
     if s(card, "kind") == "decision" {
         return 1;
     }
@@ -130,7 +130,7 @@ fn actions_list(card: &Value) -> impl Iterator<Item = &str> {
         .filter_map(Value::as_str)
 }
 
-fn one_click(card: &Value) -> bool {
+pub(super) fn one_click(card: &Value) -> bool {
     actions_list(card).any(|a| matches!(a, "accept" | "apply" | "approve"))
         || super::merge::ready_step(card).is_some()
 }
@@ -728,12 +728,6 @@ fn actions_of(card: &Value) -> String {
     let mut reason = false;
     for a in &acts {
         match *a {
-            "review" => {
-                let u = s(card, "url");
-                if !u.is_empty() {
-                    let _ = write!(h, "{} ", link(u, "Review on GitHub"));
-                }
-            }
             "approve" if s(card, "kind") == "merge" => {}
             "approve" => {
                 let head = s(card, "head");
@@ -834,18 +828,26 @@ fn notes_html(card: &Value, now: i64) -> String {
 }
 
 pub(super) fn card_html(card: &Value, now: i64) -> String {
+    card_with(card, now, "")
+}
+
+/// The card, with `standing` (how its PR stands) between its title and what it says.
+pub(super) fn card_with(card: &Value, now: i64, standing: &str) -> String {
     let kind = s(card, "kind");
-    let title = s(card, "title");
-    let title = if title.is_empty() {
-        s(card, "subject")
-    } else {
-        title
-    };
+    let (title, names) = super::inbox::plain_title(card);
     let url = s(card, "url");
-    let head = if url.is_empty() {
-        esc(title)
+    // A click on a title never leaves the page; the link that does says where it goes.
+    let out = if url.is_empty() {
+        String::new()
     } else {
-        link(url, title)
+        let label = if url.contains("/pull/") {
+            "Open PR on GitHub"
+        } else if url.starts_with("https://github.com/") {
+            "Open on GitHub"
+        } else {
+            "Open the link"
+        };
+        format!("<p class=\"links\">{}</p>", link(url, label))
     };
     let urgent = card.get("urgent") == Some(&Value::Bool(true));
     let record = record_id(card).is_some();
@@ -864,8 +866,11 @@ pub(super) fn card_html(card: &Value, now: i64) -> String {
     let since = clock::parse(s(card, "since"));
     let mut meta: Vec<String> = Vec::new();
     let domain = s(card, "domain");
+    meta.extend(names.iter().map(|n| esc(n)));
     if record {
-        if !domain.is_empty() {
+        // A PR's name already carries its repo, usually the domain's own name.
+        let named = names.iter().any(|n| n.starts_with(&format!("{domain}#")));
+        if !domain.is_empty() && !named {
             meta.push(esc(domain));
         }
         let due = s(card, "due");
@@ -882,7 +887,7 @@ pub(super) fn card_html(card: &Value, now: i64) -> String {
         }
     }
     format!(
-        "<article class=\"card {kind}{urgent_class}\" data-id=\"{id}\" data-urgent=\"{urgent}\" data-since=\"{since}\" data-domain=\"{domain}\" data-mins=\"{mins}\" data-click=\"{click}\"><div class=\"title\">{tag}<span class=\"kind\">{cat}</span>{head}<span class=\"side\">{side}</span></div><div class=\"meta\">{meta}</div>{cost}{notes}{body}{acts}{fold}</article>",
+        "<article class=\"card {kind}{urgent_class}\" data-id=\"{id}\" data-urgent=\"{urgent}\" data-since=\"{since}\" data-domain=\"{domain}\" data-mins=\"{mins}\" data-click=\"{click}\"><div class=\"title\">{tag}<span class=\"kind\">{cat}</span>{head}<span class=\"side\">{side}</span></div><div class=\"meta\">{meta}</div>{out}{standing}{cost}{notes}{body}{acts}{fold}</article>",
         kind = esc(kind),
         urgent_class = if urgent { " urgent" } else { "" },
         urgent = u8::from(urgent),
@@ -897,6 +902,7 @@ pub(super) fn card_html(card: &Value, now: i64) -> String {
             String::new()
         },
         cat = esc(s(card, "category")),
+        head = esc(&title),
         meta = meta.join(" · "),
         cost = super::approvals::cost_line(card),
         notes = notes_html(card, now),
@@ -1155,9 +1161,14 @@ fn page_at(
         }
         h.push_str("</ul></section>");
     }
+    // Above the list in the PRs tab: the bars that merge or approve several at once.
+    h.push_str("<div class=\"view\" id=\"view-prs\" data-in=\"prs\">");
+    h.push_str(&super::merge_html::merge_all(doc));
+    h.push_str(&super::merge_html::approve_all(doc));
+    h.push_str("</div>");
     let _ = write!(
         h,
-        "<div class=\"view\" id=\"view-needs\" data-in=\"needs decisions todo\"><section><h2>For you <span class=\"count\">{}</span></h2>",
+        "<div class=\"view\" id=\"view-needs\" data-in=\"needs decisions prs todo\"><section><h2>For you <span class=\"count\">{}</span></h2>",
         cards.len()
     );
     if cards.is_empty() {
@@ -1175,15 +1186,7 @@ fn page_at(
         h.push_str(&super::attention::palette(&cards));
     }
     h.push_str("<p class=\"empty\" id=\"view-empty\" hidden></p></section></div>");
-    h.push_str("<div class=\"view\" id=\"view-prs\" data-in=\"prs\">");
-    h.push_str(&super::merge_html::merge_all(doc));
-    h.push_str(&super::merge_html::approve_all(doc));
-    let queue = super::queue::queue(&cards, now);
-    if queue.is_empty() {
-        h.push_str("<p class=\"empty\">No PRs are waiting on you.</p>");
-    }
-    h.push_str(&queue);
-    h.push_str("</div><div class=\"view\" id=\"view-more\" data-in=\"more\">");
+    h.push_str("<div class=\"view\" id=\"view-more\" data-in=\"more\">");
     let _ = write!(
         h,
         "<section class=\"settings-bar\"><h2>Settings</h2><div id=\"account\" class=\"auth\"></div>{}<uk-segmented id=\"theme\" class=\"uk-segmented theme\" aria-label=\"Theme\"><label><input type=\"radio\" name=\"theme\" value=\"auto\" checked>Auto</label><label><input type=\"radio\" name=\"theme\" value=\"dark\">Dark</label><label><input type=\"radio\" name=\"theme\" value=\"light\">Light</label></uk-segmented>{}</section>",
