@@ -751,6 +751,15 @@ fn wire_gives_every_account_the_same_setup() {
     let again = json_of(&h.podio(&["wire"]));
     assert!(!again.to_string().contains("\"changed\":true"), "{again}");
 
+    h.write(".claude-work/settings.json", r#"{"later": 1}"#);
+    assert!(h.podio(&["wire"]).status.success());
+    assert!(read(".claude-work/settings.json").contains("guard-hook"));
+    assert_eq!(
+        read(".claude-work/settings.json.before-podio"),
+        was,
+        "the copy from before podio stays"
+    );
+
     h.write(".claude/settings.json", r#"{"disableAllHooks": true}"#);
     assert_eq!(failing(), 1);
 }

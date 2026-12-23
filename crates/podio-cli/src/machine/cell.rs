@@ -119,8 +119,8 @@ fn register_in(file: &Path, entry: &Value, dry_run: bool) -> Result<bool> {
     })
 }
 
-/// Changes one account's JSON file with `change`, keeping the file it replaces beside it as
-/// `<name>.before-podio`; whether that changed it. A running session may write the file at any
+/// Changes one account's JSON file with `change`, keeping the file as it was before podio's first
+/// change beside it, as `<name>.before-podio`; whether that changed it. A running session may write the file at any
 /// moment, so a write that lost the race is tried again on what is there now.
 pub(super) fn edit(
     file: &Path,
@@ -180,7 +180,14 @@ fn write_private(file: &Path, was: &str, doc: &Map<String, Value>) -> std::io::R
     let mut backup = file.as_os_str().to_owned();
     backup.push(".before-podio");
     let made = private(&tmp, &text)
-        .and_then(|()| private(Path::new(&backup), was))
+        .and_then(|()| {
+            let backup = Path::new(&backup);
+            // The first one holds the file as it was before podio touched it.
+            if backup.exists() {
+                return Ok(());
+            }
+            private(backup, was)
+        })
         .and_then(|()| {
             let same = std::fs::read_to_string(file)? == was;
             if same {
