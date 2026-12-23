@@ -20,7 +20,9 @@ const AGENT_TIMEOUT_MS = 900000;
 const MAX_AGENTS = 4;
 const MAX_BUFFER = 20 * 1024 * 1024;
 
-const DESCRIPTION = `Run a JavaScript cell that composes tool calls. Use it when a step needs several calls, a loop, a fan-out across files, PRs, threads or machines, or filtering of large output. Only what the cell passes to text(...) comes back to you, so compute in the cell and return the answer, not the data. For one small call, use the ordinary tool instead.
+const INSTRUCTIONS = `Code mode: how agents here work. Use \`exec\` for any step that takes more than one command: reading or editing several files, looping, comparing, checking many PRs, threads or machines, or filtering long output. Use it instead of a one-off Python, Node or shell script. If \`exec\` isn't loaded, load it before the first such step.`;
+
+const DESCRIPTION = `Run a JavaScript cell that composes tool calls. Use it, not a one-off Python, Node or shell script, when a step needs several calls, a loop, edits across files, a fan-out across files, PRs, threads or machines, or filtering of large output. Only what the cell passes to text(...) comes back to you, so compute in the cell and return the answer, not the data. For one small call, use the ordinary tool instead.
 
 Input is raw JavaScript (no markdown fences, no TypeScript). Top-level await works. Each cell runs in a fresh scope: variables do not survive; use store/load. \`require\`, \`import\`, \`process\` and \`fetch\` are unavailable; reach files, processes and the network through tools.
 
@@ -38,6 +40,8 @@ declare const tools: {
   t3(input: string[] | { args: string[]; hand?: string; cwd?: string }): Promise<unknown>;   // thread list|show|start|send, add --json
   podio(input: string[] | { args: string[]; hand?: string; cwd?: string }): Promise<unknown>; // orchestration state, status page, hosts
   read(input: string | { path: string; hand?: string }): Promise<string>;
+  // Replaces exact text; each \`old\` must occur once, or nothing is written.
+  edit(input: { path: string; edits: { old: string; new: string }[]; hand?: string }): Promise<{ path: string; edits: number }>;
   // A headless subagent. Returns its final message; with \`json: true\` the reply is parsed as JSON.
   agent(input: { prompt: string; cwd?: string; hand?: string; model?: string; json?: boolean; permission_mode?: string; timeout_ms?: number }):
     Promise<{ result: unknown; cost_usd: number | null; is_error: boolean }>;
@@ -57,12 +61,14 @@ const counts = await Promise.all(stdout.trim().split("\\n").map(async (f) => {
 }));
 text(counts.sort((a, b) => b.n - a.n).slice(0, 3));`;
 
+// Claude Code otherwise shows an agent only a tool's name until it searches for it, so agents used the shell.
+const UPFRONT = { "anthropic/alwaysLoad": true };
 const TOOLS = [
-  { name: "exec", description: DESCRIPTION,
+  { name: "exec", description: DESCRIPTION, _meta: UPFRONT,
     inputSchema: { type: "object", required: ["code"], properties: {
       code: { type: "string", description: "Raw JavaScript source for the cell." },
       title: { type: "string", description: "A few words on what the cell does." } } } },
-  { name: "wait", description: "Collect more output from a cell that `exec` reported as still running, or stop it.",
+  { name: "wait", description: "Collect more output from a cell that `exec` reported as still running, or stop it.", _meta: UPFRONT,
     inputSchema: { type: "object", required: ["cell_id"], properties: {
       cell_id: { type: "string" },
       yield_time_ms: { type: "number", description: "How long to wait before returning again. Default 10000." },
@@ -115,6 +121,8 @@ function run(cell, argv, { stdin, timeout_ms = CALL_TIMEOUT_MS, remote = false }
       if (stdout.length + stderr.length > MAX_BUFFER) { over = true; child.kill("SIGKILL"); return; }
       if (which) stdout += d; else stderr += d;
     };
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
     child.stdout.on("data", add(true));
     child.stderr.on("data", add(false));
     const timer = setTimeout(() => { child.kill("SIGKILL"); }, timeout_ms);
@@ -211,6 +219,29 @@ function makeTools(cell) {
       if (r.code !== 0) throw fail(clip(r.stderr.trim(), 300), "failed");
       return r.stdout;
     }),
+    edit: wrap("edit", async (o = {}) => {
+      if (!o.path || !Array.isArray(o.edits) || !o.edits.length) throw fail("edit needs a path and edits", "not_run");
+      // The copy read here is what the file must still be when the new text replaces it.
+      const tag = `.podio-${process.pid}-${cell.id}-${++seq}`;
+      const names = `f=$(readlink -f ${q(o.path)}) && was="$f${tag}.was" && new="$f${tag}.new"`;
+      const drop = () => sh({ command: `${names} && rm -f "$was" "$new"`, hand: o.hand }).catch(() => {});
+      const was = await sh({ command: `${names} && cp -p "$f" "$was" && cat "$was"`, hand: o.hand });
+      if (was.code !== 0) throw fail(clip(was.stderr.trim(), 300) || `can't read ${o.path}`, "not_run");
+      let s = was.stdout;
+      try {
+      for (const e of o.edits) {
+        if (typeof e?.old !== "string" || !e.old || typeof e.new !== "string") throw fail("each edit needs old and new text", "not_run");
+        const parts = s.split(e.old);
+        if (parts.length !== 2) throw fail(`${o.path}: found ${parts.length - 1} times, not once: ${clip(e.old, 80)}`, "not_run");
+        s = parts.join(e.new);
+      }
+      // A dropped connection ends the text early, so its length is checked before it goes in place.
+      const size = Buffer.byteLength(s);
+      const r = await sh({ command: `${names} && cp -p "$f" "$new" && cat > "$new" && [ "$(wc -c < "$new")" -eq ${size} ] && cmp -s "$f" "$was" && mv "$new" "$f"`, hand: o.hand, stdin: s });
+      if (r.code !== 0) throw fail(clip(r.stderr.trim(), 300) || `${o.path} changed meanwhile, so nothing was written`, "not_run");
+      return { path: o.path, edits: o.edits.length };
+      } finally { await drop(); }
+    }),
     agent: wrap("agent", agent),
   };
 }
@@ -256,7 +287,9 @@ function describeError(e) {
 }
 
 async function collect(cell, yieldMs) {
-  await Promise.race([cell.promise, new Promise((r) => setTimeout(r, yieldMs))]);
+  let timer;
+  await Promise.race([cell.promise, new Promise((r) => { timer = setTimeout(r, yieldMs); })]);
+  clearTimeout(timer);
   let body = cell.out.slice(cell.sent).join("\n");
   cell.sent = cell.out.length;
   const max = cell.opts.max_output_chars;
@@ -302,7 +335,7 @@ readline.createInterface({ input: process.stdin }).on("line", async (line) => {
   if (id === undefined) return;
   try {
     if (method === "initialize") {
-      send({ jsonrpc: "2.0", id, result: { protocolVersion: params?.protocolVersion || "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "cell", version: "0.1.0" } } });
+      send({ jsonrpc: "2.0", id, result: { protocolVersion: params?.protocolVersion || "2024-11-05", capabilities: { tools: {} }, instructions: INSTRUCTIONS, serverInfo: { name: "cell", version: "0.1.0" } } });
     } else if (method === "ping") {
       send({ jsonrpc: "2.0", id, result: {} });
     } else if (method === "tools/list") {

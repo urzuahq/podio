@@ -95,6 +95,45 @@ fn entry() -> Result<Value> {
     Ok(json!({"type": "stdio", "command": podio.display().to_string(), "args": ["cell"]}))
 }
 
+/// Runs one cell the way Claude does, through this user's podio wrapper, and says what went wrong:
+/// a registered tool that doesn't answer looks fine in every config file.
+pub(super) fn trouble(sys: &dyn super::exec::Sys) -> Option<String> {
+    let podio = home().ok()?.join(".local/bin/podio");
+    let asks = [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "exec",
+            "arguments": {"code": "text((await tools.sh('echo it-ran')).stdout)"}}}),
+    ];
+    let stdin: String = asks.iter().map(|a| format!("{a}\n")).collect();
+    let call = super::exec::Call::new(&[podio.display().to_string().as_str(), "cell"])
+        .stdin(stdin)
+        .timeout(std::time::Duration::from_secs(20));
+    let ran = match sys.run(&call) {
+        Ok(r) => r,
+        Err(super::exec::Fail::Timeout) => return Some("podio cell didn't answer in 20s".into()),
+        Err(super::exec::Fail::Spawn(e)) => return Some(e),
+    };
+    let answers: Vec<Value> = ran
+        .stdout
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    let answer = |id: u64| answers.iter().find(|a| a["id"] == id).map(|a| &a["result"]);
+    if !answer(3).is_some_and(|r| {
+        r["content"][0]["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("it-ran"))
+    }) {
+        let why = super::tail(&ran.stderr, 200);
+        return Some(format!("podio cell ran no cell: {why}"));
+    }
+    let upfront = answer(2)
+        .and_then(|r| r["tools"].as_array())
+        .is_some_and(|t| t.iter().all(|t| t["_meta"]["anthropic/alwaysLoad"] == true));
+    (!upfront).then(|| "agents see only its name, not what it does: podio install".into())
+}
+
 /// Whether `entry` is this tool's. Claude adds an empty `env` to one it writes itself.
 fn is_own(entry: &Value, own: &Value) -> bool {
     let mut e = entry.clone();

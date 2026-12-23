@@ -220,6 +220,12 @@ pub(super) fn run(sys: &dyn Sys, _ctx: &Ctx) -> Result<(), Exit> {
             "podio cell --register",
         );
     }
+    let trouble = super::cell::trouble(sys);
+    r.check(
+        "code mode runs a cell",
+        trouble.is_none(),
+        trouble.as_deref().unwrap_or_default(),
+    );
     for file in super::wire::settings_files()? {
         let drift = super::wire::drift(&file);
         r.check(
