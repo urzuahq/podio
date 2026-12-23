@@ -327,6 +327,18 @@ fn row_action(
         .then(|| ("Done".into(), "done", String::new()))
 }
 
+/// The colour of a button, by what it does: green approves, merges, accepts or applies; blue answers
+/// or marks done. A button that overrides something or turns it down keeps its own.
+pub(super) fn tone(action: &str) -> &'static str {
+    match action {
+        "merge" | "approve-merge" | "approve" | "approve-todo" | "accept" | "apply" => {
+            " uk-btn--go"
+        }
+        "answer" | "done" => " uk-btn--primary",
+        _ => "",
+    }
+}
+
 /// A row, from its card and the detail drawn for it, whose buttons say what the row may offer.
 fn row_html(r: &Row<'_>, body: &str) -> String {
     let card = r.card;
@@ -345,7 +357,8 @@ fn row_html(r: &Row<'_>, body: &str) -> String {
     }
     let act = row_action(card, body, &opts).map_or(String::new(), |(label, action, reply)| {
         format!(
-            "<button type=\"button\" class=\"uk-btn uk-btn--sm row-act\" data-pick=\"{action}\" data-reply=\"{}\"{}><span class=\"uk-btn__label\">{}</span></button>",
+            "<button type=\"button\" class=\"uk-btn{} uk-btn--sm row-act\" data-pick=\"{action}\" data-reply=\"{}\"{}><span class=\"uk-btn__label\">{}</span></button>",
+            tone(action),
             esc(&reply),
             if risky(action, s(card, "category") == "policy") {
                 " data-risky=\"1\""
@@ -549,6 +562,48 @@ mod tests {
             );
         }
         assert!(inbox(&refs, 0).contains("data-queue=\"decision\""));
+    }
+
+    #[test]
+    fn a_rows_button_is_coloured_by_what_it_does() {
+        let row = |card: Value, body: &str| {
+            let r = Row {
+                card: &card,
+                state: state_of(&card),
+                since: None,
+                pinned: false,
+            };
+            row_html(&r, body)
+        };
+        let decision = json!({"kind": "decision", "subject": "decision:1", "id": "c", "title": "Q?",
+            "recommendation": "Yes", "replies": ["Yes", "No"], "actions": ["answer"]});
+        let answers = ["Yes", "No"].map(|a| {
+            format!("<button type=\"button\" class=\"uk-btn act\" data-action=\"answer\" data-reply=\"{a}\" disabled>{a}</button>")
+        });
+        let h = row(decision, &answers.concat());
+        assert!(
+            h.contains("uk-btn uk-btn--primary uk-btn--sm row-act"),
+            "{h}"
+        );
+        let todo = json!({"kind": "todo", "subject": "todo:1", "id": "c", "title": "T", "actions": ["done"]});
+        let h = row(todo, "<button data-action=\"done\">Done</button>");
+        assert!(
+            h.contains("uk-btn uk-btn--primary uk-btn--sm row-act"),
+            "{h}"
+        );
+        for green in [
+            "merge",
+            "approve-merge",
+            "approve",
+            "approve-todo",
+            "accept",
+            "apply",
+        ] {
+            assert_eq!(tone(green), " uk-btn--go", "{green}");
+        }
+        for plain in ["gate", "skip", "note", "allow"] {
+            assert_eq!(tone(plain), "", "{plain}");
+        }
     }
 
     #[test]

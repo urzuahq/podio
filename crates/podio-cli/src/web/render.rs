@@ -141,10 +141,11 @@ pub(super) fn informational(card: &Value) -> bool {
 
 fn button(action: &str, card: &Value, label: &str, extra: &[(&str, &str)]) -> String {
     let two_tap = matches!(action, "answer" | "accept" | "apply" | "approve");
-    let go = if matches!(action, "accept" | "apply" | "approve") {
-        " uk-btn--go"
-    } else {
+    // A card's replies are equals; the row's button is the recommended one.
+    let tone = if action == "answer" {
         ""
+    } else {
+        super::inbox::tone(action)
     };
     let confirm = if two_tap {
         format!(" data-confirm=\"{}\"", esc(&format!("Tap again: {label}")))
@@ -152,7 +153,7 @@ fn button(action: &str, card: &Value, label: &str, extra: &[(&str, &str)]) -> St
         String::new()
     };
     let mut b = format!(
-        "<button type=\"button\" class=\"uk-btn act{go}\"{confirm} data-action=\"{}\" data-subject=\"{}\" data-card=\"{}\"",
+        "<button type=\"button\" class=\"uk-btn act{tone}\"{confirm} data-action=\"{}\" data-subject=\"{}\" data-card=\"{}\"",
         esc(action),
         esc(s(card, "subject")),
         esc(s(card, "id"))
@@ -1464,7 +1465,12 @@ mod tests {
                 "{action}: {h}"
             );
         }
-        for action in ["done", "skip", "gate"] {
+        let done = button("done", &card, "Done", &[]);
+        assert!(
+            done.contains("class=\"uk-btn act uk-btn--primary\""),
+            "{done}"
+        );
+        for action in ["skip", "gate"] {
             let h = button(action, &card, "Label", &[]);
             assert!(h.contains("class=\"uk-btn act\""), "{action}: {h}");
             assert!(!h.contains("data-confirm"), "{action}: {h}");
