@@ -22,6 +22,8 @@ An agent that calls tools one at a time takes a turn for each, and every result 
 2. `podio wire`, run on each machine, registers the `cell` server in every Claude account there and allows its two tools, so an agent isn't asked each time. It adds podio's hooks in the same run ([setup.md](setup.md)).
 3. `podio doctor` fails when Node.js is missing, or when an account lacks the server, its permission or a hook.
 
+Claude Code normally shows an agent only an MCP tool's name until the agent searches for it, and agents then keep to the shell. Both tools ask to be loaded from the start (`anthropic/alwaysLoad`), and the server's instructions say when to use them.
+
 Node.js is the only thing you install yourself. A session that is already running keeps the server it started, so restart it to pick up a change.
 
 `podio wire` covers Claude accounts. It doesn't set up Codex.
@@ -44,13 +46,13 @@ text(seen.filter((s) => s.status === "fulfilled" && s.value.files).map((s) => s.
 |---|---|
 | `tools.sh` | Runs a shell command, here or on another machine with `hand: "<machine>"` |
 | `tools.gh`, `tools.t3`, `tools.podio` | Run that CLI and return its JSON |
-| `tools.read` | Reads a file |
+| `tools.read`, `tools.edit` | Reads a file; replaces exact text in one |
 | `tools.agent` | Starts a headless subagent; four run at once |
 | `tools.hands` | Lists the machines |
 | `store`, `load` | Keep a value for a later cell |
 | `text` | Returns something to the agent. Nothing else comes back |
 
-Use a cell when a step needs several calls, a loop, a fan-out or a filter over large output. For one small call, use the ordinary tool. File edits stay with the ordinary tools too.
+Use a cell when a step needs several calls, a loop, a fan-out or a filter over large output. Use it ahead of a one-off Python, Node or shell script. For one small call, or a single edit, use the ordinary tool.
 
 ## Limits
 

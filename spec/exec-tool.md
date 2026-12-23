@@ -4,8 +4,10 @@ The contract behind code mode; [docs/code-mode.md](../docs/code-mode.md) explain
 
 Status: draft. Source: MILE-19, MILE-27. Code: `crates/podio-cli/src/machine/cell.rs`; the server itself is `kit/cell.mjs`, built into the binary.
 
-`podio cell` is an MCP server, named `cell`, with two tools: `exec` runs a JavaScript cell, and `wait` collects from one still running or stops it. Inside a cell, `tools.sh`, `tools.gh`, `tools.t3`, `tools.podio`, `tools.read` and `tools.agent` are functions, and `hand: "<machine>"` runs a call on another machine from the hosts file over SSH. Only what the cell passes to `text(...)` returns to the model. It needs Node.js: the one on `PATH`, else the newest nvm installed.
+`podio cell` is an MCP server, named `cell`, with two tools: `exec` runs a JavaScript cell, and `wait` collects from one still running or stops it. Inside a cell, `tools.sh`, `tools.gh`, `tools.t3`, `tools.podio`, `tools.read`, `tools.edit` and `tools.agent` are functions, and `hand: "<machine>"` runs a call on another machine from the hosts file over SSH. Only what the cell passes to `text(...)` returns to the model. It needs Node.js: the one on `PATH`, else the newest nvm installed.
 
+- Both tools carry `_meta: {"anthropic/alwaysLoad": true}`, so Claude Code loads them at session start rather than by name only. It cuts an upfront description and a server's instructions at 4,096 characters, and a test holds both under that.
+- `tools.edit` writes nothing unless each `old` text occurs exactly once.
 - Every call is journaled before and after, in `<state root>/exec/journal.jsonl`.
 - A call that times out or loses its connection reports an unknown outcome and is never retried.
 - A machine marked `production` in the hosts file is refused from any other machine.

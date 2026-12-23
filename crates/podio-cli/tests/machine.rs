@@ -886,3 +886,92 @@ fn a_terminated_cell_starts_nothing_more() {
     let _ = child.kill();
     let _ = child.wait();
 }
+
+/// What a cell server answers to each of `asks`, in order.
+fn cell_answers(home: &Home, asks: &[Value]) -> Vec<Value> {
+    use std::io::{BufRead, Write};
+    let mut child = Command::new("node")
+        .args(["--input-type=module", "-e"])
+        .arg(
+            fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../kit/cell.mjs"))
+                .unwrap(),
+        )
+        .env("HOME", &home.0)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut to = child.stdin.take().unwrap();
+    let mut from = std::io::BufReader::new(child.stdout.take().unwrap());
+    let out = asks
+        .iter()
+        .map(|v| {
+            writeln!(to, "{v}").unwrap();
+            let mut line = String::new();
+            from.read_line(&mut line).unwrap();
+            serde_json::from_str(&line).unwrap()
+        })
+        .collect();
+    let _ = child.kill();
+    let _ = child.wait();
+    out
+}
+
+#[test]
+fn claude_loads_the_cell_from_the_start_and_sees_all_of_what_it_says() {
+    if Command::new("node").arg("--version").output().is_err() {
+        eprintln!("skipped: no node");
+        return;
+    }
+    let a = cell_answers(
+        &Home::new(),
+        &[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+        ],
+    );
+    // Claude Code cuts what loads at the start of a session at this many characters.
+    let fits = |v: &Value| (1..=4096).contains(&v.as_str().unwrap().chars().count());
+    assert!(fits(&a[0]["result"]["instructions"]), "{}", a[0]);
+    for t in a[1]["result"]["tools"].as_array().unwrap() {
+        assert_eq!(t["_meta"]["anthropic/alwaysLoad"], true, "{t}");
+        assert!(fits(&t["description"]), "{t}");
+    }
+}
+
+#[test]
+fn a_cell_edits_a_file_only_when_each_text_is_there_once() {
+    if Command::new("node").arg("--version").output().is_err() {
+        eprintln!("skipped: no node");
+        return;
+    }
+    let h = Home::new();
+    let filler = "é".repeat(100_000);
+    h.write("a.txt", &format!("one two two {filler}\n"));
+    let path = h.0.join("a.txt").display().to_string();
+    let edit = |id: u32, edits: Value| {
+        let code = format!(
+            "text(await tools.edit({}));",
+            json!({"path": path, "edits": edits})
+        );
+        json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "exec", "arguments": {"code": code}}})
+    };
+    let a = cell_answers(
+        &h,
+        &[
+            edit(
+                1,
+                json!([{"old": "one", "new": "1"}, {"old": "two", "new": "2"}]),
+            ),
+            edit(
+                2,
+                json!([{"old": "one", "new": "$& 1"}, {"old": "two two", "new": "2"}]),
+            ),
+        ],
+    );
+    assert_eq!(a[0]["result"]["isError"], true, "{}", a[0]);
+    assert!(a[0].to_string().contains("found 2 times"), "{}", a[0]);
+    assert_eq!(a[1]["result"]["isError"], false, "{}", a[1]);
+    let now = fs::read_to_string(h.0.join("a.txt")).unwrap();
+    assert!(now == format!("$& 1 2 {filler}\n"), "{}", &now[..20]);
+}

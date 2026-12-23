@@ -126,7 +126,9 @@ Then give the fact or the ask, the evidence, and what you need back. If you need
 
 ### Code mode
 
-Work by writing programs, not by clicking through tools one call at a time. Where your session has an `exec` tool (`mcp__cell__exec`), it runs a JavaScript cell. Inside it, `tools.*` are functions, and only what the cell passes to `text(...)` comes back to you.
+Work by writing programs, not by clicking through tools one call at a time. The `exec` tool (`mcp__cell__exec`) runs a JavaScript cell. Inside it, `tools.*` are functions, and only what the cell passes to `text(...)` comes back to you.
+
+- **It is your default for any step of more than one command,** ahead of the shell. Don't write one-off Python, Node or shell scripts for what a cell does. If your session lists `exec` by name only, load it with ToolSearch before you start work.
 
 - **Use a cell when a step needs** several calls, a loop, a fan-out, or filtering of large output. For one small call, use the ordinary tool.
 - **Compute in the cell; return the answer.** Count, filter and compare inside the cell. Pass `text()` a short summary or compact JSON, never whole logs, diffs or API responses. Output is capped and truncated.
@@ -136,13 +138,13 @@ Work by writing programs, not by clicking through tools one call at a time. Wher
 - **The functions in a cell:**
   - `tools.sh` for shell, here or on another machine;
   - `tools.gh`, `tools.t3` and `tools.podio`, which take arguments and return parsed JSON;
-  - `tools.read` for a file;
+  - `tools.read` for a file, and `tools.edit` for exact replacements in one;
   - `tools.agent` for a headless subagent;
   - `store` and `load` to keep a value between cells.
 - **Unknown outcomes.** A call that times out or loses its connection fails with `outcome: "unknown"`: it may have run. Check the state before you repeat anything that isn't safe to repeat.
 - **A cell that changes state is the action.** Every approval rule above still applies to it. Make it safe to re-run, and have it report what changed.
 - **No secrets in a cell.** Its source and arguments are recorded in a journal.
-- **Keep tool calls for what a cell can't reach:** file edits, watching and linking PRs, asking for secrets, and showing HTML.
+- **Keep tool calls for what a cell can't reach:** watching and linking PRs, asking for secrets, and showing HTML.
 - **If `exec` isn't available in your session,** do the same with one shell script per step.
 - **Keep what you'll reuse.** A cell you'd write twice becomes a script in the repo (`scripts/`) or a `podio` command.
 
