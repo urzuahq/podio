@@ -141,9 +141,10 @@ Work by writing programs, not by clicking through tools one call at a time. The 
   - `tools.read` for a file, and `tools.edit` for exact replacements in one;
   - `tools.agent` for a headless subagent;
   - `store` and `load` to keep a value between cells.
+- **When some calls fail,** use `retry` with the cell's id. It makes only the failed ones again. Don't rewrite the cell or redo what worked.
 - **Unknown outcomes.** A call that times out or loses its connection fails with `outcome: "unknown"`: it may have run. Check the state before you repeat anything that isn't safe to repeat.
 - **A cell that changes state is the action.** Every approval rule above still applies to it. Make it safe to re-run, and have it report what changed.
-- **No secrets in a cell.** Its source and arguments are recorded in a journal.
+- **No secrets in a cell.** Its source, its calls and what they return are written to disk. Don't read or print a secret in one.
 - **Keep tool calls for what a cell can't reach:** watching and linking PRs, asking for secrets, and showing HTML.
 - **If `exec` isn't available in your session,** do the same with one shell script per step.
 - **Keep what you'll reuse.** A cell you'd write twice becomes a script in the repo (`scripts/`) or a `podio` command.

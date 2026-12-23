@@ -18,7 +18,7 @@ const HOOKS: &[(&str, &str, &str)] = &[
 ];
 
 /// The tools an account may call without asking.
-const ALLOW: &[&str] = &["mcp__cell__exec", "mcp__cell__wait"];
+const ALLOW: &[&str] = &["mcp__cell__exec", "mcp__cell__wait", "mcp__cell__retry"];
 
 #[derive(clap::Args)]
 pub(crate) struct Args {
@@ -237,7 +237,12 @@ mod tests {
         assert_eq!(d["permissions"]["defaultMode"], "auto");
         assert_eq!(
             d["permissions"]["allow"],
-            json!(["mcp__cell__wait", "Bash(ls)", "mcp__cell__exec"])
+            json!([
+                "mcp__cell__wait",
+                "Bash(ls)",
+                "mcp__cell__exec",
+                "mcp__cell__retry"
+            ])
         );
     }
 

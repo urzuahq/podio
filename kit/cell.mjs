@@ -9,11 +9,20 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import readline from "node:readline";
+import { randomBytes } from "node:crypto";
 
 const HOME = os.homedir();
 const HOSTS_FILE = process.env.PODIO_HOSTS_FILE || path.join(HOME, ".config/podio/hosts.json");
 const STATE = process.env.PODIO_STATE_ROOT || path.join(HOME, ".local/share/podio");
 const JOURNAL = path.join(STATE, "exec/journal.jsonl");
+const RUNS = path.join(STATE, "exec/runs");
+const KEEP_RUNS_DAYS = 30;
+// What calls returned can hold anything a command printed, so it is kept just long enough to retry.
+const KEEP_RESULTS_MS = 864e5;
+const MAX_RESULTS = 32 * 1024 * 1024;
+// Cell ids start again with each server, so a record is named for the server too.
+const SERVER = randomBytes(4).toString("hex");
+const THREAD = process.env.T3CODE_THREAD_ID || process.env.CLAUDE_CODE_SESSION_ID || null;
 const DEFAULTS = { yield_time_ms: 60000, max_output_chars: 40000 };
 const CALL_TIMEOUT_MS = 120000;
 const AGENT_TIMEOUT_MS = 900000;
@@ -50,7 +59,8 @@ declare const tools: {
 
 Rules:
 - Never await calls one by one in a loop when they don't depend on each other: map them and await Promise.allSettled. One rejected call does not stop the others, and 16 commands run at a time.
-- A call that fails with \`outcome: "unknown"\` (timeout, dropped connection) may or may not have run. Check the state before repeating anything that is not safe to repeat. Nothing is retried or moved to another machine for you.
+- A call that fails with \`outcome: "unknown"\` (timeout, dropped connection) may or may not have run. Check the state before repeating anything that is not safe to repeat.
+- If some calls fail, don't rewrite the cell: \`retry\` runs it again, with the calls that worked answered from the first run, so only the failed ones are made.
 - Never put secrets in a cell: its source and tool arguments are recorded.
 - Output is capped (default ${DEFAULTS.max_output_chars} chars) and truncated past that. A cell still running after ${DEFAULTS.yield_time_ms} ms returns its id; call \`wait\` for the rest. Override per cell with a first line like: // @exec: {"yield_time_ms": 60000, "max_output_chars": 8000}
 
@@ -74,6 +84,10 @@ const TOOLS = [
       cell_id: { type: "string" },
       yield_time_ms: { type: "number", description: `How long to wait before returning again. Default ${DEFAULTS.yield_time_ms}.` },
       terminate: { type: "boolean", description: "Stop the cell and kill the processes it started." } } } },
+  { name: "retry", description: "Run a finished cell again, making only the calls that failed. Calls that worked are answered with what they returned the first time, so nothing that worked happens twice. It works after a restart too, for a day. A shell command that exited non-zero counts as failed. A call whose outcome is unknown (timed out, dropped) is not made again unless unknown_too is true: check first that it didn't take effect.", _meta: UPFRONT,
+    inputSchema: { type: "object", required: ["cell_id"], properties: {
+      cell_id: { type: "string" },
+      unknown_too: { type: "boolean", description: "Also make the calls that may already have run." } } } },
 ];
 
 const cells = new Map();
@@ -85,9 +99,63 @@ const agentQueue = [];
 function journal(entry) {
   try {
     fs.mkdirSync(path.dirname(JOURNAL), { recursive: true });
-    fs.appendFileSync(JOURNAL, JSON.stringify({ t: new Date().toISOString(), ...entry }) + "\n");
+    fs.appendFileSync(JOURNAL, JSON.stringify({ t: new Date().toISOString(), server: SERVER, thread: THREAD, ...entry }) + "\n");
   } catch {}
 }
+// One file for each cell: what it was, who ran it and how each call went, written as it happens, so a
+// call that started and has no end is one that may have run. What the calls returned is beside it.
+function note(cell, line) {
+  try { fs.appendFileSync(cell.file + ".jsonl", JSON.stringify(line) + "\n", { mode: 0o600 }); } catch {}
+}
+function openRun(cell) {
+  const started = new Date().toISOString();
+  cell.run = `${SERVER}-${cell.id}`;
+  cell.file = path.join(RUNS, started.slice(0, 10), cell.run);
+  cell.kept = 0;
+  try { fs.mkdirSync(path.dirname(cell.file), { recursive: true, mode: 0o700 }); } catch {}
+  note(cell, { run: cell.run, thread: THREAD, cwd: process.cwd(), title: cell.title, started, retry_of: cell.retryOf, source: cell.src });
+}
+function keepResult(cell, n, value) {
+  const line = JSON.stringify({ n, value }) + "\n";
+  cell.kept += line.length;
+  if (cell.kept > MAX_RESULTS) return;
+  try { fs.appendFileSync(cell.file + ".results.jsonl", line, { mode: 0o600 }); } catch {}
+}
+function readLines(file) {
+  let all;
+  try { all = fs.readFileSync(file, "utf8"); } catch { return null; }
+  return all.split("\n").flatMap((l) => { try { return [JSON.parse(l)]; } catch { return []; } });
+}
+function readRun(id) {
+  const run = /^c\d+$/.test(id) ? `${SERVER}-${id}` : String(id);
+  if (!/^[0-9a-f]{8}-c\d+$/.test(run)) throw new Error(`${id} is not a cell id`);
+  let days = [];
+  try { days = fs.readdirSync(RUNS).sort().reverse(); } catch {}
+  for (const d of days) {
+    const file = path.join(RUNS, d, run), lines = readLines(file + ".jsonl");
+    if (!lines?.length) continue;
+    const calls = new Map();
+    for (const l of lines.slice(1)) if (l.n) calls.set(l.n, { outcome: "unknown", ...calls.get(l.n), ...l });
+    for (const r of readLines(file + ".results.jsonl") || []) if (calls.has(r.n)) Object.assign(calls.get(r.n), { value: r.value, has: true });
+    return { ...lines[0], calls: [...calls.values()] };
+  }
+  throw new Error(`no record of cell ${run}`);
+}
+function dropOld() {
+  try {
+    const last = new Date(Date.now() - KEEP_RUNS_DAYS * 864e5).toISOString().slice(0, 10);
+    for (const d of fs.readdirSync(RUNS)) {
+      const dir = path.join(RUNS, d);
+      if (!/^\d{4}-\d\d-\d\d$/.test(d)) continue;
+      if (d < last) { fs.rmSync(dir, { recursive: true, force: true }); continue; }
+      for (const f of fs.readdirSync(dir)) {
+        if (f.endsWith(".results.jsonl") && Date.now() - fs.statSync(path.join(dir, f)).mtimeMs > KEEP_RESULTS_MS) fs.rmSync(path.join(dir, f), { force: true });
+      }
+    }
+  } catch {}
+}
+dropOld();
+setInterval(dropOld, 36e5).unref();
 const clip = (s, n) => (s.length > n ? s.slice(0, n) + "…" : s);
 const q = (s) => "'" + String(s).replace(/'/g, "'\\''") + "'";
 
@@ -187,13 +255,36 @@ function makeTools(cell) {
   let seq = 0;
   const wrap = (name, fn) => async (input) => {
     const n = ++seq;
+    const key = name + " " + JSON.stringify(input ?? null);
+    const before = cell.prior?.get(key)?.shift();
+    const call = { n, outcome: "running" };
+    cell.calls.push(call);
+    note(cell, { n, tool: name, input: input ?? null });
+    const end = (outcome, more = {}) => { call.outcome = outcome; note(cell, { n, outcome, ...more }); };
+    const worked = before && (before.outcome === "ok" || before.outcome === "replayed");
+    if (worked && before.has) {
+      keepResult(cell, n, before.value);
+      end("replayed");
+      journal({ cell: cell.id, seq: n, tool: name, phase: "replayed" });
+      return before.value;
+    }
+    if (before && (worked || before.outcome === "unknown") && !cell.unknownToo) {
+      end("unknown");
+      throw fail(worked ? "not repeated: this call worked the first time, but what it returned is no longer kept. To make it again, retry with unknown_too"
+        : "not repeated: this call may already have run the first time. Check, then retry with unknown_too", "unknown");
+    }
     journal({ cell: cell.id, seq: n, tool: name, phase: "start", input: clip(JSON.stringify(input ?? null), 600) });
     const started = Date.now();
     try {
       const out = await fn(input);
+      const bad = name === "sh" && out.code !== 0;
+      if (!bad) keepResult(cell, n, out);
+      end(bad ? `exit ${out.code}` : "ok", { ms: Date.now() - started });
       journal({ cell: cell.id, seq: n, tool: name, phase: "end", ok: true, ms: Date.now() - started });
       return out;
     } catch (e) {
+      call.threw = true;
+      end(e.outcome || "failed", { error: clip(String(e.message), 300), ms: Date.now() - started });
       journal({ cell: cell.id, seq: n, tool: name, phase: "end", ok: false, outcome: e.outcome || "failed", error: clip(String(e.message), 300), ms: Date.now() - started });
       throw e;
     }
@@ -292,9 +383,10 @@ function normalize(code) {
   return { src, opts };
 }
 
-function startCell(code) {
+function startCell(code, { title, prior, unknownToo, retryOf } = {}) {
   const { src, opts } = normalize(code);
-  const cell = { id: `c${++cellSeq}`, out: [], logs: 0, sent: 0, done: false, error: null, children: new Set(), terminated: false, opts };
+  const cell = { id: `c${++cellSeq}`, out: [], logs: 0, sent: 0, done: false, error: null, children: new Set(), terminated: false, opts, src, title, calls: [], prior, unknownToo, retryOf };
+  openRun(cell);
   cells.set(cell.id, cell);
   const text = (v) => { cell.out.push(typeof v === "string" ? v : JSON.stringify(v, null, 1) ?? String(v)); };
   const context = vm.createContext({
@@ -309,11 +401,23 @@ function startCell(code) {
     const script = new vm.Script(`(async () => {\n${src}\n})()`, { filename: "cell.js", lineOffset: -1 });
     cell.promise = Promise.resolve(script.runInContext(context, { timeout: 30000 }))
       .catch((e) => { cell.error = e; })
-      .finally(() => { cell.done = true; });
+      .finally(() => { cell.done = true; finish(cell); });
   } catch (e) {
-    cell.error = e; cell.done = true; cell.promise = Promise.resolve();
+    cell.error = e; cell.done = true; cell.promise = Promise.resolve(); finish(cell);
   }
   return cell;
+}
+
+function finish(cell) {
+  note(cell, { ended: new Date().toISOString(), error: cell.error ? describeError(cell.error) : undefined, terminated: cell.terminated || undefined });
+}
+
+function retryCell(id, unknownToo) {
+  if (cells.has(String(id).replace(`${SERVER}-`, ""))) throw new Error(`${id} is still running`);
+  const was = readRun(id);
+  const prior = new Map();
+  for (const c of was.calls) { const key = c.tool + " " + JSON.stringify(c.input); prior.set(key, [...(prior.get(key) || []), c]); }
+  return startCell(was.source, { title: was.title, prior, unknownToo, retryOf: was.run });
 }
 
 function describeError(e) {
@@ -337,6 +441,8 @@ async function collect(cell, yieldMs) {
   } else {
     if (cell.error) { isError = true; parts.push(describeError(cell.error)); }
     else if (!body && cell.sent === 0) parts.push(cell.logs ? "[no output: console.log is not returned; call text(...)]" : "[cell finished with no output]");
+    const threw = cell.calls.filter((c) => c.threw || c.outcome === "unknown").length;
+    if (threw) parts.push(`[${threw} of ${cell.calls.length} calls failed. retry with cell_id "${cell.run}" makes only the failed ones again.]`);
     cells.delete(cell.id);
   }
   return { content: [{ type: "text", text: parts.join("\n") }], isError };
@@ -345,7 +451,11 @@ async function collect(cell, yieldMs) {
 async function callTool(name, args) {
   if (name === "exec") {
     if (typeof args.code !== "string" || !args.code.trim()) throw new Error("exec needs code");
-    const cell = startCell(args.code);
+    const cell = startCell(args.code, { title: args.title });
+    return collect(cell, cell.opts.yield_time_ms);
+  }
+  if (name === "retry") {
+    const cell = retryCell(args.cell_id, args.unknown_too === true);
     return collect(cell, cell.opts.yield_time_ms);
   }
   if (name === "wait") {
