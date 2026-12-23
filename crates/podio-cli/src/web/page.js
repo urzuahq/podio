@@ -97,6 +97,18 @@
     }
     placeNotice();
   }
+  // Where the buttons and fields in view are, in the columns `r` spans.
+  function pressable(r) {
+    return [...document.querySelectorAll("button, input, select, textarea, summary, a.uk-btn, .views a")]
+      .filter((e) => !e.closest("#notices")).map((e) => e.getBoundingClientRect())
+      .filter((b) => b.width && b.height && b.right > r.left && b.left < r.right && b.bottom > 0 && b.top < innerHeight);
+  }
+  function inTheWay() {
+    const box = $("#notices"), t = box && box.lastElementChild;
+    if (!t || box.dataset.inline !== undefined) return false;
+    const r = t.getBoundingClientRect();
+    return pressable(r).some((b) => b.bottom > r.top && b.top < r.bottom);
+  }
   // Moves the notice up to the nearest place where it covers nothing the person can press; with
   // none, it sits in the page's own flow instead.
   function placeNotice() {
@@ -106,10 +118,7 @@
     box.style.removeProperty("--uk-toast-offset");
     const t = box.lastElementChild;
     if (!t) return;
-    const r = t.getBoundingClientRect(), gap = 8;
-    const taken = [...document.querySelectorAll("button, input, select, textarea, summary, a.uk-btn, .views a")]
-      .filter((e) => !box.contains(e)).map((e) => e.getBoundingClientRect())
-      .filter((b) => b.width && b.height && b.right > r.left && b.left < r.right && b.bottom > 0 && b.top < innerHeight);
+    const r = t.getBoundingClientRect(), gap = 8, taken = pressable(r);
     for (let up = 0; r.top - up >= gap; up += gap) {
       if (taken.some((b) => b.bottom + gap > r.top - up && b.top - gap < r.bottom - up)) continue;
       if (up) {
@@ -127,7 +136,7 @@
   addEventListener("scroll", placeSoon, { passive: true, capture: true });
   addEventListener("resize", placeSoon);
   // A live update can bring a button in under a notice that is already up.
-  setInterval(() => { if (notices.length) placeNotice(); }, 1000);
+  setInterval(() => { if (inTheWay()) placeNotice(); }, 1000);
   function clearErrors() {
     for (const n of notices.filter((x) => x.bad)) dismiss(n);
   }
