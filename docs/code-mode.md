@@ -79,7 +79,7 @@ Every cell leaves a record for 30 days: its program, the thread that ran it, and
 | `ms_median`, `failed_pct` | How long a step takes, and how often it fails |
 | `calls_per_cell` | How many commands one step stood for |
 
-The averages compare different jobs, so they show how agents work, not which way is better. To compare the two, give fresh agents the same job each way.
+The averages compare different jobs, so they show how agents work, not which way is better. To compare the two, give fresh agents the same job each way, as [this small trial](research/code-mode-trial.md) did.
 
 ## Limits
 
