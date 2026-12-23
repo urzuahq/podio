@@ -17,6 +17,14 @@ pub(crate) struct Args {
     /// the server it started.
     #[arg(long)]
     register: bool,
+    /// How this machine's Claude sessions work, by day: steps in code mode, one-off scripts and
+    /// other shell commands, what each sends back to the agent, how long it takes and how often it
+    /// fails. Reads the transcripts; prints counts, never their text.
+    #[arg(long, conflicts_with = "register")]
+    report: bool,
+    /// With --report, how many days back.
+    #[arg(long, default_value_t = 7, requires = "report")]
+    days: u32,
     /// With --register, print what would change and write nothing.
     #[arg(long, requires = "register")]
     dry_run: bool,
@@ -256,6 +264,10 @@ fn write_private(file: &Path, was: &str, doc: &Map<String, Value>) -> std::io::R
 pub(super) fn run(a: &Args) -> std::result::Result<(), Exit> {
     if a.register {
         out(&register(a.dry_run)?);
+        return Ok(());
+    }
+    if a.report {
+        out(&super::cell_report::report(a.days)?);
         return Ok(());
     }
     let mut cmd = Command::new(node()?);

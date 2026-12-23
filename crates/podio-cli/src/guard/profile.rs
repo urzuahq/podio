@@ -115,7 +115,7 @@ fn py_truthy(v: Option<&Value>) -> bool {
 
 /// The default tool profiles: the kit's `profiles.json` when it has one, else podio's own, which
 /// only record (`mode: audit`).
-fn kit_profiles(kit: Option<&Path>) -> Result<Map<String, Value>, String> {
+pub(super) fn kit_profiles(kit: Option<&Path>) -> Result<Map<String, Value>, String> {
     match kit
         .map(|k| k.join("profiles.json"))
         .filter(|p| p.symlink_metadata().is_ok())

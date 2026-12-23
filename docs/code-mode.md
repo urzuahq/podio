@@ -54,6 +54,22 @@ text(seen.filter((s) => s.status === "fulfilled" && s.value.files).map((s) => s.
 
 Use a cell when a step needs several calls, a loop, a fan-out or a filter over large output. Use it ahead of a one-off Python, Node or shell script. For one small call, or a single edit, use the ordinary tool.
 
+**Ask for things at the same time.** A loop that awaits one command after another is the slow way. Map the calls and await them together; podio runs 16 at a time.
+
+## Measuring it
+
+`podio cell --report` shows how the agents on a machine work, from Claude's transcripts and the cells' journal. `--days 30` looks further back. It prints counts, never the text of a step.
+
+| Figure | What it tells you |
+|---|---|
+| `code_mode_pct_of_scripted` | Of the steps code mode is for, the share that went through it. The rest were one-off Python or Node scripts, told apart by the guard's own pattern |
+| `steps` | How many of each kind: code mode, one-off scripts, other shell commands |
+| `chars_sent_mean`, `chars_back_mean` | What the agent wrote, and what came back into its context, per step |
+| `ms_median`, `failed_pct` | How long a step takes, and how often it fails |
+| `calls_per_cell` | How many commands one step stood for |
+
+The averages compare different jobs, so they show how agents work, not which way is better. To compare the two, give fresh agents the same job each way.
+
 ## Limits
 
 - A cell can do whatever the agent's own shell can. It is not a sandbox.
