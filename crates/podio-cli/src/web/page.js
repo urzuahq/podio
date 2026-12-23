@@ -56,8 +56,9 @@
     location.reload();
   }
 
-  const NOTICE_MS = 60000;
-  let notices = parse(session.get(NOTICE_KEY), []).filter((n) => n && n.until > Date.now());
+  // An outcome goes by itself; an error stays until it is dismissed or something works.
+  const DONE_MS = 6000, LINK_MS = 12000, ERROR_MS = 60000;
+  let notices = parse(session.get(NOTICE_KEY), []).filter((n) => n && n.until > Date.now()).slice(0, 1);
   const shown = new Set();
   const webUrl = (u) => (typeof u === "string" && /^https?:\/\//.test(u) ? u : "");
   function saveNotices() { session.set(NOTICE_KEY, JSON.stringify(notices)); }
@@ -94,13 +95,58 @@
         setTimeout(() => dismiss(n), Math.max(0, n.until - Date.now()));
       }
     }
+    placeNotice();
+  }
+  // Where the buttons and fields in view are, in the columns `r` spans.
+  function pressable(r) {
+    return [...document.querySelectorAll("button, input, select, textarea, summary, a.uk-btn, .views a")]
+      .filter((e) => !e.closest("#notices")).map((e) => e.getBoundingClientRect())
+      .filter((b) => b.width && b.height && b.right > r.left && b.left < r.right && b.bottom > 0 && b.top < innerHeight);
+  }
+  function inTheWay() {
+    const box = $("#notices"), t = box && box.lastElementChild;
+    if (!t || box.dataset.inline !== undefined) return false;
+    const r = t.getBoundingClientRect();
+    return pressable(r).some((b) => b.bottom > r.top && b.top < r.bottom);
+  }
+  // Moves the notice up to the nearest place where it covers nothing the person can press; with
+  // none, it sits in the page's own flow instead.
+  function placeNotice() {
+    const box = $("#notices");
+    if (!box) return;
+    delete box.dataset.inline;
+    box.style.removeProperty("--uk-toast-offset");
+    const t = box.lastElementChild;
+    if (!t) return;
+    const r = t.getBoundingClientRect(), gap = 8, taken = pressable(r);
+    for (let up = 0; r.top - up >= gap; up += gap) {
+      if (taken.some((b) => b.bottom + gap > r.top - up && b.top - gap < r.bottom - up)) continue;
+      if (up) {
+        const base = parseFloat(getComputedStyle(box).bottom) - parseFloat(getComputedStyle(box).getPropertyValue("--_inset") || 0);
+        box.style.setProperty("--uk-toast-offset", (Number.isFinite(base) ? base : 0) + up + "px");
+        const off = t.getBoundingClientRect().top - (r.top - up);
+        if (Math.abs(off) > 1) box.style.setProperty("--uk-toast-offset", (Number.isFinite(base) ? base : 0) + up + off + "px");
+      }
+      return;
+    }
+    box.dataset.inline = "";
+  }
+  let placing = 0;
+  const placeSoon = () => { clearTimeout(placing); placing = setTimeout(placeNotice, 120); };
+  addEventListener("scroll", placeSoon, { passive: true, capture: true });
+  addEventListener("resize", placeSoon);
+  // A live update can bring a button in under a notice that is already up.
+  setInterval(() => { if (inTheWay()) placeNotice(); }, 1000);
+  function clearErrors() {
+    for (const n of notices.filter((x) => x.bad)) dismiss(n);
   }
   if (window.customElements && !customElements.get("uk-toast-region")) {
     customElements.whenDefined("uk-toast-region").then(() => renderNotices());
   }
   function notice(text, bad, url) {
-    notices.unshift({ text: String(text), bad: !!bad, url: webUrl(url), until: Date.now() + NOTICE_MS });
-    notices = notices.slice(0, 8);
+    const u = webUrl(url);
+    notices = [{ text: String(text), bad: !!bad, url: u, until: Date.now() + (bad ? ERROR_MS : u ? LINK_MS : DONE_MS) }];
+    shown.clear();
     saveNotices();
     renderNotices();
   }
@@ -224,6 +270,7 @@
     try { ({ prf, ...credential } = await assertion(o.out.options, o.out.prf)); } catch (e) { return fail("Passkey sign-in failed: " + String(e)); }
     const r = await post("/auth/login", { attempt: o.out.attempt, credential, prf });
     if (!r.ok) return fail(r.out.error);
+    clearErrors();
     await whoami();
     return true;
   }
@@ -511,6 +558,7 @@
   async function githubPost(path, body) {
     const r = await confirmed(path, body);
     setup.error = r.ok ? "" : r.out.error || "That didn't work. Try again.";
+    if (r.ok) clearErrors();
     if (!r.ok) {
       if (!setup.on) fail("GitHub sign-in: " + setup.error);
       await whoami();
@@ -647,6 +695,7 @@
       me = await r.json();
     } catch (_) { me = null; }
     renderAuth();
+    placeSoon();
   }
   function windowOpen() {
     return !!(me && me.stepped_up_until && Date.parse(me.stepped_up_until) > Date.now());
