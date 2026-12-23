@@ -87,6 +87,6 @@ The averages compare different jobs, so they show how agents work, not which way
 - The [tool guard](../spec/guard.md) checks a cell's source against the same patterns as a shell command.
 - A cell refuses to run anything on a machine marked `production` from another machine.
 - Every program and call is written to disk, readable only by your user, so a cell must never hold a secret. What calls return is kept for a day, so don't print or read one either.
-- A call that times out may have run. It is reported as unknown and never retried.
+- A call that times out may have run. It is reported as unknown, and never repeated unless the agent asks for it.
 
 The exact contract is in [spec/exec-tool.md](../spec/exec-tool.md).

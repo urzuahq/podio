@@ -14,7 +14,7 @@ Status: draft. Source: MILE-19, MILE-27. Code: `crates/podio-cli/src/machine/cel
 - **Records.** `<state root>/exec/runs/<day>/<server>-<cell>.jsonl` (mode 600) gets a line when the cell starts (`run`, `thread`, `cwd`, `title`, `started`, `retry_of`, `source`), one as each call starts (`n`, `tool`, `input`), one as it ends (`outcome`, `ms`, `error`), and one when the cell ends. A call that started and has no end is `unknown`. What calls returned goes to `….results.jsonl` beside it, up to 32 MB a cell, deleted after a day; the records go after 30.
 - **`retry {cell_id, unknown_too?}`** runs a finished cell's source again, for the thread that ran it and no other: the guard checked it for that one. Each call is matched by its tool, its exact input and its place among equal calls. One that worked is answered with what it returned and isn't made. One that failed or exited non-zero is made. One that is `unknown`, or worked but has no result left, is refused with `outcome: "unknown"` unless `unknown_too` is true.
 - Every call is journaled before and after, in `<state root>/exec/journal.jsonl`.
-- A call that times out or loses its connection reports an unknown outcome and is never retried.
+- A call that times out or loses its connection reports an unknown outcome and is never repeated by itself, only by a `retry` with `unknown_too`.
 - A machine marked `production` in the hosts file is refused from any other machine.
 - A cell is as trusted as the thread's own shell. Its clean scope isn't a security boundary.
 
