@@ -2226,6 +2226,13 @@ fn a_github_token_near_its_end_is_refreshed_and_a_dead_one_asks_for_a_new_sign_i
     let r = s.post("/approve", step_up_prf(&s, &mut a, "/approve", &body));
     assert!(r.text.contains("sign in to GitHub again"), "{}", r.text);
     assert_eq!(s.get("/whoami").body["github"]["signed_in"], false);
+    let r = s.post("/approve", step_up_prf(&s, &mut a, "/approve", &body));
+    let note = r.body["github_note"].as_str().unwrap_or_default();
+    assert!(
+        note.contains("sign in to GitHub again"),
+        "every time: {}",
+        r.text
+    );
 
     fs::write(&file, before).unwrap();
     fs::remove_file(e.dir.join("gh/refresh.fail")).unwrap();
