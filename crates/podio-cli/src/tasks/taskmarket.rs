@@ -514,15 +514,26 @@ fn winner(task: &Value, subs: &[Value]) -> Option<String> {
 
 /// The task's evaluator wallet, when one is assigned (the zero address is none).
 fn evaluator(task: &Value) -> Option<&str> {
-    task["evaluator"]
-        .as_str()
+    named_evaluator(&task["evaluator"])
+}
+
+fn named_evaluator(v: &Value) -> Option<&str> {
+    v.as_str()
         .filter(|e| !e.is_empty() && !e.trim_start_matches("0x").bytes().all(|b| b == b'0'))
+}
+
+/// Who gave the verdict: the market clears a task's evaluator once a rejection is final, and keeps it
+/// in the verdict record.
+fn effective_evaluator(task: &Value) -> Option<&str> {
+    evaluator(task)
+        .or_else(|| named_evaluator(&task["verdictRecord"]["evaluator"]))
+        .or_else(|| named_evaluator(&task["strategy"]["evaluator"]))
 }
 
 /// Task Market's review step is the task's evaluator: its verdict, and the submission the award
 /// chose. None until the evaluator has given a verdict.
 fn review_of(task: &Value, won: Option<&str>) -> Value {
-    match (evaluator(task), task["verdictType"].as_str()) {
+    match (effective_evaluator(task), task["verdictType"].as_str()) {
         (Some(reviewer), Some(verdict)) => json!({
             "reviewer": reviewer,
             "verdict": verdict.to_ascii_lowercase(),
@@ -539,11 +550,18 @@ fn review_of(task: &Value, won: Option<&str>) -> Value {
 /// (`settlementTxHash`), at that award's `settledAt`. Final once finalized and the deadline has
 /// passed; null with no verdict.
 fn finality(task: &Value) -> Value {
-    if evaluator(task).is_none() || task["verdictType"].is_null() {
+    if effective_evaluator(task).is_none() || task["verdictType"].is_null() {
         return Value::Null;
     }
     let clock = |s: &str| crate::records::clock::parse(s);
-    let deadline = task["appealDeadline"].as_str().filter(|s| !s.is_empty());
+    let deadline = task["appealDeadline"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            task["verdictRecord"]["appealDeadline"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+        });
     let window = task["appealWindow"].as_i64();
     let verdict_at = deadline
         .and_then(clock)
@@ -560,7 +578,10 @@ fn finality(task: &Value) -> Value {
             .is_some_and(|h| !h.is_empty())
     });
     let finalized =
-        task["status"] == "completed" && task["phase"] == "resolved" && settled.is_some();
+        (task["status"] == "completed" && task["phase"] == "resolved" && settled.is_some())
+            || (task["status"] == "cancelled"
+                && task["phase"] == "resolved"
+                && task["verdictType"] == "REJECT");
     let passed = deadline
         .and_then(clock)
         .is_some_and(|d| crate::records::clock::now_secs() >= d);
@@ -1409,5 +1430,31 @@ esac
         let by_id = json!({"winningSubmission": {"submissionId": "s1", "workerAddress": "0xab"}});
         assert_eq!(winner(&by_id, &subs).as_deref(), Some("s1"));
         assert_eq!(winner(&json!({}), &subs), None);
+    }
+
+    #[test]
+    fn a_resolved_reject_evaluator_task_has_a_verdict_and_finality() {
+        let task: Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/evaluator-task-resolved-reject.json"
+        ))
+        .unwrap();
+
+        let f = finality(&task);
+        assert_eq!(
+            (&f["final"], &f["finalized"]),
+            (&json!(true), &json!(true)),
+            "{f}"
+        );
+        assert_eq!(f["appeal_deadline"], "2026-12-12T16:41:32.000Z", "{f}");
+
+        let review = review_of(&task, None);
+        assert_eq!(
+            (&review["verdict"], &review["reviewer"]),
+            (
+                &json!("reject"),
+                &json!("0xdd05413e7b11Cc2DFd7B8C7070b7e26B20FBB3E8")
+            ),
+            "{review}"
+        );
     }
 }

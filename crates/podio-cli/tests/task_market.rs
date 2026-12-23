@@ -135,6 +135,10 @@ fn main() {
             a_persistent_stats_502_on_a_panel_is_floor_unknown,
         ),
         (
+            "a_resolved_reject_still_names_its_evaluator_and_verdict",
+            a_resolved_reject_still_names_its_evaluator_and_verdict,
+        ),
+        (
             "a_failed_dispatch_records_nothing_and_retries_under_the_same_key",
             a_failed_dispatch_records_nothing_and_retries_under_the_same_key,
         ),
@@ -10279,4 +10283,49 @@ fn an_evaluator_award_among_three_entries_is_the_delivered_head() {
         market_calls(&e, &["task", "accept"]).is_empty(),
         "no second payment"
     );
+}
+
+fn a_resolved_reject_still_names_its_evaluator_and_verdict() {
+    let e = Env::new("resolved-reject-integration");
+    domains(&e);
+    reviewer_record(&e.market(), REVIEWER, 2, Some(4.75));
+    let id = "RR-1";
+
+    // 1. Dispatch and review a task normally
+    reviewed(&e, id, "standard", "REJECT");
+    let handle = e.ok("central", &["task", "show", id])["handle"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 2. Simulate the market finalization bug (evaluator is cleared)
+    let mut task = mock::load(&e.market(), &handle).unwrap();
+    task["status"] = serde_json::json!("cancelled");
+    task["phase"] = serde_json::json!("resolved");
+    task["evaluator"] = serde_json::Value::Null;
+    task["awards"] = serde_json::json!([]);
+    task["appealDeadline"] = serde_json::Value::Null;
+    task["verdictRecord"] = serde_json::json!({
+        "evaluator": REVIEWER,
+        "appealDeadline": "2026-12-12T16:41:32.000Z"
+    });
+    mock::save(&e.market(), &task);
+
+    // 3. Collect proof and assert fallback works
+    let c = e.ok("central", &["task", "collect", id, "--proof"]);
+    let p = &c["proof"];
+    assert_eq!(p["review"]["verdict"], "reject", "{c}");
+    assert_eq!(p["review"]["reviewer"], REVIEWER, "{c}");
+    assert_eq!(
+        p["finality"]["appeal_deadline"], "2026-12-12T16:41:32.000Z",
+        "{c}"
+    );
+
+    // A rejection, however final, settles and pays nothing.
+    let c = e.ok("central", &["task", "collect", id]);
+    assert!(c["settle"].is_null() && c["settlement"].is_null(), "{c}");
+    let x = e.refusal(&["task", "confirm", id]);
+    assert!(x["reason"].is_string(), "{x}");
+    let row = e.ok("central", &["task", "show", id]);
+    assert!(row["payout"].is_null(), "{row}");
 }

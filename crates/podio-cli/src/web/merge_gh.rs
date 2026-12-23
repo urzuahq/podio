@@ -1614,6 +1614,66 @@ pub(super) fn cleared_red(url: &str, clears: &[String]) -> Option<(Vec<String>, 
     Some((red.iter().map(|c| check_name(c)).collect(), run_ids(&red)))
 }
 
+/// Red or cancelled checks a newer green run of the same name hides, with their Actions runs, when
+/// GitHub blocks the PR and nothing runs. GitHub asks every run of a required check to pass, so a
+/// cancelled one holds the PR for ever while the newest looks green.
+pub(super) fn superseded(pr: &Value) -> Option<(Vec<String>, Jobs)> {
+    if text(pr, "mergeStateStatus") != Some("BLOCKED") {
+        return None;
+    }
+    let rollup = pr.get("statusCheckRollup");
+    let latest = latest_checks(rollup);
+    let all: Vec<&Value> = rollup?.as_array()?.iter().collect();
+    let runs_now = |c: &&&Value| {
+        text(c, "status").is_some_and(|s| !s.is_empty() && !s.eq_ignore_ascii_case("COMPLETED"))
+    };
+    if all.iter().any(|c| runs_now(&c)) {
+        return None;
+    }
+    let hidden: Vec<&Value> = all
+        .into_iter()
+        .filter(|c| RED.contains(&check_state(c).as_str()))
+        .filter(|c| !latest.iter().any(|l| std::ptr::eq(*l, *c)))
+        .collect();
+    let jobs = jobs_of(&hidden);
+    if jobs.is_empty() {
+        return None;
+    }
+    let mut names: Vec<String> = hidden.iter().map(|c| check_name(c)).collect();
+    names.sort();
+    names.dedup();
+    Some((names, jobs))
+}
+
+/// Actions jobs by their run.
+pub(super) type Jobs = BTreeMap<String, Vec<String>>;
+
+fn jobs_of(checks: &[&Value]) -> Jobs {
+    let mut jobs = Jobs::new();
+    for c in checks {
+        if let Some(m) = JOB_ID.captures(text(c, "detailsUrl").unwrap_or_default()) {
+            let of = jobs.entry(m[1].to_string()).or_default();
+            of.push(m[2].to_string());
+        }
+    }
+    jobs
+}
+
+/// Re-runs these jobs and what depends on them: one by its own id, several of a run with its failed
+/// jobs, since a run takes one re-run at a time. What GitHub refused.
+pub(super) fn rerun_jobs(url: &str, jobs: &Jobs) -> Vec<String> {
+    let repo = repo_of(url).map(|r| r.0).unwrap_or_default();
+    jobs.iter()
+        .filter_map(|(run, jobs)| {
+            let (ok, _, se) = match &jobs[..] {
+                [job] => gh(&["run", "rerun", "--job", job, "-R", &repo]),
+                _ => gh(&["run", "rerun", run, "--failed", "-R", &repo]),
+            };
+            (!ok).then(|| format!("run {run}: {se}"))
+        })
+        .collect()
+}
+
 /// The red checks of a PR's head that a re-run asked for at `since` never started again: GitHub now and
 /// then leaves a failed job out of `--failed`, and the jobs that sum it up fail on its old result. Each
 /// is re-run by its own job, or with its run when several were left out. Their names and what GitHub
@@ -1626,35 +1686,19 @@ pub(super) fn rerun_left_out(
     let since = clock::parse(since)?;
     let (ok, so, _) = gh_read(&["pr", "view", url, "--json", "statusCheckRollup"]);
     let v = json_of(ok, &so)?;
-    let mut names = Vec::new();
-    let mut left: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for c in red_checks(v.get("statusCheckRollup")) {
-        let started = text(c, "startedAt").and_then(clock::parse);
-        if !counts(c) || started.is_none_or(|t| t >= since) {
-            continue;
-        }
-        let Some(m) = JOB_ID.captures(text(c, "detailsUrl").unwrap_or_default()) else {
-            continue;
-        };
-        names.push(check_name(c));
-        left.entry(m[1].to_string())
-            .or_default()
-            .push(m[2].to_string());
-    }
-    if names.is_empty() {
-        return None;
-    }
-    let repo = repo_of(url).map(|r| r.0).unwrap_or_default();
-    let errors = left
-        .iter()
-        .filter_map(|(run, jobs)| {
-            let (ok, _, se) = match &jobs[..] {
-                [job] => gh(&["run", "rerun", "--job", job, "-R", &repo]),
-                _ => gh(&["run", "rerun", run, "--failed", "-R", &repo]),
-            };
-            (!ok).then(|| format!("run {run}: {se}"))
+    let left: Vec<&Value> = red_checks(v.get("statusCheckRollup"))
+        .into_iter()
+        .filter(|c| counts(c) && !jobs_of(&[*c]).is_empty())
+        .filter(|c| {
+            let started = text(c, "startedAt").and_then(clock::parse);
+            started.is_some_and(|t| t < since)
         })
         .collect();
+    if left.is_empty() {
+        return None;
+    }
+    let names = left.iter().map(|c| check_name(c)).collect();
+    let errors = rerun_jobs(url, &jobs_of(&left));
     Some((names, errors))
 }
 
