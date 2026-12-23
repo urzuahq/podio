@@ -267,6 +267,30 @@ fn an_enforced_rule_refuses_and_logs_once_per_window() {
 }
 
 #[test]
+fn a_shell_rule_records_first_and_refuses_once_its_name_is_enforced() {
+    let e = Env::new();
+    e.config(false);
+    let rule = json!({"one-off-script": "python3 -c"});
+    let script = json!({"command": "python3 -c 'x'"});
+    e.profile(&json!({"api": {"deny_shell": rule}}));
+    assert_eq!(e.hook("s1", "Bash", script.clone(), &[]), None);
+    assert_eq!(e.events("guard.")[0].0, "guard.would_deny");
+
+    e.profile(&json!({"api": {"deny_shell": rule, "enforce": ["deny_shell.one-off-script"]}}));
+    let out = e.hook("s2", "Bash", script, &[]);
+    assert_eq!(decision(out.as_ref()), Some("deny"));
+    assert!(reason(out.as_ref()).contains("mcp__cell__exec"), "{out:?}");
+    let push = json!({"command": "git push --force origin main"});
+    assert_eq!(
+        e.hook("s2", "Bash", push, &[]),
+        None,
+        "other rules still record"
+    );
+    let cell = json!({"code": "await tools.sh(\"python3 -c 'x'\")"});
+    assert_eq!(e.hook("s2", "mcp__cell__exec", cell, &[]), None);
+}
+
+#[test]
 fn a_write_outside_the_roots_is_recorded_not_refused_by_default() {
     let e = Env::new();
     e.config(false);

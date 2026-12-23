@@ -130,6 +130,13 @@ fn decision(kind: &str, reason: &str) -> String {
 }
 
 fn profile_reason(hit: &profile::Hit, who: &Who) -> String {
+    if hit.is_shell() {
+        return format!(
+            "podio guard: rule {} keeps one-off scripts out of the shell ({}). Do this step in code mode instead: the `exec` tool (mcp__cell__exec) runs JavaScript, with tools.sh, tools.read and tools.edit. A project's own scripts and commands still run in the shell. If code mode can't do it, say so to whoever you report to.",
+            hit.rule,
+            chars(&hit.what, 160)
+        );
+    }
     format!(
         "podio guard: the {} profile's rule {} refuses this ({}). This is a limit on this thread, not an error to work around. {}; the user changes the profile (the scope's profiles.json, or PROFILE in this thread's vars file).",
         who.tier,
@@ -217,7 +224,7 @@ fn decide(input: &str) -> Option<String> {
     if let Some(p) = &prof {
         if let Some(hit) = profile::check(&data, p) {
             // Writes are refused only where the scope opts in (RFC-5 section 7); elsewhere they are recorded.
-            let enforce = p.enforces() && (!hit.is_write() || refuse);
+            let enforce = p.enforces(&hit.rule) && (!hit.is_write() || refuse);
             let out = enforce.then(|| decision("deny", &profile_reason(&hit, &who)));
             let mode = if enforce { "enforce" } else { "audit" };
             if let Some(s) = sess.as_mut() {
