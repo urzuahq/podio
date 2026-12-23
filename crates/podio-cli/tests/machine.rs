@@ -973,5 +973,33 @@ fn a_cell_edits_a_file_only_when_each_text_is_there_once() {
     assert!(a[0].to_string().contains("found 2 times"), "{}", a[0]);
     assert_eq!(a[1]["result"]["isError"], false, "{}", a[1]);
     let now = fs::read_to_string(h.0.join("a.txt")).unwrap();
-    assert!(now == format!("$& 1 2 {filler}\n"), "{}", &now[..20]);
+    let head: String = now.chars().take(20).collect();
+    assert!(now == format!("$& 1 2 {filler}\n"), "{head}");
+    let left = fs::read_dir(&h.0).unwrap().flatten();
+    let left: Vec<_> = left
+        .map(|e| e.file_name())
+        .filter(|n| n.to_string_lossy().contains(".podio-"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+#[test]
+fn doctor_runs_a_cell_rather_than_trusting_the_config() {
+    if Command::new("node").arg("--version").output().is_err() {
+        eprintln!("skipped: no node");
+        return;
+    }
+    let h = Home::new();
+    let failed = || json_of(&h.podio(&["doctor"]))["failed"].to_string();
+    h.write(".claude.json", "{}");
+    h.write(".local/bin/podio", "#!/bin/sh\n");
+    fs::set_permissions(
+        h.0.join(".local/bin/podio"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    assert!(failed().contains("ran no cell"), "{}", failed());
+    let real = format!("#!/bin/sh\nexec '{}' \"$@\"\n", env!("CARGO_BIN_EXE_podio"));
+    h.write(".local/bin/podio", &real);
+    assert!(!failed().contains("code mode runs a cell"), "{}", failed());
 }

@@ -221,18 +221,26 @@ function makeTools(cell) {
     }),
     edit: wrap("edit", async (o = {}) => {
       if (!o.path || !Array.isArray(o.edits) || !o.edits.length) throw fail("edit needs a path and edits", "not_run");
-      const was = await sh({ command: `cat ${q(o.path)}`, hand: o.hand });
-      if (was.code !== 0) throw fail(clip(was.stderr.trim(), 300), "not_run");
+      // The copy read here is what the file must still be when the new text replaces it.
+      const tag = `.podio-${process.pid}-${cell.id}-${++seq}`;
+      const names = `f=$(readlink -f ${q(o.path)}) && was="$f${tag}.was" && new="$f${tag}.new"`;
+      const drop = () => sh({ command: `${names} && rm -f "$was" "$new"`, hand: o.hand }).catch(() => {});
+      const was = await sh({ command: `${names} && cp -p "$f" "$was" && cat "$was"`, hand: o.hand });
+      if (was.code !== 0) throw fail(clip(was.stderr.trim(), 300) || `can't read ${o.path}`, "not_run");
       let s = was.stdout;
+      try {
       for (const e of o.edits) {
         if (typeof e?.old !== "string" || !e.old || typeof e.new !== "string") throw fail("each edit needs old and new text", "not_run");
         const parts = s.split(e.old);
         if (parts.length !== 2) throw fail(`${o.path}: found ${parts.length - 1} times, not once: ${clip(e.old, 80)}`, "not_run");
         s = parts.join(e.new);
       }
-      const r = await sh({ command: `cat > ${q(o.path)}`, hand: o.hand, stdin: s });
-      if (r.code !== 0) throw fail(clip(r.stderr.trim(), 300), "unknown");
+      // A dropped connection ends the text early, so its length is checked before it goes in place.
+      const size = Buffer.byteLength(s);
+      const r = await sh({ command: `${names} && cp -p "$f" "$new" && cat > "$new" && [ "$(wc -c < "$new")" -eq ${size} ] && cmp -s "$f" "$was" && mv "$new" "$f"`, hand: o.hand, stdin: s });
+      if (r.code !== 0) throw fail(clip(r.stderr.trim(), 300) || `${o.path} changed meanwhile, so nothing was written`, "not_run");
       return { path: o.path, edits: o.edits.length };
+      } finally { await drop(); }
     }),
     agent: wrap("agent", agent),
   };
@@ -279,7 +287,9 @@ function describeError(e) {
 }
 
 async function collect(cell, yieldMs) {
-  await Promise.race([cell.promise, new Promise((r) => setTimeout(r, yieldMs))]);
+  let timer;
+  await Promise.race([cell.promise, new Promise((r) => { timer = setTimeout(r, yieldMs); })]);
+  clearTimeout(timer);
   let body = cell.out.slice(cell.sent).join("\n");
   cell.sent = cell.out.length;
   const max = cell.opts.max_output_chars;

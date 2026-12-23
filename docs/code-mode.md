@@ -20,7 +20,7 @@ An agent that calls tools one at a time takes a turn for each, and every result 
 
 1. `podio install` puts the binary on each machine, with `cell.mjs` inside. There is no separate download, and code mode is updated with podio.
 2. `podio wire`, run on each machine, registers the `cell` server in every Claude account there and allows its two tools, so an agent isn't asked each time. It adds podio's hooks in the same run ([setup.md](setup.md)).
-3. `podio doctor` fails when Node.js is missing, or when an account lacks the server, its permission or a hook.
+3. `podio doctor` runs a cell the way Claude does, and fails when it doesn't answer or agents would see only its name. It also fails when Node.js is missing, or when an account lacks the server, its permission or a hook.
 
 Claude Code normally shows an agent only an MCP tool's name until the agent searches for it, and agents then keep to the shell. Both tools ask to be loaded from the start (`anthropic/alwaysLoad`), and the server's instructions say when to use them.
 
