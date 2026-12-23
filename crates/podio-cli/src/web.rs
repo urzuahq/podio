@@ -988,7 +988,7 @@ pub(crate) fn passkeys(
                 "{actor} may not remove a passkey; the person or central does"
             ));
         }
-        let gone = files.remove(id, false).map_err(|e| e.0)?;
+        let gone = files.remove(id, None).map_err(|e| e.0)?;
         github_app::passkey_removed(&files, &auth::short(&gone.id));
         announce_passkey(ctx, &gone, Some(&actor.to_string()), "page.passkey_removed");
         println!(

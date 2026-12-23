@@ -72,6 +72,8 @@ printf '%s\n' "$in" >> "$d/curl.stdin"
 [ -e "$d/curl.fail" ] && { echo "curl: (6) no network" >&2; exit 6; }
 case "$in" in
   *app-manifests*) echo '{"client_id":"Iv1.app","slug":"podio-page-1","client_secret":"app-secret","pem":"PRIVATE-KEY","webhook_secret":null}' ;;
+  *installations/7/repositories*) echo '{"total_count":2,"repositories":[{"full_name":"O/R"},{"full_name":"o/other"}]}' ;;
+  *user/installations*) [ -e "$d/installs.none" ] && echo '{"total_count":0,"installations":[]}' || echo '{"total_count":1,"installations":[{"id":7}]}' ;;
   *api.github.com/user*) echo '{"login":"Me"}' ;;
   *refresh_token*) [ -e "$d/refresh.fail" ] && echo '{"error":"bad_refresh_token","error_description":"The refresh token is invalid."}' || echo '{"access_token":"ghu_second","expires_in":28800,"refresh_token":"ghr_second","refresh_token_expires_in":15897600}' ;;
   *) echo "{\"access_token\":\"ghu_first\",\"expires_in\":$(cat "$d/ttl" 2>/dev/null || echo 28800),\"refresh_token\":\"ghr_first\",\"refresh_token_expires_in\":15897600}" ;;
@@ -788,22 +790,57 @@ fn the_enrollment_code_burns_after_five_wrong_tries_and_only_central_mints_it() 
 }
 
 #[test]
-fn the_last_passkey_is_removed_only_with_a_session() {
+fn removing_a_passkey_asks_for_one_and_never_takes_the_last() {
+    if windowless() {
+        return;
+    }
     let e = Env::new();
-    let (s, _a) = signed_in(&e);
+    e.edit(|st| {
+        st.meta.insert("page".into(), json!({"stepup_ttl": "1h"}));
+    });
+    let (s, mut a) = signed_in(&e);
     let listed = e.ok("central", &["page", "passkeys", "--json"]);
-    let id = listed[0]["id"].as_str().unwrap().to_string();
-    let o = e.run("central", &["page", "passkeys", "--remove", &id]);
+    let first = json!({"id": listed[0]["id"]});
+    let path = "/auth/passkey/remove";
+    let o = e.run(
+        "central",
+        &[
+            "page",
+            "passkeys",
+            "--remove",
+            first["id"].as_str().unwrap(),
+        ],
+    );
     assert!(!o.status.success(), "the CLI can't drop the last passkey");
-    let r = s.post("/auth/passkey/remove", json!({"id": id}));
+    step_up_refused(&s.post(path, first.clone()), "inside the window too");
+    let r = s.post(path, s.step_up(&mut a, path, &first));
+    assert_eq!(r.status, 403, "{}", r.text);
+    assert!(r.text.contains("your last passkey"), "{}", r.text);
+
+    let mut b = authenticator();
+    let new = s.enroll(&mut b, None).body["registered"].clone();
+    github_sign_in(&s, &mut a);
+    assert_eq!(
+        s.get("/whoami").body["github"]["passkeys"],
+        json!([first["id"]])
+    );
+    let r = s.post(path, s.step_up(&mut a, path, &first));
+    assert_eq!(r.status, 409, "it unlocks the GitHub sign-in: {}", r.text);
+    let r = s.post(path, s.step_up(&mut a, path, &json!({"id": new})));
     assert_eq!(r.status, 200, "{}", r.text);
-    assert!(e
-        .ok("central", &["page", "passkeys", "--json"])
-        .as_array()
-        .unwrap()
-        .is_empty());
-    let who = s.get("/whoami");
-    assert_eq!(who.body["session"], false, "its sessions went with it");
+    assert_eq!(s.get("/whoami").body["github"]["signed_in"], true);
+
+    let mut c = authenticator();
+    assert_eq!(s.enroll(&mut c, None).status, 200);
+    let both = json!({"id": first["id"], "github": true});
+    let r = s.post(path, s.step_up(&mut c, path, &both));
+    assert_eq!(r.status, 200, "{}", r.text);
+    let who = s.get("/whoami").body;
+    assert_eq!(
+        who["session"], true,
+        "the one that confirmed it keeps the session"
+    );
+    assert_eq!(who["github"]["registered"], false, "{who}");
 }
 
 #[test]
@@ -2197,7 +2234,7 @@ fn a_github_token_near_its_end_is_refreshed_and_a_dead_one_asks_for_a_new_sign_i
 }
 
 #[test]
-fn a_github_sign_in_needs_the_passkey_and_a_fresh_check_for_each_merge() {
+fn a_github_sign_in_needs_a_passkey_that_can_lock_it() {
     if windowless() {
         return;
     }
@@ -2262,15 +2299,170 @@ fn a_github_sign_in_needs_the_passkey_and_a_fresh_check_for_each_merge() {
     assert_eq!(r.body["forgotten"], "podio-page-1", "{}", r.text);
 
     github_sign_in(&s, &mut a);
-    let body = json!({"subject": "pr:o/r#7", "head": HEAD, "card": card});
-    step_up_refused(
-        &s.post("/approve", body.clone()),
-        "the window doesn't open the GitHub sign-in",
-    );
     let r = s.post("/github/forget", json!({}));
     assert_eq!(r.status, 200, "{}", r.text);
+    let body = json!({"subject": "pr:o/r#7", "head": HEAD, "card": card});
     let r = s.post("/approve", body);
     assert_eq!(r.status, 200, "without it the window counts: {}", r.text);
+}
+
+fn page_ttl(e: &Env, ttl: &str) {
+    e.edit(|st| {
+        st.meta.insert("page".into(), json!({"stepup_ttl": ttl}));
+    });
+}
+
+#[test]
+fn one_passkey_check_unlocks_the_github_sign_in_for_the_window() {
+    if windowless() {
+        return;
+    }
+    let e = Env::new();
+    gate_pr(&e, HEAD, 0);
+    page_ttl(&e, "1h");
+    let (mut s, mut a) = signed_in(&e);
+    let card = s.card_id("pr:o/r#7");
+    let body = json!({"subject": "pr:o/r#7", "head": HEAD, "card": card});
+    let until = |s: &Server| s.get("/whoami").body["github"]["unlocked_until"].clone();
+    github_sign_in(&s, &mut a);
+    assert!(until(&s).is_string(), "setting it up unlocks it");
+    let r = s.post("/approve", body.clone());
+    assert_eq!(r.status, 200, "no second check: {}", r.text);
+    assert!(r.body["github_note"].is_null(), "{}", r.text);
+    let used = tokens_used(&e);
+    assert!(
+        used.contains("ghu_first api -X") && !used.contains("none api -X"),
+        "{used}"
+    );
+
+    page_ttl(&e, "always");
+    step_up_refused(&s.post("/approve", body.clone()), "under always");
+    page_ttl(&e, "1h");
+    step_up_refused(&s.post("/approve", body.clone()), "always dropped the key");
+    let r = s.post("/approve", step_up_prf(&s, &mut a, "/approve", &body));
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert_eq!(s.post("/approve", body.clone()).status, 200);
+
+    // Another session of the same person holds nothing, and its window alone opens nothing.
+    let first = (s.cookie.clone(), s.csrf.clone());
+    assert_eq!(s.sign_in(&mut a).status, 200);
+    assert!(until(&s).is_null());
+    step_up_refused(&s.post("/approve", body.clone()), "another session");
+    (s.cookie, s.csrf) = first;
+    assert!(until(&s).is_string());
+    let old = (s.cookie.clone(), s.csrf.clone());
+    s.post("/auth/logout", json!({}));
+    (s.cookie, s.csrf) = old;
+    assert_eq!(s.post("/approve", body.clone()).status, 401, "signed out");
+
+    let o = s.post("/auth/login/options", json!({}));
+    assert!(
+        o.body["prf"].is_string(),
+        "the sign-in unlocks it: {}",
+        o.text
+    );
+    let files = ["github.json", "page-sessions.json"];
+    for f in files {
+        let t = fs::read_to_string(e.dir.join("home/.config/podio").join(f)).unwrap();
+        assert!(!t.contains("ghu_") && !t.contains(PRF), "{f}: {t}");
+    }
+}
+
+#[test]
+fn a_merge_that_waits_for_checks_runs_as_the_person_while_unlocked() {
+    if windowless() {
+        return;
+    }
+    for signed_out in [false, true] {
+        let e = Env::new();
+        page_ttl(&e, "1h");
+        github_pr(&e, HEAD, "APPROVED", true);
+        let checks = e.dir.join("gh/checks.json");
+        fs::write(
+            &checks,
+            json!([{"name": "e2e", "state": "IN_PROGRESS", "bucket": "pending", "startedAt": "2026-12-10T00:00:00Z"}])
+                .to_string(),
+        )
+        .unwrap();
+        let id = merge_todo(&e, 7, HEAD, "standard", &json!({"when_green": true}));
+        let (s, mut a) = signed_in_with(&e, &[("PODIO_MERGE_WATCH_EVERY", "1")]);
+        checked_card(&s, &format!("todo:{id}"));
+        github_sign_in(&s, &mut a);
+        let card = s.card_id(&format!("todo:{id}"));
+        let body = json!({"todo": id.to_string(), "head": HEAD, "card": card});
+        assert_eq!(s.post("/approve-merge", body).status, 202);
+        if signed_out {
+            s.post("/auth/logout", json!({}));
+        }
+        fs::remove_file(&checks).unwrap();
+        assert!(eventually(|| todo_of(&e, id)["done_at"].is_string()));
+        let who = if signed_out { "none" } else { "ghu_first" };
+        let used = tokens_used(&e);
+        let merges: Vec<&str> = used.lines().filter(|l| l.contains("pr merge")).collect();
+        assert!(
+            !merges.is_empty() && merges.iter().all(|l| l.starts_with(who)),
+            "{signed_out}: {used}"
+        );
+    }
+}
+
+#[test]
+fn a_restart_locks_the_github_sign_in_again_though_the_window_stays() {
+    if windowless() {
+        return;
+    }
+    let e = Env::new();
+    gate_pr(&e, HEAD, 0);
+    page_ttl(&e, "1h");
+    let (s, mut a) = signed_in(&e);
+    github_sign_in(&s, &mut a);
+    let (cookie, csrf) = (s.cookie.clone(), s.csrf.clone());
+    drop(s);
+    let mut s = e.serve();
+    (s.cookie, s.csrf) = (cookie, csrf);
+    let who = s.get("/whoami").body;
+    assert!(who["stepped_up_until"].is_string(), "{who}");
+    assert!(who["github"]["unlocked_until"].is_null(), "{who}");
+    let card = s.card_id("pr:o/r#7");
+    let body = json!({"subject": "pr:o/r#7", "head": HEAD, "card": card});
+    step_up_refused(&s.post("/approve", body), "the key went with the process");
+}
+
+#[test]
+fn github_setup_takes_one_check_and_the_test_names_what_the_app_misses() {
+    if windowless() {
+        return;
+    }
+    let e = Env::new();
+    gate_pr(&e, HEAD, 0);
+    page_ttl(&e, "1h");
+    let (mut s, mut a) = signed_in(&e);
+    let r = s.post(
+        "/github/register",
+        step_up_prf(&s, &mut a, "/github/register", &json!({})),
+    );
+    let m: Value = serde_json::from_str(r.body["manifest"].as_str().unwrap()).unwrap();
+    assert_eq!(m["setup_url"], format!("{ORIGIN}/github/callback"), "{m}");
+    let body = json!({"state": state_in(r.body["action"].as_str().unwrap()), "code": "reg1"});
+
+    let first = (s.cookie.clone(), s.csrf.clone());
+    assert_eq!(s.sign_in(&mut a).status, 200);
+    step_up_refused(&s.post("/github/finish", body.clone()), "another session");
+    (s.cookie, s.csrf) = first;
+
+    let r = s.post("/github/finish", body);
+    assert_eq!(r.status, 200, "{}", r.text);
+    let body = json!({"state": state_in(r.body["next"].as_str().unwrap()), "code": "in1"});
+    let r = s.post("/github/finish", body);
+    assert_eq!(r.body["signed_in"], "me", "{}", r.text);
+
+    let r = s.post("/github/test", json!({}));
+    assert_eq!(r.body["repositories"], 2, "{}", r.text);
+    assert_eq!(r.body["missing"], json!([]), "{}", r.text);
+    fs::write(e.dir.join("gh/installs.none"), "").unwrap();
+    let r = s.post("/github/test", json!({}));
+    assert_eq!(r.body["repositories"], 0, "{}", r.text);
+    assert_eq!(r.body["missing"], json!(["o/r"]), "{}", r.text);
 }
 
 /// The passkeys file with `prf` set on its `n`th passkey, or taken off.
@@ -2391,9 +2583,9 @@ fn githubs_way_back_keeps_no_session_and_runs_only_the_pages_own_script() {
     assert!(new.contains("form-action https://github.com;"), "{new}");
     let page = s.get("/page.js").text;
     assert!(
-        page.contains("button(\"Set up GitHub sign-in (once)\", githubRegister")
-            && page.contains("button(\"Sign in with GitHub\", githubStart"),
-        "the first button says it sets up, not that it signs in: {page}"
+        page.contains("button(\"Set up GitHub sign-in\", start")
+            && page.contains("run: [\"Create it on GitHub\", githubRegister]"),
+        "the first button opens the steps, which say what GitHub shows: {page}"
     );
     let js = s.get("/github/callback.js");
     assert!(js.text.contains("location.replace"), "{}", js.text);

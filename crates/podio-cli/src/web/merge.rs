@@ -2261,7 +2261,15 @@ pub(super) fn watch_awaiting(app: &App) -> Vec<Value> {
                 passkey: None,
                 at: None,
             };
+            let person = super::github_app::later(app, &by);
             let (status, body) = merge_todo_now(app, &id, &by, false, None, Some(&mt.head), &auth);
+            if let Some(why) = crate::records::github::fell_back() {
+                eprintln!(
+                    "podio serve: merging {} for {by} on this machine's GitHub login: {why}",
+                    mt.url
+                );
+            }
+            drop(person);
             let err = py_str(body.get("error"));
             if status == 409 && err.contains("already running") {
                 continue;
@@ -2314,7 +2322,9 @@ pub(super) fn watch_awaiting(app: &App) -> Vec<Value> {
         let failed = if !req.blocked.is_empty() {
             Some(format!("can't merge: {}", req.blocked.join(", ")))
         } else if red_only && since > AWAIT_SETTLE && !is_set(aw.get("reran")) {
+            let person = super::github_app::later(app, &by);
             let (runs, errors) = gh::rerun_red(&mt.url);
+            drop(person);
             let mut extra = json!({"reran": now(), "reruns": runs});
             if !errors.is_empty() {
                 extra["rerun_errors"] = json!(errors);
@@ -2361,6 +2371,7 @@ pub(super) fn watch(app: &Arc<App>) {
         std::thread::sleep(Duration::from_secs(
             u64::try_from(await_every()).unwrap_or(30),
         ));
+        super::github_app::relock(&app, clock::now_secs());
         if !watch_awaiting(&app).is_empty() {
             app.rebuild(true);
         }

@@ -69,6 +69,7 @@ pub(super) fn router(app: Arc<App>) -> Router {
         .route("/github/register", post(post_route))
         .route("/github/start", post(post_route))
         .route("/github/finish", post(post_route))
+        .route("/github/test", post(post_route))
         .route("/github/forget", post(post_route))
         .route("/diff", get(diff))
         .fallback(not_found)
@@ -393,7 +394,9 @@ async fn whoami(State(app): State<Arc<App>>, h: HeaderMap) -> Response {
             "passkeys": mine,
             "first_enrollment": first,
             "enroll_code_pending": code_pending,
-            "github": super::github_app::who(&app, login.as_deref(), now),
+            "github": super::github_app::who(&app, login.as_deref(), session.as_ref().and(token.as_deref()), now),
+            "each_time": stepup_ttl(&app).is_none(),
+            "device": auth::device_name(hdr(&h, "user-agent").unwrap_or_default()),
         });
         if let (Some(o), Some(m)) = (out.as_object_mut(), more.as_object()) {
             o.extend(m.clone());
@@ -475,6 +478,9 @@ fn handle(app: &App, method: &Method, path: &str, h: &HeaderMap, body: &[u8]) ->
     let now = clock::now_secs();
     let token = auth::cookie_token(hdr(h, "cookie"));
     if path == "/auth/logout" {
+        if let Some(t) = &token {
+            super::github_app::session_ended(app, t);
+        }
         return match app.auth.files.end_session(token.as_deref()) {
             Ok(()) => cookie_reply(&json!({"session": false}), &auth::set_cookie("", 0)),
             Err(e) => refuse(500, &e.0),
@@ -512,7 +518,7 @@ fn handle(app: &App, method: &Method, path: &str, h: &HeaderMap, body: &[u8]) ->
                 );
             };
             let target = auth::Target { path, body: &body };
-            match step_up(app, sent, &site, &login, token, target, now, None) {
+            match step_up(app, sent, &site, &login, token, target, now, None, false) {
                 Ok(s) => Some(s),
                 Err(r) => return r,
             }
@@ -595,10 +601,28 @@ fn handle(app: &App, method: &Method, path: &str, h: &HeaderMap, body: &[u8]) ->
     let mut body = body;
     let mut sent = body.as_object_mut().and_then(|o| o.remove("stepup"));
     let prf = super::github_app::take_prf(sent.as_mut());
+    if path == auth::REMOVE {
+        let target = auth::Target { path, body: &body };
+        let su = match step_up(app, sent, &site, &login, &token, target, now, None, false) {
+            Ok(su) => su,
+            Err(r) => return r,
+        };
+        return remove_passkey(app, &site, &login, &token, &su, &body);
+    }
     if path.starts_with("/github/") {
-        let stepped = if auth::GITHUB_STEP_UP.contains(&path) {
+        let before = super::github_app::Caller {
+            site: &site,
+            login: &login,
+            session: &token,
+            step_up: None,
+            prf: None,
+            now,
+        };
+        let asks = auth::GITHUB_STEP_UP.contains(&path)
+            && !(sent.is_none() && super::github_app::confirmed(app, path, &body, &before));
+        let stepped = if asks {
             let target = auth::Target { path, body: &body };
-            match step_up(app, sent, &site, &login, &token, target, now, None) {
+            match step_up(app, sent, &site, &login, &token, target, now, None, false) {
                 Ok(s) => Some(s),
                 Err(r) => return r,
             }
@@ -626,15 +650,16 @@ fn handle(app: &App, method: &Method, path: &str, h: &HeaderMap, body: &[u8]) ->
         let target = auth::Target { path, body: &body };
         // A merge past red checks and a batch approval never ride the window, nor open one; nor
         // does any action of a page served through the broker, which writes only what the
-        // person's passkey signed (spec/page.md, The broker), nor one that opens the person's GitHub
-        // sign-in, which only a fresh check unlocks.
+        // person's passkey signed (spec/page.md, The broker).
         let window = session.as_ref().filter(|_| {
             !(broker::enabled()
-                || super::github_app::acts_as_person(app, &login, path)
                 || path == "/approve-batch"
                 || path == "/merge" && body.get("override_red").is_some())
         });
-        match step_up(app, sent, &site, &login, &token, target, now, window) {
+        // One that runs as the person on GitHub rides it only while this process holds the key.
+        let rides = !super::github_app::acts_as_person(app, &login, path)
+            || super::github_app::is_unlocked(app, &token, &login, now);
+        match step_up(app, sent, &site, &login, &token, target, now, window, rides) {
             Ok(s) => Some(s),
             Err(r) => return r,
         }
@@ -668,8 +693,15 @@ fn handle(app: &App, method: &Method, path: &str, h: &HeaderMap, body: &[u8]) ->
         ("/gate", _) => gates::gate(app, &login, &body),
         _ => (404, json!({"error": "not found"})),
     };
-    let (status, out) =
-        super::github_app::acting(app, &login, path, stepped.as_ref(), prf.as_ref(), now, act);
+    let caller = super::github_app::Caller {
+        site: &site,
+        login: &login,
+        session: &token,
+        step_up: stepped.as_ref(),
+        prf: prf.as_ref(),
+        now,
+    };
+    let (status, out) = super::github_app::acting(app, path, &caller, act);
     eprintln!("podio serve: {path} by {login}: {status}");
     if matches!(status, 200 | 202) {
         envelope::record(app, &login, &env);
@@ -707,7 +739,7 @@ fn with_card(mut body: Value, card: Option<String>) -> Value {
 }
 
 /// The step-up window `page.stepup_ttl` sets, in seconds; None for `always`.
-fn stepup_ttl(app: &App) -> Option<i64> {
+pub(super) fn stepup_ttl(app: &App) -> Option<i64> {
     let meta = app.ctx.open_read_only().ok()?.meta().ok()?;
     let r = crate::settings::resolve("page.stepup_ttl", None, &meta).ok()?;
     if r.invalid {
@@ -721,7 +753,7 @@ fn stepup_ttl(app: &App) -> Option<i64> {
 
 /// Checks the `stepup` sent with an action against that exact action; the 401 to answer if it
 /// is missing or doesn't check out. With `session`, an action sent without one rides the
-/// session's live step-up window, and a fresh step-up opens that window.
+/// session's live step-up window if it `rides`, and a fresh step-up opens that window.
 #[expect(
     clippy::too_many_arguments,
     reason = "the route's request parts, each checked by the caller"
@@ -735,6 +767,7 @@ fn step_up(
     target: auth::Target<'_>,
     now: i64,
     session: Option<&auth::Session>,
+    rides: bool,
 ) -> Result<auth::StepUp, Response> {
     let sent = sent.and_then(|v| serde_json::from_value::<auth::StepUpBody>(v).ok());
     let tried = sent.is_some();
@@ -744,7 +777,7 @@ fn step_up(
             .auth
             .step_up(&su, site, login, token, target, now)
             .map_err(|e| e.0),
-        None => match session.and_then(|s| s.window(now, ttl)) {
+        None => match session.filter(|_| rides).and_then(|s| s.window(now, ttl)) {
             Some(w) => return Ok(w),
             None => Err("confirm this with your passkey".into()),
         },
@@ -829,11 +862,19 @@ fn auth_route(
             }
         }
         "/auth/login/options" => match a.login_options(site, login) {
-            Ok((attempt, opts)) => reply(200, &json!({"attempt": attempt, "options": opts})),
+            Ok((attempt, opts)) => {
+                let mut out = json!({"attempt": attempt, "options": opts});
+                if super::github_app::sign_in_unlocks(app, login) {
+                    out["prf"] = json!(super::github_app::prf_input());
+                }
+                reply(200, &out)
+            }
             Err(e) => auth_failed(&e),
         },
         "/auth/login" => {
-            let Ok(b) = serde_json::from_value::<auth::LoginBody>(body.clone()) else {
+            let mut body = body.clone();
+            let prf = super::github_app::take_prf(Some(&mut body));
+            let Ok(b) = serde_json::from_value::<auth::LoginBody>(body) else {
                 return Some(refuse(400, "expected {attempt, credential}"));
             };
             let ttl = app
@@ -846,50 +887,70 @@ fn auth_route(
                 })
                 .min(MAX_SESSION_TTL);
             match a.login(&b, site, login, now, ttl, stepup_ttl(app)) {
-                Ok((token, expires)) => cookie_reply(
-                    &json!({"session": true, "session_expires": clock::iso(expires), "csrf": auth::csrf_for(&token)}),
-                    &auth::set_cookie(&token, expires - now),
-                ),
-                Err(e) => auth_failed(&e),
-            }
-        }
-        "/auth/passkey/remove" => {
-            if !has_session {
-                return Some(reply(
-                    401,
-                    &json!({"error": "sign in with your passkey", "auth": "required"}),
-                ));
-            }
-            let sent = hdr(h, "x-podio-csrf").unwrap_or_default();
-            let token = auth::cookie_token(hdr(h, "cookie")).unwrap_or_default();
-            if !auth::same(sent.as_bytes(), auth::csrf_for(&token).as_bytes()) {
-                return Some(refuse(
-                    403,
-                    "the page's token is missing or stale; reload the page",
-                ));
-            }
-            let id = body.get("id").and_then(Value::as_str).unwrap_or_default();
-            let mine = a.files.credentials().unwrap_or_default().iter().any(|c| {
-                c.login == login && (c.id == id || (id.len() >= 6 && c.id.starts_with(id)))
-            });
-            if !mine {
-                return Some(refuse(403, "that passkey isn't yours"));
-            }
-            match a.files.remove(id, true) {
-                Ok(gone) => {
-                    super::announce_passkey(&app.ctx, &gone, Some(login), "page.passkey_removed");
-                    if let Err(e) =
-                        super::publish_keys(&a.files, Some(&app.page_key), &app.public_dir)
-                    {
-                        eprintln!("podio serve: can't publish the passkeys: {e}");
-                    }
-                    security::passkey_removed(app, login);
-                    super::github_app::passkey_removed(&a.files, &auth::short(&gone.id));
-                    reply(200, &json!({"removed": auth::short(&gone.id)}))
+                Ok((token, expires, passkey)) => {
+                    super::github_app::unlock_at_sign_in(
+                        app,
+                        &token,
+                        login,
+                        &passkey,
+                        prf.as_ref(),
+                        now,
+                    );
+                    cookie_reply(
+                        &json!({"session": true, "session_expires": clock::iso(expires), "csrf": auth::csrf_for(&token)}),
+                        &auth::set_cookie(&token, expires - now),
+                    )
                 }
                 Err(e) => auth_failed(&e),
             }
         }
         _ => return None,
     })
+}
+
+/// Removes one of the login's passkeys, once a passkey has confirmed it. One that opens the GitHub
+/// sign-in goes only when the request says so, since the sign-in goes with it.
+fn remove_passkey(
+    app: &App,
+    site: &Site,
+    login: &str,
+    token: &str,
+    su: &auth::StepUp,
+    body: &Value,
+) -> Response {
+    let a = &app.auth;
+    let id = body.get("id").and_then(Value::as_str).unwrap_or_default();
+    let creds = a.files.credentials().unwrap_or_default();
+    let Some(cred) = creds
+        .iter()
+        .find(|c| c.login == login && (c.id == id || (id.len() >= 6 && c.id.starts_with(id))))
+    else {
+        return refuse(403, "that passkey isn't yours");
+    };
+    if super::github_app::opens_sign_in(&a.files, &auth::short(&cred.id))
+        && body.get("github") != Some(&Value::Bool(true))
+    {
+        return refuse(
+            409,
+            "this passkey unlocks your GitHub sign-in: removing it means setting that up again",
+        );
+    }
+    if su.credential != auth::short(&cred.id) {
+        if let Err(e) = a.files.rebind_session(token, &su.credential) {
+            return refuse(500, &e.0);
+        }
+    }
+    match a.files.remove(id, Some(&site.rp_id)) {
+        Ok(gone) => {
+            super::announce_passkey(&app.ctx, &gone, Some(login), "page.passkey_removed");
+            if let Err(e) = super::publish_keys(&a.files, Some(&app.page_key), &app.public_dir) {
+                eprintln!("podio serve: can't publish the passkeys: {e}");
+            }
+            security::passkey_removed(app, login);
+            super::github_app::passkey_removed(&a.files, &auth::short(&gone.id));
+            super::github_app::relock(app, clock::now_secs());
+            reply(200, &json!({"removed": auth::short(&gone.id)}))
+        }
+        Err(e) => auth_failed(&e),
+    }
 }

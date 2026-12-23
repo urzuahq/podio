@@ -36,7 +36,14 @@ pub(crate) const STEP_UP_PATHS: &[&str] = &[
 /// setting that loosens protection); the action decides.
 const STEP_UP_SOME: &[&str] = &["/answer", SECURITY_SET];
 /// The GitHub sign-in's paths that open or lock its secrets.
-pub(crate) const GITHUB_STEP_UP: &[&str] = &["/github/register", "/github/finish"];
+pub(crate) const GITHUB_STEP_UP: &[&str] = &[
+    "/github/register",
+    "/github/start",
+    "/github/finish",
+    "/github/test",
+];
+/// Removing a passkey asks for one each time, whatever window is open.
+pub(crate) const REMOVE: &str = "/auth/passkey/remove";
 /// The one step-up path that acts on a setting rather than a card.
 pub(crate) const SECURITY_SET: &str = "/security/set";
 /// The `auth` stamp of an action taken with a step-up.
@@ -340,15 +347,20 @@ impl Files {
         login: Option<&str>,
         now: i64,
     ) -> Option<Session> {
-        let (token, login) = (token?, login?);
-        if token.is_empty() || token.len() > 200 || login.is_empty() {
+        let token = token.filter(|t| !t.is_empty() && t.len() <= 200)?;
+        self.session_by(&session_key(token), login?, now)
+    }
+
+    /// The live session kept under `key` ([`session_key`]).
+    pub(super) fn session_by(&self, key: &str, login: &str, now: i64) -> Option<Session> {
+        if login.is_empty() {
             return None;
         }
         let mut s = self
             .read::<Sessions>("page-sessions.json")
             .ok()?
             .sessions
-            .remove(&hash_hex(token))?;
+            .remove(key)?;
         if s.stepped_up.as_ref().is_some_and(|w| w.scope != self.scope) {
             s.stepped_up = None;
         }
@@ -432,12 +444,14 @@ impl Files {
     }
 
     /// Removes one passkey by its id or an unambiguous prefix of at least 6 characters, and every
-    /// session it opened. The last passkey goes only with a session, so no agent can drop it.
-    pub(crate) fn remove(&self, id: &str, has_session: bool) -> Result<Cred> {
+    /// session it opened. Never the last one, which would leave the page open to a new enrollment,
+    /// nor, from the page at `here`, the login's last for that host name.
+    pub(crate) fn remove(&self, id: &str, here: Option<&str>) -> Result<Cred> {
         let _l = self.lock()?;
         let mut doc = self.read::<Creds>("passkeys.json")?;
-        if doc.credentials.len() == 1 && !has_session {
-            return err("removing the last passkey leaves the page open to a new enrollment: remove it from the page with your passkey");
+        let last = || err("this is your last passkey: add another before you remove it");
+        if doc.credentials.len() == 1 {
+            return last();
         }
         let hits: Vec<usize> = doc
             .credentials
@@ -450,11 +464,41 @@ impl Files {
             return err(format!("no single passkey matches {id:?}"));
         };
         let gone = doc.credentials.remove(i);
+        let stays = |rp: &str| {
+            doc.credentials
+                .iter()
+                .any(|c| c.login == gone.login && c.rp_id == rp)
+        };
+        if here.is_some_and(|rp| gone.rp_id == rp && !stays(rp)) {
+            return last();
+        }
         self.write("passkeys.json", &doc)?;
         let mut s = self.read::<Sessions>("page-sessions.json")?;
         s.sessions.retain(|_, x| x.credential != gone.id);
         self.write("page-sessions.json", &s)?;
         Ok(gone)
+    }
+
+    /// Ties a session to the passkey that has just confirmed an action on it, by its short id, so
+    /// removing the one it was opened with doesn't sign the person out.
+    pub(super) fn rebind_session(&self, token: &str, passkey: &str) -> Result<()> {
+        let _l = self.lock()?;
+        let Some(cred) = self
+            .credentials()?
+            .into_iter()
+            .find(|c| short(&c.id) == passkey)
+        else {
+            return Ok(());
+        };
+        let mut doc = self.read::<Sessions>("page-sessions.json")?;
+        let Some(s) = doc.sessions.get_mut(&session_key(token)) else {
+            return Ok(());
+        };
+        if s.login != cred.login {
+            return Ok(());
+        }
+        s.credential = cred.id;
+        self.write("page-sessions.json", &doc)
     }
 
     /// Records whether a passkey gave PRF output when asked, by its short id. What it just did
@@ -478,11 +522,62 @@ impl Files {
             .credentials()?
             .iter()
             .map(|c| {
-                json!({"id": short(&c.id), "label": c.label, "login": c.login, "rp_id": c.rp_id,
+                json!({"id": short(&c.id), "label": c.label, "name": plain_name(&c.label, &c.user_agent), "login": c.login, "rp_id": c.rp_id,
                     "created": c.created, "last_used": c.last_used, "prf": c.prf})
             })
             .collect())
     }
+}
+
+/// The device a browser says it runs on, and its own name.
+pub(super) fn device_name(user_agent: &str) -> String {
+    let find = |names: &[(&str, &'static str)]| {
+        names
+            .iter()
+            .find(|(k, _)| user_agent.contains(k))
+            .map(|(_, v)| *v)
+    };
+    let device = if user_agent.contains("Android") && !user_agent.contains("Mobile") {
+        "Android tablet"
+    } else {
+        find(&[
+            ("iPhone", "iPhone"),
+            ("iPad", "iPad"),
+            ("Android", "Android phone"),
+            ("Macintosh", "Mac"),
+            ("Windows", "Windows PC"),
+            ("CrOS", "Chromebook"),
+            ("Linux", "Linux computer"),
+        ])
+        .unwrap_or("Unnamed device")
+    };
+    let browser = find(&[
+        ("Edg", "Edge"),
+        ("OPR/", "Opera"),
+        ("Firefox/", "Firefox"),
+        ("FxiOS/", "Firefox"),
+        ("CriOS/", "Chrome"),
+        ("Chrome/", "Chrome"),
+        ("Safari/", "Safari"),
+    ]);
+    browser.map_or_else(|| device.to_string(), |b| format!("{device}, {b}"))
+}
+
+/// The label the person gave, or a readable name where the browser's own text was kept as one.
+fn plain_name(label: &str, user_agent: &str) -> String {
+    let machine = ["Mozilla/", "Linux ", "Win32", "MacIntel"]
+        .iter()
+        .any(|p| label.starts_with(p));
+    if label.is_empty() || machine {
+        device_name(user_agent)
+    } else {
+        label.to_string()
+    }
+}
+
+/// What a session is kept under: its token's hash, never the token.
+pub(super) fn session_key(token: &str) -> String {
+    hash_hex(token)
 }
 
 pub(crate) fn short(id: &str) -> String {
@@ -734,6 +829,7 @@ fn cred_key(p: &Passkey) -> Result<String> {
 pub(crate) struct Auth {
     pub files: Files,
     pub github: super::github_app::Flows,
+    pub unlocked: super::github_app::Unlocked,
     attempts: Attempts,
 }
 
@@ -806,7 +902,10 @@ pub(crate) fn needs_step_up(path: &str) -> bool {
 }
 
 fn takes_step_up(path: &str) -> bool {
-    needs_step_up(path) || STEP_UP_SOME.contains(&path) || GITHUB_STEP_UP.contains(&path)
+    needs_step_up(path)
+        || path == REMOVE
+        || STEP_UP_SOME.contains(&path)
+        || GITHUB_STEP_UP.contains(&path)
 }
 
 pub(crate) struct Registered {
@@ -819,6 +918,7 @@ impl Auth {
         Auth {
             files,
             github: super::github_app::Flows::default(),
+            unlocked: super::github_app::Unlocked::default(),
             attempts: Attempts::default(),
         }
     }
@@ -1038,6 +1138,10 @@ impl Auth {
             if !names("key") {
                 return err("a step-up names the setting it changes");
             }
+        } else if path == REMOVE {
+            if !names("id") {
+                return err("a step-up names the passkey it removes");
+            }
         } else if !GITHUB_STEP_UP.contains(&path) && !names("card") {
             return err("a step-up names the card it acts on");
         }
@@ -1139,7 +1243,8 @@ impl Auth {
     }
 
     /// Verifies a sign-in and opens a session, with a step-up window of `window` seconds when
-    /// `page.stepup_ttl` allows one; returns the cookie token and its expiry.
+    /// `page.stepup_ttl` allows one; returns the cookie token, its expiry and the
+    /// passkey's short id.
     pub(crate) fn login(
         &self,
         body: &LoginBody,
@@ -1148,13 +1253,14 @@ impl Auth {
         now: i64,
         ttl: i64,
         window: Option<i64>,
-    ) -> Result<(String, i64)> {
+    ) -> Result<(String, i64, String)> {
         let Pending::Login(state) = self.attempts.take(&body.attempt, site, login)? else {
             return err("the sign-in attempt was started for another step");
         };
         let id = self.verify(&state, &body.credential, site, login, now)?;
         let _l = self.files.lock()?;
-        self.files.mint_session(login, &id, now, ttl, window)
+        let (token, expires) = self.files.mint_session(login, &id, now, ttl, window)?;
+        Ok((token, expires, short(&id)))
     }
 }
 
@@ -1371,7 +1477,9 @@ mod tests {
         assert_eq!(envelope::check_assertion(&env, &public), "bad");
 
         // A removed passkey stays published, so what it signed still checks.
-        auth.files.remove(&passkeys[0].id, true).unwrap();
+        auth.files
+            .write("passkeys.json", &Creds::default())
+            .unwrap();
         envelope::publish(
             &public_dir,
             Some(&page),

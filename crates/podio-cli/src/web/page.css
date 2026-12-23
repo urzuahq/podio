@@ -68,6 +68,16 @@ details.domain { background: var(--uk-bg-surface); border: var(--uk-line-hairlin
 uk-textarea.reason { flex: 1 1 100%; }
 .auth details.passkeys { width: 100%; }
 .auth details.passkeys ul.list li { color: var(--uk-text-primary); }
+.github-setup, .older-offer { flex: 1 1 100%; color: var(--uk-text-primary); font-size: var(--uk-text-14); background: var(--uk-bg-surface); border: var(--uk-line-hairline) solid var(--uk-border-default); border-radius: var(--uk-radius-md); box-shadow: var(--uk-shadow-1); padding: var(--uk-space-16); }
+.github-setup p, .older-offer p { margin: var(--uk-space-6) 0 var(--uk-space-10); }
+.github-setup-head { display: flex; justify-content: space-between; align-items: center; gap: var(--uk-space-10); }
+.github-setup-head h2 { margin: 0; }
+.github-steps { list-style: none; counter-reset: step; margin: var(--uk-space-12) 0 0; padding: 0; }
+.github-steps > li { counter-increment: step; position: relative; padding: var(--uk-space-8) 0 var(--uk-space-8) var(--uk-space-32); }
+.github-steps > li::before { content: counter(step); position: absolute; left: 0; top: var(--uk-space-8); width: 1.6em; line-height: 1.6em; text-align: center; border-radius: 50%; background: var(--uk-bg-raised); color: var(--uk-text-muted); }
+.github-steps > li[data-state="now"]::before { background: var(--uk-text-primary); color: var(--uk-bg-surface); }
+.github-steps > li[data-state="done"]::before { content: "\2713"; color: var(--uk-status-done-text); }
+.github-steps > li[data-state="next"] > strong { color: var(--uk-text-muted); font-weight: inherit; }
 .updated.stale { color: var(--uk-status-needs-text); font-weight: var(--uk-weight-semibold); }
 .sub { font-size: var(--uk-text-13); color: var(--uk-text-muted); }
 .policy { margin: var(--uk-space-6) 0 0; }
