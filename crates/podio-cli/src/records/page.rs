@@ -343,6 +343,21 @@ pub(crate) fn pr_subject(url: &str) -> String {
     )
 }
 
+/// Whether someone's latest review of a PR, as `gh` or GraphQL answers it, asks for changes. A repo
+/// that requires no review leaves `reviewDecision` empty, so the reviews themselves count too.
+pub(crate) fn changes_requested(pr: &Value) -> bool {
+    let reviews = &pr["latestReviews"];
+    let reviews = reviews.as_array().or_else(|| reviews["nodes"].as_array());
+    match text(pr, "reviewDecision") {
+        Some("CHANGES_REQUESTED") => true,
+        Some("APPROVED") => false,
+        _ => reviews
+            .into_iter()
+            .flatten()
+            .any(|r| r["state"] == "CHANGES_REQUESTED"),
+    }
+}
+
 /// One GraphQL call for every PR, aliased `p0`, `p1`, ...: state, head and the gate check runs on it.
 fn live(urls: &[String], check: &str) -> Result<Vec<Option<Value>>, String> {
     let name = Value::String(check.to_string()).to_string();
@@ -351,7 +366,7 @@ fn live(urls: &[String], check: &str) -> Result<Vec<Option<Value>>, String> {
         let (owner, repo, number) = pr_parts(url).ok_or("not a PR url")?;
         let _ = write!(
             q,
-            "p{i}:repository(owner:\"{owner}\",name:\"{repo}\"){{pullRequest(number:{number}){{state mergedAt headRefOid commits(last:1){{nodes{{commit{{oid committedDate checkSuites(first:20){{nodes{{workflowRun{{databaseId}} checkRuns(first:10,filterBy:{{checkName:{name}}}){{nodes{{name conclusion summary text detailsUrl}}}}}}}}}}}}}}}}}}",
+            "p{i}:repository(owner:\"{owner}\",name:\"{repo}\"){{pullRequest(number:{number}){{state mergedAt headRefOid reviewDecision latestReviews(first:50){{nodes{{state}}}} commits(last:1){{nodes{{commit{{oid committedDate checkSuites(first:20){{nodes{{workflowRun{{databaseId}} checkRuns(first:10,filterBy:{{checkName:{name}}}){{nodes{{name conclusion summary text detailsUrl}}}}}}}}}}}}}}}}}}",
         );
     }
     q.push('}');
@@ -939,6 +954,9 @@ fn pr_item(scan: &mut Scan<'_>, row: &Pr<'_>, live: Option<&Value>, github_ok: b
         card.insert("subject".into(), json!(subject));
         card.insert("version".into(), json!(head));
         card.insert("kind".into(), json!("gate"));
+        if live.is_some_and(changes_requested) {
+            card.insert("changes_requested".into(), json!(true));
+        }
         card.insert("category".into(), json!("gate"));
         card.insert("title".into(), title);
         card.insert("url".into(), json!(row.url));

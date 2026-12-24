@@ -8,6 +8,7 @@ use regex::Regex;
 use serde_json::Value;
 
 use super::merge::ready_step;
+use super::merge_html::over_changes;
 use super::render::{card_html, esc, informational, s};
 use super::status;
 use crate::records::clock;
@@ -195,7 +196,12 @@ fn options(card: &Value, html: &str) -> Vec<(String, &'static str, String)> {
             }
             "approve" if s(card, "kind") != "merge" && has("approve") => {
                 let short: String = s(card, "head").chars().take(7).collect();
-                o.push((format!("Approve {short}"), "approve", String::new()));
+                let over = if over_changes(card) {
+                    "over changes requested "
+                } else {
+                    ""
+                };
+                o.push((format!("Approve {over}{short}"), "approve", String::new()));
             }
             "accept" if has("accept") => o.push(("Accept".into(), "accept", String::new())),
             "apply" if has("apply") => o.push(("Apply".into(), "apply", String::new())),
@@ -204,7 +210,12 @@ fn options(card: &Value, html: &str) -> Vec<(String, &'static str, String)> {
     }
     if s(card, "kind") == "merge" {
         if is_set(card["merge"].get("approve_only")) && has("approve-todo") {
-            o.push(("Approve (no merge)".into(), "approve-todo", String::new()));
+            let label = if over_changes(card) {
+                "Approve over changes requested (no merge)"
+            } else {
+                "Approve (no merge)"
+            };
+            o.push((label.into(), "approve-todo", String::new()));
         }
         match ready_step(card) {
             Some("merge") if has("merge") => o.push(("Merge".into(), "merge", String::new())),
@@ -315,6 +326,7 @@ fn row_action(
         let label = match *action {
             "merge" => "Merge",
             "approve-merge" => "Approve and merge",
+            "approve" | "approve-todo" if over_changes(card) => "Approve over changes requested",
             "approve" | "approve-todo" => "Approve",
             "accept" => "Accept",
             "apply" => "Apply",

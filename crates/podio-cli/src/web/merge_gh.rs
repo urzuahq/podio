@@ -208,7 +208,44 @@ pub(super) fn approval_clears(url: &str, req: &Req, extra: &[String]) -> Vec<Str
     }
 }
 
+/// How a requirement someone's request for changes leaves unmet is named, on buttons' lists and in
+/// the body they send.
+pub(super) const CHANGES: &str = "review (changes requested)";
+/// Why an approval whose button didn't say it goes over changes requested isn't posted.
+pub(super) const OVER_CHANGES: &str =
+    "changes were requested on this PR, so it isn't approved; reload the page";
+/// How the approval an override posts first is named there.
+pub(super) const APPROVAL: &str = "your approval";
+
+/// What an override merges past, in words: the red checks by name, then the rest of `unmet`.
+pub(super) fn past(red: &[String], unmet: &[String]) -> Vec<String> {
+    let is_red = |u: &str| {
+        red.iter()
+            .any(|r| u.rsplit_once(" (").is_some_and(|(n, _)| n == r))
+    };
+    let rest = unmet
+        .iter()
+        .filter(|u| *u != APPROVAL && !is_red(u))
+        .map(|u| {
+            if u == CHANGES {
+                "changes requested".to_string()
+            } else {
+                u.clone()
+            }
+        });
+    red.iter().cloned().chain(rest).collect()
+}
+
 impl Req {
+    /// All an override at `head` must name: what is unmet, and the approval it would post first.
+    pub(super) fn to_name(&self, head: &str) -> Vec<String> {
+        let mut all = self.unmet();
+        if needs_user_approval(&self.pr, head, gh_login().as_deref()) {
+            all.push(APPROVAL.into());
+        }
+        all
+    }
+
     pub(super) fn unmet(&self) -> Vec<String> {
         self.waiting
             .iter()
@@ -541,7 +578,7 @@ fn assess(
     let held = merge_state == "BLOCKED";
     let review_rule = br.approvals > 0 || br.code_owner;
     match decision {
-        "CHANGES_REQUESTED" => failing.push("review (changes requested)".into()),
+        _ if crate::records::page::changes_requested(&pr) => failing.push(CHANGES.into()),
         "APPROVED" => {}
         _ if !(decision == "REVIEW_REQUIRED" || review_rule) || needs => {}
         // GitHub holds nothing back, so no review is owed: a code-owner rule asks for none on paths
@@ -1173,10 +1210,11 @@ pub(super) type Still<'a> = &'a dyn Fn() -> Result<(), (u16, Value)>;
 /// and checks only pending, GitHub is asked to merge once they pass. Never while a required check
 /// is red (unless an approval clears it), running, or unreadable, even with `override_`, which asks
 /// GitHub only for the review bypass its rules already grant; and never while the PR's base isn't
-/// the repo's default branch: that returns `stacked`. `over` names what the override button said is
-/// unmet; anything else unmet now refuses it, and so does naming nothing. `past_red` is the one exception: the red
-/// checks the person confirmed, merged past with `--admin` only while exactly those (or fewer)
-/// are red and none is running or unreadable.
+/// the repo's default branch: that returns `stacked`. An override names in `over` all its button
+/// said is unmet (`Req::to_name`); anything else unmet refuses it, and so does naming nothing,
+/// before an approval is posted and again right before the merge. `past_red` is the one exception:
+/// the red checks the person confirmed, merged past with `--admin` only while exactly those (or
+/// fewer) are red and none is running or unreadable.
 pub(super) fn run_merge(
     url: &str,
     head: &str,
@@ -1215,36 +1253,36 @@ pub(super) fn run_merge(
     let handoff =
         matches!(via.as_deref(), Some("queue" | "auto-merge")) && !req.ok && req.failing.is_empty();
     // GitHub's queue and auto-merge wait for required checks; a direct or --admin merge doesn't.
-    let clears = approval_clears(url, &req, extra_clears);
-    let refused = match past_red {
-        Some(confirmed) => req.checks.override_red_refusal(&clears, confirmed),
-        None => req.checks.refusal(&clears, handoff),
+    let refusal = |req: &Req| {
+        let clears = approval_clears(url, req, extra_clears);
+        let red = match past_red {
+            Some(confirmed) => req.checks.override_red_refusal(&clears, confirmed),
+            None => req.checks.refusal(&clears, handoff),
+        };
+        red.or_else(|| {
+            let (named, unmet) = (over?, req.to_name(head));
+            if named.is_empty() {
+                return Some("the card changed; reload the page".into());
+            }
+            unmet.iter().any(|u| !named.contains(u)).then(|| {
+                format!(
+                    "unmet now: {}; you confirmed only {}; reload the page",
+                    unmet.join(", "),
+                    named.join(", ")
+                )
+            })
+        })
     };
-    if let Some(why) = refused {
+    if let Some(why) = refusal(&req) {
         out.error = Some(why);
         out.checks_refused = true;
         out.req = req;
         return out;
     }
     if past_red.is_some() {
-        out.past_red = req.checks.red_names(&clears);
-    }
-    if let Some(named) = over {
-        let unmet = req.unmet();
-        if named.is_empty() {
-            out.error = Some("the card changed; reload the page".into());
-        } else if unmet.iter().any(|u| !named.contains(u)) {
-            out.error = Some(format!(
-                "unmet now: {}; you confirmed only {}; reload the page",
-                unmet.join(", "),
-                named.join(", ")
-            ));
-        }
-        if out.error.is_some() {
-            out.checks_refused = true;
-            out.req = req;
-            return out;
-        }
+        out.past_red = req
+            .checks
+            .red_names(&approval_clears(url, &req, extra_clears));
     }
     if !req.ok && !override_ && !handoff {
         let parts: Vec<String> = [
@@ -1293,6 +1331,22 @@ pub(super) fn run_merge(
             return out;
         }
     };
+    if override_ {
+        let again = requirements(url, head);
+        let why = if !again.blocked.is_empty() {
+            Some(format!("not mergeable: {}", again.blocked.join(", ")))
+        } else if !matches!(stacked_on(&again.pr), Ok(None)) {
+            Some("its base changed or can't be read; reload the page".into())
+        } else {
+            refusal(&again)
+        };
+        if let Some(why) = why {
+            out.error = Some(why);
+            out.checks_refused = true;
+            out.req = again;
+            return out;
+        }
+    }
     if let Err(o) = still() {
         out.changed = Some(o);
         out.req = req;
@@ -1751,13 +1805,15 @@ pub(super) fn rerun_runs(url: &str, runs: &[String]) -> Vec<String> {
 
 /// Approves `url` as `me` pinned to `head` unless already done (an approval by someone else
 /// doesn't count while a red check `clears` names waits on `me`'s), then re-runs its red Actions runs
-/// when `rerun_red_runs`. Returns the page's status and body.
+/// when `rerun_red_runs`. Never approves over changes requested unless `over_changes`: the button
+/// said so. Returns the page's status and body.
 pub(super) fn approve_and_rerun(
     url: &str,
     head: &str,
     me: &str,
     rerun_red_runs: bool,
     clears: &[String],
+    over_changes: bool,
     still: Still<'_>,
 ) -> (u16, Value) {
     let (ok, so, se) = gh(&[
@@ -1794,6 +1850,9 @@ pub(super) fn approve_and_rerun(
         !needs_user_approval(&pr, head, Some(me)) && !owes_clearing_approval(&pr, head, me, clears);
     let (repo, number) = repo_of(url).unwrap_or_default();
     if !already {
+        if !over_changes && crate::records::page::changes_requested(&pr) {
+            return (409, json!({"error": OVER_CHANGES}));
+        }
         if let Err(o) = still() {
             return o;
         }

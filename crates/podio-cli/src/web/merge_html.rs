@@ -6,6 +6,7 @@ use std::fmt::Write as _;
 use serde_json::Value;
 
 use super::merge::{ready_step, when_green};
+use super::merge_gh::{past, APPROVAL, CHANGES};
 use super::render::{esc, s};
 use super::status::CHEVRON;
 use crate::records::common::{is_set, py_str, text};
@@ -335,6 +336,30 @@ fn running(m: &Value, c: &Value) -> String {
     t
 }
 
+/// Whether GitHub shows changes requested on a card's PR, which its approving buttons must say.
+pub(super) fn over_changes(card: &Value) -> bool {
+    card["changes_requested"] == true || card["merge_check"]["changes_requested"] == true
+}
+
+/// What an override's button says it does: the approval it posts first and whether that goes over
+/// changes requested, then all it merges past.
+fn override_words(c: &Value) -> (bool, String) {
+    let unmet = list(&c["unmet"]);
+    let approves = unmet.iter().any(|u| u == APPROVAL);
+    let over = approves && c["changes_requested"] == true;
+    let mut names = past(&list(&c["checks_red"]), &unmet);
+    if over {
+        names.retain(|n| n != "changes requested");
+    }
+    let names = format!("merge past {}", names.join(", "));
+    if approves {
+        let over = if over { " over changes requested" } else { "" };
+        (true, format!("approve{over}, and {names}"))
+    } else {
+        (false, names)
+    }
+}
+
 /// The Merge card's body and buttons: what GitHub says, the gates, and the one action that fits
 /// (merge, merge anyway, approve and merge when green, or approve only).
 pub(super) fn card(card: &Value) -> String {
@@ -456,16 +481,33 @@ pub(super) fn card(card: &Value) -> String {
         }
     };
     let err_line = line("merge-error", &err);
+    let over = over_changes(card);
+    let asked = if over {
+        line("merge-error", "Changes requested on GitHub.")
+    } else {
+        String::new()
+    };
+    // Only an approval over changes requested names it; the server posts none that doesn't.
+    let named = serde_json::to_string(&[CHANGES]).unwrap_or_default();
     if is_set(m.get("approve_only")) {
-        let label = format!("Approve {name}");
+        let verb = if over {
+            "approve over changes requested:"
+        } else {
+            "approve"
+        };
+        let confirm = format!("Tap again to {verb} {what} as you (no merge)");
+        let mut extra = vec![("confirm", confirm.as_str())];
+        let label = if over {
+            extra.push(("override-unmet", &named));
+            format!("Approve over changes requested: {name}")
+        } else {
+            format!("Approve {name}")
+        };
         let b = button(
             card,
             "approve-todo",
             &label,
-            &[(
-                "confirm",
-                &format!("Tap again to approve {what} as you (no merge)"),
-            )],
+            &extra,
             !(checked && !blocked && gated.is_empty()),
         );
         h.push_str(&if blocked {
@@ -473,6 +515,7 @@ pub(super) fn card(card: &Value) -> String {
         } else {
             line("merge-status", "Approve only: this card never merges.")
         });
+        h.push_str(&asked);
         h.push_str(&waits("Approval"));
         let allow = always_allow(card);
         let _ = write!(h, "<div class=\"actions\">{b}{allow}</div>{err_line}");
@@ -492,13 +535,20 @@ pub(super) fn card(card: &Value) -> String {
         && gated.is_empty()
         && list(&c["checks_running"]).is_empty()
     {
-        let names = red.join(", ");
-        let tap = format!("Tap again to merge past {names}");
+        let (approves, words) = override_words(c);
+        let tap = format!("Tap again to {words}");
+        let label = if approves {
+            words.replacen("approve", "Approve", 1)
+        } else {
+            format!("Override red checks: {words}")
+        };
+        let unmet = serde_json::to_string(&list(&c["unmet"])).unwrap_or_default();
         let b = button(
             card,
             "merge",
-            &format!("Override red checks: merge past {names}"),
+            &label,
             &[
+                ("override-unmet", &unmet),
                 (
                     "override-red",
                     &serde_json::to_string(&red).unwrap_or_default(),
@@ -529,7 +579,9 @@ pub(super) fn card(card: &Value) -> String {
         let failed = aw.is_some_and(|a| is_set(a.get("failed")));
         let label = format!(
             "{}{name}",
-            if needs_approval {
+            if needs_approval && over {
+                "Approve over changes requested, and merge "
+            } else if needs_approval {
                 "Approve and merge "
             } else {
                 "Merge when green "
@@ -581,6 +633,7 @@ pub(super) fn card(card: &Value) -> String {
             }
         };
         h.push_str(&note);
+        h.push_str(&asked);
         h.push_str(&via_line);
         if blocked {
             h.push_str(&status);
@@ -592,17 +645,23 @@ pub(super) fn card(card: &Value) -> String {
         } else if aw.is_none() || failed {
             let arm = format!(
                 "Tap again: {}{what} when green",
-                if needs_approval {
+                if needs_approval && over {
+                    "approve as you over changes requested, then merge "
+                } else if needs_approval {
                     "approve as you, then merge "
                 } else {
                     "merge "
                 }
             );
+            let mut extra = vec![("confirm", arm.as_str())];
+            if needs_approval && over {
+                extra.push(("override-unmet", &named));
+            }
             let b = button(
                 card,
                 "approve-merge",
                 &label,
-                &[("confirm", &arm)],
+                &extra,
                 !(checked && !blocked && gated.is_empty()),
             );
             let _ = write!(h, "<div class=\"actions\">{b}</div>");

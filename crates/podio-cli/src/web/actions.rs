@@ -484,7 +484,7 @@ impl AcceptRequest {
 
 /// Checks an Accept click against its card as the store has it now: the id at the click's `head`
 /// must be the card the page showed. Like `verify_apply`, it matches the click to the store before
-/// it runs; `still_shown` matches it again before the push and in the write that settles the task.
+/// it runs; `still_shown` matches it again before the push.
 fn verify_accept(req: &AcceptRequest, card: &Value) -> Result<(), Outcome> {
     if super::id_at_tip(card, Some(&req.head)) != req.card {
         return Err(changed());
@@ -583,7 +583,7 @@ pub(super) fn accept(app: &App, login: &str, body: &Value, su: &StepUp) -> Outco
         out["url"] = json!(u);
     }
     let settled = settle(app, login, id, "done", Some(&line), su.auth(), &|now| {
-        still(now).map(drop)
+        still_asks(now, id, "accept", |a| a == acc)
     });
     match settled {
         Ok((t, l)) => {
@@ -643,8 +643,7 @@ impl ApplyRequest {
 
 /// Checks an Apply click against its card as the store has it now: the page must have shown
 /// this card, this patch and this head. The click's step-up, bound to these same fields, was
-/// checked before; `still_shown` matches the card again before the push and in the write that
-/// settles the task.
+/// checked before; `still_shown` matches the card again before the push.
 fn verify_apply(req: &ApplyRequest, card: &Value) -> Result<(), Outcome> {
     if card["apply"]["sha256"] != req.sha256.as_str() {
         return Err(no(
@@ -740,8 +739,9 @@ pub(super) fn apply(app: &App, login: &str, body: &Value, su: &StepUp) -> Outcom
             done.repo, done.commit
         ));
     }
+    let same = |a: &Value| ["repo", "branch", "sha256"].iter().all(|k| a[*k] == ap[*k]);
     let settled = settle(app, login, id, "done", Some(&line), su.auth(), &|now| {
-        still(now).map(drop)
+        still_asks(now, id, "apply", same)
     });
     match settled {
         Ok((t, l)) => {
@@ -762,6 +762,26 @@ pub(super) fn apply(app: &App, login: &str, body: &Value, su: &StepUp) -> Outcom
         }
     }
     (200, out)
+}
+
+/// Refuses unless the task still asks for the commit just pushed for it, whatever else its card
+/// says by now: `same` compares what it holds under `key`.
+fn still_asks(
+    now: &Seen<'_>,
+    id: &str,
+    key: &str,
+    same: impl Fn(&Value) -> bool,
+) -> Result<(), Outcome> {
+    let asks = find(now.st, Collection::Todos, id)
+        .is_some_and(|i| same(&now.st.list(Collection::Todos)[i][key]));
+    if asks {
+        Ok(())
+    } else {
+        Err(no(
+            409,
+            format!("the task asks to {key} something else by now"),
+        ))
+    }
 }
 
 /// A re-check's answer as the text an Accept or Apply run fails with.
@@ -872,7 +892,7 @@ fn approve_now(app: &App, login: &str, body: &Value, su: &StepUp) -> Outcome {
         "view",
         &url,
         "--json",
-        "state,headRefOid,latestReviews",
+        "state,headRefOid,reviewDecision,latestReviews",
     ]);
     let pr: Value = serde_json::from_str(&so).unwrap_or(Value::Null);
     if !ok || !pr.is_object() {
@@ -901,6 +921,10 @@ fn approve_now(app: &App, login: &str, body: &Value, su: &StepUp) -> Outcome {
         })
     });
     if !already {
+        // The card said so, and its id covers that, when changes were requested as it was drawn.
+        if page::changes_requested(&pr) && card["changes_requested"] != true {
+            return no(409, super::merge_gh::OVER_CHANGES);
+        }
         match now_seen(app, facts) {
             Ok(f) if f == shown_facts => {}
             Ok(_) => return changed(),

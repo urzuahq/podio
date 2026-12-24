@@ -194,6 +194,9 @@ fn verdict(card: &Value) -> String {
     if let Some(r) = super::merge_html::reset(card) {
         return r;
     }
+    if super::merge_html::over_changes(card) {
+        return "Changes requested on GitHub".into();
+    }
     if is_set(m.get("approve_only")) {
         return "Approve only: never merges".into();
     }
