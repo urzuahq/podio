@@ -200,62 +200,93 @@ pub(crate) fn patch(before: &State, after: &State) -> Value {
     json!({"colls": colls, "meta": meta})
 }
 
+/// An object of a request's; an error when it is missing or anything else, since a check that finds
+/// nothing to look at must not pass.
+fn object<'a>(v: &'a Value, what: &str) -> Result<&'a Map<String, Value>, Error> {
+    v.as_object()
+        .ok_or_else(|| bad(format!("{what}: not an object")))
+}
+
+fn list<'a>(v: &'a Value, what: &str) -> Result<&'a Vec<Value>, Error> {
+    v.as_array()
+        .ok_or_else(|| bad(format!("{what}: not a list")))
+}
+
+/// A field a request must have, `null` included.
+fn field<'a>(v: &'a Value, k: &str, what: &str) -> Result<&'a Value, Error> {
+    v.get(k).ok_or_else(|| bad(format!("{what}: no {k}")))
+}
+
+/// A digest a request names; one that isn't text matches nothing, so it is an error.
+fn named_digest<'a>(v: &'a Value, k: &str, what: &str) -> Result<&'a str, Error> {
+    v[k].as_str()
+        .ok_or_else(|| bad(format!("{what}: {k} is no digest")))
+}
+
+/// Whether `doc` is stored under `k`: its key's own text, or another value as JSON.
+fn stored_as(doc: &Value, key_field: &str, k: &str) -> bool {
+    match doc.get(key_field) {
+        Some(Value::String(s)) => s == k,
+        Some(Value::Null) | None => false,
+        // The key as the writer made it: the value as JSON.
+        Some(v) => serde_json::from_str::<Value>(k).is_ok_and(|k| k == *v),
+    }
+}
+
 /// Applies `patch` to `st` when each part is still as the patch's writer read it.
 fn apply(st: &mut State, patch: &Value) -> Result<(), Error> {
     let conflict = |what: &str| bad(format!("conflict: {what} changed since it was read"));
-    for (name, p) in patch["colls"].as_object().into_iter().flatten() {
+    for (name, p) in object(&patch["colls"], "patch colls")? {
         let c = Collection::from_name(name).ok_or_else(|| bad(format!("collection {name}")))?;
-        if let Some(docs) = p["docs"].as_object() {
-            let field = c
+        if let Some(docs) = p.get("docs") {
+            let key_field = c
                 .key_field()
                 .ok_or_else(|| bad(format!("{name} has no keys")))?;
-            for (k, d) in docs {
-                // The key as the writer made it: a doc's own text, or its other value as JSON.
-                let key = serde_json::from_str::<Value>(k).unwrap_or(Value::Null);
-                let at = st.list(c).iter().position(|x| match x.get(field) {
-                    Some(Value::String(s)) => s == k,
-                    Some(Value::Null) | None => false,
-                    Some(v) => *v == key,
-                });
+            for (k, d) in object(docs, name)? {
+                let what = format!("{name} {k}");
+                let at = st.list(c).iter().position(|x| stored_as(x, key_field, k));
                 let now = at.map_or(Value::Null, |i| json!(digest(&st.list(c)[i])));
-                let was = if d["before"].is_null() {
-                    Value::Null
-                } else {
-                    d["before"].clone()
-                };
-                if now != was {
-                    return Err(conflict(&format!("{name} {k}")));
+                if now != *field(d, "before", &what)? {
+                    return Err(conflict(&what));
                 }
-                let list = st.list_mut(c);
-                match (at, d["gone"] == true) {
-                    (Some(i), true) => {
-                        list.remove(i);
+                if d["gone"] == true {
+                    if let Some(i) = at {
+                        st.list_mut(c).remove(i);
                     }
-                    (Some(i), false) => list[i] = d["after"].clone(),
-                    (None, false) => list.push(d["after"].clone()),
-                    (None, true) => {}
+                    continue;
+                }
+                let after = field(d, "after", &what)?;
+                if !stored_as(after, key_field, k) {
+                    return Err(bad(format!("{what}: its doc has another key")));
+                }
+                match at {
+                    Some(i) => st.list_mut(c)[i] = after.clone(),
+                    None => st.list_mut(c).push(after.clone()),
                 }
             }
-        } else if let Some(more) = p["append"].as_array() {
-            st.list_mut(c).extend(more.iter().cloned());
+        } else if let Some(more) = p.get("append") {
+            if c.key_field().is_some() {
+                return Err(bad(format!(
+                    "{name} has keys, so nothing is appended to it"
+                )));
+            }
+            st.list_mut(c).extend(list(more, name)?.iter().cloned());
         } else {
-            if digest(&json!(st.list(c))) != p["before"].as_str().unwrap_or_default() {
+            if digest(&json!(st.list(c))) != named_digest(p, "before", name)? {
                 return Err(conflict(name));
             }
-            *st.list_mut(c) = p["after"]
-                .as_array()
-                .cloned()
-                .ok_or_else(|| bad(format!("{name}: no docs")))?;
+            st.list_mut(c).clone_from(list(&p["after"], name)?);
         }
     }
-    for (k, p) in patch["meta"].as_object().into_iter().flatten() {
-        if meta_digest(st.meta.get(k)) != p["before"].as_str().unwrap_or_default() {
-            return Err(conflict(&format!("meta {k}")));
+    for (k, p) in object(&patch["meta"], "patch meta")? {
+        let what = format!("meta {k}");
+        if meta_digest(st.meta.get(k)) != named_digest(p, "before", &what)? {
+            return Err(conflict(&what));
         }
         if p["gone"] == true {
             st.meta.remove(k);
         } else {
-            st.meta.insert(k.clone(), p["after"].clone());
+            st.meta.insert(k.clone(), field(p, "after", &what)?.clone());
         }
     }
     Ok(())
@@ -264,53 +295,48 @@ fn apply(st: &mut State, patch: &Value) -> Result<(), Error> {
 impl Relied {
     /// This, as a patch names it, with the digest of what `st` has there.
     pub fn to_wire(&self, st: &State) -> Value {
-        let mut w = match self {
-            Relied::Docs(c, at, is) => json!({"coll": c.name(), "at": at, "is": is}),
-            Relied::Meta(k) => json!({"meta": k}),
-        };
-        w["digest"] = json!(relied_digest(st, &w));
-        w
+        match self {
+            Relied::Docs(c, at, is) => {
+                json!({"coll": c.name(), "at": at, "is": is, "digest": docs_digest(st, *c, at, is)})
+            }
+            Relied::Meta(k) => json!({"meta": k, "digest": meta_digest(st.meta.get(*k))}),
+        }
     }
 }
 
-fn relied_digest(st: &State, w: &Value) -> Option<String> {
-    if let Some(k) = w["meta"].as_str() {
-        return Some(meta_digest(st.meta.get(k)));
-    }
-    let (c, at) = (
-        Collection::from_name(w["coll"].as_str()?)?,
-        w["at"].as_str()?,
-    );
-    let docs: Vec<&Value> = st
-        .list(c)
-        .iter()
-        .filter(|d| d.pointer(at) == Some(&w["is"]))
-        .collect();
-    Some(digest(&json!(docs)))
+fn docs_digest(st: &State, c: Collection, at: &str, is: &Value) -> String {
+    let docs = st.list(c).iter();
+    let docs: Vec<&Value> = docs.filter(|d| d.pointer(at) == Some(is)).collect();
+    digest(&json!(docs))
 }
 
 /// Refuses a patch whose writer decided on something that has changed since: an event that is no
-/// longer the newest of its kind and key, or docs or meta it relied on.
+/// longer the newest of its kind and key, or docs or meta it relied on. An entry that doesn't say
+/// what it is about is an error, never a pass.
 fn still_so(seen: &Value, st: &State, reads: Reads<'_>) -> Result<(), Error> {
-    for s in seen.as_array().into_iter().flatten() {
-        if s.get("digest").is_some() {
-            if relied_digest(st, s).as_deref() != s["digest"].as_str() {
-                let what = s["coll"].as_str().or_else(|| s["meta"].as_str());
-                return Err(bad(format!(
-                    "conflict: {} changed since it was read",
-                    what.unwrap_or("something relied on")
-                )));
-            }
-            continue;
-        }
-        let (kind, key) = (s["kind"].as_str(), s["key"].as_str());
-        let (Some(kind), Some(key)) = (kind, key) else {
-            return Err(bad("seen: kind and key"));
+    for s in list(seen, "seen")? {
+        let (what, same) = if let Some(k) = s.get("meta") {
+            let k = k.as_str().ok_or_else(|| bad("seen: meta"))?;
+            let same = meta_digest(st.meta.get(k)) == named_digest(s, "digest", "seen")?;
+            (k.to_string(), same)
+        } else if let Some(c) = s.get("coll") {
+            let c = c.as_str().and_then(Collection::from_name);
+            let c = c.ok_or_else(|| bad("seen: coll"))?;
+            // Any other pointer finds nothing, now as when it was read.
+            let at = s["at"].as_str().filter(|at| at.starts_with('/'));
+            let at = at.ok_or_else(|| bad("seen: at"))?;
+            let now = docs_digest(st, c, at, field(s, "is", "seen")?);
+            let same = now == named_digest(s, "digest", "seen")?;
+            (c.name().to_string(), same)
+        } else {
+            let (Some(kind), Some(key)) = (s["kind"].as_str(), s["key"].as_str()) else {
+                return Err(bad("seen: kind and key"));
+            };
+            let now = json!((reads.last_event)(kind, key)?.map(|e| e.id));
+            (format!("{kind} {key}"), now == *field(s, "id", "seen")?)
         };
-        if json!((reads.last_event)(kind, key)?.map(|e| e.id)) != s["id"] {
-            return Err(bad(format!(
-                "conflict: {kind} {key} changed since it was read"
-            )));
+        if !same {
+            return Err(bad(format!("conflict: {what} changed since it was read")));
         }
     }
     Ok(())
@@ -383,9 +409,13 @@ pub fn serve(store: &mut Store, req: &Value) -> Result<Value, Error> {
                 store.edit_reading(&actor, |st, reads| {
                     still_so(&req["seen"], st, reads)?;
                     apply(st, &p)?;
-                    for e in req["events"].as_array().into_iter().flatten() {
+                    for e in list(&req["events"], "events")? {
                         let kind = e["kind"].as_str().ok_or_else(|| bad("event kind"))?;
-                        st.log_event(kind, e["key"].as_str(), e["payload"].clone());
+                        let key = match field(e, "key", "event")? {
+                            Value::Null => None,
+                            k => Some(k.as_str().ok_or_else(|| bad("event key"))?),
+                        };
+                        st.log_event(kind, key, field(e, "payload", "event")?.clone());
                     }
                     Ok(())
                 })?;

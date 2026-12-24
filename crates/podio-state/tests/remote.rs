@@ -487,3 +487,113 @@ fn writes_of_one_process_to_a_scope_take_turns() {
     assert_eq!(two.meta().unwrap()["n"], 2);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn a_patch_that_doesnt_say_what_it_relied_on_or_changes_is_an_error() {
+    let (local, dir) = setup("malformed");
+    let mut store = local.store.lock().unwrap();
+    store
+        .edit(&Actor::Central, |st| {
+            st.list_mut(Collection::Todos).extend(
+                [1, 2].map(
+                    |id| json!({"id": id, "title": "t", "since": "2026-12-17T00:00:00+00:00"}),
+                ),
+            );
+            Ok(())
+        })
+        .unwrap();
+    let st = store.read().unwrap();
+    let docs = Relied::Docs(Collection::Todos, "/id", json!(1)).to_wire(&st);
+    let meta = Relied::Meta("domains").to_wire(&st);
+    assert!(docs["digest"].is_string() && meta["digest"].is_string());
+    let with = |base: &Value, k: &str, v: Value| {
+        let mut b = base.clone();
+        b[k] = v;
+        b
+    };
+    let without = |base: &Value, k: &str| {
+        let mut b = base.clone();
+        b.as_object_mut().unwrap().remove(k);
+        b
+    };
+    let empty = json!({"colls": {}, "meta": {}});
+    let ask = |seen: Value, patch: Value, events: Value| json!({"op": "patch", "actor": "central", "seen": seen, "patch": patch, "events": events});
+    let good = ask(json!([docs, meta]), empty.clone(), json!([]));
+    serve(&mut store, &good).unwrap();
+
+    let last = json!({"kind": "page.action", "key": "k", "id": null});
+    let bad_seen = [
+        Value::Null,
+        json!({}),
+        json!("x"),
+        json!([null]),
+        json!([{}]),
+        json!([{"digest": null}]),
+        json!([{"coll": "nope", "at": "/x", "is": 1, "digest": null}]),
+        json!([with(&docs, "coll", json!("nope"))]),
+        json!([with(&docs, "coll", Value::Null)]),
+        json!([with(&docs, "digest", Value::Null)]),
+        json!([with(&docs, "digest", json!(1))]),
+        json!([with(&docs, "digest", json!("other"))]),
+        json!([without(&docs, "digest")]),
+        json!([without(&docs, "at")]),
+        json!([with(&docs, "at", json!("id"))]),
+        json!([without(&docs, "is")]),
+        json!([with(&meta, "meta", Value::Null)]),
+        json!([with(&meta, "digest", Value::Null)]),
+        json!([without(&meta, "digest")]),
+        json!([without(&last, "id")]),
+        json!([without(&last, "key")]),
+        json!([with(&last, "id", json!(7))]),
+    ];
+    serve(&mut store, &ask(json!([last]), empty.clone(), json!([]))).unwrap();
+    let todo = |k: &str, d: Value| json!({"colls": {"todos": {"docs": {k: d}}}, "meta": {}});
+    let new = json!({"id": 9, "title": "t", "since": "2026-12-17T00:00:00+00:00"});
+    let bad_patches = [
+        Value::Null,
+        json!({"meta": {}}),
+        json!({"colls": {}}),
+        json!({"colls": [], "meta": {}}),
+        todo("9", json!({"after": new})),
+        todo("9", json!({"before": null})),
+        // Another doc's key, whose own digest would go unchecked.
+        todo(
+            "9",
+            json!({"before": null, "after": with(&new, "id", json!(1))}),
+        ),
+        json!({"colls": {"todos": {"docs": null}}, "meta": {}}),
+        json!({"colls": {"todos": {"append": [new]}}, "meta": {}}),
+        json!({"colls": {"spend": {"append": {}}}, "meta": {}}),
+        json!({"colls": {"todos": {}}, "meta": {}}),
+        json!({"colls": {}, "meta": {"n": {"after": 1}}}),
+        json!({"colls": {}, "meta": {"n": {"before": meta["digest"]}}}),
+    ];
+    let event = json!({"kind": "page.note", "key": "k", "payload": {}});
+    let bad_events = [
+        Value::Null,
+        json!({}),
+        json!([with(&event, "kind", Value::Null)]),
+        json!([with(&event, "key", json!(1))]),
+        json!([without(&event, "key")]),
+        json!([without(&event, "payload")]),
+    ];
+    let version = store.version().unwrap();
+    let asks = (bad_seen.into_iter())
+        .map(|s| ask(s, empty.clone(), json!([])))
+        .chain(
+            bad_patches
+                .into_iter()
+                .map(|p| ask(json!([]), p, json!([]))),
+        )
+        .chain(
+            bad_events
+                .into_iter()
+                .map(|e| ask(json!([]), empty.clone(), e)),
+        );
+    for req in asks {
+        assert!(serve(&mut store, &req).is_err(), "{req}");
+    }
+    assert_eq!(store.version().unwrap(), version, "nothing was written");
+    drop(store);
+    let _ = std::fs::remove_dir_all(dir);
+}

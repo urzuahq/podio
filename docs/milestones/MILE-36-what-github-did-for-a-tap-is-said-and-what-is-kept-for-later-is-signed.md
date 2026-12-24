@@ -30,3 +30,4 @@ An approval that stands on GitHub after its merge failed is something the person
 > |---|---|---|
 > | 2026-12-24 | Initial record. | **structural** |
 > | 2026-12-24 | The signature covers the time of the tap; the page's own writes take turns. | additive |
+> | 2026-12-24 | A malformed write or kept entry is an error, never a check passed. | additive |
