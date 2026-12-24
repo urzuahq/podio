@@ -1118,8 +1118,8 @@
     const box = field(b);
     const emptyBox = box && (b.dataset.action === "note" || b.dataset.free) && !box.value.trim();
     if (emptyBox) box.focus();
-    const armed = !b.dataset.confirm || b.dataset.state === "armed";
-    if (!emptyBox && armed && !b.disabled) act(b, false, true);
+    // The kit lets a button with a second tap be held only once armed, and has disarmed it by now.
+    if (!emptyBox && !b.disabled) act(b, false, true);
     h.reset();
   });
   phone.addEventListener("change", holdOnPhone);
