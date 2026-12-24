@@ -9,7 +9,9 @@ a { color: var(--uk-accent-text); text-decoration: none; }
 a:hover { text-decoration: underline; }
 header { margin-bottom: var(--uk-space-20); }
 .scope { font-size: var(--uk-text-13); font-weight: var(--uk-weight-semibold); letter-spacing: var(--uk-tracking-caps); text-transform: uppercase; color: var(--uk-text-muted); }
-.headline { font-size: var(--uk-text-20); line-height: 1.3; font-weight: var(--uk-weight-semibold); letter-spacing: var(--uk-tracking-display); margin: var(--uk-space-4) 0 var(--uk-space-8); text-wrap: balance; }
+.headline { font-size: var(--uk-text-20); line-height: 1.3; font-weight: var(--uk-weight-semibold); letter-spacing: var(--uk-tracking-display); margin: var(--uk-space-4) 0 var(--uk-space-8); }
+/* Its words change with the counts and by hand: it keeps its height, and the rest is in its title. */
+.headline { height: 1.3em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .meta { font-size: var(--uk-text-13); color: var(--uk-text-muted); display: flex; gap: var(--uk-space-10); flex-wrap: wrap; align-items: center; }
 .stale { color: var(--uk-status-needs-text); font-weight: var(--uk-weight-semibold); }
 .error { color: var(--uk-status-error-text); font-weight: var(--uk-weight-semibold); }
@@ -52,6 +54,14 @@ ul.files { margin: var(--uk-space-4) 0; padding-left: var(--uk-space-20); }
 .cmd { display: flex; gap: var(--uk-space-8); align-items: flex-start; }
 .cmd .uk-codeblock { flex: 1; min-width: 0; }
 details.by-hand { margin: var(--uk-space-8) 0; }
+/* The diff loads after its fold is opened, and a button says "Copied" for a moment: room is kept. */
+.diffbox { height: min(32em, 60vh); overflow: auto; }
+.diffbox .diff { max-height: none; }
+.uk-btn[data-copy] { min-width: 11ch; }
+.uk-tabset__count { display: inline-block; min-width: 2ch; text-align: center; }
+/* Notices and the undo bar lie over the page. */
+#notices { position: fixed; }
+.uk-session-list__undo { position: fixed; bottom: calc(var(--uk-toast-offset, 0px) + var(--uk-space-16)); left: 50%; transform: translateX(-50%); z-index: var(--uk-z-overlay); max-width: calc(100vw - var(--uk-space-32)); }
 .offscreen { position: fixed; opacity: 0; }
 pre.diff { max-height: 32em; }
 pre.diff.long:not(.all) { max-height: 28em; overflow-y: hidden; }
@@ -135,7 +145,7 @@ details.settings ul { list-style: none; padding: 0; margin: var(--uk-space-6) 0;
 @media (max-width: 480px) {
   main { padding: var(--uk-space-10) var(--uk-space-12) 48px; }
   header { margin-bottom: var(--uk-space-10); }
-  .headline { font-size: var(--uk-text-17); margin: 0 0 var(--uk-space-4); }
+  .headline { font-size: var(--uk-text-17); margin: 0 0 var(--uk-space-4); height: 2.6em; white-space: normal; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
   .meta { gap: var(--uk-space-4) var(--uk-space-8); }
   .auth { margin-top: var(--uk-space-6); }
   section { margin-top: var(--uk-space-16); }

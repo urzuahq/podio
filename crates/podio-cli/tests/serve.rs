@@ -4299,10 +4299,10 @@ fn a_question_row_leads_with_its_question_and_answers_through_the_cards_own_butt
         assert!(detail.contains(shown), "{shown}: {detail}");
     }
     let js = s.get("/page.js").text;
-    let press = &js[at(&js, "const press = (id, opt) => {")..];
+    let press = &js[at(&js, "function pressRow(p) {")..];
     assert!(
-        at(press, "pickButton(id, opt)") < at(press, "return armOption(opt)")
-            && at(press, "return armOption(opt)") < at(press, "act(b, true)"),
+        at(press, "t = p.target") < at(press, "return arm(opt)")
+            && at(press, "return arm(opt)") < at(press, "act(t)"),
         "a row's button arms first, then presses the card's own: {press}"
     );
     let pick = &js[at(&js, "function pickButton(")..at(&js, "function setupInbox()")];
@@ -4311,7 +4311,7 @@ fn a_question_row_leads_with_its_question_and_answers_through_the_cards_own_butt
         "a key never overrides: {pick}"
     );
     assert!(
-        js.contains("return window.scrollY > 4 || undoing() || inUse(list)"),
+        js.contains("return hand.scrolled || undoing() || inUse(list)"),
         "a live update waits out an undo window and a hand on the list: {js}"
     );
 }
@@ -4842,7 +4842,7 @@ fn the_title_scope_label_and_headline_follow_the_scope_config() {
         "{html}"
     );
     assert!(
-        html.contains("<h1 class=\"headline\">Back at nine &lt;b&gt;sharp&lt;/b&gt;.</h1>"),
+        html.contains("<h1 class=\"headline\" title=\"Back at nine &lt;b&gt;sharp&lt;/b&gt;.\">Back at nine &lt;b&gt;sharp&lt;/b&gt;.</h1>"),
         "{html}"
     );
     assert!(html.contains("Updated <time"), "{html}");

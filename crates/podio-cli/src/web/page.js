@@ -28,7 +28,7 @@
   }
 
   const OPEN_KEY = "podio.open", SCROLL_KEY = "podio.scroll", NOTICE_KEY = "podio.notices";
-  const subjectOf = podioPatch.subject;
+  const subjectOf = podioPatch.subject, hand = podioHand;
   let openMap = parse(session.get(OPEN_KEY), {});
   function saveOpen() {
     const keys = Object.keys(openMap);
@@ -69,9 +69,10 @@
     notices = notices.filter((x) => x !== n);
     shown.delete(n);
     saveNotices();
-    renderNotices();
+    hand.write("notice", drawNotices);
   }
-  function renderNotices() {
+  const renderNotices = () => hand.write("notice", drawNotices);
+  function drawNotices() {
     const box = $("#notices");
     if (!box) return;
     box.replaceChildren();
@@ -95,9 +96,7 @@
       });
       if (!shown.has(n)) {
         shown.add(n);
-        // It stays while the pointer is on it, or while its going would move what the pointer is on.
-        const end = () => (handOn($("#notices")) || ($("#notices").dataset.inline !== undefined && aims().length) ? setTimeout(end, 500) : dismiss(n));
-        setTimeout(end, Math.max(0, n.until - Date.now()));
+        setTimeout(() => dismiss(n), Math.max(0, n.until - Date.now()));
       }
     }
     placeNotice();
@@ -105,49 +104,43 @@
   // Where the buttons and fields in view are, in the columns `r` spans.
   function pressable(r) {
     return [...document.querySelectorAll("button, input, select, textarea, summary, a.uk-btn, .views a")]
-      .filter((e) => !e.closest("#notices")).map((e) => e.getBoundingClientRect())
+      .filter((e) => !e.closest("#notices")).map((e) => Object.assign(e.getBoundingClientRect(), { e }))
       .filter((b) => b.width && b.height && b.right > r.left && b.left < r.right && b.bottom > 0 && b.top < innerHeight);
   }
   function inTheWay() {
     const box = $("#notices"), t = box && box.lastElementChild;
-    if (!t || box.dataset.inline !== undefined) return false;
+    if (!t) return false;
     const r = t.getBoundingClientRect();
     return pressable(r).some((b) => b.bottom > r.top && b.top < r.bottom);
   }
   // Moves the notice up to the nearest place where it covers nothing the person can press; with
-  // none, it sits in the page's own flow instead.
+  // none, to where it covers the fewest, and not the one under a hand. It lies over the page and never pushes anything.
   function placeNotice() {
     const box = $("#notices");
     if (!box) return;
-    delete box.dataset.inline;
     box.style.removeProperty("--uk-toast-offset");
     const t = box.lastElementChild;
     if (!t) return;
     const r = t.getBoundingClientRect(), gap = 8, taken = pressable(r);
-    for (let up = 0; r.top - up >= gap; up += gap) {
-      if (taken.some((b) => b.bottom + gap > r.top - up && b.top - gap < r.bottom - up)) continue;
-      if (up) {
-        const base = parseFloat(getComputedStyle(box).bottom) - parseFloat(getComputedStyle(box).getPropertyValue("--_inset") || 0);
-        box.style.setProperty("--uk-toast-offset", (Number.isFinite(base) ? base : 0) + up + "px");
-        const off = t.getBoundingClientRect().top - (r.top - up);
-        if (Math.abs(off) > 1) box.style.setProperty("--uk-toast-offset", (Number.isFinite(base) ? base : 0) + up + off + "px");
-      }
-      return;
+    const aimed = new Set(hand.aims().filter((x) => x.far <= gap).map((x) => x.el));
+    let best = { up: 0, over: Infinity };
+    for (let up = 0; r.top - up >= gap && best.over; up += gap) {
+      const over = taken.filter((b) => b.bottom + gap > r.top - up && b.top - gap < r.bottom - up).reduce((n, b) => n + (aimed.has(b.e) ? 1000 : 1), 0);
+      if (over < best.over) best = { up, over };
     }
-    // In the page's flow it moves what is below it, which waits for a hand to leave.
-    const aimed = aims();
-    box.dataset.inline = "";
-    if (!moves(aimed)) return;
-    delete box.dataset.inline;
-    const clear = (up) => !aimed.some((a) => a.top + a.height > r.top - up && a.top < r.bottom - up);
-    for (let up = 0; r.top - up >= gap; up += gap) if (clear(up)) { box.style.setProperty("--uk-toast-offset", up + "px"); break; }
+    if (!best.up) return;
+    const base = parseFloat(getComputedStyle(box).bottom) - parseFloat(getComputedStyle(box).getPropertyValue("--_inset") || 0);
+    const from = Number.isFinite(base) ? base : 0;
+    box.style.setProperty("--uk-toast-offset", from + best.up + "px");
+    const off = t.getBoundingClientRect().top - (r.top - best.up);
+    if (Math.abs(off) > 1) box.style.setProperty("--uk-toast-offset", from + best.up + off + "px");
   }
   let placing = 0;
-  const placeSoon = () => { clearTimeout(placing); placing = setTimeout(() => (handOn($("#notices")) ? placeSoon() : placeNotice()), 120); };
+  const placeSoon = () => { clearTimeout(placing); placing = setTimeout(() => hand.write("notice place", placeNotice), 120); };
   addEventListener("scroll", placeSoon, { passive: true, capture: true });
   addEventListener("resize", placeSoon);
   // A live update can bring a button in under a notice that is already up.
-  setInterval(() => { if (inTheWay() && !handOn($("#notices"))) placeNotice(); }, 1000);
+  setInterval(() => { if (inTheWay()) hand.write("notice place", placeNotice); }, 1000);
   function clearErrors() {
     for (const n of notices.filter((x) => x.bad)) dismiss(n);
   }
@@ -159,7 +152,7 @@
     notices = [{ text: String(text), bad: !!bad, url: u, until: Date.now() + (bad ? ERROR_MS : u ? LINK_MS : DONE_MS) }];
     shown.clear();
     saveNotices();
-    renderNotices();
+    hand.own(drawNotices);
   }
 
   function rel(d) {
@@ -172,8 +165,8 @@
     if (hr < 48) return span(hr, "h");
     return span(Math.round(hr / 24), "days");
   }
-  function tick(root = document) {
-    const aimed = aims();
+  const tick = () => hand.write("times", drawTimes);
+  function drawTimes(root = document) {
     for (const t of root.querySelectorAll("time[datetime]")) {
       const iso = t.getAttribute("datetime");
       if ((!t.dataset.rel && t.textContent !== iso) || selected(t)) continue;
@@ -185,10 +178,7 @@
       }
       const a = rel(d);
       const text = t.dataset.rel === "waiting" ? a.replace(/ ago$/, "") : a;
-      if (t.textContent === text) continue;
-      const had = t.textContent;
-      t.textContent = text;
-      if (aimed.length && moves(aimed)) t.textContent = had;
+      if (t.textContent !== text) t.textContent = text;
     }
     const now = Date.now();
     for (const u of root.querySelectorAll("[data-stale-min]")) {
@@ -327,7 +317,7 @@
     box.append(el("strong", {}, "Add a passkey for this computer?"),
       el("p", {}, "You signed in with another device. With a passkey here, you confirm on this computer and don't need the other one."),
       button("Add this computer", () => enroll(true), "primary"), " ",
-      button("Not now", () => { offerHere.set(""); try { localStorage.setItem(NOT_HERE, "1"); } catch (_) {} renderAuth(); }, "quiet"));
+      button("Not now", () => { offerHere.set(""); try { localStorage.setItem(NOT_HERE, "1"); } catch (_) {} redraw(); }, "quiet"));
     return box;
   }
   const canShare = (k) => k.prf !== false && k.rp_id === location.hostname && !!(me.github && me.github.registered) && !locksGitHub(k);
@@ -340,7 +330,7 @@
         ? "Confirm once with " + k.name + ". After that, either passkey works."
         : "First confirm with a passkey that already opens your GitHub sign-in, then with " + k.name + ". After that, either one works."),
       button("Use it for GitHub", () => shareKey(k), "primary"), " ",
-      button("Not now", () => { offerShare.set(""); renderAuth(); }, "quiet"));
+      button("Not now", () => { offerShare.set(""); redraw(); }, "quiet"));
     return box;
   }
   async function shareKey(k) {
@@ -411,9 +401,10 @@
     box.append(el("strong", {}, "Remove the older passkey?"),
       el("p", {}, "It can't be used for the GitHub sign-in. If it's on the same device as " + dated(best) + ", that one does everything it did, and your device may offer the wrong one. Keep it if it's your only passkey on another device."));
     for (const k of old) box.append(button("Remove " + dated(k), () => removeKey(k), "primary"), " ");
-    box.append(button("Keep it", () => { keep(old.map((k) => k.id)); renderAuth(); }, "quiet"));
+    box.append(button("Keep it", () => { keep(old.map((k) => k.id)); redraw(); }, "quiet"));
     return box;
   }
+  const redraw = () => hand.own(renderAuth);
   function renderAuth() {
     // What to do to act stays at the top of every tab; the signed-in account is a setting.
     const top = $("#auth"), account = $("#account");
@@ -460,14 +451,14 @@
     for (const o of signed ? [shareOffer(), older, hereOffer()] : []) if (o) top.appendChild(o);
     if (me && me.can_answer && me.github) githubBox(top, account || top);
     restoreOpen(box);
-    tick(box);
+    drawTimes(box);
     drawn = JSON.stringify(me);
     authLate = false;
     enableAll();
   }
   // The sign-in state as last drawn, and whether a newer one waits for the person to finish there.
   let drawn = "", authLate = false;
-  const authInUse = () => busy > 0 || !!signing || [$("#auth"), $("#account")].some((b) => b && (inUse(b) || holdsWork(b)));
+  const authInUse = () => busy > 0 || !!signing || hand.down || [$("#auth"), $("#account")].some((b) => b && (inUse(b) || holdsWork(b)));
   function enableAll() {
     for (const b of document.querySelectorAll("button.act")) {
       if (!b.closest("[data-busy], [data-acted], [data-gone]")) enable(b);
@@ -510,7 +501,7 @@
     const b = el("button", { type: "button", class: "uk-btn" + (kind ? " uk-btn--" + kind : "") }, text);
     b.onclick = async () => {
       b.disabled = true;
-      try { await run(); } finally { b.disabled = false; }
+      try { await run(); } finally { hand.own(() => { b.disabled = false; }); }
     };
     return b;
   }
@@ -569,7 +560,7 @@
     const box = el("section", { class: "github-setup", "aria-label": "Set up GitHub sign-in" });
     const head = el("div", { class: "github-setup-head" });
     head.append(el("h2", {}, ok ? "GitHub sign-in works" : "Set up GitHub sign-in"),
-      button(ok ? "Done" : "Close", () => { setup.on = setup.stuck = false; setup.error = ""; ghDone(); renderAuth(); }, ok ? "primary" : "quiet"));
+      button(ok ? "Done" : "Close", () => { setup.on = setup.stuck = false; setup.error = ""; ghDone(); redraw(); }, ok ? "primary" : "quiet"));
     box.append(head);
     if (ok) {
       box.append(el("p", {}, "This page merges and approves as " + t.login + " in " + t.repositories + (t.whole ? "" : " or more") + (t.repositories === 1 ? " repository. " : " repositories. ") + passkeyRule()));
@@ -582,7 +573,7 @@
     }
     box.append(el("p", {}, "This page signs in to GitHub itself so that your merges and approvals are made by you, and only after your passkey. Without it they use the GitHub login on this machine, which the agents here share."));
     if (setup.stuck) {
-      box.append(el("p", { class: "stale", role: "alert" }, setup.error), button("Try again", async () => { setup.stuck = false; renderAuth(); }, "primary"));
+      box.append(el("p", { class: "stale", role: "alert" }, setup.error), button("Try again", async () => { setup.stuck = false; redraw(); }, "primary"));
     } else if (back) box.append(el("p", { role: "status" }, "Back from GitHub. Finishing…"));
     const ol = el("ol", { class: "github-steps" });
     steps.forEach((s, i) => {
@@ -620,7 +611,7 @@
       return;
     }
     const p = el("div", { class: "github-box" });
-    const start = async () => { setup.on = true; setup.error = ""; setup.test = null; renderAuth(); top.scrollIntoView({ block: "start" }); };
+    const start = async () => { setup.on = true; setup.error = ""; setup.test = null; redraw(); top.scrollIntoView({ block: "start" }); };
     if (gh.signed_in) {
       const now = gh.unlocked_until ? "Unlocked until " + new Date(gh.unlocked_until).toLocaleString() + "." : passkeyRule();
       p.append(el("div", {}, "GitHub: signed in as " + gh.login + ". Merges and approvals run as you. " + now));
@@ -815,26 +806,19 @@
     }
     if (quiet === true) {
       if (JSON.stringify(me) === drawn) return;
-      if (authInUse()) { authLate = true; return enableAll(); }
+      if (authInUse()) { authLate = true; return void hand.write("buttons", enableAll); }
     }
     if (quiet === true) drawAuth();
-    else keepPlace(renderAuth);
+    else {
+      await hand.over();
+      hand.own(renderAuth);
+    }
     placeSoon();
   }
-  /** Draws a sign-in box the person didn't ask for, unless that would move what they are aiming at. */
+  /** Draws a sign-in box the person didn't ask for. */
   function drawAuth() {
-    const aimed = aims(), boxes = [$("#auth"), $("#account")].filter(Boolean);
-    if (aimed.length && !ghReturn()) {
-      const had = boxes.map((b) => [...b.childNodes]), was = drawn, put = scrolls();
-      renderAuth();
-      const moved = moves(aimed);
-      boxes.forEach((b, i) => b.replaceChildren(...had[i]));
-      put();
-      drawn = was;
-      authLate = moved;
-      if (moved) return;
-    }
-    keepPlace(renderAuth);
+    authLate = false;
+    if (!hand.write("sign-in", renderAuth)) drawn = "";
   }
   function windowOpen() {
     return !!(me && me.stepped_up_until && Date.parse(me.stepped_up_until) > Date.now());
@@ -866,27 +850,32 @@
     const t = [...holder(b).querySelectorAll("textarea[data-field]")].find((x) => x.dataset.field === b.dataset.field);
     return t || null;
   };
-  function armMerge(b) {
-    if (!b.dataset.arm || b.dataset.armed) return false;
-    b.dataset.label = b.textContent;
-    b.dataset.armed = "1";
-    b.textContent = b.dataset.arm;
+  const labelOf = (b) => $(".uk-btn__label, .uk-option__label", b) || b;
+  /** Has a button ask for a second press. Any other that was waiting for one stops. */
+  function arm(b) {
+    disarmAll();
+    const label = labelOf(b);
+    b.dataset.label = label.textContent;
     b.dataset.state = "armed";
+    label.textContent = b.dataset.arm || b.dataset.confirm || "Tap again: " + b.dataset.label;
     batchOpen(b, true);
     ruleShown(b, true);
-    const wait = b.dataset.action === "merge-batch" ? 60000 : 6000;
-    b._disarm = setTimeout(() => disarmMerge(b), wait);
-    return true;
+    const wait = b.dataset.action === "merge-batch" ? 60000 : b.classList.contains("merge-btn") ? 6000 : 5000;
+    b._disarm = setTimeout(() => hand.write("disarm", () => disarm(b)), wait);
   }
-  function disarmMerge(b) {
+  function disarm(b) {
     clearTimeout(b._disarm);
-    if (!b.dataset.armed) return;
-    delete b.dataset.armed;
-    b.textContent = b.dataset.label;
+    if (b.dataset.state !== "armed") return;
+    if (b.dataset.label !== undefined) labelOf(b).textContent = b.dataset.label;
+    delete b.dataset.label;
     delete b.dataset.state;
     batchOpen(b, false);
     ruleShown(b, false);
   }
+  function disarmAll() {
+    for (const b of document.querySelectorAll("button[data-state=armed]")) disarm(b);
+  }
+  document.addEventListener("focusout", (e) => { if (e.target.matches && e.target.matches("button[data-state=armed]")) hand.own(() => disarm(e.target)); });
   function ruleShown(b, open) {
     const rule = b.dataset.action === "allow" && b.parentElement.querySelector(".allow-rule");
     if (rule) rule.hidden = !open;
@@ -898,21 +887,21 @@
   }
   document.addEventListener("click", (e) => {
     const c = e.target.closest("button.batch-cancel");
-    if (c) disarmMerge($("button.merge-btn", c.closest(".batch")));
+    if (c) hand.own(() => disarm($("button.merge-btn", c.closest(".batch"))));
   });
-  function mergeRequest(b) {
-    const todo = b.dataset.todo, head = b.dataset.head, card = b.dataset.card;
-    switch (b.dataset.action) {
-      case "merge": return b.dataset.overrideRed
-        ? ["/merge", { todo, override_red: JSON.parse(b.dataset.overrideRed), head, card }]
-        : ["/merge", { todo, override: !!b.dataset.override, override_unmet: b.dataset.overrideUnmet ? JSON.parse(b.dataset.overrideUnmet) : undefined, head, card }];
+  function mergeRequest(d) {
+    const todo = d.todo, head = d.head, card = d.card;
+    switch (d.action) {
+      case "merge": return d.overrideRed
+        ? ["/merge", { todo, override_red: JSON.parse(d.overrideRed), head, card }]
+        : ["/merge", { todo, override: !!d.override, override_unmet: d.overrideUnmet ? JSON.parse(d.overrideUnmet) : undefined, head, card }];
       case "approve-merge": return ["/approve-merge", { todo, head, card }];
       case "approve-todo": return ["/approve", { todo, head, card }];
-      case "gate": return ["/gate", { todo, gate: b.dataset.gate, action: b.dataset.op, head, card }];
-      case "merge-batch": return ["/merge-batch", { items: JSON.parse(b.dataset.items), card }];
-      case "approve-batch": return ["/approve-batch", { items: JSON.parse(b.dataset.items), policy: b.dataset.policy, card }];
-      case "allow": return ["/security/set", { key: b.dataset.key, value: "on", rule: b.dataset.rule }];
-      case "revoke-allow": return ["/security/set", { key: b.dataset.key, value: "off" }];
+      case "gate": return ["/gate", { todo, gate: d.gate, action: d.op, head, card }];
+      case "merge-batch": return ["/merge-batch", { items: JSON.parse(d.items), card }];
+      case "approve-batch": return ["/approve-batch", { items: JSON.parse(d.items), policy: d.policy, card }];
+      case "allow": return ["/security/set", { key: d.key, value: "on", rule: d.rule }];
+      case "revoke-allow": return ["/security/set", { key: d.key, value: "off" }];
       default: return null;
     }
   }
@@ -934,139 +923,211 @@
     return out.message || "Done.";
   }
   const phone = window.matchMedia("(max-width: 480px)");
-  async function act(b, keyed, held) {
-    if (b.dataset.risky && phone.matches && !held) {
-      notice("Hold the button to send this on a phone.", true);
-      return;
+  /** What the button does beyond its own words: its card, the text it would send, and for a row's
+   * button the card's own button it presses. */
+  function more(b) {
+    const at = b.closest(".detail-item, .uk-session"), box = b.matches("button.act") && holder(b) ? field(b) : null;
+    const on = b.matches(".row-act") && at ? pickButton(at.dataset.id, b) : null;
+    return { card: at ? at.dataset.for || at.dataset.id : "", text: box ? box.value : "", target: on ? hand.read(on) : undefined };
+  }
+  const heldOnPhone = (b) => !!b.closest("uk-hold-button");
+  const twoTaps = (p) => !!(p.data.confirm || p.data.arm) && !p.el.closest(".approve-batch");
+  /** A press that ended on the button it began on, unchanged. */
+  function perform(p) {
+    const b = p.el;
+    if (b.matches(".row-act")) return pressRow(p);
+    if (refusal(p)) return;
+    if ((p.data.action === "note" || p.data.free) && !p.text.trim()) {
+      const box = field(b);
+      const d = box.closest("details");
+      if (d) d.open = true;
+      return box.focus();
     }
-    const refused = refusal(b);
-    if (refused) return refused();
-    if (b.classList.contains("merge-btn")) {
-      if (!keyed && armMerge(b)) return;
-      disarmMerge(b);
-      if (b.dataset.prompt && !confirm(b.dataset.prompt)) return;
-    }
-    const card = holder(b);
-    const result = $(".result", card);
-    const subject = b.dataset.subject || "";
-    const id = subject.slice(subject.indexOf(":") + 1);
-    const action = b.dataset.action;
-    const box = field(b);
-    const text = box ? box.value.trim() : "";
+    if (twoTaps(p) && !p.armed) return arm(b);
+    if (heldOnPhone(b)) return notice(p.data.action === "approve-batch" ? "Hold the button to approve them all." : "Hold the button to send this on a phone.", true);
+    act(p);
+  }
+  /** Presses the card's own button for a row's button, with its second tap. */
+  function pressRow(p) {
+    const opt = p.el, id = opt.closest(".uk-session").dataset.id, t = p.target;
+    if (!narrow.matches) select(id);
+    if (!t || t.disabled) return fail("Not sent: " + p.label + (me && me.session ? " isn't available on this card now." : ". Sign in first."));
+    // A phone holds a risky button, which needs the card open to read.
+    if (heldOnPhone(t.el) && phone.matches) return openItem(id);
+    if (!p.armed) return arm(opt);
+    hand.own(() => disarm(opt));
+    if (!refusal(t)) act(t);
+  }
+  /** Carries out a press. Everything sent comes from `p`, the button as it was when it was pressed. */
+  async function act(p) {
+    const b = p.el, d = p.data;
+    hand.own(() => disarm(b));
+    if (d.prompt && !confirm(d.prompt)) return;
+    const card = holder(b), result = $(".result", card), action = d.action;
+    const id = (d.subject || "").slice((d.subject || "").indexOf(":") + 1), text = p.text.trim();
     let path, body;
-    const mr = mergeRequest(b);
+    const mr = mergeRequest(d);
     if (mr) {
       [path, body] = mr;
     } else if (action === "answer") {
       path = "/answer";
-      body = b.dataset.free ? { id, reply: text, free: true, card: b.dataset.card } : { id, reply: b.dataset.reply, card: b.dataset.card };
+      body = d.free ? { id, reply: text, free: true, card: d.card } : { id, reply: d.reply, card: d.card };
     } else if (action === "accept") {
-      path = "/accept"; body = { id, card: b.dataset.card, head: b.dataset.head };
+      path = "/accept"; body = { id, card: d.card, head: d.head };
     } else if (action === "apply") {
-      path = "/apply"; body = { id, sha256: b.dataset.sha256, head: b.dataset.head, card: b.dataset.card };
+      path = "/apply"; body = { id, sha256: d.sha256, head: d.head, card: d.card };
     } else if (action === "approve") {
-      path = "/approve"; body = { subject, head: b.dataset.head, card: b.dataset.card };
+      path = "/approve"; body = { subject: d.subject, head: d.head, card: d.card };
     } else {
-      path = "/todo"; body = { id, action, text: text || undefined, card: b.dataset.card };
+      path = "/todo"; body = { id, action, text: text || undefined, card: d.card };
     }
-    const needsStepUp = STEP_UP.has(path) || !!b.dataset.stepup;
+    const needsStepUp = STEP_UP.has(path) || !!d.stepup;
+    const say = (words) => hand.own(() => { result.textContent = words; });
     const attempt = async () => {
       const w = await post(path, body);
       if (!needsStepUp || !(w.status === 401 && w.out.auth === "step_up_required")) return w;
-      result.textContent = "Confirm with your passkey…";
+      say("Confirm with your passkey…");
       const su = await stepUp(path, body);
       if (!su.ok) return su;
-      result.textContent = "Working…";
+      say("Working…");
       const r = await post(path, { ...body, stepup: su.stepup });
       whoami();
       return r;
     };
-    card.dataset.busy = "1";
     busy++;
     acts++;
-    for (const x of card.querySelectorAll("button.act")) x.disabled = true;
-    result.className = "result"; result.textContent = "Working…";
+    hand.own(() => {
+      card.dataset.busy = "1";
+      for (const x of card.querySelectorAll("button.act")) x.disabled = true;
+      result.className = "result";
+      result.textContent = "Working…";
+    });
     let r;
     try {
       r = await attempt();
       if (r.status === 401) {
-        result.textContent = "Sign in with your passkey…";
+        say("Sign in with your passkey…");
         if (await signIn()) r = await attempt();
         else await whoami();
       }
     } finally {
       busy--;
       acts++;
-      delete card.dataset.busy;
+      await hand.over();
+      hand.own(() => { delete card.dataset.busy; });
     }
-    const name = NAMES[action] || "Action";
+    const name = NAMES[action] || "Action", key = subjectOf(p.card);
     const extra = [r.out.gate ? "" : r.out.warning, r.out.github_note].filter(Boolean).join("; ");
-    const moved = r.status === 409;
-    const open = r.ok && SETTLES.has(action) && !settles(r.out, r.status);
-    const msg = open && !r.out.merged ? stopped({ ...r.out, status: r.status }).replace(/^./, (c) => c.toUpperCase()) : r.ok ? done(r.out) + (extra ? " (" + extra + ")" : "") : moved ? lookAgain(r.out.error, r.out.github_asked) : (r.out.error || "Failed.");
-    result.className = "result " + (r.ok && !open ? "ok" : "bad");
-    if (r.ok && !open) acted(b, r.out);
-    if (r.ok && !open && SETTLES.has(action)) setTimeout(() => { advance(b); settle(true); }, 900);
-    if (r.ok && action === "note" && box) clearBox(box);
-    if (moved || open) forced.add(cardOf(b));
-    result.textContent = msg;
+    const open = r.ok && SETTLES.has(action) && !settles(r.out, r.status), moved = r.status === 409;
+    // The card on the page is the old one: what is said about it comes with the new one.
+    const now = moved || open ? await showNewest(key, d.card) : true;
+    const msg = open && !r.out.merged ? withLook(cap(noReload(r.out.warning)), now)
+      : r.ok ? done(r.out) + (extra ? " (" + extra + ")" : "")
+        : moved ? lookAgain(r.out.error, r.out.github_asked, now) : (r.out.error || "Failed.");
+    if (r.ok && !open && SETTLES.has(action)) hand.settled().then(() => setTimeout(() => hand.settled().then(() => hand.after(() => { advance(p); settle(true); })), 200));
+    hand.own(() => {
+      const on = result.isConnected ? result : (itemFor(key) && $(".result", itemFor(key))) || result;
+      on.className = "result " + (r.ok && !open ? "ok" : "bad");
+      on.textContent = msg;
+      if (r.ok && !open) acted(p, r.out);
+      if (r.ok && action === "note") { const box = field(b); if (box) clearBox(box); }
+      enableAll();
+    });
     // The bar a batch ran from can go with its cards, so what didn't go through stays in the notice.
     const all = r.ok && r.out.results || [], missed = all.filter((x) => !wentThrough(x));
     if (missed.length) notice(name + ": " + (all.length - missed.length) + " of " + all.length + " went through. " + done({ ...r.out, results: missed }).split("\n").join("; "), true);
     else if (r.ok) notice(name + ": " + msg.split("\n")[0], open, r.out.url);
     else notice(name + " failed: " + msg.split("\n")[0], true);
-    enableAll();
     if (r.ok && path === "/security/set") whoami();
-    if (moved || open) settle(true);
     sync();
   }
+  const itemFor = (key) => [...document.querySelectorAll(".detail-item")].find((x) => subjectOf(x.dataset.for) === key) || null;
+  /** Whether the card on the page is the newest version the server has given, or gone from it. */
+  const isNewest = (key) => { const on = itemFor(key); return !on || on.dataset.gone !== undefined || (!!latest && latest.ids.has(on.dataset.for)); };
+  /** Brings in the version of a card that came after `was`. Returns whether it is on the page. */
+  async function showNewest(key, was) {
+    const current = () => { const on = itemFor(key); return !key || !on || (on.dataset.for !== was && isNewest(key)) || on.dataset.gone !== undefined; };
+    const until = Date.now() + 2500, pause = (ms) => new Promise((ok) => setTimeout(ok, ms));
+    do {
+      await Promise.race([sync(), pause(Math.max(0, until - Date.now()))]);
+      await hand.over();
+      bring(key);
+      if (current()) return true;
+      await pause(250);
+    } while (Date.now() < until);
+    return false;
+  }
+  /** Puts a card's newest version in, whatever holds it but an action under way or text it has no
+   * box for. */
+  function bring(key) {
+    if (key) forced.add(key);
+    settle(true);
+    return isNewest(key);
+  }
+  const cap = (t) => t.replace(/^./, (c) => c.toUpperCase());
+  const withLook = (t, now) => t + (now ? ". Look again." : ". A newer version is waiting: it shows here as soon as it can.");
   // The page brings the new version itself, so an error's own advice to reload is left out.
   const noReload = (why) => String(why || "").replace(/[;:,.]?\s*(and )?reload\b.*$/, "");
   /** Whether an action settled its card. One answered 200 with a warning did something, such as an
    * approval on GitHub, but its card changed and is still open. */
   const settles = (out, status) => status === 202 || (status === 200 && !out.warning);
-  /** What an action says that did part of it and left its card open. */
+  /** What an item of a batch says that did part of it and left its card open. */
   const stopped = (x) => (x.status === 200 && x.warning && !x.merged ? itemWhy({ error: x.warning }) : "");
   const wentThrough = (x) => !!x.merged || settles(x, x.status);
   /** One item of a batch that didn't go through: why, and to look again when its card changed. */
   const itemWhy = (r) => { const why = r.error || "HTTP " + r.status, said = noReload(why); return said === why ? why : said + "; look again"; };
   /** What a refused action says. Whether anything was sent is said only as the server reports it. */
-  function lookAgain(why, asked) {
-    const said = noReload(why || "Refused").replace(/^./, (c) => c.toUpperCase());
-    return asked === false ? said + ", so nothing was sent. Look again." : asked === true ? said + ". GitHub may already have been asked: check there before you press again." : said + ". Look again.";
+  function lookAgain(why, asked, now) {
+    const said = cap(noReload(why || "Refused"));
+    return asked === true ? said + ". GitHub may already have been asked: check there before you press again." : withLook(asked === false ? said + ", so nothing was sent" : said, now);
   }
-  /** Why a button may not be pressed: its card is over, or a newer one waits to be shown. */
-  function refusal(b) {
-    const say = (text) => () => {
-      const result = $(".result", holder(b));
-      if (result) { result.className = "result bad"; result.textContent = text; }
-      notice(text, true);
-    };
-    if (b.closest("[data-gone]")) return say("This is done, so nothing was sent.");
-    if (!latest || !b.dataset.card || latest.cards.has(b.dataset.card)) return unconfirmed(b, say);
-    return () => {
-      disarmMerge(b);
-      forced.add(cardOf(b));
-      settle(true);
-      say(lookAgain("the card changed", false))();
-    };
+  function tell(b, text) {
+    const at = b && b.isConnected && holder(b), result = at && $(".result", at);
+    if (result) hand.own(() => { result.className = "result bad"; result.textContent = text; });
+    notice(text, true);
+    return true;
+  }
+  /** Whether a press on `p` can't count: its card is over, or a newer one waits to be shown, or its
+   * text was written on another version. Says so. */
+  function refusal(p) {
+    const b = p.el, key = subjectOf(p.card);
+    if (b.closest("[data-gone]")) return refuse(b, "This is done, so nothing was sent.");
+    if (latest && p.data.card && !latest.cards.has(p.data.card)) return refuse(b, lookAgain("the card changed", false, bring(key)), key);
+    return unconfirmed(p);
+  }
+  /** Refuses a press: no button stays armed by it, and the words go on the card as it is now. */
+  function refuse(b, text, key) {
+    hand.own(disarmAll);
+    const on = key && !b.isConnected ? itemFor(key) && $("button.act", itemFor(key)) : b;
+    return tell(on, text);
   }
   /** Text typed on another version of the card isn't sent until the person has pressed once with
    * this version in front of them. */
-  function unconfirmed(b, say) {
-    const t = field(b);
-    if (!t || !t.value.trim() || !t.closest(".detail-item") || writtenOn(t) === b.dataset.card) return null;
-    return () => {
-      const id = t.closest(".detail-item").dataset.for;
-      if (paneShown() && shownId === id) {
-        keepDraft(t, b.dataset.card);
-        showItem(shownId, true);
-      } else openItem(id);
-      say(b.dataset.free ? "The question changed. Check your answer still fits, then send." : "This changed. Check what you wrote still fits, then press again.")();
-    };
+  function unconfirmed(p) {
+    const b = p.el, t = field(b);
+    if (!t || !p.text.trim() || !t.closest(".detail-item") || writtenOn(t) === p.data.card) return false;
+    const id = t.closest(".detail-item").dataset.for;
+    if (paneShown() && shownId === id) {
+      bind(t, p.data.card);
+      hand.own(() => showItem(shownId, true));
+    } else openItem(id);
+    return refuse(b, p.data.free ? "The question changed. Check your answer still fits, then send." : "This changed. Check what you wrote still fits, then press again.");
+  }
+  /** Says why a press that didn't end as it began does nothing. `was` is the button pressed, and `on`
+   * the one under the hand at the end; either may be none. */
+  function refused(was, on, tooSoon) {
+    const at = was || on, key = at ? subjectOf(at.card) : "";
+    if (tooSoon) return void refuse(null, withLook("This changed just before you pressed it, so nothing was sent", !key || bring(key)));
+    if (was && was.disabled && (!on || on.el === was.el)) {
+      const box = was.el.isConnected && was.el.closest("[data-busy], [data-acted]");
+      if (box) return;
+      return void tell(null, was.el.closest("[data-gone]") ? "This is done, so nothing was sent." : !me || !me.session ? "Sign in first: that button isn't available yet." : "That button isn't available now, so nothing was sent.");
+    }
+    hand.own(disarmAll);
+    const now = !key || bring(key);
+    refuse(at && at.el.isConnected ? at.el : null, withLook("This changed as you pressed it, so nothing was sent", now), key);
   }
 
-  const JUST_MS = 500;
   const diffs = new Map();
   function diffView(box, text) {
     const pre = el("pre", { class: "diff" });
@@ -1082,7 +1143,7 @@
   async function loadDiff(d) {
     d._head = d.dataset.head;
     const box = $(".diffbox", d), key = d.dataset.todo + "@" + d.dataset.head;
-    const fill = (r) => {
+    const fill = (r) => hand.write("diff " + key, () => {
       if (key !== d.dataset.todo + "@" + d.dataset.head) return;
       if (r.error) { box.replaceChildren(el("div", { class: "merge-error" }, "Couldn't load the diff: " + r.error)); return; }
       diffView(box, r.diff);
@@ -1091,9 +1152,9 @@
           "Showing " + r.diff.split("\n").length + " of " + r.lines + " lines; see the rest on GitHub");
         box.appendChild(a);
       }
-    };
+    });
     if (diffs.has(key)) return fill(diffs.get(key));
-    box.replaceChildren(el("div", { class: "muted" }, "Loading…"));
+    hand.own(() => box.replaceChildren(el("div", { class: "muted" }, "Loading…")));
     try {
       const r = await fetch(BASE + "/diff?todo=" + encodeURIComponent(d.dataset.todo), { credentials: "same-origin", cache: "no-store" });
       const out = await r.json();
@@ -1107,64 +1168,14 @@
     const d = e.target;
     if (d.matches && d.matches("details.diff") && d.open) loadDiff(d);
   }, true);
-  // Where each button on the screen was before the page last changed, which of them stayed there,
-  // and when it did.
-  let before = { at: -JUST_MS, boxes: [], stayed: new Set() };
-  /** Notes a change that moved buttons, given where they were. */
-  function noteMoved(were) {
-    const now = new Map(buttonsNow());
-    const stayed = new Set(were.filter(([b, r]) => { const n = now.get(b); return n && Math.abs(n.top - r.top) < 1 && Math.abs(n.left - r.left) < 1; }).map(([b]) => b));
-    if (stayed.size < were.length || stayed.size < now.size) before = { at: performance.now(), boxes: were, stayed };
-  }
-  const buttonsNow = () => [...document.querySelectorAll("button.act, .row-act")]
-    .map((b) => [b, b.getBoundingClientRect()]).filter(([, r]) => r.width && r.bottom > 0 && r.top < innerHeight);
-  /** Whether the page changed a moment ago so that a click meets another button than the one that was
-   * there, or none. A key acts on what has focus, wherever it is. */
-  function missed(e, on) {
-    if (!e.detail || performance.now() - before.at >= JUST_MS) return false;
-    const was = before.boxes.find(([, r]) => e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom);
-    return was && was[0] === on ? false : (!!was && !before.stayed.has(was[0])) || (!!on && !before.stayed.has(on));
-  }
-  // The updates hold still under a hand, so this is for what gets past them.
-  window.addEventListener("click", (e) => {
-    const b = e.target.closest("button.act, .row-act");
-    const stop = () => { e.preventDefault(); e.stopImmediatePropagation(); };
-    const enabled = b && !b.disabled ? b : null;
-    if (missed(e, enabled)) {
-      stop();
-      return notice("This just changed. Look again before you press.", true);
-    }
-    if (!enabled) return;
-    const item = b.closest(".detail-item");
-    // What the card asks changed a moment ago, so the press was meant for the old one.
-    if (item && performance.now() - (item._changed ?? -JUST_MS) < JUST_MS) {
-      stop();
-      return notice("This just changed. Look again before you press.", true);
-    }
-    if (b.matches(".row-act")) return;
-    // Before the kit arms it, so the press after this one is the first of the usual two.
-    const refused = b.dataset.state !== "armed" && refusal(b);
-    if (refused) {
-      stop();
-      return refused();
-    }
-    const box = field(b);
-    if (box && (b.dataset.action === "note" || b.dataset.free) && !box.value.trim()) {
-      box.focus();
-      e.stopImmediatePropagation();
-    }
-  }, true);
-  document.addEventListener("click", (e) => {
-    const b = e.target.closest("button.act");
-    if (!b || b.disabled) return;
-    act(b);
-  });
   document.addEventListener("uk-batch", (e) => {
     const bar = e.target.closest && e.target.closest(".approve-batch");
     if (!bar) return;
     e.preventDefault();
-    const b = $("button.act", bar);
-    if (b && !b.disabled) act(b, true);
+    const b = $("button.act", bar), p = b && hand.held(b);
+    if (!b || (p && p.disabled)) return;
+    if (!p) refused(hand.read(b), null);
+    else if (!refusal(p)) act(p);
   });
   document.addEventListener("click", (e) => {
     const t = e.target.closest("button.show-all");
@@ -1191,7 +1202,7 @@
     const label = c.textContent;
     c.dataset.state = "copied";
     c.textContent = "Copied";
-    setTimeout(() => { delete c.dataset.state; c.textContent = label; }, 1500);
+    setTimeout(() => hand.write("copied", () => { delete c.dataset.state; c.textContent = label; }), 1500);
   }
   const CLEARED_KEY = "podio.cleared";
   function clearedMap() {
@@ -1203,7 +1214,6 @@
     try { localStorage.setItem(CLEARED_KEY, JSON.stringify(m)); } catch (_) {}
   }
   const rowOf = (list, id) => [...list.querySelectorAll(".uk-session")].find((r) => r.dataset.id === id) || null;
-  const optionLabel = (o) => o.dataset.label || ($(".uk-option__label, .uk-btn__label", o) || o).textContent.trim();
   const itemOf = (id) => [...document.querySelectorAll(".detail-item")].find((d) => d.dataset.for === id) || null;
   function pickButton(id, opt) {
     const want = opt.dataset.pick, home = itemOf(id);
@@ -1246,20 +1256,14 @@
     });
     apply();
   }
-  function armOption(opt) {
-    for (const o of document.querySelectorAll(".row-act[data-state=armed]")) disarmOption(o);
-    const label = $(".uk-option__label, .uk-btn__label", opt) || opt;
-    opt.dataset.label = label.textContent;
-    label.textContent = "Tap again: " + opt.dataset.label;
-    opt.dataset.state = "armed";
-    opt._disarm = setTimeout(() => disarmOption(opt), 4000);
-  }
-  function disarmOption(opt) {
-    clearTimeout(opt._disarm);
-    if (opt.dataset.state !== "armed") return;
-    ($(".uk-option__label, .uk-btn__label", opt) || opt).textContent = opt.dataset.label;
-    delete opt.dataset.state;
-    delete opt.dataset.label;
+  /** The shown card's button a number key presses: its answers in order. */
+  function byNumber(e) {
+    const a = document.activeElement, item = itemOf(shownId);
+    if (!e.target.closest || !e.target.closest(".inbox") || (a && a.matches("textarea, select, input:not([type=checkbox]):not([type=radio])"))) return null;
+    const opt = item && item.querySelectorAll(".detail-options .uk-option")[+e.key - 1];
+    const b = opt && pickButton(shownId, opt);
+    if (b && !b.disabled) b.focus({ preventScroll: true });
+    return b;
   }
   function holdOnPhone() {
     if (!phone.matches) return;
@@ -1275,14 +1279,15 @@
     const h = e.target.closest("uk-hold-button");
     const b = h && h.querySelector("button.act[data-risky]");
     if (!b) return;
-    const box = field(b);
-    const emptyBox = box && (b.dataset.action === "note" || b.dataset.free) && !box.value.trim();
-    if (emptyBox) box.focus();
-    // The kit lets a button with a second tap be held only once armed, and has disarmed it by now.
-    if (!emptyBox && !b.disabled) act(b, false, true);
+    // The kit lets a button with a second tap be held only once armed.
+    const p = hand.held(b);
+    if (!p) refused(hand.read(b), null);
+    else if ((p.data.action === "note" || p.data.free) && !p.text.trim()) field(b).focus();
+    else if (!refusal(p)) act(p);
     h.reset();
+    hand.own(() => disarm(b));
   });
-  phone.addEventListener("change", holdOnPhone);
+  phone.addEventListener("change", () => hand.own(holdOnPhone));
   function recount(list) {
     const rows = [...list.querySelectorAll(".uk-session")].filter((r) => !r.hidden);
     for (const sec of list.querySelectorAll(".uk-section")) {
@@ -1372,9 +1377,10 @@
     if (!pane) return;
     if (id !== shownId) {
       pane.scrollTop = 0;
-      for (const p of ["height", "padding-bottom"]) pane.style.removeProperty(p);
-      if (itemOf(shownId)) itemOf(shownId).style.removeProperty("margin-top");
-      if (!quiet) giveBackRoom();
+      if (!quiet) {
+        hand.giveBackRoom();
+        hand.forget();
+      }
       setTimeout(settle, 0);
     }
     shownId = id;
@@ -1382,7 +1388,7 @@
     for (const d of pane.querySelectorAll(".detail-item")) d.hidden = d.dataset.for !== id;
     const ids = rowIds(), at = ids.indexOf(id), item = itemOf(id), over = !!item && item.dataset.gone !== undefined;
     pane.hidden = !id;
-    const rewritten = !!item && [...item.querySelectorAll("textarea[data-field]")].some((t) => t.value.trim() && writtenOn(t) !== id);
+    const rewritten = !!item && [...item.querySelectorAll("textarea[data-field]")].some((t) => (t.value.trim() || t === document.activeElement) && writtenOn(t) !== id);
     const note = item && item.dataset.newer !== undefined ? " · new version waiting" : rewritten ? " · changed since you wrote" : "";
     const pos = $(".detail__pos", pane), text = over ? "This is done" : at < 0 ? "" : at + 1 + " of " + ids.length + note;
     pos.setAttribute("aria-live", quiet ? "off" : "polite");
@@ -1452,8 +1458,8 @@
   }
   function setupViews() {
     if (!$("#views")) return;
-    window.addEventListener("hashchange", () => followHash(false));
-    narrow.addEventListener("change", () => setFull(full()));
+    window.addEventListener("hashchange", () => hand.own(() => followHash(false)));
+    narrow.addEventListener("change", () => hand.own(() => setFull(full())));
     // Tapping the open tab again goes to its top, as phone apps do.
     $("#views").addEventListener("click", (e) => {
       const a = e.target.closest("[data-view-link]");
@@ -1465,41 +1471,55 @@
     if (kept) select(kept);
     if (pane > 0 && subjectOf(was) === subjectOf(shownId)) $("#detail").scrollTop = pane;
   }
-  /** What the person typed in each card, kept in the tab under the card's subject, with the full id
-   * of the card it was started on or last confirmed on. */
+  /** What the person writes in each card, kept in the tab under the card's subject, with the full id
+   * of the card it is written on: the one shown when the box got focus, or the one the text was last
+   * confirmed on. */
   const drafts = parse(session.get(DRAFT_KEY), {});
   const saveDrafts = () => session.set(DRAFT_KEY, JSON.stringify(drafts));
   const draftKey = (t) => subjectOf(t.closest(".detail-item").dataset.for) + " " + t.dataset.field;
+  const isDraft = (t) => !!t.matches && t.matches(".detail-item textarea[data-field]");
   function restoreDrafts(root = document) {
     for (const t of root.querySelectorAll("textarea[data-field]")) {
       const draft = t.closest(".detail-item") && drafts[draftKey(t)];
-      if (!draft || t.value) continue;
+      if (!draft || !(draft.text || typeof draft === "string") || t.value) continue;
       t.value = typeof draft === "string" ? draft : draft.text;
       if (t.parentNode.refresh) t.parentNode.refresh();
       const d = t.closest("details");
       if (d) d.open = true;
     }
   }
-  document.addEventListener("input", (e) => {
-    const t = e.target;
-    if (!t.matches || !t.matches(".detail-item textarea[data-field]")) return;
-    const had = drafts[draftKey(t)];
-    if (t.value) return keepDraft(t, had ? writtenOn(t) : t.closest(".detail-item").dataset.for);
-    delete drafts[draftKey(t)];
-    saveDrafts();
-  });
-  function keepDraft(t, card) {
+  function bind(t, card) {
     drafts[draftKey(t)] = { text: t.value, card };
+    saveDrafts();
+  }
+  function unbind(t) {
+    delete drafts[draftKey(t)];
     saveDrafts();
   }
   /** The card a box's text was written on; "" when it isn't known, as for text the browser put back. */
   const writtenOn = (t) => (drafts[draftKey(t)] || {}).card || "";
+  const signs = () => hand.own(() => showItem(shownId, true));
+  document.addEventListener("focusin", (e) => {
+    const t = e.target;
+    if (!isDraft(t) || t.value || drafts[draftKey(t)]) return;
+    bind(t, t.closest(".detail-item").dataset.for);
+  });
+  document.addEventListener("input", (e) => {
+    const t = e.target;
+    if (isDraft(t)) bind(t, drafts[draftKey(t)] ? writtenOn(t) : t.closest(".detail-item").dataset.for);
+  });
+  // An empty box that is left holds nothing to ask about.
+  document.addEventListener("focusout", (e) => {
+    const t = e.target;
+    if (!isDraft(t) || t.value || !document.hasFocus()) return;
+    unbind(t);
+    signs();
+  });
   function clearBox(t) {
     t.value = "";
     if (t.parentNode.refresh) t.parentNode.refresh();
     if (!t.closest(".detail-item")) return;
-    delete drafts[draftKey(t)];
-    saveDrafts();
+    unbind(t);
   }
   const dropDrafts = (item) => { for (const t of item.querySelectorAll("textarea[data-field]")) clearBox(t); };
   const listedRows = () => [...podioPatch.base.querySelectorAll("#inbox .uk-session")].map((b) => podioPatch.nodeOf(b));
@@ -1549,17 +1569,16 @@
       if (!shownId) showView(view);
     };
     const pill = el("button", { type: "button", id: "new-rows", class: "uk-btn uk-btn--primary uk-btn--sm", hidden: "" }), over = el("div", { class: "new-rows" });
-    pill.onclick = () => { bringIn = true; settle(true); };
+    pill.onclick = () => { bringIn = true; hand.own(() => settle(true)); };
     over.append(pill);
     list.closest(".inbox__list").prepend(over);
-    list.addEventListener("pointerdown", () => { listTouched = Date.now(); });
     let clearing = null;
     list.addEventListener("uk-clear", (e) => {
       const m = clearedMap();
       m[e.detail.id] = Date.now();
       saveCleared(m);
       clearing = e.detail.id;
-      setTimeout(() => { recount(list); showCleared(); });
+      setTimeout(() => hand.own(() => { recount(list); showCleared(); updateAttention(); }));
     });
     list.addEventListener("uk-undo", () => {
       const row = clearing && rowOf(list, clearing);
@@ -1569,37 +1588,15 @@
         saveCleared(m);
       }
       clearing = null;
-      recount(list);
-      showCleared();
+      hand.own(() => { recount(list); showCleared(); updateAttention(); });
       settle();
     });
     for (const ev of ["uk-remove", "uk-archive"]) list.addEventListener(ev, (e) => e.preventDefault());
     list.addEventListener("uk-open", (e) => openItem(e.detail.id));
-    /** Presses the card's own button for a row's button or a number key, with its second tap. */
-    const press = (id, opt) => {
-      const b = pickButton(id, opt);
-      if (!b || b.disabled) {
-        fail("Not sent: " + optionLabel(opt) + (me && me.session ? " isn't available on this card now." : ". Sign in first."));
-        return;
-      }
-      // A phone holds a risky button, which needs the card open to read.
-      if (b.closest("uk-hold-button") && phone.matches) return openItem(id);
-      if (opt.dataset.state !== "armed") return armOption(opt);
-      disarmOption(opt);
-      act(b, true);
-    };
-    list.addEventListener("click", (e) => {
-      const opt = e.target.closest(".row-act");
-      if (!opt) return;
-      e.stopPropagation();
-      const id = opt.closest(".uk-session").dataset.id;
-      if (!narrow.matches) select(id);
-      press(id, opt);
-    }, true);
     setupSort(list);
     // The kit selects a row on a click or an arrow key; the detail follows the selection.
     new MutationObserver(() => {
-      if (list.selected && list.selected !== shownId && rowIds().includes(list.selected)) showItem(list.selected);
+      if (list.selected && list.selected !== shownId && rowIds().includes(list.selected)) hand.own(() => showItem(list.selected));
     }).observe(list, { subtree: true, attributes: true, attributeFilter: ["aria-selected"] });
     list.addEventListener("click", (e) => {
       const row = e.target.closest(".uk-session");
@@ -1608,38 +1605,16 @@
     // Space opens like Enter: the kit's own would draw a second, empty reply box in the row.
     list.addEventListener("keydown", (e) => {
       if (e.key !== " " && e.key !== "Enter") return;
-      if (e.target.closest(".row-act")) return e.stopPropagation();
       if (e.key !== " " || !list.selected) return;
       e.preventDefault();
       e.stopPropagation();
       openItem(list.selected);
     }, true);
-    // A number key presses the shown card's matching button, as a tap would: the first press arms
-    // "Tap again" where it shows, the second sends.
     list.closest(".inbox").addEventListener("keydown", (e) => {
-      if (e.key === "Escape" && pane.contains(e.target) && !e.target.matches("[data-state=armed]")) {
-        if (full()) return closeItem();
-        const row = rowOf(list, shownId);
-        if (row) row.focus();
-        return;
-      }
-      if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || !/^[1-9]$/.test(e.key)) return;
-      const a = document.activeElement;
-      if (a && a.matches("textarea, select, input:not([type=checkbox]):not([type=radio])")) return;
-      const item = itemOf(shownId);
-      const opt = item && item.querySelectorAll(".detail-options .uk-option")[+e.key - 1];
-      if (!opt) return;
-      e.preventDefault();
-      e.stopPropagation();
-      // A held key is one press: its repeats would send what the first only armed.
-      if (e.repeat) return;
-      const b = pickButton(shownId, opt);
-      if (!b || b.disabled) {
-        fail("Not sent: " + optionLabel(opt) + (me && me.session ? " isn't available on this card now." : ". Sign in first."));
-        return;
-      }
-      b.focus();
-      b.click();
+      if (e.key !== "Escape" || !pane.contains(e.target) || e.target.matches("[data-state=armed]")) return;
+      if (full()) return closeItem();
+      const row = rowOf(list, shownId);
+      if (row) row.focus();
     }, true);
     $(".detail__back").onclick = closeItem;
     $(".detail__prev").onclick = () => step(-1);
@@ -1678,8 +1653,6 @@
     updateAttention();
     if (!list || list._counted) return;
     list._counted = true;
-    new MutationObserver(updateAttention).observe(list, { subtree: true, childList: true, attributes: true, attributeFilter: ["hidden"] });
-    for (const ev of ["uk-clear", "uk-undo"]) list.addEventListener(ev, () => setTimeout(updateAttention));
     if (!palette) return;
     trimPalette();
     palette.addEventListener("uk-command", (e) => {
@@ -1705,157 +1678,18 @@
   const selected = (node) => { const s = getSelection(); return !!s && !s.isCollapsed && s.containsNode(node, true); };
   /** Whether taking `node` out would lose focus, a selection or typed text. */
   const holdsWork = (node) => node.contains(document.activeElement) || selected(node) || typed(node);
-  const UNSENT = "[data-state=armed], [data-armed], [data-holding], [data-busy]";
-  let pressed = null, releasing = 0;
-  const press = (e) => { clearTimeout(releasing); pressed = e.target; };
-  // The click comes after the release.
-  const release = () => { clearTimeout(releasing); releasing = setTimeout(() => { pressed = null; settle(); }, 400); };
-  document.addEventListener("pointerdown", press, true);
-  document.addEventListener("keydown", (e) => { if ((e.key === " " || e.key === "Enter") && e.target.matches("button, summary, a")) press(e); }, true);
-  for (const ev of ["pointerup", "pointercancel", "keyup"]) document.addEventListener(ev, release, true);
-  window.addEventListener("blur", release);
+  const UNSENT = "[data-state=armed], [data-holding], [data-busy]";
   /** Whether something in `node` is pressed, held, waiting for its second tap or being sent. */
-  const inUse = (node) => node.matches(UNSENT) || !!node.querySelector(UNSENT) || (!!pressed && node.contains(pressed));
+  const inUse = (node) => node.matches(UNSENT) || !!node.querySelector(UNSENT) || (!!hand.pressed && node.contains(hand.pressed));
 
-  let listTouched = 0, bringIn = false;
-  const hovers = window.matchMedia("(hover: hover)");
+  let bringIn = false;
   /** Whether a row coming, going or moving would shift the list under the person. */
   function listInUse() {
     const list = $("#inbox");
     if (!list || bringIn || view === "more") return false;
-    const pointed = mouse && hovers.matches && clock() - mouse.since < REST_MS && handOn(list.closest(".inbox__list"));
-    return window.scrollY > 4 || undoing() || inUse(list) || selected(list) || Date.now() - listTouched < 2500 || pointed
-      || aims().some((a) => !a.rested && list.contains(a.el));
-  }
-  // What the person is aiming at. No update may move it: not the control the pointer or a finger is
-  // on or near, nor a button with keyboard focus. After a while at rest an update may come in if the
-  // page can scroll by as much as it would have moved the control.
-  const NEAR = 24, REST_MS = 10000, LIFT_MS = 700, SCROLL_MS = 300;
-  const AIMABLE = "button, summary, select, a[href], .uk-session";
-  let mouse = null, finger = null, keyedAt = 0, scrolledAt = -SCROLL_MS, ownScroll = -SCROLL_MS;
-  const clock = () => performance.now();
-  const reachable = (e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < innerHeight && !e.closest("[inert]") ? r : null; };
-  const distance = (r, p) => Math.hypot(Math.max(r.left - p.x, 0, p.x - r.right), Math.max(r.top - p.y, 0, p.y - r.bottom));
-  /** Whether the pointer or a finger is on or near `e`. */
-  function handOn(e) {
-    const r = e && e.getBoundingClientRect();
-    return !!r && r.width > 0 && [mouse, finger].some((p) => p && distance(r, p) <= NEAR);
-  }
-  /** Each control aimed at, nearest first, with where it is and whether the hand has been at rest. */
-  function aims() {
-    const found = new Map(), now = clock();
-    const add = (el, r, far, rested) => {
-      const had = found.get(el);
-      found.set(el, { el, left: r.left, top: r.top, height: r.height, far: had ? Math.min(had.far, far) : far, rested: rested && (!had || had.rested) });
-    };
-    const scrolling = now - scrolledAt < SCROLL_MS || (!!finger && finger.drags);
-    if (scrolling) {
-      // A scroll in progress can't be corrected without stopping it, so what is read holds still too.
-      const read = document.elementFromPoint(innerWidth / 2, innerHeight / 2);
-      if (read && reachable(read)) add(read, reachable(read), 0, false);
-    }
-    if (mouse || finger || scrolling) {
-      for (const e of document.querySelectorAll(AIMABLE)) {
-        if (e.closest("#notices, dialog, .page-note")) continue;
-        const r = reachable(e);
-        if (!r) continue;
-        if (scrolling) add(e, r, 0, false);
-        for (const p of [mouse, finger]) if (p && distance(r, p) <= NEAR) add(e, r, distance(r, p), now - p.since >= REST_MS);
-      }
-    }
-    const a = document.activeElement;
-    if (a && a.matches("button, .uk-session") && a.matches(":focus-visible") && reachable(a)) add(a, reachable(a), 0, now - keyedAt >= REST_MS);
-    const all = [...found.values()].sort((x, y) => x.rested - y.rested || x.far - y.far);
-    // A box being typed in holds still too, and can't be scrolled for apart from the control.
-    if (all.length && !all[0].rested && a && a.matches("#detail textarea") && reachable(a)) all.push({ el: a, ...pick(reachable(a)), far: Infinity, rested: false });
-    return all;
-  }
-  const pick = (r) => ({ left: r.left, top: r.top, height: r.height });
-  /** Whether any of `aimed` is gone or elsewhere now; one at rest may have moved up or down only. */
-  const moves = (aimed) => aimed.some((a) => {
-    if (!a.el.isConnected) return true;
-    const r = a.el.getBoundingClientRect();
-    return !r.width || Math.abs(r.left - a.left) > 0.5 || (!a.rested && Math.abs(r.top - a.top) > 0.5);
-  });
-  /** How to put the page's and the detail's scroll back, which a change tried and undone can clamp. */
-  function scrolls() {
-    const pane = $("#detail"), x = window.scrollX, y = window.scrollY, at = pane ? pane.scrollTop : 0;
-    return () => {
-      if (window.scrollY !== y) { ownScroll = clock(); window.scrollTo(x, y); }
-      if (pane && pane.scrollTop !== at) { ownScroll = clock(); pane.scrollTop = at; }
-    };
-  }
-  let looking = 0;
-  /** Lets in what was held as soon as the hand has left it. */
-  const lookAgainSoon = () => { if (!looking && (dirty || authLate)) looking = requestAnimationFrame(() => { looking = 0; settle(); }); };
-  const pointer = (e) => {
-    if (e.pointerType !== "mouse") return;
-    if (!mouse || mouse.x !== e.clientX || mouse.y !== e.clientY) mouse = { x: e.clientX, y: e.clientY, since: clock() };
-    lookAgainSoon();
-  };
-  for (const ev of ["pointermove", "pointerdown", "pointerup"]) document.addEventListener(ev, pointer, { passive: true, capture: true });
-  document.documentElement.addEventListener("pointerleave", () => { mouse = null; lookAgainSoon(); });
-  let lifting = 0;
-  const touched = (e) => {
-    const t = e.touches[0];
-    clearTimeout(lifting);
-    if (t) {
-      mouse = null;
-      if (!finger || finger.x !== t.clientX || finger.y !== t.clientY) finger = { x: t.clientX, y: t.clientY, since: clock(), drags: e.type === "touchmove" };
-    } else lifting = setTimeout(() => { finger = null; lookAgainSoon(); }, LIFT_MS);
-  };
-  for (const ev of ["touchstart", "touchmove", "touchend", "touchcancel"]) document.addEventListener(ev, touched, { passive: true, capture: true });
-  document.addEventListener("scroll", () => { if (clock() - ownScroll > 100) scrolledAt = clock(); }, { passive: true, capture: true });
-  document.addEventListener("keydown", () => { keyedAt = clock(); }, true);
-  document.addEventListener("focusin", () => { keyedAt = clock(); }, true);
-
-  /** Takes back the room that kept a control in place, once the person moves on. */
-  function giveBackRoom() {
-    for (const e of [$("main"), ...$("main").children]) for (const p of ["margin-top", "padding-bottom"]) e.style.removeProperty(p);
+    return hand.scrolled || undoing() || inUse(list) || selected(list) || hand.holds;
   }
   const paneShown = () => !!shownId && view !== "more" && (full() || !narrow.matches);
-
-  /** Runs a change to the page with what the person is looking at kept where it is on the screen. */
-  function keepPlace(change) {
-    const pane = $("#detail"), a = document.activeElement;
-    const inItem = pane && paneShown() ? itemOf(shownId) : null;
-    const box = (e) => e.getBoundingClientRect();
-    const near = (all, top, bottom) => all.filter((e) => { const r = box(e); return r.height > 0 && r.top >= top && r.top < bottom; }).slice(0, 20);
-    const marks = (all) => all.map((e) => [e, box(e).top]);
-    const drift = (ms) => { const m = ms.find(([e]) => e.isConnected && box(e).height > 0); return m ? box(m[0]).top - m[1] : 0; };
-    const aimed = aims(), aim = aimed[0], inPane = !!aim && !!inItem && pane.contains(aim.el);
-    const page = aim ? marks([inPane ? pane : aim.el]) : window.scrollY > 0 || listInUse()
-      ? marks(near([...document.querySelectorAll(".uk-session, .view:not([hidden]) li, .view:not([hidden]) summary, .view:not([hidden]) section")], 0, innerHeight)) : [];
-    const typing = inItem && a && inItem.contains(a) ? a : null;
-    const using = inPane && inItem.contains(aim.el) && (!aim.rested || !typing) ? aim.el : aim && !aim.rested ? null : typing;
-    const reading = !inItem ? [] : using ? marks([using]) : pane.scrollTop > 0 ? marks(near([...inItem.querySelectorAll("*")].filter((e) => !e.firstElementChild), box(pane).top, box(pane).bottom)) : [];
-    const tall = pane ? pane.offsetHeight : 0;
-    change();
-    ownScroll = clock();
-    const by = drift(page);
-    if (Math.abs(by) >= 1) window.scrollBy(0, by);
-    if (aim && page[0][0].isConnected && Math.abs(drift(page)) >= 1) {
-      // Nowhere left to scroll: room below, or above what holds it, makes up the rest.
-      const main = $("main"), left = drift(page), block = [...main.children].find((e) => e.contains(page[0][0]));
-      if (left > 0) {
-        const short = left + innerHeight - main.getBoundingClientRect().bottom;
-        main.style.paddingBottom = parseFloat(getComputedStyle(main).paddingBottom) + Math.max(0, short) + 1 + "px";
-        window.scrollBy(0, left);
-      }
-      else if (block) block.style.marginTop = parseFloat(getComputedStyle(block).marginTop) - left + "px";
-    }
-    if (!reading.length) return;
-    const off = drift(reading);
-    if (Math.abs(off) < 1) return;
-    pane.scrollTop += off;
-    if (using && drift(reading) <= -1) inItem.style.marginTop = (parseFloat(inItem.style.marginTop) || 0) - drift(reading) + "px";
-    if (!using || drift(reading) < 1) return;
-    // Too short to scroll that far: the box keeps the height it had, with room below if it needs it.
-    pane.style.height = tall + "px";
-    const to = pane.scrollTop + drift(reading), room = to + pane.clientHeight - pane.scrollHeight;
-    if (room > 0) pane.style.paddingBottom = parseFloat(getComputedStyle(pane).paddingBottom) + room + "px";
-    pane.scrollTop = to;
-  }
 
   const CONTAINERS = "body, main, .view, #view-needs > section, .inbox, .inbox__list, #detail, uk-command-palette, uk-command-palette > dialog, .uk-palette__list";
   const KIT_DRAWN = "uk-toast-region, uk-count-header, uk-shortcut-sheet";
@@ -1865,6 +1699,8 @@
     const { rewritten = [], removed = [] } = podioPatch.touched(step);
     return rewritten.some(selected) || removed.some((n) => n && n.isConnected && (n.nodeType === Node.ELEMENT_NODE ? holdsWork(n) : selected(n)));
   }
+  /** Whether a step would take away a box that holds text. */
+  const dropsText = (step) => (podioPatch.touched(step).removed || []).some((n) => n && n.isConnected && n.nodeType === Node.ELEMENT_NODE && typed(n));
   /** A render's cards by subject, each with its row, detail and palette entry. */
   function cardsOf(body, keys) {
     const cards = new Map(), ids = new Map();
@@ -1903,8 +1739,6 @@
   // Rows held back from a list in use.
   let late = [];
 
-  /** Whether a step makes a button do something else, which a card's id doesn't always show. */
-  const asksElse = (s) => s.do === "attr" && /^data-(override|head|items|sha256|reply)/.test(s.name) && s.on.matches("button.act");
   const real = (s) => s.do !== "keep" && s.do !== "pair";
   function applyLatest() {
     const doc = new DOMParser().parseFromString(latest.html, "text/html"), next = doc.body;
@@ -1923,23 +1757,18 @@
       }
       const steps = [...podioPatch.diff(o.row, n.row), ...(o.item && n.item ? podioPatch.diff(o.item, n.item) : [])];
       const back = !at(o.row).isConnected && o.id !== n.id && !gone[n.id];
-      if (using || (!forced.has(key) && ((still && back) || steps.some(disturbs)))) holding.add(key);
+      const sending = parts.some((e) => e.matches("[data-busy]") || e.querySelector("[data-busy]"));
+      if (forced.has(key) ? sending || steps.some(dropsText) : using || (still && back) || steps.some(disturbs)) holding.add(key);
       if (holding.has(key) && steps.some(real)) newer.add(key);
       if (still && back && holding.has(key)) waiting.add(key);
     }
     if (still) for (const key of now.keys()) if (!was.has(key)) waiting.add(key);
-    // What would move the control aimed at waits. It is tried on the page and undone before it is
-    // drawn, since only the layout knows.
-    const aimed = aims();
-    const shifts = (steps) => {
-      if (!aimed.length || !steps.some(real)) return false;
-      const put = scrolls(), moved = podioPatch.trial(steps, (made) => {
-        for (const e of made) dress(e);
-        return moves(aimed);
-      });
-      put();
-      return moved;
-    };
+    // A card changes whole or not at all, so each is asked about on its own.
+    const shifts = (steps) => steps.some(real) && hand.wouldMove(() => {
+      const made = [];
+      podioPatch.carryOut(steps, made);
+      for (const e of made) dress(e);
+    });
     for (const [key, o] of was) {
       const n = now.get(key);
       if (!n || holding.has(key) || forced.has(key)) continue;
@@ -1947,25 +1776,23 @@
       if (shifts(steps)) { holding.add(key); newer.add(key); }
     }
     late = [...waiting].map((key) => now.get(key).row.cloneNode(true)).filter((r) => !gone[r.dataset.id]);
-    const moved = [], changed = [], asked = [];
+    const moved = [], stays = hand.mark();
     const may = {
       skip: (b) => b.matches(KIT_DRAWN),
       unit: (b) => !b.matches(CONTAINERS),
       change: (b, n, steps) => {
         const key = keys.get(b), on = at(b);
         const ok = key !== undefined ? !holding.has(key) : !steps.some(disturbs) && !(on.nodeType === Node.ELEMENT_NODE && inUse(on)) && !shifts(steps);
-        if (ok && b.nodeType === Node.ELEMENT_NODE && b.matches(".detail-item") && steps.some(real)) { changed.push(on); if (b.dataset.for !== n.dataset.for || steps.some(asksElse)) asked.push(on); }
         if (ok && key !== undefined && b.matches(".uk-session") && b.dataset.id !== n.dataset.id) moved.push([b.dataset.id, n.dataset.id]);
         return ok;
       },
       add: (n) => !waiting.has(keys.get(n)),
       drop: (b, on) => (keys.has(b) ? !staying.has(keys.get(b)) : b.nodeType !== Node.ELEMENT_NODE ? !selected(on) : !inUse(on) && !holdsWork(on)),
       order: (b) => !still || forced.has(keys.get(b)),
-      settled: (b) => keys.has(b) || !aimed.length || !moves(aimed),
+      settled: (b) => keys.has(b) || stays(),
     };
     const order = () => (list ? [...list.querySelectorAll(".uk-session")].map((r) => [r.dataset.id, r.dataset.state, r.dataset.since, r.dataset.pinned].join()).join("|") : "");
-    const were = buttonsNow();
-    keepPlace(() => {
+    hand.steps(() => {
       const placed = order(), { made, held } = podioPatch.apply(next, may);
       dirty = held;
       for (const [from, to] of moved) if (shownId === from) follow(from, to);
@@ -1991,18 +1818,16 @@
         trimPalette();
       }
       enableAll();
-      showLate();
       updateAttention();
       showItem(shownId, true);
       if (!shownId && !narrow.matches && rowIds().length) moveTo(rowIds()[0]);
-      tick();
     });
-    for (const item of asked) if (!item.hidden && paneShown()) item._changed = performance.now();
-    if (!bringIn) noteMoved(were);
+    hand.write("new rows", showLate);
+    tick();
     for (const d of document.querySelectorAll("details.diff")) {
       if (!d._head || d._head === d.dataset.head) continue;
       if (d.open) loadDiff(d);
-      else { $(".diffbox", d).replaceChildren(); delete d._head; }
+      else { hand.own(() => $(".diffbox", d).replaceChildren()); delete d._head; }
     }
     forced.clear();
     if (bringIn) {
@@ -2017,7 +1842,8 @@
   /** Gives an element from the server what the script adds to it. */
   function dress(e) {
     restoreOpen(e);
-    tick(e);
+    drawTimes(e);
+    if (e.querySelector("button.act[data-risky]")) holdOnPhone();
     for (const p of e.matches("p.as-you") ? [e] : e.querySelectorAll("p.as-you")) asYou(p);
   }
   const keysAdded = (row, was) => !was.has(subjectOf(row.dataset.id)) && inView(row);
@@ -2033,22 +1859,19 @@
     const pill = $("#new-rows"), n = late.filter(inView).length;
     if (!pill) return;
     if (pill.textContent !== n + " new") pill.textContent = n + " new";
-    const shown = !pill.hidden;
     pill.hidden = !n;
-    // It lies over the list, so it doesn't come up under a hand.
-    if (n && !shown && [mouse, finger].some((p) => p && distance(pill.getBoundingClientRect(), p) <= NEAR)) pill.hidden = dirty = true;
   }
 
-  const marks = (key) => [...document.querySelectorAll(".uk-session, .detail-item")].filter((e) => subjectOf(e.dataset.for || e.dataset.id) === key);
+  const cardsOn = (key) => [...document.querySelectorAll(".uk-session, .detail-item")].filter((e) => subjectOf(e.dataset.for || e.dataset.id) === key);
   /** Shows at once that an action went through, on the card's row and on each card a batch settled. */
-  function acted(b, out) {
-    const item = b.closest(".detail-item"), keys = item && SETTLES.has(b.dataset.action) ? [subjectOf(item.dataset.for)] : [];
-    const scope = ((b.dataset.card || "").match(/^[^~@]+~/) || [""])[0];
+  function acted(p, out) {
+    const item = !p.el.closest(".batch, .approve-batch"), keys = item && SETTLES.has(p.data.action) ? [subjectOf(p.card)] : [];
+    const scope = ((p.data.card || "").match(/^[^~@]+~/) || [""])[0];
     for (const r of out.results || []) if (settles(r, r.status)) keys.push(scope + "todo:" + r.todo);
     for (const key of keys) {
-      const on = marks(key), row = on.find((e) => e.matches(".uk-session"));
+      const on = cardsOn(key), row = on.find((e) => e.matches(".uk-session"));
       if (!row) continue;
-      settled.set(key, { id: row.dataset.id, state: row.dataset.state, at: Date.now(), advancing: !!item });
+      settled.set(key, { id: row.dataset.id, state: row.dataset.state, at: Date.now(), advancing: item });
       for (const e of on) e.dataset.acted = "";
     }
     updateAttention();
@@ -2058,10 +1881,10 @@
     for (const [key, a] of settled) {
       const n = now.get(key);
       // Gone from the server's page, but still here until the page moves on and the press has ended.
-      if (!n && marks(key).length) continue;
+      if (!n && cardsOn(key).length) continue;
       if (n && n.id === a.id && n.row.dataset.state === a.state && Date.now() - a.at < 30000) continue;
       settled.delete(key);
-      for (const e of marks(key)) {
+      for (const e of cardsOn(key)) {
         delete e.dataset.acted;
         const result = $(".result", e);
         if (result) { result.className = "result"; result.textContent = ""; }
@@ -2069,20 +1892,16 @@
     }
   }
 
-  /** What decides whether a held change may come in; the same answer needs no second try. */
+  /** What decides whether a card that waits may come in; the same answer needs no second try. */
   function stance() {
     const s = getSelection(), a = document.activeElement;
-    return [listInUse(), shownId, view, full(), !!pressed, s && !s.isCollapsed ? s.toString().length : 0,
+    return [listInUse(), shownId, view, full(), s && !s.isCollapsed ? s.toString().length : 0,
       a ? [...document.querySelectorAll("button, textarea, input, select, summary, a")].indexOf(a) : -1,
-      document.querySelectorAll(UNSENT).length, [...settled.keys()].join(), aimKey()].join("|");
+      document.querySelectorAll(UNSENT).length, [...settled.keys()].join(), hand.stance()].join("|");
   }
-  const aimIds = new WeakMap();
-  let aimId = 0;
-  const aimKey = () => aims().map((a) => { if (!aimIds.has(a.el)) aimIds.set(a.el, ++aimId); return aimIds.get(a.el) + (a.rested ? "r" : ""); }).join();
   /** Brings in what was held back, once the person is done with it. */
   function settle(now) {
     if (authLate && !authInUse()) drawAuth();
-    if (outdated && $("#stale") && $("#stale").hidden) outOfDate();
     const unshown = [...settled.values()].some((a) => Date.now() - a.at >= 30000);
     if (!latest || outdated || (now !== true && !unshown && (!dirty || stance() === posture))) return;
     attempt(applyLatest);
@@ -2091,10 +1910,7 @@
   let outdated = false;
   function outOfDate() {
     outdated = true;
-    const note = $("#stale");
-    if (!note) return;
-    note.hidden = false;
-    if (handOn(note)) note.hidden = true;
+    hand.write("stale note", () => { if ($("#stale")) $("#stale").hidden = false; });
   }
   function attempt(run) {
     try { run(); } catch (e) {
@@ -2105,7 +1921,7 @@
 
   // One read at a time. `acts` moves when an action starts and ends, so an answer older than the
   // person's own action is dropped and read again.
-  let syncing = false, wanted = "", acts = 0, tries = 0, retry = 0;
+  let syncing = false, reading = null, wanted = "", acts = 0, tries = 0, retry = 0;
   const SPEAKS = document.body.dataset.page;
   async function read() {
     const at = acts, r = await fetch(BASE || "/", { cache: "no-store", credentials: "same-origin", signal: AbortSignal.timeout(20000) });
@@ -2116,13 +1932,17 @@
     // A server that has only just started has no page yet.
     if (!v || !doc.querySelector("main")) return "failed";
     if (doc.body.dataset.page !== SPEAKS) { outOfDate(); return "read"; }
-    latest = { html, version: v, title: doc.title, cards: new Set([...doc.querySelectorAll("[data-card]")].map((e) => e.dataset.card)) };
+    latest = { html, version: v, title: doc.title, ids: new Set([...doc.querySelectorAll(".detail-item")].map((e) => e.dataset.for)), cards: new Set([...doc.querySelectorAll("[data-card]")].map((e) => e.dataset.card)) };
     if (v !== document.body.dataset.version || dirty) attempt(applyLatest);
     return "read";
   }
-  async function sync() {
-    if (outdated) return;
-    if (syncing) { syncing = "again"; return; }
+  function sync() {
+    if (outdated) return Promise.resolve();
+    if (syncing) syncing = "again";
+    else reading = readOn();
+    return reading;
+  }
+  async function readOn() {
     clearTimeout(retry);
     const began = Date.now();
     let got = "old";
@@ -2141,18 +1961,15 @@
     if (v !== document.body.dataset.version) sync();
   }
   const SETTLES = new Set(["answer", "accept", "apply", "approve", "done", "skip", "merge", "approve-merge", "approve-todo"]);
-  /** Shows an item the person didn't pick, so a press right after it isn't meant for it. */
+  /** Shows an item the page picks. */
   function moveTo(id) {
-    const item = itemOf(id);
-    if (item) item._changed = performance.now();
-    before = { at: performance.now(), boxes: buttonsNow(), stayed: new Set() };
     if (full()) location.replace(itemHash(id));
     else select(id);
   }
   /** After an action went through on a card, moves on to the next one. The card stays until then. */
-  function advance(b) {
-    const item = b.closest(".detail-item");
-    if (!item || !SETTLES.has(b.dataset.action)) return;
+  function advance(p) {
+    const item = itemFor(subjectOf(p.card));
+    if (!item) return;
     const mine = settled.get(subjectOf(item.dataset.for));
     if (mine) mine.advancing = false;
     dropDrafts(item);
@@ -2167,10 +1984,13 @@
     try {
       const r = await fetch("/tabs.json", { cache: "no-store", credentials: "same-origin" });
       if (!r.ok) return;
-      for (const t of (await r.json()).tabs) {
-        const el = document.querySelector(`[data-tab-count="${CSS.escape(t.scope)}"]`);
-        if (el && el.textContent !== String(t.count)) { el.textContent = String(t.count); el.setAttribute("aria-label", `${t.count} need you`); }
-      }
+      const { tabs } = await r.json();
+      hand.write("tab counts", () => {
+        for (const t of tabs) {
+          const el = document.querySelector(`[data-tab-count="${CSS.escape(t.scope)}"]`);
+          if (el && el.textContent !== String(t.count)) { el.textContent = String(t.count); el.setAttribute("aria-label", `${t.count} need you`); }
+        }
+      });
     } catch (_) {}
   }
 
@@ -2184,11 +2004,12 @@
     if (!note) return;
     const over = (at) => at > 0 && now - at >= SAY_LOST_MS;
     const text = over(lost.stream) ? "Not connected. Trying again…" : over(lost.read) ? "Not up to date. Trying again…" : "";
-    if (!text || outdated) note.hidden = true;
-    else if (!note.hidden || now - wokeAt >= WAKE_MS) {
-      if (note.textContent !== text) note.textContent = text;
-      note.hidden = false;
-    }
+    const show = !!text && !outdated && (!note.hidden || now - wokeAt >= WAKE_MS);
+    if (note.hidden === !show && (!show || note.textContent === text)) return;
+    hand.write("connection note", () => {
+      if (show) note.textContent = text;
+      note.hidden = !show;
+    });
   }
   function setDown(d) {
     if (!d) {
@@ -2243,11 +2064,15 @@
     setupInbox();
     setupAttention();
     setupViews();
+    hand.start({ actions: "button.act, .row-act", more, perform, refused, byNumber, free: settle,
+      armsFirst: (p) => heldOnPhone(p.el) && twoTaps(p) && !p.armed,
+      holds: (p) => heldOnPhone(p.el) && (p.armed || !twoTaps(p)) });
     restoreDrafts();
+    showItem(shownId, true);
     restoreScroll();
     tick();
-    setInterval(() => tick(), 30000);
-    setInterval(() => { settle(); sayLost(); }, 1000);
+    setInterval(tick, 30000);
+    setInterval(sayLost, 1000);
     if ($("#tabs")) setInterval(tabCounts, 30000);
     const rb = $("#reload");
     if (rb) rb.onclick = reload;

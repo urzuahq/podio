@@ -122,12 +122,13 @@ class Site {
     const line = await new Promise((ok, no) => { this.server.stdout.once("data", (d) => ok(String(d))); this.server.once("exit", () => no(new Error("the page server stopped"))); });
     this.inner = Number(JSON.parse(line.split("\n")[0]).listening.split(":").pop());
   }
-  /** Waits until the server's page has every card the store holds. */
+  /** Waits until the server's page has just the cards the store holds. */
   async built() {
-    const open = this.podio("todo", "list").length + this.podio("decision", "list").length;
+    const ids = (kind) => this.podio(kind, "list").map((x) => `${kind}:${x.id}`);
+    const want = [...ids("todo"), ...ids("decision")].sort().join();
     for (let i = 0; i < 200; i++) {
       const doc = await (await fetch(`http://127.0.0.1:${this.inner}${this.base}/cards.json`)).json();
-      if (doc.page?.cards?.length === open) return;
+      if ((doc.page?.cards || []).map((c) => c.subject).sort().join() === want) return;
       await sleep(50);
     }
     throw new Error("the server never drew every card");
@@ -135,6 +136,8 @@ class Site {
   async kill() { const gone = new Promise((r) => this.server.once("exit", r)); this.server.kill("SIGKILL"); await gone; }
   /** What the door does itself: `(request) => {status, body}`, or nothing to let it through. */
   answer = () => null;
+  /** Holds the answer to a request for a diff until it resolves. */
+  diff = null;
   slow = 0;
   pass(q, a) {
     const own = this.answer(q);
@@ -142,6 +145,7 @@ class Site {
     const headers = { ...q.headers, "tailscale-user-login": ME };
     const up = http.request({ host: "127.0.0.1", port: this.inner, path: q.url, method: q.method, headers }, (r) => {
       if (!(r.headers["content-type"] || "").startsWith("text/html")) {
+        if (q.url.startsWith("/diff") && this.diff) { this.diff.then(() => { a.writeHead(r.statusCode, r.headers); r.pipe(a); }); return; }
         setTimeout(() => { a.writeHead(r.statusCode, r.headers); r.on("error", () => a.destroy()).pipe(a); }, q.method === "POST" ? this.slow : 0);
         return;
       }
@@ -166,6 +170,219 @@ class Site {
     if (this.door) await this.shut();
     rmSync(this.dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
+}
+
+/** Runs in the page: presses made of the events a browser sends, all at once, for the moments a test
+ * can't hit from outside. `between` runs with the press down, and `after` once it is let go. */
+function handTools() {
+  const wait = async (f) => { if (f) await f(); };
+  window.__tap = async (x, y, { touch = false, between, after } = {}) => {
+    const at = () => document.elementFromPoint(x, y) || document.body, kind = touch ? "touch" : "mouse";
+    const send = (type, on, more = {}) => on.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, isPrimary: true, pointerType: kind, clientX: x, clientY: y, button: 0, ...more }));
+    const first = at();
+    const finger = (type, on) => { if (touch) { const t = new Touch({ identifier: 1, target: first, clientX: x, clientY: y }); first.dispatchEvent(new TouchEvent(type, { bubbles: true, cancelable: true, touches: on ? [t] : [], changedTouches: [t] })); } };
+    send("pointerdown", first);
+    finger("touchstart", true);
+    await wait(between);
+    const last = at();
+    send("pointerup", touch ? first : last);
+    finger("touchend", false);
+    await wait(after);
+    const on = at();
+    if (first === on || first.contains(on) || on.contains(first)) on.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail: 1, clientX: x, clientY: y }));
+  };
+  window.__pressKey = async (key, { between } = {}) => {
+    const e = document.activeElement, send = (type) => (document.activeElement || document.body).dispatchEvent(new KeyboardEvent(type, { key, bubbles: true, cancelable: true }));
+    if (send("keydown") && key === "Enter") e.click();
+    await wait(between);
+    if (send("keyup") && key === " ") e.click();
+  };
+}
+
+/** Runs in the page: presses every kind of button while every kind of change arrives, before the press,
+ * with it down, and between letting go and the click. The server's page is served from here, with one
+ * thing changed in it; what is sent is kept and answered with an error, so nothing settles. */
+async function grid({ a, d, m, other }) {
+  const $ = (s, e = document) => e.querySelector(s), sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
+  const real = window.fetch, posts = [];
+  let html = await (await real("/")).text(), who = await (await real("/whoami")).text(), n = 0;
+  const base = html, me = who;
+  window.fetch = async (u, o) => {
+    if (o && o.method === "POST") { posts.push({ path: String(u), body: JSON.parse(o.body) }); return new Response(JSON.stringify({ error: "kept by the test" }), { status: 500 }); }
+    if (u === "/") return new Response(html, { headers: { "content-type": "text/html" } });
+    if (u === "/whoami") return new Response(who);
+    return real(u, o);
+  };
+  // The hand's clock runs on by as much as the test says, so it needn't wait for a hand to be gone.
+  let skew = 0;
+  const now = performance.now.bind(performance);
+  performance.now = () => now() + skew;
+  const itemOf = (id) => $(`.detail-item[data-for*="todo:${id}@"], .detail-item[data-for*="decision:${id}@"]`);
+  const rowOf = (id) => $(`.uk-session[data-id*="todo:${id}@"], .uk-session[data-id*="decision:${id}@"]`);
+  const act = (id, action, reply) => [...itemOf(id).querySelectorAll(`button.act[data-action="${action}"]`)].find((b) => !b.dataset.free && (!reply || b.dataset.reply === reply));
+  const buttons = [
+    { name: "Done", open: a, at: () => act(a, "done") },
+    { name: "Not doing", open: a, at: () => act(a, "skip") },
+    { name: "a reply", open: d, at: () => act(d, "answer", "yes"), taps: 2 },
+    { name: "the reply beside it", open: d, at: () => act(d, "answer", "no"), taps: 2 },
+    { name: "Send", open: d, at: () => itemOf(d).querySelector("button.act[data-free]"), taps: 2, text: "free" },
+    { name: "Save note", open: a, at: () => act(a, "note"), text: "note" },
+    { name: "Merge", open: m, at: () => act(m, "merge"), taps: 2 },
+    { name: "Merge all", view: "#prs", open: m, at: () => $(".batch button.act"), taps: 2 },
+    { name: "a row's Done", open: a, at: () => rowOf(a).querySelector(".row-act"), taps: 2 },
+  ];
+  const each = (doc, sel, f) => { for (const e of doc.querySelectorAll(sel)) f(e); };
+  const reid = (doc) => { for (const id of new Set([...doc.querySelectorAll(".detail-item")].map((e) => e.dataset.for))) each(doc, "[data-for], [data-id], [data-card], [data-items]", (e) => { for (const k of ["for", "id", "card", "items"]) if (e.dataset[k]) e.dataset[k] = e.dataset[k].replace(id, id + "0"); }); };
+  const long = "It says more than it did, over more than one line of the card. ".repeat(6);
+  const changes = [
+    ["the headline", (doc) => { $(".headline", doc).textContent = long; }],
+    ["a section above", (doc) => $("#view-prs", doc).insertAdjacentHTML("beforebegin", '<section class="config-errors"><h2>Config errors</h2><ul><li>One</li><li>Two</li></ul></section>')],
+    ["a note", (doc) => each(doc, ".detail-item .meta", (e) => e.insertAdjacentHTML("afterend", `<div class="note muted">Note: ${long}</div>`))],
+    ["a longer title", (doc) => { reid(doc); each(doc, ".uk-session__title, .detail-item .title", (e) => e.append(" " + long)); }],
+    ["a longer reason", (doc) => { reid(doc); each(doc, ".detail-item .uk-prose", (e) => e.insertAdjacentHTML("beforeend", `<p>${long}</p>`)); }],
+    ["a link", (doc) => { reid(doc); each(doc, ".detail-item .meta", (e) => e.insertAdjacentHTML("afterend", '<p class="links"><a href="https://example.com/">A link</a></p>')); }],
+    ["a check going red", (doc) => each(doc, ".detail-item .actions", (e) => e.insertAdjacentHTML("beforebegin", '<div class="merge-error">Checks red: ci</div>'))],
+    ["other words on the button", (doc) => { reid(doc); each(doc, ".detail-item button.act", (e) => { e.textContent = "Now " + e.textContent; }); }],
+    ["a new row", (doc) => { const r = $(".uk-session", doc).cloneNode(true), i = $(".detail-item", doc).cloneNode(true); r.dataset.id = i.dataset.for = "todo:99@new"; r.dataset.since = "9999999999999"; i.id = "item-99"; $(".uk-section__rows", doc).prepend(r); $("#detail", doc).append(i); }],
+    ["a row going", (doc) => { each(doc, `.uk-session[data-id*="todo:${other}@"], .detail-item[data-for*="todo:${other}@"]`, (e) => e.remove()); }],
+    ["the Merge all bar going", (doc) => $(".batch", doc).remove()],
+    ["the sign-in box", () => { who = JSON.stringify({ ...JSON.parse(me), first_enrollment: true, session: JSON.parse(me).session, notify_tool_offered: null, github: null, passkeys: [], auth_required: false }); }],
+  ];
+  const settle = () => sleep(12);
+  const bring = async (change) => {
+    const doc = new DOMParser().parseFromString(base, "text/html");
+    who = me;
+    change(doc);
+    doc.body.dataset.version = "v" + ++n;
+    html = "<!doctype html>" + doc.documentElement.outerHTML;
+    window.dispatchEvent(new Event("focus"));
+    for (let i = 0; i < 80 && document.body.dataset.version !== "v" + n; i++) await sleep(5);
+    await settle();
+  };
+  const quiet = async () => {
+    document.documentElement.dispatchEvent(new PointerEvent("pointerleave"));
+    if (document.activeElement) document.activeElement.blur();
+    skew += 60000;
+    await settle();
+  };
+  const said = () => $("#notices").textContent;
+  const hover = (x, y) => (document.elementFromPoint(x, y) || document.body).dispatchEvent(new PointerEvent("pointermove", { bubbles: true, pointerType: "mouse", clientX: x, clientY: y }));
+  const middle = (e) => { const r = e.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; };
+  async function one(b, [what, change], when, input) {
+    await quiet();
+    await bring(() => {});
+    await quiet();
+    if (location.hash !== (b.view || "#needs")) { location.hash = b.view || "#needs"; await settle(); }
+    rowOf(b.open).querySelector(".uk-session__title").click();
+    await settle();
+    __mine();
+    for (const x of document.querySelectorAll("#notices button")) x.click();
+    for (const t of document.querySelectorAll(".detail-item textarea")) t.value = "";
+    const name = [b.name, what, when, input].join(", "), wrong = [];
+    if (b.text) {
+      const t = itemOf(b.open).querySelector(`textarea[data-field=${b.text}]`);
+      __mine();
+      t.closest("details").open = true;
+      t.focus();
+      t.value = "typed";
+      t.dispatchEvent(new Event("input", { bubbles: true }));
+      __mine();
+    }
+    const e = b.at();
+    e.scrollIntoView({ block: "center" });
+    await quiet();
+    let [x, y] = middle(e);
+    const press = async (more) => (input === "hold" ? __tap(x, y, { touch: true, between: async () => { await (more && more.between && more.between()); await sleep(e.dataset.state === "armed" ? 660 : 0); }, after: more && more.after }) : input === "key" ? (e.focus(), __pressKey("Enter", more)) : __tap(x, y, { touch: input === "touch", ...more }));
+    if (b.taps === 2) {
+      if (input === "mouse") hover(x, y);
+      await press();
+      await settle();
+      if (e.dataset.state !== "armed") return { wrong: [name + ": the first press didn't arm it: " + said()] };
+      [x, y] = middle(e);
+    }
+    posts.length = 0;
+    if (input === "mouse") hover(x, y);
+    if (input === "key") e.focus();
+    const loose = input === "touch" || input === "hold";
+    // Its middle: the kit draws a pressed button a little smaller.
+    const [cx, cy] = middle(e), stays = (moment) => {
+      const [nx, ny] = middle(e);
+      if (!e.isConnected || Math.abs(nx - cx) > 1 || Math.abs(ny - cy) > 1) wrong.push(`${name}: it moved ${moment}, by ${Math.round(nx - cx)}, ${Math.round(ny - cy)} px${e.isConnected ? "" : ", and is gone"}`);
+    };
+    let shown = null;
+    const read = (on) => (on ? JSON.stringify({ ...on.dataset }) + on.textContent.trim() : "");
+    const look = () => { const on = input === "key" ? document.activeElement : document.elementFromPoint(x, y); shown = on && on.closest("button.act, .row-act"); };
+    if (when === "before") {
+      await bring(change);
+      if (!loose) stays("before the press");
+      look();
+      await press();
+    } else {
+      look();
+      await press({ between: when === "down" ? async () => { await bring(change); stays("under the press"); } : null, after: when === "up" ? async () => { await bring(change); stays("before the click"); } : null });
+    }
+    await settle();
+    const sent = posts.filter((p) => !p.path.startsWith("/auth"));
+    if (sent.length > 1) wrong.push(`${name}: sent ${sent.length} times`);
+    if (!sent.length) {
+      const armedOnly = b.taps === 2 && e.dataset.state === "armed";
+      if (!said()) wrong.push(`${name}: nothing was sent and nothing was said${armedOnly ? ", and it is still armed" : ""}`);
+      if ($("button[data-state=armed]")) wrong.push(`${name}: a refused press left a button armed`);
+    } else {
+      const { body } = sent[0], on = b.want;
+      if (on && JSON.stringify(body) !== on) wrong.push(`${name}: sent ${JSON.stringify(body)}, not ${on}`);
+      else if (!on) b.want = JSON.stringify(body);
+      if (when === "before" && loose && shown !== e) wrong.push(`${name}: another button was under the finger, and it was sent`);
+    }
+    return { wrong, sent: sent.length, refused: sent.length ? 0 : 1 };
+  }
+  window.__grid = {
+    buttons, changes,
+    async run(i, input) {
+      const all = { wrong: [], sent: 0, refused: 0 }, b = buttons[i];
+      // What it sends when nothing changes is what it says.
+      b.want = null;
+      await one(b, ["nothing", () => {}], "before", input);
+      if (!b.want) all.wrong.push(`${b.name}, ${input}: sent nothing with nothing changed: ${said()}`);
+      for (const change of changes) for (const when of input === "hold" ? ["before", "down"] : ["before", "down", "up"]) {
+        const r = await one(b, change, when, input);
+        all.wrong.push(...r.wrong);
+        all.sent += r.sent || 0;
+        all.refused += r.refused || 0;
+      }
+      return all;
+    },
+  };
+  return true;
+}
+
+/** Runs in the page: writes down every change to it that didn't go through its gate. What the person
+ * did a moment before is theirs, and what the kit marks on its own elements moves nothing. */
+function watchGate() {
+  let depth = 0, input = 0, on = null;
+  const found = window.__bypassed = [];
+  const LOOKS = /^(aria-|data-|title$|tabindex$|id$|role$|disabled$)/;
+  const note = (records) => {
+    if (Date.now() - input < 100) return;
+    for (const r of records) {
+      const e = r.target.nodeType === 1 ? r.target : r.target.parentElement;
+      if (!e || e.closest("#notices, uk-undo-bar, .uk-palette__empty, uk-count-header, .uk-session-list__empty") || (r.type === "attributes" && LOOKS.test(r.attributeName))) continue;
+      if (r.attributeName === "style" && e.matches(".uk-hold") && [...e.style].every((k) => k === "--uk-hold-progress")) continue;
+      const nodes = [...r.addedNodes, ...r.removedNodes];
+      if (nodes.length && nodes.every((n) => n.nodeType === 1 && (n.hidden || n.matches(".uk-session") || n.matches(".uk-session__digit, .uk-session__more, .uk-sr-only")))) continue;
+      found.push([r.type, r.attributeName || "", e.localName + "." + e.className, (e.textContent || "").slice(0, 40)].join(" "));
+    }
+  };
+  for (const ev of ["pointerdown", "pointerup", "click", "keydown", "keyup", "input", "toggle", "hashchange", "touchend"]) addEventListener(ev, () => { input = Date.now(); }, true);
+  window.__mine = () => { input = Date.now(); };
+  addEventListener("load", () => setTimeout(() => {
+    on = new MutationObserver(note);
+    on.observe(document.body, { subtree: true, childList: true, characterData: true, attributes: true });
+  }, 1500));
+  window.podioGateWatch = {
+    enter() { if (!depth++ && on) note(on.takeRecords()); },
+    leave() { if (!--depth && on) on.takeRecords(); },
+  };
 }
 
 /** One tab, driven over the DevTools protocol. */
@@ -204,6 +421,7 @@ class Tab {
       if (d.method === "Runtime.consoleAPICalled" && d.params.type === "error") t.errors.push(d.params.args.map((a) => a.description || a.value).join(" "));
     });
     for (const d of ["Page", "Runtime", "DOM"]) await t.send(d + ".enable");
+    await t.send("Page.addScriptToEvaluateOnNewDocument", { source: `(${watchGate})(); (${handTools})()` });
     await t.send("WebAuthn.enable");
     t.auth = (await t.send("WebAuthn.addVirtualAuthenticator", { options: {
       protocol: "ctap2", transport: "internal", hasResidentKey: true, hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true,
@@ -252,11 +470,19 @@ class Tab {
     }
   }
   at(sel) { return this.ev(`(() => { const e = ${sel}; e.scrollIntoViewIfNeeded(); const r = e.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; })()`); }
+  /** Presses `sel` as a hand does: it goes there first, and comes down once the button is where it
+   * looked. A press sent to where it was before an update is a press beside it. */
   async down(sel) {
-    const [x, y] = await this.at(sel);
+    let [x, y] = await this.at(sel);
+    for (let i = 0; i < 20; i++) {
+      if (!this.phone) await this.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
+      await this.ev("new Promise((ok) => requestAnimationFrame(() => requestAnimationFrame(() => ok(true))))");
+      const [nx, ny] = await this.at(sel);
+      if (Math.abs(nx - x) < 1 && Math.abs(ny - y) < 1) break;
+      [x, y] = [nx, ny];
+    }
     this.point = [x, y];
     if (this.phone) return this.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y }] });
-    await this.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
     return this.send("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: 1 });
   }
   async up() {
@@ -456,20 +682,21 @@ const CASES = {
     await tab.shot("came-in-around-a-resting-pointer-desktop");
     await tab.click(done);
     await actedOnce(tab, id, "at rest");
-    // A header that grows, with the pointer on a row's button at the top of the page.
+    // A section that comes in above the list, with the pointer on a row's button.
     const b = site.todo("Another one"), act = row(b) + ".querySelector('.row-act')";
     await showItem(site, tab, b);
     const [rx, ry] = await tab.at(act);
     await watchPlace(tab, act);
     await move(tab, rx, ry);
-    site.rewrite = (h) => h.replace(/(<h1 class="headline">)[^<]*/, "$1" + "A long headline that wraps over several lines of the page. ".repeat(8));
+    site.rewrite = (h) => h.replace('<div class="view" id="view-prs"', '<section class="config-errors"><h2>Config errors</h2><ul><li>One</li><li>Two</li><li>Three</li></ul></section>$&');
     site.todo("Something to read the page again for");
     await sleep(5000);
-    await keptPlace(tab, "headline, held");
-    await tab.until("document.querySelector('.headline').textContent.includes('several lines')", "the headline, though the pointer stays", 10000);
+    await keptPlace(tab, "a section above, held");
+    assert.ok(!(await tab.ev("!!document.querySelector('.config-errors')")));
+    await tab.until("!!document.querySelector('.config-errors')", "the section, though the pointer stays", 12000);
     await sleep(500);
-    await keptPlace(tab, "headline, at rest");
-    await tab.shot("headline-around-a-resting-pointer-desktop");
+    await keptPlace(tab, "a section above, at rest");
+    await tab.shot("section-around-a-resting-pointer-desktop");
     // What would move a button sideways can't be made up for by scrolling: it waits, and says so.
     const d = decision(site, "Ship it?"), no = `[...${item(d)}.querySelectorAll('button.act[data-reply]')].find((x) => x.dataset.reply === "no")`;
     await tab.ev("sessionStorage.clear()");
@@ -508,6 +735,250 @@ const CASES = {
     await sleep(300);
     await keptPlace(tab, "the sign-in box, at rest");
     assert.equal(await tab.ev("document.querySelectorAll('#auth .uk-btn--primary').length"), 1, "drawn once");
+  },
+
+  async "every button, whatever changes and whenever: it stays put, and sends what it said when it was pressed, or nothing"(site, tab) {
+    const other = site.todo("Another task"), a = site.todo("First task"), d = decision(site, "Ship it?");
+    const [m] = [7, 8].map((k) => site.todo(`Merge o/r#${k}`, "--merge", `https://github.com/o/r/pull/${k}@${HEAD}`));
+    await signIn(site, tab);
+    await tab.go(site.origin + "/#prs");
+    await tab.until(`!!${button(m, "merge")} && !!document.querySelector(".batch")`, "the merge buttons");
+    await tab.ev(`(${grid})(${JSON.stringify({ a, d, m, other })})`);
+    const sizes = await tab.ev("[__grid.buttons.length, __grid.changes.length]");
+    let sent = 0, refused = 0;
+    const wrong = [];
+    for (const input of ["mouse", "touch", "key"]) for (let b = 0; b < sizes[0]; b++) {
+      const r = await tab.ev(`__grid.run(${b}, "${input}")`);
+      wrong.push(...r.wrong);
+      sent += r.sent;
+      refused += r.refused;
+    }
+    // On a phone a risky button is held, and the hold is the press.
+    await tab.size(true);
+    await sleep(300);
+    const held = await tab.ev(`__grid.run(__grid.buttons.findIndex((b) => b.name === "Merge"), "hold")`);
+    wrong.push(...held.wrong);
+    assert.ok(held.sent > 5, `a hold sends: ${held.sent}`);
+    assert.deepEqual(wrong, []);
+    assert.ok(sent > 50 && refused > 50, `both happen: ${sent} sent, ${refused} refused`);
+    console.log(`     ${sent} presses sent what they said, ${refused} were refused and said so`);
+  },
+
+  async "an answer begun in an empty box is asked about when the question changes under it"(site, tab) {
+    const d = decision(site, "Which region do we delete?");
+    await signIn(site, tab);
+    for (const phone of [false, true]) {
+      await tab.size(phone);
+      site.podio("decision", "set", String(d), "--title", "Which region do we delete?");
+      await tab.ev("sessionStorage.clear()");
+      await tab.go(site.origin + "/#needs");
+      await tab.until(`${item(d)}.textContent.includes("do we delete")`);
+      await tab.click(row(d) + ".querySelector('.uk-session__title')");
+      await sleep(400);
+      await tab.click(item(d) + ".querySelector('details.free summary')");
+      const box = item(d) + ".querySelector('textarea[data-field=free]')", send = item(d) + ".querySelector('button.act[data-free]')";
+      await tab.click(box);
+      if (!phone) await tab.away();
+      site.podio("decision", "set", String(d), "--title", "Which region is production?");
+      await tab.until(`${item(d)}.textContent.includes("is production?")`, "the new question");
+      await tab.until("document.querySelector('.detail__pos').textContent.includes('changed since you wrote')", "a line that says so, before anything is typed");
+      await tab.type("eu-west, all of it");
+      await sleep(900);
+      await tab.click(send);
+      await tab.until(`${item(d)}.querySelector('.result').textContent === "The question changed. Check your answer still fits, then send."`, "asked first");
+      await tab.click(send);
+      await sleep(500);
+      assert.equal(site.podio("decision", "list").length, 1, "one press after being asked only arms it");
+    }
+    // The sign is there after a reload, and stays while the text is written again.
+    await tab.size(false);
+    site.podio("decision", "set", String(d), "--title", "Which region is idle?");
+    await tab.go(site.origin + "/#needs");
+    await tab.until(`${item(d)}.textContent.includes("is idle?")`);
+    await tab.until("document.querySelector('.detail__pos').textContent.includes('changed since you wrote')", "the sign after a reload");
+    await tab.click(item(d) + ".querySelector('textarea[data-field=free]')");
+    await tab.ev("document.activeElement.select()");
+    await tab.type("something else");
+    assert.ok(await tab.ev("document.querySelector('.detail__pos').textContent.includes('changed since you wrote')"), "it is said until it is confirmed");
+    await sleep(900);
+    await tab.click(item(d) + ".querySelector('button.act[data-free]')");
+    await tab.until("!document.querySelector('.detail__pos').textContent.includes('changed since you wrote')", "and no longer");
+    assert.equal(site.podio("decision", "list").length, 1);
+  },
+
+  async "a change above the card puts no other button under the hand"(site, tab) {
+    const long = (n) => `${n}, and here is all that has to be said about it so that the reply takes a line of its own`;
+    const d = site.podio("decision", "add", "--title", "Which one?", "--what", "It asks.", "--why", "Why.", "--recommend", "Neither", "--reply", long("First"), "--reply", long("Second")).id;
+    const [t1, t2] = [site.todo("Task one"), site.todo("Task two")];
+    await signIn(site, tab);
+    const above = (on) => { site.rewrite = on ? (h) => h.replace('<div class="view" id="view-prs"', '<section class="config-errors"><h2>Config errors</h2><ul><li>One</li></ul></section>$&') : (h) => h; };
+    let n = 0;
+    const again = () => site.podio("note", "again " + ++n);
+    // A mouse on the second reply.
+    await tab.go(site.origin + "/#needs");
+    await tab.click(row(d) + ".querySelector('.uk-session__title')");
+    await sleep(1000);
+    const second = `[...${item(d)}.querySelectorAll('button.act[data-reply]')][1]`, [x, y] = await tab.at(second);
+    await watchPlace(tab, second);
+    await move(tab, x, y);
+    above(true);
+    site.podio("todo", "set", String(t1), "Task one, reworded");
+    await sleep(2500);
+    const press = async () => { for (const type of ["mousePressed", "mouseReleased"]) await tab.send("Input.dispatchMouseEvent", { type, x, y, button: "left", clickCount: 1 }); };
+    await press();
+    await sleep(300);
+    await press();
+    await tab.until(`!${row(d)} || ${row(d)}.dataset.acted !== undefined`, "the reply that was aimed at");
+    const answer = JSON.stringify(site.podio("decision", "list", "--all").find((q) => q.id === d).answer);
+    assert.ok(answer.includes("Second") && !answer.includes("First"), answer);
+    // A finger aiming at task two's row as the same comes in above: it may move, but the tap counts for nothing else.
+    await tab.size(true);
+    above(false);
+    await tab.go(site.origin + "/#needs");
+    await sleep(500);
+    for (const wait of [30, 200, 450]) {
+      const act = row(t2) + ".querySelector('.row-act')", [tx, ty] = await tab.at(act);
+      await tab.ev(`window.__hit = false; new MutationObserver((_, o) => { if (!document.querySelector(".config-errors")) return; o.disconnect(); setTimeout(async () => { await __tap(${tx}, ${ty}, { touch: true }); __hit = true; }, ${wait}); }).observe(document.body, { subtree: true, childList: true }); true`);
+      above(true);
+      site.podio("decision", "add", "--title", `Another ${wait}?`, "--what", "It asks.", "--why", "Why.", "--recommend", "yes", "--reply", "yes", "--reply", "no");
+      await tab.until("__hit");
+      await sleep(200);
+      assert.ok(await tab.ev("!document.querySelector('[data-state=armed]')"), `${wait} ms: nothing is armed`);
+      assert.ok(await tab.ev("/nothing was sent/.test(document.querySelector('#notices').textContent)"), `${wait} ms: it says so`);
+      above(false);
+      await tab.ev("sessionStorage.clear()");
+      await tab.go(site.origin + "/#needs");
+      await sleep(500);
+    }
+    assert.equal(site.podio("todo", "list").length, 2);
+  },
+
+  async "the Merge all bar coming or going never moves Merge from under the pointer"(site, tab) {
+    const m = site.todo("Merge o/r#7", "--merge", `https://github.com/o/r/pull/7@${HEAD}`);
+    await signIn(site, tab);
+    await tab.go(site.origin + "/#prs");
+    const merge = button(m, "merge");
+    await tab.until(`!!${merge} && !${merge}.disabled`);
+    await sleep(1000);
+    const [x, y] = await tab.at(merge);
+    await watchPlace(tab, merge);
+    await move(tab, x, y);
+    site.todo("Merge o/r#8", "--merge", `https://github.com/o/r/pull/8@${HEAD}`);
+    await sleep(4000);
+    await keptPlace(tab, "the bar held");
+    await tab.click(merge);
+    assert.equal(await tab.ev(`${merge}.dataset.state`), "armed", "the press isn't lost");
+    await keptPlace(tab, "and through the press");
+    await tab.away();
+    await tab.until("!!document.querySelector('.batch')", "the bar, once the pointer is away");
+  },
+
+  async "on a phone, Not doing is never recorded as Done"(site, tab) {
+    await signIn(site, (site.todo("The first one"), tab));
+    await tab.size(true);
+    // The change comes first, then the finger, held for a while: as long as the eye takes, and longer.
+    for (const [wait, hold] of [[50, 200], [100, 500], [300, 250], [400, 120]]) {
+      const id = site.todo(`Aimed at ${wait}, ${hold}`), skip = button(id, "skip");
+      await showItem(site, tab, id);
+      const [x, y] = await tab.at(skip);
+      await tab.ev(`window.__done = false; window.__sent = []; const real = window.fetch; window.fetch = (u, o) => { if (o && o.method === "POST" && !window.__other) __sent.push(JSON.parse(o.body).action); return real(u, o); };
+        new MutationObserver((_, o) => { if (!${item(id)}?.querySelector(".note")) return; o.disconnect(); setTimeout(async () => { await __tap(${x}, ${y}, { touch: true, between: () => new Promise((ok) => setTimeout(ok, ${hold})) }); __done = true; }, ${wait}); }).observe(document.body, { subtree: true, childList: true }); true`);
+      await noteFromElsewhere(tab, id, "a note that takes two lines ".repeat(3));
+      await tab.until("__done", "the tap");
+      await sleep(400);
+      assert.ok(!(await tab.ev("__sent")).includes("done"), `${wait} ms after, held ${hold} ms: Done was recorded`);
+      assert.ok(await tab.ev("/just changed|nothing was sent/.test(document.querySelector('#notices').textContent)"), "and it says so");
+      site.podio("todo", "done", String(id));
+    }
+  },
+
+  async "look again is true: the new version is there when the page says it"(site, tab) {
+    const d = decision(site, "Ship it?"), no = `[...${item(d)}.querySelectorAll('button.act[data-reply]')].find((x) => x.dataset.reply === "no")`;
+    await signIn(site, tab);
+    await tab.go(site.origin + "/#needs");
+    await tab.until(`!${no}.disabled`);
+    // Pressed once and left to go back, with the pointer and focus still on it.
+    await tab.click(no);
+    assert.equal(await tab.ev(`${no}.dataset.state`), "armed");
+    await sleep(500);
+    site.podio("decision", "set", String(d), "--reply", "yes", "--reply", "later");
+    await tab.until(`!${no} || ${no}.dataset.state !== "armed"`, "it stops waiting", 20000);
+    if (await tab.ev(`!!${no}`)) {
+      const [x, y] = await tab.at(no);
+      for (const type of ["mousePressed", "mouseReleased"]) await tab.send("Input.dispatchMouseEvent", { type, x, y, button: "left", clickCount: 1 });
+      await tab.until("document.querySelector('#notices').textContent.includes('Look again')");
+    }
+    assert.ok(await tab.ev(`!${no} && ${item(d)}.textContent.includes("later")`), "the new replies are on the screen by then");
+    assert.equal(site.podio("decision", "list").length, 1);
+  },
+
+  async "on a phone a refused tap leaves nothing armed"(site, tab) {
+    site.pr(HEAD, "REVIEW_REQUIRED");
+    const m = site.todo("Merge o/r#7", "--merge", `https://github.com/o/r/pull/7@${HEAD}`);
+    site.podio("config", "page.github_every=1s");
+    await signIn(site, tab);
+    await tab.size(true);
+    const both = `${item(m)}.querySelector('button.act[data-action=approve-merge], button.act[data-action=merge]:not([data-override])')`;
+    for (const [to, action, was] of [["APPROVED", "merge", "approve-merge"], ["REVIEW_REQUIRED", "approve-merge", "merge"]]) {
+      await tab.ev("sessionStorage.clear()");
+      await tab.go(site.origin + "/#needs");
+      await tab.until(`${both}?.dataset.action === "${was}"`, was, 40000);
+      await tab.click(row(m) + ".querySelector('.uk-session__title')");
+      await tab.until(`!${both}.disabled`);
+      await sleep(1000);
+      const [x, y] = await tab.at(both);
+      await tab.ev(`window.__done = false; new MutationObserver((_, o) => { if (${both}?.dataset.action !== "${action}") return; o.disconnect(); setTimeout(async () => { await __tap(${x}, ${y}, { touch: true }); __done = true; }, 60); }).observe(document.body, { subtree: true, childList: true }); true`);
+      site.pr(HEAD, to);
+      await tab.until("__done", `${action} under the finger`, 60000);
+      assert.ok(await tab.ev("!document.querySelector('[data-state=armed]') && !/Hold to send/.test(document.querySelector('.detail').textContent)"), "nothing is armed");
+      assert.ok(await tab.ev("document.querySelector('#notices').textContent.includes('nothing was sent')"));
+    }
+  },
+
+  async "the diff loading moves nothing"(site, tab) {
+    const m = site.todo("Merge o/r#7", "--merge", `https://github.com/o/r/pull/7@${HEAD}`), merge = button(m, "merge");
+    await signIn(site, tab);
+    for (const phone of [false, true]) {
+      await tab.size(phone);
+      await tab.go(site.origin + "/#needs");
+      await tab.until(`!!${merge} && !${merge}.disabled`);
+      await tab.click(row(m) + ".querySelector('.uk-session__title')");
+      await sleep(500);
+      let open;
+      site.diff = new Promise((ok) => { open = ok; });
+      await tab.click(item(m) + ".querySelector('details.diff summary')");
+      await tab.until(`${item(m)}.querySelector(".diffbox").textContent.includes("Loading")`);
+      await watchPlace(tab, merge);
+      open();
+      await tab.until(`${item(m)}.querySelector(".diffbox").textContent.includes("a line")`, "the diff");
+      await sleep(300);
+      await keptPlace(tab, "the diff loading");
+      await tab.shot(`diff-loaded-${phone ? "phone" : "desktop"}`);
+      site.diff = null;
+    }
+  },
+
+  async "a press on a button that has just gone out of use says so"(site, tab) {
+    const a = site.todo("First task"), done = button(a, "done");
+    await signIn(site, tab);
+    await tab.size(true);
+    await showItem(site, tab, a);
+    const [x, y] = await tab.at(done), me = await tab.ev("(async () => (await fetch('/whoami')).json())()");
+    site.answer = (q) => (q.url === "/whoami" ? { status: 200, body: { ...me, can_answer: false } } : null);
+    await tab.ev(`window.dispatchEvent(new Event("focus")); true`);
+    await tab.until(`${done}.disabled`);
+    await tab.ev(`__tap(${x}, ${y}, { touch: true })`);
+    await tab.until("/nothing was sent|isn't available/.test(document.querySelector('#notices').textContent)", "a word about it", 3000);
+  },
+
+  async "a change that goes around the gate is noticed"(site, tab) {
+    site.todo("First task");
+    await tab.go(site.origin + "/#needs");
+    await sleep(2000);
+    assert.deepEqual(await tab.ev("__bypassed"), []);
+    await tab.ev("setTimeout(() => { document.querySelector('.headline').textContent = 'Written by the way'; }, 0), true");
+    await tab.until("__bypassed.length === 1", "the change that no gate knew of");
+    await tab.ev("__bypassed.length = 0");
   },
 
   async "a new row never moves the row button under the pointer"(site, tab) {
@@ -723,7 +1194,7 @@ const CASES = {
     assert.equal(site.podio("decision", "list").length, 1, "the answer wasn't recorded");
     await tab.shot("changed-while-armed-desktop");
     // A press held down while its card changes.
-    await sleep(600);
+    await sleep(900);
     await tab.down(button(d, "answer"));
     site.podio("decision", "set", String(d), "--what", "A third question.");
     site.podio("todo", "set", String(a), "First task, again");
@@ -807,16 +1278,10 @@ const CASES = {
     site.podio("todo", "set", String(b), "Second task, reworded");
     while (site.pages === reads) await sleep(20);
     await sleep(300);
-    // The button is let go only after the server's page has dropped the card.
     await tab.click(button(a, "done"));
-    await tab.ev(`${item(a)}.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }))`);
     await tab.until(`${row(a)} && ${row(a)}.dataset.acted !== undefined`, "the row at once, before any page is read");
     site.gate = null;
     open();
-    await site.built();
-    await sleep(1500);
-    assert.ok(await tab.ev(`${row(a)}.dataset.acted !== undefined && ${row(a)}.dataset.gone === undefined`), "it waits for the press to end");
-    await tab.ev(`document.dispatchEvent(new PointerEvent("pointerup", { bubbles: true }))`);
     await tab.until(`!${row(a)}`);
     await tab.until(`!${item(b)}.hidden && ${row(b)}.textContent.includes("reworded")`, "the next one opens");
     await sleep(1000);
@@ -833,7 +1298,7 @@ const CASES = {
     await tab.mark();
     site.podio("todo", "set", String(b), "Second task, reworded");
     await tab.until(`${row(b)}.textContent.includes("reworded")`, "one update");
-    await sleep(600);
+    await sleep(900);
     // The server knows of the change and the page doesn't yet.
     let open;
     const reads = site.pages;
@@ -841,7 +1306,7 @@ const CASES = {
     site.podio("todo", "set", String(a), "First task, reworded");
     while (site.pages === reads) await sleep(20);
     await tab.click(button(a, "done"));
-    await tab.until(`${item(a)}.querySelector(".result").textContent.includes("nothing was sent")`, "the refusal");
+    await tab.until(`${item(a)}.querySelector(".result").textContent.includes("nothing was sent. A newer version is waiting")`, "the refusal, true to what is on the screen");
     site.gate = null;
     open();
     await tab.until(`${item(a)}.textContent.includes("reworded")`, "the new version");
@@ -849,7 +1314,7 @@ const CASES = {
     await tab.until(`!!${row(c)}`, "a later update");
     assert.ok(await tab.ev("document.querySelector('#stale').hidden"));
     // Accepted, but the card never shows it: it is offered again, and nothing breaks.
-    await sleep(600);
+    await sleep(900);
     site.answer = (q) => (q.url === "/todo" ? { status: 200, body: { message: "ok" } } : null);
     await tab.click(button(a, "done"));
     await tab.until(`${row(a)}.dataset.acted !== undefined`);
@@ -879,7 +1344,7 @@ const CASES = {
     await tab.until(`${item(d)}.textContent.includes("Which region is production?")`, "the new question");
     assert.equal(await tab.ev("[document.activeElement.value, document.activeElement.selectionStart].join('|')"), "eu-west, all of it|3");
     await tab.until("document.querySelector('.detail__pos').textContent.includes('changed since you wrote')");
-    await sleep(600);
+    await sleep(900);
     await tab.click(send);
     await tab.until(`${said} === "The question changed. Check your answer still fits, then send."`);
     assert.ok(await tab.ev(`${send}.dataset.state !== "armed"`), "nothing is armed either");
@@ -888,13 +1353,13 @@ const CASES = {
     // Changed again after they confirmed: asked again. Then a real reload, which restores the text.
     site.podio("decision", "set", String(d), "--title", "Which region is staging?");
     await tab.until(`${item(d)}.textContent.includes("Which region is staging?")`);
-    await sleep(600);
+    await sleep(900);
     await tab.click(send);
     await tab.until(`${said}.startsWith("The question changed")`);
     site.podio("decision", "set", String(d), "--title", "Which region is idle?");
     await tab.go(site.origin + "/#needs");
     await tab.until(`${box}.value === "eu-west, all of it" && !${send}.disabled && ${item(d)}.textContent.includes("Which region is idle?")`, "the restored text, on the newest question");
-    await sleep(600);
+    await sleep(900);
     await tab.click(send);
     await tab.until(`${said}.startsWith("The question changed")`, "a restored text is asked about too");
     assert.equal(open(), 1);
@@ -906,13 +1371,13 @@ const CASES = {
     assert.ok(JSON.stringify(sent).includes("eu-west, all of it"));
     // A reason sent with Done is typed text too, from the row's own button as well.
     await tab.click(row(a) + ".querySelector('.uk-session__title')");
-    await sleep(600);
+    await sleep(900);
     await tab.click(item(a) + ".querySelector('textarea[data-field=reason]')");
     await tab.type("did it");
     await tab.away();
     site.podio("todo", "set", String(a), "Another task entirely");
     await tab.until(`${item(a)}.textContent.includes("Another task entirely")`);
-    await sleep(600);
+    await sleep(900);
     await tab.click(row(a) + ".querySelector('.row-act')");
     await tab.click(row(a) + ".querySelector('.row-act')");
     await tab.until(`${item(a)}.querySelector(".result").textContent.includes("Check what you wrote still fits")`);
@@ -929,7 +1394,7 @@ const CASES = {
     await tab.go(site.origin + "/#needs");
     await tab.until(`!!${button(a, "accept")} && /@.+:[0-9a-f]{64}:[0-9a-f]{40}$/.test(${item(a)}.dataset.for)`, "an id with a digest and a tip");
     await tab.click(row(a) + ".querySelector('.uk-session__title')");
-    await sleep(600);
+    await sleep(900);
     await tab.click(item(a) + ".querySelector('details.free summary')");
     await tab.click(item(a) + ".querySelector('textarea[data-field=note]')");
     await tab.type("check X");
@@ -939,7 +1404,7 @@ const CASES = {
     await tab.until(`${item(a)}.dataset.for.endsWith(":${tip}")`, "the new tip");
     assert.ok(await tab.ev(`!${item(a)}.hidden && ${row(a)}.getAttribute("aria-selected") === "true" && ${row(a)}.dataset.id === ${item(a)}.dataset.for && document.activeElement.value === "check X"`));
     await tab.same(`todo:${a}`, `todo:${b}`);
-    await sleep(600);
+    await sleep(900);
     const notes = () => JSON.stringify(site.podio("todo", "list").find((t) => t.id === a)).includes("check X");
     await tab.click(button(a, "note"));
     await tab.until(`${item(a)}.querySelector(".result").textContent.includes("Check what you wrote still fits")`);
@@ -948,7 +1413,7 @@ const CASES = {
     await tab.until(`${item(a)}.querySelector("textarea[data-field=note]").value === ""`, "the note goes through");
     assert.ok(notes());
     await tab.until(`!!${item(a)}.querySelector(".note")`, "the note on the card");
-    await sleep(600);
+    await sleep(900);
     await tab.click(button(a, "done"));
     await tab.until(`!${row(a)}`, "Done takes the id with its tip");
   },
@@ -971,6 +1436,8 @@ const CASES = {
     const said = "document.querySelector('#notices').textContent";
     await tab.until(`${said}.includes("not merged: the card changed; look again")`);
     assert.ok(await tab.ev(`${said}.includes("1 of 2 went through") && !/reload/i.test(${said})`), await tab.ev(said));
+    assert.ok(await tab.ev(`!!${all}`), "the button under the pointer stays while the pointer is on it");
+    await tab.away();
     await tab.until(`!${row(a)} && !!${row(b)} && !document.querySelector(".batch")`, "only the unchanged one is settled, and the bar goes");
     assert.ok(await tab.ev(`${said}.includes("look again")`), "what was refused is still said");
     await tab.shot("batch-with-a-changed-card-desktop");
@@ -990,16 +1457,16 @@ const CASES = {
     await tab.away();
     await tab.until(`!${b}.disabled`);
     await tab.mark();
-    await sleep(600);
+    await sleep(900);
     reword(7, m, "Merge something else");
     await tab.click(b);
     await tab.click(b);
     await tab.away();
-    await tab.until(`${result}.includes("not kept for merging: the card changed; look again")`, "the warning");
+    await tab.until(`${result}.includes("not kept for merging: the card changed. Look again.")`, "the warning");
     await tab.until(`${item(m)}.textContent.includes("Merge something else")`, "the new version");
     await sleep(1500);
     assert.ok(await tab.ev(`!${item(m)}.hidden && ${row(m)}.dataset.acted === undefined && ${row(m)}.dataset.gone === undefined && !${b}.disabled`), "the card stays open, and the page on it");
-    assert.ok(await tab.ev(`${result}.includes("look again") && ${notice}.includes("not kept for merging") && !/reload|nothing was sent/i.test(${notice})`), await tab.ev(notice));
+    assert.ok(await tab.ev(`${result}.includes("Look again") && ${notice}.includes("not kept for merging") && !/reload|nothing was sent/i.test(${notice})`), await tab.ev(notice));
     await tab.same(`todo:${m}`);
     await tab.shot("approved-but-not-kept-desktop");
     // The same in a batch: one goes through, the other is approved and stays.
@@ -1015,7 +1482,7 @@ const CASES = {
     // What the page says when a refusal comes after GitHub was asked.
     site.answer = (q) => (q.url === "/approve-merge" ? { status: 409, body: { error: "the card changed; reload the page", github_asked: true } } : null);
     await tab.click(row(n) + ".querySelector('.uk-session__title')");
-    await sleep(600);
+    await sleep(900);
     await tab.click(button(n, "approve-merge"));
     await tab.click(button(n, "approve-merge"));
     await tab.until(`${item(n)}.querySelector(".result").textContent.includes("GitHub may already have been asked")`);
@@ -1028,48 +1495,59 @@ const CASES = {
     await tab.go(site.origin + "/#needs");
     await tab.click(row(ids[2]) + ".querySelector('.uk-session__title')");
     await tab.until(`!${button(ids[2], "done")}.disabled`);
-    await sleep(600);
+    await sleep(900);
     site.slow = 1500;
     await tab.ev(`window.__posts = 0; const real = window.fetch; window.fetch = (u, o) => { if (o && o.method === "POST" && String(u).endsWith("/todo")) __posts++; return real(u, o); }; true`);
     const [x, y] = await tab.at(button(ids[2], "done"));
+    await tab.ev(`[window.__x, window.__y] = [${x}, ${y}]; window.__replied = window.__left = 0; new MutationObserver(() => { const r = ${row(ids[2])}; if (!__replied && r && r.dataset.acted !== undefined) __replied = performance.now(); if (__replied && !__left && ${item(ids[2])}?.hidden !== false) { __left = performance.now(); setTimeout(() => __tap(__x, __y), 100); } }).observe(document.body, { subtree: true, childList: true, attributes: true })`);
     await tab.click(button(ids[2], "done"));
-    // In the page, so a slow machine can't miss the moment.
-    await tab.ev(`new Promise((done) => { let seen = null, at = 0; const t = setInterval(() => {
-      const e = document.elementFromPoint(${x}, ${y}); if (e) e.click();
-      const shown = document.querySelector(".detail-item:not([hidden])");
-      if (${row(ids[2])} && ${row(ids[2])}.dataset.acted !== undefined && !at) { at = performance.now(); window.__replied = at; }
-      if (at && !seen && shown !== ${item(ids[2])}) { seen = performance.now(); window.__stayed = seen - at; }
-      if (seen && performance.now() - seen > 300) { clearInterval(t); done(true); }
-    }, 25); })`);
-    assert.ok(await tab.ev("window.__stayed >= 700"), "the settled card stays until the page moves on");
+    // The same spot again and again, as someone does who thinks the first one was lost.
+    for (const end = Date.now() + 4500; Date.now() < end; await sleep(180)) {
+      for (const type of ["mousePressed", "mouseReleased"]) await tab.send("Input.dispatchMouseEvent", { type, x, y, button: "left", clickCount: 1 });
+    }
+    assert.equal(await tab.ev("__posts"), 1, "while they press on");
+    assert.equal(await tab.ev("__left"), 0, "the settled card stays under a hand that goes on pressing");
+    await tab.until("__left > 0", "the page moves on once they stop");
+    // One more, a moment after another card has come up there, is made in the page.
     await sleep(1000);
+    assert.ok(await tab.ev("document.querySelector('#notices').textContent.includes('changed just before you pressed it')"));
     assert.equal(await tab.ev("__posts"), 1);
     assert.equal(site.podio("todo", "list").length, 4);
   },
 
-  async "a key pressed as the card changes does nothing but say so"(site, tab) {
+  async "a key let go on a button that changed under it does nothing but say so"(site, tab) {
     const a = site.todo("First task"), d = decision(site, "Ship it?");
     await signIn(site, tab);
     await tab.go(site.origin + "/#needs");
-    await tab.click(row(a) + ".querySelector('.uk-session__title')");
-    await tab.away();
-    await tab.until(`!${button(a, "done")}.disabled`);
-    await sleep(600);
-    // A click with no pointer behind it is what Enter and Space make.
-    const when = (id, act) => tab.ev(`${button(id, id === a ? "done" : "answer")}.focus(); window.__hit = false; new MutationObserver((_, o) => { if (${item(id)}.textContent.includes("reworded")) { o.disconnect(); ${act}; __hit = true; } }).observe(${item(id)}, { subtree: true, childList: true, characterData: true }); true`);
-    await when(a, "document.activeElement.click()");
-    site.podio("todo", "set", String(a), "First task, reworded");
-    await tab.until("__hit");
-    await sleep(1500);
-    assert.equal(site.podio("todo", "list").length, 1, "the new text wasn't settled by a key meant for the old");
-    assert.ok(await tab.ev("document.querySelector('#notices').textContent.includes('just changed')"));
+    const key = (type, k) => tab.send("Input.dispatchKeyEvent", { type, key: k, code: k === "1" ? "Digit1" : k === " " ? "Space" : k, windowsVirtualKeyCode: k === "1" ? 49 : k === " " ? 32 : 13, ...(type === "keyDown" ? { text: k === "Enter" ? "\r" : k } : {}) });
+    const said = "document.querySelector('#notices').textContent.includes('nothing was sent. Look again.')";
+    for (const k of ["Enter", " "]) {
+      await tab.click(row(a) + ".querySelector('.uk-session__title')");
+      await tab.away();
+      await tab.until(`!${button(a, "done")}.disabled`);
+      await sleep(1000);
+      await tab.ev(`${button(a, "done")}.focus()`);
+      await key("keyDown", k);
+      site.podio("todo", "set", String(a), `First task, reworded for ${k === " " ? "Space" : k}`);
+      await sleep(2000);
+      assert.ok(!(await tab.ev(`${item(a)}.textContent.includes("reworded for ${k === " " ? "Space" : k}")`)), "nothing changes under the press");
+      await key("keyUp", k);
+      await tab.until(said, `the refusal: ${k}`);
+      assert.ok(await tab.ev(`${item(a)}.textContent.includes("reworded for ${k === " " ? "Space" : k}")`), "look again, and there it is");
+      assert.equal(site.podio("todo", "list").length, 1);
+      await tab.ev("document.querySelector('#notices .uk-btn[aria-label=Dismiss]').click()");
+      await tab.until(`!(${said})`);
+    }
     await tab.click(row(d) + ".querySelector('.uk-session__title')");
     await tab.away();
-    await sleep(600);
-    await when(d, `document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "1", bubbles: true, cancelable: true }))`);
+    await sleep(1000);
+    await key("keyDown", "1");
     site.podio("decision", "set", String(d), "--what", "It was reworded.");
-    await tab.until("__hit");
-    assert.ok(await tab.ev(`!${item(d)}.querySelector("[data-state=armed]")`), "nor does a number key arm");
+    await sleep(2000);
+    await key("keyUp", "1");
+    await tab.until(said, "the refusal of a number key");
+    assert.ok(await tab.ev(`!document.querySelector("[data-state=armed]") && ${item(d)}.textContent.includes("It was reworded")`), "nor does a number key arm");
+    assert.equal(site.podio("decision", "list").length, 1);
   },
 
   async "Done pressed as a note arrives from another tab acts or says why not"(site, tab) {
@@ -1086,12 +1564,12 @@ const CASES = {
       await tab.click(row(id) + ".querySelector('.uk-session__title')");
       await tab.away();
       await tab.until(`!${done}.disabled && !document.querySelector("#notices").textContent.trim()`);
-      await sleep(600);
+      await sleep(900);
       // Aimed before the note comes, whose line moves the button down.
       const [x, y] = await tab.at(done);
       if (keyed) await tab.ev(`${done}.focus()`);
       await tab.ev(`window.__came = false; new MutationObserver((_, o) => { if (!${item(id)}?.querySelector(".note")) return; o.disconnect(); __came = true;
-        if (${when === "as it shows"}) (${keyed} ? document.activeElement : document.elementFromPoint(${x}, ${y})).dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail: ${keyed ? 0 : 1}, clientX: ${x}, clientY: ${y} }));
+        if (${when === "as it shows"}) (${keyed} ? __pressKey("Enter") : __tap(${x}, ${y}));
       }).observe(${item(id)}, { subtree: true, childList: true }); true`);
       assert.equal(await note(id), 200);
       if (when !== "before it shows") await tab.until("__came", "the note");
@@ -1100,7 +1578,7 @@ const CASES = {
         if (!keyed) await tab.click(done);
         else for (const type of ["keyDown", "keyUp"]) await tab.send("Input.dispatchKeyEvent", { type, key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, ...(type === "keyDown" ? { text: "\r" } : {}) });
       }
-      const says = `/just changed|nothing was sent/.test(document.querySelector("#notices").textContent)`;
+      const says = `/changed just before|nothing was sent/.test(document.querySelector("#notices").textContent)`;
       await tab.until(`!${row(id)} || ${row(id)}.dataset.acted !== undefined || ${says}`, "an answer to the press: " + what, 8000);
       const said = await tab.ev(says);
       assert.equal(open(id), said, `it acts, or says why not: ${what}`);
@@ -1151,7 +1629,7 @@ const CASES = {
     assert.ok(await tab.ev(quiet));
     await tab.until(`!${button(a, "done")}.disabled`, "still signed in");
     await tab.click(row(a) + ".querySelector('.uk-session__title')");
-    await sleep(600);
+    await sleep(900);
     await tab.click(button(a, "done"));
     await tab.until(`!${row(a)}`, "an action from before the restart's page");
     await site.shut();
@@ -1189,7 +1667,7 @@ const CASES = {
     site.podio("todo", "set", String(a), "First task, reworded");
     const c = site.todo("Third task");
     await tab.until(`!!${row(c)} && ${row(a)}.textContent.includes("reworded")`);
-    await sleep(600);
+    await sleep(900);
     await tab.click(button(b, "done"));
     await tab.until(`!${row(b)}`);
     await tab.same(`t~todo:${a}`);
@@ -1229,6 +1707,7 @@ for (const [name, run] of Object.entries(CASES)) {
     await tab.size(false);
     await run(site, tab);
     assert.deepEqual(tab.errors, [], "errors in the page");
+    assert.deepEqual(await tab.ev("window.__bypassed || []"), [], "changes that went around the gate");
     console.log(`ok   ${name} (${((Date.now() - at) / 1000).toFixed(1)} s)`);
   } catch (e) {
     failed++;
