@@ -180,19 +180,37 @@ fn same(a: &Path, b: &Path) -> bool {
     real(a) == real(b)
 }
 
+/// Whether this shell's git reads the agents' config `file`.
+fn in_use(file: &Path) -> bool {
+    std::env::var_os("GIT_CONFIG_GLOBAL").is_some_and(|used| same(Path::new(&used), file))
+}
+
+/// What to say when the setting is there and this shell's git doesn't use the agents' config, so
+/// `check` has nothing to look at.
+pub(super) fn unchecked(setting: &str) -> Option<String> {
+    let (file, _) = parse(setting).filter(|(file, _)| !in_use(file))?;
+    let shown = file.display();
+    Some(format!(
+        "the agents' git login wasn't checked, since GIT_CONFIG_GLOBAL isn't {shown} in this shell: GIT_CONFIG_GLOBAL={shown} podio doctor"
+    ))
+}
+
 /// The check's name and, when it fails, the fix; None when nothing is set up to check, or this
 /// shell's git doesn't use the agents' config. The helper itself is never run.
 pub(super) fn check(sys: &dyn Sys, setting: &str) -> Option<(String, Option<String>)> {
     let (file, expected) = parse(setting)?;
-    let used = std::env::var_os("GIT_CONFIG_GLOBAL").map(PathBuf::from)?;
-    if !same(&used, file) {
+    if !in_use(file) {
         return None;
     }
+    let used = std::env::var_os("GIT_CONFIG_GLOBAL").map(PathBuf::from)?;
     let shown = file.display();
     let name = format!("git in {shown} pushes to github.com with the agents' own login");
     // What git itself would read, but for a repo's own config: the one this runs in isn't the one
-    // agents push from.
+    // agents push from. `GIT_CONFIG` changes what `git config` reads, and no other command.
     let ran = sys.run(&Call::new(&[
+        "env",
+        "-u",
+        "GIT_CONFIG",
         "git",
         "--git-dir=/dev/null",
         "config",

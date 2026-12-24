@@ -2863,18 +2863,21 @@ fn end_expired(app: &App) -> bool {
 /// changed a card.
 fn beat(app: &App) -> bool {
     let ended = end_expired(app);
-    let stale = |e: &Value| age(&e["unread_last"]) > unread_gap() / 5;
-    let due = read(app).is_ok_and(|mut st| super::fell::each_unread(&mut st, |e| stale(e)));
-    if due {
+    let count = |st: &mut State| {
+        let held = super::fell::drop_unread_on_hold(st);
+        let counted = super::fell::each_unread(st, |e| {
+            let stale = age(&e["unread_last"]) > unread_gap() / 5;
+            if stale {
+                *e = no_answer(e);
+            }
+            stale
+        });
+        held || counted
+    };
+    if read(app).is_ok_and(|mut st| count(&mut st)) {
         let res = app.ctx.open().and_then(|mut s| {
             s.edit(&page_actor(), |st| {
-                super::fell::each_unread(st, |e| {
-                    let stale = stale(e);
-                    if stale {
-                        *e = no_answer(e);
-                    }
-                    stale
-                });
+                count(st);
                 Ok(())
             })
             .map_err(|e| e.to_string())
@@ -2894,14 +2897,7 @@ fn answered(app: &App, id: &str, kind: &str, entry: &Value) {
     }
     edit_todo(app, &page_actor(), id, |t| {
         let e = &mut t["merge"][kind];
-        let had = is_set(e.get("unread_at"));
-        if had {
-            let e = obj(e);
-            e.shift_remove("unread_at");
-            e.shift_remove("unread_last");
-            e.shift_remove("outage_told");
-        }
-        had
+        super::fell::drop_unread(e)
     });
 }
 
@@ -3190,6 +3186,7 @@ pub(super) fn watch_awaiting(app: &App) -> Vec<Value> {
                 } else {
                     with(aw, json!({"held": waits}))
                 };
+                super::fell::drop_unread(&mut a);
                 if let Some(o) = a.as_object_mut() {
                     o.remove("failed");
                     if waits.is_empty() {
@@ -3268,16 +3265,12 @@ pub(super) fn watch_awaiting(app: &App) -> Vec<Value> {
             continue;
         }
         // A merge below may still get no answer, so a card about to merge keeps its note until then.
-        if !req.ok {
+        if !req.ok || matches!(base, Ok(Some(_))) {
             answered(app, &id, "awaiting", aw);
         }
         let noted = aw;
         let mut read = aw.clone();
-        if let Some(o) = read.as_object_mut() {
-            o.shift_remove("unread_at");
-            o.shift_remove("unread_last");
-            o.shift_remove("outage_told");
-        }
+        super::fell::drop_unread(&mut read);
         let aw = &read;
         let kept = match kept_still(aw, &mt) {
             Ok(k) => k,
