@@ -9,6 +9,7 @@ use serde_json::Value;
 
 use crate::scope::Ctx;
 
+mod agent_git;
 mod cell;
 mod cell_report;
 mod doctor;
