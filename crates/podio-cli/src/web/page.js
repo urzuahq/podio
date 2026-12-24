@@ -1075,8 +1075,20 @@
   }, true);
   // When the rows last moved without the person moving them.
   let shifted = -JUST_MS;
+  // Where the buttons on the screen were before the page last changed under them, and when it did.
+  let aims = { at: -JUST_MS, boxes: [] };
+  const buttonsNow = () => [...document.querySelectorAll("button.act, .row-act")].filter((b) => !b.disabled)
+    .map((b) => b.getBoundingClientRect()).filter((r) => r.width && r.bottom > 0 && r.top < innerHeight);
+  /** Whether a click landed where a button was until a moment ago, whatever is there now. */
+  const missed = (e) => e.detail > 0 && performance.now() - aims.at < JUST_MS
+    && aims.boxes.some((r) => e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom);
   window.addEventListener("click", (e) => {
     const b = e.target.closest("button.act, .row-act");
+    if ((!b || b.disabled) && missed(e)) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      return notice("This just changed. Look again before you press.", true);
+    }
     if (!b || b.disabled) return;
     const item = b.closest(".detail-item"), at = item ? item._changed : b.matches(".row-act") ? shifted : undefined;
     const stop = () => { e.preventDefault(); e.stopImmediatePropagation(); };
@@ -1784,6 +1796,7 @@
       order: (b) => !still || forced.has(keys.get(b)),
     };
     const order = () => (list ? [...list.querySelectorAll(".uk-session")].map((r) => [r.dataset.id, r.dataset.state, r.dataset.since, r.dataset.pinned].join()).join("|") : "");
+    const were = buttonsNow(), shift = shifted;
     keepPlace(() => {
       const before = order(), { made, held } = podioPatch.apply(next, may);
       dirty = held;
@@ -1820,7 +1833,9 @@
       if (!shownId && !narrow.matches && rowIds().length) moveTo(rowIds()[0]);
       tick();
     });
-    for (const item of changed) if (!item.hidden && paneShown()) item._changed = performance.now();
+    const redrawn = changed.filter((item) => !item.hidden && paneShown());
+    for (const item of redrawn) item._changed = performance.now();
+    if (redrawn.length || shifted !== shift) aims = { at: performance.now(), boxes: were };
     for (const d of document.querySelectorAll("details.diff")) {
       if (!d._head || d._head === d.dataset.head) continue;
       if (d.open) loadDiff(d);
@@ -1952,6 +1967,7 @@
   function moveTo(id) {
     const item = itemOf(id);
     if (item) item._changed = performance.now();
+    aims = { at: performance.now(), boxes: buttonsNow() };
     if (full()) location.replace(itemHash(id));
     else select(id);
   }

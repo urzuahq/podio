@@ -184,12 +184,21 @@ class Tab {
     await new Promise((ok) => t.ws.addEventListener("open", ok));
     t.n = 0;
     t.waits = new Map();
+    t.gone = null;
+    // A browser that goes away answers nothing more: what waits on it fails now, and so does the rest.
+    const ended = (why) => {
+      t.gone ??= new Error("the browser went away: " + why);
+      for (const w of t.waits.values()) w.no(t.gone);
+      t.waits.clear();
+    };
+    t.ws.addEventListener("close", () => ended("its connection closed"));
+    proc.once("exit", (code, signal) => ended(signal ? "killed by " + signal : "exit " + code));
     t.loads = 0;
     t.errors = [];
     t.ws.addEventListener("message", (m) => {
       const d = JSON.parse(m.data);
       if (d.id) { const w = t.waits.get(d.id); t.waits.delete(d.id); if (d.error) w.no(new Error(d.error.message)); else w.ok(d.result); }
-      if (d.method === "Page.javascriptDialogOpening") t.send("Page.handleJavaScriptDialog", { accept: true, promptText: "Test key" });
+      if (d.method === "Page.javascriptDialogOpening") t.send("Page.handleJavaScriptDialog", { accept: true, promptText: "Test key" }).catch(() => {});
       if (d.method === "Page.loadEventFired") t.loads++;
       if (d.method === "Runtime.exceptionThrown") t.errors.push(d.params.exceptionDetails.exception?.description || d.params.exceptionDetails.text);
       if (d.method === "Runtime.consoleAPICalled" && d.params.type === "error") t.errors.push(d.params.args.map((a) => a.description || a.value).join(" "));
@@ -202,6 +211,7 @@ class Tab {
     return t;
   }
   send(method, params = {}) {
+    if (this.gone) return Promise.reject(this.gone);
     const id = ++this.n;
     return new Promise((ok, no) => { this.waits.set(id, { ok, no }); this.ws.send(JSON.stringify({ id, method, params })); });
   }
@@ -231,9 +241,15 @@ class Tab {
     await this.send("Page.navigate", { url: "about:blank" });
     const n = this.loads;
     await this.send("Page.navigate", { url });
-    while (this.loads === n) await sleep(20);
+    await this.loaded(n);
     await this.until("!!document.querySelector('.uk-session') && document.readyState === 'complete'");
     await sleep(300);
+  }
+  async loaded(before) {
+    for (const end = Date.now() + 30000; this.loads === before; await sleep(20)) {
+      if (this.gone) throw this.gone;
+      if (Date.now() > end) throw new Error("the page never loaded");
+    }
   }
   at(sel) { return this.ev(`(() => { const e = ${sel}; e.scrollIntoViewIfNeeded(); const r = e.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; })()`); }
   async down(sel) {
@@ -271,8 +287,9 @@ class Tab {
   /** Ends the browser with its helper processes, which would write its folder again. */
   async close() {
     this.ws.close();
-    const gone = new Promise((r) => this.proc.once("exit", r));
-    process.kill(-this.proc.pid, "SIGKILL");
+    const over = this.proc.exitCode !== null || this.proc.signalCode !== null;
+    const gone = over ? null : new Promise((r) => this.proc.once("exit", r));
+    try { process.kill(-this.proc.pid, "SIGKILL"); } catch (e) { if (e.code !== "ESRCH") throw e; }
     await gone;
   }
 }
@@ -815,6 +832,43 @@ const CASES = {
     assert.ok(await tab.ev(`!${item(d)}.querySelector("[data-state=armed]")`), "nor does a number key arm");
   },
 
+  async "Done pressed as a note arrives from another tab acts or says why not"(site, tab) {
+    site.todo("The first one");
+    await signIn(site, tab);
+    const note = (id) => tab.ev(`(async () => { const me = await (await fetch("/whoami")).json();
+      return (await fetch("/todo", { method: "POST", headers: { "Content-Type": "application/json", "X-Podio": "1", "X-Podio-Csrf": me.csrf },
+        body: JSON.stringify({ id: "${id}", action: "note", text: "from another tab", card: ${item(id)}.dataset.for }) })).status; })()`);
+    const open = (id) => site.podio("todo", "list").some((t) => t.id === id);
+    for (const how of ["pointer", "keyboard"]) for (const when of ["before it shows", "as it shows", "a moment later"]) {
+      const what = `${how}, ${when}`, id = site.todo(what), done = button(id, "done"), keyed = how === "keyboard";
+      await tab.ev("sessionStorage.clear()"); // the last refusal's notice
+      await tab.go(site.origin + "/#needs");
+      await tab.click(row(id) + ".querySelector('.uk-session__title')");
+      await tab.away();
+      await tab.until(`!${done}.disabled && !document.querySelector("#notices").textContent.trim()`);
+      await sleep(600);
+      // Aimed before the note comes, whose line moves the button down.
+      const [x, y] = await tab.at(done);
+      if (keyed) await tab.ev(`${done}.focus()`);
+      await tab.ev(`window.__came = false; new MutationObserver((_, o) => { if (!${item(id)}?.querySelector(".note")) return; o.disconnect(); __came = true;
+        if (${when === "as it shows"}) (${keyed} ? document.activeElement : document.elementFromPoint(${x}, ${y})).dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail: ${keyed ? 0 : 1}, clientX: ${x}, clientY: ${y} }));
+      }).observe(${item(id)}, { subtree: true, childList: true }); true`);
+      assert.equal(await note(id), 200);
+      if (when !== "before it shows") await tab.until("__came", "the note");
+      if (when === "a moment later") await sleep(700);
+      if (when !== "as it shows") {
+        if (!keyed) await tab.click(done);
+        else for (const type of ["keyDown", "keyUp"]) await tab.send("Input.dispatchKeyEvent", { type, key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, ...(type === "keyDown" ? { text: "\r" } : {}) });
+      }
+      const says = `/just changed|nothing was sent/.test(document.querySelector("#notices").textContent)`;
+      await tab.until(`!${row(id)} || ${row(id)}.dataset.acted !== undefined || ${says}`, "an answer to the press: " + what, 8000);
+      const said = await tab.ev(says);
+      assert.equal(open(id), said, `it acts, or says why not: ${what}`);
+      if (when === "as it shows") assert.ok(said, `not on what was there a moment ago: ${what}`);
+      if (when === "a moment later") assert.ok(!said, `and Done is Done again after that: ${what}`);
+    }
+  },
+
   async "a page that can't be read says so after 30 seconds, whatever has focus"(site, tab) {
     const a = site.todo("First task");
     await tab.go(site.origin + "/#needs");
@@ -916,7 +970,7 @@ const CASES = {
     await tab.shot("updated-desktop");
     const n = tab.loads;
     await tab.click("document.querySelector('#reload')");
-    while (tab.loads === n) await sleep(20);
+    await tab.loaded(n);
     assert.equal(await tab.ev("typeof window.__mark"), "undefined", "only the button reloads");
   },
 };
