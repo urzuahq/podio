@@ -4,7 +4,7 @@
 
 use std::sync::LazyLock;
 
-use podio_state::{Actor, Collection, LastEvent, State, Store};
+use podio_state::{Actor, Collection, Reads, State, Store};
 use regex::Regex;
 use serde_json::{json, Value};
 
@@ -102,14 +102,20 @@ pub(super) fn now_seen<T>(
 ) -> Result<T, Outcome> {
     let store = app.ctx.open_read_only().map_err(|e| no(500, e))?;
     let st = store.read().map_err(|e| no(500, e.to_string()))?;
-    writing(&st, &|kind, key| store.last_event(kind, key), f)
+    writing(
+        &st,
+        Reads::outside(&|kind, key| store.last_event(kind, key)),
+        f,
+    )
 }
 
-/// Runs `f` on a state and the reviews read through `last`: a write's own, from its transaction.
-pub(super) fn writing<T>(st: &State, last: LastEvent<'_>, f: impl FnOnce(&Seen<'_>) -> T) -> T {
+/// Runs `f` on a state and the reviews that go with it: a write's own, from its transaction, which
+/// is told all that `f` relied on.
+pub(super) fn writing<T>(st: &State, reads: Reads<'_>, f: impl FnOnce(&Seen<'_>) -> T) -> T {
     f(&Seen {
         st,
-        reviews: &|url| page::review_of(last, url),
+        reviews: &|url| page::review_of(reads.last_event, url),
+        rely: reads.rely,
     })
 }
 
@@ -167,17 +173,18 @@ fn refused(e: &podio_state::Error) -> Outcome {
     no(403, e)
 }
 
-/// Runs the program `PODIO_TEST_BEFORE_WRITE` names, so a test can change the store between an
-/// action's first check and its write.
+/// Runs the program the variable `at` names, so a test can change the store at that point:
+/// `PODIO_TEST_BEFORE_WRITE` between an action's first check and its write, and
+/// `PODIO_TEST_BEFORE_PATCH` between a brokered write's check and the broker's.
 #[cfg(debug_assertions)]
-fn before_write() {
-    if let Some(p) = std::env::var_os("PODIO_TEST_BEFORE_WRITE") {
+pub(super) fn test_stop(at: &str) {
+    if let Some(p) = std::env::var_os(at) {
         let _ = std::process::Command::new(p).status();
     }
 }
 
 #[cfg(not(debug_assertions))]
-fn before_write() {}
+pub(super) fn test_stop(_at: &str) {}
 
 pub(super) fn find(st: &podio_state::State, coll: Collection, id: &str) -> Option<usize> {
     st.list(coll).iter().position(|d| py_str(d.get("id")) == id)
@@ -208,7 +215,7 @@ pub(super) fn answer(
     if let Err(o) = now_seen(app, |now| still_shown(app, now, &subject, "answer", &card)) {
         return o;
     }
-    before_write();
+    test_stop("PODIO_TEST_BEFORE_WRITE");
     let mut store = match open(app) {
         Ok(s) => s,
         Err(o) => return o,
@@ -219,7 +226,7 @@ pub(super) fn answer(
         Err(e) => return no(500, e),
     };
     let actor = Actor::User(login.to_string());
-    let res = store.edit_reading(&actor, |st, last| {
+    let res = store.edit_reading(&actor, |st, reads| {
         let Some(i) = find(st, Collection::Decisions, &id) else {
             return Ok(Err(no(404, "no such decision")));
         };
@@ -232,7 +239,7 @@ pub(super) fn answer(
             return Ok(Err(no(403, "this decision must be answered in its thread")));
         }
         let still = |now: &Seen<'_>| still_shown(app, now, &subject, "answer", &card);
-        if let Err(o) = writing(st, last, still) {
+        if let Err(o) = writing(st, reads, still) {
             return Ok(Err(o));
         }
         let policy = is_set(d.get("policy"));
@@ -363,8 +370,16 @@ pub(super) fn todo(app: &App, login: &str, body: &Value, auth: &str) -> Outcome 
     if let Err(o) = now_seen(app, still) {
         return o;
     }
-    before_write();
-    match settle(app, login, &id, &action, note.as_deref(), auth, &still) {
+    test_stop("PODIO_TEST_BEFORE_WRITE");
+    let what = Settling {
+        login,
+        id: &id,
+        action: &action,
+        note: note.as_deref(),
+        auth,
+        event: None,
+    };
+    match settle(app, what, &still) {
         Ok((t, line)) => {
             let mut out = json!({"id": t["id"], "action": action});
             let wrote = note
@@ -378,28 +393,44 @@ pub(super) fn todo(app: &App, login: &str, body: &Value, auth: &str) -> Outcome 
     }
 }
 
+/// What `settle` writes: `action` (`done`, `skip` or `note`) on todo `id` by `login`.
+pub(super) struct Settling<'a> {
+    pub login: &'a str,
+    pub id: &'a str,
+    pub action: &'a str,
+    pub note: Option<&'a str>,
+    /// How the person was checked.
+    pub auth: &'a str,
+    /// An event to log with it, by kind, key and payload: both are written, or neither is.
+    pub event: Option<(&'a str, &'a str, Value)>,
+}
+
 /// Done, Not doing or a note on an open todo, stamped as from the page with how the person was
 /// checked, while `still` holds in the state it writes. Returns the todo and the line for its
 /// owner, without the note.
 pub(super) fn settle(
     app: &App,
-    login: &str,
-    id: &str,
-    action: &str,
-    note: Option<&str>,
-    auth: &str,
+    what: Settling<'_>,
     still: &dyn Fn(&Seen<'_>) -> Result<(), Outcome>,
 ) -> Result<(Value, String), Outcome> {
+    let Settling {
+        login,
+        id,
+        action,
+        note,
+        auth,
+        event,
+    } = what;
     let mut store = open(app)?;
     let actor = Actor::User(login.to_string());
-    let res = store.edit_reading(&actor, |st, last| {
+    let res = store.edit_reading(&actor, |st, reads| {
         let Some(i) = find(st, Collection::Todos, id) else {
             return Ok(Err(no(404, "no such task")));
         };
         if !todo_open(&st.list(Collection::Todos)[i]) {
             return Ok(Err(no(409, "already settled")));
         }
-        if let Err(o) = writing(st, last, still) {
+        if let Err(o) = writing(st, reads, still) {
             return Ok(Err(o));
         }
         let when = now();
@@ -457,6 +488,9 @@ pub(super) fn settle(
         };
         let t = t.clone();
         log_change(st, &change);
+        if let Some((kind, key, payload)) = event {
+            st.log_event(kind, Some(key), payload);
+        }
         Ok(Ok((t, line)))
     });
     match res {
@@ -626,7 +660,15 @@ pub(super) fn accept(app: &App, login: &str, body: &Value, su: &StepUp) -> Outco
     if let Some(u) = done.url {
         out["url"] = json!(u);
     }
-    let settled = settle(app, login, id, "done", Some(&line), su.auth(), &|now| {
+    let what = Settling {
+        login,
+        id,
+        action: "done",
+        note: Some(&line),
+        auth: su.auth(),
+        event: None,
+    };
+    let settled = settle(app, what, &|now| {
         still_asks(now, id, "accept", |a| a == acc)
     });
     match settled {
@@ -783,9 +825,15 @@ pub(super) fn apply(app: &App, login: &str, body: &Value, su: &StepUp) -> Outcom
         ));
     }
     let same = |a: &Value| ["repo", "branch", "sha256"].iter().all(|k| a[*k] == ap[*k]);
-    let settled = settle(app, login, id, "done", Some(&line), su.auth(), &|now| {
-        still_asks(now, id, "apply", same)
-    });
+    let what = Settling {
+        login,
+        id,
+        action: "done",
+        note: Some(&line),
+        auth: su.auth(),
+        event: None,
+    };
+    let settled = settle(app, what, &|now| still_asks(now, id, "apply", same));
     match settled {
         Ok((t, l)) => {
             let next = apply_next(&done);

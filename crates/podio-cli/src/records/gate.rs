@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::sync::{LazyLock, OnceLock};
 
-use podio_state::{Actor, Collection, LastEvent, State};
+use podio_state::{Actor, Collection, Reads, State};
 use regex::Regex;
 use serde_json::{json, Map, Value};
 
@@ -1148,8 +1148,8 @@ fn skip(
     }
     let mut store = ctx.open().or_else(die)?;
     let head = pr.head;
-    let refused = store.edit_reading(actor, |st, last| {
-        if let Err(e) = still(st, last) {
+    let refused = store.edit_reading(actor, |st, reads| {
+        if let Err(e) = still(st, reads) {
             return Ok(Some(e));
         }
         let i = match pr_index(st, url, actor) {
@@ -1258,7 +1258,7 @@ pub(crate) fn valid_name(name: &str) -> bool {
 
 /// Whether the card a click acts on is still the one the page showed, judged on a state and the
 /// events beside it; its error is why the click is refused.
-pub(crate) type Still<'a> = &'a dyn Fn(&State, LastEvent<'_>) -> Result<(), String>;
+pub(crate) type Still<'a> = &'a dyn Fn(&State, Reads<'_>) -> Result<(), String>;
 
 /// The card's Skip button: marks a skippable gate skipped at the head, by `login`.
 pub(crate) fn skip_from_page(
@@ -1349,7 +1349,10 @@ pub(crate) fn request(
     };
     let old = match store.read() {
         Ok(mut st) => {
-            if let Err(e) = still(&st, &|kind, key| store.last_event(kind, key)) {
+            if let Err(e) = still(
+                &st,
+                Reads::outside(&|kind, key| store.last_event(kind, key)),
+            ) {
                 return (409, json!({"error": e}));
             }
             match pr_index(&mut st, url, actor) {
@@ -1397,7 +1400,13 @@ pub(crate) fn request(
         Ok(())
     });
     if let Err(e) = wrote {
-        return (500, json!({"error": message(&e)}));
+        return (
+            500,
+            json!({"error": format!(
+                "posted {name}'s trigger comment on GitHub, but podio couldn't note it, so don't request it again: {}",
+                message(&e)
+            )}),
+        );
     }
     let _ = store.append_event(
         writer,

@@ -127,6 +127,39 @@ pub(crate) fn hold(entry: &mut Value) {
     }
 }
 
+/// What a kept entry is for, as the page signs it: the task, the fields that say what the person
+/// approved, and the action they signed. It is no envelope, so it authorizes no write.
+fn seal_core(scope: &str, task: &str, entry: &Value) -> Value {
+    let mut kept = json!({"task": task, "scope": scope, "for": entry["envelope"]["nonce"]});
+    for k in ["by", "head", "url", "class", "clears", "over", "tapped_at"] {
+        kept[k] = entry[k].clone();
+    }
+    json!({"v": 1, "kept": kept})
+}
+
+/// Signs what a kept entry was given for, so an edit of the store can't widen it. Call it once the
+/// entry has its envelope and all it was given for.
+pub(crate) fn seal(scope: &str, task: &str, entry: &mut Value) {
+    let Some(b) = BROKERED.get() else {
+        return;
+    };
+    match b.key.sign(&seal_core(scope, task, entry)) {
+        Ok(s) => entry["seal"] = s,
+        Err(e) => eprintln!("podio serve: can't sign what task {task} was approved for: {e}"),
+    }
+}
+
+/// Whether a kept entry still says what the page signed. A page not served through the broker
+/// signs nothing, and checks nothing here.
+pub(crate) fn sealed(scope: &str, task: &str, entry: &Value) -> bool {
+    let Some(b) = BROKERED.get() else {
+        return true;
+    };
+    let mut signed = seal_core(scope, task, entry);
+    signed["page"] = entry["seal"].clone();
+    envelope::check_page(&signed, &envelope::read_public(&b.public)) == "ok"
+}
+
 /// The actions whose envelope may carry out a merge later.
 pub(crate) const MERGES: &[&str] = &["merge", "approve-merge", "merge-batch"];
 /// The actions whose envelope may carry out an approval later.
@@ -383,6 +416,9 @@ impl Remote for Client {
             req["envelope"] = self.envelope_for(&req)?;
         }
         let write = matches!(req["op"].as_str(), Some("patch" | "event"));
+        if req["op"] == "patch" {
+            super::actions::test_stop("PODIO_TEST_BEFORE_PATCH");
+        }
         let reply = self.exchange(&req.to_string(), write)?;
         if let Some(e) = reply.get("error") {
             return Err(broker_err(e.as_str().unwrap_or("the broker refused")));
@@ -625,6 +661,10 @@ fn check_tail(
     }
     if req["op"] == "patch" && answers_policy(store, &req["patch"])? && !asserted() {
         return Err("refused: a policy answer needs the person's passkey over it".into());
+    }
+    let mut with_patch = req["events"].as_array().into_iter().flatten();
+    if with_patch.any(|e| e["kind"] == envelope::EVENT) {
+        return Err("refused: a page action is recorded on its own".into());
     }
     if req["op"] == "event" && req["kind"] == envelope::EVENT {
         // Its own envelope, or (written late) the page's continuation over it.

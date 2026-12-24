@@ -6,12 +6,12 @@
 //! still what the store holds.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
-use crate::store::{Event, EventFilter, LastEvent};
+use crate::store::{Event, EventFilter, Reads, Relied};
 use crate::{Actor, Collection, Error, State, Store};
 
 /// The other end of a remote store: one request, one reply.
@@ -24,6 +24,16 @@ pub trait Remote: Send + Sync + std::fmt::Debug {
 pub(crate) struct RemoteStore {
     pub r: Arc<dyn Remote>,
     pub read_only: bool,
+    /// Held from a write's read to its patch.
+    pub turn: Arc<Mutex<()>>,
+}
+
+/// The lock one process's writes to a scope take turns on: the broker refuses a patch when another
+/// write came after its read, and a process shouldn't refuse its own.
+pub(crate) fn turn_of(scope: &str) -> Arc<Mutex<()>> {
+    static TURNS: Mutex<BTreeMap<String, Arc<Mutex<()>>>> = Mutex::new(BTreeMap::new());
+    let mut turns = TURNS.lock().unwrap_or_else(PoisonError::into_inner);
+    Arc::clone(turns.entry(scope.to_string()).or_default())
 }
 
 fn bad(message: impl Into<String>) -> Error {
@@ -251,14 +261,53 @@ fn apply(st: &mut State, patch: &Value) -> Result<(), Error> {
     Ok(())
 }
 
-/// Refuses a patch whose writer read an event that is no longer the newest of its kind and key.
-fn still_newest(seen: &Value, last: LastEvent<'_>) -> Result<(), Error> {
+impl Relied {
+    /// This, as a patch names it, with the digest of what `st` has there.
+    pub fn to_wire(&self, st: &State) -> Value {
+        let mut w = match self {
+            Relied::Docs(c, at, is) => json!({"coll": c.name(), "at": at, "is": is}),
+            Relied::Meta(k) => json!({"meta": k}),
+        };
+        w["digest"] = json!(relied_digest(st, &w));
+        w
+    }
+}
+
+fn relied_digest(st: &State, w: &Value) -> Option<String> {
+    if let Some(k) = w["meta"].as_str() {
+        return Some(meta_digest(st.meta.get(k)));
+    }
+    let (c, at) = (
+        Collection::from_name(w["coll"].as_str()?)?,
+        w["at"].as_str()?,
+    );
+    let docs: Vec<&Value> = st
+        .list(c)
+        .iter()
+        .filter(|d| d.pointer(at) == Some(&w["is"]))
+        .collect();
+    Some(digest(&json!(docs)))
+}
+
+/// Refuses a patch whose writer decided on something that has changed since: an event that is no
+/// longer the newest of its kind and key, or docs or meta it relied on.
+fn still_so(seen: &Value, st: &State, reads: Reads<'_>) -> Result<(), Error> {
     for s in seen.as_array().into_iter().flatten() {
+        if s.get("digest").is_some() {
+            if relied_digest(st, s).as_deref() != s["digest"].as_str() {
+                let what = s["coll"].as_str().or_else(|| s["meta"].as_str());
+                return Err(bad(format!(
+                    "conflict: {} changed since it was read",
+                    what.unwrap_or("something relied on")
+                )));
+            }
+            continue;
+        }
         let (kind, key) = (s["kind"].as_str(), s["key"].as_str());
         let (Some(kind), Some(key)) = (kind, key) else {
             return Err(bad("seen: kind and key"));
         };
-        if json!(last(kind, key)?.map(|e| e.id)) != s["id"] {
+        if json!((reads.last_event)(kind, key)?.map(|e| e.id)) != s["id"] {
             return Err(bad(format!(
                 "conflict: {kind} {key} changed since it was read"
             )));
@@ -331,9 +380,14 @@ pub fn serve(store: &mut Store, req: &Value) -> Result<Value, Error> {
             if req["dry_run"] == true {
                 store.check_edit(&actor, |st| apply(st, &p))?;
             } else {
-                store.edit_reading(&actor, |st, last| {
-                    still_newest(&req["seen"], last)?;
-                    apply(st, &p)
+                store.edit_reading(&actor, |st, reads| {
+                    still_so(&req["seen"], st, reads)?;
+                    apply(st, &p)?;
+                    for e in req["events"].as_array().into_iter().flatten() {
+                        let kind = e["kind"].as_str().ok_or_else(|| bad("event kind"))?;
+                        st.log_event(kind, e["key"].as_str(), e["payload"].clone());
+                    }
+                    Ok(())
                 })?;
             }
             Value::Null
@@ -400,23 +454,28 @@ impl RemoteStore {
         Ok((!v.is_null()).then_some(v))
     }
 
-    /// Each event `f` reads goes with the patch, which the broker refuses unless it is still the
-    /// newest one when it writes.
+    /// Each event `f` reads, and all it relies on, goes with the patch, which the broker refuses
+    /// unless all of it still stands when it writes.
     pub(crate) fn edit<T>(
         &self,
         actor: &Actor,
-        f: impl FnOnce(&mut State, LastEvent<'_>) -> Result<T, Error>,
+        f: impl FnOnce(&mut State, Reads<'_>) -> Result<T, Error>,
     ) -> Result<T, Error> {
         self.write()?;
+        let _turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
         let before = self.read()?;
         let mut after = before.clone();
         let seen = std::cell::RefCell::new(Vec::new());
-        let out = f(&mut after, &|kind, key| {
-            let ev = self.last_event(kind, key)?;
-            seen.borrow_mut()
-                .push(json!({"kind": kind, "key": key, "id": ev.as_ref().map(|e| e.id)}));
-            Ok(ev)
-        })?;
+        let reads = Reads {
+            last_event: &|kind, key| {
+                let ev = self.last_event(kind, key)?;
+                seen.borrow_mut()
+                    .push(json!({"kind": kind, "key": key, "id": ev.as_ref().map(|e| e.id)}));
+                Ok(ev)
+            },
+            rely: &|on| seen.borrow_mut().push(on.to_wire(&before)),
+        };
+        let out = f(&mut after, reads)?;
         self.send_patch(actor, &before, &after, &seen.into_inner(), false)?;
         Ok(out)
     }
@@ -428,6 +487,7 @@ impl RemoteStore {
         finish: impl FnOnce(T, &mut State) -> Result<U, Error>,
     ) -> Result<U, Error> {
         self.write()?;
+        let _turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
         let before = self.read()?;
         let mut after = before.clone();
         let decided = decide(&mut after)?;
@@ -450,10 +510,16 @@ impl RemoteStore {
         // An empty write still goes to the broker, as a trial: the broker checks the store would
         // take a write at all, as a local edit does, and changes nothing.
         let empty = p["colls"].as_object().is_some_and(Map::is_empty)
-            && p["meta"].as_object().is_some_and(Map::is_empty);
+            && p["meta"].as_object().is_some_and(Map::is_empty)
+            && after.logged.is_empty();
         let dry_run = dry_run || empty;
+        let events: Vec<Value> = after
+            .logged
+            .iter()
+            .map(|(kind, key, payload)| json!({"kind": kind, "key": key, "payload": payload}))
+            .collect();
         self.call(
-            json!({"op": "patch", "actor": actor.to_string(), "patch": p, "seen": seen, "dry_run": dry_run}),
+            json!({"op": "patch", "actor": actor.to_string(), "patch": p, "seen": seen, "events": events, "dry_run": dry_run}),
         )
         .map(|_| ())
     }
