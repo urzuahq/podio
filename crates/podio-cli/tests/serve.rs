@@ -12119,3 +12119,65 @@ fn an_approval_a_retry_gives_keeps_the_time_of_its_tap() {
         aw()
     );
 }
+
+#[test]
+fn a_hold_ends_the_note_of_an_outage_before_it() {
+    if windowless() {
+        return;
+    }
+    for (kind, retry_at) in [
+        ("awaiting", Value::Null),
+        ("rate_limited", json!("2999-01-01T00:00:00+00:00")),
+    ] {
+        let e = Env::new();
+        e.thread("central", "central", "here");
+        e.thread("api", "domain", "here");
+        github_pr(&e, HEAD, "APPROVED", false);
+        let mut kept = json!({"by": ME, "head": HEAD, "approved_at": utc_ago(5), "at": utc_ago(5),
+            "via": "watch", "url": PR7, "class": "standard", "clears": [], "auth": "passkey",
+            "action": "merge", "unread_at": utc_ago(4), "unread_last": utc_ago(0)});
+        if !retry_at.is_null() {
+            kept["retry_at"] = retry_at;
+        }
+        let id = merge_todo(&e, 7, HEAD, "standard", &json!({kind: kept}));
+        let until = ["pr", "hold", PR7, "--until", "2999-01-01T00:00:00Z"];
+        e.ok("central", &until);
+        limit(&e, "pr+view", "gh: Bad Gateway (HTTP 502)", "");
+        let env = [("PODIO_MERGE_WATCH_EVERY", "1"), ("PODIO_RETRY_EVERY", "1")];
+        let _s = e.serve_with(Stdio::inherit(), &env);
+        let now = || todo_of(&e, id)["merge"][kind].clone();
+        assert!(eventually(|| now()["unread_at"].is_null()), "{}", now());
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(e.messages().is_empty(), "{kind}: {:?}", e.messages());
+        if kind == "awaiting" {
+            e.ok("central", &["pr", "hold", PR7, "--clear"]);
+            assert!(eventually(|| now()["unread_at"].is_string()), "{}", now());
+            std::thread::sleep(Duration::from_secs(3));
+        }
+        assert!(now()["failed"].is_null(), "{kind}: {}", now());
+        assert!(e.messages().is_empty(), "{kind}: {:?}", e.messages());
+    }
+}
+
+#[test]
+fn a_good_read_of_a_stacked_pr_ends_the_note_of_an_outage() {
+    if windowless() {
+        return;
+    }
+    let e = Env::new();
+    github_pr(&e, HEAD, "APPROVED", true);
+    stacked_pr(&e, 8, HEAD, "lower");
+    let kept = json!({"by": ME, "head": HEAD, "approved_at": utc_ago(5), "via": "watch",
+        "url": "https://github.com/o/r/pull/8", "class": "standard", "clears": [],
+        "stacked": "lower", "unread_at": utc_ago(4), "unread_last": utc_ago(0),
+        "outage_told": utc_ago(3)});
+    let id = merge_todo(&e, 8, HEAD, "standard", &json!({"awaiting": kept}));
+    let _s = e.serve_with(Stdio::inherit(), &[("PODIO_MERGE_WATCH_EVERY", "1")]);
+    let aw = || todo_of(&e, id)["merge"]["awaiting"].clone();
+    assert!(eventually(|| aw()["unread_at"].is_null()), "{}", aw());
+    assert_eq!(aw()["stacked"], "lower", "{}", aw());
+    limit(&e, "pr+view", "gh: Bad Gateway (HTTP 502)", "");
+    assert!(eventually(|| aw()["unread_at"].is_string()), "{}", aw());
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(aw()["failed"].is_null(), "{}", aw());
+}

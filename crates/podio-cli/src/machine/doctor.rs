@@ -160,6 +160,8 @@ pub(super) fn run(sys: &dyn Sys, _ctx: &Ctx) -> Result<(), Exit> {
     {
         r.check(&name, fix.is_none(), fix.as_deref().unwrap_or_default());
     }
+    let unchecked = super::agent_git::unchecked(agent_git.as_str().unwrap_or_default());
+    r.notes.extend(unchecked.map(|n| json!(n)));
     let node = super::which("node", &[]).is_some()
         || std::fs::read_dir(home.join(".nvm/versions/node"))
             .into_iter()

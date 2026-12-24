@@ -476,6 +476,50 @@ pub(super) fn each_unread(st: &mut State, mut f: impl FnMut(&mut Value) -> bool)
     changed
 }
 
+/// Takes the note of GitHub giving no answer off a kept entry; true when there was one.
+pub(super) fn drop_unread(e: &mut Value) -> bool {
+    let had = is_set(e.get("unread_at"));
+    if let Some(e) = e.as_object_mut() {
+        for k in ["unread_at", "unread_last", "outage_told"] {
+            e.shift_remove(k);
+        }
+    }
+    had
+}
+
+/// The entries podio keeps itself, whose PR it reads only once a hold or an order lets it.
+const OURS: [&str; 2] = ["awaiting", "rate_limited"];
+
+fn on_hold(st: &State, t: &Value) -> bool {
+    let url = text(&t["merge"], "url").unwrap_or_default();
+    !waits_on(st, url, clock::now_secs()).is_empty()
+}
+
+/// Takes that note off what a hold or an order stops, which nobody asks GitHub about meanwhile;
+/// true when it changed one.
+pub(super) fn drop_unread_on_hold(st: &mut State) -> bool {
+    let noted = |t: &Value| {
+        let set = |k: &&str| is_set(t["merge"][*k].get("unread_at"));
+        OURS.iter().any(set)
+    };
+    let todos = st.list(Collection::Todos).iter().enumerate();
+    let held: Vec<usize> = todos
+        .filter(|(_, t)| todo_open(t) && noted(t) && on_hold(st, t))
+        .map(|(i, _)| i)
+        .collect();
+    let mut changed = false;
+    for i in held {
+        for k in OURS {
+            let t = &mut st.list_mut(Collection::Todos)[i];
+            let e = t.get_mut("merge").and_then(|m| m.get_mut(k));
+            if let Some(e) = e.filter(|e| live(e)) {
+                changed |= drop_unread(e);
+            }
+        }
+    }
+    changed
+}
+
 /// The kept entries GitHub gave no answer about that nobody was told of: the todo's place, the
 /// entry's name, and for how long.
 fn unanswered(st: &State) -> Vec<(usize, &'static str, i64)> {
@@ -485,7 +529,8 @@ fn unanswered(st: &State) -> Vec<(usize, &'static str, i64)> {
             let e = &t["merge"][k];
             let since = text(e, "unread_at").and_then(clock::parse);
             if let Some(at) = since.filter(|_| todo_open(t) && live(e)) {
-                if !is_set(e.get("outage_told")) {
+                let held = OURS.contains(&k) && on_hold(st, t);
+                if !held && !is_set(e.get("outage_told")) {
                     out.push((i, k, clock::now_secs() - at));
                 }
             }

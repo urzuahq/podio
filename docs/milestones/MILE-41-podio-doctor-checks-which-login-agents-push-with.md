@@ -18,7 +18,7 @@ A tool that sets up git for the person can replace the agents' credential helper
 ## Done means
 
 - The helpers git would ask for github.com are the expected one alone, or the check fails and names the file, the helper it found and the fix.
-- One machine-wide setting, `agent_git`, names the file and the helper. Without it, or in a shell that doesn't use that file, the check says nothing.
+- One machine-wide setting, `agent_git`, names the file and the helper. Without it the check says nothing; in a shell that doesn't use that file, a note says it wasn't checked, and how to.
 - No helper is run, and no helper's arguments are printed.
 
 > **Revision log**
@@ -26,3 +26,4 @@ A tool that sets up git for the person can replace the agents' credential helper
 > | Date | Change | Class |
 > |---|---|---|
 > | 2026-12-24 | Initial record. | **structural** |
+> | 2026-12-24 | A note where the login wasn't checked; `GIT_CONFIG` is ignored. | additive |

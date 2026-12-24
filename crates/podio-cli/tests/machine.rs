@@ -1154,6 +1154,13 @@ fn git_login_failures(h: &Home, global: Option<&Path>) -> Vec<Value> {
 }
 
 fn git_login_failures_with(h: &Home, global: Option<&Path>, env: &[(&str, &str)]) -> Vec<Value> {
+    let v = doctor_with(h, global, env);
+    let mut failed = v["failed"].as_array().unwrap().clone();
+    failed.retain(|c| c["check"].as_str().unwrap().starts_with("git in "));
+    failed
+}
+
+fn doctor_with(h: &Home, global: Option<&Path>, env: &[(&str, &str)]) -> Value {
     let mut c = Command::new(env!("CARGO_BIN_EXE_podio"));
     c.arg("doctor")
         .env("HOME", &h.0)
@@ -1162,14 +1169,12 @@ fn git_login_failures_with(h: &Home, global: Option<&Path>, env: &[(&str, &str)]
         .env_remove("GIT_CONFIG_NOSYSTEM")
         .env_remove("GIT_CONFIG_COUNT")
         .env_remove("GIT_CONFIG_PARAMETERS")
+        .env_remove("GIT_CONFIG")
         .envs(env.iter().copied());
     if let Some(g) = global {
         c.env("GIT_CONFIG_GLOBAL", g);
     }
-    let v = json_of(&c.output().unwrap());
-    let mut failed = v["failed"].as_array().unwrap().clone();
-    failed.retain(|c| c["check"].as_str().unwrap().starts_with("git in "));
-    failed
+    json_of(&c.output().unwrap())
 }
 
 #[test]
@@ -1196,6 +1201,13 @@ fn doctor_fails_when_agents_git_would_push_with_another_login() {
         git_login_failures(&h, Some(&file)).is_empty(),
         "nothing is set"
     );
+    let unchecked = |global: Option<&Path>| {
+        let notes = doctor_with(&h, global, &[("GIT_CONFIG_NOSYSTEM", "1")])["notes"].clone();
+        let notes = notes.as_array().unwrap().clone();
+        let about = |n: &&Value| n.as_str().unwrap().contains("agents' git login");
+        notes.iter().find(about).map(ToString::to_string)
+    };
+    assert_eq!(unchecked(None), None, "nothing is set");
 
     let value = format!("{} {app}", file.display());
     let o = h.podio(&["security", "set", "agent_git", &value]);
@@ -1234,6 +1246,19 @@ fn doctor_fails_when_agents_git_would_push_with_another_login() {
     let own = h.write(".gitconfig", &section(hub, &["", gh]));
     assert!(git_login_failures(&h, None).is_empty());
     assert!(git_login_failures(&h, Some(&own)).is_empty());
+    let how = format!("GIT_CONFIG_GLOBAL={} podio doctor", file.display());
+    for global in [None, Some(own.as_path())] {
+        let note = unchecked(global).unwrap_or_default();
+        assert!(note.contains(&how), "{global:?}: {note}");
+    }
+    assert_eq!(unchecked(Some(&file)), None, "it was checked");
+
+    // A push doesn't obey GIT_CONFIG, so naming a good file there hides nothing.
+    let good = h.write("good", &section(hub, &["", &app]));
+    let good = good.display().to_string();
+    let env = [("GIT_CONFIG_NOSYSTEM", "1"), ("GIT_CONFIG", good.as_str())];
+    let failed = git_login_failures_with(&h, Some(&file), &env);
+    assert_eq!(failed.len(), 1, "{failed:?}");
     assert!(!h.0.join("ran").exists(), "a helper was run");
 }
 
