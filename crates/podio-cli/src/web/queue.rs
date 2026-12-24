@@ -45,6 +45,7 @@ fn pr_state(card: &Value) -> (&'static str, &'static str) {
         |k: &str| m[k].is_object() && !s(m, "head").is_empty() && s(&m[k], "head") == s(m, "head");
     if (at_head("rate_limited") && is_set(m["rate_limited"].get("failed")))
         || (at_head("awaiting") && is_set(m["awaiting"].get("failed")))
+        || super::fell::let_go(m)
     {
         return ("failing", "failed");
     }

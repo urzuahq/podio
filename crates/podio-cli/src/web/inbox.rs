@@ -58,7 +58,8 @@ fn state_of(card: &Value) -> State {
     }
     if kind == "merge" {
         let failed = (at_head("rate_limited") && is_set(m["rate_limited"].get("failed")))
-            || (at_head("awaiting") && is_set(m["awaiting"].get("failed")));
+            || (at_head("awaiting") && is_set(m["awaiting"].get("failed")))
+            || super::fell::let_go(m);
         if failed {
             return state("failed", "Failed", "error", "needs", 1);
         }

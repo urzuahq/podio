@@ -111,11 +111,19 @@ fn short(x: &str) -> String {
 /// The approval a new head undid, from a card's `merge` at the old one: whose, for which head, when.
 pub(crate) fn reset_of(old: &Value) -> Option<Value> {
     let head = old.get("head")?;
-    ["awaiting", "queued", "auto"]
+    ["awaiting", "queued", "auto", "rate_limited"]
         .iter()
         .map(|k| &old[*k])
         .find(|a| a.is_object() && a.get("head") == Some(head))
-        .map(|a| json!({"by": a["by"], "head": head, "approved_at": a["approved_at"], "at": now()}))
+        .map(|a| {
+            let mut r =
+                json!({"by": a["by"], "head": head, "approved_at": a["approved_at"], "at": now()});
+            // One that failed first was told of then (`web/fell.rs`).
+            if super::common::is_set(a.get("failed")) {
+                r["told"] = json!(true);
+            }
+            r
+        })
         .or_else(|| old.get("reset").filter(|r| r.is_object()).cloned())
 }
 
@@ -251,7 +259,7 @@ pub(super) fn run(a: Args, ctx: &Ctx) -> Res {
             let t = &mut st.list_mut(Collection::Todos)[i];
             let old = t.get("merge").cloned().unwrap_or(Value::Null);
             let mut changes = vec![];
-            for k in ["awaiting", "queued", "auto"] {
+            for k in ["awaiting", "queued", "auto", "rate_limited"] {
                 let same = old
                     .get(k)
                     .and_then(|x| x.get("head"))

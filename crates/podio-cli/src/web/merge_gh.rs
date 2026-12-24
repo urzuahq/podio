@@ -10,10 +10,12 @@ use std::time::Duration;
 use regex::{Regex, RegexBuilder};
 use serde_json::{json, Map, Value};
 
+use super::fell::Cause;
 use crate::records::clock;
 use crate::records::common::{py_str, text};
 use crate::records::github::{approval_checks, gh, gh_read, glob, merge_page};
 use crate::records::page::{Request, REVIEW_FIELDS};
+use crate::records::ratelimit;
 use crate::records::ready::{check_name, check_state, clears_on_approval, latest_checks};
 
 const MERGE_TIMEOUT: Duration = Duration::from_secs(120);
@@ -118,6 +120,8 @@ pub(super) struct Req {
     pub checks: Checks,
     /// The requests for changes standing on the PR.
     pub requests: Vec<Request>,
+    /// What `blocked` says first, as a value.
+    pub cause: Option<Cause>,
 }
 
 /// The required checks alone, at `head`, whatever approval would clear: red ones with the names a
@@ -138,6 +142,17 @@ pub(super) struct RedCheck {
 }
 
 impl Checks {
+    /// Why `refusal` refuses, as a value.
+    fn cause(&self, clears: &[String]) -> Cause {
+        if !self.unread.is_empty() {
+            Cause::Unread
+        } else if self.red_names(clears).is_empty() {
+            Cause::NotGreen
+        } else {
+            Cause::Checks
+        }
+    }
+
     /// The red required checks no pattern in `clears` matches.
     pub(super) fn red_names(&self, clears: &[String]) -> Vec<String> {
         self.red
@@ -244,6 +259,19 @@ pub(super) fn add_reviews(pr: &mut Value, url: &str) {
 pub(super) const APPROVAL: &str = "your approval";
 
 impl Req {
+    /// Why a PR that isn't blocked can't merge yet, as a value.
+    pub(super) fn unmet_cause(&self) -> Cause {
+        if !self.requests.is_empty() {
+            Cause::Reviews
+        } else if !self.checks.unread.is_empty() {
+            Cause::Unread
+        } else if self.failing.is_empty() {
+            Cause::NotGreen
+        } else {
+            Cause::Checks
+        }
+    }
+
     /// All an override at `head` must name: what is unmet, and the approval it would post first.
     pub(super) fn to_name(&self, head: &str) -> Vec<String> {
         let mut all = self.unmet();
@@ -353,6 +381,7 @@ pub(super) fn requirements(url: &str, head: &str) -> Req {
                 if se.is_empty() { "no answer" } else { &se }
             )],
             pr: json!({}),
+            cause: Some(Cause::Unread),
             ..Req::default()
         };
     };
@@ -543,15 +572,21 @@ fn assess(
     let Approval { own, needs, .. } = *who;
     let (mut blocked, mut waiting, mut failing) = (Vec::new(), Vec::new(), Vec::new());
     let mut until_approval = Vec::new();
+    let mut cause = None;
     if pr["state"] != "OPEN" {
+        cause = Some(Cause::Closed);
         blocked.push(format!("PR {}", py_str(pr.get("state")).to_lowercase()));
     }
     if pr["headRefOid"] != head {
         let at = py_str(pr.get("headRefOid"));
+        cause = cause.or(Some(Cause::Moved));
         blocked.push(format!("head moved to {}", at.get(..7).unwrap_or(&at)));
     }
     match text(&pr, "mergeable") {
-        Some("CONFLICTING") => blocked.push("conflicts".into()),
+        Some("CONFLICTING") => {
+            cause = cause.or(Some(Cause::Conflicts));
+            blocked.push("conflicts".into());
+        }
         Some("UNKNOWN") => waiting.push("mergeable (GitHub still computing)".into()),
         _ => {}
     }
@@ -632,6 +667,7 @@ fn assess(
         }
     }
     let requests = crate::records::page::requests(&pr).unwrap_or_else(|why| {
+        cause = cause.or(Some(Cause::Unread));
         blocked.push(why);
         Vec::new()
     });
@@ -687,6 +723,7 @@ fn assess(
         pr,
         checks: required,
         requests,
+        cause,
     }
 }
 
@@ -1247,6 +1284,23 @@ pub(crate) fn withdraw_handoff(url: &str) -> Withdrawn {
     }
 }
 
+/// Why gh couldn't make a write: GitHub answered no, or didn't answer. Read off the form gh gives its
+/// own errors, which is all it tells.
+fn write_failed(stderr: &str) -> Cause {
+    static NO_ANSWER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?m)\(HTTP 5\d\d\)|^(gh: )?HTTP 5\d\d|^error connecting to |^(Get|Post) "https://[^"]*": |^timed out"#)
+            .expect("pattern compiles")
+    });
+    if stderr.trim().is_empty()
+        || NO_ANSWER.is_match(stderr)
+        || ratelimit::names_recorded_limit(stderr)
+    {
+        Cause::Unread
+    } else {
+        Cause::Refused
+    }
+}
+
 /// One merge's outcome: the merge commit, or why not, and what GitHub required.
 #[expect(
     clippy::struct_excessive_bools,
@@ -1256,6 +1310,8 @@ pub(crate) fn withdraw_handoff(url: &str) -> Withdrawn {
 pub(super) struct Merged {
     pub sha: Option<String>,
     pub error: Option<String>,
+    /// Why `error`, as a value.
+    pub cause: Option<Cause>,
     pub req: Req,
     pub via: Option<String>,
     pub queued: bool,
@@ -1317,6 +1373,7 @@ pub(super) fn run_merge(
     };
     if !req.blocked.is_empty() {
         out.error = Some(format!("not mergeable: {}", req.blocked.join(", ")));
+        out.cause = req.cause;
         out.req = req;
         return out;
     }
@@ -1329,6 +1386,7 @@ pub(super) fn run_merge(
         }
         Err(e) => {
             out.error = Some(e);
+            out.cause = Some(Cause::Unread);
             out.req = req;
             return out;
         }
@@ -1342,22 +1400,25 @@ pub(super) fn run_merge(
             Some(confirmed) => req.checks.override_red_refusal(&clears, confirmed),
             None => req.checks.refusal(&clears, handoff),
         };
+        let red = red.map(|why| (why, req.checks.cause(&clears)));
         red.or_else(|| {
             let (named, unmet) = (over?, req.to_name(head));
             if named.is_empty() {
-                return Some("the card changed; reload the page".into());
+                return Some(("the card changed; reload the page".into(), Cause::Changed));
             }
             unmet.iter().any(|u| !named.contains(u)).then(|| {
-                format!(
+                let why = format!(
                     "unmet now: {}; you confirmed only {}; reload the page",
                     unmet.join(", "),
                     named.join(", ")
-                )
+                );
+                (why, Cause::Changed)
             })
         })
     };
-    if let Some(why) = refusal(&req) {
+    if let Some((why, cause)) = refusal(&req) {
         out.error = Some(why);
+        out.cause = Some(cause);
         out.checks_refused = true;
         out.req = req;
         return out;
@@ -1376,12 +1437,14 @@ pub(super) fn run_merge(
         .flatten()
         .collect();
         out.error = Some(parts.join("; "));
+        out.cause = Some(req.unmet_cause());
         out.req = req;
         return out;
     }
     if req.pr["reviewDecision"] != "APPROVED" {
         let Some(me) = gh_login() else {
             out.error = Some("cannot tell which GitHub user the server runs as".into());
+            out.cause = Some(Cause::Unread);
             out.req = req;
             return out;
         };
@@ -1395,6 +1458,7 @@ pub(super) fn run_merge(
                 let (ok, _, se) = approve_at(&repo, &number, head);
                 out.approved = ok;
                 if !ok {
+                    out.cause = Some(write_failed(&se));
                     out.error = Some(if se.is_empty() {
                         "approving failed".into()
                     } else {
@@ -1410,6 +1474,7 @@ pub(super) fn run_merge(
         Ok(f) => f,
         Err(e) => {
             out.error = Some(e);
+            out.cause = Some(Cause::Unread);
             out.req = req;
             return out;
         }
@@ -1417,14 +1482,21 @@ pub(super) fn run_merge(
     if override_ {
         let again = requirements(url, head).given_over(given_over);
         let why = if !again.blocked.is_empty() {
-            Some(format!("not mergeable: {}", again.blocked.join(", ")))
+            Some((
+                format!("not mergeable: {}", again.blocked.join(", ")),
+                again.cause.unwrap_or(Cause::Refused),
+            ))
         } else if !matches!(stacked_on(&again.pr), Ok(None)) {
-            Some("its base changed or can't be read; reload the page".into())
+            Some((
+                "its base changed or can't be read; reload the page".into(),
+                Cause::Changed,
+            ))
         } else {
             refusal(&again)
         };
-        if let Some(why) = why {
+        if let Some((why, cause)) = why {
             out.error = Some(why);
+            out.cause = Some(cause);
             out.checks_refused = true;
             out.req = again;
             return out;
@@ -1453,6 +1525,7 @@ pub(super) fn run_merge(
     let (ok, _, se) = gh_long(&args);
     out.req = req;
     if !ok {
+        out.cause = Some(write_failed(&se));
         out.error = Some(if se.is_empty() {
             "gh pr merge failed".into()
         } else {
@@ -1910,13 +1983,13 @@ pub(super) fn approve_and_rerun(
     let Some(mut pr) = json_of(ok, &so).filter(Value::is_object) else {
         return (
             502,
-            json!({"error": format!("GitHub: {}", if se.is_empty() { "no answer" } else { &se })}),
+            json!({"error": format!("GitHub: {}", if se.is_empty() { "no answer" } else { &se }), "cause": Cause::Unread.name()}),
         );
     };
     if pr["state"] != "OPEN" {
         return (
             409,
-            json!({"error": format!("the PR is {}, not open", py_str(pr.get("state")).to_lowercase())}),
+            json!({"error": format!("the PR is {}, not open", py_str(pr.get("state")).to_lowercase()), "cause": Cause::Closed.name()}),
         );
     }
     if pr["headRefOid"] != head {
@@ -1927,7 +2000,7 @@ pub(super) fn approve_and_rerun(
                 "head moved: the PR is at {}, not {}; the domain re-runs `podio ready` to re-pin",
                 at.get(..7).unwrap_or(&at),
                 head.get(..7).unwrap_or(head)
-            )}),
+            ), "cause": Cause::Moved.name()}),
         );
     }
     let already =
@@ -1941,7 +2014,12 @@ pub(super) fn approve_and_rerun(
     };
     if !already {
         if let Some((status, why)) = unsaid {
-            return (status, json!({"error": why}));
+            let cause = if status == 409 {
+                Cause::Reviews
+            } else {
+                Cause::Unread
+            };
+            return (status, json!({"error": why, "cause": cause.name()}));
         }
         if let Err(o) = still() {
             return o;
@@ -1950,7 +2028,7 @@ pub(super) fn approve_and_rerun(
         if !ok {
             return (
                 502,
-                json!({"error": if se.is_empty() { "approving failed".to_string() } else { se }}),
+                json!({"cause": write_failed(&se).name(), "error": if se.is_empty() { "approving failed".to_string() } else { se }}),
             );
         }
     }

@@ -25,6 +25,7 @@ mod attention;
 pub(crate) mod auth;
 pub(crate) mod broker;
 pub(crate) mod envelope;
+mod fell;
 mod gates;
 mod github_app;
 mod http;
