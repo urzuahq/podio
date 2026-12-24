@@ -843,7 +843,7 @@
     switch (b.dataset.action) {
       case "merge": return b.dataset.overrideRed
         ? ["/merge", { todo, override_red: JSON.parse(b.dataset.overrideRed), head, card }]
-        : ["/merge", { todo, override: !!b.dataset.override, head, card }];
+        : ["/merge", { todo, override: !!b.dataset.override, override_unmet: b.dataset.overrideUnmet ? JSON.parse(b.dataset.overrideUnmet) : undefined, head, card }];
       case "approve-merge": return ["/approve-merge", { todo, head, card }];
       case "approve-todo": return ["/approve", { todo, head, card }];
       case "gate": return ["/gate", { todo, gate: b.dataset.gate, action: b.dataset.op, head, card }];

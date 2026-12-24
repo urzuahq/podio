@@ -646,6 +646,10 @@ pub(super) fn card(card: &Value) -> String {
             "Merge anyway (override)",
             &[
                 ("override", "1"),
+                (
+                    "override-unmet",
+                    &serde_json::to_string(&names).unwrap_or_default(),
+                ),
                 ("confirm", &format!("Tap again: merge with {} unmet", names.join(", "))),
                 (
                     "prompt",

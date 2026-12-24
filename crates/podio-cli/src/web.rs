@@ -434,11 +434,16 @@ impl App {
                 .map(str::to_string);
             (doc, status, headline, every, paused)
         };
+        let made = doc["cards"].clone();
         self.add_apply_checks(&mut doc, now, every, paused);
         self.add_accept_checks(&mut doc, now, every, paused);
         merge::add_checks(self, &mut doc, now, every, paused);
         allow::add(self, &mut doc);
-        queue::add_reviews(&store, &mut doc);
+        debug_assert_eq!(
+            uncovered(&made, &doc["cards"]),
+            Vec::<String>::new(),
+            "fields no card id covers and ADDED doesn't name"
+        );
         tabs::scope_cards(self, &mut doc);
         let version = version_of(&doc, &status, headline.as_deref());
         let new = {
@@ -492,6 +497,34 @@ impl App {
             }
         });
     }
+}
+
+/// What the server adds to a card after its id is made (`page::Scan::card`), so no id covers it,
+/// each with why that is safe. Anything else a card says belongs in `records/page.rs`, before the
+/// id: a debug build stops on a field that is on neither side.
+const ADDED: [(&str, &str); 8] = [
+    ("id", "an Accept or Apply id gains the branch tip"),
+    ("cost", "spend so far, which grows while agents work"),
+    ("apply_check", "read at the tip in the id, and again before the push"),
+    ("accept_check", "read at the tip in the id, and again before the push"),
+    ("merge_check", "GitHub's checks at the head in the id, read again before a merge; an override names what it saw"),
+    ("gates", "gate states, read again before a merge or an approval"),
+    ("allow", "the rule Always allow saves, sent back whole and compared"),
+    ("waits_on", "read again before a merge"),
+];
+
+/// The fields of `shown` the server changed since `made` that `ADDED` doesn't name.
+fn uncovered(made: &Value, shown: &Value) -> Vec<String> {
+    let cards = |v: &Value| v.as_array().cloned().unwrap_or_default();
+    let mut out = Vec::new();
+    for (a, b) in cards(made).iter().zip(cards(shown)) {
+        for (k, v) in b.as_object().into_iter().flatten() {
+            if a.get(k) != Some(v) && !ADDED.iter().any(|(n, _)| n == k) {
+                out.push(k.clone());
+            }
+        }
+    }
+    out
 }
 
 /// An Accept or Apply card's id: the store's card id, which covers everything the card shows and
@@ -1002,6 +1035,15 @@ mod tests {
             version_of(&at("x"), &status, None),
             version_of(&other, &status, None)
         );
+    }
+
+    #[test]
+    fn a_field_added_after_the_id_is_named_or_found() {
+        let made = json!([{"id": "a", "title": "T"}]);
+        let named = json!([{"id": "a:-", "title": "T", "merge_check": {}, "cost": 1}]);
+        assert!(uncovered(&made, &named).is_empty());
+        let other = json!([{"id": "a", "title": "U", "advice": "merge"}]);
+        assert_eq!(uncovered(&made, &other), ["title", "advice"]);
     }
 
     #[test]

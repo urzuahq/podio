@@ -22,6 +22,9 @@ use crate::records::{card, config, ratelimit};
 pub(super) type Outcome = (u16, Value);
 
 const FREE_MAX: usize = 1000;
+/// The longest card id an action takes: a todo id of 40, a time, two commits and a SHA-256, with
+/// room for a store's own `edited`.
+pub(super) const CARD_MAX: usize = 300;
 
 static HEAD: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[0-9a-f]{40}$").expect("pattern compiles"));
@@ -73,7 +76,7 @@ pub(super) fn still_shown(
     action: &str,
     shown: &str,
 ) -> Result<Value, Outcome> {
-    let c = page::store_card(st, &app.scope, subject, Prs::Open)
+    let c = card_in(app, st, subject, Prs::Open)?
         .ok_or_else(|| no(409, "this is no longer a card for you; reload the page"))?;
     if !offers(&c, action) {
         return Err(no(403, format!("this card has no {action} button")));
@@ -88,6 +91,22 @@ pub(super) fn still_shown(
         return Err(changed());
     }
     Ok(c)
+}
+
+/// The PR's latest review, read beside a state. While a write holds the store no other writer can
+/// add one, so inside a write it is the review the write goes by.
+fn review(app: &App, url: &str) -> Result<Option<Value>, String> {
+    page::review_of(&app.ctx.open_read_only()?, url)
+}
+
+/// The card for `subject` in `st`, as the page shows it.
+pub(super) fn card_in(
+    app: &App,
+    st: &State,
+    subject: &str,
+    prs: Prs,
+) -> Result<Option<Value>, Outcome> {
+    page::store_card(st, &app.scope, subject, prs, &|u| review(app, u)).map_err(|e| no(500, e))
 }
 
 pub(super) fn changed() -> Outcome {
@@ -439,7 +458,7 @@ impl AcceptRequest {
         let id = id_of(body, "id").ok_or_else(|| no(400, "bad request"))?;
         let field = |k: &str| text(body, k).unwrap_or_default().to_string();
         let (card, head) = (field("card"), field("head"));
-        if card.is_empty() || card.len() > 200 || !HEAD.is_match(&head) {
+        if card.is_empty() || card.len() > CARD_MAX || !HEAD.is_match(&head) {
             return Err(no(
                 400,
                 "card and head: the card and commit the page showed",
@@ -589,7 +608,10 @@ impl ApplyRequest {
         let id = id_of(body, "id").ok_or_else(|| no(400, "bad request"))?;
         let field = |k: &str| text(body, k).unwrap_or_default().to_string();
         let (card, sha256, head) = (field("card"), field("sha256"), field("head"));
-        if card.is_empty() || card.len() > 200 || !SHA256.is_match(&sha256) || !HEAD.is_match(&head)
+        if card.is_empty()
+            || card.len() > CARD_MAX
+            || !SHA256.is_match(&sha256)
+            || !HEAD.is_match(&head)
         {
             return Err(no(
                 400,
@@ -801,7 +823,10 @@ fn approve_now(app: &App, login: &str, body: &Value, su: &StepUp) -> Outcome {
         Ok(st) => st,
         Err(o) => return o,
     };
-    let facts = page::gate_facts(&st, &subject);
+    let facts = match page::gate_facts(&st, &subject, &|u| review(app, u)) {
+        Ok(f) => f,
+        Err(e) => return no(500, e),
+    };
     let card = match gate_card(app, &subject, &shown) {
         Ok(c) => c,
         Err(o) => return o,
@@ -864,7 +889,7 @@ fn approve_now(app: &App, login: &str, body: &Value, su: &StepUp) -> Outcome {
     });
     if !already {
         match read(app) {
-            Ok(st) if page::gate_facts(&st, &subject) == facts => {}
+            Ok(st) if page::gate_facts(&st, &subject, &|u| review(app, u)) == Ok(facts) => {}
             Ok(_) => return changed(),
             Err(o) => return o,
         }

@@ -650,13 +650,13 @@ fn handle(app: &App, method: &Method, path: &str, h: &HeaderMap, body: &[u8]) ->
     }
     let stepped = if auth::needs_step_up(path) || (path == "/answer" && sent.is_some()) {
         let target = auth::Target { path, body: &body };
-        // A merge past red checks and a batch approval never ride the window, nor open one; nor
+        // An overriding merge and a batch approval never ride the window, nor open one; nor
         // does any action of a page served through the broker, which writes only what the
         // person's passkey signed (spec/page.md, The broker).
         let window = session.as_ref().filter(|_| {
             !(broker::enabled()
                 || path == "/approve-batch"
-                || path == "/merge" && body.get("override_red").is_some())
+                || path == "/merge" && merge::overrides(&body))
         });
         // One that runs as the person on GitHub rides it only while this process holds the key.
         let rides = !super::github_app::acts_as_person(app, &login, path)
