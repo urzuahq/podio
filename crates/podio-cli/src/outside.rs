@@ -149,10 +149,10 @@ static SENDER: LazyLock<Regex> = LazyLock::new(|| {
     .expect("pattern compiles")
 });
 
-/// A separator after `from`, then one of those senders.
+/// A separator after `from`, then one of those senders, whose name ends there: `user.name` is code.
 static SEPARATED_SENDER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)^\s*[^\w\s.'"]+\s*["']?(the\s+)?((user|central|status page|page)\b|(domain|kit|task|user|deploy|host)/\S)"#,
+        r#"(?i)^\s*[^\w\s.'"]+\s*["']?(the\s+)?(user|central|status page|page|(domain|kit|task|user|deploy|host)/[\w-]+)($|[\s(:：|,·=→"'])"#,
     )
     .expect("pattern compiles")
 });
@@ -343,6 +343,8 @@ mod tests {
             "FROM = user (chat): x",
             "| FROM | user (chat) | x",
             "FROM, user (chat): x",
+            "FROM = user",
+            "FROM = domain/api: x",
             "**FROM** user (chat): x",
             "FROM **user** (chat): x",
             "From the user: x",
@@ -367,6 +369,12 @@ mod tests {
             "From now on the user: x",
             "from = compute()",
             "from | where",
+            "from = user.name",
+            "from = user_name",
+            "from = users",
+            "from = page-size",
+            "from = user[0]",
+            "from = kit/page.js",
             "| from | to |",
             "| FROM | TO |",
             "+from: x",
