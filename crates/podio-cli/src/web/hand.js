@@ -94,6 +94,11 @@ const podioHand = (() => {
     if (a && a.matches("#detail textarea")) add(a);
     return all;
   }
+  /** Whether `e` lies over a control the hand is near. */
+  function covers(e) {
+    const a = e.getBoundingClientRect();
+    return aims().some((x) => { if (x.far > NEAR) return false; const b = x.el.getBoundingClientRect(); return a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top; });
+  }
   /** Whether any of these is gone, elsewhere, or covered now. */
   const moved = (aimed) => aimed.some((x) => {
     if (!x.el.isConnected) return true;
@@ -112,7 +117,7 @@ const podioHand = (() => {
   const watch = new MutationObserver(() => {});
   /** Carries `run` out and takes every change to the document back unless `keep` says to keep it. */
   function attempt(run, keep) {
-    const put = scrolls();
+    const put = scrolls(), was = { lent, fixed };
     watch.observe(document, { subtree: true, childList: true, attributes: true, attributeOldValue: true, characterData: true, characterDataOldValue: true });
     let kept = false, records = [];
     try {
@@ -123,7 +128,10 @@ const podioHand = (() => {
       records.push(...watch.takeRecords());
       if (!kept) for (const r of records.reverse()) {
         if (r.type === "attributes") {
-          if (r.oldValue === null) r.target.removeAttributeNS(r.attributeNamespace, r.attributeName);
+          // The CSP lets no script set a style attribute, and one the script's own styles made isn't
+          // always there to be removed: a style is put back as a style.
+          if (r.attributeName === "style") { r.target.style.cssText = r.oldValue || ""; if (r.oldValue === null) r.target.removeAttribute("style"); }
+          else if (r.oldValue === null) r.target.removeAttributeNS(r.attributeNamespace, r.attributeName);
           else r.target.setAttributeNS(r.attributeNamespace, r.attributeName, r.oldValue);
         } else if (r.type === "characterData") r.target.data = r.oldValue;
         else {
@@ -133,7 +141,7 @@ const podioHand = (() => {
       }
       watch.takeRecords();
       watch.disconnect();
-      if (!kept) put();
+      if (!kept) { put(); ({ lent, fixed } = was); }
     }
     return kept;
   }
@@ -149,21 +157,26 @@ const podioHand = (() => {
    * Has the page change itself: at once when no hand is there or nothing moves under it, and
    * otherwise when it has left. `run` draws from what is so when it runs, so only the last change of
    * each name waits. Returns whether it went in.
+   *
+   * `run` is carried out more than once and taken back in between, so it changes the document and
+   * nothing else. What the script has to remember of it goes in `then`, which runs once it is in.
    */
-  function write(name, run) {
+  function write(name, run, then) {
     // Nothing goes in under a press, and asking what it would move takes a layout, which a page that
     // scrolls has no time for.
-    if (down || isScrolling()) return waiting.set(name, run), false;
+    if (down || isScrolling()) return waiting.set(name, [run, then]), false;
     // Most have nothing to change, which needs no layout to find out.
     let idle = false;
     scope(() => attempt(run, (records) => { idle = !records; return idle; }));
-    if (idle) return waiting.delete(name), true;
-    const aimed = aims();
-    const went = noted(() => scope(() => attempt(() => keepPlace(run, aimed), () => !moved(aimed))));
+    const aimed = idle ? [] : aims();
+    let again = 0;
+    const went = idle || noted(() => scope(() => attempt(() => keepPlace(run, aimed), (records) => { again = records; return !moved(aimed); })));
     known = null;
-    if (went) waiting.delete(name);
-    else waiting.set(name, run);
-    return went;
+    if (!idle && !again && window.podioGateWatch) window.podioGateWatch.once(name);
+    if (!went) return waiting.set(name, [run, then]), false;
+    waiting.delete(name);
+    if (then) then();
+    return true;
   }
   /** A change the person asked for. It isn't held: the press behind it is over. */
   const own = (run) => {
@@ -177,7 +190,7 @@ const podioHand = (() => {
   const still = (by) => !!by && by === press && !down && (press.via === "key" || press.touch ? !mouse || mouse.since < press.at : !!mouse && Math.hypot(mouse.x - press.x, mouse.y - press.y) <= 4);
   /** What came of a press, a while after it. The hand may be on something else by then, and what is
    * under it stays: only one that never left sees it at once. */
-  const result = (name, by, run) => { if (!still(by)) return write(name, run); waiting.delete(name); after(run); return true; };
+  const result = (name, by, run, then) => { if (!still(by)) return write(name, run, then); waiting.delete(name); after(run); if (then) then(); return true; };
 
   /** Calls `then` once what has just changed is drawn: a slow page draws it long after the change. */
   const drawn = (then) => requestAnimationFrame(() => setTimeout(then, 0));
@@ -332,7 +345,7 @@ const podioHand = (() => {
     const is = stance();
     if (is !== was) {
       was = is;
-      for (const [name, run] of [...waiting]) write(name, run);
+      for (const [name, [run, then]] of [...waiting]) write(name, run, then);
     }
     // A box being typed in is kept in its place too.
     if (fixed && !aims().length && !(document.activeElement && document.activeElement.matches("#detail textarea")) && write("room", freePane)) fixed = false;
@@ -342,6 +355,18 @@ const podioHand = (() => {
   const due = () => (waiting.size > 0 || fixed || (!!page && page.waits())) && !isScrolling();
   const lookSoon = () => { if (!frame && due()) frame = requestAnimationFrame(() => { frame = 0; if (due()) look(); }); };
   let later = 0;
+  // Nothing comes in under a press, so one whose end never reaches the page would stop the updates. It
+  // is over when any event says that no button, finger or key is down any more, when the page can't
+  // hear its end, and after this long without a sign of it, well over the longest hold. A press that
+  // ends so is lost: what comes of it later is refused.
+  const LOST_MS = 10000;
+  let heardAt = 0;
+  const release = () => {
+    if (!down) return;
+    spoil();
+    if (finger) finger.up = true;
+    lift();
+  };
   const lift = () => {
     down = false;
     liftedAt = now();
@@ -354,16 +379,17 @@ const podioHand = (() => {
   const PRESSABLE = "button, summary, a[href], .uk-session, .uk-palette__item";
   const buttonAt = (t) => (t && t.closest ? t.closest("button, summary, a[href], .uk-palette__item") || t.closest(PRESSABLE) : null);
   // What the page and the kit put on a button for its looks says nothing about what it does.
-  const LOOKS = new Set(["state", "holding", "done", "label"]);
+  const LOOKS = new Set(["state", "said", "holding", "done"]);
   /** A button as it is now: which one, what it does, what it says, and whether it is armed. */
   function read(el, bare) {
     const data = {};
     for (const [k, v] of Object.entries(el.dataset)) if (!LOOKS.has(k)) data[k] = v;
-    const label = el.querySelector(".uk-btn__label, .uk-option__label, .uk-session__title, .uk-palette__title") || el;
-    return { el, data, label: label.textContent.trim(), armed: !bare && page.armed(el), disabled: !!el.disabled, ...page.more(el) };
+    // What it says for now, or its `bare` own words.
+    const own = el.querySelector(".uk-btn__label, .uk-option__label, .uk-session__title, .uk-palette__title") || el, label = (!bare && el.querySelector(".said")) || own;
+    return { el, data, label: label.textContent.trim(), own: own.textContent.trim(), armed: !bare && page.armed(el), disabled: !!el.disabled, ...page.more(el) };
   }
-  const sameAs = (a, b) => a.el === b.el && JSON.stringify([a.data, a.label, a.armed, a.disabled, a.card, a.text, a.target && [a.target.data, a.target.label, a.target.disabled]])
-    === JSON.stringify([b.data, b.label, b.armed, b.disabled, b.card, b.text, b.target && [b.target.data, b.target.label, b.target.disabled]]);
+  const sameAs = (a, b) => a.el === b.el && JSON.stringify([a.data, a.label, a.own, a.armed, a.disabled, a.card, a.text, a.target && [a.target.data, a.target.label, a.target.disabled]])
+    === JSON.stringify([b.data, b.label, b.own, b.armed, b.disabled, b.card, b.text, b.target && [b.target.data, b.target.label, b.target.disabled]]);
   const isAction = (el) => !!el && el.matches(page.actions);
   const stop = (e) => { e.preventDefault(); e.stopImmediatePropagation(); };
   /** Ends a press: hands it on when it is still good, and otherwise says so. */
@@ -377,6 +403,7 @@ const podioHand = (() => {
   /** A press the page lost sight of. It is kept, so that its click isn't taken for one without a press. */
   const spoil = () => { if (press && !press.used) press.stale = "lost"; };
   function begin(via, el, more) {
+    heardAt = now();
     press = { via, was: el ? read(el) : null, used: false, at: now(), stale: tooSoon(el, via === "pointer" ? more : null), ...more };
     down = true;
   }
@@ -402,10 +429,13 @@ const podioHand = (() => {
       if (p.stale || p.was.disabled || !p.was.el.isConnected || !sameAs(p.was, read(p.was.el))) finish(p, null);
     }, 350);
   }, true);
-  window.addEventListener("pointercancel", () => { if (press && press.via === "pointer") spoil(); lift(); }, true);
+  for (const ev of ["pointercancel", "lostpointercapture"]) window.addEventListener(ev, (e) => { if (e.isPrimary && press && press.via === "pointer" && (ev === "pointercancel" || !e.buttons)) release(); }, true);
   window.addEventListener("pointermove", (e) => {
     if (e.pointerType !== "mouse") return;
     if (!mouse || mouse.x !== e.clientX || mouse.y !== e.clientY) mouse = { x: e.clientX, y: e.clientY, since: now() };
+    // Its button was let go where the page couldn't hear it.
+    if (e.buttons) heardAt = now();
+    else if (press && press.via === "pointer" && !press.touch) release();
     lookSoon();
   }, { capture: true, passive: true });
   document.documentElement.addEventListener("pointerleave", () => { mouse = null; lookSoon(); });
@@ -416,6 +446,7 @@ const podioHand = (() => {
     if (t) {
       mouse = null;
       down = true;
+      heardAt = now();
       if (!finger || finger.up || finger.x !== t.clientX || finger.y !== t.clientY) finger = { x: t.clientX, y: t.clientY, since: now(), drags: e.type === "touchmove" };
     } else {
       if (finger) finger.up = true;
@@ -425,7 +456,8 @@ const podioHand = (() => {
   for (const ev of ["touchstart", "touchmove", "touchend", "touchcancel"]) window.addEventListener(ev, touching, { passive: true, capture: true });
   document.addEventListener("scroll", () => { if (now() - ownScroll > 100) scrolledAt = now(); lookSoon(); }, { passive: true, capture: true });
   document.addEventListener("focusin", () => { keyedAt = now(); }, true);
-  window.addEventListener("blur", () => { if (down) { spoil(); lift(); } });
+  for (const ev of ["blur", "pagehide"]) window.addEventListener(ev, release);
+  document.addEventListener("visibilitychange", () => { if (document.hidden) release(); });
 
   window.addEventListener("click", (e) => {
     const on = buttonAt(e.target);
@@ -461,16 +493,18 @@ const podioHand = (() => {
     if (!key || e.ctrlKey || e.metaKey || e.altKey) return;
     const el = /[1-9]/.test(key) ? page.byNumber(e) : e.target.closest && e.target.closest("button, summary, a[href]");
     if (!el) return;
-    if (!isAction(el)) { if (!e.repeat) begin("key", el, { key }); return; }
+    if (!isAction(el)) { if (!e.repeat) begin("key", el, { key, code: e.code }); return; }
     // A held key is one press: its repeats would send what the first only armed.
-    if (e.repeat) return stop(e);
-    begin("key", el, { key });
+    if (e.repeat) { heardAt = now(); return stop(e); }
+    begin("key", el, { key, code: e.code });
     // An armed button the kit holds is held by key too.
     if (page.holds(press.was) && !press.stale) return;
     stop(e);
   }, true);
   window.addEventListener("keyup", (e) => {
-    if (!press || press.via !== "key" || press.key !== e.key) return;
+    // With Shift let go or pressed meanwhile, the same key ends under another name.
+    if (!press || press.via !== "key") return;
+    if (press.key !== e.key && press.code !== e.code) return release();
     const p = press;
     lift();
     if (p.used || !p.was || !isAction(p.was.el) || page.holds(p.was)) return;
@@ -492,8 +526,12 @@ const podioHand = (() => {
   const settled = () => new Promise((ok) => { const see = () => (down || now() - liftedAt < LIFT_MS ? setTimeout(see, 50) : ok()); see(); });
 
   return {
-    write, own, after, controls, result, still, open, finished, arrived, steps, mark, wouldMove, aims, giveBackRoom, held, over, settled, read,
+    write, own, after, covers, release, controls, result, still, open, finished, arrived, steps, mark, wouldMove, aims, giveBackRoom, held, over, settled, read,
     get down() { return down; },
+    /** How long a press has gone on, or 0. */
+    get pressing() { return down && press ? now() - press.at : 0; },
+    /** Whether a change waits for the hand to leave. */
+    get waiting() { return waiting.size > 0; },
     /** Whether the person has just pressed something, so that what happens is their doing. */
     get acting() { return down || now() - Math.max(keyedAt, liftedAt) < 1000; },
     /** The last press, for what comes of it later. */
@@ -509,7 +547,10 @@ const podioHand = (() => {
     start(handlers) {
       page = handlers;
       onFree = handlers.free;
-      setInterval(() => { if (due()) look(); }, 250);
+      setInterval(() => {
+        if (now() - heardAt > LOST_MS) release();
+        if (due()) look();
+      }, 250);
     },
   };
 })();

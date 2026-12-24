@@ -134,6 +134,9 @@ const podioPatch = (() => {
   const wrapped = (node) => (node.parentElement && node.parentElement.localName === "uk-hold-button" ? node.parentElement : node);
   const detach = (node) => wrapped(node).remove();
 
+  /** Whether the kit has a button say something else for a moment, such as "Copied". It keeps the
+   * button's own words aside and puts the same ones back. */
+  const kitSays = (within) => { const b = within.closest("button"); return !!b && ["copied", "failed"].includes(b.dataset.state); };
   /** Carries the steps out on the page; `made` gets every element that wasn't on it. */
   function carryOut(steps, made) {
     // Children are placed before their old parts are swapped into the new render, which moves them.
@@ -141,11 +144,12 @@ const podioPatch = (() => {
       if (s.do === "pair") live.set(s.n, live.get(s.b));
       else if (s.do === "attr") setAttr(s.on, s.name, s.was, s.now);
       else if (s.do === "text") {
-        if (s.on.parentNode && s.within.contains(s.on)) s.on.data = s.n.data;
-        else if (s.alone) {
-          const label = s.within.querySelector(":scope > .uk-btn__label") || s.within;
-          label.textContent = s.n.data;
-          live.set(s.n, label.firstChild);
+        if (s.within.contains(s.on)) s.on.data = s.n.data;
+        // The script writes some texts itself, such as a time.
+        else if (s.alone && !kitSays(s.within)) {
+          const words = s.within.querySelector(":scope > :is(.uk-btn__label, .uk-option__label)") || s.within;
+          words.textContent = s.n.data;
+          live.set(s.n, words.firstChild);
         }
       } else if (s.do === "redraw") {
         const on = create(s.n);
@@ -179,7 +183,10 @@ const podioPatch = (() => {
   }
   function commit(steps, made) {
     carryOut(steps, made);
-    for (const s of steps) if (s.do === "keep") s.n.replaceWith(s.b);
+    for (const s of steps) {
+      if (s.do === "keep") s.n.replaceWith(s.b);
+      else if (s.do === "text" && !s.on.isConnected && kitSays(s.within)) s.on.data = s.n.data;
+    }
   }
 
   /**

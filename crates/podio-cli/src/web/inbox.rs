@@ -808,8 +808,13 @@ mod tests {
         let js = super::super::render::JS;
         assert!(js.contains("list.compare = "));
         assert!(!js.contains("list.regroup = "), "the kit isn't patched");
-        let held = js.find("if (e.repeat) return stop(e);").unwrap();
-        let press = held + js[held..].find("begin(\"key\", el, { key });").unwrap();
+        let held = js
+            .find("if (e.repeat) { heardAt = now(); return stop(e); }")
+            .unwrap();
+        let press = held
+            + js[held..]
+                .find("begin(\"key\", el, { key, code: e.code });")
+                .unwrap();
         assert!(press - held < 100, "a repeat begins no press");
     }
 

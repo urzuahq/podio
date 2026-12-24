@@ -186,6 +186,7 @@ class Site {
 /** Runs in the page: presses made of the events a browser sends, all at once, for the moments a test
  * can't hit from outside. `between` runs with the press down, and `after` once it is let go. */
 function handTools() {
+  window.__fetch = window.fetch.bind(window);
   const wait = async (f) => { if (f) await f(); };
   window.__tap = async (x, y, { touch = false, between, after } = {}) => {
     const at = () => document.elementFromPoint(x, y) || document.body, kind = touch ? "touch" : "mouse";
@@ -413,7 +414,7 @@ function watchGate() {
     if (Date.now() - input < 100) return;
     for (const r of records) {
       const e = r.target.nodeType === 1 ? r.target : r.target.parentElement;
-      if (!e || e.closest("#notices, uk-undo-bar, .uk-palette__empty, uk-count-header, .uk-session-list__empty") || (r.type === "attributes" && LOOKS.test(r.attributeName))) continue;
+      if (!e || e.closest("#notices, [data-copy], uk-undo-bar, .uk-palette__empty, uk-count-header, .uk-session-list__empty") || (r.type === "attributes" && LOOKS.test(r.attributeName))) continue;
       if (r.attributeName === "style" && e.matches(".uk-hold") && [...e.style].every((k) => k === "--uk-hold-progress")) continue;
       const nodes = [...r.addedNodes, ...r.removedNodes];
       if (nodes.length && nodes.every((n) => n.nodeType === 1 && (n.hidden || n.matches(".uk-session") || n.matches(".uk-session__digit, .uk-session__more, .uk-sr-only")))) continue;
@@ -429,6 +430,8 @@ function watchGate() {
   window.podioGateWatch = {
     enter() { if (!depth++ && on) note(on.takeRecords()); },
     leave() { if (!--depth && on) on.takeRecords(); },
+    /** A write that changes the page once and not again keeps something the page can't take back. */
+    once(name) { found.push(`"${name}" changed something besides the document`); },
   };
 }
 
@@ -473,6 +476,18 @@ class Tab {
     t.auth = (await t.send("WebAuthn.addVirtualAuthenticator", { options: {
       protocol: "ctap2", transport: "internal", hasResidentKey: true, hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true,
     } })).authenticatorId;
+    return t;
+  }
+  /** Another tab of the same browser, which shares its storage and its session. */
+  async beside(url) {
+    const { targetId } = await this.send("Target.createTarget", { url: "about:blank" });
+    const t = new Tab(), host = new URL(this.ws.url).host;
+    Object.assign(t, { n: 0, waits: new Map(), gone: null, loads: 0, errors: [], site: this.site, ws: new WebSocket(`ws://${host}/devtools/page/${targetId}`), shut: () => { t.ws.close(); return this.send("Target.closeTarget", { targetId }); } });
+    await new Promise((ok) => t.ws.addEventListener("open", ok));
+    t.ws.addEventListener("message", (m) => { const d = JSON.parse(m.data), w = t.waits.get(d.id); if (w) { t.waits.delete(d.id); if (d.error) w.no(new Error(d.error.message)); else w.ok(d.result); } if (d.method === "Page.loadEventFired") t.loads++; });
+    for (const d of ["Page", "Runtime"]) await t.send(d + ".enable");
+    await t.size(false);
+    await t.go(url);
     return t;
   }
   send(method, params = {}) {
@@ -621,6 +636,23 @@ async function showItem(site, tab, id) {
   if (!tab.phone) await tab.away();
   await tab.until(`!${button(id, "done")}.disabled`);
   await sleep(1000);
+}
+
+/** Runs in the page: each button of a card that is as new as the server's, with other words than there. */
+async function staleWords() {
+  const got = window.__fetch ? await __fetch(location.pathname).catch(() => null) : null;
+  if (!got || !got.ok || !(got.headers.get("content-type") || "").startsWith("text/html")) return [];
+  const d = new DOMParser().parseFromString(await got.text(), "text/html"), wrong = [];
+  const words = (b) => (b.querySelector(".uk-btn__label, .uk-option__label") || b).textContent.trim();
+  const which = (b) => [b.dataset.action, b.dataset.pick, b.dataset.reply, b.dataset.free, b.dataset.gate, b.dataset.op, b.dataset.override, b.dataset.overrideRed].join();
+  const cards = new Map([...d.querySelectorAll(".uk-session, .detail-item")].map((e) => [e.dataset.for ? "item " + e.dataset.for : e.dataset.id, e]));
+  for (const e of document.querySelectorAll(".uk-session, .detail-item")) {
+    const now = cards.get(e.dataset.for ? "item " + e.dataset.for : e.dataset.id);
+    if (!now) continue;
+    const says = new Map([...now.querySelectorAll("button.act, .row-act")].map((b) => [which(b), words(b)]));
+    for (const b of e.querySelectorAll("button.act, .row-act")) if (says.has(which(b)) && says.get(which(b)) !== words(b)) wrong.push(`${words(b)}, not ${says.get(which(b))}`);
+  }
+  return wrong;
 }
 
 /** Serves the page with todo `b`'s row, detail and palette entry `n` times over, as a store with that
@@ -1185,6 +1217,26 @@ const CASES = {
     await tab.until(`!${revoke("alpha")} && !${revoke("gamma")}`, "the list, once the pointer is away");
   },
 
+  async "a setting being typed isn't lost when an earlier one is saved"(site, tab) {
+    site.todo("The first one");
+    await signIn(site, tab);
+    await tab.send("Page.addScriptToEvaluateOnNewDocument", { source: `{ const real = window.fetch; window.__rules = [{ key: "allow.alpha", rule: "Allow alpha", scope: "t", login: "me@github", at: "2026-12-01T00:00:00Z" }];
+      window.fetch = async (u, o) => { if (String(u).endsWith("/security/set")) { window.__asked = true; await new Promise((ok) => setTimeout(ok, 1500)); __rules = []; return new Response(JSON.stringify({ key: "allow.alpha" }), { status: 200 }); }
+        const r = await real(u, o); if (!String(u).endsWith("/whoami")) return r; return new Response(JSON.stringify({ ...(await r.json()), allow_rules: __rules })); }; }` });
+    await tab.go(site.origin + "/#more");
+    const revoke = "document.querySelector('.allow-item button')", box = "document.querySelector('input[aria-label=gates_off]')";
+    await tab.until(`!!${revoke} && !${revoke}.disabled`);
+    await tab.ev("document.querySelector('details.settings').open = true");
+    await sleep(900);
+    await tab.click(revoke);
+    await tab.click(revoke);
+    await tab.until("window.__asked");
+    await tab.click(box);
+    await tab.type("half a wo");
+    await sleep(2500);
+    assert.deepEqual(await tab.ev(`[${box}.value, document.activeElement === ${box}]`), ["half a wo", true]);
+  },
+
   async "what is typed while a note is being saved stays, and is saved next"(site, tab) {
     const id = site.todo("The first one");
     await signIn(site, tab);
@@ -1220,6 +1272,8 @@ const CASES = {
       await watchPlace(tab, act);
       const more = "document.querySelector('#headline-more')";
       assert.ok(await tab.ev(`!!${more} && !${more}.hidden`), "it says there is more");
+      assert.ok(await tab.ev(`(() => { const a = ${more}.getBoundingClientRect(); return [...document.querySelectorAll("#sort, #views a, #keys")].every((e) => { const b = e.getBoundingClientRect(); return !b.width || a.right <= b.left || a.left >= b.right || a.bottom <= b.top || a.top >= b.bottom; }) && a.right <= innerWidth; })()`), "it covers nothing else that can be pressed");
+      await tab.shot(`headline-cut-${phone ? "phone" : "desktop"}`);
       await tab.click(more);
       const all = "document.querySelector('#headline-all')";
       assert.ok(await tab.ev(`(() => { const e = ${all}, r = e.getBoundingClientRect(); return !e.hidden && e.textContent === ${JSON.stringify(long)} && e.scrollHeight <= e.clientHeight + 1 && r.left >= 0 && r.right <= innerWidth && r.bottom <= innerHeight; })()`), "all of it is on the screen");
@@ -1290,7 +1344,7 @@ const CASES = {
       const [x, y] = await tab.at(row(a) + ".querySelector('.row-act')");
       for (let turn = 0; turn < 6; turn++) {
         k++;
-        await tab.ev(`window.__k = "${k}"; __parts.clear(); __pressed.length = 0; document.querySelectorAll("#notices button").forEach((e) => e.click()); true`);
+        await tab.ev(`window.__k = "${k}"; window.__since = 0; __parts.clear(); __pressed.length = 0; document.querySelectorAll("#notices button").forEach((e) => e.click()); true`);
         if (!phone && turn >= 3) {
           await watchPlace(tab, `document.elementFromPoint(${x}, ${y}).closest(".row-act")`);
           await move(tab, x, y);
@@ -1304,8 +1358,9 @@ const CASES = {
         if (!phone && turn >= 3) {
           await sleep(4000);
           await keptPlace(tab, "through every part");
-          await tab.away();
-        }
+        } else await tab.until("__pressed.length >= 4 || Date.now() - (window.__since ||= Date.now()) > 6000", "the presses");
+        // The mouse that pressed is still there, and the page would wait for it.
+        await tab.away();
         await tab.until(`document.querySelectorAll('.uk-session[data-id$="${k}"]').length > 100`, "every part", 30000);
         await tab.send("Emulation.setCPUThrottlingRate", { rate: 1 });
         const { torn, parts, pressed } = await tab.ev("({ torn: __torn.slice(0, 5), parts: [...__parts], pressed: __pressed })");
@@ -1365,6 +1420,439 @@ const CASES = {
     await tab.until("/nothing was sent/.test(document.querySelector('#notices').textContent)", "the refusal");
     assert.ok(await tab.ev("/Reload the page/.test(document.querySelector('#notices').textContent)"), await tab.ev("document.querySelector('#notices').textContent"));
     assert.equal(site.podio("todo", "list").length, 1);
+  },
+
+  async "the detail follows a row the kit selects by itself, with a hand there or not"(site, tab) {
+    const [a, b, c] = ["The first one", "The second one", "The third one"].map((t) => site.todo(t));
+    await signIn(site, tab);
+    await tab.go(site.origin + "/#needs");
+    const shows = (id) => tab.ev(`(() => { const on = [...document.querySelectorAll(".detail-item:not([hidden])")].map((e) => e.dataset.for.split("@")[0]); return JSON.stringify(on); })()`).then((x) => assert.equal(x, `["todo:${id}"]`));
+    const kit = (id) => tab.ev(`document.querySelector("#inbox").select(${row(id)}.dataset.id, false), true`);
+    await tab.click(row(a) + ".querySelector('.uk-session__title')");
+    await tab.away();
+    await sleep(1500);
+    await shows(a);
+    await kit(b);
+    await sleep(700);
+    await shows(b);
+    // With the pointer on a button of the card shown, that card stays until the pointer has gone.
+    const [x, y] = await tab.at(button(b, "done"));
+    await move(tab, x, y);
+    await sleep(1500);
+    site.podio("todo", "set", String(c), "The third one", "--why", "A reason that takes some lines. ".repeat(20));
+    await sleep(1500);
+    await kit(c);
+    await sleep(1500);
+    const at = JSON.parse(await tab.ev(`JSON.stringify([...document.querySelectorAll(".detail-item:not([hidden])")].map((e) => e.dataset.for.split("@")[0]))`));
+    assert.ok(at.length === 1 && [`todo:${b}`, `todo:${c}`].includes(at[0]), `one card is shown: ${at}`);
+    await tab.away();
+    await sleep(1200);
+    await shows(c);
+    assert.ok(await tab.ev("document.querySelector('.detail__pos').textContent.startsWith('3 of 3') || document.querySelector('.detail__pos').textContent.includes(' of 3')"));
+  },
+
+  async "a change that is taken back leaves every style as it was"(site, tab) {
+    const t = site.todo("The first one");
+    await signIn(site, tab);
+    await showItem(site, tab, t);
+    const [x, y] = await tab.at(button(t, "done"));
+    await tab.ev(`document.querySelector("main").style.paddingBottom = "77px"; document.querySelector("#detail").style.minHeight = "301px"; true`);
+    await move(tab, x, y);
+    await sleep(300);
+    assert.equal(await tab.ev(`podioHand.write("a test", () => { document.querySelector("main").style.paddingBottom = "0px"; document.querySelector("#detail").style.minHeight = ""; ${item(t)}.style.marginTop = "90px"; })`), false, "it would move Done");
+    assert.deepEqual(await tab.ev(`[getComputedStyle(document.querySelector("main")).paddingBottom, getComputedStyle(document.querySelector("#detail")).minHeight, getComputedStyle(${item(t)}).marginTop]`), ["77px", "301px", "0px"]);
+  },
+
+  async "updates that wait for a hand say so, quietly"(site, tab) {
+    const t = site.todo("The first one"), d = decision(site, "Ship it?");
+    await signIn(site, tab);
+    const live = "document.querySelector('#live')", said = `!${live}.hidden && ${live}.textContent === "Updates paused"`;
+    // A pointer that rests for minutes on a button the update would move sideways.
+    const no = `[...${item(d)}.querySelectorAll('button.act[data-reply]')].find((x) => x.dataset.reply === "no")`;
+    await tab.go(site.origin + "/#needs");
+    await tab.click(row(d) + ".querySelector('.uk-session__title')");
+    await tab.away();
+    await sleep(1000);
+    const [x, y] = await tab.at(no);
+    await watchPlace(tab, no);
+    await move(tab, x, y);
+    site.podio("decision", "set", String(d), "--reply", "yes, as soon as it is green", "--reply", "no");
+    await sleep(8000);
+    assert.ok(await tab.ev(`${live}.hidden`), "not for a hand that has only just come to rest");
+    await tab.until(said, "the note", 12000);
+    await tab.shot("updates-paused-desktop");
+    await keptPlace(tab, "with the note");
+    assert.ok(await tab.ev(`document.elementFromPoint(${x}, ${y}).closest("button") === ${no}`));
+    const over = `(() => { const a = ${live}.getBoundingClientRect(), b = ${no}.getBoundingClientRect(); return a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top; })()`;
+    assert.ok(!(await tab.ev(over)), "it isn't over the button");
+    await tab.away();
+    await tab.until(`${live}.hidden && ${item(d)}.textContent.includes("as soon as it is green")`, "it goes when they go on", 4000);
+    // Pressed where the note has its place, it goes elsewhere.
+    await tab.ev(`(() => { __mine(); const b = document.createElement("button"); b.id = "under"; b.textContent = "Under it"; b.style.cssText = "position:fixed;top:62px;right:30px;width:110px;height:32px"; document.body.append(b); })()`);
+    await sleep(900);
+    await tab.down("document.querySelector('#under')");
+    site.podio("todo", "set", String(t), "The first one, in between");
+    await tab.until(said, "the note, for a mouse that stays down", 9000);
+    assert.ok(!(await tab.ev(over.replace(no, "document.querySelector('#under')"))), "it isn't over the button pressed");
+    await tab.up();
+    await tab.ev("__mine(); document.querySelector('#under').remove()");
+    await tab.away();
+    await tab.until(`${live}.hidden`, "it goes with the press", 4000);
+    // A hold to send is over long before.
+    await tab.size(true);
+    await tab.go(site.origin + "/#needs");
+    await sleep(900);
+    await tab.down(row(t) + ".querySelector('.uk-session__title')");
+    site.podio("todo", "set", String(t), "The first one, reworded");
+    await sleep(3000);
+    assert.ok(await tab.ev(`${live}.hidden`), "not for a hold");
+    await tab.until(said, "the note, for a finger that stays", 6000);
+    await tab.shot("updates-paused-phone");
+    await tab.up();
+    await tab.until(`${live}.hidden && ${row(t)}.textContent.includes("reworded")`, "it goes with the finger", 6000);
+  },
+
+  async "a press whose end never comes doesn't stop the updates"(site, tab) {
+    const t = site.todo("The first one");
+    await signIn(site, tab);
+    const goes = async (what, start, phone, ms = 17000, says = ms > 9000) => {
+      await tab.size(phone);
+      await tab.go(site.origin + "/#needs");
+      await sleep(900);
+      await start();
+      const word = `Reworded, ${what}`;
+      site.podio("todo", "set", String(t), word);
+      if (says) await tab.until("!document.querySelector('#live').hidden && document.querySelector('#live').textContent === 'Updates paused'", `the page to say it waits: ${what}`, 9000);
+      await tab.until(`${row(t)}.textContent.includes(${JSON.stringify(word)})`, `updates to go on: ${what}`, ms);
+      await tab.until("document.querySelector('#live').hidden", "and to say it no more", 3000);
+    };
+    const title = row(t) + ".querySelector('.uk-session__title')";
+    await goes("a touch without an end", () => tab.ev(`(() => { const e = ${title}, r = e.getBoundingClientRect(), t = new Touch({ identifier: 1, target: e, clientX: r.left + 5, clientY: r.top + 5 }); e.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, isPrimary: true, pointerType: "touch", clientX: r.left + 5, clientY: r.top + 5 })); e.dispatchEvent(new TouchEvent("touchstart", { bubbles: true, touches: [t], changedTouches: [t] })); })()`), true);
+    const press = (type, more = "") => `(() => { const e = ${title}, r = e.getBoundingClientRect(); e.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, isPrimary: true, pointerType: "${type}", clientX: r.left + 5, clientY: r.top + 5, buttons: 1 })); ${more} return true; })()`;
+    for (const [what, more] of [["a capture lost", `e.dispatchEvent(new PointerEvent("lostpointercapture", { bubbles: true, isPrimary: true, pointerType: "touch", buttons: 0 }));`], ["a press cancelled", `e.dispatchEvent(new PointerEvent("pointercancel", { bubbles: true, isPrimary: true, pointerType: "touch" }));`], ["the page left", `window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));`]]) {
+      await goes(what, async () => { await tab.ev(press("touch", more)); assert.equal(await tab.ev("podioHand.down"), false, what); }, true, 5000);
+    }
+    await goes("the page put away mid-touch", () => tab.ev(`(() => { const e = ${title}, r = e.getBoundingClientRect(), t = new Touch({ identifier: 1, target: e, clientX: r.left + 5, clientY: r.top + 5 }); e.dispatchEvent(new TouchEvent("touchstart", { bubbles: true, touches: [t], changedTouches: [t] })); Object.defineProperty(document, "hidden", { value: true, configurable: true }); document.dispatchEvent(new Event("visibilitychange")); delete document.hidden; })()`), true, 5000);
+    await goes("a mouse let go outside", async () => { await tab.ev(`${title}.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, isPrimary: true, pointerType: "mouse", clientX: 100, clientY: 300 }))`); await tab.away(); }, false, 5000);
+    await goes("a key let go as another", async () => { await tab.ev(`${button(t, "done")}.focus()`); await tab.ev(`document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "1", code: "Digit1", bubbles: true, cancelable: true })), document.activeElement.dispatchEvent(new KeyboardEvent("keyup", { key: "!", code: "Digit1", bubbles: true })), document.activeElement.blur(), true`); }, false, 5000);
+    await goes("a dialog that swallows the key's end", async () => { await tab.ev(`(() => { const b = document.createElement("button"); b.id = "asks"; b.onclick = () => confirm("Sure?"); __mine(); document.querySelector("#more, main").append(b); b.focus(); })()`); await tab.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r" }); await sleep(300); const down = await tab.ev("__mine(); document.querySelector('#asks').remove(); podioHand.down"); console.log(`     a dialog ${down ? "leaves the key down" : "takes the focus, which ends the press"} in this browser`); }, false, 17000, false);
+  },
+
+  async "a screen that turns or shrinks under a press sends nothing it didn't show"(site, tab) {
+    site.pr(HEAD, "APPROVED");
+    const t = site.todo("The first one"), m = site.todo("Merge o/r#7", "--merge", `https://github.com/o/r/pull/7@${HEAD}`);
+    await signIn(site, tab);
+    const wide = (w, h, mobile) => tab.send("Emulation.setDeviceMetricsOverride", { width: w, height: h, deviceScaleFactor: 1, mobile });
+    const watch = `window.__sent = []; { const real = window.fetch; window.fetch = (u, o) => { if (o && o.method === "POST" && !String(u).includes("/auth")) __sent.push(JSON.parse(o.body)); return real(u, o); }; } true`;
+    // A phone turned with a finger on Done, and turned back.
+    for (const [from, to] of [[[390, 780], [780, 390]], [[780, 390], [390, 780]]]) {
+      await tab.size(true);
+      await wide(...from, true);
+      await tab.go(site.origin + "/#needs");
+      await tab.ev(watch);
+      await tab.click(row(t) + ".querySelector('.uk-session__title')");
+      await tab.until(`!${button(t, "done")}.disabled`);
+      await sleep(900);
+      const id = await tab.ev(`${item(t)}.dataset.for`);
+      await tab.down(button(t, "skip"));
+      await wide(...to, true);
+      await sleep(700);
+      await tab.up();
+      await sleep(700);
+      const sent = await tab.ev("__sent");
+      assert.ok(await tab.ev("!podioHand.down && document.querySelector('#notices').textContent.includes('nothing was sent. Look again.')") || sent.length, "it says so, and that nothing newer waits");
+      for (const x of sent) assert.ok(x.action === "skip" && x.card === id, "another action was sent");
+    }
+    // A window made narrow with the mouse down on Merge, which a phone holds.
+    await tab.size(false);
+    await tab.go(site.origin + "/#needs");
+    await tab.ev(watch);
+    await tab.click(row(m) + ".querySelector('.uk-session__title')");
+    const merge = button(m, "merge");
+    await tab.until(`!!${merge} && !${merge}.disabled`);
+    await sleep(900);
+    await tab.click(merge);
+    await tab.until(`${merge}.dataset.state === "armed"`);
+    await tab.down(merge);
+    await wide(400, 860, false);
+    await sleep(700);
+    await tab.up();
+    await sleep(900);
+    assert.deepEqual(await tab.ev("__sent"), []);
+  },
+
+  async "a page the browser's Back brings back has what was typed, and is up to date"(site, tab) {
+    const d = decision(site, "Which region do we delete?"), t = site.todo("Another one");
+    await signIn(site, tab);
+    await tab.go(site.origin + "/#needs");
+    await tab.click(row(d) + ".querySelector('.uk-session__title')");
+    await tab.click(item(d) + ".querySelector('details.free summary')");
+    const box = item(d) + ".querySelector('textarea[data-field=free]')", send = item(d) + ".querySelector('button.act[data-free]')";
+    await tab.click(box);
+    await tab.type("eu-west");
+    await sleep(900);
+    await tab.click(send);
+    assert.equal(await tab.ev(`${send}.dataset.state`), "armed");
+    const n = tab.loads;
+    await tab.send("Page.navigate", { url: site.origin + "/whoami" });
+    await tab.loaded(n);
+    site.podio("decision", "set", String(d), "--title", "Which region is production?");
+    await sleep(1500);
+    await tab.ev("history.back()").catch(() => {});
+    await tab.until(`location.pathname === "/" && document.readyState === "complete" && !!document.querySelector(".uk-session")`, "the page again");
+    await tab.until(`${item(d)}.textContent.includes("is production?")`, "the newest version", 8000);
+    await sleep(1000);
+    assert.equal(await tab.ev(`${box}.value`), "eu-west");
+    assert.equal(await tab.ev("document.querySelectorAll('[data-state=armed]').length"), 0);
+    await tab.until(`!${send}.disabled`);
+    await tab.click(send);
+    await sleep(400);
+    await tab.click(send);
+    await sleep(700);
+    assert.equal(site.podio("decision", "list").length, 1, "asked first");
+    site.podio("todo", "set", String(t), "Another one, reworded");
+    await tab.until(`${row(t)}.textContent.includes("reworded")`, "updates to go on");
+  },
+
+  async "Clear and Undo hold while updates arrive"(site, tab) {
+    const [a, b, c] = ["First task", "Second task", "Third task"].map((x) => site.todo(x));
+    await signIn(site, tab);
+    await tab.go(site.origin + "/#needs");
+    const key = async (k, code, n) => { for (const type of ["keyDown", "keyUp"]) await tab.send("Input.dispatchKeyEvent", { type, key: k, code, windowsVirtualKeyCode: n }); };
+    const state = () => tab.ev(`JSON.stringify({ rows: [...document.querySelectorAll(".uk-session:not([hidden])")].map((r) => r.dataset.id.split("@")[0]).sort(), shown: [...document.querySelectorAll(".detail-item:not([hidden])")].map((r) => r.dataset.for.split("@")[0]), selected: document.querySelector("#inbox").selected?.split("@")[0], title: document.title.match(/^\\(\\d+\\)/)?.[0], tab: document.querySelector("[data-view-count=needs]").textContent, cleared: document.querySelector("#show-cleared").hidden ? "" : document.querySelector("#show-cleared").textContent })`).then(JSON.parse);
+    const clear = async (id) => { await tab.click(row(id) + ".querySelector('.uk-session__title')"); await tab.away(); await key("e", "KeyE", 69); };
+    // Undone while its card changes and another comes in.
+    await clear(a);
+    await tab.until(`${row(a)}.hidden`);
+    site.podio("todo", "set", String(a), "First task, reworded");
+    const d = site.todo("Fourth task");
+    await sleep(700);
+    await key("Escape", "Escape", 27);
+    await sleep(1000);
+    await tab.ev("document.activeElement.blur()");
+    await sleep(2500);
+    let now = await state();
+    assert.deepEqual(now.rows, [a, b, c, d].map((x) => `todo:${x}`).sort());
+    assert.ok(await tab.ev(`${row(a)}.textContent.includes("reworded") && ${item(a)}.textContent.includes("reworded")`));
+    assert.deepEqual([now.title, now.tab, now.cleared], ["(4)", "4", ""]);
+    assert.equal(now.shown[0], now.selected);
+    // Cleared for good, while its card changes: the changed one is a new one, and shows.
+    await clear(b);
+    site.podio("todo", "set", String(b), "Second task, reworded");
+    await sleep(5000);
+    now = await state();
+    assert.ok(now.rows.includes(`todo:${b}`) && await tab.ev(`${row(b)}.textContent.includes("reworded")`));
+    assert.deepEqual([now.title, now.tab, now.cleared], ["(4)", "4", ""]);
+    // Cleared, and nothing else changes: it stays away, and the detail follows.
+    await clear(c);
+    await sleep(4000);
+    site.podio("todo", "set", String(d), "Fourth task, reworded");
+    await tab.until(`${row(d)}.textContent.includes("reworded")`);
+    await sleep(500);
+    now = await state();
+    assert.ok(!now.rows.includes(`todo:${c}`));
+    assert.deepEqual([now.title, now.tab, now.cleared], ["(3)", "3", "Show cleared (1)"]);
+    assert.equal(now.shown[0], now.selected);
+    // Two in a row, the second within the first one's undo.
+    await clear(a);
+    await sleep(300);
+    await clear(d);
+    await sleep(300);
+    await key("Escape", "Escape", 27);
+    await sleep(4000);
+    now = await state();
+    assert.deepEqual(now.rows, [b, d].map((x) => `todo:${x}`).sort(), "only the last is undone");
+    assert.deepEqual([now.title, now.tab, now.cleared], ["(2)", "2", "Show cleared (2)"]);
+  },
+
+  async "two tabs of one browser: an answer in one is never given again in the other"(site, tab) {
+    const d = decision(site, "Ship it?"), t = site.todo("Another one");
+    await signIn(site, tab);
+    await tab.go(site.origin + "/#needs");
+    const other = await tab.beside(site.origin + "/#needs");
+    const reply = (x) => `[...${item(d)}.querySelectorAll('button.act[data-reply]')].find((b) => b.dataset.reply === "${x}")`;
+    for (const x of [tab, other]) await x.until(`!!${reply("no")} && !${reply("no")}.disabled`);
+    await sleep(900);
+    await tab.send("Page.bringToFront");
+    await tab.click(row(d) + ".querySelector('.uk-session__title')");
+    await sleep(900);
+    await tab.click(reply("yes"));
+    await other.ev(`${row(d)}.querySelector(".uk-session__title").click()`);
+    await sleep(900);
+    await other.ev(`${reply("no")}.click()`);
+    assert.equal(await other.ev(`${reply("no")}.dataset.state`), "armed");
+    await tab.click(reply("yes"));
+    await tab.until(`${row(d)} === null || ${row(d)}.dataset.acted !== undefined`, "the answer");
+    await other.ev(`${reply("no")}?.click()`);
+    await sleep(2500);
+    const answer = JSON.stringify(site.podio("decision", "list", "--all").find((q) => q.id === d).answer);
+    assert.ok(answer.includes("yes") && !answer.includes('"no"'), answer);
+    // What is cleared in one is cleared in the other by its next update.
+    site.podio("todo", "set", String(t), "Another one, reworded");
+    await other.until(`${row(t)}.textContent.includes("reworded")`, "updates in the other");
+    await other.shut();
+  },
+
+  async "Approve all and Merge all send the list that was held or armed, or nothing"(site, tab) {
+    site.pr(HEAD, "APPROVED");
+    const [m, n] = [7, 8].map((k) => site.todo(`Merge o/r#${k}`, "--merge", `https://github.com/o/r/pull/${k}@${HEAD}`));
+    await signIn(site, tab);
+    let version = 1;
+    // The bar is put in here: its cards need a gate, which this store has none of.
+    site.rewrite = (h) => { const items = JSON.stringify([[m, HEAD, `one${version}`], [n, HEAD, `two${version}`]]).replaceAll('"', "&quot;");
+      return h.replace(/(<div class="view" id="view-prs"[^>]*>)/, `$1<uk-batch-approval class="uk-batch approve-batch" pattern="p"><p class="uk-batch__summary">Approve these <span data-count>2</span></p><ul class="uk-batch__items"><li class="uk-batch__item" data-id="${m}"><label><input type="checkbox" checked disabled> one ${version}</label></li><li class="uk-batch__item" data-id="${n}"><label><input type="checkbox" checked disabled> two ${version}</label></li></ul><div class="uk-batch__actions"><uk-hold-button duration="1500"><button type="button" class="uk-btn uk-btn--go act merge-btn" data-action="approve-batch" data-card="approve-batch@${version}" data-policy="p" data-items="${items}" data-arm="Tap again to approve these 2">Hold to approve all 2</button></uk-hold-button></div><p class="result" role="status"></p></uk-batch-approval>`); };
+    site.answer = (q) => (q.method === "POST" && /\/(approve|merge)-batch$/.test(q.url) ? { status: 500, body: { error: "kept by the test" } } : null);
+    const bar = "document.querySelector('.approve-batch button.act')", all = "document.querySelector('.batch:not(.approve-batch) button.act[data-action=merge-batch]')";
+    const watch = `window.__sent = []; { const real = window.fetch; window.fetch = (u, o) => { if (/(approve|merge)-batch$/.test(String(u))) __sent.push([String(u), JSON.parse(o.body).card, o.body]); return real(u, o); }; } true`;
+    const change = () => { version++; site.podio("todo", "set", String(m), `Merge o/r#7, take ${version}`); };
+    for (const phone of [false, true]) {
+      await tab.size(phone);
+      await tab.go(site.origin + "/#prs");
+      await tab.ev(watch);
+      await tab.until(`!!${bar} && !${bar}.disabled && !!${all} && !${all}.disabled`, "both bars");
+      await sleep(1000);
+      const box = "document.querySelector('.approve-batch input')";
+      await tab.click(box);
+      assert.deepEqual(await tab.ev(`[${box}.checked, document.querySelector(".approve-batch [data-count]").textContent]`), [true, "2"], "the list is approved whole, so no line of it can be unticked");
+      // Held with nothing changing.
+      let card = await tab.ev(`${bar}.dataset.card`);
+      await tab.down(bar);
+      await sleep(1900);
+      await tab.up();
+      await sleep(600);
+      assert.deepEqual((await tab.ev("__sent")).map((x) => x[1]), [card], "a hold sends its list");
+      // Held while a card changes.
+      await tab.ev("__sent.length = 0");
+      await sleep(2500);
+      card = await tab.ev(`${bar}.dataset.card`);
+      await tab.down(bar);
+      change();
+      await sleep(1900);
+      assert.equal(await tab.ev(`${bar}.dataset.card`), card, "the bar stays under the hold");
+      await tab.up();
+      await sleep(600);
+      let sent = await tab.ev("__sent");
+      for (const x of sent) assert.equal(x[1], card);
+      // They asked for the newer list by pressing, so it comes in under a mouse that stays, too.
+      await tab.until(`${bar}.dataset.card !== "${card}"`, "the new list", 4000);
+      await tab.away();
+      // Merge all, armed as a card changes: what is sent is what it showed when it was pressed.
+      await tab.ev("__sent.length = 0");
+      await sleep(1000);
+      if (phone && await tab.ev(`!!${all}.closest("uk-hold-button")`)) continue;
+      await tab.click(all);
+      await tab.until(`${all}.dataset.state === "armed"`);
+      const items = await tab.ev(`${all}.dataset.items`);
+      change();
+      await sleep(2500);
+      await tab.click(all);
+      await sleep(900);
+      sent = await tab.ev("__sent");
+      if (!sent.length) assert.ok(await tab.ev("document.querySelector('#notices').textContent.includes('nothing was sent')"));
+      for (const x of sent) assert.equal(JSON.stringify(JSON.parse(x[2]).items), JSON.stringify(JSON.parse(items)));
+    }
+  },
+
+  async "a button's words are always the server's own, however it stops being armed"(site, tab) {
+    site.pr(HEAD, "APPROVED");
+    const a = site.todo("First task"), d = decision(site, "Ship it?"), z = site.todo("Another task");
+    const [m] = [7, 8].map((k) => site.todo(`Merge o/r#${k}`, "--merge", `https://github.com/o/r/pull/${k}@${HEAD}`));
+    await signIn(site, tab);
+    let take = 0;
+    // Each take changes what every button says and does, and with it every card's id.
+    const served = (h) => (take ? h.replace(/(data-(?:id|for|card)="[^"]*@[^"]*)"/g, `$1${take}"`)
+      .replace(/(<button[^>]*class="[^"]*\b(?:act|row-act)\b[^"]*"[^>]*>(?:<span class="[^"]*__label">)?)([^<]+)/g, `$1Take ${take}: $2`)
+      .replace(/data-(confirm|arm)="/g, `data-$1="Take ${take}: `) : h);
+    // While `late`, the page is given its old version again and again, as from a server that lags.
+    let late = false;
+    site.rewrite = (h) => (late ? served(h).replace(/data-version="[^"]*"/, `data-version="late${Date.now()}"`) : served(h));
+    site.answer = (q) => (q.method === "POST" && !q.url.startsWith("/auth") ? { status: 409, body: { error: "the card changed; reload and look again", github_asked: false } } : null);
+    const kinds = [
+      ["a reply", d, `${item(d)}.querySelector('button.act[data-reply=yes]')`, `${item(d)}.querySelector('button.act[data-reply=no]')`],
+      ["Merge", m, button(m, "merge"), button(m, "done")],
+      ["a row's Done", a, `${row(a)}.querySelector('.row-act')`, button(a, "done")],
+      ["a row's Merge", m, `${row(m)}.querySelector('.row-act')`, button(m, "done")],
+      ["a row's answer", d, `${row(d)}.querySelector('.row-act')`, `${item(d)}.querySelector('button.act[data-reply=no]')`],
+      ["Merge all", null, "document.querySelector('.batch button.act')", null],
+    ];
+    // What each button says against the server's page, on the screen and to a screen reader.
+    const right = async (what, sel) => {
+      const wrong = await tab.ev(`(async () => { const d = new DOMParser().parseFromString(await (await fetch("/")).text(), "text/html"), all = (r) => [...r.querySelectorAll("button.act, .row-act")], own = (b) => b.innerText.trim() || (b.querySelector(".uk-btn__label, .uk-option__label") || b).textContent.trim();
+        const of = (b) => (b.closest(".detail-item, .uk-session, .batch")?.className.split(" ")[0] || "") + (b.closest(".detail-item")?.dataset.for || b.closest(".uk-session")?.dataset.id || "") + [b.dataset.action || b.dataset.pick, b.dataset.reply, b.dataset.free, b.dataset.override].join();
+        const says = new Map(all(d).map((b) => [of(b), (b.querySelector(".uk-btn__label, .uk-option__label") || b).textContent.trim()]));
+        return all(document).filter((b) => says.get(of(b)) !== own(b).replace(/^Ctrl\\+\\d+/, "")).map((b) => of(b) + ": says " + own(b) + ", not " + says.get(of(b))); })()`);
+      assert.deepEqual(wrong, [], what);
+      assert.equal(await tab.ev("document.querySelectorAll('[data-state=armed], .said, [data-said]').length"), 0, `${what}: nothing is left armed`);
+      const { result } = await tab.send("Runtime.evaluate", { expression: sel }), { nodes } = await tab.send("Accessibility.queryAXTree", { objectId: result.objectId, role: "button" });
+      const name = nodes[0]?.name?.value ?? "", want = await tab.ev(`(${sel}.querySelector(".uk-btn__label") || ${sel}).textContent.trim()`);
+      if (nodes.length) assert.equal(name, want, `${what}: to a screen reader`);
+    };
+    for (const phone of [false, true]) {
+      await tab.size(phone);
+      for (const [name, id, target, other] of kinds) for (const way of ["the update", "its timer", "another button", "a lost press"]) {
+        if (!other && (way === "the update" || (phone && way === "its timer"))) continue;
+        const what = `${name}, ${way}, ${phone ? "phone" : "desktop"}`;
+        take = 0;
+        await tab.ev("sessionStorage.clear()");
+        await tab.go(site.origin + (id === m || !id ? "/#prs" : "/#needs"));
+        if (id) { await tab.click(row(id) + ".querySelector('.uk-session__title')"); if (phone && /row/.test(name)) { await tab.click("document.querySelector('.detail__back')"); await sleep(300); } }
+        if (!phone) await tab.away();
+        await tab.until(`!!${target} && !${target}.disabled`, what);
+        await sleep(900);
+        if (way === "the update") {
+          if (phone && /row/.test(name)) continue;
+          // A press the server refuses has the next version brought in whatever is armed by then.
+          late = true;
+          await tab.click(other);
+          if (await tab.ev(`${other}.dataset.state === "armed"`)) { await sleep(150); await tab.click(other); }
+          // The page looks for the next version for 2.5 seconds, and in that time the buttons work.
+          for (let i = 0; i < 40 && !(await tab.ev(`${target}.dataset.state === "armed"`)); i++) {
+            if (await tab.ev(`!${target}.disabled && !document.querySelector("[data-busy]")`)) await tab.click(target);
+            else await sleep(30);
+          }
+        } else await tab.click(target);
+        // On a phone a row's risky button opens its card instead.
+        if (phone && !(await tab.ev(`${target}.dataset.state === "armed"`)) && /row/.test(name)) continue;
+        await tab.until(`${target}.dataset.state === "armed"`, what + ": armed", 3000);
+        assert.ok(await tab.ev(`/^(Tap again|Hold to send)/.test(${target}.innerText.trim())`), `${what}: it asks: ${await tab.ev(`${target}.innerText`)}`);
+        take = 1;
+        late = false;
+        site.podio("todo", "set", String(z), `Another task, ${what}`);
+        if (way === "another button") {
+          await sleep(900);
+          await tab.ev(`${button(z, "done")} && ${row(z)}.querySelector(".row-act").click(), true`);
+        } else if (way === "a lost press") {
+          await sleep(900);
+          await tab.down(target);
+          await tab.ev("window.dispatchEvent(new Event('blur')), true");
+          await tab.up();
+        }
+        if (!phone) await tab.away();
+        await tab.until(`!${target} || ${target}.dataset.state !== "armed"`, what + ": it isn't armed any more", name === "Merge all" ? 70000 : 9000);
+        if (way === "another button") await tab.ev("document.querySelectorAll('[data-state=armed]').forEach((b) => b.blur()), document.activeElement?.blur(), true");
+        await tab.until(`document.querySelectorAll('.uk-session[data-id$="1"]').length >= 5 && !document.querySelector("[data-state=armed]") && !document.querySelector(".batch button.act")?.dataset.arm.startsWith("Tap")`, what + ": the next version", 12000);
+        await right(what, target);
+      }
+    }
+  },
+
+  async "a button that says Copied for a moment has the server's newest words after it"(site, tab) {
+    const t = site.todo("The first one");
+    await signIn(site, tab);
+    let words = "Copy";
+    site.rewrite = (h) => h.replace(/(class="detail-item"[^>]*>(?:(?!class="detail-item")[^])*?<div class="[^"]*meta[^"]*">)/g, `$1<button type="button" class="uk-btn uk-btn--sm" data-copy="x">${words}</button>`);
+    await tab.go(site.origin + "/#needs");
+    const copy = `${item(t)}.querySelector("[data-copy]")`;
+    assert.equal(await tab.ev(`${copy}.innerText`), "Copy");
+    await sleep(900);
+    await tab.click(copy);
+    await tab.away();
+    await tab.until(`/^Cop(ied|y failed)$/.test(${copy}.innerText)`, "it to say so");
+    words = "Copy the command";
+    site.podio("todo", "set", String(t), "The first one, reworded");
+    await tab.until(`${copy}.innerText === "Copy the command"`, "the newest words", 8000);
+    await sleep(3500);
+    assert.equal(await tab.ev(`${copy}.innerText`), "Copy the command", "and they stay");
   },
 
   async "a change that goes around the gate is noticed"(site, tab) {
@@ -1578,7 +2066,7 @@ const CASES = {
     await tab.mark();
     await tab.until(`!${button(d, "answer")}.disabled`);
     await tab.click(button(d, "answer"));
-    assert.equal(await tab.ev(`${button(d, "answer")}.textContent`), "Tap again: yes");
+    assert.equal(await tab.ev(`${button(d, "answer")}.innerText`), "Tap again: yes");
     await tab.ev(`window.__b = ${button(d, "answer")}`);
     site.podio("decision", "set", String(d), "--what", "Something else entirely.");
     site.podio("todo", "set", String(a), "First task, reworded");
@@ -1616,12 +2104,13 @@ const CASES = {
     await holdPrompt(tab);
     await tab.click(button(m, "merge"));
     await tab.until(`${button(m, "merge")}.dataset.state === "armed"`);
-    await tab.ev(`window.__b = ${button(m, "merge")}; window.__held = 0; document.addEventListener("uk-hold", () => __held++, true)`);
+    await tab.ev(`window.__b = ${button(m, "merge")}; window.__held = 0; window.__early = false; document.addEventListener("uk-hold", () => __held++, true); new MutationObserver(() => { if (!__held && ${row(a)}?.textContent.includes("reworded")) __early = true; }).observe(document.body, { subtree: true, childList: true, characterData: true })`);
     await tab.down("window.__b");
     await tab.until("__b.dataset.holding !== undefined");
     site.podio("todo", "set", String(a), "First task, reworded");
     await tab.until("__held === 1", "the hold goes through");
-    assert.ok(!(await tab.ev(`${row(a)}.textContent.includes("reworded")`)), "nothing comes in under the finger");
+    // The prompt that opens then takes the end of the press for itself, so what matters is before it.
+    assert.equal(await tab.ev("__early"), false, "nothing comes in under the finger");
     await tab.up();
     await tab.until(`${row(a)}.textContent.includes("reworded")`, "the other card, with the finger up");
     await tab.until(`${item(m)}.querySelector(".result").textContent.startsWith("Confirm with your passkey")`);
@@ -2137,6 +2626,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       await run(site, tab);
       assert.deepEqual(tab.errors, [], "errors in the page");
       assert.deepEqual(await tab.ev("window.__bypassed || []"), [], "changes that went around the gate");
+      assert.deepEqual(await tab.ev(`(${staleWords})()`).catch(() => []), [], "buttons with other words than the server gives them");
       console.log(`ok   ${name} (${((Date.now() - at) / 1000).toFixed(1)} s)`);
     } catch (e) {
       failed++;

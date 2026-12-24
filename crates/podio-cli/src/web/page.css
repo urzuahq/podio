@@ -13,7 +13,9 @@ header { margin-bottom: var(--uk-space-20); }
 /* Its words change with the counts and by hand: it keeps its height, and the rest is in its title. */
 .headline { height: 1.3em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 header { position: relative; }
-#headline-more { position: absolute; right: 0; box-shadow: 0 0 0 var(--uk-space-6) var(--uk-bg-canvas); }
+/* It stands in the headline's own lines, which leave it room. */
+#headline-more { position: absolute; right: 0; max-height: 2.6em; }
+.headline[data-cut] { padding-right: 6rem; }
 #headline-more[hidden], #headline-all[hidden] { display: none; }
 #headline-all { position: absolute; inset-inline: 0; z-index: var(--uk-z-overlay); padding: var(--uk-space-12); font-size: var(--uk-text-17); line-height: 1.4; overflow-wrap: anywhere; background: var(--uk-bg-surface); border: var(--uk-line-hairline) solid var(--uk-border-default); border-radius: var(--uk-radius-md); box-shadow: var(--uk-shadow-1); }
 .meta { font-size: var(--uk-text-13); color: var(--uk-text-muted); display: flex; gap: var(--uk-space-10); flex-wrap: wrap; align-items: center; }
@@ -46,6 +48,8 @@ div.record p, div.record ul { margin: var(--uk-space-4) 0; }
 /* An action is read whole before it is pressed: a long one takes more lines and is never cut. */
 .act, .row-act { max-width: 100%; padding-block: var(--uk-space-6); line-height: 1.3; white-space: normal; overflow-wrap: anywhere; text-align: center; }
 #inbox .row-act { max-width: 10rem; }
+/* What a button says for a while stands in for its own words, also to a screen reader. */
+button[data-said] :is(.uk-btn__label, .uk-option__label) { display: none; }
 details.free { width: 100%; }
 details.free uk-textarea { margin: var(--uk-space-6) 0; }
 .title { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--uk-space-4) 0; }
@@ -217,6 +221,7 @@ main:is([data-view=decisions], [data-view=prs], [data-view=todo]) .uk-section__c
 /* The script marks these: a `:has()` here made every layout with 300 cards read the whole list. */
 #view-needs > section[data-none] > .for-you-bar, .inbox[data-none] { display: none; }
 .page-note { position: fixed; top: calc(var(--uk-size-touch) + var(--uk-space-16)); right: var(--uk-space-16); z-index: var(--uk-z-overlay); display: grid; gap: var(--uk-space-8); justify-items: end; }
+.page-note[data-at=bottom] { top: auto; bottom: calc(var(--uk-toast-offset, 0px) + var(--uk-space-16)); }
 .page-note > span { padding: var(--uk-space-6) var(--uk-space-12); font-size: var(--uk-text-13); background: var(--uk-bg-surface); border: var(--uk-line-hairline) solid var(--uk-border-default); border-radius: var(--uk-radius-md); box-shadow: var(--uk-shadow-1); }
 .page-note > span[hidden] { display: none; }
 #live { pointer-events: none; }

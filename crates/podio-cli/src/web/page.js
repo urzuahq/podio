@@ -51,6 +51,8 @@
     const y = Number(session.get(SCROLL_KEY));
     if (y > 0) window.scrollTo(0, y);
   }
+  /** `ask`, for a dialog that takes the end of a press for itself. */
+  const asking = (ask) => (...words) => { hand.release(); return ask(...words); };
   /** Only ever at the person's own press, for a page build this script can't show. */
   function reload() {
     session.set(SCROLL_KEY, String(Math.round(window.scrollY)));
@@ -71,7 +73,7 @@
     saveNotices();
     hand.write("notice", drawNotices);
   }
-  const renderNotices = () => hand.write("notice", drawNotices);
+  const renderNotices = () => hand.write("notice", drawNotices, timeNotices);
   function drawNotices() {
     const box = $("#notices");
     if (!box) return;
@@ -94,12 +96,15 @@
         link: u ? { label: "View", href: u, target: "_blank" } : undefined,
         onDismiss: (reason) => { if (reason === "close" || reason === "link") dismiss(n); },
       });
-      if (!shown.has(n)) {
-        shown.add(n);
-        setTimeout(() => dismiss(n), Math.max(0, n.until - Date.now()));
-      }
     }
     placeNotice();
+  }
+  /** Starts the clock of each notice, once. */
+  function timeNotices() {
+    for (const n of notices) if (!shown.has(n)) {
+      shown.add(n);
+      setTimeout(() => dismiss(n), Math.max(0, n.until - Date.now()));
+    }
   }
   // Where the buttons and fields in view are, in the columns `r` spans.
   function pressable(r) {
@@ -121,7 +126,9 @@
     box.style.removeProperty("--uk-toast-offset");
     const t = box.lastElementChild;
     if (!t) return;
-    const r = t.getBoundingClientRect(), gap = 8, taken = pressable(r);
+    // Where it comes to rest: it moves as it appears.
+    const home = box.getBoundingClientRect(), top = home.top + t.offsetTop, left = home.left + t.offsetLeft;
+    const r = { left, right: left + t.offsetWidth, top, bottom: top + t.offsetHeight }, gap = 8, taken = pressable(r);
     const aimed = new Set(hand.aims().filter((x) => x.far <= gap).map((x) => x.el));
     let best = { up: 0, over: Infinity };
     for (let up = 0; r.top - up >= gap && best.over; up += gap) {
@@ -132,7 +139,7 @@
     const base = parseFloat(getComputedStyle(box).bottom) - parseFloat(getComputedStyle(box).getPropertyValue("--_inset") || 0);
     const from = Number.isFinite(base) ? base : 0;
     box.style.setProperty("--uk-toast-offset", from + best.up + "px");
-    const off = t.getBoundingClientRect().top - (r.top - best.up);
+    const off = box.getBoundingClientRect().top + t.offsetTop - (r.top - best.up);
     if (Math.abs(off) > 1) box.style.setProperty("--uk-toast-offset", from + best.up + off + "px");
   }
   let placing = 0;
@@ -154,6 +161,7 @@
     saveNotices();
     // It lies over the page, and never over the button under a hand.
     hand.own(drawNotices);
+    timeNotices();
   }
 
   function rel(d) {
@@ -230,7 +238,7 @@
   async function enroll(thisDevice) {
     const code = $("#enroll-code") ? $("#enroll-code").value : undefined;
     let label = null;
-    try { label = prompt("Name this passkey, so you can tell it apart later:", newName()); } catch (_) {}
+    try { label = asking(prompt)("Name this passkey, so you can tell it apart later:", newName()); } catch (_) {}
     if (label === null) return;
     const o = await post("/auth/register/options", {});
     if (!o.ok) return fail(o.out.error);
@@ -242,7 +250,7 @@
     // Some authenticators give PRF output later only for a passkey made with it asked for.
     pk.extensions = { ...pk.extensions, prf: {} };
     let cred;
-    try { cred = await navigator.credentials.create({ publicKey: pk }); } catch (e) {
+    try { cred = await asking((o) => navigator.credentials.create(o))({ publicKey: pk }); } catch (e) {
       return fail(e && e.name === "InvalidStateError" ? "This device already has one of your passkeys. Pick it when you're asked to confirm." : String(e));
     }
     const { prf, ...extensions } = cred.getClientExtensionResults();
@@ -264,7 +272,7 @@
     if (prf) pk.extensions = { ...pk.extensions, prf: { eval: { first: b64uToBuf(prf) } } };
     pk.challenge = b64uToBuf(pk.challenge);
     for (const c of pk.allowCredentials || []) c.id = b64uToBuf(c.id);
-    const cred = await navigator.credentials.get({ publicKey: pk });
+    const cred = await asking((o) => navigator.credentials.get(o))({ publicKey: pk });
     const r0 = cred.response;
     const { prf: made, ...extensions } = cred.getClientExtensionResults();
     const first = made && made.results && made.results.first;
@@ -362,7 +370,7 @@
     const github = locksGitHub(k) && me.github.passkeys.length === 1;
     const why = github ? "\n\nNo other passkey opens your GitHub sign-in. That goes too, and you'd set it up again." : "";
     let ok = false;
-    try { ok = confirm("Remove the passkey from " + madeOn(k) + " (" + k.name + ")?" + why + "\n\nYou'll confirm with a passkey."); } catch (_) {}
+    try { ok = asking(confirm)("Remove the passkey from " + madeOn(k) + " (" + k.name + ")?" + why + "\n\nYou'll confirm with a passkey."); } catch (_) {}
     if (!ok) return;
     const r = await confirmed("/auth/passkey/remove", github ? { id: k.id, github } : { id: k.id });
     if (r.ok) notice("Passkey removed: " + k.name + ". You can delete it from that device's password manager too.");
@@ -405,7 +413,11 @@
     box.append(button("Keep it", () => { keep(old.map((k) => k.id)); redraw(); }, "quiet"));
     return box;
   }
-  const redraw = () => hand.result("sign-in", cause, renderAuth);
+  function redraw() {
+    // They have gone on to type in the settings: it is drawn once they are done there.
+    if (!hand.still(cause) && [$("#auth"), $("#account")].some((b) => b && holdsWork(b))) return void (authLate = true);
+    hand.result("sign-in", cause, renderAuth, authDrawn);
+  }
   function renderAuth() {
     // What to do to act stays at the top of every tab; the signed-in account is a setting.
     const top = $("#auth"), account = $("#account");
@@ -453,9 +465,11 @@
     if (me && me.can_answer && me.github) githubBox(top, account || top);
     restoreOpen(box);
     drawTimes(box);
+    enableAll();
+  }
+  function authDrawn() {
     drawn = JSON.stringify(me);
     authLate = false;
-    enableAll();
   }
   // The sign-in state as last drawn, and whether a newer one waits for the person to finish there.
   let drawn = "", authLate = false;
@@ -701,7 +715,7 @@
   async function githubForget() {
     setup.test = null;
     let ok = false;
-    try { ok = confirm("Remove the GitHub sign-in from this page? The App stays on GitHub until you delete it there."); } catch (_) {}
+    try { ok = asking(confirm)("Remove the GitHub sign-in from this page? The App stays on GitHub until you delete it there."); } catch (_) {}
     if (!ok) return;
     if (await githubPost("/github/forget", {})) notice("GitHub sign-in removed.");
     return whoami();
@@ -816,7 +830,7 @@
     else {
       await hand.over();
       // The first is part of loading the page: its buttons work from here on.
-      if (!loaded) hand.own(renderAuth);
+      if (!loaded) { hand.own(renderAuth); authDrawn(); }
       else {
         // Whether a button works moves nothing, and doesn't wait with the box.
         hand.own(() => { for (const b of document.querySelectorAll("button.act")) if (!b.closest("[data-busy], [data-acted], [data-gone]")) enable(b); });
@@ -828,8 +842,8 @@
   }
   /** Draws a sign-in box the person didn't ask for. */
   function drawAuth() {
-    authLate = false;
-    if (!hand.write("sign-in", renderAuth)) drawn = "";
+    // Until it is in, what is on the page is of no state known, and the next read draws again.
+    if (!hand.write("sign-in", renderAuth, authDrawn)) { drawn = ""; authLate = false; }
   }
   function windowOpen() {
     return !!(me && me.stepped_up_until && Date.parse(me.stepped_up_until) > Date.now());
@@ -861,18 +875,38 @@
     const t = [...holder(b).querySelectorAll("textarea[data-field]")].find((x) => x.dataset.field === b.dataset.field);
     return t || null;
   };
-  const labelOf = (b) => $(".uk-btn__label, .uk-option__label", b) || b;
+  /** The element a button's own words are in. They stay there as the server drew them, whatever else
+   * the button says for a while, so an update finds them and nothing has to put them back. */
+  function wordsOf(b) {
+    let own = $(".uk-btn__label, .uk-option__label", b);
+    if (!own) {
+      own = el("span", { class: "uk-btn__label" });
+      own.append(...b.childNodes);
+      b.append(own);
+    }
+    return own;
+  }
+  /** Has a button say `words` in place of its own, until `sayOwn`. */
+  function sayFor(b, words) {
+    sayOwn(b);
+    wordsOf(b).after(el("span", { class: "said" }, words));
+    b.dataset.said = "";
+  }
+  const sayOwn = (b) => { delete b.dataset.said; for (const x of b.querySelectorAll(".said")) x.remove(); };
+  /** What an armed button asks for. One that a phone holds is held, not tapped again. */
+  function armedWords(b) {
+    const asks = b.dataset.arm || b.dataset.confirm || "Tap again: " + wordsOf(b).textContent.trim();
+    return heldOnPhone(b) ? asks.replace(/^Tap again:? ?(to )?/, "Hold to send: ") : asks;
+  }
   /** What a button is, in full: an armed one is armed for this, and for nothing it becomes later. */
-  const recordOf = (b) => { const { label, ...is } = hand.read(b, true), t = is.target; return JSON.stringify([is.data, is.card, is.text, b.dataset.state === "armed" ? b.dataset.label : label, t && [t.data, t.label]]); };
+  const recordOf = (b) => { const { data, card, text, label, target: t } = hand.read(b, true); return JSON.stringify([data, card, text, label, t && [t.data, t.label]]); };
   const isArmed = (b) => b.dataset.state === "armed" && b._armedOn === recordOf(b);
   /** Has a button ask for a second press. Any other that was waiting for one stops. */
   function arm(b) {
     disarmAll();
-    const label = labelOf(b);
     b._armedOn = recordOf(b);
-    b.dataset.label = label.textContent;
+    sayFor(b, armedWords(b));
     b.dataset.state = "armed";
-    label.textContent = b.dataset.arm || b.dataset.confirm || "Tap again: " + b.dataset.label;
     batchOpen(b, true);
     ruleShown(b, true);
     const wait = b.dataset.action === "merge-batch" ? 60000 : b.classList.contains("merge-btn") ? 6000 : 5000;
@@ -881,8 +915,7 @@
   function disarm(b) {
     clearTimeout(b._disarm);
     if (b.dataset.state !== "armed") return;
-    if (b.dataset.label !== undefined) labelOf(b).textContent = b.dataset.label;
-    delete b.dataset.label;
+    sayOwn(b);
     delete b.dataset.state;
     batchOpen(b, false);
     ruleShown(b, false);
@@ -977,7 +1010,7 @@
   async function act(p) {
     const b = p.el, d = p.data, by = cause = hand.press;
     if (b.dataset.state === "armed") hand.own(() => disarm(b));
-    if (d.prompt && !confirm(d.prompt)) return;
+    if (d.prompt && !asking(confirm)(d.prompt)) return;
     const card = holder(b), result = $(".result", card), action = d.action;
     const id = (d.subject || "").slice((d.subject || "").indexOf(":") + 1), text = p.text.trim();
     let path, body;
@@ -1051,9 +1084,9 @@
       const on = result.isConnected ? result : (itemFor(key) && $(".result", itemFor(key))) || result;
       on.className = "result " + (r.ok && !open ? "ok" : "bad");
       on.textContent = msg;
-      if (r.ok && action === "note") { const box = field(b); if (box) clearSent(box, p.text); }
       enableAll();
     });
+    if (r.ok && action === "note" && field(b)) clearSent(field(b), p.text);
     // The bar a batch ran from can go with its cards, so what didn't go through stays in the notice.
     const all = r.ok && r.out.results || [], missed = all.filter((x) => !wentThrough(x));
     if (missed.length) notice(name + ": " + (all.length - missed.length) + " of " + all.length + " went through. " + done({ ...r.out, results: missed }).split("\n").join("; "), true);
@@ -1064,7 +1097,7 @@
   }
   const itemFor = (key) => [...document.querySelectorAll(".detail-item")].find((x) => subjectOf(x.dataset.for) === key) || null;
   /** Whether the card on the page is the newest version the server has given, or gone from it. */
-  const isNewest = (key) => { const on = itemFor(key); return !on || on.dataset.gone !== undefined || (!!latest && latest.ids.has(on.dataset.for)); };
+  const isNewest = (key) => { const on = itemFor(key); return !on || on.dataset.gone !== undefined || !latest || latest.ids.has(on.dataset.for); };
   /** Brings in the version of a card that came after `was`. Returns whether it is on the page. */
   async function showNewest(key, was, by) {
     const current = () => { const on = itemFor(key); return !key || !on || (on.dataset.for !== was && isNewest(key)) || on.dataset.gone !== undefined; };
@@ -1080,8 +1113,8 @@
   }
   /** Puts a card's newest version in, whatever holds it but an action under way or text it has no
    * box for. */
-  function bring(key, by = hand.press) {
-    settle(true, key, by);
+  function bring(key, by = hand.press, bar) {
+    settle(true, key, by, bar);
     return isNewest(key);
   }
   const cap = (t) => t.replace(/^./, (c) => c.toUpperCase());
@@ -1115,7 +1148,9 @@
   function overtaken(p) {
     const b = p.el, key = subjectOf(p.card);
     if (b.closest("[data-gone]")) return refuse(b, "This is done, so nothing was sent.");
-    return refuse(b, lookAgain("the card changed", false, bring(key)), key);
+    // A bar has no card of its own: it is the newest while its list is.
+    const now = bring(key, hand.press, key ? null : b.closest(".batch, .approve-batch")) && (!!key || !b.isConnected || latest.cards.has(b.dataset.card));
+    return refuse(b, lookAgain("the card changed", false, now), key);
   }
   /** Refuses a press: no button stays armed by it, and the words go on the card as it is now. */
   function refuse(b, text, key) {
@@ -1191,6 +1226,8 @@
     const d = e.target;
     if (d.matches && d.matches("details.diff") && d.open) loadDiff(d);
   }, true);
+  // The kit lets a line of the list be unticked, but the approval is for the whole list as it is shown.
+  document.addEventListener("click", (e) => { if (e.target.closest(".approve-batch .uk-batch__item label")) e.preventDefault(); }, true);
   document.addEventListener("uk-batch", (e) => {
     const bar = e.target.closest && e.target.closest(".approve-batch");
     if (!bar) return;
@@ -1220,10 +1257,9 @@
     try { ok = document.execCommand("copy"); } catch (_) {}
     ta.remove();
     if (!ok) return;
-    const label = c.textContent;
     c.dataset.state = "copied";
-    c.textContent = "Copied";
-    setTimeout(() => hand.write("copied", () => { delete c.dataset.state; c.textContent = label; }), 1500);
+    sayFor(c, "Copied");
+    setTimeout(() => hand.write("copied", () => { delete c.dataset.state; sayOwn(c); }), 1500);
   }
   const CLEARED_KEY = "podio.cleared";
   function clearedMap() {
@@ -1299,7 +1335,6 @@
   function holdOnPhone(root = document) {
     if (!phone.matches) return;
     for (const b of root.querySelectorAll("button.act[data-risky]")) {
-      if (/^Tap again/.test(b.dataset.confirm || "")) b.dataset.confirm = "Hold to send: " + b.dataset.confirm.replace(/^Tap again:? ?(to )?/, "");
       if (b.closest("uk-hold-button")) continue;
       const parent = b.parentNode, next = b.nextSibling, h = document.createElement("uk-hold-button");
       h.append(b);
@@ -1409,19 +1444,26 @@
   }
   /** Shows an item in the detail; a `quiet` call only brings what surrounds it up to date. */
   function showItem(id, quiet = false) {
-    const pane = $("#detail");
-    if (!pane) return;
+    if (!$("#detail")) return;
+    if (id !== shownId && !quiet) {
+      hand.giveBackRoom();
+      hand.open();
+    }
+    drawItem(id, quiet);
+    nowShown(id);
+  }
+  /** What the script remembers of the item shown. Apart from the drawing, which can be taken back. */
+  function nowShown(id) {
     if (id !== shownId) {
-      pane.scrollTop = 0;
-      if (!quiet) {
-        hand.giveBackRoom();
-        hand.open();
-      }
       hand.arrived();
       setTimeout(settle, 0);
     }
     shownId = id;
     session.set(SEL_KEY, id || "");
+  }
+  function drawItem(id, quiet = false) {
+    const pane = $("#detail");
+    if (id !== shownId) pane.scrollTop = 0;
     for (const d of pane.querySelectorAll(".detail-item")) d.hidden = d.dataset.for !== id;
     const ids = rowIds(), at = ids.indexOf(id), item = itemOf(id), over = !!item && item.dataset.gone !== undefined;
     pane.hidden = !id;
@@ -1559,16 +1601,16 @@
     if (!t.closest(".detail-item")) return;
     unbind(t);
   }
-  /** Takes what was sent out of its box, and leaves what was typed while it was being sent. */
+  /** Takes what was sent out of its box, and leaves what was typed while it was being sent. The box
+   * gets its size through the gate. */
   function clearSent(t, sent) {
-    if (t.value === sent) return clearBox(t);
     if (!t.value.startsWith(sent)) return;
     const more = t.value.slice(sent.length).replace(/^\s+/, ""), cut = t.value.length - more.length, at = [t.selectionStart - cut, t.selectionEnd - cut].map((n) => Math.max(0, n));
     t.value = more;
-    t.setSelectionRange(...at);
-    if (t.parentNode.refresh) t.parentNode.refresh();
+    if (t === document.activeElement) t.setSelectionRange(...at);
     if (more) bind(t, writtenOn(t));
-    else clearBox(t);
+    else unbind(t);
+    hand.write("box " + draftKey(t), () => { if (t.parentNode && t.parentNode.refresh) t.parentNode.refresh(); });
   }
   const dropDrafts = (item) => { for (const t of item.querySelectorAll("textarea[data-field]")) clearBox(t); };
   const listedRows = () => [...podioPatch.base.querySelectorAll("#inbox .uk-session")].map((b) => podioPatch.nodeOf(b));
@@ -1630,8 +1672,7 @@
       m[e.detail.id] = Date.now();
       saveCleared(m);
       clearing = e.detail.id;
-      // The kit says so once its undo has run out, seconds after the press.
-      setTimeout(() => hand.write("counts", () => { recount(list); showCleared(); updateAttention(); }));
+      setTimeout(() => hand.own(() => { recount(list); showCleared(); updateAttention(); }));
     });
     list.addEventListener("uk-undo", () => {
       const row = clearing && rowOf(list, clearing);
@@ -1649,11 +1690,17 @@
     setupSort(list);
     // The kit selects a row on a click or an arrow key; the detail follows the selection.
     new MutationObserver(() => {
-      const follows = () => { if (list.selected && list.selected !== shownId && rowIds().includes(list.selected)) showItem(list.selected); };
+      const other = () => (list.selected && list.selected !== shownId && rowIds().includes(list.selected) ? list.selected : null);
       // The kit also selects another row by itself, when the one it had goes.
-      if (hand.acting) hand.own(follows);
-      else hand.write("selected", follows);
+      if (hand.acting) hand.own(() => { if (other()) showItem(other()); });
+      else hand.write("selected", () => { if (other()) drawItem(other()); }, () => { if (other()) nowShown(other()); });
     }).observe(list, { subtree: true, attributes: true, attributeFilter: ["aria-selected"] });
+    // When its undo runs out the kit takes the cleared row away, and with it a newer version of the
+    // card that came in meanwhile, which nobody has cleared.
+    new MutationObserver(() => {
+      const lost = () => { const gone = clearedMap(); return listedRows().some((r) => !r.isConnected && !gone[r.dataset.id]); };
+      if (lost()) hand.write("counts", () => { if (lost()) placeCleared(list); recount(list); showCleared(); updateAttention(); });
+    }).observe(list, { subtree: true, childList: true });
     list.addEventListener("click", (e) => {
       const row = e.target.closest(".uk-session");
       if (row && narrow.matches && !e.target.closest("button, a")) openItem(row.dataset.id);
@@ -1736,7 +1783,10 @@
   document.addEventListener("selectionchange", () => { picked = !getSelection().isCollapsed; });
   const selected = (node) => picked && getSelection().containsNode(node, true);
   /** Whether taking `node` out would lose focus, a selection or typed text. */
-  const holdsWork = (node) => node.contains(document.activeElement) || selected(node) || typed(node);
+  const holdsWork = (node) => (node.contains(document.activeElement) && !barFocused(node)) || selected(node) || typed(node);
+  /** A bar's button keeps the focus after it is pressed. That holds back no newer list, which has the
+   * same button; one focused by keyboard is still aimed at, and the gate keeps it. */
+  const barFocused = (node) => node.nodeType === Node.ELEMENT_NODE && node.matches(".approve-batch") && document.activeElement.matches("button");
   const UNSENT = "[data-state=armed], [data-holding], [data-busy]";
   /** Whether something in `node` is pressed, held, waiting for its second tap or being sent. */
   const inUse = (node) => node.matches(UNSENT) || !!node.querySelector(UNSENT) || (!!hand.pressed && node.contains(hand.pressed));
@@ -1754,11 +1804,14 @@
       more.onclick = () => hand.own(() => open(all.hidden));
       document.addEventListener("click", (e) => { if (!all.hidden && !more.contains(e.target) && !picked) hand.own(() => open(false)); });
       document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !all.hidden) hand.own(() => open(false)); });
-      h.after(more, all);
+      h.before(more);
+      h.after(all);
     }
     if (all.textContent !== h.textContent) all.textContent = h.textContent;
+    h.removeAttribute("data-cut");
     const cut = h.scrollHeight > h.clientHeight + 2 || h.scrollWidth > h.clientWidth + 2;
     more.hidden = !cut;
+    h.toggleAttribute("data-cut", cut);
     if (!cut) all.hidden = true;
   }
   /** Whether a row coming, going or moving would shift the list under the person. */
@@ -1822,8 +1875,9 @@
 
   const real = (s) => s.do !== "keep" && s.do !== "pair";
   /** Brings the newest render in: up to `pace` changed cards of it, and the rest a moment later.
-   * `forced` is a card whose new version the person has asked for, by pressing on the old one. */
-  function applyLatest(forced, by) {
+   * `forced` is a card whose new version the person has asked for, by pressing on the old one, and
+   * `bar` a bar they asked it of. */
+  function applyLatest(forced, by, bar) {
     const began = performance.now(), next = latest.take();
     keepList(next);
     const list = $("#inbox"), keys = new Map(), at = podioPatch.nodeOf;
@@ -1892,7 +1946,7 @@
       unit: (b) => !b.matches(CONTAINERS),
       change: (b, n, steps) => {
         const key = keys.get(b), on = at(b);
-        const ok = key !== undefined ? !holding.has(key) : !steps.some(disturbs) && !(on.nodeType === Node.ELEMENT_NODE && inUse(on)) && !shifts(steps);
+        const ok = key !== undefined ? !holding.has(key) : bar && on === bar && hand.still(by) ? !inUse(on) : !steps.some(disturbs) && !(on.nodeType === Node.ELEMENT_NODE && inUse(on)) && !shifts(steps);
         if (ok && key !== undefined && b.matches(".uk-session") && b.dataset.id !== n.dataset.id) moved.push([b.dataset.id, n.dataset.id]);
         return ok;
       },
@@ -2021,12 +2075,12 @@
       document.querySelectorAll(UNSENT).length, [...settled.keys()].join(), hand.stance()].join("|");
   }
   /** Brings in what was held back, once the person is done with it. */
-  function settle(now, forced, by) {
+  function settle(now, forced, by, bar) {
     if (authLate && !authInUse()) drawAuth();
     const unshown = [...settled.values()].some((a) => Date.now() - a.at >= 30000);
     if (!latest || outdated || (now !== true && !unshown && (!dirty || stance() === posture))) return;
     if (hand.busy && forced === undefined && now !== true) return void (posture = "");
-    attempt(() => applyLatest(forced, by));
+    attempt(() => applyLatest(forced, by, bar));
   }
   /** Only a page this script can't bring up to date asks for a reload. */
   let outdated = false;
@@ -2153,18 +2207,32 @@
   // The stream and the reads come back by themselves, so trouble is only worth saying once it has
   // lasted: when each began, or 0. A page that was hidden gets a moment to reconnect first.
   const FALLBACK_MS = 60000, SAY_LOST_MS = 30000, WAKE_MS = 5000;
+  // How long a press may hold an update back unsaid, and a hand at rest: that one lets in by itself
+  // what leaves its button in place, after ten seconds.
+  const PRESS_SAID_MS = 5000, REST_SAID_MS = 12000;
+  let heldAt = 0;
+  /** Whether an update has waited so long for a hand that the person may not know is holding it. */
+  function paused() {
+    if (!dirty && !hand.waiting) { heldAt = 0; return false; }
+    heldAt = heldAt || Date.now();
+    if (Date.now() - heldAt < PRESS_SAID_MS) return false;
+    return hand.pressing >= PRESS_SAID_MS || (Date.now() - heldAt >= REST_SAID_MS && !hand.down && hand.aims().length > 0);
+  }
   const lost = { stream: 0, read: 0 };
   let poll = null, es = null, hiddenAt = 0, wokeAt = 0;
   function sayLost() {
     const note = $("#live"), now = Date.now();
     if (!note) return;
     const over = (at) => at > 0 && now - at >= SAY_LOST_MS;
-    const text = over(lost.stream) ? "Not connected. Trying again…" : over(lost.read) ? "Not up to date. Trying again…" : "";
+    const text = over(lost.stream) ? "Not connected. Trying again…" : over(lost.read) ? "Not up to date. Trying again…" : paused() ? "Updates paused" : "";
     const show = !!text && !outdated && (!note.hidden || now - wokeAt >= WAKE_MS);
     if (note.hidden === !show && (!show || note.textContent === text)) return;
-    hand.write("connection note", () => {
+    // It takes no room and no presses, so it needn't wait for a hand, which may be what it is about.
+    hand.own(() => {
       if (show) note.textContent = text;
       note.hidden = !show;
+      const box = note.closest(".page-note");
+      if (show) for (const at of ["top", "bottom"]) { box.dataset.at = at; if (!hand.covers(note)) break; }
     });
   }
   function setDown(d) {
