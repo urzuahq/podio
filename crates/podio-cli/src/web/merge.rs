@@ -37,9 +37,15 @@ const LIMIT_WINDOW: i64 = 2 * 3600;
 const AWAIT_LIMIT: i64 = 3 * 3600;
 /// How long a queued action waits after GitHub gave no answer.
 const UNREAD_RETRY: i64 = 60;
-/// Time in which nobody asked GitHub, the page being down say, isn't time without an answer: past
-/// this long since the last try, the count starts again.
-const UNREAD_GAP: i64 = 10 * 60;
+/// Time in which no watch ran, the page being down say, isn't time without an answer: past this long
+/// without a sign of one (`beat`), the count starts again.
+fn unread_gap() -> i64 {
+    super::fell::seconds("PODIO_TEST_UNREAD_GAP", 10 * 60)
+}
+/// How long GitHub may give no answer before an approval ends for it.
+fn no_answer_limit() -> i64 {
+    super::fell::seconds("PODIO_TEST_NO_ANSWER_LIMIT", AWAIT_LIMIT)
+}
 const NO_ANSWER: &str = "GitHub gave no answer about it for 3 hours; confirm it again";
 const AWAIT_SETTLE: i64 = 90;
 /// How long an approved PR may sit unmerged before its owner hears of it, whatever the cause.
@@ -252,6 +258,22 @@ impl Tap<'_> {
             Bound::Given(kept) => &kept.over,
             Bound::Card(_) => &[],
         }
+    }
+
+    /// When the person tapped: now, or for a step kept from a tap, when that was.
+    fn tapped_at(&self, mt: &MergeTodo) -> Value {
+        let kept = |k: &str, at: &str| {
+            let e = &mt.m[k];
+            let at = text(e, "tapped_at").or_else(|| text(e, at));
+            at.filter(|_| e["head"] == mt.head.as_str() && !super::fell::over(e))
+        };
+        let since = match self.bound {
+            Bound::Card(_) => None,
+            Bound::Given(_) => {
+                kept("awaiting", "approved_at").or_else(|| kept("rate_limited", "at"))
+            }
+        };
+        since.map_or_else(|| json!(now()), |at| json!(at))
     }
 
     /// Refuses unless `seen` still has what this is bound to. With `Prs::Any`, for keeping an
@@ -1068,7 +1090,10 @@ fn watch_rate_held(app: &App, did: &mut Vec<Value>) {
         let err = py_str(out.1.get("error"));
         let cause = Cause::of(&out.1);
         // No answer isn't one: the action stays queued and is tried again.
-        if !ok && cause == Some(Cause::Unread) && blind_for(l) <= AWAIT_LIMIT {
+        if !ok
+            && cause == Some(Cause::Unread)
+            && blind_now(app, &id, "rate_limited") <= no_answer_limit()
+        {
             let retry_at = Zone::of(&st).iso(clock::now_secs() + UNREAD_RETRY);
             edit_todo(app, &page_actor(), &id, |t2| {
                 let cur = &mut t2["merge"]["rate_limited"];
@@ -1206,6 +1231,7 @@ fn record_handoff(
             }
             let mut aw = json!({"by": login, "as": gh::gh_login(), "approved_at": now(), "head": head,
                                 "reruns": [], "red": [], "via": "watch"});
+            aw["tapped_at"] = tap.tapped_at(mt);
             let mut given = Given::now(mt);
             given.over = tap.given_over().to_vec();
             given.put(&mut aw);
@@ -1578,6 +1604,7 @@ fn approve_merge_now(
     let errors = body["rerun_errors"].as_array().cloned().unwrap_or_default();
     let mut aw = json!({"by": login, "as": me, "approved_at": now(), "head": mt.head,
                         "reruns": body["reruns"], "red": body["red"], "via": "watch", "auth": auth.stamp});
+    aw["tapped_at"] = tap.tapped_at(&mt);
     let mut given = Given::now(&mt);
     given.over = serde_json::from_value(body["over"].clone()).unwrap_or_default();
     given.put(&mut aw);
@@ -2741,16 +2768,16 @@ fn watch_held(app: &App, did: &mut Vec<Value>) {
     }
 }
 
-/// For how long GitHub has given no answer about a kept entry, by the tries that got none.
+/// For how long GitHub has given no answer about a kept entry while a watch ran.
 fn blind_for(entry: &Value) -> i64 {
-    if is_set(entry.get("unread_at")) && age(&entry["unread_last"]) <= UNREAD_GAP {
+    if is_set(entry.get("unread_at")) && age(&entry["unread_last"]) <= unread_gap() {
         age(&entry["unread_at"])
     } else {
         0
     }
 }
 
-/// `entry` after one more try that got no answer.
+/// `entry` while GitHub still gives no answer.
 fn no_answer(entry: &Value) -> Value {
     let mut e = entry.clone();
     if blind_for(entry) == 0 {
@@ -2761,20 +2788,103 @@ fn no_answer(entry: &Value) -> Value {
     e
 }
 
-/// Notes on a card's kept entry since when GitHub gives no answer about it; for how long.
+/// A card's kept entry as the store has it now: a pass can take long enough for its own copy to be
+/// old.
+fn kept_now(app: &App, id: &str, kind: &str) -> Value {
+    let st = read(app).ok();
+    st.and_then(|st| {
+        let i = find(&st, Collection::Todos, id)?;
+        Some(st.list(Collection::Todos)[i]["merge"][kind].clone())
+    })
+    .unwrap_or_default()
+}
+
+fn blind_now(app: &App, id: &str, kind: &str) -> i64 {
+    blind_for(&kept_now(app, id, kind))
+}
+
+/// Notes on a card's kept entry since when GitHub gives no answer about it; for how long. `beat`
+/// keeps the count going.
 fn unread(app: &App, id: &str, kind: &str, entry: &Value) -> i64 {
-    // Noted now and then, not on every pass.
-    if blind_for(entry) == 0 || age(&entry["unread_last"]) > UNREAD_GAP / 5 {
+    let mut now = kept_now(app, id, kind);
+    if now["head"] != entry["head"] {
+        return 0;
+    }
+    if blind_for(&now) == 0 {
         edit_todo(app, &page_actor(), id, |t| {
             let e = &mut t["merge"][kind];
             if !e.is_object() || e["head"] != entry["head"] {
                 return false;
             }
             *e = no_answer(e);
+            now = e.clone();
             true
         });
     }
-    blind_for(entry)
+    blind_for(&now)
+}
+
+/// Ends each approval that waited a day, whatever GitHub does or is asked.
+fn end_expired(app: &App) -> bool {
+    let Ok(st) = read(app) else { return false };
+    let mut any = false;
+    for (id, kind) in super::fell::expired(&st) {
+        let why = "it wasn't merged within 24 hours of the tap; confirm it again";
+        let mut ended = Value::Null;
+        let done = edit_if(
+            app,
+            &page_actor(),
+            &id,
+            |now| super::fell::expired(now.st).contains(&(id.clone(), kind)),
+            |t| {
+                let e = &mut t["merge"][kind];
+                *e = failed(e, Some(Cause::Expired), why);
+                ended = t.clone();
+                true
+            },
+        );
+        if done {
+            log_event(
+                app,
+                "page",
+                "merge.failed",
+                &py_str(ended["merge"].get("url")),
+                &json!({"todo": ended["id"], "head": ended["merge"][kind]["head"],
+                        "by": ended["merge"][kind]["by"], "expired": true, "error": why}),
+            );
+        }
+        any |= done;
+    }
+    any
+}
+
+/// What must not wait for a pass of the watch, which takes as long as GitHub lets it: ending what
+/// waited a day, keeping the count of the time without an answer, and saying so. True when it
+/// changed a card.
+fn beat(app: &App) -> bool {
+    let ended = end_expired(app);
+    let stale = |e: &Value| age(&e["unread_last"]) > unread_gap() / 5;
+    let due = read(app).is_ok_and(|mut st| super::fell::each_unread(&mut st, |e| stale(e)));
+    if due {
+        let res = app.ctx.open().and_then(|mut s| {
+            s.edit(&page_actor(), |st| {
+                super::fell::each_unread(st, |e| {
+                    let stale = stale(e);
+                    if stale {
+                        *e = no_answer(e);
+                    }
+                    stale
+                });
+                Ok(())
+            })
+            .map_err(|e| e.to_string())
+        });
+        if let Err(e) = res {
+            eprintln!("podio serve: can't count the time without an answer: {e}");
+        }
+    }
+    tell_outage(app);
+    ended
 }
 
 /// Takes `unread`'s note off again, once GitHub answered.
@@ -3027,6 +3137,9 @@ fn watch_over(app: &App, did: &mut Vec<Value>) {
 /// Merges each approved card whose checks turned green; marks it failed if they stay red.
 pub(super) fn watch_awaiting(app: &App) -> Vec<Value> {
     let mut did = Vec::new();
+    if end_expired(app) {
+        did.push(json!({"expired": true}));
+    }
     watch_held(app, &mut did);
     watch_rate_held(app, &mut did);
     watch_over(app, &mut did);
@@ -3070,7 +3183,10 @@ pub(super) fn watch_awaiting(app: &App) -> Vec<Value> {
         if !waits.is_empty() || refused || is_set(aw.get("held")) {
             if refused || aw["held"] != json!(waits) {
                 let mut a = if waits.is_empty() {
-                    with(aw, json!({"approved_at": now(), "released_at": now()}))
+                    with(
+                        aw,
+                        json!({"approved_at": now(), "tapped_at": now(), "released_at": now()}),
+                    )
                 } else {
                     with(aw, json!({"held": waits}))
                 };
@@ -3137,7 +3253,7 @@ pub(super) fn watch_awaiting(app: &App) -> Vec<Value> {
         if (req.cause == Some(Cause::Unread) && !limit_hit) || base.is_err() {
             // Only the time without an answer counts, however old the approval is.
             let blind = unread(app, &id, "awaiting", aw);
-            if blind > AWAIT_LIMIT {
+            if blind > no_answer_limit() {
                 let why = NO_ANSWER;
                 log_event(
                     app,
@@ -3204,7 +3320,10 @@ pub(super) fn watch_awaiting(app: &App) -> Vec<Value> {
                     continue;
                 }
                 Ok(None) if is_set(aw.get("stacked")) => {
-                    let mut a = with(aw, json!({"approved_at": now(), "retargeted_at": now()}));
+                    let mut a = with(
+                        aw,
+                        json!({"approved_at": now(), "tapped_at": now(), "retargeted_at": now()}),
+                    );
                     if let Some(o) = a.as_object_mut() {
                         o.remove("stacked");
                     }
@@ -3271,7 +3390,7 @@ pub(super) fn watch_awaiting(app: &App) -> Vec<Value> {
             let blind = cause == Some(Cause::Unread);
             // No answer is timed by itself; anything else by the approval.
             let in_time = if blind {
-                blind_for(noted) <= AWAIT_LIMIT
+                blind_now(app, &id, "awaiting") <= no_answer_limit()
             } else {
                 since <= AWAIT_LIMIT
             };
@@ -3306,7 +3425,7 @@ pub(super) fn watch_awaiting(app: &App) -> Vec<Value> {
             if status != 200 && (later || TRANSIENT.is_match(&err) || limited(&err)) && in_time {
                 let mut a = with(aw, json!({"last_error": err, "last_try": now()}));
                 if blind {
-                    let n = no_answer(noted);
+                    let n = no_answer(&kept_now(app, &id, "awaiting"));
                     for k in ["unread_at", "unread_last", "outage_told"] {
                         if let Some(v) = n.get(k) {
                             a[k] = v.clone();
@@ -3414,6 +3533,20 @@ fn tell_outage(app: &App) {
     if let Err(e) = res {
         eprintln!("podio serve: can't say that GitHub doesn't answer: {e}");
     }
+}
+
+/// Runs `beat` for as long as the server runs, from before its first build, which can take as long as
+/// a pass of the watch when GitHub hangs.
+pub(super) fn watch_time(app: &Arc<App>) {
+    let beating = Arc::clone(app);
+    std::thread::spawn(move || loop {
+        if beat(&beating) {
+            beating.rebuild(true);
+        }
+        std::thread::sleep(Duration::from_secs(
+            u64::try_from(await_every()).unwrap_or(30).min(30),
+        ));
+    });
 }
 
 /// Runs `watch_awaiting` every half minute for as long as the server runs.

@@ -14,14 +14,28 @@ use crate::outside::{self, quote};
 use crate::prompt::defang;
 use crate::records::clock;
 use crate::records::common::{is_set, now, py_str, text};
-use crate::records::derive::todo_open;
+use crate::records::derive::{todo_open, waits_on};
 
 /// What podio or GitHub still finishes for a tap.
 const KEPT: [&str; 4] = ["queued", "auto", "awaiting", "rate_limited"];
 /// How old a reset by `podio ready` may be and still be news.
 const RESET_NEWS: i64 = 24 * 3600;
 /// How long GitHub may leave a card unread before its owner hears of it.
-const OUTAGE: i64 = 20 * 60;
+fn outage_after() -> i64 {
+    seconds("PODIO_TEST_OUTAGE", 20 * 60)
+}
+/// How long a kept approval may wait on checks or on GitHub after the tap, whatever else is counted.
+pub(super) const LAST: i64 = 24 * 3600;
+
+/// `normal`, or what a debug build's tests set in `var`.
+pub(super) fn seconds(var: &str, normal: i64) -> i64 {
+    if cfg!(debug_assertions) {
+        if let Some(n) = std::env::var(var).ok().and_then(|v| v.parse().ok()) {
+            return n;
+        }
+    }
+    normal
+}
 
 /// Why a tap came to nothing. It is set where that is found out and kept beside the words for it
 /// (`cause`), and it alone decides whose move it is.
@@ -46,6 +60,8 @@ pub(super) enum Cause {
     Unread,
     /// GitHub answered that the PR isn't there, or that podio's login may not read it.
     NoAccess,
+    /// It waited a day, for whatever reason.
+    Expired,
     /// The approval went through and the rest didn't.
     Partial,
     Gate,
@@ -53,7 +69,7 @@ pub(super) enum Cause {
 }
 
 impl Cause {
-    const ALL: [Cause; 18] = [
+    const ALL: [Cause; 19] = [
         Cause::Changed,
         Cause::SignIn,
         Cause::Reviews,
@@ -69,6 +85,7 @@ impl Cause {
         Cause::Limit,
         Cause::Unread,
         Cause::NoAccess,
+        Cause::Expired,
         Cause::Partial,
         Cause::Gate,
         Cause::Held,
@@ -91,6 +108,7 @@ impl Cause {
             Cause::Limit => "limit",
             Cause::Unread => "unread",
             Cause::NoAccess => "no-access",
+            Cause::Expired => "expired",
             Cause::Partial => "partial",
             Cause::Gate => "gate",
             Cause::Held => "held",
@@ -138,6 +156,7 @@ impl Cause {
             Cause::AutoOff => "If nobody meant to turn it off, the user can tap again on the card.".into(),
             Cause::Limit | Cause::Unread => "There is nothing to fix in the PR, and don't push for this: the user can tap again on the card.".into(),
             Cause::NoAccess => "It is yours to look into: GitHub answered that the PR is gone or that podio's login may not read it. Pushing doesn't help; once podio can read it, the user can tap again on the card.".into(),
+            Cause::Expired => "It is yours: find out what held it up for a day, and fix that. The same version is still good, and the card asks the user again.".into(),
             Cause::Partial => "The approval stands on GitHub and nothing is queued: look what stopped the merge; the user can tap again on the card.".into(),
             Cause::Gate => "It is yours: answer the gate, then the user can tap again on the card.".into(),
             Cause::Held => "Once the hold or order is met, the user can tap again on the card.".into(),
@@ -417,6 +436,46 @@ fn tell_owner(st: &mut State, owner: Option<&str>, m: &Said) -> String {
     }
 }
 
+/// The live entries of open tasks that podio itself, not GitHub, waits on and that waited a day since
+/// the tap: the todo's id and the entry's name. A stacked PR, and one a hold or an order stops, may
+/// wait longer; their day starts when that is over.
+pub(super) fn expired(st: &State) -> Vec<(String, &'static str)> {
+    let mut out = Vec::new();
+    for t in st.list(Collection::Todos).iter().filter(|t| todo_open(t)) {
+        let m = &t["merge"];
+        let url = text(m, "url").unwrap_or_default();
+        for (k, since) in [("awaiting", "approved_at"), ("rate_limited", "at")] {
+            let e = &m[k];
+            if !live(e) || is_set(e.get("stacked")) || is_set(e.get("held")) {
+                continue;
+            }
+            let tap = text(e, "tapped_at").or_else(|| text(e, since));
+            let waited = tap.and_then(clock::parse).map(|at| clock::now_secs() - at);
+            if waited.is_some_and(|w| w > LAST) && waits_on(st, url, clock::now_secs()).is_empty() {
+                out.push((py_str(t.get("id")), k));
+            }
+        }
+    }
+    out
+}
+
+/// Runs `f` on every live entry GitHub gave no answer about; true when it changed one.
+pub(super) fn each_unread(st: &mut State, mut f: impl FnMut(&mut Value) -> bool) -> bool {
+    let mut changed = false;
+    for t in st.list_mut(Collection::Todos) {
+        if !todo_open(t) {
+            continue;
+        }
+        for k in KEPT {
+            let e = t.get_mut("merge").and_then(|m| m.get_mut(k));
+            if let Some(e) = e.filter(|e| live(e) && is_set(e.get("unread_at"))) {
+                changed |= f(e);
+            }
+        }
+    }
+    changed
+}
+
 /// The kept entries GitHub gave no answer about that nobody was told of: the todo's place, the
 /// entry's name, and for how long.
 fn unanswered(st: &State) -> Vec<(usize, &'static str, i64)> {
@@ -436,7 +495,9 @@ fn unanswered(st: &State) -> Vec<(usize, &'static str, i64)> {
 }
 
 pub(super) fn outage_due(st: &State) -> bool {
-    unanswered(st).iter().any(|(_, _, secs)| *secs > OUTAGE)
+    unanswered(st)
+        .iter()
+        .any(|(_, _, secs)| *secs > outage_after())
 }
 
 /// Tells of GitHub giving no answer, once for all the cards it holds up: each owner of theirs, and
@@ -477,7 +538,7 @@ pub(super) fn tell_outage(st: &mut State) {
             ),
             body: format!(
                 "GitHub hasn't answered podio for over {} minutes about these PRs the user approved, so podio can't tell how they stand:\n\n{}\n\npodio keeps trying; there is nothing to fix and nothing to push.{then} podio says this once.",
-                OUTAGE / 60,
+                outage_after() / 60,
                 names.join("\n")
             ),
         }

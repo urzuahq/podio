@@ -11617,8 +11617,9 @@ fn only_time_without_an_answer_ends_an_approval_github_doesnt_answer_about() {
             "unread_at": utc_ago(4), "unread_last": utc_ago(last)});
         let id = merge_todo(&e, 7, HEAD, "standard", &json!({kind: kept}));
         limit(&e, "pr+view", "gh: Bad Gateway (HTTP 502)", "");
-        let _s = e.serve_with(Stdio::inherit(), &[("PODIO_MERGE_WATCH_EVERY", "1")]);
         let now = || todo_of(&e, id)["merge"][kind].clone();
+        let since = now()["unread_at"].clone();
+        let _s = e.serve_with(Stdio::inherit(), &[("PODIO_MERGE_WATCH_EVERY", "1")]);
         if ends {
             assert!(
                 eventually(|| now()["failed"].is_string()),
@@ -11628,7 +11629,6 @@ fn only_time_without_an_answer_ends_an_approval_github_doesnt_answer_about() {
             assert_eq!(now()["cause"], "unread", "{kind}: {}", now());
             continue;
         }
-        let since = now()["unread_at"].clone();
         assert!(
             eventually(|| now()["unread_at"] != since),
             "{kind}: {}",
@@ -11654,7 +11654,7 @@ fn a_pr_github_wont_show_is_an_answer_and_says_what_github_said() {
             github_pr(&e, HEAD, "APPROVED", false);
             let kept = json!({"by": ME, "head": HEAD, "approved_at": utc_ago(1), "at": utc_ago(1),
                 "via": "watch", "url": PR7, "class": "standard", "clears": [],
-                "unread_at": utc_ago(1), "unread_last": utc_ago(0)});
+                "unread_at": minutes_ago(10), "unread_last": utc_ago(0)});
             let id = merge_todo(&e, 7, HEAD, "standard", &json!({kind: kept}));
             limit(&e, "pr+view", said, "");
             limit(&e, "api+graphql", said, "");
@@ -11723,7 +11723,7 @@ fn minutes_ago(mins: i64) -> String {
 }
 
 /// Every cause an entry can end for, and none, as an older podio left it.
-const CAUSES: [Option<&str>; 19] = [
+const CAUSES: [Option<&str>; 20] = [
     None,
     Some("changed"),
     Some("sign-in"),
@@ -11740,6 +11740,7 @@ const CAUSES: [Option<&str>; 19] = [
     Some("limit"),
     Some("unread"),
     Some("no-access"),
+    Some("expired"),
     Some("partial"),
     Some("gate"),
     Some("held"),
@@ -11811,7 +11812,7 @@ fn an_approval_that_ended_stays_so_once_github_answers() {
     e.thread("central", "central", "here");
     e.thread("api", "domain", "here");
     github_pr(&e, HEAD, "APPROVED", false);
-    let kept = json!({"by": ME, "head": HEAD, "approved_at": utc_ago(120), "via": "watch",
+    let kept = json!({"by": ME, "head": HEAD, "approved_at": utc_ago(23), "via": "watch",
         "url": PR7, "class": "standard", "clears": []});
     let id = merge_todo(&e, 7, HEAD, "standard", &json!({"awaiting": kept}));
     let said = "GraphQL: Resource not accessible by integration (repository.pullRequest)";
@@ -11936,7 +11937,7 @@ fn a_default_branch_github_refused_ends_an_approval_for_good() {
         let refused = e.dir.join("gh/limit.api+repos");
         fs::create_dir_all(refused.join("o")).unwrap();
         fs::write(refused.join("o/r"), said).unwrap();
-        let kept = json!({"by": ME, "head": HEAD, "approved_at": utc_ago(120), "via": "watch",
+        let kept = json!({"by": ME, "head": HEAD, "approved_at": utc_ago(23), "via": "watch",
             "url": PR7, "class": "standard", "clears": []});
         let id = merge_todo(&e, 7, HEAD, "standard", &json!({"awaiting": kept}));
         let env = [("PODIO_MERGE_WATCH_EVERY", "1"), ("PODIO_RETRY_EVERY", "1")];
@@ -11965,4 +11966,156 @@ fn a_default_branch_github_refused_ends_an_approval_for_good() {
         );
         assert_eq!(e.messages().len(), 2, "{said}: {:?}", e.messages());
     }
+}
+
+/// Makes the fake gh hang for a second and then fail, for as long as `gh/hang` is there.
+fn hanging_gh(e: &Env) {
+    let bin = e.dir.join("bin");
+    fs::rename(bin.join("gh"), bin.join("gh-answers")).unwrap();
+    let hang = e.dir.join("gh/hang").display().to_string();
+    let script = format!(
+        "#!/bin/sh\n[ -e {hang} ] && {{ sleep 1; echo 'gh: timed out' >&2; exit 1; }}\nexec {} \"$@\"\n",
+        bin.join("gh-answers").display()
+    );
+    fs::write(bin.join("gh"), script).unwrap();
+    fs::set_permissions(bin.join("gh"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(&hang, "").unwrap();
+}
+
+#[test]
+fn many_cards_waiting_on_a_github_that_hangs_are_told_of_once_and_end() {
+    if windowless() {
+        return;
+    }
+    let e = Env::new();
+    e.thread("central", "central", "here");
+    e.thread("api", "domain", "here");
+    github_pr(&e, HEAD, "APPROVED", false);
+    let mut ids = Vec::new();
+    for n in 100..112 {
+        let url = format!("https://github.com/o/r/pull/{n}");
+        let kept = json!({"by": ME, "head": HEAD, "approved_at": utc_ago(1), "via": "watch",
+            "url": url, "class": "standard", "clears": []});
+        ids.push(merge_todo(
+            &e,
+            n,
+            HEAD,
+            "standard",
+            &json!({"awaiting": kept}),
+        ));
+    }
+    hanging_gh(&e);
+    // One pass takes 12 seconds or more, twice the gap that starts the count again.
+    let env = [
+        ("PODIO_MERGE_WATCH_EVERY", "1"),
+        ("PODIO_RETRY_EVERY", "1"),
+        ("PODIO_TEST_UNREAD_GAP", "6"),
+        ("PODIO_TEST_OUTAGE", "18"),
+        ("PODIO_TEST_NO_ANSWER_LIMIT", "30"),
+    ];
+    let kept = || -> Vec<Value> {
+        let st = e.state();
+        let todos = st.list(Collection::Todos).iter();
+        todos.map(|t| t["merge"]["awaiting"].clone()).collect()
+    };
+    let s = e.serve_with(Stdio::inherit(), &env);
+    assert!(eventually(|| e.messages().len() == 2), "{:?}", kept());
+    for m in e.messages() {
+        let text = m["text"].as_str().unwrap();
+        assert_eq!(text.matches("- task ").count(), ids.len(), "{text}");
+    }
+    let since: Vec<Value> = kept().iter().map(|k| k["unread_at"].clone()).collect();
+    drop(s);
+    let _s = e.serve_with(Stdio::inherit(), &env);
+    let ended = || kept().iter().all(|k| k["cause"] == "unread");
+    assert!(eventually(ended), "{:?}", kept());
+    let still: Vec<Value> = kept().iter().map(|k| k["unread_at"].clone()).collect();
+    assert_eq!(still, since, "a short stop starts no count again");
+    assert_eq!(e.messages().len(), 2, "{:?}", e.messages());
+}
+
+#[test]
+fn a_kept_approval_ends_a_day_after_the_tap_whatever_is_counted() {
+    if windowless() {
+        return;
+    }
+    for (kind, hours, more, ends) in [
+        ("awaiting", 25, json!({}), true),
+        ("awaiting", 23, json!({}), false),
+        ("awaiting", 1, json!({"tapped_at": utc_ago(25)}), true),
+        ("rate_limited", 25, json!({}), true),
+        ("awaiting", 72, json!({"stacked": "lower"}), false),
+        ("awaiting", 72, json!({"held": ["a hold"]}), false),
+    ] {
+        let e = Env::new();
+        e.thread("central", "central", "here");
+        e.thread("api", "domain", "here");
+        github_pr(&e, HEAD, "APPROVED", false);
+        let mut kept = json!({"by": ME, "head": HEAD, "at": utc_ago(hours),
+            "approved_at": utc_ago(hours), "via": "watch", "url": PR7, "class": "standard",
+            "clears": [], "auth": "passkey", "action": "merge", "retry_at": utc_ago(0),
+            "unread_at": utc_ago(0), "unread_last": utc_ago(0)});
+        for (k, v) in more.as_object().unwrap() {
+            kept[k] = v.clone();
+        }
+        let id = merge_todo(&e, 7, HEAD, "standard", &json!({kind: kept}));
+        if more["held"].is_array() {
+            let until = ["pr", "hold", PR7, "--until", "2999-01-01T00:00:00Z"];
+            e.ok("central", &until);
+        }
+        hanging_gh(&e);
+        let env = [("PODIO_MERGE_WATCH_EVERY", "1"), ("PODIO_RETRY_EVERY", "1")];
+        let _s = e.serve_with(Stdio::inherit(), &env);
+        let now = || todo_of(&e, id)["merge"][kind].clone();
+        if ends {
+            assert!(
+                eventually(|| now()["cause"] == "expired"),
+                "{kind}, {more}: {}",
+                now()
+            );
+            assert!(eventually(|| e.messages().len() == 2), "{:?}", e.messages());
+        }
+        std::thread::sleep(Duration::from_secs(4));
+        assert_eq!(
+            now()["failed"].is_string(),
+            ends,
+            "{kind}, {hours}, {more}: {}",
+            now()
+        );
+        let told = if ends { 2 } else { 0 };
+        assert_eq!(
+            e.messages().len(),
+            told,
+            "{kind}, {more}: {:?}",
+            e.messages()
+        );
+        if ends {
+            let text = e.messages()[0]["text"].as_str().unwrap().to_string();
+            assert!(text.contains("within 24 hours of the tap"), "{text}");
+        }
+    }
+}
+
+#[test]
+fn an_approval_a_retry_gives_keeps_the_time_of_its_tap() {
+    if windowless() {
+        return;
+    }
+    let e = Env::new();
+    github_pr(&e, HEAD, "REVIEW_REQUIRED", false);
+    let at = utc_ago(2);
+    let held = json!({"by": ME, "head": HEAD, "at": at, "url": PR7, "class": "standard",
+        "clears": [], "auth": "passkey", "action": "approve-merge", "retry_at": utc_ago(0),
+        "attempts": 1});
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({"rate_limited": held}));
+    let _s = e.serve_with(Stdio::inherit(), &[("PODIO_MERGE_WATCH_EVERY", "1")]);
+    let aw = || todo_of(&e, id)["merge"]["awaiting"].clone();
+    assert!(eventually(|| aw().is_object()), "{}", todo_of(&e, id));
+    assert_eq!(aw()["tapped_at"], at, "{}", aw());
+    assert_ne!(
+        aw()["approved_at"],
+        at,
+        "its checks have their three hours: {}",
+        aw()
+    );
 }
