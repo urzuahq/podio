@@ -909,11 +909,13 @@
     b.dataset.state = "armed";
     batchOpen(b, true);
     ruleShown(b, true);
-    const wait = b.dataset.action === "merge-batch" ? 60000 : b.classList.contains("merge-btn") ? 6000 : 5000;
-    b._disarm = setTimeout(() => hand.write("disarm", () => disarm(b)), wait);
+    // At its time, whatever hand is there: only the button's own size changes. A press under way on it
+    // has the last word.
+    const mine = b._disarm = setTimeout(() => hand.over().then(() => { if (b._disarm === mine) hand.after(() => disarm(b)); }), b.dataset.action === "merge-batch" ? 60000 : 4000);
   }
   function disarm(b) {
     clearTimeout(b._disarm);
+    b._disarm = 0;
     if (b.dataset.state !== "armed") return;
     sayOwn(b);
     delete b.dataset.state;
@@ -924,6 +926,13 @@
     for (const b of document.querySelectorAll("button[data-state=armed]")) disarm(b);
   }
   document.addEventListener("focusout", (e) => { if (e.target.matches && e.target.matches("button[data-state=armed]")) hand.own(() => disarm(e.target)); });
+  // Escape takes back the first press before it does anything else.
+  window.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape" || !$("button[data-state=armed]")) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    hand.own(disarmAll);
+  }, true);
   function ruleShown(b, open) {
     const rule = b.dataset.action === "allow" && b.parentElement.querySelector(".allow-rule");
     if (rule) rule.hidden = !open;

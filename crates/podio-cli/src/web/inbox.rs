@@ -809,13 +809,13 @@ mod tests {
         assert!(js.contains("list.compare = "));
         assert!(!js.contains("list.regroup = "), "the kit isn't patched");
         let held = js
-            .find("if (e.repeat) { heardAt = now(); return stop(e); }")
+            .find("if (isAction(el) && e.repeat) { heardAt = now(); return stop(e); }")
             .unwrap();
         let press = held
             + js[held..]
                 .find("begin(\"key\", el, { key, code: e.code });")
                 .unwrap();
-        assert!(press - held < 100, "a repeat begins no press");
+        assert!(press - held < 250, "a repeat begins no press");
     }
 
     #[test]

@@ -1858,6 +1858,90 @@ const CASES = {
     assert.equal(await tab.ev(`${copy}.innerText`), "Copy the command", "and they stay");
   },
 
+  async "a left press made with the right button down is a press like any other"(site, tab) {
+    const id = site.todo("Send the reminder");
+    await signIn(site, tab);
+    await showItem(site, tab, id);
+    const done = button(id, "done"), [x, y] = await tab.at(done);
+    await tab.ev(`window.__sent = []; { const real = window.fetch; window.fetch = (u, o) => { if (o && o.method === "POST" && String(u).endsWith("/todo")) __sent.push(JSON.parse(o.body).card); return real(u, o); }; } true`);
+    const mouse = (type, button, buttons) => tab.send("Input.dispatchMouseEvent", { type, x, y, button, buttons, clickCount: type === "mouseMoved" ? 0 : 1 });
+    const card = await tab.ev(`${item(id)}.dataset.for`);
+    await mouse("mouseMoved", "none", 0);
+    await mouse("mousePressed", "right", 2);
+    await mouse("mousePressed", "left", 3);
+    site.podio("todo", "set", String(id), "Delete the account");
+    await sleep(3000);
+    await mouse("mouseReleased", "left", 2);
+    await sleep(500);
+    await mouse("mouseReleased", "right", 0);
+    await sleep(700);
+    for (const sent of await tab.ev("__sent")) assert.equal(sent, card, "sent for the card as it was pressed");
+    assert.equal(site.podio("todo", "list").length, 1, "the changed task isn't done");
+    // With nothing changing it does what it says, and the page goes on.
+    await tab.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+    await tab.away();
+    await tab.until(`${item(id)}.textContent.includes("Delete the account")`, "updates to go on", 5000);
+    await sleep(900);
+    await mouse("mouseMoved", "none", 0);
+    const [nx, ny] = await tab.at(done);
+    assert.ok(Math.abs(nx - x) < 20 && Math.abs(ny - y) < 10);
+    await mouse("mousePressed", "right", 2);
+    await mouse("mousePressed", "left", 3);
+    await mouse("mouseReleased", "left", 2);
+    await mouse("mouseReleased", "right", 0);
+    await tab.until(`!${row(id)} || ${row(id)}.dataset.acted !== undefined`, "Done", 5000);
+  },
+
+  async "a key held down never sends what it armed, whatever key is held beside it"(site, tab) {
+    site.pr(HEAD, "APPROVED");
+    const m = site.todo("Merge o/r#7", "--merge", `https://github.com/o/r/pull/7@${HEAD}`), d = decision(site, "Ship it?");
+    await signIn(site, tab);
+    await tab.go(site.origin + "/#needs");
+    await tab.ev(`window.__sent = []; { const real = window.fetch; window.fetch = (u, o) => { if (o && o.method === "POST" && !String(u).includes("/auth/")) __sent.push(String(u)); return real(u, o); }; } true`);
+    for (const [id, sel] of [[m, button(m, "merge")], [m, `${row(m)}.querySelector(".row-act")`], [d, `${item(d)}.querySelector('button.act[data-reply=yes]')`]]) {
+      await tab.click(row(id) + ".querySelector('.uk-session__title')");
+      await tab.away();
+      await tab.until(`!!${sel} && !${sel}.disabled`);
+      for (const [name, modifiers] of [["alone", 0], ["Super", 4], ["Ctrl", 2], ["Alt", 1], ["Shift", 8]]) for (const [key, code, vk, text] of [["Enter", "Enter", 13, "\r"], [" ", "Space", 32, " "]]) {
+        await sleep(800);
+        await tab.ev(`${sel}.focus()`);
+        const send = (type, more = {}) => tab.send("Input.dispatchKeyEvent", { type, key, code, windowsVirtualKeyCode: vk, modifiers, ...(type === "keyDown" ? { text, unmodifiedText: text } : {}), ...more });
+        await send("keyDown");
+        for (let i = 0; i < 25; i++) { await send("keyDown", { autoRepeat: true }); await sleep(35); }
+        await send("keyUp");
+        await sleep(150);
+        assert.deepEqual(await tab.ev("__sent"), [], `${name}, ${code}: one hold sent it`);
+        await tab.ev("document.activeElement.blur()");
+      }
+    }
+  },
+
+  async "a button armed by keyboard goes back by itself, and on Escape"(site, tab) {
+    site.pr(HEAD, "APPROVED");
+    const m = site.todo("Merge o/r#7", "--merge", `https://github.com/o/r/pull/7@${HEAD}`), d = decision(site, "Ship it?");
+    await signIn(site, tab);
+    await tab.go(site.origin + "/#needs");
+    const key = async (k, vk, text) => { await tab.send("Input.dispatchKeyEvent", { type: "keyDown", key: k, code: k, windowsVirtualKeyCode: vk, ...(text ? { text } : {}) }); await tab.send("Input.dispatchKeyEvent", { type: "keyUp", key: k, code: k, windowsVirtualKeyCode: vk }); };
+    for (const [id, sel] of [[m, `${row(m)}.querySelector(".row-act")`], [m, button(m, "merge")], [d, `${item(d)}.querySelector('button.act[data-reply=yes]')`]]) {
+      await tab.click(row(id) + ".querySelector('.uk-session__title')");
+      await tab.away();
+      await tab.until(`!!${sel} && !${sel}.disabled`);
+      await sleep(900);
+      for (const way of ["by itself", "on Escape"]) {
+        // By the keyboard, so that the focus shows and counts as a hand.
+        await key("Shift", 16);
+        await tab.ev(`${sel}.focus({ focusVisible: true })`);
+        const words = await tab.ev(`${sel}.innerText`);
+        await key("Enter", 13, "\r");
+        await tab.until(`${sel}.dataset.state === "armed"`, `${way}: armed`, 2000);
+        if (way === "on Escape") await key("Escape", 27);
+        await sleep(way === "on Escape" ? 300 : 4600);
+        assert.deepEqual(await tab.ev(`[${sel}.dataset.state ?? null, ${sel}.innerText, document.activeElement === ${sel}, document.querySelector("#live").hidden]`), [null, words, true, true], way);
+        await sleep(300);
+      }
+    }
+  },
+
   async "a change that goes around the gate is noticed"(site, tab) {
     site.todo("First task");
     await tab.go(site.origin + "/#needs");

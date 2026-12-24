@@ -411,15 +411,29 @@ const podioHand = (() => {
     if (e.pointerType === "mouse") mouse = { x: e.clientX, y: e.clientY, since: now() };
     // A second finger's press would go unrecorded, and the kit would start its hold all the same.
     if (!e.isPrimary && isAction(buttonAt(e.target))) return stop(e);
-    if (!e.isPrimary || e.button !== 0) return;
+    if (!e.isPrimary) return;
+    chord = e.pointerType === "mouse" && e.button !== 0;
+    if (e.button === 0) pointerDown(e, e.pointerType !== "mouse");
+  }, true);
+  function pointerDown(e, touch) {
     const el = buttonAt(document.elementFromPoint(e.clientX, e.clientY)) || buttonAt(e.target);
-    begin("pointer", el, { x: e.clientX, y: e.clientY, touch: e.pointerType !== "mouse" });
+    begin("pointer", el, { x: e.clientX, y: e.clientY, touch });
     // The kit arms a button it holds as it goes down. Here a press counts when it is let go.
     if (isAction(el) && page.armsFirst(press.was)) e.stopImmediatePropagation();
-  }, true);
+  }
+  // With another mouse button already down, the left one has mouse events of its own and no pointer
+  // events: `chord` while that is so.
+  let chord = false;
+  window.addEventListener("mousedown", (e) => { if (chord && e.button === 0) pointerDown(e, false); }, true);
+  window.addEventListener("mouseup", (e) => { if (chord && e.button === 0) pointerUp(e); }, true);
   window.addEventListener("pointerup", (e) => {
     if (e.pointerType === "mouse") mouse = { x: e.clientX, y: e.clientY, since: now() };
-    if (!press || press.via !== "pointer" || !e.isPrimary) return;
+    if (!e.isPrimary) return;
+    chord = false;
+    pointerUp(e);
+  }, true);
+  function pointerUp(e) {
+    if (!press || press.via !== "pointer") return;
     const p = press;
     p.dragged = Math.hypot(e.clientX - p.x, e.clientY - p.y) > NEAR;
     lift();
@@ -428,7 +442,7 @@ const podioHand = (() => {
       if (p.used || p.dragged || (!p.stale && (!p.was || !isAction(p.was.el)))) return;
       if (p.stale || p.was.disabled || !p.was.el.isConnected || !sameAs(p.was, read(p.was.el))) finish(p, null);
     }, 350);
-  }, true);
+  }
   for (const ev of ["pointercancel", "lostpointercapture"]) window.addEventListener(ev, (e) => { if (e.isPrimary && press && press.via === "pointer" && (ev === "pointercancel" || !e.buttons)) release(); }, true);
   window.addEventListener("pointermove", (e) => {
     if (e.pointerType !== "mouse") return;
@@ -483,19 +497,23 @@ const podioHand = (() => {
     }
     stop(e);
     if (p && p.dragged) { p.used = true; return; }
-    finish(p || { was, stale: hushed() }, on);
+    // One the browser says a pointer made, with no press on record, is no assistive technology's.
+    finish(p || { was, stale: hushed() || (e.isTrusted && !!e.pointerType && "lost") }, on);
   }, true);
 
   const keyOf = (e) => (e.key === " " || e.key === "Enter" || /^[1-9]$/.test(e.key) ? e.key : null);
   window.addEventListener("keydown", (e) => {
     keyedAt = now();
     const key = keyOf(e);
-    if (!key || e.ctrlKey || e.metaKey || e.altKey) return;
+    const other = e.ctrlKey || e.metaKey || e.altKey;
+    if (!key || (other && /[1-9]/.test(key))) return;
     const el = /[1-9]/.test(key) ? page.byNumber(e) : e.target.closest && e.target.closest("button, summary, a[href]");
     if (!el) return;
+    // A held key is one press, with whatever other key beside it: its repeats would send what the first
+    // only armed.
+    if (isAction(el) && e.repeat) { heardAt = now(); return stop(e); }
+    if (other) return;
     if (!isAction(el)) { if (!e.repeat) begin("key", el, { key, code: e.code }); return; }
-    // A held key is one press: its repeats would send what the first only armed.
-    if (e.repeat) { heardAt = now(); return stop(e); }
     begin("key", el, { key, code: e.code });
     // An armed button the kit holds is held by key too.
     if (page.holds(press.was) && !press.stale) return;
