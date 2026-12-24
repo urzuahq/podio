@@ -1946,6 +1946,98 @@ const CASES = {
     }
   },
 
+  async "an update waits at most ten seconds for a mouse that rests, however many more come"(site, tab) {
+    const ids = [];
+    for (let i = 0; i < 44; i++) { ids.push(site.todo(`Task ${i}`)); if (i === 0) await sleep(1100); }
+    await signIn(site, tab);
+    const last = ids[0], longer = " with a title that takes one more line of the list than it did, and one more of the card as well";
+    const watch = () => tab.ev(`(() => { window.__sent = []; window.__came = {}; const real = window.fetch; window.fetch = (u, o) => { if (o && o.method === "POST" && String(u).endsWith("/todo")) __sent.push(JSON.parse(o.body)); return real(u, o); };
+      const see = () => { for (const m of document.querySelector("#inbox").textContent.matchAll(/Mark (\\d+)\\./g)) __came[m[1]] ??= Date.now(); requestAnimationFrame(see); }; see(); window.__moves = 0; addEventListener("pointermove", (e) => { if (e.isTrusted) __moves++; }, true); return true; })()`);
+    const tabLink = "document.querySelector('#views a[data-view-link=needs]')";
+    // Where the mouse rests: on the tab bar, stuck to the top of a page scrolled down, on a row's button,
+    // and on the button of the card shown.
+    const spots = { "the stuck tab bar": tabLink, "a row's button": `${row(last)}.querySelector(".row-act")`, "the card's button": button(last, "done") };
+    let n = 0, longest = 0;
+    // Each update makes a card taller that no other has changed, so each would move the list down.
+    const next = () => { n++; site.podio("todo", "set", String(ids[n]), `Mark ${n}.${longer}`); };
+    for (const [where, sel] of Object.entries(spots)) {
+      await tab.go(site.origin + "/#needs");
+      await watch();
+      await tab.click(row(last) + ".querySelector('.uk-session__title')");
+      await tab.away();
+      await tab.until(`!${button(last, "done")}.disabled`);
+      await tab.ev("scrollTo(0, 1e6)");
+      await sleep(1200);
+      assert.ok(await tab.ev("scrollY > 300"), "scrolled down");
+      const [x, y] = await tab.ev(`(() => { const r = ${sel}.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; })()`);
+      await move(tab, x, y);
+      await sleep(300);
+      await tab.ev(`window.__moves = 0; window.__rest = ${sel}; window.__restAt = __rest.getBoundingClientRect().top; true`);
+      // A new version of a card above, every five seconds for a minute.
+      const rested = Date.now(), asked = {};
+      for (let i = 0; i < 12; i++) {
+        asked[n + 1] = Date.now();
+        next();
+        await sleep(Math.max(0, rested + (i + 1) * 5000 - Date.now()));
+      }
+      await sleep(8000);
+      const shown = await tab.ev("[...document.querySelectorAll('.uk-session__title')].filter((e) => e.textContent.includes('Mark ')).length");
+      const came = await tab.ev("__came"), waits = Object.entries(asked).map(([k, at]) => [Math.round((at - rested) / 1000), came[k] ? came[k] - at : null]);
+      console.log(`     on ${where}: ${waits.map(([at, w]) => `${at} s: ${w === null ? "never" : (w / 1000).toFixed(1)}`).join(", ")} (${shown} in the list at the end, moves seen: ${await tab.ev("__moves")}, it moved ${await tab.ev("Math.round(__rest.getBoundingClientRect().top - __restAt)")} px)`);
+      for (const [at, w] of waits) {
+        assert.ok(w !== null, `${where}: the update made ${at} s after the mouse came to rest never came in`);
+        assert.ok(w < 13000, `${where}: an update waited ${w} ms`);
+        if (at >= 15) assert.ok(w < 4000, `${where}: with the mouse at rest for ${at} s, an update still waited ${w} ms`);
+        longest = Math.max(longest, w);
+      }
+      assert.equal(await tab.ev("__moves"), 0, "the mouse didn't move");
+      assert.ok(await tab.ev("Math.abs(__rest.getBoundingClientRect().top - __restAt) <= 1"), "and what it rests on stayed");
+      await tab.away();
+    }
+    console.log(`     the longest wait: ${(longest / 1000).toFixed(1)} s`);
+    // A press during the hold: once, for the card as it is shown.
+    await tab.go(site.origin + "/#needs");
+    await watch();
+    await tab.click(row(last) + ".querySelector('.uk-session__title')");
+    await tab.away();
+    await tab.until(`!${button(last, "done")}.disabled`);
+    await tab.ev("scrollTo(0, 1e6)");
+    await sleep(1200);
+    const [tx, ty] = await tab.ev(`(() => { const r = ${tabLink}.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; })()`);
+    await move(tab, tx, ty);
+    next();
+    await sleep(3000);
+    assert.ok(!(await tab.ev(`__came[${n}]`)), "held");
+    const card = await tab.ev(`${item(last)}.dataset.for`);
+    await tab.click(button(last, "done"));
+    await tab.until(`!${row(last)} || ${row(last)}.dataset.acted !== undefined`, "the press to count", 5000);
+    await tab.away();
+    await tab.until(`!!__came[${n}]`, "the update", 5000);
+    await sleep(1500);
+    assert.deepEqual(await tab.ev("__sent.map((x) => [x.action, x.card])"), [["done", card]], "sent once, for the card shown");
+    assert.ok(!site.podio("todo", "list").some((t) => t.id === last), "and it is done");
+    // A card whose own new version would push the button under the mouse sideways waits for the mouse,
+    // and says so. The rest of the page doesn't wait with it.
+    const d = decision(site, "Ship it?"), no = `[...${item(d)}.querySelectorAll('button.act[data-reply]')].find((x) => x.dataset.reply === "no")`;
+    await tab.go(site.origin + "/#needs");
+    await watch();
+    await tab.click(row(d) + ".querySelector('.uk-session__title')");
+    await tab.away();
+    await tab.until(`!${no}.disabled`);
+    await sleep(1200);
+    const [nx, ny] = await tab.at(no);
+    await move(tab, nx, ny);
+    site.podio("decision", "set", String(d), "--reply", "yes, as soon as it is green", "--reply", "no");
+    await sleep(11000);
+    const beside = [];
+    for (let i = 0; i < 6; i++) { const at = Date.now(); next(); await sleep(5000); const came = await tab.ev(`__came[${n}] ?? null`); assert.ok(came, `another card, ${i * 5 + 11} s after the mouse came to rest`); beside.push(came - at); }
+    assert.ok(Math.max(...beside) < 4000, `others waited ${beside}`);
+    assert.ok(await tab.ev("document.querySelector('.detail__pos').textContent.includes('new version waiting') && !document.querySelector('#live').hidden"), "the card that waits says so");
+    console.log(`     beside a card that waits for the mouse for ${Math.round((11000 + 30000) / 1000)} s, others took at most ${(Math.max(...beside) / 1000).toFixed(1)} s`);
+    await tab.away();
+    await tab.until(`${item(d)}.textContent.includes("as soon as it is green")`, "it comes once the mouse has gone", 4000);
+  },
+
   async "a change that goes around the gate is noticed"(site, tab) {
     site.todo("First task");
     await tab.go(site.origin + "/#needs");
