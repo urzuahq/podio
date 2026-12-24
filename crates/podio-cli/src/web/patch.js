@@ -122,30 +122,39 @@ const podioPatch = (() => {
     else on.setAttribute(name, now);
   }
   /** Takes a node out, with the hold button the page wrapped it in. */
-  function detach(node) {
-    const wrap = node.parentElement;
-    (wrap && wrap.localName === "uk-hold-button" ? wrap : node).remove();
-  }
+  const wrapped = (node) => (node.parentElement && node.parentElement.localName === "uk-hold-button" ? node.parentElement : node);
+  const detach = (node) => wrapped(node).remove();
 
-  /** Carries the steps out; `made` gets every element that wasn't on the page. */
-  function commit(steps, made) {
+  /** Carries the steps out; `made` gets every element that wasn't on the page, and `back` how to
+   * undo each one. */
+  function carryOut(steps, made, back = []) {
+    const putBack = (node) => { const parent = node.parentNode, next = node.nextSibling; back.push(() => parent && parent.insertBefore(node, next)); };
     // Children are placed before their old parts are swapped into the new render, which moves them.
     for (const s of steps) {
       if (s.do === "pair") live.set(s.n, live.get(s.b));
-      else if (s.do === "attr") setAttr(s.on, s.name, s.was, s.now);
+      else if (s.do === "attr") {
+        const had = s.on.getAttribute(s.name);
+        back.push(() => (had === null ? s.on.removeAttribute(s.name) : s.on.setAttribute(s.name, had)));
+        setAttr(s.on, s.name, s.was, s.now);
+      }
       else if (s.do === "text") {
-        if (s.on.parentNode && s.within.contains(s.on)) s.on.data = s.n.data;
-        else if (s.alone) {
-          const label = s.within.querySelector(":scope > .uk-btn__label") || s.within;
+        if (s.on.parentNode && s.within.contains(s.on)) {
+          const had = s.on.data;
+          back.push(() => { s.on.data = had; });
+          s.on.data = s.n.data;
+        } else if (s.alone) {
+          const label = s.within.querySelector(":scope > .uk-btn__label") || s.within, had = [...label.childNodes];
+          back.push(() => label.replaceChildren(...had));
           label.textContent = s.n.data;
           live.set(s.n, label.firstChild);
         }
       } else if (s.do === "redraw") {
         const on = create(s.n);
+        back.push(() => on.replaceWith(s.on));
         s.on.replaceWith(on);
         made.push(on);
       } else if (s.do === "children") {
-        for (const b of s.gone) detach(live.get(b));
+        for (const b of s.gone) { putBack(wrapped(live.get(b))); detach(live.get(b)); }
         const place = (node, after, i) => {
           if (after) return after.after(node);
           for (const c of s.now.slice(i + 1)) {
@@ -159,17 +168,31 @@ const podioPatch = (() => {
           if (s.fresh.has(c)) {
             const node = create(c);
             place(node, after, i);
+            back.push(() => detach(node));
             if (isEl(node)) made.push(node);
             after = node;
             return;
           }
           const at = childOf(live.get(s.of.get(c)), s.on);
-          if (at && s.moved.has(c)) place(at, after, i);
+          if (at && s.moved.has(c)) { putBack(at); place(at, after, i); }
           after = at || after;
         });
       }
     }
+  }
+  function commit(steps, made) {
+    carryOut(steps, made);
     for (const s of steps) if (s.do === "keep") s.n.replaceWith(s.b);
+  }
+  /** What `look` finds with the steps carried out, which are then undone before anything is drawn. */
+  function trial(steps, look) {
+    const made = [], back = [];
+    try {
+      carryOut(steps, made, back);
+      return look(made);
+    } finally {
+      for (const undo of back.reverse()) undo();
+    }
   }
 
   /**
@@ -180,6 +203,7 @@ const podioPatch = (() => {
    * - `change(b, n, steps)`: whether it may change now
    * - `add(n)`, `drop(b, node)`: whether a new element may come in, or an old one go
    * - `order(b, node)`: whether what places a row in its list may change now
+   * - `settled(b)`: whether an element that has just come in or gone may stay so
    * Returns the elements it added, and whether anything was refused.
    */
   function apply(next, may) {
@@ -203,7 +227,12 @@ const podioPatch = (() => {
       commit(steps, made);
     };
     const drop = (b, keepIn, after) => {
-      if (may.drop(b, live.get(b))) return detach(live.get(b));
+      if (may.drop(b, live.get(b))) {
+        const node = live.get(b), out = node.parentNode && wrapped(node), parent = out && out.parentNode, next = out && out.nextSibling;
+        detach(node);
+        if (!parent || may.settled(b)) return;
+        parent.insertBefore(out, next);
+      }
       held = true;
       if (after) after.after(b);
       else keepIn.prepend(b);
@@ -255,6 +284,7 @@ const podioPatch = (() => {
         const node = create(c);
         if (after) after.after(node);
         else on.prepend(node);
+        if (!may.settled(c)) { node.remove(); held = true; c.remove(); continue; }
         if (isEl(node)) made.push(node);
         after = node;
       }
@@ -270,6 +300,6 @@ const podioPatch = (() => {
   }
   const ORDER = new Set(["data-state", "data-since", "data-pinned"]);
 
-  return { start, diff, touched, apply, subject, nodeOf: (b) => live.get(b), get base() { return base; } };
+  return { start, diff, touched, trial, apply, subject, nodeOf: (b) => live.get(b), get base() { return base; } };
 })();
 podioPatch.start();

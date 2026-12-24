@@ -21,6 +21,7 @@ The maintainer asked for this on 2026-12-24: the page reloaded itself for every 
 - A changed store reaches an open page without a reload, and the cards that didn't change keep their nodes. — evidence: test:scripts/page_browser_test.mjs, test:crates/podio-cli/src/web/render.rs
 - Typed text, cursor, focus, selection, the open item, open sections, scroll, a press or hold, an armed button and an open passkey prompt survive an update. — evidence: test:scripts/page_browser_test.mjs
 - What a person confirms is what was shown: a card that changed meanwhile is refused, and the page says so. — evidence: test:scripts/page_browser_test.mjs
+- No update moves a button or row while the pointer or a finger is on or near it, or it has keyboard focus, and a hand at rest doesn't freeze the page. — evidence: test:scripts/page_browser_test.mjs
 - New rows wait behind an `n new` button while the list is in use. — evidence: test:scripts/page_browser_test.mjs
 - A restart and a short drop are silent, and only a page the server can no longer serve asks for a reload. — evidence: test:scripts/page_browser_test.mjs
 - CI runs the browser test.

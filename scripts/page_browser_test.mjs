@@ -313,7 +313,223 @@ const holdPrompt = (tab) => tab.ev(`(() => { window.__gets = window.__ended = 0;
   navigator.credentials.get = (o) => { __gets++; return pressed.then(() => real(o)).finally(() => __ended++); }; return true; })()`);
 const confirmPrompt = (tab) => tab.ev("__confirm(), true");
 
+/** Writes down every place `sel` takes on the screen, frame by frame, and each action that is posted. */
+const watchPlace = (tab, sel) => tab.ev(`(() => { const e = ${sel}; window.__e = e; window.__places = [];
+  window.__run = (window.__run || 0) + 1; const run = __run;
+  const look = () => { if (run !== __run) return; if (e.isConnected) { const r = e.getBoundingClientRect(), at = [r.left, r.top]; const last = __places.at(-1); if (!last || last[0] !== at[0] || last[1] !== at[1]) __places.push(at); } requestAnimationFrame(look); };
+  look();
+  if (!window.__posts) { window.__posts = []; const real = window.fetch; window.fetch = (u, o) => { if (o && o.method === "POST" && !window.__other) __posts.push(JSON.parse(o.body).action || String(u)); return real(u, o); }; }
+  __posts.length = 0; return true; })()`);
+async function keptPlace(tab, what) {
+  const places = await tab.ev("__places"), [x, y] = places[0];
+  for (const [a, b] of places) assert.ok(Math.abs(a - x) <= 1 && Math.abs(b - y) <= 1, `${what}: it moved from ${x},${y} to ${a},${b}`);
+}
+/** A note left on `id` from another tab of the same person. */
+const noteFromElsewhere = async (tab, id, text = "from another tab") => assert.equal(await tab.ev(`(async () => { window.__other = true; try { const me = await (await fetch("/whoami")).json();
+  return (await fetch("/todo", { method: "POST", headers: { "Content-Type": "application/json", "X-Podio": "1", "X-Podio-Csrf": me.csrf },
+    body: JSON.stringify({ id: "${id}", action: "note", text: ${JSON.stringify(text)}, card: ${item(id)}.dataset.for }) })).status; } finally { window.__other = false; } })()`), 200);
+const noted = (id) => `!!${item(id)}?.querySelector(".note")`;
+const actedOnce = async (tab, id, what) => {
+  await tab.until(`!${row(id)} || ${row(id)}.dataset.acted !== undefined`, `${what}: Done to act`);
+  await sleep(300);
+  assert.deepEqual(await tab.ev("__posts"), ["done"], `${what}: once`);
+  assert.ok(!(await tab.ev("document.querySelector('#notices').textContent")).includes("just changed"), `${what}: a press that reached its button isn't told off`);
+};
+const move = (tab, x, y) => tab.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
+async function showItem(site, tab, id) {
+  await tab.ev("sessionStorage.clear()");
+  await tab.go(site.origin + "/#needs");
+  await tab.click(row(id) + ".querySelector('.uk-session__title')");
+  if (!tab.phone) await tab.away();
+  await tab.until(`!${button(id, "done")}.disabled`);
+  await sleep(1000);
+}
+
 const CASES = {
+  async "a note arriving never moves Done from under the pointer"(site, tab) {
+    site.todo("The first one");
+    await signIn(site, tab);
+    for (const how of ["on it", "beside it", "mid-press"]) {
+      const id = site.todo(`Pointer ${how}`), done = button(id, "done");
+      await showItem(site, tab, id);
+      const [x, y] = await tab.at(done), under = await tab.ev(`${done}.getBoundingClientRect().bottom`);
+      await watchPlace(tab, done);
+      if (how === "beside it") await move(tab, x, under + 14);
+      else await move(tab, x, y);
+      if (how === "mid-press") await tab.down(done);
+      await noteFromElsewhere(tab, id);
+      await sleep(2500);
+      await keptPlace(tab, how);
+      if (how === "mid-press") await tab.up();
+      else await tab.click(done);
+      await actedOnce(tab, id, how);
+      await keptPlace(tab, how);
+    }
+    // Moving away lets it in at once.
+    const id = site.todo("Pointer moves away"), done = button(id, "done");
+    await showItem(site, tab, id);
+    const [x, y] = await tab.at(done);
+    await move(tab, x, y);
+    await noteFromElsewhere(tab, id);
+    await tab.until("document.querySelector('.detail__pos').textContent.includes('new version waiting')");
+    await tab.shot("held-under-the-pointer-desktop");
+    assert.ok(!(await tab.ev(noted(id))));
+    await tab.away();
+    await tab.until(noted(id), "the note, once the pointer is away", 1500);
+  },
+
+  async "a note arriving never moves Done from under a finger"(site, tab) {
+    site.todo("The first one");
+    await signIn(site, tab);
+    await tab.size(true);
+    const touch = (type, x, y) => tab.send("Input.dispatchTouchEvent", { type, touchPoints: type === "touchEnd" ? [] : [{ x, y }] });
+    for (const how of ["on it", "as it lifts"]) {
+      const id = site.todo(`Finger ${how}`), done = button(id, "done");
+      await showItem(site, tab, id);
+      const [x, y] = await tab.at(done);
+      if (how === "as it lifts") await noteFromElsewhere(tab, id);
+      await touch("touchStart", x, y);
+      await watchPlace(tab, done);
+      if (how === "on it") {
+        await noteFromElsewhere(tab, id);
+        await sleep(2500);
+      }
+      await keptPlace(tab, how);
+      await touch("touchEnd");
+      await actedOnce(tab, id, how);
+      if (how === "on it") await keptPlace(tab, how);
+    }
+    // Beside it: the finger rests near Done, then lifts, and only then does the note come in.
+    const id = site.todo("Finger beside it"), done = button(id, "done");
+    await showItem(site, tab, id);
+    await watchPlace(tab, done);
+    const [x, top] = await tab.ev(`(() => { const r = ${done}.getBoundingClientRect(); return [r.left + r.width / 2, r.top]; })()`);
+    await touch("touchStart", x, top - 10);
+    await noteFromElsewhere(tab, id);
+    await sleep(2500);
+    await keptPlace(tab, "beside it");
+    await touch("touchEnd");
+    await tab.until(noted(id), "the note, once the finger is away", 3000);
+    // While they scroll, nothing on the screen moves but by their scrolling.
+    const b = site.todo("Scrolled", ...Array.from({ length: 40 }, (_, i) => ["--step", `Step ${i} to take`]).flat());
+    await showItem(site, tab, b);
+    await tab.ev(`document.querySelector("#detail").scrollTop = 500; window.__li = [...${item(b)}.querySelectorAll("li")][25]; window.__off = () => __li.getBoundingClientRect().top + document.querySelector("#detail").scrollTop; window.__was = __off(); true`);
+    await touch("touchStart", 200, 600);
+    await touch("touchMove", 200, 560);
+    await noteFromElsewhere(tab, b);
+    for (let i = 0; i < 12; i++) { await touch("touchMove", 200, 540 - i * 10); await sleep(150); }
+    assert.ok(Math.abs(await tab.ev("__off() - __was")) <= 1, "held while they scroll");
+    await touch("touchEnd");
+    await tab.until(noted(b), "the note, once they stop", 3000);
+  },
+
+  async "a note arriving never moves Done while it has keyboard focus"(site, tab) {
+    const id = site.todo("The only one"), done = button(id, "done");
+    await signIn(site, tab);
+    await showItem(site, tab, id);
+    const key = async (k, code, text) => { for (const type of ["keyDown", "keyUp"]) await tab.send("Input.dispatchKeyEvent", { type, key: k, code: k, windowsVirtualKeyCode: code, ...(text && type === "keyDown" ? { text } : {}) }); };
+    await key("Tab", 9);
+    await tab.ev(`${done}.focus()`);
+    assert.ok(await tab.ev(`${done}.matches(":focus-visible")`));
+    await watchPlace(tab, done);
+    await noteFromElsewhere(tab, id);
+    await sleep(2500);
+    await keptPlace(tab, "focused");
+    await key("Enter", 13, "\r");
+    await actedOnce(tab, id, "focused");
+  },
+
+  async "a pointer at rest doesn't freeze the page, and what comes in moves nothing under it"(site, tab) {
+    site.todo("The first one");
+    await signIn(site, tab);
+    const id = site.todo("Rested on"), done = button(id, "done");
+    await showItem(site, tab, id);
+    const [x, y] = await tab.at(done);
+    await watchPlace(tab, done);
+    await move(tab, x, y);
+    await noteFromElsewhere(tab, id, "a long note ".repeat(30));
+    await sleep(6000);
+    assert.ok(!(await tab.ev(noted(id))), "held at first");
+    await tab.until(noted(id), "the note, though the pointer stays", 9000);
+    await sleep(500);
+    await keptPlace(tab, "at rest");
+    await tab.shot("came-in-around-a-resting-pointer-desktop");
+    await tab.click(done);
+    await actedOnce(tab, id, "at rest");
+    // A header that grows, with the pointer on a row's button at the top of the page.
+    const b = site.todo("Another one"), act = row(b) + ".querySelector('.row-act')";
+    await showItem(site, tab, b);
+    const [rx, ry] = await tab.at(act);
+    await watchPlace(tab, act);
+    await move(tab, rx, ry);
+    site.rewrite = (h) => h.replace(/(<h1 class="headline">)[^<]*/, "$1" + "A long headline that wraps over several lines of the page. ".repeat(8));
+    site.todo("Something to read the page again for");
+    await sleep(5000);
+    await keptPlace(tab, "headline, held");
+    await tab.until("document.querySelector('.headline').textContent.includes('several lines')", "the headline, though the pointer stays", 10000);
+    await sleep(500);
+    await keptPlace(tab, "headline, at rest");
+    await tab.shot("headline-around-a-resting-pointer-desktop");
+    // What would move a button sideways can't be made up for by scrolling: it waits, and says so.
+    const d = decision(site, "Ship it?"), no = `[...${item(d)}.querySelectorAll('button.act[data-reply]')].find((x) => x.dataset.reply === "no")`;
+    await tab.ev("sessionStorage.clear()");
+    await tab.go(site.origin + "/#needs");
+    await tab.click(row(d) + ".querySelector('.uk-session__title')");
+    await tab.away();
+    await tab.until(`!${no}.disabled`);
+    await sleep(1000);
+    const [nx, ny] = await tab.at(no);
+    await watchPlace(tab, no);
+    await move(tab, nx, ny);
+    site.podio("decision", "set", String(d), "--reply", "yes, as soon as it is green", "--reply", "no");
+    await sleep(13000);
+    await keptPlace(tab, "sideways");
+    assert.ok(await tab.ev("document.querySelector('.detail__pos').textContent.includes('new version waiting')"));
+    await tab.away();
+    await tab.until(`${item(d)}.textContent.includes("as soon as it is green")`, "the new answers", 1500);
+  },
+
+  async "the sign-in box never moves a button under the pointer"(site, tab) {
+    const a = site.todo("First task"), act = row(a) + ".querySelector('.row-act')";
+    await signIn(site, tab);
+    await showItem(site, tab, a);
+    const me = await tab.ev("(async () => (await fetch('/whoami')).json())()");
+    const [x, y] = await tab.at(act);
+    await watchPlace(tab, act);
+    await move(tab, x, y);
+    // The session ended elsewhere: the box at the top says so when the window gets focus again.
+    site.answer = (q) => (q.url === "/whoami" ? { status: 200, body: { ...me, session: false, csrf: null } } : null);
+    await tab.ev("window.dispatchEvent(new Event('focus')), true");
+    await sleep(2500);
+    await keptPlace(tab, "the sign-in box, held");
+    const shown = "document.querySelector('#auth').textContent.includes('Sign in with your passkey')";
+    assert.ok(!(await tab.ev(shown)));
+    await tab.until(shown, "the box, though the pointer stays", 12000);
+    await sleep(300);
+    await keptPlace(tab, "the sign-in box, at rest");
+    assert.equal(await tab.ev("document.querySelectorAll('#auth .uk-btn--primary').length"), 1, "drawn once");
+  },
+
+  async "a new row never moves the row button under the pointer"(site, tab) {
+    const a = site.todo("First task"), act = row(a) + ".querySelector('.row-act')";
+    await signIn(site, tab);
+    await showItem(site, tab, a);
+    const [x, y] = await tab.at(act);
+    await watchPlace(tab, act);
+    await move(tab, x, y);
+    const b = site.todo("Second task");
+    await tab.until("document.querySelector('#new-rows').textContent === '1 new' && !document.querySelector('#new-rows').hidden");
+    await sleep(1500);
+    await keptPlace(tab, "a new row");
+    await tab.until(`!!${row(b)}`, "the row, though the pointer stays", 12000);
+    await sleep(300);
+    await keptPlace(tab, "a new row, at rest");
+    await tab.shot("new-row-around-a-resting-pointer-desktop");
+    await tab.click(act);
+    await tab.click(act);
+    await actedOnce(tab, a, "a row's own button");
+  },
+
   async "a reply being typed keeps its text, cursor and place"(site, tab) {
     const a = site.todo("First task"), b = site.todo("Second task");
     await signIn(site, tab);
@@ -864,7 +1080,8 @@ const CASES = {
       await tab.until(`!${row(id)} || ${row(id)}.dataset.acted !== undefined || ${says}`, "an answer to the press: " + what, 8000);
       const said = await tab.ev(says);
       assert.equal(open(id), said, `it acts, or says why not: ${what}`);
-      if (when === "as it shows") assert.ok(said, `not on what was there a moment ago: ${what}`);
+      if (when === "as it shows" && !keyed) assert.ok(said, `not on what is there now: ${what}`);
+      if (keyed) assert.ok(!said, `Done has focus and asks the same, so it acts: ${what}`);
       if (when === "a moment later") assert.ok(!said, `and Done is Done again after that: ${what}`);
     }
   },

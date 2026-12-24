@@ -95,7 +95,9 @@
       });
       if (!shown.has(n)) {
         shown.add(n);
-        setTimeout(() => dismiss(n), Math.max(0, n.until - Date.now()));
+        // It stays while the pointer is on it, or while its going would move what the pointer is on.
+        const end = () => (handOn($("#notices")) || ($("#notices").dataset.inline !== undefined && aims().length) ? setTimeout(end, 500) : dismiss(n));
+        setTimeout(end, Math.max(0, n.until - Date.now()));
       }
     }
     placeNotice();
@@ -132,14 +134,20 @@
       }
       return;
     }
+    // In the page's flow it moves what is below it, which waits for a hand to leave.
+    const aimed = aims();
     box.dataset.inline = "";
+    if (!moves(aimed)) return;
+    delete box.dataset.inline;
+    const clear = (up) => !aimed.some((a) => a.top + a.height > r.top - up && a.top < r.bottom - up);
+    for (let up = 0; r.top - up >= gap; up += gap) if (clear(up)) { box.style.setProperty("--uk-toast-offset", up + "px"); break; }
   }
   let placing = 0;
-  const placeSoon = () => { clearTimeout(placing); placing = setTimeout(placeNotice, 120); };
+  const placeSoon = () => { clearTimeout(placing); placing = setTimeout(() => (handOn($("#notices")) ? placeSoon() : placeNotice()), 120); };
   addEventListener("scroll", placeSoon, { passive: true, capture: true });
   addEventListener("resize", placeSoon);
   // A live update can bring a button in under a notice that is already up.
-  setInterval(() => { if (inTheWay()) placeNotice(); }, 1000);
+  setInterval(() => { if (inTheWay() && !handOn($("#notices"))) placeNotice(); }, 1000);
   function clearErrors() {
     for (const n of notices.filter((x) => x.bad)) dismiss(n);
   }
@@ -165,6 +173,7 @@
     return span(Math.round(hr / 24), "days");
   }
   function tick(root = document) {
+    const aimed = aims();
     for (const t of root.querySelectorAll("time[datetime]")) {
       const iso = t.getAttribute("datetime");
       if ((!t.dataset.rel && t.textContent !== iso) || selected(t)) continue;
@@ -176,7 +185,10 @@
       }
       const a = rel(d);
       const text = t.dataset.rel === "waiting" ? a.replace(/ ago$/, "") : a;
-      if (t.textContent !== text) t.textContent = text;
+      if (t.textContent === text) continue;
+      const had = t.textContent;
+      t.textContent = text;
+      if (aimed.length && moves(aimed)) t.textContent = had;
     }
     const now = Date.now();
     for (const u of root.querySelectorAll("[data-stale-min]")) {
@@ -805,8 +817,24 @@
       if (JSON.stringify(me) === drawn) return;
       if (authInUse()) { authLate = true; return enableAll(); }
     }
-    keepPlace(renderAuth);
+    if (quiet === true) drawAuth();
+    else keepPlace(renderAuth);
     placeSoon();
+  }
+  /** Draws a sign-in box the person didn't ask for, unless that would move what they are aiming at. */
+  function drawAuth() {
+    const aimed = aims(), boxes = [$("#auth"), $("#account")].filter(Boolean);
+    if (aimed.length && !ghReturn()) {
+      const had = boxes.map((b) => [...b.childNodes]), was = drawn, put = scrolls();
+      renderAuth();
+      const moved = moves(aimed);
+      boxes.forEach((b, i) => b.replaceChildren(...had[i]));
+      put();
+      drawn = was;
+      authLate = moved;
+      if (moved) return;
+    }
+    keepPlace(renderAuth);
   }
   function windowOpen() {
     return !!(me && me.stepped_up_until && Date.parse(me.stepped_up_until) > Date.now());
@@ -1073,27 +1101,37 @@
     const d = e.target;
     if (d.matches && d.matches("details.diff") && d.open) loadDiff(d);
   }, true);
-  // When the rows last moved without the person moving them.
-  let shifted = -JUST_MS;
-  // Where the buttons on the screen were before the page last changed under them, and when it did.
-  let aims = { at: -JUST_MS, boxes: [] };
-  const buttonsNow = () => [...document.querySelectorAll("button.act, .row-act")].filter((b) => !b.disabled)
-    .map((b) => b.getBoundingClientRect()).filter((r) => r.width && r.bottom > 0 && r.top < innerHeight);
-  /** Whether a click landed where a button was until a moment ago, whatever is there now. */
-  const missed = (e) => e.detail > 0 && performance.now() - aims.at < JUST_MS
-    && aims.boxes.some((r) => e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom);
+  // Where each button on the screen was before the page last changed, which of them stayed there,
+  // and when it did.
+  let before = { at: -JUST_MS, boxes: [], stayed: new Set() };
+  /** Notes a change that moved buttons, given where they were. */
+  function noteMoved(were) {
+    const now = new Map(buttonsNow());
+    const stayed = new Set(were.filter(([b, r]) => { const n = now.get(b); return n && Math.abs(n.top - r.top) < 1 && Math.abs(n.left - r.left) < 1; }).map(([b]) => b));
+    if (stayed.size < were.length || stayed.size < now.size) before = { at: performance.now(), boxes: were, stayed };
+  }
+  const buttonsNow = () => [...document.querySelectorAll("button.act, .row-act")]
+    .map((b) => [b, b.getBoundingClientRect()]).filter(([, r]) => r.width && r.bottom > 0 && r.top < innerHeight);
+  /** Whether the page changed a moment ago so that a click meets another button than the one that was
+   * there, or none. A key acts on what has focus, wherever it is. */
+  function missed(e, on) {
+    if (!e.detail || performance.now() - before.at >= JUST_MS) return false;
+    const was = before.boxes.find(([, r]) => e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom);
+    return was && was[0] === on ? false : (!!was && !before.stayed.has(was[0])) || (!!on && !before.stayed.has(on));
+  }
+  // The updates hold still under a hand, so this is for what gets past them.
   window.addEventListener("click", (e) => {
     const b = e.target.closest("button.act, .row-act");
-    if ((!b || b.disabled) && missed(e)) {
-      e.preventDefault();
-      e.stopImmediatePropagation();
+    const stop = () => { e.preventDefault(); e.stopImmediatePropagation(); };
+    const enabled = b && !b.disabled ? b : null;
+    if (missed(e, enabled)) {
+      stop();
       return notice("This just changed. Look again before you press.", true);
     }
-    if (!b || b.disabled) return;
-    const item = b.closest(".detail-item"), at = item ? item._changed : b.matches(".row-act") ? shifted : undefined;
-    const stop = () => { e.preventDefault(); e.stopImmediatePropagation(); };
-    // The press, by pointer or key, was aimed at what was here a moment ago.
-    if (at !== undefined && performance.now() - at < JUST_MS) {
+    if (!enabled) return;
+    const item = b.closest(".detail-item");
+    // What the card asks changed a moment ago, so the press was meant for the old one.
+    if (item && performance.now() - (item._changed ?? -JUST_MS) < JUST_MS) {
       stop();
       return notice("This just changed. Look again before you press.", true);
     }
@@ -1329,6 +1367,8 @@
     if (id !== shownId) {
       pane.scrollTop = 0;
       for (const p of ["height", "padding-bottom"]) pane.style.removeProperty(p);
+      if (itemOf(shownId)) itemOf(shownId).style.removeProperty("margin-top");
+      if (!quiet) giveBackRoom();
       setTimeout(settle, 0);
     }
     shownId = id;
@@ -1677,8 +1717,95 @@
   function listInUse() {
     const list = $("#inbox");
     if (!list || bringIn || view === "more") return false;
-    return window.scrollY > 4 || undoing() || inUse(list) || selected(list) || Date.now() - listTouched < 2500
-      || (hovers.matches && list.closest(".inbox__list").matches(":hover"));
+    const pointed = mouse && hovers.matches && clock() - mouse.since < REST_MS && handOn(list.closest(".inbox__list"));
+    return window.scrollY > 4 || undoing() || inUse(list) || selected(list) || Date.now() - listTouched < 2500 || pointed
+      || aims().some((a) => !a.rested && list.contains(a.el));
+  }
+  // What the person is aiming at. No update may move it: not the control the pointer or a finger is
+  // on or near, nor a button with keyboard focus. After a while at rest an update may come in if the
+  // page can scroll by as much as it would have moved the control.
+  const NEAR = 24, REST_MS = 10000, LIFT_MS = 700, SCROLL_MS = 300;
+  const AIMABLE = "button, summary, select, a[href], .uk-session";
+  let mouse = null, finger = null, keyedAt = 0, scrolledAt = -SCROLL_MS, ownScroll = -SCROLL_MS;
+  const clock = () => performance.now();
+  const reachable = (e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < innerHeight && !e.closest("[inert]") ? r : null; };
+  const distance = (r, p) => Math.hypot(Math.max(r.left - p.x, 0, p.x - r.right), Math.max(r.top - p.y, 0, p.y - r.bottom));
+  /** Whether the pointer or a finger is on or near `e`. */
+  function handOn(e) {
+    const r = e && e.getBoundingClientRect();
+    return !!r && r.width > 0 && [mouse, finger].some((p) => p && distance(r, p) <= NEAR);
+  }
+  /** Each control aimed at, nearest first, with where it is and whether the hand has been at rest. */
+  function aims() {
+    const found = new Map(), now = clock();
+    const add = (el, r, far, rested) => {
+      const had = found.get(el);
+      found.set(el, { el, left: r.left, top: r.top, height: r.height, far: had ? Math.min(had.far, far) : far, rested: rested && (!had || had.rested) });
+    };
+    const scrolling = now - scrolledAt < SCROLL_MS || (!!finger && finger.drags);
+    if (scrolling) {
+      // A scroll in progress can't be corrected without stopping it, so what is read holds still too.
+      const read = document.elementFromPoint(innerWidth / 2, innerHeight / 2);
+      if (read && reachable(read)) add(read, reachable(read), 0, false);
+    }
+    if (mouse || finger || scrolling) {
+      for (const e of document.querySelectorAll(AIMABLE)) {
+        if (e.closest("#notices, dialog, .page-note")) continue;
+        const r = reachable(e);
+        if (!r) continue;
+        if (scrolling) add(e, r, 0, false);
+        for (const p of [mouse, finger]) if (p && distance(r, p) <= NEAR) add(e, r, distance(r, p), now - p.since >= REST_MS);
+      }
+    }
+    const a = document.activeElement;
+    if (a && a.matches("button, .uk-session") && a.matches(":focus-visible") && reachable(a)) add(a, reachable(a), 0, now - keyedAt >= REST_MS);
+    const all = [...found.values()].sort((x, y) => x.rested - y.rested || x.far - y.far);
+    // A box being typed in holds still too, and can't be scrolled for apart from the control.
+    if (all.length && !all[0].rested && a && a.matches("#detail textarea") && reachable(a)) all.push({ el: a, ...pick(reachable(a)), far: Infinity, rested: false });
+    return all;
+  }
+  const pick = (r) => ({ left: r.left, top: r.top, height: r.height });
+  /** Whether any of `aimed` is gone or elsewhere now; one at rest may have moved up or down only. */
+  const moves = (aimed) => aimed.some((a) => {
+    if (!a.el.isConnected) return true;
+    const r = a.el.getBoundingClientRect();
+    return !r.width || Math.abs(r.left - a.left) > 0.5 || (!a.rested && Math.abs(r.top - a.top) > 0.5);
+  });
+  /** How to put the page's and the detail's scroll back, which a change tried and undone can clamp. */
+  function scrolls() {
+    const pane = $("#detail"), x = window.scrollX, y = window.scrollY, at = pane ? pane.scrollTop : 0;
+    return () => {
+      if (window.scrollY !== y) { ownScroll = clock(); window.scrollTo(x, y); }
+      if (pane && pane.scrollTop !== at) { ownScroll = clock(); pane.scrollTop = at; }
+    };
+  }
+  let looking = 0;
+  /** Lets in what was held as soon as the hand has left it. */
+  const lookAgainSoon = () => { if (!looking && (dirty || authLate)) looking = requestAnimationFrame(() => { looking = 0; settle(); }); };
+  const pointer = (e) => {
+    if (e.pointerType !== "mouse") return;
+    if (!mouse || mouse.x !== e.clientX || mouse.y !== e.clientY) mouse = { x: e.clientX, y: e.clientY, since: clock() };
+    lookAgainSoon();
+  };
+  for (const ev of ["pointermove", "pointerdown", "pointerup"]) document.addEventListener(ev, pointer, { passive: true, capture: true });
+  document.documentElement.addEventListener("pointerleave", () => { mouse = null; lookAgainSoon(); });
+  let lifting = 0;
+  const touched = (e) => {
+    const t = e.touches[0];
+    clearTimeout(lifting);
+    if (t) {
+      mouse = null;
+      if (!finger || finger.x !== t.clientX || finger.y !== t.clientY) finger = { x: t.clientX, y: t.clientY, since: clock(), drags: e.type === "touchmove" };
+    } else lifting = setTimeout(() => { finger = null; lookAgainSoon(); }, LIFT_MS);
+  };
+  for (const ev of ["touchstart", "touchmove", "touchend", "touchcancel"]) document.addEventListener(ev, touched, { passive: true, capture: true });
+  document.addEventListener("scroll", () => { if (clock() - ownScroll > 100) scrolledAt = clock(); }, { passive: true, capture: true });
+  document.addEventListener("keydown", () => { keyedAt = clock(); }, true);
+  document.addEventListener("focusin", () => { keyedAt = clock(); }, true);
+
+  /** Takes back the room that kept a control in place, once the person moves on. */
+  function giveBackRoom() {
+    for (const e of [$("main"), ...$("main").children]) for (const p of ["margin-top", "padding-bottom"]) e.style.removeProperty(p);
   }
   const paneShown = () => !!shownId && view !== "more" && (full() || !narrow.matches);
 
@@ -1690,18 +1817,32 @@
     const near = (all, top, bottom) => all.filter((e) => { const r = box(e); return r.height > 0 && r.top >= top && r.top < bottom; }).slice(0, 20);
     const marks = (all) => all.map((e) => [e, box(e).top]);
     const drift = (ms) => { const m = ms.find(([e]) => e.isConnected && box(e).height > 0); return m ? box(m[0]).top - m[1] : 0; };
-    const page = window.scrollY > 0 || listInUse()
+    const aimed = aims(), aim = aimed[0], inPane = !!aim && !!inItem && pane.contains(aim.el);
+    const page = aim ? marks([inPane ? pane : aim.el]) : window.scrollY > 0 || listInUse()
       ? marks(near([...document.querySelectorAll(".uk-session, .view:not([hidden]) li, .view:not([hidden]) summary, .view:not([hidden]) section")], 0, innerHeight)) : [];
-    const using = inItem && a && inItem.contains(a) ? a : null;
+    const typing = inItem && a && inItem.contains(a) ? a : null;
+    const using = inPane && inItem.contains(aim.el) && (!aim.rested || !typing) ? aim.el : aim && !aim.rested ? null : typing;
     const reading = !inItem ? [] : using ? marks([using]) : pane.scrollTop > 0 ? marks(near([...inItem.querySelectorAll("*")].filter((e) => !e.firstElementChild), box(pane).top, box(pane).bottom)) : [];
     const tall = pane ? pane.offsetHeight : 0;
     change();
+    ownScroll = clock();
     const by = drift(page);
     if (Math.abs(by) >= 1) window.scrollBy(0, by);
+    if (aim && page[0][0].isConnected && Math.abs(drift(page)) >= 1) {
+      // Nowhere left to scroll: room below, or above what holds it, makes up the rest.
+      const main = $("main"), left = drift(page), block = [...main.children].find((e) => e.contains(page[0][0]));
+      if (left > 0) {
+        const short = left + innerHeight - main.getBoundingClientRect().bottom;
+        main.style.paddingBottom = parseFloat(getComputedStyle(main).paddingBottom) + Math.max(0, short) + 1 + "px";
+        window.scrollBy(0, left);
+      }
+      else if (block) block.style.marginTop = parseFloat(getComputedStyle(block).marginTop) - left + "px";
+    }
     if (!reading.length) return;
     const off = drift(reading);
     if (Math.abs(off) < 1) return;
     pane.scrollTop += off;
+    if (using && drift(reading) <= -1) inItem.style.marginTop = (parseFloat(inItem.style.marginTop) || 0) - drift(reading) + "px";
     if (!using || drift(reading) < 1) return;
     // Too short to scroll that far: the box keeps the height it had, with room below if it needs it.
     pane.style.height = tall + "px";
@@ -1779,33 +1920,51 @@
       if (still && back && holding.has(key)) waiting.add(key);
     }
     if (still) for (const key of now.keys()) if (!was.has(key)) waiting.add(key);
+    // What would move the control aimed at waits. It is tried on the page and undone before it is
+    // drawn, since only the layout knows.
+    const aimed = aims();
+    const shifts = (steps) => {
+      if (!aimed.length || !steps.some(real)) return false;
+      const put = scrolls(), moved = podioPatch.trial(steps, (made) => {
+        for (const e of made) dress(e);
+        return moves(aimed);
+      });
+      put();
+      return moved;
+    };
+    for (const [key, o] of was) {
+      const n = now.get(key);
+      if (!n || holding.has(key) || forced.has(key)) continue;
+      const steps = [...podioPatch.diff(o.row, n.row), ...(o.item && n.item ? podioPatch.diff(o.item, n.item) : [])];
+      if (shifts(steps)) { holding.add(key); newer.add(key); }
+    }
     late = [...waiting].map((key) => now.get(key).row.cloneNode(true)).filter((r) => !gone[r.dataset.id]);
-    const moved = [], changed = [];
+    const moved = [], changed = [], asked = [];
     const may = {
       skip: (b) => b.matches(KIT_DRAWN),
       unit: (b) => !b.matches(CONTAINERS),
       change: (b, n, steps) => {
         const key = keys.get(b), on = at(b);
-        const ok = key !== undefined ? !holding.has(key) : !steps.some(disturbs) && !(on.nodeType === Node.ELEMENT_NODE && inUse(on));
-        if (ok && b.nodeType === Node.ELEMENT_NODE && b.matches(".detail-item") && steps.some(real)) changed.push(on);
+        const ok = key !== undefined ? !holding.has(key) : !steps.some(disturbs) && !(on.nodeType === Node.ELEMENT_NODE && inUse(on)) && !shifts(steps);
+        if (ok && b.nodeType === Node.ELEMENT_NODE && b.matches(".detail-item") && steps.some(real)) { changed.push(on); if (b.dataset.for !== n.dataset.for) asked.push(on); }
         if (ok && key !== undefined && b.matches(".uk-session") && b.dataset.id !== n.dataset.id) moved.push([b.dataset.id, n.dataset.id]);
         return ok;
       },
       add: (n) => !waiting.has(keys.get(n)),
       drop: (b, on) => (keys.has(b) ? !staying.has(keys.get(b)) : b.nodeType !== Node.ELEMENT_NODE ? !selected(on) : !inUse(on) && !holdsWork(on)),
       order: (b) => !still || forced.has(keys.get(b)),
+      settled: (b) => keys.has(b) || !aimed.length || !moves(aimed),
     };
     const order = () => (list ? [...list.querySelectorAll(".uk-session")].map((r) => [r.dataset.id, r.dataset.state, r.dataset.since, r.dataset.pinned].join()).join("|") : "");
-    const were = buttonsNow(), shift = shifted;
+    const were = buttonsNow();
     keepPlace(() => {
-      const before = order(), { made, held } = podioPatch.apply(next, may);
+      const placed = order(), { made, held } = podioPatch.apply(next, may);
       dirty = held;
       for (const [from, to] of moved) if (shownId === from) follow(from, to);
       for (const e of made) {
         if (e.matches(".detail-item")) e.hidden = e.dataset.for !== shownId;
-        restoreOpen(e);
+        dress(e);
         restoreDrafts(e);
-        tick(e);
       }
       for (const [key, o] of was) {
         for (const e of [o.row, o.item]) if (e) {
@@ -1820,10 +1979,7 @@
       const l = $("#inbox");
       if (l) {
         if (!undoing()) placeCleared(l);
-        if (order() !== before) {
-          arrange(l);
-          if (!bringIn) shifted = performance.now();
-        }
+        if (order() !== placed) arrange(l);
         trimPalette();
       }
       enableAll();
@@ -1833,9 +1989,8 @@
       if (!shownId && !narrow.matches && rowIds().length) moveTo(rowIds()[0]);
       tick();
     });
-    const redrawn = changed.filter((item) => !item.hidden && paneShown());
-    for (const item of redrawn) item._changed = performance.now();
-    if (redrawn.length || shifted !== shift) aims = { at: performance.now(), boxes: were };
+    for (const item of asked) if (!item.hidden && paneShown()) item._changed = performance.now();
+    if (!bringIn) noteMoved(were);
     for (const d of document.querySelectorAll("details.diff")) {
       if (!d._head || d._head === d.dataset.head) continue;
       if (d.open) loadDiff(d);
@@ -1851,6 +2006,12 @@
     posture = stance();
     placeSoon();
   }
+  /** Gives an element from the server what the script adds to it. */
+  function dress(e) {
+    restoreOpen(e);
+    tick(e);
+    for (const p of e.matches("p.as-you") ? [e] : e.querySelectorAll("p.as-you")) asYou(p);
+  }
   const keysAdded = (row, was) => !was.has(subjectOf(row.dataset.id)) && inView(row);
   /** The shown item has a new id: the selection and the address follow it. */
   function follow(from, to) {
@@ -1863,8 +2024,11 @@
   function showLate() {
     const pill = $("#new-rows"), n = late.filter(inView).length;
     if (!pill) return;
-    pill.hidden = !n;
     if (pill.textContent !== n + " new") pill.textContent = n + " new";
+    const shown = !pill.hidden;
+    pill.hidden = !n;
+    // It lies over the list, so it doesn't come up under a hand.
+    if (n && !shown && [mouse, finger].some((p) => p && distance(pill.getBoundingClientRect(), p) <= NEAR)) pill.hidden = dirty = true;
   }
 
   const marks = (key) => [...document.querySelectorAll(".uk-session, .detail-item")].filter((e) => subjectOf(e.dataset.for || e.dataset.id) === key);
@@ -1902,11 +2066,15 @@
     const s = getSelection(), a = document.activeElement;
     return [listInUse(), shownId, view, full(), !!pressed, s && !s.isCollapsed ? s.toString().length : 0,
       a ? [...document.querySelectorAll("button, textarea, input, select, summary, a")].indexOf(a) : -1,
-      document.querySelectorAll(UNSENT).length, [...settled.keys()].join()].join("|");
+      document.querySelectorAll(UNSENT).length, [...settled.keys()].join(), aimKey()].join("|");
   }
+  const aimIds = new WeakMap();
+  let aimId = 0;
+  const aimKey = () => aims().map((a) => { if (!aimIds.has(a.el)) aimIds.set(a.el, ++aimId); return aimIds.get(a.el) + (a.rested ? "r" : ""); }).join();
   /** Brings in what was held back, once the person is done with it. */
   function settle(now) {
-    if (authLate && !authInUse()) keepPlace(renderAuth);
+    if (authLate && !authInUse()) drawAuth();
+    if (outdated && $("#stale") && $("#stale").hidden) outOfDate();
     const unshown = [...settled.values()].some((a) => Date.now() - a.at >= 30000);
     if (!latest || outdated || (now !== true && !unshown && (!dirty || stance() === posture))) return;
     attempt(applyLatest);
@@ -1916,7 +2084,9 @@
   function outOfDate() {
     outdated = true;
     const note = $("#stale");
-    if (note) note.hidden = false;
+    if (!note) return;
+    note.hidden = false;
+    if (handOn(note)) note.hidden = true;
   }
   function attempt(run) {
     try { run(); } catch (e) {
@@ -1967,7 +2137,7 @@
   function moveTo(id) {
     const item = itemOf(id);
     if (item) item._changed = performance.now();
-    aims = { at: performance.now(), boxes: buttonsNow() };
+    before = { at: performance.now(), boxes: buttonsNow(), stayed: new Set() };
     if (full()) location.replace(itemHash(id));
     else select(id);
   }
