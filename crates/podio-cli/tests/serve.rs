@@ -6209,11 +6209,15 @@ fn merge_all_merges_the_ready_cards_in_the_listed_order() {
     let wrong = json!({"items": items, "card": bar["card"]});
     let r = s.post("/merge-batch", s.step_up(&mut a, "/merge-batch", &wrong));
     assert_eq!(r.status, 409, "a list the bar didn't show: {}", r.text);
+    assert_eq!(r.body["github_asked"], false, "{}", r.text);
 
     let twice = json!({"items": [[first, HEAD], [first, HEAD]], "card": "x"});
     let r = s.post("/merge-batch", s.step_up(&mut a, "/merge-batch", &twice));
     assert_eq!(r.status, 400, "{}", r.text);
 
+    for i in bar["items"].as_array().unwrap() {
+        assert_eq!(i[2], s.card_id(&format!("todo:{}", i[0])), "{bar}");
+    }
     let body = json!({"items": bar["items"], "card": bar["card"]});
     step_up_refused(&s.post("/merge-batch", body.clone()), "batch, no step-up");
     let r = s.post("/merge-batch", s.step_up(&mut a, "/merge-batch", &body));

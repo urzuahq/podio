@@ -184,6 +184,8 @@ const podioPatch = (() => {
    */
   function apply(next, may) {
     const made = [];
+    // The same render again: the base keeps its nodes, which know theirs on the page.
+    if (base.isEqualNode(next)) return { made, held: false };
     let held = false;
     const hold = (n, b) => { held = true; if (n) n.replaceWith(b); };
     const unit = (b, n) => {

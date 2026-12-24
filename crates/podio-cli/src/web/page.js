@@ -198,7 +198,10 @@
   async function post(path, body, again) {
     const headers = { "Content-Type": "application/json", "X-Podio": "1" };
     if (me && me.csrf) headers["X-Podio-Csrf"] = me.csrf;
-    const r = await fetch(BASE + path, { method: "POST", headers, body: JSON.stringify(body), credentials: "same-origin" });
+    let r;
+    try { r = await fetch(BASE + path, { method: "POST", headers, body: JSON.stringify(body), credentials: "same-origin" }); } catch (_) {
+      return { ok: false, status: 0, out: { error: "No answer from podio, so this page can't tell whether it went through. Check before you press again." } };
+    }
     let out = {};
     try { out = await r.json(); } catch (_) { out = { error: "no answer" }; }
     // Signing in on another tab changes the token this page holds.
@@ -889,11 +892,11 @@
     if (out.key) return out.to ? "Saved: " + out.to.rule : "Revoked " + out.key;
     if (out.results && out.policy) {
       return out.results.map((r) => "#" + r.todo + ": " + (r.status === 200 ? (r.already ? "already approved" : "approved at " + String(r.approved).slice(0, 7))
-        : r.status === 202 ? (r.message || "queued") : "not approved: " + (r.error || "HTTP " + r.status))).join("\n");
+        : r.status === 202 ? (r.message || "queued") : "not approved: " + (noReload(r.error) || "HTTP " + r.status))).join("\n");
     }
     if (out.results) {
       return out.results.map((r) => "#" + r.todo + ": " + (r.merged ? "merged as " + String(r.merged).slice(0, 7)
-        : r.status === 202 ? (r.message || "approved; merges when green") : "not merged: " + (r.error || "HTTP " + r.status))).join("\n");
+        : r.status === 202 ? (r.message || "approved; merges when green") : "not merged: " + (noReload(r.error) || "HTTP " + r.status))).join("\n");
     }
     if (out.queued) return "In the merge queue";
     if (out.auto) return "Auto-merge on";
@@ -970,11 +973,11 @@
     }
     const name = NAMES[action] || "Action";
     const extra = [r.out.gate ? "" : r.out.warning, r.out.github_note].filter(Boolean).join("; ");
-    const moved = r.status === 409 && /reload/.test(r.out.error || "");
-    const msg = r.ok ? done(r.out) + (extra ? " (" + extra + ")" : "") : moved ? lookAgain(r.out.error) : (r.out.error || "Failed.");
+    const moved = r.status === 409;
+    const msg = r.ok ? done(r.out) + (extra ? " (" + extra + ")" : "") : moved ? lookAgain(r.out.error, r.out.github_asked) : (r.out.error || "Failed.");
     result.className = "result " + (r.ok ? "ok" : "bad");
     if (r.ok) acted(b, r.out);
-    if (r.ok && SETTLES.has(action)) setTimeout(() => { advance(b); settle(); }, 900);
+    if (r.ok && SETTLES.has(action)) setTimeout(() => { advance(b); settle(true); }, 900);
     if (r.ok && action === "note" && box) clearBox(box);
     if (moved) forced.add(cardOf(b));
     result.textContent = msg;
@@ -985,8 +988,13 @@
     if (moved) settle(true);
     sync();
   }
-  /** What a refusal over a moved card says here, where the page brings the new version itself. */
-  const lookAgain = (why) => String(why).replace(/[;:,.]?\s*(and )?reload.*$/, "").replace(/^./, (c) => c.toUpperCase()) + ", so nothing was sent. The card is updated here: look again.";
+  // The page brings the new version itself, so an error's own advice to reload is left out.
+  const noReload = (why) => String(why || "").replace(/[;:,.]?\s*(and )?reload\b.*$/, "");
+  /** What a refused action says. Whether anything was sent is said only as the server reports it. */
+  function lookAgain(why, asked) {
+    const said = noReload(why || "Refused").replace(/^./, (c) => c.toUpperCase());
+    return asked === false ? said + ", so nothing was sent. Look again." : asked === true ? said + ". GitHub was already asked: check the PR before you press again." : said + ". Look again.";
+  }
   /** Why a button may not be pressed: its card is over, or a newer one waits to be shown. */
   function refusal(b) {
     const say = (text) => () => {
@@ -995,12 +1003,26 @@
       notice(text, true);
     };
     if (b.closest("[data-gone]")) return say("This is done, so nothing was sent.");
-    if (!latest || !b.dataset.card || latest.cards.has(b.dataset.card)) return null;
+    if (!latest || !b.dataset.card || latest.cards.has(b.dataset.card)) return unconfirmed(b, say);
     return () => {
       disarmMerge(b);
       forced.add(cardOf(b));
       settle(true);
-      say(lookAgain("the card changed"))();
+      say(lookAgain("the card changed", false))();
+    };
+  }
+  /** Text typed on another version of the card isn't sent until the person has pressed once with
+   * this version in front of them. */
+  function unconfirmed(b, say) {
+    const t = field(b);
+    if (!t || !t.value.trim() || !t.closest(".detail-item") || writtenOn(t) === b.dataset.card) return null;
+    return () => {
+      const id = t.closest(".detail-item").dataset.for;
+      if (paneShown() && shownId === id) {
+        keepDraft(t, b.dataset.card);
+        showItem(shownId, true);
+      } else openItem(id);
+      say(b.dataset.free ? "The question changed. Check your answer still fits, then send." : "This changed. Check what you wrote still fits, then press again.")();
     };
   }
 
@@ -1045,15 +1067,24 @@
     const d = e.target;
     if (d.matches && d.matches("details.diff") && d.open) loadDiff(d);
   }, true);
+  // When the rows last moved without the person moving them.
+  let shifted = -JUST_MS;
   window.addEventListener("click", (e) => {
-    const b = e.target.closest("button.act");
+    const b = e.target.closest("button.act, .row-act");
     if (!b || b.disabled) return;
-    const item = b.closest(".detail-item");
-    // The press was aimed at what was here a moment ago.
-    if (e.detail && item && performance.now() - (item._changed || -JUST_MS) < JUST_MS) {
-      e.preventDefault();
-      e.stopImmediatePropagation();
+    const item = b.closest(".detail-item"), at = item ? item._changed : b.matches(".row-act") ? shifted : undefined;
+    const stop = () => { e.preventDefault(); e.stopImmediatePropagation(); };
+    // The press, by pointer or key, was aimed at what was here a moment ago.
+    if (at !== undefined && performance.now() - at < JUST_MS) {
+      stop();
       return notice("This just changed. Look again before you press.", true);
+    }
+    if (b.matches(".row-act")) return;
+    // Before the kit arms it, so the press after this one is the first of the usual two.
+    const refused = b.dataset.state !== "armed" && refusal(b);
+    if (refused) {
+      stop();
+      return refused();
     }
     const box = field(b);
     if (box && (b.dataset.action === "note" || b.dataset.free) && !box.value.trim()) {
@@ -1287,7 +1318,9 @@
     for (const d of pane.querySelectorAll(".detail-item")) d.hidden = d.dataset.for !== id;
     const ids = rowIds(), at = ids.indexOf(id), item = itemOf(id), over = !!item && item.dataset.gone !== undefined;
     pane.hidden = !id;
-    const pos = $(".detail__pos", pane), text = over ? "This is done" : at < 0 ? "" : at + 1 + " of " + ids.length;
+    const rewritten = !!item && [...item.querySelectorAll("textarea[data-field]")].some((t) => t.value.trim() && writtenOn(t) !== id);
+    const note = item && item.dataset.newer !== undefined ? " · new version waiting" : rewritten ? " · changed since you wrote" : "";
+    const pos = $(".detail__pos", pane), text = over ? "This is done" : at < 0 ? "" : at + 1 + " of " + ids.length + note;
     pos.setAttribute("aria-live", quiet ? "off" : "polite");
     if (pos.textContent !== text) pos.textContent = text;
     pos.toggleAttribute("data-gone", over);
@@ -1368,15 +1401,16 @@
     if (kept) select(kept);
     if (pane > 0 && subjectOf(was) === subjectOf(shownId)) $("#detail").scrollTop = pane;
   }
-  /** What the person typed in each card, kept in the tab under the card's subject. */
+  /** What the person typed in each card, kept in the tab under the card's subject, with the full id
+   * of the card it was started on or last confirmed on. */
   const drafts = parse(session.get(DRAFT_KEY), {});
   const saveDrafts = () => session.set(DRAFT_KEY, JSON.stringify(drafts));
   const draftKey = (t) => subjectOf(t.closest(".detail-item").dataset.for) + " " + t.dataset.field;
   function restoreDrafts(root = document) {
     for (const t of root.querySelectorAll("textarea[data-field]")) {
-      const text = t.closest(".detail-item") && drafts[draftKey(t)];
-      if (!text || t.value) continue;
-      t.value = text;
+      const draft = t.closest(".detail-item") && drafts[draftKey(t)];
+      if (!draft || t.value) continue;
+      t.value = typeof draft === "string" ? draft : draft.text;
       const d = t.closest("details");
       if (d) d.open = true;
     }
@@ -1384,10 +1418,17 @@
   document.addEventListener("input", (e) => {
     const t = e.target;
     if (!t.matches || !t.matches(".detail-item textarea[data-field]")) return;
-    if (t.value) drafts[draftKey(t)] = t.value;
-    else delete drafts[draftKey(t)];
+    const had = drafts[draftKey(t)];
+    if (t.value) return keepDraft(t, had ? writtenOn(t) : t.closest(".detail-item").dataset.for);
+    delete drafts[draftKey(t)];
     saveDrafts();
   });
+  function keepDraft(t, card) {
+    drafts[draftKey(t)] = { text: t.value, card };
+    saveDrafts();
+  }
+  /** The card a box's text was written on; "" when it isn't known, as for text the browser put back. */
+  const writtenOn = (t) => (drafts[draftKey(t)] || {}).card || "";
   function clearBox(t) {
     t.value = "";
     if (t.parentNode.refresh) t.parentNode.refresh();
@@ -1696,23 +1737,26 @@
   // Rows held back from a list in use.
   let late = [];
 
+  const real = (s) => s.do !== "keep" && s.do !== "pair";
   function applyLatest() {
     const doc = new DOMParser().parseFromString(latest.html, "text/html"), next = doc.body;
     for (const e of next.querySelectorAll("script, style, link, meta")) e.remove();
     keepList(next);
     const list = $("#inbox"), keys = new Map(), at = podioPatch.nodeOf;
     const was = cardsOf(podioPatch.base, keys), now = cardsOf(next, keys);
-    const still = listInUse(), holding = new Set(), staying = new Set(), waiting = new Set();
+    const still = listInUse(), holding = new Set(), newer = new Set(), staying = new Set(), waiting = new Set();
     const gone = clearedMap(), readingKey = paneShown() ? subjectOf(shownId) : null;
     for (const [key, o] of was) {
       const n = now.get(key), parts = [o.row, o.item].filter(Boolean).map(at), using = parts.some(inUse);
       if (!n) {
-        if (using || (!settled.has(key) && (still || subjectOf(key) === readingKey))) staying.add(key);
+        const ending = settled.has(key) && settled.get(key).advancing;
+        if (using || ending || (!settled.has(key) && (still || subjectOf(key) === readingKey))) staying.add(key);
         continue;
       }
-      const steps = () => [...podioPatch.diff(o.row, n.row), ...(o.item && n.item ? podioPatch.diff(o.item, n.item) : [])];
+      const steps = [...podioPatch.diff(o.row, n.row), ...(o.item && n.item ? podioPatch.diff(o.item, n.item) : [])];
       const back = !at(o.row).isConnected && o.id !== n.id && !gone[n.id];
-      if (using || (!forced.has(key) && ((still && back) || steps().some(disturbs)))) holding.add(key);
+      if (using || (!forced.has(key) && ((still && back) || steps.some(disturbs)))) holding.add(key);
+      if (holding.has(key) && steps.some(real)) newer.add(key);
       if (still && back && holding.has(key)) waiting.add(key);
     }
     if (still) for (const key of now.keys()) if (!was.has(key)) waiting.add(key);
@@ -1724,7 +1768,7 @@
       change: (b, n, steps) => {
         const key = keys.get(b), on = at(b);
         const ok = key !== undefined ? !holding.has(key) : !steps.some(disturbs) && !(on.nodeType === Node.ELEMENT_NODE && inUse(on));
-        if (ok && b.nodeType === Node.ELEMENT_NODE && b.matches(".detail-item") && steps.some((s) => s.do !== "keep" && s.do !== "pair")) changed.push(on);
+        if (ok && b.nodeType === Node.ELEMENT_NODE && b.matches(".detail-item") && steps.some(real)) changed.push(on);
         if (ok && key !== undefined && b.matches(".uk-session") && b.dataset.id !== n.dataset.id) moved.push([b.dataset.id, n.dataset.id]);
         return ok;
       },
@@ -1744,7 +1788,10 @@
         tick(e);
       }
       for (const [key, o] of was) {
-        for (const e of [o.row, o.item]) if (e) at(e).toggleAttribute("data-gone", staying.has(key));
+        for (const e of [o.row, o.item]) if (e) {
+          at(e).toggleAttribute("data-gone", staying.has(key) && !settled.has(key));
+          at(e).toggleAttribute("data-newer", newer.has(key));
+        }
       }
       noteSettled(now);
       document.title = latest.title;
@@ -1753,14 +1800,17 @@
       const l = $("#inbox");
       if (l) {
         if (!undoing()) placeCleared(l);
-        if (order() !== before) arrange(l);
+        if (order() !== before) {
+          arrange(l);
+          if (!bringIn) shifted = performance.now();
+        }
         trimPalette();
       }
       enableAll();
       showLate();
       updateAttention();
       showItem(shownId, true);
-      if (!shownId && !narrow.matches && rowIds().length) select(rowIds()[0]);
+      if (!shownId && !narrow.matches && rowIds().length) moveTo(rowIds()[0]);
       tick();
     });
     for (const item of changed) if (!item.hidden && paneShown()) item._changed = performance.now();
@@ -1804,7 +1854,7 @@
     for (const key of keys) {
       const on = marks(key), row = on.find((e) => e.matches(".uk-session"));
       if (!row) continue;
-      settled.set(key, { id: row.dataset.id, state: row.dataset.state, at: Date.now() });
+      settled.set(key, { id: row.dataset.id, state: row.dataset.state, at: Date.now(), advancing: !!item });
       for (const e of on) e.dataset.acted = "";
     }
     updateAttention();
@@ -1813,7 +1863,7 @@
   function noteSettled(now) {
     for (const [key, a] of settled) {
       const n = now.get(key);
-      // Gone from the server's page, but still here until the press on it has ended.
+      // Gone from the server's page, but still here until the page moves on and the press has ended.
       if (!n && marks(key).length) continue;
       if (n && n.id === a.id && n.row.dataset.state === a.state && Date.now() - a.at < 30000) continue;
       settled.delete(key);
@@ -1835,8 +1885,8 @@
   /** Brings in what was held back, once the person is done with it. */
   function settle(now) {
     if (authLate && !authInUse()) keepPlace(renderAuth);
-    for (const a of settled.values()) if (Date.now() - a.at >= 30000) dirty = !!latest;
-    if (!latest || outdated || (now !== true && (!dirty || stance() === posture))) return;
+    const unshown = [...settled.values()].some((a) => Date.now() - a.at >= 30000);
+    if (!latest || outdated || (now !== true && !unshown && (!dirty || stance() === posture))) return;
     attempt(applyLatest);
   }
   /** Only a page this script can't bring up to date asks for a reload. */
@@ -1874,13 +1924,15 @@
     if (outdated) return;
     if (syncing) { syncing = "again"; return; }
     clearTimeout(retry);
+    const began = Date.now();
     let got = "old";
     do {
       syncing = true;
       try { got = await read(); } catch (_) { got = "failed"; }
     } while (got === "old" || (got === "read" && !outdated && syncing === "again" && wanted !== latest.version));
     syncing = false;
-    if (got === "read") { tries = 0; return; }
+    if (got === "read") { tries = 0; lost.read = 0; sayLost(); return; }
+    lost.read = lost.read || began;
     retry = setTimeout(sync, Math.min(30000, 1000 * 2 ** tries++));
   }
   function onVersion(v) {
@@ -1889,17 +1941,25 @@
     if (v !== document.body.dataset.version) sync();
   }
   const SETTLES = new Set(["answer", "accept", "apply", "approve", "done", "skip", "merge", "approve-merge", "approve-todo"]);
-  /** After an action went through on a card, moves on to the next one. */
+  /** Shows an item the person didn't pick, so a press right after it isn't meant for it. */
+  function moveTo(id) {
+    const item = itemOf(id);
+    if (item) item._changed = performance.now();
+    if (full()) location.replace(itemHash(id));
+    else select(id);
+  }
+  /** After an action went through on a card, moves on to the next one. The card stays until then. */
   function advance(b) {
     const item = b.closest(".detail-item");
     if (!item || !SETTLES.has(b.dataset.action)) return;
+    const mine = settled.get(subjectOf(item.dataset.for));
+    if (mine) mine.advancing = false;
     dropDrafts(item);
     const id = item.dataset.for, ids = rowIds(), at = ids.indexOf(id);
     const next = ids[at + 1] || ids[at - 1];
     if (shownId !== id) return;
     if (!next) return full() ? closeItem() : showItem(null);
-    if (full()) location.replace(itemHash(next));
-    else select(next);
+    moveTo(next);
   }
   async function tabCounts() {
     if (!$("#tabs")) return;
@@ -1913,27 +1973,39 @@
     } catch (_) {}
   }
 
-  // The stream comes back by itself, so a drop is only worth saying once it has lasted.
-  const FALLBACK_MS = 60000, SAY_DOWN_MS = 30000;
-  let poll = null, es = null, sayDown = null, hiddenAt = 0;
+  // The stream and the reads come back by themselves, so trouble is only worth saying once it has
+  // lasted: when each began, or 0. A page that was hidden gets a moment to reconnect first.
+  const FALLBACK_MS = 60000, SAY_LOST_MS = 30000, WAKE_MS = 5000;
+  const lost = { stream: 0, read: 0 };
+  let poll = null, es = null, hiddenAt = 0, wokeAt = 0;
+  function sayLost() {
+    const note = $("#live"), now = Date.now();
+    if (!note) return;
+    const over = (at) => at > 0 && now - at >= SAY_LOST_MS;
+    const text = over(lost.stream) ? "Not connected. Trying again…" : over(lost.read) ? "Not up to date. Trying again…" : "";
+    if (!text || outdated) note.hidden = true;
+    else if (!note.hidden || now - wokeAt >= WAKE_MS) {
+      if (note.textContent !== text) note.textContent = text;
+      note.hidden = false;
+    }
+  }
   function setDown(d) {
-    const note = $("#live");
     if (!d) {
-      clearTimeout(sayDown);
       clearInterval(poll);
-      sayDown = poll = null;
-      if (note) note.hidden = true;
-    } else if (!sayDown) {
-      sayDown = setTimeout(() => { if (note) note.hidden = false; }, SAY_DOWN_MS);
+      poll = null;
+      lost.stream = 0;
+    } else if (!lost.stream) {
+      lost.stream = Date.now();
       poll = setInterval(sync, FALLBACK_MS);
     }
+    sayLost();
   }
   function listen() {
     if (!window.EventSource) return setDown(true);
     if (es) es.close();
     const own = es = new EventSource(BASE + "/events");
     own.addEventListener("open", () => {
-      if (!sayDown) return;
+      if (!lost.stream) return;
       setDown(false);
       sync();
       whoami(true);
@@ -1953,8 +2025,8 @@
     if (document.hidden) { hiddenAt = Date.now(); return; }
     // A device that slept can hold a stream that is dead and never says so.
     if (hiddenAt && Date.now() - hiddenAt > FALLBACK_MS) listen();
+    if (hiddenAt) wokeAt = Date.now();
     hiddenAt = 0;
-    if (sayDown) { setDown(false); setDown(true); }
     tabCounts();
     sync();
     whoami(true);
@@ -1974,7 +2046,7 @@
     restoreScroll();
     tick();
     setInterval(() => tick(), 30000);
-    setInterval(settle, 1000);
+    setInterval(() => { settle(); sayLost(); }, 1000);
     if ($("#tabs")) setInterval(tabCounts, 30000);
     const rb = $("#reload");
     if (rb) rb.onclick = reload;

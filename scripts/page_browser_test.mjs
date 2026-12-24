@@ -48,7 +48,7 @@ case "$1 $2" in
   "api repos/o/r") echo main ;;
   "pr view") case "$*" in *"--jq .baseRefName"*) echo main ;; *) cat "$d/pr.json" ;; esac ;;
   "pr list") echo '[]' ;;
-  "api -X") echo '{}' ;;
+  "api -X") case "$*" in *event=APPROVE*) [ -e "$d/on-approve" ] && sh "$d/on-approve" >/dev/null ;; esac; echo '{}' ;;
   "api --paginate") case "$*" in *rules/branches*) echo '[]' ;; *) exit 1 ;; esac ;;
   *) exit 1 ;;
 esac
@@ -78,9 +78,9 @@ class Site {
     this.door.on("connection", (s) => { this.sockets.add(s); s.on("close", () => this.sockets.delete(s)); });
     await this.open();
   }
-  pr(head) {
+  pr(head, review = "APPROVED") {
     writeFileSync(join(this.dir, "gh/pr.json"), JSON.stringify({
-      url: "https://github.com/o/r/pull/7", state: "OPEN", headRefOid: head, baseRefName: "main", reviewDecision: "APPROVED",
+      url: "https://github.com/o/r/pull/7", state: "OPEN", headRefOid: head, baseRefName: "main", reviewDecision: review,
       author: { login: "someone" }, latestReviews: [], mergeable: "MERGEABLE", additions: 3, deletions: 1, changedFiles: 1,
       files: [{ path: "src/a.rs", additions: 3, deletions: 1 }], statusCheckRollup: [],
     }));
@@ -115,10 +115,18 @@ class Site {
     throw new Error("the server never drew every card");
   }
   async kill() { const gone = new Promise((r) => this.server.once("exit", r)); this.server.kill("SIGKILL"); await gone; }
+  /** What the door does itself: `(request) => {status, body}`, or nothing to let it through. */
+  answer = () => null;
+  slow = 0;
   pass(q, a) {
+    const own = this.answer(q);
+    if (own) { a.writeHead(own.status, { "content-type": "application/json" }); a.end(JSON.stringify(own.body || {})); return; }
     const headers = { ...q.headers, "tailscale-user-login": ME };
     const up = http.request({ host: "127.0.0.1", port: this.inner, path: q.url, method: q.method, headers }, (r) => {
-      if (!(r.headers["content-type"] || "").startsWith("text/html")) { a.writeHead(r.statusCode, r.headers); r.on("error", () => a.destroy()).pipe(a); return; }
+      if (!(r.headers["content-type"] || "").startsWith("text/html")) {
+        setTimeout(() => { a.writeHead(r.statusCode, r.headers); r.on("error", () => a.destroy()).pipe(a); }, q.method === "POST" ? this.slow : 0);
+        return;
+      }
       this.pages++;
       let body = "";
       r.setEncoding("utf8").on("data", (d) => { body += d; }).on("end", async () => {
@@ -341,8 +349,10 @@ const CASES = {
     await tab.until(`!!${row(c)}`);
     assert.equal(await tab.ev("getSelection().toString()"), text);
     assert.ok(await tab.ev(`!${row(a)}.textContent.includes("reworded")`), "a card changes whole or not at all");
+    await tab.until("document.querySelector('.detail__pos').textContent.includes('new version waiting')", "a quiet sign of it");
+    await tab.shot("new-version-waiting-desktop");
     await tab.ev("getSelection().removeAllRanges()");
-    await tab.until(`${item(a)}.textContent.includes("Another reason") && ${row(a)}.textContent.includes("reworded")`);
+    await tab.until(`${item(a)}.textContent.includes("Another reason") && ${row(a)}.textContent.includes("reworded") && !document.querySelector(".detail__pos").textContent.includes("waiting")`);
     await tab.same(`todo:${a}`);
   },
 
@@ -524,7 +534,7 @@ const CASES = {
     assert.equal(await tab.ev("__ended"), 0, "the prompt is still open");
     assert.ok(await tab.ev(`${item(m)}.textContent.includes("aaaaaaa") && !${item(m)}.textContent.includes("bbbbbbb")`), "the card still shows what they are confirming");
     await confirmPrompt(tab);
-    await tab.until(`${item(m)}.querySelector(".result").textContent.includes("look again")`, "the server refuses it and the page says so");
+    await tab.until(`${item(m)}.querySelector(".result").textContent.includes("so nothing was sent. Look again.")`, "the server refuses it and the page says so");
     await tab.until(`${item(m)}.textContent.includes("bbbbbbb") && !${item(m)}.textContent.includes("aaaaaaa")`, "the new head");
     assert.ok(!execFileSync("cat", [join(site.dir, "gh/calls")], { encoding: "utf8" }).includes("pr merge"), "nothing merged");
     await tab.same(`todo:${m}`, `todo:${a}`);
@@ -552,13 +562,210 @@ const CASES = {
     await tab.until(`${row(a)} && ${row(a)}.dataset.acted !== undefined`, "the row at once, before any page is read");
     site.gate = null;
     open();
-    await tab.until(`${row(a)}.dataset.gone !== undefined`, "the card to end while it is pressed");
+    await site.built();
+    await sleep(1500);
+    assert.ok(await tab.ev(`${row(a)}.dataset.acted !== undefined && ${row(a)}.dataset.gone === undefined`), "it waits for the press to end");
     await tab.ev(`document.dispatchEvent(new PointerEvent("pointerup", { bubbles: true }))`);
     await tab.until(`!${row(a)}`);
     await tab.until(`!${item(b)}.hidden && ${row(b)}.textContent.includes("reworded")`, "the next one opens");
     await sleep(1000);
     assert.equal(await tab.ev("__back"), 0);
     await tab.same(`todo:${b}`);
+  },
+
+  async "a press the server refuses shows the new version, and updates go on"(site, tab) {
+    const a = site.todo("First task"), b = site.todo("Second task");
+    await signIn(site, tab);
+    await tab.go(site.origin + "/#needs");
+    await tab.click(row(a) + ".querySelector('.uk-session__title')");
+    await tab.away();
+    await tab.mark();
+    site.podio("todo", "set", String(b), "Second task, reworded");
+    await tab.until(`${row(b)}.textContent.includes("reworded")`, "one update");
+    await sleep(600);
+    // The server knows of the change and the page doesn't yet.
+    let open;
+    const reads = site.pages;
+    site.gate = new Promise((ok) => { open = ok; });
+    site.podio("todo", "set", String(a), "First task, reworded");
+    while (site.pages === reads) await sleep(20);
+    await tab.click(button(a, "done"));
+    await tab.until(`${item(a)}.querySelector(".result").textContent.includes("nothing was sent")`, "the refusal");
+    site.gate = null;
+    open();
+    await tab.until(`${item(a)}.textContent.includes("reworded")`, "the new version");
+    const c = site.todo("Third task");
+    await tab.until(`!!${row(c)}`, "a later update");
+    assert.ok(await tab.ev("document.querySelector('#stale').hidden"));
+    // Accepted, but the card never shows it: it is offered again, and nothing breaks.
+    await sleep(600);
+    site.answer = (q) => (q.url === "/todo" ? { status: 200, body: { message: "ok" } } : null);
+    await tab.click(button(a, "done"));
+    await tab.until(`${row(a)}.dataset.acted !== undefined`);
+    await tab.until(`${row(a)}.dataset.acted === undefined && !${button(a, "done")}.disabled`, "it is offered again", 60000);
+    site.answer = () => null;
+    const d = site.todo("Fourth task");
+    await tab.until(`!!${row(d)}`, "a later update");
+    assert.ok(await tab.ev("document.querySelector('#stale').hidden"));
+    await tab.same(`todo:${a}`, `todo:${b}`);
+  },
+
+  async "what was typed is never sent on another version of the card until it is confirmed there"(site, tab) {
+    const d = decision(site, "Which region do we delete?"), a = site.todo("First task");
+    await signIn(site, tab);
+    await tab.go(site.origin + "/#needs");
+    await tab.click(row(d) + ".querySelector('.uk-session__title')");
+    await tab.click(item(d) + ".querySelector('details.free summary')");
+    const box = item(d) + ".querySelector('textarea[data-field=free]')", send = item(d) + ".querySelector('button.act[data-free]')";
+    const said = item(d) + ".querySelector('.result').textContent";
+    await tab.click(box);
+    await tab.type("eu-west, all of it");
+    await tab.ev("document.activeElement.setSelectionRange(3, 3)");
+    await tab.away();
+    await tab.mark();
+    const open = () => site.podio("decision", "list").length;
+    site.podio("decision", "set", String(d), "--title", "Which region is production?");
+    await tab.until(`${item(d)}.textContent.includes("Which region is production?")`, "the new question");
+    assert.equal(await tab.ev("[document.activeElement.value, document.activeElement.selectionStart].join('|')"), "eu-west, all of it|3");
+    await tab.until("document.querySelector('.detail__pos').textContent.includes('changed since you wrote')");
+    await sleep(600);
+    await tab.click(send);
+    await tab.until(`${said} === "The question changed. Check your answer still fits, then send."`);
+    assert.ok(await tab.ev(`${send}.dataset.state !== "armed"`), "nothing is armed either");
+    assert.equal(open(), 1);
+    await tab.shot("answer-to-another-version-desktop");
+    // Changed again after they confirmed: asked again. Then a real reload, which restores the text.
+    site.podio("decision", "set", String(d), "--title", "Which region is staging?");
+    await tab.until(`${item(d)}.textContent.includes("Which region is staging?")`);
+    await sleep(600);
+    await tab.click(send);
+    await tab.until(`${said}.startsWith("The question changed")`);
+    site.podio("decision", "set", String(d), "--title", "Which region is idle?");
+    await tab.go(site.origin + "/#needs");
+    await tab.until(`${box}.value === "eu-west, all of it" && !${send}.disabled`, "the restored text");
+    await sleep(600);
+    await tab.click(send);
+    await tab.until(`${said}.startsWith("The question changed")`, "a restored text is asked about too");
+    assert.equal(open(), 1);
+    await tab.click(send);
+    await tab.until(`${send}.dataset.state === "armed"`);
+    await tab.click(send);
+    await tab.until(`!${row(d)}`, "confirmed on the version shown, it goes through");
+    const sent = site.podio("decision", "list", "--all").find((x) => x.id === d);
+    assert.ok(JSON.stringify(sent).includes("eu-west, all of it"));
+    // A reason sent with Done is typed text too, from the row's own button as well.
+    await tab.click(row(a) + ".querySelector('.uk-session__title')");
+    await sleep(600);
+    await tab.click(item(a) + ".querySelector('textarea[data-field=reason]')");
+    await tab.type("did it");
+    await tab.away();
+    site.podio("todo", "set", String(a), "Another task entirely");
+    await tab.until(`${item(a)}.textContent.includes("Another task entirely")`);
+    await sleep(600);
+    await tab.click(row(a) + ".querySelector('.row-act')");
+    await tab.click(row(a) + ".querySelector('.row-act')");
+    await tab.until(`${item(a)}.querySelector(".result").textContent.includes("Check what you wrote still fits")`);
+    assert.equal(site.podio("todo", "list").length, 1);
+    await tab.click(button(a, "done"));
+    await tab.until(`!${row(a)}`);
+  },
+
+  async "a refusal after GitHub was asked doesn't say nothing was sent"(site, tab) {
+    site.pr(HEAD, "REVIEW_REQUIRED");
+    site.podio("todo", "add", "Merge o/r#7", "--merge", `https://github.com/o/r/pull/7@${HEAD}`);
+    const m = 1;
+    const env = Object.entries(site.env()).map(([k, v]) => `export ${k}='${v}'`).join("\n");
+    writeFileSync(join(site.dir, "gh/on-approve"), `${env}\n'${PODIO}' todo set ${m} --merge https://github.com/o/r/pull/7@${HEAD2}\n`);
+    await signIn(site, tab);
+    await tab.until(`!!${button(m, "approve-merge")}`, "an approve button");
+    await tab.go(site.origin + "/#needs");
+    const b = button(m, "approve-merge");
+    await tab.until(`!!${b} && !${b}.disabled`);
+    await sleep(600);
+    await tab.click(b);
+    await tab.click(b);
+    await tab.away();
+    const said = `${item(m)}.querySelector(".result").textContent`;
+    await tab.until(`${said}.includes("while approving")`, "the refusal");
+    assert.ok(!(await tab.ev(said)).includes("nothing was sent"), await tab.ev(said));
+    assert.ok((await tab.ev(said)).includes("GitHub was already asked"), await tab.ev(said));
+    await tab.shot("refused-after-github-was-asked-desktop");
+  },
+
+  async "after a slow action, taps on the same spot act on no other card"(site, tab) {
+    const ids = [1, 2, 3, 4, 5].map((n) => site.todo(`Task number ${n}`));
+    await signIn(site, tab);
+    await tab.go(site.origin + "/#needs");
+    await tab.click(row(ids[2]) + ".querySelector('.uk-session__title')");
+    await tab.until(`!${button(ids[2], "done")}.disabled`);
+    await sleep(600);
+    site.slow = 1500;
+    await tab.ev(`window.__posts = 0; const real = window.fetch; window.fetch = (u, o) => { if (o && o.method === "POST" && String(u).endsWith("/todo")) __posts++; return real(u, o); }; true`);
+    const [x, y] = await tab.at(button(ids[2], "done"));
+    await tab.click(button(ids[2], "done"));
+    // In the page, so a slow machine can't miss the moment.
+    await tab.ev(`new Promise((done) => { let seen = null, at = 0; const t = setInterval(() => {
+      const e = document.elementFromPoint(${x}, ${y}); if (e) e.click();
+      const shown = document.querySelector(".detail-item:not([hidden])");
+      if (${row(ids[2])} && ${row(ids[2])}.dataset.acted !== undefined && !at) { at = performance.now(); window.__replied = at; }
+      if (at && !seen && shown !== ${item(ids[2])}) { seen = performance.now(); window.__stayed = seen - at; }
+      if (seen && performance.now() - seen > 300) { clearInterval(t); done(true); }
+    }, 25); })`);
+    assert.ok(await tab.ev("window.__stayed >= 700"), "the settled card stays until the page moves on");
+    await sleep(1000);
+    assert.equal(await tab.ev("__posts"), 1);
+    assert.equal(site.podio("todo", "list").length, 4);
+  },
+
+  async "a key pressed as the card changes does nothing but say so"(site, tab) {
+    const a = site.todo("First task"), d = decision(site, "Ship it?");
+    await signIn(site, tab);
+    await tab.go(site.origin + "/#needs");
+    await tab.click(row(a) + ".querySelector('.uk-session__title')");
+    await tab.away();
+    await tab.until(`!${button(a, "done")}.disabled`);
+    await sleep(600);
+    // A click with no pointer behind it is what Enter and Space make.
+    const when = (id, act) => tab.ev(`${button(id, id === a ? "done" : "answer")}.focus(); window.__hit = false; new MutationObserver((_, o) => { if (${item(id)}.textContent.includes("reworded")) { o.disconnect(); ${act}; __hit = true; } }).observe(${item(id)}, { subtree: true, childList: true, characterData: true }); true`);
+    await when(a, "document.activeElement.click()");
+    site.podio("todo", "set", String(a), "First task, reworded");
+    await tab.until("__hit");
+    await sleep(1500);
+    assert.equal(site.podio("todo", "list").length, 1, "the new text wasn't settled by a key meant for the old");
+    assert.ok(await tab.ev("document.querySelector('#notices').textContent.includes('just changed')"));
+    await tab.click(row(d) + ".querySelector('.uk-session__title')");
+    await tab.away();
+    await sleep(600);
+    await when(d, `document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "1", bubbles: true, cancelable: true }))`);
+    site.podio("decision", "set", String(d), "--what", "It was reworded.");
+    await tab.until("__hit");
+    assert.ok(await tab.ev(`!${item(d)}.querySelector("[data-state=armed]")`), "nor does a number key arm");
+  },
+
+  async "a page that can't be read says so after 30 seconds, whatever has focus"(site, tab) {
+    const a = site.todo("First task");
+    await tab.go(site.origin + "/#needs");
+    await tab.mark();
+    const shown = "!document.querySelector('#live').hidden";
+    const focus = "window.dispatchEvent(new Event('focus')), true";
+    site.answer = (q) => (q.url === "/" ? { status: 502 } : null);
+    site.podio("todo", "set", String(a), "First task, reworded");
+    await sleep(20000);
+    assert.ok(!(await tab.ev(shown)), "not at once");
+    await tab.until(shown, "it says so with the stream up", 20000);
+    await tab.shot("not-up-to-date-desktop");
+    site.answer = () => null;
+    await tab.until(`!(${shown}) && ${row(a)}.textContent.includes("reworded")`, "it catches up", 45000);
+    await site.shut();
+    const at = Date.now();
+    while (Date.now() - at < 28000) { await sleep(4000); await tab.ev(focus); }
+    await tab.until(shown, "focus doesn't start the wait again", 9000);
+    await tab.ev(focus);
+    await sleep(500);
+    assert.ok(await tab.ev(shown), "nor hides it");
+    await site.open();
+    await tab.until(`!(${shown})`, "it stops saying so", 45000);
+    await tab.same(`todo:${a}`);
   },
 
   async "a restart and a short drop say nothing, and a long one says so after 30 seconds"(site, tab) {

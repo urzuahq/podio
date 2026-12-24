@@ -342,6 +342,22 @@ thread_local! {
     static PERSON: std::cell::RefCell<Option<Person>> = const { std::cell::RefCell::new(None) };
 }
 
+thread_local! {
+    static ASKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether GitHub was asked to change anything while `f` ran on this thread: a `gh` write started,
+/// or a push was about to.
+pub(crate) fn asked_during<T>(f: impl FnOnce() -> T) -> (T, bool) {
+    ASKED.set(false);
+    let r = f();
+    (r, ASKED.replace(false))
+}
+
+pub(crate) fn note_asked() {
+    ASKED.set(true);
+}
+
 /// This thread's `gh` writes run on a person's own token until this is dropped.
 #[derive(Debug)]
 pub(crate) struct AsPerson(());
@@ -487,6 +503,9 @@ fn gh_run(
         }
     }
     let run = || {
+        if write {
+            note_asked();
+        }
         super::usage::count(args);
         let mut cmd = Command::new("gh");
         cmd.args(args);
@@ -1098,6 +1117,14 @@ pub(super) fn parse_merge(v: &str, probe: &Probe) -> Res<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_push_counts_as_asking_github_and_only_while_it_is_watched() {
+        note_asked();
+        assert_eq!(asked_during(|| 1), (1, false), "what came before");
+        assert!(asked_during(crate::web::broker::room_for_push).1);
+        assert!(!asked_during(|| ()).1);
+    }
 
     #[test]
     fn a_write_never_runs_on_the_read_token() {

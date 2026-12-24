@@ -1315,21 +1315,28 @@ pub(super) fn batch_card(items: &Value) -> String {
     format!("batch@{hex}")
 }
 
-fn batch_items(items: Option<&Value>) -> Option<Vec<(String, String)>> {
+type BatchItem = (String, String, Option<String>);
+
+/// A page drawn before items named their card sends pairs.
+fn batch_items(items: Option<&Value>) -> Option<Vec<BatchItem>> {
     let list = items?.as_array()?;
     if list.is_empty() || list.len() > BATCH_MAX {
         return None;
     }
     list.iter()
         .map(|x| {
-            let pair = x.as_array().filter(|p| p.len() == 2)?;
+            let pair = x.as_array().filter(|p| matches!(p.len(), 2 | 3))?;
             let id = match &pair[0] {
                 Value::String(s) if !s.is_empty() && s.len() <= 40 => s.clone(),
                 Value::Number(n) if n.is_i64() || n.is_u64() => n.to_string(),
                 _ => return None,
             };
             let head = pair[1].as_str().filter(|h| SHA40.is_match(h))?;
-            Some((id, head.to_string()))
+            let card = match pair.get(2) {
+                Some(c) => Some(c.as_str().filter(|c| !c.is_empty() && c.len() <= 200)?),
+                None => None,
+            };
+            Some((id, head.to_string(), card.map(str::to_string)))
         })
         .collect()
 }
@@ -1357,16 +1364,16 @@ fn wants_approval(t: Option<&Value>, check: Option<&Value>) -> bool {
         || check.is_some_and(|c| c["needs_approval"] == true)
 }
 
-/// `POST /merge-batch {items: [[todo, head], ...], card}`: each in order, merge it (no override),
+/// `POST /merge-batch {items: [[todo, head, card], ...], card}`: each in order, merge it (no override),
 /// or for a card red only until approval, approve it and let the watch merge it once green.
 pub(super) fn merge_batch(app: &App, login: &str, body: &Value, su: &StepUp) -> Outcome {
     let Some(items) = batch_items(body.get("items")) else {
         return no(
             400,
-            format!("expected a list of up to {BATCH_MAX} [task id, head sha] pairs"),
+            format!("expected a list of up to {BATCH_MAX} [task id, head sha, card] items"),
         );
     };
-    let mut ids: Vec<&String> = items.iter().map(|(i, _)| i).collect();
+    let mut ids: Vec<&String> = items.iter().map(|(i, _, _)| i).collect();
     ids.sort();
     ids.dedup();
     if ids.len() != items.len() {
@@ -1380,7 +1387,7 @@ pub(super) fn merge_batch(app: &App, login: &str, body: &Value, su: &StepUp) -> 
     }
     let auth = Auth::of(su);
     let mut results = Vec::new();
-    for (id, head) in &items {
+    for (id, head, item_card) in &items {
         let st = read(app).ok();
         let t = st.as_ref().and_then(|st| {
             find(st, Collection::Todos, id).map(|i| st.list(Collection::Todos)[i].clone())
@@ -1404,7 +1411,11 @@ pub(super) fn merge_batch(app: &App, login: &str, body: &Value, su: &StepUp) -> 
             Some(check_of(m, &gh::requirements(url, head), &app.scope))
         });
         let approve = wants_approval(t.as_ref(), check.as_ref());
-        let (status, out) = if let Err(o) = not_rate_held(app, id) {
+        let checked = match item_card {
+            Some(_) => same_card(app, id, item_card.as_deref()),
+            None => Ok(()),
+        };
+        let (status, out) = if let Err(o) = checked.and_then(|()| not_rate_held(app, id)) {
             o
         } else if approve {
             let o = approve_merge_now(app, id, login, Some(head), &auth);
@@ -1788,7 +1799,7 @@ pub(super) fn add_checks(app: &App, doc: &mut Value, now_s: i64, every: i64, pau
     let ready: Vec<Value> = cards
         .iter()
         .filter(|c| ready_step(c).is_some())
-        .map(|c| json!([c["todo"], c["merge"]["head"]]))
+        .map(|c| json!([c["todo"], c["merge"]["head"], c["id"]]))
         .collect();
     let approve = approve_groups(cards);
     if !bypass.is_empty() {

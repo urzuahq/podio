@@ -194,6 +194,8 @@ main:is([data-view=decisions], [data-view=prs], [data-view=todo]) .uk-section__c
 .new-rows .uk-btn[hidden] { display: none; }
 .uk-session:is([data-gone], [data-acted]) .row-act { visibility: hidden; }
 .detail-item[data-gone] > * { opacity: 0.6; }
+/* A newer version waits until the person is done with this one. */
+.uk-session[data-newer] .uk-session__glyph { border-radius: var(--uk-radius-full); box-shadow: 0 0 0 var(--uk-space-2) var(--uk-accent-base); }
 .detail__pos[data-gone] { color: var(--uk-text-primary); font-weight: var(--uk-weight-semibold); }
 #view-needs > section:has(> .empty:not([id])) > .for-you-bar, .inbox:not(:has(.uk-session)) { display: none; }
 .page-note { position: fixed; top: calc(var(--uk-size-touch) + var(--uk-space-16)); right: var(--uk-space-16); z-index: var(--uk-z-overlay); display: grid; gap: var(--uk-space-8); justify-items: end; }
