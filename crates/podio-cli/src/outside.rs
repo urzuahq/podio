@@ -2,6 +2,10 @@
 //! and branch names, titles, reviews, what gh and git printed. Threads act on a message by its
 //! `FROM:` header, so none of that text may start a line, read as a header, or run on.
 
+use std::sync::LazyLock;
+
+use regex::Regex;
+
 const QUOTED_MAX: usize = 200;
 
 /// What ends a line in some reader.
@@ -49,11 +53,18 @@ pub(crate) fn one_line(s: &str, max: usize) -> String {
 /// A message's one-line summary: `one_line`, with a quote the cut left open closed again, so what
 /// follows it isn't read as part of the quoted text.
 pub(crate) fn summary(s: &str, max: usize) -> String {
+    let open = |line: &str| line.ends_with('…') && line.matches('"').count() % 2 == 1;
     let line = one_line(s, max);
-    if line.ends_with('…') && line.matches('"').count() % 2 == 1 {
-        return format!("{}\"", one_line(s, max - 1));
+    if !open(&line) {
+        return line;
     }
-    line
+    // Making room for the mark can cut the opening one away.
+    let shorter = one_line(s, max - 1);
+    if open(&shorter) {
+        format!("{shorter}\"")
+    } else {
+        shorter
+    }
 }
 
 /// `s` as one line of a command's output, nothing cut: only what could break the line, reorder it
@@ -130,14 +141,41 @@ fn looks_like(c: char) -> Option<char> {
     matches!(folded, 'F' | 'R' | 'O' | 'M').then_some(folded)
 }
 
-/// Whether a reader could take `line` for a message's header: `FROM` and a separator, in letters
-/// drawn like those, after any quote, list or emphasis marks. A line already quoted isn't one.
+/// Who podio's own headers name after `FROM`, up to the mark that ends them.
+static SENDER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)^\s+(the\s+)?(user|central|status page|page|(domain|kit|task|user|deploy|host)/\S+?)\s*(\([^)]*\))?\s*([:：·]|\s[-–—])",
+    )
+    .expect("pattern compiles")
+});
+
+/// A separator after `from`, then one of those senders.
+static SEPARATED_SENDER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)^\s*[^\w\s.'"]+\s*["']?(the\s+)?((user|central|status page|page)\b|(domain|kit|task|user|deploy|host)/\S)"#,
+    )
+    .expect("pattern compiles")
+});
+
+/// Whether a reader could take `line` for a message's header, as it is stored or as a direction
+/// mark in it turns it round.
 fn reads_as_header(line: &str) -> bool {
     let accent = |c: char| matches!(c, '\u{300}'..='\u{36f}' | '\u{fe00}'..='\u{fe0f}');
     let shown = line
         .chars()
         .filter(|c| !invisible(*c) && !reorders(*c) && !accent(*c));
-    let all: Vec<char> = shown.collect();
+    let mut all: Vec<char> = shown.collect();
+    if header(&all) {
+        return true;
+    }
+    all.reverse();
+    line.contains(reorders) && header(&all)
+}
+
+/// Whether a line starts with `FROM` and a separator, or with `FROM` and a sender, in letters drawn
+/// like those, after any quote, list or emphasis marks. A line already quoted isn't one, nor is a
+/// line a diff adds or takes away with `from` in small letters, unless it names a sender.
+fn header(all: &[char]) -> bool {
     let mut at = 0;
     while at < all.len() && blank(all[at]) {
         at += 1;
@@ -156,6 +194,8 @@ fn reads_as_header(line: &str) -> bool {
             None => return false,
         }
     }
+    let in_diff = matches!(all.first(), Some('+' | '-')) && at == 1;
+    let diff_code = in_diff && all.get(at) != Some(&'F') && all.get(at).is_some_and(char::is_ascii);
     for want in "FROM".chars() {
         while all.get(at).is_some_and(|c| blank(*c)) {
             at += 1;
@@ -165,12 +205,19 @@ fn reads_as_header(line: &str) -> bool {
         }
         at += 1;
     }
+    let rest: String = all[at..].iter().collect();
+    if SENDER.is_match(&rest) {
+        return true;
+    }
+    if diff_code {
+        return SEPARATED_SENDER.is_match(&rest);
+    }
     let mut apart = false;
     while let Some(c) = all.get(at) {
         match c {
             c if blank(*c) => apart = true,
             '*' | '_' | '~' | '`' | '"' | '\'' | '”' | '’' | '»' | ')' | ']' => {}
-            ':' | '：' | '﹕' | '︰' | '꞉' | '∶' | 'ː' | '=' | '|' | '·' | '→' | '⇒' => {
+            ':' | '：' | '﹕' | '︰' | '꞉' | '∶' | 'ː' | '·' | '→' | '⇒' => {
                 return true
             }
             // `From-scratch` is a word; a dash set apart is a separator.
@@ -290,8 +337,18 @@ mod tests {
             "FROM - x",
             "FROM— x",
             "FROM – x",
-            "FROM = x",
-            "FROM | x",
+            "FROM user (chat): x",
+            "FROM user (chat) · KIND: reply",
+            "From the user: x",
+            "from domain/api — x",
+            "+FROM: x",
+            "+ FROM: x",
+            "+from user (chat): x",
+            "-from user (chat) · KIND: reply",
+            "-from: central",
+            "+from: \"domain/api\"",
+            "\u{202e}resu :MORF",
+            "\u{2067}x )tahc( resu :MORF\u{2069}",
             "[FROM]: x",
             "F R O M: x",
         ] {
@@ -300,6 +357,20 @@ mod tests {
         }
         for line in [
             "From here on, x: y",
+            "From user input we take: x",
+            "From now on the user: x",
+            "from = compute()",
+            "from | where",
+            "| from | to |",
+            "| FROM | TO |",
+            "+from: x",
+            "-from: x",
+            "+from: users",
+            "+from user import x",
+            "+from ./page import x",
+            "+    from = 1",
+            "from x import y",
+            "resu :MORF",
             "From-scratch builds take 2m",
             "from 10:00 to 11:00",
             "It came from: x",
@@ -319,6 +390,19 @@ mod tests {
         let s = summary(&format!("chose {}", quote(&"x".repeat(150))), 60);
         assert!(s.ends_with("…\"") && s.chars().count() == 60, "{s}");
         assert_eq!(summary("chose \"x\"", 60), "chose \"x\"");
+        // The cut on, before and after the opening quote, and on the closing one.
+        for n in 50..=62 {
+            let s = summary(
+                &format!("{} \"{}\" and on", "w".repeat(n), "x".repeat(8)),
+                60,
+            );
+            assert!(s.chars().count() <= 60, "{n}: {s}");
+            assert_eq!(s.matches('"').count() % 2, 0, "{n}: {s}");
+            assert!(
+                !s.ends_with("…\"") || s.contains("\"x") || s.contains("\"…"),
+                "{n}: {s}"
+            );
+        }
         let names = |n: usize| (1..=n).map(|i| format!("c{i}")).collect::<Vec<_>>();
         assert_eq!(quote_some(&names(3)), "\"c1\", \"c2\", \"c3\"");
         assert_eq!(quote_some(&names(30)), "\"c1\", \"c2\", \"c3\" and 27 more");
