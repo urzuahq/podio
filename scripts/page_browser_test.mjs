@@ -138,14 +138,14 @@ class Site {
   async stop() {
     if (this.server) await this.kill();
     if (this.door) await this.shut();
-    rmSync(this.dir, { recursive: true, force: true });
+    rmSync(this.dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 }
 
 /** One tab, driven over the DevTools protocol. */
 class Tab {
   static async launch(dir) {
-    const proc = spawn(chrome(), ["--headless=new", "--no-sandbox", "--disable-gpu", "--no-first-run", "--remote-debugging-port=0", `--user-data-dir=${join(dir, "chrome")}`, "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
+    const proc = spawn(chrome(), ["--headless=new", "--no-sandbox", "--disable-gpu", "--no-first-run", "--remote-debugging-port=0", `--user-data-dir=${join(dir, "chrome")}`, "about:blank"], { stdio: ["ignore", "ignore", "pipe"], detached: true });
     const url = await new Promise((ok, no) => {
       let err = "";
       proc.stderr.on("data", (d) => { err += d; const m = err.match(/ws:\/\/\S+/); if (m) ok(m[0]); });
@@ -242,7 +242,13 @@ class Tab {
       assert.ok(await this.ev(`(() => { const e = __n["${k} ${s}"]; return !!e && e.isConnected; })()`), `the ${k === "r" ? "row" : "detail"} of ${s} was replaced`);
     }
   }
-  close() { this.ws.close(); const gone = new Promise((r) => this.proc.once("exit", r)); this.proc.kill("SIGKILL"); return gone; }
+  /** Ends the browser with its helper processes, which would write its folder again. */
+  async close() {
+    this.ws.close();
+    const gone = new Promise((r) => this.proc.once("exit", r));
+    process.kill(-this.proc.pid, "SIGKILL");
+    await gone;
+  }
 }
 
 const row = (id) => `document.querySelector('.uk-session[data-id*="todo:${id}@"], .uk-session[data-id*="decision:${id}@"]')`;
