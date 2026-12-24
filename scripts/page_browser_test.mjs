@@ -558,7 +558,9 @@ class Tab {
     return this.send("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: 1 });
   }
   async click(sel) { await this.down(sel); await this.up(); await sleep(50); }
-  away() { return this.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: 5, y: 5 }); }
+  /** Off everything that can be pressed: beside the page's column, and clear of the tabs, which stay at
+   * the top of a page that is scrolled. */
+  away() { return this.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: 1, y: 430 }); }
   type(text) { return this.send("Input.insertText", { text }); }
   async shot(name) {
     if (!SHOTS) return;
@@ -1346,7 +1348,7 @@ const CASES = {
       const [x, y] = await tab.at(row(a) + ".querySelector('.row-act')");
       for (let turn = 0; turn < 6; turn++) {
         k++;
-        await tab.ev(`window.__k = "x${k}"; window.__since = 0; __parts.clear(); __pressed.length = 0; document.querySelectorAll("#notices button").forEach((e) => e.click()); true`);
+        await tab.ev(`window.__k = "x${k}"; window.__since = 0; window.__over = false; __parts.clear(); __pressed.length = 0; document.querySelectorAll("#notices button").forEach((e) => e.click()); true`);
         if (!phone && turn >= 3) {
           await watchPlace(tab, `document.elementFromPoint(${x}, ${y}).closest(".row-act")`);
           await move(tab, x, y);
@@ -1354,14 +1356,16 @@ const CASES = {
         await tab.send("Emulation.setCPUThrottlingRate", { rate: 4 });
         // A press in each of the first parts, on a card's Done and on a row's. It arms the row's, which
         // changes its size, so a turn that watches a button's place has none.
-        if (phone || turn < 3) await tab.ev(`(() => { const parts = new Set(); let n = 0; const see = () => { const now = document.querySelectorAll('.uk-session[data-id$="x${k}"]').length; if (now && !parts.has(now) && n < 4) { parts.add(now); n++; __press(n % 2 ? document.querySelector(".detail-item:not([hidden]) button.act[data-action=done]") || document.querySelector(".row-act") : [...document.querySelectorAll(".row-act")].find((e) => { const r = e.getBoundingClientRect(); return r.top > 150 && r.bottom < innerHeight - 100; })); } if (n < 4) setTimeout(see, 0); }; see(); })()`);
+        if (phone || turn < 3) await tab.ev(`(() => { const parts = new Set(); let n = 0; const see = () => { const now = document.querySelectorAll('.uk-session[data-id$="x${k}"]').length; if (now && !parts.has(now) && n < 4 && !__over) { parts.add(now); n++; __press(n % 2 ? document.querySelector(".detail-item:not([hidden]) button.act[data-action=done]") || document.querySelector(".row-act") : [...document.querySelectorAll(".row-act")].find((e) => { const r = e.getBoundingClientRect(); return r.top > 150 && r.bottom < innerHeight - 100; })); } if (n < 4 && !__over) setTimeout(see, 0); }; see(); })()`);
         site.podio("note", `turn ${phone} ${turn}`);
         site.podio("todo", "set", String(a), `The first one, turn ${k}`);
         if (!phone && turn >= 3) {
           await sleep(4000);
           await keptPlace(tab, "through every part");
         } else await tab.until("__pressed.length >= 4 || Date.now() - (window.__since ||= Date.now()) > 6000", "the presses");
-        // The mouse that pressed is still there, and the page would wait for it.
+        // The mouse that pressed is still there, and the page would wait ten seconds for it. No press
+        // comes after it has left, which would put it back.
+        await tab.ev("__over = true");
         await tab.away();
         await tab.until(`document.querySelectorAll('.uk-session[data-id$="x${k}"]').length > 100`, "every part", 30000);
         await tab.send("Emulation.setCPUThrottlingRate", { rate: 1 });
