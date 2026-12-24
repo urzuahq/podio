@@ -122,8 +122,17 @@ fn risk_label(card: &Value) -> String {
     )
 }
 
-/// What the card would do now, in the Merge card's own terms.
+/// What the card would do now, and whether what the person approved was retitled since.
 fn verdict(card: &Value) -> String {
+    let now = stands(card);
+    if super::merge_html::retitled(card) {
+        return now.replacen("Approved", "Approved, title changed since", 1);
+    }
+    now
+}
+
+/// What the card would do now, in the Merge card's own terms.
+fn stands(card: &Value) -> String {
     if s(card, "kind") == "gate" {
         return format!("Needs your approval at {}", short(head_of(card)));
     }

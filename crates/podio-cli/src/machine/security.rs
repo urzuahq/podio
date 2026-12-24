@@ -383,17 +383,24 @@ fn set_setting(
     value: &str,
     scope: Option<&str>,
     has_session: bool,
-) -> Result<(Value, Value)> {
+    shown: Option<&Shown<'_>>,
+) -> std::result::Result<(Value, Value), NotSet> {
     let new = parse_value(key, value)?;
     let _lock = Lock::take()?;
     let (mut machine, mut scopes) = security_doc()?;
+    if let Some(p) = shown {
+        let now = setting_in(&machine, &scopes, key, Some(p.scope));
+        if p.value != Some(&now) {
+            return Err(NotSet::Changed(now));
+        }
+    }
     let old = setting_in(&machine, &scopes, key, scope);
     if !tightens(key, &old, &new) && passkeys()? > 0 && !has_session {
-        return Err(format!(
+        return Err(NotSet::Refused(format!(
             "{key} {} -> {} loosens security while a passkey exists: change it from the page with your passkey",
             py(&old),
             py(&new)
-        ));
+        )));
     }
     match scope {
         Some(s) => {
@@ -545,17 +552,39 @@ fn page_text(key: &str, v: &Value) -> Result<String> {
     }
 }
 
-/// Stores one setting from the page, where `may_loosen` (a passkey step-up) lets it loosen.
+/// The value a page showed for a setting, for the scope it serves.
+pub(crate) struct Shown<'a> {
+    pub scope: &'a str,
+    /// None when the page didn't say.
+    pub value: Option<&'a Value>,
+}
+
+/// Why a setting wasn't stored.
+pub(crate) enum NotSet {
+    /// It isn't what the page showed any more; its value now.
+    Changed(Value),
+    Refused(String),
+}
+
+impl From<String> for NotSet {
+    fn from(e: String) -> Self {
+        NotSet::Refused(e)
+    }
+}
+
+/// Stores one setting from the page, where `may_loosen` (a passkey step-up) lets it loosen, while
+/// it still is what the page showed.
 pub(crate) fn set_from_page(
     key: &str,
     value: &Value,
     scope: Option<&str>,
     may_loosen: bool,
-) -> Result<(Value, Value)> {
+    shown: &Shown<'_>,
+) -> std::result::Result<(Value, Value), NotSet> {
     if !SETTINGS.iter().any(|(k, _, _)| *k == key) {
-        return Err(parse_value(key, "").err().unwrap_or_default());
+        return Err(parse_value(key, "").err().unwrap_or_default().into());
     }
-    set_setting(key, &page_text(key, value)?, scope, may_loosen)
+    set_setting(key, &page_text(key, value)?, scope, may_loosen, Some(shown))
 }
 
 /// Whether storing this page value would loosen protection while a passkey exists; false for a
@@ -716,7 +745,10 @@ pub(super) fn run(ctx: &Ctx, a: &Args) -> std::result::Result<(), Exit> {
         )
         .into());
     }
-    let (old, new) = set_setting(key, value, scope, false)?;
+    let (old, new) = set_setting(key, value, scope, false, None).map_err(|e| match e {
+        NotSet::Refused(e) => e,
+        NotSet::Changed(now) => format!("{key} is {} now", py(&now)),
+    })?;
     if old != new {
         log_change(ctx, key, &old, &new, scope);
     }

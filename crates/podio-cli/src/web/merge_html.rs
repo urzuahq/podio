@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 use serde_json::Value;
 
 use super::merge::{ready_step, when_green};
-use super::merge_gh::APPROVAL;
+use super::merge_gh::{APPROVAL, CHANGES};
 use super::render::{esc, s};
 use super::status::CHEVRON;
 use crate::records::common::{is_set, py_str, text};
@@ -100,13 +100,13 @@ fn via_label(v: &str) -> &str {
     }
 }
 
-/// "overridden by <login> past <checks>" for a PR merged past red checks.
+/// "overridden by <login> past <what>" for a PR merged past something unmet.
 pub(super) fn overridden(item: &Value) -> Option<String> {
     let o = item.get("overridden").filter(|o| o.is_object())?;
     Some(format!(
         "overridden by {} past {}",
         s(o, "by"),
-        list(&o["red"]).join(", ")
+        list(o.get("past").unwrap_or(&o["red"])).join(", ")
     ))
 }
 
@@ -295,6 +295,42 @@ fn blocking(card: &Value) -> Vec<String> {
         .collect()
 }
 
+/// What fails, with a request for changes said by who asked for it.
+fn failing_words(c: &Value) -> Vec<String> {
+    let by = list(&c["changes_by"]);
+    list(&c["failing"])
+        .into_iter()
+        .map(|f| {
+            if f == CHANGES && !by.is_empty() {
+                format!("changes requested by {}", by.join(", "))
+            } else {
+                f
+            }
+        })
+        .collect()
+}
+
+/// Whether `html` already says each of `blocked`, as a kept approval's last error does for a rate
+/// limit GitHub's check met too: a card says it once.
+fn says_all(html: &str, blocked: &Value) -> bool {
+    let all = list(blocked);
+    !all.is_empty() && all.iter().all(|b| html.contains(&esc(b)))
+}
+
+/// Whether a kept approval was given under another title than the card's now.
+pub(super) fn retitled(card: &Value) -> bool {
+    let m = &card["merge"];
+    ["awaiting", "queued", "auto", "rate_limited"]
+        .iter()
+        .any(|k| {
+            let kept = &m[*k];
+            kept["head"] == m["head"]
+                && !is_set(kept.get("failed"))
+                && kept["title"].is_string()
+                && kept["title"] != card["title"]
+        })
+}
+
 fn status_text(c: &Value, ready: bool) -> String {
     if !c.is_object() {
         return "Checks not read yet.".into();
@@ -311,7 +347,7 @@ fn status_text(c: &Value, ready: bool) -> String {
     if !waiting.is_empty() {
         parts.push(format!("Waiting: {}", waiting.join(", ")));
     }
-    let failing = list(&c["failing"]);
+    let failing = failing_words(c);
     if !failing.is_empty() {
         parts.push(format!("Failing: {}", failing.join(", ")));
     }
@@ -328,7 +364,7 @@ fn running(m: &Value, c: &Value) -> String {
         );
     }
     let mut t = format!("Checks running: {}.", list(&c["waiting"]).join(", "));
-    let failing = list(&c["failing"]);
+    let failing = failing_words(c);
     if !failing.is_empty() {
         let _ = write!(t, " Failing: {}.", failing.join(", "));
     }
@@ -379,6 +415,23 @@ pub(super) fn card(card: &Value) -> String {
     let ready = checked && ok && gated.is_empty();
     let at_head = |k: &str| m[k].is_object() && m[k]["head"] == m["head"];
     let mut h = String::new();
+    if retitled(card) {
+        let was = ["awaiting", "queued", "auto", "rate_limited"]
+            .iter()
+            .find(|k| at_head(k))
+            .map_or("", |k| s(&m[*k], "title"));
+        h.push_str(&line(
+            "merge-status",
+            &format!(
+                "{}, title changed since. It was: {was}",
+                if at_head("rate_limited") {
+                    "Queued"
+                } else {
+                    "Approved"
+                }
+            ),
+        ));
+    }
     let err = if at_head("queue_ejected") {
         format!(
             "Left the merge queue at {}: {}",
@@ -529,7 +582,9 @@ pub(super) fn card(card: &Value) -> String {
             &extra,
             !(checked && !blocked && gated.is_empty()),
         );
-        h.push_str(&if blocked {
+        h.push_str(&if blocked && says_all(&err_line, &c["blocked"]) {
+            String::new()
+        } else if blocked {
             status
         } else {
             line("merge-status", "Approve only: this card never merges.")
@@ -658,7 +713,7 @@ pub(super) fn card(card: &Value) -> String {
         h.push_str(&note);
         h.push_str(&asked);
         h.push_str(&via_line);
-        if blocked {
+        if blocked && !says_all(&format!("{note}{err_line}"), &c["blocked"]) {
             h.push_str(&status);
         }
         h.push_str(&waits("Approval"));
@@ -713,11 +768,7 @@ pub(super) fn card(card: &Value) -> String {
         .into_iter()
         .map(|x| ("Waiting".into(), x))
         .collect();
-    unmet.extend(
-        list(&c["failing"])
-            .into_iter()
-            .map(|x| ("Failing".into(), x)),
-    );
+    unmet.extend(failing_words(c).into_iter().map(|x| ("Failing".into(), x)));
     let anyway = if checked
         && card["override_ok"] != false
         && !ready
@@ -754,18 +805,22 @@ pub(super) fn card(card: &Value) -> String {
     } else {
         String::new()
     };
-    h.push_str(&status);
-    if at_head("awaiting") {
-        let a = &m["awaiting"];
-        if is_set(a.get("failed")) {
-            h.push_str(&line(
-                "merge-error",
-                &format!("Not merged: {}", s(a, "failed")),
-            ));
-        } else if is_set(a.get("stacked")) {
-            h.push_str(&line("merge-status ok", &held_stacked(a)));
-        }
+    let note = if !at_head("awaiting") {
+        String::new()
+    } else if is_set(m["awaiting"].get("failed")) {
+        line(
+            "merge-error",
+            &format!("Not merged: {}", s(&m["awaiting"], "failed")),
+        )
+    } else if is_set(m["awaiting"].get("stacked")) {
+        line("merge-status ok", &held_stacked(&m["awaiting"]))
+    } else {
+        String::new()
+    };
+    if !(blocked && says_all(&format!("{note}{err_line}"), &c["blocked"])) {
+        h.push_str(&status);
     }
+    h.push_str(&note);
     if let Some(r) = reset(card) {
         h.push_str(&line("merge-error", &r));
     }
@@ -937,6 +992,33 @@ mod tests {
 
     fn card() -> Value {
         json!({"id": "c1", "subject": "s1", "merge": {"head": "abcdef1234"}})
+    }
+
+    #[test]
+    fn a_card_says_a_rate_limit_once_and_who_asked_for_changes() {
+        let limit = "GitHub rate limit (graphql): not asked until 10:00";
+        let head = "a".repeat(40);
+        for (awaiting, needs) in [
+            (json!({"head": head, "last_error": limit}), true),
+            (json!({"head": head, "last_error": limit}), false),
+            (
+                json!({"head": head, "failed": format!("merge refused: {limit}")}),
+                true,
+            ),
+            (
+                json!({"head": head, "failed": format!("merge refused: {limit}")}),
+                false,
+            ),
+        ] {
+            let c = json!({"kind": "merge", "id": "todo:1", "todo": 1, "title": "T",
+                "merge": {"url": "https://github.com/o/r/pull/7", "head": head,
+                          "needs_approval": needs, "awaiting": awaiting},
+                "merge_check": {"ok": false, "blocked": [limit]}});
+            let h = super::card(&c);
+            assert_eq!(h.matches(limit).count(), 1, "{h}");
+        }
+        let c = json!({"failing": ["review (changes requested)"], "changes_by": ["ann"]});
+        assert_eq!(status_text(&c, false), "Failing: changes requested by ann");
     }
 
     #[test]

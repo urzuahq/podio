@@ -35,7 +35,8 @@ pub(super) fn run(a: Args, ctx: &Ctx) -> Res {
                 .get("overridden")
                 .filter(|o| o.is_object())
                 .map(|o| {
-                    let red: Vec<String> = o["red"]
+                    let past = o.get("past").unwrap_or(&o["red"]);
+                    let past: Vec<String> = past
                         .as_array()
                         .into_iter()
                         .flatten()
@@ -44,7 +45,7 @@ pub(super) fn run(a: Args, ctx: &Ctx) -> Res {
                     format!(
                         ", overridden by {} past {}",
                         py_str(o.get("by")),
-                        red.join(", ")
+                        past.join(", ")
                     )
                 })
                 .unwrap_or_default();

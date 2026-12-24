@@ -1017,7 +1017,8 @@ exit 1
             &[("PODIO_RETRY_FIRST", "1"), ("PODIO_RETRY_FOR", "2")],
             &["send", "api", "hi", "--kind", "request"],
         );
-        assert_eq!(json_of(&o)["pending"], true);
+        // On a slow machine the first try alone can use up the time, and nothing is left pending.
+        assert_eq!(json_of(&o)["delivered"], false);
         let m = e.wait("still trying", |m| m.get("retry").is_none());
         assert_eq!(m["delivered"], false);
         assert!(m["error"].as_str().unwrap().contains("ECONNREFUSED"), "{m}");

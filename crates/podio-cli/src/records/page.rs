@@ -679,6 +679,8 @@ struct Scan<'a> {
     now: i64,
     progress: HashMap<String, i64>,
     cards: Vec<Value>,
+    /// The cards as their ids were made, kept in a debug build to check nothing was added since.
+    made: Vec<Value>,
     merged: Vec<(i64, Value)>,
     domains: Vec<(Value, Vec<Value>)>,
     merged_from: i64,
@@ -756,7 +758,11 @@ impl Scan<'_> {
         }
         let subject = py_str(card.get("subject"));
         card["id"] = json!(sealed(&subject, version, &card, more));
-        self.cards.push(Value::Object(card));
+        let card = Value::Object(card);
+        if cfg!(debug_assertions) {
+            self.made.push(card.clone());
+        }
+        self.cards.push(card);
     }
 
     fn domain_item(&mut self, domain: Option<String>, item: Value) {
@@ -820,7 +826,11 @@ impl Scan<'_> {
         };
         card.insert("item".into(), Value::Object(item));
         card.insert("actions".into(), actions);
-        self.cards.push(Value::Object(card));
+        let card = Value::Object(card);
+        if cfg!(debug_assertions) {
+            self.made.push(card.clone());
+        }
+        self.cards.push(card);
     }
 }
 
@@ -1023,7 +1033,18 @@ fn pr_item(scan: &mut Scan<'_>, row: &Pr<'_>, live: Option<&Value>, github_ok: b
         card.insert("subject".into(), json!(subject));
         card.insert("version".into(), json!(head));
         card.insert("kind".into(), json!("gate"));
-        let asked = live.map_or(Ok(Vec::new()), requests).unwrap_or_default();
+        let (asked, unread) = match live.map_or(Ok(Vec::new()), requests) {
+            Ok(asked) => (asked, None),
+            Err(why) => (Vec::new(), Some(why)),
+        };
+        // No approval goes out unless the reviews can be read, so the card offers none.
+        let (reason, actions) = match unread {
+            Some(why) => (
+                format!("{reason}. It can't be approved yet: {why}"),
+                json!(["review"]),
+            ),
+            None => (reason, actions),
+        };
         if !asked.is_empty() {
             let asked: Vec<String> = asked.iter().map(Request::named).collect();
             card.insert("changes_requested".into(), json!(asked));
@@ -1171,6 +1192,7 @@ pub(crate) fn store_card(
         now: clock::now_secs(),
         progress: HashMap::new(),
         cards: Vec::new(),
+        made: Vec::new(),
         merged: Vec::new(),
         domains: Vec::new(),
         merged_from: 0,
@@ -1384,6 +1406,7 @@ pub(crate) fn build_from(
         now,
         progress: progress(&marks, now),
         cards: Vec::new(),
+        made: Vec::new(),
         merged: Vec::new(),
         domains: Vec::new(),
         merged_from: merged_from(&cfg, now),
@@ -1430,6 +1453,11 @@ pub(crate) fn build_from(
         }
         record_item(&mut scan, d, "decision");
     }
+    debug_assert_eq!(
+        crate::web::uncovered(&json!(scan.made), &json!(scan.cards)),
+        Vec::<String>::new(),
+        "fields no card id covers and ADDED doesn't name"
+    );
     let mut merged = std::mem::take(&mut scan.merged);
     merged.sort_by(|a, b| b.0.cmp(&a.0));
     let agent_merged = agent_merged(st, scan.merged_from, now);

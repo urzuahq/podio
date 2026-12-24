@@ -725,7 +725,7 @@
     decision_merge_asks: ["refuse", "warn", "allow"], github_reads: ["user", "app"],
   };
   async function setSetting(key, value, scopeOnly) {
-    const body = { key, value, scope_only: scopeOnly };
+    const body = { key, value, from: ((me && me.security) || {})[key], scope_only: scopeOnly };
     let r = await post("/security/set", body);
     if (r.status === 401 && r.out.auth === "required" && (await signIn())) r = await post("/security/set", body);
     if (r.status === 401 && r.out.auth === "step_up_required") {
