@@ -11721,3 +11721,167 @@ fn minutes_ago(mins: i64) -> String {
     let o = Command::new("date").args(args).output().unwrap();
     String::from_utf8(o.stdout).unwrap().trim().to_string()
 }
+
+/// Every cause an entry can end for, and none, as an older podio left it.
+const CAUSES: [Option<&str>; 19] = [
+    None,
+    Some("changed"),
+    Some("sign-in"),
+    Some("reviews"),
+    Some("checks"),
+    Some("not-green"),
+    Some("conflicts"),
+    Some("refused"),
+    Some("closed"),
+    Some("moved"),
+    Some("base"),
+    Some("queue"),
+    Some("auto-off"),
+    Some("limit"),
+    Some("unread"),
+    Some("no-access"),
+    Some("partial"),
+    Some("gate"),
+    Some("held"),
+];
+
+#[test]
+fn an_approval_that_is_over_is_never_acted_on_without_a_tap() {
+    if windowless() {
+        return;
+    }
+    let e = Env::new();
+    github_pr(&e, HEAD, "APPROVED", false);
+    let words = [
+        "can't merge: can't read o/r's default branch: Not Found (HTTP 404)",
+        "can't merge: GitHub's reviews couldn't be read: Resource not accessible by integration",
+        "mergeable (GitHub still computing) still not green 3 hours after approval",
+        "merge refused after approval: checks red: checks running",
+        "GitHub rate limit (primary): not asked until 2026-12-10T00:00:00+00:00: spent",
+    ];
+    let mut planted = Vec::new();
+    let kinds = ["awaiting", "rate_limited", "queued", "auto"];
+    for (i, cause) in CAUSES.iter().enumerate() {
+        for (j, kind) in kinds.iter().enumerate() {
+            let n = 100 + i * kinds.len() + j;
+            let url = format!("https://github.com/o/r/pull/{n}");
+            let why = words[(i + j) % words.len()];
+            let mut kept = json!({"by": ME, "head": HEAD, "at": utc_ago(120),
+                "approved_at": utc_ago(120), "via": "watch", "url": url, "class": "standard",
+                "clears": [], "auth": "passkey", "action": "merge", "attempts": 1,
+                "retry_at": utc_ago(1), "failed": why});
+            if let Some(c) = cause {
+                kept["cause"] = json!(c);
+                kept["told"] = json!({"at": utc_ago(1), "cause": c, "why": why});
+            }
+            let id = merge_todo(&e, n as u64, HEAD, "standard", &json!({*kind: kept}));
+            planted.push((id, *kind, *cause, kept));
+        }
+    }
+    let (s, mut a) = signed_in_with(&e, &[("PODIO_MERGE_WATCH_EVERY", "1")]);
+    let (tapped, ..) = planted[0];
+    checked_card(&s, &format!("todo:{tapped}"));
+    std::thread::sleep(Duration::from_secs(5));
+    let calls = e.gh_calls();
+    for sent in ["pr merge", "event=APPROVE", "run rerun"] {
+        assert!(!calls.contains(sent), "{sent}");
+    }
+    let st = e.state();
+    for (id, kind, cause, kept) in &planted {
+        let mut todos = st.list(Collection::Todos).iter();
+        let t = todos.find(|t| t["id"] == *id).unwrap();
+        assert!(t["done_at"].is_null(), "{kind}, {cause:?}: {t}");
+        assert_eq!(&t["merge"][*kind], kept, "{kind}, {cause:?}");
+    }
+    assert!(e.messages().is_empty(), "{:?}", e.messages());
+
+    github_pr(&e, HEAD, "APPROVED", true);
+    let body = merge_body(&s, tapped, HEAD, false);
+    let r = s.post("/merge", s.step_up(&mut a, "/merge", &body));
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert!(todo_of(&e, tapped)["done_at"].is_string());
+}
+
+#[test]
+fn an_approval_that_ended_stays_so_once_github_answers() {
+    if windowless() {
+        return;
+    }
+    let e = Env::new();
+    e.thread("central", "central", "here");
+    e.thread("api", "domain", "here");
+    github_pr(&e, HEAD, "APPROVED", true);
+    let kept = json!({"by": ME, "head": HEAD, "approved_at": utc_ago(120), "via": "watch",
+        "url": PR7, "class": "standard", "clears": []});
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({"awaiting": kept}));
+    let said = "GraphQL: Resource not accessible by integration (repository.pullRequest)";
+    limit(&e, "api+graphql", said, "");
+    let env = [("PODIO_MERGE_WATCH_EVERY", "1"), ("PODIO_RETRY_EVERY", "1")];
+    let _s = e.serve_with(Stdio::inherit(), &env);
+    let aw = || todo_of(&e, id)["merge"]["awaiting"].clone();
+    assert!(eventually(|| aw()["failed"].is_string()), "{}", aw());
+    let ended = aw();
+    assert!(
+        ended["failed"]
+            .to_string()
+            .contains("reviews couldn't be read"),
+        "{ended}"
+    );
+    lift_limits(&e);
+    std::thread::sleep(Duration::from_secs(4));
+    assert_eq!(aw(), ended);
+    assert!(!e.gh_calls().contains("pr merge"), "{}", e.gh_calls());
+}
+
+#[test]
+fn a_pass_doesnt_merge_what_another_ended_meanwhile() {
+    if windowless() {
+        return;
+    }
+    let e = Env::new();
+    let stop = barrier(&e);
+    github_pr(&e, HEAD, "APPROVED", true);
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+    let env = [("PODIO_MERGE_WATCH_EVERY", "1")];
+    let (s, _a) = signed_in_with(&e, &env);
+    checked_card(&s, &format!("todo:{id}"));
+    fs::copy(&stop, e.dir.join("gh/hook.pr+view")).unwrap();
+    let kept = json!({"by": ME, "head": HEAD, "approved_at": utc_ago(0), "via": "watch",
+        "url": PR7, "class": "standard", "clears": []});
+    e.edit(|st| first_merge(st)["awaiting"] = kept);
+    assert!(eventually(|| e.dir.join("at").exists()));
+    e.edit(|st| {
+        let aw = &mut first_merge(st)["awaiting"];
+        aw["failed"] = json!("ci still red");
+        aw["cause"] = json!("checks");
+        aw["told"] = json!({"at": utc_ago(0), "cause": "checks", "why": "ci still red"});
+    });
+    fs::write(e.dir.join("go"), "").unwrap();
+    std::thread::sleep(Duration::from_secs(4));
+    assert!(!e.gh_calls().contains("pr merge"), "{}", e.gh_calls());
+    let aw = todo_of(&e, id)["merge"]["awaiting"].clone();
+    assert_eq!(aw["failed"], "ci still red", "{aw}");
+}
+
+#[test]
+fn an_always_allow_rule_leaves_an_approval_that_is_over_to_the_person() {
+    if windowless() {
+        return;
+    }
+    let e = Env::new();
+    github_pr(&e, HEAD, "REVIEW_REQUIRED", false);
+    let held = json!({"by": ME, "head": HEAD, "at": utc_ago(1), "action": "approve",
+        "url": PR7, "class": "standard", "clears": [], "auth": "passkey", "failed": "gave up",
+        "cause": "limit", "told": {"at": utc_ago(0), "cause": "limit", "why": "gave up"}});
+    let over = json!({"approve_only": true, "rate_limited": held});
+    let id = merge_todo(&e, 7, HEAD, "standard", &over);
+    let other = merge_todo(&e, 8, HEAD, "standard", &json!({"approve_only": true}));
+    let (s, mut a) = signed_in_with(&e, &[("PODIO_MERGE_WATCH_EVERY", "1")]);
+    allow_of(&s, other);
+    let rule = s.step_up(&mut a, "/security/set", &allow_body());
+    let r = s.post("/security/set", rule);
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert!(eventually(|| todo_of(&e, other)["done_at"].is_string()));
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(todo_of(&e, id)["done_at"].is_null(), "{}", todo_of(&e, id));
+}

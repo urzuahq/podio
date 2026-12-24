@@ -160,6 +160,41 @@ pub(super) fn failed(entry: &Value, cause: Option<Cause>, why: &str) -> Value {
     e
 }
 
+/// How an older podio marked an approval a hold refused. It told nobody, and it means the approval
+/// waits, so the watch takes it back.
+const REFUSED_HELD: &str = "merge refused after approval: held: ";
+
+/// Whether a kept entry an older podio wrote only waits out a hold.
+pub(super) fn waits_out_hold(entry: &Value) -> bool {
+    !is_set(entry.get("cause"))
+        && !is_set(entry.get("told"))
+        && text(entry, "failed").is_some_and(|f| f.starts_with(REFUSED_HELD))
+}
+
+/// Whether a kept entry ended: it failed, and the card or a message said so. Only a new tap goes on
+/// from there, whatever the words of the failure.
+pub(super) fn over(entry: &Value) -> bool {
+    is_set(entry.get("failed")) && !waits_out_hold(entry)
+}
+
+/// Whether a write of the watch's would bring back a kept entry that is over, or say it ended for
+/// something else than was told.
+pub(super) fn reopens(before: &Value, after: &Value) -> bool {
+    KEPT.iter().any(|k| {
+        let (was, is) = (&before[*k], &after[*k]);
+        over(was) && ["failed", "cause"].iter().any(|f| was[*f] != is[*f])
+    })
+}
+
+/// Whether a tap kept for the card at its head is over, with nothing tapped since.
+pub(super) fn over_at_head(m: &Value) -> bool {
+    let at_head = KEPT.iter().map(|k| &m[*k]);
+    let mut kept = at_head
+        .filter(|e| e.is_object() && e["head"] == m["head"])
+        .peekable();
+    kept.peek().is_some() && kept.all(over)
+}
+
 fn live(entry: &Value) -> bool {
     entry.is_object() && !is_set(entry.get("failed"))
 }
@@ -538,6 +573,33 @@ mod tests {
             assert!(sent[1].1.contains("podio is sending this to api too"));
             assert!(st.list(Collection::Inbox).is_empty(), "{kind}");
         }
+    }
+
+    #[test]
+    fn nothing_the_watch_writes_brings_back_an_entry_that_is_over() {
+        for kind in KEPT {
+            let ended = json!({kind: failed(&kept(), Some(Cause::Checks), "red")});
+            assert!(over(&ended[kind]), "{kind}");
+            let older = json!({kind: {"failed": "still computing"}});
+            assert!(
+                reopens(&older, &json!({kind: kept()})),
+                "{kind}, an older podio's"
+            );
+            assert!(reopens(&ended, &json!({kind: kept()})), "{kind}");
+            assert!(reopens(&ended, &json!({})), "{kind}, taken off");
+            let otherwise = json!({kind: failed(&ended[kind], Some(Cause::Changed), "red")});
+            assert!(reopens(&ended, &otherwise), "{kind}, for another cause");
+            assert!(!reopens(&ended, &ended), "{kind}, as it was");
+            assert!(!reopens(&json!({kind: kept()}), &json!({})), "{kind}, live");
+        }
+        let held = json!({"failed": "merge refused after approval: held: a hold"});
+        assert!(!over(&held), "an older podio's hold");
+        let told = failed(
+            &kept(),
+            Some(Cause::Held),
+            "merge refused after approval: held: a hold",
+        );
+        assert!(over(&told), "the same words, told");
     }
 
     #[test]

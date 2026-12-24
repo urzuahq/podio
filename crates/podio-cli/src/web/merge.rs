@@ -35,8 +35,6 @@ const BATCH_MAX: usize = 20;
 const LIMIT_TRIES: u64 = 8;
 const LIMIT_WINDOW: i64 = 2 * 3600;
 const AWAIT_LIMIT: i64 = 3 * 3600;
-/// How an approval refused by a hold reads in a store an older podio wrote; the watch takes it back.
-const REFUSED_HELD: &str = "merge refused after approval: held: ";
 /// How long a queued action waits after GitHub gave no answer.
 const UNREAD_RETRY: i64 = 60;
 /// Time in which nobody asked GitHub, the page being down say, isn't time without an answer: past
@@ -264,6 +262,10 @@ impl Tap<'_> {
             Bound::Given(kept) => {
                 let mt = merge_todo(seen.st, self.id)?;
                 let done = kept.url == mt.url && kept.head == mt.head;
+                // Another pass may have ended it, and said so, since this one read it.
+                if super::fell::over_at_head(&mt.m) {
+                    return Err(no(409, "the approval is over; tap again"));
+                }
                 match kept.differs(&Given::now(&mt)) {
                     Some(why) if prs == Prs::Open || !done => Err(no(409, why)),
                     _ => Ok(()),
@@ -422,6 +424,11 @@ fn edit_if(
             };
             let before = st.list(Collection::Todos)[i]["merge"].clone();
             let changed = writing(st, last, &still) && f(&mut st.list_mut(Collection::Todos)[i]);
+            let t = &mut st.list_mut(Collection::Todos)[i];
+            if matches!(actor, Actor::Kit(_)) && super::fell::reopens(&before, &t["merge"]) {
+                t["merge"] = before;
+                return Ok(false);
+            }
             // What a person's own write ends, they are answered at once.
             if changed && matches!(actor, Actor::Kit(_)) {
                 super::fell::tell(st, i, &before);
@@ -2665,6 +2672,9 @@ fn watch_held(app: &App, did: &mut Vec<Value>) {
             did.extend(settle_found_merged(app, &mt, &q, ms.sha.as_deref(), more));
             continue;
         }
+        if super::fell::over(&q) {
+            continue;
+        }
         let same_head = ms.head.as_deref() == q["head"].as_str();
         if state == "OPEN" && same_head && (ms.queued || ms.auto) {
             let base = gh::base_now(&mt.url).and_then(|pr| gh::stacked_on(&pr).ok().flatten());
@@ -2997,14 +3007,8 @@ pub(super) fn watch_awaiting(app: &App) -> Vec<Value> {
         if !todo_open(t) || !aw.is_object() {
             continue;
         }
-        if let Some(f) = aw
-            .get("failed")
-            .and_then(Value::as_str)
-            .filter(|f| !f.is_empty())
-        {
-            if !TRANSIENT.is_match(f) && !limited(f) && !f.starts_with(REFUSED_HELD) {
-                continue;
-            }
+        if super::fell::over(aw) {
+            continue;
         }
         let id = py_str(t.get("id"));
         if !due(scoped(app, &id), await_every()) {
@@ -3018,7 +3022,7 @@ pub(super) fn watch_awaiting(app: &App) -> Vec<Value> {
         // A hold or an order is temporary, so the approval waits it out: it is neither refused nor
         // timed out meanwhile, and its clock starts again when the hold is met.
         let waits = waits_on(&st, &url, clock::now_secs());
-        let refused = text(aw, "failed").is_some_and(|f| f.starts_with(REFUSED_HELD));
+        let refused = super::fell::waits_out_hold(aw);
         if !waits.is_empty() || refused || is_set(aw.get("held")) {
             if refused || aw["held"] != json!(waits) {
                 let mut a = if waits.is_empty() {
@@ -3074,24 +3078,22 @@ pub(super) fn watch_awaiting(app: &App) -> Vec<Value> {
         let base_refused = base.as_ref().err();
         let base_refused = base_refused.filter(|e| gh::read_failed(e) == Cause::NoAccess);
         if let Some(said) = refused_read.as_ref().or(base_refused) {
-            if !is_set(aw.get("failed")) {
-                let why = format!("can't merge: {said}");
-                log_event(
-                    app,
-                    "page",
-                    "merge.failed",
-                    &mt.url,
-                    &json!({"todo": t["id"], "head": mt.head, "by": by, "after_approval": true, "error": why}),
-                );
-                let a = failed(aw, Some(Cause::NoAccess), &why);
-                did.push(await_update(app, &id, &url, aw, Some(a), None));
-            }
+            let why = format!("can't merge: {said}");
+            log_event(
+                app,
+                "page",
+                "merge.failed",
+                &mt.url,
+                &json!({"todo": t["id"], "head": mt.head, "by": by, "after_approval": true, "error": why}),
+            );
+            let a = failed(aw, Some(Cause::NoAccess), &why);
+            did.push(await_update(app, &id, &url, aw, Some(a), None));
             continue;
         }
         if (req.cause == Some(Cause::Unread) && !limit_hit) || base.is_err() {
             // Only the time without an answer counts, however old the approval is.
             let blind = unread(app, &id, "awaiting", aw);
-            if blind > AWAIT_LIMIT && !is_set(aw.get("failed")) {
+            if blind > AWAIT_LIMIT {
                 let why = NO_ANSWER;
                 log_event(
                     app,
@@ -3141,18 +3143,6 @@ pub(super) fn watch_awaiting(app: &App) -> Vec<Value> {
                 let a = with(aw, json!({"last_error": b, "last_try": now()}));
                 did.push(await_update(app, &id, &url, aw, Some(a), None));
             }
-            continue;
-        }
-        if aw
-            .get("failed")
-            .and_then(Value::as_str)
-            .is_some_and(limited)
-        {
-            let mut a = aw.clone();
-            if let Some(o) = a.as_object_mut() {
-                o.remove("failed");
-            }
-            did.push(await_update(app, &id, &url, aw, Some(a), None));
             continue;
         }
         if req.blocked.is_empty() {
@@ -3271,9 +3261,6 @@ pub(super) fn watch_awaiting(app: &App) -> Vec<Value> {
             }
             if status != 200 && (later || TRANSIENT.is_match(&err) || limited(&err)) && in_time {
                 let mut a = with(aw, json!({"last_error": err, "last_try": now()}));
-                if let Some(o) = a.as_object_mut() {
-                    o.remove("failed");
-                }
                 if blind {
                     let n = no_answer(noted);
                     for k in ["unread_at", "unread_last", "outage_told"] {
