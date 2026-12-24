@@ -408,28 +408,28 @@ fn request_key(flag: Option<&String>) -> Result<Option<String>> {
     Ok(key)
 }
 
-/// What became of the message `sender` already stored under `key`, if there is one.
+/// What became of the message `sender` already stored under `key`, if there is one. `sent` is this
+/// send's recipient, kind and body; a key used for any other send is an error.
 fn already(st: &State, sender: &str, key: &str, sent: (&str, &str, &str)) -> Result<Option<Shown>> {
-    let (sent_to, kind, summary) = sent;
-    let same = |m: &&Value| m["request"] == key && m["from"] == sender;
-    let check = |m: &Value| {
-        if m["kind"] == kind && display(m.get("summary")).starts_with(summary) {
-            return Ok(());
-        }
+    let (sent_to, kind, body) = sent;
+    let used = |m: &&Value| m["request"] == key && m["from"] == sender;
+    let other = |m: &Value| {
         Err(format!(
-            "--request {key} was used for message {}, which says something else; use another key",
+            "--request {key} was used for message {}, which is a different one; use another key",
             display(m.get("id"))
         ))
     };
-    if let Some(m) = st.list(Collection::Messages).iter().find(same) {
-        check(m)?;
-        let name = display(m.get("to"));
-        let to = st
-            .list(Collection::Threads)
-            .iter()
-            .find(|t| display(t.get("name")) == name);
+    if let Some(m) = st.list(Collection::Messages).iter().find(used) {
+        let to = roster_thread(st, sent_to)?;
+        let text = display(m.get("text"));
+        let same_body = text
+            .split_once("\n\n")
+            .is_some_and(|(_, b)| b.strip_suffix('\n') == Some(strip(body)));
+        if m["to"] != to["name"] || m["kind"] != kind || !same_body {
+            return other(m);
+        }
         let (mut shown, code) = if m["delivered"] == false {
-            not_yet(m, to, sent_to)
+            not_yet(m, Some(&to), sent_to)
         } else {
             (
                 json!({"id": m["id"], "to": sent_to, "delivered": true, "route": m["route"]}),
@@ -439,10 +439,13 @@ fn already(st: &State, sender: &str, key: &str, sent: (&str, &str, &str)) -> Res
         shown["repeat"] = true.into();
         return Ok(Some((Some(shown), code, None)));
     }
-    let Some(i) = st.list(Collection::Inbox).iter().find(same) else {
+    let Some(i) = st.list(Collection::Inbox).iter().find(used) else {
         return Ok(None);
     };
-    check(i)?;
+    let to = roster_thread(st, sent_to)?;
+    if to["tier"] != "central" || i["kind"] != kind || i["text"] != strip(body) {
+        return other(i);
+    }
     let shown =
         json!({"id": i["id"], "to": sent_to, "inbox": true, "woke": i["woke"], "repeat": true});
     Ok(Some((Some(shown), ExitCode::SUCCESS, None)))
@@ -506,9 +509,7 @@ pub(super) fn run(ctx: &Ctx, who: &Actor, a: Args) -> Result<ExitCode> {
     let reference = a.reference.clone().map_or(Value::Null, Value::String);
     let decided = |st: &mut State| -> Result<Decided> {
         if let Some(k) = &request {
-            if let Some(shown) =
-                already(st, &sender, k, (&a.to, &a.kind, &first_line(&body, 120)?))?
-            {
+            if let Some(shown) = already(st, &sender, k, (&a.to, &a.kind, &body))? {
                 return Ok(Decided::Done(shown, Vec::new()));
             }
         }

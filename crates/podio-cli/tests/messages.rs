@@ -1086,6 +1086,15 @@ exit 1
         assert_eq!(e.arrived(), 1);
         let o = send(&again, &key, "boss", "request", "something else");
         assert!(!o.status.success());
+        let o = send(&again, &key, "boss", "request", "hi\nand more");
+        assert!(
+            !o.status.success(),
+            "the same first line isn't the same message"
+        );
+        let o = send(&again, &key, "web", "request", "hi");
+        assert!(!o.status.success());
+        assert!(String::from_utf8_lossy(&o.stderr).contains("use another key"));
+        assert_eq!(e.arrived(), 1);
         let quiet = ["--request", "q1"];
         send(&[], &quiet, "boss", "fyi", "note");
         let v = json_of(&send(&[], &quiet, "boss", "fyi", "note"));
@@ -1094,6 +1103,7 @@ exit 1
             (&json!(true), &json!(true)),
             "{v}"
         );
+        assert!(!send(&[], &quiet, "web", "fyi", "note").status.success());
         let store = e.root.store();
         assert_eq!(store.list(Collection::Inbox).unwrap().len(), 2);
         assert_eq!(store.list(Collection::Messages).unwrap().len(), 1);
