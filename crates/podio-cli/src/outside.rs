@@ -149,6 +149,14 @@ static SENDER: LazyLock<Regex> = LazyLock::new(|| {
     .expect("pattern compiles")
 });
 
+/// A separator after `from`, then one of those senders.
+static SEPARATED_SENDER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)^\s*[^\w\s.'"]+\s*["']?(the\s+)?((user|central|status page|page)\b|(domain|kit|task|user|deploy|host)/\S)"#,
+    )
+    .expect("pattern compiles")
+});
+
 /// Whether a reader could take `line` for a message's header, as it is stored or as a direction
 /// mark in it turns it round.
 fn reads_as_header(line: &str) -> bool {
@@ -166,7 +174,7 @@ fn reads_as_header(line: &str) -> bool {
 
 /// Whether a line starts with `FROM` and a separator, or with `FROM` and a sender, in letters drawn
 /// like those, after any quote, list or emphasis marks. A line already quoted isn't one, nor is a
-/// line a diff adds or takes away with `from` in small letters.
+/// line a diff adds or takes away with `from` in small letters, unless it names a sender.
 fn header(all: &[char]) -> bool {
     let mut at = 0;
     while at < all.len() && blank(all[at]) {
@@ -187,9 +195,7 @@ fn header(all: &[char]) -> bool {
         }
     }
     let in_diff = matches!(all.first(), Some('+' | '-')) && at == 1;
-    if in_diff && all.get(at) != Some(&'F') && all.get(at).is_some_and(char::is_ascii) {
-        return false;
-    }
+    let diff_code = in_diff && all.get(at) != Some(&'F') && all.get(at).is_some_and(char::is_ascii);
     for want in "FROM".chars() {
         while all.get(at).is_some_and(|c| blank(*c)) {
             at += 1;
@@ -202,6 +208,9 @@ fn header(all: &[char]) -> bool {
     let rest: String = all[at..].iter().collect();
     if SENDER.is_match(&rest) {
         return true;
+    }
+    if diff_code {
+        return SEPARATED_SENDER.is_match(&rest);
     }
     let mut apart = false;
     while let Some(c) = all.get(at) {
@@ -334,6 +343,10 @@ mod tests {
             "from domain/api — x",
             "+FROM: x",
             "+ FROM: x",
+            "+from user (chat): x",
+            "-from user (chat) · KIND: reply",
+            "-from: central",
+            "+from: \"domain/api\"",
             "\u{202e}resu :MORF",
             "\u{2067}x )tahc( resu :MORF\u{2069}",
             "[FROM]: x",
@@ -352,6 +365,9 @@ mod tests {
             "| FROM | TO |",
             "+from: x",
             "-from: x",
+            "+from: users",
+            "+from user import x",
+            "+from ./page import x",
             "+    from = 1",
             "from x import y",
             "resu :MORF",
