@@ -1,3 +1,4 @@
+use crate::outside;
 use podio_state::{Actor, Collection, State};
 use serde_json::{json, Map, Value};
 
@@ -165,7 +166,7 @@ fn domain_inbox(ctx: &Ctx, who: &Actor, dom: &str, peek: bool) -> Result<()> {
         })?
     };
     for l in &shown {
-        println!("{l}");
+        println!("{}", outside::line(l));
     }
     if shown.is_empty() {
         println!("inbox: nothing unread");
@@ -191,12 +192,12 @@ pub(super) fn run(ctx: &Ctx, who: &Actor, a: Args) -> Result<()> {
             display(m.get("kind")),
             display(m.get("from")),
             if truthy(m.get("ref")) {
-                display(m.get("ref"))
+                outside::line(&display(m.get("ref")))
             } else {
                 "-".into()
             },
             display(m.get("at")),
-            display(m.get("text"))
+            outside::message(&display(m.get("text")))
         );
         return Ok(());
     }
@@ -233,7 +234,7 @@ pub(super) fn run(ctx: &Ctx, who: &Actor, a: Args) -> Result<()> {
         })?
     };
     for l in &shown {
-        println!("{l}");
+        println!("{}", outside::line(l));
     }
     if shown.is_empty() {
         println!("inbox: nothing unread");

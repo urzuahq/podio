@@ -76,13 +76,13 @@ pub(super) fn learn(a: Learn, ctx: &Ctx) -> Res {
         for x in &lessons {
             let pr = text(x, "pr")
                 .filter(|p| !p.is_empty())
-                .map_or(String::new(), |p| format!(" ({p})"));
+                .map_or(String::new(), |p| format!(" ({})", crate::outside::line(p)));
             let at: String = text(x, "at").unwrap_or("").chars().take(10).collect();
             println!(
                 "#{} {at} [{}]{pr} {}",
                 x["id"],
-                text(x, "topic").unwrap_or(""),
-                text(x, "text").unwrap_or("")
+                crate::outside::line(text(x, "topic").unwrap_or("")),
+                crate::outside::line(text(x, "text").unwrap_or(""))
             );
         }
         return Ok(());

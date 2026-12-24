@@ -1,3 +1,4 @@
+use crate::outside;
 use serde_json::{json, Value};
 
 use super::clock;
@@ -67,7 +68,7 @@ pub(super) fn run(a: Args, ctx: &Ctx) -> Res {
     }
     let width = usize::try_from(a.width).unwrap_or(0);
     for e in rows {
-        let payload = dumps(&e.payload);
+        let payload = outside::json(&dumps(&e.payload));
         let payload = if payload.chars().count() <= width {
             payload
         } else {
@@ -80,7 +81,7 @@ pub(super) fn run(a: Args, ctx: &Ctx) -> Res {
             e.ts,
             e.actor,
             e.kind,
-            e.key.as_deref().filter(|k| !k.is_empty()).unwrap_or("-"),
+            outside::line(e.key.as_deref().filter(|k| !k.is_empty()).unwrap_or("-")),
             payload
         );
     }

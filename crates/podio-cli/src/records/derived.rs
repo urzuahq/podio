@@ -630,7 +630,7 @@ fn auto_headline(
         };
         return format!(
             "{}{more}",
-            sentence(&format!("Urgent: {}", py(u.get("title"))))
+            sentence(&format!("Urgent: {}", one_line(&py(u.get("title")), 200)))
         );
     }
     if let Some(first) = decisions.first() {
@@ -646,7 +646,7 @@ fn auto_headline(
                 "{n} decision{} need{} you. First: {}",
                 if n > 1 { "s" } else { "" },
                 if n > 1 { "" } else { "s" },
-                py(first.get("title"))
+                one_line(&py(first.get("title")), 200)
             ))
         );
     }

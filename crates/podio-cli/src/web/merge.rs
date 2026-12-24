@@ -20,7 +20,7 @@ use super::auth::{StepUp, STEP_UP_AUTH};
 use super::merge_gh::{self as gh, Handoff, Req, MERGE_URL, SHA40};
 use super::App;
 use crate::machine::security;
-use crate::outside::{quote, quote_all};
+use crate::outside::{quote, quote_all, quote_some};
 use crate::records::clock;
 use crate::records::common::{is_set, now, obj, py_str, text};
 use crate::records::derive::{todo_open, waits_on};
@@ -2439,7 +2439,7 @@ fn tell_late(
     let why = if waits.is_empty() {
         "GitHub gives no reason".to_string()
     } else {
-        format!("it waits on {}", quote_all(waits))
+        format!("it waits on {}", quote_some(waits))
     };
     log_event(
         app,
@@ -2533,7 +2533,7 @@ fn nudge_held(
         &mt.url,
         &json!({"todo": t["id"], "head": mt.head, "error": why}),
     );
-    let why_said = why.replacen(&names.join(", "), &quote_all(&names), 1);
+    let why_said = why.replacen(&names.join(", "), &quote_some(&names), 1);
     let note = Note {
         kind: "fyi",
         reference: format!("task {id}"),
