@@ -14,14 +14,28 @@ use crate::outside::{self, quote};
 use crate::prompt::defang;
 use crate::records::clock;
 use crate::records::common::{is_set, now, py_str, text};
-use crate::records::derive::todo_open;
+use crate::records::derive::{todo_open, waits_on};
 
 /// What podio or GitHub still finishes for a tap.
 const KEPT: [&str; 4] = ["queued", "auto", "awaiting", "rate_limited"];
 /// How old a reset by `podio ready` may be and still be news.
-const RESET_NEWS: i64 = 3600;
+const RESET_NEWS: i64 = 24 * 3600;
 /// How long GitHub may leave a card unread before its owner hears of it.
-const OUTAGE: i64 = 20 * 60;
+fn outage_after() -> i64 {
+    seconds("PODIO_TEST_OUTAGE", 20 * 60)
+}
+/// How long a kept approval may wait on checks or on GitHub after the tap, whatever else is counted.
+pub(super) const LAST: i64 = 24 * 3600;
+
+/// `normal`, or what a debug build's tests set in `var`.
+pub(super) fn seconds(var: &str, normal: i64) -> i64 {
+    if cfg!(debug_assertions) {
+        if let Some(n) = std::env::var(var).ok().and_then(|v| v.parse().ok()) {
+            return n;
+        }
+    }
+    normal
+}
 
 /// Why a tap came to nothing. It is set where that is found out and kept beside the words for it
 /// (`cause`), and it alone decides whose move it is.
@@ -44,6 +58,10 @@ pub(super) enum Cause {
     Limit,
     /// GitHub gave no answer.
     Unread,
+    /// GitHub answered that the PR isn't there, or that podio's login may not read it.
+    NoAccess,
+    /// It waited a day, for whatever reason.
+    Expired,
     /// The approval went through and the rest didn't.
     Partial,
     Gate,
@@ -51,7 +69,7 @@ pub(super) enum Cause {
 }
 
 impl Cause {
-    const ALL: [Cause; 17] = [
+    const ALL: [Cause; 19] = [
         Cause::Changed,
         Cause::SignIn,
         Cause::Reviews,
@@ -66,6 +84,8 @@ impl Cause {
         Cause::AutoOff,
         Cause::Limit,
         Cause::Unread,
+        Cause::NoAccess,
+        Cause::Expired,
         Cause::Partial,
         Cause::Gate,
         Cause::Held,
@@ -87,6 +107,8 @@ impl Cause {
             Cause::AutoOff => "auto-off",
             Cause::Limit => "limit",
             Cause::Unread => "unread",
+            Cause::NoAccess => "no-access",
+            Cause::Expired => "expired",
             Cause::Partial => "partial",
             Cause::Gate => "gate",
             Cause::Held => "held",
@@ -133,6 +155,8 @@ impl Cause {
             ),
             Cause::AutoOff => "If nobody meant to turn it off, the user can tap again on the card.".into(),
             Cause::Limit | Cause::Unread => "There is nothing to fix in the PR, and don't push for this: the user can tap again on the card.".into(),
+            Cause::NoAccess => "It is yours to look into: GitHub answered that the PR is gone or that podio's login may not read it. Pushing doesn't help; once podio can read it, the user can tap again on the card.".into(),
+            Cause::Expired => "It is yours: find out what held it up for a day, and fix that. The same version is still good, and the card asks the user again.".into(),
             Cause::Partial => "The approval stands on GitHub and nothing is queued: look what stopped the merge; the user can tap again on the card.".into(),
             Cause::Gate => "It is yours: answer the gate, then the user can tap again on the card.".into(),
             Cause::Held => "Once the hold or order is met, the user can tap again on the card.".into(),
@@ -153,6 +177,59 @@ pub(super) fn failed(entry: &Value, cause: Option<Cause>, why: &str) -> Value {
         }
     }
     e
+}
+
+/// How an older podio marked an approval a hold refused. It told nobody, and it means the approval
+/// waits, so the watch takes it back.
+const REFUSED_HELD: &str = "merge refused after approval: held: ";
+
+/// Whether a kept entry an older podio wrote only waits out a hold.
+pub(super) fn waits_out_hold(entry: &Value) -> bool {
+    !is_set(entry.get("cause"))
+        && !is_set(entry.get("told"))
+        && text(entry, "failed").is_some_and(|f| f.starts_with(REFUSED_HELD))
+}
+
+/// Whether a kept entry ended: it failed, and the card or a message said so. Only a new tap goes on
+/// from there, whatever the words of the failure.
+pub(super) fn over(entry: &Value) -> bool {
+    is_set(entry.get("failed")) && !waits_out_hold(entry)
+}
+
+/// Whether a write of the watch's would bring back a kept entry that is over, or say it ended for
+/// something else than was told.
+fn reopens(before: &Value, after: &Value) -> bool {
+    KEPT.iter().any(|k| {
+        let (was, is) = (&before[*k], &after[*k]);
+        over(was) && ["failed", "cause"].iter().any(|f| was[*f] != is[*f])
+    })
+}
+
+/// Puts the whole todo back as it was `before` a write of the watch's that `reopens` something; true
+/// when it did, and nothing of that write is left.
+pub(super) fn put_back(t: &mut Value, before: &Value) -> bool {
+    let refused = reopens(&before["merge"], &t["merge"]);
+    if refused {
+        *t = before.clone();
+    }
+    refused
+}
+
+/// The kept entries of a card that are over at its head and that podio itself, not GitHub, waited on.
+pub(super) fn over_here(m: &Value) -> Option<&Value> {
+    ["awaiting", "rate_limited"]
+        .iter()
+        .map(|k| &m[*k])
+        .find(|e| over(e) && e["head"] == m["head"])
+}
+
+/// Whether a tap kept for the card at its head is over, with nothing tapped since.
+pub(super) fn over_at_head(m: &Value) -> bool {
+    let at_head = KEPT.iter().map(|k| &m[*k]);
+    let mut kept = at_head
+        .filter(|e| e.is_object() && e["head"] == m["head"])
+        .peekable();
+    kept.peek().is_some() && kept.all(over)
 }
 
 fn live(entry: &Value) -> bool {
@@ -359,6 +436,46 @@ fn tell_owner(st: &mut State, owner: Option<&str>, m: &Said) -> String {
     }
 }
 
+/// The live entries of open tasks that podio itself, not GitHub, waits on and that waited a day since
+/// the tap: the todo's id and the entry's name. A stacked PR, and one a hold or an order stops, may
+/// wait longer; their day starts when that is over.
+pub(super) fn expired(st: &State) -> Vec<(String, &'static str)> {
+    let mut out = Vec::new();
+    for t in st.list(Collection::Todos).iter().filter(|t| todo_open(t)) {
+        let m = &t["merge"];
+        let url = text(m, "url").unwrap_or_default();
+        for (k, since) in [("awaiting", "approved_at"), ("rate_limited", "at")] {
+            let e = &m[k];
+            if !live(e) || is_set(e.get("stacked")) || is_set(e.get("held")) {
+                continue;
+            }
+            let tap = text(e, "tapped_at").or_else(|| text(e, since));
+            let waited = tap.and_then(clock::parse).map(|at| clock::now_secs() - at);
+            if waited.is_some_and(|w| w > LAST) && waits_on(st, url, clock::now_secs()).is_empty() {
+                out.push((py_str(t.get("id")), k));
+            }
+        }
+    }
+    out
+}
+
+/// Runs `f` on every live entry GitHub gave no answer about; true when it changed one.
+pub(super) fn each_unread(st: &mut State, mut f: impl FnMut(&mut Value) -> bool) -> bool {
+    let mut changed = false;
+    for t in st.list_mut(Collection::Todos) {
+        if !todo_open(t) {
+            continue;
+        }
+        for k in KEPT {
+            let e = t.get_mut("merge").and_then(|m| m.get_mut(k));
+            if let Some(e) = e.filter(|e| live(e) && is_set(e.get("unread_at"))) {
+                changed |= f(e);
+            }
+        }
+    }
+    changed
+}
+
 /// The kept entries GitHub gave no answer about that nobody was told of: the todo's place, the
 /// entry's name, and for how long.
 fn unanswered(st: &State) -> Vec<(usize, &'static str, i64)> {
@@ -378,7 +495,9 @@ fn unanswered(st: &State) -> Vec<(usize, &'static str, i64)> {
 }
 
 pub(super) fn outage_due(st: &State) -> bool {
-    unanswered(st).iter().any(|(_, _, secs)| *secs > OUTAGE)
+    unanswered(st)
+        .iter()
+        .any(|(_, _, secs)| *secs > outage_after())
 }
 
 /// Tells of GitHub giving no answer, once for all the cards it holds up: each owner of theirs, and
@@ -387,7 +506,7 @@ pub(super) fn tell_outage(st: &mut State) {
     if !outage_due(st) {
         return;
     }
-    let mut lines: Vec<(Option<String>, String)> = Vec::new();
+    let mut lines: Vec<(Option<String>, &'static str, String)> = Vec::new();
     for (i, k, _) in unanswered(st) {
         let t = &mut st.list_mut(Collection::Todos)[i];
         t["merge"][k]["outage_told"] = json!(now());
@@ -396,31 +515,43 @@ pub(super) fn tell_outage(st: &mut State) {
             py_str(t.get("id")),
             py_str(t["merge"].get("url"))
         );
-        lines.push((owner_of(t).map(str::to_string), line));
+        lines.push((owner_of(t).map(str::to_string), k, line));
     }
-    let said = |lines: &[&str]| {
+    let said = |of: &[(&'static str, &str)]| {
+        let names: Vec<&str> = of.iter().map(|(_, l)| *l).collect();
+        // GitHub finishes a queued or auto-merged PR by itself; podio drops only what it waits on.
+        let held = |k: &str| matches!(k, "queued" | "auto");
+        let mut then = String::new();
+        if of.iter().any(|(k, _)| !held(k)) {
+            then.push_str(" An approval podio waits on is dropped once GitHub has given no answer for 3 hours, and its card asks the user again.");
+        }
+        if of.iter().any(|(k, _)| held(k)) {
+            then.push_str(
+                " One in GitHub's merge queue or on auto-merge stays there, and GitHub merges it by itself.",
+            );
+        }
         Said {
-        reference: "GitHub".into(),
-        summary: format!(
-            "GitHub hasn't answered podio about {} PR(s) the user approved",
-            lines.len()
-        ),
-        body: format!(
-            "GitHub hasn't answered podio for over {} minutes about these PRs the user approved, so they can't merge yet:\n\n{}\n\npodio keeps trying; there is nothing to fix and nothing to push. An approval still unread 3 hours after it was given is dropped, and its card asks the user again. podio says this once.",
-            OUTAGE / 60,
-            lines.join("\n")
-        ),
-    }
+            reference: "GitHub".into(),
+            summary: format!(
+                "GitHub hasn't answered podio about {} PR(s) the user approved",
+                of.len()
+            ),
+            body: format!(
+                "GitHub hasn't answered podio for over {} minutes about these PRs the user approved, so podio can't tell how they stand:\n\n{}\n\npodio keeps trying; there is nothing to fix and nothing to push.{then} podio says this once.",
+                outage_after() / 60,
+                names.join("\n")
+            ),
+        }
     };
-    let mut by: BTreeMap<Option<String>, Vec<&str>> = BTreeMap::new();
-    for (owner, line) in &lines {
-        by.entry(owner.clone()).or_default().push(line);
+    let mut by: BTreeMap<Option<String>, Vec<(&'static str, &str)>> = BTreeMap::new();
+    for (owner, k, line) in &lines {
+        by.entry(owner.clone()).or_default().push((k, line));
     }
     let mut tail = String::new();
     for (owner, mine) in &by {
         tail.push_str(&tell_owner(st, owner.as_deref(), &said(mine)));
     }
-    let all: Vec<&str> = lines.iter().map(|(_, l)| l.as_str()).collect();
+    let all: Vec<(&'static str, &str)> = lines.iter().map(|(_, k, l)| (*k, l.as_str())).collect();
     tell_central(st, &said(&all).to("central", &tail));
 }
 
@@ -524,6 +655,48 @@ mod tests {
     }
 
     #[test]
+    fn nothing_the_watch_writes_brings_back_an_entry_that_is_over() {
+        for kind in KEPT {
+            let ended = json!({kind: failed(&kept(), Some(Cause::Checks), "red")});
+            assert!(over(&ended[kind]), "{kind}");
+            let older = json!({kind: {"failed": "still computing"}});
+            assert!(
+                reopens(&older, &json!({kind: kept()})),
+                "{kind}, an older podio's"
+            );
+            assert!(reopens(&ended, &json!({kind: kept()})), "{kind}");
+            assert!(reopens(&ended, &json!({})), "{kind}, taken off");
+            let otherwise = json!({kind: failed(&ended[kind], Some(Cause::Changed), "red")});
+            assert!(reopens(&ended, &otherwise), "{kind}, for another cause");
+            assert!(!reopens(&ended, &ended), "{kind}, as it was");
+            assert!(!reopens(&json!({kind: kept()}), &json!({})), "{kind}, live");
+        }
+        let held = json!({"failed": "merge refused after approval: held: a hold"});
+        assert!(!over(&held), "an older podio's hold");
+        let told = failed(
+            &kept(),
+            Some(Cause::Held),
+            "merge refused after approval: held: a hold",
+        );
+        assert!(over(&told), "the same words, told");
+    }
+
+    #[test]
+    fn a_refused_write_leaves_nothing_of_itself() {
+        let before = json!({"id": 1, "notes": [], "merge":
+            {"awaiting": failed(&kept(), Some(Cause::Checks), "red")}});
+        let mut t = before.clone();
+        t["done_at"] = json!("t");
+        t["notes"] = json!([{"text": "n"}]);
+        t["merge"]["awaiting"] = kept();
+        assert!(put_back(&mut t, &before));
+        assert_eq!(t, before);
+        t["notes"] = json!([{"text": "n"}]);
+        assert!(!put_back(&mut t, &before));
+        assert_eq!(t["notes"][0]["text"], "n");
+    }
+
+    #[test]
     fn whose_move_it_is_follows_the_cause_and_never_the_words() {
         let words = "e2e / confirm-deploy tap again: head moved, the PR is closed, GitHub limit";
         for cause in Cause::ALL {
@@ -594,6 +767,37 @@ mod tests {
             change(&mut st, retry);
             let sent = change(&mut st, |m| end(m, "awaiting", cause, why));
             assert_eq!(sent.len(), n, "{cause:?} {why}: {sent:?}");
+        }
+    }
+
+    #[test]
+    fn an_outage_says_what_happens_to_each_kind_of_card() {
+        for (kind, dropped, by_itself) in [
+            ("awaiting", true, false),
+            ("rate_limited", true, false),
+            ("queued", false, true),
+            ("auto", false, true),
+        ] {
+            let mut st = store("api", &json!({kind: kept()}));
+            let at = clock::iso(clock::now_secs() - 30 * 60);
+            st.list_mut(Collection::Todos)[0]["merge"][kind]["unread_at"] = json!(at);
+            tell_outage(&mut st);
+            let said = py_str(st.list(Collection::Messages)[0].get("text"));
+            assert_eq!(said.contains("is dropped"), dropped, "{kind}: {said}");
+            assert_eq!(
+                said.contains("merges it by itself"),
+                by_itself,
+                "{kind}: {said}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_reset_is_news_for_a_day() {
+        for (hours, news) in [(0, true), (5, true), (30, false)] {
+            let at = clock::iso(clock::now_secs() - hours * 3600);
+            let t = json!({"merge": {"reset": {"head": "a", "at": at}}});
+            assert_eq!(reset_untold(&t), news, "{hours}");
         }
     }
 

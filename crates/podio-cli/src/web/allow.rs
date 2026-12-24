@@ -211,6 +211,7 @@ pub(super) fn watch(app: &App, did: &mut Vec<Value>) {
             || !is_set(m.get("approve_only"))
             || c["override_ok"] != true
             || merge::rate_held(m).is_some()
+            || super::fell::over_at_head(m)
             || is_set(c.get("waits_on"))
         {
             continue;
