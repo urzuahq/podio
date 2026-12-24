@@ -155,6 +155,13 @@ pub(super) fn run(sys: &dyn Sys, _ctx: &Ctx) -> Result<(), Exit> {
             .run(&Call::new(&["gh", "auth", "status"]))
             .is_ok_and(|x| x.ok());
     r.check("gh signed in", gh, "gh auth login");
+    let agent_git = super::security::setting(super::agent_git::SETTING, None);
+    if let Some((name, fix)) = super::agent_git::check(sys, agent_git.as_str().unwrap_or_default())
+    {
+        r.check(&name, fix.is_none(), fix.as_deref().unwrap_or_default());
+    }
+    let unchecked = super::agent_git::unchecked(agent_git.as_str().unwrap_or_default());
+    r.notes.extend(unchecked.map(|n| json!(n)));
     let node = super::which("node", &[]).is_some()
         || std::fs::read_dir(home.join(".nvm/versions/node"))
             .into_iter()

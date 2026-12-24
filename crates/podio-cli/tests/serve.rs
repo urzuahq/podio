@@ -11628,12 +11628,17 @@ fn an_approval_outlives_github_not_answering() {
     if windowless() {
         return;
     }
-    for (call, what) in [("pr+view", "read"), ("pr+merge", "merge")] {
+    for (call, what, hours) in [
+        ("pr+view", "read", 1),
+        ("pr+merge", "merge", 1),
+        ("pr+view", "read, long after the approval", 4),
+        ("pr+merge", "merge, long after the approval", 4),
+    ] {
         let e = Env::new();
         e.thread("central", "central", "here");
         e.thread("api", "domain", "here");
         github_pr(&e, HEAD, "APPROVED", true);
-        let kept = json!({"by": ME, "head": HEAD, "approved_at": utc_ago(1), "via": "watch",
+        let kept = json!({"by": ME, "head": HEAD, "approved_at": utc_ago(hours), "via": "watch",
             "url": PR7, "class": "standard", "clears": []});
         let id = merge_todo(&e, 7, HEAD, "standard", &json!({"awaiting": kept}));
         limit(&e, call, "gh: Bad Gateway (HTTP 502)", "");
@@ -11658,4 +11663,589 @@ fn an_approval_outlives_github_not_answering() {
         );
         assert!(!e.messages().iter().any(|m| m["to"] == "central"));
     }
+}
+
+#[test]
+fn only_time_without_an_answer_ends_an_approval_github_doesnt_answer_about() {
+    if windowless() {
+        return;
+    }
+    // Since when there was no answer, and the last try that got none.
+    for (kind, last, ends) in [
+        ("awaiting", 4, false),
+        ("awaiting", 0, true),
+        ("rate_limited", 4, false),
+        ("rate_limited", 0, true),
+    ] {
+        let e = Env::new();
+        github_pr(&e, HEAD, "APPROVED", true);
+        let kept = json!({"by": ME, "head": HEAD, "approved_at": utc_ago(5), "at": utc_ago(5),
+            "via": "watch", "url": PR7, "class": "standard", "clears": [], "auth": "passkey",
+            "action": "merge", "retry_at": utc_ago(1), "attempts": 1,
+            "unread_at": utc_ago(4), "unread_last": utc_ago(last)});
+        let id = merge_todo(&e, 7, HEAD, "standard", &json!({kind: kept}));
+        limit(&e, "pr+view", "gh: Bad Gateway (HTTP 502)", "");
+        let now = || todo_of(&e, id)["merge"][kind].clone();
+        let since = now()["unread_at"].clone();
+        let _s = e.serve_with(Stdio::inherit(), &[("PODIO_MERGE_WATCH_EVERY", "1")]);
+        if ends {
+            assert!(
+                eventually(|| now()["failed"].is_string()),
+                "{kind}: {}",
+                now()
+            );
+            assert_eq!(now()["cause"], "unread", "{kind}: {}", now());
+            continue;
+        }
+        assert!(
+            eventually(|| now()["unread_at"] != since),
+            "{kind}: {}",
+            now()
+        );
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(now()["failed"].is_null(), "{kind}: {}", now());
+    }
+}
+
+#[test]
+fn a_pr_github_wont_show_is_an_answer_and_says_what_github_said() {
+    if windowless() {
+        return;
+    }
+    let gone = "GraphQL: Could not resolve to a PullRequest with the number of 7. (repository.pullRequest)";
+    let closed = "GraphQL: Resource not accessible by integration (repository.pullRequest)";
+    for said in [gone, closed, "gh: Not Found (HTTP 404)"] {
+        for kind in ["awaiting", "auto"] {
+            let e = Env::new();
+            e.thread("central", "central", "here");
+            e.thread("api", "domain", "here");
+            github_pr(&e, HEAD, "APPROVED", false);
+            let kept = json!({"by": ME, "head": HEAD, "approved_at": utc_ago(1), "at": utc_ago(1),
+                "via": "watch", "url": PR7, "class": "standard", "clears": [],
+                "unread_at": minutes_ago(10), "unread_last": utc_ago(0)});
+            let id = merge_todo(&e, 7, HEAD, "standard", &json!({kind: kept}));
+            limit(&e, "pr+view", said, "");
+            limit(&e, "api+graphql", said, "");
+            let env = [("PODIO_MERGE_WATCH_EVERY", "1"), ("PODIO_RETRY_EVERY", "1")];
+            let _s = e.serve_with(Stdio::inherit(), &env);
+            assert!(eventually(|| !e.messages().is_empty()), "{kind}, {said}");
+            std::thread::sleep(Duration::from_secs(3));
+            let all = e.messages();
+            let to_owner = all.iter().filter(|m| m["to"] == "api").count();
+            assert_eq!(to_owner, 1, "{kind}, {said}: {all:?}");
+            for m in &all {
+                let text = m["text"].as_str().unwrap();
+                assert!(text.contains(said), "{kind}: {text}");
+                assert!(!text.contains("nothing to fix"), "{kind}: {text}");
+            }
+            let entry = todo_of(&e, id)["merge"][kind].clone();
+            assert!(
+                entry["unread_at"].is_null() || kind == "awaiting",
+                "{entry}"
+            );
+            assert_eq!(entry["failed"].is_string(), kind == "awaiting", "{entry}");
+        }
+    }
+}
+
+#[test]
+fn a_pass_that_read_the_old_card_leaves_a_re_pinned_one_alone() {
+    if windowless() {
+        return;
+    }
+    let e = Env::new();
+    e.thread("central", "central", "here");
+    e.thread("api", "domain", "here");
+    let new = "b".repeat(40);
+    let stop = barrier(&e);
+    github_pr(&e, HEAD, "APPROVED", false);
+    checks_red(&e, &["ci"]);
+    let kept = json!({"by": ME, "head": HEAD, "approved_at": minutes_ago(5), "via": "watch",
+        "url": PR7, "class": "standard", "clears": []});
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({"awaiting": kept}));
+    let env = [("PODIO_MERGE_WATCH_EVERY", "1"), ("PODIO_RETRY_EVERY", "1")];
+    let (s, _a) = signed_in_with(&e, &env);
+    // The page has read the PR for its card, so the next to read it is the watch.
+    checked_card(&s, &format!("todo:{id}"));
+    fs::copy(&stop, e.dir.join("gh/hook.pr+view")).unwrap();
+    assert!(eventually(|| e.dir.join("at").exists()));
+    e.edit(|st| {
+        let m = first_merge(st);
+        m["head"] = json!(new);
+        m["reset"] = json!({"by": ME, "head": HEAD, "approved_at": utc_ago(0), "at": utc_ago(0)});
+        m.as_object_mut().unwrap().remove("awaiting");
+    });
+    fs::write(e.dir.join("go"), "").unwrap();
+    assert!(eventually(|| !e.inbox().is_empty()));
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(e.inbox().len(), 1, "{:?}", e.inbox());
+    assert!(e.messages().is_empty(), "{:?}", e.messages());
+    assert!(todo_of(&e, id)["merge"]["awaiting"].is_null());
+}
+
+fn minutes_ago(mins: i64) -> String {
+    let when = format!("-{mins} minutes");
+    let args = ["-u", "-d", &when, "+%Y-%m-%dT%H:%M:%S+00:00"];
+    let o = Command::new("date").args(args).output().unwrap();
+    String::from_utf8(o.stdout).unwrap().trim().to_string()
+}
+
+/// Every cause an entry can end for, and none, as an older podio left it.
+const CAUSES: [Option<&str>; 20] = [
+    None,
+    Some("changed"),
+    Some("sign-in"),
+    Some("reviews"),
+    Some("checks"),
+    Some("not-green"),
+    Some("conflicts"),
+    Some("refused"),
+    Some("closed"),
+    Some("moved"),
+    Some("base"),
+    Some("queue"),
+    Some("auto-off"),
+    Some("limit"),
+    Some("unread"),
+    Some("no-access"),
+    Some("expired"),
+    Some("partial"),
+    Some("gate"),
+    Some("held"),
+];
+
+#[test]
+fn an_approval_that_is_over_is_never_acted_on_without_a_tap() {
+    if windowless() {
+        return;
+    }
+    let e = Env::new();
+    github_pr(&e, HEAD, "APPROVED", false);
+    let words = [
+        "can't merge: can't read o/r's default branch: Not Found (HTTP 404)",
+        "can't merge: GitHub's reviews couldn't be read: Resource not accessible by integration",
+        "mergeable (GitHub still computing) still not green 3 hours after approval",
+        "merge refused after approval: checks red: checks running",
+        "GitHub rate limit (primary): not asked until 2026-12-10T00:00:00+00:00: spent",
+    ];
+    let mut planted = Vec::new();
+    let kinds = ["awaiting", "rate_limited", "queued", "auto"];
+    for (i, cause) in CAUSES.iter().enumerate() {
+        for (j, kind) in kinds.iter().enumerate() {
+            let n = 100 + i * kinds.len() + j;
+            let url = format!("https://github.com/o/r/pull/{n}");
+            let why = words[(i + j) % words.len()];
+            let mut kept = json!({"by": ME, "head": HEAD, "at": utc_ago(120),
+                "approved_at": utc_ago(120), "via": "watch", "url": url, "class": "standard",
+                "clears": [], "auth": "passkey", "action": "merge", "attempts": 1,
+                "retry_at": utc_ago(1), "failed": why});
+            if let Some(c) = cause {
+                kept["cause"] = json!(c);
+                kept["told"] = json!({"at": utc_ago(1), "cause": c, "why": why});
+            }
+            let id = merge_todo(&e, n as u64, HEAD, "standard", &json!({*kind: kept}));
+            planted.push((id, *kind, *cause, kept));
+        }
+    }
+    let (s, mut a) = signed_in_with(&e, &[("PODIO_MERGE_WATCH_EVERY", "1")]);
+    let (tapped, ..) = planted[0];
+    checked_card(&s, &format!("todo:{tapped}"));
+    std::thread::sleep(Duration::from_secs(5));
+    let calls = e.gh_calls();
+    for sent in ["pr merge", "event=APPROVE", "run rerun"] {
+        assert!(!calls.contains(sent), "{sent}");
+    }
+    let st = e.state();
+    for (id, kind, cause, kept) in &planted {
+        let mut todos = st.list(Collection::Todos).iter();
+        let t = todos.find(|t| t["id"] == *id).unwrap();
+        assert!(t["done_at"].is_null(), "{kind}, {cause:?}: {t}");
+        assert_eq!(&t["merge"][*kind], kept, "{kind}, {cause:?}");
+    }
+    assert!(e.messages().is_empty(), "{:?}", e.messages());
+
+    github_pr(&e, HEAD, "APPROVED", true);
+    let body = merge_body(&s, tapped, HEAD, false);
+    let r = s.post("/merge", s.step_up(&mut a, "/merge", &body));
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert!(todo_of(&e, tapped)["done_at"].is_string());
+}
+
+#[test]
+fn an_approval_that_ended_stays_so_once_github_answers() {
+    if windowless() {
+        return;
+    }
+    let e = Env::new();
+    e.thread("central", "central", "here");
+    e.thread("api", "domain", "here");
+    github_pr(&e, HEAD, "APPROVED", false);
+    let kept = json!({"by": ME, "head": HEAD, "approved_at": utc_ago(23), "via": "watch",
+        "url": PR7, "class": "standard", "clears": []});
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({"awaiting": kept}));
+    let said = "GraphQL: Resource not accessible by integration (repository.pullRequest)";
+    limit(&e, "api+graphql", said, "");
+    let env = [("PODIO_MERGE_WATCH_EVERY", "1"), ("PODIO_RETRY_EVERY", "1")];
+    let _s = e.serve_with(Stdio::inherit(), &env);
+    let aw = || todo_of(&e, id)["merge"]["awaiting"].clone();
+    assert!(eventually(|| aw()["failed"].is_string()), "{}", aw());
+    let ended = aw();
+    assert!(
+        ended["failed"]
+            .to_string()
+            .contains("reviews couldn't be read"),
+        "{ended}"
+    );
+    lift_limits(&e);
+    std::thread::sleep(Duration::from_secs(4));
+    assert_eq!(aw(), ended);
+    assert!(!e.gh_calls().contains("pr merge"), "{}", e.gh_calls());
+}
+
+#[test]
+fn a_pass_doesnt_merge_what_another_ended_meanwhile() {
+    if windowless() {
+        return;
+    }
+    let e = Env::new();
+    let stop = barrier(&e);
+    github_pr(&e, HEAD, "APPROVED", false);
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+    let env = [("PODIO_MERGE_WATCH_EVERY", "1")];
+    let (s, _a) = signed_in_with(&e, &env);
+    checked_card(&s, &format!("todo:{id}"));
+    fs::copy(&stop, e.dir.join("gh/hook.pr+view")).unwrap();
+    let kept = json!({"by": ME, "head": HEAD, "approved_at": utc_ago(0), "via": "watch",
+        "url": PR7, "class": "standard", "clears": []});
+    e.edit(|st| first_merge(st)["awaiting"] = kept);
+    assert!(eventually(|| e.dir.join("at").exists()));
+    e.edit(|st| {
+        let aw = &mut first_merge(st)["awaiting"];
+        aw["failed"] = json!("ci still red");
+        aw["cause"] = json!("checks");
+        aw["told"] = json!({"at": utc_ago(0), "cause": "checks", "why": "ci still red"});
+    });
+    fs::write(e.dir.join("go"), "").unwrap();
+    std::thread::sleep(Duration::from_secs(4));
+    assert!(!e.gh_calls().contains("pr merge"), "{}", e.gh_calls());
+    let aw = todo_of(&e, id)["merge"]["awaiting"].clone();
+    assert_eq!(aw["failed"], "ci still red", "{aw}");
+}
+
+#[test]
+fn an_always_allow_rule_leaves_an_approval_that_is_over_to_the_person() {
+    if windowless() {
+        return;
+    }
+    let e = Env::new();
+    github_pr(&e, HEAD, "REVIEW_REQUIRED", false);
+    let held = json!({"by": ME, "head": HEAD, "at": utc_ago(1), "action": "approve",
+        "url": PR7, "class": "standard", "clears": [], "auth": "passkey", "failed": "gave up",
+        "cause": "limit", "told": {"at": utc_ago(0), "cause": "limit", "why": "gave up"}});
+    let over = json!({"approve_only": true, "rate_limited": held});
+    let id = merge_todo(&e, 7, HEAD, "standard", &over);
+    let other = merge_todo(&e, 8, HEAD, "standard", &json!({"approve_only": true}));
+    let (s, mut a) = signed_in_with(&e, &[("PODIO_MERGE_WATCH_EVERY", "1")]);
+    allow_of(&s, other);
+    let rule = s.step_up(&mut a, "/security/set", &allow_body());
+    let r = s.post("/security/set", rule);
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert!(eventually(|| todo_of(&e, other)["done_at"].is_string()));
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(todo_of(&e, id)["done_at"].is_null(), "{}", todo_of(&e, id));
+}
+
+#[test]
+fn a_merge_by_hand_settles_a_task_whose_approval_is_over() {
+    if windowless() {
+        return;
+    }
+    for kind in ["awaiting", "rate_limited", "queued", "auto"] {
+        let e = Env::new();
+        github_pr(&e, HEAD, "APPROVED", false);
+        let kept = json!({"by": ME, "head": HEAD, "at": utc_ago(5), "approved_at": utc_ago(5),
+            "via": "watch", "url": PR7, "class": "standard", "clears": [], "action": "merge",
+            "failed": "ci still red", "cause": "checks",
+            "told": {"at": utc_ago(1), "cause": "checks", "why": "ci still red"}});
+        let id = merge_todo(&e, 7, HEAD, "standard", &json!({kind: kept}));
+        let _s = e.serve_with(Stdio::inherit(), &[("PODIO_MERGE_WATCH_EVERY", "1")]);
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(todo_of(&e, id)["done_at"].is_null(), "{kind}, not merged");
+        github_pr(&e, HEAD, "APPROVED", true);
+        let done = || todo_of(&e, id)["done_at"].is_string();
+        assert!(eventually(done), "{kind}: {}", todo_of(&e, id));
+        let logged = e.store().events(Some("merge.done"), 0).unwrap();
+        assert!(eventually(|| !e
+            .store()
+            .events(Some("merge.done"), 0)
+            .unwrap()
+            .is_empty()));
+        assert!(logged.len() <= 1, "{kind}: {logged:?}");
+        assert!(
+            !e.gh_calls().contains("pr merge"),
+            "{kind}: {}",
+            e.gh_calls()
+        );
+    }
+}
+
+#[test]
+fn a_default_branch_github_refused_ends_an_approval_for_good() {
+    if windowless() {
+        return;
+    }
+    for said in [
+        "gh: Not Found (HTTP 404)",
+        "gh: Resource not accessible by integration (HTTP 403)",
+    ] {
+        let e = Env::new();
+        e.thread("central", "central", "here");
+        e.thread("api", "domain", "here");
+        github_pr(&e, HEAD, "APPROVED", false);
+        let refused = e.dir.join("gh/limit.api+repos");
+        fs::create_dir_all(refused.join("o")).unwrap();
+        fs::write(refused.join("o/r"), said).unwrap();
+        let kept = json!({"by": ME, "head": HEAD, "approved_at": utc_ago(23), "via": "watch",
+            "url": PR7, "class": "standard", "clears": []});
+        let id = merge_todo(&e, 7, HEAD, "standard", &json!({"awaiting": kept}));
+        let env = [("PODIO_MERGE_WATCH_EVERY", "1"), ("PODIO_RETRY_EVERY", "1")];
+        let _s = e.serve_with(Stdio::inherit(), &env);
+        let aw = || todo_of(&e, id)["merge"]["awaiting"].clone();
+        assert!(
+            eventually(|| aw()["failed"].is_string()),
+            "{said}: {}",
+            aw()
+        );
+        let ended = aw();
+        assert_eq!(ended["cause"], "no-access", "{ended}");
+        assert!(
+            ended["failed"].to_string().contains("default branch"),
+            "{ended}"
+        );
+        assert!(eventually(|| e.messages().len() == 2), "{:?}", e.messages());
+
+        fs::remove_dir_all(&refused).unwrap();
+        std::thread::sleep(Duration::from_secs(4));
+        assert_eq!(aw(), ended, "{said}");
+        assert!(
+            !e.gh_calls().contains("pr merge"),
+            "{said}: {}",
+            e.gh_calls()
+        );
+        assert_eq!(e.messages().len(), 2, "{said}: {:?}", e.messages());
+    }
+}
+
+/// Makes the fake gh hang for a second and then fail, for as long as `gh/hang` is there.
+fn hanging_gh(e: &Env) {
+    let bin = e.dir.join("bin");
+    fs::rename(bin.join("gh"), bin.join("gh-answers")).unwrap();
+    let hang = e.dir.join("gh/hang").display().to_string();
+    let script = format!(
+        "#!/bin/sh\n[ -e {hang} ] && {{ sleep 1; echo 'gh: timed out' >&2; exit 1; }}\nexec {} \"$@\"\n",
+        bin.join("gh-answers").display()
+    );
+    fs::write(bin.join("gh"), script).unwrap();
+    fs::set_permissions(bin.join("gh"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(&hang, "").unwrap();
+}
+
+#[test]
+fn many_cards_waiting_on_a_github_that_hangs_are_told_of_once_and_end() {
+    if windowless() {
+        return;
+    }
+    let e = Env::new();
+    e.thread("central", "central", "here");
+    e.thread("api", "domain", "here");
+    github_pr(&e, HEAD, "APPROVED", false);
+    let mut ids = Vec::new();
+    for n in 100..112 {
+        let url = format!("https://github.com/o/r/pull/{n}");
+        let kept = json!({"by": ME, "head": HEAD, "approved_at": utc_ago(1), "via": "watch",
+            "url": url, "class": "standard", "clears": []});
+        ids.push(merge_todo(
+            &e,
+            n,
+            HEAD,
+            "standard",
+            &json!({"awaiting": kept}),
+        ));
+    }
+    hanging_gh(&e);
+    // One pass takes 12 seconds or more, twice the gap that starts the count again.
+    let env = [
+        ("PODIO_MERGE_WATCH_EVERY", "1"),
+        ("PODIO_RETRY_EVERY", "1"),
+        ("PODIO_TEST_UNREAD_GAP", "6"),
+        ("PODIO_TEST_OUTAGE", "18"),
+        ("PODIO_TEST_NO_ANSWER_LIMIT", "30"),
+    ];
+    let kept = || -> Vec<Value> {
+        let st = e.state();
+        let todos = st.list(Collection::Todos).iter();
+        todos.map(|t| t["merge"]["awaiting"].clone()).collect()
+    };
+    let s = e.serve_with(Stdio::inherit(), &env);
+    assert!(eventually(|| e.messages().len() == 2), "{:?}", kept());
+    for m in e.messages() {
+        let text = m["text"].as_str().unwrap();
+        assert_eq!(text.matches("- task ").count(), ids.len(), "{text}");
+    }
+    let since: Vec<Value> = kept().iter().map(|k| k["unread_at"].clone()).collect();
+    drop(s);
+    let _s = e.serve_with(Stdio::inherit(), &env);
+    let ended = || kept().iter().all(|k| k["cause"] == "unread");
+    assert!(eventually(ended), "{:?}", kept());
+    let still: Vec<Value> = kept().iter().map(|k| k["unread_at"].clone()).collect();
+    assert_eq!(still, since, "a short stop starts no count again");
+    assert_eq!(e.messages().len(), 2, "{:?}", e.messages());
+}
+
+#[test]
+fn a_kept_approval_ends_a_day_after_the_tap_whatever_is_counted() {
+    if windowless() {
+        return;
+    }
+    for (kind, hours, more, ends) in [
+        ("awaiting", 25, json!({}), true),
+        ("awaiting", 23, json!({}), false),
+        ("awaiting", 1, json!({"tapped_at": utc_ago(25)}), true),
+        ("rate_limited", 25, json!({}), true),
+        ("awaiting", 72, json!({"stacked": "lower"}), false),
+        ("awaiting", 72, json!({"held": ["a hold"]}), false),
+    ] {
+        let e = Env::new();
+        e.thread("central", "central", "here");
+        e.thread("api", "domain", "here");
+        github_pr(&e, HEAD, "APPROVED", false);
+        let mut kept = json!({"by": ME, "head": HEAD, "at": utc_ago(hours),
+            "approved_at": utc_ago(hours), "via": "watch", "url": PR7, "class": "standard",
+            "clears": [], "auth": "passkey", "action": "merge", "retry_at": utc_ago(0),
+            "unread_at": utc_ago(0), "unread_last": utc_ago(0)});
+        for (k, v) in more.as_object().unwrap() {
+            kept[k] = v.clone();
+        }
+        let id = merge_todo(&e, 7, HEAD, "standard", &json!({kind: kept}));
+        if more["held"].is_array() {
+            let until = ["pr", "hold", PR7, "--until", "2999-01-01T00:00:00Z"];
+            e.ok("central", &until);
+        }
+        hanging_gh(&e);
+        let env = [("PODIO_MERGE_WATCH_EVERY", "1"), ("PODIO_RETRY_EVERY", "1")];
+        let _s = e.serve_with(Stdio::inherit(), &env);
+        let now = || todo_of(&e, id)["merge"][kind].clone();
+        if ends {
+            assert!(
+                eventually(|| now()["cause"] == "expired"),
+                "{kind}, {more}: {}",
+                now()
+            );
+            assert!(eventually(|| e.messages().len() == 2), "{:?}", e.messages());
+        }
+        std::thread::sleep(Duration::from_secs(4));
+        assert_eq!(
+            now()["failed"].is_string(),
+            ends,
+            "{kind}, {hours}, {more}: {}",
+            now()
+        );
+        let told = if ends { 2 } else { 0 };
+        assert_eq!(
+            e.messages().len(),
+            told,
+            "{kind}, {more}: {:?}",
+            e.messages()
+        );
+        if ends {
+            let text = e.messages()[0]["text"].as_str().unwrap().to_string();
+            assert!(text.contains("within 24 hours of the tap"), "{text}");
+        }
+    }
+}
+
+#[test]
+fn an_approval_a_retry_gives_keeps_the_time_of_its_tap() {
+    if windowless() {
+        return;
+    }
+    let e = Env::new();
+    github_pr(&e, HEAD, "REVIEW_REQUIRED", false);
+    let at = utc_ago(2);
+    let held = json!({"by": ME, "head": HEAD, "at": at, "url": PR7, "class": "standard",
+        "clears": [], "auth": "passkey", "action": "approve-merge", "retry_at": utc_ago(0),
+        "attempts": 1});
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({"rate_limited": held}));
+    let _s = e.serve_with(Stdio::inherit(), &[("PODIO_MERGE_WATCH_EVERY", "1")]);
+    let aw = || todo_of(&e, id)["merge"]["awaiting"].clone();
+    assert!(eventually(|| aw().is_object()), "{}", todo_of(&e, id));
+    assert_eq!(aw()["tapped_at"], at, "{}", aw());
+    assert_ne!(
+        aw()["approved_at"],
+        at,
+        "its checks have their three hours: {}",
+        aw()
+    );
+}
+
+#[test]
+fn a_hold_ends_the_note_of_an_outage_before_it() {
+    if windowless() {
+        return;
+    }
+    for (kind, retry_at) in [
+        ("awaiting", Value::Null),
+        ("rate_limited", json!("2999-01-01T00:00:00+00:00")),
+    ] {
+        let e = Env::new();
+        e.thread("central", "central", "here");
+        e.thread("api", "domain", "here");
+        github_pr(&e, HEAD, "APPROVED", false);
+        let mut kept = json!({"by": ME, "head": HEAD, "approved_at": utc_ago(5), "at": utc_ago(5),
+            "via": "watch", "url": PR7, "class": "standard", "clears": [], "auth": "passkey",
+            "action": "merge", "unread_at": utc_ago(4), "unread_last": utc_ago(0)});
+        if !retry_at.is_null() {
+            kept["retry_at"] = retry_at;
+        }
+        let id = merge_todo(&e, 7, HEAD, "standard", &json!({kind: kept}));
+        let until = ["pr", "hold", PR7, "--until", "2999-01-01T00:00:00Z"];
+        e.ok("central", &until);
+        limit(&e, "pr+view", "gh: Bad Gateway (HTTP 502)", "");
+        let env = [("PODIO_MERGE_WATCH_EVERY", "1"), ("PODIO_RETRY_EVERY", "1")];
+        let _s = e.serve_with(Stdio::inherit(), &env);
+        let now = || todo_of(&e, id)["merge"][kind].clone();
+        assert!(eventually(|| now()["unread_at"].is_null()), "{}", now());
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(e.messages().is_empty(), "{kind}: {:?}", e.messages());
+        if kind == "awaiting" {
+            e.ok("central", &["pr", "hold", PR7, "--clear"]);
+            assert!(eventually(|| now()["unread_at"].is_string()), "{}", now());
+            std::thread::sleep(Duration::from_secs(3));
+        }
+        assert!(now()["failed"].is_null(), "{kind}: {}", now());
+        assert!(e.messages().is_empty(), "{kind}: {:?}", e.messages());
+    }
+}
+
+#[test]
+fn a_good_read_of_a_stacked_pr_ends_the_note_of_an_outage() {
+    if windowless() {
+        return;
+    }
+    let e = Env::new();
+    github_pr(&e, HEAD, "APPROVED", true);
+    stacked_pr(&e, 8, HEAD, "lower");
+    let kept = json!({"by": ME, "head": HEAD, "approved_at": utc_ago(5), "via": "watch",
+        "url": "https://github.com/o/r/pull/8", "class": "standard", "clears": [],
+        "stacked": "lower", "unread_at": utc_ago(4), "unread_last": utc_ago(0),
+        "outage_told": utc_ago(3)});
+    let id = merge_todo(&e, 8, HEAD, "standard", &json!({"awaiting": kept}));
+    let _s = e.serve_with(Stdio::inherit(), &[("PODIO_MERGE_WATCH_EVERY", "1")]);
+    let aw = || todo_of(&e, id)["merge"]["awaiting"].clone();
+    assert!(eventually(|| aw()["unread_at"].is_null()), "{}", aw());
+    assert_eq!(aw()["stacked"], "lower", "{}", aw());
+    limit(&e, "pr+view", "gh: Bad Gateway (HTTP 502)", "");
+    assert!(eventually(|| aw()["unread_at"].is_string()), "{}", aw());
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(aw()["failed"].is_null(), "{}", aw());
 }

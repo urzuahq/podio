@@ -720,6 +720,7 @@ fn serve(args: Args, ctx: &Ctx) -> Result<(), String> {
                 let _ = app.tabs.set(apps.iter().map(Arc::downgrade).collect());
             }
         }
+        apps.iter().for_each(merge::watch_time);
         for app in &apps {
             let first = Arc::clone(app);
             tokio::task::spawn_blocking(move || first.build_once())

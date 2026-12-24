@@ -22,6 +22,7 @@ The person believes a tapped card is done. An approval that failed was marked on
 - Whose move it is follows a cause set where the failure was found, never its words.
 - An owner who can't be reached is central's to relay to, once.
 - GitHub giving no answer ends no approval within three hours, and is one message for all the cards it holds up.
+- A kept approval ends a day after the tap at the latest, unless a hold, an order or a base PR stops it.
 - The message says what the person did, what failed, and whose move it is.
 - Central's thread is messaged unless `central_wake` is `never`, since a failed tap is urgent, and a central that owns the task gets one message.
 - The card stays on the person's list as failed.
@@ -31,3 +32,7 @@ The person believes a tapped card is done. An approval that failed was marked on
 > | Date | Change | Class |
 > |---|---|---|
 > | 2026-12-24 | Initial record. | **structural** |
+> | 2026-12-24 | Time without an answer is counted by itself; a PR GitHub won't show is an answer. | additive |
+> | 2026-12-24 | An approval that is over needs a new tap, whatever it ended for. | additive |
+> | 2026-12-24 | A kept approval lasts a day; the time without an answer is kept beside the watch. | additive |
+> | 2026-12-24 | A hold, an order and every answer end the note of GitHub not answering. | additive |

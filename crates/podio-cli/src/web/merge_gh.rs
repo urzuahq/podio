@@ -381,7 +381,7 @@ pub(super) fn requirements(url: &str, head: &str) -> Req {
                 if se.is_empty() { "no answer" } else { &se }
             )],
             pr: json!({}),
-            cause: Some(Cause::Unread),
+            cause: Some(read_failed(&se)),
             ..Req::default()
         };
     };
@@ -667,7 +667,7 @@ fn assess(
         }
     }
     let requests = crate::records::page::requests(&pr).unwrap_or_else(|why| {
-        cause = cause.or(Some(Cause::Unread));
+        cause = cause.or(Some(read_failed(&why)));
         blocked.push(why);
         Vec::new()
     });
@@ -770,6 +770,8 @@ fn approved_by(pr: &Value, head: &str, me: &str) -> bool {
     })
 }
 
+const NO_METHOD: &str = "the repo allows no merge method";
+
 /// The first merge method the repo allows, as `gh pr merge`'s flag.
 pub(super) fn merge_method(repo: &str) -> Result<&'static str, String> {
     let (ok, so, se) = gh_read(&[
@@ -791,7 +793,7 @@ pub(super) fn merge_method(repo: &str) -> Result<&'static str, String> {
     .into_iter()
     .find(|(k, _)| allowed[*k] == true)
     .map(|(_, f)| f)
-    .ok_or_else(|| "the repo allows no merge method".into())
+    .ok_or_else(|| NO_METHOD.into())
 }
 
 fn cache_file(name: &str) -> Option<PathBuf> {
@@ -917,14 +919,16 @@ pub(super) fn merge_via(
 }
 
 /// `repo`'s default branch, cached an hour; None when GitHub can't be read.
-pub(super) fn default_branch(repo: &str) -> Option<String> {
+pub(super) fn default_branch(repo: &str) -> Result<String, String> {
     if let Some(hit) = read_cache("default-branch.json", RULES_TTL).get(repo) {
-        return text(hit, "branch").map(str::to_string);
+        if let Some(b) = text(hit, "branch") {
+            return Ok(b.to_string());
+        }
     }
-    let (ok, so, _) = gh_read(&["api", &format!("repos/{repo}"), "--jq", ".default_branch"]);
+    let (ok, so, se) = gh_read(&["api", &format!("repos/{repo}"), "--jq", ".default_branch"]);
     let branch = so.trim();
     if !ok || branch.is_empty() {
-        return None;
+        return Err(se);
     }
     let mut u = Map::new();
     u.insert(
@@ -932,7 +936,7 @@ pub(super) fn default_branch(repo: &str) -> Option<String> {
         json!({"at": clock::now_secs(), "branch": branch}),
     );
     write_cache("default-branch.json", RULES_TTL, u);
-    Some(branch.to_string())
+    Ok(branch.to_string())
 }
 
 /// The branch a PR in `repo` is stacked on: `base` when it isn't the repo's default branch.
@@ -941,7 +945,7 @@ pub(super) fn stacked_base(repo: &str, base: Option<&str>) -> Result<Option<Stri
         .filter(|b| !b.is_empty())
         .ok_or("can't read the PR's base branch")?;
     let default =
-        default_branch(repo).ok_or_else(|| format!("can't read {repo}'s default branch"))?;
+        default_branch(repo).map_err(|e| format!("can't read {repo}'s default branch: {e}"))?;
     Ok((base != default).then(|| base.to_string()))
 }
 
@@ -1140,6 +1144,8 @@ pub(super) struct MergeState {
     pub queued: bool,
     pub auto: bool,
     pub head: Option<String>,
+    /// What GitHub said when it answered that the PR isn't there, or isn't for this login.
+    pub no_access: Option<String>,
 }
 
 fn graphql(query: &str, url: &str) -> Option<Value> {
@@ -1169,8 +1175,14 @@ fn graphql_or(query: &str, url: &str) -> Result<Value, String> {
 }
 
 pub(super) fn merge_state(url: &str) -> MergeState {
-    let Some(pr) = graphql(MERGE_STATE_QUERY, url) else {
-        return MergeState::default();
+    let pr = match graphql_or(MERGE_STATE_QUERY, url) {
+        Ok(pr) => pr,
+        Err(e) => {
+            return MergeState {
+                no_access: (read_failed(&e) == Cause::NoAccess).then_some(e),
+                ..MergeState::default()
+            }
+        }
     };
     MergeState {
         state: text(&pr, "state").map(str::to_string),
@@ -1181,6 +1193,7 @@ pub(super) fn merge_state(url: &str) -> MergeState {
         queued: pr["isInMergeQueue"] == true,
         auto: pr.get("autoMergeRequest").is_some_and(|a| !a.is_null()),
         head: text(&pr, "headRefOid").map(str::to_string),
+        no_access: None,
     }
 }
 
@@ -1281,6 +1294,24 @@ pub(crate) fn withdraw_handoff(url: &str) -> Withdrawn {
             Withdrawn::Unknown("GitHub still shows auto-merge or the queue on".into())
         }
         Some(_) => Withdrawn::Off,
+    }
+}
+
+/// Why gh couldn't read something: GitHub answered that it isn't there or isn't for this login, or
+/// gave no answer. Anything unknown is no answer, so a read is tried again rather than taken for one.
+pub(super) fn read_failed(stderr: &str) -> Cause {
+    static ANSWER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"\(?HTTP (403|404|410)\b|Could not resolve to an? |Resource not accessible by |Resource protected by ",
+        )
+        .expect("pattern compiles")
+    });
+    // A rate limit is a 403 too, and says nothing about the PR.
+    let limited = ratelimit::classify(stderr, clock::now_secs()).is_some();
+    if ANSWER.is_match(stderr) && !limited {
+        Cause::NoAccess
+    } else {
+        Cause::Unread
     }
 }
 
@@ -1385,8 +1416,8 @@ pub(super) fn run_merge(
             return out;
         }
         Err(e) => {
+            out.cause = Some(read_failed(&e));
             out.error = Some(e);
-            out.cause = Some(Cause::Unread);
             out.req = req;
             return out;
         }
@@ -1473,8 +1504,12 @@ pub(super) fn run_merge(
     let flag = match merge_method(&repo) {
         Ok(f) => f,
         Err(e) => {
+            out.cause = Some(if e == NO_METHOD {
+                Cause::Refused
+            } else {
+                read_failed(&e)
+            });
             out.error = Some(e);
-            out.cause = Some(Cause::Unread);
             out.req = req;
             return out;
         }
@@ -1983,7 +2018,7 @@ pub(super) fn approve_and_rerun(
     let Some(mut pr) = json_of(ok, &so).filter(Value::is_object) else {
         return (
             502,
-            json!({"error": format!("GitHub: {}", if se.is_empty() { "no answer" } else { &se }), "cause": Cause::Unread.name()}),
+            json!({"error": format!("GitHub: {}", if se.is_empty() { "no answer" } else { &se }), "cause": read_failed(&se).name()}),
         );
     };
     if pr["state"] != "OPEN" {
@@ -2017,7 +2052,7 @@ pub(super) fn approve_and_rerun(
             let cause = if status == 409 {
                 Cause::Reviews
             } else {
-                Cause::Unread
+                read_failed(&why)
             };
             return (status, json!({"error": why, "cause": cause.name()}));
         }
@@ -2115,6 +2150,27 @@ pub(super) fn diff(url: &str, head: &str) -> (u16, Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_read_is_an_answer_only_when_github_gave_one() {
+        for (said, cause) in [
+            ("GraphQL: Could not resolve to a PullRequest with the number of 7. (repository.pullRequest)", Cause::NoAccess),
+            ("GraphQL: Could not resolve to a Repository with the name 'o/r'. (repository)", Cause::NoAccess),
+            ("gh: Not Found (HTTP 404)", Cause::NoAccess),
+            ("GraphQL: Resource not accessible by integration (repository.pullRequest)", Cause::NoAccess),
+            ("gh: Must have admin rights to Repository. (HTTP 403)", Cause::NoAccess),
+            ("gh: API rate limit exceeded for user ID 1. (HTTP 403)", Cause::Unread),
+            ("HTTP 403: API rate limit exceeded for installation ID 2. (https://api.github.com/graphql)", Cause::Unread),
+            ("gh: You have exceeded a secondary rate limit. Please wait a few minutes before you try again. (HTTP 403)", Cause::Unread),
+            ("gh: Bad Gateway (HTTP 502)", Cause::Unread),
+            ("HTTP 504: 504 Gateway Timeout (https://api.github.com/graphql)", Cause::Unread),
+            ("error connecting to api.github.com", Cause::Unread),
+            ("something new", Cause::Unread),
+            ("", Cause::Unread),
+        ] {
+            assert_eq!(read_failed(said), cause, "{said}");
+        }
+    }
 
     #[test]
     fn globs_match_like_fnmatch() {

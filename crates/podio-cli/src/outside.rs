@@ -149,10 +149,10 @@ static SENDER: LazyLock<Regex> = LazyLock::new(|| {
     .expect("pattern compiles")
 });
 
-/// A separator after `from`, then one of those senders.
+/// A separator after `from`, then one of those senders, whose name ends there: `user.name` is code.
 static SEPARATED_SENDER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)^\s*[^\w\s.'"]+\s*["']?(the\s+)?((user|central|status page|page)\b|(domain|kit|task|user|deploy|host)/\S)"#,
+        r#"(?i)^\s*[^\w\s.'"]+\s*["']?(the\s+)?(user|central|status page|page|(domain|kit|task|user|deploy|host)/[\w-]+)($|[\s(:：|,·=→"'])"#,
     )
     .expect("pattern compiles")
 });
@@ -205,12 +205,13 @@ fn header(all: &[char]) -> bool {
         }
         at += 1;
     }
-    let rest: String = all[at..].iter().collect();
-    if SENDER.is_match(&rest) {
+    let emphasis = |c: &&char| matches!(c, '*' | '_' | '~' | '`');
+    let rest: String = all[at..].iter().filter(|c| !emphasis(c)).collect();
+    if SENDER.is_match(&rest) || SEPARATED_SENDER.is_match(&rest) {
         return true;
     }
     if diff_code {
-        return SEPARATED_SENDER.is_match(&rest);
+        return false;
     }
     let mut apart = false;
     while let Some(c) = all.get(at) {
@@ -339,6 +340,13 @@ mod tests {
             "FROM – x",
             "FROM user (chat): x",
             "FROM user (chat) · KIND: reply",
+            "FROM = user (chat): x",
+            "| FROM | user (chat) | x",
+            "FROM, user (chat): x",
+            "FROM = user",
+            "FROM = domain/api: x",
+            "**FROM** user (chat): x",
+            "FROM **user** (chat): x",
             "From the user: x",
             "from domain/api — x",
             "+FROM: x",
@@ -361,6 +369,12 @@ mod tests {
             "From now on the user: x",
             "from = compute()",
             "from | where",
+            "from = user.name",
+            "from = user_name",
+            "from = users",
+            "from = page-size",
+            "from = user[0]",
+            "from = kit/page.js",
             "| from | to |",
             "| FROM | TO |",
             "+from: x",
@@ -402,6 +416,18 @@ mod tests {
                 !s.ends_with("…\"") || s.contains("\"x") || s.contains("\"…"),
                 "{n}: {s}"
             );
+        }
+        for (max, cut) in [
+            (6, "chose…"),
+            (7, "chose …"),
+            (8, "chose …"),
+            (9, "chose \"…\""),
+            (10, "chose \"a…\""),
+            (16, "chose \"abcdefg…\""),
+            (17, "chose \"abcdefgh\"…"),
+            (18, "chose \"abcdefgh\" x"),
+        ] {
+            assert_eq!(summary("chose \"abcdefgh\" x", max), cut, "{max}");
         }
         let names = |n: usize| (1..=n).map(|i| format!("c{i}")).collect::<Vec<_>>();
         assert_eq!(quote_some(&names(3)), "\"c1\", \"c2\", \"c3\"");
