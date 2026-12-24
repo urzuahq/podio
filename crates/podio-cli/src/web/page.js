@@ -28,6 +28,7 @@
   }
 
   const OPEN_KEY = "podio.open", SCROLL_KEY = "podio.scroll", NOTICE_KEY = "podio.notices";
+  const subjectOf = podioPatch.subject;
   let openMap = parse(session.get(OPEN_KEY), {});
   function saveOpen() {
     const keys = Object.keys(openMap);
@@ -36,19 +37,21 @@
   }
   function restoreOpen(root = document) {
     for (const d of root.querySelectorAll("details[data-key]")) {
-      if (Object.prototype.hasOwnProperty.call(openMap, d.dataset.key)) d.open = !!openMap[d.dataset.key];
+      const k = subjectOf(d.dataset.key);
+      if (Object.prototype.hasOwnProperty.call(openMap, k)) d.open = !!openMap[k];
     }
   }
   document.addEventListener("toggle", (e) => {
     const d = e.target;
     if (!d || d.tagName !== "DETAILS" || !d.dataset.key) return;
-    openMap[d.dataset.key] = d.open;
+    openMap[subjectOf(d.dataset.key)] = d.open;
     saveOpen();
   }, true);
   function restoreScroll() {
     const y = Number(session.get(SCROLL_KEY));
     if (y > 0) window.scrollTo(0, y);
   }
+  /** Only ever at the person's own press, for a page build this script can't show. */
   function reload() {
     session.set(SCROLL_KEY, String(Math.round(window.scrollY)));
     const pane = $("#detail");
@@ -164,7 +167,7 @@
   function tick(root = document) {
     for (const t of root.querySelectorAll("time[datetime]")) {
       const iso = t.getAttribute("datetime");
-      if (!t.dataset.rel && t.textContent !== iso) continue;
+      if ((!t.dataset.rel && t.textContent !== iso) || selected(t)) continue;
       const d = new Date(iso);
       if (isNaN(d)) continue;
       if (!t.dataset.rel) {
@@ -172,7 +175,8 @@
         t.title = d.toLocaleString();
       }
       const a = rel(d);
-      t.textContent = t.dataset.rel === "waiting" ? a.replace(/ ago$/, "") : a;
+      const text = t.dataset.rel === "waiting" ? a.replace(/ ago$/, "") : a;
+      if (t.textContent !== text) t.textContent = text;
     }
     const now = Date.now();
     for (const u of root.querySelectorAll("[data-stale-min]")) {
@@ -191,12 +195,18 @@
     for (const x of new Uint8Array(buf)) s += String.fromCharCode(x);
     return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
   };
-  async function post(path, body) {
+  async function post(path, body, again) {
     const headers = { "Content-Type": "application/json", "X-Podio": "1" };
     if (me && me.csrf) headers["X-Podio-Csrf"] = me.csrf;
     const r = await fetch(BASE + path, { method: "POST", headers, body: JSON.stringify(body), credentials: "same-origin" });
     let out = {};
     try { out = await r.json(); } catch (_) { out = { error: "no answer" }; }
+    // Signing in on another tab changes the token this page holds.
+    if (r.status === 403 && !again && /token is missing or stale/.test(out.error || "")) {
+      const had = me && me.csrf;
+      await whoami(true);
+      if (me && me.csrf && me.csrf !== had) return post(path, body, true);
+    }
     return { ok: r.ok, status: r.status, out };
   }
   function el(tag, attrs = {}, text = "") {
@@ -290,7 +300,7 @@
   }
   // Whether the last passkey used is on another device, such as a phone confirming for a computer.
   let usedElsewhere = false;
-  // Kept for the tab, since the page reloads itself between one step and the next.
+  // Kept for the tab, since a step can leave for GitHub and come back.
   const offer = (k) => ({ get: () => session.get("podio.offer." + k) || "", set: (v) => (v ? session.set("podio.offer." + k, String(v)) : session.del("podio.offer." + k)) });
   const offerHere = offer("here"), offerShare = offer("share");
   const NOT_HERE = "podio.passkey.not-here";
@@ -320,7 +330,7 @@
   }
   async function shareKey(k) {
     let r;
-    // Two confirmations in a row: a reload between them would lose the first.
+    // Two confirmations in a row: the sign-in box stays as it is between them.
     busy++;
     try {
       const u = await confirmed("/github/unlock", {});
@@ -436,8 +446,16 @@
     if (me && me.can_answer && me.github) githubBox(top, account || top);
     restoreOpen(box);
     tick(box);
+    drawn = JSON.stringify(me);
+    authLate = false;
+    enableAll();
+  }
+  // The sign-in state as last drawn, and whether a newer one waits for the person to finish there.
+  let drawn = "", authLate = false;
+  const authInUse = () => busy > 0 || !!signing || [$("#auth"), $("#account")].some((b) => b && (inUse(b) || holdsWork(b)));
+  function enableAll() {
     for (const b of document.querySelectorAll("button.act")) {
-      if (!b.closest("[data-busy]")) enable(b);
+      if (!b.closest("[data-busy], [data-acted], [data-gone]")) enable(b);
     }
     for (const p of document.querySelectorAll("p.as-you")) asYou(p);
   }
@@ -457,13 +475,17 @@
     else b.removeAttribute("title");
   }
   function asYou(p) {
-    if (!me || !me.can_answer) { p.textContent = ""; return; }
+    const text = asYouText(p);
+    if (p.textContent !== text) p.textContent = text;
+  }
+  function asYouText(p) {
+    if (!me || !me.can_answer) return "";
     if (me.github_login) {
-      p.textContent = p.dataset.as === "apply"
+      return p.dataset.as === "apply"
         ? "Commits it as you (" + me.github_login + ") and pushes to " + p.dataset.branch + "; it never merges."
         : "Accepts it as you (" + me.github_login + "): your GitHub login is recorded as the decider.";
     } else {
-      p.textContent = "Your GitHub login isn't known: podio config github_logins=" + me.login + "=<github login>";
+      return "Your GitHub login isn't known: podio config github_logins=" + me.login + "=<github login>";
     }
   }
   const GH_RETURN = "podio.github", GH_BASE = "podio.github.base";
@@ -597,8 +619,7 @@
     }
     account.appendChild(p);
   }
-  // Posts an action a passkey may have to confirm. It holds off the reload a live update asks for,
-  // which would drop the passkey prompt.
+  // Posts an action a passkey may have to confirm. Until it ends, no update draws the sign-in box.
   async function confirmed(path, body) {
     const run = async () => {
       const r = await post(path, body);
@@ -766,12 +787,22 @@
     box.appendChild(ul);
     return box;
   }
-  async function whoami() {
+  /** Reads who is signed in. A `quiet` read, one the person didn't ask for, draws only a change, and
+   * not while they are using the box it is drawn in. */
+  async function whoami(quiet) {
     try {
       const r = await fetch(BASE + "/whoami", { credentials: "same-origin" });
+      if (quiet === true && !r.ok) return;
       me = await r.json();
-    } catch (_) { me = null; }
-    renderAuth();
+    } catch (_) {
+      if (quiet === true) return;
+      me = null;
+    }
+    if (quiet === true) {
+      if (JSON.stringify(me) === drawn) return;
+      if (authInUse()) { authLate = true; return enableAll(); }
+    }
+    keepPlace(renderAuth);
     placeSoon();
   }
   function windowOpen() {
@@ -877,6 +908,8 @@
       notice("Hold the button to send this on a phone.", true);
       return;
     }
+    const refused = refusal(b);
+    if (refused) return refused();
     if (b.classList.contains("merge-btn")) {
       if (!keyed && armMerge(b)) return;
       disarmMerge(b);
@@ -919,6 +952,7 @@
     };
     card.dataset.busy = "1";
     busy++;
+    acts++;
     for (const x of card.querySelectorAll("button.act")) x.disabled = true;
     result.className = "result"; result.textContent = "Working…";
     let r;
@@ -931,21 +965,46 @@
       }
     } finally {
       busy--;
+      acts++;
       delete card.dataset.busy;
     }
     const name = NAMES[action] || "Action";
     const extra = [r.out.gate ? "" : r.out.warning, r.out.github_note].filter(Boolean).join("; ");
-    const msg = r.ok ? done(r.out) + (extra ? " (" + extra + ")" : "") : (r.out.error || "Failed.");
+    const moved = r.status === 409 && /reload/.test(r.out.error || "");
+    const msg = r.ok ? done(r.out) + (extra ? " (" + extra + ")" : "") : moved ? lookAgain(r.out.error) : (r.out.error || "Failed.");
     result.className = "result " + (r.ok ? "ok" : "bad");
-    if (r.ok) setTimeout(() => { advance(b); touched = 0; settle(); }, 900);
+    if (r.ok) acted(b, r.out);
+    if (r.ok && SETTLES.has(action)) setTimeout(() => { advance(b); settle(); }, 900);
+    if (r.ok && action === "note" && box) clearBox(box);
+    if (moved) forced.add(cardOf(b));
     result.textContent = msg;
     if (r.ok) notice(name + ": " + msg.split("\n")[0], false, r.out.url);
     else notice(name + " failed: " + msg.split("\n")[0], true);
-    if (!r.ok) for (const x of card.querySelectorAll("button.act")) enable(x);
+    enableAll();
     if (r.ok && path === "/security/set") whoami();
-    settle();
+    if (moved) settle(true);
+    sync();
+  }
+  /** What a refusal over a moved card says here, where the page brings the new version itself. */
+  const lookAgain = (why) => String(why).replace(/[;:,.]?\s*(and )?reload.*$/, "").replace(/^./, (c) => c.toUpperCase()) + ", so nothing was sent. The card is updated here: look again.";
+  /** Why a button may not be pressed: its card is over, or a newer one waits to be shown. */
+  function refusal(b) {
+    const say = (text) => () => {
+      const result = $(".result", holder(b));
+      if (result) { result.className = "result bad"; result.textContent = text; }
+      notice(text, true);
+    };
+    if (b.closest("[data-gone]")) return say("This is done, so nothing was sent.");
+    if (!latest || !b.dataset.card || latest.cards.has(b.dataset.card)) return null;
+    return () => {
+      disarmMerge(b);
+      forced.add(cardOf(b));
+      settle(true);
+      say(lookAgain("the card changed"))();
+    };
   }
 
+  const JUST_MS = 500;
   const diffs = new Map();
   function diffView(box, text) {
     const pre = el("pre", { class: "diff" });
@@ -959,8 +1018,10 @@
     box.replaceChildren(block);
   }
   async function loadDiff(d) {
+    d._head = d.dataset.head;
     const box = $(".diffbox", d), key = d.dataset.todo + "@" + d.dataset.head;
     const fill = (r) => {
+      if (key !== d.dataset.todo + "@" + d.dataset.head) return;
       if (r.error) { box.replaceChildren(el("div", { class: "merge-error" }, "Couldn't load the diff: " + r.error)); return; }
       diffView(box, r.diff);
       if (r.truncated) {
@@ -975,7 +1036,7 @@
       const r = await fetch(BASE + "/diff?todo=" + encodeURIComponent(d.dataset.todo), { credentials: "same-origin", cache: "no-store" });
       const out = await r.json();
       if (!r.ok) return fill({ error: out.error || "HTTP " + r.status });
-      if (out.head !== d.dataset.head) return fill({ error: "the card moved to another head; reload" });
+      if (out.head !== d.dataset.head) return fill({ error: "the PR moved to another commit; the card will follow" });
       diffs.set(key, out);
       fill(out);
     } catch (e) { fill({ error: String(e) }); }
@@ -987,6 +1048,13 @@
   window.addEventListener("click", (e) => {
     const b = e.target.closest("button.act");
     if (!b || b.disabled) return;
+    const item = b.closest(".detail-item");
+    // The press was aimed at what was here a moment ago.
+    if (e.detail && item && performance.now() - (item._changed || -JUST_MS) < JUST_MS) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      return notice("This just changed. Look again before you press.", true);
+    }
     const box = field(b);
     if (box && (b.dataset.action === "note" || b.dataset.free) && !box.value.trim()) {
       box.focus();
@@ -1103,8 +1171,8 @@
   function holdOnPhone() {
     if (!phone.matches) return;
     for (const b of document.querySelectorAll("button.act[data-risky]")) {
+      if (/^Tap again/.test(b.dataset.confirm || "")) b.dataset.confirm = "Hold to send: " + b.dataset.confirm.replace(/^Tap again:? ?(to )?/, "");
       if (b.closest("uk-hold-button")) continue;
-      if (b.dataset.confirm) b.dataset.confirm = "Hold to send: " + b.dataset.confirm.replace(/^Tap again:? ?(to )?/, "");
       const parent = b.parentNode, next = b.nextSibling, h = document.createElement("uk-hold-button");
       h.append(b);
       parent.insertBefore(h, next);
@@ -1117,8 +1185,8 @@
     const box = field(b);
     const emptyBox = box && (b.dataset.action === "note" || b.dataset.free) && !box.value.trim();
     if (emptyBox) box.focus();
-    const armed = !b.dataset.confirm || b.dataset.state === "armed";
-    if (!emptyBox && armed && !b.disabled) act(b, false, true);
+    // The kit lets a button with a second tap be held only once armed, and has disarmed it by now.
+    if (!emptyBox && !b.disabled) act(b, false, true);
     h.reset();
   });
   phone.addEventListener("change", holdOnPhone);
@@ -1152,7 +1220,7 @@
   function countViews() {
     const list = $("#inbox");
     const gone = clearedMap();
-    const rows = list ? [...list.querySelectorAll(".uk-session")].filter((r) => !r.hidden && !gone[r.dataset.id]) : [];
+    const rows = waitingRows().filter((r) => !r.hidden && !gone[r.dataset.id]);
     const needs = rows.filter((r) => r.hasAttribute("data-needs"));
     const n = { needs: needs.length };
     for (const [v, q] of Object.entries(QUEUE)) n[v] = needs.filter((r) => r.dataset.queue === q).length;
@@ -1164,9 +1232,14 @@
     }
     const none = $("#view-empty");
     if (none && list) {
-      none.hidden = !NONE[view] || rows.some(inView);
+      none.hidden = !NONE[view] || rows.some(inView) || !!$("#view-needs p.empty:not([id])");
       none.textContent = NONE[view] || "";
     }
+  }
+  /** The rows still open: those listed, and the new ones held back from a list in use. */
+  function waitingRows() {
+    const list = $("#inbox");
+    return [...(list ? list.querySelectorAll(".uk-session:not([data-gone]):not([data-acted])") : []), ...late];
   }
   const VIEW_KEY = "podio.view";
   function showView(name) {
@@ -1192,8 +1265,6 @@
   const SEL_KEY = "podio.selected", DRAFT_KEY = "podio.drafts", PANE_KEY = "podio.pane";
   const narrow = window.matchMedia("(max-width: 899px)");
   let shownId = null;
-  // A card's id carries its head or date, which a new version changes; its subject stays.
-  const subjectOf = (id) => String(id || "").split("@")[0];
   const same = (ids, id) => ids.find((x) => x === id) || ids.find((x) => subjectOf(x) === subjectOf(id)) || null;
   const rowIds = () => { const l = $("#inbox"); return l && l.visibleRows ? l.visibleRows().map((r) => r.dataset.id) : []; };
   const full = () => $("main").hasAttribute("data-full");
@@ -1202,18 +1273,26 @@
     if (list && list.select) list.select(id, focus);
     showItem(id);
   }
-  function showItem(id) {
+  /** Shows an item in the detail; a `quiet` call only brings what surrounds it up to date. */
+  function showItem(id, quiet = false) {
     const pane = $("#detail");
     if (!pane) return;
-    if (id !== shownId) pane.scrollTop = 0;
+    if (id !== shownId) {
+      pane.scrollTop = 0;
+      for (const p of ["height", "padding-bottom"]) pane.style.removeProperty(p);
+      setTimeout(settle, 0);
+    }
     shownId = id;
     session.set(SEL_KEY, id || "");
     for (const d of pane.querySelectorAll(".detail-item")) d.hidden = d.dataset.for !== id;
-    const ids = rowIds(), at = ids.indexOf(id);
+    const ids = rowIds(), at = ids.indexOf(id), item = itemOf(id), over = !!item && item.dataset.gone !== undefined;
     pane.hidden = !id;
-    $(".detail__pos", pane).textContent = at < 0 ? "" : at + 1 + " of " + ids.length;
+    const pos = $(".detail__pos", pane), text = over ? "This is done" : at < 0 ? "" : at + 1 + " of " + ids.length;
+    pos.setAttribute("aria-live", quiet ? "off" : "polite");
+    if (pos.textContent !== text) pos.textContent = text;
+    pos.toggleAttribute("data-gone", over);
     $(".detail__prev", pane).disabled = at <= 0;
-    $(".detail__next", pane).disabled = at < 0 || at >= ids.length - 1;
+    $(".detail__next", pane).disabled = !over && (at < 0 || at >= ids.length - 1);
   }
   const itemHash = (id) => "#item-" + encodeURIComponent(id);
   /** Opens an item from its row: over the page on a phone, and beside the list otherwise. */
@@ -1236,8 +1315,8 @@
     else location.replace("#" + view);
   }
   function step(by) {
-    const ids = rowIds(), id = ids[ids.indexOf(shownId) + by];
-    if (!id) return;
+    const ids = rowIds(), at = ids.indexOf(shownId), id = ids[at + by] || (itemOf(shownId) && itemOf(shownId).dataset.gone !== undefined ? ids[at - by] : null);
+    if (!id) return full() ? closeItem() : showItem(null);
     if (full()) location.replace(itemHash(id));
     else select(id);
   }
@@ -1276,12 +1355,8 @@
   }
   function setupViews() {
     if (!$("#views")) return;
-    const list = $("#inbox");
-    if (list && list.visibleRows) {
-      const all = list.visibleRows.bind(list);
-      list.visibleRows = () => all().filter(inView);
-    }
     window.addEventListener("hashchange", () => followHash(false));
+    narrow.addEventListener("change", () => setFull(full()));
     // Tapping the open tab again goes to its top, as phone apps do.
     $("#views").addEventListener("click", (e) => {
       const a = e.target.closest("[data-view-link]");
@@ -1293,58 +1368,85 @@
     if (kept) select(kept);
     if (pane > 0 && subjectOf(was) === subjectOf(shownId)) $("#detail").scrollTop = pane;
   }
-  /** What the person typed in each card, kept over a reload under the card's subject. */
-  function setupDrafts() {
-    const drafts = parse(session.get(DRAFT_KEY), {});
-    const save = () => session.set(DRAFT_KEY, JSON.stringify(drafts));
-    const boxes = () => document.querySelectorAll(".detail-item textarea[data-field]");
-    const keyOf = (t) => subjectOf(t.closest(".detail-item").dataset.for) + " " + t.dataset.field;
-    for (const t of boxes()) {
-      const text = drafts[keyOf(t)];
-      if (!text) continue;
+  /** What the person typed in each card, kept in the tab under the card's subject. */
+  const drafts = parse(session.get(DRAFT_KEY), {});
+  const saveDrafts = () => session.set(DRAFT_KEY, JSON.stringify(drafts));
+  const draftKey = (t) => subjectOf(t.closest(".detail-item").dataset.for) + " " + t.dataset.field;
+  function restoreDrafts(root = document) {
+    for (const t of root.querySelectorAll("textarea[data-field]")) {
+      const text = t.closest(".detail-item") && drafts[draftKey(t)];
+      if (!text || t.value) continue;
       t.value = text;
       const d = t.closest("details");
       if (d) d.open = true;
     }
-    document.addEventListener("input", (e) => {
-      const t = e.target;
-      if (!t.matches || !t.matches(".detail-item textarea[data-field]")) return;
-      if (t.value) drafts[keyOf(t)] = t.value;
-      else delete drafts[keyOf(t)];
-      save();
-    });
-    dropDrafts = (item) => {
-      for (const t of item.querySelectorAll("textarea[data-field]")) { delete drafts[keyOf(t)]; t.value = ""; }
-      save();
-    };
   }
-  let dropDrafts = () => {};
+  document.addEventListener("input", (e) => {
+    const t = e.target;
+    if (!t.matches || !t.matches(".detail-item textarea[data-field]")) return;
+    if (t.value) drafts[draftKey(t)] = t.value;
+    else delete drafts[draftKey(t)];
+    saveDrafts();
+  });
+  function clearBox(t) {
+    t.value = "";
+    if (t.parentNode.refresh) t.parentNode.refresh();
+    if (!t.closest(".detail-item")) return;
+    delete drafts[draftKey(t)];
+    saveDrafts();
+  }
+  const dropDrafts = (item) => { for (const t of item.querySelectorAll("textarea[data-field]")) clearBox(t); };
+  const listedRows = () => [...podioPatch.base.querySelectorAll("#inbox .uk-session")].map((b) => podioPatch.nodeOf(b));
+  function showCleared() {
+    const show = $("#show-cleared"), list = $("#inbox");
+    if (!show || !list) return;
+    const gone = clearedMap(), n = listedRows().filter((r) => gone[r.dataset.id] && (!r.isConnected || r.hidden)).length;
+    show.hidden = !n;
+    show.textContent = "Show cleared (" + n + ")";
+  }
+  /** Takes the cleared rows out of the list, and puts back any that is no longer cleared. */
+  function placeCleared(list) {
+    const gone = clearedMap();
+    let hid = 0, back = 0;
+    for (const row of listedRows()) {
+      if (gone[row.dataset.id]) { row.remove(); hid++; }
+      else if (!row.isConnected) { row.hidden = false; list.prepend(row); back++; }
+    }
+    if (back) arrange(list);
+    if (hid) recount(list);
+    showCleared();
+  }
+  /** Has the kit put the rows in their order now, with the shown item's row still selected. */
+  function arrange(list) {
+    if (!list.regroup) return;
+    list.regroup();
+    if (shownId && list.selected !== shownId && rowOf(list, shownId)) list.select(shownId, false);
+  }
+  /** Sets up the list, the detail and the palette; again only for ones that weren't there before. */
   function setupInbox() {
     holdOnPhone();
     const list = $("#inbox");
-    if (!list) return;
-    const gone = clearedMap();
-    const here = new Set([...list.querySelectorAll(".uk-session")].map((r) => r.dataset.id));
-    let hid = 0;
-    for (const row of list.querySelectorAll(".uk-session")) {
-      if (gone[row.dataset.id]) { row.remove(); hid++; }
+    if (!list || list._ready) return;
+    list._ready = true;
+    if (list.visibleRows) {
+      const all = list.visibleRows.bind(list);
+      list.visibleRows = () => all().filter(inView);
     }
-    if (hid) recount(list);
-    const pane = $("#detail");
-    const show = $("#show-cleared");
-    const showCleared = () => {
-      const n = Object.keys(clearedMap()).filter((id) => here.has(id) && (rowOf(list, id) === null || rowOf(list, id).hidden)).length;
-      if (!show) return;
-      show.hidden = !n;
-      show.textContent = "Show cleared (" + n + ")";
-    };
+    placeCleared(list);
+    const pane = $("#detail"), show = $("#show-cleared");
     if (show) show.onclick = () => {
       const m = clearedMap();
-      for (const id of here) delete m[id];
+      for (const row of listedRows()) delete m[row.dataset.id];
       saveCleared(m);
-      reload();
+      placeCleared(list);
+      updateAttention();
+      if (!shownId) showView(view);
     };
-    showCleared();
+    const pill = el("button", { type: "button", id: "new-rows", class: "uk-btn uk-btn--primary uk-btn--sm", hidden: "" }), over = el("div", { class: "new-rows" });
+    pill.onclick = () => { bringIn = true; settle(true); };
+    over.append(pill);
+    list.closest(".inbox__list").prepend(over);
+    list.addEventListener("pointerdown", () => { listTouched = Date.now(); });
     let clearing = null;
     list.addEventListener("uk-clear", (e) => {
       const m = clearedMap();
@@ -1436,38 +1538,44 @@
     $(".detail__back").onclick = closeItem;
     $(".detail__prev").onclick = () => step(-1);
     $(".detail__next").onclick = () => step(1);
-    narrow.addEventListener("change", () => setFull(full()));
     const keys = $("#keys");
     if (keys) keys.onclick = () => document.dispatchEvent(new CustomEvent("uk-shortcuts"));
   }
-  function setupAttention() {
-    const list = $("#inbox");
+  // A filter hides rows too, so only a cleared id takes a row out of the count.
+  function updateAttention() {
+    const gone = clearedMap(), n = waitingRows().filter((r) => r.hasAttribute("data-needs") && !gone[r.dataset.id]).length;
+    const title = (n ? "(" + n + ") " : "") + document.title.replace(/^\(\d+\) /, "");
+    if (document.title !== title) document.title = title;
     const badge = $("#attn-badge");
-    const palette = $("uk-command-palette");
-    const rows = () => (list ? [...list.querySelectorAll(".uk-session")] : []);
-    // A filter hides rows too, so only a cleared id takes a row out of the count.
-    const count = () => {
-      const gone = clearedMap();
-      return rows().filter((r) => r.hasAttribute("data-needs") && !gone[r.dataset.id]).length;
-    };
-    function update() {
-      const n = count();
-      document.title = (n ? "(" + n + ") " : "") + document.title.replace(/^\(\d+\) /, "");
-      if (badge) {
-        badge.hidden = !n;
-        badge.textContent = String(n);
-        badge.setAttribute("aria-label", n + " need you");
-      }
-      countViews();
+    if (badge) {
+      badge.hidden = !n;
+      if (badge.textContent !== String(n)) badge.textContent = String(n);
+      badge.setAttribute("aria-label", n + " need you");
     }
-    if (list) new MutationObserver(update).observe(list, { subtree: true, childList: true, attributes: true, attributeFilter: ["hidden"] });
-    if (list) for (const ev of ["uk-clear", "uk-undo"]) list.addEventListener(ev, () => setTimeout(update));
-    update();
-    if (!palette || !list) return;
-    for (const item of palette.querySelectorAll(".uk-palette__item")) {
-      if (!rowOf(list, item.dataset.id)) item.remove();
+    countViews();
+  }
+  /** Leaves in the palette only what the list has. */
+  function trimPalette() {
+    const list = $("#inbox"), palette = $("uk-command-palette");
+    if (!list || !palette) return;
+    const listed = new Set(podioPatch.base ? [...podioPatch.base.querySelectorAll(".uk-palette__item")].map((b) => podioPatch.nodeOf(b)) : []);
+    const into = $(".uk-palette__list", palette);
+    for (const item of listed) {
+      const row = rowOf(list, item.dataset.id), on = !!row && row.dataset.gone === undefined;
+      if (!on && item.isConnected) item.remove();
+      else if (on && !item.isConnected) into.append(item);
     }
     if (palette.refresh) palette.refresh();
+  }
+  function setupAttention() {
+    const list = $("#inbox"), palette = $("uk-command-palette");
+    updateAttention();
+    if (!list || list._counted) return;
+    list._counted = true;
+    new MutationObserver(updateAttention).observe(list, { subtree: true, childList: true, attributes: true, attributeFilter: ["hidden"] });
+    for (const ev of ["uk-clear", "uk-undo"]) list.addEventListener(ev, () => setTimeout(updateAttention));
+    if (!palette) return;
+    trimPalette();
     palette.addEventListener("uk-command", (e) => {
       const row = rowOf(list, e.detail.id);
       if (!row) return;
@@ -1481,26 +1589,303 @@
       openItem(row.dataset.id);
     });
   }
-  function typing() {
-    // A card's own text is kept over a reload; anything else typed isn't. A setting shown with its
-    // stored value isn't typed.
-    return [...document.querySelectorAll("main textarea, main input:not([type=radio]):not([type=checkbox])")].some((x) => x.value !== x.defaultValue && !x.closest(".detail-item"));
-  }
+  /** Whether a box in `node` holds text the person typed. A setting shown with its stored value isn't
+   * typed. */
+  const typed = (node) => [node, ...node.querySelectorAll("textarea, input:not([type=radio]):not([type=checkbox])")].some((x) => x.matches("textarea, input:not([type=radio]):not([type=checkbox])") && x.value !== x.defaultValue);
   const undoing = () => [...document.querySelectorAll("uk-undo-bar")].some((u) => u.active);
-  let pending = false;
-  function settle() {
-    if (!pending) return;
-    const note = $("#stale");
-    if (busy || signing || typing() || undoing() || engaged()) { if (note) note.hidden = false; return; }
-    reload();
+  // Live updates. The page takes each newer render in place, one card at a time and each card whole:
+  // its row, its detail and its palette entry together, so what a button sends is what its card says.
+  // What the person is using waits, and is tried again once they are done with it.
+  const selected = (node) => { const s = getSelection(); return !!s && !s.isCollapsed && s.containsNode(node, true); };
+  /** Whether taking `node` out would lose focus, a selection or typed text. */
+  const holdsWork = (node) => node.contains(document.activeElement) || selected(node) || typed(node);
+  const UNSENT = "[data-state=armed], [data-armed], [data-holding], [data-busy]";
+  let pressed = null, releasing = 0;
+  const press = (e) => { clearTimeout(releasing); pressed = e.target; };
+  // The click comes after the release.
+  const release = () => { clearTimeout(releasing); releasing = setTimeout(() => { pressed = null; settle(); }, 400); };
+  document.addEventListener("pointerdown", press, true);
+  document.addEventListener("keydown", (e) => { if ((e.key === " " || e.key === "Enter") && e.target.matches("button, summary, a")) press(e); }, true);
+  for (const ev of ["pointerup", "pointercancel", "keyup"]) document.addEventListener(ev, release, true);
+  window.addEventListener("blur", release);
+  /** Whether something in `node` is pressed, held, waiting for its second tap or being sent. */
+  const inUse = (node) => node.matches(UNSENT) || !!node.querySelector(UNSENT) || (!!pressed && node.contains(pressed));
+
+  let listTouched = 0, bringIn = false;
+  const hovers = window.matchMedia("(hover: hover)");
+  /** Whether a row coming, going or moving would shift the list under the person. */
+  function listInUse() {
+    const list = $("#inbox");
+    if (!list || bringIn || view === "more") return false;
+    return window.scrollY > 4 || undoing() || inUse(list) || selected(list) || Date.now() - listTouched < 2500
+      || (hovers.matches && list.closest(".inbox__list").matches(":hover"));
   }
-  // A reload never lands under a hand: not while a field has focus or a button waits for its second
-  // tap, nor within a moment of the last press.
-  let touched = 0;
-  for (const ev of ["pointerdown", "keydown"]) document.addEventListener(ev, () => { touched = Date.now(); }, true);
-  const engaged = () => Date.now() - touched < 2500
-    || !!document.querySelector("main [data-state=armed], main [data-holding]")
-    || !!(document.activeElement && document.activeElement.matches("main textarea, main select"));
+  const paneShown = () => !!shownId && view !== "more" && (full() || !narrow.matches);
+
+  /** Runs a change to the page with what the person is looking at kept where it is on the screen. */
+  function keepPlace(change) {
+    const pane = $("#detail"), a = document.activeElement;
+    const inItem = pane && paneShown() ? itemOf(shownId) : null;
+    const box = (e) => e.getBoundingClientRect();
+    const near = (all, top, bottom) => all.filter((e) => { const r = box(e); return r.height > 0 && r.top >= top && r.top < bottom; }).slice(0, 20);
+    const marks = (all) => all.map((e) => [e, box(e).top]);
+    const drift = (ms) => { const m = ms.find(([e]) => e.isConnected && box(e).height > 0); return m ? box(m[0]).top - m[1] : 0; };
+    const page = window.scrollY > 0 || listInUse()
+      ? marks(near([...document.querySelectorAll(".uk-session, .view:not([hidden]) li, .view:not([hidden]) summary, .view:not([hidden]) section")], 0, innerHeight)) : [];
+    const using = inItem && a && inItem.contains(a) ? a : null;
+    const reading = !inItem ? [] : using ? marks([using]) : pane.scrollTop > 0 ? marks(near([...inItem.querySelectorAll("*")].filter((e) => !e.firstElementChild), box(pane).top, box(pane).bottom)) : [];
+    const tall = pane ? pane.offsetHeight : 0;
+    change();
+    const by = drift(page);
+    if (Math.abs(by) >= 1) window.scrollBy(0, by);
+    if (!reading.length) return;
+    const off = drift(reading);
+    if (Math.abs(off) < 1) return;
+    pane.scrollTop += off;
+    if (!using || drift(reading) < 1) return;
+    // Too short to scroll that far: the box keeps the height it had, with room below if it needs it.
+    pane.style.height = tall + "px";
+    const to = pane.scrollTop + drift(reading), room = to + pane.clientHeight - pane.scrollHeight;
+    if (room > 0) pane.style.paddingBottom = parseFloat(getComputedStyle(pane).paddingBottom) + room + "px";
+    pane.scrollTop = to;
+  }
+
+  const CONTAINERS = "body, main, .view, #view-needs > section, .inbox, .inbox__list, #detail, uk-command-palette, uk-command-palette > dialog, .uk-palette__list";
+  const KIT_DRAWN = "uk-toast-region, uk-count-header, uk-shortcut-sheet";
+  /** Whether a step would take away what the person has focused, selected or typed. */
+  function disturbs(step) {
+    if (step.do === "attr") return step.name === "data-head" && step.on.matches("details.diff") && selected(step.on);
+    const { rewritten = [], removed = [] } = podioPatch.touched(step);
+    return rewritten.some(selected) || removed.some((n) => n && n.isConnected && (n.nodeType === Node.ELEMENT_NODE ? holdsWork(n) : selected(n)));
+  }
+  /** A render's cards by subject, each with its row, detail and palette entry. */
+  function cardsOf(body, keys) {
+    const cards = new Map(), ids = new Map();
+    for (const row of body.querySelectorAll("#inbox .uk-session")) {
+      const id = row.dataset.id, sub = subjectOf(id), key = cards.has(sub) ? id : sub;
+      cards.set(key, { id, row });
+      ids.set(id, key);
+      keys.set(row, key);
+    }
+    for (const e of body.querySelectorAll(".detail-item, .uk-palette__item")) {
+      const key = ids.get(e.dataset.for || e.dataset.id);
+      if (key === undefined) continue;
+      keys.set(e, key);
+      if (e.dataset.for) cards.get(key).item = e;
+    }
+    return cards;
+  }
+  const cardOf = (b) => { const i = b.closest(".detail-item"); return i ? subjectOf(i.dataset.for) : ""; };
+  /** With no card left the server draws no list. The page keeps its own, empty, for what the person
+   * still has open and for the next card. */
+  function keepList(body) {
+    const had = podioPatch.base.querySelector("#view-needs > section"), into = body.querySelector("#view-needs > section");
+    if (!had || !into || body.querySelector(".inbox") || !had.querySelector(".inbox")) return;
+    for (const part of had.querySelectorAll(":scope > :is(.for-you-bar, uk-count-header, .inbox, uk-shortcut-sheet, uk-command-palette)")) {
+      const shell = part.cloneNode(true);
+      for (const e of shell.querySelectorAll(".uk-section, .uk-session, .detail-item, .uk-palette__item")) e.remove();
+      into.insertBefore(shell, into.querySelector("#view-empty"));
+    }
+  }
+
+  // The newest render read, and the cards whose next version the person has asked for.
+  let latest = null, dirty = false, posture = "";
+  const forced = new Set();
+  // Cards the person has settled here, by subject, until the server's render shows it.
+  const settled = new Map();
+  // Rows held back from a list in use.
+  let late = [];
+
+  function applyLatest() {
+    const doc = new DOMParser().parseFromString(latest.html, "text/html"), next = doc.body;
+    for (const e of next.querySelectorAll("script, style, link, meta")) e.remove();
+    keepList(next);
+    const list = $("#inbox"), keys = new Map(), at = podioPatch.nodeOf;
+    const was = cardsOf(podioPatch.base, keys), now = cardsOf(next, keys);
+    const still = listInUse(), holding = new Set(), staying = new Set(), waiting = new Set();
+    const gone = clearedMap(), readingKey = paneShown() ? subjectOf(shownId) : null;
+    for (const [key, o] of was) {
+      const n = now.get(key), parts = [o.row, o.item].filter(Boolean).map(at), using = parts.some(inUse);
+      if (!n) {
+        if (using || (!settled.has(key) && (still || subjectOf(key) === readingKey))) staying.add(key);
+        continue;
+      }
+      const steps = () => [...podioPatch.diff(o.row, n.row), ...(o.item && n.item ? podioPatch.diff(o.item, n.item) : [])];
+      const back = !at(o.row).isConnected && o.id !== n.id && !gone[n.id];
+      if (using || (!forced.has(key) && ((still && back) || steps().some(disturbs)))) holding.add(key);
+      if (still && back && holding.has(key)) waiting.add(key);
+    }
+    if (still) for (const key of now.keys()) if (!was.has(key)) waiting.add(key);
+    late = [...waiting].map((key) => now.get(key).row.cloneNode(true)).filter((r) => !gone[r.dataset.id]);
+    const moved = [], changed = [];
+    const may = {
+      skip: (b) => b.matches(KIT_DRAWN),
+      unit: (b) => !b.matches(CONTAINERS),
+      change: (b, n, steps) => {
+        const key = keys.get(b), on = at(b);
+        const ok = key !== undefined ? !holding.has(key) : !steps.some(disturbs) && !(on.nodeType === Node.ELEMENT_NODE && inUse(on));
+        if (ok && b.nodeType === Node.ELEMENT_NODE && b.matches(".detail-item") && steps.some((s) => s.do !== "keep" && s.do !== "pair")) changed.push(on);
+        if (ok && key !== undefined && b.matches(".uk-session") && b.dataset.id !== n.dataset.id) moved.push([b.dataset.id, n.dataset.id]);
+        return ok;
+      },
+      add: (n) => !waiting.has(keys.get(n)),
+      drop: (b, on) => (keys.has(b) ? !staying.has(keys.get(b)) : b.nodeType !== Node.ELEMENT_NODE ? !selected(on) : !inUse(on) && !holdsWork(on)),
+      order: (b) => !still || forced.has(keys.get(b)),
+    };
+    const order = () => (list ? [...list.querySelectorAll(".uk-session")].map((r) => [r.dataset.id, r.dataset.state, r.dataset.since, r.dataset.pinned].join()).join("|") : "");
+    keepPlace(() => {
+      const before = order(), { made, held } = podioPatch.apply(next, may);
+      dirty = held;
+      for (const [from, to] of moved) if (shownId === from) follow(from, to);
+      for (const e of made) {
+        if (e.matches(".detail-item")) e.hidden = e.dataset.for !== shownId;
+        restoreOpen(e);
+        restoreDrafts(e);
+        tick(e);
+      }
+      for (const [key, o] of was) {
+        for (const e of [o.row, o.item]) if (e) at(e).toggleAttribute("data-gone", staying.has(key));
+      }
+      noteSettled(now);
+      document.title = latest.title;
+      setupInbox();
+      setupAttention();
+      const l = $("#inbox");
+      if (l) {
+        if (!undoing()) placeCleared(l);
+        if (order() !== before) arrange(l);
+        trimPalette();
+      }
+      enableAll();
+      showLate();
+      updateAttention();
+      showItem(shownId, true);
+      if (!shownId && !narrow.matches && rowIds().length) select(rowIds()[0]);
+      tick();
+    });
+    for (const item of changed) if (!item.hidden && paneShown()) item._changed = performance.now();
+    for (const d of document.querySelectorAll("details.diff")) {
+      if (!d._head || d._head === d.dataset.head) continue;
+      if (d.open) loadDiff(d);
+      else { $(".diffbox", d).replaceChildren(); delete d._head; }
+    }
+    forced.clear();
+    if (bringIn) {
+      bringIn = false;
+      const l = $("#inbox"), fresh = l && [...l.querySelectorAll(".uk-session")].find((r) => keysAdded(r, was));
+      if (fresh) fresh.scrollIntoView({ block: "center" });
+      if (fresh && document.activeElement === document.body) fresh.focus({ preventScroll: true });
+    }
+    posture = stance();
+    placeSoon();
+  }
+  const keysAdded = (row, was) => !was.has(subjectOf(row.dataset.id)) && inView(row);
+  /** The shown item has a new id: the selection and the address follow it. */
+  function follow(from, to) {
+    const list = $("#inbox");
+    shownId = to;
+    session.set(SEL_KEY, to);
+    if (location.hash === itemHash(from)) history.replaceState(history.state, "", itemHash(to));
+    if (list && list.select && list.selected === from) list.select(to, false);
+  }
+  function showLate() {
+    const pill = $("#new-rows"), n = late.filter(inView).length;
+    if (!pill) return;
+    pill.hidden = !n;
+    if (pill.textContent !== n + " new") pill.textContent = n + " new";
+  }
+
+  const marks = (key) => [...document.querySelectorAll(".uk-session, .detail-item")].filter((e) => subjectOf(e.dataset.for || e.dataset.id) === key);
+  /** Shows at once that an action went through, on the card's row and on each card a batch settled. */
+  function acted(b, out) {
+    const item = b.closest(".detail-item"), keys = item && SETTLES.has(b.dataset.action) ? [subjectOf(item.dataset.for)] : [];
+    const scope = ((b.dataset.card || "").match(/^[^~@]+~/) || [""])[0];
+    for (const r of out.results || []) if (r.status === 200 || r.status === 202 || r.merged) keys.push(scope + "todo:" + r.todo);
+    for (const key of keys) {
+      const on = marks(key), row = on.find((e) => e.matches(".uk-session"));
+      if (!row) continue;
+      settled.set(key, { id: row.dataset.id, state: row.dataset.state, at: Date.now() });
+      for (const e of on) e.dataset.acted = "";
+    }
+    updateAttention();
+  }
+  /** Opens a settled card again once the server shows it changed, such as a merge that is landing. */
+  function noteSettled(now) {
+    for (const [key, a] of settled) {
+      const n = now.get(key);
+      if (n && n.id === a.id && n.row.dataset.state === a.state && Date.now() - a.at < 30000) continue;
+      settled.delete(key);
+      for (const e of marks(key)) {
+        delete e.dataset.acted;
+        const result = $(".result", e);
+        if (result) { result.className = "result"; result.textContent = ""; }
+      }
+    }
+  }
+
+  /** What decides whether a held change may come in; the same answer needs no second try. */
+  function stance() {
+    const s = getSelection(), a = document.activeElement;
+    return [listInUse(), shownId, view, full(), !!pressed, s && !s.isCollapsed ? s.toString().length : 0,
+      a ? [...document.querySelectorAll("button, textarea, input, select, summary, a")].indexOf(a) : -1,
+      document.querySelectorAll(UNSENT).length, [...settled.keys()].join()].join("|");
+  }
+  /** Brings in what was held back, once the person is done with it. */
+  function settle(now) {
+    if (authLate && !authInUse()) keepPlace(renderAuth);
+    for (const a of settled.values()) if (Date.now() - a.at >= 30000) dirty = !!latest;
+    if (!latest || outdated || (now !== true && (!dirty || stance() === posture))) return;
+    attempt(applyLatest);
+  }
+  /** Only a page this script can't bring up to date asks for a reload. */
+  let outdated = false;
+  function outOfDate() {
+    outdated = true;
+    const note = $("#stale");
+    if (note) note.hidden = false;
+  }
+  function attempt(run) {
+    try { run(); } catch (e) {
+      console.error("podio: this page can't take the update", e);
+      outOfDate();
+    }
+  }
+
+  // One read at a time. `acts` moves when an action starts and ends, so an answer older than the
+  // person's own action is dropped and read again.
+  let syncing = false, wanted = "", acts = 0, tries = 0, retry = 0;
+  const SPEAKS = document.body.dataset.page;
+  async function read() {
+    const at = acts, r = await fetch(BASE || "/", { cache: "no-store", credentials: "same-origin", signal: AbortSignal.timeout(20000) });
+    if (!r.ok) return "failed";
+    const html = await r.text();
+    if (at !== acts) return "old";
+    const doc = new DOMParser().parseFromString(html, "text/html"), v = doc.body.dataset.version;
+    // A server that has only just started has no page yet.
+    if (!v || !doc.querySelector("main")) return "failed";
+    if (doc.body.dataset.page !== SPEAKS) { outOfDate(); return "read"; }
+    latest = { html, version: v, title: doc.title, cards: new Set([...doc.querySelectorAll("[data-card]")].map((e) => e.dataset.card)) };
+    if (v !== document.body.dataset.version || dirty) attempt(applyLatest);
+    return "read";
+  }
+  async function sync() {
+    if (outdated) return;
+    if (syncing) { syncing = "again"; return; }
+    clearTimeout(retry);
+    let got = "old";
+    do {
+      syncing = true;
+      try { got = await read(); } catch (_) { got = "failed"; }
+    } while (got === "old" || (got === "read" && !outdated && syncing === "again" && wanted !== latest.version));
+    syncing = false;
+    if (got === "read") { tries = 0; return; }
+    retry = setTimeout(sync, Math.min(30000, 1000 * 2 ** tries++));
+  }
+  function onVersion(v) {
+    if (!v) return;
+    wanted = v;
+    if (v !== document.body.dataset.version) sync();
+  }
   const SETTLES = new Set(["answer", "accept", "apply", "approve", "done", "skip", "merge", "approve-merge", "approve-todo"]);
   /** After an action went through on a card, moves on to the next one. */
   function advance(b) {
@@ -1509,18 +1894,10 @@
     dropDrafts(item);
     const id = item.dataset.for, ids = rowIds(), at = ids.indexOf(id);
     const next = ids[at + 1] || ids[at - 1];
-    const row = rowOf($("#inbox"), id);
-    if (row) row.dataset.acted = "";
     if (shownId !== id) return;
-    if (!next) return closeItem();
+    if (!next) return full() ? closeItem() : showItem(null);
     if (full()) location.replace(itemHash(next));
     else select(next);
-  }
-  setInterval(settle, 3000);
-  function onVersion(v) {
-    if (!v || v === document.body.dataset.version) return;
-    pending = true;
-    settle();
   }
   async function tabCounts() {
     if (!$("#tabs")) return;
@@ -1529,51 +1906,56 @@
       if (!r.ok) return;
       for (const t of (await r.json()).tabs) {
         const el = document.querySelector(`[data-tab-count="${CSS.escape(t.scope)}"]`);
-        if (el) { el.textContent = String(t.count); el.setAttribute("aria-label", `${t.count} need you`); }
+        if (el && el.textContent !== String(t.count)) { el.textContent = String(t.count); el.setAttribute("aria-label", `${t.count} need you`); }
       }
     } catch (_) {}
   }
-  async function check() {
-    tabCounts();
-    try {
-      const r = await fetch(BASE + "/cards.json", { cache: "no-store", credentials: "same-origin" });
-      if (!r.ok) return false;
-      onVersion((await r.json()).version);
-      return true;
-    } catch (_) { return false; }
-  }
 
-  const FALLBACK_MS = 60000;
-  let down = false, poll = null, es = null;
+  // The stream comes back by itself, so a drop is only worth saying once it has lasted.
+  const FALLBACK_MS = 60000, SAY_DOWN_MS = 30000;
+  let poll = null, es = null, sayDown = null, hiddenAt = 0;
   function setDown(d) {
-    down = d;
-    const live = $("#live");
-    if (live) live.hidden = !d;
-    if (d && !poll) poll = setInterval(check, FALLBACK_MS);
-    if (!d && poll) { clearInterval(poll); poll = null; }
+    const note = $("#live");
+    if (!d) {
+      clearTimeout(sayDown);
+      clearInterval(poll);
+      sayDown = poll = null;
+      if (note) note.hidden = true;
+    } else if (!sayDown) {
+      sayDown = setTimeout(() => { if (note) note.hidden = false; }, SAY_DOWN_MS);
+      poll = setInterval(sync, FALLBACK_MS);
+    }
   }
   function listen() {
     if (!window.EventSource) return setDown(true);
-    es = new EventSource(BASE + "/events");
-    es.addEventListener("open", () => {
-      const again = down;
+    if (es) es.close();
+    const own = es = new EventSource(BASE + "/events");
+    own.addEventListener("open", () => {
+      if (!sayDown) return;
       setDown(false);
-      if (again) check();
+      sync();
+      whoami(true);
     });
-    es.addEventListener("status", (ev) => {
+    own.addEventListener("status", (ev) => {
       let v = "";
       try { v = JSON.parse(ev.data).version; } catch (_) { return; }
       onVersion(v);
     });
-    es.addEventListener("error", () => {
+    own.addEventListener("error", () => {
+      if (own !== es) return;
       setDown(true);
-      if (es.readyState === EventSource.CLOSED) { es.close(); setTimeout(listen, 5000); }
+      if (own.readyState === EventSource.CLOSED) setTimeout(() => { if (own === es) listen(); }, 5000);
     });
   }
   function refocus() {
-    if (document.hidden) return;
-    check();
-    if (!typing()) whoami();
+    if (document.hidden) { hiddenAt = Date.now(); return; }
+    // A device that slept can hold a stream that is dead and never says so.
+    if (hiddenAt && Date.now() - hiddenAt > FALLBACK_MS) listen();
+    hiddenAt = 0;
+    if (sayDown) { setDown(false); setDown(true); }
+    tabCounts();
+    sync();
+    whoami(true);
   }
 
   document.addEventListener("focusout", () => setTimeout(settle, 0));
@@ -1586,10 +1968,11 @@
     setupInbox();
     setupAttention();
     setupViews();
-    setupDrafts();
+    restoreDrafts();
     restoreScroll();
     tick();
-    setInterval(tick, 30000);
+    setInterval(() => tick(), 30000);
+    setInterval(settle, 1000);
     if ($("#tabs")) setInterval(tabCounts, 30000);
     const rb = $("#reload");
     if (rb) rb.onclick = reload;

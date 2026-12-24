@@ -13,7 +13,12 @@ use crate::records::common::py_str;
 use crate::records::tz::Zone;
 
 pub(super) const CSS: &str = include_str!("page.css");
-pub(super) const JS: &str = include_str!("page.js");
+pub(super) const JS: &str = concat!(include_str!("patch.js"), "\n", include_str!("page.js"));
+
+/// What a page and its server must agree on for the page to keep taking updates in place. A page
+/// that is already open runs the script it loaded, so raise this only when that script can no longer
+/// show this server's markup or call its routes: every open page then asks to be reloaded.
+pub(super) const PAGE: u32 = 1;
 
 pub(super) fn esc(s: &str) -> String {
     let mut o = String::with_capacity(s.len());
@@ -1107,7 +1112,7 @@ fn page_at(
     let mut h = String::new();
     let _ = write!(
         h,
-        "<!doctype html><html lang=\"en\" data-theme=\"auto\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>{}</title><link rel=\"stylesheet\" href=\"/ui-kit.css\"><link rel=\"stylesheet\" href=\"/page.css\"><script type=\"module\" src=\"/ui-kit.js\"></script><script src=\"/page.js\" defer></script></head><body class=\"uk-app\" data-version=\"{}\" data-ui-kit=\"{}\"><uk-toast-region id=\"notices\" position=\"bottom-end\"></uk-toast-region><main>",
+        "<!doctype html><html lang=\"en\" data-theme=\"auto\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>{}</title><link rel=\"stylesheet\" href=\"/ui-kit.css\"><link rel=\"stylesheet\" href=\"/page.css\"><script src=\"/page.js\" defer></script><script type=\"module\" src=\"/ui-kit.js\"></script></head><body class=\"uk-app\" data-version=\"{}\" data-page=\"{PAGE}\" data-ui-kit=\"{}\"><uk-toast-region id=\"notices\" position=\"bottom-end\"></uk-toast-region><div class=\"page-note\"><span id=\"live\" class=\"stale\" hidden>Not connected. Trying again…</span><span id=\"stale\" class=\"stale\" hidden>Updated. Reload when ready. <button type=\"button\" class=\"uk-btn uk-btn--sm\" id=\"reload\">Reload</button></span></div><main>",
         super::attention::title(scope, needs),
         esc(version),
         super::kit::tag()
@@ -1138,7 +1143,7 @@ fn page_at(
     };
     let _ = write!(
         h,
-        "<header><div class=\"scope\">{}</div><h1 class=\"headline\">{}</h1><div class=\"meta\">{}{}{}<span id=\"live\" class=\"stale\" hidden>reconnecting…</span><span id=\"stale\" class=\"stale\" hidden>updated; <button type=\"button\" class=\"uk-btn\" id=\"reload\">reload</button></span></div><div id=\"auth\" class=\"auth\"></div></header>{}",
+        "<header><div class=\"scope\">{}</div><h1 class=\"headline\">{}</h1><div class=\"meta\">{}{}{}</div><div id=\"auth\" class=\"auth\"></div></header>{}",
         esc(scope),
         esc(&headline),
         super::attention::badge(needs),
@@ -1251,6 +1256,42 @@ mod tests {
             "<summary>{}<h2>With the domains</h2>",
             status::CHEVRON
         )));
+    }
+
+    #[test]
+    fn a_page_says_what_it_speaks_and_its_script_reads_it_before_the_kit_draws() {
+        let doc = json!({"at": "2026-12-10T12:00:00+00:00", "github": {"status": "ok"},
+            "cards": [], "merged": [], "domain_items": []});
+        let h = page("s", &doc, "v1");
+        assert!(
+            h.contains(&format!(" data-version=\"v1\" data-page=\"{PAGE}\"")),
+            "{h}"
+        );
+        assert!(
+            h.find("src=\"/page.js\" defer").unwrap() < h.find("src=\"/ui-kit.js\"").unwrap(),
+            "the page's script runs first: {h}"
+        );
+        let start = JS.find("podioPatch.start();").unwrap();
+        assert!(start < JS.find("customElements.").unwrap());
+    }
+
+    #[test]
+    fn the_page_reloads_only_at_the_persons_own_press() {
+        assert_eq!(JS.matches("location.reload()").count(), 1);
+        let calls: Vec<&str> = JS
+            .lines()
+            .filter(|l| l.contains("reload") && !l.contains("//") && !l.contains("/**"))
+            .filter(|l| l.contains("reload()") || l.contains("= reload"))
+            .map(str::trim)
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                "function reload() {",
+                "location.reload();",
+                "if (rb) rb.onclick = reload;"
+            ]
+        );
     }
 
     #[test]

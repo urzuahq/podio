@@ -770,11 +770,17 @@ mod tests {
             "document.querySelectorAll(\"button.act[data-risky]\")",
             "document.createElement(\"uk-hold-button\")",
             "document.addEventListener(\"uk-hold\"",
-            "b.dataset.state === \"armed\"",
             "act(b, false, true)",
         ] {
             assert!(js.contains(needle), "{needle}");
         }
+        let kit = super::super::kit::JS;
+        let hold = &kit[kit.find("var HoldButton = class").unwrap()..];
+        let refuse = hold.find("if (this.confirming && !this.armed) {").unwrap();
+        assert!(
+            refuse < hold.find("new CustomEvent(\"uk-hold\"").unwrap(),
+            "the kit reports no hold of a button that isn't armed"
+        );
         assert!(
             !js.contains("delete b.dataset.confirm"),
             "the first tap stays"

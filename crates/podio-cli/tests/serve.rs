@@ -4236,8 +4236,8 @@ fn a_question_row_leads_with_its_question_and_answers_through_the_cards_own_butt
         "a key never overrides: {pick}"
     );
     assert!(
-        js.contains("if (busy || signing || typing() || undoing() || engaged())"),
-        "a live reload waits out an undo window, a sign-in and a hand on the page: {js}"
+        js.contains("return window.scrollY > 4 || undoing() || inUse(list)"),
+        "a live update waits out an undo window and a hand on the list: {js}"
     );
 }
 
@@ -4300,10 +4300,13 @@ fn the_inbox_keys_come_from_the_kit_and_e_clears_a_card_behind_an_undo() {
         "list.addEventListener(\"uk-undo\"",
         "for (const ev of [\"uk-remove\", \"uk-archive\"]) list.addEventListener(ev, (e) => e.preventDefault());",
         "list.addEventListener(\"uk-open\", (e) => openItem(e.detail.id));",
-        "if (gone[row.dataset.id]) { row.remove(); hid++; }",
     ] {
         assert!(glue.contains(shown), "{shown}: {glue}");
     }
+    assert!(
+        js.contains("if (gone[row.dataset.id]) { row.remove(); hid++; }"),
+        "{js}"
+    );
     assert!(
         js.contains("try { localStorage.setItem(CLEARED_KEY"),
         "{js}"
@@ -4323,8 +4326,8 @@ fn the_theme_radios_never_count_as_typing_and_notices_show_without_the_kit() {
     let s = e.serve();
     let js = s.get("/page.js").text;
     assert!(
-        js.contains("main input:not([type=radio]):not([type=checkbox])"),
-        "a radio's value is never typing, so the page still reloads itself: {js}"
+        js.contains("textarea, input:not([type=radio]):not([type=checkbox])"),
+        "a radio's value is never typing, so it never holds an update back: {js}"
     );
     assert!(
         js.contains("const kit = typeof box.show === \"function\"")
