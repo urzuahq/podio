@@ -5,6 +5,7 @@ use std::sync::LazyLock;
 use podio_state::{Collection, State};
 use regex::{Regex, RegexBuilder};
 use serde_json::{json, Map, Value};
+use sha2::{Digest as _, Sha256};
 
 use super::clock;
 use super::common::{die, is_set, out, py_str, repr, text, Res};
@@ -268,10 +269,7 @@ fn merge_card(
     let m = t.get("merge").cloned().unwrap_or(Value::Null);
     let head = text(&m, "head").unwrap_or_default();
     let mut card = Map::new();
-    card.insert(
-        "id".into(),
-        json!(identity(&subject, Some(&format!("{version}:{head}")))),
-    );
+    card.insert("id".into(), Value::Null);
     card.insert("subject".into(), json!(subject));
     card.insert("version".into(), json!(version));
     card.insert("kind".into(), json!("merge"));
@@ -305,8 +303,10 @@ fn merge_card(
     } else {
         "merge"
     };
+    let at = format!("{version}:{head}");
     card.insert("merge".into(), m);
     card.insert("actions".into(), json!([button, "done", "skip", "note"]));
+    card["id"] = json!(sealed(&subject, Some(&at), &card, &Value::Null));
     scan.cards.push(Value::Object(card));
 }
 
@@ -689,6 +689,55 @@ fn identity(subject: &str, version: Option<&str>) -> String {
     version.map_or_else(|| subject.to_string(), |v| format!("{subject}@{v}"))
 }
 
+/// Card fields that change without the card asking anything else: what gates, checks and other
+/// PRs came to, and the texts and dates worked out from them. An action reads each again itself.
+const MOVING: [&str; 6] = ["id", "gates", "gate", "reason", "since", "repinned_from"];
+/// The parts of a todo's `merge` that record what podio and GitHub did with it, not what it asks.
+const MERGE_STATE: [&str; 7] = [
+    "queued",
+    "auto",
+    "awaiting",
+    "rate_limited",
+    "queue_ejected",
+    "auto_off",
+    "reset",
+];
+
+/// A card's id, `<subject>@<version>:<digest>`: the digest covers everything on the card but
+/// `MOVING` and `MERGE_STATE`, so a field added to a card is covered unless it is named there.
+/// `more` is what an action agrees to that the card doesn't carry.
+fn sealed(subject: &str, version: Option<&str>, card: &Map<String, Value>, more: &Value) -> String {
+    let mut bound = card.clone();
+    bound.retain(|k, _| !MOVING.contains(&k.as_str()));
+    if let Some(m) = bound.get_mut("merge").and_then(Value::as_object_mut) {
+        m.retain(|k, _| !MERGE_STATE.contains(&k.as_str()));
+        // Merging a PR with no row records it as `unknown`, which is what no row means.
+        if bound["class"].is_null() {
+            bound["class"] = json!("unknown");
+        }
+    }
+    // A note left on the page is the person's own, not something the card tells them.
+    if let Some(notes) = bound.get_mut("notes").and_then(Value::as_array_mut) {
+        notes.retain(|n| n["via"] != "page");
+        if notes.is_empty() {
+            bound.shift_remove("notes");
+        }
+    }
+    // Whether a skill's files still match is read again inside the answer's write.
+    if let Some(skill) = bound.get_mut("skill").and_then(Value::as_object_mut) {
+        skill.shift_remove("unchanged");
+    }
+    let hash = Sha256::digest(json!([bound, more]).to_string().as_bytes());
+    let digest = hash[..16].iter().fold(String::new(), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    });
+    match version {
+        Some(v) => format!("{subject}@{v}:{digest}"),
+        None => format!("{subject}@{digest}"),
+    }
+}
+
 struct Pr<'a> {
     url: String,
     doc: Option<&'a Value>,
@@ -816,7 +865,7 @@ fn pr_item(scan: &mut Scan<'_>, row: &Pr<'_>, live: Option<&Value>, github_ok: b
     if let Some((reason, actions)) = shown {
         let g = gate.unwrap_or(Value::Null);
         let mut card = Map::new();
-        card.insert("id".into(), json!(identity(&subject, head.as_deref())));
+        card.insert("id".into(), Value::Null);
         card.insert("subject".into(), json!(subject));
         card.insert("version".into(), json!(head));
         card.insert("kind".into(), json!("gate"));
@@ -834,6 +883,7 @@ fn pr_item(scan: &mut Scan<'_>, row: &Pr<'_>, live: Option<&Value>, github_ok: b
         card.insert("setting".into(), g["setting"].clone());
         card.insert("gate".into(), g);
         card.insert("actions".into(), actions);
+        card["id"] = json!(sealed(&subject, head.as_deref(), &card, &Value::Null));
         scan.cards.push(Value::Object(card));
         return;
     }
@@ -884,7 +934,7 @@ fn record_item(scan: &mut Scan<'_>, doc: &Value, kind: &str) {
     };
     let since = epoch(doc.get("since"));
     let mut card = Map::new();
-    card.insert("id".into(), json!(identity(&subject, version.as_deref())));
+    card.insert("id".into(), Value::Null);
     card.insert("subject".into(), json!(subject));
     card.insert("version".into(), json!(version));
     card.insert("kind".into(), json!(kind));
@@ -933,7 +983,77 @@ fn record_item(scan: &mut Scan<'_>, doc: &Value, kind: &str) {
         json!(["done", "skip", "note"])
     };
     card.insert("actions".into(), actions);
+    let policy = json!(doc.get("policy"));
+    card["id"] = json!(sealed(&subject, version.as_deref(), &card, &policy));
     scan.cards.push(Value::Object(card));
+}
+
+/// Which PRs a Merge card may be for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Prs {
+    /// Open ones, as the page shows it.
+    Open,
+    /// Merged and closed ones too: for an action recording that it merged the PR.
+    Any,
+}
+
+/// A todo's or decision's card as `build` makes it, from a state alone: what an action compares
+/// inside the write it is about to make. None when the page would show no such card.
+pub(crate) fn store_card(st: &State, scope: &str, subject: &str, prs: Prs) -> Option<Value> {
+    let (kind, id) = subject.split_once(':')?;
+    let mut cfg = config(st);
+    cfg.scope_dir = crate::paths::state_root().ok().map(|r| r.join(scope));
+    let mut scan = Scan {
+        cfg: &cfg,
+        now: clock::now_secs(),
+        progress: HashMap::new(),
+        cards: Vec::new(),
+        merged: Vec::new(),
+        domains: Vec::new(),
+        merged_from: 0,
+    };
+    let named = |d: &Value| py_str(d.get("id")) == id;
+    match kind {
+        "todo" => {
+            let todos = st.list(Collection::Todos);
+            let t = todos.iter().find(|t| named(t) && todo_open(t))?;
+            if is_set(t.get("merge")) {
+                let rows = pr_rows(st);
+                let row = rows
+                    .iter()
+                    .find(|r| r.todo.is_some_and(|x| std::ptr::eq(x, t)))?;
+                let open = json!({"state": "OPEN"});
+                let live = (prs == Prs::Any).then_some(&open);
+                pr_item(&mut scan, row, live, false);
+            } else {
+                record_item(&mut scan, t, kind);
+            }
+        }
+        "decision" => {
+            let d = st
+                .list(Collection::Decisions)
+                .iter()
+                .find(|d| named(d) && !is_set(d.get("superseded")) && !settled(d))?;
+            record_item(&mut scan, d, kind);
+        }
+        _ => return None,
+    }
+    scan.cards.pop()
+}
+
+/// What the store gives a gate card, whose verdict is GitHub's: whether its PR still makes one,
+/// and the title and domain it is shown with.
+pub(crate) fn gate_facts(st: &State, subject: &str) -> Value {
+    let cfg = config(st);
+    let rows = pr_rows(st);
+    let row = rows.iter().find(|r| pr_subject(&r.url) == subject);
+    row.map_or(Value::Null, |r| {
+        let field = |k: &str| r.doc.and_then(|d| d.get(k));
+        let state = field("state").and_then(Value::as_str);
+        let over = matches!(state, Some("merged" | "closed"));
+        json!({"title": field("title"), "over": over, "todo": r.todo.is_some(),
+            "owner": cfg.route(field("domain").and_then(Value::as_str))})
+    })
 }
 
 fn merged_from(cfg: &Config, now: i64) -> i64 {
@@ -1186,6 +1306,93 @@ mod tests {
     fn clock_times() {
         assert_eq!(clock_time("00:00"), Some((0, 0)));
         assert_eq!(clock_time("24:00"), None);
+    }
+
+    fn id_of(st: &State, subject: &str) -> String {
+        let c = store_card(st, "t", subject, Prs::Open).unwrap();
+        c["id"].as_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn a_cards_id_moves_with_each_thing_it_asks() {
+        let url = "https://github.com/o/r/pull/7";
+        let mut st = State::default();
+        st.list_mut(Collection::Decisions)
+            .push(json!({"id": 1, "title": "Q", "what": "w",
+            "why": "y", "recommendation": "yes", "replies": ["yes"], "since": "s", "edited": "e"}));
+        st.list_mut(Collection::Todos)
+            .push(json!({"id": 2, "title": "T", "since": "s"}));
+        st.list_mut(Collection::Todos)
+            .push(json!({"id": 3, "title": "M", "since": "s",
+            "merge": {"url": url, "head": "a"}}));
+        st.list_mut(Collection::Prs)
+            .push(json!({"url": url, "class": "standard", "domain": "api"}));
+        let coll = |s: &str| match s {
+            "decision:1" => (Collection::Decisions, 0),
+            "todo:2" => (Collection::Todos, 0),
+            "todo:3" => (Collection::Todos, 1),
+            _ => (Collection::Prs, 0),
+        };
+        let cases = [
+            ("decision:1", "title", json!("Q2")),
+            ("decision:1", "what", json!("w2")),
+            ("decision:1", "why", json!("y2")),
+            ("decision:1", "recommendation", json!("no")),
+            ("decision:1", "replies", json!(["yes", "no"])),
+            ("decision:1", "links", json!([{"label": "l", "url": "u"}])),
+            ("decision:1", "policy", json!({"key": "k", "to": 1})),
+            ("decision:1", "page", json!(false)),
+            ("todo:2", "steps", json!(["rm it"])),
+            ("todo:2", "due", json!("2026-12-31T00:00:00+00:00")),
+            ("todo:2", "domain", json!("web")),
+            ("todo:2", "accept", json!({"record": "a.md"})),
+            ("todo:2", "apply", json!({"sha256": "b"})),
+            ("todo:2", "notes", json!([{"via": "chat", "text": "n"}])),
+            ("todo:3", "title", json!("M2")),
+            ("todo:3", "why", json!("y")),
+            ("todo:3", "merge", json!({"url": url, "head": "b"})),
+            (
+                "todo:3",
+                "merge",
+                json!({"url": url, "head": "a", "approval_clears": ["ci"]}),
+            ),
+        ];
+        for (subject, key, value) in cases {
+            let (c, i) = coll(subject);
+            let mut to = st.clone();
+            to.list_mut(c)[i][key] = value;
+            assert_ne!(id_of(&st, subject), id_of(&to, subject), "{subject} {key}");
+            to.list_mut(c)[i] = st.list(c)[i].clone();
+            assert_eq!(id_of(&st, subject), id_of(&to, subject), "{subject} {key}");
+        }
+        let mut guarded = st.clone();
+        guarded.list_mut(Collection::Prs)[0]["class"] = json!("guarded");
+        assert_ne!(id_of(&st, "todo:3"), id_of(&guarded, "todo:3"));
+    }
+
+    #[test]
+    fn a_cards_id_holds_while_only_checks_queues_and_the_persons_notes_move() {
+        let url = "https://github.com/o/r/pull/7";
+        let mut st = State::default();
+        st.list_mut(Collection::Todos)
+            .push(json!({"id": 3, "title": "M", "since": "s",
+            "merge": {"url": url, "head": "a"}}));
+        let id = id_of(&st, "todo:3");
+        st.list_mut(Collection::Prs)
+            .push(json!({"url": url, "class": "unknown", "title": "x", "head": "a"}));
+        assert_eq!(id, id_of(&st, "todo:3"), "a PR recorded as unknown");
+        let t = &mut st.list_mut(Collection::Todos)[0];
+        t["gates"] = json!({"bot": {"state": "pending"}});
+        t["merge_check"] = json!({"ok": true});
+        t["notes"] = json!([{"via": "page", "text": "mine"}]);
+        for k in MERGE_STATE {
+            t["merge"][k] = json!({"head": "a", "at": "now"});
+        }
+        assert_eq!(id, id_of(&st, "todo:3"));
+        st.list_mut(Collection::Prs)[0]["state"] = json!("merged");
+        assert!(store_card(&st, "t", "todo:3", Prs::Open).is_none());
+        let merged = store_card(&st, "t", "todo:3", Prs::Any).unwrap();
+        assert_eq!(merged["id"], id.as_str());
     }
 
     #[test]

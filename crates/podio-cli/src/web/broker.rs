@@ -54,7 +54,6 @@ fn room_for_effect(at: i64, now: i64, max: i64) -> bool {
 /// served through the broker, or a thread running no action, is never refused.
 pub(crate) fn room_for_push() -> Result<(), String> {
     if BROKERED.get().is_none() {
-        crate::records::github::note_asked();
         return Ok(());
     }
     let at = CURRENT.with(|c| {
@@ -66,10 +65,7 @@ pub(crate) fn room_for_push() -> Result<(), String> {
         Some(at) if !room_for_effect(at, clock::now_secs(), max_action()) => Err(
             "this action has run too long to record a push; nothing was pushed. Tap again".into(),
         ),
-        _ => {
-            crate::records::github::note_asked();
-            Ok(())
-        }
+        _ => Ok(()),
     }
 }
 

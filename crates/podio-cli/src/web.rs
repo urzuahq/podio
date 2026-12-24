@@ -285,7 +285,7 @@ impl App {
             {
                 check["error"] = json!(e);
             }
-            c["id"] = json!(apply_card_id(c, check["head"].as_str()));
+            c["id"] = json!(id_at_tip(c, check["head"].as_str()));
             c["apply_check"] = check;
             live.insert(id);
         }
@@ -339,7 +339,7 @@ impl App {
             ) {
                 check = accept::with_last_error(check, &last);
             }
-            c["id"] = json!(accept_card_id(c, check["head"].as_str()));
+            c["id"] = json!(id_at_tip(c, check["head"].as_str()));
             c["accept_check"] = check;
             live.insert(id);
         }
@@ -494,55 +494,19 @@ impl App {
     }
 }
 
-/// An Apply card's id, `todo:<id>@<digest>`: a hash of what the page shows and the click acts
-/// on (the todo's version and words, the patch's repo, branch, sha256 and files) and the head the
-/// patch applies at, so a click on a card whose content or head moved is refused.
-pub(crate) fn apply_card_id(card: &Value, head: Option<&str>) -> String {
-    let ap = &card["apply"];
-    let bound = json!({
-        "subject": card["subject"],
-        "version": card["version"],
-        "title": card["title"],
-        "what": card.get("what"),
-        "why": card.get("why"),
-        "steps": card.get("steps"),
-        "repo": ap["repo"],
-        "branch": ap["branch"],
-        "sha256": ap["sha256"],
-        "files": ap["files"],
-        "head": head,
-    });
-    let digest: String = Sha256::digest(bound.to_string().as_bytes())
-        .iter()
-        .take(16)
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    format!("{}@{digest}", card["subject"].as_str().unwrap_or_default())
+/// An Accept or Apply card's id: the store's card id, which covers everything the card shows and
+/// the click writes, then the branch tip it was checked on (`-` for none), so a click on a card
+/// whose content or tip moved is refused.
+pub(crate) fn id_at_tip(card: &Value, tip: Option<&str>) -> String {
+    let id = card["id"].as_str().unwrap_or_default();
+    format!("{id}:{}", tip.unwrap_or("-"))
 }
 
-/// An Accept card's id, `todo:<id>@<digest>`: a hash of what the page shows and the click writes
-/// (the todo's version and words; the record's checkout, branch, path and id; every `set` and
-/// `also` line) and the branch tip it is checked on, so a click on a card whose content or tip
-/// moved is refused.
-pub(crate) fn accept_card_id(card: &Value, head: Option<&str>) -> String {
-    let acc = &card["accept"];
-    let bound = json!({
-        "subject": card["subject"],
-        "version": card["version"],
-        "title": card["title"],
-        "what": card.get("what"),
-        "why": card.get("why"),
-        "steps": card.get("steps"),
-        "repo": acc["repo"],
-        "branch": acc["branch"],
-        "record": acc["record"],
-        "id": acc["id"],
-        "set": acc.get("set"),
-        "also": acc.get("also"),
-        "head": head,
-    });
-    let digest = hex(&Sha256::digest(bound.to_string().as_bytes())[..16]);
-    format!("{}@{digest}", card["subject"].as_str().unwrap_or_default())
+/// The store's card id in one `id_at_tip` made; None when `shown` isn't one.
+pub(crate) fn without_tip(shown: &str) -> Option<&str> {
+    let (id, tip) = shown.rsplit_once(':')?;
+    let commit = tip.len() == 40 && tip.bytes().all(|b| b.is_ascii_hexdigit());
+    (commit || tip == "-").then_some(id)
 }
 
 /// The last `max` bytes of `s`, starting on a character boundary.

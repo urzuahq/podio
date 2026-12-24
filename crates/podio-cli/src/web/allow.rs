@@ -280,7 +280,12 @@ pub(super) fn watch(app: &App, did: &mut Vec<Value>) {
         if security::allow_rules(&app.scope).get(&format!("approve.{class}")) != Some(rule) {
             continue;
         }
-        let out = merge::approve_todo_now(app, &id, &by, Some(head), &Auth::policy(&stamp));
+        let tap = merge::Tap {
+            id: &id,
+            card: text(c, "id").unwrap_or_default(),
+            head: Some(head),
+        };
+        let out = merge::approve_todo_now(app, &tap, &by, &Auth::policy(&stamp));
         if out.0 != 200 {
             continue;
         }

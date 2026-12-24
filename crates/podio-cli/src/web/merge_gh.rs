@@ -1155,7 +1155,13 @@ pub(super) struct Merged {
     pub stacked: Option<String>,
     pub checks_refused: bool,
     pub past_red: Vec<String>,
+    /// Why the card is no longer the one the page showed: GitHub was not asked to merge.
+    pub changed: Option<(u16, Value)>,
 }
+
+/// Whether the card is still the one the page showed, asked right before each write to GitHub;
+/// its error is the action's answer.
+pub(super) type Still<'a> = &'a dyn Fn() -> Result<(), (u16, Value)>;
 
 /// Checks, approves if needed, and merges one PR at `head`. With a queue or auto-merge strategy
 /// and checks only pending, GitHub is asked to merge once they pass. Never while a required check
@@ -1171,6 +1177,7 @@ pub(super) fn run_merge(
     past_red: Option<&[String]>,
     page: &Map<String, Value>,
     extra_clears: &[String],
+    still: Still<'_>,
 ) -> Merged {
     let override_ = override_ || past_red.is_some();
     let req = requirements(url, head);
@@ -1227,6 +1234,7 @@ pub(super) fn run_merge(
         out.req = req;
         return out;
     }
+    let mut approved = false;
     if req.pr["reviewDecision"] != "APPROVED" {
         let Some(me) = gh_login() else {
             out.error = Some("cannot tell which GitHub user the server runs as".into());
@@ -1235,7 +1243,13 @@ pub(super) fn run_merge(
         };
         if needs_user_approval(&req.pr, head, Some(&me)) {
             if let Some((repo, number)) = repo_of(url) {
+                if let Err(o) = still() {
+                    out.changed = Some(o);
+                    out.req = req;
+                    return out;
+                }
                 let (ok, _, se) = approve_at(&repo, &number, head);
+                approved = ok;
                 if !ok {
                     out.error = Some(if se.is_empty() {
                         "approving failed".into()
@@ -1256,6 +1270,17 @@ pub(super) fn run_merge(
             return out;
         }
     };
+    if let Err((status, mut o)) = still() {
+        if approved {
+            o["error"] = json!(format!(
+                "approved but not merged: {}",
+                py_str(o.get("error"))
+            ));
+        }
+        out.changed = Some((status, o));
+        out.req = req;
+        return out;
+    }
     if handoff {
         match hand_off(url, head, via.as_deref().unwrap_or_default(), flag) {
             Handoff::Merged(sha) => out.sha = Some(sha),
@@ -1716,6 +1741,7 @@ pub(super) fn approve_and_rerun(
     me: &str,
     rerun_red_runs: bool,
     clears: &[String],
+    still: Still<'_>,
 ) -> (u16, Value) {
     let (ok, so, se) = gh(&[
         "pr",
@@ -1751,6 +1777,9 @@ pub(super) fn approve_and_rerun(
         !needs_user_approval(&pr, head, Some(me)) && !owes_clearing_approval(&pr, head, me, clears);
     let (repo, number) = repo_of(url).unwrap_or_default();
     if !already {
+        if let Err(o) = still() {
+            return o;
+        }
         let (ok, _, se) = approve_at(&repo, &number, head);
         if !ok {
             return (

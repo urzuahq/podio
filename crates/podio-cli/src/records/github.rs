@@ -1160,7 +1160,6 @@ mod tests {
 
     #[test]
     fn github_counts_as_asked_whatever_thread_an_action_asks_on() {
-        assert!(asked_during(crate::web::broker::room_for_push).1, "a push");
         let helper = || std::thread::scope(|s| s.spawn(note_asked).join().unwrap());
         assert!(asked_during(helper).1, "a thread the action started");
         let check = || crate::records::card::run_check(std::path::Path::new("/"), "true");

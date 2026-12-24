@@ -620,15 +620,18 @@ fn clip(text: &str, n: usize) -> String {
     }
 }
 
+/// The acceptance a commit records, and whether its card is still the one the page showed.
+pub(super) struct By<'a> {
+    pub decider: &'a str,
+    pub day: &'a str,
+    pub todo_id: &'a str,
+    /// Asked right before the push; its error is why nothing was pushed.
+    pub still: &'a dyn Fn() -> Result<(), String>,
+}
+
 /// Accepts the record a todo's `accept` names on `head`, the branch tip the page showed, and
 /// only while each named record is still the file it was there. Returns the pushed commit.
-pub(super) fn run(
-    acc: &Value,
-    head: &str,
-    decider: &str,
-    day: &str,
-    todo_id: &str,
-) -> Result<Done, String> {
+pub(super) fn run(acc: &Value, head: &str, by: &By<'_>) -> Result<Done, String> {
     if !OID.is_match(head) {
         return Err("the card showed no commit; reload the page".into());
     }
@@ -652,13 +655,10 @@ pub(super) fn run(
         );
         return Err(behind.map_or(e.clone(), |b| format!("{e}\n{b}")));
     }
-    let done =
-        accept_on(&p.repo, &base, acc, &p.setup, decider, day, todo_id).map_err(
-            |e| match &behind {
-                Some(b) => format!("{e}\n{b}"),
-                None => e,
-            },
-        )?;
+    let done = accept_on(&p.repo, &base, acc, &p.setup, by).map_err(|e| match &behind {
+        Some(b) => format!("{e}\n{b}"),
+        None => e,
+    })?;
     Ok(Done {
         url: Some(format!("https://github.com/{}/commit/{done}", p.gh_repo)),
         commit: done,
@@ -709,10 +709,14 @@ fn accept_on(
     sha: &str,
     acc: &Value,
     setup: &Setup,
-    decider: &str,
-    day: &str,
-    todo_id: &str,
+    by: &By<'_>,
 ) -> Result<String, String> {
+    let By {
+        decider,
+        day,
+        todo_id,
+        still,
+    } = *by;
     let branch = py_str(acc.get("branch"));
     let record = py_str(acc.get("record"));
     let rec_id = py_str(acc.get("id"));
@@ -829,6 +833,8 @@ fn accept_on(
     )
     .map_err(|e| format!("commit failed:\n{e}"))?;
     super::broker::room_for_push()?;
+    still()?;
+    crate::records::github::note_asked();
     git(
         &wt.dir,
         &[
@@ -922,9 +928,15 @@ mod tests {
         let acc = json!({"repo": "/nonexistent/podio-accept", "branch": "rfc-5",
             "record": "docs/rfc/RFC-5-x.md", "id": "RFC-5", "set": [["Review", "a\nStatus: Rejected"]]});
         let head = "a".repeat(40);
-        let e = run(&acc, "HEAD", "octo", "2026-12-10", "1").unwrap_err();
+        let by = By {
+            decider: "octo",
+            day: "2026-12-10",
+            todo_id: "1",
+            still: &|| Ok(()),
+        };
+        let e = run(&acc, "HEAD", &by).unwrap_err();
         assert!(e.contains("no commit"), "{e}");
-        let e = run(&acc, &head, "octo", "2026-12-10", "1").unwrap_err();
+        let e = run(&acc, &head, &by).unwrap_err();
         assert!(e.contains("not one header line"), "{e}");
     }
 

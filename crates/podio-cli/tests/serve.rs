@@ -33,6 +33,7 @@ echo "${GH_TOKEN:-none} $1 $2" >> "$d/tokens"
 [ -n "$GH_TOKEN" ] && [ "$1 $2" = "api graphql" ] && [ -e "$d/graphql-token.json" ] && { cat "$d/graphql-token.json"; echo "gh: Could not resolve to a Repository with the name 'o/hidden'." >&2; exit 1; }
 k="$1+$2"
 [ -e "$d/limit.$k" ] && { [ -e "$d/limit.$k.out" ] && cat "$d/limit.$k.out"; cat "$d/limit.$k" >&2; exit 1; }
+[ -e "$d/hook.$k" ] && sh "$d/hook.$k"
 case "$1 $2" in "pr merge"|"api -X") date +%s%N >> "$d/writes" ;; esac
 [ "$1 $2" = "pr merge" ] && [ -e "$d/slow-merge" ] && sleep "$(cat "$d/slow-merge")"
 case "$1 $2" in
@@ -213,6 +214,17 @@ impl Env {
 
     fn state(&self) -> State {
         self.store().read().unwrap()
+    }
+
+    /// The id of a todo's or decision's card as the store has it now; "gone" when it has none.
+    fn card(&self, kind: &str, id: i64) -> String {
+        let page = self.ok("central", &["page", "cards", "--no-github"]);
+        page["cards"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["subject"] == format!("{kind}:{id}"))
+            .map_or("gone".into(), |c| c["id"].as_str().unwrap().to_string())
     }
 
     fn serve(&self) -> Server {
@@ -912,7 +924,10 @@ fn a_session_ends_at_its_ttl_on_the_server() {
     let who = s.get("/whoami");
     assert_eq!(who.body["session"], false, "expired: {}", who.text);
     assert!(who.body["csrf"].is_null());
-    let r = s.post("/answer", json!({"id": 1, "reply": "yes"}));
+    let r = s.post(
+        "/answer",
+        json!({"id": 1, "reply": "yes", "card": e.card("decision", 1)}),
+    );
     assert_eq!(
         r.status, 401,
         "an expired cookie acts for nothing: {}",
@@ -947,7 +962,10 @@ fn a_session_dies_with_its_passkey() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let who = s.get("/whoami");
     assert_eq!(who.body["session"], false, "{}", who.text);
-    let r = s.post("/answer", json!({"id": 1, "reply": "yes"}));
+    let r = s.post(
+        "/answer",
+        json!({"id": 1, "reply": "yes", "card": e.card("decision", 1)}),
+    );
     assert_eq!(r.status, 401, "{}", r.text);
 }
 
@@ -1079,7 +1097,7 @@ fn every_action_refuses_a_missing_csrf_token_a_foreign_origin_and_no_session() {
         &json!({"category": "rulesets"}),
     );
     let (s, _a) = signed_in(&e);
-    let body = json!({"id": id, "action": "done"});
+    let body = json!({"id": id, "action": "done", "card": e.card("todo", id)});
     let base = {
         let mut r = s.req("POST", "/todo");
         r.body = body;
@@ -1204,7 +1222,10 @@ fn a_login_not_in_answerers_can_neither_sign_in_nor_act() {
         st.meta
             .insert("answerers".into(), json!(["someone-else@github"]));
     });
-    let got = s.post("/todo", json!({"id": id, "action": "done"}));
+    let got = s.post(
+        "/todo",
+        json!({"id": id, "action": "done", "card": e.card("todo", id)}),
+    );
     assert_eq!(
         got.status, 403,
         "answerers is re-read on every action: {}",
@@ -1236,7 +1257,7 @@ fn todo_actions_settle_only_cards_and_refuse_a_changed_card() {
 
     let r = s.post(
         "/todo",
-        json!({"id": done, "action": "note", "text": "on it"}),
+        json!({"id": done, "action": "note", "text": "on it", "card": e.card("todo", done)}),
     );
     assert_eq!(r.status, 200, "{}", r.text);
     let r = s.post(
@@ -1249,7 +1270,10 @@ fn todo_actions_settle_only_cards_and_refuse_a_changed_card() {
         json!({"id": done, "action": "done", "card": card["id"]}),
     );
     assert_eq!(r.status, 200, "{}", r.text);
-    let r = s.post("/todo", json!({"id": done, "action": "done"}));
+    let r = s.post(
+        "/todo",
+        json!({"id": done, "action": "done", "card": e.card("todo", done)}),
+    );
     assert_eq!(
         r.status, 409,
         "a settled todo is no longer a card: {}",
@@ -1257,15 +1281,18 @@ fn todo_actions_settle_only_cards_and_refuse_a_changed_card() {
     );
     let r = s.post(
         "/todo",
-        json!({"id": skip, "action": "skip", "text": "later"}),
+        json!({"id": skip, "action": "skip", "text": "later", "card": e.card("todo", skip)}),
     );
     assert_eq!(r.status, 200, "{}", r.text);
     let r = s.post(
         "/todo",
-        json!({"id": reasoned, "action": "done", "text": "  rotated on the box  "}),
+        json!({"id": reasoned, "action": "done", "text": "  rotated on the box  ", "card": e.card("todo", reasoned)}),
     );
     assert_eq!(r.status, 200, "{}", r.text);
-    let r = s.post("/todo", json!({"id": theirs, "action": "done"}));
+    let r = s.post(
+        "/todo",
+        json!({"id": theirs, "action": "done", "card": e.card("todo", theirs)}),
+    );
     assert_eq!(
         r.status, 200,
         "a todo a domain owns is still on For you: {}",
@@ -1309,20 +1336,29 @@ fn a_decision_takes_an_offered_reply_or_free_words() {
     let one = add_decision(&e, "Require reviews on main?");
     let two = add_decision(&e, "Protect tags?");
     let (s, _a) = signed_in(&e);
-    let r = s.post("/answer", json!({"id": one, "reply": "maybe"}));
-    assert_eq!(r.status, 400, "{}", r.text);
-    let r = s.post("/answer", json!({"id": one, "reply": "yes"}));
-    assert_eq!(r.status, 200, "{}", r.text);
-    let r = s.post("/answer", json!({"id": one, "reply": "no"}));
-    assert_eq!(r.status, 409, "answered once: {}", r.text);
     let r = s.post(
         "/answer",
-        json!({"id": two, "reply": "x".repeat(1001), "free": true}),
+        json!({"id": one, "reply": "maybe", "card": e.card("decision", one)}),
     );
     assert_eq!(r.status, 400, "{}", r.text);
     let r = s.post(
         "/answer",
-        json!({"id": two, "reply": "  only release tags  ", "free": true}),
+        json!({"id": one, "reply": "yes", "card": e.card("decision", one)}),
+    );
+    assert_eq!(r.status, 200, "{}", r.text);
+    let r = s.post(
+        "/answer",
+        json!({"id": one, "reply": "no", "card": e.card("decision", one)}),
+    );
+    assert_eq!(r.status, 409, "answered once: {}", r.text);
+    let r = s.post(
+        "/answer",
+        json!({"id": two, "reply": "x".repeat(1001), "free": true, "card": e.card("decision", two)}),
+    );
+    assert_eq!(r.status, 400, "{}", r.text);
+    let r = s.post(
+        "/answer",
+        json!({"id": two, "reply": "  only release tags  ", "free": true, "card": e.card("decision", two)}),
     );
     assert_eq!(r.status, 200, "{}", r.text);
     let st = e.state();
@@ -2949,9 +2985,15 @@ fn a_minted_session_can_answer_and_mark_todos_but_not_approve_or_accept() {
     );
     s.csrf = who.body["csrf"].as_str().map(str::to_string);
 
-    let r = s.post("/answer", json!({"id": decision, "reply": "yes"}));
+    let r = s.post(
+        "/answer",
+        json!({"id": decision, "reply": "yes", "card": e.card("decision", decision)}),
+    );
     assert_eq!(r.status, 200, "answers keep the session alone: {}", r.text);
-    let r = s.post("/todo", json!({"id": todo, "action": "done"}));
+    let r = s.post(
+        "/todo",
+        json!({"id": todo, "action": "done", "card": e.card("todo", todo)}),
+    );
     assert_eq!(r.status, 200, "todos keep the session alone: {}", r.text);
 
     let approve = json!({"subject": "pr:o/r#7", "head": HEAD, "card": s.card_id("pr:o/r#7")});
@@ -3013,7 +3055,7 @@ fn the_session_cookie_has_the_host_prefix_and_the_old_name_is_ignored() {
     assert_eq!(who.body["session"], false, "{}", who.text);
     let mut old = s.req("POST", "/todo");
     old.cookie_name = "podio_session";
-    old.body = json!({"id": todo, "action": "done"});
+    old.body = json!({"id": todo, "action": "done", "card": e.card("todo", todo)});
     let r = s.send(&old);
     assert_eq!(
         r.status, 401,
@@ -3021,8 +3063,11 @@ fn the_session_cookie_has_the_host_prefix_and_the_old_name_is_ignored() {
         r.text
     );
     assert_eq!(
-        s.post("/todo", json!({"id": todo, "action": "done"}))
-            .status,
+        s.post(
+            "/todo",
+            json!({"id": todo, "action": "done", "card": e.card("todo", todo)})
+        )
+        .status,
         200
     );
 }
@@ -3619,7 +3664,7 @@ fn a_looser_policy_waits_for_the_page_answer_and_a_stricter_one_applies_at_once(
 
     let r = s.post(
         "/answer",
-        json!({"id": first, "reply": "apply", "free": true}),
+        json!({"id": first, "reply": "apply", "free": true, "card": e.card("decision", first)}),
     );
     assert_eq!(r.status, 400, "offered replies only: {}", r.text);
     let keep = json!({"id": first, "reply": "keep ask", "card": card["id"]});
@@ -3693,7 +3738,10 @@ fn a_page_answer_is_logged_and_delivered_to_the_owning_domain() {
     e.thread("garita", "domain", "here");
     let id = owned_decision(&e, "Require reviews on main?", "garita");
     let (s, _a) = signed_in(&e);
-    let r = s.post("/answer", json!({"id": id, "reply": "yes"}));
+    let r = s.post(
+        "/answer",
+        json!({"id": id, "reply": "yes", "card": e.card("decision", id)}),
+    );
     assert_eq!(r.status, 200, "{}", r.text);
     assert_eq!(r.body["delivered_to"], "garita", "{}", r.text);
     assert!(r.body.get("undelivered").is_none(), "{}", r.text);
@@ -3745,7 +3793,10 @@ fn an_undelivered_page_answer_stays_undelivered_and_resend_delivers_it() {
     e.fail("t3", true);
     let id = owned_decision(&e, "Require reviews on main?", "garita");
     let (s, _a) = signed_in(&e);
-    let r = s.post("/answer", json!({"id": id, "reply": "no"}));
+    let r = s.post(
+        "/answer",
+        json!({"id": id, "reply": "no", "card": e.card("decision", id)}),
+    );
     assert_eq!(r.status, 200, "{}", r.text);
     assert_eq!(r.body["delivered_to"], Value::Null, "{}", r.text);
     let ms = e.messages();
@@ -3791,7 +3842,10 @@ fn an_answer_for_a_thread_on_another_machine_goes_over_ssh_and_a_failure_is_reco
     let one = owned_decision(&e, "Require reviews on main?", "kit");
     let two = owned_decision(&e, "Protect tags?", "kit");
     let (s, _a) = signed_in(&e);
-    let r = s.post("/answer", json!({"id": one, "reply": "yes"}));
+    let r = s.post(
+        "/answer",
+        json!({"id": one, "reply": "yes", "card": e.card("decision", one)}),
+    );
     assert_eq!(r.status, 200, "{}", r.text);
     assert_eq!(r.body["delivered_to"], "kit", "{}", r.text);
     let log = e.ssh_log();
@@ -3801,7 +3855,10 @@ fn an_answer_for_a_thread_on_another_machine_goes_over_ssh_and_a_failure_is_reco
     assert!(e.t3_log().is_empty(), "not sent locally");
 
     e.fail("ssh", true);
-    let r = s.post("/answer", json!({"id": two, "reply": "no"}));
+    let r = s.post(
+        "/answer",
+        json!({"id": two, "reply": "no", "card": e.card("decision", two)}),
+    );
     assert_eq!(r.status, 200, "{}", r.text);
     assert_eq!(r.body["delivered_to"], Value::Null, "{}", r.text);
     let ms = e.messages();
@@ -3829,7 +3886,7 @@ fn todo_outcomes_are_logged_and_delivered_to_their_owner() {
         (done, "done", None),
         (skip, "skip", Some("later")),
     ] {
-        let mut body = json!({"id": id, "action": action});
+        let mut body = json!({"id": id, "action": action, "card": e.card("todo", id)});
         if let Some(t) = text {
             body["text"] = json!(t);
         }
@@ -3868,7 +3925,10 @@ fn central_is_woken_only_when_the_owner_is_not_told_and_the_wake_rules_allow() {
     let (s, _a) = signed_in(&e);
 
     let mine = add_decision(&e, "Protect tags?");
-    let r = s.post("/answer", json!({"id": mine, "reply": "yes"}));
+    let r = s.post(
+        "/answer",
+        json!({"id": mine, "reply": "yes", "card": e.card("decision", mine)}),
+    );
     assert_eq!(r.body["delivered_to"], "central", "{}", r.text);
     let ms = e.messages();
     let m = message_for(&ms, &format!("decision {mine}"))[0];
@@ -3889,7 +3949,10 @@ fn central_is_woken_only_when_the_owner_is_not_told_and_the_wake_rules_allow() {
         st.meta.insert("central_wake".into(), json!("urgent"));
     });
     let quiet = add_decision(&e, "Protect branches?");
-    let r = s.post("/answer", json!({"id": quiet, "reply": "yes"}));
+    let r = s.post(
+        "/answer",
+        json!({"id": quiet, "reply": "yes", "card": e.card("decision", quiet)}),
+    );
     assert_eq!(r.body["delivered_to"], Value::Null, "{}", r.text);
     assert!(message_for(&e.messages(), &format!("decision {quiet}")).is_empty());
     assert!(
@@ -3904,7 +3967,10 @@ fn central_is_woken_only_when_the_owner_is_not_told_and_the_wake_rules_allow() {
         st.meta.insert("page_wake".into(), json!("always"));
     });
     let always = add_decision(&e, "Protect releases?");
-    let r = s.post("/answer", json!({"id": always, "reply": "yes"}));
+    let r = s.post(
+        "/answer",
+        json!({"id": always, "reply": "yes", "card": e.card("decision", always)}),
+    );
     assert_eq!(
         r.body["delivered_to"], "central",
         "page_wake always: {}",
@@ -3916,7 +3982,10 @@ fn central_is_woken_only_when_the_owner_is_not_told_and_the_wake_rules_allow() {
         st.meta.remove("page_wake");
     });
     let told = owned_decision(&e, "Require reviews?", "garita");
-    let r = s.post("/answer", json!({"id": told, "reply": "yes"}));
+    let r = s.post(
+        "/answer",
+        json!({"id": told, "reply": "yes", "card": e.card("decision", told)}),
+    );
     assert_eq!(r.body["delivered_to"], "garita", "{}", r.text);
     assert_eq!(
         message_for(&e.messages(), &format!("decision {told}")).len(),
@@ -3926,7 +3995,10 @@ fn central_is_woken_only_when_the_owner_is_not_told_and_the_wake_rules_allow() {
     let before = e.t3_log().len();
     e.fail("t3-t-garita", true);
     let missed = owned_decision(&e, "Require signatures?", "garita");
-    let r = s.post("/answer", json!({"id": missed, "reply": "no"}));
+    let r = s.post(
+        "/answer",
+        json!({"id": missed, "reply": "no", "card": e.card("decision", missed)}),
+    );
     assert_eq!(
         r.body["delivered_to"], "central",
         "the owner wasn't told, so central is: {}",
@@ -6205,13 +6277,13 @@ fn merge_all_merges_the_ready_cards_in_the_listed_order() {
     let page = s.get("/").text;
     assert!(page.contains("class=\"uk-btn uk-btn--go act merge-btn\" data-action=\"merge-batch\""));
     assert!(page.contains("Merge all ready (2)") && !page.contains("What it does"));
-    let items = json!([[second, HEAD], [first, HEAD]]);
+    let items = json!([bar["items"][1], bar["items"][0]]);
     let wrong = json!({"items": items, "card": bar["card"]});
     let r = s.post("/merge-batch", s.step_up(&mut a, "/merge-batch", &wrong));
     assert_eq!(r.status, 409, "a list the bar didn't show: {}", r.text);
     assert_eq!(r.body["github_asked"], false, "{}", r.text);
 
-    let twice = json!({"items": [[first, HEAD], [first, HEAD]], "card": "x"});
+    let twice = json!({"items": [bar["items"][0], bar["items"][0]], "card": "x"});
     let r = s.post("/merge-batch", s.step_up(&mut a, "/merge-batch", &twice));
     assert_eq!(r.status, 400, "{}", r.text);
 
@@ -8967,9 +9039,15 @@ fn every_accepted_action_is_signed_recorded_and_checks_offline() {
     let r = s.post("/approve", s.step_up(&mut a, "/approve", &body));
     assert_eq!(r.status, 200, "{}", r.text);
     // A body the page can't sign in canonical form is refused before anything runs.
-    let r = s.post("/answer", json!({"id": plain, "reply": "yes", "x": 1.5}));
+    let r = s.post(
+        "/answer",
+        json!({"id": plain, "reply": "yes", "x": 1.5, "card": e.card("decision", plain)}),
+    );
     assert_eq!(r.status, 400, "{}", r.text);
-    let r = s.post("/answer", json!({"id": plain, "reply": "yes"}));
+    let r = s.post(
+        "/answer",
+        json!({"id": plain, "reply": "yes", "card": e.card("decision", plain)}),
+    );
     assert_eq!(r.status, 200, "{}", r.text);
 
     let public = e.dir.join("home/.config/podio/public");
@@ -9126,7 +9204,10 @@ fn a_brokered_page_never_opens_a_store_and_the_broker_writes_only_what_the_page_
     let body = json!({"subject": "pr:o/r#7", "head": HEAD, "card": card});
     let r = s.post("/approve", s.step_up(&mut a, "/approve", &body));
     assert_eq!(r.status, 200, "{}", r.text);
-    let r = s.post("/answer", json!({"id": plain, "reply": "yes"}));
+    let r = s.post(
+        "/answer",
+        json!({"id": plain, "reply": "yes", "card": e.card("decision", plain)}),
+    );
     assert_eq!(r.status, 200, "{}", r.text);
     assert!(
         !Path::new(nowhere).exists(),
@@ -9487,4 +9568,488 @@ fn sealing_waits_until_nothing_is_queued_or_saved_signed_or_not() {
         "{}",
         String::from_utf8_lossy(&ok.stderr)
     );
+}
+
+/// A script that stops whoever runs it first until `meanwhile` lets it go on.
+fn barrier(e: &Env) -> PathBuf {
+    let p = e.dir.join("barrier.sh");
+    let d = e.dir.display();
+    fs::write(
+        &p,
+        format!("#!/bin/sh\nmkdir {d}/at 2>/dev/null || exit 0\nwhile [ ! -e {d}/go ]; do sleep 0.02; done\n"),
+    )
+    .unwrap();
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    p
+}
+
+/// Posts `body`, makes `change` once the action is stopped at the barrier, and lets it finish.
+fn meanwhile(
+    e: &Env,
+    s: &Server,
+    path: &'static str,
+    body: Value,
+    change: impl FnOnce(&mut State),
+) -> Resp {
+    std::thread::scope(|sc| {
+        let sent = sc.spawn(move || s.post(path, body));
+        let stopped = eventually(|| e.dir.join("at").exists());
+        e.edit(change);
+        fs::write(e.dir.join("go"), "").unwrap();
+        let r = sent.join().unwrap();
+        assert!(stopped, "never reached the barrier: {}", r.text);
+        r
+    })
+}
+
+/// New words on an item, by a writer that leaves its `edited` and `since` as they were.
+fn reword(st: &mut State, coll: Collection, id: i64, title: &str) {
+    let items = st.list_mut(coll);
+    items.iter_mut().find(|d| d["id"] == id).unwrap()["title"] = json!(title);
+}
+
+fn decision_of(e: &Env, id: i64) -> Value {
+    let st = e.state();
+    let ds = st.list(Collection::Decisions);
+    ds.iter().find(|d| d["id"] == id).unwrap().clone()
+}
+
+fn assert_changed(r: &Resp) {
+    assert_eq!(r.status, 409, "{}", r.text);
+    assert!(r.text.contains("the card changed"), "{}", r.text);
+    assert_eq!(
+        r.body["github_asked"], false,
+        "nothing was sent: {}",
+        r.text
+    );
+}
+
+#[test]
+fn a_card_that_changes_once_github_was_asked_says_so() {
+    for (path, extra, via) in [
+        ("/merge", json!({}), "watch"),
+        ("/approve-merge", json!({"needs_approval": true}), "watch"),
+        (
+            "/approve-merge",
+            json!({"needs_approval": true}),
+            "auto-merge",
+        ),
+    ] {
+        let e = Env::new();
+        let stop = barrier(&e);
+        let cfg = base64_std(&format!("page:\n  merge: true\n  merge_via: {via}\n"));
+        fs::write(
+            e.dir.join("gh/contents.json"),
+            json!({"content": cfg}).to_string(),
+        )
+        .unwrap();
+        github_pr(&e, HEAD, "REVIEW_REQUIRED", false);
+        let id = merge_todo(&e, 7, HEAD, "standard", &extra);
+        let (s, mut a) = signed_in(&e);
+        let card = checked_card(&s, &format!("todo:{id}"));
+        let body = json!({"todo": id, "head": HEAD, "card": card["id"]});
+        let signed = s.step_up(&mut a, path, &body);
+        // Stops as the approval is posted: what comes after it is refused.
+        fs::copy(&stop, e.dir.join("gh/hook.api+-X")).unwrap();
+        let r = meanwhile(&e, &s, path, signed, |st| {
+            reword(st, Collection::Todos, id, "Merge something else");
+        });
+        assert_eq!(r.status, 409, "{path} {via}: {}", r.text);
+        assert!(r.text.contains("the card changed"), "{}", r.text);
+        assert_eq!(r.body["github_asked"], true, "{path} {via}: {}", r.text);
+        let calls = e.gh_calls();
+        assert_eq!(calls.matches("event=APPROVE").count(), 1, "{calls}");
+        assert!(!calls.contains("pr merge"), "{calls}");
+    }
+}
+
+#[test]
+fn an_answer_or_done_applies_only_to_the_card_version_shown() {
+    let e = Env::new();
+    let (d, t) = (
+        add_decision(&e, "Protect main?"),
+        add_todo(&e, "Rotate it", &json!({})),
+    );
+    let (s, _a) = signed_in(&e);
+    let (d1, t1) = (e.card("decision", d), e.card("todo", t));
+    e.edit(|st| {
+        reword(st, Collection::Decisions, d, "Unprotect main?");
+        reword(st, Collection::Todos, t, "Publish it");
+    });
+    let (d2, t2) = (e.card("decision", d), e.card("todo", t));
+    assert_ne!(d1, d2, "two edits in one second are two versions");
+    assert_ne!(t1, t2);
+    assert_changed(&s.post("/answer", json!({"id": d, "reply": "yes", "card": d1})));
+    assert_changed(&s.post("/todo", json!({"id": t, "action": "done", "card": t1})));
+
+    e.edit(|st| reword(st, Collection::Decisions, d, "Protect main?"));
+    assert_changed(&s.post("/answer", json!({"id": d, "reply": "yes", "card": d2})));
+    let r = s.post("/answer", json!({"id": d, "reply": "yes", "card": d1}));
+    assert_eq!(r.status, 200, "the words shown are back: {}", r.text);
+    let r = s.post("/answer", json!({"id": d, "reply": "yes", "card": d1}));
+    assert_eq!(r.status, 409, "answered once: {}", r.text);
+    assert!(r.text.contains("no longer a card"), "{}", r.text);
+    let r = s.post("/todo", json!({"id": t, "action": "done", "card": t2}));
+    assert_eq!(r.status, 200, "{}", r.text);
+}
+
+#[test]
+fn an_answer_or_done_is_checked_against_the_state_it_writes() {
+    for path in ["/answer", "/todo"] {
+        let e = Env::new();
+        let stop = barrier(&e);
+        let (d, t) = (
+            add_decision(&e, "Protect main?"),
+            add_todo(&e, "Rotate it", &json!({})),
+        );
+        let (s, _a) = signed_in_with(&e, &[("PODIO_TEST_BEFORE_WRITE", stop.to_str().unwrap())]);
+        let body = match path {
+            "/answer" => json!({"id": d, "reply": "yes", "card": e.card("decision", d)}),
+            _ => json!({"id": t, "action": "done", "card": e.card("todo", t)}),
+        };
+        let r = meanwhile(&e, &s, path, body, |st| {
+            reword(st, Collection::Decisions, d, "Unprotect main?");
+            reword(st, Collection::Todos, t, "Publish it");
+        });
+        assert_changed(&r);
+        assert!(decision_of(&e, d)["answer"].is_null());
+        assert!(todo_of(&e, t)["done_at"].is_null());
+    }
+}
+
+#[test]
+fn every_action_names_the_card_it_acts_on() {
+    if windowless() {
+        return;
+    }
+    let e = Env::new();
+    e.ok("central", &["config", "set", "page.stepup_ttl", "24h"]);
+    github_pr(&e, HEAD, "APPROVED", true);
+    let d = add_decision(&e, "Protect main?");
+    let t = add_todo(&e, "Rotate it", &json!({}));
+    let m = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+    let ap = merge_todo(&e, 8, HEAD, "standard", &json!({"approve_only": true}));
+    let (s, _a) = signed_in(&e);
+    let bodies = [
+        ("/answer", json!({"id": d, "reply": "yes"})),
+        ("/todo", json!({"id": t, "action": "done"})),
+        ("/todo", json!({"id": t, "action": "note", "text": "x"})),
+        ("/accept", json!({"id": t, "head": HEAD})),
+        (
+            "/apply",
+            json!({"id": t, "head": HEAD, "sha256": "a".repeat(64)}),
+        ),
+        ("/approve", json!({"subject": "pr:o/r#7", "head": HEAD})),
+        ("/approve", json!({"todo": ap, "head": HEAD})),
+        ("/merge", json!({"todo": m, "head": HEAD})),
+        ("/approve-merge", json!({"todo": m, "head": HEAD})),
+        (
+            "/merge-batch",
+            json!({"items": [[m, HEAD, e.card("todo", m)]]}),
+        ),
+        (
+            "/merge-batch",
+            json!({"items": [[m, HEAD, ""]], "card": "x"}),
+        ),
+        (
+            "/gate",
+            json!({"todo": m, "gate": "bot", "action": "skip", "head": HEAD}),
+        ),
+    ];
+    for (path, body) in bodies {
+        for card in [None, Some("")] {
+            let mut b = body.clone();
+            if let Some(c) = card.filter(|_| b.get("card").is_none()) {
+                b["card"] = json!(c);
+            }
+            let r = s.post(path, b.clone());
+            assert_eq!(r.status, 400, "{path} {b}: {}", r.text);
+        }
+    }
+    let body =
+        json!({"path": "/approve-batch", "body": {"items": [[ap, HEAD, "x"]], "policy": "p"}});
+    let r = s.post("/auth/stepup/options", body);
+    assert_eq!(r.status, 403, "no step-up without a card: {}", r.text);
+    let calls = e.gh_calls();
+    assert!(!calls.contains("pr merge") && !calls.contains("event=APPROVE"));
+    assert!(decision_of(&e, d)["answer"].is_null());
+    for id in [t, m, ap] {
+        let t = todo_of(&e, id);
+        assert!(t["done_at"].is_null() && t["notes"].is_null(), "{t}");
+    }
+}
+
+#[test]
+fn a_card_id_from_before_an_upgrade_is_a_changed_card() {
+    let e = Env::new();
+    github_pr(&e, HEAD, "APPROVED", true);
+    let at = "2026-12-10T00:00:00+00:00";
+    let d = add_decision(&e, "Protect main?");
+    let t = add_todo(&e, "Rotate it", &json!({}));
+    let m = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+    let n = merge_todo(&e, 8, HEAD, "standard", &json!({}));
+    let (s, mut a) = signed_in(&e);
+    let old = format!("decision:{d}@{at}");
+    assert_changed(&s.post("/answer", json!({"id": d, "reply": "yes", "card": old})));
+    let old = format!("todo:{t}@{at}");
+    assert_changed(&s.post("/todo", json!({"id": t, "action": "done", "card": old})));
+    let old = format!("todo:{m}@{at}:{HEAD}");
+    let merge = json!({"todo": m, "head": HEAD, "card": old});
+    assert_changed(&s.post("/merge", s.step_up(&mut a, "/merge", &merge)));
+    let batch = json!({"items": [[m, HEAD], [n, HEAD]], "card": "batch@0"});
+    let r = s.post("/merge-batch", s.step_up(&mut a, "/merge-batch", &batch));
+    assert_eq!(r.status, 409, "an older page's list: {}", r.text);
+    assert!(!e.gh_calls().contains("pr merge"));
+
+    let gate = Env::new();
+    gate_pr(&gate, HEAD, 0);
+    let (s, mut a) = signed_in(&gate);
+    let old = json!({"subject": "pr:o/r#7", "head": HEAD, "card": format!("pr:o/r#7@{HEAD}")});
+    assert_changed(&s.post("/approve", s.step_up(&mut a, "/approve", &old)));
+    assert!(!gate.gh_calls().contains("event=APPROVE"));
+}
+
+#[test]
+fn a_queued_merge_is_carried_out_only_on_the_card_it_was_asked_on() {
+    let e = Env::new();
+    let (_s, _a, id) = queued_merge(&e);
+    let mut held = rate_held(&e, id);
+    held.as_object_mut().unwrap().remove("failed");
+    held["retry_at"] = json!("2026-01-01T00:00:00+00:00");
+    let due = |st: &mut State| {
+        reword(st, Collection::Todos, id, "Merge something else");
+        let t = st.list_mut(Collection::Todos);
+        t.iter_mut().find(|t| t["id"] == id).unwrap()["merge"]["rate_limited"] = held.clone();
+    };
+    lift_limits(&e);
+    let _ = fs::remove_file(e.dir.join("gh/rate.json"));
+    e.edit(due);
+    // A try already under way when the card changed says something else, so it is made due again.
+    assert!(eventually(|| match rate_held(&e, id)["failed"].as_str() {
+        Some(f) if f.contains("the card changed") => true,
+        Some(_) => {
+            e.edit(due);
+            false
+        }
+        None => false,
+    }));
+    assert!(!e.gh_calls().contains("pr merge"), "{}", e.gh_calls());
+}
+
+/// A bar of the cards document, once `find` gives one.
+fn bar_of(s: &Server, find: impl Fn(&Value) -> Value) -> Value {
+    for _ in 0..100 {
+        let bar = find(&s.get("/cards.json").body["page"]);
+        if bar.is_object() {
+            return bar;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("no bar: {}", s.get("/cards.json").text)
+}
+
+#[test]
+fn a_batch_acts_only_on_the_cards_it_listed_and_goes_on_with_the_rest() {
+    for (path, extra, call) in [
+        ("/merge-batch", json!({}), "pr merge"),
+        (
+            "/approve-batch",
+            json!({"approve_only": true}),
+            "event=APPROVE",
+        ),
+    ] {
+        let e = Env::new();
+        let review = if path == "/merge-batch" {
+            "APPROVED"
+        } else {
+            ""
+        };
+        github_pr(&e, HEAD, review, true);
+        let kept = merge_todo(&e, 7, HEAD, "standard", &extra);
+        let changed = merge_todo(&e, 8, HEAD, "standard", &extra);
+        let (s, mut a) = signed_in(&e);
+        let bar = bar_of(&s, |p| match path {
+            "/merge-batch" => p["merge_all"].clone(),
+            _ => p["approve_all"][0].clone(),
+        });
+        let mut body = json!({"items": bar["items"], "card": bar["card"]});
+        if bar["policy"].is_string() {
+            body["policy"] = bar["policy"].clone();
+        }
+        let signed = s.step_up(&mut a, path, &body);
+        e.edit(|st| reword(st, Collection::Todos, changed, "Merge something else"));
+        let r = s.post(path, signed);
+        assert_eq!(r.status, 200, "{path}: {}", r.text);
+        for x in r.body["results"].as_array().unwrap() {
+            if x["todo"].as_str() == Some(changed.to_string().as_str()) {
+                assert_eq!(x["status"], 409, "{path}: {x}");
+                assert!(x["error"].as_str().unwrap().contains("the card changed"));
+            } else {
+                assert_eq!(x["status"], 200, "{path}: {x}");
+            }
+        }
+        assert!(todo_of(&e, kept)["done_at"].is_string(), "{path}");
+        assert!(todo_of(&e, changed)["done_at"].is_null(), "{path}");
+        assert_eq!(e.gh_calls().matches(call).count(), 1, "{}", e.gh_calls());
+    }
+}
+
+#[test]
+fn a_card_that_changes_while_github_is_read_is_neither_merged_nor_approved() {
+    for (path, extra, review) in [
+        ("/merge", json!({}), "APPROVED"),
+        ("/merge", json!({}), ""),
+        ("/approve-merge", json!({"needs_approval": true}), ""),
+        ("/approve", json!({"approve_only": true}), ""),
+    ] {
+        let e = Env::new();
+        let stop = barrier(&e);
+        github_pr(&e, HEAD, review, true);
+        let id = merge_todo(&e, 7, HEAD, "standard", &extra);
+        let (s, mut a) = signed_in(&e);
+        let card = checked_card(&s, &format!("todo:{id}"));
+        let body = json!({"todo": id, "head": HEAD, "card": card["id"]});
+        let signed = s.step_up(&mut a, path, &body);
+        fs::copy(&stop, e.dir.join("gh/hook.pr+view")).unwrap();
+        let r = meanwhile(&e, &s, path, signed, |st| {
+            reword(st, Collection::Todos, id, "Merge something else");
+        });
+        assert_changed(&r);
+        let calls = e.gh_calls();
+        assert!(!calls.contains("pr merge"), "{path}: {calls}");
+        assert!(!calls.contains("event=APPROVE"), "{path}: {calls}");
+        let t = todo_of(&e, id);
+        assert!(t["done_at"].is_null() && t["merge"]["awaiting"].is_null());
+    }
+
+    let e = Env::new();
+    let stop = barrier(&e);
+    gate_pr(&e, HEAD, 0);
+    let (s, mut a) = signed_in(&e);
+    let body = approve_body(&s);
+    let signed = s.step_up(&mut a, "/approve", &body);
+    fs::copy(&stop, e.dir.join("gh/hook.pr+view")).unwrap();
+    let r = meanwhile(&e, &s, "/approve", signed, |st| {
+        st.list_mut(Collection::Prs)[0]["title"] = json!("Something else");
+    });
+    assert_changed(&r);
+    assert!(!e.gh_calls().contains("event=APPROVE"));
+}
+
+#[test]
+fn a_card_that_changes_during_its_merge_is_logged_merged_but_not_settled() {
+    let e = Env::new();
+    let stop = barrier(&e);
+    github_pr(&e, HEAD, "APPROVED", true);
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+    let (s, mut a) = signed_in(&e);
+    checked_card(&s, &format!("todo:{id}"));
+    let signed = s.step_up(&mut a, "/merge", &merge_body(&s, id, HEAD, false));
+    fs::copy(&stop, e.dir.join("gh/hook.pr+merge")).unwrap();
+    let r = meanwhile(&e, &s, "/merge", signed, |st| {
+        reword(st, Collection::Todos, id, "Merge something else");
+    });
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert_eq!(r.body["merged"], MERGED_AS, "{}", r.text);
+    let warning = r.body["warning"].as_str().unwrap_or_default();
+    assert!(warning.contains("the card changed"), "{}", r.text);
+    assert!(todo_of(&e, id)["done_at"].is_null());
+    assert_eq!(e.store().events(Some("merge.done"), 0).unwrap().len(), 1);
+}
+
+#[test]
+fn accept_and_apply_push_only_while_the_card_is_the_one_shown() {
+    for path in ["/accept", "/apply"] {
+        let e = Env::new();
+        let stop = barrier(&e);
+        let (bare, co, branch, id) = if path == "/accept" {
+            let o = Origin::new(&e, true);
+            let id = o.todo(&e, &json!({}));
+            (o.bare, o.co, "rfc-5", id)
+        } else {
+            let (bare, _, co, id) = apply_setup(&e);
+            (bare, co, "fix-ci", id)
+        };
+        let (s, mut a) = signed_in(&e);
+        let body = if path == "/accept" {
+            accept_body(&accept_card(&s, id), id)
+        } else {
+            apply_body(&apply_card(&s, id), id)
+        };
+        let signed = s.step_up(&mut a, path, &body);
+        let tip = out(&bare, &["rev-parse", branch]);
+        fs::copy(&stop, co.join(".git/hooks/pre-commit")).unwrap();
+        let r = meanwhile(&e, &s, path, signed, |st| {
+            reword(st, Collection::Todos, id, "Something else");
+        });
+        assert_changed(&r);
+        assert_eq!(out(&bare, &["rev-parse", branch]), tip, "nothing pushed");
+        assert!(still_open(&e, id));
+    }
+}
+
+#[test]
+fn a_record_card_is_done_or_skipped_under_the_id_the_page_shows() {
+    let e = Env::new();
+    let o = Origin::new(&e, true);
+    let id = o.todo(&e, &json!({}));
+    let (s, _a) = signed_in(&e);
+    let shown = accept_card(&s, id)["id"].as_str().unwrap().to_string();
+    let bare = json!({"id": id, "action": "done", "card": e.card("todo", id)});
+    assert_changed(&s.post("/todo", bare));
+    let r = s.post("/todo", json!({"id": id, "action": "done", "card": shown}));
+    assert_eq!(r.status, 200, "{}", r.text);
+}
+
+#[test]
+fn a_gate_click_acts_only_while_the_card_is_the_one_shown() {
+    for op in ["request", "skip"] {
+        let e = Env::new();
+        let stop = barrier(&e);
+        fs::write(
+            e.dir.join("gh/contents.json"),
+            json!({"content": base64_std(GATED)}).to_string(),
+        )
+        .unwrap();
+        github_pr(&e, HEAD, "APPROVED", true);
+        let id = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+        let (s, _a) = signed_in(&e);
+        checked_card(&s, &format!("todo:{id}"));
+        let body = gate_body(&s, id, "bot", op, HEAD);
+        fs::copy(&stop, e.dir.join("gh/hook.pr+view")).unwrap();
+        let r = meanwhile(&e, &s, "/gate", body, |st| {
+            reword(st, Collection::Todos, id, "Merge something else");
+        });
+        assert_changed(&r);
+        assert!(!e.gh_calls().contains("pr comment"), "{op}");
+        let st = e.state();
+        let gate = &st.list(Collection::Prs)[0]["gates"]["bot"]["state"];
+        assert!(gate != "skipped" && gate != "pending", "{op}: {gate}");
+    }
+}
+
+#[test]
+fn a_kept_approval_covers_only_the_checks_it_was_given_to_clear() {
+    // A page behind a broker carries out only approvals its person signed, and this one isn't.
+    if windowless() {
+        return;
+    }
+    let e = Env::new();
+    github_pr(&e, HEAD, "APPROVED", true);
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({"approval_clears": ["ci"]}));
+    e.edit(|st| {
+        let t = st.list_mut(Collection::Todos);
+        t[0]["merge"]["awaiting"] = json!({"by": ME, "head": HEAD, "approved_at": "2026-12-10T00:00:00+00:00",
+            "via": "watch", "auth": "passkey+stepup", "clears": []});
+    });
+    let (_s, _a) = signed_in_with(&e, &[("PODIO_MERGE_WATCH_EVERY", "1")]);
+    assert!(eventually(|| {
+        todo_of(&e, id)["merge"]["awaiting"]["failed"].is_string()
+    }));
+    let aw = todo_of(&e, id)["merge"]["awaiting"].clone();
+    assert!(
+        aw["failed"].as_str().unwrap().contains("approve it again"),
+        "{aw}"
+    );
+    assert!(!e.gh_calls().contains("pr merge"), "{}", e.gh_calls());
 }

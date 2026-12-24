@@ -892,11 +892,11 @@
     if (out.key) return out.to ? "Saved: " + out.to.rule : "Revoked " + out.key;
     if (out.results && out.policy) {
       return out.results.map((r) => "#" + r.todo + ": " + (r.status === 200 ? (r.already ? "already approved" : "approved at " + String(r.approved).slice(0, 7))
-        : r.status === 202 ? (r.message || "queued") : "not approved: " + (noReload(r.error) || "HTTP " + r.status))).join("\n");
+        : r.status === 202 ? (r.message || "queued") : "not approved: " + itemWhy(r))).join("\n");
     }
     if (out.results) {
       return out.results.map((r) => "#" + r.todo + ": " + (r.merged ? "merged as " + String(r.merged).slice(0, 7)
-        : r.status === 202 ? (r.message || "approved; merges when green") : "not merged: " + (noReload(r.error) || "HTTP " + r.status))).join("\n");
+        : r.status === 202 ? (r.message || "approved; merges when green") : "not merged: " + itemWhy(r))).join("\n");
     }
     if (out.queued) return "In the merge queue";
     if (out.auto) return "Auto-merge on";
@@ -990,6 +990,8 @@
   }
   // The page brings the new version itself, so an error's own advice to reload is left out.
   const noReload = (why) => String(why || "").replace(/[;:,.]?\s*(and )?reload\b.*$/, "");
+  /** One item of a batch that didn't go through: why, and to look again when its card changed. */
+  const itemWhy = (r) => { const why = r.error || "HTTP " + r.status, said = noReload(why); return said === why ? why : said + "; look again"; };
   /** What a refused action says. Whether anything was sent is said only as the server reports it. */
   function lookAgain(why, asked) {
     const said = noReload(why || "Refused").replace(/^./, (c) => c.toUpperCase());

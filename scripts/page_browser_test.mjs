@@ -78,14 +78,14 @@ class Site {
     this.door.on("connection", (s) => { this.sockets.add(s); s.on("close", () => this.sockets.delete(s)); });
     await this.open();
   }
-  pr(head, review = "APPROVED") {
+  pr(head, review = "APPROVED", merged = false) {
     writeFileSync(join(this.dir, "gh/pr.json"), JSON.stringify({
       url: "https://github.com/o/r/pull/7", state: "OPEN", headRefOid: head, baseRefName: "main", reviewDecision: review,
       author: { login: "someone" }, latestReviews: [], mergeable: "MERGEABLE", additions: 3, deletions: 1, changedFiles: 1,
       files: [{ path: "src/a.rs", additions: 3, deletions: 1 }], statusCheckRollup: [],
     }));
     writeFileSync(join(this.dir, "gh/mergestate.json"), JSON.stringify({
-      data: { repository: { pullRequest: { state: "OPEN", headRefOid: head, isInMergeQueue: false, mergeCommit: null, autoMergeRequest: null } } },
+      data: { repository: { pullRequest: { state: merged ? "MERGED" : "OPEN", headRefOid: head, isInMergeQueue: false, mergeCommit: merged ? { oid: "c".repeat(40) } : null, autoMergeRequest: null } } },
     }));
   }
   env() {
@@ -97,6 +97,24 @@ class Site {
   podio(...a) {
     const out = execFileSync(PODIO, a, { env: this.env(), encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
     try { return JSON.parse(out); } catch { return out; }
+  }
+  git(dir, ...a) { return execFileSync("git", ["-C", dir, ...a], { env: this.env(), encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim(); }
+  /** A repo with a proposed record on branch `rfc-5`: its origin, a clone to push from and a checkout. */
+  repo() {
+    const [bare, seed, co] = ["origin.git", "seed", "co"].map((d) => join(this.dir, d)), record = "docs/rfc/RFC-5-x.md";
+    writeFileSync(join(this.dir, "home/.gitconfig"), `[user]\n\tname = Page Test\n\temail = page@example.com\n[init]\n\tdefaultBranch = main\n[url "${bare}"]\n\tinsteadOf = https://github.com/o/r.git\n`);
+    this.git(this.dir, "init", "--bare", "-q", bare);
+    this.git(this.dir, "init", "-q", seed);
+    mkdirSync(join(seed, "docs/rfc"), { recursive: true });
+    writeFileSync(join(seed, "README.md"), "x\n");
+    const push = (branch) => { this.git(seed, "add", "."); this.git(seed, "commit", "-qm", "change"); this.git(seed, "push", "-q", bare, branch); };
+    push("main");
+    this.git(seed, "checkout", "-qb", "rfc-5");
+    const write = (why) => writeFileSync(join(seed, record), `---\nStatus: Proposed\nDate: 2026-12-01\n---\n# 5 — X\n\n## Decision\n\n${why}\n`);
+    write("We adopt X.");
+    push("rfc-5");
+    this.git(this.dir, "clone", "-q", "https://github.com/o/r.git", co);
+    return { co, record, change: (why) => { write(why); push("rfc-5"); return this.git(seed, "rev-parse", "HEAD"); } };
   }
   todo(title, ...more) { const t = this.podio("todo", "add", title, "--why", "It is waiting.", ...more); return t.id; }
   async serve() {
@@ -668,6 +686,60 @@ const CASES = {
     assert.equal(site.podio("todo", "list").length, 1);
     await tab.click(button(a, "done"));
     await tab.until(`!${row(a)}`);
+  },
+
+  async "an Accept card whose branch moves keeps its place, and its id's branch tip counts for what was typed"(site, tab) {
+    site.podio("config", "page.github_every=2s");
+    const repo = site.repo();
+    const a = site.todo("Accept RFC-5", "--accept", repo.co, "rfc-5", repo.record), b = site.todo("Second task");
+    await signIn(site, tab);
+    await tab.go(site.origin + "/#needs");
+    await tab.until(`!!${button(a, "accept")} && /@.+:[0-9a-f]{32}:[0-9a-f]{40}$/.test(${item(a)}.dataset.for)`, "an id with a digest and a tip");
+    await tab.click(row(a) + ".querySelector('.uk-session__title')");
+    await sleep(600);
+    await tab.click(item(a) + ".querySelector('details.free summary')");
+    await tab.click(item(a) + ".querySelector('textarea[data-field=note]')");
+    await tab.type("check X");
+    await tab.away();
+    await tab.mark();
+    const tip = repo.change("We adopt Y instead.");
+    await tab.until(`${item(a)}.dataset.for.endsWith(":${tip}")`, "the new tip");
+    assert.ok(await tab.ev(`!${item(a)}.hidden && ${row(a)}.getAttribute("aria-selected") === "true" && ${row(a)}.dataset.id === ${item(a)}.dataset.for && document.activeElement.value === "check X"`));
+    await tab.same(`todo:${a}`, `todo:${b}`);
+    await sleep(600);
+    const notes = () => JSON.stringify(site.podio("todo", "list").find((t) => t.id === a)).includes("check X");
+    await tab.click(button(a, "note"));
+    await tab.until(`${item(a)}.querySelector(".result").textContent.includes("Check what you wrote still fits")`);
+    assert.ok(!notes());
+    await tab.click(button(a, "note"));
+    await tab.until(`${item(a)}.querySelector("textarea[data-field=note]").value === ""`, "the note goes through");
+    assert.ok(notes());
+    await tab.until(`!!${item(a)}.querySelector(".note")`, "the note on the card");
+    await sleep(600);
+    await tab.click(button(a, "done"));
+    await tab.until(`!${row(a)}`, "Done takes the id with its tip");
+  },
+
+  async "a batch goes on past a card that changed, and says to look again at that one"(site, tab) {
+    site.pr(HEAD, "APPROVED", true);
+    const a = site.todo("Merge o/r#7", "--merge", `https://github.com/o/r/pull/7@${HEAD}`), b = site.todo("Merge o/r#8", "--merge", `https://github.com/o/r/pull/8@${HEAD}`);
+    await signIn(site, tab);
+    const all = "document.querySelector('.batch button.act[data-action=merge-batch]')";
+    await tab.go(site.origin + "/#prs");
+    await tab.until(`!!${all} && !${all}.disabled`, "Merge all");
+    assert.ok(await tab.ev(`JSON.parse(${all}.dataset.items).every((i) => i.length === 3 && [...document.querySelectorAll(".uk-session")].some((r) => r.dataset.id === i[2]))`), "each item names the card it shows");
+    await holdPrompt(tab);
+    await tab.click(all);
+    await tab.click(all);
+    await tab.until("__gets === 1", "the prompt");
+    site.podio("todo", "set", String(b), "Merge something else");
+    await sleep(1500);
+    await confirmPrompt(tab);
+    const said = "(document.querySelector('.batch .result') || document.querySelector('#notices')).textContent";
+    await tab.until(`${said}.includes("not merged: the card changed; look again")`);
+    assert.ok(await tab.ev(`${said}.includes("merged as ccccccc") && !/reload/i.test(${said})`), await tab.ev(said));
+    await tab.shot("batch-with-a-changed-card-desktop");
+    await tab.until(`!${row(a)} && !!${row(b)}`, "only the unchanged one is settled");
   },
 
   async "a refusal after GitHub was asked doesn't say nothing was sent"(site, tab) {
