@@ -1020,6 +1020,7 @@ exit 1
         assert_eq!(json_of(&o)["pending"], true);
         let m = e.wait("still trying", |m| m.get("retry").is_none());
         assert_eq!(m["delivered"], false);
+        assert!(m["error"].as_str().unwrap().contains("ECONNREFUSED"), "{m}");
         let listed = json_of(&e.run("central", &[], &["undelivered"]));
         assert_eq!(listed[0]["state"], "given_up", "{listed}");
         assert_eq!(e.arrived(), 0);

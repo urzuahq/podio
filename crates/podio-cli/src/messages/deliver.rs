@@ -155,7 +155,7 @@ pub(crate) fn refused(error: &str) -> bool {
     let e = error.to_ascii_lowercase();
     [
         "no such thread",
-        "not found",
+        "was not found",
         "is archived",
         "not a thread id",
         "refused the arguments",
@@ -489,6 +489,22 @@ mod tests {
         );
         assert_eq!(brief("    at foo (/a.js:1:2)\n"), "");
         assert!(!why("", "    at foo (/a.js:1:2)\n").contains("a.js"));
+    }
+
+    #[test]
+    fn a_missing_thread_is_a_refusal_and_a_missing_t3_is_not() {
+        assert!(refused("Thread t-1 was not found in project p-1."));
+        assert!(refused(
+            "Thread t-1 is archived and cannot receive messages."
+        ));
+        for passing in [
+            "bash: line 1: t3: command not found",
+            "sh: 1: t3: not found",
+            "t3 CLI not found",
+            "timed out",
+        ] {
+            assert!(!refused(passing), "{passing}");
+        }
     }
 
     #[test]

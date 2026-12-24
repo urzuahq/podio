@@ -219,6 +219,9 @@ pub(super) fn settle(m: &mut Value, tries: i64, tried: Tried, goes_on: bool) {
         }
         Tried::Unsure(e, after) => (None, e, after, false),
         Tried::Over => {
+            let last = m["error"].as_str().unwrap_or("no reason was recorded");
+            m["error"] =
+                format!("gave up, and it isn't in the thread; the last try: {last}").into();
             stop(m);
             return;
         }
