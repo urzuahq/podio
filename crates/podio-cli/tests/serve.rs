@@ -9934,10 +9934,10 @@ fn podio_re_runs_nothing_for_an_auto_merge_given_for_another_class() {
         calls.contains("--disable-auto") && !calls.contains("run rerun"),
         "{calls}"
     );
-    assert_eq!(
-        e.store().events(Some("merge.auto_off"), 0).unwrap().len(),
-        1
-    );
+    // Logged once the card says so.
+    let logged = || e.store().events(Some("merge.auto_off"), 0).unwrap().len();
+    assert!(eventually(|| logged() > 0));
+    assert_eq!(logged(), 1);
 }
 
 #[test]
@@ -9969,6 +9969,9 @@ fn a_merge_github_finished_settles_its_task_and_is_logged_once() {
             "{held}: {}",
             todo_of(&e, second)
         );
+        let logged = || e.store().events(Some("merge.done"), 0).unwrap().len();
+        assert!(eventually(|| logged() > 0), "{held}");
+        // Two more passes of the watch, which must add none.
         std::thread::sleep(Duration::from_millis(2500));
         let done = e.store().events(Some("merge.done"), 0).unwrap();
         assert_eq!(done.len(), 1, "{held}: {done:?}");
