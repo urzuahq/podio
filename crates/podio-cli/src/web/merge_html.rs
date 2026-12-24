@@ -891,7 +891,7 @@ pub(super) fn approve_all(doc: &Value) -> String {
         let n = items.len();
         let _ = write!(
             h,
-            "<uk-batch-approval class=\"uk-batch approve-batch\" pattern=\"{p}\"><p class=\"uk-batch__summary\">Approve these <span data-count>{n}</span> under one policy</p><p class=\"uk-batch__pattern\">Policy: <code>{p}</code></p><ul class=\"uk-batch__items\">",
+            "<uk-batch-approval class=\"uk-batch approve-batch\" pattern=\"{p}\" fixed><p class=\"uk-batch__summary\">Approve these <span data-count>{n}</span> under one policy</p><p class=\"uk-batch__pattern\">Policy: <code>{p}</code></p><ul class=\"uk-batch__items\">",
             p = esc(policy)
         );
         for it in items {
@@ -912,7 +912,7 @@ pub(super) fn approve_all(doc: &Value) -> String {
             );
             let _ = write!(
                 h,
-                "<li class=\"uk-batch__item\" data-id=\"{}\"><label><input type=\"checkbox\" checked disabled> {} {} at {}</label>{cost}</li>",
+                "<li class=\"uk-batch__item\" data-id=\"{}\"><span>{} {} at {}</span>{cost}</li>",
                 esc(&todo),
                 esc(&name),
                 esc(&title),

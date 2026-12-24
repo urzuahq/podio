@@ -1226,8 +1226,6 @@
     const d = e.target;
     if (d.matches && d.matches("details.diff") && d.open) loadDiff(d);
   }, true);
-  // The kit lets a line of the list be unticked, but the approval is for the whole list as it is shown.
-  document.addEventListener("click", (e) => { if (e.target.closest(".approve-batch .uk-batch__item label")) e.preventDefault(); }, true);
   document.addEventListener("uk-batch", (e) => {
     const bar = e.target.closest && e.target.closest(".approve-batch");
     if (!bar) return;

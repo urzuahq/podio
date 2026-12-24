@@ -1700,7 +1700,7 @@ const CASES = {
     let version = 1;
     // The bar is put in here: its cards need a gate, which this store has none of.
     site.rewrite = (h) => { const items = JSON.stringify([[m, HEAD, `one${version}`], [n, HEAD, `two${version}`]]).replaceAll('"', "&quot;");
-      return h.replace(/(<div class="view" id="view-prs"[^>]*>)/, `$1<uk-batch-approval class="uk-batch approve-batch" pattern="p"><p class="uk-batch__summary">Approve these <span data-count>2</span></p><ul class="uk-batch__items"><li class="uk-batch__item" data-id="${m}"><label><input type="checkbox" checked disabled> one ${version}</label></li><li class="uk-batch__item" data-id="${n}"><label><input type="checkbox" checked disabled> two ${version}</label></li></ul><div class="uk-batch__actions"><uk-hold-button duration="1500"><button type="button" class="uk-btn uk-btn--go act merge-btn" data-action="approve-batch" data-card="approve-batch@${version}" data-policy="p" data-items="${items}" data-arm="Tap again to approve these 2">Hold to approve all 2</button></uk-hold-button></div><p class="result" role="status"></p></uk-batch-approval>`); };
+      return h.replace(/(<div class="view" id="view-prs"[^>]*>)/, `$1<uk-batch-approval class="uk-batch approve-batch" pattern="p" fixed><p class="uk-batch__summary">Approve these <span data-count>2</span></p><ul class="uk-batch__items"><li class="uk-batch__item" data-id="${m}"><span>one ${version}</span></li><li class="uk-batch__item" data-id="${n}"><span>two ${version}</span></li></ul><div class="uk-batch__actions"><uk-hold-button duration="1500"><button type="button" class="uk-btn uk-btn--go act merge-btn" data-action="approve-batch" data-card="approve-batch@${version}" data-policy="p" data-items="${items}" data-arm="Tap again to approve these 2">Hold to approve all 2</button></uk-hold-button></div><p class="result" role="status"></p></uk-batch-approval>`); };
     site.answer = (q) => (q.method === "POST" && /\/(approve|merge)-batch$/.test(q.url) ? { status: 500, body: { error: "kept by the test" } } : null);
     const bar = "document.querySelector('.approve-batch button.act')", all = "document.querySelector('.batch:not(.approve-batch) button.act[data-action=merge-batch]')";
     const watch = `window.__sent = []; { const real = window.fetch; window.fetch = (u, o) => { if (/(approve|merge)-batch$/.test(String(u))) __sent.push([String(u), JSON.parse(o.body).card, o.body]); return real(u, o); }; } true`;
@@ -1711,9 +1711,9 @@ const CASES = {
       await tab.ev(watch);
       await tab.until(`!!${bar} && !${bar}.disabled && !!${all} && !${all}.disabled`, "both bars");
       await sleep(1000);
-      const box = "document.querySelector('.approve-batch input')";
-      await tab.click(box);
-      assert.deepEqual(await tab.ev(`[${box}.checked, document.querySelector(".approve-batch [data-count]").textContent]`), [true, "2"], "the list is approved whole, so no line of it can be unticked");
+      // The list is approved whole, so no line of it can be taken out.
+      await tab.click("document.querySelector('.approve-batch .uk-batch__item span')");
+      assert.deepEqual(await tab.ev(`[!!document.querySelector(".approve-batch input"), document.querySelector(".approve-batch").hasAttribute("fixed"), document.querySelector(".approve-batch [data-count]").textContent]`), [false, true, "2"]);
       // Held with nothing changing.
       let card = await tab.ev(`${bar}.dataset.card`);
       await tab.down(bar);
