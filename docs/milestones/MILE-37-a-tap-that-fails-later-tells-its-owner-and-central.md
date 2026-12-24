@@ -31,3 +31,4 @@ The person believes a tapped card is done. An approval that failed was marked on
 > | Date | Change | Class |
 > |---|---|---|
 > | 2026-12-24 | Initial record. | **structural** |
+> | 2026-12-24 | Time without an answer is counted by itself; a PR GitHub won't show is an answer. | additive |

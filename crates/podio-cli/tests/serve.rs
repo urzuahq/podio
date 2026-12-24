@@ -11560,12 +11560,17 @@ fn an_approval_outlives_github_not_answering() {
     if windowless() {
         return;
     }
-    for (call, what) in [("pr+view", "read"), ("pr+merge", "merge")] {
+    for (call, what, hours) in [
+        ("pr+view", "read", 1),
+        ("pr+merge", "merge", 1),
+        ("pr+view", "read, long after the approval", 4),
+        ("pr+merge", "merge, long after the approval", 4),
+    ] {
         let e = Env::new();
         e.thread("central", "central", "here");
         e.thread("api", "domain", "here");
         github_pr(&e, HEAD, "APPROVED", true);
-        let kept = json!({"by": ME, "head": HEAD, "approved_at": utc_ago(1), "via": "watch",
+        let kept = json!({"by": ME, "head": HEAD, "approved_at": utc_ago(hours), "via": "watch",
             "url": PR7, "class": "standard", "clears": []});
         let id = merge_todo(&e, 7, HEAD, "standard", &json!({"awaiting": kept}));
         limit(&e, call, "gh: Bad Gateway (HTTP 502)", "");
@@ -11590,4 +11595,129 @@ fn an_approval_outlives_github_not_answering() {
         );
         assert!(!e.messages().iter().any(|m| m["to"] == "central"));
     }
+}
+
+#[test]
+fn only_time_without_an_answer_ends_an_approval_github_doesnt_answer_about() {
+    if windowless() {
+        return;
+    }
+    // Since when there was no answer, and the last try that got none.
+    for (kind, last, ends) in [
+        ("awaiting", 4, false),
+        ("awaiting", 0, true),
+        ("rate_limited", 4, false),
+        ("rate_limited", 0, true),
+    ] {
+        let e = Env::new();
+        github_pr(&e, HEAD, "APPROVED", true);
+        let kept = json!({"by": ME, "head": HEAD, "approved_at": utc_ago(5), "at": utc_ago(5),
+            "via": "watch", "url": PR7, "class": "standard", "clears": [], "auth": "passkey",
+            "action": "merge", "retry_at": utc_ago(1), "attempts": 1,
+            "unread_at": utc_ago(4), "unread_last": utc_ago(last)});
+        let id = merge_todo(&e, 7, HEAD, "standard", &json!({kind: kept}));
+        limit(&e, "pr+view", "gh: Bad Gateway (HTTP 502)", "");
+        let _s = e.serve_with(Stdio::inherit(), &[("PODIO_MERGE_WATCH_EVERY", "1")]);
+        let now = || todo_of(&e, id)["merge"][kind].clone();
+        if ends {
+            assert!(
+                eventually(|| now()["failed"].is_string()),
+                "{kind}: {}",
+                now()
+            );
+            assert_eq!(now()["cause"], "unread", "{kind}: {}", now());
+            continue;
+        }
+        let since = now()["unread_at"].clone();
+        assert!(
+            eventually(|| now()["unread_at"] != since),
+            "{kind}: {}",
+            now()
+        );
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(now()["failed"].is_null(), "{kind}: {}", now());
+    }
+}
+
+#[test]
+fn a_pr_github_wont_show_is_an_answer_and_says_what_github_said() {
+    if windowless() {
+        return;
+    }
+    let gone = "GraphQL: Could not resolve to a PullRequest with the number of 7. (repository.pullRequest)";
+    let closed = "GraphQL: Resource not accessible by integration (repository.pullRequest)";
+    for said in [gone, closed, "gh: Not Found (HTTP 404)"] {
+        for kind in ["awaiting", "auto"] {
+            let e = Env::new();
+            e.thread("central", "central", "here");
+            e.thread("api", "domain", "here");
+            github_pr(&e, HEAD, "APPROVED", false);
+            let kept = json!({"by": ME, "head": HEAD, "approved_at": utc_ago(1), "at": utc_ago(1),
+                "via": "watch", "url": PR7, "class": "standard", "clears": [],
+                "unread_at": utc_ago(1), "unread_last": utc_ago(0)});
+            let id = merge_todo(&e, 7, HEAD, "standard", &json!({kind: kept}));
+            limit(&e, "pr+view", said, "");
+            limit(&e, "api+graphql", said, "");
+            let env = [("PODIO_MERGE_WATCH_EVERY", "1"), ("PODIO_RETRY_EVERY", "1")];
+            let _s = e.serve_with(Stdio::inherit(), &env);
+            assert!(eventually(|| !e.messages().is_empty()), "{kind}, {said}");
+            std::thread::sleep(Duration::from_secs(3));
+            let all = e.messages();
+            let to_owner = all.iter().filter(|m| m["to"] == "api").count();
+            assert_eq!(to_owner, 1, "{kind}, {said}: {all:?}");
+            for m in &all {
+                let text = m["text"].as_str().unwrap();
+                assert!(text.contains(said), "{kind}: {text}");
+                assert!(!text.contains("nothing to fix"), "{kind}: {text}");
+            }
+            let entry = todo_of(&e, id)["merge"][kind].clone();
+            assert!(
+                entry["unread_at"].is_null() || kind == "awaiting",
+                "{entry}"
+            );
+            assert_eq!(entry["failed"].is_string(), kind == "awaiting", "{entry}");
+        }
+    }
+}
+
+#[test]
+fn a_pass_that_read_the_old_card_leaves_a_re_pinned_one_alone() {
+    if windowless() {
+        return;
+    }
+    let e = Env::new();
+    e.thread("central", "central", "here");
+    e.thread("api", "domain", "here");
+    let new = "b".repeat(40);
+    let stop = barrier(&e);
+    github_pr(&e, HEAD, "APPROVED", false);
+    checks_red(&e, &["ci"]);
+    let kept = json!({"by": ME, "head": HEAD, "approved_at": minutes_ago(5), "via": "watch",
+        "url": PR7, "class": "standard", "clears": []});
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({"awaiting": kept}));
+    let env = [("PODIO_MERGE_WATCH_EVERY", "1"), ("PODIO_RETRY_EVERY", "1")];
+    let (s, _a) = signed_in_with(&e, &env);
+    // The page has read the PR for its card, so the next to read it is the watch.
+    checked_card(&s, &format!("todo:{id}"));
+    fs::copy(&stop, e.dir.join("gh/hook.pr+view")).unwrap();
+    assert!(eventually(|| e.dir.join("at").exists()));
+    e.edit(|st| {
+        let m = first_merge(st);
+        m["head"] = json!(new);
+        m["reset"] = json!({"by": ME, "head": HEAD, "approved_at": utc_ago(0), "at": utc_ago(0)});
+        m.as_object_mut().unwrap().remove("awaiting");
+    });
+    fs::write(e.dir.join("go"), "").unwrap();
+    assert!(eventually(|| !e.inbox().is_empty()));
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(e.inbox().len(), 1, "{:?}", e.inbox());
+    assert!(e.messages().is_empty(), "{:?}", e.messages());
+    assert!(todo_of(&e, id)["merge"]["awaiting"].is_null());
+}
+
+fn minutes_ago(mins: i64) -> String {
+    let when = format!("-{mins} minutes");
+    let args = ["-u", "-d", &when, "+%Y-%m-%dT%H:%M:%S+00:00"];
+    let o = Command::new("date").args(args).output().unwrap();
+    String::from_utf8(o.stdout).unwrap().trim().to_string()
 }

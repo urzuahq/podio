@@ -19,7 +19,7 @@ use crate::records::derive::todo_open;
 /// What podio or GitHub still finishes for a tap.
 const KEPT: [&str; 4] = ["queued", "auto", "awaiting", "rate_limited"];
 /// How old a reset by `podio ready` may be and still be news.
-const RESET_NEWS: i64 = 3600;
+const RESET_NEWS: i64 = 24 * 3600;
 /// How long GitHub may leave a card unread before its owner hears of it.
 const OUTAGE: i64 = 20 * 60;
 
@@ -44,6 +44,8 @@ pub(super) enum Cause {
     Limit,
     /// GitHub gave no answer.
     Unread,
+    /// GitHub answered that the PR isn't there, or that podio's login may not read it.
+    NoAccess,
     /// The approval went through and the rest didn't.
     Partial,
     Gate,
@@ -51,7 +53,7 @@ pub(super) enum Cause {
 }
 
 impl Cause {
-    const ALL: [Cause; 17] = [
+    const ALL: [Cause; 18] = [
         Cause::Changed,
         Cause::SignIn,
         Cause::Reviews,
@@ -66,6 +68,7 @@ impl Cause {
         Cause::AutoOff,
         Cause::Limit,
         Cause::Unread,
+        Cause::NoAccess,
         Cause::Partial,
         Cause::Gate,
         Cause::Held,
@@ -87,6 +90,7 @@ impl Cause {
             Cause::AutoOff => "auto-off",
             Cause::Limit => "limit",
             Cause::Unread => "unread",
+            Cause::NoAccess => "no-access",
             Cause::Partial => "partial",
             Cause::Gate => "gate",
             Cause::Held => "held",
@@ -133,6 +137,7 @@ impl Cause {
             ),
             Cause::AutoOff => "If nobody meant to turn it off, the user can tap again on the card.".into(),
             Cause::Limit | Cause::Unread => "There is nothing to fix in the PR, and don't push for this: the user can tap again on the card.".into(),
+            Cause::NoAccess => "It is yours to look into: GitHub answered that the PR is gone or that podio's login may not read it. Pushing doesn't help; once podio can read it, the user can tap again on the card.".into(),
             Cause::Partial => "The approval stands on GitHub and nothing is queued: look what stopped the merge; the user can tap again on the card.".into(),
             Cause::Gate => "It is yours: answer the gate, then the user can tap again on the card.".into(),
             Cause::Held => "Once the hold or order is met, the user can tap again on the card.".into(),
@@ -387,7 +392,7 @@ pub(super) fn tell_outage(st: &mut State) {
     if !outage_due(st) {
         return;
     }
-    let mut lines: Vec<(Option<String>, String)> = Vec::new();
+    let mut lines: Vec<(Option<String>, &'static str, String)> = Vec::new();
     for (i, k, _) in unanswered(st) {
         let t = &mut st.list_mut(Collection::Todos)[i];
         t["merge"][k]["outage_told"] = json!(now());
@@ -396,31 +401,43 @@ pub(super) fn tell_outage(st: &mut State) {
             py_str(t.get("id")),
             py_str(t["merge"].get("url"))
         );
-        lines.push((owner_of(t).map(str::to_string), line));
+        lines.push((owner_of(t).map(str::to_string), k, line));
     }
-    let said = |lines: &[&str]| {
+    let said = |of: &[(&'static str, &str)]| {
+        let names: Vec<&str> = of.iter().map(|(_, l)| *l).collect();
+        // GitHub finishes a queued or auto-merged PR by itself; podio drops only what it waits on.
+        let held = |k: &str| matches!(k, "queued" | "auto");
+        let mut then = String::new();
+        if of.iter().any(|(k, _)| !held(k)) {
+            then.push_str(" An approval podio waits on is dropped once GitHub has given no answer for 3 hours, and its card asks the user again.");
+        }
+        if of.iter().any(|(k, _)| held(k)) {
+            then.push_str(
+                " One in GitHub's merge queue or on auto-merge stays there, and GitHub merges it by itself.",
+            );
+        }
         Said {
-        reference: "GitHub".into(),
-        summary: format!(
-            "GitHub hasn't answered podio about {} PR(s) the user approved",
-            lines.len()
-        ),
-        body: format!(
-            "GitHub hasn't answered podio for over {} minutes about these PRs the user approved, so they can't merge yet:\n\n{}\n\npodio keeps trying; there is nothing to fix and nothing to push. An approval still unread 3 hours after it was given is dropped, and its card asks the user again. podio says this once.",
-            OUTAGE / 60,
-            lines.join("\n")
-        ),
-    }
+            reference: "GitHub".into(),
+            summary: format!(
+                "GitHub hasn't answered podio about {} PR(s) the user approved",
+                of.len()
+            ),
+            body: format!(
+                "GitHub hasn't answered podio for over {} minutes about these PRs the user approved, so podio can't tell how they stand:\n\n{}\n\npodio keeps trying; there is nothing to fix and nothing to push.{then} podio says this once.",
+                OUTAGE / 60,
+                names.join("\n")
+            ),
+        }
     };
-    let mut by: BTreeMap<Option<String>, Vec<&str>> = BTreeMap::new();
-    for (owner, line) in &lines {
-        by.entry(owner.clone()).or_default().push(line);
+    let mut by: BTreeMap<Option<String>, Vec<(&'static str, &str)>> = BTreeMap::new();
+    for (owner, k, line) in &lines {
+        by.entry(owner.clone()).or_default().push((k, line));
     }
     let mut tail = String::new();
     for (owner, mine) in &by {
         tail.push_str(&tell_owner(st, owner.as_deref(), &said(mine)));
     }
-    let all: Vec<&str> = lines.iter().map(|(_, l)| l.as_str()).collect();
+    let all: Vec<(&'static str, &str)> = lines.iter().map(|(_, k, l)| (*k, l.as_str())).collect();
     tell_central(st, &said(&all).to("central", &tail));
 }
 
@@ -594,6 +611,37 @@ mod tests {
             change(&mut st, retry);
             let sent = change(&mut st, |m| end(m, "awaiting", cause, why));
             assert_eq!(sent.len(), n, "{cause:?} {why}: {sent:?}");
+        }
+    }
+
+    #[test]
+    fn an_outage_says_what_happens_to_each_kind_of_card() {
+        for (kind, dropped, by_itself) in [
+            ("awaiting", true, false),
+            ("rate_limited", true, false),
+            ("queued", false, true),
+            ("auto", false, true),
+        ] {
+            let mut st = store("api", &json!({kind: kept()}));
+            let at = clock::iso(clock::now_secs() - 30 * 60);
+            st.list_mut(Collection::Todos)[0]["merge"][kind]["unread_at"] = json!(at);
+            tell_outage(&mut st);
+            let said = py_str(st.list(Collection::Messages)[0].get("text"));
+            assert_eq!(said.contains("is dropped"), dropped, "{kind}: {said}");
+            assert_eq!(
+                said.contains("merges it by itself"),
+                by_itself,
+                "{kind}: {said}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_reset_is_news_for_a_day() {
+        for (hours, news) in [(0, true), (5, true), (30, false)] {
+            let at = clock::iso(clock::now_secs() - hours * 3600);
+            let t = json!({"merge": {"reset": {"head": "a", "at": at}}});
+            assert_eq!(reset_untold(&t), news, "{hours}");
         }
     }
 
