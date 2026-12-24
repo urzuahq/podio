@@ -13,6 +13,7 @@ use serde_json::{json, Map, Value};
 use crate::records::clock;
 use crate::records::common::{py_str, text};
 use crate::records::github::{approval_checks, gh, gh_read, glob, merge_page};
+use crate::records::page::{Request, REVIEW_FIELDS};
 use crate::records::ready::{check_name, check_state, clears_on_approval, latest_checks};
 
 const MERGE_TIMEOUT: Duration = Duration::from_secs(120);
@@ -115,6 +116,8 @@ pub(super) struct Req {
     pub ok: bool,
     pub pr: Value,
     pub checks: Checks,
+    /// The requests for changes standing on the PR.
+    pub requests: Vec<Request>,
 }
 
 /// The required checks alone, at `head`, whatever approval would clear: red ones with the names a
@@ -130,6 +133,8 @@ pub(super) struct Checks {
 pub(super) struct RedCheck {
     pub name: String,
     pub keys: Vec<String>,
+    /// Its entry in `failing` or `until_approval`.
+    pub line: String,
 }
 
 impl Checks {
@@ -208,7 +213,94 @@ pub(super) fn approval_clears(url: &str, req: &Req, extra: &[String]) -> Vec<Str
     }
 }
 
+/// How a requirement someone's request for changes leaves unmet is named, on buttons' lists and in
+/// the body they send.
+pub(super) const CHANGES: &str = "review (changes requested)";
+/// Why an approval whose button didn't say it goes over changes requested isn't posted.
+pub(super) const OVER_CHANGES: &str =
+    "changes were requested on this PR, so it isn't approved; reload the page";
+/// Whether a button's list names every one of `requests`.
+fn names_all(named: &[String], requests: &[Request]) -> bool {
+    requests.is_empty()
+        || named.iter().any(|n| n == CHANGES) && requests.iter().all(|r| named.contains(&r.named()))
+}
+
+/// Adds what `requests` needs to a PR read with `gh pr view`; when GitHub doesn't answer, why.
+pub(super) fn add_reviews(pr: &mut Value, url: &str) {
+    let query = format!("query reviews($owner:String!,$name:String!,$n:Int!){{repository(owner:$owner,name:$name){{pullRequest(number:$n){{{REVIEW_FIELDS}}}}}}}");
+    match graphql_or(&query, url) {
+        Ok(got) => {
+            // A decision either read gives counts.
+            if got["reviewDecision"] == "CHANGES_REQUESTED" {
+                pr["reviewDecision"] = got["reviewDecision"].clone();
+            }
+            pr["latestOpinionatedReviews"] = got["latestOpinionatedReviews"].clone();
+        }
+        Err(e) => pr["reviewsError"] = json!(e),
+    }
+}
+
+/// How the approval an override posts first is named there.
+pub(super) const APPROVAL: &str = "your approval";
+
 impl Req {
+    /// All an override at `head` must name: what is unmet, and the approval it would post first.
+    pub(super) fn to_name(&self, head: &str) -> Vec<String> {
+        let mut all = self.unmet();
+        if needs_user_approval(&self.pr, head, gh_login().as_deref()) {
+            all.push(APPROVAL.into());
+        }
+        all.extend(self.requests.iter().map(Request::named));
+        all
+    }
+
+    /// What an override merges past, in words: the red checks by name, then all else that is unmet.
+    pub(super) fn past(&self, red: &[String]) -> Vec<String> {
+        let is_red = |u: &String| {
+            let mut mine = self.checks.red.iter().filter(|r| red.contains(&r.name));
+            mine.any(|r| r.line == *u)
+        };
+        let rest = self.unmet().into_iter().filter(|u| !is_red(u)).map(|u| {
+            if u == CHANGES {
+                "changes requested".into()
+            } else {
+                u
+            }
+        });
+        red.iter().cloned().chain(rest).collect()
+    }
+
+    /// Who GitHub's own rules make the merge wait for: those whose requests `me` can't answer by
+    /// approving. Empty when GitHub lets the PR merge past them.
+    pub(super) fn held_by(&self, me: Option<&str>) -> Vec<String> {
+        if self.pr["reviewDecision"] != "CHANGES_REQUESTED" {
+            return Vec::new();
+        }
+        let logins = self.requests.iter().map(|r| r.login.clone());
+        logins
+            .filter(|l| me.is_none_or(|me| !l.eq_ignore_ascii_case(me)))
+            .collect()
+    }
+
+    /// These requirements for an approval given over the requests in `over`: they no longer count
+    /// as red, though the merge still waits while GitHub's own rules hold it. Any other request
+    /// leaves them as they are.
+    pub(super) fn given_over(mut self, over: &[String]) -> Self {
+        if self.requests.is_empty() || !self.requests.iter().all(|r| over.contains(&r.id)) {
+            return self;
+        }
+        self.failing.retain(|f| f != CHANGES);
+        let by = self.held_by(None);
+        if !by.is_empty() {
+            let by = by.join(", ");
+            self.waiting.push(format!(
+                "review (GitHub waits for {by} to approve, or the review to be dismissed)"
+            ));
+        }
+        self.ok = self.blocked.is_empty() && self.unmet().is_empty();
+        self
+    }
+
     pub(super) fn unmet(&self) -> Vec<String> {
         self.waiting
             .iter()
@@ -254,7 +346,7 @@ pub(super) fn requirements(url: &str, head: &str) -> Req {
         "--json",
         "url,state,headRefOid,baseRefName,reviewDecision,author,latestReviews,mergeable,mergeStateStatus,statusCheckRollup,additions,deletions,changedFiles,files,title",
     ]);
-    let Some(pr) = json_of(ok, &so).filter(Value::is_object) else {
+    let Some(mut pr) = json_of(ok, &so).filter(Value::is_object) else {
         return Req {
             blocked: vec![format!(
                 "GitHub: {}",
@@ -264,6 +356,7 @@ pub(super) fn requirements(url: &str, head: &str) -> Req {
             ..Req::default()
         };
     };
+    add_reviews(&mut pr, url);
     let (ok, so, se) = gh_read(&[
         "pr",
         "checks",
@@ -489,6 +582,7 @@ fn assess(
                 required.red.push(RedCheck {
                     name: name.clone(),
                     keys: vec![name.clone()],
+                    line: line.clone(),
                 });
                 if clears_on_approval(&who.clears, c) {
                     until_approval.push(line);
@@ -524,6 +618,7 @@ fn assess(
                     required.red.push(RedCheck {
                         name: ctx.clone(),
                         keys,
+                        line: line.clone(),
                     });
                     if clears_on_approval(&who.clears, c) || who.clears.iter().any(|p| glob(p, ctx))
                     {
@@ -536,12 +631,16 @@ fn assess(
             },
         }
     }
+    let requests = crate::records::page::requests(&pr).unwrap_or_else(|why| {
+        blocked.push(why);
+        Vec::new()
+    });
     let decision = text(&pr, "reviewDecision").unwrap_or_default();
     let merge_state = text(&pr, "mergeStateStatus").unwrap_or_default();
     let held = merge_state == "BLOCKED";
     let review_rule = br.approvals > 0 || br.code_owner;
     match decision {
-        "CHANGES_REQUESTED" => failing.push("review (changes requested)".into()),
+        _ if !requests.is_empty() => failing.push(CHANGES.into()),
         "APPROVED" => {}
         _ if !(decision == "REVIEW_REQUIRED" || review_rule) || needs => {}
         // GitHub holds nothing back, so no review is owed: a code-owner rule asks for none on paths
@@ -587,6 +686,7 @@ fn assess(
         ok,
         pr,
         checks: required,
+        requests,
     }
 }
 
@@ -1006,9 +1106,14 @@ pub(super) struct MergeState {
 }
 
 fn graphql(query: &str, url: &str) -> Option<Value> {
-    let (repo, number) = repo_of(url)?;
-    let (owner, name) = repo.split_once('/')?;
-    let (ok, so, _) = gh_read(&[
+    graphql_or(query, url).ok()
+}
+
+/// `graphql`, or what GitHub said instead.
+fn graphql_or(query: &str, url: &str) -> Result<Value, String> {
+    let (repo, number) = repo_of(url).ok_or("not a PR")?;
+    let (owner, name) = repo.split_once('/').ok_or("not a repo")?;
+    let (ok, so, se) = gh_read(&[
         "api",
         "graphql",
         "-f",
@@ -1020,10 +1125,10 @@ fn graphql(query: &str, url: &str) -> Option<Value> {
         "-F",
         &format!("n={number}"),
     ]);
-    json_of(ok, &so)?
-        .pointer("/data/repository/pullRequest")
-        .filter(|p| p.is_object())
-        .cloned()
+    json_of(ok, &so)
+        .and_then(|d| d.pointer("/data/repository/pullRequest").cloned())
+        .filter(Value::is_object)
+        .ok_or(se)
 }
 
 pub(super) fn merge_state(url: &str) -> MergeState {
@@ -1143,6 +1248,10 @@ pub(crate) fn withdraw_handoff(url: &str) -> Withdrawn {
 }
 
 /// One merge's outcome: the merge commit, or why not, and what GitHub required.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "separate facts about one merge"
+)]
 #[derive(Debug, Default)]
 pub(super) struct Merged {
     pub sha: Option<String>,
@@ -1155,25 +1264,51 @@ pub(super) struct Merged {
     pub stacked: Option<String>,
     pub checks_refused: bool,
     pub past_red: Vec<String>,
+    /// Why the card is no longer the one the page showed: GitHub was not asked to merge.
+    pub changed: Option<(u16, Value)>,
+    /// GitHub took the person's approval at the head during this merge.
+    pub approved: bool,
+}
+
+/// Whether the card is still the one the page showed and nothing holds the merge, asked right before each write to GitHub;
+/// its error is the action's answer.
+pub(super) type Still<'a> = &'a dyn Fn() -> Result<(), (u16, Value)>;
+
+/// What a merge may go past.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Past<'a> {
+    /// All an override's button said is unmet.
+    pub over: Option<&'a [String]>,
+    /// The red checks it said it overrides.
+    pub red: Option<&'a [String]>,
+    /// The requests for changes the approval kept for this merge was given over, by id.
+    pub given_over: &'a [String],
 }
 
 /// Checks, approves if needed, and merges one PR at `head`. With a queue or auto-merge strategy
 /// and checks only pending, GitHub is asked to merge once they pass. Never while a required check
 /// is red (unless an approval clears it), running, or unreadable, even with `override_`, which asks
 /// GitHub only for the review bypass its rules already grant; and never while the PR's base isn't
-/// the repo's default branch: that returns `stacked`. `past_red` is the one exception: the red
-/// checks the person confirmed, merged past with `--admin` only while exactly those (or fewer)
-/// are red and none is running or unreadable.
+/// the repo's default branch: that returns `stacked`. An override names in `over` all its button
+/// said is unmet (`Req::to_name`); anything else unmet refuses it, and so does naming nothing,
+/// before an approval is posted and again right before the merge. `past_red` is the one exception:
+/// the red checks the person confirmed, merged past with `--admin` only while exactly those (or
+/// fewer) are red and none is running or unreadable.
 pub(super) fn run_merge(
     url: &str,
     head: &str,
-    override_: bool,
-    past_red: Option<&[String]>,
+    past: &Past<'_>,
     page: &Map<String, Value>,
     extra_clears: &[String],
+    still: Still<'_>,
 ) -> Merged {
-    let override_ = override_ || past_red.is_some();
-    let req = requirements(url, head);
+    let Past {
+        over,
+        red: past_red,
+        given_over,
+    } = *past;
+    let override_ = over.is_some() || past_red.is_some();
+    let req = requirements(url, head).given_over(given_over);
     let repo = repo_of(url).map(|r| r.0).unwrap_or_default();
     let via = (!override_).then(|| merge_via(&repo, text(&req.pr, "baseRefName"), page).0);
     let mut out = Merged {
@@ -1201,19 +1336,36 @@ pub(super) fn run_merge(
     let handoff =
         matches!(via.as_deref(), Some("queue" | "auto-merge")) && !req.ok && req.failing.is_empty();
     // GitHub's queue and auto-merge wait for required checks; a direct or --admin merge doesn't.
-    let clears = approval_clears(url, &req, extra_clears);
-    let refused = match past_red {
-        Some(confirmed) => req.checks.override_red_refusal(&clears, confirmed),
-        None => req.checks.refusal(&clears, handoff),
+    let refusal = |req: &Req| {
+        let clears = approval_clears(url, req, extra_clears);
+        let red = match past_red {
+            Some(confirmed) => req.checks.override_red_refusal(&clears, confirmed),
+            None => req.checks.refusal(&clears, handoff),
+        };
+        red.or_else(|| {
+            let (named, unmet) = (over?, req.to_name(head));
+            if named.is_empty() {
+                return Some("the card changed; reload the page".into());
+            }
+            unmet.iter().any(|u| !named.contains(u)).then(|| {
+                format!(
+                    "unmet now: {}; you confirmed only {}; reload the page",
+                    unmet.join(", "),
+                    named.join(", ")
+                )
+            })
+        })
     };
-    if let Some(why) = refused {
+    if let Some(why) = refusal(&req) {
         out.error = Some(why);
         out.checks_refused = true;
         out.req = req;
         return out;
     }
     if past_red.is_some() {
-        out.past_red = req.checks.red_names(&clears);
+        out.past_red = req
+            .checks
+            .red_names(&approval_clears(url, &req, extra_clears));
     }
     if !req.ok && !override_ && !handoff {
         let parts: Vec<String> = [
@@ -1235,7 +1387,13 @@ pub(super) fn run_merge(
         };
         if needs_user_approval(&req.pr, head, Some(&me)) {
             if let Some((repo, number)) = repo_of(url) {
+                if let Err(o) = still() {
+                    out.changed = Some(o);
+                    out.req = req;
+                    return out;
+                }
                 let (ok, _, se) = approve_at(&repo, &number, head);
+                out.approved = ok;
                 if !ok {
                     out.error = Some(if se.is_empty() {
                         "approving failed".into()
@@ -1256,6 +1414,27 @@ pub(super) fn run_merge(
             return out;
         }
     };
+    if override_ {
+        let again = requirements(url, head).given_over(given_over);
+        let why = if !again.blocked.is_empty() {
+            Some(format!("not mergeable: {}", again.blocked.join(", ")))
+        } else if !matches!(stacked_on(&again.pr), Ok(None)) {
+            Some("its base changed or can't be read; reload the page".into())
+        } else {
+            refusal(&again)
+        };
+        if let Some(why) = why {
+            out.error = Some(why);
+            out.checks_refused = true;
+            out.req = again;
+            return out;
+        }
+    }
+    if let Err(o) = still() {
+        out.changed = Some(o);
+        out.req = req;
+        return out;
+    }
     if handoff {
         match hand_off(url, head, via.as_deref().unwrap_or_default(), flag) {
             Handoff::Merged(sha) => out.sha = Some(sha),
@@ -1709,13 +1888,17 @@ pub(super) fn rerun_runs(url: &str, runs: &[String]) -> Vec<String> {
 
 /// Approves `url` as `me` pinned to `head` unless already done (an approval by someone else
 /// doesn't count while a red check `clears` names waits on `me`'s), then re-runs its red Actions runs
-/// when `rerun_red_runs`. Returns the page's status and body.
+/// when `rerun_red_runs`. Never approves over a request for changes that `over`, what the button
+/// named, doesn't. Returns the page's status and body: with the requests it went over, and in
+/// `unsaid` why nothing may follow from an approval that was there already.
 pub(super) fn approve_and_rerun(
     url: &str,
     head: &str,
     me: &str,
     rerun_red_runs: bool,
     clears: &[String],
+    over: &[String],
+    still: Still<'_>,
 ) -> (u16, Value) {
     let (ok, so, se) = gh(&[
         "pr",
@@ -1724,7 +1907,7 @@ pub(super) fn approve_and_rerun(
         "--json",
         "url,state,headRefOid,baseRefName,author,reviewDecision,latestReviews,statusCheckRollup",
     ]);
-    let Some(pr) = json_of(ok, &so).filter(Value::is_object) else {
+    let Some(mut pr) = json_of(ok, &so).filter(Value::is_object) else {
         return (
             502,
             json!({"error": format!("GitHub: {}", if se.is_empty() { "no answer" } else { &se })}),
@@ -1750,7 +1933,19 @@ pub(super) fn approve_and_rerun(
     let already =
         !needs_user_approval(&pr, head, Some(me)) && !owes_clearing_approval(&pr, head, me, clears);
     let (repo, number) = repo_of(url).unwrap_or_default();
+    add_reviews(&mut pr, url);
+    let (requests, unsaid) = match crate::records::page::requests(&pr) {
+        Ok(r) if names_all(over, &r) => (r, None),
+        Ok(r) => (r, Some((409, OVER_CHANGES.to_string()))),
+        Err(why) => (Vec::new(), Some((502, why))),
+    };
     if !already {
+        if let Some((status, why)) = unsaid {
+            return (status, json!({"error": why}));
+        }
+        if let Err(o) = still() {
+            return o;
+        }
         let (ok, _, se) = approve_at(&repo, &number, head);
         if !ok {
             return (
@@ -1767,10 +1962,17 @@ pub(super) fn approve_and_rerun(
     let runs = run_ids(&red);
     let errors = rerun(&repo, &runs);
     let names: Vec<String> = red.iter().map(|c| check_name(c)).collect();
+    let ids: Vec<String> = requests.iter().map(|r| r.id.clone()).collect();
+    let req = Req {
+        pr: pr.clone(),
+        requests,
+        ..Req::default()
+    };
     (
         200,
         json!({"already": already, "reruns": runs, "red": names, "rerun_errors": errors,
-               "base": pr.get("baseRefName")}),
+               "base": pr.get("baseRefName"), "over": ids, "held_by": req.held_by(Some(me)),
+               "unsaid": unsaid.map(|(_, why)| why)}),
     )
 }
 
@@ -1867,7 +2069,7 @@ mod tests {
         json!({"url": "https://github.com/o/r/pull/1", "state": "OPEN", "headRefOid": HEAD,
                "baseRefName": "main", "reviewDecision": decision, "author": {"login": "central"},
                "mergeable": "MERGEABLE", "mergeStateStatus": merge_state,
-               "statusCheckRollup": rollup})
+               "statusCheckRollup": rollup, "latestOpinionatedReviews": {"nodes": []}})
     }
 
     fn run(name: &str, workflow: &str, status: &str, conclusion: &str) -> Value {
@@ -2242,6 +2444,7 @@ mod tests {
             red: names
                 .iter()
                 .map(|n| RedCheck {
+                    line: format!("{n} (failure)"),
                     name: (*n).into(),
                     keys: vec![(*n).into()],
                 })

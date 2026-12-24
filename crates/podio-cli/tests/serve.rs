@@ -33,11 +33,14 @@ echo "${GH_TOKEN:-none} $1 $2" >> "$d/tokens"
 [ -n "$GH_TOKEN" ] && [ "$1 $2" = "api graphql" ] && [ -e "$d/graphql-token.json" ] && { cat "$d/graphql-token.json"; echo "gh: Could not resolve to a Repository with the name 'o/hidden'." >&2; exit 1; }
 k="$1+$2"
 [ -e "$d/limit.$k" ] && { [ -e "$d/limit.$k.out" ] && cat "$d/limit.$k.out"; cat "$d/limit.$k" >&2; exit 1; }
+[ -e "$d/hook.$k" ] && sh "$d/hook.$k"
 case "$1 $2" in "pr merge"|"api -X") date +%s%N >> "$d/writes" ;; esac
 [ "$1 $2" = "pr merge" ] && [ -e "$d/slow-merge" ] && sleep "$(cat "$d/slow-merge")"
 case "$1 $2" in
   "api rate_limit") [ -e "$d/rate.json" ] && { cat "$d/rate.json"; exit 0; }; exit 1 ;;
-  "api graphql") case "$*" in *isInMergeQueue*) cat "$d/mergestate.json" ;; *) cat "$d/graphql.json" ;; esac; exit 0 ;;
+  "api graphql") case "$*" in *isInMergeQueue*) cat "$d/mergestate.json" ;;
+    *"query reviews("*) [ -e "$d/reviews.fail" ] && { echo "gh: HTTP 502" >&2; exit 1; }
+      if [ -e "$d/reviews.json" ]; then cat "$d/reviews.json"; else echo '{"data":{"repository":{"pullRequest":{"reviewDecision":null,"latestOpinionatedReviews":{"nodes":[],"pageInfo":{"hasNextPage":false}}}}}}'; fi ;; *) cat "$d/graphql.json" ;; esac; exit 0 ;;
   "api user") cat "$d/user" 2>/dev/null || echo me; exit 0 ;;
   "pr checks") [ -e "$d/checks.json" ] && { cat "$d/checks.json"; exit 0; }; echo "no required checks reported on the 'x' branch" >&2; exit 1 ;;
   "pr merge") [ -e "$d/merge.fail" ] && { echo "merge refused by GitHub" >&2; exit 1; }
@@ -213,6 +216,17 @@ impl Env {
 
     fn state(&self) -> State {
         self.store().read().unwrap()
+    }
+
+    /// The id of a todo's or decision's card as the store has it now; "gone" when it has none.
+    fn card(&self, kind: &str, id: i64) -> String {
+        let page = self.ok("central", &["page", "cards", "--no-github"]);
+        page["cards"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["subject"] == format!("{kind}:{id}"))
+            .map_or("gone".into(), |c| c["id"].as_str().unwrap().to_string())
     }
 
     fn serve(&self) -> Server {
@@ -912,7 +926,10 @@ fn a_session_ends_at_its_ttl_on_the_server() {
     let who = s.get("/whoami");
     assert_eq!(who.body["session"], false, "expired: {}", who.text);
     assert!(who.body["csrf"].is_null());
-    let r = s.post("/answer", json!({"id": 1, "reply": "yes"}));
+    let r = s.post(
+        "/answer",
+        json!({"id": 1, "reply": "yes", "card": e.card("decision", 1)}),
+    );
     assert_eq!(
         r.status, 401,
         "an expired cookie acts for nothing: {}",
@@ -947,7 +964,10 @@ fn a_session_dies_with_its_passkey() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let who = s.get("/whoami");
     assert_eq!(who.body["session"], false, "{}", who.text);
-    let r = s.post("/answer", json!({"id": 1, "reply": "yes"}));
+    let r = s.post(
+        "/answer",
+        json!({"id": 1, "reply": "yes", "card": e.card("decision", 1)}),
+    );
     assert_eq!(r.status, 401, "{}", r.text);
 }
 
@@ -1079,7 +1099,7 @@ fn every_action_refuses_a_missing_csrf_token_a_foreign_origin_and_no_session() {
         &json!({"category": "rulesets"}),
     );
     let (s, _a) = signed_in(&e);
-    let body = json!({"id": id, "action": "done"});
+    let body = json!({"id": id, "action": "done", "card": e.card("todo", id)});
     let base = {
         let mut r = s.req("POST", "/todo");
         r.body = body;
@@ -1204,7 +1224,10 @@ fn a_login_not_in_answerers_can_neither_sign_in_nor_act() {
         st.meta
             .insert("answerers".into(), json!(["someone-else@github"]));
     });
-    let got = s.post("/todo", json!({"id": id, "action": "done"}));
+    let got = s.post(
+        "/todo",
+        json!({"id": id, "action": "done", "card": e.card("todo", id)}),
+    );
     assert_eq!(
         got.status, 403,
         "answerers is re-read on every action: {}",
@@ -1236,7 +1259,7 @@ fn todo_actions_settle_only_cards_and_refuse_a_changed_card() {
 
     let r = s.post(
         "/todo",
-        json!({"id": done, "action": "note", "text": "on it"}),
+        json!({"id": done, "action": "note", "text": "on it", "card": e.card("todo", done)}),
     );
     assert_eq!(r.status, 200, "{}", r.text);
     let r = s.post(
@@ -1249,7 +1272,10 @@ fn todo_actions_settle_only_cards_and_refuse_a_changed_card() {
         json!({"id": done, "action": "done", "card": card["id"]}),
     );
     assert_eq!(r.status, 200, "{}", r.text);
-    let r = s.post("/todo", json!({"id": done, "action": "done"}));
+    let r = s.post(
+        "/todo",
+        json!({"id": done, "action": "done", "card": e.card("todo", done)}),
+    );
     assert_eq!(
         r.status, 409,
         "a settled todo is no longer a card: {}",
@@ -1257,15 +1283,18 @@ fn todo_actions_settle_only_cards_and_refuse_a_changed_card() {
     );
     let r = s.post(
         "/todo",
-        json!({"id": skip, "action": "skip", "text": "later"}),
+        json!({"id": skip, "action": "skip", "text": "later", "card": e.card("todo", skip)}),
     );
     assert_eq!(r.status, 200, "{}", r.text);
     let r = s.post(
         "/todo",
-        json!({"id": reasoned, "action": "done", "text": "  rotated on the box  "}),
+        json!({"id": reasoned, "action": "done", "text": "  rotated on the box  ", "card": e.card("todo", reasoned)}),
     );
     assert_eq!(r.status, 200, "{}", r.text);
-    let r = s.post("/todo", json!({"id": theirs, "action": "done"}));
+    let r = s.post(
+        "/todo",
+        json!({"id": theirs, "action": "done", "card": e.card("todo", theirs)}),
+    );
     assert_eq!(
         r.status, 200,
         "a todo a domain owns is still on For you: {}",
@@ -1309,20 +1338,29 @@ fn a_decision_takes_an_offered_reply_or_free_words() {
     let one = add_decision(&e, "Require reviews on main?");
     let two = add_decision(&e, "Protect tags?");
     let (s, _a) = signed_in(&e);
-    let r = s.post("/answer", json!({"id": one, "reply": "maybe"}));
-    assert_eq!(r.status, 400, "{}", r.text);
-    let r = s.post("/answer", json!({"id": one, "reply": "yes"}));
-    assert_eq!(r.status, 200, "{}", r.text);
-    let r = s.post("/answer", json!({"id": one, "reply": "no"}));
-    assert_eq!(r.status, 409, "answered once: {}", r.text);
     let r = s.post(
         "/answer",
-        json!({"id": two, "reply": "x".repeat(1001), "free": true}),
+        json!({"id": one, "reply": "maybe", "card": e.card("decision", one)}),
     );
     assert_eq!(r.status, 400, "{}", r.text);
     let r = s.post(
         "/answer",
-        json!({"id": two, "reply": "  only release tags  ", "free": true}),
+        json!({"id": one, "reply": "yes", "card": e.card("decision", one)}),
+    );
+    assert_eq!(r.status, 200, "{}", r.text);
+    let r = s.post(
+        "/answer",
+        json!({"id": one, "reply": "no", "card": e.card("decision", one)}),
+    );
+    assert_eq!(r.status, 409, "answered once: {}", r.text);
+    let r = s.post(
+        "/answer",
+        json!({"id": two, "reply": "x".repeat(1001), "free": true, "card": e.card("decision", two)}),
+    );
+    assert_eq!(r.status, 400, "{}", r.text);
+    let r = s.post(
+        "/answer",
+        json!({"id": two, "reply": "  only release tags  ", "free": true, "card": e.card("decision", two)}),
     );
     assert_eq!(r.status, 200, "{}", r.text);
     let st = e.state();
@@ -2039,7 +2077,9 @@ fn an_approval_without_the_github_secret_runs_on_the_machines_login_and_says_so(
     assert!(r.text.contains("isn't installed"), "{}", r.text);
     let used = tokens_used(&e);
     assert!(used.contains("ghu_first api -X"), "{used}");
-    assert!(used.trim_end().ends_with("none api -X"), "{used}");
+    // The page's own reads may follow the write.
+    let last = used.lines().rfind(|l| l.ends_with("api -X"));
+    assert_eq!(last, Some("none api -X"), "{used}");
 }
 
 /// A page signed in to GitHub as `me`, on a machine whose own `gh` is someone else.
@@ -2949,9 +2989,15 @@ fn a_minted_session_can_answer_and_mark_todos_but_not_approve_or_accept() {
     );
     s.csrf = who.body["csrf"].as_str().map(str::to_string);
 
-    let r = s.post("/answer", json!({"id": decision, "reply": "yes"}));
+    let r = s.post(
+        "/answer",
+        json!({"id": decision, "reply": "yes", "card": e.card("decision", decision)}),
+    );
     assert_eq!(r.status, 200, "answers keep the session alone: {}", r.text);
-    let r = s.post("/todo", json!({"id": todo, "action": "done"}));
+    let r = s.post(
+        "/todo",
+        json!({"id": todo, "action": "done", "card": e.card("todo", todo)}),
+    );
     assert_eq!(r.status, 200, "todos keep the session alone: {}", r.text);
 
     let approve = json!({"subject": "pr:o/r#7", "head": HEAD, "card": s.card_id("pr:o/r#7")});
@@ -3013,7 +3059,7 @@ fn the_session_cookie_has_the_host_prefix_and_the_old_name_is_ignored() {
     assert_eq!(who.body["session"], false, "{}", who.text);
     let mut old = s.req("POST", "/todo");
     old.cookie_name = "podio_session";
-    old.body = json!({"id": todo, "action": "done"});
+    old.body = json!({"id": todo, "action": "done", "card": e.card("todo", todo)});
     let r = s.send(&old);
     assert_eq!(
         r.status, 401,
@@ -3021,8 +3067,11 @@ fn the_session_cookie_has_the_host_prefix_and_the_old_name_is_ignored() {
         r.text
     );
     assert_eq!(
-        s.post("/todo", json!({"id": todo, "action": "done"}))
-            .status,
+        s.post(
+            "/todo",
+            json!({"id": todo, "action": "done", "card": e.card("todo", todo)})
+        )
+        .status,
         200
     );
 }
@@ -3619,7 +3668,7 @@ fn a_looser_policy_waits_for_the_page_answer_and_a_stricter_one_applies_at_once(
 
     let r = s.post(
         "/answer",
-        json!({"id": first, "reply": "apply", "free": true}),
+        json!({"id": first, "reply": "apply", "free": true, "card": e.card("decision", first)}),
     );
     assert_eq!(r.status, 400, "offered replies only: {}", r.text);
     let keep = json!({"id": first, "reply": "keep ask", "card": card["id"]});
@@ -3693,7 +3742,10 @@ fn a_page_answer_is_logged_and_delivered_to_the_owning_domain() {
     e.thread("garita", "domain", "here");
     let id = owned_decision(&e, "Require reviews on main?", "garita");
     let (s, _a) = signed_in(&e);
-    let r = s.post("/answer", json!({"id": id, "reply": "yes"}));
+    let r = s.post(
+        "/answer",
+        json!({"id": id, "reply": "yes", "card": e.card("decision", id)}),
+    );
     assert_eq!(r.status, 200, "{}", r.text);
     assert_eq!(r.body["delivered_to"], "garita", "{}", r.text);
     assert!(r.body.get("undelivered").is_none(), "{}", r.text);
@@ -3745,7 +3797,10 @@ fn an_undelivered_page_answer_stays_undelivered_and_resend_delivers_it() {
     e.fail("t3", true);
     let id = owned_decision(&e, "Require reviews on main?", "garita");
     let (s, _a) = signed_in(&e);
-    let r = s.post("/answer", json!({"id": id, "reply": "no"}));
+    let r = s.post(
+        "/answer",
+        json!({"id": id, "reply": "no", "card": e.card("decision", id)}),
+    );
     assert_eq!(r.status, 200, "{}", r.text);
     assert_eq!(r.body["delivered_to"], Value::Null, "{}", r.text);
     let ms = e.messages();
@@ -3791,7 +3846,10 @@ fn an_answer_for_a_thread_on_another_machine_goes_over_ssh_and_a_failure_is_reco
     let one = owned_decision(&e, "Require reviews on main?", "kit");
     let two = owned_decision(&e, "Protect tags?", "kit");
     let (s, _a) = signed_in(&e);
-    let r = s.post("/answer", json!({"id": one, "reply": "yes"}));
+    let r = s.post(
+        "/answer",
+        json!({"id": one, "reply": "yes", "card": e.card("decision", one)}),
+    );
     assert_eq!(r.status, 200, "{}", r.text);
     assert_eq!(r.body["delivered_to"], "kit", "{}", r.text);
     let log = e.ssh_log();
@@ -3801,7 +3859,10 @@ fn an_answer_for_a_thread_on_another_machine_goes_over_ssh_and_a_failure_is_reco
     assert!(e.t3_log().is_empty(), "not sent locally");
 
     e.fail("ssh", true);
-    let r = s.post("/answer", json!({"id": two, "reply": "no"}));
+    let r = s.post(
+        "/answer",
+        json!({"id": two, "reply": "no", "card": e.card("decision", two)}),
+    );
     assert_eq!(r.status, 200, "{}", r.text);
     assert_eq!(r.body["delivered_to"], Value::Null, "{}", r.text);
     let ms = e.messages();
@@ -3829,7 +3890,7 @@ fn todo_outcomes_are_logged_and_delivered_to_their_owner() {
         (done, "done", None),
         (skip, "skip", Some("later")),
     ] {
-        let mut body = json!({"id": id, "action": action});
+        let mut body = json!({"id": id, "action": action, "card": e.card("todo", id)});
         if let Some(t) = text {
             body["text"] = json!(t);
         }
@@ -3868,7 +3929,10 @@ fn central_is_woken_only_when_the_owner_is_not_told_and_the_wake_rules_allow() {
     let (s, _a) = signed_in(&e);
 
     let mine = add_decision(&e, "Protect tags?");
-    let r = s.post("/answer", json!({"id": mine, "reply": "yes"}));
+    let r = s.post(
+        "/answer",
+        json!({"id": mine, "reply": "yes", "card": e.card("decision", mine)}),
+    );
     assert_eq!(r.body["delivered_to"], "central", "{}", r.text);
     let ms = e.messages();
     let m = message_for(&ms, &format!("decision {mine}"))[0];
@@ -3889,7 +3953,10 @@ fn central_is_woken_only_when_the_owner_is_not_told_and_the_wake_rules_allow() {
         st.meta.insert("central_wake".into(), json!("urgent"));
     });
     let quiet = add_decision(&e, "Protect branches?");
-    let r = s.post("/answer", json!({"id": quiet, "reply": "yes"}));
+    let r = s.post(
+        "/answer",
+        json!({"id": quiet, "reply": "yes", "card": e.card("decision", quiet)}),
+    );
     assert_eq!(r.body["delivered_to"], Value::Null, "{}", r.text);
     assert!(message_for(&e.messages(), &format!("decision {quiet}")).is_empty());
     assert!(
@@ -3904,7 +3971,10 @@ fn central_is_woken_only_when_the_owner_is_not_told_and_the_wake_rules_allow() {
         st.meta.insert("page_wake".into(), json!("always"));
     });
     let always = add_decision(&e, "Protect releases?");
-    let r = s.post("/answer", json!({"id": always, "reply": "yes"}));
+    let r = s.post(
+        "/answer",
+        json!({"id": always, "reply": "yes", "card": e.card("decision", always)}),
+    );
     assert_eq!(
         r.body["delivered_to"], "central",
         "page_wake always: {}",
@@ -3916,7 +3986,10 @@ fn central_is_woken_only_when_the_owner_is_not_told_and_the_wake_rules_allow() {
         st.meta.remove("page_wake");
     });
     let told = owned_decision(&e, "Require reviews?", "garita");
-    let r = s.post("/answer", json!({"id": told, "reply": "yes"}));
+    let r = s.post(
+        "/answer",
+        json!({"id": told, "reply": "yes", "card": e.card("decision", told)}),
+    );
     assert_eq!(r.body["delivered_to"], "garita", "{}", r.text);
     assert_eq!(
         message_for(&e.messages(), &format!("decision {told}")).len(),
@@ -3926,7 +3999,10 @@ fn central_is_woken_only_when_the_owner_is_not_told_and_the_wake_rules_allow() {
     let before = e.t3_log().len();
     e.fail("t3-t-garita", true);
     let missed = owned_decision(&e, "Require signatures?", "garita");
-    let r = s.post("/answer", json!({"id": missed, "reply": "no"}));
+    let r = s.post(
+        "/answer",
+        json!({"id": missed, "reply": "no", "card": e.card("decision", missed)}),
+    );
     assert_eq!(
         r.body["delivered_to"], "central",
         "the owner wasn't told, so central is: {}",
@@ -5000,7 +5076,12 @@ fn gate_body(s: &Server, id: i64, gate: &str, action: &str, head: &str) -> Value
 
 fn merge_body(s: &Server, id: i64, head: &str, over: bool) -> Value {
     let card = s.card_id(&format!("todo:{id}"));
-    json!({"todo": id.to_string(), "override": over, "head": head, "card": card})
+    let mut b = json!({"todo": id.to_string(), "override": over, "head": head, "card": card});
+    if over {
+        let c = &card_of(s, &format!("todo:{id}"))["merge_check"];
+        b["override_unmet"] = c["unmet"].clone();
+    }
+    b
 }
 
 #[test]
@@ -5252,6 +5333,12 @@ fn override_merges_with_admin_only_for_a_class_no_person_needs() {
 
     fs::remove_file(e.dir.join("gh/checks.json")).unwrap();
     github_pr(&e, HEAD, "CHANGES_REQUESTED", true);
+    let mut body = body;
+    body["override_unmet"] = json!([
+        "review (changes requested)",
+        "your approval",
+        "changes requested by a reviewer [decision]"
+    ]);
     let r = s.post("/merge", s.step_up(&mut a, "/merge", &body));
     assert_eq!(r.status, 200, "override_person_classes allow: {}", r.text);
     let calls = e.gh_calls();
@@ -5314,7 +5401,9 @@ fn a_red_head_shows_checks_red_and_every_merge_path_refuses_without_calling_gith
         assert_eq!(x["error"], "checks red: ci", "{x}");
     }
     for over in [false, true] {
-        let body = merge_body(&s, id, HEAD, over);
+        // The override names nothing, as from a page drawn before it did.
+        let mut body = merge_body(&s, id, HEAD, false);
+        body["override"] = json!(over);
         let r = s.post("/merge", s.step_up(&mut a, "/merge", &body));
         assert_eq!(r.status, 409, "override {over}: {}", r.text);
         assert_eq!(r.body["error"], "checks red: ci", "{}", r.text);
@@ -5361,7 +5450,9 @@ fn a_running_head_shows_checks_running_and_a_merge_is_refused() {
     assert!(merge_button(&page, id, "merge").is_none(), "{page}");
     assert!(!page.contains("Merge anyway"), "{page}");
     for over in [false, true] {
-        let body = merge_body(&s, id, HEAD, over);
+        // The override names nothing, as from a page drawn before it did.
+        let mut body = merge_body(&s, id, HEAD, false);
+        body["override"] = json!(over);
         let r = s.post("/merge", s.step_up(&mut a, "/merge", &body));
         assert_eq!(r.status, 409, "override {over}: {}", r.text);
         assert_eq!(r.body["error"], "checks running: e2e", "{}", r.text);
@@ -5403,7 +5494,8 @@ fn unreadable_branch_rules_refuse_a_merge() {
 
 fn override_red_body(s: &Server, id: i64, red: &[&str]) -> Value {
     let card = s.card_id(&format!("todo:{id}"));
-    json!({"todo": id.to_string(), "override_red": red, "head": HEAD, "card": card})
+    let unmet = card_of(s, &format!("todo:{id}"))["merge_check"]["unmet"].clone();
+    json!({"todo": id.to_string(), "override_red": red, "override_unmet": unmet, "head": HEAD, "card": card})
 }
 
 fn checks_red(e: &Env, names: &[&str]) {
@@ -5569,7 +5661,7 @@ fn an_override_github_rate_limits_fails_instead_of_queueing() {
     checked_card(&s, &format!("todo:{id}"));
     let body = override_red_body(&s, id, &["ci"]);
     limit(&e, "pr+view", PRIMARY_LIMIT, "");
-    spent(&e, 2);
+    spent(&e, 1800);
     let r = s.post("/merge", s.step_up(&mut a, "/merge", &body));
     assert_ne!(r.status, 202, "{}", r.text);
     assert!(!(200..300).contains(&r.status), "{}", r.text);
@@ -6202,12 +6294,12 @@ fn merge_all_merges_the_ready_cards_in_the_listed_order() {
     let page = s.get("/").text;
     assert!(page.contains("class=\"uk-btn uk-btn--go act merge-btn\" data-action=\"merge-batch\""));
     assert!(page.contains("Merge all ready (2)") && !page.contains("What it does"));
-    let items = json!([[second, HEAD], [first, HEAD]]);
+    let items = json!([bar["items"][1], bar["items"][0]]);
     let wrong = json!({"items": items, "card": bar["card"]});
     let r = s.post("/merge-batch", s.step_up(&mut a, "/merge-batch", &wrong));
     assert_eq!(r.status, 409, "a list the bar didn't show: {}", r.text);
 
-    let twice = json!({"items": [[first, HEAD], [first, HEAD]], "card": "x"});
+    let twice = json!({"items": [bar["items"][0], bar["items"][0]], "card": "x"});
     let r = s.post("/merge-batch", s.step_up(&mut a, "/merge-batch", &twice));
     assert_eq!(r.status, 400, "{}", r.text);
 
@@ -6268,8 +6360,9 @@ fn stacked_pr(e: &Env, n: u64, head: &str, base: &str) {
 const STACKED: &str = "stacked on lower; merges after its base PR merges and GitHub retargets it";
 
 /// Waits up to 15 seconds for `f`.
+/// Whether `f` comes true within a minute: long, so that only a real failure waits it out.
 fn eventually(f: impl Fn() -> bool) -> bool {
-    for _ in 0..150 {
+    for _ in 0..600 {
         if f() {
             return true;
         }
@@ -6843,7 +6936,10 @@ fn a_cancelled_run_behind_a_green_one_is_re_run_and_a_long_wait_tells_the_owner(
                 .unwrap();
             json!(String::from_utf8_lossy(&o.stdout).trim())
         };
-        let stamp = |mins: i64| json!({"by": ME, "head": HEAD, "via": "watch", "at": ago(mins), "approved_at": ago(mins)});
+        let stamp = |mins: i64| {
+            json!({"by": ME, "head": HEAD, "via": "watch", "at": ago(mins), "approved_at": ago(mins),
+            "url": PR7, "class": "standard", "clears": []})
+        };
         let id = merge_todo(&e, 7, HEAD, "standard", &json!({held: stamp(5)}));
         let (s, _a) = signed_in_with(&e, &[("PODIO_MERGE_WATCH_EVERY", "1")]);
         let now = |k: &str| todo_of(&e, id)["merge"][held][k].clone();
@@ -7276,10 +7372,10 @@ fn the_page_sends_notifications_with_the_tool_the_person_turned_on() {
     let queued = e.ok("central", &["notify", "--title", "Done", "All clear"]);
     assert_eq!(queued["sender"], "page", "{queued}");
     assert_eq!(wait(2)[1]["message"], "All clear");
-    assert_eq!(
-        e.store().events(Some("notify.emitted"), 0).unwrap().len(),
-        3
-    );
+    // Each is logged after its tool ran, which is what `wait` saw.
+    let emitted = || e.store().events(Some("notify.emitted"), 0).unwrap().len();
+    assert!(eventually(|| emitted() >= 3));
+    assert_eq!(emitted(), 3);
 
     write("echo no route >&2; exit 1");
     e.ok("central", &["todo", "add", "Held"]);
@@ -8251,7 +8347,8 @@ fn limit(e: &Env, call: &str, stderr: &str, stdout: &str) {
     fs::write(e.dir.join(format!("gh/limit.{call}.out")), stdout).unwrap();
 }
 
-/// Lifts every rate limit: the fake gh's and the one podio recorded.
+/// Lifts every rate limit, the fake gh's and the one podio recorded, and makes what waited on it
+/// due: the limits here outlast a slow run, so no retry comes before they are lifted.
 fn lift_limits(e: &Env) {
     for f in fs::read_dir(e.dir.join("gh")).unwrap().flatten() {
         if f.file_name().to_string_lossy().starts_with("limit.") {
@@ -8259,6 +8356,15 @@ fn lift_limits(e: &Env) {
         }
     }
     let _ = fs::remove_file(e.dir.join("home/.cache/podio/gh-limit.json"));
+    let _ = fs::remove_file(e.dir.join("gh/rate.json"));
+    e.edit(|st| {
+        for t in st.list_mut(Collection::Todos) {
+            let held = t.pointer_mut("/merge/rate_limited");
+            if let Some(held) = held.filter(|h| h.is_object() && h["failed"].is_null()) {
+                held["retry_at"] = json!("2026-01-01T00:00:00+00:00");
+            }
+        }
+    });
 }
 
 /// GitHub's spent GraphQL budget, resetting in `secs`.
@@ -8286,7 +8392,7 @@ fn queued_merge(e: &Env) -> (Server, WebauthnAuthenticator<SoftPasskey>, i64) {
     let (s, mut a) = signed_in_with(e, &[("PODIO_MERGE_WATCH_EVERY", "1")]);
     checked_card(&s, &format!("todo:{id}"));
     limit(e, "pr+view", PRIMARY_LIMIT, "");
-    spent(e, 2);
+    spent(e, 1800);
     let body = merge_body(&s, id, HEAD, false);
     let r = s.post("/merge", s.step_up(&mut a, "/merge", &body));
     assert_eq!(r.status, 202, "{}", r.text);
@@ -8346,7 +8452,6 @@ fn a_merge_github_rate_limits_is_queued_then_merged_once_the_limit_lifts() {
     assert!(r.text.contains("already queued"), "{}", r.text);
 
     lift_limits(&e);
-    fs::remove_file(e.dir.join("gh/rate.json")).unwrap();
     assert!(
         eventually(|| todo_of(&e, id)["done_at"].is_string()),
         "{}",
@@ -8374,7 +8479,7 @@ fn an_approval_refused_by_the_secondary_limit_retries_after_retry_after() {
         &e,
         "api+-X",
         "gh: You have exceeded a secondary rate limit. (HTTP 403)",
-        "HTTP/2.0 403 Forbidden\nRetry-After: 5\n\n{\"message\": \"You have exceeded a secondary rate limit.\"}",
+        "HTTP/2.0 403 Forbidden\nRetry-After: 600\n\n{\"message\": \"You have exceeded a secondary rate limit.\"}",
     );
     let card = s.card_id(&format!("todo:{id}"));
     let body = json!({"todo": id.to_string(), "head": HEAD, "card": card});
@@ -8386,7 +8491,7 @@ fn an_approval_refused_by_the_secondary_limit_retries_after_retry_after() {
     assert_eq!(held["action"], "approve-merge", "{held}");
     let retry = iso_secs(held["retry_at"].as_str().unwrap());
     assert!(
-        (before + 1..=before + 10).contains(&retry),
+        (before + 600..=now_secs() + 600).contains(&retry),
         "retry-after, not the backoff: {held}"
     );
     assert!(todo_of(&e, id)["merge"]["awaiting"].is_null());
@@ -8413,7 +8518,6 @@ fn a_queued_merge_whose_head_moved_is_refused_not_merged() {
     let (_s, _a, id) = queued_merge(&e);
     github_pr(&e, &"d".repeat(40), "APPROVED", false);
     lift_limits(&e);
-    fs::remove_file(e.dir.join("gh/rate.json")).unwrap();
     assert!(
         eventually(|| rate_held(&e, id)["failed"].is_string()),
         "{}",
@@ -8960,9 +9064,15 @@ fn every_accepted_action_is_signed_recorded_and_checks_offline() {
     let r = s.post("/approve", s.step_up(&mut a, "/approve", &body));
     assert_eq!(r.status, 200, "{}", r.text);
     // A body the page can't sign in canonical form is refused before anything runs.
-    let r = s.post("/answer", json!({"id": plain, "reply": "yes", "x": 1.5}));
+    let r = s.post(
+        "/answer",
+        json!({"id": plain, "reply": "yes", "x": 1.5, "card": e.card("decision", plain)}),
+    );
     assert_eq!(r.status, 400, "{}", r.text);
-    let r = s.post("/answer", json!({"id": plain, "reply": "yes"}));
+    let r = s.post(
+        "/answer",
+        json!({"id": plain, "reply": "yes", "card": e.card("decision", plain)}),
+    );
     assert_eq!(r.status, 200, "{}", r.text);
 
     let public = e.dir.join("home/.config/podio/public");
@@ -9119,7 +9229,10 @@ fn a_brokered_page_never_opens_a_store_and_the_broker_writes_only_what_the_page_
     let body = json!({"subject": "pr:o/r#7", "head": HEAD, "card": card});
     let r = s.post("/approve", s.step_up(&mut a, "/approve", &body));
     assert_eq!(r.status, 200, "{}", r.text);
-    let r = s.post("/answer", json!({"id": plain, "reply": "yes"}));
+    let r = s.post(
+        "/answer",
+        json!({"id": plain, "reply": "yes", "card": e.card("decision", plain)}),
+    );
     assert_eq!(r.status, 200, "{}", r.text);
     assert!(
         !Path::new(nowhere).exists(),
@@ -9210,7 +9323,6 @@ fn a_brokered_page_never_carries_out_a_queued_merge_its_person_did_not_sign() {
         t["merge"]["rate_limited"] = fake.clone();
     });
     lift_limits(&e);
-    fs::remove_file(e.dir.join("gh/rate.json")).unwrap();
     // The person's own queued merge goes through once the limit lifts; the planted one never.
     assert!(
         eventually(|| todo_of(&e, id)["done_at"].is_string()),
@@ -9245,7 +9357,6 @@ fn a_brokered_page_never_retries_a_merge_with_an_override_its_person_did_not_sig
         t["merge"]["rate_limited"]["override"] = json!(true);
     });
     lift_limits(&e);
-    fs::remove_file(e.dir.join("gh/rate.json")).unwrap();
     std::thread::sleep(Duration::from_secs(4));
     let calls = e.gh_calls();
     assert!(!calls.contains("pr merge"), "{calls}");
@@ -9462,7 +9573,6 @@ fn sealing_waits_until_nothing_is_queued_or_saved_signed_or_not() {
     );
     assert_eq!(r.status, 200, "{}", r.text);
     lift_limits(&e);
-    fs::remove_file(e.dir.join("gh/rate.json")).unwrap();
     assert!(eventually(|| todo_of(&e, id)["done_at"].is_string()));
     let refused = e.run("central", &["seal", "--drained", "t"]);
     let why = String::from_utf8_lossy(&refused.stderr);
@@ -9480,4 +9590,1487 @@ fn sealing_waits_until_nothing_is_queued_or_saved_signed_or_not() {
         "{}",
         String::from_utf8_lossy(&ok.stderr)
     );
+}
+
+/// A script that stops whoever runs it first until `meanwhile` lets it go on.
+fn barrier(e: &Env) -> PathBuf {
+    let p = e.dir.join("barrier.sh");
+    let d = e.dir.display();
+    fs::write(
+        &p,
+        format!("#!/bin/sh\nmkdir {d}/at 2>/dev/null || exit 0\nwhile [ ! -e {d}/go ]; do sleep 0.02; done\n"),
+    )
+    .unwrap();
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    p
+}
+
+/// Posts `body`, makes `change` once the action is stopped at the barrier, and lets it finish.
+fn meanwhile(
+    e: &Env,
+    s: &Server,
+    path: &'static str,
+    body: Value,
+    change: impl FnOnce(&mut State),
+) -> Resp {
+    during(e, s, path, body, || e.edit(change))
+}
+
+fn during(e: &Env, s: &Server, path: &'static str, body: Value, change: impl FnOnce()) -> Resp {
+    std::thread::scope(|sc| {
+        let sent = sc.spawn(move || s.post(path, body));
+        let stopped = eventually(|| e.dir.join("at").exists());
+        change();
+        fs::write(e.dir.join("go"), "").unwrap();
+        let r = sent.join().unwrap();
+        assert!(stopped, "never reached the barrier: {}", r.text);
+        r
+    })
+}
+
+/// New words on an item, by a writer that leaves its `edited` and `since` as they were.
+fn reword(st: &mut State, coll: Collection, id: i64, title: &str) {
+    let items = st.list_mut(coll);
+    items.iter_mut().find(|d| d["id"] == id).unwrap()["title"] = json!(title);
+}
+
+fn decision_of(e: &Env, id: i64) -> Value {
+    let st = e.state();
+    let ds = st.list(Collection::Decisions);
+    ds.iter().find(|d| d["id"] == id).unwrap().clone()
+}
+
+fn assert_changed(r: &Resp) {
+    assert_eq!(r.status, 409, "{}", r.text);
+    assert!(r.text.contains("the card changed"), "{}", r.text);
+}
+
+#[test]
+fn an_answer_or_done_applies_only_to_the_card_version_shown() {
+    let e = Env::new();
+    let (d, t) = (
+        add_decision(&e, "Protect main?"),
+        add_todo(&e, "Rotate it", &json!({})),
+    );
+    let (s, _a) = signed_in(&e);
+    let (d1, t1) = (e.card("decision", d), e.card("todo", t));
+    e.edit(|st| {
+        reword(st, Collection::Decisions, d, "Unprotect main?");
+        reword(st, Collection::Todos, t, "Publish it");
+    });
+    let (d2, t2) = (e.card("decision", d), e.card("todo", t));
+    assert_ne!(d1, d2, "two edits in one second are two versions");
+    assert_ne!(t1, t2);
+    assert_changed(&s.post("/answer", json!({"id": d, "reply": "yes", "card": d1})));
+    assert_changed(&s.post("/todo", json!({"id": t, "action": "done", "card": t1})));
+
+    e.edit(|st| reword(st, Collection::Decisions, d, "Protect main?"));
+    assert_changed(&s.post("/answer", json!({"id": d, "reply": "yes", "card": d2})));
+    let r = s.post("/answer", json!({"id": d, "reply": "yes", "card": d1}));
+    assert_eq!(r.status, 200, "the words shown are back: {}", r.text);
+    let r = s.post("/answer", json!({"id": d, "reply": "yes", "card": d1}));
+    assert_eq!(r.status, 409, "answered once: {}", r.text);
+    assert!(r.text.contains("no longer a card"), "{}", r.text);
+    let r = s.post("/todo", json!({"id": t, "action": "done", "card": t2}));
+    assert_eq!(r.status, 200, "{}", r.text);
+}
+
+#[test]
+fn an_answer_or_done_is_checked_against_the_state_it_writes() {
+    for path in ["/answer", "/todo"] {
+        let e = Env::new();
+        let stop = barrier(&e);
+        let (d, t) = (
+            add_decision(&e, "Protect main?"),
+            add_todo(&e, "Rotate it", &json!({})),
+        );
+        let (s, _a) = signed_in_with(&e, &[("PODIO_TEST_BEFORE_WRITE", stop.to_str().unwrap())]);
+        let body = match path {
+            "/answer" => json!({"id": d, "reply": "yes", "card": e.card("decision", d)}),
+            _ => json!({"id": t, "action": "done", "card": e.card("todo", t)}),
+        };
+        let r = meanwhile(&e, &s, path, body, |st| {
+            reword(st, Collection::Decisions, d, "Unprotect main?");
+            reword(st, Collection::Todos, t, "Publish it");
+        });
+        assert_changed(&r);
+        assert!(decision_of(&e, d)["answer"].is_null());
+        assert!(todo_of(&e, t)["done_at"].is_null());
+    }
+}
+
+#[test]
+fn every_action_names_the_card_it_acts_on() {
+    if windowless() {
+        return;
+    }
+    let e = Env::new();
+    e.ok("central", &["config", "set", "page.stepup_ttl", "24h"]);
+    github_pr(&e, HEAD, "APPROVED", true);
+    let d = add_decision(&e, "Protect main?");
+    let t = add_todo(&e, "Rotate it", &json!({}));
+    let m = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+    let ap = merge_todo(&e, 8, HEAD, "standard", &json!({"approve_only": true}));
+    let (s, _a) = signed_in(&e);
+    let bodies = [
+        ("/answer", json!({"id": d, "reply": "yes"})),
+        ("/todo", json!({"id": t, "action": "done"})),
+        ("/todo", json!({"id": t, "action": "note", "text": "x"})),
+        ("/accept", json!({"id": t, "head": HEAD})),
+        (
+            "/apply",
+            json!({"id": t, "head": HEAD, "sha256": "a".repeat(64)}),
+        ),
+        ("/approve", json!({"subject": "pr:o/r#7", "head": HEAD})),
+        ("/approve", json!({"todo": ap, "head": HEAD})),
+        ("/merge", json!({"todo": m, "head": HEAD})),
+        ("/approve-merge", json!({"todo": m, "head": HEAD})),
+        (
+            "/merge-batch",
+            json!({"items": [[m, HEAD, e.card("todo", m)]]}),
+        ),
+        (
+            "/merge-batch",
+            json!({"items": [[m, HEAD, ""]], "card": "x"}),
+        ),
+        (
+            "/gate",
+            json!({"todo": m, "gate": "bot", "action": "skip", "head": HEAD}),
+        ),
+    ];
+    for (path, body) in bodies {
+        for card in [None, Some("")] {
+            let mut b = body.clone();
+            if let Some(c) = card.filter(|_| b.get("card").is_none()) {
+                b["card"] = json!(c);
+            }
+            let r = s.post(path, b.clone());
+            assert_eq!(r.status, 400, "{path} {b}: {}", r.text);
+        }
+    }
+    let body =
+        json!({"path": "/approve-batch", "body": {"items": [[ap, HEAD, "x"]], "policy": "p"}});
+    let r = s.post("/auth/stepup/options", body);
+    assert_eq!(r.status, 403, "no step-up without a card: {}", r.text);
+    let calls = e.gh_calls();
+    assert!(!calls.contains("pr merge") && !calls.contains("event=APPROVE"));
+    assert!(decision_of(&e, d)["answer"].is_null());
+    for id in [t, m, ap] {
+        let t = todo_of(&e, id);
+        assert!(t["done_at"].is_null() && t["notes"].is_null(), "{t}");
+    }
+}
+
+#[test]
+fn a_card_id_from_before_an_upgrade_is_a_changed_card() {
+    let e = Env::new();
+    github_pr(&e, HEAD, "APPROVED", true);
+    let at = "2026-12-10T00:00:00+00:00";
+    let d = add_decision(&e, "Protect main?");
+    let t = add_todo(&e, "Rotate it", &json!({}));
+    let m = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+    let n = merge_todo(&e, 8, HEAD, "standard", &json!({}));
+    let (s, mut a) = signed_in(&e);
+    let old = format!("decision:{d}@{at}");
+    assert_changed(&s.post("/answer", json!({"id": d, "reply": "yes", "card": old})));
+    let old = format!("todo:{t}@{at}");
+    assert_changed(&s.post("/todo", json!({"id": t, "action": "done", "card": old})));
+    let old = format!("todo:{m}@{at}:{HEAD}");
+    let merge = json!({"todo": m, "head": HEAD, "card": old});
+    assert_changed(&s.post("/merge", s.step_up(&mut a, "/merge", &merge)));
+    let batch = json!({"items": [[m, HEAD], [n, HEAD]], "card": "batch@0"});
+    let r = s.post("/merge-batch", s.step_up(&mut a, "/merge-batch", &batch));
+    assert_eq!(r.status, 409, "an older page's list: {}", r.text);
+    assert!(!e.gh_calls().contains("pr merge"));
+
+    let gate = Env::new();
+    gate_pr(&gate, HEAD, 0);
+    let (s, mut a) = signed_in(&gate);
+    let old = json!({"subject": "pr:o/r#7", "head": HEAD, "card": format!("pr:o/r#7@{HEAD}")});
+    assert_changed(&s.post("/approve", s.step_up(&mut a, "/approve", &old)));
+    assert!(!gate.gh_calls().contains("event=APPROVE"));
+}
+
+/// Changes one part of a kept entry's task, its PR's row or the entry itself.
+type Change = fn(&mut State, &str);
+
+fn first_merge(st: &mut State) -> &mut Value {
+    &mut st.list_mut(Collection::Todos)[0]["merge"]
+}
+
+/// What a kept approval outlives, and what makes the card ask again.
+fn kept_cases() -> Vec<(&'static str, bool, Change)> {
+    vec![
+        ("other words", true, |st, _| {
+            st.list_mut(Collection::Todos)[0]["title"] = json!("Merge it, please");
+            st.list_mut(Collection::Todos)[0]["why"] = json!("Because");
+        }),
+        ("another class", false, |st, _| {
+            st.list_mut(Collection::Prs)[0]["class"] = json!("routine");
+        }),
+        ("other checks cleared", false, |st, _| {
+            first_merge(st)["approval_clears"] = json!(["ci"]);
+        }),
+        ("another PR", false, |st, _| {
+            first_merge(st)["url"] = json!("https://github.com/o/r/pull/8");
+        }),
+        ("an older podio's entry", false, |st, k| {
+            let kept = first_merge(st)[k].as_object_mut().unwrap();
+            kept.remove("url");
+            kept.remove("class");
+        }),
+    ]
+}
+
+#[test]
+fn an_action_kept_behind_a_limit_goes_by_its_pr_head_and_class() {
+    for (what, goes, change) in kept_cases() {
+        let e = Env::new();
+        let (_s, _a, id) = queued_merge(&e);
+        e.edit(|st| change(st, "rate_limited"));
+        lift_limits(&e);
+        if goes {
+            assert!(eventually(|| todo_of(&e, id)["done_at"].is_string()));
+            continue;
+        }
+        assert!(
+            eventually(|| rate_held(&e, id)["failed"].is_string()),
+            "{what}: {}",
+            todo_of(&e, id)
+        );
+        let held = rate_held(&e, id);
+        assert!(
+            held["failed"].to_string().contains("confirm it again"),
+            "{what}: {held}"
+        );
+        assert!(!e.gh_calls().contains("pr merge"), "{what}");
+        let failed = e.store().events(Some("merge.failed"), 0).unwrap();
+        assert_eq!(failed.len(), 1, "{what}: {failed:?}");
+    }
+}
+
+#[test]
+fn an_approval_kept_for_the_watch_goes_by_its_pr_head_and_class() {
+    for (what, goes, change) in kept_cases() {
+        let e = Env::new();
+        github_pr(&e, HEAD, "REVIEW_REQUIRED", false);
+        let id = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+        // The watch looks only once the change is in place.
+        let (s, mut a) = signed_in_with(&e, &[("PODIO_MERGE_WATCH_EVERY", "3600")]);
+        checked_card(&s, &format!("todo:{id}"));
+        let body = json!({"todo": id, "head": HEAD, "card": s.card_id(&format!("todo:{id}"))});
+        let r = s.post("/approve-merge", s.step_up(&mut a, "/approve-merge", &body));
+        assert_eq!(r.status, 202, "{}", r.text);
+        e.edit(|st| change(st, "awaiting"));
+        github_pr(&e, HEAD, "APPROVED", true);
+        fs::write(
+            e.dir.join("gh/pr-8.json"),
+            fs::read(e.dir.join("gh/pr.json")).unwrap(),
+        )
+        .unwrap();
+        drop(s);
+        let _s = e.serve_with(Stdio::inherit(), &[("PODIO_MERGE_WATCH_EVERY", "1")]);
+        let kept = || todo_of(&e, id)["merge"]["awaiting"].clone();
+        if goes {
+            assert!(
+                eventually(|| todo_of(&e, id)["done_at"].is_string()),
+                "{what}: {}",
+                kept()
+            );
+            assert_eq!(e.store().events(Some("merge.done"), 0).unwrap().len(), 1);
+            continue;
+        }
+        assert!(
+            eventually(|| kept()["failed"].is_string()),
+            "{what}: {}",
+            kept()
+        );
+        assert!(
+            kept()["failed"].to_string().contains("confirm it again"),
+            "{what}"
+        );
+        assert!(!e.gh_calls().contains("pr merge"), "{what}");
+        let failed = e.store().events(Some("merge.failed"), 0).unwrap();
+        assert_eq!(failed.len(), 1, "{what}: {failed:?}");
+    }
+}
+
+/// GitHub's word on auto-merge for the PR: on and open, or merged.
+fn auto_state(e: &Env, on: bool, merged: bool) {
+    let state = json!({"state": if merged { "MERGED" } else { "OPEN" }, "headRefOid": HEAD,
+        "isInMergeQueue": false, "mergeCommit": merged.then(|| json!({"oid": MERGED_AS})),
+        "autoMergeRequest": on.then(|| json!({"enabledAt": "2026-12-10T00:00:00Z"}))});
+    let file = if on || merged {
+        "mergestate.json"
+    } else {
+        "mergestate.disabled.json"
+    };
+    fs::write(
+        e.dir.join("gh").join(file),
+        json!({"data": {"repository": {"pullRequest": state}}}).to_string(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn podio_re_runs_nothing_for_an_auto_merge_given_for_another_class() {
+    if windowless() {
+        return;
+    }
+    let e = Env::new();
+    github_pr(&e, HEAD, "APPROVED", false);
+    let p = e.dir.join("gh/pr.json");
+    let mut pr: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+    pr["statusCheckRollup"] = json!([{"__typename": "CheckRun", "name": "ci", "status": "COMPLETED",
+        "conclusion": "FAILURE", "detailsUrl": "https://github.com/o/r/actions/runs/123/job/4",
+        "startedAt": "2026-12-10T00:00:00Z"}]);
+    fs::write(&p, pr.to_string()).unwrap();
+    auto_state(&e, true, false);
+    auto_state(&e, false, false);
+    let old = "2026-12-10T00:00:00+00:00";
+    let auto = json!({"by": ME, "head": HEAD, "at": old, "via": "auto-merge", "url": PR7,
+        "class": "routine", "clears": ["ci"]});
+    let id = merge_todo(
+        &e,
+        7,
+        HEAD,
+        "standard",
+        &json!({"approval_clears": ["ci"], "auto": auto}),
+    );
+    let (_s, _a) = signed_in_with(&e, &[("PODIO_MERGE_WATCH_EVERY", "1")]);
+    let m = || todo_of(&e, id)["merge"].clone();
+    assert!(eventually(|| m()["auto_off"].is_object()), "{}", m());
+    assert!(
+        m()["auto"].is_null() && m()["awaiting"].is_null(),
+        "{}",
+        m()
+    );
+    let calls = e.gh_calls();
+    assert!(
+        calls.contains("--disable-auto") && !calls.contains("run rerun"),
+        "{calls}"
+    );
+    // Logged once the card says so.
+    let logged = || e.store().events(Some("merge.auto_off"), 0).unwrap().len();
+    assert!(eventually(|| logged() > 0));
+    assert_eq!(logged(), 1);
+}
+
+#[test]
+fn a_merge_github_finished_settles_its_task_and_is_logged_once() {
+    if windowless() {
+        return;
+    }
+    for held in ["auto", "queued", "awaiting"] {
+        let e = Env::new();
+        github_pr(&e, HEAD, "APPROVED", true);
+        if held == "awaiting" {
+            let p = e.dir.join("gh/pr.json");
+            let open = fs::read_to_string(&p).unwrap();
+            fs::write(&p, open.replace("\"OPEN\"", "\"MERGED\"")).unwrap();
+        }
+        // The first open task for a PR is the one with a card; the merge was asked on the second.
+        let first = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+        let entry = json!({"by": ME, "head": HEAD, "at": utc_ago(0), "approved_at": utc_ago(0),
+            "via": held, "url": PR7, "class": "standard", "clears": []});
+        let second = add_todo(
+            &e,
+            "Merge o/r#7",
+            &json!({"domain": "api", "merge": {"url": PR7, "head": HEAD, held: entry}}),
+        );
+        e.edit(|st| st.list_mut(Collection::Prs)[0]["class"] = json!("routine"));
+        let (_s, _a) = signed_in_with(&e, &[("PODIO_MERGE_WATCH_EVERY", "1")]);
+        assert!(
+            eventually(|| todo_of(&e, second)["done_at"].is_string()),
+            "{held}: {}",
+            todo_of(&e, second)
+        );
+        let logged = || e.store().events(Some("merge.done"), 0).unwrap().len();
+        assert!(eventually(|| logged() > 0), "{held}");
+        // Two more passes of the watch, which must add none.
+        std::thread::sleep(Duration::from_millis(2500));
+        let done = e.store().events(Some("merge.done"), 0).unwrap();
+        assert_eq!(done.len(), 1, "{held}: {done:?}");
+        assert_eq!(done[0].payload["todo"], second);
+        assert!(todo_of(&e, first)["done_at"].is_null(), "{held}");
+    }
+}
+
+fn reviewed(e: &Env, verdict: &str, findings: &Value, at: &str) {
+    let p = json!({"url": PR7, "head": HEAD, "reviewer": "central", "verdict": verdict,
+        "findings": findings, "at": at});
+    let s = e.store();
+    s.append_event(&Actor::Central, "pr.review", Some(PR7), &p)
+        .unwrap();
+}
+
+#[test]
+fn a_pr_card_is_another_version_once_its_review_says_something_else() {
+    let e = Env::new();
+    github_pr(&e, HEAD, "APPROVED", true);
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+    reviewed(&e, "clean", &Value::Null, "2026-12-10T00:00:00+00:00");
+    let (s, mut a) = signed_in(&e);
+    let shown = checked_card(&s, &format!("todo:{id}"))["id"].clone();
+    assert_eq!(
+        shown,
+        e.card("todo", id),
+        "the page and an action make one id"
+    );
+    reviewed(&e, "clean", &Value::Null, "2026-12-11T00:00:00+00:00");
+    assert_eq!(shown, e.card("todo", id), "the same words again");
+    reviewed(&e, "findings", &json!("a bug"), "2026-12-12T00:00:00+00:00");
+    assert_ne!(shown, e.card("todo", id));
+    let body = json!({"todo": id, "head": HEAD, "card": shown});
+    assert_changed(&s.post("/merge", s.step_up(&mut a, "/merge", &body)));
+    assert!(!e.gh_calls().contains("pr merge"));
+
+    let e = Env::new();
+    gate_pr(&e, HEAD, 0);
+    let (s, mut a) = signed_in(&e);
+    let body = approve_body(&s);
+    let stop = barrier(&e);
+    let signed = s.step_up(&mut a, "/approve", &body);
+    fs::copy(&stop, e.dir.join("gh/hook.pr+view")).unwrap();
+    let r = std::thread::scope(|sc| {
+        let sent = sc.spawn(|| s.post("/approve", signed));
+        assert!(eventually(|| e.dir.join("at").exists()));
+        reviewed(&e, "findings", &json!("a bug"), "2026-12-12T00:00:00+00:00");
+        fs::write(e.dir.join("go"), "").unwrap();
+        sent.join().unwrap()
+    });
+    assert_changed(&r);
+    assert!(!e.gh_calls().contains("event=APPROVE"));
+}
+
+#[test]
+fn a_review_that_lands_before_the_write_refuses_it() {
+    let e = Env::new();
+    let stop = barrier(&e);
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+    let (s, _a) = signed_in_with(&e, &[("PODIO_TEST_BEFORE_WRITE", stop.to_str().unwrap())]);
+    let body = json!({"id": id, "action": "done", "card": e.card("todo", id)});
+    let r = std::thread::scope(|sc| {
+        let sent = sc.spawn(|| s.post("/todo", body));
+        assert!(eventually(|| e.dir.join("at").exists()));
+        reviewed(&e, "findings", &json!("a bug"), "2026-12-12T00:00:00+00:00");
+        fs::write(e.dir.join("go"), "").unwrap();
+        sent.join().unwrap()
+    });
+    assert_changed(&r);
+    assert!(todo_of(&e, id)["done_at"].is_null());
+}
+
+#[test]
+fn actions_and_reviews_at_once_all_finish_on_the_card_they_read() {
+    for brokered in [false, true] {
+        let e = Env::new();
+        e.brokered.set(brokered);
+        let ids: Vec<i64> = (10..16)
+            .map(|n| merge_todo(&e, n, HEAD, "standard", &json!({})))
+            .collect();
+        let (s, _a) = signed_in(&e);
+        let bodies: Vec<Value> = ids
+            .iter()
+            .map(|id| json!({"id": id, "action": "done", "card": e.card("todo", *id)}))
+            .collect();
+        let store = e.store();
+        let began = std::time::Instant::now();
+        let got: Vec<Resp> = std::thread::scope(|sc| {
+            let posts: Vec<_> = bodies
+                .iter()
+                .map(|b| sc.spawn(|| s.post("/todo", b.clone())))
+                .collect();
+            // Reviews of the odd ones land while the page writes.
+            for n in [11, 13, 15] {
+                let url = format!("https://github.com/o/r/pull/{n}");
+                let p = json!({"url": url, "head": HEAD, "reviewer": "central",
+                    "verdict": "findings", "findings": "a bug"});
+                store
+                    .append_event(&Actor::Central, "pr.review", Some(&url), &p)
+                    .unwrap();
+            }
+            posts.into_iter().map(|p| p.join().unwrap()).collect()
+        });
+        assert!(began.elapsed() < Duration::from_secs(60), "{brokered}");
+        for ((id, r), n) in ids.iter().zip(&got).zip(10..) {
+            let t = todo_of(&e, *id);
+            assert_eq!(r.status == 200, t["done_at"].is_string(), "{n}: {}", r.text);
+            assert!(matches!(r.status, 200 | 409), "{brokered} {n}: {}", r.text);
+            if brokered || n % 2 == 1 {
+                continue;
+            }
+            assert_eq!(r.status, 200, "no review of {n} changed it: {}", r.text);
+        }
+    }
+}
+
+#[test]
+fn an_approval_github_took_is_said_and_logged_when_its_card_changed_meanwhile() {
+    for path in ["/approve-merge", "/merge", "/merge-batch"] {
+        let e = Env::new();
+        let stop = barrier(&e);
+        github_pr(&e, HEAD, "REVIEW_REQUIRED", false);
+        let extra = if path == "/merge" {
+            json!({})
+        } else {
+            json!({"needs_approval": true})
+        };
+        let id = merge_todo(&e, 7, HEAD, "standard", &extra);
+        merge_todo(&e, 8, HEAD, "standard", &extra);
+        let (s, mut a) = signed_in(&e);
+        let card = checked_card(&s, &format!("todo:{id}"));
+        let mut body = json!({"todo": id, "head": HEAD, "card": card["id"]});
+        if path.ends_with("-batch") {
+            let bar = bar_of(&s, |p| p["merge_all"].clone());
+            body = json!({"items": bar["items"], "card": bar["card"]});
+        }
+        let signed = s.step_up(&mut a, path, &body);
+        fs::copy(&stop, e.dir.join("gh/hook.api+-X")).unwrap();
+        let r = meanwhile(&e, &s, path, signed, |st| {
+            reword(st, Collection::Todos, id, "Something else");
+        });
+        assert_eq!(r.status, 200, "{path}: {}", r.text);
+        let out = if path.ends_with("-batch") {
+            &r.body["results"][0]
+        } else {
+            &r.body
+        };
+        assert_eq!(out["approved"], HEAD, "{path}: {}", r.text);
+        assert!(
+            out["warning"]
+                .as_str()
+                .is_some_and(|w| w.contains("the card changed")),
+            "{path}: {}",
+            r.text
+        );
+        let logged = e.store().events(Some("merge.approved"), 0).unwrap();
+        let ours = logged.iter().filter(|x| x.payload["todo"] == id).count();
+        assert_eq!(ours, 1, "{path}: {logged:?}");
+        let t = todo_of(&e, id);
+        assert!(
+            t["done_at"].is_null() && t["merge"]["awaiting"].is_null(),
+            "{path}: {t}"
+        );
+        assert!(
+            !e.gh_calls().contains("pr merge"),
+            "{path}: {}",
+            e.gh_calls()
+        );
+    }
+}
+
+#[test]
+fn an_override_merges_past_only_what_its_button_named() {
+    if windowless() {
+        return;
+    }
+    let e = Env::new();
+    e.ok("central", &["config", "set", "page.stepup_ttl", "24h"]);
+    github_pr(&e, HEAD, "CHANGES_REQUESTED", true);
+    let pr = e.dir.join("gh/pr.json");
+    let own = fs::read_to_string(&pr).unwrap();
+    fs::write(&pr, own.replace("\"someone\"", "\"me\"")).unwrap();
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+    let (s, mut a) = signed_in(&e);
+    checked_card(&s, &format!("todo:{id}"));
+    let page = s.get("/").text;
+    let all = [
+        "review (changes requested)",
+        "changes requested by a reviewer [decision]",
+    ];
+    let named = json!(all).to_string().replace('"', "&quot;");
+    let named = format!("data-override-unmet=\"{named}\"");
+    assert!(page.contains(&named), "{page}");
+    let good = merge_body(&s, id, HEAD, true);
+    assert_eq!(good["override_unmet"], json!(all));
+    step_up_refused(&s.post("/merge", good.clone()), "an override in the window");
+    let mut older = good.clone();
+    older.as_object_mut().unwrap().remove("override_unmet");
+    assert_changed(&s.post("/merge", s.step_up(&mut a, "/merge", &older)));
+    for bad in [Value::Null, json!([]), json!("ci"), json!([""])] {
+        let mut b = good.clone();
+        b["override_unmet"] = bad;
+        let r = s.post("/merge", s.step_up(&mut a, "/merge", &b));
+        assert_eq!(r.status, 400, "{b}: {}", r.text);
+    }
+    let mut other = good.clone();
+    other["override_unmet"] = json!(["ci (pending)"]);
+    let r = s.post("/merge", s.step_up(&mut a, "/merge", &other));
+    assert_eq!(r.status, 409, "{}", r.text);
+    assert!(
+        r.text.contains("unmet now: review (changes requested)"),
+        "{}",
+        r.text
+    );
+    assert!(!e.gh_calls().contains("pr merge"), "{}", e.gh_calls());
+    let r = s.post("/merge", s.step_up(&mut a, "/merge", &good));
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert!(e.gh_calls().contains("--admin"));
+}
+
+#[test]
+fn a_hold_set_while_github_is_read_stops_the_merge() {
+    for (path, review) in [
+        ("/merge", "APPROVED"),
+        ("/approve-merge", "REVIEW_REQUIRED"),
+    ] {
+        let e = Env::new();
+        let stop = barrier(&e);
+        github_pr(&e, HEAD, review, true);
+        let id = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+        let (s, mut a) = signed_in(&e);
+        let card = checked_card(&s, &format!("todo:{id}"));
+        let body = json!({"todo": id, "head": HEAD, "card": card["id"]});
+        let signed = s.step_up(&mut a, path, &body);
+        fs::copy(&stop, e.dir.join("gh/hook.pr+view")).unwrap();
+        let r = meanwhile(&e, &s, path, signed, |st| {
+            st.list_mut(Collection::Prs)[0]["hold"] =
+                json!({"by": "central", "until": "2999-01-01T00:00:00+00:00", "at": utc_ago(0)});
+        });
+        refused_as_held(&r, "2999-01-01");
+        let calls = e.gh_calls();
+        assert!(
+            !calls.contains("pr merge") && !calls.contains("event=APPROVE"),
+            "{calls}"
+        );
+    }
+}
+
+/// A bar of the cards document, once `find` gives one.
+fn bar_of(s: &Server, find: impl Fn(&Value) -> Value) -> Value {
+    for _ in 0..100 {
+        let bar = find(&s.get("/cards.json").body["page"]);
+        if bar.is_object() {
+            return bar;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("no bar: {}", s.get("/cards.json").text)
+}
+
+#[test]
+fn a_batch_acts_only_on_the_cards_it_listed_and_goes_on_with_the_rest() {
+    for (path, extra, call) in [
+        ("/merge-batch", json!({}), "pr merge"),
+        (
+            "/approve-batch",
+            json!({"approve_only": true}),
+            "event=APPROVE",
+        ),
+    ] {
+        let e = Env::new();
+        let review = if path == "/merge-batch" {
+            "APPROVED"
+        } else {
+            ""
+        };
+        github_pr(&e, HEAD, review, true);
+        let kept = merge_todo(&e, 7, HEAD, "standard", &extra);
+        let changed = merge_todo(&e, 8, HEAD, "standard", &extra);
+        let (s, mut a) = signed_in(&e);
+        let bar = bar_of(&s, |p| match path {
+            "/merge-batch" => p["merge_all"].clone(),
+            _ => p["approve_all"][0].clone(),
+        });
+        let mut body = json!({"items": bar["items"], "card": bar["card"]});
+        if bar["policy"].is_string() {
+            body["policy"] = bar["policy"].clone();
+        }
+        let signed = s.step_up(&mut a, path, &body);
+        e.edit(|st| reword(st, Collection::Todos, changed, "Merge something else"));
+        let r = s.post(path, signed);
+        assert_eq!(r.status, 200, "{path}: {}", r.text);
+        for x in r.body["results"].as_array().unwrap() {
+            if x["todo"].as_str() == Some(changed.to_string().as_str()) {
+                assert_eq!(x["status"], 409, "{path}: {x}");
+                assert!(x["error"].as_str().unwrap().contains("the card changed"));
+            } else {
+                assert_eq!(x["status"], 200, "{path}: {x}");
+            }
+        }
+        assert!(todo_of(&e, kept)["done_at"].is_string(), "{path}");
+        assert!(todo_of(&e, changed)["done_at"].is_null(), "{path}");
+        assert_eq!(e.gh_calls().matches(call).count(), 1, "{}", e.gh_calls());
+    }
+}
+
+#[test]
+fn a_card_that_changes_while_github_is_read_is_neither_merged_nor_approved() {
+    for (path, extra, review) in [
+        ("/merge", json!({}), "APPROVED"),
+        ("/merge", json!({}), ""),
+        ("/approve-merge", json!({"needs_approval": true}), ""),
+        ("/approve", json!({"approve_only": true}), ""),
+    ] {
+        let e = Env::new();
+        let stop = barrier(&e);
+        github_pr(&e, HEAD, review, true);
+        let id = merge_todo(&e, 7, HEAD, "standard", &extra);
+        let (s, mut a) = signed_in(&e);
+        let card = checked_card(&s, &format!("todo:{id}"));
+        let body = json!({"todo": id, "head": HEAD, "card": card["id"]});
+        let signed = s.step_up(&mut a, path, &body);
+        fs::copy(&stop, e.dir.join("gh/hook.pr+view")).unwrap();
+        let r = meanwhile(&e, &s, path, signed, |st| {
+            reword(st, Collection::Todos, id, "Merge something else");
+        });
+        assert_changed(&r);
+        let calls = e.gh_calls();
+        assert!(!calls.contains("pr merge"), "{path}: {calls}");
+        assert!(!calls.contains("event=APPROVE"), "{path}: {calls}");
+        let t = todo_of(&e, id);
+        assert!(t["done_at"].is_null() && t["merge"]["awaiting"].is_null());
+    }
+
+    let e = Env::new();
+    let stop = barrier(&e);
+    gate_pr(&e, HEAD, 0);
+    let (s, mut a) = signed_in(&e);
+    let body = approve_body(&s);
+    let signed = s.step_up(&mut a, "/approve", &body);
+    fs::copy(&stop, e.dir.join("gh/hook.pr+view")).unwrap();
+    let r = meanwhile(&e, &s, "/approve", signed, |st| {
+        st.list_mut(Collection::Prs)[0]["title"] = json!("Something else");
+    });
+    assert_changed(&r);
+    assert!(!e.gh_calls().contains("event=APPROVE"));
+}
+
+#[test]
+fn what_github_did_for_a_tap_settles_its_task_whatever_its_card_says_by_then() {
+    for path in ["/merge", "/merge-batch", "/approve", "/approve-batch"] {
+        for what in ["words", "review", "class", "head"] {
+            let e = Env::new();
+            let stop = barrier(&e);
+            let approves = path.starts_with("/approve");
+            let review = if approves {
+                "REVIEW_REQUIRED"
+            } else {
+                "APPROVED"
+            };
+            github_pr(&e, HEAD, review, true);
+            let extra = if approves {
+                json!({"approve_only": true})
+            } else {
+                json!({})
+            };
+            let id = merge_todo(&e, 7, HEAD, "standard", &extra);
+            merge_todo(&e, 8, HEAD, "standard", &extra);
+            let (s, mut a) = signed_in(&e);
+            let card = checked_card(&s, &format!("todo:{id}"));
+            let mut body = json!({"todo": id, "head": HEAD, "card": card["id"]});
+            if path.ends_with("-batch") {
+                let bar = bar_of(&s, |p| {
+                    if approves {
+                        p["approve_all"][0].clone()
+                    } else {
+                        p["merge_all"].clone()
+                    }
+                });
+                body = json!({"items": bar["items"], "card": bar["card"]});
+                if approves {
+                    body["policy"] = bar["policy"].clone();
+                }
+            }
+            let signed = s.step_up(&mut a, path, &body);
+            let hook = if approves { "api+-X" } else { "pr+merge" };
+            fs::copy(&stop, e.dir.join(format!("gh/hook.{hook}"))).unwrap();
+            let r = during(&e, &s, path, signed, || match what {
+                "review" => reviewed(&e, "findings", &json!("a bug"), "2026-12-12T00:00:00+00:00"),
+                "words" => e.edit(|st| reword(st, Collection::Todos, id, "Something else")),
+                "class" => e.edit(|st| st.list_mut(Collection::Prs)[0]["class"] = json!("ops")),
+                _ => e.edit(|st| first_merge(st)["head"] = json!("b".repeat(40))),
+            });
+            assert_eq!(r.status, 200, "{path} {what}: {}", r.text);
+            let out = if path.ends_with("-batch") {
+                &r.body["results"][0]
+            } else {
+                &r.body
+            };
+            let done = todo_of(&e, id)["done_at"].is_string();
+            if what == "head" {
+                let warning = out["warning"].as_str().unwrap_or_default();
+                assert!(warning.contains("another PR or head"), "{path}: {}", r.text);
+                assert!(!done, "{path}");
+            } else {
+                assert!(out["warning"].is_null(), "{path} {what}: {}", r.text);
+                assert!(done, "{path} {what}: {}", todo_of(&e, id));
+            }
+            let kind = if approves {
+                "approve.done"
+            } else {
+                "merge.done"
+            };
+            let logged = e.store().events(Some(kind), 0).unwrap();
+            let ours = logged.iter().filter(|x| x.payload["todo"] == id).count();
+            assert_eq!(ours, 1, "{path} {what}: {logged:?}");
+        }
+    }
+}
+
+#[test]
+fn a_pushed_accept_or_apply_settles_its_task_whatever_its_card_says_by_then() {
+    for path in ["/accept", "/apply"] {
+        for same in [true, false] {
+            let e = Env::new();
+            let stop = barrier(&e);
+            let (bare, branch, id) = if path == "/accept" {
+                let o = Origin::new(&e, true);
+                let id = o.todo(&e, &json!({}));
+                (o.bare, "rfc-5", id)
+            } else {
+                let (bare, _, _, id) = apply_setup(&e);
+                (bare, "fix-ci", id)
+            };
+            let (s, mut a) = signed_in(&e);
+            let body = if path == "/accept" {
+                accept_body(&accept_card(&s, id), id)
+            } else {
+                apply_body(&apply_card(&s, id), id)
+            };
+            let signed = s.step_up(&mut a, path, &body);
+            let tip = out(&bare, &["rev-parse", branch]);
+            fs::copy(&stop, bare.join("hooks/pre-receive")).unwrap();
+            let r = meanwhile(&e, &s, path, signed, |st| {
+                reword(st, Collection::Todos, id, "Something else");
+                if !same {
+                    let t = &mut st.list_mut(Collection::Todos)[0];
+                    t[path.trim_start_matches('/')]["branch"] = json!("elsewhere");
+                }
+            });
+            assert_eq!(r.status, 200, "{path}: {}", r.text);
+            assert_ne!(out(&bare, &["rev-parse", branch]), tip, "pushed");
+            assert_eq!(
+                todo_of(&e, id)["done_at"].is_string(),
+                same,
+                "{path}: {}",
+                r.text
+            );
+            assert_eq!(r.body["warning"].is_null(), same, "{path}: {}", r.text);
+        }
+    }
+}
+
+/// A review as GitHub's `latestOpinionatedReviews` gives it, by a person unless `kind` is `Bot`.
+fn opinion(login: &str, kind: &str, state: &str) -> Value {
+    json!({"id": format!("PRR_{login}"), "state": state,
+        "author": {"__typename": kind, "login": login}})
+}
+
+/// GitHub's answer on the PR's reviews: its decision, and each writer's last verdict.
+fn opinions(e: &Env, decision: &str, nodes: &[Value]) {
+    let decision = (!decision.is_empty()).then_some(decision);
+    let pr = json!({"reviewDecision": decision,
+        "latestOpinionatedReviews": {"nodes": nodes, "pageInfo": {"hasNextPage": false}}});
+    fs::write(
+        e.dir.join("gh/reviews.json"),
+        json!({"data": {"repository": {"pullRequest": pr}}}).to_string(),
+    )
+    .unwrap();
+}
+
+/// Someone asks for changes, and then comments: `gh pr view` shows only the comment.
+fn asks_changes(e: &Env, decision: &str) {
+    let p = e.dir.join("gh/pr.json");
+    let mut pr: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+    pr["reviewDecision"] = json!(decision);
+    pr["latestReviews"] = json!([{"author": {"login": "other"}, "state": "COMMENTED"}]);
+    fs::write(&p, pr.to_string()).unwrap();
+    opinions(
+        e,
+        decision,
+        &[opinion("other", "User", "CHANGES_REQUESTED")],
+    );
+}
+
+fn nothing_sent(e: &Env, what: &str) {
+    let calls = e.gh_calls();
+    assert!(!calls.contains("event=APPROVE"), "{what}: {calls}");
+    assert!(!calls.contains("pr merge"), "{what}: {calls}");
+}
+
+#[test]
+fn an_override_past_red_checks_names_all_it_goes_past() {
+    // What GitHub says as the card is drawn, its button, and the note once it merged.
+    let approve = "Approve, and merge past ci";
+    let over = "Approve over changes requested, and merge past ci";
+    for (review, mine, label, note) in [
+        (
+            "APPROVED",
+            false,
+            "Override red checks: merge past ci",
+            "past ci",
+        ),
+        (
+            "REVIEW_REQUIRED",
+            false,
+            approve,
+            "past ci; approved it first",
+        ),
+        (
+            "CHANGES_REQUESTED",
+            false,
+            over,
+            "past ci, changes requested; approved it first",
+        ),
+        (
+            "CHANGES_REQUESTED",
+            true,
+            "Override red checks: merge past ci, changes requested",
+            "past ci, changes requested",
+        ),
+        (
+            "REVIEW_REQUIRED",
+            true,
+            "Override red checks: merge past ci, review (needs someone other than its author)",
+            "past ci, review (needs someone other than its author)",
+        ),
+    ] {
+        let e = Env::new();
+        github_pr(&e, HEAD, review, true);
+        if mine {
+            let p = e.dir.join("gh/pr.json");
+            let pr = fs::read_to_string(&p).unwrap();
+            fs::write(&p, pr.replace("\"someone\"", "\"me\"")).unwrap();
+        }
+        red_check(&e);
+        let id = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+        let (s, mut a) = signed_in(&e);
+        checked_card(&s, &format!("todo:{id}"));
+        let page = s.get("/").text;
+        let b = merge_button(&page, id, "merge").expect("the override");
+        assert!(b.ends_with(&format!(">{label}")), "{b}");
+        let mut body = override_red_body(&s, id, &["ci"]);
+        let named = body["override_unmet"].to_string().replace('"', "&quot;");
+        assert!(
+            b.contains(&format!("data-override-unmet=\"{named}\"")),
+            "{b}"
+        );
+
+        let all = body["override_unmet"].as_array().unwrap().clone();
+        for i in 1..all.len() {
+            let mut less = all.clone();
+            less.remove(i);
+            body["override_unmet"] = json!(less);
+            let r = s.post("/merge", s.step_up(&mut a, "/merge", &body));
+            assert_eq!(r.status, 409, "{label} without {}: {}", all[i], r.text);
+            nothing_sent(&e, label);
+        }
+        body.as_object_mut().unwrap().remove("override_unmet");
+        assert_changed(&s.post("/merge", s.step_up(&mut a, "/merge", &body)));
+        nothing_sent(&e, label);
+
+        body["override_unmet"] = json!(all);
+        let r = s.post("/merge", s.step_up(&mut a, "/merge", &body));
+        assert_eq!(r.status, 200, "{label}: {}", r.text);
+        let t = todo_of(&e, id);
+        let text = t["notes"][0]["text"].as_str().unwrap();
+        assert!(text.ends_with(note), "{label}: {text}");
+        let approved = e.gh_calls().contains("event=APPROVE");
+        assert_eq!(approved, note.contains("approved"), "{label}");
+    }
+}
+
+#[test]
+fn an_override_refuses_what_came_up_after_its_button_was_drawn() {
+    for (what, button) in [
+        ("changes", "red"),
+        ("changes", "anyway"),
+        ("a review", "red"),
+        ("red", "red"),
+        ("red", "anyway"),
+    ] {
+        let e = Env::new();
+        let drawn = if button == "red" {
+            "APPROVED"
+        } else {
+            "REVIEW_REQUIRED"
+        };
+        github_pr(&e, HEAD, drawn, true);
+        // The person's own PR: another's review is what Merge anyway names.
+        let own = |e: &Env| {
+            let p = e.dir.join("gh/pr.json");
+            let pr = fs::read_to_string(&p).unwrap();
+            fs::write(&p, pr.replace("\"someone\"", "\"me\"")).unwrap();
+        };
+        if button == "red" {
+            red_check(&e);
+        } else {
+            own(&e);
+        }
+        let id = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+        let (s, mut a) = signed_in(&e);
+        checked_card(&s, &format!("todo:{id}"));
+        let body = if button == "red" {
+            override_red_body(&s, id, &["ci"])
+        } else {
+            merge_body(&s, id, HEAD, true)
+        };
+        let signed = s.step_up(&mut a, "/merge", &body);
+        match what {
+            "changes" => asks_changes(&e, "CHANGES_REQUESTED"),
+            "a review" => github_pr(&e, HEAD, "REVIEW_REQUIRED", true),
+            _ => checks_red(&e, &["ci", "lint"]),
+        }
+        let r = s.post("/merge", signed);
+        assert_eq!(r.status, 409, "{what} on {button}: {}", r.text);
+        nothing_sent(&e, what);
+        assert!(todo_of(&e, id)["done_at"].is_null());
+    }
+}
+
+#[test]
+fn an_override_looks_again_right_before_it_merges() {
+    let e = Env::new();
+    let stop = barrier(&e);
+    github_pr(&e, HEAD, "REVIEW_REQUIRED", true);
+    red_check(&e);
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+    let (s, mut a) = signed_in(&e);
+    checked_card(&s, &format!("todo:{id}"));
+    let body = override_red_body(&s, id, &["ci"]);
+    let signed = s.step_up(&mut a, "/merge", &body);
+    fs::copy(&stop, e.dir.join("gh/hook.api+-X")).unwrap();
+    let r = during(&e, &s, "/merge", signed, || {
+        asks_changes(&e, "CHANGES_REQUESTED");
+    });
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert_eq!(r.body["approved"], HEAD, "{}", r.text);
+    let warning = r.body["warning"].as_str().unwrap_or_default();
+    assert!(warning.contains("review (changes requested)"), "{}", r.text);
+    assert!(!e.gh_calls().contains("pr merge"), "{}", e.gh_calls());
+    assert!(todo_of(&e, id)["done_at"].is_null());
+    assert_eq!(
+        e.store().events(Some("merge.approved"), 0).unwrap().len(),
+        1
+    );
+}
+
+#[test]
+fn no_approval_goes_over_changes_requested_unless_its_button_says_so() {
+    if windowless() {
+        return;
+    }
+    // A repo that asks for no review leaves the decision empty, and the request still counts.
+    for decision in ["CHANGES_REQUESTED", ""] {
+        for path in [
+            "/merge",
+            "/approve-merge",
+            "/approve",
+            "/merge-batch",
+            "/approve-batch",
+        ] {
+            let e = Env::new();
+            e.ok("central", &["config", "set", "page.stepup_ttl", "24h"]);
+            github_pr(
+                &e,
+                HEAD,
+                decision.trim_start_matches("CHANGES_REQUESTED"),
+                true,
+            );
+            let approve_only = matches!(path, "/approve" | "/approve-batch");
+            let extra = if approve_only {
+                json!({"approve_only": true})
+            } else {
+                json!({})
+            };
+            let id = merge_todo(&e, 7, HEAD, "standard", &extra);
+            merge_todo(&e, 8, HEAD, "standard", &extra);
+            let (s, mut a) = signed_in(&e);
+            let card = checked_card(&s, &format!("todo:{id}"));
+            let mut body = json!({"todo": id, "head": HEAD, "card": card["id"]});
+            if path.ends_with("-batch") {
+                let bar = bar_of(&s, |p| match path {
+                    "/merge-batch" => p["merge_all"].clone(),
+                    _ => p["approve_all"][0].clone(),
+                });
+                body = json!({"items": bar["items"], "card": bar["card"]});
+                if approve_only {
+                    body["policy"] = bar["policy"].clone();
+                }
+            }
+            let signed = s.step_up(&mut a, path, &body);
+            asks_changes(&e, decision);
+            let r = s.post(path, signed);
+            if path.ends_with("-batch") {
+                for x in r.body["results"].as_array().unwrap() {
+                    assert_eq!(x["status"], 409, "{path}: {x}");
+                }
+            } else {
+                assert_eq!(r.status, 409, "{path}: {}", r.text);
+            }
+            assert!(r.text.contains("changes"), "{path}: {}", r.text);
+            nothing_sent(&e, path);
+
+            // The card drawn from here on says it, on the button too, and that button works.
+            let subject = format!("todo:{id}");
+            assert!(
+                eventually(|| card_of(&s, &subject)["merge_check"]["changes_requested"].is_array()),
+                "{path}"
+            );
+            let page = s.get("/").text;
+            assert!(page.contains("Changes requested on GitHub"), "{path}");
+            let doc = s.get("/cards.json").body;
+            assert!(doc["page"]["merge_all"].is_null(), "{path}");
+            assert!(doc["page"]["approve_all"].is_null(), "{path}");
+            let (to, action) = if approve_only {
+                ("/approve", "approve-todo")
+            } else {
+                ("/approve-merge", "approve-merge")
+            };
+            let b = merge_button(&page, id, action).expect("the button");
+            assert!(b.contains(">Approve over changes requested"), "{path}: {b}");
+            let promises = b.contains(", and merge");
+            let free = decision.is_empty() && !approve_only;
+            assert_eq!(promises, free, "{path} {decision}: {b}");
+            let all = [
+                "review (changes requested)",
+                "changes requested by other [PRR_other]",
+            ];
+            let named = json!(all).to_string().replace('"', "&quot;");
+            let named = format!("data-override-unmet=\"{named}\"");
+            assert!(b.contains(&named), "{path}: {b}");
+            let mut body = json!({"todo": id, "head": HEAD, "card": s.card_id(&subject)});
+            let r = s.post(to, s.step_up(&mut a, to, &body));
+            assert_eq!(r.status, 409, "unsaid: {}", r.text);
+            nothing_sent(&e, path);
+            body["override_unmet"] = json!([all[0], "changes requested by else [PRR_else]"]);
+            let r = s.post(to, s.step_up(&mut a, to, &body));
+            assert_eq!(r.status, 409, "another's request: {}", r.text);
+            nothing_sent(&e, path);
+            body["override_unmet"] = json!(all);
+            step_up_refused(&s.post(to, body.clone()), "over changes, in the window");
+            let r = s.post(to, s.step_up(&mut a, to, &body));
+            assert!((200..300).contains(&r.status), "{path}: {}", r.text);
+            assert_eq!(e.gh_calls().matches("event=APPROVE").count(), 1, "{path}");
+        }
+    }
+}
+
+#[test]
+fn a_gate_card_says_when_changes_are_requested_and_approves_only_then() {
+    let e = Env::new();
+    gate_pr(&e, HEAD, 0);
+    let (s, mut a) = signed_in(&e);
+    let body = approve_body(&s);
+    asks_changes(&e, "CHANGES_REQUESTED");
+    let r = s.post("/approve", s.step_up(&mut a, "/approve", &body));
+    assert_eq!(r.status, 409, "{}", r.text);
+    assert!(r.text.contains("changes were requested"), "{}", r.text);
+    nothing_sent(&e, "gate");
+
+    // The same card, drawn once changes are requested.
+    let e = Env::new();
+    gate_pr(&e, HEAD, 0);
+    asks_changes(&e, "CHANGES_REQUESTED");
+    let g = e.dir.join("gh/graphql.json");
+    let mut doc: Value = serde_json::from_str(&fs::read_to_string(&g).unwrap()).unwrap();
+    let asked = json!({"nodes": [opinion("other", "User", "CHANGES_REQUESTED")]});
+    doc["data"]["p0"]["pullRequest"]["latestOpinionatedReviews"] = asked;
+    fs::write(&g, doc.to_string()).unwrap();
+    let (s, mut a) = signed_in(&e);
+    let now = approve_body(&s);
+    assert_ne!(now["card"], body["card"], "another version of the card");
+    assert!(s
+        .get("/")
+        .text
+        .contains("Approve over changes requested aaaaaaa"));
+    assert_changed(&s.post("/approve", s.step_up(&mut a, "/approve", &body)));
+    nothing_sent(&e, "gate");
+    let r = s.post("/approve", s.step_up(&mut a, "/approve", &now));
+    assert_eq!(r.status, 200, "{}", r.text);
+}
+
+#[test]
+fn a_gate_card_over_changes_requested_never_rides_the_window() {
+    if windowless() {
+        return;
+    }
+    let e = Env::new();
+    e.ok("central", &["config", "set", "page.stepup_ttl", "24h"]);
+    gate_pr(&e, HEAD, 0);
+    asks_changes(&e, "");
+    let g = e.dir.join("gh/graphql.json");
+    let mut doc: Value = serde_json::from_str(&fs::read_to_string(&g).unwrap()).unwrap();
+    let asked = json!({"nodes": [opinion("other", "User", "CHANGES_REQUESTED")]});
+    doc["data"]["p0"]["pullRequest"]["latestOpinionatedReviews"] = asked;
+    fs::write(&g, doc.to_string()).unwrap();
+    let (s, mut a) = signed_in(&e);
+    assert!(s.get("/whoami").body["stepped_up_until"].is_string());
+    let body = approve_body(&s);
+    step_up_refused(
+        &s.post("/approve", body.clone()),
+        "over changes, in the window",
+    );
+    nothing_sent(&e, "window");
+    let r = s.post("/approve", s.step_up(&mut a, "/approve", &body));
+    assert_eq!(r.status, 200, "{}", r.text);
+}
+
+#[test]
+fn reviews_that_cant_be_read_are_never_taken_for_none() {
+    for path in ["/merge", "/approve-merge", "/approve", "gate", "override"] {
+        let e = Env::new();
+        if path == "gate" {
+            gate_pr(&e, HEAD, 0);
+        } else {
+            github_pr(&e, HEAD, "", true);
+        }
+        let extra = json!({"approve_only": path == "/approve"});
+        let id = (path != "gate").then(|| merge_todo(&e, 7, HEAD, "standard", &extra));
+        if path == "override" {
+            red_check(&e);
+        }
+        let (s, mut a) = signed_in(&e);
+        let (to, body) = match (path, id) {
+            ("override", Some(id)) => {
+                checked_card(&s, &format!("todo:{id}"));
+                ("/merge", override_red_body(&s, id, &["ci"]))
+            }
+            (path, Some(id)) => {
+                let card = checked_card(&s, &format!("todo:{id}"));
+                let to = ["/merge", "/approve-merge", "/approve"];
+                let to = to.into_iter().find(|p| *p == path).unwrap();
+                (to, json!({"todo": id, "head": HEAD, "card": card["id"]}))
+            }
+            _ => ("/approve", approve_body(&s)),
+        };
+        let signed = s.step_up(&mut a, to, &body);
+        fs::write(e.dir.join("gh/reviews.fail"), "").unwrap();
+        let r = s.post(to, signed);
+        assert!(matches!(r.status, 409 | 502), "{path}: {}", r.text);
+        assert!(
+            r.text.contains("reviews couldn't be read"),
+            "{path}: {}",
+            r.text
+        );
+        nothing_sent(&e, path);
+    }
+}
+
+#[test]
+fn a_request_for_changes_stands_until_its_reviewer_approves_or_it_is_dismissed() {
+    let person = |state| opinion("other", "User", state);
+    let bot = |state| opinion("checker", "Bot", state);
+    for (what, decision, nodes, counts) in [
+        ("asked", "", vec![person("CHANGES_REQUESTED")], true),
+        ("then approved", "", vec![person("APPROVED")], false),
+        ("dismissed", "", vec![person("DISMISSED")], false),
+        ("a bot", "", vec![bot("CHANGES_REQUESTED")], false),
+        (
+            "a bot GitHub counts",
+            "CHANGES_REQUESTED",
+            vec![bot("CHANGES_REQUESTED")],
+            true,
+        ),
+    ] {
+        let e = Env::new();
+        github_pr(&e, HEAD, "", true);
+        opinions(&e, decision, &nodes);
+        let id = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+        let (s, mut a) = signed_in(&e);
+        let card = checked_card(&s, &format!("todo:{id}"));
+        let check = &card["merge_check"];
+        assert_eq!(
+            check["changes_requested"].is_array(),
+            counts,
+            "{what}: {check}"
+        );
+        let body = json!({"todo": id, "head": HEAD, "card": card["id"]});
+        let r = s.post("/merge", s.step_up(&mut a, "/merge", &body));
+        assert_eq!(
+            r.status,
+            if counts { 409 } else { 200 },
+            "{what}: {}",
+            r.text
+        );
+        if counts {
+            nothing_sent(&e, what);
+        }
+        let asked = e.gh_calls();
+        assert!(asked.contains("writersOnly:true"), "{asked}");
+    }
+}
+
+#[test]
+fn an_override_names_a_requirement_whatever_a_red_check_is_called() {
+    let e = Env::new();
+    github_pr(&e, HEAD, "REVIEW_REQUIRED", true);
+    let p = e.dir.join("gh/pr.json");
+    let mut pr: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+    pr["author"]["login"] = json!("me");
+    pr["mergeable"] = json!("UNKNOWN");
+    fs::write(&p, pr.to_string()).unwrap();
+    let names = ["review", "mergeable", "build (linux)", "build"];
+    checks_red(&e, &names);
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+    let (s, mut a) = signed_in(&e);
+    checked_card(&s, &format!("todo:{id}"));
+    let b = merge_button(&s.get("/").text, id, "merge").expect("the override");
+    let past = "past review, mergeable, build (linux), build, mergeable (GitHub still computing), review (needs someone other than its author)";
+    assert!(b.contains(&format!("merge {past}")), "{b}");
+    let body = override_red_body(&s, id, &names);
+    let r = s.post("/merge", s.step_up(&mut a, "/merge", &body));
+    assert_eq!(r.status, 200, "{}", r.text);
+    let t = todo_of(&e, id);
+    assert!(
+        t["notes"][0]["text"].as_str().unwrap().ends_with(past),
+        "{t}"
+    );
+
+    let e = Env::new();
+    github_pr(&e, HEAD, "APPROVED", true);
+    opinions(&e, "", &[opinion("other", "User", "CHANGES_REQUESTED")]);
+    checks_red(&e, &["review"]);
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+    let (s, _a) = signed_in(&e);
+    checked_card(&s, &format!("todo:{id}"));
+    let b = merge_button(&s.get("/").text, id, "merge").expect("the override");
+    assert!(b.contains("merge past review, changes requested"), "{b}");
+}
+
+#[test]
+fn a_merge_kept_over_changes_requested_covers_those_requests_alone() {
+    let other = opinion("other", "User", "CHANGES_REQUESTED");
+    for (what, decision) in [
+        ("green", ""),
+        ("a newer one", ""),
+        ("GitHub's rules", "CHANGES_REQUESTED"),
+    ] {
+        let e = Env::new();
+        github_pr(&e, HEAD, "", true);
+        opinions(&e, decision, std::slice::from_ref(&other));
+        let pending = json!([{"name": "ci", "state": "PENDING", "bucket": "pending", "startedAt": "2026-12-10T00:00:00Z"}]);
+        fs::write(e.dir.join("gh/checks.json"), pending.to_string()).unwrap();
+        let id = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+        let (s, mut a) = signed_in_with(&e, &[("PODIO_MERGE_WATCH_EVERY", "1")]);
+        let card = checked_card(&s, &format!("todo:{id}"));
+        let body = json!({"todo": id, "head": HEAD, "card": card["id"],
+            "override_unmet": card["merge_check"]["changes_requested"]});
+        let r = s.post("/approve-merge", s.step_up(&mut a, "/approve-merge", &body));
+        assert_eq!(r.status, 202, "{what}: {}", r.text);
+        let held = r
+            .text
+            .contains("GitHub's rules hold the merge until other approves");
+        assert_eq!(held, !decision.is_empty(), "{what}: {}", r.text);
+        let kept = || todo_of(&e, id)["merge"]["awaiting"].clone();
+        assert_eq!(kept()["over"], json!(["PRR_other"]), "{what}");
+        // GitHub shows the person's approval from here on.
+        let p = e.dir.join("gh/pr.json");
+        let mut pr: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+        pr["latestReviews"] =
+            json!([{"author": {"login": "me"}, "state": "APPROVED", "commit": {"oid": HEAD}}]);
+        fs::write(&p, pr.to_string()).unwrap();
+        if what == "a newer one" {
+            let mut again = other.clone();
+            again["id"] = json!("PRR_newer");
+            opinions(&e, decision, &[again]);
+        }
+        fs::remove_file(e.dir.join("gh/checks.json")).unwrap();
+        let done = || todo_of(&e, id)["done_at"].is_string();
+        match what {
+            "green" => assert!(eventually(done), "{what}: {}", kept()),
+            "a newer one" => {
+                assert!(eventually(|| kept()["failed"].is_string()), "{}", kept());
+                let why = kept()["failed"].to_string();
+                assert!(why.contains("other asked for changes"), "{why}");
+                assert!(!e.gh_calls().contains("pr merge"), "{what}");
+            }
+            _ => {
+                std::thread::sleep(Duration::from_secs(3));
+                assert!(kept()["failed"].is_null() && !done(), "{what}: {}", kept());
+                assert!(!e.gh_calls().contains("pr merge"), "{what}");
+                opinions(&e, "", &[opinion("other", "User", "DISMISSED")]);
+                assert!(eventually(done), "{what}: {}", kept());
+            }
+        }
+        assert_eq!(e.gh_calls().matches("event=APPROVE").count(), 1, "{what}");
+    }
+}
+
+#[test]
+fn a_card_with_no_button_over_changes_requested_says_who_must_act() {
+    let e = Env::new();
+    github_pr(&e, HEAD, "APPROVED", true);
+    opinions(&e, "", &[opinion("other", "User", "CHANGES_REQUESTED")]);
+    let id = merge_todo(&e, 7, HEAD, "protected", &json!({}));
+    let (s, _a) = signed_in(&e);
+    checked_card(&s, &format!("todo:{id}"));
+    let page = s.get("/").text;
+    assert!(
+        page.contains("Before it merges, other must approve or the review be dismissed."),
+        "{page}"
+    );
+}
+
+#[test]
+fn accept_and_apply_push_only_while_the_card_is_the_one_shown() {
+    for path in ["/accept", "/apply"] {
+        let e = Env::new();
+        let stop = barrier(&e);
+        let (bare, co, branch, id) = if path == "/accept" {
+            let o = Origin::new(&e, true);
+            let id = o.todo(&e, &json!({}));
+            (o.bare, o.co, "rfc-5", id)
+        } else {
+            let (bare, _, co, id) = apply_setup(&e);
+            (bare, co, "fix-ci", id)
+        };
+        let (s, mut a) = signed_in(&e);
+        let body = if path == "/accept" {
+            accept_body(&accept_card(&s, id), id)
+        } else {
+            apply_body(&apply_card(&s, id), id)
+        };
+        let signed = s.step_up(&mut a, path, &body);
+        let tip = out(&bare, &["rev-parse", branch]);
+        fs::copy(&stop, co.join(".git/hooks/pre-commit")).unwrap();
+        let r = meanwhile(&e, &s, path, signed, |st| {
+            reword(st, Collection::Todos, id, "Something else");
+        });
+        assert_changed(&r);
+        assert_eq!(out(&bare, &["rev-parse", branch]), tip, "nothing pushed");
+        assert!(still_open(&e, id));
+    }
+}
+
+#[test]
+fn a_record_card_is_done_or_skipped_under_the_id_the_page_shows() {
+    let e = Env::new();
+    let o = Origin::new(&e, true);
+    let id = o.todo(&e, &json!({}));
+    let (s, _a) = signed_in(&e);
+    let shown = accept_card(&s, id)["id"].as_str().unwrap().to_string();
+    let bare = json!({"id": id, "action": "done", "card": e.card("todo", id)});
+    assert_changed(&s.post("/todo", bare));
+    let r = s.post("/todo", json!({"id": id, "action": "done", "card": shown}));
+    assert_eq!(r.status, 200, "{}", r.text);
+}
+
+#[test]
+fn a_gate_click_acts_only_while_the_card_is_the_one_shown() {
+    for op in ["request", "skip"] {
+        let e = Env::new();
+        let stop = barrier(&e);
+        fs::write(
+            e.dir.join("gh/contents.json"),
+            json!({"content": base64_std(GATED)}).to_string(),
+        )
+        .unwrap();
+        github_pr(&e, HEAD, "APPROVED", true);
+        let id = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+        let (s, _a) = signed_in(&e);
+        checked_card(&s, &format!("todo:{id}"));
+        let body = gate_body(&s, id, "bot", op, HEAD);
+        fs::copy(&stop, e.dir.join("gh/hook.pr+view")).unwrap();
+        let r = meanwhile(&e, &s, "/gate", body, |st| {
+            reword(st, Collection::Todos, id, "Merge something else");
+        });
+        assert_changed(&r);
+        assert!(!e.gh_calls().contains("pr comment"), "{op}");
+        let st = e.state();
+        let gate = &st.list(Collection::Prs)[0]["gates"]["bot"]["state"];
+        assert!(gate != "skipped" && gate != "pending", "{op}: {gate}");
+    }
 }

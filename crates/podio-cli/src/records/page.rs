@@ -5,6 +5,7 @@ use std::sync::LazyLock;
 use podio_state::{Collection, State};
 use regex::{Regex, RegexBuilder};
 use serde_json::{json, Map, Value};
+use sha2::{Digest as _, Sha256};
 
 use super::clock;
 use super::common::{die, is_set, out, py_str, repr, text, Res};
@@ -251,6 +252,22 @@ fn needs_person_with(guard: &[String], pr: Option<&Value>) -> bool {
         || approvals > 0.0
 }
 
+fn class_shown(pr: &Value) -> Option<&str> {
+    ["user_class", "class"]
+        .iter()
+        .find_map(|k| text(pr, k).filter(|c| !c.is_empty()))
+}
+
+/// The class a card shows for the PR `url`: `unknown` for one with no row or no class, which is
+/// what merging it would record.
+pub(crate) fn class_of<'a>(st: &'a State, url: &str) -> &'a str {
+    st.list(Collection::Prs)
+        .iter()
+        .find(|p| text(p, "url") == Some(url))
+        .and_then(class_shown)
+        .unwrap_or("unknown")
+}
+
 /// A merge todo's PR as the person's Merge card: the todo's words, the pinned head and how the
 /// todo stands with GitHub (queued, auto-merge, awaiting); the page server adds what GitHub says.
 fn merge_card(
@@ -268,10 +285,7 @@ fn merge_card(
     let m = t.get("merge").cloned().unwrap_or(Value::Null);
     let head = text(&m, "head").unwrap_or_default();
     let mut card = Map::new();
-    card.insert(
-        "id".into(),
-        json!(identity(&subject, Some(&format!("{version}:{head}")))),
-    );
+    card.insert("id".into(), Value::Null);
     card.insert("subject".into(), json!(subject));
     card.insert("version".into(), json!(version));
     card.insert("kind".into(), json!("merge"));
@@ -290,12 +304,7 @@ fn merge_card(
             card.insert(k.into(), v.clone());
         }
     }
-    let class = row.doc.and_then(|d| {
-        ["user_class", "class"]
-            .iter()
-            .find_map(|k| text(d, k).filter(|c| !c.is_empty()))
-    });
-    card.insert("class".into(), json!(class));
+    card.insert("class".into(), json!(row.doc.and_then(class_shown)));
     card.insert(
         "override_ok".into(),
         json!(!needs_person_with(&scan.cfg.guard, row.doc)),
@@ -305,9 +314,10 @@ fn merge_card(
     } else {
         "merge"
     };
+    let at = format!("{version}:{head}");
     card.insert("merge".into(), m);
     card.insert("actions".into(), json!([button, "done", "skip", "note"]));
-    scan.cards.push(Value::Object(card));
+    scan.card(card, Some(&at), &Value::Null);
 }
 
 impl Config {
@@ -333,6 +343,61 @@ pub(crate) fn pr_subject(url: &str) -> String {
     )
 }
 
+/// What `requests` reads, as GraphQL fields of a pull request; `gh pr view` offers none of it.
+/// Every query that asks about changes requested uses this. A comment or a new review request
+/// after a review leaves that review standing here, as it does not in `latestReviews`.
+pub(crate) const REVIEW_FIELDS: &str = "reviewDecision latestOpinionatedReviews(first:100,writersOnly:true){nodes{id state author{__typename login}} pageInfo{hasNextPage}}";
+
+/// A request for changes that still stands on a PR.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Request {
+    pub id: String,
+    pub login: String,
+}
+
+impl Request {
+    /// How a button's list, and the body it sends, names this one request.
+    pub(crate) fn named(&self) -> String {
+        format!("changes requested by {} [{}]", self.login, self.id)
+    }
+}
+
+/// The requests for changes standing on a PR read with `REVIEW_FIELDS`: each from a person who may
+/// write to the repo, until they approve or it is dismissed, whatever the head. A bot's counts only
+/// while GitHub's own decision asks for changes, which always counts. An error when the reviews
+/// weren't read, which is never the same as none.
+pub(crate) fn requests(pr: &Value) -> Result<Vec<Request>, String> {
+    let reviews = &pr["latestOpinionatedReviews"];
+    let decided = text(pr, "reviewDecision") == Some("CHANGES_REQUESTED");
+    let nodes = reviews["nodes"]
+        .as_array()
+        .filter(|_| reviews["pageInfo"]["hasNextPage"] != true)
+        .ok_or_else(|| {
+            let why = text(pr, "reviewsError").filter(|w| !w.is_empty());
+            why.map_or(REVIEWS_UNREAD.into(), |w| format!("{REVIEWS_UNREAD}: {w}"))
+        })?;
+    let mut found: Vec<Request> = nodes
+        .iter()
+        .filter(|r| r["state"] == "CHANGES_REQUESTED")
+        .filter(|r| decided || r["author"]["__typename"] != "Bot")
+        .map(|r| Request {
+            id: text(r, "id").unwrap_or("?").to_string(),
+            login: text(&r["author"], "login")
+                .unwrap_or("a reviewer")
+                .to_string(),
+        })
+        .collect();
+    if decided && found.is_empty() {
+        found.push(Request {
+            id: "decision".into(),
+            login: "a reviewer".into(),
+        });
+    }
+    Ok(found)
+}
+
+pub(crate) const REVIEWS_UNREAD: &str = "GitHub's reviews couldn't be read";
+
 /// One GraphQL call for every PR, aliased `p0`, `p1`, ...: state, head and the gate check runs on it.
 fn live(urls: &[String], check: &str) -> Result<Vec<Option<Value>>, String> {
     let name = Value::String(check.to_string()).to_string();
@@ -341,7 +406,7 @@ fn live(urls: &[String], check: &str) -> Result<Vec<Option<Value>>, String> {
         let (owner, repo, number) = pr_parts(url).ok_or("not a PR url")?;
         let _ = write!(
             q,
-            "p{i}:repository(owner:\"{owner}\",name:\"{repo}\"){{pullRequest(number:{number}){{state mergedAt headRefOid commits(last:1){{nodes{{commit{{oid committedDate checkSuites(first:20){{nodes{{workflowRun{{databaseId}} checkRuns(first:10,filterBy:{{checkName:{name}}}){{nodes{{name conclusion summary text detailsUrl}}}}}}}}}}}}}}}}}}",
+            "p{i}:repository(owner:\"{owner}\",name:\"{repo}\"){{pullRequest(number:{number}){{state mergedAt headRefOid {REVIEW_FIELDS} commits(last:1){{nodes{{commit{{oid committedDate checkSuites(first:20){{nodes{{workflowRun{{databaseId}} checkRuns(first:10,filterBy:{{checkName:{name}}}){{nodes{{name conclusion summary text detailsUrl}}}}}}}}}}}}}}}}}}",
         );
     }
     q.push('}');
@@ -617,9 +682,54 @@ struct Scan<'a> {
     merged: Vec<(i64, Value)>,
     domains: Vec<(Value, Vec<Value>)>,
     merged_from: i64,
+    reviews: Reviews<'a>,
+    /// Why a PR's review couldn't be read: no card is shown or acted on without it.
+    unread: Option<String>,
+}
+
+/// A state and the PR reviews that go with it: what a card is made from. In a write both come from
+/// the write's own transaction.
+#[derive(Clone, Copy)]
+pub(crate) struct Seen<'a> {
+    pub st: &'a State,
+    pub reviews: Reviews<'a>,
+}
+
+/// Reads the latest review of the PR at a URL, as its card shows it.
+pub(crate) type Reviews<'a> = &'a dyn Fn(&str) -> Result<Option<Value>, String>;
+
+/// The latest `pr.review` of the PR `url`, read through `last`, as its card shows it.
+pub(crate) fn review_of(
+    last: podio_state::LastEvent<'_>,
+    url: &str,
+) -> Result<Option<Value>, String> {
+    let ev = last("pr.review", url).map_err(|e| e.to_string())?;
+    Ok(ev.map(|ev| {
+        let p = &ev.payload;
+        json!({"reviewer": p.get("reviewer").cloned().unwrap_or_else(|| json!(ev.actor)),
+            "verdict": p["verdict"], "findings": p["findings"], "head": p["head"],
+            "at": p.get("at").cloned().unwrap_or_else(|| json!(ev.ts))})
+    }))
 }
 
 impl Scan<'_> {
+    /// Adds a finished card under its id. Every card with an action is made here, for the page and
+    /// for an action's check alike, so both compute one id over one content.
+    fn card(&mut self, mut card: Map<String, Value>, version: Option<&str>, more: &Value) {
+        if matches!(card["kind"].as_str(), Some("merge" | "gate")) {
+            match (self.reviews)(card["url"].as_str().unwrap_or_default()) {
+                Ok(Some(r)) => {
+                    card.insert("review".into(), r);
+                }
+                Ok(None) => {}
+                Err(e) => self.unread = Some(e),
+            }
+        }
+        let subject = py_str(card.get("subject"));
+        card["id"] = json!(sealed(&subject, version, &card, more));
+        self.cards.push(Value::Object(card));
+    }
+
     fn domain_item(&mut self, domain: Option<String>, item: Value) {
         let key = domain.map_or(Value::Null, Value::from);
         match self.domains.iter_mut().find(|(d, _)| *d == key) {
@@ -687,6 +797,70 @@ impl Scan<'_> {
 
 fn identity(subject: &str, version: Option<&str>) -> String {
     version.map_or_else(|| subject.to_string(), |v| format!("{subject}@{v}"))
+}
+
+/// Card fields no id covers. Each moves without the card asking anything else, and an action
+/// reads what it needs of it again itself.
+const MOVING: [&str; 7] = [
+    "id",
+    // What checks and people did so far: a gate, a check or an approval count.
+    "gates",
+    "gate",
+    "reason",
+    // Other PRs this one waits on, added once every card is made.
+    "waits_on",
+    // The age it shows, and the head it was on before.
+    "since",
+    "repinned_from",
+];
+/// The parts of a todo's `merge` that record what podio and GitHub did with it, not what it asks.
+const MERGE_STATE: [&str; 7] = [
+    "queued",
+    "auto",
+    "awaiting",
+    "rate_limited",
+    "queue_ejected",
+    "auto_off",
+    "reset",
+];
+
+/// A card's id, `<subject>@<version>:<digest>`: the digest covers everything on the card but
+/// `MOVING` and `MERGE_STATE`, so a field added to a card is covered unless it is named there.
+/// `more` is what an action agrees to that the card doesn't carry.
+fn sealed(subject: &str, version: Option<&str>, card: &Map<String, Value>, more: &Value) -> String {
+    let mut bound = card.clone();
+    bound.retain(|k, _| !MOVING.contains(&k.as_str()));
+    if let Some(m) = bound.get_mut("merge").and_then(Value::as_object_mut) {
+        m.retain(|k, _| !MERGE_STATE.contains(&k.as_str()));
+        // Merging a PR with no row records it as `unknown`, which is what no row means.
+        if bound["class"].is_null() {
+            bound["class"] = json!("unknown");
+        }
+    }
+    // A note left on the page is the person's own, not something the card tells them.
+    if let Some(notes) = bound.get_mut("notes").and_then(Value::as_array_mut) {
+        notes.retain(|n| n["via"] != "page");
+        if notes.is_empty() {
+            bound.shift_remove("notes");
+        }
+    }
+    // When the review was made isn't shown.
+    if let Some(review) = bound.get_mut("review").and_then(Value::as_object_mut) {
+        review.shift_remove("at");
+    }
+    // Whether a skill's files still match is read again inside the answer's write.
+    if let Some(skill) = bound.get_mut("skill").and_then(Value::as_object_mut) {
+        skill.shift_remove("unchanged");
+    }
+    let hash = Sha256::digest(json!([bound, more]).to_string().as_bytes());
+    let digest = hash.iter().fold(String::new(), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    });
+    match version {
+        Some(v) => format!("{subject}@{v}:{digest}"),
+        None => format!("{subject}@{digest}"),
+    }
 }
 
 struct Pr<'a> {
@@ -816,10 +990,15 @@ fn pr_item(scan: &mut Scan<'_>, row: &Pr<'_>, live: Option<&Value>, github_ok: b
     if let Some((reason, actions)) = shown {
         let g = gate.unwrap_or(Value::Null);
         let mut card = Map::new();
-        card.insert("id".into(), json!(identity(&subject, head.as_deref())));
+        card.insert("id".into(), Value::Null);
         card.insert("subject".into(), json!(subject));
         card.insert("version".into(), json!(head));
         card.insert("kind".into(), json!("gate"));
+        let asked = live.map_or(Ok(Vec::new()), requests).unwrap_or_default();
+        if !asked.is_empty() {
+            let asked: Vec<String> = asked.iter().map(Request::named).collect();
+            card.insert("changes_requested".into(), json!(asked));
+        }
         card.insert("category".into(), json!("gate"));
         card.insert("title".into(), title);
         card.insert("url".into(), json!(row.url));
@@ -834,7 +1013,7 @@ fn pr_item(scan: &mut Scan<'_>, row: &Pr<'_>, live: Option<&Value>, github_ok: b
         card.insert("setting".into(), g["setting"].clone());
         card.insert("gate".into(), g);
         card.insert("actions".into(), actions);
-        scan.cards.push(Value::Object(card));
+        scan.card(card, head.as_deref(), &Value::Null);
         return;
     }
     let mut item = Map::new();
@@ -884,7 +1063,7 @@ fn record_item(scan: &mut Scan<'_>, doc: &Value, kind: &str) {
     };
     let since = epoch(doc.get("since"));
     let mut card = Map::new();
-    card.insert("id".into(), json!(identity(&subject, version.as_deref())));
+    card.insert("id".into(), Value::Null);
     card.insert("subject".into(), json!(subject));
     card.insert("version".into(), json!(version));
     card.insert("kind".into(), json!(kind));
@@ -933,7 +1112,103 @@ fn record_item(scan: &mut Scan<'_>, doc: &Value, kind: &str) {
         json!(["done", "skip", "note"])
     };
     card.insert("actions".into(), actions);
-    scan.cards.push(Value::Object(card));
+    let policy = json!(doc.get("policy"));
+    scan.card(card, version.as_deref(), &policy);
+}
+
+/// Which PRs a Merge card may be for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Prs {
+    /// Open ones, as the page shows it.
+    Open,
+    /// Merged and closed ones too: for an action recording that it merged the PR.
+    Any,
+}
+
+/// A todo's or decision's card as `build` makes it, from a state alone: what an action compares
+/// inside the write it is about to make. None when the page would show no such card.
+pub(crate) fn store_card(
+    seen: &Seen<'_>,
+    scope: &str,
+    subject: &str,
+    prs: Prs,
+) -> Result<Option<Value>, String> {
+    let Seen { st, reviews } = *seen;
+    let mut cfg = config(st);
+    cfg.scope_dir = crate::paths::state_root().ok().map(|r| r.join(scope));
+    let mut scan = Scan {
+        cfg: &cfg,
+        now: clock::now_secs(),
+        progress: HashMap::new(),
+        cards: Vec::new(),
+        merged: Vec::new(),
+        domains: Vec::new(),
+        merged_from: 0,
+        reviews,
+        unread: None,
+    };
+    scan_one(&mut scan, st, subject, prs);
+    match scan.unread {
+        Some(e) => Err(e),
+        None => Ok(scan.cards.pop()),
+    }
+}
+
+fn scan_one(scan: &mut Scan<'_>, st: &State, subject: &str, prs: Prs) -> Option<()> {
+    let (kind, id) = subject.split_once(':')?;
+    let named = |d: &Value| py_str(d.get("id")) == id;
+    match kind {
+        "todo" => {
+            let todos = st.list(Collection::Todos);
+            let t = todos.iter().find(|t| named(t) && todo_open(t))?;
+            if !is_set(t.get("merge")) {
+                record_item(scan, t, kind);
+            } else if prs == Prs::Any {
+                // This todo's own card, though the page shows only the first one open for a PR.
+                let url = t.get("merge").and_then(|m| text(m, "url"))?;
+                let prs = st.list(Collection::Prs);
+                let row = Pr {
+                    url: url.to_string(),
+                    doc: prs.iter().find(|p| text(p, "url") == Some(url)),
+                    todo: Some(t),
+                };
+                pr_item(scan, &row, Some(&json!({"state": "OPEN"})), false);
+            } else {
+                let rows = pr_rows(st);
+                let row = rows
+                    .iter()
+                    .find(|r| r.todo.is_some_and(|x| std::ptr::eq(x, t)))?;
+                pr_item(scan, row, None, false);
+            }
+        }
+        "decision" => {
+            let d = st
+                .list(Collection::Decisions)
+                .iter()
+                .find(|d| named(d) && !is_set(d.get("superseded")) && !settled(d))?;
+            record_item(scan, d, kind);
+        }
+        _ => {}
+    }
+    Some(())
+}
+
+/// What the store gives a gate card, whose verdict is GitHub's: whether its PR still makes one,
+/// and the title, domain and review it is shown with.
+pub(crate) fn gate_facts(seen: &Seen<'_>, subject: &str) -> Result<Value, String> {
+    let Seen { st, reviews } = *seen;
+    let cfg = config(st);
+    let rows = pr_rows(st);
+    let Some(r) = rows.iter().find(|r| pr_subject(&r.url) == subject) else {
+        return Ok(Value::Null);
+    };
+    let field = |k: &str| r.doc.and_then(|d| d.get(k));
+    let state = field("state").and_then(Value::as_str);
+    let over = matches!(state, Some("merged" | "closed"));
+    Ok(
+        json!({"title": field("title"), "over": over, "todo": r.todo.is_some(),
+        "owner": cfg.route(field("domain").and_then(Value::as_str)), "review": reviews(&r.url)?}),
+    )
 }
 
 fn merged_from(cfg: &Config, now: i64) -> i64 {
@@ -1070,7 +1345,10 @@ pub(crate) fn build_from(
         }
     }
     let github_ok = github["status"] == "ok";
+    let reviews = |url: &str| review_of(&|kind, key| store.last_event(kind, key), url);
     let mut scan = Scan {
+        reviews: &reviews,
+        unread: None,
         cfg: &cfg,
         now,
         progress: progress(&marks, now),
@@ -1086,6 +1364,9 @@ pub(crate) fn build_from(
             .and_then(|i| lives.get(i))
             .and_then(Option::as_ref);
         pr_item(&mut scan, row, l, github_ok);
+    }
+    if let Some(e) = scan.unread.take() {
+        return die(format!("can't read the PRs' reviews: {e}"));
     }
     for c in scan.cards.iter_mut().filter(|c| c["kind"] == "merge") {
         let waits = waits_on(st, text(c, "url").unwrap_or_default(), now);
@@ -1186,6 +1467,102 @@ mod tests {
     fn clock_times() {
         assert_eq!(clock_time("00:00"), Some((0, 0)));
         assert_eq!(clock_time("24:00"), None);
+    }
+
+    fn bare(st: &State) -> Seen<'_> {
+        Seen {
+            st,
+            reviews: &|_| Ok(None),
+        }
+    }
+
+    fn id_of(st: &State, subject: &str) -> String {
+        let c = store_card(&bare(st), "t", subject, Prs::Open)
+            .unwrap()
+            .unwrap();
+        c["id"].as_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn a_cards_id_moves_with_each_thing_it_asks() {
+        let url = "https://github.com/o/r/pull/7";
+        let mut st = State::default();
+        st.list_mut(Collection::Decisions)
+            .push(json!({"id": 1, "title": "Q", "what": "w",
+            "why": "y", "recommendation": "yes", "replies": ["yes"], "since": "s", "edited": "e"}));
+        st.list_mut(Collection::Todos)
+            .push(json!({"id": 2, "title": "T", "since": "s"}));
+        st.list_mut(Collection::Todos)
+            .push(json!({"id": 3, "title": "M", "since": "s",
+            "merge": {"url": url, "head": "a"}}));
+        st.list_mut(Collection::Prs)
+            .push(json!({"url": url, "class": "standard", "domain": "api"}));
+        let coll = |s: &str| match s {
+            "decision:1" => (Collection::Decisions, 0),
+            "todo:2" => (Collection::Todos, 0),
+            "todo:3" => (Collection::Todos, 1),
+            _ => (Collection::Prs, 0),
+        };
+        let cases = [
+            ("decision:1", "title", json!("Q2")),
+            ("decision:1", "what", json!("w2")),
+            ("decision:1", "why", json!("y2")),
+            ("decision:1", "recommendation", json!("no")),
+            ("decision:1", "replies", json!(["yes", "no"])),
+            ("decision:1", "links", json!([{"label": "l", "url": "u"}])),
+            ("decision:1", "policy", json!({"key": "k", "to": 1})),
+            ("decision:1", "page", json!(false)),
+            ("todo:2", "steps", json!(["rm it"])),
+            ("todo:2", "due", json!("2026-12-31T00:00:00+00:00")),
+            ("todo:2", "domain", json!("web")),
+            ("todo:2", "accept", json!({"record": "a.md"})),
+            ("todo:2", "apply", json!({"sha256": "b"})),
+            ("todo:2", "notes", json!([{"via": "chat", "text": "n"}])),
+            ("todo:3", "title", json!("M2")),
+            ("todo:3", "why", json!("y")),
+            ("todo:3", "merge", json!({"url": url, "head": "b"})),
+            (
+                "todo:3",
+                "merge",
+                json!({"url": url, "head": "a", "approval_clears": ["ci"]}),
+            ),
+        ];
+        for (subject, key, value) in cases {
+            let (c, i) = coll(subject);
+            let mut to = st.clone();
+            to.list_mut(c)[i][key] = value;
+            assert_ne!(id_of(&st, subject), id_of(&to, subject), "{subject} {key}");
+            to.list_mut(c)[i] = st.list(c)[i].clone();
+            assert_eq!(id_of(&st, subject), id_of(&to, subject), "{subject} {key}");
+        }
+        let mut guarded = st.clone();
+        guarded.list_mut(Collection::Prs)[0]["class"] = json!("guarded");
+        assert_ne!(id_of(&st, "todo:3"), id_of(&guarded, "todo:3"));
+    }
+
+    #[test]
+    fn a_cards_id_holds_while_only_checks_queues_and_the_persons_notes_move() {
+        let url = "https://github.com/o/r/pull/7";
+        let mut st = State::default();
+        st.list_mut(Collection::Todos)
+            .push(json!({"id": 3, "title": "M", "since": "s",
+            "merge": {"url": url, "head": "a"}}));
+        let id = id_of(&st, "todo:3");
+        st.list_mut(Collection::Prs)
+            .push(json!({"url": url, "class": "unknown", "title": "x", "head": "a"}));
+        assert_eq!(id, id_of(&st, "todo:3"), "a PR recorded as unknown");
+        let t = &mut st.list_mut(Collection::Todos)[0];
+        t["gates"] = json!({"bot": {"state": "pending"}});
+        t["merge_check"] = json!({"ok": true});
+        t["notes"] = json!([{"via": "page", "text": "mine"}]);
+        for k in MERGE_STATE {
+            t["merge"][k] = json!({"head": "a", "at": "now"});
+        }
+        assert_eq!(id, id_of(&st, "todo:3"));
+        st.list_mut(Collection::Prs)[0]["state"] = json!("merged");
+        let at = |prs| store_card(&bare(&st), "t", "todo:3", prs).unwrap();
+        assert!(at(Prs::Open).is_none());
+        assert_eq!(at(Prs::Any).unwrap()["id"], id.as_str());
     }
 
     #[test]

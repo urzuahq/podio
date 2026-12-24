@@ -11,7 +11,7 @@ use std::sync::Arc;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
-use crate::store::{Event, EventFilter};
+use crate::store::{Event, EventFilter, LastEvent};
 use crate::{Actor, Collection, Error, State, Store};
 
 /// The other end of a remote store: one request, one reply.
@@ -251,6 +251,22 @@ fn apply(st: &mut State, patch: &Value) -> Result<(), Error> {
     Ok(())
 }
 
+/// Refuses a patch whose writer read an event that is no longer the newest of its kind and key.
+fn still_newest(seen: &Value, last: LastEvent<'_>) -> Result<(), Error> {
+    for s in seen.as_array().into_iter().flatten() {
+        let (kind, key) = (s["kind"].as_str(), s["key"].as_str());
+        let (Some(kind), Some(key)) = (kind, key) else {
+            return Err(bad("seen: kind and key"));
+        };
+        if json!(last(kind, key)?.map(|e| e.id)) != s["id"] {
+            return Err(bad(format!(
+                "conflict: {kind} {key} changed since it was read"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn filter_to_wire(f: &EventFilter<'_>) -> Value {
     json!({"after": f.after, "since_ts": f.since_ts, "kind_like": f.kind_like,
         "actor": f.actor, "domain": f.domain})
@@ -315,7 +331,10 @@ pub fn serve(store: &mut Store, req: &Value) -> Result<Value, Error> {
             if req["dry_run"] == true {
                 store.check_edit(&actor, |st| apply(st, &p))?;
             } else {
-                store.edit(&actor, |st| apply(st, &p))?;
+                store.edit_reading(&actor, |st, last| {
+                    still_newest(&req["seen"], last)?;
+                    apply(st, &p)
+                })?;
             }
             Value::Null
         }
@@ -381,16 +400,24 @@ impl RemoteStore {
         Ok((!v.is_null()).then_some(v))
     }
 
+    /// Each event `f` reads goes with the patch, which the broker refuses unless it is still the
+    /// newest one when it writes.
     pub(crate) fn edit<T>(
         &self,
         actor: &Actor,
-        f: impl FnOnce(&mut State) -> Result<T, Error>,
+        f: impl FnOnce(&mut State, LastEvent<'_>) -> Result<T, Error>,
     ) -> Result<T, Error> {
         self.write()?;
         let before = self.read()?;
         let mut after = before.clone();
-        let out = f(&mut after)?;
-        self.send_patch(actor, &before, &after, false)?;
+        let seen = std::cell::RefCell::new(Vec::new());
+        let out = f(&mut after, &|kind, key| {
+            let ev = self.last_event(kind, key)?;
+            seen.borrow_mut()
+                .push(json!({"kind": kind, "key": key, "id": ev.as_ref().map(|e| e.id)}));
+            Ok(ev)
+        })?;
+        self.send_patch(actor, &before, &after, &seen.into_inner(), false)?;
         Ok(out)
     }
 
@@ -405,9 +432,9 @@ impl RemoteStore {
         let mut after = before.clone();
         let decided = decide(&mut after)?;
         // The broker checks the change as it stands before `finish` acts outside the store.
-        self.send_patch(actor, &before, &after, true)?;
+        self.send_patch(actor, &before, &after, &[], true)?;
         let out = finish(decided, &mut after)?;
-        self.send_patch(actor, &before, &after, false)?;
+        self.send_patch(actor, &before, &after, &[], false)?;
         Ok(out)
     }
 
@@ -416,6 +443,7 @@ impl RemoteStore {
         actor: &Actor,
         before: &State,
         after: &State,
+        seen: &[Value],
         dry_run: bool,
     ) -> Result<(), Error> {
         let p = patch(before, after);
@@ -425,7 +453,7 @@ impl RemoteStore {
             && p["meta"].as_object().is_some_and(Map::is_empty);
         let dry_run = dry_run || empty;
         self.call(
-            json!({"op": "patch", "actor": actor.to_string(), "patch": p, "dry_run": dry_run}),
+            json!({"op": "patch", "actor": actor.to_string(), "patch": p, "seen": seen, "dry_run": dry_run}),
         )
         .map(|_| ())
     }

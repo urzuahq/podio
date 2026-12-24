@@ -4,23 +4,27 @@
 
 use std::sync::LazyLock;
 
-use podio_state::{Actor, Collection, Store};
+use podio_state::{Actor, Collection, LastEvent, State, Store};
 use regex::Regex;
 use serde_json::{json, Value};
 
 use super::auth::StepUp;
+use super::merge::read;
 use super::{accept, App};
 use crate::messages::{send_logged, Outgoing};
 use crate::records::clock;
 use crate::records::common::{is_set, log_change, now, obj, py_str, text};
 use crate::records::derive::{settled, todo_open};
 use crate::records::github::{gh, gh_read, merge_enabled};
-use crate::records::page::{self, Github};
+use crate::records::page::{self, Github, Prs, Seen};
 use crate::records::{card, config, ratelimit};
 
 pub(super) type Outcome = (u16, Value);
 
 const FREE_MAX: usize = 1000;
+/// The longest card id an action takes: a todo id of 40, a time, two commits and a SHA-256, with
+/// room for a store's own `edited`.
+pub(super) const CARD_MAX: usize = 300;
 
 static HEAD: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[0-9a-f]{40}$").expect("pattern compiles"));
@@ -55,41 +59,124 @@ pub(super) fn open(app: &App) -> Result<Store, Outcome> {
     app.ctx.open().map_err(|e| no(500, e))
 }
 
-/// The card for `subject` as the store stands, offering `action`; `card` (the id the page showed)
-/// must still be its id, so a click on a card that changed is refused.
-fn card_for(
+/// The id of the card the page showed, which every action names.
+pub(super) fn card_named(body: &Value) -> Result<String, Outcome> {
+    text(body, "card")
+        .filter(|c| !c.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| no(400, "name the card this acts on"))
+}
+
+/// The card for `subject` in `st`, offering `action`, while `shown` (the id the page showed) is
+/// still its id. Run on the state a write is about to change, it holds for that write.
+pub(super) fn still_shown(
     app: &App,
+    seen: &Seen<'_>,
     subject: &str,
     action: &str,
-    card: Option<&str>,
-    github: bool,
+    shown: &str,
 ) -> Result<Value, Outcome> {
+    let c = card_in(app, seen, subject, Prs::Open)?
+        .ok_or_else(|| no(409, "this is no longer a card for you; reload the page"))?;
+    if !offers(&c, action) {
+        return Err(no(403, format!("this card has no {action} button")));
+    }
+    // The page shows an Accept or Apply card under its id at the branch tip.
+    let shown = if offers(&c, "accept") || offers(&c, "apply") {
+        super::without_tip(shown)
+    } else {
+        Some(shown)
+    };
+    if c["id"].as_str() != shown {
+        return Err(changed());
+    }
+    Ok(c)
+}
+
+/// Runs `f` on the store as it is now and the reviews in it. Not for use inside a write, which
+/// passes its own (`writing`).
+pub(super) fn now_seen<T>(
+    app: &App,
+    f: impl FnOnce(&Seen<'_>) -> Result<T, Outcome>,
+) -> Result<T, Outcome> {
     let store = app.ctx.open_read_only().map_err(|e| no(500, e))?;
-    let mode = if github { Github::Live } else { Github::Off };
-    let doc = page::build(&store, clock::now_secs(), mode).map_err(|e| no(500, e.to_string()))?;
-    if github && doc["github"]["status"] != "ok" {
+    let st = store.read().map_err(|e| no(500, e.to_string()))?;
+    writing(&st, &|kind, key| store.last_event(kind, key), f)
+}
+
+/// Runs `f` on a state and the reviews read through `last`: a write's own, from its transaction.
+pub(super) fn writing<T>(st: &State, last: LastEvent<'_>, f: impl FnOnce(&Seen<'_>) -> T) -> T {
+    f(&Seen {
+        st,
+        reviews: &|url| page::review_of(last, url),
+    })
+}
+
+/// The card for `subject`, as the page shows it.
+pub(super) fn card_in(
+    app: &App,
+    seen: &Seen<'_>,
+    subject: &str,
+    prs: Prs,
+) -> Result<Option<Value>, Outcome> {
+    page::store_card(seen, &app.scope, subject, prs).map_err(|e| no(500, e))
+}
+
+pub(super) fn changed() -> Outcome {
+    no(409, "the card changed; reload the page")
+}
+
+fn offers(card: &Value, action: &str) -> bool {
+    card["actions"]
+        .as_array()
+        .is_some_and(|a| a.iter().any(|x| x == action))
+}
+
+/// The gate card for `subject` with its verdict read from GitHub now, while `shown` is its id.
+fn gate_card(app: &App, subject: &str, shown: &str) -> Result<Value, Outcome> {
+    let store = app.ctx.open_read_only().map_err(|e| no(500, e))?;
+    let doc =
+        page::build(&store, clock::now_secs(), Github::Live).map_err(|e| no(500, e.to_string()))?;
+    if doc["github"]["status"] != "ok" {
         return Err(no(
             503,
             "GitHub can't be read, so the gate can't be checked; try again",
         ));
     }
-    let Some(c) = doc["cards"]
+    let c = doc["cards"]
         .as_array()
         .and_then(|cs| cs.iter().find(|c| c["subject"] == subject))
-    else {
-        return Err(no(409, "this is no longer a card for you; reload the page"));
-    };
-    if !c["actions"]
-        .as_array()
-        .is_some_and(|a| a.iter().any(|x| x == action))
-    {
-        return Err(no(403, format!("this card has no {action} button")));
+        .ok_or_else(|| no(409, "this is no longer a card for you; reload the page"))?;
+    if !offers(c, "approve") {
+        return Err(no(403, "this card has no approve button"));
     }
-    if card.is_some_and(|id| c["id"] != id) {
-        return Err(no(409, "the card changed; reload the page"));
+    if c["id"] != shown {
+        return Err(changed());
     }
     Ok(c.clone())
 }
+
+/// Why a write was refused. A broker refuses one whose records changed after the page read them,
+/// which is a changed store, not a forbidden write.
+fn refused(e: &podio_state::Error) -> Outcome {
+    let e = e.to_string();
+    if e.contains("conflict: ") {
+        return no(409, format!("{e}; reload the page"));
+    }
+    no(403, e)
+}
+
+/// Runs the program `PODIO_TEST_BEFORE_WRITE` names, so a test can change the store between an
+/// action's first check and its write.
+#[cfg(debug_assertions)]
+fn before_write() {
+    if let Some(p) = std::env::var_os("PODIO_TEST_BEFORE_WRITE") {
+        let _ = std::process::Command::new(p).status();
+    }
+}
+
+#[cfg(not(debug_assertions))]
+fn before_write() {}
 
 pub(super) fn find(st: &podio_state::State, coll: Collection, id: &str) -> Option<usize> {
     st.list(coll).iter().position(|d| py_str(d.get("id")) == id)
@@ -112,15 +199,15 @@ pub(super) fn answer(
         return no(400, "reply must be text");
     };
     let reply = if free { reply.trim() } else { reply }.to_string();
-    if let Err(o) = card_for(
-        app,
-        &format!("decision:{id}"),
-        "answer",
-        text(body, "card"),
-        false,
-    ) {
+    let subject = format!("decision:{id}");
+    let card = match card_named(body) {
+        Ok(c) => c,
+        Err(o) => return o,
+    };
+    if let Err(o) = now_seen(app, |now| still_shown(app, now, &subject, "answer", &card)) {
         return o;
     }
+    before_write();
     let mut store = match open(app) {
         Ok(s) => s,
         Err(o) => return o,
@@ -131,7 +218,7 @@ pub(super) fn answer(
         Err(e) => return no(500, e),
     };
     let actor = Actor::User(login.to_string());
-    let res = store.edit(&actor, |st| {
+    let res = store.edit_reading(&actor, |st, last| {
         let Some(i) = find(st, Collection::Decisions, &id) else {
             return Ok(Err(no(404, "no such decision")));
         };
@@ -142,6 +229,10 @@ pub(super) fn answer(
         }
         if d.get("page") == Some(&Value::Bool(false)) {
             return Ok(Err(no(403, "this decision must be answered in its thread")));
+        }
+        let still = |now: &Seen<'_>| still_shown(app, now, &subject, "answer", &card);
+        if let Err(o) = writing(st, last, still) {
+            return Ok(Err(o));
         }
         let policy = is_set(d.get("policy"));
         if policy && free {
@@ -207,7 +298,7 @@ pub(super) fn answer(
     let (d, applied) = match res {
         Ok(Ok(d)) => d,
         Ok(Err(o)) => return o,
-        Err(e) => return no(403, e.to_string()),
+        Err(e) => return refused(&e),
     };
     let kind = if free {
         "in their own words, not one of your options"
@@ -248,16 +339,17 @@ pub(super) fn todo(app: &App, login: &str, body: &Value, auth: &str) -> Outcome 
     let note = text(body, "text")
         .map(|t| t.trim().chars().take(FREE_MAX).collect::<String>())
         .filter(|t| !t.is_empty());
-    if let Err(o) = card_for(
-        app,
-        &format!("todo:{id}"),
-        &action,
-        text(body, "card"),
-        false,
-    ) {
+    let subject = format!("todo:{id}");
+    let card = match card_named(body) {
+        Ok(c) => c,
+        Err(o) => return o,
+    };
+    let still = |now: &Seen<'_>| still_shown(app, now, &subject, &action, &card).map(drop);
+    if let Err(o) = now_seen(app, still) {
         return o;
     }
-    match settle(app, login, &id, &action, note.as_deref(), auth) {
+    before_write();
+    match settle(app, login, &id, &action, note.as_deref(), auth, &still) {
         Ok((t, line)) => {
             let mut out = json!({"id": t["id"], "action": action});
             report_task(app, login, &t, &format!("The user marked {line}")).put(&mut out);
@@ -267,8 +359,8 @@ pub(super) fn todo(app: &App, login: &str, body: &Value, auth: &str) -> Outcome 
     }
 }
 
-/// Done, Not doing or a note on a todo, stamped as from the page with how the person was checked.
-/// Returns the todo and the line for its owner.
+/// Done, Not doing or a note on an open todo, stamped as from the page with how the person was
+/// checked, while `still` holds in the state it writes. Returns the todo and the line for its owner.
 pub(super) fn settle(
     app: &App,
     login: &str,
@@ -276,13 +368,20 @@ pub(super) fn settle(
     action: &str,
     note: Option<&str>,
     auth: &str,
+    still: &dyn Fn(&Seen<'_>) -> Result<(), Outcome>,
 ) -> Result<(Value, String), Outcome> {
     let mut store = open(app)?;
     let actor = Actor::User(login.to_string());
-    let res = store.edit(&actor, |st| {
+    let res = store.edit_reading(&actor, |st, last| {
         let Some(i) = find(st, Collection::Todos, id) else {
             return Ok(Err(no(404, "no such task")));
         };
+        if !todo_open(&st.list(Collection::Todos)[i]) {
+            return Ok(Err(no(409, "already settled")));
+        }
+        if let Err(o) = writing(st, last, still) {
+            return Ok(Err(o));
+        }
         let when = now();
         let mut stamp = json!({"when": when, "via": "page", "by": login, "auth": auth});
         if let Some(n) = note {
@@ -308,7 +407,6 @@ pub(super) fn settle(
                     format!("Note on a task of yours: {title}."),
                 )
             }
-            _ if !todo_open(t) => return Ok(Err(no(409, "already settled"))),
             "done" => {
                 let o = obj(t);
                 o.insert("done_at".into(), json!(when));
@@ -344,7 +442,7 @@ pub(super) fn settle(
     });
     match res {
         Ok(r) => r,
-        Err(e) => Err(no(403, e.to_string())),
+        Err(e) => Err(refused(&e)),
     }
 }
 
@@ -361,8 +459,8 @@ pub(super) fn github_login(meta: &serde_json::Map<String, Value>, login: &str) -
     (provider == "github" && GH_NAME.is_match(name)).then(|| name.to_string())
 }
 
-/// An Accept click, bound to what the page showed: the card's content-hashed id and the branch
-/// tip the card was checked on. Every field is required.
+/// An Accept click, bound to what the page showed: the card's id and the branch tip the card was
+/// checked on. Every field is required.
 struct AcceptRequest {
     id: String,
     card: String,
@@ -374,7 +472,7 @@ impl AcceptRequest {
         let id = id_of(body, "id").ok_or_else(|| no(400, "bad request"))?;
         let field = |k: &str| text(body, k).unwrap_or_default().to_string();
         let (card, head) = (field("card"), field("head"));
-        if card.is_empty() || card.len() > 200 || !HEAD.is_match(&head) {
+        if card.is_empty() || card.len() > CARD_MAX || !HEAD.is_match(&head) {
             return Err(no(
                 400,
                 "card and head: the card and commit the page showed",
@@ -384,12 +482,12 @@ impl AcceptRequest {
     }
 }
 
-/// Checks an Accept click against its card as the store has it now: the id recomputed with the
-/// click's `head` must be the card the page showed. Like `verify_apply`, it is the one gate
-/// between matching the click to the store and running it.
+/// Checks an Accept click against its card as the store has it now: the id at the click's `head`
+/// must be the card the page showed. Like `verify_apply`, it matches the click to the store before
+/// it runs; `still_shown` matches it again before the push.
 fn verify_accept(req: &AcceptRequest, card: &Value) -> Result<(), Outcome> {
-    if super::accept_card_id(card, Some(&req.head)) != req.card {
-        return Err(no(409, "the card changed; reload the page"));
+    if super::id_at_tip(card, Some(&req.head)) != req.card {
+        return Err(changed());
     }
     Ok(())
 }
@@ -405,7 +503,13 @@ pub(super) fn accept(app: &App, login: &str, body: &Value, su: &StepUp) -> Outco
     let Some(_busy) = app.claim(&format!("accept:{id}")) else {
         return no(409, "an acceptance for this task is already running");
     };
-    let card = match card_for(app, &format!("todo:{id}"), "accept", None, false) {
+    let subject = format!("todo:{id}");
+    let still = |now: &Seen<'_>| still_shown(app, now, &subject, "accept", &req.card);
+    let st = match read(app) {
+        Ok(st) => st,
+        Err(o) => return o,
+    };
+    let card = match now_seen(app, still) {
         Ok(c) => c,
         Err(o) => return o,
     };
@@ -414,14 +518,6 @@ pub(super) fn accept(app: &App, login: &str, body: &Value, su: &StepUp) -> Outco
     }
     let Some(acc) = card.get("accept").filter(|a| is_set(Some(a))) else {
         return no(400, "this task has no record to accept");
-    };
-    let st = match app
-        .ctx
-        .open_read_only()
-        .and_then(|s| s.read().map_err(|e| e.to_string()))
-    {
-        Ok(st) => st,
-        Err(e) => return no(500, e),
     };
     let Some(t) = find(&st, Collection::Todos, id).map(|i| st.list(Collection::Todos)[i].clone())
     else {
@@ -439,7 +535,13 @@ pub(super) fn accept(app: &App, login: &str, body: &Value, su: &StepUp) -> Outco
         );
     };
     let day = crate::records::tz::Zone::of(&st).day(clock::now_secs());
-    let result = accept::run(acc, &req.head, &decider, &day, id);
+    let by = accept::By {
+        decider: &decider,
+        day: &day,
+        todo_id: id,
+        still: &|| as_text(now_seen(app, still)),
+    };
+    let result = accept::run(acc, &req.head, &by);
     let config = app.forget_accept_check(id);
     app.note_try(
         "accept",
@@ -480,7 +582,10 @@ pub(super) fn accept(app: &App, login: &str, body: &Value, su: &StepUp) -> Outco
     if let Some(u) = done.url {
         out["url"] = json!(u);
     }
-    match settle(app, login, id, "done", Some(&line), su.auth()) {
+    let settled = settle(app, login, id, "done", Some(&line), su.auth(), &|now| {
+        still_asks(now, id, "accept", |a| a == acc)
+    });
+    match settled {
         Ok((t, l)) => {
             report_task(
                 app,
@@ -517,7 +622,10 @@ impl ApplyRequest {
         let id = id_of(body, "id").ok_or_else(|| no(400, "bad request"))?;
         let field = |k: &str| text(body, k).unwrap_or_default().to_string();
         let (card, sha256, head) = (field("card"), field("sha256"), field("head"));
-        if card.is_empty() || card.len() > 200 || !SHA256.is_match(&sha256) || !HEAD.is_match(&head)
+        if card.is_empty()
+            || card.len() > CARD_MAX
+            || !SHA256.is_match(&sha256)
+            || !HEAD.is_match(&head)
         {
             return Err(no(
                 400,
@@ -534,8 +642,8 @@ impl ApplyRequest {
 }
 
 /// Checks an Apply click against its card as the store has it now: the page must have shown
-/// this card, this patch and this head. It is the one gate between matching the click to the
-/// store and running it; the click's step-up, bound to these same fields, was checked before.
+/// this card, this patch and this head. The click's step-up, bound to these same fields, was
+/// checked before; `still_shown` matches the card again before the push.
 fn verify_apply(req: &ApplyRequest, card: &Value) -> Result<(), Outcome> {
     if card["apply"]["sha256"] != req.sha256.as_str() {
         return Err(no(
@@ -543,8 +651,8 @@ fn verify_apply(req: &ApplyRequest, card: &Value) -> Result<(), Outcome> {
             "the patch is not the one the page showed; reload and look again",
         ));
     }
-    if super::apply_card_id(card, Some(&req.head)) != req.card {
-        return Err(no(409, "the card changed; reload the page"));
+    if super::id_at_tip(card, Some(&req.head)) != req.card {
+        return Err(changed());
     }
     Ok(())
 }
@@ -561,21 +669,18 @@ pub(super) fn apply(app: &App, login: &str, body: &Value, su: &StepUp) -> Outcom
     let Some(_busy) = app.claim(&subject) else {
         return no(409, "an apply for this task is already running");
     };
-    let card = match card_for(app, &subject, "apply", None, false) {
+    let st = match read(app) {
+        Ok(st) => st,
+        Err(o) => return o,
+    };
+    let still = |now: &Seen<'_>| still_shown(app, now, &subject, "apply", &req.card);
+    let card = match now_seen(app, still) {
         Ok(c) => c,
         Err(o) => return o,
     };
     if let Err(o) = verify_apply(&req, &card) {
         return o;
     }
-    let st = match app
-        .ctx
-        .open_read_only()
-        .and_then(|s| s.read().map_err(|e| e.to_string()))
-    {
-        Ok(st) => st,
-        Err(e) => return no(500, e),
-    };
     let Some(by) = github_login(&st.meta, login) else {
         return no(
             403,
@@ -587,7 +692,7 @@ pub(super) fn apply(app: &App, login: &str, body: &Value, su: &StepUp) -> Outcom
     let (id, head, sha256) = (&req.id, &req.head, &req.sha256);
     let ap = &card["apply"];
     let title = py_str(card.get("title"));
-    let result = card::run_apply(ap, &title, id, &by, head);
+    let result = card::run_apply(ap, &title, id, &by, head, &|| as_text(now_seen(app, still)));
     app.forget_apply_check(id);
     app.note_try(
         "apply",
@@ -634,7 +739,11 @@ pub(super) fn apply(app: &App, login: &str, body: &Value, su: &StepUp) -> Outcom
             done.repo, done.commit
         ));
     }
-    match settle(app, login, id, "done", Some(&line), su.auth()) {
+    let same = |a: &Value| ["repo", "branch", "sha256"].iter().all(|k| a[*k] == ap[*k]);
+    let settled = settle(app, login, id, "done", Some(&line), su.auth(), &|now| {
+        still_asks(now, id, "apply", same)
+    });
+    match settled {
         Ok((t, l)) => {
             let next = apply_next(&done);
             report_task(
@@ -653,6 +762,32 @@ pub(super) fn apply(app: &App, login: &str, body: &Value, su: &StepUp) -> Outcom
         }
     }
     (200, out)
+}
+
+/// Refuses unless the task still asks for the commit just pushed for it, whatever else its card
+/// says by now: `same` compares what it holds under `key`.
+fn still_asks(
+    now: &Seen<'_>,
+    id: &str,
+    key: &str,
+    same: impl Fn(&Value) -> bool,
+) -> Result<(), Outcome> {
+    let asks = find(now.st, Collection::Todos, id)
+        .is_some_and(|i| same(&now.st.list(Collection::Todos)[i][key]));
+    if asks {
+        Ok(())
+    } else {
+        Err(no(
+            409,
+            format!("the task asks to {key} something else by now"),
+        ))
+    }
+}
+
+/// A re-check's answer as the text an Accept or Apply run fails with.
+fn as_text<T>(r: Result<T, Outcome>) -> Result<(), String> {
+    r.map(drop)
+        .map_err(|(_, o)| format!("{}; nothing was pushed", py_str(o.get("error"))))
 }
 
 /// The owner's next step after an Apply: open the branch's PR, or re-pin the one that exists.
@@ -711,21 +846,27 @@ fn approve_now(app: &App, login: &str, body: &Value, su: &StepUp) -> Outcome {
     let Some(_busy) = app.claim(&subject) else {
         return no(409, "an approval for this PR is already running");
     };
-    let card = match card_for(app, &subject, "approve", text(body, "card"), true) {
+    let shown = match card_named(body) {
+        Ok(c) => c,
+        Err(o) => return o,
+    };
+    // Read before the card is built, so a change at any time after it is seen below.
+    let st = match read(app) {
+        Ok(st) => st,
+        Err(o) => return o,
+    };
+    let facts = |now: &Seen<'_>| page::gate_facts(now, &subject).map_err(|e| no(500, e));
+    let shown_facts = match now_seen(app, facts) {
+        Ok(f) => f,
+        Err(o) => return o,
+    };
+    let card = match gate_card(app, &subject, &shown) {
         Ok(c) => c,
         Err(o) => return o,
     };
     if card["kind"] != "gate" || card["head"] != head.as_str() {
         return no(409, "the card is for another head; reload the page");
     }
-    let st = match app
-        .ctx
-        .open_read_only()
-        .and_then(|s| s.read().map_err(|e| e.to_string()))
-    {
-        Ok(st) => st,
-        Err(e) => return no(500, e),
-    };
     let Some(me) =
         crate::records::github::acting_as().or_else(crate::records::github::machine_login)
     else {
@@ -751,9 +892,9 @@ fn approve_now(app: &App, login: &str, body: &Value, su: &StepUp) -> Outcome {
         "view",
         &url,
         "--json",
-        "state,headRefOid,latestReviews",
+        "state,headRefOid,reviewDecision,latestReviews",
     ]);
-    let pr: Value = serde_json::from_str(&so).unwrap_or(Value::Null);
+    let mut pr: Value = serde_json::from_str(&so).unwrap_or(Value::Null);
     if !ok || !pr.is_object() {
         return no(
             502,
@@ -780,6 +921,29 @@ fn approve_now(app: &App, login: &str, body: &Value, su: &StepUp) -> Outcome {
         })
     });
     if !already {
+        super::merge_gh::add_reviews(&mut pr, &url);
+        let requests = match page::requests(&pr) {
+            Ok(r) => r,
+            Err(why) => return no(502, why),
+        };
+        // The card said each one standing as it was drawn, and its id covers that.
+        let said = card["changes_requested"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        if !requests.iter().all(|r| said.contains(&json!(r.named()))) {
+            return no(409, super::merge_gh::OVER_CHANGES);
+        }
+        if !requests.is_empty() && su.window_at.is_some() {
+            return step_up_required(
+                "approving over changes requested needs your passkey for this tap",
+            );
+        }
+        match now_seen(app, facts) {
+            Ok(f) if f == shown_facts => {}
+            Ok(_) => return changed(),
+            Err(o) => return o,
+        }
         let (ok, _, se) = gh(&[
             "api",
             "-X",

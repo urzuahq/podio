@@ -33,6 +33,9 @@ div.record { margin: var(--uk-space-8) 0; padding: var(--uk-space-8) var(--uk-sp
 div.record p, div.record ul { margin: var(--uk-space-4) 0; }
 .error .pre { white-space: pre-wrap; font-weight: var(--uk-weight-regular); }
 .actions { display: flex; flex-wrap: wrap; gap: var(--uk-space-8); align-items: center; margin-top: var(--uk-space-10); }
+/* An action is read whole before it is pressed: a long one takes more lines and is never cut. */
+.act, .row-act { max-width: 100%; padding-block: var(--uk-space-6); line-height: 1.3; white-space: normal; overflow-wrap: anywhere; text-align: center; }
+#inbox .row-act { max-width: 10rem; }
 details.free { width: 100%; }
 details.free uk-textarea { margin: var(--uk-space-6) 0; }
 .title { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--uk-space-4) 0; }

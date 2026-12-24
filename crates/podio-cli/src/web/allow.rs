@@ -280,7 +280,18 @@ pub(super) fn watch(app: &App, did: &mut Vec<Value>) {
         if security::allow_rules(&app.scope).get(&format!("approve.{class}")) != Some(rule) {
             continue;
         }
-        let out = merge::approve_todo_now(app, &id, &by, Some(head), &Auth::policy(&stamp));
+        let Ok(kept) = merge::merge_todo(&st, &id).map(|mt| merge::Given::now(&mt)) else {
+            continue;
+        };
+        if (kept.url.as_str(), kept.head.as_str(), kept.class.as_str()) != (url, head, class) {
+            continue;
+        }
+        let tap = merge::Tap {
+            id: &id,
+            bound: merge::Bound::Given(&kept),
+            head: Some(head),
+        };
+        let out = merge::approve_todo_now(app, &tap, &by, &[], &Auth::policy(&stamp));
         if out.0 != 200 {
             continue;
         }

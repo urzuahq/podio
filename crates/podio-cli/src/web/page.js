@@ -891,6 +891,7 @@
     const text = box ? box.value.trim() : "";
     let path, body;
     const mr = mergeRequest(b);
+    if (mr && b.dataset.overrideUnmet) mr[1].override_unmet = JSON.parse(b.dataset.overrideUnmet);
     if (mr) {
       [path, body] = mr;
     } else if (action === "answer") {

@@ -4,7 +4,7 @@
 
 use std::fmt::Write as _;
 
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use super::render::{esc, s};
 use super::status;
@@ -31,25 +31,6 @@ fn head_of(card: &Value) -> &str {
     match s(&card["merge"], "head") {
         "" => s(card, "head"),
         h => h,
-    }
-}
-
-/// Puts the latest `pr.review` for each queued card's PR on the card as `review`.
-pub(super) fn add_reviews(store: &podio_state::Store, doc: &mut Value) {
-    let Some(cards) = doc.get_mut("cards").and_then(Value::as_array_mut) else {
-        return;
-    };
-    for c in cards.iter_mut().filter(|c| reviewable(c)) {
-        let url = s(c, "url").to_string();
-        if url.is_empty() {
-            continue;
-        }
-        if let Ok(Some(ev)) = store.last_event("pr.review", &url) {
-            let p = &ev.payload;
-            c["review"] = json!({"reviewer": p.get("reviewer").cloned().unwrap_or_else(|| json!(ev.actor)),
-                "verdict": p["verdict"], "findings": p["findings"], "head": p["head"],
-                "at": p.get("at").cloned().unwrap_or_else(|| json!(ev.ts))});
-        }
     }
 }
 
@@ -212,6 +193,9 @@ fn verdict(card: &Value) -> String {
     }
     if let Some(r) = super::merge_html::reset(card) {
         return r;
+    }
+    if super::merge_html::over_changes(card) {
+        return "Changes requested on GitHub".into();
     }
     if is_set(m.get("approve_only")) {
         return "Approve only: never merges".into();
@@ -429,6 +413,7 @@ pub(super) fn item(card: &Value, now: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn merge(id: &str, domain: &str, since: &str, check: &Value) -> Value {
         json!({"id": format!("todo:{id}@v:{}", "a".repeat(40)), "subject": format!("todo:{id}"),

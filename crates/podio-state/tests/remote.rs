@@ -268,3 +268,88 @@ fn writes_to_other_docs_or_appends_meanwhile_are_no_conflict_but_the_same_doc_is
     assert!(st.meta.contains_key("nothing"));
     let _ = std::fs::remove_dir_all(dir);
 }
+
+fn note(store: &Store, n: i64) -> i64 {
+    let p = json!({"n": n});
+    store
+        .append_event(&Actor::Central, "page.action", Some("k"), &p)
+        .unwrap()
+}
+
+#[test]
+fn a_remote_write_is_refused_when_an_event_it_read_is_no_longer_the_newest() {
+    let (local, dir) = setup("seen");
+    let mut remote = Store::remote(Arc::<Local>::clone(&local), "s", false).unwrap();
+    let write = |remote: &mut Store, key: &'static str| {
+        remote.edit_reading(&Actor::Central, |st, last| {
+            let seen = last("page.action", key)?.map(|e| e.payload["n"].clone());
+            st.meta.insert("seen".into(), json!(seen));
+            let turn = st.meta.get("turn").and_then(Value::as_i64).unwrap_or(0);
+            st.meta.insert("turn".into(), json!(turn + 1));
+            Ok(())
+        })
+    };
+    let later = |n| -> Hook {
+        Box::new(move |s: &mut Store| {
+            note(s, n);
+        })
+    };
+    // None yet, then one lands between the read and the write.
+    *local.before_patch.lock().unwrap() = Some(later(1));
+    let e = write(&mut remote, "k").unwrap_err().to_string();
+    assert!(e.contains("conflict: page.action k"), "{e}");
+    assert!(
+        remote.meta().unwrap().get("seen").is_none(),
+        "nothing written"
+    );
+    write(&mut remote, "k").unwrap();
+    assert_eq!(remote.meta().unwrap()["seen"], 1);
+    *local.before_patch.lock().unwrap() = Some(later(2));
+    assert!(write(&mut remote, "k").is_err());
+    assert_eq!(remote.meta().unwrap()["seen"], 1);
+    // One about something else is no conflict.
+    *local.before_patch.lock().unwrap() = Some(later(3));
+    write(&mut remote, "other").unwrap();
+    assert!(remote.meta().unwrap()["seen"].is_null());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_write_reads_events_as_its_own_transaction_has_them_while_others_wait() {
+    use std::sync::mpsc::channel;
+    use std::time::{Duration, Instant};
+    let (_, dir) = setup("tx");
+    let path = dir.join("orch.db");
+    let mut store = Store::open(&path, "s").unwrap();
+    note(&store, 1);
+    let (inside, entered) = channel();
+    let (sent, landed) = channel();
+    let other = std::thread::spawn({
+        move || {
+            let s = Store::open(path, "s").unwrap();
+            entered.recv().unwrap();
+            note(&s, 2);
+            sent.send(()).unwrap();
+        }
+    });
+    let began = Instant::now();
+    let seen = store
+        .edit_reading(&Actor::Central, |st, last| {
+            let first = last("page.action", "k")?.unwrap().payload;
+            inside.send(()).unwrap();
+            // The other writer can't finish until this write is done.
+            assert!(landed.recv_timeout(Duration::from_millis(500)).is_err());
+            let again = last("page.action", "k")?.unwrap().payload;
+            st.meta.insert("seen".into(), again["n"].clone());
+            Ok((first, again))
+        })
+        .unwrap();
+    assert_eq!(seen.0, seen.1);
+    landed.recv_timeout(Duration::from_secs(30)).unwrap();
+    other.join().unwrap();
+    assert!(began.elapsed() < Duration::from_secs(30));
+    assert_eq!(store.meta().unwrap()["seen"], 1);
+    let now = store.last_event("page.action", "k").unwrap().unwrap();
+    assert_eq!(now.payload["n"], 2);
+    let _ = std::fs::remove_dir_all(dir);
+}

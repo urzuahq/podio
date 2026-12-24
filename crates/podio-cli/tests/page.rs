@@ -183,6 +183,14 @@ fn live(head: &str, report: Option<&Value>) -> Value {
         "commits": {"nodes": [{"commit": {"oid": head, "checkSuites": {"nodes": [{"checkRuns": {"nodes": runs}}]}}}]}})
 }
 
+/// Whether a card's id is `at`, its subject and version, then the digest of what it shows.
+fn id_at(card: &Value, at: &str) -> bool {
+    let digest = card["id"]
+        .as_str()
+        .and_then(|id| id.strip_prefix(at)?.strip_prefix(':'));
+    digest.is_some_and(|d| d.len() == 64 && d.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 #[test]
 fn a_pr_its_domain_can_merge_is_a_domain_item_not_a_card() {
     let e = Env::new();
@@ -212,7 +220,7 @@ fn a_pr_whose_gate_needs_a_person_is_a_card_naming_the_path_until_approved() {
     let card = &page["cards"][0];
     assert_eq!(e.downloads(), 1, "{page}");
     assert_eq!(card["kind"], "gate", "{page}");
-    assert_eq!(card["id"], format!("pr:o/r#7@{HEAD_A}"), "{page}");
+    assert!(id_at(card, &format!("pr:o/r#7@{HEAD_A}")), "{page}");
     assert_eq!(
         card["requires"],
         json!([{"path": ".github/workflows/release.yml", "pattern": ".github/workflows/**", "class": "ops"}]),
@@ -380,7 +388,7 @@ fn a_new_head_re_pins_the_card() {
     e.graphql(&[live(HEAD_B, Some(&risk(true, None)))]);
     let page = e.cards(&[]);
     let card = &page["cards"][0];
-    assert_eq!(card["id"], format!("pr:o/r#7@{HEAD_B}"), "{page}");
+    assert!(id_at(card, &format!("pr:o/r#7@{HEAD_B}")), "{page}");
     assert_eq!(
         card["repinned_from"],
         format!("pr:o/r#7@{HEAD_A}"),

@@ -41,6 +41,9 @@ pub struct Event {
     pub payload: Value,
 }
 
+/// Reads the newest event of a kind about a key, as a write's transaction has it.
+pub type LastEvent<'a> = &'a dyn Fn(&str, &str) -> Result<Option<Event>, Error>;
+
 /// Filters for [`Store::events_tail`]; `kind_like` is a SQL `LIKE` pattern.
 #[derive(Debug, Default)]
 pub struct EventFilter<'a> {
@@ -209,34 +212,7 @@ impl Store {
         if let Some(r) = &self.remote {
             return r.last_event(kind, key);
         }
-        let row = self
-            .conn
-            .query_row(
-                "SELECT id, ts, actor, kind, key, payload FROM events WHERE kind = ? AND key = ? ORDER BY id DESC LIMIT 1",
-                [kind, key],
-                |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, Option<String>>(4)?,
-                        r.get::<_, String>(5)?,
-                    ))
-                },
-            )
-            .optional()?;
-        row.map(|(id, ts, actor, kind, key, payload)| {
-            Ok(Event {
-                id,
-                ts,
-                actor,
-                kind,
-                key,
-                payload: loads(&payload)?,
-            })
-        })
-        .transpose()
+        last_event(&self.conn, kind, key)
     }
 
     /// Meta alone, without the records.
@@ -335,6 +311,16 @@ impl Store {
         actor: &Actor,
         f: impl FnOnce(&mut State) -> Result<T, Error>,
     ) -> Result<T, Error> {
+        self.edit_reading(actor, |st, _| f(st))
+    }
+
+    /// `edit` for a change that also depends on the newest event of a kind about a key: `f` reads
+    /// it from the transaction it writes in, so nothing else is opened and nothing can come between.
+    pub fn edit_reading<T>(
+        &mut self,
+        actor: &Actor,
+        f: impl FnOnce(&mut State, LastEvent<'_>) -> Result<T, Error>,
+    ) -> Result<T, Error> {
         if let Some(r) = &self.remote {
             return r.edit(actor, f);
         }
@@ -344,7 +330,7 @@ impl Store {
         writable(&tx)?;
         let before = read_state(&tx)?;
         let mut after = before.clone();
-        let out = f(&mut after)?;
+        let out = f(&mut after, &|kind, key| last_event(&tx, kind, key))?;
         owner::stamp(actor, &before, &mut after)?;
         write(&tx, actor, &before, &after)?;
         tx.commit()?;
@@ -577,6 +563,36 @@ impl Store {
         out.reverse();
         Ok(out)
     }
+}
+
+fn last_event(conn: &Connection, kind: &str, key: &str) -> Result<Option<Event>, Error> {
+    let row = conn
+        .query_row(
+            "SELECT id, ts, actor, kind, key, payload FROM events WHERE kind = ? AND key = ? ORDER BY id DESC LIMIT 1",
+                [kind, key],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, String>(5)?,
+                    ))
+                },
+            )
+            .optional()?;
+    row.map(|(id, ts, actor, kind, key, payload)| {
+        Ok(Event {
+            id,
+            ts,
+            actor,
+            kind,
+            key,
+            payload: loads(&payload)?,
+        })
+    })
+    .transpose()
 }
 
 fn check_scope_name(scope: &str) -> Result<(), Error> {

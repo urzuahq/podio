@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::sync::{LazyLock, OnceLock};
 
-use podio_state::{Actor, Collection, State};
+use podio_state::{Actor, Collection, LastEvent, State};
 use regex::Regex;
 use serde_json::{json, Map, Value};
 
@@ -1117,6 +1117,11 @@ fn evaluate(
     Ok(Ok(report))
 }
 
+/// Marks a skippable gate skipped at the head, while `still` holds in the state it writes.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the gate, who skips it and why, and the check the write makes"
+)]
 fn skip(
     ctx: &Ctx,
     actor: &Actor,
@@ -1125,6 +1130,7 @@ fn skip(
     name: &str,
     login: &str,
     why: &str,
+    still: Still<'_>,
 ) -> Res<Result<Value, String>> {
     let (pr, gates) = match prepare(url, sha, false) {
         Ok(p) => p,
@@ -1142,7 +1148,10 @@ fn skip(
     }
     let mut store = ctx.open().or_else(die)?;
     let head = pr.head;
-    let refused = store.edit(actor, |st| {
+    let refused = store.edit_reading(actor, |st, last| {
+        if let Err(e) = still(st, last) {
+            return Ok(Some(e));
+        }
         let i = match pr_index(st, url, actor) {
             Ok(i) => i,
             Err(e) => return Ok(Some(e)),
@@ -1247,6 +1256,10 @@ pub(crate) fn valid_name(name: &str) -> bool {
     NAME.is_match(name)
 }
 
+/// Whether the card a click acts on is still the one the page showed, judged on a state and the
+/// events beside it; its error is why the click is refused.
+pub(crate) type Still<'a> = &'a dyn Fn(&State, LastEvent<'_>) -> Result<(), String>;
+
 /// The card's Skip button: marks a skippable gate skipped at the head, by `login`.
 pub(crate) fn skip_from_page(
     ctx: &Ctx,
@@ -1255,6 +1268,7 @@ pub(crate) fn skip_from_page(
     sha: &str,
     name: &str,
     login: &str,
+    still: Still<'_>,
 ) -> (u16, Value) {
     let (pr, gates) = match prepare(url, sha, false) {
         Ok(p) => p,
@@ -1275,7 +1289,8 @@ pub(crate) fn skip_from_page(
         }
         Some(_) => {}
     }
-    match skip(ctx, actor, url, sha, name, login, "skipped from the page") {
+    let why = "skipped from the page";
+    match skip(ctx, actor, url, sha, name, login, why, still) {
         Ok(Ok(body)) => (200, body),
         Ok(Err(e)) => (409, json!({"error": e})),
         Err(e) => (409, json!({"error": message(&e)})),
@@ -1291,6 +1306,7 @@ pub(crate) fn request(
     sha: &str,
     name: &str,
     gh_user: Option<&str>,
+    still: Still<'_>,
 ) -> (u16, Value) {
     let (pr, gates) = match prepare(url, sha, true) {
         Ok(p) => p,
@@ -1332,14 +1348,19 @@ pub(crate) fn request(
         Err(e) => return (500, json!({"error": e})),
     };
     let old = match store.read() {
-        Ok(mut st) => match pr_index(&mut st, url, actor) {
-            Ok(i) => st.list(Collection::Prs)[i]
-                .get("gates")
-                .and_then(|g| g.get(name))
-                .cloned()
-                .unwrap_or_else(|| json!({})),
-            Err(e) => return (409, json!({"error": e})),
-        },
+        Ok(mut st) => {
+            if let Err(e) = still(&st, &|kind, key| store.last_event(kind, key)) {
+                return (409, json!({"error": e}));
+            }
+            match pr_index(&mut st, url, actor) {
+                Ok(i) => st.list(Collection::Prs)[i]
+                    .get("gates")
+                    .and_then(|g| g.get(name))
+                    .cloned()
+                    .unwrap_or_else(|| json!({})),
+                Err(e) => return (409, json!({"error": e})),
+            }
+        }
         Err(e) => return (500, json!({"error": message(&e)})),
     };
     let same_head = text(&old, "head") == Some(head.as_str());
@@ -1418,7 +1439,7 @@ pub(super) fn run(a: Args, ctx: &Ctx) -> Res {
         ) else {
             return die("gate skip needs the gate's name and --why");
         };
-        return match skip(ctx, &actor, &url, &sha, name, login, why)? {
+        return match skip(ctx, &actor, &url, &sha, name, login, why, &|_, _| Ok(()))? {
             Ok(body) => {
                 out(&body);
                 Ok(())

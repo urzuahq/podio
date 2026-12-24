@@ -12,7 +12,10 @@ use podio_state::{Actor, Collection, State};
 use regex::{Regex, RegexBuilder};
 use serde_json::{json, Value};
 
-use super::actions::{self, find, id_of, log_event, no, report_task, settle, Note, Outcome};
+use super::actions::{
+    self, card_named, changed, find, id_of, log_event, no, now_seen, report_task, settle, writing,
+    Note, Outcome,
+};
 use super::auth::{StepUp, STEP_UP_AUTH};
 use super::merge_gh::{self as gh, Handoff, Req, MERGE_URL, SHA40};
 use super::App;
@@ -22,7 +25,7 @@ use crate::records::common::{is_set, now, obj, py_str, text};
 use crate::records::derive::{todo_open, waits_on};
 use crate::records::gate::{self, Gates};
 use crate::records::github::{approval_checks, merge_enabled, merge_page};
-use crate::records::page::{self, class_needs_person, Github};
+use crate::records::page::{self, class_needs_person, Github, Prs, Seen};
 use crate::records::ratelimit;
 use crate::records::tz::Zone;
 
@@ -39,7 +42,7 @@ const DIFFS_KEPT: usize = 50;
 
 static TRANSIENT: LazyLock<Regex> = LazyLock::new(|| {
     RegexBuilder::new(
-        r"base branch policy prohibits|required status check|is not mergeable: the merge commit cannot|still computing|checks running|can't read required checks|can't read the PR's base|can't read \S+'s default branch",
+        r"base branch policy prohibits|required status check|is not mergeable: the merge commit cannot|still computing|checks running|can't read required checks|can't read the PR's base|reviews couldn't be read|can't read \S+'s default branch",
     )
     .case_insensitive(true)
     .build()
@@ -56,9 +59,9 @@ struct Check {
 
 static CHECKS: LazyLock<Mutex<HashMap<String, Check>>> = LazyLock::new(Mutex::default);
 /// A diff kept per PR URL and head.
-type Kept = ((String, String), Value);
+type KeptDiff = ((String, String), Value);
 
-static DIFFS: LazyLock<Mutex<Vec<Kept>>> = LazyLock::new(Mutex::default);
+static DIFFS: LazyLock<Mutex<Vec<KeptDiff>>> = LazyLock::new(Mutex::default);
 static SEEN: LazyLock<Mutex<HashMap<String, i64>>> = LazyLock::new(Mutex::default);
 
 /// A todo's key in the process-wide caches: todo ids repeat across the scopes one page serves.
@@ -97,6 +100,7 @@ pub(super) struct MergeTodo {
     pub url: String,
     pub head: String,
     repo: String,
+    class: String,
 }
 
 pub(super) fn merge_todo(st: &State, id: &str) -> Result<MergeTodo, Outcome> {
@@ -113,12 +117,14 @@ pub(super) fn merge_todo(st: &State, id: &str) -> Result<MergeTodo, Outcome> {
     let Some((repo, _)) = gh::repo_of(&url).filter(|_| SHA40.is_match(&head)) else {
         return Err(no(400, "this task has no merge"));
     };
+    let class = page::class_of(st, &url).to_string();
     Ok(MergeTodo {
         t,
         m,
         url,
         head,
         repo,
+        class,
     })
 }
 
@@ -131,24 +137,195 @@ fn handed_off(m: &Value) -> bool {
     })
 }
 
-/// The card the page showed, which the body must name, must still be this todo's Merge card,
-/// unchanged.
-pub(super) fn same_card(app: &App, id: &str, card: Option<&str>) -> Result<(), Outcome> {
-    let Some(card) = card.filter(|c| !c.is_empty()) else {
-        return Err(no(400, "name the card this acts on"));
-    };
-    let store = app.ctx.open_read_only().map_err(|e| no(500, e))?;
-    let doc =
-        page::build(&store, clock::now_secs(), Github::Off).map_err(|e| no(500, e.to_string()))?;
-    let subject = format!("todo:{id}");
-    let found = doc["cards"]
-        .as_array()
-        .and_then(|cs| cs.iter().find(|c| c["subject"] == subject.as_str()));
-    match found {
+/// What an approval podio keeps for later was given for. New words on the card don't undo it; a
+/// change to any of these does.
+#[derive(Debug, PartialEq)]
+pub(super) struct Given {
+    pub url: String,
+    pub head: String,
+    pub class: String,
+    /// The red checks the approval clears (`ready --approval-clears`).
+    pub clears: Vec<String>,
+    /// The requests for changes it was given over, by GitHub's review id.
+    pub over: Vec<String>,
+}
+
+impl Given {
+    pub(super) fn now(mt: &MergeTodo) -> Self {
+        Given {
+            url: mt.url.clone(),
+            head: mt.head.clone(),
+            class: mt.class.clone(),
+            clears: stored_clears(&mt.m),
+            over: Vec::new(),
+        }
+    }
+
+    /// Writes it on a kept entry beside its `head`.
+    fn put(self, entry: &mut Value) {
+        entry["url"] = json!(self.url);
+        entry["class"] = json!(self.class);
+        entry["clears"] = json!(self.clears);
+        if !self.over.is_empty() {
+            entry["over"] = json!(self.over);
+        }
+    }
+
+    /// What a kept entry says it was given for; None when an older podio kept it without saying.
+    fn of(entry: &Value) -> Option<Self> {
+        let field = |k| text(entry, k).map(str::to_string);
+        Some(Given {
+            url: field("url")?,
+            head: field("head")?,
+            class: field("class")?,
+            clears: serde_json::from_value(entry.get("clears")?.clone()).ok()?,
+            over: match entry.get("over") {
+                Some(o) => serde_json::from_value(o.clone()).ok()?,
+                None => Vec::new(),
+            },
+        })
+    }
+
+    /// Why it no longer covers `now`; None while it does.
+    fn differs(&self, now: &Given) -> Option<String> {
+        let what = if self.url != now.url {
+            "the PR"
+        } else if self.head != now.head {
+            "the PR's head"
+        } else if self.class != now.class {
+            "the PR's class"
+        } else if self.clears != now.clears {
+            "the checks your approval clears"
+        } else {
+            return None;
+        };
+        Some(format!(
+            "{what} changed after you confirmed; confirm it again"
+        ))
+    }
+}
+
+/// What a kept entry was given for, while that is still what the task has.
+fn kept_still(entry: &Value, mt: &MergeTodo) -> Result<Given, String> {
+    let kept = Given::of(entry)
+        .ok_or("it was kept before podio noted the PR and class it was for; confirm it again")?;
+    match kept.differs(&Given::now(mt)) {
+        Some(why) => Err(why),
+        None => Ok(kept),
+    }
+}
+
+/// What an action must still find: the card the page showed, or what a kept approval was for.
+#[derive(Clone, Copy)]
+pub(super) enum Bound<'a> {
+    Card(&'a str),
+    Given(&'a Given),
+}
+
+/// What a click, or a step kept from one, acts on: the todo, what it is bound to, and the head it
+/// named.
+#[derive(Clone, Copy)]
+pub(super) struct Tap<'a> {
+    pub id: &'a str,
+    pub bound: Bound<'a>,
+    pub head: Option<&'a str>,
+}
+
+impl Tap<'_> {
+    /// The requests for changes a kept approval was given over; none for a tap.
+    fn given_over(&self) -> &[String] {
+        match self.bound {
+            Bound::Given(kept) => &kept.over,
+            Bound::Card(_) => &[],
+        }
+    }
+
+    /// Refuses unless `seen` still has what this is bound to. With `Prs::Any`, for keeping an
+    /// approval GitHub already has, a kept one needs only its PR and head.
+    fn still(&self, app: &App, seen: &Seen<'_>, prs: Prs) -> Result<(), Outcome> {
+        match self.bound {
+            Bound::Card(card) => card_in(app, seen, self.id, card, prs),
+            Bound::Given(kept) => {
+                let mt = merge_todo(seen.st, self.id)?;
+                let done = kept.url == mt.url && kept.head == mt.head;
+                match kept.differs(&Given::now(&mt)) {
+                    Some(why) if prs == Prs::Open || !done => Err(no(409, why)),
+                    _ => Ok(()),
+                }
+            }
+        }
+    }
+
+    /// Refuses unless the task still has the PR and head GitHub just merged or approved for it,
+    /// whatever its card says by now: the card decides only what GitHub is asked.
+    fn landed(&self, seen: &Seen<'_>, mt: &MergeTodo) -> Result<(), Outcome> {
+        match merge_todo(seen.st, self.id) {
+            Ok(now) if now.url == mt.url && now.head == mt.head => Ok(()),
+            _ => Err(no(409, "the task names another PR or head by now")),
+        }
+    }
+
+    /// `still` in the store as it is now, for right before a call to GitHub.
+    fn still_now(&self, app: &App) -> Result<(), Outcome> {
+        now_seen(app, |now| self.still(app, now, Prs::Open))
+    }
+
+    /// The store as it is now, when it still has what this is bound to.
+    fn state_now(&self, app: &App) -> Result<State, Outcome> {
+        now_seen(app, |now| {
+            self.still(app, now, Prs::Open)?;
+            Ok(now.st.clone())
+        })
+    }
+
+    /// `still_now` for a merge, which a hold or an order set meanwhile also stops.
+    fn may_merge_now(&self, app: &App, mt: &MergeTodo) -> Result<(), Outcome> {
+        held(&self.state_now(app)?, mt)
+    }
+}
+
+/// Refuses unless `card` is still the id of todo `id`'s Merge card.
+pub(super) fn card_in(
+    app: &App,
+    seen: &Seen<'_>,
+    id: &str,
+    card: &str,
+    prs: Prs,
+) -> Result<(), Outcome> {
+    match actions::card_in(app, seen, &format!("todo:{id}"), prs)? {
         None => Err(no(409, "this is no longer a card for you; reload the page")),
         Some(c) if c["kind"] != "merge" => Err(no(403, "this card has no merge button")),
-        Some(c) if c["id"] != card => Err(no(409, "the card changed; reload the page")),
+        Some(c) if c["id"] != card => Err(changed()),
         Some(_) => Ok(()),
+    }
+}
+
+/// The answer when GitHub has the person's approval but nothing more came of it: what was done,
+/// and in `warning` why it stops there.
+fn only_approved(mt: &MergeTodo, why: &str) -> Outcome {
+    (
+        200,
+        json!({"id": mt.t["id"], "approved": mt.head,
+               "warning": format!("approved at {} on GitHub, but not kept for merging: {why}", &mt.head[..7])}),
+    )
+}
+
+/// Logs that a PR merged, once per task and head however often the page comes back to it.
+fn log_merged(app: &App, login: &str, mt: &MergeTodo, p: &Value) {
+    let seen = app
+        .ctx
+        .open_read_only()
+        .ok()
+        .and_then(|s| s.events(Some("merge.done"), 0).ok())
+        .is_some_and(|evs| {
+            evs.iter().any(|e| {
+                e.key.as_deref() == Some(mt.url.as_str())
+                    && e.payload["todo"] == mt.t["id"]
+                    && e.payload["head"] == mt.head.as_str()
+            })
+        });
+    if !seen {
+        log_event(app, login, "merge.done", &mt.url, p);
     }
 }
 
@@ -203,12 +380,29 @@ fn keep_gates(app: &App, id: &str, g: &Gates) {
 
 /// Edits the todo `id` in place with `f`; true when `f` said it changed it.
 fn edit_todo(app: &App, actor: &Actor, id: &str, f: impl FnOnce(&mut Value) -> bool) -> bool {
+    edit_if(app, actor, id, |_| true, f)
+}
+
+/// `edit_todo` for what a tap leaves on its card: nothing is written unless the card is still the
+/// one the page showed.
+fn edit_shown(app: &App, actor: &Actor, tap: &Tap<'_>, f: impl FnOnce(&mut Value) -> bool) -> bool {
+    let still = |now: &Seen<'_>| tap.still(app, now, Prs::Any).is_ok();
+    edit_if(app, actor, tap.id, still, f)
+}
+
+fn edit_if(
+    app: &App,
+    actor: &Actor,
+    id: &str,
+    still: impl Fn(&Seen<'_>) -> bool,
+    f: impl FnOnce(&mut Value) -> bool,
+) -> bool {
     let res = app.ctx.open().and_then(|mut s| {
-        s.edit(actor, |st| {
+        s.edit_reading(actor, |st, last| {
             let Some(i) = find(st, Collection::Todos, id) else {
                 return Ok(false);
             };
-            Ok(f(&mut st.list_mut(Collection::Todos)[i]))
+            Ok(writing(st, last, &still) && f(&mut st.list_mut(Collection::Todos)[i]))
         })
         .map_err(|e| e.to_string())
     });
@@ -280,10 +474,10 @@ impl<'a> Auth<'a> {
     }
 }
 
-/// The red check names an `override_red` body confirms: None when absent, an error when it isn't a
+/// The names an override's body confirms under `key`: None when absent, an error when it isn't a
 /// non-empty list of names.
-pub(super) fn override_red(body: &Value) -> Result<Option<Vec<String>>, Outcome> {
-    let Some(v) = body.get("override_red") else {
+fn confirmed(body: &Value, key: &str) -> Result<Option<Vec<String>>, Outcome> {
+    let Some(v) = body.get(key) else {
         return Ok(None);
     };
     let names: Option<Vec<String>> = v.as_array().and_then(|a| {
@@ -293,13 +487,34 @@ pub(super) fn override_red(body: &Value) -> Result<Option<Vec<String>>, Outcome>
     });
     match names.filter(|n| !n.is_empty()) {
         Some(n) => Ok(Some(n)),
-        None => Err(no(400, "override_red names the red checks to merge past")),
+        None => Err(no(400, format!("{key} names what to merge past"))),
     }
 }
 
-/// `POST /merge {todo, override?, override_red?, head?, card}`. `override_red` (the red checks the
-/// card named) needs `head` and a step-up made for this request, never the window, and is never
-/// queued behind a GitHub limit.
+/// Whether a merge's or an approval's body goes past something unmet, which needs a step-up made
+/// for that very body.
+pub(super) fn overrides(body: &Value) -> bool {
+    ["override_red", "override_unmet"]
+        .iter()
+        .any(|k| body.get(k).is_some())
+        || body.get("override") == Some(&Value::Bool(true))
+}
+
+/// What an approval's button said it goes over; empty when it named nothing.
+fn said_over(body: &Value, su: &StepUp) -> Result<Vec<String>, Outcome> {
+    let named = confirmed(body, "override_unmet")?;
+    if named.is_some() && su.window_at.is_some() {
+        return Err(actions::step_up_required(
+            "approving over changes requested needs your passkey for this tap",
+        ));
+    }
+    Ok(named.unwrap_or_default())
+}
+
+/// `POST /merge {todo, override?, override_unmet?, override_red?, head?, card}`. An override names
+/// all its button said is unmet (`override_unmet`), and red (`override_red`), and needs `head` and a
+/// step-up made for this request, never the window. One past red checks is never queued behind a
+/// GitHub limit.
 pub(super) fn merge(app: &App, login: &str, body: &Value, su: &StepUp) -> Outcome {
     let Some(id) = id_of(body, "todo") else {
         return no(404, "no such task");
@@ -308,53 +523,59 @@ pub(super) fn merge(app: &App, login: &str, body: &Value, su: &StepUp) -> Outcom
         Ok(h) => h,
         Err(o) => return o,
     };
-    if let Err(o) = same_card(app, &id, text(body, "card")) {
+    let card = match card_named(body) {
+        Ok(c) => c,
+        Err(o) => return o,
+    };
+    let tap = Tap {
+        id: &id,
+        bound: Bound::Card(&card),
+        head: head.as_deref(),
+    };
+    if let Err(o) = tap.still_now(app) {
         return o;
     }
-    let over = body.get("override") == Some(&Value::Bool(true));
-    let past_red = match override_red(body) {
+    let past_red = match confirmed(body, "override_red") {
         Ok(p) => p,
         Err(o) => return o,
     };
-    if past_red.is_some() {
+    // A page drawn before the button named what is unmet sends no list. It confirmed nothing, so
+    // the merge is refused once GitHub's own refusals had their say.
+    let over = match confirmed(body, "override_unmet") {
+        Ok(u) => (past_red.is_some() || body.get("override") == Some(&Value::Bool(true)))
+            .then(|| u.unwrap_or_default()),
+        Err(o) => return o,
+    };
+    if overrides(body) {
         if head.is_none() {
-            return no(400, "an override past red checks names the head");
+            return no(400, "an override names the head");
         }
         if su.window_at.is_some() {
-            return actions::step_up_required(
-                "merging past red checks needs your passkey for this tap",
-            );
+            return actions::step_up_required("an override needs your passkey for this tap");
         }
     }
     if let Err(o) = not_rate_held(app, &id) {
         return o;
     }
     let auth = Auth::of(su);
-    let out = merge_todo_now(
-        app,
-        &id,
-        login,
-        over,
-        past_red.as_deref(),
-        head.as_deref(),
-        &auth,
-    );
-    if past_red.is_some() {
+    let over = over.as_deref();
+    let out = merge_todo_now(app, &tap, login, over, past_red.as_deref(), &auth);
+    if past_red.is_some() || over.is_some_and(<[String]>::is_empty) {
         return out;
     }
-    hold_if_limited(app, &id, login, "merge", over, &auth, None, out)
+    hold_if_limited(app, &tap, login, "merge", over, &auth, None, out)
 }
 
 fn merge_todo_now(
     app: &App,
-    id: &str,
+    tap: &Tap<'_>,
     login: &str,
-    over: bool,
+    over: Option<&[String]>,
     past_red: Option<&[String]>,
-    head: Option<&str>,
     auth: &Auth<'_>,
 ) -> Outcome {
-    let st = match read(app) {
+    let (id, head) = (tap.id, tap.head);
+    let st = match tap.state_now(app) {
         Ok(s) => s,
         Err(o) => return o,
     };
@@ -378,7 +599,8 @@ fn merge_todo_now(
         return o;
     }
     let scope = app.scope.as_str();
-    let over = over || past_red.is_some();
+    let named = over;
+    let over = over.is_some() || past_red.is_some();
     if over && security::setting("override_person_classes", Some(scope)) == json!("refuse") {
         let rec = st
             .list(Collection::Prs)
@@ -406,15 +628,43 @@ fn merge_todo_now(
     let done = gh::run_merge(
         &mt.url,
         &mt.head,
-        over,
-        past_red,
+        &gh::Past {
+            over: named,
+            red: past_red,
+            given_over: tap.given_over(),
+        },
         &page_cfg,
         &stored_clears(&mt.m),
+        &|| tap.may_merge_now(app, &mt),
     );
     drop(busy);
     forget_check(app, id);
+    if done.approved && done.sha.is_none() {
+        let mut p = json!({"todo": mt.t["id"], "head": mt.head, "by": login, "as": gh::gh_login(),
+                           "already": false});
+        auth.put(&mut p);
+        log_event(app, login, "merge.approved", &mt.url, &p);
+    }
     if let Some(base) = &done.stacked {
-        return hold_stacked(app, id, login, &mt, base, auth.stamp);
+        return hold_stacked(app, tap, login, &mt, base, auth.stamp);
+    }
+    if let Some((status, o)) = done.changed {
+        log_event(
+            app,
+            login,
+            "merge.failed",
+            &mt.url,
+            &json!({"todo": mt.t["id"], "head": mt.head, "by": login, "step": "card",
+                    "error": o["error"]}),
+        );
+        if done.approved {
+            let mut out = only_approved(&mt, &py_str(o.get("error")));
+            if !o["held"].is_null() {
+                out.1["held"] = o["held"].clone();
+            }
+            return out;
+        }
+        return (status, o);
     }
     if done.checks_refused {
         let err = done.error.unwrap_or_default();
@@ -424,8 +674,11 @@ fn merge_todo_now(
             "merge.failed",
             &mt.url,
             &json!({"todo": mt.t["id"], "head": mt.head, "by": login, "override": over,
-                    "override_red": past_red, "step": "checks", "error": err}),
+                    "override_unmet": named, "override_red": past_red, "step": "checks", "error": err}),
         );
+        if done.approved {
+            return only_approved(&mt, &err);
+        }
         return (
             409,
             json!({"error": err, "waiting": done.req.waiting, "failing": done.req.failing,
@@ -459,25 +712,38 @@ fn merge_todo_now(
         } else {
             Handoff::Auto
         };
-        return record_handoff(app, id, login, &mt, done.via.as_deref(), res);
+        return record_handoff(
+            app,
+            tap,
+            login,
+            &mt,
+            done.via.as_deref(),
+            res,
+            done.approved,
+        );
     }
     let sha = done.sha.unwrap_or_else(|| "unknown".into());
     let mut p =
         json!({"todo": mt.t["id"], "head": mt.head, "by": login, "merged": sha, "override": over});
     auth.put(&mut p);
-    log_event(app, login, "merge.done", &mt.url, &p);
+    log_merged(app, login, &mt, &p);
     if past_red.is_some() {
         record_overridden(app, login, &mt, &done.past_red);
     }
+    let first = if done.approved {
+        "; approved it first"
+    } else {
+        ""
+    };
     let overriding = if past_red.is_some() {
         Some(format!(
-            "overridden by {login} past {}",
-            done.past_red.join(", ")
+            "overridden by {login} past {}{first}",
+            done.req.past(&done.past_red).join(", ")
         ))
     } else {
-        (over && !unmet.is_empty()).then(|| format!("overriding: {}", unmet.join(", ")))
+        (over && !unmet.is_empty()).then(|| format!("overriding: {}{first}", unmet.join(", ")))
     };
-    settle_merged(app, id, login, &mt, &sha, overriding.as_deref(), auth)
+    settle_merged(app, tap, login, &mt, &sha, overriding.as_deref(), auth)
 }
 
 /// A page action a GitHub rate limit held back, waiting for the watch to retry it at the head.
@@ -512,34 +778,22 @@ fn hhmm(l: &Value) -> String {
         .to_string()
 }
 
-/// The id of todo `id`'s card as the page builds it now.
-fn card_now(app: &App, id: &str) -> Option<String> {
-    let store = app.ctx.open_read_only().ok()?;
-    let doc = page::build(&store, clock::now_secs(), Github::Off).ok()?;
-    let subject = format!("todo:{id}");
-    doc["cards"]
-        .as_array()?
-        .iter()
-        .find(|c| c["subject"] == subject.as_str() && c["kind"] == "merge")
-        .and_then(|c| text(c, "id"))
-        .map(str::to_string)
-}
-
 /// Turns an action GitHub's rate limit refused into one the watch retries at `retry_at`, stored on
-/// the todo with who asked, how they were checked and the card they saw; anything else passes
+/// the todo with who asked, how they were checked and what it was for; anything else passes
 /// through. `prev` is the held action being retried. Gives up, logging `merge.failed`, after
 /// `LIMIT_TRIES` tries or once retrying would run past `LIMIT_WINDOW` from the first.
 #[expect(clippy::too_many_arguments, reason = "the action as it was asked")]
 fn hold_if_limited(
     app: &App,
-    id: &str,
+    tap: &Tap<'_>,
     login: &str,
     act: &str,
-    over: bool,
+    over: Option<&[String]>,
     auth: &Auth<'_>,
     prev: Option<&Value>,
     out: Outcome,
 ) -> Outcome {
+    let id = tap.id;
     // A retry runs on the machine's login, so an action of someone else is theirs to tap again.
     if (200..300).contains(&out.0) || crate::records::github::person_apart() {
         return out;
@@ -568,10 +822,6 @@ fn hold_if_limited(
     let zone = Zone::of(&st);
     let head = mt.head.as_str();
     let tid = mt.t["id"].clone();
-    let card = prev
-        .and_then(|p| text(p, "card"))
-        .map(str::to_string)
-        .or_else(|| card_now(app, id));
     if tries > LIMIT_TRIES || retry_at - first > LIMIT_WINDOW {
         let why = format!(
             "GitHub limit: gave up after {tries} {}: {}",
@@ -598,14 +848,17 @@ fn hold_if_limited(
         }
         return (503, json!({"error": why, "rate_limited": true}));
     }
-    let Some(card) = card else { return out };
     let mut held = json!({"action": act, "head": head, "by": login, "auth": auth.stamp,
-                      "passkey": auth.passkey, "override": over, "card": card,
+                      "passkey": auth.passkey, "override": over.is_some(),
                       "at": prev.and_then(|p| p.get("at")).cloned().unwrap_or_else(|| json!(now())),
                       "tried_at": now(), "retry_at": zone.iso(retry_at), "reason": l.reason,
                       "attempts": tries});
+    if let Some(names) = over {
+        held["override_unmet"] = json!(names);
+    }
+    Given::now(&mt).put(&mut held);
     super::broker::hold(&mut held);
-    let set = edit_todo(app, &Actor::User(login.to_string()), id, |t| {
+    let set = edit_shown(app, &Actor::User(login.to_string()), tap, |t| {
         if !todo_open(t) || t["merge"]["head"] != head {
             return false;
         }
@@ -630,8 +883,8 @@ fn hold_if_limited(
     )
 }
 
-/// Retries each held action whose `retry_at` came, as the person asked it: the same card, still
-/// open at the same head, every check the action makes run again before it writes.
+/// Retries each held action whose `retry_at` came, as the person asked it: the same PR, head and
+/// class (`Given`), still open, every check the action makes run again before it writes.
 fn watch_rate_held(app: &App, did: &mut Vec<Value>) {
     let Ok(st) = read(app) else { return };
     let now_s = clock::now_secs();
@@ -679,9 +932,11 @@ fn watch_rate_held(app: &App, did: &mut Vec<Value>) {
             "approve-merge" => &["approve-merge"][..],
             _ => super::broker::APPROVALS,
         };
-        // A merge over red checks is retried only when the person signed that override.
+        // An override is retried only as the person signed it, with the names they confirmed.
         let overridden = l["override"] == true;
-        let signed = |a: &Value| !overridden || a["override"] == true;
+        let signed = |a: &Value| {
+            !overridden || a["override"] == true && a["override_unmet"] == l["override_unmet"]
+        };
         let expect = super::broker::Expect {
             scope: &app.scope,
             kinds,
@@ -717,28 +972,52 @@ fn watch_rate_held(app: &App, did: &mut Vec<Value>) {
             passkey: text(l, "passkey"),
             at: None,
         };
-        let out = match same_card(app, &id, text(l, "card")) {
-            Err(o) => o,
-            Ok(()) => match act {
-                "merge" => merge_todo_now(
+        let names = confirmed(l, "override_unmet").ok().flatten();
+        let kept = merge_todo(&st, &id)
+            .map_err(|(_, o)| py_str(o.get("error")))
+            .and_then(|mt| kept_still(l, &mt))
+            .and_then(|k| {
+                if overridden && names.is_none() {
+                    return Err("the override didn't name what it merges past; tap again".into());
+                }
+                Ok(k)
+            });
+        let kept = match kept {
+            Ok(k) => k,
+            Err(why) => {
+                log_event(
                     app,
-                    &id,
-                    &by,
-                    l["override"] == true,
-                    None,
-                    Some(&head),
-                    &auth,
-                ),
-                "approve-merge" => approve_merge_now(app, &id, &by, Some(&head), &auth),
-                "approve" => approve_todo_now(app, &id, &by, Some(&head), &auth),
-                _ => no(400, "unknown held action"),
-            },
+                    "page",
+                    "merge.failed",
+                    &py_str(m.get("url")),
+                    &json!({"todo": t["id"], "head": head, "by": by, "step": act, "error": why,
+                            "after_rate_limit": true}),
+                );
+                let p = with(l, json!({"failed": why, "tried_at": now()}));
+                edit_todo(app, &page_actor(), &id, |t2| {
+                    obj(&mut t2["merge"]).insert("rate_limited".into(), p);
+                    true
+                });
+                did.push(json!({"todo": t["id"], "failed": why}));
+                continue;
+            }
+        };
+        let tap = Tap {
+            id: &id,
+            bound: Bound::Given(&kept),
+            head: Some(&head),
+        };
+        let over = names.as_deref().filter(|_| overridden);
+        let out = match act {
+            "merge" => merge_todo_now(app, &tap, &by, over, None, &auth),
+            "approve-merge" => approve_merge_now(app, &tap, &by, &[], &auth),
+            "approve" => approve_todo_now(app, &tap, &by, &[], &auth),
+            _ => no(400, "unknown held action"),
         };
         if out.0 == 409 && py_str(out.1.get("error")).contains("already running") {
             continue;
         }
-        let over = l["override"] == true;
-        let out = hold_if_limited(app, &id, &by, act, over, &auth, Some(l), out);
+        let out = hold_if_limited(app, &tap, &by, act, over, &auth, Some(l), out);
         if out.1["rate_limited"] == true && out.0 == 202 {
             did.push(json!({"todo": t["id"], "rate_limited": out.1["retry_at"]}));
             continue;
@@ -792,7 +1071,7 @@ fn stacked_why(base: &str) -> String {
 /// retargets it there. An approval the watch already holds at the head is kept.
 fn hold_stacked(
     app: &App,
-    id: &str,
+    tap: &Tap<'_>,
     login: &str,
     mt: &MergeTodo,
     base: &str,
@@ -802,7 +1081,8 @@ fn hold_stacked(
     let mut fresh = json!({"by": login, "as": gh::gh_login(), "approved_at": now(), "head": head,
                        "reruns": [], "red": [], "via": "watch", "auth": auth});
     super::broker::hold(&mut fresh);
-    let set = edit_todo(app, &Actor::User(login.to_string()), id, |t| {
+    let kept = Given::now(mt);
+    let set = edit_shown(app, &Actor::User(login.to_string()), tap, |t| {
         if t["merge"]["head"] != head.as_str() {
             return false;
         }
@@ -813,6 +1093,7 @@ fn hold_stacked(
             .cloned()
             .unwrap_or(fresh);
         aw["stacked"] = json!(base);
+        kept.put(&mut aw);
         m.insert("awaiting".into(), aw);
         true
     });
@@ -833,15 +1114,17 @@ fn hold_stacked(
 }
 
 /// Records what happened after asking GitHub to merge: queued, auto-merge on, or refused, in which
-/// case the watch merges it once green (the PR is approved by now).
+/// case the watch merges it once green. `approved` when GitHub has the person's approval by now.
 fn record_handoff(
     app: &App,
-    id: &str,
+    tap: &Tap<'_>,
     login: &str,
     mt: &MergeTodo,
     via: Option<&str>,
     res: Handoff,
+    approved: bool,
 ) -> Outcome {
+    let id = tap.id;
     let user = Actor::User(login.to_string());
     let head = mt.head.clone();
     let tid = mt.t["id"].clone();
@@ -868,17 +1151,23 @@ fn record_handoff(
             }
             let mut aw = json!({"by": login, "as": gh::gh_login(), "approved_at": now(), "head": head,
                                 "reruns": [], "red": [], "via": "watch"});
+            let mut given = Given::now(mt);
+            given.over = tap.given_over().to_vec();
+            given.put(&mut aw);
             if let Some(w) = &why {
                 aw["fallback"] = json!(format!("{} refused: {w}", via.unwrap_or_default()));
             }
             super::broker::hold(&mut aw);
-            let set = edit_todo(app, &user, id, |t| {
+            let set = edit_shown(app, &user, tap, |t| {
                 if t["merge"]["head"] != head.as_str() {
                     return false;
                 }
                 obj(&mut t["merge"]).insert("awaiting".into(), aw);
                 true
             });
+            if !set && approved {
+                return only_approved(mt, "the card changed; reload the page");
+            }
             if !set {
                 return no(409, "the card changed while merging; reload the page");
             }
@@ -902,7 +1191,9 @@ fn record_handoff(
             let queued = matches!(res, Handoff::Queued);
             let kind = if queued { "queued" } else { "auto" };
             let mut stamp = json!({"by": login, "at": now(), "head": head, "via": via});
+            Given::now(mt).put(&mut stamp);
             super::broker::hold(&mut stamp);
+            // GitHub holds the merge by now, so the card says so whatever else changed on it.
             edit_todo(app, &user, id, |t| {
                 if t["merge"]["head"] != head.as_str() {
                     return false;
@@ -963,33 +1254,19 @@ fn record_overridden(app: &App, login: &str, mt: &MergeTodo, red: &[String]) {
     }
 }
 
+/// Settles the task of a merge a tap just made. It merged whatever became of the task, so a task
+/// that isn't settled is a warning.
 fn settle_merged(
     app: &App,
-    id: &str,
+    tap: &Tap<'_>,
     login: &str,
     mt: &MergeTodo,
     sha: &str,
     overriding: Option<&str>,
     auth: &Auth<'_>,
 ) -> Outcome {
-    let short: String = sha.chars().take(7).collect();
-    let text = format!(
-        "merged as {short}{}",
-        overriding.map(|o| format!(", {o}")).unwrap_or_default()
-    );
-    match settle(app, login, id, "done", Some(&text), auth.stamp) {
-        Ok((t, line)) => {
-            let mut out = json!({"id": t["id"], "merged": sha});
-            report_task(
-                app,
-                login,
-                &t,
-                &format!("The user merged {} from the page: {line}", mt.url),
-            )
-            .put(&mut out);
-            out["delivered_to_central"] = json!(out["delivered_to"] == "central");
-            (200, out)
-        }
+    match settle_as_merged(app, tap, login, mt, sha, overriding, auth) {
+        Ok(out) => (200, out),
         Err((_, e)) => (
             200,
             json!({"id": mt.t["id"], "merged": sha,
@@ -998,8 +1275,76 @@ fn settle_merged(
     }
 }
 
+fn settle_as_merged(
+    app: &App,
+    tap: &Tap<'_>,
+    login: &str,
+    mt: &MergeTodo,
+    sha: &str,
+    overriding: Option<&str>,
+    auth: &Auth<'_>,
+) -> Result<Value, Outcome> {
+    let short: String = sha.chars().take(7).collect();
+    let text = format!(
+        "merged as {short}{}",
+        overriding.map(|o| format!(", {o}")).unwrap_or_default()
+    );
+    let still = |now: &Seen<'_>| tap.landed(now, mt);
+    let (t, line) = settle(app, login, tap.id, "done", Some(&text), auth.stamp, &still)?;
+    let mut out = json!({"id": t["id"], "merged": sha});
+    report_task(
+        app,
+        login,
+        &t,
+        &format!("The user merged {} from the page: {line}", mt.url),
+    )
+    .put(&mut out);
+    out["delivered_to_central"] = json!(out["delivered_to"] == "central");
+    Ok(out)
+}
+
+/// Settles the task of a merge the watch finds done on GitHub, by its PR and head whatever its card
+/// says now, and logs the merge once it is settled; until then the next pass tries again.
+fn settle_found_merged(
+    app: &App,
+    mt: &MergeTodo,
+    entry: &Value,
+    sha: Option<&str>,
+    more: Value,
+) -> Option<Value> {
+    let by = py_str(entry.get("by"));
+    let id = py_str(mt.t.get("id"));
+    let auth = Auth {
+        stamp: text(entry, "auth").unwrap_or(STEP_UP_AUTH),
+        passkey: None,
+        at: None,
+    };
+    let kept = Given::now(mt);
+    let tap = Tap {
+        id: &id,
+        bound: Bound::Given(&kept),
+        head: None,
+    };
+    let known = sha.unwrap_or("unknown");
+    if let Err((_, e)) = settle_as_merged(app, &tap, &by, mt, known, None, &auth) {
+        let why = py_str(e.get("error"));
+        eprintln!(
+            "podio serve: {} merged, but task {id} isn't settled yet: {why}",
+            mt.url
+        );
+        return None;
+    }
+    let p = with(
+        &json!({"todo": mt.t["id"], "head": mt.head, "by": by, "via": entry.get("via"), "merged": sha}),
+        more,
+    );
+    log_merged(app, "page", mt, &p);
+    Some(json!({"todo": mt.t["id"], "merged": sha}))
+}
+
 /// `POST /approve-merge {todo, head?, card}`: approve at the pinned head and leave the merge to
-/// GitHub (queue, auto-merge) or the watch once checks are green. Never merges on red.
+/// GitHub (queue, auto-merge) or the watch once checks are green. Never merges on red. With
+/// `override_unmet` naming changes requested it approves over them, and isn't queued behind a limit.
 pub(super) fn approve_merge(app: &App, login: &str, body: &Value, su: &StepUp) -> Outcome {
     let Some(id) = id_of(body, "todo") else {
         return no(404, "no such task");
@@ -1008,25 +1353,42 @@ pub(super) fn approve_merge(app: &App, login: &str, body: &Value, su: &StepUp) -
         Ok(h) => h,
         Err(o) => return o,
     };
-    if let Err(o) = same_card(app, &id, text(body, "card")) {
+    let card = match card_named(body) {
+        Ok(c) => c,
+        Err(o) => return o,
+    };
+    let tap = Tap {
+        id: &id,
+        bound: Bound::Card(&card),
+        head: head.as_deref(),
+    };
+    if let Err(o) = tap.still_now(app) {
         return o;
     }
     if let Err(o) = not_rate_held(app, &id) {
         return o;
     }
+    let over = match said_over(body, su) {
+        Ok(o) => o,
+        Err(o) => return o,
+    };
     let auth = Auth::of(su);
-    let out = approve_merge_now(app, &id, login, head.as_deref(), &auth);
-    hold_if_limited(app, &id, login, "approve-merge", false, &auth, None, out)
+    let out = approve_merge_now(app, &tap, login, &over, &auth);
+    if !over.is_empty() {
+        return out;
+    }
+    hold_if_limited(app, &tap, login, "approve-merge", None, &auth, None, out)
 }
 
 fn approve_merge_now(
     app: &App,
-    id: &str,
+    tap: &Tap<'_>,
     login: &str,
-    head: Option<&str>,
+    over: &[String],
     auth: &Auth<'_>,
 ) -> Outcome {
-    let st = match read(app) {
+    let (id, head) = (tap.id, tap.head);
+    let st = match tap.state_now(app) {
         Ok(s) => s,
         Err(o) => return o,
     };
@@ -1076,18 +1438,30 @@ fn approve_merge_now(
     };
     let mut clears = approval_checks(&page_cfg);
     clears.extend(stored_clears(&mt.m));
-    let (status, body) = gh::approve_and_rerun(&mt.url, &mt.head, &me, false, &clears);
+    let still = || tap.may_merge_now(app, &mt);
+    let (status, body) =
+        gh::approve_and_rerun(&mt.url, &mt.head, &me, false, &clears, over, &still);
+    let (status, body) = match text(&body, "unsaid") {
+        Some(why) if status == 200 => (409, json!({"error": why})),
+        _ => (status, body),
+    };
     let mut handed = None;
+    // GitHub would merge past a request it doesn't count that came after these; the watch won't.
+    let over_some = body["over"].as_array().is_some_and(|o| !o.is_empty());
     let stacked = gh::stacked_base(&mt.repo, text(&body, "base"));
     if status == 200 && matches!(stacked, Ok(None)) {
         let (via, _) = gh::merge_via(&mt.repo, text(&body, "base"), &page_cfg);
-        if matches!(via.as_str(), "queue" | "auto-merge") {
+        if !over_some && matches!(via.as_str(), "queue" | "auto-merge") {
             let req = gh::requirements(&mt.url, &mt.head);
             let clears = gh::approval_clears(&mt.url, &req, &stored_clears(&mt.m));
-            let res = match (
-                req.checks.refusal(&clears, true),
-                gh::merge_method(&mt.repo),
-            ) {
+            let unread = |b: &&String| b.starts_with(page::REVIEWS_UNREAD);
+            let late = if req.requests.is_empty() {
+                req.blocked.iter().find(unread).cloned()
+            } else {
+                Some("changes were requested meanwhile".into())
+            };
+            let refused = req.checks.refusal(&clears, true);
+            let res = match (refused.or(late), gh::merge_method(&mt.repo)) {
                 (Some(why), _) => {
                     log_event(
                         app,
@@ -1099,7 +1473,11 @@ fn approve_merge_now(
                     );
                     Handoff::Refused(why)
                 }
-                (None, Ok(flag)) => gh::hand_off(&mt.url, &mt.head, &via, flag),
+                (None, Ok(flag)) => match still() {
+                    Ok(()) => gh::hand_off(&mt.url, &mt.head, &via, flag),
+                    // Kept for the watch only if the card is unchanged, which the write checks.
+                    Err((_, o)) => Handoff::Refused(py_str(o.get("error"))),
+                },
                 (None, Err(e)) => Handoff::Refused(e),
             };
             handed = Some((via, res));
@@ -1114,9 +1492,13 @@ fn approve_merge_now(
         auth.put(&mut p);
         log_event(app, login, "merge.approved", &mt.url, &p);
         if let Handoff::Merged(sha) = res {
-            return settle_merged(app, id, login, &mt, &sha, None, auth);
+            let mut p =
+                json!({"todo": tid, "head": mt.head, "by": login, "merged": sha, "via": via});
+            auth.put(&mut p);
+            log_merged(app, login, &mt, &p);
+            return settle_merged(app, tap, login, &mt, &sha, None, auth);
         }
-        let (status, mut out) = record_handoff(app, id, login, &mt, Some(&via), res);
+        let (status, mut out) = record_handoff(app, tap, login, &mt, Some(&via), res, true);
         for kind in ["queued", "auto"] {
             if out[kind] == true {
                 if let Some(names) = rerun_cleared(app, id, &mt, kind) {
@@ -1140,6 +1522,9 @@ fn approve_merge_now(
     let errors = body["rerun_errors"].as_array().cloned().unwrap_or_default();
     let mut aw = json!({"by": login, "as": me, "approved_at": now(), "head": mt.head,
                         "reruns": body["reruns"], "red": body["red"], "via": "watch", "auth": auth.stamp});
+    let mut given = Given::now(&mt);
+    given.over = serde_json::from_value(body["over"].clone()).unwrap_or_default();
+    given.put(&mut aw);
     if !errors.is_empty() {
         aw["rerun_errors"] = json!(errors);
     }
@@ -1151,7 +1536,12 @@ fn approve_merge_now(
     }
     let user = Actor::User(login.to_string());
     let head = mt.head.clone();
-    let set = edit_todo(app, &user, id, |t| {
+    // The approval is on GitHub by now, whatever became of the card.
+    let mut p =
+        json!({"todo": tid, "head": mt.head, "by": login, "as": me, "already": body["already"]});
+    auth.put(&mut p);
+    log_event(app, login, "merge.approved", &mt.url, &p);
+    let set = edit_shown(app, &user, tap, |t| {
         if t["merge"]["head"] != head.as_str() {
             return false;
         }
@@ -1159,12 +1549,8 @@ fn approve_merge_now(
         true
     });
     if !set {
-        return no(409, "the card changed while approving; reload the page");
+        return only_approved(&mt, "the card changed; reload the page");
     }
-    let mut p =
-        json!({"todo": tid, "head": mt.head, "by": login, "as": me, "already": body["already"]});
-    auth.put(&mut p);
-    log_event(app, login, "merge.approved", &mt.url, &p);
     log_event(
         app,
         login,
@@ -1177,6 +1563,13 @@ fn approve_merge_now(
     if let Some(b) = &stacked {
         out["stacked"] = json!(b);
         out["message"] = json!(format!("approved; {}", stacked_why(b)));
+    }
+    if let Some(by) = body["held_by"].as_array().filter(|b| !b.is_empty()) {
+        let by: Vec<String> = by.iter().map(|l| py_str(Some(l))).collect();
+        out["message"] = json!(format!(
+            "approved over changes requested; GitHub's rules hold the merge until {} approves or the review is dismissed",
+            by.join(", ")
+        ));
     }
     if let Some(e) = &unread {
         out["message"] = json!(format!(
@@ -1200,26 +1593,42 @@ pub(super) fn approve_todo(app: &App, login: &str, body: &Value, su: &StepUp) ->
         Ok(h) => h,
         Err(o) => return o,
     };
-    if let Err(o) = same_card(app, &id, text(body, "card")) {
+    let card = match card_named(body) {
+        Ok(c) => c,
+        Err(o) => return o,
+    };
+    let tap = Tap {
+        id: &id,
+        bound: Bound::Card(&card),
+        head: head.as_deref(),
+    };
+    if let Err(o) = tap.still_now(app) {
         return o;
     }
     if let Err(o) = not_rate_held(app, &id) {
         return o;
     }
+    let over = match said_over(body, su) {
+        Ok(o) => o,
+        Err(o) => return o,
+    };
     let auth = Auth::of(su);
-    let out = approve_todo_now(app, &id, login, head.as_deref(), &auth);
-    hold_if_limited(app, &id, login, "approve", false, &auth, None, out)
+    let out = approve_todo_now(app, &tap, login, &over, &auth);
+    if !over.is_empty() {
+        return out;
+    }
+    hold_if_limited(app, &tap, login, "approve", None, &auth, None, out)
 }
 
 pub(super) fn approve_todo_now(
     app: &App,
-    id: &str,
+    tap: &Tap<'_>,
     login: &str,
-    head: Option<&str>,
+    over: &[String],
     auth: &Auth<'_>,
 ) -> Outcome {
-    let id = id.to_string();
-    let st = match read(app) {
+    let (id, head) = (tap.id.to_string(), tap.head);
+    let st = match tap.state_now(app) {
         Ok(s) => s,
         Err(o) => return o,
     };
@@ -1248,7 +1657,9 @@ pub(super) fn approve_todo_now(
     let Some(busy) = app.claim(&format!("merge:{id}")) else {
         return no(409, "an approval or merge for this task is already running");
     };
-    let (status, body) = gh::approve_and_rerun(&mt.url, &mt.head, &me, false, &[]);
+    let (status, body) = gh::approve_and_rerun(&mt.url, &mt.head, &me, false, &[], over, &|| {
+        tap.still_now(app)
+    });
     drop(busy);
     forget_check(app, &id);
     let tid = mt.t["id"].clone();
@@ -1279,7 +1690,8 @@ pub(super) fn approve_todo_now(
         if already { "already " } else { "" },
         &mt.head[..7]
     );
-    match settle(app, login, &id, "done", Some(&note), auth.stamp) {
+    let still = |now: &Seen<'_>| tap.landed(now, &mt);
+    match settle(app, login, &id, "done", Some(&note), auth.stamp, &still) {
         Ok((t, line)) => {
             let mut out =
                 json!({"id": t["id"], "approved": mt.head, "already": already, "auth": auth.stamp});
@@ -1311,27 +1723,8 @@ pub(super) fn approve_todo_now(
 pub(super) fn batch_card(items: &Value) -> String {
     use sha2::{Digest as _, Sha256};
     let d = Sha256::digest(items.to_string().as_bytes());
-    let hex: String = d.iter().take(16).map(|b| format!("{b:02x}")).collect();
+    let hex: String = d.iter().map(|b| format!("{b:02x}")).collect();
     format!("batch@{hex}")
-}
-
-fn batch_items(items: Option<&Value>) -> Option<Vec<(String, String)>> {
-    let list = items?.as_array()?;
-    if list.is_empty() || list.len() > BATCH_MAX {
-        return None;
-    }
-    list.iter()
-        .map(|x| {
-            let pair = x.as_array().filter(|p| p.len() == 2)?;
-            let id = match &pair[0] {
-                Value::String(s) if !s.is_empty() && s.len() <= 40 => s.clone(),
-                Value::Number(n) if n.is_i64() || n.is_u64() => n.to_string(),
-                _ => return None,
-            };
-            let head = pair[1].as_str().filter(|h| SHA40.is_match(h))?;
-            Some((id, head.to_string()))
-        })
-        .collect()
 }
 
 /// Whether a card still merges when green. `ready` stores `when_green` and `pending` while CI
@@ -1357,16 +1750,22 @@ fn wants_approval(t: Option<&Value>, check: Option<&Value>) -> bool {
         || check.is_some_and(|c| c["needs_approval"] == true)
 }
 
-/// `POST /merge-batch {items: [[todo, head], ...], card}`: each in order, merge it (no override),
-/// or for a card red only until approval, approve it and let the watch merge it once green.
+/// `POST /merge-batch {items: [[todo, head, card], ...], card}`: each in order, merge it (no
+/// override), or for a card red only until approval, approve it and let the watch merge it once
+/// green. An item whose card changed is refused, and the rest go on.
 pub(super) fn merge_batch(app: &App, login: &str, body: &Value, su: &StepUp) -> Outcome {
+    // A page opened before the items named their cards posts pairs: it shows an older list.
+    let pair = |x: &Value| x.as_array().is_some_and(|p| p.len() == 2);
+    if body["items"].as_array().is_some_and(|l| l.iter().any(pair)) {
+        return no(409, "the list changed; reload the page");
+    }
     let Some(items) = batch_items(body.get("items")) else {
         return no(
             400,
-            format!("expected a list of up to {BATCH_MAX} [task id, head sha] pairs"),
+            format!("expected a list of up to {BATCH_MAX} [task id, head sha, card] items"),
         );
     };
-    let mut ids: Vec<&String> = items.iter().map(|(i, _)| i).collect();
+    let mut ids: Vec<&String> = items.iter().map(|(i, _, _)| i).collect();
     ids.sort();
     ids.dedup();
     if ids.len() != items.len() {
@@ -1380,7 +1779,12 @@ pub(super) fn merge_batch(app: &App, login: &str, body: &Value, su: &StepUp) -> 
     }
     let auth = Auth::of(su);
     let mut results = Vec::new();
-    for (id, head) in &items {
+    for (id, head, item_card) in &items {
+        let tap = Tap {
+            id,
+            bound: Bound::Card(item_card),
+            head: Some(head),
+        };
         let st = read(app).ok();
         let t = st.as_ref().and_then(|st| {
             find(st, Collection::Todos, id).map(|i| st.list(Collection::Todos)[i].clone())
@@ -1404,14 +1808,15 @@ pub(super) fn merge_batch(app: &App, login: &str, body: &Value, su: &StepUp) -> 
             Some(check_of(m, &gh::requirements(url, head), &app.scope))
         });
         let approve = wants_approval(t.as_ref(), check.as_ref());
-        let (status, out) = if let Err(o) = not_rate_held(app, id) {
+        let checked = tap.still_now(app).and_then(|()| not_rate_held(app, id));
+        let (status, out) = if let Err(o) = checked {
             o
         } else if approve {
-            let o = approve_merge_now(app, id, login, Some(head), &auth);
-            hold_if_limited(app, id, login, "approve-merge", false, &auth, None, o)
+            let o = approve_merge_now(app, &tap, login, &[], &auth);
+            hold_if_limited(app, &tap, login, "approve-merge", None, &auth, None, o)
         } else {
-            let o = merge_todo_now(app, id, login, false, None, Some(head), &auth);
-            hold_if_limited(app, id, login, "merge", false, &auth, None, o)
+            let o = merge_todo_now(app, &tap, login, None, None, &auth);
+            hold_if_limited(app, &tap, login, "merge", None, &auth, None, o)
         };
         let mut r = json!({"todo": id, "head": head, "status": status,
                            "step": if approve { "approve" } else { "merge" }});
@@ -1420,13 +1825,18 @@ pub(super) fn merge_batch(app: &App, login: &str, body: &Value, su: &StepUp) -> 
                 r[k] = v.clone();
             }
         }
+        // The page's line for an item that didn't merge is its error.
+        if status == 200 && r["merged"].is_null() {
+            r["error"] = r["warning"].clone();
+        }
         results.push(r);
     }
     let logged: Vec<Value> = results
         .iter()
         .map(|r| {
             json!({"todo": r["todo"], "head": r["head"], "step": r["step"], "status": r["status"],
-                   "merged": r.get("merged"), "error": r.get("error"), "skipped": r.get("skipped")})
+                   "merged": r.get("merged"), "approved": r.get("approved"), "error": r.get("error"),
+                   "skipped": r.get("skipped")})
         })
         .collect();
     let mut p = json!({"by": login, "results": logged});
@@ -1445,7 +1855,7 @@ pub(super) fn approve_policy(c: &Value) -> String {
 }
 
 /// Whether the Approve-all bar takes this card: an Approve card GitHub was read for, with no
-/// red or blocked check, no blocking gate and no action queued behind a rate limit.
+/// changes requested, no red or blocked check, no blocking gate and no action queued behind a rate limit.
 pub(super) fn approve_ready(c: &Value) -> bool {
     let m = &c["merge"];
     if c["kind"] != "merge" || !is_set(m.get("approve_only")) || rate_held(m).is_some() {
@@ -1461,7 +1871,9 @@ pub(super) fn approve_ready(c: &Value) -> bool {
 }
 
 pub(super) fn red_or_blocked(check: &Value) -> bool {
-    check["blocked"].as_array().is_some_and(|b| !b.is_empty()) || is_set(check.get("checks_red"))
+    check["blocked"].as_array().is_some_and(|b| !b.is_empty())
+        || is_set(check.get("checks_red"))
+        || is_set(check.get("changes_requested"))
 }
 
 /// The Approve-all bar's id: a digest of its policy and items, so a step-up binds to exactly
@@ -1473,7 +1885,7 @@ pub(super) fn approve_batch_card(policy: &str, items: &Value) -> String {
             .to_string()
             .as_bytes(),
     );
-    let hex: String = d.iter().take(16).map(|b| format!("{b:02x}")).collect();
+    let hex: String = d.iter().map(|b| format!("{b:02x}")).collect();
     format!("approve-batch@{hex}")
 }
 
@@ -1498,7 +1910,7 @@ fn approve_groups(cards: &[Value]) -> Vec<Value> {
         .collect()
 }
 
-fn approve_batch_items(items: Option<&Value>) -> Option<Vec<(String, String, String)>> {
+fn batch_items(items: Option<&Value>) -> Option<Vec<(String, String, String)>> {
     let list = items?.as_array()?;
     if list.is_empty() || list.len() > BATCH_MAX {
         return None;
@@ -1512,7 +1924,9 @@ fn approve_batch_items(items: Option<&Value>) -> Option<Vec<(String, String, Str
                 _ => return None,
             };
             let head = t[1].as_str().filter(|h| SHA40.is_match(h))?;
-            let card = t[2].as_str().filter(|c| !c.is_empty() && c.len() <= 200)?;
+            let card = t[2]
+                .as_str()
+                .filter(|c| !c.is_empty() && c.len() <= actions::CARD_MAX)?;
             Some((id, head.to_string(), card.to_string()))
         })
         .collect()
@@ -1539,6 +1953,8 @@ fn approve_item_ok(app: &App, id: &str, head: &str, policy: &str) -> Result<(), 
     let url = text(m, "url").unwrap_or_default();
     let check = check_of(m, &gh::requirements(url, head), &app.scope);
     if red_or_blocked(&check) {
+        // The card says why from its next draw on.
+        forget_check(app, id);
         let mut why: Vec<String> = Vec::new();
         if let Some(red) = check["checks_red"].as_array().filter(|r| !r.is_empty()) {
             let names: Vec<String> = red.iter().map(|r| py_str(Some(r))).collect();
@@ -1546,6 +1962,9 @@ fn approve_item_ok(app: &App, id: &str, head: &str, policy: &str) -> Result<(), 
         }
         for b in check["blocked"].as_array().into_iter().flatten() {
             why.push(py_str(Some(b)));
+        }
+        if is_set(check.get("changes_requested")) {
+            why.push(gh::OVER_CHANGES.into());
         }
         return Err(no(409, why.join("; ")));
     }
@@ -1556,7 +1975,7 @@ fn approve_item_ok(app: &App, id: &str, head: &str, policy: &str) -> Result<(), 
 /// card in order through the same guarded path as its own Approve button, under one fresh
 /// step-up for this exact list and policy.
 pub(super) fn approve_batch(app: &App, login: &str, body: &Value, su: &StepUp) -> Outcome {
-    let Some(items) = approve_batch_items(body.get("items")) else {
+    let Some(items) = batch_items(body.get("items")) else {
         return no(
             400,
             format!("expected a list of up to {BATCH_MAX} [task id, head sha, card] items"),
@@ -1580,14 +1999,20 @@ pub(super) fn approve_batch(app: &App, login: &str, body: &Value, su: &StepUp) -
     let auth = Auth::of(su);
     let mut results = Vec::new();
     for (id, head, item_card) in &items {
-        let checked = same_card(app, id, Some(item_card))
+        let tap = Tap {
+            id,
+            bound: Bound::Card(item_card),
+            head: Some(head),
+        };
+        let checked = tap
+            .still_now(app)
             .and_then(|()| approve_item_ok(app, id, head, policy))
             .and_then(|()| not_rate_held(app, id));
         let (status, out) = if let Err(o) = checked {
             o
         } else {
-            let o = approve_todo_now(app, id, login, Some(head), &auth);
-            hold_if_limited(app, id, login, "approve", false, &auth, None, o)
+            let o = approve_todo_now(app, &tap, login, &[], &auth);
+            hold_if_limited(app, &tap, login, "approve", None, &auth, None, o)
         };
         let mut r = json!({"todo": id, "head": head, "status": status, "step": "approve"});
         if let Some(o) = out.as_object() {
@@ -1601,7 +2026,8 @@ pub(super) fn approve_batch(app: &App, login: &str, body: &Value, su: &StepUp) -
         .iter()
         .map(|r| {
             json!({"todo": r["todo"], "head": r["head"], "status": r["status"],
-                   "approved": r.get("approved"), "error": r.get("error")})
+                   "approved": r.get("approved"), "error": r.get("error"),
+                   "warning": r.get("warning")})
         })
         .collect();
     let mut p = json!({"by": login, "policy": policy, "results": logged});
@@ -1662,9 +2088,25 @@ pub(super) fn check_of(m: &Value, req: &Req, scope: &str) -> Value {
                 .filter_map(|x| x.as_str().map(str::to_string)),
         );
     }
+    if !req.requests.is_empty() {
+        let named = req.requests.iter().map(page::Request::named);
+        let asked: Vec<String> = [gh::CHANGES.to_string()].into_iter().chain(named).collect();
+        check["changes_requested"] = json!(asked);
+        let by: Vec<&str> = req.requests.iter().map(|r| r.login.as_str()).collect();
+        check["changes_by"] = json!(by);
+        let held = req.held_by(gh::gh_login().as_deref());
+        if !held.is_empty() {
+            check["changes_held"] = json!(held);
+        }
+    }
+    let unmet = req.to_name(head);
+    if !unmet.is_empty() {
+        check["unmet"] = json!(unmet);
+    }
     let red = req.checks.red_names(&clears);
     if !red.is_empty() {
         check["checks_red"] = json!(red);
+        check["past"] = json!(req.past(&red));
     }
     let mut running = req.checks.running.clone();
     running.extend(req.checks.unread.iter().map(|u| format!("{u} (unread)")));
@@ -1675,8 +2117,11 @@ pub(super) fn check_of(m: &Value, req: &Req, scope: &str) -> Value {
         check["needs_approval"] = json!(true);
         let mut until = req.until_approval.clone();
         if owes {
-            until.extend(req.failing.iter().cloned());
-            check["failing"] = json!([]);
+            // The approval answers red checks it clears, never someone's request for changes.
+            let (asked, red): (Vec<_>, Vec<_>) =
+                req.failing.iter().cloned().partition(|f| f == gh::CHANGES);
+            until.extend(red);
+            check["failing"] = json!(asked);
         }
         if !until.is_empty() {
             check["until_approval"] = json!(until);
@@ -1788,7 +2233,7 @@ pub(super) fn add_checks(app: &App, doc: &mut Value, now_s: i64, every: i64, pau
     let ready: Vec<Value> = cards
         .iter()
         .filter(|c| ready_step(c).is_some())
-        .map(|c| json!([c["todo"], c["merge"]["head"]]))
+        .map(|c| json!([c["todo"], c["merge"]["head"], c["id"]]))
         .collect();
     let approve = approve_groups(cards);
     if !bypass.is_empty() {
@@ -1825,8 +2270,7 @@ pub(super) fn ready_step(c: &Value) -> Option<&'static str> {
     {
         return None;
     }
-    if check["blocked"].as_array().is_some_and(|b| !b.is_empty()) || is_set(check.get("checks_red"))
-    {
+    if red_or_blocked(check) {
         return None;
     }
     let gated = c["gates"]
@@ -2148,17 +2592,8 @@ fn watch_held(app: &App, did: &mut Vec<Value>) {
             continue;
         };
         if state == "MERGED" {
-            let sha = ms.sha.clone().unwrap_or_else(|| "unknown".into());
-            let auth = Auth {
-                stamp: text(&q, "auth").unwrap_or(STEP_UP_AUTH),
-                passkey: None,
-                at: None,
-            };
-            settle_merged(app, &id, &by, &mt, &sha, None, &auth);
-            let mut p = json!({"todo": t["id"], "head": mt.head, "by": by, "via": q.get("via"), "merged": ms.sha});
-            p[kind] = json!(true);
-            log_event(app, "page", "merge.done", &mt.url, &p);
-            did.push(json!({"todo": t["id"], "merged": ms.sha}));
+            let more = json!({kind: true});
+            did.extend(settle_found_merged(app, &mt, &q, ms.sha.as_deref(), more));
             continue;
         }
         let same_head = ms.head.as_deref() == q["head"].as_str();
@@ -2167,10 +2602,11 @@ fn watch_held(app: &App, did: &mut Vec<Value>) {
             if let Some(base) = base {
                 unhand_stacked(app, &id, &mt, kind, &q, &base, did);
             } else {
-                did.extend(
-                    nudge_held(app, t, &id, &mt, kind, &q)
+                did.extend(match kept_still(&q, &mt) {
+                    Ok(_) => nudge_held(app, t, &id, &mt, kind, &q)
                         .or_else(|| nudge_blocked(app, t, &id, &mt, kind, &q)),
-                );
+                    Err(why) => let_go(app, &id, &mt, kind, &q, &why),
+                });
             }
             continue;
         }
@@ -2197,16 +2633,9 @@ fn watch_held(app: &App, did: &mut Vec<Value>) {
         } else {
             "auto_off"
         };
-        let qhead = q["head"].clone();
-        edit_todo(app, &page_actor(), &id, |t2| {
-            if !is_set(t2["merge"].get(kind)) {
-                return false;
-            }
-            let mm = obj(&mut t2["merge"]);
-            mm.shift_remove(kind);
-            mm.insert(gone.into(), json!({"at": now(), "why": why, "head": qhead}));
-            true
-        });
+        if !un_hold(app, &id, kind, gone, &why, &q["head"]) {
+            continue;
+        }
         log_event(
             app,
             "page",
@@ -2245,6 +2674,55 @@ fn watch_held(app: &App, did: &mut Vec<Value>) {
     }
 }
 
+/// Takes `kind` (`queued` or `auto`) off a card GitHub no longer holds and says why under `gone`;
+/// false when it wasn't there to take.
+fn un_hold(app: &App, id: &str, kind: &str, gone: &str, why: &str, head: &Value) -> bool {
+    edit_todo(app, &page_actor(), id, |t| {
+        if !is_set(t["merge"].get(kind)) {
+            return false;
+        }
+        let m = obj(&mut t["merge"]);
+        m.shift_remove(kind);
+        m.insert(gone.into(), json!({"at": now(), "why": why, "head": head}));
+        true
+    })
+}
+
+/// A PR GitHub holds on an approval that no longer covers what the card has. GitHub may still merge
+/// the head it was given, but podio does nothing more on that approval: where it would re-run a
+/// check for it, it takes the PR back from GitHub instead, and the card asks again.
+fn let_go(app: &App, id: &str, mt: &MergeTodo, kind: &str, q: &Value, why: &str) -> Option<Value> {
+    if age(&q["at"]) <= AWAIT_SETTLE
+        || !due(format!("{} let go", scoped(app, id)), await_every() * 10)
+    {
+        return None;
+    }
+    let clears = stored_or_repo_clears(mt);
+    let (red, _) = gh::cleared_red(&mt.url, &clears)?;
+    if red.is_empty() {
+        return None;
+    }
+    match gh::withdraw_handoff(&mt.url) {
+        gh::Withdrawn::Off => {}
+        gh::Withdrawn::Merged(_) => return None,
+        gh::Withdrawn::Unknown(e) => {
+            eprintln!("podio serve: can't take {} back from GitHub: {e}", mt.url);
+            return None;
+        }
+    }
+    if !un_hold(app, id, kind, "auto_off", why, &q["head"]) {
+        return None;
+    }
+    log_event(
+        app,
+        "page",
+        "merge.auto_off",
+        &mt.url,
+        &json!({"todo": mt.t["id"], "head": q["head"], "why": why}),
+    );
+    Some(json!({"todo": mt.t["id"], "auto_off": why}))
+}
+
 /// Takes a PR GitHub would merge into a branch other than the default one back from GitHub, and
 /// holds it for the watch like a stacked merge.
 fn unhand_stacked(
@@ -2267,9 +2745,11 @@ fn unhand_stacked(
     let head = q["head"].as_str().unwrap_or(&mt.head).to_string();
     let mut aw = json!({"by": q.get("by"), "as": gh::gh_login(), "approved_at": now(), "head": head,
                     "reruns": [], "red": [], "via": "watch", "auth": q.get("auth"), "stacked": base});
-    // The person's request travels with the merge it was for.
-    if let Some(env) = q.get("envelope") {
-        aw["envelope"] = env.clone();
+    // The person's request travels with the merge it was for, and with what it was given for.
+    for k in ["envelope", "url", "class", "clears"] {
+        if let Some(v) = q.get(k) {
+            aw[k] = v.clone();
+        }
     }
     let set = edit_todo(app, &page_actor(), id, |t| {
         if t["merge"]["head"] != head.as_str() {
@@ -2450,6 +2930,27 @@ pub(super) fn watch_awaiting(app: &App) -> Vec<Value> {
             }
         };
         let req = gh::requirements(&mt.url, &mt.head);
+        if req.pr["state"] == "MERGED" && req.pr["headRefOid"] == mt.head.as_str() {
+            let sha = gh::merge_state(&mt.url).sha;
+            let more = json!({"after_approval": true});
+            did.extend(settle_found_merged(app, &mt, aw, sha.as_deref(), more));
+            continue;
+        }
+        let kept = match kept_still(aw, &mt) {
+            Ok(k) => k,
+            Err(why) => {
+                log_event(
+                    app,
+                    "page",
+                    "merge.failed",
+                    &mt.url,
+                    &json!({"todo": t["id"], "head": mt.head, "by": by, "after_approval": true, "error": why}),
+                );
+                let a = with(aw, json!({"failed": why}));
+                did.push(await_update(app, &id, &url, Some(a), None));
+                continue;
+            }
+        };
         if let Some(b) = req.blocked.iter().find(|b| b.starts_with("head moved")) {
             did.push(await_update(app, &id, &url, None, Some(b)));
             continue;
@@ -2498,6 +2999,32 @@ pub(super) fn watch_awaiting(app: &App) -> Vec<Value> {
                 Ok(None) => {}
             }
         }
+        let req = req.given_over(&kept.over);
+        let new = |r: &&page::Request| !kept.over.contains(&r.id);
+        if let Some(r) = req.requests.iter().find(new) {
+            let why = format!(
+                "{} asked for changes your approval wasn't given over; confirm it again",
+                r.login
+            );
+            log_event(
+                app,
+                "page",
+                "merge.failed",
+                &mt.url,
+                &json!({"todo": t["id"], "head": mt.head, "by": by, "after_approval": true, "error": why}),
+            );
+            let a = with(aw, json!({"failed": why}));
+            did.push(await_update(app, &id, &url, Some(a), None));
+            continue;
+        }
+        // An unread review is no answer: nothing is done on it, and the next pass reads again.
+        if req
+            .blocked
+            .iter()
+            .any(|b| b.starts_with(page::REVIEWS_UNREAD))
+        {
+            continue;
+        }
         let since = age(&aw["approved_at"]);
         if req.ok {
             let auth = Auth {
@@ -2519,7 +3046,12 @@ pub(super) fn watch_awaiting(app: &App) -> Vec<Value> {
                 did.push(await_update(app, &id, &url, Some(a), None));
                 continue;
             }
-            let (status, body) = merge_todo_now(app, &id, &by, false, None, Some(&mt.head), &auth);
+            let tap = Tap {
+                id: &id,
+                bound: Bound::Given(&kept),
+                head: Some(&mt.head),
+            };
+            let (status, body) = merge_todo_now(app, &tap, &by, None, None, &auth);
             if let Some(why) = crate::records::github::fell_back() {
                 eprintln!(
                     "podio serve: merging {} for {by} on this machine's GitHub login: {why}",
@@ -2528,7 +3060,10 @@ pub(super) fn watch_awaiting(app: &App) -> Vec<Value> {
             }
             drop(person);
             let err = py_str(body.get("error"));
-            if status == 409 && err.contains("already running") {
+            // A merge under way, a hold set meanwhile, or an approval alone: the next pass looks again.
+            if status == 409 && (err.contains("already running") || body["held"].is_array())
+                || status == 200 && body["merged"].is_null()
+            {
                 continue;
             }
             if status == 202 {
@@ -2540,23 +3075,15 @@ pub(super) fn watch_awaiting(app: &App) -> Vec<Value> {
                 did.push(json!({"todo": t["id"], key: body.get(key).or(body.get("via"))}));
                 continue;
             }
-            let mut p = json!({"todo": t["id"], "head": mt.head, "by": by, "after_approval": true});
-            if status == 200 {
-                p["merged"] = body["merged"].clone();
-            } else {
-                p["error"] = json!(err);
+            if status != 200 {
+                log_event(
+                    app,
+                    "page",
+                    "merge.failed",
+                    &mt.url,
+                    &json!({"todo": t["id"], "head": mt.head, "by": by, "after_approval": true, "error": err}),
+                );
             }
-            log_event(
-                app,
-                "page",
-                if status == 200 {
-                    "merge.done"
-                } else {
-                    "merge.failed"
-                },
-                &mt.url,
-                &p,
-            );
             if status != 200 && (TRANSIENT.is_match(&err) || limited(&err)) && since <= AWAIT_LIMIT
             {
                 let mut a = with(aw, json!({"last_error": err, "last_try": now()}));
