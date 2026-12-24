@@ -1316,7 +1316,7 @@ const CASES = {
     const a = site.todo("The first one"), b = site.todo("One of many"), copies = many(b, 100);
     await signIn(site, tab);
     let k = 0;
-    site.rewrite = (h) => copies(h).replace(/(data-(?:id|for|card)="todo:\d+@[^"]*)"/g, `$1${k}"`).replaceAll("One of many", k % 2 ? `One of many, ${k}, with so much more to say that its title takes another line of the list and of the card` : `One of many, ${k}`);
+    site.rewrite = (h) => copies(h).replace(/(data-(?:id|for|card)="todo:\d+@[^"]*)"/g, `$1x${k}"`).replaceAll("One of many", k % 2 ? `One of many, ${k}, with so much more to say that its title takes another line of the list and of the card` : `One of many, ${k}`);
     site.answer = (q) => (q.method === "POST" && q.url === "/todo" ? { status: 500, body: { error: "kept by the test" } } : null);
     for (const phone of [false, true]) {
       await tab.size(phone);
@@ -1331,7 +1331,7 @@ const CASES = {
           for (const row of document.querySelectorAll(".uk-session")) {
             const id = row.dataset.id, item = items.get(id), entry = listed.get(id), want = said(row);
             if (want === undefined) continue;
-            if (!item || !entry || said(item) !== want || said(entry) !== want || !id.endsWith(want) || [...item.querySelectorAll("[data-card]")].some((x) => x.dataset.card !== id)) __torn.push(id + " says " + want);
+            if (!item || !entry || said(item) !== want || said(entry) !== want || !id.endsWith("x" + want) || [...item.querySelectorAll("[data-card]")].some((x) => x.dataset.card !== id)) __torn.push(id + " says " + want);
             if (id.endsWith(window.__k)) fresh++;
           }
           __parts.add(fresh);
@@ -1344,7 +1344,7 @@ const CASES = {
       const [x, y] = await tab.at(row(a) + ".querySelector('.row-act')");
       for (let turn = 0; turn < 6; turn++) {
         k++;
-        await tab.ev(`window.__k = "${k}"; window.__since = 0; __parts.clear(); __pressed.length = 0; document.querySelectorAll("#notices button").forEach((e) => e.click()); true`);
+        await tab.ev(`window.__k = "x${k}"; window.__since = 0; __parts.clear(); __pressed.length = 0; document.querySelectorAll("#notices button").forEach((e) => e.click()); true`);
         if (!phone && turn >= 3) {
           await watchPlace(tab, `document.elementFromPoint(${x}, ${y}).closest(".row-act")`);
           await move(tab, x, y);
@@ -1352,7 +1352,7 @@ const CASES = {
         await tab.send("Emulation.setCPUThrottlingRate", { rate: 4 });
         // A press in each of the first parts, on a card's Done and on a row's. It arms the row's, which
         // changes its size, so a turn that watches a button's place has none.
-        if (phone || turn < 3) await tab.ev(`(() => { const parts = new Set(); let n = 0; const see = () => { const now = document.querySelectorAll('.uk-session[data-id$="${k}"]').length; if (now && !parts.has(now) && n < 4) { parts.add(now); n++; __press(n % 2 ? document.querySelector(".detail-item:not([hidden]) button.act[data-action=done]") || document.querySelector(".row-act") : [...document.querySelectorAll(".row-act")].find((e) => { const r = e.getBoundingClientRect(); return r.top > 150 && r.bottom < innerHeight - 100; })); } if (n < 4) setTimeout(see, 0); }; see(); })()`);
+        if (phone || turn < 3) await tab.ev(`(() => { const parts = new Set(); let n = 0; const see = () => { const now = document.querySelectorAll('.uk-session[data-id$="x${k}"]').length; if (now && !parts.has(now) && n < 4) { parts.add(now); n++; __press(n % 2 ? document.querySelector(".detail-item:not([hidden]) button.act[data-action=done]") || document.querySelector(".row-act") : [...document.querySelectorAll(".row-act")].find((e) => { const r = e.getBoundingClientRect(); return r.top > 150 && r.bottom < innerHeight - 100; })); } if (n < 4) setTimeout(see, 0); }; see(); })()`);
         site.podio("note", `turn ${phone} ${turn}`);
         site.podio("todo", "set", String(a), `The first one, turn ${k}`);
         if (!phone && turn >= 3) {
@@ -1361,7 +1361,7 @@ const CASES = {
         } else await tab.until("__pressed.length >= 4 || Date.now() - (window.__since ||= Date.now()) > 6000", "the presses");
         // The mouse that pressed is still there, and the page would wait for it.
         await tab.away();
-        await tab.until(`document.querySelectorAll('.uk-session[data-id$="${k}"]').length > 100`, "every part", 30000);
+        await tab.until(`document.querySelectorAll('.uk-session[data-id$="x${k}"]').length > 100`, "every part", 30000);
         await tab.send("Emulation.setCPUThrottlingRate", { rate: 1 });
         const { torn, parts, pressed } = await tab.ev("({ torn: __torn.slice(0, 5), parts: [...__parts], pressed: __pressed })");
         assert.deepEqual(torn, [], "a card half changed");
@@ -1759,8 +1759,9 @@ const CASES = {
     const [m] = [7, 8].map((k) => site.todo(`Merge o/r#${k}`, "--merge", `https://github.com/o/r/pull/${k}@${HEAD}`));
     await signIn(site, tab);
     let take = 0;
-    // Each take changes what every button says and does, and with it every card's id.
-    const served = (h) => (take ? h.replace(/(data-(?:id|for|card)="[^"]*@[^"]*)"/g, `$1${take}"`)
+    // Each take changes what every button says and does, and with it every card's id. An id ends in hex
+    // digits, so its mark begins with a letter that is none.
+    const served = (h) => (take ? h.replace(/(data-(?:id|for|card)="[^"]*@[^"]*)"/g, `$1x${take}"`)
       .replace(/(<button[^>]*class="[^"]*\b(?:act|row-act)\b[^"]*"[^>]*>(?:<span class="[^"]*__label">)?)([^<]+)/g, `$1Take ${take}: $2`)
       .replace(/data-(confirm|arm)="/g, `data-$1="Take ${take}: `) : h);
     // While `late`, the page is given its old version again and again, as from a server that lags.
@@ -1830,7 +1831,7 @@ const CASES = {
         if (!phone) await tab.away();
         await tab.until(`!${target} || ${target}.dataset.state !== "armed"`, what + ": it isn't armed any more", name === "Merge all" ? 70000 : 9000);
         if (way === "another button") await tab.ev("document.querySelectorAll('[data-state=armed]').forEach((b) => b.blur()), document.activeElement?.blur(), true");
-        await tab.until(`document.querySelectorAll('.uk-session[data-id$="1"]').length >= 5 && !document.querySelector("[data-state=armed]") && !document.querySelector(".batch button.act")?.dataset.arm.startsWith("Tap")`, what + ": the next version", 12000);
+        await tab.until(`document.querySelectorAll('.uk-session[data-id$="x1"]').length >= 5 && !document.querySelector("[data-state=armed]") && !document.querySelector(".batch button.act")?.dataset.arm.startsWith("Tap")`, what + ": the next version", 12000);
         await right(what, target);
       }
     }
