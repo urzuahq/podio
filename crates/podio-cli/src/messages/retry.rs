@@ -158,7 +158,8 @@ pub(super) fn attempt(ctx: &Ctx, job: &Job) -> Tried {
             return Tried::Settled;
         }
     }
-    match deliver::deliver(&job.plan, &format!("{}\n\n{mark}\n", job.text.trim_end())) {
+    let text = crate::outside::message(job.text.trim_end());
+    match deliver::deliver(&job.plan, &format!("{text}\n\n{mark}\n")) {
         Ok(o) if o.delivered => Tried::Landed(o.route),
         Ok(o) => Tried::Failed(o.route, o.error.unwrap_or_default()),
         Err(e) => Tried::Failed(job.plan.route, brief(&e)),

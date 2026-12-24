@@ -20,6 +20,7 @@ use super::auth::{StepUp, STEP_UP_AUTH};
 use super::merge_gh::{self as gh, Handoff, Req, MERGE_URL, SHA40};
 use super::App;
 use crate::machine::security;
+use crate::outside::{quote, quote_all};
 use crate::records::clock;
 use crate::records::common::{is_set, now, obj, py_str, text};
 use crate::records::derive::{todo_open, waits_on};
@@ -738,10 +739,10 @@ fn merge_todo_now(
     let overriding = if past_red.is_some() {
         Some(format!(
             "overridden by {login} past {}{first}",
-            done.req.past(&done.past_red).join(", ")
+            quote_all(&done.req.past(&done.past_red))
         ))
     } else {
-        (over && !unmet.is_empty()).then(|| format!("overriding: {}{first}", unmet.join(", ")))
+        (over && !unmet.is_empty()).then(|| format!("overriding: {}{first}", quote_all(&unmet)))
     };
     settle_merged(app, tap, login, &mt, &sha, overriding.as_deref(), auth)
 }
@@ -1296,7 +1297,8 @@ fn settle_as_merged(
         app,
         login,
         &t,
-        &format!("The user merged {} from the page: {line}", mt.url),
+        &format!("The user merged {} from the page: {line}: {text}", mt.url),
+        false,
     )
     .put(&mut out);
     out["delivered_to_central"] = json!(out["delivered_to"] == "central");
@@ -1701,11 +1703,12 @@ pub(super) fn approve_todo_now(
                 &t,
                 &match auth.stamp.strip_prefix("policy:") {
                     Some(rule) => format!(
-                        "The user's standing rule {rule} approved {}: {line}",
+                        "The user's standing rule {rule} approved {}: {line}: {note}",
                         mt.url
                     ),
-                    None => format!("The user approved {} from the page: {line}", mt.url),
+                    None => format!("The user approved {} from the page: {line}: {note}", mt.url),
                 },
+                auth.stamp.starts_with("policy:"),
             )
             .put(&mut out);
             out["delivered_to_central"] = json!(out["delivered_to"] == "central");
@@ -2436,7 +2439,7 @@ fn tell_late(
     let why = if waits.is_empty() {
         "GitHub gives no reason".to_string()
     } else {
-        format!("it waits on {}", waits.join(", "))
+        format!("it waits on {}", quote_all(waits))
     };
     log_event(
         app,
@@ -2454,6 +2457,7 @@ fn tell_late(
             "FROM: status page · KIND: task · REF: task {id}\n\nThe user approved {}, and it has waited {mins} minutes and still isn't merged: {why}. Find out why and fix it; the user has nothing left to tap. podio keeps trying, and says this once.\n",
             mt.url
         ),
+        by_page: true,
     };
     actions::tell_owner(app, &py_str(held.get("by")), actions::owner_of(t), &note);
     Some(json!({"late": now()}))
@@ -2529,14 +2533,16 @@ fn nudge_held(
         &mt.url,
         &json!({"todo": t["id"], "head": mt.head, "error": why}),
     );
+    let why_said = why.replacen(&names.join(", "), &quote_all(&names), 1);
     let note = Note {
         kind: "fyi",
         reference: format!("task {id}"),
-        summary: format!("{} is approved but can't merge: {why}", mt.url),
+        summary: format!("{} is approved but can't merge: {why_said}", mt.url),
         text: format!(
-            "FROM: status page · KIND: task · REF: task {id}\n\nThe user approved {} and GitHub is set to merge it, but {why}. It is yours to fix: the user has nothing left to tap.\n",
+            "FROM: status page · KIND: task · REF: task {id}\n\nThe user approved {} and GitHub is set to merge it, but {why_said}. It is yours to fix: the user has nothing left to tap.\n",
             mt.url
         ),
+        by_page: true,
     };
     actions::tell_owner(app, &py_str(q.get("by")), actions::owner_of(t), &note);
     Some(json!({"todo": t["id"], "stuck": why}))
@@ -2648,6 +2654,7 @@ fn watch_held(app: &App, did: &mut Vec<Value>) {
             &json!({"todo": t["id"], "head": q["head"], "why": why}),
         );
         if kind == "queued" && state == "OPEN" && same_head {
+            let why = quote(&why);
             let msg = format!(
                 "FROM: status page · KIND: task · REF: task {id}\n\n{} left the merge queue without merging ({why}). Rebase it on its base branch, push, and run `podio ready <pr url>@<new head>` to re-card it. The card is off the user's list until then.\n",
                 mt.url
@@ -2661,6 +2668,7 @@ fn watch_held(app: &App, did: &mut Vec<Value>) {
                     reference: format!("task {id}"),
                     summary: format!("{} left the merge queue: {why}", mt.url),
                     text: msg,
+                    by_page: true,
                 },
             );
         }
@@ -2838,6 +2846,7 @@ fn release_stacked(app: &App, t: &Value, mt: &MergeTodo, by: &str, why: &str) {
         &mt.url,
         &json!({"todo": t["id"], "head": mt.head, "error": why}),
     );
+    let why = quote(why);
     let text = format!(
         "FROM: status page · KIND: task · REF: task {id}\n\n{} was held to merge after its base: {why}. Retarget or rebase it, push, and run `podio ready <pr url>@<new head>` to re-card it.\n",
         mt.url
@@ -2851,6 +2860,7 @@ fn release_stacked(app: &App, t: &Value, mt: &MergeTodo, by: &str, why: &str) {
             reference: format!("task {id}"),
             summary: format!("{} not merged: {why}", mt.url),
             text,
+            by_page: true,
         },
     );
 }

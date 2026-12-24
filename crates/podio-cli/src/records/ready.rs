@@ -211,7 +211,7 @@ pub(super) fn run(a: Args, ctx: &Ctx) -> Res {
     let title = format!(
         "Merge {repo_name}#{}: {}",
         py_str(pr.get("number")),
-        py_str(pr.get("title"))
+        crate::outside::one_line(&py_str(pr.get("title")), 256)
     );
     let (id, merge, recorded) = super::write(ctx, |st, actor| {
         let mut merge = parse_merge(&format!("{url}@{head}"), &probe)?;
