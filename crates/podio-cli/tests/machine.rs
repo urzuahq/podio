@@ -1147,3 +1147,84 @@ fn doctor_runs_a_cell_rather_than_trusting_the_config() {
     h.write(".local/bin/podio", &real);
     assert!(!failed().contains("code mode runs a cell"), "{}", failed());
 }
+
+/// The failed `podio doctor` checks about git's login, run with `GIT_CONFIG_GLOBAL` as `global`.
+fn git_login_failures(h: &Home, global: Option<&Path>) -> Vec<Value> {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_podio"));
+    c.arg("doctor")
+        .env("HOME", &h.0)
+        .env("PODIO_STATE_ROOT", h.0.join("state"))
+        .env_remove("GIT_CONFIG_GLOBAL");
+    if let Some(g) = global {
+        c.env("GIT_CONFIG_GLOBAL", g);
+    }
+    let v = json_of(&c.output().unwrap());
+    let mut failed = v["failed"].as_array().unwrap().clone();
+    failed.retain(|c| c["check"].as_str().unwrap().starts_with("git in "));
+    failed
+}
+
+#[test]
+fn doctor_fails_when_agents_git_would_push_with_another_login() {
+    let h = Home::new();
+    // Neither helper may run: each would leave a mark.
+    h.script("app-helper", "touch \"$HOME/ran\"");
+    h.script(
+        "gh",
+        "case \"$*\" in *git-credential*) touch \"$HOME/ran\" ;; esac",
+    );
+    let app = h.0.join("bin/app-helper").display().to_string();
+    let section = |url: &str, helpers: &[&str]| {
+        let lines: String = helpers
+            .iter()
+            .map(|x| format!("\thelper = {x}\n"))
+            .collect();
+        format!("[credential \"{url}\"]\n{lines}")
+    };
+    let (hub, gist) = ("https://github.com", "https://gist.github.com");
+    let gh = "!/usr/bin/gh auth git-credential";
+    let file = h.write("agents/gitconfig", &section(hub, &[gh]));
+    assert!(
+        git_login_failures(&h, Some(&file)).is_empty(),
+        "nothing is set"
+    );
+
+    let value = format!("{} {app}", file.display());
+    let o = h.podio(&["security", "set", "agent_git", &value]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    for (text, found) in [
+        (section(hub, &[&app]), None),
+        (section(hub, &["", &app]), None),
+        (
+            [section(hub, &["", &app]), section(gist, &["", gh])].concat(),
+            None,
+        ),
+        (section(hub, &["", gh]), Some("gh auth git-credential")),
+        (
+            section(hub, &["", &app, gh]),
+            Some("gh auth git-credential"),
+        ),
+        (section(gist, &["", gh]), Some("no credential helper")),
+        (String::new(), Some("no credential helper")),
+        ("[credential".into(), Some("can't read")),
+    ] {
+        fs::write(&file, &text).unwrap();
+        let failed = git_login_failures(&h, Some(&file));
+        match found {
+            None => assert!(failed.is_empty(), "{text}: {failed:?}"),
+            Some(says) => {
+                assert_eq!(failed.len(), 1, "{text}");
+                let fix = failed[0]["fix"].as_str().unwrap();
+                assert!(fix.contains(says), "{fix}");
+                assert!(fix.contains(&file.display().to_string()), "{fix}");
+            }
+        }
+    }
+
+    // The person's own config, or none named, is theirs to set up.
+    fs::write(&file, section(hub, &["", gh])).unwrap();
+    let own = h.write(".gitconfig", &section(hub, &["", gh]));
+    assert!(git_login_failures(&h, None).is_empty());
+    assert!(git_login_failures(&h, Some(&own)).is_empty());
+    assert!(!h.0.join("ran").exists(), "a helper was run");
+}

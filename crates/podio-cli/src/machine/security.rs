@@ -57,14 +57,16 @@ const SETTINGS: &[(&str, &str, Option<&[&str]>)] = &[
     ("github_reads", "\"user\"", Some(&["user", "app"])),
     ("github_read_token_cmd", "\"\"", None),
     ("notify_tool", "\"\"", None),
+    (super::agent_git::SETTING, "\"\"", None),
 ];
 
 /// Settings that name a command the page's server runs: every change on the page takes a fresh
 /// passkey step-up, clearing one included.
 pub(crate) const COMMANDS: &[&str] = &["github_read_token_cmd", "notify_tool"];
 
-/// Where reads come from, not what is protected: changing it never needs a passkey.
-const NOT_SECURITY: &[&str] = &["github_reads"];
+/// Where reads come from, and what `podio doctor` compares git's config with, not what is
+/// protected: changing one never needs a passkey.
+const NOT_SECURITY: &[&str] = &["github_reads", super::agent_git::SETTING];
 
 fn strictness(key: &str) -> &'static [&'static str] {
     match key {
@@ -223,6 +225,19 @@ fn parse_value(key: &str, value: &str) -> Result<Value> {
             got.sort();
             got.dedup();
             Ok(json!(got))
+        }
+        super::agent_git::SETTING => {
+            let v = if matches!(value, "-" | "none") {
+                ""
+            } else {
+                value.trim()
+            };
+            if v.chars().count() > 1000 || (!v.is_empty() && super::agent_git::parse(v).is_none()) {
+                return Err(format!(
+                    "{key}: </absolute/path/to/the/agents' gitconfig> <the credential helper it should name>, or none"
+                ));
+            }
+            Ok(json!(v))
         }
         k if COMMANDS.contains(&k) => {
             let v = if matches!(value, "-" | "none") {
