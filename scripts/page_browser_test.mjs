@@ -1063,6 +1063,87 @@ const CASES = {
     }
   },
 
+  async "a finger that has scrolled and rests has nothing move under it"(site, tab) {
+    await signIn(site, (site.todo("The first one"), tab));
+    await tab.size(true);
+    const touch = (type, ...at) => tab.send("Input.dispatchTouchEvent", { type, touchPoints: at.map(([x, y], id) => ({ x, y, id })) });
+    const long = "A much longer reason than there was. ".repeat(8);
+    let b, n = 0;
+    const open = async (what) => {
+      b = site.todo(what, ...Array.from({ length: 40 }, (_, i) => ["--step", `Step ${i} to take`]).flat());
+      await tab.ev("sessionStorage.clear()");
+      await tab.go(site.origin + "/#needs");
+      await tab.click(row(b) + ".querySelector('.uk-session__title')");
+      await sleep(1000);
+      assert.ok(await tab.ev("document.querySelector('main').hasAttribute('data-full') && document.querySelector('#detail').scrollHeight > 1200"), "a plain tap opens it, and it is long");
+      await tab.ev(`document.querySelector("#detail").scrollTop = 500; window.__li = [...${item(b)}.querySelectorAll("li")][25]; window.__off = () => __li.getBoundingClientRect().top + document.querySelector("#detail").scrollTop; window.__sent = 0; { const real = window.fetch; window.fetch = (u, o) => { if (o && o.method === "POST") __sent++; return real(u, o); }; } true`);
+      await sleep(500);
+      await tab.ev("window.__was = __off(); true");
+    };
+    const update = () => site.podio("todo", "set", String(b), "--why", `Take ${++n}. ${long}`), came = () => `${item(b)}.textContent.includes("Take ${n}.")`;
+    const scroll = async () => { await touch("touchStart", [200, 600]); await touch("touchMove", [200, 560]); };
+    const quiet = async (what) => assert.deepEqual(await tab.ev("[__sent, document.querySelectorAll('[data-state=armed]').length]"), [0, 0], `${what}: nothing is sent or armed`);
+    for (const rest of [0, 1000, 3000]) {
+      const what = `rests ${rest} ms, then an update`;
+      await open(what);
+      await scroll();
+      await sleep(rest);
+      update();
+      await sleep(2500);
+      assert.ok(!(await tab.ev(came())) && Math.abs(await tab.ev("__off() - __was")) <= 1, `${what}: it moved ${await tab.ev("__off() - __was")} px`);
+      await touch("touchEnd");
+      await tab.until(came(), `${what}: the update, once the finger is gone`, 3000);
+      await quiet(what);
+    }
+    // One that stays: at ten seconds without a sign of it the update comes in.
+    await open("stays");
+    await scroll();
+    const at = Date.now();
+    update();
+    await sleep(8000);
+    assert.ok(!(await tab.ev(came())), "held until then");
+    await tab.until(came(), "the update, with the finger still there", 6000);
+    console.log(`     a finger that stays holds an update for ${((Date.now() - at) / 1000).toFixed(1)} s`);
+    await touch("touchEnd");
+    await quiet("stays");
+    // Of two fingers one goes, and the other still holds.
+    await open("two fingers");
+    await scroll();
+    await touch("touchStart", [200, 560], [300, 300]);
+    await touch("touchEnd", [200, 560]);
+    update();
+    await sleep(2500);
+    assert.ok(!(await tab.ev(came())), "held by the finger that is left");
+    await touch("touchEnd");
+    await tab.until(came(), "the update, once both are gone", 3000);
+    await quiet("two fingers");
+    // The page is put away under it, and its end is never told.
+    await open("put away");
+    await scroll();
+    await tab.ev(`Object.defineProperty(document, "hidden", { value: true, configurable: true }); document.dispatchEvent(new Event("visibilitychange")); delete document.hidden; true`);
+    update();
+    await tab.until(came(), "updates to go on", 4000);
+    await touch("touchEnd");
+    // A flick goes on by itself after the finger, as far and as smoothly with an update on its way.
+    const far = [];
+    for (const busy of [false, true]) {
+      await open(`a flick, ${busy ? "with" : "without"} an update`);
+      await tab.ev(`document.querySelector("#detail").scrollTop = 0; window.__gaps = []; { let last = 0; const f = (t) => { if (last) __gaps.push(t - last); last = t; requestAnimationFrame(f); }; requestAnimationFrame(f); } true`);
+      await sleep(400);
+      if (busy) update();
+      await touch("touchStart", [200, 600]);
+      for (let y = 570; y >= 300; y -= 30) { await touch("touchMove", [200, y]); await sleep(12); }
+      await touch("touchEnd");
+      await sleep(700);
+      far.push(await tab.ev(`document.querySelector("#detail").scrollTop`));
+      assert.ok(await tab.ev("Math.max(...__gaps.slice(-60)) < 120"), `a gap of ${await tab.ev("Math.max(...__gaps.slice(-60))")} ms`);
+      if (busy) await tab.until(came(), "the update, after the flick", 4000);
+      await quiet("a flick");
+    }
+    assert.ok(far[0] > 200 && far[1] > far[0] * 0.8, `it went ${far[1]} px, and ${far[0]} px without an update`);
+    console.log(`     a flick went ${Math.round(far[0])} px, and ${Math.round(far[1])} px with an update on its way`);
+  },
+
   async "a finger whose target is taken out under it isn't thought to be still down"(site, tab) {
     const t = site.todo("The first one");
     await signIn(site, tab);

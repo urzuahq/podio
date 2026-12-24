@@ -361,10 +361,13 @@ const podioHand = (() => {
   // ends so is lost: what comes of it later is refused.
   const LOST_MS = 10000;
   let heardAt = 0;
+  // How many fingers the touch events last said are down; 0 in a browser that sends none.
+  let fingers = 0;
   const release = () => {
     if (!down) return;
     spoil();
     if (finger) finger.up = true;
+    fingers = 0;
     lift();
   };
   const lift = () => {
@@ -443,7 +446,14 @@ const podioHand = (() => {
       if (p.stale || p.was.disabled || !p.was.el.isConnected || !sameAs(p.was, read(p.was.el))) finish(p, null);
     }, 350);
   }
-  for (const ev of ["pointercancel", "lostpointercapture"]) window.addEventListener(ev, (e) => { if (e.isPrimary && press && press.via === "pointer" && (ev === "pointercancel" || !e.buttons)) release(); }, true);
+  for (const ev of ["pointercancel", "lostpointercapture"]) window.addEventListener(ev, (e) => {
+    // The capture also ends after a finger was lifted as it should.
+    if (!down || !e.isPrimary || !press || press.via !== "pointer" || (ev === "lostpointercapture" && e.buttons)) return;
+    // A finger that starts to scroll loses its pointer and stays on the glass: the press is over, and
+    // the touch events say when the finger has gone.
+    if (press.touch && fingers) spoil();
+    else release();
+  }, true);
   window.addEventListener("pointermove", (e) => {
     if (e.pointerType !== "mouse") return;
     if (!mouse || mouse.x !== e.clientX || mouse.y !== e.clientY) mouse = { x: e.clientX, y: e.clientY, since: now() };
@@ -455,6 +465,7 @@ const podioHand = (() => {
   document.documentElement.addEventListener("pointerleave", () => { mouse = null; lookSoon(); });
   const touching = (e) => {
     const t = e.touches[0];
+    fingers = e.touches.length;
     // What a finger is on can be taken out under it, and its end is then told to that node alone.
     if (e.type === "touchstart") for (const end of ["touchend", "touchcancel"]) e.target.addEventListener(end, touching, { once: true, passive: true });
     if (t) {
