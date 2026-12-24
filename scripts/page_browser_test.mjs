@@ -48,7 +48,7 @@ case "$1 $2" in
   "api repos/o/r") echo main ;;
   "pr view") case "$*" in *"--jq .baseRefName"*) echo main ;; *) cat "$d/pr.json" ;; esac ;;
   "pr list") echo '[]' ;;
-  "api -X") case "$*" in *event=APPROVE*) [ -e "$d/on-approve" ] && sh "$d/on-approve" >/dev/null ;; esac; echo '{}' ;;
+  "api -X") case "$*" in *event=APPROVE*) [ -e "$d/on-approve" ] && sh "$d/on-approve" "$*" >/dev/null ;; esac; echo '{}' ;;
   "api --paginate") case "$*" in *rules/branches*) echo '[]' ;; *) exit 1 ;; esac ;;
   *) exit 1 ;;
 esac
@@ -927,7 +927,7 @@ const CASES = {
     const a = site.todo("Accept RFC-5", "--accept", repo.co, "rfc-5", repo.record), b = site.todo("Second task");
     await signIn(site, tab);
     await tab.go(site.origin + "/#needs");
-    await tab.until(`!!${button(a, "accept")} && /@.+:[0-9a-f]{32}:[0-9a-f]{40}$/.test(${item(a)}.dataset.for)`, "an id with a digest and a tip");
+    await tab.until(`!!${button(a, "accept")} && /@.+:[0-9a-f]{64}:[0-9a-f]{40}$/.test(${item(a)}.dataset.for)`, "an id with a digest and a tip");
     await tab.click(row(a) + ".querySelector('.uk-session__title')");
     await sleep(600);
     await tab.click(item(a) + ".querySelector('details.free summary')");
@@ -976,26 +976,50 @@ const CASES = {
     await tab.shot("batch-with-a-changed-card-desktop");
   },
 
-  async "a refusal after GitHub was asked doesn't say nothing was sent"(site, tab) {
+  async "an approval that isn't kept leaves its card open, and says so"(site, tab) {
     site.pr(HEAD, "REVIEW_REQUIRED");
-    site.podio("todo", "add", "Merge o/r#7", "--merge", `https://github.com/o/r/pull/7@${HEAD}`);
-    const m = 1;
+    const [m, n] = [7, 8].map((k) => site.todo(`Merge o/r#${k}`, "--merge", `https://github.com/o/r/pull/${k}@${HEAD}`));
+    // The card's words change as its approval is posted.
     const env = Object.entries(site.env()).map(([k, v]) => `export ${k}='${v}'`).join("\n");
-    writeFileSync(join(site.dir, "gh/on-approve"), `${env}\n'${PODIO}' todo set ${m} --merge https://github.com/o/r/pull/7@${HEAD2}\n`);
+    const reword = (pull, id, to) => writeFileSync(join(site.dir, "gh/on-approve"), `${env}\ncase "$1" in *pulls/${pull}/*) '${PODIO}' todo set ${id} '${to}' ;; esac\n`);
     await signIn(site, tab);
-    await tab.until(`!!${button(m, "approve-merge")}`, "an approve button");
-    await tab.go(site.origin + "/#needs");
-    const b = button(m, "approve-merge");
-    await tab.until(`!!${b} && !${b}.disabled`);
+    const b = button(m, "approve-merge"), result = `${item(m)}.querySelector(".result").textContent`, notice = "document.querySelector('#notices').textContent";
+    await tab.go(site.origin + "/#prs");
+    await tab.until(`!!${b} && !!${button(n, "approve-merge")} && !!document.querySelector(".batch")`, "the approve buttons and Merge all");
+    await tab.click(row(m) + ".querySelector('.uk-session__title')");
+    await tab.away();
+    await tab.until(`!${b}.disabled`);
+    await tab.mark();
     await sleep(600);
+    reword(7, m, "Merge something else");
     await tab.click(b);
     await tab.click(b);
     await tab.away();
-    const said = `${item(m)}.querySelector(".result").textContent`;
-    await tab.until(`${said}.includes("while approving")`, "the refusal");
-    assert.ok(!(await tab.ev(said)).includes("nothing was sent"), await tab.ev(said));
-    assert.ok((await tab.ev(said)).includes("GitHub may already have been asked"), await tab.ev(said));
-    await tab.shot("refused-after-github-was-asked-desktop");
+    await tab.until(`${result}.includes("not kept for merging: the card changed; look again")`, "the warning");
+    await tab.until(`${item(m)}.textContent.includes("Merge something else")`, "the new version");
+    await sleep(1500);
+    assert.ok(await tab.ev(`!${item(m)}.hidden && ${row(m)}.dataset.acted === undefined && ${row(m)}.dataset.gone === undefined && !${b}.disabled`), "the card stays open, and the page on it");
+    assert.ok(await tab.ev(`${result}.includes("look again") && ${notice}.includes("not kept for merging") && !/reload|nothing was sent/i.test(${notice})`), await tab.ev(notice));
+    await tab.same(`todo:${m}`);
+    await tab.shot("approved-but-not-kept-desktop");
+    // The same in a batch: one goes through, the other is approved and stays.
+    reword(8, n, "Merge another thing");
+    const all = "document.querySelector('.batch button.act[data-action=merge-batch]')";
+    await tab.click(all);
+    await tab.click(all);
+    await tab.away();
+    await tab.until(`${notice}.includes("1 of 2 went through")`, "the batch");
+    assert.ok(await tab.ev(`${notice}.includes("#${n}: approved at aaaaaaa on GitHub, but not kept for merging: the card changed; look again")`), await tab.ev(notice));
+    await tab.until(`${row(n)}.textContent.includes("Merge another thing")`);
+    assert.ok(await tab.ev(`${row(n)}.dataset.acted === undefined && !${button(n, "approve-merge")}.disabled`), "the one that isn't kept stays open");
+    // What the page says when a refusal comes after GitHub was asked.
+    site.answer = (q) => (q.url === "/approve-merge" ? { status: 409, body: { error: "the card changed; reload the page", github_asked: true } } : null);
+    await tab.click(row(n) + ".querySelector('.uk-session__title')");
+    await sleep(600);
+    await tab.click(button(n, "approve-merge"));
+    await tab.click(button(n, "approve-merge"));
+    await tab.until(`${item(n)}.querySelector(".result").textContent.includes("GitHub may already have been asked")`);
+    assert.ok(!(await tab.ev(`${item(n)}.querySelector(".result").textContent`)).includes("nothing was sent"));
   },
 
   async "after a slow action, taps on the same spot act on no other card"(site, tab) {

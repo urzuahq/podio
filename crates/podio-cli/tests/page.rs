@@ -188,7 +188,7 @@ fn id_at(card: &Value, at: &str) -> bool {
     let digest = card["id"]
         .as_str()
         .and_then(|id| id.strip_prefix(at)?.strip_prefix(':'));
-    digest.is_some_and(|d| d.len() == 32 && d.bytes().all(|b| b.is_ascii_hexdigit()))
+    digest.is_some_and(|d| d.len() == 64 && d.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 #[test]

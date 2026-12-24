@@ -1,13 +1,13 @@
 //! The Merge card's Request <gate> and Skip <gate> buttons, on podio's gates (`podio gate`).
 
-use podio_state::{Actor, State};
+use podio_state::{Actor, LastEvent, State};
 use serde_json::{json, Value};
 
-use super::actions::{card_named, github_login, id_of, no, Outcome};
+use super::actions::{card_named, github_login, id_of, no, now_seen, writing, Outcome};
 use super::{merge, App};
 use crate::records::common::{py_str, text};
 use crate::records::gate;
-use crate::records::page::Prs;
+use crate::records::page::{Prs, Seen};
 
 /// `POST /gate {todo, gate, action: request|skip, head, card}`.
 pub(super) fn gate(app: &App, login: &str, body: &Value) -> Outcome {
@@ -32,10 +32,11 @@ pub(super) fn gate(app: &App, login: &str, body: &Value) -> Outcome {
         Ok(c) => c,
         Err(o) => return o,
     };
-    let still = |st: &State| {
-        merge::card_in(app, st, &id, &card, Prs::Open).map_err(|(_, o)| py_str(o.get("error")))
+    let shown = |now: &Seen<'_>| merge::card_in(app, now, &id, &card, Prs::Open);
+    let still = |st: &State, last: LastEvent<'_>| {
+        writing(st, last, shown).map_err(|(_, o)| py_str(o.get("error")))
     };
-    if let Err(o) = merge::card_in(app, &st, &id, &card, Prs::Open) {
+    if let Err(o) = now_seen(app, shown) {
         return o;
     }
     let gh_user = github_login(&st.meta, login);

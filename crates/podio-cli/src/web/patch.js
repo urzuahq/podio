@@ -30,7 +30,7 @@ const podioPatch = (() => {
     const d = e.dataset;
     if (d.for || d.id) return e.localName + " " + (d.for || d.id);
     // A button that would do something else is another button, never the same one relabelled.
-    if (d.action) return "act " + [d.action, d.reply, d.gate, d.op, d.free, d.override, d.overrideRed, d.key].join(" ");
+    if (d.action) return "act " + [d.action, d.reply, d.gate, d.op, d.free, d.override, d.overrideRed, d.overrideUnmet, d.key].join(" ");
     if (d.pick) return "pick " + d.pick + " " + d.reply;
     if (d.key) return "key " + d.key;
     if (d.section) return "section " + d.section;

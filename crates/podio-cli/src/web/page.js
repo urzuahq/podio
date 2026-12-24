@@ -905,7 +905,7 @@
     switch (b.dataset.action) {
       case "merge": return b.dataset.overrideRed
         ? ["/merge", { todo, override_red: JSON.parse(b.dataset.overrideRed), head, card }]
-        : ["/merge", { todo, override: !!b.dataset.override, head, card }];
+        : ["/merge", { todo, override: !!b.dataset.override, override_unmet: b.dataset.overrideUnmet ? JSON.parse(b.dataset.overrideUnmet) : undefined, head, card }];
       case "approve-merge": return ["/approve-merge", { todo, head, card }];
       case "approve-todo": return ["/approve", { todo, head, card }];
       case "gate": return ["/gate", { todo, gate: b.dataset.gate, action: b.dataset.op, head, card }];
@@ -919,12 +919,12 @@
   function done(out) {
     if (out.key) return out.to ? "Saved: " + out.to.rule : "Revoked " + out.key;
     if (out.results && out.policy) {
-      return out.results.map((r) => "#" + r.todo + ": " + (r.status === 200 ? (r.already ? "already approved" : "approved at " + String(r.approved).slice(0, 7))
-        : r.status === 202 ? (r.message || "queued") : "not approved: " + itemWhy(r))).join("\n");
+      return out.results.map((r) => "#" + r.todo + ": " + (stopped(r) || (r.status === 200 ? (r.already ? "already approved" : "approved at " + String(r.approved).slice(0, 7))
+        : r.status === 202 ? (r.message || "queued") : "not approved: " + itemWhy(r)))).join("\n");
     }
     if (out.results) {
-      return out.results.map((r) => "#" + r.todo + ": " + (r.merged ? "merged as " + String(r.merged).slice(0, 7)
-        : r.status === 202 ? (r.message || "approved; merges when green") : "not merged: " + itemWhy(r))).join("\n");
+      return out.results.map((r) => "#" + r.todo + ": " + (stopped(r) || (r.merged ? "merged as " + String(r.merged).slice(0, 7)
+        : r.status === 202 ? (r.message || "approved; merges when green") : "not merged: " + itemWhy(r)))).join("\n");
     }
     if (out.queued) return "In the merge queue";
     if (out.auto) return "Auto-merge on";
@@ -1002,26 +1002,32 @@
     const name = NAMES[action] || "Action";
     const extra = [r.out.gate ? "" : r.out.warning, r.out.github_note].filter(Boolean).join("; ");
     const moved = r.status === 409;
-    const msg = r.ok ? done(r.out) + (extra ? " (" + extra + ")" : "") : moved ? lookAgain(r.out.error, r.out.github_asked) : (r.out.error || "Failed.");
-    result.className = "result " + (r.ok ? "ok" : "bad");
-    if (r.ok) acted(b, r.out);
-    if (r.ok && SETTLES.has(action)) setTimeout(() => { advance(b); settle(true); }, 900);
+    const open = r.ok && SETTLES.has(action) && !settles(r.out, r.status);
+    const msg = open && !r.out.merged ? stopped({ ...r.out, status: r.status }).replace(/^./, (c) => c.toUpperCase()) : r.ok ? done(r.out) + (extra ? " (" + extra + ")" : "") : moved ? lookAgain(r.out.error, r.out.github_asked) : (r.out.error || "Failed.");
+    result.className = "result " + (r.ok && !open ? "ok" : "bad");
+    if (r.ok && !open) acted(b, r.out);
+    if (r.ok && !open && SETTLES.has(action)) setTimeout(() => { advance(b); settle(true); }, 900);
     if (r.ok && action === "note" && box) clearBox(box);
-    if (moved) forced.add(cardOf(b));
+    if (moved || open) forced.add(cardOf(b));
     result.textContent = msg;
     // The bar a batch ran from can go with its cards, so what didn't go through stays in the notice.
     const all = r.ok && r.out.results || [], missed = all.filter((x) => !wentThrough(x));
     if (missed.length) notice(name + ": " + (all.length - missed.length) + " of " + all.length + " went through. " + done({ ...r.out, results: missed }).split("\n").join("; "), true);
-    else if (r.ok) notice(name + ": " + msg.split("\n")[0], false, r.out.url);
+    else if (r.ok) notice(name + ": " + msg.split("\n")[0], open, r.out.url);
     else notice(name + " failed: " + msg.split("\n")[0], true);
     enableAll();
     if (r.ok && path === "/security/set") whoami();
-    if (moved) settle(true);
+    if (moved || open) settle(true);
     sync();
   }
   // The page brings the new version itself, so an error's own advice to reload is left out.
   const noReload = (why) => String(why || "").replace(/[;:,.]?\s*(and )?reload\b.*$/, "");
-  const wentThrough = (x) => x.status === 200 || x.status === 202 || !!x.merged;
+  /** Whether an action settled its card. One answered 200 with a warning did something, such as an
+   * approval on GitHub, but its card changed and is still open. */
+  const settles = (out, status) => status === 202 || (status === 200 && !out.warning);
+  /** What an action says that did part of it and left its card open. */
+  const stopped = (x) => (x.status === 200 && x.warning && !x.merged ? itemWhy({ error: x.warning }) : "");
+  const wentThrough = (x) => !!x.merged || settles(x, x.status);
   /** One item of a batch that didn't go through: why, and to look again when its card changed. */
   const itemWhy = (r) => { const why = r.error || "HTTP " + r.status, said = noReload(why); return said === why ? why : said + "; look again"; };
   /** What a refused action says. Whether anything was sent is said only as the server reports it. */
@@ -1897,6 +1903,8 @@
   // Rows held back from a list in use.
   let late = [];
 
+  /** Whether a step makes a button do something else, which a card's id doesn't always show. */
+  const asksElse = (s) => s.do === "attr" && /^data-(override|head|items|sha256|reply)/.test(s.name) && s.on.matches("button.act");
   const real = (s) => s.do !== "keep" && s.do !== "pair";
   function applyLatest() {
     const doc = new DOMParser().parseFromString(latest.html, "text/html"), next = doc.body;
@@ -1946,7 +1954,7 @@
       change: (b, n, steps) => {
         const key = keys.get(b), on = at(b);
         const ok = key !== undefined ? !holding.has(key) : !steps.some(disturbs) && !(on.nodeType === Node.ELEMENT_NODE && inUse(on)) && !shifts(steps);
-        if (ok && b.nodeType === Node.ELEMENT_NODE && b.matches(".detail-item") && steps.some(real)) { changed.push(on); if (b.dataset.for !== n.dataset.for) asked.push(on); }
+        if (ok && b.nodeType === Node.ELEMENT_NODE && b.matches(".detail-item") && steps.some(real)) { changed.push(on); if (b.dataset.for !== n.dataset.for || steps.some(asksElse)) asked.push(on); }
         if (ok && key !== undefined && b.matches(".uk-session") && b.dataset.id !== n.dataset.id) moved.push([b.dataset.id, n.dataset.id]);
         return ok;
       },
@@ -2036,7 +2044,7 @@
   function acted(b, out) {
     const item = b.closest(".detail-item"), keys = item && SETTLES.has(b.dataset.action) ? [subjectOf(item.dataset.for)] : [];
     const scope = ((b.dataset.card || "").match(/^[^~@]+~/) || [""])[0];
-    for (const r of out.results || []) if (wentThrough(r)) keys.push(scope + "todo:" + r.todo);
+    for (const r of out.results || []) if (settles(r, r.status)) keys.push(scope + "todo:" + r.todo);
     for (const key of keys) {
       const on = marks(key), row = on.find((e) => e.matches(".uk-session"));
       if (!row) continue;

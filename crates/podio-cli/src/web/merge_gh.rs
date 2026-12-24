@@ -1143,6 +1143,10 @@ pub(crate) fn withdraw_handoff(url: &str) -> Withdrawn {
 }
 
 /// One merge's outcome: the merge commit, or why not, and what GitHub required.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "separate facts about one merge"
+)]
 #[derive(Debug, Default)]
 pub(super) struct Merged {
     pub sha: Option<String>,
@@ -1157,9 +1161,11 @@ pub(super) struct Merged {
     pub past_red: Vec<String>,
     /// Why the card is no longer the one the page showed: GitHub was not asked to merge.
     pub changed: Option<(u16, Value)>,
+    /// GitHub took the person's approval at the head during this merge.
+    pub approved: bool,
 }
 
-/// Whether the card is still the one the page showed, asked right before each write to GitHub;
+/// Whether the card is still the one the page showed and nothing holds the merge, asked right before each write to GitHub;
 /// its error is the action's answer.
 pub(super) type Still<'a> = &'a dyn Fn() -> Result<(), (u16, Value)>;
 
@@ -1167,19 +1173,20 @@ pub(super) type Still<'a> = &'a dyn Fn() -> Result<(), (u16, Value)>;
 /// and checks only pending, GitHub is asked to merge once they pass. Never while a required check
 /// is red (unless an approval clears it), running, or unreadable, even with `override_`, which asks
 /// GitHub only for the review bypass its rules already grant; and never while the PR's base isn't
-/// the repo's default branch: that returns `stacked`. `past_red` is the one exception: the red
+/// the repo's default branch: that returns `stacked`. `over` names what the override button said is
+/// unmet; anything else unmet now refuses it, and so does naming nothing. `past_red` is the one exception: the red
 /// checks the person confirmed, merged past with `--admin` only while exactly those (or fewer)
 /// are red and none is running or unreadable.
 pub(super) fn run_merge(
     url: &str,
     head: &str,
-    override_: bool,
+    over: Option<&[String]>,
     past_red: Option<&[String]>,
     page: &Map<String, Value>,
     extra_clears: &[String],
     still: Still<'_>,
 ) -> Merged {
-    let override_ = override_ || past_red.is_some();
+    let override_ = over.is_some() || past_red.is_some();
     let req = requirements(url, head);
     let repo = repo_of(url).map(|r| r.0).unwrap_or_default();
     let via = (!override_).then(|| merge_via(&repo, text(&req.pr, "baseRefName"), page).0);
@@ -1222,6 +1229,23 @@ pub(super) fn run_merge(
     if past_red.is_some() {
         out.past_red = req.checks.red_names(&clears);
     }
+    if let Some(named) = over {
+        let unmet = req.unmet();
+        if named.is_empty() {
+            out.error = Some("the card changed; reload the page".into());
+        } else if unmet.iter().any(|u| !named.contains(u)) {
+            out.error = Some(format!(
+                "unmet now: {}; you confirmed only {}; reload the page",
+                unmet.join(", "),
+                named.join(", ")
+            ));
+        }
+        if out.error.is_some() {
+            out.checks_refused = true;
+            out.req = req;
+            return out;
+        }
+    }
     if !req.ok && !override_ && !handoff {
         let parts: Vec<String> = [
             (!req.waiting.is_empty()).then(|| format!("Waiting: {}", req.waiting.join(", "))),
@@ -1234,7 +1258,6 @@ pub(super) fn run_merge(
         out.req = req;
         return out;
     }
-    let mut approved = false;
     if req.pr["reviewDecision"] != "APPROVED" {
         let Some(me) = gh_login() else {
             out.error = Some("cannot tell which GitHub user the server runs as".into());
@@ -1249,7 +1272,7 @@ pub(super) fn run_merge(
                     return out;
                 }
                 let (ok, _, se) = approve_at(&repo, &number, head);
-                approved = ok;
+                out.approved = ok;
                 if !ok {
                     out.error = Some(if se.is_empty() {
                         "approving failed".into()
@@ -1270,14 +1293,8 @@ pub(super) fn run_merge(
             return out;
         }
     };
-    if let Err((status, mut o)) = still() {
-        if approved {
-            o["error"] = json!(format!(
-                "approved but not merged: {}",
-                py_str(o.get("error"))
-            ));
-        }
-        out.changed = Some((status, o));
+    if let Err(o) = still() {
+        out.changed = Some(o);
         out.req = req;
         return out;
     }

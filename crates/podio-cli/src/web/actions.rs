@@ -4,7 +4,7 @@
 
 use std::sync::LazyLock;
 
-use podio_state::{Actor, Collection, State, Store};
+use podio_state::{Actor, Collection, LastEvent, State, Store};
 use regex::Regex;
 use serde_json::{json, Value};
 
@@ -16,12 +16,15 @@ use crate::records::clock;
 use crate::records::common::{is_set, log_change, now, obj, py_str, text};
 use crate::records::derive::{settled, todo_open};
 use crate::records::github::{gh, gh_read, merge_enabled};
-use crate::records::page::{self, Github, Prs};
+use crate::records::page::{self, Github, Prs, Seen};
 use crate::records::{card, config, ratelimit};
 
 pub(super) type Outcome = (u16, Value);
 
 const FREE_MAX: usize = 1000;
+/// The longest card id an action takes: a todo id of 40, a time, two commits and a SHA-256, with
+/// room for a store's own `edited`.
+pub(super) const CARD_MAX: usize = 300;
 
 static HEAD: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[0-9a-f]{40}$").expect("pattern compiles"));
@@ -68,12 +71,12 @@ pub(super) fn card_named(body: &Value) -> Result<String, Outcome> {
 /// still its id. Run on the state a write is about to change, it holds for that write.
 pub(super) fn still_shown(
     app: &App,
-    st: &State,
+    seen: &Seen<'_>,
     subject: &str,
     action: &str,
     shown: &str,
 ) -> Result<Value, Outcome> {
-    let c = page::store_card(st, &app.scope, subject, Prs::Open)
+    let c = card_in(app, seen, subject, Prs::Open)?
         .ok_or_else(|| no(409, "this is no longer a card for you; reload the page"))?;
     if !offers(&c, action) {
         return Err(no(403, format!("this card has no {action} button")));
@@ -88,6 +91,35 @@ pub(super) fn still_shown(
         return Err(changed());
     }
     Ok(c)
+}
+
+/// Runs `f` on the store as it is now and the reviews in it. Not for use inside a write, which
+/// passes its own (`writing`).
+pub(super) fn now_seen<T>(
+    app: &App,
+    f: impl FnOnce(&Seen<'_>) -> Result<T, Outcome>,
+) -> Result<T, Outcome> {
+    let store = app.ctx.open_read_only().map_err(|e| no(500, e))?;
+    let st = store.read().map_err(|e| no(500, e.to_string()))?;
+    writing(&st, &|kind, key| store.last_event(kind, key), f)
+}
+
+/// Runs `f` on a state and the reviews read through `last`: a write's own, from its transaction.
+pub(super) fn writing<T>(st: &State, last: LastEvent<'_>, f: impl FnOnce(&Seen<'_>) -> T) -> T {
+    f(&Seen {
+        st,
+        reviews: &|url| page::review_of(last, url),
+    })
+}
+
+/// The card for `subject`, as the page shows it.
+pub(super) fn card_in(
+    app: &App,
+    seen: &Seen<'_>,
+    subject: &str,
+    prs: Prs,
+) -> Result<Option<Value>, Outcome> {
+    page::store_card(seen, &app.scope, subject, prs).map_err(|e| no(500, e))
 }
 
 pub(super) fn changed() -> Outcome {
@@ -172,7 +204,7 @@ pub(super) fn answer(
         Ok(c) => c,
         Err(o) => return o,
     };
-    if let Err(o) = read(app).and_then(|st| still_shown(app, &st, &subject, "answer", &card)) {
+    if let Err(o) = now_seen(app, |now| still_shown(app, now, &subject, "answer", &card)) {
         return o;
     }
     before_write();
@@ -186,7 +218,7 @@ pub(super) fn answer(
         Err(e) => return no(500, e),
     };
     let actor = Actor::User(login.to_string());
-    let res = store.edit(&actor, |st| {
+    let res = store.edit_reading(&actor, |st, last| {
         let Some(i) = find(st, Collection::Decisions, &id) else {
             return Ok(Err(no(404, "no such decision")));
         };
@@ -198,7 +230,8 @@ pub(super) fn answer(
         if d.get("page") == Some(&Value::Bool(false)) {
             return Ok(Err(no(403, "this decision must be answered in its thread")));
         }
-        if let Err(o) = still_shown(app, st, &subject, "answer", &card) {
+        let still = |now: &Seen<'_>| still_shown(app, now, &subject, "answer", &card);
+        if let Err(o) = writing(st, last, still) {
             return Ok(Err(o));
         }
         let policy = is_set(d.get("policy"));
@@ -311,8 +344,8 @@ pub(super) fn todo(app: &App, login: &str, body: &Value, auth: &str) -> Outcome 
         Ok(c) => c,
         Err(o) => return o,
     };
-    let still = |st: &State| still_shown(app, st, &subject, &action, &card).map(drop);
-    if let Err(o) = read(app).and_then(|st| still(&st)) {
+    let still = |now: &Seen<'_>| still_shown(app, now, &subject, &action, &card).map(drop);
+    if let Err(o) = now_seen(app, still) {
         return o;
     }
     before_write();
@@ -335,18 +368,18 @@ pub(super) fn settle(
     action: &str,
     note: Option<&str>,
     auth: &str,
-    still: &dyn Fn(&State) -> Result<(), Outcome>,
+    still: &dyn Fn(&Seen<'_>) -> Result<(), Outcome>,
 ) -> Result<(Value, String), Outcome> {
     let mut store = open(app)?;
     let actor = Actor::User(login.to_string());
-    let res = store.edit(&actor, |st| {
+    let res = store.edit_reading(&actor, |st, last| {
         let Some(i) = find(st, Collection::Todos, id) else {
             return Ok(Err(no(404, "no such task")));
         };
         if !todo_open(&st.list(Collection::Todos)[i]) {
             return Ok(Err(no(409, "already settled")));
         }
-        if let Err(o) = still(st) {
+        if let Err(o) = writing(st, last, still) {
             return Ok(Err(o));
         }
         let when = now();
@@ -439,7 +472,7 @@ impl AcceptRequest {
         let id = id_of(body, "id").ok_or_else(|| no(400, "bad request"))?;
         let field = |k: &str| text(body, k).unwrap_or_default().to_string();
         let (card, head) = (field("card"), field("head"));
-        if card.is_empty() || card.len() > 200 || !HEAD.is_match(&head) {
+        if card.is_empty() || card.len() > CARD_MAX || !HEAD.is_match(&head) {
             return Err(no(
                 400,
                 "card and head: the card and commit the page showed",
@@ -471,12 +504,12 @@ pub(super) fn accept(app: &App, login: &str, body: &Value, su: &StepUp) -> Outco
         return no(409, "an acceptance for this task is already running");
     };
     let subject = format!("todo:{id}");
-    let still = |st: &State| still_shown(app, st, &subject, "accept", &req.card);
+    let still = |now: &Seen<'_>| still_shown(app, now, &subject, "accept", &req.card);
     let st = match read(app) {
         Ok(st) => st,
         Err(o) => return o,
     };
-    let card = match still(&st) {
+    let card = match now_seen(app, still) {
         Ok(c) => c,
         Err(o) => return o,
     };
@@ -506,7 +539,7 @@ pub(super) fn accept(app: &App, login: &str, body: &Value, su: &StepUp) -> Outco
         decider: &decider,
         day: &day,
         todo_id: id,
-        still: &|| as_text(read(app).and_then(|st| still(&st))),
+        still: &|| as_text(now_seen(app, still)),
     };
     let result = accept::run(acc, &req.head, &by);
     let config = app.forget_accept_check(id);
@@ -549,8 +582,8 @@ pub(super) fn accept(app: &App, login: &str, body: &Value, su: &StepUp) -> Outco
     if let Some(u) = done.url {
         out["url"] = json!(u);
     }
-    let settled = settle(app, login, id, "done", Some(&line), su.auth(), &|st| {
-        still(st).map(drop)
+    let settled = settle(app, login, id, "done", Some(&line), su.auth(), &|now| {
+        still(now).map(drop)
     });
     match settled {
         Ok((t, l)) => {
@@ -589,7 +622,10 @@ impl ApplyRequest {
         let id = id_of(body, "id").ok_or_else(|| no(400, "bad request"))?;
         let field = |k: &str| text(body, k).unwrap_or_default().to_string();
         let (card, sha256, head) = (field("card"), field("sha256"), field("head"));
-        if card.is_empty() || card.len() > 200 || !SHA256.is_match(&sha256) || !HEAD.is_match(&head)
+        if card.is_empty()
+            || card.len() > CARD_MAX
+            || !SHA256.is_match(&sha256)
+            || !HEAD.is_match(&head)
         {
             return Err(no(
                 400,
@@ -638,8 +674,8 @@ pub(super) fn apply(app: &App, login: &str, body: &Value, su: &StepUp) -> Outcom
         Ok(st) => st,
         Err(o) => return o,
     };
-    let still = |st: &State| still_shown(app, st, &subject, "apply", &req.card);
-    let card = match still(&st) {
+    let still = |now: &Seen<'_>| still_shown(app, now, &subject, "apply", &req.card);
+    let card = match now_seen(app, still) {
         Ok(c) => c,
         Err(o) => return o,
     };
@@ -657,9 +693,7 @@ pub(super) fn apply(app: &App, login: &str, body: &Value, su: &StepUp) -> Outcom
     let (id, head, sha256) = (&req.id, &req.head, &req.sha256);
     let ap = &card["apply"];
     let title = py_str(card.get("title"));
-    let result = card::run_apply(ap, &title, id, &by, head, &|| {
-        as_text(read(app).and_then(|st| still(&st)))
-    });
+    let result = card::run_apply(ap, &title, id, &by, head, &|| as_text(now_seen(app, still)));
     app.forget_apply_check(id);
     app.note_try(
         "apply",
@@ -706,8 +740,8 @@ pub(super) fn apply(app: &App, login: &str, body: &Value, su: &StepUp) -> Outcom
             done.repo, done.commit
         ));
     }
-    let settled = settle(app, login, id, "done", Some(&line), su.auth(), &|st| {
-        still(st).map(drop)
+    let settled = settle(app, login, id, "done", Some(&line), su.auth(), &|now| {
+        still(now).map(drop)
     });
     match settled {
         Ok((t, l)) => {
@@ -801,7 +835,11 @@ fn approve_now(app: &App, login: &str, body: &Value, su: &StepUp) -> Outcome {
         Ok(st) => st,
         Err(o) => return o,
     };
-    let facts = page::gate_facts(&st, &subject);
+    let facts = |now: &Seen<'_>| page::gate_facts(now, &subject).map_err(|e| no(500, e));
+    let shown_facts = match now_seen(app, facts) {
+        Ok(f) => f,
+        Err(o) => return o,
+    };
     let card = match gate_card(app, &subject, &shown) {
         Ok(c) => c,
         Err(o) => return o,
@@ -863,8 +901,8 @@ fn approve_now(app: &App, login: &str, body: &Value, su: &StepUp) -> Outcome {
         })
     });
     if !already {
-        match read(app) {
-            Ok(st) if page::gate_facts(&st, &subject) == facts => {}
+        match now_seen(app, facts) {
+            Ok(f) if f == shown_facts => {}
             Ok(_) => return changed(),
             Err(o) => return o,
         }

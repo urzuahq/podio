@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::sync::{LazyLock, OnceLock};
 
-use podio_state::{Actor, Collection, State};
+use podio_state::{Actor, Collection, LastEvent, State};
 use regex::Regex;
 use serde_json::{json, Map, Value};
 
@@ -1148,8 +1148,8 @@ fn skip(
     }
     let mut store = ctx.open().or_else(die)?;
     let head = pr.head;
-    let refused = store.edit(actor, |st| {
-        if let Err(e) = still(st) {
+    let refused = store.edit_reading(actor, |st, last| {
+        if let Err(e) = still(st, last) {
             return Ok(Some(e));
         }
         let i = match pr_index(st, url, actor) {
@@ -1256,9 +1256,9 @@ pub(crate) fn valid_name(name: &str) -> bool {
     NAME.is_match(name)
 }
 
-/// Whether the card a click acts on is still the one the page showed, judged on a state; its
-/// error is why the click is refused.
-pub(crate) type Still<'a> = &'a dyn Fn(&State) -> Result<(), String>;
+/// Whether the card a click acts on is still the one the page showed, judged on a state and the
+/// events beside it; its error is why the click is refused.
+pub(crate) type Still<'a> = &'a dyn Fn(&State, LastEvent<'_>) -> Result<(), String>;
 
 /// The card's Skip button: marks a skippable gate skipped at the head, by `login`.
 pub(crate) fn skip_from_page(
@@ -1349,7 +1349,7 @@ pub(crate) fn request(
     };
     let old = match store.read() {
         Ok(mut st) => {
-            if let Err(e) = still(&st) {
+            if let Err(e) = still(&st, &|kind, key| store.last_event(kind, key)) {
                 return (409, json!({"error": e}));
             }
             match pr_index(&mut st, url, actor) {
@@ -1439,7 +1439,7 @@ pub(super) fn run(a: Args, ctx: &Ctx) -> Res {
         ) else {
             return die("gate skip needs the gate's name and --why");
         };
-        return match skip(ctx, &actor, &url, &sha, name, login, why, &|_| Ok(()))? {
+        return match skip(ctx, &actor, &url, &sha, name, login, why, &|_, _| Ok(()))? {
             Ok(body) => {
                 out(&body);
                 Ok(())
