@@ -29,8 +29,9 @@ pub(crate) enum Look {
     Unknown(String),
 }
 
-/// How many of a thread's latest messages a look reads.
-const LOOK_BACK: &str = "400";
+/// How many of a thread's latest messages a look reads: a few, then, if those don't settle it, more
+/// than a thread is expected to hold.
+const LOOK_BACK: [usize; 2] = [400, 5000];
 
 /// The last line of a delivered message: names it, so a look at the thread can find it.
 pub(crate) fn mark(scope: &str, id: &Value) -> String {
@@ -293,17 +294,28 @@ pub(crate) fn look(plan: &Plan, mark: &str, after: Option<&str>) -> Look {
     if plan.how == "mcp" {
         return Look::Unknown(format!("no ssh route to environment {}", plan.host));
     }
-    let shown = t3(plan, &["show", "--json", "--messages", LOOK_BACK], &[])
-        .and_then(|c| finish(c, "", TIMEOUT));
-    match shown {
-        Ok(Ended::Exit(true, out, _)) => read_thread(&out, mark, after),
-        Ok(Ended::Exit(false, out, err)) => Look::Unknown(why(&out, &err)),
-        Ok(Ended::TimedOut) => Look::Unknown("timed out".into()),
-        Err(e) => Look::Unknown(brief(&e)),
+    let read = |last: usize| {
+        let n = last.to_string();
+        let shown = t3(plan, &["show", "--json", "--messages", &n], &[])
+            .and_then(|c| finish(c, "", TIMEOUT));
+        match shown {
+            Ok(Ended::Exit(true, out, _)) => read_thread(&out, mark, after, last),
+            Ok(Ended::Exit(false, out, err)) => Look::Unknown(why(&out, &err)),
+            Ok(Ended::TimedOut) => Look::Unknown("timed out".into()),
+            Err(e) => Look::Unknown(brief(&e)),
+        }
+    };
+    match read(LOOK_BACK[0]) {
+        Look::Unknown(e) if e == TOO_LONG => read(LOOK_BACK[1]),
+        look => look,
     }
 }
 
-fn read_thread(json: &str, mark: &str, after: Option<&str>) -> Look {
+const TOO_LONG: &str = "the thread has more messages than podio reads";
+
+/// `last`: how many messages were asked for. That many without the mark says nothing about the
+/// ones before them.
+fn read_thread(json: &str, mark: &str, after: Option<&str>, last: usize) -> Look {
     let Ok(v) = serde_json::from_str::<Value>(json.trim()) else {
         return Look::Unknown("t3 thread show printed something podio can't read".into());
     };
@@ -323,8 +335,13 @@ fn read_thread(json: &str, mark: &str, after: Option<&str>) -> Look {
     let started = |r: &str| {
         run("activeRunId") == Some(r) || messages.iter().any(|m| m["runId"].as_str() == Some(r))
     };
+    let missing = if messages.len() >= last {
+        Look::Unknown(TOO_LONG.into())
+    } else {
+        Look::Missing
+    };
     if after.is_some_and(started) {
-        return Look::Missing;
+        return missing;
     }
     let latest = run("latestRunId");
     let queued = match run("activeRunId") {
@@ -332,7 +349,7 @@ fn read_thread(json: &str, mark: &str, after: Option<&str>) -> Look {
         None => latest.filter(|_| v["thread"]["status"] == "queued"),
     };
     // The earlier run stays the one to wait for, or a thread that is always busy would never pass.
-    queued.map_or(Look::Missing, |q| Look::Queued(after.unwrap_or(q).into()))
+    queued.map_or(missing, |q| Look::Queued(after.unwrap_or(q).into()))
 }
 
 /// Why a command failed, on one line.
@@ -488,7 +505,7 @@ mod tests {
             "running",
             vec![said("user", "r2", &format!("hi\n\n{m}\n"))].into(),
         );
-        assert_eq!(read_thread(&landed, &m, None), Look::Landed);
+        assert_eq!(read_thread(&landed, &m, None, 9), Look::Landed);
         let quoted = thread(
             "r2",
             Value::Null,
@@ -500,7 +517,7 @@ mod tests {
             .into(),
         );
         assert_eq!(
-            read_thread(&quoted, &m, None),
+            read_thread(&quoted, &m, None, 9),
             Look::Missing,
             "a quote isn't the message"
         );
@@ -510,21 +527,26 @@ mod tests {
             "running",
             vec![said("user", "r2", "x")].into(),
         );
-        assert_eq!(read_thread(&queued, &m, None), Look::Queued("r3".into()));
+        assert_eq!(read_thread(&queued, &m, None, 9), Look::Queued("r3".into()));
         let held = thread("r3", Value::Null, "queued", Vec::<Value>::new().into());
-        assert_eq!(read_thread(&held, &m, None), Look::Queued("r3".into()));
+        assert_eq!(read_thread(&held, &m, None, 9), Look::Queued("r3".into()));
         let past = thread(
             "r9",
             "r3".into(),
             "running",
             vec![said("user", "r3", "y")].into(),
         );
-        assert_eq!(read_thread(&past, &m, Some("r3")), Look::Missing);
+        assert_eq!(read_thread(&past, &m, Some("r3"), 9), Look::Missing);
         assert_eq!(
-            read_thread(&past, &m, Some("r4")),
+            read_thread(&past, &m, Some("r4"), 9),
             Look::Queued("r4".into())
         );
-        assert!(matches!(read_thread("oops", &m, None), Look::Unknown(_)));
+        assert_eq!(
+            read_thread(&quoted, &m, None, 2),
+            Look::Unknown(TOO_LONG.into()),
+            "a full window leaves older messages unread"
+        );
+        assert!(matches!(read_thread("oops", &m, None, 9), Look::Unknown(_)));
     }
 
     #[test]

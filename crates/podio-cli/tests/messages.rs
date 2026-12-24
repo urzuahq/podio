@@ -799,12 +799,12 @@ mod delivery {
 d="$(dirname "$0")/.."
 if [ "$2" = show ]; then
   latest=r1; [ -e "$d/queue" ] && latest=r2
-  python3 -I - "$d/thread" "$latest" <<'E'
+  python3 -I - "$d/thread" "$latest" "$5" <<'E'
 import json, os, sys
 p = sys.argv[1]
 texts = open(p).read().split("\0")[:-1] if os.path.exists(p) else []
 print(json.dumps({"thread": {"latestRunId": sys.argv[2], "activeRunId": "r1", "status": "running"},
-                  "messages": [{"role": "user", "runId": "r1", "text": t} for t in texts], "error": None}))
+                  "messages": [{"role": "user", "runId": "r1", "text": t} for t in texts][-int(sys.argv[3]):], "error": None}))
 E
   exit
 fi
@@ -930,6 +930,20 @@ exit 1
         assert_eq!(e.arrived(), 1);
         e.wait("not settled", |m| m["delivered"] == true);
         assert_eq!(e.arrived(), 1);
+    }
+
+    #[test]
+    fn a_message_far_back_in_a_busy_thread_is_found() {
+        let e = Env::with_thread();
+        e.flag("down", true);
+        assert_eq!(e.send().status.code(), Some(2));
+        let f = e.root.0.join("thread");
+        let sent = std::fs::read_to_string(&f).unwrap();
+        std::fs::write(&f, format!("{sent}{}", "later\0".repeat(450))).unwrap();
+        e.flag("down", false);
+        let o = e.run("central", &[], &["resend", "1"]);
+        assert_eq!(json_of(&o)["delivered"], true);
+        assert_eq!(e.arrived(), 451, "nothing was sent again");
     }
 
     #[test]

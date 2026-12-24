@@ -20,8 +20,8 @@ use crate::scope::Ctx;
 
 /// How long after the first try podio stops.
 const KEEP_FOR: i64 = 2 * 3600;
-/// Longer than one try can run: a look and a send of up to a minute each, and the store's wait.
-const LEASE: i64 = 300;
+/// Longer than one try can run: two looks and a send of up to a minute each, and the store's wait.
+const LEASE: i64 = 420;
 const LONGEST_GAP: i64 = 900;
 
 /// `normal`, or what a debug build's tests set in `var`.
@@ -317,17 +317,23 @@ fn pass(ctx: &Ctx) -> Result<()> {
         .map(|m| m["id"].clone())
         .collect();
     for id in due {
-        let Some(job) = tx(ctx, &who, |st| take_due(st, &id))? else {
-            continue;
-        };
-        let tried = attempt(ctx, &job);
-        tx(ctx, &who, |st| {
-            let m = find_mut(st, Collection::Messages, &display(Some(&id)), "message")?;
-            settle(m, job.tries, tried, true);
-            Ok(())
-        })?;
+        if let Err(e) = try_one(ctx, &who, &id) {
+            eprintln!("podio: can't retry message {}: {e}", display(Some(&id)));
+        }
     }
     Ok(())
+}
+
+fn try_one(ctx: &Ctx, who: &Actor, id: &Value) -> Result<()> {
+    let Some(job) = tx(ctx, who, |st| take_due(st, id))? else {
+        return Ok(());
+    };
+    let tried = attempt(ctx, &job);
+    tx(ctx, who, |st| {
+        let m = find_mut(st, Collection::Messages, &display(Some(id)), "message")?;
+        settle(m, job.tries, tried, true);
+        Ok(())
+    })
 }
 
 /// Retries this scope's messages for as long as the process runs, once no other process does.
