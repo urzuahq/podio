@@ -607,14 +607,16 @@ const holdPrompt = (tab) => tab.ev(`(() => { window.__gets = window.__ended = 0;
 const confirmPrompt = (tab) => tab.ev("__confirm(), true");
 
 /** Writes down every place `sel` takes on the screen, frame by frame, and each action that is posted. */
-const watchPlace = (tab, sel) => tab.ev(`(() => { const e = ${sel}; window.__e = e; window.__places = [];
+const watchPlace = (tab, sel) => tab.ev(`(() => { const e = ${sel}; window.__e = e; window.__places = []; window.__lifted = Infinity; addEventListener("pointerup", () => { __lifted = performance.now(); }, { capture: true, once: true });
   window.__run = (window.__run || 0) + 1; const run = __run;
-  const look = () => { if (run !== __run) return; if (e.isConnected) { const r = e.getBoundingClientRect(), at = [r.left, r.top]; const last = __places.at(-1); if (!last || last[0] !== at[0] || last[1] !== at[1]) __places.push(at); } requestAnimationFrame(look); };
+  const look = () => { if (run !== __run) return; if (e.isConnected) { const r = e.getBoundingClientRect(), at = [r.left, r.top, performance.now()]; const last = __places.at(-1); if (!last || last[0] !== at[0] || last[1] !== at[1]) __places.push(at); } requestAnimationFrame(look); };
   look();
   if (!window.__posts) { window.__posts = []; const real = window.fetch; window.fetch = (u, o) => { if (o && o.method === "POST" && !window.__other) __posts.push(JSON.parse(o.body).action || String(u)); return real(u, o); }; }
   __posts.length = 0; return true; })()`);
-async function keptPlace(tab, what) {
-  const places = await tab.ev("__places"), [x, y] = places[0];
+/** It stayed where it was: all the time, or only for the 0.7 s after a finger lifted in which another
+ * tap may follow. */
+async function keptPlace(tab, what, tapped = false) {
+  const places = await tab.ev(`__places.filter((p, i) => !i || !${tapped} || p[2] < __lifted + 650)`), [x, y] = places[0];
   for (const [a, b] of places) assert.ok(Math.abs(a - x) <= 1 && Math.abs(b - y) <= 1, `${what}: it moved from ${x},${y} to ${a},${b}`);
 }
 /** A note left on `id` from another tab of the same person. */
@@ -724,7 +726,7 @@ const CASES = {
       await keptPlace(tab, how);
       await touch("touchEnd");
       await actedOnce(tab, id, how);
-      if (how === "on it") await keptPlace(tab, how);
+      if (how === "on it") await keptPlace(tab, how, true);
     }
     // Beside it: the finger rests near Done, then lifts, and only then does the note come in.
     const id = site.todo("Finger beside it"), done = button(id, "done");
