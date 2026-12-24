@@ -22,7 +22,7 @@ pub(crate) fn indented(v: &Value, n: usize) -> String {
 }
 
 pub(super) fn out(v: &Value) {
-    println!("{}", compact(v));
+    println!("{}", crate::outside::json(&compact(v)));
 }
 
 fn write(v: &Value, s: &mut String, indent: Option<usize>, depth: usize) {

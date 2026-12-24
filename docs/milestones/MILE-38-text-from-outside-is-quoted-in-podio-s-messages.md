@@ -20,6 +20,7 @@ A thread acts on a message by its header and by who said it. A check name or a t
 - Outside text in a message is on one line, without control or invisible characters, at most 200 characters, in quotes.
 - Every message passes one last step before delivery: only its first line reads as a header.
 - A message sent in the person's name carries what they tapped or typed, in full, and marks a title or an offered reply as the agent's words.
+- A one-line summary says whose words it shows, and commands print a stored title on one line.
 - What podio says by itself, a failure or a delay, is sent as `kit/page`.
 - Titles and offered replies are one plain line when they are stored.
 
@@ -28,3 +29,4 @@ A thread acts on a message by its header and by who said it. A check name or a t
 > | Date | Change | Class |
 > |---|---|---|
 > | 2026-12-24 | Initial record. | **structural** |
+> | 2026-12-24 | Summaries, command output, look-alike headers and long lists. | additive |

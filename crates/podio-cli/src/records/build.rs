@@ -3,6 +3,7 @@
 
 use std::process::ExitCode;
 
+use crate::outside;
 use podio_state::{Collection, State};
 use serde_json::{json, Value};
 
@@ -424,7 +425,7 @@ fn build(ctx: &Ctx, a: &BuildArgs) -> Res<Value> {
 pub(super) fn run_build(a: &BuildArgs, ctx: &Ctx) -> Res {
     let v = build(ctx, a)?;
     if a.print {
-        println!("{}", crate::messages::indented(&v, 2));
+        println!("{}", outside::json(&crate::messages::indented(&v, 2)));
     } else {
         out(&v);
     }
@@ -534,7 +535,7 @@ pub(super) fn run_pull(a: &PullArgs, ctx: &Ctx) -> Res<ExitCode> {
         .unwrap_or("never");
     println!(
         "pull {scope}: {} (previous pull {previous})",
-        text(&built, "headline").unwrap_or("")
+        outside::line(text(&built, "headline").unwrap_or(""))
     );
     for x in built
         .get("since_last_build")
@@ -542,23 +543,23 @@ pub(super) fn run_pull(a: &PullArgs, ctx: &Ctx) -> Res<ExitCode> {
         .into_iter()
         .flatten()
     {
-        println!("answered: {}", dumps(x));
+        println!("answered: {}", outside::json(&dumps(x)));
     }
     let inbox = strings(&r["inbox"]);
     println!("inbox: {} unread", inbox.len());
     for line in &inbox {
-        println!("  {line}");
+        println!("  {}", outside::line(line));
     }
     let undelivered = strings(&r["undelivered"]);
     println!("owed: {}; undelivered: {}", r["owed"], undelivered.len());
     for line in &undelivered {
-        println!("  {line}");
+        println!("  {}", outside::line(line));
     }
     let trying = strings(&r["delivery_pending"]);
     if !trying.is_empty() {
         println!("delivery pending, podio is still trying: {}", trying.len());
         for line in &trying {
-            println!("  {line}");
+            println!("  {}", outside::line(line));
         }
     }
     let section = |title: String, key: &str| {
@@ -566,7 +567,7 @@ pub(super) fn run_pull(a: &PullArgs, ctx: &Ctx) -> Res<ExitCode> {
         if !lines.is_empty() {
             println!("{title}");
             for line in lines {
-                println!("  {line}");
+                println!("  {}", outside::line(&line));
             }
         }
     };
@@ -585,13 +586,16 @@ pub(super) fn run_pull(a: &PullArgs, ctx: &Ctx) -> Res<ExitCode> {
         "open PRs with no Merge card, by owning domain (tell it; unowned ones are yours to assign):".into(),
         "uncovered",
     );
-    println!("direct: {}", dumps(&r["direct"]));
-    println!("notify: {}", dumps(&json!(notify)));
+    println!("direct: {}", outside::json(&dumps(&r["direct"])));
+    println!("notify: {}", outside::json(&dumps(&json!(notify))));
     for p in strings(built.get("problems").unwrap_or(&Value::Null)) {
-        println!("problem: {p}");
+        println!("problem: {}", outside::line(&p));
     }
     if let Some(why) = &unlogged {
-        println!("problem: notify sent but not logged for the page feed: {why}");
+        println!(
+            "problem: notify sent but not logged for the page feed: {}",
+            outside::line(why)
+        );
     }
     let idle = if status["idle"] == json!(true) {
         let since: String = text(&status, "idle_since")

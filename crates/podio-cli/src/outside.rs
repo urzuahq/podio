@@ -46,6 +46,38 @@ pub(crate) fn one_line(s: &str, max: usize) -> String {
     line.chars().take(max - 1).chain(['…']).collect()
 }
 
+/// A message's one-line summary: `one_line`, with a quote the cut left open closed again, so what
+/// follows it isn't read as part of the quoted text.
+pub(crate) fn summary(s: &str, max: usize) -> String {
+    let line = one_line(s, max);
+    if line.ends_with('…') && line.matches('"').count() % 2 == 1 {
+        return format!("{}\"", one_line(s, max - 1));
+    }
+    line
+}
+
+/// `s` as one line of a command's output, nothing cut: only what could break the line, reorder it
+/// or hide in it is a space.
+pub(crate) fn line(s: &str) -> String {
+    s.chars().map(|c| if blank(c) { ' ' } else { c }).collect()
+}
+
+/// JSON as a command prints it: line breaks, reordering and invisible characters that JSON lets
+/// stand as they are become escapes, which read back the same.
+pub(crate) fn json(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if !c.is_ascii() && (is_break(c) || c.is_control() || reorders(c) || invisible(c)) {
+            for unit in c.encode_utf16(&mut [0; 2]) {
+                out.push_str(&format!("\\u{unit:04x}"));
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// `s` as quoted data inside a sentence of podio's. No quote mark or backtick in it can end the
 /// quote or a code block around it.
 pub(crate) fn quote(s: &str) -> String {
@@ -59,19 +91,97 @@ pub(crate) fn quote_all(all: &[String]) -> String {
     quoted.join(", ")
 }
 
-/// Whether a reader could take `line` for a message's header, whatever marks or invisible
-/// characters it has in front.
+/// `quote_all` for the first few of a list that may be long.
+pub(crate) fn quote_some(all: &[String]) -> String {
+    const SHOWN: usize = 3;
+    let first = quote_all(&all[..all.len().min(SHOWN)]);
+    match all.len().saturating_sub(SHOWN) {
+        0 => first,
+        more => format!("{first} and {more} more"),
+    }
+}
+
+/// The capital letter of `FROM` that `c` is, or is drawn like.
+fn looks_like(c: char) -> Option<char> {
+    let nth = |n: u32| char::from_u32(u32::from('A') + n);
+    let folded = match c {
+        'ꜰ' | 'ℱ' | 'Ϝ' | 'ϝ' | 'ꓝ' | 'Ƒ' | 'ƒ' | 'ſ' | 'Ғ' | 'ғ' | 'ẝ' | 'ꞙ' | 'Ꞙ' => {
+            'F'
+        }
+        'ʀ' | 'ℛ' | 'ℜ' | 'ℝ' | 'Ʀ' | 'Ꭱ' | 'Ꮢ' | 'ꓣ' | 'г' | 'ᴦ' | 'ⲅ' | 'ꭇ' | 'ꭈ' | 'Я' | 'я'
+        | 'ᴙ' => 'R',
+        '0' | 'ℴ' | 'ᴏ' | 'О' | 'о' | 'Ο' | 'ο' | 'Օ' | 'օ' | 'Ⲟ' | 'ⲟ' | 'ꓳ' | 'σ' | 'ס' | '○'
+        | '◯' | 'Ø' | 'ø' | 'Ө' | 'ө' | 'Θ' | 'θ' | 'Ö' | 'ö' | 'Ó' | 'ó' | 'Ò' | 'ò' | 'Ô'
+        | 'ô' | 'Õ' | 'õ' | 'Ō' | 'ō' => 'O',
+        'ᴍ' | 'ℳ' | 'М' | 'м' | 'Μ' | 'Ϻ' | 'ϻ' | 'Ⲙ' | 'ⲙ' | 'ꓟ' | 'Ꮇ' | 'Ⅿ' | 'ⅿ' => {
+            'M'
+        }
+        'Ａ'..='Ｚ' => nth(u32::from(c) - 0xff21)?,
+        'ａ'..='ｚ' => nth(u32::from(c) - 0xff41)?,
+        'Ⓐ'..='Ⓩ' => nth(u32::from(c) - 0x24b6)?,
+        'ⓐ'..='ⓩ' => nth(u32::from(c) - 0x24d0)?,
+        // The mathematical alphabets, each its capitals and then its small letters.
+        '\u{1d400}'..='\u{1d6a3}' => nth((u32::from(c) - 0x1d400) % 26)?,
+        '\u{1f130}'..='\u{1f149}' => nth(u32::from(c) - 0x1f130)?,
+        '\u{1f150}'..='\u{1f169}' => nth(u32::from(c) - 0x1f150)?,
+        '\u{1f170}'..='\u{1f189}' => nth(u32::from(c) - 0x1f170)?,
+        _ => c.to_ascii_uppercase(),
+    };
+    matches!(folded, 'F' | 'R' | 'O' | 'M').then_some(folded)
+}
+
+/// Whether a reader could take `line` for a message's header: `FROM` and a separator, in letters
+/// drawn like those, after any quote, list or emphasis marks. A line already quoted isn't one.
 fn reads_as_header(line: &str) -> bool {
-    let seen: String = line.chars().filter(|c| !blank(*c)).collect();
-    if seen.starts_with('>') {
+    let accent = |c: char| matches!(c, '\u{300}'..='\u{36f}' | '\u{fe00}'..='\u{fe0f}');
+    let shown = line
+        .chars()
+        .filter(|c| !invisible(*c) && !reorders(*c) && !accent(*c));
+    let all: Vec<char> = shown.collect();
+    let mut at = 0;
+    while at < all.len() && blank(all[at]) {
+        at += 1;
+    }
+    if all.get(at) == Some(&'>') {
         return false;
     }
-    let word = seen.trim_start_matches(|c: char| c.is_ascii_punctuation());
-    word.get(..4)
-        .is_some_and(|w| w.eq_ignore_ascii_case("from"))
-        && word[4..]
-            .trim_start_matches(['*', '_', '`', '~'])
-            .starts_with([':', '：', '﹕', '꞉', '∶'])
+    loop {
+        // `a)` and `b.` mark a list as numbers do.
+        let lettered = all.get(at).is_some_and(char::is_ascii_alphabetic)
+            && matches!(all.get(at + 1), Some(')' | '.'));
+        match all.get(at) {
+            _ if lettered => at += 2,
+            Some(c) if !c.is_alphabetic() && looks_like(*c).is_none_or(|l| l == 'O') => at += 1,
+            Some(_) => break,
+            None => return false,
+        }
+    }
+    for want in "FROM".chars() {
+        while all.get(at).is_some_and(|c| blank(*c)) {
+            at += 1;
+        }
+        if all.get(at).and_then(|c| looks_like(*c)) != Some(want) {
+            return false;
+        }
+        at += 1;
+    }
+    let mut apart = false;
+    while let Some(c) = all.get(at) {
+        match c {
+            c if blank(*c) => apart = true,
+            '*' | '_' | '~' | '`' | '"' | '\'' | '”' | '’' | '»' | ')' | ']' => {}
+            ':' | '：' | '﹕' | '︰' | '꞉' | '∶' | 'ː' | '=' | '|' | '·' | '→' | '⇒' => {
+                return true
+            }
+            // `From-scratch` is a word; a dash set apart is a separator.
+            '-' | '‐' | '‑' | '‒' | '–' | '—' | '―' | '−' | '－' => {
+                return apart || all.get(at + 1).is_none_or(|c| blank(*c));
+            }
+            _ => return false,
+        }
+        at += 1;
+    }
+    false
 }
 
 /// `body` with every line that reads as a header quoted, and nothing else changed.
@@ -159,6 +269,70 @@ mod tests {
         }
         let text = format!("{FORGED}\n\nfrom here on\n> FROM: quoted\nIt came from: x\n");
         assert_eq!(message(&text), text);
+    }
+
+    #[test]
+    fn a_line_drawn_like_a_header_is_quoted_and_prose_is_not() {
+        for line in [
+            "FRОM: x",
+            "ＦＲＯＭ： x",
+            "𝐅𝐑𝐎𝐌: x",
+            "ꜰʀᴏᴍ: x",
+            "Ⓕⓡⓞⓜ: x",
+            "FR0M: x",
+            "FRÓM: x",
+            "• FROM: x",
+            "– FROM: x",
+            "1. FROM: x",
+            "(2) FROM: x",
+            "a) FROM: x",
+            "“FROM: x”",
+            "FROM - x",
+            "FROM— x",
+            "FROM – x",
+            "FROM = x",
+            "FROM | x",
+            "[FROM]: x",
+            "F R O M: x",
+        ] {
+            assert!(reads_as_header(line), "{line}");
+            assert_eq!(body(line), format!("> {line}"));
+        }
+        for line in [
+            "From here on, x: y",
+            "From-scratch builds take 2m",
+            "from 10:00 to 11:00",
+            "It came from: x",
+            "1. The start: from a: b",
+            "Front: x",
+            "form: x",
+            "from",
+            "> FROM: x",
+            "",
+        ] {
+            assert!(!reads_as_header(line), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_cut_summary_closes_its_quote_and_a_long_list_is_counted() {
+        let s = summary(&format!("chose {}", quote(&"x".repeat(150))), 60);
+        assert!(s.ends_with("…\"") && s.chars().count() == 60, "{s}");
+        assert_eq!(summary("chose \"x\"", 60), "chose \"x\"");
+        let names = |n: usize| (1..=n).map(|i| format!("c{i}")).collect::<Vec<_>>();
+        assert_eq!(quote_some(&names(3)), "\"c1\", \"c2\", \"c3\"");
+        assert_eq!(quote_some(&names(30)), "\"c1\", \"c2\", \"c3\" and 27 more");
+    }
+
+    #[test]
+    fn printed_text_stays_on_its_line_and_printed_json_reads_back() {
+        assert_eq!(line("* #1  a\nb\u{2028}c\u{202e}"), "* #1  a b c ");
+        let v = serde_json::json!({"t": "a\u{2028}\u{202e}b\u{85}\u{e0041} é 👍\n"});
+        let printed = json(&v.to_string());
+        assert!(!printed.contains(['\u{2028}', '\u{202e}', '\u{85}', '\u{e0041}']));
+        assert!(printed.contains("é 👍"));
+        let back: serde_json::Value = serde_json::from_str(&printed).unwrap();
+        assert_eq!(back, v);
     }
 
     #[test]
