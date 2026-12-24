@@ -11213,11 +11213,9 @@ fn text_from_github_is_quoted_in_what_the_watch_says() {
                 kept["over"] = json!(["PRR_1"]);
             }
             "gh error" => {
-                kind = "auto";
-                auto_state(&e, true, false);
                 // gh's last line is what podio keeps of an error.
                 let said = evil.trim_end_matches('x').replace('\n', "\r");
-                limit(&e, "pr+view", &said, "");
+                limit(&e, "pr+merge", &said, "");
             }
             "clearing check" => {
                 kind = "auto";
@@ -11238,7 +11236,10 @@ fn text_from_github_is_quoted_in_what_the_watch_says() {
         extra[kind] = kept;
         merge_todo(&e, 7, HEAD, "standard", &extra);
         let _s = e.serve_with(Stdio::inherit(), &[("PODIO_MERGE_WATCH_EVERY", "1")]);
-        let sent = || e.messages().iter().any(|m| m["delivered"] == true) && !e.inbox().is_empty();
+        let sent = || {
+            let all = e.messages();
+            !all.is_empty() && all.iter().all(|m| m["delivered"] == true)
+        };
         assert!(eventually(sent), "{what}: {:?}", todo_of(&e, 1));
         assert_quoted(&e, what, "kit/page");
         let t = e.messages()[0]["text"].as_str().unwrap().to_string();
@@ -11436,5 +11437,157 @@ fn commands_print_a_title_stored_with_line_breaks_on_one_line() {
             .split(['\n', '\u{2028}'])
             .filter(|l| l.starts_with("FROM"));
         assert_eq!(forged.count(), 0, "{args:?}: {text}");
+    }
+}
+
+#[test]
+fn an_approval_that_fails_later_tells_its_owner_and_central_once() {
+    if windowless() {
+        return;
+    }
+    let e = Env::new();
+    e.thread("central", "central", "here");
+    e.thread("api", "domain", "here");
+    github_pr(&e, HEAD, "APPROVED", false);
+    let kept = json!({"by": ME, "head": HEAD, "approved_at": utc_ago(0), "via": "watch",
+        "url": PR7, "class": "routine", "clears": []});
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({"awaiting": kept}));
+    let env = [("PODIO_MERGE_WATCH_EVERY", "1"), ("PODIO_RETRY_EVERY", "1")];
+    let arrived = || {
+        let all = e.messages();
+        all.len() == 2 && all.iter().all(|m| m["delivered"] == true)
+    };
+    {
+        let _one = e.serve_with(Stdio::inherit(), &env);
+        let _two = e.serve_with(Stdio::inherit(), &env);
+        assert!(eventually(arrived), "{:?}", e.messages());
+    }
+    let _again = e.serve_with(Stdio::inherit(), &env);
+    std::thread::sleep(Duration::from_secs(3));
+    let all = e.messages();
+    let to: Vec<&str> = all.iter().map(|m| m["to"].as_str().unwrap()).collect();
+    assert_eq!(to, ["api", "central"], "{all:?}");
+    let failed = &todo_of(&e, id)["merge"]["awaiting"]["failed"];
+    let why = failed.as_str().unwrap();
+    assert!(
+        all.iter().all(|m| m["text"].to_string().contains(why)),
+        "{all:?}"
+    );
+}
+
+#[test]
+fn an_approval_its_owner_re_pinned_is_one_line_in_centrals_inbox() {
+    if windowless() {
+        return;
+    }
+    let e = Env::new();
+    e.thread("central", "central", "here");
+    e.thread("api", "domain", "here");
+    let new = "b".repeat(40);
+    github_pr(&e, &new, "REVIEW_REQUIRED", false);
+    let at = utc_ago(0);
+    let reset = json!({"by": ME, "head": HEAD, "approved_at": at, "at": at});
+    merge_todo(&e, 7, &new, "standard", &json!({"reset": reset}));
+    let env = [("PODIO_MERGE_WATCH_EVERY", "1"), ("PODIO_RETRY_EVERY", "1")];
+    let _s = e.serve_with(Stdio::inherit(), &env);
+    assert!(eventually(|| !e.inbox().is_empty()));
+    std::thread::sleep(Duration::from_secs(3));
+    let lines = e.inbox();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("a new version replaced"), "{lines:?}");
+    assert!(e.messages().is_empty(), "{:?}", e.messages());
+}
+
+#[test]
+fn a_message_its_owner_never_gets_is_central_s_to_relay_once() {
+    if windowless() {
+        return;
+    }
+    for lost in ["gone", "renamed", "both"] {
+        let e = Env::new();
+        e.thread("central", "central", "here");
+        e.thread("api", "domain", "here");
+        github_pr(&e, HEAD, "APPROVED", false);
+        let kept = json!({"by": ME, "head": HEAD, "approved_at": utc_ago(0), "via": "watch",
+            "url": PR7, "class": "routine", "clears": []});
+        merge_todo(&e, 7, HEAD, "standard", &json!({"awaiting": kept}));
+        fs::write(e.dir.join("gh/t3.fail-t-api"), "").unwrap();
+        if lost == "both" {
+            fs::write(e.dir.join("gh/t3.fail"), "").unwrap();
+        }
+        // The slow retry leaves time to rename the thread before the first try.
+        let every = if lost == "renamed" { "4" } else { "1" };
+        let env = [
+            ("PODIO_MERGE_WATCH_EVERY", "1"),
+            ("PODIO_RETRY_EVERY", every),
+        ];
+        let _s = e.serve_with(Stdio::inherit(), &env);
+        if lost == "renamed" {
+            assert!(eventually(|| !e.messages().is_empty()));
+            e.edit(|st| {
+                let ts = st.list_mut(Collection::Threads);
+                ts.iter_mut().find(|t| t["name"] == "api").unwrap()["name"] = json!("api2");
+            });
+        }
+        let relays = |all: &[Value]| {
+            let relay = |m: &&Value| m["text"].to_string().contains("podio couldn't deliver");
+            all.iter().filter(relay).count()
+        };
+        let asked = || {
+            let inbox = e.state().list(Collection::Inbox).to_vec();
+            if lost == "both" {
+                relays(&inbox)
+            } else {
+                relays(&e.messages())
+            }
+        };
+        assert!(eventually(|| asked() > 0), "{lost}: {:?}", e.messages());
+        std::thread::sleep(Duration::from_secs(3));
+        assert_eq!(asked(), 1, "{lost}: {:?}", e.messages());
+        if lost == "both" {
+            assert_eq!(
+                e.inbox().len(),
+                2,
+                "central's own and the relay: {:?}",
+                e.inbox()
+            );
+        }
+    }
+}
+
+#[test]
+fn an_approval_outlives_github_not_answering() {
+    if windowless() {
+        return;
+    }
+    for (call, what) in [("pr+view", "read"), ("pr+merge", "merge")] {
+        let e = Env::new();
+        e.thread("central", "central", "here");
+        e.thread("api", "domain", "here");
+        github_pr(&e, HEAD, "APPROVED", true);
+        let kept = json!({"by": ME, "head": HEAD, "approved_at": utc_ago(1), "via": "watch",
+            "url": PR7, "class": "standard", "clears": []});
+        let id = merge_todo(&e, 7, HEAD, "standard", &json!({"awaiting": kept}));
+        limit(&e, call, "gh: Bad Gateway (HTTP 502)", "");
+        let env = [("PODIO_MERGE_WATCH_EVERY", "1"), ("PODIO_RETRY_EVERY", "1")];
+        let _s = e.serve_with(Stdio::inherit(), &env);
+        let aw = || todo_of(&e, id)["merge"]["awaiting"].clone();
+        assert!(
+            eventually(|| aw()["unread_at"].is_string()),
+            "{what}: {}",
+            aw()
+        );
+        let first = aw()["unread_at"].clone();
+        std::thread::sleep(Duration::from_secs(3));
+        assert_eq!(aw()["unread_at"], first, "{what}: since the first time");
+        assert!(aw()["failed"].is_null(), "{what}: {}", aw());
+        assert!(e.messages().is_empty(), "{what}: {:?}", e.messages());
+        lift_limits(&e);
+        assert!(
+            eventually(|| todo_of(&e, id)["done_at"].is_string()),
+            "{what}: {}",
+            todo_of(&e, id)
+        );
+        assert!(!e.messages().iter().any(|m| m["to"] == "central"));
     }
 }

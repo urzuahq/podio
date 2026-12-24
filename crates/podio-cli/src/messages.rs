@@ -16,7 +16,7 @@ mod out;
 pub(crate) mod retry;
 pub(crate) use out::{indented, pretty};
 mod send;
-pub(crate) use send::{send_logged, Outgoing};
+pub(crate) use send::{queue, send_logged, tell_central, to_inbox, Outgoing};
 mod spend;
 pub(crate) mod time;
 pub(crate) mod waiting;

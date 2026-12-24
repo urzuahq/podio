@@ -274,6 +274,96 @@ pub(crate) fn send_logged(ctx: &Ctx, writer: &Actor, m: &Outgoing) -> Result<Sen
     })
 }
 
+/// Stores a message with the change `st` is part of, due at once: what retries the scope's messages
+/// delivers it. An error when its thread can't get it, though one on the roster still has it logged.
+pub(crate) fn queue(st: &mut State, m: &Outgoing) -> Result<()> {
+    let to = roster_thread(st, &m.to)?;
+    let name = display(to.get("name"));
+    let logged = Outgoing {
+        to: name.clone(),
+        ..m.clone()
+    };
+    let route = if truthy(to.get("thread_id")) {
+        plan(&to).map(drop)
+    } else {
+        Err(format!("{name} has no thread id on the roster"))
+    };
+    let mut extra = Map::new();
+    if route.is_ok() {
+        extra.insert("retry".into(), retry::due_now());
+    }
+    let id = log(st, &logged, &extra);
+    route.or_else(|e| {
+        undelivered(st, &id, e.clone())?;
+        Err(e)
+    })
+}
+
+/// Tells central's thread at once, whatever kind of message it is, unless `central_wake` is `never`
+/// (and `page_wake` not `always`) or it has no thread; then, or when it can't be delivered, central's
+/// inbox gets it.
+pub(crate) fn tell_central(st: &mut State, m: &Outgoing) {
+    let meta = |k: &str| st.meta.get(k).and_then(Value::as_str);
+    let wakes = (meta("central_wake") != Some("never") || meta("page_wake") == Some("always"))
+        && roster_thread(st, "central").is_ok_and(|t| truthy(t.get("thread_id")));
+    let to_central = Outgoing {
+        to: "central".into(),
+        ..m.clone()
+    };
+    if !wakes || queue(st, &to_central).is_err() {
+        to_inbox(st, m);
+    }
+}
+
+pub(crate) fn to_inbox(st: &mut State, m: &Outgoing) {
+    let item = json!({"id": st.next_id(), "from": m.from, "kind": m.kind, "ref": m.reference,
+        "at": podio_state::now(), "summary": m.summary, "text": m.text});
+    st.list_mut(Collection::Inbox).push(item);
+}
+
+/// Passes on a message of the page's own that podio stopped trying to deliver: central is asked to
+/// relay an owner's, and central's own goes to its inbox. Call it only for the try that gave up.
+pub(super) fn given_up(st: &mut State, id: &Value) -> Result<()> {
+    let m = find_mut(st, Collection::Messages, &display(Some(id)), "message")?.clone();
+    if m["delivered"] != false || retry::pending(&m) || m["from"] != "kit/page" {
+        return Ok(());
+    }
+    let field = |k: &str| m[k].as_str().unwrap_or_default().to_string();
+    let (to, error, text) = (field("to"), field("error"), field("text"));
+    let mut again = Outgoing {
+        to: "central".into(),
+        from: field("from"),
+        kind: field("kind"),
+        reference: m["ref"].as_str().map(str::to_string),
+        summary: field("summary"),
+        text: text.clone(),
+        needs_reply: false,
+    };
+    let central = roster_thread(st, "central").map(|t| display(t.get("name")));
+    if central.is_ok_and(|c| c == to) {
+        // One the page sent on a tap has its inbox line already.
+        let noted = st.list(Collection::Inbox).iter().any(|i| {
+            let said = i["text"].as_str().unwrap_or_default().trim_end();
+            i["ref"] == m["ref"] && text.starts_with(said)
+        });
+        if !noted {
+            to_inbox(st, &again);
+        }
+        return Ok(());
+    }
+    let id = display(Some(id));
+    again.summary = crate::outside::one_line(
+        &format!("{to} wasn't reached, relay it: {}", again.summary),
+        120,
+    );
+    again.text = crate::outside::message(&format!(
+        "FROM: status page · KIND: fyi · REF: message {id}\n\npodio couldn't deliver message {id} to {to}: {}. Relay it, or `podio resend {id}` once {to} can be reached. It said:\n\n{text}",
+        crate::outside::quote(&error)
+    ));
+    tell_central(st, &again);
+    Ok(())
+}
+
 /// A stored message to deliver.
 struct Pending {
     to_name: String,
