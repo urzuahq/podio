@@ -770,9 +770,9 @@ fn approved_by(pr: &Value, head: &str, me: &str) -> bool {
     })
 }
 
-/// The first merge method the repo allows, as `gh pr merge`'s flag.
 const NO_METHOD: &str = "the repo allows no merge method";
 
+/// The first merge method the repo allows, as `gh pr merge`'s flag.
 pub(super) fn merge_method(repo: &str) -> Result<&'static str, String> {
     let (ok, so, se) = gh_read(&[
         "repo",
@@ -1306,7 +1306,9 @@ pub(super) fn read_failed(stderr: &str) -> Cause {
         )
         .expect("pattern compiles")
     });
-    if ANSWER.is_match(stderr) && !ratelimit::names_recorded_limit(stderr) {
+    // A rate limit is a 403 too, and says nothing about the PR.
+    let limited = ratelimit::classify(stderr, clock::now_secs()).is_some();
+    if ANSWER.is_match(stderr) && !limited {
         Cause::NoAccess
     } else {
         Cause::Unread
@@ -2156,6 +2158,10 @@ mod tests {
             ("GraphQL: Could not resolve to a Repository with the name 'o/r'. (repository)", Cause::NoAccess),
             ("gh: Not Found (HTTP 404)", Cause::NoAccess),
             ("GraphQL: Resource not accessible by integration (repository.pullRequest)", Cause::NoAccess),
+            ("gh: Must have admin rights to Repository. (HTTP 403)", Cause::NoAccess),
+            ("gh: API rate limit exceeded for user ID 1. (HTTP 403)", Cause::Unread),
+            ("HTTP 403: API rate limit exceeded for installation ID 2. (https://api.github.com/graphql)", Cause::Unread),
+            ("gh: You have exceeded a secondary rate limit. Please wait a few minutes before you try again. (HTTP 403)", Cause::Unread),
             ("gh: Bad Gateway (HTTP 502)", Cause::Unread),
             ("HTTP 504: 504 Gateway Timeout (https://api.github.com/graphql)", Cause::Unread),
             ("error connecting to api.github.com", Cause::Unread),
