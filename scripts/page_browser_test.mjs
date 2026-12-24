@@ -30,9 +30,14 @@ function chrome() {
   if (!found) throw new Error("no Chromium: set CHROME to one");
   return found;
 }
-const freePort = () => new Promise((ok) => {
-  const s = net.createServer().listen(0, "127.0.0.1", () => { const { port } = s.address(); s.close(() => ok(port)); });
-});
+/** A free port below the ones the system hands out by itself: a case that shuts its door and opens it
+ * again must find the port still free. */
+const freePort = async () => {
+  for (;;) {
+    const port = 20000 + Math.floor(Math.random() * 12000);
+    if (await new Promise((ok) => { const s = net.createServer().once("error", () => ok(false)).listen(port, "127.0.0.1", () => s.close(() => ok(true))); })) return port;
+  }
+};
 
 const GH = `#!/bin/sh
 d="$FAKE_GH_DIR"
@@ -478,7 +483,12 @@ class Tab {
       if (Date.now() > end) throw new Error("the page never loaded");
     }
   }
-  at(sel) { return this.ev(`(() => { const e = ${sel}; e.scrollIntoViewIfNeeded(); const r = e.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; })()`); }
+  at(sel) { return this.ev(`(() => { const e = ${sel}; const middle = () => { const r = e.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; };
+    e.scrollIntoViewIfNeeded();
+    // Behind the phone's tab bar counts as in view, but no one can press it there.
+    const over = document.elementFromPoint(...middle());
+    if (!over || !(e.contains(over) || over.contains(e))) e.scrollIntoView({ block: "center" });
+    return middle(); })()`); }
   /** Presses `sel` as a hand does: it goes there first, and comes down once the button is where it
    * looked. A press sent to where it was before an update is a press beside it. */
   async down(sel) {
