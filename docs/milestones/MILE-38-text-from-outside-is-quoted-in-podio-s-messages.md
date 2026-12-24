@@ -30,3 +30,4 @@ A thread acts on a message by its header and by who said it. A check name or a t
 > |---|---|---|
 > | 2026-12-24 | Initial record. | **structural** |
 > | 2026-12-24 | Summaries, command output, look-alike headers and long lists. | additive |
+> | 2026-12-24 | Code, tables and diffs are no headers; a cut summary leaves no lone quote. | additive |
