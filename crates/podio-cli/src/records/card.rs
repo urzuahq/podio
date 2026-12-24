@@ -1089,21 +1089,25 @@ pub(crate) struct Applied {
 
 /// Commits a todo's stored patch to its branch with `head` (the head the page showed) as its
 /// parent, in a throwaway worktree, and pushes it without local hooks. Every check `todo --apply`
-/// made when the card was stored runs again first.
+/// made when the card was stored runs again first, and `still` right before the push.
 pub(crate) fn run_apply(
     ap: &Value,
     title: &str,
     todo_id: &str,
     by: &str,
     head: &str,
+    still: Still<'_>,
 ) -> Result<Applied, String> {
-    apply_via(ap, title, todo_id, by, head, Via::Page)
+    apply_via(ap, title, todo_id, by, head, Via::Page(still))
 }
+
+/// Whether the card is still the one the page showed; its error is why nothing is pushed.
+type Still<'a> = &'a dyn Fn() -> Result<(), String>;
 
 /// Who applies: the person from the page, or the domain itself on the judge's `allow`.
 #[derive(Clone, Copy)]
-enum Via {
-    Page,
+enum Via<'a> {
+    Page(Still<'a>),
     Judge,
 }
 
@@ -1143,7 +1147,7 @@ fn apply_via(
     todo_id: &str,
     by: &str,
     head: &str,
-    via: Via,
+    via: Via<'_>,
 ) -> Result<Applied, String> {
     let p = plan(ap)?;
     if let Via::Judge = via {
@@ -1356,7 +1360,7 @@ fn apply_on(
     title: &str,
     todo_id: &str,
     by: &str,
-    via: Via,
+    via: Via<'_>,
 ) -> Result<String, String> {
     let tmp = Scratch::new("podio-apply-").map_err(|e| e.to_string())?;
     let pf = tmp.0.join("change.patch");
@@ -1430,7 +1434,9 @@ fn apply_on(
     }
     let sha = p.sha256.get(..12).unwrap_or(p.sha256);
     let trailer = match via {
-        Via::Page => format!("Applied-from-page: todo {todo_id}, sha256 {sha}\nApplied-by: {by}"),
+        Via::Page(_) => {
+            format!("Applied-from-page: todo {todo_id}, sha256 {sha}\nApplied-by: {by}")
+        }
         Via::Judge => format!("Applied-on-judge: todo {todo_id}, sha256 {sha}\nApplied-by: {by}"),
     };
     let (ok, _, err) = git(
@@ -1444,6 +1450,9 @@ fn apply_on(
     }
     let refspec = format!("HEAD:refs/heads/{}", p.branch);
     crate::web::broker::room_for_push()?;
+    if let Via::Page(still) = via {
+        still()?;
+    }
     let (ok, _, err) = git(
         &wt.dir,
         &["push", "--quiet", "--no-verify", "origin", &refspec],
@@ -1737,7 +1746,7 @@ mod tests {
                 },
                 default: "main".to_string(),
             };
-            apply_on(&plan, &self.tip, "Edit a", "7", "me", Via::Page)
+            apply_on(&plan, &self.tip, "Edit a", "7", "me", Via::Page(&|| Ok(())))
         }
 
         fn checkout(&self) -> [String; 5] {

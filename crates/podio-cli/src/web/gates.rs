@@ -1,14 +1,15 @@
 //! The Merge card's Request <gate> and Skip <gate> buttons, on podio's gates (`podio gate`).
 
-use podio_state::Actor;
+use podio_state::{Actor, State};
 use serde_json::{json, Value};
 
-use super::actions::{github_login, id_of, no, Outcome};
+use super::actions::{card_named, github_login, id_of, no, Outcome};
 use super::{merge, App};
-use crate::records::common::text;
+use crate::records::common::{py_str, text};
 use crate::records::gate;
+use crate::records::page::Prs;
 
-/// `POST /gate {todo, gate, action: request|skip, head, card?}`.
+/// `POST /gate {todo, gate, action: request|skip, head, card}`.
 pub(super) fn gate(app: &App, login: &str, body: &Value) -> Outcome {
     let Some(id) = id_of(body, "todo") else {
         return no(404, "no such task");
@@ -27,7 +28,14 @@ pub(super) fn gate(app: &App, login: &str, body: &Value) -> Outcome {
     let Some(name) = text(body, "gate").filter(|n| gate::valid_name(n)) else {
         return no(400, "bad gate name");
     };
-    if let Err(o) = merge::same_card(app, &id, text(body, "card")) {
+    let card = match card_named(body) {
+        Ok(c) => c,
+        Err(o) => return o,
+    };
+    let still = |st: &State| {
+        merge::card_in(app, st, &id, &card, Prs::Open).map_err(|(_, o)| py_str(o.get("error")))
+    };
+    if let Err(o) = merge::card_in(app, &st, &id, &card, Prs::Open) {
         return o;
     }
     let gh_user = github_login(&st.meta, login);
@@ -41,6 +49,7 @@ pub(super) fn gate(app: &App, login: &str, body: &Value) -> Outcome {
             &mt.head,
             name,
             gh_user.as_deref(),
+            &still,
         ),
         Some("skip") => gate::skip_from_page(
             &app.ctx,
@@ -49,6 +58,7 @@ pub(super) fn gate(app: &App, login: &str, body: &Value) -> Outcome {
             &mt.head,
             name,
             gh_user.as_deref().unwrap_or(login),
+            &still,
         ),
         _ => return no(400, "action must be request or skip"),
     };
