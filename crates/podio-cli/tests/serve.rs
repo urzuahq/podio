@@ -5879,6 +5879,47 @@ fn approve_on_an_approve_card_approves_and_settles_without_merging() {
     );
 }
 
+/// A batch bar as the page draws it: the PRs its list names, the number on its button, and the
+/// request its button sends.
+fn batch_on_page(page: &str, open: &str, action: &str) -> (Vec<u64>, usize, Value) {
+    let at = page
+        .find(&format!("data-action=\"{action}\""))
+        .unwrap_or_else(|| panic!("no {action} bar: {page}"));
+    let list = &page[page[..at].rfind(open).unwrap()..at];
+    assert!(!list.contains("<input"), "nothing to untick: {list}");
+    let prs = list
+        .split("<li")
+        .skip(1)
+        .map(|li| {
+            let n = li.split_once("o/r#").unwrap().1;
+            let end = n.find(|c: char| !c.is_ascii_digit()).unwrap();
+            n[..end].parse().unwrap()
+        })
+        .collect();
+    let button = &page[page[..at].rfind("<button").unwrap()..];
+    let button = &button[..button.find("</button>").unwrap()];
+    let label = button.rsplit_once('>').unwrap().1;
+    let count: String = label.chars().filter(char::is_ascii_digit).collect();
+    let items = attr(button, "data-items").replace("&quot;", "\"");
+    let body = json!({"items": serde_json::from_str::<Value>(&items).unwrap(),
+                      "card": attr(button, "data-card")});
+    (prs, count.parse().unwrap(), body)
+}
+
+/// The PRs of `calls` that contain `what`, in order.
+fn prs_called(calls: &str, what: &str) -> Vec<u64> {
+    let number = |l: &str| {
+        let rest = l.split_once("/pull/").or_else(|| l.split_once("/pulls/"))?;
+        let digits = rest.1.split(|c: char| !c.is_ascii_digit()).next()?;
+        digits.parse().ok()
+    };
+    calls
+        .lines()
+        .filter(|l| l.contains(what))
+        .filter_map(number)
+        .collect()
+}
+
 /// The Approve-all bar once the page lists it.
 fn approve_bar(s: &Server) -> Value {
     for _ in 0..50 {
@@ -5936,6 +5977,10 @@ fn approve_all_approves_each_card_under_one_policy_on_a_fresh_step_up_for_that_l
         page.contains("<uk-batch-approval class=\"uk-batch approve-batch\""),
         "{page}"
     );
+    let (listed, count, sent) = batch_on_page(&page, "<uk-batch-approval", "approve-batch");
+    assert_eq!(count, listed.len(), "the button counts what is listed");
+    assert_eq!(sent["items"], bar["items"]);
+    assert_eq!(sent["card"], bar["card"]);
     assert!(
         page.contains("<uk-hold-button duration=\"1500\">"),
         "{page}"
@@ -5951,11 +5996,22 @@ fn approve_all_approves_each_card_under_one_policy_on_a_fresh_step_up_for_that_l
         "the card shows the cost of the task behind its PR: {page}"
     );
 
-    let body = json!({"items": bar["items"], "policy": policy, "card": bar["card"]});
+    let body = json!({"items": sent["items"], "policy": policy, "card": sent["card"]});
     step_up_refused(
         &s.post("/approve-batch", body.clone()),
         "the step-up window never covers a batch approval",
     );
+    let part = json!({"items": [sent["items"][0]], "policy": policy, "card": sent["card"]});
+    let mut signed_whole = s.step_up(&mut a, "/approve-batch", &body);
+    signed_whole["items"] = part["items"].clone();
+    let r = s.post("/approve-batch", signed_whole);
+    assert_ne!(
+        r.status, 200,
+        "the passkey signed the whole list: {}",
+        r.text
+    );
+    let r = s.post("/approve-batch", s.step_up(&mut a, "/approve-batch", &part));
+    assert_eq!(r.status, 409, "part of the list: {}", r.text);
     let items = bar["items"].as_array().unwrap();
     let reordered = json!({"items": [items[1], items[0]], "policy": policy, "card": bar["card"]});
     let r = s.post(
@@ -5998,7 +6054,11 @@ fn approve_all_approves_each_card_under_one_policy_on_a_fresh_step_up_for_that_l
         "in the listed order"
     );
     let calls = e.gh_calls();
-    assert_eq!(calls.matches("event=APPROVE").count(), 2, "{calls}");
+    assert_eq!(
+        prs_called(&calls, "event=APPROVE"),
+        listed,
+        "approved is what was listed, and no more: {calls}"
+    );
     assert!(!calls.contains("pr merge"), "{calls}");
     assert!(todo_of(&e, first)["done_at"].is_string());
     assert!(todo_of(&e, second)["done_at"].is_string());
@@ -6294,6 +6354,9 @@ fn merge_all_merges_the_ready_cards_in_the_listed_order() {
     let page = s.get("/").text;
     assert!(page.contains("class=\"uk-btn uk-btn--go act merge-btn\" data-action=\"merge-batch\""));
     assert!(page.contains("Merge all ready (2)") && !page.contains("What it does"));
+    let (shown, count, sent) = batch_on_page(&page, "<div class=\"batch\">", "merge-batch");
+    assert_eq!(count, shown.len(), "the button counts what is listed");
+    assert_eq!(sent, json!({"items": bar["items"], "card": bar["card"]}));
     let items = json!([bar["items"][1], bar["items"][0]]);
     let wrong = json!({"items": items, "card": bar["card"]});
     let r = s.post("/merge-batch", s.step_up(&mut a, "/merge-batch", &wrong));
@@ -6303,7 +6366,7 @@ fn merge_all_merges_the_ready_cards_in_the_listed_order() {
     let r = s.post("/merge-batch", s.step_up(&mut a, "/merge-batch", &twice));
     assert_eq!(r.status, 400, "{}", r.text);
 
-    let body = json!({"items": bar["items"], "card": bar["card"]});
+    let body = sent;
     step_up_refused(&s.post("/merge-batch", body.clone()), "batch, no step-up");
     let r = s.post("/merge-batch", s.step_up(&mut a, "/merge-batch", &body));
     assert_eq!(r.status, 200, "{}", r.text);
@@ -6341,6 +6404,7 @@ fn merge_all_merges_the_ready_cards_in_the_listed_order() {
     );
     let n_of = |id: i64| if id == first { 7 } else { 8 };
     assert!(at(n_of(p0)) < at(n_of(p1)), "{calls}");
+    assert_eq!(prs_called(&calls, "pr merge"), shown, "{calls}");
     assert_eq!(e.store().events(Some("merge.batch"), 0).unwrap().len(), 1);
 }
 
