@@ -343,6 +343,61 @@ pub(crate) fn pr_subject(url: &str) -> String {
     )
 }
 
+/// What `requests` reads, as GraphQL fields of a pull request; `gh pr view` offers none of it.
+/// Every query that asks about changes requested uses this. A comment or a new review request
+/// after a review leaves that review standing here, as it does not in `latestReviews`.
+pub(crate) const REVIEW_FIELDS: &str = "reviewDecision latestOpinionatedReviews(first:100,writersOnly:true){nodes{id state author{__typename login}} pageInfo{hasNextPage}}";
+
+/// A request for changes that still stands on a PR.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Request {
+    pub id: String,
+    pub login: String,
+}
+
+impl Request {
+    /// How a button's list, and the body it sends, names this one request.
+    pub(crate) fn named(&self) -> String {
+        format!("changes requested by {} [{}]", self.login, self.id)
+    }
+}
+
+/// The requests for changes standing on a PR read with `REVIEW_FIELDS`: each from a person who may
+/// write to the repo, until they approve or it is dismissed, whatever the head. A bot's counts only
+/// while GitHub's own decision asks for changes, which always counts. An error when the reviews
+/// weren't read, which is never the same as none.
+pub(crate) fn requests(pr: &Value) -> Result<Vec<Request>, String> {
+    let reviews = &pr["latestOpinionatedReviews"];
+    let decided = text(pr, "reviewDecision") == Some("CHANGES_REQUESTED");
+    let nodes = reviews["nodes"]
+        .as_array()
+        .filter(|_| reviews["pageInfo"]["hasNextPage"] != true)
+        .ok_or_else(|| {
+            let why = text(pr, "reviewsError").filter(|w| !w.is_empty());
+            why.map_or(REVIEWS_UNREAD.into(), |w| format!("{REVIEWS_UNREAD}: {w}"))
+        })?;
+    let mut found: Vec<Request> = nodes
+        .iter()
+        .filter(|r| r["state"] == "CHANGES_REQUESTED")
+        .filter(|r| decided || r["author"]["__typename"] != "Bot")
+        .map(|r| Request {
+            id: text(r, "id").unwrap_or("?").to_string(),
+            login: text(&r["author"], "login")
+                .unwrap_or("a reviewer")
+                .to_string(),
+        })
+        .collect();
+    if decided && found.is_empty() {
+        found.push(Request {
+            id: "decision".into(),
+            login: "a reviewer".into(),
+        });
+    }
+    Ok(found)
+}
+
+pub(crate) const REVIEWS_UNREAD: &str = "GitHub's reviews couldn't be read";
+
 /// One GraphQL call for every PR, aliased `p0`, `p1`, ...: state, head and the gate check runs on it.
 fn live(urls: &[String], check: &str) -> Result<Vec<Option<Value>>, String> {
     let name = Value::String(check.to_string()).to_string();
@@ -351,7 +406,7 @@ fn live(urls: &[String], check: &str) -> Result<Vec<Option<Value>>, String> {
         let (owner, repo, number) = pr_parts(url).ok_or("not a PR url")?;
         let _ = write!(
             q,
-            "p{i}:repository(owner:\"{owner}\",name:\"{repo}\"){{pullRequest(number:{number}){{state mergedAt headRefOid commits(last:1){{nodes{{commit{{oid committedDate checkSuites(first:20){{nodes{{workflowRun{{databaseId}} checkRuns(first:10,filterBy:{{checkName:{name}}}){{nodes{{name conclusion summary text detailsUrl}}}}}}}}}}}}}}}}}}",
+            "p{i}:repository(owner:\"{owner}\",name:\"{repo}\"){{pullRequest(number:{number}){{state mergedAt headRefOid {REVIEW_FIELDS} commits(last:1){{nodes{{commit{{oid committedDate checkSuites(first:20){{nodes{{workflowRun{{databaseId}} checkRuns(first:10,filterBy:{{checkName:{name}}}){{nodes{{name conclusion summary text detailsUrl}}}}}}}}}}}}}}}}}}",
         );
     }
     q.push('}');
@@ -939,6 +994,11 @@ fn pr_item(scan: &mut Scan<'_>, row: &Pr<'_>, live: Option<&Value>, github_ok: b
         card.insert("subject".into(), json!(subject));
         card.insert("version".into(), json!(head));
         card.insert("kind".into(), json!("gate"));
+        let asked = live.map_or(Ok(Vec::new()), requests).unwrap_or_default();
+        if !asked.is_empty() {
+            let asked: Vec<String> = asked.iter().map(Request::named).collect();
+            card.insert("changes_requested".into(), json!(asked));
+        }
         card.insert("category".into(), json!("gate"));
         card.insert("title".into(), title);
         card.insert("url".into(), json!(row.url));

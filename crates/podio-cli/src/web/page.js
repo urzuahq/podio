@@ -894,7 +894,7 @@
     switch (d.action) {
       case "merge": return d.overrideRed
         ? ["/merge", { todo, override_red: JSON.parse(d.overrideRed), head, card }]
-        : ["/merge", { todo, override: !!d.override, override_unmet: d.overrideUnmet ? JSON.parse(d.overrideUnmet) : undefined, head, card }];
+        : ["/merge", { todo, override: !!d.override, head, card }];
       case "approve-merge": return ["/approve-merge", { todo, head, card }];
       case "approve-todo": return ["/approve", { todo, head, card }];
       case "gate": return ["/gate", { todo, gate: d.gate, action: d.op, head, card }];
@@ -967,6 +967,7 @@
     const id = (d.subject || "").slice((d.subject || "").indexOf(":") + 1), text = p.text.trim();
     let path, body;
     const mr = mergeRequest(d);
+    if (mr && d.overrideUnmet) mr[1].override_unmet = JSON.parse(d.overrideUnmet);
     if (mr) {
       [path, body] = mr;
     } else if (action === "answer") {
@@ -1087,13 +1088,15 @@
     notice(text, true);
     return true;
   }
+  /** Whether the card a press was made on is still the newest known. */
+  const stands = (p) => !p.el.closest("[data-gone]") && !(latest && p.data.card && !latest.cards.has(p.data.card));
   /** Whether a press on `p` can't count: its card is over, or a newer one waits to be shown, or its
    * text was written on another version. Says so. */
-  function refusal(p) {
+  const refusal = (p) => (stands(p) ? unconfirmed(p) : overtaken(p));
+  function overtaken(p) {
     const b = p.el, key = subjectOf(p.card);
     if (b.closest("[data-gone]")) return refuse(b, "This is done, so nothing was sent.");
-    if (latest && p.data.card && !latest.cards.has(p.data.card)) return refuse(b, lookAgain("the card changed", false, bring(key)), key);
-    return unconfirmed(p);
+    return refuse(b, lookAgain("the card changed", false, bring(key)), key);
   }
   /** Refuses a press: no button stays armed by it, and the words go on the card as it is now. */
   function refuse(b, text, key) {
@@ -1280,10 +1283,11 @@
     const b = h && h.querySelector("button.act[data-risky]");
     if (!b) return;
     // The kit lets a button with a second tap be held only once armed.
-    const p = hand.held(b);
-    if (!p) refused(hand.read(b), null);
+    const p = hand.held(b), was = p || hand.read(b);
+    // The finger is still down, and the new version would come in under it.
+    if (!p || !stands(p)) hand.over().then(() => (p ? overtaken(p) : refused(was, null)));
     else if ((p.data.action === "note" || p.data.free) && !p.text.trim()) field(b).focus();
-    else if (!refusal(p)) act(p);
+    else if (!unconfirmed(p)) act(p);
     h.reset();
     hand.own(() => disarm(b));
   });

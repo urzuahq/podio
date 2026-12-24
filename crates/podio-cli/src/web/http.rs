@@ -651,13 +651,15 @@ fn handle(app: &App, method: &Method, path: &str, h: &HeaderMap, body: &[u8]) ->
     }
     let stepped = if auth::needs_step_up(path) || (path == "/answer" && sent.is_some()) {
         let target = auth::Target { path, body: &body };
-        // An overriding merge and a batch approval never ride the window, nor open one; nor
+        // An override, an approval over changes requested and a batch approval never ride the window, nor open one; nor
         // does any action of a page served through the broker, which writes only what the
         // person's passkey signed (spec/page.md, The broker).
         let window = session.as_ref().filter(|_| {
             !(broker::enabled()
                 || path == "/approve-batch"
-                || path == "/merge" && merge::overrides(&body))
+                || matches!(path, "/merge" | "/approve-merge" | "/approve")
+                    && merge::overrides(&body)
+                || path == "/approve" && says_over_changes(app, &body))
         });
         // One that runs as the person on GitHub rides it only while this process holds the key.
         let rides = !super::github_app::acts_as_person(app, &login, path)
@@ -730,6 +732,16 @@ fn with_asked((status, mut out): (u16, Value), asked: bool) -> (u16, Value) {
         }
     }
     (status, out)
+}
+
+/// Whether the gate card this approval names shows changes requested. Its button's words say so, and
+/// its body has nothing more to say; the action checks the card itself.
+fn says_over_changes(app: &App, body: &Value) -> bool {
+    app.snap.read().is_ok_and(|s| {
+        let cards = s.doc["cards"].as_array().into_iter().flatten();
+        let mut mine = cards.filter(|c| c["subject"] == body["subject"]);
+        mine.any(super::merge_html::over_changes)
+    })
 }
 
 /// The paths that act on a card; on a page of several scopes each must name a card of its tab.

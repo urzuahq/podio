@@ -315,6 +315,8 @@ const podioHand = (() => {
   document.documentElement.addEventListener("pointerleave", () => { mouse = null; lookSoon(); });
   const touching = (e) => {
     const t = e.touches[0];
+    // What a finger is on can be taken out under it, and its end is then told to that node alone.
+    if (e.type === "touchstart") for (const end of ["touchend", "touchcancel"]) e.target.addEventListener(end, touching, { once: true, passive: true });
     if (t) {
       mouse = null;
       down = true;
@@ -334,7 +336,12 @@ const podioHand = (() => {
     // A press made by a script or an assistive technology has nothing recorded: it is judged by
     // what is shown now.
     const p = press && !press.used && (e.detail > 0) === (press.via === "pointer") ? press : null;
-    if (press && press.used && press.via === "pointer" && e.detail > 0 && press.was && on === press.was.el) return isAction(on) ? stop(e) : undefined;
+    // A press that has been answered, as a hold is, has a click left. It counts for nothing, also
+    // when another button has taken the place of the one held.
+    if (press && press.used && !press.clicked && press.via === "pointer" && e.detail > 0 && press.was && (on === press.was.el || now() - liftedAt < 350)) {
+      press.clicked = true;
+      return isAction(on) || isAction(press.was.el) ? stop(e) : undefined;
+    }
     const was = p ? p.was : on && read(on);
     if (p && p.stale && !p.dragged) { stop(e); return void finish(p, on); }
     if (!on && !was) return;

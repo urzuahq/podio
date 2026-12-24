@@ -39,7 +39,7 @@ d="$FAKE_GH_DIR"
 echo "$*" >> "$d/calls"
 case "$1 $2" in
   "api user") echo me ;;
-  "api graphql") case "$*" in *isInMergeQueue*) cat "$d/mergestate.json" ;; *) echo '{"data":{}}' ;; esac ;;
+  "api graphql") case "$*" in *isInMergeQueue*|*latestOpinionatedReviews*) cat "$d/mergestate.json" ;; *) echo '{"data":{}}' ;; esac ;;
   "pr checks") echo "no required checks reported on the 'x' branch" >&2; exit 1 ;;
   "pr merge"|"pr comment") exit 0 ;;
   "repo view") echo '{"squashMergeAllowed": true}' ;;
@@ -78,14 +78,16 @@ class Site {
     this.door.on("connection", (s) => { this.sockets.add(s); s.on("close", () => this.sockets.delete(s)); });
     await this.open();
   }
-  pr(head, review = "APPROVED", merged = false) {
+  /** `asks` are the ids of the reviews that ask for changes. */
+  pr(head, review = "APPROVED", merged = false, asks = []) {
     writeFileSync(join(this.dir, "gh/pr.json"), JSON.stringify({
       url: "https://github.com/o/r/pull/7", state: "OPEN", headRefOid: head, baseRefName: "main", reviewDecision: review,
       author: { login: "someone" }, latestReviews: [], mergeable: "MERGEABLE", additions: 3, deletions: 1, changedFiles: 1,
       files: [{ path: "src/a.rs", additions: 3, deletions: 1 }], statusCheckRollup: [],
     }));
     writeFileSync(join(this.dir, "gh/mergestate.json"), JSON.stringify({
-      data: { repository: { pullRequest: { state: merged ? "MERGED" : "OPEN", headRefOid: head, isInMergeQueue: false, mergeCommit: merged ? { oid: "c".repeat(40) } : null, autoMergeRequest: null } } },
+      data: { repository: { pullRequest: { state: merged ? "MERGED" : "OPEN", headRefOid: head, isInMergeQueue: false, mergeCommit: merged ? { oid: "c".repeat(40) } : null, autoMergeRequest: null,
+        reviewDecision: review, latestOpinionatedReviews: { nodes: asks.map((id) => ({ id, state: "CHANGES_REQUESTED", author: { __typename: "User", login: "else" } })), pageInfo: { hasNextPage: false } } } } },
     }));
   }
   env() {
@@ -185,7 +187,7 @@ function handTools() {
     finger("touchstart", true);
     await wait(between);
     const last = at();
-    send("pointerup", touch ? first : last);
+    send("pointerup", touch && first.isConnected ? first : last);
     finger("touchend", false);
     await wait(after);
     const on = at();
@@ -243,6 +245,8 @@ async function grid({ a, d, m, other }) {
     ["a link", (doc) => { reid(doc); each(doc, ".detail-item .meta", (e) => e.insertAdjacentHTML("afterend", '<p class="links"><a href="https://example.com/">A link</a></p>')); }],
     ["a check going red", (doc) => each(doc, ".detail-item .actions", (e) => e.insertAdjacentHTML("beforebegin", '<div class="merge-error">Checks red: ci</div>'))],
     ["other words on the button", (doc) => { reid(doc); each(doc, ".detail-item button.act", (e) => { e.textContent = "Now " + e.textContent; }); }],
+    ["words that take more lines", (doc) => { reid(doc); each(doc, ".detail-item button.act, .row-act", (e) => { e.textContent += " " + long; }); }],
+    ["another request for changes to go past", (doc) => { reid(doc); each(doc, ".detail-item button.act, .row-act", (e) => { e.dataset.overrideUnmet = '["changes requested by else [PRR_2]"]'; }); }],
     ["a new row", (doc) => { const r = $(".uk-session", doc).cloneNode(true), i = $(".detail-item", doc).cloneNode(true); r.dataset.id = i.dataset.for = "todo:99@new"; r.dataset.since = "9999999999999"; i.id = "item-99"; $(".uk-section__rows", doc).prepend(r); $("#detail", doc).append(i); }],
     ["a row going", (doc) => { each(doc, `.uk-session[data-id*="todo:${other}@"], .detail-item[data-for*="todo:${other}@"]`, (e) => e.remove()); }],
     ["the Merge all bar going", (doc) => $(".batch", doc).remove()],
@@ -272,6 +276,8 @@ async function grid({ a, d, m, other }) {
     await quiet();
     await bring(() => {});
     await quiet();
+    // The page looks for a hand that has gone every quarter of a second.
+    for (let i = 0; i < 200 && !base.includes(`data-for="${itemOf(b.open)?.dataset.for}"`); i++) await sleep(5);
     if (location.hash !== (b.view || "#needs")) { location.hash = b.view || "#needs"; await settle(); }
     rowOf(b.open).querySelector(".uk-session__title").click();
     await settle();
@@ -291,8 +297,8 @@ async function grid({ a, d, m, other }) {
     const e = b.at();
     e.scrollIntoView({ block: "center" });
     await quiet();
-    let [x, y] = middle(e);
-    const press = async (more) => (input === "hold" ? __tap(x, y, { touch: true, between: async () => { await (more && more.between && more.between()); await sleep(e.dataset.state === "armed" ? 660 : 0); }, after: more && more.after }) : input === "key" ? (e.focus(), __pressKey("Enter", more)) : __tap(x, y, { touch: input === "touch", ...more }));
+    let [x, y] = middle(e), held = () => {};
+    const press = async (more) => (input === "hold" ? __tap(x, y, { touch: true, between: async () => { await (more && more.between && more.between()); const armed = e.dataset.state === "armed"; await sleep(armed ? 660 : 0); if (armed) held(); }, after: more && more.after }) : input === "key" ? (e.focus(), __pressKey("Enter", more)) : __tap(x, y, { touch: input === "touch", ...more }));
     if (b.taps === 2) {
       if (input === "mouse") hover(x, y);
       await press();
@@ -310,6 +316,7 @@ async function grid({ a, d, m, other }) {
       if (!e.isConnected || Math.abs(nx - cx) > 1 || Math.abs(ny - cy) > 1) wrong.push(`${name}: it moved ${moment}, by ${Math.round(nx - cx)}, ${Math.round(ny - cy)} px${e.isConnected ? "" : ", and is gone"}`);
     };
     let shown = null;
+    if (when !== "before") held = () => stays("as the hold ended");
     const read = (on) => (on ? JSON.stringify({ ...on.dataset }) + on.textContent.trim() : "");
     const look = () => { const on = input === "key" ? document.activeElement : document.elementFromPoint(x, y); shown = on && on.closest("button.act, .row-act"); };
     if (when === "before") {
@@ -322,6 +329,8 @@ async function grid({ a, d, m, other }) {
       await press({ between: when === "down" ? async () => { await bring(change); stays("under the press"); } : null, after: when === "up" ? async () => { await bring(change); stays("before the click"); } : null });
     }
     await settle();
+    // What a refused hold says waits for the finger to be gone, and the page looks 20 times a second.
+    for (let i = 0; i < 60 && !posts.length && !said(); i++) await sleep(5);
     const sent = posts.filter((p) => !p.path.startsWith("/auth"));
     if (sent.length > 1) wrong.push(`${name}: sent ${sent.length} times`);
     if (!sent.length) {
@@ -958,6 +967,24 @@ const CASES = {
     }
   },
 
+  async "a finger whose target is taken out under it isn't thought to be still down"(site, tab) {
+    const t = site.todo("The first one");
+    await signIn(site, tab);
+    await tab.size(true);
+    await tab.go(site.origin + "/#needs");
+    await sleep(500);
+    await tab.ev(`(() => { __mine(); const d = document.createElement("div"); d.id = "under"; d.style = "position:fixed;inset:300px 0 auto 0;height:200px"; document.body.append(d); })()`);
+    // A browser tells the end of a touch only to the node it began on, and a scroll cancels the pointer.
+    await tab.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: 100, y: 450 }] });
+    for (let y = 440; y > 340; y -= 20) await tab.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: 100, y }] });
+    await tab.ev("__mine(); document.querySelector('#under').remove()");
+    await tab.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    await sleep(1200);
+    assert.equal(await tab.ev("podioHand.down"), false);
+    site.podio("todo", "set", String(t), "The first one, reworded");
+    await tab.until(`${row(t)}.textContent.includes("reworded")`, "updates go on");
+  },
+
   async "a press on a button that has just gone out of use says so"(site, tab) {
     const a = site.todo("First task"), done = button(a, "done");
     await signIn(site, tab);
@@ -1416,6 +1443,34 @@ const CASES = {
     await sleep(900);
     await tab.click(button(a, "done"));
     await tab.until(`!${row(a)}`, "Done takes the id with its tip");
+  },
+
+  async "an approval over changes requested names only the requests its button showed"(site, tab) {
+    site.pr(HEAD, "CHANGES_REQUESTED", false, ["PRR_1"]);
+    site.podio("config", "page.github_every=1s");
+    const m = site.todo("Merge o/r#7", "--merge", `https://github.com/o/r/pull/7@${HEAD}`), b = button(m, "approve-merge");
+    await signIn(site, tab);
+    await tab.go(site.origin + "/#needs");
+    await tab.until(`!!${b} && !${b}.disabled && ${b}.dataset.overrideUnmet.includes("PRR_1")`, "the button that goes over the request", 40000);
+    await tab.ev(`window.__sent = []; { const real = window.fetch; window.fetch = (u, o) => { if (u.endsWith("/approve-merge")) __sent.push(o.body); return real(u, o); }; }`);
+    await holdPrompt(tab);
+    await sleep(900);
+    await tab.click(b);
+    await tab.click(b);
+    await tab.until("__gets === 1", "the prompt");
+    site.pr(HEAD, "CHANGES_REQUESTED", false, ["PRR_2"]);
+    await sleep(3000);
+    assert.ok(await tab.ev(`${b}.dataset.overrideUnmet.includes("PRR_1")`), "the button stays while the prompt is open");
+    await confirmPrompt(tab);
+    await tab.until("document.querySelector('#notices').textContent.includes('Approve and merge failed')", "the refusal");
+    const sent = await tab.ev("__sent");
+    assert.ok(sent.length > 0 && sent.every((x) => x.includes("PRR_1") && !x.includes("PRR_2")), sent.join());
+    await tab.away();
+    await tab.until(`${b}?.dataset.overrideUnmet.includes("PRR_2")`, "the button for the newer request", 40000);
+    await tab.shot("over-changes-requested-desktop");
+    await tab.size(true);
+    await tab.shot("over-changes-requested-phone");
+    assert.ok(await tab.ev(`${b}.scrollWidth <= ${b}.clientWidth + 1 && ${b}.getBoundingClientRect().right <= innerWidth`), "its words are never cut");
   },
 
   async "a batch goes on past a card that changed, and says to look again at that one"(site, tab) {

@@ -747,7 +747,11 @@ fn actions_of(card: &Value) -> String {
                 h.push_str(&button(
                     "approve",
                     card,
-                    &format!("Approve {short}"),
+                    &if super::merge_html::over_changes(card) {
+                        format!("Approve over changes requested {short}")
+                    } else {
+                        format!("Approve {short}")
+                    },
                     &[("head", head), ("needs-gh", "1")],
                 ));
             }
