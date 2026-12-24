@@ -993,7 +993,7 @@
   /** What a refused action says. Whether anything was sent is said only as the server reports it. */
   function lookAgain(why, asked) {
     const said = noReload(why || "Refused").replace(/^./, (c) => c.toUpperCase());
-    return asked === false ? said + ", so nothing was sent. Look again." : asked === true ? said + ". GitHub was already asked: check the PR before you press again." : said + ". Look again.";
+    return asked === false ? said + ", so nothing was sent. Look again." : asked === true ? said + ". GitHub may already have been asked: check there before you press again." : said + ". Look again.";
   }
   /** Why a button may not be pressed: its card is over, or a newer one waits to be shown. */
   function refusal(b) {

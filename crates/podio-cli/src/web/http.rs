@@ -721,8 +721,8 @@ fn handle(app: &App, method: &Method, path: &str, h: &HeaderMap, body: &[u8]) ->
     reply(status, &out)
 }
 
-/// A refused or failed action, with whether GitHub was asked to change anything before it stopped
-/// (`github_asked`), which its error alone doesn't say.
+/// A refused or failed action, with whether GitHub may have been asked to change anything before it
+/// stopped (`github_asked`), which its error alone doesn't say.
 fn with_asked((status, mut out): (u16, Value), asked: bool) -> (u16, Value) {
     if status >= 400 {
         if let Some(o) = out.as_object_mut() {

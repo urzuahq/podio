@@ -1335,7 +1335,7 @@ fn check_findings(out: &str, err: &str) -> String {
     }
 }
 
-fn run_check(wt: &Path, check: &str) -> Option<String> {
+pub(super) fn run_check(wt: &Path, check: &str) -> Option<String> {
     let Some(argv) = shlex::split(check).filter(|a| !a.is_empty()) else {
         return Some(format!("`{check}` did not run: not a command line"));
     };
@@ -1346,6 +1346,8 @@ fn run_check(wt: &Path, check: &str) -> Option<String> {
     let mut cmd = Command::new(prog);
     cmd.args(&argv[1..]).current_dir(wt);
     tool_env(&mut cmd);
+    // A repo's own command: what it asks GitHub can't be seen from here.
+    super::github::note_asked();
     let (ok, out, err) = run_bounded_input(cmd, GIT_TIMEOUT, None);
     (!ok).then(|| format!("`{check}` failed:\n{}", check_findings(&out, &err)))
 }

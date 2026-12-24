@@ -688,7 +688,7 @@ const CASES = {
     const said = `${item(m)}.querySelector(".result").textContent`;
     await tab.until(`${said}.includes("while approving")`, "the refusal");
     assert.ok(!(await tab.ev(said)).includes("nothing was sent"), await tab.ev(said));
-    assert.ok((await tab.ev(said)).includes("GitHub was already asked"), await tab.ev(said));
+    assert.ok((await tab.ev(said)).includes("GitHub may already have been asked"), await tab.ev(said));
     await tab.shot("refused-after-github-was-asked-desktop");
   },
 

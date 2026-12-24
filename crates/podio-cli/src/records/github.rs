@@ -343,19 +343,33 @@ thread_local! {
 }
 
 thread_local! {
-    static ASKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether this thread asked GitHub to change something; None while nothing watches it.
+    static ASKED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// Whether GitHub was asked to change anything while `f` ran on this thread: a `gh` write started,
-/// or a push was about to.
+/// What threads nobody watches asked of GitHub: an action's helper thread can't be told from the
+/// merge watch, so each counts against every action running meanwhile.
+static UNWATCHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether GitHub may have been asked to change anything while `f` ran. False only when it wasn't:
+/// no `gh` write started, no push was about to, and no repo's own command ran, on this thread or
+/// on one that isn't another watched action's.
 pub(crate) fn asked_during<T>(f: impl FnOnce() -> T) -> (T, bool) {
-    ASKED.set(false);
+    let before = UNWATCHED.load(std::sync::atomic::Ordering::SeqCst);
+    ASKED.set(Some(false));
     let r = f();
-    (r, ASKED.replace(false))
+    let mine = ASKED.replace(None) != Some(false);
+    let others = UNWATCHED.load(std::sync::atomic::Ordering::SeqCst) != before;
+    (r, mine || others)
 }
 
+/// Called before anything that asks, or may ask, GitHub to change something.
 pub(crate) fn note_asked() {
-    ASKED.set(true);
+    if ASKED.get().is_some() {
+        ASKED.set(Some(true));
+    } else {
+        UNWATCHED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// This thread's `gh` writes run on a person's own token until this is dropped.
@@ -1119,11 +1133,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_push_counts_as_asking_github_and_only_while_it_is_watched() {
-        note_asked();
-        assert_eq!(asked_during(|| 1), (1, false), "what came before");
-        assert!(asked_during(crate::web::broker::room_for_push).1);
-        assert!(!asked_during(|| ()).1);
+    fn github_counts_as_asked_whatever_thread_an_action_asks_on() {
+        assert!(asked_during(crate::web::broker::room_for_push).1, "a push");
+        let helper = || std::thread::scope(|s| s.spawn(note_asked).join().unwrap());
+        assert!(asked_during(helper).1, "a thread the action started");
+        let check = || crate::records::card::run_check(std::path::Path::new("/"), "true");
+        assert!(asked_during(check).1, "a repo's own command");
+    }
+
+    #[test]
+    fn another_watched_action_does_not_count_against_this_one() {
+        // Tests beside this one ask on threads nobody watches, which counts against it.
+        let clean = (0..200).any(|_| {
+            !asked_during(|| {
+                std::thread::scope(|s| s.spawn(|| asked_during(note_asked).1).join().unwrap())
+            })
+            .1
+        });
+        assert!(clean);
     }
 
     #[test]
