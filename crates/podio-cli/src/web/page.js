@@ -103,8 +103,8 @@
   }
   // Where the buttons and fields in view are, in the columns `r` spans.
   function pressable(r) {
-    return [...document.querySelectorAll("button, input, select, textarea, summary, a.uk-btn, .views a")]
-      .filter((e) => !e.closest("#notices")).map((e) => Object.assign(e.getBoundingClientRect(), { e }))
+    const boxes = [...document.querySelectorAll("header input, header select, .detail-item:not([hidden]) :is(input, textarea)")];
+    return [...hand.controls().map((x) => x.el).filter((e) => e.matches("button, select, summary, a.uk-btn, .views a")), ...boxes].map((e) => Object.assign(e.getBoundingClientRect(), { e }))
       .filter((b) => b.width && b.height && b.right > r.left && b.left < r.right && b.bottom > 0 && b.top < innerHeight);
   }
   function inTheWay() {
@@ -138,7 +138,7 @@
   let placing = 0;
   const placeSoon = () => { clearTimeout(placing); placing = setTimeout(() => hand.write("notice place", placeNotice), 120); };
   addEventListener("scroll", placeSoon, { passive: true, capture: true });
-  addEventListener("resize", placeSoon);
+  addEventListener("resize", () => { placeSoon(); hand.own(drawHeadline); });
   // A live update can bring a button in under a notice that is already up.
   setInterval(() => { if (inTheWay()) hand.write("notice place", placeNotice); }, 1000);
   function clearErrors() {
@@ -152,6 +152,7 @@
     notices = [{ text: String(text), bad: !!bad, url: u, until: Date.now() + (bad ? ERROR_MS : u ? LINK_MS : DONE_MS) }];
     shown.clear();
     saveNotices();
+    // It lies over the page, and never over the button under a hand.
     hand.own(drawNotices);
   }
 
@@ -404,7 +405,7 @@
     box.append(button("Keep it", () => { keep(old.map((k) => k.id)); redraw(); }, "quiet"));
     return box;
   }
-  const redraw = () => hand.own(renderAuth);
+  const redraw = () => hand.result("sign-in", cause, renderAuth);
   function renderAuth() {
     // What to do to act stays at the top of every tab; the signed-in account is a setting.
     const top = $("#auth"), account = $("#account");
@@ -458,6 +459,9 @@
   }
   // The sign-in state as last drawn, and whether a newer one waits for the person to finish there.
   let drawn = "", authLate = false;
+  // The press in the sign-in box or the settings that the work under way there came from.
+  let cause = null, loaded = false;
+  document.addEventListener("click", (e) => { if (e.target.closest("#auth button, #account button")) cause = hand.press; }, true);
   const authInUse = () => busy > 0 || !!signing || hand.down || [$("#auth"), $("#account")].some((b) => b && (inUse(b) || holdsWork(b)));
   function enableAll() {
     for (const b of document.querySelectorAll("button.act")) {
@@ -811,7 +815,14 @@
     if (quiet === true) drawAuth();
     else {
       await hand.over();
-      hand.own(renderAuth);
+      // The first is part of loading the page: its buttons work from here on.
+      if (!loaded) hand.own(renderAuth);
+      else {
+        // Whether a button works moves nothing, and doesn't wait with the box.
+        hand.own(() => { for (const b of document.querySelectorAll("button.act")) if (!b.closest("[data-busy], [data-acted], [data-gone]")) enable(b); });
+        redraw();
+      }
+      loaded = true;
     }
     placeSoon();
   }
@@ -851,10 +862,14 @@
     return t || null;
   };
   const labelOf = (b) => $(".uk-btn__label, .uk-option__label", b) || b;
+  /** What a button is, in full: an armed one is armed for this, and for nothing it becomes later. */
+  const recordOf = (b) => { const { label, ...is } = hand.read(b, true), t = is.target; return JSON.stringify([is.data, is.card, is.text, b.dataset.state === "armed" ? b.dataset.label : label, t && [t.data, t.label]]); };
+  const isArmed = (b) => b.dataset.state === "armed" && b._armedOn === recordOf(b);
   /** Has a button ask for a second press. Any other that was waiting for one stops. */
   function arm(b) {
     disarmAll();
     const label = labelOf(b);
+    b._armedOn = recordOf(b);
     b.dataset.label = label.textContent;
     b.dataset.state = "armed";
     label.textContent = b.dataset.arm || b.dataset.confirm || "Tap again: " + b.dataset.label;
@@ -960,8 +975,8 @@
   }
   /** Carries out a press. Everything sent comes from `p`, the button as it was when it was pressed. */
   async function act(p) {
-    const b = p.el, d = p.data;
-    hand.own(() => disarm(b));
+    const b = p.el, d = p.data, by = cause = hand.press;
+    if (b.dataset.state === "armed") hand.own(() => disarm(b));
     if (d.prompt && !confirm(d.prompt)) return;
     const card = holder(b), result = $(".result", card), action = d.action;
     const id = (d.subject || "").slice((d.subject || "").indexOf(":") + 1), text = p.text.trim();
@@ -983,7 +998,7 @@
       path = "/todo"; body = { id, action, text: text || undefined, card: d.card };
     }
     const needsStepUp = STEP_UP.has(path) || !!d.stepup;
-    const say = (words) => hand.own(() => { result.textContent = words; });
+    const say = (words) => hand.result("result " + d.subject, by, () => { result.textContent = words; });
     const attempt = async () => {
       const w = await post(path, body);
       if (!needsStepUp || !(w.status === 401 && w.out.auth === "step_up_required")) return w;
@@ -997,6 +1012,8 @@
     };
     busy++;
     acts++;
+    // It goes out before the page draws that it has, which takes a slow phone a moment.
+    const going = attempt();
     hand.own(() => {
       card.dataset.busy = "1";
       for (const x of card.querySelectorAll("button.act")) x.disabled = true;
@@ -1005,7 +1022,7 @@
     });
     let r;
     try {
-      r = await attempt();
+      r = await going;
       if (r.status === 401) {
         say("Sign in with your passkey…");
         if (await signIn()) r = await attempt();
@@ -1015,23 +1032,26 @@
       busy--;
       acts++;
       await hand.over();
+      // A mark that no style moves anything for.
       hand.own(() => { delete card.dataset.busy; });
     }
     const name = NAMES[action] || "Action", key = subjectOf(p.card);
     const extra = [r.out.gate ? "" : r.out.warning, r.out.github_note].filter(Boolean).join("; ");
     const open = r.ok && SETTLES.has(action) && !settles(r.out, r.status), moved = r.status === 409;
     // The card on the page is the old one: what is said about it comes with the new one.
-    const now = moved || open ? await showNewest(key, d.card) : true;
+    const now = moved || open ? await showNewest(key, d.card, by) : true;
     const msg = open && !r.out.merged ? withLook(cap(noReload(r.out.warning)), now)
       : r.ok ? done(r.out) + (extra ? " (" + extra + ")" : "")
         : moved ? lookAgain(r.out.error, r.out.github_asked, now) : (r.out.error || "Failed.");
+    // Another card takes this one's place: what is pressed there is ignored at first (`finished`).
     if (r.ok && !open && SETTLES.has(action)) hand.settled().then(() => setTimeout(() => hand.settled().then(() => hand.after(() => { advance(p); settle(true); })), 200));
-    hand.own(() => {
+    // What a press does next depends on these, so they don't wait. None of them moves anything.
+    hand.own(() => { if (r.ok && !open) acted(p, r.out); });
+    hand.result("result " + d.subject, by, () => {
       const on = result.isConnected ? result : (itemFor(key) && $(".result", itemFor(key))) || result;
       on.className = "result " + (r.ok && !open ? "ok" : "bad");
       on.textContent = msg;
-      if (r.ok && !open) acted(p, r.out);
-      if (r.ok && action === "note") { const box = field(b); if (box) clearBox(box); }
+      if (r.ok && action === "note") { const box = field(b); if (box) clearSent(box, p.text); }
       enableAll();
     });
     // The bar a batch ran from can go with its cards, so what didn't go through stays in the notice.
@@ -1046,13 +1066,13 @@
   /** Whether the card on the page is the newest version the server has given, or gone from it. */
   const isNewest = (key) => { const on = itemFor(key); return !on || on.dataset.gone !== undefined || (!!latest && latest.ids.has(on.dataset.for)); };
   /** Brings in the version of a card that came after `was`. Returns whether it is on the page. */
-  async function showNewest(key, was) {
+  async function showNewest(key, was, by) {
     const current = () => { const on = itemFor(key); return !key || !on || (on.dataset.for !== was && isNewest(key)) || on.dataset.gone !== undefined; };
     const until = Date.now() + 2500, pause = (ms) => new Promise((ok) => setTimeout(ok, ms));
     do {
       await Promise.race([sync(), pause(Math.max(0, until - Date.now()))]);
       await hand.over();
-      bring(key);
+      bring(key, by);
       if (current()) return true;
       await pause(250);
     } while (Date.now() < until);
@@ -1060,13 +1080,12 @@
   }
   /** Puts a card's newest version in, whatever holds it but an action under way or text it has no
    * box for. */
-  function bring(key) {
-    if (key) forced.add(key);
-    settle(true);
+  function bring(key, by = hand.press) {
+    settle(true, key, by);
     return isNewest(key);
   }
   const cap = (t) => t.replace(/^./, (c) => c.toUpperCase());
-  const withLook = (t, now) => t + (now ? ". Look again." : ". A newer version is waiting: it shows here as soon as it can.");
+  const withLook = (t, now) => t + (now ? ". Look again." : outdated ? ". Reload the page to see it as it is now." : ". A newer version is waiting: it shows here as soon as it can.");
   // The page brings the new version itself, so an error's own advice to reload is left out.
   const noReload = (why) => String(why || "").replace(/[;:,.]?\s*(and )?reload\b.*$/, "");
   /** Whether an action settled its card. One answered 200 with a warning did something, such as an
@@ -1084,7 +1103,7 @@
   }
   function tell(b, text) {
     const at = b && b.isConnected && holder(b), result = at && $(".result", at);
-    if (result) hand.own(() => { result.className = "result bad"; result.textContent = text; });
+    if (result) hand.result("result " + (b.dataset.subject || ""), hand.press, () => { result.className = "result bad"; result.textContent = text; });
     notice(text, true);
     return true;
   }
@@ -1120,6 +1139,7 @@
    * the one under the hand at the end; either may be none. */
   function refused(was, on, tooSoon) {
     const at = was || on, key = at ? subjectOf(at.card) : "";
+    if (tooSoon === "lost") return void refuse(null, "That press was interrupted, so nothing was sent. Press again.");
     if (tooSoon) return void refuse(null, withLook("This changed just before you pressed it, so nothing was sent", !key || bring(key)));
     if (was && was.disabled && (!on || on.el === was.el)) {
       const box = was.el.isConnected && was.el.closest("[data-busy], [data-acted]");
@@ -1175,10 +1195,8 @@
     const bar = e.target.closest && e.target.closest(".approve-batch");
     if (!bar) return;
     e.preventDefault();
-    const b = $("button.act", bar), p = b && hand.held(b);
-    if (!b || (p && p.disabled)) return;
-    if (!p) refused(hand.read(b), null);
-    else if (!refusal(p)) act(p);
+    const b = $("button.act", bar);
+    if (b && !b.disabled) held(b);
   });
   document.addEventListener("click", (e) => {
     const t = e.target.closest("button.show-all");
@@ -1216,8 +1234,18 @@
     for (const k of keys.slice(0, Math.max(0, keys.length - 200))) delete m[k];
     try { localStorage.setItem(CLEARED_KEY, JSON.stringify(m)); } catch (_) {}
   }
-  const rowOf = (list, id) => [...list.querySelectorAll(".uk-session")].find((r) => r.dataset.id === id) || null;
-  const itemOf = (id) => [...document.querySelectorAll(".detail-item")].find((d) => d.dataset.for === id) || null;
+  const rowOf = (list, id) => (id ? list.querySelector(`.uk-session[data-id="${CSS.escape(id)}"]`) : null);
+  let items = null;
+  function itemOf(id) {
+    if (!id) return null;
+    // Every row on the screen asks for its own, many times over one update.
+    if (!items) {
+      items = new Map([...document.querySelectorAll(".detail-item")].map((d) => [d.dataset.for, d]));
+      queueMicrotask(() => { items = null; });
+    }
+    const found = items.get(id);
+    return found && found.isConnected && found.dataset.for === id ? found : document.querySelector(`.detail-item[data-for="${CSS.escape(id)}"]`);
+  }
   function pickButton(id, opt) {
     const want = opt.dataset.pick, home = itemOf(id);
     if (!home) return null;
@@ -1268,9 +1296,9 @@
     if (b && !b.disabled) b.focus({ preventScroll: true });
     return b;
   }
-  function holdOnPhone() {
+  function holdOnPhone(root = document) {
     if (!phone.matches) return;
-    for (const b of document.querySelectorAll("button.act[data-risky]")) {
+    for (const b of root.querySelectorAll("button.act[data-risky]")) {
       if (/^Tap again/.test(b.dataset.confirm || "")) b.dataset.confirm = "Hold to send: " + b.dataset.confirm.replace(/^Tap again:? ?(to )?/, "");
       if (b.closest("uk-hold-button")) continue;
       const parent = b.parentNode, next = b.nextSibling, h = document.createElement("uk-hold-button");
@@ -1278,20 +1306,24 @@
       parent.insertBefore(h, next);
     }
   }
-  document.addEventListener("uk-hold", (e) => {
-    const h = e.target.closest("uk-hold-button");
-    const b = h && h.querySelector("button.act[data-risky]");
-    if (!b) return;
-    // The kit lets a button with a second tap be held only once armed.
+  /** A hold on `b` that has run its time. */
+  function held(b) {
     const p = hand.held(b), was = p || hand.read(b);
     // The finger is still down, and the new version would come in under it.
     if (!p || !stands(p)) hand.over().then(() => (p ? overtaken(p) : refused(was, null)));
     else if ((p.data.action === "note" || p.data.free) && !p.text.trim()) field(b).focus();
     else if (!unconfirmed(p)) act(p);
+  }
+  document.addEventListener("uk-hold", (e) => {
+    const h = e.target.closest("uk-hold-button");
+    const b = h && h.querySelector("button.act[data-risky]");
+    if (!b) return;
+    // The kit lets a button with a second tap be held only once armed.
+    held(b);
     h.reset();
     hand.own(() => disarm(b));
   });
-  phone.addEventListener("change", () => hand.own(holdOnPhone));
+  phone.addEventListener("change", () => hand.own(() => holdOnPhone()));
   function recount(list) {
     const rows = [...list.querySelectorAll(".uk-session")].filter((r) => !r.hidden);
     for (const sec of list.querySelectorAll(".uk-section")) {
@@ -1383,8 +1415,9 @@
       pane.scrollTop = 0;
       if (!quiet) {
         hand.giveBackRoom();
-        hand.forget();
+        hand.open();
       }
+      hand.arrived();
       setTimeout(settle, 0);
     }
     shownId = id;
@@ -1428,6 +1461,7 @@
     else select(id);
   }
   function setFull(on) {
+    if ($("main").hasAttribute("data-full") !== on) hand.arrived();
     $("main").toggleAttribute("data-full", on);
     for (const x of document.querySelectorAll("header, #views, .inbox__list, #view-prs, .for-you-bar, .inbox-sort")) x.inert = on && narrow.matches;
   }
@@ -1525,6 +1559,17 @@
     if (!t.closest(".detail-item")) return;
     unbind(t);
   }
+  /** Takes what was sent out of its box, and leaves what was typed while it was being sent. */
+  function clearSent(t, sent) {
+    if (t.value === sent) return clearBox(t);
+    if (!t.value.startsWith(sent)) return;
+    const more = t.value.slice(sent.length).replace(/^\s+/, ""), cut = t.value.length - more.length, at = [t.selectionStart - cut, t.selectionEnd - cut].map((n) => Math.max(0, n));
+    t.value = more;
+    t.setSelectionRange(...at);
+    if (t.parentNode.refresh) t.parentNode.refresh();
+    if (more) bind(t, writtenOn(t));
+    else clearBox(t);
+  }
   const dropDrafts = (item) => { for (const t of item.querySelectorAll("textarea[data-field]")) clearBox(t); };
   const listedRows = () => [...podioPatch.base.querySelectorAll("#inbox .uk-session")].map((b) => podioPatch.nodeOf(b));
   function showCleared() {
@@ -1554,6 +1599,9 @@
   }
   /** Sets up the list, the detail and the palette; again only for ones that weren't there before. */
   function setupInbox() {
+    const needs = $("#view-needs > section"), inbox = needs && $(".inbox", needs);
+    if (needs) needs.toggleAttribute("data-none", !!needs.querySelector(":scope > .empty:not([id])"));
+    if (inbox) inbox.toggleAttribute("data-none", !inbox.querySelector(".uk-session"));
     holdOnPhone();
     const list = $("#inbox");
     if (!list || list._ready) return;
@@ -1582,7 +1630,8 @@
       m[e.detail.id] = Date.now();
       saveCleared(m);
       clearing = e.detail.id;
-      setTimeout(() => hand.own(() => { recount(list); showCleared(); updateAttention(); }));
+      // The kit says so once its undo has run out, seconds after the press.
+      setTimeout(() => hand.write("counts", () => { recount(list); showCleared(); updateAttention(); }));
     });
     list.addEventListener("uk-undo", () => {
       const row = clearing && rowOf(list, clearing);
@@ -1600,7 +1649,10 @@
     setupSort(list);
     // The kit selects a row on a click or an arrow key; the detail follows the selection.
     new MutationObserver(() => {
-      if (list.selected && list.selected !== shownId && rowIds().includes(list.selected)) hand.own(() => showItem(list.selected));
+      const follows = () => { if (list.selected && list.selected !== shownId && rowIds().includes(list.selected)) showItem(list.selected); };
+      // The kit also selects another row by itself, when the one it had goes.
+      if (hand.acting) hand.own(follows);
+      else hand.write("selected", follows);
     }).observe(list, { subtree: true, attributes: true, attributeFilter: ["aria-selected"] });
     list.addEventListener("click", (e) => {
       const row = e.target.closest(".uk-session");
@@ -1644,9 +1696,9 @@
     const list = $("#inbox"), palette = $("uk-command-palette");
     if (!list || !palette) return;
     const listed = new Set(podioPatch.base ? [...podioPatch.base.querySelectorAll(".uk-palette__item")].map((b) => podioPatch.nodeOf(b)) : []);
-    const into = $(".uk-palette__list", palette);
+    const into = $(".uk-palette__list", palette), rows = new Map([...list.querySelectorAll(".uk-session")].map((r) => [r.dataset.id, r]));
     for (const item of listed) {
-      const row = rowOf(list, item.dataset.id), on = !!row && row.dataset.gone === undefined;
+      const row = rows.get(item.dataset.id), on = !!row && row.dataset.gone === undefined;
       if (!on && item.isConnected) item.remove();
       else if (on && !item.isConnected) into.append(item);
     }
@@ -1679,7 +1731,10 @@
   // Live updates. The page takes each newer render in place, one card at a time and each card whole:
   // its row, its detail and its palette entry together, so what a button sends is what its card says.
   // What the person is using waits, and is tried again once they are done with it.
-  const selected = (node) => { const s = getSelection(); return !!s && !s.isCollapsed && s.containsNode(node, true); };
+  // Asking the selection brings the layout up to date, and with hundreds of cards it is asked often.
+  let picked = false;
+  document.addEventListener("selectionchange", () => { picked = !getSelection().isCollapsed; });
+  const selected = (node) => picked && getSelection().containsNode(node, true);
   /** Whether taking `node` out would lose focus, a selection or typed text. */
   const holdsWork = (node) => node.contains(document.activeElement) || selected(node) || typed(node);
   const UNSENT = "[data-state=armed], [data-holding], [data-busy]";
@@ -1687,6 +1742,25 @@
   const inUse = (node) => node.matches(UNSENT) || !!node.querySelector(UNSENT) || (!!hand.pressed && node.contains(hand.pressed));
 
   let bringIn = false;
+  /** The headline keeps its height, so a long one is cut there. All of it opens over the page. */
+  function drawHeadline() {
+    const h = $(".headline"), head = h && h.parentNode;
+    if (!h || !("view" in $("main").dataset)) return;
+    let more = $("#headline-more"), all = $("#headline-all");
+    if (!more) {
+      more = el("button", { type: "button", id: "headline-more", class: "uk-btn uk-btn--sm", "aria-expanded": "false", "aria-controls": "headline-all" }, "Show all");
+      all = el("div", { id: "headline-all", hidden: "" });
+      const open = (on) => { all.hidden = !on; more.setAttribute("aria-expanded", String(on)); };
+      more.onclick = () => hand.own(() => open(all.hidden));
+      document.addEventListener("click", (e) => { if (!all.hidden && !more.contains(e.target) && !picked) hand.own(() => open(false)); });
+      document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !all.hidden) hand.own(() => open(false)); });
+      h.after(more, all);
+    }
+    if (all.textContent !== h.textContent) all.textContent = h.textContent;
+    const cut = h.scrollHeight > h.clientHeight + 2 || h.scrollWidth > h.clientWidth + 2;
+    more.hidden = !cut;
+    if (!cut) all.hidden = true;
+  }
   /** Whether a row coming, going or moving would shift the list under the person. */
   function listInUse() {
     const list = $("#inbox");
@@ -1737,21 +1811,31 @@
 
   // The newest render read, and the cards whose next version the person has asked for.
   let latest = null, dirty = false, posture = "";
-  const forced = new Set();
+  // How many changed cards go in at a time, so that a page with hundreds never stops for long. It
+  // follows how long the last ones took.
+  let pace = 6, later = 0, asked = null;
+  const PASS_MS = 60, ASK_MS = 40;
   // Cards the person has settled here, by subject, until the server's render shows it.
   const settled = new Map();
   // Rows held back from a list in use.
   let late = [];
 
   const real = (s) => s.do !== "keep" && s.do !== "pair";
-  function applyLatest() {
-    const doc = new DOMParser().parseFromString(latest.html, "text/html"), next = doc.body;
-    for (const e of next.querySelectorAll("script, style, link, meta")) e.remove();
+  /** Brings the newest render in: up to `pace` changed cards of it, and the rest a moment later.
+   * `forced` is a card whose new version the person has asked for, by pressing on the old one. */
+  function applyLatest(forced, by) {
+    const began = performance.now(), next = latest.take();
     keepList(next);
     const list = $("#inbox"), keys = new Map(), at = podioPatch.nodeOf;
     const was = cardsOf(podioPatch.base, keys), now = cardsOf(next, keys);
     const still = listInUse(), holding = new Set(), newer = new Set(), staying = new Set(), waiting = new Set();
     const gone = clearedMap(), readingKey = paneShown() ? subjectOf(shownId) : null;
+    // The hand that asked is still on what it pressed, so what it asked for may move that.
+    const free = (key) => key === forced && hand.still(by), changed = new Map(), queued = new Set(), differ = [];
+    // The cards a hand has been found to hold, which needs no asking again until it moves.
+    const hold = hand.stance();
+    if (!asked || asked.version !== latest.version) asked = { version: latest.version, before: new Set() };
+    if (asked.hold !== hold) Object.assign(asked, { hold, keys: new Set() });
     for (const [key, o] of was) {
       const n = now.get(key), parts = [o.row, o.item].filter(Boolean).map(at), using = parts.some(inUse);
       if (!n) {
@@ -1759,26 +1843,48 @@
         if (using || ending || (!settled.has(key) && (still || subjectOf(key) === readingKey))) staying.add(key);
         continue;
       }
+      if (o.row.isEqualNode(n.row) && (!o.item || !n.item || o.item.isEqualNode(n.item))) continue;
+      differ.push(key);
+    }
+    const fresh = [...now.keys()].filter((key) => !was.has(key));
+    if (still) for (const key of fresh) waiting.add(key);
+    // The card pressed on goes first, then the one being read. One a hand held before comes after
+    // those not asked about yet, so each turn gets further.
+    const turn = (key) => (key === forced ? 0 : key === readingKey ? 1 : asked.before.has(key) ? 3 : 2);
+    for (const key of differ.sort((a, b) => turn(a) - turn(b))) {
+      if (changed.size >= pace) { queued.add(key); holding.add(key); continue; }
+      const o = was.get(key), n = now.get(key), parts = [o.row, o.item].filter(Boolean).map(at), using = parts.some(inUse);
       const steps = [...podioPatch.diff(o.row, n.row), ...(o.item && n.item ? podioPatch.diff(o.item, n.item) : [])];
       const back = !at(o.row).isConnected && o.id !== n.id && !gone[n.id];
       const sending = parts.some((e) => e.matches("[data-busy]") || e.querySelector("[data-busy]"));
-      if (forced.has(key) ? sending || steps.some(dropsText) : using || (still && back) || steps.some(disturbs)) holding.add(key);
+      const pressed = !!hand.pressed && parts.some((e) => e.contains(hand.pressed));
+      if (key === forced ? sending || pressed || steps.some(dropsText) : using || (still && back) || steps.some(disturbs)) holding.add(key);
       if (holding.has(key) && steps.some(real)) newer.add(key);
       if (still && back && holding.has(key)) waiting.add(key);
+      if (!holding.has(key) && steps.some(real)) {
+        if (asked.keys.has(key) && !free(key)) { holding.add(key); newer.add(key); } else changed.set(key, steps);
+      }
     }
-    if (still) for (const key of now.keys()) if (!was.has(key)) waiting.add(key);
+    if (!still) for (const key of fresh.slice(Math.max(0, pace - changed.size))) queued.add(key);
     // A card changes whole or not at all, so each is asked about on its own.
     const shifts = (steps) => steps.some(real) && hand.wouldMove(() => {
       const made = [];
       podioPatch.carryOut(steps, made);
       for (const e of made) dress(e);
     });
-    for (const [key, o] of was) {
-      const n = now.get(key);
-      if (!n || holding.has(key) || forced.has(key)) continue;
-      const steps = [...podioPatch.diff(o.row, n.row), ...(o.item && n.item ? podioPatch.diff(o.item, n.item) : [])];
-      if (shifts(steps)) { holding.add(key); newer.add(key); }
-    }
+    // All of them at once, and only if something would move, by halves. Each asking takes a layout, so
+    // it stops after a while: what is then still in doubt waits for the hand to leave.
+    const until = performance.now() + ASK_MS;
+    const ask = (keys) => {
+      if (!keys.length || !shifts(keys.flatMap((key) => changed.get(key)))) return;
+      if (keys.length === 1 || performance.now() > until) {
+        for (const key of keys) { holding.add(key); newer.add(key); asked.keys.add(key); asked.before.add(key); }
+        return;
+      }
+      ask(keys.slice(0, keys.length >> 1));
+      ask(keys.slice(keys.length >> 1));
+    };
+    ask([...changed.keys()].filter((key) => !free(key)));
     late = [...waiting].map((key) => now.get(key).row.cloneNode(true)).filter((r) => !gone[r.dataset.id]);
     const moved = [], stays = hand.mark();
     const may = {
@@ -1790,11 +1896,12 @@
         if (ok && key !== undefined && b.matches(".uk-session") && b.dataset.id !== n.dataset.id) moved.push([b.dataset.id, n.dataset.id]);
         return ok;
       },
-      add: (n) => !waiting.has(keys.get(n)),
+      add: (n) => !waiting.has(keys.get(n)) && !queued.has(keys.get(n)),
       drop: (b, on) => (keys.has(b) ? !staying.has(keys.get(b)) : b.nodeType !== Node.ELEMENT_NODE ? !selected(on) : !inUse(on) && !holdsWork(on)),
-      order: (b) => !still || forced.has(keys.get(b)),
+      order: (b) => !still || free(keys.get(b)),
       settled: (b) => keys.has(b) || stays(),
     };
+    if (holding.size || queued.size || waiting.size) latest.keep(next.cloneNode(true));
     const order = () => (list ? [...list.querySelectorAll(".uk-session")].map((r) => [r.dataset.id, r.dataset.state, r.dataset.since, r.dataset.pinned].join()).join("|") : "");
     hand.steps(() => {
       const placed = order(), { made, held } = podioPatch.apply(next, may);
@@ -1808,11 +1915,12 @@
       for (const [key, o] of was) {
         for (const e of [o.row, o.item]) if (e) {
           at(e).toggleAttribute("data-gone", staying.has(key) && !settled.has(key));
-          at(e).toggleAttribute("data-newer", newer.has(key));
+          if (!queued.has(key)) at(e).toggleAttribute("data-newer", newer.has(key));
         }
       }
       noteSettled(now);
       document.title = latest.title;
+      drawHeadline();
       setupInbox();
       setupAttention();
       const l = $("#inbox");
@@ -1824,6 +1932,7 @@
       enableAll();
       updateAttention();
       showItem(shownId, true);
+      for (const b of document.querySelectorAll("button[data-state=armed]")) if (!isArmed(b)) disarm(b);
       if (!shownId && !narrow.matches && rowIds().length) moveTo(rowIds()[0]);
     });
     hand.write("new rows", showLate);
@@ -1833,7 +1942,6 @@
       if (d.open) loadDiff(d);
       else { hand.own(() => $(".diffbox", d).replaceChildren()); delete d._head; }
     }
-    forced.clear();
     if (bringIn) {
       bringIn = false;
       const l = $("#inbox"), fresh = l && [...l.querySelectorAll(".uk-session")].find((r) => keysAdded(r, was));
@@ -1841,13 +1949,22 @@
       if (fresh && document.activeElement === document.body) fresh.focus({ preventScroll: true });
     }
     posture = stance();
+    const took = performance.now() - began, went = changed.size + (still ? 0 : fresh.filter((key) => !queued.has(key)).length);
+    if (went >= pace) pace = Math.max(4, Math.min(100, Math.round(pace * Math.max(0.5, Math.min(2, PASS_MS / took)))));
+    if (queued.size) bringMore();
+    if (!dirty) latest.keep(null);
     placeSoon();
+  }
+  /** Goes on with an update that takes more than one turn, once the page has drawn and heard input. */
+  function bringMore() {
+    clearTimeout(later);
+    later = setTimeout(() => { if (hand.busy) posture = ""; else if (latest && !outdated && dirty) attempt(applyLatest); }, 0);
   }
   /** Gives an element from the server what the script adds to it. */
   function dress(e) {
     restoreOpen(e);
     drawTimes(e);
-    if (e.querySelector("button.act[data-risky]")) holdOnPhone();
+    holdOnPhone(e);
     for (const p of e.matches("p.as-you") ? [e] : e.querySelectorAll("p.as-you")) asYou(p);
   }
   const keysAdded = (row, was) => !was.has(subjectOf(row.dataset.id)) && inView(row);
@@ -1898,17 +2015,18 @@
 
   /** What decides whether a card that waits may come in; the same answer needs no second try. */
   function stance() {
-    const s = getSelection(), a = document.activeElement;
-    return [listInUse(), shownId, view, full(), s && !s.isCollapsed ? s.toString().length : 0,
+    const a = document.activeElement;
+    return [listInUse(), shownId, view, full(), picked ? getSelection().toString().length : 0,
       a ? [...document.querySelectorAll("button, textarea, input, select, summary, a")].indexOf(a) : -1,
       document.querySelectorAll(UNSENT).length, [...settled.keys()].join(), hand.stance()].join("|");
   }
   /** Brings in what was held back, once the person is done with it. */
-  function settle(now) {
+  function settle(now, forced, by) {
     if (authLate && !authInUse()) drawAuth();
     const unshown = [...settled.values()].some((a) => Date.now() - a.at >= 30000);
     if (!latest || outdated || (now !== true && !unshown && (!dirty || stance() === posture))) return;
-    attempt(applyLatest);
+    if (hand.busy && forced === undefined && now !== true) return void (posture = "");
+    attempt(() => applyLatest(forced, by));
   }
   /** Only a page this script can't bring up to date asks for a reload. */
   let outdated = false;
@@ -1927,17 +2045,49 @@
   // person's own action is dropped and read again.
   let syncing = false, reading = null, wanted = "", acts = 0, tries = 0, retry = 0;
   const SPEAKS = document.body.dataset.page;
+  /** A render of the page. Parsing a long one takes a while, so that waits until it is brought in; what
+   * a press asks of it is read from its text. */
+  function render(html, version) {
+    let body = null, title = "", ids = null, cards = null;
+    const plain = { amp: "&", lt: "<", gt: ">", quot: '"', "#39": "'", "#x27": "'" };
+    const all = (name) => new Set([...html.matchAll(new RegExp(" data-" + name + '="([^"]*)"', "g"))].map((m) => m[1].replace(/&(#?\w+);/g, (x, k) => plain[k] ?? x)));
+    const read = () => {
+      if (body) return body;
+      ({ body, title } = new DOMParser().parseFromString(html, "text/html"));
+      for (const e of body.querySelectorAll("script, style, link, meta")) e.remove();
+      return body;
+    };
+    return {
+      version, read,
+      get title() { return title; },
+      get ids() { return (ids ??= all("for")); },
+      get cards() { return (cards ??= all("card")); },
+      /** What to bring in, which takes it apart. */
+      take() { const it = read(); body = null; return it; },
+      /** Has a copy ready for the rest, which costs less than parsing it again. */
+      keep(copy) { body = copy; },
+    };
+  }
   async function read() {
     const at = acts, r = await fetch(BASE || "/", { cache: "no-store", credentials: "same-origin", signal: AbortSignal.timeout(20000) });
     if (!r.ok) return "failed";
     const html = await r.text();
     if (at !== acts) return "old";
-    const doc = new DOMParser().parseFromString(html, "text/html"), v = doc.body.dataset.version;
+    const body = (html.match(/<body\b[^>]*>/) || [""])[0], says = (name) => (body.match(new RegExp(" data-" + name + '="([^"]*)"')) || [])[1], v = says("version");
     // A server that has only just started has no page yet.
-    if (!v || !doc.querySelector("main")) return "failed";
-    if (doc.body.dataset.page !== SPEAKS) { outOfDate(); return "read"; }
-    latest = { html, version: v, title: doc.title, ids: new Set([...doc.querySelectorAll(".detail-item")].map((e) => e.dataset.for)), cards: new Set([...doc.querySelectorAll("[data-card]")].map((e) => e.dataset.card)) };
-    if (v !== document.body.dataset.version || dirty) attempt(applyLatest);
+    if (!v || !html.includes("<main")) return "failed";
+    if (says("page") !== SPEAKS) { outOfDate(); return "read"; }
+    const had = latest ? latest.version : document.body.dataset.version;
+    if (!latest || v !== had) latest = render(html, v);
+    if (v === had && !dirty) return "read";
+    // A scroll goes on undisturbed, and what came meanwhile goes in once it is over.
+    dirty = true;
+    posture = "";
+    if (hand.busy) return "read";
+    latest.read();
+    await new Promise((ok) => setTimeout(ok, 0));
+    if (at !== acts) return "old";
+    if (!hand.busy) attempt(applyLatest);
     return "read";
   }
   function sync() {
@@ -1980,6 +2130,8 @@
     const id = item.dataset.for, ids = rowIds(), at = ids.indexOf(id);
     const next = ids[at + 1] || ids[at - 1];
     if (shownId !== id) return;
+    // Its place is taken by another card, or by the list, under a hand that may press again.
+    hand.finished(full());
     if (!next) return full() ? closeItem() : showItem(null);
     moveTo(next);
   }
@@ -2068,11 +2220,12 @@
     setupInbox();
     setupAttention();
     setupViews();
-    hand.start({ actions: "button.act, .row-act", more, perform, refused, byNumber, free: settle,
+    hand.start({ actions: "button.act, .row-act", more, perform, refused, byNumber, armed: isArmed, free: settle, waits: () => dirty || authLate || settled.size > 0,
       armsFirst: (p) => heldOnPhone(p.el) && twoTaps(p) && !p.armed,
       holds: (p) => heldOnPhone(p.el) && (p.armed || !twoTaps(p)) });
     restoreDrafts();
     showItem(shownId, true);
+    drawHeadline();
     restoreScroll();
     tick();
     setInterval(tick, 30000);

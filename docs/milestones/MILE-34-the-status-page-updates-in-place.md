@@ -23,6 +23,7 @@ The maintainer asked for this on 2026-12-24: the page reloaded itself for every 
 - What a person confirms is what was shown: a press counts only when its button is the same from press-down to release, and is sent as it was at press-down; otherwise the page says so. — evidence: test:scripts/page_browser_test.mjs
 - No update moves a button or row while the pointer or a finger is on or near it, or it has keyboard focus, and a hand at rest doesn't freeze the page. — evidence: test:scripts/page_browser_test.mjs
 - Every change the page makes by itself goes through one gate, and a test fails when one goes around it. — evidence: test:scripts/page_browser_test.mjs
+- With 270 cards the page loads, rests and updates no slower than before, and no update stops it for long. — evidence: test:scripts/page_browser_test.mjs, measured with scripts/page_speed.mjs
 - New rows wait behind an `n new` button while the list is in use. — evidence: test:scripts/page_browser_test.mjs
 - A restart and a short drop are silent, and only a page the server can no longer serve asks for a reload. — evidence: test:scripts/page_browser_test.mjs
 - CI runs the browser test.

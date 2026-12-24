@@ -779,7 +779,7 @@ mod tests {
         let js = super::super::render::JS;
         for needle in [
             "if (heldOnPhone(b)) return notice(",
-            "document.querySelectorAll(\"button.act[data-risky]\")",
+            "root.querySelectorAll(\"button.act[data-risky]\")",
             "document.createElement(\"uk-hold-button\")",
             "document.addEventListener(\"uk-hold\"",
             "const p = hand.held(b), was = p || hand.read(b);",

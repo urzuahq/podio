@@ -17,6 +17,8 @@ const podioHand = (() => {
   // How long the eye takes: a press this soon after a change was aimed at what was there before it.
   const SEE_MS = 700;
   const CONTROLS = "button, summary, select, a[href], .uk-session, .uk-palette__item";
+  // A second tap in the same place, within this many pixels.
+  const SAME = 48;
   const now = () => performance.now();
 
   let mouse = null, finger = null, keyedAt = 0, scrolledAt = -SCROLL_MS, ownScroll = -1000;
@@ -33,24 +35,55 @@ const podioHand = (() => {
   const atTop = (r) => document.elementFromPoint((Math.max(r.left, 0) + Math.min(r.right, innerWidth)) / 2, (Math.max(r.top, 0) + Math.min(r.bottom, innerHeight)) / 2);
   const reaches = (e, r) => { const t = atTop(r); return !!t && (e.contains(t) || t.contains(e)); };
 
+  /** The controls on the screen. Reads the place of no more than that: a long list has hundreds of rows
+   * below, and each card has a hidden detail. */
+  function controls() {
+    const found = [], add = (el) => { const r = el.getBoundingClientRect(); if (r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < innerHeight) found.push({ el, r }); };
+    const visit = (e) => {
+      for (const c of e.children) {
+        if (c.hidden || c.inert || c.id === "notices" || (c.localName === "dialog" && !c.open)) continue;
+        if (c.matches(".uk-section__rows")) {
+          for (const row of c.children) {
+            if (row.hidden) continue;
+            const r = row.getBoundingClientRect();
+            if (r.height && r.top >= innerHeight) break;
+            if (!r.height || r.bottom <= 0) continue;
+            add(row);
+            for (const b of row.querySelectorAll(CONTROLS)) add(b);
+          }
+          continue;
+        }
+        if (c.matches(CONTROLS)) add(c);
+        if (c.localName === "details" && !c.open) { for (const s of c.children) if (s.localName === "summary") add(s); } else visit(c);
+      }
+    };
+    visit(document.body);
+    return found;
+  }
+  const isScrolling = () => now() - scrolledAt < SCROLL_MS || (down && !!finger && !finger.up && finger.drags);
+
   /**
    * The controls an update must not move, nearest first; none when no hand is on the page. While a
    * hand is near one, every control on the screen counts. At rest only the nearest does.
    */
   function aims() {
+    if (known) return known;
+    // Asked many times over one update, and the same until something changes.
+    queueMicrotask(() => { known = null; });
+    return (known = findAims());
+  }
+  let known = null;
+  function findAims() {
     const t = now(), touch = finger && (!finger.up || t - liftedAt < LIFT_MS) ? finger : null, points = [mouse, touch].filter(Boolean);
     const scrolling = t - scrolledAt < SCROLL_MS || (!!touch && touch.drags);
     const a = document.activeElement;
     const keyed = a && a.matches(CONTROLS) && a.matches(":focus-visible") && seen(a);
     if (!points.length && !scrolling && !keyed && !down) return [];
     const all = [];
-    for (const el of document.querySelectorAll(CONTROLS)) {
-      if (el.closest("#notices")) continue;
-      const r = seen(el);
-      if (r) all.push({ el, left: r.left, top: r.top, far: Math.min(Infinity, ...points.map((p) => distance(r, p)), ...(keyed && el === a ? [0] : [])) });
-    }
+    for (const { el, r } of controls()) all.push({ el, left: r.left, top: r.top, far: Math.min(Infinity, ...points.map((p) => distance(r, p)), ...(keyed && el === a ? [0] : [])) });
     all.sort((x, y) => x.far - y.far);
-    for (const x of all) if (x.far <= NEAR) x.seen = reaches(x.el, x.el.getBoundingClientRect());
+    // Whether something lies over it is asked of the nearest few alone: finding out draws the page.
+    for (const x of all.slice(0, 3)) if (x.far <= NEAR) x.seen = reaches(x.el, x.el.getBoundingClientRect());
     const near = all.length && all[0].far <= NEAR;
     if (!near && !touch && !scrolling && !down) return [];
     const since = Math.max(...points.map((p) => p.since), keyed ? keyedAt : 0, liftedAt);
@@ -81,12 +114,13 @@ const podioHand = (() => {
   function attempt(run, keep) {
     const put = scrolls();
     watch.observe(document, { subtree: true, childList: true, attributes: true, attributeOldValue: true, characterData: true, characterDataOldValue: true });
-    let kept = false;
+    let kept = false, records = [];
     try {
       run();
-      kept = keep();
+      records = watch.takeRecords();
+      kept = keep(records.length);
     } finally {
-      const records = watch.takeRecords();
+      records.push(...watch.takeRecords());
       if (!kept) for (const r of records.reverse()) {
         if (r.type === "attributes") {
           if (r.oldValue === null) r.target.removeAttributeNS(r.attributeNamespace, r.attributeName);
@@ -117,18 +151,57 @@ const podioHand = (() => {
    * each name waits. Returns whether it went in.
    */
   function write(name, run) {
+    // Nothing goes in under a press, and asking what it would move takes a layout, which a page that
+    // scrolls has no time for.
+    if (down || isScrolling()) return waiting.set(name, run), false;
+    // Most have nothing to change, which needs no layout to find out.
+    let idle = false;
+    scope(() => attempt(run, (records) => { idle = !records; return idle; }));
+    if (idle) return waiting.delete(name), true;
     const aimed = aims();
     const went = noted(() => scope(() => attempt(() => keepPlace(run, aimed), () => !moved(aimed))));
+    known = null;
     if (went) waiting.delete(name);
     else waiting.set(name, run);
     return went;
   }
   /** A change the person asked for. It isn't held: the press behind it is over. */
-  const own = (run) => scope(() => keepPlace(run, aims().slice(0, 1).map((x) => ({ ...x, rested: true }))));
+  const own = (run) => {
+    const near = aims().slice(0, 1).map((x) => ({ ...x, rested: true }));
+    known = null;
+    return scope(() => keepPlace(run, near));
+  };
   /** A change that follows from what the person did, a while after they did it. */
   const after = (run) => noted(() => own(run));
-  /** The person has just had something else shown, so what was there before isn't what they aim at. */
-  const forget = () => { last = { at: -SEE_MS, was: [], kept: new Set() }; };
+  /** Whether the hand is where it was as it made the press `by`, with nothing done since. */
+  const still = (by) => !!by && by === press && !down && (press.via === "key" || press.touch ? !mouse || mouse.since < press.at : !!mouse && Math.hypot(mouse.x - press.x, mouse.y - press.y) <= 4);
+  /** What came of a press, a while after it. The hand may be on something else by then, and what is
+   * under it stays: only one that never left sees it at once. */
+  const result = (name, by, run) => { if (!still(by)) return write(name, run); waiting.delete(name); after(run); return true; };
+
+  /** Calls `then` once what has just changed is drawn: a slow page draws it long after the change. */
+  const drawn = (then) => requestAnimationFrame(() => setTimeout(then, 0));
+  // The person has had something else shown. Another press on the same spot was made for what was
+  // there before; one anywhere else, or on the button they had pressed, is on what they see.
+  let opened = null;
+  function open() {
+    // The page's own change, which has something else shown too, doesn't make them aim at it.
+    if (noting) return;
+    last = { at: -SEE_MS, was: [], kept: new Set() };
+    if (!press || press.via !== "pointer") return;
+    const mine = opened = { at: now(), x: press.x, y: press.y, on: press.was && press.was.el };
+    drawn(() => { mine.at = now(); });
+  }
+  // An action has finished its card, and another takes its place: nothing pressed counts until that
+  // one has been shown for as long as the eye takes. `moving` until it is there.
+  let hush = null;
+  const finished = (moving) => { hush = { until: now() + (moving ? 5000 : SEE_MS), moving }; };
+  function arrived() {
+    if (!hushed()) return;
+    const mine = hush = { until: now() + 5000 };
+    drawn(() => { mine.until = now() + SEE_MS; });
+  }
+  const hushed = () => !!hush && now() < hush.until;
   /** Whether a change would move what is aimed at. It is taken back either way. */
   function wouldMove(run) {
     const aimed = aims();
@@ -145,11 +218,15 @@ const podioHand = (() => {
     return () => !moved(aimed.map((x) => (x.rested && x.el.isConnected ? { ...x, top: x.el.getBoundingClientRect().top } : x)));
   }
   /** A change made in steps, each asked about on its own with `wouldMove` and `mark`. */
-  const steps = (run) => noted(() => scope(() => keepPlace(run, aims())));
+  const steps = (run) => {
+    const aimed = aims();
+    known = null;
+    return noted(() => scope(() => keepPlace(run, aimed)));
+  };
 
   // The buttons as they were before the page last changed one, for a press made too soon after it.
   let last = { at: -SEE_MS, was: [], kept: new Set() };
-  const shown = () => (page ? [...document.querySelectorAll(page.actions)].map((el) => ({ r: seen(el), el })).filter((x) => x.r).map((x) => ({ r: x.r, is: read(x.el) })) : []);
+  const shown = () => (page ? controls().filter((x) => x.el.matches(page.actions)).map((x) => ({ r: x.r, is: read(x.el) })) : []);
   const does = (p) => JSON.stringify([p.data, p.card, p.disabled, p.target && p.target.data]);
   let noting = false;
   function noted(run) {
@@ -166,10 +243,14 @@ const podioHand = (() => {
     // One change soon after another: the eye still has what was there before the first.
     const more = now() - last.at < SEE_MS;
     last = { at: now(), was: more ? last.was : was, kept: more ? new Set([...kept].filter((e) => last.kept.has(e))) : kept };
+    const mine = last;
+    drawn(() => { mine.at = now(); });
     return out;
   }
   /** Whether a press on `el` was aimed at something else, which was there until a moment ago. */
   function tooSoon(el, point) {
+    if (isAction(el) && hushed()) return true;
+    if (isAction(el) && opened && opened.on !== el && point && now() - opened.at < SEE_MS && Math.hypot(point.x - opened.x, point.y - opened.y) <= SAME) return true;
     if (now() - last.at >= SEE_MS) return false;
     const old = last.was.find((x) => (point ? point.x >= x.r.left && point.x <= x.r.right && point.y >= x.r.top && point.y <= x.r.bottom : x.is.el === el));
     const on = isAction(el) ? el : null;
@@ -218,17 +299,24 @@ const podioHand = (() => {
     if (!using || drift(reading) < 1) return;
     // Too short to scroll that far: the box keeps the height it had, with room below if it needs it.
     pane.style.height = tall + "px";
+    fixed = true;
     const to = pane.scrollTop + drift(reading), room = to + pane.clientHeight - pane.scrollHeight;
     if (room > 0) pane.style.paddingBottom = parseFloat(getComputedStyle(pane).paddingBottom) + room + "px";
     pane.scrollTop = to;
   }
+  // Whether the detail is held at the height it had, which cuts a card that has grown.
+  let fixed = false;
+  const freePane = () => { const pane = document.querySelector("#detail"); for (const p of ["height", "padding-bottom"]) pane.style.removeProperty(p); };
   /** Takes back the room that kept a control in place, once the person moves on. */
   function giveBackRoom() {
+    // The page's own change may show another item too, with the hand still where it was.
+    if (noting) return;
     lent = 0;
     const main = document.querySelector("main"), pane = document.querySelector("#detail");
     for (const e of [main, ...main.children]) for (const p of ["margin-top", "padding-bottom"]) e.style.removeProperty(p);
     if (!pane) return;
-    for (const p of ["height", "padding-bottom"]) pane.style.removeProperty(p);
+    fixed = false;
+    freePane();
     for (const e of pane.children) e.style.removeProperty("margin-top");
   }
 
@@ -246,9 +334,13 @@ const podioHand = (() => {
       was = is;
       for (const [name, run] of [...waiting]) write(name, run);
     }
+    // A box being typed in is kept in its place too.
+    if (fixed && !aims().length && !(document.activeElement && document.activeElement.matches("#detail textarea")) && write("room", freePane)) fixed = false;
     onFree();
   }
-  const lookSoon = () => { if (!frame) frame = requestAnimationFrame(() => { frame = 0; look(); }); };
+  // Looking reads the layout, so it is done only while something waits, and not in the way of a scroll.
+  const due = () => (waiting.size > 0 || fixed || (!!page && page.waits())) && !isScrolling();
+  const lookSoon = () => { if (!frame && due()) frame = requestAnimationFrame(() => { frame = 0; if (due()) look(); }); };
   let later = 0;
   const lift = () => {
     down = false;
@@ -264,11 +356,11 @@ const podioHand = (() => {
   // What the page and the kit put on a button for its looks says nothing about what it does.
   const LOOKS = new Set(["state", "holding", "done", "label"]);
   /** A button as it is now: which one, what it does, what it says, and whether it is armed. */
-  function read(el) {
+  function read(el, bare) {
     const data = {};
     for (const [k, v] of Object.entries(el.dataset)) if (!LOOKS.has(k)) data[k] = v;
     const label = el.querySelector(".uk-btn__label, .uk-option__label, .uk-session__title, .uk-palette__title") || el;
-    return { el, data, label: label.textContent.trim(), armed: el.dataset.state === "armed", disabled: !!el.disabled, ...page.more(el) };
+    return { el, data, label: label.textContent.trim(), armed: !bare && page.armed(el), disabled: !!el.disabled, ...page.more(el) };
   }
   const sameAs = (a, b) => a.el === b.el && JSON.stringify([a.data, a.label, a.armed, a.disabled, a.card, a.text, a.target && [a.target.data, a.target.label, a.target.disabled]])
     === JSON.stringify([b.data, b.label, b.armed, b.disabled, b.card, b.text, b.target && [b.target.data, b.target.label, b.target.disabled]]);
@@ -282,15 +374,19 @@ const podioHand = (() => {
     return good;
   }
 
+  /** A press the page lost sight of. It is kept, so that its click isn't taken for one without a press. */
+  const spoil = () => { if (press && !press.used) press.stale = "lost"; };
   function begin(via, el, more) {
-    press = { via, was: el ? read(el) : null, used: false, stale: tooSoon(el, via === "pointer" ? more : null), ...more };
+    press = { via, was: el ? read(el) : null, used: false, at: now(), stale: tooSoon(el, via === "pointer" ? more : null), ...more };
     down = true;
   }
   window.addEventListener("pointerdown", (e) => {
     if (e.pointerType === "mouse") mouse = { x: e.clientX, y: e.clientY, since: now() };
+    // A second finger's press would go unrecorded, and the kit would start its hold all the same.
+    if (!e.isPrimary && isAction(buttonAt(e.target))) return stop(e);
     if (!e.isPrimary || e.button !== 0) return;
     const el = buttonAt(document.elementFromPoint(e.clientX, e.clientY)) || buttonAt(e.target);
-    begin("pointer", el, { x: e.clientX, y: e.clientY });
+    begin("pointer", el, { x: e.clientX, y: e.clientY, touch: e.pointerType !== "mouse" });
     // The kit arms a button it holds as it goes down. Here a press counts when it is let go.
     if (isAction(el) && page.armsFirst(press.was)) e.stopImmediatePropagation();
   }, true);
@@ -306,7 +402,7 @@ const podioHand = (() => {
       if (p.stale || p.was.disabled || !p.was.el.isConnected || !sameAs(p.was, read(p.was.el))) finish(p, null);
     }, 350);
   }, true);
-  window.addEventListener("pointercancel", () => { if (press && press.via === "pointer") press = null; lift(); }, true);
+  window.addEventListener("pointercancel", () => { if (press && press.via === "pointer") spoil(); lift(); }, true);
   window.addEventListener("pointermove", (e) => {
     if (e.pointerType !== "mouse") return;
     if (!mouse || mouse.x !== e.clientX || mouse.y !== e.clientY) mouse = { x: e.clientX, y: e.clientY, since: now() };
@@ -329,7 +425,7 @@ const podioHand = (() => {
   for (const ev of ["touchstart", "touchmove", "touchend", "touchcancel"]) window.addEventListener(ev, touching, { passive: true, capture: true });
   document.addEventListener("scroll", () => { if (now() - ownScroll > 100) scrolledAt = now(); lookSoon(); }, { passive: true, capture: true });
   document.addEventListener("focusin", () => { keyedAt = now(); }, true);
-  window.addEventListener("blur", () => { if (down) { press = null; lift(); } });
+  window.addEventListener("blur", () => { if (down) { spoil(); lift(); } });
 
   window.addEventListener("click", (e) => {
     const on = buttonAt(e.target);
@@ -355,7 +451,7 @@ const podioHand = (() => {
     }
     stop(e);
     if (p && p.dragged) { p.used = true; return; }
-    finish(p || { was }, on);
+    finish(p || { was, stale: hushed() }, on);
   }, true);
 
   const keyOf = (e) => (e.key === " " || e.key === "Enter" || /^[1-9]$/.test(e.key) ? e.key : null);
@@ -384,7 +480,7 @@ const podioHand = (() => {
   /** The press a kit's own event came from, once a hold is over: null when it isn't good any more. */
   function held(el) {
     const p = press && !press.used && press.was && press.was.el === el ? press : null;
-    if (!p) return read(el);
+    if (!p) return null;
     p.used = true;
     if (p.stale) return null;
     const is = read(el);
@@ -396,8 +492,14 @@ const podioHand = (() => {
   const settled = () => new Promise((ok) => { const see = () => (down || now() - liftedAt < LIFT_MS ? setTimeout(see, 50) : ok()); see(); });
 
   return {
-    write, own, after, forget, steps, mark, wouldMove, aims, giveBackRoom, held, over, settled, read,
+    write, own, after, controls, result, still, open, finished, arrived, steps, mark, wouldMove, aims, giveBackRoom, held, over, settled, read,
     get down() { return down; },
+    /** Whether the person has just pressed something, so that what happens is their doing. */
+    get acting() { return down || now() - Math.max(keyedAt, liftedAt) < 1000; },
+    /** The last press, for what comes of it later. */
+    get press() { return press; },
+    /** Whether a press or a scroll is under way, which no update comes into. */
+    get busy() { return down || isScrolling(); },
     /** Whether the person has scrolled the page down. */
     get scrolled() { return Math.abs(scrollY - lent) > 4 && scrollY > 4; },
     get holds() { return aims().some((x) => !x.rested); },
@@ -407,7 +509,7 @@ const podioHand = (() => {
     start(handlers) {
       page = handlers;
       onFree = handlers.free;
-      setInterval(look, 250);
+      setInterval(() => { if (due()) look(); }, 250);
     },
   };
 })();

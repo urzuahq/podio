@@ -5,11 +5,12 @@
 //
 //   cargo build -p podio-cli && node scripts/page_browser_test.mjs [--shots DIR] [case ...]
 import { spawn, execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
 
 const PODIO = resolve(process.env.PODIO_BIN || "target/debug/podio");
@@ -147,6 +148,9 @@ class Site {
   diff = null;
   slow = 0;
   pass(q, a) {
+    // The script and the styles from the source, to try a change without a build.
+    const from = process.env.PODIO_WEB && { "/page.js": ["patch.js", "hand.js", "page.js"], "/page.css": ["page.css"] }[q.url];
+    if (from) { a.writeHead(200, { "content-type": q.url.endsWith("js") ? "text/javascript" : "text/css" }); a.end(from.map((f) => readFileSync(join(process.env.PODIO_WEB, f), "utf8")).join("\n")); return; }
     const own = this.answer(q);
     if (own) { a.writeHead(own.status, { "content-type": "application/json" }); a.end(JSON.stringify(own.body || {})); return; }
     const headers = { ...q.headers, "tailscale-user-login": ME };
@@ -216,10 +220,11 @@ async function grid({ a, d, m, other }) {
   const base = html, me = who;
   window.fetch = async (u, o) => {
     if (o && o.method === "POST") { posts.push({ path: String(u), body: JSON.parse(o.body) }); return new Response(JSON.stringify({ error: "kept by the test" }), { status: 500 }); }
-    if (u === "/") return new Response(html, { headers: { "content-type": "text/html" } });
+    if (u === "/") { read = n; return new Response(html, { headers: { "content-type": "text/html" } }); }
     if (u === "/whoami") return new Response(who);
     return real(u, o);
   };
+  let read = 0;
   // The hand's clock runs on by as much as the test says, so it needn't wait for a hand to be gone.
   let skew = 0;
   const now = performance.now.bind(performance);
@@ -257,6 +262,14 @@ async function grid({ a, d, m, other }) {
     ["the Merge all bar going", (doc) => $(".batch", doc).remove()],
     ["the sign-in box", () => { who = JSON.stringify({ ...JSON.parse(me), first_enrollment: true, session: JSON.parse(me).session, notify_tool_offered: null, github: null, passkeys: [], auth_required: false }); }],
   ];
+  // What no writer of the page does: a button changed under a press without the gate. The press alone
+  // must notice, so each of these is refused, whatever the gate holds.
+  const sneaks = [
+    ["its card changed", (e) => { e.dataset.card = (e.dataset.card || "") + "0"; }],
+    ["what it does changed", (e) => { e.dataset.reply = e.dataset.head = "another"; }],
+    ["its words changed", (e) => { (e.querySelector(".uk-btn__label, .uk-option__label") || e).textContent = "Delete it all"; }],
+    ["the card around it changed", (e) => { const at = e.closest(".detail-item, .uk-session"); if (at) at.dataset[at.dataset.for ? "for" : "id"] += "0"; else e.dataset.items = "[]"; }],
+  ];
   const settle = () => sleep(12);
   const bring = async (change) => {
     const doc = new DOMParser().parseFromString(base, "text/html");
@@ -265,12 +278,15 @@ async function grid({ a, d, m, other }) {
     doc.body.dataset.version = "v" + ++n;
     html = "<!doctype html>" + doc.documentElement.outerHTML;
     window.dispatchEvent(new Event("focus"));
-    for (let i = 0; i < 80 && document.body.dataset.version !== "v" + n; i++) await sleep(5);
+    // Under a press the page only reads it, and brings it in later.
+    for (let i = 0, held = 0; i < 80 && held < 4 && document.body.dataset.version !== "v" + n; i++) { await sleep(5); if (podioHand.busy && read === n) held++; }
     await settle();
   };
   const quiet = async () => {
     document.documentElement.dispatchEvent(new PointerEvent("pointerleave"));
     if (document.activeElement) document.activeElement.blur();
+    // The page's clocks for a change start once it is drawn.
+    await new Promise((ok) => requestAnimationFrame(() => setTimeout(ok, 1)));
     skew += 60000;
     await settle();
   };
@@ -324,7 +340,17 @@ async function grid({ a, d, m, other }) {
     if (when !== "before") held = () => stays("as the hold ended");
     const read = (on) => (on ? JSON.stringify({ ...on.dataset }) + on.textContent.trim() : "");
     const look = () => { const on = input === "key" ? document.activeElement : document.elementFromPoint(x, y); shown = on && on.closest("button.act, .row-act"); };
-    if (when === "before") {
+    const past = when.endsWith("past the gate"), undo = [];
+    const slip = () => {
+      const at = e.closest(".detail-item, .uk-session"), label = e.querySelector(".uk-btn__label, .uk-option__label") || e, data = { ...e.dataset }, words = label.textContent, card = at && { ...at.dataset };
+      undo.push(() => { for (const [el, was] of [[e, data], [at, card]]) if (el) { for (const k of Object.keys(el.dataset)) if (!(k in was)) delete el.dataset[k]; Object.assign(el.dataset, was); } label.textContent = data.label ?? words; delete e.dataset.state; delete e.dataset.label; });
+      __mine();
+      change(e);
+    };
+    if (past) {
+      look();
+      await press({ between: when.startsWith("down") ? async () => slip() : null, after: when.startsWith("up") ? async () => slip() : null });
+    } else if (when === "before") {
       await bring(change);
       if (!loose) stays("before the press");
       look();
@@ -337,6 +363,7 @@ async function grid({ a, d, m, other }) {
     // What a refused hold says waits for the finger to be gone, and the page looks 20 times a second.
     for (let i = 0; i < 60 && !posts.length && !said(); i++) await sleep(5);
     const sent = posts.filter((p) => !p.path.startsWith("/auth"));
+    if (past && sent.length) wrong.push(`${name}: sent ${JSON.stringify(sent[0].body)}, though it had changed since it was pressed`);
     if (sent.length > 1) wrong.push(`${name}: sent ${sent.length} times`);
     if (!sent.length) {
       const armedOnly = b.taps === 2 && e.dataset.state === "armed";
@@ -348,6 +375,7 @@ async function grid({ a, d, m, other }) {
       else if (!on) b.want = JSON.stringify(body);
       if (when === "before" && loose && shown !== e) wrong.push(`${name}: another button was under the finger, and it was sent`);
     }
+    for (const f of undo) f();
     return { wrong, sent: sent.length, refused: sent.length ? 0 : 1 };
   }
   window.__grid = {
@@ -362,6 +390,11 @@ async function grid({ a, d, m, other }) {
         const r = await one(b, change, when, input);
         all.wrong.push(...r.wrong);
         all.sent += r.sent || 0;
+        all.refused += r.refused || 0;
+      }
+      for (const change of sneaks) for (const when of input === "mouse" || input === "touch" ? ["down, past the gate", "up, past the gate"] : ["down, past the gate"]) {
+        const r = await one(b, change, when, input);
+        all.wrong.push(...r.wrong);
         all.refused += r.refused || 0;
       }
       return all;
@@ -401,7 +434,7 @@ function watchGate() {
 
 /** One tab, driven over the DevTools protocol. */
 class Tab {
-  static async launch(dir) {
+  static async launch(dir, watched = true) {
     const proc = spawn(chrome(), ["--headless=new", "--no-sandbox", "--disable-gpu", "--no-first-run", "--remote-debugging-port=0", `--user-data-dir=${join(dir, "chrome")}`, "about:blank"], { stdio: ["ignore", "ignore", "pipe"], detached: true });
     const url = await new Promise((ok, no) => {
       let err = "";
@@ -435,7 +468,7 @@ class Tab {
       if (d.method === "Runtime.consoleAPICalled" && d.params.type === "error") t.errors.push(d.params.args.map((a) => a.description || a.value).join(" "));
     });
     for (const d of ["Page", "Runtime", "DOM"]) await t.send(d + ".enable");
-    await t.send("Page.addScriptToEvaluateOnNewDocument", { source: `(${watchGate})(); (${handTools})()` });
+    await t.send("Page.addScriptToEvaluateOnNewDocument", { source: `${watched ? `(${watchGate})();` : ""} (${handTools})()` });
     await t.send("WebAuthn.enable");
     t.auth = (await t.send("WebAuthn.addVirtualAuthenticator", { options: {
       protocol: "ctap2", transport: "internal", hasResidentKey: true, hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true,
@@ -589,6 +622,23 @@ async function showItem(site, tab, id) {
   await tab.until(`!${button(id, "done")}.disabled`);
   await sleep(1000);
 }
+
+/** Serves the page with todo `b`'s row, detail and palette entry `n` times over, as a store with that
+ * many cards would. */
+const many = (b, n = 268) => {
+  const whole = (h, at) => {
+    const from = h.lastIndexOf("<", at), name = h.slice(from + 1).match(/^[\w-]+/)[0], tags = new RegExp(`<(/?)${name}\\b`, "g");
+    tags.lastIndex = from;
+    for (let deep = 0, m; (m = tags.exec(h)); ) if (!(deep += m[1] ? -1 : 1)) return h.slice(from, h.indexOf(">", m.index) + 1);
+    throw new Error("no end");
+  };
+  return (h) => {
+    const parts = [...h.matchAll(new RegExp(`(?<=<[^<>]*class="(uk-session|detail-item|uk-palette__item)[ "][^<>]*) data-(id|for)="todo:${b}@`, "g"))].map((m) => whole(h, m.index));
+    assert.equal(parts.length, 3, "its row, its detail and its palette entry");
+    for (const p of parts) h = h.replace(p, () => p + Array.from({ length: n }, (_, k) => p.replaceAll(`todo:${b}@`, `todo:${1000 + k}@`).replaceAll(`id="item-${b}`, `id="item-${1000 + k}`)).join(""));
+    return h;
+  };
+};
 
 const CASES = {
   async "a note arriving never moves Done from under the pointer"(site, tab) {
@@ -1008,6 +1058,315 @@ const CASES = {
     await tab.until("/nothing was sent|isn't available/.test(document.querySelector('#notices').textContent)", "a word about it", 3000);
   },
 
+  async "a press that loses the window is refused, also when its click comes"(site, tab) {
+    const id = site.todo("Send the reminder");
+    await signIn(site, tab);
+    for (const how of ["blur", "pointercancel", "another tab"]) {
+      site.podio("todo", "set", String(id), "Send the reminder");
+      await showItem(site, tab, id);
+      const done = button(id, "done");
+      await tab.send("Page.bringToFront");
+      await watchPlace(tab, done);
+      await tab.down(done);
+      if (how === "another tab") {
+        // Only a full browser takes the focus away: the headless shell has none to lose.
+        await tab.ev("window.__blurs = 0; addEventListener('blur', () => { __blurs++; }); true");
+        const { targetId } = await tab.send("Target.createTarget", { url: "about:blank" });
+        await sleep(500);
+        const lost = await tab.ev("__blurs");
+        console.log(`     the page ${lost ? "lost" : "can't lose"} its focus in this browser`);
+        await tab.send("Target.closeTarget", { targetId });
+        if (!lost) { await tab.away(); await tab.up(); continue; }
+      } else await tab.ev(how === "blur" ? `window.dispatchEvent(new Event("blur")), true` : `${done}.dispatchEvent(new PointerEvent("pointercancel", { bubbles: true, isPrimary: true, pointerType: "mouse" })), true`);
+      site.podio("todo", "set", String(id), "Delete the account");
+      await sleep(3500);
+      await tab.up();
+      await sleep(500);
+      assert.deepEqual(await tab.ev("__posts"), [], `${how}: sent`);
+      assert.ok(await tab.ev("/nothing was sent/.test(document.querySelector('#notices').textContent)"), `${how}: it says so`);
+    }
+  },
+
+  async "an armed button is armed for what it was, and for nothing it becomes"(site, tab) {
+    const d = decision(site, "Keep the backups?"), yes = `[...${item(d)}.querySelectorAll('button.act[data-reply]')].find((x) => x.dataset.reply === "yes")`;
+    await signIn(site, tab);
+    await tab.go(site.origin + "/#needs");
+    await tab.until(`!!${yes} && !${yes}.disabled`);
+    await sleep(900);
+    await watchPlace(tab, yes);
+    // The page is served late, and its first answer is still the old card.
+    let late = true;
+    const old = await (await fetch(site.origin + "/")).text();
+    site.rewrite = (h) => { if (!late) return h; return old.replace(/data-version="[^"]*"/, `data-version="late${Date.now()}"`); };
+    await tab.click(yes);
+    await tab.until(`${yes}.dataset.state === "armed"`);
+    site.podio("decision", "set", String(d), "--title", "Delete the backups?");
+    await sleep(400);
+    await tab.click(yes);
+    await tab.until("__posts.length === 1", "the press that is refused");
+    let armed = false;
+    for (let i = 0; i < 24 && !armed; i++) {
+      if (await tab.ev(`!!${yes} && !${yes}.disabled && ${yes}.dataset.state !== "armed"`)) { await tab.click(yes); armed = await tab.ev(`${yes}.dataset.state === "armed"`); }
+      await sleep(50);
+    }
+    assert.ok(armed, "armed on the old card");
+    late = false;
+    await tab.until(`${item(d)}.textContent.includes("Delete the backups?") || Date.now() - (window.__from ||= Date.now()) > 4000`, "the new card, if it comes in");
+    if (await tab.ev(`${item(d)}.textContent.includes("Delete the backups?")`)) assert.notEqual(await tab.ev(`${yes}.dataset.state`), "armed", "still armed on another question");
+    await sleep(900);
+    await tab.click(yes);
+    await sleep(600);
+    assert.equal(site.podio("decision", "list").length, 1, "one press answered it");
+  },
+
+  async "a second tap after an action that finishes a card does nothing to the next"(site, tab) {
+    await signIn(site, (site.todo("The first one"), tab));
+    const kinds = [
+      ["Done", (id) => button(id, "done"), 1], ["Not doing", (id) => button(id, "skip"), 1],
+      ["a reply", (id) => `${item(id)}.querySelector('button.act[data-reply=yes]')`, 2], ["Send", (id) => `${item(id)}.querySelector('button.act[data-free]')`, 2],
+      ["a row's Done", (id) => `${row(id)}.querySelector('.row-act')`, 2],
+    ];
+    const left = () => ["todo", "decision"].reduce((n, k) => n + site.podio(k, "list").length, 0);
+    for (const phone of [true, false]) for (const [name, at, taps] of kinds) for (const wait of name === "Done" ? [0, 150, 350, 550] : [0, 400]) {
+      if (name === "a row's Done" && wait) continue;
+      const what = `${name}, ${phone ? "phone" : "desktop, opened by its address"}, ${wait} ms`;
+      await tab.size(phone);
+      // Two alike, so that the next has the same button in the same place.
+      const add = () => (/reply|Send/.test(name) ? decision(site, "Ship it?") : site.todo("To do"));
+      const [a] = [add(), add()], n = left();
+      await tab.ev("sessionStorage.clear()");
+      await tab.go(site.origin + "/#needs");
+      if (name !== "a row's Done") { await tab.ev(`location.hash = "#item-" + encodeURIComponent(${item(a)}.dataset.for)`); await sleep(400); }
+      const b = at(a);
+      if (name === "Send") {
+        await tab.ev(`document.querySelectorAll("details.free").forEach((d) => { d.open = true; })`);
+        await tab.click(`${item(a)}.querySelector('textarea[data-field=free]')`);
+        await tab.type("eu-west");
+      }
+      await tab.until(`!${b}.disabled`, what);
+      await sleep(1000);
+      if (taps === 2) { await tab.click(b); await tab.until(`${b}.dataset.state === "armed"`, what + ": armed"); }
+      const [x, y] = await tab.at(b);
+      // The tap after it, and more as soon as another card is there.
+      await tab.ev(`window.__tapped = 0; { const mine = ${item(a)}; const more = async () => { __tapped++; await __tap(${x}, ${y}, { touch: ${phone} }); setTimeout(async () => { await __tap(${x}, ${y}, { touch: ${phone} }); __tapped++; }, 90); };
+        const see = () => { if (mine.hidden || !mine.isConnected || !document.querySelector("main").hasAttribute("data-full")) return void setTimeout(more, ${wait}); requestAnimationFrame(see); }; if (${name !== "a row's Done"}) requestAnimationFrame(see); } true`);
+      await tab.click(b);
+      await tab.ev(`__tap(${x}, ${y}, { touch: ${phone} })`);
+      if (name !== "a row's Done") await tab.until("__tapped === 2", what + ": the taps");
+      await sleep(700);
+      assert.equal(left(), n - 1, `${what}: only the one it was on is over`);
+    }
+  },
+
+  async "a rule list that changes never puts another Revoke under the pointer"(site, tab) {
+    site.todo("The first one");
+    await signIn(site, tab);
+    // The rules are of this test: the page is told of them, and what it revokes is kept.
+    await tab.send("Page.addScriptToEvaluateOnNewDocument", { source: `window.__revoked = []; { const real = window.fetch; window.__rules = ["alpha", "beta", "gamma", "delta"].map((k) => ({ key: "allow." + k, rule: "Allow " + k, scope: "t", login: "me@github", at: "2026-12-01T00:00:00Z" }));
+      window.fetch = async (u, o) => { if (String(u).endsWith("/security/set")) { const b = JSON.parse(o.body); __revoked.push(b.key); await new Promise((ok) => setTimeout(ok, 900)); __rules = __rules.filter((r) => r.key !== b.key); return new Response(JSON.stringify({ key: b.key }), { status: 200 }); }
+        const r = await real(u, o); if (!String(u).endsWith("/whoami")) return r; return new Response(JSON.stringify({ ...(await r.json()), allow_rules: __rules })); }; }` });
+    await tab.go(site.origin + "/#more");
+    await tab.until("!!document.querySelector('details.settings')");
+    await tab.ev("document.querySelector('details.settings').open = true");
+    const revoke = (k) => `document.querySelector('.allow-item button[data-key="allow.${k}"]')`;
+    await tab.until(`!!${revoke("alpha")} && !${revoke("alpha")}.disabled`);
+    await sleep(900);
+    await tab.click(revoke("alpha"));
+    await tab.click(revoke("alpha"));
+    await tab.until("__revoked.length === 1");
+    const [x, y] = await tab.at(revoke("gamma"));
+    await watchPlace(tab, revoke("gamma"));
+    await move(tab, x, y);
+    await sleep(3000);
+    await keptPlace(tab, "the rule aimed at");
+    for (let i = 0; i < 2; i++) { for (const type of ["mousePressed", "mouseReleased"]) await tab.send("Input.dispatchMouseEvent", { type, x, y, button: "left", clickCount: 1 }); await sleep(300); }
+    assert.deepEqual(await tab.ev("__revoked"), ["allow.alpha", "allow.gamma"]);
+    await tab.away();
+    await tab.until(`!${revoke("alpha")} && !${revoke("gamma")}`, "the list, once the pointer is away");
+  },
+
+  async "what is typed while a note is being saved stays, and is saved next"(site, tab) {
+    const id = site.todo("The first one");
+    await signIn(site, tab);
+    await showItem(site, tab, id);
+    const box = `${item(id)}.querySelector('textarea[data-field=note]')`, save = button(id, "note");
+    await tab.ev(`${box}.closest("details").open = true`);
+    await tab.click(box);
+    await tab.type("The first part");
+    await sleep(900);
+    site.slow = 1500;
+    await tab.click(save);
+    await tab.click(box);
+    await tab.type(", and more");
+    await tab.until(`${item(id)}.querySelector(".result").textContent !== "Working…" && !${save}.disabled`, "the first to be saved");
+    assert.equal(await tab.ev(`${box}.value`), ", and more");
+    site.slow = 0;
+    await sleep(1200);
+    await tab.click(save);
+    await tab.until(`${item(id)}.textContent.includes(", and more") && ${box}.value === ""`, "the second", 6000).catch(async () => { await tab.click(save); await tab.until(`${box}.value === ""`, "the second, once confirmed"); });
+    const notes = JSON.stringify(site.podio("todo", "list"));
+    assert.ok(notes.includes("The first part") && notes.includes(", and more"), notes);
+  },
+
+  async "all of a long headline can be read, and it moves nothing"(site, tab) {
+    const id = site.todo("The first one"), long = "Merge the release first, then answer the two questions about the region, and look at the failed run before anything else because it holds up everybody. ".repeat(2).trim();
+    await signIn(site, tab);
+    site.rewrite = (h) => h.replace(/<h1 class="headline"[^>]*>[^<]*<\/h1>/, `<h1 class="headline" title="${long}">${long}</h1>`);
+    for (const phone of [false, true]) {
+      await tab.size(phone);
+      await tab.go(site.origin + "/#needs");
+      await sleep(1000);
+      const act = `${row(id)}.querySelector('.row-act')`;
+      await watchPlace(tab, act);
+      const more = "document.querySelector('#headline-more')";
+      assert.ok(await tab.ev(`!!${more} && !${more}.hidden`), "it says there is more");
+      await tab.click(more);
+      const all = "document.querySelector('#headline-all')";
+      assert.ok(await tab.ev(`(() => { const e = ${all}, r = e.getBoundingClientRect(); return !e.hidden && e.textContent === ${JSON.stringify(long)} && e.scrollHeight <= e.clientHeight + 1 && r.left >= 0 && r.right <= innerWidth && r.bottom <= innerHeight; })()`), "all of it is on the screen");
+      await tab.shot(`headline-open-${phone ? "phone" : "desktop"}`);
+      await tab.click(all);
+      assert.ok(await tab.ev(`${all}.hidden`), "a press on it closes it");
+      await keptPlace(tab, "the row's button");
+    }
+    site.rewrite = (h) => h;
+    await tab.go(site.origin + "/#needs");
+    assert.ok(await tab.ev("document.querySelector('#headline-more')?.hidden !== false"), "a short one needs no button");
+  },
+
+  async "a page with 270 cards loads and takes an update without stopping"(site, tab) {
+    const a = site.todo("The first one"), b = site.todo("One of many");
+    await signIn(site, tab);
+    site.rewrite = many(b);
+    const works = `(() => { try { return document.querySelectorAll(".uk-session").length > 260 && !!customElements.get("uk-session-list") && !${button(a, "done")}.disabled; } catch { return false; } })()`;
+    for (const [phone, slow, most] of [[false, 1, 6000], [true, 4, 25000]]) {
+      await tab.size(phone);
+      await tab.send("Page.navigate", { url: "about:blank" });
+      await tab.send("Emulation.setCPUThrottlingRate", { rate: slow });
+      const at = Date.now();
+      await tab.send("Page.navigate", { url: site.origin + "/#needs" });
+      await tab.until(works, "a page that works", 120000).catch(() => {});
+      const took = Date.now() - at;
+      assert.ok(took < most, `${phone ? "phone" : "desktop"}: it took ${took} ms until a tap works`);
+      await tab.ev("window.__long = 0; new PerformanceObserver((l) => { for (const e of l.getEntries()) __long = Math.max(__long, e.duration); }).observe({ type: 'longtask' }); true");
+      site.podio("todo", "set", String(a), `The first one, reworded ${slow}`);
+      await tab.until(`${row(a)}.textContent.includes("reworded ${slow}")`, "the update");
+      await sleep(1500);
+      const long = await tab.ev("__long");
+      assert.ok(long < 300 * slow, `${phone ? "phone" : "desktop"}: a task of ${Math.round(long)} ms for one card`);
+      await tab.send("Emulation.setCPUThrottlingRate", { rate: 1 });
+      console.log(`     ${phone ? "phone at 4x" : "desktop"}: ${took} ms until a tap works, longest task of an update ${Math.round(long)} ms`);
+    }
+  },
+
+  async "an update that comes in parts changes each card whole, and a press between two parts is on what it shows"(site, tab) {
+    const a = site.todo("The first one"), b = site.todo("One of many"), copies = many(b, 100);
+    await signIn(site, tab);
+    let k = 0;
+    site.rewrite = (h) => copies(h).replace(/(data-(?:id|for|card)="todo:\d+@[^"]*)"/g, `$1${k}"`).replaceAll("One of many", k % 2 ? `One of many, ${k}, with so much more to say that its title takes another line of the list and of the card` : `One of many, ${k}`);
+    site.answer = (q) => (q.method === "POST" && q.url === "/todo" ? { status: 500, body: { error: "kept by the test" } } : null);
+    for (const phone of [false, true]) {
+      await tab.size(phone);
+      await tab.go(site.origin + "/#needs");
+      await tab.until(`document.querySelectorAll(".uk-session").length > 100 && !${button(a, "done")}.disabled`);
+      await tab.ev(`(() => {
+        window.__torn = []; window.__parts = new Set(); window.__pressed = [];
+        const said = (e) => (e.textContent.match(/One of many, (\\d+)/) || [])[1];
+        const look = () => {
+          const items = new Map([...document.querySelectorAll(".detail-item")].map((e) => [e.dataset.for, e])), listed = new Map([...document.querySelectorAll(".uk-palette__item")].map((e) => [e.dataset.id, e]));
+          let fresh = 0;
+          for (const row of document.querySelectorAll(".uk-session")) {
+            const id = row.dataset.id, item = items.get(id), entry = listed.get(id), want = said(row);
+            if (want === undefined) continue;
+            if (!item || !entry || said(item) !== want || said(entry) !== want || !id.endsWith(want) || [...item.querySelectorAll("[data-card]")].some((x) => x.dataset.card !== id)) __torn.push(id + " says " + want);
+            if (id.endsWith(window.__k)) fresh++;
+          }
+          __parts.add(fresh);
+        };
+        new MessageChannel(); setInterval(look, 0); look();
+        const real = window.fetch;
+        window.fetch = (u, o) => { if (o && o.method === "POST") __pressed.at(-1).sent = JSON.parse(o.body).card; return real(u, o); };
+        window.__press = async (e) => { const r = e.getBoundingClientRect(), x = r.left + r.width / 2, y = r.top + r.height / 2, on = document.elementFromPoint(x, y)?.closest("button.act, .row-act"); if (!on) return; const home = on.closest(".detail-item, .uk-session"); __pressed.push({ shown: home.dataset.for || home.dataset.id }); await __tap(x, y, { touch: ${phone} }); };
+      })()`);
+      const [x, y] = await tab.at(row(a) + ".querySelector('.row-act')");
+      for (let turn = 0; turn < 6; turn++) {
+        k++;
+        await tab.ev(`window.__k = "${k}"; __parts.clear(); __pressed.length = 0; document.querySelectorAll("#notices button").forEach((e) => e.click()); true`);
+        if (!phone && turn >= 3) {
+          await watchPlace(tab, `document.elementFromPoint(${x}, ${y}).closest(".row-act")`);
+          await move(tab, x, y);
+        }
+        await tab.send("Emulation.setCPUThrottlingRate", { rate: 4 });
+        // A press in each of the first parts, on a card's Done and on a row's. It arms the row's, which
+        // changes its size, so a turn that watches a button's place has none.
+        if (phone || turn < 3) await tab.ev(`(() => { const parts = new Set(); let n = 0; const see = () => { const now = document.querySelectorAll('.uk-session[data-id$="${k}"]').length; if (now && !parts.has(now) && n < 4) { parts.add(now); n++; __press(n % 2 ? document.querySelector(".detail-item:not([hidden]) button.act[data-action=done]") || document.querySelector(".row-act") : [...document.querySelectorAll(".row-act")].find((e) => { const r = e.getBoundingClientRect(); return r.top > 150 && r.bottom < innerHeight - 100; })); } if (n < 4) setTimeout(see, 0); }; see(); })()`);
+        site.podio("note", `turn ${phone} ${turn}`);
+        site.podio("todo", "set", String(a), `The first one, turn ${k}`);
+        if (!phone && turn >= 3) {
+          await sleep(4000);
+          await keptPlace(tab, "through every part");
+          await tab.away();
+        }
+        await tab.until(`document.querySelectorAll('.uk-session[data-id$="${k}"]').length > 100`, "every part", 30000);
+        await tab.send("Emulation.setCPUThrottlingRate", { rate: 1 });
+        const { torn, parts, pressed } = await tab.ev("({ torn: __torn.slice(0, 5), parts: [...__parts], pressed: __pressed })");
+        assert.deepEqual(torn, [], "a card half changed");
+        assert.ok(parts.length > 3, `it came in parts: ${parts}`);
+        for (const p of pressed) assert.ok(!p.sent || p.sent === p.shown, `sent ${p.sent} for ${p.shown}`);
+        await sleep(900);
+      }
+    }
+  },
+
+  async "a second finger can't hold a button unrecorded"(site, tab) {
+    site.pr(HEAD, "APPROVED");
+    const m = site.todo("Merge o/r#7", "--merge", `https://github.com/o/r/pull/7@${HEAD}`), merge = button(m, "merge");
+    await signIn(site, tab);
+    await tab.size(true);
+    await tab.go(site.origin + "/#needs");
+    await tab.click(row(m) + ".querySelector('.uk-session__title')");
+    await tab.until(`!!${merge} && !${merge}.disabled`);
+    await sleep(1000);
+    await tab.ev(`window.__held = 0; document.addEventListener("uk-hold", () => { __held++; }, true); window.__sent = 0; { const real = window.fetch; window.fetch = (u, o) => { if (String(u).endsWith("/merge")) __sent++; return real(u, o); }; } true`);
+    await tab.click(merge);
+    await tab.until(`${merge}.dataset.state === "armed"`);
+    const [x, y] = await tab.at(merge), rest = { x: 60, y: 200, id: 1 };
+    await tab.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [rest] });
+    await tab.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [rest, { x, y, id: 2 }] });
+    await sleep(1000);
+    await tab.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    await sleep(300);
+    assert.equal(await tab.ev("__held + __sent"), 0);
+  },
+
+  async "a card that grows under a resting pointer isn't left cut once it has gone"(site, tab) {
+    const id = site.todo("The first one"), done = button(id, "done");
+    await signIn(site, tab);
+    await showItem(site, tab, id);
+    const [x, y] = await tab.at(done);
+    await move(tab, x, y);
+    await noteFromElsewhere(tab, id, "a long note ".repeat(40));
+    await tab.until(noted(id), "the note, though the pointer stays", 20000);
+    await sleep(300);
+    await tab.away();
+    await tab.until("!document.querySelector('#detail').style.height", "the detail to have its own height again", 5000);
+    const cut = await tab.ev(`(() => { ${done}.scrollIntoView({ block: "nearest" }); const p = document.querySelector("#detail"), b = ${done}.getBoundingClientRect(), r = p.getBoundingClientRect(); return b.bottom > r.bottom || b.top < r.top; })()`);
+    assert.ok(!cut, "Done shows whole");
+  },
+
+  async "a press refused on a page too old for its server says to reload"(site, tab) {
+    const id = site.todo("The first one");
+    await signIn(site, tab);
+    await showItem(site, tab, id);
+    site.rewrite = (h) => h.replace(/data-page="\d+"/, 'data-page="0"');
+    site.podio("todo", "set", String(id), "Another thing");
+    await tab.until("!document.querySelector('#stale').hidden", "the page to say it is old");
+    await sleep(900);
+    await tab.click(button(id, "done"));
+    await tab.until("/nothing was sent/.test(document.querySelector('#notices').textContent)", "the refusal");
+    assert.ok(await tab.ev("/Reload the page/.test(document.querySelector('#notices').textContent)"), await tab.ev("document.querySelector('#notices').textContent"));
+    assert.equal(site.podio("todo", "list").length, 1);
+  },
+
   async "a change that goes around the gate is noticed"(site, tab) {
     site.todo("First task");
     await tab.go(site.origin + "/#needs");
@@ -1235,11 +1594,12 @@ const CASES = {
     await tab.down(button(d, "answer"));
     site.podio("decision", "set", String(d), "--what", "A third question.");
     site.podio("todo", "set", String(a), "First task, again");
-    await tab.until(`${row(a)}.textContent.includes("again")`);
-    assert.ok(await tab.ev(`!${item(d)}.textContent.includes("A third question")`));
+    await sleep(2500);
+    assert.ok(await tab.ev(`!${item(d)}.textContent.includes("A third question") && !${row(a)}.textContent.includes("again")`), "nothing comes in under a press");
     await tab.up();
     await tab.away();
     await tab.until(`${item(d)}.textContent.includes("A third question")`, "it changes once let go");
+    await tab.until(`${row(a)}.textContent.includes("again")`);
     await tab.same(`decision:${d}`, `todo:${a}`);
   },
 
@@ -1260,9 +1620,10 @@ const CASES = {
     await tab.down("window.__b");
     await tab.until("__b.dataset.holding !== undefined");
     site.podio("todo", "set", String(a), "First task, reworded");
-    await tab.until(`${row(a)}.textContent.includes("reworded")`);
     await tab.until("__held === 1", "the hold goes through");
+    assert.ok(!(await tab.ev(`${row(a)}.textContent.includes("reworded")`)), "nothing comes in under the finger");
     await tab.up();
+    await tab.until(`${row(a)}.textContent.includes("reworded")`, "the other card, with the finger up");
     await tab.until(`${item(m)}.querySelector(".result").textContent.startsWith("Confirm with your passkey")`);
     await tab.shot("passkey-prompt-phone-light");
     await tab.same(`todo:${m}`);
@@ -1759,28 +2120,32 @@ const CASES = {
   },
 };
 
-let failed = 0;
-for (const [name, run] of Object.entries(CASES)) {
-  if (args.length && !args.some((a) => name.includes(a))) continue;
-  const site = new Site();
-  let tab;
-  const at = Date.now();
-  try {
-    await site.start();
-    tab = await Tab.launch(site.dir);
-    tab.site = site;
-    await tab.size(false);
-    await run(site, tab);
-    assert.deepEqual(tab.errors, [], "errors in the page");
-    assert.deepEqual(await tab.ev("window.__bypassed || []"), [], "changes that went around the gate");
-    console.log(`ok   ${name} (${((Date.now() - at) / 1000).toFixed(1)} s)`);
-  } catch (e) {
-    failed++;
-    console.log(`FAIL ${name}\n${e.stack}\n${tab ? tab.errors.join("\n") : ""}`);
-    if (tab) await tab.shot("failed-" + name.slice(0, 40).replace(/\W+/g, "-")).catch(() => {});
-  } finally {
-    if (tab) await tab.close();
-    await site.stop().catch((e) => console.log(String(e)));
+export { Site, Tab, HEAD, ME, sleep, signIn, item, row, button };
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  let failed = 0;
+  for (const [name, run] of Object.entries(CASES)) {
+    if (args.length && !args.some((a) => name.includes(a))) continue;
+    const site = new Site();
+    let tab;
+    const at = Date.now();
+    try {
+      await site.start();
+      tab = await Tab.launch(site.dir);
+      tab.site = site;
+      await tab.size(false);
+      await run(site, tab);
+      assert.deepEqual(tab.errors, [], "errors in the page");
+      assert.deepEqual(await tab.ev("window.__bypassed || []"), [], "changes that went around the gate");
+      console.log(`ok   ${name} (${((Date.now() - at) / 1000).toFixed(1)} s)`);
+    } catch (e) {
+      failed++;
+      console.log(`FAIL ${name}\n${e.stack}\n${tab ? tab.errors.join("\n") : ""}`);
+      if (tab) await tab.shot("failed-" + name.slice(0, 40).replace(/\W+/g, "-")).catch(() => {});
+    } finally {
+      if (tab) await tab.close();
+      await site.stop().catch((e) => console.log(String(e)));
+    }
   }
+  process.exitCode = failed ? 1 : 0;
 }
-process.exitCode = failed ? 1 : 0;

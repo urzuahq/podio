@@ -12,6 +12,10 @@ header { margin-bottom: var(--uk-space-20); }
 .headline { font-size: var(--uk-text-20); line-height: 1.3; font-weight: var(--uk-weight-semibold); letter-spacing: var(--uk-tracking-display); margin: var(--uk-space-4) 0 var(--uk-space-8); }
 /* Its words change with the counts and by hand: it keeps its height, and the rest is in its title. */
 .headline { height: 1.3em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+header { position: relative; }
+#headline-more { position: absolute; right: 0; box-shadow: 0 0 0 var(--uk-space-6) var(--uk-bg-canvas); }
+#headline-more[hidden], #headline-all[hidden] { display: none; }
+#headline-all { position: absolute; inset-inline: 0; z-index: var(--uk-z-overlay); padding: var(--uk-space-12); font-size: var(--uk-text-17); line-height: 1.4; overflow-wrap: anywhere; background: var(--uk-bg-surface); border: var(--uk-line-hairline) solid var(--uk-border-default); border-radius: var(--uk-radius-md); box-shadow: var(--uk-shadow-1); }
 .meta { font-size: var(--uk-text-13); color: var(--uk-text-muted); display: flex; gap: var(--uk-space-10); flex-wrap: wrap; align-items: center; }
 .stale { color: var(--uk-status-needs-text); font-weight: var(--uk-weight-semibold); }
 .error { color: var(--uk-status-error-text); font-weight: var(--uk-weight-semibold); }
@@ -210,7 +214,8 @@ main:is([data-view=decisions], [data-view=prs], [data-view=todo]) .uk-section__c
 /* A newer version waits until the person is done with this one. */
 .uk-session[data-newer] .uk-session__glyph { border-radius: var(--uk-radius-full); box-shadow: 0 0 0 var(--uk-space-2) var(--uk-accent-base); }
 .detail__pos[data-gone] { color: var(--uk-text-primary); font-weight: var(--uk-weight-semibold); }
-#view-needs > section:has(> .empty:not([id])) > .for-you-bar, .inbox:not(:has(.uk-session)) { display: none; }
+/* The script marks these: a `:has()` here made every layout with 300 cards read the whole list. */
+#view-needs > section[data-none] > .for-you-bar, .inbox[data-none] { display: none; }
 .page-note { position: fixed; top: calc(var(--uk-size-touch) + var(--uk-space-16)); right: var(--uk-space-16); z-index: var(--uk-z-overlay); display: grid; gap: var(--uk-space-8); justify-items: end; }
 .page-note > span { padding: var(--uk-space-6) var(--uk-space-12); font-size: var(--uk-text-13); background: var(--uk-bg-surface); border: var(--uk-line-hairline) solid var(--uk-border-default); border-radius: var(--uk-radius-md); box-shadow: var(--uk-shadow-1); }
 .page-note > span[hidden] { display: none; }

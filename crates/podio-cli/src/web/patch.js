@@ -39,11 +39,20 @@ const podioPatch = (() => {
   }
   const looseKey = (e) => { const k = exactKey(e); return k && !k.startsWith("act ") ? subject(k) : k; };
   const shape = (n) => (isEl(n) ? (exactKey(n) ? null : n.localName + "." + (n.classList[0] || "")) : "#" + n.nodeType);
+  /** The unkeyed children that are the only ones of their shape on both sides are each other. */
+  function lone(was, now) {
+    const count = (l) => { const m = new Map(); for (const n of l) { const s = shape(n); if (s !== null) m.set(s, m.has(s) ? null : n); } return m; };
+    const a = count(was), b = count(now), pairs = [];
+    for (const [s, n] of b) if (n && a.get(s) && a.get(s).nodeName === n.nodeName) pairs.push([n, a.get(s)]);
+    return pairs;
+  }
   const whole = (n) => (isEl(n) ? (exactKey(n) ? null : n.outerHTML) : "#" + n.nodeValue);
 
   /** Which old child each new child is. */
   function match(was, now) {
     const of = new Map(), taken = new Set();
+    // Most need no closer look, which writes each out as text: a whole list, for one.
+    for (const [n, b] of lone(was, now)) { of.set(n, b); taken.add(b); }
     for (const key of [(n) => (isEl(n) ? exactKey(n) : null), (n) => (isEl(n) ? looseKey(n) : null), whole, shape]) {
       const free = new Map();
       for (const b of was) {
