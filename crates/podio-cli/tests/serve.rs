@@ -5933,7 +5933,8 @@ fn approve_all_approves_each_card_under_one_policy_on_a_fresh_step_up_for_that_l
 
     let page = s.get("/").text;
     assert!(
-        page.contains("<uk-batch-approval class=\"uk-batch approve-batch\""),
+        page.contains("<uk-batch-approval class=\"uk-batch approve-batch\"")
+            && !page.contains("type=\"checkbox\""),
         "{page}"
     );
     assert!(
