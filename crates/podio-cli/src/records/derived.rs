@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::outside::one_line;
 use podio_state::{direct, Collection, Event, State};
 use serde_json::{json, Map, Value};
 
@@ -367,8 +368,8 @@ pub(crate) fn pull_report(st: &mut State, lim: Limits, now_s: i64, events: &[Eve
                 py(m.get("id")),
                 py(m.get("kind")),
                 py(m.get("from")),
-                text(m, "ref").filter(|r| !r.is_empty()).unwrap_or("-"),
-                py(m.get("summary")),
+                one_line(text(m, "ref").filter(|r| !r.is_empty()).unwrap_or("-"), 200),
+                one_line(&py(m.get("summary")), 200),
                 if is_set(m.get("wake_asked")) {
                     " (asked to wake)"
                 } else {
@@ -398,7 +399,7 @@ pub(crate) fn pull_report(st: &mut State, lim: Limits, now_s: i64, events: &[Eve
                 "decision {} open since {}: {}",
                 py(d.get("id")),
                 first16(text(d, "since").unwrap_or("")),
-                py(d.get("title"))
+                one_line(&py(d.get("title")), 200)
             )
         })
         .collect();
@@ -473,7 +474,7 @@ pub(crate) fn pull_report(st: &mut State, lim: Limits, now_s: i64, events: &[Eve
             py(m.get("from")),
             py(m.get("to")),
             first16(text(m, "sent").unwrap_or("")),
-            py(m.get("summary"))
+            crate::outside::quote(&py(m.get("summary")))
         );
         let item = json!({"id": st.next_id(), "from": "kit/messages", "kind": "fyi", "ref": Value::Null,
                           "at": now(), "woke": false, "summary": line.chars().take(160).collect::<String>(), "text": line});
@@ -629,7 +630,7 @@ fn auto_headline(
         };
         return format!(
             "{}{more}",
-            sentence(&format!("Urgent: {}", py(u.get("title"))))
+            sentence(&format!("Urgent: {}", one_line(&py(u.get("title")), 200)))
         );
     }
     if let Some(first) = decisions.first() {
@@ -645,7 +646,7 @@ fn auto_headline(
                 "{n} decision{} need{} you. First: {}",
                 if n > 1 { "s" } else { "" },
                 if n > 1 { "" } else { "s" },
-                py(first.get("title"))
+                one_line(&py(first.get("title")), 200)
             ))
         );
     }

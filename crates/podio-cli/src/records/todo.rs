@@ -264,6 +264,7 @@ pub(super) fn run(verb: Verb, ctx: &Ctx) -> Res {
             let Some(title) = title.filter(|t| !t.is_empty()) else {
                 return die("todo add needs a title: podio todo add \"<what the user must do>\" [--why ...] [--step ...] [--size ...]");
             };
+            crate::outside::plain("title", &title).or_else(die)?;
             if let Some(repo) = asks_for_github(Some(&title), &f) {
                 if probe.merge_enabled(&repo)?.is_none() {
                     return die(format!("{repo} lets the page approve and merge its PRs, so don't ask for that as a task. Use `podio ready <pr url>@<head>` (Merge card) or `podio ready <pr url>@<head> --approve-only` (Approve card)"));
@@ -288,6 +289,9 @@ pub(super) fn run(verb: Verb, ctx: &Ctx) -> Res {
             Ok(res)
         }
         Verb::Set { id, text: new, f } => {
+            if let Some(new) = &new {
+                crate::outside::plain("title", new).or_else(die)?;
+            }
             let i = find(st, Collection::Todos, "id", &id, "todo")?;
             guard_owner(actor, &st.list(Collection::Todos)[i], "todo")?;
             let mut t = st.list(Collection::Todos)[i].clone();

@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::outside::one_line;
 use podio_state::{Collection, State};
 use serde_json::{json, Value};
 
@@ -233,12 +234,12 @@ fn waiting_text(st: &State, split: &Split, url: Option<&str>) -> String {
             } else {
                 ""
             },
-            display(d.get("title"))
+            one_line(&display(d.get("title")), 200)
         );
         if !links.is_empty() {
             line.push_str(&format!(" · {}", links.join(", ")));
         }
-        lines.push(line);
+        lines.push(crate::outside::line(&line));
     }
     lines.join("\n")
 }
@@ -263,7 +264,10 @@ pub(super) fn run(ctx: &Ctx, a: Args) -> Result<()> {
     let tail = if gaps.is_empty() {
         String::new()
     } else {
-        let items: Vec<String> = gaps.iter().map(|g| format!("- {g}")).collect();
+        let items: Vec<String> = gaps
+            .iter()
+            .map(|g| crate::outside::line(&format!("- {g}")))
+            .collect();
         format!("\n\n**Open PRs with no Merge card:**\n{}", items.join("\n"))
     };
     let split = split(&store, &st)?;
@@ -326,7 +330,7 @@ fn line(store: &podio_state::Store, st: &State, as_json: bool) -> Result<()> {
         let titles: Vec<String> = urgent
             .iter()
             .take(3)
-            .map(|i| display(i.get("title")))
+            .map(|i| one_line(&display(i.get("title")), 200))
             .collect();
         text.push_str(&format!(
             " ({} urgent: {})",

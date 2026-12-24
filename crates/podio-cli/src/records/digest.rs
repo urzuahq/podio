@@ -1,3 +1,4 @@
+use crate::outside::one_line;
 use std::collections::BTreeSet;
 
 use podio_state::{Collection, State};
@@ -50,7 +51,7 @@ pub(super) fn run(a: Args, ctx: &Ctx) -> Res {
             merged.push(format!(
                 "#{} {} ({}, {}{past})",
                 py_str(p.get("number")),
-                text(p, "title").unwrap_or(""),
+                one_line(text(p, "title").unwrap_or(""), 200),
                 p.get("domain")
                     .filter(|d| is_set(Some(d)))
                     .map_or("no domain".to_string(), |d| py_str(Some(d))),
@@ -63,7 +64,7 @@ pub(super) fn run(a: Args, ctx: &Ctx) -> Res {
         if recent(d.get("finished"))? {
             deploys.push(format!(
                 "{}: {}{}",
-                py_str(d.get("title")),
+                one_line(&py_str(d.get("title")), 200),
                 py_str(d.get("state")),
                 if is_set(d.get("verified")) {
                     ", verified"

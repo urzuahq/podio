@@ -55,7 +55,7 @@ fn write(v: &Value, out: &mut String) {
 }
 
 pub(crate) fn out(v: &Value) {
-    println!("{}", dumps(v));
+    println!("{}", crate::outside::json(&dumps(v)));
 }
 
 /// A Python `repr` of a string, as the running engine's messages show names.
