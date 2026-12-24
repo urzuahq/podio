@@ -1813,6 +1813,8 @@
   function noteSettled(now) {
     for (const [key, a] of settled) {
       const n = now.get(key);
+      // Gone from the server's page, but still here until the press on it has ended.
+      if (!n && marks(key).length) continue;
       if (n && n.id === a.id && n.row.dataset.state === a.state && Date.now() - a.at < 30000) continue;
       settled.delete(key);
       for (const e of marks(key)) {

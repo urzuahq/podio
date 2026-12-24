@@ -540,10 +540,14 @@ const CASES = {
     site.podio("todo", "set", String(b), "Second task, reworded");
     while (site.pages === reads) await sleep(20);
     await sleep(300);
+    // The button is let go only after the server's page has dropped the card.
     await tab.click(button(a, "done"));
+    await tab.ev(`${item(a)}.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }))`);
     await tab.until(`${row(a)} && ${row(a)}.dataset.acted !== undefined`, "the row at once, before any page is read");
     site.gate = null;
     open();
+    await tab.until(`${row(a)}.dataset.gone !== undefined`, "the card to end while it is pressed");
+    await tab.ev(`document.dispatchEvent(new PointerEvent("pointerup", { bubbles: true }))`);
     await tab.until(`!${row(a)}`);
     await tab.until(`!${item(b)}.hidden && ${row(b)}.textContent.includes("reworded")`, "the next one opens");
     await sleep(1000);
