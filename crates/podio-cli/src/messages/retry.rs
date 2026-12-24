@@ -72,6 +72,13 @@ pub(super) fn trying(m: &Value) -> bool {
     pending(m) && m["retry"]["trying"] == true && stamp(&m["retry"], "at") > clock::now_secs()
 }
 
+/// The `retry` of a message stored for its first try. It has no `route` until someone takes it.
+pub(super) fn due_now() -> Value {
+    let now = clock::now_secs();
+    json!({"at": clock::iso(now), "until": clock::iso(now + setting("PODIO_RETRY_FOR", KEEP_FOR)),
+           "tries": 1})
+}
+
 /// One try at a message, taken from the store.
 pub(super) struct Job {
     pub id: Value,
@@ -89,7 +96,11 @@ pub(super) struct Job {
 pub(super) fn take(m: &mut Value, plan: Plan, text: String, again: bool) -> Job {
     let now = clock::now_secs();
     let old = m.get("retry").cloned();
-    let tries = old.as_ref().and_then(|r| r["tries"].as_i64()).unwrap_or(0) + 1;
+    let untried = old.is_some() && !m["route"].is_string();
+    let tries = match old.as_ref().and_then(|r| r["tries"].as_i64()) {
+        Some(n) if !untried => n + 1,
+        _ => 1,
+    };
     let until = old
         .as_ref()
         .filter(|_| !again)
@@ -100,7 +111,7 @@ pub(super) fn take(m: &mut Value, plan: Plan, text: String, again: bool) -> Job 
         .as_ref()
         .and_then(|r| r["after"].as_str())
         .map(str::to_string);
-    let tried = old.is_some() || matches!(m["route"].as_str(), Some("local" | "ssh"));
+    let tried = (old.is_some() && !untried) || matches!(m["route"].as_str(), Some("local" | "ssh"));
     let mut retry = json!({"at": clock::iso(now + LEASE), "until": clock::iso(until),
                            "tries": tries, "trying": true});
     if let Some(a) = &after {
@@ -304,6 +315,7 @@ fn take_due(st: &mut State, id: &Value) -> Result<Option<Job>> {
         Err(e) => {
             m["error"] = e.into();
             stop(m);
+            super::send::given_up(st, id)?;
             Ok(None)
         }
     }
@@ -335,7 +347,11 @@ fn try_one(ctx: &Ctx, who: &Actor, id: &Value) -> Result<()> {
     let tried = attempt(ctx, &job);
     tx(ctx, who, |st| {
         let m = find_mut(st, Collection::Messages, &display(Some(id)), "message")?;
+        let ours = mine(m, job.tries);
         settle(m, job.tries, tried, true);
+        if ours {
+            super::send::given_up(st, id)?;
+        }
         Ok(())
     })
 }

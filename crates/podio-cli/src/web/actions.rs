@@ -1138,10 +1138,7 @@ impl Told {
 
 /// Whether a page outcome the owner didn't get may wake central: `central_wake` is `default`, or
 /// `page_wake` is `always`; and central has a thread to send to.
-fn central_wakes(app: &App) -> bool {
-    let Some(st) = app.ctx.open_read_only().ok().and_then(|s| s.read().ok()) else {
-        return false;
-    };
+fn central_wakes(st: &State) -> bool {
     let wake_ok = st
         .meta
         .get("central_wake")
@@ -1206,7 +1203,8 @@ pub(super) fn tell_owner(app: &App, login: &str, owner: Option<&str>, note: &Not
         send(o, &note.text, &mut told);
     }
     // A message still being tried will reach its owner; central relaying it too would double it.
-    if told.to.is_none() && told.pending.is_empty() && central_wakes(app) {
+    if told.to.is_none() && told.pending.is_empty() && read(app).is_ok_and(|st| central_wakes(&st))
+    {
         let text = match (owner, told.why.first()) {
             (Some(o), Some(m)) => format!(
                 "{}\nNot delivered to {o} ({m}); relay it, or `podio resend` it once {o} is reachable.\n",
