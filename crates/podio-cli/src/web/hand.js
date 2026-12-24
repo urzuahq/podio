@@ -430,7 +430,7 @@ const podioHand = (() => {
     if (e.pointerType === "mouse") mouse = { x: e.clientX, y: e.clientY, since: now() };
     if (!e.isPrimary) return;
     chord = false;
-    pointerUp(e);
+    if (e.button === 0 || down) pointerUp(e);
   }, true);
   function pointerUp(e) {
     if (!press || press.via !== "pointer") return;
