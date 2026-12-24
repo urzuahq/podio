@@ -11,6 +11,7 @@ mod legacy_records;
 mod legacy_scope;
 mod machine;
 mod messages;
+mod outside;
 mod paths;
 mod prompt;
 mod proof;

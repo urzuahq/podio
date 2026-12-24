@@ -93,6 +93,15 @@ fn overlay(d: &mut Value, f: Fields, by_domain: bool) -> Res {
     Ok(())
 }
 
+/// Refuses a title or an offered reply that isn't one plain line.
+fn plain_words(f: &Fields) -> Res {
+    let replies = f.reply.iter().map(|r| ("reply", r));
+    for (field, s) in f.title.iter().map(|t| ("title", t)).chain(replies) {
+        crate::outside::plain(field, s).or_else(die)?;
+    }
+    Ok(())
+}
+
 fn preapproval_texts(d: &Value) -> Vec<&str> {
     let mut texts = strings(d, &["title", "what", "why", "recommendation"]);
     for r in d
@@ -152,6 +161,9 @@ pub(super) fn run(verb: Verb, ctx: &Ctx) -> Res {
         let docs: Vec<Value> = docs.into_iter().filter(|d| all || !settled(d)).collect();
         out(&Value::Array(docs));
         return Ok(());
+    }
+    if let Verb::Add { f } | Verb::Set { f, .. } = &verb {
+        plain_words(f)?;
     }
     let scope = ctx.scope().or_else(die)?.to_string();
     let probe = probe(&verb, ctx, &scope);

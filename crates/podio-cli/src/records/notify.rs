@@ -278,7 +278,7 @@ struct Item {
 /// The "For you" list the page and `waiting` show: open decisions and the person's open todos.
 fn for_you(st: &State) -> Vec<Item> {
     let urgent = |v: &Value| v.get("urgent") == Some(&json!(true));
-    let message = |v: &Value| text(v, "title").unwrap_or_default().to_string();
+    let message = |v: &Value| crate::outside::one_line(text(v, "title").unwrap_or_default(), 200);
     let id = |v: &Value| {
         v.get("id")
             .map(|i| i.to_string().trim_matches('"').to_string())

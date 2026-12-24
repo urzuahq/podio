@@ -8,6 +8,7 @@ use super::deliver::{hint, plan, refused as turned_down, Plan};
 use super::out::{display, out, truthy};
 use super::retry::{self, Job, Tried};
 use super::{find_mut, tx, Result};
+use crate::outside::is_break;
 use crate::scope::Ctx;
 
 const KINDS: [&str; 7] = [
@@ -65,21 +66,6 @@ pub(crate) struct Args {
 #[derive(clap::Args)]
 pub(crate) struct Id {
     pub id: String,
-}
-
-fn is_break(c: char) -> bool {
-    matches!(
-        c,
-        '\n' | '\r'
-            | '\x0b'
-            | '\x0c'
-            | '\x1c'
-            | '\x1d'
-            | '\x1e'
-            | '\u{85}'
-            | '\u{2028}'
-            | '\u{2029}'
-    )
 }
 
 /// Python `str.strip()`.
@@ -311,20 +297,7 @@ enum Decided {
 /// A body line that would read as a header is quoted, so only the engine writes `FROM:`; an
 /// HTML comment opener and the launch mark's word are broken, so no message carries a mark.
 pub(super) fn escape(body: &str) -> String {
-    let body = crate::prompt::defang(body);
-    body.split_inclusive(is_break)
-        .map(|line| {
-            let head = line.trim_start();
-            if head
-                .get(..5)
-                .is_some_and(|p| p.eq_ignore_ascii_case("FROM:"))
-            {
-                format!("> {line}")
-            } else {
-                line.to_string()
-            }
-        })
-        .collect()
+    crate::outside::body(&crate::prompt::defang(body))
 }
 
 fn refused(r: &direct::Refusal, doc: &Value) -> (Value, Value) {
