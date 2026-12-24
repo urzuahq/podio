@@ -124,7 +124,13 @@ pub(super) fn run(a: Args, ctx: &Ctx) -> Res {
             .map(|m| json!({"to": m.get("to"), "summary": m.get("summary"), "since": m.get("sent")}))
             .collect::<Vec<_>>(),
         "undelivered_messages": lost.iter()
-            .map(|m| json!({"id": m.get("id"), "to": m.get("to"), "summary": m.get("summary")}))
+            .map(|m| {
+                let mut row = json!({"id": m.get("id"), "to": m.get("to"), "summary": m.get("summary")});
+                if crate::messages::retry::pending(m) {
+                    row["pending"] = true.into();
+                }
+                row
+            })
             .collect::<Vec<_>>(),
         "todos_open": st.list(Collection::Todos).iter()
             .filter(|t| todo_open(t))

@@ -453,6 +453,7 @@ pub(crate) fn run(ctx: &Ctx, args: &Args) -> Result<(), String> {
         json!({"listening": args.socket, "scope": scope, "peer_uid": peer})
     );
     let _ = std::io::stdout().flush();
+    crate::messages::retry::watch(ctx);
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
         if peer_uid(&stream) != Some(peer) {

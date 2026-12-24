@@ -91,7 +91,8 @@ What wakes you is the scope's `central_wake` setting, which the user chooses: `d
 - **Rewrite for the reader.** A domain gets what it must do differently and why, not your whole picture.
 - **The user's words go verbatim.** When a message carries a request from the user, quote their words exactly, with any attachments or voice notes, in a block headed `User's words:`. Your framing for that domain goes under it, never in place of it. A paraphrase loses what the user meant; the quote lets the domain read it for itself.
 - **Send with `podio send`.** It adds the standard header, sends the message and logs it. Pass `--needs-reply` when you expect an answer. It reaches a thread on this machine directly, and one on another machine over ssh when `hosts.json` gives that machine's `ssh` and `env`.
-- **When it says not delivered** (exit 2), the message is logged as undelivered and kept out of `podio owed`. Send its text with `t3_thread_send` and the environment id it prints, then run `podio delivered <id>`; or run `podio resend <id>` once the machine is awake. Check `podio undelivered` on every wake-up.
+- **When it says delivery pending** (exit 0), the message is stored and podio keeps trying for two hours. Don't send it again.
+- **When it says not delivered** (exit 2), podio has stopped trying or has no route, and the message is kept out of `podio owed`. If it says the message may have arrived, look in the thread first. Send its text with `t3_thread_send` and the environment id it prints, then run `podio delivered <id>`; or run `podio resend <id>` once the machine is awake. Check `podio undelivered` on every wake-up: a row whose `state` is `pending` needs nothing from you.
 - **Track replies with `podio owed`.** When an answer arrives, run `podio replied <id>`. If a thread doesn't answer, it may be on a machine that's asleep. Tell the user once, and don't retry in a loop.
 
 ## Domains

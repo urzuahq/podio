@@ -120,7 +120,7 @@ FROM: <tier>/<name> · KIND: request | decision-needed | reply | report | fyi | 
 
 Then give the fact or the ask, the evidence, and what you need back. If you need nothing back, say so.
 
-- **One message per event.** Don't resend unless asked.
+- **One message per event.** Don't resend unless asked. `"pending": true` means podio stored the message and is still delivering it. If a send over the relay gives no result, repeat it only with the `--request` key it prints, which never sends twice.
 - **If the recipient doesn't answer** (its machine is asleep, or its thread is busy), tell whoever you report to once, then wait. Don't retry in a loop.
 - **Mention threads by their `link`** and PRs by their full URL.
 

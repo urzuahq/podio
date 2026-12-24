@@ -426,6 +426,19 @@
         "read_at": {"$ref": "#/$defs/time"},
         "forward_of": {"type": "integer", "minimum": 1},
         "escalated_at": {"$ref": "#/$defs/time"},
+        "request": {"type": "string", "minLength": 1, "maxLength": 64},
+        "retry": {
+          "type": "object",
+          "required": ["at", "until", "tries"],
+          "properties": {
+            "at": {"$ref": "#/$defs/time"},
+            "until": {"$ref": "#/$defs/time"},
+            "tries": {"type": "integer", "minimum": 1},
+            "trying": {"type": "boolean"},
+            "after": {"type": "string"}
+          },
+          "additionalProperties": false
+        },
         "held": {"type": "boolean"},
         "muted": {"type": "boolean"}
       },
@@ -446,7 +459,8 @@
         "summary": {"type": "string", "maxLength": 160},
         "text": {"type": "string"},
         "read_at": {"$ref": "#/$defs/time"},
-        "reply_to": {"type": "integer", "minimum": 1}
+        "reply_to": {"type": "integer", "minimum": 1},
+        "request": {"type": "string", "minLength": 1, "maxLength": 64}
       },
       "additionalProperties": false
     },

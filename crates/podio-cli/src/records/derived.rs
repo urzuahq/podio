@@ -438,8 +438,24 @@ pub(crate) fn pull_report(st: &mut State, lim: Limits, now_s: i64, events: &[Eve
             }),
     );
     let owed_n = owed.len();
-    let undelivered: Vec<String> = crate::messages::ledger::undelivered(st)
+    let (trying, lost): (Vec<&Value>, Vec<&Value>) = crate::messages::ledger::undelivered(st)
         .map_err(|e| super::common::invalid(&e))?
+        .into_iter()
+        .partition(|m| crate::messages::retry::pending(m));
+    let pending: Vec<String> = trying
+        .iter()
+        .map(|m| {
+            format!(
+                "#{} to {}: {} (try {}, until {})",
+                py(m.get("id")),
+                py(m.get("to")),
+                py(m.get("summary")),
+                py(m["retry"].get("tries")),
+                first16(text(&m["retry"], "until").unwrap_or(""))
+            )
+        })
+        .collect();
+    let undelivered: Vec<String> = lost
         .iter()
         .map(|m| {
             format!(
@@ -481,6 +497,7 @@ pub(crate) fn pull_report(st: &mut State, lim: Limits, now_s: i64, events: &[Eve
         "inbox": lines,
         "owed": owed_n,
         "undelivered": undelivered,
+        "delivery_pending": pending,
         "stale": stale,
         "stale_hours": hours_value(lim.stale),
         "stalled": stalled_threads(st, lim, now_s)?,
@@ -874,8 +891,11 @@ pub(crate) fn build_status(
     } else {
         json!(false)
     };
-    let undelivered =
-        crate::messages::ledger::undelivered(st).map_err(|e| super::common::invalid(&e))?;
+    let (trying, undelivered): (Vec<&Value>, Vec<&Value>) =
+        crate::messages::ledger::undelivered(st)
+            .map_err(|e| super::common::invalid(&e))?
+            .into_iter()
+            .partition(|m| crate::messages::retry::pending(m));
     let owed = crate::messages::ledger::owed(st).map_err(|e| super::common::invalid(&e))?;
     let changes: Vec<Value> = st
         .list(Collection::Changes)
@@ -946,6 +966,13 @@ pub(crate) fn build_status(
         (
             "undelivered",
             json!(undelivered
+                .iter()
+                .map(|m| json!({"to": m.get("to"), "summary": m.get("summary"), "since": m.get("sent")}))
+                .collect::<Vec<_>>()),
+        ),
+        (
+            "delivery_pending",
+            json!(trying
                 .iter()
                 .map(|m| json!({"to": m.get("to"), "summary": m.get("summary"), "since": m.get("sent")}))
                 .collect::<Vec<_>>()),

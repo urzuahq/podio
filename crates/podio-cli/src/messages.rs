@@ -13,6 +13,7 @@ pub(crate) mod expiry;
 mod inbox;
 pub(crate) mod ledger;
 mod out;
+pub(crate) mod retry;
 pub(crate) use out::{indented, pretty};
 mod send;
 pub(crate) use send::{send_logged, Outgoing};
@@ -30,7 +31,7 @@ pub(crate) enum Cmd {
     Inbox(inbox::Args),
     /// Messages still waiting for a reply; `--by` who owes, `--to` who is owed.
     Owed(ledger::Filter),
-    /// Messages logged but not delivered.
+    /// Messages logged but not delivered; `state` says whether podio is still trying.
     Undelivered(ledger::Filter),
     /// Spend ledger: add | report | measure.
     Spend(spend::Args),
@@ -46,7 +47,7 @@ pub(crate) enum Cmd {
     )]
     /// Mark a message sent by hand (t3_thread_send) as delivered.
     Delivered(send::Id),
-    /// Retry delivering a message that did not arrive.
+    /// Try a message that did not arrive again now; if it's being tried this moment, only say so.
     Resend(send::Id),
 }
 
@@ -164,30 +165,4 @@ fn tx<T>(ctx: &Ctx, who: &Actor, f: impl FnOnce(&mut State) -> Result<T>) -> Res
         })
     });
     done.map_err(|e| said.unwrap_or_else(|| e.to_string()))
-}
-
-/// A write transaction whose outside effect (a delivery) happens only once the change is known to
-/// be allowed: `decide` makes the change, `finish` completes it with the effect's outcome.
-fn tx_then<D, T>(
-    ctx: &Ctx,
-    who: &Actor,
-    decide: impl FnOnce(&mut State) -> Result<D>,
-    finish: impl FnOnce(D, &mut State) -> Result<T>,
-) -> Result<T> {
-    scope_name(ctx)?;
-    let mut store = ctx.open()?;
-    let said = std::cell::RefCell::new(None);
-    let refused = |m: String| {
-        *said.borrow_mut() = Some(m);
-        Error::Invalid {
-            field: String::new(),
-            message: String::new(),
-        }
-    };
-    let done = store.edit_then(
-        who,
-        |st| decide(st).map_err(refused),
-        |d, st| finish(d, st).map_err(refused),
-    );
-    done.map_err(|e| said.take().unwrap_or_else(|| e.to_string()))
 }

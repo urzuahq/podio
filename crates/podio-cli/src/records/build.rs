@@ -554,6 +554,13 @@ pub(super) fn run_pull(a: &PullArgs, ctx: &Ctx) -> Res<ExitCode> {
     for line in &undelivered {
         println!("  {line}");
     }
+    let trying = strings(&r["delivery_pending"]);
+    if !trying.is_empty() {
+        println!("delivery pending, podio is still trying: {}", trying.len());
+        for line in &trying {
+            println!("  {line}");
+        }
+    }
     let section = |title: String, key: &str| {
         let lines = strings(&r[key]);
         if !lines.is_empty() {
