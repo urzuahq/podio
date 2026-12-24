@@ -642,7 +642,7 @@ const CASES = {
     await tab.until(`${said}.startsWith("The question changed")`);
     site.podio("decision", "set", String(d), "--title", "Which region is idle?");
     await tab.go(site.origin + "/#needs");
-    await tab.until(`${box}.value === "eu-west, all of it" && !${send}.disabled`, "the restored text");
+    await tab.until(`${box}.value === "eu-west, all of it" && !${send}.disabled && ${item(d)}.textContent.includes("Which region is idle?")`, "the restored text, on the newest question");
     await sleep(600);
     await tab.click(send);
     await tab.until(`${said}.startsWith("The question changed")`, "a restored text is asked about too");

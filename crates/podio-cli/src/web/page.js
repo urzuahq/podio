@@ -1411,6 +1411,7 @@
       const draft = t.closest(".detail-item") && drafts[draftKey(t)];
       if (!draft || t.value) continue;
       t.value = typeof draft === "string" ? draft : draft.text;
+      if (t.parentNode.refresh) t.parentNode.refresh();
       const d = t.closest("details");
       if (d) d.open = true;
     }
