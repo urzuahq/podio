@@ -11810,7 +11810,7 @@ fn an_approval_that_ended_stays_so_once_github_answers() {
     let e = Env::new();
     e.thread("central", "central", "here");
     e.thread("api", "domain", "here");
-    github_pr(&e, HEAD, "APPROVED", true);
+    github_pr(&e, HEAD, "APPROVED", false);
     let kept = json!({"by": ME, "head": HEAD, "approved_at": utc_ago(120), "via": "watch",
         "url": PR7, "class": "standard", "clears": []});
     let id = merge_todo(&e, 7, HEAD, "standard", &json!({"awaiting": kept}));
@@ -11840,7 +11840,7 @@ fn a_pass_doesnt_merge_what_another_ended_meanwhile() {
     }
     let e = Env::new();
     let stop = barrier(&e);
-    github_pr(&e, HEAD, "APPROVED", true);
+    github_pr(&e, HEAD, "APPROVED", false);
     let id = merge_todo(&e, 7, HEAD, "standard", &json!({}));
     let env = [("PODIO_MERGE_WATCH_EVERY", "1")];
     let (s, _a) = signed_in_with(&e, &env);
@@ -11884,4 +11884,85 @@ fn an_always_allow_rule_leaves_an_approval_that_is_over_to_the_person() {
     assert!(eventually(|| todo_of(&e, other)["done_at"].is_string()));
     std::thread::sleep(Duration::from_secs(3));
     assert!(todo_of(&e, id)["done_at"].is_null(), "{}", todo_of(&e, id));
+}
+
+#[test]
+fn a_merge_by_hand_settles_a_task_whose_approval_is_over() {
+    if windowless() {
+        return;
+    }
+    for kind in ["awaiting", "rate_limited", "queued", "auto"] {
+        let e = Env::new();
+        github_pr(&e, HEAD, "APPROVED", false);
+        let kept = json!({"by": ME, "head": HEAD, "at": utc_ago(5), "approved_at": utc_ago(5),
+            "via": "watch", "url": PR7, "class": "standard", "clears": [], "action": "merge",
+            "failed": "ci still red", "cause": "checks",
+            "told": {"at": utc_ago(1), "cause": "checks", "why": "ci still red"}});
+        let id = merge_todo(&e, 7, HEAD, "standard", &json!({kind: kept}));
+        let _s = e.serve_with(Stdio::inherit(), &[("PODIO_MERGE_WATCH_EVERY", "1")]);
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(todo_of(&e, id)["done_at"].is_null(), "{kind}, not merged");
+        github_pr(&e, HEAD, "APPROVED", true);
+        let done = || todo_of(&e, id)["done_at"].is_string();
+        assert!(eventually(done), "{kind}: {}", todo_of(&e, id));
+        let logged = e.store().events(Some("merge.done"), 0).unwrap();
+        assert!(eventually(|| !e
+            .store()
+            .events(Some("merge.done"), 0)
+            .unwrap()
+            .is_empty()));
+        assert!(logged.len() <= 1, "{kind}: {logged:?}");
+        assert!(
+            !e.gh_calls().contains("pr merge"),
+            "{kind}: {}",
+            e.gh_calls()
+        );
+    }
+}
+
+#[test]
+fn a_default_branch_github_refused_ends_an_approval_for_good() {
+    if windowless() {
+        return;
+    }
+    for said in [
+        "gh: Not Found (HTTP 404)",
+        "gh: Resource not accessible by integration (HTTP 403)",
+    ] {
+        let e = Env::new();
+        e.thread("central", "central", "here");
+        e.thread("api", "domain", "here");
+        github_pr(&e, HEAD, "APPROVED", false);
+        let refused = e.dir.join("gh/limit.api+repos");
+        fs::create_dir_all(refused.join("o")).unwrap();
+        fs::write(refused.join("o/r"), said).unwrap();
+        let kept = json!({"by": ME, "head": HEAD, "approved_at": utc_ago(120), "via": "watch",
+            "url": PR7, "class": "standard", "clears": []});
+        let id = merge_todo(&e, 7, HEAD, "standard", &json!({"awaiting": kept}));
+        let env = [("PODIO_MERGE_WATCH_EVERY", "1"), ("PODIO_RETRY_EVERY", "1")];
+        let _s = e.serve_with(Stdio::inherit(), &env);
+        let aw = || todo_of(&e, id)["merge"]["awaiting"].clone();
+        assert!(
+            eventually(|| aw()["failed"].is_string()),
+            "{said}: {}",
+            aw()
+        );
+        let ended = aw();
+        assert_eq!(ended["cause"], "no-access", "{ended}");
+        assert!(
+            ended["failed"].to_string().contains("default branch"),
+            "{ended}"
+        );
+        assert!(eventually(|| e.messages().len() == 2), "{:?}", e.messages());
+
+        fs::remove_dir_all(&refused).unwrap();
+        std::thread::sleep(Duration::from_secs(4));
+        assert_eq!(aw(), ended, "{said}");
+        assert!(
+            !e.gh_calls().contains("pr merge"),
+            "{said}: {}",
+            e.gh_calls()
+        );
+        assert_eq!(e.messages().len(), 2, "{said}: {:?}", e.messages());
+    }
 }

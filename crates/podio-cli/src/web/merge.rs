@@ -422,16 +422,15 @@ fn edit_if(
             let Some(i) = find(st, Collection::Todos, id) else {
                 return Ok(false);
             };
-            let before = st.list(Collection::Todos)[i]["merge"].clone();
+            let before = st.list(Collection::Todos)[i].clone();
             let changed = writing(st, last, &still) && f(&mut st.list_mut(Collection::Todos)[i]);
             let t = &mut st.list_mut(Collection::Todos)[i];
-            if matches!(actor, Actor::Kit(_)) && super::fell::reopens(&before, &t["merge"]) {
-                t["merge"] = before;
+            if matches!(actor, Actor::Kit(_)) && super::fell::put_back(t, &before) {
                 return Ok(false);
             }
             // What a person's own write ends, they are answered at once.
             if changed && matches!(actor, Actor::Kit(_)) {
-                super::fell::tell(st, i, &before);
+                super::fell::tell(st, i, &before["merge"]);
             }
             Ok(changed)
         })
@@ -2981,11 +2980,56 @@ fn release_stacked(app: &App, t: &Value, mt: &MergeTodo, why: &str) {
     );
 }
 
+/// Settles a task whose approval is over once its PR is merged all the same, by hand say. Looked at
+/// every tenth pass, since nothing else is done on it.
+fn watch_over(app: &App, did: &mut Vec<Value>) {
+    let Ok(st) = read(app) else { return };
+    for t in st.list(Collection::Todos) {
+        let m = &t["merge"];
+        let Some(entry) = super::fell::over_here(m).filter(|_| todo_open(t)) else {
+            continue;
+        };
+        // Whatever else is kept for the card has a watch of its own.
+        if !super::fell::over_at_head(m) {
+            continue;
+        }
+        let id = py_str(t.get("id"));
+        let Ok(mt) = merge_todo(&st, &id) else {
+            continue;
+        };
+        if !due(format!("{} over", scoped(app, &id)), await_every() * 10) {
+            continue;
+        }
+        let expect = super::broker::Expect {
+            scope: &app.scope,
+            kinds: super::broker::APPROVALS,
+            task: Some((&id, &mt.head)),
+            action: &super::broker::any_action,
+        };
+        let by = py_str(entry.get("by"));
+        let Ok(_on) = super::broker::on_behalf(entry, &by, &expect) else {
+            continue;
+        };
+        let ms = gh::merge_state(&mt.url);
+        if ms.state.as_deref() == Some("MERGED") && ms.head.as_deref() == Some(&mt.head) {
+            let more = json!({"after_failure": true});
+            did.extend(settle_found_merged(
+                app,
+                &mt,
+                entry,
+                ms.sha.as_deref(),
+                more,
+            ));
+        }
+    }
+}
+
 /// Merges each approved card whose checks turned green; marks it failed if they stay red.
 pub(super) fn watch_awaiting(app: &App) -> Vec<Value> {
     let mut did = Vec::new();
     watch_held(app, &mut did);
     watch_rate_held(app, &mut did);
+    watch_over(app, &mut did);
     super::allow::watch(app, &mut did);
     let Ok(st) = read(app) else { return did };
     let limited = ratelimit::names_recorded_limit;

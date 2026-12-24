@@ -179,11 +179,29 @@ pub(super) fn over(entry: &Value) -> bool {
 
 /// Whether a write of the watch's would bring back a kept entry that is over, or say it ended for
 /// something else than was told.
-pub(super) fn reopens(before: &Value, after: &Value) -> bool {
+fn reopens(before: &Value, after: &Value) -> bool {
     KEPT.iter().any(|k| {
         let (was, is) = (&before[*k], &after[*k]);
         over(was) && ["failed", "cause"].iter().any(|f| was[*f] != is[*f])
     })
+}
+
+/// Puts the whole todo back as it was `before` a write of the watch's that `reopens` something; true
+/// when it did, and nothing of that write is left.
+pub(super) fn put_back(t: &mut Value, before: &Value) -> bool {
+    let refused = reopens(&before["merge"], &t["merge"]);
+    if refused {
+        *t = before.clone();
+    }
+    refused
+}
+
+/// The kept entries of a card that are over at its head and that podio itself, not GitHub, waited on.
+pub(super) fn over_here(m: &Value) -> Option<&Value> {
+    ["awaiting", "rate_limited"]
+        .iter()
+        .map(|k| &m[*k])
+        .find(|e| over(e) && e["head"] == m["head"])
 }
 
 /// Whether a tap kept for the card at its head is over, with nothing tapped since.
@@ -600,6 +618,21 @@ mod tests {
             "merge refused after approval: held: a hold",
         );
         assert!(over(&told), "the same words, told");
+    }
+
+    #[test]
+    fn a_refused_write_leaves_nothing_of_itself() {
+        let before = json!({"id": 1, "notes": [], "merge":
+            {"awaiting": failed(&kept(), Some(Cause::Checks), "red")}});
+        let mut t = before.clone();
+        t["done_at"] = json!("t");
+        t["notes"] = json!([{"text": "n"}]);
+        t["merge"]["awaiting"] = kept();
+        assert!(put_back(&mut t, &before));
+        assert_eq!(t, before);
+        t["notes"] = json!([{"text": "n"}]);
+        assert!(!put_back(&mut t, &before));
+        assert_eq!(t["notes"][0]["text"], "n");
     }
 
     #[test]
