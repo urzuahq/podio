@@ -735,11 +735,12 @@ const CASES = {
     site.podio("todo", "set", String(b), "Merge something else");
     await sleep(1500);
     await confirmPrompt(tab);
-    const said = "(document.querySelector('.batch .result') || document.querySelector('#notices')).textContent";
+    const said = "document.querySelector('#notices').textContent";
     await tab.until(`${said}.includes("not merged: the card changed; look again")`);
-    assert.ok(await tab.ev(`${said}.includes("merged as ccccccc") && !/reload/i.test(${said})`), await tab.ev(said));
+    assert.ok(await tab.ev(`${said}.includes("1 of 2 went through") && !/reload/i.test(${said})`), await tab.ev(said));
+    await tab.until(`!${row(a)} && !!${row(b)} && !document.querySelector(".batch")`, "only the unchanged one is settled, and the bar goes");
+    assert.ok(await tab.ev(`${said}.includes("look again")`), "what was refused is still said");
     await tab.shot("batch-with-a-changed-card-desktop");
-    await tab.until(`!${row(a)} && !!${row(b)}`, "only the unchanged one is settled");
   },
 
   async "a refusal after GitHub was asked doesn't say nothing was sent"(site, tab) {

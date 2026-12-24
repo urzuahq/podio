@@ -981,7 +981,10 @@
     if (r.ok && action === "note" && box) clearBox(box);
     if (moved) forced.add(cardOf(b));
     result.textContent = msg;
-    if (r.ok) notice(name + ": " + msg.split("\n")[0], false, r.out.url);
+    // The bar a batch ran from can go with its cards, so what didn't go through stays in the notice.
+    const all = r.ok && r.out.results || [], missed = all.filter((x) => !wentThrough(x));
+    if (missed.length) notice(name + ": " + (all.length - missed.length) + " of " + all.length + " went through. " + done({ ...r.out, results: missed }).split("\n").join("; "), true);
+    else if (r.ok) notice(name + ": " + msg.split("\n")[0], false, r.out.url);
     else notice(name + " failed: " + msg.split("\n")[0], true);
     enableAll();
     if (r.ok && path === "/security/set") whoami();
@@ -990,6 +993,7 @@
   }
   // The page brings the new version itself, so an error's own advice to reload is left out.
   const noReload = (why) => String(why || "").replace(/[;:,.]?\s*(and )?reload\b.*$/, "");
+  const wentThrough = (x) => x.status === 200 || x.status === 202 || !!x.merged;
   /** One item of a batch that didn't go through: why, and to look again when its card changed. */
   const itemWhy = (r) => { const why = r.error || "HTTP " + r.status, said = noReload(why); return said === why ? why : said + "; look again"; };
   /** What a refused action says. Whether anything was sent is said only as the server reports it. */
@@ -1853,7 +1857,7 @@
   function acted(b, out) {
     const item = b.closest(".detail-item"), keys = item && SETTLES.has(b.dataset.action) ? [subjectOf(item.dataset.for)] : [];
     const scope = ((b.dataset.card || "").match(/^[^~@]+~/) || [""])[0];
-    for (const r of out.results || []) if (r.status === 200 || r.status === 202 || r.merged) keys.push(scope + "todo:" + r.todo);
+    for (const r of out.results || []) if (wentThrough(r)) keys.push(scope + "todo:" + r.todo);
     for (const key of keys) {
       const on = marks(key), row = on.find((e) => e.matches(".uk-session"));
       if (!row) continue;
