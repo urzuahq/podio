@@ -894,7 +894,7 @@ fn approve_now(app: &App, login: &str, body: &Value, su: &StepUp) -> Outcome {
         "--json",
         "state,headRefOid,reviewDecision,latestReviews",
     ]);
-    let pr: Value = serde_json::from_str(&so).unwrap_or(Value::Null);
+    let mut pr: Value = serde_json::from_str(&so).unwrap_or(Value::Null);
     if !ok || !pr.is_object() {
         return no(
             502,
@@ -921,9 +921,23 @@ fn approve_now(app: &App, login: &str, body: &Value, su: &StepUp) -> Outcome {
         })
     });
     if !already {
-        // The card said so, and its id covers that, when changes were requested as it was drawn.
-        if page::changes_requested(&pr) && card["changes_requested"] != true {
+        super::merge_gh::add_reviews(&mut pr, &url);
+        let requests = match page::requests(&pr) {
+            Ok(r) => r,
+            Err(why) => return no(502, why),
+        };
+        // The card said each one standing as it was drawn, and its id covers that.
+        let said = card["changes_requested"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        if !requests.iter().all(|r| said.contains(&json!(r.named()))) {
             return no(409, super::merge_gh::OVER_CHANGES);
+        }
+        if !requests.is_empty() && su.window_at.is_some() {
+            return step_up_required(
+                "approving over changes requested needs your passkey for this tap",
+            );
         }
         match now_seen(app, facts) {
             Ok(f) if f == shown_facts => {}

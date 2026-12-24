@@ -291,7 +291,7 @@ pub(super) fn watch(app: &App, did: &mut Vec<Value>) {
             bound: merge::Bound::Given(&kept),
             head: Some(head),
         };
-        let out = merge::approve_todo_now(app, &tap, &by, false, &Auth::policy(&stamp));
+        let out = merge::approve_todo_now(app, &tap, &by, &[], &Auth::policy(&stamp));
         if out.0 != 200 {
             continue;
         }

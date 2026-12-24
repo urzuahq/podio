@@ -657,7 +657,8 @@ fn handle(app: &App, method: &Method, path: &str, h: &HeaderMap, body: &[u8]) ->
             !(broker::enabled()
                 || path == "/approve-batch"
                 || matches!(path, "/merge" | "/approve-merge" | "/approve")
-                    && merge::overrides(&body))
+                    && merge::overrides(&body)
+                || path == "/approve" && says_over_changes(app, &body))
         });
         // One that runs as the person on GitHub rides it only while this process holds the key.
         let rides = !super::github_app::acts_as_person(app, &login, path)
@@ -717,6 +718,16 @@ fn handle(app: &App, method: &Method, path: &str, h: &HeaderMap, body: &[u8]) ->
         ));
     }
     reply(status, &out)
+}
+
+/// Whether the gate card this approval names shows changes requested. Its button's words say so, and
+/// its body has nothing more to say; the action checks the card itself.
+fn says_over_changes(app: &App, body: &Value) -> bool {
+    app.snap.read().is_ok_and(|s| {
+        let cards = s.doc["cards"].as_array().into_iter().flatten();
+        let mut mine = cards.filter(|c| c["subject"] == body["subject"]);
+        mine.any(super::merge_html::over_changes)
+    })
 }
 
 /// The paths that act on a card; on a page of several scopes each must name a card of its tab.
