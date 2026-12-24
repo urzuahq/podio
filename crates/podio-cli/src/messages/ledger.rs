@@ -2,7 +2,7 @@ use podio_state::{direct, Actor, Collection, State};
 use serde_json::{Map, Value};
 
 use super::out::{num, out, round, truthy};
-use super::{expiry, time};
+use super::{deliver, expiry, retry, time};
 use super::{read_only, Result};
 use crate::scope::Ctx;
 
@@ -67,10 +67,20 @@ pub(super) fn run_undelivered(ctx: &Ctx, who: &Actor, f: &Filter) -> Result<()> 
             ] {
                 row.insert(k.into(), m.get(k).cloned().unwrap_or(Value::Null));
             }
+            // A row from an older podio can hold a stack trace.
+            if let Some(e) = m.get("error").and_then(Value::as_str) {
+                row.insert("error".into(), deliver::brief(e).into());
+            }
             row.insert(
                 "owed_by".into(),
                 m.get("to").cloned().unwrap_or(Value::Null),
             );
+            row.insert("state".into(), retry::state(m).into());
+            if retry::pending(m) {
+                for (k, from) in [("tries", "tries"), ("next_try", "at"), ("until", "until")] {
+                    row.insert(k.into(), m["retry"][from].clone());
+                }
+            }
             Value::Object(row)
         })
         .collect();

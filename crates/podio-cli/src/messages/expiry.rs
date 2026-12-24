@@ -3,7 +3,7 @@ use serde_json::{json, Value};
 
 use super::ledger::{owed_all, undelivered_all};
 use super::out::{out, truthy};
-use super::{read_only, time, tx, Result};
+use super::{read_only, retry, time, tx, Result};
 use crate::scope::Ctx;
 use crate::settings::{self, Span};
 
@@ -152,8 +152,11 @@ pub(super) fn list(ctx: &Ctx, expired_only: bool) -> Result<()> {
                 return None;
             }
             let mut row = m.clone();
-            row.as_object_mut()?
-                .insert("expired".into(), expired.into());
+            let o = row.as_object_mut()?;
+            o.insert("expired".into(), expired.into());
+            if let Some(state) = retry::state(m) {
+                o.insert("state".into(), state.into());
+            }
             Some(row)
         })
         .collect();

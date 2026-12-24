@@ -731,6 +731,9 @@ fn serve(args: Args, ctx: &Ctx) -> Result<(), String> {
             merge::watch(app);
             apply_judge::watch(app);
             notify::watch(app);
+            if !broker::enabled() {
+                crate::messages::retry::watch(&app.ctx);
+            }
         }
         let mut hello = json!({"listening": format!("127.0.0.1:{port}"), "scope": scope});
         if several {

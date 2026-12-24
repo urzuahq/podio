@@ -83,6 +83,7 @@ esac
 
 const FAKE_T3: &str = r#"#!/bin/sh
 d="$FAKE_GH_DIR"
+[ "$2" = show ] && { echo '{"thread": {"latestRunId": null, "activeRunId": null, "status": "idle"}, "messages": []}'; exit; }
 body=$(cat)
 printf '%s\n%s\n---\n' "$*" "$body" >> "$d/t3.log"
 { [ -e "$d/t3.fail" ] || [ -e "$d/t3.fail-$3" ]; } && { echo "t3: no such thread" >&2; exit 1; }

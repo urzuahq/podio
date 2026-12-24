@@ -899,6 +899,8 @@ pub(super) struct Told {
     to: Option<String>,
     central: bool,
     missed: Vec<Value>,
+    /// Logged, not delivered yet, and still being tried.
+    pending: Vec<Value>,
     why: Vec<String>,
 }
 
@@ -907,6 +909,9 @@ impl Told {
         out["delivered_to"] = json!(self.to);
         if !self.missed.is_empty() {
             out["undelivered"] = Value::Array(self.missed);
+        }
+        if !self.pending.is_empty() {
+            out["delivery_pending"] = Value::Array(self.pending);
         }
     }
 }
@@ -960,6 +965,11 @@ pub(super) fn tell_owner(app: &App, login: &str, owner: Option<&str>, note: &Not
                 told.central = to == "central";
                 told.to = Some(to.to_string());
             }
+            Ok(s) if s.pending => {
+                told.why
+                    .push(format!("still trying message {} to {}", s.id, s.to));
+                told.pending.push(s.id);
+            }
             Ok(s) => {
                 eprintln!(
                     "podio serve: message {} to {} not delivered: {}",
@@ -979,7 +989,8 @@ pub(super) fn tell_owner(app: &App, login: &str, owner: Option<&str>, note: &Not
     if let Some(o) = owner {
         send(o, &note.text, &mut told);
     }
-    if told.to.is_none() && central_wakes(app) {
+    // A message still being tried will reach its owner; central relaying it too would double it.
+    if told.to.is_none() && told.pending.is_empty() && central_wakes(app) {
         let text = match (owner, told.why.first()) {
             (Some(o), Some(m)) => format!(
                 "{}\nNot delivered to {o} ({m}); relay it, or `podio resend` it once {o} is reachable.\n",

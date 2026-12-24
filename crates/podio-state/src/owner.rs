@@ -316,7 +316,7 @@ const SENT_FIELDS: [&str; 5] = ["chain", "depth", "reply_to", "woke", "wake_aske
 /// What the addressee of a message may set on it: the answer, and reading it.
 const ANSWER_FIELDS: [&str; 3] = ["replied_at", "reply_id", "read_at"];
 /// What the sender of an undelivered message may set on it by resending it.
-const RESEND_FIELDS: [&str; 4] = ["delivered", "delivered_at", "route", "error"];
+const RESEND_FIELDS: [&str; 5] = ["delivered", "delivered_at", "route", "error", "retry"];
 
 fn message(dom: &str, me: &str, before: &State, r: &RecordChange<'_>) -> bool {
     fn field<'a>(d: Option<&'a Value>, k: &str) -> Option<&'a str> {

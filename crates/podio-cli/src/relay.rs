@@ -476,6 +476,7 @@ fn execute(exe: &Path, ok: &Approved, scope: &str, host: &str) -> Value {
         .env("PODIO_SCOPE", scope)
         .env("PODIO_VIA", "local")
         .env("PODIO_RELAYED", host)
+        .env("PODIO_REQUEST_ID", &ok.id)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -544,9 +545,25 @@ fn execute(exe: &Path, ok: &Approved, scope: &str, host: &str) -> Value {
             "stderr": tail_text(&stderr, MAX_STDERR),
         }),
         None => {
-            json!({"id": ok.id, "code": TIMED_OUT, "stdout": "", "stderr": "podio: timed out on central's machine; it may have run\n"})
+            json!({"id": ok.id, "code": TIMED_OUT, "stdout": "", "stderr": format!("podio: {}\n", unknown("timed out on central's machine", &ok.argv, &ok.id))})
         }
     }
+}
+
+/// What to say when a command's result never came: it may have run. A send also says how to check
+/// it, which sends nothing twice.
+fn unknown(what: &str, argv: &[String], id: &str) -> String {
+    if argv.first().map(String::as_str) != Some("send") {
+        return format!(
+            "{what}; it may have run. Check `podio log` through central before retrying."
+        );
+    }
+    let given = argv.iter().enumerate().find_map(|(i, a)| match a.as_str() {
+        "--request" => argv.get(i + 1).map(String::as_str),
+        a => a.strip_prefix("--request="),
+    });
+    let key = given.unwrap_or(id);
+    format!("{what}. Your message may be stored, and podio delivers a stored message by itself, so don't just send it again. To check, repeat the same command with `--request {key}`: it sends only if nothing was stored, and otherwise prints what became of the message.")
 }
 
 /// A fresh 0700 directory for one command to run in, so no relative argument names anything on
@@ -1132,9 +1149,14 @@ fn spool_serve(scope: Option<&str>) -> Result<(), String> {
     sweep_stale(&s);
     let mut swept = Instant::now();
     for id in spool_ids(&s.claimed) {
+        let argv: Vec<String> = read_spool_file(&s.claimed.join(format!("{id}.json")))
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .and_then(|r| serde_json::from_value(r["argv"].clone()).ok())
+            .unwrap_or_default();
+        let said = unknown("the relay disconnected mid-command", &argv, &id);
         let _ = write_atomic(
             &s.res.join(format!("{id}.json")),
-            &json!({"id": id, "code": DISCONNECTED, "stdout": "", "stderr": "podio: the relay disconnected mid-command; it may have run. Check `podio log` before retrying.\n"}),
+            &json!({"id": id, "code": DISCONNECTED, "stdout": "", "stderr": format!("podio: {said}\n")}),
         );
         let _ = fs::remove_file(s.claimed.join(format!("{id}.json")));
     }
@@ -1410,7 +1432,10 @@ fn send(ctx: &Ctx, argv: Vec<String>) -> Result<ExitCode, String> {
             return Err("the relay from central's machine isn't connected, so nothing ran. Send central the same content with t3_thread_send, and tell it the relay is down.".into());
         }
         if waited > wait_claimed {
-            return Err(format!("the relay took the command ({id}, {first}) but no result came back; it may have run. Check with `podio log` through central before retrying."));
+            let what =
+                format!("the relay took the command ({id}, {first}) but no result came back");
+            eprintln!("podio: {}", unknown(&what, &argv, &id));
+            return Ok(ExitCode::from(TIMED_OUT as u8));
         }
         std::thread::sleep(Duration::from_millis(200));
     }

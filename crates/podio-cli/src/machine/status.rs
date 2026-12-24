@@ -31,6 +31,7 @@ const KNOWN: &[&str] = &[
     "policy",
     "todos",
     "undelivered",
+    "delivery_pending",
     "bypass",
 ];
 
