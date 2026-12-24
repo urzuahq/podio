@@ -1150,11 +1150,19 @@ fn doctor_runs_a_cell_rather_than_trusting_the_config() {
 
 /// The failed `podio doctor` checks about git's login, run with `GIT_CONFIG_GLOBAL` as `global`.
 fn git_login_failures(h: &Home, global: Option<&Path>) -> Vec<Value> {
+    git_login_failures_with(h, global, &[("GIT_CONFIG_NOSYSTEM", "1")])
+}
+
+fn git_login_failures_with(h: &Home, global: Option<&Path>, env: &[(&str, &str)]) -> Vec<Value> {
     let mut c = Command::new(env!("CARGO_BIN_EXE_podio"));
     c.arg("doctor")
         .env("HOME", &h.0)
         .env("PODIO_STATE_ROOT", h.0.join("state"))
-        .env_remove("GIT_CONFIG_GLOBAL");
+        .env_remove("GIT_CONFIG_GLOBAL")
+        .env_remove("GIT_CONFIG_NOSYSTEM")
+        .env_remove("GIT_CONFIG_COUNT")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .envs(env.iter().copied());
     if let Some(g) = global {
         c.env("GIT_CONFIG_GLOBAL", g);
     }
@@ -1227,4 +1235,65 @@ fn doctor_fails_when_agents_git_would_push_with_another_login() {
     assert!(git_login_failures(&h, None).is_empty());
     assert!(git_login_failures(&h, Some(&own)).is_empty());
     assert!(!h.0.join("ran").exists(), "a helper was run");
+}
+
+#[test]
+fn doctor_sees_a_helper_git_reads_beside_the_agents_config() {
+    let h = Home::new();
+    let app = "/opt/agents/git-credential-app";
+    let bare = format!("[credential \"https://github.com\"]\n\thelper = {app}\n");
+    let reset = format!("[credential \"https://github.com\"]\n\thelper =\n\thelper = {app}\n");
+    let file = h.write("agents/gitconfig", &bare);
+    let system = h.write("system/gitconfig", "[credential]\n\thelper = osxkeychain\n");
+    let system = system.display().to_string();
+    let value = format!("{} {app}", file.display());
+    let o = h.podio(&["security", "set", "agent_git", &value]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let with_system = [("GIT_CONFIG_SYSTEM", system.as_str())];
+    let from_env = [
+        ("GIT_CONFIG_NOSYSTEM", "1"),
+        ("GIT_CONFIG_COUNT", "1"),
+        ("GIT_CONFIG_KEY_0", "credential.helper"),
+        ("GIT_CONFIG_VALUE_0", "store"),
+    ];
+
+    let failed = git_login_failures_with(&h, Some(&file), &with_system);
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    let fix = failed[0]["fix"].as_str().unwrap();
+    assert!(
+        fix.contains("osxkeychain") && fix.contains(&system),
+        "{fix}"
+    );
+    assert!(git_login_failures(&h, Some(&file)).is_empty());
+
+    fs::write(&file, &reset).unwrap();
+    assert!(git_login_failures_with(&h, Some(&file), &with_system).is_empty());
+    let failed = git_login_failures_with(&h, Some(&file), &from_env);
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert!(failed[0]["fix"]
+        .as_str()
+        .unwrap()
+        .contains("GIT_CONFIG_COUNT"));
+
+    // A repo's own config isn't what agents push from.
+    let repo = h.0.join("repo");
+    for args in [
+        &["init", "-q"][..],
+        &["config", "credential.helper", "store"],
+    ] {
+        fs::create_dir_all(&repo).unwrap();
+        let mut git = Command::new("git");
+        git.arg("-C")
+            .arg(&repo)
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1");
+        assert!(git.output().unwrap().status.success());
+    }
+    let dir = repo.join(".git").display().to_string();
+    let in_repo = [("GIT_CONFIG_NOSYSTEM", "1"), ("GIT_DIR", dir.as_str())];
+    assert!(git_login_failures_with(&h, Some(&file), &in_repo).is_empty());
+
+    fs::remove_file(&file).unwrap();
+    let failed = git_login_failures(&h, Some(&file));
+    assert_eq!(failed.len(), 1, "a config that isn't there: {failed:?}");
 }

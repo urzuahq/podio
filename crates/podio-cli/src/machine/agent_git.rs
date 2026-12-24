@@ -17,8 +17,10 @@ pub(super) fn parse(v: &str) -> Option<(&Path, &str)> {
     (file.starts_with('/') && !helper.is_empty()).then_some((Path::new(file), helper))
 }
 
-/// One `helper` line of a config, in file order, and the URLs it is for.
+/// One `helper` line, in the order git reads its configs, and the URLs it is for.
 struct Entry {
+    /// Where git read it: `file:<path>`, or `command line:` for one from the environment.
+    origin: String,
     /// None for every URL.
     url: Option<Url>,
     helper: String,
@@ -56,7 +58,7 @@ fn covers(s: &str) -> Option<Url> {
 
 /// The helpers git asks for a URL under github.com: every line that covers it, in order, where an
 /// empty one starts the list again.
-fn helpers<'a>(entries: &'a [Entry], url: &Url) -> Vec<&'a str> {
+fn helpers<'a>(entries: &'a [Entry], url: &Url) -> Vec<&'a Entry> {
     let under = |path: &str| {
         path.is_empty()
             || url
@@ -64,7 +66,7 @@ fn helpers<'a>(entries: &'a [Entry], url: &Url) -> Vec<&'a str> {
                 .strip_prefix(path)
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
     };
-    let mut out: Vec<&str> = Vec::new();
+    let mut out: Vec<&Entry> = Vec::new();
     for e in entries {
         let ours = e
             .url
@@ -76,29 +78,35 @@ fn helpers<'a>(entries: &'a [Entry], url: &Url) -> Vec<&'a str> {
         if e.helper.is_empty() {
             out.clear();
         } else {
-            out.push(&e.helper);
+            out.push(e);
         }
     }
     out
 }
 
-/// `git config --null --get-regexp`'s answer: each key, a line break and its value.
+/// `git config --show-origin --null --get-regexp`'s answer: each origin, then its key, a line break
+/// and its value.
 fn entries(out: &str) -> Vec<Entry> {
-    out.split('\0')
-        .filter(|e| !e.is_empty())
-        .filter_map(|e| {
-            let (key, helper) = e.split_once('\n').unwrap_or((e, "(no value)"));
-            let section = key.strip_prefix("credential.")?.strip_suffix("helper")?;
-            let url = match section.strip_suffix('.') {
-                Some(s) => Some(covers(s)?),
-                None => None,
-            };
-            Some(Entry {
-                url,
-                helper: helper.to_string(),
-            })
-        })
-        .collect()
+    let mut fields = out.split('\0');
+    let mut all = Vec::new();
+    while let (Some(origin), Some(line)) = (fields.next(), fields.next()) {
+        let (key, helper) = line.split_once('\n').unwrap_or((line, "(no value)"));
+        let section = key.strip_prefix("credential.");
+        let Some(section) = section.and_then(|k| k.strip_suffix("helper")) else {
+            continue;
+        };
+        let url = match section.strip_suffix('.').map(covers) {
+            None => None,
+            Some(Some(url)) => Some(url),
+            Some(None) => continue,
+        };
+        all.push(Entry {
+            origin: origin.to_string(),
+            url,
+            helper: helper.to_string(),
+        });
+    }
+    all
 }
 
 /// A helper as a report names it: its program alone, since a command line can hold a secret.
@@ -119,9 +127,11 @@ fn named(helper: &str) -> String {
     }
 }
 
-/// What is wrong with the helpers `out` lists, if anything.
-fn wrong(out: &str, expected: &str) -> Option<String> {
+/// What is wrong with the helpers `out` lists for the agents' config `file`, and what to do; None
+/// when git asks `expected` alone.
+fn wrong(out: &str, file: &Path, expected: &str) -> Option<String> {
     let entries = entries(out);
+    let ours = format!("file:{}", file.display());
     let mut urls = vec![Url {
         user: None,
         path: String::new(),
@@ -131,14 +141,37 @@ fn wrong(out: &str, expected: &str) -> Option<String> {
             urls.push(u.clone());
         }
     }
+    let shown = file.display();
+    let section = format!(
+        "leave one [credential \"https://github.com\"] section in {shown}, with an empty `helper =` line and then the agents' helper (`podio security show`, {SETTING})"
+    );
     urls.iter().find_map(|u| {
         let found = helpers(&entries, u);
-        let other = found.iter().find(|h| **h != expected);
-        match other {
-            Some(h) => Some(format!("asks {}", named(h))),
-            None if found.is_empty() => Some("asks no credential helper".into()),
-            None => None,
-        }
+        let Some(other) = found.iter().find(|e| e.helper != expected) else {
+            return found.is_empty().then(|| {
+                format!("for github.com git asks no credential helper: {section}")
+            });
+        };
+        let asks = format!(
+            "for github.com git asks {}, not only {}",
+            named(&other.helper),
+            named(expected)
+        );
+        let place = |e: &Entry| entries.iter().position(|x| std::ptr::eq(x, e));
+        let first = entries.iter().find(|e| e.origin == ours).and_then(place);
+        Some(match other.origin.strip_prefix("file:") {
+            Some(_) if other.origin == ours => format!(
+                "{asks}; it is in {shown}: {section}, and never run `gh auth setup-git` while GIT_CONFIG_GLOBAL names this file"
+            ),
+            // git reads it before the agents' lines, so an empty one there drops it.
+            Some(from) if first.is_none_or(|f| place(other) < Some(f)) => {
+                format!("{asks}; it is in {from}: {section}, which shuts it out")
+            }
+            Some(from) => format!("{asks}; it is in {from}, which git reads after: remove it there"),
+            None => format!(
+                "{asks}; it comes from this shell's GIT_CONFIG_COUNT or GIT_CONFIG_PARAMETERS: unset them"
+            ),
+        })
     })
 }
 
@@ -157,28 +190,27 @@ pub(super) fn check(sys: &dyn Sys, setting: &str) -> Option<(String, Option<Stri
     }
     let shown = file.display();
     let name = format!("git in {shown} pushes to github.com with the agents' own login");
-    let path = file.to_string_lossy();
+    // What git itself would read, but for a repo's own config: the one this runs in isn't the one
+    // agents push from.
     let ran = sys.run(&Call::new(&[
         "git",
+        "--git-dir=/dev/null",
         "config",
-        "--file",
-        &path,
-        "--includes",
+        "--show-origin",
         "--null",
         "--get-regexp",
         r"^credential\.(.*\.)?helper$",
     ]));
-    // git answers 1 when no key matches.
-    let problem = match ran {
-        Ok(r) if r.ok() || r.code == Some(1) && file.is_file() => wrong(&r.stdout, expected),
-        _ => return Some((name, Some(format!("git can't read {shown}")))),
+    // git passes over a global config that isn't there, and answers 1 when no key matches.
+    let readable = std::fs::File::open(&used).is_ok() && used.is_file();
+    let fix = match ran {
+        Ok(r) if readable && (r.ok() || r.code == Some(1)) => wrong(&r.stdout, &used, expected),
+        Ok(r) if readable => Some(format!(
+            "git can't read its config: {}",
+            quote(r.stderr.trim())
+        )),
+        _ => Some(format!("git can't read {shown}")),
     };
-    let fix = problem.map(|p| {
-        format!(
-            "for github.com {shown} {p}, not only {}: leave one [credential \"https://github.com\"] section there, with an empty `helper =` line and then the agents' helper (`podio security show`, {SETTING}), and never run `gh auth setup-git` while GIT_CONFIG_GLOBAL names this file",
-            named(expected)
-        )
-    });
     Some((name, fix))
 }
 
@@ -189,15 +221,58 @@ mod tests {
     const OURS: &str = "/opt/agents/git-credential-app";
     const GH: &str = "!/usr/bin/gh auth git-credential";
 
-    /// git's answer for these sections and helpers.
-    fn out(lines: &[(&str, &str)]) -> String {
+    const FILE: &str = "/a/gitconfig";
+
+    /// git's answer for these sections and helpers, read from `origin`.
+    fn from(origin: &str, lines: &[(&str, &str)]) -> String {
         lines
             .iter()
             .map(|(url, h)| match *url {
-                "" => format!("credential.helper\n{h}\0"),
-                url => format!("credential.{url}.helper\n{h}\0"),
+                "" => format!("{origin}\0credential.helper\n{h}\0"),
+                url => format!("{origin}\0credential.{url}.helper\n{h}\0"),
             })
             .collect()
+    }
+
+    fn wrong_in_file(lines: &[(&str, &str)]) -> Option<String> {
+        wrong(&from("file:/a/gitconfig", lines), Path::new(FILE), OURS)
+    }
+
+    #[test]
+    fn the_fix_fits_where_the_other_helper_comes_from() {
+        let hub = "https://github.com";
+        let (sys, other) = ("file:/etc/gitconfig", "file:/a/more");
+        let ours = from("file:/a/gitconfig", &[(hub, OURS)]);
+        let reset = from("file:/a/gitconfig", &[(hub, ""), (hub, OURS)]);
+        let store = |origin| from(origin, &[("", "store")]);
+        let of = |out: String| wrong(&out, Path::new(FILE), OURS);
+        assert_eq!(
+            of([store(sys).as_str(), &reset].concat()),
+            None,
+            "the empty line shuts it out"
+        );
+        for (out, says) in [
+            (
+                [store(sys).as_str(), &ours].concat(),
+                vec!["/etc/gitconfig", "shuts it out"],
+            ),
+            (
+                [ours.as_str(), &store(other)].concat(),
+                vec!["/a/more", "remove it there"],
+            ),
+            (
+                [reset.as_str(), &store("command line:")].concat(),
+                vec!["GIT_CONFIG_COUNT"],
+            ),
+            (
+                [reset.as_str(), &store("file:/a/gitconfig")].concat(),
+                vec!["it is in /a/gitconfig", "setup-git"],
+            ),
+            (store(sys), vec!["/etc/gitconfig", "shuts it out"]),
+        ] {
+            let why = of(out).unwrap();
+            assert!(says.iter().all(|w| why.contains(w)), "{says:?}: {why}");
+        }
     }
 
     #[test]
@@ -212,7 +287,7 @@ mod tests {
             vec![("https://example.com", "store"), ("", OURS)],
             vec![("github.com", OURS)],
         ] {
-            assert_eq!(wrong(&out(&lines), OURS), None, "{lines:?}");
+            assert_eq!(wrong_in_file(&lines), None, "{lines:?}");
         }
         for (lines, says) in [
             (vec![(hub, ""), (hub, GH)], "gh auth git-credential"),
@@ -237,7 +312,7 @@ mod tests {
             ),
             (vec![], "no credential helper"),
         ] {
-            let why = wrong(&out(&lines), OURS).unwrap_or_default();
+            let why = wrong_in_file(&lines).unwrap_or_default();
             assert!(why.contains(says), "{lines:?}: {why}");
         }
     }
