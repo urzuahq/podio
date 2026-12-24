@@ -1174,7 +1174,7 @@ pub(super) type Still<'a> = &'a dyn Fn() -> Result<(), (u16, Value)>;
 /// is red (unless an approval clears it), running, or unreadable, even with `override_`, which asks
 /// GitHub only for the review bypass its rules already grant; and never while the PR's base isn't
 /// the repo's default branch: that returns `stacked`. `over` names what the override button said is
-/// unmet; anything else unmet now refuses it. `past_red` is the one exception: the red
+/// unmet; anything else unmet now refuses it, and so does naming nothing. `past_red` is the one exception: the red
 /// checks the person confirmed, merged past with `--admin` only while exactly those (or fewer)
 /// are red and none is running or unreadable.
 pub(super) fn run_merge(
@@ -1231,12 +1231,16 @@ pub(super) fn run_merge(
     }
     if let Some(named) = over {
         let unmet = req.unmet();
-        if unmet.iter().any(|u| !named.contains(u)) {
+        if named.is_empty() {
+            out.error = Some("the card changed; reload the page".into());
+        } else if unmet.iter().any(|u| !named.contains(u)) {
             out.error = Some(format!(
                 "unmet now: {}; you confirmed only {}; reload the page",
                 unmet.join(", "),
                 named.join(", ")
             ));
+        }
+        if out.error.is_some() {
             out.checks_refused = true;
             out.req = req;
             return out;

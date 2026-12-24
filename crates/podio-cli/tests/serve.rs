@@ -2075,7 +2075,9 @@ fn an_approval_without_the_github_secret_runs_on_the_machines_login_and_says_so(
     assert!(r.text.contains("isn't installed"), "{}", r.text);
     let used = tokens_used(&e);
     assert!(used.contains("ghu_first api -X"), "{used}");
-    assert!(used.trim_end().ends_with("none api -X"), "{used}");
+    // The page's own reads may follow the write.
+    let last = used.lines().rfind(|l| l.ends_with("api -X"));
+    assert_eq!(last, Some("none api -X"), "{used}");
 }
 
 /// A page signed in to GitHub as `me`, on a machine whose own `gh` is someone else.
@@ -5394,7 +5396,9 @@ fn a_red_head_shows_checks_red_and_every_merge_path_refuses_without_calling_gith
         assert_eq!(x["error"], "checks red: ci", "{x}");
     }
     for over in [false, true] {
-        let body = merge_body(&s, id, HEAD, over);
+        // The override names nothing, as from a page drawn before it did.
+        let mut body = merge_body(&s, id, HEAD, false);
+        body["override"] = json!(over);
         let r = s.post("/merge", s.step_up(&mut a, "/merge", &body));
         assert_eq!(r.status, 409, "override {over}: {}", r.text);
         assert_eq!(r.body["error"], "checks red: ci", "{}", r.text);
@@ -5441,7 +5445,9 @@ fn a_running_head_shows_checks_running_and_a_merge_is_refused() {
     assert!(merge_button(&page, id, "merge").is_none(), "{page}");
     assert!(!page.contains("Merge anyway"), "{page}");
     for over in [false, true] {
-        let body = merge_body(&s, id, HEAD, over);
+        // The override names nothing, as from a page drawn before it did.
+        let mut body = merge_body(&s, id, HEAD, false);
+        body["override"] = json!(over);
         let r = s.post("/merge", s.step_up(&mut a, "/merge", &body));
         assert_eq!(r.status, 409, "override {over}: {}", r.text);
         assert_eq!(r.body["error"], "checks running: e2e", "{}", r.text);
@@ -10046,6 +10052,50 @@ fn a_review_that_lands_before_the_write_refuses_it() {
 }
 
 #[test]
+fn actions_and_reviews_at_once_all_finish_on_the_card_they_read() {
+    for brokered in [false, true] {
+        let e = Env::new();
+        e.brokered.set(brokered);
+        let ids: Vec<i64> = (10..16)
+            .map(|n| merge_todo(&e, n, HEAD, "standard", &json!({})))
+            .collect();
+        let (s, _a) = signed_in(&e);
+        let bodies: Vec<Value> = ids
+            .iter()
+            .map(|id| json!({"id": id, "action": "done", "card": e.card("todo", *id)}))
+            .collect();
+        let store = e.store();
+        let began = std::time::Instant::now();
+        let got: Vec<Resp> = std::thread::scope(|sc| {
+            let posts: Vec<_> = bodies
+                .iter()
+                .map(|b| sc.spawn(|| s.post("/todo", b.clone())))
+                .collect();
+            // Reviews of the odd ones land while the page writes.
+            for n in [11, 13, 15] {
+                let url = format!("https://github.com/o/r/pull/{n}");
+                let p = json!({"url": url, "head": HEAD, "reviewer": "central",
+                    "verdict": "findings", "findings": "a bug"});
+                store
+                    .append_event(&Actor::Central, "pr.review", Some(&url), &p)
+                    .unwrap();
+            }
+            posts.into_iter().map(|p| p.join().unwrap()).collect()
+        });
+        assert!(began.elapsed() < Duration::from_secs(60), "{brokered}");
+        for ((id, r), n) in ids.iter().zip(&got).zip(10..) {
+            let t = todo_of(&e, *id);
+            assert_eq!(r.status == 200, t["done_at"].is_string(), "{n}: {}", r.text);
+            assert!(matches!(r.status, 200 | 409), "{brokered} {n}: {}", r.text);
+            if brokered || n % 2 == 1 {
+                continue;
+            }
+            assert_eq!(r.status, 200, "no review of {n} changed it: {}", r.text);
+        }
+    }
+}
+
+#[test]
 fn an_approval_github_took_is_said_and_logged_when_its_card_changed_meanwhile() {
     for path in [
         "/approve-merge",
@@ -10143,13 +10193,12 @@ fn an_override_merges_past_only_what_its_button_named() {
         json!(["review (changes requested)"])
     );
     step_up_refused(&s.post("/merge", good.clone()), "an override in the window");
+    let mut older = good.clone();
+    older.as_object_mut().unwrap().remove("override_unmet");
+    assert_changed(&s.post("/merge", s.step_up(&mut a, "/merge", &older)));
     for bad in [Value::Null, json!([]), json!("ci"), json!([""])] {
         let mut b = good.clone();
-        if bad.is_null() {
-            b.as_object_mut().unwrap().remove("override_unmet");
-        } else {
-            b["override_unmet"] = bad;
-        }
+        b["override_unmet"] = bad;
         let r = s.post("/merge", s.step_up(&mut a, "/merge", &b));
         assert_eq!(r.status, 400, "{b}: {}", r.text);
     }

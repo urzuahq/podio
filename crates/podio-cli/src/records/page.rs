@@ -632,14 +632,23 @@ struct Scan<'a> {
     unread: Option<String>,
 }
 
+/// A state and the PR reviews that go with it: what a card is made from. In a write both come from
+/// the write's own transaction.
+#[derive(Clone, Copy)]
+pub(crate) struct Seen<'a> {
+    pub st: &'a State,
+    pub reviews: Reviews<'a>,
+}
+
 /// Reads the latest review of the PR at a URL, as its card shows it.
 pub(crate) type Reviews<'a> = &'a dyn Fn(&str) -> Result<Option<Value>, String>;
 
-/// The latest `pr.review` of the PR `url`, as its card shows it.
-pub(crate) fn review_of(store: &podio_state::Store, url: &str) -> Result<Option<Value>, String> {
-    let ev = store
-        .last_event("pr.review", url)
-        .map_err(|e| e.to_string())?;
+/// The latest `pr.review` of the PR `url`, read through `last`, as its card shows it.
+pub(crate) fn review_of(
+    last: podio_state::LastEvent<'_>,
+    url: &str,
+) -> Result<Option<Value>, String> {
+    let ev = last("pr.review", url).map_err(|e| e.to_string())?;
     Ok(ev.map(|ev| {
         let p = &ev.payload;
         json!({"reviewer": p.get("reviewer").cloned().unwrap_or_else(|| json!(ev.actor)),
@@ -1059,12 +1068,12 @@ pub(crate) enum Prs {
 /// A todo's or decision's card as `build` makes it, from a state alone: what an action compares
 /// inside the write it is about to make. None when the page would show no such card.
 pub(crate) fn store_card(
-    st: &State,
+    seen: &Seen<'_>,
     scope: &str,
     subject: &str,
     prs: Prs,
-    reviews: Reviews<'_>,
 ) -> Result<Option<Value>, String> {
+    let Seen { st, reviews } = *seen;
     let mut cfg = config(st);
     cfg.scope_dir = crate::paths::state_root().ok().map(|r| r.join(scope));
     let mut scan = Scan {
@@ -1126,7 +1135,8 @@ fn scan_one(scan: &mut Scan<'_>, st: &State, subject: &str, prs: Prs) -> Option<
 
 /// What the store gives a gate card, whose verdict is GitHub's: whether its PR still makes one,
 /// and the title, domain and review it is shown with.
-pub(crate) fn gate_facts(st: &State, subject: &str, reviews: Reviews<'_>) -> Result<Value, String> {
+pub(crate) fn gate_facts(seen: &Seen<'_>, subject: &str) -> Result<Value, String> {
+    let Seen { st, reviews } = *seen;
     let cfg = config(st);
     let rows = pr_rows(st);
     let Some(r) = rows.iter().find(|r| pr_subject(&r.url) == subject) else {
@@ -1275,7 +1285,7 @@ pub(crate) fn build_from(
         }
     }
     let github_ok = github["status"] == "ok";
-    let reviews = |url: &str| review_of(store, url);
+    let reviews = |url: &str| review_of(&|kind, key| store.last_event(kind, key), url);
     let mut scan = Scan {
         reviews: &reviews,
         unread: None,
@@ -1399,8 +1409,15 @@ mod tests {
         assert_eq!(clock_time("24:00"), None);
     }
 
+    fn bare(st: &State) -> Seen<'_> {
+        Seen {
+            st,
+            reviews: &|_| Ok(None),
+        }
+    }
+
     fn id_of(st: &State, subject: &str) -> String {
-        let c = store_card(st, "t", subject, Prs::Open, &|_| Ok(None))
+        let c = store_card(&bare(st), "t", subject, Prs::Open)
             .unwrap()
             .unwrap();
         c["id"].as_str().unwrap().to_string()
@@ -1483,7 +1500,7 @@ mod tests {
         }
         assert_eq!(id, id_of(&st, "todo:3"));
         st.list_mut(Collection::Prs)[0]["state"] = json!("merged");
-        let at = |prs| store_card(&st, "t", "todo:3", prs, &|_| Ok(None)).unwrap();
+        let at = |prs| store_card(&bare(&st), "t", "todo:3", prs).unwrap();
         assert!(at(Prs::Open).is_none());
         assert_eq!(at(Prs::Any).unwrap()["id"], id.as_str());
     }

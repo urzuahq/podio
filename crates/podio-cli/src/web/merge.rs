@@ -13,7 +13,8 @@ use regex::{Regex, RegexBuilder};
 use serde_json::{json, Value};
 
 use super::actions::{
-    self, card_named, changed, find, id_of, log_event, no, report_task, settle, Note, Outcome,
+    self, card_named, changed, find, id_of, log_event, no, now_seen, report_task, settle, writing,
+    Note, Outcome,
 };
 use super::auth::{StepUp, STEP_UP_AUTH};
 use super::merge_gh::{self as gh, Handoff, Req, MERGE_URL, SHA40};
@@ -24,7 +25,7 @@ use crate::records::common::{is_set, now, obj, py_str, text};
 use crate::records::derive::{todo_open, waits_on};
 use crate::records::gate::{self, Gates};
 use crate::records::github::{approval_checks, merge_enabled, merge_page};
-use crate::records::page::{self, class_needs_person, Github, Prs};
+use crate::records::page::{self, class_needs_person, Github, Prs, Seen};
 use crate::records::ratelimit;
 use crate::records::tz::Zone;
 
@@ -221,13 +222,13 @@ pub(super) struct Tap<'a> {
 }
 
 impl Tap<'_> {
-    /// Refuses unless `st` still has what this is bound to. With `Prs::Any`, for recording what
+    /// Refuses unless `seen` still has what this is bound to. With `Prs::Any`, for recording what
     /// GitHub already did, a kept approval needs only its PR and head.
-    fn still(&self, app: &App, st: &State, prs: Prs) -> Result<(), Outcome> {
+    fn still(&self, app: &App, seen: &Seen<'_>, prs: Prs) -> Result<(), Outcome> {
         match self.bound {
-            Bound::Card(card) => card_in(app, st, self.id, card, prs),
+            Bound::Card(card) => card_in(app, seen, self.id, card, prs),
             Bound::Given(kept) => {
-                let mt = merge_todo(st, self.id)?;
+                let mt = merge_todo(seen.st, self.id)?;
                 let done = kept.url == mt.url && kept.head == mt.head;
                 match kept.differs(&Given::now(&mt)) {
                     Some(why) if prs == Prs::Open || !done => Err(no(409, why)),
@@ -239,26 +240,32 @@ impl Tap<'_> {
 
     /// `still` in the store as it is now, for right before a call to GitHub.
     fn still_now(&self, app: &App) -> Result<(), Outcome> {
-        self.still(app, &read(app)?, Prs::Open)
+        now_seen(app, |now| self.still(app, now, Prs::Open))
+    }
+
+    /// The store as it is now, when it still has what this is bound to.
+    fn state_now(&self, app: &App) -> Result<State, Outcome> {
+        now_seen(app, |now| {
+            self.still(app, now, Prs::Open)?;
+            Ok(now.st.clone())
+        })
     }
 
     /// `still_now` for a merge, which a hold or an order set meanwhile also stops.
     fn may_merge_now(&self, app: &App, mt: &MergeTodo) -> Result<(), Outcome> {
-        let st = read(app)?;
-        self.still(app, &st, Prs::Open)?;
-        held(&st, mt)
+        held(&self.state_now(app)?, mt)
     }
 }
 
-/// Refuses unless `card` is still the id of todo `id`'s Merge card in `st`.
+/// Refuses unless `card` is still the id of todo `id`'s Merge card.
 pub(super) fn card_in(
     app: &App,
-    st: &State,
+    seen: &Seen<'_>,
     id: &str,
     card: &str,
     prs: Prs,
 ) -> Result<(), Outcome> {
-    match actions::card_in(app, st, &format!("todo:{id}"), prs)? {
+    match actions::card_in(app, seen, &format!("todo:{id}"), prs)? {
         None => Err(no(409, "this is no longer a card for you; reload the page")),
         Some(c) if c["kind"] != "merge" => Err(no(403, "this card has no merge button")),
         Some(c) if c["id"] != card => Err(changed()),
@@ -352,7 +359,7 @@ fn edit_todo(app: &App, actor: &Actor, id: &str, f: impl FnOnce(&mut Value) -> b
 /// `edit_todo` for what a tap leaves on its card: nothing is written unless the card is still the
 /// one the page showed.
 fn edit_shown(app: &App, actor: &Actor, tap: &Tap<'_>, f: impl FnOnce(&mut Value) -> bool) -> bool {
-    let still = |st: &State| tap.still(app, st, Prs::Any).is_ok();
+    let still = |now: &Seen<'_>| tap.still(app, now, Prs::Any).is_ok();
     edit_if(app, actor, tap.id, still, f)
 }
 
@@ -360,15 +367,15 @@ fn edit_if(
     app: &App,
     actor: &Actor,
     id: &str,
-    still: impl Fn(&State) -> bool,
+    still: impl Fn(&Seen<'_>) -> bool,
     f: impl FnOnce(&mut Value) -> bool,
 ) -> bool {
     let res = app.ctx.open().and_then(|mut s| {
-        s.edit(actor, |st| {
+        s.edit_reading(actor, |st, last| {
             let Some(i) = find(st, Collection::Todos, id) else {
                 return Ok(false);
             };
-            Ok(still(st) && f(&mut st.list_mut(Collection::Todos)[i]))
+            Ok(writing(st, last, &still) && f(&mut st.list_mut(Collection::Todos)[i]))
         })
         .map_err(|e| e.to_string())
     });
@@ -490,19 +497,15 @@ pub(super) fn merge(app: &App, login: &str, body: &Value, su: &StepUp) -> Outcom
         Ok(p) => p,
         Err(o) => return o,
     };
+    // A page drawn before the button named what is unmet sends no list. It confirmed nothing, so
+    // the merge is refused once GitHub's own refusals had their say.
     let over = match confirmed(body, "override_unmet") {
-        Ok(u) => u.filter(|_| body.get("override") == Some(&Value::Bool(true))),
+        Ok(u) => (body.get("override") == Some(&Value::Bool(true))).then(|| u.unwrap_or_default()),
         Err(o) => return o,
     };
     if overrides(body) {
         if head.is_none() {
             return no(400, "an override names the head");
-        }
-        if over.is_none() && past_red.is_none() {
-            return no(
-                400,
-                "an override names what it merges past (override_unmet); reload the page",
-            );
         }
         if su.window_at.is_some() {
             return actions::step_up_required("an override needs your passkey for this tap");
@@ -514,7 +517,7 @@ pub(super) fn merge(app: &App, login: &str, body: &Value, su: &StepUp) -> Outcom
     let auth = Auth::of(su);
     let over = over.as_deref();
     let out = merge_todo_now(app, &tap, login, over, past_red.as_deref(), &auth);
-    if past_red.is_some() {
+    if past_red.is_some() || over.is_some_and(<[String]>::is_empty) {
         return out;
     }
     hold_if_limited(app, &tap, login, "merge", over, &auth, None, out)
@@ -529,7 +532,7 @@ fn merge_todo_now(
     auth: &Auth<'_>,
 ) -> Outcome {
     let (id, head) = (tap.id, tap.head);
-    let st = match read(app).and_then(|st| tap.still(app, &st, Prs::Open).map(|()| st)) {
+    let st = match tap.state_now(app) {
         Ok(s) => s,
         Err(o) => return o,
     };
@@ -1230,7 +1233,7 @@ fn settle_as_merged(
         "merged as {short}{}",
         overriding.map(|o| format!(", {o}")).unwrap_or_default()
     );
-    let still = |st: &State| tap.still(app, st, Prs::Any);
+    let still = |now: &Seen<'_>| tap.still(app, now, Prs::Any);
     let (t, line) = settle(app, login, tap.id, "done", Some(&text), auth.stamp, &still)?;
     let mut out = json!({"id": t["id"], "merged": sha});
     report_task(
@@ -1315,7 +1318,7 @@ pub(super) fn approve_merge(app: &App, login: &str, body: &Value, su: &StepUp) -
 
 fn approve_merge_now(app: &App, tap: &Tap<'_>, login: &str, auth: &Auth<'_>) -> Outcome {
     let (id, head) = (tap.id, tap.head);
-    let st = match read(app).and_then(|st| tap.still(app, &st, Prs::Open).map(|()| st)) {
+    let st = match tap.state_now(app) {
         Ok(s) => s,
         Err(o) => return o,
     };
@@ -1522,7 +1525,7 @@ pub(super) fn approve_todo(app: &App, login: &str, body: &Value, su: &StepUp) ->
 
 pub(super) fn approve_todo_now(app: &App, tap: &Tap<'_>, login: &str, auth: &Auth<'_>) -> Outcome {
     let (id, head) = (tap.id.to_string(), tap.head);
-    let st = match read(app).and_then(|st| tap.still(app, &st, Prs::Open).map(|()| st)) {
+    let st = match tap.state_now(app) {
         Ok(s) => s,
         Err(o) => return o,
     };
@@ -1583,7 +1586,7 @@ pub(super) fn approve_todo_now(app: &App, tap: &Tap<'_>, login: &str, auth: &Aut
         if already { "already " } else { "" },
         &mt.head[..7]
     );
-    let still = |st: &State| tap.still(app, st, Prs::Any);
+    let still = |now: &Seen<'_>| tap.still(app, now, Prs::Any);
     match settle(app, login, &id, "done", Some(&note), auth.stamp, &still) {
         Ok((t, line)) => {
             let mut out =
