@@ -1014,11 +1014,11 @@ exit 1
         let _page = e.page();
         let o = e.run(
             "central",
-            &[("PODIO_RETRY_FIRST", "1"), ("PODIO_RETRY_FOR", "2")],
+            &[("PODIO_RETRY_FIRST", "1"), ("PODIO_RETRY_FOR", "15")],
             &["send", "api", "hi", "--kind", "request"],
         );
-        // On a slow machine the first try alone can use up the time, and nothing is left pending.
-        assert_eq!(json_of(&o)["delivered"], false);
+        // The time is long enough for a slow machine's first try, so a retry is always left.
+        assert_eq!(json_of(&o)["pending"], true);
         let m = e.wait("still trying", |m| m.get("retry").is_none());
         assert_eq!(m["delivered"], false);
         assert!(m["error"].as_str().unwrap().contains("ECONNREFUSED"), "{m}");

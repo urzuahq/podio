@@ -47,7 +47,9 @@ fn scope_of<'a>(app: &'a App, body: &Value) -> Option<&'a str> {
 }
 
 /// `POST /security/set {key, value, from, scope_only?}`, where `from` is the value the page showed,
-/// which must still be it; the caller has checked the step-up
+/// which must still be it. A body without `from`, as a page opened before an upgrade sends it, gets
+/// the same 409 as a stale one, since a reload is what helps; `/whoami` gives the page a value for
+/// every setting, its default when none is stored. The caller has checked the step-up
 /// `needs_step_up` asks for, and `stepped` is it. Without one nothing may loosen.
 pub(super) fn set(
     app: &App,

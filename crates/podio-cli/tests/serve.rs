@@ -12837,10 +12837,26 @@ fn a_queued_merge_whose_pr_isnt_shown_after_its_approval_is_kept() {
 fn a_setting_changes_only_from_the_value_the_page_showed() {
     let e = Env::new();
     let (s, mut a) = signed_in(&e);
+    // The page sends what it was shown, so each setting it can change has a value before any is stored.
+    let shown = s.get("/whoami").body["security"].clone();
+    for key in [
+        "page_auth",
+        "page_auth_actions",
+        "override_person_classes",
+        "bypass_warning",
+        "decision_merge_asks",
+        "gates_off",
+        "github_reads",
+        "github_read_token_cmd",
+        "notify_tool",
+    ] {
+        assert!(shown.get(key).is_some(), "{key}: {shown}");
+    }
     let url = format!("{}/security/set", s.base);
     let tighten = json!({"key": "bypass_warning", "value": "warn"});
     let r = s.post_at(&url, tighten.clone());
     assert_eq!(r.status, 409, "a page that names no old value: {}", r.text);
+    assert!(r.text.contains("reload the page"), "{}", r.text);
     let off = json!({"key": "bypass_warning", "value": "off", "from": "info"});
     let signed = s.step_up(&mut a, "/security/set", &off);
     let r = s.post("/security/set", tighten);
