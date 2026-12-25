@@ -1148,6 +1148,64 @@ const CASES = {
     }
   },
 
+  async "a hand that leaves while an update is put in doesn't keep it out"(site, tab) {
+    const a = site.todo("The first one");
+    await signIn(site, tab);
+    const done = button(a, "done"), top = `${done}.getBoundingClientRect().top`;
+    // Longer each time, so that what is below it always moves.
+    let n = 0;
+    for (const phone of [true, false]) for (const hand of ["leaves", "stays", "moves each time"]) {
+      const what = `${phone ? "phone" : "desktop"}, ${hand}`, says = `${item(a)}.textContent.includes("${what}")`;
+      await tab.size(phone);
+      await tab.ev("sessionStorage.clear()");
+      await tab.go(site.origin + "/#needs");
+      await tab.click(row(a) + ".querySelector('.uk-session__title')");
+      if (!phone) await tab.away();
+      await sleep(1200);
+      const [x, y] = await tab.at(done), [bx, by] = await tab.at(button(a, "skip"));
+      // How the hand is changes once the update has been put in, and before the page notes how it is:
+      // the page's clock runs past the time a hand is waited for, or the hand goes to the button beside it, ten times over.
+      await tab.ev(`(() => { const now = performance.now.bind(performance), apply = podioPatch.apply; let skew = 0; performance.now = () => now() + skew; window.__held = false; window.__applied = 0;
+        const point = (type, x, y) => document.elementFromPoint(x, y).dispatchEvent(new PointerEvent(type, { bubbles: true, pointerType: "mouse", clientX: x, clientY: y }));
+        podioPatch.apply = (...x) => { const out = apply(...x); __applied++; if (podioHand.holds && out.held) __held = true;
+          if ("${hand}" === "leaves" && !skew && podioHand.holds) skew = 20000;
+          if ("${hand}" === "moves each time" && __applied <= 10) point("pointermove", __applied % 2 ? ${bx} : ${x}, __applied % 2 ? ${by} : ${y});
+          return out; }; return true; })()`);
+      let open;
+      site.gate = new Promise((ok) => { open = ok; });
+      site.podio("todo", "set", String(a), "--why", `${what}. `.repeat(20 * ++n));
+      await sleep(2500);
+      if (phone && hand === "leaves") await tab.ev(`__tap(${x}, ${y} - 40, { touch: true }).then(() => true)`);
+      else await move(tab, x, y);
+      const was = await tab.ev(top);
+      open();
+      site.gate = null;
+      await tab.until("window.__held", `${what}: the hand to hold it back`, 5000);
+      if (hand === "stays") {
+        const asked = await tab.ev("__applied");
+        await sleep(3000);
+        assert.ok(!(await tab.ev(says)) && Math.abs((await tab.ev(top)) - was) <= 1, `${what}: a hand that is there holds the page`);
+        assert.ok((await tab.ev("__applied")) - asked <= 1, `${what}: it isn't asked again and again: ${(await tab.ev("__applied")) - asked} times`);
+      }
+      if (hand === "moves each time") {
+        await tab.until("__applied >= 11", `${what}: it asks each time`, 8000);
+        await sleep(1500);
+        const asked = await tab.ev("__applied");
+        await sleep(2000);
+        assert.ok((await tab.ev("__applied")) - asked <= 1 && !(await tab.ev(says)), `${what}: and then no more, with the hand still there`);
+      }
+      // Out of the window: any place on a phone's screen may be near a button.
+      if (hand !== "leaves") await tab.ev(`document.documentElement.dispatchEvent(new PointerEvent("pointerleave")), true`);
+      await tab.until(says, `${what}: the update, once the hand has gone`, 5000);
+      await sleep(1000);
+      const tries = await tab.ev("__applied");
+      await sleep(3000);
+      assert.equal((await tab.ev("__applied")) - tries, 0, `${what}: the page is idle at the end`);
+      assert.ok(tries < 25, `${what}: it asked ${tries} times`);
+      console.log(`     ${what}: put in with ${tries} tries`);
+    }
+  },
+
   async "a finger that has scrolled and rests has nothing move under it"(site, tab) {
     await signIn(site, (site.todo("The first one"), tab));
     await tab.size(true);

@@ -2014,7 +2014,8 @@
       if (fresh && document.activeElement === document.body) fresh.focus({ preventScroll: true });
       hand.open(true);
     }
-    posture = stance();
+    // A hand that left while this ran was still taken to be there: it is asked about once more.
+    posture = hand.stance() === hold ? stance() : "";
     const took = performance.now() - began, went = changed.size + (still ? 0 : fresh.filter((key) => !queued.has(key)).length);
     if (went >= pace) pace = Math.max(4, Math.min(100, Math.round(pace * Math.max(0.5, Math.min(2, PASS_MS / took)))));
     if (queued.size) bringMore();
