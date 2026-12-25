@@ -1450,6 +1450,11 @@ fn apply_on(
     if !ok {
         return Err(format!("commit failed:\n{err}"));
     }
+    // Read before the push, so nothing that fails after it can hide that it was pushed.
+    let (ok, sha, err) = git(&wt.dir, &["rev-parse", "HEAD"], &[], GIT_TIMEOUT);
+    if !ok {
+        return Err(err);
+    }
     let refspec = format!("HEAD:refs/heads/{}", p.branch);
     crate::web::broker::room_for_push()?;
     if let Via::Page(still) = via {
@@ -1465,12 +1470,7 @@ fn apply_on(
     if !ok {
         return Err(format!("push failed:\n{err}"));
     }
-    let (ok, so, err) = git(&wt.dir, &["rev-parse", "HEAD"], &[], GIT_TIMEOUT);
-    if ok {
-        Ok(so)
-    } else {
-        Err(err)
-    }
+    Ok(sha)
 }
 
 #[cfg(test)]

@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use serde_json::{Map, Value};
 
 pub use actor::Actor;
-pub use store::{Event, EventFilter, LastEvent, Store};
+pub use store::{Event, EventFilter, LastEvent, Reads, Relied, Store};
 pub use time::now;
 
 /// The store format this crate reads and writes.
@@ -177,6 +177,8 @@ pub struct State {
     colls: BTreeMap<Collection, Vec<Value>>,
     /// The `(key, pos)` each doc as read was stored under, parallel to the docs as read.
     stored: BTreeMap<Collection, Vec<(String, i64)>>,
+    /// Events to log with the change, in its transaction.
+    logged: Vec<(String, Option<String>, Value)>,
 }
 
 impl State {
@@ -233,6 +235,12 @@ impl State {
             }
         }
         Some(self.list_mut(coll).remove(i))
+    }
+
+    /// Logs an event with this change: both are written, or neither is.
+    pub fn log_event(&mut self, kind: &str, key: Option<&str>, payload: Value) {
+        self.logged
+            .push((kind.into(), key.map(str::to_string), payload));
     }
 
     /// `meta.seq`, default 0.

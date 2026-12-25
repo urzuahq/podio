@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 
 use super::actions::{
     self, card_named, changed, find, id_of, log_event, no, now_seen, report_task, settle, writing,
-    Note, Outcome,
+    Note, Outcome, Settling,
 };
 use super::auth::{StepUp, STEP_UP_AUTH};
 use super::fell::{failed, Cause};
@@ -160,6 +160,9 @@ pub(super) struct Given {
     pub clears: Vec<String>,
     /// The requests for changes it was given over, by GitHub's review id.
     pub over: Vec<String>,
+    /// When the person tapped, or when the hold or base PR it waited on was over; it lasts a day
+    /// from there (`fell::LAST`).
+    pub tapped_at: String,
 }
 
 impl Given {
@@ -170,6 +173,7 @@ impl Given {
             class: mt.class.clone(),
             clears: stored_clears(&mt.m),
             over: Vec::new(),
+            tapped_at: now(),
         }
     }
 
@@ -178,6 +182,7 @@ impl Given {
         entry["url"] = json!(self.url);
         entry["class"] = json!(self.class);
         entry["clears"] = json!(self.clears);
+        entry["tapped_at"] = json!(self.tapped_at);
         if !self.over.is_empty() {
             entry["over"] = json!(self.over);
         }
@@ -195,6 +200,10 @@ impl Given {
                 Some(o) => serde_json::from_value(o.clone()).ok()?,
                 None => Vec::new(),
             },
+            tapped_at: field("tapped_at")
+                .or_else(|| field("approved_at"))
+                .or_else(|| field("at"))
+                .unwrap_or_else(now),
         })
     }
 
@@ -217,10 +226,33 @@ impl Given {
     }
 }
 
+/// Makes `entry` one podio acts on later: what it was given for, the person's envelope, and the
+/// page's signature over both.
+fn keep(app: &App, mt: &MergeTodo, given: Given, entry: &mut Value) {
+    given.put(entry);
+    super::broker::hold(entry);
+    super::broker::seal(&app.scope, &py_str(mt.t.get("id")), entry);
+}
+
+/// `entry` with its times started again, noted under `why`, once what it waited on is over. The page
+/// signs the time of the tap, so it signs the entry again, but only one it had signed as it was.
+fn start_again(app: &App, id: &str, entry: &Value, why: &str) -> Value {
+    let signed = super::broker::sealed(&app.scope, id, entry);
+    let mut e = with(entry, json!({"approved_at": now(), "tapped_at": now()}));
+    e[why] = json!(now());
+    if signed {
+        super::broker::seal(&app.scope, id, &mut e);
+    }
+    e
+}
+
 /// What a kept entry was given for, while that is still what the task has.
-fn kept_still(entry: &Value, mt: &MergeTodo) -> Result<Given, String> {
+fn kept_still(app: &App, entry: &Value, mt: &MergeTodo) -> Result<Given, String> {
     let kept = Given::of(entry)
         .ok_or("it was kept before podio noted the PR and class it was for; confirm it again")?;
+    if !super::broker::sealed(&app.scope, &py_str(mt.t.get("id")), entry) {
+        return Err("the page didn't sign what it was given for; confirm it again".into());
+    }
     match kept.differs(&Given::now(mt)) {
         Some(why) => Err(why),
         None => Ok(kept),
@@ -261,19 +293,19 @@ impl Tap<'_> {
     }
 
     /// When the person tapped: now, or for a step kept from a tap, when that was.
-    fn tapped_at(&self, mt: &MergeTodo) -> Value {
-        let kept = |k: &str, at: &str| {
-            let e = &mt.m[k];
-            let at = text(e, "tapped_at").or_else(|| text(e, at));
-            at.filter(|_| e["head"] == mt.head.as_str() && !super::fell::over(e))
-        };
-        let since = match self.bound {
-            Bound::Card(_) => None,
-            Bound::Given(_) => {
-                kept("awaiting", "approved_at").or_else(|| kept("rate_limited", "at"))
-            }
-        };
-        since.map_or_else(|| json!(now()), |at| json!(at))
+    fn tapped_at(&self) -> String {
+        match self.bound {
+            Bound::Card(_) => now(),
+            Bound::Given(kept) => kept.tapped_at.clone(),
+        }
+    }
+
+    /// What this tap is for on `mt` as it is now.
+    fn given(&self, mt: &MergeTodo) -> Given {
+        Given {
+            tapped_at: self.tapped_at(),
+            ..Given::now(mt)
+        }
     }
 
     /// Refuses unless `seen` still has what this is bound to. With `Prs::Any`, for keeping an
@@ -351,10 +383,18 @@ fn only_approved(mt: &MergeTodo, why: &str) -> Outcome {
     )
 }
 
-/// Logs that a PR merged, once per task and head however often the page comes back to it.
-fn log_merged(app: &App, login: &str, mt: &MergeTodo, p: &Value) {
-    let seen = app
-        .ctx
+/// An action's error once GitHub has the person's approval: the approval stands though the merge
+/// failed.
+fn approved_but(mt: &MergeTodo, why: &str) -> String {
+    format!(
+        "approved at {} on GitHub, but not merged: {why}",
+        &mt.head[..7]
+    )
+}
+
+/// Whether the log has this merge of the task at the head `p` names.
+fn merge_logged(app: &App, mt: &MergeTodo, p: &Value) -> bool {
+    app.ctx
         .open_read_only()
         .ok()
         .and_then(|s| s.events(Some("merge.done"), 0).ok())
@@ -362,10 +402,14 @@ fn log_merged(app: &App, login: &str, mt: &MergeTodo, p: &Value) {
             evs.iter().any(|e| {
                 e.key.as_deref() == Some(mt.url.as_str())
                     && e.payload["todo"] == mt.t["id"]
-                    && e.payload["head"] == mt.head.as_str()
+                    && e.payload["head"] == p["head"]
             })
-        });
-    if !seen {
+        })
+}
+
+/// Logs that a PR merged, once per task and head however often the page comes back to it.
+fn log_merged(app: &App, login: &str, mt: &MergeTodo, p: &Value) {
+    if !merge_logged(app, mt, p) {
         log_event(app, login, "merge.done", &mt.url, p);
     }
 }
@@ -440,12 +484,12 @@ fn edit_if(
     f: impl FnOnce(&mut Value) -> bool,
 ) -> bool {
     let res = app.ctx.open().and_then(|mut s| {
-        s.edit_reading(actor, |st, last| {
+        s.edit_reading(actor, |st, reads| {
             let Some(i) = find(st, Collection::Todos, id) else {
                 return Ok(false);
             };
             let before = st.list(Collection::Todos)[i].clone();
-            let changed = writing(st, last, &still) && f(&mut st.list_mut(Collection::Todos)[i]);
+            let changed = writing(st, reads, &still) && f(&mut st.list_mut(Collection::Todos)[i]);
             let t = &mut st.list_mut(Collection::Todos)[i];
             if matches!(actor, Actor::Kit(_)) && super::fell::put_back(t, &before) {
                 return Ok(false);
@@ -720,16 +764,52 @@ fn merge_todo_now(
     }
     if done.checks_refused {
         let err = done.error.unwrap_or_default();
-        log_event(
-            app,
-            login,
-            "merge.failed",
-            &mt.url,
-            &json!({"todo": mt.t["id"], "head": mt.head, "by": login, "override": over,
-                    "override_unmet": named, "override_red": past_red, "step": "checks", "error": err}),
-        );
+        if done.approved && ratelimit::names_recorded_limit(&err) {
+            return (
+                502,
+                json!({"error": approved_but(&mt, &err), "approved": mt.head,
+                       "cause": done.cause.map(Cause::name)}),
+            );
+        }
+        // Neither is a refusal, so the approval isn't lost to it. A retry of a queued merge that got
+        // no answer stays queued instead.
+        let waits = match done.cause {
+            Some(Cause::NotGreen) => Some("merging when checks are green"),
+            Some(Cause::Unread) if matches!(tap.bound, Bound::Card(_)) => {
+                Some("GitHub didn't answer after that, so podio merges it once it does")
+            }
+            _ => None,
+        };
+        let waits = waits.filter(|_| {
+            done.approved
+                && !over
+                && !crate::records::github::person_apart()
+                && leave_to_watch(app, tap, login, &mt, None, auth.stamp)
+        });
+        let mut p = json!({"todo": mt.t["id"], "head": mt.head, "by": login, "override": over,
+                    "override_unmet": named, "override_red": past_red, "step": "checks", "error": err});
+        if waits.is_some() {
+            p["then"] = json!("watch");
+        }
+        log_event(app, login, "merge.failed", &mt.url, &p);
+        if let Some(what) = waits {
+            log_event(
+                app,
+                login,
+                "merge.awaiting",
+                &mt.url,
+                &json!({"todo": mt.t["id"], "head": mt.head}),
+            );
+            return (
+                202,
+                json!({"id": mt.t["id"], "approved": mt.head, "via": "watch",
+                       "message": format!("approved; {what}")}),
+            );
+        }
         if done.approved {
-            return only_approved(&mt, &err);
+            let mut out = only_approved(&mt, &err);
+            out.1["cause"] = json!(done.cause.map(Cause::name));
+            return out;
         }
         return (
             409,
@@ -751,11 +831,14 @@ fn merge_todo_now(
     if let Some(err) = &done.error {
         let refused =
             done.sha.is_none() && (!done.req.blocked.is_empty() || (!unmet.is_empty() && !over));
-        return (
-            if refused { 409 } else { 502 },
-            json!({"error": err, "waiting": done.req.waiting, "failing": done.req.failing,
-                   "blocked": done.req.blocked, "cause": done.cause.map(Cause::name)}),
-        );
+        let mut out = json!({"error": err, "waiting": done.req.waiting,
+                             "failing": done.req.failing, "blocked": done.req.blocked,
+                             "cause": done.cause.map(Cause::name)});
+        if done.approved {
+            out["approved"] = json!(mt.head);
+            out["error"] = json!(approved_but(&mt, err));
+        }
+        return (if refused { 409 } else { 502 }, out);
     }
     if done.sha.is_none() && (done.queued || done.auto || done.fallback.is_some()) {
         let res = if let Some(f) = done.fallback {
@@ -779,7 +862,6 @@ fn merge_todo_now(
     let mut p =
         json!({"todo": mt.t["id"], "head": mt.head, "by": login, "merged": sha, "override": over});
     auth.put(&mut p);
-    log_merged(app, login, &mt, &p);
     if past_red.is_some() {
         record_overridden(app, login, &mt, &done.past_red);
     }
@@ -796,7 +878,7 @@ fn merge_todo_now(
     } else {
         (over && !unmet.is_empty()).then(|| format!("overriding: {}{first}", quote_all(&unmet)))
     };
-    settle_merged(app, tap, login, &mt, &sha, overriding.as_deref(), auth)
+    settle_merged(app, tap, login, &mt, p, overriding.as_deref(), auth)
 }
 
 /// A page action a GitHub rate limit held back, waiting for the watch to retry it at the head.
@@ -902,7 +984,12 @@ fn hold_if_limited(
                 true
             });
         }
-        return (503, json!({"error": why, "rate_limited": true}));
+        let mut gave_up = json!({"error": why, "rate_limited": true});
+        if out.1["approved"].is_string() {
+            gave_up["approved"] = out.1["approved"].clone();
+            gave_up["error"] = json!(approved_but(&mt, &why));
+        }
+        return (503, gave_up);
     }
     let mut held = json!({"action": act, "head": head, "by": login, "auth": auth.stamp,
                       "passkey": auth.passkey, "override": over.is_some(),
@@ -912,8 +999,7 @@ fn hold_if_limited(
     if let Some(names) = over {
         held["override_unmet"] = json!(names);
     }
-    Given::now(&mt).put(&mut held);
-    super::broker::hold(&mut held);
+    keep(app, &mt, tap.given(&mt), &mut held);
     let set = edit_shown(app, &Actor::User(login.to_string()), tap, |t| {
         if !todo_open(t) || t["merge"]["head"] != head {
             return false;
@@ -932,11 +1018,16 @@ fn hold_if_limited(
         &json!({"todo": tid, "head": head, "by": login, "action": act, "retry_at": held["retry_at"],
                 "reason": l.reason, "attempts": tries}),
     );
-    (
-        202,
-        json!({"id": tid, "rate_limited": true, "retry_at": held["retry_at"],
-               "message": format!("Queued: GitHub limit, retrying at {}", hhmm(&held))}),
-    )
+    let mut queued = json!({"id": tid, "rate_limited": true, "retry_at": held["retry_at"],
+                            "message": format!("Queued: GitHub limit, retrying at {}", hhmm(&held))});
+    if out.1["approved"].is_string() {
+        queued["approved"] = out.1["approved"].clone();
+        queued["message"] = json!(format!(
+            "Approved; the merge is queued: GitHub limit, retrying at {}",
+            hhmm(&held)
+        ));
+    }
+    (202, queued)
 }
 
 /// Retries each held action whose `retry_at` came, as the person asked it: the same PR, head and
@@ -1032,7 +1123,7 @@ fn watch_rate_held(app: &App, did: &mut Vec<Value>) {
         let names = confirmed(l, "override_unmet").ok().flatten();
         let kept = merge_todo(&st, &id)
             .map_err(|(_, o)| py_str(o.get("error")))
-            .and_then(|mt| kept_still(l, &mt))
+            .and_then(|mt| kept_still(app, l, &mt))
             .and_then(|k| {
                 if overridden && names.is_none() {
                     return Err("the override didn't name what it merges past; tap again".into());
@@ -1086,9 +1177,17 @@ fn watch_rate_held(app: &App, did: &mut Vec<Value>) {
             did.push(json!({"todo": t["id"], "failed": out.1["error"]}));
             continue;
         }
-        let ok = (200..300).contains(&out.0);
-        let err = py_str(out.1.get("error"));
-        let cause = Cause::of(&out.1);
+        // An approval that went through while nothing more could is not what was asked for.
+        let half = out.0 == 200 && out.1["warning"].is_string() && {
+            let open = |st: State| {
+                find(&st, Collection::Todos, &id)
+                    .is_some_and(|i| todo_open(&st.list(Collection::Todos)[i]))
+            };
+            read(app).is_ok_and(open)
+        };
+        let ok = (200..300).contains(&out.0) && !half;
+        let err = py_str(out.1.get(if half { "warning" } else { "error" }));
+        let cause = Cause::of(&out.1).or(half.then_some(Cause::Partial));
         // No answer isn't one: the action stays queued and is tried again.
         if !ok
             && cause == Some(Cause::Unread)
@@ -1129,7 +1228,11 @@ fn watch_rate_held(app: &App, did: &mut Vec<Value>) {
                 false
             }
         });
-        did.push(json!({"todo": t["id"], "retried": act, "status": out.0}));
+        let mut d = json!({"todo": t["id"], "retried": act, "status": out.0});
+        if half {
+            d["failed"] = json!(err);
+        }
+        did.push(d);
     }
 }
 
@@ -1147,8 +1250,45 @@ fn stacked_why(base: &str) -> String {
     format!("stacked on {base}; merges after its base PR merges and GitHub retargets it")
 }
 
+/// Keeps the tap's merge for the watch, `stacked` on a base when it waits for one; false when the
+/// card changed. An approval the watch already holds at the head is kept.
+fn leave_to_watch(
+    app: &App,
+    tap: &Tap<'_>,
+    login: &str,
+    mt: &MergeTodo,
+    stacked: Option<&str>,
+    auth: &str,
+) -> bool {
+    let head = mt.head.clone();
+    let mut fresh = json!({"by": login, "as": gh::gh_login(), "approved_at": now(), "head": head,
+                       "reruns": [], "red": [], "via": "watch", "auth": auth});
+    super::broker::hold(&mut fresh);
+    let kept = tap.given(mt);
+    let task = py_str(mt.t.get("id"));
+    edit_shown(app, &Actor::User(login.to_string()), tap, |t| {
+        if t["merge"]["head"] != head.as_str() {
+            return false;
+        }
+        let m = obj(&mut t["merge"]);
+        let mut aw = m
+            .get("awaiting")
+            .filter(|a| a["head"] == head.as_str() && !is_set(a.get("failed")))
+            .filter(|a| super::broker::sealed(&app.scope, &task, a))
+            .cloned()
+            .unwrap_or(fresh);
+        if let Some(base) = stacked {
+            aw["stacked"] = json!(base);
+        }
+        kept.put(&mut aw);
+        super::broker::seal(&app.scope, &task, &mut aw);
+        m.insert("awaiting".into(), aw);
+        true
+    })
+}
+
 /// Holds a PR whose base isn't the default branch for the watch, which merges it once GitHub
-/// retargets it there. An approval the watch already holds at the head is kept.
+/// retargets it there.
 fn hold_stacked(
     app: &App,
     tap: &Tap<'_>,
@@ -1157,27 +1297,8 @@ fn hold_stacked(
     base: &str,
     auth: &str,
 ) -> Outcome {
-    let head = mt.head.clone();
-    let mut fresh = json!({"by": login, "as": gh::gh_login(), "approved_at": now(), "head": head,
-                       "reruns": [], "red": [], "via": "watch", "auth": auth});
-    super::broker::hold(&mut fresh);
-    let kept = Given::now(mt);
-    let set = edit_shown(app, &Actor::User(login.to_string()), tap, |t| {
-        if t["merge"]["head"] != head.as_str() {
-            return false;
-        }
-        let m = obj(&mut t["merge"]);
-        let mut aw = m
-            .get("awaiting")
-            .filter(|a| a["head"] == head.as_str() && !is_set(a.get("failed")))
-            .cloned()
-            .unwrap_or(fresh);
-        aw["stacked"] = json!(base);
-        kept.put(&mut aw);
-        m.insert("awaiting".into(), aw);
-        true
-    });
-    if !set {
+    let head = mt.head.as_str();
+    if !leave_to_watch(app, tap, login, mt, Some(base), auth) {
         return no(409, "the card changed while merging; reload the page");
     }
     log_event(
@@ -1210,6 +1331,10 @@ fn record_handoff(
     let tid = mt.t["id"].clone();
     match res {
         // The watch merges on the machine's login, which was just told it may not finish this.
+        Handoff::Refused(f) if crate::records::github::person_refused() && approved => (
+            502,
+            json!({"error": approved_but(mt, &f), "approved": head}),
+        ),
         Handoff::Refused(f) if crate::records::github::person_refused() => no(502, f),
         Handoff::Refused(f) => {
             let why = (!gh::CLEAN_STATUS.is_match(&f)).then(|| {
@@ -1231,14 +1356,12 @@ fn record_handoff(
             }
             let mut aw = json!({"by": login, "as": gh::gh_login(), "approved_at": now(), "head": head,
                                 "reruns": [], "red": [], "via": "watch"});
-            aw["tapped_at"] = tap.tapped_at(mt);
-            let mut given = Given::now(mt);
+            let mut given = tap.given(mt);
             given.over = tap.given_over().to_vec();
-            given.put(&mut aw);
+            keep(app, mt, given, &mut aw);
             if let Some(w) = &why {
                 aw["fallback"] = json!(format!("{} refused: {w}", via.unwrap_or_default()));
             }
-            super::broker::hold(&mut aw);
             let set = edit_shown(app, &user, tap, |t| {
                 if t["merge"]["head"] != head.as_str() {
                     return false;
@@ -1272,8 +1395,7 @@ fn record_handoff(
             let queued = matches!(res, Handoff::Queued);
             let kind = if queued { "queued" } else { "auto" };
             let mut stamp = json!({"by": login, "at": now(), "head": head, "via": via});
-            Given::now(mt).put(&mut stamp);
-            super::broker::hold(&mut stamp);
+            keep(app, mt, tap.given(mt), &mut stamp);
             // GitHub holds the merge by now, so the card says so whatever else changed on it.
             edit_todo(app, &user, id, |t| {
                 if t["merge"]["head"] != head.as_str() {
@@ -1336,42 +1458,56 @@ fn record_overridden(app: &App, login: &str, mt: &MergeTodo, red: &[String]) {
 }
 
 /// Settles the task of a merge a tap just made. It merged whatever became of the task, so a task
-/// that isn't settled is a warning.
+/// that isn't settled is a warning, and the merge is logged by itself.
 fn settle_merged(
     app: &App,
     tap: &Tap<'_>,
     login: &str,
     mt: &MergeTodo,
-    sha: &str,
+    done: Value,
     overriding: Option<&str>,
     auth: &Auth<'_>,
 ) -> Outcome {
-    match settle_as_merged(app, tap, login, mt, sha, overriding, auth) {
+    match settle_as_merged(app, tap, login, mt, &done, overriding, auth) {
         Ok(out) => (200, out),
-        Err((_, e)) => (
-            200,
-            json!({"id": mt.t["id"], "merged": sha,
-                   "warning": format!("merged, but the task was not settled: {}", py_str(e.get("error")))}),
-        ),
+        Err((_, e)) => {
+            log_merged(app, login, mt, &done);
+            (
+                200,
+                json!({"id": mt.t["id"], "merged": done["merged"],
+                       "warning": format!("merged, but the task was not settled: {}", py_str(e.get("error")))}),
+            )
+        }
     }
 }
 
+/// Settles the task of a merge, logging `done`, its `merge.done`, in the same write.
 fn settle_as_merged(
     app: &App,
     tap: &Tap<'_>,
     login: &str,
     mt: &MergeTodo,
-    sha: &str,
+    done: &Value,
     overriding: Option<&str>,
     auth: &Auth<'_>,
 ) -> Result<Value, Outcome> {
+    let sha = py_str(done.get("merged"));
     let short: String = sha.chars().take(7).collect();
     let text = format!(
         "merged as {short}{}",
         overriding.map(|o| format!(", {o}")).unwrap_or_default()
     );
     let still = |now: &Seen<'_>| tap.landed(now, mt);
-    let (t, line) = settle(app, login, tap.id, "done", Some(&text), auth.stamp, &still)?;
+    let what = Settling {
+        login,
+        id: tap.id,
+        action: "done",
+        note: Some(&text),
+        auth: auth.stamp,
+        event: (!merge_logged(app, mt, done))
+            .then(|| ("merge.done", mt.url.as_str(), done.clone())),
+    };
+    let (t, line) = settle(app, what, &still)?;
     let mut out = json!({"id": t["id"], "merged": sha});
     report_task(
         app,
@@ -1386,12 +1522,12 @@ fn settle_as_merged(
 }
 
 /// Settles the task of a merge the watch finds done on GitHub, by its PR and head whatever its card
-/// says now, and logs the merge once it is settled; until then the next pass tries again.
+/// says now, and logs it at the head GitHub merged; until then the next pass tries again.
 fn settle_found_merged(
     app: &App,
     mt: &MergeTodo,
     entry: &Value,
-    sha: Option<&str>,
+    ms: &gh::MergeState,
     more: Value,
 ) -> Option<Value> {
     let by = py_str(entry.get("by"));
@@ -1407,8 +1543,24 @@ fn settle_found_merged(
         bound: Bound::Given(&kept),
         head: None,
     };
-    let known = sha.unwrap_or("unknown");
-    if let Err((_, e)) = settle_as_merged(app, &tap, &by, mt, known, None, &auth) {
+    let sha = ms.sha.as_deref();
+    let approved = text(entry, "head").unwrap_or(&mt.head);
+    let merged = ms.head.as_deref().unwrap_or(approved);
+    let mut p = with(
+        &json!({"todo": mt.t["id"], "head": merged, "by": by, "via": entry.get("via"),
+                "merged": sha.unwrap_or("unknown")}),
+        more,
+    );
+    let short = |h: &str| h.chars().take(7).collect::<String>();
+    let other = (merged != approved).then(|| {
+        p["approved_head"] = json!(approved);
+        format!(
+            "at {}, not the {} you approved",
+            short(merged),
+            short(approved)
+        )
+    });
+    if let Err((_, e)) = settle_as_merged(app, &tap, &by, mt, &p, other.as_deref(), &auth) {
         let why = py_str(e.get("error"));
         eprintln!(
             "podio serve: {} merged, but task {id} isn't settled yet: {why}",
@@ -1416,11 +1568,6 @@ fn settle_found_merged(
         );
         return None;
     }
-    let p = with(
-        &json!({"todo": mt.t["id"], "head": mt.head, "by": by, "via": entry.get("via"), "merged": sha}),
-        more,
-    );
-    log_merged(app, "page", mt, &p);
     Some(json!({"todo": mt.t["id"], "merged": sha}))
 }
 
@@ -1577,8 +1724,7 @@ fn approve_merge_now(
             let mut p =
                 json!({"todo": tid, "head": mt.head, "by": login, "merged": sha, "via": via});
             auth.put(&mut p);
-            log_merged(app, login, &mt, &p);
-            return settle_merged(app, tap, login, &mt, &sha, None, auth);
+            return settle_merged(app, tap, login, &mt, p, None, auth);
         }
         let (status, mut out) = record_handoff(app, tap, login, &mt, Some(&via), res, true);
         for kind in ["queued", "auto"] {
@@ -1604,14 +1750,12 @@ fn approve_merge_now(
     let errors = body["rerun_errors"].as_array().cloned().unwrap_or_default();
     let mut aw = json!({"by": login, "as": me, "approved_at": now(), "head": mt.head,
                         "reruns": body["reruns"], "red": body["red"], "via": "watch", "auth": auth.stamp});
-    aw["tapped_at"] = tap.tapped_at(&mt);
-    let mut given = Given::now(&mt);
+    let mut given = tap.given(&mt);
     given.over = serde_json::from_value(body["over"].clone()).unwrap_or_default();
-    given.put(&mut aw);
+    keep(app, &mt, given, &mut aw);
     if !errors.is_empty() {
         aw["rerun_errors"] = json!(errors);
     }
-    super::broker::hold(&mut aw);
     let unread = stacked.as_ref().err().cloned();
     let stacked = stacked.ok().flatten();
     if let Some(b) = &stacked {
@@ -1773,8 +1917,24 @@ pub(super) fn approve_todo_now(
         if already { "already " } else { "" },
         &mt.head[..7]
     );
-    let still = |now: &Seen<'_>| tap.landed(now, &mt);
-    match settle(app, login, &id, "done", Some(&note), auth.stamp, &still) {
+    let still = |now: &Seen<'_>| {
+        tap.landed(now, &mt)?;
+        let asks = merge_todo(now.st, &id)?;
+        if is_set(asks.m.get("approve_only")) {
+            Ok(())
+        } else {
+            Err(no(409, "it asks for the merge too by now"))
+        }
+    };
+    let what = Settling {
+        login,
+        id: &id,
+        action: "done",
+        note: Some(&note),
+        auth: auth.stamp,
+        event: None,
+    };
+    match settle(app, what, &still) {
         Ok((t, line)) => {
             let mut out =
                 json!({"id": t["id"], "approved": mt.head, "already": already, "auth": auth.stamp});
@@ -2695,7 +2855,7 @@ fn watch_held(app: &App, did: &mut Vec<Value>) {
         answered(app, &id, kind, &q);
         if state == "MERGED" {
             let more = json!({kind: true});
-            did.extend(settle_found_merged(app, &mt, &q, ms.sha.as_deref(), more));
+            did.extend(settle_found_merged(app, &mt, &q, &ms, more));
             continue;
         }
         if super::fell::over(&q) {
@@ -2707,7 +2867,7 @@ fn watch_held(app: &App, did: &mut Vec<Value>) {
             if let Some(base) = base {
                 unhand_stacked(app, &id, &mt, kind, &q, &base, did);
             } else {
-                did.extend(match kept_still(&q, &mt) {
+                did.extend(match kept_still(app, &q, &mt) {
                     Ok(_) => nudge_held(app, t, &id, &mt, kind, &q)
                         .or_else(|| nudge_blocked(app, t, &id, &mt, kind, &q)),
                     Err(why) => let_go(app, &id, &mt, kind, &q, &why),
@@ -2831,11 +2991,18 @@ fn end_expired(app: &App) -> bool {
     for (id, kind) in super::fell::expired(&st) {
         let why = "it wasn't merged within 24 hours of the tap; confirm it again";
         let mut ended = Value::Null;
+        let todos = st.list(Collection::Todos);
+        let url = find(&st, Collection::Todos, &id)
+            .map(|i| py_str(todos[i]["merge"].get("url")))
+            .unwrap_or_default();
         let done = edit_if(
             app,
             &page_actor(),
             &id,
-            |now| super::fell::expired(now.st).contains(&(id.clone(), kind)),
+            |now| {
+                now.rely_on_pr(&url);
+                super::fell::expired(now.st).contains(&(id.clone(), kind))
+            },
             |t| {
                 let e = &mut t["merge"][kind];
                 *e = failed(e, Some(Cause::Expired), why);
@@ -2983,7 +3150,15 @@ fn unhand_stacked(
     let mut aw = json!({"by": q.get("by"), "as": gh::gh_login(), "approved_at": now(), "head": head,
                     "reruns": [], "red": [], "via": "watch", "auth": q.get("auth"), "stacked": base});
     // The person's request travels with the merge it was for, and with what it was given for.
-    for k in ["envelope", "url", "class", "clears"] {
+    for k in [
+        "envelope",
+        "url",
+        "class",
+        "clears",
+        "over",
+        "tapped_at",
+        "seal",
+    ] {
         if let Some(v) = q.get(k) {
             aw[k] = v.clone();
         }
@@ -3119,13 +3294,7 @@ fn watch_over(app: &App, did: &mut Vec<Value>) {
         let ms = gh::merge_state(&mt.url);
         if ms.state.as_deref() == Some("MERGED") && ms.head.as_deref() == Some(&mt.head) {
             let more = json!({"after_failure": true});
-            did.extend(settle_found_merged(
-                app,
-                &mt,
-                entry,
-                ms.sha.as_deref(),
-                more,
-            ));
+            did.extend(settle_found_merged(app, &mt, entry, &ms, more));
         }
     }
 }
@@ -3179,10 +3348,7 @@ pub(super) fn watch_awaiting(app: &App) -> Vec<Value> {
         if !waits.is_empty() || refused || is_set(aw.get("held")) {
             if refused || aw["held"] != json!(waits) {
                 let mut a = if waits.is_empty() {
-                    with(
-                        aw,
-                        json!({"approved_at": now(), "tapped_at": now(), "released_at": now()}),
-                    )
+                    start_again(app, &id, aw, "released_at")
                 } else {
                     with(aw, json!({"held": waits}))
                 };
@@ -3217,9 +3383,9 @@ pub(super) fn watch_awaiting(app: &App) -> Vec<Value> {
         };
         let req = gh::requirements(&mt.url, &mt.head);
         if req.pr["state"] == "MERGED" && req.pr["headRefOid"] == mt.head.as_str() {
-            let sha = gh::merge_state(&mt.url).sha;
+            let ms = gh::merge_state(&mt.url);
             let more = json!({"after_approval": true});
-            did.extend(settle_found_merged(app, &mt, aw, sha.as_deref(), more));
+            did.extend(settle_found_merged(app, &mt, aw, &ms, more));
             continue;
         }
         let refused_read = match (req.cause, &req.blocked[..]) {
@@ -3272,7 +3438,7 @@ pub(super) fn watch_awaiting(app: &App) -> Vec<Value> {
         let mut read = aw.clone();
         super::fell::drop_unread(&mut read);
         let aw = &read;
-        let kept = match kept_still(aw, &mt) {
+        let kept = match kept_still(app, aw, &mt) {
             Ok(k) => k,
             Err(why) => {
                 log_event(
@@ -3313,10 +3479,7 @@ pub(super) fn watch_awaiting(app: &App) -> Vec<Value> {
                     continue;
                 }
                 Ok(None) if is_set(aw.get("stacked")) => {
-                    let mut a = with(
-                        aw,
-                        json!({"approved_at": now(), "tapped_at": now(), "retargeted_at": now()}),
-                    );
+                    let mut a = start_again(app, &id, aw, "retargeted_at");
                     if let Some(o) = a.as_object_mut() {
                         o.remove("stacked");
                     }

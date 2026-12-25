@@ -44,6 +44,35 @@ pub struct Event {
 /// Reads the newest event of a kind about a key, as a write's transaction has it.
 pub type LastEvent<'a> = &'a dyn Fn(&str, &str) -> Result<Option<Event>, Error>;
 
+/// Something a write's decision depended on that the write doesn't itself change.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Relied {
+    /// The docs of a collection whose value at a JSON pointer is this one, however many.
+    Docs(Collection, &'static str, Value),
+    /// A meta key.
+    Meta(&'static str),
+}
+
+/// What a write reads beside the state it was given.
+#[derive(Clone, Copy)]
+#[expect(missing_debug_implementations, reason = "it holds only functions")]
+pub struct Reads<'a> {
+    pub last_event: LastEvent<'a>,
+    /// Says the decision depended on this. A write in this process holds the store, so nothing it
+    /// read can change under it; one through a broker is refused if any of this has.
+    pub rely: &'a dyn Fn(Relied),
+}
+
+impl<'a> Reads<'a> {
+    /// Reads outside a write, which rely on nothing.
+    pub fn outside(last_event: LastEvent<'a>) -> Self {
+        Reads {
+            last_event,
+            rely: &|_| {},
+        }
+    }
+}
+
 /// Filters for [`Store::events_tail`]; `kind_like` is a SQL `LIKE` pattern.
 #[derive(Debug, Default)]
 pub struct EventFilter<'a> {
@@ -160,6 +189,7 @@ impl Store {
         let r = crate::remote::RemoteStore {
             r: remote,
             read_only,
+            turn: crate::remote::turn_of(scope),
         };
         let served = r.r.call(json!({"op": "scope"}))?;
         if served.as_str() != Some(scope) {
@@ -314,12 +344,13 @@ impl Store {
         self.edit_reading(actor, |st, _| f(st))
     }
 
-    /// `edit` for a change that also depends on the newest event of a kind about a key: `f` reads
-    /// it from the transaction it writes in, so nothing else is opened and nothing can come between.
+    /// `edit` for a change that depends on more than what it changes: `f` reads events from the
+    /// transaction it writes in and says what else it relied on, so nothing else is opened and
+    /// nothing can come between.
     pub fn edit_reading<T>(
         &mut self,
         actor: &Actor,
-        f: impl FnOnce(&mut State, LastEvent<'_>) -> Result<T, Error>,
+        f: impl FnOnce(&mut State, Reads<'_>) -> Result<T, Error>,
     ) -> Result<T, Error> {
         if let Some(r) = &self.remote {
             return r.edit(actor, f);
@@ -330,9 +361,13 @@ impl Store {
         writable(&tx)?;
         let before = read_state(&tx)?;
         let mut after = before.clone();
-        let out = f(&mut after, &|kind, key| last_event(&tx, kind, key))?;
+        let out = f(
+            &mut after,
+            Reads::outside(&|kind, key| last_event(&tx, kind, key)),
+        )?;
         owner::stamp(actor, &before, &mut after)?;
         write(&tx, actor, &before, &after)?;
+        log_all(&tx, actor, &after)?;
         tx.commit()?;
         Ok(out)
     }
@@ -369,6 +404,7 @@ impl Store {
         let out = finish(decided, &mut after)?;
         owner::stamp(actor, &before, &mut after)?;
         write(&tx, actor, &before, &after)?;
+        log_all(&tx, actor, &after)?;
         tx.commit()?;
         Ok(out)
     }
@@ -792,6 +828,21 @@ fn volatile_only(change: &Value) -> bool {
             .get("set")
             .and_then(Value::as_object)
             .is_some_and(|s| s.keys().all(|k| VOLATILE.contains(&k.as_str())))
+}
+
+/// Writes the events a change logs with it.
+fn log_all(conn: &Connection, actor: &Actor, after: &State) -> Result<(), Error> {
+    for (kind, key, payload) in &after.logged {
+        if kind == "pr.review" {
+            return Err(Error::denied(actor, "log a review with another change"));
+        }
+        owner::check_event(actor, kind, key.as_deref())?;
+        conn.execute(
+            "INSERT INTO events (ts, actor, kind, key, payload) VALUES (?, ?, ?, ?, ?)",
+            params![crate::now(), actor.to_string(), kind, key, dumps(payload)],
+        )?;
+    }
+    Ok(())
 }
 
 fn write(conn: &Connection, actor: &Actor, before: &State, after: &State) -> Result<(), Error> {

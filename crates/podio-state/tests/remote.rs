@@ -8,7 +8,7 @@
 use std::sync::{Arc, Mutex};
 
 use podio_state::remote::{serve, Remote};
-use podio_state::{Actor, Collection, Error, EventFilter, Store};
+use podio_state::{Actor, Collection, Error, EventFilter, Relied, State, Store};
 use serde_json::{json, Value};
 
 type Hook = Box<dyn FnOnce(&mut Store) + Send>;
@@ -281,8 +281,8 @@ fn a_remote_write_is_refused_when_an_event_it_read_is_no_longer_the_newest() {
     let (local, dir) = setup("seen");
     let mut remote = Store::remote(Arc::<Local>::clone(&local), "s", false).unwrap();
     let write = |remote: &mut Store, key: &'static str| {
-        remote.edit_reading(&Actor::Central, |st, last| {
-            let seen = last("page.action", key)?.map(|e| e.payload["n"].clone());
+        remote.edit_reading(&Actor::Central, |st, reads| {
+            let seen = (reads.last_event)("page.action", key)?.map(|e| e.payload["n"].clone());
             st.meta.insert("seen".into(), json!(seen));
             let turn = st.meta.get("turn").and_then(Value::as_i64).unwrap_or(0);
             st.meta.insert("turn".into(), json!(turn + 1));
@@ -334,12 +334,12 @@ fn a_write_reads_events_as_its_own_transaction_has_them_while_others_wait() {
     });
     let began = Instant::now();
     let seen = store
-        .edit_reading(&Actor::Central, |st, last| {
-            let first = last("page.action", "k")?.unwrap().payload;
+        .edit_reading(&Actor::Central, |st, reads| {
+            let first = (reads.last_event)("page.action", "k")?.unwrap().payload;
             inside.send(()).unwrap();
             // The other writer can't finish until this write is done.
             assert!(landed.recv_timeout(Duration::from_millis(500)).is_err());
-            let again = last("page.action", "k")?.unwrap().payload;
+            let again = (reads.last_event)("page.action", "k")?.unwrap().payload;
             st.meta.insert("seen".into(), again["n"].clone());
             Ok((first, again))
         })
@@ -351,5 +351,139 @@ fn a_write_reads_events_as_its_own_transaction_has_them_while_others_wait() {
     assert_eq!(store.meta().unwrap()["seen"], 1);
     let now = store.last_event("page.action", "k").unwrap().unwrap();
     assert_eq!(now.payload["n"], 2);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_remote_write_is_refused_when_anything_it_relied_on_has_changed() {
+    let (local, dir) = setup("relied");
+    let doc = |id: i64, url: &str| json!({"id": id, "title": "t", "since": "2026-12-17T00:00:00+00:00", "merge": {"url": url, "head": "a".repeat(40)}});
+    local
+        .store
+        .lock()
+        .unwrap()
+        .edit(&Actor::Central, |st| {
+            st.list_mut(Collection::Todos)
+                .push(doc(1, "https://github.com/o/r/pull/1"));
+            Ok(())
+        })
+        .unwrap();
+    let mut remote = Store::remote(Arc::<Local>::clone(&local), "s", false).unwrap();
+    let write = |remote: &mut Store| {
+        remote.edit_reading(&Actor::Central, |st, reads| {
+            (reads.rely)(Relied::Docs(
+                Collection::Todos,
+                "/merge/url",
+                json!("https://github.com/o/r/pull/1"),
+            ));
+            (reads.rely)(Relied::Meta("domains"));
+            let n = st.meta.get("n").and_then(Value::as_i64).unwrap_or(0);
+            st.meta.insert("n".into(), json!(n + 1));
+            st.log_event("page.note", Some("k"), json!({"n": n}));
+            Ok(())
+        })
+    };
+    let changes: Vec<(bool, Hook)> = vec![
+        (false, Box::new(|_| {})),
+        (
+            true,
+            edit_with(|st| st.list_mut(Collection::Todos)[0]["title"] = json!("u")),
+        ),
+        (
+            true,
+            edit_with(move |st| {
+                st.list_mut(Collection::Todos)
+                    .push(doc(2, "https://github.com/o/r/pull/1"));
+            }),
+        ),
+        (
+            false,
+            edit_with(move |st| {
+                st.list_mut(Collection::Todos)
+                    .push(doc(3, "https://github.com/o/r/pull/2"));
+            }),
+        ),
+        (
+            true,
+            edit_with(|st| {
+                st.meta.insert("domains".into(), json!({"api": {}}));
+            }),
+        ),
+    ];
+    let mut wrote = 0;
+    for (i, (refused, change)) in changes.into_iter().enumerate() {
+        *local.before_patch.lock().unwrap() = Some(change);
+        let r = write(&mut remote);
+        if refused {
+            assert!(r.unwrap_err().to_string().contains("conflict: "), "{i}");
+        } else {
+            r.unwrap();
+            wrote += 1;
+        }
+        assert_eq!(remote.meta().unwrap()["n"], wrote, "{i}");
+        let logged = remote.events(Some("page.note"), 0).unwrap().len();
+        assert_eq!(
+            logged, wrote,
+            "{i}: an event is written with its change or not at all"
+        );
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+fn edit_with(f: impl FnOnce(&mut State) + Send + 'static) -> Hook {
+    Box::new(move |s: &mut Store| {
+        s.edit(&Actor::Central, |st| {
+            f(st);
+            Ok(())
+        })
+        .unwrap();
+    })
+}
+
+#[test]
+fn an_event_the_actor_may_not_log_undoes_the_change_it_came_with() {
+    let (local, dir) = setup("logged");
+    let mut store = local.store.lock().unwrap();
+    let meta = store.meta().unwrap();
+    let refused = store.edit(&Actor::Central, |st| {
+        st.meta.insert("n".into(), json!(1));
+        st.log_event("pr.review", Some("k"), json!({}));
+        Ok(())
+    });
+    assert!(refused.is_err());
+    assert_eq!(store.meta().unwrap(), meta);
+    assert!(store.events(Some("pr.review"), 0).unwrap().is_empty());
+    drop(store);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn writes_of_one_process_to_a_scope_take_turns() {
+    let (local, dir) = setup("turns");
+    let (reading, read) = std::sync::mpsc::channel();
+    let add = move |st: &mut State| {
+        let n = st.meta.get("n").and_then(Value::as_i64).unwrap_or(0);
+        st.meta.insert("n".into(), json!(n + 1));
+    };
+    let open = || Store::remote(Arc::<Local>::clone(&local), "s", false).unwrap();
+    let (mut one, mut two) = (open(), open());
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            one.edit(&Actor::Central, |st| {
+                reading.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                add(st);
+                Ok(())
+            })
+            .unwrap();
+        });
+        read.recv().unwrap();
+        two.edit(&Actor::Central, |st| {
+            add(st);
+            Ok(())
+        })
+        .unwrap();
+    });
+    assert_eq!(two.meta().unwrap()["n"], 2);
     let _ = std::fs::remove_dir_all(dir);
 }

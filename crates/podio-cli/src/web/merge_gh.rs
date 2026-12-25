@@ -1514,18 +1514,25 @@ pub(super) fn run_merge(
             return out;
         }
     };
-    if override_ {
+    if override_ || out.approved {
         let again = requirements(url, head).given_over(given_over);
         let why = if !again.blocked.is_empty() {
             Some((
                 format!("not mergeable: {}", again.blocked.join(", ")),
                 again.cause.unwrap_or(Cause::Refused),
             ))
-        } else if !matches!(stacked_on(&again.pr), Ok(None)) {
+        } else if let Some(cause) = match stacked_on(&again.pr) {
+            Ok(None) => None,
+            Ok(Some(_)) => Some(Cause::Changed),
+            Err(e) => Some(read_failed(&e)),
+        } {
             Some((
                 "its base changed or can't be read; reload the page".into(),
-                Cause::Changed,
+                cause,
             ))
+        } else if !override_ && again.failing.iter().any(|f| f == CHANGES) {
+            let named: Vec<String> = again.requests.iter().map(Request::named).collect();
+            Some((format!("unmet now: {}", named.join(", ")), Cause::Reviews))
         } else {
             refusal(&again)
         };
@@ -1560,6 +1567,15 @@ pub(super) fn run_merge(
     let (ok, _, se) = gh_long(&args);
     out.req = req;
     if !ok {
+        // gh can fail after GitHub merged, so what GitHub says decides. Not after a rate limit: a
+        // read that meets another would record it over the one the merge is queued behind.
+        if !ratelimit::names_recorded_limit(&se) {
+            let ms = merge_state(url);
+            if ms.state.as_deref() == Some("MERGED") && ms.head.as_deref() == Some(head) {
+                out.sha = Some(ms.sha.unwrap_or_else(|| "unknown".into()));
+                return out;
+            }
+        }
         out.cause = Some(write_failed(&se));
         out.error = Some(if se.is_empty() {
             "gh pr merge failed".into()

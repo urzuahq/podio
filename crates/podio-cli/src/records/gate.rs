@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::sync::{LazyLock, OnceLock};
 
-use podio_state::{Actor, Collection, LastEvent, State};
+use podio_state::{Actor, Collection, Reads, State};
 use regex::Regex;
 use serde_json::{json, Map, Value};
 
@@ -1148,8 +1148,8 @@ fn skip(
     }
     let mut store = ctx.open().or_else(die)?;
     let head = pr.head;
-    let refused = store.edit_reading(actor, |st, last| {
-        if let Err(e) = still(st, last) {
+    let refused = store.edit_reading(actor, |st, reads| {
+        if let Err(e) = still(st, reads) {
             return Ok(Some(e));
         }
         let i = match pr_index(st, url, actor) {
@@ -1258,7 +1258,7 @@ pub(crate) fn valid_name(name: &str) -> bool {
 
 /// Whether the card a click acts on is still the one the page showed, judged on a state and the
 /// events beside it; its error is why the click is refused.
-pub(crate) type Still<'a> = &'a dyn Fn(&State, LastEvent<'_>) -> Result<(), String>;
+pub(crate) type Still<'a> = &'a dyn Fn(&State, Reads<'_>) -> Result<(), String>;
 
 /// The card's Skip button: marks a skippable gate skipped at the head, by `login`.
 pub(crate) fn skip_from_page(
@@ -1347,44 +1347,28 @@ pub(crate) fn request(
         Ok(s) => s,
         Err(e) => return (500, json!({"error": e})),
     };
-    let old = match store.read() {
-        Ok(mut st) => {
-            if let Err(e) = still(&st, &|kind, key| store.last_event(kind, key)) {
-                return (409, json!({"error": e}));
-            }
-            match pr_index(&mut st, url, actor) {
-                Ok(i) => st.list(Collection::Prs)[i]
-                    .get("gates")
-                    .and_then(|g| g.get(name))
-                    .cloned()
-                    .unwrap_or_else(|| json!({})),
-                Err(e) => return (409, json!({"error": e})),
-            }
-        }
-        Err(e) => return (500, json!({"error": message(&e)})),
-    };
-    let same_head = text(&old, "head") == Some(head.as_str());
-    let passed = text(&old, "state").is_some_and(|s| PASSED.contains(&s));
-    if same_head && (truthy(old.get("triggered_at")) || passed) {
-        return (
-            409,
-            json!({"error": format!("{name} was already requested or passed at {short}")}),
-        );
-    }
-    let comment = g.comment.clone().unwrap_or_default();
-    let (ok, _, se) = gh(&["pr", "comment", url, "--body", &comment]);
-    if !ok {
-        return (
-            502,
-            json!({"error": format!("posting the trigger failed: {se}")}),
-        );
-    }
     let at = now();
     let why = format!("requested by {gh_user}");
     let writer = actor;
-    let wrote = store.edit(writer, |st| {
-        let i = pr_index(st, url, writer).map_err(|e| super::common::invalid(&e))?;
+    // Noted before it is posted, in the write that checks it wasn't yet: neither a second tap nor a
+    // note that fails can post it twice.
+    let noted = store.edit_reading(writer, |st, reads| {
+        if let Err(e) = still(st, reads) {
+            return Ok(Err(e));
+        }
+        let i = match pr_index(st, url, writer) {
+            Ok(i) => i,
+            Err(e) => return Ok(Err(e)),
+        };
         let o = super::common::obj(&mut st.list_mut(Collection::Prs)[i]);
+        let old = o.get("gates").and_then(|g| g.get(name)).cloned();
+        let was = |k| old.as_ref().and_then(|g| text(g, k));
+        let passed = was("state").is_some_and(|s| PASSED.contains(&s));
+        if was("head") == Some(head.as_str()) && (was("triggered_at").is_some() || passed) {
+            return Ok(Err(format!(
+                "{name} was already requested or passed at {short}"
+            )));
+        }
         if !o.get("gates").is_some_and(Value::is_object) {
             o.insert("gates".into(), json!({}));
         }
@@ -1394,11 +1378,44 @@ pub(crate) fn request(
                 json!({"head": head, "state": "pending", "why": why, "triggered_at": at, "by": gh_user}),
             );
         }
-        Ok(())
+        Ok(Ok(old))
     });
-    if let Err(e) = wrote {
-        return (500, json!({"error": message(&e)}));
+    let old = match noted {
+        Ok(Ok(old)) => old,
+        Ok(Err(e)) => return (409, json!({"error": e})),
+        Err(e) => {
+            return (
+                500,
+                json!({"error": format!("nothing was posted: podio couldn't note it: {}", message(&e))}),
+            )
+        }
+    };
+    let comment = g.comment.clone().unwrap_or_default();
+    let (ok, _, se) = gh(&["pr", "comment", url, "--body", &comment]);
+    if !ok {
+        let put_back = store.edit(writer, |st| {
+            let i = pr_index(st, url, writer).map_err(|e| super::common::invalid(&e))?;
+            let o = super::common::obj(&mut st.list_mut(Collection::Prs)[i]);
+            if let Some(gs) = o.get_mut("gates").and_then(Value::as_object_mut) {
+                if gs.get(name).and_then(|g| text(g, "triggered_at")) == Some(at.as_str()) {
+                    match old {
+                        Some(was) => gs.insert(name.to_string(), was),
+                        None => gs.shift_remove(name),
+                    };
+                }
+            }
+            Ok(())
+        });
+        let mut error = format!("posting the trigger failed: {se}");
+        if let Err(e) = put_back {
+            error = format!(
+                "{error}; {name} still shows as requested, since podio couldn't take that back: {}",
+                message(&e)
+            );
+        }
+        return (502, json!({"error": error}));
     }
+    let from = old.as_ref().and_then(|g| g.get("state"));
     let _ = store.append_event(
         writer,
         "gate.triggered",
@@ -1409,7 +1426,7 @@ pub(crate) fn request(
         writer,
         "gate.state",
         Some(url),
-        &json!({"gate": name, "head": head, "from": old.get("state"), "to": "pending", "why": why}),
+        &json!({"gate": name, "head": head, "from": from, "to": "pending", "why": why}),
     );
     (200, json!({"gate": name, "head": head, "state": "pending"}))
 }

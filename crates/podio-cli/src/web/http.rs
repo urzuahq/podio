@@ -710,11 +710,13 @@ fn handle(app: &App, method: &Method, path: &str, h: &HeaderMap, body: &[u8]) ->
         crate::records::github::asked_during(|| super::github_app::acting(app, path, &caller, act));
     let (status, out) = with_asked(did, asked);
     eprintln!("podio serve: {path} by {login}: {status}");
-    if matches!(status, 200 | 202) {
+    // An action that failed after its approval was posted still acted for the person.
+    let acted = matches!(status, 200 | 202) || out["approved"].is_string();
+    if acted {
         envelope::record(app, &login, &env);
     }
     drop(acting);
-    if matches!(status, 200 | 202 | 409) {
+    if acted || status == 409 {
         app.rebuild(matches!(
             path,
             "/approve" | "/merge" | "/approve-merge" | "/merge-batch" | "/approve-batch" | "/gate"

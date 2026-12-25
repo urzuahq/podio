@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::LazyLock;
 
-use podio_state::{Collection, State};
+use podio_state::{Collection, Relied, State};
 use regex::{Regex, RegexBuilder};
 use serde_json::{json, Map, Value};
 use sha2::{Digest as _, Sha256};
@@ -693,6 +693,35 @@ struct Scan<'a> {
 pub(crate) struct Seen<'a> {
     pub st: &'a State,
     pub reviews: Reviews<'a>,
+    /// Told each thing a card was made from, so a write through a broker is refused if any changed.
+    pub rely: &'a dyn Fn(Relied),
+}
+
+impl Seen<'_> {
+    /// Relies on every record and setting the PR's cards are made from.
+    pub(crate) fn rely_on_pr(&self, url: &str) {
+        (self.rely)(Relied::Docs(Collection::Prs, "/url", json!(url)));
+        (self.rely)(Relied::Docs(Collection::Todos, "/merge/url", json!(url)));
+        (self.rely)(Relied::Meta("domains"));
+        (self.rely)(Relied::Meta("guard"));
+        (self.rely)(Relied::Meta("page"));
+    }
+
+    /// Relies on the record a subject names, and on its PR's when it has one.
+    fn rely_on(&self, subject: &str) {
+        let (coll, id) = match subject.split_once(':') {
+            Some(("todo", id)) => (Collection::Todos, id),
+            Some(("decision", id)) => (Collection::Decisions, id),
+            _ => return,
+        };
+        let docs = self.st.list(coll).iter();
+        for d in docs.filter(|d| py_str(d.get("id")) == id) {
+            (self.rely)(Relied::Docs(coll, "/id", d["id"].clone()));
+            if let Some(url) = d.pointer("/merge/url").and_then(Value::as_str) {
+                self.rely_on_pr(url);
+            }
+        }
+    }
 }
 
 /// Reads the latest review of the PR at a URL, as its card shows it.
@@ -1133,7 +1162,8 @@ pub(crate) fn store_card(
     subject: &str,
     prs: Prs,
 ) -> Result<Option<Value>, String> {
-    let Seen { st, reviews } = *seen;
+    seen.rely_on(subject);
+    let Seen { st, reviews, .. } = *seen;
     let mut cfg = config(st);
     cfg.scope_dir = crate::paths::state_root().ok().map(|r| r.join(scope));
     let mut scan = Scan {
@@ -1196,12 +1226,13 @@ fn scan_one(scan: &mut Scan<'_>, st: &State, subject: &str, prs: Prs) -> Option<
 /// What the store gives a gate card, whose verdict is GitHub's: whether its PR still makes one,
 /// and the title, domain and review it is shown with.
 pub(crate) fn gate_facts(seen: &Seen<'_>, subject: &str) -> Result<Value, String> {
-    let Seen { st, reviews } = *seen;
+    let Seen { st, reviews, .. } = *seen;
     let cfg = config(st);
     let rows = pr_rows(st);
     let Some(r) = rows.iter().find(|r| pr_subject(&r.url) == subject) else {
         return Ok(Value::Null);
     };
+    seen.rely_on_pr(&r.url);
     let field = |k: &str| r.doc.and_then(|d| d.get(k));
     let state = field("state").and_then(Value::as_str);
     let over = matches!(state, Some("merged" | "closed"));
@@ -1473,7 +1504,19 @@ mod tests {
         Seen {
             st,
             reviews: &|_| Ok(None),
+            rely: &|_| {},
         }
+    }
+
+    /// What a write that checks the subject's card names as seen.
+    fn relied(st: &State, subject: &str) -> Vec<Value> {
+        let all = std::cell::RefCell::new(Vec::new());
+        let seen = Seen {
+            rely: &|on| all.borrow_mut().push(on.to_wire(st)),
+            ..bare(st)
+        };
+        store_card(&seen, "t", subject, Prs::Open).unwrap();
+        all.into_inner()
     }
 
     fn id_of(st: &State, subject: &str) -> String {
@@ -1532,12 +1575,27 @@ mod tests {
             let mut to = st.clone();
             to.list_mut(c)[i][key] = value;
             assert_ne!(id_of(&st, subject), id_of(&to, subject), "{subject} {key}");
+            assert_ne!(
+                relied(&st, subject),
+                relied(&to, subject),
+                "{subject} {key}"
+            );
             to.list_mut(c)[i] = st.list(c)[i].clone();
             assert_eq!(id_of(&st, subject), id_of(&to, subject), "{subject} {key}");
         }
         let mut guarded = st.clone();
         guarded.list_mut(Collection::Prs)[0]["class"] = json!("guarded");
         assert_ne!(id_of(&st, "todo:3"), id_of(&guarded, "todo:3"));
+        assert_ne!(relied(&st, "todo:3"), relied(&guarded, "todo:3"));
+        for (key, value) in [
+            ("guard", json!(["standard"])),
+            ("domains", json!({"api": {"prs": "web"}})),
+        ] {
+            let mut to = st.clone();
+            to.meta.insert(key.into(), value);
+            assert_ne!(id_of(&st, "todo:3"), id_of(&to, "todo:3"), "{key}");
+            assert_ne!(relied(&st, "todo:3"), relied(&to, "todo:3"), "{key}");
+        }
     }
 
     #[test]

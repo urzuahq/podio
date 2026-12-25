@@ -832,6 +832,8 @@ fn accept_on(
         COMMIT_TIMEOUT,
     )
     .map_err(|e| format!("commit failed:\n{e}"))?;
+    // Read before the push, so nothing that fails after it can hide that it was pushed.
+    let sha = git(&wt.dir, &["rev-parse", "HEAD"], GIT_TIMEOUT)?;
     super::broker::room_for_push()?;
     still()?;
     crate::records::github::note_asked();
@@ -847,7 +849,7 @@ fn accept_on(
         PUSH_TIMEOUT,
     )
     .map_err(|e| format!("push failed:\n{e}"))?;
-    git(&wt.dir, &["rev-parse", "HEAD"], GIT_TIMEOUT).map(|s| s.trim().to_string())
+    Ok(sha.trim().to_string())
 }
 
 #[cfg(test)]

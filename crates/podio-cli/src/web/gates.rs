@@ -1,6 +1,6 @@
 //! The Merge card's Request <gate> and Skip <gate> buttons, on podio's gates (`podio gate`).
 
-use podio_state::{Actor, LastEvent, State};
+use podio_state::{Actor, Reads, State};
 use serde_json::{json, Value};
 
 use super::actions::{card_named, github_login, id_of, no, now_seen, writing, Outcome};
@@ -33,8 +33,8 @@ pub(super) fn gate(app: &App, login: &str, body: &Value) -> Outcome {
         Err(o) => return o,
     };
     let shown = |now: &Seen<'_>| merge::card_in(app, now, &id, &card, Prs::Open);
-    let still = |st: &State, last: LastEvent<'_>| {
-        writing(st, last, shown).map_err(|(_, o)| py_str(o.get("error")))
+    let still = |st: &State, reads: Reads<'_>| {
+        writing(st, reads, shown).map_err(|(_, o)| py_str(o.get("error")))
     };
     if let Err(o) = now_seen(app, shown) {
         return o;
@@ -63,6 +63,11 @@ pub(super) fn gate(app: &App, login: &str, body: &Value) -> Outcome {
         ),
         _ => return no(400, "action must be request or skip"),
     };
+    // A broker's refusal, once something the card was made from changed under the write.
+    let conflict = py_str(out.get("error"));
+    if status == 409 && conflict.contains("conflict: ") {
+        out["error"] = json!(format!("{conflict}; reload the page"));
+    }
     if status == 200 {
         if let Err(e) = merge::refresh_gates(app, &id, &mt.url, &mt.head) {
             out["warning"] = json!(format!(
