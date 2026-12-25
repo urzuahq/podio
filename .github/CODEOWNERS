@@ -1,2 +1,5 @@
 /.github/workflows/      @beauwilliams
 /LICENSE                 @beauwilliams
+/.urzua/config.yaml      @beauwilliams
+/.garita/config.yaml     @beauwilliams
+/.github/CODEOWNERS      @beauwilliams

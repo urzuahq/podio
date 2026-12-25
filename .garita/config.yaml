@@ -11,7 +11,16 @@ risk:
     - ".github/workflows/**"
     # A licence change binds copies already distributed; a revert doesn't undo it.
     - "LICENSE"
+    # What the gates read: who decides, and which paths need them.
+    - ".urzua/config.yaml"
+    - ".garita/config.yaml"
+    - ".github/CODEOWNERS"
   # garita keeps its own config protected whatever this file says.
   match:
     - { paths: ["spec/**", "schema/**", "crates/**", "scripts/**", "examples/**", ".github/**", ".podio/**", ".urzua/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml"], class: standard }
     - { paths: ["**/*.md", "assets/**"], class: routine }
+checks:
+  # Run by the records workflow; `push` scopes it to the change against --base.
+  records:
+    native: urzua
+    on: [push, ci]
