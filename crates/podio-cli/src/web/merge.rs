@@ -764,14 +764,48 @@ fn merge_todo_now(
     }
     if done.checks_refused {
         let err = done.error.unwrap_or_default();
-        log_event(
-            app,
-            login,
-            "merge.failed",
-            &mt.url,
-            &json!({"todo": mt.t["id"], "head": mt.head, "by": login, "override": over,
-                    "override_unmet": named, "override_red": past_red, "step": "checks", "error": err}),
-        );
+        if done.approved && ratelimit::names_recorded_limit(&err) {
+            return (
+                502,
+                json!({"error": approved_but(&mt, &err), "approved": mt.head,
+                       "cause": done.cause.map(Cause::name)}),
+            );
+        }
+        // Neither is a refusal, so the approval isn't lost to it. A retry of a queued merge that got
+        // no answer stays queued instead.
+        let waits = match done.cause {
+            Some(Cause::NotGreen) => Some("merging when checks are green"),
+            Some(Cause::Unread) if matches!(tap.bound, Bound::Card(_)) => {
+                Some("GitHub didn't answer after that, so podio merges it once it does")
+            }
+            _ => None,
+        };
+        let waits = waits.filter(|_| {
+            done.approved
+                && !over
+                && !crate::records::github::person_apart()
+                && leave_to_watch(app, tap, login, &mt, None, auth.stamp)
+        });
+        let mut p = json!({"todo": mt.t["id"], "head": mt.head, "by": login, "override": over,
+                    "override_unmet": named, "override_red": past_red, "step": "checks", "error": err});
+        if waits.is_some() {
+            p["then"] = json!("watch");
+        }
+        log_event(app, login, "merge.failed", &mt.url, &p);
+        if let Some(what) = waits {
+            log_event(
+                app,
+                login,
+                "merge.awaiting",
+                &mt.url,
+                &json!({"todo": mt.t["id"], "head": mt.head}),
+            );
+            return (
+                202,
+                json!({"id": mt.t["id"], "approved": mt.head, "via": "watch",
+                       "message": format!("approved; {what}")}),
+            );
+        }
         if done.approved {
             let mut out = only_approved(&mt, &err);
             out.1["cause"] = json!(done.cause.map(Cause::name));
@@ -1216,23 +1250,23 @@ fn stacked_why(base: &str) -> String {
     format!("stacked on {base}; merges after its base PR merges and GitHub retargets it")
 }
 
-/// Holds a PR whose base isn't the default branch for the watch, which merges it once GitHub
-/// retargets it there. An approval the watch already holds at the head is kept.
-fn hold_stacked(
+/// Keeps the tap's merge for the watch, `stacked` on a base when it waits for one; false when the
+/// card changed. An approval the watch already holds at the head is kept.
+fn leave_to_watch(
     app: &App,
     tap: &Tap<'_>,
     login: &str,
     mt: &MergeTodo,
-    base: &str,
+    stacked: Option<&str>,
     auth: &str,
-) -> Outcome {
+) -> bool {
     let head = mt.head.clone();
     let mut fresh = json!({"by": login, "as": gh::gh_login(), "approved_at": now(), "head": head,
                        "reruns": [], "red": [], "via": "watch", "auth": auth});
     super::broker::hold(&mut fresh);
     let kept = tap.given(mt);
     let task = py_str(mt.t.get("id"));
-    let set = edit_shown(app, &Actor::User(login.to_string()), tap, |t| {
+    edit_shown(app, &Actor::User(login.to_string()), tap, |t| {
         if t["merge"]["head"] != head.as_str() {
             return false;
         }
@@ -1243,13 +1277,28 @@ fn hold_stacked(
             .filter(|a| super::broker::sealed(&app.scope, &task, a))
             .cloned()
             .unwrap_or(fresh);
-        aw["stacked"] = json!(base);
+        if let Some(base) = stacked {
+            aw["stacked"] = json!(base);
+        }
         kept.put(&mut aw);
         super::broker::seal(&app.scope, &task, &mut aw);
         m.insert("awaiting".into(), aw);
         true
-    });
-    if !set {
+    })
+}
+
+/// Holds a PR whose base isn't the default branch for the watch, which merges it once GitHub
+/// retargets it there.
+fn hold_stacked(
+    app: &App,
+    tap: &Tap<'_>,
+    login: &str,
+    mt: &MergeTodo,
+    base: &str,
+    auth: &str,
+) -> Outcome {
+    let head = mt.head.as_str();
+    if !leave_to_watch(app, tap, login, mt, Some(base), auth) {
         return no(409, "the card changed while merging; reload the page");
     }
     log_event(

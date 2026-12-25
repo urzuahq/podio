@@ -43,7 +43,8 @@ case "$1 $2" in
       if [ -e "$d/reviews.json" ]; then cat "$d/reviews.json"; else echo '{"data":{"repository":{"pullRequest":{"reviewDecision":null,"latestOpinionatedReviews":{"nodes":[],"pageInfo":{"hasNextPage":false}}}}}}'; fi ;; *) cat "$d/graphql.json" ;; esac; exit 0 ;;
   "api user") cat "$d/user" 2>/dev/null || echo me; exit 0 ;;
   "pr checks") [ -e "$d/checks.json" ] && { cat "$d/checks.json"; exit 0; }; echo "no required checks reported on the 'x' branch" >&2; exit 1 ;;
-  "pr merge") [ -e "$d/merge.fail" ] && { echo "merge refused by GitHub" >&2; exit 1; }
+  "pr merge") [ -s "$d/merge.fail" ] && { cat "$d/merge.fail" >&2; exit 1; }
+    [ -e "$d/merge.fail" ] && { echo "merge refused by GitHub" >&2; exit 1; }
     case "$*" in *--disable-auto*) [ -e "$d/mergestate.disabled.json" ] && mv "$d/mergestate.disabled.json" "$d/mergestate.json" ;; esac; exit 0 ;;
   "pr comment") exit 0 ;;
   "run rerun") exit 0 ;;
@@ -7161,6 +7162,57 @@ fn a_hold_turns_off_githubs_auto_merge_before_it_is_recorded() {
 
 const GATED: &str = "page:\n  merge: true\ngates:\n  bot:\n    trigger: {mode: card, comment: \"@bot review\"}\n    result: {review_by: \"bot[bot]\"}\n    skippable: true\n";
 
+/// A page with a Merge card whose `bot` gate waits for its click.
+fn gated(e: &Env) -> (Server, WebauthnAuthenticator<SoftPasskey>, i64) {
+    let config = json!({"content": base64_std(GATED)});
+    fs::write(e.dir.join("gh/contents.json"), config.to_string()).unwrap();
+    github_pr(e, HEAD, "APPROVED", true);
+    let id = merge_todo(e, 7, HEAD, "standard", &json!({}));
+    let (s, a) = signed_in(e);
+    let c = checked_card(&s, &format!("todo:{id}"));
+    assert_eq!(c["gates"]["bot"]["state"], "waiting for click", "{c}");
+    (s, a, id)
+}
+
+fn comments_posted(e: &Env) -> usize {
+    let calls = e.gh_calls();
+    let posted = |l: &&str| l.starts_with(&format!("pr comment {PR7} --body @bot review"));
+    calls.lines().filter(posted).count()
+}
+
+#[test]
+fn a_gate_requested_twice_at_once_posts_one_comment() {
+    let e = Env::new();
+    let (s, _a, id) = gated(&e);
+    fs::write(e.dir.join("gh/hook.pr+comment"), "sleep 2\n").unwrap();
+    let body = gate_body(&s, id, "bot", "request", HEAD);
+    let answers: Vec<u16> = std::thread::scope(|t| {
+        let taps: Vec<_> = (0..2)
+            .map(|_| t.spawn(|| s.post("/gate", body.clone()).status))
+            .collect();
+        taps.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    assert_eq!(comments_posted(&e), 1, "{}", e.gh_calls());
+    assert!(
+        answers.contains(&200) && answers.contains(&409),
+        "{answers:?}"
+    );
+}
+
+#[test]
+fn a_gate_whose_comment_fails_can_be_requested_again() {
+    let e = Env::new();
+    let (s, _a, id) = gated(&e);
+    limit(&e, "pr+comment", "gh: Not Found (HTTP 404)", "");
+    let r = s.post("/gate", gate_body(&s, id, "bot", "request", HEAD));
+    assert_eq!(r.status, 502, "{}", r.text);
+    let triggered = e.store().events(Some("gate.triggered"), 0).unwrap();
+    assert!(triggered.is_empty(), "{triggered:?}");
+    fs::remove_file(e.dir.join("gh/limit.pr+comment")).unwrap();
+    let r = s.post("/gate", gate_body(&s, id, "bot", "request", HEAD));
+    assert_eq!(r.status, 200, "{}", r.text);
+}
+
 #[test]
 fn a_waiting_gate_blocks_merge_until_requested_or_skipped() {
     let e = Env::new();
@@ -12331,6 +12383,139 @@ fn a_plain_merge_looks_again_after_its_own_approval() {
         r.text
     );
     assert!(!e.gh_calls().contains("pr merge"), "{}", e.gh_calls());
+}
+
+/// A plain Merge of a PR that owes this login's approval, on a page whose watch runs every second.
+/// `then` runs in the fake gh right after GitHub takes the approval, which the PR shows from there.
+fn merge_with_approval(e: &Env, then: &str) -> (Server, i64, Resp) {
+    github_pr(e, HEAD, "APPROVED", true);
+    let (pr, approved) = (e.dir.join("gh/pr.json"), e.dir.join("approved.json"));
+    fs::rename(&pr, &approved).unwrap();
+    github_pr(e, HEAD, "REVIEW_REQUIRED", true);
+    let id = merge_todo(e, 7, HEAD, "standard", &json!({}));
+    let (s, mut a) = signed_in_with(e, &[("PODIO_MERGE_WATCH_EVERY", "1")]);
+    checked_card(&s, &format!("todo:{id}"));
+    on_approval(
+        e,
+        &format!("cp {} {}\n{then}", approved.display(), pr.display()),
+    );
+    let body = merge_body(&s, id, HEAD, false);
+    let r = s.post("/merge", s.step_up(&mut a, "/merge", &body));
+    (s, id, r)
+}
+
+fn approvals_posted(e: &Env) -> usize {
+    let calls = e.gh_calls();
+    calls.lines().filter(|l| l.starts_with("api -X")).count()
+}
+
+#[test]
+fn a_merge_limited_right_after_its_approval_is_queued_and_merges_once_the_limit_lifts() {
+    let e = Env::new();
+    spent(&e, 1800);
+    let (rate, later) = (e.dir.join("gh/rate.json"), e.dir.join("rate.json"));
+    fs::rename(&rate, &later).unwrap();
+    let view = e.dir.join("gh/limit.pr+view");
+    let then = format!(
+        "cp {} {}\necho '{PRIMARY_LIMIT}' > {}\n",
+        later.display(),
+        rate.display(),
+        view.display()
+    );
+    let (_s, id, r) = merge_with_approval(&e, &then);
+    assert_eq!(r.status, 202, "{}", r.text);
+    assert_eq!(r.body["rate_limited"], true, "{}", r.text);
+    assert_eq!(r.body["approved"], HEAD, "{}", r.text);
+    assert!(rate_held(&e, id).is_object(), "{}", todo_of(&e, id));
+    assert!(!e.gh_calls().contains("pr merge"), "{}", e.gh_calls());
+    lift_limits(&e);
+    assert!(
+        eventually(|| todo_of(&e, id)["done_at"].is_string()),
+        "{}",
+        todo_of(&e, id)
+    );
+    assert!(e.gh_calls().contains("pr merge"), "{}", e.gh_calls());
+    assert_eq!(approvals_posted(&e), 1, "{}", e.gh_calls());
+}
+
+#[test]
+fn a_merge_github_doesnt_answer_after_its_approval_merges_once_it_does() {
+    let e = Env::new();
+    let view = e.dir.join("gh/limit.pr+view");
+    let then = format!("echo 'gh: Bad Gateway (HTTP 502)' > {}\n", view.display());
+    let (_s, id, r) = merge_with_approval(&e, &then);
+    assert_eq!(r.status, 202, "{}", r.text);
+    assert_eq!(r.body["approved"], HEAD, "{}", r.text);
+    let kept = todo_of(&e, id)["merge"]["awaiting"].clone();
+    assert_eq!(kept["head"], HEAD, "{kept}");
+    assert_eq!(kept["by"], ME, "{kept}");
+    assert!(!e.gh_calls().contains("pr merge"), "{}", e.gh_calls());
+    fs::remove_file(view).unwrap();
+    assert!(
+        eventually(|| todo_of(&e, id)["done_at"].is_string()),
+        "{}",
+        todo_of(&e, id)
+    );
+    assert!(e.gh_calls().contains("pr merge"), "{}", e.gh_calls());
+    assert_eq!(approvals_posted(&e), 1, "{}", e.gh_calls());
+}
+
+#[test]
+fn a_merge_whose_approval_starts_a_required_check_merges_once_that_is_green() {
+    let e = Env::new();
+    let (checks, running) = (e.dir.join("gh/checks.json"), e.dir.join("running.json"));
+    let ci = json!([{"name": "ci", "state": "IN_PROGRESS", "bucket": "pending", "startedAt": "2026-12-10T00:00:00Z"}]);
+    fs::write(&running, ci.to_string()).unwrap();
+    let then = format!("cp {} {}\n", running.display(), checks.display());
+    let (_s, id, r) = merge_with_approval(&e, &then);
+    assert_eq!(r.status, 202, "{}", r.text);
+    assert_eq!(r.body["approved"], HEAD, "{}", r.text);
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(!e.gh_calls().contains("pr merge"), "{}", e.gh_calls());
+    fs::remove_file(checks).unwrap();
+    assert!(
+        eventually(|| todo_of(&e, id)["done_at"].is_string()),
+        "{}",
+        todo_of(&e, id)
+    );
+    assert!(e.gh_calls().contains("pr merge"), "{}", e.gh_calls());
+}
+
+#[test]
+fn a_merge_refused_by_a_limit_is_queued_when_the_next_read_is_limited_too() {
+    let e = Env::new();
+    github_pr(&e, HEAD, "APPROVED", true);
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+    let (s, mut a) = signed_in_with(&e, &[("PODIO_MERGE_WATCH_EVERY", "1")]);
+    checked_card(&s, &format!("todo:{id}"));
+    spent(&e, 1800);
+    let (rate, later) = (e.dir.join("gh/rate.json"), e.dir.join("rate.json"));
+    fs::rename(&rate, &later).unwrap();
+    fs::write(
+        e.dir.join("gh/merge.fail"),
+        "gh: You have exceeded a secondary rate limit. (HTTP 403)\n",
+    )
+    .unwrap();
+    let hook = format!(
+        "cp {} {}\necho '{PRIMARY_LIMIT}' > {}\n",
+        later.display(),
+        rate.display(),
+        e.dir.join("gh/limit.api+graphql").display()
+    );
+    fs::write(e.dir.join("gh/hook.pr+merge"), hook).unwrap();
+    let body = merge_body(&s, id, HEAD, false);
+    let r = s.post("/merge", s.step_up(&mut a, "/merge", &body));
+    assert_eq!(r.status, 202, "{}", r.text);
+    assert_eq!(r.body["rate_limited"], true, "{}", r.text);
+    assert!(rate_held(&e, id).is_object(), "{}", todo_of(&e, id));
+    fs::remove_file(e.dir.join("gh/hook.pr+merge")).unwrap();
+    e.fail("merge", false);
+    lift_limits(&e);
+    assert!(
+        eventually(|| todo_of(&e, id)["done_at"].is_string()),
+        "{}",
+        todo_of(&e, id)
+    );
 }
 
 #[test]

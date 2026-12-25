@@ -1567,11 +1567,14 @@ pub(super) fn run_merge(
     let (ok, _, se) = gh_long(&args);
     out.req = req;
     if !ok {
-        // gh can fail after GitHub merged, so what GitHub says decides.
-        let ms = merge_state(url);
-        if ms.state.as_deref() == Some("MERGED") && ms.head.as_deref() == Some(head) {
-            out.sha = Some(ms.sha.unwrap_or_else(|| "unknown".into()));
-            return out;
+        // gh can fail after GitHub merged, so what GitHub says decides. Not after a rate limit: a
+        // read that meets another would record it over the one the merge is queued behind.
+        if !ratelimit::names_recorded_limit(&se) {
+            let ms = merge_state(url);
+            if ms.state.as_deref() == Some("MERGED") && ms.head.as_deref() == Some(head) {
+                out.sha = Some(ms.sha.unwrap_or_else(|| "unknown".into()));
+                return out;
+            }
         }
         out.cause = Some(write_failed(&se));
         out.error = Some(if se.is_empty() {
