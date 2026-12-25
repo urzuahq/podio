@@ -1454,7 +1454,7 @@
     if (!$("#detail")) return;
     if (id !== shownId && !quiet) {
       hand.giveBackRoom();
-      hand.open();
+      hand.open(true);
     }
     drawItem(id, quiet);
     nowShown(id);
