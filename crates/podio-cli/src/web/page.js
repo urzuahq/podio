@@ -49,7 +49,7 @@
   }, true);
   function restoreScroll() {
     const y = Number(session.get(SCROLL_KEY));
-    if (y > 0) window.scrollTo(0, y);
+    if (y > 0) hand.moves(() => window.scrollTo(0, y));
   }
   /** `ask`, for a dialog that takes the end of a press for itself. */
   const asking = (ask) => (...words) => { hand.release(); return ask(...words); };
@@ -1326,7 +1326,7 @@
     sel.addEventListener("change", () => {
       how = SORTS[sel.value] ? sel.value : "newest";
       try { localStorage.setItem(SORT_KEY, how); } catch (_) {}
-      apply();
+      hand.moves(apply);
     });
     apply();
   }
@@ -1550,7 +1550,7 @@
     // Tapping the open tab again goes to its top, as phone apps do.
     $("#views").addEventListener("click", (e) => {
       const a = e.target.closest("[data-view-link]");
-      if (a && a.hash === location.hash) window.scrollTo(0, 0);
+      if (a && a.hash === location.hash) hand.moves(() => window.scrollTo(0, 0));
     });
     const was = session.get(SEL_KEY), pane = Number(session.get(PANE_KEY));
     followHash(true);
@@ -1724,7 +1724,7 @@
       if (e.key !== "Escape" || !pane.contains(e.target) || e.target.matches("[data-state=armed]")) return;
       if (full()) return closeItem();
       const row = rowOf(list, shownId);
-      if (row) row.focus();
+      if (row) hand.moves(() => row.focus());
     }, true);
     $(".detail__back").onclick = closeItem;
     $(".detail__prev").onclick = () => step(-1);
@@ -1768,14 +1768,16 @@
     palette.addEventListener("uk-command", (e) => {
       const row = rowOf(list, e.detail.id);
       if (!row) return;
-      if (view === "more" || !inView(row)) {
-        // pushState sends no hashchange, which would select the tab's first row over this one.
-        history.pushState(null, "", "#needs");
-        showView("needs");
-      }
-      row.scrollIntoView({ block: "nearest" });
-      if (!narrow.matches) row.focus();
-      openItem(row.dataset.id);
+      hand.moves(() => {
+        if (view === "more" || !inView(row)) {
+          // pushState sends no hashchange, which would select the tab's first row over this one.
+          history.pushState(null, "", "#needs");
+          showView("needs");
+        }
+        row.scrollIntoView({ block: "nearest" });
+        if (!narrow.matches) row.focus();
+        openItem(row.dataset.id);
+      });
     });
   }
   /** Whether a box in `node` holds text the person typed. A setting shown with its stored value isn't

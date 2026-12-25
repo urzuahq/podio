@@ -184,12 +184,15 @@ const podioHand = (() => {
     if (then) then();
     return true;
   }
+  /** A scroll or another order the person asked for. Like every change of the page's own it is recorded,
+   * so that a press on what it brought is judged by what stood there before. */
+  const moves = (run) => recorded(() => scope(run), true);
   /** A change the person asked for. It isn't held: the press behind it is over. */
-  const own = (run) => {
+  const own = (run) => recorded(() => {
     const near = aims().slice(0, 1).map((x) => ({ ...x, rested: true }));
     known = null;
     return scope(() => keepPlace(run, near));
-  };
+  }, true);
   /** A change that follows from what the person did, a while after they did it. */
   const after = (run) => noted(() => own(run));
   /** Whether the hand is where it was as it made the press `by`, with nothing done since. */
@@ -250,23 +253,32 @@ const podioHand = (() => {
   const shown = () => (page ? controls().filter((x) => x.el.matches(page.actions)).map((x) => ({ r: x.r, is: read(x.el) })) : []);
   const does = (p) => JSON.stringify([p.data, p.card, p.disabled, p.target && p.target.data]);
   const recent = (step) => now() - step.at < SEE_MS;
-  let noting = false;
+  let noting = false, recording = null, atPress = null;
+  /** The buttons as a press or a key finds them, for what it has the kit move by itself. */
+  const found = () => { atPress = shown(); drawn(() => { atPress = null; }); };
+  /** A change the page makes by itself. */
   function noted(run) {
-    // One change made of others is one to the eye.
     if (noting) return run();
     noting = true;
-    const was = shown();
+    try { return recorded(run, false); } finally { noting = false; }
+  }
+  function recorded(run, asked) {
+    // One change made of others is one to the eye.
+    if (recording) { recording.asked &&= asked; return run(); }
+    const turn = recording = { asked }, start = shown(), pressed = atPress;
     let out;
-    try { out = run(); } finally { noting = false; }
-    const is = shown();
-    const asWas = (x) => is.some((y) => y.is.el === x.is.el && does(x.is) === does(y.is) && Math.abs(x.r.top - y.r.top) < 1 && Math.abs(x.r.left - y.r.left) < 1);
+    try { out = run(); } finally { recording = null; }
+    const was = (turn.asked && pressed) || start, is = shown(), same = (p, q) => does(p) === does(turn.asked ? { ...q, disabled: p.disabled } : q);
+    // One that asks for a second press has only grown where it was.
+    const asWas = (x) => is.some((y) => y.is.el === x.is.el && same(x.is, y.is) && Math.abs(x.r.top - y.r.top) < 1 && (Math.abs(x.r.left - y.r.left) < 1 || (turn.asked && x.is.armed !== y.is.armed)));
     const kept = new Set(was.filter(asWas).map((x) => x.is.el));
     if (kept.size === was.length && kept.size === is.length) return out;
     // One change soon after another: the eye may have what was there before either. What was never
     // drawn it hasn't, so there is at most one of these to a frame.
-    const more = now() - last.at < SEE_MS, before = last.was.filter(recent), step = before.at(-1);
-    const mine = step && !step.drawn ? step : { all: was, drawn: false };
-    const change = last = { at: now(), was: mine === step ? before : [...before, mine], kept: more ? new Set([...kept].filter((e) => last.kept.has(e))) : kept };
+    const more = now() - last.at < SEE_MS, steps = last.was.filter(recent), step = steps.at(-1);
+    const mine = step && !step.drawn ? step : { all: was, drawn: false, asked: true };
+    mine.asked &&= turn.asked;
+    const change = last = { at: now(), was: mine === step ? steps : [...steps, mine], kept: more ? new Set([...kept].filter((e) => last.kept.has(e))) : kept };
     mine.at = change.at;
     drawn(() => { change.at = mine.at = now(); mine.drawn = true; });
     return out;
@@ -279,7 +291,9 @@ const podioHand = (() => {
     const there = (all) => all.find((x) => (point ? point.x >= x.r.left && point.x <= x.r.right && point.y >= x.r.top && point.y <= x.r.bottom : x.is.el === el));
     const on = isAction(el) ? el : null;
     if (on && last.kept.has(on)) return false;
-    return last.was.filter(recent).some(({ all }) => {
+    return last.was.filter(recent).some(({ all, asked }) => {
+      // The card they opened is what they asked to see.
+      if (asked && on && on.closest("#detail")) return false;
       const old = there(all);
       return old && on ? old.is.el !== on || does(old.is) !== does(read(on)) : !!old !== !!on;
     });
@@ -412,7 +426,9 @@ const podioHand = (() => {
   function finish(p, on) {
     p.used = true;
     const good = !p.stale && p.was && !p.was.disabled && on === p.was.el && on.isConnected && sameAs(p.was, read(on));
-    scope(() => (good ? page.perform(p.was) : page.refused(p.was, on && isAction(on) ? read(on) : null, p.stale)));
+    // What a press did is on the button pressed, where another press may follow at once.
+    if (good) scope(() => page.perform(p.was));
+    else moves(() => page.refused(p.was, on && isAction(on) ? read(on) : null, p.stale));
     return good;
   }
 
@@ -498,6 +514,7 @@ const podioHand = (() => {
   document.addEventListener("visibilitychange", () => { if (document.hidden) release(); });
 
   window.addEventListener("click", (e) => {
+    found();
     const on = buttonAt(e.target);
     // A press made by a script or an assistive technology has nothing recorded: it is judged by
     // what is shown now.
@@ -528,6 +545,7 @@ const podioHand = (() => {
   const keyOf = (e) => (e.key === " " || e.key === "Enter" || /^[1-9]$/.test(e.key) ? e.key : null);
   window.addEventListener("keydown", (e) => {
     keyedAt = now();
+    if (!e.target.matches || !e.target.matches("textarea, input")) found();
     const key = keyOf(e);
     const other = e.ctrlKey || e.metaKey || e.altKey;
     if (!key || (other && /[1-9]/.test(key))) return;
@@ -568,7 +586,7 @@ const podioHand = (() => {
   const settled = () => new Promise((ok) => { const see = () => (down || now() - liftedAt < LIFT_MS ? setTimeout(see, 50) : ok()); see(); });
 
   return {
-    write, own, after, covers, release, controls, result, still, open, finished, arrived, steps, mark, wouldMove, aims, giveBackRoom, held, over, settled, read,
+    write, own, moves, after, covers, release, controls, result, still, open, finished, arrived, steps, mark, wouldMove, aims, giveBackRoom, held, over, settled, read,
     get down() { return down; },
     /** How long a press has gone on, or 0. */
     get pressing() { return down && press ? now() - press.at : 0; },

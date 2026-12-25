@@ -720,7 +720,23 @@ const rowTools = `window.__rows = () => [...document.querySelectorAll(".row-act"
   window.__wait = (n) => new Promise((ok) => setTimeout(ok, n));
   window.__changed = async (old, ms = 15000) => { const key = (l) => l.map((x) => x.id + Math.round(x.r.top)).join(); for (const end = performance.now() + ms; performance.now() < end; await new Promise(requestAnimationFrame)) { const is = __rows(); if (key(is) !== key(old)) return is; } return null; };
   window.__twiceAt = async (spot, touch) => { __posts.length = 0; const at = performance.now(); await __tap(spot.x, spot.y, { touch }); await __wait(40); const two = performance.now() - at; await __tap(spot.x, spot.y, { touch }); await __wait(400); return { was: spot.was, is: spot.is, two, sent: __posts.length, armed: document.querySelectorAll("[data-state=armed]").length, says: document.querySelector("#notices").textContent }; }; true`;
-const refused = (what, r) => [...(r.sent || r.armed ? [`${what}, where ${r.was} was and ${r.is} is: ${r.sent} sent, ${r.armed} armed`] : []), ...(/changed just before/.test(r.says) ? [] : [`${what}, where ${r.was} was and ${r.is} is: it says "${r.says}"`])];
+// On a slow machine the second press may come after the 0.7 s, and then it arms.
+const refused = (what, r) => [...(r.sent || (r.armed && r.two < 650) ? [`${what}, where ${r.was} was and ${r.is} is: ${r.sent} sent, ${r.armed} armed`] : []), ...(/changed just before/.test(r.says) ? [] : [`${what}, where ${r.was} was and ${r.is} is: it says "${r.says}"`])];
+/** Runs in the page: has `start` do something that moves what the page shows, and presses twice, `ms`
+ * after it, where another button is now than was before, well away from where it began. */
+const moveTools = `window.__p = []; { const f = window.fetch; window.fetch = (u, o) => { if (o?.method === "POST") { __p.push(JSON.parse(o.body)); return Promise.resolve(new Response(JSON.stringify({ error: "kept by the test" }), { status: 500 })); } return f(u, o); }; }
+  window.__list = () => [...document.querySelectorAll(".uk-session")].filter((r) => r.getBoundingClientRect().height);
+  window.__pick = (n) => document.querySelector("#inbox").select(__list().at(n).dataset.id, true);
+  window.__key = (key) => { for (const type of ["keydown", "keyup"]) document.querySelector(".uk-session[aria-selected=true]").dispatchEvent(new KeyboardEvent(type, { key, bubbles: true, cancelable: true })); };
+  window.__sort = (how) => { const s = document.querySelector("#sort"); s.value = [...s.options].find((o) => o.textContent.startsWith(how)).value; s.dispatchEvent(new Event("change", { bubbles: true })); };
+  window.__press = async (e, dy) => { const r = e.getBoundingClientRect(), x = r.left + Math.min(60, r.width / 2), y = dy === undefined ? r.top + r.height / 2 : r.top + dy; await __tap(x, y, { touch: matchMedia("(max-width: 899px)").matches }); return [x, y]; };
+  window.__moved = async (start, ms) => { const wait = (n) => new Promise((ok) => setTimeout(ok, n)), touch = matchMedia("(max-width: 899px)").matches;
+    const acts = () => [...document.querySelectorAll(".row-act, button.act:not(:disabled)")].filter((e) => !e.closest("[inert], [hidden]")).map((e) => { const h = e.closest(".detail-item, .uk-session, .batch"); return { e, id: (h?.dataset.for || h?.dataset.id || "all").split("@")[0] + " " + (e.dataset.action || "row"), r: e.getBoundingClientRect() }; }).filter((x) => x.r.width && x.r.height && x.r.top > 4 && x.r.bottom < innerHeight - 4);
+    const was = acts(), from = await start(), began = performance.now(); await wait(ms); let hit = null;
+    for (const n of acts()) if (!n.e.closest("#detail")) for (const o of was) { const l = Math.max(n.r.left, o.r.left), t = Math.max(n.r.top, o.r.top), r = Math.min(n.r.right, o.r.right), b = Math.min(n.r.bottom, o.r.bottom), x = (l + r) / 2, y = (t + b) / 2; if (n.id !== o.id && r - l > 6 && b - t > 4 && (!Array.isArray(from) || Math.hypot(x - from[0], y - from[1]) > 60) && document.elementFromPoint(x, y)?.closest(".row-act, button.act") === n.e) hit ??= { x, y, was: o.id, is: n.id }; }
+    if (!hit) return null;
+    __p.length = 0; await __tap(hit.x, hit.y, { touch }); await wait(40); const two = performance.now() - began; await __tap(hit.x, hit.y, { touch }); await wait(350);
+    return { was: hit.was, is: hit.is, two, sent: __p.length, armed: document.querySelectorAll("[data-state=armed]").length, says: document.querySelector("#notices").textContent }; }; true`;
 /** What `twice` found that shouldn't be: a press is refused for 0.7 s, and says so, and then counts. */
 const missed = (ms, r) => {
   if (r.error) return [`${ms} ms: ${r.error}`];
@@ -1675,6 +1691,59 @@ const CASES = {
     assert.deepEqual(wrong, []);
   },
 
+  async "a press after the page has scrolled or moved by itself counts only for what was seen there"(site, tab) {
+    for (let i = 0; i < 22; i++) site.todo(`Task ${i}`);
+    for (let i = 0; i < 3; i++) decision(site, `Decide ${i}`);
+    await signIn(site, tab);
+    const wrong = [], press = (sel) => `() => __press(document.querySelector(${JSON.stringify(sel)}))`, cleared = async (ms) => { await tab.ev("__pick(0), __key('e'), true"); await sleep(ms); };
+    // What moves the page, what comes before it, and on which screens it can.
+    const moves = [
+      ["1 new, with the oldest first", async () => { await tab.ev("__sort('Oldest'), scrollTo(0, 300), true"); await sleep(900); site.todo("One more"); await tab.until("!document.querySelector('#new-rows').hidden", "1 new"); await sleep(900); }, press("#new-rows"), [80, 200, 350, 500, 900]],
+      ["the open tab again, to the top", async () => { await tab.ev("(() => { const at = __list().map((r) => r.getBoundingClientRect().top); scrollTo(0, at[6] - at[1]); })(), true"); await sleep(900); }, press("a[data-view-link=needs]")],
+      ["another tab", async () => { await tab.ev("scrollTo(0, 500), true"); await sleep(900); }, press("a[data-view-link=decisions]")],
+      ["another order", async () => {}, "async () => __sort('Oldest')"],
+      ["a row cut off at the lower edge", async () => { await tab.ev("(() => { const r = __list().find((r) => r.getBoundingClientRect().bottom > innerHeight - 40); scrollBy(0, r.getBoundingClientRect().top - innerHeight + 30); })(), true"); await sleep(900); }, "() => __press(__list().find((r) => { const b = r.getBoundingClientRect(); return b.top < innerHeight - 8 && b.bottom > innerHeight; }), 12)", undefined, [false]],
+      ["a card picked in the palette", async () => {}, "async () => { document.querySelector('uk-command-palette').dispatchEvent(new CustomEvent('uk-command', { detail: { id: __list().at(-2).dataset.id }, bubbles: true })); }", undefined, [false]],
+      ["a row cleared", async () => { await tab.ev("__pick(0), true"); await sleep(1200); }, "async () => __key('e')"],
+      ["Undo", () => cleared(1500), press("uk-undo-bar button")],
+      ["Show cleared", () => cleared(9000), press("#show-cleared"), undefined, [false]],
+      ["Back from a card", async () => { await tab.click("[...document.querySelectorAll('.uk-session')][1].querySelector('.uk-session__title')"); await sleep(1200); }, press(".detail__back"), undefined, [true]],
+    ];
+    for (const [name, before, start, times = [80, 500, 900], screens = [false, true]] of moves) for (const phone of screens) for (const ms of times) {
+      const what = `${name}, ${phone ? "phone" : "desktop"}, ${ms} ms`;
+      await tab.size(phone);
+      await tab.ev("sessionStorage.clear(), localStorage.clear()");
+      await tab.go(site.origin + "/#needs");
+      if (!phone) await tab.away();
+      await sleep(900);
+      await tab.ev(moveTools);
+      await before();
+      if (!phone) await tab.away();
+      const r = await tab.ev(`__moved(${start}, ${ms})`);
+      if (name.startsWith("the open tab")) assert.equal(await tab.ev("scrollY"), 0, `${what}: it goes to the top`);
+      if (!r) wrong.push(`${what}: no button where another was`);
+      else if (ms < 700) wrong.push(...refused(what, r));
+      else if (r.sent !== 1) wrong.push(`${what}: it counts by then, and ${r.sent} were sent: ${r.says}`);
+    }
+    assert.deepEqual(wrong, []);
+  },
+
+  async "the page scrolls nothing outside the one place that records it"(site) {
+    // What may: inside a change that is recorded already, or where no other card's button can come in.
+    const may = [
+      "redraw(); top.scrollIntoView({ block: \"start\" });", // the security settings
+      "return box.focus();", "field(b).focus();", // the box of the card pressed on
+      "if (id !== shownId) pane.scrollTop = 0;", // another card is shown in the detail
+      "at.scrollIntoView({ block: \"start\" });", "} else if (!first) window.scrollTo(0, 0);", // `followHash`, recorded
+      "if (pane > 0 && subjectOf(was) === subjectOf(shownId)) $(\"#detail\").scrollTop = pane;", // as the page loads
+      "row.scrollIntoView({ block: \"nearest\" });", "if (!narrow.matches) row.focus();", // the palette, recorded
+      "if (fresh) fresh.scrollIntoView({ block: \"center\" });", // "1 new", recorded
+    ];
+    const js = await (await fetch(site.origin + "/page.js")).text(), own = js.slice(js.indexOf("\n})();", js.indexOf("const podioHand")));
+    const found = own.split("\n").filter((l) => /\.(scrollIntoView|scrollTo|scrollBy)\(|\.scrollTop = |\.focus\((?!\{ preventScroll: true \})/.test(l) && !l.includes("hand.moves(")).map((l) => l.trim()).filter((l) => !may.some((x) => l.includes(x)));
+    assert.deepEqual(found, [], "send it through `hand.moves`, or name it here with the reason");
+  },
+
   async "after two changes of which the second puts things back, a press counts for neither"(site, tab) {
     for (let i = 0; i < 14; i++) site.todo(`Task ${i}`);
     await signIn(site, tab);
@@ -1792,7 +1861,10 @@ const CASES = {
   },
 
   async "an update that comes in parts changes each card whole, and a press between two parts is on what it shows"(site, tab) {
-    const a = site.todo("The first one"), b = site.todo("One of many"), copies = many(b, 100);
+    const b = site.todo("One of many"), copies = many(b, 100);
+    // The newest is listed first, and of two made in one second the first: a second later is certain.
+    await sleep(1100);
+    const a = site.todo("The first one");
     await signIn(site, tab);
     let k = 0;
     site.rewrite = (h) => copies(h).replace(/(data-(?:id|for|card)="todo:\d+@[^"]*)"/g, `$1x${k}"`).replaceAll("One of many", k % 2 ? `One of many, ${k}, with so much more to say that its title takes another line of the list and of the card` : `One of many, ${k}`);
