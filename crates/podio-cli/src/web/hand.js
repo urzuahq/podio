@@ -72,7 +72,7 @@ const podioHand = (() => {
     queueMicrotask(() => { known = null; });
     return (known = findAims());
   }
-  let known = null;
+  let known = null, spot = null;
   function findAims() {
     const t = now(), touch = finger && (!finger.up || t - liftedAt < LIFT_MS) ? finger : null, points = [mouse, touch].filter(Boolean);
     const scrolling = t - scrolledAt < SCROLL_MS || (!!touch && touch.drags);
@@ -87,7 +87,13 @@ const podioHand = (() => {
     const near = all.length && all[0].far <= NEAR;
     if (!near && !touch && !scrolling && !down) return [];
     const since = Math.max(...points.map((p) => p.since), keyed ? keyedAt : 0, liftedAt);
-    if (near && !down && !scrolling && t - since >= REST_MS) return [{ ...all[0], rested: true }];
+    if (near && !down && !scrolling && t - since >= REST_MS) {
+      // Measured from where it was as the hand came to rest: what a scroll can't make up for, part of a
+      // pixel each time, would add up over many updates.
+      const { el, top } = all[0];
+      if (!spot || spot.el !== el || spot.since !== since || Math.abs(spot.top - top) > 1) spot = { el, top, since };
+      return [{ ...all[0], top: spot.top, rested: true }];
+    }
     const add = (el) => { const r = el && seen(el); if (r) all.push({ el, left: r.left, top: r.top, far: Infinity, seen: true }); };
     // What is read or typed in holds still too: correcting the scroll for it would move the control.
     if (scrolling || touch) add(document.elementFromPoint(innerWidth / 2, innerHeight / 2));
@@ -281,11 +287,11 @@ const podioHand = (() => {
     const near = (all, top, bottom) => all.filter((e) => { const r = box(e); return r.height > 0 && r.top >= top && r.top < bottom; }).slice(0, 20);
     const drift = (ms) => { const m = ms.find(([e]) => e.isConnected && box(e).height > 0); return m ? box(m[0]).top - m[1] : 0; };
     const aim = aimed[0], hard = !!aim && !aim.rested, inPane = !!aim && !!pane && pane.contains(aim.el);
-    const page = aim ? marks([inPane ? pane : aim.el]) : scrollY > 0
+    const page = aim ? (inPane ? marks([pane]) : [[aim.el, aim.top]]) : scrollY > 0
       ? marks(near([...document.querySelectorAll(".uk-session, .view:not([hidden]) li, .view:not([hidden]) summary, .view:not([hidden]) section")], 0, innerHeight)) : [];
     const typing = item && a && a !== document.body && item.contains(a) ? a : null;
     const using = inPane && item && item.contains(aim.el) && (hard || !typing) ? aim.el : hard ? null : typing;
-    const reading = !item ? [] : using ? marks([using]) : pane.scrollTop > 0 ? marks(near([...item.querySelectorAll("*")].filter((e) => !e.firstElementChild), box(pane).top, box(pane).bottom)) : [];
+    const reading = !item ? [] : using ? (aim && using === aim.el ? [[using, aim.top]] : marks([using])) : pane.scrollTop > 0 ? marks(near([...item.querySelectorAll("*")].filter((e) => !e.firstElementChild), box(pane).top, box(pane).bottom)) : [];
     const tall = pane ? pane.offsetHeight : 0;
     run();
     // A hand that isn't at rest is measured where the change left things, not where a scroll put them.

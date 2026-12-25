@@ -376,6 +376,8 @@ async function grid({ a, d, m, other }) {
       else if (!on) b.want = JSON.stringify(body);
       if (when === "before" && loose && shown !== e) wrong.push(`${name}: another button was under the finger, and it was sent`);
     }
+    // Put back by the test, which may be a while after its press.
+    __mine();
     for (const f of undo) f();
     return { wrong, sent: sent.length, refused: sent.length ? 0 : 1 };
   }
@@ -410,6 +412,11 @@ function watchGate() {
   let depth = 0, input = 0, on = null;
   const found = window.__bypassed = [];
   const LOOKS = /^(aria-|data-|title$|tabindex$|id$|role$|disabled$)/;
+  // Who last wrote to a node, so that a change found names what made it.
+  const wrote = new WeakMap(), sign = (e) => { if (on && e) wrote.set(e, new Error().stack.split("\n").map((l) => l.trim()).filter((l) => l && l !== "Error").slice(2, 5).join(" < ")); };
+  for (const [proto, names, of] of [[Node.prototype, ["appendChild", "insertBefore", "removeChild", "replaceChild"], (e) => e], [Element.prototype, ["append", "prepend", "replaceChildren", "insertAdjacentHTML", "insertAdjacentElement"], (e) => e], [Element.prototype, ["remove", "before", "after", "replaceWith"], (e) => e.parentNode]])
+    for (const name of names) { const real = proto[name]; proto[name] = function (...a) { sign(of(this)); return real.apply(this, a); }; }
+  for (const [proto, name] of [[Node.prototype, "textContent"], [Element.prototype, "innerHTML"]]) { const real = Object.getOwnPropertyDescriptor(proto, name); Object.defineProperty(proto, name, { ...real, set(v) { sign(this); real.set.call(this, v); } }); }
   const note = (records) => {
     if (Date.now() - input < 100) return;
     for (const r of records) {
@@ -418,7 +425,7 @@ function watchGate() {
       if (r.attributeName === "style" && e.matches(".uk-hold") && [...e.style].every((k) => k === "--uk-hold-progress")) continue;
       const nodes = [...r.addedNodes, ...r.removedNodes];
       if (nodes.length && nodes.every((n) => n.nodeType === 1 && (n.hidden || n.matches(".uk-session") || n.matches(".uk-session__digit, .uk-session__more, .uk-sr-only")))) continue;
-      found.push([r.type, r.attributeName || "", e.localName + "." + e.className, (e.textContent || "").slice(0, 40)].join(" "));
+      found.push([r.type, r.attributeName || "", e.localName + "." + e.className, (e.textContent || "").slice(0, 40), `${Date.now() - input} ms after the last input, by`, wrote.get(r.target) || "something else"].join(" "));
     }
   };
   for (const ev of ["pointerdown", "pointerup", "click", "keydown", "keyup", "input", "toggle", "hashchange", "touchend"]) addEventListener(ev, () => { input = Date.now(); }, true);
@@ -1395,6 +1402,121 @@ const CASES = {
       await tab.send("Emulation.setCPUThrottlingRate", { rate: 1 });
       console.log(`     ${phone ? "phone at 4x" : "desktop"}: ${took} ms until a tap works, longest task of an update ${Math.round(long)} ms`);
     }
+  },
+
+  async "a press beside the open headline, or on it, closes it and presses nothing else"(site, tab) {
+    const [id] = Array.from({ length: 8 }, (_, i) => site.todo(`Task ${i}`)), long = "Merge the release first, then answer the two questions about the region, and look at the failed run before anything else because it holds up everybody. ".repeat(2).trim();
+    await signIn(site, tab);
+    site.rewrite = (h) => h.replace(/<h1 class="headline"[^>]*>[^<]*<\/h1>/, `<h1 class="headline" title="${long}">${long}</h1>`);
+    const all = "document.querySelector('#headline-all')", more = "document.querySelector('#headline-more')", act = `${row(id)}.querySelector('.row-act')`;
+    for (const phone of [true, false]) {
+      await tab.size(phone);
+      await tab.go(site.origin + "/#needs");
+      await tab.until(`!${act}.disabled`);
+      await tab.click(more);
+      await sleep(900);
+      const [x, y] = await tab.ev(`(() => { const a = ${all}.getBoundingClientRect(), r = [...document.querySelectorAll(".row-act")].map((e) => e.getBoundingClientRect()).find((r) => r.top > a.bottom && r.bottom < innerHeight - 80); return [r.left + r.width / 2, r.top + r.height / 2]; })()`);
+      const was = await tab.ev("location.hash");
+      const press = async () => { for (const type of phone ? ["touchStart", "touchEnd"] : ["mouseMoved", "mousePressed", "mouseReleased"]) await tab.send(phone ? "Input.dispatchTouchEvent" : "Input.dispatchMouseEvent", phone ? { type, touchPoints: type === "touchEnd" ? [] : [{ x, y }] } : { type, x, y, ...(type === "mouseMoved" ? {} : { button: "left", clickCount: 1 }) }); };
+      await watchPlace(tab, act);
+      await press();
+      await sleep(100);
+      const what = phone ? "phone" : "mouse";
+      assert.ok(await tab.ev(`${all}.hidden`), `${what}: it closes`);
+      const none = async (press) => assert.deepEqual(await tab.ev(`[location.hash, document.querySelectorAll("[data-state=armed]").length, __posts.length]`), [was, 0, 0], `${what}: nothing under it is pressed, ${press}`);
+      await none("by the same press");
+      await press();
+      await sleep(300);
+      await none("nor by a second one that follows at once");
+      // Safari sends the click of a tap only to an element with a handler of its own.
+      assert.ok(await tab.ev(`[${all}, document.querySelector("#headline-shade")].every((e) => typeof e.onclick === "function")`), "both can be tapped in Safari");
+    }
+  },
+
+  async "the button for new rows goes when it is pressed, and a second click there presses nothing"(site, tab) {
+    const ids = [];
+    for (let i = 0; i < 24; i++) ids.push(site.todo(`Task ${i}`));
+    await signIn(site, tab);
+    await tab.go(site.origin + "/#needs");
+    await tab.away();
+    await tab.ev("scrollTo(0, 500)");
+    await sleep(1200);
+    const pill = "document.querySelector('#new-rows')";
+    const press = async (x, y) => { for (const type of ["mousePressed", "mouseReleased"]) await tab.send("Input.dispatchMouseEvent", { type, x, y, button: "left", clickCount: 1 }); };
+    for (const twice of [false, true]) {
+      const n = site.todo(`One more, ${twice}`);
+      await tab.until(`!${pill}.hidden`);
+      await sleep(1200);
+      const [x, y] = await tab.at(pill);
+      await move(tab, x, y);
+      await sleep(300);
+      await watchPlace(tab, pill);
+      const was = await tab.ev("location.hash");
+      // What comes in may bring a button to where the mouse is.
+      if (twice) await tab.ev(`${pill}.addEventListener("click", () => setTimeout(() => { const r = [...document.querySelectorAll(".row-act")].map((e) => e.getBoundingClientRect()).find((r) => r.top > 0); window.__under = r && r.left; const s = new CSSStyleSheet(); s.replaceSync("#inbox .row-act { position: relative; left: " + (${x} - r.left - r.width / 2) + "px }"); document.adoptedStyleSheets = [s]; scrollBy(0, [...document.querySelectorAll(".row-act")].map((e) => e.getBoundingClientRect()).find((r) => r.top > 0).top + 10 - ${y}); }, 0), { once: true }), true`);
+      await press(x, y);
+      await sleep(twice ? 200 : 500);
+      if (twice) {
+        assert.ok(await tab.ev(`!!document.elementFromPoint(${x}, ${y}).closest(".row-act")`), "a button lies there now");
+        await press(x, y);
+        await sleep(300);
+        assert.deepEqual(await tab.ev(`[document.querySelectorAll("[data-state=armed]").length, __posts.length]`), [0, 0], "the second click presses nothing");
+        assert.equal(await tab.ev("location.hash"), was);
+      }
+      assert.ok(await tab.ev(`${pill}.hidden && !!${row(n)}`), "it goes, though the mouse stays, and the row is in");
+      if (!twice) { await sleep(13000); assert.ok(await tab.ev("document.querySelector('#live').hidden && !podioHand.waiting"), "and nothing waits for the mouse"); }
+      await tab.ev("document.adoptedStyleSheets = [], true");
+      await tab.away();
+      await tab.ev("scrollTo(0, 500)");
+      await sleep(1500);
+    }
+  },
+
+  async "a second click where a notice was closed presses nothing"(site, tab) {
+    const a = site.todo("First task"), b = site.todo("Second task");
+    await signIn(site, tab);
+    await tab.go(site.origin + "/#needs");
+    await tab.click(row(a) + ".querySelector('.uk-session__title')");
+    await tab.until(`!${button(a, "done")}.disabled`);
+    await sleep(900);
+    await tab.click(button(a, "done"));
+    const close = "document.querySelector('#notices button')", act = `${row(b)}.querySelector(".row-act")`;
+    await tab.until(`!!${close} && !${row(a)}`, "the notice");
+    await sleep(1500);
+    const [x, y] = await tab.at(close), click = async () => { for (const type of ["mouseMoved", "mousePressed", "mouseReleased"]) await tab.send("Input.dispatchMouseEvent", { type, x, y, ...(type === "mouseMoved" ? {} : { button: "left", clickCount: 1 }) }); };
+    await watchPlace(tab, act);
+    await click();
+    // On a full screen a notice lies over a button; here one is brought to where it was.
+    await tab.ev(`(() => { const s = new CSSStyleSheet(), put = (x, y) => { s.replaceSync("#inbox .row-act { position: fixed !important; left: " + x + "px; top: " + y + "px }"); const r = ${act}.getBoundingClientRect(); return [${x} - r.left - r.width / 2, ${y} - r.top - r.height / 2]; }; document.adoptedStyleSheets = [s]; put(...put(0, 0)); return true; })()`);
+    await sleep(200);
+    assert.ok(await tab.ev(`document.elementFromPoint(${x}, ${y}).closest(".row-act") === ${act}`), "the button lies there");
+    await click();
+    await sleep(300);
+    assert.deepEqual(await tab.ev(`[document.querySelectorAll("[data-state=armed]").length, __posts.length]`), [0, 0]);
+  },
+
+  async "a control under a mouse at rest doesn't drift, however many updates come"(site, tab) {
+    const ids = [];
+    for (let i = 0; i < 30; i++) { ids.push(site.todo(`Task ${i}`)); if (i === 0) await sleep(1100); }
+    await signIn(site, tab);
+    await tab.go(site.origin + "/#needs");
+    // A line that isn't a whole number of pixels, and a scroll that drops the part, as Safari's does.
+    await tab.ev(`(() => { const s = new CSSStyleSheet(); s.replaceSync(".uk-session__title { line-height: 22.6px !important; }"); document.adoptedStyleSheets = [s]; const real = window.scrollBy; window.scrollBy = (x, y) => real.call(window, x, Math.trunc(y)); return true; })()`);
+    await tab.away();
+    await tab.ev("scrollTo(0, 1e6)");
+    await sleep(1200);
+    const act = `${row(ids[0])}.querySelector(".row-act")`, top = `${act}.getBoundingClientRect().top`;
+    const [x, y] = await tab.at(act);
+    await move(tab, x, y);
+    await sleep(10500);
+    const from = await tab.ev(top), seen = [];
+    for (let i = 1; i <= 12; i++) {
+      site.podio("todo", "set", String(ids[i + 5]), `Task ${i}, longer: a title that takes one more line of the list than it did, and with it moves whatever is below`);
+      await tab.until(`${row(ids[i + 5])}.textContent.includes("longer")`, `update ${i}`, 12000);
+      seen.push(Math.round(((await tab.ev(top)) - from) * 100) / 100);
+    }
+    console.log(`     off by ${seen.join(", ")} px`);
+    assert.ok(seen.every((d) => Math.abs(d) <= 1), `it drifted: ${seen}`);
   },
 
   async "an update that comes in parts changes each card whole, and a press between two parts is on what it shows"(site, tab) {

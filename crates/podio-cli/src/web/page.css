@@ -16,7 +16,9 @@ header { position: relative; }
 /* It stands in the headline's own lines, which leave it room. */
 #headline-more { position: absolute; right: 0; max-height: 2.6em; }
 .headline[data-cut] { padding-right: 6rem; }
-#headline-more[hidden], #headline-all[hidden] { display: none; }
+#headline-more[hidden], #headline-all[hidden], #headline-shade[hidden] { display: none; }
+/* A press beside the open headline closes it and reaches nothing under it. */
+#headline-shade { position: fixed; inset: 0; z-index: var(--uk-z-overlay); }
 #headline-all { position: absolute; inset-inline: 0; z-index: var(--uk-z-overlay); padding: var(--uk-space-12); font-size: var(--uk-text-17); line-height: 1.4; overflow-wrap: anywhere; background: var(--uk-bg-surface); border: var(--uk-line-hairline) solid var(--uk-border-default); border-radius: var(--uk-radius-md); box-shadow: var(--uk-shadow-1); }
 .meta { font-size: var(--uk-text-13); color: var(--uk-text-muted); display: flex; gap: var(--uk-space-10); flex-wrap: wrap; align-items: center; }
 .stale { color: var(--uk-status-needs-text); font-weight: var(--uk-weight-semibold); }

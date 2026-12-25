@@ -94,7 +94,7 @@
         tone: n.bad ? "error" : "done",
         duration: 0,
         link: u ? { label: "View", href: u, target: "_blank" } : undefined,
-        onDismiss: (reason) => { if (reason === "close" || reason === "link") dismiss(n); },
+        onDismiss: (reason) => { if (reason === "close" || reason === "link") { hand.open(); dismiss(n); } },
       });
     }
     placeNotice();
@@ -1807,19 +1807,22 @@
     if (!more) {
       more = el("button", { type: "button", id: "headline-more", class: "uk-btn uk-btn--sm", "aria-expanded": "false", "aria-controls": "headline-all" }, "Show all");
       all = el("div", { id: "headline-all", hidden: "" });
-      const open = (on) => { all.hidden = !on; more.setAttribute("aria-expanded", String(on)); };
+      const shade = el("div", { id: "headline-shade", hidden: "" });
+      // Safari sends a tap's click only to something that listens for one.
+      shade.onclick = all.onclick = () => {};
+      const open = (on) => { all.hidden = shade.hidden = !on; more.setAttribute("aria-expanded", String(on)); hand.open(); };
       more.onclick = () => hand.own(() => open(all.hidden));
       document.addEventListener("click", (e) => { if (!all.hidden && !more.contains(e.target) && !picked) hand.own(() => open(false)); });
       document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !all.hidden) hand.own(() => open(false)); });
       h.before(more);
-      h.after(all);
+      h.after(shade, all);
     }
     if (all.textContent !== h.textContent) all.textContent = h.textContent;
     h.removeAttribute("data-cut");
     const cut = h.scrollHeight > h.clientHeight + 2 || h.scrollWidth > h.clientWidth + 2;
     more.hidden = !cut;
     h.toggleAttribute("data-cut", cut);
-    if (!cut) all.hidden = true;
+    if (!cut) all.hidden = $("#headline-shade").hidden = true;
   }
   /** Whether a row coming, going or moving would shift the list under the person. */
   function listInUse() {
@@ -1996,7 +1999,8 @@
       for (const b of document.querySelectorAll("button[data-state=armed]")) if (!isArmed(b)) disarm(b);
       if (!shownId && !narrow.matches && rowIds().length) moveTo(rowIds()[0]);
     });
-    hand.write("new rows", showLate);
+    if (bringIn) hand.own(showLate);
+    else hand.write("new rows", showLate);
     tick();
     for (const d of document.querySelectorAll("details.diff")) {
       if (!d._head || d._head === d.dataset.head) continue;
@@ -2008,6 +2012,7 @@
       const l = $("#inbox"), fresh = l && [...l.querySelectorAll(".uk-session")].find((r) => keysAdded(r, was));
       if (fresh) fresh.scrollIntoView({ block: "center" });
       if (fresh && document.activeElement === document.body) fresh.focus({ preventScroll: true });
+      hand.open();
     }
     posture = stance();
     const took = performance.now() - began, went = changed.size + (still ? 0 : fresh.filter((key) => !queued.has(key)).length);
