@@ -347,6 +347,8 @@ fn shell_step(wt: &Path, cmd: &str, record: &str) -> Option<String> {
     let mut c = Command::new(prog);
     c.args(&argv[1..]).current_dir(wt).stdin(Stdio::null());
     tool_env(&mut c);
+    // A repo's own command: what it asks GitHub can't be seen from here.
+    crate::records::github::note_asked();
     let (ok, out, err) = run_bounded(c, GIT_TIMEOUT);
     if ok {
         return None;
@@ -832,6 +834,7 @@ fn accept_on(
     .map_err(|e| format!("commit failed:\n{e}"))?;
     super::broker::room_for_push()?;
     still()?;
+    crate::records::github::note_asked();
     git(
         &wt.dir,
         &[

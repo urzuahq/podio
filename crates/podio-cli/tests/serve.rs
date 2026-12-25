@@ -4302,10 +4302,10 @@ fn a_question_row_leads_with_its_question_and_answers_through_the_cards_own_butt
         assert!(detail.contains(shown), "{shown}: {detail}");
     }
     let js = s.get("/page.js").text;
-    let press = &js[at(&js, "const press = (id, opt) => {")..];
+    let press = &js[at(&js, "function pressRow(p) {")..];
     assert!(
-        at(press, "pickButton(id, opt)") < at(press, "return armOption(opt)")
-            && at(press, "return armOption(opt)") < at(press, "act(b, true)"),
+        at(press, "t = p.target") < at(press, "return arm(opt)")
+            && at(press, "return arm(opt)") < at(press, "act(t)"),
         "a row's button arms first, then presses the card's own: {press}"
     );
     let pick = &js[at(&js, "function pickButton(")..at(&js, "function setupInbox()")];
@@ -4314,8 +4314,8 @@ fn a_question_row_leads_with_its_question_and_answers_through_the_cards_own_butt
         "a key never overrides: {pick}"
     );
     assert!(
-        js.contains("if (busy || signing || typing() || undoing() || engaged())"),
-        "a live reload waits out an undo window, a sign-in and a hand on the page: {js}"
+        js.contains("return hand.scrolled || undoing() || inUse(list)"),
+        "a live update waits out an undo window and a hand on the list: {js}"
     );
 }
 
@@ -4378,10 +4378,13 @@ fn the_inbox_keys_come_from_the_kit_and_e_clears_a_card_behind_an_undo() {
         "list.addEventListener(\"uk-undo\"",
         "for (const ev of [\"uk-remove\", \"uk-archive\"]) list.addEventListener(ev, (e) => e.preventDefault());",
         "list.addEventListener(\"uk-open\", (e) => openItem(e.detail.id));",
-        "if (gone[row.dataset.id]) { row.remove(); hid++; }",
     ] {
         assert!(glue.contains(shown), "{shown}: {glue}");
     }
+    assert!(
+        js.contains("if (gone[row.dataset.id]) { row.remove(); hid++; }"),
+        "{js}"
+    );
     assert!(
         js.contains("try { localStorage.setItem(CLEARED_KEY"),
         "{js}"
@@ -4401,8 +4404,8 @@ fn the_theme_radios_never_count_as_typing_and_notices_show_without_the_kit() {
     let s = e.serve();
     let js = s.get("/page.js").text;
     assert!(
-        js.contains("main input:not([type=radio]):not([type=checkbox])"),
-        "a radio's value is never typing, so the page still reloads itself: {js}"
+        js.contains("textarea, input:not([type=radio]):not([type=checkbox])"),
+        "a radio's value is never typing, so it never holds an update back: {js}"
     );
     assert!(
         js.contains("const kit = typeof box.show === \"function\"")
@@ -4842,7 +4845,7 @@ fn the_title_scope_label_and_headline_follow_the_scope_config() {
         "{html}"
     );
     assert!(
-        html.contains("<h1 class=\"headline\">Back at nine &lt;b&gt;sharp&lt;/b&gt;.</h1>"),
+        html.contains("<h1 class=\"headline\" title=\"Back at nine &lt;b&gt;sharp&lt;/b&gt;.\">Back at nine &lt;b&gt;sharp&lt;/b&gt;.</h1>"),
         "{html}"
     );
     assert!(html.contains("Updated <time"), "{html}");
@@ -6362,11 +6365,15 @@ fn merge_all_merges_the_ready_cards_in_the_listed_order() {
     let wrong = json!({"items": items, "card": bar["card"]});
     let r = s.post("/merge-batch", s.step_up(&mut a, "/merge-batch", &wrong));
     assert_eq!(r.status, 409, "a list the bar didn't show: {}", r.text);
+    assert_eq!(r.body["github_asked"], false, "{}", r.text);
 
     let twice = json!({"items": [bar["items"][0], bar["items"][0]], "card": "x"});
     let r = s.post("/merge-batch", s.step_up(&mut a, "/merge-batch", &twice));
     assert_eq!(r.status, 400, "{}", r.text);
 
+    for i in bar["items"].as_array().unwrap() {
+        assert_eq!(i[2], s.card_id(&format!("todo:{}", i[0])), "{bar}");
+    }
     let body = sent;
     step_up_refused(&s.post("/merge-batch", body.clone()), "batch, no step-up");
     let r = s.post("/merge-batch", s.step_up(&mut a, "/merge-batch", &body));
@@ -9708,6 +9715,67 @@ fn decision_of(e: &Env, id: i64) -> Value {
 fn assert_changed(r: &Resp) {
     assert_eq!(r.status, 409, "{}", r.text);
     assert!(r.text.contains("the card changed"), "{}", r.text);
+    assert_eq!(
+        r.body["github_asked"], false,
+        "nothing was sent: {}",
+        r.text
+    );
+}
+
+#[test]
+fn a_card_that_changes_after_its_approval_is_posted_is_said_and_stays_open() {
+    for (path, extra, via) in [
+        ("/merge", json!({}), "watch"),
+        ("/approve-merge", json!({"needs_approval": true}), "watch"),
+        (
+            "/approve-merge",
+            json!({"needs_approval": true}),
+            "auto-merge",
+        ),
+    ] {
+        let e = Env::new();
+        let stop = barrier(&e);
+        let cfg = base64_std(&format!("page:\n  merge: true\n  merge_via: {via}\n"));
+        fs::write(
+            e.dir.join("gh/contents.json"),
+            json!({"content": cfg}).to_string(),
+        )
+        .unwrap();
+        github_pr(&e, HEAD, "REVIEW_REQUIRED", false);
+        let id = merge_todo(&e, 7, HEAD, "standard", &extra);
+        let (s, mut a) = signed_in(&e);
+        let card = checked_card(&s, &format!("todo:{id}"));
+        let body = json!({"todo": id, "head": HEAD, "card": card["id"]});
+        let signed = s.step_up(&mut a, path, &body);
+        // Stops as the approval is posted: what comes after it is refused.
+        fs::copy(&stop, e.dir.join("gh/hook.api+-X")).unwrap();
+        let r = meanwhile(&e, &s, path, signed, |st| {
+            reword(st, Collection::Todos, id, "Merge something else");
+        });
+        assert_eq!(r.status, 200, "{path} {via}: {}", r.text);
+        assert_eq!(r.body["approved"], HEAD, "{path} {via}: {}", r.text);
+        assert!(r.body["merged"].is_null(), "{path} {via}: {}", r.text);
+        let warning = r.body["warning"].as_str().unwrap_or_default();
+        assert!(warning.contains("the card changed"), "{}", r.text);
+        let calls = e.gh_calls();
+        assert_eq!(calls.matches("event=APPROVE").count(), 1, "{calls}");
+        assert!(!calls.contains("pr merge"), "{calls}");
+    }
+}
+
+#[test]
+fn a_merge_github_refuses_after_an_approval_says_github_was_asked() {
+    let e = Env::new();
+    github_pr(&e, HEAD, "REVIEW_REQUIRED", false);
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+    let (s, mut a) = signed_in(&e);
+    checked_card(&s, &format!("todo:{id}"));
+    e.fail("merge", true);
+    let body = merge_body(&s, id, HEAD, false);
+    let r = s.post("/merge", s.step_up(&mut a, "/merge", &body));
+    assert!(r.status >= 400, "{}", r.text);
+    assert_eq!(r.body["github_asked"], true, "{}", r.text);
+    assert_eq!(e.gh_calls().matches("event=APPROVE").count(), 1);
 }
 
 #[test]

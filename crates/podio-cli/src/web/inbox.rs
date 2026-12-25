@@ -779,11 +779,11 @@ mod tests {
     fn a_phone_holds_a_risky_button_after_its_two_taps_and_never_instead_of_them() {
         let js = super::super::render::JS;
         for needle in [
-            "b.dataset.risky && phone.matches && !held",
-            "document.querySelectorAll(\"button.act[data-risky]\")",
+            "if (heldOnPhone(b)) return notice(",
+            "root.querySelectorAll(\"button.act[data-risky]\")",
             "document.createElement(\"uk-hold-button\")",
             "document.addEventListener(\"uk-hold\"",
-            "act(b, false, true)",
+            "const p = hand.held(b), was = p || hand.read(b);",
         ] {
             assert!(js.contains(needle), "{needle}");
         }
@@ -798,10 +798,10 @@ mod tests {
             !js.contains("delete b.dataset.confirm"),
             "the first tap stays"
         );
-        let at = js.find("async function act(").unwrap();
-        let gate = js.find("b.dataset.risky && phone.matches").unwrap();
+        let gate = js.find("if (heldOnPhone(b)) return notice(").unwrap();
+        let at = gate + js[gate..].find("act(p);").unwrap();
         let post = at + js[at..].find("await post(path, body)").unwrap();
-        assert!(at < gate && gate < post, "the hold gates before a post");
+        assert!(gate < at && at < post, "the hold gates before a post");
     }
 
     #[test]
@@ -809,9 +809,14 @@ mod tests {
         let js = super::super::render::JS;
         assert!(js.contains("list.compare = "));
         assert!(!js.contains("list.regroup = "), "the kit isn't patched");
-        let held = js.find("if (e.repeat) return;").unwrap();
-        let press = held + js[held..].find("b.click();").unwrap();
-        assert!(press - held < 700, "checked in the number-key handler");
+        let held = js
+            .find("if (isAction(el) && e.repeat) { heardAt = now(); return stop(e); }")
+            .unwrap();
+        let press = held
+            + js[held..]
+                .find("begin(\"key\", el, { key, code: e.code });")
+                .unwrap();
+        assert!(press - held < 250, "a repeat begins no press");
     }
 
     #[test]

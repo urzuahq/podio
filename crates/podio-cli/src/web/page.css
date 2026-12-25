@@ -1,11 +1,25 @@
 html { -webkit-text-size-adjust: 100%; }
+/* The page keeps its own place over an update; a browser that also does would move it twice. */
+html, .detail { overflow-anchor: none; }
+/* A list that grows past the screen doesn't shift the page sideways. */
+html { scrollbar-gutter: stable; }
 body { margin: 0; font-size: var(--uk-text-15); line-height: var(--uk-leading-ui); }
 main { max-width: var(--uk-size-column); margin: 0 auto; padding: var(--uk-space-20) var(--uk-space-16) 64px; }
 a { color: var(--uk-accent-text); text-decoration: none; }
 a:hover { text-decoration: underline; }
 header { margin-bottom: var(--uk-space-20); }
 .scope { font-size: var(--uk-text-13); font-weight: var(--uk-weight-semibold); letter-spacing: var(--uk-tracking-caps); text-transform: uppercase; color: var(--uk-text-muted); }
-.headline { font-size: var(--uk-text-20); line-height: 1.3; font-weight: var(--uk-weight-semibold); letter-spacing: var(--uk-tracking-display); margin: var(--uk-space-4) 0 var(--uk-space-8); text-wrap: balance; }
+.headline { font-size: var(--uk-text-20); line-height: 1.3; font-weight: var(--uk-weight-semibold); letter-spacing: var(--uk-tracking-display); margin: var(--uk-space-4) 0 var(--uk-space-8); }
+/* Its words change with the counts and by hand: it keeps its height, and the rest is in its title. */
+.headline { height: 1.3em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+header { position: relative; }
+/* It stands in the headline's own lines, which leave it room. */
+#headline-more { position: absolute; right: 0; max-height: 2.6em; }
+.headline[data-cut] { padding-right: 6rem; }
+#headline-more[hidden], #headline-all[hidden], #headline-shade[hidden] { display: none; }
+/* A press beside the open headline closes it and reaches nothing under it. */
+#headline-shade { position: fixed; inset: 0; z-index: var(--uk-z-overlay); }
+#headline-all { position: absolute; inset-inline: 0; z-index: var(--uk-z-overlay); padding: var(--uk-space-12); font-size: var(--uk-text-17); line-height: 1.4; overflow-wrap: anywhere; background: var(--uk-bg-surface); border: var(--uk-line-hairline) solid var(--uk-border-default); border-radius: var(--uk-radius-md); box-shadow: var(--uk-shadow-1); }
 .meta { font-size: var(--uk-text-13); color: var(--uk-text-muted); display: flex; gap: var(--uk-space-10); flex-wrap: wrap; align-items: center; }
 .stale { color: var(--uk-status-needs-text); font-weight: var(--uk-weight-semibold); }
 .error { color: var(--uk-status-error-text); font-weight: var(--uk-weight-semibold); }
@@ -36,6 +50,8 @@ div.record p, div.record ul { margin: var(--uk-space-4) 0; }
 /* An action is read whole before it is pressed: a long one takes more lines and is never cut. */
 .act, .row-act { max-width: 100%; padding-block: var(--uk-space-6); line-height: 1.3; white-space: normal; overflow-wrap: anywhere; text-align: center; }
 #inbox .row-act { max-width: 10rem; }
+/* What a button says for a while stands in for its own words, also to a screen reader. */
+button[data-said] :is(.uk-btn__label, .uk-option__label) { display: none; }
 details.free { width: 100%; }
 details.free uk-textarea { margin: var(--uk-space-6) 0; }
 .title { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--uk-space-4) 0; }
@@ -51,6 +67,14 @@ ul.files { margin: var(--uk-space-4) 0; padding-left: var(--uk-space-20); }
 .cmd { display: flex; gap: var(--uk-space-8); align-items: flex-start; }
 .cmd .uk-codeblock { flex: 1; min-width: 0; }
 details.by-hand { margin: var(--uk-space-8) 0; }
+/* The diff loads after its fold is opened, and a button says "Copied" for a moment: room is kept. */
+.diffbox { height: min(32em, 60vh); overflow: auto; }
+.diffbox .diff { max-height: none; }
+.uk-btn[data-copy] { min-width: 11ch; }
+.uk-tabset__count { display: inline-block; min-width: 2ch; text-align: center; }
+/* Notices and the undo bar lie over the page. */
+#notices { position: fixed; }
+.uk-session-list__undo { position: fixed; bottom: calc(var(--uk-toast-offset, 0px) + var(--uk-space-16)); left: 50%; transform: translateX(-50%); z-index: var(--uk-z-overlay); max-width: calc(100vw - var(--uk-space-32)); }
 .offscreen { position: fixed; opacity: 0; }
 pre.diff { max-height: 32em; }
 pre.diff.long:not(.all) { max-height: 28em; overflow-y: hidden; }
@@ -134,7 +158,7 @@ details.settings ul { list-style: none; padding: 0; margin: var(--uk-space-6) 0;
 @media (max-width: 480px) {
   main { padding: var(--uk-space-10) var(--uk-space-12) 48px; }
   header { margin-bottom: var(--uk-space-10); }
-  .headline { font-size: var(--uk-text-17); margin: 0 0 var(--uk-space-4); }
+  .headline { font-size: var(--uk-text-17); margin: 0 0 var(--uk-space-4); height: 2.6em; white-space: normal; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
   .meta { gap: var(--uk-space-4) var(--uk-space-8); }
   .auth { margin-top: var(--uk-space-6); }
   section { margin-top: var(--uk-space-16); }
@@ -165,7 +189,7 @@ uk-session-list:not(:defined) .uk-section__more { display: none; }
 .views a { display: flex; align-items: center; justify-content: center; gap: var(--uk-space-6); min-height: var(--uk-size-touch); padding: 0 var(--uk-space-12); color: var(--uk-text-muted); font-size: var(--uk-text-14); }
 .views a:hover { text-decoration: none; color: var(--uk-text-primary); }
 .views a[aria-current] { color: var(--uk-text-primary); font-weight: var(--uk-weight-semibold); box-shadow: inset 0 calc(var(--uk-space-2) * -1) 0 var(--uk-accent-base); }
-.views b { font-weight: var(--uk-weight-semibold); }
+.views b { font-weight: var(--uk-weight-semibold); min-width: 2ch; text-align: right; font-variant-numeric: tabular-nums; }
 .views b[data-some] { color: var(--uk-status-needs-text); }
 /* The tab names the queue and counts it, so the list doesn't say either again. */
 main[data-view] #view-needs h2, main[data-view] uk-count-header, main[data-view] #attn-badge { display: none; }
@@ -185,10 +209,27 @@ main:is([data-view=decisions], [data-view=prs], [data-view=todo]) .uk-section__c
 #inbox .uk-session__meta { grid-area: 3 / 2 / 4 / -1; flex-wrap: wrap; font-size: var(--uk-text-12); color: var(--uk-text-muted); }
 #inbox .uk-session__more, #inbox .uk-session__digit { display: none; }
 #inbox .row-act { grid-area: 1 / 3 / 3 / 4; }
-#inbox .uk-session[data-acted] { opacity: 0.5; }
+#inbox .uk-session:is([data-acted], [data-gone]) { opacity: 0.5; }
 .detail { background: var(--uk-bg-surface); }
+/* Over the list, taking no room in it. */
+.new-rows { position: sticky; top: var(--uk-space-8); z-index: var(--uk-z-raised); height: 0; display: flex; justify-content: center; }
+.new-rows .uk-btn { flex: none; align-self: flex-start; border-radius: var(--uk-radius-full); box-shadow: var(--uk-shadow-1); }
+.new-rows .uk-btn[hidden] { display: none; }
+.uk-session:is([data-gone], [data-acted]) .row-act { visibility: hidden; }
+.detail-item[data-gone] > * { opacity: 0.6; }
+/* A newer version waits until the person is done with this one. */
+.uk-session[data-newer] .uk-session__glyph { border-radius: var(--uk-radius-full); box-shadow: 0 0 0 var(--uk-space-2) var(--uk-accent-base); }
+.detail__pos[data-gone] { color: var(--uk-text-primary); font-weight: var(--uk-weight-semibold); }
+/* The script marks these: a `:has()` here made every layout with 300 cards read the whole list. */
+#view-needs > section[data-none] > .for-you-bar, .inbox[data-none] { display: none; }
+.page-note { position: fixed; top: calc(var(--uk-size-touch) + var(--uk-space-16)); right: var(--uk-space-16); z-index: var(--uk-z-overlay); display: grid; gap: var(--uk-space-8); justify-items: end; }
+.page-note[data-at=bottom] { top: auto; bottom: calc(var(--uk-toast-offset, 0px) + var(--uk-space-16)); }
+.page-note > span { padding: var(--uk-space-6) var(--uk-space-12); font-size: var(--uk-text-13); background: var(--uk-bg-surface); border: var(--uk-line-hairline) solid var(--uk-border-default); border-radius: var(--uk-radius-md); box-shadow: var(--uk-shadow-1); }
+.page-note > span[hidden] { display: none; }
+#live { pointer-events: none; }
 .detail__bar { display: flex; align-items: center; gap: var(--uk-space-8); }
-.detail__pos { margin-right: auto; }
+/* Its words change with every update: two lines fit beside the buttons, so the bar never grows. */
+.detail__pos { margin-right: auto; min-width: 0; line-height: 1.2; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
 .detail .card { border: 0; box-shadow: none; border-radius: 0; margin: 0; background: none; }
 .detail .title { font-size: var(--uk-text-17); }
 .kind:empty { display: none; }
@@ -197,6 +238,7 @@ main:is([data-view=decisions], [data-view=prs], [data-view=todo]) .uk-section__c
 main:not([data-view]) .detail__bar { display: none; }
 @media (min-width: 900px) {
   main { max-width: 1240px; }
+  .new-rows { top: calc(var(--uk-size-touch) + var(--uk-space-8)); }
   .inbox { display: grid; grid-template-columns: minmax(22rem, 2fr) minmax(0, 3fr); gap: var(--uk-space-16); align-items: start; }
   .detail { position: sticky; top: calc(var(--uk-size-touch) + var(--uk-space-16)); max-height: calc(100vh - var(--uk-size-touch) - var(--uk-space-32)); overflow: auto; border: var(--uk-line-hairline) solid var(--uk-border-default); border-radius: var(--uk-radius-md); margin: 0; }
   .detail__bar { position: sticky; top: 0; padding: var(--uk-space-8) var(--uk-space-16); background: var(--uk-bg-surface); border-bottom: var(--uk-line-hairline) solid var(--uk-border-default); z-index: var(--uk-z-raised); }
@@ -212,7 +254,7 @@ main:not([data-view]) .detail__bar { display: none; }
   .views { position: fixed; inset: auto 0 0; gap: 0; margin: 0; padding-bottom: env(safe-area-inset-bottom); border-bottom: 0; border-top: var(--uk-line-hairline) solid var(--uk-border-default); }
   .views a { flex: 1; flex-direction: column; gap: 0; padding: var(--uk-space-6) 0; font-size: var(--uk-text-12); }
   .views a[aria-current] { box-shadow: inset 0 var(--uk-space-2) 0 var(--uk-accent-base); }
-  .views b { font-size: var(--uk-text-15); line-height: 1.2; }
+  .views b { font-size: var(--uk-text-15); line-height: 1.2; text-align: center; }
   body { --uk-toast-offset: calc(var(--uk-size-touch) + var(--uk-space-12)); }
   #keys, .for-you-bar > .muted { display: none; }
   .for-you-bar { margin: 0; }

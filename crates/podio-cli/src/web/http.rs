@@ -552,10 +552,11 @@ fn handle(app: &App, method: &Method, path: &str, h: &HeaderMap, body: &[u8]) ->
         };
         let acting = broker::acting(env.clone());
         let body = with_card(body, card);
-        let (status, out) = match path {
+        let (did, asked) = crate::records::github::asked_during(|| match path {
             "/answer" => actions::answer(app, &login, &body, None, "none"),
             _ => actions::todo(app, &login, &body, "none"),
-        };
+        });
+        let (status, out) = with_asked(did, asked);
         eprintln!("podio serve: {path} by {login} (no session): {status}");
         if matches!(status, 200 | 202) {
             envelope::record(app, &login, &env);
@@ -705,7 +706,9 @@ fn handle(app: &App, method: &Method, path: &str, h: &HeaderMap, body: &[u8]) ->
         prf: prf.as_ref(),
         now,
     };
-    let (status, out) = super::github_app::acting(app, path, &caller, act);
+    let (did, asked) =
+        crate::records::github::asked_during(|| super::github_app::acting(app, path, &caller, act));
+    let (status, out) = with_asked(did, asked);
     eprintln!("podio serve: {path} by {login}: {status}");
     if matches!(status, 200 | 202) {
         envelope::record(app, &login, &env);
@@ -718,6 +721,17 @@ fn handle(app: &App, method: &Method, path: &str, h: &HeaderMap, body: &[u8]) ->
         ));
     }
     reply(status, &out)
+}
+
+/// A refused or failed action, with whether GitHub may have been asked to change anything before it
+/// stopped (`github_asked`), which its error alone doesn't say.
+fn with_asked((status, mut out): (u16, Value), asked: bool) -> (u16, Value) {
+    if status >= 400 {
+        if let Some(o) = out.as_object_mut() {
+            o.insert("github_asked".into(), json!(asked));
+        }
+    }
+    (status, out)
 }
 
 /// Whether the gate card this approval names shows changes requested. Its button's words say so, and

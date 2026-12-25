@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::process::{Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -342,6 +343,61 @@ thread_local! {
     static PERSON: std::cell::RefCell<Option<Person>> = const { std::cell::RefCell::new(None) };
 }
 
+thread_local! {
+    /// Whether this thread asked GitHub to change something; None while nothing watches it.
+    static ASKED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// What threads nobody watches asked of GitHub: an action's helper thread can't be told from the
+/// merge watch, so each counts against every action running meanwhile.
+static UNWATCHED: AtomicU64 = AtomicU64::new(0);
+
+/// Puts back what [`asked_during`] found on this thread, however `f` ended, so a panic leaves no
+/// thread watched; a watch around it keeps what was asked inside.
+struct Watch(Option<bool>);
+
+impl Watch {
+    fn start() -> Self {
+        Watch(ASKED.replace(Some(false)))
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        let inner = ASKED.get() == Some(true);
+        ASKED.set(self.0.map(|outer| outer || inner));
+    }
+}
+
+/// Whether GitHub may have been asked to change anything while `f` ran. False only when it wasn't:
+/// no `gh` write started, no push was about to, and no repo's own command ran, on this thread or
+/// on one that isn't another watched action's.
+pub(crate) fn asked_during<T>(f: impl FnOnce() -> T) -> (T, bool) {
+    asked_beside(&UNWATCHED, f)
+}
+
+fn asked_beside<T>(unwatched: &AtomicU64, f: impl FnOnce() -> T) -> (T, bool) {
+    let before = unwatched.load(Ordering::SeqCst);
+    let watch = Watch::start();
+    let r = f();
+    let mine = ASKED.get() == Some(true);
+    drop(watch);
+    (r, mine || unwatched.load(Ordering::SeqCst) != before)
+}
+
+/// Called before anything that asks, or may ask, GitHub to change something.
+pub(crate) fn note_asked() {
+    note_asked_in(&UNWATCHED);
+}
+
+fn note_asked_in(unwatched: &AtomicU64) {
+    if ASKED.get().is_some() {
+        ASKED.set(Some(true));
+    } else {
+        unwatched.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
 /// This thread's `gh` writes run on a person's own token until this is dropped.
 #[derive(Debug)]
 pub(crate) struct AsPerson(());
@@ -487,6 +543,9 @@ fn gh_run(
         }
     }
     let run = || {
+        if write {
+            note_asked();
+        }
         super::usage::count(args);
         let mut cmd = Command::new("gh");
         cmd.args(args);
@@ -1098,6 +1157,62 @@ pub(super) fn parse_merge(v: &str, probe: &Probe) -> Res<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn github_counts_as_asked_whatever_thread_an_action_asks_on() {
+        let helper = || std::thread::scope(|s| s.spawn(note_asked).join().unwrap());
+        assert!(asked_during(helper).1, "a thread the action started");
+        let check = || crate::records::card::run_check(std::path::Path::new("/"), "true");
+        assert!(asked_during(check).1, "a repo's own command");
+    }
+
+    #[test]
+    fn only_an_unwatched_thread_counts_against_an_action_beside_it() {
+        let own = AtomicU64::new(0);
+        let beside = |f: &(dyn Fn() + Sync)| {
+            asked_beside(&own, || {
+                std::thread::scope(|s| s.spawn(f).join().unwrap());
+            })
+            .1
+        };
+        let watched = || assert!(asked_beside(&own, || note_asked_in(&own)).1);
+        assert!(!beside(&watched), "another watched action");
+        assert!(beside(&|| note_asked_in(&own)), "a thread nobody watches");
+        assert!(!beside(&|| ()), "only while it happens");
+    }
+
+    #[test]
+    fn what_an_inner_watch_saw_counts_for_the_outer_one() {
+        let own = AtomicU64::new(0);
+        let ask = || note_asked_in(&own);
+        let (inner, outer) = asked_beside(&own, || asked_beside(&own, ask).1);
+        assert!(inner && outer);
+        let (inner, outer) = asked_beside(&own, || {
+            ask();
+            asked_beside(&own, || ()).1
+        });
+        assert!(!inner && outer, "what came before the inner one");
+        assert!(!asked_beside(&own, || asked_beside(&own, || ())).1);
+        assert_eq!(own.load(Ordering::SeqCst), 0, "all on a watched thread");
+    }
+
+    #[test]
+    fn a_panic_leaves_the_thread_unwatched_and_an_outer_watch_told() {
+        let own = AtomicU64::new(0);
+        let falls = || {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                asked_beside(&own, || {
+                    note_asked_in(&own);
+                    panic!("the action fell over");
+                })
+            }));
+        };
+        falls();
+        assert_eq!(ASKED.get(), None);
+        note_asked_in(&own);
+        assert_eq!(own.load(Ordering::SeqCst), 1, "an unwatched thread again");
+        assert!(asked_beside(&own, falls).1);
+    }
 
     #[test]
     fn a_write_never_runs_on_the_read_token() {
