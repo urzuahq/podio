@@ -202,8 +202,7 @@ impl Given {
             },
             tapped_at: field("tapped_at")
                 .or_else(|| field("approved_at"))
-                .or_else(|| field("at"))
-                .unwrap_or_else(now),
+                .or_else(|| field("at"))?,
         })
     }
 
@@ -249,8 +248,8 @@ fn start_again(app: &App, id: &str, entry: &Value, why: &str) -> Value {
 
 /// What a kept entry was given for, while that is still what the task has.
 fn kept_still(app: &App, entry: &Value, mt: &MergeTodo) -> Result<Given, String> {
-    let kept = Given::of(entry)
-        .ok_or("it was kept before podio noted the PR and class it was for; confirm it again")?;
+    let kept =
+        Given::of(entry).ok_or("it doesn't say all it was given for, or when; confirm it again")?;
     if !super::broker::sealed(&app.scope, &py_str(mt.t.get("id")), entry) {
         return Err("the page didn't sign what it was given for; confirm it again".into());
     }
@@ -826,6 +825,10 @@ fn merge_todo_now(
         if past_red.is_some() {
             p["red"] = json!(done.past_red);
         }
+        let asked = done.req.asked_changes();
+        if !asked.is_empty() {
+            p["changes_by"] = json!(asked);
+        }
         auth.put(&mut p);
         log_event(app, login, "merge.override", &mt.url, &p);
     }
@@ -878,7 +881,10 @@ fn merge_todo_now(
             quote_all(&past)
         ))
     } else {
-        (over && !unmet.is_empty()).then(|| format!("overriding: {}{first}", quote_all(&unmet)))
+        (over && !unmet.is_empty()).then(|| {
+            let past = done.req.by_name(unmet);
+            format!("overriding: {}{first}", quote_all(&past))
+        })
     };
     settle_merged(app, tap, login, &mt, p, overriding.as_deref(), auth)
 }
@@ -3748,6 +3754,17 @@ pub(super) fn refresh_gates(app: &App, id: &str, url: &str, head: &str) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_kept_entry_with_no_time_says_nothing_it_was_given_for() {
+        let mut e = json!({"url": "u", "head": "h", "class": "standard", "clears": []});
+        assert!(Given::of(&e).is_none());
+        e["at"] = json!("2026-12-24T00:00:00+00:00");
+        assert_eq!(
+            Given::of(&e).unwrap().tapped_at,
+            "2026-12-24T00:00:00+00:00"
+        );
+    }
 
     const H: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 

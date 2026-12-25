@@ -393,6 +393,12 @@ fn set_setting(
         if p.value != Some(&now) {
             return Err(NotSet::Changed(now));
         }
+        if scope.is_none() && scopes.get(p.scope).is_some_and(|s| s.get(key).is_some()) {
+            let beneath = setting_in(&machine, &scopes, key, None);
+            if p.machine != Some(&beneath) {
+                return Err(NotSet::ChangedBeneath(beneath));
+            }
+        }
     }
     let old = setting_in(&machine, &scopes, key, scope);
     if !tightens(key, &old, &new) && passkeys()? > 0 && !has_session {
@@ -557,12 +563,16 @@ pub(crate) struct Shown<'a> {
     pub scope: &'a str,
     /// None when the page didn't say.
     pub value: Option<&'a Value>,
+    /// The machine's value beside it, which the scope's own hides.
+    pub machine: Option<&'a Value>,
 }
 
 /// Why a setting wasn't stored.
 pub(crate) enum NotSet {
     /// It isn't what the page showed any more; its value now.
     Changed(Value),
+    /// The same for the machine's value, which the scope's own hides.
+    ChangedBeneath(Value),
     Refused(String),
 }
 
@@ -607,6 +617,15 @@ pub(crate) fn page_loosens(key: &str, value: &Value, scope: Option<&str>) -> boo
 pub(crate) fn effective(scope: Option<&str>) -> Value {
     let (machine, scopes) = security_doc().unwrap_or_default();
     settings_of(&machine, &scopes, scope)
+}
+
+/// The machine's value of each setting `scope` has its own value for, which hides it.
+pub(crate) fn hidden(scope: &str) -> Value {
+    let (machine, scopes) = security_doc().unwrap_or_default();
+    let own = |k: &str| scopes.get(scope).is_some_and(|s| s.get(k).is_some());
+    let value = |k: &str| (k.to_string(), setting_in(&machine, &scopes, k, None));
+    let keys = SETTINGS.iter().map(|(k, _, _)| *k).filter(|k| own(k));
+    Value::Object(keys.map(value).collect())
 }
 
 /// `page_auth` for a scope as the page enforces it: the value set for the scope or the machine;
@@ -747,7 +766,7 @@ pub(super) fn run(ctx: &Ctx, a: &Args) -> std::result::Result<(), Exit> {
     }
     let (old, new) = set_setting(key, value, scope, false, None).map_err(|e| match e {
         NotSet::Refused(e) => e,
-        NotSet::Changed(now) => format!("{key} is {} now", py(&now)),
+        NotSet::Changed(now) | NotSet::ChangedBeneath(now) => format!("{key} is {} now", py(&now)),
     })?;
     if old != new {
         log_change(ctx, key, &old, &new, scope);

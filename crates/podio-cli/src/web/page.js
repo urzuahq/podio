@@ -725,7 +725,7 @@
     decision_merge_asks: ["refuse", "warn", "allow"], github_reads: ["user", "app"],
   };
   async function setSetting(key, value, scopeOnly) {
-    const body = { key, value, from: ((me && me.security) || {})[key], scope_only: scopeOnly };
+    const body = { key, value, from: ((me && me.security) || {})[key], from_machine: ((me && me.security_machine) || {})[key], scope_only: scopeOnly };
     let r = await post("/security/set", body);
     if (r.status === 401 && r.out.auth === "required" && (await signIn())) r = await post("/security/set", body);
     if (r.status === 401 && r.out.auth === "step_up_required") {
@@ -738,7 +738,8 @@
     return whoami();
   }
   function settingsPanel() {
-    const sec = (me && me.security) || {};
+    const sec = (me && me.security) || {}, whole = (me && me.security_machine) || {};
+    const beside = (li, k) => { if (k in whole) li.appendChild(el("span", { class: "muted" }, " this scope's own; the whole machine's is " + ([].concat(whole[k]).join(",") || "not set"))); };
     const d = el("details", { class: "uk-disclosure settings", "data-key": "settings" });
     d.appendChild(summary("Security settings"));
     const only = el("input", { type: "checkbox", class: "uk-checkbox__input" });
@@ -750,6 +751,7 @@
       sel.addEventListener("change", () => setSetting(k, sel.value, only.checked));
       const li = el("li", {}, k + " ");
       li.appendChild(sel);
+      beside(li, k);
       ul.appendChild(li);
     }
     for (const k of ["page_auth_actions", "gates_off", "github_read_token_cmd"]) {
@@ -758,6 +760,7 @@
       inp.addEventListener("change", () => setSetting(k, inp.value, only.checked));
       const li = el("li", {}, k + " ");
       li.appendChild(inp);
+      beside(li, k);
       ul.appendChild(li);
     }
     d.appendChild(ul);

@@ -298,9 +298,14 @@ impl Req {
         red.iter().cloned().chain(rest).collect()
     }
 
+    /// Who asked for changes.
+    pub(super) fn asked_changes(&self) -> Vec<&str> {
+        self.requests.iter().map(|r| r.login.as_str()).collect()
+    }
+
     /// `what` with each request for changes said by who asked, not only that someone did.
     pub(super) fn by_name(&self, what: Vec<String>) -> Vec<String> {
-        let by: Vec<&str> = self.requests.iter().map(|r| r.login.as_str()).collect();
+        let by = self.asked_changes();
         what.into_iter()
             .map(|w| {
                 if !by.is_empty() && (w == CHANGES || w == "changes requested") {

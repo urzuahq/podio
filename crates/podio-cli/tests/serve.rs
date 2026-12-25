@@ -501,7 +501,9 @@ impl Server {
         let key = body["key"].as_str().unwrap_or_default().to_string();
         let rule = key.starts_with("approvals.allow.");
         if path == "/security/set" && !rule && body.get("from").is_none() {
-            body["from"] = self.get("/whoami").body["security"][&key].clone();
+            let me = self.get("/whoami").body;
+            body["from"] = me["security"][&key].clone();
+            body["from_machine"] = me["security_machine"][&key].clone();
         }
         body
     }
@@ -5375,7 +5377,7 @@ fn override_merges_with_admin_only_for_a_class_no_person_needs() {
     assert!(todo_of(&e, guarded)["notes"][0]["text"]
         .as_str()
         .unwrap()
-        .contains("overriding: \"review (changes requested)\""));
+        .contains("overriding: \"changes requested by a reviewer\""));
 }
 
 #[test]
@@ -12865,6 +12867,68 @@ fn a_setting_changes_only_from_the_value_the_page_showed() {
     assert_eq!(r.status, 409, "{}", r.text);
     assert!(r.text.contains("reload the page"), "{}", r.text);
     assert_eq!(security_file(&e)["machine"]["bypass_warning"], "warn");
+}
+
+#[test]
+fn a_machine_wide_change_past_the_scopes_own_needs_the_machine_value_the_page_showed() {
+    let e = Env::new();
+    let (s, _a) = signed_in(&e);
+    let url = format!("{}/security/set", s.base);
+    let own = json!({"key": "bypass_warning", "value": "warn", "from": "info", "scope_only": true});
+    let r = s.post_at(&url, own);
+    assert_eq!(r.status, 200, "{}", r.text);
+    let me = s.get("/whoami").body;
+    assert_eq!(me["security"]["bypass_warning"], "warn", "{me}");
+    assert_eq!(
+        me["security_machine"],
+        json!({"bypass_warning": "info"}),
+        "{me}"
+    );
+    e.ok("central", &["security", "set", "bypass_warning", "warn"]);
+    let mut body = json!({"key": "bypass_warning", "value": "warn", "from": "warn"});
+    let stored = security_file(&e);
+    for shown in [Value::Null, json!("info")] {
+        body["from_machine"] = shown;
+        let r = s.post_at(&url, body.clone());
+        assert_eq!(r.status, 409, "{}", r.text);
+        assert!(r.text.contains("for the whole machine"), "{}", r.text);
+        assert_eq!(r.body["now"], "warn", "{}", r.text);
+    }
+    assert_eq!(security_file(&e), stored);
+    body["from_machine"] = json!("warn");
+    let r = s.post_at(&url, body);
+    assert_eq!(r.status, 200, "{}", r.text);
+}
+
+#[test]
+fn an_override_past_a_request_for_changes_records_who_asked() {
+    let e = Env::new();
+    github_pr(&e, HEAD, "CHANGES_REQUESTED", true);
+    opinions(
+        &e,
+        "CHANGES_REQUESTED",
+        &[opinion("other", "User", "CHANGES_REQUESTED")],
+    );
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+    let (s, mut a) = signed_in(&e);
+    checked_card(&s, &format!("todo:{id}"));
+    let mut body = merge_body(&s, id, HEAD, true);
+    body["override_unmet"] = json!([
+        "review (changes requested)",
+        "your approval",
+        "changes requested by other [PRR_other]"
+    ]);
+    let r = s.post("/merge", s.step_up(&mut a, "/merge", &body));
+    assert_eq!(r.status, 200, "{}", r.text);
+    let ev = e.store().events(Some("merge.override"), 0).unwrap();
+    assert_eq!(
+        ev[0].payload["changes_by"],
+        json!(["other"]),
+        "{:?}",
+        ev[0].payload
+    );
+    let notes = todo_of(&e, id)["notes"].to_string();
+    assert!(notes.contains("changes requested by other"), "{notes}");
 }
 
 /// Makes the one query for every PR answer for the reviews with `reviews`.
