@@ -244,10 +244,12 @@ const podioHand = (() => {
     return noted(() => scope(() => keepPlace(run, aimed)));
   };
 
-  // The buttons as they were before the page last changed one, for a press made too soon after it.
+  // The buttons as they were before each change of the last moments, for a press made too soon after
+  // one. `kept` are those that no change touched.
   let last = { at: -SEE_MS, was: [], kept: new Set() };
   const shown = () => (page ? controls().filter((x) => x.el.matches(page.actions)).map((x) => ({ r: x.r, is: read(x.el) })) : []);
   const does = (p) => JSON.stringify([p.data, p.card, p.disabled, p.target && p.target.data]);
+  const recent = (step) => now() - step.at < SEE_MS;
   let noting = false;
   function noted(run) {
     // One change made of others is one to the eye.
@@ -260,11 +262,13 @@ const podioHand = (() => {
     const asWas = (x) => is.some((y) => y.is.el === x.is.el && does(x.is) === does(y.is) && Math.abs(x.r.top - y.r.top) < 1 && Math.abs(x.r.left - y.r.left) < 1);
     const kept = new Set(was.filter(asWas).map((x) => x.is.el));
     if (kept.size === was.length && kept.size === is.length) return out;
-    // One change soon after another: the eye still has what was there before the first.
-    const more = now() - last.at < SEE_MS;
-    last = { at: now(), was: more ? last.was : was, kept: more ? new Set([...kept].filter((e) => last.kept.has(e))) : kept };
-    const mine = last;
-    drawn(() => { mine.at = now(); });
+    // One change soon after another: the eye may have what was there before either. What was never
+    // drawn it hasn't, so there is at most one of these to a frame.
+    const more = now() - last.at < SEE_MS, before = last.was.filter(recent), step = before.at(-1);
+    const mine = step && !step.drawn ? step : { all: was, drawn: false };
+    const change = last = { at: now(), was: mine === step ? before : [...before, mine], kept: more ? new Set([...kept].filter((e) => last.kept.has(e))) : kept };
+    mine.at = change.at;
+    drawn(() => { change.at = mine.at = now(); mine.drawn = true; });
     return out;
   }
   /** Whether a press on `el` was aimed at something else, which was there until a moment ago. */
@@ -272,11 +276,13 @@ const podioHand = (() => {
     if (isAction(el) && hushed()) return true;
     if (isAction(el) && opened && opened.on !== el && point && now() - opened.at < SEE_MS && Math.hypot(point.x - opened.x, point.y - opened.y) <= SAME) return true;
     if (now() - last.at >= SEE_MS) return false;
-    const old = last.was.find((x) => (point ? point.x >= x.r.left && point.x <= x.r.right && point.y >= x.r.top && point.y <= x.r.bottom : x.is.el === el));
+    const there = (all) => all.find((x) => (point ? point.x >= x.r.left && point.x <= x.r.right && point.y >= x.r.top && point.y <= x.r.bottom : x.is.el === el));
     const on = isAction(el) ? el : null;
     if (on && last.kept.has(on)) return false;
-    if (!old || !on) return !!old !== !!on;
-    return old.is.el !== on || does(old.is) !== does(read(on));
+    return last.was.filter(recent).some(({ all }) => {
+      const old = there(all);
+      return old && on ? old.is.el !== on || does(old.is) !== does(read(on)) : !!old !== !!on;
+    });
   }
 
   /** Runs a change with what the person is looking at kept where it is on the screen. */

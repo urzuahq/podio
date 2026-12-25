@@ -713,6 +713,14 @@ const twice = `async (first, ms, touch, changes) => {
   await sleep(400);
   return { ...hit, one, two, opened, sent: __posts.length, armed: document.querySelectorAll("[data-state=armed]").length, says: document.querySelector("#notices").textContent };
 }`;
+/** Runs in the page: what `twiceAt` and the cases with it look at. `rows` are the row buttons on the
+ * screen, and `swap` a spot where one of `then` was that another has `now`, and had `before`. */
+const rowTools = `window.__rows = () => [...document.querySelectorAll(".row-act")].map((e) => ({ e, id: e.closest(".uk-session").dataset.id.split("@")[0], r: e.getBoundingClientRect() })).filter((x) => x.r.height && x.r.top > 70 && x.r.bottom < innerHeight - 90);
+  window.__swap = (then, now, before) => { for (const n of now) for (const o of then) { const t = Math.max(n.r.top, o.r.top), b = Math.min(n.r.bottom, o.r.bottom), l = Math.max(n.r.left, o.r.left), r = Math.min(n.r.right, o.r.right), x = (l + r) / 2, y = (t + b) / 2; const back = !before || before.some((x) => x.id === n.id && Math.abs(x.r.top - n.r.top) < 1); if (back && n.id !== o.id && b - t > 4 && r - l > 8 && document.elementFromPoint(x, y)?.closest(".row-act") === n.e) return { x, y, was: o.id, is: n.id }; } return null; };
+  window.__wait = (n) => new Promise((ok) => setTimeout(ok, n));
+  window.__changed = async (old, ms = 15000) => { const key = (l) => l.map((x) => x.id + Math.round(x.r.top)).join(); for (const end = performance.now() + ms; performance.now() < end; await new Promise(requestAnimationFrame)) { const is = __rows(); if (key(is) !== key(old)) return is; } return null; };
+  window.__twiceAt = async (spot, touch) => { __posts.length = 0; const at = performance.now(); await __tap(spot.x, spot.y, { touch }); await __wait(40); const two = performance.now() - at; await __tap(spot.x, spot.y, { touch }); await __wait(400); return { was: spot.was, is: spot.is, two, sent: __posts.length, armed: document.querySelectorAll("[data-state=armed]").length, says: document.querySelector("#notices").textContent }; }; true`;
+const refused = (what, r) => [...(r.sent || r.armed ? [`${what}, where ${r.was} was and ${r.is} is: ${r.sent} sent, ${r.armed} armed`] : []), ...(/changed just before/.test(r.says) ? [] : [`${what}, where ${r.was} was and ${r.is} is: it says "${r.says}"`])];
 /** What `twice` found that shouldn't be: a press is refused for 0.7 s, and says so, and then counts. */
 const missed = (ms, r) => {
   if (r.error) return [`${ms} ms: ${r.error}`];
@@ -1606,6 +1614,94 @@ const CASES = {
       if (!r.error && !r.opened) wrong.push(`${phone ? "phone" : "desktop"}, by ${by}, ${ms} ms: no card was opened`);
       wrong.push(...missed(ms, r).map((w) => `${phone ? "phone" : "desktop"}, by ${by}, ${w}`));
     }
+    assert.deepEqual(wrong, []);
+  },
+
+  async "after two changes of which the second puts things back, a press counts for neither"(site, tab) {
+    for (let i = 0; i < 14; i++) site.todo(`Task ${i}`);
+    await signIn(site, tab);
+    const wrong = [];
+    for (const phone of [false, true]) for (const gap of [250, 400, 600]) for (const ms of [60, 900]) {
+      await tab.size(phone);
+      await tab.ev("sessionStorage.clear()");
+      await tab.go(site.origin + "/#needs");
+      if (!phone) await tab.away();
+      await sleep(1000);
+      await watchPlace(tab, "document.querySelector('.uk-session')");
+      await tab.ev(rowTools);
+      const what = `${phone ? "phone" : "desktop"}, ${gap} ms apart, ${ms} ms after`;
+      const r = await tab.ev(`(async () => { const rows = document.querySelector(".uk-section__rows"), extra = rows.firstElementChild.cloneNode(true); extra.dataset.id = "todo:9999@x";
+        __mine(); podioHand.after(() => rows.prepend(extra)); await __wait(${gap}); const between = __rows(); __mine(); podioHand.after(() => extra.remove()); await __wait(${ms});
+        const spot = __swap(between, __rows()); return spot ? __twiceAt(spot, ${phone}) : null; })()`);
+      if (!r) wrong.push(`${what}: no button where another was`);
+      else if (ms < 700) wrong.push(...refused(what, r));
+      else if (r.sent !== 1) wrong.push(`${what}: it counts by then, and ${r.sent} were sent: ${r.says}`);
+    }
+    assert.deepEqual(wrong, []);
+  },
+
+  async "after updates held back by a finger come in, a press on another row counts only for what was seen there"(site, tab) {
+    for (let i = 0; i < 14; i++) site.todo(`Task ${i}`);
+    await signIn(site, tab);
+    await tab.size(true);
+    const wrong = [];
+    for (const back of [false, true]) for (const ms of [60, 300, 500]) {
+      await tab.ev("sessionStorage.clear()");
+      await tab.go(site.origin + "/#needs");
+      await sleep(1000);
+      await watchPlace(tab, "document.querySelector('.uk-session')");
+      await tab.ev(rowTools);
+      // A finger that rests on a row's title, and drags away from it at the end, so that it opens nothing.
+      const [x, y] = await tab.at("[...document.querySelectorAll('.uk-session__title')].at(1)"), touch = (type, ...at) => tab.send("Input.dispatchTouchEvent", { type, touchPoints: at.map(([a, b]) => ({ x: a, y: b })) });
+      await tab.ev("window.__old = __rows(), true");
+      await touch("touchStart", [x, y]);
+      const n = site.todo(`Held, ${back} ${ms}`);
+      await sleep(1300);
+      if (back) { site.todo(`Held as well, ${ms}`); await sleep(100); site.podio("todo", "done", String(n)); } else site.todo(`Held too, ${ms}`);
+      await sleep(1300);
+      assert.ok(await tab.ev("__changed(__old, 100).then((x) => !x)"), "nothing came in under the finger");
+      const done = tab.ev(`(async () => { const now = await __changed(__old); if (!now) return null; await __wait(${ms}); const spot = __swap(__old, __rows()); return spot ? __twiceAt(spot, true) : null; })()`);
+      await touch("touchMove", [x + 60, y]);
+      await touch("touchEnd");
+      const r = await done, what = `${back ? "one came and went" : "two came"}, ${ms} ms after`;
+      wrong.push(...(r ? refused(what, r) : [`${what}: no button where another was`]));
+    }
+    assert.deepEqual(wrong, []);
+  },
+
+  async "a row finished here as another comes in: a press between the two or after them counts for neither"(site, tab) {
+    for (let i = 0; i < 14; i++) site.todo(`Task ${i}`);
+    await signIn(site, tab);
+    const wrong = [], met = {};
+    // After its action the card shown gives way to the next, and the page pauses. For another row it doesn't.
+    for (const shown of [true, false]) for (const phone of [false, true]) for (const when of ["between", "after"]) for (let turn = 0, had = 0; turn < 6 && had < 2; turn++) {
+      await tab.size(phone);
+      await tab.ev("sessionStorage.clear()");
+      await tab.go(site.origin + "/#needs");
+      if (!phone) await tab.away();
+      // The server draws at most once a second.
+      await sleep(1300);
+      await watchPlace(tab, "document.querySelector('.uk-session')");
+      await tab.ev(rowTools);
+      await tab.ev(`document.querySelector("#inbox").select(__rows()[${shown ? 0 : 3}].e.closest(".uk-session").dataset.id, false), scrollTo(0, 0), true`);
+      await sleep(900);
+      const done = tab.ev(`(async () => { const old = __rows(), top = old[0], x = top.r.left + top.r.width / 2, y = top.r.top + top.r.height / 2;
+        await __tap(x, y, { touch: ${phone} }); await __wait(60); await __tap(x, y, { touch: ${phone} });
+        ${phone ? "" : `document.documentElement.dispatchEvent(new PointerEvent("pointerleave"));`}
+        const one = await __changed(old, 6000), at = performance.now(); if (!one) return { gap: null };
+        if (${when === "between"}) { await __wait(40); const spot = __swap(old, __rows()); const r = spot && await __twiceAt(spot, ${phone}); return { gap: 0, r }; }
+        const two = await __changed(one, 3000), gap = Math.round(performance.now() - at); if (!two || gap > 640) return { gap: null };
+        await __wait(40); const spot = __swap(one, __rows(), old); return { gap, r: spot && await __twiceAt(spot, ${phone}) }; })()`);
+      await sleep(100 + turn * 130);
+      site.todo(`New, ${shown} ${phone} ${when} ${turn}`);
+      const { gap, r } = await done;
+      if (gap === null || !r) continue;
+      had++;
+      met[when] = (met[when] || 0) + 1;
+      wrong.push(...refused(`${phone ? "phone" : "desktop"}, ${shown ? "the card shown" : "another row"}, ${when}${when === "after" ? `, the two ${gap} ms apart` : ""}`, r));
+    }
+    console.log(`     pressed ${met.between} times between the two changes and ${met.after} times after them`);
+    assert.ok(met.between >= 4 && met.after >= 4, "both were met");
     assert.deepEqual(wrong, []);
   },
 
