@@ -258,6 +258,9 @@ authority:
   - paths:
     - .github/workflows
     - LICENSE
+    - .urzua/config.yaml
+    - .garita/config.yaml
+    - .github/CODEOWNERS
     by: maintainers
 relation_pairs:
 - name: sequencing
