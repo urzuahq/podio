@@ -203,10 +203,11 @@ const podioHand = (() => {
   // The person has had something else shown. Another press on the same spot was made for what was
   // there before; one anywhere else, or on the button they had pressed, is on what they see.
   let opened = null;
-  function open() {
+  /** With `keep`, what stood on the page before its last change still counts. */
+  function open(keep) {
     // The page's own change, which has something else shown too, doesn't make them aim at it.
     if (noting) return;
-    last = { at: -SEE_MS, was: [], kept: new Set() };
+    if (!keep) last = { at: -SEE_MS, was: [], kept: new Set() };
     if (!press || press.via !== "pointer") return;
     const mine = opened = { at: now(), x: press.x, y: press.y, on: press.was && press.was.el };
     drawn(() => { mine.at = now(); });

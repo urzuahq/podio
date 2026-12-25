@@ -683,6 +683,68 @@ const many = (b, n = 268) => {
   };
 };
 
+/** Runs in the page: presses `first`, and then twice, `ms` after the list has changed, where another
+ * row's button is now than was before, well away from the first press. */
+const twice = `async (first, ms, touch, changes) => {
+  const spots = () => [...document.querySelectorAll(".row-act")].map((e) => ({ e, id: e.closest(".uk-session").dataset.id, r: e.getBoundingClientRect() })).filter((x) => x.r.width && x.r.top > 70 && x.r.bottom < innerHeight - 90);
+  const middle = (r) => [r.left + r.width / 2, r.top + r.height / 2], sleep = (n) => new Promise((ok) => setTimeout(ok, n));
+  const [fx, fy] = middle(first().getBoundingClientRect()), was = spots(), list = () => spots().map((x) => x.id + Math.round(x.r.top)).join(), old = list();
+  window.__posts.length = 0;
+  if (!changes) __tap(fx, fy, { touch });
+  for (const end = performance.now() + 15000; list() === old; await new Promise(requestAnimationFrame)) if (performance.now() > end) return { error: "the list never changed" };
+  const at = performance.now();
+  if (changes) __tap(fx, fy, { touch });
+  await sleep(ms - (performance.now() - at));
+  let hit = null;
+  for (const n of spots()) for (const o of was) {
+    const l = Math.max(n.r.left, o.r.left), t = Math.max(n.r.top, o.r.top), r = Math.min(n.r.right, o.r.right), b = Math.min(n.r.bottom, o.r.bottom), x = (l + r) / 2, y = (t + b) / 2;
+    if (n.id !== o.id && r - l > 8 && b - t > 4 && Math.hypot(x - fx, y - fy) > 60 && document.elementFromPoint(x, y)?.closest(".row-act") === n.e) hit ??= { x, y, was: o.id, is: n.id };
+  }
+  if (!hit) return { error: "no button where another was" };
+  await __tap(hit.x, hit.y, { touch });
+  await sleep(40);
+  await __tap(hit.x, hit.y, { touch });
+  await sleep(400);
+  return { ...hit, sent: __posts.length, armed: document.querySelectorAll("[data-state=armed]").length, says: document.querySelector("#notices").textContent };
+}`;
+/** What `twice` found that shouldn't be: a press is refused for 0.7 s, and says so, and then counts. */
+const missed = (ms, r) => {
+  if (r.error) return [`${ms} ms: ${r.error}`];
+  if (ms >= 900) return r.sent === 1 ? [] : [`${ms} ms: by then it counts, and ${r.sent} were sent: ${r.says}`];
+  const where = `${ms} ms, where ${r.was.split("@")[0]} was and ${r.is.split("@")[0]} is`;
+  return [...(r.sent || r.armed ? [`${where}: ${r.sent} sent, ${r.armed} armed`] : []), ...(/changed just before/.test(r.says) ? [] : [`${where}: it says "${r.says}"`])];
+};
+/** Closes a notice as the list changes, by its button or its link, and presses another row. */
+async function afterNotice(site, tab, link) {
+  const ids = [], wrong = [];
+  for (let i = 0; i < 24; i++) ids.push(site.todo(`Task ${i}`));
+  await signIn(site, tab);
+  for (const ms of [80, 250, 450, 600, 900]) {
+    const open = ids.pop();
+    site.answer = (q) => (q.method === "POST" && q.url === "/todo" ? { status: 200, body: { id: open, action: "note", ...(link ? { url: "https://example.com/" } : {}) } } : null);
+    await tab.ev("sessionStorage.clear()");
+    await tab.go(site.origin + "/#needs");
+    await tab.click(row(open) + ".querySelector('.uk-session__title')");
+    await tab.click(item(open) + ".querySelector('details.free summary')");
+    await tab.click(item(open) + ".querySelector('textarea[data-field=note]')");
+    await tab.type("A note");
+    await sleep(900);
+    await tab.click(button(open, "note"));
+    const first = `document.querySelector("#notices ${link ? "a" : "button"}")`;
+    await tab.until(`!!${first}`, "the notice");
+    site.answer = () => null;
+    await tab.ev(`document.activeElement.blur(), addEventListener("click", (e) => { if (e.target.closest("#notices a")) e.preventDefault(); }, true), scrollTo(0, 0), true`);
+    await tab.away();
+    await sleep(1500);
+    await watchPlace(tab, first);
+    const done = tab.ev(`(${twice})(() => ${first}, ${ms}, false, true)`);
+    await sleep(200);
+    site.podio("todo", "add", `Another, ${ms}`, "--why", "It is waiting.");
+    wrong.push(...missed(ms, await done));
+  }
+  assert.deepEqual(wrong, []);
+}
+
 const CASES = {
   async "a note arriving never moves Done from under the pointer"(site, tab) {
     site.todo("The first one");
@@ -1494,6 +1556,30 @@ const CASES = {
     await sleep(300);
     assert.deepEqual(await tab.ev(`[document.querySelectorAll("[data-state=armed]").length, __posts.length]`), [0, 0]);
   },
+
+  async "after new rows are brought in, a press on another row counts only for what was seen there"(site, tab) {
+    for (let i = 0; i < 24; i++) site.todo(`Task ${i}`);
+    await signIn(site, tab);
+    const wrong = [], pill = "document.querySelector('#new-rows')";
+    for (const phone of [false, true]) for (const ms of [80, 200, 350, 500, 600, 900]) {
+      await tab.size(phone);
+      await tab.ev("sessionStorage.clear()");
+      await tab.go(site.origin + "/#needs");
+      if (!phone) await tab.away();
+      await tab.ev("scrollTo(0, 500)");
+      await sleep(1000);
+      await watchPlace(tab, pill);
+      site.todo(`One more, ${phone} ${ms}`);
+      await tab.until(`!${pill}.hidden`);
+      await sleep(900);
+      wrong.push(...missed(ms, await tab.ev(`(${twice})(() => ${pill}, ${ms}, ${phone}, false)`)).map((w) => `${phone ? "phone" : "desktop"}, ${w}`));
+    }
+    assert.deepEqual(wrong, []);
+  },
+
+  async "after a notice's close button, a press on another row counts only for what was seen there"(site, tab) { await afterNotice(site, tab, false); },
+
+  async "after a notice's link, a press on another row counts only for what was seen there"(site, tab) { await afterNotice(site, tab, true); },
 
   async "a control under a mouse at rest doesn't drift, however many updates come"(site, tab) {
     const ids = [];

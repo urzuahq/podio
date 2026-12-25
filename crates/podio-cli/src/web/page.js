@@ -94,7 +94,7 @@
         tone: n.bad ? "error" : "done",
         duration: 0,
         link: u ? { label: "View", href: u, target: "_blank" } : undefined,
-        onDismiss: (reason) => { if (reason === "close" || reason === "link") { hand.open(); dismiss(n); } },
+        onDismiss: (reason) => { if (reason === "close" || reason === "link") { hand.open(true); dismiss(n); } },
       });
     }
     placeNotice();
@@ -1810,7 +1810,7 @@
       const shade = el("div", { id: "headline-shade", hidden: "" });
       // Safari sends a tap's click only to something that listens for one.
       shade.onclick = all.onclick = () => {};
-      const open = (on) => { all.hidden = shade.hidden = !on; more.setAttribute("aria-expanded", String(on)); hand.open(); };
+      const open = (on) => { all.hidden = shade.hidden = !on; more.setAttribute("aria-expanded", String(on)); hand.open(true); };
       more.onclick = () => hand.own(() => open(all.hidden));
       document.addEventListener("click", (e) => { if (!all.hidden && !more.contains(e.target) && !picked) hand.own(() => open(false)); });
       document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !all.hidden) hand.own(() => open(false)); });
@@ -2012,7 +2012,7 @@
       const l = $("#inbox"), fresh = l && [...l.querySelectorAll(".uk-session")].find((r) => keysAdded(r, was));
       if (fresh) fresh.scrollIntoView({ block: "center" });
       if (fresh && document.activeElement === document.body) fresh.focus({ preventScroll: true });
-      hand.open();
+      hand.open(true);
     }
     posture = stance();
     const took = performance.now() - began, went = changed.size + (still ? 0 : fresh.filter((key) => !queued.has(key)).length);
