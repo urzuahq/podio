@@ -454,7 +454,8 @@
       add(el("span", { class: "stale" }, "Page actions aren't passkey-protected; anyone on this machine can act as you."));
       if (me.session) {
         const req = el("button", { type: "button", class: "uk-btn" }, "Require passkey");
-        req.onclick = () => setSetting("page_auth", "passkey", false);
+        const shown = settingNow("page_auth");
+        req.onclick = () => setSetting("page_auth", "passkey", false, shown);
         add(req);
       }
     }
@@ -724,8 +725,11 @@
     page_auth: ["passkey", "off"], override_person_classes: ["refuse", "allow"], bypass_warning: ["info", "warn", "off"],
     decision_merge_asks: ["refuse", "warn", "allow"], github_reads: ["user", "app"],
   };
-  async function setSetting(key, value, scopeOnly) {
-    const body = { key, value, from: ((me && me.security) || {})[key], from_machine: ((me && me.security_machine) || {})[key], scope_only: scopeOnly };
+  /** A setting as last read: this scope's value, and the machine's where the scope's own hides it. */
+  const settingNow = (key) => ({ value: ((me && me.security) || {})[key], machine: ((me && me.security_machine) || {})[key] });
+  /** Changes a setting from the values `shown` to the person, whatever was read since. */
+  async function setSetting(key, value, scopeOnly, shown) {
+    const body = { key, value, from: shown.value, from_machine: shown.machine, scope_only: scopeOnly };
     let r = await post("/security/set", body);
     if (r.status === 401 && r.out.auth === "required" && (await signIn())) r = await post("/security/set", body);
     if (r.status === 401 && r.out.auth === "step_up_required") {
@@ -737,9 +741,30 @@
     else fail("Couldn't change " + key + ": " + (r.out.error || "failed"));
     return whoami();
   }
+  /** A setting's row. An answer brings all of it up to date, also while the panel waits to be drawn
+   * because someone types in it; what was typed since the change was sent stays. */
+  function settingRow(k, control, only) {
+    const li = el("li", {}, k + " "), beside = el("span", { class: "muted" }), said = (v) => [].concat(v || "").join(",");
+    let shown;
+    const draw = (sent) => {
+      if (!shown || (me && me.security)) shown = settingNow(k);
+      const typed = sent !== undefined && control.value !== sent, now = said(shown.value);
+      if (control.matches("input")) control.defaultValue = now;
+      if (!typed) control.value = now;
+      beside.textContent = (typed ? " now " + (now || "not set") : "")
+        + (shown.machine === undefined ? "" : " this scope's own; the whole machine's is " + (said(shown.machine) || "not set"));
+    };
+    control.addEventListener("change", async () => {
+      const sent = control.value;
+      await setSetting(k, sent, only.checked, shown);
+      if (li.isConnected) hand.own(() => draw(sent));
+    });
+    li.append(control, beside);
+    draw();
+    return li;
+  }
   function settingsPanel() {
-    const sec = (me && me.security) || {}, whole = (me && me.security_machine) || {};
-    const beside = (li, k) => { if (k in whole) li.appendChild(el("span", { class: "muted" }, " this scope's own; the whole machine's is " + ([].concat(whole[k]).join(",") || "not set"))); };
+    const sec = (me && me.security) || {};
     const d = el("details", { class: "uk-disclosure settings", "data-key": "settings" });
     d.appendChild(summary("Security settings"));
     const only = el("input", { type: "checkbox", class: "uk-checkbox__input" });
@@ -747,21 +772,11 @@
     for (const [k, opts] of Object.entries(SETTING_CHOICES)) {
       const sel = el("select", { class: "uk-select uk-select--sm", "aria-label": k });
       for (const o of opts) sel.appendChild(el("option", { value: o }, o));
-      sel.value = sec[k];
-      sel.addEventListener("change", () => setSetting(k, sel.value, only.checked));
-      const li = el("li", {}, k + " ");
-      li.appendChild(sel);
-      beside(li, k);
-      ul.appendChild(li);
+      ul.appendChild(settingRow(k, sel, only));
     }
     for (const k of ["page_auth_actions", "gates_off", "github_read_token_cmd"]) {
       const inp = el("input", { type: "text", class: "uk-input uk-input--sm", "aria-label": k });
-      inp.defaultValue = Array.isArray(sec[k]) ? sec[k].join(",") : (sec[k] || "");
-      inp.addEventListener("change", () => setSetting(k, inp.value, only.checked));
-      const li = el("li", {}, k + " ");
-      li.appendChild(inp);
-      beside(li, k);
-      ul.appendChild(li);
+      ul.appendChild(settingRow(k, inp, only));
     }
     d.appendChild(ul);
     d.appendChild(notifyTool(sec.notify_tool));
@@ -781,7 +796,8 @@
     const named = (v) => v.slice(65) + " (fingerprint " + v.slice(0, 12) + ")";
     const button = (label, value) => {
       const b = el("button", { type: "button", class: "uk-btn uk-btn--sm" }, label);
-      b.addEventListener("click", () => setSetting("notify_tool", value, true));
+      const shown = settingNow("notify_tool");
+      b.addEventListener("click", () => setSetting("notify_tool", value, true, shown));
       return b;
     };
     box.appendChild(el("p", {}, on ? "This page sends them with your tool: " + named(on) : "Your orchestrator sends them with its skill, when it next checks."));

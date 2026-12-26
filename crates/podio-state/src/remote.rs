@@ -44,7 +44,7 @@ fn bad(message: impl Into<String>) -> Error {
 }
 
 /// The SHA-256 of a value as serialized, hex.
-fn digest(v: &Value) -> String {
+pub fn digest(v: &Value) -> String {
     let bytes = serde_json::to_vec(v).unwrap_or_default();
     Sha256::digest(&bytes)
         .iter()
@@ -55,11 +55,6 @@ fn digest(v: &Value) -> String {
 /// The digest of a meta key as it stands: absent and `null` differ.
 fn meta_digest(v: Option<&Value>) -> String {
     digest(&json!({"present": v.is_some(), "value": v}))
-}
-
-/// The digest a whole-list patch names as its `before`.
-pub fn list_digest(list: &[Value]) -> String {
-    digest(&json!(list))
 }
 
 impl State {
@@ -223,14 +218,77 @@ fn named_digest<'a>(v: &'a Value, k: &str, what: &str) -> Result<&'a str, Error>
         .ok_or_else(|| bad(format!("{what}: {k} is no digest")))
 }
 
-/// Whether `doc` is stored under `k`: its key's own text, or another value as JSON.
+/// Whether `doc` is stored under `k`, which is its key's own text, or another value as JSON (`keys`).
 fn stored_as(doc: &Value, key_field: &str, k: &str) -> bool {
     match doc.get(key_field) {
         Some(Value::String(s)) => s == k,
         Some(Value::Null) | None => false,
-        // The key as the writer made it: the value as JSON.
-        Some(v) => serde_json::from_str::<Value>(k).is_ok_and(|k| k == *v),
+        Some(v) => {
+            let own = v.to_string();
+            own == k
+        }
     }
+}
+
+/// One collection's part of a patch.
+enum Change<'a> {
+    Docs(&'static str, Vec<DocChange<'a>>),
+    Append(&'a [Value]),
+    Whole { before: &'a str, after: &'a [Value] },
+}
+
+/// One doc's change; `after` is None when it goes.
+struct DocChange<'a> {
+    key: &'a str,
+    before: &'a Value,
+    after: Option<&'a Value>,
+}
+
+/// The only names `p` has, in order; anything beside a form's own fields is an error.
+fn names<'a>(p: &'a Value, what: &str) -> Result<Vec<&'a str>, Error> {
+    let mut names: Vec<&str> = object(p, what)?.keys().map(String::as_str).collect();
+    names.sort_unstable();
+    Ok(names)
+}
+
+/// `p` in the one form `coll_patch` could have given it: `docs`, `append`, or `before` and `after`.
+fn change_of(c: Collection, p: &Value) -> Result<Change<'_>, Error> {
+    let name = c.name();
+    match (names(p, name)?.as_slice(), c.key_field()) {
+        (["docs"], Some(key_field)) => {
+            let docs = object(&p["docs"], name)?.iter().map(|(key, d)| {
+                let what = format!("{name} {key}");
+                let after = match names(d, &what)?.as_slice() {
+                    ["after", "before"] => Some(&d["after"]),
+                    ["before", "gone"] if d["gone"] == true => None,
+                    _ => return Err(bad(format!("{what}: not one change"))),
+                };
+                if after.is_some_and(|a| !stored_as(a, key_field, key)) {
+                    return Err(bad(format!("{what}: its doc has another key")));
+                }
+                let before = &d["before"];
+                Ok(DocChange { key, before, after })
+            });
+            Ok(Change::Docs(key_field, docs.collect::<Result<_, _>>()?))
+        }
+        (["docs"], None) => Err(bad(format!("{name} has no keys"))),
+        (["append"], None) => Ok(Change::Append(list(&p["append"], name)?)),
+        (["append"], Some(_)) => Err(bad(format!(
+            "{name} has keys, so nothing is appended to it"
+        ))),
+        (["after", "before"], _) => Ok(Change::Whole {
+            before: named_digest(p, "before", name)?,
+            after: list(&p["after"], name)?,
+        }),
+        _ => Err(bad(format!("{name}: not one change"))),
+    }
+}
+
+/// What `patch` makes of `st`, as the write that carries it does.
+pub fn patched(st: &State, patch: &Value) -> Result<State, Error> {
+    let mut after = st.clone();
+    apply(&mut after, patch)?;
+    Ok(after)
 }
 
 /// Applies `patch` to `st` when each part is still as the patch's writer read it.
@@ -238,44 +296,29 @@ fn apply(st: &mut State, patch: &Value) -> Result<(), Error> {
     let conflict = |what: &str| bad(format!("conflict: {what} changed since it was read"));
     for (name, p) in object(&patch["colls"], "patch colls")? {
         let c = Collection::from_name(name).ok_or_else(|| bad(format!("collection {name}")))?;
-        if let Some(docs) = p.get("docs") {
-            let key_field = c
-                .key_field()
-                .ok_or_else(|| bad(format!("{name} has no keys")))?;
-            for (k, d) in object(docs, name)? {
-                let what = format!("{name} {k}");
-                let at = st.list(c).iter().position(|x| stored_as(x, key_field, k));
-                let now = at.map_or(Value::Null, |i| json!(digest(&st.list(c)[i])));
-                if now != *field(d, "before", &what)? {
-                    return Err(conflict(&what));
-                }
-                if d["gone"] == true {
-                    if let Some(i) = at {
-                        st.list_mut(c).remove(i);
+        match change_of(c, p)? {
+            Change::Docs(key_field, docs) => {
+                for DocChange { key, before, after } in docs {
+                    let at = st.list(c).iter().position(|x| stored_as(x, key_field, key));
+                    let now = at.map_or(Value::Null, |i| json!(digest(&st.list(c)[i])));
+                    if now != *before {
+                        return Err(conflict(&format!("{name} {key}")));
                     }
-                    continue;
-                }
-                let after = field(d, "after", &what)?;
-                if !stored_as(after, key_field, k) {
-                    return Err(bad(format!("{what}: its doc has another key")));
-                }
-                match at {
-                    Some(i) => st.list_mut(c)[i] = after.clone(),
-                    None => st.list_mut(c).push(after.clone()),
+                    match (at, after) {
+                        (Some(i), Some(doc)) => st.list_mut(c)[i] = doc.clone(),
+                        (None, Some(doc)) => st.list_mut(c).push(doc.clone()),
+                        (Some(i), None) => drop(st.list_mut(c).remove(i)),
+                        (None, None) => {}
+                    }
                 }
             }
-        } else if let Some(more) = p.get("append") {
-            if c.key_field().is_some() {
-                return Err(bad(format!(
-                    "{name} has keys, so nothing is appended to it"
-                )));
+            Change::Append(more) => st.list_mut(c).extend(more.iter().cloned()),
+            Change::Whole { before, after } => {
+                if digest(&json!(st.list(c))) != before {
+                    return Err(conflict(name));
+                }
+                *st.list_mut(c) = after.to_vec();
             }
-            st.list_mut(c).extend(list(more, name)?.iter().cloned());
-        } else {
-            if digest(&json!(st.list(c))) != named_digest(p, "before", name)? {
-                return Err(conflict(name));
-            }
-            st.list_mut(c).clone_from(list(&p["after"], name)?);
         }
     }
     for (k, p) in object(&patch["meta"], "patch meta")? {
@@ -590,26 +633,4 @@ impl RemoteStore {
                 .call(json!({"op": "events_tail", "filter": filter_to_wire(f), "limit": limit}))?,
         )
     }
-}
-
-/// The docs a patch writes, by collection, for a broker deciding whether to allow it.
-pub fn patch_touches(patch: &Value) -> BTreeMap<String, Vec<Value>> {
-    patch["colls"]
-        .as_object()
-        .into_iter()
-        .flatten()
-        .map(|(k, p)| {
-            let docs = if let Some(d) = p["docs"].as_object() {
-                d.values()
-                    .filter(|x| x["gone"] != true)
-                    .map(|x| x["after"].clone())
-                    .collect()
-            } else if let Some(a) = p["append"].as_array() {
-                a.clone()
-            } else {
-                p["after"].as_array().cloned().unwrap_or_default()
-            };
-            (k.clone(), docs)
-        })
-        .collect()
 }

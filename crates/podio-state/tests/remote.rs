@@ -7,7 +7,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use podio_state::remote::{serve, Remote};
+use podio_state::remote::{digest, serve, Remote};
 use podio_state::{Actor, Collection, Error, EventFilter, Relied, State, Store};
 use serde_json::{json, Value};
 
@@ -594,6 +594,52 @@ fn a_patch_that_doesnt_say_what_it_relied_on_or_changes_is_an_error() {
         assert!(serve(&mut store, &req).is_err(), "{req}");
     }
     assert_eq!(store.version().unwrap(), version, "nothing was written");
+    drop(store);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_patch_says_each_change_in_one_form_and_under_the_docs_own_key() {
+    let (local, dir) = setup("one-form");
+    let mut store = local.store.lock().unwrap();
+    let doc = |id: i64, title: &str| json!({"id": id, "title": title, "since": "2026-12-17T00:00:00+00:00"});
+    store
+        .edit(&Actor::Central, |st| {
+            st.list_mut(Collection::Todos)
+                .extend([doc(1, "a"), doc(2, "b")]);
+            Ok(())
+        })
+        .unwrap();
+    let now = store.list(Collection::Todos).unwrap();
+    let ask = |todos: Value| {
+        json!({"op": "patch", "actor": "central", "seen": [], "events": [],
+        "patch": {"colls": {"todos": todos}, "meta": {}}})
+    };
+    let one = json!({"before": digest(&now[0]), "after": doc(1, "c")});
+    let whole = json!({"before": digest(&json!(now)), "after": [doc(1, "c"), now[1]]});
+    let with = |base: &Value, k: &str, v: Value| {
+        let mut b = base.clone();
+        b[k] = v;
+        b
+    };
+    let docs = json!({"docs": {"1": one}});
+    for todos in [
+        with(&docs, "append", json!([])),
+        with(&docs, "after", json!([])),
+        with(&docs, "before", whole["before"].clone()),
+        with(&docs, "note", json!("x")),
+        with(&whole, "append", json!([])),
+        json!({"docs": {" 1": one}}),
+        json!({"docs": {"1 ": one}}),
+        json!({"docs": {"1": with(&one, "gone", json!(false))}}),
+        json!({"docs": {"1": with(&one, "gone", json!(true))}}),
+        json!({"docs": {"1": with(&one, "note", json!("x"))}}),
+    ] {
+        assert!(serve(&mut store, &ask(todos.clone())).is_err(), "{todos}");
+        assert_eq!(store.list(Collection::Todos).unwrap(), now, "{todos}");
+    }
+    serve(&mut store, &ask(docs)).unwrap();
+    assert_eq!(store.list(Collection::Todos).unwrap()[0]["title"], "c");
     drop(store);
     let _ = std::fs::remove_dir_all(dir);
 }

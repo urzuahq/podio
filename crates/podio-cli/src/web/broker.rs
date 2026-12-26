@@ -709,37 +709,19 @@ fn check_tail(
     Ok(())
 }
 
-/// Whether a patch changes a policy decision, by what the store holds or what the patch makes of it:
-/// one that drops the `policy` mark, or the whole decision, changes it too. A whole-list write is
-/// judged against the list it was written over, which must be the list the store holds now, as its
-/// commit will check.
+/// Whether a patch changes a policy decision, judged on what the store holds after it: one that drops
+/// the `policy` mark, or the whole decision, changes it too.
 fn answers_policy(store: &Store, patch: &Value) -> Result<bool, String> {
-    let p = &patch["colls"][Collection::Decisions.name()];
-    let policy = |d: &Value| d.get("policy").is_some_and(|p| !p.is_null());
-    if p.is_null() {
+    let c = Collection::Decisions;
+    if patch["colls"].get(c.name()).is_none() {
         return Ok(false);
     }
-    if let Some(a) = p["append"].as_array() {
-        return Ok(a.iter().any(policy));
-    }
-    let now = store
-        .list(Collection::Decisions)
-        .map_err(|e| e.to_string())?;
-    if let Some(docs) = p["docs"].as_object() {
-        let was = |k: &str| {
-            now.iter()
-                .any(|d| policy(d) && crate::records::common::py_str(d.get("id")) == k)
-        };
-        return Ok(docs.iter().any(|(k, x)| policy(&x["after"]) || was(k)));
-    }
-    if p["before"].as_str() != Some(podio_state::remote::list_digest(&now).as_str()) {
-        return Err("conflict: decisions changed since it was read".into());
-    }
-    let after = p["after"]
-        .as_array()
-        .ok_or("refused: decisions: not a list")?;
-    let made = after.iter().filter(|d| !now.contains(d));
-    let undone = now.iter().filter(|d| !after.contains(d));
+    let before = store.read().map_err(|e| e.to_string())?;
+    let after = podio_state::remote::patched(&before, patch).map_err(|e| e.to_string())?;
+    let (was, is) = (before.list(c), after.list(c));
+    let made = is.iter().filter(|d| !was.contains(d));
+    let undone = was.iter().filter(|d| !is.contains(d));
+    let policy = |d: &Value| d.get("policy").is_some_and(|p| !p.is_null());
     Ok(made.chain(undone).any(policy))
 }
 
@@ -827,16 +809,31 @@ mod tests {
             })
             .unwrap();
         let now = store.list(Collection::Decisions).unwrap();
-        let of = |p: Value| answers_policy(&store, &json!({"colls": {"decisions": p}}));
+        let of = |p: Value| answers_policy(&store, &json!({"colls": {"decisions": p}, "meta": {}}));
+        let sum = podio_state::remote::digest;
+        let (one, two) = (sum(&now[0]), sum(&now[1]));
+        let mut marked = doc(2);
+        marked["policy"] = policy["policy"].clone();
+        let mut renamed = doc(2);
+        renamed["title"] = json!("u");
         for (p, is) in [
-            (json!({"docs": {"1": {"after": doc(1)}}}), true),
-            (json!({"docs": {"1": {"gone": true}}}), true),
-            (json!({"docs": {"2": {"after": policy}}}), true),
-            (json!({"docs": {"2": {"after": doc(2)}}}), false),
+            (
+                json!({"docs": {"1": {"before": one, "after": doc(1)}}}),
+                true,
+            ),
+            (json!({"docs": {"1": {"before": one, "gone": true}}}), true),
+            (
+                json!({"docs": {"2": {"before": two, "after": marked}}}),
+                true,
+            ),
+            (
+                json!({"docs": {"2": {"before": two, "after": renamed}}}),
+                false,
+            ),
         ] {
             assert_eq!(of(p.clone()), Ok(is), "{p}");
         }
-        let before = podio_state::remote::list_digest(&now);
+        let before = sum(&json!(now));
         for (after, is) in [
             (json!([doc(1), now[1]]), true),
             (json!([now[1]]), true),
