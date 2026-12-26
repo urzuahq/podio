@@ -234,11 +234,43 @@ fn keep(app: &App, mt: &MergeTodo, given: Given, entry: &mut Value) {
     super::broker::seal(&app.scope, &py_str(mt.t.get("id")), entry);
 }
 
-/// `entry` with its times started again, noted under `why`, once what it waited on is over. The page
-/// signs the time of the tap, so it signs the entry again, but only one it had signed as it was.
-fn start_again(app: &App, id: &str, entry: &Value, why: &str) -> Value {
+/// What an approval's day has left at least when a hold, an order or a base PR it waited on is over;
+/// given once, so waits in a row can't keep it alive.
+const LEFT: i64 = 3600;
+
+/// Notes when a wait begins that the approval's day doesn't count: a hold, an order or a base PR.
+fn pause(entry: &mut Value) {
+    if !is_set(entry.get("paused_at")) {
+        entry["paused_at"] = json!(now());
+    }
+}
+
+/// `entry` once what it waited on is over: its day goes on from where it stopped. An entry with no
+/// time gets none.
+fn resumed(entry: &Value, now_s: i64) -> Value {
+    let at = |k| text(entry, k).and_then(clock::parse);
+    let mut e = entry.clone();
+    let paused = at("paused_at");
+    obj(&mut e).shift_remove("paused_at");
+    let Some(tap) = at("tapped_at").or_else(|| at("approved_at")) else {
+        return e;
+    };
+    let tap = tap.min(now_s);
+    let mut tap = tap + paused.map_or(0, |p| now_s - p.clamp(tap, now_s));
+    if super::fell::LAST - (now_s - tap) < LEFT && !is_set(e.get("hour_given")) {
+        tap = now_s - super::fell::LAST + LEFT;
+        e["hour_given"] = json!(clock::iso(now_s));
+    }
+    e["approved_at"] = json!(clock::iso(now_s));
+    e["tapped_at"] = json!(clock::iso(tap));
+    e
+}
+
+/// `resumed`, noted under `why`. The page signs the time of the tap, so it signs the entry again, but
+/// only one it had signed as it was.
+fn go_on(app: &App, id: &str, entry: &Value, why: &str) -> Value {
     let signed = super::broker::sealed(&app.scope, id, entry);
-    let mut e = with(entry, json!({"approved_at": now(), "tapped_at": now()}));
+    let mut e = resumed(entry, clock::now_secs());
     e[why] = json!(now());
     if signed {
         super::broker::seal(&app.scope, id, &mut e);
@@ -384,12 +416,14 @@ fn only_approved(mt: &MergeTodo, why: &str) -> Outcome {
 }
 
 /// An action's error once GitHub has the person's approval: the approval stands though the merge
-/// failed.
+/// failed, or GitHub didn't say whether it did.
 fn approved_but(mt: &MergeTodo, why: &str) -> String {
-    format!(
-        "approved at {} on GitHub, but not merged: {why}",
-        &mt.head[..7]
-    )
+    let at = &mt.head[..7];
+    if why.starts_with(gh::MERGE_UNSURE) {
+        format!("approved at {at} on GitHub, and {why}")
+    } else {
+        format!("approved at {at} on GitHub, but not merged: {why}")
+    }
 }
 
 /// Whether the log has this merge of the task at the head `p` names.
@@ -765,6 +799,21 @@ fn merge_todo_now(
     if done.checks_refused {
         let err = done.error.unwrap_or_default();
         if done.approved && ratelimit::names_recorded_limit(&err) {
+            // The rest are queued behind the limit, which logs it.
+            if past_red.is_some()
+                || named.is_some_and(<[String]>::is_empty)
+                || crate::records::github::person_apart()
+            {
+                log_event(
+                    app,
+                    login,
+                    "merge.failed",
+                    &mt.url,
+                    &json!({"todo": mt.t["id"], "head": mt.head, "by": login, "override": over,
+                            "override_unmet": named, "override_red": past_red, "step": "checks",
+                            "approved": true, "rate_limited": true, "error": err}),
+                );
+            }
             return (
                 502,
                 json!({"error": approved_but(&mt, &err), "approved": mt.head,
@@ -1288,6 +1337,7 @@ fn leave_to_watch(
             .unwrap_or(fresh);
         if let Some(base) = stacked {
             aw["stacked"] = json!(base);
+            pause(&mut aw);
         }
         kept.put(&mut aw);
         super::broker::seal(&app.scope, &task, &mut aw);
@@ -1778,6 +1828,7 @@ fn approve_merge_now(
     let stacked = stacked.ok().flatten();
     if let Some(b) = &stacked {
         aw["stacked"] = json!(b);
+        pause(&mut aw);
     }
     let user = Actor::User(login.to_string());
     let head = mt.head.clone();
@@ -3183,6 +3234,7 @@ fn unhand_stacked(
             aw[k] = v.clone();
         }
     }
+    pause(&mut aw);
     let set = edit_todo(app, &page_actor(), id, |t| {
         if t["merge"]["head"] != head.as_str() {
             return false;
@@ -3362,15 +3414,19 @@ pub(super) fn watch_awaiting(app: &App) -> Vec<Value> {
             continue;
         }
         // A hold or an order is temporary, so the approval waits it out: it is neither refused nor
-        // timed out meanwhile, and its clock starts again when the hold is met.
+        // timed out meanwhile, and its clock goes on when the hold is met.
         let waits = waits_on(&st, &url, clock::now_secs());
         let refused = super::fell::waits_out_hold(aw);
         if !waits.is_empty() || refused || is_set(aw.get("held")) {
             if refused || aw["held"] != json!(waits) {
-                let mut a = if waits.is_empty() {
-                    start_again(app, &id, aw, "released_at")
+                let mut a = if !waits.is_empty() {
+                    let mut a = with(aw, json!({"held": waits}));
+                    pause(&mut a);
+                    a
+                } else if is_set(aw.get("stacked")) {
+                    with(aw, json!({"released_at": now()}))
                 } else {
-                    with(aw, json!({"held": waits}))
+                    go_on(app, &id, aw, "released_at")
                 };
                 super::fell::drop_unread(&mut a);
                 if let Some(o) = a.as_object_mut() {
@@ -3493,13 +3549,14 @@ pub(super) fn watch_awaiting(app: &App) -> Vec<Value> {
                         let a = with(&failed(aw, Some(Cause::Base), &f), json!({"stacked": base}));
                         did.push(await_update(app, &id, &url, aw, Some(a), None));
                     } else if aw["stacked"] != base.as_str() {
-                        let a = with(aw, json!({"stacked": base}));
+                        let mut a = with(aw, json!({"stacked": base}));
+                        pause(&mut a);
                         did.push(await_update(app, &id, &url, aw, Some(a), None));
                     }
                     continue;
                 }
                 Ok(None) if is_set(aw.get("stacked")) => {
-                    let mut a = start_again(app, &id, aw, "retargeted_at");
+                    let mut a = go_on(app, &id, aw, "retargeted_at");
                     if let Some(o) = a.as_object_mut() {
                         o.remove("stacked");
                     }
@@ -3754,6 +3811,43 @@ pub(super) fn refresh_gates(app: &App, id: &str, url: &str, head: &str) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wait_doesnt_count_and_an_hour_is_given_once() {
+        let day = super::super::fell::LAST;
+        let now_s = 1_800_000_000;
+        let at = |s: i64| json!(clock::iso(now_s - s));
+        let left = |e: &Value| {
+            let tap = text(e, "tapped_at").and_then(clock::parse).unwrap();
+            day - (now_s - tap)
+        };
+        let hour = LEFT;
+        for (tapped, paused, had, is) in [
+            (10 * hour, Some(4 * hour), false, 18 * hour),
+            (10 * hour, None, false, 14 * hour),
+            (90 * hour, Some(80 * hour), false, 14 * hour),
+            (day - 60, Some(3), false, LEFT),
+            (day - 60, Some(3), true, 63),
+            (30 * hour, None, false, LEFT),
+            (30 * hour, None, true, day - 30 * hour),
+            // Nothing is won by a wait said to be older than the tap.
+            (2 * hour, Some(50 * hour), false, day),
+        ] {
+            let mut e = json!({"tapped_at": at(tapped), "approved_at": at(tapped)});
+            if let Some(p) = paused {
+                e["paused_at"] = at(p);
+            }
+            if had {
+                e["hour_given"] = at(0);
+            }
+            let r = resumed(&e, now_s);
+            assert_eq!(left(&r), is, "{e}");
+            assert!(r.get("paused_at").is_none(), "{r}");
+            assert_eq!(is_set(r.get("hour_given")), had || is == LEFT, "{r}");
+        }
+        let e = json!({"paused_at": at(9)});
+        assert_eq!(resumed(&e, now_s), json!({}), "no time is made up");
+    }
 
     #[test]
     fn a_kept_entry_with_no_time_says_nothing_it_was_given_for() {
