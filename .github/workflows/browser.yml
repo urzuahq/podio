@@ -1,7 +1,14 @@
 name: browser
 on:
   pull_request:
-    paths: ["crates/podio-cli/src/web/**", "scripts/page_browser_test.mjs", ".github/workflows/browser.yml"]
+    paths:
+      - "crates/podio-cli/src/web.rs"
+      - "crates/podio-cli/src/web/**"
+      - "crates/podio-cli/src/records/page.rs"
+      - "crates/podio-cli/src/records/build.rs"
+      - "crates/podio-cli/src/records/derived.rs"
+      - "scripts/page_browser_test.mjs"
+      - ".github/workflows/browser.yml"
   workflow_dispatch:
 permissions:
   contents: read
