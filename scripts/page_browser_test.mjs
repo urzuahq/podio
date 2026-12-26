@@ -3,7 +3,9 @@
 // move, reset or be lost, and the document is never replaced. Needs Node 22+ and a Chromium: `CHROME`,
 // or one that Playwright installed. Runs a page server of its own on a temporary store.
 //
-//   cargo build -p podio-cli && node scripts/page_browser_test.mjs [--shots DIR] [case ...]
+//   cargo build -p podio-cli && node scripts/page_browser_test.mjs [--shots DIR] [--part 1/4] [case ...]
+//
+// All of it takes about 45 minutes; `--part` runs one of several parts.
 import { spawn, execFileSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
@@ -17,6 +19,9 @@ const PODIO = resolve(process.env.PODIO_BIN || "target/debug/podio");
 const args = process.argv.slice(2);
 const shotsAt = args.indexOf("--shots");
 const SHOTS = shotsAt >= 0 ? resolve(args.splice(shotsAt, 2)[1]) : null;
+const partAt = args.indexOf("--part");
+const [PART, PARTS] = partAt >= 0 ? args.splice(partAt, 2)[1].split("/").map(Number) : [1, 1];
+if (!(Number.isInteger(PART) && Number.isInteger(PARTS) && PART >= 1 && PART <= PARTS)) throw new Error("--part takes one of several, such as 1/4");
 const ME = "me@github";
 const HEAD = "a".repeat(40), HEAD2 = "b".repeat(40);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -1419,7 +1424,7 @@ const CASES = {
       if (name !== "a row's Done") { await tab.ev(`location.hash = "#item-" + encodeURIComponent(${item(a)}.dataset.for)`); await sleep(400); }
       const b = at(a);
       if (name === "Send") {
-        await tab.ev(`document.querySelectorAll("details.free").forEach((d) => { d.open = true; })`);
+        await tab.ev(`__mine(); document.querySelectorAll("details.free").forEach((d) => { d.open = true; })`);
         await tab.click(`${item(a)}.querySelector('textarea[data-field=free]')`);
         await tab.type("eu-west");
       }
@@ -1447,7 +1452,7 @@ const CASES = {
         const r = await real(u, o); if (!String(u).endsWith("/whoami")) return r; return new Response(JSON.stringify({ ...(await r.json()), allow_rules: __rules })); }; }` });
     await tab.go(site.origin + "/#more");
     await tab.until("!!document.querySelector('details.settings')");
-    await tab.ev("document.querySelector('details.settings').open = true");
+    await tab.ev("__mine(); document.querySelector('details.settings').open = true");
     const revoke = (k) => `document.querySelector('.allow-item button[data-key="allow.${k}"]')`;
     await tab.until(`!!${revoke("alpha")} && !${revoke("alpha")}.disabled`);
     await sleep(900);
@@ -1474,7 +1479,7 @@ const CASES = {
     await tab.go(site.origin + "/#more");
     const revoke = "document.querySelector('.allow-item button')", box = "document.querySelector('input[aria-label=gates_off]')";
     await tab.until(`!!${revoke} && !${revoke}.disabled`);
-    await tab.ev("document.querySelector('details.settings').open = true");
+    await tab.ev("__mine(); document.querySelector('details.settings').open = true");
     await sleep(900);
     await tab.click(revoke);
     await tab.click(revoke);
@@ -1544,7 +1549,7 @@ const CASES = {
     await signIn(site, tab);
     await showItem(site, tab, id);
     const box = `${item(id)}.querySelector('textarea[data-field=note]')`, save = button(id, "note");
-    await tab.ev(`${box}.closest("details").open = true`);
+    await tab.ev(`__mine(); ${box}.closest("details").open = true`);
     await tab.click(box);
     await tab.type("The first part");
     await sleep(900);
@@ -2067,7 +2072,7 @@ const CASES = {
     await signIn(site, tab);
     await showItem(site, tab, t);
     const [x, y] = await tab.at(button(t, "done"));
-    await tab.ev(`document.querySelector("main").style.paddingBottom = "77px"; document.querySelector("#detail").style.minHeight = "301px"; true`);
+    await tab.ev(`__mine(); document.querySelector("main").style.paddingBottom = "77px"; document.querySelector("#detail").style.minHeight = "301px"; true`);
     await move(tab, x, y);
     await sleep(300);
     assert.equal(await tab.ev(`podioHand.write("a test", () => { document.querySelector("main").style.paddingBottom = "0px"; document.querySelector("#detail").style.minHeight = ""; ${item(t)}.style.marginTop = "90px"; })`), false, "it would move Done");
@@ -3401,8 +3406,9 @@ export { Site, Tab, HEAD, ME, sleep, signIn, item, row, button };
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   let failed = 0;
-  for (const [name, run] of Object.entries(CASES)) {
-    if (args.length && !args.some((a) => name.includes(a))) continue;
+  const chosen = Object.entries(CASES).filter(([name]) => !args.length || args.some((a) => name.includes(a)));
+  if (!chosen.length) throw new Error("no such case");
+  for (const [name, run] of chosen.filter((_, i) => i % PARTS === PART - 1)) {
     const site = new Site();
     let tab;
     const at = Date.now();
