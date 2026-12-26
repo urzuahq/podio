@@ -488,11 +488,24 @@ impl Server {
     }
 
     fn post(&self, path: &str, body: Value) -> Resp {
+        let body = self.with_from(path, body);
         self.post_at(&format!("{}{path}", self.base), body)
     }
 
     fn get(&self, path: &str) -> Resp {
         self.get_at(&format!("{}{path}", self.base))
+    }
+
+    /// A settings change as the page sends it, naming the value it shows; anything else as it is.
+    fn with_from(&self, path: &str, mut body: Value) -> Value {
+        let key = body["key"].as_str().unwrap_or_default().to_string();
+        let rule = key.starts_with("approvals.allow.");
+        if path == "/security/set" && !rule && body.get("from").is_none() {
+            let me = self.get("/whoami").body;
+            body["from"] = me["security"][&key].clone();
+            body["from_machine"] = me["security_machine"][&key].clone();
+        }
+        body
     }
 
     fn post_at(&self, path: &str, body: Value) -> Resp {
@@ -562,6 +575,7 @@ impl Server {
         path: &str,
         body: &Value,
     ) -> Value {
+        let body = &self.with_from(path, body.clone());
         let o = self.post("/auth/stepup/options", json!({"path": path, "body": body}));
         assert_eq!(o.status, 200, "{}", o.text);
         let rcr: RequestChallengeResponse =
@@ -1856,6 +1870,7 @@ fn gate_pr(e: &Env, head: &str, approved: u64) {
     let runs = json!([{"name": "records", "conclusion": "NEUTRAL", "summary": "garita",
         "text": format!("```json\n{report}\n```"), "detailsUrl": "https://github.com/o/r/runs/1"}]);
     let pr = json!({"state": "OPEN", "mergedAt": null, "headRefOid": head,
+        "latestOpinionatedReviews": {"nodes": [], "pageInfo": {"hasNextPage": false}},
         "commits": {"nodes": [{"commit": {"oid": head, "committedDate": "2026-12-10T00:00:00Z",
             "checkSuites": {"nodes": [{"checkRuns": {"nodes": runs}}]}}}]}});
     fs::write(
@@ -5362,7 +5377,7 @@ fn override_merges_with_admin_only_for_a_class_no_person_needs() {
     assert!(todo_of(&e, guarded)["notes"][0]["text"]
         .as_str()
         .unwrap()
-        .contains("overriding: \"review (changes requested)\""));
+        .contains("overriding: \"changes requested by a reviewer\""));
 }
 
 #[test]
@@ -10700,13 +10715,13 @@ fn an_override_past_red_checks_names_all_it_goes_past() {
             "CHANGES_REQUESTED",
             false,
             over,
-            "past \"ci\", \"changes requested\"; approved it first",
+            "past \"ci\", \"changes requested by a reviewer\"; approved it first",
         ),
         (
             "CHANGES_REQUESTED",
             true,
             "Override red checks: merge past ci, changes requested",
-            "past \"ci\", \"changes requested\"",
+            "past \"ci\", \"changes requested by a reviewer\"",
         ),
         (
             "REVIEW_REQUIRED",
@@ -12818,4 +12833,221 @@ fn a_queued_merge_whose_pr_isnt_shown_after_its_approval_is_kept() {
     );
     assert!(rate_held(&e, id)["failed"].is_null());
     assert!(!e.gh_calls().contains("pr merge"), "{}", e.gh_calls());
+}
+
+#[test]
+fn a_setting_changes_only_from_the_value_the_page_showed() {
+    let e = Env::new();
+    let (s, mut a) = signed_in(&e);
+    // The page sends what it was shown, so each setting it can change has a value before any is stored.
+    let shown = s.get("/whoami").body["security"].clone();
+    for key in [
+        "page_auth",
+        "page_auth_actions",
+        "override_person_classes",
+        "bypass_warning",
+        "decision_merge_asks",
+        "gates_off",
+        "github_reads",
+        "github_read_token_cmd",
+        "notify_tool",
+    ] {
+        assert!(shown.get(key).is_some(), "{key}: {shown}");
+    }
+    let url = format!("{}/security/set", s.base);
+    let tighten = json!({"key": "bypass_warning", "value": "warn"});
+    let r = s.post_at(&url, tighten.clone());
+    assert_eq!(r.status, 409, "a page that names no old value: {}", r.text);
+    assert!(r.text.contains("reload the page"), "{}", r.text);
+    let off = json!({"key": "bypass_warning", "value": "off", "from": "info"});
+    let signed = s.step_up(&mut a, "/security/set", &off);
+    let r = s.post("/security/set", tighten);
+    assert_eq!(r.status, 200, "{}", r.text);
+    let r = s.post("/security/set", signed);
+    assert_eq!(r.status, 409, "{}", r.text);
+    assert!(r.text.contains("reload the page"), "{}", r.text);
+    assert_eq!(security_file(&e)["machine"]["bypass_warning"], "warn");
+}
+
+#[test]
+fn a_machine_wide_change_past_the_scopes_own_needs_the_machine_value_the_page_showed() {
+    let e = Env::new();
+    let (s, _a) = signed_in(&e);
+    let url = format!("{}/security/set", s.base);
+    let own = json!({"key": "bypass_warning", "value": "warn", "from": "info", "scope_only": true});
+    let r = s.post_at(&url, own);
+    assert_eq!(r.status, 200, "{}", r.text);
+    let me = s.get("/whoami").body;
+    assert_eq!(me["security"]["bypass_warning"], "warn", "{me}");
+    assert_eq!(
+        me["security_machine"],
+        json!({"bypass_warning": "info"}),
+        "{me}"
+    );
+    e.ok("central", &["security", "set", "bypass_warning", "warn"]);
+    let mut body = json!({"key": "bypass_warning", "value": "warn", "from": "warn"});
+    let stored = security_file(&e);
+    for shown in [Value::Null, json!("info")] {
+        body["from_machine"] = shown;
+        let r = s.post_at(&url, body.clone());
+        assert_eq!(r.status, 409, "{}", r.text);
+        assert!(r.text.contains("for the whole machine"), "{}", r.text);
+        assert_eq!(r.body["now"], "warn", "{}", r.text);
+    }
+    assert_eq!(security_file(&e), stored);
+    body["from_machine"] = json!("warn");
+    let r = s.post_at(&url, body);
+    assert_eq!(r.status, 200, "{}", r.text);
+}
+
+#[test]
+fn an_override_past_a_request_for_changes_records_who_asked() {
+    let e = Env::new();
+    github_pr(&e, HEAD, "CHANGES_REQUESTED", true);
+    opinions(
+        &e,
+        "CHANGES_REQUESTED",
+        &[opinion("other", "User", "CHANGES_REQUESTED")],
+    );
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+    let (s, mut a) = signed_in(&e);
+    checked_card(&s, &format!("todo:{id}"));
+    let mut body = merge_body(&s, id, HEAD, true);
+    body["override_unmet"] = json!([
+        "review (changes requested)",
+        "your approval",
+        "changes requested by other [PRR_other]"
+    ]);
+    let r = s.post("/merge", s.step_up(&mut a, "/merge", &body));
+    assert_eq!(r.status, 200, "{}", r.text);
+    let ev = e.store().events(Some("merge.override"), 0).unwrap();
+    assert_eq!(
+        ev[0].payload["changes_by"],
+        json!(["other"]),
+        "{:?}",
+        ev[0].payload
+    );
+    let notes = todo_of(&e, id)["notes"].to_string();
+    assert!(notes.contains("changes requested by other"), "{notes}");
+}
+
+/// Makes the one query for every PR answer for the reviews with `reviews`.
+fn gate_reviews(e: &Env, reviews: &Value) {
+    let g = e.dir.join("gh/graphql.json");
+    let mut doc: Value = serde_json::from_str(&fs::read_to_string(&g).unwrap()).unwrap();
+    doc["data"]["p0"]["pullRequest"]["latestOpinionatedReviews"] = reviews.clone();
+    fs::write(&g, doc.to_string()).unwrap();
+}
+
+#[test]
+fn a_gate_card_whose_reviews_cant_be_read_says_so_and_offers_no_approval() {
+    let e = Env::new();
+    gate_pr(&e, HEAD, 0);
+    gate_reviews(&e, &Value::Null);
+    let (s, mut a) = signed_in(&e);
+    let card = card_of(&s, "pr:o/r#7");
+    let why = "It can't be approved yet: GitHub's reviews couldn't be read";
+    assert!(card["reason"].as_str().unwrap().contains(why), "{card}");
+    assert_eq!(card["actions"], json!(["review"]), "{card}");
+    let page = s.get("/").text;
+    assert!(page.contains("reviews couldn"), "{page}");
+    assert!(!page.contains("Approve aaaaaaa"), "{page}");
+    let body = approve_body(&s);
+    let r = s.post("/approve", s.step_up(&mut a, "/approve", &body));
+    assert_eq!(r.status, 403, "{}", r.text);
+    nothing_sent(&e, "unread");
+}
+
+#[test]
+fn a_gate_tap_during_a_rate_limit_says_when_to_tap_again() {
+    let e = Env::new();
+    gate_pr(&e, HEAD, 0);
+    let (s, mut a) = signed_in(&e);
+    let body = approve_body(&s);
+    let signed = s.step_up(&mut a, "/approve", &body);
+    limit(&e, "pr+view", PRIMARY_LIMIT, "");
+    spent(&e, 1800);
+    let r = s.post("/approve", signed);
+    assert_eq!(r.status, 503, "{}", r.text);
+    let said = r.body["error"].as_str().unwrap();
+    assert!(
+        said.starts_with("Not approved, and not queued: tap again after "),
+        "{said}"
+    );
+    nothing_sent(&e, "limited");
+}
+
+#[test]
+fn a_kept_approval_says_when_its_card_was_reworded_since() {
+    let e = Env::new();
+    github_pr(&e, HEAD, "REVIEW_REQUIRED", false);
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+    let (s, mut a) = signed_in_with(&e, &[("PODIO_MERGE_WATCH_EVERY", "3600")]);
+    checked_card(&s, &format!("todo:{id}"));
+    let body = json!({"todo": id, "head": HEAD, "card": s.card_id(&format!("todo:{id}"))});
+    let r = s.post("/approve-merge", s.step_up(&mut a, "/approve-merge", &body));
+    assert_eq!(r.status, 202, "{}", r.text);
+    let says = || s.get("/").text.contains("Approved, title changed since");
+    assert!(!says());
+    e.edit(|st| reword(st, Collection::Todos, id, "Merge something else"));
+    assert!(eventually(says));
+    assert!(
+        s.get("/").text.contains("It was: Merge o/r#7"),
+        "the title it was approved under"
+    );
+    assert!(
+        s.get("/")
+            .text
+            .contains("Approved, title changed since; merges when"),
+        "the line that says how it stands"
+    );
+}
+
+#[test]
+fn an_override_records_all_it_went_past_and_says_who_asked() {
+    let e = Env::new();
+    github_pr(&e, HEAD, "", true);
+    asks_changes(&e, "CHANGES_REQUESTED");
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+    let (s, mut a) = signed_in(&e);
+    checked_card(&s, &format!("todo:{id}"));
+    let page = s.get("/").text;
+    assert!(
+        !page.contains("Failing: review (changes requested)"),
+        "{page}"
+    );
+    let body = merge_body(&s, id, HEAD, true);
+    let r = s.post("/merge", s.step_up(&mut a, "/merge", &body));
+    assert_eq!(r.status, 200, "{}", r.text);
+    let row = || e.state().list(Collection::Prs)[0]["overridden"].clone();
+    assert!(eventually(|| row().is_object()));
+    let past = row()["past"].to_string();
+    assert!(past.contains("changes requested by other"), "{}", row());
+    assert_eq!(row()["red"], json!([]), "{}", row());
+}
+
+#[test]
+fn a_merge_podio_never_asked_github_for_isnt_said_to_be_refused() {
+    let e = Env::new();
+    let later = asked_changes_later(&e);
+    e.ok("central", &["config", "set", "page.stepup_ttl", "always"]);
+    github_pr(&e, HEAD, "REVIEW_REQUIRED", false);
+    fs::write(
+        e.dir.join("gh/contents.json"),
+        json!({"content": base64_std("page:\n  merge: true\n  merge_via: auto-merge\n")})
+            .to_string(),
+    )
+    .unwrap();
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+    let (s, mut a) = signed_in(&e);
+    checked_card(&s, &format!("todo:{id}"));
+    on_approval(&e, &later);
+    let body = json!({"todo": id, "head": HEAD, "card": s.card_id(&format!("todo:{id}"))});
+    let r = s.post("/approve-merge", s.step_up(&mut a, "/approve-merge", &body));
+    assert_eq!(r.status, 202, "{}", r.text);
+    let said = r.body["message"].as_str().unwrap();
+    assert!(
+        said.contains("auto-merge not asked for: ") && !said.contains("refused"),
+        "{said}"
+    );
 }

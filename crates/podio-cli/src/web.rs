@@ -381,7 +381,7 @@ impl App {
     fn build_once(&self) -> Result<i64, String> {
         let store = self.ctx.open_read_only()?;
         let now = clock::now_secs();
-        let (mut doc, status, headline, every, paused) = {
+        let (mut doc, made, status, headline, every, paused) = {
             let mut cache = self.cache.lock().map_err(|_| "page cache poisoned")?;
             let st = store.read().map_err(|e| e.to_string())?;
             let every = secs(&st.meta, "page.github_every", 60);
@@ -396,6 +396,7 @@ impl App {
                 Github::Cached(&mut cache)
             };
             let mut doc = page::build_from(&store, &st, now, mode).map_err(|e| e.to_string())?;
+            let made = doc["cards"].clone();
             approvals::add_costs(&st, &mut doc);
             doc["approvals"] = Value::Array(approvals::trail(&store));
             let mut status = crate::records::build::page_status(&st, &self.scope, now)
@@ -433,9 +434,8 @@ impl App {
                 .and_then(Value::as_str)
                 .filter(|h| !h.is_empty())
                 .map(str::to_string);
-            (doc, status, headline, every, paused)
+            (doc, made, status, headline, every, paused)
         };
-        let made = doc["cards"].clone();
         self.add_apply_checks(&mut doc, now, every, paused);
         self.add_accept_checks(&mut doc, now, every, paused);
         merge::add_checks(self, &mut doc, now, every, paused);
@@ -500,32 +500,137 @@ impl App {
     }
 }
 
-/// What the server adds to a card after its id is made (`page::Scan::card`), so no id covers it,
-/// each with why that is safe. Anything else a card says belongs in `records/page.rs`, before the
-/// id: a debug build stops on a field that is on neither side.
-const ADDED: [(&str, &str); 8] = [
-    ("id", "an Accept or Apply id gains the branch tip"),
-    ("cost", "spend so far, which grows while agents work"),
-    ("apply_check", "read at the tip in the id, and again before the push"),
-    ("accept_check", "read at the tip in the id, and again before the push"),
-    ("merge_check", "GitHub's checks at the head in the id, read again before a merge; an override names what it saw"),
-    ("gates", "gate states, read again before a merge or an approval"),
-    ("allow", "the rule Always allow saves, sent back whole and compared"),
-    ("waits_on", "read again before a merge"),
+/// Everything a card says that is added after its id is made (`page::Scan::card`), so no id covers
+/// it, with why that is safe. Each field is named down to its last part (`*` for any key or item);
+/// naming an object names none of its fields. Anything else a card says belongs in
+/// `records/page.rs`, before the id: a debug build stops on a field that is on neither side.
+const ADDED: &[(&str, &[&str])] = &[
+    ("an Accept or Apply id gains the branch tip", &["id"]),
+    (
+        "spend so far, which grows while agents work",
+        &[
+            "cost.tasks",
+            "cost.spend",
+            "cost.rewards",
+            "cost.rewards.*.*",
+            "cost.tokens",
+            "cost.tokens.*",
+            "cost.messages",
+        ],
+    ),
+    (
+        "read at the tip in the id, and again before the push",
+        &[
+            "apply_check.ok",
+            "apply_check.blocked",
+            "apply_check.head",
+            "apply_check.new_branch",
+            "apply_check.error",
+            "accept_check.ok",
+            "accept_check.blocked",
+            "accept_check.head",
+            "accept_check.config",
+            "accept_check.repo",
+            "accept_check.status",
+            "accept_check.title",
+            "accept_check.summary",
+            "accept_check.url",
+            "accept_check.error",
+        ],
+    ),
+    (
+        "GitHub's word at the head in the id, read again before a merge; an override names what it saw",
+        &[
+            "merge_check.ok",
+            "merge_check.at",
+            "merge_check.blocked",
+            "merge_check.waiting",
+            "merge_check.failing",
+            "merge_check.until_approval",
+            "merge_check.needs_approval",
+            "merge_check.unmet",
+            "merge_check.past",
+            "merge_check.checks_red",
+            "merge_check.checks_running",
+            "merge_check.changes_requested",
+            "merge_check.changes_by",
+            "merge_check.changes_held",
+            "merge_check.stacked",
+        ],
+    ),
+    (
+        "what the head in the id changes",
+        &[
+            "merge_check.detail.additions",
+            "merge_check.detail.deletions",
+            "merge_check.detail.changed_files",
+            "merge_check.detail.files",
+            "merge_check.detail.files.*.path",
+            "merge_check.detail.files.*.additions",
+            "merge_check.detail.files.*.deletions",
+        ],
+    ),
+    (
+        "how this repo merges, which no tap decides",
+        &[
+            "merge_check.via.via",
+            "merge_check.via.why",
+            "merge_check.bypass.repo",
+            "merge_check.bypass.login",
+            "merge_check.bypass.reasons",
+            "merge_check.bypass.level",
+        ],
+    ),
+    (
+        "gate states, read again before a merge or an approval",
+        &["gates.*.*"],
+    ),
+    (
+        "the rule Always allow saves, sent back whole and compared",
+        &["allow.key", "allow.rule"],
+    ),
+    ("read again before a merge", &["waits_on"]),
 ];
 
-/// The fields of `shown` the server changed since `made` that `ADDED` doesn't name.
-fn uncovered(made: &Value, shown: &Value) -> Vec<String> {
-    let cards = |v: &Value| v.as_array().cloned().unwrap_or_default();
+/// The fields of `shown` that differ from `made`, the cards as their ids were made, and that
+/// `ADDED` doesn't name.
+pub(crate) fn uncovered(made: &Value, shown: &Value) -> Vec<String> {
     let mut out = Vec::new();
-    for (a, b) in cards(made).iter().zip(cards(shown)) {
-        for (k, v) in b.as_object().into_iter().flatten() {
-            if a.get(k) != Some(v) && !ADDED.iter().any(|(n, _)| n == k) {
-                out.push(k.clone());
-            }
-        }
+    let cards = shown.as_array().into_iter().flatten().enumerate();
+    for (i, card) in cards {
+        differing(&mut Vec::new(), Some(&made[i]), card, &mut out);
     }
     out
+}
+
+fn differing(at: &mut Vec<String>, a: Option<&Value>, b: &Value, out: &mut Vec<String>) {
+    if a == Some(b) {
+        return;
+    }
+    let parts: Vec<(String, Option<&Value>, &Value)> = match b {
+        Value::Object(o) => o
+            .iter()
+            .map(|(k, v)| (k.clone(), a.and_then(|a| a.get(k)), v))
+            .collect(),
+        Value::Array(l) if l.iter().any(Value::is_object) => {
+            l.iter().map(|v| ("*".to_string(), None, v)).collect()
+        }
+        _ => {
+            let named = |p: &&str| {
+                p.split('.').count() == at.len()
+                    && p.split('.').zip(&*at).all(|(p, k)| p == "*" || p == k)
+            };
+            if !ADDED.iter().flat_map(|(_, ps)| *ps).any(named) {
+                out.push(at.join("."));
+            }
+            return;
+        }
+    };
+    for (k, a, v) in parts {
+        at.push(k);
+        differing(at, a, v, out);
+        at.pop();
+    }
 }
 
 /// An Accept or Apply card's id: the store's card id, which covers everything the card shows and
@@ -1042,8 +1147,19 @@ mod tests {
     #[test]
     fn a_field_added_after_the_id_is_named_or_found() {
         let made = json!([{"id": "a", "title": "T"}]);
-        let named = json!([{"id": "a:-", "title": "T", "merge_check": {}, "cost": 1}]);
+        let named = json!([{"id": "a:-", "title": "T", "merge_check": {"ok": true},
+            "gates": {"bot": {"state": "pending"}}}]);
         assert!(uncovered(&made, &named).is_empty());
+        let inside = json!([{"id": "a", "title": "T", "merge_check": {"ok": true, "advice": "go",
+            "detail": {"files": [{"path": "p", "mode": "x"}]}}, "cost": 1}]);
+        assert_eq!(
+            uncovered(&made, &inside),
+            [
+                "merge_check.advice",
+                "merge_check.detail.files.*.mode",
+                "cost"
+            ]
+        );
         let other = json!([{"id": "a", "title": "U", "advice": "merge"}]);
         assert_eq!(uncovered(&made, &other), ["title", "advice"]);
     }

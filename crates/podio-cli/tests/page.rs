@@ -180,6 +180,7 @@ fn live(head: &str, report: Option<&Value>) -> Value {
             "detailsUrl": "https://github.com/o/r/runs/1"})]
     });
     json!({"state": "OPEN", "mergedAt": null, "headRefOid": head,
+        "latestOpinionatedReviews": {"nodes": [], "pageInfo": {"hasNextPage": false}},
         "commits": {"nodes": [{"commit": {"oid": head, "checkSuites": {"nodes": [{"checkRuns": {"nodes": runs}}]}}}]}})
 }
 

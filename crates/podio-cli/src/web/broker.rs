@@ -128,13 +128,26 @@ pub(crate) fn hold(entry: &mut Value) {
 }
 
 /// What a kept entry is for, as the page signs it: the task, the fields that say what the person
-/// approved, and the action they signed. It is no envelope, so it authorizes no write.
-fn seal_core(scope: &str, task: &str, entry: &Value) -> Value {
-    let mut kept = json!({"task": task, "scope": scope, "for": entry["envelope"]["nonce"]});
-    for k in ["by", "head", "url", "class", "clears", "over", "tapped_at"] {
-        kept[k] = entry[k].clone();
+/// approved, and the action they signed. It is no envelope, so it authorizes no write. None when a
+/// field it must say is missing or malformed: such an entry is neither signed nor taken as signed.
+fn seal_core(scope: &str, task: &str, entry: &Value) -> Option<Value> {
+    let nonce = entry["envelope"]["nonce"]
+        .as_str()
+        .filter(|n| !n.is_empty());
+    let mut kept = json!({"task": task, "scope": scope, "for": nonce?});
+    for k in ["by", "head", "url", "class", "tapped_at"] {
+        kept[k] = json!(entry[k].as_str().filter(|v| !v.is_empty())?);
     }
-    json!({"v": 1, "kept": kept})
+    clock::parse(entry["tapped_at"].as_str()?)?;
+    let names = |v: &Value| Some(v.as_array()?.iter().all(Value::is_string)).filter(|all| *all);
+    names(&entry["clears"])?;
+    kept["clears"] = entry["clears"].clone();
+    // Kept only when there are any.
+    if let Some(over) = entry.get("over") {
+        names(over)?;
+        kept["over"] = over.clone();
+    }
+    (!task.is_empty()).then(|| json!({"v": 1, "kept": kept}))
 }
 
 /// Signs what a kept entry was given for, so an edit of the store can't widen it. Call it once the
@@ -143,7 +156,13 @@ pub(crate) fn seal(scope: &str, task: &str, entry: &mut Value) {
     let Some(b) = BROKERED.get() else {
         return;
     };
-    match b.key.sign(&seal_core(scope, task, entry)) {
+    let Some(core) = seal_core(scope, task, entry) else {
+        eprintln!(
+            "podio serve: not signing what task {task} was approved for: it doesn't say all of it"
+        );
+        return;
+    };
+    match b.key.sign(&core) {
         Ok(s) => entry["seal"] = s,
         Err(e) => eprintln!("podio serve: can't sign what task {task} was approved for: {e}"),
     }
@@ -155,7 +174,9 @@ pub(crate) fn sealed(scope: &str, task: &str, entry: &Value) -> bool {
     let Some(b) = BROKERED.get() else {
         return true;
     };
-    let mut signed = seal_core(scope, task, entry);
+    let Some(mut signed) = seal_core(scope, task, entry) else {
+        return false;
+    };
     signed["page"] = entry["seal"].clone();
     envelope::check_page(&signed, &envelope::read_public(&b.public)) == "ok"
 }
@@ -670,6 +691,7 @@ fn check_tail(
         // Its own envelope, or (written late) the page's continuation over it.
         let own = req["payload"] == *env
             || (kind == "kit"
+                && req["payload"].is_object()
                 && req["payload"] == env["action"]["on"]
                 && env["action"]["for"] == req["payload"]["nonce"]);
         if !own {
@@ -687,36 +709,20 @@ fn check_tail(
     Ok(())
 }
 
-/// Whether a patch changes a policy decision. Per-doc and appended changes are changes
-/// whatever the store holds; a whole-list write is judged against the list it was written
-/// over, which must be the list the store holds now, as its commit will check.
+/// Whether a patch changes a policy decision, judged on what the store holds after it: one that drops
+/// the `policy` mark, or the whole decision, changes it too.
 fn answers_policy(store: &Store, patch: &Value) -> Result<bool, String> {
-    let p = &patch["colls"][Collection::Decisions.name()];
-    let policy = |d: &Value| d.get("policy").is_some_and(|p| !p.is_null());
-    if p.is_null() {
+    let c = Collection::Decisions;
+    if patch["colls"].get(c.name()).is_none() {
         return Ok(false);
     }
-    if let Some(docs) = p["docs"].as_object() {
-        return Ok(docs
-            .values()
-            .filter(|x| x["gone"] != true)
-            .any(|x| policy(&x["after"])));
-    }
-    if let Some(a) = p["append"].as_array() {
-        return Ok(a.iter().any(policy));
-    }
-    let now = store
-        .list(Collection::Decisions)
-        .map_err(|e| e.to_string())?;
-    if p["before"].as_str() != Some(podio_state::remote::list_digest(&now).as_str()) {
-        return Err("conflict: decisions changed since it was read".into());
-    }
-    Ok(p["after"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|d| !now.contains(d))
-        .any(policy))
+    let before = store.read().map_err(|e| e.to_string())?;
+    let after = podio_state::remote::patched(&before, patch).map_err(|e| e.to_string())?;
+    let (was, is) = (before.list(c), after.list(c));
+    let made = is.iter().filter(|d| !was.contains(d));
+    let undone = was.iter().filter(|d| !is.contains(d));
+    let policy = |d: &Value| d.get("policy").is_some_and(|p| !p.is_null());
+    Ok(made.chain(undone).any(policy))
 }
 
 #[cfg(test)]
@@ -784,5 +790,98 @@ mod tests {
         let next = client.exchange(&line, false).unwrap();
         assert_eq!(next, json!({"ok": 2}), "a fresh connection answers");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_patch_that_takes_the_policy_mark_off_still_answers_a_policy() {
+        let dir = std::env::temp_dir().join(format!("podio-broker-policy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut store = Store::open(dir.join("state.db"), "s").unwrap();
+        let doc = |id: i64| json!({"id": id, "title": "t", "since": "2026-12-17T00:00:00+00:00"});
+        let mut policy = doc(1);
+        policy["policy"] = json!({"key": "k", "on": {"yes": 1}});
+        store
+            .edit(&podio_state::Actor::Central, |st| {
+                st.list_mut(Collection::Decisions)
+                    .extend([policy.clone(), doc(2)]);
+                Ok(())
+            })
+            .unwrap();
+        let now = store.list(Collection::Decisions).unwrap();
+        let of = |p: Value| answers_policy(&store, &json!({"colls": {"decisions": p}, "meta": {}}));
+        let sum = podio_state::remote::digest;
+        let (one, two) = (sum(&now[0]), sum(&now[1]));
+        let mut marked = doc(2);
+        marked["policy"] = policy["policy"].clone();
+        let mut renamed = doc(2);
+        renamed["title"] = json!("u");
+        for (p, is) in [
+            (
+                json!({"docs": {"1": {"before": one, "after": doc(1)}}}),
+                true,
+            ),
+            (json!({"docs": {"1": {"before": one, "gone": true}}}), true),
+            (
+                json!({"docs": {"2": {"before": two, "after": marked}}}),
+                true,
+            ),
+            (
+                json!({"docs": {"2": {"before": two, "after": renamed}}}),
+                false,
+            ),
+        ] {
+            assert_eq!(of(p.clone()), Ok(is), "{p}");
+        }
+        let before = sum(&json!(now));
+        for (after, is) in [
+            (json!([doc(1), now[1]]), true),
+            (json!([now[1]]), true),
+            (json!([now[1], now[0]]), false),
+        ] {
+            assert_eq!(of(json!({"before": before, "after": after})), Ok(is));
+        }
+        assert!(of(json!({"before": before})).is_err());
+        assert!(of(json!({"docs": "x"})).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_entry_that_doesnt_say_all_it_was_given_for_is_never_signed() {
+        let whole = json!({"by": "me@github", "head": "a", "url": "u", "class": "standard",
+            "clears": ["ci"], "over": ["r"], "tapped_at": "2026-12-24T00:00:00+00:00",
+            "envelope": {"nonce": "n"}});
+        assert!(seal_core("s", "1", &whole).is_some());
+        assert!(seal_core("s", "", &whole).is_none());
+        let mut plain = whole.clone();
+        plain.as_object_mut().unwrap().remove("over");
+        assert!(seal_core("s", "1", &plain).is_some());
+        for k in [
+            "by",
+            "head",
+            "url",
+            "class",
+            "clears",
+            "tapped_at",
+            "envelope",
+        ] {
+            let mut e = whole.clone();
+            e.as_object_mut().unwrap().remove(k);
+            assert!(seal_core("s", "1", &e).is_none(), "no {k}");
+        }
+        for (k, v) in [
+            ("by", json!("")),
+            ("head", Value::Null),
+            ("class", json!(["standard"])),
+            ("clears", json!("ci")),
+            ("clears", json!([1])),
+            ("over", Value::Null),
+            ("tapped_at", json!("soon")),
+            ("envelope", json!({"nonce": null})),
+        ] {
+            let mut e = whole.clone();
+            e[k] = v.clone();
+            assert!(seal_core("s", "1", &e).is_none(), "{k}: {v}");
+        }
     }
 }

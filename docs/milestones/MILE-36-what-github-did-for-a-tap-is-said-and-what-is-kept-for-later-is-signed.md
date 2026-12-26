@@ -23,6 +23,10 @@ An approval that stands on GitHub after its merge failed is something the person
 - An approval whose reviews GitHub never shows is given up after three hours without an answer, and the card asks again ([MILE-37](MILE-37-a-tap-that-fails-later-tells-its-owner-and-central.md)).
 - `merge.done` names the head GitHub merged and is written together with the settled task.
 - A write through the broker is refused when anything its card was made from changed since it was read.
+- A gate card whose reviews can't be read says why and offers no approval, and a tap GitHub's limit stops says when to tap again.
+- A settings change applies only while the setting is what the page showed.
+- An override's record names all it went past and who asked for changes, and a kept approval says when its card was retitled since.
+- A debug build stops on any field a card gains after its id is made, however deep.
 
 > **Revision log**
 >
@@ -30,3 +34,5 @@ An approval that stands on GitHub after its merge failed is something the person
 > |---|---|---|
 > | 2026-12-24 | Initial record. | **structural** |
 > | 2026-12-24 | The signature covers the time of the tap; the page's own writes take turns. | additive |
+> | 2026-12-24 | A malformed write or kept entry is an error, never a check passed. | additive |
+> | 2026-12-24 | What a card says of an unreadable review, a setting, an override and a reworded card. | additive |

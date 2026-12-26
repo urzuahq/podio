@@ -298,6 +298,25 @@ impl Req {
         red.iter().cloned().chain(rest).collect()
     }
 
+    /// Who asked for changes.
+    pub(super) fn asked_changes(&self) -> Vec<&str> {
+        self.requests.iter().map(|r| r.login.as_str()).collect()
+    }
+
+    /// `what` with each request for changes said by who asked, not only that someone did.
+    pub(super) fn by_name(&self, what: Vec<String>) -> Vec<String> {
+        let by = self.asked_changes();
+        what.into_iter()
+            .map(|w| {
+                if !by.is_empty() && (w == CHANGES || w == "changes requested") {
+                    format!("changes requested by {}", by.join(", "))
+                } else {
+                    w
+                }
+            })
+            .collect()
+    }
+
     /// Who GitHub's own rules make the merge wait for: those whose requests `me` can't answer by
     /// approving. Empty when GitHub lets the PR merge past them.
     pub(super) fn held_by(&self, me: Option<&str>) -> Vec<String> {
@@ -1215,6 +1234,8 @@ pub(super) enum Handoff {
     Queued,
     Auto,
     Refused(String),
+    /// podio didn't ask: something it read first stood in the way.
+    NotAsked(String),
 }
 
 /// Asks GitHub to merge `url` at `head` once its requirements pass (auto-merge; on a queue
@@ -1422,6 +1443,7 @@ pub(super) fn run_merge(
             return out;
         }
     }
+    let mut req = req;
     let handoff =
         matches!(via.as_deref(), Some("queue" | "auto-merge")) && !req.ok && req.failing.is_empty();
     // GitHub's queue and auto-merge wait for required checks; a direct or --admin merge doesn't.
@@ -1462,7 +1484,8 @@ pub(super) fn run_merge(
     if !req.ok && !override_ && !handoff {
         let parts: Vec<String> = [
             (!req.waiting.is_empty()).then(|| format!("Waiting: {}", req.waiting.join(", "))),
-            (!req.failing.is_empty()).then(|| format!("Failing: {}", req.failing.join(", "))),
+            (!req.failing.is_empty())
+                .then(|| format!("Failing: {}", req.by_name(req.failing.clone()).join(", "))),
         ]
         .into_iter()
         .flatten()
@@ -1543,6 +1566,14 @@ pub(super) fn run_merge(
             out.req = again;
             return out;
         }
+        if override_ {
+            if past_red.is_some() {
+                out.past_red = again
+                    .checks
+                    .red_names(&approval_clears(url, &again, extra_clears));
+            }
+            req = again;
+        }
     }
     if let Err(o) = still() {
         out.changed = Some(o);
@@ -1554,7 +1585,7 @@ pub(super) fn run_merge(
             Handoff::Merged(sha) => out.sha = Some(sha),
             Handoff::Queued => out.queued = true,
             Handoff::Auto => out.auto = true,
-            Handoff::Refused(why) => out.fallback = Some(why),
+            Handoff::Refused(why) | Handoff::NotAsked(why) => out.fallback = Some(why),
         }
         out.req = req;
         return out;

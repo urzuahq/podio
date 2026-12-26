@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use super::actions::{github_login, step_up_required, Outcome};
 use super::auth::{StepUp, STEP_UP_AUTH};
 use super::App;
-use crate::machine::security::{self, Change};
+use crate::machine::security::{self, Change, NotSet, Shown};
 use crate::records::common::text;
 
 /// The routes `page_auth` may leave open without a session; every other action needs one.
@@ -46,7 +46,11 @@ fn scope_of<'a>(app: &'a App, body: &Value) -> Option<&'a str> {
     (body.get("scope_only") == Some(&Value::Bool(true))).then_some(app.scope.as_str())
 }
 
-/// `POST /security/set {key, value, scope_only?}`; the caller has checked the step-up
+/// `POST /security/set {key, value, from, from_machine?, scope_only?}`, where `from` is the value the
+/// page showed, which must still be it. So must `from_machine`, the machine's value beside it, when
+/// a machine-wide change goes past the scope's own. A body without `from`, as a page opened before an upgrade sends it, gets
+/// the same 409 as a stale one, since a reload is what helps; `/whoami` gives the page a value for
+/// every setting, its default when none is stored. The caller has checked the step-up
 /// `needs_step_up` asks for, and `stepped` is it. Without one nothing may loosen.
 pub(super) fn set(
     app: &App,
@@ -66,9 +70,25 @@ pub(super) fn set(
     }
     let scope = scope_of(app, body);
     let value = body.get("value").cloned().unwrap_or(Value::Null);
-    let (old, new) = match security::set_from_page(key, &value, scope, stepped.is_some()) {
+    let shown = Shown {
+        scope: &app.scope,
+        value: body.get("from"),
+        machine: body.get("from_machine"),
+    };
+    let set = security::set_from_page(key, &value, scope, stepped.is_some(), &shown);
+    let (old, new) = match set {
         Ok(c) => c,
-        Err(e) => return (403, json!({"error": e, "auth": "failed"})),
+        Err(NotSet::Refused(e)) => return (403, json!({"error": e, "auth": "failed"})),
+        Err(NotSet::Changed(now)) => {
+            let error = format!("{key} is {now} now, not what the page showed; reload the page");
+            return (409, json!({"error": error, "now": now}));
+        }
+        Err(NotSet::ChangedBeneath(now)) => {
+            let error = format!(
+                "{key} is {now} now for the whole machine, not what the page showed; reload the page"
+            );
+            return (409, json!({"error": error, "now": now}));
+        }
     };
     let auth = match (stepped, has_session) {
         (Some(_), _) => STEP_UP_AUTH,
@@ -112,6 +132,7 @@ pub(super) fn who(app: &App, login: Option<&str>) -> Value {
         "page_auth": page_auth,
         "auth_required": page_auth == "passkey",
         "security": security::effective(scope),
+        "security_machine": security::hidden(&app.scope),
         "allow_rules": super::allow::listed(app),
         "notify_tool_offered": crate::records::notify::offered(&meta, &app.scope).and_then(Result::ok),
     })

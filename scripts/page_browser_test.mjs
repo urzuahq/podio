@@ -609,6 +609,10 @@ async function signIn(site, tab) {
   await tab.click("document.querySelector('#auth .uk-btn--primary')");
   await tab.until("[...document.querySelectorAll('#account')].some((e) => e.textContent.includes('Signed in as'))", "a session");
 }
+/** Presses Enter where the focus is. */
+async function enter(tab) {
+  for (const type of ["keyDown", "keyUp"]) await tab.send("Input.dispatchKeyEvent", { type, key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, ...(type === "keyDown" ? { text: "\r" } : {}) });
+}
 /** Leaves the next passkey prompt open until `confirmPrompt`; the authenticator then answers it. */
 const holdPrompt = (tab) => tab.ev(`(() => { window.__gets = window.__ended = 0; const real = navigator.credentials.get.bind(navigator.credentials);
   const pressed = new Promise((ok) => { window.__confirm = ok; });
@@ -1479,6 +1483,60 @@ const CASES = {
     await tab.type("half a wo");
     await sleep(2500);
     assert.deepEqual(await tab.ev(`[${box}.value, document.activeElement === ${box}]`), ["half a wo", true]);
+  },
+
+  async "a setting's text field shows what is stored after every answer, and changes only from that"(site, tab) {
+    const file = join(site.dir, "home/.config/podio/security.json"), stored = () => JSON.parse(readFileSync(file, "utf8"));
+    site.podio("security", "set", "gates_off", "x");
+    site.podio("security", "set", "gates_off", "bot", "--scope", "t");
+    site.todo("The first one");
+    await signIn(site, tab);
+    const row = "[...document.querySelectorAll('details.settings li')].find((e) => e.querySelector('[aria-label=gates_off]'))", box = `${row}.querySelector('input')`;
+    await tab.ev("__mine(); document.querySelector('details.settings').open = true");
+    await sleep(900);
+    const shows = () => tab.ev(`[${box}.value, ${row}.querySelector('.muted').textContent]`), machine = (v) => " this scope's own; the whole machine's is " + v;
+    const said = (text) => tab.until(`[...document.querySelectorAll('#notices *')].some((e) => e.textContent.includes(${JSON.stringify(text)}))`, text);
+    const change = async (text) => { await tab.click(box); await tab.ev(`${box}.select()`); await tab.type(text); await enter(tab); };
+    assert.deepEqual(await shows(), ["bot", machine("x")]);
+    await change("y");
+    await said('["x"] → ["y"]');
+    await tab.until(`${box}.value === "bot"`, "the scope's own value again");
+    assert.deepEqual(await shows(), ["bot", machine("y")]);
+    const doc = stored();
+    doc.machine.gates_off = ["zz"];
+    writeFileSync(file, JSON.stringify(doc));
+    await change("w");
+    await said("Couldn't change gates_off");
+    await tab.until(`${box}.value === "bot"`, "the scope's own value after a refusal");
+    assert.deepEqual(await shows(), ["bot", machine("zz")]);
+    assert.deepEqual(stored().machine.gates_off, ["zz"]);
+    await change("w");
+    await said('["zz"] → ["w"]');
+    assert.deepEqual(stored().machine.gates_off, ["w"]);
+  },
+
+  async "a setting changed elsewhere isn't replaced from a panel that never showed it"(site, tab) {
+    const file = join(site.dir, "home/.config/podio/security.json"), stored = () => JSON.parse(readFileSync(file, "utf8"));
+    site.podio("security", "set", "gates_off", "x");
+    site.todo("The first one");
+    await signIn(site, tab);
+    const box = "document.querySelector('input[aria-label=gates_off]')";
+    await tab.ev("__mine(); document.querySelector('details.settings').open = true");
+    await sleep(900);
+    await tab.click(box);
+    await tab.ev(`${box}.select()`);
+    await tab.type("half");
+    const doc = stored();
+    doc.machine.gates_off = ["zz"];
+    writeFileSync(file, JSON.stringify(doc));
+    // The page has read it by now, and leaves the panel as it is while someone types there.
+    const reads = await tab.ev("performance.getEntriesByName(location.origin + '/whoami').length");
+    await tab.ev("window.dispatchEvent(new Event('focus'))");
+    await tab.until(`performance.getEntriesByName(location.origin + '/whoami').length > ${reads}`, "a newer read");
+    await sleep(500);
+    await enter(tab);
+    await tab.until("[...document.querySelectorAll('#notices *')].some((e) => e.textContent.includes(\"Couldn't change gates_off\"))");
+    assert.deepEqual(stored().machine.gates_off, ["zz"]);
   },
 
   async "what is typed while a note is being saved stays, and is saved next"(site, tab) {

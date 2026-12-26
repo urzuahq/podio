@@ -147,7 +147,10 @@ fn gate_card(app: &App, subject: &str, shown: &str) -> Result<Value, Outcome> {
     if doc["github"]["status"] != "ok" {
         return Err(no(
             503,
-            "GitHub can't be read, so the gate can't be checked; try again",
+            format!(
+                "GitHub can't be read, so the gate can't be checked; try again: {}",
+                py_str(doc["github"].get("reason"))
+            ),
         ));
     }
     let c = doc["cards"]
@@ -918,6 +921,13 @@ pub(super) fn approve(app: &App, login: &str, body: &Value, su: &StepUp) -> Outc
         if let Some(l) = ratelimit::in_value(&out, clock::now_secs()) {
             out["rate_limited"] = json!(true);
             out["retry_at"] = json!(clock::iso(l.retry_at));
+            let zone = read(app).map(|st| crate::records::tz::Zone::of(&st).iso(l.retry_at));
+            let at = zone.ok().and_then(|t| t.get(11..16).map(str::to_string));
+            out["error"] = json!(format!(
+                "Not approved, and not queued: tap again after {}. {}",
+                at.unwrap_or_else(|| clock::iso(l.retry_at)),
+                py_str(out.get("error"))
+            ));
             return (503, out);
         }
     }

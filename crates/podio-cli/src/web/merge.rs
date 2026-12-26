@@ -202,8 +202,7 @@ impl Given {
             },
             tapped_at: field("tapped_at")
                 .or_else(|| field("approved_at"))
-                .or_else(|| field("at"))
-                .unwrap_or_else(now),
+                .or_else(|| field("at"))?,
         })
     }
 
@@ -229,6 +228,7 @@ impl Given {
 /// Makes `entry` one podio acts on later: what it was given for, the person's envelope, and the
 /// page's signature over both.
 fn keep(app: &App, mt: &MergeTodo, given: Given, entry: &mut Value) {
+    entry["title"] = mt.t["title"].clone();
     given.put(entry);
     super::broker::hold(entry);
     super::broker::seal(&app.scope, &py_str(mt.t.get("id")), entry);
@@ -248,8 +248,8 @@ fn start_again(app: &App, id: &str, entry: &Value, why: &str) -> Value {
 
 /// What a kept entry was given for, while that is still what the task has.
 fn kept_still(app: &App, entry: &Value, mt: &MergeTodo) -> Result<Given, String> {
-    let kept = Given::of(entry)
-        .ok_or("it was kept before podio noted the PR and class it was for; confirm it again")?;
+    let kept =
+        Given::of(entry).ok_or("it doesn't say all it was given for, or when; confirm it again")?;
     if !super::broker::sealed(&app.scope, &py_str(mt.t.get("id")), entry) {
         return Err("the page didn't sign what it was given for; confirm it again".into());
     }
@@ -825,6 +825,10 @@ fn merge_todo_now(
         if past_red.is_some() {
             p["red"] = json!(done.past_red);
         }
+        let asked = done.req.asked_changes();
+        if !asked.is_empty() {
+            p["changes_by"] = json!(asked);
+        }
         auth.put(&mut p);
         log_event(app, login, "merge.override", &mt.url, &p);
     }
@@ -862,8 +866,9 @@ fn merge_todo_now(
     let mut p =
         json!({"todo": mt.t["id"], "head": mt.head, "by": login, "merged": sha, "override": over});
     auth.put(&mut p);
-    if past_red.is_some() {
-        record_overridden(app, login, &mt, &done.past_red);
+    let past = done.req.by_name(done.req.past(&done.past_red));
+    if past_red.is_some() || (over && !past.is_empty()) {
+        record_overridden(app, login, &mt, &done.past_red, &past);
     }
     let first = if done.approved {
         "; approved it first"
@@ -873,10 +878,13 @@ fn merge_todo_now(
     let overriding = if past_red.is_some() {
         Some(format!(
             "overridden by {login} past {}{first}",
-            quote_all(&done.req.past(&done.past_red))
+            quote_all(&past)
         ))
     } else {
-        (over && !unmet.is_empty()).then(|| format!("overriding: {}{first}", quote_all(&unmet)))
+        (over && !unmet.is_empty()).then(|| {
+            let past = done.req.by_name(unmet);
+            format!("overriding: {}{first}", quote_all(&past))
+        })
     };
     settle_merged(app, tap, login, &mt, p, overriding.as_deref(), auth)
 }
@@ -1264,6 +1272,7 @@ fn leave_to_watch(
     let mut fresh = json!({"by": login, "as": gh::gh_login(), "approved_at": now(), "head": head,
                        "reruns": [], "red": [], "via": "watch", "auth": auth});
     super::broker::hold(&mut fresh);
+    fresh["title"] = mt.t["title"].clone();
     let kept = tap.given(mt);
     let task = py_str(mt.t.get("id"));
     edit_shown(app, &Actor::User(login.to_string()), tap, |t| {
@@ -1329,15 +1338,23 @@ fn record_handoff(
     let user = Actor::User(login.to_string());
     let head = mt.head.clone();
     let tid = mt.t["id"].clone();
-    match res {
+    // What kept the merge from GitHub: its own refusal, or something podio saw before it asked.
+    let not_handed = |why: &str| {
+        let via = via.unwrap_or_default();
+        if matches!(res, Handoff::NotAsked(_)) {
+            format!("{via} not asked for: {why}")
+        } else {
+            format!("{via} refused: {why}")
+        }
+    };
+    match &res {
         // The watch merges on the machine's login, which was just told it may not finish this.
-        Handoff::Refused(f) if crate::records::github::person_refused() && approved => (
-            502,
-            json!({"error": approved_but(mt, &f), "approved": head}),
-        ),
+        Handoff::Refused(f) if crate::records::github::person_refused() && approved => {
+            (502, json!({"error": approved_but(mt, f), "approved": head}))
+        }
         Handoff::Refused(f) if crate::records::github::person_refused() => no(502, f),
-        Handoff::Refused(f) => {
-            let why = (!gh::CLEAN_STATUS.is_match(&f)).then(|| {
+        Handoff::Refused(f) | Handoff::NotAsked(f) => {
+            let why = (!gh::CLEAN_STATUS.is_match(f)).then(|| {
                 f.lines()
                     .last()
                     .unwrap_or_default()
@@ -1360,7 +1377,7 @@ fn record_handoff(
             given.over = tap.given_over().to_vec();
             keep(app, mt, given, &mut aw);
             if let Some(w) = &why {
-                aw["fallback"] = json!(format!("{} refused: {w}", via.unwrap_or_default()));
+                aw["fallback"] = json!(not_handed(w));
             }
             let set = edit_shown(app, &user, tap, |t| {
                 if t["merge"]["head"] != head.as_str() {
@@ -1383,7 +1400,7 @@ fn record_handoff(
                 &json!({"todo": tid, "head": head, "via": "watch"}),
             );
             let tail = why
-                .map(|w| format!(" ({} refused: {w})", via.unwrap_or_default()))
+                .map(|w| format!(" ({})", not_handed(&w)))
                 .unwrap_or_default();
             (
                 202,
@@ -1435,9 +1452,10 @@ fn record_handoff(
     }
 }
 
-/// Stamps the PR's row with who merged it past which red checks, for the merged list and digest.
-fn record_overridden(app: &App, login: &str, mt: &MergeTodo, red: &[String]) {
-    let stamp = json!({"by": login, "red": red, "head": mt.head, "at": now()});
+/// Stamps the PR's row with who merged it past what, red checks and all else, for the merged list
+/// and digest.
+fn record_overridden(app: &App, login: &str, mt: &MergeTodo, red: &[String], past: &[String]) {
+    let stamp = json!({"by": login, "red": red, "past": past, "head": mt.head, "at": now()});
     let res = app.ctx.open().and_then(|mut s| {
         s.edit(&page_actor(), |st| {
             let rows = st.list_mut(Collection::Prs);
@@ -1700,14 +1718,14 @@ fn approve_merge_now(
                         &json!({"todo": mt.t["id"], "head": mt.head, "by": login,
                                 "step": "checks", "error": why, "then": "watch"}),
                     );
-                    Handoff::Refused(why)
+                    Handoff::NotAsked(why)
                 }
                 (None, Ok(flag)) => match still() {
                     Ok(()) => gh::hand_off(&mt.url, &mt.head, &via, flag),
                     // Kept for the watch only if the card is unchanged, which the write checks.
-                    Err((_, o)) => Handoff::Refused(py_str(o.get("error"))),
+                    Err((_, o)) => Handoff::NotAsked(py_str(o.get("error"))),
                 },
-                (None, Err(e)) => Handoff::Refused(e),
+                (None, Err(e)) => Handoff::NotAsked(e),
             };
             handed = Some((via, res));
         }
@@ -2728,7 +2746,8 @@ fn nudge_blocked(
 }
 
 fn waits_of(req: &gh::Req) -> Vec<String> {
-    req.blocked.iter().cloned().chain(req.unmet()).collect()
+    let unmet = req.by_name(req.unmet());
+    req.blocked.iter().cloned().chain(unmet).collect()
 }
 
 /// Keeps a PR GitHub holds from waiting on a check nobody re-runs: re-runs what the approval clears
@@ -3158,6 +3177,7 @@ fn unhand_stacked(
         "over",
         "tapped_at",
         "seal",
+        "title",
     ] {
         if let Some(v) = q.get(k) {
             aw[k] = v.clone();
@@ -3734,6 +3754,17 @@ pub(super) fn refresh_gates(app: &App, id: &str, url: &str, head: &str) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_kept_entry_with_no_time_says_nothing_it_was_given_for() {
+        let mut e = json!({"url": "u", "head": "h", "class": "standard", "clears": []});
+        assert!(Given::of(&e).is_none());
+        e["at"] = json!("2026-12-24T00:00:00+00:00");
+        assert_eq!(
+            Given::of(&e).unwrap().tapped_at,
+            "2026-12-24T00:00:00+00:00"
+        );
+    }
 
     const H: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
