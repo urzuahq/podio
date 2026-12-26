@@ -1393,6 +1393,9 @@ pub(super) struct Past<'a> {
     pub given_over: &'a [String],
 }
 
+/// How the error of a merge that failed begins when the PR couldn't be read after it.
+pub(super) const MERGE_UNSURE: &str = "GitHub didn't say whether it merged";
+
 /// Checks, approves if needed, and merges one PR at `head`. With a queue or auto-merge strategy
 /// and checks only pending, GitHub is asked to merge once they pass. Never while a required check
 /// is red (unless an approval clears it), running, or unreadable, even with `override_`, which asks
@@ -1600,18 +1603,25 @@ pub(super) fn run_merge(
     if !ok {
         // gh can fail after GitHub merged, so what GitHub says decides. Not after a rate limit: a
         // read that meets another would record it over the one the merge is queued behind.
+        let mut unsure = false;
         if !ratelimit::names_recorded_limit(&se) {
             let ms = merge_state(url);
+            unsure = ms.state.is_none();
             if ms.state.as_deref() == Some("MERGED") && ms.head.as_deref() == Some(head) {
                 out.sha = Some(ms.sha.unwrap_or_else(|| "unknown".into()));
                 return out;
             }
         }
         out.cause = Some(write_failed(&se));
-        out.error = Some(if se.is_empty() {
+        let why = if se.is_empty() {
             "gh pr merge failed".into()
         } else {
             se
+        };
+        out.error = Some(if unsure {
+            format!("{MERGE_UNSURE}; look at the PR before you tap again: {why}")
+        } else {
+            why
         });
         return out;
     }

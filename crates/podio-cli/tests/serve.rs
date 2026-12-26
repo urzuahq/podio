@@ -12236,6 +12236,95 @@ fn a_kept_approval_ends_a_day_after_the_tap_whatever_is_counted() {
 }
 
 #[test]
+fn short_holds_in_a_row_dont_keep_an_approval_past_its_day() {
+    if windowless() {
+        return;
+    }
+    let e = Env::new();
+    e.thread("central", "central", "here");
+    e.thread("api", "domain", "here");
+    github_pr(&e, HEAD, "APPROVED", false);
+    let ci = json!([{"name": "ci", "state": "IN_PROGRESS", "bucket": "pending", "startedAt": "2026-12-10T00:00:00Z"}]);
+    fs::write(e.dir.join("gh/checks.json"), ci.to_string()).unwrap();
+    let kept = json!({"by": ME, "head": HEAD, "tapped_at": utc_ago(23), "approved_at": utc_ago(23),
+        "via": "watch", "url": PR7, "class": "standard", "clears": [], "auth": "passkey"});
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({"awaiting": kept}));
+    let _s = e.serve_with(Stdio::inherit(), &[("PODIO_MERGE_WATCH_EVERY", "1")]);
+    let aw = || todo_of(&e, id)["merge"]["awaiting"].clone();
+    // A short hold, with the approval a day old by the time it ends.
+    let hold = || {
+        e.ok(
+            "central",
+            &["pr", "hold", PR7, "--until", "2999-01-01T00:00:00Z"],
+        );
+        assert!(eventually(|| aw()["held"].is_array()), "{}", aw());
+        e.edit(|st| first_merge(st)["awaiting"]["tapped_at"] = json!(utc_ago(24)));
+        e.ok("central", &["pr", "hold", PR7, "--clear"]);
+        assert!(eventually(|| aw()["held"].is_null()), "{}", aw());
+    };
+    hold();
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(aw()["failed"].is_null(), "it has its hour: {}", aw());
+    hold();
+    assert!(eventually(|| aw()["cause"] == "expired"), "{}", aw());
+}
+
+#[test]
+fn a_merge_podio_cant_read_back_isnt_called_not_merged() {
+    let e = Env::new();
+    github_pr(&e, HEAD, "REVIEW_REQUIRED", false);
+    let down = "gh: Bad Gateway (HTTP 502)";
+    fs::write(e.dir.join("gh/merge.fail"), format!("{down}\n")).unwrap();
+    let hook = e.dir.join("gh/limit.api+graphql");
+    let hook = format!("echo '{down}' > {}\n", hook.display());
+    fs::write(e.dir.join("gh/hook.pr+merge"), hook).unwrap();
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+    let (s, mut a) = signed_in(&e);
+    checked_card(&s, &format!("todo:{id}"));
+    let body = merge_body(&s, id, HEAD, false);
+    let r = s.post("/merge", s.step_up(&mut a, "/merge", &body));
+    assert_eq!(r.status, 502, "{}", r.text);
+    let said = r.body["error"].as_str().unwrap();
+    assert!(
+        said.starts_with("approved at aaaaaaa on GitHub, and GitHub didn't say whether it merged"),
+        "{said}"
+    );
+    assert!(!said.contains("not merged"), "{said}");
+}
+
+#[test]
+fn an_override_past_red_that_meets_a_limit_after_its_approval_is_logged() {
+    let e = Env::new();
+    github_pr(&e, HEAD, "REVIEW_REQUIRED", false);
+    red_check(&e);
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+    let (s, mut a) = signed_in(&e);
+    checked_card(&s, &format!("todo:{id}"));
+    spent(&e, 1800);
+    let (rate, later) = (e.dir.join("gh/rate.json"), e.dir.join("rate.json"));
+    fs::rename(&rate, &later).unwrap();
+    on_approval(
+        &e,
+        &format!(
+            "cp {} {}\necho '{PRIMARY_LIMIT}' > {}\n",
+            later.display(),
+            rate.display(),
+            e.dir.join("gh/limit.pr+view").display()
+        ),
+    );
+    let mut body = merge_body(&s, id, HEAD, false);
+    body["override_red"] = json!(["ci"]);
+    body["override_unmet"] = json!(["ci (failure)", "your approval"]);
+    let r = s.post("/merge", s.step_up(&mut a, "/merge", &body));
+    assert_eq!(r.status, 502, "{}", r.text);
+    assert_eq!(r.body["approved"], HEAD, "{}", r.text);
+    let ev = e.store().events(Some("merge.failed"), 0).unwrap();
+    assert_eq!(ev.len(), 1, "{ev:?}");
+    assert_eq!(ev[0].payload["override_red"], json!(["ci"]), "{ev:?}");
+    assert_eq!(ev[0].payload["rate_limited"], true, "{ev:?}");
+}
+
+#[test]
 fn an_approval_a_retry_gives_keeps_the_time_of_its_tap() {
     if windowless() {
         return;
@@ -12799,6 +12888,7 @@ fn a_hold_that_ends_signs_an_approval_again_only_if_it_was_signed() {
         if planted {
             e.edit(|st| first_merge(st)["awaiting"]["tapped_at"] = json!(utc_ago(1)));
         }
+        std::thread::sleep(Duration::from_secs(2));
         e.ok("central", &["pr", "hold", PR7, "--clear"]);
         github_pr(&e, HEAD, "APPROVED", true);
         if planted {
@@ -12865,7 +12955,7 @@ fn a_setting_changes_only_from_the_value_the_page_showed() {
     assert_eq!(r.status, 200, "{}", r.text);
     let r = s.post("/security/set", signed);
     assert_eq!(r.status, 409, "{}", r.text);
-    assert!(r.text.contains("reload the page"), "{}", r.text);
+    assert!(r.text.contains("look at it again"), "{}", r.text);
     assert_eq!(security_file(&e)["machine"]["bypass_warning"], "warn");
 }
 

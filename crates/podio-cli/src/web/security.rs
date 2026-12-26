@@ -46,6 +46,16 @@ fn scope_of<'a>(app: &'a App, body: &Value) -> Option<&'a str> {
     (body.get("scope_only") == Some(&Value::Bool(true))).then_some(app.scope.as_str())
 }
 
+/// What helps after a refused change. A page that names the value it showed brings its row up to
+/// date by itself; one from before an upgrade doesn't.
+fn what_next(body: &Value, shown: &str) -> &'static str {
+    if body.get(shown).is_some() {
+        "look at it again, then change it if you still want to"
+    } else {
+        "reload the page"
+    }
+}
+
 /// `POST /security/set {key, value, from, from_machine?, scope_only?}`, where `from` is the value the
 /// page showed, which must still be it. So must `from_machine`, the machine's value beside it, when
 /// a machine-wide change goes past the scope's own. A body without `from`, as a page opened before an upgrade sends it, gets
@@ -80,12 +90,14 @@ pub(super) fn set(
         Ok(c) => c,
         Err(NotSet::Refused(e)) => return (403, json!({"error": e, "auth": "failed"})),
         Err(NotSet::Changed(now)) => {
-            let error = format!("{key} is {now} now, not what the page showed; reload the page");
+            let next = what_next(body, "from");
+            let error = format!("{key} is {now} now, not what the page showed; {next}");
             return (409, json!({"error": error, "now": now}));
         }
         Err(NotSet::ChangedBeneath(now)) => {
+            let next = what_next(body, "from_machine");
             let error = format!(
-                "{key} is {now} now for the whole machine, not what the page showed; reload the page"
+                "{key} is {now} now for the whole machine, not what the page showed; {next}"
             );
             return (409, json!({"error": error, "now": now}));
         }

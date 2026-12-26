@@ -36,3 +36,4 @@ The person believes a tapped card is done. An approval that failed was marked on
 > | 2026-12-24 | An approval that is over needs a new tap, whatever it ended for. | additive |
 > | 2026-12-24 | A kept approval lasts a day; the time without an answer is kept beside the watch. | additive |
 > | 2026-12-24 | A hold, an order and every answer end the note of GitHub not answering. | additive |
+> | 2026-12-26 | A wait on a hold, an order or a base PR doesn't count, and the day goes on after it; an hour is given once. | additive |

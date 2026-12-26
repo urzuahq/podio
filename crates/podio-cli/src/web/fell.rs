@@ -438,7 +438,7 @@ fn tell_owner(st: &mut State, owner: Option<&str>, m: &Said) -> String {
 
 /// The live entries of open tasks that podio itself, not GitHub, waits on and that waited a day since
 /// the tap: the todo's id and the entry's name. A stacked PR, and one a hold or an order stops, may
-/// wait longer; their day starts when that is over.
+/// wait longer; their day goes on when that is over.
 pub(super) fn expired(st: &State) -> Vec<(String, &'static str)> {
     let mut out = Vec::new();
     for t in st.list(Collection::Todos).iter().filter(|t| todo_open(t)) {
