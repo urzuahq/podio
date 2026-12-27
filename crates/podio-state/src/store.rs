@@ -77,7 +77,11 @@ impl<'a> Reads<'a> {
 #[derive(Debug, Default)]
 pub struct EventFilter<'a> {
     pub after: i64,
+    /// Only events with a smaller id.
+    pub before: Option<i64>,
     pub since_ts: Option<&'a str>,
+    /// Only events earlier than this time.
+    pub until_ts: Option<&'a str>,
     pub kind_like: Option<&'a str>,
     pub actor: Option<&'a str>,
     pub domain: Option<&'a str>,
@@ -535,13 +539,37 @@ impl Store {
         f: &EventFilter<'_>,
         limit: Option<usize>,
     ) -> Result<Vec<Event>, Error> {
+        let mut out = Vec::new();
+        self.each_event(f, limit, |e| {
+            out.push(e);
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
+    /// Hands `each` the events [`Store::events_tail`] returns, one at a time as they are read, and
+    /// stops at its first error. A broker answers in one piece, so there they are all read first.
+    pub fn each_event(
+        &self,
+        f: &EventFilter<'_>,
+        limit: Option<usize>,
+        mut each: impl FnMut(Event) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         if let Some(r) = &self.remote {
-            return r.events_tail(f, limit);
+            return r.events_tail(f, limit)?.into_iter().try_for_each(each);
         }
         let mut clauses = vec!["id > ?".to_string()];
         let mut args: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(f.after)];
+        if let Some(id) = f.before {
+            clauses.push("id < ?".into());
+            args.push(Box::new(id));
+        }
         if let Some(ts) = f.since_ts {
             clauses.push("ts >= ?".into());
+            args.push(Box::new(ts.to_string()));
+        }
+        if let Some(ts) = f.until_ts {
+            clauses.push("ts < ?".into());
             args.push(Box::new(ts.to_string()));
         }
         if let Some(p) = f.kind_like {
@@ -563,7 +591,8 @@ impl Store {
         let limit = limit.map_or(-1, |n| i64::try_from(n).unwrap_or(i64::MAX));
         args.push(Box::new(limit));
         let sql = format!(
-            "SELECT id, ts, actor, kind, key, payload FROM events WHERE {} ORDER BY id DESC LIMIT ?",
+            "SELECT id, ts, actor, kind, key, payload FROM events WHERE id IN \
+             (SELECT id FROM events WHERE {} ORDER BY id DESC LIMIT ?) ORDER BY id",
             clauses.join(" AND ")
         );
         let mut q = self.conn.prepare(&sql)?;
@@ -580,10 +609,9 @@ impl Store {
                 ))
             },
         )?;
-        let mut out = Vec::new();
         for row in rows {
             let (id, ts, actor, kind, key, payload) = row?;
-            out.push(Event {
+            each(Event {
                 id,
                 ts,
                 actor,
@@ -594,10 +622,9 @@ impl Store {
                 },
                 key,
                 payload: loads(&payload)?,
-            });
+            })?;
         }
-        out.reverse();
-        Ok(out)
+        Ok(())
     }
 }
 

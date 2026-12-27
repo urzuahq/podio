@@ -685,4 +685,66 @@ fn log_limit_and_filters_apply_in_the_query_to_the_newest_rows() {
         &["log", "--json", "--since", &since, "--limit", "2"],
     ));
     assert_eq!(after, all[all.len() - 2..]);
+
+    let until = all[all.len() - 2].to_string();
+    let between = ids(&e.ok(
+        "central",
+        &["log", "--json", "--since", &since, "--until", &until],
+    ));
+    assert_eq!(between, all[all.len() - 3..all.len() - 2]);
+}
+
+fn add_event(e: &Env, ts: &str, payload: &str) {
+    rusqlite::Connection::open(e.dir.join("state/t/state.db"))
+        .unwrap()
+        .execute(
+            "INSERT INTO events (ts, actor, kind, key, payload) VALUES (?, 'central', 'x.y', NULL, ?)",
+            [ts, payload],
+        )
+        .unwrap();
+}
+
+#[test]
+fn log_reads_a_span_of_time_in_any_offset() {
+    let e = Env::new();
+    e.ok("central", &["todo", "add", "Item"]);
+    for h in ["09", "10", "11", "12"] {
+        add_event(&e, &format!("2026-01-02T{h}:00:00+00:00"), "{}");
+    }
+    for (since, until) in [
+        ("2026-01-02T10:00:00+00:00", "2026-01-02T12:00:00+00:00"),
+        ("2026-01-02T10:00:00Z", "2026-01-02T12:00:00Z"),
+        ("2026-01-02T12:00:00+02:00", "2026-01-02T14:00:00+02:00"),
+    ] {
+        let got = e.ok(
+            "central",
+            &["log", "--json", "--since", since, "--until", until],
+        );
+        let hours: Vec<&str> = got
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|ev| &ev["ts"].as_str().unwrap()[11..13])
+            .collect();
+        assert_eq!(hours, ["10", "11"], "{since} to {until}");
+    }
+    let day = e.ok("central", &["log", "--json", "--until", "2026-01-03"]);
+    assert_eq!(day.as_array().unwrap().len(), 4);
+    assert!(e
+        .fails("central", &["log", "--until", "soon"])
+        .contains("invalid isoformat string: 'soon'"));
+}
+
+#[test]
+fn log_prints_each_row_before_it_reads_the_next() {
+    let e = Env::new();
+    e.ok("central", &["todo", "add", "Item"]);
+    add_event(&e, "2026-01-02T10:00:00+00:00", "{\"n\": 1}");
+    add_event(&e, "2026-01-02T11:00:00+00:00", "not json");
+    for args in [&["log"][..], &["log", "--json"]] {
+        let o = e.run("central", args);
+        assert!(!o.status.success());
+        let got = String::from_utf8(o.stdout).unwrap();
+        assert!(got.contains("{\"n\": 1}"), "{args:?}: {got}");
+    }
 }
