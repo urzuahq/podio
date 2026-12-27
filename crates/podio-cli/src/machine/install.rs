@@ -11,8 +11,8 @@ use crate::scope::Ctx;
 
 const LIB: &str = ".local/lib/podio";
 
-const DEFAULT_EXPORTS: &str = r#"#!/bin/sh
-export PODIO_STATE_ROOT="$HOME/.local/share/orchestration" PODIO_STATE_FILE=orch.db
+/// What a wrapper needs on a machine whose files lie in the older engine's folders.
+const OLD_EXPORTS: &str = r#"export PODIO_STATE_ROOT="$HOME/.local/share/orchestration" PODIO_STATE_FILE=orch.db
 export PODIO_HOSTS_FILE="$HOME/.config/orchestration/hosts.json"
 export PODIO_SPOOL="$HOME/.local/share/orchestration/spool"
 export PODIO_LEGACY_REPO_CONFIG=.orch/config.yml
@@ -224,6 +224,7 @@ impl Machine<'_> {
 }
 
 const READ_WRAPPER: &str = r#"w="$HOME/.local/bin/podio"
+if [ -e "$HOME/.local/share/orchestration" ] || [ -e "$HOME/.config/orchestration" ]; then echo old; else echo new; fi
 if [ -L "$w" ]; then printf 'symlink\n%s\n' "$(readlink -f "$w")"
 elif [ -f "$w" ]; then printf 'file\n'; cat "$w"
 elif [ -e "$w" ]; then echo other
@@ -274,11 +275,12 @@ fn wrapper_with(text: &str, sha: &str) -> String {
     )
 }
 
-fn default_wrapper(sha: &str) -> String {
-    format!("{DEFAULT_EXPORTS}exec \"$HOME/{LIB}/podio-{sha}\" \"$@\"\n")
+fn default_wrapper(sha: &str, old_folders: bool) -> String {
+    let exports = if old_folders { OLD_EXPORTS } else { "" };
+    format!("#!/bin/sh\n{exports}exec \"$HOME/{LIB}/podio-{sha}\" \"$@\"\n")
 }
 
-fn decide(existing: Existing, sha: &str, init: bool) -> Result<Change, String> {
+fn decide(existing: Existing, sha: &str, init: bool, old_folders: bool) -> Result<Change, String> {
     let need_init = |what: &str| {
         if init {
             Ok(())
@@ -298,7 +300,7 @@ fn decide(existing: Existing, sha: &str, init: bool) -> Result<Change, String> {
             need_init("~/.local/bin/podio doesn't exist")?;
             Ok(Change {
                 previous: None,
-                new_wrapper: default_wrapper(sha),
+                new_wrapper: default_wrapper(sha, old_folders),
                 backup: None,
                 rollback: "rm ~/.local/bin/podio".into(),
             })
@@ -309,7 +311,7 @@ fn decide(existing: Existing, sha: &str, init: bool) -> Result<Change, String> {
             ))?;
             Ok(Change {
                 previous: None,
-                new_wrapper: default_wrapper(sha),
+                new_wrapper: default_wrapper(sha, old_folders),
                 backup: None,
                 rollback: format!("ln -sfn {} ~/.local/bin/podio", sh_quote(&target)),
             })
@@ -318,7 +320,7 @@ fn decide(existing: Existing, sha: &str, init: bool) -> Result<Change, String> {
             need_init("~/.local/bin/podio is not a podio wrapper")?;
             Ok(Change {
                 previous: None,
-                new_wrapper: default_wrapper(sha),
+                new_wrapper: default_wrapper(sha, old_folders),
                 rollback: format!("cp -p ~/{LIB}/{backup_file} ~/.local/bin/podio"),
                 backup: Some(backup_file),
             })
@@ -360,7 +362,7 @@ printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$line" >> "$lib/ROLLBACK"
     )
 }
 
-fn plan_lines(bin: &Binary, c: &Change) -> Vec<String> {
+fn plan_lines(bin: &Binary, c: &Change, old_folders: bool) -> Vec<String> {
     let mut plan = vec![
         format!(
             "copy {} ({} bytes, sha256 {}) to ~/{LIB}/podio-{}",
@@ -378,6 +380,12 @@ fn plan_lines(bin: &Binary, c: &Change) -> Vec<String> {
         "rewrite ~/.local/bin/podio to exec ~/{LIB}/podio-{}",
         bin.sha
     ));
+    if c.previous.is_none() && old_folders {
+        plan.push(
+            "keep the folders this machine has: ~/.local/share/orchestration, ~/.config/orchestration"
+                .to_string(),
+        );
+    }
     plan.push(format!("append to ~/{LIB}/ROLLBACK: {}", c.rollback));
     plan.push("run ~/.local/bin/podio --version".to_string());
     plan
@@ -428,18 +436,21 @@ fn install_host(sys: &dyn Sys, host: &Value, bin: &Binary, a: &Args, limits: Lim
         target,
         limits,
     };
-    let existing = match m.script(READ_WRAPPER) {
-        Ok(out) => classify(&out),
+    let (old_folders, existing) = match m.script(READ_WRAPPER) {
+        Ok(out) => {
+            let (folders, wrapper) = out.split_once('\n').unwrap_or((&out, ""));
+            (folders == "old", classify(wrapper))
+        }
         Err(e) => return fail(None, &e),
     };
-    let change = match decide(existing, &bin.sha, a.init) {
+    let change = match decide(existing, &bin.sha, a.init, old_folders) {
         Ok(c) => c,
         Err(e) => return fail(None, &e),
     };
     if a.dry_run {
         let mut v = report(&name, true, bin, Some(&change), None);
         v["dry_run"] = json!(true);
-        v["plan"] = json!(plan_lines(bin, &change));
+        v["plan"] = json!(plan_lines(bin, &change, old_folders));
         return v;
     }
     let part = format!("{LIB}/.podio-{}.part", bin.sha);

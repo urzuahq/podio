@@ -240,8 +240,10 @@ On each machine, in order, stopping at the first failure:
 4. Appends one line to `~/.local/lib/podio/ROLLBACK`: `<utc time> podio-<old> -> podio-<sha>: <command>`.
 5. Runs `~/.local/bin/podio --version` and fails the machine if its answer doesn't name the sha.
 
-`--init` is for a machine with no podio wrapper. It writes the default wrapper, which is the
-cutover wrapper without `PODIO_KIT`:
+`--init` is for a machine with no podio wrapper; one that is there keeps its exports, as above. On a
+new machine it writes a wrapper with the `exec` line alone, so podio uses its own folders. Where
+`~/.local/share/orchestration` or `~/.config/orchestration` exists, it writes the cutover wrapper
+without `PODIO_KIT`, so podio goes on with the files already there:
 
 ```sh
 #!/bin/sh
@@ -253,7 +255,7 @@ export PODIO_CONFIG_ROOT="$HOME/.config/orchestration"
 exec "$HOME/.local/lib/podio/podio-<sha>" "$@"
 ```
 
-Add `export PODIO_KIT=<kit>` by hand if the kit isn't at `~/.config/podio/kit`. What `--init` replaces
+Add `export PODIO_KIT=<kit>` by hand if the kit isn't in `kit/` under the configuration folder. What `--init` replaces
 is kept: a script is copied to `wrapper-before-<sha>.sh`, a symlink's target goes into the
 rollback command.
 

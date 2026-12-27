@@ -177,11 +177,11 @@ fn a_fresh_machine_needs_init_and_then_gets_the_default_wrapper() {
         assert_eq!(l["rollback"], "rm ~/.local/bin/podio");
         assert!(l["version"].as_str().unwrap().contains(SHA));
         let w = h.wrapper(name);
-        assert!(w.starts_with("#!/bin/sh\nexport PODIO_STATE_ROOT="), "{w}");
-        assert!(w.contains("export PODIO_LEGACY_REPO_CONFIG=.orch/config.yml\n"));
-        assert!(w.ends_with(&format!(
-            "exec \"$HOME/.local/lib/podio/podio-{SHA}\" \"$@\"\n"
-        )));
+        assert_eq!(
+            w,
+            format!("#!/bin/sh\nexec \"$HOME/.local/lib/podio/podio-{SHA}\" \"$@\"\n"),
+            "podio's own default folders"
+        );
         let bin = h.file(name, &format!(".local/lib/podio/podio-{SHA}"));
         assert_eq!(
             fs::metadata(&bin).unwrap().permissions().mode() & 0o777,
@@ -195,6 +195,66 @@ fn a_fresh_machine_needs_init_and_then_gets_the_default_wrapper() {
             "{log}"
         );
     }
+}
+
+const OLD_FOLDERS: [&str; 2] = [".local/share/orchestration", ".config/orchestration"];
+
+#[test]
+fn init_again_changes_no_folder_a_machine_already_uses() {
+    let h = Home::new();
+    h.hosts(&["here", "far"]);
+    for name in ["here", "far"] {
+        h.put_wrapper(name, OLD_WRAPPER);
+        for dir in OLD_FOLDERS {
+            fs::create_dir_all(h.file(name, dir)).unwrap();
+            fs::write(h.file(name, dir).join("kept"), "as it was").unwrap();
+        }
+    }
+    for _ in 0..2 {
+        let (o, _) = h.install(&["--init"]);
+        assert!(o.status.success(), "{}", stderr(&o));
+        for name in ["here", "far"] {
+            assert_eq!(
+                h.wrapper(name),
+                OLD_WRAPPER.replace("podio-86fe364", &format!("podio-{SHA}"))
+            );
+            for dir in OLD_FOLDERS {
+                let kept = fs::read_to_string(h.file(name, dir).join("kept")).unwrap();
+                assert_eq!(kept, "as it was");
+            }
+            assert!(!h.file(name, ".local/share/podio").exists());
+        }
+    }
+}
+
+#[test]
+fn a_lost_wrapper_comes_back_with_the_folders_the_machine_has() {
+    let h = Home::new();
+    h.hosts(&["state", "config", "foreign", "new"]);
+    fs::create_dir_all(h.file("state", OLD_FOLDERS[0])).unwrap();
+    fs::create_dir_all(h.file("config", OLD_FOLDERS[1])).unwrap();
+    fs::create_dir_all(h.file("foreign", OLD_FOLDERS[0])).unwrap();
+    h.put_wrapper("foreign", "#!/bin/sh\nexec /usr/bin/other \"$@\"\n");
+    let (o, lines) = h.install(&["--init", "--dry-run"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let says = |name: &str| {
+        host(&lines, name)["plan"]
+            .to_string()
+            .contains("orchestration")
+    };
+    assert!(says("state") && says("config") && says("foreign") && !says("new"));
+    let (o, _) = h.install(&["--init"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    for name in ["state", "config", "foreign"] {
+        let w = h.wrapper(name);
+        assert!(
+            w.contains(
+                "PODIO_STATE_ROOT=\"$HOME/.local/share/orchestration\" PODIO_STATE_FILE=orch.db"
+            ) && w.contains("PODIO_CONFIG_ROOT=\"$HOME/.config/orchestration\""),
+            "{name}: {w}"
+        );
+    }
+    assert!(!h.wrapper("new").contains("export"));
 }
 
 #[test]
