@@ -12274,7 +12274,14 @@ fn a_hold_that_ends_while_no_server_runs_pauses_only_until_the_last_one_did() {
     if windowless() {
         return;
     }
-    for stands in [false, true] {
+    let last = now_secs() - 15 * 3600;
+    for (stands, at) in [
+        (false, last),
+        (true, last),
+        (false, i64::MIN),
+        (false, -1),
+        (false, now_secs() + 86_400),
+    ] {
         let e = Env::new();
         github_pr(&e, HEAD, "APPROVED", false);
         let ci = json!([{"name": "ci", "state": "IN_PROGRESS", "bucket": "pending", "startedAt": "2026-12-10T00:00:00Z"}]);
@@ -12285,7 +12292,7 @@ fn a_hold_that_ends_while_no_server_runs_pauses_only_until_the_last_one_did() {
         let id = merge_todo(&e, 7, HEAD, "standard", &json!({"awaiting": kept}));
         let cache = e.dir.join("home/.cache/podio");
         fs::create_dir_all(&cache).unwrap();
-        let ran = json!({"watch": {"at": now_secs() - 15 * 3600}});
+        let ran = json!({"watch": {"at": at}});
         fs::write(cache.join("watch-ran-t.json"), ran.to_string()).unwrap();
         let until = ["pr", "hold", PR7, "--until", "2999-01-01T00:00:00Z"];
         if stands {
@@ -12302,7 +12309,7 @@ fn a_hold_that_ends_while_no_server_runs_pauses_only_until_the_last_one_did() {
         // Ten hours before the hold, and the fifteen since the last server ran unless it still stood.
         let ago = if stands { 10 } else { 25 };
         let hour = aw()["hour_given"].is_string();
-        assert_eq!(hour, ago > 24, "{stands}: {}", aw());
+        assert_eq!(hour, ago > 24, "{stands}, {at}: {}", aw());
         if stands {
             let tap = aw()["tapped_at"].as_str().unwrap()[..13].to_string();
             let (a, b) = (utc_ago(10), utc_ago(9));

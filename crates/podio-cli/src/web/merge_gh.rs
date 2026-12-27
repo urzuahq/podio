@@ -826,7 +826,7 @@ fn read_cache(name: &str, ttl: i64) -> Map<String, Value> {
         .and_then(|t| serde_json::from_str::<Map<String, Value>>(&t).ok())
         .unwrap_or_default()
         .into_iter()
-        .filter(|(_, v)| v.is_object() && now - v["at"].as_i64().unwrap_or(0) < ttl)
+        .filter(|(_, v)| v.is_object() && now.saturating_sub(v["at"].as_i64().unwrap_or(0)) < ttl)
         .collect()
 }
 
@@ -850,7 +850,9 @@ fn ran_file(scope: &str) -> String {
 
 /// When a page server for `scope` last noted that it runs.
 pub(super) fn last_ran(scope: &str) -> Option<i64> {
-    read_cache(&ran_file(scope), i64::MAX).get("watch")?["at"].as_i64()
+    read_cache(&ran_file(scope), i64::MAX).get("watch")?["at"]
+        .as_i64()
+        .filter(|at| (0..=clock::now_secs()).contains(at))
 }
 
 /// Notes that one runs now. Not in the store, where each note would be a change to every open page.
