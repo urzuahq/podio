@@ -273,53 +273,124 @@ fn refused(h: &Home, why: &[&str]) {
         String::from_utf8_lossy(&o.stdout).into_owned()
     };
     let before = tree();
-    for args in [&["--init", "--dry-run"][..], &["--init"]] {
+    for args in [&["--init", "--dry-run"][..], &["--init"], &[]] {
         let (o, lines) = h.install(args);
         assert_eq!(o.status.code(), Some(1), "{args:?} is refused");
         let l = host(&lines, "far");
         assert_eq!(l["ok"], false, "{l}");
         let said = l["error"].as_str().unwrap();
         assert!(why.iter().all(|w| said.contains(w)), "{said}");
+        assert!(!said.contains("pass --init"), "{said}");
         assert_eq!(tree(), before, "{args:?} changes nothing");
     }
     assert!(!h.calls().contains("scp"), "nothing was copied");
 }
 
+/// Installs on `far` without `--init` once its wrapper is `text`, and returns the wrapper then.
+fn advised(h: &Home, text: &str) -> String {
+    let w = h.file("far", ".local/bin/podio");
+    let _ = fs::remove_file(&w);
+    h.put_wrapper("far", text);
+    let (o, _) = h.install(&[]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    h.wrapper("far")
+}
+
+const NO_SHA: &str = "exec \"$HOME/.local/lib/podio/podio-none\" \"$@\"";
+
 #[test]
 fn init_refuses_a_machine_with_folders_of_both_kinds() {
     for old in OLD_FOLDERS {
-        for own in [".local/share/podio", ".config/podio"] {
+        for (own, held) in [
+            (".local/share/podio", "demo/state.db"),
+            (".config/podio", "hosts.json"),
+            (".config/podio", "launch/demo/central.json"),
+            (".config/podio", "kit/central.md"),
+        ] {
             let h = Home::new();
             h.hosts(&["far"]);
             fs::create_dir_all(h.file("far", old)).unwrap();
-            fs::create_dir_all(h.file("far", own)).unwrap();
-            refused(&h, &[old, own, "docs/setup.md"]);
+            let held = h.file("far", own).join(held);
+            fs::create_dir_all(held.parent().unwrap()).unwrap();
+            fs::write(held, "").unwrap();
+            let exports = "export PODIO_STATE_ROOT=\"$HOME/.local/share/orchestration\"";
+            refused(&h, &[old, own, "holds your stores", NO_SHA, exports]);
+            let w = advised(&h, &format!("#!/bin/sh\n{exports}\n{NO_SHA}\n"));
+            assert!(w.contains(exports) && w.contains(SHA), "{w}");
         }
     }
 }
 
 #[test]
+fn a_used_old_machine_gets_its_folders_back() {
+    let h = Home::new();
+    h.hosts(&["far"]);
+    for file in [
+        ".config/podio/github.json",
+        ".config/podio/page-key",
+        ".config/podio/page-sessions.json",
+        ".config/podio/passkeys.json",
+        ".config/podio/public/demo.html",
+        ".config/podio/security.json",
+        ".config/podio/tools/0123",
+        ".local/share/podio/exec/journal.jsonl",
+        ".config/orchestration/hosts.json",
+        ".config/orchestration/launch/demo/central.json",
+        ".config/orchestration/security.json",
+        ".local/share/orchestration/demo/orch.db",
+        ".local/share/orchestration/exec/journal.jsonl",
+        ".local/share/orchestration/guard/log.jsonl",
+        ".local/share/orchestration/marks/thread.json",
+    ] {
+        let p = h.file("far", file);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, file).unwrap();
+    }
+    let (o, _) = h.install(&["--init"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let w = h.wrapper("far");
+    assert!(w.contains("PODIO_STATE_FILE=orch.db"), "{w}");
+    assert!(w.contains("PODIO_CONFIG_ROOT=\"$HOME/.config/orchestration\""));
+    let store = h.file("far", ".local/share/orchestration/demo/orch.db");
+    assert_eq!(
+        fs::read_to_string(store).unwrap(),
+        ".local/share/orchestration/demo/orch.db"
+    );
+}
+
+#[test]
 fn init_refuses_to_drop_podio_settings_from_what_it_replaces() {
     let edited = format!("{OLD_WRAPPER}# my note\n");
+    let kept = &OLD_WRAPPER[..OLD_WRAPPER.find("exec ").unwrap()];
     let latin: Vec<u8> = [b"#!/bin/sh\n# caf\xe9\n", &edited.as_bytes()[10..]].concat();
     for text in [edited.as_bytes(), &latin] {
-        for linked in [false, true] {
-            let h = Home::new();
-            h.hosts(&["far"]);
-            h.put_wrapper("far", "");
-            let w = h.file("far", ".local/bin/podio");
-            if linked {
-                let target = h.file("far", "mine/podio");
-                fs::create_dir_all(target.parent().unwrap()).unwrap();
-                fs::write(&target, text).unwrap();
-                fs::remove_file(&w).unwrap();
-                symlink(&target, &w).unwrap();
-            } else {
-                fs::write(&w, text).unwrap();
-            }
-            refused(&h, &["PODIO_", "exec", "~/.local/bin/podio"]);
-        }
+        let h = Home::new();
+        h.hosts(&["far"]);
+        h.put_wrapper("far", "");
+        fs::write(h.file("far", ".local/bin/podio"), text).unwrap();
+        refused(&h, &["PODIO_ variables", NO_SHA]);
+        let w = advised(&h, &format!("{kept}# my note\n{NO_SHA}\n"));
+        assert!(w.contains("export PODIO_FALLBACK=") && w.contains(SHA));
     }
+}
+
+#[test]
+fn init_refuses_a_link_to_a_script_with_podio_settings() {
+    let h = Home::new();
+    h.hosts(&["far"]);
+    let target = h.file("far", "mine/podio");
+    fs::create_dir_all(target.parent().unwrap()).unwrap();
+    fs::write(&target, OLD_WRAPPER).unwrap();
+    let w = h.file("far", ".local/bin/podio");
+    fs::create_dir_all(w.parent().unwrap()).unwrap();
+    symlink(&target, &w).unwrap();
+    refused(
+        &h,
+        &["Replace the link with a copy of the file it points to"],
+    );
+    let w = advised(&h, OLD_WRAPPER);
+    assert_eq!(w, OLD_WRAPPER.replace("86fe364", SHA));
+    assert_eq!(fs::read_to_string(target).unwrap(), OLD_WRAPPER);
 }
 
 #[test]

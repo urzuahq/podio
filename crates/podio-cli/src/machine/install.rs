@@ -224,9 +224,17 @@ impl Machine<'_> {
 }
 
 const READ_WRAPPER: &str = r#"w="$HOME/.local/bin/podio"
-for d in .local/share/orchestration .config/orchestration .local/share/podio .config/podio; do
-  if [ -e "$HOME/$d" ] || [ -L "$HOME/$d" ]; then printf 'folder ~/%s\n' "$d"; fi
+there() { [ -e "$1" ] || [ -L "$1" ]; }
+gone() { [ -L "$1" ] && [ ! -e "$1" ]; }
+for d in .local/share/orchestration .config/orchestration; do
+  if there "$HOME/$d"; then echo "folder ~/$d"; fi
 done
+d="$HOME/.local/share/podio"
+own=; if gone "$d"; then own=1; fi
+for s in "$d"/*; do if gone "$s" || there "$s/state.db"; then own=1; fi; done
+if [ "$own" ]; then echo 'folder ~/.local/share/podio'; fi
+d="$HOME/.config/podio"
+if gone "$d" || there "$d/hosts.json" || there "$d/launch" || there "$d/kit"; then echo 'folder ~/.config/podio'; fi
 if [ -f "$w" ] && LC_ALL=C grep -Iq PODIO_ "$w"; then echo settings; fi
 if [ -L "$w" ] && [ ! -e "$w" ]; then echo dangling; fi
 echo wrapper
@@ -254,6 +262,8 @@ fn exec_line(text: &str) -> Option<(usize, usize, &str, &str)> {
 }
 
 /// What a machine has: its podio folders, of either kind, and what stands at ~/.local/bin/podio.
+/// podio's own folders count only with a store or a machine's lists in them: caches, passkeys and
+/// security settings lie there on every machine.
 struct Found {
     old_folders: Vec<String>,
     own_folders: Vec<String>,
@@ -286,14 +296,19 @@ impl Found {
             return Some("~/.local/bin/podio links to a file that isn't there, so its settings can't be read. Mount its disk, or remove the link if nothing needs it, and run this again".into());
         }
         if self.settings {
+            if matches!(self.wrapper, Existing::Symlink(_)) {
+                return Some("~/.local/bin/podio is a link to a script that sets PODIO_ variables. Replace the link with a copy of the file it points to, and run podio install without --init".into());
+            }
             return Some(format!(
-                "~/.local/bin/podio sets PODIO_ variables that --init would drop. Make it a file whose last line is exec \"$HOME/{LIB}/podio-<sha>\" \"$@\", and run podio install without --init: it keeps every other line"
+                "~/.local/bin/podio sets PODIO_ variables, but isn't a wrapper podio can update. Make it UTF-8 text that starts with #! and ends, in place of its own exec line, with\n{}\nThen run podio install without --init: it fills in the version and keeps every other line",
+                exec_of("none")
             ));
         }
         (!self.old_folders.is_empty() && !self.own_folders.is_empty()).then(|| {
             format!(
-                "this machine has podio folders of both kinds ({}), and nothing says which it uses. Write ~/.local/bin/podio by hand as docs/setup.md shows, and run podio install without --init",
-                [self.old_folders.as_slice(), &self.own_folders].concat().join(", ")
+                "this machine has podio folders of both kinds ({}), and nothing says which it uses. Choose the kind whose folder in ~/.local/share holds your stores. For ~/.local/share/podio, write ~/.local/bin/podio as\n#!/bin/sh\n{}\nFor ~/.local/share/orchestration, put these lines between the two:\n{OLD_EXPORTS}Make the file executable, and run podio install without --init: it fills in the version",
+                [self.old_folders.as_slice(), &self.own_folders].concat().join(", "),
+                exec_of("none")
             )
         })
     }
@@ -328,18 +343,20 @@ fn wrapper_with(text: &str, sha: &str) -> String {
 
 fn default_wrapper(sha: &str, old_folders: bool) -> String {
     let exports = if old_folders { OLD_EXPORTS } else { "" };
-    format!("#!/bin/sh\n{exports}exec \"$HOME/{LIB}/podio-{sha}\" \"$@\"\n")
+    format!("#!/bin/sh\n{exports}{}\n", exec_of(sha))
+}
+
+fn exec_of(sha: &str) -> String {
+    format!("exec \"$HOME/{LIB}/podio-{sha}\" \"$@\"")
 }
 
 fn decide(found: Found, sha: &str, init: bool) -> Result<Change, String> {
     let old_folders = !found.old_folders.is_empty();
     let unclear = found.unclear();
-    let need_init = |what: &str| {
-        if init {
-            unclear.clone().map_or(Ok(()), Err)
-        } else {
-            Err(format!("{what}; pass --init to replace it"))
-        }
+    let need_init = |what: &str| match &unclear {
+        Some(why) => Err(why.clone()),
+        None if init => Ok(()),
+        None => Err(format!("{what}; pass --init to replace it")),
     };
     let backup_file = format!("wrapper-before-{sha}.sh");
     match found.wrapper {
