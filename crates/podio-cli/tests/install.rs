@@ -259,7 +259,7 @@ fn a_lost_wrapper_comes_back_with_the_folders_the_machine_has() {
 
 /// Runs `--init` on machine `far`, which must be refused for a reason that names `why` and leave
 /// the machine as it was.
-fn refused(h: &Home, why: &[&str]) {
+fn refused(h: &Home, why: &[&str]) -> String {
     let tree = || {
         let o = Command::new("sh")
             .args([
@@ -281,9 +281,16 @@ fn refused(h: &Home, why: &[&str]) {
         let said = l["error"].as_str().unwrap();
         assert!(why.iter().all(|w| said.contains(w)), "{said}");
         assert!(!said.contains("pass --init"), "{said}");
+        assert_eq!(
+            stderr(&o),
+            format!("far: {said}\n"),
+            "readable as it stands"
+        );
         assert_eq!(tree(), before, "{args:?} changes nothing");
     }
     assert!(!h.calls().contains("scp"), "nothing was copied");
+    let (o, _) = h.install(&["--init"]);
+    stderr(&o)
 }
 
 /// Installs on `far` without `--init` once its wrapper is `text`, and returns the wrapper then.
@@ -314,11 +321,93 @@ fn init_refuses_a_machine_with_folders_of_both_kinds() {
             fs::create_dir_all(held.parent().unwrap()).unwrap();
             fs::write(held, "").unwrap();
             let exports = "export PODIO_STATE_ROOT=\"$HOME/.local/share/orchestration\"";
-            refused(&h, &[old, own, "holds your stores", NO_SHA, exports]);
-            let w = advised(&h, &format!("#!/bin/sh\n{exports}\n{NO_SHA}\n"));
+            let said = refused(&h, &[old, own, "holds your stores", NO_SHA, exports]);
+            let between = |a: &str, b: &str| {
+                let rest = &said[said.find(a).unwrap() + a.len()..];
+                rest[..rest.find(b).unwrap()].to_string()
+            };
+            let two = between("write ~/.local/bin/podio as\n", "For ~/.local/share/orch");
+            let w = advised(&h, &two);
+            assert_eq!(w, two.replace("podio-none", &format!("podio-{SHA}")));
+            let lines = between("between the two:\n", "Make the file");
+            let w = advised(&h, &two.replacen('\n', &format!("\n{lines}"), 1));
             assert!(w.contains(exports) && w.contains(SHA), "{w}");
         }
     }
+}
+
+#[test]
+fn a_lost_wrapper_is_copied_back_from_the_newest_one_kept() {
+    let h = Home::new();
+    h.hosts(&["far"]);
+    for dir in [".local/share/orchestration", ".config/podio/launch"] {
+        fs::create_dir_all(h.file("far", dir)).unwrap();
+    }
+    fs::create_dir_all(h.file("far", ".local/bin")).unwrap();
+    let lib = h.file("far", ".local/lib/podio");
+    fs::create_dir_all(&lib).unwrap();
+    let last = OLD_WRAPPER.replace(
+        "export  ODD",
+        "export PODIO_KIT=\"$HOME/my kit\"\nexport  ODD",
+    );
+    let foreign = "#!/bin/sh\nexport PODIO_KIT=/no\nexec /usr/bin/other\n";
+    for (name, text, day) in [
+        ("wrapper-zzz9999.sh", OLD_WRAPPER, "01"),
+        ("wrapper-86fe364.sh", last.as_str(), "02"),
+        ("wrapper-aaa1111.sh", foreign, "03"),
+        ("wrapper-before-bbb2222.sh", OLD_WRAPPER, "04"),
+    ] {
+        fs::write(lib.join(name), text).unwrap();
+        let at = format!("202601{day}0000");
+        let set = Command::new("touch")
+            .args(["-t", &at])
+            .arg(lib.join(name))
+            .status()
+            .unwrap();
+        assert!(set.success());
+    }
+    let said = refused(
+        &h,
+        &[
+            "~/.local/lib/podio/wrapper-86fe364.sh",
+            "export PODIO_KIT=\"$HOME/my kit\"",
+            "by hand since the last install",
+        ],
+    );
+    let copy = said.lines().find(|l| l.starts_with("cp ")).unwrap();
+    let done = Command::new("sh")
+        .args(["-c", copy])
+        .env("HOME", h.root("far"))
+        .status()
+        .unwrap();
+    assert!(done.success());
+    let (o, _) = h.install(&[]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(h.wrapper("far"), last.replace("86fe364", SHA));
+}
+
+#[test]
+fn restored_folders_come_with_a_word_about_the_kit() {
+    let h = Home::new();
+    h.hosts(&["far", "new"]);
+    fs::create_dir_all(h.file("far", OLD_FOLDERS[0])).unwrap();
+    for args in [&["--init", "--dry-run"][..], &["--init"]] {
+        let (o, lines) = h.install(args);
+        assert!(o.status.success(), "{}", stderr(&o));
+        let note = host(&lines, "far")["note"].as_str().unwrap();
+        assert!(note.starts_with("no PODIO_KIT is set: if this machine used a kit, add it"));
+        assert!(host(&lines, "new").get("note").is_none());
+    }
+    let w = h.wrapper("far");
+    let at = w.trim_end().rfind('\n').unwrap() + 1;
+    let kit = "export PODIO_KIT=/my/kit\n";
+    let w = advised(&h, &format!("{}{kit}{}", &w[..at], &w[at..]));
+    assert!(w.contains(kit) && w.contains(SHA), "{w}");
+    let (_, lines) = h.install(&["--init"]);
+    assert!(
+        host(&lines, "far").get("note").is_none(),
+        "a wrapper is there"
+    );
 }
 
 #[test]

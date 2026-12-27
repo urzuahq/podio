@@ -245,7 +245,8 @@ new machine it writes a wrapper with the `exec` line alone, so podio uses its ow
 `~/.local/share/orchestration` or `~/.config/orchestration` exists, it writes the cutover wrapper
 without `PODIO_KIT`, so podio goes on with the files already there. It refuses, and changes nothing,
 where podio's own folders are in use as well (a store, `hosts.json`, `launch/` or `kit/` in them), where the script it would replace names a `PODIO_` variable, or
-where a symlink's target is missing. The cutover wrapper:
+where a symlink's target is missing. Where the wrapper is lost but an earlier install kept a copy, it
+refuses too and names the newest copy to put back. The cutover wrapper:
 
 ```sh
 #!/bin/sh
@@ -262,7 +263,8 @@ is kept: a script is copied to `wrapper-before-<sha>.sh`, a symlink's target goe
 rollback command.
 
 The output is one JSON line per machine, `{"host", "ok", "sha", "previous", "rollback"}`, plus
-`version` after a run, `error` on a failure and `plan` with `"dry_run": true` under `--dry-run`.
+`version` after a run, `note` where the older folders were restored without a `PODIO_KIT`, `error` on a
+failure (also printed as plain text on stderr) and `plan` with `"dry_run": true` under `--dry-run`.
 `previous` is the old sha (`null` when there was no podio wrapper) and `rollback` is the command
 that puts the old wrapper back, the same one the machine's `ROLLBACK` file holds:
 

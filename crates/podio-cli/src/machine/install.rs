@@ -223,6 +223,8 @@ impl Machine<'_> {
     }
 }
 
+const NO_KIT: &str = "no PODIO_KIT is set: if this machine used a kit, add it, as a line export PODIO_KIT=<kit> above the last line of ~/.local/bin/podio";
+
 const READ_WRAPPER: &str = r#"w="$HOME/.local/bin/podio"
 there() { [ -e "$1" ] || [ -L "$1" ]; }
 gone() { [ -L "$1" ] && [ ! -e "$1" ]; }
@@ -237,6 +239,7 @@ d="$HOME/.config/podio"
 if gone "$d" || there "$d/hosts.json" || there "$d/launch" || there "$d/kit"; then echo 'folder ~/.config/podio'; fi
 if [ -f "$w" ] && LC_ALL=C grep -Iq PODIO_ "$w"; then echo settings; fi
 if [ -L "$w" ] && [ ! -e "$w" ]; then echo dangling; fi
+if ! there "$w"; then ls -t "$HOME/.local/lib/podio" 2>/dev/null | sed -n 's/^wrapper-/backup wrapper-/p'; fi
 echo wrapper
 if [ -L "$w" ]; then printf 'symlink\n%s\n' "$(readlink -f "$w")"
 elif [ -f "$w" ]; then printf 'file\n'; cat "$w"
@@ -270,10 +273,26 @@ struct Found {
     /// The file at ~/.local/bin/podio, or the one it links to, is text that names a `PODIO_` variable.
     settings: bool,
     dangling: bool,
+    /// Where the wrapper is missing: the names of the copies earlier installs kept, newest first.
+    backups: Vec<String>,
+    /// The newest of them that is a podio wrapper, and its text.
+    kept: Option<(String, String)>,
     wrapper: Existing,
 }
 
 impl Found {
+    fn on(m: &Machine<'_>) -> Result<Found, String> {
+        let mut found = Found::read(&m.script(READ_WRAPPER)?);
+        for name in &found.backups {
+            let text = m.script(&format!("cat \"$HOME/{LIB}/{name}\"\n"))?;
+            if let Existing::Wrapper { text, .. } = classify(&format!("file\n{text}")) {
+                found.kept = Some((name.clone(), text));
+                break;
+            }
+        }
+        Ok(found)
+    }
+
     fn read(stdout: &str) -> Found {
         let (facts, wrapper) = stdout.split_once("wrapper\n").unwrap_or(("", stdout));
         let (old_folders, own_folders) = facts
@@ -286,6 +305,17 @@ impl Found {
             own_folders,
             settings: facts.lines().any(|l| l == "settings"),
             dangling: facts.lines().any(|l| l == "dangling"),
+            backups: facts
+                .lines()
+                .filter_map(|l| l.strip_prefix("backup "))
+                .filter(|n| {
+                    n.strip_prefix("wrapper-")
+                        .and_then(|n| n.strip_suffix(".sh"))
+                        .is_some_and(|sha| valid_sha(sha) && !sha.starts_with("before-"))
+                })
+                .map(str::to_string)
+                .collect(),
+            kept: None,
             wrapper: classify(wrapper),
         }
     }
@@ -302,6 +332,17 @@ impl Found {
             return Some(format!(
                 "~/.local/bin/podio sets PODIO_ variables, but isn't a wrapper podio can update. Make it UTF-8 text that starts with #! and ends, in place of its own exec line, with\n{}\nThen run podio install without --init: it fills in the version and keeps every other line",
                 exec_of("none")
+            ));
+        }
+        if let Some((name, text)) = &self.kept {
+            let sets: Vec<&str> = text.lines().filter(|l| l.contains("PODIO_")).collect();
+            let sets = if sets.is_empty() {
+                String::new()
+            } else {
+                format!(" It sets:\n{}", sets.join("\n"))
+            };
+            return Some(format!(
+                "podio's last wrapper here is kept as ~/{LIB}/{name}. Copy it back:\ncp -p ~/{LIB}/{name} ~/.local/bin/podio\nand run podio install without --init. A line added by hand since the last install isn't in it.{sets}"
             ));
         }
         (!self.old_folders.is_empty() && !self.own_folders.is_empty()).then(|| {
@@ -506,8 +547,8 @@ fn install_host(sys: &dyn Sys, host: &Value, bin: &Binary, a: &Args, limits: Lim
         target,
         limits,
     };
-    let found = match m.script(READ_WRAPPER) {
-        Ok(out) => Found::read(&out),
+    let found = match Found::on(&m) {
+        Ok(f) => f,
         Err(e) => return fail(None, &e),
     };
     let old_folders = found.old_folders.clone();
@@ -515,8 +556,16 @@ fn install_host(sys: &dyn Sys, host: &Value, bin: &Binary, a: &Args, limits: Lim
         Ok(c) => c,
         Err(e) => return fail(None, &e),
     };
-    if a.dry_run {
+    let restored = change.previous.is_none() && !old_folders.is_empty();
+    let done = || {
         let mut v = report(&name, true, bin, Some(&change), None);
+        if restored {
+            v["note"] = json!(NO_KIT);
+        }
+        v
+    };
+    if a.dry_run {
+        let mut v = done();
         v["dry_run"] = json!(true);
         v["plan"] = json!(plan_lines(bin, &change, &old_folders));
         return v;
@@ -534,7 +583,7 @@ fn install_host(sys: &dyn Sys, host: &Value, bin: &Binary, a: &Args, limits: Lim
         Err(e) => fail(Some(&change), &e),
         Ok(version) => {
             let version = version.trim().to_string();
-            let mut v = report(&name, true, bin, Some(&change), None);
+            let mut v = done();
             if !version.contains(&bin.sha) {
                 v["ok"] = json!(false);
                 v["error"] = json!(format!(
@@ -586,6 +635,11 @@ pub(super) fn run(sys: &dyn Sys, ctx: &Ctx, a: &Args) -> Result<(), Exit> {
     let mut failed = false;
     for r in &reports {
         out(r);
+        if let Some(why) = r["error"].as_str() {
+            let plain = |c: char| if c.is_control() && c != '\n' { ' ' } else { c };
+            let why: String = why.chars().map(plain).collect();
+            eprintln!("{}: {why}", r["host"].as_str().unwrap_or("?"));
+        }
         failed |= r["ok"] != json!(true);
     }
     if failed {
