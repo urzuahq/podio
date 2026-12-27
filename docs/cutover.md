@@ -243,7 +243,9 @@ On each machine, in order, stopping at the first failure:
 `--init` is for a machine with no podio wrapper; one that is there keeps its exports, as above. On a
 new machine it writes a wrapper with the `exec` line alone, so podio uses its own folders. Where
 `~/.local/share/orchestration` or `~/.config/orchestration` exists, it writes the cutover wrapper
-without `PODIO_KIT`, so podio goes on with the files already there:
+without `PODIO_KIT`, so podio goes on with the files already there. It refuses, and changes nothing,
+where podio's own folders exist as well, where the script it would replace names a `PODIO_` variable, or
+where a symlink's target is missing. The cutover wrapper:
 
 ```sh
 #!/bin/sh

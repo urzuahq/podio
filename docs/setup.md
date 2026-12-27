@@ -31,3 +31,12 @@ A kit is optional: it holds your own skills and any prompt or guard profile you 
 `podio where` prints them: `state_root` holds each scope's store, `config_root` the hosts and vars files, and `kit` the kit. podio's own are `~/.local/share/podio` and `~/.config/podio`.
 
 A machine set up earlier may use `~/.local/share/orchestration` and `~/.config/orchestration`. Its wrapper says so in `export` lines, which `podio install` keeps. Then the hosts and vars files above go under `~/.config/orchestration`; security settings stay in `~/.config/podio` on every machine. A file in a folder the machine doesn't use is ignored without a warning.
+
+`podio install --init` writes a wrapper only where none is. It changes nothing and says why when it would have to guess: the machine has folders of both kinds, or the file at `~/.local/bin/podio` sets `PODIO_` variables but isn't a wrapper podio can update. Then write the wrapper yourself, make it executable, and run `podio install` without `--init`, which fills in the version. For podio's own folders:
+
+```sh
+#!/bin/sh
+exec "$HOME/.local/lib/podio/podio-none" "$@"
+```
+
+For the older ones, put the `export` lines from [cutover.md](cutover.md#installing-a-release-binary) between the two. The `exec` line must be the last.

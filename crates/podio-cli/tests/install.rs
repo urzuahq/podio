@@ -257,6 +257,103 @@ fn a_lost_wrapper_comes_back_with_the_folders_the_machine_has() {
     assert!(!h.wrapper("new").contains("export"));
 }
 
+/// Runs `--init` on machine `far`, which must be refused for a reason that names `why` and leave
+/// the machine as it was.
+fn refused(h: &Home, why: &[&str]) {
+    let tree = || {
+        let o = Command::new("sh")
+            .args([
+                "-c",
+                "find . -exec ls -ld {} + ; find . -type f -exec cat {} +",
+            ])
+            .current_dir(h.root("far"))
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", stderr(&o));
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    };
+    let before = tree();
+    for args in [&["--init", "--dry-run"][..], &["--init"]] {
+        let (o, lines) = h.install(args);
+        assert_eq!(o.status.code(), Some(1), "{args:?} is refused");
+        let l = host(&lines, "far");
+        assert_eq!(l["ok"], false, "{l}");
+        let said = l["error"].as_str().unwrap();
+        assert!(why.iter().all(|w| said.contains(w)), "{said}");
+        assert_eq!(tree(), before, "{args:?} changes nothing");
+    }
+    assert!(!h.calls().contains("scp"), "nothing was copied");
+}
+
+#[test]
+fn init_refuses_a_machine_with_folders_of_both_kinds() {
+    for old in OLD_FOLDERS {
+        for own in [".local/share/podio", ".config/podio"] {
+            let h = Home::new();
+            h.hosts(&["far"]);
+            fs::create_dir_all(h.file("far", old)).unwrap();
+            fs::create_dir_all(h.file("far", own)).unwrap();
+            refused(&h, &[old, own, "docs/setup.md"]);
+        }
+    }
+}
+
+#[test]
+fn init_refuses_to_drop_podio_settings_from_what_it_replaces() {
+    let edited = format!("{OLD_WRAPPER}# my note\n");
+    let latin: Vec<u8> = [b"#!/bin/sh\n# caf\xe9\n", &edited.as_bytes()[10..]].concat();
+    for text in [edited.as_bytes(), &latin] {
+        for linked in [false, true] {
+            let h = Home::new();
+            h.hosts(&["far"]);
+            h.put_wrapper("far", "");
+            let w = h.file("far", ".local/bin/podio");
+            if linked {
+                let target = h.file("far", "mine/podio");
+                fs::create_dir_all(target.parent().unwrap()).unwrap();
+                fs::write(&target, text).unwrap();
+                fs::remove_file(&w).unwrap();
+                symlink(&target, &w).unwrap();
+            } else {
+                fs::write(&w, text).unwrap();
+            }
+            refused(&h, &["PODIO_", "exec", "~/.local/bin/podio"]);
+        }
+    }
+}
+
+#[test]
+fn init_refuses_a_link_whose_target_is_not_there() {
+    let h = Home::new();
+    h.hosts(&["far"]);
+    let w = h.file("far", ".local/bin/podio");
+    fs::create_dir_all(w.parent().unwrap()).unwrap();
+    symlink(h.file("far", "disk/podio"), &w).unwrap();
+    refused(&h, &["isn't there"]);
+}
+
+#[test]
+fn init_counts_a_folder_on_a_disk_that_is_not_mounted() {
+    for dir in OLD_FOLDERS {
+        let h = Home::new();
+        h.hosts(&["far"]);
+        let link = h.file("far", dir);
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        symlink(h.file("far", "disk/data"), &link).unwrap();
+        let (o, _) = h.install(&["--init"]);
+        assert!(o.status.success(), "{}", stderr(&o));
+        assert!(h.wrapper("far").contains("PODIO_STATE_FILE=orch.db"));
+        assert!(link.is_symlink());
+    }
+    let h = Home::new();
+    h.hosts(&["far"]);
+    fs::create_dir_all(h.file("far", OLD_FOLDERS[1])).unwrap();
+    let own = h.file("far", ".local/share/podio");
+    fs::create_dir_all(own.parent().unwrap()).unwrap();
+    symlink(h.file("far", "disk/data"), &own).unwrap();
+    refused(&h, &[OLD_FOLDERS[1], ".local/share/podio"]);
+}
+
 #[test]
 fn an_upgrade_keeps_the_exports_and_writes_the_rollback() {
     let h = Home::new();
