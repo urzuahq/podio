@@ -3,6 +3,7 @@ use serde_json::{json, Value};
 
 use super::out::{self, float_sum, num, out, pretty, round, truthy};
 use super::{cost, find, read_only, time, tx, Result};
+use crate::records::clock;
 use crate::scope::Ctx;
 
 #[derive(clap::ValueEnum, Clone, Copy)]
@@ -47,7 +48,7 @@ pub(super) fn report(st: &State, name: &str) -> Result<Value> {
         _ => 0.0,
     };
     let period = t.get("period").cloned().unwrap_or_else(|| json!("week"));
-    let start = time::period_start(period.as_str() == Some("month"));
+    let start = clock::period_start(period.as_str().unwrap_or("week"), clock::now_secs()) as f64;
     let mut amounts = Vec::new();
     for s in st.list(Collection::Spend) {
         if s.get("domain").and_then(Value::as_str) != Some(name) {
@@ -64,10 +65,7 @@ pub(super) fn report(st: &State, name: &str) -> Result<Value> {
     }
     let (used, used_f) = match total(&amounts) {
         Amount::Int(i) => (json!(i), i as f64),
-        Amount::Float(f) => {
-            let r = round(f, 2);
-            (num(r), r)
-        }
+        Amount::Float(f) => (num(round(f, 2)), f),
     };
     let percent = if budget == 0.0 {
         Value::Null

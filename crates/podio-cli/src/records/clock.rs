@@ -242,15 +242,20 @@ pub(crate) fn now_secs() -> i64 {
         .map_or(0, |d| d.as_secs() as i64)
 }
 
-/// Midnight starting this week (Monday) or month, for a spend period.
-pub(super) fn period_start(period: &str, now: i64) -> i64 {
-    let day = now.div_euclid(86_400);
-    if period == "month" {
+/// Local midnight starting this week (Monday) or month, for a spend period, at the offset of `now`.
+pub(crate) fn period_start(period: &str, now: i64) -> i64 {
+    period_start_at(period, now, zone::offset_at(now))
+}
+
+fn period_start_at(period: &str, now: i64, off: i64) -> i64 {
+    let day = (now + off).div_euclid(86_400);
+    let first = if period == "month" {
         let (y, m, _) = civil_from_days(day);
-        return days_from_civil(y, m, 1) * 86_400;
-    }
-    let weekday = (day + 3).rem_euclid(7);
-    (day - weekday) * 86_400
+        days_from_civil(y, m, 1)
+    } else {
+        day - (day + 3).rem_euclid(7)
+    };
+    first * 86_400 - off
 }
 
 #[cfg(test)]
@@ -326,7 +331,18 @@ mod tests {
     #[test]
     fn periods_start_at_midnight() {
         let wed = parse("2026-12-09T21:36:57Z").unwrap();
-        assert_eq!(period_start("week", wed), parse("2026-12-07").unwrap());
-        assert_eq!(period_start("month", wed), parse("2026-12-01").unwrap());
+        assert_eq!(
+            period_start_at("week", wed, 0),
+            parse("2026-12-07").unwrap()
+        );
+        assert_eq!(
+            period_start_at("month", wed, 0),
+            parse("2026-12-01").unwrap()
+        );
+        let sunday = parse("2026-12-06T23:30:00Z").unwrap();
+        let berlin = parse("2026-12-07T00:00:00+01:00").unwrap();
+        assert_eq!(period_start_at("week", sunday, 3600), berlin);
+        let new_york = parse("2026-11-30T00:00:00-05:00").unwrap();
+        assert_eq!(period_start_at("week", sunday, -5 * 3600), new_york);
     }
 }

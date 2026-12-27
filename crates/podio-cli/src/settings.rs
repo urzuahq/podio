@@ -972,7 +972,7 @@ pub(crate) static KEYS: &[Key] = &[
         Kind::Duration { never: false },
         "\"2m\"",
         Where::Scope,
-        "how long the page lets new items gather before it sends them as one notification",
+        "how long the page lets new items gather before its tool sends them; without a tool it does nothing",
     ),
     key(
         "publish.skill",
