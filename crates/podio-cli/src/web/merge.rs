@@ -4,7 +4,7 @@
 //! card showed, its repo lets the page merge, and its gates don't block. A watch merges approved
 //! cards once GitHub is green and settles the ones GitHub holds once they merge.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
@@ -245,9 +245,49 @@ fn pause(entry: &mut Value) {
     }
 }
 
-/// `entry` once what it waited on is over: its day goes on from where it stopped. An entry with no
-/// time gets none.
-fn resumed(entry: &Value, now_s: i64) -> Value {
+/// Since when this process watches a scope, and when another last did before it.
+type Watched = (i64, Option<i64>);
+static WATCHED: LazyLock<Mutex<HashMap<String, Watched>>> = LazyLock::new(Mutex::default);
+/// The waits a pass of this process found standing.
+static STANDING: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
+
+fn note_watching(app: &App) {
+    if let Ok(mut w) = WATCHED.lock() {
+        w.entry(app.scope.clone())
+            .or_insert_with(|| (clock::now_secs(), gh::last_ran(&app.scope)));
+    }
+    gh::note_ran(&app.scope);
+}
+
+fn wait_of(app: &App, id: &str, entry: &Value) -> String {
+    format!("{}\n{}", scoped(app, id), entry["paused_at"])
+}
+
+fn still_waits(app: &App, id: &str, entry: &Value) {
+    if let Ok(mut s) = STANDING.lock() {
+        s.insert(wait_of(app, id, entry));
+    }
+}
+
+/// Until when an entry's wait that is over now is known to have lasted. One that ended while no page
+/// server ran counts only until the last one did, since nobody saw when it ended.
+fn waited_until(app: &App, id: &str, entry: &Value, now_s: i64) -> i64 {
+    let Some(paused) = text(entry, "paused_at").and_then(clock::parse) else {
+        return now_s;
+    };
+    let seen = STANDING
+        .lock()
+        .is_ok_and(|mut s| s.remove(&wait_of(app, id, entry)));
+    let watched = WATCHED.lock().ok().and_then(|w| w.get(&app.scope).copied());
+    match watched {
+        Some((since, before)) if !seen && paused < since => before.unwrap_or(paused),
+        _ => now_s,
+    }
+}
+
+/// `entry` once what it waited on is over, at `until` at the latest: its day goes on from where it
+/// stopped. An entry with no time gets none.
+fn resumed(entry: &Value, now_s: i64, until: i64) -> Value {
     let at = |k| text(entry, k).and_then(clock::parse);
     let mut e = entry.clone();
     let paused = at("paused_at");
@@ -256,7 +296,7 @@ fn resumed(entry: &Value, now_s: i64) -> Value {
         return e;
     };
     let tap = tap.min(now_s);
-    let mut tap = tap + paused.map_or(0, |p| now_s - p.clamp(tap, now_s));
+    let mut tap = tap + paused.map_or(0, |p| (until.min(now_s) - p.clamp(tap, now_s)).max(0));
     if super::fell::LAST - (now_s - tap) < LEFT && !is_set(e.get("hour_given")) {
         tap = now_s - super::fell::LAST + LEFT;
         e["hour_given"] = json!(clock::iso(now_s));
@@ -270,7 +310,8 @@ fn resumed(entry: &Value, now_s: i64) -> Value {
 /// only one it had signed as it was.
 fn go_on(app: &App, id: &str, entry: &Value, why: &str) -> Value {
     let signed = super::broker::sealed(&app.scope, id, entry);
-    let mut e = resumed(entry, clock::now_secs());
+    let now_s = clock::now_secs();
+    let mut e = resumed(entry, now_s, waited_until(app, id, entry, now_s));
     e[why] = json!(now());
     if signed {
         super::broker::seal(&app.scope, id, &mut e);
@@ -3099,6 +3140,7 @@ fn end_expired(app: &App) -> bool {
 /// waited a day, keeping the count of the time without an answer, and saying so. True when it
 /// changed a card.
 fn beat(app: &App) -> bool {
+    note_watching(app);
     let ended = end_expired(app);
     let count = |st: &mut State| {
         let held = super::fell::drop_unread_on_hold(st);
@@ -3417,6 +3459,9 @@ pub(super) fn watch_awaiting(app: &App) -> Vec<Value> {
         // timed out meanwhile, and its clock goes on when the hold is met.
         let waits = waits_on(&st, &url, clock::now_secs());
         let refused = super::fell::waits_out_hold(aw);
+        if !waits.is_empty() {
+            still_waits(app, &id, aw);
+        }
         if !waits.is_empty() || refused || is_set(aw.get("held")) {
             if refused || aw["held"] != json!(waits) {
                 let mut a = if !waits.is_empty() {
@@ -3548,7 +3593,9 @@ pub(super) fn watch_awaiting(app: &App) -> Vec<Value> {
                         release_stacked(app, t, &mt, &f);
                         let a = with(&failed(aw, Some(Cause::Base), &f), json!({"stacked": base}));
                         did.push(await_update(app, &id, &url, aw, Some(a), None));
-                    } else if aw["stacked"] != base.as_str() {
+                    } else if aw["stacked"] == base.as_str() {
+                        still_waits(app, &id, aw);
+                    } else {
                         let mut a = with(aw, json!({"stacked": base}));
                         pause(&mut a);
                         did.push(await_update(app, &id, &url, aw, Some(a), None));
@@ -3671,6 +3718,8 @@ pub(super) fn watch_awaiting(app: &App) -> Vec<Value> {
             } else if status != 200 {
                 let why = if blind {
                     NO_ANSWER.to_string()
+                } else if cause == Some(Cause::Unsure) {
+                    format!("after your approval: {err}")
                 } else {
                     format!("merge refused after approval: {err}")
                 };
@@ -3840,13 +3889,17 @@ mod tests {
             if had {
                 e["hour_given"] = at(0);
             }
-            let r = resumed(&e, now_s);
+            let r = resumed(&e, now_s, now_s);
             assert_eq!(left(&r), is, "{e}");
             assert!(r.get("paused_at").is_none(), "{r}");
             assert_eq!(is_set(r.get("hour_given")), had || is == LEFT, "{r}");
         }
         let e = json!({"paused_at": at(9)});
-        assert_eq!(resumed(&e, now_s), json!({}), "no time is made up");
+        assert_eq!(resumed(&e, now_s, now_s), json!({}), "no time is made up");
+        // A wait known to have lasted until then only.
+        let e = json!({"tapped_at": at(20 * hour), "paused_at": at(12 * hour)});
+        assert_eq!(left(&resumed(&e, now_s, now_s - 9 * hour)), 7 * hour);
+        assert_eq!(left(&resumed(&e, now_s, now_s - 15 * hour)), 4 * hour);
     }
 
     #[test]

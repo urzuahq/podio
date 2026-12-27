@@ -844,6 +844,21 @@ fn write_cache(name: &str, ttl: i64, updates: Map<String, Value>) {
     }
 }
 
+fn ran_file(scope: &str) -> String {
+    format!("watch-ran-{scope}.json")
+}
+
+/// When a page server for `scope` last noted that it runs.
+pub(super) fn last_ran(scope: &str) -> Option<i64> {
+    read_cache(&ran_file(scope), i64::MAX).get("watch")?["at"].as_i64()
+}
+
+/// Notes that one runs now. Not in the store, where each note would be a change to every open page.
+pub(super) fn note_ran(scope: &str) {
+    let now = Map::from_iter([("watch".to_string(), json!({"at": clock::now_secs()}))]);
+    write_cache(&ran_file(scope), i64::MAX, now);
+}
+
 /// One GitHub API GET: `(ok, JSON or None, error)`; a 404 is ok with None.
 fn gh_api(path: &str) -> (bool, Option<Value>, String) {
     let (ok, so, se) = gh(&["api", path]);
@@ -1612,7 +1627,10 @@ pub(super) fn run_merge(
                 return out;
             }
         }
-        out.cause = Some(write_failed(&se));
+        out.cause = Some(match write_failed(&se) {
+            Cause::Refused if unsure => Cause::Unsure,
+            cause => cause,
+        });
         let why = if se.is_empty() {
             "gh pr merge failed".into()
         } else {
