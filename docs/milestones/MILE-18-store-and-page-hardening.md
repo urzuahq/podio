@@ -26,3 +26,4 @@ Two pages on one store with different environments spent an approval on a false 
 > | Date | Change | Class |
 > |---|---|---|
 > | 2026-12-21 | Initial record: the open GitHub issues it lists move here, per urzuahq decision 4455 (podio keeps its follow-ups in records, not issues). | **structural** |
+> | 2026-12-27 | `podio log` prints each event as it reads it, and `--until` ends the span. | additive |

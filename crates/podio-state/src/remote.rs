@@ -386,7 +386,8 @@ fn still_so(seen: &Value, st: &State, reads: Reads<'_>) -> Result<(), Error> {
 }
 
 fn filter_to_wire(f: &EventFilter<'_>) -> Value {
-    json!({"after": f.after, "since_ts": f.since_ts, "kind_like": f.kind_like,
+    json!({"after": f.after, "before": f.before, "since_ts": f.since_ts,
+        "until_ts": f.until_ts, "kind_like": f.kind_like,
         "actor": f.actor, "domain": f.domain})
 }
 
@@ -424,7 +425,9 @@ pub fn serve(store: &mut Store, req: &Value) -> Result<Value, Error> {
             let f = &req["filter"];
             let filter = EventFilter {
                 after: f["after"].as_i64().unwrap_or(0),
+                before: f["before"].as_i64(),
                 since_ts: f["since_ts"].as_str(),
+                until_ts: f["until_ts"].as_str(),
                 kind_like: f["kind_like"].as_str(),
                 actor: f["actor"].as_str(),
                 domain: f["domain"].as_str(),
