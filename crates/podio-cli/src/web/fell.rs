@@ -49,6 +49,8 @@ pub(super) enum Cause {
     NotGreen,
     Conflicts,
     Refused,
+    /// The merge failed and the PR couldn't be read after it, so it may have merged.
+    Unsure,
     Closed,
     Moved,
     /// The PR it was stacked on closed.
@@ -69,7 +71,7 @@ pub(super) enum Cause {
 }
 
 impl Cause {
-    const ALL: [Cause; 19] = [
+    const ALL: [Cause; 20] = [
         Cause::Changed,
         Cause::SignIn,
         Cause::Reviews,
@@ -77,6 +79,7 @@ impl Cause {
         Cause::NotGreen,
         Cause::Conflicts,
         Cause::Refused,
+        Cause::Unsure,
         Cause::Closed,
         Cause::Moved,
         Cause::Base,
@@ -100,6 +103,7 @@ impl Cause {
             Cause::NotGreen => "not-green",
             Cause::Conflicts => "conflicts",
             Cause::Refused => "refused",
+            Cause::Unsure => "unsure",
             Cause::Closed => "closed",
             Cause::Moved => "moved",
             Cause::Base => "base",
@@ -152,6 +156,9 @@ impl Cause {
             Cause::Moved => format!("Once the new version is ready, {ready}, so the user can tap again."),
             Cause::Refused => format!(
                 "It is yours to look into: GitHub said no. If it takes a new version, push it and {ready}; else the user can tap again."
+            ),
+            Cause::Unsure => format!(
+                "Look at {url} first. If it merged, the task settles by itself; else it is yours to find out why, and the user can tap again."
             ),
             Cause::AutoOff => "If nobody meant to turn it off, the user can tap again on the card.".into(),
             Cause::Limit | Cause::Unread => "There is nothing to fix in the PR, and don't push for this: the user can tap again on the card.".into(),
@@ -368,12 +375,14 @@ pub(super) fn tell(st: &mut State, i: usize, before: &Value) {
         None => "Look at the card and find out why; it has its buttons back for the user.".into(),
     };
     let why = quote(&why);
-    let body = format!(
-        "The user {did} {url} at {head}, and it didn't merge. The card says: {why}. {next}"
-    );
+    let came = match cause {
+        Some(Cause::Unsure) => "podio can't tell whether it merged",
+        _ => "it didn't merge",
+    };
+    let body = format!("The user {did} {url} at {head}, and {came}. The card says: {why}. {next}");
     let m = Said {
         reference: format!("task {id}"),
-        summary: format!("The user {did} {url}, and it didn't merge: {why}"),
+        summary: format!("The user {did} {url}, and {came}: {why}"),
         body,
     };
     if kind == "reset" {

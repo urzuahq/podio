@@ -12270,6 +12270,91 @@ fn short_holds_in_a_row_dont_keep_an_approval_past_its_day() {
 }
 
 #[test]
+fn a_hold_that_ends_while_no_server_runs_pauses_only_until_the_last_one_did() {
+    if windowless() {
+        return;
+    }
+    let last = now_secs() - 15 * 3600;
+    for (stands, at) in [
+        (false, last),
+        (true, last),
+        (false, i64::MIN),
+        (false, -1),
+        (false, now_secs() + 86_400),
+    ] {
+        let e = Env::new();
+        github_pr(&e, HEAD, "APPROVED", false);
+        let ci = json!([{"name": "ci", "state": "IN_PROGRESS", "bucket": "pending", "startedAt": "2026-12-10T00:00:00Z"}]);
+        fs::write(e.dir.join("gh/checks.json"), ci.to_string()).unwrap();
+        let kept = json!({"by": ME, "head": HEAD, "tapped_at": utc_ago(30), "approved_at": utc_ago(30),
+            "paused_at": utc_ago(20), "held": ["a hold"], "via": "watch", "url": PR7,
+            "class": "standard", "clears": [], "auth": "passkey"});
+        let id = merge_todo(&e, 7, HEAD, "standard", &json!({"awaiting": kept}));
+        let cache = e.dir.join("home/.cache/podio");
+        fs::create_dir_all(&cache).unwrap();
+        let ran = json!({"watch": {"at": at}});
+        fs::write(cache.join("watch-ran-t.json"), ran.to_string()).unwrap();
+        let until = ["pr", "hold", PR7, "--until", "2999-01-01T00:00:00Z"];
+        if stands {
+            e.ok("central", &until);
+        }
+        let aw = || todo_of(&e, id)["merge"]["awaiting"].clone();
+        let _s = e.serve_with(Stdio::inherit(), &[("PODIO_MERGE_WATCH_EVERY", "1")]);
+        if stands {
+            assert!(eventually(|| aw()["held"] != json!(["a hold"])), "{}", aw());
+            std::thread::sleep(Duration::from_secs(3));
+            e.ok("central", &["pr", "hold", PR7, "--clear"]);
+        }
+        assert!(eventually(|| aw()["released_at"].is_string()), "{}", aw());
+        // Ten hours before the hold, and the fifteen since the last server ran unless it still stood.
+        let ago = if stands { 10 } else { 25 };
+        let hour = aw()["hour_given"].is_string();
+        assert_eq!(hour, ago > 24, "{stands}, {at}: {}", aw());
+        if stands {
+            let tap = aw()["tapped_at"].as_str().unwrap()[..13].to_string();
+            let (a, b) = (utc_ago(10), utc_ago(9));
+            assert!(tap == a[..13] || tap == b[..13], "{tap}: {a}");
+        }
+    }
+}
+
+#[test]
+fn an_owner_hears_that_podio_cant_tell_whether_a_kept_merge_merged() {
+    if windowless() {
+        return;
+    }
+    let e = Env::new();
+    e.thread("central", "central", "here");
+    e.thread("api", "domain", "here");
+    github_pr(&e, HEAD, "APPROVED", false);
+    let hook = e.dir.join("gh/limit.api+graphql");
+    let hook = format!("echo 'gh: Bad Gateway (HTTP 502)' > {}\n", hook.display());
+    fs::write(e.dir.join("gh/hook.pr+merge"), hook).unwrap();
+    e.fail("merge", true);
+    let kept = json!({"by": ME, "head": HEAD, "tapped_at": utc_ago(1), "approved_at": utc_ago(1),
+        "via": "watch", "url": PR7, "class": "standard", "clears": [], "auth": "passkey"});
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({"awaiting": kept}));
+    let _s = e.serve_with(Stdio::inherit(), &[("PODIO_MERGE_WATCH_EVERY", "1")]);
+    let aw = || todo_of(&e, id)["merge"]["awaiting"].clone();
+    assert!(eventually(|| aw()["cause"] == "unsure"), "{}", aw());
+    assert!(
+        !aw()["failed"].to_string().contains("refused after"),
+        "{}",
+        aw()
+    );
+    assert!(eventually(|| e.messages().len() == 2), "{:?}", e.messages());
+    for m in e.messages() {
+        let said = m["text"].as_str().unwrap();
+        assert!(
+            said.contains("podio can't tell whether it merged"),
+            "{said}"
+        );
+        assert!(!said.contains("GitHub said no"), "{said}");
+        assert!(!said.contains("it didn't merge"), "{said}");
+    }
+}
+
+#[test]
 fn a_merge_podio_cant_read_back_isnt_called_not_merged() {
     let e = Env::new();
     github_pr(&e, HEAD, "REVIEW_REQUIRED", false);
