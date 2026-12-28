@@ -36,7 +36,11 @@ fn parse_in(s: &str, local: bool) -> Option<i64> {
     if parts.next().is_some() {
         return None;
     }
-    let sec = num(sec_part.split('.').next()?)?;
+    let sec = match sec_part.split_once('.') {
+        Some((s, f)) if !f.is_empty() && f.bytes().all(|c| c.is_ascii_digit()) => num(s)?,
+        Some(_) => return None,
+        None => num(sec_part)?,
+    };
     if h > 23 || mi > 59 || sec > 59 {
         return None;
     }
@@ -45,19 +49,21 @@ fn parse_in(s: &str, local: bool) -> Option<i64> {
         "" if local => return Some(zone::epoch_of(secs)),
         "" | "Z" => 0,
         z => {
-            let sign = if z.starts_with('-') { -1 } else { 1 };
-            let z = &z[1..];
-            let (oh, om) = match z.split_once(':') {
-                Some((a, b)) => (num(a)?, num(b)?),
-                None if z.len() == 4 => (num(&z[..2])?, num(&z[2..])?),
-                None if z.len() == 2 => (num(z)?, 0),
-                None => return None,
+            let (sign, z) = match z.strip_prefix('-') {
+                Some(z) => (-1, z),
+                None => (1, z.strip_prefix('+')?),
             };
-            let total = oh * 3600 + om * 60;
-            if total >= 86_400 {
+            let (oh, om) = match z.len() {
+                2 => (z, "00"),
+                4 => (z.get(..2)?, z.get(2..)?),
+                5 => z.split_once(':').filter(|(h, _)| h.len() == 2)?,
+                _ => return None,
+            };
+            let (oh, om) = (num(oh)?, num(om)?);
+            if oh > 23 || om > 59 {
                 return None;
             }
-            sign * total
+            sign * (oh * 3600 + om * 60)
         }
     };
     Some(secs - offset)
@@ -236,15 +242,20 @@ pub(crate) fn now_secs() -> i64 {
         .map_or(0, |d| d.as_secs() as i64)
 }
 
-/// Midnight starting this week (Monday) or month, for a spend period.
-pub(super) fn period_start(period: &str, now: i64) -> i64 {
-    let day = now.div_euclid(86_400);
-    if period == "month" {
+/// Local midnight starting this week (Monday) or month, for a spend period, at the offset of `now`.
+pub(crate) fn period_start(period: &str, now: i64) -> i64 {
+    period_start_at(period, now, zone::offset_at(now))
+}
+
+fn period_start_at(period: &str, now: i64, off: i64) -> i64 {
+    let day = (now + off).div_euclid(86_400);
+    let first = if period == "month" {
         let (y, m, _) = civil_from_days(day);
-        return days_from_civil(y, m, 1) * 86_400;
-    }
-    let weekday = (day + 3).rem_euclid(7);
-    (day - weekday) * 86_400
+        days_from_civil(y, m, 1)
+    } else {
+        day - (day + 3).rem_euclid(7)
+    };
+    first * 86_400 - off
 }
 
 #[cfg(test)]
@@ -282,16 +293,56 @@ mod tests {
             parse("2026-12-09T09:00:00+23:59"),
             parse("2026-12-08T09:01:00Z")
         );
-        assert_eq!(
-            parse("2026-12-09T09:00:00+00:60"),
-            parse("2026-12-09T08:00:00Z")
-        );
+    }
+
+    #[test]
+    fn only_a_whole_offset_and_fraction_are_read() {
+        for bad in [
+            "2026-12-09T09:00+1é2",
+            "2026-12-09T09:00+aéb",
+            "2026-12-09T09:00+1€",
+            "2026-12-09T09:00:00+00:60",
+            "2026-12-09T09:00:00+01:75",
+            "2026-12-09T09:00:00+1:00",
+            "2026-12-09T09:00:00+01:0",
+            "2026-12-09T09:00:00+99999999999999999:00",
+            "2026-12-09T09:00:00+",
+            "2026-12-09T09:00:00Z01:00",
+            "2026-12-09T09:00:00ZZ",
+            "2026-12-09T09:00:00.5z",
+            "2026-12-09T09:00:00.xyz",
+            "2026-12-09T09:00:00.",
+            "2026-12-09T09:00:00.5.5",
+        ] {
+            assert_eq!(parse(bad), None, "{bad:?}");
+            assert_eq!(parse_local(bad), None, "{bad:?}");
+        }
+        for good in [
+            "2026-12-09T10:00:00+01:00",
+            "2026-12-09T10:00:00+0100",
+            "2026-12-09T10:00:00.25+01",
+            "2026-12-09T07:30:00-01:30",
+            "2026-12-09T09:00:00.12345678901234567890Z",
+        ] {
+            assert_eq!(parse(good), parse("2026-12-09T09:00:00Z"), "{good:?}");
+        }
     }
 
     #[test]
     fn periods_start_at_midnight() {
         let wed = parse("2026-12-09T21:36:57Z").unwrap();
-        assert_eq!(period_start("week", wed), parse("2026-12-07").unwrap());
-        assert_eq!(period_start("month", wed), parse("2026-12-01").unwrap());
+        assert_eq!(
+            period_start_at("week", wed, 0),
+            parse("2026-12-07").unwrap()
+        );
+        assert_eq!(
+            period_start_at("month", wed, 0),
+            parse("2026-12-01").unwrap()
+        );
+        let sunday = parse("2026-12-06T23:30:00Z").unwrap();
+        let berlin = parse("2026-12-07T00:00:00+01:00").unwrap();
+        assert_eq!(period_start_at("week", sunday, 3600), berlin);
+        let new_york = parse("2026-11-30T00:00:00-05:00").unwrap();
+        assert_eq!(period_start_at("week", sunday, -5 * 3600), new_york);
     }
 }

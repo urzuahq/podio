@@ -223,6 +223,54 @@ fn spend_report_counts_this_period() {
     );
 }
 
+#[test]
+fn the_digest_and_the_spend_report_agree_on_the_week_and_the_percentage() {
+    let root = Root::new();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let east = 14 * 3600;
+    let day = (now + east).div_euclid(86_400);
+    let monday = (day - (day + 3).rem_euclid(7)) * 86_400 - east;
+    let at = |secs: i64| {
+        let (y, m, d) = civil(secs.div_euclid(86_400));
+        let s = secs.rem_euclid(86_400);
+        format!(
+            "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}+00:00",
+            s / 3600,
+            s % 3600 / 60,
+            s % 60
+        )
+    };
+    root.store()
+        .edit(&Actor::Central, |st| {
+            st.list_mut(Collection::Threads).push(json!({"name": "api", "tier": "domain", "state": "moving", "added": at(now), "budget": 0.01, "period": "week"}));
+            st.list_mut(Collection::Spend).extend([
+                json!({"domain": "api", "amount": 0.004, "when": at(monday)}),
+                json!({"domain": "api", "amount": 9.5, "when": at(monday - 1)}),
+            ]);
+            Ok(())
+        })
+        .unwrap();
+    let run = |args: &[&str]| {
+        let o = Command::new(env!("CARGO_BIN_EXE_podio"))
+            .args(args)
+            .env("PODIO_STATE_ROOT", &root.0)
+            .env_remove("PODIO_STATE_FILE")
+            .env("PODIO_SCOPE", "demo")
+            .env("PODIO_ACTOR", "central")
+            .env("TZ", "EAST-14")
+            .output()
+            .unwrap();
+        json_of(&o)
+    };
+    let want =
+        json!([{"domain": "api", "used": 0.0, "budget": 0.01, "period": "week", "percent": 40}]);
+    assert_eq!(run(&["spend", "report"]), want);
+    assert_eq!(run(&["digest"])["spend"], want);
+}
+
 fn civil(z: i64) -> (i64, i64, i64) {
     let z = z + 719_468;
     let era = z.div_euclid(146_097);

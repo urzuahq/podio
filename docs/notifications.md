@@ -34,8 +34,8 @@ You turn on that exact file. If it changes, the page stops running it, keeps wha
 
 ## Settings
 
-- `notify.level`: `default` sends every new item, `urgent` only those marked urgent, `never` none.
-- `notify.gather`: how long new items gather into one notification. Default `2m`; raise it for fewer, later ones.
+- `notify.level`: `default` tells you of every new item, `urgent` only of those marked urgent, `never` of none. Up to three new items come one by one; four or more at once come as one message with their number.
+- `notify.gather`: how long the page waits for more new items before its tool sends them. Default `2m`; raise it to hear later, and more often of several at once. A skill ignores it: the orchestrator sends what is new when it pulls.
 
 `podio doctor` and the page say when a tool fails, has changed, or when items keep arriving and nothing is sent. podio knows that your tool reported success, not that the message reached you.
 

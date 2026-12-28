@@ -24,13 +24,15 @@ fn ci(p: &str) -> Regex {
         .expect("pattern compiles")
 }
 
-static PRIMARY: LazyLock<Regex> =
-    LazyLock::new(|| ci(r"API rate limit (?:already )?exceeded|^x-ratelimit-remaining:\s*0\s*$"));
+static PRIMARY: LazyLock<Regex> = LazyLock::new(|| ci(r"API rate limit (?:already )?exceeded"));
+/// A spent budget is a refusal only at these statuses: any answer may use up the last request.
+static REFUSED: LazyLock<Regex> = LazyLock::new(|| ci(r"^HTTP/[0-9.]+ (?:403|429)\b"));
+static SPENT: LazyLock<Regex> = LazyLock::new(|| ci(r"^x-ratelimit-remaining:\s*0\s*$"));
 static SECONDARY: LazyLock<Regex> = LazyLock::new(|| {
-    ci(
-        r"secondary rate limit|abuse detection mechanism|\bHTTP 429\b|^HTTP/[0-9.]+ 429\b|429 Too Many Requests",
-    )
+    ci(r"secondary rate limit|abuse detection mechanism|was submitted too quickly")
 });
+static TOO_MANY: LazyLock<Regex> =
+    LazyLock::new(|| ci(r"\bHTTP 429\b|^HTTP/[0-9.]+ 429\b|429 Too Many Requests"));
 static RETRY_AFTER: LazyLock<Regex> = LazyLock::new(|| ci(r"^retry-after:\s*([0-9]+)\s*$"));
 static RESET: LazyLock<Regex> = LazyLock::new(|| ci(r"^x-ratelimit-reset:\s*([0-9]+)\s*$"));
 static SKIPPED: LazyLock<Regex> = LazyLock::new(|| {
@@ -116,8 +118,10 @@ pub(crate) fn classify(text: &str, now: i64) -> Option<Limited> {
     }
     let kind = if SECONDARY.is_match(text) {
         Kind::Secondary
-    } else if PRIMARY.is_match(text) {
+    } else if PRIMARY.is_match(text) || (REFUSED.is_match(text) && SPENT.is_match(text)) {
         Kind::Primary
+    } else if TOO_MANY.is_match(text) {
+        Kind::Secondary
     } else {
         return None;
     };
@@ -432,6 +436,50 @@ mod tests {
         assert_eq!((l.kind, l.retry_at), (Kind::Secondary, NOW + 90));
         let l = classify("gh: Too many requests (HTTP 429)", NOW).unwrap();
         assert_eq!(l.kind, Kind::Secondary);
+    }
+
+    #[test]
+    fn a_spent_budget_is_the_primary_limit_at_either_status() {
+        for status in ["403 Forbidden", "429 Too Many Requests"] {
+            let t = format!(
+                "HTTP/2.0 {status}\nX-Ratelimit-Remaining: 0\nX-Ratelimit-Reset: {}\n\ngh: (HTTP {})",
+                NOW + 600,
+                &status[..3]
+            );
+            let l = classify(&t, NOW).unwrap();
+            assert_eq!((l.kind, l.retry_at), (Kind::Primary, NOW + 600), "{t}");
+        }
+        let l = classify("gh: API rate limit exceeded for user ID 1. (HTTP 429)", NOW).unwrap();
+        assert_eq!(l.kind, Kind::Primary);
+        let burst = "HTTP/2.0 429 Too Many Requests\nX-Ratelimit-Remaining: 0\nRetry-After: 30\n\ngh: You have exceeded a secondary rate limit. (HTTP 429)";
+        let l = classify(burst, NOW).unwrap();
+        assert_eq!((l.kind, l.retry_at), (Kind::Secondary, NOW + 30));
+    }
+
+    #[test]
+    fn an_answer_on_the_last_request_is_no_limit() {
+        for status in [
+            "404 Not Found",
+            "422 Unprocessable Entity",
+            "502 Bad Gateway",
+        ] {
+            let t = format!("HTTP/2.0 {status}\nX-Ratelimit-Remaining: 0\nX-Ratelimit-Reset: {}\n\ngh: (HTTP {})", NOW + 600, &status[..3]);
+            assert_eq!(classify(&t, NOW), None, "{t}");
+        }
+    }
+
+    #[test]
+    fn a_write_github_calls_too_quick_is_the_secondary_limit() {
+        for t in [
+            "GraphQL: was submitted too quickly (addComment)",
+            "gh: Validation Failed (HTTP 422)\nwas submitted too quickly",
+        ] {
+            assert_eq!(
+                classify(t, NOW).map(|l| l.kind),
+                Some(Kind::Secondary),
+                "{t}"
+            );
+        }
     }
 
     #[test]

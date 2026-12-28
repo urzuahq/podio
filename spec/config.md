@@ -113,7 +113,7 @@ Every number the engine uses is a key with a default. A key is read from **repo 
 | `notify.skill` | `text` | `unset` | `scope` | the skill folder that sends a notification; unset, podio says nothing about how |
 | `notify.level` | `enum` | `default` | `scope` | which new items for the person get a notification: never, urgent ones only, or all |
 | `notify.tool` | `text` | `unset` | `scope` | the program that sends a notification, run by the page with no agent; it runs only once the person turns it on there |
-| `notify.gather` | `duration` | `2m` | `scope` | how long the page lets new items gather before it sends them as one notification |
+| `notify.gather` | `duration` | `2m` | `scope` | how long the page lets new items gather before its tool sends them; without a tool it does nothing |
 | `publish.skill` | `text` | `unset` | `scope` | the skill folder that publishes anything not covered by a per-type skill |
 | `publish.types.<type>.skill` | `text` | `unset` | `scope` | the skill folder that publishes this type; page and file are built in, setting a new type adds it |
 | `publish.expires` | `duration` | `7d` | `scope` | how long a published path stays up unless --expires says otherwise |

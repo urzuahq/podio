@@ -28,3 +28,4 @@ The maintainer asked for this on 2026-12-23. A skill needs an agent, so a notifi
 > | Date | Change | Class |
 > |---|---|---|
 > | 2026-12-23 | Initial record, at the maintainer's request. | **structural** |
+> | 2026-12-28 | The guide says that up to three new items come one by one and more as one count, and that `notify.gather` is for the tool alone. | additive |

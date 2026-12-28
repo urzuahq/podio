@@ -36,3 +36,4 @@ An approval that stands on GitHub after its merge failed is something the person
 > | 2026-12-24 | The signature covers the time of the tap; the page's own writes take turns. | additive |
 > | 2026-12-24 | A malformed write or kept entry is an error, never a check passed. | additive |
 > | 2026-12-24 | What a card says of an unreadable review, a setting, an override and a reworded card. | additive |
+> | 2026-12-28 | GitHub's hourly limit is told from its short one by the answer's status and what is left, so a card names the right time to tap again. | additive |

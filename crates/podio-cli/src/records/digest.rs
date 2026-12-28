@@ -168,15 +168,15 @@ pub(super) fn spend_report(st: &State, thread: &Value, now: i64) -> Res<Value> {
             used += amount.and_then(Value::as_f64).unwrap_or(0.0);
         }
     }
+    let percent = if budget == 0.0 {
+        Value::Null
+    } else {
+        json!((100.0 * used / budget).round_ties_even() as i64)
+    };
     let used = if whole {
         json!(used as i64)
     } else {
         float(format!("{used:.2}").parse().unwrap_or(used))
-    };
-    let percent = if budget == 0.0 {
-        Value::Null
-    } else {
-        json!((100.0 * used.as_f64().unwrap_or(0.0) / budget).round_ties_even() as i64)
     };
     Ok(
         json!({"domain": name, "used": used, "budget": float(budget), "period": period, "percent": percent}),
