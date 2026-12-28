@@ -343,7 +343,6 @@ fn a_lost_wrapper_is_copied_back_from_the_newest_one_kept() {
     for dir in [".local/share/orchestration", ".config/podio/launch"] {
         fs::create_dir_all(h.file("far", dir)).unwrap();
     }
-    fs::create_dir_all(h.file("far", ".local/bin")).unwrap();
     let lib = h.file("far", ".local/lib/podio");
     fs::create_dir_all(&lib).unwrap();
     let last = OLD_WRAPPER.replace(
@@ -366,6 +365,7 @@ fn a_lost_wrapper_is_copied_back_from_the_newest_one_kept() {
             .unwrap();
         assert!(set.success());
     }
+    symlink(h.file("far", "gone"), lib.join("wrapper-ccc3333.sh")).unwrap();
     let said = refused(
         &h,
         &[
@@ -374,9 +374,10 @@ fn a_lost_wrapper_is_copied_back_from_the_newest_one_kept() {
             "by hand since the last install",
         ],
     );
-    let copy = said.lines().find(|l| l.starts_with("cp ")).unwrap();
+    let start = said.find("mkdir ").unwrap();
+    let copy = &said[start..said.find("and run podio").unwrap()];
     let done = Command::new("sh")
-        .args(["-c", copy])
+        .args(["-ec", copy])
         .env("HOME", h.root("far"))
         .status()
         .unwrap();
@@ -396,6 +397,7 @@ fn restored_folders_come_with_a_word_about_the_kit() {
         assert!(o.status.success(), "{}", stderr(&o));
         let note = host(&lines, "far")["note"].as_str().unwrap();
         assert!(note.starts_with("no PODIO_KIT is set: if this machine used a kit, add it"));
+        assert_eq!(stderr(&o), format!("far: {note}\n"));
         assert!(host(&lines, "new").get("note").is_none());
     }
     let w = h.wrapper("far");

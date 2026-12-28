@@ -284,7 +284,7 @@ impl Found {
     fn on(m: &Machine<'_>) -> Result<Found, String> {
         let mut found = Found::read(&m.script(READ_WRAPPER)?);
         for name in &found.backups {
-            let text = m.script(&format!("cat \"$HOME/{LIB}/{name}\"\n"))?;
+            let text = m.script(&format!("cat \"$HOME/{LIB}/{name}\" || :\n"))?;
             if let Existing::Wrapper { text, .. } = classify(&format!("file\n{text}")) {
                 found.kept = Some((name.clone(), text));
                 break;
@@ -342,7 +342,7 @@ impl Found {
                 format!(" It sets:\n{}", sets.join("\n"))
             };
             return Some(format!(
-                "podio's last wrapper here is kept as ~/{LIB}/{name}. Copy it back:\ncp -p ~/{LIB}/{name} ~/.local/bin/podio\nand run podio install without --init. A line added by hand since the last install isn't in it.{sets}"
+                "podio's last wrapper here is kept as ~/{LIB}/{name}. Copy it back:\nmkdir -p ~/.local/bin\ncp -p ~/{LIB}/{name} ~/.local/bin/podio\nand run podio install without --init. A line added by hand since the last install isn't in it.{sets}"
             ));
         }
         (!self.old_folders.is_empty() && !self.own_folders.is_empty()).then(|| {
@@ -635,7 +635,7 @@ pub(super) fn run(sys: &dyn Sys, ctx: &Ctx, a: &Args) -> Result<(), Exit> {
     let mut failed = false;
     for r in &reports {
         out(r);
-        if let Some(why) = r["error"].as_str() {
+        if let Some(why) = r["error"].as_str().or(r["note"].as_str()) {
             let plain = |c: char| if c.is_control() && c != '\n' { ' ' } else { c };
             let why: String = why.chars().map(plain).collect();
             eprintln!("{}: {why}", r["host"].as_str().unwrap_or("?"));
