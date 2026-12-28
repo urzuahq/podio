@@ -27,3 +27,4 @@ The specs and `docs/setup.md` are the reference; nothing explains the whole. The
 > | Date | Change | Class |
 > |---|---|---|
 > | 2026-12-22 | Initial record. | **structural** |
+> | 2026-12-28 | `docs/setup.md` starts at building the first copy, launches the threads in an order that works and says which folders a machine uses. | additive |
