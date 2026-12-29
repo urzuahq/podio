@@ -1156,7 +1156,8 @@ esac
         std::fs::write(&path, body).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         let mut t = tm();
-        t.cli = vec![path.to_string_lossy().into_owned()];
+        // Through sh, not exec'd: another test thread's fork can still hold the fresh script open for writing (ETXTBSY).
+        t.cli = vec!["/bin/sh".into(), path.to_string_lossy().into_owned()];
         (t, dir)
     }
 
