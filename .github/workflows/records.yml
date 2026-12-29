@@ -22,9 +22,9 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: urzuahq/platform/ci/actions/install-garita@019c62213e5d584ec55500cb858d47616bf6a99b # v0.11.6
-      - uses: urzuahq/platform/ci/actions/install-urzua@019c62213e5d584ec55500cb858d47616bf6a99b # v0.11.6
-      - uses: urzuahq/platform/ci/actions/records@019c62213e5d584ec55500cb858d47616bf6a99b # v0.11.6
+      - uses: urzuahq/platform/ci/actions/install-garita@1fd7ead8283645a52c410cc7f71c5c889ec21521 # v0.11.8
+      - uses: urzuahq/platform/ci/actions/install-urzua@1fd7ead8283645a52c410cc7f71c5c889ec21521 # v0.11.8
+      - uses: urzuahq/platform/ci/actions/records@1fd7ead8283645a52c410cc7f71c5c889ec21521 # v0.11.8
         with:
           base-ref: ${{ github.base_ref }}
           actors: "true"
