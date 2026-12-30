@@ -21,7 +21,21 @@ Nothing here changes who decides. A plan, a board entry or a step's result never
 
 podio calls itself a swarm orchestrator. Its shape today is closest to the weakest one in a recent comparison.
 
-**What others found.** [Studying Swarm Architectures](https://www.letta.com/blog/studying-swarm-architectures/) kept the topology fixed, one lead and a group of workers, and changed how they communicate. Workers on a shared message board, and an orchestrator that writes its workflow as code, came out ahead. Workers that are isolated from each other did worst on both of its benchmarks. The board cost more on long runs. Workflow code gave the clearest view of cost, and depended on how well the lead model writes it. This is one vendor's study of two kinds of task, and this draft rests on excerpts of it, not the full text. It is a reason to test, not a result to repeat.
+**What others found.** [Studying Swarm Architectures](https://www.letta.com/blog/studying-swarm-architectures/) kept the topology fixed, one lead coordinating workers, and changed how the agents communicate: workers on a shared message board; isolated workers that report only to the lead (it calls this the metaharness); and a lead that writes its workflow as code. Speeding up vLLM decoding, in 6 hours on 8 GPUs:
+
+| Model, for lead and workers | Message board | Isolated workers | Workflow code |
+|---|---|---|---|
+| Opus 5.5 | +42.3% | +12.6% | +32.8% |
+| GPT-6.3 Astra | +41.7% | +19.9% | +35.0% |
+| Gemini 4 Neon | +21.4% | +4.8% | +20.4% |
+
+- **Isolated workers trailed** with every model, and on its second benchmark too, which has agents learn from past runs.
+- **The board isn't always ahead.** On that second benchmark one model reached 66.7% with workflow code at $65, and 57.8% with the board at $32.
+- **The board can cost much more on longer runs.** One model's runs cost $1,456 with the board, $710 with isolated workers and $596 with workflow code. Only workflow code gives one place that sees the cost.
+- **Workflow code depends on who writes it.** One model's program failed to hand all of the material to its workers.
+- **A swarm helped the stronger model more.** Against a single agent, workflow code took one model from +13.7% to over +33%, and a smaller one from +6.8% to +11.3%.
+
+This is a vendor's own study of two kinds of task, and the vendor's harness is one of the three. It is a reason to test, not a result to repeat. Its figures reached this draft through podio's central orchestrator, which read the post; the draft's author couldn't open it.
 
 **What podio does today**
 
@@ -41,7 +55,7 @@ The third row is possible, not practised: of about 6,000 recorded cells on the m
 Before podio or its README claims a gain, it runs this comparison on its own work.
 
 - **Jobs** with a result a program can check, taken from merged pull requests: the state before, a brief, and tests the agents don't see. Chosen and written down before the first run.
-- **Arms**, all on the same model and with the same budget: one agent alone; several isolated agents; a plan; a plan with a board.
+- **Arms**, all on the same model, one podio's own agents run on, and with the same budget: one agent alone; several isolated agents; a plan; a plan with a board.
 - **Recorded** per run: hidden tests passed, cost, wall time, tokens, and how often a person was needed.
 - **Repeats**, since runs vary: at least three of each. The result shows the spread, not only the mean.
 - **The rule for a claim.** podio says an arm is better only where it passes more hidden tests for the same money, or as many for less, by more than the spread between repeats. A result against us is published the same way.
@@ -69,7 +83,7 @@ A **plan** is a document: steps, each a `task.v1` as it is today, and the patter
 - **Spend.** Each agent call reports its cost. The runner stops starting steps when the plan's budget is reached.
 - **The limit of four.** It stays the default, becomes a setting, and a plan says how many it wants. More agents at once also means more machine load and more of the model's rate limit.
 
-*Smallest first step:* `tools.plan(doc)` in a cell, with `sequence`, `parallel` and `forEach`, for steps that read and report and change nothing.
+*Smallest first step:* `tools.plan(doc)` in a cell, with `sequence`, `parallel` and `forEach`, for steps that read and report and change nothing. Then one small plan goes both ways: run by your own agents, and turned into the market's document by hand and run on its test network. That shows that one description fits both before real money or engine code depends on it, and what has to change if it doesn't.
 *Cost:* medium. The runner and its journal are new; the agents, the cells and their records exist. Pull requests from several steps that touch the same files are the hard part, and come later.
 
 ### 3. The same plan on a market
@@ -94,11 +108,11 @@ Agents on the same plan could write short findings that the others read: "the co
 - **It costs tokens.** Every entry is read by every agent. The board has a cap on entries and length, and agents read what is new, not the whole.
 
 *Smallest first step:* a board for one plan run by your own agents on one machine: post and read, nothing else.
-*Cost:* small to build, unknown to run. The study above found it the dearer pattern on long runs, so it goes into the comparison in step 1 before it is on by default.
+*Cost:* small to build, unknown to run. In the study above it was the dearest pattern on long runs, more than twice workflow code for one model, so it goes into the comparison in step 1 before it is on by default.
 
 ### Order
 
-1, then 2, then 4, then 3. The comparison tells whether 2 is worth more than its first step, and whether 4 is worth its tokens. The market comes last because a mistake there costs money.
+1, then 2 with its small run on the market's test network, then 4, then 3. The comparison tells whether 2 is worth more than its first step, and whether 4 is worth its tokens. The market with real money comes last.
 
 ### What podio may say meanwhile
 
@@ -109,7 +123,7 @@ Agents on the same plan could write short findings that the others read: "the co
 
 ## Open questions
 
-- Is a plan written by an agent, by a person, or both? The study suggests that the lead model's skill at writing it decides much of the result.
+- Is a plan written by an agent, by a person, or both? In the study, workflow code was much more sensitive than the others to how well the lead model writes it.
 - When several steps change the same repository: one pull request for the plan, or one per step?
 - Does a plan belong to the domain that wrote it, like a task, or may central write one across domains?
 - How much of the comparison's spend is acceptable, and who sets it?
