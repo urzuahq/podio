@@ -433,7 +433,7 @@ fn pr(dom: &str, before: &State, r: &RecordChange<'_>) -> bool {
 fn task(before: Option<&Value>, after: Option<&Value>) -> bool {
     let held = before.and_then(|b| b.get("reservation"));
     let tries = |r: &Value| r.get("tries").and_then(Value::as_u64).unwrap_or(0);
-    let one_try = held.is_some_and(|r| tries(r) == 1);
+    let one_try = held.is_some_and(|r| tries(r) == 1 && r.get("posted").is_none());
     let replaced = held.and_then(|r| r.get("replaced"));
     let Some(a) = after else {
         return one_try && replaced.is_none();
@@ -462,7 +462,8 @@ fn task(before: Option<&Value>, after: Option<&Value>) -> bool {
     match a.get("reservation") {
         Some(now) => {
             tries(now) >= tries(held)
-                && only_changes(held, now, &["tries"])
+                && (held.get("posted").is_none() || same(Some(held), Some(now), "posted"))
+                && only_changes(held, now, &["tries", "posted"])
                 && only_changes(b, a, &["reservation", "updated"])
         }
         None => {

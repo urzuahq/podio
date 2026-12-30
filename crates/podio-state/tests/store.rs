@@ -321,6 +321,13 @@ fn a_domain_cant_free_a_price_that_may_be_out() {
     ] {
         assert!(set(&api, to).is_err(), "{why}");
     }
+    let mut taken = held(2);
+    taken["reservation"]["posted"] = json!({"at": "2026-12-30T00:00:00+00:00", "why": "x"});
+    set(&api, Some(taken)).unwrap();
+    assert!(
+        set(&api, Some(held(2))).is_err(),
+        "the market has it, and that is forgotten"
+    );
     set(&api, Some(posted.clone())).unwrap();
     for (why, to) in [
         ("a posted task removed", None),

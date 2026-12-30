@@ -8,6 +8,7 @@ use std::time::Duration;
 use podio_contracts::task::Disclosure;
 use podio_contracts::Task;
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 
 use super::adapter::{self, Refusal, Reply, Verb};
 use super::strategy::TaskMarket;
@@ -256,6 +257,33 @@ fn hours(task: &Task, tm: &TaskMarket) -> Result<u64, Refusal> {
     Ok(h)
 }
 
+/// The line that ends a plain task's description and names the write that posted it. It is public,
+/// so it holds a hash of the write key and not the key.
+fn mark(task: &Task, key: &str) -> String {
+    format!(
+        "podio task {} (attempt {}), write {}\n",
+        task.id,
+        task.attempt,
+        key_hash(key)
+    )
+}
+
+fn key_hash(key: &str) -> String {
+    let h = super::hex(&Sha256::digest(
+        format!("podio write mark\n{key}").as_bytes(),
+    ));
+    h[..32].to_string()
+}
+
+/// The wallet the CLI signs with.
+fn wallet(tm: &TaskMarket, limit: Duration) -> Result<String, Refusal> {
+    read(tm, &["address"], limit)?["address"]
+        .as_str()
+        .filter(|a| !a.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| Refusal::new("taskmarket address answered without an address"))
+}
+
 /// What one dispatch posts, checked before anything is sent.
 struct Posting {
     task: Task,
@@ -398,11 +426,124 @@ pub(crate) fn plan(tm: &TaskMarket, request: &Value, limit: Duration) -> Reply {
         return workflow::plan(tm, request, limit);
     }
     unranked(tm)?;
-    let post = posting(tm, request)?;
+    let mut post = posting(tm, request)?;
+    let mark = request["idempotency_key"]
+        .as_str()
+        .map(|k| mark(&post.task, k));
+    if let Some(m) = &mark {
+        marked(&mut post, m)?;
+    }
     Ok(json!({
         "args": create_args(tm, request, &post),
-        "units": post.units.to_string(), "hours": post.hours,
+        "units": post.units.to_string(), "hours": post.hours, "mark": mark,
     }))
+}
+
+/// Puts `mark` in place of the description's last line, which names the task and attempt.
+fn marked(post: &mut Posting, mark: &str) -> Result<(), Refusal> {
+    let end = post.text.trim_end().rfind('\n').map_or(0, |i| i + 1);
+    post.text.truncate(end);
+    post.text.push_str(mark);
+    if post.text.chars().count() > DESCRIPTION_MAX {
+        return Err(Refusal::new(format!(
+            "the rendered brief is over Task Market's {DESCRIPTION_MAX} characters; shorten it"
+        )));
+    }
+    Ok(())
+}
+
+/// The tasks `inbox` lists at most, newest first; it has no further page.
+const INBOX_TASKS: usize = 50;
+/// The waits between looks for a task the market has taken: it can take a moment to be listed.
+const LISTED_BACKOFF: [Duration; 2] = [Duration::from_secs(2), Duration::from_secs(5)];
+
+/// Whether the market refused a repeated write because the first one completed.
+fn taken(r: &Refusal) -> bool {
+    let d = &r.detail;
+    d["status"] == 409
+        && d["reason"] == "idempotency_key_reused"
+        && d["intentStatus"] == "completed"
+}
+
+/// The tasks among this wallet's newest that end in `mark`, and whether the list was full, so an
+/// older one may not be on it.
+fn listed(tm: &TaskMarket, mark: &str, limit: Duration) -> Result<(Vec<String>, bool), Refusal> {
+    let mine = wallet(tm, limit)?;
+    let most = INBOX_TASKS.to_string();
+    let inbox = read(
+        tm,
+        &["inbox", "--tasks-sort", "newest", "--tasks-limit", &most],
+        limit,
+    )?;
+    let tasks = inbox["asRequester"]
+        .as_array()
+        .ok_or_else(|| Refusal::new("taskmarket inbox answered without asRequester"))?;
+    let mut ids: Vec<String> = tasks
+        .iter()
+        .filter(|t| {
+            t["requester"]
+                .as_str()
+                .is_some_and(|r| r.eq_ignore_ascii_case(&mine))
+                && t["description"]
+                    .as_str()
+                    .is_some_and(|d| d.lines().last() == Some(mark.trim_end()))
+        })
+        .filter_map(|t| t["id"].as_str().map(str::to_string))
+        .collect();
+    ids.sort();
+    ids.dedup();
+    Ok((ids, tasks.len() >= INBOX_TASKS))
+}
+
+/// The id of the one task a completed write posted. Without exactly one, a refusal whose detail
+/// says `posted`: the reward is out, and guessing could follow another task.
+fn find_taken(tm: &TaskMarket, post: &Value, limit: Duration) -> Result<String, Refusal> {
+    let unfound = |why: String| Refusal {
+        message: format!("the market has already taken this task, but {why}"),
+        detail: json!({"posted": true}),
+    };
+    let Some(mark) = post["mark"].as_str() else {
+        return Err(unfound(
+            "it was posted without podio's mark, so it has to be found by hand".into(),
+        ));
+    };
+    let mut waits = LISTED_BACKOFF.iter();
+    loop {
+        let (mut ids, full) = listed(tm, mark, limit)
+            .map_err(|r| unfound(format!("this wallet's tasks can't be read: {}", r.message)))?;
+        match (ids.len(), waits.next()) {
+            (1, _) => return Ok(ids.remove(0)),
+            (0, Some(w)) => std::thread::sleep(*w),
+            (0, None) => {
+                return Err(unfound(format!(
+                    "it isn't among the {}tasks this wallet posted{}",
+                    if full { "50 newest " } else { "" },
+                    if full {
+                        "; an older one has to be found by hand"
+                    } else {
+                        " yet"
+                    }
+                )))
+            }
+            (n, _) => {
+                return Err(unfound(format!(
+                    "{n} tasks carry its mark ({}), and podio doesn't choose between them",
+                    ids.join(", ")
+                )))
+            }
+        }
+    }
+}
+
+/// Whether the market lists a task, or a run, for this posting.
+pub(crate) fn is_listed(tm: &TaskMarket, post: &Value, limit: Duration) -> Result<bool, Refusal> {
+    if post["document"].is_object() {
+        return Ok(workflow::listed(tm, post, limit)?.is_some_and(|(_, runs)| !runs.is_empty()));
+    }
+    match post["mark"].as_str() {
+        Some(mark) => Ok(!listed(tm, mark, limit)?.0.is_empty()),
+        None => Ok(false),
+    }
 }
 
 /// The posting a request carries, or the one planned for it now.
@@ -422,7 +563,18 @@ fn dispatch(tm: &TaskMarket, request: &Value, limit: Duration) -> Reply {
         .filter_map(Value::as_str)
         .collect();
     let key = request["idempotency_key"].as_str();
-    let data = cli(tm, &args, key, limit).map_err(|mut r| {
+    let sent = cli(tm, &args, key, limit);
+    if let Err(r) = &sent {
+        if taken(r) {
+            let handle = find_taken(tm, &post, limit)?;
+            return Ok(json!({
+                "handle": handle,
+                "state": "open",
+                "market": {"network": tm.network, "reward": post["units"], "hours": post["hours"], "terms": null},
+            }));
+        }
+    }
+    let data = sent.map_err(|mut r| {
         if ["'--min-completed-jobs'", "'--min-rating'"]
             .iter()
             .any(|f| r.message.contains(&format!("unknown option {f}")))
@@ -655,7 +807,11 @@ fn trust_of(tm: &TaskMarket, reviewer: &str, limit: Duration) -> Reply {
 const MARKET_READ_BACKOFF: [Duration; 2] = [Duration::from_millis(250), Duration::from_millis(750)];
 
 /// The commands that only read the market; anything else is never tried again.
-const READS: [&[&str]; 6] = [
+const READS: [&[&str]; 10] = [
+    &["workflow", "list"],
+    &["workflow", "runs"],
+    &["address"],
+    &["inbox"],
     &["agents", "get"],
     &["task", "get"],
     &["task", "submissions"],

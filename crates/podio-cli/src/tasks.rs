@@ -383,6 +383,14 @@ fn blocks(row: &Value, attempt: u64) -> Option<String> {
     let handle = row["handle"].as_str().unwrap_or("none");
     if is_reserved(row) {
         let id = row["id"].as_str().unwrap_or("");
+        if row["reservation"]["posted"].is_object() {
+            return Some(format!(
+                "the market has taken task {id}, but podio doesn't have its id yet, so its reward \
+                 stays reserved and can't be released; podio looks for it again, and posts \
+                 nothing, when you run: {}",
+                repeat_of(row)
+            ));
+        }
         return Some(format!(
             "task {id} was being posted to {} and podio doesn't know how that ended, so its reward \
              stays reserved; run the same dispatch again to find out: {}. If that can't settle it \
@@ -522,7 +530,8 @@ fn never_posted(r: &Refusal) -> bool {
     let d = &r.detail;
     let answered_no = d["ok"] == false
         && d["pending"] == false
-        && matches!(d["status"].as_u64(), Some(400..=404 | 422));
+        && (matches!(d["status"].as_u64(), Some(400..=404 | 422))
+            || d["reason"] == "payment_preflight_rejected");
     answered_no || d["sent"] == false
 }
 
@@ -584,7 +593,11 @@ fn post_reserved(
     row: &Value,
 ) -> Result<Value, Failure> {
     let id = row["id"].as_str().unwrap_or_default();
-    let request = &row["reservation"]["request"];
+    let mut request = row["reservation"]["request"].clone();
+    if row["reservation"]["tries"] != 1 && request["posting"].is_object() {
+        request["repeat"] = json!(true);
+    }
+    let request = &request;
     let same = |r: &Value| {
         r["content_id"] == row["content_id"]
             && r["executor"] == row["executor"]
@@ -621,7 +634,14 @@ fn post_reserved(
                     ),
                 }
             }
-            if held {
+            if r.detail["posted"] == true {
+                let row = taken_unfound(ctx, id, &same, &r.message).unwrap_or_else(|e| {
+                    eprintln!("podio: central wasn't told: {}", Failure::from(e).text());
+                    row.clone()
+                });
+                r.message
+                    .push_str(&format!(". {}", blocks(&row, 0).unwrap_or_default()));
+            } else if held {
                 r.message.push_str(&format!(
                     "; podio can't tell whether it was posted, so its reward stays reserved: {}",
                     blocks(row, 0).unwrap_or_default()
@@ -652,6 +672,48 @@ fn post_reserved(
         Ok(done)
     });
     written.map_err(|e| unrecorded(&reply, strategy, e))
+}
+
+/// Records on the reservation that the market has the task, and tells central the first time.
+/// Returns the row as it is then.
+fn taken_unfound(
+    ctx: &Ctx,
+    id: &str,
+    same: &dyn Fn(&Value) -> bool,
+    why: &str,
+) -> Result<Value, Error> {
+    let mut first = false;
+    let row = crate::records::write(ctx, |st, _| {
+        let Some(row) = st
+            .get_mut(Collection::Tasks, id)
+            .filter(|n| is_reserved(n) && same(n))
+        else {
+            return refuse(format!("task {id} was settled meanwhile"));
+        };
+        first = !row["reservation"]["posted"].is_object();
+        if first {
+            row["reservation"]["posted"] = json!({"at": podio_state::now(), "why": why});
+        }
+        Ok(row.clone())
+    })?;
+    if first {
+        crate::records::write(ctx, |st, who| {
+            crate::messages::tell_central(
+                st,
+                &crate::messages::Outgoing {
+                    to: "central".into(),
+                    from: who.to_string(),
+                    kind: "report".into(),
+                    reference: Some(format!("task {id}")),
+                    summary: format!("Task {id} is on the market, and podio doesn't have its id"),
+                    text: format!("{why}. {}", blocks(&row, 0).unwrap_or_default()),
+                    needs_reply: false,
+                },
+            );
+            Ok(())
+        })?;
+    }
+    Ok(row)
 }
 
 fn unrecorded(reply: &Value, strategy: &Strategy, e: Error) -> Failure {
@@ -692,10 +754,33 @@ fn release(id: &str, reason: &str, ctx: &Ctx) -> Result<(), Failure> {
         )
         .into());
     }
+    let st = ctx.open_read_only()?.read().map_err(|e| e.to_string())?;
+    if let Some(row) = st.get(Collection::Tasks, id).filter(|r| is_reserved(r)) {
+        let strategy = strategy::for_row(row, &st.meta)?;
+        if let Some(strategy::Provider::TaskMarket(tm)) = &strategy.provider {
+            let post = &row["reservation"]["request"]["posting"];
+            let there = taskmarket::is_listed(tm, post, strategy.timeout).map_err(|r| {
+                format!(
+                    "podio can't check that the market has no task {id}, so it isn't released: {}",
+                    r.message
+                )
+            })?;
+            if there {
+                return Err(format!(
+                    "the market has task {id}, so it isn't released; run: {}",
+                    repeat_of(row)
+                )
+                .into());
+            }
+        }
+    }
     let row = crate::records::write(ctx, |st, _| {
         let Some(row) = st.get_mut(Collection::Tasks, id) else {
             return refuse(format!("no task {id}"));
         };
+        if row["reservation"]["posted"].is_object() {
+            return refuse(blocks(row, 0).unwrap_or_default());
+        }
         if !is_reserved(row) {
             return refuse(format!(
                 "task {id} is {} and holds no reservation; there is nothing to release",
