@@ -585,6 +585,42 @@
         "content_id": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
         "market": {"type": "object"},
         "class": {"type": "string", "minLength": 1},
+        "reservation": {
+          "type": "object",
+          "required": ["request", "unknown"],
+          "properties": {
+            "request": {"type": "object"},
+            "unknown": {"type": "integer", "minimum": 1},
+            "file": {"type": ["string", "null"]},
+            "replaced": {"type": "object"}
+          },
+          "additionalProperties": false
+        },
+        "released": {
+          "type": "object",
+          "required": ["by", "at", "reason"],
+          "properties": {
+            "by": {"type": "string", "minLength": 1},
+            "at": {"type": "string", "minLength": 1},
+            "reason": {"type": "string", "minLength": 1}
+          },
+          "additionalProperties": false
+        },
+        "earlier": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["attempt", "strategy", "network", "cost", "currency"],
+            "properties": {
+              "attempt": {"type": "integer", "minimum": 1},
+              "strategy": {"type": "string", "minLength": 1},
+              "network": {"type": ["string", "null"]},
+              "cost": {"type": "string", "minLength": 1},
+              "currency": {"type": "string", "minLength": 1}
+            },
+            "additionalProperties": false
+          }
+        },
         "review_policy": {
           "anyOf": [
             {"type": "null"},

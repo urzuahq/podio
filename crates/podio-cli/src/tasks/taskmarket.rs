@@ -22,7 +22,11 @@ const MAX_HOURS: u64 = 365 * 24;
 pub(crate) fn call(tm: &TaskMarket, verb: Verb, request: &Value, limit: Duration) -> Reply {
     // A project strategy's handle is its workflow run's id; a plain task's is the 0x task id.
     match (verb, run_of(request)) {
-        (Verb::Dispatch, _) if tm.project.is_some() => workflow::dispatch(tm, request, limit),
+        (Verb::Dispatch, _)
+            if tm.project.is_some() || request["posting"]["document"].is_object() =>
+        {
+            workflow::dispatch(tm, request, limit)
+        }
         (Verb::Dispatch, _) => dispatch(tm, request, limit),
         (Verb::Status, Some(run)) => workflow::status(tm, run, request, limit),
         (Verb::Collect, Some(run)) => {
@@ -107,7 +111,7 @@ fn cli(tm: &TaskMarket, args: &[&str], key: Option<&str>, limit: Duration) -> Re
         "taskmarket {}",
         args.iter().take(2).copied().collect::<Vec<_>>().join(" ")
     );
-    let run = adapter::run(cmd, "", limit).map_err(|e| Refusal::new(format!("{what}: {e}")))?;
+    let run = adapter::run(cmd, "", limit).map_err(|e| adapter::unrun(&what, &e))?;
     let envelope = |text: &str| {
         text.lines().rev().find_map(|l| {
             serde_json::from_str::<Value>(l.trim())
@@ -387,12 +391,36 @@ fn unranked(tm: &TaskMarket) -> Result<(), Refusal> {
     }
 }
 
-fn dispatch(tm: &TaskMarket, request: &Value, limit: Duration) -> Reply {
+/// What a dispatch posts, after every check and market read it makes first and before any write.
+/// A dispatch whose request carries it as `posting` sends exactly this.
+pub(crate) fn plan(tm: &TaskMarket, request: &Value, limit: Duration) -> Reply {
+    if tm.project.is_some() {
+        return workflow::plan(tm, request, limit);
+    }
     unranked(tm)?;
     let post = posting(tm, request)?;
-    let owned = create_args(tm, request, &post);
-    let args: Vec<&str> = owned.iter().map(String::as_str).collect();
-    let (units, hours) = (post.units, post.hours);
+    Ok(json!({
+        "args": create_args(tm, request, &post),
+        "units": post.units.to_string(), "hours": post.hours,
+    }))
+}
+
+/// The posting a request carries, or the one planned for it now.
+fn planned(tm: &TaskMarket, request: &Value, limit: Duration) -> Reply {
+    match request.get("posting") {
+        Some(p) if p.is_object() => Ok(p.clone()),
+        _ => plan(tm, request, limit),
+    }
+}
+
+fn dispatch(tm: &TaskMarket, request: &Value, limit: Duration) -> Reply {
+    let post = planned(tm, request, limit)?;
+    let args: Vec<&str> = post["args"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
     let key = request["idempotency_key"].as_str();
     let data = cli(tm, &args, key, limit).map_err(|mut r| {
         if ["'--min-completed-jobs'", "'--min-rating'"]
@@ -405,6 +433,7 @@ fn dispatch(tm: &TaskMarket, request: &Value, limit: Duration) -> Reply {
                  or unset the strategy's trust.worker_floor ({})",
                 r.message
             );
+            r.detail = json!({"sent": false});
         }
         r
     })?;
@@ -418,7 +447,7 @@ fn dispatch(tm: &TaskMarket, request: &Value, limit: Duration) -> Reply {
     Ok(json!({
         "handle": handle,
         "state": "open",
-        "market": {"network": tm.network, "reward": units.to_string(), "hours": hours, "terms": data["termsPreset"]},
+        "market": {"network": tm.network, "reward": post["units"], "hours": post["hours"], "terms": data["termsPreset"]},
     }))
 }
 

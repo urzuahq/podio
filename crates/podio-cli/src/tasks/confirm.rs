@@ -475,12 +475,135 @@ fn within_spend(st: &State, id: &str, s: &Strategy, p: &Pinned) -> Result<(), Re
 
 /// Whether the market may still hold or pay a row's reward: from its dispatch until the market
 /// says it expired or was cancelled, whatever podio made of the work.
-fn in_flight(row: &Value) -> bool {
+pub(super) fn in_flight(row: &Value) -> bool {
     match text(&row["market"], "state") {
         "expired" | "cancelled" => false,
         "cancel_pending" => true,
         _ => text(row, "state") != "cancelled",
     }
+}
+
+/// Whether a row's reward may still go out: in flight, with no payout recorded for it.
+pub(super) fn unpaid_in_flight(row: &Value) -> bool {
+    !row["reward"].is_null() && in_flight(row) && text(row, "payout_ref").is_empty()
+}
+
+/// What a project row's reviews cost: `setting` for each when the row didn't record its reward.
+fn review_cost(row: &Value, setting: u128) -> u128 {
+    if row["project"].is_null() {
+        return 0;
+    }
+    let one = match row.get("review_reward") {
+        Some(Value::String(r)) => units(r).unwrap_or(u128::MAX),
+        _ => setting,
+    };
+    // A review loop is priced at its worst case: every round's review is paid, and a ranked
+    // run's ranking review besides.
+    let rounds = row["review_loop"]["max_rounds"]
+        .as_u64()
+        .unwrap_or(1)
+        .max(1)
+        + u64::from(review::is_ranked(row));
+    one.saturating_mul(u128::from(rounds))
+}
+
+/// The rewards past the first: a chaining loop is priced at the reward once per round, as the
+/// market prices it, and a ranked run at one more for its entries bounty.
+fn chain_cost(row: &Value, reward: u128) -> u128 {
+    let rewards = row["review_loop"]["rewards"].as_u64().unwrap_or(1).max(1)
+        + u64::from(review::is_ranked(row));
+    reward.saturating_mul(u128::from(rewards - 1))
+}
+
+/// What a row counts against its strategy's budget: what it paid or may have paid, and when
+/// `flying`, what it may still pay.
+fn counted(row: &Value, setting: u128, flying: bool) -> u128 {
+    // A released reservation was never posted.
+    if row["released"].is_object() {
+        return 0;
+    }
+    let committed = committed(row);
+    let flying = flying && in_flight(row);
+    // A loop's reviews are paid by the market's runner before any work payout starts.
+    let looped = !row["review_loop"].is_null() && !row["project"].is_null();
+    let reviews = review_cost(row, setting);
+    if !committed && !flying && !looped {
+        // A single review was paid for once it is in, whatever became of the work.
+        return if row["review"].is_object() {
+            reviews
+        } else {
+            0
+        };
+    }
+    let reward = units(text(&row["reward"], "amount")).unwrap_or(u128::MAX);
+    // A cancelled chain still paid the reject fee of every work task it refunded: at most one per
+    // task it could open, each out of that task's reward.
+    let fees = || -> u128 {
+        let l = &row["review_loop"];
+        if l["on_exhausted"] != "new_task" {
+            return 0;
+        }
+        let fee = reject_fee(reward, l["reject_fee_bps"].as_u64().unwrap_or(0));
+        let tasks = l["max_rounds"]
+            .as_u64()
+            .unwrap_or(1)
+            .div_ceil(super::strategy::ROUNDS_PER_TASK)
+            .max(1);
+        fee.saturating_mul(u128::from(tasks))
+    };
+    // A ranked run's entries payout, once the market paid it, is spent whatever follows.
+    let entries = || {
+        if !review::is_ranked(row) {
+            return 0;
+        }
+        [
+            &row["entries_payout"]["paid"],
+            &row["ranking"]["payout"]["paid"],
+        ]
+        .into_iter()
+        .find(|p| !text(p, "to").is_empty())
+        .map_or(0, |p| units(text(p, "amount")).unwrap_or(u128::MAX))
+    };
+    if looped && !committed && row["market"]["state"] == "cancel_pending" {
+        // A cancel the market must finish holds only the rewards it names, besides the reviews.
+        let held: u128 = row["market"]["held"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|h| h["reward"].as_str().and_then(units).unwrap_or(u128::MAX))
+            .fold(0, u128::saturating_add);
+        return reviews
+            .saturating_add(fees())
+            .saturating_add(held)
+            .saturating_add(entries());
+    }
+    if looped && !committed && text(row, "state") == "cancelled" {
+        return reviews.saturating_add(fees()).saturating_add(entries());
+    }
+    reward
+        .saturating_add(chain_cost(row, reward))
+        .saturating_add(reviews)
+}
+
+/// What the attempts before a new one cost, for its row to carry: `row`'s own cost after those
+/// it carries already. The new row replaces it, and the budget must still see them.
+pub(super) fn carried(st: &State, row: &Value) -> Vec<Value> {
+    let mut all: Vec<Value> = row["earlier"].as_array().cloned().unwrap_or_default();
+    let strategy = text(row, "executor");
+    let network = super::strategy::pinned_network(row, &st.meta);
+    let setting =
+        super::strategy::per_network(&st.meta, strategy, network.as_deref(), "review_reward")
+            .ok()
+            .and_then(|v| v.as_str().and_then(units))
+            .unwrap_or(0);
+    let cost = counted(row, setting, true);
+    if cost > 0 {
+        all.push(json!({
+            "attempt": row["attempt"], "strategy": strategy, "network": network,
+            "cost": shown(cost), "currency": row["reward"]["currency"],
+        }));
+    }
+    all
 }
 
 /// Where the strategy's budget is set: its network's block, or the flat key while it has none.
@@ -581,108 +704,32 @@ fn spend_fits(
     };
     // A project run also spends its review step's reward (a panel's total) from the budget.
     let setting_now = amount_setting("review_reward")?.unwrap_or(0);
-    // Rows dispatched before review_reward was recorded fall back to the setting now.
-    let review_of = |row: &Value| -> u128 {
-        if row["project"].is_null() {
-            return 0;
-        }
-        let one = match row.get("review_reward") {
-            Some(Value::String(r)) => units(r).unwrap_or(u128::MAX),
-            _ => setting_now,
-        };
-        // A review loop is priced at its worst case: every round's review is paid, and a ranked
-        // run's ranking review besides.
-        let rounds = row["review_loop"]["max_rounds"]
-            .as_u64()
-            .unwrap_or(1)
-            .max(1)
-            + u64::from(review::is_ranked(row));
-        one.saturating_mul(u128::from(rounds))
-    };
-    // A chaining loop is priced at the reward once per round, as the market prices it, and a
-    // ranked run at one more for its entries bounty.
-    let chain_of = |row: &Value, reward: u128| -> u128 {
-        let rewards = row["review_loop"]["rewards"].as_u64().unwrap_or(1).max(1)
-            + u64::from(review::is_ranked(row));
-        reward.saturating_mul(u128::from(rewards - 1))
-    };
-    let cost = |row: &Value| {
-        let reward = units(text(&row["reward"], "amount")).unwrap_or(u128::MAX);
-        reward
-            .saturating_add(chain_of(row, reward))
-            .saturating_add(review_of(row))
-    };
-    // A cancelled chain still paid the reject fee of every work task it refunded: at most one per
-    // task it could open, each out of that task's reward.
-    let fees_of = |row: &Value| -> u128 {
-        let l = &row["review_loop"];
-        if l["on_exhausted"] != "new_task" {
-            return 0;
-        }
-        let reward = units(text(&row["reward"], "amount")).unwrap_or(u128::MAX);
-        let bps = l["reject_fee_bps"].as_u64().unwrap_or(0);
-        let fee = reject_fee(reward, bps);
-        let tasks = l["max_rounds"]
-            .as_u64()
-            .unwrap_or(1)
-            .div_ceil(super::strategy::ROUNDS_PER_TASK)
-            .max(1);
-        fee.saturating_mul(u128::from(tasks))
-    };
     let mut spent: u128 = 0;
     for row in st.list(Collection::Tasks) {
-        // A loop's reviews are paid by the market's runner before any work payout starts.
-        let looped = !row["review_loop"].is_null() && !row["project"].is_null();
-        let held = committed(row) || looped || (planned.is_some() && in_flight(row));
-        if text(row, "id") == id || text(row, "executor") != strategy || !held {
-            continue;
+        for e in row["earlier"].as_array().into_iter().flatten() {
+            if text(e, "strategy") == strategy
+                && text(e, "currency") == p.1
+                && (network.is_none() || e["network"].as_str() == network)
+            {
+                spent = spent.saturating_add(units(text(e, "cost")).unwrap_or(u128::MAX));
+            }
         }
-        if text(&row["reward"], "currency") != p.1 {
+        // A task's own row counts beside a planned one: it is the attempt before it.
+        if (text(row, "id") == id && planned.is_none())
+            || text(row, "executor") != strategy
+            || text(&row["reward"], "currency") != p.1
+        {
             continue;
         }
         if network.is_some() && super::strategy::pinned_network(row, &st.meta).as_deref() != network
         {
             continue;
         }
-        let reviews_only = looped && !committed(row) && text(row, "state") == "cancelled";
-        // A ranked run's entries payout, once the market paid it, is spent whatever follows.
-        let entries = if review::is_ranked(row) {
-            let paid = [
-                &row["entries_payout"]["paid"],
-                &row["ranking"]["payout"]["paid"],
-            ]
-            .into_iter()
-            .find(|p| !text(p, "to").is_empty());
-            paid.map_or(0, |p| units(text(p, "amount")).unwrap_or(u128::MAX))
-        } else {
-            0
-        };
-        // A cancel the market must finish holds only the rewards it names, besides the reviews.
-        let pending_cancel =
-            looped && !committed(row) && row["market"]["state"] == "cancel_pending";
-        spent = spent.saturating_add(if pending_cancel {
-            let held: u128 = row["market"]["held"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|h| h["reward"].as_str().and_then(units).unwrap_or(u128::MAX))
-                .fold(0, u128::saturating_add);
-            review_of(row)
-                .saturating_add(fees_of(row))
-                .saturating_add(held)
-                .saturating_add(entries)
-        } else if reviews_only {
-            review_of(row)
-                .saturating_add(fees_of(row))
-                .saturating_add(entries)
-        } else {
-            cost(row)
-        });
+        spent = spent.saturating_add(counted(row, setting_now, planned.is_some()));
     }
-    let stored = st.get(Collection::Tasks, id);
-    let this_row = planned.or(stored);
-    let this = this_row.map_or(0, review_of);
-    let chain = this_row.map_or(0, |row| chain_of(row, reward));
+    let this_row = planned.or(st.get(Collection::Tasks, id));
+    let this = this_row.map_or(0, |row| review_cost(row, setting_now));
+    let chain = this_row.map_or(0, |row| chain_cost(row, reward));
     let after = spent
         .saturating_add(reward)
         .saturating_add(chain)
@@ -1969,7 +2016,10 @@ pub(super) fn cancel(id: &str, ctx: &Ctx) -> Result<(), Failure> {
         out(&json!({"ok": true, "id": id, "state": "cancelled", "sent": false, "already": true}));
         return Ok(());
     }
-    if !ACTIVE.contains(&state) && state != "verified" {
+    if !ACTIVE.contains(&state)
+        && state != "verified"
+        && !(state == "failed" && unpaid_in_flight(&row))
+    {
         return Err(format!("task {id} is {state}; there is nothing to cancel").into());
     }
     let status = run
