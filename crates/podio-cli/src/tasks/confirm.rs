@@ -607,12 +607,11 @@ pub(super) fn carried(st: &State, row: &Value) -> Vec<Value> {
 }
 
 /// Where the strategy's budget is set: its network's block, or the flat key while it has none.
-pub(super) fn budget_key(meta: &Map<String, Value>, name: &str, network: &str) -> String {
-    let block = &meta.get("strategies").unwrap_or(&Value::Null)[name]["networks"][network];
-    if block.is_object() {
-        format!("strategies.{name}.networks.{network}.spend.budget")
-    } else {
-        format!("strategies.{name}.spend.budget")
+pub(super) fn budget_key(meta: &Map<String, Value>, name: &str, network: Option<&str>) -> String {
+    let networks = &meta.get("strategies").unwrap_or(&Value::Null)[name]["networks"];
+    match network.filter(|n| networks[*n].is_object()) {
+        Some(n) => format!("strategies.{name}.networks.{n}.spend.budget"),
+        None => format!("strategies.{name}.spend.budget"),
     }
 }
 

@@ -2196,6 +2196,7 @@ impl Env {
             ("strategies.market.kind", "outsourced"),
             ("strategies.market.provider", "command"),
             ("strategies.market.command", adapter.to_str().unwrap()),
+            ("strategies.market.spend.budget", "1000"),
         ] {
             self.ok("central", &["config", "set", k, v]);
         }
@@ -3012,6 +3013,7 @@ fn a_command_provider_speaks_the_same_protocol() {
         ("strategies.pool.kind", "command"),
         ("strategies.pool.trust", "receipts"),
         ("strategies.pool.command", adapter.to_str().unwrap()),
+        ("strategies.pool.spend.budget", "1000"),
         ("routing.default", "pool"),
     ] {
         e.ok("central", &["config", "set", k, v]);
@@ -4034,6 +4036,7 @@ fn a_review_strategy_sends_its_floor_with_the_task() {
         ("strategies.pool.kind", "command"),
         ("strategies.pool.trust", "review"),
         ("strategies.pool.command", adapter.to_str().unwrap()),
+        ("strategies.pool.spend.budget", "1000"),
         ("strategies.pool.trust.floor.min_rating", "4.5"),
         ("strategies.pool.trust.classes.guarded.reviewer", "panel"),
         (
@@ -4380,7 +4383,7 @@ fn a_reservation_is_freed_only_by_a_plain_no_or_the_markets_word() {
     let fail =
         |said: Value| fs::write(e.reviewed().join("fail_dispatch"), said.to_string()).unwrap();
     let code = |id: &str| dispatch_to_market(&e, id, &[]).status.code();
-    let state = |id: &str| e.ok("central", &["task", "show", id])["state"].clone();
+    let reserved = |id: &str| e.ok("central", &["task", "show", id])["reservation"].is_object();
 
     fail(json!({"error": "no such project", "sent": false}));
     assert_eq!(code("N-1"), Some(1), "the market said no");
@@ -4396,7 +4399,7 @@ fn a_reservation_is_freed_only_by_a_plain_no_or_the_markets_word() {
         x["error"].as_str().unwrap().contains("stays reserved"),
         "{x}"
     );
-    assert_eq!(state("U-1"), "reserved", "its end is unknown");
+    assert!(reserved("U-1"), "its end is unknown");
     let x = line(&dispatch_to_market(&e, "U-2", &[]));
     assert_eq!(
         x["reason"], "over_budget",
@@ -4435,7 +4438,7 @@ fn a_reservation_is_freed_only_by_a_plain_no_or_the_markets_word() {
         Some(0),
         "the same dispatch goes on under its own reservation"
     );
-    assert_eq!(state("U-1"), "dispatched", "its row went on");
+    assert!(!reserved("U-1"), "its row went on");
     let keys: Vec<Value> = e
         .adapter_calls("dispatch")
         .iter()
@@ -4493,6 +4496,33 @@ fn a_network_with_real_money_needs_a_budget() {
     );
     let o = run("base");
     assert_eq!(o.status.code(), Some(0), "{}", line(&o));
+
+    let e = Env::new("budget-adapter");
+    e.use_reviewed_market();
+    let adapter = e.dir.join("reviewed-adapter");
+    for (k, v) in [
+        ("strategies.bare.kind", "outsourced"),
+        ("strategies.bare.provider", "command"),
+        ("strategies.bare.command", adapter.to_str().unwrap()),
+    ] {
+        e.ok("central", &["config", "set", k, v]);
+    }
+    let file = e.task_file("M-2", &json!({}));
+    for more in [&["--dry-run"][..], &[]] {
+        let mut args = vec!["task", "dispatch", &file, "--strategy", "bare"];
+        args.extend(more);
+        let o = e.run("domain/api", &args);
+        let said = String::from_utf8_lossy(&o.stderr).to_string();
+        assert_eq!(o.status.code(), Some(1), "{said}");
+        assert!(
+            said.contains("set strategies.bare.spend.budget"),
+            "an adapter's money can't be told from real: {said}"
+        );
+    }
+    assert!(
+        e.adapter_calls("dispatch").is_empty(),
+        "nothing reached the adapter"
+    );
 }
 
 fn two_dispatches_at_once_never_pass_the_budget_together() {
@@ -4524,14 +4554,9 @@ fn a_repeats_plain_no_doesnt_free_what_an_earlier_try_may_have_posted() {
     set("strategies.market.spend.budget", "2");
     let fail =
         |said: Value| fs::write(e.reviewed().join("fail_dispatch"), said.to_string()).unwrap();
-    let state = |id: &str| e.ok("central", &["task", "show", id])["state"].clone();
+    let reserved = |id: &str| e.ok("central", &["task", "show", id])["reservation"].is_object();
     fail(json!({"error": "gateway timeout"}));
-    let x = line(&dispatch_to_market(&e, "U-1", &[]));
-    let said = x["error"].as_str().unwrap();
-    assert!(
-        said.contains("podio task dispatch /") && said.contains("--strategy market --domain api"),
-        "the whole command to repeat: {said}"
-    );
+    let first = line(&dispatch_to_market(&e, "U-1", &[]));
     for no in [
         json!({"ok": false, "error": "no balance", "status": 402, "pending": false}),
         json!({"error": "refused", "sent": false}),
@@ -4539,11 +4564,16 @@ fn a_repeats_plain_no_doesnt_free_what_an_earlier_try_may_have_posted() {
         fail(no);
         let o = dispatch_to_market(&e, "U-1", &[]);
         assert_eq!(o.status.code(), Some(1), "{}", line(&o));
-        assert_eq!(state("U-1"), "reserved", "the first try may have landed");
+        assert!(reserved("U-1"), "the first try may have landed");
     }
     let x = line(&dispatch_to_market(&e, "U-2", &[]));
     assert_eq!(x["reason"], "over_budget", "{x}");
 
+    let x = first["error"].as_str().unwrap();
+    assert!(
+        x.contains("podio task dispatch /") && x.contains("--strategy market --domain api"),
+        "the whole command to repeat: {x}"
+    );
     let release = ["task", "release", "U-1", "--reason", "not on the market"];
     let said = e.refused("domain/api", &release);
     assert!(said.contains("only central releases"), "{said}");
@@ -4593,7 +4623,11 @@ fn a_repeat_sends_the_first_request_whatever_the_config_says_now() {
     set("strategies.outsourced.cli", down.to_str().unwrap());
     assert_eq!(go().status.code(), Some(1), "the market was down");
     let held = e.ok("central", &["task", "show", "X-1"]);
-    assert_eq!(held["state"], "reserved", "{held}");
+    assert_eq!(
+        held["state"], "dispatched",
+        "a podio from before reservations won't dispatch it again: {held}"
+    );
+    assert!(held["reservation"].is_object(), "{held}");
 
     set("strategies.outsourced.cli", real.to_str().unwrap());
     set("strategies.outsourced.duration", "48h");
@@ -4606,6 +4640,8 @@ fn a_repeat_sends_the_first_request_whatever_the_config_says_now() {
         .find(|c| c["args"].as_array().unwrap().contains(&json!("create")))
         .unwrap();
     let args = sent["args"].as_array().unwrap();
+    let at = args.iter().position(|a| a == "--duration").unwrap();
+    assert_eq!(args[at + 1], "5", "{sent}");
     assert_eq!(
         args[2..],
         held["reservation"]["request"]["posting"]["args"]
@@ -4613,8 +4649,6 @@ fn a_repeat_sends_the_first_request_whatever_the_config_says_now() {
             .unwrap()[..],
         "the same request"
     );
-    let at = args.iter().position(|a| a == "--duration").unwrap();
-    assert_eq!(args[at + 1], "5", "{sent}");
     assert_eq!(
         sent["key"], held["reservation"]["request"]["idempotency_key"],
         "{sent}"

@@ -341,13 +341,13 @@ Each says whether the running engine already has it. All are optional to a reade
 | **`executor`** | string | The executor running it: `local` or a configured name. | the domain, at dispatch |
 | `rule` | string | The executor's trust rule, `receipts` or `review`, at dispatch. | the engine |
 | `handle` | string or null | The executor's handle for the attempt. | the engine, from `dispatch` |
-| **`state`** | `reserved`, `dispatched`, `running`, `collected`, `verified`, `failed`, `cancelled` | Where it is: `reserved` while its price is held and podio doesn't know that it was posted ([task.md](task.md#one-strategy-many-networks)), `collected` once the result is in, `verified` or `failed` once `settle` has run. | the engine |
+| **`state`** | `dispatched`, `running`, `collected`, `verified`, `failed`, `cancelled` | Where it is: `dispatched` from the moment its price is reserved ([task.md](task.md#one-strategy-many-networks)), `collected` once the result is in, `verified` or `failed` once `settle` has run. | the engine |
 | `deliverable` | `{repo, pr, head}` or null | The pinned PR head the work is at. | the engine, from `collect` or the settlement |
 | `reviewer` | string or null | The reviewer whose recommendation counted (`review` rule). | the engine, from `collect` |
 | `payout_ref` | string or null | The executor's payout reference. | the engine, from `collect` or `confirm` |
 | `payout` | object or null | What confirm paid: `state` (`sending`, `unverified`, `verified`, `mismatch`), `mode` (`confirm`, `auto`), `submission`, `worker`, `amount`, `currency`, `ref`, the market's `market` record, `reason` and `error` on a mismatch, the write's `key`, and `by` and `at` ([task.md](task.md#confirm)). | the engine, from `confirm` |
 | `cancel` | object | Who cancelled and when: `by`, `at`, `ref`, `key`. | the engine, from `cancel` |
-| `reservation` | object | While `reserved`: `request`, the exact request to repeat; `unknown`, how many tries ended without podio knowing whether they posted; `file`, the task file; and `replaced`, the earlier attempt's row, put back if nothing was posted. | the engine, at dispatch |
+| `reservation` | object | Present while podio doesn't know that the task was posted: `request`, the exact request to repeat; `unknown`, how many tries ended without podio knowing whether they posted; `file`, the task file; and `replaced`, the earlier attempt's row, put back if nothing was posted. | the engine, at dispatch |
 | `released` | object | A reservation central ended: `by`, `at`, `reason`. Its row counts nothing. | the engine, from `release` |
 | `earlier` | list | What earlier attempts of the task cost, for the budget: `{attempt, strategy, network, cost, currency}` each. | the engine, at dispatch |
 | `revision_request` | object | The last revision request sent to the worker: `by`, `at` and the market's `market` answer. The feedback itself is not kept here. | the engine, from `revise` |

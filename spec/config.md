@@ -92,7 +92,7 @@ Every number the engine uses is a key with a default. A key is read from **repo 
 | `strategies.<name>.review_loop.reject_fee_bps` | `integer` | `2000` | `scope` | the share of the reward, in basis points, a delivery the loop rejects pays its worker |
 | `strategies.<name>.entries` | `integer` | `unset` | `scope` | the competing entries a ranked project run asks for: a bounty a ranking review ranks, whose rank-1 entrant is hired to build its entry through the review loop; unset runs no ranking; needs review_loop.max_rounds of 1 or more |
 | `strategies.<name>.entries_hours` | `integer` | `1` | `scope` | whole hours a ranked run's entries step stays open; the ranking review opens when it closes |
-| `strategies.<name>.spend.budget` | `amount` | `unset` | `scope` | the most this strategy's tasks may cost together: a dispatch counts those in flight, a confirm the payouts; unset refuses none, or every dispatch where money is real; deprecated for a taskmarket strategy, read as its network's block |
+| `strategies.<name>.spend.budget` | `amount` | `unset` | `scope` | the most this strategy's tasks may cost together: a dispatch counts those in flight, a confirm the payouts; unset refuses every dispatch with a reward, except on a test network; deprecated for a taskmarket strategy, read as its network's block |
 | `strategies.<name>.payout` | `enum` | `confirm` | `scope` | confirm: the market pays only when podio task confirm does; auto: the market pays on its own and confirm verifies |
 | `hosts.connect_timeout` | `duration` | `6s` | `scope` | how long ssh waits to connect to a host |
 | `hosts.probe_timeout` | `duration` | `25s` | `scope` | how long one host's health probe may run |

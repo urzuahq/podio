@@ -381,7 +381,7 @@ fn blocks(row: &Value, attempt: u64) -> Option<String> {
     let had = row["attempt"].as_u64().unwrap_or(0);
     let state = row["state"].as_str().unwrap_or("");
     let handle = row["handle"].as_str().unwrap_or("none");
-    if state == RESERVED {
+    if is_reserved(row) {
         let id = row["id"].as_str().unwrap_or("");
         return Some(format!(
             "task {id} was being posted to {} and podio doesn't know how that ended, so its reward \
@@ -495,13 +495,16 @@ fn meta(ctx: &Ctx) -> Result<Map<String, Value>, String> {
         .meta)
 }
 
-/// The state of a row that holds a task's price while podio posts it, before it has a handle.
-const RESERVED: &str = "reserved";
+/// Whether a row only holds a task's price while podio posts it, before it has a handle. Its state
+/// is `dispatched`, so that a podio from before reservations refuses to dispatch the task again.
+fn is_reserved(row: &Value) -> bool {
+    row["reservation"].is_object()
+}
 
 /// Whether `row` is the reservation of this very dispatch, which a repeat goes on from: the same
 /// task on the same strategy and network presents the same write under the same key.
 fn own_reservation(row: &Value, content_id: &str, strategy: &str, network: Option<&str>) -> bool {
-    row["state"] == RESERVED
+    is_reserved(row)
         && row["content_id"] == content_id
         && row["executor"] == strategy
         && row["network"].as_str() == network
@@ -589,7 +592,7 @@ fn post_reserved(
                 let settled = crate::records::write(ctx, |st, _| {
                     let Some(now) = st
                         .get_mut(Collection::Tasks, id)
-                        .filter(|n| n["state"] == RESERVED && same(n))
+                        .filter(|n| is_reserved(n) && same(n))
                     else {
                         return Ok(false);
                     };
@@ -636,7 +639,7 @@ fn post_reserved(
             return Ok(n.clone());
         }
         // A release while the market took it doesn't undo the post.
-        if !now.is_none_or(|n| same(n) && (n["state"] == RESERVED || n["released"].is_object())) {
+        if !now.is_none_or(|n| same(n) && (is_reserved(n) || n["released"].is_object())) {
             return refuse("the task's row changed meanwhile");
         }
         let done = posted_row(row.clone(), &reply);
@@ -681,9 +684,9 @@ fn release(id: &str, reason: &str, ctx: &Ctx) -> Result<(), Failure> {
         let Some(row) = st.get_mut(Collection::Tasks, id) else {
             return refuse(format!("no task {id}"));
         };
-        if row["state"] != RESERVED {
+        if !is_reserved(row) {
             return refuse(format!(
-                "task {id} is {}, not reserved; there is nothing to release",
+                "task {id} is {} and holds no reservation; there is nothing to release",
                 row["state"].as_str().unwrap_or("unknown")
             ));
         }
@@ -779,11 +782,15 @@ fn dispatch(
         }
     }
     let budgeted = confirm::has_budget(&meta, &strategy)?;
-    if let Some(n) = network_name.filter(|n| !budgeted && !strategy::is_test_network(n)) {
+    // Without a network known to be a test one, a reward is taken for real money.
+    if !budgeted && task.reward.is_some() && !network_name.is_some_and(strategy::is_test_network) {
+        let place = network_name.map_or(
+            "and names no test network, so its rewards count as real money".to_string(),
+            |n| format!("on {n}, where rewards are real money"),
+        );
         return Err(format!(
-            "strategy {name} has no budget on {n}, where rewards are real money: set {}; \
-             nothing was posted",
-            confirm::budget_key(&meta, &name, n)
+            "strategy {name} has no budget {place}: set {}; nothing was posted",
+            confirm::budget_key(&meta, &name, network_name)
         )
         .into());
     }
@@ -990,7 +997,7 @@ fn dispatch(
         request["posting"] = plan;
     }
     let mut hold = row(
-        RESERVED,
+        "dispatched",
         Value::Null,
         json!({}),
         request["posting"]["market"]["review_loop"].clone(),
@@ -1076,7 +1083,7 @@ fn followed(id: &str, ctx: &Ctx) -> Result<(Value, Strategy, String), Failure> {
         .filter(|h| !h.is_empty())
         .ok_or_else(|| {
             blocks(&row, 0)
-                .filter(|_| row["state"] == RESERVED)
+                .filter(|_| is_reserved(&row))
                 .unwrap_or_else(|| format!("task {id} has no handle from {name}"))
         })?
         .to_string();
