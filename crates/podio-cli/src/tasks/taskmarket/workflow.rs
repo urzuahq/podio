@@ -699,7 +699,16 @@ pub(super) fn dispatch(tm: &TaskMarket, request: &Value, limit: Duration) -> Rep
                 None => made = Some(workflow),
             },
             Err(r) if r.detail["posted"] == true => return Err(r),
+            Err(r) if request["look_only"] == true => {
+                return Err(super::too_old(&format!(
+                    "the project's workflows can't be read: {}",
+                    r.message
+                )))
+            }
             _ => {}
+        }
+        if request["look_only"] == true {
+            return Err(super::too_old("the project has no run of it"));
         }
     }
     let path = std::env::temp_dir().join(format!(

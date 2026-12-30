@@ -404,6 +404,14 @@ fn main() {
             a_price_that_may_be_out_is_never_freed_on_a_guess,
         ),
         (
+            "an_old_post_is_looked_for_and_never_repeated",
+            an_old_post_is_looked_for_and_never_repeated,
+        ),
+        (
+            "one_market_task_is_never_recorded_for_two",
+            one_market_task_is_never_recorded_for_two,
+        ),
+        (
             "central_records_a_found_task_once_the_market_shows_it_is_that_one",
             central_records_a_found_task_once_the_market_shows_it_is_that_one,
         ),
@@ -2251,6 +2259,11 @@ impl Env {
             .env("PODIO_STATE_ROOT", self.dir.join("state"))
             .env("PODIO_SCOPE", "t")
             .env("PODIO_ACTOR", actor)
+            .envs(
+                fs::read_to_string(self.dir.join("repeat_for"))
+                    .ok()
+                    .map(|s| ("PODIO_TEST_REPEAT_FOR", s)),
+            )
             .stdin(Stdio::null())
             .output()
             .unwrap()
@@ -4948,6 +4961,103 @@ fn a_price_that_may_be_out_is_never_freed_on_a_guess() {
         assert_eq!(x["reason"], "over_budget", "{why}: {x}");
         only_task(&e);
     }
+}
+
+fn an_old_post_is_looked_for_and_never_repeated() {
+    let e = Env::new("old-post");
+    let file = taken_unanswered(&e, "O-1");
+    fs::write(e.dir.join("repeat_for"), "0").unwrap();
+    let creates = || market_calls(&e, &["task", "create"]).len();
+    // The task isn't listed: on the market it may never have been posted, or be forgotten.
+    fs::write(e.market().join("in_flight"), "").unwrap();
+    let before = creates();
+    let x = line(&to_outsourced(&e, &file));
+    let said = x["error"].as_str().unwrap();
+    assert!(
+        said.contains("too long ago to repeat it")
+            && said.contains("raise strategies.outsourced.spend.budget"),
+        "{said}"
+    );
+    let row = e.ok("central", &["task", "show", "O-1"]);
+    assert!(row["reservation"].is_object(), "still held: {row}");
+    fs::remove_file(e.market().join("in_flight")).unwrap();
+    let o = to_outsourced(&e, &file);
+    assert_eq!(o.status.code(), Some(0), "{}", line(&o));
+    assert_eq!(creates(), before, "nothing was sent");
+    only_task(&e);
+
+    let e = Env::new("future-post");
+    let file = taken_unanswered(&e, "O-2");
+    fs::write(e.market().join("in_flight"), "").unwrap();
+    let before = market_calls(&e, &["task", "create"]).len();
+    podio_state::Store::open(e.dir.join("state/t/state.db"), "t")
+        .unwrap()
+        .edit(&podio_state::Actor::Central, |st| {
+            let row = st.get_mut(podio_state::Collection::Tasks, "O-2").unwrap();
+            row["dispatched_at"] = json!("2099-01-01T00:00:00+00:00");
+            Ok(())
+        })
+        .unwrap();
+    let x = line(&to_outsourced(&e, &file));
+    let said = x["error"].as_str().unwrap();
+    assert!(said.contains("too long ago to repeat it"), "{said}");
+    let after = market_calls(&e, &["task", "create"]).len();
+    assert_eq!(after, before, "its age isn't known, so nothing is sent");
+
+    let e = Env::new("old-run");
+    use_project(&e);
+    e.ok(
+        "central",
+        &["config", "set", "strategies.wf.spend.budget", "2"],
+    );
+    fs::write(e.market().join("answer_lost"), "").unwrap();
+    dispatch_wf(&e, "OR-1", &json!({}));
+    fs::write(e.dir.join("repeat_for"), "0").unwrap();
+    let writes = || {
+        market_calls(&e, &["workflow", "create"]).len()
+            + market_calls(&e, &["workflow", "run"]).len()
+    };
+    let (before, runs) = (writes(), e.market().join("runs"));
+    fs::rename(&runs, e.market().join("away")).unwrap();
+    let x = line(&dispatch_wf(&e, "OR-1", &json!({})));
+    let said = x["error"].as_str().unwrap();
+    assert!(said.contains("too long ago to repeat it"), "{said}");
+    fs::rename(e.market().join("away"), &runs).unwrap();
+    let o = dispatch_wf(&e, "OR-1", &json!({}));
+    assert_eq!(o.status.code(), Some(0), "{}", line(&o));
+    assert_eq!(writes(), before, "nothing was sent");
+}
+
+fn one_market_task_is_never_recorded_for_two() {
+    let e = Env::new("found-twice");
+    taken_unanswered(&e, "D-1");
+    let id = only_task(&e)["id"].as_str().unwrap().to_string();
+    e.ok(
+        "central",
+        &["config", "set", "strategies.outsourced.spend.budget", "9"],
+    );
+    fs::write(e.market().join("answer_lost"), "").unwrap();
+    to_outsourced(&e, &e.task_file("D-2", &json!({})));
+    // Two reservations from before podio marked what it posts: only the reason tells them apart.
+    let store = e.dir.join("state/t/state.db");
+    podio_state::Store::open(store, "t")
+        .unwrap()
+        .edit(&podio_state::Actor::Central, |st| {
+            for r in st.list_mut(podio_state::Collection::Tasks) {
+                r["reservation"]["request"]["posting"]["mark"] = Value::Null;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let said = e.refused("central", &["task", "found", "D-1", &id]);
+    assert!(said.contains("--reason"), "{said}");
+    let found =
+        |t: &'static str| ["task", "found", t, &id, "--reason", "its brief"].map(String::from);
+    let args = found("D-1");
+    e.ok("central", &args.each_ref().map(String::as_str));
+    let args = found("D-2");
+    let said = e.refused("central", &args.each_ref().map(String::as_str));
+    assert!(said.contains("is already task D-1's"), "{said}");
 }
 
 fn central_records_a_found_task_once_the_market_shows_it_is_that_one() {

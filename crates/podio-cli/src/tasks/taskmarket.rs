@@ -540,27 +540,23 @@ fn ends_in(task: &Value, mark: &str) -> bool {
         .is_some_and(|d| d.lines().last() == Some(mark.trim_end()))
 }
 
-/// The id of the one task a completed write posted. Without exactly one, a refusal whose detail
-/// says `posted`: the reward is out, and guessing could follow another task.
-fn find_taken(tm: &TaskMarket, post: &Value, limit: Duration) -> Result<String, Refusal> {
-    let unfound = |why: String| Refusal {
-        message: format!("the market has already taken this task, but {why}"),
-        detail: json!({"posted": true}),
-    };
+/// The id of the one task this posting made, or why podio doesn't have it: guessing between none
+/// and several could follow another task.
+fn find(tm: &TaskMarket, post: &Value, limit: Duration) -> Result<String, String> {
     let Some(mark) = post["mark"].as_str() else {
-        return Err(unfound(
-            "it was posted without podio's mark, so it has to be found by hand".into(),
-        ));
+        return Err(
+            "it was posted without podio's mark, so it has to be found by hand".to_string(),
+        );
     };
     let mut waits = LISTED_BACKOFF.iter();
     loop {
         let (mut ids, full) = listed(tm, post, mark, limit)
-            .map_err(|r| unfound(format!("this wallet's tasks can't be read: {}", r.message)))?;
+            .map_err(|r| format!("this wallet's tasks can't be read: {}", r.message))?;
         match (ids.len(), waits.next()) {
             (1, _) => return Ok(ids.remove(0)),
             (0, Some(w)) => std::thread::sleep(*w),
             (0, None) => {
-                return Err(unfound(format!(
+                return Err(format!(
                     "it isn't among the {}tasks this wallet posted{}",
                     if full { "50 newest " } else { "" },
                     if full {
@@ -568,16 +564,32 @@ fn find_taken(tm: &TaskMarket, post: &Value, limit: Duration) -> Result<String, 
                     } else {
                         " yet"
                     }
-                )))
+                ))
             }
             (n, _) => {
-                return Err(unfound(format!(
+                return Err(format!(
                     "{n} tasks carry its mark ({}), and podio doesn't choose between them",
                     ids.join(", ")
-                )))
+                ))
             }
         }
     }
+}
+
+/// A posting too old to repeat, which podio looked for and doesn't have.
+fn too_old(why: &str) -> Refusal {
+    Refusal::new(format!(
+        "podio first posted this too long ago to repeat it: the market may have forgotten the \
+         write and would take a repeat for a second task. It only looked, and sent nothing: {why}"
+    ))
+}
+
+/// What a dispatch answers for a plain task that is found rather than created.
+fn posted_as(tm: &TaskMarket, post: &Value, handle: &str) -> Value {
+    json!({
+        "handle": handle, "state": "open",
+        "market": {"network": tm.network, "reward": post["units"], "hours": post["hours"], "terms": null},
+    })
 }
 
 /// What a dispatch answers for `handle`, once the market shows that this posting made it: the same
@@ -643,6 +655,10 @@ fn dispatch(tm: &TaskMarket, request: &Value, limit: Duration) -> Reply {
     if request["repeat"] == true {
         same_poster(tm, &post, limit)?;
     }
+    if request["look_only"] == true {
+        let handle = find(tm, &post, limit).map_err(|why| too_old(&why))?;
+        return Ok(posted_as(tm, &post, &handle));
+    }
     let args: Vec<&str> = post["args"]
         .as_array()
         .into_iter()
@@ -656,12 +672,11 @@ fn dispatch(tm: &TaskMarket, request: &Value, limit: Duration) -> Reply {
             if !request["posting"].is_object() {
                 post["from"] = poster(tm, limit)?;
             }
-            let handle = find_taken(tm, &post, limit)?;
-            return Ok(json!({
-                "handle": handle,
-                "state": "open",
-                "market": {"network": tm.network, "reward": post["units"], "hours": post["hours"], "terms": null},
-            }));
+            let handle = find(tm, &post, limit).map_err(|why| Refusal {
+                message: format!("the market has already taken this task, but {why}"),
+                detail: json!({"posted": true}),
+            })?;
+            return Ok(posted_as(tm, &post, &handle));
         }
     }
     let data = sent.map_err(|mut r| {
