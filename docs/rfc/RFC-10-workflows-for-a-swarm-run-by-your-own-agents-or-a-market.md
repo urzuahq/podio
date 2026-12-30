@@ -90,7 +90,7 @@ A **plan** is a document: steps, each a `task.v1` as it is today, and the patter
 
 A strategy already decides whether one task goes to a subagent or to the market (RFC-6). The same choice would hold for a plan: as a whole, or per step.
 
-- **The worst case comes first.** podio works it out itself: the sum over `sequence` and `parallel`, the dearest case of a `branch`, `maxItems` times a `forEach`, `maxRounds` times a `reviewLoop`, with every review's reward in it. If that is over the strategy's `spend.runner_cap`, or over what is left of `spend.budget`, podio refuses before it sends anything.
+- **The worst case comes first.** podio works it out itself: the sum over `sequence` and `parallel`, the dearest case of a `branch`, `maxItems` times a `forEach`, `maxRounds` times a `reviewLoop`, with every review's reward in it. A plan is pinned to one network, as a task's row is, and that network's block holds the cap and the budget (RFC-6, as amended on 2026-12-11). If the worst case is over the network's `spend.runner_cap`, or over what is left of its `spend.budget`, or if no network is named, podio refuses before it sends anything.
 - **Then the market checks it too**, with its own validation of the document, which is free, against the project's budget and its limit of steps (6 unless raised, 25 at most).
 - **Paying stays per step.** A step's payout is confirmed only when its review and its pinned head pass, as now. A step that fails stops what depends on it, and the rest is cancelled or refunded.
 - **Disclosure.** A plan with a `private` step can't go out whole. podio refuses it, or runs that step with your own agents.
