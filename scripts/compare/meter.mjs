@@ -1,5 +1,6 @@
 // Counts what a set of agents uses, from the token counts in Claude Code's stream, while they run.
 
+import { randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, readFileSync } from "node:fs";
 
 /// Dollars per million tokens at list prices: input, output, cache read, cache write for 5 minutes and for an hour.
@@ -60,7 +61,9 @@ export class AgentMeter {
   }
 }
 
-/// What everything has used, in a file that outlives the runner, and what may still be used.
+/// What everything has used, in a file that outlives the runner, and what may still be used. A run
+/// writes a line as it opens, at its full limit, and one as it ends, at what it used. One that
+/// never ended, because its runner died, goes on counting at its limit.
 export class Ledger {
   constructor(file, cap) {
     this.file = file;
@@ -68,10 +71,15 @@ export class Ledger {
     this.running = new Map();
   }
 
+  /// The last line of every run that this runner isn't running now.
   spent() {
     if (!existsSync(this.file)) return 0;
-    const lines = readFileSync(this.file, "utf8").split("\n").filter(Boolean);
-    return lines.reduce((sum, l) => sum + JSON.parse(l).usd, 0);
+    const last = new Map();
+    for (const l of readFileSync(this.file, "utf8").split("\n").filter(Boolean)) {
+      const line = JSON.parse(l);
+      if (!this.running.has(line.run)) last.set(line.run, line.usd);
+    }
+    return [...last.values()].reduce((sum, usd) => sum + usd, 0);
   }
 
   used() {
@@ -80,19 +88,26 @@ export class Ledger {
     return sum;
   }
 
-  /// Takes a run in, or refuses it when its limit could take the sum past the cap.
+  /// Takes a run in, or refuses it when its limit could take the sum past the cap. Returns the key
+  /// that names this one start of it.
   open(id, limit, used) {
     let bound = this.spent() + limit;
     for (const run of this.running.values()) bound += Math.max(run.limit, run.used());
     if (bound > this.cap + 1e-9) {
       throw new Error(`${id} could take the total to $${bound.toFixed(2)}, past the cap of $${this.cap}`);
     }
-    this.running.set(id, { limit, used });
+    const run = `${id} ${randomUUID()}`;
+    this.write({ run, state: "open", usd: limit });
+    this.running.set(run, { limit, used });
+    return run;
   }
 
-  close(id, record) {
-    const usd = this.running.get(id).used();
-    appendFileSync(this.file, JSON.stringify({ id, usd, ...record }) + "\n");
-    this.running.delete(id);
+  close(run, record) {
+    this.write({ run, state: "ended", usd: this.running.get(run).used(), ...record });
+    this.running.delete(run);
+  }
+
+  write(line) {
+    appendFileSync(this.file, JSON.stringify(line) + "\n", { flush: true });
   }
 }

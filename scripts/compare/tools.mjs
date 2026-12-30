@@ -13,8 +13,9 @@ const TOOLS = {
     description: "Run a bash command in /work, the job's folder. Processes end when the command does. There is no network.",
     properties: { command: text("The command."), timeout_seconds: { type: "integer", description: "At most 1200; 300 if left out." } },
     required: ["command"],
-    async run({ command, timeout_seconds = 300 }) {
-      const s = Math.min(Math.max(1, timeout_seconds), 1200);
+    async run({ command, timeout_seconds }) {
+      const asked = Number.isFinite(timeout_seconds) ? timeout_seconds : 300;
+      const s = Math.min(Math.max(1, asked), 1200);
       const r = await inBox(box, ["bash", "-c", command], { timeoutMs: s * 1000 });
       const end = r.late ? `stopped after ${s} s` : `exit ${r.code}`;
       return `${r.out}${r.dropped ? `\n[${r.dropped} more characters left out]` : ""}\n[${end}]`;
@@ -28,9 +29,10 @@ const TOOLS = {
       limit: { type: "integer", description: "Lines; 2000 if left out." },
     },
     required: ["path"],
-    async run({ path, offset = 1, limit = 2000 }) {
+    async run({ path, offset, limit: asked }) {
       const s = (await whole(path)).split("\n");
-      const from = Math.max(1, offset);
+      const from = Number.isInteger(offset) ? Math.max(1, offset) : 1;
+      const limit = Number.isInteger(asked) ? Math.max(1, asked) : 2000;
       return s.slice(from - 1, from - 1 + limit).map((l, i) => `${from + i}\t${l}`).join("\n").slice(0, 100_000);
     },
   },
@@ -91,11 +93,19 @@ async function answer(m) {
   return null;
 }
 
-createInterface({ input: process.stdin }).on("line", async (line) => {
+const say = (o) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...o }) + "\n");
+const lines = createInterface({ input: process.stdin });
+lines.on("line", async (line) => {
   if (!line.trim()) return;
-  const m = JSON.parse(line);
-  if (m.id === undefined) return;
-  const result = await answer(m);
-  const reply = result ? { result } : { error: { code: -32601, message: `no method ${m.method}` } };
-  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, ...reply }) + "\n");
+  let m;
+  try { m = JSON.parse(line); } catch { return say({ id: null, error: { code: -32700, message: "not JSON" } }); }
+  if (m?.id === undefined) return;
+  try {
+    const result = await answer(m);
+    say({ id: m.id, ...(result ? { result } : { error: { code: -32601, message: `no method ${m.method}` } }) });
+  } catch (e) {
+    say({ id: m.id, error: { code: -32603, message: String(e.message ?? e) } });
+  }
 });
+// Whoever started it is gone, and what still runs in the box goes with it.
+lines.on("close", () => process.exit(0));

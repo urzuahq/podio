@@ -1,12 +1,15 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
-import { test } from "node:test";
+import { test as plain } from "node:test";
 import { fileURLToPath } from "node:url";
 import { inBox } from "../sandbox.mjs";
+
+const missing = ["/usr/bin/bwrap", join(homedir(), ".rustup/toolchains/1.87.0-x86_64-unknown-linux-gnu"), join(homedir(), ".cargo/registry")].find((p) => !existsSync(p));
+const test = (name, body) => plain(name, { skip: missing ? `${missing} isn't here` : false }, body);
 
 function folder() {
   const work = mkdtempSync(join(tmpdir(), "compare-box-"));
@@ -74,7 +77,7 @@ test("the tools read, write, edit and run in the box, and nowhere else", async (
   const child = spawn(process.execPath, [fileURLToPath(new URL("../tools.mjs", import.meta.url)), work, "rw"]);
   t.after(() => child.kill());
   const waiting = new Map();
-  createInterface({ input: child.stdout }).on("line", (l) => { const m = JSON.parse(l); waiting.get(m.id)(m.result); });
+  createInterface({ input: child.stdout }).on("line", (l) => { const m = JSON.parse(l); waiting.get(m.id)?.(m.result); });
   let id = 0;
   const ask = (method, params) => new Promise((ok) => { waiting.set(++id, ok); child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n"); });
   const call = async (name, args) => { const r = await ask("tools/call", { name, arguments: args }); return [r.content[0].text, r.isError ?? false]; };
@@ -89,4 +92,10 @@ test("the tools read, write, edit and run in the box, and nowhere else", async (
   assert.match((await call("shell", { command: "pwd; exit 3" }))[0], /^\/work\n\n\[exit 3\]$/);
   assert.equal((await call("read", { path: join(homedir(), ".bashrc") }))[1], true);
   assert.equal((await call("read", { path: "/etc/passwd" }))[1], true);
+  for (const timeout_seconds of ["soon", null, {}]) {
+    assert.match((await call("shell", { command: "sleep 0.2; echo ran", timeout_seconds }))[0], /^ran/);
+  }
+  assert.deepEqual(await call("read", { path: "a.txt", offset: "x", limit: null }), ["1\tone\n2\t2 $& two\n3\t", false]);
+  child.stdin.write("this isn't JSON\n");
+  assert.equal((await call("shell", { command: "echo on" }))[1], false, "a line it can't read doesn't end it");
 });

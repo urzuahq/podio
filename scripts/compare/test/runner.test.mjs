@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { test as plain } from "node:test";
 import { fileURLToPath } from "node:url";
 import { AgentMeter, cost, Ledger } from "../meter.mjs";
 import { Run } from "../runner.mjs";
@@ -15,13 +16,17 @@ function setup(cap = 100) {
   const run = (id, more = {}) => new Run({ id, ledger, logs: join(dir, id), claude, ...more });
   return { dir, ledger, run, at: { work: dir } };
 }
+const skip = spawnSync("bwrap", ["--version"]).status === 0 ? false : "bubblewrap isn't here";
+const test = (name, body) => plain(name, { skip }, body);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+/// How many processes on the machine have `mark` in their command line.
+const count = (mark) => execFileSync("ps", ["-eo", "args="], { encoding: "utf8" }).split("\n").filter((l) => l.includes(mark) && !l.includes("host.mjs")).length;
+async function until(what) {
+  for (let i = 0; i < 100 && !what(); i++) await sleep(50);
+  return what();
+}
 const near = (a, b) => assert.ok(Math.abs(a - b) < 0.0001, `${a} is not ${b}`);
 const plan = JSON.stringify;
-const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
-async function gone(pid) {
-  for (let i = 0; i < 60 && alive(pid); i++) await new Promise((r) => setTimeout(r, 100));
-  return !alive(pid);
-}
 
 test("an agent's use is what Claude Code reports, its own small calls included", async () => {
   const { ledger, run, at } = setup();
@@ -37,18 +42,48 @@ test("an agent's use is what Claude Code reports, its own small calls included",
 
 test("four agents at once stop together at the run's limit, deaf ones too", async () => {
   const { dir, run, at } = setup();
+  const mark = `four${process.pid}`;
   const r = run("four", { limitUsd: 2 });
-  const pids = [0, 1, 2, 3].map((i) => join(dir, `pid${i}`));
-  const ends = await Promise.all(pids.map((pidfile, i) => r.agent(`a${i}`, plan({ answers: 500, ms: 30, pidfile, deaf: i === 3 }), at)));
+  const ends = await Promise.all([0, 1, 2, 3].map((i) => r.agent(`a${i}`, plan({ answers: 500, ms: 60, mark: `${mark}-${i}`, work: dir, deaf: i === 3 }), at)));
   assert.deepEqual(ends.map((e) => e.end), Array(4).fill("cost limit"));
   // Each of the four can have an answer or two on its way when the sum is reached.
   assert.ok(r.used() >= 2 && r.used() <= 3, String(r.used()));
-  for (const p of pids) assert.ok(await gone(Number(readFileSync(p, "utf8"))), "still running");
+  assert.ok(await until(() => count(mark) === 0), "something of theirs still runs");
   const used = r.used();
-  await new Promise((ok) => setTimeout(ok, 300));
+  await sleep(300);
   assert.equal(r.used(), used, "nothing is used after the stop");
   assert.equal((await r.agent("late", "{}", at)).end, "cost limit", "none starts after the stop");
   assert.equal((await r.close()).again, false, "the run's own limit never lets it start again");
+});
+
+test("nothing outlives a runner that is killed, and its run counts at the full limit", async () => {
+  const { dir } = setup();
+  const mark = `killed${process.pid}`;
+  const host = spawn(process.execPath, [fileURLToPath(new URL("./host.mjs", import.meta.url)), dir, mark], { stdio: "ignore" });
+  // For each of the four agents, a child of its own and a command in the box.
+  assert.ok(await until(() => count(`child-${mark}`) === 4 && count(`boxed-${mark}`) >= 4), "they never started");
+  const wrappers = () => count("login-wrapper.sh") + count("fake-claude.mjs");
+  assert.ok(wrappers() >= 8, "the wrapper stays in between");
+  host.kill("SIGKILL");
+  assert.ok(await until(() => count(mark) === 0), "something of theirs still runs");
+  assert.ok(await until(() => wrappers() === 0), "an agent still runs");
+  const again = new Ledger(join(dir, "ledger.jsonl"), 100);
+  near(again.spent(), 7);
+  assert.throws(() => new Ledger(join(dir, "ledger.jsonl"), 10).open("next", 4, () => 0), /past the cap/);
+});
+
+test("an answer that was finished isn't recorded as cut off", async () => {
+  const { run, at } = setup();
+  const r = run("last", { limitUsd: 0.2 });
+  assert.equal((await r.agent("one", plan({}), at)).end, "done");
+  const record = await r.close();
+  assert.deepEqual([record.end, record.agents[0].end], ["cost limit", "done"]);
+});
+
+test("a runner without a way to start Claude Code says so at once", () => {
+  const { run } = setup();
+  assert.throws(() => run("none", { claude: "" }), /COMPARE_CLAUDE/);
+  assert.throws(() => run("none", { claude: "/nowhere/claude" }), /ENOENT/);
 });
 
 test("a run that takes too long is stopped, and counts what it used", async () => {

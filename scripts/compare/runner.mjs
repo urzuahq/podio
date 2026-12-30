@@ -1,7 +1,7 @@
 // Runs the agents of one run and holds the run to its limits. Both arms go through it.
 
 import { spawn } from "node:child_process";
-import { createWriteStream, mkdirSync } from "node:fs";
+import { accessSync, constants, createWriteStream, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -10,8 +10,6 @@ import { AgentMeter } from "./meter.mjs";
 
 export const MODEL = "claude-opus-5-6";
 export const EFFORT = "high";
-/// The login wrapper: the login stays with Claude Code, outside the box, and no tool of an agent sees it.
-const CLAUDE = join(homedir(), ".local/bin/claude-token-icloud");
 const TOOLS = fileURLToPath(new URL("./tools.mjs", import.meta.url));
 const NAMES = ["edit", "read", "shell", "write"].map((t) => `mcp__box__${t}`);
 
@@ -19,16 +17,25 @@ const NAMES = ["edit", "read", "shell", "write"].map((t) => `mcp__box__${t}`);
 /// A request the service refused for what is in it, such as one that is too long, isn't one.
 const SERVICE = /api error:? \(?(401|403|429|5\d\d)|connection error|request timed out|overloaded|(rate|usage|session|weekly) limit/i;
 
+/// Everything an agent starts lives in one process namespace. The kernel ends the namespace with its
+/// first process, and that one with the runner: nothing goes on without a meter, however the runner
+/// dies and whatever stands between it and Claude Code. The files stay as they are.
+const TIED = ["--die-with-parent", "--unshare-pid", "--dev-bind", "/", "/", "--proc", "/proc"];
+
 const ended = (a) => a.child.exitCode !== null || a.child.signalCode !== null;
 
 export class Run {
-  constructor({ id, limitUsd = 10, limitMs = 2 * 3600_000, ledger, logs, claude = CLAUDE }) {
+  /// `claude` is the command that starts Claude Code with its login. The login stays with it, outside
+  /// the box, and no tool of an agent sees it.
+  constructor({ id, limitUsd = 10, limitMs = 2 * 3600_000, ledger, logs, claude = process.env.COMPARE_CLAUDE }) {
+    if (!claude) throw new Error("set COMPARE_CLAUDE to the command that starts Claude Code with its login");
+    accessSync(claude, constants.X_OK);
     Object.assign(this, { id, limitUsd, limitMs, ledger, logs, claude });
     this.agents = [];
     this.stopped = null;
     this.service = null;
     mkdirSync(logs, { recursive: true });
-    ledger.open(id, limitUsd, () => this.used());
+    this.key = ledger.open(id, limitUsd, () => this.used());
     this.started = Date.now();
     this.timer = setTimeout(() => this.stop("time limit"), limitMs).unref();
   }
@@ -67,7 +74,7 @@ export class Run {
       HOME: homedir(), PATH: process.env.PATH, XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR ?? "",
       CLAUDE_CONFIG_DIR: settings, MCP_TOOL_TIMEOUT: "1260000",
     };
-    const child = spawn(this.claude, args, { cwd: settings, env, detached: true });
+    const child = spawn("bwrap", [...TIED, "--chdir", settings, this.claude, ...args], { env, detached: true });
     const a = { name, child, meter: new AgentMeter(), end: null, stderr: "" };
     this.agents.push(a);
     const log = createWriteStream(join(this.logs, `${name}.jsonl`));
@@ -99,8 +106,8 @@ export class Run {
   /// How an agent ended. One that fails by its own doing doesn't stop the others.
   ending(a, how) {
     const res = a.result;
-    if (this.stopped) return this.stopped;
     if (res && !res.is_error) return "done";
+    if (this.stopped) return this.stopped;
     if (res?.subtype === "error_max_budget_usd") {
       this.stop("cost limit");
       return "cost limit";
@@ -126,7 +133,7 @@ export class Run {
       ms: Date.now() - this.started,
       agents: this.agents.map((a) => ({ name: a.name, end: a.end, usd: a.meter.total(), reported: a.result?.total_cost_usd ?? null })),
     };
-    this.ledger.close(this.id, record);
+    this.ledger.close(this.key, record);
     return record;
   }
 }
