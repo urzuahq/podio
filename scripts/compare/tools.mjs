@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 // The only tools an agent of the comparison has, as an MCP server on stdio. Each works in the box.
-//   tools.mjs <work folder> [ro]
+//   tools.mjs <work folder> [ro] [<toolchain> <crates>]
 
 import { createInterface } from "node:readline";
 import { inBox } from "./sandbox.mjs";
 
-const box = { work: process.argv[2], readOnly: process.argv[3] === "ro" };
+const [work, mode, toolchain, crates] = process.argv.slice(2);
+const box = { work, readOnly: mode === "ro", toolchain, crates };
 const text = (description) => ({ type: "string", description });
 
 const TOOLS = {
@@ -22,7 +23,7 @@ const TOOLS = {
     },
   },
   read: {
-    description: "Read a text file, with line numbers.",
+    description: "Read a text file, with line numbers; at most 30000 characters at a time.",
     properties: {
       path: text("Relative to /work."),
       offset: { type: "integer", description: "First line, from 1." },
@@ -33,7 +34,7 @@ const TOOLS = {
       const s = (await whole(path)).split("\n");
       const from = Number.isInteger(offset) ? Math.max(1, offset) : 1;
       const limit = Number.isInteger(asked) ? Math.max(1, asked) : 2000;
-      return s.slice(from - 1, from - 1 + limit).map((l, i) => `${from + i}\t${l}`).join("\n").slice(0, 100_000);
+      return s.slice(from - 1, from - 1 + limit).map((l, i) => `${from + i}\t${l}`).join("\n").slice(0, 30_000);
     },
   },
   write: {

@@ -1,11 +1,28 @@
-// The box an agent's tools work in: the job's files, a Rust toolchain and the crates it needs, no
-// network, and nothing else of this machine.
+// Two boxes, one in the other. Claude Code runs in the outer one: it has the network and the login
+// in its environment, and of this machine's files only what the job needs. An agent's tools work in
+// the inner one, which has no network and no login either.
 
 import { spawn } from "node:child_process";
+import { realpathSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
-export function boxArgs({ work, readOnly = false, home = homedir(), toolchain = "1.87.0-x86_64-unknown-linux-gnu" }) {
+const TOOLCHAIN = join(homedir(), ".rustup/toolchains/1.87.0-x86_64-unknown-linux-gnu");
+const CRATES = join(homedir(), ".cargo/registry");
+const HERE = fileURLToPath(new URL(".", import.meta.url));
+
+const SYSTEM = [
+  "--ro-bind", "/usr", "/usr",
+  "--symlink", "usr/bin", "/bin", "--symlink", "usr/sbin", "/sbin",
+  "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
+  "--ro-bind", "/etc/alternatives", "/etc/alternatives",
+  "--ro-bind", "/etc/ld.so.cache", "/etc/ld.so.cache",
+  "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+];
+
+/// The inner box. Inside the outer one the same things have other names, which it is told.
+export function boxArgs({ work, readOnly = false, toolchain = TOOLCHAIN, crates = CRATES }) {
   const set = {
     HOME: "/home/agent", PATH: "/rust/bin:/usr/bin:/bin", LANG: "C.UTF-8",
     CARGO_HOME: "/cargo", CARGO_NET_OFFLINE: "true", CARGO_BUILD_JOBS: "4",
@@ -13,19 +30,54 @@ export function boxArgs({ work, readOnly = false, home = homedir(), toolchain = 
     GIT_COMMITTER_NAME: "agent", GIT_COMMITTER_EMAIL: "agent@example.com",
   };
   return [
-    "--unshare-all", "--die-with-parent", "--new-session", "--clearenv",
-    "--ro-bind", "/usr", "/usr",
-    "--symlink", "usr/bin", "/bin", "--symlink", "usr/sbin", "/sbin",
-    "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
-    "--ro-bind", "/etc/alternatives", "/etc/alternatives",
-    "--ro-bind", "/etc/ld.so.cache", "/etc/ld.so.cache",
-    "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--dir", "/home/agent",
-    "--ro-bind", join(home, ".rustup/toolchains", toolchain), "/rust",
-    "--dir", "/cargo",
-    "--ro-bind", join(home, ".cargo/registry"), "/cargo/registry",
-    readOnly ? "--ro-bind" : "--bind", work, "/work",
-    "--chdir", "/work",
+    "--unshare-all", "--die-with-parent", "--new-session", "--clearenv", ...SYSTEM,
+    "--dir", "/home/agent",
+    "--ro-bind", toolchain, "/rust", "--dir", "/cargo", "--ro-bind", crates, "/cargo/registry",
+    readOnly ? "--ro-bind" : "--bind", work, "/work", "--chdir", "/work",
     ...Object.entries(set).flatMap(([k, v]) => ["--setenv", k, v]),
+  ];
+}
+
+/// What of the environment goes into the outer box: the login, and nothing that names this machine.
+const KEPT = ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL"];
+
+const quoted = (s) => `'${s.replaceAll("'", "'\\''")}'`;
+
+/// Writes the program that the login command finds where it expects Claude Code. It clears the
+/// environment but for the login, and starts the real one in the outer box. The login is never in
+/// a command line, which every process of the machine could read.
+export function writeLauncher(file, { program, settings, work, readOnly }) {
+  const passwd = join(dirname(file), "passwd");
+  writeFileSync(passwd, `agent:x:${process.getuid()}:${process.getgid()}::/agent:/bin/bash\n`);
+  const set = {
+    HOME: "/agent", PATH: "/app/node:/usr/bin:/bin", LANG: "C.UTF-8", CLAUDE_CONFIG_DIR: "/agent",
+    CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1", DISABLE_AUTOUPDATER: "1", ENABLE_TOOL_SEARCH: "false",
+    MCP_TOOL_TIMEOUT: "1260000",
+  };
+  const box = [
+    "--die-with-parent", "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--hostname", "box", "--new-session", ...SYSTEM,
+    "--ro-bind", realpathSync("/etc/resolv.conf"), "/etc/resolv.conf", "--ro-bind", "/etc/hosts", "/etc/hosts",
+    "--ro-bind", "/etc/nsswitch.conf", "/etc/nsswitch.conf", "--ro-bind", "/etc/ssl", "/etc/ssl", "--ro-bind", passwd, "/etc/passwd",
+    "--ro-bind", realpathSync(program), "/app/claude", "--ro-bind", dirname(process.execPath), "/app/node", "--ro-bind", HERE, "/app/tools",
+    "--ro-bind", TOOLCHAIN, "/rust", "--ro-bind", CRATES, "/crates",
+    readOnly ? "--ro-bind" : "--bind", work, "/work", "--bind", settings, "/agent", "--chdir", "/agent",
+    ...Object.entries(set).flatMap(([k, v]) => ["--setenv", k, v]),
+  ];
+  const lines = [
+    "#!/bin/bash",
+    `for v in $(compgen -e); do case " ${KEPT.join(" ")} " in *" $v "*) ;; *) unset "$v" ;; esac; done`,
+    `exec /usr/bin/bwrap ${box.map(quoted).join(" ")} /app/claude "$@"`,
+  ];
+  writeFileSync(file, lines.join("\n") + "\n", { mode: 0o755 });
+}
+
+/// Everything an agent starts, its login command too, shares one process namespace. The kernel ends
+/// it with its first process, and that one with the runner: nothing goes on without a meter, however
+/// the runner dies. In it, `launcher` lies over the place where the login command finds Claude Code.
+export function tiedArgs({ launcher, place }) {
+  return [
+    "--die-with-parent", "--unshare-pid", "--dev-bind", "/", "/", "--proc", "/proc",
+    "--overlay-src", dirname(place), "--overlay-src", dirname(launcher), "--ro-overlay", dirname(place),
   ];
 }
 

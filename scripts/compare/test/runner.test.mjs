@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { mkdtempSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test as plain } from "node:test";
@@ -8,13 +8,19 @@ import { fileURLToPath } from "node:url";
 import { AgentMeter, cost, Ledger } from "../meter.mjs";
 import { Run } from "../runner.mjs";
 
-const claude = fileURLToPath(new URL("./fake-claude.mjs", import.meta.url));
-
-function setup(cap = 100) {
+/// A stand-in for Claude Code, and a login command that starts it and stays in between.
+async function setup(cap = 100) {
   const dir = mkdtempSync(join(tmpdir(), "compare-test-"));
-  const ledger = new Ledger(join(dir, "ledger.jsonl"), cap);
-  const run = (id, more = {}) => new Run({ id, ledger, logs: join(dir, id), claude, ...more });
-  return { dir, ledger, run, at: { work: dir } };
+  const place = join(dir, "bin/claude");
+  const login = join(dir, "login");
+  mkdirSync(join(dir, "bin"));
+  mkdirSync(join(dir, "work"));
+  symlinkSync(fileURLToPath(new URL("./fake-claude.mjs", import.meta.url)), place);
+  writeFileSync(login, `#!/bin/bash\nsleep 0.05\n"${place}" "$@"\ncode=$?\nexit $code\n`);
+  chmodSync(login, 0o755);
+  const ledger = await Ledger.open(join(dir, "ledger.jsonl"), cap);
+  const run = (id, more = {}) => new Run({ id, ledger, logs: join(dir, id), login, place, ...more });
+  return { dir, ledger, run, login, place, at: { work: join(dir, "work") } };
 }
 const skip = spawnSync("bwrap", ["--version"]).status === 0 ? false : "bubblewrap isn't here";
 const test = (name, body) => plain(name, { skip }, body);
@@ -29,7 +35,7 @@ const near = (a, b) => assert.ok(Math.abs(a - b) < 0.0001, `${a} is not ${b}`);
 const plan = JSON.stringify;
 
 test("an agent's use is what Claude Code reports, its own small calls included", async () => {
-  const { ledger, run, at } = setup();
+  const { ledger, run, at } = await setup();
   const r = run("a");
   const done = await r.agent("one", plan({ answers: 3, unseen: 0.05 }), at);
   assert.deepEqual([done.end, done.text], ["done", "finished"]);
@@ -41,10 +47,10 @@ test("an agent's use is what Claude Code reports, its own small calls included",
 });
 
 test("four agents at once stop together at the run's limit, deaf ones too", async () => {
-  const { dir, run, at } = setup();
+  const { dir, run, at } = await setup();
   const mark = `four${process.pid}`;
   const r = run("four", { limitUsd: 2 });
-  const ends = await Promise.all([0, 1, 2, 3].map((i) => r.agent(`a${i}`, plan({ answers: 500, ms: 60, mark: `${mark}-${i}`, work: dir, deaf: i === 3 }), at)));
+  const ends = await Promise.all([0, 1, 2, 3].map((i) => r.agent(`a${i}`, plan({ answers: 500, ms: 60, mark: `${mark}-${i}`, deaf: i === 3 }), at)));
   assert.deepEqual(ends.map((e) => e.end), Array(4).fill("cost limit"));
   // Each of the four can have an answer or two on its way when the sum is reached.
   assert.ok(r.used() >= 2 && r.used() <= 3, String(r.used()));
@@ -57,37 +63,39 @@ test("four agents at once stop together at the run's limit, deaf ones too", asyn
 });
 
 test("nothing outlives a runner that is killed, and its run counts at the full limit", async () => {
-  const { dir } = setup();
+  const { dir, ledger, login, place } = await setup();
+  await ledger.release();
   const mark = `killed${process.pid}`;
-  const host = spawn(process.execPath, [fileURLToPath(new URL("./host.mjs", import.meta.url)), dir, mark], { stdio: "ignore" });
+  const host = spawn(process.execPath, [fileURLToPath(new URL("./host.mjs", import.meta.url)), dir, mark, login, place], { stdio: "ignore" });
   // For each of the four agents, a child of its own and a command in the box.
   assert.ok(await until(() => count(`child-${mark}`) === 4 && count(`boxed-${mark}`) >= 4), "they never started");
-  const wrappers = () => count("login-wrapper.sh") + count("fake-claude.mjs");
-  assert.ok(wrappers() >= 8, "the wrapper stays in between");
+  const theirs = () => count(dir);
+  assert.ok(theirs() >= 8, "the login command and the boxes stay in between");
   host.kill("SIGKILL");
   assert.ok(await until(() => count(mark) === 0), "something of theirs still runs");
-  assert.ok(await until(() => wrappers() === 0), "an agent still runs");
-  const again = new Ledger(join(dir, "ledger.jsonl"), 100);
+  assert.ok(await until(() => theirs() === 0), "an agent still runs");
+  const again = await Ledger.open(join(dir, "ledger.jsonl"), 10);
   near(again.spent(), 7);
-  assert.throws(() => new Ledger(join(dir, "ledger.jsonl"), 10).open("next", 4, () => 0), /past the cap/);
+  assert.throws(() => again.begin("next", 4, () => 0), /past the cap/);
 });
 
 test("an answer that was finished isn't recorded as cut off", async () => {
-  const { run, at } = setup();
+  const { run, at } = await setup();
   const r = run("last", { limitUsd: 0.2 });
   assert.equal((await r.agent("one", plan({}), at)).end, "done");
   const record = await r.close();
   assert.deepEqual([record.end, record.agents[0].end], ["cost limit", "done"]);
 });
 
-test("a runner without a way to start Claude Code says so at once", () => {
-  const { run } = setup();
-  assert.throws(() => run("none", { claude: "" }), /COMPARE_CLAUDE/);
-  assert.throws(() => run("none", { claude: "/nowhere/claude" }), /ENOENT/);
+test("a runner without a way to start Claude Code says so at once", async () => {
+  const { run } = await setup();
+  assert.throws(() => run("none", { login: "" }), /COMPARE_CLAUDE/);
+  assert.throws(() => run("none", { place: "/nowhere/claude" }), /ENOENT/);
+  assert.throws(() => run("none", { place: process.execPath }), /has to be a link/);
 });
 
 test("a run that takes too long is stopped, and counts what it used", async () => {
-  const { ledger, run, at } = setup();
+  const { ledger, run, at } = await setup();
   const r = run("slow", { limitMs: 800 });
   assert.equal((await r.agent("one", plan({ hang: true }), at)).end, "time limit");
   const record = await r.close();
@@ -96,7 +104,7 @@ test("a run that takes too long is stopped, and counts what it used", async () =
 });
 
 test("a crash is the run's result; an outage or the account's limit lets it start again", async () => {
-  const { ledger, run, at } = setup();
+  const { ledger, run, at } = await setup();
   const crash = run("crash");
   assert.match((await crash.agent("one", plan({ crash: true }), at)).end, /^failed \(3\)/);
   assert.equal((await crash.close()).again, false);
@@ -117,20 +125,22 @@ test("a crash is the run's result; an outage or the account's limit lets it star
 });
 
 test("the cap holds everything: no run starts that could pass it, also after a restart", async () => {
-  const { dir, run, at } = setup(3);
+  const { dir, ledger, login, place, run, at } = await setup(3);
   const a = run("a", { limitUsd: 2 });
   assert.throws(() => run("b", { limitUsd: 2 }), /past the cap/);
   await a.agent("one", plan({ answers: 6 }), at);
   await a.close();
-  const again = new Ledger(join(dir, "ledger.jsonl"), 3);
+  await assert.rejects(Ledger.open(join(dir, "ledger.jsonl"), 3), /another runner/);
+  await ledger.release();
+  const again = await Ledger.open(join(dir, "ledger.jsonl"), 3);
   near(again.spent(), 1.2);
-  const next = (limitUsd) => new Run({ id: "c", ledger: again, logs: join(dir, "c"), claude, limitUsd });
+  const next = (limitUsd) => new Run({ id: "c", ledger: again, logs: join(dir, "c"), login, place, limitUsd });
   assert.throws(() => next(2), /past the cap/);
   await next(1.8).close();
 });
 
 test("an agent with any other tool is stopped as it starts", async () => {
-  const { run, at } = setup();
+  const { run, at } = await setup();
   const r = run("tools");
   const end = await r.agent("one", plan({ tools: ["Bash", "mcp__box__shell"], hang: true }), at);
   assert.match(end.end, /has other tools: Bash/);
@@ -140,11 +150,33 @@ test("an agent with any other tool is stopped as it starts", async () => {
 test("an answer that is cut off counts what it had written", () => {
   const m = new AgentMeter();
   const say = (event) => m.event({ type: "stream_event", event });
-  say({ type: "message_start", message: { id: "x", model: "claude-opus-5-6", usage: { output_tokens: 1 } } });
+  say({ type: "message_start", message: { id: "x", model: "claude-opus-5-6", usage: { input_tokens: 0, output_tokens: 1 } } });
   say({ type: "content_block_delta", delta: { text: "a".repeat(30_000) } });
   near(m.total(), 0.2);
   say({ type: "message_delta", usage: { output_tokens: 8000 } });
   near(m.total(), 0.16);
+});
+
+test("a run whose use can't be counted stops, and counts at its limit", async () => {
+  const { ledger, run, at } = await setup();
+  const r = run("blind", { limitUsd: 4 });
+  assert.match((await r.agent("one", plan({ uncounted: true, hang: true }), at)).end, /^can't count/);
+  assert.match((await r.close()).uncounted, /didn't count/);
+  near(ledger.spent(), 4);
+  const m = new AgentMeter();
+  const start = (message) => () => m.event({ type: "stream_event", event: { type: "message_start", message } });
+  assert.throws(start({ id: "x", model: "claude-new", usage: { input_tokens: 1 } }), /no price/);
+  assert.throws(start({ id: "x", model: "claude-opus-5-6", usage: {} }), /without its token counts/);
+});
+
+test("a crash leaves no command running that could still change the work", async () => {
+  const { dir, run, at } = await setup();
+  const mark = `crash${process.pid}`;
+  const r = run("crash-tools");
+  await r.agent("one", plan({ mark, crash: true, ms: 1500 }), at);
+  assert.equal(count(mark), 0, "gone before the agent's end is told");
+  await r.close();
+  assert.deepEqual(readdirSync(join(dir, "work")), []);
 });
 
 test("a model without a price is refused, not counted as nothing", () => {

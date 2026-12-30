@@ -2,15 +2,15 @@
 
 Runs the agents for [the comparison of one agent and a plan](../../docs/research/swarm-comparison.md) and holds them to its limits.
 
-- **`runner.mjs`** starts each agent as its own Claude Code process, for both arms alike. It adds up the run's use while the agents answer, and at the run's cost or time limit, or at the cap on everything, kills all of the run's agents at once. Everything an agent starts shares one process namespace that the kernel ends with the runner, so nothing goes on without a meter when the runner itself is killed.
-- **`meter.mjs`** turns the stream's token counts into dollars at list prices, and keeps the ledger: each run writes a line when it starts, at its full limit, and one when it ends, at what it used. One whose runner died goes on counting at its limit. Partial runs and trials are in it too. No run starts whose limit could take the ledger past the cap.
-- **`sandbox.mjs`** and **`tools.mjs`** give an agent its only tools: `shell`, `read`, `write` and `edit`. They work in a [bubblewrap](https://github.com/containers/bubblewrap) box that holds the job's files, the pinned Rust toolchain and downloaded crates, and nothing else of the machine: no home folder, no history, no other processes, no network. Claude Code itself runs outside the box with the login and has no tools of its own, so no command of an agent can see the login. A run is stopped if an agent starts with any other tool.
-- **`proof.mjs`** shows all of this with real agents, on a job outside the comparison, for at most $10.
+- **`runner.mjs`** starts each agent as its own Claude Code process, for both arms alike. It adds up the run's use while the agents answer, and at the run's cost or time limit, or at the cap on everything, kills all of the run's agents at once. It also stops a run whose use it can't count. Everything an agent starts shares one process namespace that the kernel ends with the runner, so nothing goes on without a meter when the runner itself is killed.
+- **`meter.mjs`** turns the stream's token counts into dollars at list prices, and keeps the ledger: each run writes a line when it starts, at its full limit, and one when it ends, at what it used. One whose runner died, or whose use couldn't be counted, stays at its limit. Partial runs and trials are in it too. No run starts whose limit could take the ledger past the cap, and only one runner at a time can have the ledger open.
+- **`sandbox.mjs`** and **`tools.mjs`** make two [bubblewrap](https://github.com/containers/bubblewrap) boxes. Claude Code runs in the outer one, with the network, the login in its environment, and of the machine's files only the job, the toolchain and its own program. So a prompt that names a file of the machine, which Claude Code would read by itself, leads nowhere. An agent's only tools, `shell`, `read`, `write` and `edit`, work in the inner box, which has no network and no login either. A run is stopped if an agent starts with any other tool.
+- **`proof.mjs`** shows all of this with real agents, once, on a job outside the comparison, for at most $10. It stops at the first thing that doesn't hold.
 
-What it can't hold exactly: the answers in progress when a limit is reached. They count, by their length so far.
+What it can't hold exactly: the answers in progress when a limit is reached. They count, by their length so far. The small calls that Claude Code makes for itself are in its final report only, so for an agent that is stopped they are missing.
 
-It needs Linux, Node 24, bubblewrap, the toolchain that [rust-toolchain.toml](../../rust-toolchain.toml) pins, installed with rustup, and the crates in `~/.cargo/registry` (`cargo fetch`). `COMPARE_CLAUDE` names the command that starts Claude Code with its login. The tests skip what the machine doesn't have.
+It needs Linux, Node 24, bubblewrap, the toolchain that [rust-toolchain.toml](../../rust-toolchain.toml) pins, installed with rustup, and the crates in `~/.cargo/registry` (`cargo fetch`). `COMPARE_CLAUDE` names a command that puts the login in its environment and starts `~/.local/bin/claude`; the runner lays the outer box over that place for the command alone. The login is `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY`; nothing else of the environment gets in. The tests skip what the machine doesn't have.
 
 ```sh
-node --test scripts/compare/test/*.test.mjs   # no model, no cost
+node --test scripts/compare/test/*.test.mjs   # the real Claude Code against a stand-in service: no model, no cost
 ```
