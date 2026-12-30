@@ -76,7 +76,7 @@ export class Run {
     const env = { HOME: homedir(), PATH: process.env.PATH, XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR ?? "" };
     const tied = tiedArgs({ launcher, place: this.place });
     const child = spawn("bwrap", [...tied, "--chdir", "/", this.login, ...args], { env, detached: true });
-    const a = { name, child, meter: new AgentMeter(), end: null, stderr: "" };
+    const a = { name, child, meter: new AgentMeter(MODEL), end: null, stderr: "", refusals: 0 };
     this.agents.push(a);
     const log = createWriteStream(join(this.logs, `${name}.jsonl`));
     child.stdin.on("error", () => {});
@@ -91,6 +91,7 @@ export class Run {
         if (has.join() !== NAMES.join()) this.stop(`${name} has other tools: ${has.join(", ")}`);
       }
       if (e.type === "result") a.result = e;
+      if (e.event?.type === "message_delta" && e.event.delta?.stop_reason === "refusal") a.refusals++;
       try {
         a.meter.event(e);
         this.check();
@@ -119,6 +120,8 @@ export class Run {
       this.stop("cost limit");
       return "cost limit";
     }
+    // The model's safeguard ended it. That is how this agent did, and nothing to start again for.
+    if (res?.stop_reason === "refusal") return "refused";
     const said = String(res ? (res.result ?? res.subtype) : a.stderr).trim();
     if (SERVICE.test(said)) {
       this.service = said.slice(0, 500);
@@ -139,7 +142,7 @@ export class Run {
       again: this.service !== null,
       service: this.service,
       ms: Date.now() - this.started,
-      agents: this.agents.map((a) => ({ name: a.name, end: a.end, usd: a.meter.total(), reported: a.result?.total_cost_usd ?? null })),
+      agents: this.agents.map((a) => ({ name: a.name, end: a.end, refusals: a.refusals, usd: a.meter.total(), reported: a.result?.total_cost_usd ?? null })),
     };
     this.ledger.end(this.key, record);
     return record;

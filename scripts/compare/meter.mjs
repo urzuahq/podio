@@ -1,7 +1,7 @@
 // Counts what a set of agents uses, from the token counts in Claude Code's stream, while they run.
 
 import { createHash, randomUUID } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, truncateSync } from "node:fs";
 import { createServer } from "node:net";
 import { basename, dirname, join } from "node:path";
 
@@ -28,6 +28,11 @@ export function cost(model, u) {
 
 /// One agent's use. A stream names each answer's tokens when it starts and again, growing, until it ends.
 export class AgentMeter {
+  /// `model` is the only one that may answer.
+  constructor(model) {
+    this.model = model;
+  }
+
   answers = new Map();
   current = null;
   extra = 0;
@@ -35,19 +40,18 @@ export class AgentMeter {
   event(e) {
     if (e.type === "stream_event" && e.event.type === "message_start") {
       const m = e.event.message;
+      if (this.model && m.model !== this.model) throw new Error(`${m.model} answered instead of ${this.model}`);
       if (!PRICES[m.model]) throw new Error(`no price for ${m.model}`);
       if (!Number.isFinite(m.usage?.input_tokens)) throw new Error("an answer came without its token counts");
       this.current = m.id;
       this.answers.set(m.id, { model: m.model, usage: { ...m.usage } });
     } else if (e.type === "stream_event" && e.event.type === "content_block_delta" && this.current) {
-      // The stream counts an answer's own tokens only when it ends. Until then its length stands
-      // in, at three characters to a token, so an answer that is cut off counts as well. Thinking
-      // that isn't shown comes without text, as steps of the service's own estimate.
-      const a = this.answers.get(this.current);
+      // Thinking that isn't shown comes without text, as steps of the service's own estimate.
       const d = e.event.delta;
       const length = (d.text ?? d.thinking ?? d.partial_json ?? "").length;
-      a.estimate = (a.estimate ?? 0) + Math.max(length / 3, d.estimated_tokens ?? 0);
-      a.usage.output_tokens = Math.max(a.usage.output_tokens ?? 0, Math.ceil(a.estimate));
+      this.estimate(Math.max(length / 2, d.estimated_tokens ?? 0));
+    } else if (e.type === "stream_event" && e.event.type === "content_block_start" && this.current) {
+      if (e.event.content_block?.type === "tool_use") this.estimate(100);
     } else if (e.type === "stream_event" && e.event.type === "message_delta" && this.current) {
       const a = this.answers.get(this.current);
       Object.assign(a.usage, e.event.usage);
@@ -58,6 +62,15 @@ export class AgentMeter {
       // Claude Code also makes small calls of its own that the stream doesn't show.
       this.extra = Math.max(this.extra, e.total_cost_usd - this.streamed());
     }
+  }
+
+  /// The stream counts an answer's own tokens only when it ends. Until then an estimate stands in, so
+  /// an answer that is cut off counts as well. It is meant to be too high rather than too low: two
+  /// characters to a token, and 100 for each tool call, which costs more than its text.
+  estimate(tokens) {
+    const a = this.answers.get(this.current);
+    a.estimate = (a.estimate ?? 0) + tokens;
+    a.usage.output_tokens = Math.max(a.usage.output_tokens ?? 0, Math.ceil(a.estimate));
   }
 
   /// For every answer that ended: the output tokens estimated on the way, and the service's count.
@@ -92,6 +105,9 @@ export class Ledger {
       lock.listen(`\0compare-${createHash("sha256").update(path).digest("hex")}`, ok);
     });
     lock.unref();
+    // A runner that was killed as it wrote leaves half a line. Without it the ledger is right: a run's
+    // first line is there before its first agent starts, and without its last one it counts at its limit.
+    if (existsSync(path)) truncateSync(path, readFileSync(path).lastIndexOf("\n") + 1);
     return new Ledger(path, cap, lock);
   }
 

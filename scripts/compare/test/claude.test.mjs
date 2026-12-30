@@ -7,7 +7,7 @@ import { test as plain } from "node:test";
 import { fileURLToPath } from "node:url";
 import { Ledger } from "../meter.mjs";
 import { Run } from "../runner.mjs";
-import { fakeApi } from "./fake-api.mjs";
+import { fakeApi, REFUSED } from "./fake-api.mjs";
 
 const needs = ["/usr/bin/bwrap", join(homedir(), ".local/bin/claude"), join(homedir(), ".rustup/toolchains/1.87.0-x86_64-unknown-linux-gnu"), join(homedir(), ".cargo/registry")];
 const missing = needs.find((p) => !existsSync(p));
@@ -91,7 +91,7 @@ test("the longest read and the longest output arrive whole", async () => {
 });
 
 test("an answer it can't count stops it at once", async () => {
-  for (const [how, why] of [[{ model: "claude-new-9" }, /no price for claude-new-9/], [{ usage: {} }, /without its token counts|no price/]]) {
+  for (const [how, why] of [[{ model: "claude-new-9" }, /claude-new-9 answered instead/], [{ usage: {} }, /without its token counts/]]) {
     const { run, work, ledger } = await setup(() => [tool("shell", { command: "sleep 30" })], how);
     assert.match((await run.agent("one", "Go.", { work })).end, why);
     await run.close();
@@ -104,4 +104,12 @@ test("thinking that isn't shown counts while it happens, and stops the run in th
   assert.equal((await run.agent("one", "Go.", { work })).end, "cost limit");
   await run.close();
   assert.ok(ledger.spent() >= 1 && ledger.spent() < 1.2, String(ledger.spent()));
+});
+
+test("when the model's safeguard refuses, no other model goes on, and the run isn't started again", async () => {
+  const { run, work, api } = await setup(() => ["Some text", REFUSED]);
+  assert.equal((await run.agent("one", "Go.", { work })).end, "refused");
+  assert.deepEqual([...new Set(api.requests.map((r) => r.model))], ["claude-opus-5-6"]);
+  const record = await run.close();
+  assert.deepEqual([record.again, record.uncounted, record.agents[0].refusals], [false, null, api.requests.length]);
 });

@@ -53,6 +53,8 @@ export function writeLauncher(file, { program, settings, work, readOnly }) {
   const set = {
     HOME: "/agent", PATH: "/app/node:/usr/bin:/bin", LANG: "C.UTF-8", CLAUDE_CONFIG_DIR: "/agent",
     CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1", DISABLE_AUTOUPDATER: "1", ENABLE_TOOL_SEARCH: "false",
+    // Without these it goes on with another model when one is refused or busy.
+    CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK: "1", CLAUDE_CODE_NO_MODEL_FALLBACK: "1",
     MCP_TOOL_TIMEOUT: "1260000",
   };
   const box = [

@@ -2,8 +2,11 @@
 import { createServer } from "node:http";
 
 /// `script(n, body)` gives the content blocks of the nth answer: strings, {name, input} for a tool, or
+/// REFUSED for the model's safeguard, or
 /// {thinking} for that many steps of 1,000 tokens that aren't shown, as the service sends them.
-export async function fakeApi(script, { model = "claude-opus-5-6", usage = { input_tokens: 1000, output_tokens: 1, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } } = {}) {
+export const REFUSED = { refused: true };
+
+export async function fakeApi(script, { model, usage = { input_tokens: 1000, output_tokens: 1, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } } = {}) {
   const requests = [];
   const server = createServer((req, res) => {
     let text = "";
@@ -14,11 +17,12 @@ export async function fakeApi(script, { model = "claude-opus-5-6", usage = { inp
       const body = JSON.parse(text);
       requests.push(body);
       const blocks = await script(requests.length, body);
+      const refused = blocks.includes(REFUSED);
       const tool = blocks.some((b) => b.name);
       res.writeHead(200, { "content-type": "text/event-stream" });
       const send = (o) => res.write(`event: ${o.type}\ndata: ${JSON.stringify(o)}\n\n`);
-      send({ type: "message_start", message: { id: `msg_${requests.length}`, type: "message", role: "assistant", model, content: [], stop_reason: null, usage } });
-      for (const [index, b] of blocks.entries()) {
+      send({ type: "message_start", message: { id: `msg_${requests.length}`, type: "message", role: "assistant", model: model ?? body.model, content: [], stop_reason: null, usage } });
+      for (const [index, b] of blocks.filter((b) => b !== REFUSED).entries()) {
         if (b.thinking) {
           send({ type: "content_block_start", index, content_block: { type: "thinking", thinking: "", signature: "" } });
           for (let i = 0; i < b.thinking && !res.destroyed; i++) {
@@ -34,7 +38,7 @@ export async function fakeApi(script, { model = "claude-opus-5-6", usage = { inp
         send({ type: "content_block_delta", index, delta: said ? { type: "text_delta", text: b } : { type: "input_json_delta", partial_json: JSON.stringify(b.input) } });
         send({ type: "content_block_stop", index });
       }
-      send({ type: "message_delta", delta: { stop_reason: tool ? "tool_use" : "end_turn" }, usage: { output_tokens: 500 } });
+      send({ type: "message_delta", delta: { stop_reason: refused ? "refusal" : tool ? "tool_use" : "end_turn", ...(refused && { stop_details: { type: "refusal", category: "cyber", explanation: "A stand-in's refusal." } }) }, usage: { output_tokens: 500 } });
       send({ type: "message_stop" });
       res.end();
     });

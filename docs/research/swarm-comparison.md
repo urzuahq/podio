@@ -61,7 +61,7 @@ Left out: #261 (208 + 77) needs a browser, #262 (2,046 + 1,745) is too large to 
 
 ## What both arms share
 
-- **The model:** Claude Opus 5.6, the one podio's own agents run on now, at effort *high*, in one version of Claude Code that is noted before the first run and kept.
+- **The model:** Claude Opus 5.6, the one podio's own agents run on now, at effort *high*, in one version of Claude Code that is noted before the first run and kept. Claude Code's own change to another model is switched off, and a run in which another model answers all the same is stopped.
 - **The tools:** reading and editing files, and a shell. No agent in either arm can start another by itself.
 - **The brief,** the starting commit, the machine and the limits below.
 - **Nothing to look up.** The agent gets the files at the starting commit with no later history, no memory of earlier work, no access to podio's records and no network but the model. The model could still know a public repository from its training; these changes are days old, so that is unlikely.
@@ -99,6 +99,10 @@ The plan may be tried out and changed on other jobs, never on any of the thirtee
 
 **A run that ends otherwise.** A run is started again, from the beginning, only when the model's service, the account's own limit or the machine stopped it, as shown by the error itself. The partial run is published with that error. Everything else counts as the run's result, an agent that gives up or crashes by its own doing included. Nobody restarts a run because of how it was going.
 
+**When the model's safeguard refuses.** The model has a safeguard that can withhold an answer, also in ordinary work. Claude Code then goes on once by itself, in both arms. If it is refused again, that agent has ended. That is the run's result: it is graded as it stands and published as refused, and it isn't started again, whichever arm it is in. The same goes for a run stopped because another model answered.
+
+If that happens in two or more of a job's six runs, in either arm, the job gets no verdict: it shows something about the safeguard and that job, and not about one agent against a plan. Its runs are published all the same, and no other job takes its place.
+
 **Order:** the thirty runs are shuffled with a seed that is committed before the first run.
 
 ## The rule for the result
@@ -110,7 +114,7 @@ For each job, with three runs in each arm:
 - **More for more money** if every run of one arm passes more tests than every run of the other, and costs aren't as above. It is reported as that, and not as better.
 - **No difference shown** in every other case.
 
-**What podio may say.** Only "this plan was better on N of these five jobs", with all five named and the runs linked, and only from two jobs on. If there were no difference at all, three runs would all beat three others by chance 1 time in 20 for a given arm and 1 in 10 for either. Over five jobs the plan would then come out better on at least one about 23% of the time, and on at least two about 2%. One job of five is reported and claims nothing. Three repeats can show a large difference and not a small one. The result holds for this model and these jobs; another model needs its own runs.
+**What podio may say.** Only one sentence that has both directions: "this plan was better on N of these five jobs and worse on M", with how many showed no difference, cost more for more, or got no verdict, how many runs the safeguard ended, all five jobs named and the runs linked. It says that either side was better only from two jobs on. If there were no difference at all, three runs would all beat three others by chance 1 time in 20 for a given arm and 1 in 10 for either. Over five jobs the plan would then come out better on at least one about 23% of the time, and on at least two about 2%. One job of five is reported and claims nothing. Three repeats can show a large difference and not a small one. The result holds for this model and these jobs; another model needs its own runs.
 
 Every run is published, the stopped and failed ones too, and also if one agent wins.
 

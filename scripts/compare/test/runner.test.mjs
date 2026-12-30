@@ -151,7 +151,7 @@ test("an answer that is cut off counts what it had written", () => {
   const m = new AgentMeter();
   const say = (event) => m.event({ type: "stream_event", event });
   say({ type: "message_start", message: { id: "x", model: "claude-opus-5-6", usage: { input_tokens: 0, output_tokens: 1 } } });
-  say({ type: "content_block_delta", delta: { text: "a".repeat(30_000) } });
+  say({ type: "content_block_delta", delta: { text: "a".repeat(20_000) } });
   near(m.total(), 0.2);
   say({ type: "message_delta", usage: { output_tokens: 8000 } });
   near(m.total(), 0.16);
@@ -167,6 +167,9 @@ test("a run whose use can't be counted stops, and counts at its limit", async ()
   const start = (message) => () => m.event({ type: "stream_event", event: { type: "message_start", message } });
   assert.throws(start({ id: "x", model: "claude-new", usage: { input_tokens: 1 } }), /no price/);
   assert.throws(start({ id: "x", model: "claude-opus-5-6", usage: {} }), /without its token counts/);
+  const only = new AgentMeter("claude-opus-5-6");
+  const other = { id: "x", model: "claude-haiku-5-5", usage: { input_tokens: 1 } };
+  assert.throws(() => only.event({ type: "stream_event", event: { type: "message_start", message: other } }), /claude-haiku-5-5 answered instead/);
 });
 
 test("a crash leaves no command running that could still change the work", async () => {
@@ -184,7 +187,8 @@ test("thinking without text counts by the service's estimate, and the estimate i
   const say = (event) => m.event({ type: "stream_event", event });
   say({ type: "message_start", message: { id: "x", model: "claude-opus-5-6", usage: { input_tokens: 0, output_tokens: 1 } } });
   for (let i = 0; i < 9; i++) say({ type: "content_block_delta", delta: { type: "thinking_delta", thinking: "", estimated_tokens: 1000 } });
-  say({ type: "content_block_delta", delta: { type: "text_delta", text: "a".repeat(3000) } });
+  say({ type: "content_block_start", content_block: { type: "tool_use" } });
+  say({ type: "content_block_delta", delta: { type: "input_json_delta", partial_json: "a".repeat(1800) } });
   near(m.total(), 0.2);
   assert.deepEqual(m.estimates(), [], "it hasn't ended");
   say({ type: "message_delta", usage: { output_tokens: 9500 } });
@@ -199,6 +203,22 @@ test("the ledger's file is read when a run begins or ends, not for every line of
   assert.equal(ledger.used(), 0);
   writeFileSync(join(dir, "ledger.jsonl"), "");
   await r.close();
+});
+
+test("half a line at the ledger's end is dropped, and one anywhere else stops everything", async () => {
+  const { dir, ledger } = await setup();
+  await ledger.release();
+  const file = join(dir, "ledger.jsonl");
+  const line = (o) => JSON.stringify(o) + "\n";
+  writeFileSync(file, line({ run: "a", state: "open", usd: 3 }) + line({ run: "a", state: "ended", usd: 1 }).slice(0, 20));
+  const again = await Ledger.open(file, 100);
+  assert.equal(again.spent(), 3, "the run goes on counting at its limit");
+  again.end(again.begin("b", 2, () => 0.5), {});
+  assert.equal(again.spent(), 3.5);
+  await again.release();
+  writeFileSync(file, "half a li\n" + line({ run: "a", state: "open", usd: 3 }));
+  const broken = await Ledger.open(file, 100);
+  assert.throws(() => broken.begin("c", 1, () => 0), SyntaxError);
 });
 
 test("a model without a price is refused, not counted as nothing", () => {
