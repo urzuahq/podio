@@ -9,6 +9,8 @@
    ```
 
    This writes `~/.local/bin/podio`, a small wrapper, and the versioned binary behind it. `~/.local/bin` must be on your `PATH`. To update, pull, build again and run `./target/release/podio install`: it updates every machine in the hosts file. A wrapper that is there keeps its settings, with `--init` too.
+
+   **Before going back to an older podio,** run `podio task records` in each scope: `reserved` must be empty. A reservation holds the price of a task that may already be on the market, and an older podio can't settle it or count its price. Settle each one first by running its dispatch again (`podio task status <id>` prints the command), or have central release it.
 2. **List your machines** in the hosts file, `~/.config/podio/hosts.json` unless the machine uses other folders ([below](#which-folders-a-machine-uses)): `[{"name": "box", "local": true}, {"name": "box2", "ssh": "box2", "env": "<T3 environment id>"}]`. The T3 environment id is in `~/.t3/userdata/environment-id` on that machine. Add `"production": true` to a machine that holds production credentials.
 3. **Set up your Claude accounts:** run `podio wire --dry-run` to see what would change, then `podio wire`. It puts podio's hooks, [code mode](code-mode.md) and the permission to use it in every account of this user (`~/.claude` and `~/.claude-*`), and leaves the rest of each file alone. Before its first change to a file it keeps a copy beside it as `<name>.before-podio`, with the same permissions; the copy of `.claude.json` holds that account's credentials, so delete it once you're happy with the result. Run it again after adding an account.
    - `PreToolUse` runs `podio guard-hook` ([guard.md](../spec/guard.md)).

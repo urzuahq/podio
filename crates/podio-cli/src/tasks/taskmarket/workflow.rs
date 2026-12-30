@@ -569,12 +569,26 @@ pub(super) fn dry_run(tm: &TaskMarket, request: &Value) -> Reply {
     }))
 }
 
+/// What a dispatch posts, as [`super::plan`]: the document, its project and what the row records.
+pub(super) fn plan(tm: &TaskMarket, request: &Value, limit: Duration) -> Reply {
+    let p = prepare(tm, request, limit, true)?;
+    let mut market = json!({
+        "project": tm.project, "reward": p.post.units.to_string(),
+        "review_reward": p.review_units.to_string(), "hours": p.post.hours,
+    });
+    let record = p.loop_record();
+    if !record.is_null() {
+        market["review_loop"] = record;
+    }
+    Ok(json!({"project": p.project, "document": p.doc, "market": market}))
+}
+
 /// Validates the document against the project, creates the workflow and starts one run, each
 /// write under its own key derived from the dispatch's.
 pub(super) fn dispatch(tm: &TaskMarket, request: &Value, limit: Duration) -> Reply {
-    let p = prepare(tm, request, limit, true)?;
-    let project = &p.project;
-    let doc = &p.doc;
+    let p = super::planned(tm, request, limit)?;
+    let project = p["project"].as_str().unwrap_or_default();
+    let doc = &p["document"];
     let key = request["idempotency_key"].as_str();
     let path = std::env::temp_dir().join(format!(
         "podio-workflow-{}-{}.json",
@@ -642,15 +656,10 @@ pub(super) fn dispatch(tm: &TaskMarket, request: &Value, limit: Duration) -> Rep
     })();
     let _ = std::fs::remove_file(&path);
     let (workflow, run) = posted?;
-    let mut market = json!({
-        "network": tm.network, "project": tm.project, "workflow": workflow, "run": run,
-        "reward": p.post.units.to_string(), "review_reward": p.review_units.to_string(),
-        "hours": p.post.hours,
-    });
-    let record = p.loop_record();
-    if !record.is_null() {
-        market["review_loop"] = record;
-    }
+    let mut market = p["market"].clone();
+    market["network"] = json!(tm.network);
+    market["workflow"] = json!(workflow);
+    market["run"] = json!(run);
     Ok(json!({"handle": run, "state": "open", "market": market}))
 }
 

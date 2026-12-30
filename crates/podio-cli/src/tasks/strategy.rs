@@ -114,6 +114,13 @@ fn words(v: &Value) -> Option<Vec<String>> {
         .collect()
 }
 
+/// Whether rewards on `network` are test money. One podio doesn't know is taken for real.
+pub(crate) fn is_test_network(network: &str) -> bool {
+    ["-sepolia", "-testnet", "-devnet"]
+        .iter()
+        .any(|end| network.ends_with(end))
+}
+
 /// Which network a strategy's Task Market provider runs on.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum On<'a> {

@@ -125,6 +125,14 @@ pub(crate) enum Cmd {
     },
     /// Cancel a task nobody has been paid for, refunding its escrow.
     Cancel { id: String },
+    /// End a reservation whose dispatch can't be repeated, once the market shows it never posted
+    /// it. Only central can, and the reason is recorded.
+    Release {
+        id: String,
+        /// How you know that the market has no such task.
+        #[arg(long, value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        reason: String,
+    },
     /// Print track records per strategy, outside worker and reviewer, from the task table and events.
     Records {
         /// Only tasks run under this strategy.
@@ -201,6 +209,7 @@ pub(crate) fn run(cmd: Cmd, ctx: &Ctx) -> ExitCode {
             ctx,
         ),
         Cmd::Cancel { id } => confirm::cancel(&id, ctx),
+        Cmd::Release { id, reason } => release(&id, &reason, ctx),
         Cmd::Records {
             strategy,
             worker,
@@ -372,6 +381,17 @@ fn blocks(row: &Value, attempt: u64) -> Option<String> {
     let had = row["attempt"].as_u64().unwrap_or(0);
     let state = row["state"].as_str().unwrap_or("");
     let handle = row["handle"].as_str().unwrap_or("none");
+    if is_reserved(row) {
+        let id = row["id"].as_str().unwrap_or("");
+        return Some(format!(
+            "task {id} was being posted to {} and podio doesn't know how that ended, so its reward \
+             stays reserved; run the same dispatch again to find out: {}. If that can't settle it \
+             and the market has no such task, central ends it with `podio task release {id} \
+             --reason <how you know>`",
+            row["executor"].as_str().unwrap_or("its strategy"),
+            repeat_of(row)
+        ));
+    }
     if ACTIVE.contains(&state) {
         return Some(format!(
             "task {} is already {state} (attempt {had}, handle {handle}); follow it with \
@@ -379,13 +399,39 @@ fn blocks(row: &Value, attempt: u64) -> Option<String> {
             row["id"].as_str().unwrap_or("")
         ));
     }
-    (attempt <= had).then(|| {
-        format!(
-            "attempt {had} of task {} is {state}; dispatch it again as attempt {}",
-            row["id"].as_str().unwrap_or(""),
+    let id = row["id"].as_str().unwrap_or("");
+    if attempt <= had {
+        return Some(format!(
+            "attempt {had} of task {id} is {state}; dispatch it again as attempt {}",
             had + 1
+        ));
+    }
+    confirm::unpaid_in_flight(row).then(|| {
+        format!(
+            "attempt {had} of task {id} is {state}, but the market may still hold or pay its \
+             reward; cancel it with `podio task cancel {id}`, or if it expired run `podio task \
+             status {id}`, then dispatch attempt {attempt}"
         )
     })
+}
+
+/// The command that repeats the dispatch a reservation is for.
+fn repeat_of(row: &Value) -> String {
+    let word = crate::machine::hosts::sh_quote;
+    let file = row["reservation"]["file"]
+        .as_str()
+        .map_or("<the same task file>".to_string(), word);
+    let mut c = format!("podio task dispatch {file}");
+    for (flag, v) in [
+        ("--strategy", &row["executor"]),
+        ("--network", &row["network"]),
+        ("--domain", &row["domain"]),
+    ] {
+        if let Some(v) = v.as_str() {
+            c.push_str(&format!(" {flag} {}", word(v)));
+        }
+    }
+    c
 }
 
 /// What a track-record refusal means, said plainly.
@@ -449,6 +495,223 @@ fn meta(ctx: &Ctx) -> Result<Map<String, Value>, String> {
         .meta)
 }
 
+/// Whether a row only holds a task's price while podio posts it, before it has a handle. Its state
+/// is `dispatched`, so that a podio from before reservations refuses to dispatch the task again.
+fn is_reserved(row: &Value) -> bool {
+    row["reservation"].is_object()
+}
+
+/// Whether `row` is the reservation of this very dispatch, which a repeat goes on from: the same
+/// task on the same strategy and network presents the same write under the same key.
+fn own_reservation(row: &Value, content_id: &str, strategy: &str, network: Option<&str>) -> bool {
+    is_reserved(row)
+        && row["content_id"] == content_id
+        && row["executor"] == strategy
+        && row["network"].as_str() == network
+}
+
+/// Whether a post that failed surely left nothing on the market: it was never sent, or the market
+/// answered the write itself with a plain no. Anything else may have been posted.
+fn never_posted(r: &Refusal) -> bool {
+    let d = &r.detail;
+    let answered_no = d["ok"] == false
+        && d["pending"] == false
+        && matches!(d["status"].as_u64(), Some(400..=404 | 422));
+    answered_no || d["sent"] == false
+}
+
+/// Why a dispatch was refused, logged when it has a reason code and printed.
+fn not_dispatched(
+    ctx: &Ctx,
+    id: &str,
+    attempt: &Value,
+    strategy: &str,
+    request: &Value,
+    r: &Refusal,
+) -> Failure {
+    if let Some(code) = r.reason() {
+        log_refused(
+            ctx,
+            id,
+            &json!({
+                "reason": code, "verb": "dispatch", "attempt": attempt,
+                "strategy": strategy, "error": r.message, "detail": r.detail,
+                "track_record": request["review"]["track_record"],
+                "require_track_record": request["review"]["require_track_record"],
+            }),
+        );
+    }
+    said(
+        "dispatch refused",
+        r,
+        json!({"id": id, "strategy": strategy, "idempotency_key": request["idempotency_key"],
+        "retry": "re-running this dispatch re-presents the same write under the same key"}),
+    )
+}
+
+/// The row of a task the market took: `row`, with the handle and what the market said of it.
+fn posted_row(mut row: Value, reply: &Value) -> Value {
+    let now = podio_state::now();
+    let mut market = reply["market"].as_object().cloned().unwrap_or_default();
+    let state = reply.get("state").cloned().unwrap_or(json!("open"));
+    market.insert("state".into(), state);
+    market.insert("checked".into(), json!(now));
+    row["review_loop"] = market.get("review_loop").cloned().unwrap_or(Value::Null);
+    row["market"] = Value::Object(market);
+    row["handle"] = reply["handle"].clone();
+    row["state"] = json!("dispatched");
+    row["dispatched_at"] = json!(now);
+    row["updated"] = json!(now);
+    if let Some(o) = row.as_object_mut() {
+        o.remove("reservation");
+        o.remove("released");
+    }
+    row
+}
+
+/// Posts what the reservation `row` holds, exactly as it was first sent, and settles it. `row`
+/// already counts this try.
+fn post_reserved(
+    ctx: &Ctx,
+    provider: &strategy::Provider,
+    strategy: &Strategy,
+    row: &Value,
+) -> Result<Value, Failure> {
+    let id = row["id"].as_str().unwrap_or_default();
+    let request = &row["reservation"]["request"];
+    let same = |r: &Value| {
+        r["content_id"] == row["content_id"]
+            && r["executor"] == row["executor"]
+            && r["network"] == row["network"]
+    };
+    let reply = match adapter::call(provider, Verb::Dispatch, request, strategy.timeout) {
+        Ok(reply) => reply,
+        Err(mut r) => {
+            let mut held = true;
+            if never_posted(&r) {
+                let settled = crate::records::write(ctx, |st, _| {
+                    let Some(now) = st
+                        .get(Collection::Tasks, id)
+                        .filter(|n| is_reserved(n) && same(n))
+                    else {
+                        return Ok(false);
+                    };
+                    // Any other try may still have posted it.
+                    if now["reservation"]["tries"] != 1 {
+                        return Ok(true);
+                    }
+                    let before = now["reservation"]["replaced"].clone();
+                    st.remove(Collection::Tasks, id);
+                    if before.is_object() {
+                        st.list_mut(Collection::Tasks).push(before);
+                    }
+                    Ok(false)
+                });
+                match settled {
+                    Ok(h) => held = h,
+                    Err(e) => eprintln!(
+                        "podio: the reservation wasn't given back: {}",
+                        Failure::from(e).text()
+                    ),
+                }
+            }
+            if held {
+                r.message.push_str(&format!(
+                    "; podio can't tell whether it was posted, so its reward stays reserved: {}",
+                    blocks(row, 0).unwrap_or_default()
+                ));
+            }
+            return Err(not_dispatched(
+                ctx,
+                id,
+                &row["attempt"],
+                &strategy.name,
+                request,
+                &r,
+            ));
+        }
+    };
+    let written = crate::records::write(ctx, |st, _| {
+        let now = st.get(Collection::Tasks, id);
+        if let Some(n) = now.filter(|n| same(n) && n["handle"] == reply["handle"]) {
+            return Ok(n.clone());
+        }
+        // A release while the market took it doesn't undo the post.
+        if !now.is_none_or(|n| same(n) && (is_reserved(n) || n["released"].is_object())) {
+            return refuse("the task's row changed meanwhile");
+        }
+        let done = posted_row(row.clone(), &reply);
+        st.remove(Collection::Tasks, id);
+        st.list_mut(Collection::Tasks).push(done.clone());
+        Ok(done)
+    });
+    written.map_err(|e| unrecorded(&reply, strategy, e))
+}
+
+fn unrecorded(reply: &Value, strategy: &Strategy, e: Error) -> Failure {
+    format!(
+        "dispatched as {} on {}, but not recorded: {}; re-run the dispatch to record it",
+        reply["handle"].as_str().unwrap_or_default(),
+        strategy.name,
+        Failure::from(e).text()
+    )
+    .into()
+}
+
+fn dispatched(row: &Value, strategy: &Strategy) {
+    out(&json!({
+        "ok": true, "id": row["id"], "attempt": row["attempt"], "strategy": strategy.name,
+        "kind": strategy.kind.label(), "override": row["override"], "handle": row["handle"],
+        "state": "dispatched", "network": row["network"],
+        "network_override": row["network_override"],
+        "content_id": row["content_id"], "market": row["market"],
+    }));
+}
+
+/// Ends a reservation the dispatch itself can't settle. The row stays, as a cancelled attempt that
+/// cost nothing, so the next one is a new write under a new key.
+fn release(id: &str, reason: &str, ctx: &Ctx) -> Result<(), Failure> {
+    let reason = reason.trim();
+    if reason.is_empty() {
+        return Err(
+            "--reason: say how you know that the market has no such task"
+                .to_string()
+                .into(),
+        );
+    }
+    let who = crate::records::actor(ctx)?;
+    if !matches!(who, Actor::Central) {
+        return Err(format!(
+            "only central releases a reservation, not {who}: a wrong one can pay for a task twice"
+        )
+        .into());
+    }
+    let row = crate::records::write(ctx, |st, _| {
+        let Some(row) = st.get_mut(Collection::Tasks, id) else {
+            return refuse(format!("no task {id}"));
+        };
+        if !is_reserved(row) {
+            return refuse(format!(
+                "task {id} is {} and holds no reservation; there is nothing to release",
+                row["state"].as_str().unwrap_or("unknown")
+            ));
+        }
+        let now = podio_state::now();
+        row["released"] = json!({"by": who.to_string(), "at": now, "reason": reason});
+        row["state"] = json!("cancelled");
+        row["updated"] = json!(now);
+        if let Some(o) = row.as_object_mut() {
+            o.remove("reservation");
+        }
+        Ok(row.clone())
+    })?;
+    out(
+        &json!({"ok": true, "id": id, "attempt": row["attempt"], "state": "cancelled",
+                "released": row["released"]}),
+    );
+    Ok(())
+}
+
 fn dispatch(
     file: &Path,
     named: Option<&str>,
@@ -485,15 +748,6 @@ fn dispatch(
         )
         .into());
     }
-    if ctx.store_path()?.exists() {
-        let st = ctx.open_read_only()?.read().map_err(|e| e.to_string())?;
-        if let Some(why) = st
-            .get(Collection::Tasks, &task.id)
-            .and_then(|r| blocks(r, task.attempt))
-        {
-            return Err(why.into());
-        }
-    }
     let pinned = match provider {
         strategy::Provider::TaskMarket(tm) => Some((
             tm.network.as_str(),
@@ -502,6 +756,50 @@ fn dispatch(
         strategy::Provider::Command(_) => None,
     };
     let content_id = task.id().map_err(|e| e.to_string())?;
+    let network_name = pinned.map(|(n, _)| n);
+    let own = |r: &Value| own_reservation(r, &content_id, &strategy.name, network_name);
+    let blocked = |st: &State| {
+        st.get(Collection::Tasks, &task.id)
+            .filter(|r| !own(r))
+            .and_then(|r| blocks(r, task.attempt))
+    };
+    if ctx.store_path()?.exists() {
+        let st = ctx.open_read_only()?.read().map_err(|e| e.to_string())?;
+        if let Some(why) = blocked(&st) {
+            return Err(why.into());
+        }
+    }
+    // A repeat sends what the reservation holds, whatever the config, the deadline or the budget
+    // would make of the task now.
+    if !dry_run && ctx.store_path()?.exists() {
+        let again = |r: &Value| own(r) && r["reservation"]["request"].is_object();
+        let st = ctx.open_read_only()?.read().map_err(|e| e.to_string())?;
+        if st.get(Collection::Tasks, &task.id).is_some_and(again) {
+            let row = crate::records::write(ctx, |st, _| {
+                let Some(row) = st.get_mut(Collection::Tasks, &task.id).filter(|r| again(r)) else {
+                    return refuse("the reservation was settled meanwhile; run the dispatch again");
+                };
+                let tries = row["reservation"]["tries"].as_u64().unwrap_or(1);
+                row["reservation"]["tries"] = json!(tries + 1);
+                Ok(row.clone())
+            })?;
+            dispatched(&post_reserved(ctx, provider, &strategy, &row)?, &strategy);
+            return Ok(());
+        }
+    }
+    let budgeted = confirm::has_budget(&meta, &strategy)?;
+    // Without a network known to be a test one, a reward is taken for real money.
+    if !budgeted && task.reward.is_some() && !network_name.is_some_and(strategy::is_test_network) {
+        let place = network_name.map_or(
+            "and names no test network, so its rewards count as real money".to_string(),
+            |n| format!("on {n}, where rewards are real money"),
+        );
+        return Err(format!(
+            "strategy {name} has no budget {place}: set {}; nothing was posted",
+            confirm::budget_key(&meta, &name, network_name)
+        )
+        .into());
+    }
     let key = idempotency_key(&scope, &strategy.name, &content_id);
     let policy = if strategy.trust == "review" {
         review::policy_for(&strategy, &task.class).dispatched()
@@ -522,50 +820,78 @@ fn dispatch(
         }
         _ => None,
     };
-    if let (Some((n, rewards, entries)), true) = (rounds, ctx.store_path()?.exists()) {
-        let st = ctx.open_read_only()?.read().map_err(|e| e.to_string())?;
-        let mut review_loop = json!({"max_rounds": n, "rewards": rewards});
+    let review_loop = rounds.map(|(n, rewards, entries)| {
+        let mut l = json!({"max_rounds": n, "rewards": rewards});
         if let Some(e) = entries {
-            review_loop["ranked"] = json!({"entries": e});
+            l["ranked"] = json!({"entries": e});
         }
-        let priced = json!({
-            "project": 1, "review_loop": review_loop,
-            "reward": task.reward.as_ref().map(|r| json!({"amount": r.amount, "currency": r.currency})),
-            "review_reward": match provider {
-                strategy::Provider::TaskMarket(tm) => json!(tm.review_reward),
-                strategy::Provider::Command(_) => Value::Null,
-            },
-        });
-        if let Err((reason, message, detail)) =
-            confirm::loop_fits(&st, &task.id, &strategy, &priced)
+        l
+    });
+    let reward = task
+        .reward
+        .as_ref()
+        .map(|r| json!({"amount": r.amount, "currency": r.currency}));
+    let (project, review_reward) = match provider {
+        strategy::Provider::TaskMarket(tm) if tm.project.is_some() => {
+            (json!(tm.project), json!(tm.review_reward))
+        }
+        _ => (Value::Null, Value::Null),
+    };
+    let priced = json!({
+        "project": project, "review_loop": review_loop, "review_reward": review_reward,
+        "reward": reward,
+    });
+    let fits = |st: &State| -> Result<(), Refusal> {
+        if rounds.is_none() && reward.is_none()
+            || st.get(Collection::Tasks, &task.id).is_some_and(own)
         {
-            let mut detail = if detail.is_object() {
-                detail
-            } else {
-                json!({})
-            };
-            detail["reason"] = json!(reason);
-            detail["review_rounds"] = json!(n);
-            let r = Refusal {
-                message: format!(
-                    "the worst case of {n} review rounds doesn't fit: {message}; nothing was posted"
-                ),
-                detail,
-            };
-            if !dry_run {
-                log_refused(
-                    ctx,
-                    &task.id,
-                    &json!({"reason": reason, "verb": "dispatch", "attempt": task.attempt,
-                            "strategy": strategy.name, "error": r.message, "detail": r.detail}),
-                );
-            }
-            return Err(said(
-                "dispatch refused",
-                &r,
-                json!({"id": task.id, "strategy": strategy.name, "sent": false}),
-            ));
+            return Ok(());
         }
+        let Err((reason, message, detail)) =
+            confirm::dispatch_fits(st, &task.id, &strategy, &priced)
+        else {
+            return Ok(());
+        };
+        // A single task's cap is the provider's check, which also prices what it adds.
+        if rounds.is_none() && reason != confirm::OVER_BUDGET {
+            return Ok(());
+        }
+        let mut detail = if detail.is_object() {
+            detail
+        } else {
+            json!({})
+        };
+        detail["reason"] = json!(reason);
+        let what = match rounds {
+            Some((n, _, _)) => {
+                detail["review_rounds"] = json!(n);
+                format!("the worst case of {n} review rounds")
+            }
+            None => "the task".into(),
+        };
+        Err(Refusal {
+            message: format!("{what} doesn't fit: {message}; nothing was posted"),
+            detail,
+        })
+    };
+    let unfit = |r: &Refusal| {
+        if !dry_run {
+            log_refused(
+                ctx,
+                &task.id,
+                &json!({"reason": r.reason(), "verb": "dispatch", "attempt": task.attempt,
+                        "strategy": strategy.name, "error": r.message, "detail": r.detail}),
+            );
+        }
+        said(
+            "dispatch refused",
+            r,
+            json!({"id": task.id, "strategy": strategy.name, "sent": false}),
+        )
+    };
+    if ctx.store_path()?.exists() {
+        let st = ctx.open_read_only()?.read().map_err(|e| e.to_string())?;
+        fits(&st).map_err(|r| unfit(&r))?;
     }
     if dry_run {
         let empty = match provider {
@@ -607,82 +933,111 @@ fn dispatch(
         out(&o);
         return Ok(());
     }
-    let reply =
-        adapter::call(provider, Verb::Dispatch, &request, strategy.timeout).map_err(|r| {
-            if let Some(code) = r.reason() {
-                log_refused(
+    let row = |state: &str, handle: Value, market: Value, review_loop: Value| {
+        let now = podio_state::now();
+        json!({
+            "id": task.id, "attempt": task.attempt, "domain": domain, "repo": task.repo,
+            "executor": strategy.name, "rule": strategy.trust, "provider": provider.label(),
+            "override": named.is_some(), "content_id": content_id, "handle": handle,
+            "reward": reward, "state": state, "deliverable": null, "reviewer": null,
+            "payout_ref": null, "market": market, "class": task.class, "review_policy": policy,
+            "evaluator": match provider { strategy::Provider::TaskMarket(tm) => json!(tm.evaluator), strategy::Provider::Command(_) => Value::Null },
+            "project": project, "network": network_name, "token": pinned.map(|(_, t)| t),
+            "network_override": network.is_some(), "review_reward": review_reward,
+            "review_loop": review_loop, "dispatched_at": now, "updated": now,
+        })
+    };
+    let with_earlier = |st: &State, mut row: Value| {
+        let before = st
+            .get(Collection::Tasks, &task.id)
+            .map(|r| confirm::carried(st, r))
+            .unwrap_or_default();
+        if !before.is_empty() {
+            row["earlier"] = json!(before);
+        }
+        row
+    };
+    if !budgeted {
+        let reply =
+            adapter::call(provider, Verb::Dispatch, &request, strategy.timeout).map_err(|r| {
+                not_dispatched(
                     ctx,
                     &task.id,
-                    &json!({
-                        "reason": code, "verb": "dispatch", "attempt": task.attempt,
-                        "strategy": strategy.name, "error": r.message, "detail": r.detail,
-                        "track_record": request["review"]["track_record"],
-                        "require_track_record": request["review"]["require_track_record"],
-                    }),
-                );
+                    &json!(task.attempt),
+                    &strategy.name,
+                    &request,
+                    &r,
+                )
+            })?;
+        let row = posted_row(
+            row("dispatched", Value::Null, json!({}), Value::Null),
+            &reply,
+        );
+        let row = crate::records::write(ctx, |st, _| {
+            if let Some(why) = blocked(st) {
+                return refuse(why);
             }
-            said(
-                "dispatch refused",
+            let row = with_earlier(st, row.clone());
+            st.remove(Collection::Tasks, &task.id);
+            st.list_mut(Collection::Tasks).push(row.clone());
+            Ok(row)
+        })
+        .map_err(|e| unrecorded(&reply, &strategy, e))?;
+        dispatched(&row, &strategy);
+        return Ok(());
+    }
+    // The price is reserved in the write that finds room for it, before anything is posted, so two
+    // dispatches can't both fit what is left, and one that dies halfway still holds its own. The
+    // reservation keeps the exact request, since only that one settles under its key.
+    if let strategy::Provider::TaskMarket(tm) = provider {
+        let plan = taskmarket::plan(tm, &request, strategy.timeout).map_err(|r| {
+            not_dispatched(
+                ctx,
+                &task.id,
+                &json!(task.attempt),
+                &strategy.name,
+                &request,
                 &r,
-                json!({"id": task.id, "strategy": strategy.name, "idempotency_key": key,
-                "retry": "re-running this dispatch re-presents the same write under the same key"}),
             )
         })?;
-    let handle = reply["handle"].as_str().unwrap_or_default().to_string();
-    let now = podio_state::now();
-    let mut market = reply
-        .get("market")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    market.insert(
-        "state".into(),
-        reply.get("state").cloned().unwrap_or(json!("open")),
+        request["posting"] = plan;
+    }
+    let mut hold = row(
+        "dispatched",
+        Value::Null,
+        json!({}),
+        request["posting"]["market"]["review_loop"].clone(),
     );
-    market.insert("checked".into(), json!(now));
-    let row = json!({
-        "id": task.id, "attempt": task.attempt, "domain": domain, "repo": task.repo,
-        "executor": strategy.name, "rule": strategy.trust, "provider": provider.label(),
-        "override": named.is_some(), "content_id": content_id, "handle": handle,
-        "reward": task.reward.as_ref().map(|r| json!({"amount": r.amount, "currency": r.currency})),
-        "state": "dispatched", "deliverable": null, "reviewer": null, "payout_ref": null,
-        "market": market, "class": task.class, "review_policy": policy,
-        "evaluator": match provider { strategy::Provider::TaskMarket(tm) => json!(tm.evaluator), strategy::Provider::Command(_) => Value::Null },
-        "project": match provider { strategy::Provider::TaskMarket(tm) => json!(tm.project), strategy::Provider::Command(_) => Value::Null },
-        "network": pinned.map(|(n, _)| n), "token": pinned.map(|(_, t)| t),
-        "network_override": network.is_some(),
-        "review_reward": match provider {
-            strategy::Provider::TaskMarket(tm) if tm.project.is_some() => json!(tm.review_reward),
-            _ => Value::Null,
-        },
-        "review_loop": market.get("review_loop").cloned().unwrap_or(Value::Null),
-        "dispatched_at": now, "updated": now,
+    let from = (file != Path::new("-"))
+        .then(|| std::path::absolute(file).ok())
+        .flatten();
+    hold["reservation"] = json!({
+        "request": request, "tries": 1, "file": from.map(|f| f.display().to_string()),
     });
-    let written = crate::records::write(ctx, |st, _| {
-        if let Some(why) = st
-            .get(Collection::Tasks, &task.id)
-            .and_then(|r| blocks(r, task.attempt))
-        {
+    let mut no_room = None;
+    let held = crate::records::write(ctx, |st, _| {
+        if let Some(why) = blocked(st) {
             return refuse(why);
         }
+        if st.get(Collection::Tasks, &task.id).is_some_and(own) {
+            return refuse("the same dispatch is being posted by another run; run this one again");
+        }
+        if let Err(r) = fits(st) {
+            no_room = Some(r);
+            return Ok(Value::Null);
+        }
+        let mut hold = with_earlier(st, hold.clone());
+        if let Some(before) = st.get(Collection::Tasks, &task.id) {
+            hold["reservation"]["replaced"] = before.clone();
+        }
         st.remove(Collection::Tasks, &task.id);
-        st.list_mut(Collection::Tasks).push(row.clone());
-        Ok(())
-    });
-    if let Err(e) = written {
-        return Err(format!(
-            "dispatched as {handle} on {}, but not recorded: {}; re-run the dispatch to record it",
-            strategy.name,
-            Failure::from(e).text()
-        )
-        .into());
+        st.list_mut(Collection::Tasks).push(hold.clone());
+        Ok(hold)
+    })?;
+    if let Some(r) = no_room {
+        return Err(unfit(&r));
     }
-    out(&json!({
-        "ok": true, "id": task.id, "attempt": task.attempt, "strategy": strategy.name,
-        "kind": strategy.kind.label(), "override": named.is_some(), "handle": handle, "state": "dispatched",
-        "network": row["network"], "network_override": network.is_some(),
-        "content_id": content_id, "market": row["market"],
-    }));
+    dispatched(&post_reserved(ctx, provider, &strategy, &held)?, &strategy);
     Ok(())
 }
 
@@ -732,7 +1087,11 @@ fn followed(id: &str, ctx: &Ctx) -> Result<(Value, Strategy, String), Failure> {
     let handle = row["handle"]
         .as_str()
         .filter(|h| !h.is_empty())
-        .ok_or_else(|| format!("task {id} has no handle from {name}"))?
+        .ok_or_else(|| {
+            blocks(&row, 0)
+                .filter(|_| is_reserved(&row))
+                .unwrap_or_else(|| format!("task {id} has no handle from {name}"))
+        })?
         .to_string();
     if strategy.provider.is_none() {
         return Err(

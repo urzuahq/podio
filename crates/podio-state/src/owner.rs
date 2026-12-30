@@ -297,7 +297,12 @@ fn domain(
                         == Some(actor.to_string().as_str())
             }
             Collection::Messages => message(dom, &actor.to_string(), before, r),
-            Collection::Usage | Collection::Tasks | Collection::Deploys => {
+            Collection::Tasks => {
+                r.before.is_none_or(|b| is(Some(b), "domain"))
+                    && r.after.is_none_or(|a| is(Some(a), "domain"))
+                    && task(r.before, r.after)
+            }
+            Collection::Usage | Collection::Deploys => {
                 r.after.is_some()
                     && is(r.after, "domain")
                     && (r.before.is_none() || is(r.before, "domain"))
@@ -419,6 +424,56 @@ fn pr(dom: &str, before: &State, r: &RecordChange<'_>) -> bool {
                 && after.get("handed_by").and_then(Value::as_str) == Some(dom)
         }
         None => false,
+    }
+}
+
+/// Whether a domain may make this change to its task. It may free a reserved price only when the
+/// one try at posting it is its own, never count tries or earlier costs down, and never release a
+/// reservation: each would let it spend a price that may already be out.
+fn task(before: Option<&Value>, after: Option<&Value>) -> bool {
+    let held = before.and_then(|b| b.get("reservation"));
+    let tries = |r: &Value| r.get("tries").and_then(Value::as_u64).unwrap_or(0);
+    let one_try = held.is_some_and(|r| tries(r) == 1);
+    let replaced = held.and_then(|r| r.get("replaced"));
+    let Some(a) = after else {
+        return one_try && replaced.is_none();
+    };
+    if a.get("released").is_some() && !same(before, after, "released") {
+        return false;
+    }
+    let Some(b) = before else {
+        return true;
+    };
+    if one_try && replaced == Some(a) {
+        return true;
+    }
+    let costs = |d: &Value| -> Vec<Value> {
+        d.get("earlier")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    if !costs(a).starts_with(&costs(b)) {
+        return false;
+    }
+    let Some(held) = held else {
+        return true;
+    };
+    match a.get("reservation") {
+        Some(now) => {
+            tries(now) >= tries(held)
+                && only_changes(held, now, &["tries"])
+                && only_changes(b, a, &["reservation", "updated"])
+        }
+        None => {
+            a.get("state").and_then(Value::as_str) == Some("dispatched")
+                && a.get("handle")
+                    .and_then(Value::as_str)
+                    .is_some_and(|h| !h.is_empty())
+                && ["attempt", "content_id", "executor", "network", "reward"]
+                    .iter()
+                    .all(|k| same(before, after, k))
+        }
     }
 }
 

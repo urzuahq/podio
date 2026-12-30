@@ -120,6 +120,21 @@ pub(crate) fn call(provider: &Provider, verb: Verb, request: &Value, limit: Dura
     Ok(reply)
 }
 
+/// What [`run`] says of a program that never started.
+const NOT_STARTED: &str = "can't run ";
+
+/// A failure of [`run`]; one that never started the program sent nothing.
+pub(crate) fn unrun(what: &str, error: &str) -> Refusal {
+    Refusal {
+        message: format!("{what}: {error}"),
+        detail: if error.starts_with(NOT_STARTED) {
+            json!({"sent": false})
+        } else {
+            Value::Null
+        },
+    }
+}
+
 fn command(argv: &[String], verb: Verb, request: &Value, limit: Duration) -> Reply {
     let (program, args) = argv
         .split_first()
@@ -127,7 +142,7 @@ fn command(argv: &[String], verb: Verb, request: &Value, limit: Duration) -> Rep
     let mut cmd = Command::new(program);
     cmd.args(args).arg(verb.name());
     let run = run(cmd, &request.to_string(), limit)
-        .map_err(|e| Refusal::new(format!("adapter {program}: {e}")))?;
+        .map_err(|e| unrun(&format!("adapter {program}"), &e))?;
     let parsed: Option<Value> = serde_json::from_str(run.stdout.trim()).ok();
     match (run.success, parsed) {
         (true, Some(v)) if v.get("error").is_none() => Ok(v),
@@ -257,7 +272,7 @@ pub(crate) fn run(mut cmd: Command, input: &str, limit: Duration) -> Result<Run,
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("can't run {}: {e}", cmd.get_program().to_string_lossy()))?;
+        .map_err(|e| format!("{NOT_STARTED}{}: {e}", cmd.get_program().to_string_lossy()))?;
     let mut stdin = child.stdin.take().expect("stdin is piped");
     let body = input.to_string();
     std::thread::spawn(move || {

@@ -368,6 +368,42 @@ fn main() {
             exhausted_rounds_refund_through_the_refund_checks,
         ),
         (
+            "a_second_task_that_doesnt_fit_beside_the_first_is_never_posted",
+            a_second_task_that_doesnt_fit_beside_the_first_is_never_posted,
+        ),
+        (
+            "a_reservation_is_freed_only_by_a_plain_no_or_the_markets_word",
+            a_reservation_is_freed_only_by_a_plain_no_or_the_markets_word,
+        ),
+        (
+            "a_network_with_real_money_needs_a_budget",
+            a_network_with_real_money_needs_a_budget,
+        ),
+        (
+            "two_dispatches_at_once_never_pass_the_budget_together",
+            two_dispatches_at_once_never_pass_the_budget_together,
+        ),
+        (
+            "a_repeats_plain_no_doesnt_free_what_an_earlier_try_may_have_posted",
+            a_repeats_plain_no_doesnt_free_what_an_earlier_try_may_have_posted,
+        ),
+        (
+            "a_repeat_sends_the_first_request_whatever_the_config_says_now",
+            a_repeat_sends_the_first_request_whatever_the_config_says_now,
+        ),
+        (
+            "a_new_attempt_waits_until_the_old_reward_is_free",
+            a_new_attempt_waits_until_the_old_reward_is_free,
+        ),
+        (
+            "a_new_attempt_carries_what_the_old_one_paid",
+            a_new_attempt_carries_what_the_old_one_paid,
+        ),
+        (
+            "a_machine_without_the_scopes_store_posts_nothing",
+            a_machine_without_the_scopes_store_posts_nothing,
+        ),
+        (
             "a_loops_worst_case_over_budget_or_cap_is_refused",
             a_loops_worst_case_over_budget_or_cap_is_refused,
         ),
@@ -1766,6 +1802,8 @@ mod adapter_mock {
             "accepted"
         } else if m["cancelled"] == true {
             "cancelled"
+        } else if m["expired"] == true {
+            "expired"
         } else if m["submissions"].as_array().is_some_and(|s| !s.is_empty()) {
             "submitted"
         } else {
@@ -1782,6 +1820,11 @@ mod adapter_mock {
         fs::write(dir.join("calls.jsonl"), log).unwrap();
         if verb == "dispatch" {
             let handle = format!("job-{}", req["task"]["id"].as_str().unwrap());
+            if let Ok(said) = fs::read_to_string(dir.join("fail_dispatch")) {
+                fs::remove_file(dir.join("fail_dispatch")).unwrap();
+                println!("{said}");
+                return 1;
+            }
             save(
                 dir,
                 &handle,
@@ -2153,6 +2196,7 @@ impl Env {
             ("strategies.market.kind", "outsourced"),
             ("strategies.market.provider", "command"),
             ("strategies.market.command", adapter.to_str().unwrap()),
+            ("strategies.market.spend.budget", "1000"),
         ] {
             self.ok("central", &["config", "set", k, v]);
         }
@@ -2535,6 +2579,10 @@ fn the_network_and_cli_come_from_config() {
     let e = Env::new("network");
     e.ok(
         "central",
+        &["config", "set", "strategies.outsourced.spend.budget", "100"],
+    );
+    e.ok(
+        "central",
         &["config", "set", "strategies.outsourced.network", "base"],
     );
     e.ok(
@@ -2616,6 +2664,7 @@ fn use_gated(e: &Env) {
         ("cli", cli.to_str().unwrap()),
         ("networks.base-sepolia.spend.runner_cap", "5"),
         ("networks.base.spend.runner_cap", "5"),
+        ("networks.base.spend.budget", "100"),
     ] {
         e.ok(
             "central",
@@ -2929,14 +2978,14 @@ fn each_network_has_its_own_budget_and_keeps_its_tasks() {
         "confirm runs on the row's network"
     );
 
-    let (run, sub) = panel_run(&e, "P-3");
-    panel_settles(&e, "P-3", &run, &sub);
-    let x = e.refusal(&["task", "confirm", "P-3"]);
+    let before = e.calls().len();
+    let x = line(&dispatch_wf(&e, "P-3", &json!({})));
     assert_eq!(x["reason"], "over_budget", "{x}");
     assert!(
         x["error"].as_str().unwrap().contains("on tempo-testnet"),
         "{x}"
     );
+    assert_eq!(e.calls().len(), before, "nothing reached the market");
 }
 
 fn civil(z: i64) -> (i64, u32, u32) {
@@ -2964,6 +3013,7 @@ fn a_command_provider_speaks_the_same_protocol() {
         ("strategies.pool.kind", "command"),
         ("strategies.pool.trust", "receipts"),
         ("strategies.pool.command", adapter.to_str().unwrap()),
+        ("strategies.pool.spend.budget", "1000"),
         ("routing.default", "pool"),
     ] {
         e.ok("central", &["config", "set", k, v]);
@@ -3986,6 +4036,7 @@ fn a_review_strategy_sends_its_floor_with_the_task() {
         ("strategies.pool.kind", "command"),
         ("strategies.pool.trust", "review"),
         ("strategies.pool.command", adapter.to_str().unwrap()),
+        ("strategies.pool.spend.budget", "1000"),
         ("strategies.pool.trust.floor.min_rating", "4.5"),
         ("strategies.pool.trust.classes.guarded.reviewer", "panel"),
         (
@@ -4233,12 +4284,13 @@ fn every_refusal_sends_nothing_to_the_market() {
         &["config", "set", "strategies.market.spend.runner_cap", "100"],
     );
 
+    // Set once both are out: a dispatch wouldn't let the second go.
+    e.reviewed_task("T-B1", |_| {});
+    e.reviewed_task("T-B2", |_| {});
     e.ok(
         "central",
         &["config", "set", "strategies.market.spend.budget", "2"],
     );
-    e.reviewed_task("T-B1", |_| {});
-    e.reviewed_task("T-B2", |_| {});
     e.ok("central", &["task", "confirm", "T-B1"]);
     assert_eq!(e.adapter_calls("confirm").len(), 1, "T-B1 was paid");
     let r = e.refusal(&["task", "confirm", "T-B2"]);
@@ -4269,6 +4321,456 @@ fn every_refusal_sends_nothing_to_the_market() {
         ],
         "each refusal is a task.refused event"
     );
+}
+
+fn dispatch_to_market(e: &Env, id: &str, more: &[&str]) -> Output {
+    let file = e.task_file(id, &json!({}));
+    let mut args = vec![
+        "task",
+        "dispatch",
+        &file,
+        "--strategy",
+        "market",
+        "--domain",
+        "api",
+    ];
+    args.extend(more);
+    e.run("domain/api", &args)
+}
+
+fn a_second_task_that_doesnt_fit_beside_the_first_is_never_posted() {
+    let e = Env::new("budget-in-flight");
+    e.use_reviewed_market();
+    let budget = |v| {
+        e.ok(
+            "central",
+            &["config", "set", "strategies.market.spend.budget", v],
+        )
+    };
+    budget("2");
+    let first = dispatch_to_market(&e, "T-1", &[]);
+    assert_eq!(first.status.code(), Some(0), "{}", line(&first));
+    for more in [&["--dry-run"][..], &[]] {
+        let x = line(&dispatch_to_market(&e, "T-2", more));
+        assert_eq!(
+            (&x["reason"], &x["sent"], &x["detail"]["spent"]),
+            (&json!("over_budget"), &json!(false), &json!("1.5")),
+            "{x}"
+        );
+    }
+    assert_eq!(e.adapter_calls("dispatch").len(), 1, "T-2 sent nothing");
+    let refused = e.refused_events();
+    assert_eq!(refused.len(), 1, "a dry run logs nothing: {refused:?}");
+    assert_eq!(refused[0]["key"], "T-2", "{refused:?}");
+
+    e.ok("central", &["task", "cancel", "T-1"]);
+    let second = dispatch_to_market(&e, "T-2", &[]);
+    assert_eq!(
+        second.status.code(),
+        Some(0),
+        "a cancelled task holds nothing: {}",
+        line(&second)
+    );
+}
+
+fn a_reservation_is_freed_only_by_a_plain_no_or_the_markets_word() {
+    let e = Env::new("budget-reserve");
+    e.use_reviewed_market();
+    e.ok(
+        "central",
+        &["config", "set", "strategies.market.spend.budget", "2"],
+    );
+    let fail =
+        |said: Value| fs::write(e.reviewed().join("fail_dispatch"), said.to_string()).unwrap();
+    let code = |id: &str| dispatch_to_market(&e, id, &[]).status.code();
+    let reserved = |id: &str| e.ok("central", &["task", "show", id])["reservation"].is_object();
+
+    fail(json!({"error": "no such project", "sent": false}));
+    assert_eq!(code("N-1"), Some(1), "the market said no");
+    assert!(
+        e.refused("central", &["task", "show", "N-1"])
+            .contains("no task N-1"),
+        "a plain no leaves no row"
+    );
+
+    fail(json!({"error": "gateway timeout"}));
+    let x = line(&dispatch_to_market(&e, "U-1", &[]));
+    assert!(
+        x["error"].as_str().unwrap().contains("stays reserved"),
+        "{x}"
+    );
+    assert!(reserved("U-1"), "its end is unknown");
+    let x = line(&dispatch_to_market(&e, "U-2", &[]));
+    assert_eq!(
+        x["reason"], "over_budget",
+        "an unknown end still holds its price: {x}"
+    );
+    for verb in ["status", "cancel"] {
+        let said = e.refused("central", &["task", verb, "U-1"]);
+        assert!(
+            said.contains("run the same dispatch again"),
+            "{verb}: {said}"
+        );
+    }
+    let other = e.task_file("U-1", &json!({"brief": "Another brief."}));
+    let args = [
+        "task",
+        "dispatch",
+        &other,
+        "--strategy",
+        "market",
+        "--domain",
+        "api",
+    ];
+    assert!(
+        e.refused("central", &args)
+            .contains("run the same dispatch again"),
+        "another task under the same id would be a second post"
+    );
+    let records = e.ok("central", &["task", "records"]);
+    assert_eq!(
+        (&records["attempts"], &records["reserved"]),
+        (&json!(0), &json!(["U-1"])),
+        "a reservation is no dispatch yet: {records}"
+    );
+
+    assert_eq!(
+        code("U-1"),
+        Some(0),
+        "the same dispatch goes on under its own reservation"
+    );
+    assert!(!reserved("U-1"), "its row went on");
+    let keys: Vec<Value> = e
+        .adapter_calls("dispatch")
+        .iter()
+        .map(|c| &c["request"])
+        .filter(|r| r["task"]["id"] == "U-1")
+        .map(|r| r["idempotency_key"].clone())
+        .collect();
+    assert_eq!(keys.len(), 2, "{keys:?}");
+    assert_eq!(keys[0], keys[1], "the same write, not a second one");
+
+    let mut m = adapter_mock::load(&e.reviewed(), "job-U-1");
+    m["expired"] = json!(true);
+    adapter_mock::save(&e.reviewed(), "job-U-1", &m);
+    e.ok("central", &["task", "status", "U-1"]);
+    assert_eq!(code("U-2"), Some(0), "an expired task holds nothing");
+}
+
+fn a_network_with_real_money_needs_a_budget() {
+    let e = Env::new("budget-real");
+    let run = |network: &str| {
+        let file = e.task_file("M-1", &json!({}));
+        e.ok(
+            "central",
+            &["config", "set", "strategies.outsourced.network", network],
+        );
+        e.run(
+            "central",
+            &[
+                "task",
+                "dispatch",
+                &file,
+                "--strategy",
+                "outsourced",
+                "--domain",
+                "api",
+            ],
+        )
+    };
+    domains(&e);
+    let o = run("base");
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(o.status.code(), Some(1), "{said}");
+    assert!(
+        said.contains("set strategies.outsourced.spend.budget"),
+        "{said}"
+    );
+    assert!(e.calls().is_empty(), "nothing reached the market");
+    e.ok(
+        "central",
+        &["config", "set", "strategies.outsourced.spend.budget", "100"],
+    );
+    let o = run("base");
+    assert_eq!(o.status.code(), Some(0), "{}", line(&o));
+
+    let e = Env::new("budget-adapter");
+    e.use_reviewed_market();
+    let adapter = e.dir.join("reviewed-adapter");
+    for (k, v) in [
+        ("strategies.bare.kind", "outsourced"),
+        ("strategies.bare.provider", "command"),
+        ("strategies.bare.command", adapter.to_str().unwrap()),
+    ] {
+        e.ok("central", &["config", "set", k, v]);
+    }
+    let file = e.task_file("M-2", &json!({}));
+    for more in [&["--dry-run"][..], &[]] {
+        let mut args = vec!["task", "dispatch", &file, "--strategy", "bare"];
+        args.extend(more);
+        let o = e.run("domain/api", &args);
+        let said = String::from_utf8_lossy(&o.stderr).to_string();
+        assert_eq!(o.status.code(), Some(1), "{said}");
+        assert!(
+            said.contains("set strategies.bare.spend.budget"),
+            "an adapter's money can't be told from real: {said}"
+        );
+    }
+    assert!(
+        e.adapter_calls("dispatch").is_empty(),
+        "nothing reached the adapter"
+    );
+}
+
+fn two_dispatches_at_once_never_pass_the_budget_together() {
+    let e = Env::new("budget-race");
+    e.use_reviewed_market();
+    e.ok(
+        "central",
+        &["config", "set", "strategies.market.spend.budget", "2"],
+    );
+    let codes: Vec<Option<i32>> = std::thread::scope(|s| {
+        let all: Vec<_> = ["R-1", "R-2", "R-3", "R-4"]
+            .map(|id| s.spawn(|| dispatch_to_market(&e, id, &[]).status.code()))
+            .into_iter()
+            .collect();
+        all.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    assert_eq!(
+        codes.iter().filter(|c| **c == Some(0)).count(),
+        1,
+        "{codes:?}"
+    );
+    assert_eq!(e.adapter_calls("dispatch").len(), 1, "one was posted");
+}
+
+fn a_repeats_plain_no_doesnt_free_what_an_earlier_try_may_have_posted() {
+    let e = Env::new("budget-repeat-no");
+    e.use_reviewed_market();
+    let set = |k: &str, v: &str| e.ok("central", &["config", "set", k, v]);
+    set("strategies.market.spend.budget", "2");
+    let fail =
+        |said: Value| fs::write(e.reviewed().join("fail_dispatch"), said.to_string()).unwrap();
+    let reserved = |id: &str| e.ok("central", &["task", "show", id])["reservation"].is_object();
+    fail(json!({"error": "gateway timeout"}));
+    let first = line(&dispatch_to_market(&e, "U-1", &[]));
+    for no in [
+        json!({"ok": false, "error": "no balance", "status": 402, "pending": false}),
+        json!({"error": "refused", "sent": false}),
+    ] {
+        fail(no);
+        let o = dispatch_to_market(&e, "U-1", &[]);
+        assert_eq!(o.status.code(), Some(1), "{}", line(&o));
+        assert!(reserved("U-1"), "the first try may have landed");
+    }
+    let x = line(&dispatch_to_market(&e, "U-2", &[]));
+    assert_eq!(x["reason"], "over_budget", "{x}");
+
+    let x = first["error"].as_str().unwrap();
+    assert!(
+        x.contains("podio task dispatch /") && x.contains("--strategy market --domain api"),
+        "the whole command to repeat: {x}"
+    );
+    let release = ["task", "release", "U-1", "--reason", "not on the market"];
+    let said = e.refused("domain/api", &release);
+    assert!(said.contains("only central releases"), "{said}");
+    let blank = ["task", "release", "U-1", "--reason", " "];
+    let o = e.run("central", &blank);
+    assert_ne!(o.status.code(), Some(0), "a blank reason");
+    e.ok("central", &release);
+    let row = e.ok("central", &["task", "show", "U-1"]);
+    assert_eq!(
+        (&row["state"], &row["released"]["reason"]),
+        (&json!("cancelled"), &json!("not on the market")),
+        "{row}"
+    );
+    let said = e.refused("central", &release);
+    assert!(said.contains("nothing to release"), "{said}");
+    let records = e.ok("central", &["task", "records"]);
+    assert_eq!(records["attempts"], 0, "{records}");
+
+    set("strategies.market.command", r#"["/nowhere/adapter"]"#);
+    let o = dispatch_to_market(&e, "U-3", &[]);
+    assert_eq!(o.status.code(), Some(1), "{}", line(&o));
+    assert!(
+        e.refused("central", &["task", "show", "U-3"])
+            .contains("no task U-3"),
+        "a program that never started posted nothing"
+    );
+}
+
+fn a_repeat_sends_the_first_request_whatever_the_config_says_now() {
+    let e = Env::new("budget-exact");
+    domains(&e);
+    let set = |k: &str, v: &str| e.ok("central", &["config", "set", k, v]);
+    set("strategies.outsourced.spend.budget", "2");
+    set("strategies.outsourced.duration", "5h");
+    let real = e.dir.join("taskmarket");
+    let down = e.dir.join("taskmarket-down");
+    fs::write(
+        &down,
+        "#!/bin/sh\necho '{\"ok\":false,\"error\":\"gateway\",\"status\":504}' >&2\nexit 1\n",
+    )
+    .unwrap();
+    fs::set_permissions(&down, fs::Permissions::from_mode(0o755)).unwrap();
+    let file = e.task_file("X-1", &json!({}));
+    let go = || {
+        e.run(
+            "domain/api",
+            &["task", "dispatch", &file, "--strategy", "outsourced"],
+        )
+    };
+    set("strategies.outsourced.cli", down.to_str().unwrap());
+    assert_eq!(go().status.code(), Some(1), "the market was down");
+    let held = e.ok("central", &["task", "show", "X-1"]);
+    assert_eq!(
+        held["state"], "dispatched",
+        "a podio from before reservations won't dispatch it again: {held}"
+    );
+    assert!(held["reservation"].is_object(), "{held}");
+
+    set("strategies.outsourced.cli", real.to_str().unwrap());
+    set("strategies.outsourced.duration", "48h");
+    set("strategies.outsourced.spend.budget", "1");
+    let o = go();
+    assert_eq!(o.status.code(), Some(0), "{}", line(&o));
+    let sent = e
+        .calls()
+        .into_iter()
+        .find(|c| c["args"].as_array().unwrap().contains(&json!("create")))
+        .unwrap();
+    let args = sent["args"].as_array().unwrap();
+    let at = args.iter().position(|a| a == "--duration").unwrap();
+    assert_eq!(args[at + 1], "5", "{sent}");
+    assert_eq!(
+        args[2..],
+        held["reservation"]["request"]["posting"]["args"]
+            .as_array()
+            .unwrap()[..],
+        "the same request"
+    );
+    assert_eq!(
+        sent["key"], held["reservation"]["request"]["idempotency_key"],
+        "{sent}"
+    );
+    let row = e.ok("central", &["task", "show", "X-1"]);
+    assert_eq!(row["state"], "dispatched", "{row}");
+    assert!(row.get("reservation").is_none(), "{row}");
+}
+
+fn dispatch_attempt(e: &Env, id: &str, attempt: u64) -> Output {
+    let file = e.task_file(id, &json!({"attempt": attempt}));
+    e.run(
+        "domain/api",
+        &["task", "dispatch", &file, "--strategy", "market"],
+    )
+}
+
+fn a_new_attempt_waits_until_the_old_reward_is_free() {
+    let e = Env::new("budget-attempt");
+    e.use_reviewed_market();
+    e.ok(
+        "central",
+        &["config", "set", "strategies.market.spend.budget", "2"],
+    );
+    let o = dispatch_attempt(&e, "F-1", 1);
+    assert_eq!(o.status.code(), Some(0), "{}", line(&o));
+    let mut m = adapter_mock::load(&e.reviewed(), "job-F-1");
+    m["submissions"] = json!([{"id": "s1", "worker": WORKER, "pull_request":
+        {"repo": "Example/App", "pr": "https://github.com/example/app/pull/7", "head": HEAD}}]);
+    m["winner"] = json!("s1");
+    m["review"] = json!({"reviewer": REVIEWER, "verdict": "approve", "submission": "s1"});
+    m["reviewer_trust"] = json!({"completed_jobs": 0, "rating": 1.0, "source": "mock market"});
+    adapter_mock::save(&e.reviewed(), "job-F-1", &m);
+    e.ok("central", &["task", "collect", "F-1"]);
+    settle(&e, &review_settlement(&e, "F-1", REVIEWER, "s1"));
+    let row = e.ok("central", &["task", "show", "F-1"]);
+    assert_eq!(row["state"], "failed", "{row}");
+
+    let o = dispatch_attempt(&e, "F-1", 2);
+    let said = String::from_utf8_lossy(&o.stderr).to_string();
+    assert_eq!(o.status.code(), Some(1), "{said}");
+    assert!(said.contains("podio task cancel F-1"), "{said}");
+    assert_eq!(e.adapter_calls("dispatch").len(), 1, "nothing was posted");
+
+    let c = e.ok("central", &["task", "cancel", "F-1"]);
+    assert_eq!(c["sent"], true, "{c}");
+    let o = dispatch_attempt(&e, "F-1", 2);
+    assert_eq!(o.status.code(), Some(0), "{}", line(&o));
+    let row = e.ok("central", &["task", "show", "F-1"]);
+    assert_eq!(row["attempt"], 2, "{row}");
+    assert!(
+        row.get("earlier").is_none(),
+        "a cancelled one cost nothing: {row}"
+    );
+}
+
+fn a_new_attempt_carries_what_the_old_one_paid() {
+    let e = Env::new("budget-carried");
+    e.use_reviewed_market();
+    let budget = |v| {
+        e.ok(
+            "central",
+            &["config", "set", "strategies.market.spend.budget", v],
+        )
+    };
+    budget("2");
+    e.reviewed_task("P-1", |_| {});
+    e.ok("central", &["task", "confirm", "P-1"]);
+    let x = line(&dispatch_attempt(&e, "P-1", 2));
+    assert_eq!(
+        (&x["reason"], &x["detail"]["spent"]),
+        (&json!("over_budget"), &json!("1.5")),
+        "{x}"
+    );
+    budget("4");
+    let o = dispatch_attempt(&e, "P-1", 2);
+    assert_eq!(o.status.code(), Some(0), "{}", line(&o));
+    let row = e.ok("central", &["task", "show", "P-1"]);
+    assert_eq!(
+        (&row["earlier"][0]["attempt"], &row["earlier"][0]["cost"]),
+        (&json!(1), &json!("1.5")),
+        "{row}"
+    );
+    let x = line(&dispatch_to_market(&e, "P-2", &[]));
+    assert_eq!(x["detail"]["spent"], "3", "both attempts count: {x}");
+}
+
+fn a_machine_without_the_scopes_store_posts_nothing() {
+    let e = Env::new("budget-far");
+    e.use_reviewed_market();
+    let file = e.task_file("F-1", &json!({}));
+    let far = e.dir.join("far");
+    fs::create_dir_all(far.join("spool")).unwrap();
+    for (strategy, network) in [("market", None), ("outsourced", Some("base-sepolia"))] {
+        let mut args = vec!["task", "dispatch", &file, "--strategy", strategy];
+        args.extend(["--domain", "api"]);
+        args.extend(network.iter().flat_map(|n| ["--network", *n]));
+        let o = Command::new(env!("CARGO_BIN_EXE_podio"))
+            .args(&args)
+            .env_clear()
+            .env("PATH", e.dir.display().to_string())
+            .env("HOME", &far)
+            .env("PODIO_STATE_ROOT", far.join("state"))
+            .env("PODIO_SPOOL", far.join("spool"))
+            .env("PODIO_SCOPE", "t")
+            .env("PODIO_ACTOR", "central")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(1), "{strategy}: {said}");
+        assert!(said.contains(strategy), "{said}");
+    }
+    assert!(
+        e.adapter_calls("dispatch").is_empty() && e.calls().is_empty(),
+        "nothing was posted"
+    );
+    assert!(!far.join("state").exists(), "no second store was made");
 }
 
 fn a_payout_that_does_not_match_the_review_is_recorded_loudly() {
@@ -6228,11 +6730,12 @@ fn a_malformed_recommendation_casts_no_vote() {
 fn the_review_reward_counts_against_the_budget() {
     let e = Env::new("panel-budget");
     use_panel(&e, "2");
+    // Set once it is out: a dispatch counts the review's reward too.
+    let (run, sub) = panel_run(&e, "P-G");
     e.ok(
         "central",
         &["config", "set", "strategies.wf.spend.budget", "1.6"],
     );
-    let (run, sub) = panel_run(&e, "P-G");
     panel_delivers(
         &e,
         &run,
@@ -8563,12 +9066,13 @@ fn accept_refused_at_settle_records_and_pays_nothing() {
 fn accept_refused_at_confirm_keeps_the_settlement_and_pays_nothing() {
     let e = Env::new("accept-budget");
     e.use_reviewed_market();
+    // Set once both are out: a dispatch wouldn't let the second go.
+    approved_on_market(&e, "AB1", |_| {});
+    approved_on_market(&e, "AB2", |_| {});
     e.ok(
         "central",
         &["config", "set", "strategies.market.spend.budget", "2"],
     );
-    approved_on_market(&e, "AB1", |_| {});
-    approved_on_market(&e, "AB2", |_| {});
     let o = e.run("central", &["task", "accept", "AB1", "--pr", "Example/App"]);
     assert_eq!(o.status.code(), Some(0), "{}", line(&o));
     let x = line(&o);
