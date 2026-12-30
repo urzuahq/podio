@@ -619,8 +619,13 @@ pub(crate) fn verified(
     if mark.is_some_and(|m| !ends_in(&task, m)) {
         return Err(not("its description doesn't end in podio's mark".into()));
     }
+    // The market also takes a short code; what follows the task needs the id itself.
+    let id = task["id"]
+        .as_str()
+        .filter(|i| i.starts_with("0x"))
+        .ok_or_else(|| not("the market answers without its id".into()))?;
     Ok(json!({
-        "handle": handle, "state": state_of(&task)?,
+        "handle": id, "state": state_of(&task)?,
         "market": {"network": tm.network, "reward": post["units"], "hours": post["hours"], "terms": null},
     }))
 }

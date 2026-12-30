@@ -648,6 +648,15 @@ fn post_reserved(
                     blocks(row, 0).unwrap_or_default()
                 ));
             }
+            if row["reservation"]["tries"] != 1 && (held || r.detail["posted"] == true) {
+                let key = meta(ctx).map_or("the strategy's spend.budget".into(), |m| {
+                    confirm::budget_key(&m, &strategy.name, row["network"].as_str())
+                });
+                r.message.push_str(&format!(
+                    ". A repeat may go on failing for good. Until one settles it the task's price \
+                     counts against {key}; if you can't wait for that, raise {key} by as much"
+                ));
+            }
             return Err(not_dispatched(
                 ctx,
                 id,
@@ -756,17 +765,6 @@ fn found(id: &str, handle: &str, reason: Option<&str>, ctx: &Ctx) -> Result<(), 
         )
         .into());
     }
-    if let Some(other) = st.list(Collection::Tasks).iter().find(|r| {
-        r["handle"]
-            .as_str()
-            .is_some_and(|h| h.eq_ignore_ascii_case(handle))
-    }) {
-        return Err(format!(
-            "{handle} is already task {}'s",
-            other["id"].as_str().unwrap_or("")
-        )
-        .into());
-    }
     let strategy = strategy::for_row(row, &st.meta)?;
     let Some(strategy::Provider::TaskMarket(tm)) = &strategy.provider else {
         return Err(format!(
@@ -782,6 +780,17 @@ fn found(id: &str, handle: &str, reason: Option<&str>, ctx: &Ctx) -> Result<(), 
         let now = st.get(Collection::Tasks, id).filter(|n| is_reserved(n));
         if now.map(|n| &n["content_id"]) != Some(&row["content_id"]) {
             return refuse("the task's row changed meanwhile");
+        }
+        let handle = reply["handle"].as_str().unwrap_or_default();
+        if let Some(other) = st.list(Collection::Tasks).iter().find(|r| {
+            r["handle"]
+                .as_str()
+                .is_some_and(|h| h.eq_ignore_ascii_case(handle))
+        }) {
+            return refuse(format!(
+                "{handle} is already task {}'s",
+                other["id"].as_str().unwrap_or("")
+            ));
         }
         let mut done = posted_row(row.clone(), &reply);
         done["found"] = json!({"by": who.to_string(), "at": podio_state::now(), "reason": reason});

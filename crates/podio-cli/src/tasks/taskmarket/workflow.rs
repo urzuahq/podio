@@ -665,6 +665,10 @@ pub(super) fn verified(
     if w["document"]["description"] != post["document"]["description"] {
         return Err(not("its workflow's description is another"));
     }
+    let run = view["run"]["runId"]
+        .as_str()
+        .filter(|r| !r.is_empty())
+        .ok_or_else(|| not("the market answers without its id"))?;
     Ok(started(tm, post, id, run))
 }
 

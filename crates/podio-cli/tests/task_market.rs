@@ -719,6 +719,14 @@ mod mock {
         serde_json::from_str(&text).ok()
     }
 
+    fn by_code(dir: &Path, code: &str) -> Option<Value> {
+        fs::read_dir(dir.join("tasks"))
+            .ok()?
+            .filter_map(|f| fs::read_to_string(f.ok()?.path()).ok())
+            .filter_map(|t| serde_json::from_str::<Value>(&t).ok())
+            .find(|t| t["referenceCode"] == code)
+    }
+
     pub(super) fn save(dir: &Path, task: &Value) {
         let id = task["id"].as_str().unwrap();
         fs::create_dir_all(dir.join("tasks")).unwrap();
@@ -829,7 +837,7 @@ mod mock {
         }
         match rest.as_slice() {
             ["task", "create", ..] => create(dir, args, key.as_deref()),
-            ["task", "get", id] => match load(dir, id) {
+            ["task", "get", id] => match load(dir, id).or_else(|| by_code(dir, id)) {
                 Some(mut t) => {
                     if let Some(n) = t["award_after"].as_u64() {
                         if n == 0 {
@@ -4694,7 +4702,18 @@ fn a_repeats_plain_no_doesnt_free_what_an_earlier_try_may_have_posted() {
         let o = dispatch_to_market(&e, "U-1", &[]);
         assert_eq!(o.status.code(), Some(1), "{}", line(&o));
         assert!(reserved("U-1"), "the first try may have landed");
+        let x = line(&o);
+        let said = x["error"].as_str().unwrap();
+        assert!(
+            said.contains("may go on failing for good")
+                && said.contains("raise strategies.market.spend.budget"),
+            "{said}"
+        );
     }
+    assert!(
+        !first["error"].as_str().unwrap().contains("for good"),
+        "a first try has a repeat to come: {first}"
+    );
     let x = line(&dispatch_to_market(&e, "U-2", &[]));
     assert_eq!(x["reason"], "over_budget", "{x}");
 
@@ -4955,6 +4974,7 @@ fn central_records_a_found_task_once_the_market_shows_it_is_that_one() {
     ] {
         let mut wrong = task.clone();
         wrong["id"] = json!("0xwrong");
+        wrong["referenceCode"] = json!("TSK-WRONG");
         wrong[key] = value;
         mock::save(&e.market(), &wrong);
         for more in [&[][..], &["--reason", "I am sure"]] {
@@ -4966,7 +4986,9 @@ fn central_records_a_found_task_once_the_market_shows_it_is_that_one() {
     }
     let said = e.refused("domain/api", &["task", "found", "H-1", id]);
     assert!(said.contains("only central"), "{said}");
-    e.ok("central", &["task", "found", "H-1", id]);
+    let code = task["referenceCode"].as_str().unwrap();
+    assert!(code.starts_with("TSK-"), "{task}");
+    e.ok("central", &["task", "found", "H-1", code]);
     let row = e.ok("central", &["task", "show", "H-1"]);
     assert_eq!(
         (&row["handle"], &row["found"]["by"], row.get("reservation")),
@@ -4983,7 +5005,7 @@ fn central_records_a_found_task_once_the_market_shows_it_is_that_one() {
     fs::write(e.market().join("answer_lost"), "").unwrap();
     to_outsourced(&e, &e.task_file("H-2", &json!({})));
     let said = e.refused("central", &["task", "found", "H-2", id]);
-    assert!(said.contains("is already task H-1's"), "{said}");
+    assert!(said.contains("doesn't end in podio's mark"), "{said}");
 }
 
 fn a_run_the_market_started_unanswered_is_found_on_a_full_project() {
