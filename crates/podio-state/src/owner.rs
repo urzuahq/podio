@@ -438,15 +438,15 @@ fn task(before: Option<&Value>, after: Option<&Value>) -> bool {
     let Some(a) = after else {
         return one_try && replaced.is_none();
     };
+    if one_try && replaced == Some(a) {
+        return true;
+    }
     if a.get("released").is_some() && !same(before, after, "released") {
         return false;
     }
     let Some(b) = before else {
         return true;
     };
-    if one_try && replaced == Some(a) {
-        return true;
-    }
     let costs = |d: &Value| -> Vec<Value> {
         d.get("earlier")
             .and_then(Value::as_array)
