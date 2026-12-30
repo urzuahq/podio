@@ -282,7 +282,7 @@ fn a_domain_cant_free_a_price_that_may_be_out() {
             Ok(())
         })
     };
-    let released = json!({"by": "domain/api", "at": "2026-12-30T00:00:00+00:00", "reason": "x"});
+    let found = json!({"by": "domain/api", "at": "2026-12-30T00:00:00+00:00", "reason": "x"});
     let posted = with(row.clone(), "handle", json!("0x1"));
 
     set(&api, Some(held(1))).unwrap();
@@ -311,8 +311,8 @@ fn a_domain_cant_free_a_price_that_may_be_out() {
             )),
         ),
         (
-            "released",
-            Some(with(row.clone(), "released", released.clone())),
+            "found by a domain",
+            Some(with(posted.clone(), "found", found.clone())),
         ),
         (
             "earlier costs dropped",
@@ -346,7 +346,7 @@ fn a_domain_cant_free_a_price_that_may_be_out() {
     assert!(set(&web, None).is_err(), "another domain's");
     set(&api, None).unwrap();
 
-    for before in [row.clone(), with(row.clone(), "released", released)] {
+    for before in [row.clone(), with(row.clone(), "found", found)] {
         set(&central(), Some(before.clone())).unwrap();
         let mut second = held(1);
         second["reservation"]["replaced"] = before.clone();

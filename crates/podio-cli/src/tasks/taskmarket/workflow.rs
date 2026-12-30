@@ -600,7 +600,7 @@ pub(super) fn listed(
     let (Some(mark), Some(project)) = (post["mark"].as_str(), post["project"].as_str()) else {
         return Ok(None);
     };
-    let mine = super::wallet(tm, limit)?;
+    super::same_poster(tm, post, limit)?;
     // The market holds at most 50 workflows to a project, so one page is all of them.
     let list = super::read(tm, &["workflow", "list", project, "--limit", "100"], limit)?;
     let all = list["workflows"]
@@ -609,9 +609,7 @@ pub(super) fn listed(
     let mut ids = all
         .iter()
         .filter(|w| {
-            w["owner"]
-                .as_str()
-                .is_some_and(|o| o.eq_ignore_ascii_case(&mine))
+            super::same_wallet(&w["owner"], &post["from"]["wallet"])
                 && w["document"]["description"] == mark
         })
         .filter_map(|w| w["workflowId"].as_str());
@@ -641,6 +639,35 @@ pub(super) fn listed(
     Ok(Some((id.to_string(), runs)))
 }
 
+/// As [`super::verified`], for a run.
+pub(super) fn verified(
+    tm: &TaskMarket,
+    post: &Value,
+    run: &str,
+    from: &Value,
+    limit: Duration,
+) -> Reply {
+    let not = |why: &str| Refusal::new(format!("{run} isn't this task's run: {why}"));
+    let view = super::read(tm, &["workflow", "status", run], limit)?;
+    let id = view["run"]["workflowId"]
+        .as_str()
+        .filter(|w| !w.is_empty() && !w.starts_with('-'))
+        .ok_or_else(|| not("the market names no workflow for it"))?;
+    let show = super::read(tm, &["workflow", "show", id], limit)?;
+    let w = &show["workflow"];
+    if !super::same_wallet(&w["owner"], &from["wallet"]) || w["chainId"] != from["chain"] {
+        return Err(not("another wallet made its workflow, or on another chain"));
+    }
+    if w["projectId"].as_u64() != post["project"].as_str().and_then(|p| p.parse().ok()) {
+        return Err(not("its workflow is another project's"));
+    }
+    // The document holds every reward, and with a mark the write too.
+    if w["document"]["description"] != post["document"]["description"] {
+        return Err(not("its workflow's description is another"));
+    }
+    Ok(started(tm, post, id, run))
+}
+
 /// What a dispatch answers for its run.
 fn started(tm: &TaskMarket, p: &Value, workflow: &str, run: &str) -> Value {
     let mut market = p["market"].clone();
@@ -657,10 +684,11 @@ pub(super) fn dispatch(tm: &TaskMarket, request: &Value, limit: Duration) -> Rep
     let project = p["project"].as_str().unwrap_or_default();
     let doc = &p["document"];
     let key = request["idempotency_key"].as_str();
-    // The market checks the project's budget and its count of workflows before it recognises a
-    // repeat, and the first try may have used up either, so a repeat looks for its run first.
+    // The market checks the project's count of workflows, and it may check its budget, before it
+    // recognises a repeat, and the first try may have used up either: a repeat looks first.
     let mut made = None;
     if request["repeat"] == true {
+        super::same_poster(tm, &p, limit)?;
         match listed(tm, &p, limit) {
             Ok(Some((workflow, runs))) => match runs.first() {
                 Some(run) => return Ok(started(tm, &p, &workflow, run)),

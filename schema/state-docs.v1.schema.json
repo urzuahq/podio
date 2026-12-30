@@ -602,13 +602,13 @@
           },
           "additionalProperties": false
         },
-        "released": {
+        "found": {
           "type": "object",
           "required": ["by", "at", "reason"],
           "properties": {
             "by": {"type": "string", "minLength": 1},
             "at": {"type": "string", "minLength": 1},
-            "reason": {"type": "string", "minLength": 1}
+            "reason": {"type": ["string", "null"], "minLength": 1}
           },
           "additionalProperties": false
         },

@@ -518,10 +518,6 @@ fn chain_cost(row: &Value, reward: u128) -> u128 {
 /// What a row counts against its strategy's budget: what it paid or may have paid, and when
 /// `flying`, what it may still pay.
 fn counted(row: &Value, setting: u128, flying: bool) -> u128 {
-    // A released reservation was never posted.
-    if row["released"].is_object() {
-        return 0;
-    }
     let committed = committed(row);
     let flying = flying && in_flight(row);
     // A loop's reviews are paid by the market's runner before any work payout starts.

@@ -217,8 +217,8 @@ fn attempts(rows: &[Value], events: &[Event]) -> Vec<Attempt> {
         done.extend(cur);
         all.extend(done);
     }
-    // Only a price held while podio posted it, or released since: no market had it.
-    all.retain(|a| !a.doc["reservation"].is_object() && !a.doc["released"].is_object());
+    // Only a price held while podio posted it: it reached no market that podio knows of.
+    all.retain(|a| !a.doc["reservation"].is_object());
     all
 }
 
