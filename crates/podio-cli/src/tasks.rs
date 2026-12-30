@@ -595,12 +595,13 @@ fn repeat_for() -> f64 {
         .unwrap_or(7.0 * 86400.0)
 }
 
-/// Whether the market surely still knows the first try's key, so a repeat can't be a second task.
+/// Whether the market surely still knows the first try's key, so a repeat can't be a second task. A
+/// first try dated ahead of the clock says nothing about its age.
 fn may_repeat(row: &Value) -> bool {
     row["dispatched_at"]
         .as_str()
         .and_then(crate::messages::time::parse)
-        .is_some_and(|at| crate::messages::time::now() - at < repeat_for())
+        .is_some_and(|at| (0.0..repeat_for()).contains(&(crate::messages::time::now() - at)))
 }
 
 /// Posts what the reservation `row` holds, exactly as it was first sent, and settles it. `row`

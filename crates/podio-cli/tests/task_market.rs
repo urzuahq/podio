@@ -4986,6 +4986,24 @@ fn an_old_post_is_looked_for_and_never_repeated() {
     assert_eq!(creates(), before, "nothing was sent");
     only_task(&e);
 
+    let e = Env::new("future-post");
+    let file = taken_unanswered(&e, "O-2");
+    fs::write(e.market().join("in_flight"), "").unwrap();
+    let before = market_calls(&e, &["task", "create"]).len();
+    podio_state::Store::open(e.dir.join("state/t/state.db"), "t")
+        .unwrap()
+        .edit(&podio_state::Actor::Central, |st| {
+            let row = st.get_mut(podio_state::Collection::Tasks, "O-2").unwrap();
+            row["dispatched_at"] = json!("2099-01-01T00:00:00+00:00");
+            Ok(())
+        })
+        .unwrap();
+    let x = line(&to_outsourced(&e, &file));
+    let said = x["error"].as_str().unwrap();
+    assert!(said.contains("too long ago to repeat it"), "{said}");
+    let after = market_calls(&e, &["task", "create"]).len();
+    assert_eq!(after, before, "its age isn't known, so nothing is sent");
+
     let e = Env::new("old-run");
     use_project(&e);
     e.ok(
