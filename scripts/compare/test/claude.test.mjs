@@ -98,3 +98,10 @@ test("an answer it can't count stops it at once", async () => {
     assert.equal(ledger.spent(), 1, "it counts at its limit");
   }
 });
+
+test("thinking that isn't shown counts while it happens, and stops the run in the middle of an answer", async () => {
+  const { run, work, ledger } = await setup(() => [{ thinking: 400 }, "Done."]);
+  assert.equal((await run.agent("one", "Go.", { work })).end, "cost limit");
+  await run.close();
+  assert.ok(ledger.spent() >= 1 && ledger.spent() < 1.2, String(ledger.spent()));
+});

@@ -31,7 +31,7 @@ const TOOLS = {
     },
     required: ["path"],
     async run({ path, offset, limit: asked }) {
-      const s = (await whole(path)).split("\n");
+      const s = (await bytes(path)).toString().split("\n");
       const from = Number.isInteger(offset) ? Math.max(1, offset) : 1;
       const limit = Number.isInteger(asked) ? Math.max(1, asked) : 2000;
       return s.slice(from - 1, from - 1 + limit).map((l, i) => `${from + i}\t${l}`).join("\n").slice(0, 30_000);
@@ -51,7 +51,7 @@ const TOOLS = {
     },
     required: ["path", "old", "new"],
     async run({ path, old, new: next, all = false }) {
-      const s = await whole(path);
+      const s = exact(await bytes(path));
       const n = old ? s.split(old).length - 1 : 0;
       if (n === 0) throw new Error("the old text isn't in the file");
       if (n > 1 && !all) throw new Error(`the old text is there ${n} times`);
@@ -60,10 +60,18 @@ const TOOLS = {
   },
 };
 
-async function whole(path) {
+async function bytes(path) {
   const r = await inBox(box, ["cat", "--", path], { keep: 20_000_000 });
   if (r.code !== 0) throw new Error(r.out.trim());
-  return r.out;
+  if (r.dropped) throw new Error("the file is over 20 MB; use the shell for it");
+  return r.stdout;
+}
+
+/// What is read to be written back has to come back byte for byte.
+function exact(b) {
+  const s = b.toString();
+  if (!Buffer.from(s).equals(b)) throw new Error("the file isn't UTF-8 text; use the shell for it");
+  return s;
 }
 
 async function save(path, content) {

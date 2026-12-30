@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test as plain } from "node:test";
@@ -177,6 +177,28 @@ test("a crash leaves no command running that could still change the work", async
   assert.equal(count(mark), 0, "gone before the agent's end is told");
   await r.close();
   assert.deepEqual(readdirSync(join(dir, "work")), []);
+});
+
+test("thinking without text counts by the service's estimate, and the estimate is kept beside the count", () => {
+  const m = new AgentMeter();
+  const say = (event) => m.event({ type: "stream_event", event });
+  say({ type: "message_start", message: { id: "x", model: "claude-opus-5-6", usage: { input_tokens: 0, output_tokens: 1 } } });
+  for (let i = 0; i < 9; i++) say({ type: "content_block_delta", delta: { type: "thinking_delta", thinking: "", estimated_tokens: 1000 } });
+  say({ type: "content_block_delta", delta: { type: "text_delta", text: "a".repeat(3000) } });
+  near(m.total(), 0.2);
+  assert.deepEqual(m.estimates(), [], "it hasn't ended");
+  say({ type: "message_delta", usage: { output_tokens: 9500 } });
+  assert.deepEqual(m.estimates(), [{ estimated: 10_000, final: 9500 }]);
+});
+
+test("the ledger's file is read when a run begins or ends, not for every line of a stream", async () => {
+  const { dir, ledger, run } = await setup();
+  const r = run("a");
+  ledger.used();
+  appendFileSync(join(dir, "ledger.jsonl"), "not JSON\n");
+  assert.equal(ledger.used(), 0);
+  writeFileSync(join(dir, "ledger.jsonl"), "");
+  await r.close();
 });
 
 test("a model without a price is refused, not counted as nothing", () => {

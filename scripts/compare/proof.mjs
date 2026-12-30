@@ -42,7 +42,9 @@ execFileSync("sh", ["-c", 'git -C "$1" archive "$2" | tar x -C "$3"', "sh", repo
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const running = (id) => execFileSync("ps", ["-eo", "args="], { encoding: "utf8" }).split("\n").filter((l) => l.includes(logs(id))).length;
 const held = [];
-const save = (more = {}) => writeFileSync(join(out, "proof.json"), JSON.stringify({ start: START, held, ...more }, null, 1));
+/// For every answer that ended, the runner's estimate of its output beside the service's count.
+const estimates = {};
+const save = (more = {}) => writeFileSync(join(out, "proof.json"), JSON.stringify({ start: START, held, estimates, ...more }, null, 1));
 function holds(what, is, seen) {
   held.push({ what, holds: Boolean(is), seen });
   console.log(is ? "holds  " : "FAILS  ", what, JSON.stringify(seen));
@@ -55,6 +57,8 @@ async function step(id, limits, body) {
   const run = new Run({ id: `proof ${id}`, ledger, logs: logs(id), ...limits });
   const seen = await body(run);
   const record = await run.close();
+  estimates[id] = run.agents.flatMap((a) => a.meter.estimates());
+  console.log("estimated and final output tokens", id, JSON.stringify(estimates[id]));
   if (record.again) {
     save({ service: record.service });
     console.log("STOPPED by the service or the account's limit:", record.service);
@@ -104,7 +108,7 @@ const four = await step("four", { limitUsd: 2, agentUsd: 0.5 }, async (run) => {
 // Claude Code's own limit for each of them is a quarter of the run's, so either may come first.
 holds("four agents at once stop at the limit, and nothing of them is left", four.ends.every((e) => e === "cost limit") && four.later === four.used && four.used <= 3 && four.left === 0, { ...four, record: undefined });
 
-const late = await step("late", { limitUsd: 1, limitMs: 60_000 }, async (run) => ({ end: (await run.agent("one", LONG, at)).end }));
+const late = await step("late", { limitUsd: 1, limitMs: 15_000 }, async (run) => ({ end: (await run.agent("one", LONG, at)).end }));
 holds("a run that takes too long stops", late.end === "time limit" && running("late") === 0, late.end);
 
 const crash = await step("crash", { limitUsd: 1, agentUsd: 0.5 }, async (run) => {

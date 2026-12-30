@@ -96,6 +96,15 @@ test("the tools read, write, edit and run in the box, and nowhere else", async (
     assert.match((await call("shell", { command: "sleep 0.2; echo ran", timeout_seconds }))[0], /^ran/);
   }
   assert.deepEqual(await call("read", { path: "a.txt", offset: "x", limit: null }), ["1\tone\n2\t2 $& two\n3\t", false]);
+  const long = `start x${"é".repeat(150_000)}`;
+  writeFileSync(join(work, "long.txt"), long);
+  await call("edit", { path: "long.txt", old: "start", new: "begun" });
+  assert.equal(readFileSync(join(work, "long.txt"), "utf8"), long.replace("start", "begun"), "no character is broken");
+  for (const [name, content] of [["big", Buffer.alloc(21_000_000, "a\n")], ["binary", Buffer.from([0x73, 0x74, 0x61, 0xff, 0xfe])]]) {
+    writeFileSync(join(work, name), content);
+    assert.equal((await call("edit", { path: name, old: "sta", new: "x" }))[1], true, name);
+    assert.ok(readFileSync(join(work, name)).equals(content), `${name} is as it was`);
+  }
   child.stdin.write("this isn't JSON\n");
   assert.equal((await call("shell", { command: "echo on" }))[1], false, "a line it can't read doesn't end it");
 });

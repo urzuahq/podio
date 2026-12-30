@@ -41,19 +41,29 @@ export class AgentMeter {
       this.answers.set(m.id, { model: m.model, usage: { ...m.usage } });
     } else if (e.type === "stream_event" && e.event.type === "content_block_delta" && this.current) {
       // The stream counts an answer's own tokens only when it ends. Until then its length stands
-      // in, at three characters to a token, so an answer that is cut off counts as well.
+      // in, at three characters to a token, so an answer that is cut off counts as well. Thinking
+      // that isn't shown comes without text, as steps of the service's own estimate.
       const a = this.answers.get(this.current);
       const d = e.event.delta;
-      a.length = (a.length ?? 0) + (d.text ?? d.thinking ?? d.partial_json ?? "").length;
-      a.usage.output_tokens = Math.max(a.usage.output_tokens ?? 0, Math.ceil(a.length / 3));
+      const length = (d.text ?? d.thinking ?? d.partial_json ?? "").length;
+      a.estimate = (a.estimate ?? 0) + Math.max(length / 3, d.estimated_tokens ?? 0);
+      a.usage.output_tokens = Math.max(a.usage.output_tokens ?? 0, Math.ceil(a.estimate));
     } else if (e.type === "stream_event" && e.event.type === "message_delta" && this.current) {
-      Object.assign(this.answers.get(this.current).usage, e.event.usage);
+      const a = this.answers.get(this.current);
+      Object.assign(a.usage, e.event.usage);
+      a.final = e.event.usage?.output_tokens;
     } else if (e.type === "assistant" && e.message.model !== "<synthetic>" && !this.answers.has(e.message.id)) {
       throw new Error("an answer came that the stream didn't count");
     } else if (e.type === "result" && typeof e.total_cost_usd === "number") {
       // Claude Code also makes small calls of its own that the stream doesn't show.
       this.extra = Math.max(this.extra, e.total_cost_usd - this.streamed());
     }
+  }
+
+  /// For every answer that ended: the output tokens estimated on the way, and the service's count.
+  estimates() {
+    const ended = [...this.answers.values()].filter((a) => a.final !== undefined);
+    return ended.map((a) => ({ estimated: Math.ceil(a.estimate ?? 0), final: a.final }));
   }
 
   streamed() {
@@ -86,15 +96,20 @@ export class Ledger {
   }
 
   constructor(file, cap, lock) {
-    Object.assign(this, { file, cap, lock, running: new Map() });
+    Object.assign(this, { file, cap, lock, running: new Map(), others: null });
   }
 
   release() {
     return new Promise((ok) => this.lock.close(ok));
   }
 
-  /// The last line of every run that this runner isn't running now.
+  /// The last line of every run that this runner isn't running now. That changes only when a run
+  /// begins or ends here, so the file isn't read again for every line of an agent's stream.
   spent() {
+    return (this.others ??= this.read());
+  }
+
+  read() {
     if (!existsSync(this.file)) return 0;
     const last = new Map();
     for (const l of readFileSync(this.file, "utf8").split("\n").filter(Boolean)) {
@@ -121,6 +136,7 @@ export class Ledger {
     const run = `${id} ${randomUUID()}`;
     this.write({ run, state: "open", usd: limit });
     this.running.set(run, { limit, used });
+    this.others = null;
     return run;
   }
 
@@ -129,6 +145,7 @@ export class Ledger {
     const { limit, used } = this.running.get(run);
     this.write({ run, state: "ended", usd: record.uncounted ? Math.max(limit, used()) : used(), ...record });
     this.running.delete(run);
+    this.others = null;
   }
 
   write(line) {

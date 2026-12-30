@@ -6,6 +6,7 @@ import { spawn } from "node:child_process";
 import { realpathSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
 
 const TOOLCHAIN = join(homedir(), ".rustup/toolchains/1.87.0-x86_64-unknown-linux-gnu");
@@ -81,28 +82,36 @@ export function tiedArgs({ launcher, place }) {
   ];
 }
 
-/// Runs `argv` in the box; its processes end with it, or at `timeoutMs`.
+/// Runs `argv` in the box; its processes end with it, or at `timeoutMs`. `out` is what it printed, up
+/// to `keep` characters; `stdout` is the bytes of its output, whole unless `dropped` isn't 0.
 export function inBox(box, argv, { stdin = "", timeoutMs = 600_000, keep = 30_000 } = {}) {
   return new Promise((resolve) => {
     const child = spawn("nice", ["bwrap", ...boxArgs(box), ...argv], { detached: true, env: { PATH: process.env.PATH } });
     let out = "";
     let dropped = 0;
     let late = false;
-    const take = (b) => {
-      const s = b.toString();
+    const bytes = [];
+    const add = (s) => {
       const room = Math.max(0, keep - out.length);
       out += s.slice(0, room);
       dropped += Math.max(0, s.length - room);
     };
-    child.stdout.on("data", take);
-    child.stderr.on("data", take);
+    // A character can be split between two pieces of a stream.
+    for (const stream of [child.stdout, child.stderr]) {
+      const text = new StringDecoder("utf8");
+      stream.on("data", (b) => {
+        if (stream === child.stdout && dropped === 0) bytes.push(b);
+        add(text.write(b));
+      });
+      stream.on("end", () => add(text.end()));
+    }
     child.stdin.on("error", () => {});
     child.stdin.end(stdin);
     const timer = setTimeout(() => {
       late = true;
       try { process.kill(-child.pid, "SIGKILL"); } catch {}
     }, timeoutMs);
-    child.on("error", (e) => { clearTimeout(timer); resolve({ code: -1, out: String(e), dropped: 0, late }); });
-    child.on("close", (code) => { clearTimeout(timer); resolve({ code, out, dropped, late }); });
+    child.on("error", (e) => { clearTimeout(timer); resolve({ code: -1, out: String(e), stdout: Buffer.alloc(0), dropped: 0, late }); });
+    child.on("close", (code) => { clearTimeout(timer); resolve({ code, out, stdout: Buffer.concat(bytes), dropped, late }); });
   });
 }
