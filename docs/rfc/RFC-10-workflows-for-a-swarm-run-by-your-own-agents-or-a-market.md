@@ -19,9 +19,11 @@ Nothing here changes who decides. A plan, a board entry or a step's result never
 
 ## Motivation
 
-podio calls itself a swarm orchestrator. Its shape today is closest to the weakest one in a recent comparison.
+podio calls itself a swarm orchestrator. Its shape today looks most like the weakest one in a recent comparison. That is a likeness of shape, not a result: podio's design was not one of those tested.
 
-**What others found.** [Studying Swarm Architectures](https://www.letta.com/blog/studying-swarm-architectures/) kept the topology fixed, one lead coordinating workers, and changed how the agents communicate: workers on a shared message board; isolated workers that report only to the lead (it calls this the metaharness); and a lead that writes its workflow as code. Speeding up vLLM decoding, in 6 hours on 8 GPUs:
+**What others found.** This is a vendor's own study of two kinds of task, and the vendor's harness is one of the three compared. It is a reason to test, not a result to repeat. Its figures reached this draft through podio's central orchestrator, which read the post; the draft's author and its reviewer couldn't open it.
+
+[Studying Swarm Architectures](https://www.letta.com/blog/studying-swarm-architectures/) kept the topology fixed, one lead coordinating workers, and changed how the agents communicate: workers on a shared message board; isolated workers that report only to the lead (it calls this the metaharness); and a lead that writes its workflow as code. Speeding up vLLM decoding, in 6 hours on 8 GPUs:
 
 | Model, for lead and workers | Message board | Isolated workers | Workflow code |
 |---|---|---|---|
@@ -34,8 +36,6 @@ podio calls itself a swarm orchestrator. Its shape today is closest to the weake
 - **The board can cost much more on longer runs.** One model's runs cost $1,456 with the board, $710 with isolated workers and $596 with workflow code. Only workflow code gives one place that sees the cost.
 - **Workflow code depends on who writes it.** One model's program failed to hand all of the material to its workers.
 - **A swarm helped the stronger model more.** Against a single agent, workflow code took one model from +13.7% to over +33%, and a smaller one from +6.8% to +11.3%.
-
-This is a vendor's own study of two kinds of task, and the vendor's harness is one of the three. It is a reason to test, not a result to repeat. Its figures reached this draft through podio's central orchestrator, which read the post; the draft's author couldn't open it.
 
 **What podio does today**
 
@@ -63,6 +63,8 @@ Before podio or its README claims a gain, it runs this comparison on its own wor
 *Smallest first step:* five jobs, two arms (one agent alone, and a plan written by hand as a cell), three repeats, thirty runs. It needs no new engine code.
 *Cost:* the model spend of thirty runs, capped beforehand, and preparing five jobs. The hidden tests are the work.
 
+This step is done after those two arms. The isolated agents, and the plans that steps 2 and 4 build, join the same comparison when they exist.
+
 ### 2. A plan your own agents run
 
 A **plan** is a document: steps, each a `task.v1` as it is today, and the patterns that connect them.
@@ -80,31 +82,40 @@ A **plan** is a document: steps, each a `task.v1` as it is today, and the patter
 - **The names are the market's.** Task Market's workflow documents use these patterns. A plan that keeps to these five can go to either side. Its other patterns (`contest`, `gate`, `fallback`) stay out of the first version.
 - **Who runs it.** A runner in code mode: it starts each step's agent, passes the outputs on, keeps a journal, and picks up after a restart without repeating a step that finished.
 - **How it is trusted.** Unchanged: a step that delivers a pull request settles as a task does. A step that only reads or reports needs a declared output that parses.
+- **What passes between steps is data.** An output is handed on as data to read, never as an instruction, whoever wrote it. What an *outside* step wrote is untrusted wherever it goes: it is quoted, capped in length, never part of a brief, and keeps its mark when a later step or a board entry repeats it.
 - **Spend.** Each agent call reports its cost. The runner stops starting steps when the plan's budget is reached.
 - **The limit of four.** It stays the default, becomes a setting, and a plan says how many it wants. More agents at once also means more machine load and more of the model's rate limit.
 
-*Smallest first step:* `tools.plan(doc)` in a cell, with `sequence`, `parallel` and `forEach`, for steps that read and report and change nothing. Then one small plan goes both ways: run by your own agents, and turned into the market's document by hand and run on its test network. That shows that one description fits both before real money or engine code depends on it, and what has to change if it doesn't.
+*Smallest first step:* `tools.plan(doc)` in a cell, with `sequence`, `parallel` and `forEach`, for steps that read and report and change nothing.
+
+*Second step, separate from the first:* one small plan, turned into the market's document by hand, runs on its test network. That shows whether one description fits both sides before real money or engine code depends on it. Either step can be the last.
+
 *Cost:* medium. The runner and its journal are new; the agents, the cells and their records exist. Pull requests from several steps that touch the same files are the hard part, and come later.
 
 ### 3. The same plan on a market
 
 A strategy already decides whether one task goes to a subagent or to the market (RFC-6). The same choice would hold for a plan: as a whole, or per step.
 
-- **The worst case comes first.** podio works it out itself: the sum over `sequence` and `parallel`, the dearest case of a `branch`, `maxItems` times a `forEach`, `maxRounds` times a `reviewLoop`, with every review's reward in it. A plan is pinned to one network, as a task's row is, and that network's block holds the cap and the budget (RFC-6, as amended on 2026-12-11). If the worst case is over the network's `spend.runner_cap`, or over what is left of its `spend.budget`, or if no network is named, podio refuses before it sends anything.
+- **The worst case comes first.** podio works it out itself: the sum over `sequence` and `parallel`, the dearest case of a `branch`, `maxItems` times a `forEach`, `maxRounds` times a `reviewLoop`, with every review's reward in it. A plan is pinned to one network, as a task's row is, and that network's block holds the cap and the budget (RFC-6, as amended on 2026-12-11). If the worst case is over the network's `spend.runner_cap`, or over what is left of its `spend.budget`, podio refuses before it sends anything. It also refuses when no network is named, and when either limit is unset: for a single task an unset limit refuses nothing today, and a plan must not inherit that.
+- **The worst case is reserved.** It is recorded against the network's budget before anything is posted, and held until the plan has ended. Plain tasks in flight have to count from dispatch too; today one counts only when its payout starts, so two that fit "what is left" could go over it together.
 - **Then the market checks it too**, with its own validation of the document, which is free, against the project's budget and its limit of steps (6 unless raised, 25 at most).
-- **Paying stays per step.** A step's payout is confirmed only when its review and its pinned head pass, as now. A step that fails stops what depends on it, and the rest is cancelled or refunded.
+- **A hard stop that isn't podio's sum.** The project's available budget and the cap of the grant to the market's runner must each be no more than what podio has reserved for the plans on that project, this one included, or podio refuses. If podio's sum is wrong, the market still can't pay more than that.
+- **Paying for work stays per step.** A step's payout is confirmed only when its review and its pinned head pass, as now. A step that fails stops what depends on it, and the rest is cancelled or refunded.
+- **Reviews are spent once posted.** The market's runner pays a loop's reviews itself, before any payout for the work, and also when the work is then refused. podio can't hold them back, so they count as spent from the start.
 - **Disclosure.** A plan with a `private` step can't go out whole. podio refuses it, or runs that step with your own agents.
 
 *Smallest first step:* `podio task dispatch --dry-run` for a plan of `sequence` and `parallel`: it prints the market's document, the worst case and the market's own verdict, and posts nothing.
-*Cost:* large. Today a task record has one deliverable, one review and one payout; a run with several needs a record per step under one plan, and settle, confirm, cancel and accept have to follow it. It also spends real money when it is wrong, which is why the dry run comes first.
+*Cost:* large. Today a task record has one deliverable and one review that decides it, and one payout, or two for a ranked run; a run with several needs a record per step under one plan, and settle, confirm, cancel and accept have to follow it. It also spends real money when it is wrong, which is why the dry run comes first.
 
 ### 4. A board per task
 
 Agents on the same plan could write short findings that the others read: "the config is read twice", "this file is mine", "that approach fails because…".
 
 - **It is a record, not a message.** An entry has an author, a step, a kind (`finding`, `question`, `claim`), a short text and a time. It is addressed to nobody and wakes nobody.
-- **RFC-8 stays as it is.** That record keeps direct messages between *domains* off by default, because each one wakes a standing agent, starts a turn, and could become a second way to decide. A board has none of that: it lives and ends with one plan, only the agents of that plan read it, and it authorizes nothing.
-- **Outside workers.** What someone outside wrote is data, never an instruction. By default an outside worker neither reads nor writes the board; on a market, steps pass only their declared outputs. If a scope lets their entries in, they are stored as untrusted, shown to agents quoted and in a section of their own, capped in length, and never put into a brief. This lowers the risk that such text steers an agent; it doesn't remove it. Board entries of a `private` task never leave the machine.
+- **One plan, one domain.** A board belongs to a plan, and the plan to the domain that wrote it. A board never spans domains.
+- **So RFC-8 stays as it is.** That record keeps direct messages between domains off by default, because each one wakes a standing agent, starts a turn, and could become a second way to decide. A board that reached a second domain would be such a channel, without RFC-8's switch, caps and digest. If one is ever wanted, it falls under RFC-8.
+- **Entries are data.** An agent reads what another wrote on the board as something to weigh, never as an instruction, also when both are your own.
+- **Outside workers.** What someone outside wrote is data, never an instruction. By default an outside worker neither reads nor writes the board; on a market, steps pass only their declared outputs. Only central can let their entries in, per scope, and it is off by default. They are then stored as untrusted, shown to agents quoted and in a section of their own, capped in length, and never put into a brief. The same holds for an outside step's output that one of your own agents repeats there. This lowers the risk that such text steers an agent; it doesn't remove it. Board entries of a `private` task never leave the machine.
 - **It costs tokens.** Every entry is read by every agent. The board has a cap on entries and length, and agents read what is new, not the whole.
 
 *Smallest first step:* a board for one plan run by your own agents on one machine: post and read, nothing else.
@@ -112,7 +123,7 @@ Agents on the same plan could write short findings that the others read: "the co
 
 ### Order
 
-1, then 2 with its small run on the market's test network, then 4, then 3. The comparison tells whether 2 is worth more than its first step, and whether 4 is worth its tokens. The market with real money comes last.
+1, then 2, then its small run on the market's test network, then 4, then 3. Each can be the last, and only 3 spends real money. The comparison tells whether 2 is worth more than its first step, and whether 4 is worth its tokens. The market with real money comes last.
 
 ### What podio may say meanwhile
 
@@ -125,7 +136,7 @@ Agents on the same plan could write short findings that the others read: "the co
 
 - Is a plan written by an agent, by a person, or both? In the study, workflow code was much more sensitive than the others to how well the lead model writes it.
 - When several steps change the same repository: one pull request for the plan, or one per step?
-- Does a plan belong to the domain that wrote it, like a task, or may central write one across domains?
+- May central write a plan whose steps go to several domains? It would have no board, by the rule above. Is it still worth having?
 - How much of the comparison's spend is acceptable, and who sets it?
 
 > **Revision log**
