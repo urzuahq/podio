@@ -25,6 +25,11 @@ The budget was checked only for a review loop at dispatch, and for every other t
 - An older podio refuses to dispatch a task whose price is reserved.
 - Confirm keeps its own check of what was paid.
 
+Before the first dispatch with real money:
+
+- This version is installed on every machine that runs podio.
+- On the test network, repeating a plain `task create` that completed answers with the same task id, and so does repeating one that timed out, if a timeout can be forced.
+
 > **Revision log**
 >
 > | Date | Change | Class |
