@@ -407,6 +407,12 @@ fn blocks(row: &Value, attempt: u64) -> Option<String> {
         ));
     }
     confirm::unpaid_in_flight(row).then(|| {
+        if row["market"]["state"] == "accepted" {
+            return format!(
+                "attempt {had} of task {id} is {state}, but the market accepted a winner for it \
+                 and pays them, so it can't be cancelled; dispatch the work under a new task id"
+            );
+        }
         format!(
             "attempt {had} of task {id} is {state}, but the market may still hold or pay its \
              reward; cancel it with `podio task cancel {id}`, or if it expired run `podio task \

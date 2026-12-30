@@ -339,12 +339,14 @@ fn a_domain_cant_free_a_price_that_may_be_out() {
     assert!(set(&web, None).is_err(), "another domain's");
     set(&api, None).unwrap();
 
-    let mut second = held(1);
-    second["reservation"]["replaced"] = row.clone();
-    set(&api, Some(second)).unwrap();
-    assert!(set(&api, None).is_err(), "the attempt before it is lost");
-    set(&api, Some(row.clone())).unwrap();
-    set(&central(), Some(with(row, "released", released))).unwrap();
+    for before in [row.clone(), with(row.clone(), "released", released)] {
+        set(&central(), Some(before.clone())).unwrap();
+        let mut second = held(1);
+        second["reservation"]["replaced"] = before.clone();
+        set(&api, Some(second)).unwrap();
+        assert!(set(&api, None).is_err(), "the attempt before it is lost");
+        set(&api, Some(before)).unwrap();
+    }
 }
 
 #[test]

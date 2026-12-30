@@ -4593,6 +4593,16 @@ fn a_repeats_plain_no_doesnt_free_what_an_earlier_try_may_have_posted() {
     let records = e.ok("central", &["task", "records"]);
     assert_eq!(records["attempts"], 0, "{records}");
 
+    fail(json!({"error": "refused", "sent": false}));
+    let o = dispatch_attempt(&e, "U-1", 2);
+    assert_eq!(o.status.code(), Some(1), "{}", line(&o));
+    let row = e.ok("central", &["task", "show", "U-1"]);
+    assert_eq!(
+        (&row["attempt"], &row["released"]["reason"]),
+        (&json!(1), &json!("not on the market")),
+        "a plain no gives the price back and the released attempt too: {row}"
+    );
+
     set("strategies.market.command", r#"["/nowhere/adapter"]"#);
     let o = dispatch_to_market(&e, "U-3", &[]);
     assert_eq!(o.status.code(), Some(1), "{}", line(&o));
@@ -4696,6 +4706,21 @@ fn a_new_attempt_waits_until_the_old_reward_is_free() {
     assert_eq!(o.status.code(), Some(1), "{said}");
     assert!(said.contains("podio task cancel F-1"), "{said}");
     assert_eq!(e.adapter_calls("dispatch").len(), 1, "nothing was posted");
+
+    let open = adapter_mock::load(&e.reviewed(), "job-F-1");
+    let mut won = open.clone();
+    won["paid"] = json!({"state": "settled", "ref": "0xhand", "to": WORKER, "amount": "1.5"});
+    adapter_mock::save(&e.reviewed(), "job-F-1", &won);
+    e.ok("central", &["task", "status", "F-1"]);
+    let o = dispatch_attempt(&e, "F-1", 2);
+    let said = String::from_utf8_lossy(&o.stderr).to_string();
+    assert_eq!(o.status.code(), Some(1), "{said}");
+    assert!(
+        said.contains("under a new task id") && !said.contains("podio task cancel"),
+        "{said}"
+    );
+    adapter_mock::save(&e.reviewed(), "job-F-1", &open);
+    e.ok("central", &["task", "status", "F-1"]);
 
     let c = e.ok("central", &["task", "cancel", "F-1"]);
     assert_eq!(c["sent"], true, "{c}");
