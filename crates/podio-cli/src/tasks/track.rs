@@ -335,6 +335,12 @@ pub(super) fn report(rows: &[Value], events: &[Event], filter: &Filter) -> Value
     }
     let mut o = Map::new();
     o.insert("attempts".into(), json!(counted));
+    let reserved: Vec<&Value> = rows
+        .iter()
+        .filter(|r| r["reservation"].is_object())
+        .map(|r| &r["id"])
+        .collect();
+    o.insert("reserved".into(), json!(reserved));
     o.insert("strategies".into(), section(strategies));
     o.insert("workers".into(), section(workers));
     o.insert("reviewers".into(), section(reviewers));

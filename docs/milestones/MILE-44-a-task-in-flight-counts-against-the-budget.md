@@ -19,10 +19,10 @@ The budget was checked only for a review loop at dispatch, and for every other t
 
 - A second task that doesn't fit beside the first is refused before anything is posted, with `over_budget`, in a dry run too.
 - The price is reserved in the store write that finds room for it, before anything is posted, so of several dispatches at the same moment, from any thread, no more go out than fit. Only the machine with the scope's store can dispatch.
-- A reservation is freed when the task is cancelled or expired, or when every try to post it surely posted nothing. When podio can't tell, it stays, and the same dispatch run again sends the exact first request to settle it. Central can release one that can't be settled so.
+- A reservation is freed when the task is cancelled or expired, or when its only try surely posted nothing. The store holds a domain to that. When podio can't tell, it stays, and the same dispatch run again sends the exact first request to settle it. Central can release one that can't be settled so.
 - A new attempt is refused while the market may still pay the old one, a failed task can be cancelled, and what earlier attempts cost still counts.
 - Where rewards are real money, or podio can't tell (an adapter names no network), a strategy without a budget is refused.
-- An older podio refuses to dispatch a task whose price is reserved.
+- An older podio refuses to dispatch a task whose price is reserved. It can't settle the reservation or count its price, so nobody goes back to one while `podio task records` lists any under `reserved`.
 - Confirm keeps its own check of what was paid.
 
 Before the first dispatch with real money:

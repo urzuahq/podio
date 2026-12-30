@@ -4429,7 +4429,8 @@ fn a_reservation_is_freed_only_by_a_plain_no_or_the_markets_word() {
     );
     let records = e.ok("central", &["task", "records"]);
     assert_eq!(
-        records["attempts"], 0,
+        (&records["attempts"], &records["reserved"]),
+        (&json!(0), &json!(["U-1"])),
         "a reservation is no dispatch yet: {records}"
     );
 

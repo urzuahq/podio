@@ -587,10 +587,10 @@
         "class": {"type": "string", "minLength": 1},
         "reservation": {
           "type": "object",
-          "required": ["request", "unknown"],
+          "required": ["request", "tries"],
           "properties": {
             "request": {"type": "object"},
-            "unknown": {"type": "integer", "minimum": 1},
+            "tries": {"type": "integer", "minimum": 1},
             "file": {"type": ["string", "null"]},
             "replaced": {"type": "object"}
           },

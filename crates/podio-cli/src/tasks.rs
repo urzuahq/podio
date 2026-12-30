@@ -570,7 +570,7 @@ fn posted_row(mut row: Value, reply: &Value) -> Value {
 }
 
 /// Posts what the reservation `row` holds, exactly as it was first sent, and settles it. `row`
-/// already counts this try among those whose end is unknown.
+/// already counts this try.
 fn post_reserved(
     ctx: &Ctx,
     provider: &strategy::Provider,
@@ -591,15 +591,13 @@ fn post_reserved(
             if never_posted(&r) {
                 let settled = crate::records::write(ctx, |st, _| {
                     let Some(now) = st
-                        .get_mut(Collection::Tasks, id)
+                        .get(Collection::Tasks, id)
                         .filter(|n| is_reserved(n) && same(n))
                     else {
                         return Ok(false);
                     };
-                    // Every other try whose end is unknown may still have posted it.
-                    let unknown = now["reservation"]["unknown"].as_u64().unwrap_or(1);
-                    if unknown > 1 {
-                        now["reservation"]["unknown"] = json!(unknown - 1);
+                    // Any other try may still have posted it.
+                    if now["reservation"]["tries"] != 1 {
                         return Ok(true);
                     }
                     let before = now["reservation"]["replaced"].clone();
@@ -781,8 +779,8 @@ fn dispatch(
                 let Some(row) = st.get_mut(Collection::Tasks, &task.id).filter(|r| again(r)) else {
                     return refuse("the reservation was settled meanwhile; run the dispatch again");
                 };
-                let unknown = row["reservation"]["unknown"].as_u64().unwrap_or(1);
-                row["reservation"]["unknown"] = json!(unknown + 1);
+                let tries = row["reservation"]["tries"].as_u64().unwrap_or(1);
+                row["reservation"]["tries"] = json!(tries + 1);
                 Ok(row.clone())
             })?;
             dispatched(&post_reserved(ctx, provider, &strategy, &row)?, &strategy);
@@ -1014,7 +1012,7 @@ fn dispatch(
         .then(|| std::path::absolute(file).ok())
         .flatten();
     hold["reservation"] = json!({
-        "request": request, "unknown": 1, "file": from.map(|f| f.display().to_string()),
+        "request": request, "tries": 1, "file": from.map(|f| f.display().to_string()),
     });
     let mut no_room = None;
     let held = crate::records::write(ctx, |st, _| {

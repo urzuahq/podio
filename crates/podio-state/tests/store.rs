@@ -257,17 +257,22 @@ fn version_keeps_rising_when_another_engine_only_logs_events() {
 }
 
 #[test]
-fn a_domain_gives_back_only_a_reservation_nothing_posted_and_never_releases_one() {
+fn a_domain_cant_free_a_price_that_may_be_out() {
     let t = Tmp::new();
     let mut s = t.open();
     let api = Actor::Domain("api".into());
     let web = Actor::Domain("web".into());
-    let row = |unknown: Option<u64>| {
-        let mut r = json!({"id": "T-1", "attempt": 1, "domain": "api", "executor": "market",
-            "state": "dispatched", "dispatched_at": "2026-12-30T00:00:00+00:00"});
-        if let Some(n) = unknown {
-            r["reservation"] = json!({"request": {}, "unknown": n});
-        }
+    let cost = |n: u64| json!({"attempt": n, "strategy": "market", "network": null, "cost": "1.5", "currency": "USDC"});
+    let row = json!({"id": "T-1", "attempt": 2, "domain": "api", "executor": "market",
+        "state": "dispatched", "dispatched_at": "2026-12-30T00:00:00+00:00",
+        "reward": {"amount": "1.5", "currency": "USDC"}, "earlier": [cost(1)]});
+    let held = |tries: u64| {
+        let mut r = row.clone();
+        r["reservation"] = json!({"request": {"task": {}}, "tries": tries});
+        r
+    };
+    let with = |mut r: Value, k: &str, v: Value| {
+        r[k] = v;
         r
     };
     let mut set = |who: &Actor, to: Option<Value>| {
@@ -277,26 +282,69 @@ fn a_domain_gives_back_only_a_reservation_nothing_posted_and_never_releases_one(
             Ok(())
         })
     };
-    for kept in [None, Some(2)] {
-        set(&api, Some(row(kept))).unwrap();
-        assert!(
-            set(&api, None).is_err(),
-            "{kept:?}: a task that may be posted"
-        );
+    let released = json!({"by": "domain/api", "at": "2026-12-30T00:00:00+00:00", "reason": "x"});
+    let posted = with(row.clone(), "handle", json!("0x1"));
+
+    set(&api, Some(held(1))).unwrap();
+    set(&api, Some(held(2))).unwrap();
+    let mut other_request = held(2);
+    other_request["reservation"]["request"] = json!({"task": {"id": "x"}});
+    for (why, to) in [
+        ("removed with two tries on it", None),
+        ("tries counted down", Some(held(1))),
+        ("the reservation dropped, nothing posted", Some(row.clone())),
+        ("another request", Some(other_request)),
+        (
+            "ended by hand",
+            Some(with(held(2), "state", json!("cancelled"))),
+        ),
+        (
+            "ended by hand, reservation dropped",
+            Some(with(posted.clone(), "state", json!("cancelled"))),
+        ),
+        (
+            "a lower price",
+            Some(with(
+                posted.clone(),
+                "reward",
+                json!({"amount": "0.1", "currency": "USDC"}),
+            )),
+        ),
+        (
+            "released",
+            Some(with(row.clone(), "released", released.clone())),
+        ),
+        (
+            "earlier costs dropped",
+            Some(with(posted.clone(), "earlier", json!([]))),
+        ),
+    ] {
+        assert!(set(&api, to).is_err(), "{why}");
     }
-    set(&api, Some(row(Some(1)))).unwrap();
+    set(&api, Some(posted.clone())).unwrap();
+    for (why, to) in [
+        ("a posted task removed", None),
+        (
+            "earlier costs dropped after the post",
+            Some(with(posted.clone(), "earlier", json!([]))),
+        ),
+    ] {
+        assert!(set(&api, to).is_err(), "{why}");
+    }
+    let more = json!([cost(1), cost(2)]);
+    set(&api, Some(with(posted, "earlier", more))).unwrap();
+
+    set(&central(), None).unwrap();
+    set(&api, Some(held(1))).unwrap();
     assert!(set(&web, None).is_err(), "another domain's");
-    let mut released = row(None);
-    released["released"] =
-        json!({"by": "domain/api", "at": "2026-12-30T00:00:00+00:00", "reason": "x"});
-    assert!(
-        set(&api, Some(released.clone())).is_err(),
-        "a domain's release"
-    );
     set(&api, None).unwrap();
-    set(&api, Some(row(Some(1)))).unwrap();
-    set(&central(), Some(released)).unwrap();
-    set(&api, Some(row(None))).unwrap();
+
+    let mut second = held(1);
+    second["reservation"]["replaced"] = row.clone();
+    set(&api, Some(second)).unwrap();
+    assert!(set(&api, None).is_err(), "the attempt before it is lost");
+    set(&api, Some(row.clone())).unwrap();
+    set(&central(), Some(with(row, "released", released))).unwrap();
 }
 
 #[test]
