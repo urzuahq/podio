@@ -13,7 +13,7 @@ The jobs are pull requests of podio's that are merged already. A run starts from
 **Which can be drawn:** pull requests merged from 23 to 30 December 2026 (UTC) that
 
 - have an independent review in podio's log. One agent wrote each, so the first review says how one agent did;
-- add at least 50 lines of Rust and change the Rust integration tests, with at most 1,500 lines of both together;
+- add at least 50 lines of Rust outside the tests and change the Rust integration tests, with at most 1,500 lines of both together;
 - can be tested without a browser.
 
 | Pull request | Starts from | Rust + test lines added | First review |
@@ -32,9 +32,30 @@ The jobs are pull requests of podio's that are merged already. A run starts from
 | #284 Read times strictly | `1b8bdd9` | 161 + 48 | clean |
 | #285 podio install sets up a new machine | `6133377` | 155 + 324 | clean |
 
-Left out: #261 (208 + 77) needs a browser, #262 (2,046 + 1,745) is too large to repeat, and #264, #265 and #281 have no review in the log. The others in that week change no Rust integration tests or add fewer than 50 lines of Rust.
+Left out: #261 (208 + 77) needs a browser, #262 (2,046 + 1,745) is too large to repeat, and #264, #265 and #281 have no review in the log. Fifteen earlier ones, #150 and fourteen from #237 to #260, fit the limits too and have none either: the log's first review of a podio pull request is #261's. The rest change no Rust integration tests or add fewer than 50 lines of Rust outside them.
 
-**The draw:** three of the five with faults and two of the eight clean ones. In each group, those with the lowest SHA-256 of `<commit>:<pull request number>`, where `<commit>` is the full hash of the commit on `main` that merges this document. Nobody can know or choose that hash beforehand. The result goes into this document in the next change to it, with every hash.
+**The draw:** three of the five with faults and two of the eight clean ones. In each group, those with the lowest SHA-256 of `<commit>:<pull request number>`. The commit is the first squash commit of #294, which merged these rules, as GitHub made and signed it: `36b921a2a7d753852ab31213ab5ee28f8b919363`. Nobody could know that hash before the merge, and no later merge or revert changes the draw.
+
+| With faults | SHA-256 begins | |
+|---|---|---|
+| #266 | `7a2d246752ac57fb` | **drawn** |
+| #292 | `9dc900941b798473` | **drawn** |
+| #290 | `ae4e5496fd8c5b70` | **drawn** |
+| #271 | `c404ed7f7f6dbd74` |  |
+| #293 | `dbf0f6c4364e9b04` |  |
+
+| Clean | SHA-256 begins | |
+|---|---|---|
+| #283 | `2cb942f020851bf3` | **drawn** |
+| #268 | `2df6dbfad9aaa973` | **drawn** |
+| #285 | `6c50efc4cef0ea50` |  |
+| #276 | `b12706e809b6bc2b` |  |
+| #282 | `bedeb884bedaea2b` |  |
+| #284 | `d3f77220209da4f0` |  |
+| #274 | `d6ea1520f157af1f` |  |
+| #269 | `dbe43c16e5724bed` |  |
+
+**The jobs are #266, #290, #292, #268 and #283.** #292 continues #290's work, so the two aren't independent of each other. The draw stands all the same.
 
 **What this favours.** Three jobs of five are ones where one agent fell short; among the candidates it is five of thirteen. That leaves a plan more room to gain than an ordinary week would. So the result is given per job, and the two kinds are never averaged into one number.
 
@@ -57,6 +78,8 @@ Left out: #261 (208 + 77) needs a browser, #262 (2,046 + 1,745) is too large to 
   3. A fresh agent gets the brief and the change, and lists faults.
   4. The builder fixes them. Steps 3 and 4 run at most twice.
 
+The plan's own words can still carry general advice shaped by faults its writer knows. So an agent writes them that gets only this section and the brief of a job outside the thirteen. The second agent that checks the briefs then compares them with the known faults and names every hint, and those come out. This plan contains a review, and three of the jobs were drawn because a review had found faults: that is fair to test, but the result is about *this* plan, not about plans in general.
+
 The plan may be tried out and changed on other jobs, never on any of the thirteen above. It is committed before the first run.
 
 ## Limits and how they are held
@@ -64,12 +87,13 @@ The plan may be tried out and changed on other jobs, never on any of the thirtee
 - **$10 for each run,** at list prices, for all its agents together. `tools.agent` can't hold that: it learns an agent's cost only when the agent ends. So a small runner, written for this and used by both arms, starts the agents, reads the tokens of every answer as it comes, adds them up over the run, and stops all of the run's agents when the sum reaches $10. What a stopped agent used counts, up to its last complete answer. The answers in progress at that moment can go past the limit by a little: the real sum is published, and the rule below takes it as $10.
 - **Two hours for each run.** A run that reaches either limit is stopped and graded as it stands.
 - **At most two runs at a time,** so that they don't stop other work.
-- **The runner is proven first,** on a job that isn't among the thirteen: with a low limit it has to stop four agents that work at the same time, a run that takes too long and an agent that crashes, and its sum has to agree with what Claude Code reports. The maintainer is asked for the spending cap only after that.
+- **The runner is proven first,** on a job that isn't among the thirteen: with a low limit it has to stop four agents that work at the same time, a run that takes too long and an agent that crashes, and its sum has to agree with what Claude Code reports. It also has to show, by trying, that an agent it starts can't read podio's history, its store, earlier sessions or another checkout on that machine, and can't reach the network except the model. The proof may use $10 altogether, held by the runner itself and by a limit on each agent it starts, and what it used is published. The maintainer is asked for the spending cap only after that.
+- **The total is held as well.** The runner adds up everything: every run, the partial ones that are started again, the answers in progress at a stop, the proof, and any trial after it. It starts no run that could take the sum past the maintainer's cap, and stops all agents when the sum reaches it.
 
 ## How a run is graded
 
 - **Hidden tests** check behaviour through the command or the page's API. The merged tests are the source; those that only check wording the brief doesn't give are left out or loosened. For the jobs with faults, each fault a review found and a program can check becomes a test. They must fail on the starting commit and pass on the merged one.
-- **Existing tests count too.** Each existing test that passes on both the starting and the merged commit, and fails after the run, takes one off the run's number of hidden tests passed, down to zero.
+- **Existing tests count too:** the integration tests, with their files put back first as they were at the starting commit, since an agent can change or delete a test. Only those count that pass five times in a row on the starting commit and on the merged one. Each of them that fails after the run takes one off the run's number of hidden tests passed, down to zero.
 - **A result that doesn't compile** has passed no test.
 - **Recorded:** tests passed and broken, cost, wall time, tokens, how it ended, and any question asked.
 
@@ -86,7 +110,7 @@ For each job, with three runs in each arm:
 - **More for more money** if every run of one arm passes more tests than every run of the other, and costs aren't as above. It is reported as that, and not as better.
 - **No difference shown** in every other case.
 
-**What podio may say.** Only "better on N of these five jobs", with all five named and the runs linked. If there were no difference at all, three runs would all beat three others by chance once in twenty for each job, so one job in five says little. Three repeats can show a large difference and not a small one. The result holds for this model and these jobs; another model needs its own runs.
+**What podio may say.** Only "this plan was better on N of these five jobs", with all five named and the runs linked, and only from two jobs on. If there were no difference at all, three runs would all beat three others by chance 1 time in 20 for a given arm and 1 in 10 for either. Over five jobs the plan would then come out better on at least one about 23% of the time, and on at least two about 2%. One job of five is reported and claims nothing. Three repeats can show a large difference and not a small one. The result holds for this model and these jobs; another model needs its own runs.
 
 Every run is published, the stopped and failed ones too, and also if one agent wins.
 
@@ -98,7 +122,7 @@ From the tokens of twenty earlier sessions in which one Opus agent worked on one
 |---|---|---|
 | Middle of the twenty | about $4 | about $130 |
 | Dearest quarter, which these jobs are closer to | $6.50 to $12, stopped at $10 | $200 to $300 |
-| Most it can be | $10 and the last answers in progress | about $300 |
+| Most it can be | $10 and the last answers in progress | the maintainer's cap |
 
 These are prices per token, used as a common measure. If the runs go through a Claude plan rather than an API key, no such bill comes; they use up the plan's limits instead, which other work shares.
 
@@ -106,7 +130,7 @@ Nothing is known yet about what a plan costs here; the limit for each run holds 
 
 ## Before the first run
 
-In this order: this document is merged; the draw is made; the runner is proven; the maintainer sets the spending cap. Then, each frozen by a commit: the briefs, the hidden tests with proof that they fail before and pass after, the plan, the version of Claude Code, and the seed.
+In this order: the rules are merged and the draw is made (done); the runner is proven; the maintainer sets the spending cap. Then, each frozen by a commit: the briefs, the hidden tests with proof that they fail before and pass after, the plan, the version of Claude Code, and the seed.
 
 ## Changes after the first run
 
