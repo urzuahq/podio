@@ -29,7 +29,7 @@ Before the first dispatch with real money:
 
 - A write is repeated only within 7 days of its first try, or a shorter time if the market names one, and only looked for after that.
 - This version is installed on every machine that runs podio.
-- On the test network, with the installed podio, a plain task and a project run whose answers were lost each settle to the one task or run the market made.
+- On the test network, with the installed podio, a plain task and a project run whose answers were lost each settle to the one task or run the market made. Done on 2026-12-30 with 75dfa99 on tempo-testnet: a plain task, and a run whose `workflow create` and one whose `workflow run` answer was lost.
 
 > **Revision log**
 >
