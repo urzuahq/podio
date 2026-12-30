@@ -1,8 +1,10 @@
 ---
 Stable-Id: 01MB3M9VFJ13X7DRH3QRR5G6PJ
-Status: Draft
+Status: Accepted
 Date: 2026-12-30
+Accepted: 2026-12-30
 Author: beauwilliams
+Deciders: beauwilliams
 ---
 # 10 — Workflows for a swarm, run by your own agents or a market
 
