@@ -449,6 +449,29 @@ fn meta(ctx: &Ctx) -> Result<Map<String, Value>, String> {
         .meta)
 }
 
+/// The scope's turn to dispatch, held for as long as the file it returns is open.
+fn dispatch_turn(ctx: &Ctx) -> Result<std::fs::File, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+    let mut path = ctx.store_path()?.into_os_string();
+    path.push(".dispatch.lock");
+    let path = std::path::PathBuf::from(path);
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    // SAFETY: flock on a descriptor this function owns; no memory is touched.
+    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        let e = std::io::Error::last_os_error();
+        return Err(format!("{}: {e}; nothing was posted", path.display()));
+    }
+    Ok(f)
+}
+
 fn dispatch(
     file: &Path,
     named: Option<&str>,
@@ -522,34 +545,55 @@ fn dispatch(
         }
         _ => None,
     };
-    if let (Some((n, rewards, entries)), true) = (rounds, ctx.store_path()?.exists()) {
+    // Held until the row is written, so that two dispatches can't both fit what is left.
+    let _turn = if !dry_run && confirm::has_budget(&meta, &strategy)? {
+        Some(dispatch_turn(ctx)?)
+    } else {
+        None
+    };
+    if ctx.store_path()?.exists() && (rounds.is_some() || task.reward.is_some()) {
         let st = ctx.open_read_only()?.read().map_err(|e| e.to_string())?;
-        let mut review_loop = json!({"max_rounds": n, "rewards": rewards});
-        if let Some(e) = entries {
-            review_loop["ranked"] = json!({"entries": e});
-        }
-        let priced = json!({
-            "project": 1, "review_loop": review_loop,
-            "reward": task.reward.as_ref().map(|r| json!({"amount": r.amount, "currency": r.currency})),
-            "review_reward": match provider {
-                strategy::Provider::TaskMarket(tm) => json!(tm.review_reward),
-                strategy::Provider::Command(_) => Value::Null,
-            },
+        let review_loop = rounds.map(|(n, rewards, entries)| {
+            let mut l = json!({"max_rounds": n, "rewards": rewards});
+            if let Some(e) = entries {
+                l["ranked"] = json!({"entries": e});
+            }
+            l
         });
-        if let Err((reason, message, detail)) =
-            confirm::loop_fits(&st, &task.id, &strategy, &priced)
-        {
+        let (project, review_reward) = match provider {
+            strategy::Provider::TaskMarket(tm) if tm.project.is_some() => {
+                (json!(tm.project), json!(tm.review_reward))
+            }
+            _ => (Value::Null, Value::Null),
+        };
+        let priced = json!({
+            "project": project, "review_loop": review_loop, "review_reward": review_reward,
+            "reward": task.reward.as_ref().map(|r| json!({"amount": r.amount, "currency": r.currency})),
+        });
+        // A single task's cap is the provider's check, which also prices what it adds.
+        let fits = confirm::dispatch_fits(&st, &task.id, &strategy, &priced).or_else(|e| {
+            if rounds.is_none() && e.0 != confirm::OVER_BUDGET {
+                Ok(())
+            } else {
+                Err(e)
+            }
+        });
+        if let Err((reason, message, detail)) = fits {
             let mut detail = if detail.is_object() {
                 detail
             } else {
                 json!({})
             };
             detail["reason"] = json!(reason);
-            detail["review_rounds"] = json!(n);
+            let what = match rounds {
+                Some((n, _, _)) => {
+                    detail["review_rounds"] = json!(n);
+                    format!("the worst case of {n} review rounds")
+                }
+                None => "the task".into(),
+            };
             let r = Refusal {
-                message: format!(
-                    "the worst case of {n} review rounds doesn't fit: {message}; nothing was posted"
-                ),
+                message: format!("{what} doesn't fit: {message}; nothing was posted"),
                 detail,
             };
             if !dry_run {

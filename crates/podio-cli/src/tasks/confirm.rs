@@ -473,9 +473,30 @@ fn within_spend(st: &State, id: &str, s: &Strategy, p: &Pinned) -> Result<(), Re
     spend_fits(st, id, s, &p.amount, &p.currency, None)
 }
 
-/// The budget check for a review loop about to be dispatched, priced as its row will be: the
-/// reward and every round's review, on top of what the strategy has already committed.
-pub(super) fn loop_fits(
+/// Whether the market may still hold or pay a row's reward: from its dispatch until the market
+/// says it expired or was cancelled, whatever podio made of the work.
+fn in_flight(row: &Value) -> bool {
+    match text(&row["market"], "state") {
+        "expired" | "cancelled" => false,
+        "cancel_pending" => true,
+        _ => text(row, "state") != "cancelled",
+    }
+}
+
+/// Whether the strategy has a budget on its network, which a dispatch must then fit.
+pub(super) fn has_budget(meta: &Map<String, Value>, s: &Strategy) -> Result<bool, String> {
+    let network = match &s.provider {
+        Some(super::strategy::Provider::TaskMarket(tm)) => Some(tm.network.as_str()),
+        _ => None,
+    };
+    let v = super::strategy::per_network(meta, &s.name, network, "spend.budget")?;
+    Ok(!v.is_null())
+}
+
+/// The budget check for a task about to be dispatched, priced as its row will be: the reward and
+/// every round's review, on top of what the strategy has committed and what its tasks in flight
+/// may still cost.
+pub(super) fn dispatch_fits(
     st: &State,
     id: &str,
     s: &Strategy,
@@ -602,8 +623,8 @@ fn spend_fits(
     for row in st.list(Collection::Tasks) {
         // A loop's reviews are paid by the market's runner before any work payout starts.
         let looped = !row["review_loop"].is_null() && !row["project"].is_null();
-        if text(row, "id") == id || text(row, "executor") != strategy || !(committed(row) || looped)
-        {
+        let held = committed(row) || looped || (planned.is_some() && in_flight(row));
+        if text(row, "id") == id || text(row, "executor") != strategy || !held {
             continue;
         }
         if text(&row["reward"], "currency") != p.1 {
@@ -671,9 +692,10 @@ fn spend_fits(
         return Err(Refusal::new(
             OVER_BUDGET,
             format!(
-                "{} {} already spent under {strategy}{}, plus this reward of {}{with_review}, is over {} of {}",
+                "{} {} already spent{} under {strategy}{}, plus this reward of {}{with_review}, is over {} of {}",
                 shown(spent),
                 p.1,
+                if planned.is_some() { " or held by tasks in flight" } else { "" },
                 network.map(|n| format!(" on {n}")).unwrap_or_default(),
                 p.0,
                 key_of("spend.budget"),

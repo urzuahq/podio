@@ -80,7 +80,7 @@ Every number the engine uses is a key with a default. A key is read from **repo 
 | `strategies.<name>.networks.<network>.appeal_window` | `hours` | `unset` | `scope` | hours after the evaluator's verdict before it can be finalized and paid, for each task posted on this network; needs evaluator; unset is the market's default, 24h |
 | `strategies.<name>.networks.<network>.review_reward` | `amount` | `unset` | `scope` | what the review step of a project workflow on this network pays its reviewer, from the project budget |
 | `strategies.<name>.networks.<network>.spend.runner_cap` | `amount` | `unset` | `scope` | the largest reward one task dispatched on this network may carry; unset refuses none |
-| `strategies.<name>.networks.<network>.spend.budget` | `amount` | `unset` | `scope` | the most podio confirms in payouts under this strategy on this network, all its tasks together; unset refuses none |
+| `strategies.<name>.networks.<network>.spend.budget` | `amount` | `unset` | `scope` | the most this strategy's tasks on this network may cost together: a dispatch counts those in flight, a confirm the payouts; unset refuses none |
 | `strategies.<name>.duration` | `duration` | `72h` | `scope` | how long a posted task stays open when the task names no deadline |
 | `strategies.<name>.timeout` | `integer` | `300` | `scope` | seconds one adapter call may run |
 | `strategies.<name>.spend.runner_cap` | `amount` | `unset` | `scope` | the largest reward one dispatched task may carry; unset refuses none; deprecated for a taskmarket strategy, read as its network's block |
@@ -92,7 +92,7 @@ Every number the engine uses is a key with a default. A key is read from **repo 
 | `strategies.<name>.review_loop.reject_fee_bps` | `integer` | `2000` | `scope` | the share of the reward, in basis points, a delivery the loop rejects pays its worker |
 | `strategies.<name>.entries` | `integer` | `unset` | `scope` | the competing entries a ranked project run asks for: a bounty a ranking review ranks, whose rank-1 entrant is hired to build its entry through the review loop; unset runs no ranking; needs review_loop.max_rounds of 1 or more |
 | `strategies.<name>.entries_hours` | `integer` | `1` | `scope` | whole hours a ranked run's entries step stays open; the ranking review opens when it closes |
-| `strategies.<name>.spend.budget` | `amount` | `unset` | `scope` | the most podio confirms in payouts under this strategy, all tasks together; unset refuses none; deprecated for a taskmarket strategy, read as its network's block |
+| `strategies.<name>.spend.budget` | `amount` | `unset` | `scope` | the most this strategy's tasks may cost together: a dispatch counts those in flight, a confirm the payouts; unset refuses none; deprecated for a taskmarket strategy, read as its network's block |
 | `strategies.<name>.payout` | `enum` | `confirm` | `scope` | confirm: the market pays only when podio task confirm does; auto: the market pays on its own and confirm verifies |
 | `hosts.connect_timeout` | `duration` | `6s` | `scope` | how long ssh waits to connect to a host |
 | `hosts.probe_timeout` | `duration` | `25s` | `scope` | how long one host's health probe may run |

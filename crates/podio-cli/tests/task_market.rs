@@ -368,6 +368,14 @@ fn main() {
             exhausted_rounds_refund_through_the_refund_checks,
         ),
         (
+            "a_second_task_that_doesnt_fit_beside_the_first_is_never_posted",
+            a_second_task_that_doesnt_fit_beside_the_first_is_never_posted,
+        ),
+        (
+            "two_dispatches_at_once_never_pass_the_budget_together",
+            two_dispatches_at_once_never_pass_the_budget_together,
+        ),
+        (
             "a_loops_worst_case_over_budget_or_cap_is_refused",
             a_loops_worst_case_over_budget_or_cap_is_refused,
         ),
@@ -2929,14 +2937,14 @@ fn each_network_has_its_own_budget_and_keeps_its_tasks() {
         "confirm runs on the row's network"
     );
 
-    let (run, sub) = panel_run(&e, "P-3");
-    panel_settles(&e, "P-3", &run, &sub);
-    let x = e.refusal(&["task", "confirm", "P-3"]);
+    let before = e.calls().len();
+    let x = line(&dispatch_wf(&e, "P-3", &json!({})));
     assert_eq!(x["reason"], "over_budget", "{x}");
     assert!(
         x["error"].as_str().unwrap().contains("on tempo-testnet"),
         "{x}"
     );
+    assert_eq!(e.calls().len(), before, "nothing reached the market");
 }
 
 fn civil(z: i64) -> (i64, u32, u32) {
@@ -4233,12 +4241,13 @@ fn every_refusal_sends_nothing_to_the_market() {
         &["config", "set", "strategies.market.spend.runner_cap", "100"],
     );
 
+    // Set once both are out: a dispatch wouldn't let the second go.
+    e.reviewed_task("T-B1", |_| {});
+    e.reviewed_task("T-B2", |_| {});
     e.ok(
         "central",
         &["config", "set", "strategies.market.spend.budget", "2"],
     );
-    e.reviewed_task("T-B1", |_| {});
-    e.reviewed_task("T-B2", |_| {});
     e.ok("central", &["task", "confirm", "T-B1"]);
     assert_eq!(e.adapter_calls("confirm").len(), 1, "T-B1 was paid");
     let r = e.refusal(&["task", "confirm", "T-B2"]);
@@ -4269,6 +4278,78 @@ fn every_refusal_sends_nothing_to_the_market() {
         ],
         "each refusal is a task.refused event"
     );
+}
+
+fn dispatch_to_market(e: &Env, id: &str, more: &[&str]) -> Output {
+    let file = e.task_file(id, &json!({}));
+    let mut args = vec![
+        "task",
+        "dispatch",
+        &file,
+        "--strategy",
+        "market",
+        "--domain",
+        "api",
+    ];
+    args.extend(more);
+    e.run("central", &args)
+}
+
+fn a_second_task_that_doesnt_fit_beside_the_first_is_never_posted() {
+    let e = Env::new("budget-in-flight");
+    e.use_reviewed_market();
+    let budget = |v| {
+        e.ok(
+            "central",
+            &["config", "set", "strategies.market.spend.budget", v],
+        )
+    };
+    budget("2");
+    let first = dispatch_to_market(&e, "T-1", &[]);
+    assert_eq!(first.status.code(), Some(0), "{}", line(&first));
+    for more in [&["--dry-run"][..], &[]] {
+        let x = line(&dispatch_to_market(&e, "T-2", more));
+        assert_eq!(
+            (&x["reason"], &x["sent"], &x["detail"]["spent"]),
+            (&json!("over_budget"), &json!(false), &json!("1.5")),
+            "{x}"
+        );
+    }
+    assert_eq!(e.adapter_calls("dispatch").len(), 1, "T-2 sent nothing");
+    let refused = e.refused_events();
+    assert_eq!(refused.len(), 1, "a dry run logs nothing: {refused:?}");
+    assert_eq!(refused[0]["key"], "T-2", "{refused:?}");
+
+    e.ok("central", &["task", "cancel", "T-1"]);
+    let second = dispatch_to_market(&e, "T-2", &[]);
+    assert_eq!(
+        second.status.code(),
+        Some(0),
+        "a cancelled task holds nothing: {}",
+        line(&second)
+    );
+}
+
+fn two_dispatches_at_once_never_pass_the_budget_together() {
+    let e = Env::new("budget-race");
+    e.use_reviewed_market();
+    e.ok(
+        "central",
+        &["config", "set", "strategies.market.spend.budget", "2"],
+    );
+    let codes: Vec<Option<i32>> = std::thread::scope(|s| {
+        let all: Vec<_> = ["R-1", "R-2", "R-3", "R-4"]
+            .map(|id| s.spawn(|| dispatch_to_market(&e, id, &[]).status.code()))
+            .into_iter()
+            .collect();
+        all.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    assert_eq!(
+        codes.iter().filter(|c| **c == Some(0)).count(),
+        1,
+        "{codes:?}"
+    );
+    assert_eq!(e.adapter_calls("dispatch").len(), 1, "one was posted");
 }
 
 fn a_payout_that_does_not_match_the_review_is_recorded_loudly() {
@@ -6228,11 +6309,12 @@ fn a_malformed_recommendation_casts_no_vote() {
 fn the_review_reward_counts_against_the_budget() {
     let e = Env::new("panel-budget");
     use_panel(&e, "2");
+    // Set once it is out: a dispatch counts the review's reward too.
+    let (run, sub) = panel_run(&e, "P-G");
     e.ok(
         "central",
         &["config", "set", "strategies.wf.spend.budget", "1.6"],
     );
-    let (run, sub) = panel_run(&e, "P-G");
     panel_delivers(
         &e,
         &run,
@@ -8563,12 +8645,13 @@ fn accept_refused_at_settle_records_and_pays_nothing() {
 fn accept_refused_at_confirm_keeps_the_settlement_and_pays_nothing() {
     let e = Env::new("accept-budget");
     e.use_reviewed_market();
+    // Set once both are out: a dispatch wouldn't let the second go.
+    approved_on_market(&e, "AB1", |_| {});
+    approved_on_market(&e, "AB2", |_| {});
     e.ok(
         "central",
         &["config", "set", "strategies.market.spend.budget", "2"],
     );
-    approved_on_market(&e, "AB1", |_| {});
-    approved_on_market(&e, "AB2", |_| {});
     let o = e.run("central", &["task", "accept", "AB1", "--pr", "Example/App"]);
     assert_eq!(o.status.code(), Some(0), "{}", line(&o));
     let x = line(&o);
