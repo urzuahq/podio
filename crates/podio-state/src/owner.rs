@@ -444,6 +444,13 @@ fn task(before: Option<&Value>, after: Option<&Value>) -> bool {
     if a.get("found").is_some() && !same(before, after, "found") {
         return false;
     }
+    // What a reservation puts back later is the row it replaces now, and no other.
+    if held.is_none()
+        && a.get("reservation")
+            .is_some_and(|r| r.get("replaced") != before)
+    {
+        return false;
+    }
     let Some(b) = before else {
         return true;
     };

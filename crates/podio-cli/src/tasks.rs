@@ -127,7 +127,8 @@ pub(crate) enum Cmd {
     Cancel { id: String },
     /// Record the market's id of a task that podio posted and can't find itself, for a dispatch
     /// that ended without an answer. Only central can. podio reads it from the market first, and
-    /// checks who posted it, its reward and podio's mark.
+    /// checks who posted it, its reward and podio's mark. podio knows only this scope's tasks: with
+    /// `--reason`, make sure that the task isn't another scope's.
     Found {
         id: String,
         /// The task's id on the market, or the run's for a project strategy.
@@ -585,6 +586,23 @@ fn posted_row(mut row: Value, reply: &Value) -> Value {
     row
 }
 
+/// How long after its first try a Task Market write is repeated, in seconds. The market refuses a
+/// key it has seen, and promises no time for that: keys 18 days old were still refused.
+fn repeat_for() -> f64 {
+    let set = std::env::var("PODIO_TEST_REPEAT_FOR").ok();
+    set.filter(|_| cfg!(debug_assertions))
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(7.0 * 86400.0)
+}
+
+/// Whether the market surely still knows the first try's key, so a repeat can't be a second task.
+fn may_repeat(row: &Value) -> bool {
+    row["dispatched_at"]
+        .as_str()
+        .and_then(crate::messages::time::parse)
+        .is_some_and(|at| crate::messages::time::now() - at < repeat_for())
+}
+
 /// Posts what the reservation `row` holds, exactly as it was first sent, and settles it. `row`
 /// already counts this try.
 fn post_reserved(
@@ -597,6 +615,7 @@ fn post_reserved(
     let mut request = row["reservation"]["request"].clone();
     if row["reservation"]["tries"] != 1 && request["posting"].is_object() {
         request["repeat"] = json!(true);
+        request["look_only"] = json!(!may_repeat(row));
     }
     let request = &request;
     let same = |r: &Value| {

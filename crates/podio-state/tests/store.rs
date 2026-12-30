@@ -349,6 +349,15 @@ fn a_domain_cant_free_a_price_that_may_be_out() {
     for before in [row.clone(), with(row.clone(), "found", found)] {
         set(&central(), Some(before.clone())).unwrap();
         let mut second = held(1);
+        assert!(
+            set(&api, Some(second.clone())).is_err(),
+            "the attempt before it isn't kept"
+        );
+        second["reservation"]["replaced"] = with(before.clone(), "earlier", json!([]));
+        assert!(
+            set(&api, Some(second.clone())).is_err(),
+            "another row in its place"
+        );
         second["reservation"]["replaced"] = before.clone();
         set(&api, Some(second)).unwrap();
         assert!(set(&api, None).is_err(), "the attempt before it is lost");

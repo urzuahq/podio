@@ -1,6 +1,6 @@
 ---
 Stable-Id: 01MB3MY30S772VS172845ZBGFX
-Status: Planned
+Status: InProgress
 Phase: 17
 Track: rust-port
 Priority: P1
@@ -27,6 +27,7 @@ The budget was checked only for a review loop at dispatch, and for every other t
 
 Before the first dispatch with real money:
 
+- A write is repeated only within 7 days of its first try, or a shorter time if the market names one, and only looked for after that.
 - This version is installed on every machine that runs podio.
 - On the test network, with the installed podio, a plain task and a project run whose answers were lost each settle to the one task or run the market made.
 
