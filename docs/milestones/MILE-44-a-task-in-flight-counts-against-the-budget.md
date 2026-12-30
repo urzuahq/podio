@@ -18,8 +18,9 @@ The budget was checked only for a review loop at dispatch, and for every other t
 ## Done means
 
 - A second task that doesn't fit beside the first is refused before anything is posted, with `over_budget`, in a dry run too.
-- Of several dispatches at the same moment, no more go out than fit.
-- A task the market says expired or was cancelled holds nothing any more.
+- The price is reserved in the store write that finds room for it, before anything is posted, so of several dispatches at the same moment, from any thread or machine, no more go out than fit.
+- A reservation is freed when the task is cancelled or expired, or when the dispatch surely posted nothing. When podio can't tell, it stays, and the same dispatch run again settles it.
+- Where rewards are real money, a strategy without a budget is refused.
 - Confirm keeps its own check of what was paid.
 
 > **Revision log**

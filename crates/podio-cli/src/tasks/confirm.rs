@@ -483,6 +483,16 @@ fn in_flight(row: &Value) -> bool {
     }
 }
 
+/// Where the strategy's budget is set: its network's block, or the flat key while it has none.
+pub(super) fn budget_key(meta: &Map<String, Value>, name: &str, network: &str) -> String {
+    let block = &meta.get("strategies").unwrap_or(&Value::Null)[name]["networks"][network];
+    if block.is_object() {
+        format!("strategies.{name}.networks.{network}.spend.budget")
+    } else {
+        format!("strategies.{name}.spend.budget")
+    }
+}
+
 /// Whether the strategy has a budget on its network, which a dispatch must then fit.
 pub(super) fn has_budget(meta: &Map<String, Value>, s: &Strategy) -> Result<bool, String> {
     let network = match &s.provider {

@@ -735,7 +735,7 @@ pub(crate) static KEYS: &[Key] = &[
         Kind::Amount,
         "null",
         Where::Scope,
-        "the most this strategy's tasks on this network may cost together: a dispatch counts those in flight, a confirm the payouts; unset refuses none",
+        "the most this strategy's tasks on this network may cost together: a dispatch counts those in flight, a confirm the payouts; unset refuses none on a test network and every dispatch where money is real",
     ),
     key(
         "strategies.<name>.duration",
@@ -819,7 +819,7 @@ pub(crate) static KEYS: &[Key] = &[
         Kind::Amount,
         "null",
         Where::Scope,
-        "the most this strategy's tasks may cost together: a dispatch counts those in flight, a confirm the payouts; unset refuses none; deprecated for a taskmarket strategy, read as its network's block",
+        "the most this strategy's tasks may cost together: a dispatch counts those in flight, a confirm the payouts; unset refuses none, or every dispatch where money is real; deprecated for a taskmarket strategy, read as its network's block",
     ),
     key(
         "strategies.<name>.payout",

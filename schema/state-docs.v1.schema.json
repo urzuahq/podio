@@ -565,7 +565,7 @@
         "executor": {"type": "string", "minLength": 1},
         "rule": {"type": "string", "minLength": 1},
         "handle": {"$ref": "#/$defs/optString"},
-        "state": {"enum": ["dispatched", "running", "collected", "verified", "failed", "cancelled"]},
+        "state": {"enum": ["reserved", "dispatched", "running", "collected", "verified", "failed", "cancelled"]},
         "deliverable": {
           "anyOf": [
             {"type": "null"},

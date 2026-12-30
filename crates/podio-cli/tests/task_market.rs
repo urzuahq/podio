@@ -372,6 +372,14 @@ fn main() {
             a_second_task_that_doesnt_fit_beside_the_first_is_never_posted,
         ),
         (
+            "a_reservation_is_freed_only_by_a_plain_no_or_the_markets_word",
+            a_reservation_is_freed_only_by_a_plain_no_or_the_markets_word,
+        ),
+        (
+            "a_network_with_real_money_needs_a_budget",
+            a_network_with_real_money_needs_a_budget,
+        ),
+        (
             "two_dispatches_at_once_never_pass_the_budget_together",
             two_dispatches_at_once_never_pass_the_budget_together,
         ),
@@ -1774,6 +1782,8 @@ mod adapter_mock {
             "accepted"
         } else if m["cancelled"] == true {
             "cancelled"
+        } else if m["expired"] == true {
+            "expired"
         } else if m["submissions"].as_array().is_some_and(|s| !s.is_empty()) {
             "submitted"
         } else {
@@ -1790,6 +1800,11 @@ mod adapter_mock {
         fs::write(dir.join("calls.jsonl"), log).unwrap();
         if verb == "dispatch" {
             let handle = format!("job-{}", req["task"]["id"].as_str().unwrap());
+            if let Ok(said) = fs::read_to_string(dir.join("fail_dispatch")) {
+                fs::remove_file(dir.join("fail_dispatch")).unwrap();
+                println!("{said}");
+                return 1;
+            }
             save(
                 dir,
                 &handle,
@@ -2543,6 +2558,10 @@ fn the_network_and_cli_come_from_config() {
     let e = Env::new("network");
     e.ok(
         "central",
+        &["config", "set", "strategies.outsourced.spend.budget", "100"],
+    );
+    e.ok(
+        "central",
         &["config", "set", "strategies.outsourced.network", "base"],
     );
     e.ok(
@@ -2624,6 +2643,7 @@ fn use_gated(e: &Env) {
         ("cli", cli.to_str().unwrap()),
         ("networks.base-sepolia.spend.runner_cap", "5"),
         ("networks.base.spend.runner_cap", "5"),
+        ("networks.base.spend.budget", "100"),
     ] {
         e.ok(
             "central",
@@ -4328,6 +4348,131 @@ fn a_second_task_that_doesnt_fit_beside_the_first_is_never_posted() {
         "a cancelled task holds nothing: {}",
         line(&second)
     );
+}
+
+fn a_reservation_is_freed_only_by_a_plain_no_or_the_markets_word() {
+    let e = Env::new("budget-reserve");
+    e.use_reviewed_market();
+    e.ok(
+        "central",
+        &["config", "set", "strategies.market.spend.budget", "2"],
+    );
+    let fail =
+        |said: Value| fs::write(e.reviewed().join("fail_dispatch"), said.to_string()).unwrap();
+    let code = |id: &str| dispatch_to_market(&e, id, &[]).status.code();
+    let state = |id: &str| e.ok("central", &["task", "show", id])["state"].clone();
+
+    fail(json!({"error": "no such project", "sent": false}));
+    assert_eq!(code("N-1"), Some(1), "the market said no");
+    assert!(
+        e.refused("central", &["task", "show", "N-1"])
+            .contains("no task N-1"),
+        "a plain no leaves no row"
+    );
+
+    fail(json!({"error": "gateway timeout"}));
+    let x = line(&dispatch_to_market(&e, "U-1", &[]));
+    assert!(
+        x["error"].as_str().unwrap().contains("stays reserved"),
+        "{x}"
+    );
+    assert_eq!(state("U-1"), "reserved", "its end is unknown");
+    let x = line(&dispatch_to_market(&e, "U-2", &[]));
+    assert_eq!(
+        x["reason"], "over_budget",
+        "an unknown end still holds its price: {x}"
+    );
+    for verb in ["status", "cancel"] {
+        let said = e.refused("central", &["task", verb, "U-1"]);
+        assert!(
+            said.contains("run that same dispatch again"),
+            "{verb}: {said}"
+        );
+    }
+    let other = e.task_file("U-1", &json!({"brief": "Another brief."}));
+    let args = [
+        "task",
+        "dispatch",
+        &other,
+        "--strategy",
+        "market",
+        "--domain",
+        "api",
+    ];
+    assert!(
+        e.refused("central", &args)
+            .contains("run that same dispatch again"),
+        "another task under the same id would be a second post"
+    );
+    let records = e.ok("central", &["task", "records"]);
+    assert_eq!(
+        records["attempts"], 0,
+        "a reservation is no dispatch yet: {records}"
+    );
+
+    assert_eq!(
+        code("U-1"),
+        Some(0),
+        "the same dispatch goes on under its own reservation"
+    );
+    assert_eq!(state("U-1"), "dispatched", "its row went on");
+    let keys: Vec<Value> = e
+        .adapter_calls("dispatch")
+        .iter()
+        .map(|c| &c["request"])
+        .filter(|r| r["task"]["id"] == "U-1")
+        .map(|r| r["idempotency_key"].clone())
+        .collect();
+    assert_eq!(keys.len(), 2, "{keys:?}");
+    assert_eq!(keys[0], keys[1], "the same write, not a second one");
+
+    let mut m = adapter_mock::load(&e.reviewed(), "job-U-1");
+    m["expired"] = json!(true);
+    adapter_mock::save(&e.reviewed(), "job-U-1", &m);
+    e.ok("central", &["task", "status", "U-1"]);
+    assert_eq!(code("U-2"), Some(0), "an expired task holds nothing");
+}
+
+fn a_network_with_real_money_needs_a_budget() {
+    let e = Env::new("budget-real");
+    let run = |network: &str| {
+        let file = e.task_file("M-1", &json!({}));
+        e.ok(
+            "central",
+            &["config", "set", "strategies.outsourced.network", network],
+        );
+        e.run(
+            "central",
+            &[
+                "task",
+                "dispatch",
+                &file,
+                "--strategy",
+                "outsourced",
+                "--domain",
+                "api",
+            ],
+        )
+    };
+    domains(&e);
+    let o = run("base");
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(o.status.code(), Some(1), "{said}");
+    assert!(
+        said.contains("set strategies.outsourced.spend.budget"),
+        "{said}"
+    );
+    assert!(e.calls().is_empty(), "nothing reached the market");
+    e.ok(
+        "central",
+        &["config", "set", "strategies.outsourced.spend.budget", "100"],
+    );
+    let o = run("base");
+    assert_eq!(o.status.code(), Some(0), "{}", line(&o));
 }
 
 fn two_dispatches_at_once_never_pass_the_budget_together() {

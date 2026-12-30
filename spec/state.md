@@ -341,7 +341,7 @@ Each says whether the running engine already has it. All are optional to a reade
 | **`executor`** | string | The executor running it: `local` or a configured name. | the domain, at dispatch |
 | `rule` | string | The executor's trust rule, `receipts` or `review`, at dispatch. | the engine |
 | `handle` | string or null | The executor's handle for the attempt. | the engine, from `dispatch` |
-| **`state`** | `dispatched`, `running`, `collected`, `verified`, `failed`, `cancelled` | Where it is: `collected` once the result is in, `verified` or `failed` once `settle` has run. | the engine |
+| **`state`** | `reserved`, `dispatched`, `running`, `collected`, `verified`, `failed`, `cancelled` | Where it is: `reserved` while its price is held and podio doesn't know that it was posted ([task.md](task.md#one-strategy-many-networks)), `collected` once the result is in, `verified` or `failed` once `settle` has run. | the engine |
 | `deliverable` | `{repo, pr, head}` or null | The pinned PR head the work is at. | the engine, from `collect` or the settlement |
 | `reviewer` | string or null | The reviewer whose recommendation counted (`review` rule). | the engine, from `collect` |
 | `payout_ref` | string or null | The executor's payout reference. | the engine, from `collect` or `confirm` |
