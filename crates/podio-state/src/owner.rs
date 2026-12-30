@@ -297,7 +297,14 @@ fn domain(
                         == Some(actor.to_string().as_str())
             }
             Collection::Messages => message(dom, &actor.to_string(), before, r),
-            Collection::Usage | Collection::Tasks | Collection::Deploys => {
+            Collection::Tasks => {
+                is(r.before.or(r.after), "domain")
+                    && r.after.map_or_else(
+                        || r.before.is_some_and(never_posted),
+                        |a| is(Some(a), "domain") && releases_nothing(r.before, a),
+                    )
+            }
+            Collection::Usage | Collection::Deploys => {
                 r.after.is_some()
                     && is(r.after, "domain")
                     && (r.before.is_none() || is(r.before, "domain"))
@@ -420,6 +427,21 @@ fn pr(dom: &str, before: &State, r: &RecordChange<'_>) -> bool {
         }
         None => false,
     }
+}
+
+/// Whether a task's row is only a reservation that no other try may have posted, which its domain
+/// removes to give the price back.
+fn never_posted(row: &Value) -> bool {
+    row.get("reservation")
+        .and_then(|r| r.get("unknown"))
+        .and_then(Value::as_u64)
+        == Some(1)
+        && row.get("handle").is_none_or(Value::is_null)
+}
+
+/// Only central releases a reservation: a wrong release can pay for a task twice.
+fn releases_nothing(before: Option<&Value>, after: &Value) -> bool {
+    after.get("released").is_none() || same(before, Some(after), "released")
 }
 
 fn thread_fields_only(r: &RecordChange<'_>) -> bool {

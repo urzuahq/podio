@@ -673,6 +673,14 @@ fn dispatched(row: &Value, strategy: &Strategy) {
 /// Ends a reservation the dispatch itself can't settle. The row stays, as a cancelled attempt that
 /// cost nothing, so the next one is a new write under a new key.
 fn release(id: &str, reason: &str, ctx: &Ctx) -> Result<(), Failure> {
+    let reason = reason.trim();
+    if reason.is_empty() {
+        return Err(
+            "--reason: say how you know that the market has no such task"
+                .to_string()
+                .into(),
+        );
+    }
     let who = crate::records::actor(ctx)?;
     if !matches!(who, Actor::Central) {
         return Err(format!(

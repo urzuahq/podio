@@ -4335,7 +4335,7 @@ fn dispatch_to_market(e: &Env, id: &str, more: &[&str]) -> Output {
         "api",
     ];
     args.extend(more);
-    e.run("central", &args)
+    e.run("domain/api", &args)
 }
 
 fn a_second_task_that_doesnt_fit_beside_the_first_is_never_posted() {
@@ -4577,6 +4577,9 @@ fn a_repeats_plain_no_doesnt_free_what_an_earlier_try_may_have_posted() {
     let release = ["task", "release", "U-1", "--reason", "not on the market"];
     let said = e.refused("domain/api", &release);
     assert!(said.contains("only central releases"), "{said}");
+    let blank = ["task", "release", "U-1", "--reason", " "];
+    let o = e.run("central", &blank);
+    assert_ne!(o.status.code(), Some(0), "a blank reason");
     e.ok("central", &release);
     let row = e.ok("central", &["task", "show", "U-1"]);
     assert_eq!(

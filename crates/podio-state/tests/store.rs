@@ -257,6 +257,49 @@ fn version_keeps_rising_when_another_engine_only_logs_events() {
 }
 
 #[test]
+fn a_domain_gives_back_only_a_reservation_nothing_posted_and_never_releases_one() {
+    let t = Tmp::new();
+    let mut s = t.open();
+    let api = Actor::Domain("api".into());
+    let web = Actor::Domain("web".into());
+    let row = |unknown: Option<u64>| {
+        let mut r = json!({"id": "T-1", "attempt": 1, "domain": "api", "executor": "market",
+            "state": "dispatched", "dispatched_at": "2026-12-30T00:00:00+00:00"});
+        if let Some(n) = unknown {
+            r["reservation"] = json!({"request": {}, "unknown": n});
+        }
+        r
+    };
+    let mut set = |who: &Actor, to: Option<Value>| {
+        s.edit(who, |st| {
+            st.remove(Collection::Tasks, "T-1");
+            st.list_mut(Collection::Tasks).extend(to);
+            Ok(())
+        })
+    };
+    for kept in [None, Some(2)] {
+        set(&api, Some(row(kept))).unwrap();
+        assert!(
+            set(&api, None).is_err(),
+            "{kept:?}: a task that may be posted"
+        );
+    }
+    set(&api, Some(row(Some(1)))).unwrap();
+    assert!(set(&web, None).is_err(), "another domain's");
+    let mut released = row(None);
+    released["released"] =
+        json!({"by": "domain/api", "at": "2026-12-30T00:00:00+00:00", "reason": "x"});
+    assert!(
+        set(&api, Some(released.clone())).is_err(),
+        "a domain's release"
+    );
+    set(&api, None).unwrap();
+    set(&api, Some(row(Some(1)))).unwrap();
+    set(&central(), Some(released)).unwrap();
+    set(&api, Some(row(None))).unwrap();
+}
+
+#[test]
 fn a_newer_format_is_read_but_not_written() {
     let t = Tmp::new();
     let s = t.open();
