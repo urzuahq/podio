@@ -571,7 +571,14 @@ pub(super) fn dry_run(tm: &TaskMarket, request: &Value) -> Reply {
 
 /// What a dispatch posts, as [`super::plan`]: the document, its project and what the row records.
 pub(super) fn plan(tm: &TaskMarket, request: &Value, limit: Duration) -> Reply {
-    let p = prepare(tm, request, limit, true)?;
+    let mut p = prepare(tm, request, limit, true)?;
+    let mark = request["idempotency_key"].as_str().map(|k| {
+        let d = p.doc["description"].as_str().unwrap_or_default();
+        format!("{d}, write {}", super::key_hash(k))
+    });
+    if let Some(m) = &mark {
+        p.doc["description"] = json!(m);
+    }
     let mut market = json!({
         "project": tm.project, "reward": p.post.units.to_string(),
         "review_reward": p.review_units.to_string(), "hours": p.post.hours,
@@ -580,7 +587,98 @@ pub(super) fn plan(tm: &TaskMarket, request: &Value, limit: Duration) -> Reply {
     if !record.is_null() {
         market["review_loop"] = record;
     }
-    Ok(json!({"project": p.project, "document": p.doc, "market": market}))
+    Ok(json!({"project": p.project, "document": p.doc, "market": market, "mark": mark}))
+}
+
+/// The workflow this wallet made on the project from a posting, by the mark in its description,
+/// and its runs. None when there is none; two are refused as `posted`, never chosen between.
+pub(super) fn listed(
+    tm: &TaskMarket,
+    post: &Value,
+    limit: Duration,
+) -> Result<Option<(String, Vec<String>)>, Refusal> {
+    let (Some(mark), Some(project)) = (post["mark"].as_str(), post["project"].as_str()) else {
+        return Ok(None);
+    };
+    super::same_poster(tm, post, limit)?;
+    // The market holds at most 50 workflows to a project, so one page is all of them.
+    let list = super::read(tm, &["workflow", "list", project, "--limit", "100"], limit)?;
+    let all = list["workflows"]
+        .as_array()
+        .ok_or_else(|| Refusal::new("taskmarket workflow list answered without workflows"))?;
+    let mut ids = all
+        .iter()
+        .filter(|w| {
+            super::same_wallet(&w["owner"], &post["from"]["wallet"])
+                && w["document"]["description"] == mark
+        })
+        .filter_map(|w| w["workflowId"].as_str());
+    let two = |what: &str| Refusal {
+        message: format!(
+            "the market has already taken this task, but two {what} carry its mark, and podio \
+             doesn't choose between them"
+        ),
+        detail: json!({"posted": true}),
+    };
+    let Some(id) = ids.next() else {
+        return Ok(None);
+    };
+    if ids.next().is_some() {
+        return Err(two("workflows"));
+    }
+    let runs = super::read(tm, &["workflow", "runs", id, "--limit", "100"], limit)?;
+    let runs: Vec<String> = runs["runs"]
+        .as_array()
+        .ok_or_else(|| Refusal::new("taskmarket workflow runs answered without runs"))?
+        .iter()
+        .filter_map(|r| r["runId"].as_str().map(str::to_string))
+        .collect();
+    if runs.len() > 1 {
+        return Err(two("runs"));
+    }
+    Ok(Some((id.to_string(), runs)))
+}
+
+/// As [`super::verified`], for a run.
+pub(super) fn verified(
+    tm: &TaskMarket,
+    post: &Value,
+    run: &str,
+    from: &Value,
+    limit: Duration,
+) -> Reply {
+    let not = |why: &str| Refusal::new(format!("{run} isn't this task's run: {why}"));
+    let view = super::read(tm, &["workflow", "status", run], limit)?;
+    let id = view["run"]["workflowId"]
+        .as_str()
+        .filter(|w| !w.is_empty() && !w.starts_with('-'))
+        .ok_or_else(|| not("the market names no workflow for it"))?;
+    let show = super::read(tm, &["workflow", "show", id], limit)?;
+    let w = &show["workflow"];
+    if !super::same_wallet(&w["owner"], &from["wallet"]) || w["chainId"] != from["chain"] {
+        return Err(not("another wallet made its workflow, or on another chain"));
+    }
+    if w["projectId"].as_u64() != post["project"].as_str().and_then(|p| p.parse().ok()) {
+        return Err(not("its workflow is another project's"));
+    }
+    // The document holds every reward, and with a mark the write too.
+    if w["document"]["description"] != post["document"]["description"] {
+        return Err(not("its workflow's description is another"));
+    }
+    let run = view["run"]["runId"]
+        .as_str()
+        .filter(|r| !r.is_empty())
+        .ok_or_else(|| not("the market answers without its id"))?;
+    Ok(started(tm, post, id, run))
+}
+
+/// What a dispatch answers for its run.
+fn started(tm: &TaskMarket, p: &Value, workflow: &str, run: &str) -> Value {
+    let mut market = p["market"].clone();
+    market["network"] = json!(tm.network);
+    market["workflow"] = json!(workflow);
+    market["run"] = json!(run);
+    json!({"handle": run, "state": "open", "market": market})
 }
 
 /// Validates the document against the project, creates the workflow and starts one run, each
@@ -590,6 +688,20 @@ pub(super) fn dispatch(tm: &TaskMarket, request: &Value, limit: Duration) -> Rep
     let project = p["project"].as_str().unwrap_or_default();
     let doc = &p["document"];
     let key = request["idempotency_key"].as_str();
+    // The market checks the project's count of workflows, and it may check its budget, before it
+    // recognises a repeat, and the first try may have used up either: a repeat looks first.
+    let mut made = None;
+    if request["repeat"] == true {
+        super::same_poster(tm, &p, limit)?;
+        match listed(tm, &p, limit) {
+            Ok(Some((workflow, runs))) => match runs.first() {
+                Some(run) => return Ok(started(tm, &p, &workflow, run)),
+                None => made = Some(workflow),
+            },
+            Err(r) if r.detail["posted"] == true => return Err(r),
+            _ => {}
+        }
+    }
     let path = std::env::temp_dir().join(format!(
         "podio-workflow-{}-{}.json",
         std::process::id(),
@@ -603,7 +715,7 @@ pub(super) fn dispatch(tm: &TaskMarket, request: &Value, limit: Duration) -> Rep
         .and_then(|mut f| std::io::Write::write_all(&mut f, doc.to_string().as_bytes()))
         .map_err(|e| Refusal::new(format!("can't write the workflow document: {e}")))?;
     let file = path.to_string_lossy().into_owned();
-    let posted = (|| {
+    let create = || -> Result<String, Refusal> {
         cli(
             tm,
             &[
@@ -623,7 +735,7 @@ pub(super) fn dispatch(tm: &TaskMarket, request: &Value, limit: Duration) -> Rep
             key_for(key, "workflow create").as_deref(),
             limit,
         )?;
-        let workflow = first_text(
+        first_text(
             &created,
             &[
                 &["workflow", "workflowId"],
@@ -632,35 +744,34 @@ pub(super) fn dispatch(tm: &TaskMarket, request: &Value, limit: Duration) -> Rep
                 &["id"],
             ],
         )
+        .map(str::to_string)
         .ok_or_else(|| Refusal {
             message: "taskmarket workflow create answered without a workflow id".into(),
             detail: created.clone(),
-        })?
-        .to_string();
-        let started = cli(
+        })
+    };
+    let posted = (|| {
+        let workflow = made.map_or_else(create, Ok)?;
+        let begun = cli(
             tm,
             &["workflow", "run", &workflow],
             key_for(key, "workflow run").as_deref(),
             limit,
         )?;
         let run = first_text(
-            &started,
+            &begun,
             &[&["run", "runId"], &["runId"], &["run", "id"], &["id"]],
         )
         .ok_or_else(|| Refusal {
             message: "taskmarket workflow run answered without a run id".into(),
-            detail: started.clone(),
+            detail: begun.clone(),
         })?
         .to_string();
         Ok((workflow, run))
     })();
     let _ = std::fs::remove_file(&path);
     let (workflow, run) = posted?;
-    let mut market = p["market"].clone();
-    market["network"] = json!(tm.network);
-    market["workflow"] = json!(workflow);
-    market["run"] = json!(run);
-    Ok(json!({"handle": run, "state": "open", "market": market}))
+    Ok(started(tm, &p, &workflow, &run))
 }
 
 /// The run as `workflow status` shows it, and the newest task of each step.

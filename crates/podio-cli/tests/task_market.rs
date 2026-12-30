@@ -392,6 +392,26 @@ fn main() {
             a_repeat_sends_the_first_request_whatever_the_config_says_now,
         ),
         (
+            "a_task_the_market_took_unanswered_is_found_by_its_mark",
+            a_task_the_market_took_unanswered_is_found_by_its_mark,
+        ),
+        (
+            "a_taken_task_podio_cant_find_stays_held_and_central_hears_once",
+            a_taken_task_podio_cant_find_stays_held_and_central_hears_once,
+        ),
+        (
+            "a_price_that_may_be_out_is_never_freed_on_a_guess",
+            a_price_that_may_be_out_is_never_freed_on_a_guess,
+        ),
+        (
+            "central_records_a_found_task_once_the_market_shows_it_is_that_one",
+            central_records_a_found_task_once_the_market_shows_it_is_that_one,
+        ),
+        (
+            "a_run_the_market_started_unanswered_is_found_on_a_full_project",
+            a_run_the_market_started_unanswered_is_found_on_a_full_project,
+        ),
+        (
             "a_new_attempt_waits_until_the_old_reward_is_free",
             a_new_attempt_waits_until_the_old_reward_is_free,
         ),
@@ -679,6 +699,17 @@ mod mock {
             .map(String::as_str)
     }
 
+    pub(super) fn chain(network: &str) -> u64 {
+        match network {
+            "base-sepolia" => 84532,
+            "tempo-testnet" => 42431,
+            "tempo" => 4217,
+            _ => 8453,
+        }
+    }
+
+    pub(super) const WALLET: &str = "0x0000000000000000000000000000000000000001";
+
     fn task_path(dir: &Path, id: &str) -> std::path::PathBuf {
         dir.join("tasks").join(format!("{id}.json"))
     }
@@ -686,6 +717,14 @@ mod mock {
     pub(super) fn load(dir: &Path, id: &str) -> Option<Value> {
         let text = fs::read_to_string(task_path(dir, id)).ok()?;
         serde_json::from_str(&text).ok()
+    }
+
+    fn by_code(dir: &Path, code: &str) -> Option<Value> {
+        fs::read_dir(dir.join("tasks"))
+            .ok()?
+            .filter_map(|f| fs::read_to_string(f.ok()?.path()).ok())
+            .filter_map(|t| serde_json::from_str::<Value>(&t).ok())
+            .find(|t| t["referenceCode"] == code)
     }
 
     pub(super) fn save(dir: &Path, task: &Value) {
@@ -776,9 +815,29 @@ mod mock {
         if !wf.is_empty() {
             return workflow::run(dir, &wf, args, key.as_deref());
         }
+        if args.iter().any(|a| a == "wallet") {
+            let wallet = fs::read_to_string(dir.join("wallet")).unwrap_or(WALLET.into());
+            return ok(json!({"address": wallet, "chainId": chain(network)}), None);
+        }
+        if args.iter().any(|a| a == "inbox") {
+            let hidden = dir.join("in_flight").exists();
+            let mine: Vec<Value> = fs::read_dir(dir.join("tasks"))
+                .unwrap()
+                .filter(|_| !hidden)
+                .map(|f| {
+                    serde_json::from_str(&fs::read_to_string(f.unwrap().path()).unwrap()).unwrap()
+                })
+                .collect();
+            if dir.join("crowded").exists() {
+                let other = json!({"id": "0xother", "requester": WALLET, "chainId": 84532,
+                    "description": "another task", "createdAt": "2027-01-01T00:00:00.000Z"});
+                return ok(json!({"asRequester": vec![other; 50]}), None);
+            }
+            return ok(json!({"asRequester": mine}), None);
+        }
         match rest.as_slice() {
             ["task", "create", ..] => create(dir, args, key.as_deref()),
-            ["task", "get", id] => match load(dir, id) {
+            ["task", "get", id] => match load(dir, id).or_else(|| by_code(dir, id)) {
                 Some(mut t) => {
                     if let Some(n) = t["award_after"].as_u64() {
                         if n == 0 {
@@ -1065,9 +1124,26 @@ mod mock {
             .ok()
             .and_then(|t| serde_json::from_str(&t).ok())
             .unwrap_or_else(|| json!({}));
-        let id = if let Some(existing) = key.and_then(|k| keys[k].as_str()) {
-            existing.to_string()
-        } else {
+        if key.is_some_and(|k| keys[k].is_string()) && dir.join("in_flight").exists() {
+            eprintln!(
+                "{}",
+                json!({"ok": false, "error": "POST /api/tasks failed (409)", "status": 409,
+                    "reason": "intent_in_flight", "intentStatus": "broadcast", "pending": true})
+            );
+            return 1;
+        }
+        // As the market answers a used key, whether or not the request is the same one.
+        if key.is_some_and(|k| keys[k].is_string()) {
+            eprintln!(
+                "{}",
+                json!({"ok": false, "error": "POST /api/tasks failed after payment (409)",
+                    "status": 409, "idempotencyKey": key, "reason": "idempotency_key_reused",
+                    "intentStatus": "completed", "operation": "tasks.create",
+                    "sameRequest": false, "pending": false})
+            );
+            return 1;
+        }
+        let id = {
             let n = fs::read_dir(dir.join("tasks")).map_or(0, Iterator::count);
             let id = format!(
                 "0x{:x}",
@@ -1097,6 +1173,13 @@ mod mock {
             }
             id
         };
+        if fs::remove_file(dir.join("answer_lost")).is_ok() {
+            eprintln!(
+                "{}",
+                json!({"ok": false, "error": "gateway", "status": 504, "pending": true})
+            );
+            return 1;
+        }
         ok(
             json!({
                 "taskId": id,
@@ -1211,6 +1294,17 @@ mod mock {
     /// `workflow` commands answer them. The review task is made by `review_delivers`; accepting
     /// it turns the run's recommendation into a pending payout proposal.
     pub(super) mod workflow {
+        fn files(dir: &Path, kind: &str) -> Vec<Value> {
+            std::fs::read_dir(dir.join(kind))
+                .into_iter()
+                .flatten()
+                .map(|f| {
+                    let text = std::fs::read_to_string(f.unwrap().path()).unwrap();
+                    serde_json::from_str(&text).unwrap()
+                })
+                .collect()
+        }
+
         use super::super::{json, Digest, Path, Sha256, Value};
         use super::{fail, flag, load, ok, save};
         use std::fs;
@@ -1494,6 +1588,41 @@ mod mock {
                     }
                     Err(e) => fail(&format!("The workflow document is invalid: {e}")),
                 },
+                ["workflow", "list", project, ..] => {
+                    let all: Vec<Value> = files(dir, "workflows")
+                        .into_iter()
+                        .filter(|w| w["projectId"] == *project)
+                        .map(|w| {
+                            json!({"workflowId": w["id"], "owner": super::WALLET,
+                                   "document": w["document"]})
+                        })
+                        .collect();
+                    ok(json!({"workflows": all, "nextCursor": null}), None)
+                }
+                ["workflow", "show", workflow] => match read(dir, "workflows", workflow) {
+                    Some(w) => ok(
+                        json!({"workflow": {"workflowId": w["id"], "owner": super::WALLET,
+                            "chainId": 42431, "document": w["document"],
+                            "projectId": w["projectId"].as_str().unwrap().parse::<u64>().unwrap()}}),
+                        None,
+                    ),
+                    None => fail("Workflow not found"),
+                },
+                ["workflow", "runs", workflow, ..] => {
+                    let all: Vec<Value> = files(dir, "runs")
+                        .into_iter()
+                        .filter(|r| r["workflowId"] == *workflow)
+                        .collect();
+                    ok(json!({"runs": all, "nextCursor": null}), None)
+                }
+                ["workflow", "create", ..] if dir.join("project_full").exists() => {
+                    eprintln!(
+                        "{}",
+                        json!({"ok": false, "error": "A project holds at most 50 workflows",
+                            "status": 409, "pending": false})
+                    );
+                    1
+                }
                 ["workflow", "create", project, ..] => match document(args) {
                     Ok(doc) => {
                         let id = uuid(&format!("workflow {}", key.unwrap_or("fresh")));
@@ -1570,6 +1699,13 @@ mod mock {
                             "work": task, "review": null, "proposals": [], "recommendation": null}),
                         );
                     }
+                    if std::fs::remove_file(dir.join("answer_lost")).is_ok() {
+                        eprintln!(
+                            "{}",
+                            json!({"ok": false, "error": "gateway", "status": 504, "pending": true})
+                        );
+                        return 1;
+                    }
                     ok(json!({"run": {"runId": id}}), key)
                 }
                 ["workflow", "status", id] => match read(dir, "runs", id) {
@@ -1627,7 +1763,7 @@ mod mock {
                             steps.reverse();
                         }
                         ok(
-                            json!({"run": {"runId": id, "status": r["status"], "projectId": 7, "reason": r["reason"]},
+                            json!({"run": {"runId": id, "status": r["status"], "projectId": 7, "reason": r["reason"], "workflowId": r["workflowId"]},
                                   "outline": r.get("outline").cloned().unwrap_or_else(|| json!([])),
                                   "steps": steps, "nextAction": {"kind": "review_task", "message": "mock run"}}),
                             None,
@@ -2622,7 +2758,7 @@ fn the_network_and_cli_come_from_config() {
             ],
         );
     }
-    let calls = e.calls();
+    let calls = market_calls(&e, &["task", "create"]);
     assert_eq!(arg_after(&calls[0], "--network"), "base", "the create call");
     assert_eq!(arg_after(&calls[0], "--duration"), "48", "the create call");
     assert_eq!(arg_after(&calls[1], "--duration"), "5", "the create call");
@@ -4566,7 +4702,18 @@ fn a_repeats_plain_no_doesnt_free_what_an_earlier_try_may_have_posted() {
         let o = dispatch_to_market(&e, "U-1", &[]);
         assert_eq!(o.status.code(), Some(1), "{}", line(&o));
         assert!(reserved("U-1"), "the first try may have landed");
+        let x = line(&o);
+        let said = x["error"].as_str().unwrap();
+        assert!(
+            said.contains("may go on failing for good")
+                && said.contains("raise strategies.market.spend.budget"),
+            "{said}"
+        );
     }
+    assert!(
+        !first["error"].as_str().unwrap().contains("for good"),
+        "a first try has a repeat to come: {first}"
+    );
     let x = line(&dispatch_to_market(&e, "U-2", &[]));
     assert_eq!(x["reason"], "over_budget", "{x}");
 
@@ -4575,34 +4722,7 @@ fn a_repeats_plain_no_doesnt_free_what_an_earlier_try_may_have_posted() {
         x.contains("podio task dispatch /") && x.contains("--strategy market --domain api"),
         "the whole command to repeat: {x}"
     );
-    let release = ["task", "release", "U-1", "--reason", "not on the market"];
-    let said = e.refused("domain/api", &release);
-    assert!(said.contains("only central releases"), "{said}");
-    let blank = ["task", "release", "U-1", "--reason", " "];
-    let o = e.run("central", &blank);
-    assert_ne!(o.status.code(), Some(0), "a blank reason");
-    e.ok("central", &release);
-    let row = e.ok("central", &["task", "show", "U-1"]);
-    assert_eq!(
-        (&row["state"], &row["released"]["reason"]),
-        (&json!("cancelled"), &json!("not on the market")),
-        "{row}"
-    );
-    let said = e.refused("central", &release);
-    assert!(said.contains("nothing to release"), "{said}");
-    let records = e.ok("central", &["task", "records"]);
-    assert_eq!(records["attempts"], 0, "{records}");
-
-    fail(json!({"error": "refused", "sent": false}));
-    let o = dispatch_attempt(&e, "U-1", 2);
-    assert_eq!(o.status.code(), Some(1), "{}", line(&o));
-    let row = e.ok("central", &["task", "show", "U-1"]);
-    assert_eq!(
-        (&row["attempt"], &row["released"]["reason"]),
-        (&json!(1), &json!("not on the market")),
-        "a plain no gives the price back and the released attempt too: {row}"
-    );
-
+    set("strategies.market.spend.budget", "3.5");
     set("strategies.market.command", r#"["/nowhere/adapter"]"#);
     let o = dispatch_to_market(&e, "U-3", &[]);
     assert_eq!(o.status.code(), Some(1), "{}", line(&o));
@@ -4623,7 +4743,10 @@ fn a_repeat_sends_the_first_request_whatever_the_config_says_now() {
     let down = e.dir.join("taskmarket-down");
     fs::write(
         &down,
-        "#!/bin/sh\necho '{\"ok\":false,\"error\":\"gateway\",\"status\":504}' >&2\nexit 1\n",
+        format!(
+            "#!/bin/sh\ncase \"$*\" in *wallet*) exec '{}' \"$@\";; esac\necho '{{\"ok\":false,\"error\":\"gateway\",\"status\":504}}' >&2\nexit 1\n",
+            real.display()
+        ),
     )
     .unwrap();
     fs::set_permissions(&down, fs::Permissions::from_mode(0o755)).unwrap();
@@ -4670,6 +4793,264 @@ fn a_repeat_sends_the_first_request_whatever_the_config_says_now() {
     let row = e.ok("central", &["task", "show", "X-1"]);
     assert_eq!(row["state"], "dispatched", "{row}");
     assert!(row.get("reservation").is_none(), "{row}");
+}
+
+/// Dispatches `id` to the mock market, which takes it and loses the answer.
+fn taken_unanswered(e: &Env, id: &str) -> String {
+    domains(e);
+    e.ok(
+        "central",
+        &["config", "set", "strategies.outsourced.spend.budget", "2"],
+    );
+    fs::write(e.market().join("answer_lost"), "").unwrap();
+    let file = e.task_file(id, &json!({}));
+    let o = to_outsourced(e, &file);
+    assert_eq!(o.status.code(), Some(1), "{}", line(&o));
+    file
+}
+
+fn to_outsourced(e: &Env, file: &str) -> Output {
+    e.run(
+        "domain/api",
+        &["task", "dispatch", file, "--strategy", "outsourced"],
+    )
+}
+
+fn only_task(e: &Env) -> Value {
+    let all: Vec<_> = fs::read_dir(e.market().join("tasks")).unwrap().collect();
+    assert_eq!(all.len(), 1, "one task on the market");
+    let path = all[0].as_ref().unwrap().path();
+    serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+}
+
+fn a_task_the_market_took_unanswered_is_found_by_its_mark() {
+    let e = Env::new("taken-found");
+    let file = taken_unanswered(&e, "K-1");
+    let task = only_task(&e);
+    let held = e.ok("central", &["task", "show", "K-1"]);
+    let request = &held["reservation"]["request"];
+    let last = task["description"]
+        .as_str()
+        .unwrap()
+        .lines()
+        .last()
+        .unwrap();
+    assert!(
+        last.starts_with("podio task K-1 (attempt 1), write "),
+        "{last}"
+    );
+    assert!(
+        !task
+            .to_string()
+            .contains(request["idempotency_key"].as_str().unwrap()),
+        "the write key isn't public: {task}"
+    );
+
+    let o = to_outsourced(&e, &file);
+    assert_eq!(o.status.code(), Some(0), "{}", line(&o));
+    let row = e.ok("central", &["task", "show", "K-1"]);
+    assert_eq!(row["handle"], task["id"], "{row}");
+    assert!(row.get("reservation").is_none(), "{row}");
+    only_task(&e);
+}
+
+fn a_taken_task_podio_cant_find_stays_held_and_central_hears_once() {
+    let e = Env::new("taken-unfound");
+    let file = taken_unanswered(&e, "K-2");
+    let told = || {
+        let all = e.ok("central", &["log", "--kind", "message.add", "--json"]);
+        let inbox = e.ok("central", &["log", "--kind", "inbox.add", "--json"]);
+        [all, inbox]
+            .iter()
+            .flat_map(|l| l.as_array().cloned().unwrap_or_default())
+            .filter(|m| m.to_string().contains("doesn't have its id"))
+            .count()
+    };
+    let task = only_task(&e);
+    let mut other_wallet = task.clone();
+    other_wallet["requester"] = json!("0x0000000000000000000000000000000000000002");
+    let mut twin = task.clone();
+    twin["id"] = json!("0xtwin");
+    let mut other_mark = task.clone();
+    let text = task["description"].as_str().unwrap();
+    other_mark["description"] = json!(text.replace(", write ", ", write 0"));
+    for (why, tasks) in [
+        ("another wallet's", vec![other_wallet]),
+        ("another write's", vec![other_mark]),
+        ("two of them", vec![task.clone(), twin]),
+    ] {
+        fs::remove_dir_all(e.market().join("tasks")).unwrap();
+        for t in &tasks {
+            mock::save(&e.market(), t);
+        }
+        let x = line(&to_outsourced(&e, &file));
+        let error = x["error"].as_str().unwrap();
+        assert!(
+            error.contains("the market has already taken this task")
+                && error.contains("podio task found K-2"),
+            "{why}: {x}"
+        );
+        let row = e.ok("central", &["task", "show", "K-2"]);
+        assert!(row["reservation"]["posted"].is_object(), "{why}: {row}");
+        assert_eq!(told(), 1, "{why}: central hears once");
+    }
+    fs::remove_file(e.market().join("tasks/0xtwin.json")).unwrap();
+    let o = to_outsourced(&e, &file);
+    assert_eq!(o.status.code(), Some(0), "{}", line(&o));
+    let row = e.ok("central", &["task", "show", "K-2"]);
+    assert_eq!(row["handle"], task["id"], "{row}");
+}
+
+fn a_price_that_may_be_out_is_never_freed_on_a_guess() {
+    for (why, file, holds, says) in [
+        (
+            "the post is in flight",
+            "in_flight",
+            "",
+            "can't tell whether it was posted",
+        ),
+        ("newer tasks fill the list", "crowded", "", "50 newest"),
+        (
+            "the CLI's wallet has changed",
+            "wallet",
+            "0x0000000000000000000000000000000000000002",
+            "now uses 0x0000000000000000000000000000000000000002",
+        ),
+    ] {
+        let e = Env::new(&format!("guess-{file}"));
+        let task = taken_unanswered(&e, "G-1");
+        fs::write(e.market().join(file), holds).unwrap();
+        let creates = || market_calls(&e, &["task", "create"]).len();
+        let release = || {
+            let args = ["task", "release", "G-1", "--reason", "not in the list"];
+            let o = e.run("central", &args);
+            assert_ne!(o.status.code(), Some(0), "{why}: nothing frees it");
+        };
+        // Its repeat is what tells podio of a post in flight; the others need none.
+        if file != "in_flight" {
+            release();
+        }
+        let before = creates();
+        let x = line(&to_outsourced(&e, &task));
+        release();
+        assert!(x["error"].as_str().unwrap().contains(says), "{why}: {x}");
+        if file == "wallet" {
+            assert_eq!(
+                creates(),
+                before,
+                "another wallet's repeat is a second task"
+            );
+        }
+        let row = e.ok("central", &["task", "show", "G-1"]);
+        assert!(row["reservation"].is_object(), "{why}: {row}");
+        let other = e.task_file("G-2", &json!({}));
+        let x = line(&to_outsourced(&e, &other));
+        assert_eq!(x["reason"], "over_budget", "{why}: {x}");
+        only_task(&e);
+    }
+}
+
+fn central_records_a_found_task_once_the_market_shows_it_is_that_one() {
+    let e = Env::new("found-by-hand");
+    let file = taken_unanswered(&e, "H-1");
+    fs::write(e.market().join("crowded"), "").unwrap();
+    to_outsourced(&e, &file);
+    let task = only_task(&e);
+    let id = task["id"].as_str().unwrap();
+    let text = task["description"].as_str().unwrap();
+    for (why, key, value) in [
+        (
+            "it was posted by",
+            "requester",
+            json!("0x0000000000000000000000000000000000000002"),
+        ),
+        ("on chain 8453", "chainId", json!(8453)),
+        ("its reward is another", "reward", json!("1")),
+        (
+            "doesn't end in podio's mark",
+            "description",
+            json!(text.replace(", write ", ", write 0")),
+        ),
+    ] {
+        let mut wrong = task.clone();
+        wrong["id"] = json!("0xwrong");
+        wrong["referenceCode"] = json!("TSK-WRONG");
+        wrong[key] = value;
+        mock::save(&e.market(), &wrong);
+        for more in [&[][..], &["--reason", "I am sure"]] {
+            let mut args = vec!["task", "found", "H-1", "0xwrong"];
+            args.extend(more);
+            let said = e.refused("central", &args);
+            assert!(said.contains(why), "{said}");
+        }
+    }
+    let said = e.refused("domain/api", &["task", "found", "H-1", id]);
+    assert!(said.contains("only central"), "{said}");
+    let code = task["referenceCode"].as_str().unwrap();
+    assert!(code.starts_with("TSK-"), "{task}");
+    e.ok("central", &["task", "found", "H-1", code]);
+    let row = e.ok("central", &["task", "show", "H-1"]);
+    assert_eq!(
+        (&row["handle"], &row["found"]["by"], row.get("reservation")),
+        (&json!(id), &json!("central"), None),
+        "{row}"
+    );
+    e.ok("domain/api", &["task", "status", "H-1"]);
+
+    fs::remove_file(e.market().join("crowded")).unwrap();
+    e.ok(
+        "central",
+        &["config", "set", "strategies.outsourced.spend.budget", "9"],
+    );
+    fs::write(e.market().join("answer_lost"), "").unwrap();
+    to_outsourced(&e, &e.task_file("H-2", &json!({})));
+    let said = e.refused("central", &["task", "found", "H-2", id]);
+    assert!(said.contains("doesn't end in podio's mark"), "{said}");
+}
+
+fn a_run_the_market_started_unanswered_is_found_on_a_full_project() {
+    let e = Env::new("run-found");
+    use_project(&e);
+    e.ok(
+        "central",
+        &["config", "set", "strategies.wf.spend.budget", "2"],
+    );
+    fs::write(e.market().join("answer_lost"), "").unwrap();
+    let o = dispatch_wf(&e, "KR-1", &json!({}));
+    assert_eq!(o.status.code(), Some(1), "{}", line(&o));
+    fs::write(e.market().join("project_full"), "").unwrap();
+    let o = dispatch_wf(&e, "KR-1", &json!({}));
+    let d = line(&o);
+    assert_eq!(o.status.code(), Some(0), "{d}");
+    let runs: Vec<_> = fs::read_dir(e.market().join("runs")).unwrap().collect();
+    assert_eq!(runs.len(), 1, "one run");
+    let name = runs[0].as_ref().unwrap().file_name();
+    assert_eq!(
+        name.to_string_lossy(),
+        format!("{}.json", d["handle"].as_str().unwrap()),
+        "{d}"
+    );
+
+    fs::remove_file(e.market().join("project_full")).unwrap();
+    fs::write(e.market().join("answer_lost"), "").unwrap();
+    e.ok(
+        "central",
+        &["config", "set", "strategies.wf.spend.budget", "9"],
+    );
+    dispatch_wf(&e, "KR-2", &json!({}));
+    let first = d["handle"].as_str().unwrap().to_string();
+    let second = fs::read_dir(e.market().join("runs"))
+        .unwrap()
+        .map(|f| {
+            f.unwrap()
+                .file_name()
+                .to_string_lossy()
+                .replace(".json", "")
+        })
+        .find(|r| *r != first)
+        .unwrap();
+    let row = e.ok("central", &["task", "found", "KR-2", &second]);
+    assert_eq!(row["handle"], json!(second), "{row}");
 }
 
 fn dispatch_attempt(e: &Env, id: &str, attempt: u64) -> Output {

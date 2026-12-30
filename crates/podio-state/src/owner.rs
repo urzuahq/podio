@@ -428,12 +428,12 @@ fn pr(dom: &str, before: &State, r: &RecordChange<'_>) -> bool {
 }
 
 /// Whether a domain may make this change to its task. It may free a reserved price only when the
-/// one try at posting it is its own, never count tries or earlier costs down, and never release a
-/// reservation: each would let it spend a price that may already be out.
+/// one try at posting it is its own, never count tries or earlier costs down: each would let it
+/// spend a price that may already be out. Only central settles one with an id found by hand.
 fn task(before: Option<&Value>, after: Option<&Value>) -> bool {
     let held = before.and_then(|b| b.get("reservation"));
     let tries = |r: &Value| r.get("tries").and_then(Value::as_u64).unwrap_or(0);
-    let one_try = held.is_some_and(|r| tries(r) == 1);
+    let one_try = held.is_some_and(|r| tries(r) == 1 && r.get("posted").is_none());
     let replaced = held.and_then(|r| r.get("replaced"));
     let Some(a) = after else {
         return one_try && replaced.is_none();
@@ -441,7 +441,7 @@ fn task(before: Option<&Value>, after: Option<&Value>) -> bool {
     if one_try && replaced == Some(a) {
         return true;
     }
-    if a.get("released").is_some() && !same(before, after, "released") {
+    if a.get("found").is_some() && !same(before, after, "found") {
         return false;
     }
     let Some(b) = before else {
@@ -462,7 +462,8 @@ fn task(before: Option<&Value>, after: Option<&Value>) -> bool {
     match a.get("reservation") {
         Some(now) => {
             tries(now) >= tries(held)
-                && only_changes(held, now, &["tries"])
+                && (held.get("posted").is_none() || same(Some(held), Some(now), "posted"))
+                && only_changes(held, now, &["tries", "posted"])
                 && only_changes(b, a, &["reservation", "updated"])
         }
         None => {
