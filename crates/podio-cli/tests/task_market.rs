@@ -384,6 +384,10 @@ fn main() {
             two_dispatches_at_once_never_pass_the_budget_together,
         ),
         (
+            "a_machine_without_the_scopes_store_posts_nothing",
+            a_machine_without_the_scopes_store_posts_nothing,
+        ),
+        (
             "a_loops_worst_case_over_budget_or_cap_is_refused",
             a_loops_worst_case_over_budget_or_cap_is_refused,
         ),
@@ -4495,6 +4499,36 @@ fn two_dispatches_at_once_never_pass_the_budget_together() {
         "{codes:?}"
     );
     assert_eq!(e.adapter_calls("dispatch").len(), 1, "one was posted");
+}
+
+fn a_machine_without_the_scopes_store_posts_nothing() {
+    let e = Env::new("budget-far");
+    e.use_reviewed_market();
+    let file = e.task_file("F-1", &json!({}));
+    let far = e.dir.join("far");
+    fs::create_dir_all(far.join("spool")).unwrap();
+    for (strategy, network) in [("market", None), ("outsourced", Some("base-sepolia"))] {
+        let mut args = vec!["task", "dispatch", &file, "--strategy", strategy];
+        args.extend(["--domain", "api"]);
+        args.extend(network.iter().flat_map(|n| ["--network", *n]));
+        let o = Command::new(env!("CARGO_BIN_EXE_podio"))
+            .args(&args)
+            .env_clear()
+            .env("PATH", e.dir.display().to_string())
+            .env("HOME", &far)
+            .env("PODIO_STATE_ROOT", far.join("state"))
+            .env("PODIO_SPOOL", far.join("spool"))
+            .env("PODIO_SCOPE", "t")
+            .env("PODIO_ACTOR", "central")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(1), "{strategy}: {said}");
+        assert!(said.contains(strategy), "{said}");
+    }
+    assert!(e.adapter_calls("dispatch").is_empty() && e.calls().is_empty());
+    assert!(!far.join("state").exists(), "no second store was made");
 }
 
 fn a_payout_that_does_not_match_the_review_is_recorded_loudly() {
