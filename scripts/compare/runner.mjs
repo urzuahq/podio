@@ -19,7 +19,7 @@ const SERVICE = /api error:? \(?(401|403|429|5\d\d)|connection error|request tim
 export class Run {
   /// `login` is a command that puts the login in its environment and then starts Claude Code from
   /// `place`. `agentUsd` is a limit each agent gets from Claude Code itself, should the meter fail.
-  /// `startBelow` is the part of the account's five-hour limit from which no run goes on that has only begun.
+  /// `startBelow` is the part of the account's five-hour or weekly limit from which no run goes on that has only begun.
   constructor({
     id, limitUsd = 10, limitMs = 2 * 3600_000, agentUsd = limitUsd, startBelow = 0.7, ledger, logs,
     login = process.env.COMPARE_CLAUDE, place = join(homedir(), ".local/bin/claude"),
@@ -54,12 +54,17 @@ export class Run {
 
   /// Only the service knows how much of the account's limit is used, and says so with its first answer.
   /// So a run finds out by starting. From an agent's second answer on it goes on, whatever the share.
-  begun(five) {
-    if (this.stopped || this.window || !Number.isFinite(five?.utilization)) return;
-    this.window = { used: five.utilization, resetsAt: five.resetsAt };
-    if (five.utilization < this.startBelow || this.agents.some((a) => a.meter.answers.size > 1)) return;
-    this.service = `${Math.round(five.utilization * 100)}% of the account's five-hour limit is used`;
-    this.stop("five-hour limit");
+  begun(windows) {
+    if (this.stopped || this.window || !Number.isFinite(windows?.five_hour?.utilization)) return;
+    const share = (w) => (w ? { used: w.utilization, resetsAt: w.resetsAt } : null);
+    this.window = { fiveHour: share(windows.five_hour), week: share(windows.seven_day) };
+    if (this.agents.some((a) => a.meter.answers.size > 1)) return;
+    // The week first: when both are reached, its reset is the one to wait for.
+    for (const [name, w] of [["weekly", this.window.week], ["five-hour", this.window.fiveHour]]) {
+      if (!(w?.used >= this.startBelow)) continue;
+      this.service = `${Math.round(w.used * 100)}% of the account's ${name} limit is used`;
+      return this.stop(`${name} limit`);
+    }
   }
 
   /// The runner can't hold this run to the rules, through no doing of its agents: it starts again, and
@@ -111,7 +116,7 @@ export class Run {
         const has = [...(e.tools ?? [])].sort();
         if (has.join() !== NAMES.join()) this.fault(`${name} has other tools: ${has.join(", ")}`);
       }
-      if (e.type === "rate_limit_event") this.begun(e.rate_limit_info?.unifiedWindows?.five_hour);
+      if (e.type === "rate_limit_event") this.begun(e.rate_limit_info?.unifiedWindows);
       if (e.type === "result") a.result = e;
       if (e.event?.type === "message_delta" && e.event.delta?.stop_reason === "refusal") a.refusals++;
       if (e.event?.type === "message_delta" && e.event.delta?.stop_reason === "max_tokens") a.cut++;
