@@ -46,7 +46,7 @@ export function jobFolder() {
 }
 
 /// The most output tokens of one answer. Claude Code lets an agent go on after an answer that was cut.
-const ANSWER = 32_000;
+export const ANSWER = 32_000;
 
 /// What of the environment goes into the outer box: the login, and nothing that names this machine.
 const KEPT = ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL"];

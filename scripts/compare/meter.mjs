@@ -4,6 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, truncateSync } from "node:fs";
 import { createServer } from "node:net";
 import { basename, dirname, join } from "node:path";
+import { ANSWER } from "./sandbox.mjs";
 
 /// Dollars per million tokens at list prices: input, output, cache read, cache write for 5 minutes and for an hour.
 export const PRICES = {
@@ -121,7 +122,7 @@ export class AgentMeter {
   /// an answer that is cut off counts as well. It is meant to be too high rather than too low.
   estimate(tokens) {
     const a = this.answers.get(this.current);
-    a.estimate = (a.estimate ?? 0) + tokens;
+    a.estimate = Math.min(ANSWER, (a.estimate ?? 0) + tokens);
     a.usage.output_tokens = Math.max(a.usage.output_tokens ?? 0, Math.ceil(a.estimate));
   }
 

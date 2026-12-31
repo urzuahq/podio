@@ -102,9 +102,10 @@ test("an answer it can't count stops it at once", async () => {
 
 test("thinking that isn't shown counts while it happens, and stops the run in the middle of an answer", async () => {
   const { run, work, ledger } = await setup(() => [{ thinking: 400 }, "Done."]);
+  run.limitUsd = 0.4;
   assert.equal((await run.agent("one", "Go.", { work })).end, "cost limit");
   await run.close();
-  assert.ok(ledger.spent() >= 1 && ledger.spent() < 1.2, String(ledger.spent()));
+  assert.ok(ledger.spent() >= 0.4 && ledger.spent() < 0.5, String(ledger.spent()));
 });
 
 test("when the model's safeguard refuses, no other model goes on, and the run isn't started again", async () => {

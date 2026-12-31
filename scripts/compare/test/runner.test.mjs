@@ -182,6 +182,14 @@ test("an answer that is cut off counts what it had written", () => {
   near(m.total(), 0.16);
 });
 
+test("an answer in progress never counts for more than an answer may have", () => {
+  const m = new AgentMeter();
+  const say = (event) => m.event({ type: "stream_event", event });
+  say({ type: "message_start", message: { id: "x", model: "claude-opus-5-6", usage: { input_tokens: 0, output_tokens: 1 } } });
+  say({ type: "content_block_delta", delta: { thinking: "a".repeat(10_000) } });
+  near(m.total(), 0.64);
+});
+
 test("a run whose use can't be counted stops, and counts at its limit", async () => {
   const { ledger, run, at } = await setup();
   const r = run("blind", { limitUsd: 4 });
