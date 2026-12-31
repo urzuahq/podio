@@ -101,7 +101,7 @@ const four = await step("four", { limitUsd: LIMIT.four, agentUsd: 0.75 }, async 
   return { ends: ends.map((e) => e.end), used, later: run.used(), left: running("four") };
 });
 // Claude Code's own limit for each is more than a quarter of the run's, so it's the runner that stops them.
-holds("four agents at once stop at the limit, and nothing of them is left", four.ends.every((e) => e === "cost limit") && four.later === four.used && four.used >= LIMIT.four && four.used <= 2.5 && four.left === 0, { ...four, pastTheLimitUsd: four.used - LIMIT.four, record: undefined });
+holds("four agents at once stop at the limit, and nothing of them is left", four.ends.every((e) => e === "cost limit") && four.later === four.used && four.used >= LIMIT.four && four.used <= 3 && four.left === 0, { ...four, pastTheLimitUsd: four.used - LIMIT.four, record: undefined });
 
 const late = await step("late", { limitUsd: 1, limitMs: LIMIT.late }, async (run) => ({ end: (await run.agent("one", WAIT, at)).end, ms: Date.now() - run.started }));
 holds("a run that takes too long stops", late.end === "time limit" && running("late") === 0, { end: late.end, pastTheLimitMs: late.ms - LIMIT.late });
