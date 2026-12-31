@@ -84,6 +84,8 @@ Left out: #261 (208 + 77) needs a browser, #262 (2,046 + 1,745) is too large to 
 
 The practice jobs are drawn as the five were, from the eighteen pull requests of that week that fit the limits but have no review in the log: #150, #237, #240, #242, #244, #245, #246, #247, #251, #252, #253, #254, #255, #256, #260, #264, #265 and #281. Those with the lowest three SHA-256 of `<commit>:<pull request number>` are taken, and tried in the order of their hashes, where the commit is the first squash commit on `main` that merges this paragraph.
 
+**The practice jobs are #254, #251 and #242, in that order.** The commit is #297's, `4036c920700a081b74f4b7e6075123021b8f0bbc`. Their hashes begin `0fe2feb55be8f85c`, `17f72891efdb012f` and `19b18bb2525279ad`; the next is #237 with `22863dfa3ee7daf8`.
+
 ## Limits and how they are held
 
 - **$10 for each run,** at list prices, for all its agents together. `tools.agent` can't hold that: it learns an agent's cost only when the agent ends. So a small runner, written for this and used by both arms, starts the agents, reads the tokens of every answer as it comes, adds them up over the run, and stops all of the run's agents when the sum reaches $10. Everything a stopped agent used counts, the answer in progress too. An answer in progress counts by an estimate that is meant to be high, and by the service's own count once it ends. The answers in progress at that moment can go past the limit by a little: the real sum is published, and the rule below takes it as $10.
@@ -92,7 +94,7 @@ The practice jobs are drawn as the five were, from the eighteen pull requests of
 - **Agents see their own budget.** Claude Code tells each agent what is left of its limit. In both arms that is what is left of the run's $10 when the agent starts.
 - **Two hours for each run.** A run that reaches either limit is stopped and graded as it stands.
 - **At most two runs at a time,** so that they don't stop other work.
-- **No run starts from 70% of the account's five-hour limit,** practice included, for the same reason. The service tells the share only with an answer, so a run finds out with its first one, is stopped there and is started again after the limit resets. What such a start cost counts in the total and not in the run; for the plan it is a little more, since two agents begin. A share that is told only after an agent's second answer stops nothing, and a run that began below 70% goes on.
+- **No run starts from 70% of the account's five-hour limit or of its weekly one,** practice included, for the same reason. The service tells the share only with an answer, so a run finds out with its first one, is stopped there and is started again after that limit resets. What such a start cost counts in the total and not in the run; for the plan it is a little more, since two agents begin. A share that is told only after an agent's second answer stops nothing, and a run that began below 70% goes on.
 - **The runner is proven first,** on a job that isn't among the thirteen: with a low limit it has to stop four agents that work at the same time, a run that takes too long and an agent that crashes, and its sum has to agree with what Claude Code reports. That an agent can't read podio's history, its store, earlier sessions or another checkout on that machine, and can't reach the network, is shown by fixed commands in its box and by tests that run the real Claude Code against a stand-in for the service. No real agent was set to look for a way out: the model's safeguard refuses that as an attack. The proof may use $10 altogether, held by the runner itself and by a limit on each agent it starts, and what it used is published. The maintainer is asked for the spending cap only after that.
 - **The total is held as well.** The runner adds up everything: every run, the partial ones that are started again, the answers in progress at a stop, the proof, the practice and any other trial after it. It starts no run that could take the sum past the maintainer's cap, and stops all agents when the sum reaches it. A run that the cap stops, or that no longer starts because of it, is no result: a job without six complete runs gets no verdict and is published as that.
 
@@ -160,7 +162,7 @@ The runner's proof, the same day, then showed where that isn't enough. Of the 22
 In this order:
 
 1. The rules are merged and the five jobs drawn (done).
-2. The runner is proven (done), and the last rules are merged, which draws the three practice jobs.
+2. The runner is proven (done), and the last rules are merged, which draws the three practice jobs (done).
 3. The maintainer sets the spending cap.
 4. Each frozen by a commit: the version of Claude Code; the briefs of the practice jobs and of the five; their hidden tests, with proof that they fail before and pass after; the first words of the plan and of the single agent's prompt.
 5. The practice, three tries for each arm, with a commit for every change to those words.

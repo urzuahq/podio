@@ -124,23 +124,33 @@ test("a crash is the run's result; an outage or the account's limit lets it star
   near(ledger.spent(), 1.4);
 });
 
-test("from 70% of the five-hour limit no run goes on that has only begun; one that is under way does", async () => {
+test("from 70% of the five-hour or the weekly limit no run goes on that has only begun; one that is under way does", async () => {
   const { run, at } = await setup();
   const late = run("late");
   const ends = await Promise.all([0, 1].map((i) => late.agent(`a${i}`, plan({ window: [0.7], hang: true }), at)));
   assert.deepEqual(ends.map((e) => e.end), Array(2).fill("five-hour limit"));
   const record = await late.close();
-  assert.deepEqual([record.end, record.again, record.window], ["five-hour limit", true, { used: 0.7, resetsAt: 1798679400 }]);
+  assert.deepEqual([record.end, record.again, record.window.fiveHour], ["five-hour limit", true, { used: 0.7, resetsAt: 1798679400 }]);
+  const week = run("week");
+  assert.equal((await week.agent("one", plan({ window: [0.9], week: 0.7, hang: true }), at)).end, "weekly limit");
+  const waits = await week.close();
+  assert.deepEqual([waits.again, waits.window.week], [true, { used: 0.7, resetsAt: 1798992000 }]);
   const going = run("going");
   assert.equal((await going.agent("one", plan({ answers: 2, window: [0.69, 0.95] }), at)).end, "done");
   const kept = await going.close();
-  assert.deepEqual([kept.end, kept.again, kept.window.used], ["done", false, 0.69]);
+  assert.deepEqual([kept.end, kept.again, kept.window.fiveHour.used], ["done", false, 0.69]);
+  const alone = run("week-alone");
+  alone.begun({ five_hour: { utilization: 0.3, resetsAt: 1 } });
+  alone.begun({ seven_day: { utilization: 0.8, resetsAt: 2 } });
+  const apart = await alone.close();
+  assert.equal(apart.end, "weekly limit", "also when the service names the two apart");
+  assert.deepEqual(apart.window, { fiveHour: { used: 0.3, resetsAt: 1 }, week: { used: 0.8, resetsAt: 2 } });
   const told = run("told-late");
   assert.equal((await told.agent("one", plan({ answers: 4, window: [null, null, 0.71] }), at)).end, "done");
   assert.equal((await told.close()).again, false, "a share that comes late stops nothing");
   const over = run("over", { limitUsd: 0.2 });
   await over.agent("one", plan({ hang: true }), at);
-  over.begun({ utilization: 0.75, resetsAt: 1 });
+  over.begun({ five_hour: { utilization: 0.75, resetsAt: 1 } });
   assert.equal((await over.close()).again, false, "a run that has stopped isn't started again for the share");
 });
 
@@ -176,6 +186,14 @@ test("an answer that is cut off counts what it had written", () => {
   near(m.total(), 0.2);
   say({ type: "message_delta", usage: { output_tokens: 8000 } });
   near(m.total(), 0.16);
+});
+
+test("an answer in progress never counts for more than an answer may have", () => {
+  const m = new AgentMeter();
+  const say = (event) => m.event({ type: "stream_event", event });
+  say({ type: "message_start", message: { id: "x", model: "claude-opus-5-6", usage: { input_tokens: 0, output_tokens: 1 } } });
+  say({ type: "content_block_delta", delta: { thinking: "a".repeat(10_000) } });
+  near(m.total(), 0.64);
 });
 
 test("a run whose use can't be counted stops, and counts at its limit", async () => {
