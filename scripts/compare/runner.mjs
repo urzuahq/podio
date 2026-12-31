@@ -55,9 +55,11 @@ export class Run {
   /// Only the service knows how much of the account's limit is used, and says so with its first answer.
   /// So a run finds out by starting. From an agent's second answer on it goes on, whatever the share.
   begun(windows) {
-    if (this.stopped || this.window || !Number.isFinite(windows?.five_hour?.utilization)) return;
-    const share = (w) => (w ? { used: w.utilization, resetsAt: w.resetsAt } : null);
-    this.window = { fiveHour: share(windows.five_hour), week: share(windows.seven_day) };
+    if (this.stopped || this.window) return;
+    const share = (w) => (Number.isFinite(w?.utilization) ? { used: w.utilization, resetsAt: w.resetsAt } : null);
+    const told = { fiveHour: share(windows?.five_hour), week: share(windows?.seven_day) };
+    if (!told.fiveHour && !told.week) return;
+    this.window = told;
     if (this.agents.some((a) => a.meter.answers.size > 1)) return;
     // The week first: when both are reached, its reset is the one to wait for.
     for (const [name, w] of [["weekly", this.window.week], ["five-hour", this.window.fiveHour]]) {
