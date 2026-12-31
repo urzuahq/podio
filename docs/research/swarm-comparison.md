@@ -84,6 +84,8 @@ Left out: #261 (208 + 77) needs a browser, #262 (2,046 + 1,745) is too large to 
 
 The practice jobs are drawn as the five were, from the eighteen pull requests of that week that fit the limits but have no review in the log: #150, #237, #240, #242, #244, #245, #246, #247, #251, #252, #253, #254, #255, #256, #260, #264, #265 and #281. Those with the lowest three SHA-256 of `<commit>:<pull request number>` are taken, and tried in the order of their hashes, where the commit is the first squash commit on `main` that merges this paragraph.
 
+**The practice jobs are #254, #251 and #242, in that order.** The commit is #297's, `4036c920700a081b74f4b7e6075123021b8f0bbc`. Their hashes begin `0fe2feb55be8f85c`, `17f72891efdb012f` and `19b18bb2525279ad`; the next is #237 with `22863dfa3ee7daf8`.
+
 ## Limits and how they are held
 
 - **$10 for each run,** at list prices, for all its agents together. `tools.agent` can't hold that: it learns an agent's cost only when the agent ends. So a small runner, written for this and used by both arms, starts the agents, reads the tokens of every answer as it comes, adds them up over the run, and stops all of the run's agents when the sum reaches $10. Everything a stopped agent used counts, the answer in progress too. An answer in progress counts by an estimate that is meant to be high, and by the service's own count once it ends. The answers in progress at that moment can go past the limit by a little: the real sum is published, and the rule below takes it as $10.
@@ -160,7 +162,7 @@ The runner's proof, the same day, then showed where that isn't enough. Of the 22
 In this order:
 
 1. The rules are merged and the five jobs drawn (done).
-2. The runner is proven (done), and the last rules are merged, which draws the three practice jobs.
+2. The runner is proven (done), and the last rules are merged, which draws the three practice jobs (done).
 3. The maintainer sets the spending cap.
 4. Each frozen by a commit: the version of Claude Code; the briefs of the practice jobs and of the five; their hidden tests, with proof that they fail before and pass after; the first words of the plan and of the single agent's prompt.
 5. The practice, three tries for each arm, with a commit for every change to those words.
