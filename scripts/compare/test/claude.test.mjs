@@ -147,3 +147,10 @@ test("an answer has a limit, and an agent goes on after one that was cut", async
   assert.deepEqual([...new Set(api.requests.map((r) => r.max_tokens))], [32_000]);
   assert.equal((await run.close()).agents[0].cut, 1);
 });
+
+test("an agent ends at its fourth cut answer in a row, and that is the run's result", async () => {
+  const { run, work, api } = await setup(() => ["A part", CUT]);
+  assert.match((await run.agent("one", "Go.", { work })).end, /^failed/);
+  const record = await run.close();
+  assert.deepEqual([api.requests.length, record.agents[0].cut, record.again], [4, 4, false]);
+});

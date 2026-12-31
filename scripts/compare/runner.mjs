@@ -5,7 +5,7 @@ import { accessSync, constants, createWriteStream, mkdirSync, realpathSync } fro
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { createInterface } from "node:readline";
-import { AgentMeter } from "./meter.mjs";
+import { AgentMeter, OtherModel } from "./meter.mjs";
 import { tiedArgs, writeLauncher } from "./sandbox.mjs";
 
 export const MODEL = "claude-opus-5-6";
@@ -35,6 +35,7 @@ export class Run {
     this.agents = [];
     this.stopped = null;
     this.service = null;
+    this.broken = null;
     this.window = null;
     mkdirSync(logs, { recursive: true });
     this.key = ledger.begin(id, limitUsd, () => this.used());
@@ -52,13 +53,21 @@ export class Run {
   }
 
   /// Only the service knows how much of the account's limit is used, and says so with its first answer.
-  /// So a run finds out by starting. Later it goes on, whatever the share: stopping it would waste it.
+  /// So a run finds out by starting. From an agent's second answer on it goes on, whatever the share.
   begun(five) {
-    if (this.window || !Number.isFinite(five?.utilization)) return;
+    if (this.stopped || this.window || !Number.isFinite(five?.utilization)) return;
     this.window = { used: five.utilization, resetsAt: five.resetsAt };
-    if (five.utilization < this.startBelow) return;
+    if (five.utilization < this.startBelow || this.agents.some((a) => a.meter.answers.size > 1)) return;
     this.service = `${Math.round(five.utilization * 100)}% of the account's five-hour limit is used`;
     this.stop("five-hour limit");
+  }
+
+  /// The runner can't hold this run to the rules, through no doing of its agents: it starts again, and
+  /// this try counts at its full limit.
+  fault(why) {
+    this.uncounted ??= why;
+    if (!this.stopped) this.broken = why;
+    this.stop(why);
   }
 
   /// Stops every agent of the run at once; none starts after it.
@@ -100,7 +109,7 @@ export class Run {
       if (e.type !== "stream_event") log.write(line + "\n");
       if (e.type === "system" && e.subtype === "init") {
         const has = [...(e.tools ?? [])].sort();
-        if (has.join() !== NAMES.join()) this.stop(`${name} has other tools: ${has.join(", ")}`);
+        if (has.join() !== NAMES.join()) this.fault(`${name} has other tools: ${has.join(", ")}`);
       }
       if (e.type === "rate_limit_event") this.begun(e.rate_limit_info?.unifiedWindows?.five_hour);
       if (e.type === "result") a.result = e;
@@ -110,8 +119,10 @@ export class Run {
         a.meter.event(e);
         this.check();
       } catch (err) {
-        this.uncounted = String(err.message ?? err);
-        this.stop(`can't count: ${this.uncounted}`);
+        if (err instanceof OtherModel) {
+          this.uncounted ??= err.message;
+          this.stop(`another model: ${err.message}`);
+        } else this.fault(`can't count: ${err.message ?? err}`);
       }
     });
     a.done = new Promise((resolve) => {
@@ -153,7 +164,7 @@ export class Run {
     const record = {
       end: this.stopped === "closed" ? "done" : this.stopped,
       uncounted: this.uncounted,
-      again: this.service !== null,
+      again: this.service !== null || this.broken !== null,
       service: this.service,
       window: this.window,
       ms: Date.now() - this.started,

@@ -135,6 +135,13 @@ test("from 70% of the five-hour limit no run goes on that has only begun; one th
   assert.equal((await going.agent("one", plan({ answers: 2, window: [0.69, 0.95] }), at)).end, "done");
   const kept = await going.close();
   assert.deepEqual([kept.end, kept.again, kept.window.used], ["done", false, 0.69]);
+  const told = run("told-late");
+  assert.equal((await told.agent("one", plan({ answers: 4, window: [null, null, 0.71] }), at)).end, "done");
+  assert.equal((await told.close()).again, false, "a share that comes late stops nothing");
+  const over = run("over", { limitUsd: 0.2 });
+  await over.agent("one", plan({ hang: true }), at);
+  over.begun({ utilization: 0.75, resetsAt: 1 });
+  assert.equal((await over.close()).again, false, "a run that has stopped isn't started again for the share");
 });
 
 test("the cap holds everything: no run starts that could pass it, also after a restart", async () => {
@@ -153,11 +160,12 @@ test("the cap holds everything: no run starts that could pass it, also after a r
 });
 
 test("an agent with any other tool is stopped as it starts", async () => {
-  const { run, at } = await setup();
+  const { ledger, run, at } = await setup();
   const r = run("tools");
   const end = await r.agent("one", plan({ tools: ["Bash", "mcp__box__shell"], hang: true }), at);
   assert.match(end.end, /has other tools: Bash/);
-  await r.close();
+  assert.equal((await r.close()).again, true);
+  near(ledger.spent(), 10);
 });
 
 test("an answer that is cut off counts what it had written", () => {
@@ -174,8 +182,14 @@ test("a run whose use can't be counted stops, and counts at its limit", async ()
   const { ledger, run, at } = await setup();
   const r = run("blind", { limitUsd: 4 });
   assert.match((await r.agent("one", plan({ uncounted: true, hang: true }), at)).end, /^can't count/);
-  assert.match((await r.close()).uncounted, /didn't count/);
+  const record = await r.close();
+  assert.match(record.uncounted, /didn't count/);
+  assert.equal(record.again, true, "the agent did nothing wrong");
   near(ledger.spent(), 4);
+  const changed = run("changed", { limitUsd: 4 });
+  assert.match((await changed.agent("one", plan({ uncounted: true, other: "claude-new", hang: true }), at)).end, /^another model: claude-new/);
+  assert.equal((await changed.close()).again, false, "another model's answer has its own rule");
+  near(ledger.spent(), 8);
   const m = new AgentMeter();
   const start = (message) => () => m.event({ type: "stream_event", event: { type: "message_start", message } });
   assert.throws(start({ id: "x", model: "claude-new", usage: { input_tokens: 1 } }), /no price/);

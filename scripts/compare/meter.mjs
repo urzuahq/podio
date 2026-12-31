@@ -36,6 +36,9 @@ const LAG = 200;
 /// that: the tokens to a character shown.
 const SHOWN = 5;
 
+/// Another model than the run's own was used. That is how the run went, and no fault of the runner's.
+export class OtherModel extends Error {}
+
 /// One agent's use. A stream names each answer's tokens when it starts and again, growing, until it ends.
 export class AgentMeter {
   /// `model` is the only one that may answer.
@@ -57,7 +60,7 @@ export class AgentMeter {
   event(e) {
     if (e.type === "stream_event" && e.event.type === "message_start") {
       const m = e.event.message;
-      if (this.model && m.model !== this.model) throw new Error(`${m.model} answered instead of ${this.model}`);
+      if (this.model && m.model !== this.model) throw new OtherModel(`${m.model} answered instead of ${this.model}`);
       if (!PRICES[m.model]) throw new Error(`no price for ${m.model}`);
       if (!Number.isFinite(m.usage?.input_tokens)) throw new Error("an answer came without its token counts");
       this.current = m.id;
@@ -78,6 +81,7 @@ export class AgentMeter {
       a.final = e.event.usage?.output_tokens;
       this.added += (a.final ?? 0) * CHARS;
     } else if (e.type === "assistant" && e.message.model !== "<synthetic>" && !this.answers.has(e.message.id)) {
+      if (this.model && e.message.model !== this.model) throw new OtherModel(`${e.message.model} answered instead of ${this.model}`);
       throw new Error("an answer came that the stream didn't count");
     } else if (e.type === "user") {
       this.added += JSON.stringify(e.message?.content ?? "").length;
@@ -95,7 +99,7 @@ export class AgentMeter {
     } else if (e.type === "result") {
       this.waiting = 0;
       const others = Object.keys(e.modelUsage ?? {}).filter((name) => this.model && name !== this.model);
-      if (others.length) throw new Error(`${others.join(", ")} was used beside ${this.model}`);
+      if (others.length) throw new OtherModel(`${others.join(", ")} was used beside ${this.model}`);
       // Claude Code also makes small calls of its own that the stream doesn't show.
       if (typeof e.total_cost_usd === "number") this.extra = Math.max(0, e.total_cost_usd - this.streamed());
     }
