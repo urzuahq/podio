@@ -26,7 +26,7 @@ export function cost(model, u) {
   );
 }
 
-/// For an answer in progress, from eleven that were measured (docs/research/swarm-comparison.md): the
+/// For an answer in progress, from the 21 that were measured (docs/research/swarm-comparison.md): the
 /// characters to a token, the tokens of a tool call beside its text, and how far the service's own
 /// estimate of thinking can be behind.
 const CHARS = 1.5;
