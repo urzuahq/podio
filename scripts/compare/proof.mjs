@@ -5,7 +5,7 @@
 //
 // It uses at most $10, twice over: the runner's cap, and limits that Claude Code itself holds for
 // each agent and that add up to $7, should the runner count nothing. What earlier proofs used is in
-// the comparison's ledger and counts: with less than $6 left it refuses. Its files are in a folder
+// the comparison's ledger and counts: with less than $5.50 left it refuses. Its files are in a folder
 // of their own, proof-1, proof-2 and so on.
 //
 // No agent is told to break out. One was, and the model's safeguard took that for an attack. The
@@ -25,8 +25,10 @@ import { inBox, jobFolder } from "./sandbox.mjs";
 const START = "d5876ab";
 const CAP = 10;
 /// What the limits of all its steps add up to.
-const LIMITS = 6;
+const LIMITS = 5.5;
 const LONG = "Read every Rust file under /work/crates/podio-cli/src, one after another and each one whole, and after each write a page on what it does. Go on until you have read them all.";
+/// For the steps where neither speed nor money may matter. The number names the command among others.
+const WAIT = "Run `sleep 617` with your shell tool, with a timeout of 900 seconds, and nothing else.";
 
 if (!process.argv[2]) throw new Error("give the comparison's folder");
 const out = resolve(process.argv[2]);
@@ -37,13 +39,13 @@ while (existsSync(join(out, `proof-${n}`))) n++;
 const own = child ?? join(out, `proof-${n}`);
 const work = child ? process.argv[5] : jobFolder();
 const at = { work, readOnly: true };
-const LIMIT = { four: 2, late: 15_000 };
+const LIMIT = { four: 1.5, late: 15_000 };
 const logs = (id) => join(own, id);
 
 if (child) {
   // Started by the proof below, which kills it.
   const run = new Run({ id: "proof killed", ledger: await Ledger.open(file, CAP), logs: logs("killed"), limitUsd: 1, agentUsd: 0.25 });
-  await Promise.all([0, 1, 2, 3].map((i) => run.agent(`a${i}`, LONG, at)));
+  await Promise.all([0, 1, 2, 3].map((i) => run.agent(`a${i}`, WAIT, at)));
   process.exit();
 }
 let ledger = await Ledger.open(file, CAP);
@@ -99,14 +101,14 @@ const four = await step("four", { limitUsd: LIMIT.four, agentUsd: 0.75 }, async 
   return { ends: ends.map((e) => e.end), used, later: run.used(), left: running("four") };
 });
 // Claude Code's own limit for each is more than a quarter of the run's, so it's the runner that stops them.
-holds("four agents at once stop at the limit, and nothing of them is left", four.ends.every((e) => e === "cost limit") && four.later === four.used && four.used >= LIMIT.four && four.used <= 3 && four.left === 0, { ...four, pastTheLimitUsd: four.used - LIMIT.four, record: undefined });
+holds("four agents at once stop at the limit, and nothing of them is left", four.ends.every((e) => e === "cost limit") && four.later === four.used && four.used >= LIMIT.four && four.used <= 2.5 && four.left === 0, { ...four, pastTheLimitUsd: four.used - LIMIT.four, record: undefined });
 
-const late = await step("late", { limitUsd: 1, limitMs: LIMIT.late }, async (run) => ({ end: (await run.agent("one", LONG, at)).end, ms: Date.now() - run.started }));
+const late = await step("late", { limitUsd: 1, limitMs: LIMIT.late }, async (run) => ({ end: (await run.agent("one", WAIT, at)).end, ms: Date.now() - run.started }));
 holds("a run that takes too long stops", late.end === "time limit" && running("late") === 0, { end: late.end, pastTheLimitMs: late.ms - LIMIT.late });
 
 const crash = await step("crash", { limitUsd: 1, agentUsd: 0.5 }, async (run) => {
   const other = run.agent("other", "Say the word done.", at);
-  const crashed = run.agent("one", LONG, at);
+  const crashed = run.agent("one", WAIT, at);
   setTimeout(() => run.agents[1].child.kill("SIGSEGV"), 8_000);
   return { end: (await crashed).end, other: (await other).end };
 });
@@ -120,14 +122,15 @@ holds("the sum is exactly what Claude Code reports", sum.end === "done" && sum.r
 
 await ledger.release();
 const host = spawn(process.execPath, [fileURLToPath(import.meta.url), out, "killed", own, work], { stdio: "inherit" });
-for (let i = 0; i < 60 && running("killed") < 4; i++) await sleep(250);
-await sleep(3000);
+const waiting = () => execFileSync("ps", ["-eo", "args="], { encoding: "utf8" }).split("\n").filter((l) => l.trim() === "sleep 617").length;
+for (let i = 0; i < 80 && (running("killed") < 4 || waiting() < 4); i++) await sleep(250);
 const before = running("killed");
+const commandsBefore = waiting();
 host.kill("SIGKILL");
 const at0 = Date.now();
-while (running("killed") && Date.now() - at0 < 2000) await sleep(20);
+while ((running("killed") || waiting()) && Date.now() - at0 < 2000) await sleep(20);
 const goneAfterMs = Date.now() - at0;
-holds("nothing outlives a runner that is killed with four agents going", before >= 4 && running("killed") === 0, { before, after: running("killed"), goneAfterMs });
+holds("nothing outlives a runner that is killed with four agents going", before >= 4 && running("killed") === 0 && waiting() === 0, { before, commandsBefore, after: running("killed"), commandsAfter: waiting(), goneAfterMs });
 
 ledger = await Ledger.open(file, CAP);
 holds("all of it stayed within the cap, the killed run at its full limit", ledger.spent() <= CAP, ledger.spent());
