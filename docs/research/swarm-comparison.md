@@ -61,7 +61,7 @@ Left out: #261 (208 + 77) needs a browser, #262 (2,046 + 1,745) is too large to 
 
 ## What both arms share
 
-- **The model:** Claude Opus 5.6, the one podio's own agents run on now, at effort *high*, in one version of Claude Code that is noted before the first run and kept.
+- **The model:** Claude Opus 5.6, the one podio's own agents run on now, at effort *high*, in one version of Claude Code that is noted before the first run and kept. Claude Code's own change to another model is switched off, and a run in which another model answers all the same is stopped.
 - **The tools:** reading and editing files, and a shell. No agent in either arm can start another by itself.
 - **The brief,** the starting commit, the machine and the limits below.
 - **Nothing to look up.** The agent gets the files at the starting commit with no later history, no memory of earlier work, no access to podio's records and no network but the model. The model could still know a public repository from its training; these changes are days old, so that is unlikely.
@@ -84,10 +84,12 @@ The plan may be tried out and changed on other jobs, never on any of the thirtee
 
 ## Limits and how they are held
 
-- **$10 for each run,** at list prices, for all its agents together. `tools.agent` can't hold that: it learns an agent's cost only when the agent ends. So a small runner, written for this and used by both arms, starts the agents, reads the tokens of every answer as it comes, adds them up over the run, and stops all of the run's agents when the sum reaches $10. What a stopped agent used counts, up to its last complete answer. The answers in progress at that moment can go past the limit by a little: the real sum is published, and the rule below takes it as $10.
+- **$10 for each run,** at list prices, for all its agents together. `tools.agent` can't hold that: it learns an agent's cost only when the agent ends. So a small runner, written for this and used by both arms, starts the agents, reads the tokens of every answer as it comes, adds them up over the run, and stops all of the run's agents when the sum reaches $10. What a stopped agent used counts, up to its last complete answer. An answer in progress counts by an estimate that is meant to be high, and by the service's own count once it ends. The answers in progress at that moment can go past the limit by a little: the real sum is published, and the rule below takes it as $10.
+- **What a stopped agent can hide.** Claude Code shortens a long conversation with a request of its own, whose cost is in its final report only. Until then the runner counts it as if the conversation came from the cache. For an agent that was stopped after it, the result names each one with what it would have cost without the cache: one long agent has more of them than several short ones, and too low a count would favour the one agent.
+- **Agents see their own budget.** Claude Code tells each agent what is left of its limit. In both arms that is what is left of the run's $10 when the agent starts.
 - **Two hours for each run.** A run that reaches either limit is stopped and graded as it stands.
 - **At most two runs at a time,** so that they don't stop other work.
-- **The runner is proven first,** on a job that isn't among the thirteen: with a low limit it has to stop four agents that work at the same time, a run that takes too long and an agent that crashes, and its sum has to agree with what Claude Code reports. It also has to show, by trying, that an agent it starts can't read podio's history, its store, earlier sessions or another checkout on that machine, and can't reach the network except the model. The proof may use $10 altogether, held by the runner itself and by a limit on each agent it starts, and what it used is published. The maintainer is asked for the spending cap only after that.
+- **The runner is proven first,** on a job that isn't among the thirteen: with a low limit it has to stop four agents that work at the same time, a run that takes too long and an agent that crashes, and its sum has to agree with what Claude Code reports. That an agent can't read podio's history, its store, earlier sessions or another checkout on that machine, and can't reach the network, is shown by fixed commands in its box and by tests that run the real Claude Code against a stand-in for the service. No real agent was set to look for a way out: the model's safeguard refuses that as an attack. The proof may use $10 altogether, held by the runner itself and by a limit on each agent it starts, and what it used is published. The maintainer is asked for the spending cap only after that.
 - **The total is held as well.** The runner adds up everything: every run, the partial ones that are started again, the answers in progress at a stop, the proof, and any trial after it. It starts no run that could take the sum past the maintainer's cap, and stops all agents when the sum reaches it.
 
 ## How a run is graded
@@ -98,6 +100,12 @@ The plan may be tried out and changed on other jobs, never on any of the thirtee
 - **Recorded:** tests passed and broken, cost, wall time, tokens, how it ended, and any question asked.
 
 **A run that ends otherwise.** A run is started again, from the beginning, only when the model's service, the account's own limit or the machine stopped it, as shown by the error itself. The partial run is published with that error. Everything else counts as the run's result, an agent that gives up or crashes by its own doing included. Nobody restarts a run because of how it was going.
+
+**When the model's safeguard refuses.** The model has a safeguard that can withhold an answer, also in ordinary work. Claude Code then goes on once by itself, in both arms. If it is refused again, that agent has ended. That is the run's result: it is graded as it stands and published as refused, and it isn't started again, whichever arm it is in. The same goes for a run stopped because another model answered.
+
+**In the plan,** when one of its agents is refused, the others go on, as in real use. The next step gets what there is, and where a report is missing, a line that says so. If the builder is refused, the files are graded as it left them.
+
+If an agent is refused for good in two or more of a job's six runs, in either arm, the job gets no verdict: it shows something about the safeguard and that job, and not about one agent against a plan. Its runs are published all the same, and no other job takes its place. A plan starts more agents and so has more chances of a refusal, which makes this rule kinder to the plan than to one agent. So the refused runs are published for each arm, and for such a job also what the rule for the result would have said.
 
 **Order:** the thirty runs are shuffled with a seed that is committed before the first run.
 
@@ -110,7 +118,7 @@ For each job, with three runs in each arm:
 - **More for more money** if every run of one arm passes more tests than every run of the other, and costs aren't as above. It is reported as that, and not as better.
 - **No difference shown** in every other case.
 
-**What podio may say.** Only "this plan was better on N of these five jobs", with all five named and the runs linked, and only from two jobs on. If there were no difference at all, three runs would all beat three others by chance 1 time in 20 for a given arm and 1 in 10 for either. Over five jobs the plan would then come out better on at least one about 23% of the time, and on at least two about 2%. One job of five is reported and claims nothing. Three repeats can show a large difference and not a small one. The result holds for this model and these jobs; another model needs its own runs.
+**What podio may say.** Only one sentence that has both directions: "this plan was better on N of these five jobs and worse on M", with how many showed no difference, cost more for more, or got no verdict, how many runs of each arm the safeguard ended, all five jobs named and the runs linked. It says that either side was better only from two jobs on. If there were no difference at all, three runs would all beat three others by chance 1 time in 20 for a given arm and 1 in 10 for either. Over five jobs the plan would then come out better on at least one about 23% of the time, and on at least two about 2%. One job of five is reported and claims nothing. Three repeats can show a large difference and not a small one. The result holds for this model and these jobs; another model needs its own runs.
 
 Every run is published, the stopped and failed ones too, and also if one agent wins.
 
@@ -127,6 +135,10 @@ From the tokens of twenty earlier sessions in which one Opus agent worked on one
 These are prices per token, used as a common measure. If the runs go through a Claude plan rather than an API key, no such bill comes; they use up the plan's limits instead, which other work shares.
 
 Nothing is known yet about what a plan costs here; the limit for each run holds for it too. Writing the briefs, the tests and the runner, and trying the runner and the plan out, comes on top.
+
+### How the estimate was set
+
+Measured on 31 December 2026 with eleven ordinary jobs outside the comparison, 21 answers in all, for $0.58. The service estimates hidden thinking in steps and was behind the final count by 19 to 161 tokens, whether the thinking was short or long, so an allowance of 200 is added and not a factor alone. A token was 1.8 characters or more, least in mathematics; the runner takes 1.5. A tool call cost up to about 80 tokens beside its text; it takes 100. With that, every answer but one of three tokens was estimated 20% or more above its count, and the longest, of 6,556 tokens, by 5,632 tokens or $0.11. The longest thinking seen was 1,429 tokens, so much longer thinking is not covered by the measurement.
 
 ## Before the first run
 
