@@ -190,6 +190,10 @@ test("thinking without text counts by the service's estimate, and the estimate i
   say({ type: "content_block_start", content_block: { type: "tool_use" } });
   say({ type: "content_block_delta", delta: { type: "input_json_delta", partial_json: "a".repeat(1350) } });
   near(m.total(), 0.2);
+  const shown = new AgentMeter();
+  shown.event({ type: "stream_event", event: { type: "message_start", message: { id: "y", model: "claude-opus-5-6", usage: { input_tokens: 0, output_tokens: 1 } } } });
+  shown.event({ type: "stream_event", event: { type: "content_block_delta", delta: { type: "thinking_delta", thinking: "a".repeat(200) } } });
+  near(shown.total(), 0.02);
   assert.deepEqual(m.estimates(), [], "it hasn't ended");
   say({ type: "message_delta", usage: { output_tokens: 9500 } });
   assert.deepEqual(m.estimates(), [{ estimated: 10_000, final: 9500 }]);

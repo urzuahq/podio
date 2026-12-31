@@ -141,7 +141,9 @@ Nothing is known yet about what a plan costs here; the limit for each run holds 
 
 ### How the estimate was set
 
-Measured on 31 December 2026 with eleven ordinary jobs outside the comparison, 21 answers in all, for $0.58. The service estimates hidden thinking in steps and was behind the final count by 19 to 161 tokens, whether the thinking was short or long, so an allowance of 200 is added and not a factor alone. A token was 1.8 characters or more, least in mathematics; the runner takes 1.5. A tool call cost up to about 80 tokens beside its text; it takes 100. With that, every answer but one of three tokens was estimated 20% or more above its count, and the longest, of 6,556 tokens, by 5,632 tokens or $0.11. The longest thinking seen was 1,429 tokens, so much longer thinking is not covered by the measurement; the limit on each answer bounds it.
+Measured on 31 December 2026 with eleven ordinary jobs outside the comparison, 21 answers in all, for $0.58. The service estimates hidden thinking in steps and was behind the final count by 19 to 161 tokens, whether the thinking was short or long, so an allowance of 200 is added and not a factor alone. A token was 1.8 characters or more, least in mathematics; the runner takes 1.5. A tool call cost up to about 80 tokens beside its text; it takes 100. With that, every answer of these but one of three tokens was estimated 20% or more above its count, and the longest, of 6,556 tokens, by 5,632 tokens or $0.11.
+
+The runner's proof, the same day, then showed where that isn't enough. Of 22 answers in progress nine were estimated too low, the worst at 388 for 914 tokens: when the model shows a line of its thinking, the service doesn't announce the 500 to 800 tokens behind some 200 characters. So shown thinking counts at five tokens a character. The longest hidden thinking seen was 1,429 tokens, and nothing here says how much a much longer one would hide. What bounds it is the limit on each answer.
 
 ## Before the first run
 

@@ -32,6 +32,9 @@ export function cost(model, u) {
 const CHARS = 1.5;
 const CALL = 100;
 const LAG = 200;
+/// A line of thinking that is shown stands for far more that isn't, and the service doesn't announce
+/// that: the tokens to a character shown.
+const SHOWN = 5;
 
 /// One agent's use. A stream names each answer's tokens when it starts and again, growing, until it ends.
 export class AgentMeter {
@@ -65,9 +68,8 @@ export class AgentMeter {
     } else if (e.type === "stream_event" && e.event.type === "content_block_delta" && this.current) {
       // Thinking that isn't shown comes without text, as steps of the service's own estimate.
       const d = e.event.delta;
-      const length = (d.text ?? d.thinking ?? d.partial_json ?? "").length;
       if (d.estimated_tokens !== undefined) this.think(d.estimated_tokens);
-      else this.estimate(length / CHARS);
+      this.estimate((d.text ?? d.partial_json ?? "").length / CHARS + (d.thinking ?? "").length * SHOWN);
     } else if (e.type === "stream_event" && e.event.type === "content_block_start" && this.current) {
       if (e.event.content_block?.type === "tool_use") this.estimate(CALL);
     } else if (e.type === "stream_event" && e.event.type === "message_delta" && this.current) {
