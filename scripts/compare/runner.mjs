@@ -55,14 +55,15 @@ export class Run {
   /// Only the service knows how much of the account's limit is used, and says so with its first answer.
   /// So a run finds out by starting. From an agent's second answer on it goes on, whatever the share.
   begun(windows) {
-    if (this.stopped || this.window) return;
-    const share = (w) => (Number.isFinite(w?.utilization) ? { used: w.utilization, resetsAt: w.resetsAt } : null);
-    const told = { fiveHour: share(windows?.five_hour), week: share(windows?.seven_day) };
+    if (this.stopped) return;
+    // The two can come apart, and only the first of each says how the account stood at the start.
+    const first = (known, w) => (!known && Number.isFinite(w?.utilization) ? { used: w.utilization, resetsAt: w.resetsAt } : null);
+    const told = { fiveHour: first(this.window?.fiveHour, windows?.five_hour), week: first(this.window?.week, windows?.seven_day) };
     if (!told.fiveHour && !told.week) return;
-    this.window = told;
+    this.window = { fiveHour: this.window?.fiveHour ?? told.fiveHour, week: this.window?.week ?? told.week };
     if (this.agents.some((a) => a.meter.answers.size > 1)) return;
     // The week first: when both are reached, its reset is the one to wait for.
-    for (const [name, w] of [["weekly", this.window.week], ["five-hour", this.window.fiveHour]]) {
+    for (const [name, w] of [["weekly", told.week], ["five-hour", told.fiveHour]]) {
       if (!(w?.used >= this.startBelow)) continue;
       this.service = `${Math.round(w.used * 100)}% of the account's ${name} limit is used`;
       return this.stop(`${name} limit`);

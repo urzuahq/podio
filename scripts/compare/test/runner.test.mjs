@@ -140,8 +140,11 @@ test("from 70% of the five-hour or the weekly limit no run goes on that has only
   const kept = await going.close();
   assert.deepEqual([kept.end, kept.again, kept.window.fiveHour.used], ["done", false, 0.69]);
   const alone = run("week-alone");
-  alone.begun({ seven_day: { utilization: 0.8, resetsAt: 1 } });
-  assert.equal((await alone.close()).end, "weekly limit", "also when the service names only the week");
+  alone.begun({ five_hour: { utilization: 0.3, resetsAt: 1 } });
+  alone.begun({ seven_day: { utilization: 0.8, resetsAt: 2 } });
+  const apart = await alone.close();
+  assert.equal(apart.end, "weekly limit", "also when the service names the two apart");
+  assert.deepEqual(apart.window, { fiveHour: { used: 0.3, resetsAt: 1 }, week: { used: 0.8, resetsAt: 2 } });
   const told = run("told-late");
   assert.equal((await told.agent("one", plan({ answers: 4, window: [null, null, 0.71] }), at)).end, "done");
   assert.equal((await told.close()).again, false, "a share that comes late stops nothing");
