@@ -2,9 +2,10 @@
 import { createServer } from "node:http";
 
 /// `script(n, body)` gives the content blocks of the nth answer: strings, {name, input} for a tool, or
-/// REFUSED for the model's safeguard, or
+/// REFUSED for the model's safeguard, CUT for an answer that reached its limit, or
 /// {thinking} for that many steps of 1,000 tokens that aren't shown, as the service sends them.
 export const REFUSED = { refused: true };
+export const CUT = { cut: true };
 
 export async function fakeApi(script, { model, usage = { input_tokens: 1000, output_tokens: 1, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } } = {}) {
   const requests = [];
@@ -22,7 +23,7 @@ export async function fakeApi(script, { model, usage = { input_tokens: 1000, out
       res.writeHead(200, { "content-type": "text/event-stream" });
       const send = (o) => res.write(`event: ${o.type}\ndata: ${JSON.stringify(o)}\n\n`);
       send({ type: "message_start", message: { id: `msg_${requests.length}`, type: "message", role: "assistant", model: model ?? body.model, content: [], stop_reason: null, usage: typeof usage === "function" ? usage(requests.length) : usage } });
-      for (const [index, b] of blocks.filter((b) => b !== REFUSED).entries()) {
+      for (const [index, b] of blocks.filter((b) => b !== REFUSED && b !== CUT).entries()) {
         if (b.thinking) {
           send({ type: "content_block_start", index, content_block: { type: "thinking", thinking: "", signature: "" } });
           for (let i = 0; i < b.thinking && !res.destroyed; i++) {
@@ -38,7 +39,7 @@ export async function fakeApi(script, { model, usage = { input_tokens: 1000, out
         send({ type: "content_block_delta", index, delta: said ? { type: "text_delta", text: b } : { type: "input_json_delta", partial_json: JSON.stringify(b.input) } });
         send({ type: "content_block_stop", index });
       }
-      send({ type: "message_delta", delta: { stop_reason: refused ? "refusal" : tool ? "tool_use" : "end_turn", ...(refused && { stop_details: { type: "refusal", category: "cyber", explanation: "A stand-in's refusal." } }) }, usage: { output_tokens: 500 } });
+      send({ type: "message_delta", delta: { stop_reason: refused ? "refusal" : blocks.includes(CUT) ? "max_tokens" : tool ? "tool_use" : "end_turn", ...(refused && { stop_details: { type: "refusal", category: "cyber", explanation: "A stand-in's refusal." } }) }, usage: { output_tokens: 500 } });
       send({ type: "message_stop" });
       res.end();
     });

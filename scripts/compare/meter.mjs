@@ -26,12 +26,18 @@ export function cost(model, u) {
   );
 }
 
-/// For an answer in progress, from eleven that were measured (docs/research/swarm-comparison.md): the
+/// For an answer in progress, from the 21 that were measured (docs/research/swarm-comparison.md): the
 /// characters to a token, the tokens of a tool call beside its text, and how far the service's own
 /// estimate of thinking can be behind.
 const CHARS = 1.5;
 const CALL = 100;
 const LAG = 200;
+/// A line of thinking that is shown stands for far more that isn't, and the service doesn't announce
+/// that: the tokens to a character shown.
+const SHOWN = 5;
+
+/// Another model than the run's own was used. That is how the run went, and no fault of the runner's.
+export class OtherModel extends Error {}
 
 /// One agent's use. A stream names each answer's tokens when it starts and again, growing, until it ends.
 export class AgentMeter {
@@ -54,7 +60,7 @@ export class AgentMeter {
   event(e) {
     if (e.type === "stream_event" && e.event.type === "message_start") {
       const m = e.event.message;
-      if (this.model && m.model !== this.model) throw new Error(`${m.model} answered instead of ${this.model}`);
+      if (this.model && m.model !== this.model) throw new OtherModel(`${m.model} answered instead of ${this.model}`);
       if (!PRICES[m.model]) throw new Error(`no price for ${m.model}`);
       if (!Number.isFinite(m.usage?.input_tokens)) throw new Error("an answer came without its token counts");
       this.current = m.id;
@@ -65,9 +71,8 @@ export class AgentMeter {
     } else if (e.type === "stream_event" && e.event.type === "content_block_delta" && this.current) {
       // Thinking that isn't shown comes without text, as steps of the service's own estimate.
       const d = e.event.delta;
-      const length = (d.text ?? d.thinking ?? d.partial_json ?? "").length;
       if (d.estimated_tokens !== undefined) this.think(d.estimated_tokens);
-      else this.estimate(length / CHARS);
+      this.estimate((d.text ?? d.partial_json ?? "").length / CHARS + (d.thinking ?? "").length * SHOWN);
     } else if (e.type === "stream_event" && e.event.type === "content_block_start" && this.current) {
       if (e.event.content_block?.type === "tool_use") this.estimate(CALL);
     } else if (e.type === "stream_event" && e.event.type === "message_delta" && this.current) {
@@ -76,6 +81,7 @@ export class AgentMeter {
       a.final = e.event.usage?.output_tokens;
       this.added += (a.final ?? 0) * CHARS;
     } else if (e.type === "assistant" && e.message.model !== "<synthetic>" && !this.answers.has(e.message.id)) {
+      if (this.model && e.message.model !== this.model) throw new OtherModel(`${e.message.model} answered instead of ${this.model}`);
       throw new Error("an answer came that the stream didn't count");
     } else if (e.type === "user") {
       this.added += JSON.stringify(e.message?.content ?? "").length;
@@ -93,7 +99,7 @@ export class AgentMeter {
     } else if (e.type === "result") {
       this.waiting = 0;
       const others = Object.keys(e.modelUsage ?? {}).filter((name) => this.model && name !== this.model);
-      if (others.length) throw new Error(`${others.join(", ")} was used beside ${this.model}`);
+      if (others.length) throw new OtherModel(`${others.join(", ")} was used beside ${this.model}`);
       // Claude Code also makes small calls of its own that the stream doesn't show.
       if (typeof e.total_cost_usd === "number") this.extra = Math.max(0, e.total_cost_usd - this.streamed());
     }

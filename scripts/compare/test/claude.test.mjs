@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { Ledger } from "../meter.mjs";
 import { Run } from "../runner.mjs";
 import { jobFolder } from "../sandbox.mjs";
-import { fakeApi, REFUSED } from "./fake-api.mjs";
+import { CUT, fakeApi, REFUSED } from "./fake-api.mjs";
 
 const needs = ["/usr/bin/bwrap", join(homedir(), ".local/bin/claude"), join(homedir(), ".rustup/toolchains/1.87.0-x86_64-unknown-linux-gnu"), join(homedir(), ".cargo/registry")];
 const missing = needs.find((p) => !existsSync(p));
@@ -139,4 +139,18 @@ test("an agent finds only its own two files of the runner, and a folder that say
   assert.ok(all.includes(work), "the job's folder shows");
   assert.doesNotMatch(all, /The comparison's runner|class Run|compare-real/);
   await run.close();
+});
+
+test("an answer has a limit, and an agent goes on after one that was cut", async () => {
+  const { run, work, api } = await setup((n) => (n === 1 ? ["The first part", CUT] : ["Done."]));
+  assert.equal((await run.agent("one", "Go.", { work })).end, "done");
+  assert.deepEqual([...new Set(api.requests.map((r) => r.max_tokens))], [32_000]);
+  assert.equal((await run.close()).agents[0].cut, 1);
+});
+
+test("an agent ends at its fourth cut answer in a row, and that is the run's result", async () => {
+  const { run, work, api } = await setup(() => ["A part", CUT]);
+  assert.match((await run.agent("one", "Go.", { work })).end, /^failed/);
+  const record = await run.close();
+  assert.deepEqual([api.requests.length, record.agents[0].cut, record.again], [4, 4, false]);
 });

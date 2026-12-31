@@ -5,7 +5,7 @@ import { accessSync, constants, createWriteStream, mkdirSync, realpathSync } fro
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { createInterface } from "node:readline";
-import { AgentMeter } from "./meter.mjs";
+import { AgentMeter, OtherModel } from "./meter.mjs";
 import { tiedArgs, writeLauncher } from "./sandbox.mjs";
 
 export const MODEL = "claude-opus-5-6";
@@ -19,8 +19,9 @@ const SERVICE = /api error:? \(?(401|403|429|5\d\d)|connection error|request tim
 export class Run {
   /// `login` is a command that puts the login in its environment and then starts Claude Code from
   /// `place`. `agentUsd` is a limit each agent gets from Claude Code itself, should the meter fail.
+  /// `startBelow` is the part of the account's five-hour limit from which no run goes on that has only begun.
   constructor({
-    id, limitUsd = 10, limitMs = 2 * 3600_000, agentUsd = limitUsd, ledger, logs,
+    id, limitUsd = 10, limitMs = 2 * 3600_000, agentUsd = limitUsd, startBelow = 0.7, ledger, logs,
     login = process.env.COMPARE_CLAUDE, place = join(homedir(), ".local/bin/claude"),
   }) {
     if (!login) throw new Error("set COMPARE_CLAUDE to the command that starts Claude Code with its login");
@@ -29,11 +30,13 @@ export class Run {
     // The launcher lies over `place` and starts what it points to. Were that `place` itself, the
     // launcher would start the launcher.
     if (dirname(realpathSync(place)) === realpathSync(dirname(place))) throw new Error(`${place} has to be a link to Claude Code in another folder`);
-    Object.assign(this, { id, limitUsd, limitMs, agentUsd, ledger, logs, login, place });
+    Object.assign(this, { id, limitUsd, limitMs, agentUsd, startBelow, ledger, logs, login, place });
     this.uncounted = null;
     this.agents = [];
     this.stopped = null;
     this.service = null;
+    this.broken = null;
+    this.window = null;
     mkdirSync(logs, { recursive: true });
     this.key = ledger.begin(id, limitUsd, () => this.used());
     this.started = Date.now();
@@ -47,6 +50,24 @@ export class Run {
   check() {
     if (this.used() >= this.limitUsd) this.stop("cost limit");
     else if (this.ledger.used() >= this.ledger.cap) this.stop("cap on everything");
+  }
+
+  /// Only the service knows how much of the account's limit is used, and says so with its first answer.
+  /// So a run finds out by starting. From an agent's second answer on it goes on, whatever the share.
+  begun(five) {
+    if (this.stopped || this.window || !Number.isFinite(five?.utilization)) return;
+    this.window = { used: five.utilization, resetsAt: five.resetsAt };
+    if (five.utilization < this.startBelow || this.agents.some((a) => a.meter.answers.size > 1)) return;
+    this.service = `${Math.round(five.utilization * 100)}% of the account's five-hour limit is used`;
+    this.stop("five-hour limit");
+  }
+
+  /// The runner can't hold this run to the rules, through no doing of its agents: it starts again, and
+  /// this try counts at its full limit.
+  fault(why) {
+    this.uncounted ??= why;
+    if (!this.stopped) this.broken = why;
+    this.stop(why);
   }
 
   /// Stops every agent of the run at once; none starts after it.
@@ -76,7 +97,7 @@ export class Run {
     const env = { HOME: homedir(), PATH: process.env.PATH, XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR ?? "" };
     const tied = tiedArgs({ launcher, place: this.place });
     const child = spawn("bwrap", [...tied, "--chdir", "/", this.login, ...args], { env, detached: true });
-    const a = { name, child, meter: new AgentMeter(MODEL), end: null, stderr: "", refusals: 0 };
+    const a = { name, child, meter: new AgentMeter(MODEL), end: null, stderr: "", refusals: 0, cut: 0 };
     this.agents.push(a);
     const log = createWriteStream(join(this.logs, `${name}.jsonl`));
     child.stdin.on("error", () => {});
@@ -88,16 +109,20 @@ export class Run {
       if (e.type !== "stream_event") log.write(line + "\n");
       if (e.type === "system" && e.subtype === "init") {
         const has = [...(e.tools ?? [])].sort();
-        if (has.join() !== NAMES.join()) this.stop(`${name} has other tools: ${has.join(", ")}`);
+        if (has.join() !== NAMES.join()) this.fault(`${name} has other tools: ${has.join(", ")}`);
       }
+      if (e.type === "rate_limit_event") this.begun(e.rate_limit_info?.unifiedWindows?.five_hour);
       if (e.type === "result") a.result = e;
       if (e.event?.type === "message_delta" && e.event.delta?.stop_reason === "refusal") a.refusals++;
+      if (e.event?.type === "message_delta" && e.event.delta?.stop_reason === "max_tokens") a.cut++;
       try {
         a.meter.event(e);
         this.check();
       } catch (err) {
-        this.uncounted = String(err.message ?? err);
-        this.stop(`can't count: ${this.uncounted}`);
+        if (err instanceof OtherModel) {
+          this.uncounted ??= err.message;
+          this.stop(`another model: ${err.message}`);
+        } else this.fault(`can't count: ${err.message ?? err}`);
       }
     });
     a.done = new Promise((resolve) => {
@@ -139,10 +164,11 @@ export class Run {
     const record = {
       end: this.stopped === "closed" ? "done" : this.stopped,
       uncounted: this.uncounted,
-      again: this.service !== null,
+      again: this.service !== null || this.broken !== null,
       service: this.service,
+      window: this.window,
       ms: Date.now() - this.started,
-      agents: this.agents.map((a) => ({ name: a.name, end: a.end, refusals: a.refusals, compactions: a.meter.compactions, usd: a.meter.total(), reported: a.result?.total_cost_usd ?? null })),
+      agents: this.agents.map((a) => ({ name: a.name, end: a.end, refusals: a.refusals, cut: a.cut, compactions: a.meter.compactions, usd: a.meter.total(), reported: a.result?.total_cost_usd ?? null })),
     };
     this.ledger.end(this.key, record);
     return record;

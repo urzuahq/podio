@@ -45,6 +45,9 @@ export function jobFolder() {
   return mkdtempSync("/var/tmp/job-");
 }
 
+/// The most output tokens of one answer. Claude Code lets an agent go on after an answer that was cut.
+const ANSWER = 32_000;
+
 /// What of the environment goes into the outer box: the login, and nothing that names this machine.
 const KEPT = ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL"];
 
@@ -61,7 +64,7 @@ export function writeLauncher(file, { program, settings, work, readOnly }) {
     CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1", DISABLE_AUTOUPDATER: "1", ENABLE_TOOL_SEARCH: "false",
     // Without these it goes on with another model when one is refused or busy.
     CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK: "1", CLAUDE_CODE_NO_MODEL_FALLBACK: "1",
-    MCP_TOOL_TIMEOUT: "1260000",
+    MCP_TOOL_TIMEOUT: "1260000", CLAUDE_CODE_MAX_OUTPUT_TOKENS: String(ANSWER),
   };
   const box = [
     "--die-with-parent", "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--hostname", "box", "--new-session", ...SYSTEM,
