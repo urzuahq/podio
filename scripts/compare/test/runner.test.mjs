@@ -124,6 +124,19 @@ test("a crash is the run's result; an outage or the account's limit lets it star
   near(ledger.spent(), 1.4);
 });
 
+test("from 70% of the five-hour limit no run goes on that has only begun; one that is under way does", async () => {
+  const { run, at } = await setup();
+  const late = run("late");
+  const ends = await Promise.all([0, 1].map((i) => late.agent(`a${i}`, plan({ window: [0.7], hang: true }), at)));
+  assert.deepEqual(ends.map((e) => e.end), Array(2).fill("five-hour limit"));
+  const record = await late.close();
+  assert.deepEqual([record.end, record.again, record.window], ["five-hour limit", true, { used: 0.7, resetsAt: 1798679400 }]);
+  const going = run("going");
+  assert.equal((await going.agent("one", plan({ answers: 2, window: [0.69, 0.95] }), at)).end, "done");
+  const kept = await going.close();
+  assert.deepEqual([kept.end, kept.again, kept.window.used], ["done", false, 0.69]);
+});
+
 test("the cap holds everything: no run starts that could pass it, also after a restart", async () => {
   const { dir, ledger, login, place, run, at } = await setup(3);
   const a = run("a", { limitUsd: 2 });

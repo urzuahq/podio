@@ -19,8 +19,9 @@ const SERVICE = /api error:? \(?(401|403|429|5\d\d)|connection error|request tim
 export class Run {
   /// `login` is a command that puts the login in its environment and then starts Claude Code from
   /// `place`. `agentUsd` is a limit each agent gets from Claude Code itself, should the meter fail.
+  /// `startBelow` is the part of the account's five-hour limit from which no run goes on that has only begun.
   constructor({
-    id, limitUsd = 10, limitMs = 2 * 3600_000, agentUsd = limitUsd, ledger, logs,
+    id, limitUsd = 10, limitMs = 2 * 3600_000, agentUsd = limitUsd, startBelow = 0.7, ledger, logs,
     login = process.env.COMPARE_CLAUDE, place = join(homedir(), ".local/bin/claude"),
   }) {
     if (!login) throw new Error("set COMPARE_CLAUDE to the command that starts Claude Code with its login");
@@ -29,11 +30,12 @@ export class Run {
     // The launcher lies over `place` and starts what it points to. Were that `place` itself, the
     // launcher would start the launcher.
     if (dirname(realpathSync(place)) === realpathSync(dirname(place))) throw new Error(`${place} has to be a link to Claude Code in another folder`);
-    Object.assign(this, { id, limitUsd, limitMs, agentUsd, ledger, logs, login, place });
+    Object.assign(this, { id, limitUsd, limitMs, agentUsd, startBelow, ledger, logs, login, place });
     this.uncounted = null;
     this.agents = [];
     this.stopped = null;
     this.service = null;
+    this.window = null;
     mkdirSync(logs, { recursive: true });
     this.key = ledger.begin(id, limitUsd, () => this.used());
     this.started = Date.now();
@@ -47,6 +49,16 @@ export class Run {
   check() {
     if (this.used() >= this.limitUsd) this.stop("cost limit");
     else if (this.ledger.used() >= this.ledger.cap) this.stop("cap on everything");
+  }
+
+  /// Only the service knows how much of the account's limit is used, and says so with its first answer.
+  /// So a run finds out by starting. Later it goes on, whatever the share: stopping it would waste it.
+  begun(five) {
+    if (this.window || !Number.isFinite(five?.utilization)) return;
+    this.window = { used: five.utilization, resetsAt: five.resetsAt };
+    if (five.utilization < this.startBelow) return;
+    this.service = `${Math.round(five.utilization * 100)}% of the account's five-hour limit is used`;
+    this.stop("five-hour limit");
   }
 
   /// Stops every agent of the run at once; none starts after it.
@@ -90,6 +102,7 @@ export class Run {
         const has = [...(e.tools ?? [])].sort();
         if (has.join() !== NAMES.join()) this.stop(`${name} has other tools: ${has.join(", ")}`);
       }
+      if (e.type === "rate_limit_event") this.begun(e.rate_limit_info?.unifiedWindows?.five_hour);
       if (e.type === "result") a.result = e;
       if (e.event?.type === "message_delta" && e.event.delta?.stop_reason === "refusal") a.refusals++;
       if (e.event?.type === "message_delta" && e.event.delta?.stop_reason === "max_tokens") a.cut++;
@@ -142,6 +155,7 @@ export class Run {
       uncounted: this.uncounted,
       again: this.service !== null,
       service: this.service,
+      window: this.window,
       ms: Date.now() - this.started,
       agents: this.agents.map((a) => ({ name: a.name, end: a.end, refusals: a.refusals, cut: a.cut, compactions: a.meter.compactions, usd: a.meter.total(), reported: a.result?.total_cost_usd ?? null })),
     };

@@ -17,6 +17,7 @@ say({ type: "system", subtype: "init", tools: plan.tools ?? ["mcp__box__shell", 
 let usd = 0;
 for (let i = 0; i < (plan.answers ?? 1); i++) {
   if (plan.uncounted) say({ type: "assistant", message: { id: "unseen", model: "claude-opus-5-6" } });
+  if (plan.window?.[i] !== undefined) say({ type: "rate_limit_event", rate_limit_info: { unifiedWindows: { five_hour: { utilization: plan.window[i], resetsAt: 1798679400 } } } });
   const message = { id: `m${process.pid}-${i}`, model: "claude-opus-5-6", usage: { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 500_000 } };
   say({ type: "stream_event", event: { type: "message_start", message } });
   await wait(plan.ms ?? 20);
