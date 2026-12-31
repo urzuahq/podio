@@ -76,7 +76,7 @@ export class Run {
     const env = { HOME: homedir(), PATH: process.env.PATH, XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR ?? "" };
     const tied = tiedArgs({ launcher, place: this.place });
     const child = spawn("bwrap", [...tied, "--chdir", "/", this.login, ...args], { env, detached: true });
-    const a = { name, child, meter: new AgentMeter(MODEL), end: null, stderr: "", refusals: 0 };
+    const a = { name, child, meter: new AgentMeter(MODEL), end: null, stderr: "", refusals: 0, cut: 0 };
     this.agents.push(a);
     const log = createWriteStream(join(this.logs, `${name}.jsonl`));
     child.stdin.on("error", () => {});
@@ -92,6 +92,7 @@ export class Run {
       }
       if (e.type === "result") a.result = e;
       if (e.event?.type === "message_delta" && e.event.delta?.stop_reason === "refusal") a.refusals++;
+      if (e.event?.type === "message_delta" && e.event.delta?.stop_reason === "max_tokens") a.cut++;
       try {
         a.meter.event(e);
         this.check();
@@ -142,7 +143,7 @@ export class Run {
       again: this.service !== null,
       service: this.service,
       ms: Date.now() - this.started,
-      agents: this.agents.map((a) => ({ name: a.name, end: a.end, refusals: a.refusals, compactions: a.meter.compactions, usd: a.meter.total(), reported: a.result?.total_cost_usd ?? null })),
+      agents: this.agents.map((a) => ({ name: a.name, end: a.end, refusals: a.refusals, cut: a.cut, compactions: a.meter.compactions, usd: a.meter.total(), reported: a.result?.total_cost_usd ?? null })),
     };
     this.ledger.end(this.key, record);
     return record;
