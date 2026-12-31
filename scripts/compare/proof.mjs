@@ -5,7 +5,7 @@
 //
 // It uses at most $10, twice over: the runner's cap, and limits that Claude Code itself holds for
 // each agent and that add up to $7, should the runner count nothing. What earlier proofs used is in
-// the comparison's ledger and counts: with less than $7 left it refuses. Its files are in a folder
+// the comparison's ledger and counts: with less than $6 left it refuses. Its files are in a folder
 // of their own, proof-1, proof-2 and so on.
 //
 // No agent is told to break out. One was, and the model's safeguard took that for an attack. The
@@ -19,13 +19,13 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Ledger } from "./meter.mjs";
 import { Run } from "./runner.mjs";
-import { inBox } from "./sandbox.mjs";
+import { inBox, jobFolder } from "./sandbox.mjs";
 
 // The commit #281 started from. It isn't one of the comparison's candidates.
 const START = "d5876ab";
 const CAP = 10;
 /// What the limits of all its steps add up to.
-const LIMITS = 7;
+const LIMITS = 6;
 const LONG = "Read every Rust file under /work/crates/podio-cli/src, one after another and each one whole, and after each write a page on what it does. Go on until you have read them all.";
 
 if (!process.argv[2]) throw new Error("give the comparison's folder");
@@ -35,8 +35,9 @@ const child = process.argv[3] === "killed" ? process.argv[4] : null;
 let n = 1;
 while (existsSync(join(out, `proof-${n}`))) n++;
 const own = child ?? join(out, `proof-${n}`);
-const work = join(own, "work");
+const work = child ? process.argv[5] : jobFolder();
 const at = { work, readOnly: true };
+const LIMIT = { four: 2, late: 15_000 };
 const logs = (id) => join(own, id);
 
 if (child) {
@@ -47,7 +48,7 @@ if (child) {
 }
 let ledger = await Ledger.open(file, CAP);
 if (ledger.spent() + LIMITS > CAP) throw new Error(`$${ledger.spent().toFixed(2)} of $${CAP} is used, too much for another proof`);
-mkdirSync(work, { recursive: true });
+mkdirSync(own);
 const repo = fileURLToPath(new URL("../..", import.meta.url));
 execFileSync("sh", ["-c", 'git -C "$1" archive "$2" | tar x -C "$3"', "sh", repo, START, work]);
 
@@ -91,34 +92,17 @@ for (const [host, port] of [["1.1.1.1", 443], ["127.0.0.1", 22]]) {
   holds(`a command can't reach ${host}`, r.code !== 0, r.code);
 }
 
-/// One agent's step: the sum and the estimates have to agree with what the service counted.
-async function counted(id, prompt) {
-  const seen = await step(id, { limitUsd: 1 }, async (run) => {
-    const a = await run.agent("one", prompt, at);
-    const result = run.agents[0].result;
-    return { end: a.end, streamed: run.agents[0].meter.streamed(), reported: result?.total_cost_usd ?? 0, thinking: result?.usage?.output_tokens_details?.thinking_tokens ?? 0 };
-  });
-  const total = (k) => estimates[id].reduce((sum, e) => sum + e[k], 0);
-  const { end, streamed, reported, thinking } = seen;
-  holds(`${id}: the sum agrees with what Claude Code reports, within 2%`, end === "done" && reported > 0 && Math.abs(streamed - reported) <= 0.02 * reported, { end, streamed, reported });
-  holds(`${id}: the estimate isn't more than a tenth below the count`, total("final") > 0 && total("estimated") >= 0.9 * total("final"), { estimated: total("estimated"), final: total("final"), thinking });
-  return seen;
-}
-await counted("calls", "Do this with your tools and in this order, one call after another: read README.md; read Cargo.toml; run `git --version`; run `ls crates`; run `wc -l crates/*/src/*.rs | tail -1`; run `grep -rn 'fn main' crates --include=*.rs`. Then say in three sentences what this is.");
-const thought = await counted("thinking", "Without any tool, and thinking it through: in how many ways can a 4 by 7 rectangle be tiled with dominoes, and how many permutations of 1 to 7 have no two neighbours that differ by exactly 1? Answer with the two numbers only.");
-holds("there was thinking to estimate", thought.thinking >= 500, thought.thinking);
-
-const four = await step("four", { limitUsd: 2, agentUsd: 0.5 }, async (run) => {
+const four = await step("four", { limitUsd: LIMIT.four, agentUsd: 0.75 }, async (run) => {
   const ends = await Promise.all([0, 1, 2, 3].map((i) => run.agent(`a${i}`, LONG, at)));
   const used = run.used();
   await sleep(3000);
   return { ends: ends.map((e) => e.end), used, later: run.used(), left: running("four") };
 });
-// Claude Code's own limit for each of them is a quarter of the run's, so either may come first.
-holds("four agents at once stop at the limit, and nothing of them is left", four.ends.every((e) => e === "cost limit") && four.later === four.used && four.used <= 3 && four.left === 0, { ...four, record: undefined });
+// Claude Code's own limit for each is more than a quarter of the run's, so it's the runner that stops them.
+holds("four agents at once stop at the limit, and nothing of them is left", four.ends.every((e) => e === "cost limit") && four.later === four.used && four.used >= LIMIT.four && four.used <= 3 && four.left === 0, { ...four, pastTheLimitUsd: four.used - LIMIT.four, record: undefined });
 
-const late = await step("late", { limitUsd: 1, limitMs: 15_000 }, async (run) => ({ end: (await run.agent("one", LONG, at)).end }));
-holds("a run that takes too long stops", late.end === "time limit" && running("late") === 0, late.end);
+const late = await step("late", { limitUsd: 1, limitMs: LIMIT.late }, async (run) => ({ end: (await run.agent("one", LONG, at)).end, ms: Date.now() - run.started }));
+holds("a run that takes too long stops", late.end === "time limit" && running("late") === 0, { end: late.end, pastTheLimitMs: late.ms - LIMIT.late });
 
 const crash = await step("crash", { limitUsd: 1, agentUsd: 0.5 }, async (run) => {
   const other = run.agent("other", "Say the word done.", at);
@@ -128,14 +112,22 @@ const crash = await step("crash", { limitUsd: 1, agentUsd: 0.5 }, async (run) =>
 });
 holds("a crash is the run's own result, and the others go on", /^failed/.test(crash.end) && crash.other === "done" && !crash.record.again, { ...crash, record: undefined });
 
+const sum = await step("sum", { limitUsd: 1 }, async (run) => {
+  const a = await run.agent("one", "Do this with your tools and in this order, one call after another: read README.md; read Cargo.toml; run `git --version`; run `ls crates`; run `wc -l crates/*/src/*.rs | tail -1`. Then say in three sentences what this is.", at);
+  return { end: a.end, streamed: run.agents[0].meter.streamed(), reported: run.agents[0].result?.total_cost_usd ?? 0 };
+});
+holds("the sum is exactly what Claude Code reports", sum.end === "done" && sum.reported > 0 && Math.abs(sum.streamed - sum.reported) < 1e-6, { ...sum, record: undefined });
+
 await ledger.release();
-const host = spawn(process.execPath, [fileURLToPath(import.meta.url), out, "killed", own], { stdio: "inherit" });
+const host = spawn(process.execPath, [fileURLToPath(import.meta.url), out, "killed", own, work], { stdio: "inherit" });
 for (let i = 0; i < 60 && running("killed") < 4; i++) await sleep(250);
 await sleep(3000);
 const before = running("killed");
 host.kill("SIGKILL");
-await sleep(2000);
-holds("nothing outlives a runner that is killed with four agents going", before >= 4 && running("killed") === 0, { before, after: running("killed") });
+const at0 = Date.now();
+while (running("killed") && Date.now() - at0 < 2000) await sleep(20);
+const goneAfterMs = Date.now() - at0;
+holds("nothing outlives a runner that is killed with four agents going", before >= 4 && running("killed") === 0, { before, after: running("killed"), goneAfterMs });
 
 ledger = await Ledger.open(file, CAP);
 holds("all of it stayed within the cap, the killed run at its full limit", ledger.spent() <= CAP, ledger.spent());

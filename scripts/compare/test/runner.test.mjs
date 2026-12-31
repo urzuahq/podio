@@ -151,7 +151,7 @@ test("an answer that is cut off counts what it had written", () => {
   const m = new AgentMeter();
   const say = (event) => m.event({ type: "stream_event", event });
   say({ type: "message_start", message: { id: "x", model: "claude-opus-5-6", usage: { input_tokens: 0, output_tokens: 1 } } });
-  say({ type: "content_block_delta", delta: { text: "a".repeat(20_000) } });
+  say({ type: "content_block_delta", delta: { text: "a".repeat(15_000) } });
   near(m.total(), 0.2);
   say({ type: "message_delta", usage: { output_tokens: 8000 } });
   near(m.total(), 0.16);
@@ -186,9 +186,9 @@ test("thinking without text counts by the service's estimate, and the estimate i
   const m = new AgentMeter();
   const say = (event) => m.event({ type: "stream_event", event });
   say({ type: "message_start", message: { id: "x", model: "claude-opus-5-6", usage: { input_tokens: 0, output_tokens: 1 } } });
-  for (let i = 0; i < 9; i++) say({ type: "content_block_delta", delta: { type: "thinking_delta", thinking: "", estimated_tokens: 1000 } });
+  for (let i = 0; i < 8; i++) say({ type: "content_block_delta", delta: { type: "thinking_delta", thinking: "", estimated_tokens: 1000 } });
   say({ type: "content_block_start", content_block: { type: "tool_use" } });
-  say({ type: "content_block_delta", delta: { type: "input_json_delta", partial_json: "a".repeat(1800) } });
+  say({ type: "content_block_delta", delta: { type: "input_json_delta", partial_json: "a".repeat(1350) } });
   near(m.total(), 0.2);
   assert.deepEqual(m.estimates(), [], "it hasn't ended");
   say({ type: "message_delta", usage: { output_tokens: 9500 } });
@@ -219,6 +219,34 @@ test("half a line at the ledger's end is dropped, and one anywhere else stops ev
   writeFileSync(file, "half a li\n" + line({ run: "a", state: "open", usd: 3 }));
   const broken = await Ledger.open(file, 100);
   assert.throws(() => broken.begin("c", 1, () => 0), SyntaxError);
+});
+
+test("a request without an answer counts, and so does the shortening of a long conversation", () => {
+  const m = new AgentMeter("claude-opus-5-6");
+  const status = (status, more) => m.event({ type: "system", subtype: "status", status, ...more });
+  status("requesting");
+  near(m.total(), 0.08);
+  m.event({ type: "stream_event", event: { type: "message_start", message: { id: "x", model: "claude-opus-5-6", usage: { input_tokens: 0, cache_read_input_tokens: 400_000, output_tokens: 1 } } } });
+  near(m.total(), 0.08);
+  m.event({ type: "user", message: { content: "a".repeat(14_998) } });
+  status("requesting");
+  near(m.total(), 0.08 + 0.08 + 0.08);
+  status("compacting", { compact_output_chars: 15_000 });
+  near(m.total(), 0.08 + 0.08 + 0.08 + 0.2);
+  m.event({ type: "system", subtype: "compact_boundary", compact_metadata: { pre_tokens: 400_000, post_tokens: 500 } });
+  near(m.total(), 0.44);
+  assert.equal(m.compactions.length, 1);
+  near(m.compactions[0].uncached, 1.6);
+  m.event({ type: "result", total_cost_usd: 0.3, modelUsage: { "claude-opus-5-6": {} } });
+  near(m.total(), 0.3);
+  assert.throws(() => m.event({ type: "result", total_cost_usd: 0.3, modelUsage: { "claude-opus-5-6": {}, "claude-opus-4-8": {} } }), /claude-opus-4-8 was used beside/);
+});
+
+test("a refused answer is never recorded as done", async () => {
+  const { run, at } = await setup();
+  const r = run("polite");
+  assert.equal((await r.agent("one", plan({ refused: true }), at)).end, "refused");
+  await r.close();
 });
 
 test("a model without a price is refused, not counted as nothing", () => {

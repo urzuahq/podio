@@ -114,14 +114,14 @@ export class Run {
   /// How an agent ended. One that fails by its own doing doesn't stop the others.
   ending(a, how) {
     const res = a.result;
+    // The model's safeguard ended it. That is how this agent did, and nothing to start again for.
+    if (res?.stop_reason === "refusal") return "refused";
     if (res && !res.is_error) return "done";
     if (this.stopped) return this.stopped;
     if (res?.subtype === "error_max_budget_usd") {
       this.stop("cost limit");
       return "cost limit";
     }
-    // The model's safeguard ended it. That is how this agent did, and nothing to start again for.
-    if (res?.stop_reason === "refusal") return "refused";
     const said = String(res ? (res.result ?? res.subtype) : a.stderr).trim();
     if (SERVICE.test(said)) {
       this.service = said.slice(0, 500);
@@ -142,7 +142,7 @@ export class Run {
       again: this.service !== null,
       service: this.service,
       ms: Date.now() - this.started,
-      agents: this.agents.map((a) => ({ name: a.name, end: a.end, refusals: a.refusals, usd: a.meter.total(), reported: a.result?.total_cost_usd ?? null })),
+      agents: this.agents.map((a) => ({ name: a.name, end: a.end, refusals: a.refusals, compactions: a.meter.compactions, usd: a.meter.total(), reported: a.result?.total_cost_usd ?? null })),
     };
     this.ledger.end(this.key, record);
     return record;

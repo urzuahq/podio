@@ -26,6 +26,13 @@ export function cost(model, u) {
   );
 }
 
+/// For an answer in progress, from eleven that were measured (docs/research/swarm-comparison.md): the
+/// characters to a token, the tokens of a tool call beside its text, and how far the service's own
+/// estimate of thinking can be behind.
+const CHARS = 1.5;
+const CALL = 100;
+const LAG = 200;
+
 /// One agent's use. A stream names each answer's tokens when it starts and again, growing, until it ends.
 export class AgentMeter {
   /// `model` is the only one that may answer.
@@ -35,7 +42,14 @@ export class AgentMeter {
 
   answers = new Map();
   current = null;
+  /// What Claude Code used for itself: found out from its report, or until then from the stream.
   extra = 0;
+  /// A request that has no answer yet. It stays in the sum if none ever comes.
+  waiting = 0;
+  /// The tokens of the conversation so far, and the characters added since the last answer began.
+  context = 0;
+  added = 0;
+  compactions = [];
 
   event(e) {
     if (e.type === "stream_event" && e.event.type === "message_start") {
@@ -44,33 +58,72 @@ export class AgentMeter {
       if (!PRICES[m.model]) throw new Error(`no price for ${m.model}`);
       if (!Number.isFinite(m.usage?.input_tokens)) throw new Error("an answer came without its token counts");
       this.current = m.id;
+      this.waiting = 0;
+      this.added = 0;
+      this.context = m.usage.input_tokens + (m.usage.cache_read_input_tokens ?? 0) + (m.usage.cache_creation_input_tokens ?? 0);
       this.answers.set(m.id, { model: m.model, usage: { ...m.usage } });
     } else if (e.type === "stream_event" && e.event.type === "content_block_delta" && this.current) {
       // Thinking that isn't shown comes without text, as steps of the service's own estimate.
       const d = e.event.delta;
       const length = (d.text ?? d.thinking ?? d.partial_json ?? "").length;
-      this.estimate(Math.max(length / 2, d.estimated_tokens ?? 0));
+      if (d.estimated_tokens !== undefined) this.think(d.estimated_tokens);
+      else this.estimate(length / CHARS);
     } else if (e.type === "stream_event" && e.event.type === "content_block_start" && this.current) {
-      if (e.event.content_block?.type === "tool_use") this.estimate(100);
+      if (e.event.content_block?.type === "tool_use") this.estimate(CALL);
     } else if (e.type === "stream_event" && e.event.type === "message_delta" && this.current) {
       const a = this.answers.get(this.current);
       Object.assign(a.usage, e.event.usage);
       a.final = e.event.usage?.output_tokens;
+      this.added += (a.final ?? 0) * CHARS;
     } else if (e.type === "assistant" && e.message.model !== "<synthetic>" && !this.answers.has(e.message.id)) {
       throw new Error("an answer came that the stream didn't count");
-    } else if (e.type === "result" && typeof e.total_cost_usd === "number") {
+    } else if (e.type === "user") {
+      this.added += JSON.stringify(e.message?.content ?? "").length;
+    } else if (e.type === "system" && e.subtype === "status" && e.status === "requesting") {
+      this.waiting = this.asking();
+    } else if (e.type === "system" && e.subtype === "status" && e.status === "compacting") {
+      this.waiting = this.asking(e.compact_output_chars);
+    } else if (e.type === "system" && e.subtype === "compact_boundary") {
+      // Claude Code shortens a long conversation with a request of its own that isn't in the stream.
+      this.extra += this.waiting;
+      const tokens = e.compact_metadata?.pre_tokens ?? this.context;
+      this.compactions.push({ tokens, counted: this.waiting, uncached: cost(this.priced(), { input_tokens: tokens }) });
+      this.waiting = 0;
+      this.context = e.compact_metadata?.post_tokens ?? 0;
+    } else if (e.type === "result") {
+      this.waiting = 0;
+      const others = Object.keys(e.modelUsage ?? {}).filter((name) => this.model && name !== this.model);
+      if (others.length) throw new Error(`${others.join(", ")} was used beside ${this.model}`);
       // Claude Code also makes small calls of its own that the stream doesn't show.
-      this.extra = Math.max(this.extra, e.total_cost_usd - this.streamed());
+      if (typeof e.total_cost_usd === "number") this.extra = Math.max(0, e.total_cost_usd - this.streamed());
     }
   }
 
+  priced() {
+    return this.model ?? this.answers.get(this.current)?.model ?? "claude-opus-5-6";
+  }
+
+  /// What a request is likely to cost before its answer begins: the conversation so far from the
+  /// cache, and what came since written to it. The first one brings Claude Code's own prompt along.
+  asking(written = 0) {
+    const added = this.context ? this.added / CHARS : 10_000 + this.added / CHARS;
+    const usage = { cache_read_input_tokens: this.context, cache_creation_input_tokens: added, output_tokens: written / CHARS };
+    return cost(this.priced(), { ...usage, cache_creation: { ephemeral_1h_input_tokens: added } });
+  }
+
   /// The stream counts an answer's own tokens only when it ends. Until then an estimate stands in, so
-  /// an answer that is cut off counts as well. It is meant to be too high rather than too low: two
-  /// characters to a token, and 100 for each tool call, which costs more than its text.
+  /// an answer that is cut off counts as well. It is meant to be too high rather than too low.
   estimate(tokens) {
     const a = this.answers.get(this.current);
     a.estimate = (a.estimate ?? 0) + tokens;
     a.usage.output_tokens = Math.max(a.usage.output_tokens ?? 0, Math.ceil(a.estimate));
+  }
+
+  /// The service's estimate of hidden thinking comes in steps and is behind by up to one of them.
+  think(tokens) {
+    const a = this.answers.get(this.current);
+    this.estimate((a.thinks ? 0 : LAG) + tokens * 1.1);
+    a.thinks = true;
   }
 
   /// For every answer that ended: the output tokens estimated on the way, and the service's count.
@@ -86,7 +139,7 @@ export class AgentMeter {
   }
 
   total() {
-    return this.streamed() + this.extra;
+    return this.streamed() + this.extra + this.waiting;
   }
 }
 

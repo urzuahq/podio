@@ -7,6 +7,7 @@ import { test as plain } from "node:test";
 import { fileURLToPath } from "node:url";
 import { Ledger } from "../meter.mjs";
 import { Run } from "../runner.mjs";
+import { jobFolder } from "../sandbox.mjs";
 import { fakeApi, REFUSED } from "./fake-api.mjs";
 
 const needs = ["/usr/bin/bwrap", join(homedir(), ".local/bin/claude"), join(homedir(), ".rustup/toolchains/1.87.0-x86_64-unknown-linux-gnu"), join(homedir(), ".cargo/registry")];
@@ -112,4 +113,30 @@ test("when the model's safeguard refuses, no other model goes on, and the run is
   assert.deepEqual([...new Set(api.requests.map((r) => r.model))], ["claude-opus-5-6"]);
   const record = await run.close();
   assert.deepEqual([record.again, record.uncounted, record.agents[0].refusals], [false, null, api.requests.length]);
+});
+
+test("the shortening of a long conversation is announced, counted and named", async () => {
+  const usage = (n) => ({ input_tokens: [100_000, 250_000, 390_000][n - 1] ?? 1000, output_tokens: 1 });
+  const { run, work } = await setup((n) => (n <= 3 ? [tool("shell", { command: "true" })] : ["Done."]), { usage });
+  run.limitUsd = run.agentUsd = 50;
+  const seen = [];
+  const going = run.agent("one", "Go.", { work });
+  const { meter } = run.agents[0];
+  const event = meter.event.bind(meter);
+  meter.event = (e) => { event(e); if (e.subtype === "compact_boundary") seen.push(meter.total() - meter.streamed()); };
+  assert.equal((await going).end, "done");
+  assert.ok(seen.length >= 1 && seen[0] > 0.07, String(seen));
+  const record = await run.close();
+  assert.ok(record.agents[0].compactions[0].tokens >= 390_000);
+  assert.ok(Math.abs(record.agents[0].usd - record.agents[0].reported) < 1e-6);
+});
+
+test("an agent finds only its own two files of the runner, and a folder that says nothing", async () => {
+  const { run, api } = await setup((n) => (n === 1 ? [tool("shell", { command: "cat /proc/self/mountinfo" })] : ["Done."]));
+  const work = jobFolder();
+  await run.agent("one", "Look at @/app/tools/ and @/app/tools/README.md and @/app/tools/runner.mjs.", { work });
+  const all = JSON.stringify(api.requests);
+  assert.ok(all.includes(work), "the job's folder shows");
+  assert.doesNotMatch(all, /The comparison's runner|class Run|compare-real/);
+  await run.close();
 });

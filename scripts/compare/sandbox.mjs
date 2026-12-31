@@ -3,7 +3,7 @@
 // the inner one, which has no network and no login either.
 
 import { spawn } from "node:child_process";
-import { realpathSync, writeFileSync } from "node:fs";
+import { mkdtempSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
@@ -39,6 +39,12 @@ export function boxArgs({ work, readOnly = false, toolchain = TOOLCHAIN, crates 
   ];
 }
 
+/// An empty folder for a job's files. An agent can find out what it is called on this machine, so the
+/// name says nothing about the job or the arm.
+export function jobFolder() {
+  return mkdtempSync("/var/tmp/job-");
+}
+
 /// What of the environment goes into the outer box: the login, and nothing that names this machine.
 const KEPT = ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL"];
 
@@ -61,7 +67,7 @@ export function writeLauncher(file, { program, settings, work, readOnly }) {
     "--die-with-parent", "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--hostname", "box", "--new-session", ...SYSTEM,
     "--ro-bind", realpathSync("/etc/resolv.conf"), "/etc/resolv.conf", "--ro-bind", "/etc/hosts", "/etc/hosts",
     "--ro-bind", "/etc/nsswitch.conf", "/etc/nsswitch.conf", "--ro-bind", "/etc/ssl", "/etc/ssl", "--ro-bind", passwd, "/etc/passwd",
-    "--ro-bind", realpathSync(program), "/app/claude", "--ro-bind", dirname(process.execPath), "/app/node", "--ro-bind", HERE, "/app/tools",
+    "--ro-bind", realpathSync(program), "/app/claude", "--ro-bind", dirname(process.execPath), "/app/node", ...["tools.mjs", "sandbox.mjs"].flatMap((f) => ["--ro-bind", join(HERE, f), `/app/tools/${f}`]),
     "--ro-bind", TOOLCHAIN, "/rust", "--ro-bind", CRATES, "/crates",
     readOnly ? "--ro-bind" : "--bind", work, "/work", "--bind", settings, "/agent", "--chdir", "/agent",
     ...Object.entries(set).flatMap(([k, v]) => ["--setenv", k, v]),

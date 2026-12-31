@@ -26,4 +26,4 @@ for (let i = 0; i < (plan.answers ?? 1); i++) {
 }
 if (plan.hang) await wait(600_000);
 if (plan.crash) process.exit(3);
-say({ type: "result", subtype: plan.error ? "error_during_execution" : "success", is_error: Boolean(plan.error), result: plan.error ?? "finished", total_cost_usd: usd + (plan.unseen ?? 0) });
+say({ type: "result", subtype: plan.error ? "error_during_execution" : "success", is_error: Boolean(plan.error), result: plan.error ?? "finished", stop_reason: plan.refused ? "refusal" : "end_turn", total_cost_usd: usd + (plan.unseen ?? 0) });

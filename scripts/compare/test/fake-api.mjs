@@ -21,7 +21,7 @@ export async function fakeApi(script, { model, usage = { input_tokens: 1000, out
       const tool = blocks.some((b) => b.name);
       res.writeHead(200, { "content-type": "text/event-stream" });
       const send = (o) => res.write(`event: ${o.type}\ndata: ${JSON.stringify(o)}\n\n`);
-      send({ type: "message_start", message: { id: `msg_${requests.length}`, type: "message", role: "assistant", model: model ?? body.model, content: [], stop_reason: null, usage } });
+      send({ type: "message_start", message: { id: `msg_${requests.length}`, type: "message", role: "assistant", model: model ?? body.model, content: [], stop_reason: null, usage: typeof usage === "function" ? usage(requests.length) : usage } });
       for (const [index, b] of blocks.filter((b) => b !== REFUSED).entries()) {
         if (b.thinking) {
           send({ type: "content_block_start", index, content_block: { type: "thinking", thinking: "", signature: "" } });
