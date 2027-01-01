@@ -369,7 +369,7 @@ impl Store {
             &mut after,
             Reads::outside(&|kind, key| last_event(&tx, kind, key)),
         )?;
-        owner::stamp(actor, &before, &mut after)?;
+        stamp(&tx, actor, &before, &mut after)?;
         write(&tx, actor, &before, &after)?;
         log_all(&tx, actor, &after)?;
         tx.commit()?;
@@ -396,7 +396,7 @@ impl Store {
         let before = read_state(&tx)?;
         let mut after = before.clone();
         let decided = decide(&mut after)?;
-        owner::stamp(actor, &before, &mut after)?;
+        stamp(&tx, actor, &before, &mut after)?;
         {
             let mut trial = tx.savepoint()?;
             // The write's own error first: one that aborted the transaction also fails the rollback.
@@ -406,7 +406,7 @@ impl Store {
             trial.commit()?;
         }
         let out = finish(decided, &mut after)?;
-        owner::stamp(actor, &before, &mut after)?;
+        stamp(&tx, actor, &before, &mut after)?;
         write(&tx, actor, &before, &after)?;
         log_all(&tx, actor, &after)?;
         tx.commit()?;
@@ -433,7 +433,7 @@ impl Store {
         let before = read_state(&tx)?;
         let mut after = before.clone();
         f(&mut after)?;
-        owner::stamp(actor, &before, &mut after)?;
+        stamp(&tx, actor, &before, &mut after)?;
         write(&tx, actor, &before, &after)?;
         tx.rollback()?;
         Ok(())
@@ -626,6 +626,60 @@ impl Store {
         }
         Ok(())
     }
+}
+
+/// What the store itself sets in a change: a domain's name on what it adds, and a PR's earlier owners.
+fn stamp(conn: &Connection, actor: &Actor, before: &State, after: &mut State) -> Result<(), Error> {
+    owner::stamp(actor, before, after)?;
+    let url = |p: &Value| p.get("url").and_then(Value::as_str).map(str::to_string);
+    for pr in after.list_mut(Collection::Prs) {
+        let key = url(pr);
+        let was = before.list(Collection::Prs).iter().find(|p| url(p) == key);
+        let same = |k: &str| was.is_some_and(|b| b.get(k) == pr.get(k));
+        if same("domain") && same("past_owners") {
+            continue;
+        }
+        let domain = pr.get("domain").and_then(Value::as_str).unwrap_or_default();
+        if domain == "central" && !same("domain") {
+            return Err(Error::invalid(
+                "prs.domain",
+                "a domain owns a PR, never central",
+            ));
+        }
+        let past = owners_logged(conn, key.as_deref().unwrap_or_default())?;
+        let past: Vec<Value> = past
+            .into_iter()
+            .filter(|d| d != domain)
+            .map(Value::from)
+            .collect();
+        if let Some(doc) = pr.as_object_mut() {
+            if past.is_empty() {
+                doc.shift_remove("past_owners");
+            } else {
+                doc.insert("past_owners".into(), Value::Array(past));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Every domain that has owned the PR `url`, from the event log, which a removed row stays in.
+fn owners_logged(conn: &Connection, url: &str) -> Result<Vec<String>, Error> {
+    let mut q = conn.prepare(
+        "SELECT payload FROM events WHERE kind IN ('pr.add', 'pr.update') AND key = ? ORDER BY id",
+    )?;
+    let mut owners: Vec<String> = Vec::new();
+    for payload in q.query_map([url], |r| r.get::<_, String>(0))? {
+        let payload = loads(&payload?)?;
+        let row = payload.get("set").unwrap_or(&payload);
+        let domain = row.get("domain").and_then(Value::as_str);
+        if let Some(d) = domain.filter(|d| !d.is_empty()) {
+            if !owners.iter().any(|o| o == d) {
+                owners.push(d.to_string());
+            }
+        }
+    }
+    Ok(owners)
 }
 
 fn last_event(conn: &Connection, kind: &str, key: &str) -> Result<Option<Event>, Error> {

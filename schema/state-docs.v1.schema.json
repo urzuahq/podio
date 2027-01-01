@@ -184,6 +184,7 @@
         "added": {"$ref": "#/$defs/time"},
         "domain": {"anyOf": [{"$ref": "#/$defs/name"}, {"type": "null"}]},
         "handed_by": {"$ref": "#/$defs/name"},
+        "past_owners": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/name"}},
         "hold": {
           "type": "object",
           "required": ["by", "at"],

@@ -126,8 +126,8 @@ pub(crate) fn check_event(actor: &Actor, kind: &str, key: Option<&str>) -> Resul
 }
 
 /// Whether `actor` may log `pr.review` for the PR `key`: only central or a domain other than the
-/// PR's owner and the domain that handed it over, and nobody while the PR has no owner. A task is
-/// its domain's worker, so it never reviews.
+/// PR's owner, an earlier one or the domain that handed it over, and nobody while the PR has no
+/// owner. A task is its domain's worker, so it never reviews.
 pub(crate) fn check_review(actor: &Actor, st: &State, key: Option<&str>) -> Result<(), Error> {
     let pr = st
         .list(Collection::Prs)
@@ -138,10 +138,17 @@ pub(crate) fn check_review(actor: &Actor, st: &State, key: Option<&str>) -> Resu
             .and_then(Value::as_str)
             .filter(|d| !d.is_empty())
     };
+    let owned = |d: &str| {
+        pr.and_then(|p| p.get("past_owners"))
+            .and_then(Value::as_array)
+            .is_some_and(|a| a.iter().any(|o| o == d))
+    };
     let independent = match actor {
         Actor::Central => true,
         Actor::Domain(d) => {
-            field("domain") != Some(d.as_str()) && field("handed_by") != Some(d.as_str())
+            field("domain") != Some(d.as_str())
+                && field("handed_by") != Some(d.as_str())
+                && !owned(d)
         }
         _ => false,
     };

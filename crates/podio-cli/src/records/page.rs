@@ -731,7 +731,7 @@ impl Seen<'_> {
 pub(crate) type Reviews<'a> = &'a dyn Fn(&str) -> Result<Option<Value>, String>;
 
 /// The latest `pr.review` of the PR `url`, read through `last`, as its card shows it; none when its
-/// reviewer owns the PR by now.
+/// reviewer owns or has owned the PR.
 pub(crate) fn review_of(
     st: &State,
     last: podio_state::LastEvent<'_>,

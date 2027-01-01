@@ -380,6 +380,32 @@ fn a_review_by_who_owns_the_pr_by_now_shows_no_verdict() {
         assert_eq!(shown["verdict"], Value::Null, "{shown}");
         assert!(shown["not_independent"].is_string(), "{shown}");
     }
+
+    let give = |d: &str| {
+        e.ok(
+            "central",
+            &["pr", "add", URL, "--class", "standard", "--domain", d],
+        );
+    };
+    let silent = |when: &str| {
+        let shown = e.ok("central", &["pr", "list"])[0]["review"].clone();
+        assert_eq!(shown["verdict"], Value::Null, "{when}: {shown}");
+        for earlier in ["domain/docs", "domain/web"] {
+            let why = e.fails(earlier, &record);
+            assert!(why.contains("owned or wrote"), "{when}, {earlier}: {why}");
+        }
+    };
+    e.ok("central", &["thread", "add", "ops", "--tier", "domain"]);
+    give("ops");
+    silent("moved on twice");
+    e.ok("central", &["pr", "rm", URL]);
+    give("ops");
+    silent("removed and added again");
+    e.ok("central", &record);
+    let as_central = [
+        "pr", "add", URL, "--class", "standard", "--domain", "central",
+    ];
+    assert!(!e.run("central", &as_central).status.success());
 }
 
 #[test]

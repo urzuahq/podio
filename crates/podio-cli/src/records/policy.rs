@@ -173,7 +173,7 @@ pub(crate) fn carved_out(st: &State, pr: &Value) -> bool {
 }
 
 /// Why `reviewer` can't give the independent review of `pr`, or None: only central or a domain
-/// may, and not the domain that owns the PR or the one that handed it over. While nobody owns it,
+/// may, and not a domain that owns or has owned the PR, or the one that handed it over. While nobody owns it,
 /// nobody may: its author could review it and then take it over. A task is its domain's worker, so
 /// it never reviews.
 pub(crate) fn not_independent(reviewer: &str, pr: &Value) -> Option<String> {
@@ -185,8 +185,15 @@ pub(crate) fn not_independent(reviewer: &str, pr: &Value) -> Option<String> {
     };
     let owner = format!("domain/{owner}");
     let handed = text(pr, "handed_by").map(|d| format!("domain/{d}"));
-    (reviewer == owner || handed.as_deref() == Some(reviewer))
-        .then(|| format!("{reviewer} owns or wrote this PR"))
+    let owned = pr
+        .get("past_owners")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .any(|d| reviewer.strip_prefix("domain/") == Some(d));
+    (reviewer == owner || handed.as_deref() == Some(reviewer) || owned)
+        .then(|| format!("{reviewer} owns, owned or wrote this PR"))
 }
 
 #[cfg(test)]
@@ -300,7 +307,8 @@ mod tests {
 
     #[test]
     fn the_review_must_come_from_an_agent_other_than_the_prs_owner() {
-        let pr = json!({"domain": "web", "handed_by": "api"});
+        let pr = json!({"domain": "web", "handed_by": "api", "past_owners": ["ops"]});
+        assert!(not_independent("domain/ops", &pr).is_some());
         assert!(not_independent("domain/docs", &pr).is_none());
         assert!(not_independent("task/r1", &pr).is_some());
         assert!(not_independent("central", &pr).is_none());

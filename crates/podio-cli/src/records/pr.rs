@@ -128,7 +128,7 @@ pub(super) fn record_unclassified(st: &mut State, url: &str, domain: Option<&str
         "repo": &m[1],
         "number": m[2].parse::<i64>().unwrap_or(0),
         "added": now(),
-        "domain": domain.map_or(Value::Null, Value::from),
+        "domain": domain.filter(|d| *d != "central").map_or(Value::Null, Value::from),
         "needs_person": true,
         "class": "unknown",
     }));
@@ -639,7 +639,7 @@ fn head_now(url: &str) -> Result<String, String> {
 }
 
 /// `event`'s review of `pr` for a listing, and whether it is of `head`, the PR's head now: null when
-/// unknown. One whose reviewer owns the PR by now has no verdict, and says why.
+/// unknown. One whose reviewer owns or has owned the PR has no verdict, and says why.
 fn shown_review(event: &podio_state::Event, pr: &Value, head: Option<&str>) -> Value {
     let p = &event.payload;
     let current = head.map(|h| text(p, "head") == Some(h));
