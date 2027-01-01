@@ -10222,6 +10222,31 @@ fn reviewed(e: &Env, verdict: &str, findings: &Value, at: &str) {
 }
 
 #[test]
+fn a_card_leaves_out_a_review_by_who_owns_the_pr_by_now() {
+    let e = Env::new();
+    github_pr(&e, HEAD, "APPROVED", true);
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+    let by = json!({"url": PR7, "head": HEAD, "reviewer": "domain/docs", "verdict": "clean",
+        "findings": null, "at": "2026-12-10T00:00:00+00:00"});
+    e.store()
+        .append_event(&Actor::Domain("docs".into()), "pr.review", Some(PR7), &by)
+        .unwrap();
+    let card = || {
+        let page = e.ok("central", &["page", "cards", "--no-github"]);
+        let cards = page["cards"].as_array().unwrap();
+        let subject = format!("todo:{id}");
+        cards
+            .iter()
+            .find(|c| c["subject"] == subject)
+            .cloned()
+            .unwrap()
+    };
+    assert_eq!(card()["review"]["verdict"], "clean");
+    e.edit(|st| st.list_mut(Collection::Prs)[0]["domain"] = json!("docs"));
+    assert!(card().get("review").is_none(), "{}", card());
+}
+
+#[test]
 fn a_pr_card_is_another_version_once_its_review_says_something_else() {
     let e = Env::new();
     github_pr(&e, HEAD, "APPROVED", true);

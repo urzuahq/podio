@@ -638,11 +638,17 @@ fn head_now(url: &str) -> Result<String, String> {
         })
 }
 
-/// `event`'s review for a listing, and whether it is of `head`, the PR's head now: null when unknown.
-fn shown_review(event: &podio_state::Event, head: Option<&str>) -> Value {
+/// `event`'s review of `pr` for a listing, and whether it is of `head`, the PR's head now: null when
+/// unknown. One whose reviewer owns the PR by now has no verdict, and says why.
+fn shown_review(event: &podio_state::Event, pr: &Value, head: Option<&str>) -> Value {
     let p = &event.payload;
+    let current = head.map(|h| text(p, "head") == Some(h));
+    if let Some(why) = not_independent(&event.actor, pr) {
+        return json!({"head": p["head"], "verdict": null, "reviewer": event.actor, "at": p["at"],
+            "current": current, "not_independent": why});
+    }
     json!({"head": p["head"], "verdict": p["verdict"], "reviewer": event.actor, "at": p["at"],
-        "current": head.map(|h| text(p, "head") == Some(h))})
+        "current": current})
 }
 
 /// The latest recorded review of `url`, as [`shown_review`]; none when it has none.
@@ -650,7 +656,14 @@ pub(super) fn latest_review(store: &podio_state::Store, url: &str) -> Res<Option
     let Some(event) = store.last_event("pr.review", url)? else {
         return Ok(None);
     };
-    Ok(Some(shown_review(&event, head_now(url).ok().as_deref())))
+    let prs = store.list(Collection::Prs)?;
+    let pr = prs.iter().find(|p| text(p, "url") == Some(url));
+    let head = head_now(url).ok();
+    Ok(Some(shown_review(
+        &event,
+        pr.unwrap_or(&Value::Null),
+        head.as_deref(),
+    )))
 }
 
 /// Puts the latest recorded review on each row that has one. The open ones' heads are read from
@@ -679,7 +692,8 @@ fn add_reviews(store: &podio_state::Store, rows: &mut [Value]) -> Res<()> {
         if let Some(event) = latest.get(&url) {
             let at = open.iter().position(|u| *u == url);
             let head = at.and_then(|i| live.get(i)).and_then(|l| text(l, "head"));
-            obj(row).insert("review".into(), shown_review(event, head));
+            let review = shown_review(event, row, head);
+            obj(row).insert("review".into(), review);
         }
     }
     Ok(())

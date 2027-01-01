@@ -173,15 +173,17 @@ pub(crate) fn carved_out(st: &State, pr: &Value) -> bool {
 }
 
 /// Why `reviewer` can't give the independent review of `pr`, or None: only central or a domain
-/// may, and not the domain that owns the PR (central when none does) or the one that handed it
-/// over. A task is its domain's worker, so it never reviews.
+/// may, and not the domain that owns the PR or the one that handed it over. While nobody owns it,
+/// nobody may: its author could review it and then take it over. A task is its domain's worker, so
+/// it never reviews.
 pub(crate) fn not_independent(reviewer: &str, pr: &Value) -> Option<String> {
     if !(reviewer == "central" || reviewer.starts_with("domain/")) {
         return Some(format!("{reviewer} isn't central or a domain"));
     }
-    let owner = text(pr, "domain")
-        .filter(|d| !d.is_empty())
-        .map_or_else(|| "central".to_string(), |d| format!("domain/{d}"));
+    let Some(owner) = text(pr, "domain").filter(|d| !d.is_empty()) else {
+        return Some("nobody owns this PR yet; its domain, or central, records that first: podio pr add <url> --domain <owner>".into());
+    };
+    let owner = format!("domain/{owner}");
     let handed = text(pr, "handed_by").map(|d| format!("domain/{d}"));
     (reviewer == owner || handed.as_deref() == Some(reviewer))
         .then(|| format!("{reviewer} owns or wrote this PR"))
@@ -306,7 +308,10 @@ mod tests {
         assert!(not_independent("domain/api", &pr).is_some());
         assert!(not_independent("user/me", &pr).is_some());
         assert!(not_independent("kit/page", &pr).is_some());
-        assert!(not_independent("central", &json!({"domain": null})).is_some());
+        for reviewer in ["central", "domain/docs"] {
+            let why = not_independent(reviewer, &json!({"domain": null})).unwrap();
+            assert!(why.contains("--domain <owner>"), "{why}");
+        }
     }
 
     #[test]

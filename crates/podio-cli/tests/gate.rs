@@ -358,6 +358,31 @@ fn a_recorded_review_shows_and_says_whether_it_is_of_the_current_head() {
 }
 
 #[test]
+fn a_review_by_who_owns_the_pr_by_now_shows_no_verdict() {
+    let e = Env::new();
+    e.ok("central", &["thread", "add", "docs", "--tier", "domain"]);
+    e.ok("central", &["thread", "add", "web", "--tier", "domain"]);
+    e.track(None);
+    let record = ["pr", "review", URL, "--head", HEAD, "--clean"];
+    let why = e.fails("domain/docs", &record);
+    assert!(why.contains("podio pr add <url> --domain <owner>"), "{why}");
+
+    e.ok("domain/web", &["pr", "add", URL]);
+    e.ok("domain/docs", &record);
+    e.ok(
+        "central",
+        &["pr", "add", URL, "--class", "standard", "--domain", "docs"],
+    );
+    for shown in [
+        e.ok("central", &["pr", "list"])[0]["review"].clone(),
+        e.ok("central", &["gate", "status", &target(HEAD)])["review"].clone(),
+    ] {
+        assert_eq!(shown["verdict"], Value::Null, "{shown}");
+        assert!(shown["not_independent"].is_string(), "{shown}");
+    }
+}
+
+#[test]
 fn the_owning_domain_runs_its_gates() {
     let e = Env::new();
     e.track(Some("web"));
