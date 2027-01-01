@@ -300,6 +300,64 @@ fn a_repo_without_gates_has_nothing_to_wait_on() {
 }
 
 #[test]
+fn a_recorded_review_shows_and_says_whether_it_is_of_the_current_head() {
+    let e = Env::new();
+    e.track(Some("web"));
+    e.ok("central", &["thread", "add", "docs", "--tier", "domain"]);
+    let review = |v: &Value| v.get("review").cloned();
+    let status = || review(&e.ok("domain/web", &["gate", "status", &target(HEAD)]));
+    let listed = || review(&e.ok("domain/web", &["pr", "list"])[0]);
+    assert_eq!((status(), listed()), (None, None));
+
+    let record = ["pr", "review", URL, "--head", HEAD];
+    e.ok(
+        "domain/docs",
+        &[&record[..], &["--findings", "a typo"]].concat(),
+    );
+    e.ok("domain/docs", &[&record[..], &["--clean"]].concat());
+    let at = |head: &str| {
+        e.answer(
+            "graphql",
+            &json!({"data": {"p0": {"pullRequest": {"state": "OPEN", "headRefOid": head}}}})
+                .to_string(),
+        );
+    };
+    at(HEAD);
+    let shown = listed().unwrap();
+    assert_eq!(shown["verdict"], "clean", "{shown}");
+    assert_eq!(shown["reviewer"], "domain/docs", "{shown}");
+    assert_eq!(shown["head"], HEAD, "{shown}");
+    assert_eq!(shown["current"], true, "{shown}");
+
+    let moved = "f".repeat(40);
+    at(&moved);
+    assert_eq!(listed().unwrap()["current"], false);
+    e.answer("graphql", "");
+    assert_eq!(
+        listed().unwrap()["current"],
+        Value::Null,
+        "GitHub didn't say"
+    );
+    assert_eq!(status().unwrap(), shown, "gate status shows the same");
+
+    fs::remove_file(
+        e.dir
+            .join("gh/repos_acme_widget_contents_.podio_config.yml"),
+    )
+    .unwrap();
+    e.answer(
+        "pr_view",
+        &json!({"state": "OPEN", "headRefOid": moved}).to_string(),
+    );
+    assert_eq!(status().unwrap()["current"], false, "also without gates");
+    let why = e.fails("domain/docs", &[&record[..], &["--clean"]].concat());
+    assert!(why.contains(&format!("is at {moved}, not {HEAD}")), "{why}");
+    fs::remove_file(e.dir.join("gh/pr_view")).unwrap();
+    let why = e.fails("domain/docs", &[&record[..], &["--clean"]].concat());
+    assert!(why.contains("nothing was recorded, run it again"), "{why}");
+}
+
+#[test]
 fn the_owning_domain_runs_its_gates() {
     let e = Env::new();
     e.track(Some("web"));

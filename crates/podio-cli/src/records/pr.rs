@@ -10,6 +10,7 @@ use podio_state::Actor;
 use super::clock;
 use super::common::{die, domain_of, find, is_set, log_change, now, obj, out, py_str, text, Res};
 use super::derive::{observe_report, pr_open, todo_open, uncovered_prs};
+use super::github::gh as gh_cli;
 use super::policy::{
     agent_mergeable_classes, agent_rules_path, carved_out, files_class, merged_by, not_independent,
 };
@@ -345,12 +346,13 @@ pub(super) fn run(verb: Verb, ctx: &Ctx) -> Res {
             Ok(())
         }
         Verb::List { uncovered } => {
-            let docs = if uncovered {
-                let st = super::read(ctx)?.read()?;
-                uncovered_prs(&st).into_iter().cloned().collect()
+            let store = super::read(ctx)?;
+            let mut docs = if uncovered {
+                uncovered_prs(&store.read()?).into_iter().cloned().collect()
             } else {
-                super::read(ctx)?.list(Collection::Prs)?
+                store.list(Collection::Prs)?
             };
+            add_reviews(&store, &mut docs)?;
             out(&Value::Array(docs));
             Ok(())
         }
@@ -623,6 +625,66 @@ fn full_sha(head: &str) -> Res<()> {
     }
 }
 
+/// The PR's head on GitHub now.
+fn head_now(url: &str) -> Result<String, String> {
+    let (ok, so, se) = gh_cli(&["pr", "view", url, "--json", "headRefOid"]);
+    ok.then(|| serde_json::from_str::<Value>(&so).ok())
+        .flatten()
+        .and_then(|v| text(&v, "headRefOid").map(str::to_string))
+        .ok_or(if se.is_empty() {
+            "no JSON from gh".into()
+        } else {
+            se
+        })
+}
+
+/// `event`'s review for a listing, and whether it is of `head`, the PR's head now: null when unknown.
+fn shown_review(event: &podio_state::Event, head: Option<&str>) -> Value {
+    let p = &event.payload;
+    json!({"head": p["head"], "verdict": p["verdict"], "reviewer": event.actor, "at": p["at"],
+        "current": head.map(|h| text(p, "head") == Some(h))})
+}
+
+/// The latest recorded review of `url`, as [`shown_review`]; none when it has none.
+pub(super) fn latest_review(store: &podio_state::Store, url: &str) -> Res<Option<Value>> {
+    let Some(event) = store.last_event("pr.review", url)? else {
+        return Ok(None);
+    };
+    Ok(Some(shown_review(&event, head_now(url).ok().as_deref())))
+}
+
+/// Puts the latest recorded review on each row that has one. The open ones' heads are read from
+/// GitHub in one query.
+fn add_reviews(store: &podio_state::Store, rows: &mut [Value]) -> Res<()> {
+    let mut latest = std::collections::HashMap::new();
+    for event in store.events(Some("pr.review"), 0)? {
+        if let Some(url) = event.key.clone() {
+            latest.insert(url, event);
+        }
+    }
+    let url_of = |p: &Value| text(p, "url").unwrap_or_default().to_string();
+    let open: Vec<String> = rows
+        .iter()
+        .filter(|p| pr_open(p))
+        .map(url_of)
+        .filter(|u| latest.contains_key(u))
+        .collect();
+    let live = if open.is_empty() {
+        Vec::new()
+    } else {
+        super::brief::live(&open).unwrap_or_default()
+    };
+    for row in rows {
+        let url = url_of(row);
+        if let Some(event) = latest.get(&url) {
+            let at = open.iter().position(|u| *u == url);
+            let head = at.and_then(|i| live.get(i)).and_then(|l| text(l, "head"));
+            obj(row).insert("review".into(), shown_review(event, head));
+        }
+    }
+    Ok(())
+}
+
 /// Logs `pr.review` keyed by the PR's URL, the acting agent its reviewer.
 fn review(ctx: &Ctx, url: &str, head: &str, clean: bool, findings: Option<String>) -> Res {
     full_sha(head)?;
@@ -637,6 +699,20 @@ fn review(ctx: &Ctx, url: &str, head: &str, clean: bool, findings: Option<String
     let reviewer = actor.to_string();
     if let Some(why) = not_independent(&reviewer, pr) {
         return die(format!("not an independent review: {why}"));
+    }
+    drop(st);
+    match head_now(url) {
+        Ok(now) if now == head => {}
+        Ok(now) => {
+            return die(format!(
+                "head moved: {url} is at {now}, not {head}; nothing was recorded"
+            ))
+        }
+        Err(e) => {
+            return die(format!(
+                "can't read the head of {url} from GitHub ({e}); nothing was recorded, run it again"
+            ))
+        }
     }
     let event = json!({"url": url, "head": head, "reviewer": reviewer,
         "verdict": if clean { "clean" } else { "findings" }, "findings": findings, "at": now()});

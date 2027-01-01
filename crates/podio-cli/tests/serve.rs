@@ -8113,10 +8113,24 @@ fn an_agent_merges_a_carve_out_pr_only_green_and_reviewed_independently_at_its_h
     );
     assert!(!own.status.success(), "the owner can't review its own PR");
     let other = "b".repeat(40);
+    let left = e.run(
+        "domain/docs",
+        &["pr", "review", PR7, "--head", &other, "--clean"],
+    );
+    assert!(!left.status.success(), "the branch isn't at that head");
+    let said = String::from_utf8_lossy(&left.stderr).into_owned();
+    assert!(
+        said.contains(&format!("is at {HEAD}, not {other}")),
+        "{said}"
+    );
+    assert!(e.store().last_event("pr.review", PR7).unwrap().is_none());
+    github_pr(&e, &other, "", true);
     e.ok(
         "domain/docs",
         &["pr", "review", PR7, "--head", &other, "--clean"],
     );
+    github_pr(&e, HEAD, "", true);
+    agent_files(&e, &[".github/workflows/ci.yml"]);
     agent_merge_refused(&e, "domain/api", &format!("review is of {other}"));
 
     e.ok(
