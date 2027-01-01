@@ -11,6 +11,7 @@ use super::clock;
 use super::common::{die, is_set, out, py_str, repr, text, Res};
 use super::derive::{settled, todo_open, waits_on};
 use super::github::gh_read;
+use super::policy::not_independent;
 use crate::scope::Ctx;
 use crate::settings::{self, Span, PERSON};
 
@@ -729,12 +730,17 @@ impl Seen<'_> {
 /// Reads the latest review of the PR at a URL, as its card shows it.
 pub(crate) type Reviews<'a> = &'a dyn Fn(&str) -> Result<Option<Value>, String>;
 
-/// The latest `pr.review` of the PR `url`, read through `last`, as its card shows it.
+/// The latest `pr.review` of the PR `url`, read through `last`, as its card shows it; none when its
+/// reviewer owns or has owned the PR.
 pub(crate) fn review_of(
+    st: &State,
     last: podio_state::LastEvent<'_>,
     url: &str,
 ) -> Result<Option<Value>, String> {
     let ev = last("pr.review", url).map_err(|e| e.to_string())?;
+    let prs = st.list(Collection::Prs);
+    let pr = prs.iter().find(|p| text(p, "url") == Some(url));
+    let ev = ev.filter(|ev| not_independent(&ev.actor, pr.unwrap_or(&Value::Null)).is_none());
     Ok(ev.map(|ev| {
         let p = &ev.payload;
         json!({"reviewer": p.get("reviewer").cloned().unwrap_or_else(|| json!(ev.actor)),
@@ -1398,7 +1404,7 @@ pub(crate) fn build_from(
         }
     }
     let github_ok = github["status"] == "ok";
-    let reviews = |url: &str| review_of(&|kind, key| store.last_event(kind, key), url);
+    let reviews = |url: &str| review_of(st, &|kind, key| store.last_event(kind, key), url);
     let mut scan = Scan {
         reviews: &reviews,
         unread: None,

@@ -1471,7 +1471,11 @@ pub(super) fn run(a: Args, ctx: &Ctx) -> Res {
                 .iter()
                 .map(|(n, g)| (n.clone(), json!({"state": g["state"], "why": g["why"]})))
                 .collect();
-            out(&json!({"gates": gates, "blocking": report.blocking}));
+            let mut body = json!({"gates": gates, "blocking": report.blocking});
+            if let Some(review) = super::pr::latest_review(&ctx.open().or_else(die)?, &url)? {
+                body["review"] = review;
+            }
+            out(&body);
             Ok(())
         }
         Err(e) => die(format!("gate {}: {e}", a.verb.word())),

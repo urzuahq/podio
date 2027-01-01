@@ -8113,10 +8113,24 @@ fn an_agent_merges_a_carve_out_pr_only_green_and_reviewed_independently_at_its_h
     );
     assert!(!own.status.success(), "the owner can't review its own PR");
     let other = "b".repeat(40);
+    let left = e.run(
+        "domain/docs",
+        &["pr", "review", PR7, "--head", &other, "--clean"],
+    );
+    assert!(!left.status.success(), "the branch isn't at that head");
+    let said = String::from_utf8_lossy(&left.stderr).into_owned();
+    assert!(
+        said.contains(&format!("is at {HEAD}, not {other}")),
+        "{said}"
+    );
+    assert!(e.store().last_event("pr.review", PR7).unwrap().is_none());
+    github_pr(&e, &other, "", true);
     e.ok(
         "domain/docs",
         &["pr", "review", PR7, "--head", &other, "--clean"],
     );
+    github_pr(&e, HEAD, "", true);
+    agent_files(&e, &[".github/workflows/ci.yml"]);
     agent_merge_refused(&e, "domain/api", &format!("review is of {other}"));
 
     e.ok(
@@ -10205,6 +10219,31 @@ fn reviewed(e: &Env, verdict: &str, findings: &Value, at: &str) {
     let s = e.store();
     s.append_event(&Actor::Central, "pr.review", Some(PR7), &p)
         .unwrap();
+}
+
+#[test]
+fn a_card_leaves_out_a_review_by_who_owns_the_pr_by_now() {
+    let e = Env::new();
+    github_pr(&e, HEAD, "APPROVED", true);
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+    let by = json!({"url": PR7, "head": HEAD, "reviewer": "domain/docs", "verdict": "clean",
+        "findings": null, "at": "2026-12-10T00:00:00+00:00"});
+    e.store()
+        .append_event(&Actor::Domain("docs".into()), "pr.review", Some(PR7), &by)
+        .unwrap();
+    let card = || {
+        let page = e.ok("central", &["page", "cards", "--no-github"]);
+        let cards = page["cards"].as_array().unwrap();
+        let subject = format!("todo:{id}");
+        cards
+            .iter()
+            .find(|c| c["subject"] == subject)
+            .cloned()
+            .unwrap()
+    };
+    assert_eq!(card()["review"]["verdict"], "clean");
+    e.edit(|st| st.list_mut(Collection::Prs)[0]["domain"] = json!("docs"));
+    assert!(card().get("review").is_none(), "{}", card());
 }
 
 #[test]

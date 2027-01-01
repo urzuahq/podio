@@ -422,7 +422,7 @@ fn lower(v: Option<&Value>) -> Value {
 }
 
 /// One GraphQL call for every PR, aliased `p0`, `p1`, ...: the live fields of each, or why not.
-fn live(urls: &[String]) -> Result<Vec<Value>, String> {
+pub(super) fn live(urls: &[String]) -> Result<Vec<Value>, String> {
     let mut q = String::from("query{");
     for (i, url) in urls.iter().enumerate() {
         let (repo, number) = pr_parts(url).ok_or("not a PR url")?;

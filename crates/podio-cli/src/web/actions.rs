@@ -114,7 +114,7 @@ pub(super) fn now_seen<T>(
 pub(super) fn writing<T>(st: &State, reads: Reads<'_>, f: impl FnOnce(&Seen<'_>) -> T) -> T {
     f(&Seen {
         st,
-        reviews: &|url| page::review_of(reads.last_event, url),
+        reviews: &|url| page::review_of(st, reads.last_event, url),
         rely: reads.rely,
     })
 }
