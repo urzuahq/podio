@@ -513,9 +513,9 @@ fn gh_usage_counts_the_calls_this_engine_made() {
     e.pr(1, &pr_doc(1, "[]", ""));
     e.ok("central", &["ready", &url(1)]);
     let out = e.ok("central", &["gh-usage", "--hours", "1"]);
-    assert_eq!(out["by_token"]["user"], 2);
+    assert_eq!(out["by_token"]["user"], 3);
     assert_eq!(out["t (central)"]["user: pr view"], 1);
-    assert_eq!(out["t (central)"]["user: api rest"], 1);
+    assert_eq!(out["t (central)"]["user: api rest"], 2);
 }
 
 const GATED: &str =

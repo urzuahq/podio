@@ -337,11 +337,15 @@ pub(super) fn run(a: Args, ctx: &Ctx) -> Res {
             super::pr::record_unclassified(st, url, dom.as_deref().filter(|d| !d.is_empty()));
         Ok((id, merge, recorded))
     })?;
+    let asked = super::verdict::refresh(ctx, &super::verdict::writer(), url)?;
     let mut res = Map::new();
     res.insert("todo".into(), id);
     res.insert("merge".into(), merge);
     if recorded {
         res.insert("recorded".into(), json!(true));
+    }
+    if let super::verdict::Answer::Unknown(why) = &asked.answer {
+        res.insert("unjudged".into(), json!(why));
     }
     let mut notes = Vec::new();
     if !cleared.is_empty() {

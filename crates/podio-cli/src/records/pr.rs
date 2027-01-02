@@ -14,6 +14,7 @@ use super::github::gh as gh_cli;
 use super::policy::{
     agent_mergeable_classes, agent_rules_path, carved_out, files_class, merged_by, not_independent,
 };
+use super::verdict::{self, Answer, Claim};
 use crate::scope::Ctx;
 use crate::web::merge_gh::{self as gh, hold_handoff, Withdrawn};
 
@@ -365,6 +366,9 @@ pub(super) fn run(verb: Verb, ctx: &Ctx) -> Res {
             files,
         } => {
             let report = garita.as_deref().map(garita_report).transpose()?;
+            if !PR_URL.is_match(&url) {
+                return die(format!("not a GitHub PR URL: {url}"));
+            }
             // The caller's list only asks for the carve-out; what's stored is GitHub's, so merged_by never rests on a claim.
             let (files, unverified) = if files.is_empty() {
                 (files, None)
@@ -374,52 +378,49 @@ pub(super) fn run(verb: Verb, ctx: &Ctx) -> Res {
                     Err(e) => (Vec::new(), Some(e)),
                 }
             };
-            let result = super::write(ctx, |st, actor| {
+            let flagged = klass.is_some() || no_person;
+            let (mut klass, mut no_person, mut verdict) = (klass, no_person, None);
+            let mut claim = flagged.then(|| Claim {
+                class: klass.clone(),
+                needs_person: !no_person,
+            });
+            if let Some(doc) = &report {
+                let not_run = text(doc, "status") == Some("not-run");
+                if !(doc.is_object() && (doc.get("risk").is_some() || not_run)) {
+                    return die("--garita: the report has no risk key; use the output of `garita risk` or a run report");
+                }
+                let risk = doc
+                    .get("risk")
+                    .filter(|r| is_set(Some(r)))
+                    .cloned()
+                    .unwrap_or(json!({}));
+                let class = text(&risk, "class").filter(|c| !c.is_empty());
+                klass = Some(class.unwrap_or("unknown").to_string());
+                no_person = risk.get("needs_person") == Some(&Value::Bool(false));
+                claim = class.map(|c| Claim {
+                    class: Some(c.to_string()),
+                    needs_person: !no_person,
+                });
+                let source = text(&risk, "source")
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(if not_run { "not-run" } else { "none" });
+                verdict = Some(verdict::field(&risk, source, text(doc, "commit")));
+            }
+            let who = super::actor(ctx)?;
+            let by_domain = domain_of(&who).is_some();
+            let head = if by_domain { None } else { head_now(&url).ok() };
+            if !by_domain {
+                // What central records by hand, or from a report that names no commit, is for the head now.
+                let v = verdict.get_or_insert_with(|| json!({"source": "recorded"}));
+                if let (None, Some(h)) = (v.get("head"), &head) {
+                    v["head"] = json!(h);
+                }
+            }
+            super::write(ctx, |st, actor| {
                 let Some(m) = PR_URL.captures(&url) else {
                     return die(format!("not a GitHub PR URL: {url}"));
                 };
                 let (repo, number) = (m[1].to_string(), m[2].parse::<i64>().unwrap_or(0));
-                let flagged = klass.is_some() || no_person;
-                let (mut klass, mut no_person, mut verdict) = (klass, no_person, None);
-                if let Some(doc) = &report {
-                    let ok = doc.is_object()
-                        && (doc.get("risk").is_some() || text(doc, "status") == Some("not-run"));
-                    if !ok {
-                        return die("--garita: the report has no risk key; use the output of `garita risk` or a run report");
-                    }
-                    let risk = doc
-                        .get("risk")
-                        .filter(|r| is_set(Some(r)))
-                        .cloned()
-                        .unwrap_or(json!({}));
-                    let field = |k: &str| risk.get(k).cloned().unwrap_or(Value::Null);
-                    klass = Some(
-                        text(&risk, "class")
-                            .filter(|c| !c.is_empty())
-                            .unwrap_or("unknown")
-                            .to_string(),
-                    );
-                    no_person = risk.get("needs_person") == Some(&Value::Bool(false));
-                    let source = text(&risk, "source").filter(|s| !s.is_empty()).map_or_else(
-                        || {
-                            if text(doc, "status") == Some("not-run") {
-                                "not-run"
-                            } else {
-                                "none"
-                            }
-                            .to_string()
-                        },
-                        str::to_string,
-                    );
-                    verdict = Some(json!({
-                        "source": source,
-                        "enforced": field("enforced"),
-                        "approvals": field("approvals"),
-                        "author_counts": field("author_counts"),
-                        "required": risk.get("required").and_then(Value::as_array).into_iter().flatten()
-                            .map(|c| c.get("check").cloned().unwrap_or(Value::Null)).collect::<Vec<_>>(),
-                    }));
-                }
                 let dom = domain_of(actor);
                 let existing = st
                     .list(Collection::Prs)
@@ -447,10 +448,6 @@ pub(super) fn run(verb: Verb, ctx: &Ctx) -> Res {
                             "domain/{who} may take over a PR nobody owns, but this --garita report would change its class or whether it needs a person; central records those"
                         ));
                     }
-                    klass = Some(kept);
-                    no_person = kept_no_person;
-                    verdict =
-                        verdict.or_else(|| e.get("garita").filter(|g| is_set(Some(g))).cloned());
                 }
                 if let Some(dom) = dom {
                     if domain.as_deref().is_some_and(|d| d != dom) {
@@ -475,19 +472,14 @@ pub(super) fn run(verb: Verb, ctx: &Ctx) -> Res {
                             ));
                         }
                         handed = Some(dom.to_string());
-                        if let (None, Some(e)) = (&klass, &existing) {
-                            klass = Some(py_str(e.get("class")));
-                            no_person = !e.get("needs_person").is_none_or(|v| is_set(Some(v)));
-                            verdict = verdict
-                                .or_else(|| e.get("garita").filter(|g| is_set(Some(g))).cloned());
-                        }
                     } else {
                         domain = Some(dom.to_string());
                     }
                 }
-                let Some(klass) = klass.filter(|k| !k.is_empty()) else {
+                let klass = klass.filter(|k| !k.is_empty());
+                if !by_domain && klass.is_none() {
                     return die("pr add needs --garita (the report from `garita risk`), or --class with the name garita gave it (or 'unknown')");
-                };
+                }
                 if let Some(d) = domain.as_deref().filter(|d| !d.is_empty()) {
                     find(st, Collection::Threads, "name", d, "thread")?;
                 }
@@ -498,8 +490,10 @@ pub(super) fn run(verb: Verb, ctx: &Ctx) -> Res {
                 {
                     i
                 } else {
-                    st.list_mut(Collection::Prs)
-                        .push(json!({"url": url, "repo": repo, "number": number, "added": now()}));
+                    st.list_mut(Collection::Prs).push(
+                        json!({"url": url, "repo": repo, "number": number, "added": now(),
+                            "needs_person": true, "class": "unknown"}),
+                    );
                     st.list(Collection::Prs).len() - 1
                 };
                 {
@@ -508,23 +502,14 @@ pub(super) fn run(verb: Verb, ctx: &Ctx) -> Res {
                         "domain".into(),
                         domain.clone().map_or(Value::Null, Value::from),
                     );
-                    pr.insert("needs_person".into(), json!(!no_person));
-                    pr.insert("class".into(), json!(klass));
-                    match verdict {
-                        Some(v) => {
-                            pr.insert("garita".into(), v);
-                        }
-                        None => {
-                            pr.shift_remove("garita");
-                        }
+                    if !by_domain {
+                        pr.insert("needs_person".into(), json!(!no_person));
+                        pr.insert("class".into(), json!(klass));
+                        pr.insert("garita".into(), json!(verdict));
+                        set_files(pr, &files);
                     }
                     if let Some(h) = &handed {
                         pr.insert("handed_by".into(), json!(h));
-                    }
-                    if files.is_empty() {
-                        pr.shift_remove("files");
-                    } else {
-                        pr.insert("files".into(), json!(files));
                     }
                 }
                 if let Some(h) = &handed {
@@ -536,9 +521,28 @@ pub(super) fn run(verb: Verb, ctx: &Ctx) -> Res {
                         ),
                     );
                 }
-                let mut pr = st.list(Collection::Prs)[at].clone();
-                let by = merged_by(st, &pr);
+                Ok(())
+            })?;
+            // A domain's word never lowers a verdict: garita is asked at the head, and its answer recorded.
+            let asked = by_domain.then(|| verdict::ask(&url));
+            let (writer, head) = match &asked {
+                Some(a) => (verdict::writer(), a.head.clone()),
+                None => (who, head),
+            };
+            let unknown = asked.as_ref().and_then(|a| match &a.answer {
+                Answer::Unknown(why) => Some(why.clone()),
+                _ => None,
+            });
+            let judge = |st: &mut State| -> Res<Value> {
                 let held = super::page::guarded(st);
+                let at = find(st, Collection::Prs, "url", &url, "PR")?;
+                if let Some(a) = &asked {
+                    let pr = obj(&mut st.list_mut(Collection::Prs)[at]);
+                    verdict::apply(&held, pr, a, claim.as_ref());
+                    set_files(pr, &files);
+                }
+                let mut pr = st.list(Collection::Prs)[at].clone();
+                let by = merged_by(st, &pr, head.as_deref().filter(|_| unknown.is_none()));
                 let carved = by == "domain"
                     && carved_out(st, &pr)
                     && ["class", "user_class"]
@@ -554,8 +558,16 @@ pub(super) fn run(verb: Verb, ctx: &Ctx) -> Res {
                     );
                 }
                 Ok(pr)
-            })?;
-            let mut result = result;
+            };
+            let mut store = ctx.open().or_else(die)?;
+            let mut result = if asked.is_some() {
+                store.edit(&writer, judge)?
+            } else {
+                judge(&mut store.read()?)?
+            };
+            if let Some(why) = &unknown {
+                obj(&mut result).insert("unjudged".into(), json!(why));
+            }
             if let Some(why) = unverified {
                 obj(&mut result).insert("files_unverified".into(), json!(why));
             }
@@ -570,8 +582,13 @@ pub(super) fn run(verb: Verb, ctx: &Ctx) -> Res {
         } => review(ctx, &url, &head, clean, findings),
         Verb::AgentMerge { url, head } => agent_merge(ctx, &url, &head),
         Verb::UserClass { url, klass } => {
-            let result = super::write(ctx, |st, _| {
+            let result = super::write(ctx, |st, actor| {
                 let i = find(st, Collection::Prs, "url", &url, "PR")?;
+                if domain_of(actor).is_some() {
+                    return die(format!(
+                        "{actor} can't record the class the person gave a PR; central does"
+                    ));
+                }
                 let Some(klass) = klass.filter(|k| !k.is_empty()) else {
                     return die("user-class needs --class, one of the repo's own class names");
                 };
@@ -622,6 +639,14 @@ fn full_sha(head: &str) -> Res<()> {
         die(format!(
             "--head {head}: the full 40-character lowercase commit sha"
         ))
+    }
+}
+
+fn set_files(pr: &mut serde_json::Map<String, Value>, files: &[String]) {
+    if files.is_empty() {
+        pr.shift_remove("files");
+    } else {
+        pr.insert("files".into(), json!(files));
     }
 }
 
@@ -820,7 +845,7 @@ fn agent_merge(ctx: &Ctx, url: &str, head: &str) -> Res {
         Err(e) => {
             if e.starts_with("changes paths outside the carve-out") {
                 // A push took it out of the carve-out: the person's again, not stuck between queues.
-                store.edit(&actor, |st| {
+                store.edit(&verdict::writer(), |st| {
                     let i = find(st, Collection::Prs, "url", url, "PR")?;
                     obj(&mut st.list_mut(Collection::Prs)[i]).shift_remove("files");
                     Ok(())
@@ -832,6 +857,7 @@ fn agent_merge(ctx: &Ctx, url: &str, head: &str) -> Res {
     let merged = match step {
         gh::AgentStep::Done(m) => m,
         gh::AgentStep::Ready { flag, title, files } => {
+            judged_at(ctx, &store, url, head)?;
             let mark = json!({"head": head, "reviewer": reviewer, "review_event": review_id,
                 "by": actor.to_string(), "at": now(), "state": "merging"});
             set_agent_merge(&mut store, &actor, url, Some(mark))?;
@@ -851,6 +877,31 @@ fn agent_merge(ctx: &Ctx, url: &str, head: &str) -> Res {
         "by": actor.to_string(), "at": now(), "state": "merged", "sha": merged.sha,
         "title": merged.title, "files_class": files_class(&merged.files), "files": merged.files});
     finish_record(&mut store, &actor, url, record)
+}
+
+/// Refuses unless the verdict for `head`, asked of garita now, leaves the PR to agents. In a repo
+/// without a garita config it is the one central recorded for that head.
+fn judged_at(ctx: &Ctx, store: &podio_state::Store, url: &str, head: &str) -> Res {
+    let asked = verdict::refresh(ctx, &verdict::writer(), url)?;
+    if let Answer::Unknown(why) = &asked.answer {
+        return die(format!(
+            "{url} is the person's to merge: no verdict from garita at {head}: {why}"
+        ));
+    }
+    let st = store.read()?;
+    let i = find(&st, Collection::Prs, "url", url, "PR")?;
+    let pr = &st.list(Collection::Prs)[i];
+    if asked.head.as_deref() != Some(head) || !verdict::counts(pr, head) {
+        return die(format!(
+            "{url} is the person's to merge: no verdict is recorded for {head}"
+        ));
+    }
+    if !agent_mergeable_classes(&st, pr) {
+        return die(format!(
+            "{url} is the person's to merge: garita's verdict at {head} leaves no agent merge"
+        ));
+    }
+    Ok(())
 }
 
 /// Sets or removes the PR's `agent_merge`.

@@ -314,10 +314,17 @@ pub(super) struct History {
     pub last_mismatch: Option<Value>,
 }
 
+/// Until then a domain could void audits of its own receipts; those voids stay in force.
+const ANY_VOID_UNTIL: &str = "2027-01-02T00:00:00Z";
+
 fn histories(store: &Store) -> R<Vec<(String, History)>> {
-    let void: HashSet<String> = events_of(store, "audit.void", None)?
-        .iter()
-        .filter_map(|e| e.get("receipt").map(|r| super::py_str(Some(r))))
+    let until = crate::records::clock::parse(ANY_VOID_UNTIL);
+    let void: HashSet<String> = store
+        .events(Some("audit.void"), 0)
+        .map_err(super::state_error)?
+        .into_iter()
+        .filter(|e| e.actor == "central" || crate::records::clock::parse(&e.ts) < until)
+        .filter_map(|e| e.key)
         .collect();
     let mut out: Vec<(String, History)> = Vec::new();
     for e in events_of(store, "audit.result", None)? {
@@ -539,10 +546,28 @@ fn audit_commit(checkout: &Path, r: &Value, pr: Option<&Pr>, cfg: &AuditConfig) 
 }
 
 /// A detached worktree in a fresh temporary folder, removed with the folder when dropped.
-struct Worktree {
+pub(super) struct Worktree {
     checkout: PathBuf,
-    path: PathBuf,
+    pub(super) path: PathBuf,
     limit: Duration,
+}
+
+impl Worktree {
+    pub(super) fn at(checkout: &Path, commit: &str, limit: Duration, what: &str) -> R<Self> {
+        let wt = Worktree {
+            checkout: checkout.to_path_buf(),
+            path: temp_dir()?,
+            limit,
+        };
+        super::run::track_worktree(&wt.checkout, &wt.path);
+        let path = wt.path.to_string_lossy();
+        let add = ["worktree", "add", "--detach", "--quiet", &path, commit];
+        let (ok, _, err) = super::run::git_bare(checkout, &add, limit);
+        if !ok {
+            return die(format!("{what}: worktree failed: {err}"));
+        }
+        Ok(wt)
+    }
 }
 
 impl Drop for Worktree {
@@ -592,22 +617,7 @@ fn run_audit(a: &Audit<'_>) -> R<Value> {
     let checkout = repo_arg(r["repo"].as_str().unwrap_or_default(), "audit")?;
     let commit = audit_commit(&checkout, r, a.pr, a.cfg)?;
     let _catching = super::run::catch_signals();
-    let wt = Worktree {
-        checkout: checkout.clone(),
-        path: temp_dir()?,
-        limit: secs(a.cfg.fetch_timeout),
-    };
-    super::run::track_worktree(&wt.checkout, &wt.path);
-    let wt_path = wt.path.to_string_lossy().into_owned();
-    let (ok, _, err) = git(
-        &checkout,
-        &["worktree", "add", "--detach", "--quiet", &wt_path, &commit],
-        &[],
-        secs(a.cfg.fetch_timeout),
-    );
-    if !ok {
-        return die(format!("audit: worktree failed: {err}"));
-    }
+    let wt = Worktree::at(&checkout, &commit, secs(a.cfg.fetch_timeout), "audit")?;
     let t0 = Instant::now();
     let limit = secs(a.cfg.timeout);
     if let Some(setup) = setup_command(&wt.path, a.cfg.setup.as_deref()) {
@@ -715,6 +725,7 @@ pub(super) fn run(ctx: &Ctx, a: Args) -> R<u8> {
         out(&json!({"receipt": a.id, "voided": true, "why": why}));
         return Ok(0);
     }
+    super::may_log(&store, &actor, "audit.skipped", &a.id)?;
     let pr =
         a.pr.as_deref()
             .filter(|p| !p.is_empty())
@@ -722,7 +733,7 @@ pub(super) fn run(ctx: &Ctx, a: Args) -> R<u8> {
             .transpose()?;
     let class = match a.klass.filter(|k| !k.is_empty()) {
         Some(k) => Some(k),
-        None => pr_class(&store, pr.as_ref().map(|p| p.url.as_str()))?,
+        None => pr_class(&store, pr.as_ref())?,
     };
     let (mut level, cfg) = audit_due(&store, &rec, class.as_deref(), a.outside)?;
     if a.force {

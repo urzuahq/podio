@@ -451,7 +451,7 @@ impl Store {
             return r.append_event(actor, kind, key, payload);
         }
         writable(&self.conn)?;
-        owner::check_event(actor, kind, key)?;
+        check_logged(&self.conn, actor, (kind, key), payload, None)?;
         if kind == "pr.review" {
             owner::check_review(actor, &read_state(&self.conn)?, key)?;
         }
@@ -460,6 +460,21 @@ impl Store {
             params![crate::now(), actor.to_string(), kind, key, dumps(payload)],
         )?;
         Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Whether `append_event` would take this event, for a command to ask before slow work. A
+    /// remote store answers only when it is logged.
+    pub fn may_log(
+        &self,
+        actor: &Actor,
+        kind: &str,
+        key: &str,
+        payload: &Value,
+    ) -> Result<(), Error> {
+        if self.remote.is_some() {
+            return Ok(());
+        }
+        check_logged(&self.conn, actor, (kind, Some(key)), payload, None)
     }
 
     /// Each event whose kind is `<item>.*` for one of `items`, oldest first, as `(kind, key, ts)`
@@ -911,13 +926,46 @@ fn volatile_only(change: &Value) -> bool {
             .is_some_and(|s| s.keys().all(|k| VOLATILE.contains(&k.as_str())))
 }
 
+fn check_logged(
+    conn: &Connection,
+    actor: &Actor,
+    what: (&str, Option<&str>),
+    payload: &Value,
+    st: Option<&State>,
+) -> Result<(), Error> {
+    owner::check_event(actor, what.0, what.1)?;
+    if !matches!(actor, Actor::Domain(_) | Actor::Task(_)) {
+        return Ok(());
+    }
+    let first = |id: &str| -> Result<owner::Recorded, Error> {
+        let row = conn
+            .query_row(
+                "SELECT actor, payload FROM events WHERE kind = 'proof.receipt' AND key = ? ORDER BY id LIMIT 1",
+                [id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        row.map(|(by, p)| {
+            Ok((
+                by,
+                loads(&p)?.get("receipt").cloned().unwrap_or(Value::Null),
+            ))
+        })
+        .transpose()
+    };
+    match st {
+        Some(st) => owner::check_about(actor, what, payload, st, &first),
+        None => owner::check_about(actor, what, payload, &read_state(conn)?, &first),
+    }
+}
+
 /// Writes the events a change logs with it.
 fn log_all(conn: &Connection, actor: &Actor, after: &State) -> Result<(), Error> {
     for (kind, key, payload) in &after.logged {
         if kind == "pr.review" {
             return Err(Error::denied(actor, "log a review with another change"));
         }
-        owner::check_event(actor, kind, key.as_deref())?;
+        check_logged(conn, actor, (kind, key.as_deref()), payload, Some(after))?;
         conn.execute(
             "INSERT INTO events (ts, actor, kind, key, payload) VALUES (?, ?, ?, ?, ?)",
             params![crate::now(), actor.to_string(), kind, key, dumps(payload)],

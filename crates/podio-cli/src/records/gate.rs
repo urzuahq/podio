@@ -822,7 +822,11 @@ fn pr_index(st: &mut State, url: &str, actor: &Actor) -> Result<usize, String> {
     Ok(i)
 }
 
-fn class_of(rec: &Value) -> Option<String> {
+/// The PR's class at `head`; None when its verdict is for another head, or is only a domain's word.
+fn class_of(rec: &Value, head: &str) -> Option<String> {
+    if !super::verdict::counts(rec, head) {
+        return None;
+    }
     ["user_class", "class"]
         .iter()
         .map(|k| rec.get(*k))
@@ -908,7 +912,7 @@ fn compute(st: &mut State, actor: &Actor, p: &Pass<'_>, fetch: &mut Fetch<'_>) -
         Err(e) => return Outcome::Refused(e),
     };
     let rec = &st.list(Collection::Prs)[i];
-    let klass = class_of(rec);
+    let klass = class_of(rec, &pr.head);
     let old: HashMap<String, Map<String, Value>> = entries_at(rec, &pr.head)
         .into_iter()
         .map(|(n, e)| (n.clone(), e.clone()))
@@ -1025,7 +1029,7 @@ fn evaluate(
         Ok(i) => st.list(Collection::Prs)[i].clone(),
         Err(e) => return Ok(Err(e)),
     };
-    let klass = class_of(&rec);
+    let klass = class_of(&rec, &pr.head);
     let paths = if gates.iter().any(|g| g.when.code_only) {
         match changed_paths(&pr.repo, pr.number) {
             Ok(p) => Some(p),
@@ -1060,7 +1064,10 @@ fn evaluate(
             let field = |k: &str| e.and_then(|e| e.get(k));
             if g.mode != Mode::Auto
                 || truthy(field("triggered_at"))
-                || field("state").and_then(Value::as_str) == Some("skipped")
+                || (field("state").and_then(Value::as_str) == Some("skipped")
+                    && !field("why")
+                        .and_then(Value::as_str)
+                        .is_some_and(|w| w.starts_with("by rule")))
                 || out_of_rule(g, klass.as_deref(), paths.as_deref()).is_some()
             {
                 continue;
@@ -1112,7 +1119,13 @@ fn evaluate(
         }
     };
     for (kind, payload) in events {
-        store.append_event(actor, kind, Some(url), &payload)?;
+        match store.append_event(actor, kind, Some(url), &payload) {
+            // The PR went to another domain meanwhile; the gates it read are still worth reporting.
+            Err(e @ podio_state::Error::Denied { .. }) => eprintln!("podio: {e}"),
+            other => {
+                other?;
+            }
+        }
     }
     Ok(Ok(report))
 }

@@ -190,7 +190,7 @@ pub(super) fn run(ctx: &Ctx, file: &str, outside: bool) -> R<u8> {
             };
             let mut bad = Map::new();
             let mut due = Vec::new();
-            let class = pr_class(&store, Some(&pr.url))?;
+            let class = pr_class(&store, Some(&pr))?;
             let agent = s["agent"]["id"].clone();
             let stale = super::head_problem(&pr, "settle")?;
             for rid in s["receipts"].as_array().cloned().unwrap_or_default() {

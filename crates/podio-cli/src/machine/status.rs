@@ -229,6 +229,37 @@ fn unit_name(scope: &str) -> String {
     format!("orchestration-status-{scope}")
 }
 
+/// What is wrong with the garita the status page's service for `scope` names; None when it runs, or
+/// when the service names none and finds it on its PATH.
+pub(super) fn garita_trouble(sys: &dyn Sys, scope: &str) -> Option<String> {
+    let unit = unit_name(scope);
+    let show = ["systemctl", "--user", "show", &unit, "-p", "Environment"];
+    let ran = sys
+        .run(&Call::new(&show).timeout(std::time::Duration::from_secs(5)))
+        .ok()
+        .filter(super::exec::Ran::ok)?;
+    let env = ran.stdout.trim().strip_prefix("Environment=")?;
+    let words = shlex::split(env).unwrap_or_default();
+    let named = words
+        .iter()
+        .rev()
+        .find_map(|w| w.strip_prefix("PODIO_GARITA="))
+        .filter(|g| !g.is_empty())?;
+    (!runs(Path::new(named))).then(|| {
+        format!(
+            "PODIO_GARITA in {unit}.service is {named}, which isn't the full path of a program: \
+             correct it and restart the service"
+        )
+    })
+}
+
+fn runs(p: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    p.is_absolute()
+        && p.metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
 fn used_ports() -> Vec<u64> {
     let Ok(root) = crate::paths::state_root() else {
         return Vec::new();
@@ -265,12 +296,13 @@ fn run_ok(sys: &dyn Sys, argv: &[&str]) -> Result<()> {
     }
 }
 
-/// Variables the page server needs to find the same state and kit this command used.
+/// Variables the page server needs to find the same state, kit and garita this command used.
 const PASSED_ON: &[&str] = &[
     "PODIO_STATE_ROOT",
     "PODIO_STATE_FILE",
     "PODIO_KIT",
     "PODIO_FALLBACK",
+    "PODIO_GARITA",
 ];
 
 fn passed_on() -> Vec<(&'static str, String)> {

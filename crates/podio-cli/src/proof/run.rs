@@ -86,9 +86,41 @@ pub(super) fn remove_worktree(checkout: &Path, path: &Path, limit: Duration) {
         w.retain(|(_, p)| p != path);
     }
     let p = path.to_string_lossy();
-    git(checkout, &["worktree", "remove", "--force", &p], &[], limit);
+    git_bare(checkout, &["worktree", "remove", "--force", &p], limit);
     let _ = std::fs::remove_dir_all(path);
-    git(checkout, &["worktree", "prune"], &[], limit);
+    git_bare(checkout, &["worktree", "prune"], limit);
+}
+
+/// A checkout's `core.hooksPath` or `core.fsmonitor` may be a relative path, which git follows into
+/// whatever a worktree of it holds: a PR's own files. Git run on a PR's tree gets neither.
+const NO_REPO_CODE: [(&str, &str); 2] =
+    [("core.hooksPath", "/dev/null"), ("core.fsmonitor", "false")];
+
+/// `git`, running no hook and no file monitor the repo's config names.
+pub(super) fn git_bare(dir: &Path, args: &[&str], limit: Duration) -> (bool, String, String) {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(dir).args(args);
+    no_repo_code(tool_env(&mut cmd));
+    finish(cmd, args, limit)
+}
+
+/// The same for every git that `cmd` itself starts. Runs after `tool_env`.
+pub(super) fn no_repo_code(cmd: &mut Command) -> &mut Command {
+    if crate::web::isolated::install().is_some() {
+        // Its tool_env pins both already.
+        return cmd;
+    }
+    let set = std::env::var("GIT_CONFIG_COUNT")
+        .ok()
+        .and_then(|n| n.parse::<usize>().ok())
+        .unwrap_or(0);
+    for (n, (k, v)) in NO_REPO_CODE.iter().enumerate() {
+        cmd.env(format!("GIT_CONFIG_KEY_{}", set + n), k)
+            .env(format!("GIT_CONFIG_VALUE_{}", set + n), v);
+    }
+    // Git reads this list after the counted one, so an inherited one could undo it.
+    cmd.env_remove("GIT_CONFIG_PARAMETERS")
+        .env("GIT_CONFIG_COUNT", (set + NO_REPO_CODE.len()).to_string())
 }
 
 #[cfg(unix)]
@@ -441,6 +473,10 @@ pub(crate) fn git(
     for (k, v) in env {
         cmd.env(k, v);
     }
+    finish(cmd, args, limit)
+}
+
+fn finish(cmd: Command, args: &[&str], limit: Duration) -> (bool, String, String) {
     let ran = bounded(cmd, limit);
     if ran.timed_out {
         return (

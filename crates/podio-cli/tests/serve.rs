@@ -53,6 +53,9 @@ case "$1 $2" in
   "api repos/o/r/contents/.podio/config.yml")
     [ -e "$d/no-config" ] && { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
     cat "$d/contents.json"; exit 0 ;;
+  "api repos/o/r/contents/.garita/"*) [ -e "$d/garita.json" ] && { cat "$d/garita.json"; exit 0; }; echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;;
+  "api repos/o/r/pulls/"*) [ -e "$d/pr.json" ] && { printf '{"head":{"sha":"%s"},"base":{"ref":"main","repo":{"default_branch":"main"}}}' "$(sed 's/.*"headRefOid":"\([0-9a-f]*\)".*/\1/' "$d/pr.json")"; exit 0; }; exit 1 ;;
+  "api repos/o/r/git/ref/heads/main") echo '{"object":{"sha":"dddddddddddddddddddddddddddddddddddddddd"}}'; exit 0 ;;
   "api repos/o/r/contents/"*) [ -e "$d/type" ] && { cat "$d/type"; exit 0; }
     echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;;
   "api repos/o/r") echo main; exit 0 ;;
@@ -5009,6 +5012,7 @@ fn merge_todo(e: &Env, n: u64, head: &str, class: &str, extra: &Value) -> i64 {
         st.list_mut(Collection::Prs)
             .push(json!({"url": url, "repo": "o/r", "number": n,
             "added": "2026-12-10T00:00:00+00:00", "domain": "api", "class": class, "head": head,
+            "garita": {"source": "matched", "head": head},
             "title": format!("Change {n}")}));
     });
     let mut merge = json!({"url": url, "head": head});
@@ -7980,7 +7984,8 @@ fn carve_out_pr(e: &Env, files: &[&str]) {
         st.list_mut(Collection::Prs)
             .push(json!({"url": PR7, "repo": "o/r", "number": 7,
             "added": "2026-12-10T00:00:00+00:00", "domain": "api", "class": "protected",
-            "needs_person": true, "files": [".github/workflows/ci.yml"]}));
+            "needs_person": true, "garita": {"source": "recorded", "head": HEAD},
+            "files": [".github/workflows/ci.yml"]}));
     });
     github_pr(e, HEAD, "", true);
     agent_files(e, files);
@@ -8302,6 +8307,64 @@ fn the_reviewer_never_merges_and_a_push_out_of_the_carve_out_returns_it_to_the_p
         e.state().list(Collection::Prs)[0].get("files").is_none(),
         "the PR is the person's again"
     );
+}
+
+#[test]
+fn an_agent_merge_needs_a_verdict_for_its_own_head_from_garita_where_it_is_configured() {
+    let e = Env::new();
+    carve_out_pr(&e, &[".github/workflows/ci.yml"]);
+    e.ok(
+        "domain/docs",
+        &["pr", "review", PR7, "--head", HEAD, "--clean"],
+    );
+    e.edit(|st| {
+        st.list_mut(Collection::Prs)[0]["garita"]["head"] = json!("b".repeat(40));
+    });
+    agent_merge_refused(&e, "domain/api", "no verdict is recorded for");
+    e.edit(|st| st.list_mut(Collection::Prs)[0]["garita"]["head"] = json!(HEAD));
+    fs::write(e.dir.join("gh/garita.json"), "{}").unwrap();
+    agent_merge_refused(&e, "domain/api", "no verdict from garita at");
+    fs::remove_file(e.dir.join("gh/garita.json")).unwrap();
+    e.ok("domain/api", &["pr", "agent-merge", PR7, "--head", HEAD]);
+}
+
+#[test]
+fn a_verdict_for_another_head_approves_nothing_and_the_card_says_so() {
+    let e = Env::new();
+    github_pr(&e, HEAD, "REVIEW_REQUIRED", false);
+    red_check(&e);
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({"approve_only": true}));
+    let (s, mut a) = signed_in_with(&e, &[("PODIO_MERGE_WATCH_EVERY", "1")]);
+    allow_of(&s, id);
+    let r = s.post(
+        "/security/set",
+        s.step_up(&mut a, "/security/set", &allow_body()),
+    );
+    assert_eq!(r.status, 200, "{}", r.text);
+    let old = "b".repeat(40);
+    e.edit(|st| st.list_mut(Collection::Prs)[0]["garita"]["head"] = json!(old));
+    fs::remove_file(e.dir.join("gh/checks.json")).unwrap();
+    std::thread::sleep(Duration::from_secs(4));
+    assert!(!e.gh_calls().contains("event=APPROVE"), "{}", e.gh_calls());
+    let card = card_of(&s, &format!("todo:{id}"));
+    assert_eq!(card["class"], "unknown", "{card}");
+    assert_eq!(card["override_ok"], false, "{card}");
+    assert!(s.get("/").text.contains("out of date"));
+    e.edit(|st| st.list_mut(Collection::Prs)[0]["garita"]["head"] = json!(HEAD));
+    assert!(eventually(|| e.gh_calls().contains("event=APPROVE")));
+}
+
+#[test]
+fn a_push_past_the_pinned_head_puts_the_cards_verdict_out_of_date() {
+    let e = Env::new();
+    github_pr(&e, &"b".repeat(40), "REVIEW_REQUIRED", false);
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+    let s = e.serve();
+    let page = s.get("/").text;
+    assert!(page.contains("the PR has moved to bbbbbbb"), "{page}");
+    assert!(page.contains("unknown · needs you"), "{page}");
+    let card = card_of(&s, &format!("todo:{id}"));
+    assert!(card["merge_check"]["verdict_note"].is_string(), "{card}");
 }
 
 #[test]

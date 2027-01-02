@@ -62,7 +62,7 @@ const REMOVAL_QUERY: &str = "query($owner: String!, $name: String!, $n: Int!) {
     timelineItems(itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT], last: 1) { nodes { ... on RemovedFromMergeQueueEvent { reason } } } } } }";
 
 /// `owner/repo` and the number of a PR URL.
-pub(super) fn repo_of(url: &str) -> Option<(String, String)> {
+pub(crate) fn repo_of(url: &str) -> Option<(String, String)> {
     let m = MERGE_URL.captures(url)?;
     Some((format!("{}/{}", &m[1], &m[2]), m[3].to_string()))
 }

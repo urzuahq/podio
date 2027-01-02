@@ -544,6 +544,7 @@ const ADDED: &[(&str, &[&str])] = &[
             "merge_check.ok",
             "merge_check.at",
             "merge_check.blocked",
+            "merge_check.verdict_note",
             "merge_check.waiting",
             "merge_check.failing",
             "merge_check.until_approval",

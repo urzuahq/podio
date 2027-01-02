@@ -16,6 +16,7 @@ const URL: &str = "https://github.com/acme/widget";
 
 const FAKE_GH: &str = r#"#!/bin/sh
 d="$FAKE_GH_DIR"
+[ "$1 $2" = "pr view" ] && { cat "$d/view"; exit 0; }
 [ "$1" = api ] || exit 2
 name=$(echo "$2" | sed 's|^repos/[^/]*/[^/]*/contents/||; s|/|_|g')
 if [ -e "$d/$name.json" ]; then cat "$d/$name.json"; exit 0; fi
@@ -191,6 +192,8 @@ impl Env {
             json!({"number": 7, "head": {"sha": head}}).to_string(),
         )
         .unwrap();
+        let view = json!({"headRefOid": head}).to_string();
+        fs::write(self.dir.join("gh/view"), view).unwrap();
         format!("{URL}/pull/7@{head}")
     }
 }
@@ -360,10 +363,15 @@ fn audit_reruns_in_a_fresh_worktree_and_records_matches_and_mismatches() {
     assert_eq!(h["clean_in_a_row"], 0);
     assert_eq!(h["audits"], 2);
     assert_eq!(h["last_mismatch"]["receipt"], flaky.as_str());
-    let o = e.run(
-        "domain/web",
-        &["audit", &flaky, "--void", "no flag in a fresh tree"],
+    let void = ["audit", &flaky, "--void", "no flag in a fresh tree"];
+    let o = e.run("domain/web", &void);
+    assert!(!o.status.success());
+    assert!(
+        stderr(&o).contains("only central voids an audit"),
+        "{}",
+        stderr(&o)
     );
+    let o = e.run("central", &void);
     assert_eq!(json_out(&o)["voided"], true);
     let h = json_out(&e.run("central", &["audit-history", "domain/web"]));
     assert_eq!(
@@ -512,16 +520,20 @@ fn receipt_add_checks_signatures_and_takes_a_signed_copy_after_an_unsigned_one()
     for (actor, copy) in [
         ("task/x", &unsigned),
         ("task/y", &unsigned),
-        ("task/y", &signed),
+        ("domain/x", &signed),
         ("task/x", &signed),
         ("task/y", &unsigned),
     ] {
         let o = e.with_stdin(actor, &["receipt-add", "-"], &copy.to_string());
         assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+        if e.events("proof.receipt").len() == 1 {
+            let o = e.with_stdin("task/y", &["receipt-add", "-"], &signed.to_string());
+            assert!(stderr(&o).contains("task/x recorded it"), "{}", stderr(&o));
+        }
     }
     let events = e.events("proof.receipt");
     assert_eq!(events.len(), 2);
-    assert_eq!(events[1]["actor"], "task/x", "{events:?}");
+    assert_eq!(events[1]["actor"], "domain/x", "{events:?}");
     let shown = json_out(&e.run("central", &["proof", id]));
     assert_eq!(shown["receipt"]["signature"], signed["signature"]);
     assert_eq!(shown["by"], "task/x");
@@ -851,4 +863,117 @@ fn a_subagent_only_scope_settles_by_receipts_as_before() {
     assert_eq!(steps, ["pr", "receipt"], "{record}");
     let o = e.run("domain/web", &["task", "show", "api-17"]);
     assert_eq!(o.status.code(), Some(1), "settling writes no task row");
+}
+
+#[test]
+fn a_void_counts_from_central_or_from_before_only_central_could() {
+    let e = Env::new();
+    fs::write(e.work().join("gone.flag"), "").unwrap();
+    let flaky = e.prove(&["sh", "-c", "test -e gone.flag"]);
+    e.config("audit: {strategy: full}\n");
+    let o = e.run("central", &["audit", &flaky, "--force"]);
+    assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
+    let audits = || json_out(&e.run("central", &["audit-history", "domain/web"]))["audits"].clone();
+    assert_eq!(audits(), 1);
+    let db = rusqlite::Connection::open(e.dir.join("state/t/state.db")).unwrap();
+    for (ts, actor, left) in [
+        ("2027-01-02T00:00:00+00:00", "domain/web", 1),
+        ("2027-01-01T23:59:59+00:00", "domain/web", 0),
+        ("2027-02-01T00:00:00+00:00", "central", 0),
+    ] {
+        db.execute(
+            "INSERT INTO events (ts, actor, kind, key, payload) VALUES (?, ?, 'audit.void', ?, ?)",
+            rusqlite::params![
+                ts,
+                actor,
+                flaky,
+                json!({"receipt": flaky, "why": "w", "actor": "central", "at": "2026-01-01T00:00:00Z"})
+                    .to_string()
+            ],
+        )
+        .unwrap();
+        assert_eq!(audits(), left, "{actor} at {ts}");
+        db.execute("DELETE FROM events WHERE kind = 'audit.void'", [])
+            .unwrap();
+    }
+}
+
+#[test]
+fn a_class_that_does_not_count_for_the_head_means_no_fewer_audits() {
+    let e = Env::new();
+    e.run("central", &["thread", "add", "web", "--tier", "domain"]);
+    e.config("audit:\n  strategy: by-class\n  classes: {docs: trust, protected: full}\n");
+    let id = e.prove(&["true"]);
+    let pr = e.pr();
+    let (url, _) = pr.split_once('@').unwrap();
+    let add = |who: &str, class: &str| {
+        let o = e.run(
+            who,
+            &["pr", "add", url, "--domain", "web", "--class", class],
+        );
+        assert!(o.status.success(), "{}", stderr(&o));
+    };
+    let strategy =
+        |pr: &str| json_out(&e.run("domain/web", &["audit", &id, "--pr", pr]))["strategy"].clone();
+    add("domain/web", "docs");
+    assert_eq!(strategy(&pr), "sample", "a domain's own word");
+    add("central", "docs");
+    assert_eq!(strategy(&pr), "trust");
+    git_in(
+        &e.work(),
+        &["commit", "-q", "--allow-empty", "-m", "another head"],
+    );
+    let moved = e.pr();
+    assert_eq!(strategy(&moved), "sample", "a class for the head before");
+}
+
+#[test]
+fn a_domain_audits_verifies_and_settles_only_its_own_receipts() {
+    let e = Env::new();
+    for d in ["web", "api", "evil"] {
+        let o = e.run("central", &["thread", "add", d, "--tier", "domain"]);
+        assert!(o.status.success(), "{}", stderr(&o));
+    }
+    let id = e.prove(&["true"]);
+    let pr = e.pr();
+    let done = settlement(&id, &pr);
+    for args in [
+        &["audit", &id, "--force"][..],
+        &["audit", &id, "--void", "x"],
+        &["proof", &id, "--pr", &pr],
+    ] {
+        let o = e.run("domain/evil", args);
+        assert!(!o.status.success(), "{args:?}");
+        assert!(stderr(&o).contains("may not log"), "{}", stderr(&o));
+    }
+    let o = e.with_stdin("domain/evil", &["settle", "-"], &done);
+    assert!(stderr(&o).contains("may not log"), "{}", stderr(&o));
+    for kind in ["audit.", "proof.rejected", "proof.verified", "settlement"] {
+        assert!(e.events(kind).is_empty(), "{kind}");
+    }
+    let o = e.run("domain/web", &["proof", &id, "--pr", &pr]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let o = e.run("domain/web", &["audit", &id, "--force"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+}
+
+#[test]
+fn a_domain_verifies_centrals_receipt_for_a_pr_it_owns() {
+    let e = Env::new();
+    for d in ["web", "api"] {
+        e.run("central", &["thread", "add", d, "--tier", "domain"]);
+    }
+    let o = e.run("central", &["prove", "--", "true"]);
+    let line = String::from_utf8_lossy(&o.stdout);
+    let v: Value = serde_json::from_str(line.lines().last().unwrap()).unwrap();
+    let id = v["receipt"].as_str().unwrap();
+    let pr = e.pr();
+    let url = pr.split('@').next().unwrap();
+    let verify = ["proof", id, "--pr", &pr];
+    assert!(!e.run("domain/web", &verify).status.success());
+    let o = e.run("domain/web", &["pr", "add", url]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let o = e.run("domain/web", &verify);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert!(!e.run("domain/api", &verify).status.success());
 }

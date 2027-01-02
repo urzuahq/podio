@@ -25,8 +25,12 @@ fn unconfirmed(st: &State) -> Vec<&'static str> {
         .collect()
 }
 
-/// Who merges a PR under the scope's policy: `domain`, or `user` with the page's Merge button.
-pub(super) fn merged_by(st: &State, pr: &Value) -> &'static str {
+/// Who merges a PR at `head` under the scope's policy: `domain`, or `user` with the page's Merge
+/// button. Without a verdict for that head it is the person's.
+pub(super) fn merged_by(st: &State, pr: &Value, head: Option<&str>) -> &'static str {
+    if !head.is_some_and(|h| super::verdict::counts(pr, h)) {
+        return "user";
+    }
     let merge = if unconfirmed(st).contains(&"merge") {
         "class"
     } else {
@@ -199,6 +203,14 @@ pub(crate) fn not_independent(reviewer: &str, pr: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn merged_by(st: &State, pr: &Value) -> &'static str {
+        let mut pr = pr.clone();
+        assert_eq!(super::merged_by(st, &pr, Some("h")), "user", "no head");
+        pr["garita"]["head"] = json!("h");
+        assert_eq!(super::merged_by(st, &pr, Some("i")), "user", "another head");
+        super::merged_by(st, &pr, Some("h"))
+    }
 
     #[test]
     fn guarded_and_protected_are_the_persons_even_when_the_gate_asks_no_approval() {

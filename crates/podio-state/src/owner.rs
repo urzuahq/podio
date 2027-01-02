@@ -125,6 +125,156 @@ pub(crate) fn check_event(actor: &Actor, kind: &str, key: Option<&str>) -> Resul
     }
 }
 
+/// The domain an actor's name stands for: its own, a task's by the domain it works for.
+fn acts_for<'a>(name: &'a str, st: &'a State) -> &'a str {
+    let Some(task) = name.strip_prefix("task/") else {
+        return name.strip_prefix("domain/").unwrap_or(name);
+    };
+    if st.get(Collection::Threads, task).is_some() {
+        return task;
+    }
+    st.get(Collection::Tasks, task)
+        .and_then(|t| t.get("domain"))
+        .and_then(Value::as_str)
+        .unwrap_or(task)
+}
+
+/// A receipt as the store first recorded it: by whom, and its document.
+pub(crate) type Recorded = Option<(String, Value)>;
+
+/// Whether `actor` may log an event of `kind` about the receipt, settlement, task or PR `key`: a
+/// domain or task only about its own. `first` gives a receipt's first record. Ownership is read
+/// from the records and from who logged what; the payload only names more that must be owned.
+pub(crate) fn check_about(
+    actor: &Actor,
+    (kind, key): (&str, Option<&str>),
+    payload: &Value,
+    st: &State,
+    first: &dyn Fn(&str) -> Result<Recorded, Error>,
+) -> Result<(), Error> {
+    if !matches!(actor, Actor::Domain(_) | Actor::Task(_)) {
+        return Ok(());
+    }
+    let name = actor.to_string();
+    let me = acts_for(&name, st);
+    let about = key.unwrap_or("-");
+    let deny = |why: &str| {
+        Err(Error::denied(
+            actor,
+            format!("log {kind} about {about}: {why}"),
+        ))
+    };
+    let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
+    let owns = |row: &Value| row.get("domain").and_then(Value::as_str) == Some(me);
+    let mine = |recorder: &str, receipt: &Value| {
+        if acts_for(recorder, st) == me {
+            return true;
+        }
+        let of = |k: &str| receipt.get(k).filter(|v| v.is_string());
+        let central = recorder == "central";
+        let by_pr = st.list(Collection::Prs).iter().any(|p| {
+            let had = |d: &str| {
+                p.get("handed_by").and_then(Value::as_str) == Some(d)
+                    || p.get("past_owners")
+                        .and_then(Value::as_array)
+                        .is_some_and(|a| a.iter().any(|o| o == d))
+            };
+            owns(p)
+                && of("repo").is_some_and(|r| p.get("repo") == Some(r))
+                && (central || had(acts_for(recorder, st)))
+        });
+        by_pr
+            || central
+                && st.list(Collection::Tasks).iter().any(|t| {
+                    let d = t.get("deliverable");
+                    owns(t)
+                        && of("commit").is_some_and(|c| d.and_then(|d| d.get("head")) == Some(c))
+                        && of("repo").is_some_and(|r| d.and_then(|d| d.get("repo")) == Some(r))
+                })
+    };
+    match kind {
+        "audit.void" => deny("only central voids an audit"),
+        "proof.receipt" => match first(about)? {
+            Some((by, _)) if acts_for(&by, st) != me => deny(&format!("{by} recorded it")),
+            _ => Ok(()),
+        },
+        _ if kind.starts_with("audit.") || kind.starts_with("proof.") => {
+            let Some((by, receipt)) = first(about)? else {
+                return deny("no such receipt is recorded");
+            };
+            if !mine(&by, &receipt) {
+                return deny(&format!(
+                    "{by} recorded it, and it is for no task or PR of {me}"
+                ));
+            }
+            if text(payload, "receipt").is_some_and(|r| r != about) {
+                return deny("its payload names another receipt");
+            }
+            if kind == "audit.result" && text(payload, "agent").is_some_and(|a| a != by) {
+                return deny(&format!("{by} recorded it, not the agent it names"));
+            }
+            Ok(())
+        }
+        "settlement" | "settlement.record" => {
+            let named = text(payload, "task");
+            let task = if kind == "settlement" {
+                if named.is_some_and(|t| t != about) {
+                    return deny("its payload names another task");
+                }
+                about.to_string()
+            } else {
+                named.unwrap_or_default()
+            };
+            if let Some(row) = st.get(Collection::Tasks, &task) {
+                return if owns(row) {
+                    Ok(())
+                } else {
+                    deny(&format!("task {task} is another domain's"))
+                };
+            }
+            let settled = payload.get("settlement").unwrap_or(&Value::Null);
+            let agents = [settled.get("agent"), payload.get("executor")];
+            for id in agents.into_iter().flatten().filter_map(|a| text(a, "id")) {
+                let mut parts = id.splitn(3, '/');
+                let (tier, who) = (parts.next(), parts.next().unwrap_or_default());
+                if !matches!(tier, Some("domain" | "task")) {
+                    continue;
+                }
+                let of = format!("{}/{who}", tier.unwrap_or_default());
+                let domain = acts_for(&of, st);
+                if domain != me && st.get(Collection::Threads, domain).is_some() {
+                    return deny(&format!("its agent {id} works for {domain}"));
+                }
+            }
+            let cited = settled.get("receipts").and_then(Value::as_array);
+            for id in cited.into_iter().flatten().filter_map(Value::as_str) {
+                if let Some((by, receipt)) = first(id)? {
+                    if !mine(&by, &receipt) {
+                        return deny(&format!("it cites {id}, which {by} recorded"));
+                    }
+                }
+            }
+            Ok(())
+        }
+        "task.refused" => match st.get(Collection::Tasks, about) {
+            Some(row) if !owns(row) => deny("the task is another domain's"),
+            _ => Ok(()),
+        },
+        "gate.state" | "gate.triggered" | "pr.agent_merge" | "pr.hold" | "pr.after" => {
+            let waits = matches!(kind, "pr.hold" | "pr.after");
+            let ok = st.get(Collection::Prs, about).is_some_and(|p| {
+                owns(p) || waits && p.get("handed_by").and_then(Value::as_str) == Some(me)
+            });
+            if ok {
+                Ok(())
+            } else {
+                deny(&format!("it is no tracked PR of {me}"))
+            }
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Whether `actor` may log `pr.review` for the PR `key`: only central or a domain other than the
 /// PR's owner, an earlier one or the domain that handed it over, and nobody while the PR has no
 /// owner. A task is its domain's worker, so it never reviews.
@@ -399,10 +549,15 @@ fn pr(dom: &str, before: &State, r: &RecordChange<'_>) -> bool {
         .before
         .is_none_or(|b| owner(Some(b)).is_none_or(|o| o == dom));
     let Some(after) = r.after else {
-        return r
-            .before
-            .is_some_and(|b| owner(Some(b)).as_deref() == Some(dom));
+        return r.before.is_some_and(|b| {
+            owner(Some(b)).as_deref() == Some(dom)
+                && b.get("user_class").is_none_or(Value::is_null)
+                && b.get("garita").and_then(|g| g.get("source")) != Some(&"recorded".into())
+        });
     };
+    if !keeps_verdict(r.before, after) {
+        return false;
+    }
     if let Some(b) = r.before {
         if b.get("handed_by").and_then(Value::as_str) == Some(dom)
             && only_changes(b, after, &PR_WAITS)
@@ -432,6 +587,45 @@ fn pr(dom: &str, before: &State, r: &RecordChange<'_>) -> bool {
         }
         None => false,
     }
+}
+
+/// The `pr` fields that decide who merges it. Central, the page and the command that asks garita
+/// write them; a domain's own row starts as the person's.
+const PR_VERDICT: [&str; 6] = [
+    "class",
+    "user_class",
+    "needs_person",
+    "garita",
+    "files",
+    "overridden",
+];
+
+/// Whether a domain's change leaves the verdict alone, and skips no gate but by the gate's rule.
+fn keeps_verdict(before: Option<&Value>, after: &Value) -> bool {
+    let verdict = match before {
+        Some(_) => PR_VERDICT.iter().all(|k| same(before, Some(after), k)),
+        None => {
+            after.get("class").and_then(Value::as_str) == Some("unknown")
+                && after.get("needs_person") == Some(&Value::Bool(true))
+                && PR_VERDICT
+                    .iter()
+                    .filter(|k| !["class", "needs_person"].contains(k))
+                    .all(|k| after.get(*k).is_none())
+        }
+    };
+    let gates = |d: Option<&Value>| {
+        d.and_then(|d| d.get("gates"))
+            .and_then(Value::as_object)
+            .cloned()
+    };
+    let was = gates(before).unwrap_or_default();
+    verdict
+        && gates(Some(after)).unwrap_or_default().iter().all(|(n, g)| {
+            let text = |k: &str| g.get(k).and_then(Value::as_str).unwrap_or_default();
+            text("state") != "skipped"
+                || was.get(n) == Some(g)
+                || text("why").starts_with("by rule ")
+        })
 }
 
 /// Whether a domain may make this change to its task. It may free a reserved price only when the

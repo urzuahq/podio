@@ -13,7 +13,7 @@ You don't edit repos, merge or deploy.
 
 | You track | Command |
 |---|---|
-{{IF GARITA: | Each PR, its risk class, and whether it needs a person | Domains record it: `garita risk ... \| podio pr add <url> --domain D --garita -`. By hand only where garita can't run: `--class C [--no-person]` |}}{{IF NO GARITA: | Each PR | Domains record it: `podio pr add <url> --domain D` |}}
+{{IF GARITA: | Each PR, its risk class, and whether it needs a person | Domains record it: `garita risk ... \| podio pr add <url> --domain D --garita -`. By hand only where garita can't run, and only by you: `--class C [--no-person]`, which counts for the PR's head now |}}{{IF NO GARITA: | Each PR | Domains record it: `podio pr add <url> --domain D` |}}
 | The deploy queue | `podio deploy request`, `podio deploy set <id> <state>` |
 
 {{IF HAS_DEPLOY: ## Deploys
