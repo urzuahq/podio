@@ -835,6 +835,7 @@ fn serve(args: Args, ctx: &Ctx) -> Result<(), String> {
                 .map_err(|e| e.to_string())??;
             app.builder();
             merge::watch(app);
+            merge::watch_verdicts(app);
             apply_judge::watch(app);
             notify::watch(app);
             if !broker::enabled() {

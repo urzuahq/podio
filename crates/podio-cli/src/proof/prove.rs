@@ -128,7 +128,7 @@ fn record(ctx: &Ctx, actor: &podio_state::Actor, doc: &Value) -> Result<(), Stri
     let rid = doc["id"].as_str().unwrap_or_default();
     if !crate::relay::relays(ctx) {
         let store = open(ctx).map_err(|Fail(m, _)| m)?;
-        return super::record_receipt(&store, actor, rid, doc, None).map_err(|Fail(m, _)| m);
+        return super::record_receipt(&store, actor, rid, doc, true, None).map_err(|Fail(m, _)| m);
     }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut cmd = Command::new(exe);

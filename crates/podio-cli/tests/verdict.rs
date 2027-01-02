@@ -245,7 +245,7 @@ fn a_domain_never_lowers_the_class_garita_gives_its_pr() {
 }
 
 #[test]
-fn asking_garita_runs_no_hook_or_file_monitor_the_pr_brings() {
+fn asking_garita_runs_no_hook_file_monitor_or_filter_the_pr_brings() {
     let e = Env::new(true);
     let ran = e.dir.join("ran");
     let hooks = e.work().join(".husky");
@@ -255,6 +255,7 @@ fn asking_garita_runs_no_hook_or_file_monitor_the_pr_brings() {
         "post-index-change",
         "reference-transaction",
         "fsmonitor",
+        "filter",
     ] {
         let hook = hooks.join(name);
         fs::write(
@@ -264,9 +265,20 @@ fn asking_garita_runs_no_hook_or_file_monitor_the_pr_brings() {
         .unwrap();
         fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
     }
+    let attributes = "*.md filter=one\n*.txt filter=Two.x\n";
+    fs::write(e.work().join(".gitattributes"), attributes).unwrap();
+    fs::write(e.work().join("a.txt"), "a\n").unwrap();
     let head = e.push("README.md", "main");
     git(&e.work(), &["config", "core.hooksPath", ".husky"]);
     git(&e.work(), &["config", "core.fsmonitor", ".husky/fsmonitor"]);
+    for (driver, command) in [("one", "smudge"), ("one", "clean"), ("Two.x", "process")] {
+        let key = format!("filter.{driver}.{command}");
+        git(&e.work(), &["config", &key, ".husky/filter"]);
+        git(
+            &e.work(),
+            &["config", &format!("filter.{driver}.required"), "true"],
+        );
+    }
     let _ = fs::remove_file(&ran);
     let got = e.ok("domain/api", &["pr", "add", PR]);
     assert_eq!(got["garita"]["head"], head, "{got}");
@@ -278,12 +290,49 @@ fn asking_garita_runs_no_hook_or_file_monitor_the_pr_brings() {
     let wt = e.dir.join("plain");
     let add = ["worktree", "add", "-q", "--detach"];
     let args = [&add[..], &[wt.to_str().unwrap(), &head]].concat();
+    git(&e.work(), &["config", "filter.one.required", "false"]);
+    git(&e.work(), &["config", "--unset", "filter.Two.x.process"]);
+    git(&e.work(), &["config", "filter.Two.x.required", "false"]);
     git(&e.work(), &args);
     let said = fs::read_to_string(&ran).unwrap();
-    assert!(
-        said.contains("post-checkout"),
-        "git runs them unasked: {said}"
+    for name in ["post-checkout", "filter"] {
+        assert!(said.contains(name), "git runs them unasked: {said}");
+    }
+}
+
+#[test]
+fn garita_reads_a_diff_without_the_drivers_the_git_config_names() {
+    let e = Env::new(true);
+    let (ran, diff) = (e.dir.join("ran"), e.dir.join("diff"));
+    fs::write(e.work().join(".gitattributes"), "*.md diff=one\n").unwrap();
+    e.push("README.md", "main");
+    for key in ["diff.one.textconv", "diff.one.command", "diff.external"] {
+        let says = format!("echo {key} >> {}; cat", ran.display());
+        git(&e.work(), &["config", key, &says]);
+    }
+    let own = e.dir.join("opt/reads");
+    let text = format!(
+        "#!/bin/sh\ngit diff \"$3\" HEAD > {}\nexec {} \"$@\"\n",
+        diff.display(),
+        e.dir.join("opt/garita").display()
     );
+    fs::write(&own, text).unwrap();
+    fs::set_permissions(&own, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut add = e.command("domain/api", &["pr", "add", PR]);
+    let o = add
+        .env("PODIO_GARITA", &own)
+        .env(
+            "GIT_EXTERNAL_DIFF",
+            format!("echo env >> {}", ran.display()),
+        )
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(e.row()["class"], "docs", "{}", e.row());
+    assert!(!ran.exists(), "{:?}", fs::read_to_string(&ran));
+    let diff = fs::read_to_string(diff).unwrap();
+    assert!(diff.contains("+++ b/README.md\n"), "{diff}");
+    assert!(diff.contains("\n+two"), "{diff}");
 }
 
 #[test]
@@ -350,6 +399,46 @@ fn a_pr_handed_over_keeps_garitas_verdict() {
         assert_eq!(got["class"], "protected", "{got}");
         assert_eq!(got["needs_person"], true, "{got}");
         assert_eq!(got["merged_by"], "user", "{got}");
+    }
+}
+
+#[test]
+fn a_pr_handed_over_takes_its_open_card_along_as_it_is() {
+    for by in ["domain/api", "central"] {
+        let e = Env::new(true);
+        let head = e.push("LICENSE", "main");
+        e.ok("central", &["config", "set", "pr_owners", "*=docs"]);
+        e.ok("domain/api", &["pr", "add", PR]);
+        let pinned = format!("{PR}@{head}");
+        e.ok("domain/api", &["ready", &pinned]);
+        let approved = json!({"by": "me@github", "head": head, "via": "queue",
+            "at": "2026-12-20T00:00:00+00:00"});
+        let store = || Store::open(e.dir.join("state/t/state.db"), "t").unwrap();
+        let mut want = Value::Null;
+        store()
+            .edit(&Actor::Central, |st| {
+                let t = &mut st.list_mut(Collection::Todos)[0];
+                t["merge"]["queued"] = approved.clone();
+                t["notes"] = json!([{"text": "soon", "by": "me@github", "via": "page",
+                    "when": "2026-12-20T00:00:00+00:00"}]);
+                want = t.clone();
+                Ok(())
+            })
+            .unwrap();
+        let hand = ["pr", "add", PR, "--domain", "docs", "--class", "docs"];
+        e.ok(by, &[&hand[..], &["--no-person"]].concat());
+        let cards = || {
+            let st = store().read().unwrap();
+            st.list(Collection::Todos).to_vec()
+        };
+        want["domain"] = json!("docs");
+        want["owner"] = json!("docs");
+        assert_eq!(cards(), [want], "{by}");
+        e.ok("domain/docs", &["ready", &pinned]);
+        let now = cards();
+        assert_eq!(now.len(), 1, "{now:?}");
+        assert_eq!(now[0]["owner"], "docs", "{now:?}");
+        assert!(!e.run("domain/api", &["ready", &pinned]).status.success());
     }
 }
 
@@ -605,7 +694,7 @@ fn a_domains_word_that_its_pr_ended_hides_no_card() {
 }
 
 #[test]
-fn a_domain_that_takes_its_card_back_leaves_a_line_on_the_page() {
+fn a_domain_that_takes_its_card_back_shows_apart_from_the_changes() {
     for act in [
         &["todo", "rm", "1"][..],
         &["todo", "done", "1"],
@@ -625,29 +714,40 @@ fn a_domain_that_takes_its_card_back_leaves_a_line_on_the_page() {
                 a => a,
             })
             .collect();
-        let lines = |who: &str| {
+        let listed = || {
             let doc = e.ok("central", &["build", "--local", "--no-hosts", "--print"]);
-            let said = doc["changes"].as_array().cloned().unwrap_or_default();
-            said.iter()
-                .filter(|c| c.as_str().unwrap().starts_with(who))
-                .cloned()
-                .collect::<Vec<_>>()
+            let said = doc["changes"].to_string();
+            assert!(!said.contains(PR), "apart from the changes: {said}");
+            doc["withdrawn"].as_array().cloned().unwrap_or_default()
         };
         e.ok(
             "domain/api",
             &["todo", "set", &id, "--merge", &format!("{PR}@{head}")],
         );
-        assert!(lines("api withdrew").is_empty(), "a re-card is none");
+        assert!(listed().is_empty(), "a re-card is none");
         e.ok("domain/api", &args);
         let cards = e.ok("central", &["page", "cards"]);
         let shown = |c: &Value| c["kind"] == "merge" && c["url"] == PR;
         assert!(!cards["cards"].as_array().unwrap().iter().any(shown));
-        assert_eq!(
-            lines("api withdrew"),
-            [format!("api withdrew its card for {PR}: Merge the change.")],
-            "{act:?}"
-        );
+        for n in 0..60 {
+            change_line(&e, &format!("line {n}"));
+        }
+        let got = listed();
+        assert_eq!(got.len(), 1, "{act:?}: {got:?}");
+        let w = [&got[0]["url"], &got[0]["domain"], &got[0]["title"]];
+        assert_eq!(w, [PR, "api", "Merge the change"], "{act:?}");
     }
+}
+
+fn change_line(e: &Env, line: &str) {
+    Store::open(e.dir.join("state/t/state.db"), "t")
+        .unwrap()
+        .edit(&Actor::Domain("api".into()), |st| {
+            let c = json!({"when": "2026-12-31T00:00:00+00:00", "text": line});
+            st.list_mut(Collection::Changes).push(c);
+            Ok::<_, podio_state::Error>(())
+        })
+        .unwrap();
 }
 
 #[test]

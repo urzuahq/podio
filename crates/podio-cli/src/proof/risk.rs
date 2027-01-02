@@ -27,7 +27,7 @@ pub(crate) fn risk_at(repo: &str, number: &str, head: &str, base: &str) -> Resul
     let garita = crate::web::isolated::garita()?;
     let mut cmd = Command::new(&garita);
     cmd.args(["risk", "--base", base]).current_dir(&wt.path);
-    no_repo_code(tool_env(&mut cmd));
+    no_repo_code(tool_env(&mut cmd), &wt.path)?;
     let ran = super::run::bounded(cmd, GARITA_LIMIT);
     if let Some(e) = &ran.spawn_error {
         return Err(format!("can't run {}: {e}", garita.display()));

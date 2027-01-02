@@ -17,7 +17,10 @@ use super::github::{
     config_label, config_paths, gh_read, page_section, repo_config_found, run_bounded_input,
     yaml11_bool,
 };
-use crate::proof::{git_bare, no_repo_code, origin_repo, repo_arg, tool_env};
+use crate::proof::{
+    filter_note, git_bare, needs_no_filter, no_relative_program, no_repo_code, origin_repo,
+    repo_arg, tool_env,
+};
 
 /// The largest patch an Apply card holds; the page refuses anything bigger.
 const APPLY_MAX: usize = 64 * 1024;
@@ -698,7 +701,7 @@ fn in_scratch_index(path: &Path, steps: &[(&[&str], Option<&str>)]) -> Result<St
         let mut cmd = Command::new("git");
         cmd.arg("-C").arg(path).args(args);
         // After tool_env, which clears the environment in an isolated page.
-        no_repo_code(tool_env(&mut cmd)).env("GIT_INDEX_FILE", &index);
+        no_repo_code(tool_env(&mut cmd), path)?.env("GIT_INDEX_FILE", &index);
         let (ok, so, se) =
             run_bounded_input(cmd, GIT_TIMEOUT, input.map(|i| i.as_bytes().to_vec()));
         if !ok {
@@ -905,7 +908,7 @@ fn git_bytes(
     let mut cmd = Command::new("git");
     cmd.arg("-C").arg(path).args(args);
     // After tool_env, which clears the environment in an isolated page.
-    no_repo_code(tool_env(&mut cmd));
+    no_repo_code(tool_env(&mut cmd), path)?;
     if let Some(i) = index {
         cmd.env("GIT_INDEX_FILE", i);
     }
@@ -1231,8 +1234,8 @@ fn any_outside(root: &Path, files: &[String]) -> Option<String> {
     files.iter().find_map(|f| outside(root, f))
 }
 
-/// The tree staged in `wt`. Refused when a path that differs from `base` isn't one of `files`, or is
-/// a symlink or submodule.
+/// The tree staged in `wt`. Refused when a path that differs from `base` isn't one of `files`, is a
+/// symlink or submodule, or needs a git filter.
 pub(crate) fn staged_tree(wt: &Path, base: &str, files: &[String]) -> Result<String, String> {
     let (ok, so, err) = git_bare(
         wt,
@@ -1257,6 +1260,7 @@ pub(crate) fn staged_tree(wt: &Path, base: &str, files: &[String]) -> Result<Str
             return Err(format!("{p} is staged but the card doesn't name it"));
         }
     }
+    needs_no_filter(wt, files)?;
     let (ok, tree, err) = git_bare(wt, &["write-tree"], GIT_TIMEOUT);
     if ok {
         Ok(tree)
@@ -1309,7 +1313,9 @@ fn garita_validate(wt: &Path) -> Option<String> {
     };
     let mut cmd = Command::new(exe);
     cmd.arg("doctor").current_dir(wt);
-    no_repo_code(tool_env(&mut cmd));
+    if let Err(why) = no_repo_code(tool_env(&mut cmd), wt) {
+        return Some(format!("garita didn't run: {why}"));
+    }
     let (_, out, _) = run_bounded_input(cmd, GIT_TIMEOUT, None);
     let rep: Value = serde_json::from_str(&out).ok()?;
     let config = rep
@@ -1374,11 +1380,19 @@ pub(super) fn run_check(wt: &Path, check: &str) -> Option<String> {
     };
     let mut cmd = Command::new(prog);
     cmd.args(&argv[1..]).current_dir(wt);
-    no_repo_code(tool_env(&mut cmd));
+    if let Err(why) = no_repo_code(tool_env(&mut cmd), wt) {
+        return Some(format!("`{check}` did not run: {why}"));
+    }
     // A repo's own command: what it asks GitHub can't be seen from here.
     super::github::note_asked();
     let (ok, out, err) = run_bounded_input(cmd, GIT_TIMEOUT, None);
-    (!ok).then(|| format!("`{check}` failed:\n{}", check_findings(&out, &err)))
+    (!ok).then(|| {
+        format!(
+            "`{check}` failed:\n{}{}",
+            check_findings(&out, &err),
+            filter_note(wt)
+        )
+    })
 }
 
 fn apply_on(
@@ -1460,6 +1474,7 @@ fn apply_on(
     if let Some(e) = problem {
         return Err(e);
     }
+    no_relative_program(&wt.dir)?;
     let sha = p.sha256.get(..12).unwrap_or(p.sha256);
     let trailer = match via {
         Via::Page(_) => {

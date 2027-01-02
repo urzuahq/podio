@@ -175,11 +175,21 @@ pub(crate) fn sealed(scope: &str, task: &str, entry: &Value) -> bool {
     let Some(b) = BROKERED.get() else {
         return true;
     };
+    seal_holds(scope, task, entry, &envelope::read_public(&b.public))
+}
+
+/// Whether `entry`'s seal is a page's over what it says it was given for.
+pub(super) fn seal_holds(
+    scope: &str,
+    task: &str,
+    entry: &Value,
+    public: &envelope::Public,
+) -> bool {
     let Some(mut signed) = seal_core(scope, task, entry) else {
         return false;
     };
     signed["page"] = entry["seal"].clone();
-    envelope::check_page(&signed, &envelope::read_public(&b.public)) == "ok"
+    envelope::check_page(&signed, public) == "ok"
 }
 
 /// The actions whose envelope may carry out a merge later.
@@ -695,11 +705,13 @@ fn check_tail(
     }
     let own = page_own(req["actor"].as_str().unwrap_or_default());
     let act = Signed {
+        env: signed,
         login: signed["login"].as_str().unwrap_or_default(),
         kind: signed["kind"].as_str().unwrap_or_default(),
         action: &signed["action"],
         asserted,
         later: kind == "kit" && env["action"]["for"].is_null(),
+        public,
     };
     let st = store.read().map_err(|e| e.to_string())?;
     if req["op"] == "patch" {

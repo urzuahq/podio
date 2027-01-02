@@ -471,14 +471,17 @@ fn status_init_installs_the_service_and_exposes_the_port() {
 }
 
 #[test]
-fn doctor_says_when_a_page_service_names_a_garita_that_is_not_there() {
+fn doctor_says_when_a_page_service_has_no_garita_that_runs() {
     let h = Home::new();
     h.write("state/demo/.orch.json", r#"{"port": 1}"#);
     h.script("garita", "true");
     let garita = h.0.join("bin/garita").display().to_string();
     let fix = |env: &str| {
         h.write("unit.txt", &format!("Environment=A=1 {env}\n"));
-        h.script("systemctl", "cat \"$HOME/unit.txt\"");
+        h.script(
+            "systemctl",
+            "case \"$*\" in *show-environment*) echo \"PATH=$MANAGER_PATH\";; *) cat \"$HOME/unit.txt\";; esac",
+        );
         let v = json_of(&h.podio(&["doctor"]));
         let failed = v["failed"].as_array().unwrap();
         let c = failed
@@ -487,7 +490,16 @@ fn doctor_says_when_a_page_service_names_a_garita_that_is_not_there() {
         c.map(|c| c["fix"].as_str().unwrap().to_string())
     };
     assert_eq!(fix(&format!("PODIO_GARITA={garita}")), None);
-    assert_eq!(fix(""), None);
+    let none = |env: &str| fix(env).is_some_and(|f| f.contains("names no garita and finds none"));
+    assert!(none("PATH=/nonexistent"));
+    assert_eq!(fix(&format!("PATH={}", h.0.join("bin").display())), None);
+    fs::create_dir_all(h.0.join(".cargo/bin")).unwrap();
+    fs::copy(&garita, h.0.join(".cargo/bin/garita")).unwrap();
+    assert_eq!(fix("PATH=/nonexistent"), None);
+    assert!(none("PATH=/nonexistent HOME=/nonexistent"));
+    fs::remove_file(h.0.join(".cargo/bin/garita")).unwrap();
+    assert!(none(""), "nor on the PATH it inherits");
+    assert_eq!(fix("\nLoadState=not-found"), None);
     for bad in ["garita", "/nonexistent/garita"] {
         let got = fix(&format!("PODIO_GARITA={bad}")).unwrap();
         assert!(got.contains(&format!("is {bad}, which isn't")), "{got}");

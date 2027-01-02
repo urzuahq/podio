@@ -1047,8 +1047,9 @@ fn a_domain_verifies_centrals_receipt_for_a_pr_it_owns() {
 }
 
 #[test]
-fn two_agents_that_make_the_same_receipt_record_it_once() {
+fn two_agents_that_make_the_same_receipt_both_prove_it() {
     let e = Env::new();
+    e.prove(&["echo", "makes the store"]);
     let mut by: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let mut shared = None;
     for _ in 0..200 {
@@ -1085,7 +1086,10 @@ fn two_agents_that_make_the_same_receipt_record_it_once() {
             .collect::<Vec<_>>()
     };
     let first = held();
-    assert_eq!(first.len(), 1, "{first:?}");
+    let mut provers: Vec<&str> = first.iter().map(|v| v["actor"].as_str().unwrap()).collect();
+    provers.sort_unstable();
+    assert_eq!(provers, ["domain/api", "domain/web"], "{first:?}");
+    assert_eq!(first[0]["payload"], first[1]["payload"]);
 
     let mut differs = first[0]["payload"]["receipt"].clone();
     differs["output_sha256"] = json!("0".repeat(64));
@@ -1095,7 +1099,63 @@ fn two_agents_that_make_the_same_receipt_record_it_once() {
         "{}",
         stderr(&o)
     );
-    assert_eq!(held().len(), 1);
+    assert_eq!(held().len(), 2);
+}
+
+#[test]
+fn a_domain_uses_a_receipt_it_proved_after_central_at_any_head() {
+    let e = Env::new();
+    for d in ["web", "api"] {
+        e.run("central", &["thread", "add", d, "--tier", "domain"]);
+    }
+    let o = e.run("central", &["prove", "--", "true"]);
+    let id = json_out(&o)["receipt"].as_str().unwrap().to_string();
+    let receipt = e.events("proof.receipt")[0]["payload"]["receipt"].to_string();
+    e.run(
+        "domain/web",
+        &["pr", "add", e.pr().split('@').next().unwrap()],
+    );
+    git_in(&e.work(), &["commit", "-q", "--allow-empty", "-m", "moved"]);
+    let pr = e.pr();
+    let verify = |who: &str| e.run(who, &["proof", &id, "--pr", &pr]);
+    let o = verify("domain/web");
+    assert!(
+        stderr(&o).contains("prove it again at the PR's head"),
+        "{}",
+        stderr(&o)
+    );
+
+    assert!(e
+        .with_stdin("domain/web", &["receipt-add", "-"], &receipt)
+        .status
+        .success());
+    assert!(
+        !verify("domain/web").status.success(),
+        "handing it in proves nothing"
+    );
+
+    // What `podio prove` sends for a store on another machine.
+    let add = || {
+        let mut c = e.command("domain/web", &["receipt-add", "-"]);
+        let mut run = c
+            .env("PODIO_RELAYED", "box")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::io::Write::write_all(&mut run.stdin.take().unwrap(), receipt.as_bytes()).unwrap();
+        let o = run.wait_with_output().unwrap();
+        assert!(o.status.success(), "{}", stderr(&o));
+    };
+    add();
+    add();
+    assert_eq!(e.events("proof.receipt").len(), 2, "each prover once");
+    let o = verify("domain/web");
+    assert_eq!(json_out(&o)["verified"], true, "{}", stderr(&o));
+    assert!(!verify("domain/api").status.success());
+    let o = e.run("central", &["proof", &id]);
+    assert_eq!(json_out(&o)["by"], "central", "{}", stderr(&o));
 }
 
 #[test]
@@ -1115,4 +1175,105 @@ fn a_copy_that_differs_from_the_recorded_receipt_is_refused() {
         assert!(stderr(&o).contains("this copy differs"), "{}", stderr(&o));
     }
     assert_eq!(e.events("proof.receipt").len(), 1);
+}
+
+#[test]
+fn a_proof_and_an_audit_run_no_hook_or_monitor_of_the_checkout() {
+    let e = Env::new();
+    e.config("audit:\n  strategy: full\n");
+    let id = e.prove(&["true"]);
+    let w = e.work();
+    // Another clone moves main and the PR's head on, so both have to be fetched.
+    let other = e.dir.join("other");
+    let bare = e.dir.join("origin.git");
+    git_in(&e.dir, &["clone", "-q", bare.to_str().unwrap(), "other"]);
+    git_in(&other, &["config", "user.name", "test"]);
+    git_in(&other, &["config", "user.email", "test@example.com"]);
+    git_in(
+        &other,
+        &["commit", "-q", "--allow-empty", "-m", "same files"],
+    );
+    git_in(&other, &["push", "-q", "origin", "HEAD:refs/pull/7/head"]);
+    git_in(
+        &other,
+        &["commit", "-q", "--allow-empty", "-m", "main moves"],
+    );
+    git_in(&other, &["push", "-q", "origin", "HEAD:main"]);
+    let head = git_in(&other, &["rev-parse", "HEAD~1"]);
+    let pulls = json!({"number": 7, "head": {"sha": head}});
+    let at = e.dir.join("gh/repos_acme_widget_pulls_7.json");
+    fs::write(at, pulls.to_string()).unwrap();
+
+    let (hooks, ran) = (e.dir.join("hooks"), e.dir.join("ran"));
+    fs::create_dir(&hooks).unwrap();
+    for name in [
+        "reference-transaction",
+        "post-checkout",
+        "post-index-change",
+        "fsmonitor",
+    ] {
+        let hook = hooks.join(name);
+        let text = format!("#!/bin/sh\necho \"{name} $1\" >> {}\n", ran.display());
+        fs::write(&hook, text).unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    git_in(&w, &["config", "core.hooksPath", hooks.to_str().unwrap()]);
+    let monitor = hooks.join("fsmonitor");
+    git_in(&w, &["config", "core.fsmonitor", monitor.to_str().unwrap()]);
+
+    let pr = format!("{URL}/pull/7@{head}");
+    for args in [
+        vec!["proof", &id, "--pr", &pr],
+        vec!["audit", &id, "--pr", &pr],
+    ] {
+        let o = e.run("central", &args);
+        assert_eq!(o.status.code(), Some(0), "{args:?}: {}", stderr(&o));
+        let said = fs::read_to_string(&ran).unwrap_or_default();
+        assert_eq!(said, "", "{args:?}");
+    }
+    let main = git_in(&w, &["rev-parse", "origin/main"]);
+    assert_eq!(main, git_in(&other, &["rev-parse", "HEAD"]), "fetched");
+}
+
+#[test]
+fn an_audit_that_misses_a_git_filter_is_a_failed_setup_not_a_mismatch() {
+    let e = Env::new();
+    e.config("audit:\n  strategy: full\n");
+    let w = e.work();
+    for (k, v) in [
+        ("clean", "sed s/REAL/pointer/"),
+        ("smudge", "sed s/pointer/REAL/"),
+        ("required", "true"),
+    ] {
+        git_in(&w, &["config", &format!("filter.big.{k}"), v]);
+    }
+    e.write(".gitattributes", "big.bin filter=big\n");
+    e.write("big.bin", "REAL bytes\n");
+    e.commit("a filtered file");
+    let reads = e.prove(&["grep", "-q", "REAL", "big.bin"]);
+    let other = e.prove(&["true"]);
+    let audit = |id: &str| {
+        let o = e.run("central", &["audit", id, "--pr", &e.pr()]);
+        (o.status.code(), json_out(&o))
+    };
+
+    let (code, v) = audit(&reads);
+    assert_eq!((code, &v["match"]), (Some(2), &Value::Null), "{v}");
+    assert_eq!(
+        (&v["needs_filter"], &v["file"]),
+        (&json!("big"), &json!("big.bin"))
+    );
+    assert!(
+        v["next"].as_str().unwrap().contains("the git filter big"),
+        "{v}"
+    );
+    assert!(e.events("audit.result").is_empty());
+    assert_eq!(e.events("audit.setup_failed").len(), 1);
+    assert_eq!(audit(&other).1["match"], true, "it reads no such file");
+
+    e.config("audit:\n  strategy: full\n  setup: sed -i s/pointer/REAL/ big.bin\n");
+    assert_eq!(audit(&reads).1["match"], true, "the setup fetched it");
+    e.config("audit:\n  strategy: full\n  setup: echo other > big.bin\n");
+    let (code, v) = audit(&reads);
+    assert_eq!((code, &v["match"]), (Some(1), &json!(false)), "{v}");
 }

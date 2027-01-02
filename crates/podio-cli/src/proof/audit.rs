@@ -646,6 +646,9 @@ fn run_audit(a: &Audit<'_>) -> R<Value> {
             return Ok(insert(result, "output_tail", failed.into()));
         }
     }
+    // Read before the command runs, which could write its own attributes.
+    let stored = super::run::unfiltered(&wt.path, secs(a.cfg.fetch_timeout))
+        .map_err(|e| Fail(format!("audit: {e}"), 1))?;
     let command: Vec<String> = r["command"]
         .as_array()
         .map(|c| c.iter().map(|x| super::py_str(Some(x))).collect())
@@ -666,6 +669,13 @@ fn run_audit(a: &Audit<'_>) -> R<Value> {
     drop(wt);
     let expected = r.get("exit_code").cloned().unwrap_or(Value::Null);
     let matched = code.is_some() && expected.as_i64() == code;
+    if let Some((file, filter)) = stored.filter(|_| !matched) {
+        let result = json!({"receipt": rid, "strategy": a.level.strategy, "class": a.class,
+            "why": a.level.why, "agent": agent, "setup": a.cfg.setup, "needs_filter": filter,
+            "file": file, "setup_failed": true, "match": null});
+        log_event(a.store, a.actor, "audit.setup_failed", rid, &result)?;
+        return Ok(insert(result, "output_tail", tail.into()));
+    }
     let result = json!({"receipt": rid, "strategy": a.level.strategy, "class": a.class, "why": a.level.why,
         "agent": agent, "expected": expected, "got": code, "match": matched,
         "duration_ms": u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX)});
@@ -765,6 +775,17 @@ pub(super) fn run(ctx: &Ctx, a: Args) -> R<u8> {
     })?;
     if res.get("setup_failed") == Some(&Value::Bool(true)) {
         let res = insert(res, "audited", false.into());
+        if let Some(filter) = res["needs_filter"].as_str() {
+            let next = format!(
+                "The command needs the git filter {filter}: podio runs none, so {} was there as git stores it. \
+                 Nothing counts against the agent. Have audit.setup in {} fetch the content (for Git LFS: git lfs pull) \
+                 and audit again.",
+                super::py_str(res.get("file")),
+                config_label()
+            );
+            out(&insert(res, "next", next.into()));
+            return Ok(SETUP_FAILED);
+        }
         out(&insert(res, "next", "The audit's install step failed, so nothing was compared and nothing counts \
             against the agent. Fix the setup (audit.setup in .podio/config.yml (or .orch/config.yml)) and audit again.".into()));
         return Ok(SETUP_FAILED);

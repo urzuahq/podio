@@ -2,6 +2,7 @@
 //! and approve a PR whose gate needs the person. Each re-reads the store, finds the card it
 //! acts on with that action, and writes as `user/<login>`, which the store checks is an answerer.
 
+use std::path::Path;
 use std::sync::LazyLock;
 
 use podio_state::{Actor, Collection, Reads, State, Store};
@@ -22,7 +23,7 @@ use crate::records::{card, config, ratelimit};
 
 pub(super) type Outcome = (u16, Value);
 
-const FREE_MAX: usize = 1000;
+pub(super) const FREE_MAX: usize = 1000;
 /// The longest card id an action takes: a todo id of 40, a time, two commits and a SHA-256, with
 /// room for a store's own `edited`.
 pub(super) const CARD_MAX: usize = 300;
@@ -279,30 +280,15 @@ pub(super) fn answer(
                 return Ok(Err(no(409, e)));
             }
         }
-        let title = py_str(d.get("title"));
-        let o = obj(&mut st.list_mut(Collection::Decisions)[i]);
-        o.insert("answered_at".into(), json!(now()));
-        o.insert("answer".into(), json!(reply));
-        o.insert("via".into(), json!("page"));
-        o.insert("by".into(), json!(login));
-        o.insert("auth".into(), json!(su.map_or(auth, |s| s.auth())));
-        if let Some(su) = su {
-            o.insert("stepup_passkey".into(), json!(su.credential));
-            if let Some(at) = su.at() {
-                o.insert("stepup_at".into(), json!(at));
-            }
-        }
-        if free {
-            o.insert("free".into(), json!(true));
-        }
-        log_change(st, &format!("You decided: {title} — {reply}."));
-        let applied = if policy {
-            let only =
-                super::broker::enabled().then(|| st.list(Collection::Decisions)[i]["id"].clone());
-            config::apply_page_policies_of(st, &scope_dir, only.as_ref())?
-        } else {
-            Vec::new()
+        let what = Answering {
+            login,
+            reply: &reply,
+            free,
+            auth: su.map_or(auth, |s| s.auth()),
+            passkey: su.map(|s| s.credential.as_str()),
+            at: su.and_then(StepUp::at),
         };
+        let applied = write_answer(st, i, &what, &scope_dir, super::broker::enabled())?;
         let item = st.list(Collection::Decisions)[i].clone();
         Ok(Ok((item, applied)))
     });
@@ -353,6 +339,58 @@ pub(super) fn answer(
     (200, out)
 }
 
+/// What `write_answer` writes, and how the person was checked.
+pub(super) struct Answering<'a> {
+    pub login: &'a str,
+    pub reply: &'a str,
+    pub free: bool,
+    pub auth: &'a str,
+    pub passkey: Option<&'a str>,
+    pub at: Option<String>,
+}
+
+/// Writes an answer on decision `i` and applies it if it sets a policy, and with `alone` no other
+/// answer the store holds. The broker makes the same write again to compare with the page's.
+pub(super) fn write_answer(
+    st: &mut State,
+    i: usize,
+    what: &Answering<'_>,
+    scope_dir: &Path,
+    alone: bool,
+) -> Result<Vec<Value>, podio_state::Error> {
+    let d = &mut st.list_mut(Collection::Decisions)[i];
+    let (id, title) = (d["id"].clone(), py_str(d.get("title")));
+    let policy = is_set(d.get("policy"));
+    let o = obj(d);
+    o.insert("answered_at".into(), json!(now()));
+    o.insert("answer".into(), json!(what.reply));
+    o.insert("via".into(), json!("page"));
+    o.insert("by".into(), json!(what.login));
+    o.insert("auth".into(), json!(what.auth));
+    if let Some(p) = what.passkey {
+        o.insert("stepup_passkey".into(), json!(p));
+    }
+    if let Some(at) = &what.at {
+        o.insert("stepup_at".into(), json!(at));
+    }
+    if what.free {
+        o.insert("free".into(), json!(true));
+    }
+    log_change(st, &format!("You decided: {title} — {}.", what.reply));
+    if policy {
+        config::apply_page_policies_of(st, scope_dir, alone.then_some(&id))
+    } else {
+        Ok(Vec::new())
+    }
+}
+
+/// The text a `/todo` body carries, as it is stored.
+pub(super) fn note_of(body: &Value) -> Option<String> {
+    text(body, "text")
+        .map(|t| t.trim().chars().take(FREE_MAX).collect::<String>())
+        .filter(|t| !t.is_empty())
+}
+
 pub(super) fn todo(app: &App, login: &str, body: &Value, auth: &str) -> Outcome {
     let Some(id) = id_of(body, "id") else {
         return no(400, "bad request");
@@ -361,9 +399,7 @@ pub(super) fn todo(app: &App, login: &str, body: &Value, auth: &str) -> Outcome 
     if !matches!(action.as_str(), "done" | "skip" | "note") {
         return no(400, "action: done, skip or note");
     }
-    let note = text(body, "text")
-        .map(|t| t.trim().chars().take(FREE_MAX).collect::<String>())
-        .filter(|t| !t.is_empty());
+    let note = note_of(body);
     let subject = format!("todo:{id}");
     let card = match card_named(body) {
         Ok(c) => c,
@@ -416,18 +452,10 @@ pub(super) fn settle(
     what: Settling<'_>,
     still: &dyn Fn(&Seen<'_>) -> Result<(), Outcome>,
 ) -> Result<(Value, String), Outcome> {
-    let Settling {
-        login,
-        id,
-        action,
-        note,
-        auth,
-        event,
-    } = what;
     let mut store = open(app)?;
-    let actor = Actor::User(login.to_string());
+    let actor = Actor::User(what.login.to_string());
     let res = store.edit_reading(&actor, |st, reads| {
-        let Some(i) = find(st, Collection::Todos, id) else {
+        let Some(i) = find(st, Collection::Todos, what.id) else {
             return Ok(Err(no(404, "no such task")));
         };
         if !todo_open(&st.list(Collection::Todos)[i]) {
@@ -436,70 +464,84 @@ pub(super) fn settle(
         if let Err(o) = writing(st, reads, still) {
             return Ok(Err(o));
         }
-        let when = now();
-        let mut stamp = json!({"when": when, "via": "page", "by": login, "auth": auth});
-        if let Some(n) = note {
-            stamp["text"] = json!(n);
+        if what.action == "note" && what.note.is_none() {
+            return Ok(Err(no(400, "a note needs text")));
         }
-        let t = &mut st.list_mut(Collection::Todos)[i];
-        let title = py_str(t.get("title"));
-        let titled = quote(&title);
-        let push_note = |t: &mut Value| {
-            let o = obj(t);
-            let notes = o.entry("notes").or_insert_with(|| json!([]));
-            if let Some(a) = notes.as_array_mut() {
-                a.push(stamp.clone());
-            }
-        };
-        let (line, change) = match action {
-            "note" => {
-                if note.is_none() {
-                    return Ok(Err(no(400, "a note needs text")));
-                }
-                push_note(t);
-                (
-                    format!("note on task {id} (titled {titled})"),
-                    format!("Note on a task of yours: {title}."),
-                )
-            }
-            "done" => {
-                let o = obj(t);
-                o.insert("done_at".into(), json!(when));
-                o.insert("done_via".into(), json!("page"));
-                o.insert("done_by".into(), json!(login));
-                o.insert("done_auth".into(), json!(auth));
-                if note.is_some() {
-                    push_note(t);
-                }
-                (
-                    format!("task {id} done (titled {titled})"),
-                    format!("You did: {title}."),
-                )
-            }
-            _ => {
-                let o = obj(t);
-                o.insert("skipped_at".into(), json!(when));
-                o.insert("skipped_via".into(), json!("page"));
-                o.insert("skipped".into(), json!(note.unwrap_or("not doing it")));
-                o.insert("skipped_by".into(), json!(login));
-                o.insert("skipped_auth".into(), json!(auth));
-                (
-                    format!("task {id} not doing (titled {titled})"),
-                    format!("You're not doing: {title}."),
-                )
-            }
-        };
-        let t = t.clone();
-        log_change(st, &change);
-        if let Some((kind, key, payload)) = event {
+        let line = write_settled(st, i, &what);
+        if let Some((kind, key, payload)) = what.event {
             st.log_event(kind, Some(key), payload);
         }
-        Ok(Ok((t, line)))
+        Ok(Ok((st.list(Collection::Todos)[i].clone(), line)))
     });
     match res {
         Ok(r) => r,
         Err(e) => Err(refused(&e)),
     }
+}
+
+/// Writes `what` on todo `i`; the line for its owner. The broker makes the same write again to
+/// compare with the page's.
+pub(super) fn write_settled(st: &mut State, i: usize, what: &Settling<'_>) -> String {
+    let Settling {
+        login,
+        id,
+        action,
+        note,
+        auth,
+        ..
+    } = *what;
+    let when = now();
+    let mut stamp = json!({"when": when, "via": "page", "by": login, "auth": auth});
+    if let Some(n) = note {
+        stamp["text"] = json!(n);
+    }
+    let t = &mut st.list_mut(Collection::Todos)[i];
+    let title = py_str(t.get("title"));
+    let titled = quote(&title);
+    let push_note = |t: &mut Value| {
+        let o = obj(t);
+        let notes = o.entry("notes").or_insert_with(|| json!([]));
+        if let Some(a) = notes.as_array_mut() {
+            a.push(stamp.clone());
+        }
+    };
+    let (line, change) = match action {
+        "note" => {
+            push_note(t);
+            (
+                format!("note on task {id} (titled {titled})"),
+                format!("Note on a task of yours: {title}."),
+            )
+        }
+        "done" => {
+            let o = obj(t);
+            o.insert("done_at".into(), json!(when));
+            o.insert("done_via".into(), json!("page"));
+            o.insert("done_by".into(), json!(login));
+            o.insert("done_auth".into(), json!(auth));
+            if note.is_some() {
+                push_note(t);
+            }
+            (
+                format!("task {id} done (titled {titled})"),
+                format!("You did: {title}."),
+            )
+        }
+        _ => {
+            let o = obj(t);
+            o.insert("skipped_at".into(), json!(when));
+            o.insert("skipped_via".into(), json!("page"));
+            o.insert("skipped".into(), json!(note.unwrap_or("not doing it")));
+            o.insert("skipped_by".into(), json!(login));
+            o.insert("skipped_auth".into(), json!(auth));
+            (
+                format!("task {id} not doing (titled {titled})"),
+                format!("You're not doing: {title}."),
+            )
+        }
+    };
+    log_change(st, &change);
+    line
 }
 
 /// The GitHub login a page login stands for: `github_logins`, else a Tailscale GitHub identity.
@@ -693,6 +735,7 @@ pub(super) fn accept(app: &App, login: &str, body: &Value, su: &StepUp) -> Outco
                 "accepted, but the task was not settled: {}",
                 py_str(e.get("error"))
             ));
+            tell_unsettled(app, login, &t, &done.commit, &branch, &e).put(&mut out);
         }
     }
     (200, out)
@@ -854,9 +897,42 @@ pub(super) fn apply(app: &App, login: &str, body: &Value, su: &StepUp) -> Outcom
                 "applied, but the task was not settled: {}",
                 py_str(e.get("error"))
             ));
+            let t = find(&st, Collection::Todos, id).map_or(json!({"id": tid}), |i| {
+                st.list(Collection::Todos)[i].clone()
+            });
+            tell_unsettled(app, login, &t, &done.commit, &done.branch, &e).put(&mut out);
         }
     }
     (200, out)
+}
+
+/// Tells the owner and central's inbox of a push whose task stayed open. The log may not take it: by
+/// then the card can ask for something else.
+fn tell_unsettled(
+    app: &App,
+    login: &str,
+    t: &Value,
+    commit: &str,
+    branch: &str,
+    e: &Value,
+) -> Told {
+    let id = py_str(t.get("id"));
+    let summary = format!(
+        "pushed {commit} to {}, but task {id} was not settled",
+        quote(branch)
+    );
+    let text = format!(
+        "FROM: status page · KIND: task · REF: task {id}\n\nThe user's tap {summary}: {}. The commit stands: look at it and at the task, and settle the task by hand if it is what it asked for.\n",
+        py_str(e.get("error"))
+    );
+    let note = Note {
+        kind: "fyi",
+        reference: format!("task {id}"),
+        summary,
+        text,
+        by_page: true,
+    };
+    tell_owner(app, login, owner_of(t), &note)
 }
 
 /// Refuses unless the task still asks for the commit just pushed for it, whatever else its card
@@ -1289,20 +1365,28 @@ pub(super) fn tell_owner(app: &App, login: &str, owner: Option<&str>, note: &Not
     told
 }
 
+pub(super) fn from_person(login: &str) -> String {
+    format!("user (page, {login})")
+}
+
+pub(super) fn write_inbox(st: &mut State, from: &str, reference: &str, summary: &str, text: &str) {
+    let id = st.next_id();
+    st.list_mut(Collection::Inbox)
+        .push(json!({"id": id, "from": from,
+        "kind": "fyi", "ref": reference, "at": now(), "summary": summary, "text": text}));
+}
+
 /// Adds a line to central's inbox, from the person `login`, or from the page itself.
 fn note_inbox(app: &App, login: Option<&str>, reference: &str, summary: &str, msg: &str) {
     let (actor, from) = match login {
-        Some(l) => (Actor::User(l.to_string()), format!("user (page, {l})")),
+        Some(l) => (Actor::User(l.to_string()), from_person(l)),
         None => (Actor::Kit("page".into()), "kit/page".to_string()),
     };
     let line = outside::summary(summary, 160);
     let msg = outside::message(&crate::prompt::defang(msg));
     let res = app.ctx.open().and_then(|mut s| {
         s.edit(&actor, |st| {
-            let id = st.next_id();
-            st.list_mut(Collection::Inbox)
-                .push(json!({"id": id, "from": from,
-                "kind": "fyi", "ref": reference, "at": now(), "summary": line, "text": msg}));
+            write_inbox(st, &from, reference, &line, &msg);
             Ok(())
         })
         .map_err(|e| e.to_string())

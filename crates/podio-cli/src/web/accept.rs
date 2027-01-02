@@ -11,7 +11,7 @@ use std::time::Duration;
 use regex::Regex;
 use serde_json::{json, Map, Value};
 
-use crate::proof::{no_repo_code, tool_env};
+use crate::proof::{filter_note, no_relative_program, no_repo_code, tool_env};
 use crate::records::card::{accept_problem, commit_of, lease, outside, staged_tree};
 use crate::records::common::py_str;
 use crate::records::github::{config_label, gh_read, repo_config_text, run_bounded};
@@ -55,7 +55,7 @@ struct Setup {
 fn git(dir: &Path, args: &[&str], limit: Duration) -> Result<String, String> {
     let mut cmd = Command::new("git");
     cmd.arg("-C").arg(dir).args(args).stdin(Stdio::null());
-    no_repo_code(tool_env(&mut cmd));
+    no_repo_code(tool_env(&mut cmd), dir)?;
     let (ok, out, err) = run_bounded(cmd, limit);
     if ok {
         Ok(out)
@@ -346,7 +346,9 @@ fn shell_step(wt: &Path, cmd: &str, record: &str) -> Option<String> {
     };
     let mut c = Command::new(prog);
     c.args(&argv[1..]).current_dir(wt).stdin(Stdio::null());
-    no_repo_code(tool_env(&mut c));
+    if let Err(why) = no_repo_code(tool_env(&mut c), wt) {
+        return Some(format!("`{cmd}` did not run: {why}"));
+    }
     // A repo's own command: what it asks GitHub can't be seen from here.
     crate::records::github::note_asked();
     let (ok, out, err) = run_bounded(c, GIT_TIMEOUT);
@@ -357,8 +359,9 @@ fn shell_step(wt: &Path, cmd: &str, record: &str) -> Option<String> {
     let all = all.trim();
     let start = all.len().saturating_sub(3000);
     Some(format!(
-        "`{cmd}` failed:\n{}",
-        all.get(start..).unwrap_or(all)
+        "`{cmd}` failed:\n{}{}",
+        all.get(start..).unwrap_or(all),
+        filter_note(wt)
     ))
 }
 
@@ -519,7 +522,7 @@ fn config_of(setup: &Setup) -> String {
 }
 
 static TRANSIENT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)timed out|push failed|fetch failed|worktree failed|could not read from remote|permission denied|index\.lock")
+    Regex::new(r"(?i)timed out|push failed|fetch failed|worktree failed|could not read from remote|permission denied|index\.lock|by a relative path")
         .expect("pattern compiles")
 });
 
@@ -820,6 +823,7 @@ fn accept_on(
             return Err(e);
         }
     }
+    no_relative_program(&wt.dir)?;
     let trailer = format!("Accepted-from-page: todo {todo_id}\nAccepted-by: {decider}");
     git(
         &wt.dir,

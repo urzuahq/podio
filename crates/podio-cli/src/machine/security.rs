@@ -597,6 +597,13 @@ pub(crate) fn set_from_page(
     set_setting(key, &page_text(key, value)?, scope, may_loosen, Some(shown))
 }
 
+/// The value `set_from_page` stores for `value`; None for one it refuses.
+pub(crate) fn page_value(key: &str, value: &Value) -> Option<Value> {
+    let known = SETTINGS.iter().any(|(k, _, _)| *k == key);
+    let text = page_text(key, value).ok().filter(|_| known)?;
+    parse_value(key, &text).ok()
+}
+
 /// Whether storing this page value would loosen protection while a passkey exists; false for a
 /// value `set_from_page` would refuse anyway.
 pub(crate) fn page_loosens(key: &str, value: &Value, scope: Option<&str>) -> bool {

@@ -18,6 +18,7 @@ const KNOWN: &[&str] = &[
     "timezone",
     "needs_you",
     "risks",
+    "withdrawn",
     "changes",
     "domains",
     "deploys",
@@ -229,22 +230,42 @@ fn unit_name(scope: &str) -> String {
     format!("orchestration-status-{scope}")
 }
 
-/// What is wrong with the garita the status page's service for `scope` names; None when it runs, or
-/// when the service names none and finds it on its PATH.
+/// What is wrong with the garita of the status page's service for `scope`: the one it names isn't a
+/// program, or it names none and finds none where the page looks. None without such a service.
 pub(super) fn garita_trouble(sys: &dyn Sys, scope: &str) -> Option<String> {
     let unit = unit_name(scope);
-    let show = ["systemctl", "--user", "show", &unit, "-p", "Environment"];
-    let ran = sys
-        .run(&Call::new(&show).timeout(std::time::Duration::from_secs(5)))
-        .ok()
-        .filter(super::exec::Ran::ok)?;
-    let env = ran.stdout.trim().strip_prefix("Environment=")?;
+    let ask = |args: &[&str]| {
+        let argv = [&["systemctl", "--user"], args].concat();
+        sys.run(&Call::new(&argv).timeout(std::time::Duration::from_secs(5)))
+            .ok()
+            .filter(super::exec::Ran::ok)
+            .map(|r| r.stdout)
+    };
+    let shown = ask(&["show", &unit, "-p", "Environment", "-p", "LoadState"])?;
+    let env = shown.lines().find_map(|l| l.strip_prefix("Environment="))?;
     let words = shlex::split(env).unwrap_or_default();
-    let named = words
-        .iter()
-        .rev()
-        .find_map(|w| w.strip_prefix("PODIO_GARITA="))
-        .filter(|g| !g.is_empty())?;
+    let of = |k: &str| {
+        let set = words.iter().rev().find_map(|w| w.strip_prefix(k));
+        set.filter(|v| !v.is_empty())
+    };
+    let Some(named) = of("PODIO_GARITA=") else {
+        if shown.lines().any(|l| l == "LoadState=not-found") {
+            return None;
+        }
+        let home = of("HOME=").map_or_else(crate::paths::home, |h| Some(h.into()));
+        // A unit that sets no PATH has its manager's.
+        let inherited = ask(&["show-environment"]).unwrap_or_default();
+        let inherited = inherited.lines().find_map(|l| l.strip_prefix("PATH="));
+        let path = of("PATH=").or(inherited).map(Into::into);
+        let path = crate::proof::tool_path_for(path, home.as_deref());
+        let found = std::env::split_paths(&path).any(|d| runs(&d.join("garita")));
+        return (!found).then(|| {
+            format!(
+                "{unit}.service names no garita and finds none, so its page gets no verdicts: put \
+                 garita on its PATH, or its full path in PODIO_GARITA, and restart the service"
+            )
+        });
+    };
     (!runs(Path::new(named))).then(|| {
         format!(
             "PODIO_GARITA in {unit}.service is {named}, which isn't the full path of a program: \

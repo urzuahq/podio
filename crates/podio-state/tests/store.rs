@@ -135,7 +135,8 @@ fn valid_docs_round_trip_through_the_store() {
     }
     let st = s.read().unwrap();
     for (k, v) in meta.as_object().unwrap() {
-        if k != "version" {
+        // The store alone writes `withdrawn`.
+        if k != "version" && k != "withdrawn" {
             assert_eq!(st.meta.get(k), Some(v), "meta.{k}");
         }
     }
@@ -852,6 +853,51 @@ fn a_read_only_store_refuses_writes() {
 }
 
 #[test]
+fn several_processes_create_one_store_at_once() {
+    const AT: &str = "PODIO_STATE_TEST_CREATE";
+    if let Some(path) = std::env::var_os(AT) {
+        Store::open(path, "example").unwrap();
+        return;
+    }
+    for round in 0..40 {
+        let t = Tmp::new();
+        let made: Vec<_> = (0..8)
+            .map(|_| {
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "several_processes_create_one_store_at_once"])
+                    .env(AT, t.db())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        for one in made {
+            let o = one.wait_with_output().unwrap();
+            let said = String::from_utf8_lossy(&o.stdout);
+            assert!(o.status.success(), "round {round}: {said}");
+        }
+        let mode: String = raw(&t.db())
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode, "wal", "round {round}");
+    }
+}
+
+#[test]
+fn a_store_that_stays_locked_while_it_is_made_is_an_error() {
+    let t = Tmp::new();
+    std::fs::create_dir_all(t.db().parent().unwrap()).unwrap();
+    let holder = raw(&t.db());
+    holder.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    let busy = std::time::Duration::from_millis(100);
+    let e = Store::open_waiting(t.db(), "example", busy).unwrap_err();
+    assert!(e.to_string().contains("database is locked"), "{e}");
+    holder.execute_batch("COMMIT").unwrap();
+    Store::open_waiting(t.db(), "example", busy).unwrap();
+}
+
+#[test]
 fn two_writers_share_the_file_without_losing_a_change() {
     let t = Tmp::new();
     t.open();
@@ -1311,6 +1357,43 @@ fn a_domain_logs_events_only_about_what_it_owns() {
     assert!(log("central", "audit.void", "r-web", &none));
     assert!(!log("domain/app", "proof.receipt", "r-web", &none));
 
+    let earlier = json!({"receipt": {"id": "r-earlier", "repo": "o/r", "commit": "b".repeat(40)},
+        "actor": "domain/web"});
+    let with = |k: &str, v: Value| {
+        let mut p = earlier.clone();
+        p["receipt"][k] = v;
+        p
+    };
+    for differs in [
+        with("commit", json!("c".repeat(40))),
+        with("signature", json!({"sig": "x"})),
+    ] {
+        assert!(
+            !log("domain/app", "proof.receipt", "r-earlier", &differs),
+            "{differs}"
+        );
+    }
+    assert!(log("domain/app", "proof.receipt", "r-earlier", &earlier));
+    for (who, ok) in [
+        ("domain/app", true),
+        ("domain/web", false),
+        ("domain/prs", false),
+    ] {
+        assert_eq!(log(who, "proof.verified", "r-earlier", &none), ok, "{who}");
+    }
+    for (agent, ok) in [
+        ("central", true),
+        ("domain/app", true),
+        ("domain/web", false),
+    ] {
+        let p = json!({"agent": agent});
+        assert_eq!(
+            log("domain/app", "audit.result", "r-earlier", &p),
+            ok,
+            "{agent}"
+        );
+    }
+
     for (agent, receipts, ok) in [
         ("domain/app", json!(["r-app"]), true),
         ("domain/app/worker-1", json!(["r-unrecorded"]), true),
@@ -1547,4 +1630,79 @@ fn a_verdict_that_names_no_actor_becomes_the_pages_only_when_the_page_says_so() 
         let held = s.list(Collection::Prs).unwrap()[0]["garita"]["by"].clone();
         assert_eq!(held.as_str(), by, "{who} {title} {said:?}");
     }
+}
+
+#[test]
+fn only_the_store_lists_the_cards_a_domain_took_back() {
+    let t = Tmp::new();
+    let mut s = t.open();
+    let app = domain("app");
+    let url = |n: u64| format!("https://github.com/o/r/pull/{n}");
+    let listed = |s: &Store| -> Vec<String> {
+        let meta = s.meta().unwrap();
+        let list = meta.get("withdrawn").and_then(Value::as_array);
+        let urls = list
+            .into_iter()
+            .flatten()
+            .map(|w| w["url"].as_str().unwrap().to_string());
+        urls.collect()
+    };
+    let card = |s: &mut Store, n: u64| {
+        s.edit(&app, |st| {
+            let id = st.next_id();
+            st.list_mut(Collection::Todos)
+                .push(json!({"id": id, "title": format!("Merge {n}"),
+                "since": "2026-12-09T10:00:00+00:00", "category": "merge",
+                "merge": {"url": url(n), "head": "a".repeat(40)}}));
+            Ok(())
+        })
+        .unwrap();
+    };
+    let take_back = |s: &mut Store| {
+        s.edit(&app, |st| {
+            st.list_mut(Collection::Todos).clear();
+            Ok(())
+        })
+        .unwrap();
+    };
+    s.edit(&central(), |st| {
+        st.list_mut(Collection::Prs)
+            .push(json!({"url": url(1), "repo": "o/r", "number": 1,
+            "domain": "app", "added": "2026-12-09T10:00:00+00:00", "class": "docs"}));
+        Ok(())
+    })
+    .unwrap();
+    card(&mut s, 1);
+    take_back(&mut s);
+    assert_eq!(listed(&s), [url(1)]);
+
+    for n in 2..80 {
+        card(&mut s, n);
+    }
+    take_back(&mut s);
+    assert_eq!(listed(&s).len(), 79, "none is cut");
+    assert_eq!(listed(&s)[0], url(1));
+
+    for who in [&app, &central(), &Actor::Kit("page".into())] {
+        for forged in [None, Some(json!([]))] {
+            s.edit(who, |st| {
+                match forged {
+                    Some(v) => st.meta.insert("withdrawn".into(), v),
+                    None => st.meta.shift_remove("withdrawn"),
+                };
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(listed(&s).len(), 79, "{who}");
+        }
+    }
+
+    card(&mut s, 2);
+    assert!(!listed(&s).contains(&url(2)), "it has a card again");
+    s.edit(&Actor::Kit("github".into()), |st| {
+        st.list_mut(Collection::Prs)[0]["state"] = json!("merged");
+        Ok(())
+    })
+    .unwrap();
+    assert!(!listed(&s).contains(&url(1)), "it ended");
 }

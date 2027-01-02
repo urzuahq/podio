@@ -390,8 +390,8 @@ pub(crate) fn check_at_head(
         if let Some(text) = given.get(id) {
             return Some(text.clone());
         }
-        let rec = events_of(&store, "proof.receipt", Some(id)).ok()?.pop()?;
-        Some(rec["receipt"].to_string())
+        let all = events_of(&store, "proof.receipt", Some(id)).ok()?;
+        Some(super::latest_copy(&all)?["receipt"].to_string())
     };
     let state = store.read().map_err(super::state_error)?;
     let row = row.or_else(|| state.get(Collection::Tasks, &s.task).cloned());
