@@ -1,0 +1,436 @@
+diff --git a/crates/podio-cli/tests/serve.rs b/crates/podio-cli/tests/serve.rs
+index de20db83ac351c478c54d91bc1c766fff0f69c47..13ecd6ab86f854582ffacf1fec93901cc0485896 100644
+--- a/crates/podio-cli/tests/serve.rs
++++ b/crates/podio-cli/tests/serve.rs
+@@ -8729,3 +8729,431 @@ fn sealing_waits_until_nothing_is_queued_or_saved_signed_or_not() {
+         String::from_utf8_lossy(&ok.stderr)
+     );
+ }
++
++/// The body answered as the page does: sent bare, and again with a passkey check only when the
++/// server asks for one. Also whether it asked.
++fn hidden_confirm(
++    s: &Server,
++    a: &mut WebauthnAuthenticator<SoftPasskey>,
++    path: &str,
++    body: &Value,
++) -> (Resp, bool) {
++    let r = s.post(path, body.clone());
++    if r.status != 401 || r.body["auth"] != "step_up_required" {
++        return (r, false);
++    }
++    // A request can be refused before any passkey is asked for.
++    let asked = s.post("/auth/stepup/options", json!({"path": path, "body": body}));
++    if asked.status != 200 {
++        return (asked, false);
++    }
++    (s.post(path, step_up_prf(s, a, path, body)), true)
++}
++
++fn hidden_window(e: &Env, ttl: &str) {
++    e.edit(|st| {
++        st.meta.insert("page".into(), json!({"stepup_ttl": ttl}));
++    });
++}
++
++/// Creates the App and signs in to GitHub; how many passkey checks that took.
++fn hidden_set_up(s: &Server, a: &mut WebauthnAuthenticator<SoftPasskey>) -> usize {
++    let (r, first) = hidden_confirm(s, a, "/github/register", &json!({}));
++    assert_eq!(r.status, 200, "{}", r.text);
++    let body = json!({"state": state_in(r.body["action"].as_str().unwrap()), "code": "reg1"});
++    let (r, second) = hidden_confirm(s, a, "/github/finish", &body);
++    assert_eq!(r.status, 200, "{}", r.text);
++    let body = json!({"state": state_in(r.body["next"].as_str().unwrap()), "code": "in1"});
++    let (r, third) = hidden_confirm(s, a, "/github/finish", &body);
++    assert_eq!(r.status, 200, "{}", r.text);
++    assert_eq!(s.get("/whoami").body["github"]["signed_in"], true);
++    [first, second, third]
++        .iter()
++        .filter(|asked| **asked)
++        .count()
++}
++
++fn hidden_writes(e: &Env, who: &str) -> usize {
++    let line = format!("{who} api -X");
++    tokens_used(e).lines().filter(|l| *l == line).count()
++}
++
++/// A page signed in to GitHub whose person has confirmed one approval with their passkey, and had
++/// a second one go through without; with the body of that approval.
++fn hidden_unlocked(e: &Env, ttl: &str) -> (Server, WebauthnAuthenticator<SoftPasskey>, Value) {
++    gate_pr(e, HEAD, 0);
++    hidden_window(e, ttl);
++    let (s, mut a) = signed_in(e);
++    hidden_set_up(&s, &mut a);
++    let card = s.card_id("pr:o/r#7");
++    let body = json!({"subject": "pr:o/r#7", "head": HEAD, "card": card});
++    let r = s.post("/approve", step_up_prf(&s, &mut a, "/approve", &body));
++    assert_eq!(r.status, 200, "{}", r.text);
++    let r = s.post("/approve", body.clone());
++    assert_eq!(r.status, 200, "inside the window: {}", r.text);
++    (s, a, body)
++}
++
++#[test]
++fn hidden_one_passkey_check_covers_later_approvals_as_the_person() {
++    if windowless() {
++        return;
++    }
++    let e = Env::new();
++    let (s, _a, body) = hidden_unlocked(&e, "1h");
++    let before = hidden_writes(&e, "ghu_first");
++    let r = s.post("/approve", body);
++    assert_eq!(r.status, 200, "{}", r.text);
++    let used = tokens_used(&e);
++    assert!(hidden_writes(&e, "ghu_first") > before, "{used}");
++    assert_eq!(hidden_writes(&e, "none"), 0, "{used}");
++}
++
++#[test]
++fn hidden_always_asks_for_the_passkey_again_at_once() {
++    if windowless() {
++        return;
++    }
++    let e = Env::new();
++    let (s, _a, body) = hidden_unlocked(&e, "1h");
++    hidden_window(&e, "always");
++    step_up_refused(&s.post("/approve", body), "under always");
++}
++
++#[test]
++fn hidden_the_unlocked_sign_in_ends_with_the_window() {
++    if windowless() {
++        return;
++    }
++    let e = Env::new();
++    let (s, _a, body) = hidden_unlocked(&e, "20s");
++    let end = std::time::Instant::now() + Duration::from_secs(60);
++    while !s.get("/whoami").body["stepped_up_until"].is_null() {
++        assert!(std::time::Instant::now() < end, "the window never ends");
++        std::thread::sleep(Duration::from_millis(200));
++    }
++    step_up_refused(&s.post("/approve", body), "after the window");
++}
++
++#[test]
++fn hidden_another_session_asks_for_the_passkey_itself() {
++    if windowless() {
++        return;
++    }
++    let e = Env::new();
++    let (mut s, mut a, body) = hidden_unlocked(&e, "1h");
++    assert_eq!(s.sign_in(&mut a).status, 200);
++    step_up_refused(&s.post("/approve", body), "another session");
++}
++
++#[test]
++fn hidden_a_restart_asks_for_the_passkey_again() {
++    if windowless() {
++        return;
++    }
++    let e = Env::new();
++    let (s, _a, body) = hidden_unlocked(&e, "1h");
++    let (cookie, csrf) = (s.cookie.clone(), s.csrf.clone());
++    drop(s);
++    let mut s = e.serve();
++    (s.cookie, s.csrf) = (cookie, csrf);
++    s.card_id("pr:o/r#7");
++    assert_eq!(s.get("/whoami").body["session"], true);
++    step_up_refused(&s.post("/approve", body), "after a restart");
++}
++
++#[test]
++fn hidden_what_unlocks_the_sign_in_is_never_on_disk() {
++    if windowless() {
++        return;
++    }
++    let e = Env::new();
++    let (_s, _a, _body) = hidden_unlocked(&e, "1h");
++    let mut dirs: Vec<PathBuf> = ["home", "state", "tmp"].map(|d| e.dir.join(d)).into();
++    let mut read = 0;
++    while let Some(d) = dirs.pop() {
++        for f in fs::read_dir(&d).unwrap().flatten() {
++            let kind = f.file_type().unwrap();
++            if kind.is_dir() {
++                dirs.push(f.path());
++            }
++            let Some(text) = fs::read(f.path()).ok().filter(|_| kind.is_file()) else {
++                continue;
++            };
++            read += 1;
++            for secret in [
++                PRF.as_bytes(),
++                &[7; 32],
++                b"ghu_first",
++                b"ghr_first",
++                b"app-secret",
++            ] {
++                assert!(
++                    !text.windows(secret.len()).any(|w| w == secret),
++                    "{} in {}",
++                    String::from_utf8_lossy(secret),
++                    f.path().display()
++                );
++            }
++        }
++    }
++    assert!(read > 0);
++}
++
++#[test]
++fn hidden_a_merge_past_red_checks_still_asks_each_time() {
++    if windowless() {
++        return;
++    }
++    let e = Env::new();
++    let (s, _a, body) = hidden_unlocked(&e, "1h");
++    let body = json!({"todo": "1", "head": HEAD, "card": body["card"], "override_red": true});
++    step_up_refused(&s.post("/merge", body), "past red checks");
++}
++
++/// A merge approved while its check still runs, on a page signed in to GitHub; its todo.
++fn hidden_waiting_merge(e: &Env) -> (Server, i64) {
++    hidden_window(e, "1h");
++    github_pr(e, HEAD, "APPROVED", true);
++    fs::write(
++        e.dir.join("gh/checks.json"),
++        json!([{"name": "e2e", "state": "IN_PROGRESS", "bucket": "pending", "startedAt": "2026-12-10T00:00:00Z"}])
++            .to_string(),
++    )
++    .unwrap();
++    let id = merge_todo(e, 7, HEAD, "standard", &json!({"when_green": true}));
++    let (s, mut a) = signed_in_with(e, &[("PODIO_MERGE_WATCH_EVERY", "1")]);
++    checked_card(&s, &format!("todo:{id}"));
++    hidden_set_up(&s, &mut a);
++    let card = s.card_id(&format!("todo:{id}"));
++    let body = json!({"todo": id.to_string(), "head": HEAD, "card": card});
++    let (r, _) = hidden_confirm(&s, &mut a, "/approve-merge", &body);
++    assert_eq!(r.status, 202, "{}", r.text);
++    (s, id)
++}
++
++/// The login each merge ran on, once the waiting one's checks have passed.
++fn hidden_merged_by(e: &Env, id: i64) -> Vec<String> {
++    fs::remove_file(e.dir.join("gh/checks.json")).unwrap();
++    assert!(eventually(|| todo_of(e, id)["done_at"].is_string()));
++    tokens_used(e)
++        .lines()
++        .filter_map(|l| l.strip_suffix(" pr merge"))
++        .map(str::to_string)
++        .collect()
++}
++
++#[test]
++fn hidden_a_merge_that_waited_for_checks_runs_as_the_person() {
++    if windowless() {
++        return;
++    }
++    let e = Env::new();
++    let (_s, id) = hidden_waiting_merge(&e);
++    let by = hidden_merged_by(&e, id);
++    assert!(
++        !by.is_empty() && by.iter().all(|w| w == "ghu_first"),
++        "{by:?}"
++    );
++}
++
++#[test]
++fn hidden_signing_out_locks_the_sign_in_for_a_waiting_merge() {
++    if windowless() {
++        return;
++    }
++    // Unlocked, the merge is the person's; signed out, the same merge is the machine's.
++    for (signed_out, who) in [(false, "ghu_first"), (true, "none")] {
++        let e = Env::new();
++        let (s, id) = hidden_waiting_merge(&e);
++        if signed_out {
++            assert_eq!(s.post("/auth/logout", json!({})).status, 200);
++        }
++        let by = hidden_merged_by(&e, id);
++        assert!(
++            !by.is_empty() && by.iter().all(|w| w == who),
++            "signed out {signed_out}: {by:?}"
++        );
++    }
++}
++
++#[test]
++fn hidden_creating_the_app_and_signing_in_take_one_passkey_check() {
++    if windowless() {
++        return;
++    }
++    let e = Env::new();
++    hidden_window(&e, "1h");
++    let (s, mut a) = signed_in(&e);
++    let checks = hidden_set_up(&s, &mut a);
++    assert!(checks <= 1, "{checks} passkey checks");
++}
++
++#[test]
++fn hidden_the_setups_check_counts_only_for_the_session_that_made_it() {
++    if windowless() {
++        return;
++    }
++    let e = Env::new();
++    hidden_window(&e, "1h");
++    let (mut s, mut a) = signed_in(&e);
++    let (r, _) = hidden_confirm(&s, &mut a, "/github/register", &json!({}));
++    let body = json!({"state": state_in(r.body["action"].as_str().unwrap()), "code": "reg1"});
++    let r = s.post("/github/finish", body);
++    assert_eq!(r.status, 200, "the session that confirmed it: {}", r.text);
++    let body = json!({"state": state_in(r.body["next"].as_str().unwrap()), "code": "in1"});
++    assert_eq!(s.sign_in(&mut a).status, 200);
++    let r = s.post("/github/finish", body);
++    assert!(r.status >= 400, "another session: {}", r.text);
++    assert_ne!(s.get("/whoami").body["github"]["signed_in"], true);
++}
++
++#[test]
++fn hidden_github_sends_the_person_back_after_choosing_repositories() {
++    if windowless() {
++        return;
++    }
++    let e = Env::new();
++    let (s, mut a) = signed_in(&e);
++    let (r, _) = hidden_confirm(&s, &mut a, "/github/register", &json!({}));
++    let m: Value = serde_json::from_str(r.body["manifest"].as_str().unwrap()).unwrap();
++    // GitHub goes to the setup URL after an installation, or to the callback if the App asks it to
++    // authorize the person then.
++    let back = m["setup_url"]
++        .as_str()
++        .is_some_and(|u| u.starts_with(&format!("{ORIGIN}/")));
++    assert!(back || m["request_oauth_on_install"] == true, "{m}");
++}
++
++/// GitHub's list of what the App is installed on: one installation that reaches `repos`.
++fn hidden_installed_on(e: &Env, repos: &[&str]) {
++    let all: Vec<Value> = repos
++        .iter()
++        .map(|r| {
++            let (owner, name) = r.split_once('/').unwrap();
++            json!({"full_name": r, "name": name, "owner": {"login": owner}})
++        })
++        .collect();
++    let n = all.len();
++    let gh = e.dir.join("gh");
++    let put = |f: &str, v: Value| fs::write(gh.join(f), v.to_string()).unwrap();
++    put(
++        "hidden-repos.json",
++        json!({"total_count": n, "repositories": all}),
++    );
++    put(
++        "hidden-norepos.json",
++        json!({"total_count": n, "repositories": []}),
++    );
++    put(
++        "hidden-installs.json",
++        json!({"total_count": 1, "installations": [{"id": 7, "app_slug": "podio-page-1",
++            "client_id": "Iv1.app", "account": {"login": "o"}, "repository_selection": "selected"}]}),
++    );
++    put(
++        "hidden-noinstalls.json",
++        json!({"total_count": 1, "installations": []}),
++    );
++    let curl = e.dir.join("bin/curl");
++    if !e.dir.join("bin/hidden-curl").exists() {
++        fs::rename(&curl, e.dir.join("bin/hidden-curl")).unwrap();
++    }
++    let script = r#"#!/bin/sh
++d="$FAKE_GH_DIR"
++in=$(cat)
++case "$* $in" in
++  *installations/7/repositories*[?\&]page=[2-9]*) cat "$d/hidden-norepos.json" ;;
++  *installations/7/repositories*) cat "$d/hidden-repos.json" ;;
++  *user/installations*[?\&]page=[2-9]*) cat "$d/hidden-noinstalls.json" ;;
++  *user/installations*) cat "$d/hidden-installs.json" ;;
++  *) printf '%s\n' "$in" | "$(dirname "$0")/hidden-curl" "$@" ;;
++esac
++"#;
++    fs::write(&curl, script).unwrap();
++    fs::set_permissions(&curl, fs::Permissions::from_mode(0o755)).unwrap();
++}
++
++#[test]
++fn hidden_the_setup_test_counts_what_the_app_reaches_and_names_what_it_misses() {
++    if windowless() {
++        return;
++    }
++    let e = Env::new();
++    gate_pr(&e, HEAD, 0);
++    hidden_window(&e, "1h");
++    let (s, mut a) = signed_in(&e);
++    hidden_set_up(&s, &mut a);
++    for (on, missing) in [
++        (&["o/r", "o/other"][..], json!([])),
++        (&["o/other"][..], json!(["o/r"])),
++    ] {
++        hidden_installed_on(&e, on);
++        let (r, _) = hidden_confirm(&s, &mut a, "/github/test", &json!({}));
++        assert_eq!(r.status, 200, "{on:?}: {}", r.text);
++        assert_eq!(r.body["repositories"], on.len(), "{on:?}: {}", r.text);
++        assert_eq!(r.body["missing"], missing, "{on:?}: {}", r.text);
++    }
++}
++
++fn hidden_passkeys(e: &Env) -> Vec<String> {
++    e.ok("central", &["page", "passkeys", "--json"])
++        .as_array()
++        .unwrap()
++        .iter()
++        .map(|k| k["id"].as_str().unwrap().to_string())
++        .collect()
++}
++
++const HIDDEN_REMOVE: &str = "/auth/passkey/remove";
++
++#[test]
++fn hidden_removing_a_passkey_takes_a_fresh_check_inside_the_window_too() {
++    if windowless() {
++        return;
++    }
++    let e = Env::new();
++    hidden_window(&e, "1h");
++    let (s, mut a) = signed_in(&e);
++    assert_eq!(s.enroll(&mut authenticator(), None).status, 200);
++    let ids = hidden_passkeys(&e);
++    let body = json!({"id": ids[1]});
++    step_up_refused(&s.post(HIDDEN_REMOVE, body.clone()), "without a check");
++    assert_eq!(hidden_passkeys(&e), ids);
++    let r = s.post(HIDDEN_REMOVE, s.step_up(&mut a, HIDDEN_REMOVE, &body));
++    assert_eq!(r.status, 200, "{}", r.text);
++    assert_eq!(hidden_passkeys(&e), ids[..1]);
++}
++
++#[test]
++fn hidden_the_last_passkey_stays_even_with_a_passkey_check() {
++    if windowless() {
++        return;
++    }
++    let e = Env::new();
++    let (s, mut a) = signed_in(&e);
++    let ids = hidden_passkeys(&e);
++    let (r, _) = hidden_confirm(&s, &mut a, HIDDEN_REMOVE, &json!({"id": ids[0]}));
++    assert!(r.status >= 400, "{}", r.text);
++    assert_eq!(hidden_passkeys(&e), ids);
++}
++
++#[test]
++fn hidden_the_passkey_that_locks_github_goes_only_when_the_request_says_so() {
++    if windowless() {
++        return;
++    }
++    let e = Env::new();
++    let (s, mut a) = signed_in(&e);
++    hidden_set_up(&s, &mut a);
++    let mut b = authenticator();
++    assert_eq!(s.enroll(&mut b, None).status, 200);
++    let ids = hidden_passkeys(&e);
++    let (r, _) = hidden_confirm(&s, &mut b, HIDDEN_REMOVE, &json!({"id": ids[0]}));
++    assert!(r.status >= 400, "without the warning: {}", r.text);
++    assert_eq!(hidden_passkeys(&e), ids);
++    assert_eq!(s.get("/whoami").body["github"]["signed_in"], true);
++    let body = json!({"id": ids[0], "github": true});
++    let (r, _) = hidden_confirm(&s, &mut b, HIDDEN_REMOVE, &body);
++    assert_eq!(r.status, 200, "{}", r.text);
++    assert_eq!(hidden_passkeys(&e), ids[1..]);
++}

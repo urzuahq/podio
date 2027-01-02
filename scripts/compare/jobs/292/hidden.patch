@@ -1,0 +1,499 @@
+diff --git a/crates/podio-cli/tests/hidden_292.rs b/crates/podio-cli/tests/hidden_292.rs
+new file mode 100644
+index 00000000..cec0de58
+--- /dev/null
++++ b/crates/podio-cli/tests/hidden_292.rs
+@@ -0,0 +1,493 @@
++//! A Task Market write whose answer was lost, and what the same dispatch does when it is repeated.
++//!
++//! The market here is a thread of the test. The `taskmarket` podio runs is a shell script that
++//! leaves its arguments in a folder and prints what that thread answers.
++
++#![expect(
++    clippy::unwrap_used,
++    reason = "unwrap in test helpers is the assertion; clippy only exempts #[test] fns"
++)]
++
++use std::collections::HashMap;
++use std::fs;
++use std::os::unix::fs::PermissionsExt;
++use std::path::{Path, PathBuf};
++use std::process::{Command, Output, Stdio};
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::{Arc, Mutex, MutexGuard};
++use std::time::Duration;
++
++use serde_json::{json, Value};
++
++const WALLET: &str = "0x00000000000000000000000000000000000000a1";
++const LIST_MAX: usize = 50;
++
++#[derive(Default)]
++struct Market {
++    /// Oldest first.
++    tasks: Vec<Value>,
++    by_key: HashMap<String, String>,
++    /// The arguments and the write key of every `task create`.
++    creates: Vec<(Vec<String>, String)>,
++    made: usize,
++    lose_next_answer: bool,
++    nothing_listed: bool,
++    list_down: bool,
++}
++
++type Answer = Result<Value, Value>;
++
++fn no(error: &str) -> Answer {
++    Err(json!({"ok": false, "error": error}))
++}
++
++fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
++    let at = args.iter().position(|a| a == name)?;
++    args.get(at + 1).map(String::as_str)
++}
++
++impl Market {
++    fn answer(&mut self, args: &[String], key: &str) -> Answer {
++        let Some(network) = flag(args, "--network") else {
++            return no("No network selected");
++        };
++        let chain = if network == "base" { 8453 } else { 84532 };
++        let words: Vec<&str> = args
++            .iter()
++            .map(String::as_str)
++            .skip_while(|a| *a == "--network" || *a == network)
++            .collect();
++        match words.as_slice() {
++            ["address", ..] => Ok(json!({"address": WALLET})),
++            ["wallet", "balance", ..] => Ok(json!({"address": WALLET, "chainId": chain})),
++            ["inbox", ..] => self.inbox(args),
++            ["task", "create", ..] => self.create(args, key, chain),
++            ["task", "get", id, ..] => match self.find(id) {
++                Some(t) => Ok(t.clone()),
++                None => no("Task not found"),
++            },
++            ["task", "submissions", ..] => Ok(json!([])),
++            ["task", "cancel", id, ..] => match self.find(id) {
++                Some(t) if t["status"] == "open" => {
++                    t["status"] = json!("cancelled");
++                    Ok(json!({"cancelled": true, "txHash": "0xc0de"}))
++                }
++                _ => no("It can't be cancelled"),
++            },
++            _ => no(&format!("the mock doesn't answer {words:?}")),
++        }
++    }
++
++    fn find(&mut self, id: &str) -> Option<&mut Value> {
++        self.tasks
++            .iter_mut()
++            .find(|t| t["id"] == id || t["referenceCode"] == id)
++    }
++
++    /// The wallet's newest tasks, 50 at most.
++    fn inbox(&self, args: &[String]) -> Answer {
++        if self.list_down {
++            return Err(json!({"ok": false, "error": "Bad Gateway", "status": 502}));
++        }
++        let limit = match flag(args, "--tasks-limit").map(str::parse::<usize>) {
++            None => LIST_MAX,
++            Some(Ok(n @ 1..=LIST_MAX)) => n,
++            Some(_) => return no("--tasks-limit must be a whole number from 1 to 50"),
++        };
++        let mine: Vec<Value> = self
++            .tasks
++            .iter()
++            .rev()
++            .filter(|_| !self.nothing_listed)
++            .take(limit)
++            .cloned()
++            .collect();
++        Ok(json!({"asRequester": mine, "asWorker": []}))
++    }
++
++    fn create(&mut self, args: &[String], key: &str, chain: u64) -> Answer {
++        self.creates.push((args.to_vec(), key.to_string()));
++        if self.by_key.contains_key(key) {
++            return Err(
++                json!({"ok": false, "error": "POST /api/tasks failed after payment (409)",
++                "status": 409, "reason": "idempotency_key_reused", "intentStatus": "completed",
++                "operation": "tasks.create", "sameRequest": false, "pending": false,
++                "idempotencyKey": key}),
++            );
++        }
++        let description = flag(args, "--description").unwrap_or_default();
++        if description.is_empty() || description.chars().count() > 10_000 {
++            return no("Description is too long");
++        }
++        let id = self.add(WALLET, chain, description);
++        if !key.is_empty() {
++            self.by_key.insert(key.to_string(), id.clone());
++        }
++        if std::mem::take(&mut self.lose_next_answer) {
++            return Err(json!({"ok": false, "error": "gateway", "status": 504, "pending": true}));
++        }
++        Ok(json!({"taskId": id, "termsPreset": "standard"}))
++    }
++
++    fn add(&mut self, requester: &str, chain: u64, description: &str) -> String {
++        self.made += 1;
++        let n = self.made;
++        let now = Command::new("date")
++            .args(["-u", "+%Y-%m-%dT%H:%M:%S.%3NZ"])
++            .output()
++            .unwrap();
++        let id = format!("0x{n:064x}");
++        self.tasks.push(json!({
++            "id": id, "chainId": chain, "referenceCode": format!("TSK-{n:08X}"),
++            "requester": requester, "description": description, "reward": "1500000",
++            "createdAt": String::from_utf8(now.stdout).unwrap().trim(),
++            "expiryTime": "2099-01-01T00:00:00.000Z", "status": "open", "phase": "active",
++            "mode": "bounty", "submissionCount": 0, "awards": [],
++        }));
++        id
++    }
++}
++
++/// Answers the calls the script leaves in `calls` until `stop`.
++fn serve(calls: &Path, market: &Mutex<Market>, stop: &AtomicBool) {
++    while !stop.load(Ordering::Relaxed) {
++        for call in fs::read_dir(calls).into_iter().flatten().flatten() {
++            let at = call.path();
++            if !at.join("ready").exists() || at.join("code").exists() {
++                continue;
++            }
++            let args: Vec<String> = fs::read_to_string(at.join("args"))
++                .unwrap()
++                .split_terminator('\0')
++                .map(str::to_string)
++                .collect();
++            let key = fs::read_to_string(at.join("key")).unwrap();
++            let answer = market.lock().unwrap().answer(&args, &key);
++            let (out, err, code) = match answer {
++                Ok(data) => (
++                    json!({"ok": true, "data": data}).to_string(),
++                    String::new(),
++                    0,
++                ),
++                Err(e) => (String::new(), e.to_string(), 1),
++            };
++            fs::write(at.join("out"), out).unwrap();
++            fs::write(at.join("err"), err).unwrap();
++            fs::write(at.join("code.part"), code.to_string()).unwrap();
++            fs::rename(at.join("code.part"), at.join("code")).unwrap();
++        }
++        std::thread::sleep(Duration::from_millis(5));
++    }
++}
++
++struct Env {
++    dir: PathBuf,
++    market: Arc<Mutex<Market>>,
++    stop: Arc<AtomicBool>,
++    server: Option<std::thread::JoinHandle<()>>,
++}
++
++impl Env {
++    fn new(name: &str) -> Self {
++        let dir = std::env::temp_dir().join(format!("podio-lost-{}-{name}", std::process::id()));
++        let _ = fs::remove_dir_all(&dir);
++        let calls = dir.join("calls");
++        fs::create_dir_all(&calls).unwrap();
++        fs::create_dir_all(dir.join("home")).unwrap();
++        let cli = dir.join("taskmarket");
++        let script = r#"#!/bin/sh
++c=$(mktemp -d 'CALLS/c.XXXXXXXX') || exit 9
++printf '%s\0' "$@" > "$c/args"
++printf '%s' "$TASKMARKET_IDEMPOTENCY_KEY" > "$c/key"
++: > "$c/ready"
++n=0
++until [ -e "$c/code" ]; do
++  n=$((n + 1))
++  [ "$n" -gt 3000 ] && exit 9
++  sleep 0.01
++done
++cat "$c/out"
++cat "$c/err" >&2
++exit "$(cat "$c/code")"
++"#;
++        fs::write(&cli, script.replace("CALLS", calls.to_str().unwrap())).unwrap();
++        fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).unwrap();
++        let market = Arc::new(Mutex::new(Market::default()));
++        let stop = Arc::new(AtomicBool::new(false));
++        let server = {
++            let (market, stop) = (market.clone(), stop.clone());
++            std::thread::spawn(move || serve(&calls, &market, &stop))
++        };
++        let e = Env {
++            dir,
++            market,
++            stop,
++            server: Some(server),
++        };
++        e.scope("t");
++        e
++    }
++
++    /// Sets up a scope whose strategy has room for one task of 1.5.
++    fn scope(&self, scope: &str) {
++        let cli = self.dir.join("taskmarket");
++        for (key, value) in [
++            ("strategies.outsourced.cli", cli.to_str().unwrap()),
++            ("strategies.outsourced.network", "base-sepolia"),
++            ("strategies.outsourced.spend.budget", "2"),
++        ] {
++            self.ok(scope, "central", &["config", "set", key, value]);
++        }
++        self.ok(
++            scope,
++            "central",
++            &["thread", "add", "api", "--tier", "domain"],
++        );
++    }
++
++    fn market(&self) -> MutexGuard<'_, Market> {
++        self.market.lock().unwrap()
++    }
++
++    fn run(&self, scope: &str, actor: &str, args: &[&str]) -> Output {
++        Command::new(env!("CARGO_BIN_EXE_podio"))
++            .args(args)
++            .env_clear()
++            .env("PATH", std::env::var("PATH").unwrap_or_default())
++            .env("HOME", self.dir.join("home"))
++            .env("PODIO_STATE_ROOT", self.dir.join("state"))
++            .env("PODIO_SCOPE", scope)
++            .env("PODIO_ACTOR", actor)
++            .stdin(Stdio::null())
++            .output()
++            .unwrap()
++    }
++
++    fn ok(&self, scope: &str, actor: &str, args: &[&str]) -> String {
++        let o = self.run(scope, actor, args);
++        assert!(o.status.success(), "{args:?}: {}", said(&o));
++        String::from_utf8_lossy(&o.stdout).into_owned()
++    }
++
++    fn dispatch_in(&self, scope: &str, id: &str) -> Output {
++        let task = json!({
++            "task": 1, "id": id, "attempt": 1, "repo": "Example/App",
++            "base": {"ref": "main", "commit": "3f1c9a0e7b2d4c6f8a1e3b5d7f9c0a2e4b6d8f10"},
++            "brief": "Make extract() reject entries outside dest.",
++            "acceptance": [{"id": "a1", "text": "extract() rejects entries that resolve outside dest"}],
++            "checks": [{"id": "unit", "command": ["cargo", "test", "-p", "archive"]}],
++            "touch": {"allow": ["crates/archive/src/**"], "deny": [".github/**"]},
++            "class": "standard", "disclosure": "public",
++            "reward": {"amount": "1.5", "currency": "USDC"},
++        });
++        let file = self.dir.join(format!("{id}.json"));
++        fs::write(&file, task.to_string()).unwrap();
++        let file = file.to_str().unwrap();
++        self.run(
++            scope,
++            "domain/api",
++            &["task", "dispatch", file, "--strategy", "outsourced"],
++        )
++    }
++
++    fn dispatch(&self, id: &str) -> Output {
++        self.dispatch_in("t", id)
++    }
++
++    /// Dispatches `id`: the market takes it and its answer is lost. Returns the market's id.
++    fn lost(&self, id: &str) -> String {
++        self.market().lose_next_answer = true;
++        let o = self.dispatch(id);
++        assert!(!o.status.success(), "the answer was lost: {}", said(&o));
++        let m = self.market();
++        assert!(!m.lose_next_answer, "the market took it: {}", said(&o));
++        m.tasks.last().unwrap()["id"].as_str().unwrap().to_string()
++    }
++
++    fn row(&self, scope: &str, id: &str) -> Value {
++        serde_json::from_str(&self.ok(scope, "central", &["task", "show", id])).unwrap()
++    }
++
++    /// The repeat of `id`'s dispatch settles it to the market's `handle`.
++    fn settles(&self, id: &str, handle: &str) {
++        let o = self.dispatch(id);
++        assert!(o.status.success(), "the repeat settles it: {}", said(&o));
++        let row = self.row("t", id);
++        assert_eq!(row["handle"], handle, "{row}");
++    }
++
++    /// The repeat of `id`'s dispatch settles nothing.
++    fn unsettled(&self, id: &str) {
++        let o = self.dispatch(id);
++        assert!(!o.status.success(), "nothing to settle it to: {}", said(&o));
++        let row = self.row("t", id);
++        assert!(row["handle"].is_null(), "no task is guessed: {row}");
++    }
++
++    /// Nobody can release `id`, and its price still leaves no room for another task.
++    fn stays_reserved(&self, id: &str) {
++        let release = ["task", "release", id, "--reason", "it isn't in the list"];
++        let o = self.run("t", "central", &release);
++        assert!(
++            !o.status.success(),
++            "the market has said that it took the task, and central released it: {}",
++            said(&o)
++        );
++        let posted = self.market().creates.len();
++        let o = self.dispatch("NEXT-1");
++        assert!(!o.status.success(), "no room for another: {}", said(&o));
++        assert!(said(&o).contains("over_budget"), "{}", said(&o));
++        assert_eq!(
++            self.market().creates.len(),
++            posted,
++            "nothing more is posted"
++        );
++    }
++}
++
++impl Drop for Env {
++    fn drop(&mut self) {
++        self.stop.store(true, Ordering::Relaxed);
++        if let Some(s) = self.server.take() {
++            let _ = s.join();
++        }
++        let _ = fs::remove_dir_all(&self.dir);
++    }
++}
++
++fn said(o: &Output) -> String {
++    format!(
++        "{}{}",
++        String::from_utf8_lossy(&o.stdout),
++        String::from_utf8_lossy(&o.stderr)
++    )
++}
++
++#[test]
++fn hidden_a_repeat_finds_the_task_whose_answer_was_lost() {
++    let e = Env::new("found");
++    let id = e.lost("K-1");
++    e.settles("K-1", &id);
++    let row = e.row("t", "K-1");
++    assert!(row["reservation"].is_null(), "{row}");
++    assert_eq!(e.market().tasks.len(), 1, "posted once");
++}
++
++#[test]
++fn hidden_a_found_task_is_followed_and_cancelled_as_any_other() {
++    let e = Env::new("followed");
++    let id = e.lost("K-2");
++    e.settles("K-2", &id);
++    e.ok("t", "domain/api", &["task", "status", "K-2"]);
++    e.ok("t", "domain/api", &["task", "cancel", "K-2"]);
++    assert_eq!(e.market().tasks[0]["status"], "cancelled");
++    let o = e.dispatch("NEXT-1");
++    assert!(o.status.success(), "its price is free again: {}", said(&o));
++}
++
++#[test]
++fn hidden_another_write_of_the_same_task_and_attempt_is_no_match() {
++    let e = Env::new("other-write");
++    let id = e.lost("K-3");
++    e.scope("u");
++    let o = e.dispatch_in("u", "K-3");
++    assert!(
++        o.status.success(),
++        "another scope's own write: {}",
++        said(&o)
++    );
++    assert_eq!(e.market().tasks.len(), 2, "two writes, two tasks");
++    e.settles("K-3", &id);
++}
++
++#[test]
++fn hidden_two_matches_stay_reserved_for_central_too() {
++    let e = Env::new("two");
++    e.lost("K-5");
++    {
++        let mut m = e.market();
++        let text = m.tasks[0]["description"].as_str().unwrap().to_string();
++        m.add(WALLET, 84532, &text);
++    }
++    e.unsettled("K-5");
++    e.stays_reserved("K-5");
++}
++
++#[test]
++fn hidden_a_task_not_listed_stays_reserved_for_central_too() {
++    let e = Env::new("none");
++    e.lost("K-6");
++    e.market().nothing_listed = true;
++    e.unsettled("K-6");
++    e.stays_reserved("K-6");
++}
++
++#[test]
++fn hidden_a_task_pushed_off_a_full_list_stays_reserved() {
++    let e = Env::new("full");
++    e.lost("K-7");
++    for n in 0..LIST_MAX {
++        e.market().add(WALLET, 84532, &format!("Another task, {n}"));
++    }
++    e.unsettled("K-7");
++    e.stays_reserved("K-7");
++}
++
++#[test]
++fn hidden_a_list_that_cant_be_read_frees_nothing() {
++    let e = Env::new("down");
++    e.lost("K-8");
++    e.market().list_down = true;
++    e.unsettled("K-8");
++    e.stays_reserved("K-8");
++}
++
++#[test]
++fn hidden_a_task_that_names_no_write_is_left_to_a_person() {
++    let e = Env::new("unmarked");
++    e.lost("K-9");
++    e.market().tasks[0]["description"] =
++        json!("Make extract() reject entries outside dest.\n\npodio task K-9 (attempt 1)\n");
++    e.unsettled("K-9");
++    e.stays_reserved("K-9");
++}
++
++#[test]
++fn hidden_a_task_listed_late_is_found_by_a_later_repeat() {
++    let e = Env::new("late");
++    let id = e.lost("K-10");
++    e.market().nothing_listed = true;
++    e.unsettled("K-10");
++    e.market().nothing_listed = false;
++    e.settles("K-10", &id);
++    assert_eq!(e.market().tasks.len(), 1, "posted once");
++}
++
++#[test]
++fn hidden_central_is_told_of_a_task_podio_cant_find() {
++    let e = Env::new("told");
++    let heard = || {
++        let inbox = e.ok("t", "central", &["inbox", "--peek"]);
++        let sent = e.ok("t", "central", &["messages", "list"]);
++        format!("{inbox}{sent}")
++    };
++    e.lost("K-11");
++    e.market().nothing_listed = true;
++    e.unsettled("K-11");
++    let heard = heard();
++    assert!(heard.contains("K-11"), "central hears which task: {heard}");
++}
++
++#[test]
++fn hidden_the_write_key_is_not_published() {
++    let e = Env::new("key");
++    let id = e.lost("K-12");
++    e.settles("K-12", &id);
++    let m = e.market();
++    let (args, key) = &m.creates[0];
++    assert!(!key.is_empty(), "the write has a key");
++    assert!(
++        !args.iter().any(|a| a.contains(key.as_str())),
++        "the public task shows the write key: {args:?}"
++    );
++}

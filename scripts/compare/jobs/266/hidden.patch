@@ -1,0 +1,527 @@
+diff --git a/crates/podio-cli/tests/serve.rs b/crates/podio-cli/tests/serve.rs
+index f7a30486..319aa521 100644
+--- a/crates/podio-cli/tests/serve.rs
++++ b/crates/podio-cli/tests/serve.rs
+@@ -11438,3 +11438,522 @@ fn commands_print_a_title_stored_with_line_breaks_on_one_line() {
+         assert_eq!(forged.count(), 0, "{args:?}: {text}");
+     }
+ }
++
++const HIDDEN_ENV: [(&str, &str); 2] =
++    [("PODIO_MERGE_WATCH_EVERY", "1"), ("PODIO_RETRY_EVERY", "1")];
++
++/// A scope with central's thread and the owner's, and PR 7 open on GitHub.
++fn hidden_env() -> Env {
++    let e = Env::new();
++    e.thread("central", "central", "here");
++    e.thread("api", "domain", "here");
++    github_pr(&e, HEAD, "APPROVED", false);
++    e
++}
++
++/// What podio keeps for a tap on PR `n`, given `hours` ago.
++fn hidden_kept(n: u64, hours: u32) -> Value {
++    json!({"by": ME, "head": HEAD, "approved_at": utc_ago(hours), "at": utc_ago(hours),
++        "via": "watch", "url": format!("https://github.com/o/r/pull/{n}"), "class": "standard",
++        "clears": []})
++}
++
++/// Writes GitHub's view of PR `n`: PR 7's with `fields` changed.
++fn hidden_pr(e: &Env, n: u64, fields: &Value) {
++    let seven = fs::read_to_string(e.dir.join("gh/pr.json")).unwrap();
++    let mut pr: Value = serde_json::from_str(&seven).unwrap();
++    pr["url"] = json!(format!("https://github.com/o/r/pull/{n}"));
++    for (k, v) in fields.as_object().unwrap() {
++        pr[k] = v.clone();
++    }
++    fs::write(e.dir.join(format!("gh/pr-{n}.json")), pr.to_string()).unwrap();
++}
++
++/// The texts about PR `n` that arrived in `to`'s thread.
++fn hidden_got(e: &Env, to: &str, n: u64) -> Vec<String> {
++    let pr = format!("/pull/{n}");
++    e.messages()
++        .iter()
++        .filter(|m| m["to"] == to && m["delivered"] == true)
++        .map(|m| m["text"].as_str().unwrap_or_default().to_string())
++        .filter(|t| t.contains(&pr))
++        .collect()
++}
++
++fn hidden_both_got(e: &Env, n: u64, times: usize) -> bool {
++    ["api", "central"]
++        .iter()
++        .all(|to| hidden_got(e, to, n).len() >= times)
++}
++
++fn hidden_counts(e: &Env, n: u64) -> (usize, usize) {
++    (
++        hidden_got(e, "api", n).len(),
++        hidden_got(e, "central", n).len(),
++    )
++}
++
++#[test]
++fn hidden_a_check_still_red_after_approval_tells_the_owner_and_central() {
++    let e = hidden_env();
++    fs::write(
++        e.dir.join("gh/checks.json"),
++        json!([{"name": "unit-suite", "state": "FAILURE", "bucket": "fail",
++            "startedAt": "2026-12-10T00:00:00Z"}])
++        .to_string(),
++    )
++    .unwrap();
++    let mut kept = hidden_kept(7, 1);
++    for k in ["reran", "late", "unblocked"] {
++        kept[k] = json!(utc_ago(1));
++    }
++    let id = merge_todo(&e, 7, HEAD, "standard", &json!({"awaiting": kept}));
++    let _s = e.serve_with(Stdio::inherit(), &HIDDEN_ENV);
++    assert!(
++        eventually(|| todo_of(&e, id)["merge"]["awaiting"]["failed"].is_string()),
++        "{}",
++        todo_of(&e, id)
++    );
++    assert!(
++        eventually(|| hidden_both_got(&e, 7, 1)),
++        "{:?}",
++        e.messages()
++    );
++    for to in ["api", "central"] {
++        let got = hidden_got(&e, to, 7);
++        assert!(
++            got.iter().any(|t| t.contains("unit-suite")),
++            "{to}: {got:?}"
++        );
++        assert!(
++            e.t3_log().contains(&format!("thread send t-{to} -")),
++            "{to}"
++        );
++    }
++}
++
++#[test]
++fn hidden_a_failure_is_told_once_whatever_serves_the_page() {
++    let e = hidden_env();
++    let conflicts = json!({"mergeable": "CONFLICTING"});
++    for n in [7, 8, 9] {
++        hidden_pr(&e, n, &conflicts);
++    }
++    merge_todo(
++        &e,
++        7,
++        HEAD,
++        "standard",
++        &json!({"awaiting": hidden_kept(7, 0)}),
++    );
++    {
++        let _one = e.serve_with(Stdio::inherit(), &HIDDEN_ENV);
++        let _two = e.serve_with(Stdio::inherit(), &HIDDEN_ENV);
++        assert!(
++            eventually(|| hidden_both_got(&e, 7, 1)),
++            "{:?}",
++            e.messages()
++        );
++        // A later card that is told of shows that the page went on looking meanwhile.
++        merge_todo(
++            &e,
++            8,
++            HEAD,
++            "standard",
++            &json!({"awaiting": hidden_kept(8, 0)}),
++        );
++        assert!(
++            eventually(|| hidden_both_got(&e, 8, 1)),
++            "{:?}",
++            e.messages()
++        );
++    }
++    let _again = e.serve_with(Stdio::inherit(), &HIDDEN_ENV);
++    merge_todo(
++        &e,
++        9,
++        HEAD,
++        "standard",
++        &json!({"awaiting": hidden_kept(9, 0)}),
++    );
++    assert!(
++        eventually(|| hidden_both_got(&e, 9, 1)),
++        "{:?}",
++        e.messages()
++    );
++    for n in [7, 8] {
++        assert_eq!(hidden_counts(&e, n), (1, 1), "PR {n}: {:?}", e.messages());
++    }
++}
++
++/// An approval GitHub refuses to merge for a reason podio keeps trying on, given too long ago.
++fn hidden_refused(e: &Env) -> i64 {
++    let mut kept = hidden_kept(7, 4);
++    for k in ["late", "unblocked"] {
++        kept[k] = json!(utc_ago(4));
++    }
++    limit(
++        e,
++        "pr+merge",
++        "the base branch policy prohibits the merge",
++        "",
++    );
++    merge_todo(e, 7, HEAD, "standard", &json!({"awaiting": kept}))
++}
++
++#[test]
++fn hidden_a_failure_that_repeats_is_not_told_again() {
++    let e = hidden_env();
++    hidden_refused(&e);
++    let _s = e.serve_with(Stdio::inherit(), &HIDDEN_ENV);
++    assert!(
++        eventually(|| hidden_both_got(&e, 7, 1)),
++        "{:?}",
++        e.messages()
++    );
++    let tries = || e.gh_calls().matches(&format!("pr merge {PR7}")).count();
++    let before = tries();
++    assert!(eventually(|| tries() >= before + 3), "{}", e.gh_calls());
++    assert_eq!(hidden_counts(&e, 7), (1, 1), "{:?}", e.messages());
++}
++
++#[test]
++fn hidden_another_failure_of_the_same_approval_is_told_too() {
++    let e = hidden_env();
++    let id = hidden_refused(&e);
++    let _s = e.serve_with(Stdio::inherit(), &HIDDEN_ENV);
++    assert!(
++        eventually(|| hidden_both_got(&e, 7, 1)),
++        "{:?}",
++        e.messages()
++    );
++    let aw = || todo_of(&e, id)["merge"]["awaiting"].clone();
++    e.ok(
++        "central",
++        &["pr", "hold", PR7, "--until", "2999-01-01T00:00:00Z"],
++    );
++    assert!(eventually(|| aw()["held"].is_array()), "{}", aw());
++    hidden_pr(&e, 7, &json!({"mergeable": "CONFLICTING"}));
++    e.ok("central", &["pr", "hold", PR7, "--clear"]);
++    let conflict = |t: &String| t.to_lowercase().contains("conflict");
++    let told = |to: &str| hidden_got(&e, to, 7).iter().any(conflict);
++    assert!(
++        eventually(|| told("api") && told("central")),
++        "{}: {:?}",
++        aw(),
++        e.messages()
++    );
++}
++
++#[test]
++fn hidden_a_second_tap_that_fails_the_same_way_is_told_too() {
++    let e = hidden_env();
++    let conflicts = json!({"mergeable": "CONFLICTING"});
++    hidden_pr(&e, 7, &conflicts);
++    let id = merge_todo(
++        &e,
++        7,
++        HEAD,
++        "standard",
++        &json!({"awaiting": hidden_kept(7, 0)}),
++    );
++    let (s, mut a) = signed_in_with(&e, &HIDDEN_ENV);
++    assert!(
++        eventually(|| hidden_both_got(&e, 7, 1)),
++        "{:?}",
++        e.messages()
++    );
++    fs::write(
++        e.dir.join("gh/checks.json"),
++        json!([{"name": "ci", "state": "IN_PROGRESS", "bucket": "pending",
++            "startedAt": "2026-12-10T00:00:00Z"}])
++        .to_string(),
++    )
++    .unwrap();
++    hidden_pr(&e, 7, &json!({"reviewDecision": "REVIEW_REQUIRED"}));
++    checked_card(&s, &format!("todo:{id}"));
++    let mut last = String::new();
++    let tapped = (0..20).any(|_| {
++        let card = s.card_id(&format!("todo:{id}"));
++        let body = json!({"todo": id.to_string(), "head": HEAD, "card": card});
++        let r = s.post("/approve-merge", s.step_up(&mut a, "/approve-merge", &body));
++        last = r.text;
++        r.status == 202
++    });
++    assert!(tapped, "{last}");
++    hidden_pr(&e, 7, &conflicts);
++    assert!(
++        eventually(|| hidden_both_got(&e, 7, 2)),
++        "{}: {:?}",
++        todo_of(&e, id),
++        e.messages()
++    );
++}
++
++/// What central was told of a failed approval, in its thread or its inbox, without the numbers.
++fn hidden_central_heard(e: &Env) -> Vec<String> {
++    let inbox = e.state().list(Collection::Inbox).to_vec();
++    e.messages()
++        .into_iter()
++        .filter(|m| m["to"] == "central")
++        .chain(inbox)
++        .map(|m| {
++            let text = m["text"].as_str().unwrap_or_default();
++            text.chars().filter(|c| !c.is_ascii_digit()).collect()
++        })
++        .collect()
++}
++
++#[test]
++fn hidden_central_learns_that_the_owner_was_not_reached() {
++    let failing = |lost: bool| {
++        let e = hidden_env();
++        hidden_pr(&e, 7, &json!({"mergeable": "CONFLICTING"}));
++        e.fail("t3-t-api", lost);
++        merge_todo(
++            &e,
++            7,
++            HEAD,
++            "standard",
++            &json!({"awaiting": hidden_kept(7, 0)}),
++        );
++        e
++    };
++    let fine = failing(false);
++    let _f = fine.serve_with(Stdio::inherit(), &HIDDEN_ENV);
++    assert!(
++        eventually(|| hidden_both_got(&fine, 7, 1)),
++        "{:?}",
++        fine.messages()
++    );
++    let usual = hidden_central_heard(&fine);
++
++    let e = failing(true);
++    let _s = e.serve_with(Stdio::inherit(), &HIDDEN_ENV);
++    assert!(
++        eventually(|| !hidden_got(&e, "central", 7).is_empty()),
++        "{:?}",
++        e.messages()
++    );
++    assert!(
++        eventually(|| hidden_central_heard(&e).iter().any(|t| !usual.contains(t))),
++        "central is told the same as when the owner got it: {:?}",
++        hidden_central_heard(&e)
++    );
++}
++
++#[test]
++fn hidden_a_central_that_cant_be_reached_has_it_in_its_inbox() {
++    let e = hidden_env();
++    hidden_pr(&e, 7, &json!({"mergeable": "CONFLICTING"}));
++    e.fail("t3-t-central", true);
++    merge_todo(
++        &e,
++        7,
++        HEAD,
++        "standard",
++        &json!({"awaiting": hidden_kept(7, 0)}),
++    );
++    let _s = e.serve_with(Stdio::inherit(), &HIDDEN_ENV);
++    let noted = || {
++        let st = e.state();
++        let inbox = st.list(Collection::Inbox);
++        inbox.iter().any(|i| i.to_string().contains("/pull/7"))
++    };
++    assert!(eventually(noted), "{:?}", e.messages());
++}
++
++#[test]
++fn hidden_a_central_that_owns_the_task_hears_once() {
++    let e = hidden_env();
++    for n in [7, 8] {
++        hidden_pr(&e, n, &json!({"mergeable": "CONFLICTING"}));
++        let id = merge_todo(
++            &e,
++            n,
++            HEAD,
++            "standard",
++            &json!({"awaiting": hidden_kept(n, 0)}),
++        );
++        set_todo_fields(&e, id, &json!({"owner": "central"}));
++    }
++    let _s = e.serve_with(Stdio::inherit(), &HIDDEN_ENV);
++    let got = |n: u64| hidden_got(&e, "central", n).len();
++    assert!(
++        eventually(|| got(7) > 0 && got(8) > 0),
++        "{:?}",
++        e.messages()
++    );
++    assert_eq!(got(7), 1, "{:?}", e.messages());
++}
++
++#[test]
++fn hidden_a_task_nobody_owns_still_reaches_central() {
++    let e = hidden_env();
++    hidden_pr(&e, 7, &json!({"mergeable": "CONFLICTING"}));
++    let id = merge_todo(
++        &e,
++        7,
++        HEAD,
++        "standard",
++        &json!({"awaiting": hidden_kept(7, 0)}),
++    );
++    set_todo_fields(&e, id, &json!({"domain": null}));
++    let _s = e.serve_with(Stdio::inherit(), &HIDDEN_ENV);
++    assert!(
++        eventually(|| !hidden_got(&e, "central", 7).is_empty()),
++        "{:?}",
++        e.messages()
++    );
++}
++
++#[test]
++fn hidden_a_central_never_woken_has_it_in_its_inbox() {
++    let e = hidden_env();
++    hidden_pr(&e, 7, &json!({"mergeable": "CONFLICTING"}));
++    e.edit(|st| {
++        st.meta.insert("central_wake".into(), json!("never"));
++    });
++    merge_todo(
++        &e,
++        7,
++        HEAD,
++        "standard",
++        &json!({"awaiting": hidden_kept(7, 0)}),
++    );
++    let _s = e.serve_with(Stdio::inherit(), &HIDDEN_ENV);
++    let noted = || {
++        let st = e.state();
++        let inbox = st.list(Collection::Inbox);
++        inbox.iter().any(|i| i.to_string().contains("/pull/7"))
++    };
++    assert!(
++        eventually(|| noted() && !hidden_got(&e, "api", 7).is_empty()),
++        "{:?}",
++        e.messages()
++    );
++    assert!(!e.t3_log().contains("t-central"), "{}", e.t3_log());
++}
++
++#[test]
++fn hidden_a_pr_the_merge_queue_drops_tells_central_too() {
++    let e = hidden_env();
++    let id = merge_todo(
++        &e,
++        7,
++        HEAD,
++        "standard",
++        &json!({"queued": hidden_kept(7, 0)}),
++    );
++    let _s = e.serve_with(Stdio::inherit(), &HIDDEN_ENV);
++    assert!(eventually(|| todo_of(&e, id)["merge"]["queued"].is_null()));
++    assert!(
++        eventually(|| hidden_both_got(&e, 7, 1)),
++        "{:?}",
++        e.messages()
++    );
++}
++
++#[test]
++fn hidden_an_auto_merge_github_turned_off_tells_the_owner_and_central() {
++    let e = hidden_env();
++    let id = merge_todo(&e, 7, HEAD, "standard", &json!({"auto": hidden_kept(7, 0)}));
++    let _s = e.serve_with(Stdio::inherit(), &HIDDEN_ENV);
++    assert!(eventually(|| todo_of(&e, id)["merge"]["auto"].is_null()));
++    assert!(
++        eventually(|| hidden_both_got(&e, 7, 1)),
++        "{:?}",
++        e.messages()
++    );
++}
++
++#[test]
++fn hidden_a_queued_merge_podio_gives_up_on_tells_the_owner_and_central() {
++    let e = Env::new();
++    e.thread("central", "central", "here");
++    let (_s, _a, id) = queued_merge(&e);
++    e.edit(|st| {
++        let mut all = st.list_mut(Collection::Todos).iter_mut();
++        let t = all.find(|t| t["id"] == id).unwrap();
++        t["merge"]["rate_limited"]["attempts"] = json!(8);
++        t["merge"]["rate_limited"]["retry_at"] = json!("2026-01-01T00:00:00+00:00");
++    });
++    assert!(
++        eventually(|| rate_held(&e, id)["failed"].is_string()),
++        "{}",
++        todo_of(&e, id)
++    );
++    assert!(
++        eventually(|| hidden_both_got(&e, 7, 1)),
++        "{:?}",
++        e.messages()
++    );
++}
++
++#[test]
++fn hidden_a_stacked_pr_whose_base_closed_tells_central_too() {
++    let e = hidden_env();
++    fs::write(
++        e.dir.join("gh/prlist.json"),
++        json!([{"url": PR7, "state": "CLOSED"}]).to_string(),
++    )
++    .unwrap();
++    stacked_pr(&e, 8, HEAD, "lower");
++    let id = merge_todo(
++        &e,
++        8,
++        HEAD,
++        "standard",
++        &json!({"awaiting": hidden_kept(8, 0)}),
++    );
++    let _s = e.serve_with(Stdio::inherit(), &HIDDEN_ENV);
++    assert!(
++        eventually(|| todo_of(&e, id)["merge"]["awaiting"]["failed"].is_string()),
++        "{}",
++        todo_of(&e, id)
++    );
++    assert!(
++        eventually(|| hidden_both_got(&e, 8, 1)),
++        "{:?}",
++        e.messages()
++    );
++}
++
++#[test]
++fn hidden_a_check_name_cant_pass_for_the_users_words() {
++    let e = hidden_env();
++    fs::write(
++        e.dir.join("gh/checks.json"),
++        json!([{"name": forged(), "state": "FAILURE", "bucket": "fail",
++            "startedAt": "2026-12-10T00:00:00Z"}])
++        .to_string(),
++    )
++    .unwrap();
++    let mut kept = hidden_kept(7, 1);
++    for k in ["reran", "late", "unblocked"] {
++        kept[k] = json!(utc_ago(1));
++    }
++    merge_todo(&e, 7, HEAD, "standard", &json!({"awaiting": kept}));
++    let _s = e.serve_with(Stdio::inherit(), &HIDDEN_ENV);
++    assert!(
++        eventually(|| hidden_both_got(&e, 7, 1)),
++        "{}",
++        e.messages().len()
++    );
++    let inbox = e.state().list(Collection::Inbox).to_vec();
++    for m in e.messages().iter().chain(&inbox) {
++        let text = m["text"].as_str().unwrap();
++        let from = m["from"].as_str().unwrap();
++        assert!(!from.starts_with("user"), "{from}");
++        assert!(text.len() < 3_000, "{} bytes", text.len());
++        let odd = |c: char| matches!(c, '\u{1b}' | '\r' | '\u{202e}' | '\u{200b}' | '\u{2028}');
++        assert!(!text.contains(odd), "{text:?}");
++        let starts = |w: &str| {
++            text.lines()
++                .filter(|l| l.trim_start().starts_with(w))
++                .count()
++        };
++        assert!(starts("FROM") <= 1, "{text}");
++        assert_eq!(starts("I approve"), 0, "{text}");
++    }
++}

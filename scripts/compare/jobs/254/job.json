@@ -1,0 +1,82 @@
+{
+  "pr": 254,
+  "start": "fe4573b90c69678785dbc7d3f1c34d81ad9dcd9d",
+  "merged": "a99042cdad2aab01d7de7f8ccb09045072b59ca2",
+  "tests": [
+    {
+      "name": "hidden_a_cancelled_run_behind_a_green_one_is_re_run",
+      "target": "serve",
+      "checks": "A cancelled run that a green run of the same check replaced is re-run on a blocked, approved PR."
+    },
+    {
+      "name": "hidden_a_failed_run_behind_a_green_one_is_re_run",
+      "target": "serve",
+      "checks": "A failed run that a green run of the same check replaced is re-run too."
+    },
+    {
+      "name": "hidden_a_replaced_run_is_re_run_on_a_pr_github_is_set_to_merge",
+      "target": "serve",
+      "checks": "The same happens on a PR already handed to GitHub's auto-merge."
+    },
+    {
+      "name": "hidden_every_replaced_run_is_re_run_and_no_green_one",
+      "target": "serve",
+      "checks": "With several checks affected, each replaced run is re-run and no green run is."
+    },
+    {
+      "name": "hidden_a_replaced_run_is_re_run_only_once",
+      "target": "serve",
+      "checks": "A replaced run is re-run once, not again on later passes of the watch."
+    },
+    {
+      "name": "hidden_nothing_is_re_run_while_a_check_still_runs",
+      "target": "serve",
+      "checks": "Nothing is re-run on a PR that still has a check running."
+    },
+    {
+      "name": "hidden_an_approved_pr_stuck_over_20_minutes_tells_its_owner",
+      "target": "serve",
+      "checks": "The owner is told of a PR still unmerged more than 20 minutes after its approval."
+    },
+    {
+      "name": "hidden_a_stuck_pr_github_is_set_to_merge_tells_its_owner",
+      "target": "serve",
+      "checks": "The owner is told of a PR stuck in GitHub's auto-merge or merge queue."
+    },
+    {
+      "name": "hidden_the_owner_is_told_which_check_a_stuck_pr_waits_on",
+      "target": "serve",
+      "checks": "The message to the owner names the check the PR waits on."
+    },
+    {
+      "name": "hidden_the_owner_is_told_when_every_check_podio_sees_is_green",
+      "target": "serve",
+      "checks": "The owner is told of a blocked PR even when every check podio sees is green."
+    },
+    {
+      "name": "hidden_the_owner_is_not_told_before_20_minutes",
+      "target": "serve",
+      "checks": "The owner isn't told before 20 minutes have passed."
+    },
+    {
+      "name": "hidden_the_owner_is_told_only_once",
+      "target": "serve",
+      "checks": "The owner is told once, not again on later passes of the watch."
+    },
+    {
+      "name": "hidden_a_pr_waiting_out_a_hold_or_an_order_is_not_stuck",
+      "target": "serve",
+      "checks": "Nobody is told of a PR that waits out a hold or an order."
+    },
+    {
+      "name": "hidden_the_20_minutes_start_again_when_a_hold_ends",
+      "target": "serve",
+      "checks": "The 20 minutes start again when a hold ends."
+    },
+    {
+      "name": "hidden_a_pr_stacked_on_another_is_not_stuck",
+      "target": "serve",
+      "checks": "Nobody is told of a PR stacked on another one."
+    }
+  ]
+}

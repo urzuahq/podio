@@ -94,7 +94,7 @@ The practice jobs are drawn as the five were, from the eighteen pull requests of
 - **Agents see their own budget.** Claude Code tells each agent what is left of its limit. In both arms that is what is left of the run's $10 when the agent starts.
 - **Two hours for each run.** A run that reaches either limit is stopped and graded as it stands.
 - **At most two runs at a time,** so that they don't stop other work.
-- **No run starts from 70% of the account's five-hour limit or of its weekly one,** practice included, for the same reason. The service tells the share only with an answer, so a run finds out with its first one, is stopped there and is started again after that limit resets. What such a start cost counts in the total and not in the run; for the plan it is a little more, since two agents begin. A share that is told only after an agent's second answer stops nothing, and a run that began below 70% goes on.
+- **No run starts from 70% of the account's five-hour limit or of its weekly one,** practice included, for the same reason. The service tells the share only with an answer, so a run finds out with its first one, is stopped there and is started again after that limit resets. What such a start cost counts in the total and not in the run; for the plan it is a little more, since two agents begin. A share that is told only after an agent's second answer stops nothing, nor does one the service doesn't name, and a run that began below 70% goes on.
 - **The runner is proven first,** on a job that isn't among the thirteen: with a low limit it has to stop four agents that work at the same time, a run that takes too long and an agent that crashes, and its sum has to agree with what Claude Code reports. That an agent can't read podio's history, its store, earlier sessions or another checkout on that machine, and can't reach the network, is shown by fixed commands in its box and by tests that run the real Claude Code against a stand-in for the service. No real agent was set to look for a way out: the model's safeguard refuses that as an attack. The proof may use $10 altogether, held by the runner itself and by a limit on each agent it starts, and what it used is published. The maintainer is asked for the spending cap only after that.
 - **The total is held as well.** The runner adds up everything: every run, the partial ones that are started again, the answers in progress at a stop, the proof, the practice and any other trial after it. It starts no run that could take the sum past the maintainer's cap, and stops all agents when the sum reaches it. A run that the cap stops, or that no longer starts because of it, is no result: a job without six complete runs gets no verdict and is published as that.
 
@@ -165,8 +165,37 @@ In this order:
 2. The runner is proven (done), and the last rules are merged, which draws the three practice jobs (done).
 3. The maintainer sets the spending cap.
 4. Each frozen by a commit: the version of Claude Code; the briefs of the practice jobs and of the five; their hidden tests, with proof that they fail before and pass after; the first words of the plan and of the single agent's prompt.
+   Done on 2 January 2027: [what was frozen](#what-was-frozen).
 5. The practice, three tries for each arm, with a commit for every change to those words.
 6. Both texts are checked for hints and frozen by a commit, and so are the seed and the order of the thirty runs.
+
+## What was frozen
+
+Everything is in [scripts/compare](../../scripts/compare/README.md).
+
+- **Claude Code 2.1.358,** as a copy whose SHA-256 is in `arms/claude.json`. No run starts with another.
+- **Eight briefs.** One agent for each job wrote the brief and the hidden tests. Then a fresh agent that got the brief, the merged change and the reviews named 29 hints in seven of them, seven clear and the others slight. All were taken out or reworded but one: that the 20 minutes start again after a hold (#254), which doesn't follow from the rest of the brief and which that agent advised to keep.
+- **115 hidden tests.** Each fails on the starting commit and passed five times in a row on the merged one, in the box the agents work in (`proof.json`). For #242 that took a second proof: in the first, two tests failed in one of five rounds, for a reason that wasn't kept. They then passed 36 rounds in a row. Since a run is graded once, what the tests print is kept with every run from here on.
+- **The first words of both arms,** `arms/*.md`, by an agent that read the section on the two arms and the brief of #254. Asked what else it had in front of it, it named this checkout's path, one-line descriptions of its tools and skills, some of which mention podio, and a message that refused it a command. It had no commits, project notes or code. That section names the three practice jobs by number and says that reviews found faults in three jobs, and not which.
+
+| Job | Hidden tests | Of faults that reviews found | Asked for in the brief and not tested |
+|---|---|---|---|
+| #254, practice | 15 | 2 | the spec |
+| #251, practice | 14 | 0 | what the page shows, but for one button's words; the spec |
+| #242, practice | 16 | 0 | the setup's texts and progress, the passkey list, the offer to remove an older one; the spec |
+| #266 | 15 | 3 | the spec |
+| #290 | 16 | 6 | the spec, the config keys' descriptions |
+| #292 | 11 | 1 | what the refusal says, the spec |
+| #268 | 14 | 0 | that an offered reply is marked as an agent's words; the spec |
+| #283 | 14 | 1 | |
+
+A fault that reviews found is left out where the merged change still has it, where a program can't check it from outside, or where the brief asks for nothing it breaks: saying so in the brief would have been the hint.
+
+**Which existing tests count,** by one rule for every job, written before any list was made: a test that passes five times out of five on the start and on the merged change. One that fails at least once in those ten gets a second set, five times on each, on a quiet machine with only such tests running, and counts when all ten pass. In a grade, an existing test is broken when it fails among the others and again on its own. They always run six at a time.
+
+Three of the start's own tests don't count for #268: they want a picked reply bare in central's inbox, where its brief wants it in quotes. `job.json` names them.
+
+What the page shows isn't tested, since the box has no browser. Some tests lean on how things are at the start: those of #266 put a kept approval in the store as it is written there, and one of #242 answers only GitHub calls made with `curl`, as the code does now. A solution that changes either would fail them, in both arms alike.
 
 ## Changes after the first run
 

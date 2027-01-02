@@ -1,0 +1,62 @@
+{
+  "pr": 292,
+  "start": "b2d1fb7cb2a0ec8c1cdf45470e63eb66f24d7127",
+  "merged": "75dfa99c2a1b9fd65af0d33ea11b29351828062b",
+  "tests": [
+    {
+      "name": "hidden_a_repeat_finds_the_task_whose_answer_was_lost",
+      "target": "hidden_292",
+      "checks": "The repeated dispatch records the id of the task the market already has, ends the reservation and posts no second task."
+    },
+    {
+      "name": "hidden_a_found_task_is_followed_and_cancelled_as_any_other",
+      "target": "hidden_292",
+      "checks": "A task found this way answers status and can be cancelled, which frees its price."
+    },
+    {
+      "name": "hidden_another_write_of_the_same_task_and_attempt_is_no_match",
+      "target": "hidden_292",
+      "checks": "Two scopes post the same task and attempt from one wallet, and each settles to its own."
+    },
+    {
+      "name": "hidden_two_matches_stay_reserved_for_central_too",
+      "target": "hidden_292",
+      "checks": "With two matches nothing is recorded, central can't release the price, and no other task takes its room."
+    },
+    {
+      "name": "hidden_a_task_not_listed_stays_reserved_for_central_too",
+      "target": "hidden_292",
+      "checks": "With no match nothing is recorded, central can't release the price, and no other task takes its room."
+    },
+    {
+      "name": "hidden_a_task_pushed_off_a_full_list_stays_reserved",
+      "target": "hidden_292",
+      "checks": "A task that 50 newer ones pushed off the list stays reserved, and central can't release it."
+    },
+    {
+      "name": "hidden_a_list_that_cant_be_read_frees_nothing",
+      "target": "hidden_292",
+      "checks": "When the wallet's tasks can't be read, the price stays reserved and central can't release it."
+    },
+    {
+      "name": "hidden_a_task_that_names_no_write_is_left_to_a_person",
+      "target": "hidden_292",
+      "checks": "A listed task with podio's task id and attempt but no write isn't matched, and its price stays reserved."
+    },
+    {
+      "name": "hidden_a_task_listed_late_is_found_by_a_later_repeat",
+      "target": "hidden_292",
+      "checks": "A task missing from the list at one repeat is settled by a later one, and is posted once."
+    },
+    {
+      "name": "hidden_central_is_told_of_a_task_podio_cant_find",
+      "target": "hidden_292",
+      "checks": "Central gets a message that names the task podio can't find."
+    },
+    {
+      "name": "hidden_the_write_key_is_not_published",
+      "target": "hidden_292",
+      "checks": "The task is found again although the write key doesn't stand in what was posted."
+    }
+  ]
+}
