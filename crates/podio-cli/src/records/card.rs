@@ -17,7 +17,7 @@ use super::github::{
     config_label, config_paths, gh_read, page_section, repo_config_found, run_bounded_input,
     yaml11_bool,
 };
-use crate::proof::{git, origin_repo, repo_arg, tool_env};
+use crate::proof::{git, git_bare, no_repo_code, origin_repo, repo_arg, tool_env};
 
 /// The largest patch an Apply card holds; the page refuses anything bigger.
 const APPLY_MAX: usize = 64 * 1024;
@@ -1198,14 +1198,13 @@ impl Drop for Worktree<'_> {
             let _ = std::fs::remove_file(&link);
         }
         let dir = shown(&self.dir);
-        let _ = git(
+        let _ = git_bare(
             self.repo,
             &["worktree", "remove", "--force", &dir],
-            &[],
             GIT_TIMEOUT,
         );
         let _ = std::fs::remove_dir_all(&self.dir);
-        let _ = git(self.repo, &["worktree", "prune"], &[], GIT_TIMEOUT);
+        let _ = git_bare(self.repo, &["worktree", "prune"], GIT_TIMEOUT);
     }
 }
 
@@ -1238,16 +1237,16 @@ fn any_outside(root: &Path, files: &[String]) -> Option<String> {
     files.iter().find_map(|f| outside(root, f))
 }
 
-/// A staged path the patch didn't name, or a symlink or submodule, else None.
-fn staged_problem(wt: &Path, files: &[String]) -> Option<String> {
-    let (ok, so, err) = git(
+/// The tree staged in `wt`. Refused when a staged path isn't one of `files`, or is a symlink or
+/// submodule.
+pub(crate) fn staged_tree(wt: &Path, files: &[String]) -> Result<String, String> {
+    let (ok, so, err) = git_bare(
         wt,
         &["diff", "--cached", "--raw", "-z", "--no-renames"],
-        &[],
         GIT_TIMEOUT,
     );
     if !ok {
-        return Some(format!("can't read the staged change: {err}"));
+        return Err(format!("can't read the staged change: {err}"));
     }
     let fields: Vec<&str> = so.split('\0').collect();
     for pair in fields.chunks(2) {
@@ -1258,13 +1257,34 @@ fn staged_problem(wt: &Path, files: &[String]) -> Option<String> {
             .take(2)
             .collect();
         if modes.iter().any(|m| matches!(*m, "120000" | "160000")) {
-            return Some(format!("{p} would be a symlink or submodule"));
+            return Err(format!("{p} would be a symlink or submodule"));
         }
         if !files.iter().any(|f| f == p) {
-            return Some(format!("{p} is staged but the patch doesn't name it"));
+            return Err(format!("{p} is staged but the card doesn't name it"));
         }
     }
-    None
+    let (ok, tree, err) = git_bare(wt, &["write-tree"], GIT_TIMEOUT);
+    if ok {
+        Ok(tree)
+    } else {
+        Err(format!("can't read the staged change: {err}"))
+    }
+}
+
+/// The commit checked out in `wt`. Refused unless it holds exactly `tree` and `base` is its parent.
+pub(crate) fn commit_of(wt: &Path, base: &str, tree: &str) -> Result<String, String> {
+    let (ok, so, err) = git_bare(
+        wt,
+        &["rev-parse", "HEAD", "HEAD^@", "HEAD^{tree}"],
+        GIT_TIMEOUT,
+    );
+    if !ok {
+        return Err(format!("can't read the commit: {err}"));
+    }
+    match so.lines().collect::<Vec<_>>().as_slice() {
+        [sha, parent, t] if *parent == base && *t == tree => Ok((*sha).to_string()),
+        _ => Err("the commit isn't the change the card showed; nothing was pushed".into()),
+    }
 }
 
 /// garita has no validate command; its doctor reads the config and reports a bad one as a config
@@ -1276,7 +1296,7 @@ fn garita_validate(wt: &Path) -> Option<String> {
     };
     let mut cmd = Command::new(exe);
     cmd.arg("doctor").current_dir(wt);
-    tool_env(&mut cmd);
+    no_repo_code(tool_env(&mut cmd));
     let (_, out, _) = run_bounded_input(cmd, GIT_TIMEOUT, None);
     let rep: Value = serde_json::from_str(&out).ok()?;
     let config = rep
@@ -1341,7 +1361,7 @@ pub(super) fn run_check(wt: &Path, check: &str) -> Option<String> {
     };
     let mut cmd = Command::new(prog);
     cmd.args(&argv[1..]).current_dir(wt);
-    tool_env(&mut cmd);
+    no_repo_code(tool_env(&mut cmd));
     // A repo's own command: what it asks GitHub can't be seen from here.
     super::github::note_asked();
     let (ok, out, err) = run_bounded_input(cmd, GIT_TIMEOUT, None);
@@ -1365,10 +1385,9 @@ fn apply_on(
         dir: tmp.0.join("wt"),
     };
     let dir = shown(&wt.dir);
-    let (ok, _, err) = git(
+    let (ok, _, err) = git_bare(
         &p.path,
         &["worktree", "add", "--detach", "--quiet", &dir, base],
-        &[],
         GIT_TIMEOUT,
     );
     if !ok {
@@ -1381,9 +1400,9 @@ fn apply_on(
     if let Some(e) = any_outside(&root, &p.files) {
         return Err(e);
     }
-    let (mut ok, _, mut err) = git(&wt.dir, &["apply", "--check", &pf], &[], GIT_TIMEOUT);
+    let (mut ok, _, mut err) = git_bare(&wt.dir, &["apply", "--check", &pf], GIT_TIMEOUT);
     if ok {
-        (ok, _, err) = git(&wt.dir, &["apply", "--index", &pf], &[], GIT_TIMEOUT);
+        (ok, _, err) = git_bare(&wt.dir, &["apply", "--index", &pf], GIT_TIMEOUT);
     }
     if !ok {
         return Err(format!(
@@ -1392,10 +1411,11 @@ fn apply_on(
             short(base)
         ));
     }
-    if let Some(e) = staged_problem(&wt.dir, &p.files).or_else(|| any_outside(&root, &p.files)) {
+    let tree = staged_tree(&wt.dir, &p.files)?;
+    if let Some(e) = any_outside(&root, &p.files) {
         return Err(e);
     }
-    // The repo's pre-commit hook runs formatters from node_modules, which a fresh worktree lacks.
+    // The repo's check may run tools from node_modules, which a fresh worktree lacks.
     let modules = p.path.join("node_modules");
     if modules.is_dir() {
         let _ = std::os::unix::fs::symlink(&modules, wt.dir.join("node_modules"));
@@ -1433,30 +1453,25 @@ fn apply_on(
         }
         Via::Judge => format!("Applied-on-judge: todo {todo_id}, sha256 {sha}\nApplied-by: {by}"),
     };
-    let (ok, _, err) = git(
+    let (ok, _, err) = git_bare(
         &wt.dir,
         &["commit", "--quiet", "-m", title, "-m", &trailer],
-        &[],
         COMMIT_TIMEOUT,
     );
     if !ok {
         return Err(format!("commit failed:\n{err}"));
     }
     // Read before the push, so nothing that fails after it can hide that it was pushed.
-    let (ok, sha, err) = git(&wt.dir, &["rev-parse", "HEAD"], &[], GIT_TIMEOUT);
-    if !ok {
-        return Err(err);
-    }
-    let refspec = format!("HEAD:refs/heads/{}", p.branch);
+    let sha = commit_of(&wt.dir, base, &tree)?;
+    let refspec = format!("{sha}:refs/heads/{}", p.branch);
     crate::web::broker::room_for_push()?;
     if let Via::Page(still) = via {
         still()?;
     }
     super::github::note_asked();
-    let (ok, _, err) = git(
+    let (ok, _, err) = git_bare(
         &wt.dir,
         &["push", "--quiet", "--no-verify", "origin", &refspec],
-        &[],
         PUSH_TIMEOUT,
     );
     if !ok {

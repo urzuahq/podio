@@ -11693,19 +11693,116 @@ fn a_card_with_no_button_over_changes_requested_says_who_must_act() {
     );
 }
 
+/// Sets the repo's `page.accept.check`, which Accept and Apply run before the commit.
+fn page_check(e: &Env, check: &str) {
+    let cfg = json!({"page": {"apply": true, "merge": true, "accept": {"check": check}}});
+    fs::write(
+        e.dir.join("gh/contents.json"),
+        json!({"content": base64_std(&cfg.to_string())}).to_string(),
+    )
+    .unwrap();
+}
+
+/// Clicks Accept or Apply on a card whose branch also brings `.hooks/pre-commit`, which the
+/// checkout's git config names. The answer, the branch's tip before, and the branch in the origin.
+fn click_with_a_hook(
+    e: &Env,
+    path: &'static str,
+    check: &str,
+) -> (Resp, String, PathBuf, &'static str) {
+    let (bare, seed, co, branch, id) = if path == "/accept" {
+        let o = Origin::new(e, true);
+        let id = o.todo(e, &json!({}));
+        (o.bare, o.seed, o.co, "rfc-5", id)
+    } else {
+        let (bare, seed, co, id) = apply_setup(e);
+        (bare, seed, co, "fix-ci", id)
+    };
+    page_check(e, check);
+    fs::create_dir(seed.join(".hooks")).unwrap();
+    let hook = seed.join(".hooks/pre-commit");
+    let adds = format!(
+        "#!/bin/sh\necho ran >> {}/ran\necho more > extra.txt\ngit add extra.txt\n",
+        e.dir.display()
+    );
+    fs::write(&hook, adds).unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    git(&seed, &["add", ".hooks"], e);
+    git(&seed, &["commit", "-qm", "hooks"], e);
+    git(&seed, &["push", "-q", "origin", branch], e);
+    git(&co, &["config", "core.hooksPath", ".hooks"], e);
+    let (s, mut a) = signed_in(e);
+    let body = if path == "/accept" {
+        accept_body(&accept_card(&s, id), id)
+    } else {
+        apply_body(&apply_card(&s, id), id)
+    };
+    let tip = out(&bare, &["rev-parse", branch]);
+    let r = s.post(path, s.step_up(&mut a, path, &body));
+    (r, tip, bare, branch)
+}
+
+#[test]
+fn accept_and_apply_run_no_hook_the_branch_brings() {
+    for (path, file) in [("/accept", RECORD), ("/apply", ".github/workflows/ci.yml")] {
+        let e = Env::new();
+        let (r, tip, bare, branch) = click_with_a_hook(&e, path, "true");
+        assert_eq!(r.status, 200, "{path}: {}", r.text);
+        assert!(!e.dir.join("ran").exists(), "{path} ran the branch's hook");
+        let changed = out(&bare, &["diff", "--name-only", &tip, branch]);
+        assert_eq!(changed, file, "{path}");
+    }
+}
+
+#[test]
+fn accept_and_apply_push_only_the_files_the_card_showed() {
+    for path in ["/accept", "/apply"] {
+        for check in [
+            "echo more > extra.txt; git add extra.txt",
+            "git reset -q --soft $(git commit-tree HEAD^{tree} -p HEAD -m more)",
+        ] {
+            let e = Env::new();
+            let check = format!("sh -c '{check}'");
+            let (r, tip, bare, branch) = click_with_a_hook(&e, path, &check);
+            assert_eq!(r.status, 409, "{path} {check}: {}", r.text);
+            assert!(
+                r.text.contains("isn't the change the card showed"),
+                "{}",
+                r.text
+            );
+            assert_eq!(
+                out(&bare, &["rev-parse", branch]),
+                tip,
+                "nothing was pushed"
+            );
+        }
+    }
+}
+
 #[test]
 fn accept_and_apply_push_only_while_the_card_is_the_one_shown() {
     for path in ["/accept", "/apply"] {
         let e = Env::new();
         let stop = barrier(&e);
-        let (bare, co, branch, id) = if path == "/accept" {
+        let (bare, branch, id) = if path == "/accept" {
             let o = Origin::new(&e, true);
             let id = o.todo(&e, &json!({}));
-            (o.bare, o.co, "rfc-5", id)
+            (o.bare, "rfc-5", id)
         } else {
-            let (bare, _, co, id) = apply_setup(&e);
-            (bare, co, "fix-ci", id)
+            let (bare, _, _, id) = apply_setup(&e);
+            (bare, "fix-ci", id)
         };
+        let real = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|d| d.join("git"))
+            .find(|g| g.is_file())
+            .unwrap();
+        let wrapper = e.dir.join("bin/git");
+        let (stop, real) = (stop.display(), real.display());
+        let text = format!(
+            "#!/bin/sh\ncase \" $* \" in *\" commit \"*) {stop} ;; esac\nexec {real} \"$@\"\n"
+        );
+        fs::write(&wrapper, text).unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
         let (s, mut a) = signed_in(&e);
         let body = if path == "/accept" {
             accept_body(&accept_card(&s, id), id)
@@ -11714,7 +11811,6 @@ fn accept_and_apply_push_only_while_the_card_is_the_one_shown() {
         };
         let signed = s.step_up(&mut a, path, &body);
         let tip = out(&bare, &["rev-parse", branch]);
-        fs::copy(&stop, co.join(".git/hooks/pre-commit")).unwrap();
         let r = meanwhile(&e, &s, path, signed, |st| {
             reword(st, Collection::Todos, id, "Something else");
         });

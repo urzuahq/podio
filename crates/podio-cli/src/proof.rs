@@ -20,7 +20,7 @@ pub(crate) mod settle;
 
 pub(crate) use risk::risk_at;
 
-pub(crate) use run::{git, tool_env};
+pub(crate) use run::{git, git_bare, no_repo_code, tool_env};
 
 static SHA: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$").expect("pattern compiles"));
