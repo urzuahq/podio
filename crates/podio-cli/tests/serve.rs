@@ -9703,6 +9703,70 @@ fn settle_done(st: &mut State, id: i64) {
 }
 
 #[test]
+fn a_signed_write_is_written_once_however_often_it_is_sent() {
+    let e = Env::new();
+    e.brokered.set(true);
+    let id = add_todo(&e, "Turn on branch protection", &json!({"domain": "api"}));
+    let (s, _a) = signed_in(&e);
+    let note = json!({"id": id, "action": "note", "text": "soon", "card": s.card_id(&format!("todo:{id}"))});
+    assert_eq!(s.post("/todo", note).status, 200);
+    let sock = e.dir.join("run/t/page.sock");
+    let me = format!("user/{ME}");
+    let on = recorded(&e, "todo");
+    let env = |op: &str| page_signed(&e, &me, &json!({"op": op, "for": on["nonce"], "on": on}));
+    let add = |env: &Value, text: &str| {
+        patch_of(&e, &me, env, |st| {
+            let t = &mut st.list_mut(Collection::Todos)[0];
+            let n = json!({"text": text, "by": ME, "via": "page",
+                "when": "2026-12-30T00:00:00+00:00"});
+            t["notes"].as_array_mut().unwrap().push(n);
+        })
+    };
+    let notes = || todo_of(&e, id)["notes"].as_array().unwrap().len();
+
+    let once = env("patch");
+    let first = add(&once, "one");
+    assert_eq!(ask_broker(&sock, &first).unwrap(), json!({"ok": null}));
+    assert_eq!(notes(), 2);
+    let mut event = json!({"op": "event", "actor": "kit/page", "kind": "page.note", "key": "k",
+        "payload": {}});
+    event["envelope"] = page_signed(&e, "kit/page", &json!({"op": "event"}));
+    let logged = ask_broker(&sock, &event).unwrap();
+    assert!(logged["ok"].is_i64(), "{logged}");
+
+    for restarted in [false, true] {
+        if restarted {
+            for b in e.brokers.borrow_mut().iter_mut() {
+                b.kill().unwrap();
+                b.wait().unwrap();
+            }
+            let (child, _) = broker(&e, my_uid());
+            e.brokers.borrow_mut().push(child);
+        }
+        // Sent again, it is answered as before and written no second time.
+        assert_eq!(ask_broker(&sock, &first).unwrap(), json!({"ok": null}));
+        assert_eq!(ask_broker(&sock, &event).unwrap(), logged);
+        let other = ask_broker(&sock, &add(&once, "two")).unwrap();
+        let why = other["error"].as_str().unwrap_or_default();
+        assert!(why.contains("used for another write"), "{other}");
+        assert_eq!(notes(), 2, "restarted: {restarted}");
+        let all = e.store().events(Some("page.note"), 0).unwrap();
+        assert_eq!(all.len(), 1, "restarted: {restarted}");
+    }
+    // A write that was refused used nothing up.
+    let late = env("patch");
+    let mut stale = add(&late, "three");
+    stale["patch"]["colls"]["todos"]["docs"][id.to_string()]["before"] = json!("0");
+    let r = ask_broker(&sock, &stale).unwrap();
+    assert!(r["error"].as_str().unwrap().contains("conflict"), "{r}");
+    assert_eq!(
+        ask_broker(&sock, &add(&late, "three")).unwrap(),
+        json!({"ok": null})
+    );
+    assert_eq!(notes(), 3);
+}
+
+#[test]
 fn a_later_step_writes_only_what_the_kept_tap_names() {
     let e = Env::new();
     e.brokered.set(true);
@@ -9998,11 +10062,9 @@ fn a_page_action_sent_twice_at_once_is_recorded_once() {
         .into_iter()
         .map(|h| h.join().unwrap())
         .collect();
-    assert_eq!(
-        answers.iter().filter(|r| r.get("ok").is_some()).count(),
-        1,
-        "{answers:?}"
-    );
+    // Each is answered as the one that was written.
+    assert!(answers[0]["ok"].is_i64(), "{answers:?}");
+    assert!(answers.iter().all(|r| *r == answers[0]), "{answers:?}");
     let again: Vec<_> = e
         .store()
         .events(Some("page.action"), 0)

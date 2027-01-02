@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
-use crate::store::{Event, EventFilter, Reads, Relied};
+use crate::store::{Event, EventFilter, Once, Reads, Relied};
 use crate::{Actor, Collection, Error, State, Store};
 
 /// The other end of a remote store: one request, one reply.
@@ -393,6 +393,11 @@ fn filter_to_wire(f: &EventFilter<'_>) -> Value {
 
 /// One request a broker serves, on `store`. The caller checks who asks and what they may write.
 pub fn serve(store: &mut Store, req: &Value) -> Result<Value, Error> {
+    serve_once(store, req, None)
+}
+
+/// `serve`, recording with a write the request `once` it is made for.
+pub fn serve_once(store: &mut Store, req: &Value, once: Option<&Once<'_>>) -> Result<Value, Error> {
     let s = |k: &str| req[k].as_str().ok_or_else(|| bad(format!("missing {k}")));
     let coll = || {
         let n = s("coll")?;
@@ -452,7 +457,7 @@ pub fn serve(store: &mut Store, req: &Value) -> Result<Value, Error> {
             if req["dry_run"] == true {
                 store.check_edit(&actor, |st| apply(st, &p))?;
             } else {
-                store.edit_reading(&actor, |st, reads| {
+                store.edit_once(&actor, once, |st, reads| {
                     still_so(&req["seen"], st, reads)?;
                     apply(st, &p)?;
                     for e in list(&req["events"], "events")? {
@@ -470,7 +475,8 @@ pub fn serve(store: &mut Store, req: &Value) -> Result<Value, Error> {
         }
         "event" => {
             let actor = Actor::parse(s("actor")?)?;
-            json!(store.append_event(&actor, s("kind")?, req["key"].as_str(), &req["payload"])?)
+            let what = (s("kind")?, req["key"].as_str());
+            json!(store.append_event_once(&actor, what, &req["payload"], once)?)
         }
         op => return Err(bad(format!("unknown op {op}"))),
     })

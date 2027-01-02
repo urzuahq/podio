@@ -17,6 +17,8 @@ CREATE TABLE IF NOT EXISTS records (coll TEXT NOT NULL, key TEXT NOT NULL, pos I
 CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL, actor TEXT NOT NULL,
                                    kind TEXT NOT NULL, key TEXT, payload TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS events_kind ON events (kind, id);
+CREATE TABLE IF NOT EXISTS page_writes (nonce TEXT PRIMARY KEY, at INTEGER NOT NULL, request TEXT NOT NULL,
+                                        reply TEXT NOT NULL);
 ";
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(120);
@@ -85,6 +87,18 @@ pub struct EventFilter<'a> {
     pub kind_like: Option<&'a str>,
     pub actor: Option<&'a str>,
     pub domain: Option<&'a str>,
+}
+
+/// A signed request a write is made for, recorded with the write or not at all.
+#[derive(Debug, Clone, Copy)]
+pub struct Once<'a> {
+    pub nonce: &'a str,
+    /// The request, as a digest tells it from any other.
+    pub request: &'a str,
+    /// The time now, in seconds.
+    pub at: i64,
+    /// Requests recorded before this are forgotten.
+    pub since: i64,
 }
 
 /// An open scope store.
@@ -348,6 +362,20 @@ impl Store {
         self.edit_reading(actor, |st, _| f(st))
     }
 
+    /// The request recorded for `nonce`, and the reply it got.
+    pub fn answered(&self, nonce: &str) -> Result<Option<(String, Value)>, Error> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT request, reply FROM page_writes WHERE nonce = ?",
+                [nonce],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        row.map(|(request, reply)| Ok((request, loads(&reply)?)))
+            .transpose()
+    }
+
     /// `edit` for a change that depends on more than what it changes: `f` reads events from the
     /// transaction it writes in and says what else it relied on, so nothing else is opened and
     /// nothing can come between.
@@ -359,6 +387,16 @@ impl Store {
         if let Some(r) = &self.remote {
             return r.edit(actor, f);
         }
+        self.edit_once(actor, None, f)
+    }
+
+    /// `edit_reading` in a store of this process, for the request `once` when given.
+    pub(crate) fn edit_once<T>(
+        &mut self,
+        actor: &Actor,
+        once: Option<&Once<'_>>,
+        f: impl FnOnce(&mut State, Reads<'_>) -> Result<T, Error>,
+    ) -> Result<T, Error> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -372,6 +410,7 @@ impl Store {
         stamp(&tx, actor, &before, &mut after)?;
         write(&tx, actor, &before, &after)?;
         log_all(&tx, actor, &after)?;
+        record_once(&tx, once, &Value::Null)?;
         tx.commit()?;
         Ok(out)
     }
@@ -450,16 +489,31 @@ impl Store {
         if let Some(r) = &self.remote {
             return r.append_event(actor, kind, key, payload);
         }
+        self.append_event_once(actor, (kind, key), payload, None)
+    }
+
+    /// `append_event` in a store of this process, for the request `once` when given.
+    pub(crate) fn append_event_once(
+        &self,
+        actor: &Actor,
+        (kind, key): (&str, Option<&str>),
+        payload: &Value,
+        once: Option<&Once<'_>>,
+    ) -> Result<i64, Error> {
         writable(&self.conn)?;
         check_logged(&self.conn, actor, (kind, key), payload, None)?;
         if kind == "pr.review" {
             owner::check_review(actor, &read_state(&self.conn)?, key)?;
         }
+        let tx = self.conn.unchecked_transaction()?;
         self.conn.execute(
             "INSERT INTO events (ts, actor, kind, key, payload) VALUES (?, ?, ?, ?, ?)",
             params![crate::now(), actor.to_string(), kind, key, dumps(payload)],
         )?;
-        Ok(self.conn.last_insert_rowid())
+        let id = self.conn.last_insert_rowid();
+        record_once(&tx, once, &json!(id))?;
+        tx.commit()?;
+        Ok(id)
     }
 
     /// Whether `append_event` would take this event, for a command to ask before slow work. A
@@ -695,6 +749,18 @@ fn owners_logged(conn: &Connection, url: &str) -> Result<Vec<String>, Error> {
         }
     }
     Ok(owners)
+}
+
+/// Records the request a write was made for; an error, which undoes the write, when its nonce was
+/// used before.
+fn record_once(conn: &Connection, once: Option<&Once<'_>>, reply: &Value) -> Result<(), Error> {
+    let Some(o) = once else { return Ok(()) };
+    conn.execute("DELETE FROM page_writes WHERE at < ?", [o.since])?;
+    conn.execute(
+        "INSERT INTO page_writes (nonce, at, request, reply) VALUES (?, ?, ?, ?)",
+        params![o.nonce, o.at, o.request, dumps(reply)],
+    )?;
+    Ok(())
 }
 
 fn last_event(conn: &Connection, kind: &str, key: &str) -> Result<Option<Event>, Error> {
