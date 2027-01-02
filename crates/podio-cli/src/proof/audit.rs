@@ -562,7 +562,7 @@ impl Worktree {
         super::run::track_worktree(&wt.checkout, &wt.path);
         let path = wt.path.to_string_lossy();
         let add = ["worktree", "add", "--detach", "--quiet", &path, commit];
-        let (ok, _, err) = git(checkout, &add, &[], limit);
+        let (ok, _, err) = super::run::git_bare(checkout, &add, limit);
         if !ok {
             return die(format!("{what}: worktree failed: {err}"));
         }
@@ -733,7 +733,7 @@ pub(super) fn run(ctx: &Ctx, a: Args) -> R<u8> {
             .transpose()?;
     let class = match a.klass.filter(|k| !k.is_empty()) {
         Some(k) => Some(k),
-        None => pr_class(&store, pr.as_ref().map(|p| p.url.as_str()))?,
+        None => pr_class(&store, pr.as_ref())?,
     };
     let (mut level, cfg) = audit_due(&store, &rec, class.as_deref(), a.outside)?;
     if a.force {

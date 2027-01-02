@@ -229,52 +229,28 @@ fn unit_name(scope: &str) -> String {
     format!("orchestration-status-{scope}")
 }
 
-/// Why the status page's service for `scope` can't run garita, whose verdict it needs to approve a
-/// PR; None when it can, or when this machine has no such service or no garita. A service's PATH
-/// leaves out `~/.local/bin`, so its unit names the program.
+/// What is wrong with the garita the status page's service for `scope` names; None when it runs, or
+/// when the service names none and finds it on its PATH.
 pub(super) fn garita_trouble(sys: &dyn Sys, scope: &str) -> Option<String> {
     let unit = unit_name(scope);
-    let show = [
-        "systemctl",
-        "--user",
-        "show",
-        &unit,
-        "-p",
-        "LoadState",
-        "-p",
-        "Environment",
-    ];
+    let show = ["systemctl", "--user", "show", &unit, "-p", "Environment"];
     let ran = sys
         .run(&Call::new(&show).timeout(std::time::Duration::from_secs(5)))
         .ok()
         .filter(super::exec::Ran::ok)?;
-    let line = |k: &str| ran.stdout.lines().find_map(|l| l.strip_prefix(k));
-    if line("LoadState=") != Some("loaded") {
-        return None;
-    }
-    let words = shlex::split(line("Environment=").unwrap_or_default()).unwrap_or_default();
+    let env = ran.stdout.trim().strip_prefix("Environment=")?;
+    let words = shlex::split(env).unwrap_or_default();
     let named = words
         .iter()
         .rev()
         .find_map(|w| w.strip_prefix("PODIO_GARITA="))
-        .filter(|g| !g.is_empty());
-    let here = super::which("garita", &[".local/bin/garita"]);
-    let fix = |why: String| {
-        let path = here
-            .as_deref()
-            .unwrap_or_else(|| Path::new("/full/path/to/garita"));
-        Some(format!(
-            "{why}: add Environment=PODIO_GARITA={} to {unit}.service and restart it",
-            path.display()
-        ))
-    };
-    match named {
-        Some(g) if !runs(Path::new(g)) => fix(format!(
-            "PODIO_GARITA is {g}, which isn't the full path of a program"
-        )),
-        None if here.is_some() => fix("it doesn't name garita".into()),
-        _ => None,
-    }
+        .filter(|g| !g.is_empty())?;
+    (!runs(Path::new(named))).then(|| {
+        format!(
+            "PODIO_GARITA in {unit}.service is {named}, which isn't the full path of a program: \
+             correct it and restart the service"
+        )
+    })
 }
 
 fn runs(p: &Path) -> bool {

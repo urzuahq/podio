@@ -774,13 +774,16 @@ fn proof(ctx: &Ctx, id: &str, pr: Option<&str>) -> R<u8> {
     }
 }
 
-/// The PR's class as the person set it, else as recorded.
-fn pr_class(store: &Store, url: Option<&str>) -> R<Option<String>> {
-    let Some(url) = url.filter(|u| !u.is_empty()) else {
+/// The PR's class as the person set it, else as recorded. One whose verdict isn't for `pr`'s head
+/// counts only when it is guarded, so it never means fewer audits.
+fn pr_class(store: &Store, pr: Option<&Pr>) -> R<Option<String>> {
+    let Some(Pr { url, head, .. }) = pr else {
         return Ok(None);
     };
-    let prs = store.list(Collection::Prs).map_err(state_error)?;
-    Ok(prs
+    let st = store.read().map_err(state_error)?;
+    let guard = crate::records::page::guarded(&st);
+    Ok(st
+        .list(Collection::Prs)
         .iter()
         .find(|p| p.get("url").and_then(Value::as_str) == Some(url))
         .and_then(|p| {
@@ -789,6 +792,7 @@ fn pr_class(store: &Store, url: Option<&str>) -> R<Option<String>> {
                 .flatten()
                 .find(|v| common::is_set(Some(v)))
                 .map(|v| py_str(Some(v)))
+                .filter(|k| crate::records::verdict::counts(p, head) || guard.contains(k))
         }))
 }
 

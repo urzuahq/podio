@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use base64::engine::{general_purpose::STANDARD, Engine};
 use podio_state::{Actor, Collection, Store};
 use serde_json::{json, Value};
 
@@ -28,6 +29,8 @@ exit 1
 /// Judges what the head changes against the base it is given: LICENSE is protected, the rest docs.
 const FAKE_GARITA: &str = r#"#!/bin/sh
 [ "$1 $2" = "risk --base" ] || exit 2
+touch README.md
+git status --short >/dev/null
 at=$(git rev-parse HEAD)
 if git diff --name-only "$3...HEAD" | grep -q LICENSE; then
   r='"class":"protected","approvals":1,"needs_person":true'
@@ -236,6 +239,115 @@ fn a_domain_never_lowers_the_class_garita_gives_its_pr() {
     assert!(!o.status.success());
     assert!(stderr(&o).contains("central does"), "{}", stderr(&o));
     assert!(e.row().get("user_class").is_none());
+}
+
+#[test]
+fn asking_garita_runs_no_hook_or_file_monitor_the_pr_brings() {
+    let e = Env::new(true);
+    let ran = e.dir.join("ran");
+    let hooks = e.work().join(".husky");
+    fs::create_dir_all(&hooks).unwrap();
+    for name in [
+        "post-checkout",
+        "post-index-change",
+        "reference-transaction",
+        "fsmonitor",
+    ] {
+        let hook = hooks.join(name);
+        fs::write(
+            &hook,
+            format!("#!/bin/sh\necho {name} >> '{}'\n", ran.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let head = e.push("README.md", "main");
+    git(&e.work(), &["config", "core.hooksPath", ".husky"]);
+    git(&e.work(), &["config", "core.fsmonitor", ".husky/fsmonitor"]);
+    let _ = fs::remove_file(&ran);
+    let got = e.ok("domain/api", &["pr", "add", PR]);
+    assert_eq!(got["garita"]["head"], head, "{got}");
+    assert_eq!(got["class"], "docs", "{got}");
+    e.run("domain/api", &["ready", &format!("{PR}@{head}")]);
+    let said = fs::read_to_string(&ran).unwrap_or_default();
+    assert_eq!(said, "", "the PR's own files ran");
+
+    let wt = e.dir.join("plain");
+    let add = ["worktree", "add", "-q", "--detach"];
+    let args = [&add[..], &[wt.to_str().unwrap(), &head]].concat();
+    git(&e.work(), &args);
+    let said = fs::read_to_string(&ran).unwrap();
+    assert!(
+        said.contains("post-checkout"),
+        "git runs them unasked: {said}"
+    );
+}
+
+#[test]
+fn a_class_that_does_not_count_for_the_head_skips_no_gate() {
+    let gates = "page:\n  merge: true\ngates:\n  deep:\n    trigger: {mode: none}\n    result: {check: deep-review}\n    when: {classes: [protected]}\n";
+    let config = |e: &Env| {
+        e.answer(
+            "repos_acme_widget_contents_.podio_config.yml",
+            &json!({"content": STANDARD.encode(gates)}),
+        );
+    };
+    let state = |e: &Env, actor: &str, verb: &str, head: &str| {
+        let o = e.run(actor, &["gate", verb, &format!("{PR}@{head}")]);
+        let v: Value =
+            serde_json::from_slice(&o.stdout).unwrap_or_else(|_| panic!("{verb}: {}", stderr(&o)));
+        v["gates"]["deep"]["state"].clone()
+    };
+    let e = Env::new(true);
+    config(&e);
+    e.ok("domain/api", &["pr", "add", PR]);
+    let docs = git(&e.work(), &["rev-parse", "HEAD"]);
+    assert_eq!(state(&e, "domain/api", "status", &docs), "skipped");
+    let head = e.push("LICENSE", "main");
+    assert_eq!(e.row()["class"], "docs", "nobody asked garita again");
+    assert_ne!(state(&e, "domain/api", "status", &head), "skipped");
+    assert_ne!(state(&e, "central", "run", &head), "skipped");
+
+    let e = Env::new(false);
+    config(&e);
+    e.ok("domain/api", &["pr", "add", PR, "--class", "docs"]);
+    let head = git(&e.work(), &["rev-parse", "HEAD"]);
+    assert_ne!(state(&e, "domain/api", "status", &head), "skipped");
+    e.ok(
+        "central",
+        &["pr", "add", PR, "--domain", "api", "--class", "docs"],
+    );
+    assert_eq!(state(&e, "central", "status", &head), "skipped");
+}
+
+#[test]
+fn a_named_garita_that_is_missing_is_said_and_no_other_is_run() {
+    let e = Env::new(true);
+    let (named, on_path) = (e.dir.join("opt/garita"), e.dir.join("bin/garita"));
+    fs::rename(&named, &on_path).unwrap();
+    let got = e.ok("domain/api", &["pr", "add", PR]);
+    let why = got["unjudged"].as_str().unwrap();
+    assert!(
+        why.contains(&format!("can't run {}", named.display())),
+        "{got}"
+    );
+    assert_eq!(got["merged_by"], "user", "{got}");
+}
+
+#[test]
+fn a_pr_handed_over_keeps_garitas_verdict() {
+    let e = Env::new(true);
+    e.push("LICENSE", "main");
+    e.ok("central", &["config", "set", "pr_owners", "*=docs"]);
+    e.ok("domain/api", &["pr", "add", PR]);
+    for who in ["domain/api", "domain/docs"] {
+        let args = ["pr", "add", PR, "--domain", "docs", "--class", "docs"];
+        let got = e.ok(who, &[&args[..], &["--no-person"]].concat());
+        assert_eq!(got["domain"], "docs", "{got}");
+        assert_eq!(got["class"], "protected", "{got}");
+        assert_eq!(got["needs_person"], true, "{got}");
+        assert_eq!(got["merged_by"], "user", "{got}");
+    }
 }
 
 #[test]

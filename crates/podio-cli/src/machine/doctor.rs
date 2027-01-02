@@ -262,7 +262,7 @@ pub(super) fn run(sys: &dyn Sys, _ctx: &Ctx) -> Result<(), Exit> {
             );
             let trouble = super::status::garita_trouble(sys, name);
             r.check(
-                &format!("status page {name} can run garita"),
+                &format!("status page {name} names a garita that runs"),
                 trouble.is_none(),
                 trouble.as_deref().unwrap_or_default(),
             );

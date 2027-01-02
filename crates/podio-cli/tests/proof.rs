@@ -16,6 +16,7 @@ const URL: &str = "https://github.com/acme/widget";
 
 const FAKE_GH: &str = r#"#!/bin/sh
 d="$FAKE_GH_DIR"
+[ "$1 $2" = "pr view" ] && { cat "$d/view"; exit 0; }
 [ "$1" = api ] || exit 2
 name=$(echo "$2" | sed 's|^repos/[^/]*/[^/]*/contents/||; s|/|_|g')
 if [ -e "$d/$name.json" ]; then cat "$d/$name.json"; exit 0; fi
@@ -191,6 +192,8 @@ impl Env {
             json!({"number": 7, "head": {"sha": head}}).to_string(),
         )
         .unwrap();
+        let view = json!({"headRefOid": head}).to_string();
+        fs::write(self.dir.join("gh/view"), view).unwrap();
         format!("{URL}/pull/7@{head}")
     }
 }
@@ -893,6 +896,35 @@ fn a_void_counts_from_central_or_from_before_only_central_could() {
         db.execute("DELETE FROM events WHERE kind = 'audit.void'", [])
             .unwrap();
     }
+}
+
+#[test]
+fn a_class_that_does_not_count_for_the_head_means_no_fewer_audits() {
+    let e = Env::new();
+    e.run("central", &["thread", "add", "web", "--tier", "domain"]);
+    e.config("audit:\n  strategy: by-class\n  classes: {docs: trust, protected: full}\n");
+    let id = e.prove(&["true"]);
+    let pr = e.pr();
+    let (url, _) = pr.split_once('@').unwrap();
+    let add = |who: &str, class: &str| {
+        let o = e.run(
+            who,
+            &["pr", "add", url, "--domain", "web", "--class", class],
+        );
+        assert!(o.status.success(), "{}", stderr(&o));
+    };
+    let strategy =
+        |pr: &str| json_out(&e.run("domain/web", &["audit", &id, "--pr", pr]))["strategy"].clone();
+    add("domain/web", "docs");
+    assert_eq!(strategy(&pr), "sample", "a domain's own word");
+    add("central", "docs");
+    assert_eq!(strategy(&pr), "trust");
+    git_in(
+        &e.work(),
+        &["commit", "-q", "--allow-empty", "-m", "another head"],
+    );
+    let moved = e.pr();
+    assert_eq!(strategy(&moved), "sample", "a class for the head before");
 }
 
 #[test]
