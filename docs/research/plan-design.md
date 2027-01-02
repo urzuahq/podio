@@ -241,7 +241,7 @@ podio finds a contradiction only where the plan declares a comparison, never in 
 The domain opens both citations. Then there are four cases:
 
 1. **One side is wrong on a fact.** The cited test doesn't test that. The domain picks the other side and records why.
-2. **Each was right at another moment.** #181's row for MILE-4 says a test for a second approval is "in open #180". At the commit #181 was merged onto, that test is already there (`crates/podio-cli/tests/serve.rs`, line 1755). The plan pins one commit, so that commit decides.
+2. **Each was right at another moment.** #181's row for MILE-4 says a test for a second approval is "in open #180". At the commit #181 was merged onto, `dcc821d`, that test is already there: `approve_at_a_head_already_approved_by_this_login_posts_no_second_review`, in `crates/podio-cli/tests/serve.rs` at line 1755 of that commit. The plan pins one commit, so that commit decides.
 3. **They differ on what counts.** In #181, MILE-7's tests cover the first two bullets, but its log said that no bullet is met "until a live run". One agent can fairly say met, and another not met. Both citations hold, and no program or agent can settle that, so the domain asks the person. That is what happened: #181 left it "to a decider", and decision 4052 said the tests count (#184).
 4. **Nobody can tell from reading.** MILE-2's first bullet needed a run against copies of a live store. The plan can't do that. It should say `cant_tell`; the domain does the run or leaves the bullet open.
 
