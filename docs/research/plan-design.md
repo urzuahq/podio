@@ -323,7 +323,7 @@ Today a cell passes only a time limit, 15 minutes unless set (`kit/cell.mjs`). A
 - An agent whose `podio plan step` died goes on until a podio command notices, at most to its own `max_usd`. That amount is held all the while.
 - The domain's own tokens are outside it.
 
-**On a subscription, no money is charged per step.** I take the dollars Claude Code reports then as a measure at list prices. The cap still limits a plan, but can't say what share of the subscription's limits it uses. A plan can leave the person's other agents with nothing until the reset. The comparison starts no run from 70% of the week's limit, by the share the service reports. I found nothing in podio's engine that reads that share. The first version should, and start no step above a set share. If it can't be read reliably, the page must say so, and only the dollar measure holds.
+**On a subscription, no money is charged per step.** I take the dollars Claude Code reports then as a measure at list prices. The cap still limits a plan, but can't say what share of the subscription's limits it uses. A plan can leave the person's other agents with nothing until the reset. The comparison starts no run from 70% of the account's five-hour or weekly limit, by the share the service reports. I found nothing in podio's engine that reads that share. The first version should, and start no step above a set share. If it can't be read reliably, the page must say so, and only the dollar measure holds.
 
 ## 7. What the person sees
 
@@ -473,7 +473,7 @@ One more small test, before building, would fit this version better: the audit a
 ## 12. Questions for the person
 
 1. **What may one plan cost at most?** Recommended: $15 at list prices, set by you, and no plan runs until it is set.
-2. **At what share of the week's limit should plans stop starting steps?** Recommended: 70%, the comparison's figure, so that your other agents keep the rest.
+2. **At what share of the account's five-hour or weekly limit should plans stop starting steps?** Recommended: 70% of either, the comparison's figure, so that your other agents keep the rest.
 3. **May a domain start a plan without asking you?** Recommended: yes, within those two limits. You would learn to tap a question per plan without reading it.
 4. **When plans may write: one pull request per plan, or one per step?** Recommended: one per plan, from one writing step. This is an open question in RFC-10.
 5. **If the comparison shows no clear gain, do we stop?** Recommended: yes, unless the small reading test shows one.
