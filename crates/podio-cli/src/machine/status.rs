@@ -229,6 +229,61 @@ fn unit_name(scope: &str) -> String {
     format!("orchestration-status-{scope}")
 }
 
+/// Why the status page's service for `scope` can't run garita, whose verdict it needs to approve a
+/// PR; None when it can, or when this machine has no such service or no garita. A service's PATH
+/// leaves out `~/.local/bin`, so its unit names the program.
+pub(super) fn garita_trouble(sys: &dyn Sys, scope: &str) -> Option<String> {
+    let unit = unit_name(scope);
+    let show = [
+        "systemctl",
+        "--user",
+        "show",
+        &unit,
+        "-p",
+        "LoadState",
+        "-p",
+        "Environment",
+    ];
+    let ran = sys
+        .run(&Call::new(&show).timeout(std::time::Duration::from_secs(5)))
+        .ok()
+        .filter(super::exec::Ran::ok)?;
+    let line = |k: &str| ran.stdout.lines().find_map(|l| l.strip_prefix(k));
+    if line("LoadState=") != Some("loaded") {
+        return None;
+    }
+    let words = shlex::split(line("Environment=").unwrap_or_default()).unwrap_or_default();
+    let named = words
+        .iter()
+        .rev()
+        .find_map(|w| w.strip_prefix("PODIO_GARITA="))
+        .filter(|g| !g.is_empty());
+    let here = super::which("garita", &[".local/bin/garita"]);
+    let fix = |why: String| {
+        let path = here
+            .as_deref()
+            .unwrap_or_else(|| Path::new("/full/path/to/garita"));
+        Some(format!(
+            "{why}: add Environment=PODIO_GARITA={} to {unit}.service and restart it",
+            path.display()
+        ))
+    };
+    match named {
+        Some(g) if !runs(Path::new(g)) => fix(format!(
+            "PODIO_GARITA is {g}, which isn't the full path of a program"
+        )),
+        None if here.is_some() => fix("it doesn't name garita".into()),
+        _ => None,
+    }
+}
+
+fn runs(p: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    p.is_absolute()
+        && p.metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
 fn used_ports() -> Vec<u64> {
     let Ok(root) = crate::paths::state_root() else {
         return Vec::new();
@@ -265,12 +320,13 @@ fn run_ok(sys: &dyn Sys, argv: &[&str]) -> Result<()> {
     }
 }
 
-/// Variables the page server needs to find the same state and kit this command used.
+/// Variables the page server needs to find the same state, kit and garita this command used.
 const PASSED_ON: &[&str] = &[
     "PODIO_STATE_ROOT",
     "PODIO_STATE_FILE",
     "PODIO_KIT",
     "PODIO_FALLBACK",
+    "PODIO_GARITA",
 ];
 
 fn passed_on() -> Vec<(&'static str, String)> {

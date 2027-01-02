@@ -69,11 +69,19 @@ impl Env {
             N.fetch_add(1, Ordering::Relaxed)
         ));
         let _ = fs::remove_dir_all(&dir);
-        for sub in ["bin", "gh", "home/code/widget", "state", "origin.git"] {
+        for sub in [
+            "bin",
+            "opt",
+            "gh",
+            "home/code/widget",
+            "state",
+            "origin.git",
+        ] {
             fs::create_dir_all(dir.join(sub)).unwrap();
         }
-        for (name, body) in [("gh", FAKE_GH), ("garita", FAKE_GARITA)] {
-            let bin = dir.join("bin").join(name);
+        // garita is off PATH, as it is for a page's service.
+        for (name, body) in [("bin/gh", FAKE_GH), ("opt/garita", FAKE_GARITA)] {
+            let bin = dir.join(name);
             fs::write(&bin, body).unwrap();
             fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
         }
@@ -162,6 +170,7 @@ impl Env {
             .env("TMPDIR", &self.dir)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("FAKE_GH_DIR", self.dir.join("gh"))
+            .env("PODIO_GARITA", self.dir.join("opt/garita"))
             .env("PODIO_STATE_ROOT", self.dir.join("state"))
             .env("PODIO_SCOPE", "t")
             .env("PODIO_ACTOR", actor)

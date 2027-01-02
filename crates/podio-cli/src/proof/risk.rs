@@ -27,7 +27,7 @@ pub(crate) fn risk_at(repo: &str, number: &str, head: &str, base: &str) -> Resul
     }
     let wt =
         super::audit::Worktree::at(&checkout, head, FETCH_TIMEOUT, "garita").map_err(|e| e.0)?;
-    let mut cmd = Command::new(crate::web::isolated::program("garita")?);
+    let mut cmd = Command::new(crate::web::isolated::garita()?);
     cmd.args(["risk", "--base", base]).current_dir(&wt.path);
     tool_env(&mut cmd);
     let ran = super::run::bounded(cmd, GARITA_LIMIT);

@@ -260,6 +260,12 @@ pub(super) fn run(sys: &dyn Sys, _ctx: &Ctx) -> Result<(), Exit> {
                 serving(port),
                 &format!("podio status init {name}"),
             );
+            let trouble = super::status::garita_trouble(sys, name);
+            r.check(
+                &format!("status page {name} can run garita"),
+                trouble.is_none(),
+                trouble.as_deref().unwrap_or_default(),
+            );
         }
     }
     let file = crate::paths::state_file().unwrap_or_else(|_| "state.db".into());

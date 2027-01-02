@@ -426,7 +426,10 @@ fn status_init_installs_the_service_and_exposes_the_port() {
     h.write(".config/podio/kit/status-page/index.html", "<html></html>");
     let o = h.podio_env(
         &["status", "init", "demo", "--port", "8791"],
-        &[("PODIO_FALLBACK", "/opt/old-podio")],
+        &[
+            ("PODIO_FALLBACK", "/opt/old-podio"),
+            ("PODIO_GARITA", "/opt/garita"),
+        ],
         None,
     );
     assert!(o.status.success(), "{}", stderr(&o));
@@ -448,7 +451,9 @@ fn status_init_installs_the_service_and_exposes_the_port() {
         "{unit}"
     );
     assert!(
-        unit.contains("Environment=PODIO_FALLBACK=/opt/old-podio\n"),
+        unit.contains(
+            "Environment=PODIO_FALLBACK=/opt/old-podio\nEnvironment=PODIO_GARITA=/opt/garita\n"
+        ),
         "{unit}"
     );
     let log = fs::read_to_string(h.0.join("systemctl.log")).unwrap();
@@ -463,6 +468,36 @@ fn status_init_installs_the_service_and_exposes_the_port() {
         String::from_utf8(h.podio_env(&["status", "url", "demo"], &[], None).stdout).unwrap(),
         "https://box.ts.net:8791\n"
     );
+}
+
+#[test]
+fn doctor_says_when_a_page_service_cannot_run_garita() {
+    let h = Home::new();
+    h.write("state/demo/.orch.json", r#"{"port": 1}"#);
+    h.script("garita", "true");
+    let garita = h.0.join("bin/garita").display().to_string();
+    let fix = |load: &str, env: &str| {
+        let unit = format!("LoadState={load}\nEnvironment=A=1 {env}\n");
+        h.write("unit.txt", &unit);
+        h.script("systemctl", "cat \"$HOME/unit.txt\"");
+        let v = json_of(&h.podio(&["doctor"]));
+        let failed = v["failed"].as_array().unwrap();
+        let c = failed
+            .iter()
+            .find(|c| c["check"] == "status page demo can run garita");
+        c.map(|c| c["fix"].as_str().unwrap().to_string())
+    };
+    assert_eq!(fix("loaded", &format!("PODIO_GARITA={garita}")), None);
+    assert_eq!(fix("not-found", ""), None);
+    let unset = fix("loaded", "").unwrap();
+    assert!(
+        unset.contains(&format!("Environment=PODIO_GARITA={garita} to ")),
+        "{unset}"
+    );
+    for bad in ["garita", "/nonexistent/garita"] {
+        let got = fix("loaded", &format!("PODIO_GARITA={bad}")).unwrap();
+        assert!(got.contains(&format!("PODIO_GARITA is {bad},")), "{got}");
+    }
 }
 
 #[test]

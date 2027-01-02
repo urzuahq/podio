@@ -47,6 +47,17 @@ pub(crate) fn program(name: &str) -> Result<PathBuf, String> {
     program_in(i, name)
 }
 
+/// The garita to run: on an isolated page the one the install records, which reads no program from
+/// its environment; else `PODIO_GARITA`, or `garita` on PATH.
+pub(crate) fn garita() -> Result<PathBuf, String> {
+    if install().is_some() {
+        return program("garita");
+    }
+    Ok(std::env::var_os("PODIO_GARITA")
+        .filter(|g| !g.is_empty())
+        .map_or_else(|| PathBuf::from("garita"), PathBuf::from))
+}
+
 fn program_in(i: &Install, name: &str) -> Result<PathBuf, String> {
     match i.tools.get(name) {
         Some(p) if DECISION_TOOLS.contains(&name) => Ok(p.clone()),
