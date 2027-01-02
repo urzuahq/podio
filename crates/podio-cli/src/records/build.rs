@@ -360,8 +360,13 @@ fn build(ctx: &Ctx, a: &BuildArgs) -> Res<Value> {
     }
     let mark = !(a.no_mark || a.print);
     let scope_dir = crate::skill::scope_dir(ctx).or_else(die)?;
+    if !facts.is_empty() {
+        ctx.open().or_else(die)?.edit(&github::reader(), |st| {
+            derived::apply_pr_facts(st, &facts);
+            Ok(())
+        })?;
+    }
     let (st, news) = super::write(ctx, |st, _| {
-        derived::apply_pr_facts(st, &facts);
         super::config::apply_page_policies(st, &scope_dir)?;
         let news = derived::since_last_build(st, mark);
         Ok((st.clone(), news))

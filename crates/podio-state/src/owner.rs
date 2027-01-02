@@ -555,7 +555,7 @@ fn pr(dom: &str, before: &State, r: &RecordChange<'_>) -> bool {
                 && b.get("garita").and_then(|g| g.get("source")) != Some(&"recorded".into())
         });
     };
-    if !keeps_verdict(r.before, after) {
+    if !keeps_verdict(r.before, after) || !keeps_facts(r.before, after) {
         return false;
     }
     if let Some(b) = r.before {
@@ -599,6 +599,19 @@ const PR_VERDICT: [&str; 6] = [
     "files",
     "overridden",
 ];
+
+/// The `pr` fields read from GitHub, which decide what another PR's `after` or `hold` still waits
+/// on, whether the PR is on the person's page and which receipts are for its head.
+const PR_FACTS: [&str; 3] = ["state", "merged_at", "head"];
+
+/// Whether a domain's change leaves what GitHub said alone.
+fn keeps_facts(before: Option<&Value>, after: &Value) -> bool {
+    let set =
+        |d: Option<&Value>, k: &str| d.and_then(|d| d.get(k)).filter(|v| !v.is_null()).cloned();
+    PR_FACTS
+        .iter()
+        .all(|k| set(before, k) == set(Some(after), k))
+}
 
 /// Whether a domain's change leaves the verdict alone, and skips no gate but by the gate's rule.
 fn keeps_verdict(before: Option<&Value>, after: &Value) -> bool {

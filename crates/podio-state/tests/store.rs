@@ -693,7 +693,16 @@ fn a_domain_records_its_own_prs_and_hands_them_to_the_named_owner() {
         s.put(&domain("app"), Collection::Prs, pr.clone()).is_err(),
         "a domain's own row starts without a verdict"
     );
-    for k in ["garita", "user_class", "files", "overridden", "gates"] {
+    for k in [
+        "garita",
+        "user_class",
+        "files",
+        "overridden",
+        "gates",
+        "state",
+        "merged_at",
+        "head",
+    ] {
         pr.as_object_mut().unwrap().shift_remove(k);
     }
     pr["class"] = json!("unknown");
@@ -1322,4 +1331,41 @@ fn a_domain_logs_events_only_about_what_it_owns() {
     }
     assert!(log("domain/web", "pr.hold", pr, &none));
     assert!(!log("domain/app", "pr.hold", pr, &none));
+}
+
+#[test]
+fn a_domain_never_writes_what_github_says_of_its_pr() {
+    let t = Tmp::new();
+    let mut s = t.open();
+    let url = "https://github.com/o/r/pull/1";
+    let row = json!({"url": url, "repo": "o/r", "number": 1, "domain": "app",
+        "added": "2026-12-09T10:00:00+00:00", "class": "unknown", "needs_person": true});
+    let set = |k: &str, v: Value| {
+        let mut r = row.clone();
+        r[k] = v;
+        r
+    };
+    let facts = [
+        ("state", json!("merged")),
+        ("state", json!("closed")),
+        ("state", json!("green")),
+        ("merged_at", json!("2026-12-09T11:00:00+00:00")),
+        ("head", json!("a".repeat(40))),
+    ];
+    for (k, v) in facts.clone() {
+        let o = s.put(&domain("app"), Collection::Prs, set(k, v));
+        assert!(matches!(o, Err(Error::Denied { .. })), "add with {k}");
+    }
+    s.put(&domain("app"), Collection::Prs, row.clone()).unwrap();
+    for (k, v) in facts {
+        let o = s.put(&domain("app"), Collection::Prs, set(k, v.clone()));
+        assert!(matches!(o, Err(Error::Denied { .. })), "change {k}");
+        let read = Actor::Kit("github".into());
+        s.put(&read, Collection::Prs, set(k, v)).unwrap();
+        let o = s.put(&domain("app"), Collection::Prs, row.clone());
+        assert!(matches!(o, Err(Error::Denied { .. })), "unset {k}");
+        s.put(&read, Collection::Prs, row.clone()).unwrap();
+    }
+    s.put(&domain("app"), Collection::Prs, set("title", json!("t")))
+        .unwrap();
 }
