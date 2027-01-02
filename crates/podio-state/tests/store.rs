@@ -1421,3 +1421,65 @@ fn a_domain_never_changes_which_pr_its_row_is_or_whose_it_was() {
         assert_eq!(owners(&s), Some(json!(["app"])));
     }
 }
+
+#[test]
+fn a_domains_event_names_no_other_domains_task_or_pr_anywhere() {
+    let t = Tmp::new();
+    let mut s = t.open();
+    let (mine, other) = (
+        "https://github.com/o/r/pull/1",
+        "https://github.com/o/r/pull/2",
+    );
+    s.edit(&central(), |st| {
+        for (url, n, d) in [(mine, 1, "app"), (other, 2, "web")] {
+            st.list_mut(Collection::Prs)
+                .push(json!({"url": url, "repo": "o/r", "number": n, "domain": d,
+                    "added": "2026-12-09T10:00:00+00:00", "class": "c"}));
+        }
+        Ok(())
+    })
+    .unwrap();
+    for (id, d) in [("app-1", "app"), ("web-1", "web")] {
+        let mut task = example("valid", "task.json");
+        task["id"] = json!(id);
+        task["domain"] = json!(d);
+        s.put(&central(), Collection::Tasks, task).unwrap();
+    }
+    let log = |kind: &str, key: &str, p: &Value| {
+        s.append_event(&domain("app"), kind, Some(key), p).is_ok()
+    };
+    for (key, p, ok) in [
+        ("r_1", json!({"task": "app-1"}), true),
+        ("r_1", json!({"task": "free"}), true),
+        ("r_1", json!({"task": "web-1"}), false),
+        ("r_1", json!({"settlement": {"task": "web-1"}}), false),
+        (
+            "r_1",
+            json!({"task": "app-1", "settlement": {"task": "web-1"}}),
+            false,
+        ),
+        ("web-1", json!({"task": "app-1"}), false),
+        ("web-1", json!({}), false),
+    ] {
+        assert_eq!(log("settlement.record", key, &p), ok, "{key} {p}");
+    }
+    let p = json!({"task": "app-1", "settlement": {"task": "web-1"}});
+    assert!(!log("settlement", "app-1", &p));
+    assert!(log(
+        "settlement",
+        "app-1",
+        &json!({"settlement": {"task": "app-1"}})
+    ));
+    for kind in [
+        "gate.state",
+        "gate.triggered",
+        "pr.agent_merge",
+        "pr.hold",
+        "pr.after",
+    ] {
+        for k in ["url", "pr"] {
+            assert!(!log(kind, mine, &json!({k: other})), "{kind} {k}");
+            assert!(log(kind, mine, &json!({k: mine})), "{kind} {k}");
+        }
+    }
+}

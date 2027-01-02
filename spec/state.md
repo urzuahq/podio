@@ -307,9 +307,9 @@ An actor is `central`, or `<tier>/<name>`: `domain/<name>`, `task/<name>`, `user
   - `audit.void`: central only. In the audit history a void counts when central logged it, or when it was logged before 2027-01-02T00:00:00Z, until when a domain could void audits of its own receipts.
   - `proof.receipt`: a receipt nobody recorded, or a later copy (a signature) of one its own domain recorded first.
   - Other `proof.*` and `audit.*`: a receipt its domain recorded first; one central recorded whose `commit` is the `head` of a PR the domain owns in that repo, or the head of its task's deliverable; or one recorded by a domain that handed it, or used to own, a PR it owns in that repo. An `audit.result` names the receipt's recorder as its `agent`.
-  - `settlement`, `settlement.record`: a task of its own. With no such task row, one whose agent doesn't work for another domain on the roster, and whose cited receipts, where recorded, pass the rule above.
+  - `settlement`, `settlement.record`: a task of its own, whether the key, `task` or `settlement.task` names it; one that is another domain's in any of the three is refused. With no such task row, one whose agent doesn't work for another domain on the roster, and whose cited receipts, where recorded, pass the rule above.
   - `task.refused`: not about another domain's task.
-  - `gate.state`, `gate.triggered`, `pr.agent_merge`: a tracked PR it owns; `pr.hold`, `pr.after`: also one it handed over. A gate refresh whose event is refused still reports the gates.
+  - `gate.state`, `gate.triggered`, `pr.agent_merge`: a tracked PR it owns; `pr.hold`, `pr.after`: also one it handed over. A `url` or `pr` in the payload is the key's. A gate refresh whose event is refused still reports the gates.
 - **A task** (`task/<name>`) changes no records; it may only append events. What it reports reaches the store through its domain.
 - **The engine's processes** (`kit/<part>`) may change what central may.
 

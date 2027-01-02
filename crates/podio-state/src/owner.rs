@@ -285,23 +285,23 @@ pub(crate) fn check_about(
             Ok(())
         }
         "settlement" | "settlement.record" => {
-            let named = text(payload, "task");
-            let task = if kind == "settlement" {
-                if named.is_some_and(|t| t != about) {
-                    return deny("its payload names another task");
-                }
-                about.to_string()
-            } else {
-                named.unwrap_or_default()
-            };
-            if let Some(row) = st.get(Collection::Tasks, &task) {
-                return if owns(row) {
-                    Ok(())
-                } else {
-                    deny(&format!("task {task} is another domain's"))
-                };
-            }
             let settled = payload.get("settlement").unwrap_or(&Value::Null);
+            let named = [text(payload, "task"), text(settled, "task")];
+            if kind == "settlement" && named.iter().flatten().any(|t| t != about) {
+                return deny("its payload names another task");
+            }
+            let mut own = false;
+            for task in named.iter().flatten().map(String::as_str).chain([about]) {
+                match st.get(Collection::Tasks, task) {
+                    Some(row) if !owns(row) => {
+                        return deny(&format!("task {task} is another domain's"));
+                    }
+                    row => own |= row.is_some(),
+                }
+            }
+            if own {
+                return Ok(());
+            }
             let agents = [settled.get("agent"), payload.get("executor")];
             for id in agents.into_iter().flatten().filter_map(|a| text(a, "id")) {
                 let mut parts = id.splitn(3, '/');
@@ -334,11 +334,16 @@ pub(crate) fn check_about(
             let ok = st.get(Collection::Prs, about).is_some_and(|p| {
                 owns(p) || waits && p.get("handed_by").and_then(Value::as_str) == Some(me)
             });
-            if ok {
-                Ok(())
-            } else {
-                deny(&format!("it is no tracked PR of {me}"))
+            if !ok {
+                return deny(&format!("it is no tracked PR of {me}"));
             }
+            if ["url", "pr"]
+                .iter()
+                .any(|k| text(payload, k).is_some_and(|u| u != about))
+            {
+                return deny("its payload names another PR");
+            }
+            Ok(())
         }
         _ => Ok(()),
     }
