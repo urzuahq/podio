@@ -490,3 +490,152 @@ fn the_store_keeps_a_domain_from_writing_the_verdict() {
         })
         .unwrap();
 }
+
+/// PR 7 is api's with a Merge card, and merges after PR 9, which is docs's.
+fn two_prs(e: &Env) -> Store {
+    for (who, url) in [("domain/api", PR), ("domain/docs", OTHER)] {
+        e.ok(who, &["pr", "add", url]);
+    }
+    let card = format!("{PR}@{}", git(&e.work(), &["rev-parse", "HEAD"]));
+    e.ok(
+        "domain/api",
+        &["todo", "add", "Merge the change", "--merge", &card],
+    );
+    Store::open(e.dir.join("state/t/state.db"), "t").unwrap()
+}
+
+const OTHER: &str = "https://github.com/acme/widget/pull/9";
+
+fn set_on(
+    s: &mut Store,
+    who: &Actor,
+    url: &str,
+    k: &str,
+    v: Value,
+) -> Result<(), podio_state::Error> {
+    s.edit(who, |st| {
+        let i = st.index_of(Collection::Prs, url).unwrap();
+        st.list_mut(Collection::Prs)[i][k] = v;
+        Ok(())
+    })
+}
+
+#[test]
+fn a_domains_word_that_its_pr_ended_lifts_no_hold() {
+    let e = Env::new(true);
+    let mut s = two_prs(&e);
+    set_on(&mut s, &Actor::Central, PR, "after", json!([9])).unwrap();
+    let waits = || e.card()["waits_on"].clone();
+    let held = json!(["acme/widget#9 to merge first"]);
+    assert_eq!(waits(), held);
+    let docs = Actor::Domain("docs".into());
+    let when = json!("2026-12-09T11:00:00+00:00");
+    for (k, v) in [
+        ("state", json!("merged")),
+        ("state", json!("closed")),
+        ("merged_at", when),
+    ] {
+        let said = set_on(&mut s, &docs, OTHER, k, v.clone());
+        assert_eq!(waits(), held, "{k} {v}");
+        assert!(said.is_err(), "{k} {v}");
+    }
+
+    let pr = |number: u64, state: &str| {
+        json!({"pullRequest": {"number": number, "title": "Change", "state": state,
+            "isDraft": false, "mergedAt": null, "mergeable": "MERGEABLE",
+            "commits": {"nodes": [{"commit": {"statusCheckRollup": null}}]}}})
+    };
+    e.answer(
+        "graphql",
+        &json!({"data": {"p0": pr(7, "OPEN"), "p1": pr(9, "MERGED")}}),
+    );
+    e.ok("central", &["build", "--no-hosts"]);
+    let row = s.list(Collection::Prs).unwrap()[1].clone();
+    assert_eq!(row["state"], "merged", "{row}");
+    let log = e.ok("central", &["log", "--json", "--kind", "pr.update"]);
+    let last = log.as_array().unwrap().iter().rfind(|v| v["key"] == OTHER);
+    assert_eq!(last.unwrap()["actor"], "kit/github", "{log}");
+    assert_eq!(e.card().get("waits_on"), None);
+}
+
+#[test]
+fn a_domains_word_that_its_pr_ended_hides_no_card() {
+    let e = Env::new(true);
+    let mut s = two_prs(&e);
+    let api = Actor::Domain("api".into());
+    for state in ["merged", "closed"] {
+        let said = set_on(&mut s, &api, PR, "state", json!(state));
+        e.card();
+        assert!(said.is_err(), "{state}");
+    }
+}
+
+#[test]
+fn a_domain_that_takes_its_card_back_leaves_a_line_on_the_page() {
+    for act in [
+        &["todo", "rm", "1"][..],
+        &["todo", "done", "1"],
+        &["todo", "skip", "1"],
+        &["todo", "set", "1", "--merge", "OTHER"],
+    ] {
+        let e = Env::new(true);
+        two_prs(&e);
+        let id = e.card()["todo"].to_string();
+        let head = git(&e.work(), &["rev-parse", "HEAD"]);
+        let other = format!("{OTHER}@{head}");
+        let args: Vec<&str> = act
+            .iter()
+            .map(|a| match *a {
+                "1" => id.as_str(),
+                "OTHER" => other.as_str(),
+                a => a,
+            })
+            .collect();
+        let lines = |who: &str| {
+            let doc = e.ok("central", &["build", "--local", "--no-hosts", "--print"]);
+            let said = doc["changes"].as_array().cloned().unwrap_or_default();
+            said.iter()
+                .filter(|c| c.as_str().unwrap().starts_with(who))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        e.ok(
+            "domain/api",
+            &["todo", "set", &id, "--merge", &format!("{PR}@{head}")],
+        );
+        assert!(lines("api withdrew").is_empty(), "a re-card is none");
+        e.ok("domain/api", &args);
+        let cards = e.ok("central", &["page", "cards"]);
+        let shown = |c: &Value| c["kind"] == "merge" && c["url"] == PR;
+        assert!(!cards["cards"].as_array().unwrap().iter().any(shown));
+        assert_eq!(
+            lines("api withdrew"),
+            [format!("api withdrew its card for {PR}: Merge the change.")],
+            "{act:?}"
+        );
+    }
+}
+
+#[test]
+fn a_domain_cant_mark_its_card_as_acted_on() {
+    let e = Env::new(true);
+    let mut s = two_prs(&e);
+    let head = e.card()["head"].clone();
+    for k in [
+        "queued",
+        "auto",
+        "awaiting",
+        "rate_limited",
+        "queue_ejected",
+    ] {
+        let said = s.edit(&Actor::Domain("api".into()), |st| {
+            st.list_mut(Collection::Todos)[0]["merge"][k] = json!({"head": head,
+                "at": "2026-12-09T11:00:00+00:00", "by": "me"});
+            Ok::<_, podio_state::Error>(())
+        });
+        assert!(
+            matches!(said, Err(podio_state::Error::Denied { .. })),
+            "{k}: {said:?}"
+        );
+    }
+}

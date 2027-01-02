@@ -66,7 +66,72 @@ pub(crate) fn stamp(actor: &Actor, before: &State, after: &mut State) -> Result<
             doc.insert("owner".into(), Value::String(dom.clone()));
         }
     }
+    withdrawn(dom, before, after);
     Ok(())
+}
+
+/// The PR an open Merge or Approve card asks the person for.
+fn card_url(t: &Value) -> Option<&str> {
+    let settled = ["done_at", "skipped_at"]
+        .iter()
+        .any(|k| t.get(*k).is_some_and(|v| !v.is_null()));
+    t.get("merge")
+        .and_then(|m| m.get("url"))
+        .and_then(Value::as_str)
+        .filter(|_| !settled)
+}
+
+/// Adds a line to the page for each PR, open on GitHub, whose last open card a domain's change
+/// takes away.
+fn withdrawn(dom: &str, before: &State, after: &mut State) {
+    let mut lines: Vec<String> = Vec::new();
+    for t in before.list(Collection::Todos) {
+        let Some(url) = card_url(t) else { continue };
+        let ended = before
+            .get(Collection::Prs, url)
+            .and_then(|p| p.get("state"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| matches!(s, "merged" | "closed"));
+        let kept = after
+            .list(Collection::Todos)
+            .iter()
+            .any(|a| card_url(a) == Some(url));
+        if !ended && !kept {
+            let title = t.get("title").and_then(Value::as_str).unwrap_or("untitled");
+            lines.push(format!("{dom} withdrew its card for {url}: {title}."));
+        }
+    }
+    let old = before.list(Collection::Changes).len();
+    let changes = after.list_mut(Collection::Changes);
+    for line in lines {
+        // An edit is stamped once to check it and once to write it.
+        let said = |c: &Value| c.get("text").and_then(Value::as_str) == Some(line.as_str());
+        if !changes.iter().skip(old).any(said) {
+            changes.push(serde_json::json!({"when": crate::now(), "text": line}));
+        }
+    }
+}
+
+/// What the page and GitHub make of a card: a domain's re-card drops these, and it sets none.
+const CARD_PROGRESS: [&str; 5] = [
+    "queued",
+    "auto",
+    "awaiting",
+    "rate_limited",
+    "queue_ejected",
+];
+
+/// Whether a domain's change to a card leaves alone what the page and GitHub made of it.
+fn keeps_progress(before: Option<&Value>, after: Option<&Value>) -> bool {
+    let of = |d: Option<&Value>, k: &str| {
+        d.and_then(|d| d.get("merge"))
+            .and_then(|m| m.get(k))
+            .cloned()
+    };
+    CARD_PROGRESS.iter().all(|k| {
+        let now = of(after, k);
+        now.is_none() || now == of(before, k)
+    })
 }
 
 /// Event kinds the commands a domain or task runs write: gates, the guard, receipts, settlements,
@@ -439,11 +504,14 @@ fn domain(
                     && is(r.before, "name")
                     && thread_fields_only(r)
             }
-            Collection::Decisions | Collection::Todos => match (r.before, r.after) {
-                (None, a) => is(a, "owner"),
-                (b, None) => is(b, "owner"),
-                (b, a) => is(b, "owner") && is(a, "owner") && same(b, a, "domain"),
-            },
+            Collection::Decisions | Collection::Todos => {
+                keeps_progress(r.before, r.after)
+                    && match (r.before, r.after) {
+                        (None, a) => is(a, "owner"),
+                        (b, None) => is(b, "owner"),
+                        (b, a) => is(b, "owner") && is(a, "owner") && same(b, a, "domain"),
+                    }
+            }
             Collection::Prs => pr(dom, before, r),
             Collection::Spend | Collection::Changes => {
                 r.before.is_none() && (r.coll != Collection::Spend || is(r.after, "domain"))
