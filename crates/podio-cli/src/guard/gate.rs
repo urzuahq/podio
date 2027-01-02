@@ -47,13 +47,6 @@ fn nearest_dir(path: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-fn garita() -> String {
-    std::env::var("PODIO_GARITA")
-        .ok()
-        .filter(|g| !g.is_empty())
-        .unwrap_or_else(|| "garita".into())
-}
-
 fn text(v: &Value, k: &str) -> String {
     v.get(k).and_then(Value::as_str).unwrap_or("").to_string()
 }
@@ -96,7 +89,11 @@ pub(super) fn ask(path: &Path) -> Answer {
 }
 
 fn policy(top: &Path, base: &str, rel: &Path) -> Answer {
-    let mut cmd = Command::new(garita());
+    let garita = match crate::web::isolated::garita() {
+        Ok(g) => g,
+        Err(why) => return Answer::Unanswered(why),
+    };
+    let mut cmd = Command::new(garita);
     cmd.arg("policy")
         .arg("--work-tree")
         .arg(top)

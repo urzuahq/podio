@@ -832,3 +832,20 @@ fn the_page_skips_no_gate_on_a_verdict_it_did_not_ask_for() {
     assert_eq!(state("domain/api"), "skipped");
     assert_ne!(state("kit/page"), "skipped");
 }
+
+#[test]
+fn a_garita_named_without_its_full_path_is_refused() {
+    let e = Env::new(true);
+    fs::copy(e.dir.join("opt/garita"), e.dir.join("bin/garita")).unwrap();
+    for named in ["garita", "opt/garita", "./opt/garita"] {
+        let o = e
+            .command("domain/api", &["pr", "add", PR])
+            .env("PODIO_GARITA", named)
+            .output()
+            .unwrap();
+        let got: Value = serde_json::from_slice(&o.stdout).unwrap();
+        let why = got["unjudged"].as_str().unwrap_or_default();
+        assert!(why.contains("isn't a full path"), "{named}: {got}");
+        assert_eq!(got["merged_by"], "user", "{named}: {got}");
+    }
+}
