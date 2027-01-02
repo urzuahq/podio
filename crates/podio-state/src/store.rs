@@ -500,12 +500,13 @@ impl Store {
         payload: &Value,
         once: Option<&Once<'_>>,
     ) -> Result<i64, Error> {
+        // Whose a receipt is depends on who logged it first, so no writer comes in between.
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         writable(&self.conn)?;
         check_logged(&self.conn, actor, (kind, key), payload, None)?;
         if kind == "pr.review" {
             owner::check_review(actor, &read_state(&self.conn)?, key)?;
         }
-        let tx = self.conn.unchecked_transaction()?;
         self.conn.execute(
             "INSERT INTO events (ts, actor, kind, key, payload) VALUES (?, ?, ?, ?, ?)",
             params![crate::now(), actor.to_string(), kind, key, dumps(payload)],

@@ -362,6 +362,50 @@ fn signature_verifies(r: &Map<String, Value>) -> bool {
         .is_some_and(|s| s.verifies(id))
 }
 
+/// Logs a receipt once: one the store holds as it is counts as recorded, whoever logged it. A
+/// later copy is logged only for the first signature it brings.
+fn record_receipt(
+    store: &Store,
+    actor: &Actor,
+    rid: &str,
+    receipt: &Value,
+    relayed: Option<String>,
+) -> R {
+    let held = || events_of(store, "proof.receipt", Some(rid));
+    let has = |all: &[Value]| all.iter().any(|e| e["receipt"] == *receipt);
+    let recorded = held()?;
+    if has(&recorded) {
+        return Ok(());
+    }
+    let mut payload = json!({"receipt": receipt});
+    let from = match recorded.first() {
+        None => relayed.map(Value::String),
+        Some(first) => {
+            let signs = |r: &Value| {
+                r.as_object()
+                    .is_some_and(|m| signed(m) && signature_verifies(m))
+            };
+            if !signs(receipt) || recorded.iter().any(|e| signs(&e["receipt"])) {
+                return die(format!(
+                    "receipt {rid} is recorded already, and this copy differs from it"
+                ));
+            }
+            first
+                .get("relayed_from")
+                .filter(|v| common::is_set(Some(v)))
+                .cloned()
+        }
+    };
+    if let Some(from) = from {
+        payload["relayed_from"] = from;
+    }
+    // Another agent's may have been logged since `recorded` was read.
+    log_event(store, actor, "proof.receipt", rid, &payload).or_else(|e| match held() {
+        Ok(all) if has(&all) => Ok(()),
+        _ => Err(e),
+    })
+}
+
 fn receipt_add(ctx: &Ctx, file: &str) -> R<u8> {
     scope_of(ctx)?;
     let actor = actor(ctx, true)?;
@@ -382,34 +426,7 @@ fn receipt_add(ctx: &Ctx, file: &str) -> R<u8> {
     }
     let rid = r["id"].as_str().unwrap_or_default().to_string();
     let store = open(ctx)?;
-    let recorded = events_of(&store, "proof.receipt", Some(&rid))?;
-    match recorded.first() {
-        None => {
-            let mut payload = json!({"receipt": r});
-            if let Some(host) = relayed {
-                payload["relayed_from"] = host.into();
-            }
-            log_event(&store, &actor, "proof.receipt", &rid, &payload)?;
-        }
-        Some(first)
-            if r.as_object().is_some_and(signed)
-                && !recorded.iter().any(|e| {
-                    e["receipt"]
-                        .as_object()
-                        .is_some_and(|m| signed(m) && signature_verifies(m))
-                }) =>
-        {
-            let mut payload = json!({"receipt": r});
-            if let Some(from) = first
-                .get("relayed_from")
-                .filter(|v| common::is_set(Some(v)))
-            {
-                payload["relayed_from"] = from.clone();
-            }
-            log_event(&store, &actor, "proof.receipt", &rid, &payload)?;
-        }
-        Some(_) => {}
-    }
+    record_receipt(&store, &actor, &rid, &r, relayed)?;
     out(&json!({"receipt": rid}));
     Ok(0)
 }
