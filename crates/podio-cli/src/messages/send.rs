@@ -569,7 +569,8 @@ pub(super) fn run(ctx: &Ctx, who: &Actor, a: Args) -> Result<ExitCode> {
     } else {
         Vec::new()
     };
-    let reference = a.reference.clone().map_or(Value::Null, Value::String);
+    let about = a.reference.as_deref().map(crate::outside::field);
+    let reference = about.clone().map_or(Value::Null, Value::String);
     let decided = |st: &mut State| -> Result<Decided> {
         if let Some(k) = &request {
             if let Some(shown) = already(st, &sender, k, (&a.to, &a.kind, &body))? {
@@ -738,17 +739,14 @@ pub(super) fn run(ctx: &Ctx, who: &Actor, a: Args) -> Result<ExitCode> {
         let header = crate::prompt::defang(&format!(
             "FROM: {sender} · KIND: {} · REF: {}",
             a.kind,
-            a.reference
-                .as_deref()
-                .filter(|r| !r.is_empty())
-                .unwrap_or("-")
+            about.as_deref().filter(|r| !r.is_empty()).unwrap_or("-")
         ));
         let text = format!("{header}\n\n{}\n", strip(&body));
         let m = Outgoing {
             to: a.to.clone(),
             from: sender.clone(),
             kind: a.kind.clone(),
-            reference: a.reference.clone(),
+            reference: about.clone(),
             summary,
             text: text.clone(),
             needs_reply,

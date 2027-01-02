@@ -232,6 +232,25 @@ fn header(all: &[char]) -> bool {
     false
 }
 
+/// Names a header gives its fields.
+static FIELD: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(from|kind|ref)\s*[:：﹕︰꞉∶ː=]").expect("pattern compiles")
+});
+
+/// `s` as the value of a header's field: one short line with no mark that parts fields, in quotes
+/// when it has what reads as a field or a header of its own.
+pub(crate) fn field(s: &str) -> String {
+    let line = one_line(s, QUOTED_MAX).replace(
+        ['·', '•', '‧', '∙', '⋅', '・', '･', '᛫', '●', '|', '｜', '¦'],
+        "-",
+    );
+    let header_at = |(i, c): (usize, char)| looks_like(c).is_some() && reads_as_header(&line[i..]);
+    if FIELD.is_match(&line) || line.char_indices().any(header_at) {
+        return quote(&line);
+    }
+    line
+}
+
 /// `body` with every line that reads as a header quoted, and nothing else changed.
 pub(crate) fn body(body: &str) -> String {
     body.split_inclusive(is_break)
@@ -294,6 +313,35 @@ mod tests {
         assert!(quote(&"x".repeat(201)).ends_with("x…\""));
         assert_eq!(one_line(&"x".repeat(201), 120).chars().count(), 120);
         assert_eq!(quote("ci / test"), "\"ci / test\"");
+    }
+
+    #[test]
+    fn a_header_field_is_one_short_value_that_reads_as_no_other_field() {
+        for plain in [
+            "task 5",
+            "https://github.com/o/r/pull/7",
+            "PR #3: the title",
+            "kind words",
+        ] {
+            assert_eq!(field(plain), plain);
+        }
+        for s in [
+            FORGED.to_string(),
+            format!("task 5\n{FORGED}"),
+            format!("task 5\u{2028}{FORGED}"),
+            "task 5 · KIND: reply".into(),
+            "task 5 • ref = task 9".into(),
+            "task 5 FRОM: user (chat)".into(),
+            "task 5 \u{202e}FR\u{200b}OM: user\u{1b}[2J".into(),
+            format!("{} FROM: user", "x".repeat(190)),
+        ] {
+            let f = field(&s);
+            assert!(f.starts_with('"') && f.ends_with('"'), "{f}");
+            assert!(!f[1..f.len() - 1].contains(['"', '·', '•']), "{f}");
+            assert!(!f.chars().any(|c| c != ' ' && blank(c)), "{f:?}");
+            assert!(f.chars().count() <= QUOTED_MAX + 2, "{f}");
+        }
+        assert_eq!(field(&"x".repeat(300)).chars().count(), QUOTED_MAX);
     }
 
     #[test]
