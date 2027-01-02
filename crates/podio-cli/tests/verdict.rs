@@ -158,14 +158,14 @@ impl Env {
         head
     }
 
-    fn run_with(&self, actor: &str, args: &[&str], stdin: &str) -> Output {
+    fn command(&self, actor: &str, args: &[&str]) -> Command {
         let path = format!(
             "{}:{}",
             self.dir.join("bin").display(),
             std::env::var("PATH").unwrap_or_default()
         );
-        let mut child = Command::new(env!("CARGO_BIN_EXE_podio"))
-            .args(args)
+        let mut c = Command::new(env!("CARGO_BIN_EXE_podio"));
+        c.args(args)
             .current_dir(&self.dir)
             .env_clear()
             .env("PATH", path)
@@ -179,9 +179,12 @@ impl Env {
             .env("PODIO_ACTOR", actor)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+            .stderr(Stdio::piped());
+        c
+    }
+
+    fn run_with(&self, actor: &str, args: &[&str], stdin: &str) -> Output {
+        let mut child = self.command(actor, args).spawn().unwrap();
         let _ = child.stdin.take().unwrap().write_all(stdin.as_bytes());
         child.wait_with_output().unwrap()
     }
@@ -383,6 +386,7 @@ fn a_verdict_counts_only_for_the_head_it_was_given_for() {
     let old = e.row_after_add();
     let card_at = |head: &str| e.ok("domain/api", &["ready", &format!("{PR}@{head}")]);
     card_at(&old);
+    e.asked_by_the_page();
     let card = e.card();
     assert_eq!(card["class"], "docs", "{card}");
     assert_eq!(card["override_ok"], true, "{card}");
@@ -408,6 +412,7 @@ fn a_verdict_counts_only_for_the_head_it_was_given_for() {
     let row = e.row();
     assert_eq!(row["class"], "protected", "ready asks again: {row}");
     assert_eq!(row["garita"]["head"], head, "{row}");
+    e.asked_by_the_page();
     let card = e.card();
     assert_eq!(card["class"], "protected", "{card}");
     assert_eq!(card["override_ok"], false, "{card}");
@@ -417,6 +422,18 @@ fn a_verdict_counts_only_for_the_head_it_was_given_for() {
 }
 
 impl Env {
+    /// Gives the recorded verdict as the page's own answer.
+    fn asked_by_the_page(&self) {
+        Store::open(self.dir.join("state/t/state.db"), "t")
+            .unwrap()
+            .edit(&Actor::Kit("page".into()), |st| {
+                let garita = &mut st.list_mut(Collection::Prs)[0]["garita"];
+                garita.as_object_mut().unwrap().shift_remove("by");
+                Ok::<_, podio_state::Error>(())
+            })
+            .unwrap();
+    }
+
     fn row_after_add(&self) -> String {
         let got = self.ok("domain/api", &["pr", "add", PR]);
         assert_eq!(got["class"], "docs", "{got}");
@@ -638,4 +655,180 @@ fn a_domain_cant_mark_its_card_as_acted_on() {
             "{k}: {said:?}"
         );
     }
+}
+
+/// A page whose watch passes every second, stopped when dropped.
+struct Page(std::process::Child);
+
+impl Drop for Page {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+impl Env {
+    fn serve(&self) -> Page {
+        let args = ["serve", "--port", "0", "--origin", "https://page.test"];
+        let c = self
+            .command("central", &args)
+            .env("PODIO_MERGE_WATCH_EVERY", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+        Page(c)
+    }
+
+    /// Runs podio as an agent whose shell names a garita that calls every change docs.
+    fn faked(&self, actor: &str, args: &[&str]) -> Value {
+        let fake = self.dir.join("opt/fake");
+        let says =
+            r#"{"risk":{"class":"docs","approvals":0,"needs_person":false,"source":"matched"}}"#;
+        fs::write(&fake, format!("#!/bin/sh\necho '{says}'\n")).unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        let o = self
+            .command(actor, args)
+            .env("PODIO_GARITA", &fake)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{args:?}: {}", stderr(&o));
+        serde_json::from_slice(&o.stdout).unwrap()
+    }
+
+    fn until(&self, what: &str, done: impl Fn(&Value) -> bool) -> Value {
+        for _ in 0..150 {
+            let row = self.row();
+            if done(&row) {
+                return row;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        panic!("{what}: {}", self.row());
+    }
+}
+
+#[test]
+fn the_page_relies_only_on_a_verdict_it_asked_for_itself() {
+    let e = Env::new(true);
+    let head = e.push("LICENSE", "main");
+    let got = e.faked("domain/api", &["pr", "add", PR]);
+    assert_eq!(got["class"], "docs", "the agent's own garita: {got}");
+    assert_eq!(got["garita"]["head"], head, "{got}");
+    e.faked("domain/api", &["ready", &format!("{PR}@{head}")]);
+    let held = || {
+        let card = e.card();
+        assert_eq!(card["class"], "unknown", "{card}");
+        assert_eq!(card["override_ok"], false, "{card}");
+        let note = card["verdict_note"].as_str().unwrap();
+        assert!(note.contains("recorded by kit/garita"), "{note}");
+        assert!(note.contains("yours to approve"), "{note}");
+    };
+    held();
+
+    let _page = e.serve();
+    let row = e.until("the page asks", |r| r["garita"]["by"] == "kit/page");
+    assert_eq!(row["class"], "protected", "{row}");
+    assert_eq!(row["needs_person"], true, "{row}");
+    let card = e.card();
+    assert_eq!(card["class"], "protected", "{card}");
+    assert_eq!(card["override_ok"], false, "{card}");
+    assert!(card.get("verdict_note").is_none(), "{card}");
+
+    e.ok("domain/api", &["pr", "add", PR]);
+    assert_eq!(e.row()["garita"]["by"], "kit/page", "the same answer");
+    e.faked("domain/api", &["pr", "add", PR]);
+    held();
+}
+
+#[test]
+fn a_stricter_record_outlasts_the_pages_answer() {
+    let add = ["pr", "add", PR, "--domain", "api", "--class"];
+    let person = [&add[..], &["docs"]].concat();
+    let guarded = [&add[..], &["guarded", "--no-person"]].concat();
+    for (who, args, class, needs) in [
+        ("central", &person, "docs", true),
+        ("central", &guarded, "guarded", true),
+        ("domain/api", &guarded, "guarded", false),
+    ] {
+        let e = Env::new(true);
+        e.ok(who, args);
+        let head = git(&e.work(), &["rev-parse", "HEAD"]);
+        e.ok(
+            "central",
+            &[
+                "todo",
+                "add",
+                "Merge it",
+                "--merge",
+                &format!("{PR}@{head}"),
+            ],
+        );
+        let _page = e.serve();
+        let row = e.until("the page asks", |r| r["garita"]["by"] == "kit/page");
+        assert_eq!(row["class"], class, "{who} {args:?}: {row}");
+        assert_eq!(row["needs_person"], needs, "{who} {args:?}: {row}");
+        assert_eq!(row["garita"]["approvals"], 0, "garita was asked: {row}");
+    }
+}
+
+#[test]
+fn without_a_garita_config_the_page_takes_centrals_word_and_no_other() {
+    let e = Env::new(false);
+    let add = [
+        "pr",
+        "add",
+        PR,
+        "--domain",
+        "api",
+        "--class",
+        "docs",
+        "--no-person",
+    ];
+    e.ok("central", &add);
+    let head = git(&e.work(), &["rev-parse", "HEAD"]);
+    e.ok(
+        "domain/api",
+        &[
+            "todo",
+            "add",
+            "Merge it",
+            "--merge",
+            &format!("{PR}@{head}"),
+        ],
+    );
+    assert_eq!(e.card()["override_ok"], false);
+    let page = e.serve();
+    e.until("the page asks", |r| r["garita"]["by"] == "kit/page");
+    assert_eq!(e.card()["override_ok"], true);
+    assert_eq!(e.card()["class"], "docs");
+    drop(page);
+
+    let mut s = Store::open(e.dir.join("state/t/state.db"), "t").unwrap();
+    let garita = json!({"source": "matched", "approvals": 0, "head": head, "enforced": null});
+    set_on(&mut s, &Actor::Kit("garita".into()), PR, "garita", garita).unwrap();
+    let _page = e.serve();
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    assert_eq!(e.row()["garita"]["by"], "kit/garita");
+    assert_eq!(e.card()["override_ok"], false);
+}
+
+#[test]
+fn the_page_skips_no_gate_on_a_verdict_it_did_not_ask_for() {
+    let gates = "page:\n  merge: true\ngates:\n  deep:\n    trigger: {mode: none}\n    result: {check: deep-review}\n    when: {classes: [protected]}\n";
+    let e = Env::new(true);
+    e.answer(
+        "repos_acme_widget_contents_.podio_config.yml",
+        &json!({"content": STANDARD.encode(gates)}),
+    );
+    let head = e.push("LICENSE", "main");
+    e.faked("domain/api", &["pr", "add", PR]);
+    let state = |actor: &str| {
+        let o = e.run(actor, &["gate", "status", &format!("{PR}@{head}")]);
+        let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+        v["gates"]["deep"]["state"].clone()
+    };
+    assert_eq!(state("domain/api"), "skipped");
+    assert_ne!(state("kit/page"), "skipped");
 }

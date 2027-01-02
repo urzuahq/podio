@@ -221,6 +221,7 @@
             "approvals": {"type": ["integer", "null"]},
             "author_counts": {"type": ["boolean", "null"]},
             "head": {"type": "string", "minLength": 1},
+            "by": {"type": "string", "minLength": 1},
             "required": {"type": "array", "items": {"type": ["string", "null"]}}
           }
         },

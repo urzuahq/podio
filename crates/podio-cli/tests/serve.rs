@@ -209,10 +209,22 @@ impl Env {
         Store::open(self.dir.join("state/t/state.db"), "t").unwrap()
     }
 
+    /// Changes the store as central, its PRs' verdicts as the page's own answers.
     fn edit(&self, f: impl FnOnce(&mut State)) {
-        self.store()
+        let mut store = self.store();
+        store
             .edit(&Actor::Central, |st| {
                 f(st);
+                Ok(())
+            })
+            .unwrap();
+        store
+            .edit(&Actor::Kit("page".into()), |st| {
+                for p in st.list_mut(Collection::Prs) {
+                    if let Some(g) = p.get_mut("garita").and_then(Value::as_object_mut) {
+                        g.shift_remove("by");
+                    }
+                }
                 Ok(())
             })
             .unwrap();

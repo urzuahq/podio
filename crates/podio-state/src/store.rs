@@ -698,13 +698,15 @@ impl Store {
     }
 }
 
-/// What the store itself sets in a change: a domain's name on what it adds, and a PR's earlier owners.
+/// What the store itself sets in a change: a domain's name on what it adds, who gave a PR's
+/// verdict, and its earlier owners.
 fn stamp(conn: &Connection, actor: &Actor, before: &State, after: &mut State) -> Result<(), Error> {
     owner::stamp(actor, before, after)?;
     let url = |p: &Value| p.get("url").and_then(Value::as_str).map(str::to_string);
     for pr in after.list_mut(Collection::Prs) {
         let key = url(pr);
         let was = before.list(Collection::Prs).iter().find(|p| url(p) == key);
+        owner::verdict_by(actor, was, pr);
         let same = |k: &str| was.is_some_and(|b| b.get(k) == pr.get(k));
         if same("domain") && same("past_owners") {
             continue;

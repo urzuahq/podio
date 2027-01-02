@@ -686,6 +686,34 @@ const PR_VERDICT: [&str; 6] = [
 /// on, whether the PR is on the person's page and which receipts are for its head.
 const PR_FACTS: [&str; 3] = ["state", "merged_at", "head"];
 
+/// Puts in `garita.by` who gave a PR's verdict: the actor of the write that last changed it, or the
+/// page whenever it records one without `by`. Any other `by` in a write is undone.
+pub(crate) fn verdict_by(actor: &Actor, was: Option<&Value>, pr: &mut Value) {
+    let by = |p: Option<&Value>| p.and_then(|p| p.get("garita")?.get("by")).cloned();
+    let core = |p: Option<&Value>| {
+        let mut garita = p.and_then(|p| p.get("garita")).cloned();
+        if let Some(Value::Object(g)) = &mut garita {
+            g.shift_remove("by");
+        }
+        let of = |k: &str| p.and_then(|p| p.get(k)).cloned();
+        (of("class"), of("needs_person"), garita)
+    };
+    let (old, given) = (by(was), by(Some(pr)));
+    let asked = matches!(actor, Actor::Kit(k) if k == "page") && given != old;
+    let now = if was.is_some() && core(was) == core(Some(pr)) && !asked {
+        old
+    } else {
+        Some(Value::String(actor.to_string()))
+    };
+    let Some(g) = pr.get_mut("garita").and_then(Value::as_object_mut) else {
+        return;
+    };
+    match now {
+        Some(v) => g.insert("by".into(), v),
+        None => g.shift_remove("by"),
+    };
+}
+
 /// Whether a domain's change leaves what GitHub said alone.
 fn keeps_facts(before: Option<&Value>, after: &Value) -> bool {
     let set =

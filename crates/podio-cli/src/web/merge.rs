@@ -3424,7 +3424,7 @@ fn watch_over(app: &App, did: &mut Vec<Value>) {
     }
 }
 
-/// Asks garita about one open card whose recorded verdict isn't for its head, each head at most
+/// Asks garita about one open card without a verdict of the page's own for its head, each head at most
 /// every 20 watch periods. A card the person already approved keeps the class they saw.
 fn refresh_verdicts(app: &App) {
     let Ok(st) = read(app) else { return };
@@ -3441,7 +3441,7 @@ fn refresh_verdicts(app: &App) {
             .iter()
             .find(|p| text(p, "url") == Some(url));
         if approved
-            || row.is_none_or(|p| verdict::counts(p, head))
+            || row.is_none_or(|p| verdict::by_page(p, head))
             || !due(
                 scoped(app, &format!("verdict:{url}@{head}")),
                 await_every() * 20,

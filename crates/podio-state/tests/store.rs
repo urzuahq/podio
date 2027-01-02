@@ -1483,3 +1483,38 @@ fn a_domains_event_names_no_other_domains_task_or_pr_anywhere() {
         }
     }
 }
+
+#[test]
+fn a_prs_verdict_names_the_actor_that_gave_it_whatever_a_write_says() {
+    let t = Tmp::new();
+    let mut s = t.open();
+    let page = Actor::Kit("page".into());
+    let command = Actor::Kit("garita".into());
+    let row = |class: &str, by: Option<&str>| {
+        let mut r = json!({"url": "https://github.com/o/r/pull/1", "repo": "o/r", "number": 1,
+            "domain": "app", "added": "2026-12-09T10:00:00+00:00", "class": class,
+            "needs_person": false, "garita": {"source": "matched", "head": "a".repeat(40)}});
+        if let Some(by) = by {
+            r["garita"]["by"] = json!(by);
+        }
+        r
+    };
+    for (who, class, said, by) in [
+        (&command, "docs", Some("kit/page"), "kit/garita"),
+        (&command, "docs", Some("kit/page"), "kit/garita"),
+        (&central(), "docs", Some("kit/page"), "kit/garita"),
+        (&domain("app"), "docs", Some("kit/page"), "kit/garita"),
+        (&page, "docs", Some("kit/garita"), "kit/garita"),
+        (&page, "docs", None, "kit/page"),
+        (&page, "docs", None, "kit/page"),
+        (&command, "docs", None, "kit/page"),
+        (&command, "docs", Some("kit/garita"), "kit/page"),
+        (&command, "code", Some("kit/page"), "kit/garita"),
+        (&page, "code", None, "kit/page"),
+        (&central(), "docs", Some("kit/page"), "central"),
+    ] {
+        s.put(who, Collection::Prs, row(class, said)).unwrap();
+        let held = s.list(Collection::Prs).unwrap()[0]["garita"]["by"].clone();
+        assert_eq!(held, by, "{who} {class} {said:?}");
+    }
+}
