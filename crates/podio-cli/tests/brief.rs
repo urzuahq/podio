@@ -90,8 +90,10 @@ impl Env {
         fs::write(self.dir.join("gh").join(name), text).unwrap();
     }
 
+    /// The batched reads; `pr add` reads the PR's head on its own.
     fn gh_calls(&self) -> usize {
-        fs::read_to_string(self.dir.join("gh/calls")).map_or(0, |t| t.lines().count())
+        fs::read_to_string(self.dir.join("gh/calls"))
+            .map_or(0, |t| t.lines().filter(|l| l.contains("graphql")).count())
     }
 }
 

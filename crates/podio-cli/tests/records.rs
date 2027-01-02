@@ -382,11 +382,12 @@ fn a_domain_taking_an_ownerless_pr_may_report_the_same_verdict() {
     assert!(o.status.success());
     let pr: Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(pr["domain"], "billing");
-    assert_eq!(pr["garita"]["source"], "config");
+    assert_eq!(pr["garita"]["source"], "recorded");
+    assert_eq!(pr["class"], "infra");
 }
 
 #[test]
-fn a_domain_adding_a_new_pr_still_sets_its_class() {
+fn a_domains_class_for_a_new_pr_waits_for_garitas_answer() {
     let e = Env::new();
     e.ok("central", &["thread", "add", "billing", "--tier", "domain"]);
     let pr = e.ok(
@@ -400,8 +401,10 @@ fn a_domain_adding_a_new_pr_still_sets_its_class() {
             "--no-person",
         ],
     );
-    assert_eq!(pr["class"], "docs");
-    assert_eq!(pr["needs_person"], false);
+    assert_eq!(pr["class"], "unknown");
+    assert_eq!(pr["needs_person"], true);
+    assert_eq!(pr["merged_by"], "user");
+    assert!(pr["unjudged"].is_string(), "{pr}");
 }
 
 #[test]

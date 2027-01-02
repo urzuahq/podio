@@ -399,10 +399,15 @@ fn pr(dom: &str, before: &State, r: &RecordChange<'_>) -> bool {
         .before
         .is_none_or(|b| owner(Some(b)).is_none_or(|o| o == dom));
     let Some(after) = r.after else {
-        return r
-            .before
-            .is_some_and(|b| owner(Some(b)).as_deref() == Some(dom));
+        return r.before.is_some_and(|b| {
+            owner(Some(b)).as_deref() == Some(dom)
+                && b.get("user_class").is_none_or(Value::is_null)
+                && b.get("garita").and_then(|g| g.get("source")) != Some(&"recorded".into())
+        });
     };
+    if !keeps_verdict(r.before, after) {
+        return false;
+    }
     if let Some(b) = r.before {
         if b.get("handed_by").and_then(Value::as_str) == Some(dom)
             && only_changes(b, after, &PR_WAITS)
@@ -432,6 +437,45 @@ fn pr(dom: &str, before: &State, r: &RecordChange<'_>) -> bool {
         }
         None => false,
     }
+}
+
+/// The `pr` fields that decide who merges it. Central, the page and the command that asks garita
+/// write them; a domain's own row starts as the person's.
+const PR_VERDICT: [&str; 6] = [
+    "class",
+    "user_class",
+    "needs_person",
+    "garita",
+    "files",
+    "overridden",
+];
+
+/// Whether a domain's change leaves the verdict alone, and skips no gate but by the gate's rule.
+fn keeps_verdict(before: Option<&Value>, after: &Value) -> bool {
+    let verdict = match before {
+        Some(_) => PR_VERDICT.iter().all(|k| same(before, Some(after), k)),
+        None => {
+            after.get("class").and_then(Value::as_str) == Some("unknown")
+                && after.get("needs_person") == Some(&Value::Bool(true))
+                && PR_VERDICT
+                    .iter()
+                    .filter(|k| !["class", "needs_person"].contains(k))
+                    .all(|k| after.get(*k).is_none())
+        }
+    };
+    let gates = |d: Option<&Value>| {
+        d.and_then(|d| d.get("gates"))
+            .and_then(Value::as_object)
+            .cloned()
+    };
+    let was = gates(before).unwrap_or_default();
+    verdict
+        && gates(Some(after)).unwrap_or_default().iter().all(|(n, g)| {
+            let text = |k: &str| g.get(k).and_then(Value::as_str).unwrap_or_default();
+            text("state") != "skipped"
+                || was.get(n) == Some(g)
+                || text("why").starts_with("by rule ")
+        })
 }
 
 /// Whether a domain may make this change to its task. It may free a reserved price only when the

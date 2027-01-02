@@ -33,6 +33,7 @@ pub(crate) mod thread;
 pub(crate) mod todo;
 pub(crate) mod tz;
 mod usage;
+pub(crate) mod verdict;
 
 #[derive(clap::Subcommand)]
 pub(crate) enum Cmd {

@@ -30,6 +30,7 @@ use crate::records::github::{approval_checks, merge_enabled, merge_page};
 use crate::records::page::{self, class_needs_person, Github, Prs, Seen};
 use crate::records::ratelimit;
 use crate::records::tz::Zone;
+use crate::records::verdict;
 
 const BATCH_MAX: usize = 20;
 const LIMIT_TRIES: u64 = 8;
@@ -129,7 +130,7 @@ pub(super) fn merge_todo(st: &State, id: &str) -> Result<MergeTodo, Outcome> {
     let Some((repo, _)) = gh::repo_of(&url).filter(|_| SHA40.is_match(&head)) else {
         return Err(no(400, "this task has no merge"));
     };
-    let class = page::class_of(st, &url).to_string();
+    let class = page::class_of(st, &url, &head).to_string();
     Ok(MergeTodo {
         t,
         m,
@@ -777,7 +778,7 @@ fn merge_todo_now(
             .list(Collection::Prs)
             .iter()
             .find(|p| text(p, "url") == Some(mt.url.as_str()));
-        if class_needs_person(&st, rec) {
+        if class_needs_person(&st, rec, &mt.head) {
             return no(403, "override refused: this PR's class needs a person, so it merges only once GitHub's checks and review pass");
         }
     }
@@ -2575,7 +2576,11 @@ pub(super) fn add_checks(app: &App, doc: &mut Value, now_s: i64, every: i64, pau
                 bypass.push(b.clone());
             }
         }
+        let note = page::moved_note(&check);
         c["merge_check"] = check;
+        if let Some(note) = note {
+            c["merge_check"]["verdict_note"] = json!(note);
+        }
         if let Some(g) = gates {
             c["gates"] = g;
         }
@@ -3413,6 +3418,38 @@ fn watch_over(app: &App, did: &mut Vec<Value>) {
     }
 }
 
+/// Asks garita about one open card whose recorded verdict isn't for its head, each head at most
+/// every 20 watch periods. A card the person already approved keeps the class they saw.
+fn refresh_verdicts(app: &App) {
+    let Ok(st) = read(app) else { return };
+    for t in st.list(Collection::Todos).iter().filter(|t| todo_open(t)) {
+        let m = &t["merge"];
+        let (Some(url), Some(head)) = (text(m, "url"), text(m, "head")) else {
+            continue;
+        };
+        let approved = ["awaiting", "queued", "auto", "rate_limited"]
+            .iter()
+            .any(|k| is_set(m.get(*k)));
+        let row = st
+            .list(Collection::Prs)
+            .iter()
+            .find(|p| text(p, "url") == Some(url));
+        if approved
+            || row.is_none_or(|p| verdict::counts(p, head))
+            || !due(
+                scoped(app, &format!("verdict:{url}@{head}")),
+                await_every() * 20,
+            )
+        {
+            continue;
+        }
+        if let Err(e) = verdict::refresh(&app.ctx, &page_actor(), url) {
+            eprintln!("podio serve: {url}'s verdict wasn't recorded: {e}");
+        }
+        return;
+    }
+}
+
 /// Merges each approved card whose checks turned green; marks it failed if they stay red.
 pub(super) fn watch_awaiting(app: &App) -> Vec<Value> {
     let mut did = Vec::new();
@@ -3422,6 +3459,7 @@ pub(super) fn watch_awaiting(app: &App) -> Vec<Value> {
     watch_held(app, &mut did);
     watch_rate_held(app, &mut did);
     watch_over(app, &mut did);
+    refresh_verdicts(app);
     super::allow::watch(app, &mut did);
     let Ok(st) = read(app) else { return did };
     let limited = ratelimit::names_recorded_limit;

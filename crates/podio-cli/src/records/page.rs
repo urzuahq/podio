@@ -12,6 +12,7 @@ use super::common::{die, is_set, out, py_str, repr, text, Res};
 use super::derive::{settled, todo_open, waits_on};
 use super::github::gh_read;
 use super::policy::not_independent;
+use super::verdict::counts;
 use crate::scope::Ctx;
 use crate::settings::{self, Span, PERSON};
 
@@ -231,13 +232,16 @@ pub(crate) fn guarded(st: &State) -> Vec<String> {
 }
 
 /// Whether no one but the person may merge this PR's class: guarded, given approvals by garita,
-/// or unknown. A PR podio has no record of counts as unknown.
-pub(crate) fn class_needs_person(st: &State, pr: Option<&Value>) -> bool {
-    needs_person_with(&guarded(st), pr)
+/// or unknown. A PR podio has no record of counts as unknown, and so does one whose verdict isn't
+/// for `head`.
+pub(crate) fn class_needs_person(st: &State, pr: Option<&Value>, head: &str) -> bool {
+    needs_person_with(&guarded(st), pr, head)
 }
 
-fn needs_person_with(guard: &[String], pr: Option<&Value>) -> bool {
-    let Some(pr) = pr else { return true };
+fn needs_person_with(guard: &[String], pr: Option<&Value>, head: &str) -> bool {
+    let Some(pr) = pr.filter(|p| counts(p, head)) else {
+        return true;
+    };
     let classes: Vec<&str> = ["class", "user_class"]
         .iter()
         .filter_map(|k| text(pr, k))
@@ -253,19 +257,58 @@ fn needs_person_with(guard: &[String], pr: Option<&Value>) -> bool {
         || approvals > 0.0
 }
 
-fn class_shown(pr: &Value) -> Option<&str> {
+/// Whether the recorded verdict was given for a head other than `head`.
+fn outdated(pr: &Value, head: &str) -> bool {
+    is_set(pr["garita"].get("head")) && !counts(pr, head)
+}
+
+/// What a card says of a class that doesn't count for its head.
+fn verdict_note(pr: &Value, head: &str) -> Option<String> {
+    let class = ["user_class", "class"]
+        .iter()
+        .find_map(|k| text(pr, k).filter(|c| !c.is_empty() && *c != "unknown"))?;
+    if counts(pr, head) {
+        return None;
+    }
+    let why = if let Some(was) = text(&pr["garita"], "head") {
+        let was = was.get(..7).unwrap_or(was);
+        format!("The verdict ({class}) is out of date: it was given for {was}, not this head.")
+    } else if text(&pr["garita"], "source") == Some("domain") {
+        format!("No garita verdict: {class} is the domain's own word.")
+    } else {
+        format!("No garita verdict for this head: {class} was recorded without one.")
+    };
+    Some(format!("{why} This PR is yours to approve."))
+}
+
+/// What `check` adds to a card whose PR has moved past its pinned head: its verdict is for the old one.
+pub(crate) fn moved_note(check: &Value) -> Option<String> {
+    let to = check["blocked"]
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .find_map(|b| b.strip_prefix("head moved to "))?;
+    Some(format!(
+        "The verdict is out of date: the PR has moved to {to}. This PR is yours to approve."
+    ))
+}
+
+fn class_shown<'a>(pr: &'a Value, head: &str) -> Option<&'a str> {
+    if outdated(pr, head) {
+        return None;
+    }
     ["user_class", "class"]
         .iter()
         .find_map(|k| text(pr, k).filter(|c| !c.is_empty()))
 }
 
-/// The class a card shows for the PR `url`: `unknown` for one with no row or no class, which is
-/// what merging it would record.
-pub(crate) fn class_of<'a>(st: &'a State, url: &str) -> &'a str {
+/// The class a card at `head` shows for the PR `url`: `unknown` for one with no row, no class or
+/// a verdict for another head, which is what merging it would record.
+pub(crate) fn class_of<'a>(st: &'a State, url: &str, head: &str) -> &'a str {
     st.list(Collection::Prs)
         .iter()
         .find(|p| text(p, "url") == Some(url))
-        .and_then(class_shown)
+        .and_then(|p| class_shown(p, head))
         .unwrap_or("unknown")
 }
 
@@ -305,10 +348,22 @@ fn merge_card(
             card.insert(k.into(), v.clone());
         }
     }
-    card.insert("class".into(), json!(row.doc.and_then(class_shown)));
+    card.insert(
+        "class".into(),
+        json!(row.doc.and_then(|p| {
+            if outdated(p, head) {
+                Some("unknown")
+            } else {
+                class_shown(p, head)
+            }
+        })),
+    );
+    if let Some(note) = row.doc.and_then(|p| verdict_note(p, head)) {
+        card.insert("verdict_note".into(), json!(note));
+    }
     card.insert(
         "override_ok".into(),
-        json!(!needs_person_with(&scan.cfg.guard, row.doc)),
+        json!(!needs_person_with(&scan.cfg.guard, row.doc, head)),
     );
     let button = if is_set(m.get("approve_only")) {
         "approve"
@@ -1573,7 +1628,8 @@ mod tests {
             .push(json!({"id": 3, "title": "M", "since": "s",
             "merge": {"url": url, "head": "a"}}));
         st.list_mut(Collection::Prs)
-            .push(json!({"url": url, "class": "standard", "domain": "api"}));
+            .push(json!({"url": url, "class": "standard", "domain": "api",
+                "garita": {"source": "matched", "head": "a"}}));
         let coll = |s: &str| match s {
             "decision:1" => (Collection::Decisions, 0),
             "todo:2" => (Collection::Todos, 0),

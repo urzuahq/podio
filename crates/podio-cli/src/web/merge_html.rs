@@ -155,7 +155,7 @@ fn pr_detail(card: &Value) -> String {
     let head = s(&card["merge"], "head");
     let mut facts = Vec::new();
     let class = s(card, "class");
-    if !class.is_empty() {
+    if !class.is_empty() && !is_set(c.get("verdict_note")) {
         facts.push(format!("Class: {class}"));
     }
     let aw = &card["merge"]["awaiting"];
@@ -515,6 +515,9 @@ pub(super) fn card(card: &Value) -> String {
         return h;
     }
     h.push_str(&pr_detail(card));
+    if let Some(note) = text(c, "verdict_note").or_else(|| text(card, "verdict_note")) {
+        h.push_str(&line("merge-error", note));
+    }
     if let Some(b) = c.get("bypass").filter(|b| b.is_object()) {
         h.push_str(&bypass_line(b));
     }

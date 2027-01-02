@@ -15,8 +15,11 @@ use crate::scope::Ctx;
 
 mod audit;
 mod prove;
+mod risk;
 mod run;
 pub(crate) mod settle;
+
+pub(crate) use risk::risk_at;
 
 pub(crate) use run::{git, tool_env};
 

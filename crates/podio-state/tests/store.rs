@@ -688,6 +688,16 @@ fn a_domain_records_its_own_prs_and_hands_them_to_the_named_owner() {
     })
     .unwrap();
     let mut pr = example("valid", "pr.json");
+    pr["domain"] = json!("app");
+    assert!(
+        s.put(&domain("app"), Collection::Prs, pr.clone()).is_err(),
+        "a domain's own row starts without a verdict"
+    );
+    for k in ["garita", "user_class", "files", "overridden", "gates"] {
+        pr.as_object_mut().unwrap().shift_remove(k);
+    }
+    pr["class"] = json!("unknown");
+    pr["needs_person"] = json!(true);
     pr["domain"] = json!("web");
     assert!(matches!(
         s.put(&domain("app"), Collection::Prs, pr.clone()),

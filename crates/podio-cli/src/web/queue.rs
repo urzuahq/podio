@@ -103,6 +103,7 @@ fn risk(card: &Value) -> (&'static str, String) {
         return ("high", format!("{class} · needs you"));
     }
     let class = match s(card, "class") {
+        _ if card["merge_check"]["verdict_note"].is_string() => "unknown",
         "" => "unknown",
         c => c,
     };
