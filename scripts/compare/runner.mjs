@@ -18,11 +18,11 @@ const SERVICE = /api error:? \(?(401|403|429|5\d\d)|connection error|request tim
 
 export class Run {
   /// `login` is a command that puts the login in its environment and then starts Claude Code from
-  /// `place`. `agentUsd` is a limit each agent gets from Claude Code itself, should the meter fail.
+  /// `place`, where it finds `program`. `agentUsd` is a limit each agent gets from Claude Code itself, should the meter fail.
   /// `startBelow` is the part of the account's five-hour or weekly limit from which no run goes on that has only begun.
   constructor({
     id, limitUsd = 10, limitMs = 2 * 3600_000, agentUsd = limitUsd, startBelow = 0.7, ledger, logs,
-    login = process.env.COMPARE_CLAUDE, place = join(homedir(), ".local/bin/claude"),
+    login = process.env.COMPARE_CLAUDE, place = join(homedir(), ".local/bin/claude"), program = place,
   }) {
     if (!login) throw new Error("set COMPARE_CLAUDE to the command that starts Claude Code with its login");
     accessSync(login, constants.X_OK);
@@ -30,7 +30,7 @@ export class Run {
     // The launcher lies over `place` and starts what it points to. Were that `place` itself, the
     // launcher would start the launcher.
     if (dirname(realpathSync(place)) === realpathSync(dirname(place))) throw new Error(`${place} has to be a link to Claude Code in another folder`);
-    Object.assign(this, { id, limitUsd, limitMs, agentUsd, startBelow, ledger, logs, login, place });
+    Object.assign(this, { id, limitUsd, limitMs, agentUsd, startBelow, ledger, logs, login, place, program });
     this.uncounted = null;
     this.agents = [];
     this.stopped = null;
@@ -93,7 +93,7 @@ export class Run {
     const launcher = join(this.logs, `${name}-start`, basename(this.place));
     mkdirSync(settings, { recursive: true });
     mkdirSync(dirname(launcher), { recursive: true });
-    writeLauncher(launcher, { program: this.place, settings, work, readOnly });
+    writeLauncher(launcher, { program: this.program, settings, work, readOnly });
     const server = { command: "/app/node/node", args: ["/app/tools/tools.mjs", "/work", readOnly ? "ro" : "rw", "/rust", "/crates"], env: {} };
     const args = [
       "-p", "--model", MODEL, "--effort", EFFORT,

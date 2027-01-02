@@ -1,0 +1,77 @@
+{
+  "pr": 283,
+  "start": "58f5674b6c10971d7fdb7e69145fa1c46efce99c",
+  "merged": "1b8bdd99a0a4a9f220709e332768704858d2e504",
+  "tests": [
+    {
+      "name": "hidden_log_until_an_id_gives_only_events_before_it",
+      "target": "records",
+      "checks": "--until with an event id leaves out that event and the later ones"
+    },
+    {
+      "name": "hidden_log_since_and_until_ids_give_the_events_between",
+      "target": "records",
+      "checks": "--since and --until with ids give only the events between them"
+    },
+    {
+      "name": "hidden_log_since_and_until_times_give_the_span",
+      "target": "records",
+      "checks": "a span of time includes its start and leaves out its end"
+    },
+    {
+      "name": "hidden_log_until_reads_a_time_in_any_offset",
+      "target": "records",
+      "checks": "--until means the same instant in whatever UTC offset it is written"
+    },
+    {
+      "name": "hidden_log_since_reads_a_time_in_any_offset",
+      "target": "records",
+      "checks": "--since means the same instant in whatever UTC offset it is written"
+    },
+    {
+      "name": "hidden_log_until_takes_a_date_as_since_does",
+      "target": "records",
+      "checks": "--until takes a date alone, as --since does"
+    },
+    {
+      "name": "hidden_log_limit_counts_the_newest_events_before_until",
+      "target": "records",
+      "checks": "--limit gives the newest events before --until"
+    },
+    {
+      "name": "hidden_log_until_works_with_the_kind_and_actor_filters",
+      "target": "records",
+      "checks": "--until works together with --kind and --actor"
+    },
+    {
+      "name": "hidden_log_until_applies_to_the_text_output",
+      "target": "records",
+      "checks": "--until applies to the text output too, oldest event first"
+    },
+    {
+      "name": "hidden_log_json_of_an_empty_span_is_an_empty_array",
+      "target": "records",
+      "checks": "--json prints an empty array when no event is in the span"
+    },
+    {
+      "name": "hidden_log_refuses_an_until_it_cannot_read",
+      "target": "records",
+      "checks": "--until refuses a value that is neither an id nor a time, and prints no events"
+    },
+    {
+      "name": "hidden_log_text_of_a_large_store_needs_little_memory",
+      "target": "records",
+      "checks": "100,000 events of 1 kB are printed as text in less than 64 MB of memory"
+    },
+    {
+      "name": "hidden_log_json_of_a_large_store_needs_little_memory",
+      "target": "records",
+      "checks": "100,000 events of 1 kB are printed as JSON in less than 64 MB of memory"
+    },
+    {
+      "name": "hidden_log_has_printed_the_first_events_when_a_late_one_cannot_be_read",
+      "target": "records",
+      "checks": "the first events are printed even when one 20,000 events later can't be read"
+    }
+  ]
+}

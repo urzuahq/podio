@@ -1,0 +1,72 @@
+[
+  {
+    "name": "hidden_while_unlocked_only_the_added_passkey_is_asked",
+    "start": "failed",
+    "merged": "5 of 5"
+  },
+  {
+    "name": "hidden_while_locked_one_check_with_the_opening_passkey_lets_the_other_in",
+    "start": "failed",
+    "merged": "5 of 5"
+  },
+  {
+    "name": "hidden_the_added_passkey_alone_opens_the_sign_in_afterwards",
+    "start": "failed",
+    "merged": "5 of 5"
+  },
+  {
+    "name": "hidden_the_first_passkey_still_opens_the_sign_in",
+    "start": "failed",
+    "merged": "5 of 5"
+  },
+  {
+    "name": "hidden_a_passkey_that_does_not_open_the_sign_in_cannot_unlock_it",
+    "start": "failed",
+    "merged": "5 of 5"
+  },
+  {
+    "name": "hidden_letting_a_passkey_in_is_confirmed_with_that_passkey",
+    "start": "failed",
+    "merged": "5 of 5"
+  },
+  {
+    "name": "hidden_a_made_up_ticket_lets_no_passkey_in",
+    "start": "failed",
+    "merged": "5 of 5"
+  },
+  {
+    "name": "hidden_a_ticket_lets_in_one_passkey_only",
+    "start": "failed",
+    "merged": "5 of 5"
+  },
+  {
+    "name": "hidden_a_ticket_counts_only_in_the_session_that_asked_for_it",
+    "start": "failed",
+    "merged": "5 of 5"
+  },
+  {
+    "name": "hidden_a_passkey_that_gives_no_prf_output_is_not_let_in",
+    "start": "failed",
+    "merged": "5 of 5"
+  },
+  {
+    "name": "hidden_a_passkey_can_go_without_a_warning_while_another_opens_the_sign_in",
+    "start": "failed",
+    "merged": "5 of 5"
+  },
+  {
+    "name": "hidden_the_last_passkey_that_opens_the_sign_in_still_needs_the_extra_word",
+    "start": "failed",
+    "merged": "5 of 5"
+  },
+  {
+    "name": "hidden_letting_a_passkey_in_writes_no_secret",
+    "start": "failed",
+    "merged": "5 of 5"
+  },
+  {
+    "name": "hidden_the_page_can_offer_to_add_this_computer",
+    "start": "failed",
+    "merged": "5 of 5"
+  }
+]

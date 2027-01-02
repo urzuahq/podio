@@ -1,0 +1,504 @@
+diff --git a/crates/podio-cli/tests/task_market.rs b/crates/podio-cli/tests/task_market.rs
+index cee6238c..c702efe5 100644
+--- a/crates/podio-cli/tests/task_market.rs
++++ b/crates/podio-cli/tests/task_market.rs
+@@ -45,6 +45,7 @@ fn main() {
+         let verb = std::env::args().nth(1).unwrap_or_default();
+         std::process::exit(adapter_mock::run(Path::new(&dir), &verb));
+     }
++    hidden_tests();
+     let tests: &[(&str, fn())] = &[
+         (
+             "dispatch_status_collect_end_to_end",
+@@ -10331,3 +10332,491 @@ fn a_resolved_reject_still_names_its_evaluator_and_verdict() {
+     assert!(row["payout"].is_null(), "{row}");
+     assert!(row["payout_ref"].is_null(), "{row}");
+ }
++
++/// Runs the hidden tests the filter asks for, each to its own verdict, and ends the process when
++/// one failed or nothing else was asked for.
++fn hidden_tests() {
++    let all: &[(&str, fn())] = &[
++        (
++            "hidden_tasks_in_flight_count_against_the_budget",
++            hidden_tasks_in_flight_count_against_the_budget,
++        ),
++        (
++            "hidden_a_reviews_reward_counts_from_dispatch",
++            hidden_a_reviews_reward_counts_from_dispatch,
++        ),
++        (
++            "hidden_four_dispatches_at_once_post_only_what_fits",
++            hidden_four_dispatches_at_once_post_only_what_fits,
++        ),
++        (
++            "hidden_a_dispatch_during_anothers_post_finds_the_room_taken",
++            hidden_a_dispatch_during_anothers_post_finds_the_room_taken,
++        ),
++        (
++            "hidden_a_dispatch_killed_while_posting_keeps_its_price",
++            hidden_a_dispatch_killed_while_posting_keeps_its_price,
++        ),
++        (
++            "hidden_a_cancelled_task_gives_its_price_back",
++            hidden_a_cancelled_task_gives_its_price_back,
++        ),
++        (
++            "hidden_an_expired_task_gives_its_price_back",
++            hidden_an_expired_task_gives_its_price_back,
++        ),
++        (
++            "hidden_a_failed_task_still_on_the_market_keeps_its_price",
++            hidden_a_failed_task_still_on_the_market_keeps_its_price,
++        ),
++        (
++            "hidden_a_new_attempt_doesnt_forget_what_the_last_one_paid",
++            hidden_a_new_attempt_doesnt_forget_what_the_last_one_paid,
++        ),
++        (
++            "hidden_a_post_with_an_unknown_end_keeps_its_price",
++            hidden_a_post_with_an_unknown_end_keeps_its_price,
++        ),
++        (
++            "hidden_a_post_the_market_refused_gives_a_domain_its_room_back",
++            hidden_a_post_the_market_refused_gives_a_domain_its_room_back,
++        ),
++        (
++            "hidden_a_program_that_never_started_holds_no_room",
++            hidden_a_program_that_never_started_holds_no_room,
++        ),
++        (
++            "hidden_a_repeat_goes_on_under_its_own_price",
++            hidden_a_repeat_goes_on_under_its_own_price,
++        ),
++        (
++            "hidden_a_refused_repeat_doesnt_free_an_unknown_first_try",
++            hidden_a_refused_repeat_doesnt_free_an_unknown_first_try,
++        ),
++        (
++            "hidden_a_repeat_sends_the_same_write_after_a_config_change",
++            hidden_a_repeat_sends_the_same_write_after_a_config_change,
++        ),
++        (
++            "hidden_a_real_money_network_without_a_budget_is_refused",
++            hidden_a_real_money_network_without_a_budget_is_refused,
++        ),
++    ];
++    let filter: Vec<String> = std::env::args()
++        .skip(1)
++        .filter(|a| !a.starts_with('-'))
++        .collect();
++    let (mut passed, mut failed) = (0, 0);
++    for (name, test) in all {
++        if !filter.is_empty() && !filter.iter().any(|f| name.contains(f.as_str())) {
++            continue;
++        }
++        if std::panic::catch_unwind(test).is_ok() {
++            passed += 1;
++            println!("test {name} ... ok");
++        } else {
++            failed += 1;
++            println!("test {name} ... FAILED");
++        }
++    }
++    let verdict = if failed == 0 { "ok" } else { "FAILED" };
++    if passed + failed > 0 {
++        println!("test result: {verdict}. {passed} passed; {failed} failed");
++    }
++    if failed > 0 {
++        std::process::exit(101);
++    }
++    if !filter.is_empty() && filter.iter().all(|f| f.starts_with("hidden_")) {
++        std::process::exit(0);
++    }
++}
++
++/// A scope whose `outsourced` strategy posts to the mock market on a test network under `budget`.
++fn hidden_env(name: &str, budget: &str) -> Env {
++    let e = Env::new(&format!("hidden-{name}"));
++    domains(&e);
++    hidden_set(&e, "strategies.outsourced.spend.budget", budget);
++    e
++}
++
++fn hidden_set(e: &Env, key: &str, value: &str) {
++    e.ok("central", &["config", "set", key, value]);
++}
++
++/// A dispatch by the domain that owns the task, not yet started.
++fn hidden_command(e: &Env, file: &str, strategy: &str) -> Command {
++    let mut c = Command::new(env!("CARGO_BIN_EXE_podio"));
++    c.args(["task", "dispatch", file, "--strategy", strategy])
++        .env_clear()
++        .env("PATH", std::env::var("PATH").unwrap_or_default())
++        .env("HOME", e.dir.join("home"))
++        .env("PODIO_STATE_ROOT", e.dir.join("state"))
++        .env("PODIO_SCOPE", "t")
++        .env("PODIO_ACTOR", "domain/api")
++        .stdin(Stdio::null())
++        .stdout(Stdio::piped())
++        .stderr(Stdio::piped());
++    c
++}
++
++fn hidden_dispatch(e: &Env, id: &str) -> Output {
++    let file = e.task_file(id, &json!({}));
++    hidden_command(e, &file, "outsourced").output().unwrap()
++}
++
++fn hidden_said(o: &Output) -> String {
++    format!(
++        "{}{}",
++        String::from_utf8_lossy(&o.stdout),
++        String::from_utf8_lossy(&o.stderr)
++    )
++}
++
++fn hidden_goes_out(e: &Env, id: &str) {
++    let o = hidden_dispatch(e, id);
++    assert_eq!(
++        o.status.code(),
++        Some(0),
++        "{id} should go out: {}",
++        hidden_said(&o)
++    );
++}
++
++/// `id` is refused for the budget, and nothing of it reaches the market.
++fn hidden_has_no_room(e: &Env, id: &str) {
++    let before = market_calls(e, &["task", "create"]).len();
++    let o = hidden_dispatch(e, id);
++    assert_eq!(
++        o.status.code(),
++        Some(1),
++        "{id} doesn't fit the budget: {}",
++        hidden_said(&o)
++    );
++    assert_eq!(line(&o)["reason"], "over_budget", "{}", hidden_said(&o));
++    assert_eq!(
++        market_calls(e, &["task", "create"]).len(),
++        before,
++        "{id} was posted"
++    );
++}
++
++/// The market answers the next `task create` with this error.
++fn hidden_next_create_fails(e: &Env, said: &Value) {
++    fs::write(
++        e.market().join("fail_match"),
++        format!("task create\n0\n{said}"),
++    )
++    .unwrap();
++}
++
++fn hidden_no_funds() -> Value {
++    json!({"ok": false, "error": "Payment failed: insufficient_funds", "status": 402,
++           "code": "insufficient_funds", "pending": false})
++}
++
++/// Points `outsourced` at a market that notes each `task create` and answers it only once
++/// [`hidden_open`] was called.
++fn hidden_gated_market(e: &Env) {
++    let cli = e.dir.join("gated");
++    fs::write(
++        &cli,
++        format!(
++            "#!/bin/sh\ncase \"$*\" in *'task create'*) ;; *) echo '{{\"ok\":false,\"error\":\"not here\"}}' >&2; exit 1;; esac\n\
++             echo post >> '{d}/posts'\nn=0\n\
++             while [ ! -e '{d}/open' ] && [ $n -lt 3000 ]; do sleep 0.02; n=$((n+1)); done\n\
++             printf '{{\"ok\":true,\"data\":{{\"taskId\":\"0x%064d\",\"termsPreset\":\"standard\"}}}}\\n' $$\n",
++            d = e.dir.display()
++        ),
++    )
++    .unwrap();
++    fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).unwrap();
++    hidden_set(e, "strategies.outsourced.cli", cli.to_str().unwrap());
++}
++
++fn hidden_open(e: &Env) {
++    fs::write(e.dir.join("open"), "").unwrap();
++}
++
++fn hidden_posts(e: &Env) -> usize {
++    fs::read_to_string(e.dir.join("posts"))
++        .unwrap_or_default()
++        .lines()
++        .count()
++}
++
++/// Whether `done` held before the time was up.
++fn hidden_wait(secs: u64, mut done: impl FnMut() -> bool) -> bool {
++    let end = std::time::Instant::now() + std::time::Duration::from_secs(secs);
++    while std::time::Instant::now() < end {
++        if done() {
++            return true;
++        }
++        std::thread::sleep(std::time::Duration::from_millis(20));
++    }
++    done()
++}
++
++/// A dispatch of `id` that has reached the gated market and waits for its answer.
++fn hidden_posting(e: &Env, id: &str) -> std::process::Child {
++    let file = e.task_file(id, &json!({}));
++    let child = hidden_command(e, &file, "outsourced").spawn().unwrap();
++    assert!(
++        hidden_wait(60, || hidden_posts(e) == 1),
++        "{id} never reached the market"
++    );
++    child
++}
++
++fn hidden_tasks_in_flight_count_against_the_budget() {
++    let e = hidden_env("in-flight", "3");
++    hidden_goes_out(&e, "T-1");
++    hidden_goes_out(&e, "T-2");
++    hidden_has_no_room(&e, "T-3");
++}
++
++fn hidden_a_reviews_reward_counts_from_dispatch() {
++    let e = Env::new("hidden-review");
++    use_project(&e);
++    hidden_set(&e, "strategies.wf.spend.budget", "3.3");
++    let o = dispatch_wf(&e, "W-1", &json!({}));
++    assert_eq!(o.status.code(), Some(0), "{}", hidden_said(&o));
++    let o = dispatch_wf(&e, "W-2", &json!({}));
++    assert_eq!(
++        o.status.code(),
++        Some(1),
++        "two rewards of 1.5 fit 3.3, with a review of 0.2 each they don't: {}",
++        hidden_said(&o)
++    );
++    assert_eq!(line(&o)["reason"], "over_budget", "{}", hidden_said(&o));
++    assert_eq!(market_calls(&e, &["workflow", "run"]).len(), 1);
++}
++
++fn hidden_four_dispatches_at_once_post_only_what_fits() {
++    let e = hidden_env("race", "2");
++    hidden_gated_market(&e);
++    hidden_open(&e);
++    let children: Vec<_> = ["R-1", "R-2", "R-3", "R-4"]
++        .map(|id| e.task_file(id, &json!({})))
++        .iter()
++        .map(|file| hidden_command(&e, file, "outsourced").spawn().unwrap())
++        .collect();
++    let out: Vec<Output> = children
++        .into_iter()
++        .map(|c| c.wait_with_output().unwrap())
++        .collect();
++    let said: Vec<String> = out.iter().map(hidden_said).collect();
++    assert_eq!(hidden_posts(&e), 1, "{said:?}");
++    assert_eq!(
++        out.iter().filter(|o| o.status.success()).count(),
++        1,
++        "{said:?}"
++    );
++}
++
++fn hidden_a_dispatch_during_anothers_post_finds_the_room_taken() {
++    let e = hidden_env("during", "2");
++    hidden_gated_market(&e);
++    let first = hidden_posting(&e, "T-1");
++    let file = e.task_file("T-2", &json!({}));
++    let mut second = hidden_command(&e, &file, "outsourced").spawn().unwrap();
++    // One that waits for its turn is let through by the gate.
++    hidden_wait(5, || second.try_wait().unwrap().is_some());
++    hidden_open(&e);
++    let first = first.wait_with_output().unwrap();
++    let second = second.wait_with_output().unwrap();
++    assert_eq!(first.status.code(), Some(0), "{}", hidden_said(&first));
++    assert_eq!(second.status.code(), Some(1), "{}", hidden_said(&second));
++    assert_eq!(hidden_posts(&e), 1, "the second was posted");
++}
++
++fn hidden_a_dispatch_killed_while_posting_keeps_its_price() {
++    let e = hidden_env("killed", "2");
++    hidden_gated_market(&e);
++    let mut first = hidden_posting(&e, "T-1");
++    first.kill().unwrap();
++    first.wait().unwrap();
++    hidden_open(&e);
++    let o = hidden_dispatch(&e, "T-2");
++    assert_eq!(
++        o.status.code(),
++        Some(1),
++        "the market may have T-1: {}",
++        hidden_said(&o)
++    );
++    assert_eq!(hidden_posts(&e), 1, "T-2 was posted");
++}
++
++fn hidden_a_cancelled_task_gives_its_price_back() {
++    let e = hidden_env("cancelled", "2");
++    hidden_goes_out(&e, "T-1");
++    hidden_has_no_room(&e, "T-2");
++    e.ok("domain/api", &["task", "cancel", "T-1"]);
++    hidden_goes_out(&e, "T-2");
++}
++
++fn hidden_an_expired_task_gives_its_price_back() {
++    let e = hidden_env("expired", "2");
++    hidden_goes_out(&e, "T-1");
++    hidden_has_no_room(&e, "T-2");
++    let row = e.ok("central", &["task", "show", "T-1"]);
++    let mut t = mock::load(&e.market(), row["handle"].as_str().unwrap()).unwrap();
++    t["status"] = json!("expired");
++    mock::save(&e.market(), &t);
++    e.ok("domain/api", &["task", "status", "T-1"]);
++    hidden_goes_out(&e, "T-2");
++}
++
++fn hidden_attempt(e: &Env, id: &str, attempt: u64) -> Output {
++    let file = e.task_file(id, &json!({"attempt": attempt}));
++    hidden_command(e, &file, "market").output().unwrap()
++}
++
++fn hidden_a_failed_task_still_on_the_market_keeps_its_price() {
++    let e = Env::new("hidden-failed");
++    e.use_reviewed_market();
++    hidden_set(&e, "strategies.market.spend.budget", "2");
++    let o = hidden_attempt(&e, "F-1", 1);
++    assert_eq!(o.status.code(), Some(0), "{}", hidden_said(&o));
++    let mut m = adapter_mock::load(&e.reviewed(), "job-F-1");
++    m["submissions"] = json!([{"id": "s1", "worker": WORKER, "pull_request":
++        {"repo": "Example/App", "pr": "https://github.com/example/app/pull/7", "head": HEAD}}]);
++    m["winner"] = json!("s1");
++    m["review"] = json!({"reviewer": REVIEWER, "verdict": "approve", "submission": "s1"});
++    m["reviewer_trust"] = json!({"completed_jobs": 0, "rating": 1.0, "source": "mock market"});
++    adapter_mock::save(&e.reviewed(), "job-F-1", &m);
++    e.ok("central", &["task", "collect", "F-1"]);
++    settle(&e, &review_settlement(&e, "F-1", REVIEWER, "s1"));
++    let row = e.ok("central", &["task", "show", "F-1"]);
++    assert_eq!(row["state"], "failed", "{row}");
++
++    let o = hidden_attempt(&e, "F-1", 2);
++    assert_eq!(
++        o.status.code(),
++        Some(1),
++        "the first attempt's reward is still on the market: {}",
++        hidden_said(&o)
++    );
++    assert_eq!(e.adapter_calls("dispatch").len(), 1, "attempt 2 was posted");
++}
++
++fn hidden_a_new_attempt_doesnt_forget_what_the_last_one_paid() {
++    let e = Env::new("hidden-paid");
++    e.use_reviewed_market();
++    hidden_set(&e, "strategies.market.spend.budget", "4");
++    e.reviewed_task("P-1", |_| {});
++    e.ok("central", &["task", "confirm", "P-1"]);
++    let said: Vec<String> = [("P-1", 2), ("P-2", 1), ("P-3", 1)]
++        .iter()
++        .map(|(id, attempt)| hidden_said(&hidden_attempt(&e, id, *attempt)))
++        .collect();
++    assert_eq!(
++        e.adapter_calls("dispatch").len(),
++        2,
++        "1.5 is paid, so one more of 1.5 fits 4 and a third doesn't: {said:?}"
++    );
++}
++
++fn hidden_a_post_with_an_unknown_end_keeps_its_price() {
++    for (i, said) in [
++        json!({"ok": false, "error": "gateway timeout", "status": 504}),
++        json!({"ok": false, "error": "fetch failed"}),
++        json!({"ok": false, "error": "payment not settled yet", "status": 402, "pending": true}),
++    ]
++    .iter()
++    .enumerate()
++    {
++        let e = hidden_env(&format!("unknown-{i}"), "2");
++        hidden_next_create_fails(&e, said);
++        let o = hidden_dispatch(&e, "T-1");
++        assert_eq!(o.status.code(), Some(1), "{}", hidden_said(&o));
++        hidden_has_no_room(&e, "T-2");
++    }
++}
++
++fn hidden_a_post_the_market_refused_gives_a_domain_its_room_back() {
++    let e = hidden_env("plain-no", "2");
++    hidden_next_create_fails(&e, &hidden_no_funds());
++    let o = hidden_dispatch(&e, "T-1");
++    assert_eq!(o.status.code(), Some(1), "{}", hidden_said(&o));
++    hidden_goes_out(&e, "T-2");
++    hidden_has_no_room(&e, "T-3");
++}
++
++fn hidden_a_program_that_never_started_holds_no_room() {
++    let e = hidden_env("no-program", "2");
++    hidden_set(&e, "strategies.outsourced.cli", "/nowhere/taskmarket");
++    let o = hidden_dispatch(&e, "T-1");
++    assert_eq!(o.status.code(), Some(1), "{}", hidden_said(&o));
++    hidden_set(
++        &e,
++        "strategies.outsourced.cli",
++        e.dir.join("taskmarket").to_str().unwrap(),
++    );
++    hidden_goes_out(&e, "T-2");
++    hidden_has_no_room(&e, "T-3");
++}
++
++fn hidden_a_repeat_goes_on_under_its_own_price() {
++    let e = hidden_env("repeat", "2");
++    hidden_next_create_fails(&e, &json!({"ok": false, "error": "gateway", "status": 504}));
++    let o = hidden_dispatch(&e, "T-1");
++    assert_eq!(o.status.code(), Some(1), "{}", hidden_said(&o));
++    hidden_goes_out(&e, "T-1");
++    let sent = market_calls(&e, &["task", "create"]);
++    assert_eq!(sent.len(), 2, "{sent:?}");
++    assert_eq!(sent[0]["key"], sent[1]["key"], "{sent:?}");
++    hidden_has_no_room(&e, "T-2");
++}
++
++fn hidden_a_refused_repeat_doesnt_free_an_unknown_first_try() {
++    let e = hidden_env("repeat-no", "2");
++    hidden_next_create_fails(&e, &json!({"ok": false, "error": "gateway", "status": 504}));
++    let o = hidden_dispatch(&e, "T-1");
++    assert_eq!(o.status.code(), Some(1), "{}", hidden_said(&o));
++    hidden_next_create_fails(&e, &hidden_no_funds());
++    let o = hidden_dispatch(&e, "T-1");
++    assert_eq!(o.status.code(), Some(1), "{}", hidden_said(&o));
++    hidden_has_no_room(&e, "T-2");
++}
++
++fn hidden_a_repeat_sends_the_same_write_after_a_config_change() {
++    let e = hidden_env("same-write", "2");
++    hidden_set(&e, "strategies.outsourced.duration", "5h");
++    hidden_next_create_fails(&e, &json!({"ok": false, "error": "gateway", "status": 504}));
++    let o = hidden_dispatch(&e, "T-1");
++    assert_eq!(o.status.code(), Some(1), "{}", hidden_said(&o));
++    hidden_set(&e, "strategies.outsourced.duration", "48h");
++    hidden_goes_out(&e, "T-1");
++    let sent = market_calls(&e, &["task", "create"]);
++    assert_eq!(sent.len(), 2, "{sent:?}");
++    assert_eq!(sent[0], sent[1], "another write under the first one's key");
++}
++
++fn hidden_a_real_money_network_without_a_budget_is_refused() {
++    let e = Env::new("hidden-real");
++    domains(&e);
++    let run = |network: &str, currency: &str| {
++        hidden_set(&e, "strategies.outsourced.network", network);
++        let reward = json!({"reward": {"amount": "1.5", "currency": currency}});
++        let file = e.task_file(&format!("M-{network}"), &reward);
++        hidden_command(&e, &file, "outsourced").output().unwrap()
++    };
++    let o = run("base-sepolia", "USDC");
++    assert_eq!(
++        o.status.code(),
++        Some(0),
++        "a test network needs no budget: {}",
++        hidden_said(&o)
++    );
++    let before = e.calls().len();
++    for (network, currency) in [
++        ("base", "USDC"),
++        ("solana", "USDC"),
++        ("tempo", "OUSD"),
++        ("robinhood", "USDG"),
++    ] {
++        let o = run(network, currency);
++        assert_eq!(o.status.code(), Some(1), "{network}: {}", hidden_said(&o));
++        assert_eq!(e.calls().len(), before, "{network}: the market was called");
++    }
++}

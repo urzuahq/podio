@@ -1,0 +1,327 @@
+diff --git a/crates/podio-cli/tests/serve.rs b/crates/podio-cli/tests/serve.rs
+index 665f6f51..5293261b 100644
+--- a/crates/podio-cli/tests/serve.rs
++++ b/crates/podio-cli/tests/serve.rs
+@@ -9048,3 +9048,322 @@ fn sealing_waits_until_nothing_is_queued_or_saved_signed_or_not() {
+         String::from_utf8_lossy(&ok.stderr)
+     );
+ }
++
++/// What a second passkey's PRF extension answers: every passkey gives its own.
++const HIDDEN_PRF: &str = "CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk";
++
++type HiddenKey = WebauthnAuthenticator<SoftPasskey>;
++
++/// Posts `body` confirmed with `key`, or nothing where the page won't ask that passkey.
++fn hidden_confirmed(
++    s: &Server,
++    key: &mut HiddenKey,
++    prf: Option<&str>,
++    path: &str,
++    body: &Value,
++) -> Option<Resp> {
++    let o = s.post("/auth/stepup/options", json!({"path": path, "body": body}));
++    if o.status != 200 {
++        return None;
++    }
++    let rcr: RequestChallengeResponse = serde_json::from_value(o.body["options"].clone()).ok()?;
++    let cred = key
++        .do_authentication(Url::parse(ORIGIN).unwrap(), rcr)
++        .ok()?;
++    let mut b = body.clone();
++    b["stepup"] = json!({"attempt": o.body["attempt"], "credential": cred});
++    if let Some(p) = prf {
++        b["stepup"]["prf"] = json!(p);
++    }
++    Some(s.post(path, b))
++}
++
++/// A page signed in to GitHub with the first passkey, and a second one just added.
++fn hidden_two_passkeys(e: &Env, ttl: &str) -> (Server, HiddenKey, HiddenKey, String) {
++    page_ttl(e, ttl);
++    let (s, mut first) = signed_in(e);
++    github_sign_in(&s, &mut first);
++    let mut second = authenticator();
++    let id = hidden_add(&s, &mut second);
++    (s, first, second, id)
++}
++
++fn hidden_add(s: &Server, key: &mut HiddenKey) -> String {
++    let r = s.enroll(key, None);
++    assert_eq!(r.status, 200, "{}", r.text);
++    r.body["registered"].as_str().unwrap().to_string()
++}
++
++fn hidden_opens(s: &Server, id: &str) -> bool {
++    let who = s.get("/whoami").body;
++    who["github"]["passkeys"]
++        .as_array()
++        .is_some_and(|ids| ids.iter().any(|x| x == id))
++}
++
++/// The ticket, confirmed with `first` only where the page asks for that.
++fn hidden_ticket(s: &Server, first: &mut HiddenKey) -> Value {
++    let mut r = s.post("/github/unlock", json!({}));
++    if r.status == 401 {
++        r = hidden_confirmed(s, first, Some(PRF), "/github/unlock", &json!({}))
++            .expect("the passkey that opens the sign-in can confirm it");
++    }
++    assert_eq!(r.status, 200, "{}", r.text);
++    assert!(!r.body["ticket"].is_null(), "{}", r.text);
++    r.body["ticket"].clone()
++}
++
++fn hidden_share(s: &Server, key: &mut HiddenKey, id: &str, ticket: &Value) -> Option<Resp> {
++    let body = json!({"id": id, "ticket": ticket});
++    hidden_confirmed(s, key, Some(HIDDEN_PRF), "/github/share", &body)
++}
++
++fn hidden_let_in(s: &Server, first: &mut HiddenKey, second: &mut HiddenKey, id: &str) {
++    let ticket = hidden_ticket(s, first);
++    let r = hidden_share(s, second, id, &ticket).expect("the added passkey can confirm it");
++    assert_eq!(r.status, 200, "{}", r.text);
++    assert!(hidden_opens(s, id), "{}", s.get("/whoami").text);
++}
++
++fn hidden_refused(r: Option<Resp>, what: &str) {
++    if let Some(r) = r {
++        assert!((400..500).contains(&r.status), "{what}: {}", r.text);
++    }
++}
++
++/// Approves the gate card with `key` while nothing is unlocked; it must run as the person.
++fn hidden_approves_as_person(e: &Env, s: &Server, key: &mut HiddenKey, prf: &str) {
++    page_ttl(e, "always");
++    let card = s.card_id("pr:o/r#7");
++    let body = json!({"subject": "pr:o/r#7", "head": HEAD, "card": card});
++    let r = hidden_confirmed(s, key, Some(prf), "/approve", &body)
++        .expect("the passkey can confirm an approval");
++    assert_eq!(r.status, 200, "{}", r.text);
++    let used = tokens_used(e);
++    assert!(used.contains("ghu_first api -X"), "{used}");
++    assert!(!used.contains("none api -X"), "{used}");
++}
++
++#[test]
++fn hidden_while_unlocked_only_the_added_passkey_is_asked() {
++    if windowless() {
++        return;
++    }
++    let e = Env::new();
++    let (s, _first, mut second, id) = hidden_two_passkeys(&e, "1h");
++    assert!(!hidden_opens(&s, &id));
++    let r = s.post("/github/unlock", json!({}));
++    assert_eq!(r.status, 200, "it is unlocked already: {}", r.text);
++    let r = hidden_share(&s, &mut second, &id, &r.body["ticket"]).unwrap();
++    assert_eq!(r.status, 200, "{}", r.text);
++    assert!(hidden_opens(&s, &id), "{}", s.get("/whoami").text);
++}
++
++#[test]
++fn hidden_while_locked_one_check_with_the_opening_passkey_lets_the_other_in() {
++    if windowless() {
++        return;
++    }
++    let e = Env::new();
++    let (s, mut first, mut second, id) = hidden_two_passkeys(&e, "always");
++    step_up_refused(&s.post("/github/unlock", json!({})), "it is locked");
++    let r = hidden_confirmed(&s, &mut first, Some(PRF), "/github/unlock", &json!({})).unwrap();
++    assert_eq!(r.status, 200, "{}", r.text);
++    let r = hidden_share(&s, &mut second, &id, &r.body["ticket"]).unwrap();
++    assert_eq!(r.status, 200, "{}", r.text);
++    assert!(hidden_opens(&s, &id), "{}", s.get("/whoami").text);
++}
++
++#[test]
++fn hidden_the_added_passkey_alone_opens_the_sign_in_afterwards() {
++    if windowless() {
++        return;
++    }
++    let e = Env::new();
++    gate_pr(&e, HEAD, 0);
++    let (s, mut first, mut second, id) = hidden_two_passkeys(&e, "1h");
++    hidden_let_in(&s, &mut first, &mut second, &id);
++    hidden_approves_as_person(&e, &s, &mut second, HIDDEN_PRF);
++}
++
++#[test]
++fn hidden_the_first_passkey_still_opens_the_sign_in() {
++    if windowless() {
++        return;
++    }
++    let e = Env::new();
++    gate_pr(&e, HEAD, 0);
++    let (s, mut first, mut second, id) = hidden_two_passkeys(&e, "1h");
++    hidden_let_in(&s, &mut first, &mut second, &id);
++    hidden_approves_as_person(&e, &s, &mut first, PRF);
++}
++
++#[test]
++fn hidden_a_passkey_that_does_not_open_the_sign_in_cannot_unlock_it() {
++    if windowless() {
++        return;
++    }
++    let e = Env::new();
++    let (s, mut first, mut second, id) = hidden_two_passkeys(&e, "always");
++    let r = hidden_confirmed(
++        &s,
++        &mut second,
++        Some(HIDDEN_PRF),
++        "/github/unlock",
++        &json!({}),
++    );
++    hidden_refused(r, "the added passkey opens nothing yet");
++    hidden_let_in(&s, &mut first, &mut second, &id);
++}
++
++#[test]
++fn hidden_letting_a_passkey_in_is_confirmed_with_that_passkey() {
++    if windowless() {
++        return;
++    }
++    let e = Env::new();
++    let (s, mut first, mut second, id) = hidden_two_passkeys(&e, "1h");
++    let ticket = hidden_ticket(&s, &mut first);
++    let body = json!({"id": id, "ticket": ticket});
++    step_up_refused(&s.post("/github/share", body), "inside the window too");
++    assert!(!hidden_opens(&s, &id));
++    hidden_let_in(&s, &mut first, &mut second, &id);
++}
++
++#[test]
++fn hidden_a_made_up_ticket_lets_no_passkey_in() {
++    if windowless() {
++        return;
++    }
++    let e = Env::new();
++    let (s, mut first, mut second, id) = hidden_two_passkeys(&e, "1h");
++    let r = hidden_share(&s, &mut second, &id, &json!("made-up"));
++    hidden_refused(r, "a made-up ticket");
++    assert!(!hidden_opens(&s, &id));
++    hidden_let_in(&s, &mut first, &mut second, &id);
++}
++
++#[test]
++fn hidden_a_ticket_lets_in_one_passkey_only() {
++    if windowless() {
++        return;
++    }
++    let e = Env::new();
++    let (s, mut first, mut second, id) = hidden_two_passkeys(&e, "1h");
++    let mut third = authenticator();
++    let other = hidden_add(&s, &mut third);
++    let ticket = hidden_ticket(&s, &mut first);
++    let r = hidden_share(&s, &mut second, &id, &ticket).unwrap();
++    assert_eq!(r.status, 200, "{}", r.text);
++    let r = hidden_share(&s, &mut third, &other, &ticket);
++    hidden_refused(r, "a used ticket");
++    assert!(!hidden_opens(&s, &other));
++}
++
++#[test]
++fn hidden_a_ticket_counts_only_in_the_session_that_asked_for_it() {
++    if windowless() {
++        return;
++    }
++    let e = Env::new();
++    let (mut s, mut first, mut second, id) = hidden_two_passkeys(&e, "1h");
++    let ticket = hidden_ticket(&s, &mut first);
++    let r = s.sign_in(&mut first);
++    assert_eq!(r.status, 200, "{}", r.text);
++    let r = hidden_share(&s, &mut second, &id, &ticket);
++    hidden_refused(r, "another session's ticket");
++    assert!(!hidden_opens(&s, &id));
++    hidden_let_in(&s, &mut first, &mut second, &id);
++}
++
++#[test]
++fn hidden_a_passkey_that_gives_no_prf_output_is_not_let_in() {
++    if windowless() {
++        return;
++    }
++    let e = Env::new();
++    let (s, mut first, mut second, id) = hidden_two_passkeys(&e, "1h");
++    hidden_let_in(&s, &mut first, &mut second, &id);
++    let mut third = authenticator();
++    let other = hidden_add(&s, &mut third);
++    let body = json!({"id": other, "ticket": hidden_ticket(&s, &mut first)});
++    let r = hidden_confirmed(&s, &mut third, None, "/github/share", &body);
++    hidden_refused(r, "it can't lock the sign-in");
++    assert!(!hidden_opens(&s, &other));
++}
++
++#[test]
++fn hidden_a_passkey_can_go_without_a_warning_while_another_opens_the_sign_in() {
++    if windowless() {
++        return;
++    }
++    let e = Env::new();
++    gate_pr(&e, HEAD, 0);
++    let (s, mut first, mut second, id) = hidden_two_passkeys(&e, "1h");
++    let opener = s.get("/whoami").body["github"]["passkeys"][0].clone();
++    hidden_let_in(&s, &mut first, &mut second, &id);
++    let path = "/auth/passkey/remove";
++    let r = s.post(path, s.step_up(&mut second, path, &json!({"id": opener})));
++    assert_eq!(r.status, 200, "{}", r.text);
++    let gh = s.get("/whoami").body["github"].clone();
++    assert_eq!(gh["signed_in"], true, "{gh}");
++    assert_eq!(gh["passkeys"], json!([id]), "{gh}");
++    hidden_approves_as_person(&e, &s, &mut second, HIDDEN_PRF);
++}
++
++#[test]
++fn hidden_the_last_passkey_that_opens_the_sign_in_still_needs_the_extra_word() {
++    if windowless() {
++        return;
++    }
++    let e = Env::new();
++    let (s, mut first, mut second, id) = hidden_two_passkeys(&e, "1h");
++    let opener = s.get("/whoami").body["github"]["passkeys"][0].clone();
++    hidden_let_in(&s, &mut first, &mut second, &id);
++    let mut third = authenticator();
++    hidden_add(&s, &mut third);
++    let path = "/auth/passkey/remove";
++    let r = s.post(path, s.step_up(&mut third, path, &json!({"id": opener})));
++    assert_eq!(r.status, 200, "another still opens it: {}", r.text);
++    let r = s.post(path, s.step_up(&mut third, path, &json!({"id": id})));
++    hidden_refused(Some(r), "nothing else opens it");
++    assert!(hidden_opens(&s, &id));
++    assert_eq!(s.get("/whoami").body["github"]["signed_in"], true);
++}
++
++#[test]
++fn hidden_letting_a_passkey_in_writes_no_secret() {
++    if windowless() {
++        return;
++    }
++    let e = Env::new();
++    let (s, mut first, mut second, id) = hidden_two_passkeys(&e, "always");
++    hidden_let_in(&s, &mut first, &mut second, &id);
++    let store = format!("{:?}", e.store().events(None, 0).unwrap());
++    let mut kept = vec![("the store".to_string(), store)];
++    for f in fs::read_dir(e.dir.join("home/.config/podio")).unwrap() {
++        let p = f.unwrap().path();
++        if p.is_file() {
++            let text = String::from_utf8_lossy(&fs::read(&p).unwrap()).into_owned();
++            kept.push((p.display().to_string(), text));
++        }
++    }
++    for secret in [PRF, HIDDEN_PRF, "app-secret", "ghu_", "ghr_"] {
++        for (place, text) in &kept {
++            assert!(!text.contains(secret), "{secret} in {place}");
++        }
++    }
++}
++
++#[test]
++fn hidden_the_page_can_offer_to_add_this_computer() {
++    let e = Env::new();
++    let s = e.serve();
++    let html = s.get("/").text;
++    let mut served = html.clone();
++    for part in html.split("src=\"/").skip(1) {
++        let path = format!("/{}", part.split('"').next().unwrap());
++        served.push_str(&s.get(&path).text);
++    }
++    assert!(served.contains("Add this computer"));
++}

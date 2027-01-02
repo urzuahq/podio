@@ -1,0 +1,418 @@
+diff --git a/crates/podio-cli/tests/serve.rs b/crates/podio-cli/tests/serve.rs
+index d6ce4837..d7b167c0 100644
+--- a/crates/podio-cli/tests/serve.rs
++++ b/crates/podio-cli/tests/serve.rs
+@@ -9184,3 +9184,413 @@ fn sealing_waits_until_nothing_is_queued_or_saved_signed_or_not() {
+         String::from_utf8_lossy(&ok.stderr)
+     );
+ }
++
++/// Waits up to 90 seconds for `f`.
++fn hidden_within(f: impl Fn() -> bool) -> bool {
++    let end = std::time::Instant::now() + Duration::from_secs(90);
++    while std::time::Instant::now() < end {
++        if f() {
++            return true;
++        }
++        std::thread::sleep(Duration::from_millis(200));
++    }
++    f()
++}
++
++fn hidden_mins_ago(mins: u64) -> String {
++    let now = std::time::SystemTime::now()
++        .duration_since(std::time::UNIX_EPOCH)
++        .unwrap()
++        .as_secs();
++    let then = i64::try_from(now - mins * 60).unwrap();
++    let t = chrono::DateTime::from_timestamp(then, 0).unwrap();
++    let (day, time) = (t.date_naive(), t.time());
++    format!("{day:?}T{time:?}+00:00")
++}
++
++/// A scope whose `api` owner can be reached, and whose GitHub answers `pr checks` by PR.
++fn hidden_env() -> Env {
++    let e = Env::new();
++    let own = r#""pr checks") n="${3##*/}"; [ -e "$d/checks-$n.json" ] && { cat "$d/checks-$n.json"; exit 0; }; "#;
++    let gh = FAKE_GH.replacen("\"pr checks\") ", own, 1);
++    assert_ne!(gh, FAKE_GH);
++    fs::write(e.dir.join("bin/gh"), gh).unwrap();
++    github_pr(&e, HEAD, "APPROVED", false);
++    e.thread("api", "domain", "here");
++    e
++}
++
++/// A completed run of a check: its workflow run is `70<n>` and its job `80<n>`.
++fn hidden_check(name: &str, conclusion: &str, minute: u32, n: u32) -> Value {
++    json!({"__typename": "CheckRun", "name": name, "workflowName": "gate", "status": "COMPLETED",
++        "conclusion": conclusion, "startedAt": format!("2026-12-10T00:{minute:02}:00Z"),
++        "completedAt": format!("2026-12-10T00:{minute:02}:30Z"),
++        "detailsUrl": format!("https://github.com/o/r/actions/runs/70{n}/job/80{n}")})
++}
++
++fn hidden_running(name: &str, n: u32) -> Value {
++    let mut c = hidden_check(name, "", 5, n);
++    c["status"] = json!("IN_PROGRESS");
++    c["completedAt"] = Value::Null;
++    c
++}
++
++/// A green run `222` of a required check, and the run `111` it replaced, which ended as `old`.
++fn hidden_replaced(old: &str) -> Vec<Value> {
++    vec![
++        hidden_check("decider", "SUCCESS", 2, 222),
++        hidden_check("decider", old, 1, 111),
++    ]
++}
++
++/// GitHub's view of `o/r#n`: approved but blocked, with `checks` at its head, all of them required.
++fn hidden_blocked_pr(e: &Env, n: u64, base: &str, checks: &[Value]) {
++    fs::write(
++        e.dir.join(format!("gh/pr-{n}.json")),
++        json!({"url": format!("https://github.com/o/r/pull/{n}"), "state": "OPEN",
++            "headRefOid": HEAD, "baseRefName": base, "reviewDecision": "APPROVED",
++            "author": {"login": "someone"}, "latestReviews": [], "mergeable": "MERGEABLE",
++            "mergeStateStatus": "BLOCKED", "statusCheckRollup": checks})
++        .to_string(),
++    )
++    .unwrap();
++    let mut newest: Vec<&Value> = Vec::new();
++    for c in checks {
++        match newest.iter_mut().find(|x| x["name"] == c["name"]) {
++            Some(x) if c["startedAt"].as_str() > x["startedAt"].as_str() => *x = c,
++            Some(_) => {}
++            None => newest.push(c),
++        }
++    }
++    let required: Vec<Value> = newest
++        .iter()
++        .map(|c| {
++            let (state, bucket) = match c["conclusion"].as_str() {
++                Some("SUCCESS") => ("SUCCESS", "pass"),
++                Some("") | None => ("IN_PROGRESS", "pending"),
++                _ => ("FAILURE", "fail"),
++            };
++            json!({"name": c["name"], "state": state, "bucket": bucket, "startedAt": c["startedAt"]})
++        })
++        .collect();
++    fs::write(
++        e.dir.join(format!("gh/checks-{n}.json")),
++        json!(required).to_string(),
++    )
++    .unwrap();
++}
++
++/// A merge todo for `o/r#n`, approved `mins` ago and kept as `held`: `awaiting`, `auto` or `queued`.
++fn hidden_approved(e: &Env, n: u64, held: &str, mins: u64) -> i64 {
++    let at = hidden_mins_ago(mins);
++    if held != "awaiting" {
++        let auto = (held == "auto").then(|| json!({"enabledAt": at}));
++        fs::write(
++            e.dir.join("gh/mergestate.json"),
++            json!({"data": {"repository": {"pullRequest": {"state": "OPEN", "headRefOid": HEAD,
++                "isInMergeQueue": held == "queued", "mergeCommit": null, "autoMergeRequest": auto}}}})
++            .to_string(),
++        )
++        .unwrap();
++    }
++    let stamp = json!({"by": ME, "head": HEAD, "via": "watch", "at": at, "approved_at": at});
++    merge_todo(e, n, HEAD, "standard", &json!({held: stamp}))
++}
++
++fn hidden_watch(e: &Env) -> Server {
++    e.serve_with(Stdio::inherit(), &[("PODIO_MERGE_WATCH_EVERY", "1")])
++}
++
++/// How often GitHub was asked to re-run the run `n` or its job, in whatever way.
++fn hidden_reruns(e: &Env, n: u32) -> usize {
++    let (run, job) = (format!("70{n}"), format!("80{n}"));
++    e.gh_calls()
++        .lines()
++        .filter(|l| l.contains("rerun") && (l.contains(&run) || l.contains(&job)))
++        .count()
++}
++
++/// The messages to the owner that name `o/r#n`.
++fn hidden_told(e: &Env, n: u64) -> Vec<String> {
++    let names = [format!("o/r/pull/{n}"), format!("o/r#{n}")];
++    e.messages()
++        .iter()
++        .filter(|m| m["to"] == "api")
++        .map(|m| {
++            format!(
++                "{}\n{}",
++                m["summary"].as_str().unwrap_or_default(),
++                m["text"].as_str().unwrap_or_default()
++            )
++        })
++        .filter(|t| names.iter().any(|x| t.contains(x.as_str())))
++        .collect()
++}
++
++#[test]
++fn hidden_a_cancelled_run_behind_a_green_one_is_re_run() {
++    let e = hidden_env();
++    hidden_blocked_pr(&e, 7, "main", &hidden_replaced("CANCELLED"));
++    hidden_approved(&e, 7, "awaiting", 5);
++    let _s = hidden_watch(&e);
++    assert!(
++        hidden_within(|| hidden_reruns(&e, 111) > 0),
++        "{}",
++        e.gh_calls()
++    );
++}
++
++#[test]
++fn hidden_a_failed_run_behind_a_green_one_is_re_run() {
++    let e = hidden_env();
++    hidden_blocked_pr(&e, 7, "main", &hidden_replaced("FAILURE"));
++    hidden_approved(&e, 7, "awaiting", 5);
++    let _s = hidden_watch(&e);
++    assert!(
++        hidden_within(|| hidden_reruns(&e, 111) > 0),
++        "{}",
++        e.gh_calls()
++    );
++}
++
++#[test]
++fn hidden_a_replaced_run_is_re_run_on_a_pr_github_is_set_to_merge() {
++    let e = hidden_env();
++    hidden_blocked_pr(&e, 7, "main", &hidden_replaced("CANCELLED"));
++    hidden_approved(&e, 7, "auto", 5);
++    let _s = hidden_watch(&e);
++    assert!(
++        hidden_within(|| hidden_reruns(&e, 111) > 0),
++        "{}",
++        e.gh_calls()
++    );
++}
++
++#[test]
++fn hidden_every_replaced_run_is_re_run_and_no_green_one() {
++    let e = hidden_env();
++    let mut checks = hidden_replaced("CANCELLED");
++    checks.push(hidden_check("records", "CANCELLED", 1, 333));
++    checks.push(hidden_check("records", "SUCCESS", 2, 444));
++    hidden_blocked_pr(&e, 7, "main", &checks);
++    hidden_approved(&e, 7, "awaiting", 5);
++    let _s = hidden_watch(&e);
++    assert!(
++        hidden_within(|| hidden_reruns(&e, 111) > 0 && hidden_reruns(&e, 333) > 0),
++        "{}",
++        e.gh_calls()
++    );
++    let green = hidden_reruns(&e, 222) + hidden_reruns(&e, 444);
++    assert_eq!(green, 0, "{}", e.gh_calls());
++}
++
++#[test]
++fn hidden_a_replaced_run_is_re_run_only_once() {
++    let e = hidden_env();
++    hidden_blocked_pr(&e, 7, "main", &hidden_replaced("CANCELLED"));
++    hidden_approved(&e, 7, "awaiting", 5);
++    let _s = hidden_watch(&e);
++    assert!(
++        hidden_within(|| hidden_reruns(&e, 111) > 0),
++        "{}",
++        e.gh_calls()
++    );
++    // GitHub still shows #7 as it was while the watch goes on to a PR approved later.
++    hidden_blocked_pr(
++        &e,
++        8,
++        "main",
++        &[
++            hidden_check("decider", "SUCCESS", 2, 666),
++            hidden_check("decider", "CANCELLED", 1, 555),
++        ],
++    );
++    hidden_approved(&e, 8, "awaiting", 5);
++    assert!(
++        hidden_within(|| hidden_reruns(&e, 555) > 0),
++        "{}",
++        e.gh_calls()
++    );
++    assert_eq!(hidden_reruns(&e, 111), 1, "{}", e.gh_calls());
++}
++
++#[test]
++fn hidden_nothing_is_re_run_while_a_check_still_runs() {
++    let e = hidden_env();
++    let mut checks = hidden_replaced("CANCELLED");
++    checks.push(hidden_running("slow-suite", 333));
++    hidden_blocked_pr(&e, 7, "main", &checks);
++    hidden_approved(&e, 7, "awaiting", 5);
++    hidden_blocked_pr(
++        &e,
++        8,
++        "main",
++        &[
++            hidden_check("decider", "SUCCESS", 2, 666),
++            hidden_check("decider", "CANCELLED", 1, 555),
++        ],
++    );
++    hidden_approved(&e, 8, "awaiting", 5);
++    let _s = hidden_watch(&e);
++    assert!(
++        hidden_within(|| hidden_reruns(&e, 555) > 0),
++        "{}",
++        e.gh_calls()
++    );
++    assert_eq!(hidden_reruns(&e, 111), 0, "{}", e.gh_calls());
++}
++
++#[test]
++fn hidden_an_approved_pr_stuck_over_20_minutes_tells_its_owner() {
++    let e = hidden_env();
++    hidden_blocked_pr(&e, 7, "main", &[hidden_running("slow-suite", 333)]);
++    hidden_approved(&e, 7, "awaiting", 25);
++    let _s = hidden_watch(&e);
++    assert!(
++        hidden_within(|| !hidden_told(&e, 7).is_empty()),
++        "{:?}",
++        e.messages()
++    );
++}
++
++#[test]
++fn hidden_a_stuck_pr_github_is_set_to_merge_tells_its_owner() {
++    for held in ["auto", "queued"] {
++        let e = hidden_env();
++        hidden_blocked_pr(&e, 7, "main", &[hidden_running("slow-suite", 333)]);
++        hidden_approved(&e, 7, held, 25);
++        let _s = hidden_watch(&e);
++        assert!(
++            hidden_within(|| !hidden_told(&e, 7).is_empty()),
++            "{held}: {:?}",
++            e.messages()
++        );
++    }
++}
++
++#[test]
++fn hidden_the_owner_is_told_which_check_a_stuck_pr_waits_on() {
++    let e = hidden_env();
++    hidden_blocked_pr(&e, 7, "main", &[hidden_running("slow-suite", 333)]);
++    hidden_approved(&e, 7, "awaiting", 25);
++    let _s = hidden_watch(&e);
++    assert!(
++        hidden_within(|| hidden_told(&e, 7).iter().any(|t| t.contains("slow-suite"))),
++        "{:?}",
++        e.messages()
++    );
++}
++
++#[test]
++fn hidden_the_owner_is_told_when_every_check_podio_sees_is_green() {
++    let e = hidden_env();
++    hidden_blocked_pr(&e, 7, "main", &[hidden_check("decider", "SUCCESS", 2, 222)]);
++    hidden_approved(&e, 7, "awaiting", 25);
++    let _s = hidden_watch(&e);
++    assert!(
++        hidden_within(|| !hidden_told(&e, 7).is_empty()),
++        "{:?}",
++        e.messages()
++    );
++}
++
++#[test]
++fn hidden_the_owner_is_not_told_before_20_minutes() {
++    let e = hidden_env();
++    for (n, mins) in [(7, 12), (8, 25)] {
++        hidden_blocked_pr(&e, n, "main", &[hidden_running("slow-suite", 333)]);
++        hidden_approved(&e, n, "awaiting", mins);
++    }
++    let _s = hidden_watch(&e);
++    assert!(
++        hidden_within(|| !hidden_told(&e, 8).is_empty()),
++        "{:?}",
++        e.messages()
++    );
++    assert_eq!(hidden_told(&e, 7), Vec::<String>::new());
++}
++
++#[test]
++fn hidden_the_owner_is_told_only_once() {
++    let e = hidden_env();
++    hidden_blocked_pr(&e, 7, "main", &[hidden_running("slow-suite", 333)]);
++    hidden_approved(&e, 7, "awaiting", 25);
++    let _s = hidden_watch(&e);
++    assert!(
++        hidden_within(|| !hidden_told(&e, 7).is_empty()),
++        "{:?}",
++        e.messages()
++    );
++    // The watch goes on to a PR that is stuck later, past #7 again.
++    hidden_blocked_pr(&e, 8, "main", &[hidden_running("slow-suite", 444)]);
++    hidden_approved(&e, 8, "awaiting", 25);
++    assert!(
++        hidden_within(|| !hidden_told(&e, 8).is_empty()),
++        "{:?}",
++        e.messages()
++    );
++    assert_eq!(hidden_told(&e, 7).len(), 1, "{:?}", e.messages());
++}
++
++#[test]
++fn hidden_a_pr_waiting_out_a_hold_or_an_order_is_not_stuck() {
++    let e = hidden_env();
++    let ids: Vec<i64> = [7, 8, 9]
++        .into_iter()
++        .map(|n| {
++            hidden_blocked_pr(&e, n, "main", &[hidden_running("slow-suite", 333)]);
++            hidden_approved(&e, n, "awaiting", 25)
++        })
++        .collect();
++    let until = ["pr", "hold", PR7, "--until", "2999-01-01T00:00:00Z"];
++    e.ok("central", &until);
++    e.ok("central", &["pr", "after", "8", "6"]);
++    let _s = hidden_watch(&e);
++    let waits = |id: i64| todo_of(&e, id)["merge"]["awaiting"]["held"].is_array();
++    assert!(hidden_within(|| waits(ids[0]) && waits(ids[1])));
++    assert!(
++        hidden_within(|| !hidden_told(&e, 9).is_empty()),
++        "{:?}",
++        e.messages()
++    );
++    assert_eq!(hidden_told(&e, 7), Vec::<String>::new(), "held");
++    assert_eq!(hidden_told(&e, 8), Vec::<String>::new(), "ordered");
++}
++
++#[test]
++fn hidden_the_20_minutes_start_again_when_a_hold_ends() {
++    let e = hidden_env();
++    hidden_blocked_pr(&e, 7, "main", &[hidden_running("slow-suite", 333)]);
++    let id = hidden_approved(&e, 7, "awaiting", 25);
++    let until = ["pr", "hold", PR7, "--until", "2999-01-01T00:00:00Z"];
++    e.ok("central", &until);
++    let _s = hidden_watch(&e);
++    let waits = || todo_of(&e, id)["merge"]["awaiting"]["held"].is_array();
++    assert!(hidden_within(waits), "{}", todo_of(&e, id));
++    e.ok("central", &["pr", "hold", PR7, "--clear"]);
++    assert!(hidden_within(|| !waits()), "{}", todo_of(&e, id));
++    hidden_blocked_pr(&e, 8, "main", &[hidden_running("slow-suite", 444)]);
++    hidden_approved(&e, 8, "awaiting", 25);
++    assert!(
++        hidden_within(|| !hidden_told(&e, 8).is_empty()),
++        "{:?}",
++        e.messages()
++    );
++    assert_eq!(hidden_told(&e, 7), Vec::<String>::new());
++}
++
++#[test]
++fn hidden_a_pr_stacked_on_another_is_not_stuck() {
++    let e = hidden_env();
++    for (n, base) in [(7, "lower"), (8, "main")] {
++        hidden_blocked_pr(&e, n, base, &[hidden_running("slow-suite", 333)]);
++        hidden_approved(&e, n, "awaiting", 25);
++    }
++    let _s = hidden_watch(&e);
++    assert!(
++        hidden_within(|| !hidden_told(&e, 8).is_empty()),
++        "{:?}",
++        e.messages()
++    );
++    assert_eq!(hidden_told(&e, 7), Vec::<String>::new());
++}

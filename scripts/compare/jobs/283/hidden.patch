@@ -1,0 +1,290 @@
+diff --git a/crates/podio-cli/tests/records.rs b/crates/podio-cli/tests/records.rs
+index 8344a27d..882b6b59 100644
+--- a/crates/podio-cli/tests/records.rs
++++ b/crates/podio-cli/tests/records.rs
+@@ -686,3 +686,285 @@ fn log_limit_and_filters_apply_in_the_query_to_the_newest_rows() {
+     ));
+     assert_eq!(after, all[all.len() - 2..]);
+ }
++
++fn hidden_add_event(e: &Env, ts: &str, actor: &str, kind: &str, payload: &str) {
++    rusqlite::Connection::open(e.dir.join("state/t/state.db"))
++        .unwrap()
++        .execute(
++            "INSERT INTO events (ts, actor, kind, key, payload) VALUES (?, ?, ?, NULL, ?)",
++            [ts, actor, kind, payload],
++        )
++        .unwrap();
++}
++
++fn hidden_add_many(e: &Env, rows: usize) {
++    rusqlite::Connection::open(e.dir.join("state/t/state.db"))
++        .unwrap()
++        .execute(
++            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?) \
++             INSERT INTO events (ts, actor, kind, key, payload) \
++             SELECT '2026-01-02T10:00:00+00:00', 'central', 'x.y', NULL, \
++             '{\"text\": \"' || hex(zeroblob(500)) || '\"}' FROM n",
++            [i64::try_from(rows).unwrap()],
++        )
++        .unwrap();
++}
++
++/// A store with one event of kind x.y at each hour from 09:00 to 12:00 UTC.
++fn hidden_four_hours() -> Env {
++    let e = Env::new();
++    e.ok("central", &["todo", "add", "Item"]);
++    for h in ["09", "10", "11", "12"] {
++        let ts = format!("2026-01-02T{h}:00:00+00:00");
++        hidden_add_event(&e, &ts, "central", "x.y", "{}");
++    }
++    e
++}
++
++fn hidden_ids(v: &Value) -> Vec<i64> {
++    v.as_array()
++        .unwrap()
++        .iter()
++        .map(|ev| ev["id"].as_i64().unwrap())
++        .collect()
++}
++
++fn hidden_hours(e: &Env, args: &[&str]) -> Vec<String> {
++    let mut all = vec!["log", "--json", "--kind", "x.y"];
++    all.extend(args);
++    e.ok("central", &all)
++        .as_array()
++        .unwrap()
++        .iter()
++        .map(|ev| ev["ts"].as_str().unwrap()[11..13].to_string())
++        .collect()
++}
++
++/// Reads all that the command prints. Returns its bytes, its lines and its peak memory in kB,
++/// looked at after each megabyte, while the full pipe still holds the command up.
++fn hidden_read_all(e: &Env, args: &[&str]) -> (usize, usize, u64) {
++    use std::io::Read;
++    let mut child = e
++        .command("central", args)
++        .stdout(Stdio::piped())
++        .spawn()
++        .unwrap();
++    let mut from = child.stdout.take().unwrap();
++    let (mut bytes, mut lines, mut peak) = (0, 0, 0);
++    loop {
++        let mut part = Vec::new();
++        from.by_ref().take(1 << 20).read_to_end(&mut part).unwrap();
++        if part.is_empty() {
++            break;
++        }
++        bytes += part.len();
++        lines += part.iter().filter(|b| **b == b'\n').count();
++        let status = fs::read_to_string(format!("/proc/{}/status", child.id())).unwrap_or_default();
++        let now = status
++            .lines()
++            .find_map(|l| l.strip_prefix("VmHWM:"))
++            .and_then(|l| l.trim().trim_end_matches("kB").trim().parse().ok());
++        peak = peak.max(now.unwrap_or(0));
++    }
++    assert!(child.wait().unwrap().success(), "{args:?}");
++    assert!(peak > 0, "no memory figure for {args:?}");
++    (bytes, lines, peak)
++}
++
++const HIDDEN_ROWS: usize = 100_000;
++const HIDDEN_PEAK_KB: u64 = 64 * 1024;
++
++#[test]
++fn hidden_log_until_an_id_gives_only_events_before_it() {
++    let e = hidden_four_hours();
++    let all = hidden_ids(&e.ok("central", &["log", "--json"]));
++    let until = all[all.len() - 2].to_string();
++    let got = hidden_ids(&e.ok("central", &["log", "--json", "--until", &until]));
++    assert_eq!(got, all[..all.len() - 2]);
++}
++
++#[test]
++fn hidden_log_since_and_until_ids_give_the_events_between() {
++    let e = hidden_four_hours();
++    let all = hidden_ids(&e.ok("central", &["log", "--json"]));
++    let (since, until) = (
++        all[all.len() - 4].to_string(),
++        all[all.len() - 1].to_string(),
++    );
++    let got = hidden_ids(&e.ok(
++        "central",
++        &["log", "--json", "--since", &since, "--until", &until],
++    ));
++    assert_eq!(got, all[all.len() - 3..all.len() - 1]);
++}
++
++#[test]
++fn hidden_log_since_and_until_times_give_the_span() {
++    let e = hidden_four_hours();
++    let got = hidden_hours(
++        &e,
++        &[
++            "--since",
++            "2026-01-02T10:00:00+00:00",
++            "--until",
++            "2026-01-02T12:00:00+00:00",
++        ],
++    );
++    assert_eq!(got, ["10", "11"]);
++}
++
++#[test]
++fn hidden_log_until_reads_a_time_in_any_offset() {
++    let e = hidden_four_hours();
++    for until in [
++        "2026-01-02T11:00:00Z",
++        "2026-01-02T13:00:00+02:00",
++        "2026-01-02T06:00:00-05:00",
++    ] {
++        assert_eq!(
++            hidden_hours(&e, &["--until", until]),
++            ["09", "10"],
++            "{until}"
++        );
++    }
++}
++
++#[test]
++fn hidden_log_since_reads_a_time_in_any_offset() {
++    let e = hidden_four_hours();
++    for since in [
++        "2026-01-02T11:00:00Z",
++        "2026-01-02T13:00:00+02:00",
++        "2026-01-02T06:00:00-05:00",
++    ] {
++        assert_eq!(
++            hidden_hours(&e, &["--since", since]),
++            ["11", "12"],
++            "{since}"
++        );
++    }
++}
++
++#[test]
++fn hidden_log_until_takes_a_date_as_since_does() {
++    let e = hidden_four_hours();
++    hidden_add_event(&e, "2026-01-03T00:00:00+00:00", "central", "x.y", "{}");
++    let got = hidden_hours(&e, &["--since", "2026-01-02", "--until", "2026-01-03"]);
++    assert_eq!(got, ["09", "10", "11", "12"]);
++}
++
++#[test]
++fn hidden_log_limit_counts_the_newest_events_before_until() {
++    let e = hidden_four_hours();
++    let got = hidden_hours(
++        &e,
++        &["--until", "2026-01-02T12:00:00+00:00", "--limit", "2"],
++    );
++    assert_eq!(got, ["10", "11"]);
++}
++
++#[test]
++fn hidden_log_until_works_with_the_kind_and_actor_filters() {
++    let e = hidden_four_hours();
++    for (h, actor, kind) in [
++        ("09", "domain/web", "x.y"),
++        ("10", "domain/web", "x.z"),
++        ("13", "domain/web", "x.y"),
++    ] {
++        let ts = format!("2026-01-02T{h}:30:00+00:00");
++        hidden_add_event(&e, &ts, actor, kind, "{}");
++    }
++    let got = e.ok(
++        "central",
++        &[
++            "log",
++            "--json",
++            "--kind",
++            "x.y",
++            "--actor",
++            "domain/web",
++            "--until",
++            "2026-01-02T12:00:00+00:00",
++        ],
++    );
++    let times: Vec<&Value> = got.as_array().unwrap().iter().map(|ev| &ev["ts"]).collect();
++    assert_eq!(times, ["2026-01-02T09:30:00+00:00"]);
++}
++
++#[test]
++fn hidden_log_until_applies_to_the_text_output() {
++    let e = hidden_four_hours();
++    let o = e.run(
++        "central",
++        &[
++            "log",
++            "--kind",
++            "x.y",
++            "--until",
++            "2026-01-02T11:00:00+00:00",
++        ],
++    );
++    assert!(o.status.success(), "{}", stderr(&o));
++    let text = String::from_utf8(o.stdout).unwrap();
++    let lines: Vec<&str> = text.lines().collect();
++    assert_eq!(lines.len(), 2, "{text}");
++    assert!(lines[0].contains("2026-01-02T09:00:00"), "{text}");
++    assert!(lines[1].contains("2026-01-02T10:00:00"), "{text}");
++}
++
++#[test]
++fn hidden_log_json_of_an_empty_span_is_an_empty_array() {
++    let e = hidden_four_hours();
++    let got = e.ok("central", &["log", "--json", "--until", "2026-01-01"]);
++    assert_eq!(got, serde_json::json!([]));
++}
++
++#[test]
++fn hidden_log_refuses_an_until_it_cannot_read() {
++    let e = hidden_four_hours();
++    e.ok("central", &["log", "--json", "--until", "2026-01-03"]);
++    for until in ["soon", "2026-13-40"] {
++        let o = e.run("central", &["log", "--until", until]);
++        assert!(!o.status.success(), "{until} should be refused");
++        assert!(o.stdout.is_empty(), "{until} printed events");
++    }
++}
++
++#[test]
++fn hidden_log_text_of_a_large_store_needs_little_memory() {
++    let e = Env::new();
++    e.ok("central", &["todo", "add", "Item"]);
++    hidden_add_many(&e, HIDDEN_ROWS);
++    let (_, lines, peak) = hidden_read_all(&e, &["log", "--kind", "x.y", "--limit", "200000"]);
++    assert_eq!(lines, HIDDEN_ROWS);
++    assert!(peak < HIDDEN_PEAK_KB, "needed {peak} kB");
++}
++
++#[test]
++fn hidden_log_json_of_a_large_store_needs_little_memory() {
++    let e = Env::new();
++    e.ok("central", &["todo", "add", "Item"]);
++    hidden_add_many(&e, HIDDEN_ROWS);
++    let (bytes, _, peak) =
++        hidden_read_all(&e, &["log", "--json", "--kind", "x.y", "--limit", "200000"]);
++    assert!(bytes > HIDDEN_ROWS * 1000, "only {bytes} bytes");
++    assert!(peak < HIDDEN_PEAK_KB, "needed {peak} kB");
++}
++
++#[test]
++fn hidden_log_has_printed_the_first_events_when_a_late_one_cannot_be_read() {
++    let e = Env::new();
++    e.ok("central", &["todo", "add", "Item"]);
++    let ts = "2026-01-02T10:00:00+00:00";
++    hidden_add_event(&e, ts, "central", "x.y", "{\"n\": \"first-row\"}");
++    hidden_add_many(&e, 20_000);
++    hidden_add_event(&e, ts, "central", "x.y", "not json");
++    for args in [
++        &["log", "--limit", "-1"][..],
++        &["log", "--json", "--limit", "-1"],
++    ] {
++        let o = e.run("central", args);
++        let got = String::from_utf8_lossy(&o.stdout);
++        assert!(got.contains("first-row"), "{args:?}: {}", stderr(&o));
++    }
++}

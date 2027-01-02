@@ -1,0 +1,77 @@
+{
+  "pr": 251,
+  "start": "24c830a3a0a108179d2580e3022f925419a4c868",
+  "merged": "30c31c0e8a912a388db8d841fe64b2e2bd52de93",
+  "tests": [
+    {
+      "name": "hidden_while_unlocked_only_the_added_passkey_is_asked",
+      "target": "serve",
+      "checks": "with the sign-in unlocked, the added passkey is let in with its own confirmation alone"
+    },
+    {
+      "name": "hidden_while_locked_one_check_with_the_opening_passkey_lets_the_other_in",
+      "target": "serve",
+      "checks": "with stepup_ttl always, one confirmation with the opening passkey and one with the added one let it in"
+    },
+    {
+      "name": "hidden_the_added_passkey_alone_opens_the_sign_in_afterwards",
+      "target": "serve",
+      "checks": "an approval confirmed with the added passkey runs on GitHub as the person"
+    },
+    {
+      "name": "hidden_the_first_passkey_still_opens_the_sign_in",
+      "target": "serve",
+      "checks": "an approval confirmed with the first passkey still runs on GitHub as the person"
+    },
+    {
+      "name": "hidden_a_passkey_that_does_not_open_the_sign_in_cannot_unlock_it",
+      "target": "serve",
+      "checks": "a passkey not let in yet gets no ticket; one that opens the sign-in does"
+    },
+    {
+      "name": "hidden_letting_a_passkey_in_is_confirmed_with_that_passkey",
+      "target": "serve",
+      "checks": "sharing without a step-up is refused, inside an open window too"
+    },
+    {
+      "name": "hidden_a_made_up_ticket_lets_no_passkey_in",
+      "target": "serve",
+      "checks": "a ticket the page never gave is refused"
+    },
+    {
+      "name": "hidden_a_ticket_lets_in_one_passkey_only",
+      "target": "serve",
+      "checks": "a used ticket doesn't let in another passkey"
+    },
+    {
+      "name": "hidden_a_ticket_counts_only_in_the_session_that_asked_for_it",
+      "target": "serve",
+      "checks": "a ticket is refused in another session of the same person"
+    },
+    {
+      "name": "hidden_a_passkey_that_gives_no_prf_output_is_not_let_in",
+      "target": "serve",
+      "checks": "a confirmation without PRF output doesn't let the passkey in"
+    },
+    {
+      "name": "hidden_a_passkey_can_go_without_a_warning_while_another_opens_the_sign_in",
+      "target": "serve",
+      "checks": "one of two opening passkeys is removed without github: true, and the sign-in stays with the other"
+    },
+    {
+      "name": "hidden_the_last_passkey_that_opens_the_sign_in_still_needs_the_extra_word",
+      "target": "serve",
+      "checks": "removing the only passkey left that opens the sign-in is refused without github: true"
+    },
+    {
+      "name": "hidden_letting_a_passkey_in_writes_no_secret",
+      "target": "serve",
+      "checks": "no PRF output, client secret or token is in the config files or the event log in the clear"
+    },
+    {
+      "name": "hidden_the_page_can_offer_to_add_this_computer",
+      "target": "serve",
+      "checks": "the page or a script it loads has the words Add this computer"
+    }
+  ]
+}

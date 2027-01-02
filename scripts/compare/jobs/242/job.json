@@ -1,0 +1,87 @@
+{
+  "pr": 242,
+  "start": "3ea6e429092279674e9e5a7e39a2ee5f8689d62d",
+  "merged": "76ff7bb961c5d5f2af6b92eb46db2b35ae7216b4",
+  "tests": [
+    {
+      "name": "hidden_one_passkey_check_covers_later_approvals_as_the_person",
+      "target": "serve",
+      "checks": "after one check, a later approval in the window needs none and writes on the person's token"
+    },
+    {
+      "name": "hidden_always_asks_for_the_passkey_again_at_once",
+      "target": "serve",
+      "checks": "setting page.stepup_ttl back to always ends the unlocked sign-in"
+    },
+    {
+      "name": "hidden_the_unlocked_sign_in_ends_with_the_window",
+      "target": "serve",
+      "checks": "once the window has passed, an approval asks for the passkey"
+    },
+    {
+      "name": "hidden_another_session_asks_for_the_passkey_itself",
+      "target": "serve",
+      "checks": "what one session unlocked doesn't serve another of the same person"
+    },
+    {
+      "name": "hidden_a_restart_asks_for_the_passkey_again",
+      "target": "serve",
+      "checks": "after a restart the same session asks for the passkey"
+    },
+    {
+      "name": "hidden_what_unlocks_the_sign_in_is_never_on_disk",
+      "target": "serve",
+      "checks": "while unlocked, no file holds the PRF output, a token or the App's secret"
+    },
+    {
+      "name": "hidden_a_merge_past_red_checks_still_asks_each_time",
+      "target": "serve",
+      "checks": "a merge past red checks asks for a fresh check inside the window"
+    },
+    {
+      "name": "hidden_a_merge_that_waited_for_checks_runs_as_the_person",
+      "target": "serve",
+      "checks": "a merge that finishes after its checks runs on the person's token while unlocked"
+    },
+    {
+      "name": "hidden_signing_out_locks_the_sign_in_for_a_waiting_merge",
+      "target": "serve",
+      "checks": "the waiting merge is the person's while unlocked, and the machine login's after signing out"
+    },
+    {
+      "name": "hidden_creating_the_app_and_signing_in_take_one_passkey_check",
+      "target": "serve",
+      "checks": "creating the App and signing in ask for at most one passkey check together"
+    },
+    {
+      "name": "hidden_the_setups_check_counts_only_for_the_session_that_made_it",
+      "target": "serve",
+      "checks": "another session can't finish the GitHub sign-in on the first one's check"
+    },
+    {
+      "name": "hidden_github_sends_the_person_back_after_choosing_repositories",
+      "target": "serve",
+      "checks": "the App is registered so that GitHub returns to the page after the repository choice"
+    },
+    {
+      "name": "hidden_the_setup_test_counts_what_the_app_reaches_and_names_what_it_misses",
+      "target": "serve",
+      "checks": "POST /github/test counts the repositories reached and names the scope's that aren't"
+    },
+    {
+      "name": "hidden_removing_a_passkey_takes_a_fresh_check_inside_the_window_too",
+      "target": "serve",
+      "checks": "removing a passkey is refused without a fresh check, and works with one"
+    },
+    {
+      "name": "hidden_the_last_passkey_stays_even_with_a_passkey_check",
+      "target": "serve",
+      "checks": "the last passkey can't be removed"
+    },
+    {
+      "name": "hidden_the_passkey_that_locks_github_goes_only_when_the_request_says_so",
+      "target": "serve",
+      "checks": "the passkey that locks the GitHub sign-in is removed only with github: true"
+    }
+  ]
+}

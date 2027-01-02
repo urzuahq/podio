@@ -1,0 +1,77 @@
+{
+  "pr": 268,
+  "start": "da1515cbd8c65244475d7d3db112d662940196ec",
+  "merged": "4c740c9c5f02343c11d17669bf503eba04acfcd0",
+  "tests": [
+    {
+      "name": "hidden_a_late_merge_is_told_by_the_page",
+      "target": "serve",
+      "checks": "An approved PR that still isn't merged is reported from kit/page, in the message and the inbox line"
+    },
+    {
+      "name": "hidden_a_check_red_again_after_approval_is_told_by_the_page",
+      "target": "serve",
+      "checks": "A check red again after the approval is reported from kit/page"
+    },
+    {
+      "name": "hidden_a_queue_ejection_is_told_by_the_page",
+      "target": "serve",
+      "checks": "A PR that left the merge queue is reported from kit/page"
+    },
+    {
+      "name": "hidden_a_closed_base_is_told_by_the_page",
+      "target": "serve",
+      "checks": "A PR whose base closed without merging is reported from kit/page"
+    },
+    {
+      "name": "hidden_a_red_checks_name_is_data",
+      "target": "serve",
+      "checks": "A red check's name is short quoted data on one line of the message about a late merge"
+    },
+    {
+      "name": "hidden_a_name_of_a_check_red_again_is_data",
+      "target": "serve",
+      "checks": "The name of a check red again after the approval is short quoted data on one line"
+    },
+    {
+      "name": "hidden_a_reviewers_name_is_data",
+      "target": "serve",
+      "checks": "The name of a reviewer a PR waits on is short quoted data on one line"
+    },
+    {
+      "name": "hidden_what_gh_printed_is_data",
+      "target": "serve",
+      "checks": "An error gh printed is quoted data on one line"
+    },
+    {
+      "name": "hidden_a_base_branchs_name_is_data",
+      "target": "serve",
+      "checks": "A base branch's name is short quoted data on one line"
+    },
+    {
+      "name": "hidden_a_task_title_is_data_in_what_a_tap_sends",
+      "target": "serve",
+      "checks": "Done, Not doing and a note quote the task's title as short data, and come from the user"
+    },
+    {
+      "name": "hidden_a_merge_cards_title_is_data_in_what_the_merge_sends",
+      "target": "serve",
+      "checks": "A merge from the page quotes the card's title as short data, and comes from the user"
+    },
+    {
+      "name": "hidden_a_decisions_title_is_data_in_the_answer_sent",
+      "target": "serve",
+      "checks": "An answer quotes the decision's title as short data, and comes from the user"
+    },
+    {
+      "name": "hidden_an_offered_reply_is_data_when_the_person_picks_it",
+      "target": "serve",
+      "checks": "An offered reply the user picks is short quoted data on one line"
+    },
+    {
+      "name": "hidden_the_persons_own_words_are_whole_but_hold_no_second_header",
+      "target": "serve",
+      "checks": "A typed answer or note arrives whole, and no line of it starts with FROM:"
+    }
+  ]
+}

@@ -1,0 +1,62 @@
+[
+  {
+    "name": "hidden_a_repeat_finds_the_task_whose_answer_was_lost",
+    "start": "failed",
+    "merged": "5 of 5"
+  },
+  {
+    "name": "hidden_a_found_task_is_followed_and_cancelled_as_any_other",
+    "start": "failed",
+    "merged": "5 of 5"
+  },
+  {
+    "name": "hidden_another_write_of_the_same_task_and_attempt_is_no_match",
+    "start": "failed",
+    "merged": "5 of 5"
+  },
+  {
+    "name": "hidden_another_wallets_copy_is_no_match",
+    "start": "failed",
+    "merged": "5 of 5"
+  },
+  {
+    "name": "hidden_two_matches_stay_reserved_for_central_too",
+    "start": "failed",
+    "merged": "5 of 5"
+  },
+  {
+    "name": "hidden_a_task_not_listed_stays_reserved_for_central_too",
+    "start": "failed",
+    "merged": "5 of 5"
+  },
+  {
+    "name": "hidden_a_task_pushed_off_a_full_list_stays_reserved",
+    "start": "failed",
+    "merged": "5 of 5"
+  },
+  {
+    "name": "hidden_a_list_that_cant_be_read_frees_nothing",
+    "start": "failed",
+    "merged": "5 of 5"
+  },
+  {
+    "name": "hidden_a_task_that_names_no_write_is_left_to_a_person",
+    "start": "failed",
+    "merged": "5 of 5"
+  },
+  {
+    "name": "hidden_a_task_listed_late_is_found_by_a_later_repeat",
+    "start": "failed",
+    "merged": "5 of 5"
+  },
+  {
+    "name": "hidden_central_is_told_of_a_task_podio_cant_find",
+    "start": "failed",
+    "merged": "5 of 5"
+  },
+  {
+    "name": "hidden_the_write_key_is_not_published",
+    "start": "failed",
+    "merged": "5 of 5"
+  }
+]

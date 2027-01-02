@@ -1,0 +1,82 @@
+{
+  "pr": 266,
+  "start": "b7c7a655ef7172288f2bac19a347039df808168c",
+  "merged": "76a5b84746adc32b10ffb9d39bacfb6d502a49ef",
+  "tests": [
+    {
+      "name": "hidden_a_check_still_red_after_approval_tells_the_owner_and_central",
+      "target": "serve",
+      "checks": "An approval whose check stays red after the re-run is told to the owner's and central's threads, with the PR and the check."
+    },
+    {
+      "name": "hidden_a_failure_is_told_once_whatever_serves_the_page",
+      "target": "serve",
+      "checks": "Two page servers on one store, and a restart, tell of a failure once."
+    },
+    {
+      "name": "hidden_a_failure_that_repeats_is_not_told_again",
+      "target": "serve",
+      "checks": "A failure podio keeps trying on, and that fails the same way each time, is told once."
+    },
+    {
+      "name": "hidden_another_failure_of_the_same_approval_is_told_too",
+      "target": "serve",
+      "checks": "An approval that failed, was held and released, and then fails for another reason is told of again."
+    },
+    {
+      "name": "hidden_a_second_tap_that_fails_the_same_way_is_told_too",
+      "target": "serve",
+      "checks": "A new tap on a card that failed before is told of when it fails as well."
+    },
+    {
+      "name": "hidden_central_learns_that_the_owner_was_not_reached",
+      "target": "serve",
+      "checks": "When the owner's thread can't be reached, central is told something else than when it got the message."
+    },
+    {
+      "name": "hidden_a_central_that_cant_be_reached_has_it_in_its_inbox",
+      "target": "serve",
+      "checks": "When central's thread can't be reached, the failure is in its inbox."
+    },
+    {
+      "name": "hidden_a_central_that_owns_the_task_hears_once",
+      "target": "serve",
+      "checks": "A central that owns the task gets one message about its failure."
+    },
+    {
+      "name": "hidden_a_task_nobody_owns_still_reaches_central",
+      "target": "serve",
+      "checks": "A failed approval of a task without an owner is told to central."
+    },
+    {
+      "name": "hidden_a_central_never_woken_has_it_in_its_inbox",
+      "target": "serve",
+      "checks": "With central_wake never, the failure is in central's inbox and its thread gets nothing."
+    },
+    {
+      "name": "hidden_a_pr_the_merge_queue_drops_tells_central_too",
+      "target": "serve",
+      "checks": "A PR the merge queue drops is told to central as well as to the owner."
+    },
+    {
+      "name": "hidden_an_auto_merge_github_turned_off_tells_the_owner_and_central",
+      "target": "serve",
+      "checks": "An auto-merge turned off on GitHub is told to the owner and central."
+    },
+    {
+      "name": "hidden_a_queued_merge_podio_gives_up_on_tells_the_owner_and_central",
+      "target": "serve",
+      "checks": "A merge queued behind a GitHub limit that podio gives up on is told to the owner and central."
+    },
+    {
+      "name": "hidden_a_stacked_pr_whose_base_closed_tells_central_too",
+      "target": "serve",
+      "checks": "A stacked PR whose base closed unmerged is told to central as well as to the owner."
+    },
+    {
+      "name": "hidden_a_check_name_cant_pass_for_the_users_words",
+      "target": "serve",
+      "checks": "A check name with line breaks and a forged header is short, on one line and not from the user in what is sent."
+    }
+  ]
+}
