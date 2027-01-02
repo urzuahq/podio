@@ -163,7 +163,7 @@ The example is real: the milestone audit of 2026-12-16, merged as #181. It asked
 
 How to read it:
 
-- `tools: "read"` gives an agent file reading and search in a clean checkout of `base.commit`, and nothing else: no shell, no network, no writing. Claude Code's help lists options for this (`--restricted`, `--tools`); I haven't tested them.
+- `tools: "read"` gives an agent file reading and search in a clean checkout of `base.commit`, and nothing else: no shell, no network, no writing. With `--restricted --tools Read,Grep,Glob`, Claude Code kept an agent inside the checkout when that was tried.
 - `in` names everything a step gets. Inside two `forEach` over the same list, `audit.evidence` means the evidence for the same item. Anywhere else it means all of it, and podio has put the item's `id` on every entry.
 - `recheck` gets the evidence but not the first agent's verdict, on purpose.
 - podio itself does `agree`. Bullets are numbered from 1 in every milestone, so the key is the milestone and the bullet together. The milestone's id comes from podio, which knows what each agent was given, and not from the agent. An entry that only one side has goes to `differ`.
@@ -210,22 +210,22 @@ The domain reads the result and makes the pull request itself.
 
 An agent outlives its cell. That was tried three times, ending the cell's server with SIGTERM, SIGINT and SIGKILL: each time the agent went on, and nobody got its result. So a try has to be found again without the cell.
 
-**What a try's row holds from the start:** a session id that podio chose, the machine and its boot, the process group with the time it started, and a lease. `podio plan step` runs in a session of its own, which the cell doesn't kill, and gives the agent a process group of its own. The session id is written before the agent starts (Claude Code takes one with `--session-id`), the process group right after.
+**What a try's row holds from the start:** a session id that podio chose, the machine and its boot, the process id and start time of its `podio plan step`, the agent's process group with the start time of its leader, and a lease. On Linux a start time is the ticks since boot in `/proc/<pid>/stat`. `podio plan step` runs in a session of its own, which the cell doesn't kill, and gives the agent a process group of its own. The session id is written before the agent starts (Claude Code takes one with `--session-id`), the process group right after. On Linux the agent also asks the kernel to end it when `podio plan step` dies (`PR_SET_PDEATHSIG`); that reaches the agent itself and not what it started.
 
-**The lease.** `podio plan step` renews it every 30 seconds, for 2 minutes each time. So a try is always one of three things:
+**The lease.** `podio plan step` renews it every 30 seconds, for 2 minutes each time, and only while its row says running; otherwise it ends its agent. The lease is kept in the time the machine has been awake, beside the id of its boot (`CLOCK_MONOTONIC` on Linux, `CLOCK_UPTIME_RAW` on macOS). So neither sleep nor a changed clock makes it run out early or last too long, and after another boot it has run out. A try is always one of three things:
 
 | The row says | It means | What happens |
 |---|---|---|
 | The lease runs | Somebody looks after it, with or without a cell | Nobody else touches it. It ends at its `minutes`, and its result is recorded |
-| The lease has run out, and there is no end | `podio plan step` died: killed, or the machine restarted | It is `lost`. podio ends what is left of its process group, then it may be tried again |
+| The lease has run out, and there is no end | `podio plan step` died: killed, or the machine restarted | podio first looks for that process, by its id and start time. If it lives, the try is left alone. If not, the try is `lost`: podio ends what is left of its process group, then it may be tried again |
 | It has an end | done, failed, refused or stopped | |
 
 - **Who notices.** Whatever podio command next reads the plan: `tools.plan`, `podio plan show` or `stop`, or another plan's start. The page only shows it: where it runs as a user of its own, it can't end an agent. No service has to run. Until one of them does, an agent without its `podio plan step` goes on, up to its own `--max-budget-usd`.
-- **Ending an orphan.** podio kills the process group only on the same machine, in the same boot, and when the start time still fits, so a number used again by another program is never hit. If it can't be sure that the agent is gone, the try stays `lost` and isn't run again; the domain is told.
+- **Ending an orphan.** podio kills the process group only on the same machine, in the same boot, and when the start time still fits, so a number used again by another program is never hit. It can't be sure when the group's leader is gone but the group still has members, or when `podio plan step` died before it wrote the group down. Then it kills nothing, the try stays `lost` and isn't run again, and the domain is told.
 - **A late result.** A result counts only when its try is still running and holds its lease, checked in the write that records it. Anything later is kept as a file, marked `late`, and no step gets it, even if no other try was started. Its cost counts.
-- **The cost of a lost or stopped try.** Its whole `max_usd` counts as spent until its transcript, found by the session id, gives a measured figure. Running it again uses one of the plan's retries.
+- **The cost.** Every try without a recorded cost counts with its whole `max_usd`, a running one too. For a lost or stopped one that lasts until its transcript, found by the session id, gives a measured figure. Running it again uses one of the plan's retries.
 
-**When a dead plan's hold ends.** At the latest when the plan's `minutes` are over, counted from its start, plus one lease. From then on the plan is `stopped`, and its hold shrinks to what was spent, with lost tries at their full limit until they are measured. That is worked out in the same write in which another plan asks for room, so a forgotten plan can't block one.
+**When a dead plan's hold ends.** At the latest when the plan's `minutes` are over, counted from its start, plus one lease. From then on the plan is `stopped`, and its hold shrinks to what was spent, with every try that has no recorded cost at its full limit. That is worked out in the same write in which another plan asks for room, so a forgotten plan can't block one.
 
 **Going on.** Finished steps are read from the store and not run again. Nothing resumes by itself: steps that are running end, but no further one starts until the domain calls `tools.plan` with the plan's id. Until then the page says it is stalled. After the plan's `minutes` it can't go on; that takes a new plan, which starts from the beginning.
 
@@ -309,7 +309,7 @@ All questions of the third kind from one plan go into one decision.
 
 **What stops what:**
 
-- A step's `max_usd` goes to Claude Code as `--max-budget-usd`, which its help calls a maximum. I haven't tested it, nor whether it works on a subscription.
+- A step's `max_usd` goes to Claude Code as `--max-budget-usd`, which its help calls a maximum. It stops the agent after the answer that passed the limit: at $0.05, one stopped at $0.052. The cost is reported, and the work is lost.
 - `minutes` stops the agent from outside: `podio plan step` ends its process group, whether the cell still runs or not.
 - A step starts only if its full `max_usd` still fits.
 - The plan's `minutes`, and a stop by the person, end everything.
@@ -318,7 +318,7 @@ Today a cell passes only a time limit, 15 minutes unless set (`kit/cell.mjs`). A
 
 **What the cap can't hold exactly:**
 
-- An agent can go over by the answer it is writing. I assume at most one answer per running agent, unmeasured.
+- An agent can go over by its last answer, so a plan by at most one answer for each running agent. A long answer on a dear model costs more than the one that was tried.
 - A killed agent reports no cost. Its full `max_usd` is counted until its transcript is measured.
 - An agent whose `podio plan step` died goes on until a podio command notices, at most to its own `max_usd`. That amount is held all the while.
 - The domain's own tokens are outside it.
@@ -453,7 +453,7 @@ Left out: writing steps, `reviewLoop`, `branch`, the board, the market, running 
 
 Those times can't be the whole work: what came before the first commit isn't recorded, and commits can be rewritten. From them I assume that four pull requests like these fit in a week: the document, the records and the hold, the cell, and the page. `podio plan step` and the mark for outside text take most of a second one. Processes that die at the wrong moment are slow to test, and the isolated page, the nearest thing to it here, took a chain of five pull requests. The third week is for using it on two or three real reading jobs and repairing what they show. That one is a guess: holding a price for market tasks also needed corrections the day it was built (#291, #293). Less than two weeks would surprise me, and so would more than four. Days spent waiting for the person's review come on top.
 
-The first day should test whether the cell's server lives on while its thread is idle, and how far `--max-budget-usd` is overrun. If the server doesn't live on, the loop belongs outside the cell. `podio plan step` stays as it is then, but something has to start the loop, and that could take up to a week more.
+The first day should test whether the cell's server lives on while its thread is idle. If the server doesn't live on, the loop belongs outside the cell. `podio plan step` stays as it is then, but something has to start the loop, and that could take up to a week more.
 
 ## 11. What the comparison could change
 
