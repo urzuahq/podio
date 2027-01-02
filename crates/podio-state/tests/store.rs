@@ -1235,3 +1235,91 @@ fn events_tail_reads_old_lessons_as_domain_lessons_and_matches_kinds_without_cas
     assert_eq!(kinds("m_rge.%"), ["merge.done"]);
     assert!(kinds("steward.%").is_empty());
 }
+
+#[test]
+fn a_domain_logs_events_only_about_what_it_owns() {
+    let t = Tmp::new();
+    let mut s = t.open();
+    let pr = "https://github.com/o/r/pull/1";
+    s.edit(&central(), |st| {
+        for d in ["app", "web", "prs"] {
+            st.list_mut(Collection::Threads)
+                .push(json!({"name": d, "tier": "domain", "state": "moving",
+                    "added": "2026-12-09T10:00:00+00:00"}));
+        }
+        st.list_mut(Collection::Prs).push(
+            json!({"url": pr, "repo": "o/r", "number": 1, "domain": "prs",
+                "added": "2026-12-09T10:00:00+00:00", "class": "c", "handed_by": "web"}),
+        );
+        Ok(())
+    })
+    .unwrap();
+    let log = |who: &str, kind: &str, key: &str, p: &serde_json::Value| {
+        s.append_event(&Actor::parse(who).unwrap(), kind, Some(key), p)
+            .is_ok()
+    };
+    for (who, id, repo) in [
+        ("domain/web", "r-web", "o/r"),
+        ("domain/app", "r-app", "o/r"),
+        ("central", "r-central", "o/r"),
+        ("central", "r-else", "o/else"),
+    ] {
+        let p = json!({"receipt": {"id": id, "repo": repo}, "actor": "domain/prs"});
+        assert!(log(who, "proof.receipt", id, &p), "{id}");
+    }
+    let none = json!({});
+    for kind in [
+        "audit.result",
+        "audit.skipped",
+        "audit.setup_failed",
+        "proof.verified",
+        "proof.rejected",
+    ] {
+        for (who, id, ok) in [
+            ("domain/web", "r-web", true),
+            ("task/web", "r-web", true),
+            ("domain/prs", "r-web", true),
+            ("domain/prs", "r-central", true),
+            ("domain/prs", "r-app", false),
+            ("domain/prs", "r-else", false),
+            ("domain/app", "r-web", false),
+            ("domain/app", "r-central", false),
+            ("domain/app", "r-none", false),
+            ("kit/page", "r-web", true),
+        ] {
+            assert_eq!(log(who, kind, id, &none), ok, "{who} {kind} {id}");
+        }
+    }
+    let other = json!({"receipt": "r-web"});
+    assert!(!log("domain/app", "audit.result", "r-app", &other));
+    let agent = json!({"agent": "domain/web"});
+    assert!(!log("domain/app", "audit.result", "r-app", &agent));
+    assert!(!log("domain/web", "audit.void", "r-web", &none));
+    assert!(log("central", "audit.void", "r-web", &none));
+    assert!(!log("domain/app", "proof.receipt", "r-web", &none));
+
+    for (agent, receipts, ok) in [
+        ("domain/app", json!(["r-app"]), true),
+        ("domain/app/worker-1", json!(["r-unrecorded"]), true),
+        ("somebody", json!([]), true),
+        ("domain/web/worker-1", json!([]), false),
+        ("domain/app", json!(["r-web"]), false),
+    ] {
+        let p =
+            json!({"settlement": {"agent": {"id": agent}, "receipts": receipts}, "task": "free"});
+        assert_eq!(log("domain/app", "settlement", "free", &p), ok, "{p}");
+        assert_eq!(log("domain/app", "settlement.record", "r_1", &p), ok, "{p}");
+    }
+    for kind in ["gate.state", "gate.triggered", "pr.agent_merge"] {
+        assert!(log("domain/prs", kind, pr, &none), "{kind}");
+        assert!(!log("domain/web", kind, pr, &none), "{kind}");
+        assert!(!log(
+            "domain/prs",
+            kind,
+            "https://github.com/o/r/pull/2",
+            &none
+        ));
+    }
+    assert!(log("domain/web", "pr.hold", pr, &none));
+    assert!(!log("domain/app", "pr.hold", pr, &none));
+}

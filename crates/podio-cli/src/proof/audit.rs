@@ -314,10 +314,17 @@ pub(super) struct History {
     pub last_mismatch: Option<Value>,
 }
 
+/// Until then a domain could void audits of its own receipts; those voids stay in force.
+const ANY_VOID_UNTIL: &str = "2027-01-02T00:00:00Z";
+
 fn histories(store: &Store) -> R<Vec<(String, History)>> {
-    let void: HashSet<String> = events_of(store, "audit.void", None)?
-        .iter()
-        .filter_map(|e| e.get("receipt").map(|r| super::py_str(Some(r))))
+    let until = crate::records::clock::parse(ANY_VOID_UNTIL);
+    let void: HashSet<String> = store
+        .events(Some("audit.void"), 0)
+        .map_err(super::state_error)?
+        .into_iter()
+        .filter(|e| e.actor == "central" || crate::records::clock::parse(&e.ts) < until)
+        .filter_map(|e| e.key)
         .collect();
     let mut out: Vec<(String, History)> = Vec::new();
     for e in events_of(store, "audit.result", None)? {
@@ -718,6 +725,7 @@ pub(super) fn run(ctx: &Ctx, a: Args) -> R<u8> {
         out(&json!({"receipt": a.id, "voided": true, "why": why}));
         return Ok(0);
     }
+    super::may_log(&store, &actor, "audit.skipped", &a.id)?;
     let pr =
         a.pr.as_deref()
             .filter(|p| !p.is_empty())

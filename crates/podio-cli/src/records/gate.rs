@@ -1112,7 +1112,13 @@ fn evaluate(
         }
     };
     for (kind, payload) in events {
-        store.append_event(actor, kind, Some(url), &payload)?;
+        match store.append_event(actor, kind, Some(url), &payload) {
+            // The PR went to another domain meanwhile; the gates it read are still worth reporting.
+            Err(e @ podio_state::Error::Denied { .. }) => eprintln!("podio: {e}"),
+            other => {
+                other?;
+            }
+        }
     }
     Ok(Ok(report))
 }

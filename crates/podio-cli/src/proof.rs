@@ -222,19 +222,26 @@ fn log_event(store: &Store, actor: &Actor, kind: &str, key: &str, payload: &Valu
         .map_err(state_error)
 }
 
-/// Events of `kind`, each as `{at, actor, ...payload}`, oldest first; only those keyed `key` if given.
+/// Refuses early what `log_event` would refuse after the work.
+fn may_log(store: &Store, actor: &Actor, kind: &str, key: &str) -> R {
+    store
+        .may_log(actor, kind, key, &json!({}))
+        .map_err(state_error)
+}
+
+/// Events of `kind`, each as its payload with the event's own `at` and `actor`, oldest first; only those keyed `key` if given.
 fn events_of(store: &Store, kind: &str, key: Option<&str>) -> R<Vec<Value>> {
     let events = store.events(Some(kind), 0).map_err(state_error)?;
     Ok(events
         .into_iter()
         .filter(|e| key.is_none() || e.key.as_deref() == key)
         .map(|e| {
-            let mut m = Map::new();
+            let mut m = match e.payload {
+                Value::Object(p) => p,
+                _ => Map::new(),
+            };
             m.insert("at".into(), e.ts.into());
             m.insert("actor".into(), e.actor.into());
-            if let Value::Object(p) = e.payload {
-                m.extend(p);
-            }
             Value::Object(m)
         })
         .collect())
@@ -247,8 +254,18 @@ fn find_receipt(store: &Store, scope: &str, rid: &str) -> R<Value> {
             repr(rid)
         ));
     }
-    match events_of(store, "proof.receipt", Some(rid))?.pop() {
-        Some(rec) => Ok(rec),
+    // A later event only adds a signature: whose receipt it is, the first one says.
+    let mut all = events_of(store, "proof.receipt", Some(rid))?;
+    match all.pop() {
+        Some(last) => {
+            let first = all.first().unwrap_or(&last);
+            let mut rec =
+                json!({"receipt": last["receipt"], "at": last["at"], "actor": first["actor"]});
+            if let Some(from) = first.get("relayed_from") {
+                rec["relayed_from"] = from.clone();
+            }
+            Ok(rec)
+        }
         None => die(format!("no receipt {rid} in scope {scope}")),
     }
 }
@@ -375,20 +392,14 @@ fn receipt_add(ctx: &Ctx, file: &str) -> R<u8> {
                         .is_some_and(|m| signed(m) && signature_verifies(m))
                 }) =>
         {
-            let owner = first["actor"].as_str().map(Actor::parse);
-            let Some(Ok(owner)) = owner else {
-                return die(format!(
-                    "receipt-add: can't tell who recorded {rid}, so its signature isn't added"
-                ));
-            };
-            let mut payload = json!({"receipt": r, "signature_added_by": actor.to_string()});
+            let mut payload = json!({"receipt": r});
             if let Some(from) = first
                 .get("relayed_from")
                 .filter(|v| common::is_set(Some(v)))
             {
                 payload["relayed_from"] = from.clone();
             }
-            log_event(&store, &owner, "proof.receipt", &rid, &payload)?;
+            log_event(&store, &actor, "proof.receipt", &rid, &payload)?;
         }
         Some(_) => {}
     }
@@ -754,6 +765,7 @@ fn proof(ctx: &Ctx, id: &str, pr: Option<&str>) -> R<u8> {
         Some(p) => {
             let pr = parse_pr(p)?;
             find_receipt(&store, &scope, id)?;
+            may_log(&store, &actor, "proof.verified", id)?;
             let stale = head_problem(&pr, "proof")?;
             let (problems, _) = verify(&store, &scope, &actor, id, &pr, stale.as_deref())?;
             out(&json!({"receipt": id, "verified": problems.is_empty(), "problems": problems}));
