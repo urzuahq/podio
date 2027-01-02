@@ -191,7 +191,7 @@ Everything is in [scripts/compare](../../scripts/compare/README.md).
 
 A fault that reviews found is left out where the merged change still has it, where a program can't check it from outside, or where the brief asks for nothing it breaks: saying so in the brief would have been the hint.
 
-**Which existing tests count,** by one rule for every job, written before any list was made: a test that passes five times out of five on the start and on the merged change. One that fails at least once in those ten gets a second set, five times on each, on a quiet machine with only such tests running, and counts when all ten pass. In a grade, an existing test is broken when it fails among the others and again on its own. They always run six at a time.
+**Which existing tests count,** by one rule for every job, written before any list was made: a test that passes five times out of five on the start and on the merged change. One that fails at least once in those ten gets a second set, five times on each, on a quiet machine with only such tests running, and counts when all ten pass. In a grade, an existing test is broken when it fails among the others and again on its own. They always run six at a time. `lists.mjs` starts each file of the first set only while the machine's load is below 20, and each round of the second only below 10.
 
 Three of the start's own tests don't count for #268: they want a picked reply bare in central's inbox, where its brief wants it in quotes. `job.json` names them.
 
