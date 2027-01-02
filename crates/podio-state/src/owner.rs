@@ -246,7 +246,11 @@ pub(crate) fn check_about(
             };
             owns(p)
                 && of("repo").is_some_and(|r| p.get("repo") == Some(r))
-                && (central || had(acts_for(recorder, st)))
+                && (if central {
+                    of("commit").is_some_and(|c| p.get("head") == Some(c))
+                } else {
+                    had(acts_for(recorder, st))
+                })
         });
         by_pr
             || central

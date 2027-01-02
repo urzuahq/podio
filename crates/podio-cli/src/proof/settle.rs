@@ -192,7 +192,7 @@ pub(super) fn run(ctx: &Ctx, file: &str, outside: bool) -> R<u8> {
             let mut due = Vec::new();
             let class = pr_class(&store, Some(&pr))?;
             let agent = s["agent"]["id"].clone();
-            let stale = super::head_problem(&pr, "settle")?;
+            let stale = super::head_problem(ctx, &pr, "settle")?;
             for rid in s["receipts"].as_array().cloned().unwrap_or_default() {
                 let rid = py_str(Some(&rid));
                 let (errs, mut rec) = verify(&store, &scope, &actor, &rid, &pr, stale.as_deref())?;

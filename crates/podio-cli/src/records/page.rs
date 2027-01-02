@@ -1029,13 +1029,11 @@ fn pr_item(scan: &mut Scan<'_>, row: &Pr<'_>, live: Option<&Value>, github_ok: b
     if state == "closed" {
         return;
     }
-    let pinned = field("head")
-        .and_then(Value::as_str)
-        .or_else(|| {
-            row.todo
-                .and_then(|t| t.get("merge"))
-                .and_then(|m| text(m, "head"))
-        })
+    let pinned = row
+        .todo
+        .and_then(|t| t.get("merge"))
+        .and_then(|m| text(m, "head"))
+        .or_else(|| field("head").and_then(Value::as_str))
         .map(str::to_string);
     let head = live
         .and_then(|l| text(l, "headRefOid"))

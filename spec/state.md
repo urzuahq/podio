@@ -306,7 +306,7 @@ An actor is `central`, or `<tier>/<name>`: `domain/<name>`, `task/<name>`, `user
 - **Events outside a record change.** A domain or task may log only `gate.state`, `gate.triggered`, `guard.denied`, `guard.would_deny`, `proof.*` (`receipt`, `verified`, `rejected`), `settlement`, `settlement.record`, `task.refused`, `audit.*` (`result`, `skipped`, `setup_failed`, `void`), `brief`, `pr.hold`, `pr.after`, `pr.review` (the store itself refuses it from a task, from the PR's owning domain or the domain that handed it over, from central on a PR with no owning domain, and for a PR it doesn't track), `pr.agent_merge`, `message.refused`, `message.escalated`, `message.would_allow`, `message.would_refuse`, `message.would_route_around` and lessons; a domain logs lessons only keyed by its own name. It logs one of these only about what it owns, judged by the records and by who logged what, never by what the payload says of its author. A task counts as the domain it works for.
   - `audit.void`: central only. In the audit history a void counts when central logged it, or when it was logged before 2027-01-02T00:00:00Z, until when a domain could void audits of its own receipts.
   - `proof.receipt`: a receipt nobody recorded, or a later copy (a signature) of one its own domain recorded first.
-  - Other `proof.*` and `audit.*`: a receipt its domain recorded first; one central recorded, in the repo of a PR the domain owns or at the head of its task's deliverable; or one recorded by a domain that handed it, or used to own, a PR it owns in that repo. An `audit.result` names the receipt's recorder as its `agent`.
+  - Other `proof.*` and `audit.*`: a receipt its domain recorded first; one central recorded whose `commit` is the `head` of a PR the domain owns in that repo, or the head of its task's deliverable; or one recorded by a domain that handed it, or used to own, a PR it owns in that repo. An `audit.result` names the receipt's recorder as its `agent`.
   - `settlement`, `settlement.record`: a task of its own. With no such task row, one whose agent doesn't work for another domain on the roster, and whose cited receipts, where recorded, pass the rule above.
   - `task.refused`: not about another domain's task.
   - `gate.state`, `gate.triggered`, `pr.agent_merge`: a tracked PR it owns; `pr.hold`, `pr.after`: also one it handed over. A gate refresh whose event is refused still reports the gates.
@@ -324,10 +324,10 @@ An actor is `central`, or `<tier>/<name>`: `domain/<name>`, `task/<name>`, `user
 
 Each says whether the running engine already has it. All are optional to a reader: a store without them is valid v1.
 
-### PR ownership and coverage (RFC-2): has it, but `head` is new
+### PR ownership and coverage (RFC-2): has it, but `head` isn't refreshed by the build
 
 - `pr.domain`, `pr.handed_by` and `meta.pr_owners` are as above. The running engine has them.
-- **Uncovered** is derived, not stored: an open PR (`state` not `merged` or `closed`) with no open todo whose `merge.url` is the PR, not counting a card the merge queue ejected at its pinned head (that one is back with the domain). The running engine has this. RFC-2 also asks that the card be pinned at the PR's current head; that needs `pr.head` (40 or 64 hex, refreshed from GitHub like `state`), which is **new**.
+- **Uncovered** is derived, not stored: an open PR (`state` not `merged` or `closed`) with no open todo whose `merge.url` is the PR, not counting a card the merge queue ejected at its pinned head (that one is back with the domain). The running engine has this. RFC-2 also asks that the card be pinned at the PR's current head; that needs `pr.head` (40 or 64 hex) kept current. `podio proof --pr` and `podio settle` write it with the head GitHub gave them (`kit/github`); the build doesn't refresh it.
 - **Unowned** is derived: an uncovered PR whose `domain` is not a roster thread of tier `domain` with `state` other than `done`. The running engine has this. Unowned PRs are central's to reassign.
 
 ### Usage and pricing (RFC-2): new

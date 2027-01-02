@@ -1036,4 +1036,12 @@ fn a_domain_verifies_centrals_receipt_for_a_pr_it_owns() {
     let o = e.run("domain/web", &verify);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     assert!(!e.run("domain/api", &verify).status.success());
+
+    e.write("tracked.txt", "two\n");
+    e.commit("second");
+    let pr = e.pr();
+    let o = e.run("domain/web", &["proof", id, "--pr", &pr]);
+    assert!(stderr(&o).contains("may not log"), "{}", stderr(&o));
+    let o = e.run("central", &["proof", id, "--pr", &pr]);
+    assert_eq!(json_out(&o)["verified"], false);
 }

@@ -606,9 +606,30 @@ fn has_commit(checkout: &Path, sha: &str) -> bool {
     .0
 }
 
+/// Keeps the head GitHub gave for a tracked PR on its row, by which the store knows central's
+/// receipts for it.
+fn note_head(ctx: &Ctx, url: &str, head: &str) -> R {
+    let mut store = open(ctx)?;
+    let st = store.read().map_err(state_error)?;
+    let Some(i) = st.index_of(Collection::Prs, url) else {
+        return Ok(());
+    };
+    if st.list(Collection::Prs)[i]["head"] == head {
+        return Ok(());
+    }
+    store
+        .edit(&crate::records::github::reader(), |st| {
+            if let Some(i) = st.index_of(Collection::Prs, url) {
+                st.list_mut(Collection::Prs)[i]["head"] = head.into();
+            }
+            Ok(())
+        })
+        .map_err(state_error)
+}
+
 /// Why `pr.head` isn't the PR's current head on GitHub, if it isn't. Not being able to ask
 /// GitHub fails with exit 2 and verifies nothing.
-fn head_problem(pr: &Pr, cmd_name: &str) -> R<Option<String>> {
+fn head_problem(ctx: &Ctx, pr: &Pr, cmd_name: &str) -> R<Option<String>> {
     let mut cmd = std::process::Command::new("gh");
     cmd.arg("api")
         .arg(format!("repos/{}/pulls/{}", pr.repo, pr.number));
@@ -634,6 +655,7 @@ fn head_problem(pr: &Pr, cmd_name: &str) -> R<Option<String>> {
             2,
         );
     };
+    note_head(ctx, &pr.url, &head)?;
     if head == pr.head {
         return Ok(None);
     }
@@ -772,8 +794,8 @@ fn proof(ctx: &Ctx, id: &str, pr: Option<&str>) -> R<u8> {
         Some(p) => {
             let pr = parse_pr(p)?;
             find_receipt(&store, &scope, id)?;
+            let stale = head_problem(ctx, &pr, "proof")?;
             may_log(&store, &actor, "proof.verified", id)?;
-            let stale = head_problem(&pr, "proof")?;
             let (problems, _) = verify(&store, &scope, &actor, id, &pr, stale.as_deref())?;
             out(&json!({"receipt": id, "verified": problems.is_empty(), "problems": problems}));
             Ok(u8::from(!problems.is_empty()))

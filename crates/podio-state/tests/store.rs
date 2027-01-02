@@ -1258,7 +1258,8 @@ fn a_domain_logs_events_only_about_what_it_owns() {
         }
         st.list_mut(Collection::Prs).push(
             json!({"url": pr, "repo": "o/r", "number": 1, "domain": "prs",
-                "added": "2026-12-09T10:00:00+00:00", "class": "c", "handed_by": "web"}),
+                "added": "2026-12-09T10:00:00+00:00", "class": "c", "handed_by": "web",
+                "head": "a".repeat(40)}),
         );
         Ok(())
     })
@@ -1267,13 +1268,15 @@ fn a_domain_logs_events_only_about_what_it_owns() {
         s.append_event(&Actor::parse(who).unwrap(), kind, Some(key), p)
             .is_ok()
     };
-    for (who, id, repo) in [
-        ("domain/web", "r-web", "o/r"),
-        ("domain/app", "r-app", "o/r"),
-        ("central", "r-central", "o/r"),
-        ("central", "r-else", "o/else"),
+    for (who, id, repo, commit) in [
+        ("domain/web", "r-web", "o/r", "b"),
+        ("domain/app", "r-app", "o/r", "a"),
+        ("central", "r-central", "o/r", "a"),
+        ("central", "r-earlier", "o/r", "b"),
+        ("central", "r-else", "o/else", "a"),
     ] {
-        let p = json!({"receipt": {"id": id, "repo": repo}, "actor": "domain/prs"});
+        let p = json!({"receipt": {"id": id, "repo": repo, "commit": commit.repeat(40)},
+            "actor": "domain/prs"});
         assert!(log(who, "proof.receipt", id, &p), "{id}");
     }
     let none = json!({});
@@ -1289,6 +1292,7 @@ fn a_domain_logs_events_only_about_what_it_owns() {
             ("task/web", "r-web", true),
             ("domain/prs", "r-web", true),
             ("domain/prs", "r-central", true),
+            ("domain/prs", "r-earlier", false),
             ("domain/prs", "r-app", false),
             ("domain/prs", "r-else", false),
             ("domain/app", "r-web", false),
