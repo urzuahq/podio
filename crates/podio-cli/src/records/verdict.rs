@@ -41,8 +41,8 @@ pub(crate) fn counts(pr: &Value, head: &str) -> bool {
 /// The page, as the store names it in `garita.by`.
 const PAGE: &str = "kit/page";
 
-/// Whether the verdict recorded on `pr` is for `head` and the page's own. The store writes `by`, so
-/// a command can't claim it.
+/// Whether the verdict recorded on `pr` is for `head` and the page's own. The store takes this `by`
+/// from the page alone, so a command can't claim it.
 pub(crate) fn by_page(pr: &Value, head: &str) -> bool {
     counts(pr, head) && text(&pr["garita"], "by") == Some(PAGE)
 }
@@ -188,8 +188,9 @@ pub(crate) fn refresh(ctx: &Ctx, actor: &Actor, url: &str) -> Res<Asked> {
                     needs_person: pr["needs_person"] != json!(false),
                 });
                 apply(&guard, obj(pr), &asked, claim.as_ref());
-            } else if here && text(&pr["garita"], "by") == Some("central") {
-                obj(&mut pr["garita"]).shift_remove("by");
+            }
+            if page && (said || here && text(&pr["garita"], "by") == Some("central")) {
+                pr["garita"]["by"] = json!(PAGE);
             }
             Ok(())
         })?;

@@ -428,10 +428,27 @@ impl Env {
             .unwrap()
             .edit(&Actor::Kit("page".into()), |st| {
                 let garita = &mut st.list_mut(Collection::Prs)[0]["garita"];
-                garita.as_object_mut().unwrap().shift_remove("by");
+                garita["by"] = json!("kit/page");
                 Ok::<_, podio_state::Error>(())
             })
             .unwrap();
+    }
+
+    /// Writes the recorded verdict anew with no `garita.by`.
+    fn given_by_nobody(&self) {
+        let mut store = Store::open(self.dir.join("state/t/state.db"), "t").unwrap();
+        let page = Actor::Kit("page".into());
+        let mut row = self.row();
+        row["garita"].as_object_mut().unwrap().shift_remove("by");
+        for rows in [vec![], vec![row]] {
+            store
+                .edit(&page, |st| {
+                    *st.list_mut(Collection::Prs) = rows;
+                    Ok::<_, podio_state::Error>(())
+                })
+                .unwrap();
+        }
+        assert!(self.row()["garita"].get("by").is_none(), "{}", self.row());
     }
 
     fn row_after_add(&self) -> String {
@@ -743,6 +760,21 @@ fn the_page_relies_only_on_a_verdict_it_asked_for_itself() {
 }
 
 #[test]
+fn a_verdict_that_names_no_actor_is_the_pages_once_garita_tells_it_the_same() {
+    let e = Env::new(true);
+    let head = e.row_after_add();
+    e.ok("domain/api", &["ready", &format!("{PR}@{head}")]);
+    e.given_by_nobody();
+    assert_eq!(e.card()["override_ok"], false);
+    let _page = e.serve();
+    let row = e.until("the page asks", |r| r["garita"]["by"] == "kit/page");
+    assert_eq!(row["class"], "docs", "{row}");
+    let card = e.card();
+    assert_eq!(card["class"], "docs", "{card}");
+    assert_eq!(card["override_ok"], true, "{card}");
+}
+
+#[test]
 fn a_stricter_record_outlasts_the_pages_answer() {
     let add = ["pr", "add", PR, "--domain", "api", "--class"];
     let person = [&add[..], &["docs"]].concat();
@@ -799,6 +831,7 @@ fn without_a_garita_config_the_page_takes_centrals_word_and_no_other() {
         ],
     );
     assert_eq!(e.card()["override_ok"], false);
+    let recorded = e.row();
     let page = e.serve();
     e.until("the page asks", |r| r["garita"]["by"] == "kit/page");
     assert_eq!(e.card()["override_ok"], true);
@@ -808,9 +841,24 @@ fn without_a_garita_config_the_page_takes_centrals_word_and_no_other() {
     let mut s = Store::open(e.dir.join("state/t/state.db"), "t").unwrap();
     let garita = json!({"source": "matched", "approvals": 0, "head": head, "enforced": null});
     set_on(&mut s, &Actor::Kit("garita".into()), PR, "garita", garita).unwrap();
-    let _page = e.serve();
+    let page = e.serve();
     std::thread::sleep(std::time::Duration::from_secs(3));
     assert_eq!(e.row()["garita"]["by"], "kit/garita");
+    assert_eq!(e.card()["override_ok"], false);
+    drop(page);
+
+    set_on(
+        &mut s,
+        &Actor::Central,
+        PR,
+        "garita",
+        recorded["garita"].clone(),
+    )
+    .unwrap();
+    e.given_by_nobody();
+    let _page = e.serve();
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    assert!(e.row()["garita"].get("by").is_none(), "{}", e.row());
     assert_eq!(e.card()["override_ok"], false);
 }
 

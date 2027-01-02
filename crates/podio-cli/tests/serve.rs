@@ -222,7 +222,7 @@ impl Env {
             .edit(&Actor::Kit("page".into()), |st| {
                 for p in st.list_mut(Collection::Prs) {
                     if let Some(g) = p.get_mut("garita").and_then(Value::as_object_mut) {
-                        g.shift_remove("by");
+                        g.insert("by".into(), json!("kit/page"));
                     }
                 }
                 Ok(())

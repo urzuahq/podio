@@ -1505,16 +1505,46 @@ fn a_prs_verdict_names_the_actor_that_gave_it_whatever_a_write_says() {
         (&central(), "docs", Some("kit/page"), "kit/garita"),
         (&domain("app"), "docs", Some("kit/page"), "kit/garita"),
         (&page, "docs", Some("kit/garita"), "kit/garita"),
-        (&page, "docs", None, "kit/page"),
+        (&page, "docs", None, "kit/garita"),
+        (&page, "docs", Some("kit/page"), "kit/page"),
         (&page, "docs", None, "kit/page"),
         (&command, "docs", None, "kit/page"),
         (&command, "docs", Some("kit/garita"), "kit/page"),
         (&command, "code", Some("kit/page"), "kit/garita"),
-        (&page, "code", None, "kit/page"),
+        (&page, "docs", None, "kit/garita"),
+        (&page, "code", Some("kit/page"), "kit/page"),
         (&central(), "docs", Some("kit/page"), "central"),
     ] {
         s.put(who, Collection::Prs, row(class, said)).unwrap();
         let held = s.list(Collection::Prs).unwrap()[0]["garita"]["by"].clone();
         assert_eq!(held, by, "{who} {class} {said:?}");
+    }
+}
+
+#[test]
+fn a_verdict_that_names_no_actor_becomes_the_pages_only_when_the_page_says_so() {
+    let t = Tmp::new();
+    let mut s = t.open();
+    let page = Actor::Kit("page".into());
+    let command = Actor::Kit("garita".into());
+    let claim = Some("kit/page");
+    for (who, title, said, by) in [
+        (&page, "a", None, None),
+        (&page, "b", None, None),
+        (&page, "b", Some("kit/garita"), None),
+        (&command, "b", claim, None),
+        (&central(), "b", claim, None),
+        (&domain("app"), "b", claim, None),
+        (&page, "b", claim, claim),
+    ] {
+        let mut row = json!({"url": "https://github.com/o/r/pull/1", "repo": "o/r", "number": 1,
+            "domain": "app", "added": "2026-12-09T10:00:00+00:00", "class": "docs", "title": title,
+            "needs_person": false, "garita": {"source": "matched", "head": "a".repeat(40)}});
+        if let Some(said) = said {
+            row["garita"]["by"] = json!(said);
+        }
+        s.put(who, Collection::Prs, row).unwrap();
+        let held = s.list(Collection::Prs).unwrap()[0]["garita"]["by"].clone();
+        assert_eq!(held.as_str(), by, "{who} {title} {said:?}");
     }
 }
