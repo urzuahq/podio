@@ -463,6 +463,66 @@ fn receipt_add_checks_and_records_once() {
     );
 }
 
+/// `receipt` under the id of `text`, its canonical form without `id`.
+fn with_id(mut receipt: Value, text: &str) -> Value {
+    use sha2::Digest;
+    let hex: String = sha2::Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    receipt["id"] = json!(format!("sha256:{hex}"));
+    receipt
+}
+
+#[test]
+fn an_id_is_rfc_8785s_and_one_recorded_in_the_older_form_still_verifies() {
+    let e = Env::new();
+    let id = e.prove(&["true"]);
+    let base = e.events("proof.receipt")[0]["payload"]["receipt"].clone();
+    assert_eq!(base["id"], id);
+    let (emoji, private) = ("\u{1f600}", "\u{e000}");
+    let made = |ms: Value, first: &str, second: &str| {
+        let mut r = base.clone();
+        r["duration_ms"] = ms;
+        r["runner"] = json!({first: 1, second: 2});
+        let mut body = r.as_object().unwrap().clone();
+        body.shift_remove("id");
+        let sorted: std::collections::BTreeMap<_, _> = body.into_iter().collect();
+        // Its own keys are ASCII, where every order is the same, and `runner` stays as made.
+        let text = serde_json::to_string(&sorted).unwrap();
+        with_id(r, &text)
+    };
+    let add = |r: &Value| e.with_stdin("task/x", &["receipt-add", "-"], &r.to_string());
+
+    let canonical = made(json!(5), emoji, private);
+    let o = add(&canonical);
+    assert!(o.status.success(), "{}", stderr(&o));
+    for (old, why) in [
+        (
+            made(json!(5), private, emoji),
+            "its id doesn't match its contents",
+        ),
+        (made(json!(1.5), "a", "b"), "its numbers must be integers"),
+    ] {
+        let o = add(&old);
+        assert!(stderr(&o).contains(why), "{}", stderr(&o));
+        podio_state::Store::open(e.dir.join("state/t/state.db"), "t")
+            .unwrap()
+            .append_event(
+                &podio_state::Actor::Central,
+                "proof.receipt",
+                old["id"].as_str(),
+                &json!({"receipt": old}),
+            )
+            .unwrap();
+        let o = e.run(
+            "central",
+            &["proof", old["id"].as_str().unwrap(), "--pr", &e.pr()],
+        );
+        assert!(o.status.success(), "{}", stderr(&o));
+    }
+}
+
 #[test]
 fn proof_refuses_a_commit_that_isnt_the_pr_head() {
     let e = Env::new();

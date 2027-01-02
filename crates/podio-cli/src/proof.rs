@@ -8,7 +8,6 @@ use std::time::Duration;
 use podio_state::{Actor, Collection, Store};
 use regex::Regex;
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
 
 use crate::records::common::{self, py_str, repr};
 use crate::scope::Ctx;
@@ -270,33 +269,35 @@ fn find_receipt(store: &Store, scope: &str, rid: &str) -> R<Value> {
     }
 }
 
-/// The running engine's content id: SHA-256 of the receipt without `id` and `signature`, keys
-/// sorted, compact, not ASCII-escaped. For the integer-only documents receipts are, this is RFC 8785.
-pub(crate) fn receipt_id(r: &Map<String, Value>) -> String {
+/// What a receipt's id is made from: all of it but `id` and `signature`.
+fn identified(r: &Map<String, Value>) -> Value {
+    let body = r.iter().filter(|(k, _)| *k != "id" && *k != "signature");
+    Value::Object(body.map(|(k, v)| (k.clone(), v.clone())).collect())
+}
+
+/// A receipt's id (spec/receipt.md, The id); None when it has a number that isn't an integer.
+pub(crate) fn receipt_id(r: &Map<String, Value>) -> Option<String> {
+    podio_contracts::jcs::content_id(&identified(r)).ok()
+}
+
+/// The id a receipt recorded by an older podio may have: keys by code point, and any number as it
+/// was written. Only read, never issued or taken in.
+fn old_receipt_id(r: &Map<String, Value>) -> String {
     fn sorted(v: &Value) -> Value {
         match v {
             Value::Object(m) => {
-                let mut keys: Vec<&String> = m.keys().collect();
-                keys.sort();
-                Value::Object(
-                    keys.into_iter()
-                        .map(|k| (k.clone(), sorted(&m[k])))
-                        .collect(),
-                )
+                let mut all: Vec<_> = m.iter().map(|(k, v)| (k.clone(), sorted(v))).collect();
+                all.sort_by(|a, b| a.0.cmp(&b.0));
+                Value::Object(all.into_iter().collect())
             }
             Value::Array(a) => Value::Array(a.iter().map(sorted).collect()),
             other => other.clone(),
         }
     }
-    let body: Map<String, Value> = r
-        .iter()
-        .filter(|(k, _)| *k != "id" && *k != "signature")
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
-    let bytes = serde_json::to_vec(&sorted(&Value::Object(body))).expect("JSON serializes");
-    let digest = Sha256::digest(bytes);
-    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-    format!("sha256:{hex}")
+    format!(
+        "sha256:{}",
+        podio_state::remote::digest(&sorted(&identified(r)))
+    )
 }
 
 const RECEIPT_KEYS: [&str; 10] = [
@@ -312,7 +313,8 @@ const RECEIPT_KEYS: [&str; 10] = [
     "runner",
 ];
 
-fn receipt_problems(r: &Map<String, Value>) -> Vec<String> {
+/// What is wrong with a receipt: one `recorded` already, or one to take in.
+fn receipt_problems(r: &Map<String, Value>, recorded: bool) -> Vec<String> {
     let missing: Vec<&str> = RECEIPT_KEYS
         .iter()
         .copied()
@@ -322,8 +324,13 @@ fn receipt_problems(r: &Map<String, Value>) -> Vec<String> {
         return vec![format!("missing {}", missing.join(", "))];
     }
     let mut out = Vec::new();
-    if r["id"].as_str() != Some(receipt_id(r).as_str()) {
-        out.push("its id doesn't match its contents".to_string());
+    let id = receipt_id(r);
+    if !(recorded && r["id"] == old_receipt_id(r)) {
+        if id.is_none() {
+            out.push("its numbers must be integers".to_string());
+        } else if r["id"].as_str() != id.as_deref() {
+            out.push("its id doesn't match its contents".to_string());
+        }
     }
     match &r["command"] {
         Value::Array(a) if !a.is_empty() && a.iter().all(Value::is_string) => {}
@@ -367,7 +374,7 @@ fn receipt_add(ctx: &Ctx, file: &str) -> R<u8> {
     let text = read_input(file).map_err(|e| Fail(format!("receipt-add: {e}"), 1))?;
     let r: Value = serde_json::from_str(&text).map_err(|e| Fail(format!("receipt-add: {e}"), 1))?;
     let problems = match r.as_object() {
-        Some(m) => receipt_problems(m),
+        Some(m) => receipt_problems(m, false),
         None => vec!["not an object".into()],
     };
     if !problems.is_empty() {
@@ -694,7 +701,7 @@ fn verify(
 ) -> R<(Vec<String>, Value)> {
     let rec = find_receipt(store, scope, rid)?;
     let r = rec["receipt"].as_object().cloned().unwrap_or_default();
-    let mut problems = receipt_problems(&r);
+    let mut problems = receipt_problems(&r, true);
     if r.get("repo").and_then(Value::as_str) != Some(pr.repo.as_str()) {
         problems.push(format!(
             "it ran in {}, not {}",
@@ -798,16 +805,18 @@ fn pr_class(store: &Store, pr: Option<&Pr>) -> R<Option<String>> {
 
 #[cfg(test)]
 mod tests {
+    use sha2::{Digest, Sha256};
+
     use super::*;
 
     #[test]
     fn ids_match_the_running_engine() {
         let r = json!({"receipt": 1, "repo": "a/b", "command": ["é", "\u{2028}"], "runner": {"z": 1, "a": "x"}});
-        let id = receipt_id(r.as_object().unwrap());
+        let id = receipt_id(r.as_object().unwrap()).unwrap();
         let mut c = r;
         c["id"] = id.clone().into();
         c["signature"] = json!({"key": "k"});
-        assert_eq!(receipt_id(c.as_object().unwrap()), id);
+        assert_eq!(receipt_id(c.as_object().unwrap()), Some(id.clone()));
         let canon = r#"{"command":["é"," "],"receipt":1,"repo":"a/b","runner":{"a":"x","z":1}}"#
             .replace("\\u2028", "\u{2028}");
         let want: String = Sha256::digest(canon.as_bytes())
@@ -815,6 +824,30 @@ mod tests {
             .map(|b| format!("{b:02x}"))
             .collect();
         assert_eq!(id, format!("sha256:{want}"));
+    }
+
+    #[test]
+    fn the_old_id_differs_only_by_key_order_past_the_bmp_and_by_numbers_that_are_not_integers() {
+        let both = |extra: &str| {
+            let r = format!(r#"{{"receipt": 1, "repo": "a/b", "runner": {extra}}}"#);
+            let r: Value = serde_json::from_str(&r).unwrap();
+            let r = r.as_object().unwrap();
+            (receipt_id(r), old_receipt_id(r))
+        };
+        for same in [
+            r#"{"z": 1, "a": "x", "B": {"d": [1, {"f": 2, "e": null}], "c": true}}"#,
+            r#"{"é": "ü 😀", "\u2028": "\u2029", "\u0080": "\u007f"}"#,
+            r#"{"s": "\u0000\u0008\t\n\u000b\f\r\u001f\"\\/"}"#,
+            r#"{"n": [0, -1, 9223372036854775807, -9223372036854775808, 18446744073709551615]}"#,
+        ] {
+            let (id, old) = both(same);
+            assert_eq!(id, Some(old), "{same}");
+        }
+        let (id, old) = both(r#"{"\ue000": 1, "\ud83d\ude00": 2}"#);
+        assert!(id.is_some_and(|id| id != old));
+        for number in ["1.5", "1.0", "1e3", "-0", "18446744073709551616"] {
+            assert_eq!(both(&format!(r#"{{"n": {number}}}"#)).0, None, "{number}");
+        }
     }
 
     #[test]

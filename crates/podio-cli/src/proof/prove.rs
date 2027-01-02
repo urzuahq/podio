@@ -206,7 +206,10 @@ mod tests {
         };
         r.id = r.compute_id().unwrap();
         let doc = stored_form(&r);
-        assert_eq!(super::super::receipt_id(doc.as_object().unwrap()), r.id);
+        assert_eq!(
+            super::super::receipt_id(doc.as_object().unwrap()),
+            Some(r.id)
+        );
         assert_eq!(doc.as_object().unwrap().keys().next().unwrap(), "id");
     }
 }
