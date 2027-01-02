@@ -512,6 +512,10 @@ pub(super) fn run(verb: Verb, ctx: &Ctx) -> Res {
                         pr.insert("handed_by".into(), json!(h));
                     }
                 }
+                let was = existing.as_ref().and_then(|e| text(e, "domain"));
+                if let (Some(was), Some(now)) = (was, domain.as_deref()) {
+                    hand_cards(st, &url, was, now);
+                }
                 if let Some(h) = &handed {
                     log_change(
                         st,
@@ -628,6 +632,20 @@ pub(super) fn run(verb: Verb, ctx: &Ctx) -> Res {
             })?;
             out(&json!({"observe_off": list}));
             Ok(())
+        }
+    }
+}
+
+/// Gives the open cards `was` has for the PR at `url` to its next owner, as they are.
+fn hand_cards(st: &mut State, url: &str, was: &str, now: &str) {
+    for t in st.list_mut(Collection::Todos) {
+        if was != now
+            && todo_open(t)
+            && text(&t["merge"], "url") == Some(url)
+            && text(t, "owner") == Some(was)
+        {
+            t["domain"] = json!(now);
+            t["owner"] = json!(now);
         }
     }
 }
@@ -879,24 +897,45 @@ fn agent_merge(ctx: &Ctx, url: &str, head: &str) -> Res {
     finish_record(&mut store, &actor, url, record)
 }
 
-/// Refuses unless the verdict for `head`, asked of garita now, leaves the PR to agents. In a repo
-/// without a garita config it is the one central recorded for that head.
+/// Refuses unless the verdict for `head` leaves the PR to agents, and garita, asked now, says the
+/// same: the policy may be stricter since the page asked. Where the row has the page's own verdict,
+/// this one only refuses and isn't recorded, as it is the garita the caller's shell names. In a
+/// repo without a garita config it is the one central recorded for that head.
 fn judged_at(ctx: &Ctx, store: &podio_state::Store, url: &str, head: &str) -> Res {
-    let asked = verdict::refresh(ctx, &verdict::writer(), url)?;
+    let row = |st: &State| {
+        find(st, Collection::Prs, "url", url, "PR").map(|i| st.list(Collection::Prs)[i].clone())
+    };
+    let pages = |st: &State| row(st).is_ok_and(|p| verdict::by_page(&p, head));
+    let asked = if pages(&store.read()?) {
+        verdict::ask(url)
+    } else {
+        verdict::refresh(ctx, &verdict::writer(), url, |st, _| pages(st))?
+    };
+    let st = store.read()?;
     if let Answer::Unknown(why) = &asked.answer {
         return die(format!(
             "{url} is the person's to merge: no verdict from garita at {head}: {why}"
         ));
     }
-    let st = store.read()?;
-    let i = find(&st, Collection::Prs, "url", url, "PR")?;
-    let pr = &st.list(Collection::Prs)[i];
-    if asked.head.as_deref() != Some(head) || !verdict::counts(pr, head) {
+    if asked.head.as_deref() != Some(head) || !verdict::counts(&row(&st)?, head) {
         return die(format!(
             "{url} is the person's to merge: no verdict is recorded for {head}"
         ));
     }
-    if !agent_mergeable_classes(&st, pr) {
+    if let Answer::Said(risk) = asked.answer {
+        let class = text(&risk, "class").unwrap_or("unknown");
+        let free = risk["needs_person"] == json!(false)
+            && class != "unknown"
+            && !super::page::guarded(&st).iter().any(|g| g == class);
+        let mut said = row(&st)?;
+        said["class"] = json!(class);
+        if !free && !agent_mergeable_classes(&st, &said) {
+            return die(format!(
+                "{url} is the person's to merge: garita now gives {head} the class {class}, which leaves no agent merge"
+            ));
+        }
+    }
+    if !agent_mergeable_classes(&st, &row(&st)?) {
         return die(format!(
             "{url} is the person's to merge: garita's verdict at {head} leaves no agent merge"
         ));

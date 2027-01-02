@@ -19,8 +19,9 @@ const DOMAIN_THREAD_FIELDS: [&str; 8] = [
 ];
 /// The `pr` fields that say what a PR waits for before it merges, and how GitHub took it (RFC-8).
 const PR_WAITS: [&str; 3] = ["hold", "after", "handoff"];
-/// Meta keys a domain's own writes touch: ids, and the wake state a message to central sets.
-const DOMAIN_META: [&str; 3] = ["seq", "idle_since", "pull_needed_since"];
+/// Meta keys a domain's own writes touch: ids, the wake state a message to central sets, and the
+/// list [`withdrawn`] writes itself.
+const DOMAIN_META: [&str; 4] = ["seq", "idle_since", "pull_needed_since", WITHDRAWN];
 /// Meta keys the person changes from the page: policy, and the skill pins it confirms (RFC-9).
 const USER_META: [&str; 8] = [
     "seq",
@@ -35,6 +36,7 @@ const USER_META: [&str; 8] = [
 
 /// Stamp decisions and todos a domain adds with its name as `domain` and `owner`.
 pub(crate) fn stamp(actor: &Actor, before: &State, after: &mut State) -> Result<(), Error> {
+    withdrawn(actor, before, after);
     let Actor::Domain(dom) = actor else {
         return Ok(());
     };
@@ -66,7 +68,6 @@ pub(crate) fn stamp(actor: &Actor, before: &State, after: &mut State) -> Result<
             doc.insert("owner".into(), Value::String(dom.clone()));
         }
     }
-    withdrawn(dom, before, after);
     Ok(())
 }
 
@@ -81,34 +82,41 @@ fn card_url(t: &Value) -> Option<&str> {
         .filter(|_| !settled)
 }
 
-/// Adds a line to the page for each PR, open on GitHub, whose last open card a domain's change
-/// takes away.
-fn withdrawn(dom: &str, before: &State, after: &mut State) {
-    let mut lines: Vec<String> = Vec::new();
-    for t in before.list(Collection::Todos) {
-        let Some(url) = card_url(t) else { continue };
-        let ended = before
-            .get(Collection::Prs, url)
-            .and_then(|p| p.get("state"))
-            .and_then(Value::as_str)
-            .is_some_and(|s| matches!(s, "merged" | "closed"));
-        let kept = after
-            .list(Collection::Todos)
-            .iter()
-            .any(|a| card_url(a) == Some(url));
-        if !ended && !kept {
+/// The store's own list of the PRs, open on GitHub, whose last open card a domain took away.
+const WITHDRAWN: &str = "withdrawn";
+
+/// Keeps `meta.withdrawn`, undoing what any write did to it. Another write than the person's drops
+/// the PRs that ended or have an open card again.
+fn withdrawn(actor: &Actor, before: &State, after: &mut State) {
+    let was = before.meta.get(WITHDRAWN);
+    let mut list: Vec<Value> = was.and_then(Value::as_array).cloned().unwrap_or_default();
+    if let Actor::Domain(dom) = actor {
+        for t in before.list(Collection::Todos) {
+            let Some(url) = card_url(t) else { continue };
             let title = t.get("title").and_then(Value::as_str).unwrap_or("untitled");
-            lines.push(format!("{dom} withdrew its card for {url}: {title}."));
+            list.retain(|w| w.get("url").and_then(Value::as_str) != Some(url));
+            list.push(
+                serde_json::json!({"url": url, "domain": dom, "title": title,
+                "at": crate::now()}),
+            );
         }
     }
-    let old = before.list(Collection::Changes).len();
-    let changes = after.list_mut(Collection::Changes);
-    for line in lines {
-        // An edit is stamped once to check it and once to write it.
-        let said = |c: &Value| c.get("text").and_then(Value::as_str) == Some(line.as_str());
-        if !changes.iter().skip(old).any(said) {
-            changes.push(serde_json::json!({"when": crate::now(), "text": line}));
-        }
+    if matches!(actor, Actor::Domain(_) | Actor::Central | Actor::Kit(_)) {
+        list.retain(|w| {
+            let url = w.get("url").and_then(Value::as_str).unwrap_or_default();
+            let ended = after
+                .get(Collection::Prs, url)
+                .and_then(|p| p.get("state"))
+                .and_then(Value::as_str)
+                .is_some_and(|s| matches!(s, "merged" | "closed"));
+            let carded = |t: &Value| card_url(t) == Some(url);
+            !ended && !after.list(Collection::Todos).iter().any(carded)
+        });
+    }
+    if list.is_empty() {
+        after.meta.shift_remove(WITHDRAWN);
+    } else {
+        after.meta.insert(WITHDRAWN.into(), Value::Array(list));
     }
 }
 
@@ -204,11 +212,22 @@ fn acts_for<'a>(name: &'a str, st: &'a State) -> &'a str {
         .unwrap_or(task)
 }
 
-/// A receipt as the store first recorded it: by whom, and its document.
-pub(crate) type Recorded = Option<(String, Value)>;
+/// A receipt as the store first recorded it, and everyone who proved it, the first one first.
+pub(crate) type Recorded = Option<(Vec<String>, Value)>;
+
+/// Whether `copy` is the receipt `first`, its signature left out or the same.
+pub(crate) fn same_receipt(first: &Value, copy: &Value) -> bool {
+    let (Some(first), Some(copy)) = (first.as_object(), copy.as_object()) else {
+        return false;
+    };
+    let keys = first.keys().chain(copy.keys());
+    let same = |k: &String| first.get(k) == copy.get(k);
+    keys.filter(|k| *k != "signature" || copy.contains_key(*k))
+        .all(same)
+}
 
 /// Whether `actor` may log an event of `kind` about the receipt, settlement, task or PR `key`: a
-/// domain or task only about its own. `first` gives a receipt's first record. Ownership is read
+/// domain or task only about its own. `first` gives a receipt's first record and its provers. Ownership is read
 /// from the records and from who logged what; the payload only names more that must be owned.
 pub(crate) fn check_about(
     actor: &Actor,
@@ -231,7 +250,8 @@ pub(crate) fn check_about(
     };
     let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
     let owns = |row: &Value| row.get("domain").and_then(Value::as_str) == Some(me);
-    let mine = |recorder: &str, receipt: &Value| {
+    let proved = |by: &[String]| by.iter().any(|b| acts_for(b, st) == me);
+    let may_use = |recorder: &str, receipt: &Value| {
         if acts_for(recorder, st) == me {
             return true;
         }
@@ -261,10 +281,16 @@ pub(crate) fn check_about(
                         && of("repo").is_some_and(|r| d.and_then(|d| d.get("repo")) == Some(r))
                 })
     };
+    let mine = |by: &[String], receipt: &Value| by.iter().any(|b| may_use(b, receipt));
     match kind {
         "audit.void" => deny("only central voids an audit"),
         "proof.receipt" => match first(about)? {
-            Some((by, _)) if acts_for(&by, st) != me => deny(&format!("{by} recorded it")),
+            Some((by, first))
+                if !proved(&by)
+                    && !same_receipt(&first, payload.get("receipt").unwrap_or(&Value::Null)) =>
+            {
+                deny(&format!("{} recorded it, and this copy differs", by[0]))
+            }
             _ => Ok(()),
         },
         _ if kind.starts_with("audit.") || kind.starts_with("proof.") => {
@@ -273,14 +299,15 @@ pub(crate) fn check_about(
             };
             if !mine(&by, &receipt) {
                 return deny(&format!(
-                    "{by} recorded it, and it is for no task or PR of {me}"
+                    "{} recorded it, and it is for no task or PR of {me}; prove it again at the PR's head",
+                    by[0]
                 ));
             }
             if text(payload, "receipt").is_some_and(|r| r != about) {
                 return deny("its payload names another receipt");
             }
-            if kind == "audit.result" && text(payload, "agent").is_some_and(|a| a != by) {
-                return deny(&format!("{by} recorded it, not the agent it names"));
+            if kind == "audit.result" && text(payload, "agent").is_some_and(|a| !by.contains(&a)) {
+                return deny(&format!("{} recorded it, not the agent it names", by[0]));
             }
             Ok(())
         }
@@ -319,7 +346,7 @@ pub(crate) fn check_about(
             for id in cited.into_iter().flatten().filter_map(Value::as_str) {
                 if let Some((by, receipt)) = first(id)? {
                     if !mine(&by, &receipt) {
-                        return deny(&format!("it cites {id}, which {by} recorded"));
+                        return deny(&format!("it cites {id}, which {} recorded", by[0]));
                     }
                 }
             }
@@ -518,7 +545,11 @@ fn domain(
                     && match (r.before, r.after) {
                         (None, a) => is(a, "owner"),
                         (b, None) => is(b, "owner"),
-                        (b, a) => is(b, "owner") && is(a, "owner") && same(b, a, "domain"),
+                        (b, a) => {
+                            is(b, "owner")
+                                && (is(a, "owner") && same(b, a, "domain")
+                                    || hands_card(r, records))
+                        }
                     }
             }
             Collection::Prs => pr(dom, before, r),
@@ -548,6 +579,29 @@ fn domain(
         }
     }
     Ok(())
+}
+
+/// Whether a change only gives an open card the owner its PR gets in the same write, which is
+/// checked as a change to the PR.
+fn hands_card(r: &RecordChange<'_>, records: &[RecordChange<'_>]) -> bool {
+    let (Some(b), Some(a)) = (r.before, r.after) else {
+        return false;
+    };
+    let Some(url) = card_url(b) else {
+        return false;
+    };
+    let pr = records
+        .iter()
+        .find(|p| p.coll == Collection::Prs && p.key == url);
+    let owner = |p: Option<&Value>| p.and_then(|p| p.get("domain")).cloned();
+    let Some((was, now)) = pr.map(|p| (owner(p.before), owner(p.after))) else {
+        return false;
+    };
+    let mut want = b.clone();
+    for k in ["domain", "owner"] {
+        want[k] = now.clone().unwrap_or_default();
+    }
+    was != now && now.is_some_and(|n| n.is_string()) && *a == want
 }
 
 /// Fields fixed once a message is sent, beyond today's ask rule.
@@ -1064,6 +1118,49 @@ mod tests {
         );
         assert!(change_pr(&Actor::Central, &b, &held).is_ok());
         assert!(change_pr(&Actor::Central, &held, &b).is_ok());
+    }
+
+    #[test]
+    fn a_card_changes_owner_only_with_its_pr() {
+        let mut before = State::default();
+        before.meta.insert("pr_owners".into(), json!({"*": "prs"}));
+        let row = json!({"url": URL, "repo": "o/r", "number": 7, "class": "c", "domain": "web"});
+        let card = json!({"id": 1, "domain": "web", "owner": "web",
+            "merge": {"url": URL, "head": "a"}});
+        let given = |d: &Value, to: &str| with(&with(d, "domain", json!(to)), "owner", json!(to));
+        let try_it = |row_to: &Value, card_to: &Value| {
+            let card = RecordChange {
+                coll: Collection::Todos,
+                key: "1".into(),
+                before: Some(&card),
+                after: Some(card_to),
+            };
+            let pr = RecordChange {
+                coll: Collection::Prs,
+                key: URL.into(),
+                before: Some(&row),
+                after: Some(row_to),
+            };
+            let all = if *row_to == row {
+                vec![card]
+            } else {
+                vec![pr, card]
+            };
+            check(&Actor::Domain("web".into()), &before, &[], &all).is_ok()
+        };
+        let handed = with(
+            &with(&row, "domain", json!("prs")),
+            "handed_by",
+            json!("web"),
+        );
+        let moved = given(&card, "prs");
+        assert!(try_it(&handed, &moved));
+        assert!(!try_it(&row, &moved), "without the PR");
+        assert!(!try_it(&handed, &given(&card, "docs")), "to another domain");
+        let other = with(&moved, "merge", json!({"url": URL, "head": "b"}));
+        assert!(!try_it(&handed, &other), "with another head");
+        let done = with(&moved, "done_at", json!("2026-12-20T00:00:00+00:00"));
+        assert!(!try_it(&handed, &done), "settled meanwhile");
     }
 
     #[test]

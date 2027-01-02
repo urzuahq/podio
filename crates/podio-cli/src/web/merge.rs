@@ -34,7 +34,7 @@ use crate::records::verdict;
 
 const BATCH_MAX: usize = 20;
 const LIMIT_TRIES: u64 = 8;
-const LIMIT_WINDOW: i64 = 2 * 3600;
+pub(super) const LIMIT_WINDOW: i64 = 2 * 3600;
 const AWAIT_LIMIT: i64 = 3 * 3600;
 /// How long a queued action waits after GitHub gave no answer.
 const UNREAD_RETRY: i64 = 60;
@@ -108,12 +108,12 @@ pub(super) fn read(app: &App) -> Result<State, Outcome> {
 
 /// The open todo `id` and its merge as the store has it now.
 pub(super) struct MergeTodo {
-    t: Value,
-    m: Value,
+    pub t: Value,
+    pub m: Value,
     pub url: String,
     pub head: String,
     repo: String,
-    class: String,
+    pub class: String,
 }
 
 impl MergeTodo {
@@ -1342,7 +1342,7 @@ fn watch_rate_held(app: &App, did: &mut Vec<Value>) {
 }
 
 /// The red-check patterns `podio ready --approval-clears` stored on the todo.
-fn stored_clears(m: &Value) -> Vec<String> {
+pub(super) fn stored_clears(m: &Value) -> Vec<String> {
     m["approval_clears"]
         .as_array()
         .into_iter()
@@ -3424,36 +3424,63 @@ fn watch_over(app: &App, did: &mut Vec<Value>) {
     }
 }
 
-/// Asks garita about one open card without a verdict of the page's own for its head, each head at most
-/// every 20 watch periods. A card the person already approved keeps the class they saw.
-fn refresh_verdicts(app: &App) {
-    let Ok(st) = read(app) else { return };
-    for t in st.list(Collection::Todos).iter().filter(|t| todo_open(t)) {
-        let m = &t["merge"];
-        let (Some(url), Some(head)) = (text(m, "url"), text(m, "head")) else {
-            continue;
-        };
-        let approved = ["awaiting", "queued", "auto", "rate_limited"]
-            .iter()
-            .any(|k| is_set(m.get(*k)));
-        let row = st
-            .list(Collection::Prs)
-            .iter()
-            .find(|p| text(p, "url") == Some(url));
-        if approved
-            || row.is_none_or(|p| verdict::by_page(p, head))
-            || !due(
-                scoped(app, &format!("verdict:{url}@{head}")),
-                await_every() * 20,
-            )
-        {
-            continue;
+/// Whether an open card at `head` still needs the page's own verdict on the PR at `url`. A card the
+/// person already approved keeps the class they saw.
+fn unjudged(st: &State, url: &str, head: &str) -> bool {
+    let row = st
+        .list(Collection::Prs)
+        .iter()
+        .find(|p| text(p, "url") == Some(url));
+    row.is_some_and(|p| !verdict::by_page(p, head))
+        && st.list(Collection::Todos).iter().any(|t| {
+            let m = &t["merge"];
+            todo_open(t)
+                && text(m, "url") == Some(url)
+                && text(m, "head") == Some(head)
+                && !["awaiting", "queued", "auto", "rate_limited"]
+                    .iter()
+                    .any(|k| is_set(m.get(*k)))
+        })
+}
+
+/// The next open card's PR and head to ask garita about, each head at most every 20 watch periods.
+fn next_unjudged(app: &App) -> Option<(String, String)> {
+    let st = read(app).ok()?;
+    st.list(Collection::Todos)
+        .iter()
+        .filter_map(|t| {
+            let m = &t["merge"];
+            Some((text(m, "url")?.to_string(), text(m, "head")?.to_string()))
+        })
+        .find(|(url, head)| {
+            unjudged(&st, url, head)
+                && due(
+                    scoped(app, &format!("verdict:{url}@{head}")),
+                    await_every() * 20,
+                )
+        })
+}
+
+/// Asks garita about each open card without a verdict of the page's own, for as long as the server
+/// runs: one at a time over all the scopes, and apart from the watch, which reads the recorded
+/// answer and so never waits for a garita that hangs.
+pub(super) fn watch_verdicts(app: &Arc<App>) {
+    static ASKING: Mutex<()> = Mutex::new(());
+    let app = Arc::clone(app);
+    std::thread::spawn(move || loop {
+        while let Some((url, _)) = next_unjudged(&app) {
+            let _one = ASKING
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let moved = |st: &State, head: &str| !unjudged(st, &url, head);
+            if let Err(e) = verdict::refresh(&app.ctx, &page_actor(), &url, moved) {
+                eprintln!("podio serve: {url}'s verdict wasn't recorded: {e}");
+            }
         }
-        if let Err(e) = verdict::refresh(&app.ctx, &page_actor(), url) {
-            eprintln!("podio serve: {url}'s verdict wasn't recorded: {e}");
-        }
-        return;
-    }
+        std::thread::sleep(Duration::from_secs(
+            u64::try_from(await_every()).unwrap_or(30),
+        ));
+    });
 }
 
 /// Merges each approved card whose checks turned green; marks it failed if they stay red.
@@ -3465,7 +3492,6 @@ pub(super) fn watch_awaiting(app: &App) -> Vec<Value> {
     watch_held(app, &mut did);
     watch_rate_held(app, &mut did);
     watch_over(app, &mut did);
-    refresh_verdicts(app);
     super::allow::watch(app, &mut did);
     let Ok(st) = read(app) else { return did };
     let limited = ratelimit::names_recorded_limit;

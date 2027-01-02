@@ -91,38 +91,222 @@ pub(super) fn remove_worktree(checkout: &Path, path: &Path, limit: Duration) {
     git_bare(checkout, &["worktree", "prune"], limit);
 }
 
-/// A checkout's `core.hooksPath` or `core.fsmonitor` may be a relative path, which git follows into
-/// whatever a worktree of it holds: a PR's own files. Git run on a PR's tree gets neither.
+/// A checkout's `core.hooksPath`, `core.fsmonitor`, filter and diff commands may be relative paths,
+/// which git follows into whatever a worktree of it holds: a PR's own files. Git run on a PR's tree
+/// gets none of them.
 const NO_REPO_CODE: [(&str, &str); 2] =
     [("core.hooksPath", "/dev/null"), ("core.fsmonitor", "false")];
 
-/// `git`, running no hook and no file monitor the repo's config names.
+/// What stands in for a configured diff command: git has no value that turns one off, and fails on an
+/// empty one. It is given the path, then the old file, hash and mode, then the new ones.
+const PLAIN_DIFF: &str = r#"f() {
+    [ $# -ge 7 ] || return 0
+    a="a/$1" b="b/$1"
+    echo "diff --git $a $b"
+    [ "$2" = /dev/null ] && a=/dev/null
+    [ "$5" = /dev/null ] && b=/dev/null
+    diff -u --label "$a" --label "$b" "$2" "$5"
+    return 0
+}
+f"#;
+
+/// The same for a configured text conversion: the file as it is.
+const PLAIN_TEXT: &str = "cat --";
+
+/// `git` with no extra environment.
 pub(crate) fn git_bare(dir: &Path, args: &[&str], limit: Duration) -> (bool, String, String) {
-    let mut cmd = Command::new("git");
-    cmd.arg("-C").arg(dir).args(args);
-    no_repo_code(tool_env(&mut cmd));
-    finish(cmd, args, limit)
+    git(dir, args, &[], limit)
 }
 
-/// The same for every git that `cmd` itself starts, which also reads each object as it is, whatever
+/// Every git that `cmd` is or starts on the checkout or worktree `dir` runs no hook, file monitor,
+/// filter or diff command the git config names, and reads each object as it is, whatever
 /// `refs/replace` holds. Runs after `tool_env`.
-pub(crate) fn no_repo_code(cmd: &mut Command) -> &mut Command {
-    cmd.env("GIT_NO_REPLACE_OBJECTS", "1");
-    if crate::web::isolated::install().is_some() {
-        // Its tool_env pins both already.
-        return cmd;
-    }
-    let set = std::env::var("GIT_CONFIG_COUNT")
-        .ok()
-        .and_then(|n| n.parse::<usize>().ok())
+pub(crate) fn no_repo_code<'a>(
+    cmd: &'a mut Command,
+    dir: &Path,
+) -> Result<&'a mut Command, String> {
+    let drivers = drivers_off(dir)?;
+    let count = "GIT_CONFIG_COUNT";
+    // An isolated page's `tool_env` sets a count of its own.
+    let own = cmd.get_envs().find(|(k, _)| *k == count);
+    let set = own.map_or_else(|| std::env::var_os(count), |(_, v)| v.map(Into::into));
+    let mut n = set
+        .and_then(|n| n.to_str()?.parse::<usize>().ok())
         .unwrap_or(0);
-    for (n, (k, v)) in NO_REPO_CODE.iter().enumerate() {
-        cmd.env(format!("GIT_CONFIG_KEY_{}", set + n), k)
-            .env(format!("GIT_CONFIG_VALUE_{}", set + n), v);
+    let pins = NO_REPO_CODE.map(|(k, v)| (k.to_string(), v));
+    for (k, v) in pins.into_iter().chain(drivers) {
+        cmd.env(format!("GIT_CONFIG_KEY_{n}"), k)
+            .env(format!("GIT_CONFIG_VALUE_{n}"), v);
+        n += 1;
     }
-    // Git reads this list after the counted one, so an inherited one could undo it.
-    cmd.env_remove("GIT_CONFIG_PARAMETERS")
-        .env("GIT_CONFIG_COUNT", (set + NO_REPO_CODE.len()).to_string())
+    // Git reads GIT_CONFIG_PARAMETERS after the counted list, so an inherited one could undo it.
+    Ok(cmd
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env_remove("GIT_EXTERNAL_DIFF")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env(count, n.to_string()))
+}
+
+/// `git config args` on `dir`, as git itself would read it; None when nothing matches.
+fn git_config(dir: &Path, args: &[&str]) -> Result<Option<String>, String> {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(dir).arg("config").args(args);
+    tool_env(&mut cmd);
+    let ran = bounded(cmd, Duration::from_secs(30));
+    if !ran.timed_out && ran.code == Some(1) {
+        return Ok(None);
+    }
+    if !ran.ok() {
+        return Err(format!("can't read the git config: {}", ran.err_tail(400)));
+    }
+    String::from_utf8(ran.out)
+        .map(Some)
+        .map_err(|_| "a name in the git config isn't UTF-8".into())
+}
+
+/// The settings that turn off each filter and diff command the git config of `dir` names.
+fn drivers_off(dir: &Path) -> Result<std::collections::BTreeMap<String, &'static str>, String> {
+    let named = r"^(filter\..*|diff\.external|diff\..*\.(command|textconv))$";
+    let args = ["--name-only", "-z", "--get-regexp", named];
+    let names = git_config(dir, &args)?.unwrap_or_default();
+    let mut off = std::collections::BTreeMap::new();
+    for (driver, key) in names.split('\0').filter_map(|k| k.rsplit_once('.')) {
+        let to: &[(&str, &str)] = match key {
+            _ if driver.starts_with("filter") => &[
+                ("clean", ""),
+                ("smudge", ""),
+                ("process", ""),
+                ("required", "false"),
+            ],
+            "textconv" => &[("textconv", PLAIN_TEXT), ("cachetextconv", "false")],
+            "external" => &[("external", PLAIN_DIFF), ("trustexitcode", "false")],
+            _ => &[("command", PLAIN_DIFF), ("trustexitcode", "false")],
+        };
+        off.extend(to.iter().map(|(k, v)| (format!("{driver}.{k}"), *v)));
+    }
+    Ok(off)
+}
+
+/// How many files one git command is given.
+const FILES_AT_ONCE: usize = 500;
+
+/// Each of `files` in the worktree `dir` whose attributes name a filter, and its name.
+fn filtered(dir: &Path, files: &[String]) -> Result<Vec<(String, String)>, String> {
+    let mut all = Vec::new();
+    for some in files.chunks(FILES_AT_ONCE) {
+        let mut args = vec!["check-attr", "-z", "filter", "--"];
+        args.extend(some.iter().map(String::as_str));
+        let (ok, out, err) = git_bare(dir, &args, Duration::from_secs(30));
+        if !ok {
+            return Err(format!("can't read the files' git attributes: {err}"));
+        }
+        let fields: Vec<&str> = out.split('\0').collect();
+        let named = fields
+            .chunks_exact(3)
+            .filter(|of| !matches!(of[2], "unspecified" | "unset" | "set"));
+        all.extend(named.map(|of| (of[0].to_string(), of[2].to_string())));
+    }
+    Ok(all)
+}
+
+/// Refuses when one of `files` in the worktree `dir` goes through a filter the git config requires:
+/// without it, git would commit other content than the repo keeps there.
+pub(crate) fn needs_no_filter(dir: &Path, files: &[String]) -> Result<(), String> {
+    for (file, filter) in filtered(dir, files)? {
+        let key = format!("filter.{filter}.required");
+        let required = git_config(dir, &["--type=bool", "--get", &key])?;
+        if required.is_some_and(|r| r.trim() == "true") {
+            return Err(format!(
+                "{file} needs the git filter `{filter}`, which podio doesn't run; commit it by hand. Nothing was pushed"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// A file checked out in `dir` that is still as git stores it, though the git config has a filter
+/// that makes other content of it, and that filter's name. One whose content was fetched since, as
+/// `git lfs pull` does, doesn't count.
+pub(crate) fn unfiltered(dir: &Path, limit: Duration) -> Result<Option<(String, String)>, String> {
+    let named = r"^filter\..*\.(smudge|process)$";
+    let set = git_config(dir, &["-z", "--get-regexp", named])?.unwrap_or_default();
+    let filters: std::collections::HashSet<&str> = set
+        .split('\0')
+        .filter_map(|e| e.split_once('\n'))
+        .filter(|(_, command)| !command.is_empty())
+        .filter_map(|(key, _)| key.strip_prefix("filter.")?.rsplit_once('.'))
+        .map(|(filter, _)| filter)
+        .collect();
+    if filters.is_empty() {
+        return Ok(None);
+    }
+    let (ok, out, err) = git_bare(dir, &["ls-files", "-s", "-z"], limit);
+    if !ok {
+        return Err(format!("can't list the files: {err}"));
+    }
+    let stored: std::collections::HashMap<&str, &str> = out
+        .split('\0')
+        .filter_map(|e| e.split_once('\t'))
+        .filter(|(meta, _)| meta.starts_with("100"))
+        .filter_map(|(meta, file)| Some((file, meta.split(' ').nth(1)?)))
+        .filter(|(file, _)| std::fs::metadata(dir.join(file)).is_ok_and(|m| m.len() > 0))
+        .collect();
+    let mut files: Vec<String> = stored.keys().map(|f| (*f).to_string()).collect();
+    files.sort_unstable();
+    let mut through = filtered(dir, &files)?;
+    through.retain(|(_, filter)| filters.contains(filter.as_str()));
+    for some in through.chunks(FILES_AT_ONCE) {
+        let mut args = vec!["hash-object", "--no-filters", "--"];
+        args.extend(some.iter().map(|(file, _)| file.as_str()));
+        let (ok, out, err) = git_bare(dir, &args, limit);
+        if !ok {
+            return Err(format!("can't read the files: {err}"));
+        }
+        let same =
+            |((file, _), is): &(&(String, String), &str)| stored.get(file.as_str()) == Some(is);
+        if let Some((found, _)) = some.iter().zip(out.lines()).find(same) {
+            return Ok(Some(found.clone()));
+        }
+    }
+    Ok(None)
+}
+
+/// What to add to the failure of a repo's own command in `dir` when it may have read a file as git
+/// stores it; empty when it didn't.
+pub(crate) fn filter_note(dir: &Path) -> String {
+    match unfiltered(dir, Duration::from_secs(30)) {
+        Ok(Some((file, filter))) => format!(
+            "\n{file} goes through the git filter `{filter}`, which podio doesn't run: the command saw it as git stores it"
+        ),
+        _ => String::new(),
+    }
+}
+
+/// Refuses when the git config names a program that a commit or a push runs by a relative path: in
+/// the worktree of a card, that is a file the branch brings.
+pub(crate) fn no_relative_program(dir: &Path) -> Result<(), String> {
+    let named = r"^(gpg\.(.*\.)?program|gpg\.ssh\.defaultkeycommand|core\.(sshcommand|askpass)|credential\.(.*\.)?helper)$";
+    let set = git_config(dir, &["-z", "--get-regexp", named])?.unwrap_or_default();
+    for (key, value) in set.split('\0').filter_map(|e| e.split_once('\n')) {
+        let path = key.ends_with("program") || key.ends_with("askpass");
+        let words = if path {
+            vec![value.to_string()]
+        } else {
+            let line = value.trim_start_matches('!');
+            shlex::split(line).unwrap_or_else(|| vec![line.to_string()])
+        };
+        let relative = words.iter().enumerate().any(|(n, w)| {
+            w.contains('/')
+                && !w.starts_with(['/', '~'])
+                && (n == 0 || w.starts_with('.') || dir.join(w).exists())
+        });
+        if relative {
+            return Err(format!(
+                "the git config names a program by a relative path in {key}, which could be a file the branch brings; give its full path. Nothing was pushed"
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -141,6 +325,14 @@ mod signals {
     static CLEANING: AtomicBool = AtomicBool::new(false);
     static DEPTH: AtomicUsize = AtomicUsize::new(0);
     static OLD: Mutex<Vec<(libc::c_int, libc::sigaction)>> = Mutex::new(Vec::new());
+    /// Held while the handlers are put in or taken out: a guard made on one thread while another's
+    /// last one goes would otherwise save podio's own handler as the old one.
+    static SWAP: Mutex<()> = Mutex::new(());
+
+    fn swapping() -> std::sync::MutexGuard<'static, ()> {
+        SWAP.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 
     extern "C" fn on_signal(sig: libc::c_int) {
         // SAFETY: errno_location returns this thread's errno slot, valid for the thread's life.
@@ -188,6 +380,7 @@ mod signals {
 
     impl Guard {
         pub(super) fn new() -> Guard {
+            let _swap = swapping();
             if DEPTH.fetch_add(1, Ordering::SeqCst) == 0 && !cleaning() {
                 install();
             }
@@ -232,9 +425,11 @@ mod signals {
 
     impl Drop for Guard {
         fn drop(&mut self) {
+            let swap = swapping();
             if DEPTH.fetch_sub(1, Ordering::SeqCst) == 1 {
                 restore();
             }
+            drop(swap);
             super::interrupted();
         }
     }
@@ -392,6 +587,8 @@ fn run_bounded(mut cmd: Command, limit: Duration, watched: bool) -> Ran {
 }
 
 /// A user service starts with a bare PATH: add the user's tool dirs and, when no node is on PATH, the newest nvm node.
+/// Only full paths stay: git or a tool runs in a PR's worktree, where a relative or empty entry would
+/// name the PR's own files.
 pub(crate) fn tool_path_for(
     path: Option<std::ffi::OsString>,
     home: Option<&Path>,
@@ -400,16 +597,21 @@ pub(crate) fn tool_path_for(
         || vec!["/usr/bin".into(), "/bin".into()],
         |p| std::env::split_paths(&p).collect(),
     );
+    paths.retain(|d| d.is_absolute());
     if let Some(home) = home {
         let mut extra = vec![home.join(".local/bin"), home.join(".cargo/bin")];
         if !paths.iter().any(|d| is_executable(&d.join("node"))) {
             extra.extend(newest_nvm_bin(home));
         }
         for dir in extra {
-            if !paths.contains(&dir) {
+            if dir.is_absolute() && !paths.contains(&dir) {
                 paths.push(dir);
             }
         }
+    }
+    if paths.is_empty() {
+        // An empty PATH means the current folder.
+        paths = vec!["/usr/bin".into(), "/bin".into()];
     }
     std::env::join_paths(paths).unwrap_or_default()
 }
@@ -462,7 +664,8 @@ pub(crate) fn tool_env(cmd: &mut Command) -> &mut Command {
     .env("GIT_TERMINAL_PROMPT", "0")
 }
 
-/// `git -C dir args`: whether it succeeded, its trimmed stdout, and the tail of its stderr (or stdout).
+/// `git -C dir args`, with `no_repo_code`: whether it succeeded, its trimmed stdout, and the tail of
+/// its stderr (or stdout).
 pub(crate) fn git(
     dir: &Path,
     args: &[&str],
@@ -471,7 +674,9 @@ pub(crate) fn git(
 ) -> (bool, String, String) {
     let mut cmd = Command::new("git");
     cmd.arg("-C").arg(dir).args(args);
-    tool_env(&mut cmd);
+    if let Err(why) = no_repo_code(tool_env(&mut cmd), dir) {
+        return (false, String::new(), why);
+    }
     for (k, v) in env {
         cmd.env(k, v);
     }
@@ -557,6 +762,19 @@ mod tests {
         std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o755)).unwrap();
         let path = tool_path_for(Some(sys.path().into()), Some(home.path()));
         assert!(std::env::split_paths(&path).all(|d| !d.starts_with(home.path().join(".nvm"))));
+    }
+
+    #[test]
+    fn only_full_paths_stay_on_path() {
+        for (given, kept) in [
+            (".:/opt/a::bin:/opt/b:./c:", "/opt/a:/opt/b"),
+            ("", "/usr/bin:/bin"),
+            (".:bin", "/usr/bin:/bin"),
+        ] {
+            assert_eq!(tool_path_for(Some(given.into()), None), kept, "{given}");
+        }
+        let path = tool_path_for(Some(".:/opt/a".into()), Some(Path::new("home")));
+        assert_eq!(path, "/opt/a", "a relative home adds nothing");
     }
 
     #[test]

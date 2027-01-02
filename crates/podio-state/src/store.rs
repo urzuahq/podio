@@ -1,9 +1,9 @@
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use regex::Regex;
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Map, Value};
 
@@ -22,6 +22,8 @@ CREATE TABLE IF NOT EXISTS page_writes (nonce TEXT PRIMARY KEY, at INTEGER NOT N
 ";
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long an open retries the switch to WAL while another process makes it.
+const WAL_WAIT: Duration = Duration::from_secs(10);
 
 /// Meta keys whose changes are not logged.
 const QUIET_META: [&str; 4] = ["seq", "reported", "last_build", "last_pull"];
@@ -31,6 +33,22 @@ const ENGINE_META: [&str; 2] = ["format", "version"];
 const VOLATILE: [&str; 2] = ["checked", "merge_check"];
 /// Meta keys readers skip and writers leave alone.
 const HIDDEN_META: [&str; 1] = ["migrated_from"];
+
+// SQLite refuses two switches at once without calling the busy handler, so the timeout doesn't apply.
+fn use_wal(conn: &Connection, wait: Duration) -> Result<(), rusqlite::Error> {
+    let start = Instant::now();
+    loop {
+        match conn.query_row("PRAGMA journal_mode=WAL", [], |_| Ok(())) {
+            Err(e)
+                if e.sqlite_error_code() == Some(ErrorCode::DatabaseBusy)
+                    && start.elapsed() < wait =>
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            done => return done,
+        }
+    }
+}
 
 /// One row of the event log.
 #[derive(Debug, Clone, PartialEq)]
@@ -146,7 +164,7 @@ impl Store {
             restrict(path)?;
         }
         conn.busy_timeout(busy)?;
-        conn.query_row("PRAGMA journal_mode=WAL", [], |_| Ok(()))?;
+        use_wal(&conn, busy.min(WAL_WAIT))?;
         conn.execute_batch("PRAGMA synchronous=NORMAL;")?;
         conn.execute_batch(SCHEMA)?;
         Store::checked(conn, scope)
@@ -1007,20 +1025,27 @@ fn check_logged(
         return Ok(());
     }
     let first = |id: &str| -> Result<owner::Recorded, Error> {
-        let row = conn
-            .query_row(
-                "SELECT actor, payload FROM events WHERE kind = 'proof.receipt' AND key = ? ORDER BY id LIMIT 1",
-                [id],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-            )
-            .optional()?;
-        row.map(|(by, p)| {
-            Ok((
-                by,
-                loads(&p)?.get("receipt").cloned().unwrap_or(Value::Null),
-            ))
-        })
-        .transpose()
+        let mut q = conn.prepare(
+            "SELECT actor, payload FROM events WHERE kind = 'proof.receipt' AND key = ? ORDER BY id",
+        )?;
+        let mut rows = q.query([id])?;
+        let mut held: owner::Recorded = None;
+        while let Some(row) = rows.next()? {
+            let (by, payload): (String, String) = (row.get(0)?, row.get(1)?);
+            let doc = loads(&payload)?
+                .get("receipt")
+                .cloned()
+                .unwrap_or(Value::Null);
+            match &mut held {
+                None => held = Some((vec![by], doc)),
+                Some((provers, first)) => {
+                    if !provers.contains(&by) && owner::same_receipt(first, &doc) {
+                        provers.push(by);
+                    }
+                }
+            }
+        }
+        Ok(held)
     };
     match st {
         Some(st) => owner::check_about(actor, what, payload, st, &first),

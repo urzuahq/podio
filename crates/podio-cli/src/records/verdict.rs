@@ -170,14 +170,23 @@ pub(crate) fn apply(
 
 /// Asks garita about a tracked PR and records the answer on its row. The page's own answer never
 /// loosens what is recorded for that head; where the base has no garita config, what central
-/// recorded for it becomes the page's.
-pub(crate) fn refresh(ctx: &Ctx, actor: &Actor, url: &str) -> Res<Asked> {
+/// recorded for it becomes the page's. An answer `drop` says yes to, given the store as it is then
+/// and the head garita was asked about, isn't recorded.
+pub(crate) fn refresh(
+    ctx: &Ctx,
+    actor: &Actor,
+    url: &str,
+    drop: impl Fn(&State, &str) -> bool,
+) -> Res<Asked> {
     let asked = ask(url);
     let page = actor.to_string() == PAGE;
     let said = matches!(asked.answer, Answer::Said(_));
     if said || page && matches!(asked.answer, Answer::NoConfig) {
         let mut store = ctx.open().or_else(super::common::die)?;
         store.edit(actor, |st: &mut State| {
+            if drop(st, asked.head.as_deref().unwrap_or_default()) {
+                return Ok(());
+            }
             let guard = super::page::guarded(st);
             let i = find(st, Collection::Prs, "url", url, "PR")?;
             let pr = &mut st.list_mut(Collection::Prs)[i];

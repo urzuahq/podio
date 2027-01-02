@@ -4668,7 +4668,8 @@ fn a_long_patch_offers_show_all_and_a_failed_apply_shows_its_last_try() {
     let _ = id;
 }
 
-const SECTIONS: [&str; 9] = [
+const SECTIONS: [&str; 10] = [
+    "withdrawn",
     "risks",
     "undelivered",
     "waiting-on",
@@ -4710,6 +4711,22 @@ fn seed_status(e: &Env) {
         st.list_mut(Collection::Deploys).push(json!({"id": 1, "title": "Ship api", "domain": "api", "state": "queued", "commits": "3 commits", "rollback": "revert", "requested": ago30}));
         st.list_mut(Collection::Deploys).push(json!({"id": 2, "title": "Last one", "tag": "v1", "state": "done", "rollback": "revert", "requested": ago30, "finished": "2026-12-09T20:00:00+00:00", "verified": true}));
     });
+    let url = "https://github.com/o/r/pull/7";
+    for card in [
+        Some(
+            json!({"id": 90, "title": "Merge <it>", "since": ago3, "merge": {"url": url, "head": HEAD}}),
+        ),
+        None,
+    ] {
+        e.store()
+            .edit(&Actor::Domain("api".into()), |st| {
+                let todos = st.list_mut(Collection::Todos);
+                todos.retain(|t| t["id"] != 90);
+                todos.extend(card);
+                Ok(())
+            })
+            .unwrap();
+    }
 }
 
 #[test]
@@ -4786,10 +4803,18 @@ fn each_status_section_shows_with_data_and_is_absent_without_it() {
         !html.contains("No central thread"),
         "a central thread is listed"
     );
-    let order: Vec<usize> = ["risks", "undelivered", "waiting-on", "changes", "in-flight"]
-        .iter()
-        .map(|id| html.find(&format!("id=\"{id}\"")).unwrap())
-        .collect();
+    assert!(html.contains("api · Merge &lt;it&gt;"), "{html}");
+    let order: Vec<usize> = [
+        "withdrawn",
+        "risks",
+        "undelivered",
+        "waiting-on",
+        "changes",
+        "in-flight",
+    ]
+    .iter()
+    .map(|id| html.find(&format!("id=\"{id}\"")).unwrap())
+    .collect();
     assert!(
         order.windows(2).all(|w| w[0] < w[1]),
         "python's order: {order:?}"
@@ -8333,7 +8358,11 @@ fn an_agent_merge_needs_a_verdict_for_its_own_head_from_garita_where_it_is_confi
         st.list_mut(Collection::Prs)[0]["garita"]["head"] = json!("b".repeat(40));
     });
     agent_merge_refused(&e, "domain/api", "no verdict is recorded for");
-    e.edit(|st| st.list_mut(Collection::Prs)[0]["garita"]["head"] = json!(HEAD));
+    let by_central = |st: &mut State| {
+        st.list_mut(Collection::Prs)[0]["garita"] = json!({"source": "recorded", "head": HEAD});
+        Ok(())
+    };
+    e.store().edit(&Actor::Central, by_central).unwrap();
     fs::write(e.dir.join("gh/garita.json"), "{}").unwrap();
     agent_merge_refused(&e, "domain/api", "no verdict from garita at");
     fs::remove_file(e.dir.join("gh/garita.json")).unwrap();
@@ -9569,6 +9598,14 @@ fn patch_of(e: &Env, actor: &str, env: &Value, change: impl FnOnce(&mut State)) 
             }
         }
     }
+    let said = before.list(Collection::Changes).len();
+    if let Some(more) = after
+        .list(Collection::Changes)
+        .get(said..)
+        .filter(|m| !m.is_empty())
+    {
+        colls["changes"] = json!({"append": more});
+    }
     for (k, v) in &after.meta {
         let was = before.meta.get(k);
         if was != Some(v) {
@@ -9588,14 +9625,39 @@ fn recorded(e: &Env, kind: &str) -> Value {
         .clone()
 }
 
-fn answered(st: &mut State, id: i64, reply: &str) {
-    let all = st.list_mut(Collection::Decisions);
-    let d = all.iter_mut().find(|d| d["id"] == id).unwrap();
+/// The passkey a signed action carries, as the store names one.
+fn passkey_of(on: &Value) -> Value {
+    json!(&on["assertion"]["credential"].as_str().unwrap()[..12])
+}
+
+fn said(st: &mut State, text: &str) {
+    st.list_mut(Collection::Changes)
+        .push(json!({"when": utc_ago(0), "text": text}));
+}
+
+fn doc_of(st: &mut State, c: Collection, id: i64) -> &mut Value {
+    st.list_mut(c).iter_mut().find(|d| d["id"] == id).unwrap()
+}
+
+/// The answer to the deploy policy's decision `id` that the page writes for the action `on`.
+fn answered(st: &mut State, id: i64, reply: &str, on: &Value) {
+    let now = utc_ago(0);
+    let d = doc_of(st, Collection::Decisions, id);
     d["answer"] = json!(reply);
-    d["answered_at"] = json!("2026-12-30T00:00:00+00:00");
+    d["answered_at"] = json!(now);
     d["via"] = json!("page");
     d["by"] = json!(ME);
-    d["auth"] = json!("passkey-stepup");
+    d["auth"] = json!("passkey+stepup");
+    d["stepup_passkey"] = passkey_of(on);
+    d["applied_at"] = json!(now);
+    let title = d["title"].as_str().unwrap().to_string();
+    let value = d["policy"]["on"][reply].as_str().unwrap().to_string();
+    said(st, &format!("You decided: {title} — {reply}."));
+    said(st, &format!("deploy policy set to {value} (via page)."));
+    st.meta.insert("deploy".into(), json!(value));
+    st.meta.insert("policy_set".into(), json!(now));
+    let via = st.meta.entry("policy_via").or_insert_with(|| json!({}));
+    via["deploy"] = json!({"via": "page", "by": ME, "when": now, "decision": id});
 }
 
 #[test]
@@ -9646,9 +9708,9 @@ fn a_policy_answer_reaches_the_store_only_with_an_assertion_over_that_decision_a
         &json!({"op": "patch", "for": null, "on": tap}),
     );
     let apply = |id: i64| {
+        let kept = kept.clone();
         move |st: &mut State| {
-            answered(st, id, "apply");
-            st.meta.insert("deploy".into(), json!("auto"));
+            answered(st, id, "apply", &kept);
         }
     };
     let only_setting = |st: &mut State| {
@@ -9705,13 +9767,23 @@ fn a_policy_answer_reaches_the_store_only_with_an_assertion_over_that_decision_a
     assert_eq!((took, deploy), (vec![], json!("ask")), "{r}");
 }
 
-fn settle_done(st: &mut State, id: i64) {
-    let all = st.list_mut(Collection::Todos);
-    let t = all.iter_mut().find(|t| t["id"] == id).unwrap();
-    t["done_at"] = json!("2026-12-30T00:00:00+00:00");
+/// Task `id` done as the page writes it for a tap, with what it notes.
+fn settle_done(st: &mut State, id: i64, auth: &str, note: Option<&str>) {
+    let now = utc_ago(0);
+    let t = doc_of(st, Collection::Todos, id);
+    t["done_at"] = json!(now);
     t["done_via"] = json!("page");
     t["done_by"] = json!(ME);
-    t["done_auth"] = json!("passkey-stepup");
+    t["done_auth"] = json!(auth);
+    if let Some(text) = note {
+        let n = json!({"when": now, "via": "page", "by": ME, "auth": auth, "text": text});
+        match t["notes"].as_array_mut() {
+            Some(all) => all.push(n),
+            None => t["notes"] = json!([n]),
+        }
+    }
+    let title = t["title"].as_str().unwrap().to_string();
+    said(st, &format!("You did: {title}."));
 }
 
 #[test]
@@ -9726,18 +9798,19 @@ fn a_signed_write_is_written_once_however_often_it_is_sent() {
     let me = format!("user/{ME}");
     let on = recorded(&e, "todo");
     let env = |op: &str| page_signed(&e, &me, &json!({"op": op, "for": on["nonce"], "on": on}));
-    let add = |env: &Value, text: &str| {
+    let add = |env: &Value, auth: &str| {
         patch_of(&e, &me, env, |st| {
             let t = &mut st.list_mut(Collection::Todos)[0];
-            let n = json!({"text": text, "by": ME, "via": "page",
-                "when": "2026-12-30T00:00:00+00:00"});
+            let n = json!({"text": "soon", "by": ME, "via": "page", "auth": auth,
+                "when": utc_ago(0)});
             t["notes"].as_array_mut().unwrap().push(n);
+            said(st, "Note on a task of yours: Turn on branch protection.");
         })
     };
     let notes = || todo_of(&e, id)["notes"].as_array().unwrap().len();
 
     let once = env("patch");
-    let first = add(&once, "one");
+    let first = add(&once, "passkey");
     assert_eq!(ask_broker(&sock, &first).unwrap(), json!({"ok": null}));
     assert_eq!(notes(), 2);
     let mut event = json!({"op": "event", "actor": "kit/page", "kind": "page.note", "key": "k",
@@ -9758,7 +9831,7 @@ fn a_signed_write_is_written_once_however_often_it_is_sent() {
         // Sent again, it is answered as before and written no second time.
         assert_eq!(ask_broker(&sock, &first).unwrap(), json!({"ok": null}));
         assert_eq!(ask_broker(&sock, &event).unwrap(), logged);
-        let other = ask_broker(&sock, &add(&once, "two")).unwrap();
+        let other = ask_broker(&sock, &add(&once, "none")).unwrap();
         let why = other["error"].as_str().unwrap_or_default();
         assert!(why.contains("used for another write"), "{other}");
         assert_eq!(notes(), 2, "restarted: {restarted}");
@@ -9767,15 +9840,297 @@ fn a_signed_write_is_written_once_however_often_it_is_sent() {
     }
     // A write that was refused used nothing up.
     let late = env("patch");
-    let mut stale = add(&late, "three");
+    let mut stale = add(&late, "passkey");
     stale["patch"]["colls"]["todos"]["docs"][id.to_string()]["before"] = json!("0");
     let r = ask_broker(&sock, &stale).unwrap();
     assert!(r["error"].as_str().unwrap().contains("conflict"), "{r}");
     assert_eq!(
-        ask_broker(&sock, &add(&late, "three")).unwrap(),
+        ask_broker(&sock, &add(&late, "passkey")).unwrap(),
         json!({"ok": null})
     );
     assert_eq!(notes(), 3);
+}
+
+/// Sends event `kind` as the person, for the running action `on` or as a later step of it.
+fn log_as_me(e: &Env, on: &Value, runs: bool, kind: &str, key: &str, payload: &Value) -> Value {
+    let me = format!("user/{ME}");
+    let of = if runs {
+        on["nonce"].clone()
+    } else {
+        Value::Null
+    };
+    let env = page_signed(e, &me, &json!({"op": "event", "for": of, "on": on}));
+    let req = json!({"op": "event", "actor": me, "kind": kind, "key": key, "payload": payload,
+        "envelope": env});
+    ask_broker(&e.dir.join("run/t/page.sock"), &req).unwrap()
+}
+
+/// Whether the broker would take `change` as a write of the running action `on`.
+fn would_take(e: &Env, on: &Value, change: &dyn Fn(&mut State)) -> Value {
+    let me = format!("user/{ME}");
+    let env = page_signed(
+        e,
+        &me,
+        &json!({"op": "patch", "for": on["nonce"], "on": on}),
+    );
+    let mut req = patch_of(e, &me, &env, change);
+    req["dry_run"] = json!(true);
+    ask_broker(&e.dir.join("run/t/page.sock"), &req).unwrap()
+}
+
+fn refused_as(r: &Value, what: &str) {
+    let why = r["error"].as_str().unwrap_or_default();
+    assert!(why.starts_with("refused: "), "{what}: {r}");
+}
+
+#[test]
+fn an_event_is_about_the_named_tasks_own_pr_whichever_head_it_says() {
+    let e = Env::new();
+    e.brokered.set(true);
+    let (_s, _a, id) = queued_merge(&e);
+    let (h8, pr8) = ("d".repeat(40), "https://github.com/o/r/pull/8");
+    let other = merge_todo(&e, 8, &h8, "standard", &json!({}));
+    let tap = rate_held(&e, id)["envelope"].clone();
+    let done = |todo: i64, by: &str| {
+        json!({"todo": todo, "approved_head": HEAD, "head": h8, "by": by, "via": "queue",
+            "merged": "unknown"})
+    };
+    let log = |kind: &str, key: &str, p: &Value| log_as_me(&e, &tap, false, kind, key, p);
+    for (kind, key, p) in [
+        ("merge.done", pr8, done(id, ME)),
+        ("merge.done", pr8, done(other, ME)),
+        ("merge.done", PR7, done(id, "you")),
+        ("approve.done", pr8, done(id, ME)),
+        ("approve.done", PR7, done(id, ME)),
+    ] {
+        refused_as(&log(kind, key, &p), &format!("{kind} about {key}"));
+    }
+    let plain = json!({"todo": id, "head": HEAD, "by": ME});
+    for kind in [
+        "approve.zzz",
+        "merge.zzz",
+        "merge.ejected",
+        "merge.done",
+        "merge.failed",
+    ] {
+        refused_as(&log(kind, PR7, &plain), kind);
+    }
+    let r = log("merge.done", PR7, &done(id, ME));
+    assert!(r["ok"].is_i64(), "merged at another head: {r}");
+}
+
+#[test]
+fn an_event_as_the_person_says_each_field_of_its_kind_and_no_other() {
+    let e = Env::new();
+    e.brokered.set(true);
+    let (s, mut a, _) = queued_merge(&e);
+    let logged = |kind: &str| {
+        let all = e.store().events(Some(kind), 0).unwrap();
+        let x = all.last().unwrap_or_else(|| panic!("no {kind}"));
+        (x.key.clone().unwrap(), x.payload.clone())
+    };
+    let each = |on: &str, kind: &str| {
+        let on = recorded(&e, on);
+        let (key, p) = logged(kind);
+        let log = |p: &Value| log_as_me(&e, &on, true, kind, &key, p);
+        let r = log(&p);
+        assert!(r["ok"].is_i64(), "{kind} {p}: {r}");
+        let fields: Vec<String> = p.as_object().unwrap().keys().cloned().collect();
+        for f in &fields {
+            let mut less = p.clone();
+            less.as_object_mut().unwrap().remove(f);
+            refused_as(&log(&less), &format!("{kind} without {f}"));
+            let mut odd = p.clone();
+            odd[f] = json!("zzz");
+            refused_as(&log(&odd), &format!("{kind} with another {f}"));
+        }
+        let mut more = p;
+        more["note"] = json!("x");
+        refused_as(&log(&more), &format!("{kind} with one more field"));
+    };
+    each("merge", "merge.rate_limited");
+    let set = json!({"key": "github_reads", "value": "app"});
+    let r = s.post("/security/set", s.step_up(&mut a, "/security/set", &set));
+    assert_eq!(r.status, 200, "{}", r.text);
+    let gate = merge_todo(&e, 9, HEAD, "standard", &json!({"approve_only": true}));
+    lift_limits(&e);
+    github_pr(&e, HEAD, "REVIEW_REQUIRED", false);
+    fs::copy(e.dir.join("gh/pr.json"), e.dir.join("gh/pr-9.json")).unwrap();
+    let body = json!({"todo": gate, "head": HEAD, "card": s.card_id(&format!("todo:{gate}"))});
+    let r = s.post("/approve", s.step_up(&mut a, "/approve", &body));
+    assert_eq!(r.status, 200, "{}", r.text);
+    each("security/set", "security.changed");
+    each("approve", "approve.done");
+}
+
+#[test]
+fn a_setting_changes_to_the_value_signed() {
+    let e = Env::new();
+    e.brokered.set(true);
+    let (s, mut a) = signed_in(&e);
+    let key = "approvals.allow.approve.standard";
+    let off = json!({"key": key, "value": "off"});
+    let r = s.post("/security/set", s.step_up(&mut a, "/security/set", &off));
+    assert_eq!(r.status, 200, "{}", r.text);
+    let on = recorded(&e, "security/set");
+    let rule = json!({"kind": "approve", "class": "standard", "rule": "r", "by": ME});
+    let change = |from: &Value, to: &Value| {
+        json!({"key": key, "from": from, "to": to, "scope": "t", "via": "page",
+            "auth": "passkey+stepup", "stepup_passkey": passkey_of(&on)})
+    };
+    let log = |p: &Value| log_as_me(&e, &on, true, "security.changed", key, p);
+    refused_as(&log(&change(&Value::Null, &rule)), "on for off");
+    let old = json!({"key": key, "old": "off", "new": "on", "via": "page", "auth": "passkey"});
+    refused_as(&log(&old), "other fields");
+    let r = log(&change(&rule, &Value::Null));
+    assert!(r["ok"].is_i64(), "{r}");
+}
+
+#[test]
+fn a_settled_task_says_what_was_signed_and_keeps_all_it_had() {
+    let e = Env::new();
+    e.brokered.set(true);
+    let earlier = json!({"text": "waits on ops", "by": "domain/api", "via": "cli",
+        "when": "2026-12-20T00:00:00+00:00"});
+    let id = add_todo(
+        &e,
+        "Turn on branch protection",
+        &json!({"domain": "api", "notes": [earlier]}),
+    );
+    let (s, _a) = signed_in(&e);
+    let body = json!({"id": id, "action": "done", "text": "did it",
+        "card": s.card_id(&format!("todo:{id}"))});
+    assert_eq!(s.post("/todo", body).status, 200);
+    let on = recorded(&e, "todo");
+    e.edit(|st| {
+        let t = doc_of(st, Collection::Todos, id);
+        for k in ["done_at", "done_via", "done_by", "done_auth"] {
+            t.as_object_mut().unwrap().remove(k);
+        }
+        t["notes"] = json!([earlier]);
+    });
+    let trial = |change: &dyn Fn(&mut Value)| {
+        would_take(&e, &on, &|st| {
+            settle_done(st, id, "passkey", Some("did it"));
+            change(doc_of(st, Collection::Todos, id));
+        })
+    };
+    let r = trial(&|_| ());
+    assert!(r.get("ok").is_some(), "{r}");
+    let forged = json!([{"text": "x", "by": "someone", "via": "page", "when": utc_ago(0)}]);
+    for (what, at, v) in [
+        (
+            "a passkey it didn't have",
+            "/done_auth",
+            json!("passkey+stepup"),
+        ),
+        ("another word for it", "/done_auth", json!("passkey-stepup")),
+        ("no one", "/done_by", Value::Null),
+        ("an old time", "/done_at", json!(utc_ago(1))),
+        (
+            "a time to come",
+            "/done_at",
+            json!("2099-01-01T00:00:00+00:00"),
+        ),
+        ("the notes replaced", "/notes", forged),
+        ("an earlier note changed", "/notes/0/text", json!("x")),
+        ("another note", "/notes/1/text", json!("x")),
+        ("a note by someone else", "/notes/1/by", json!("domain/api")),
+        ("another title", "/title", json!("x")),
+    ] {
+        refused_as(&trial(&|t| *t.pointer_mut(at).unwrap() = v.clone()), what);
+    }
+    let unnamed = trial(&|t| drop(t.as_object_mut().unwrap().remove("done_by")));
+    refused_as(&unnamed, "no done_by");
+    let silent = would_take(&e, &on, &|st| {
+        settle_done(st, id, "passkey", Some("did it"));
+        st.list_mut(Collection::Changes).pop();
+    });
+    refused_as(&silent, "no line in the changes");
+}
+
+#[test]
+fn a_signed_policy_answer_sets_its_policy_and_nothing_else() {
+    let e = Env::new();
+    e.brokered.set(true);
+    let r = e.ok("central", &["config", "deploy=auto"]);
+    let id = r["awaiting_page"][0]["decision"].as_i64().unwrap();
+    let (s, mut a) = signed_in(&e);
+    let body = json!({"id": id, "reply": "apply", "card": s.card_id(&format!("decision:{id}"))});
+    let before = e.state();
+    let r = s.post("/answer", s.step_up(&mut a, "/answer", &body));
+    assert_eq!(r.status, 200, "{}", r.text);
+    let on = recorded(&e, "answer");
+    e.edit(|st| {
+        *doc_of(st, Collection::Decisions, id) = before
+            .list(Collection::Decisions)
+            .iter()
+            .find(|d| d["id"] == id)
+            .unwrap()
+            .clone();
+        for k in ["deploy", "policy_set", "policy_via"] {
+            match before.meta.get(k) {
+                Some(v) => drop(st.meta.insert(k.into(), v.clone())),
+                None => drop(st.meta.shift_remove(k)),
+            }
+        }
+    });
+    let trial = |change: &dyn Fn(&mut State)| {
+        would_take(&e, &on, &|st| {
+            answered(st, id, "apply", &on);
+            change(st);
+        })
+    };
+    let r = trial(&|_| ());
+    assert!(r.get("ok").is_some(), "{r}");
+    let later = json!("2099-01-01T00:00:00+00:00");
+    for (what, key, at, v) in [
+        ("a time to come", "policy_set", "", &later),
+        ("another time on it", "policy_via", "/deploy/when", &later),
+        ("someone else", "policy_via", "/deploy/by", &json!("you")),
+        ("another value", "deploy", "", &json!("x")),
+    ] {
+        let set = |st: &mut State| {
+            *st.meta[key].pointer_mut(at).unwrap() = v.clone();
+        };
+        refused_as(&trial(&set), what);
+    }
+    let other = |st: &mut State| drop(st.meta.insert("release".into(), json!("auto")));
+    refused_as(&trial(&other), "another policy");
+    for f in ["stepup_passkey", "title", "answered_at"] {
+        let set = |st: &mut State| doc_of(st, Collection::Decisions, id)[f] = json!("x");
+        refused_as(&trial(&set), f);
+    }
+}
+
+#[test]
+fn a_kept_merge_says_what_the_card_has_and_the_tap_signed() {
+    let e = Env::new();
+    e.brokered.set(true);
+    let (_s, _a, id) = queued_merge(&e);
+    let held = rate_held(&e, id);
+    let on = held["envelope"].clone();
+    e.edit(|st| {
+        first_merge(st)
+            .as_object_mut()
+            .unwrap()
+            .remove("rate_limited");
+    });
+    let trial = |change: &dyn Fn(&mut Value)| {
+        would_take(&e, &on, &|st| {
+            let m = first_merge(st);
+            m["rate_limited"] = held.clone();
+            change(&mut m["rate_limited"]);
+        })
+    };
+    let r = trial(&|_| ());
+    assert!(r.get("ok").is_some(), "{held}: {r}");
+    for f in held.as_object().unwrap().keys() {
+        refused_as(&trial(&|l| l[f] = json!({"x": 1})), &format!("another {f}"));
+        let gone = trial(&|l| drop(l.as_object_mut().unwrap().remove(f)));
+        refused_as(&gone, &format!("no {f}"));
+    }
+    refused_as(&trial(&|l| l["failed"] = json!("x")), "one more field");
 }
 
 #[test]
@@ -9787,7 +10142,8 @@ fn a_later_step_writes_only_what_the_kept_tap_names() {
     let plain = add_todo(&e, "Turn on branch protection", &json!({"domain": "api"}));
     let sock = e.dir.join("run/t/page.sock");
     let me = format!("user/{ME}");
-    let tap = rate_held(&e, id)["envelope"].clone();
+    let held = rate_held(&e, id);
+    let tap = held["envelope"].clone();
     let env = || page_signed(&e, &me, &json!({"op": "patch", "for": null, "on": tap}));
     let trial = |change: &dyn Fn(&mut State)| {
         let mut req = patch_of(&e, &me, &env(), change);
@@ -9804,16 +10160,30 @@ fn a_later_step_writes_only_what_the_kept_tap_names() {
             let n = st.next_id();
             st.list_mut(Collection::Inbox).push(
                 json!({"id": n, "from": format!("user (page, {ME})"), "kind": "fyi",
-                "ref": about, "at": "2026-12-30T00:00:00+00:00", "summary": "s", "text": "t"}),
+                "ref": about, "at": utc_ago(0), "summary": "s", "text": "t"}),
             );
         }
     };
-    let kept = json!({"by": ME, "head": HEAD, "at": "2026-12-30T00:00:00+00:00"});
+    let mut kept = json!({"by": ME, "head": HEAD, "at": utc_ago(0), "via": "queue"});
+    for k in [
+        "title",
+        "url",
+        "class",
+        "clears",
+        "tapped_at",
+        "envelope",
+        "seal",
+    ] {
+        kept[k] = held[k].clone();
+    }
+    let merged = |st: &mut State, id: i64| {
+        settle_done(st, id, "passkey+stepup", Some("merged as abcdef0"));
+    };
     let mut elsewhere = kept.clone();
     elsewhere["head"] = json!("b".repeat(40));
 
     for (what, r) in [
-        ("settles its task", trial(&|st| settle_done(st, id))),
+        ("settles its task", trial(&|st| merged(st, id))),
         (
             "hands it to GitHub",
             trial(&|st| merge_of(st, id, "queued", kept.clone())),
@@ -9823,11 +10193,8 @@ fn a_later_step_writes_only_what_the_kept_tap_names() {
         assert!(covered(&r), "{what}: {r}");
     }
     for (what, r) in [
-        ("another PR's task", trial(&|st| settle_done(st, other))),
-        (
-            "a task of another kind",
-            trial(&|st| settle_done(st, plain)),
-        ),
+        ("another PR's task", trial(&|st| merged(st, other))),
+        ("a task of another kind", trial(&|st| merged(st, plain))),
         (
             "another head",
             trial(&|st| merge_of(st, id, "queued", elsewhere.clone())),
@@ -9862,24 +10229,24 @@ fn a_later_step_writes_only_what_the_kept_tap_names() {
         .unwrap()
     };
     let pr8 = "https://github.com/o/r/pull/8";
-    let of = |todo: i64| json!({"todo": todo, "head": HEAD, "by": ME});
+    let of = |todo: i64| json!({"todo": todo, "head": HEAD, "by": ME, "via": "queue", "merged": "unknown"});
+    let failed =
+        |by: &str| json!({"todo": id, "head": HEAD, "by": by, "step": "merge", "error": "no"});
     for (what, r) in [
         ("another task's merge", log("merge.done", pr8, of(other))),
         ("its task, another PR", log("merge.done", pr8, of(id))),
         ("an acceptance", log("accept.run", PR7, of(id))),
         ("a gate", log("gate.state", PR7, of(id))),
-        (
-            "someone else's",
-            log(
-                "merge.failed",
-                PR7,
-                json!({"todo": id, "head": HEAD, "by": "you"}),
-            ),
-        ),
+        ("someone else's", log("merge.failed", PR7, failed("you"))),
     ] {
         assert!(!covered(&r), "{what}: {r}");
     }
-    assert!(covered(&log("merge.failed", PR7, of(id))));
+    for r in [
+        log("merge.failed", PR7, failed(ME)),
+        log("merge.done", PR7, of(id)),
+    ] {
+        assert!(covered(&r), "{r}");
+    }
 }
 
 #[test]
@@ -11663,8 +12030,10 @@ fn a_merge_kept_over_changes_requested_covers_those_requests_alone() {
             "a newer one" => {
                 assert!(eventually(|| kept()["failed"].is_string()), "{}", kept());
                 let why = kept()["failed"].to_string();
-                assert!(why.contains("other asked for changes"), "{why}");
-                assert!(!e.gh_calls().contains("pr merge"), "{what}");
+                // The watch's own read refuses it, or the merge's later one.
+                let refused = ["other asked for changes", "changes requested by other"];
+                assert!(refused.iter().any(|r| why.contains(r)), "{why}");
+                assert!(!done() && !e.gh_calls().contains("pr merge"), "{what}");
             }
             _ => {
                 std::thread::sleep(Duration::from_secs(3));
@@ -11703,12 +12072,14 @@ fn page_check(e: &Env, check: &str) {
     .unwrap();
 }
 
-/// Clicks Accept or Apply on a card whose branch also brings `.hooks/pre-commit`, which the
-/// checkout's git config names. The answer, the branch's tip before, and the branch in the origin.
-fn click_with_a_hook(
+/// Clicks Accept or Apply on a card once `brings` has changed the branch's checkout, which is then
+/// pushed, and the git config of the card's. The answer, the branch's tip before, and the branch in
+/// the origin.
+fn click_after(
     e: &Env,
     path: &'static str,
     check: &str,
+    brings: impl Fn(&Path, &Path),
 ) -> (Resp, String, PathBuf, &'static str) {
     let (bare, seed, co, branch, id) = if path == "/accept" {
         let o = Origin::new(e, true);
@@ -11719,18 +12090,10 @@ fn click_with_a_hook(
         (bare, seed, co, "fix-ci", id)
     };
     page_check(e, check);
-    fs::create_dir(seed.join(".hooks")).unwrap();
-    let hook = seed.join(".hooks/pre-commit");
-    let adds = format!(
-        "#!/bin/sh\necho ran >> {}/ran\necho more > extra.txt\ngit add extra.txt\n",
-        e.dir.display()
-    );
-    fs::write(&hook, adds).unwrap();
-    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
-    git(&seed, &["add", ".hooks"], e);
-    git(&seed, &["commit", "-qm", "hooks"], e);
+    brings(&seed, &co);
+    git(&seed, &["add", "-f", "."], e);
+    git(&seed, &["commit", "-qm", "brought"], e);
     git(&seed, &["push", "-q", "origin", branch], e);
-    git(&co, &["config", "core.hooksPath", ".hooks"], e);
     let (s, mut a) = signed_in(e);
     let body = if path == "/accept" {
         accept_body(&accept_card(&s, id), id)
@@ -11742,15 +12105,132 @@ fn click_with_a_hook(
     (r, tip, bare, branch)
 }
 
+fn program(at: &Path, text: &str) {
+    fs::create_dir_all(at.parent().unwrap()).unwrap();
+    fs::write(at, format!("#!/bin/sh\n{text}\n")).unwrap();
+    fs::set_permissions(at, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// The same with a branch that brings `.hooks/pre-commit`, and a filter and a diff driver for every
+/// file, all set in the checkout's git config. Each says in `ran` that it ran.
+fn click_with_a_hook(
+    e: &Env,
+    path: &'static str,
+    check: &str,
+) -> (Resp, String, PathBuf, &'static str) {
+    click_after(e, path, check, |seed, co| {
+        let ran = e.dir.join("ran").display().to_string();
+        let adds = format!("echo ran >> {ran}\necho more > extra.txt\ngit add extra.txt");
+        program(&seed.join(".hooks/pre-commit"), &adds);
+        fs::write(seed.join(".gitattributes"), "* filter=one diff=Two.x\n").unwrap();
+        let says = |what: &str| format!("echo {what} >> {ran}; cat");
+        for (key, value) in [
+            ("core.hooksPath", ".hooks".to_string()),
+            ("filter.one.smudge", says("filter")),
+            ("filter.one.clean", says("filter")),
+            ("diff.Two.x.textconv", says("textconv")),
+            ("diff.Two.x.cachetextconv", "true".into()),
+            ("diff.Two.x.command", says("command")),
+            ("diff.external", says("external")),
+            ("diff.trustExitCode", "true".into()),
+        ] {
+            git(co, &["config", key, &value], e);
+        }
+    })
+}
+
 #[test]
-fn accept_and_apply_run_no_hook_the_branch_brings() {
-    for (path, file) in [("/accept", RECORD), ("/apply", ".github/workflows/ci.yml")] {
+fn accept_and_apply_run_no_hook_filter_or_diff_driver_the_branch_brings() {
+    for (path, file, adds) in [
+        ("/accept", RECORD, "+Status: Accepted"),
+        (
+            "/apply",
+            ".github/workflows/ci.yml",
+            "+    timeout-minutes: 10",
+        ),
+    ] {
         let e = Env::new();
-        let (r, tip, bare, branch) = click_with_a_hook(&e, path, "true");
+        let (script, diff) = (e.dir.join("check.sh"), e.dir.join("diff"));
+        let reads = format!(
+            "{{ git diff --cached; git log -p -1; }} > {} 2>&1",
+            diff.display()
+        );
+        program(&script, &reads);
+        let check = format!("sh {}", script.display());
+        let (r, tip, bare, branch) = click_with_a_hook(&e, path, &check);
         assert_eq!(r.status, 200, "{path}: {}", r.text);
-        assert!(!e.dir.join("ran").exists(), "{path} ran the branch's hook");
+        let ran = fs::read_to_string(e.dir.join("ran")).unwrap_or_default();
+        assert_eq!(ran, "", "{path} ran a hook or a driver");
         let changed = out(&bare, &["diff", "--name-only", &tip, branch]);
         assert_eq!(changed, file, "{path}");
+        let diff = fs::read_to_string(diff).unwrap();
+        for line in [
+            &format!("--- a/{file}"),
+            &format!("+++ b/{file}"),
+            adds,
+            "+* filter=one diff=Two.x",
+        ] {
+            assert!(diff.lines().any(|l| l == line), "{path} {line}: {diff}");
+        }
+    }
+}
+
+#[test]
+fn accept_and_apply_refuse_a_file_that_needs_a_filter() {
+    for (path, file) in [("/accept", RECORD), ("/apply", ".github/workflows/ci.yml")] {
+        for named in [true, false] {
+            let e = Env::new();
+            let (r, tip, bare, branch) = click_after(&e, path, "true", |seed, co| {
+                let of = if named { file } else { "README.md" };
+                let attributes = format!("{of} filter=big\n");
+                fs::write(seed.join(".gitattributes"), attributes).unwrap();
+                git(co, &["config", "filter.big.clean", "tr a-z A-Z"], &e);
+                git(co, &["config", "filter.big.required", "yes"], &e);
+            });
+            let now = out(&bare, &["rev-parse", branch]);
+            if named {
+                let why = format!("{file} needs the git filter `big`");
+                assert!(r.text.contains(&why), "{path}: {} {}", r.status, r.text);
+                assert_ne!(r.status, 200, "{path}");
+                assert_eq!(now, tip, "{path}: nothing was pushed");
+            } else {
+                assert_eq!(r.status, 200, "{path}: {}", r.text);
+                assert_ne!(now, tip, "{path}: another file's filter stops nothing");
+            }
+        }
+    }
+}
+
+#[test]
+fn accept_and_apply_start_no_program_the_branch_brings() {
+    for path in ["/accept", "/apply"] {
+        let e = Env::new();
+        let (hooks, ran) = (e.dir.join("shared-hooks"), e.dir.join("ran"));
+        let brought = "rust/target/release/urzua";
+        let (r, tip, bare, branch) = click_after(&e, path, "true", |seed, co| {
+            fs::write(seed.join(".gitignore"), "target/\n").unwrap();
+            program(
+                &seed.join(brought),
+                &format!("echo \"$1\" >> {}", ran.display()),
+            );
+            for hook in ["pre-commit", "commit-msg", "post-checkout", "pre-push"] {
+                let runs = format!("exec \"$(git rev-parse --show-toplevel)/{brought}\" {hook}");
+                program(&hooks.join(hook), &runs);
+            }
+            let hooks = hooks.to_str().unwrap();
+            git(co, &["config", "core.hooksPath", hooks], &e);
+        });
+        assert_eq!(r.status, 200, "{path}: {}", r.text);
+        assert!(!ran.exists(), "{path}: {:?}", fs::read_to_string(&ran));
+        assert_eq!(out(&bare, &["rev-parse", &format!("{branch}~1")]), tip);
+        let held = out(&bare, &["ls-tree", "-r", "--name-only", branch]);
+        assert!(held.contains(brought), "the branch holds it: {held}");
+
+        let by_hand = e.dir.join("by-hand");
+        let co = e.dir.join("co");
+        let at = by_hand.to_str().unwrap();
+        git(&co, &["worktree", "add", "-q", "--detach", at, &tip], &e);
+        assert!(ran.exists(), "git by hand starts it");
     }
 }
 
@@ -13931,6 +14411,392 @@ fn an_apply_card_and_its_tap_run_no_hook_or_monitor_of_the_checkout() {
             assert_eq!(r.status, 200, "{what}: {}", r.text);
             assert_eq!(read(), "", "{what}: Apply is tapped");
             assert_eq!(out(&bare, &["rev-parse", "fix-ci~1"]), tip, "{what}");
+        }
+    }
+}
+
+/// `o/r` with a garita config and a checkout in the home, and a garita that logs each start to
+/// `asked`, then runs `then`. The head of its branch `rfc-5`, and the garita's path.
+fn with_garita(e: &Env, then: &str) -> (Origin, String, String) {
+    let o = Origin::new(e, true);
+    let clone = e.dir.join("home/code/r");
+    fs::create_dir_all(e.dir.join("home/code")).unwrap();
+    let from = "https://github.com/o/r.git";
+    git(&e.dir, &["clone", "-q", from, clone.to_str().unwrap()], e);
+    let (head, base) = (o.rev("rfc-5"), o.rev("main"));
+    let script = |path: &Path, text: String| {
+        fs::write(path, text).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    let gh = e.dir.join("bin/gh");
+    fs::rename(&gh, e.dir.join("bin/gh.real")).unwrap();
+    script(
+        &gh,
+        format!(
+            "#!/bin/sh\n[ \"$1 $2\" = 'api repos/o/r/git/ref/heads/main' ] && {{ echo '{{\"object\":{{\"sha\":\"{base}\"}}}}'; exit 0; }}\nexec {}.real \"$@\"\n",
+            gh.display()
+        ),
+    );
+    fs::write(e.dir.join("gh/garita.json"), r#"{"content":""}"#).unwrap();
+    let garita = e.dir.join("own-garita");
+    let asked = e.dir.join("asked");
+    script(
+        &garita,
+        format!("#!/bin/sh\necho $$ >> {}\n{then}\n", asked.display()),
+    );
+    github_pr(e, &head, "APPROVED", true);
+    (o, head, garita.display().to_string())
+}
+
+const SAYS_DOCS: &str =
+    r#"echo '{"risk":{"class":"docs","approvals":0,"needs_person":false,"source":"matched"}}'"#;
+
+/// Gives each PR `n` a verdict the page didn't ask for. The store keeps the page's name on an equal
+/// one, so this one differs.
+fn not_the_pages(e: &Env, n: &[u64]) {
+    e.store()
+        .edit(&Actor::Central, |st| {
+            for p in st.list_mut(Collection::Prs) {
+                if p["number"].as_u64().is_some_and(|k| n.contains(&k)) {
+                    p["garita"] = json!({"source": "matched", "approvals": 1, "head": p["head"]});
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+fn pr_row(e: &Env, n: u64) -> Value {
+    let st = e.state();
+    let rows = st.list(Collection::Prs);
+    rows.iter().find(|p| p["number"] == n).unwrap().clone()
+}
+
+#[test]
+fn a_garita_that_hangs_holds_up_no_merge_and_no_stop() {
+    let e = Env::new();
+    let (_o, head, garita) = with_garita(&e, "exec sleep 300");
+    let pending = json!([{"name": "e2e", "state": "IN_PROGRESS", "bucket": "pending",
+        "startedAt": "2026-12-10T00:00:00Z"}]);
+    fs::write(e.dir.join("gh/checks.json"), pending.to_string()).unwrap();
+    let id = merge_todo(&e, 7, &head, "standard", &json!({"when_green": true}));
+    let envs = [
+        ("PODIO_MERGE_WATCH_EVERY", "1"),
+        ("PODIO_GARITA", garita.as_str()),
+    ];
+    let (mut s, mut a) = signed_in_with(&e, &envs);
+    let card = checked_card(&s, &format!("todo:{id}"));
+    let body = json!({"todo": id.to_string(), "head": head, "card": card["id"]});
+    let r = s.post("/approve-merge", s.step_up(&mut a, "/approve-merge", &body));
+    assert_eq!(r.status, 202, "{}", r.text);
+
+    merge_todo(&e, 8, &head, "standard", &json!({}));
+    not_the_pages(&e, &[8]);
+    let asked = || fs::read_to_string(e.dir.join("asked")).unwrap_or_default();
+    assert!(eventually(|| asked().ends_with('\n')), "garita is asked");
+    fs::remove_file(e.dir.join("gh/checks.json")).unwrap();
+    let green = std::time::Instant::now();
+    assert!(eventually(|| todo_of(&e, id)["done_at"].is_string()));
+    let took = green.elapsed();
+    assert!(took < Duration::from_secs(25), "merged after {took:?}");
+
+    let pid: i32 = asked().trim().parse().expect("one question at a time");
+    // SAFETY: kill only signals; signal 0 asks whether the process is there.
+    let there = |pid: i32, sig: i32| unsafe { libc::kill(pid, sig) } == 0;
+    assert!(there(pid, 0), "garita still hangs");
+    assert!(there(i32::try_from(s.child.id()).unwrap(), libc::SIGTERM));
+    let stopped = std::time::Instant::now();
+    s.child.wait().unwrap();
+    let took = stopped.elapsed();
+    assert!(took < Duration::from_secs(15), "stopped after {took:?}");
+    assert!(!there(pid, 0), "garita is stopped too");
+}
+
+#[test]
+fn the_page_asks_about_every_open_card_from_its_start() {
+    let e = Env::new();
+    let (_o, head, garita) = with_garita(&e, SAYS_DOCS);
+    for n in [7, 8, 9] {
+        merge_todo(&e, n, &head, "standard", &json!({}));
+    }
+    not_the_pages(&e, &[7, 8, 9]);
+    let envs = [
+        ("PODIO_MERGE_WATCH_EVERY", "3600"),
+        ("PODIO_GARITA", garita.as_str()),
+    ];
+    let _s = e.serve_with(Stdio::inherit(), &envs);
+    let judged = |n| pr_row(&e, n)["garita"]["by"] == "kit/page";
+    assert!(eventually(|| judged(7) && judged(8) && judged(9)));
+    let asked = fs::read_to_string(e.dir.join("asked")).unwrap();
+    assert_eq!(asked.lines().count(), 3, "once each");
+}
+
+#[test]
+fn an_answer_for_a_head_the_card_has_left_is_dropped() {
+    let e = Env::new();
+    let go = e.dir.join("go");
+    let waits = format!(
+        "while [ ! -e {} ]; do sleep 0.1; done\n{SAYS_DOCS}\ntouch {}",
+        go.display(),
+        e.dir.join("answered").display()
+    );
+    let (_o, head, garita) = with_garita(&e, &waits);
+    let id = merge_todo(&e, 7, &head, "standard", &json!({}));
+    not_the_pages(&e, &[7]);
+    let envs = [
+        ("PODIO_MERGE_WATCH_EVERY", "3600"),
+        ("PODIO_GARITA", garita.as_str()),
+    ];
+    let _s = e.serve_with(Stdio::inherit(), &envs);
+    assert!(eventually(|| e.dir.join("asked").exists()));
+    let next = "b".repeat(40);
+    e.store()
+        .edit(&Actor::Central, |st| {
+            for t in st.list_mut(Collection::Todos) {
+                if t["id"] == id {
+                    t["merge"]["head"] = json!(next);
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+    let before = pr_row(&e, 7);
+    fs::write(&go, "").unwrap();
+    assert!(eventually(|| e.dir.join("answered").exists()));
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(pr_row(&e, 7), before);
+}
+
+#[test]
+fn an_agent_merge_goes_by_the_pages_own_verdict_and_leaves_it() {
+    let e = Env::new();
+    let (_o, head, garita) = with_garita(&e, SAYS_DOCS);
+    e.edit(|st| {
+        st.list_mut(Collection::Prs).push(
+            json!({"url": PR7, "repo": "o/r", "number": 7, "head": head,
+            "added": "2026-12-10T00:00:00+00:00", "domain": "api", "class": "protected",
+            "needs_person": true, "garita": {"source": "matched", "head": head},
+            "files": [".github/workflows/ci.yml"]}),
+        );
+    });
+    github_pr(&e, &head, "", true);
+    agent_files(&e, &[".github/workflows/ci.yml"]);
+    let review = ["pr", "review", PR7, "--head", &head, "--clean"];
+    e.ok("domain/docs", &review);
+    let before = pr_row(&e, 7);
+    let merge = || {
+        let mut c = e.cmd("domain/api");
+        c.env("PODIO_GARITA", &garita);
+        c.args(["pr", "agent-merge", PR7, "--head", &head]);
+        c.output().unwrap()
+    };
+    not_the_pages(&e, &[7]);
+    let o = merge();
+    let said = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert!(
+        said.contains("leaves no agent merge"),
+        "without one: {said}"
+    );
+    assert_eq!(pr_row(&e, 7)["class"], "docs");
+
+    e.edit(|st| st.list_mut(Collection::Prs)[0] = before.clone());
+    let o = merge();
+    let said = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert!(o.status.success(), "{said}");
+    let row = pr_row(&e, 7);
+    assert_eq!(row["agent_merge"]["state"], "merged", "{row}");
+    for k in ["class", "needs_person", "garita"] {
+        assert_eq!(row[k], before[k], "{k}");
+    }
+}
+
+#[test]
+fn an_agent_merge_asks_garita_again_and_takes_the_stricter_answer() {
+    let e = Env::new();
+    let (_o, head, garita) = with_garita(&e, SAYS_DOCS);
+    e.edit(|st| {
+        st.list_mut(Collection::Prs).push(
+            json!({"url": PR7, "repo": "o/r", "number": 7, "head": head,
+            "added": "2026-12-10T00:00:00+00:00", "domain": "api", "class": "protected",
+            "needs_person": true, "garita": {"source": "matched", "head": head},
+            "files": [".github/workflows/ci.yml"]}),
+        );
+    });
+    github_pr(&e, &head, "", true);
+    agent_files(&e, &[".github/workflows/ci.yml"]);
+    e.ok(
+        "domain/docs",
+        &["pr", "review", PR7, "--head", &head, "--clean"],
+    );
+    let before = pr_row(&e, 7);
+    let person = SAYS_DOCS.replace("\"needs_person\":false", "\"needs_person\":true");
+    let crown = person.replace("docs", "crown");
+    let guarded = SAYS_DOCS.replace("docs", "guarded");
+    for (says, why) in [
+        (crown.as_str(), "the class crown"),
+        (guarded.as_str(), "the class guarded"),
+        ("exit 1", "no verdict from garita"),
+    ] {
+        program(Path::new(&garita), says);
+        let mut c = e.cmd("domain/api");
+        c.env("PODIO_GARITA", &garita);
+        c.args(["pr", "agent-merge", PR7, "--head", &head]);
+        let o = c.output().unwrap();
+        let said = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert!(!o.status.success() && said.contains(why), "{says}: {said}");
+        assert_eq!(pr_row(&e, 7), before, "{says}");
+        assert!(!e.gh_calls().contains("pr merge"), "{says}");
+    }
+    let protected = person.replace("docs", "protected");
+    program(Path::new(&garita), &protected);
+    let mut c = e.cmd("domain/api");
+    c.env("PODIO_GARITA", &garita);
+    c.args(["pr", "agent-merge", PR7, "--head", &head]);
+    let o = c.output().unwrap();
+    let said = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert!(o.status.success(), "the same class: {said}");
+}
+
+#[test]
+fn accept_and_apply_refuse_a_program_git_names_by_a_relative_path() {
+    for path in ["/accept", "/apply"] {
+        for (keys, named) in [
+            (
+                vec![("commit.gpgsign", "true"), ("gpg.program", "./own.sh")],
+                "gpg.program",
+            ),
+            (
+                vec![
+                    ("remote.origin.pushurl", "ssh://h/r.git"),
+                    ("core.sshCommand", "sh tools/own.sh"),
+                ],
+                "core.sshcommand",
+            ),
+            (
+                vec![("credential.https://h.helper", "!tools/own.sh get")],
+                "credential.https://h.helper",
+            ),
+        ] {
+            let e = Env::new();
+            let ran = e.dir.join("ran");
+            let (r, tip, bare, branch) = click_after(&e, path, "true", |seed, co| {
+                let says = format!("echo ran >> {}; exit 1", ran.display());
+                program(&seed.join("own.sh"), &says);
+                program(&seed.join("tools/own.sh"), &says);
+                for (k, v) in &keys {
+                    git(co, &["config", k, v], &e);
+                }
+            });
+            assert_eq!(r.status, 409, "{path} {named}: {}", r.text);
+            let why = format!("by a relative path in {named}");
+            assert!(r.text.contains(&why), "{path}: {}", r.text);
+            assert!(!ran.exists(), "{path} {named} ran");
+            assert_eq!(out(&bare, &["rev-parse", branch]), tip, "{path} {named}");
+        }
+        let e = Env::new();
+        let (r, ..) = click_after(&e, path, "true", |seed, co| {
+            fs::write(seed.join("more.txt"), "x\n").unwrap();
+            for (k, v) in [
+                ("gpg.program", "gpg"),
+                (
+                    "core.sshCommand",
+                    "ssh -i ~/.ssh/key -o IdentityFile=~/.ssh/b",
+                ),
+                ("credential.helper", "!/usr/bin/gh auth git-credential"),
+            ] {
+                git(co, &["config", k, v], &e);
+            }
+        });
+        assert_eq!(r.status, 200, "{path}: {}", r.text);
+    }
+}
+
+#[test]
+fn a_check_that_fails_on_a_file_a_filter_makes_says_so() {
+    for path in ["/accept", "/apply"] {
+        for filtered in [true, false] {
+            let e = Env::new();
+            let (r, ..) = click_after(&e, path, "grep -q REAL big.bin", |seed, co| {
+                if filtered {
+                    fs::write(seed.join(".gitattributes"), "big.bin filter=big\n").unwrap();
+                }
+                fs::write(seed.join("big.bin"), "pointer\n").unwrap();
+                git(
+                    co,
+                    &["config", "filter.big.smudge", "sed s/pointer/REAL/"],
+                    &e,
+                );
+            });
+            assert_eq!(r.status, 409, "{path}: {}", r.text);
+            let note = "big.bin goes through the git filter `big`";
+            assert_eq!(r.text.contains(note), filtered, "{path}: {}", r.text);
+        }
+    }
+}
+
+#[test]
+fn a_push_whose_task_changed_meanwhile_is_told_to_central_and_the_owner() {
+    for path in ["/accept", "/apply"] {
+        for brokered in [false, true] {
+            let e = Env::new();
+            e.brokered.set(brokered);
+            let (bare, branch, id) = if path == "/accept" {
+                let o = Origin::new(&e, true);
+                let id = o.todo(&e, &json!({}));
+                (o.bare, "rfc-5", id)
+            } else {
+                let (bare, _, _, id) = apply_setup(&e);
+                (bare, "fix-ci", id)
+            };
+            page_check(&e, "true");
+            e.ok("central", &["thread", "add", "api", "--tier", "domain"]);
+            e.edit(|st| doc_of(st, Collection::Todos, id)["domain"] = json!("api"));
+            let (s, mut a) = signed_in(&e);
+            let body = if path == "/accept" {
+                accept_body(&accept_card(&s, id), id)
+            } else {
+                apply_body(&apply_card(&s, id), id)
+            };
+            let tip = out(&bare, &["rev-parse", branch]);
+            let (at, go) = (e.dir.join("pushing"), e.dir.join("go"));
+            let waits = format!(
+                "touch {}; while [ ! -e {} ]; do sleep 0.05; done",
+                at.display(),
+                go.display()
+            );
+            program(&bare.join("hooks/pre-receive"), &waits);
+            let step = s.step_up(&mut a, path, &body);
+            let r = std::thread::scope(|t| {
+                let r = t.spawn(|| s.post(path, step));
+                assert!(eventually(|| at.exists()), "{path}");
+                e.edit(|st| {
+                    doc_of(st, Collection::Todos, id)[&path[1..]]["branch"] = json!("other");
+                });
+                fs::write(&go, "").unwrap();
+                r.join().unwrap()
+            });
+            assert_eq!(r.status, 200, "{path} {brokered}: {}", r.text);
+            assert!(r.text.contains("was not settled"), "{}", r.text);
+            let commit = out(&bare, &["rev-parse", branch]);
+            assert_ne!(commit, tip, "{path} {brokered}");
+            assert!(todo_of(&e, id)["done_at"].is_null());
+            let st = e.state();
+            let inbox = st.list(Collection::Inbox);
+            let line = inbox
+                .iter()
+                .find(|i| i["ref"] == format!("task {id}"))
+                .unwrap_or_else(|| panic!("{path} {brokered}: {}", json!(inbox)));
+            assert!(
+                line["summary"].as_str().unwrap().contains(&commit),
+                "{line}"
+            );
+            assert!(line["text"].as_str().unwrap().contains(&commit), "{line}");
+            let sent = e.store().events(Some("message.add"), 0).unwrap();
+            let told = |to: &str| {
+                let of = |p: &Value| p["to"] == to && p.to_string().contains(&commit);
+                sent.iter().any(|m| of(&m.payload))
+            };
+            assert!(told("api"), "{path} {brokered}: {sent:?}");
         }
     }
 }

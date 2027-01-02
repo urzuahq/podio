@@ -343,6 +343,35 @@ fn owed(status: &Value, key: &str, id: &str, title: &str, with_ref: bool) -> Str
     section(id, title, Some(ws.len()), &boxed(&rows))
 }
 
+/// Every PR whose card a domain took back, never cut short, and open unlike its neighbours.
+fn withdrawn(status: &Value) -> String {
+    let ws = items(status, "withdrawn");
+    if ws.is_empty() {
+        return String::new();
+    }
+    let rows: Vec<String> = ws
+        .iter()
+        .map(|w| {
+            let what = format!("{} · {}", text(w, "domain"), text(w, "title"));
+            format!(
+                "<div class=\"item\">{}{}</div>",
+                head(
+                    &esc(&text(w, "url")),
+                    &format!("<span class=\"sub\">{}</span>", rel(s(w, "at"), false))
+                ),
+                sub(&esc(&what))
+            )
+        })
+        .collect();
+    section(
+        "withdrawn",
+        "Merge cards taken back",
+        Some(ws.len()),
+        &boxed(&rows),
+    )
+    .replacen("<details ", "<details open ", 1)
+}
+
 fn changes(status: &Value) -> String {
     let cs = items(status, "changes");
     if cs.is_empty() {
@@ -663,7 +692,7 @@ fn problems(status: &Value) -> String {
 /// The status document as `/status.json` serves it: only the keys the page renders, so no
 /// todo, decision or `*_by`/`*_auth` field reaches a reader that /cards.json wouldn't show.
 pub(super) fn public(status: &Value) -> Value {
-    const KEYS: [&str; 17] = [
+    const KEYS: [&str; 18] = [
         "scope",
         "headline",
         "updated",
@@ -674,6 +703,7 @@ pub(super) fn public(status: &Value) -> Value {
         "delivery_pending",
         "risks",
         "waiting_on",
+        "withdrawn",
         "changes",
         "domains",
         "deploys",
@@ -701,6 +731,7 @@ pub(super) fn public(status: &Value) -> Value {
 /// The sections that sit between "Merged and decided" and "With the domains".
 pub(super) fn before_domains(status: &Value) -> String {
     [
+        withdrawn(status),
         risks(status),
         owed(status, "undelivered", "undelivered", "Not delivered", false),
         owed(

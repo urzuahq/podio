@@ -986,6 +986,7 @@ pub(crate) fn build_status(
                 .map(|m| json!({"to": m.get("to"), "summary": m.get("summary"), "since": m.get("sent"), "ref": m.get("ref")}))
                 .collect::<Vec<_>>()),
         ),
+        ("withdrawn", meta(st, "withdrawn").cloned().unwrap_or(Value::Null)),
         ("changes", json!(changes)),
         ("domains", json!(domains)),
         (
