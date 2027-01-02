@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { begin, change, passed } from "../grade.mjs";
-import { fill, play } from "../run.mjs";
+import { fill, place, play } from "../run.mjs";
 import { jobFolder } from "../sandbox.mjs";
 
 const at = (p) => new URL(`../${p}`, import.meta.url);
@@ -55,6 +55,17 @@ test("what a value holds isn't filled in again", () => {
 test("a verdict is read from its own line or a later one", () => {
   const out = "test a ... ok\ntest b ... FAILED\ntest c ... noise\nmore\nok\ntest d ...\ntest e ... ignored\n";
   assert.deepEqual([...passed(out)], ["a", "c"]);
+});
+
+test("a run isn't played again once any of its tries has a result", (t) => {
+  const out = jobFolder();
+  t.after(() => rmSync(out, { recursive: true, force: true }));
+  assert.equal(place(out, "1:plan:1"), join(out, "1-plan-1"));
+  mkdirSync(join(out, "1-plan-1"));
+  assert.equal(place(out, "1:plan:1"), join(out, "1-plan-1-again-2"));
+  mkdirSync(join(out, "1-plan-1-again-2"));
+  writeFileSync(join(out, "1-plan-1-again-2/result.json"), "{}");
+  assert.equal(place(out, "1:plan:1"), null);
 });
 
 test("the change has files that are new, whatever was done to the repository", async (t) => {
