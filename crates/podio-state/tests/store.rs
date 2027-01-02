@@ -1373,3 +1373,51 @@ fn a_domain_never_writes_what_github_says_of_its_pr() {
     s.put(&domain("app"), Collection::Prs, set("title", json!("t")))
         .unwrap();
 }
+
+#[test]
+fn a_domain_never_changes_which_pr_its_row_is_or_whose_it_was() {
+    let t = Tmp::new();
+    let mut s = t.open();
+    let app = domain("app");
+    let row = json!({"url": "https://github.com/o/r/pull/12", "repo": "o/r", "number": 12,
+        "domain": "app", "added": "2026-12-09T10:00:00+00:00", "class": "unknown",
+        "needs_person": true});
+    let set = |k: &str, v: Value| {
+        let mut r = row.clone();
+        r[k] = v;
+        r
+    };
+    let changes = [
+        ("repo", json!("o/else")),
+        ("number", json!(1)),
+        ("number", json!(13)),
+        ("handed_by", json!("web")),
+    ];
+    for (k, v) in changes.clone() {
+        let o = s.put(&app, Collection::Prs, set(k, v));
+        assert!(matches!(o, Err(Error::Denied { .. })), "add with {k}");
+    }
+    s.put(&app, Collection::Prs, row.clone()).unwrap();
+    for (k, v) in changes {
+        let o = s.put(&app, Collection::Prs, set(k, v));
+        assert!(matches!(o, Err(Error::Denied { .. })), "change {k}");
+    }
+
+    let owners = |s: &Store| {
+        s.list(Collection::Prs).unwrap()[0]
+            .get("past_owners")
+            .cloned()
+    };
+    s.put(&app, Collection::Prs, set("past_owners", json!(["web"])))
+        .unwrap();
+    assert_eq!(owners(&s), None);
+    s.put(&central(), Collection::Prs, set("domain", json!("web")))
+        .unwrap();
+    assert_eq!(owners(&s), Some(json!(["app"])));
+    for forged in [json!([]), json!(["docs"])] {
+        let mut r = set("domain", json!("web"));
+        r["past_owners"] = forged;
+        s.put(&domain("web"), Collection::Prs, r).unwrap();
+        assert_eq!(owners(&s), Some(json!(["app"])));
+    }
+}

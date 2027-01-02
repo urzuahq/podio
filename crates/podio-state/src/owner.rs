@@ -627,7 +627,10 @@ fn pr(dom: &str, before: &State, r: &RecordChange<'_>) -> bool {
                 && b.get("garita").and_then(|g| g.get("source")) != Some(&"recorded".into())
         });
     };
-    if !keeps_verdict(r.before, after) || !keeps_facts(r.before, after) {
+    if !keeps_verdict(r.before, after)
+        || !keeps_facts(r.before, after)
+        || !keeps_name(r.before, after)
+    {
         return false;
     }
     if let Some(b) = r.before {
@@ -641,10 +644,12 @@ fn pr(dom: &str, before: &State, r: &RecordChange<'_>) -> bool {
         return false;
     }
     match owner(Some(after)) {
-        Some(o) if o == dom => PR_WAITS.iter().all(|k| {
-            r.before.and_then(|b| b.get(*k)) == after.get(*k)
-                || after.get(*k).is_none_or(Value::is_null)
-        }),
+        Some(o) if o == dom => {
+            same(r.before, Some(after), "handed_by")
+                && PR_WAITS.iter().all(|k| {
+                    same(r.before, Some(after), k) || after.get(*k).is_none_or(Value::is_null)
+                })
+        }
         Some(target) => {
             let repo = after
                 .get("repo")
@@ -683,6 +688,23 @@ fn keeps_facts(before: Option<&Value>, after: &Value) -> bool {
     PR_FACTS
         .iter()
         .all(|k| set(before, k) == set(Some(after), k))
+}
+
+/// Whether a domain's change leaves which PR the row is: a row it adds is the PR its URL names.
+fn keeps_name(before: Option<&Value>, after: &Value) -> bool {
+    if before.is_some() {
+        return ["repo", "number"]
+            .iter()
+            .all(|k| same(before, Some(after), k));
+    }
+    let text = |k: &str| after.get(k).and_then(Value::as_str).unwrap_or_default();
+    let number = after.get("number").and_then(Value::as_u64).unwrap_or(0);
+    text("url")
+        .strip_prefix(&format!(
+            "https://github.com/{}/pull/{number}",
+            text("repo")
+        ))
+        .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_digit()))
 }
 
 /// Whether a domain's change leaves the verdict alone, and skips no gate but by the gate's rule.
