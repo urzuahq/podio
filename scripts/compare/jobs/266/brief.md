@@ -10,6 +10,7 @@ If such a card then fails, for example because a check is still red after the ap
 - For central, a line in its inbox isn't enough where its thread can be messaged, also when the owner got the message.
 - The message names the PR by its link and says why it failed, as the card does.
 - Each failure is told once, however often podio looks at the card and however it is run.
+- A card podio marks failed counts as ended, even if podio tries it again later.
 - A central that owns the task itself gets one message, not two.
 
 ## What stays as it is

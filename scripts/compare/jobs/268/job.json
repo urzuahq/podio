@@ -73,5 +73,10 @@
       "target": "serve",
       "checks": "A typed answer or note arrives whole, and no line of it starts with FROM:"
     }
-  ]
+  ],
+  "leftOut": {
+    "podio-cli/serve/a_page_answer_is_logged_and_delivered_to_the_owning_domain": "It wants the picked reply bare in central's inbox, where the brief wants it in quotes.",
+    "podio-cli/serve/an_undelivered_page_answer_stays_undelivered_and_resend_delivers_it": "It wants the picked reply bare in central's inbox, where the brief wants it in quotes.",
+    "podio-cli/serve/central_is_woken_only_when_the_owner_is_not_told_and_the_wake_rules_allow": "It wants the picked reply bare in central's inbox, where the brief wants it in quotes."
+  }
 }

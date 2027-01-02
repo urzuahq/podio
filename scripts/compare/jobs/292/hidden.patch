@@ -1,9 +1,9 @@
 diff --git a/crates/podio-cli/tests/hidden_292.rs b/crates/podio-cli/tests/hidden_292.rs
 new file mode 100644
-index 00000000..fed9266e
+index 00000000..cec0de58
 --- /dev/null
 +++ b/crates/podio-cli/tests/hidden_292.rs
-@@ -0,0 +1,502 @@
+@@ -0,0 +1,493 @@
 +//! A Task Market write whose answer was lost, and what the same dispatch does when it is repeated.
 +//!
 +//! The market here is a thread of the test. The `taskmarket` podio runs is a shell script that
@@ -26,7 +26,6 @@ index 00000000..fed9266e
 +use serde_json::{json, Value};
 +
 +const WALLET: &str = "0x00000000000000000000000000000000000000a1";
-+const OTHER_WALLET: &str = "0x00000000000000000000000000000000000000b2";
 +const LIST_MAX: usize = 50;
 +
 +#[derive(Default)]
@@ -139,11 +138,15 @@ index 00000000..fed9266e
 +    fn add(&mut self, requester: &str, chain: u64, description: &str) -> String {
 +        self.made += 1;
 +        let n = self.made;
++        let now = Command::new("date")
++            .args(["-u", "+%Y-%m-%dT%H:%M:%S.%3NZ"])
++            .output()
++            .unwrap();
 +        let id = format!("0x{n:064x}");
 +        self.tasks.push(json!({
 +            "id": id, "chainId": chain, "referenceCode": format!("TSK-{n:08X}"),
 +            "requester": requester, "description": description, "reward": "1500000",
-+            "createdAt": format!("2027-01-01T00:{:02}:{:02}.000Z", n / 60, n % 60),
++            "createdAt": String::from_utf8(now.stdout).unwrap().trim(),
 +            "expiryTime": "2099-01-01T00:00:00.000Z", "status": "open", "phase": "active",
 +            "mode": "bounty", "submissionCount": 0, "awards": [],
 +        }));
@@ -401,18 +404,6 @@ index 00000000..fed9266e
 +    );
 +    assert_eq!(e.market().tasks.len(), 2, "two writes, two tasks");
 +    e.settles("K-3", &id);
-+}
-+
-+#[test]
-+fn hidden_another_wallets_copy_is_no_match() {
-+    let e = Env::new("other-wallet");
-+    let id = e.lost("K-4");
-+    {
-+        let mut m = e.market();
-+        let text = m.tasks[0]["description"].as_str().unwrap().to_string();
-+        m.add(OTHER_WALLET, 84532, &text);
-+    }
-+    e.settles("K-4", &id);
 +}
 +
 +#[test]

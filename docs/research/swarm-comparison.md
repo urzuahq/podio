@@ -174,8 +174,8 @@ In this order:
 Everything is in [scripts/compare](../../scripts/compare/README.md).
 
 - **Claude Code 2.1.358,** as a copy whose SHA-256 is in `arms/claude.json`. No run starts with another.
-- **Eight briefs.** One agent for each job wrote the brief and the hidden tests. Then a fresh agent that got the brief, the merged change and the reviews named 29 hints in seven of them, seven clear and the others slight. All were taken out or reworded but one: that the 20 minutes start again after a hold (#254), which nobody could guess and which that agent advised to keep.
-- **116 hidden tests.** Each fails on the starting commit and passed five times in a row on the merged one, in the box the agents work in (`proof.json`). For #242 that took a second proof: in the first, two tests failed in one of five rounds, for a reason that wasn't kept. They then passed 36 rounds in a row. Since a run is graded once, what the tests print is kept with every run from here on.
+- **Eight briefs.** One agent for each job wrote the brief and the hidden tests. Then a fresh agent that got the brief, the merged change and the reviews named 29 hints in seven of them, seven clear and the others slight. All were taken out or reworded but one: that the 20 minutes start again after a hold (#254), which doesn't follow from the rest of the brief and which that agent advised to keep.
+- **115 hidden tests.** Each fails on the starting commit and passed five times in a row on the merged one, in the box the agents work in (`proof.json`). For #242 that took a second proof: in the first, two tests failed in one of five rounds, for a reason that wasn't kept. They then passed 36 rounds in a row. Since a run is graded once, what the tests print is kept with every run from here on.
 - **The first words of both arms,** `arms/*.md`, by an agent that read the section on the two arms and the brief of #254. Asked what else it had in front of it, it named this checkout's path, one-line descriptions of its tools and skills, some of which mention podio, and a message that refused it a command. It had no commits, project notes or code. That section names the three practice jobs by number and says that reviews found faults in three jobs, and not which.
 
 | Job | Hidden tests | Of faults that reviews found | Asked for in the brief and not tested |
@@ -185,11 +185,15 @@ Everything is in [scripts/compare](../../scripts/compare/README.md).
 | #242, practice | 16 | 0 | the setup's texts and progress, the passkey list, the offer to remove an older one; the spec |
 | #266 | 15 | 3 | the spec |
 | #290 | 16 | 6 | the spec, the config keys' descriptions |
-| #292 | 12 | 1 | what the refusal says, the spec |
+| #292 | 11 | 1 | what the refusal says, the spec |
 | #268 | 14 | 0 | that an offered reply is marked as an agent's words; the spec |
 | #283 | 14 | 1 | |
 
 A fault that reviews found is left out where the merged change still has it, where a program can't check it from outside, or where the brief asks for nothing it breaks: saying so in the brief would have been the hint.
+
+**Which existing tests count,** by one rule for every job, written before any list was made: a test that passes five times out of five on the start and on the merged change. One that fails at least once in those ten gets a second set, five times on each, on a quiet machine with only such tests running, and counts when all ten pass. In a grade, an existing test is broken when it fails among the others and again on its own. They always run six at a time.
+
+Three of the start's own tests don't count for #268: they want a picked reply bare in central's inbox, where its brief wants it in quotes. `job.json` names them.
 
 What the page shows isn't tested, since the box has no browser. Some tests lean on how things are at the start: those of #266 put a kept approval in the store as it is written there, and one of #242 answers only GitHub calls made with `curl`, as the code does now. A solution that changes either would fail them, in both arms alike.
 

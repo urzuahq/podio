@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { begin, change, passed } from "../grade.mjs";
+import { begin, change, checkout, jobAt, passed, startsTests } from "../grade.mjs";
 import { fill, place, play } from "../run.mjs";
 import { jobFolder } from "../sandbox.mjs";
 
@@ -78,6 +79,26 @@ test("the change has files that are new, whatever was done to the repository", a
   const diff = (await change(work, start)).toString();
   assert.match(diff, /^\+two$/m);
   assert.ok(!diff.includes("one"));
+});
+
+const has = (commit) => { try { execFileSync("git", ["cat-file", "-e", `${commit}^{commit}`], { stdio: "ignore" }); return true; } catch { return false; } };
+
+test("grading puts back the start's tests and cargo's settings, and leaves the agent's own tests", { skip: !has(jobAt(292).start) && "this clone lacks the start" }, async (t) => {
+  const job = jobAt(292);
+  const work = await checkout(job.start);
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+  const tests = join(work, "crates/podio-cli/tests");
+  const was = readFileSync(join(tests, "serve.rs"), "utf8");
+  writeFileSync(join(tests, "serve.rs"), "");
+  rmSync(join(tests, "records.rs"));
+  for (const f of ["mine.rs", "hidden_292.rs"]) writeFileSync(join(tests, f), "mine");
+  mkdirSync(join(work, ".cargo"));
+  writeFileSync(join(work, ".cargo/config.toml"), "[env]\nPODIO_TEST_BROKER = '1'\n");
+  await startsTests(work, job);
+  assert.equal(readFileSync(join(tests, "serve.rs"), "utf8"), was);
+  const left = readdirSync(tests);
+  assert.ok(left.includes("records.rs") && left.includes("mine.rs") && !left.includes("hidden_292.rs"));
+  assert.ok(!readdirSync(work).includes(".cargo"));
 });
 
 for (const pr of readdirSync(at("jobs"))) {

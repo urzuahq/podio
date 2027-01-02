@@ -68,14 +68,15 @@ async function one(name, { out, ledger, program }) {
     } finally {
       record = await run.close();
     }
-    writeFileSync(join(own, "change.patch"), await change(work, start));
+    const patch = await change(work, start);
+    writeFileSync(join(own, "change.patch"), patch);
     // Written before grading too: what was paid for is on record even if the grader fails.
     const result = { name, ...record, grade: null };
     const note = () => writeFileSync(join(own, record.again ? "partial.json" : "result.json"), JSON.stringify(result, null, 2) + "\n");
     note();
     if (!record.again) {
       try {
-        result.grade = await grade(work, job, (out) => appendFileSync(join(own, "hidden.txt"), out));
+        result.grade = await grade(patch, job, (out) => appendFileSync(join(own, "hidden.txt"), out));
       } catch (e) {
         result.ungraded = String(e.message ?? e);
       }

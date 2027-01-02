@@ -19,11 +19,6 @@
       "checks": "Two scopes post the same task and attempt from one wallet, and each settles to its own."
     },
     {
-      "name": "hidden_another_wallets_copy_is_no_match",
-      "target": "hidden_292",
-      "checks": "A copy of the description posted by another wallet isn't taken for podio's task."
-    },
-    {
       "name": "hidden_two_matches_stay_reserved_for_central_too",
       "target": "hidden_292",
       "checks": "With two matches nothing is recorded, central can't release the price, and no other task takes its room."

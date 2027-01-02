@@ -1,8 +1,8 @@
 diff --git a/crates/podio-cli/tests/serve.rs b/crates/podio-cli/tests/serve.rs
-index de20db83..10501395 100644
+index de20db83ac351c478c54d91bc1c766fff0f69c47..13ecd6ab86f854582ffacf1fec93901cc0485896 100644
 --- a/crates/podio-cli/tests/serve.rs
 +++ b/crates/podio-cli/tests/serve.rs
-@@ -8729,3 +8729,426 @@ fn sealing_waits_until_nothing_is_queued_or_saved_signed_or_not() {
+@@ -8729,3 +8729,431 @@ fn sealing_waits_until_nothing_is_queued_or_saved_signed_or_not() {
          String::from_utf8_lossy(&ok.stderr)
      );
  }
@@ -18,6 +18,11 @@ index de20db83..10501395 100644
 +    let r = s.post(path, body.clone());
 +    if r.status != 401 || r.body["auth"] != "step_up_required" {
 +        return (r, false);
++    }
++    // A request can be refused before any passkey is asked for.
++    let asked = s.post("/auth/stepup/options", json!({"path": path, "body": body}));
++    if asked.status != 200 {
++        return (asked, false);
 +    }
 +    (s.post(path, step_up_prf(s, a, path, body)), true)
 +}
