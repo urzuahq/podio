@@ -13866,3 +13866,71 @@ fn a_merge_podio_never_asked_github_for_isnt_said_to_be_refused() {
         "{said}"
     );
 }
+
+/// An Apply card whose checkout has, in the folder `core.hooksPath` names, every hook git may start,
+/// and a file monitor, all doing `does`; the branch has moved on origin, so a fetch moves a ref. The
+/// branch's tip and origin.
+fn apply_with_hooks(e: &Env, absolute: bool, does: &str) -> (i64, String, PathBuf) {
+    let (bare, seed, co, id) = apply_setup(e);
+    fs::write(seed.join("more.txt"), "more\n").unwrap();
+    git(&seed, &["add", "more.txt"], e);
+    git(&seed, &["commit", "-qm", "more"], e);
+    git(&seed, &["push", "-q", "origin", "fix-ci"], e);
+    let hooks = co.join(".own-hooks");
+    fs::create_dir(&hooks).unwrap();
+    for name in [
+        "reference-transaction",
+        "post-index-change",
+        "post-checkout",
+        "pre-commit",
+        "prepare-commit-msg",
+        "commit-msg",
+        "post-commit",
+        "pre-push",
+        "pre-auto-gc",
+        "fsmonitor",
+    ] {
+        let hook = hooks.join(name);
+        fs::write(&hook, format!("#!/bin/sh\n{does}\n")).unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let at = if absolute {
+        hooks.display().to_string()
+    } else {
+        ".own-hooks".into()
+    };
+    let monitor = format!("{at}/fsmonitor");
+    git(&co, &["config", "core.hooksPath", &at], e);
+    git(&co, &["config", "core.fsmonitor", &monitor], e);
+    (id, out(&bare, &["rev-parse", "fix-ci"]), bare)
+}
+
+#[test]
+fn an_apply_card_and_its_tap_run_no_hook_or_monitor_of_the_checkout() {
+    for absolute in [false, true] {
+        for stops in [false, true] {
+            let e = Env::new();
+            let ran = e.dir.join("ran");
+            let says = format!("echo \"$0 $1\" >> {}", ran.display());
+            let does = if stops {
+                format!("{says}; exec ./target/no-such-program")
+            } else {
+                says
+            };
+            let what = format!("absolute {absolute}, stops {stops}");
+            let (id, tip, bare) = apply_with_hooks(&e, absolute, &does);
+            let read = || fs::read_to_string(&ran).unwrap_or_default();
+            let (s, mut a) = signed_in(&e);
+            let card = apply_card(&s, id);
+            let check = &card["apply_check"];
+            assert_eq!(check["ok"], true, "{what}: {check}");
+            assert_eq!(check["head"], tip.as_str(), "{what}: {check}");
+            assert_eq!(read(), "", "{what}: the card is shown");
+            let body = apply_body(&card, id);
+            let r = s.post("/apply", s.step_up(&mut a, "/apply", &body));
+            assert_eq!(r.status, 200, "{what}: {}", r.text);
+            assert_eq!(read(), "", "{what}: Apply is tapped");
+            assert_eq!(out(&bare, &["rev-parse", "fix-ci~1"]), tip, "{what}");
+        }
+    }
+}
